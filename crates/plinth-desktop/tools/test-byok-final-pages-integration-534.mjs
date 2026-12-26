@@ -368,6 +368,15 @@ test('Settings save -> Help/Chat navigation -> preview target -> first round -> 
   assert.ok(previewBox && reviewButton, 'verified preview renders editable box and review button');
   assert.deepEqual(sendCommands(), [], 'no send before confirmation');
 
+  // Re-read the current verified render; localized full hint must exist before the actual review button.
+  const firstVerifiedHtml = chatView.innerHTML;
+  const firstVerifiedHint = I.t('chat.target_verified');
+  const firstReviewMatch = firstVerifiedHtml.match(/<button\b[^>]*\bid="byok-review"[^>]*>/);
+  assert.ok(firstVerifiedHint.trim().length > 0, 'localized verified hint is non-empty');
+  assert.ok(firstVerifiedHtml.includes(firstVerifiedHint), 'full localized verified hint exists in first verified render');
+  assert.ok(firstReviewMatch, 'actual review button exists in first verified render');
+  assert.ok(firstReviewMatch.index > firstVerifiedHtml.indexOf(firstVerifiedHint), 'verified hint appears before actual review button');
+
   // 6. First round: explicit review -> synthetic host answer; one prepare/review, no chat_send.
   typeBox('first round draft');
   assert.deepEqual(sendCommands(), [], 'typing alone sends nothing');
@@ -403,6 +412,17 @@ test('Settings save -> Help/Chat navigation -> preview target -> first round -> 
   assert.ok(previewText.includes('second round draft'));
   assert.equal(calls.length, includeBefore, 'selecting previous round does not call bridge');
   assert.deepEqual(sendCommands(), ['byok_get_turn_version', 'byok_prepare_turn', 'byok_review_turn'], 'no new send from selection');
+
+  // Re-read after explicit togglePrevious(true); localized hint remains before the actual review button.
+  const toggledHtml = chatView.innerHTML;
+  const toggledHint = I.t('chat.target_verified');
+  const toggledReviewMatch = toggledHtml.match(/<button\b[^>]*\bid="byok-review"[^>]*>/);
+  assert.ok(toggledHint.trim().length > 0, 'localized verified hint is non-empty after explicit previous selection');
+  assert.ok(toggledHtml.includes(toggledHint), 'full localized verified hint exists after explicit previous selection');
+  assert.ok(toggledReviewMatch, 'actual review button exists after explicit previous selection');
+  assert.ok(toggledReviewMatch.index > toggledHtml.indexOf(toggledHint), 'verified hint appears before actual review button after explicit previous selection');
+  assert.ok(reviewButton, 'actual review control remains present after explicit previous selection');
+  assert.equal(checkbox.checked, true, 'previous-round checkbox remains selected after explicit toggle render');
 
   // 8. Explicit review of selected preview + cancel at native confirmation: no send, draft preserved.
   reviewMode = 'cancel';
