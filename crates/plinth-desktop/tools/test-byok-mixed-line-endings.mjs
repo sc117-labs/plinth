@@ -587,3 +587,114 @@ test('R1 current-only raw draft with leading LF, CR, CRLF, consecutive blank lin
     assert.equal(S.chat.messages[0].content, raw, `${label}: raw summary source unchanged after prepare/review`);
   }
 });
+
+
+test('selected system summary fully cleared and replaced: blank Review is a no-call no-op and explicit preview/prepare use replacement text only', async () => {
+  const chat = await import(chatUrl);
+  const { S } = await import(new URL('../ui/js/store.js', import.meta.url).href);
+  resetTestState(chat);
+  S.instance = { state: 'stopped' };
+  S.settings = { chat: {} };
+  const summaryMarker = 'SYNTH_ONLY_SYSTEM_SUMMARY_691';
+  const summaryBody = '摘要原文不得外发';
+  const summaryText = `${summaryMarker}: ${summaryBody}\r\n摘要尾行`;
+  const replacementText = 'SYNTH_REPLACEMENT_ONLY_691: 无关替换文本';
+  S.chat.messages = [{ role: 'system', content: summaryText, done: true }];
+  const localBeforeJson = JSON.stringify(S.chat.messages);
+  const snapshotLocal = () => JSON.stringify(S.chat.messages);
+  assert.equal(S.chat.messages.filter((m) => m.role === 'system').length, 1, 'exactly one local system summary');
+  await chat.actions['chat-summary-byok']({ dataset: { i: '0' } });
+  await settle();
+  assert.deepEqual(calls.map((c) => c.cmd), ['byok_get', 'byok_check_target'], 'explicit summary selection only checks target locally');
+  assert.deepEqual(snapshotLocal(), localBeforeJson, 'local summary unchanged after selection');
+  assert.equal(query('#byok-text').value, summaryText, 'selected summary enters editable external box');
+  assert.equal(query('#byok-round-preview-text'), null, 'summary selection does not auto-preview');
+  assert.equal(query('#byok-round-preview').disabled, false, 'non-empty summary enables explicit preview');
+  click('#byok-round-preview', 'summary-preview');
+  const summaryPreview = query('#byok-round-preview-text');
+  assert.ok(summaryPreview, 'explicit summary preview exists');
+  assert.equal(summaryPreview.textContent, expectedVisiblePreview(summaryText), 'summary preview shows selected summary');
+  assert.equal(lastRawPreviewInner, escHtml(summaryText), 'summary preview raw inner has only selected summary');
+  assert.deepEqual(calls.map((c) => c.cmd), ['byok_get', 'byok_check_target'], 'summary preview click makes no bridge call');
+
+  // Clear the selected summary through the public input event; old preview must disappear.
+  let box = query('#byok-text');
+  dispatchInput(box, '', 'insertText');
+  assert.equal(box.value, '');
+  assert.equal(query('#byok-text').value, '');
+  assert.equal(summaryPreview.detached, true, 'clearing summary detaches old summary preview');
+  assert.equal(query('#byok-round-preview-text'), null, 'clearing summary leaves no old preview');
+  assert.equal(query('#byok-round-preview').disabled, true, 'empty box disables Preview button');
+  assert.deepEqual(snapshotLocal(), localBeforeJson, 'local summary unchanged after clearing external box');
+
+  // Blank Review itself is not disabled. Click it once, await async settlement, and
+  // assert zero additional version/prepare/review (or any) bridge calls.
+  const blankReview = query('#byok-review');
+  assert.ok(blankReview, 'blank Review button exists');
+  assert.equal(blankReview.disabled, false, 'blank Review button itself remains enabled');
+  const callsBeforeBlankReview = calls.length;
+  const blankClick = click('#byok-review', 'blank-summary-cleared-review');
+  assert.equal(blankClick.disabledAtClick, false, 'blank Review was genuinely clickable');
+  assert.equal(blankClick.dispatched, true, 'blank Review click dispatched');
+  await settle();
+  assert.equal(calls.length, callsBeforeBlankReview, 'blank Review makes no bridge call at all');
+  assert.equal(callsOf('byok_get_turn_version').length, 0, 'blank Review does not read version');
+  assert.equal(callsOf('byok_prepare_turn').length, 0, 'blank Review does not prepare');
+  assert.equal(callsOf('byok_review_turn').length, 0, 'blank Review does not review');
+  assert.equal(calls.some((c) => c.cmd === 'chat_send' || c.cmd === 'set_settings'), false, 'blank Review sends/settings nothing');
+  assert.deepEqual(calls.map((c) => c.cmd), ['byok_get', 'byok_check_target'], 'blank Review leaves only initial local target checks');
+  assert.equal(query('#byok-text').value, '', 'blank Review leaves the box empty');
+  assert.deepEqual(snapshotLocal(), localBeforeJson, 'local summary unchanged after blank Review');
+
+  // Enter unrelated replacement text and explicitly preview: strict replacement only, no summary.
+  box = query('#byok-text');
+  dispatchInput(box, replacementText, 'insertText');
+  assert.equal(query('#byok-text').value, replacementText);
+  assert.equal(query('#byok-round-preview').disabled, false, 'replacement text enables explicit Preview');
+  assert.equal(query('#byok-round-preview-text'), null, 'no stale preview after replacement input');
+  assert.deepEqual(calls.map((c) => c.cmd), ['byok_get', 'byok_check_target'], 'typing replacement makes no bridge call');
+  click('#byok-round-preview', 'replacement-preview');
+  const replacementPreview = query('#byok-round-preview-text');
+  assert.ok(replacementPreview, 'explicit replacement preview exists');
+  assert.equal(replacementPreview.textContent, expectedVisiblePreview(replacementText), 'replacement preview visible text equals replacement only');
+  assert.equal(lastRawPreviewInner, escHtml(replacementText), 'replacement preview raw inner equals replacement only');
+  assert.equal(lastRawPreviewInner.includes(escHtml(summaryMarker)), false, 'replacement preview raw HTML has no old summary marker');
+  assert.equal(replacementPreview.textContent.includes(summaryMarker), false, 'replacement preview visible text has no old summary marker');
+  assert.equal(lastRawPreviewInner.includes(escHtml(summaryBody)), false, 'replacement preview raw HTML has no old summary body');
+  assert.deepEqual(calls.map((c) => c.cmd), ['byok_get', 'byok_check_target'], 'explicit replacement preview makes no bridge call');
+  assert.deepEqual(snapshotLocal(), localBeforeJson, 'local summary unchanged after replacement preview');
+
+  // Explicit Review: exactly one fresh version/prepare/review group; prepare text strictly replacement.
+  click('#byok-review', 'replacement-review');
+  await settle();
+  assert.deepEqual(calls.map((c) => c.cmd), [
+    'byok_get', 'byok_check_target',
+    'byok_get_turn_version', 'byok_prepare_turn', 'byok_review_turn',
+  ], 'explicit Review adds exactly one version/prepare/review group');
+  assert.equal(callsOf('byok_get_turn_version').length, 1, 'one fresh version read');
+  assert.equal(callsOf('byok_prepare_turn').length, 1, 'one fresh prepare');
+  assert.equal(callsOf('byok_review_turn').length, 1, 'one fresh review');
+  const prepared = callsOf('byok_prepare_turn')[0].req;
+  assert.deepEqual(Object.keys(prepared || {}).sort(), ['expectedVersion', 'keyRef', 'text'], 'prepare request fields');
+  assert.equal(prepared.keyRef, profile.keyRef);
+  assert.equal(prepared.text, replacementText, 'prepare text equals replacement text exactly');
+  assert.equal(prepared.text.includes(summaryMarker), false, 'prepare text has no old summary marker');
+  assert.equal(prepared.text.includes(summaryBody), false, 'prepare text has no old summary body');
+  assert.equal(Buffer.compare(Buffer.from(prepared.text, 'utf8'), Buffer.from(replacementText, 'utf8')), 0, 'prepare UTF-8 equals replacement UTF-8');
+  assert.equal(prepared.expectedVersion, lastVersion, 'prepare uses single-use version from preceding call');
+  assert.equal(calls.some((c) => c.cmd === 'chat_send'), false, 'no chat_send');
+  assert.equal(calls.some((c) => c.cmd === 'set_settings'), false, 'no set_settings');
+  assert.equal(calls.some((c) => c.cmd === 'byok_cancel_turn'), false, 'no cancel call');
+  assert.deepEqual(snapshotLocal(), localBeforeJson, 'original local summary remains unchanged at end');
+  assert.equal(clickAttempts.every((c) => c.disabledAtClick === false && c.dispatched === true), true, 'only enabled controls were clicked (including blank Review)');
+  console.log('SUMMARY_REWRITE_RECORD ' + JSON.stringify({
+    summaryMarker,
+    replacementText,
+    calls: calls.map((c) => c.cmd),
+    prepareTextEqualsReplacement: prepared.text === replacementText,
+    summaryStillOnlyLocal: S.chat.messages.filter((m) => m.role === 'system').length === 1 && S.chat.messages[0].content === summaryText,
+    blankReviewDisabledAtClick: blankClick.disabledAtClick,
+    blankReviewBridgeDelta: calls.length - callsBeforeBlankReview,
+    simulatedOnly: 'fake in-memory DOM/bridge; no real IPC/network/native dialog; not a real WebView measurement',
+  }));
+});
