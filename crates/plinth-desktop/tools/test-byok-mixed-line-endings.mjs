@@ -637,7 +637,9 @@ test('selected system summary fully cleared and replaced: blank Review is a no-c
   assert.equal(blankClick.disabledAtClick, false, 'blank Review was genuinely clickable');
   assert.equal(blankClick.dispatched, true, 'blank Review click dispatched');
   await settle();
-  assert.equal(calls.length, callsBeforeBlankReview, 'blank Review makes no bridge call at all');
+  const callsAfterBlankReview = calls.length;
+  const blankReviewBridgeDelta = callsAfterBlankReview - callsBeforeBlankReview;
+  assert.equal(blankReviewBridgeDelta, 0, 'blank Review makes no bridge call at all');
   assert.equal(callsOf('byok_get_turn_version').length, 0, 'blank Review does not read version');
   assert.equal(callsOf('byok_prepare_turn').length, 0, 'blank Review does not prepare');
   assert.equal(callsOf('byok_review_turn').length, 0, 'blank Review does not review');
@@ -665,8 +667,12 @@ test('selected system summary fully cleared and replaced: blank Review is a no-c
   assert.deepEqual(snapshotLocal(), localBeforeJson, 'local summary unchanged after replacement preview');
 
   // Explicit Review: exactly one fresh version/prepare/review group; prepare text strictly replacement.
+  const callsBeforeReplacementReview = calls.length;
   click('#byok-review', 'replacement-review');
   await settle();
+  const callsAfterReplacementReview = calls.length;
+  const effectiveRewriteBridgeDelta = callsAfterReplacementReview - callsBeforeReplacementReview;
+  const effectiveRewriteBridgeDeltaCalls = calls.slice(callsBeforeReplacementReview).map((c) => c.cmd);
   assert.deepEqual(calls.map((c) => c.cmd), [
     'byok_get', 'byok_check_target',
     'byok_get_turn_version', 'byok_prepare_turn', 'byok_review_turn',
@@ -674,6 +680,8 @@ test('selected system summary fully cleared and replaced: blank Review is a no-c
   assert.equal(callsOf('byok_get_turn_version').length, 1, 'one fresh version read');
   assert.equal(callsOf('byok_prepare_turn').length, 1, 'one fresh prepare');
   assert.equal(callsOf('byok_review_turn').length, 1, 'one fresh review');
+  assert.equal(effectiveRewriteBridgeDelta, 3, 'effective replacement Review adds exactly 3 bridge calls');
+  assert.deepEqual(effectiveRewriteBridgeDeltaCalls, ['byok_get_turn_version', 'byok_prepare_turn', 'byok_review_turn'], 'effective replacement delta is exactly version/prepare/review');
   const prepared = callsOf('byok_prepare_turn')[0].req;
   assert.deepEqual(Object.keys(prepared || {}).sort(), ['expectedVersion', 'keyRef', 'text'], 'prepare request fields');
   assert.equal(prepared.keyRef, profile.keyRef);
@@ -687,14 +695,19 @@ test('selected system summary fully cleared and replaced: blank Review is a no-c
   assert.equal(calls.some((c) => c.cmd === 'byok_cancel_turn'), false, 'no cancel call');
   assert.deepEqual(snapshotLocal(), localBeforeJson, 'original local summary remains unchanged at end');
   assert.equal(clickAttempts.every((c) => c.disabledAtClick === false && c.dispatched === true), true, 'only enabled controls were clicked (including blank Review)');
-  console.log('SUMMARY_REWRITE_RECORD ' + JSON.stringify({
+  const summaryRewriteRecord = {
     summaryMarker,
     replacementText,
     calls: calls.map((c) => c.cmd),
     prepareTextEqualsReplacement: prepared.text === replacementText,
     summaryStillOnlyLocal: S.chat.messages.filter((m) => m.role === 'system').length === 1 && S.chat.messages[0].content === summaryText,
     blankReviewDisabledAtClick: blankClick.disabledAtClick,
-    blankReviewBridgeDelta: calls.length - callsBeforeBlankReview,
+    blankReviewBridgeDelta,
+    callsAfterBlankReview,
+    effectiveRewriteBridgeDelta,
     simulatedOnly: 'fake in-memory DOM/bridge; no real IPC/network/native dialog; not a real WebView measurement',
-  }));
+  };
+  assert.equal(summaryRewriteRecord.blankReviewBridgeDelta, callsAfterBlankReview - callsBeforeBlankReview, 'record blank delta matches saved blank-settle snapshot');
+  assert.equal(summaryRewriteRecord.effectiveRewriteBridgeDelta, callsAfterReplacementReview - callsBeforeReplacementReview, 'record effective rewrite delta matches saved rewrite increment');
+  console.log('SUMMARY_REWRITE_RECORD ' + JSON.stringify(summaryRewriteRecord));
 });
