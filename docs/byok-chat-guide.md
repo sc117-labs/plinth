@@ -47,7 +47,7 @@
 
 - Choosing **Preview BYOK target** only reads the saved profile on this PC and checks the address rules. **It is not an online test** and cannot prove the service is reachable, the key is valid, or the model exists. It also does not require a local model to be running. The **Capabilities** panel on the local Chat page (Text / Images and the text-only attachment hint) describes only the running local model and its attachment support; the BYOK preview does not show that panel, and those local badges or hints are not a check, promise, or limit for the saved BYOK profile or service. Changing or stopping the local model does not change the saved BYOK target.
 - If you see “No profile saved”: save one as in section 2, then choose **Check again**.
-- If you see “Correct the address in Settings → Network”: fix and save it in **Settings → Network and downloads → Bring your own API key**, then choose **Check again**.
+- If you see “Correct the address in Settings → Network and downloads”: fix and save it in **Settings → Network and downloads → Bring your own API key**, then choose **Check again**.
 - If you see “Could not verify this profile”: check Settings and whether Windows Credential Manager is usable, then choose **Check again**.
 - **Check again** ends any earlier confirmation that is still waiting. For the same profile that still verifies, unsent text can be kept; if the profile changed or the check fails for a reason other than the system credential store being temporarily unavailable, the external draft is cleared. Do not choose it while the Windows confirmation dialog is open.
 - If a local conversation has a collapsed summary card, **Preview this summary with BYOK** puts the summary into the external message box; this button is disabled while local Chat is busy sending a message, waiting for its reply, or making a summary, so wait for that local activity to finish. If another external draft already exists, Plinth first asks whether to **Keep external draft** or **Replace with summary**; your local input is unaffected, and nothing is sent automatically. If the external message box is empty but an earlier risk warning is still attached, Plinth instead explains that the box is empty and offers **Keep earlier warning** or **Replace warning with summary**; only after successful verification does the selected summary replace and clear that warning, without withdrawing any earlier request. If an earlier risk warning clears while that prompt is open, it becomes a pending summary-preview prompt with **Cancel** or **Continue to verify summary**; nothing is previewed or sent automatically, and your local chat draft stays here.
@@ -61,7 +61,8 @@
 
 | What you did | What happened | What to do next |
 | --- | --- | --- |
-| The page explicitly reports that the cancellation happened before the message was sent and that nothing went out (for example, after you choose **取消 / Cancel** or close the Windows dialog, or choose **Cancel or stop waiting** and the page reports that result) | Rely on that explicit message: this attempt was not sent; the text stays | Edit if needed, choose **Review before sending** again, and review and choose Send in the dialog again. |
+| The Windows dialog is open; you choose **取消 / Cancel** or close the dialog before choosing **发送 / Send** | This cancels the dialog confirmation. Call this attempt not sent only when the page explicitly reports that it was cancelled before handoff and nothing went out. | Edit if needed, choose **Review before sending** again, and review and choose **发送 / Send** in a new dialog. |
+| The page is operable and you choose **Cancel or stop waiting** (for example, before the Windows dialog opens or after it closes while still waiting) | This stops waiting on the page. When the Windows dialog is open, use **取消 / Cancel** or close the dialog instead. After you choose Send, stopping cannot guarantee withdrawal. Call this attempt not sent only when the page explicitly reports that it was cancelled before handoff and nothing went out; otherwise the service may already have received it. | Wait for the page's explicit result. If it reports stopped waiting or an uncertain outcome, check the provider's records before resending. |
 | The page says the profile changed or the confirmation expired | This attempt was not sent | Choose **Check again**, then retry manually. |
 | The page says waiting stopped, no usable reply after handoff, or the outcome is uncertain (whether the message was sent cannot be confirmed) | The service **may already have received it**; delivery cannot be ruled out | **Check the provider's usage or request records first**, and do not resend until you confirm it did not arrive. Once confirmed not received, check the text and profile, choose **Check again** if needed, then choose **Review before sending** and choose Send in the dialog again. |
 | The page reports a preparation failure with nothing sent | Not sent | Fix the problem and retry manually; you still need to check the target and confirm in the dialog. |
@@ -148,7 +149,7 @@
 
 - 点**预览自带 API 目标**只检查本机已保存的配置和地址写法，**不是联网测试**，不能证明服务可达、密钥有效或模型存在。它也不需要本地模型正在运行。本地聊天页的**能力**栏（文本 / 图片输入以及只读文字的附件提示）只描述当前运行的本地模型及其附件能力；外发预览页不会显示这一栏，这些本地徽章或提示不是对已保存 BYOK 配置或外部服务能力的核对、承诺或限制。切换或停止本地模型不会改变已保存的 BYOK 目标。
 - 看到“尚未保存配置”：按第 2 节保存后再点**重新核对**。
-- 看到提示要求到“设置 → 网络”中修正地址：到**设置 → 网络与下载 → 自带 API 密钥**修改并重新保存，再点**重新核对**。
+- 看到提示要求到“设置 → 网络与下载”中修正地址：到**设置 → 网络与下载 → 自带 API 密钥**修改并重新保存，再点**重新核对**。
 - 看到“未能核对配置”：检查设置和 Windows 凭据管理器是否可用，修正后再点**重新核对**。
 - **重新核对**会结束之前还在等待的确认。同一配置仍核对成功时，尚未发出的文字可以保留；配置变了或核对失败（系统凭据库暂时不可用除外）时，外发草稿会被清除。Windows 确认框还开着时，不要点重新核对。
 - 如果本地对话里有折叠的摘要卡片，可以点**用这份摘要预览自带 API**把摘要放进外发输入框；本地聊天正在发送消息、等待回复或整理摘要时该按钮会禁用，请等这项本地操作结束。已有另一份外发草稿时会先问你**保留外发草稿**还是**替换为摘要**；本地输入框的内容不受影响，也不会自动发送。如果外发输入框为空但仍带有此前风险提示，Plinth 会说明输入框为空，并提供**保留此前风险提示**或**用摘要替换并清除提示**；只有核对成功后才会用所选摘要替换并清除该提示，这不会撤销之前的请求。如果该提示打开期间此前的风险提示已解除，会改为待确认的摘要预览提示，提供**取消**或**继续核对摘要**；不会自动预览或发送，本地聊天草稿仍保留在本机。
@@ -162,7 +163,8 @@
 
 | 你做了什么 | 结果 | 接下来怎么做 |
 | --- | --- | --- |
-| 页面明确提示已在发出前取消、没有发出（例如在 Windows 确认框点**取消 / Cancel**或关闭确认框，或点**取消或停止等待**后得到该结果） | 以页面的明确结果为准：本次没有发出；文字保留 | 改好后重新点**核对后发送**，仍要重新核对并再次在确认框点发送。 |
+| Windows 确认框已打开，你在尚未点**发送 / Send**前点**取消 / Cancel**或关闭确认框 | 这会取消本次弹窗确认。只有页面明确提示本次已在交接前取消且没有发出时，才可称本次未发送。 | 改好后重新点**核对后发送**，并在新的确认框中再次核对、点**发送 / Send**。 |
+| 页面可操作时，你点**取消或停止等待**（例如在 Windows 确认框打开前，或确认框关闭后仍在等待时） | 这会停止页面等待；确认框打开时请在框内点**取消 / Cancel**或关闭确认框。点了**发送 / Send**后，停止不能保证撤回。只有页面明确提示本次已在交接前取消且没有发出时，才可称本次未发送；否则服务可能已收到消息。 | 等页面明确结果。若页面提示已停止等待或结果不确定，请先查服务商记录再决定是否重发。 |
 | 页面提示配置已变更或确认已过期 | 本次未发出 | 点**重新核对**后再手动重试。 |
 | 页面提示已停止等待、交接后未获得可用回复，或结果不确定、无法确认是否已发送 | 服务**可能已经收到**，无法确认未收到 | **先查服务商的使用记录或请求记录**，确认没到达前不要重发。确认没到达后，检查文字和配置，必要时点**重新核对**，再点**核对后发送**并重新在确认框点发送。 |
 | 页面明确提示准备失败、没有发出 | 没有发出 | 修正后手动重试，仍需重新核对并在 Windows 确认框中点发送。 |
