@@ -1870,6 +1870,35 @@ test('S3 same-node status retains independent prior risk after late false while 
 });
 
 test('Stop handed-off first ticket, same-text explicit new ticket succeeds once, and late old review never enters history or next-round selection', async () => {
+  const hasDisabledAttribute = (tag) => {
+    if (!tag) return false;
+    const attrs = String(tag).replace(/^<\s*button\b/i, '').replace(/\/?>$/, '');
+    let i = 0;
+    while (i < attrs.length) {
+      while (i < attrs.length && /\s/.test(attrs[i])) i += 1;
+      if (i >= attrs.length) break;
+      if (attrs[i] === '/') { i += 1; continue; }
+      const nameStart = i;
+      while (i < attrs.length && !/[\s=/>]/.test(attrs[i])) i += 1;
+      const name = attrs.slice(nameStart, i).toLowerCase();
+      while (i < attrs.length && /\s/.test(attrs[i])) i += 1;
+      if (attrs[i] === '=') {
+        i += 1;
+        while (i < attrs.length && /\s/.test(attrs[i])) i += 1;
+        if (attrs[i] === '"' || attrs[i] === "'") {
+          const quote = attrs[i];
+          i += 1;
+          while (i < attrs.length && attrs[i] !== quote) i += 1;
+          if (i < attrs.length) i += 1;
+        } else {
+          while (i < attrs.length && !/[\s>]/.test(attrs[i])) i += 1;
+        }
+      }
+      if (name === 'disabled') return true;
+    }
+    return false;
+  };
+
   // Synthetic fake DOM/in-memory bridge only: no real POST, network, IPC, WebView,
   // credentials or timers. Both arrival orders for the delayed old review are covered.
   for (const oldFirst of [false, true]) {
@@ -1905,25 +1934,46 @@ test('Stop handed-off first ticket, same-text explicit new ticket succeeds once,
     };
     const active = await openPreview('en', handler);
     await flush();
+    const currentButtonTag = (id) => {
+      const match = new RegExp(`<button\\b[^>]*\\bid=["']${id}["'][^>]*>`, 'i').exec(active.html);
+      return match ? match[0] : null;
+    };
+    const clickEnabled = (id, btn, what) => {
+      assert.ok(btn, `${label}: ${what} button object exists`);
+      const tag = currentButtonTag(id);
+      assert.ok(tag, `${label}: ${what} current button markup exists`);
+      const markupDisabled = hasDisabledAttribute(tag);
+      const effectiveDisabled = btn.disabled === true || (btn.disabled !== false && markupDisabled);
+      assert.equal(effectiveDisabled, false, `${label}: ${what} current button is enabled before click (no disabled attribute/property)`);
+      let dispatched = 0;
+      const onClick = () => { dispatched += 1; };
+      btn.addEventListener('click', onClick);
+      try {
+        btn.click();
+      } finally {
+        btn.removeEventListener('click', onClick);
+      }
+      assert.equal(dispatched, 1, `${label}: ${what} actual target click dispatched exactly once`);
+    };
     const sameQuestion = '同文本重发问题 appears exactly once';
     const nextQuestion = '下一轮默认无历史问题';
     const beforeStart = calls.length;
 
     typeInBox(active, sameQuestion);
-    active.button.click();
+    clickEnabled('byok-review', active.button, 'round 1 Review');
     await flush();
     assert.deepEqual(state.versions, ['opaque-version-1'], `${label}: first review read one fresh version`);
     assert.deepEqual(state.prepares, [sameQuestion], `${label}: first ticket prepared the shared explicit text`);
     assert.deepEqual(state.reviews, ['ticket-1'], `${label}: first ticket reached review and is handed off`);
     assert.equal(active.html.includes(en['chat.turn_wait']), true, `${label}: first ticket is waiting after handoff`);
 
-    active.button.click(); // public Stop while old review remains pending
+    clickEnabled('byok-review', active.button, 'Stop on handed-off first ticket'); // public Stop while old review remains pending
     await flush();
     assert.deepEqual(state.cancels, ['ticket-1'], `${label}: Stop cancels the first ticket only`);
     assert.equal(active.html.includes(en['chat.turn_stopped']), true, `${label}: Stop visibly marks the handed-off ticket stopped`);
     assert.equal(active.box.value, sameQuestion, `${label}: Stop keeps the same editable text`);
 
-    active.button.click(); // explicit same-text new Review, no automatic retry
+    clickEnabled('byok-review', active.button, 'explicit same-text new Review'); // explicit same-text new Review, no automatic retry
     await flush();
     assert.deepEqual(state.prepares, [sameQuestion, sameQuestion], `${label}: both tickets carry the same text`);
     assert.deepEqual(state.versions, ['opaque-version-1', 'opaque-version-2'], `${label}: second ticket uses a fresh version`);
@@ -1982,7 +2032,7 @@ test('Stop handed-off first ticket, same-text explicit new ticket succeeds once,
       const match = active.html.match(/<pre\b[^>]*\bid="byok-round-preview-text"[^>]*>([\s\S]*?)<\/pre>/);
       return match ? decodeHtml(match[1]) : null;
     };
-    active.previewButton.click();
+    clickEnabled('byok-round-preview', active.previewButton, 'next-round default Preview');
     await flush();
     assert.equal(previewText(), nextQuestion, `${label}: default next-round preview is current text only`);
     assert.equal(calls.length, beforePreview, `${label}: default preview sends no request`);
