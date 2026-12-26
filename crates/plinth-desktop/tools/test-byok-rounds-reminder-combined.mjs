@@ -610,11 +610,14 @@ test('cancelled selected previous round keeps draft, preview and tick; rewriting
       const match = new RegExp(`<button\\b[^>]*\\bid=["']${id}["'][^>]*>`, 'i').exec(active.html);
       return match ? match[0] : null;
     };
+    const buttonDisabledNow = (btn, tag) => (
+      typeof btn?.disabled === 'boolean' ? btn.disabled : hasDisabledAttribute(tag)
+    );
     const clickEnabled = (id, btn, label) => {
       assert.ok(btn, `${lang}: ${label} button object exists`);
       const tag = buttonTag(id);
       assert.ok(tag, `${lang}: ${label} button markup exists`);
-      assert.equal(hasDisabledAttribute(tag), false, `${lang}: ${label} button is enabled before real click`);
+      assert.equal(buttonDisabledNow(btn, tag), false, `${lang}: ${label} button is enabled before real click`);
       let dispatched = 0;
       const onClick = () => { dispatched += 1; };
       btn.addEventListener('click', onClick);
@@ -727,5 +730,128 @@ test('cancelled selected previous round keeps draft, preview and tick; rewriting
     const afterFinalReview = calls.length;
     await flush();
     assert.equal(calls.length, afterFinalReview, `${lang}: no automatic retry after rewritten reconfirmation completes`);
+  }
+
+  for (const lang of ['en', 'zh-CN']) {
+    const catalog = lang === 'en' ? en : zh;
+    resetFixture();
+    const state = createRoundHandler(profileA);
+    let reviewSeq = 0;
+    state.reviewImpl = async () => {
+      reviewSeq += 1;
+      if (reviewSeq === 1) return ANSWER_ONE;
+      if (reviewSeq === 2) throw 'byok_cancelled';
+      if (reviewSeq === 3) return FINAL_ANSWER;
+      throw new Error(`unexpected review ${reviewSeq}`);
+    };
+    state.cancelImpl = async () => { throw new Error('cancel_turn must not be called by a byok_cancelled review rejection'); };
+    const active = await openPreview(lang, state.handler);
+    const currentButtonTag = (id) => {
+      const match = new RegExp(`<button\\b[^>]*\\bid=["']${id}["'][^>]*>`, 'i').exec(active.html);
+      return match ? match[0] : null;
+    };
+    const buttonDisabledNow = (id, btn) => {
+      const tag = currentButtonTag(id);
+      assert.ok(tag, `${lang}: ${id} button markup exists`);
+      return typeof btn?.disabled === 'boolean' ? btn.disabled : hasDisabledAttribute(tag);
+    };
+    const clickEnabled = (id, btn, what) => {
+      assert.ok(btn, `${lang}: ${what} button object exists`);
+      assert.equal(buttonDisabledNow(id, btn), false, `${lang}: ${what} button is enabled before real click`);
+      let dispatched = 0;
+      const onClick = () => { dispatched += 1; };
+      btn.addEventListener('click', onClick);
+      try { btn.click(); } finally { btn.removeEventListener('click', onClick); }
+      assert.equal(dispatched, 1, `${lang}: ${what} actual target click dispatched exactly once`);
+    };
+
+    // Prepare the same cancelled selected-previous state in a fresh reset.
+    typeInBox(active, ASK_ONE);
+    clickEnabled('byok-review', active.button, 'clear-path round 1 Review');
+    await flush();
+    assert.deepEqual(state.versions, ['opaque-version-1'], `${lang}: clear-path round 1 reads one opaque version`);
+    assert.equal(state.prepared.length, 1, `${lang}: clear-path round 1 prepares once`);
+    assert.equal(state.prepared[0].text, ASK_ONE, `${lang}: clear-path round 1 prepares only its draft`);
+    typeInBox(active, OLD_DRAFT);
+    togglePrevious(active, true);
+    const cancelledPreview = previewText(active);
+    assert.equal(cancelledPreview, combined(OLD_DRAFT), `${lang}: clear-path cancelled preview equals first Q&A plus old draft exactly`);
+    clickEnabled('byok-review', active.button, 'clear-path selected cancelled Review');
+    await flush();
+    assert.deepEqual(state.versions, ['opaque-version-1', 'opaque-version-2'], `${lang}: clear-path cancelled attempt reads fresh version`);
+    assert.equal(state.prepared.length, 2, `${lang}: clear-path cancelled attempt prepares once`);
+    assert.equal(state.prepared[1].text, cancelledPreview, `${lang}: clear-path cancelled ticket text matches selected preview`);
+    assert.equal(state.reviews.length, 2, `${lang}: clear-path cancelled attempt reviews once`);
+    assert.equal(state.cancels.length, 0, `${lang}: clear-path cancelled attempt calls no cancel`);
+    assert.equal(active.box.value, OLD_DRAFT, `${lang}: clear-path old draft retained after cancellation`);
+    assert.equal(active.checkbox?.checked, true, `${lang}: clear-path previous checkbox stays checked after cancellation`);
+    assert.equal(previewText(active), cancelledPreview, `${lang}: clear-path shown preview retained after cancellation`);
+
+    // Clear the draft: live Preview disabled, old preview invalidated, no fake click on disabled Preview.
+    typeInBox(active, '');
+    assert.equal(active.box.value, '', `${lang}: clear-path box is empty after clearing`);
+    assert.equal(active.checkbox?.checked, true, `${lang}: clear-path checkbox stays checked after clearing`);
+    assert.equal(previewText(active), null, `${lang}: clear-path clearing invalidates old preview`);
+    assert.equal(active.html.includes('id="byok-round-preview-text"'), false, `${lang}: clear-path old preview node removed`);
+    assert.ok(active.previewButton, `${lang}: clear-path Preview button object still exists`);
+    assert.equal(active.previewButton.disabled, true, `${lang}: clear-path clearing makes live Preview button disabled`);
+    assert.equal(buttonDisabledNow('byok-round-preview', active.previewButton), true, `${lang}: clear-path live boolean priority reports disabled Preview`);
+    assert.equal(state.prepared.length, 2, `${lang}: clear-path clearing adds no prepare`);
+    assert.equal(state.reviews.length, 2, `${lang}: clear-path clearing adds no review`);
+
+    // Click the real, enabled Review while empty: zero bridge calls, no old text restoration.
+    const beforeEmptyReview = calls.length;
+    clickEnabled('byok-review', active.button, 'clear-path post-clear empty Review');
+    await flush();
+    assert.equal(calls.length, beforeEmptyReview, `${lang}: clear-path Review while empty makes zero bridge calls`);
+    assert.deepEqual(state.versions, ['opaque-version-1', 'opaque-version-2'], `${lang}: clear-path empty Review reads no new version`);
+    assert.equal(state.prepared.length, 2, `${lang}: clear-path empty Review prepares nothing`);
+    assert.equal(state.reviews.length, 2, `${lang}: clear-path empty Review reviews nothing`);
+    assert.equal(active.box.value, '', `${lang}: clear-path empty Review leaves box empty`);
+    assert.equal(previewText(active), null, `${lang}: clear-path empty Review leaves old preview absent`);
+    assert.equal(active.html.includes(OLD_DRAFT), false, `${lang}: clear-path does not auto restore old draft text`);
+    assert.equal(active.html.includes(NEW_DRAFT), false, `${lang}: clear-path does not auto fill new draft text`);
+    noSendOrSettings();
+
+    // Type nonempty new text: live Preview enabled again; explicit preview and fresh ticket remain strict.
+    typeInBox(active, NEW_DRAFT);
+    assert.equal(active.box.value, NEW_DRAFT, `${lang}: clear-path new text entered`);
+    assert.equal(active.checkbox?.checked, true, `${lang}: clear-path checkbox still checked after refill`);
+    assert.equal(previewText(active), null, `${lang}: clear-path refill does not resurrect old preview`);
+    assert.equal(active.previewButton.disabled, false, `${lang}: clear-path nonempty refill live-enables Preview button`);
+    assert.equal(buttonDisabledNow('byok-round-preview', active.previewButton), false, `${lang}: clear-path live boolean priority reports enabled Preview`);
+    assert.equal(calls.length, beforeEmptyReview, `${lang}: clear-path typing makes zero bridge calls`);
+    clickEnabled('byok-round-preview', active.previewButton, 'clear-path explicit Preview this round');
+    const clearPreview = previewText(active);
+    assert.equal(clearPreview, combined(NEW_DRAFT), `${lang}: clear-path fresh preview equals first Q&A plus new text exactly`);
+    assert.equal(clearPreview.includes(OLD_DRAFT), false, `${lang}: clear-path fresh preview has no old text`);
+    assert.equal(clearPreview.includes('LOCAL-HISTORY-MUST-STAY-OUTSIDE'), false, `${lang}: clear-path fresh preview excludes local history`);
+    assert.equal(clearPreview.includes(localDraft), false, `${lang}: clear-path fresh preview excludes local draft`);
+    assert.equal(calls.length, beforeEmptyReview, `${lang}: clear-path explicit preview makes zero bridge calls`);
+
+    clickEnabled('byok-review', active.button, 'clear-path reconfirm Review');
+    await flush();
+    assert.deepEqual(state.versions, ['opaque-version-1', 'opaque-version-2', 'opaque-version-3'], `${lang}: clear-path reconfirmation reads fresh version 3`);
+    assert.equal(state.prepared.length, 3, `${lang}: clear-path reconfirmation prepares once`);
+    assert.equal(state.reviews.length, 3, `${lang}: clear-path reconfirmation reviews once`);
+    assert.equal(state.cancels.length, 0, `${lang}: clear-path reconfirmation calls no cancel`);
+    const clearPrepare = state.prepared[2];
+    assert.equal(clearPrepare.text, clearPreview, `${lang}: clear-path new ticket text equals shown fresh preview`);
+    assert.equal(clearPrepare.text, combined(NEW_DRAFT), `${lang}: clear-path new ticket contains only first Q&A plus new text`);
+    assert.equal(clearPrepare.text.includes(OLD_DRAFT), false, `${lang}: clear-path new ticket has no old text`);
+    assert.equal(clearPrepare.text.includes('LOCAL-HISTORY-MUST-STAY-OUTSIDE'), false, `${lang}: clear-path new ticket excludes local history`);
+    assert.equal(clearPrepare.text.includes(localDraft), false, `${lang}: clear-path new ticket excludes local draft`);
+    assert.equal(clearPrepare.expectedVersion, 'opaque-version-3', `${lang}: clear-path new ticket binds exactly version 3`);
+    assert.equal(clearPrepare.keyRef, profileA.keyRef, `${lang}: clear-path new ticket keeps profile keyRef`);
+    assert.equal(new Set(state.prepared.map((p) => p.ticket)).size, 3, `${lang}: clear-path all three tickets are distinct`);
+    assert.equal(state.reviews[2], clearPrepare.ticket, `${lang}: clear-path third review uses the third ticket`);
+    assert.equal(state.reviews.filter((id) => id === clearPrepare.ticket).length, 1, `${lang}: clear-path third ticket reviewed exactly once`);
+    assert.equal(active.html.includes(FINAL_ANSWER), true, `${lang}: clear-path final answer rendered`);
+    assert.equal(chat.draftText(), localDraft, `${lang}: clear-path local draft untouched`);
+    assert.deepEqual(S.chat.messages, [localHistory], `${lang}: clear-path local history untouched`);
+    noSendOrSettings();
+    const afterClearPathFinal = calls.length;
+    await flush();
+    assert.equal(calls.length, afterClearPathFinal, `${lang}: clear-path no automatic retry after reconfirmation completes`);
   }
 });
