@@ -1868,3 +1868,140 @@ test('S3 same-node status retains independent prior risk after late false while 
   await flush();
   assert.equal(active.box.value, '');
 });
+
+test('Stop handed-off first ticket, same-text explicit new ticket succeeds once, and late old review never enters history or next-round selection', async () => {
+  // Synthetic fake DOM/in-memory bridge only: no real POST, network, IPC, WebView,
+  // credentials or timers. Both arrival orders for the delayed old review are covered.
+  for (const oldFirst of [false, true]) {
+    const label = oldFirst ? 'old-before-new' : 'new-before-old';
+    resetFixture();
+    const oldReview = deferred();
+    const newReview = deferred();
+    const oldCancel = deferred();
+    const state = { prepares: [], versions: [], reviews: [], cancels: [] };
+    let ticketSeq = 0;
+    handler = async (cmd, req) => {
+      if (cmd === 'byok_get' || cmd === 'byok_check_target') return profileA;
+      if (cmd === 'byok_prepare_turn') {
+        state.prepares.push(req.text);
+        state.versions.push(req.expectedVersion);
+        ticketSeq += 1;
+        return `ticket-${ticketSeq}`;
+      }
+      if (cmd === 'byok_review_turn') {
+        assert.deepEqual(Object.keys(req || {}), ['id']);
+        state.reviews.push(req.id);
+        if (req.id === 'ticket-1') return oldReview.promise;
+        if (req.id === 'ticket-2') return newReview.promise;
+        throw new Error('unexpected review ticket ' + req.id);
+      }
+      if (cmd === 'byok_cancel_turn') {
+        assert.deepEqual(Object.keys(req || {}), ['id']);
+        assert.equal(req.id, 'ticket-1', `${label}: Stop must cancel only the first ticket`);
+        state.cancels.push(req.id);
+        return oldCancel.promise;
+      }
+      throw new Error('unexpected bridge call ' + cmd);
+    };
+    const active = await openPreview('en', handler);
+    await flush();
+    const sameQuestion = '同文本重发问题 appears exactly once';
+    const nextQuestion = '下一轮默认无历史问题';
+    const beforeStart = calls.length;
+
+    typeInBox(active, sameQuestion);
+    active.button.click();
+    await flush();
+    assert.deepEqual(state.versions, ['opaque-version-1'], `${label}: first review read one fresh version`);
+    assert.deepEqual(state.prepares, [sameQuestion], `${label}: first ticket prepared the shared explicit text`);
+    assert.deepEqual(state.reviews, ['ticket-1'], `${label}: first ticket reached review and is handed off`);
+    assert.equal(active.html.includes(en['chat.turn_wait']), true, `${label}: first ticket is waiting after handoff`);
+
+    active.button.click(); // public Stop while old review remains pending
+    await flush();
+    assert.deepEqual(state.cancels, ['ticket-1'], `${label}: Stop cancels the first ticket only`);
+    assert.equal(active.html.includes(en['chat.turn_stopped']), true, `${label}: Stop visibly marks the handed-off ticket stopped`);
+    assert.equal(active.box.value, sameQuestion, `${label}: Stop keeps the same editable text`);
+
+    active.button.click(); // explicit same-text new Review, no automatic retry
+    await flush();
+    assert.deepEqual(state.prepares, [sameQuestion, sameQuestion], `${label}: both tickets carry the same text`);
+    assert.deepEqual(state.versions, ['opaque-version-1', 'opaque-version-2'], `${label}: second ticket uses a fresh version`);
+    assert.deepEqual(state.reviews, ['ticket-1', 'ticket-2'], `${label}: old and new tickets are distinct`);
+    assert.deepEqual(state.cancels, ['ticket-1'], `${label}: only the old ticket was targeted for cancel`);
+    assert.equal(active.html.includes(en['chat.turn_wait']), true, `${label}: new ticket is waiting`);
+    const expectedCommands = [
+      'byok_get_turn_version', 'byok_prepare_turn', 'byok_review_turn',
+      'byok_cancel_turn',
+      'byok_get_turn_version', 'byok_prepare_turn', 'byok_review_turn',
+    ];
+    assert.deepEqual(calls.slice(beforeStart).map(([cmd]) => cmd), expectedCommands,
+      `${label}: explicit Stop/Re-review call order uses fresh version and distinct tickets`);
+    const callsAfterNewReviewStarts = calls.length;
+
+    if (oldFirst) {
+      oldReview.resolve(oldSuccessAnswer);
+      await flush();
+      assert.equal(active.html.includes(oldSuccessAnswer), false, `${label}: late old answer cannot surface before new success`);
+      assert.equal(active.html.includes(newAnswer), false, `${label}: new review is still pending`);
+      assert.equal(active.html.includes('id="byok-use-previous"'), false, `${label}: old reply must not silently complete a round`);
+      assert.equal(active.html.includes(en['chat.turn_wait']), true, `${label}: new review still waits after old resolution`);
+      assert.equal(calls.length, callsAfterNewReviewStarts, `${label}: old resolution makes no bridge call`);
+      newReview.resolve(newAnswer);
+    } else {
+      newReview.resolve(newAnswer);
+      await flush();
+      assert.equal(active.html.includes(newAnswer), true, `${label}: explicit new reply is shown`);
+      assert.equal(active.html.includes(oldSuccessAnswer), false, `${label}: old reply has not surfaced yet`);
+      assert.equal(active.html.includes(en['chat.turn_reply']), true, `${label}: new reply status is shown`);
+      oldReview.resolve(oldSuccessAnswer);
+    }
+    await flush();
+    assert.equal(active.html.includes(newAnswer), true, `${label}: new answer remains visible`);
+    assert.equal(active.html.includes(oldSuccessAnswer), false, `${label}: late old success never surfaces`);
+    assert.equal(active.html.includes(en['chat.turn_reply']), true, `${label}: new reply status remains`);
+    assert.equal(calls.length, callsAfterNewReviewStarts, `${label}: late old reply makes no bridge call or automatic retry`);
+
+    oldCancel.resolve(false);
+    await flush();
+    assert.equal(calls.length, callsAfterNewReviewStarts, `${label}: late cancel receipt makes no bridge call`);
+    assert.equal(active.html.includes(en['chat.turn_reply']), true, `${label}: late old cancel receipt cannot overwrite new reply status`);
+    assert.equal(active.html.includes(oldSuccessAnswer), false, `${label}: late cancel receipt cannot surface old answer`);
+    assert.equal(state.reviews.length, 2, `${label}: no automatic review retry`);
+    assert.equal(state.prepares.length, 2, `${label}: no automatic prepare retry`);
+    assert.equal(state.cancels.length, 1, `${label}: late callbacks cancel no extra ticket`);
+    assert.equal(noSendOrSettings(), true, `${label}: no chat_send or settings command`);
+    assert.deepEqual(S.chat.messages, [localHistory], `${label}: old reply never enters local history`);
+    assert.equal(chat.draftText(), localDraft, `${label}: local draft stays local`);
+
+    typeInBox(active, nextQuestion);
+    assert.ok(active.checkbox, `${label}: exactly one new completed round offers previous selection`);
+    assert.equal(active.checkbox.checked, false, `${label}: previous round unchecked by default`);
+    const beforePreview = calls.length;
+    const previewText = () => {
+      const match = active.html.match(/<pre\b[^>]*\bid="byok-round-preview-text"[^>]*>([\s\S]*?)<\/pre>/);
+      return match ? decodeHtml(match[1]) : null;
+    };
+    active.previewButton.click();
+    await flush();
+    assert.equal(previewText(), nextQuestion, `${label}: default next-round preview is current text only`);
+    assert.equal(calls.length, beforePreview, `${label}: default preview sends no request`);
+    active.checkbox.checked = true;
+    active.checkbox.dispatchEvent(new Event('change'));
+    await flush();
+    const selected = previewText();
+    const expectedSelected = `Previous round (selected Q&A)\nUser:\n${sameQuestion}\nAssistant:\n${newAnswer}\nCurrent message (round 2):\n${nextQuestion}`;
+    assert.equal(selected, expectedSelected,
+      `${label}: explicit checkbox shows only the new round with round 2 numbering, proving no old round entered history`);
+    assert.equal(selected.split(sameQuestion).length - 1, 1, `${label}: corresponding question appears once`);
+    assert.equal(selected.split(newAnswer).length - 1, 1, `${label}: new answer appears once`);
+    assert.equal(selected.includes(oldSuccessAnswer), false, `${label}: old answer never appears in selected preview`);
+    assert.equal(active.html.includes(oldSuccessAnswer), false, `${label}: old answer is absent from the whole visible page`);
+    assert.equal(calls.length, beforePreview, `${label}: preview and explicit checkbox selection send no request`);
+    await flush(10);
+    assert.equal(calls.length, beforePreview, `${label}: no automatic retry after preview or selection`);
+    assert.deepEqual(calls.slice(beforeStart).map(([cmd]) => cmd), expectedCommands,
+      `${label}: complete visible command sequence has no hidden extra calls`);
+    assert.deepEqual(S.chat.messages, [localHistory], `${label}: old reply still absent from local history after next-round preview`);
+  }
+});
