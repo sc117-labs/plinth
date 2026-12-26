@@ -511,3 +511,221 @@ test('target switch while a selected-previous reconfirmation is pending keeps B 
     }
   }
 });
+
+
+test('cancelled selected previous round keeps draft, preview and tick; rewriting invalidates old preview and binds a fresh ticket to only first-round Q&A plus new text', async () => {
+
+  const hasDisabledAttribute = (tag) => {
+    if (!tag) return false;
+    const attrs = String(tag).replace(/^<\s*button\b/i, '').replace(/\/?>$/, '');
+    let i = 0;
+    while (i < attrs.length) {
+      while (i < attrs.length && /\s/.test(attrs[i])) i += 1;
+      if (i >= attrs.length) break;
+      if (attrs[i] === '/') { i += 1; continue; }
+      const nameStart = i;
+      while (i < attrs.length && !/[\s=/>]/.test(attrs[i])) i += 1;
+      const name = attrs.slice(nameStart, i).toLowerCase();
+      while (i < attrs.length && /\s/.test(attrs[i])) i += 1;
+      if (attrs[i] === '=') {
+        i += 1;
+        while (i < attrs.length && /\s/.test(attrs[i])) i += 1;
+        if (attrs[i] === '"' || attrs[i] === "'") {
+          const quote = attrs[i];
+          i += 1;
+          while (i < attrs.length && attrs[i] !== quote) i += 1;
+          if (i < attrs.length) i += 1;
+        } else {
+          while (i < attrs.length && !/[\s>]/.test(attrs[i])) i += 1;
+        }
+      }
+      if (name === 'disabled') return true;
+    }
+    return false;
+  };
+
+  // Persistent disabled counterexample: a wrong matcher must fail the new test, and a disabled
+  // target must receive zero click dispatches.
+  const guardButton = new EventTarget();
+  let guardDispatches = 0;
+  const guardListener = () => { guardDispatches += 1; };
+  guardButton.addEventListener('click', guardListener);
+  if (!hasDisabledAttribute('<button disabled>')) guardButton.dispatchEvent(new Event('click'));
+  guardButton.removeEventListener('click', guardListener);
+  assert.equal(guardDispatches, 0, 'persistent disabled counterexample: disabled target click dispatch stays zero');
+  for (const tag of [
+    '<button disabled>',
+    '<button disabled="disabled">',
+    "<button disabled='disabled'>",
+    '<button class="btn" disabled=disabled>',
+    '<button DISABLED>',
+  ]) {
+    assert.equal(hasDisabledAttribute(tag), true, 'persistent disabled guard: standalone disabled attribute detected');
+  }
+  for (const tag of [
+    '<button>',
+    '<button aria-disabled="true">',
+    '<button data-disabled="true">',
+    '<button class="disabled">',
+    '<button title="foo disabled bar">',
+    '<button data-x="disabled">',
+  ]) {
+    assert.equal(hasDisabledAttribute(tag), false, 'persistent disabled guard: non-disabled attributes ignored');
+  }
+  const ASK_ONE = 'ALPHA_ONLY_ASK_MARKER_111';
+  const ANSWER_ONE = 'BRAVO_ONLY_ANSWER_MARKER_222';
+  const OLD_DRAFT = 'CHARLIE_ONLY_OLD_DRAFT_MARKER_333';
+  const NEW_DRAFT = 'DELTA_ONLY_NEW_DRAFT_MARKER_444';
+  const FINAL_ANSWER = 'ECHO_ONLY_FINAL_ANSWER_MARKER_555';
+  const uniqueMarkers = [ASK_ONE, ANSWER_ONE, OLD_DRAFT, NEW_DRAFT, FINAL_ANSWER];
+  for (let i = 0; i < uniqueMarkers.length; i += 1) {
+    for (let j = i + 1; j < uniqueMarkers.length; j += 1) {
+      assert.equal(uniqueMarkers[i].includes(uniqueMarkers[j]), false, 'fixture markers are mutually non-containing');
+      assert.equal(uniqueMarkers[j].includes(uniqueMarkers[i]), false, 'fixture markers are mutually non-containing');
+    }
+  }
+  const combined = (draft) => (
+    'Previous round (selected Q&A)\n' +
+    `User:\n${ASK_ONE}\n` +
+    `Assistant:\n${ANSWER_ONE}\n` +
+    `Current message (round 2):\n${draft}`
+  );
+
+  for (const lang of ['en', 'zh-CN']) {
+    const catalog = lang === 'en' ? en : zh;
+    resetFixture();
+    const state = createRoundHandler(profileA);
+    let reviewSeq = 0;
+    state.reviewImpl = async () => {
+      reviewSeq += 1;
+      if (reviewSeq === 1) return ANSWER_ONE;
+      if (reviewSeq === 2) throw 'byok_cancelled';
+      if (reviewSeq === 3) return FINAL_ANSWER;
+      throw new Error(`unexpected review ${reviewSeq}`);
+    };
+    state.cancelImpl = async () => { throw new Error('cancel_turn must not be called by a byok_cancelled review rejection'); };
+    const active = await openPreview(lang, state.handler);
+
+    const buttonTag = (id) => {
+      const match = new RegExp(`<button\\b[^>]*\\bid=["']${id}["'][^>]*>`, 'i').exec(active.html);
+      return match ? match[0] : null;
+    };
+    const clickEnabled = (id, btn, label) => {
+      assert.ok(btn, `${lang}: ${label} button object exists`);
+      const tag = buttonTag(id);
+      assert.ok(tag, `${lang}: ${label} button markup exists`);
+      assert.equal(hasDisabledAttribute(tag), false, `${lang}: ${label} button is enabled before real click`);
+      let dispatched = 0;
+      const onClick = () => { dispatched += 1; };
+      btn.addEventListener('click', onClick);
+      try {
+        btn.click();
+      } finally {
+        btn.removeEventListener('click', onClick);
+      }
+      assert.equal(dispatched, 1, `${lang}: ${label} actual target click dispatched exactly once`);
+    };
+
+    // Complete round 1 on target A with unique markers.
+    assert.ok(active.box, `${lang}: BYOK textarea rendered`);
+    typeInBox(active, ASK_ONE);
+    clickEnabled('byok-review', active.button, 'round 1 Review');
+    await flush();
+    assert.deepEqual(state.versions, ['opaque-version-1'], `${lang}: round 1 reads one opaque version`);
+    assert.equal(state.prepared.length, 1, `${lang}: round 1 prepares once`);
+    assert.equal(state.prepared[0].text, ASK_ONE, `${lang}: first round prepares only its draft`);
+    assert.equal(state.reviews.length, 1, `${lang}: round 1 reviews once`);
+    assert.equal(state.reviews[0], state.prepared[0].ticket, `${lang}: round 1 reviews its ticket`);
+    assert.equal(active.html.includes(ANSWER_ONE), true, `${lang}: first answer rendered`);
+    assert.ok(active.checkbox, `${lang}: previous-round checkbox offered`);
+
+    // Round 2: explicitly select previous round, preview it, then simulate pre-handoff cancellation.
+    typeInBox(active, OLD_DRAFT);
+    togglePrevious(active, true);
+    const firstPreview = previewText(active);
+    assert.equal(firstPreview, combined(OLD_DRAFT), `${lang}: initial selected preview equals first Q&A plus old draft exactly`);
+    assert.equal(firstPreview.includes(ASK_ONE) && firstPreview.includes(ANSWER_ONE), true, `${lang}: initial selected preview includes first round`);
+    assert.equal(firstPreview.includes(NEW_DRAFT), false, `${lang}: initial selected preview excludes new draft marker`);
+    clickEnabled('byok-review', active.button, 'round 2 selected Review');
+    await flush();
+    assert.deepEqual(state.versions, ['opaque-version-1', 'opaque-version-2'], `${lang}: cancelled attempt reads one fresh version`);
+    assert.equal(state.prepared.length, 2, `${lang}: cancelled attempt prepares once`);
+    assert.equal(state.prepared[1].text, firstPreview, `${lang}: cancelled attempt prepares the selected preview text`);
+    assert.equal(state.prepared[1].expectedVersion, 'opaque-version-2', `${lang}: cancelled ticket binds fresh version`);
+    assert.equal(state.reviews.length, 2, `${lang}: cancelled attempt reviews once`);
+    assert.equal(state.reviews[1], state.prepared[1].ticket, `${lang}: cancelled attempt reviews its ticket`);
+    assert.equal(state.cancels.length, 0, `${lang}: byok_cancelled review rejection makes no cancel_turn call`);
+
+    // Draft, shown preview and previous-round tick are preserved; no automatic retry happens.
+    assert.equal(active.html.includes(catalog['chat.turn_cancelled']), true, `${lang}: explicit pre-handoff cancelled copy shown`);
+    assert.equal(active.html.includes(catalog[REMINDER_KEY]), false, `${lang}: first cancelled attempt does not show prior-uncertain reminder`);
+    assert.equal(active.box.value, OLD_DRAFT, `${lang}: old draft retained after pre-handoff cancellation`);
+    assert.equal(active.checkbox && active.checkbox.checked, true, `${lang}: previous-round checkbox stays checked after cancellation`);
+    assert.equal(previewText(active), firstPreview, `${lang}: shown selected preview retained after cancellation`);
+    assert.equal(chat.draftText(), localDraft, `${lang}: local draft untouched after cancelled attempt`);
+    assert.deepEqual(S.chat.messages, [localHistory], `${lang}: local history untouched after cancelled attempt`);
+    noSendOrSettings();
+    const callsAfterCancel = calls.length;
+    await flush();
+    assert.equal(calls.length, callsAfterCancel, `${lang}: no automatic retry or other call after cancellation`);
+
+    // Rewrite with unrelated new text: old preview must be invalidated, checkbox stays checked.
+    typeInBox(active, NEW_DRAFT);
+    assert.equal(active.box.value, NEW_DRAFT, `${lang}: rewritten text stays in box`);
+    assert.equal(active.checkbox && active.checkbox.checked, true, `${lang}: previous-round checkbox remains checked after rewrite`);
+    assert.equal(previewText(active), null, `${lang}: rewrite invalidates the old preview`);
+    assert.equal(active.html.includes('id="byok-round-preview-text"'), false, `${lang}: old preview node removed from markup`);
+    assert.deepEqual(state.versions, ['opaque-version-1', 'opaque-version-2'], `${lang}: rewrite adds no version`);
+    assert.equal(state.prepared.length, 2, `${lang}: rewrite adds no prepare`);
+    assert.equal(state.reviews.length, 2, `${lang}: rewrite adds no review`);
+
+    // Real click on enabled Review with previous selected but no fresh preview makes zero new bridge calls.
+    const beforeDirectReview = calls.length;
+    clickEnabled('byok-review', active.button, 'post-rewrite direct Review');
+    await flush();
+    assert.equal(calls.length, beforeDirectReview, `${lang}: direct Review without fresh selected preview makes no bridge call`);
+    assert.deepEqual(state.versions, ['opaque-version-1', 'opaque-version-2'], `${lang}: direct Review reads no new version`);
+    assert.equal(state.prepared.length, 2, `${lang}: direct Review prepares nothing`);
+    assert.equal(state.reviews.length, 2, `${lang}: direct Review reviews nothing`);
+    assert.equal(active.box.value, NEW_DRAFT, `${lang}: direct Review keeps rewritten draft`);
+    assert.equal(previewText(active), null, `${lang}: direct Review leaves old preview absent`);
+    noSendOrSettings();
+
+    // Explicit fresh preview contains strictly selected first-round Q&A plus rewritten text, never old text.
+    clickEnabled('byok-round-preview', active.previewButton, 'post-rewrite Preview this round');
+    const rewrittenPreview = previewText(active);
+    assert.equal(rewrittenPreview, combined(NEW_DRAFT), `${lang}: fresh preview contains only selected first-round Q&A and rewritten text`);
+    assert.equal(rewrittenPreview.includes(OLD_DRAFT), false, `${lang}: fresh preview contains no old draft marker`);
+    assert.equal(rewrittenPreview.includes(NEW_DRAFT), true, `${lang}: fresh preview contains new draft marker`);
+    assert.equal(rewrittenPreview.includes(ASK_ONE) && rewrittenPreview.includes(ANSWER_ONE), true, `${lang}: fresh preview contains only selected first round Q&A`);
+    assert.equal(rewrittenPreview.includes('LOCAL-HISTORY-MUST-STAY-OUTSIDE'), false, `${lang}: fresh preview excludes local history`);
+    assert.equal(rewrittenPreview.includes(localDraft), false, `${lang}: fresh preview excludes local draft`);
+    assert.equal(calls.length, beforeDirectReview, `${lang}: explicit fresh preview makes no bridge call`);
+
+    // Explicit Review sends exactly one fresh ticket with exact rewritten preview text and fresh version.
+    clickEnabled('byok-review', active.button, 'post-rewrite reconfirm Review');
+    await flush();
+    assert.deepEqual(state.versions, ['opaque-version-1', 'opaque-version-2', 'opaque-version-3'], `${lang}: rewritten reconfirmation reads exactly one fresh version`);
+    assert.equal(state.prepared.length, 3, `${lang}: rewritten reconfirmation prepares exactly once`);
+    assert.equal(state.reviews.length, 3, `${lang}: rewritten reconfirmation reviews exactly once`);
+    assert.equal(state.cancels.length, 0, `${lang}: no cancel call in rewritten reconfirmation`);
+    const rewrittenPrepare = state.prepared[2];
+    assert.equal(rewrittenPrepare.text, rewrittenPreview, `${lang}: rewritten prepare text equals shown fresh preview exactly`);
+    assert.equal(rewrittenPrepare.text, combined(NEW_DRAFT), `${lang}: rewritten prepare text is only first Q&A plus new text`);
+    assert.equal(rewrittenPrepare.text.includes(OLD_DRAFT), false, `${lang}: rewritten prepare text has no old draft marker`);
+    assert.equal(rewrittenPrepare.text.includes('LOCAL-HISTORY-MUST-STAY-OUTSIDE'), false, `${lang}: rewritten prepare excludes local history`);
+    assert.equal(rewrittenPrepare.text.includes(localDraft), false, `${lang}: rewritten prepare excludes local draft`);
+    assert.equal(rewrittenPrepare.expectedVersion, 'opaque-version-3', `${lang}: rewritten ticket binds exactly fresh version 3`);
+    assert.equal(rewrittenPrepare.keyRef, profileA.keyRef, `${lang}: rewritten ticket keeps profile keyRef`);
+    assert.equal(new Set(state.prepared.map((p) => p.ticket)).size, 3, `${lang}: all three tickets are distinct`);
+    assert.equal(state.reviews[2], rewrittenPrepare.ticket, `${lang}: rewritten review uses the third ticket`);
+    assert.equal(state.reviews.filter((id) => id === rewrittenPrepare.ticket).length, 1, `${lang}: third ticket reviewed exactly once`);
+    assert.equal(active.html.includes(FINAL_ANSWER), true, `${lang}: rewritten final answer rendered`);
+    assert.equal(chat.draftText(), localDraft, `${lang}: local draft untouched after rewritten reconfirmation`);
+    assert.deepEqual(S.chat.messages, [localHistory], `${lang}: local history untouched after rewritten reconfirmation`);
+    noSendOrSettings();
+    const afterFinalReview = calls.length;
+    await flush();
+    assert.equal(calls.length, afterFinalReview, `${lang}: no automatic retry after rewritten reconfirmation completes`);
+  }
+});
