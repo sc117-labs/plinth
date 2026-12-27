@@ -26,8 +26,6 @@ const SILENCE: Duration = Duration::from_secs(600);
 const LIST_LIMIT: Duration = Duration::from_secs(60);
 const LIST_BYTES: usize = 4 * 1024 * 1024;
 const ERROR_BYTES: usize = 64 * 1024;
-/// The slot of the one saved service. The database has room for more.
-const SERVICE_ID: &str = "byok_openai_v1";
 
 impl From<NoService> for Coded {
     fn from(e: NoService) -> Coded {
@@ -44,9 +42,16 @@ pub(super) fn host(service: &Service) -> String {
     Url::parse(&service.base_url).ok().and_then(|u| Some(u.port().map_or(u.host_str()?.to_string(), |p| format!("{}:{p}", u.host_str().unwrap_or_default())))).unwrap_or_default()
 }
 
-/// What a conversation keeps about a service: its name, model and host, never the address or the key.
+/// What a conversation keeps about a service: the random reference it was saved under, the model and the host, never the address or
+/// the key. Saving a service again gives a new reference. It only tells one saved version from another and allows nothing by itself.
 pub(super) fn target(service: &Service, model: Option<String>) -> Target {
-    Target { kind: TargetKind::Service, service_id: Some(SERVICE_ID.into()), model: model.unwrap_or_else(|| service.model.clone()), instance_alias: None, host: Some(host(service)) }
+    Target { kind: TargetKind::Service, service_id: Some(service.key_ref.clone()), model: model.unwrap_or_else(|| service.model.clone()), instance_alias: None, host: Some(host(service)) }
+}
+
+/// Whether this is the service, as it was saved, that the user chose for a conversation. The same host is not enough: another path,
+/// key or scheme can be another account or an open line.
+pub(super) fn is_chosen(service: &Service, target: &Target) -> bool {
+    target.service_id.as_ref() == Some(&service.key_ref) && target.host.as_ref() == Some(&host(service))
 }
 
 /// An address that is only a host gets the usual `/v1`; one with a path is taken as it is. (`describeService` in the page.)

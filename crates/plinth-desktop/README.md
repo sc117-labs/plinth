@@ -133,7 +133,7 @@ the `chats_*` commands of the saved conversations (below),
 and for the 0.1.9 instance definitions (`docs/instances-v1.md`; `src/real/instances.rs`): `instances_list`,
 `instance_create`, `instance_remove`, `instances_start`, `instances_stop`, `instances_restart`, `instance_logs`,
 `quit_app`, and for the monitor and remote access (`src/real/monitor.rs`, `remote.rs`): `metrics_snapshot`, `metrics_history`, `metrics_export_csv`, `remote_status`, `remote_keys`, `remote_enable`, `remote_disable`, `remote_management`, `remote_regenerate`, `firewall_check`, `firewall_open`. Events: `task://progress` (kinds `prepare`, `engine`, `import`), `instance://state`, `log://line`,
-`chat://delta`, `metrics://sample` (not sent while the window is hidden or minimised), `metrics://state`, `metrics://request`. Keys are returned only by `remote_keys`; they are not in `settings_get`, logs, or the diagnostics zip. Every command takes one `req` object (`invoke(cmd, { req })`).
+`chat://delta`, `chats://saved`, `metrics://sample` (not sent while the window is hidden or minimised), `metrics://state`, `metrics://request`. Keys are returned only by `remote_keys`; they are not in `settings_get`, logs, or the diagnostics zip. Every command takes one `req` object (`invoke(cmd, { req })`).
 
 | Module | Job |
 | --- | --- |
@@ -181,6 +181,12 @@ are the host's, and an unknown field is refused. An error is the coded JSON of e
   service; its own model when none is named). In an answer it is what the conversation keeps: `model` and `instance_alias`, or
   `model` and `host`. The page shows that `host` beside the composer,
   and says that the connection is not encrypted when the `baseUrl` of `byok_get` begins with `http:`.
+- `service_id` in a target is the random `keyRef` the service was saved under. Saving a service again, even only with another model, gives
+  a new one, and the conversations that used the old one then fail with `chat_service_changed`, with nothing sent. The page has the
+  user choose the target once more (`chats_set_target`) and needs no other question. The reference is not a secret and allows nothing,
+  but a JSON export has it in it.
+- An imported conversation has `target: null`. Its `imported_target` is only there to be shown: the page must not choose a target from it
+  by itself.
 - A file is `{ name, mime, data }` with standard base64, or `{ message, hash }` for one that a message of the conversation has.
 - Questions without an answer between them (the reply failed or was stopped before a word came) are sent as one message; what is saved
   and shown does not change.
@@ -194,8 +200,10 @@ are the host's, and an unknown field is refused. An error is the coded JSON of e
   there, then apply what is at or after the length the reply already has.
 - When the end of a reply cannot be saved, the last event has `save_error` and no `version`, and the conversation stays busy
   (`chat_busy`) until `chats://saved` brings `{ conversation, reply, version }`.
-- `interrupted` replies, those that were `stopped` and those with `finish_reason: "length"` are the ones to offer "continue" for.
+- `interrupted` replies, those that were `stopped` and those with `finish_reason: "length"` are the ones to offer "continue" for, when they
+  have text. Without any (only thinking, or blank) `chats_continue` fails with `chat_nothing_to_continue`; offer to write it again.
 - A temporary conversation (`temporary: true`) is not in the list and is gone when Plinth quits. Every other command works on it.
+  It is still there when an update could not be installed.
 
 Behaviour worth knowing:
 

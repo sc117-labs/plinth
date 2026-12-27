@@ -554,6 +554,7 @@ codes! {
     ChatNotFound = "chat_not_found" [] WhatWhy;
     ChatChanged = "chat_changed" ["current"] WhatWhy;
     ChatBusy = "chat_busy" [] WhatWhy;
+    ChatNothingToContinue = "chat_nothing_to_continue" [] WhatWhy;
     ChatNoTarget = "chat_no_target" [] WhatWhy;
     ChatNotAccepted = "chat_not_accepted" ["detail"] WhatWhy;
     ChatTooLarge = "chat_too_large" ["size", "limit"] WhatWhy;

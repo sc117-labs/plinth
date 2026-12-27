@@ -30,10 +30,17 @@ enum SendError {
 
 /// The chat request, signed with the local token. Without a token no connection is made at all: the conversation is the user's
 /// content and goes only to a program that proved it is Plinth.
-/// `handed` is set at the moment the request itself goes to the network: before it nothing of the conversation has left.
-async fn send(http: &reqwest::Client, origin: &str, token: Option<&plinth_runtime::local_token::LocalToken>, body: &Value, handed: &AtomicBool) -> Result<reqwest::Response, SendError> {
+/// The proof takes a round trip, in which another start can take the place of the model under the same name, so the model is
+/// looked at once more after it. `handed` is set at the moment the request itself goes to the network: before it nothing of the
+/// conversation has left.
+async fn send(app: &App, origin: &str, inst: &Instance, token: Option<&plinth_runtime::local_token::LocalToken>, body: &Value, handed: &AtomicBool) -> Result<reqwest::Response, SendError> {
     let Some(token) = token else { return Err(SendError::NoToken) };
-    let (_, request) = plinth_runtime::local_peer::prepare_signed(http, origin, token, reqwest::Method::POST, CHAT_COMPLETIONS, Some(body)).await.map_err(SendError::Peer)?;
+    let (_, request) = plinth_runtime::local_peer::prepare_signed(&app.http, origin, token, reqwest::Method::POST, CHAT_COMPLETIONS, Some(body)).await.map_err(SendError::Peer)?;
+    #[cfg(test)]
+    app.cross_test_gate("chat.after_proof").await;
+    if !is_running(app, inst) {
+        return Err(SendError::Changed);
+    }
     handed.store(true, Ordering::SeqCst);
     request.send().await.map_err(|e| SendError::Peer(e.into()))
 }
@@ -261,11 +268,13 @@ async fn chat_dispatch(app: &Arc<App>, inst: &Instance, addr: &str) -> Result<Op
         }
         Some(ChatDispatch { host, run: ad, port: run.port })
     } else { None };
+    if is_running(app, inst) { Ok(dispatch) } else { Err(()) }
+}
+
+/// Whether the model that runs now is still this very start of it.
+fn is_running(app: &App, inst: &Instance) -> bool {
     let page = app.instance.lock().unwrap();
-    if page.state != "running" || page.instance_id != inst.instance_id || page.alias != inst.alias || page.pid != inst.pid {
-        return Err(());
-    }
-    Ok(dispatch)
+    page.state == "running" && page.instance_id == inst.instance_id && page.alias == inst.alias && page.pid == inst.pid
 }
 
 async fn send_bound(
@@ -297,7 +306,7 @@ pub(super) async fn open_local(app: &Arc<App>, inst: &Instance, body: &Value, ha
     let origin = format!("http://{addr}");
     let sent = match dispatch {
         Some(target) => send_bound(app, &origin, inst, body, target, handed).await,
-        None => send(&app.http, &origin, super::hub::local_token().as_ref(), body, handed).await,
+        None => send(app, &origin, inst, super::hub::local_token().as_ref(), body, handed).await,
     };
     let resp = sent.map_err(|e| match e {
         SendError::Changed => gone(),
@@ -327,11 +336,20 @@ pub(super) async fn open_local(app: &Arc<App>, inst: &Instance, body: &Value, ha
 #[derive(Default)]
 pub(super) struct SseLines(Vec<u8>);
 
+/// More than any line of a stream has. A service that never ends one would otherwise fill the memory.
+const LONGEST_LINE: usize = 8 * 1024 * 1024;
+
 impl SseLines {
+    /// Whether the line that is still open is longer than any real one: nothing more should be read then.
+    pub(super) fn too_long(&self) -> bool {
+        self.0.len() > LONGEST_LINE
+    }
+
     pub(super) fn feed(&mut self, chunk: &[u8]) -> Vec<String> {
+        let before = self.0.len();
         self.0.extend_from_slice(chunk);
-        let Some(end) = self.0.iter().rposition(|b| *b == b'\n') else { return Vec::new() };
-        let whole: Vec<u8> = self.0.drain(..=end).collect();
+        let Some(end) = chunk.iter().rposition(|b| *b == b'\n') else { return Vec::new() };
+        let whole: Vec<u8> = self.0.drain(..=before + end).collect();
         String::from_utf8_lossy(&whole).lines().filter_map(|l| Some(l.trim().strip_prefix("data:")?.trim().to_string())).collect()
     }
 }
@@ -479,7 +497,8 @@ mod tests {
     async fn without_a_local_token_the_conversation_is_not_sent_anywhere() {
         let (listener, origin) = watched();
         let body = json!({ "messages": [{ "role": "user", "content": "my private question" }] });
-        let r = send(&reqwest::Client::new(), &origin, None, &body, &AtomicBool::new(false)).await;
+        let dir = tempfile::tempdir().unwrap();
+        let r = send(&App::for_test(dir.path()), &origin, &Instance::stopped(), None, &body, &AtomicBool::new(false)).await;
         assert!(matches!(r, Err(SendError::NoToken)), "no token must stop the request before any connection");
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let accepted = listener.accept();
@@ -492,7 +511,8 @@ mod tests {
         let token = plinth_runtime::local_token::LocalToken::generate().unwrap();
         let body = json!({ "messages": [] });
         // nothing answers properly, so the exchange ends in an error; what matters is that the connection was made
-        let _ = send(&reqwest::Client::new(), &origin, Some(&token), &body, &AtomicBool::new(false)).await;
+        let dir = tempfile::tempdir().unwrap();
+        let _ = send(&App::for_test(dir.path()), &origin, &Instance::stopped(), Some(&token), &body, &AtomicBool::new(false)).await;
         assert!(listener.accept().is_ok(), "a token must make the request go out");
     }
 

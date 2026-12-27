@@ -73,9 +73,9 @@ async fn route(app: &App, target: &Target) -> Result<Route, Coded> {
         return Ok(Route::Local(inst));
     }
     let service = app.chats.service().await?;
-    // The page shows this host beside the box the user types in. If another service has been saved since, the conversation must
-    // not go there before the user has seen it.
-    if target.host.as_deref() != Some(cloud::host(&service).as_str()) {
+    // If the service has been saved again since, the conversation must not go there before the user has chosen it once more. The
+    // request uses this same copy of the service, so nothing can change between the check and the sending.
+    if !cloud::is_chosen(&service, target) {
         return Err(Coded::new(Code::ChatServiceChanged));
     }
     Ok(Route::Cloud { service, model: target.model.clone() })
@@ -135,6 +135,13 @@ pub(super) async fn start(app: &Arc<App>, page: Page, turn: Ask) -> Result<Value
         return Err(coded(Code::ChatChanged, &[("current", json!(now.version))]));
     }
     let route = route(app, &now.target.ok_or_else(|| Coded::new(Code::ChatNoTarget))?).await?;
+    if let (Op::Continue { .. }, Some(parent)) = (&op, parent) {
+        // before the ways part: a service would otherwise be asked to go on with nothing
+        let reply = ask(&store, move |s| s.thread(conversation, parent)).await?.pop();
+        if !reply.is_some_and(|m| m.message.role == Role::Assistant && m.message.is_sent()) {
+            return Err(Coded::new(Code::ChatNothingToContinue));
+        }
+    }
     let mut prefill = false;
     let op = match op {
         Op::Send { content, files } => TurnOp::Send { content, files: checked(files)? },
@@ -385,6 +392,9 @@ impl Reply {
                     break;
                 }
                 self.note(&v, &mut thinking, &mut content);
+            }
+            if end.is_none() && lines.too_long() {
+                end = Some(self.unreadable());
             }
             let words = !(thinking.is_empty() && content.is_empty());
             // a service that only says "still here" must not keep what waits from being written

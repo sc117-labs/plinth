@@ -72,6 +72,12 @@ impl Server {
 
     /// The chat request to a stand-in gateway, after it has proved that it is Plinth.
     async fn next_local(&self) -> Conn {
+        self.prove().await;
+        self.next().await
+    }
+
+    /// Answers the challenge that comes before a request.
+    async fn prove(&self) {
         use plinth_runtime::{local_peer, settings::base64url};
         let ask = self.next().await;
         let nonce = ask.head.split("?c=").nth(1).and_then(|r| r.split(' ').next()).expect("the challenge comes first").to_string();
@@ -79,7 +85,6 @@ impl Server {
         let (client, server): ([u8; 32], _) = (local_peer::base64url_decode(&nonce).unwrap().try_into().unwrap(), [7u8; 32]);
         let proof = local_peer::server_proof(&crate::real::hub::local_token().unwrap(), &client, &server);
         ask.answer("200 OK", &json!({ "server_nonce": base64url(&server), "server_proof": base64url(&proof), "expires_in_secs": 30 }).to_string()).await;
-        self.next().await
     }
 
     /// An address of this PC where nobody listens. The port stays taken, so no other test can get it meanwhile.
@@ -291,7 +296,7 @@ async fn a_cloud_turn_streams_is_saved_and_carries_nothing_local() {
     assert!(done["error"].is_null() && done["cancelled"].is_null());
     let c = cmds::get(&rig.app, id).await.unwrap();
     assert_eq!(c["conversation"]["version"], done["version"]);
-    assert_eq!(c["conversation"]["target"], json!({ "kind": "service", "service_id": "byok_openai_v1", "model": "model-a", "host": server.addr }));
+    assert_eq!(c["conversation"]["target"], json!({ "kind": "service", "service_id": "ref-1", "model": "model-a", "host": server.addr }));
     assert!(c["running"].is_null());
     let reply = &c["messages"][1];
     assert_eq!((&reply["content"], &reply["thinking"], &reply["status"], &reply["model"]), (&json!("世界😀!"), &json!("想"), &json!("done"), &json!("model-a-2026")));
@@ -785,6 +790,26 @@ async fn another_model_under_the_same_name_does_not_get_the_conversation() {
     cloud.nobody_comes().await;
 }
 
+/// The same in the last moment, while the gateway proves who it is.
+#[tokio::test]
+async fn a_model_that_was_replaced_during_the_proof_does_not_get_it() {
+    let (mut rig, server) = (rig(), Server::new().await);
+    let changes: [fn(&mut Instance); 4] = [|i| i.instance_id = "run-2".into(), |i| i.pid = 42, |i| i.alias = "n".into(), |i| i.state = "stopping"];
+    for change in changes {
+        rig.run_local(&server, "llama_cpp");
+        let (id, version) = rig.create(Some(Pick::Local {})).await;
+        let gate = rig.app.test_gate("chat.after_proof");
+        let t = rig.send(id, None, version, "mine").await;
+        server.prove().await;
+        timeout(SOON, gate.reached()).await.unwrap();
+        change(&mut rig.app.instance.lock().unwrap());
+        gate.open();
+        let done = rig.done(&t["request"]).await;
+        assert_eq!((&done["error"]["code"], &done["sent"]), (&json!("chat_no_model"), &json!(false)));
+        server.nobody_comes().await;
+    }
+}
+
 /// An engine update stops the model and starts it again under the same name while the request is being built.
 #[tokio::test]
 async fn a_model_that_was_replaced_after_the_history_was_read_does_not_get_it() {
@@ -820,6 +845,100 @@ async fn another_service_does_not_get_a_conversation_chosen_for_the_first() {
     let v = cmds::set_target(&rig.app, id, pick(Some("picked")).unwrap()).await.unwrap();
     rig.send(id, None, v["version"].as_i64().unwrap(), "x").await;
     assert_eq!(second.next().await.body["model"], "picked");
+}
+
+/// The same host can be another project, another account or an open line. Saving a service gives it a new reference each time.
+#[tokio::test]
+async fn a_service_that_was_saved_again_is_chosen_again_before_anything_goes_to_it() {
+    let (mut rig, server) = (rig(), Server::new().await);
+    let at = |path: &str| format!("http://{}{path}", server.addr);
+    let saved = |base_url: String, key_ref: &str, api_key: &str| Service { base_url, model: "model-a".into(), key_ref: key_ref.into(), api_key: api_key.into() };
+    let first = saved(at("/team-a/v1"), "ref-1", KEY);
+    let cases = [
+        ("another path", first.clone(), saved(at("/team-b/v1"), "ref-2", KEY)),
+        ("another key", first.clone(), saved(at("/team-a/v1"), "ref-2", "sk-of-somebody-else")),
+        ("no encryption", saved(first.base_url.replace("http:", "https:"), "ref-1", KEY), saved(at("/team-a/v1"), "ref-2", KEY)),
+    ];
+    for (what, before, after) in cases {
+        *rig.app.chats.service.lock().unwrap() = Some(before);
+        let (id, version) = rig.create(pick(None)).await;
+        *rig.app.chats.service.lock().unwrap() = Some(after.clone());
+        assert_eq!(code(rig.start(id, None, version, say("private")).await), Code::ChatServiceChanged, "{what}");
+        assert!(rig.thread(id).await.is_empty());
+        server.nobody_comes().await;
+        let again = Pick::Service { key_ref: "ref-2".into(), model: None };
+        let version = cmds::set_target(&rig.app, id, again).await.unwrap()["version"].as_i64().unwrap();
+        let t = rig.send(id, None, version, "private").await;
+        let conn = server.next().await;
+        assert!(conn.head.contains(&format!("Bearer {}", after.api_key)), "{what}");
+        conn.answer("500 Oops", "").await;
+        rig.done(&t["request"]).await;
+    }
+    // a target without a reference, or with the name of the slot that stood there before, counts as another service
+    *rig.app.chats.service.lock().unwrap() = Some(first.clone());
+    for service_id in [None, Some("byok_openai_v1".to_string())] {
+        let (id, _) = rig.create(None).await;
+        let target = Target { service_id, ..cloud::target(&first, None) };
+        let version = rig.store().await.set_target(id, Some(target)).unwrap();
+        assert_eq!(code(rig.start(id, None, version, say("private")).await), Code::ChatServiceChanged);
+    }
+    server.nobody_comes().await;
+    // and one that was not saved again needs nothing
+    let (id, version) = rig.create(pick(None)).await;
+    rig.send(id, None, version, "private").await;
+    assert!(server.next().await.head.starts_with("POST /team-a/v1/chat/completions "));
+}
+
+#[tokio::test]
+async fn a_reply_without_text_cannot_be_continued() {
+    let (rig, server) = (rig(), Server::new().await);
+    rig.run_local(&server, "llama_cpp");
+    rig.use_service(format!("http://{}", server.addr));
+    for target in [Some(Pick::Local {}), pick(None)] {
+        for text in ["", " \n"] {
+            let (id, version) = rig.create(target.as_ref().map(|t| match t {
+                Pick::Local {} => Pick::Local {},
+                _ => pick(None).unwrap(),
+            }))
+            .await;
+            let store = rig.store().await;
+            let t = store.begin_turn(TurnRequest { conversation: id, parent: None, expected_version: version, op: TurnOp::Send { content: "q".into(), files: vec![] } }).unwrap();
+            let version = store.finish(t.reply, Finish { content: Some(text.into()), thinking: Some("only thought".into()), ..Finish::new(Status::Stopped) }).unwrap();
+            let go_on = Op::Continue { content: "go on".into() };
+            assert_eq!(code(rig.start(id, Some(t.reply.0), version, go_on).await), Code::ChatNothingToContinue);
+            let c = cmds::get(&rig.app, id).await.unwrap();
+            assert_eq!((c["messages"].as_array().unwrap().len(), &c["conversation"]["version"]), (2, &json!(version)), "nothing was saved");
+        }
+    }
+    server.nobody_comes().await;
+}
+
+/// A line that never ends would fill the memory.
+#[tokio::test]
+async fn a_line_without_an_end_is_given_up_and_the_words_before_it_stay() {
+    let (mut rig, server) = (rig(), Server::new().await);
+    rig.use_service(format!("http://{}", server.addr));
+    let (id, version) = rig.create(pick(None)).await;
+    let t = rig.send(id, None, version, "q").await;
+    let mut conn = server.next().await;
+    conn.begin().await;
+    conn.say(json!({ "content": "kept" })).await;
+    rig.event().await;
+    // a long line that ends is fine
+    conn.raw(&format!("data: {}\n\n", json!({ "choices": [{ "delta": { "content": "!" } }], "more": "x".repeat(7 << 20) }))).await;
+    assert_eq!(rig.event().await.1["delta"], "!");
+    let endless = tokio::spawn(async move {
+        let mut sent = 0usize;
+        while conn.tcp.write_all(&[b'x'; 65536]).await.is_ok() {
+            sent += 65536;
+        }
+        sent
+    });
+    let done = rig.done(&t["request"]).await;
+    assert_eq!((&done["error"]["code"], &done["status"]), (&json!("chat_service_answer"), &json!("failed")));
+    assert_eq!(rig.thread(id).await[1]["content"], "kept!");
+    let sent = timeout(SOON, endless).await.expect("the connection is dropped").unwrap();
+    assert!(sent < 64 << 20, "it was read no further: {sent}");
 }
 
 #[tokio::test]
@@ -1036,7 +1155,7 @@ async fn closing_saves_the_last_words_and_sends_nothing_more() {
     rig.event().await;
     // what the tray, `quit_app`, the installer of an update and the restart of an AppImage all call
     let handle = tauri::Builder::default().any_thread().build(tauri::generate_context!()).unwrap().handle().clone();
-    timeout(SOON, crate::real::engine::shutdown(&rig.app, &handle)).await.unwrap();
+    timeout(SOON, crate::real::engine::shutdown(&rig.app, &handle, Leaving::Install)).await.unwrap();
     assert_eq!(rig.done(&t["request"]).await["status"], "stopped");
     conn.closed().await;
     assert_eq!(code(rig.start(waiting, None, waiting_version, say("x")).await), Code::ChatClosing);
@@ -1056,6 +1175,53 @@ async fn closing_saves_the_last_words_and_sends_nothing_more() {
     rig.done(&t["request"]).await;
 }
 
+/// They are nowhere but in memory, so an installer that does not start must not cost them.
+#[tokio::test]
+async fn temporary_conversations_outlive_an_update_that_was_not_installed_but_not_plinth() {
+    let (mut rig, server) = (rig(), Server::new().await);
+    rig.use_service(format!("http://{}", server.addr));
+    let c = cmds::create(&rig.app, CreateReq { title: "".into(), target: pick(None), temporary: true }).await.unwrap();
+    let id = ConversationId(c["id"].as_i64().unwrap());
+    let t = rig.send(id, None, c["version"].as_i64().unwrap(), "between us").await;
+    let mut conn = server.next().await;
+    conn.begin().await;
+    conn.say(json!({ "content": "and nobody else" })).await;
+    rig.event().await;
+    let handle = tauri::Builder::default().any_thread().build(tauri::generate_context!()).unwrap().handle().clone();
+    timeout(SOON, crate::real::engine::shutdown(&rig.app, &handle, Leaving::Install)).await.unwrap();
+    let done = rig.done(&t["request"]).await;
+    assert_eq!(done["status"], "stopped");
+    conn.closed().await;
+    let version = done["version"].as_i64().unwrap();
+    assert_eq!(code(rig.start(id, t["reply"].as_i64(), version, say("still there?")).await), Code::ChatClosing);
+
+    rig.app.chats.reopen().await;
+    assert_eq!(rig.thread(id).await[1]["content"], "and nobody else");
+    let t = rig.send(id, t["reply"].as_i64(), version, "still there?").await;
+    let mut conn = server.next().await;
+    assert_eq!(conn.contents(), pairs([("user", "between us"), ("assistant", "and nobody else"), ("user", "still there?")]));
+    conn.begin().await;
+    conn.end("stop").await;
+    rig.done(&t["request"]).await;
+    let mut folders = vec![rig.dir.path().to_path_buf()];
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else {
+                let bytes = std::fs::read(&path).unwrap_or_default();
+                assert!(!["between us", "nobody else"].iter().any(|t| bytes.windows(t.len()).any(|w| w == t.as_bytes())), "{path:?}");
+            }
+        }
+    }
+
+    timeout(SOON, crate::real::engine::shutdown(&rig.app, &handle, Leaving::Quit)).await.unwrap();
+    assert_eq!(code(rig.app.chats.of(id).await), Code::ChatNotFound);
+    rig.app.chats.reopen().await;
+    assert_eq!(code(rig.app.chats.of(id).await), Code::ChatNotFound);
+}
+
 #[tokio::test]
 async fn closing_does_not_wait_for_ever() {
     let (rig, server) = (rig(), Server::new().await);
@@ -1063,7 +1229,7 @@ async fn closing_does_not_wait_for_ever() {
     let (id, version) = rig.create(pick(None)).await;
     rig.app.chats.failing_ends.store(usize::MAX, SeqCst);
     rig.send(id, None, version, "q").await;
-    timeout(SOON, rig.app.chats.close()).await.expect("it gives up");
+    timeout(SOON, rig.app.chats.close(Leaving::Quit)).await.expect("it gives up");
 }
 
 #[tokio::test]

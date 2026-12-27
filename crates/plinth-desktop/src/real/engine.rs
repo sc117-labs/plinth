@@ -1733,10 +1733,10 @@ pub async fn switch_instance_with_build(
     start_resolved_locked(app, handle, repo, file, engine, preset, profile, None, revision, library_id, false, None, build).await
 }
 
-/// Quit: stop the engine and close the gateway before the process goes.
-pub async fn shutdown(app: &Arc<App>, handle: &AppHandle) {
+/// Quit, or make way for the installer of an update: stop the engine and close the gateway before the process goes.
+pub async fn shutdown(app: &Arc<App>, handle: &AppHandle, leaving: super::chats::Leaving) {
     // First the conversations: their last words are saved while the engines still run.
-    app.chats.close().await;
+    app.chats.close(leaving).await;
     // Every instance this process started is stopped first, each with its own wait for its tree to empty
     // (docs/instances-v1.md section 2.3: Plinth exiting stops every instance, and one stuck cleanup never delays
     // another's stop). The layer is taken away so no command can start one mid-quit.

@@ -86,7 +86,7 @@ pub fn default_next(code: Code) -> Vec<Next> {
         C::ChatServiceProxyBad | C::ChatServiceUnreachable | C::ChatServiceTimeout => RETRY_NET,
         C::ChatServiceSilent | C::ChatServiceCut | C::ChatServicePayment | C::ChatServiceNotFound | C::ChatServiceLimit | C::ChatServiceRefused => &[RETRY],
         C::ChatInterrupted => &[OPEN_LOGS, RETRY],
-        C::ChatServiceContext | C::ChatServiceUnsupported => &[],
+        C::ChatServiceContext | C::ChatServiceUnsupported | C::ChatNothingToContinue => &[],
         C::ChatAttachmentCount | C::ChatAttachmentType | C::ChatAttachmentSize => &[],
         C::QengNinferMissing => &[GO_ENGINES],
         C::InstanceEngineUnavailable => &[GO_WORKSPACE],

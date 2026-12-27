@@ -1735,6 +1735,8 @@
   "msg.chat_not_found.why": "它可能已经删除，或撤销时间已过",
   "msg.chat_not_ready.what": "这次对话没有成功",
   "msg.chat_not_ready.why": "模型还没有准备好，稍等几秒再试",
+  "msg.chat_nothing_to_continue.what": "没有可以续写的文字",
+  "msg.chat_nothing_to_continue.why": "这条回复没有正文。可以重新生成",
   "msg.chat_service_answer.what": "看不懂 {host} 的回应",
   "msg.chat_service_answer.why": "它可能不是 OpenAI 兼容接口，或者地址少了路径（例如 /v1）",
   "msg.chat_service_cert_name.what": "{host} 的证书名称对不上",

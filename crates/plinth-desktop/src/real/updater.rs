@@ -313,7 +313,7 @@ pub async fn download(app: &Arc<App>, h: &AppHandle, install_now: bool) -> Resul
 async fn install(app: &Arc<App>, h: &AppHandle, u: &Update, bytes: &[u8]) -> Result<(), String> {
     app.log(h, "info", "update", format!("Installing {}: stopping the running model first, then starting the installer", u.version));
     set_status(h, json!({ "state": "installing", "version": u.version }));
-    super::engine::shutdown(app, h).await;
+    super::engine::shutdown(app, h, super::chats::Leaving::Install).await;
     let u = u.clone();
     let b = bytes.to_vec();
     // On Windows a successful call starts the installer and exits this process.

@@ -51,6 +51,15 @@ pub struct Chats {
     failing_ends: std::sync::atomic::AtomicUsize,
 }
 
+/// Why Plinth closes its conversations.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Leaving {
+    /// It quits.
+    Quit,
+    /// The installer of an update is started. That can fail, and then Plinth goes on.
+    Install,
+}
+
 enum Saved {
     /// Not asked for yet: nothing is made in the data folder before the page needs it.
     Unopened,
@@ -184,8 +193,9 @@ impl Chats {
     }
 
     /// Before Plinth quits or installs an update: no new turn begins, those in progress are stopped and saved, then the database
-    /// is closed. Bounded: a disk that hangs must not keep Plinth from quitting.
-    pub async fn close(&self) {
+    /// is closed. Bounded: a disk that hangs must not keep Plinth from quitting. The temporary conversations go when Plinth quits. For an
+    /// installer they stay in memory, because nothing could bring them back if it does not start.
+    pub async fn close(&self, leaving: Leaving) {
         {
             let mut turns = self.turns.lock().unwrap();
             turns.closing = true;
@@ -197,14 +207,16 @@ impl Chats {
         let _ = tokio::time::timeout(CLOSE_LIMIT, async {
             let _ = count.wait_for(|n| *n == 0).await;
             let saved = std::mem::replace(&mut *self.saved.lock().await, Saved::Closed);
-            *self.temporary.lock().unwrap() = None;
             // the last connection to go writes the log into the database
             let _ = tokio::task::spawn_blocking(move || drop(saved)).await;
         })
         .await;
+        if leaving == Leaving::Quit {
+            *self.temporary.lock().unwrap() = None;
+        }
     }
 
-    /// The update was not installed after all and Plinth goes on: the conversations work again.
+    /// The update was not installed after all and Plinth goes on: the conversations work again, the temporary ones too.
     pub async fn reopen(&self) {
         self.turns.lock().unwrap().closing = false;
         let mut saved = self.saved.lock().await;

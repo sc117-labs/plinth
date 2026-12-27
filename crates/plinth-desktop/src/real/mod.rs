@@ -176,7 +176,7 @@ pub fn quit(st: &Arc<App>, h: &tauri::AppHandle) {
     }
     let (st, h) = (st.clone(), h.clone());
     tauri::async_runtime::spawn(async move {
-        engine::shutdown(&st, &h).await;
+        engine::shutdown(&st, &h, chats::Leaving::Quit).await;
         h.exit(0);
     });
 }

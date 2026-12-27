@@ -1735,6 +1735,8 @@
   "msg.chat_not_found.why": "It may have been deleted, or the time to undo has passed.",
   "msg.chat_not_ready.what": "The chat did not go through",
   "msg.chat_not_ready.why": "The model is not ready yet. Wait a few seconds and try again.",
+  "msg.chat_nothing_to_continue.what": "There is no text to continue",
+  "msg.chat_nothing_to_continue.why": "This reply has no text. You can have it written again.",
   "msg.chat_service_answer.what": "The answer of {host} cannot be read",
   "msg.chat_service_answer.why": "It may not be an OpenAI-compatible API, or the address may lack a path such as /v1.",
   "msg.chat_service_cert_name.what": "The certificate of {host} is for another name",
