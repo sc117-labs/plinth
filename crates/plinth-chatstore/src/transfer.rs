@@ -136,10 +136,10 @@ impl ChatStore {
     /// Reads an export into a new conversation, with new ids for everything. Its target is kept only to show
     /// ([`Conversation::imported_target`]): the user picks one here before anything can be sent. Nothing is saved on an error.
     pub fn import_json(&self, json: &[u8]) -> Result<Conversation> {
-        self.import_within(json, MAX_TRANSFER_BYTES)
+        self.import_within(json, MAX_TRANSFER_BYTES, MAX_FILE_BYTES)
     }
 
-    pub(crate) fn import_within(&self, json: &[u8], limit: usize) -> Result<Conversation> {
+    pub(crate) fn import_within(&self, json: &[u8], limit: usize, file_limit: usize) -> Result<Conversation> {
         within(json.len() as u64, limit)?;
         // the reason serde gives can quote the text, so it is dropped
         let import: Export = serde_json::from_slice(json).map_err(|_| Error::Invalid("the import is not a Plinth chat export"))?;
@@ -148,15 +148,17 @@ impl ChatStore {
         }
         let order = parents_first(&import.messages)?;
         check_pointers(&import)?;
-        let files = check_files(&import)?;
+        let files = check_files(&import, file_limit)?;
         let title = title_label(&import.title)?;
         let (target, settings) = (target_json(import.target)?, settings_json(&import.settings)?);
         for s in &import.summaries {
             text(&s.content)?;
             s.model.as_deref().map(label).transpose()?;
         }
-        let mut messages: Vec<Option<ExportMessage>> = import.messages.into_iter().map(Some).collect();
+        let mut messages = import.messages.into_iter().map(|m| m.checked().map(Some)).collect::<Result<Vec<Option<Message>>>>()?;
 
+        // Every check is behind us, so a refused import has written no attachment. If the disk fills up from here on, the
+        // attachments that nothing uses go with the next purge or start.
         self.lock().write(|tx, store| {
             for bytes in files.values() {
                 store.put(bytes)?;
@@ -167,7 +169,7 @@ impl ChatStore {
             for i in order {
                 let m = messages[i].take().expect("each message is in the order once");
                 let (old, parent, choice) = (m.id, m.parent.map(|p| new_id[&p]), m.selected_child);
-                let new = insert_message(tx, id, parent, &m.checked()?)?;
+                let new = insert_message(tx, id, parent, &m)?;
                 new_id.insert(old, new);
                 choices.extend(choice.map(|child| (new, child)));
             }
@@ -221,8 +223,8 @@ impl ExportMessage {
         }
         Ok(Message {
             id: self.id,
-            parent: None,
-            selected_child: None,
+            parent: self.parent,
+            selected_child: self.selected_child,
             role: self.role,
             status: if self.status == Status::Generating { Status::Interrupted } else { self.status },
             content: self.content,
@@ -302,14 +304,15 @@ fn check_pointers(import: &Export) -> Result<()> {
 }
 
 /// The attachments the messages use, each checked against its size and hash.
-fn check_files(import: &Export) -> Result<HashMap<String, Vec<u8>>> {
+fn check_files(import: &Export, limit: usize) -> Result<HashMap<String, Vec<u8>>> {
     const BAD: Error = Error::Invalid("an attachment does not match its size or hash");
     let mut files: HashMap<String, Vec<u8>> = HashMap::new();
     for f in import.messages.iter().flat_map(|m| &m.files) {
         if !files.contains_key(&f.hash) {
-            let data = import.files.get(&f.hash).filter(|d| is_hash(&f.hash) && d.len() <= base64_len(MAX_FILE_BYTES)).ok_or(BAD)?;
+            let data = import.files.get(&f.hash).filter(|d| is_hash(&f.hash) && d.len() <= base64_len(limit)).ok_or(BAD)?;
             let bytes = BASE64_STANDARD.decode(data).map_err(|_| BAD)?;
-            if sha256(&bytes) != f.hash {
+            // the length of the text above is only a bound: base64 rounds up to whole groups
+            if bytes.len() > limit || sha256(&bytes) != f.hash {
                 return Err(BAD);
             }
             files.insert(f.hash.clone(), bytes);

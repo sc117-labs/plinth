@@ -1370,11 +1370,11 @@ fn export_and_import_share_one_limit_to_the_byte() {
     let size = json.len();
     let too_large = |limit: usize| Error::TooLarge { size: size as u64, limit: limit as u64 };
     assert_eq!(s.export_within(c, size).unwrap(), json);
-    let new = s.import_within(json.as_bytes(), size).unwrap();
+    let new = s.import_within(json.as_bytes(), size, MAX_FILE_BYTES).unwrap();
     assert_eq!(plain(&s.export_json(new.id).unwrap()), plain(&json));
     let (rows, stored) = (count(&s, "messages"), attachments(d.path()));
     assert_eq!(s.export_within(c, size - 1), Err(too_large(size - 1)));
-    assert_eq!(s.import_within(json.as_bytes(), size - 1), Err(too_large(size - 1)));
+    assert_eq!(s.import_within(json.as_bytes(), size - 1, MAX_FILE_BYTES), Err(too_large(size - 1)));
     assert_eq!((count(&s, "messages"), attachments(d.path())), (rows, stored));
     assert_eq!(s.export_json(c).unwrap(), json, "nothing was dropped to make it fit");
 
@@ -1479,6 +1479,92 @@ fn a_hostile_import_is_refused_or_made_harmless_and_never_half_saved() {
     names.sort();
     assert_eq!(names, [std::ffi::OsString::from(hash)], "the bytes are where the hash says and nowhere else");
     assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 1);
+}
+
+/// The export of a conversation with an attachment that no other store has.
+fn with_a_new_file() -> Value {
+    let s = ChatStore::temporary().unwrap();
+    let id = rich(&s);
+    serde_json::from_str(&s.export_json(id).unwrap()).unwrap()
+}
+
+#[test]
+fn a_refused_import_leaves_no_attachment_behind() {
+    let good = with_a_new_file();
+    let d = tempfile::tempdir().unwrap();
+    let to = open(d.path());
+    let refused = |what: &str, change: &dyn Fn(&mut Value)| {
+        let mut v = good.clone();
+        change(&mut v);
+        let r = to.import_json(v.to_string().as_bytes());
+        assert!(matches!(r, Err(Error::Invalid(_))), "{what}: {r:?}");
+        assert_eq!((attachments(d.path()), count(&to, "conversations")), (0, 0), "{what}");
+    };
+    // the last message, so that everything before it has passed
+    refused("finish reason", &|v| v["messages"][4]["finish_reason"] = json!("https://x"));
+    refused("model", &|v| v["messages"][4]["model"] = json!(""));
+    refused("target", &|v| v["messages"][4]["target"]["host"] = json!("a b"));
+    refused("a long question", &|v| v["messages"][2]["content"] = json!("x".repeat(MAX_TEXT_BYTES + 1)));
+    refused("too many attachments", &|v| {
+        let file = v["messages"][0]["files"][0].clone();
+        v["messages"][4]["files"] = json!(vec![file; MAX_FILES_PER_MESSAGE + 1]);
+    });
+    // the same file as one that is already here: it belongs to the message that has it and stays
+    let c = chat(&to, "mine");
+    let t = turn(&to, c, None, TurnOp::Send { content: "q".into(), files: vec![picture(b"pic")] });
+    done(&to, t.reply, "a");
+    let hash = good["messages"][0]["files"][0]["hash"].as_str().unwrap();
+    let mut v = good.clone();
+    v["messages"][4]["finish_reason"] = json!("https://x");
+    assert!(matches!(to.import_json(v.to_string().as_bytes()), Err(Error::Invalid(_))));
+    for _ in 0..2 {
+        let mine = to.thread(c, t.reply).unwrap()[0].message.files[0].clone();
+        assert_eq!((mine.hash.as_str(), to.read_file(&mine.hash).unwrap()), (hash, b"pic".to_vec()));
+        assert_eq!(attachments(d.path()), 1);
+        to.purge_deleted(now_ms()).unwrap();
+    }
+
+    to.import_json(good.to_string().as_bytes()).unwrap();
+    assert_eq!((attachments(d.path()), count(&to, "conversations")), (1, 2));
+}
+
+#[test]
+fn an_import_that_fails_while_it_writes_leaves_a_file_only_until_the_next_cleanup() {
+    let mut big = with_a_new_file();
+    big["messages"][1]["content"] = json!("x".repeat(300_000));
+    for restart in [false, true] {
+        let d = tempfile::tempdir().unwrap();
+        let mut s = open(d.path());
+        let c = chat(&s, "mine");
+        let t = turn(&s, c, None, TurnOp::Send { content: "q".into(), files: vec![picture(b"mine")] });
+        done(&s, t.reply, "a");
+        {
+            let inner = s.lock();
+            let pages: i64 = inner.conn.query_row("PRAGMA page_count", [], |r| r.get(0)).unwrap();
+            inner.conn.query_row(&format!("PRAGMA max_page_count = {}", pages + 5), [], |r| r.get::<_, i64>(0)).unwrap();
+        }
+        assert!(matches!(s.import_json(big.to_string().as_bytes()), Err(Error::DiskFull(_))));
+        assert_eq!((attachments(d.path()), count(&s, "conversations")), (2, 1), "the attachment was written before the disk was full");
+        if restart {
+            drop(s);
+            s = open(d.path());
+        } else {
+            assert_eq!(s.purge_deleted(now_ms()).unwrap().files, 1);
+        }
+        assert_eq!(attachments(d.path()), 1);
+        assert_eq!(s.read_file(&t.request.messages[0].files[0].hash).unwrap(), b"mine");
+    }
+}
+
+#[test]
+fn an_attachment_may_have_its_limit_and_not_one_byte_more() {
+    let s = ChatStore::temporary().unwrap();
+    let json = with_a_new_file().to_string();
+    let size = b"pic".len();
+    // three bytes and two take the same four characters of base64
+    assert!(matches!(s.import_within(json.as_bytes(), json.len(), size - 1), Err(Error::Invalid(_))));
+    assert_eq!(count(&s, "conversations"), 0);
+    assert!(s.import_within(json.as_bytes(), json.len(), size).is_ok());
 }
 
 #[test]
