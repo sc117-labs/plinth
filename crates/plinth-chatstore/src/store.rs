@@ -227,12 +227,24 @@ impl Inner {
 
     pub fn append(&mut self, reply: MessageId, content: &str, thinking: &str) -> Result<bool> {
         self.writable()?;
+        let mut failed = None;
         if !self.pending.contains_key(&reply) {
-            generating(&self.conn, reply)?;
+            let known = generating(&self.conn, reply);
+            #[cfg(test)]
+            let known = crate::tests::failed_read().map_or(known, Err);
+            match known {
+                Ok(_) => {}
+                Err(e @ (Error::NotFound | Error::NotGenerating)) => return Err(e),
+                // a disk or a lock says nothing about the reply: keep the text first, the next write brings it along
+                Err(e) => failed = Some(e),
+            }
         }
         let p = self.pending.entry(reply).or_insert_with(|| Pending { content: String::new(), thinking: String::new(), since: Instant::now() });
         p.content.push_str(content);
         p.thinking.push_str(thinking);
+        if let Some(e) = failed {
+            return Err(e);
+        }
         if p.since.elapsed() < FLUSH_EVERY {
             return Ok(false);
         }

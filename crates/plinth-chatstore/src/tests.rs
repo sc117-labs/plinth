@@ -13,6 +13,15 @@ thread_local! {
     static RENAMES_LEFT: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
+thread_local! {
+    /// The error the next first `append` of a reply gets from the database on this thread, once.
+    static READ_ERROR: Cell<Option<Error>> = const { Cell::new(None) };
+}
+
+pub(crate) fn failed_read() -> Option<Error> {
+    READ_ERROR.take()
+}
+
 pub(crate) fn fail_rename_now() -> std::io::Result<()> {
     RENAMES_LEFT.with(|left| match left.get() {
         Some(0) => Err(std::io::Error::from_raw_os_error(5)),
@@ -700,6 +709,27 @@ fn streamed_text_is_written_about_once_a_second_and_shown_at_once() {
     s.append(t.reply, " three", "").unwrap();
     s.finish(t.reply, Finish::new(Status::Stopped)).unwrap();
     assert_eq!(on_disk(), "one two three|hm");
+}
+
+#[test]
+fn the_first_words_survive_an_error_of_the_disk() {
+    for error in [Error::Busy(5), Error::Io(10)] {
+        let s = ChatStore::temporary().unwrap();
+        let c = chat(&s, "t");
+        let t = turn(&s, c, None, send_op("q"));
+        READ_ERROR.set(Some(error.clone()));
+        assert_eq!(s.append(t.reply, "first ", "hm"), Err(error));
+        flush_due(&s);
+        assert_eq!(s.append(t.reply, "", ""), Ok(true));
+        assert_eq!(s.append(t.reply, "words", ""), Ok(false));
+        s.finish(t.reply, Finish::new(Status::Done)).unwrap();
+        let reply = s.thread(c, t.reply).unwrap().pop().unwrap().message;
+        assert_eq!((reply.content.as_str(), reply.thinking.as_str()), ("first words", "hm"), "once, and all of it");
+        // a reply that takes no more text is a plain answer, and nothing is kept for it
+        assert_eq!(s.append(t.reply, "late", ""), Err(Error::NotGenerating));
+        assert_eq!(s.append(MessageId(1), "nowhere", ""), Err(Error::NotFound));
+        assert!(s.lock().pending.is_empty());
+    }
 }
 
 const CHILD: &str = "PLINTH_CHATSTORE_TEST_CHILD";
