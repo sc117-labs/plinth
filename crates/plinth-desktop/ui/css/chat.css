@@ -143,7 +143,7 @@ p.chat-cloud, .chat-cloud > summary { display: flex; align-items: center; gap: v
 }
 .chat-app .msg.editing { width: 100%; max-width: 100%; gap: var(--space-8); background: var(--color-chip); color: var(--color-text); }
 .editing textarea { min-height: 60px; max-height: 40vh; field-sizing: content; resize: none; padding: var(--space-10) var(--space-16); font: var(--type-body); background: var(--color-pebble); }
-#chat-edit-files:empty { display: none; }
+#chat-edit-files:empty, #chat-edit-cloud:empty { display: none; }
 #chat-edit-files .attach-chip { background: var(--color-pebble); }
 #chat-edit-files .attach-glyph { background: var(--color-chip); }
 .edit-foot { display: flex; align-items: center; gap: var(--space-8); }

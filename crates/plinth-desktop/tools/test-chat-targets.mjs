@@ -568,6 +568,42 @@ test('the line above the composer says who gets what, in each of its forms', asy
   assert.match(cloudLine(), /1 file/);
 });
 
+test('files are in the line as soon as they are added, and an edit has a line of its own', async () => {
+  const reader = globalThis.FileReader;
+  globalThis.FileReader = class { readAsDataURL() { setImmediate(() => { this.result = 'data:text/plain;base64,YQ=='; this.onload(); }); } abort() {} };
+  const add = async (file, at) => {
+    $('#chat-file').click = () => {};
+    await act('chat-attach', $(at));
+    $('#chat-file').files = [{ name: file, type: 'text/plain', size: 1 }];
+    chat.onChange({ target: $('#chat-file') });
+    await settle();
+  };
+  const names = (box) => $(box).querySelectorAll('.chat-cloud li').map((n) => n.textContent);
+  try {
+    await service();
+    const c = await h.open([['one', 'a'], ['two', 'b']], { target: CLOUD });
+    await add('composer.txt', '.composer [data-action="chat-attach"]');
+    assert.deepEqual(names('#chat-part-cloud'), ['composer.txt']);
+    await act('chats-edit', $('#chat-list').children[2].querySelector('[data-action="chats-edit"]'));
+    assert.equal($('#chat-edit-cloud').textContent.trim(), 'Cloud · api.example.com · gets the content of this conversation');
+    await add('private.txt', '.editing [data-action="chat-attach"]');
+    assert.deepEqual([names('#chat-edit-cloud'), names('#chat-part-cloud')], [['private.txt'], ['composer.txt']], 'each says what its own Send sends');
+    await act('chat-unattach', $('#chat-edit-files [data-action="chat-unattach"]'));
+    assert.deepEqual(names('#chat-edit-cloud'), []);
+    await add('again.txt', '.editing [data-action="chat-attach"]');
+    await act('chats-edit-send');
+    assert.deepEqual(h.calls('chats_edit')[0].files.map((f) => f.name), ['again.txt']);
+    fake.end(c.id);
+    await settle();
+    assert.deepEqual(names('#chat-part-cloud'), ['again.txt', 'composer.txt']);
+    // the edit of an earlier message does not carry what comes after it
+    await act('chats-edit', $('#chat-list').children[0].querySelector('[data-action="chats-edit"]'));
+    assert.deepEqual(names('#chat-edit-cloud'), []);
+    await pick('chat-pick-running');
+    assert.equal($('#chat-edit-cloud').textContent.trim(), '');
+  } finally { globalThis.FileReader = reader; }
+});
+
 test('what only a model on this PC has is not shown for the service', async () => {
   await service();
   await open(TARGET(0));

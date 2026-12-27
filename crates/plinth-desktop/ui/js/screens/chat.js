@@ -201,6 +201,7 @@ function editHtml(c) {
   const e = c.editing;
   return `<div class="msg user editing"><textarea class="input" id="chat-edit" data-keep rows="2" aria-label="${ta('chats.edit_label')}">${esc(e.draft)}</textarea>
     <div id="chat-edit-files" data-keep></div>
+    <div id="chat-edit-cloud" data-keep></div>
     <div class="edit-foot"><button type="button" class="icon-btn" data-action="chat-attach" aria-label="${ta('chat.attach_a_file')}" title="${ta('chat.attach_a_file')}">${ico('attach', true)}</button>
       <button type="button" class="btn btn-ghost sm" data-action="chats-edit-cancel">${t('common.cancel')}</button>
       <button type="button" class="btn btn-primary sm" id="chat-edit-send" data-action="chats-edit-send"${editLocked(c) ? ' disabled' : ''}>${ico('send', true)}<span>${t('common.send')}</span></button></div></div>`;
@@ -292,12 +293,19 @@ function drawFiles(c) {
   filesDrawn.set(area, key);
   area.innerHTML = attachmentAreaHtml(c);
 }
+/** What goes to the cloud service changes with every file. */
+function drawCloud() {
+  const c = S.chat;
+  side.put('chat-part-cloud', cloudHtml(c));
+  if (c.editing) side.put('chat-edit-cloud', cloudHtml(c, c.editing));
+}
 /** Patch only the attachment area/space/controls, never textarea/draft/focus; a DOM refresh error cannot strand state. */
 function refreshAttachments(c) {
   if (!inView(c)) return;
   try {
     if (!el() || el().hidden) return;
     drawFiles(c);
+    drawCloud();
     if (S.chat !== c) { const b = $('#chat-edit-send'); if (b) b.disabled = editLocked(S.chat); return; }
     const locked = attachBlocked(c);
     const send = $('#chat-send');
@@ -376,14 +384,18 @@ function hindranceHtml(c) {
   }
 }
 
-/** The files a request of this conversation would carry: those of the messages that are still sent, and those in the composer. */
-const filesSent = (c) => [...carried(c).filter((m) => !m.refused).flatMap((m) => m.attachments || []), ...(c.attachments || [])];
+/** The files a request would carry: those of the messages that are still sent, and those in the composer. For `edit` it is the messages
+ *  before the edited one, and the files of the edit. */
+function filesSent(c, edit) {
+  const messages = edit ? c.messages.slice(0, Math.max(0, c.messages.findIndex((m) => m.id === edit.id))) : c.messages;
+  return [...carried({ ...c, messages }).filter((m) => !m.refused).flatMap((m) => m.attachments || []), ...((edit || c).attachments || [])];
+}
 /** Always there while messages of the conversation go to the cloud service: who gets it, and what. When nothing can be sent there, the
  *  reason above names the host. */
-function cloudHtml(c) {
+function cloudHtml(c, edit = null) {
   const target = targets.targetOf(c);
   if (target?.kind !== 'service' || !fits(target) || c.want) return '';
-  const files = filesSent(c), { open } = targets.service;
+  const files = filesSent(c, edit), { open } = targets.service;
   const line = `${ico('globe', true)}<span>${t('chats.cloud')} · <bdi>${esc(target.host)}</bdi>${open ? ` · <b>${t('chats.not_encrypted')}</b>` : ''} · ${files.length ? t('chats.cloud_sends_files', { count: files.length }) : t('chats.cloud_sends')}</span>`;
   if (!files.length) return `<p class="chat-cloud">${line}</p>`;
   return `<details class="chat-cloud"><summary>${line}${ico('chevron-down', true)}</summary><ul>${files.map((f) => `<li>${esc(f.name)}</li>`).join('')}</ul></details>`;
@@ -661,7 +673,7 @@ function drawList(l) {
     if (Math.abs(moved) >= 1) follow.hold(stood + moved);
   } else follow.after();
   c.hold = null;
-  if (c.editing) drawFiles(c.editing);
+  if (c.editing) { drawFiles(c.editing); drawCloud(); }
   if (c.jump != null && c.loaded) jumpTo(c, l, follow);
   for (const m of c.messages.slice(c.from)) for (const a of m.attachments || []) if (a.kind === 'image' && !a.url && a.hash) fetchPicture(c, a);
 }
