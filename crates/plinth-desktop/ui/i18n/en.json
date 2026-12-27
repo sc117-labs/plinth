@@ -3808,6 +3808,7 @@
   "chats.none": "No conversations yet. The first message starts one.",
   "chats.loading": "Loading conversations…",
   "chats.loading_one": "Loading the conversation…",
+  "chats.group_unsent": "Not sent",
   "chats.group_temporary": "Temporary, not saved",
   "chats.group_pinned": "Pinned",
   "chats.group_today": "Today",

@@ -3808,6 +3808,7 @@
   "chats.none": "还没有对话。发出第一条消息就会建立一个。",
   "chats.loading": "正在读取对话…",
   "chats.loading_one": "正在读取这个对话…",
+  "chats.group_unsent": "未发送",
   "chats.group_temporary": "临时，不保存",
   "chats.group_pinned": "置顶",
   "chats.group_today": "今天",

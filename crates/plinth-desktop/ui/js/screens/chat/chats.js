@@ -164,7 +164,30 @@ export function open(cid) {
 
 /** The one conversation that is not made yet waits with its draft while the person looks at others. */
 let unmade = S.chat;
-function leave() { if (S.chat.cid == null && !S.chat.sending) unmade = S.chat; }
+/** New conversations whose first message was not sent, while another new one was begun in the meantime. Only the page has them;
+ *  each has a row in the list until it is sent or emptied. */
+export const unsent = [];
+const begun = (v) => !!(v.draft || v.attachments.length || v.reading?.());
+function sent(v) { const at = unsent.indexOf(v); if (at >= 0) unsent.splice(at, 1); }
+function leave() {
+  if (S.chat.cid != null || S.chat.sending) return;
+  if (!unsent.includes(S.chat)) unmade = S.chat; else if (!begun(S.chat)) sent(S.chat);
+}
+/** Keeps a new conversation that was not sent: as the page for a new one when that is free, or else in a row of its own. */
+function keep(v) {
+  const here = S.chat === v;
+  if (v === unmade || unsent.includes(v) || !(here || begun(v))) return;
+  if (!begun(unmade) && (here || S.chat.cid != null)) unmade = v;
+  else unsent.push(v);
+}
+export function openUnsent(v) {
+  if (S.chat === v) return;
+  leave();
+  S.chat = v;
+  moves++;
+  prune();
+  changed();
+}
 
 /** An empty page for a new conversation. A draft that was begun there is still there. */
 export function start(temporary = false) {
@@ -396,6 +419,7 @@ export async function send(v, text, files = [], typed = true) {
     if (v.cid == null) {
       const c = await api.chatsCreate({ title: titleOf(text, files), target: { kind: 'local' }, temporary: v.temporary });
       if (unmade === v) unmade = blank();
+      sent(v);
       Object.assign(v, { cid: c.id, meta: c, version: c.version, made: true });
       views.set(c.id, v);
       put(c);
@@ -569,9 +593,9 @@ async function ask(v, command, { user = null, beside = [], besideUser = [], word
       const cid = v.cid;
       forget(cid);
       Object.assign(v, { cid: null, meta: null, version: 0, made: false, gone: false });
-      unmade = v;
       void api.chatsDelete(cid).catch(() => {});
     } else if (e.code === 'chat_changed') await reread(v);
+    if (v.cid == null) keep(v);
     return false;
   } finally {
     v.sending = false;

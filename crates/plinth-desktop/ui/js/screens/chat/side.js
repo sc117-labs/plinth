@@ -68,6 +68,15 @@ function rowHtml(c, { key, sub, message = null }) {
     + `<span class="chat-row-title" title="${esc(name)}">${esc(name)}</span><span class="chat-row-sub">${busy}${busy && sub ? ' · ' : ''}${sub}</span></button>`
     + `<button type="button" class="icon-btn" data-action="chats-menu" data-id="${c.id}" tabindex="${tab}" aria-haspopup="menu" aria-label="${ta('chats.more_for', { name })}">${ico('more', true)}</button></li>`;
 }
+/** A new conversation whose first message was not sent, with the reason. */
+function unsentHtml(v, key) {
+  const on = S.chat === v, name = chats.titleOf(v.draft || v.messages[0]?.content || '', v.attachments) || t('chats.untitled');
+  return `<li class="chat-row${on ? ' on' : ''}" data-key="${key}"><button type="button" class="chat-row-main" data-action="chats-unsent" data-key="${key}" tabindex="${key === stop ? 0 : -1}"${on ? ' aria-current="true"' : ''}>`
+    + `<span class="chat-row-title" title="${esc(name)}">${esc(name)}</span><span class="chat-row-sub">${v.error ? esc(errParts(v.error).what) : ''}</span></button></li>`;
+}
+const unsentKeys = new WeakMap();
+let nextUnsent = 1;
+const unsentKey = (v) => { if (!unsentKeys.has(v)) unsentKeys.set(v, `u${nextUnsent++}`); return unsentKeys.get(v); };
 const group = (key, title) => ({ key, html: `<li class="chat-group"><h2>${title}</h2></li>` });
 const line = (key, html) => ({ key, html: `<li class="chat-group">${html}</li>` });
 
@@ -75,7 +84,7 @@ const line = (key, html) => ({ key, html: `<li class="chat-group">${html}</li>` 
 const failed = (e, action) => line('error', `${errorBlock({ ...e, noReport: true })}<button type="button" class="btn btn-outline sm" data-action="${action}">${t('chats.try_again')}</button>`);
 
 function rows() {
-  const { search, list, temporary, store } = chats;
+  const { search, list, temporary, unsent, store } = chats;
   const out = [];
   if (search.query.trim()) {
     for (const h of search.items) out.push({ key: `h${h.conversation.id}`, c: h.conversation, sub: h.message == null ? when(h.conversation.updated_at) : marked(h.excerpt, search.query), message: h.message });
@@ -90,16 +99,17 @@ function rows() {
     for (const c of items) out.push({ key: `c${c.id}`, c, sub: when(c.updated_at) });
   };
   const saved = chats.rows();
+  if (unsent.length) out.push(group('unsent', t('chats.group_unsent')), ...unsent.map((v) => ({ key: unsentKey(v), v })));
   add(t('chats.group_temporary'), 'temporary', temporary);
   add(t('chats.group_pinned'), 'pinned', saved.filter((c) => c.pinned));
   add(t('chats.group_today'), 'today', saved.filter((c) => !c.pinned && isToday(c.updated_at)));
   add(t('chats.group_earlier'), 'earlier', saved.filter((c) => !c.pinned && !isToday(c.updated_at)));
   if (list.error) out.push(failed(list.error, 'chats-more'));
   else if (store.asking || list.loading) out.push(line('state', `<p role="status">${t('chats.loading')}</p>`));
-  else if (list.loaded && !saved.length && !temporary.length) out.push(line('state', `<p>${t('chats.none')}</p>`));
+  else if (list.loaded && !saved.length && !temporary.length && !unsent.length) out.push(line('state', `<p>${t('chats.none')}</p>`));
   return out;
 }
-const drawn = (r) => (r.c ? { key: r.key, html: rowHtml(r.c, r) } : r);
+const drawn = (r) => (r.c ? { key: r.key, html: rowHtml(r.c, r) } : r.v ? { key: r.key, html: unsentHtml(r.v, r.key) } : r);
 
 /** What the store said when it was opened, each until it is dismissed or no longer true. */
 function notesHtml() {
@@ -144,9 +154,9 @@ export function sideHtml(draws) {
 export const undosHtml = () => chats.undos.map(undoHtml).join('');
 
 function stopAt(all) {
-  const keys = all.filter((r) => r.c).map((r) => r.key);
+  const keys = all.filter((r) => r.c || r.v).map((r) => r.key);
   if (keys.includes(stop)) return stop;
-  return keys.find((k) => k === `c${S.chat.cid}` || k === `h${S.chat.cid}`) ?? keys[0] ?? null;
+  return keys.find((k) => k === unsentKeys.get(S.chat) || k === `c${S.chat.cid}` || k === `h${S.chat.cid}`) ?? keys[0] ?? null;
 }
 
 /* ---------- drawing in place ---------- */
@@ -275,6 +285,12 @@ export const actions = {
     stop = b.closest('.chat-row')?.dataset.key ?? stop;
     closeDrawer();
     return message == null ? chats.open(cid) : chats.openHit(cid, Number(message));
+  },
+  'chats-unsent'(b) {
+    const v = chats.unsent.find((x) => unsentKey(x) === b.dataset.key);
+    stop = b.dataset.key;
+    closeDrawer();
+    if (v) chats.openUnsent(v);
   },
   'chats-more'() { return chats.more(); },
   'chats-search-again'() { const { search } = chats; return chats.find(search.query, search.items.length ? search.next : null); },

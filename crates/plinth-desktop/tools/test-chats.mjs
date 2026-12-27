@@ -81,6 +81,76 @@ test('a first message that fails while the person looks elsewhere waits in the n
   assert.match($('#chat-part-notes').textContent, /The disk is full/);
 });
 
+test('a first message that fails after another new one was begun leaves both, each with its own words, files and reason', async () => {
+  const file = (name) => ({ kind: 'text', name, size: 1, mime: 'text/plain', url: 'data:text/plain;base64,YQ==' });
+  const files = () => S.chat.attachments.map((a) => a.name);
+  const unsent = () => $('#chat-rows').querySelectorAll('[data-action="chats-unsent"]');
+  const b = fake.seed({ title: 'B', target: TARGET, turns: [['q', 'a']] });
+  for (const cmd of ['chats_create', 'chats_send']) {
+    for (const goOn of [async () => {}, async () => { await chats.open(b.id); await settle(); }]) {
+      await act('chats-new');
+      const g = gate(), sent = h.calls('chats_send').length;
+      fake.hold[cmd] = g.wait;
+      fake.fail[cmd] = 'chat_store_disk_full';
+      S.chat.attachments = [file('first.txt')];
+      await h.say('the first one');
+      await act('chats-new');
+      h.type('the second one');
+      S.chat.attachments = [file('second.txt')];
+      await goOn();
+      const at = S.chat;
+      g.open();
+      await settle();
+      assert.equal(S.chat, at, 'nobody is taken anywhere');
+      assert.equal(unsent().length, 1);
+      assert.match(unsent()[0].textContent, /the first one[\s\S]*disk is full/);
+      await act('chats-new');
+      assert.deepEqual([$('#chat-in').value, files()], ['the second one', ['second.txt']]);
+      assert.equal($('#chat-part-notes').textContent.includes('The disk is full'), false, 'it was not this one that failed');
+      await act('chats-unsent', unsent()[0]);
+      assert.deepEqual([$('#chat-in').value, files()], ['the first one', ['first.txt']]);
+      assert.match($('#chat-part-notes').textContent, /The disk is full/);
+      assert.equal(unsent()[0].getAttribute('aria-current'), 'true');
+      assert.equal(h.calls('chats_send').length - sent, cmd === 'chats_send' ? 1 : 0, 'nothing is sent by itself');
+      // sent after all, it is a conversation like the others; the second one still waits
+      await act('chat-send');
+      assert.equal(unsent().length, 0);
+      assert.deepEqual([h.texts(), files()], [['the first one', ''], []]);
+      fake.end(S.chat.cid);
+      await settle();
+      await act('chats-new');
+      assert.deepEqual([$('#chat-in').value, files()], ['the second one', ['second.txt']]);
+      h.type('');
+      S.chat.attachments = [];
+    }
+  }
+});
+
+test('a new conversation that was not sent goes when it is emptied, and stays when it fails again', async () => {
+  const g = gate();
+  fake.hold.chats_send = g.wait;
+  fake.fail.chats_send = 'chat_store_disk_full';
+  await h.say('one');
+  await act('chats-new');
+  // an empty page is in front of the person: it stays empty, and what failed is not lost with it
+  g.open();
+  await settle();
+  const row = () => $('#chat-rows [data-action="chats-unsent"]');
+  assert.equal($('#chat-in').value, '');
+  h.type('two');
+  await act('chats-unsent', row());
+  assert.equal($('#chat-in').value, 'one');
+  fake.fail.chats_create = 'chat_store_busy';
+  await act('chat-send');
+  assert.equal($('#chat-in').value, 'one');
+  assert.match(row().textContent, /one/);
+  h.type('');
+  await act('chats-new');
+  assert.equal(row(), null);
+  assert.equal($('#chat-in').value, 'two');
+  h.type('');
+});
+
 test('a reply goes on while another page is open, and is there on the way back', async () => {
   const c = await h.open([['q', 'a']]);
   await h.say('go');
