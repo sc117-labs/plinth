@@ -222,21 +222,28 @@ function beginRename(cid, where) {
   $('#chat-rename')?.focus();
   $('#chat-rename')?.select();
 }
-async function endRename(keep) {
+async function endRename(keep, back = true) {
   if (!renaming) return;
   const { cid, where, value } = renaming, before = find(cid)?.title || '';
   renaming = null;
   redraw();
-  if (where === 'top') $('#chat-title-menu')?.focus(); else $(`#chat-rows [data-id="${cid}"]`)?.focus();
+  if (back) (where === 'top' ? $('#chat-title-menu') : $(`#chat-rows [data-id="${cid}"]`))?.focus();
   if (!keep || !value.trim() || value.trim() === before) return;
   try { await chats.rename(cid, value); } catch (e) { toast(e.message, 'error'); }
 }
-document.addEventListener('focusout', (e) => { if (e.target?.id === 'chat-rename' && e.target.isConnected) void endRename(true); });
+// the focus is on its way to what was pressed, and stays there
+document.addEventListener('focusout', (e) => { if (e.target?.id === 'chat-rename' && e.target.isConnected) void endRename(true, false); });
 
 /* ---------- actions ---------- */
 
+/** Whether the focus may be moved after a wait: it is nowhere, went with what was pressed, or is still in `places`. Who types or
+ *  has gone on elsewhere is left alone. */
+export function focusFree(places = '#chat-menu') {
+  const at = document.activeElement;
+  return !at || at === document.body || !at.isConnected || !!at.closest(places);
+}
 /** After a delete the row is gone and the focus with it: Undo is what the person may want next. */
-const focusUndo = () => $('#chat-undos')?.lastElementChild?.querySelector('button')?.focus();
+const focusUndo = () => { if (focusFree()) $('#chat-undos')?.lastElementChild?.querySelector('button')?.focus(); };
 
 export const actions = {
   'chats-open'(b) {

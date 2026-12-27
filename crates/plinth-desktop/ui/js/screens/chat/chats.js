@@ -36,6 +36,10 @@ export const live = new Set();
 
 const views = new Map();
 S.chat = blank();
+/** Counts how often another conversation was shown. What takes a while compares it, and leaves somebody alone who has gone on. */
+let moves = 0;
+/** Being deleted: their views are kept until that is answered, because Undo gives them back. */
+const deleting = new Set();
 
 /** Whether anything but the words of a reply has changed since the page was drawn. */
 export const news = { any: true };
@@ -128,7 +132,7 @@ export function load(v) {
       v.loadError = null;
     } catch (e) {
       v.loadError = coded(e);
-      if (e.code === 'chat_not_found') forget(cid);
+      if (e.code === 'chat_not_found' && !deleting.has(cid)) forget(cid);
     } finally {
       v.loading = null;
       catchUp(v);
@@ -152,6 +156,7 @@ export function open(cid) {
   views.set(cid, v); // last used last
   leave();
   S.chat = v;
+  moves++;
   prune();
   changed();
   return v.loaded ? Promise.resolve() : load(v);
@@ -169,6 +174,7 @@ export function start(temporary = false) {
   kept.temporary = temporary;
   if (!kept.draft) kept.error = null; // with a draft it says why that was not sent
   S.chat = kept;
+  moves++;
   changed();
 }
 
@@ -281,7 +287,7 @@ export async function openHit(cid, message) {
   if (!v.messages.some((m) => m.id === message)) {
     try { show(v, await api.chatsSelect(cid, message)); } catch (e) { v.error = coded(e); changed(); return; }
   }
-  v.jump = message;
+  if (S.chat === v) v.jump = message;
   changed();
 }
 
@@ -309,9 +315,13 @@ export async function useRunning(v) {
   changed();
 }
 
+/** Deletes a conversation. Meanwhile the person may open it, write in it or go on to another one, so what is open counts only when
+ *  the backend has answered. */
 export async function remove(cid) {
+  let undo_ms;
+  deleting.add(cid);
+  try { ({ undo_ms } = await api.chatsDelete(cid)); } finally { deleting.delete(cid); }
   const c = metaOf(cid), v = views.get(cid), wasOpen = isOpen(cid);
-  const { undo_ms } = await api.chatsDelete(cid);
   drop(cid);
   views.delete(cid);
   live.delete(cid);
@@ -322,11 +332,13 @@ export async function remove(cid) {
     put(back);
     // the draft was never saved, so it comes back from here; the messages are read again, because a reply was stopped
     if (v) { v.gone = false; v.loaded = false; v.meta = back; views.set(cid, v); }
-    if (wasOpen && S.chat.cid == null && !S.chat.draft && !S.chat.messages.length) await open(cid);
+    const { draft, attachments, messages, reading } = S.chat;
+    if (moves === left && !draft && !attachments.length && !messages.length && !reading?.()) await open(cid);
     else changed();
   };
   offer(entry, undo_ms);
   if (wasOpen) start(false);
+  const left = wasOpen ? moves : null; // the empty page in its place
   changed();
 }
 function expire(entry) {

@@ -163,6 +163,14 @@ assert.equal((await press('Enter')).what, 'chats-undo', 'after a delete the focu
 await press('Enter');
 await page.waitForFunction(() => document.querySelector('#h-chat').textContent.endsWith('Named by keyboard'));
 
+// a click elsewhere ends the renaming, and the focus is where the click was
+await page.click('#chat-title-menu');
+await page.click('#chat-menu [data-action="chats-rename"]');
+await page.keyboard.type('Named by a click');
+await page.click('#chat-in');
+await page.waitForFunction(() => document.querySelector('#h-chat').textContent.endsWith('Named by a click'));
+assert.equal((await at()).what, 'chat-in');
+
 /* ---------- a narrow window: the list is a drawer ---------- */
 await page.setViewportSize({ width: 760, height: 620 });
 await frame();

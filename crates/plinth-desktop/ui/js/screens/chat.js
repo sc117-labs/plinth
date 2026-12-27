@@ -689,7 +689,7 @@ function jumpTo(c, l, follow) {
   follow.moved();
   // for the keyboard and a screen reader; it is no control, so it gets no ring (css/chat.css)
   node.setAttribute('tabindex', '-1');
-  node.focus({ preventScroll: true });
+  if (side.focusFree('#chat-rows, #chat-drawer')) node.focus({ preventScroll: true });
   const bubble = bubbleOf(node);
   bubble.classList.add('mark', 'found');
   setTimeout(() => bubble.classList.remove('found'), 1600); // and it fades

@@ -560,7 +560,170 @@ test('deleting a conversation that is being answered stops it, and its last word
   assert.equal(S.chat.busy, false);
 });
 
+/** Begins to delete a conversation from its row, and holds the answer of the backend back. */
+async function deleteLate(cid) {
+  const g = gate();
+  fake.hold.chats_delete = g.wait;
+  chat.actions['chats-menu']($(`#chat-rows .icon-btn[data-id="${cid}"]`));
+  void act('chats-delete', $('#chat-menu').querySelector('[data-action="chats-delete"]'));
+  await settle();
+  return g;
+}
+const typeHere = (text) => { $('#chat-in').focus(); h.type(text); };
+const undoButton = () => $('#chat-undos').querySelector('button');
+const TEXT = { kind: 'text', name: 'b.txt', size: 1, mime: 'text/plain', url: 'data:text/plain;base64,YQ==' };
+
+test('somebody who went on to another conversation while one is deleted stays there, with the draft and the focus', async () => {
+  for (const temporary of [false, true]) {
+    const b = await h.open([['other', 'thing']], { title: 'B' }), a = await h.open([['q', 'a']], { title: 'A', temporary });
+    h.type('for A');
+    const g = await deleteLate(a.id);
+    await chats.open(b.id);
+    await settle();
+    typeHere('for B');
+    S.chat.attachments = [{ ...TEXT }];
+    g.open();
+    await settle();
+    assert.equal(S.chat.cid, b.id);
+    assert.equal($('#chat-in').value, 'for B');
+    assert.equal(document.activeElement, $('#chat-in'));
+    await act('chats-undo', undoButton());
+    assert.equal(S.chat.cid, b.id, 'nor does Undo take anybody away');
+    assert.deepEqual([S.chat.draft, S.chat.attachments.length], ['for B', 1]);
+    await chats.open(a.id);
+    await settle();
+    assert.deepEqual([h.texts(), $('#chat-in').value], [['q', 'a'], 'for A']);
+  }
+});
+
+test('a conversation that is opened only while it is deleted keeps what was written there for Undo', async () => {
+  for (const temporary of [false, true]) {
+    const a = fake.seed({ title: 'A', target: TARGET, turns: [['q', 'a']], temporary });
+    chats.put(fake.meta(a));
+    const b = await h.open([['other', 'thing']], { title: 'B' });
+    const g = await deleteLate(a.id);
+    await chats.open(a.id);
+    await settle();
+    typeHere('written meanwhile');
+    S.chat.attachments = [{ ...TEXT }];
+    g.open();
+    await settle();
+    assert.equal(S.chat.cid, null, 'it is gone, so an empty page is there');
+    assert.equal($('#chat-in').value, '');
+    assert.equal(document.activeElement, $('#chat-in'), 'who types is left alone');
+    await act('chats-undo', undoButton());
+    assert.equal(S.chat.cid, a.id);
+    assert.deepEqual([$('#chat-in').value, S.chat.attachments.map((x) => x.name)], ['written meanwhile', ['b.txt']]);
+    await chats.open(b.id);
+  }
+});
+
+test('a view that finds its conversation gone before the delete has answered is not lost either', async () => {
+  const a = fake.seed({ title: 'A', target: TARGET, turns: [['q', 'a']] });
+  chats.put(fake.meta(a));
+  const b = await h.open([['other', 'thing']]);
+  const g = gate(), real = fake.chats_delete.bind(fake);
+  fake.chats_delete = (req) => { const answer = real(req); delete fake.chats_delete; return g.wait.then(() => answer); };
+  void chats.remove(a.id);
+  await settle();
+  await chats.open(a.id);
+  typeHere('written meanwhile');
+  await chats.open(b.id);
+  g.open();
+  await settle();
+  assert.equal(S.chat.cid, b.id);
+  await act('chats-undo', undoButton());
+  await chats.open(a.id);
+  await settle();
+  assert.deepEqual([h.texts(), $('#chat-in').value], [['q', 'a'], 'written meanwhile']);
+});
+
+test('Undo opens the conversation again only on the empty page its delete has left', async () => {
+  const after = async (run) => {
+    const b = await h.open([['other', 'thing']], { title: 'B' }), a = await h.open([['q', 'a']], { title: 'A' });
+    await chats.remove(a.id);
+    h.flush();
+    const g = gate();
+    fake.hold.chats_undo_delete = g.wait;
+    void act('chats-undo', undoButton());
+    await settle();
+    await run(b);
+    g.open();
+    await settle();
+    assert.ok(chats.list.items.some((c) => c.id === a.id), 'it is back in the list');
+    const at = S.chat.cid === a.id ? 'A' : S.chat.cid === b.id ? 'B' : S.chat.cid;
+    Object.assign(S.chat, { draft: '', attachments: [], reading: null });
+    return at;
+  };
+  assert.equal(await after(() => {}), 'A');
+  assert.equal(await after((b) => chats.open(b.id)), 'B');
+  assert.equal(await after(() => typeHere('something new')), null);
+  assert.equal(await after(() => { S.chat.attachments = [{ ...TEXT }]; }), null);
+  assert.equal(await after(() => { S.chat.reading = () => true; }), null);
+  assert.equal(await after(() => act('chats-new-temporary')), null, 'a new one was asked for');
+});
+
+test('after a delete the focus goes to Undo, unless it is somewhere else by then', async () => {
+  const one = await h.open([['q', 'a']]);
+  const g = await deleteLate(one.id);
+  $(`#chat-rows .icon-btn[data-id="${one.id}"]`).focus(); // the menu closes and gives it back
+  g.open();
+  await settle();
+  assert.equal(document.activeElement, undoButton());
+  const two = await h.open([['q', 'a']]);
+  const late = await deleteLate(two.id);
+  $('#chat-search').focus();
+  late.open();
+  await settle();
+  assert.equal(document.activeElement, $('#chat-search'));
+});
+
+test('a new name is kept when the focus goes elsewhere, and the focus stays there', async () => {
+  const c = await h.open([['q', 'a']]);
+  const rename = async () => { chat.actions['chats-menu']($('#chat-title-menu')); await act('chats-rename', $('#chat-menu').querySelector('[data-action="chats-rename"]')); return $('#chat-rename'); };
+  const box = await rename();
+  box.value = 'Renamed';
+  chat.onInput({ target: box });
+  $('#chat-in').focus();
+  h.fire('focusout', box);
+  await settle();
+  assert.equal(fake.conversations.get(c.id).title, 'Renamed');
+  assert.equal(document.activeElement, $('#chat-in'));
+  chat.onKey({ key: 'Escape', target: await rename(), preventDefault() {} });
+  await settle();
+  assert.equal(document.activeElement, $('#chat-title-menu'), 'with a key it goes back');
+});
+
 /* ---------- search ---------- */
+
+test('a message that was looked for comes into view only for somebody who still waits for it', async () => {
+  const c = fake.seed({ title: 'Trip', target: TARGET, turns: [['where', 'first answer'], ['x', 'y']] });
+  fake.add(c, [...c.messages.keys()][0], 'assistant', 'the second one');
+  const [, first] = [...c.messages.keys()], b = await h.open([['other', 'thing']]);
+  const late = async (run) => {
+    const g = gate();
+    fake.hold.chats_select = g.wait;
+    fake.setLeaf(c, [...c.messages.keys()].at(-1));
+    await chats.open(c.id);
+    await chats.load(S.chat);
+    const opening = chats.openHit(c.id, first);
+    await settle();
+    await run();
+    g.open();
+    await opening;
+    await settle();
+  };
+  await late(() => $('#chat-rows .chat-row-main').focus());
+  assert.ok(document.activeElement.closest('#chat-list'), 'the message has the focus');
+  await late(() => typeHere('typing'));
+  assert.equal(document.activeElement, $('#chat-in'));
+  await late(() => chats.open(b.id));
+  assert.equal(S.chat.cid, b.id);
+  $('#chat-search').focus();
+  await chats.open(c.id);
+  await settle();
+  assert.equal(document.activeElement, $('#chat-search'), 'coming back later is not that search any more');
+});
 
 test('search shows the words where they are, and opens the message, also when it is in another version', async () => {
   const c = fake.seed({ title: 'Trip', target: TARGET, turns: [['where', 'the <i>first</i> Answer'], ['x', 'y']] });
