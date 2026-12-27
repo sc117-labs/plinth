@@ -65,12 +65,14 @@ export async function listModels(v) {
 /* ---------- where a conversation goes ---------- */
 
 const runningId = () => (running() ? S.instance.library_id || `${S.instance.repo}/${S.instance.file}` : null);
+/** The model that runs, by name: a choice stays the choice of this model also when another one runs later. */
+const localPick = () => ({ kind: 'local', model: runningId(), instance_alias: S.instance?.alias });
 const servicePick = (model) => ({ kind: 'service', key_ref: service.ref, model: model || service.model });
 
 /** What a new conversation begins with: the kind that was picked last, by hand, in any conversation. */
 function usual() {
   const last = S.settings?.chat_target;
-  if (last?.kind !== 'service' || !['ready', 'unknown'].includes(service.state)) return { kind: 'local' };
+  if (last?.kind !== 'service' || !['ready', 'unknown'].includes(service.state)) return localPick();
   return servicePick(last.key_ref === service.ref ? last.model : null);
 }
 /** What the command that makes a conversation is told. */
@@ -80,7 +82,7 @@ export const pickOf = (v) => v.pick || usual();
 export function targetOf(v) {
   if (v.cid != null && !v.pick) return v.meta?.target ?? null;
   const pick = pickOf(v);
-  if (pick.kind === 'local') return { kind: 'local', model: runningId(), instance_alias: S.instance?.alias };
+  if (pick.kind === 'local') return pick;
   return { kind: 'service', model: pick.model, host: service.host, service_id: pick.key_ref };
 }
 /** Whether it can be sent there now. Only for the page: the backend checks the same before it sends. */
@@ -97,10 +99,10 @@ function remember(pick) {
 function pick(v, target) {
   forgetWant(v);
   adding = null;
-  remember(target);
+  remember(target.kind === 'local' ? { kind: 'local' } : target);
   return choose(v, target);
 }
-export const pickRunning = (v) => pick(v, { kind: 'local' });
+export const pickRunning = (v) => pick(v, localPick());
 export const pickService = (v, model) => (service.state === 'ready' ? pick(v, servicePick(model)) : undefined);
 
 /* ---------- models on this PC ---------- */
@@ -188,6 +190,6 @@ function arrive() {
     if (!isRunning(v.want)) continue;
     v.want = null;
     waiting.delete(v);
-    if (v.cid == null || !fits(v.meta?.target)) void choose(v, { kind: 'local' });
+    if (v.cid == null || !fits(v.meta?.target)) void choose(v, localPick());
   }
 }

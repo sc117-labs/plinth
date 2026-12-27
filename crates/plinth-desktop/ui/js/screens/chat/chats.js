@@ -232,6 +232,7 @@ export function start(temporary = false) {
   unmade = kept;
   kept.temporary = temporary;
   if (!kept.draft) kept.error = null; // with a draft it says why that was not sent
+  if (!begun(kept)) kept.pick = null; // nothing is begun with that model
   S.chat = kept;
   moves++;
   changed();
@@ -370,6 +371,12 @@ export const rename = async (cid, title) => {
 };
 export const pin = async (cid, pinned) => { patch(cid, { ...(await api.chatsPin(cid, pinned)), pinned }); };
 
+/** A choice as the backend takes it: for a model on this PC it is told only that, and looks itself which one runs. */
+const told = (pick) => (pick.kind === 'local' ? { kind: 'local' } : pick);
+/** The model that runs can change before the backend looks. Then the conversation has another one than was chosen, and nothing may be sent. */
+function meant(pick, target) {
+  if (pick.kind === 'local' && pick.model && target?.model !== pick.model) throw Object.assign(new Error('another model'), { code: 'chat_model_changed', params: { model: pick.model } });
+}
 const saving = new Set();
 /** Keeps the promise of a command that tells the backend to use the model that runs: it looks which one that is when it gets there. */
 function track(p) { saving.add(p); const done = () => saving.delete(p); p.then(done, done); return p; }
@@ -388,7 +395,7 @@ export function choose(v, pick) {
     while (v.pick) {
       while (v.sending) await v.doing; // a turn that begins names the version, and this makes a new one
       const mine = v.pick;
-      try { patch(v.cid, await api.chatsSetTarget(v.cid, mine)); taken = true; } catch (e) { taken = false; if (v.pick === mine) v.error = coded(e); }
+      try { const now = await api.chatsSetTarget(v.cid, told(mine)); patch(v.cid, now); meant(mine, now.target); taken = true; } catch (e) { taken = false; if (v.pick === mine) v.error = coded(e); }
       if (v.pick === mine) v.pick = null;
     }
     v.choosing = null;
@@ -481,13 +488,14 @@ export async function send(v, text, files = [], typed = true, target = { kind: '
     v.messages.push(user, answer());
     return ask(v, async () => {
       if (v.cid == null) {
-        const c = await track(api.chatsCreate({ title: titleOf(text, files), target, temporary: v.temporary }));
+        const c = await track(api.chatsCreate({ title: titleOf(text, files), target: told(target), temporary: v.temporary }));
         if (v.pick === pick) v.pick = null;
         if (unmade === v) unmade = blank();
         sent(v);
         Object.assign(v, { cid: c.id, meta: c, version: c.version, made: true });
         views.set(c.id, v);
         put(c);
+        meant(target, c.target);
       }
       return api.chatsSend({ id: v.cid, parent, version: v.version, content: text, files: files.map(wire) });
     }, { user, undone });

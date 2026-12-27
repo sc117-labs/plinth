@@ -443,6 +443,74 @@ test('a new conversation goes where the last choice by hand went, also after a r
   assert.equal(h.calls('chats_create')[2].target.kind, 'local');
 });
 
+test('a model that was chosen for a conversation that is not sent yet is not exchanged for the one that runs later', async () => {
+  for (const choose of [async () => { await starting(1); starts.at(-1).runs(); await settle(); }, async () => { runs(1); await settle(); await pick('chat-pick-running'); }]) {
+    runs(0);
+    await act('chats-new');
+    await choose();
+    h.type('for Beta');
+    assert.equal(why(), null);
+    const other = await open(TARGET(0));
+    await starting(2);
+    starts.at(-1).runs();
+    await settle();
+    assert.equal(other.target.model, TARGET(2).model);
+    await act('chats-new');
+    assert.equal($('#chat-in').value, 'for Beta');
+    assert.equal(name(), 'Beta-27B');
+    assert.match(why(), /uses Beta-27B, which is not the model running now/);
+    const made = h.calls('chats_create').length;
+    await act('chat-send');
+    assert.equal(h.calls('chats_create').length, made, 'nothing goes to a model that was not chosen');
+    await press('Use Gamma-4B instead');
+    await act('chat-send');
+    assert.deepEqual(h.calls('chats_create').at(-1).target, { kind: 'local' }, 'the backend is told no more than it knows');
+    assert.equal(fake.conversations.get(S.chat.cid).target.model, TARGET(2).model);
+    fake.end(S.chat.cid);
+    await settle();
+  }
+  // with nothing begun in it, a new conversation has the model that runs, as always
+  await act('chats-new');
+  await pick('chat-pick-running');
+  runs(0);
+  await settle();
+  await act('chats-new');
+  assert.equal(name(), 'Alpha-9B');
+  assert.equal(why(), null);
+});
+
+test('when the Studio switches the model in the moment of a choice or a first message, nothing is sent to the other one', async () => {
+  // a first message
+  let g = gate();
+  fake.hold.chats_create = g.wait;
+  h.type('for Alpha');
+  void act('chat-send');
+  await settle();
+  runs(1);
+  g.open();
+  await settle();
+  assert.equal(h.calls('chats_send').length, 0);
+  assert.equal($('#chat-in').value, 'for Alpha');
+  assert.match($('#chat-part-notes').textContent, /org\/Alpha-9B/);
+  assert.equal(fake.ordered().length, 0, 'no empty conversation is left');
+  h.type('');
+  // a choice, with a message that waits for it
+  const c = await open(TARGET(0));
+  g = gate();
+  fake.hold.chats_set_target = g.wait;
+  await tap('chat-pick-running');
+  h.type('for Beta');
+  void act('chat-send');
+  await settle();
+  runs(2);
+  g.open();
+  await settle();
+  assert.equal(h.calls('chats_send').length, 0);
+  assert.equal($('#chat-in').value, 'for Beta');
+  assert.equal(name(), 'Gamma-4B', 'the page shows what the conversation has now');
+  assert.equal(S.chat.version, c.version);
+});
+
 test('without the service, new conversations begin on this PC again', async () => {
   S.settings = { chat_target: { kind: 'service', key_ref: 'ref-a', model: 'x' } };
   for (const [s, error] of [[null, null], [null, 'byok_unavailable']]) {
