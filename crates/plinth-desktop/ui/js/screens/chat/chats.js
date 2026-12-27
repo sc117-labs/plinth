@@ -23,6 +23,7 @@ export const blank = (temporary = false) => ({
   cid: null, meta: null, temporary, version: 0, messages: [], summary: null, draft: '', attachments: [], attachError: null,
   busy: false, id: null, sending: false, compacting: null, compact: null, unsaved: null, error: null, stats: null, early: [],
   loading: null, loaded: true, from: null, doing: null, editing: null, edits: new Map(),
+  pick: null, choosing: null, want: null, launchError: null,
 });
 
 export const list = { items: [], next: null, loading: false, error: null, loaded: false };
@@ -45,7 +46,7 @@ const deleting = new Set();
 
 /** Whether anything but the words of a reply has changed since the page was drawn. */
 export const news = { any: true };
-function changed() { news.any = true; notify('chat'); }
+export function changed() { news.any = true; notify('chat'); }
 const coded = (e) => (e?.code ? { code: e.code, params: e.params || {}, next: e.next || [] } : { what: e?.message || String(e), why: '' });
 /** Whether the backend would refuse another turn: it writes a reply or a summary, or has one that is not saved. */
 const taken = (v) => !!(v.busy || v.sending || v.compacting || v.unsaved);
@@ -167,6 +168,7 @@ async function alone(v, run, wait = false) {
   const slow = setTimeout(changed, 150);
   try {
     if (v.loading) await ready(v);
+    if (v.choosing && !await v.choosing) return false; // it would go where it was not meant to go
     if (v.loadError && !wait && !v.gone) { await load(v); if (v.loadError) return false; }
     return await run();
   } finally {
@@ -235,7 +237,7 @@ export function start(temporary = false) {
   changed();
 }
 
-const wanted = (v) => v === S.chat || occupied(v) || v.loading || v.draft || v.attachments?.length || v.editing || v.edits?.size || v.reading?.();
+const wanted = (v) => v === S.chat || occupied(v) || v.loading || v.draft || v.attachments?.length || v.editing || v.edits?.size || v.want || v.reading?.();
 function prune() {
   const spare = [...views.values()].filter((v) => !wanted(v));
   for (const v of spare.slice(0, Math.max(0, spare.length - KEEP))) views.delete(v.cid);
@@ -368,11 +370,26 @@ export const rename = async (cid, title) => {
 };
 export const pin = async (cid, pinned) => { patch(cid, { ...(await api.chatsPin(cid, pinned)), pinned }); };
 
-/** From now on this conversation goes to the model that runs. Nothing is sent by it. */
-export async function useRunning(v) {
-  if (v.cid == null) return;
-  try { patch(v.cid, await api.chatsSetTarget(v.cid, { kind: 'local' })); v.error = null; } catch (e) { v.error = coded(e); }
+/** Where this conversation goes from now on. Nothing is sent by it. The last choice counts, whichever is answered first. One that is not
+ *  made yet is told with its first message. Resolves to whether the last choice was taken. */
+export function choose(v, pick) {
+  v.pick = pick;
+  v.error = null;
+  if (v.cid == null) { changed(); return true; }
+  v.choosing ||= (async () => {
+    let taken = true;
+    while (v.pick) {
+      while (v.sending) await v.doing; // a turn that begins names the version, and this makes a new one
+      const mine = v.pick;
+      try { patch(v.cid, await api.chatsSetTarget(v.cid, mine)); taken = true; } catch (e) { taken = false; if (v.pick === mine) v.error = coded(e); }
+      if (v.pick === mine) v.pick = null;
+    }
+    v.choosing = null;
+    changed();
+    return taken;
+  })();
   changed();
+  return v.choosing;
 }
 
 /** Deletes a conversation. Meanwhile the person may open it, write in it or go on to another one, so what is open counts only when
@@ -441,13 +458,14 @@ const wire = (a) => (a.message != null && a.hash
  * again and its words and files are back in the composer. `typed` is false for an example: nobody wrote it, so it does not
  * come back in front of what is there.
  */
-export async function send(v, text, files = [], typed = true) {
+export async function send(v, text, files = [], typed = true, target = { kind: 'local' }) {
   const undone = () => {
     if (!typed) return;
     v.draft = v.draft ? `${text}\n\n${v.draft}` : text;
     v.attachments = [...files, ...(v.attachments || [])];
   };
   let begun = false;
+  const { pick } = v;
   const done = await alone(v, () => {
     if (taken(v) || v.gone) return false;
     begun = true;
@@ -456,7 +474,8 @@ export async function send(v, text, files = [], typed = true) {
     v.messages.push(user, answer());
     return ask(v, async () => {
       if (v.cid == null) {
-        const c = await api.chatsCreate({ title: titleOf(text, files), target: { kind: 'local' }, temporary: v.temporary });
+        const c = await api.chatsCreate({ title: titleOf(text, files), target, temporary: v.temporary });
+        if (v.pick === pick) v.pick = null;
         if (unmade === v) unmade = blank();
         sent(v);
         Object.assign(v, { cid: c.id, meta: c, version: c.version, made: true });
@@ -467,6 +486,7 @@ export async function send(v, text, files = [], typed = true) {
     }, { user, undone });
   });
   if (!begun) { undone(); changed(); }
+  if (v.cid == null) v.pick ??= pick; else if (v.pick && !v.choosing) void choose(v, v.pick); // chosen while it was being made
   return done;
 }
 

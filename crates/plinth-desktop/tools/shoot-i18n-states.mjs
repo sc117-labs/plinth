@@ -3,6 +3,7 @@
 // run is going.   node tools/shoot-i18n-states.mjs <outDir>
 // Build first: cargo build -p plinth-desktop --features "custom-protocol mock-backend"
 import { mkdirSync } from 'node:fs';
+import { demoChats } from './demo-chats.mjs';
 import { launch } from './drive.mjs';
 import { FIT } from './layout-audit.mjs';
 import { WORK } from './workdir.mjs';
@@ -74,9 +75,10 @@ try {
   // 3. running model: workspace, chat, monitor
   await go('workspace'); await page.waitForTimeout(800);
   await shot('workspace-running', 'en', ['light', 'dark']);
+  await demoChats(page);
   await go('chat'); await page.waitForTimeout(500);
-  await page.fill('#chat-in', 'Hello, who are you?'); await click('#chat-in ~ button, [data-action="chat-send"]').catch(() => {});
-  await page.waitForTimeout(9000);
+  await page.fill('#chat-in', 'Hello, who are you?'); await click('#chat-send');
+  await page.waitForFunction(() => !window.__plinth.S.chat.busy && window.__plinth.S.chat.messages.length === 2);
   await shot('chat-answer', 'en', ['light', 'dark']);
   await lang('zh-CN'); await page.waitForTimeout(400); await shot('chat-answer', 'zh-CN');
   await lang('en');

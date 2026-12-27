@@ -1,6 +1,5 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chatTarget } from '../ui/js/screens/chat-target.mjs';
 import { savedOpenAIList } from '../ui/js/saved-openai-list.mjs';
 import { externalModelPreview } from '../ui/js/external-model-preview.mjs';
 
@@ -281,65 +280,3 @@ test('saved list recheck finishing after a source switch cannot retire a newer h
     assert.deepEqual(received, [{ protocol: 'openai', baseUrl: next.baseUrl, model: 'Same' }]);
   }
 });
-
-for (const action of ['destroy and remount', 'rebind the same model']) {
-  test('saved preview cancels a delayed prepare once after ' + action, async () => {
-    let saved = profile;
-    const check = ref => ref === saved.keyRef ? saved : null;
-    const target = chatTarget({ byok: () => saved, checkByokTarget: check });
-    const started = Promise.withResolvers();
-    const delayed = Promise.withResolvers();
-    const calls = [];
-    const list = savedOpenAIList(() => target.state, {
-      prepare(ref) {
-        calls.push(['prepare', ref]);
-        started.resolve();
-        return calls.length === 1 ? delayed.promise : 'current';
-      },
-      review(id) { calls.push(['review', id]); return result; },
-      cancel(id) { calls.push(['cancel', id]); },
-    });
-    await target.preview();
-    const initial = target.state;
-    assert.equal(initial.kind, 'verified');
-    const old = mount('en', list, check);
-    old.view.prepare(profile);
-    assert.deepEqual(calls, []);
-    const detached = old.first();
-    const pending = detached.click();
-    await started.promise;
-
-    let active = old;
-    if (action === 'destroy and remount') {
-      old.view.destroy();
-      active = mount('en', list, check, old);
-      // Keep the verified snapshot identical so only teardown can cancel the old request.
-      assert.equal(target.state, initial);
-    } else {
-      saved = { ...profile, keyRef: 'ref-two', baseUrl: 'https://two.invalid' };
-      target.invalidate();
-      old.changes.dispatchEvent(new Event('change'));
-      await target.preview();
-      assert.equal(target.state.keyRef, saved.keyRef);
-    }
-    active.view.prepare({ protocol: 'openai', ...target.state });
-    await detached.click();
-    assert.deepEqual(calls, [['prepare', profile.keyRef]]);
-    await active.first().click();
-    active.pick(1);
-    await active.first().click();
-    const displayed = active.view.candidate;
-    assert.deepEqual(displayed, { protocol: 'openai', baseUrl: saved.baseUrl, model: 'Same' });
-
-    delayed.resolve('obsolete');
-    await pending;
-    assert.deepEqual(calls, [
-      ['prepare', profile.keyRef], ['prepare', saved.keyRef],
-      ['review', 'current'], ['cancel', 'obsolete'],
-    ]);
-    const received = [];
-    assert.equal(active.view.handoff(displayed, value => received.push(value)), true);
-    assert.deepEqual(received, [displayed]);
-    active.view.destroy();
-  });
-}

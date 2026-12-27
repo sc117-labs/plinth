@@ -36,5 +36,5 @@ cargo build -p plinth-desktop --features custom-protocol # 带界面的调试版
 | `site/` | 静态网站，<https://plinth.sc117.org/> |
 | `docs/` | 架构说明、命令行契约、发布说明 |
 | `docs/roadmap.md` | 版本文档：已发布版本、下一版本计划、推迟事项与已知限制 |
-| [`byok-chat-guide.md`](byok-chat-guide.md) | 在 Plinth 中使用自带 API 密钥；其中选入上一轮问答的章节尚未发布 |
+| [`byok-chat-guide.md`](byok-chat-guide.md) | 用自己的 API 密钥和云端服务聊天 |
 | `design/` | 令牌、图标、品牌标记、模拟图 |

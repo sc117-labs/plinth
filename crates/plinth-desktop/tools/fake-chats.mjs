@@ -22,6 +22,10 @@ export class FakeChats {
     /** Set by a test: the next call of a command waits for a promise, or fails with a code. */
     this.hold = {};
     this.fail = {};
+    /** The saved cloud service as `byok_get` tells it, or null; `serviceError` is what that answers instead (Linux: `byok_unavailable`). */
+    this.service = null;
+    this.serviceError = null;
+    this.serviceModels = [];
   }
 
   /* ---------- helpers ---------- */
@@ -41,6 +45,18 @@ export class FakeChats {
     const i = this.instance();
     if (i?.state !== 'running') throw this.error('chat_no_model');
     return { kind: 'local', model: i.library_id || `${i.repo}/${i.file}`, instance_alias: i.alias };
+  }
+  /** What the host makes of the `target` of a request. */
+  picked(target) {
+    if (target.kind === 'local') return this.localTarget();
+    const s = this.savedService();
+    if (s.keyRef !== target.key_ref) throw this.error('chat_service_changed');
+    return { kind: 'service', service_id: s.keyRef, model: target.model || s.model, instance_alias: null, host: new URL(s.baseUrl).host };
+  }
+  savedService() {
+    if (this.serviceError) throw this.error(this.serviceError === 'byok_unavailable' ? 'chat_service_unsupported' : 'chat_service_unreadable');
+    if (!this.service) throw this.error('chat_service_missing');
+    return this.service;
   }
   live(c) { return [...c.messages.values()].filter((m) => !m.deletion); }
   children(c, parent) { return this.live(c).filter((m) => m.parent === parent).sort((a, b) => a.id - b.id); }
@@ -110,6 +126,7 @@ export class FakeChats {
       const i = this.instance();
       if (i?.state !== 'running' || JSON.stringify(this.localTarget()) !== JSON.stringify(c.target)) throw this.error('chat_model_changed', { model: c.target.model });
     }
+    if (c.target.kind === 'service' && this.savedService().keyRef !== c.target.service_id) throw this.error('chat_service_changed');
     let user = null, parent = req.parent ?? null;
     if (op === 'regenerate' && !(c.messages.get(parent)?.role === 'user' && c.messages.get(parent).status !== 'refused')) throw this.error('chat_not_accepted', { detail: 'not accepted: only a user message that was not refused can be answered again' });
     if (op === 'continue' && !c.messages.get(parent)?.content.trim()) throw this.error('chat_nothing_to_continue');
@@ -183,7 +200,11 @@ export class FakeChats {
   }
 
   /* ---------- the commands ---------- */
-  handles(cmd) { return cmd.startsWith('chats_') || cmd === 'chat_cancel'; }
+  handles(cmd) { return cmd.startsWith('chats_') || cmd === 'chat_cancel' || cmd.startsWith('byok_'); }
+  byok_get() { if (this.serviceError) throw this.serviceError; return this.service && { ...this.service }; }
+  byok_save({ baseUrl, model }) { this.service = { baseUrl, model, keyRef: `ref-${this.next.request++}` }; return { ...this.service }; }
+  byok_delete() { this.service = null; }
+  chats_models({ key_ref }) { if (this.savedService().keyRef !== key_ref) throw this.error('chat_service_changed'); return { data: this.serviceModels.map((id) => ({ id })) }; }
   async handle(cmd, req = {}) {
     this.calls.push([cmd, structuredClone(req)]);
     if (this.hold[cmd]) { const wait = this.hold[cmd]; delete this.hold[cmd]; await wait; }
@@ -193,7 +214,7 @@ export class FakeChats {
   chats_status({ retry }) { if (retry && this.afterRetry) this.status = this.afterRetry; return structuredClone(this.status); }
   chats_create({ title = '', target = null, temporary = false }) {
     if (!temporary) this.writable(0);
-    return this.meta(this.seed({ title, target: target ? this.localTarget() : null, temporary }));
+    return this.meta(this.seed({ title, target: target ? this.picked(target) : null, temporary }));
   }
   ordered() {
     return [...this.conversations.values()].filter((c) => !c.deleted && c.id < FakeChats.TEMPORARY)
@@ -227,7 +248,7 @@ export class FakeChats {
   change(id, set) { this.writable(id); const c = this.need(id); Object.assign(c, set); return { version: ++c.version }; }
   chats_rename({ id, title }) { return this.change(id, { title: title.split(/\s+/).join(' ').trim() }); }
   chats_pin({ id, pinned }) { return this.change(id, { pinned }); }
-  chats_set_target({ id }) { const target = this.localTarget(); return { ...this.change(id, { target }), target }; }
+  chats_set_target({ id, target: asked }) { const target = this.picked(asked); return { ...this.change(id, { target }), target }; }
   chats_delete({ id }) {
     this.writable(id);
     const run = this.running.get(id);

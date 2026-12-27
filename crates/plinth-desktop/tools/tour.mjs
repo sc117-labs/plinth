@@ -2,6 +2,7 @@
 // import, error states) and screenshots them.  node tools/tour.mjs <outDir> [W H] [dark]
 import { mkdirSync, writeFileSync, mkdtempSync } from 'node:fs';
 import path from 'node:path';
+import { demoChats } from './demo-chats.mjs';
 import { launch } from './drive.mjs';
 import { WORK } from './workdir.mjs';
 
@@ -17,6 +18,7 @@ const click = (sel, o) => page.click(sel, { timeout: 8000, ...o });
 const run = async () => {
   await page.setViewportSize({ width: W, height: H });
   await page.waitForTimeout(2000);
+  await demoChats(page);
   await click('#onb [data-action="onb-skip"]');
   await page.waitForTimeout(400);
   if (dark) await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });

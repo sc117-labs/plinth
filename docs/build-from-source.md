@@ -36,5 +36,5 @@ The installer (NSIS, with updater signing) is built from `crates/plinth-desktop`
 | `site/` | the static website, <https://plinth.sc117.org/> |
 | `docs/` | architecture notes, the CLI contract, release notes |
 | `docs/roadmap.md` | the version document: what shipped, what the next version plans, deferred work and known limits |
-| [`byok-chat-guide.md`](byok-chat-guide.md) | using your own API key in Plinth; the section on including the previous round is not yet released |
+| [`byok-chat-guide.md`](byok-chat-guide.md) | chatting with a cloud service through your own API key |
 | `design/` | tokens, icons, brand marks, mockups |

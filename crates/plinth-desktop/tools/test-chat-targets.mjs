@@ -1,0 +1,595 @@
+// Where a conversation goes: the panel behind the name of the model, starting a model from it, the cloud service, what a new
+// conversation begins with, and what stands above the composer when nothing can be sent.
+//
+// The real chat page on mini-dom.mjs with the backend of fake-chats.mjs. Looks, the keyboard and a narrow window:
+// tools/proof-chat-targets.mjs. Run: node --test tools/test-chat-targets.mjs
+import assert from 'node:assert/strict';
+import { readdirSync, readFileSync } from 'node:fs';
+import { beforeEach, test } from 'node:test';
+import { chatPage, gate, MODEL, ui } from './chat-harness.mjs';
+
+const h = await chatPage();
+const { S, chat, chats, fake, commands, $, settle, act } = h;
+const targets = await h.load('screens/chat/targets.js');
+const { byokChanges } = await h.load('api.js');
+
+const row = (repo, file, arch = 'qwen3') => ({ id: `${repo}@main`, repo, name: repo.split('/')[1], source: 'download', path: 'D:/m', size_gb: 5, files: [{ name: file, size_gb: 5, id: `${repo}/main/${file}`, kind: 'model', gguf_arch: arch }] });
+const LIBRARY = [row('org/Alpha-9B', 'alpha-Q4_K_M.gguf'), row('org/Beta-27B', 'beta-Q5_K_M.gguf'), row('org/Gamma-4B', 'gamma-Q8_0.gguf'), row('org/embed', 'embed.gguf', 'nomic-bert')];
+const RUNS = (i) => ({ ...MODEL, name: LIBRARY[i].name, repo: LIBRARY[i].repo, file: LIBRARY[i].files[0].name, library_id: LIBRARY[i].files[0].id, alias: LIBRARY[i].name, engine: 'llama_cpp' });
+const TARGET = (i) => ({ kind: 'local', model: LIBRARY[i].files[0].id, instance_alias: LIBRARY[i].name });
+const SERVICE = { baseUrl: 'https://api.example.com/v1', model: 'gpt-5-mini', keyRef: 'ref-a' };
+const CLOUD = { kind: 'service', service_id: 'ref-a', model: 'gpt-5-mini', instance_alias: null, host: 'api.example.com' };
+
+/** What `instance_switch` was told, and what ends the start that is going on. */
+let starts = [];
+const runs = (i) => { S.instance = RUNS(i); fake.emit('instance://state', RUNS(i)); };
+commands.settings_set = ({ patch }) => { saved = { ...saved, ...patch }; return structuredClone(saved); };
+commands.instance_status = () => ({ instance: S.instance });
+commands.instance_switch = (req) => {
+  const g = gate(), i = LIBRARY.findIndex((l) => l.repo === req.repo);
+  fake.emit('instance://state', { ...RUNS(i), state: 'starting' });
+  starts.push({ i, req, runs: () => { runs(i); g.open(); }, fails: (code) => { fake.emit('instance://state', { ...RUNS(i), state: 'error' }); g.open(JSON.stringify({ code, params: {} })); } });
+  return g.wait.then((error) => { if (error) throw error; return null; });
+};
+let saved = {};
+
+beforeEach(async () => {
+  fake.reset();
+  starts = [];
+  saved = {};
+  Object.assign(S, { library: structuredClone(LIBRARY), libraryIndexing: false, settings: {}, instance: RUNS(0), run: null, current: null });
+  await targets.readService();
+  chats.start();
+  await settle();
+});
+const service = async (s = SERVICE, error = null) => { fake.service = s && { ...s }; fake.serviceError = error; await targets.readService(); h.flush(); };
+const open = async (target) => h.open([['q', 'a']], { target });
+const panel = async () => { chat.actions['chat-models']($('#chat-model')); await settle(); return $('#chat-models'); };
+const pick = async (action, find = () => true) => act(action, (await panel()).querySelectorAll(`[data-action="${action}"]`).find(find));
+/** The same without waiting for what it starts. */
+const tap = async (action) => { void pick(action); await settle(); };
+const starting = (i) => pick('chat-start', (b) => b.dataset.key === LIBRARY[i].files[0].id);
+const why = () => $('#chat-why')?.textContent ?? null;
+const buttons = () => $('#chat-why').querySelectorAll('button').map((b) => b.textContent);
+const press = (text) => { const b = $('#chat-why').querySelectorAll('button').find((x) => x.textContent === text); assert.ok(b, `${text} in ${buttons()}`); return act(b.dataset.action, b); };
+const cloudLine = () => $('#chat-part-cloud').textContent.trim();
+const name = () => $('#chat-model').textContent;
+const targetsSet = () => h.calls('chats_set_target').map((r) => r.target);
+
+/* ---------- the panel ---------- */
+
+test('the panel lists what runs, what is on this PC and can chat, and the service, as text', async () => {
+  S.library[1].name = '<img src=x>';
+  S.instance.name = '<b>Alpha</b>';
+  await service({ ...SERVICE, model: '<i>gpt</i>' });
+  await open(TARGET(0));
+  const p = await panel(), names = p.querySelectorAll('.chat-model-name').map((n) => n.textContent);
+  assert.deepEqual(names, ['<b>Alpha</b>', '<img src=x>', 'Gamma-4B', '<i>gpt</i>']);
+  assert.equal(p.querySelector('img, b, i'), null);
+  assert.equal(names.includes('embed'), false, 'a model that cannot answer is not offered');
+  assert.deepEqual(p.querySelectorAll('[aria-pressed="true"]').map((b) => b.dataset.action), ['chat-pick-running']);
+  assert.equal(p.querySelector('[data-action="chat-start"] .chat-model-do').textContent, 'Start, and stop <b>Alpha</b>', 'who is stopped is said before the press');
+  assert.ok(p.textContent.includes('api.example.com'));
+  assert.equal(p.querySelector('#chat-model-find'), null, 'few models need no search');
+  assert.equal(h.calls('chats_models').length, 0, 'the service is asked for its models only on a click');
+});
+
+test('many models can be searched, and so can a long list of the service', async () => {
+  S.library = Array.from({ length: 12 }, (_, i) => row(`org/Model-${i}`, `m${i}.gguf`));
+  fake.serviceModels = Array.from({ length: 300 }, (_, i) => `family-${i}`);
+  await service();
+  await open(TARGET(0));
+  const p = await panel(), shown = (action) => p.querySelectorAll(`[data-action="${action}"]`).length;
+  assert.equal(shown('chat-start'), 12);
+  $('#chat-model-find').value = 'model-11';
+  chat.onInput({ target: $('#chat-model-find') });
+  assert.equal(shown('chat-start'), 1);
+  await act('chat-models-list', p.querySelector('[data-action="chat-models-list"]'));
+  assert.deepEqual(h.calls('chats_models'), [{ key_ref: 'ref-a' }]);
+  assert.equal(shown('chat-pick-service'), 101);
+  assert.ok(p.textContent.includes('200 more'));
+  $('#chat-model-name').value = 'family-29';
+  chat.onInput({ target: $('#chat-model-name') });
+  assert.equal(shown('chat-pick-service'), 12, 'family-29 and family-290 to 299, beside the chosen one');
+  await act('chat-pick-service', p.querySelector('[data-model="family-299"]'));
+  assert.deepEqual(targetsSet(), [{ kind: 'service', key_ref: 'ref-a', model: 'family-299' }]);
+});
+
+test('a list that cannot be had says why, and a name can still be typed', async () => {
+  await service();
+  await open(TARGET(0));
+  const p = await panel();
+  fake.fail.chats_models = { code: 'chat_service_key', params: { host: 'api.example.com', said: 'Incorrect <key>' } };
+  await act('chat-models-list', p.querySelector('[data-action="chat-models-list"]'));
+  assert.match(p.querySelector('[role="alert"]').textContent, /did not accept the key.*Incorrect <key>/);
+  $('#chat-model-name').value = ' my/model:1 ';
+  await act('chat-model-use');
+  assert.deepEqual(targetsSet(), [{ kind: 'service', key_ref: 'ref-a', model: 'my/model:1' }]);
+  assert.equal(name(), 'my/model:1');
+});
+
+test('a list that comes back for another service or another conversation is dropped', async () => {
+  await service();
+  const other = await open(TARGET(0));
+  await open(TARGET(0));
+  const ask = async () => {
+    const p = await panel(), g = gate();
+    fake.hold.chats_models = g.wait;
+    void act('chat-models-list', p.querySelector('[data-action="chat-models-list"]'));
+    await settle();
+    return g;
+  };
+  fake.serviceModels = ['old-model'];
+  // saved again meanwhile: the backend says so, and the page reads what is saved now
+  let g = await ask();
+  fake.service = { ...SERVICE, keyRef: 'ref-b', baseUrl: 'https://new.example.com/v1' };
+  g.open();
+  await settle();
+  assert.equal(targets.service.host, 'new.example.com');
+  assert.equal(targets.service.models, null);
+  assert.equal(targets.service.listing, false);
+  // the page knew it first
+  g = await ask();
+  fake.chats_models = () => { delete fake.chats_models; return { data: [{ id: 'of-the-old-one' }] }; };
+  await service({ ...SERVICE, keyRef: 'ref-c' });
+  g.open();
+  await settle();
+  assert.equal(targets.service.models, null);
+  // somebody went on to another conversation
+  g = await ask();
+  await chats.open(other.id);
+  g.open();
+  await settle();
+  assert.equal(targets.service.models, null);
+  g = await ask();
+  g.open();
+  await settle();
+  assert.deepEqual(targets.service.models, ['old-model']);
+});
+
+/* ---------- switching ---------- */
+
+test('another target sends nothing and keeps the draft and the files, there and back', async () => {
+  await service();
+  const c = await open(TARGET(0));
+  h.type('half a question');
+  S.chat.attachments = [{ kind: 'text', name: 'notes.txt', size: 1, mime: 'text/plain', url: 'data:text/plain;base64,YQ==' }];
+  chat.render();
+  assert.match($('#chat-space').textContent, /4096/, 'the room of a model on this PC');
+  await pick('chat-pick-service');
+  assert.equal(name(), 'gpt-5-mini');
+  assert.match(cloudLine(), /api\.example\.com/);
+  assert.equal($('#chat-space').textContent.includes('4096'), false);
+  assert.equal(why(), null);
+  await pick('chat-pick-running');
+  assert.equal(cloudLine(), '');
+  assert.equal(name(), 'Alpha-9B');
+  await pick('chat-pick-service');
+  assert.deepEqual(targetsSet().map((x) => x.kind), ['service', 'local', 'service']);
+  assert.deepEqual([$('#chat-in').value, S.chat.attachments.length], ['half a question', 1]);
+  assert.equal(h.calls('chats_send').length, 0);
+  await act('chat-send');
+  assert.equal(h.calls('chats_send').length, 1);
+  assert.equal(c.target.kind, 'service');
+});
+
+test('of two choices the last one counts, also when it is answered first, and a message waits for it', async () => {
+  await service();
+  const c = await open(TARGET(0));
+  const g = gate();
+  fake.hold.chats_set_target = g.wait;
+  await tap('chat-pick-service');
+  await tap('chat-pick-running');
+  await tap('chat-pick-service');
+  h.type('to the service');
+  void act('chat-send');
+  await settle();
+  assert.equal(h.calls('chats_send').length, 0);
+  g.open();
+  await settle();
+  assert.equal(c.target.kind, 'service');
+  assert.equal(h.calls('chats_send').length, 1);
+  assert.equal(S.chat.version, c.version);
+});
+
+test('a choice that is refused sends nothing to where the conversation went before', async () => {
+  await service();
+  await open(TARGET(0));
+  const g = gate();
+  fake.hold.chats_set_target = g.wait;
+  fake.fail.chats_set_target = 'chat_store_disk_full';
+  await tap('chat-pick-service');
+  h.type('only for the service');
+  void act('chat-send');
+  await settle();
+  g.open();
+  await settle();
+  assert.equal(h.calls('chats_send').length, 0);
+  assert.equal($('#chat-in').value, 'only for the service');
+  assert.match($('#chat-part-notes').textContent, /disk is full/);
+  assert.equal(name(), 'Alpha-9B');
+});
+
+/* ---------- starting a model ---------- */
+
+test('a downloaded model is started once, and the conversation goes to it when it runs', async () => {
+  const c = await open(TARGET(0));
+  h.type('meanwhile');
+  await starting(1);
+  assert.deepEqual(starts.map((s) => [s.req.repo, s.req.file, s.req.library_id]), [['org/Beta-27B', 'beta-Q5_K_M.gguf', 'org/Beta-27B/main/beta-Q5_K_M.gguf']]);
+  assert.match(name(), /Starting Beta-27B/);
+  assert.match(why(), /Starting Beta-27B… You can write your message meanwhile/);
+  const { notify } = await h.load('store.js');
+  S.mon.model = { state: 'loading', loading_progress: 0.4, loading_stage: 'loading_weights' };
+  notify('mstate');
+  assert.match(why(), /40/);
+  const p = await panel();
+  assert.match(p.textContent, /Starting Beta-27B.*40/);
+  assert.deepEqual(p.querySelectorAll('[data-action="chat-start"] .chat-model-do').map((n) => n.textContent), ['Start, and stop Beta-27B', 'Starting…', 'Start, and stop Beta-27B'], 'it is said that the one that starts now is stopped again');
+  // a model that the library finds while the panel is open
+  S.library.push(row('org/Delta-1B', 'delta.gguf'));
+  notify('library');
+  assert.ok(p.textContent.includes('Delta-1B'));
+  S.mon.model = null;
+  await act('chat-send');
+  assert.equal(h.calls('chats_send').length, 0);
+  starts[0].runs();
+  await settle();
+  assert.equal(why(), null);
+  assert.equal(c.target.model, TARGET(1).model);
+  assert.equal($('#chat-in').value, 'meanwhile');
+  assert.equal(starts.length, 1);
+});
+
+test('who goes on to another conversation while a model starts stays there, and the first one still gets it', async () => {
+  const other = await open(TARGET(0)), c = await open(TARGET(0));
+  await starting(1);
+  await chats.open(other.id);
+  await settle();
+  starts[0].runs();
+  await settle();
+  assert.equal(S.chat.cid, other.id);
+  assert.equal(c.target.model, TARGET(1).model);
+  assert.equal(other.target.model, TARGET(0).model);
+  assert.match(why(), /uses Alpha-9B, which is not the model running now/);
+});
+
+test('what is chosen while a model starts is not taken back when it runs', async () => {
+  await service();
+  const c = await open(TARGET(0));
+  await starting(1);
+  await pick('chat-pick-service');
+  assert.equal(why(), null, 'the service needs no model on this PC');
+  starts[0].runs();
+  await settle();
+  assert.equal(c.target.kind, 'service');
+  assert.deepEqual(targetsSet().map((x) => x.kind), ['service']);
+});
+
+test('another model that is chosen while one starts comes after it; of several the last', async () => {
+  const c = await open(TARGET(0));
+  await starting(1);
+  await starting(0);
+  await starting(2);
+  assert.equal(starts.length, 1, 'a start cannot be interrupted');
+  assert.match(why(), /Gamma-4B starts as soon as Beta-27B has finished starting/);
+  starts[0].runs();
+  await settle();
+  assert.deepEqual(starts.map((s) => s.i), [1, 2]);
+  assert.equal(c.target.model, TARGET(0).model, 'the one in between was not wanted any more');
+  starts[1].runs();
+  await settle();
+  assert.equal(c.target.model, TARGET(2).model);
+  assert.equal(why(), null);
+});
+
+test('a start that fails says why in the conversation, and can be tried again', async () => {
+  await open(TARGET(0));
+  await starting(1);
+  starts[0].fails('start_out_of_memory');
+  await settle();
+  assert.match(why(), /Beta-27B did not start/);
+  assert.deepEqual(buttons().slice(0, 1), ['Try again']);
+  assert.ok(buttons().includes('Choose a model'));
+  await press('Try again');
+  assert.equal(starts.length, 2);
+  starts[1].runs();
+  await settle();
+  assert.equal(why(), null);
+});
+
+test('no model is started while a download goes on, because that would end it', async () => {
+  await open(TARGET(0));
+  S.run = { task_id: 't', plan: { repo: 'x' }, steps: { download: { state: 'running' } }, mode: 'prepare' };
+  await starting(1);
+  await settle();
+  assert.equal(starts.length, 0);
+  assert.match(why(), /Finish the current download first/);
+  assert.equal(S.run.cancelled, undefined);
+  // the model the conversation is with still runs
+  await h.say('go on');
+  assert.equal(h.calls('chats_send').length, 1);
+  assert.equal(why(), null);
+});
+
+test('a model that is chosen in the Studio while the engine is looked up is not replaced', async () => {
+  await open(TARGET(0));
+  const g = gate();
+  commands.hub_call = () => g.wait.then(() => ({ status: 404, body: {} }));
+  await starting(1);
+  assert.equal(starts.length, 0);
+  S.current = { repo: 'org/Gamma-4B', file: 'gamma-Q8_0.gguf', engine: 'llama_cpp' };
+  g.open();
+  await settle();
+  delete commands.hub_call;
+  assert.equal(starts.length, 0);
+  assert.equal(S.current.repo, 'org/Gamma-4B');
+  assert.match(why(), /Beta-27B did not start/);
+});
+
+/* ---------- what a new conversation begins with ---------- */
+
+test('a new conversation goes where the last choice by hand went, also after a restart', async () => {
+  await service();
+  await h.say('first');
+  assert.equal(h.calls('chats_create')[0].target.kind, 'local', 'nothing was ever chosen');
+  fake.end(S.chat.cid);
+  await settle();
+  await pick('chat-pick-service');
+  await act('chats-new');
+  assert.equal(name(), 'gpt-5-mini');
+  assert.match(cloudLine(), /api\.example\.com/, 'it is seen before anything is written');
+  // the page as it is after a restart: only what was saved is known
+  S.settings = structuredClone(saved);
+  chat.render();
+  await h.say('second');
+  assert.deepEqual(h.calls('chats_create')[1].target, { kind: 'service', key_ref: 'ref-a', model: 'gpt-5-mini' });
+  fake.end(S.chat.cid);
+  await settle();
+  // looking at a local conversation is no choice
+  await open(TARGET(0));
+  await act('chats-new');
+  assert.equal(name(), 'gpt-5-mini');
+  await pick('chat-pick-running');
+  await h.say('third');
+  assert.equal(h.calls('chats_create')[2].target.kind, 'local');
+});
+
+test('without the service, new conversations begin on this PC again', async () => {
+  S.settings = { chat_target: { kind: 'service', key_ref: 'ref-a', model: 'x' } };
+  for (const [s, error] of [[null, null], [null, 'byok_unavailable']]) {
+    await service(s, error);
+    await act('chats-new');
+    assert.equal(name(), 'Alpha-9B');
+    assert.equal(cloudLine(), '');
+  }
+  // saved again under another reference, it is still the service that was chosen, with its own model
+  await service({ ...SERVICE, keyRef: 'ref-b', model: 'newer' });
+  await h.say('hi');
+  assert.deepEqual(h.calls('chats_create')[0].target, { kind: 'service', key_ref: 'ref-b', model: 'newer' });
+});
+
+test('a new conversation keeps its choice through a failure, and one that is chosen while it is made counts next', async () => {
+  await service();
+  await pick('chat-pick-service');
+  fake.fail.chats_send = 'chat_store_disk_full';
+  await h.say('one');
+  assert.equal(name(), 'gpt-5-mini');
+  const g = gate();
+  fake.hold.chats_send = g.wait;
+  void act('chat-send');
+  await settle();
+  await tap('chat-pick-running');
+  g.open();
+  await settle();
+  const c = fake.conversations.get(S.chat.cid);
+  assert.equal(h.calls('chats_create').at(-1).target.kind, 'service');
+  assert.equal(c.target.kind, 'local');
+  assert.equal(S.chat.version, c.version);
+});
+
+/* ---------- what is said about the cloud ---------- */
+
+test('the line above the composer says who gets what, in each of its forms', async () => {
+  const text = { kind: 'text', name: '<u>a</u>.txt', size: 1, mime: 'text/plain', url: 'data:text/plain;base64,YQ==' };
+  await service();
+  await pick('chat-pick-service');
+  assert.equal(cloudLine(), 'Cloud · api.example.com · gets the content of this conversation');
+  S.chat.attachments = [text, { ...text, name: 'b.txt' }];
+  chat.render();
+  assert.match(cloudLine(), /gets the content of this conversation and 2 files/);
+  assert.deepEqual($('#chat-part-cloud').querySelectorAll('li').map((n) => n.textContent), ['<u>a</u>.txt', 'b.txt']);
+  assert.equal($('#chat-part-cloud details').hasAttribute('open'), false);
+  await service({ ...SERVICE, baseUrl: 'http://192.168.1.5:8000/v1' });
+  await pick('chat-pick-service');
+  assert.match(cloudLine(), /^Cloud · 192\.168\.1\.5:8000 · not encrypted · .*2 files/);
+  S.chat.attachments = [];
+  chat.render();
+  assert.equal(cloudLine(), 'Cloud · 192.168.1.5:8000 · not encrypted · gets the content of this conversation');
+  // files of earlier messages go along as well
+  S.chat.attachments = [text];
+  await h.say('look');
+  assert.match(cloudLine(), /1 file/);
+});
+
+test('what only a model on this PC has is not shown for the service', async () => {
+  await service();
+  await open(TARGET(0));
+  assert.ok($('#chat-thinking') && $('#chat-options [data-to="monitor"]') && $('#chat-max'));
+  await pick('chat-pick-service');
+  assert.equal($('#chat-thinking'), null);
+  assert.equal($('#chat-options [data-to="monitor"]'), null);
+  assert.ok($('#chat-max'), 'the longest answer counts for both');
+  await h.say('hi');
+  fake.end(S.chat.cid, 'done', { tokens: null, tok_s: null, elapsed_ms: 900 });
+  await settle();
+  assert.equal($('.reply-stats')?.textContent ?? '', '', 'no figures, and no zeros either');
+});
+
+test('an error of the service is shown in its own words, with something to do', async () => {
+  await service();
+  await pick('chat-pick-service');
+  for (const [code, next] of [['chat_service_key', /Check the key/], ['chat_service_payment', /Top up/], ['chat_service_not_found', /Check the model name/], ['chat_service_limit', /Wait a little/], ['chat_service_context', /Start a new conversation from an earlier message/]]) {
+    await act('chats-new');
+    await h.say('hi');
+    fake.end(S.chat.cid, 'failed', { error: { code, params: { host: 'api.example.com', said: 'the <words> of the service' } } });
+    await settle();
+    const said = $('#chat-part-notes').textContent;
+    assert.match(said, next);
+    assert.ok(said.includes('the <words> of the service'), code);
+  }
+});
+
+/* ---------- when nothing can be sent ---------- */
+
+test('the model of the conversation is not running: start it, or choose another', async () => {
+  const c = await open(TARGET(1));
+  assert.match(why(), /uses Beta-27B, which is not the model running now/);
+  assert.deepEqual(buttons(), ['Use Alpha-9B instead', 'Start Beta-27B and stop Alpha-9B', 'Choose a model']);
+  S.instance = { state: 'stopped' };
+  chat.update('instance');
+  assert.match(why(), /uses Beta-27B, and no model is running/);
+  assert.deepEqual(buttons(), ['Start Beta-27B', 'Choose a model']);
+  await press('Start Beta-27B');
+  starts[0].runs();
+  await settle();
+  assert.equal(why(), null);
+  assert.equal(targetsSet().length, 0, 'it was the target all along');
+  assert.equal(c.version, 1);
+});
+
+test('a model that is started in the Studio is said to be starting, also here', async () => {
+  S.instance = { ...RUNS(1), state: 'starting' };
+  await open(TARGET(1));
+  assert.match(why(), /Starting Beta-27B/);
+  assert.equal(buttons().some((b) => b.startsWith('Start ')), false);
+  await act('chats-new');
+  assert.match(why(), /Starting Beta-27B/);
+  runs(1);
+  await settle();
+  assert.equal(why(), null);
+});
+
+test('a picture can go to the service while the model on this PC reads only text', async () => {
+  commands.chat_capabilities = () => ({ model: 'Alpha-9B', vision: false });
+  S.instance = { ...RUNS(0), started_ms: 77 };
+  await service();
+  await open(TARGET(0));
+  chat.render();
+  await settle();
+  const add = async () => {
+    const input = $('#chat-file');
+    input.files = [{ name: 'a.png', type: 'image/png', size: 3 }];
+    chat.onChange({ target: input });
+    await settle();
+    // there is no reader in this DOM, so a file that is taken fails later on
+    const refused = S.chat.attachError?.key !== 'chat.attach_read_failed';
+    Object.assign(S.chat, { attachments: [], attachError: null });
+    return refused;
+  };
+  assert.equal(await add(), true);
+  await pick('chat-pick-service');
+  assert.equal(await add(), false);
+});
+
+test('the model of the conversation was removed: there is no button to start it', async () => {
+  S.library.splice(1, 1);
+  await open(TARGET(1));
+  assert.match(why(), /beta-Q5_K_M\.gguf, which is not on this PC any more/);
+  assert.deepEqual(buttons(), ['Use Alpha-9B instead', 'Choose a model']);
+});
+
+test('the service was saved again: one press goes on with it', async () => {
+  await service();
+  const c = await open({ ...CLOUD, model: 'gpt-5' });
+  assert.equal(why(), null);
+  // another window, or the settings: the page is told by nobody until the backend refuses
+  fake.service = { ...SERVICE, keyRef: 'ref-b' };
+  await h.say('hi');
+  assert.match(why(), /saved again since this conversation used it \(api\.example\.com\)/);
+  assert.equal($('#chat-in').value, 'hi');
+  assert.deepEqual(buttons(), ['Go on with api.example.com', 'Use Alpha-9B instead']);
+  await press('Go on with api.example.com');
+  assert.deepEqual(targetsSet(), [{ kind: 'service', key_ref: 'ref-b', model: 'gpt-5' }], 'with the model it had');
+  assert.equal(why(), null);
+  await act('chat-send');
+  assert.equal(c.messages.size, 4);
+});
+
+test('the service was removed: the conversation stays with it, and says what to do', async () => {
+  await service(null);
+  const c = await open(CLOUD);
+  assert.match(why(), /The cloud service of this conversation \(api\.example\.com\) was removed/);
+  assert.deepEqual(buttons(), ['Add a cloud service', 'Use Alpha-9B instead']);
+  assert.equal(c.target.kind, 'service');
+  assert.equal(targetsSet().length, 0);
+  assert.equal(cloudLine(), '', 'nothing is sent there now');
+});
+
+test('on Linux the panel and an imported cloud conversation say that it works on Windows only, without a dead button', async () => {
+  await service(null, 'byok_unavailable');
+  await open(CLOUD);
+  assert.match(why(), /Cloud chat works only in Plinth for Windows for now/);
+  assert.deepEqual(buttons(), ['Use Alpha-9B instead']);
+  const p = await panel();
+  assert.ok(p.textContent.includes('works only in Plinth for Windows'));
+  assert.equal(p.querySelector('[data-action="chat-service-edit"], [data-action="chat-pick-service"]'), null);
+});
+
+test('with no model and no service there is a way to each', async () => {
+  S.library = [];
+  S.instance = { state: 'stopped' };
+  await service(null);
+  await act('chats-new');
+  assert.match(why(), /no model on this PC yet/);
+  assert.deepEqual(buttons(), ['Find a model', 'Add a cloud service']);
+  assert.equal($('#chat-why button').dataset.to, 'models/find');
+  S.library = structuredClone(LIBRARY);
+  chat.render();
+  assert.deepEqual(buttons(), ['Choose a model', 'Add a cloud service']);
+});
+
+/* ---------- setting up the service ---------- */
+
+test('a service that is set up from a conversation is used by it, and by no other', async () => {
+  const save = async (next) => { fake.service = next; byokChanges.dispatchEvent(new Event('change')); byokChanges.dispatchEvent(new Event('change')); await settle(); };
+  const dialog = { listeners: [], addEventListener(_, fn) { this.listeners.push(fn); } }, close = () => dialog.listeners.splice(0).forEach((fn) => fn());
+  await service(null);
+  const other = await open(TARGET(0)), c = await open(TARGET(0));
+  // looked at and closed: a service that is saved later in the settings changes nothing here
+  targets.addFor(S.chat, dialog);
+  close();
+  await save({ ...SERVICE });
+  assert.equal(targetsSet().length, 0);
+  await save(null);
+  // saving failed, and the form was closed then
+  targets.addFor(S.chat, dialog);
+  await save(null);
+  close();
+  await save({ ...SERVICE });
+  assert.equal(targetsSet().length, 0);
+  await save(null);
+  targets.addFor(S.chat, dialog);
+  await save({ ...SERVICE });
+  close();
+  assert.equal(c.target.kind, 'service');
+  // changed from here: this conversation goes on with it
+  targets.addFor(S.chat, dialog);
+  await save({ ...SERVICE, keyRef: 'ref-b', model: 'newer' });
+  assert.deepEqual([c.target.service_id, c.target.model, why()], ['ref-b', 'newer', null]);
+  // a conversation on this PC stays there when only the service is changed
+  await chats.open(other.id);
+  targets.addFor(S.chat, dialog);
+  await save({ ...SERVICE, keyRef: 'ref-c' });
+  assert.equal(other.target.kind, 'local');
+  await chats.open(c.id);
+  await settle();
+  assert.match(why(), /saved again/);
+});
+
+test('the page asks for no key and calls none of the commands of the old single message', () => {
+  const files = ['js/api.js', ...['js/screens/chat', 'js/screens'].flatMap((d) => readdirSync(`${ui}/${d}`).filter((f) => /\.m?js$/.test(f)).map((f) => `${d}/${f}`))];
+  for (const f of files) assert.doesNotMatch(readFileSync(`${ui}/${f}`, 'utf8'), /byok_(prepare|review|cancel|check)_t/, f);
+  for (const f of ['chat.js', 'chat/chats.js', 'chat/targets.js', 'chat/picker.js']) assert.doesNotMatch(readFileSync(`${ui}/js/screens/${f}`, 'utf8'), /api_?key/i, f);
+  assert.equal(fake.calls.some(([cmd]) => /^byok_/.test(cmd) && cmd !== 'byok_get'), false);
+});

@@ -156,7 +156,6 @@ test('a reply goes on while another page is open, and is there on the way back',
   await h.say('go');
   fake.delta(c.id, 'one ');
   h.flush();
-  chat.destroy();
   h.view.hidden = true;
   fake.delta(c.id, 'two');
   h.flush();
@@ -931,11 +930,11 @@ test('without a running model the history can be read, searched and managed; onl
   const c = fake.seed({ title: 'T', target: TARGET, turns: [['q', 'needle']] });
   S.instance = { state: 'stopped' };
   await reopen(fake.status);
-  assert.match($('#chat-why').textContent, /Start a model first/);
+  assert.match($('#chat-why').textContent, /There is no model on this PC yet/);
   await act('chats-open', $(`.chat-row-main[data-id="${c.id}"]`));
   assert.deepEqual(h.texts(), ['q', 'needle']);
   assert.match($('#chat-why').textContent, /This conversation uses m\.gguf, and no model is running/);
-  assert.equal($('#chat-why').querySelector('[data-action="chats-use-running"]'), null, 'there is none to use');
+  assert.equal($('#chat-why').querySelector('[data-action="chat-pick-running"]'), null, 'there is none to use');
   await chats.find('needle');
   assert.equal(chats.search.items.length, 1);
   await chats.rename(c.id, 'Other');
@@ -956,9 +955,9 @@ test('a conversation for another model says which, and goes on with the running 
   assert.match($('#chat-why').textContent, /uses other\.gguf/);
   S.instance = { ...MODEL, name: '<img src=x>' };
   chat.update('instance');
-  assert.equal($('#chat-why [data-action="chats-use-running"]').textContent, 'Use <img src=x> instead');
+  assert.equal($('#chat-why [data-action="chat-pick-running"]').textContent, 'Use <img src=x> instead');
   assert.equal(h.calls('chats_set_target').length, 0);
-  await act('chats-use-running');
+  await act('chat-pick-running', $('#chat-why [data-action="chat-pick-running"]'));
   assert.deepEqual(h.calls('chats_set_target'), [{ id: c.id, target: { kind: 'local' } }]);
   assert.equal($('#chat-why'), null);
   await h.say('go on');
@@ -969,7 +968,7 @@ test('an imported conversation shows where it was from and waits for a choice', 
   await h.open([['q', 'a']], { target: null, imported_target: { kind: 'service', model: 'gpt-x', host: 'api.example.com' } });
   assert.match($('#chat-why').textContent, /imported\. It was with gpt-x at api\.example\.com/);
   assert.equal(h.calls('chats_set_target').length, 0);
-  assert.ok($('[data-action="chats-use-running"]'));
+  assert.ok($('#chat-why [data-action="chat-pick-running"]') && $('#chat-why [data-action="chat-models"]'));
 });
 
 /* ---------- the quiet line under a reply ---------- */

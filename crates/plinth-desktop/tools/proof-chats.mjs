@@ -150,9 +150,9 @@ for (const l of ['zh-CN', 'en']) {
     await page.waitForSelector('#chat-why');
     await shot('6-no-model');
     await page.evaluate(() => setModel({ ...instanceFixture, name: 'Gemma-4-12B', library_id: 'google/gemma-4-12b/gemma.gguf', alias: 'gemma' }));
-    await page.waitForSelector('[data-action="chats-use-running"]');
+    await page.waitForSelector('#chat-why [data-action="chat-pick-running"]');
     await shot('7-other-model');
-    await page.click('[data-action="chats-use-running"]');
+    await page.click('#chat-why [data-action="chat-pick-running"]');
 
     await page.setViewportSize({ width: 760, height: 620 });
     await shot('8-narrow');
@@ -175,8 +175,8 @@ const at = () => page.evaluate(() => { const e = document.activeElement; return 
 const press = async (...keys) => { for (const k of keys) { await page.keyboard.press(k); await frame(); } return at(); };
 await page.focus('[data-action="chats-new"]');
 const stops = [];
-for (let i = 0; i < 7; i++) { await press('Tab'); await page.waitForTimeout(250); stops.push(await at()); }
-assert.deepEqual(stops.map((s) => s.what), ['chats-new-temporary', 'chat-search', 'chats-open', 'chats-menu', 'chats-import', 'SUMMARY', 'chat-suggest'], 'the list is one stop, with its menu');
+for (let i = 0; i < 8; i++) { await press('Tab'); await page.waitForTimeout(250); stops.push(await at()); }
+assert.deepEqual(stops.map((s) => s.what), ['chats-new-temporary', 'chat-search', 'chats-open', 'chats-menu', 'chats-import', 'chat-models', 'SUMMARY', 'chat-suggest'], 'the list is one stop, with its menu');
 assert(stops.every((s) => s.ring === 'solid' && s.shown), `every stop is seen: ${JSON.stringify(stops)}`);
 await page.focus('#chat-search');
 const first = await press('ArrowDown'), second = await press('ArrowDown');

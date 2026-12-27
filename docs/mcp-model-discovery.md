@@ -8,8 +8,8 @@ that caller, or delivers configuration and revocation events to this library.
 ## Existing signals and their scope
 
 - Desktop `ui/js/api.js` emits `byokChanges` before a save or deletion and
-  again in `finally`, even on failure. `ui/js/screens/chat.js` invalidates
-  the external Chat target. This event carries no caller or publication grant.
+  again in `finally`, even on failure. `ui/js/screens/chat/targets.js`
+  reads the saved service again. This event carries no caller or publication grant.
 - `ui/js/external-model-preview.mjs` can subscribe to changes and revoke a
   candidate selection. `ui/js/external-models.mjs` prepares a new preview
   and checks the saved target around a host-supplied list request. Confirming

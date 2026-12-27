@@ -30,7 +30,7 @@ const SHARD = /-(\d{5})-of-(\d{5})(?=\.[a-z0-9]+$)/i;
 
 /** The runnable entries of a row: one per model file, except a split, which is one entry (its first part, with the size
  *  of every part). A later part without its first part is not offered on its own: a start reads the first part. */
-function mainEntries(l) {
+export function mainEntries(l) {
   const all = mainFiles(l);
   const sizes = new Map();
   for (const f of all) {
@@ -535,6 +535,26 @@ export async function useFile(l, w, switching) {
     if (!revision && l.id !== `${l.repo}@main`) toast(t('models.selected_2', { name: l.name || l.repo, quant: quantOf(w.name) }), 'success');
     go('workspace');
   }
+}
+
+/** Starts one file of a library row, as the Studio would: with the engine it is bound to, its saved parameters and its profile. A
+ *  model that runs is stopped by the backend first. Resolves when it runs; the error is that of the start. */
+export async function startFile(l, file) {
+  const revision = l.revision || null, library_id = revision ? null : (file.id || null);
+  if (!revision && !library_id) throw new Error(t('assets.row_not_identified'));
+  const before = S.current;
+  // the selection of another model would end a download
+  const free = () => { if (runActive(S.run)) throw Object.assign(new Error(t('downloads.busy')), { downloading: true }); };
+  free();
+  const engine = await paramsEngineFor(l, file, revision, file.id || idOf(l.repo, file.name, revision));
+  const preset = S.settings?.presets?.[l.repo]?.[file.name] ?? null;
+  const profile = await defaultProfileFor(l.repo, file.name, engine, revision, library_id);
+  // the look for the engine can take seconds, and what was chosen in the Studio meanwhile counts
+  if (S.current !== before) throw new Error(t('assets.changed'));
+  free();
+  const saved = await setCurrent({ repo: l.repo, file: file.name, engine, ...(revision ? { revision } : { library_id }) }, { loadCard: false, report: false });
+  if (!saved.ok) throw new Error(currentSaveMessage(saved.error));
+  await api.switchTo(l.repo, file.name, engine, preset, profile, revision, library_id);
 }
 
 async function launchEngineFor(id) {

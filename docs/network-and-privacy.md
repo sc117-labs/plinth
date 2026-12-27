@@ -11,13 +11,13 @@
 | Finding and downloading models | Hugging Face, through `hf-mirror.com` first and then `huggingface.co` by default; ModelScope if you choose it. The order and the addresses are yours to change in Settings |
 | Downloading and updating engines | GitHub releases, and any GitHub mirror you add |
 | Updating Plinth | the update manifest on GitHub or `plinth.sc117.org`, and any source you add |
-| Chatting with your own API key | the service you set up, and only after you confirm each message ([guide](byok-chat-guide.md)) |
+| Chatting with a cloud service | the service you set up, only for conversations you gave to it, each time you send. A line above the message field names it ([guide](byok-chat-guide.md)) |
 
 More on sources and the built-in check: [network-check.md](network-check.md), [modelscope-source.md](modelscope-source.md), [update-channel.md](update-channel.md).
 
 ## Privacy and security
 
-- **The model runs on this PC**, so what you type in a local chat is not sent anywhere.
+- **The model runs on this PC**, so what you type in a chat with it is not sent anywhere. A conversation that you give to a cloud service is sent there, with its files.
 - **Remote access is off by default.** Turned on, it listens on the local network over plain HTTP. 0.1.7 introduced the convenience mode and 0.1.8 keeps it: private LAN addresses **without a key by default** (described below); "Require a key" restores the 0.1.6 access key and management key. Either way only private source addresses are admitted, and state-changing requests are checked against `Host`/`Origin`. A VPN or another encrypted link is still the answer across untrusted networks. Remote auto-load is separately off by default; switching models on a request is on by default, and only between models whose own auto-load is allowed.
 - **Secrets stay in the operating system's credential store, never in a settings file.** On Windows the Hugging Face token and the gateway keys live in Windows Credential Manager; on Linux they live in user-only files (mode 0600, in a 0700 folder) under the app's data folder. Older plaintext values are migrated and cleared on both.
 - **Feedback shows a preview first.** The diagnostic bundle is redacted for your keys and user folder, engine logs are not attached by default, and the browser opens only after you confirm.

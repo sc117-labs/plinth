@@ -1,37 +1,30 @@
-// Chat: the conversations of this PC, saved by Plinth and answered by the running model.
+// Chat: the conversations of this PC, saved by Plinth and answered by the model that runs here or by the saved cloud service.
 //
 // chat/chats.js knows the conversations and talks to the backend, chat/side.js draws the list, and this file draws the open
 // conversation and the composer. The page sends new words and files with the version it shows; the history is the backend's.
 //
 // Attachments (issue #239): a picture or a text file can be attached from the button, by dropping it on the card, or by
-// pasting a picture. The file is read here, on this PC — nothing is uploaded — and the bytes go only to the local
-// engine, through the gateway the chat has always used, and to the folder of the saved conversations. js/attachments.js holds
+// pasting a picture. The file is read here and saved with the conversation. It goes where the conversation goes when a message is
+// sent, and the line above the composer says so for a cloud service. js/attachments.js holds
 // the rules (what a file is, how big it may be, what the chip says); this screen reads the file, keeps one copy in the message
 // and asks the backend whether the running model can see (the same facts the library card shows).
 import { $, esc, ico, bad, toast, errorBlock, errParts, redrawKeepFocus, copyText, markCopied, infoDialog } from '../util.js';
 import { S, running } from '../store.js';
-import { api, byokChanges } from '../api.js';
-import { chatTarget } from './chat-target.mjs';
+import { api } from '../api.js';
 import { t, th, ta, lz, raw, getLang } from '../i18n.js';
 import { ATTACH, IMAGE_EXT, TEXT_EXT, kindOf, problemOf, removeAt, sizeLabel, chipHtml, messageHtml } from '../attachments.js';
 import { context } from '../chat-context.js';
 import { composing } from '../compose.js';
+import { launchIssue } from '../launchcheck.js';
+import { actions as byokActions } from './byok.js';
 import { ReplyFeed } from './chat/markdown.js';
 import { canPatch, parseHtml, morph, patchText, patchBlocks, adoptBlocks, follower, syncRows } from './chat/view.js';
 import * as chats from './chat/chats.js';
 import * as side from './chat/side.js';
+import * as targets from './chat/targets.js';
+import * as picker from './chat/picker.js';
 
 const el = () => $('[data-view=chat]');
-const target = chatTarget(api);
-const local = () => target.state.kind === 'local';
-byokChanges.addEventListener('change', () => {
-  dropParked();
-  if (local()) return;
-  forgetTurn();
-  target.invalidate();
-  if (el() && !el().hidden) render();
-});
-
 const SUGGEST = [lz('common.introduce_yourself_in_three_sentences'), lz('chat.help_me_translate_the_weather'), lz('chat.write_a_python_function_that')];
 /** The chat settings as saved: no number means no limit from Plinth, and thinking is on unless switched off. */
 const chatSet = () => S.settings?.chat || {};
@@ -62,7 +55,7 @@ const fieldOf = (c) => $(S.chat.editing === c ? '#chat-edit' : '#chat-in');
 /** Toast only for the same local session while its Chat view is actually visible; UI failure cannot break state flow. */
 function notifyAttach(c, problem) {
   try {
-    if (inView(c) && local() && el() && !el().hidden) toast(t(problem.key, problem.params), 'error');
+    if (inView(c) && el() && !el().hidden) toast(t(problem.key, problem.params), 'error');
   } catch {}
 }
 /** Give pre-staged attachments earlier selection ordinals than new reads in this session. */
@@ -301,7 +294,7 @@ function drawFiles(c) {
 }
 /** Patch only the attachment area/space/controls, never textarea/draft/focus; a DOM refresh error cannot strand state. */
 function refreshAttachments(c) {
-  if (!inView(c) || !local()) return;
+  if (!inView(c)) return;
   try {
     if (!el() || el().hidden) return;
     drawFiles(c);
@@ -325,45 +318,82 @@ function refreshAttachments(c) {
 
 /* ---------- where a message goes ---------- */
 
-/** Whether the model a conversation is for is the one that runs. Only for the page: the backend checks the same before a send. */
-function fits(target) {
-  const i = S.instance;
-  return running() && target?.kind === 'local' && target.instance_alias === i.alias && target.model === (i.library_id || `${i.repo}/${i.file}`);
-}
+const { fits } = targets;
 /** Why the open conversation cannot send now, or null. Each of these is refused by the backend too; here it is said before
  *  anything was typed for nothing, with what to do instead. */
 function hindrance(c) {
   if (!c.temporary && !chats.canSave()) return 'store';
-  if (c.cid == null) return running() ? null : 'no-model';
-  const target = c.meta?.target;
+  if (c.want) return 'starting';
+  const target = targets.targetOf(c);
   if (target && fits(target)) return null;
-  if (!c.meta) return null; // still loading
-  return !target ? 'no-target' : target.kind === 'service' ? 'service' : 'other-model';
+  if (c.launchError) return 'not-started';
+  if (c.cid != null && !c.meta) return null; // still loading
+  if (!target) return 'no-target';
+  if (target.kind === 'service') return targets.service.state === 'ready' ? 'service-changed' : `service-${targets.service.state}`;
+  const i = S.instance;
+  if (i?.state === 'starting' && (target.model == null || target.model === (i.library_id || `${i.repo}/${i.file}`))) return 'starting';
+  return target.model == null ? 'no-model' : 'other-model';
 }
 const sendable = (c) => !hindrance(c) && !chats.occupied(c);
 const short = (model) => String(model || '').split('/').at(-1);
 
 function hindranceHtml(c) {
-  const why = hindrance(c), target = c.meta?.target;
-  if (!why) return '';
-  const studio = `<button class="link" data-action="goto" data-to="workspace">${t('chat.go_to_studio_to_start')}</button>`;
-  const use = running() ? `<div class="chips"><button type="button" class="btn btn-outline sm" data-action="chats-use-running">${th('chats.use_running', { model: S.instance.name })}</button></div>` : ` ${studio}`;
-  const box = (text, more) => `<div class="notice" id="chat-why">${ico('info')}<div class="grow"><span>${text}</span>${more}</div></div>`;
-  if (why === 'store') return box(t('chats.cannot_save'), `<div class="chips"><button type="button" class="btn btn-outline sm" data-action="chats-new-temporary">${t('chats.new_temporary')}</button></div>`);
-  if (why === 'no-model') return box(t('chat.start_a_model_first_to'), ` ${studio}`);
-  if (why === 'no-target') {
-    const from = c.meta.imported_target;
-    return box(from ? th(from.host ? 'chats.imported_from_host' : 'chats.imported_from', { model: short(from.model), host: from.host || '' }) : t('chats.no_target'), use);
+  // a start that failed is told also when the conversation can go on with what it had
+  const why = hindrance(c) || (c.launchError ? 'not-started' : null), target = targets.targetOf(c), { service } = targets;
+  if (!why || why === 'service-unknown') return '';
+  const button = (action, label, data = '') => `<button type="button" class="btn btn-outline sm" data-action="${action}" ${data}>${label}</button>`;
+  const box = (text, ...buttons) => `<div class="notice" id="chat-why">${ico('info')}<div class="grow"><span>${text}</span>${buttons.some(Boolean) ? `<div class="chips">${buttons.join('')}</div>` : ''}</div></div>`;
+  const use = running() ? button('chat-pick-running', th('chats.use_running', { model: S.instance.name })) : '';
+  const other = button('chat-models', t('chats.choose_model'), 'aria-haspopup="dialog"');
+  const start = (m) => button('chat-start', picker.startLabel(m.name), `data-key="${esc(m.key)}"`);
+  const add = service.state === 'none' ? button('chat-service-edit', t('chats.add_service')) : '';
+  switch (why) {
+    case 'store': return box(t('chats.cannot_save'), button('chats-new-temporary', t('chats.new_temporary')));
+    case 'starting': {
+      const progress = picker.startProgress(), { now, next } = targets.launch;
+      if (now && c.want && next?.key === c.want.key) return box(th('chats.waits_for_start', { model: c.want.name, first: now.name }), other);
+      return box(`${th('chats.starting', { model: c.want?.name || S.instance.name || S.instance.repo })} ${progress ? `${esc(progress)}${t('sep.sentence')}` : ''}${t('chats.write_meanwhile')}`, other);
+    }
+    case 'not-started': {
+      const { model, error } = c.launchError;
+      if (error.downloading) return box(t('downloads.busy'), button('goto', t('common.downloads'), 'data-to="downloads"'), other);
+      const issue = error.code ? launchIssue(error.coded || error) : null;
+      return box(`${th('chats.not_started', { model: model.name })} ${esc(issue ? issue.reason : error.message)}`, button('chat-start', t('chats.try_again'), `data-key="${esc(model.key)}"`), issue ? button(issue.action, esc(issue.label)) : '', other);
+    }
+    case 'no-model': return targets.downloaded().length ? box(t('chats.nothing_runs'), other, add) : box(t('chats.no_model_at_all'), button('goto', t('chats.get_model'), 'data-to="models/find"'), add);
+    case 'no-target': {
+      const from = c.meta.imported_target;
+      return box(from ? th(from.host ? 'chats.imported_from_host' : 'chats.imported_from', { model: short(from.model), host: from.host || '' }) : t('chats.no_target'), use, other);
+    }
+    case 'other-model': {
+      const model = targets.onDisk(target), name = model?.name || short(target.model);
+      return box(th(!model && !S.libraryIndexing ? 'chats.model_gone' : running() ? 'chats.other_model' : 'chats.model_off', { model: name }), use, model ? start(model) : '', other);
+    }
+    case 'service-changed': return box(th('chats.service_changed', { host: target.host || '' }), button('chat-service-again', th('chats.go_on_with', { host: service.host })), use || other);
+    case 'service-none': return box(th('chats.service_gone', { host: target.host || '' }), add, use || other);
+    case 'service-unsupported': return box(t('chats.cloud_windows_only'), use || other);
+    default: return box(t('chats.service_unreadable'), button('chat-service-edit', t('chats.edit_service')), use || other);
   }
-  if (why === 'service') return box(th('chats.service_target', { model: short(target.model), host: target.host || '' }), use);
-  return box(th(running() ? 'chats.other_model' : 'chats.model_off', { model: short(target.model) }), use);
+}
+
+/** The files a request of this conversation would carry: those of the messages that are still sent, and those in the composer. */
+const filesSent = (c) => [...carried(c).filter((m) => !m.refused).flatMap((m) => m.attachments || []), ...(c.attachments || [])];
+/** Always there while messages of the conversation go to the cloud service: who gets it, and what. When nothing can be sent there, the
+ *  reason above names the host. */
+function cloudHtml(c) {
+  const target = targets.targetOf(c);
+  if (target?.kind !== 'service' || !fits(target) || c.want) return '';
+  const files = filesSent(c), { open } = targets.service;
+  const line = `${ico('globe', true)}<span>${t('chats.cloud')} · <bdi>${esc(target.host)}</bdi>${open ? ` · <b>${t('chats.not_encrypted')}</b>` : ''} · ${files.length ? t('chats.cloud_sends_files', { count: files.length }) : t('chats.cloud_sends')}</span>`;
+  if (!files.length) return `<p class="chat-cloud">${line}</p>`;
+  return `<details class="chat-cloud"><summary>${line}${ico('chevron-down', true)}</summary><ul>${files.map((f) => `<li>${esc(f.name)}</li>`).join('')}</ul></details>`;
 }
 
 /** What stands between the conversation and the composer: why nothing can be sent, what went wrong, what is not saved yet. */
 function notesHtml(c) {
   const why = hindranceHtml(c);
   // the reason above says the same as these answers of the backend, and has the button
-  const same = why && ['chat_model_changed', 'chat_no_target', 'chat_no_model', 'chat_store_newer'].includes(c.error?.code);
+  const same = why && ['chat_model_changed', 'chat_no_target', 'chat_no_model', 'chat_store_newer', 'chat_service_changed', 'chat_service_missing', 'chat_service_unsupported', 'chat_service_unreadable'].includes(c.error?.code);
   const unsaved = c.unsaved
     ? `<div class="notice caution" role="alert">${ico('warning')}<div class="grow"><p class="t-item">${t('chats.unsaved')}</p><p class="t-meta">${esc(errParts(c.unsaved.error).what)} ${t('chats.unsaved_note')}</p></div></div>`
     : '';
@@ -406,10 +436,10 @@ function canCompact(c) {
   return c.cid != null && question >= 2 && list.at(-1).status === 'done' && !!list.at(-1).content.trim();
 }
 function spaceHtml(c) {
-  if (!local() || !c.messages?.length) return '';
+  if (!c.messages?.length) return '';
   const parts = [];
   let full = false;
-  if (fits(c.meta?.target)) {
+  if (fits(targets.targetOf(c)) && targets.targetOf(c).kind === 'local') {
     const info = context(carried(c), S.instance.ctx, c.draft ?? '');
     const n = (v) => raw(v ?? '—');
     parts.push(`<span>${th('chat.space_line', { used: n((info.estimated ? '≈' : '') + (info.used ?? '—')), max: n(info.max), left: n(info.left) })}</span>`);
@@ -427,152 +457,34 @@ function spaceHtml(c) {
   return parts.join('');
 }
 
-// External drafts and answers never enter local chat history or settings.
-let external = { text: '' };
-// Unsent text from an idle verified preview, parked only across a Chat panel navigation
-// in this window. It holds no ticket or reply and must re-verify the same profile.
-// Text whose outcome may already have left the app (or is unknown) keeps its existing
-// warning instead of returning as an unsent draft. Cancel-before-handoff, stale and
-// unverified results are definitely unsent and return without a possible-delivery warning.
-const MAYBE_SENT = new Set(['chat.turn_stopped', 'chat.turn_discarded', 'chat.turn_failed']);
-let parked = null;
-let parkedEpoch = 0;
-function dropParked() {
-  parked = null;
-  parkedEpoch++;
-}
-function cautionStatus(status) {
-  return MAYBE_SENT.has(status) ? status : null;
-}
-function sameParked(state, draft) {
-  return !!draft && state.kind === 'verified' &&
-    state.keyRef === draft.keyRef && state.baseUrl === draft.baseUrl && state.model === draft.model;
-}
-function forgetTurn() {
-  const old = external;
-  external = { text: '' };
-  if (old.id) void api.cancelTurn(old.id).catch(() => {});
-}
-
-export function destroy() {
-  // Retire the ticket/reply as before; verified text stays in memory, and a possibly-sent
-  // or unknown outcome also keeps its warning across navigation.
-  if (target.state.kind === 'verified') {
-    parked = !external.busy && external.text ? {
-      keyRef: target.state.keyRef, baseUrl: target.state.baseUrl, model: target.state.model, text: external.text,
-      status: cautionStatus(external.status),
-    } : null;
-    parkedEpoch++;
-  }
-  forgetTurn();
-  if (!local()) el()?.replaceChildren?.();
-  target.local();
-}
-
-async function cancelTurn() {
-  const old = external;
-  if (!old.busy) return;
-  const stopped = external = { text: old.text, status: 'chat.turn_cancelled' };
-  if (old.id) {
-    stopped.status = 'chat.turn_stopped';
-    if (!await api.cancelTurn(old.id).catch(() => true)) stopped.status = 'chat.turn_cancelled';
-  }
-  if (external === stopped) render();
-}
-
-async function reviewTurn() {
-  const profile = target.state;
-  // Keep the selected/edited text, not the DOM textarea value: browsers normalize CR/CRLF
-  // line endings in a textarea for display, which must not silently rewrite an untouched summary.
-  const text = external.text;
-  if (profile.kind !== 'verified' || external.busy || !text?.trim() || !profile.displayUrl.startsWith('https://')) return;
-  const job = external = { text, busy: true, status: 'chat.turn_wait' };
-  const same = () => job === external && target.state === profile;
-  render();
-  try {
-    const id = await api.prepareTurn(profile.keyRef, text);
-    if (!same()) {
-      await api.cancelTurn(id);
-      return;
-    }
-    job.id = id;
-    // Only the host's native question can authorize the immutable snapshot.
-    const answer = await api.reviewTurn(id);
-    if (same()) external = { text: '', answer, status: 'chat.turn_reply' };
-  } catch (e) {
-    if (!same()) return;
-    external = { text, status: e?.raw === 'byok_cancelled' ? 'chat.turn_cancelled'
-      : e?.raw === 'byok_after_handoff' ? 'chat.turn_discarded'
-      : e?.raw === 'byok_caller_unverified' ? 'chat.turn_unverified'
-      : e?.raw === 'byok_stale' ? 'chat.turn_stale'
-      : job.id == null ? 'chat.turn_not_sent' : 'chat.turn_failed' };
-  }
-  if (target.state === profile) render();
-}
-
-function turnHtml(url) {
-  if (!url.startsWith('https://')) return `<p>${t('chat.turn_https')}</p>`;
-  const { busy, status, answer } = external;
-  return `<label>${t('chat.turn_text')}
-      <textarea class="input" id="byok-text" rows="6" autocomplete="off" spellcheck="false" ${busy ? 'readonly' : ''}></textarea>
-    </label>
-    <button type="button" class="btn btn-primary" id="byok-review">${t(busy ? 'chat.turn_stop' : 'chat.turn_review')}</button>
-    <p role="status">${status ? t(status) : ''}</p>
-    ${answer == null ? '' : `<div class="msg assistant"><p>${esc(answer)}</p></div>`}`;
-}
-
-function renderPreview() {
-  const { kind, displayUrl, model } = target.state;
-  const label = { checking: 'chat.target_checking', missing: 'chat.target_missing',
-    repair: 'chat.target_repair', failed: 'chat.target_failed', unavailable: 'chat.target_failed',
-    verified: 'chat.target_verified' }[kind];
-  redrawKeepFocus(el(), () => {
-    el().innerHTML = `
-      <div class="page-head"><h1 class="t-display" id="h-chat" tabindex="-1">${t('common.chat')}</h1></div>
-      <section class="card">
-        <h2 class="t-card">${t('chat.target_preview')}</h2>
-        ${kind === 'verified' ? `<div class="msg"><p><bdi>${esc(model)}</bdi></p><p dir="ltr">${esc(displayUrl)}/chat/completions</p></div>` : ''}
-        <p role="status">${kind === 'verified' && !displayUrl.startsWith('https://') ? '' : t(label)}</p>
-        ${kind === 'verified' ? turnHtml(displayUrl) : ''}
-        <div class="chips">
-          <button class="btn btn-primary" data-action="chat-local">${t('chat.target_return')}</button>
-          ${kind === 'checking' ? '' : `<button class="btn btn-outline" data-action="chat-byok">${t('chat.target_retry')}</button>`}
-        </div>
-      </section>`;
-    const box = $('#byok-text');
-    if (box) {
-      box.value = external.text;
-      box.addEventListener('input', () => {
-        if (external.busy) { void cancelTurn(); return; }
-        external.text = box.value;
-      });
-      $('#byok-review').addEventListener('click', external.busy ? cancelTurn : reviewTurn);
-    }
-  });
-}
-
 /* ---------- the page ---------- */
 
-/** The settings of every local chat, behind a button of the conversation's head. */
-function optionsHtml() {
-  const i = S.instance;
+/** The settings of every chat, behind a button of the conversation's head. What only a model on this PC has is left out for a cloud
+ *  service. */
+function optionsHtml(c) {
+  const i = S.instance, limit = `<label class="chat-limit"><span>${t('chat.longest_answer')}</span><input class="input mono" id="chat-max" type="number" min="1" max="1048576" data-chat="max_tokens" value="${chatSet().max_tokens ?? ''}" placeholder="${ta('chat.no_limit')}"></label>`;
+  if (targets.targetOf(c)?.kind === 'service') return `${limit}<p class="t-meta">${t('chats.no_limit_service')}</p>`;
   return `<label class="switch"><input type="checkbox" id="chat-thinking" data-chat="thinking" ${chatSet().thinking !== false ? 'checked' : ''}><span class="track"></span><span>${t('chat.thinking')}</span></label>
     <p class="t-meta">${t('chat.thinking_hint')}</p>
-    <label class="chat-limit"><span>${t('chat.longest_answer')}</span><input class="input mono" id="chat-max" type="number" min="1" max="1048576" data-chat="max_tokens" value="${chatSet().max_tokens ?? ''}" placeholder="${ta('chat.no_limit')}"></label>
+    ${limit}
     <p class="t-meta">${t('chat.no_limit_means_the_engine')}</p>
     ${running() && i.ctx > 0 ? `<p class="t-item">${th('hub.context', { context: i.ctx })}</p>` : ''}
-    <div class="chips"><button class="btn btn-ghost sm" data-action="goto" data-to="monitor">${t('common.monitor')}</button>
-      <button class="btn btn-ghost sm" data-action="goto" data-to="models/downloaded">${t('chat.switch_model')}</button>
-      <button class="btn btn-outline sm" data-action="chat-byok">${t('chat.target_preview')}</button></div>`;
+    <div class="chips"><button class="btn btn-ghost sm" data-action="goto" data-to="monitor">${t('common.monitor')}</button></div>`;
 }
 function headHtml(c) {
   const name = c.cid == null ? (c.temporary ? t('chats.new_temporary') : t('chats.new')) : side.nameOf(c.meta);
   const title = side.renaming?.where === 'top' && side.renaming.cid === c.cid ? side.renameHtml() : `<h1 class="t-card" id="h-chat" tabindex="-1" title="${esc(name)}">${esc(name)}</h1>`;
   const menu = c.cid == null ? '' : `<button type="button" class="icon-btn" id="chat-title-menu" data-action="chats-menu" data-where="top" data-id="${c.cid}" aria-haspopup="menu" aria-label="${ta('chats.more_for', { name })}">${ico('more', true)}</button>`;
-  const model = running() ? `<span class="chip chat-name" title="${esc(S.instance.file || '')}">${esc(S.instance.name)}</span>` : '';
   return `<button type="button" class="icon-btn" id="chat-drawer" data-action="chats-drawer" aria-expanded="${side.drawerOpen()}" aria-controls="chat-side" aria-label="${ta('chats.open_list')}">${ico('sidebar', true)}</button>
     <div class="chat-title">${title}${menu}</div>
-    ${c.temporary ? `<span class="badge plain mist">${t('chats.temporary')}</span>` : ''}${model}`;
+    ${c.temporary ? `<span class="badge plain mist">${t('chats.temporary')}</span>` : ''}${modelHtml(c)}`;
+}
+/** The name of what answers this conversation, and the way to another one. */
+function modelHtml(c) {
+  const target = targets.targetOf(c), cloud = target?.kind === 'service';
+  const name = c.want ? t('chats.starting', { model: c.want.name }) : !target ? null : cloud ? target.model : fits(target) ? S.instance.name : targets.onDisk(target)?.name || short(target.model);
+  const label = name ? `${cloud ? ico('globe', true) : ''}<span>${esc(name)}</span>` : `<span>${t('chats.choose_model')}</span>`;
+  return `<button type="button" class="btn btn-pebble sm chat-name" id="chat-model" data-action="chat-models" aria-haspopup="dialog" title="${esc([name, cloud ? target.host : ''].filter(Boolean).join(' · '))}">${label}${ico('chevron-down', true)}</button>`;
 }
 const temporaryHtml = (c) => (c.temporary ? `<p class="chat-temporary">${ico('clock', true)}<span>${t('chats.temporary_note')}</span></p>` : '');
 
@@ -587,17 +499,18 @@ const parts = (c) => ({
   'chat-part-head': headHtml(c),
   'chat-part-temporary': temporaryHtml(c),
   'chat-part-notes': notesHtml(c),
+  'chat-part-cloud': cloudHtml(c),
   'chat-part-send': sendHtml(c),
   'chat-space': spaceHtml(c),
-  'chat-options': optionsHtml(),
+  'chat-options': optionsHtml(c),
 });
 
 let drawnLanguage = null;
 export function render() {
-  if (!local()) return renderPreview();
   const c = S.chat;
   if (running()) ensureCaps(); else { capsFor = null; caps = null; }
   void chats.begin();
+  targets.ensureService();
   if (canPatch() && $('#chat-list', el()) && drawnLanguage === t('common.copy')) return draw();
   drawnLanguage = t('common.copy');
   const at = parts(c), part = (name) => `<div class="chat-part" id="chat-part-${name}">${at[`chat-part-${name}`]}</div>`;
@@ -614,12 +527,14 @@ export function render() {
         ${part('temporary')}
         <div class="chat-list" id="chat-list" role="log" aria-live="polite" aria-label="${ta('chat.conversation')}">${canPatch() ? '' : threadHtml(c)}</div>
         ${part('notes')}
+        ${part('cloud')}
         ${composerHtml(c)}
       </section>
       <div class="chat-undos" id="chat-undos" role="status">${side.undosHtml()}</div>
     </div>
     <div class="chat-menu" id="chat-menu" popover role="menu"></div>
     <div class="chat-menu chat-figures" id="chat-figures" popover role="dialog" tabindex="-1" aria-label="${ta('chat.reply_stats')}"></div>
+    <div class="chat-menu chat-models" id="chat-models" popover role="dialog" tabindex="-1" aria-label="${ta('chats.choose_model')}"></div>
     <p class="sr" role="status" id="chat-said"></p>`;
   });
   const l = $('#chat-list');
@@ -628,7 +543,7 @@ export function render() {
   for (const m of c.messages) delete m._new;
 }
 side.menuMore((cid) => (chats.isOpen(cid) && sendable(S.chat) && canCompact(S.chat) ? [['chat-compact', 'dedup', t('chat.compact')]] : []));
-side.onRedraw(() => { if (local() && el() && !el().hidden) render(); });
+side.onRedraw(() => { if (el() && !el().hidden) render(); });
 
 /** Brings the page up to date without building it again. */
 function draw() {
@@ -640,14 +555,14 @@ function draw() {
   if (box && box.value !== (c.draft ?? '') && !composing(null, box)) box.value = c.draft ?? '';
   const l = $('#chat-list');
   drawFiles(c);
+  picker.drawPicker();
   drawList(l);
   // every message was on screen at that point: only a message pushed later rises in
   for (const m of c.messages) delete m._new;
 }
 
 export function update(what) {
-  if (!local() && document.activeElement?.id === 'byok-text') return;
-  if (!local() || what !== 'chat' || !canPatch()) return render();
+  if (what !== 'chat' || !canPatch()) return render();
   const c = S.chat, l = $('#chat-list');
   // Words of a reply that is on the page: patch it, and leave the rest alone. Everything else is a redraw.
   if (l && c.busy && !chats.news.any && shownView === c && nodes.get(c.messages.at(-1))?.parentNode === l) return soon();
@@ -806,7 +721,7 @@ function drawLive() {
   waiting = false;
   const c = S.chat, l = $('#chat-list'), m = c.messages.at(-1), node = m && nodes.get(m);
   // the turn ended or the page changed meanwhile: that drew everything already
-  if (!c.busy || !l || !local() || el().hidden || shownView !== c || node?.parentNode !== l) return;
+  if (!c.busy || !l || el().hidden || shownView !== c || node?.parentNode !== l) return;
   const start = performance.now(), follow = followerOf(l);
   follow.before();
   patchMessage(node, m, c.messages.length - 1);
@@ -854,21 +769,18 @@ function toEnd() {
 /** Begins a new conversation. What is being written in another one goes on. */
 function startNew(temporary) {
   chats.start(temporary);
-  if (local() && el() && !el().hidden) render();
+  if (el() && !el().hidden) render();
   $('#chat-in')?.focus();
 }
-/** The same from outside the page, with everything of an external preview dropped. */
-export function clearChat() {
-  destroy();
-  dropParked();
-  startNew(false);
-}
+/** The same from outside the page. */
+export function clearChat() { startNew(false); }
 
 /** Sends to the open conversation. False when it cannot be sent now; the draft is then still there. */
 export async function send(text, files = [], typed = true) {
   const c = S.chat;
-  if (!local() || (!text.trim() && !files.length) || attachBlocked(c) || !sendable(c)) return false;
-  return chats.send(c, text, files, typed);
+  if ((!text.trim() && !files.length) || attachBlocked(c) || !sendable(c)) return false;
+  c.launchError = null;
+  return chats.send(c, text, files, typed, targets.pickOf(c));
 }
 
 function cancelEdit() {
@@ -983,7 +895,7 @@ async function runAttachmentJob(job) {
 
 /** Adds files picked/dropped/pasted. Valid files synchronously reserve visible entries, then queued reads start. */
 async function addFiles(files, c = S.chat) {
-  if (!local() || !files?.length || c.gone) return;
+  if (!files?.length || c.gone) return;
   const st = attachSession(c);
   c.reading = () => attachBlocked(c); // chats.js keeps a conversation while its files are read
   ensureAttachmentOrders(c, st);
@@ -991,7 +903,7 @@ async function addFiles(files, c = S.chat) {
   let added = 0;
   let count = (c.attachments || []).length + st.entries.filter((e) => e.status === 'reading').length;
   for (const f of files) {
-    const problem = problemOf(f, { vision: vision() || !running(), count });
+    const problem = problemOf(f, { vision: vision() || !running() || targets.targetOf(S.chat)?.kind === 'service', count });
     if (problem) {
       refused = problem;
       c.attachError = problem;
@@ -1060,7 +972,13 @@ export const actions = {
   ...side.actions,
   'chats-new'() { side.closeDrawer(); clearChat(); $('#chat-in')?.focus(); },
   'chats-new-temporary'() { side.closeDrawer(); startNew(true); },
-  'chats-use-running'() { return chats.useRunning(S.chat); },
+  ...picker.actions,
+  'chat-service-edit'(b) {
+    picker.closePicker();
+    targets.addFor(S.chat, document.getElementById('dlg-byok'));
+    return byokActions['byok-open'](b);
+  },
+  'chat-service-again'() { const old = targets.targetOf(S.chat); return targets.pickService(S.chat, old?.host === targets.service.host ? old.model : null); },
   'chats-earlier'() { showEarlier(); },
   'chat-copy'(b) {
     const m = messageOf(b), node = nodes.get(m);
@@ -1123,51 +1041,9 @@ export const actions = {
     const m = S.chat.messages[Number(b.dataset.i)];
     if (m) m.thinkOpen = !b.parentElement.open;
   },
-  async 'chat-byok'() {
-    if (target.state.kind === 'checking') return;
-    // A verified recheck or a return from navigation requires the same keyRef, URL and model
-    // in preview(). Retire the ticket immediately; only unsent text can survive that exact check.
-    let draft = null;
-    if (target.state.kind === 'verified' && !external.busy) {
-      draft = external.text ? {
-        keyRef: target.state.keyRef, baseUrl: target.state.baseUrl, model: target.state.model, text: external.text,
-        status: cautionStatus(external.status),
-      } : null;
-      parked = draft;
-      parkedEpoch++;
-    } else if (local() || target.state.kind === 'unavailable') {
-      draft = parked;
-    } else {
-      dropParked();
-    }
-    const revision = parkedEpoch;
-    forgetTurn();
-    const cleared = external;
-    const pending = target.preview();
-    render();
-    await pending;
-    if (external !== cleared) return;
-    if (parkedEpoch === revision) {
-      if (sameParked(target.state, draft)) {
-        external.text = draft.text;
-        if (draft.status) external.status = draft.status;
-        dropParked();
-      } else if (target.state.kind === 'verified') {
-        dropParked();
-      } else if (target.state.kind !== 'unavailable') {
-        dropParked();
-      }
-    }
-    if (!local() && el() && !el().hidden) render();
-  },
-  'chat-local'() {
-    destroy();
-    dropParked();
-    render();
-  },
   async 'chat-send'(b) {
     const c = S.chat;
-    if (!local() || chats.occupied(c) || attachBlocked(c)) return;
+    if (chats.occupied(c) || attachBlocked(c)) return;
     const box = $('#chat-in'), text = box ? box.value : draftText();
     const files = c.attachments || [];
     if (!text.trim() && !files.length) return bad(box);
@@ -1181,9 +1057,9 @@ export const actions = {
     $('#chat-in')?.focus();
     await request;
   },
-  'chat-retry'() { if (local()) return chats.again(S.chat); },
+  'chat-retry'() { return chats.again(S.chat); },
   'chats-reload'() { return chats.load(S.chat); },
-  'chat-compact'() { side.closeMenu(); if (local()) return chats.compact(S.chat); },
+  'chat-compact'() { side.closeMenu(); return chats.compact(S.chat); },
   'chat-stop'() { chats.stop(S.chat); },
   async 'chat-suggest'(b) {
     const request = send(b.dataset.text, [], false);
@@ -1256,6 +1132,7 @@ export function onChange(e) {
 /** Keeps what was typed with its conversation. */
 export function onInput(e) {
   side.onInput(e);
+  picker.onInput(e);
   if (e.target?.id === 'chat-edit' && S.chat.editing) S.chat.editing.draft = e.target.value;
   if (e.target?.id === 'chat-in') {
     S.chat.draft = e.target.value;
@@ -1276,6 +1153,7 @@ async function save(chat) {
 
 export function onKey(e) {
   side.onKey(e);
+  picker.onKey(e);
   if (e.target.id === 'chat-edit' && !composing(e)) {
     if (e.key === 'Escape') { e.preventDefault(); cancelEdit(); return; }
     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); void sendEdit(); return; }

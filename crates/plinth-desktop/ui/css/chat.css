@@ -57,6 +57,39 @@
 .chat-figures dt { color: var(--color-secondary); }
 .chat-figures dd { margin: 0; color: var(--color-ink); }
 
+/* choosing a model */
+.chat-models { width: min(400px, calc(100vw - 16px)); max-height: 70vh; overflow-y: auto; padding: var(--space-14); overflow-wrap: anywhere; }
+.chat-models:focus-visible { outline: none; }
+.chat-models > div, .chat-models section { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-4); }
+.chat-models > div { gap: var(--space-14); }
+.chat-models h2 { padding: 0 var(--space-10); font: var(--type-meta); font-weight: 600; color: var(--color-secondary); }
+.chat-models section > .t-meta { padding: 0 var(--space-10); }
+.chat-models section > .btn { justify-self: start; }
+.chat-model { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: var(--space-8); align-items: center; width: 100%; padding: var(--space-8) var(--space-10); border-radius: var(--radius-day-box); text-align: left; font: var(--type-meta); color: var(--color-secondary); }
+.chat-model:hover:not(:disabled), .chat-model:focus-visible { background: var(--color-hover); }
+.chat-model.on { background: var(--color-chip); }
+.chat-model-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: var(--type-body); color: var(--color-ink); }
+.chat-model.on .chat-model-name { font-weight: 700; }
+.chat-model .icon { color: var(--color-ink); }
+.chat-model-line { grid-column: 1 / -1; display: flex; align-items: center; gap: var(--space-8); min-width: 0; }
+.chat-model-sub { flex: 1 1 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* what is stopped by it has to be read before the press, so this part keeps its width */
+.chat-model-do { flex: 0 0 auto; max-width: 78%; display: flex; align-items: center; gap: var(--space-4); color: var(--color-ink); }
+.chat-model-do > .icon { width: 14px; height: 14px; }
+.chat-model-do > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-model-other { display: flex; gap: var(--space-8); padding: 0 var(--space-10); }
+.chat-model-other .input { flex: 1; min-width: 0; min-height: var(--layout-control-h-sm); font: var(--type-body); }
+.chat-model-list { display: grid; grid-template-columns: minmax(0, 1fr); max-height: 220px; overflow-y: auto; }
+
+/* who gets a conversation that leaves this PC. Always there, so it is quiet */
+.chat-cloud { flex: none; margin: 0; padding: 0 var(--space-4); font: var(--type-meta); color: var(--color-secondary); overflow-wrap: anywhere; }
+p.chat-cloud, .chat-cloud > summary { display: flex; align-items: center; gap: var(--space-8); }
+.chat-cloud > summary { width: fit-content; list-style: none; border-radius: var(--radius-day-box); cursor: pointer; }
+.chat-cloud > summary::-webkit-details-marker { display: none; }
+.chat-cloud .icon { flex: none; }
+.chat-cloud b { color: var(--color-ink); }
+.chat-cloud ul { margin: var(--space-4) 0 0; padding-left: var(--space-26); max-height: 120px; overflow-y: auto; }
+
 .chat-side-foot { flex: none; display: flex; }
 
 /* undo: over the foot of the list, for as long as it works */
@@ -75,7 +108,9 @@
 .chat-title { flex: 1 1 auto; min-width: 0; display: flex; align-items: center; gap: var(--space-4); padding-left: var(--space-4); }
 .chat-title h1 { min-width: 0; line-height: 1.5; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chat-title .icon-btn { flex: none; }
-.chat-name { flex: 0 1 auto; min-width: 0; max-width: 34%; display: block; line-height: var(--layout-control-h-sm); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-name { flex: 0 1 auto; min-width: 0; max-width: 40%; }
+.chat-name > span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-name > .icon { flex: none; }
 .chat-head .badge { flex: none; }
 .chat-more { position: relative; flex: none; }
 .chat-more > summary { list-style: none; display: inline-flex; margin: 0; }

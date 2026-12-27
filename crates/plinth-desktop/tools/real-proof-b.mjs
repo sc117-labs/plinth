@@ -66,7 +66,7 @@ try {
   await page.waitForFunction(() => document.getElementById('chat-send')?.dataset.action === 'chat-send' && document.querySelectorAll('#chat-list .msg').length >= 2, null, { timeout: 240000 });
   await page.waitForTimeout(800);
   await shot('05-chat');
-  say('chat:', (await page.evaluate(() => document.getElementById('chat-list').innerText + ' | ' + document.getElementById('chat-stats').innerText)).replace(/\s+/g, ' '));
+  say('chat:', (await page.evaluate(() => document.getElementById('chat-list').innerText + ' | ' + (document.querySelector('.reply-block.last .reply-stats')?.innerText || ''))).replace(/\s+/g, ' '));
   say('gateway:', JSON.stringify(await inv('gateway_status')));
   await inv('instance_stop');
   await page.waitForTimeout(6000);
