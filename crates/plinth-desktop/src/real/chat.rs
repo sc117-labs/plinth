@@ -444,6 +444,10 @@ pub async fn run_chat(app: Arc<App>, h: AppHandle, id: String, messages: Vec<Val
             let el = started.elapsed().as_millis() as u64;
             let _ = h.emit("chat://delta", json!({ "id": id, "delta": delta, "done": false, "tokens": tokens, "tok_s": clock.speed(tokens), "vram_mb": vram, "elapsed_ms": el }));
         }
+        if lines.too_long() {
+            app.log(&h, "error", "gateway", "The chat was interrupted: a line of the stream did not end".to_string());
+            return done_err(&h, &id, ui(Code::ChatInterrupted, &[], &[OPEN_LOGS, RETRY]));
+        }
     }
     if summary_tokens.is_some() && !complete {
         return done_err(&h, &id, ui(Code::ChatInterrupted, &[], &[RETRY]));

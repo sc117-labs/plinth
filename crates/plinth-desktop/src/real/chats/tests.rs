@@ -943,6 +943,29 @@ async fn a_line_without_an_end_is_given_up_and_the_words_before_it_stay() {
     assert!(sent < 64 << 20, "it was read no further: {sent}");
 }
 
+/// The chat page of before reads its streams with the same code.
+#[tokio::test]
+async fn the_old_chat_page_gives_up_a_line_without_an_end_too() {
+    use tauri::Listener;
+    let (rig, server) = (rig(), Server::new().await);
+    rig.run_local(&server, "llama_cpp");
+    let handle = tauri::Builder::default().any_thread().build(tauri::generate_context!()).unwrap().handle().clone();
+    let (tx, mut events) = unbounded_channel();
+    handle.listen("chat://delta", move |e| drop(tx.send(serde_json::from_str::<Value>(e.payload()).unwrap())));
+    let gateway = async {
+        // it always asks first what the model can read
+        server.next_local().await.answer("404 No", "").await;
+        let mut conn = server.next_local().await;
+        conn.begin().await;
+        conn.say(json!({ "content": "kept" })).await;
+        while conn.tcp.write_all(&[b'x'; 65536]).await.is_ok() {}
+    };
+    let turn = crate::real::chat::run_chat(rig.app.clone(), handle.clone(), "chat-1".into(), vec![json!({ "role": "user", "content": "q" })], None);
+    timeout(SOON, async { tokio::join!(turn, gateway) }).await.expect("the connection is dropped");
+    assert_eq!(events.recv().await.unwrap()["delta"], "kept");
+    assert_eq!(events.recv().await.unwrap()["error"]["code"], "chat_interrupted");
+}
+
 #[tokio::test]
 async fn files_are_sent_from_the_saved_copies() {
     let (mut rig, server) = (rig(), Server::new().await);
