@@ -23,6 +23,16 @@ MPL-2.0, MIT) are already in the bundle as full text through other crates that s
 notices; no change to `gen-notices.mjs` or the notices was needed. The separate follow-up the readiness listed (checking that the
 four packages really carry no license file) is done: they really do not, and the notices say so.
 
+## Bundled Linux libraries
+
+The Linux AppImage also carries binary libraries that no Cargo crate links statically. linuxdeploy collects the GTK 3,
+WebKitGTK 4.1, libsoup 3 and appindicator libraries it finds on the pinned Ubuntu 24.04 runner, and since the 0.1.7
+packaging fix it no longer skips the vendor-neutral GL/EGL/GLX dispatch libraries: `libEGL.so.1`, `libGL.so.1`,
+`libGLX.so.0` and `libGLdispatch.so.0` from libglvnd (MIT) are staged from the runner's `libegl1`, `libgl1`, `libglx0`
+and `libglvnd0` packages. Their copyright and license text ship inside the package at
+`licenses/libglvnd-MIT.txt` (next to `licenses/THIRD-PARTY-NOTICES.txt`, which is generated from `Cargo.lock` and does
+not cover system libraries). The `.deb` does not bundle them; it depends on the distribution packages instead.
+
 ## SQLite (the saved chat conversations)
 
 `plinth-chatstore`, which only `plinth-desktop` uses, stores conversations in SQLite through `rusqlite` with its `bundled`
@@ -40,16 +50,6 @@ the package and their texts in the notices:
 
 `Cargo.lock` pins the version. It must stay at SQLite 3.51.3 or later, the first with the fix for the WAL-reset bug; the store
 refuses to open with an older one.
-
-## Bundled Linux libraries
-
-The Linux AppImage also carries binary libraries that no Cargo crate links statically. linuxdeploy collects the GTK 3,
-WebKitGTK 4.1, libsoup 3 and appindicator libraries it finds on the pinned Ubuntu 24.04 runner, and since the 0.1.7
-packaging fix it no longer skips the vendor-neutral GL/EGL/GLX dispatch libraries: `libEGL.so.1`, `libGL.so.1`,
-`libGLX.so.0` and `libGLdispatch.so.0` from libglvnd (MIT) are staged from the runner's `libegl1`, `libgl1`, `libglx0`
-and `libglvnd0` packages. Their copyright and license text ship inside the package at
-`licenses/libglvnd-MIT.txt` (next to `licenses/THIRD-PARTY-NOTICES.txt`, which is generated from `Cargo.lock` and does
-not cover system libraries). The `.deb` does not bundle them; it depends on the distribution packages instead.
 
 ## Website
 
