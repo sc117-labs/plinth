@@ -165,6 +165,27 @@ test('an answer that is older than what the page knows by then takes nothing bac
   read.open();
   await settle();
   right(c, []);
+  // and undoing a delete: what is read at the end of the reply was looked up before it
+  const u = await h.open([['one', 'a'], ['two', 'b']]);
+  await act('chats-delete-message', item(3, 'chats-delete-message'));
+  await h.say('three');
+  fake.delta(u.id, 'c');
+  h.flush();
+  const before = late('chats_get'), undo = fake.chats_undo_delete_message.bind(fake), pressed = gate();
+  fake.chats_undo_delete_message = async (req) => { await pressed.wait; delete fake.chats_undo_delete_message; return undo(req); };
+  void act('chats-undo', $('#chat-undos').querySelectorAll('button').at(-1));
+  await settle();
+  fake.end(u.id);
+  await settle();
+  pressed.open();
+  await settle();
+  before.open();
+  await settle();
+  right(u, h.texts());
+  await h.say('goes on');
+  assert.equal(notes().trim(), '', 'the page knows the version it is at');
+  fake.end(u.id);
+  await settle();
   // a new name, and a message that was looked for
   const d = await writing(), named = late('chats_rename');
   void chats.rename(d.id, 'New');

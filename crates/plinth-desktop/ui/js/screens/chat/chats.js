@@ -391,7 +391,7 @@ export async function remove(cid) {
     expire(entry); // before the row can be put back
     put(back);
     // the draft was never saved, so it comes back from here; the messages are read again, because a reply was stopped
-    if (v) { v.gone = false; v.loaded = false; v.meta = back; views.set(cid, v); }
+    if (v) { v.gone = false; v.loaded = false; v.meta = back; known(v, back.version); views.set(cid, v); }
     const { draft, attachments, messages, reading } = S.chat;
     if (moves === left && !draft && !attachments.length && !messages.length && !reading?.()) await open(cid);
   });
@@ -588,10 +588,10 @@ export function removeMessage(v, id, text) {
     try {
       const gone = await api.chatsDeleteMessage(cid, id);
       const entry = { key: `m${gone.deletion}`, text: () => text(gone.messages) };
-      const undo = async () => put(await api.chatsUndoDeleteMessage(cid, gone.deletion));
+      const undo = async () => { const c = await api.chatsUndoDeleteMessage(cid, gone.deletion); put(c); return c.version; };
       entry.undo = () => once(entry, () => {
         const back = views.get(cid);
-        return back ? alone(back, async () => { await undo(); back.hold = i; await load(back); }, true) : undo();
+        return back ? alone(back, async () => { known(back, await undo()); back.hold = i; await load(back); }, true) : undo();
       });
       offer(entry, gone.undo_ms);
       known(v, gone.version); // a reading that began before the delete is out of date
