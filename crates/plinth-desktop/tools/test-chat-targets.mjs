@@ -734,6 +734,24 @@ test('a service that is set up from a conversation is used by it, and by no othe
   targets.addFor(S.chat, dialog);
   await save({ ...SERVICE, keyRef: 'ref-b', model: 'newer' });
   assert.deepEqual([c.target.service_id, c.target.model, why()], ['ref-b', 'newer', null]);
+  // removed from here: a service that is added in the settings later is not chosen by that
+  const count = targetsSet().length;
+  targets.addFor(S.chat, dialog);
+  await save(null);
+  close();
+  await save({ ...SERVICE, keyRef: 'ref-d' });
+  assert.equal(targetsSet().length, count);
+  assert.equal(c.target.service_id, 'ref-b');
+  await press('Go on with api.example.com');
+  // what was saved could not be read, and the form was closed then
+  targets.addFor(S.chat, dialog);
+  fake.serviceError = 'byok_store';
+  await save({ ...SERVICE, keyRef: 'ref-e' });
+  close();
+  fake.serviceError = null;
+  await save({ ...SERVICE, keyRef: 'ref-f' });
+  assert.equal(c.target.service_id, 'ref-d');
+  await press('Go on with api.example.com');
   // a conversation on this PC stays there when only the service is changed
   await chats.open(other.id);
   targets.addFor(S.chat, dialog);

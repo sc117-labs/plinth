@@ -28,9 +28,14 @@ export async function readService() {
   } catch (e) { next = { state: e.raw === 'byok_unavailable' ? 'unsupported' : 'failed' }; }
   if (mine !== asked) return;
   const other = (next.ref ?? null) !== service.ref;
-  if (other) { listing++; service.listing = false; } else saved = false; // nothing was saved by the form after all
+  if (other) { listing++; service.listing = false; }
+  if (!other || next.state === 'failed') saved = false; // the form has saved nothing that is known
   Object.assign(service, { ref: null, host: '', model: '', open: false }, next, other ? { models: null, listError: null } : {});
-  if (adding && other && next.state === 'ready') { const v = adding; adding = null; pickService(v); }
+  if (adding && other && next.state !== 'failed') { // saved, or removed: either way the form has done its work
+    const v = adding;
+    adding = null;
+    if (next.state === 'ready') pickService(v);
+  }
   changed();
 }
 export function ensureService() { if (!asked) void readService(); }
