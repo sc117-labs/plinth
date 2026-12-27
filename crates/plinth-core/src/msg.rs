@@ -541,6 +541,42 @@ codes! {
     ChatAttachmentType = "chat_attachment_type" ["name"] WhatWhy;
     ChatAttachmentSize = "chat_attachment_size" ["name", "size", "limit"] WhatWhy;
     ChatVisionRequired = "chat_vision_required" ["model"] WhatWhy;
+    // The saved conversations and the turns that are sent from them. "Nothing was sent" is only in a sentence for what is refused
+    // before the request leaves.
+    ChatStoreInUse = "chat_store_in_use" [] WhatWhy;
+    ChatStoreBusy = "chat_store_busy" ["code"] WhatWhy;
+    ChatStoreDiskFull = "chat_store_disk_full" [] WhatWhy;
+    ChatStoreAccess = "chat_store_access" ["code"] WhatWhy;
+    ChatStoreDamaged = "chat_store_damaged" ["code"] WhatWhy;
+    ChatStoreNotSetAside = "chat_store_not_set_aside" ["code"] WhatWhy;
+    ChatStoreNewer = "chat_store_newer" [] WhatWhy;
+    ChatStoreFailed = "chat_store_failed" ["detail"] WhatWhy;
+    ChatNotFound = "chat_not_found" [] WhatWhy;
+    ChatChanged = "chat_changed" ["current"] WhatWhy;
+    ChatBusy = "chat_busy" [] WhatWhy;
+    ChatNoTarget = "chat_no_target" [] WhatWhy;
+    ChatNotAccepted = "chat_not_accepted" ["detail"] WhatWhy;
+    ChatTooLarge = "chat_too_large" ["size", "limit"] WhatWhy;
+    ChatClosing = "chat_closing" [] WhatWhy;
+    ChatModelChanged = "chat_model_changed" ["model"] WhatWhy;
+    ChatServiceUnsupported = "chat_service_unsupported" [] WhatWhy;
+    ChatServiceMissing = "chat_service_missing" [] WhatWhy;
+    ChatServiceChanged = "chat_service_changed" [] WhatWhy;
+    ChatServiceUnreadable = "chat_service_unreadable" [] WhatWhy;
+    ChatServiceProxyBad = "chat_service_proxy_bad" ["detail"] WhatWhy;
+    ChatServiceUnreachable = "chat_service_unreachable" ["host", "detail"] WhatWhy;
+    ChatServiceTimeout = "chat_service_timeout" ["host", "seconds"] WhatWhy;
+    ChatServiceCertName = "chat_service_cert_name" ["host"] WhatWhy;
+    ChatServiceSilent = "chat_service_silent" ["host", "minutes"] WhatWhy;
+    ChatServiceCut = "chat_service_cut" ["host"] WhatWhy;
+    ChatServiceRedirect = "chat_service_redirect" ["host"] WhatWhy;
+    ChatServiceAnswer = "chat_service_answer" ["host"] WhatWhy;
+    ChatServiceKey = "chat_service_key" ["host", "said"] WhatWhy;
+    ChatServicePayment = "chat_service_payment" ["host", "said"] WhatWhy;
+    ChatServiceNotFound = "chat_service_not_found" ["host", "said"] WhatWhy;
+    ChatServiceLimit = "chat_service_limit" ["host", "said"] WhatWhy;
+    ChatServiceContext = "chat_service_context" ["host", "said"] WhatWhy;
+    ChatServiceRefused = "chat_service_refused" ["host", "status", "said"] WhatWhy;
 
     MonitorBadRange = "monitor_bad_range" [] Text;
     MonitorNoRecords = "monitor_no_records" [] Text;

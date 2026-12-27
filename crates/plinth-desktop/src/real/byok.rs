@@ -219,6 +219,43 @@ pub fn delete(req: KeyRef) -> Result<()> {
     with_store(|store| remove(store, req))
 }
 
+/// The saved service with its key, for a request the host itself builds (`chats/cloud.rs`). It never crosses to the page and has
+/// no Debug, so it cannot be printed.
+#[derive(Clone)]
+pub(super) struct Service {
+    pub base_url: String,
+    pub model: String,
+    pub key_ref: String,
+    pub api_key: String,
+}
+
+/// Why there is no service to send to.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum NoService {
+    /// This system has no place for the key (Linux).
+    #[cfg_attr(windows, allow(dead_code))]
+    Unsupported,
+    /// Nothing is saved.
+    Missing,
+    /// What is saved cannot be read, or its address cannot be used.
+    Unreadable,
+}
+
+/// The saved service as it is now. Read again for every request, so a new key or address counts at once.
+#[cfg_attr(test, allow(dead_code))]
+pub(super) fn service() -> std::result::Result<Service, NoService> {
+    if cfg!(not(windows)) {
+        return Err(NoService::Unsupported);
+    }
+    with_store(|store| Ok(service_in(store))).unwrap_or(Err(NoService::Unreadable))
+}
+
+pub(super) fn service_in(store: &dyn SecretStore) -> std::result::Result<Service, NoService> {
+    let Binding { profile, api_key } = read_binding(store).map_err(|_| NoService::Unreadable)?.ok_or(NoService::Missing)?;
+    check_raw_url(&profile.base_url).map_err(|_| NoService::Unreadable)?;
+    Ok(Service { base_url: profile.base_url, model: profile.model, key_ref: profile.key_ref, api_key })
+}
+
 #[cfg(test)]
 mod tests;
 

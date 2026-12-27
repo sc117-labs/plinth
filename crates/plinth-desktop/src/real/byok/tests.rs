@@ -33,6 +33,22 @@ fn round_trip_exposes_only_a_reference_and_tracks_the_key_for_diagnostics() {
 }
 
 #[test]
+fn the_host_reads_the_whole_entry_in_place_and_says_why_when_it_cannot() {
+    let store = MemorySecrets::default();
+    assert_eq!(service_in(&store).err(), Some(NoService::Missing));
+    // an entry as an earlier version wrote it, over plain http
+    let raw = json!({ "profile": { "baseUrl": "http://192.168.1.4:8000", "model": "m", "keyRef": first() }, "api_key": FAKE }).to_string();
+    store.set(SLOT, &raw).unwrap();
+    let s = service_in(&store).ok().unwrap();
+    assert_eq!((s.base_url.as_str(), s.model.as_str(), s.key_ref, s.api_key.as_str()), ("http://192.168.1.4:8000", "m", first(), FAKE));
+    assert_eq!(store.get(SLOT).unwrap().unwrap(), raw, "reading does not rewrite it");
+    store.set(SLOT, &raw.replace(":8000", ":8000/../x")).unwrap();
+    assert_eq!(service_in(&store).err(), Some(NoService::Unreadable));
+    store.set(SLOT, "{}").unwrap();
+    assert_eq!(service_in(&store).err(), Some(NoService::Unreadable));
+}
+
+#[test]
 fn no_silent_rebinding_or_stale_delete() {
     let store = MemorySecrets::default();
     save(&store, input(), first()).unwrap();

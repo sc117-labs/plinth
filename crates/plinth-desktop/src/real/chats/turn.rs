@@ -1,0 +1,575 @@
+//! One turn: what was asked is saved with an empty reply, sent to the model or service of the conversation, and the reply is
+//! saved while it arrives. The task that runs a turn is the only one that writes its reply, so an answer that comes after a stop
+//! has nothing to write to.
+
+use super::{
+    super::{
+        chat::{self, GenClock, ReplyUsage, SseLines},
+        errors::{coded, ui, UiErr, RETRY},
+        state::{App, Instance},
+    },
+    ask, cloud, on, Page, Running,
+};
+use base64::prelude::{Engine, BASE64_STANDARD};
+use futures_util::StreamExt;
+use plinth_chatstore::{ChatStore, ConversationId, Error, FileRef, Finish, Message, MessageId, RequestPath, Role, Status, Target, TargetKind, TurnFile, TurnOp, TurnRequest};
+use plinth_core::msg::{Code, Coded, HasCode};
+use plinth_engines::{
+    attachments::{self, Kind, Refusal},
+    EngineId,
+};
+use serde_json::{json, Value};
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    time::{Duration, Instant},
+};
+use tokio::{sync::watch, task::JoinHandle};
+
+/// How long the stream may be quiet before the words that wait in memory are written.
+const QUIET: Duration = Duration::from_secs(1);
+/// How long a reply that could not be saved waits before the next try.
+const SAVE_AGAIN: Duration = Duration::from_secs(2);
+
+pub(super) struct Ask {
+    pub conversation: ConversationId,
+    pub parent: Option<MessageId>,
+    pub version: i64,
+    pub op: Op,
+}
+
+pub(super) enum Op {
+    Send { content: String, files: Vec<TurnFile> },
+    Edit { content: String, files: Vec<TurnFile> },
+    Regenerate,
+    /// Goes on with a reply that ended too early. An engine that can takes up its last word; any other is asked with `content`, a
+    /// message the user sees.
+    Continue { content: String },
+}
+
+/// Where a turn goes, fixed before anything is saved or sent.
+enum Route {
+    Local(Instance),
+    Cloud { service: cloud::Service, model: String },
+}
+
+/// The model that runs now, as a conversation remembers it. The file is part of it: another model under the same alias is not
+/// the one the user chose.
+pub(super) fn local_target(inst: &Instance) -> Target {
+    let model = inst.library_id.clone().unwrap_or_else(|| format!("{}/{}", inst.repo, inst.file));
+    Target { kind: TargetKind::Local, service_id: None, model, instance_alias: Some(inst.alias.clone()), host: None }
+}
+
+/// The target of the conversation as it can be reached now. The local checks are for a local target only; a cloud target needs
+/// no model on this PC.
+async fn route(app: &App, target: &Target) -> Result<Route, Coded> {
+    if target.kind == TargetKind::Local {
+        let inst = app.instance.lock().unwrap().clone();
+        if inst.state != "running" || local_target(&inst) != *target {
+            return Err(coded(Code::ChatModelChanged, &[("model", json!(target.model))]));
+        }
+        return Ok(Route::Local(inst));
+    }
+    let service = app.chats.service().await?;
+    // The page shows this host beside the box the user types in. If another service has been saved since, the conversation must
+    // not go there before the user has seen it.
+    if target.host.as_deref() != Some(cloud::host(&service).as_str()) {
+        return Err(Coded::new(Code::ChatServiceChanged));
+    }
+    Ok(Route::Cloud { service, model: target.model.clone() })
+}
+
+/// A turn in the table of running turns, for as long as this lives.
+struct Turn {
+    app: Arc<App>,
+    request: String,
+    stop: watch::Receiver<bool>,
+}
+
+impl Turn {
+    /// Takes the conversation: one reply at a time. The stop signal is there before any task is.
+    fn begin(app: &Arc<App>, conversation: ConversationId) -> Result<Turn, Coded> {
+        let mut turns = app.chats.turns.lock().unwrap();
+        if turns.closing {
+            return Err(Coded::new(Code::ChatClosing));
+        }
+        if turns.running.values().any(|t| t.conversation == conversation) {
+            return Err(Coded::new(Code::ChatBusy));
+        }
+        let (request, (stop, asked)) = (app.next_id("turn"), watch::channel(false));
+        turns.running.insert(request.clone(), Running { conversation, reply: None, stop });
+        app.chats.count.send_modify(|n| *n += 1);
+        Ok(Turn { app: app.clone(), request, stop: asked })
+    }
+
+    fn saved_as(&self, reply: MessageId) {
+        if let Some(t) = self.app.chats.turns.lock().unwrap().running.get_mut(&self.request) {
+            t.reply = Some(reply);
+        }
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        self.app.chats.turns.lock().unwrap_or_else(|p| p.into_inner()).running.remove(&self.request);
+        self.app.chats.count.send_modify(|n| *n -= 1);
+    }
+}
+
+/// Resolves when the turn is to stop.
+async fn asked(stop: &mut watch::Receiver<bool>) {
+    let _ = stop.wait_for(|s| *s).await;
+}
+
+/// Checks a turn, saves it and starts it. An error means that nothing was saved and nothing was sent. The answer names the
+/// request (`chat_cancel`), the messages that were made and the new version; the rest comes as `chat://delta`.
+pub(super) async fn start(app: &Arc<App>, page: Page, turn: Ask) -> Result<Value, Coded> {
+    let Ask { conversation, parent, version, op } = turn;
+    let store = app.chats.of(conversation).await?;
+    let held = Turn::begin(app, conversation)?;
+    let now = ask(&store, move |s| s.get(conversation)).await?;
+    // `begin_turn` checks the version again, so the target read here is the one it finds
+    if now.version != version {
+        return Err(coded(Code::ChatChanged, &[("current", json!(now.version))]));
+    }
+    let route = route(app, &now.target.ok_or_else(|| Coded::new(Code::ChatNoTarget))?).await?;
+    let mut prefill = false;
+    let op = match op {
+        Op::Send { content, files } => TurnOp::Send { content, files: checked(files)? },
+        Op::Edit { content, files } => TurnOp::Edit { content, files: checked(files)? },
+        Op::Regenerate => TurnOp::Regenerate,
+        // llama.cpp continues the last message when it is the assistant's; the other engines and the services do not say they do
+        Op::Continue { .. } if matches!(&route, Route::Local(i) if i.engine == EngineId::LlamaCpp.as_str()) => {
+            prefill = true;
+            TurnOp::Continue
+        }
+        Op::Continue { content } => TurnOp::Send { content, files: Vec::new() },
+    };
+    let saved = ask(&store, move |s| s.begin_turn(TurnRequest { conversation, parent, expected_version: version, op })).await?;
+    held.saved_as(saved.reply);
+    let answer = json!({ "request": held.request, "conversation": conversation, "version": saved.version, "user": saved.user, "reply": saved.reply });
+    let stop = held.stop.clone();
+    let reply = Reply {
+        app: app.clone(),
+        page,
+        store,
+        held,
+        conversation,
+        id: saved.reply,
+        route,
+        prefill,
+        handed: AtomicBool::new(false),
+        started: Instant::now(),
+        content: String::new(),
+        thinking: String::new(),
+        at: (0, 0),
+        unwritten: false,
+        clock: GenClock::new(),
+        usage: ReplyUsage::default(),
+        completion: None,
+        chunks: 0,
+        model: None,
+        finish_reason: None,
+    };
+    tokio::spawn(reply.run(saved.request, stop));
+    Ok(answer)
+}
+
+/// The new files of a message, by the rules of the composer: refused here before anything is saved, so the draft stays.
+fn checked(files: Vec<TurnFile>) -> Result<Vec<TurnFile>, Coded> {
+    let refuse = |r: Refusal| Err(r.coded());
+    if files.len() > attachments::MAX_MESSAGE_ATTACHMENTS {
+        return refuse(Refusal::TooMany { limit: attachments::MAX_MESSAGE_ATTACHMENTS });
+    }
+    for f in &files {
+        if let TurnFile::New { name, mime, bytes } = f {
+            let limit = match attachments::kind_of(name, mime) {
+                Some(Kind::Image) => attachments::MAX_IMAGE_BYTES,
+                Some(Kind::Text) => attachments::MAX_TEXT_FILE_BYTES,
+                None => return refuse(Refusal::Unsupported { name: name.clone() }),
+            };
+            if bytes.len() as u64 > limit {
+                return refuse(Refusal::TooLarge { name: name.clone(), size: bytes.len() as u64, limit });
+            }
+        }
+    }
+    Ok(files)
+}
+
+fn is_image(f: &FileRef) -> bool {
+    attachments::kind_of(&f.name, &f.mime) == Some(Kind::Image)
+}
+
+/// What the request carries: the notes in place of what they stand for, then the messages, each with its files from the saved
+/// copies. Thinking and errors are not part of it. A reply that was continued is one message again.
+fn messages(store: &ChatStore, path: &RequestPath) -> plinth_chatstore::Result<Vec<Value>> {
+    let mut out: Vec<Value> = path.summary.iter().map(|s| json!({ "role": "system", "content": s.content })).collect();
+    let mut last: Option<&Message> = None;
+    for m in &path.messages {
+        if m.role == Role::Assistant && last.is_some_and(|l| l.role == Role::Assistant) {
+            let joined = format!("{}{}", out.last().and_then(|v| v["content"].as_str()).unwrap_or_default(), m.content);
+            *out.last_mut().expect("there is a message before this one") = json!({ "role": "assistant", "content": joined });
+            continue;
+        }
+        let mut v = json!({ "role": m.role.as_str(), "content": m.content });
+        let files = m.files.iter().map(|f| attachment(store, f)).collect::<plinth_chatstore::Result<Vec<_>>>()?;
+        if !files.is_empty() {
+            v["attachments"] = json!(files);
+        }
+        out.push(v);
+        last = Some(m);
+    }
+    Ok(out)
+}
+
+/// A saved file in the shape `attachments::request_messages` takes.
+fn attachment(store: &ChatStore, f: &FileRef) -> plinth_chatstore::Result<Value> {
+    let bytes = store.read_file(&f.hash)?;
+    let mut v = json!({ "name": f.name, "mime": f.mime, "size": f.size });
+    if is_image(f) {
+        // a picture can come with no type of its own; its extension then says it
+        let mime = if attachments::IMAGE_MEDIA_TYPES.contains(&f.mime.as_str()) {
+            f.mime.clone()
+        } else {
+            let ext = f.name.rsplit('.').next().unwrap_or_default().to_ascii_lowercase();
+            format!("image/{}", if ext == "jpg" { "jpeg" } else { &ext })
+        };
+        v["url"] = json!(format!("data:{mime};base64,{}", BASE64_STANDARD.encode(bytes)));
+    } else {
+        v["text"] = json!(String::from_utf8_lossy(&bytes));
+    }
+    Ok(v)
+}
+
+/// How a reply ended.
+struct End {
+    status: Status,
+    error: Option<UiErr>,
+}
+
+impl End {
+    fn failed(error: UiErr) -> End {
+        End { status: Status::Failed, error: Some(error) }
+    }
+
+    fn stopped() -> End {
+        End { status: Status::Stopped, error: None }
+    }
+}
+
+struct Reply {
+    app: Arc<App>,
+    page: Page,
+    store: Arc<ChatStore>,
+    held: Turn,
+    conversation: ConversationId,
+    id: MessageId,
+    route: Route,
+    prefill: bool,
+    /// The request may have left this PC. Until then the page may say that nothing was sent.
+    handed: AtomicBool,
+    started: Instant,
+    content: String,
+    thinking: String,
+    /// The length of the thinking and the content so far, in the units of a JavaScript string.
+    at: (usize, usize),
+    /// The store holds words that are not in the database yet.
+    unwritten: bool,
+    clock: GenClock,
+    usage: ReplyUsage,
+    completion: Option<u64>,
+    chunks: u64,
+    model: Option<String>,
+    finish_reason: Option<String>,
+}
+
+impl Reply {
+    async fn run(mut self, path: RequestPath, mut stop: watch::Receiver<bool>) {
+        let end = tokio::select! {
+            biased;
+            _ = asked(&mut stop) => Err(End::stopped()),
+            opened = self.open(path) => opened,
+        };
+        let end = match end {
+            Ok(answer) => self.read(answer, &mut stop).await,
+            Err(end) => end,
+        };
+        self.finish(end).await;
+    }
+
+    /// Builds the request and sends it once. Dropping this at any point drops the request with it.
+    async fn open(&self, path: RequestPath) -> Result<reqwest::Response, End> {
+        let failed = |e: Coded| End::failed(UiErr::of(e));
+        let (name, images) = match &self.route {
+            Route::Local(inst) => {
+                let pictures = path.messages.iter().flat_map(|m| &m.files).any(is_image);
+                (inst.name.clone(), pictures && chat::run_facts(&self.app, inst).await.images)
+            }
+            // a service does not say whether a model can see; if it cannot, its own answer says so
+            Route::Cloud { model, .. } => (model.clone(), true),
+        };
+        let list = ask(&self.store, move |s| messages(s, &path)).await.map_err(failed)?;
+        let list = attachments::request_messages(&list, images, &name).map_err(|r| End { status: Status::Refused, error: Some(UiErr::of(r.coded())) })?;
+        #[cfg(test)]
+        self.app.cross_test_gate("chats.after_history").await;
+        let settings = self.app.settings();
+        match &self.route {
+            Route::Local(inst) => {
+                let mut body = chat::chat_body(&inst.alias, &list, &settings.chat);
+                if self.prefill {
+                    // the answer has begun, so there is nothing to think about first; an older llama.cpp refuses the pair
+                    body["chat_template_kwargs"] = json!({ "enable_thinking": false });
+                }
+                chat::open_local(&self.app, inst, &body, &self.handed, |text| (self.page.log)(text)).await.map_err(End::failed)
+            }
+            Route::Cloud { service, model } => {
+                let mut body = json!({ "model": model, "messages": list, "stream": true, "stream_options": { "include_usage": true } });
+                if let Some(n) = settings.chat.max_tokens {
+                    body["max_tokens"] = json!(n);
+                }
+                cloud::open(&settings.proxy, service, &body, &self.handed).await.map_err(|e| {
+                    (self.page.log)(format!("A cloud service did not answer the chat: {}", e.code));
+                    failed(e)
+                })
+            }
+        }
+    }
+
+    async fn read(&mut self, answer: reqwest::Response, stop: &mut watch::Receiver<bool>) -> End {
+        let mut stream = answer.bytes_stream();
+        let mut lines = SseLines::default();
+        let mut events = false;
+        loop {
+            let chunk = tokio::select! {
+                biased;
+                _ = asked(stop) => return End::stopped(),
+                next = stream.next() => match next {
+                    Some(Ok(chunk)) => chunk,
+                    // the reply was complete; only the end of the stream is missing
+                    _ if self.finish_reason.is_some() => return End { status: Status::Done, error: None },
+                    Some(Err(e)) => return self.cut(Some(e)),
+                    None if events => return self.cut(None),
+                    None => return self.unreadable(),
+                },
+                // two empty strings: write what still waits
+                _ = tokio::time::sleep(QUIET), if self.unwritten => Default::default(),
+            };
+            let (mut thinking, mut content, mut end) = (String::new(), String::new(), None);
+            for data in lines.feed(&chunk) {
+                events = true;
+                if data == "[DONE]" {
+                    end = Some(End { status: Status::Done, error: None });
+                    break;
+                }
+                let Ok(v) = serde_json::from_str::<Value>(&data) else { continue };
+                if !v["error"].is_null() {
+                    end = Some(self.refused(&v));
+                    break;
+                }
+                self.note(&v, &mut thinking, &mut content);
+            }
+            let words = !(thinking.is_empty() && content.is_empty());
+            // a service that only says "still here" must not keep what waits from being written
+            if !words && !self.unwritten {
+                match end {
+                    Some(end) => return end,
+                    None => continue,
+                }
+            }
+            // The write comes before the event: a page that loads the conversation finds at least what the events have told.
+            let mut write = self.write(&content, &thinking);
+            let written = tokio::select! {
+                biased;
+                _ = asked(stop) => {
+                    drop(stream);
+                    let _ = write.await;
+                    self.tell(thinking, content);
+                    return End::stopped();
+                }
+                written = &mut write => written.unwrap_or(Err(Error::Database(0))),
+            };
+            match written {
+                Ok(true) => self.unwritten = false,
+                // the reply was deleted and purged: nobody waits for the rest
+                Err(Error::NotFound | Error::NotGenerating) => return End::stopped(),
+                // the store keeps the words and writes them the next time; sending them again would double them
+                Ok(false) | Err(_) => self.unwritten |= words,
+            }
+            self.tell(thinking, content);
+            if let Some(end) = end {
+                return end;
+            }
+        }
+    }
+
+    fn note(&mut self, v: &Value, thinking: &mut String, content: &mut String) {
+        self.usage.observe(v);
+        let (think, delta, completion) = chat::sse_pieces(v);
+        let choice = &v["choices"][0];
+        // OpenRouter and newer vLLM name the thinking `reasoning`
+        let think = if think.is_empty() { choice["delta"]["reasoning"].as_str().unwrap_or_default() } else { think };
+        self.completion = completion.or(self.completion);
+        self.clock.note(!think.is_empty(), !delta.is_empty());
+        self.chunks += !delta.is_empty() as u64;
+        thinking.push_str(think);
+        content.push_str(delta);
+        if let Some(r) = choice["finish_reason"].as_str() {
+            self.finish_reason = Some(r.to_string());
+        }
+        if let (Route::Cloud { .. }, Some(m)) = (&self.route, v["model"].as_str().filter(|m| !m.is_empty())) {
+            self.model = Some(m.to_string());
+        }
+    }
+
+    fn write(&self, content: &str, thinking: &str) -> JoinHandle<plinth_chatstore::Result<bool>> {
+        let (store, id, content, thinking) = (self.store.clone(), self.id, content.to_string(), thinking.to_string());
+        #[cfg(test)]
+        let app = self.app.clone();
+        tokio::task::spawn_blocking(move || {
+            let written = store.append(id, &content, &thinking);
+            #[cfg(test)]
+            if app.chats.fails_now() {
+                return Err(Error::Busy(5));
+            }
+            written
+        })
+    }
+
+    /// Tells the page about new words. `at` is where they begin, so a page that has just loaded the conversation knows which ones
+    /// it has already.
+    fn tell(&mut self, thinking: String, content: String) {
+        if thinking.is_empty() && content.is_empty() {
+            return;
+        }
+        let mut event = self.event();
+        event["thinking"] = json!(thinking);
+        event["delta"] = json!(content);
+        event["at"] = json!({ "thinking": self.at.0, "delta": self.at.1 });
+        event["done"] = json!(false);
+        // a chunk is a token for the engines of this PC; what a chunk of a service holds is not known
+        if let Route::Local(inst) = &self.route {
+            event["tokens"] = json!(self.chunks);
+            event["tok_s"] = json!(self.clock.speed(self.chunks));
+            event["vram_mb"] = json!(inst.vram_mb);
+        }
+        self.at.0 += thinking.encode_utf16().count();
+        self.at.1 += content.encode_utf16().count();
+        self.thinking += &thinking;
+        self.content += &content;
+        (self.page.emit)("chat://delta", event);
+    }
+
+    fn event(&self) -> Value {
+        json!({ "id": self.held.request, "conversation": self.conversation, "reply": self.id, "elapsed_ms": self.started.elapsed().as_millis() as u64 })
+    }
+
+    fn cut(&self, e: Option<reqwest::Error>) -> End {
+        let error = match &self.route {
+            Route::Local(_) => {
+                (self.page.log)(format!("The chat was interrupted: {}", e.map_or("the stream ended early".into(), |e| e.to_string())));
+                UiErr::of(Coded::new(Code::ChatInterrupted))
+            }
+            Route::Cloud { service, .. } => {
+                let host = cloud::host(service);
+                UiErr::of(e.map_or_else(|| coded(Code::ChatServiceCut, &[("host", json!(host))]), |e| cloud::failure(&e, &host)))
+            }
+        };
+        End { status: Status::Interrupted, error: Some(error) }
+    }
+
+    /// A good status, but no event stream behind it.
+    fn unreadable(&self) -> End {
+        match &self.route {
+            Route::Local(_) => self.cut(None),
+            Route::Cloud { service, .. } => End::failed(UiErr::of(coded(Code::ChatServiceAnswer, &[("host", json!(cloud::host(service)))]))),
+        }
+    }
+
+    fn refused(&self, v: &Value) -> End {
+        End::failed(match &self.route {
+            Route::Local(_) => {
+                (self.page.log)(format!("The model reported an error in the middle of a reply: {}", v["error"]));
+                ui(Code::ChatFailed, &[("status", json!(v["error"]["code"].as_u64().unwrap_or(500)))], &[RETRY])
+            }
+            Route::Cloud { service, .. } => UiErr::of(cloud::stream_error(v, service)),
+        })
+    }
+
+    /// The figures of the reply: saved with it, and told once at the end. What nobody measured is null.
+    fn figures(&self) -> Value {
+        let mut v = json!({ "elapsed_ms": self.started.elapsed().as_millis() as u64 });
+        let local = matches!(self.route, Route::Local(_));
+        let tokens = self.completion.or(local.then_some(self.chunks));
+        v["tokens"] = json!(tokens);
+        v["tok_s"] = json!(tokens.filter(|_| self.clock.any()).map(|n| self.clock.speed(n)));
+        if let Route::Local(inst) = &self.route {
+            v["vram_mb"] = json!(inst.vram_mb);
+        }
+        self.usage.finish(&mut v, self.completion, self.clock.first_after(self.started));
+        v
+    }
+
+    /// Saves how the reply ended, once, and tells the page. If the disk refuses, the page is told at once and the reply is saved
+    /// as soon as that works; the conversation stays taken until then.
+    async fn finish(self, end: End) {
+        let figures = self.figures();
+        let model = match &self.route {
+            Route::Local(inst) => Some(inst.name.clone()),
+            Route::Cloud { .. } => self.model.clone(),
+        };
+        let mut event = self.event();
+        event.as_object_mut().expect("an object").extend(figures.as_object().cloned().unwrap_or_default());
+        event["delta"] = json!("");
+        event["done"] = json!(true);
+        event["status"] = json!(end.status);
+        event["finish_reason"] = json!(self.finish_reason);
+        event["sent"] = json!(self.handed.load(Ordering::SeqCst));
+        if end.status == Status::Stopped {
+            event["cancelled"] = json!(true);
+        }
+        if let Some(e) = &end.error {
+            event["error"] = e.json();
+        }
+        let mut told = false;
+        let version = loop {
+            // The whole text, not only what was not written yet: it is what the user saw, whatever happened to a write in between.
+            let last = Finish {
+                status: end.status,
+                content: Some(self.content.clone()),
+                thinking: Some(self.thinking.clone()),
+                model: model.clone(),
+                usage: Some(figures.clone()),
+                finish_reason: self.finish_reason.clone(),
+            };
+            let id = self.id;
+            #[cfg(test)]
+            let fails = self.app.chats.fails_now();
+            #[cfg(not(test))]
+            let fails = false;
+            match if fails { Err(Error::Busy(5)) } else { on(&self.store, move |s| s.finish(id, last)).await } {
+                Ok(version) => break Some(version),
+                Err(Error::NotFound | Error::NotGenerating) => break None,
+                Err(e) => {
+                    if !told {
+                        (self.page.log)(format!("A reply could not be saved yet: {e}"));
+                        event["save_error"] = super::store_error(e).to_json();
+                        (self.page.emit)("chat://delta", event.clone());
+                        told = true;
+                    }
+                    tokio::time::sleep(SAVE_AGAIN).await;
+                }
+            }
+        };
+        let Reply { page, held, conversation, id, .. } = self;
+        // the conversation is free before the page hears that it is
+        drop(held);
+        if told {
+            (page.emit)("chats://saved", json!({ "conversation": conversation, "reply": id, "version": version }));
+        } else {
+            event["version"] = json!(version);
+            (page.emit)("chat://delta", event);
+        }
+    }
+}

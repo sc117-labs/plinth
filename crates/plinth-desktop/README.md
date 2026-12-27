@@ -129,6 +129,7 @@ Commands (`src/real/cmds.rs`): `hardware_profile`, `hub_search`, `hub_probe`, `h
 `catalog_refresh`, `library_list`, `library_import_folder`, `pick_folder`, `download_start`, `download_pause`,
 `download_cancel`, `task_active` (the prepare and download runs still going, for a page that reloaded; issue #130), `engine_list`, `engine_install`, `prepare_plan`, `prepare_run`, `instance_start`, `instance_stop`,
 `instance_status`, `gateway_status`, `settings_get`, `settings_set`, `logs_tail`, `chat_send`, `chat_cancel`,
+the `chats_*` commands of the saved conversations (below),
 and for the 0.1.9 instance definitions (`docs/instances-v1.md`; `src/real/instances.rs`): `instances_list`,
 `instance_create`, `instance_remove`, `instances_start`, `instances_stop`, `instances_restart`, `instance_logs`,
 `quit_app`, and for the monitor and remote access (`src/real/monitor.rs`, `remote.rs`): `metrics_snapshot`, `metrics_history`, `metrics_export_csv`, `remote_status`, `remote_keys`, `remote_enable`, `remote_disable`, `remote_management`, `remote_regenerate`, `firewall_check`, `firewall_open`. Events: `task://progress` (kinds `prepare`, `engine`, `import`), `instance://state`, `log://line`,
@@ -145,7 +146,54 @@ and for the 0.1.9 instance definitions (`docs/instances-v1.md`; `src/real/instan
 | `chat.rs` | streaming chat through the gateway like any other client, but each request carries a per-request local proof signed with this Windows user's local token and **no access key**; with no local token nothing is sent at all (the connection is not even opened). The reply length and the thinking switch are settings (`chat.max_tokens`, `chat.thinking`), and a model's thinking streams as its own quiet text above the answer |
 | `monitor.rs` | metrics snapshot, history, CSV export (`PLINTH_EXPORT_PATH=<file>` skips the save dialog, for scripted proofs), the event pump |
 | `remote.rs` | remote access: keys, gateway rebind, management API, firewall check and elevated rule |
+| `chats.rs`, `chats/` | the saved conversations (`plinth-chatstore`): the `chats_*` commands, one turn from save to reply (`turn.rs`) and the client of a cloud service (`cloud.rs`). See "Saved conversations" below |
 | `errors.rs` | backend errors to `{what, why, next:[{label, action}]}` (task events, chat) or one plain sentence (command errors) |
+
+## Saved conversations
+
+The commands of `src/real/chats/cmds.rs`. The page names ids, versions, new words and files; the history, the address and the key
+are the host's, and an unknown field is refused. An error is the coded JSON of every command (`{ code, params }`).
+
+| Command | `req` | Answer |
+| --- | --- | --- |
+| `chats_status` | `{ retry? }` | `{ state: "ready", read_only, preserved, interrupted, upgraded }` or `{ state: "failed", error }`. The first call opens the store and can take a while; `retry` opens it again after a failure |
+| `chats_create` | `{ title?, target?, temporary? }` | a conversation |
+| `chats_list` | `{ after?, limit? }` | `{ items: [conversation], next }`; `next` is the `after` of the next page, or null |
+| `chats_search` | `{ query, after?, limit? }` | `{ items: [{ conversation, message, excerpt }], next }` |
+| `chats_get` | `{ id }` | `{ conversation, messages, running: { request, reply } or null }`: the branch the conversation stands on, each message with its `siblings` |
+| `chats_file` | `{ id, hash }` | the bytes of a saved attachment (`ArrayBuffer`) |
+| `chats_rename`, `chats_pin` | `{ id, title }`, `{ id, pinned }` | `{ version }` |
+| `chats_set_target` | `{ id, target }` | `{ version, target }` |
+| `chats_delete`, `chats_undo_delete` | `{ id }` | `{ undo_ms }`, the conversation |
+| `chats_delete_message` | `{ id, message }` | `{ deletion, messages, version, current_leaf, undo_ms }`; `messages` is how many went |
+| `chats_undo_delete_message` | `{ id, deletion }` | the conversation |
+| `chats_select` | `{ id, message }` | as `chats_get`, on the branch of that version |
+| `chats_fork` | `{ id, message, title }` | the new conversation |
+| `chats_send`, `chats_edit` | `{ id, parent, version, content, files? }` | a turn. `parent`: the last message on the page, or for an edit the parent of the edited message; null for the first |
+| `chats_regenerate` | `{ id, parent, version }` | a turn. `parent` is the user message |
+| `chats_continue` | `{ id, parent, version, content }` | a turn. `parent` is the reply. `content` is the word for "continue": it is sent as a visible message when the engine cannot take up its own last word |
+| `chat_cancel` | `{ id }` | nothing. The same command stops both chats; here `id` is the `request` of the turn |
+| `chats_models` | `{ key_ref }` | `{ data: [{ id }] }` from the saved service. Only on a click |
+| `chats_export` | `{ id, format: "json" or "markdown" }` | `{ cancelled, path }`, after a save dialog |
+| `chats_import` | `{}` | `{ cancelled, conversation? }`, after an open dialog |
+
+- A `target` in a request is `{ kind: "local" }` (the model that runs now) or `{ kind: "service", key_ref, model? }` (the saved
+  service; its own model when none is named). In an answer it is what the conversation keeps: `model` and `instance_alias`, or
+  `model` and `host`. The page shows that `host` beside the composer,
+  and says that the connection is not encrypted when the `baseUrl` of `byok_get` begins with `http:`.
+- A file is `{ name, mime, data }` with standard base64, or `{ message, hash }` for one that a message of the conversation has.
+- A turn answers `{ request, conversation, version, user, reply }`; `user` is null when no message was added. If the command fails,
+  nothing was saved and nothing was sent.
+- `chat://delta` carries `id` (the request), `conversation` and `reply`. While `done` is false: `thinking`, `delta` and `at: { thinking,
+  delta }`, the place of these words in the reply, counted like the `length` of a JavaScript string. The last one has `done: true`,
+  `status` (`done`, `stopped`, `failed`, `interrupted`, `refused`), the new `version`, `finish_reason`, `sent`, the figures (null when
+  nobody measured them), and `error` or `cancelled` when that applies. Only `sent: false` means that nothing left this PC.
+- Listen all the time. An event can come before the answer of its command, or while `chats_get` is loading: keep it until the answer is
+  there, then apply what is at or after the length the reply already has.
+- When the end of a reply cannot be saved, the last event has `save_error` and no `version`, and the conversation stays busy
+  (`chat_busy`) until `chats://saved` brings `{ conversation, reply, version }`.
+- `interrupted` replies, those that were `stopped` and those with `finish_reason: "length"` are the ones to offer "continue" for.
+- A temporary conversation (`temporary: true`) is not in the list and is gone when Plinth quits. Every other command works on it.
 
 Behaviour worth knowing:
 

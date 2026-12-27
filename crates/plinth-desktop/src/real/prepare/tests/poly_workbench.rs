@@ -790,6 +790,46 @@ async fn desktop_chat_bound_to_runner_after_peer_proof() {
     assert!(outcomes.iter().all(|(result, delta)| result != "ok" && *delta == 0), "{outcomes:?}");
 }
 
+/// The saved conversations send through the same bound channel: a turn that has its proof when the model is stopped and started
+/// again under the same name does not reach the new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_saved_conversation_is_bound_to_its_runner_too() {
+    let rig = SplitRig::new().await;
+    let (app, host, registry) = (&rig.app, &rig.host, &rig.layer.registry);
+    app.gateway_is_live(host.gateway.addr());
+    for name in ["alpha", "beta"] {
+        registry.remove(name).await.unwrap();
+    }
+    let bytes_seen = async || {
+        let port = host.running().unwrap().port;
+        let health = app.http.get(format!("http://127.0.0.1:{port}/health")).send().await.unwrap();
+        health.json::<Value>().await.unwrap()["chat_bytes"].as_u64().unwrap()
+    };
+    let turn = |text: &'static str| crate::real::chats::tests::local_turn(app, text);
+    rig.start(None).await.unwrap();
+    let first = turn("hello").await;
+    assert_eq!((&first["status"], &first["error"]), (&json!("done"), &Value::Null), "{first}");
+    assert!(bytes_seen().await > 0);
+
+    let gate = app.test_gate("chat.after_proof");
+    let mut pending = Box::pin(turn("for the old one"));
+    tokio::select! {
+        e = &mut pending => panic!("the turn ended before the gate: {e}"),
+        reached = tokio::time::timeout(std::time::Duration::from_secs(30), gate.reached()) => reached.unwrap(),
+    }
+    let old = host.adopted_run().unwrap();
+    engine::stop_instance_locked_inner(app, None).await.unwrap();
+    rig.start(None).await.unwrap();
+    assert_eq!(host.adopted_run().unwrap().alias, old.alias, "the new one has the same name");
+    let before = bytes_seen().await;
+    gate.open();
+    let late = pending.await;
+    assert_eq!(late["status"], "failed", "{late}");
+    assert_eq!(bytes_seen().await, before);
+    assert_eq!(turn("for the new one").await["status"], "done");
+    engine::stop_instance_locked_inner(app, None).await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn poly_user_stop_wins_over_update_and_recovery() {
     let rig = SplitRig::new().await;

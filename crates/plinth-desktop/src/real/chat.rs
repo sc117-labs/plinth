@@ -11,7 +11,7 @@ use plinth_engines::modality::{InputModalities, RunVision};
 use plinth_engines::vision::MultimodalState;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
-use std::{sync::Arc, time::Instant};
+use std::{sync::{atomic::{AtomicBool, Ordering}, Arc}, time::Instant};
 use tauri::{AppHandle, Emitter};
 
 pub(super) const CHAT_COMPLETIONS: &str = "/v1/chat/completions";
@@ -30,9 +30,12 @@ enum SendError {
 
 /// The chat request, signed with the local token. Without a token no connection is made at all: the conversation is the user's
 /// content and goes only to a program that proved it is Plinth.
-async fn send(http: &reqwest::Client, origin: &str, token: Option<&plinth_runtime::local_token::LocalToken>, body: &Value) -> Result<reqwest::Response, SendError> {
+/// `handed` is set at the moment the request itself goes to the network: before it nothing of the conversation has left.
+async fn send(http: &reqwest::Client, origin: &str, token: Option<&plinth_runtime::local_token::LocalToken>, body: &Value, handed: &AtomicBool) -> Result<reqwest::Response, SendError> {
     let Some(token) = token else { return Err(SendError::NoToken) };
-    plinth_runtime::local_peer::send_signed(http, origin, token, reqwest::Method::POST, CHAT_COMPLETIONS, Some(body), |rq| rq).await.map_err(SendError::Peer)
+    let (_, request) = plinth_runtime::local_peer::prepare_signed(http, origin, token, reqwest::Method::POST, CHAT_COMPLETIONS, Some(body)).await.map_err(SendError::Peer)?;
+    handed.store(true, Ordering::SeqCst);
+    request.send().await.map_err(|e| SendError::Peer(e.into()))
 }
 
 /// The multimodal facts of the model **this instance** is running: what its own files say, with the choice **this
@@ -118,7 +121,7 @@ pub async fn run_vision(app: &Arc<App>, inst: &Instance, requested: bool) -> Run
 /// setting exists at all). `enable_thinking` is on unless the setting says otherwise — a model whose chat template has no such
 /// switch ignores it, and a reasoning model answers better with its thinking shown (it is streamed separately and shown as
 /// quiet text above the answer, never mixed into the reply).
-fn chat_body(alias: &str, messages: &[Value], s: &plinth_runtime::settings::ChatSettings) -> Value {
+pub(super) fn chat_body(alias: &str, messages: &[Value], s: &plinth_runtime::settings::ChatSettings) -> Value {
     let mut body = json!({
         "model": alias,
         "messages": messages,
@@ -136,15 +139,15 @@ fn chat_body(alias: &str, messages: &[Value], s: &plinth_runtime::settings::Chat
 /// measures generating, not the wait for the first token. It used to start only on an answer chunk, while the final
 /// total was the engine's `completion_tokens` (thinking + answer): a turn that only thought divided a real token
 /// count by the 1 ms floor and reported a speed a thousand times too large (issue #83). One clock, one pair of counts.
-struct GenClock { first: Option<Instant>, content_chunks: u64, thinking_chunks: u64 }
+pub(super) struct GenClock { first: Option<Instant>, content_chunks: u64, thinking_chunks: u64 }
 
 impl GenClock {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         GenClock { first: None, content_chunks: 0, thinking_chunks: 0 }
     }
 
     /// One streamed chunk: thinking and answer both start the clock. Returns nothing; the counts are read back with `speed`.
-    fn note(&mut self, thinking: bool, content: bool) {
+    pub(super) fn note(&mut self, thinking: bool, content: bool) {
         if thinking || content {
             self.first.get_or_insert_with(Instant::now);
         }
@@ -162,20 +165,25 @@ impl GenClock {
         self.first.map(|f| f.elapsed().as_secs_f64()).unwrap_or(0.0).max(0.001)
     }
 
-    fn any(&self) -> bool {
+    pub(super) fn any(&self) -> bool {
         self.first.is_some()
     }
 
     /// Tokens over the generation time. The live figure counts answer chunks (the only count known mid-stream);
     /// the final figure uses the engine's `completion_tokens` total when it sent one, over the same clock.
-    fn speed(&self, tokens: u64) -> f64 {
+    pub(super) fn speed(&self, tokens: u64) -> f64 {
         tokens as f64 / self.secs()
+    }
+
+    /// Milliseconds from `started` to the first chunk, if one came.
+    pub(super) fn first_after(&self, started: Instant) -> Option<f64> {
+        self.first.map(|first| first.duration_since(started).as_secs_f64() * 1000.0)
     }
 }
 
 // Usage and timings may arrive on separate events, including a final event with no choices.
 #[derive(Default)]
-struct ReplyUsage {
+pub(super) struct ReplyUsage {
     prompt: Option<u64>,
     total: Option<u64>,
     prefill: Option<f64>,
@@ -186,7 +194,7 @@ struct ReplyUsage {
 }
 
 impl ReplyUsage {
-    fn observe(&mut self, v: &Value) {
+    pub(super) fn observe(&mut self, v: &Value) {
         let usage = &v["usage"];
         let timings = &v["timings"];
         self.prompt = usage["prompt_tokens"].as_u64().or(self.prompt);
@@ -199,7 +207,7 @@ impl ReplyUsage {
         self.predicted_ms = positive("predicted_ms").or(self.predicted_ms);
     }
 
-    fn finish(&self, event: &mut Value, completion: Option<u64>, ttft_ms: Option<f64>) {
+    pub(super) fn finish(&self, event: &mut Value, completion: Option<u64>, ttft_ms: Option<f64>) {
         let total = self.total.or_else(|| self.prompt?.checked_add(completion?));
         event["ttft_ms"] = json!(self.first_ms.or(ttft_ms));
         event["ttft_source"] = json!(self.first_ms.map(|_| "engine").or(ttft_ms.map(|_| "desktop")));
@@ -217,7 +225,7 @@ impl ReplyUsage {
 
 /// Split one SSE `data:` payload into (thinking, answer, usage completion tokens). Pure, so the speed test below
 /// needs no model. Both text fields default to empty when the shape does not carry them.
-fn sse_pieces(v: &Value) -> (&str, &str, Option<u64>) {
+pub(super) fn sse_pieces(v: &Value) -> (&str, &str, Option<u64>) {
     let usage = v["usage"]["completion_tokens"].as_u64();
     let delta = v["choices"][0]["delta"]["content"].as_str().unwrap_or("");
     // A reasoning model streams its thinking before the answer (`reasoning_content`, or `thinking` on the other
@@ -261,7 +269,7 @@ async fn chat_dispatch(app: &Arc<App>, inst: &Instance, addr: &str) -> Result<Op
 }
 
 async fn send_bound(
-    app: &App, origin: &str, inst: &Instance, body: &Value, target: ChatDispatch,
+    app: &App, origin: &str, inst: &Instance, body: &Value, target: ChatDispatch, handed: &AtomicBool,
 ) -> Result<reqwest::Response, SendError> {
     let token = super::hub::local_token().ok_or(SendError::NoToken)?;
     let (proof, request) = plinth_runtime::local_peer::prepare_signed(
@@ -272,7 +280,60 @@ async fn send_bound(
     }
     #[cfg(test)]
     app.cross_test_gate("chat.after_proof").await;
+    handed.store(true, Ordering::SeqCst);
     request.send().await.map_err(|e| SendError::Peer(e.into()))
+}
+
+/// Sends one request to the model that `inst` was when the turn began, and returns the open stream. A model that has been stopped,
+/// replaced or restarted since then does not get it: the turn fails instead of going to whatever runs now. Both chats use it.
+pub(super) async fn open_local(app: &Arc<App>, inst: &Instance, body: &Value, handed: &AtomicBool, log: impl Fn(String)) -> Result<reqwest::Response, UiErr> {
+    let gone = || ui(Code::ChatNoModel, &[], &[GO_LAUNCH]);
+    let addr = app.gateway_addr.lock().unwrap().clone();
+    let dispatch = chat_dispatch(app, inst, &addr).await.map_err(|()| gone())?;
+    // The request proves that it comes from this Windows user (the gateway proves the same first) and carries no access key: the
+    // gateway admits a valid proof from this PC without one, so a program in the middle finds no key to read. The reply is
+    // streamed as before. Without a token (Credential Manager gave none) nothing is sent: the conversation is the user's content
+    // and Plinth cannot tell whether the program on that port is Plinth, so it says what is wrong instead (`send`).
+    let origin = format!("http://{addr}");
+    let sent = match dispatch {
+        Some(target) => send_bound(app, &origin, inst, body, target, handed).await,
+        None => send(&app.http, &origin, super::hub::local_token().as_ref(), body, handed).await,
+    };
+    let resp = sent.map_err(|e| match e {
+        SendError::Changed => gone(),
+        SendError::NoToken => {
+            log("The chat request was not sent: this Windows user has no local Plinth token, so the program at the gateway address cannot be told from Plinth".into());
+            ui(Code::ChatNoLocalToken, &[], &[OPEN_LOGS, RETRY])
+        }
+        SendError::Peer(plinth_runtime::local_peer::PeerError::Unverified(why)) => {
+            log(format!("The chat request was not sent: the program at the gateway address did not prove that it is Plinth ({why})"));
+            ui(Code::LocalPeerUnverified, &[], &[OPEN_LOGS, RETRY])
+        }
+        SendError::Peer(e) => {
+            log(format!("The chat request failed: {e}"));
+            ui(Code::ChatGatewayDown, &[], &[OPEN_LOGS, RETRY])
+        }
+    })?;
+    if resp.status().is_success() {
+        return Ok(resp);
+    }
+    let code = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    log(format!("The chat request returned {code}: {text}"));
+    Err(if code.as_u16() == 503 { ui(Code::ChatNotReady, &[], &[RETRY, OPEN_LOGS]) } else { ui(Code::ChatFailed, &[("status", json!(code.as_u16()))], &[RETRY, OPEN_LOGS]) })
+}
+
+/// The `data:` lines of a stream, whole ones only: a line, or a letter, that is cut by the end of a chunk waits for the next.
+#[derive(Default)]
+pub(super) struct SseLines(Vec<u8>);
+
+impl SseLines {
+    pub(super) fn feed(&mut self, chunk: &[u8]) -> Vec<String> {
+        self.0.extend_from_slice(chunk);
+        let Some(end) = self.0.iter().rposition(|b| *b == b'\n') else { return Vec::new() };
+        let whole: Vec<u8> = self.0.drain(..=end).collect();
+        String::from_utf8_lossy(&whole).lines().filter_map(|l| Some(l.trim().strip_prefix("data:")?.trim().to_string())).collect()
+    }
 }
 
 pub async fn run_chat(app: Arc<App>, h: AppHandle, id: String, messages: Vec<Value>, summary_tokens: Option<u32>) {
@@ -303,56 +364,23 @@ pub async fn run_chat(app: Arc<App>, h: AppHandle, id: String, messages: Vec<Val
             return done_err(&h, &id, e);
         }
     };
-    let addr = app.gateway_addr.lock().unwrap().clone();
-    let Ok(dispatch) = chat_dispatch(&app, &inst, &addr).await else {
-        return done_err(&h, &id, ui(Code::ChatNoModel, &[], &[GO_LAUNCH]));
-    };
     let mut body = chat_body(&inst.alias, &messages, &app.settings().chat);
     if let Some(n) = summary_tokens {
         body["max_tokens"] = json!(n.clamp(1, 512));
         body["chat_template_kwargs"] = json!({"enable_thinking":false});
     }
     let started = Instant::now();
-    // The request proves that it comes from this Windows user (the gateway proves the same first) and carries no access key: the
-    // gateway admits a valid proof from this PC without one, so a program in the middle finds no key to read. The reply is
-    // streamed as before. Without a token (Credential Manager gave none) nothing is sent: the conversation is the user's content
-    // and Plinth cannot tell whether the program on that port is Plinth, so it says what is wrong instead (`send` below).
-    let origin = format!("http://{addr}");
-    let sent = match dispatch {
-        Some(target) => send_bound(&app, &origin, &inst, &body, target).await,
-        None => send(&app.http, &origin, super::hub::local_token().as_ref(), &body).await,
-    };
-    let resp = match sent {
-        Err(SendError::Changed) => return done_err(&h, &id, ui(Code::ChatNoModel, &[], &[GO_LAUNCH])),
+    let resp = match open_local(&app, &inst, &body, &AtomicBool::new(false), |text| app.log(&h, "error", "gateway", text)).await {
         Ok(r) => r,
-        Err(SendError::NoToken) => {
-            app.log(&h, "error", "gateway", "The chat request was not sent: this Windows user has no local Plinth token, so the program at the gateway address cannot be told from Plinth".to_string());
-            return done_err(&h, &id, ui(Code::ChatNoLocalToken, &[], &[OPEN_LOGS, RETRY]));
-        }
-        Err(SendError::Peer(plinth_runtime::local_peer::PeerError::Unverified(why))) => {
-            app.log(&h, "error", "gateway", format!("The chat request was not sent: the program at the gateway address did not prove that it is Plinth ({why})"));
-            return done_err(&h, &id, ui(Code::LocalPeerUnverified, &[], &[OPEN_LOGS, RETRY]));
-        }
-        Err(SendError::Peer(e)) => {
-            app.log(&h, "error", "gateway", format!("The chat request failed: {e}"));
-            return done_err(&h, &id, ui(Code::ChatGatewayDown, &[], &[OPEN_LOGS, RETRY]));
-        }
+        Err(e) => return done_err(&h, &id, e),
     };
-    if !resp.status().is_success() {
-        let code = resp.status();
-        let text = resp.text().await.unwrap_or_default();
-        app.log(&h, "error", "gateway", format!("The chat request returned {code}: {text}"));
-        let e = if code.as_u16() == 503 { ui(Code::ChatNotReady, &[], &[RETRY, OPEN_LOGS]) } else { ui(Code::ChatFailed, &[("status", json!(code.as_u16()))], &[RETRY, OPEN_LOGS]) };
-        return done_err(&h, &id, e);
-    }
     let mut stream = resp.bytes_stream();
-    let mut buf = String::new();
+    let mut lines = SseLines::default();
     let mut tokens: u64 = 0;
     let mut usage_tokens: Option<u64> = None;
     let mut reply = ReplyUsage::default();
     let vram = inst.vram_mb;
     let mut clock = GenClock::new();
-    let mut bytes: Vec<u8> = Vec::new();
     let mut complete = false;
     loop {
         if app.chat_cancel.lock().unwrap().remove(&id) {
@@ -369,24 +397,12 @@ pub async fn run_chat(app: Arc<App>, h: AppHandle, id: String, messages: Vec<Val
             }
             Ok(Some(Ok(c))) => c,
         };
-        bytes.extend_from_slice(&chunk);
-        // Decode only whole UTF-8 sequences; the rest waits for the next chunk.
-        let valid = match std::str::from_utf8(&bytes) {
-            Ok(_) => bytes.len(),
-            Err(e) => e.valid_up_to(),
-        };
-        buf.push_str(&String::from_utf8_lossy(&bytes[..valid]));
-        bytes.drain(..valid);
-        while let Some(pos) = buf.find('\n') {
-            let line: String = buf.drain(..=pos).collect();
-            let line = line.trim();
-            let Some(data) = line.strip_prefix("data:") else { continue };
-            let data = data.trim();
+        for data in lines.feed(&chunk) {
             if data == "[DONE]" {
                 complete = true;
                 continue;
             }
-            let Ok(v) = serde_json::from_str::<Value>(data) else { continue };
+            let Ok(v) = serde_json::from_str::<Value>(&data) else { continue };
             if summary_tokens.is_some() && (v.get("error").is_some() || v["choices"][0]["finish_reason"] == "length") {
                 return done_err(&h, &id, ui(Code::ChatInterrupted, &[], &[RETRY]));
             }
@@ -421,8 +437,7 @@ pub async fn run_chat(app: Arc<App>, h: AppHandle, id: String, messages: Vec<Val
     let el = started.elapsed().as_millis() as u64;
     let tok_s = if clock.any() { clock.speed(total) } else { 0.0 };
     let mut event = json!({ "id": id, "delta": "", "done": true, "tokens": total, "tok_s": tok_s, "vram_mb": vram, "elapsed_ms": el });
-    let ttft = clock.first.map(|first| first.duration_since(started).as_secs_f64() * 1000.0);
-    reply.finish(&mut event, usage_tokens, ttft);
+    reply.finish(&mut event, usage_tokens, clock.first_after(started));
     let _ = h.emit("chat://delta", event);
 }
 
@@ -464,7 +479,7 @@ mod tests {
     async fn without_a_local_token_the_conversation_is_not_sent_anywhere() {
         let (listener, origin) = watched();
         let body = json!({ "messages": [{ "role": "user", "content": "my private question" }] });
-        let r = send(&reqwest::Client::new(), &origin, None, &body).await;
+        let r = send(&reqwest::Client::new(), &origin, None, &body, &AtomicBool::new(false)).await;
         assert!(matches!(r, Err(SendError::NoToken)), "no token must stop the request before any connection");
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let accepted = listener.accept();
@@ -477,7 +492,7 @@ mod tests {
         let token = plinth_runtime::local_token::LocalToken::generate().unwrap();
         let body = json!({ "messages": [] });
         // nothing answers properly, so the exchange ends in an error; what matters is that the connection was made
-        let _ = send(&reqwest::Client::new(), &origin, Some(&token), &body).await;
+        let _ = send(&reqwest::Client::new(), &origin, Some(&token), &body, &AtomicBool::new(false)).await;
         assert!(listener.accept().is_ok(), "a token must make the request go out");
     }
 

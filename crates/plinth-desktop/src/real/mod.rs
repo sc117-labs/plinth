@@ -8,6 +8,7 @@ mod basalt_pack;
 mod byok;
 mod cache;
 mod chat;
+mod chats;
 mod cli;
 mod cmds;
 mod diag;
@@ -109,6 +110,7 @@ fn build_app() -> Arc<App> {
         history_errors: Mutex::default(),
         runs: Mutex::new(HashMap::new()),
         chat_cancel: Mutex::new(HashSet::new()),
+        chats: chats::Chats::new(dir.clone()),
         seq: AtomicU64::new(0),
         probes: Mutex::new(HashMap::new()),
         searches: Mutex::new(VecDeque::new()),
@@ -298,6 +300,28 @@ pub fn run() {
             cmds::chat_send,
             cmds::chat_capabilities,
             cmds::chat_cancel,
+            chats::cmds::chats_status,
+            chats::cmds::chats_create,
+            chats::cmds::chats_list,
+            chats::cmds::chats_search,
+            chats::cmds::chats_get,
+            chats::cmds::chats_file,
+            chats::cmds::chats_rename,
+            chats::cmds::chats_pin,
+            chats::cmds::chats_set_target,
+            chats::cmds::chats_delete,
+            chats::cmds::chats_undo_delete,
+            chats::cmds::chats_delete_message,
+            chats::cmds::chats_undo_delete_message,
+            chats::cmds::chats_select,
+            chats::cmds::chats_fork,
+            chats::cmds::chats_send,
+            chats::cmds::chats_edit,
+            chats::cmds::chats_regenerate,
+            chats::cmds::chats_continue,
+            chats::cmds::chats_models,
+            chats::cmds::chats_export,
+            chats::cmds::chats_import,
             audio::audio_transcribe,
             audio::audio_speech,
             audio::audio_cancel,

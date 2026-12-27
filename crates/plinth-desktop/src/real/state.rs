@@ -386,6 +386,8 @@ pub struct App {
     /// Libraries with a missed checkpoint during this session.
     pub history_errors: Mutex<HashSet<PathBuf>>,
     pub chat_cancel: Mutex<HashSet<String>>,
+    /// The saved conversations and the turns that run in them.
+    pub chats: super::chats::Chats,
     pub seq: AtomicU64,
     pub probes: Mutex<HashMap<String, (Instant, Arc<ProbeReport>, u64)>>,
     /// The recent free-text model searches, kept so "Load more" continues through the same
@@ -944,6 +946,7 @@ impl App {
             history_errors: Mutex::default(),
             runs: Mutex::new(HashMap::new()),
             chat_cancel: Mutex::new(HashSet::new()),
+            chats: super::chats::Chats::new(dir.to_path_buf()),
             seq: AtomicU64::new(0),
             probes: Mutex::new(HashMap::new()),
             searches: Mutex::new(VecDeque::new()),

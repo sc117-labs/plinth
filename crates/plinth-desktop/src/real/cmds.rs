@@ -1338,6 +1338,11 @@ pub struct IdReq {
 
 #[tauri::command]
 pub fn chat_cancel(app: A<'_>, req: IdReq) {
+    // a turn of a saved conversation is known from before its task began, so there is nothing to keep for later
+    if req.id.starts_with("turn-") {
+        app.chats.stop(&req.id);
+        return;
+    }
     // Idempotent (issue #83): a cancel for an id nobody has registered yet is kept, so a stop pressed before
     // chat_send returned still cancels the stream at its first check.
     app.chat_cancel.lock().unwrap().insert(req.id);
