@@ -20,9 +20,18 @@ const el = () => $('[data-view=chat]');
 const target = chatTarget(api);
 const local = () => target.state.kind === 'local';
 byokChanges.addEventListener('change', () => {
+  const oldExternal = external;
+  const pendingToken = !local() && oldExternal.busy === true && oldExternal.id ? attemptTokenOf(oldExternal) : null;
+  absorbAnonymousRisk(parked);
+  absorbAnonymousRisk(oldExternal);
+  if (pendingToken) mergeAnonymousRiskSources([pendingToken]);
   dropParked(true);
   if (local()) return;
-  forgetTurn();
+  const canceling = forgetTurn();
+  if (pendingToken && canceling) {
+    void canceling.then((handed) => applyAnonymousCancelReceipt(pendingToken, handed !== false))
+      .catch(() => applyAnonymousCancelReceipt(pendingToken, true));
+  }
   target.invalidate();
   if (el() && !el().hidden) render();
 });
@@ -401,11 +410,26 @@ const CANCELLED_AFTER_UNCERTAIN = 'chat.byok_cancelled_after_uncertain';
 // Earlier possible-sent / duplicate-charge guidance kept beside a later pre-handoff
 // stale/unverified reason without replacing that current reason.
 const PRIOR_UNCERTAIN = 'chat.byok_prior_uncertain';
+// Configuration changes cannot prove an earlier handed-off request was not sent.
+// Keep only its content-free risk sources, separate from any target, draft or turn status.
+const ANONYMOUS_CHANGE_REMINDER = 'chat.byok_change_prior';
+let anonymousRiskSources = null;
+let anonymousRiskEpoch = 0;
+const resolvedAnonymousTokens = new WeakSet();
 let parked = null;
 let parkedEpoch = 0;
 // Content-free identity tag for pending cancel callbacks. Module-level factories receive
 // only empty marker values and return callbacks whose lexical scope has no draft/stopped body.
 const CANCEL_MARK = Symbol('byokCancelMark');
+const ATTEMPT_TOKEN = Symbol('byokAttemptToken');
+function attemptTokenOf(state) {
+  if (!state) return null;
+  const existing = state[ATTEMPT_TOKEN];
+  if (existing) return existing;
+  const token = { kind: 'token' };
+  Object.defineProperty(state, ATTEMPT_TOKEN, { value: token, configurable: false, enumerable: false });
+  return token;
+}
 function attachCancelMark(holder, mark) {
   Object.defineProperty(holder, CANCEL_MARK, { value: mark, configurable: true, enumerable: false });
   return mark;
@@ -423,17 +447,22 @@ function cancelMarkOf(holder) {
   return holder ? holder[CANCEL_MARK] : undefined;
 }
 function ignoreCancelError() {}
-function cancelStopReceipt(mark) {
+function cancelStopReceipt(mark, stopToken) {
   return (handed) => {
+    applyAnonymousCancelReceipt(stopToken, handed !== false);
     if (cancelMarkOf(external) !== mark) return;
-    if (!handed) {
+    if (handed === false) {
+      if (external.sources && external.sources.includes(stopToken)) {
+        applySourceRemoval(external, stopToken, false, false);
+      }
       external.status = (external.sources && external.sources.length) ? CANCELLED_AFTER_UNCERTAIN : 'chat.turn_cancelled';
       updateTurnStatusOnly();
     }
   };
 }
-function cancelDraftReceipt(draftMark) {
+function cancelDraftReceipt(draftMark, draftToken) {
   return (handed) => {
+    applyAnonymousCancelReceipt(draftToken, handed !== false);
     let state = null;
     if (cancelMarkOf(parked) === draftMark) {
       state = parked;
@@ -443,6 +472,14 @@ function cancelDraftReceipt(draftMark) {
       return;
     }
     if (!handed) {
+      if (state.sources && state.sources.includes(draftToken)) {
+        const result = applySourceRemoval(state, draftToken, false, state === parked);
+        if (result === 'clear-parked') {
+          parked = null;
+          parkedEpoch++;
+          return;
+        }
+      }
       state.status = state.sources && state.sources.length ? CANCELLED_AFTER_UNCERTAIN : null;
       if (!state.sources && state.tokenWarning) delete state.tokenWarning;
     } else {
@@ -459,6 +496,64 @@ let summaryReplace = null;
 // A summary preview protects the parked draft/status until the same target verifies or the user consumes it.
 let summaryProtected = null;
 let summaryCheck = null;
+function riskSourcesOf(state) {
+  if (!state) return [];
+  const raw = state.sources ? state.sources.slice() : [];
+  const unresolved = raw.filter((source) => !resolvedAnonymousTokens.has(source));
+  if (statusIndependent(state)) return appendHard(unresolved);
+  if (state.status === CANCELLED_AFTER_UNCERTAIN && !unresolved.length && state.tokenWarning !== true && raw.length === 0) {
+    return appendHard(unresolved);
+  }
+  if (!raw.length && state.tokenWarning === true) return [{ kind: 'hard' }];
+  return unresolved;
+}
+function mergeAnonymousRiskSources(sources) {
+  if (!sources || !sources.length) return;
+  const base = anonymousRiskSources ? anonymousRiskSources.slice() : [];
+  let added = false;
+  for (const source of sources) {
+    if (!base.includes(source)) {
+      base.push(source);
+      added = true;
+    }
+  }
+  anonymousRiskSources = collapseSources(base);
+  if (added) anonymousRiskEpoch += 1;
+}
+function absorbAnonymousRisk(state) {
+  mergeAnonymousRiskSources(riskSourcesOf(state));
+}
+function applyAnonymousCancelReceipt(token, unknown) {
+  if (!unknown && token && typeof token === 'object') resolvedAnonymousTokens.add(token);
+  if (!anonymousRiskSources || !anonymousRiskSources.includes(token)) return;
+  if (unknown) return;
+  const index = anonymousRiskSources.indexOf(token);
+  anonymousRiskSources.splice(index, 1);
+  if (anonymousRiskSources.length) return;
+  anonymousRiskSources = null;
+  anonymousRiskEpoch += 1;
+  removeAnonymousNoticeNodes(true);
+}
+function localChatVisible(root = el()) {
+  return local() && !!root && root.hidden !== true && document.hidden !== true;
+}
+function focusChatHeading() {
+  const heading = $('#h-chat');
+  if (heading && typeof heading.focus === 'function') heading.focus({ preventScroll: true });
+}
+function removeAnonymousNoticeNodes(restoreFocus = false) {
+  const root = el();
+  if (!root || typeof root.querySelectorAll !== 'function') return;
+  const nodes = Array.from(root.querySelectorAll('[data-byok-change-prior]') || []);
+  const active = restoreFocus ? document.activeElement : null;
+  const focusWasInReminder = restoreFocus && localChatVisible(root) && !!active &&
+    nodes.some((node) => node === active || (typeof node.contains === 'function' && node.contains(active)));
+  for (const node of nodes) node.remove?.();
+  if (!focusWasInReminder) return;
+  const after = document.activeElement;
+  const anotherControlTookFocus = after && after !== active && after !== document.body && typeof after.focus === 'function';
+  if (!anotherControlTookFocus && localChatVisible(root)) focusChatHeading();
+}
 function dropParked(redraw = false, keepTransferred = false) {
   parked = null;
   parkedEpoch++;
@@ -534,7 +629,7 @@ export function destroy() {
     if (keep) {
       let parkedSources = sources;
       if (possibleSent) {
-        newToken = { kind: 'token' };
+        newToken = attemptTokenOf(external);
         parkedSources = sources.concat([newToken]);
       }
       parked = {
@@ -567,10 +662,13 @@ function cancelTurn() {
   if (!old.busy) return;
   const sources = old.sources ? old.sources.slice() : [];
   const prior = sources.length > 0;
+  const stopToken = old.id ? attemptTokenOf(old) : null;
+  if (stopToken) sources.push(stopToken);
   const stopped = external = {
     text: old.text,
     status: old.id ? 'chat.turn_stopped' : (prior ? CANCELLED_AFTER_UNCERTAIN : 'chat.turn_cancelled'),
     ...(sources.length ? { sources } : {}),
+    ...(stopToken ? { tokenWarning: true } : {}),
   };
   const stopMark = attachCancelMark(stopped, {});
   // Keep the editable draft and explicit actions available without waiting for
@@ -578,7 +676,8 @@ function cancelTurn() {
   // possibly handed until a background receipt proves pre-handoff cancellation.
   render();
   if (old.id) {
-    void api.cancelTurn(old.id).then(cancelStopReceipt(stopMark)).catch(ignoreCancelError);
+    void api.cancelTurn(old.id).then(cancelStopReceipt(stopMark, stopToken))
+      .catch(() => cancelStopReceipt(stopMark, stopToken)(true));
   }
 }
 
@@ -586,11 +685,7 @@ function applySourceRemoval(state, token, unknown, isParked) {
   const idx = state.sources ? state.sources.indexOf(token) : -1;
   if (idx < 0) return false;
   const wasLatest = idx === state.sources.length - 1;
-  if (unknown) {
-    state.sources.splice(idx, 1, { kind: 'hard' });
-    state.sources = collapseSources(state.sources);
-    return true;
-  }
+  if (unknown) return true;
   state.sources.splice(idx, 1);
   if (!state.sources.length) delete state.sources;
   const remaining = state.sources ? state.sources.length : 0;
@@ -614,6 +709,7 @@ function applySourceRemoval(state, token, unknown, isParked) {
 function applyCancelReceipt(token, unknown) {
   let externalChanged = false;
   let parkedChanged = false;
+  applyAnonymousCancelReceipt(token, unknown);
   if (parked && parked.sources && parked.sources.includes(token)) {
     const result = applySourceRemoval(parked, token, unknown, true);
     if (result === 'clear-parked') {
@@ -742,6 +838,10 @@ async function reviewTurn() {
     byokRounds.completeRound(snapshot, reply.answer, reply.truncated);
     external = { text: '', answer: reply.answer, status: 'chat.turn_reply', ...(reply.truncated ? { truncated: true } : {}) };
   } catch (e) {
+    if (e?.raw === 'byok_cancelled') {
+      const token = job[ATTEMPT_TOKEN];
+      if (token) applyAnonymousCancelReceipt(token, false);
+    }
     if (!same()) return;
     const staleBeforeTicket = e?.raw === 'byok_stale' && job.id == null;
     const remainingSources = job.sources ? job.sources.slice() : [];
@@ -942,6 +1042,9 @@ export function render() {
   const scroll = old && old.clientHeight && old.scrollHeight - old.scrollTop - old.clientHeight > 36 ? old.scrollTop : null;
   const summaryResolved = summaryReplaceResolved();
   const emptyRisk = summaryEmptyRisk();
+  const anonymousReminder = anonymousRiskSources && anonymousRiskSources.length
+    ? `<div class="notice" role="status" id="byok-change-prior" data-byok-change-prior data-risk-epoch="${anonymousRiskEpoch}">${ico('warning', true)}<span>${t(ANONYMOUS_CHANGE_REMINDER)}</span><button type="button" class="btn btn-ghost sm" id="byok-change-prior-close" data-action="chat-byok-change-prior-close" data-risk-epoch="${anonymousRiskEpoch}">${esc(t('chat.byok_change_prior_close'))}</button></div>`
+    : '';
   redrawKeepFocus(el(), () => {
     el().innerHTML = `
     <div class="page-head">
@@ -950,6 +1053,7 @@ export function render() {
         <p class="t-meta">${on ? t('chat.intro') : t('common.no_model_is_running')}</p></div>
       ${on ? `<div class="chips"><span class="chip chat-name" title="${esc(i.file)}">${esc(i.name)}</span><span class="chip">${ico('lock', true)}${t('chat.processed_on_this_pc_only')}</span></div>` : ''}
     </div>
+    ${anonymousReminder}
     <div class="chat-layout">
     <section class="card chat-card" aria-label="${ta('common.chat')}">
       <p class="attach-drop" aria-hidden="true">${ico('attach', true)}<span>${t('chat.drop_to_attach')}</span></p>
@@ -988,6 +1092,16 @@ export function render() {
     </aside>
     </div>`;
   });
+  const priorClose = $('#byok-change-prior-close');
+  if (priorClose && typeof priorClose.addEventListener === 'function') {
+    priorClose.addEventListener('mousedown', (e) => {
+      const input = $('#chat-in');
+      if (!input || document.activeElement !== input) return;
+      if (composing(null, input) || typeof input.selectionStart === 'number' || typeof input.selectionEnd === 'number') {
+        e?.preventDefault?.();
+      }
+    });
+  }
   const l = $('#chat-list'); if (l) l.scrollTop = scroll ?? l.scrollHeight;
   // every message was on screen at that point: only a message pushed later rises in
   for (const m of c.messages) delete m._new;
@@ -1032,6 +1146,9 @@ export function clearChat() {
   cancelAttachSession(S.chat);
   destroy();
   dropParked();
+  anonymousRiskSources = null;
+  anonymousRiskEpoch += 1;
+  removeAnonymousNoticeNodes();
   stopChat();
   byokRounds.reset();
   S.chat = { messages: [], busy: false, id: null, stats: null, early: [], attachments: [], caps: S.chat.caps, attachError: null };
@@ -1379,24 +1496,53 @@ async function previewSummary(text, expectedTarget = null) {
   if (!local() && el() && !el().hidden) render();
 }
 
+function validAnonymousCloseButton(button) {
+  const root = el();
+  if (!localChatVisible(root)) return false;
+  if (!anonymousRiskSources || !anonymousRiskSources.length) return false;
+  if (!button || button.disabled === true) return false;
+  if (button.dataset?.action !== 'chat-byok-change-prior-close') return false;
+  if (button.dataset?.riskEpoch !== String(anonymousRiskEpoch)) return false;
+  if (typeof root.contains === 'function' && !root.contains(button)) return false;
+  const notice = typeof button.closest === 'function' ? button.closest('[data-byok-change-prior]') : null;
+  if (!notice) return false;
+  if (notice.dataset?.riskEpoch !== undefined && notice.dataset.riskEpoch !== String(anonymousRiskEpoch)) return false;
+  const current = typeof root.querySelector === 'function' ? root.querySelector('#byok-change-prior-close') : null;
+  return current === button;
+}
+
 export const actions = {
+  'chat-byok-change-prior-close'(button) {
+    if (!validAnonymousCloseButton(button)) return;
+    const active = document.activeElement;
+    const buttonHadFocus = active === button;
+    anonymousRiskSources = null;
+    anonymousRiskEpoch += 1;
+    removeAnonymousNoticeNodes();
+    if (buttonHadFocus && localChatVisible()) focusChatHeading();
+  },
   async 'chat-byok'() {
     if (S.chat.busy || target.state.kind === 'checking') return;
     summaryReplace = null;
     // A verified recheck or a return from navigation requires the same keyRef, URL and model
     // in preview(). Retire the ticket immediately; only unsent text can survive that exact check.
     let draft = null;
+    let draftToken = null;
     const before = external;
     if (target.state.kind === 'verified') {
       const inheritedDraftMark = cancelMarkOf(before)?.draft === true ? cancelMarkOf(before) : null;
       const beforeRisk = (before.sources && before.sources.length > 0) ||
         cautionStatus(before.status) !== null || before.tokenWarning === true ||
         (before.busy && before.id);
+      const pendingTicket = before.busy === true && !!before.id;
+      draftToken = pendingTicket ? attemptTokenOf(before) : null;
+      const draftSources = before.sources ? before.sources.slice() : [];
+      if (draftToken) draftSources.push(draftToken);
       draft = (before.text || beforeRisk) ? {
         keyRef: target.state.keyRef, baseUrl: target.state.baseUrl, model: target.state.model, text: before.text,
         status: before.busy ? (before.id ? 'chat.turn_stopped' : null) : cautionStatus(before.status),
-        ...(before.sources && before.sources.length ? { sources: before.sources.slice() } : {}),
-        ...(!before.busy && before.tokenWarning === true ? { tokenWarning: true } : {}),
+        ...(draftSources.length ? { sources: draftSources } : {}),
+        ...((pendingTicket || (!before.busy && before.tokenWarning === true)) ? { tokenWarning: true } : {}),
       } : null;
       parked = draft;
       if (parked && inheritedDraftMark) attachCancelMark(parked, inheritedDraftMark);
@@ -1413,7 +1559,8 @@ export const actions = {
       const draftMark = reuseDraftCancelMark(draft);
       // Update the parked draft only if that exact recheck intent is still current;
       // never wait for the old cancel receipt before restoring the draft/actions.
-      void canceling.then(cancelDraftReceipt(draftMark)).catch(ignoreCancelError);
+      void canceling.then(cancelDraftReceipt(draftMark, draftToken))
+        .catch(() => cancelDraftReceipt(draftMark, draftToken)(true));
     }
     const pending = target.preview();
     render();
