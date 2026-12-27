@@ -115,6 +115,11 @@ function show(v, answer) {
   put(v.meta);
 }
 
+/** Takes note of a version. The answers of commands and the events overtake each other, and a version never goes back. */
+function known(v, version) { return v.version = Math.max(v.version, version ?? 0); }
+/** Shows another branch, or what became of it when the answer is out of date. */
+const switched = (v, answer) => (answer.conversation.version < v.version ? load(v) : show(v, answer));
+
 /* ---------- loading and switching ---------- */
 
 /** Reads a conversation again. Events that come meanwhile are kept and applied after it. */
@@ -308,7 +313,7 @@ export async function openHit(cid, message) {
   const v = views.get(cid);
   if (!v || message == null || S.chat !== v) return;
   if (!v.messages.some((m) => m.id === message)) {
-    try { show(v, await api.chatsSelect(cid, message)); } catch (e) { v.error = coded(e); changed(); return; }
+    try { await switched(v, await api.chatsSelect(cid, message)); } catch (e) { v.error = coded(e); changed(); return; }
   }
   if (S.chat === v) v.jump = message;
   changed();
@@ -320,8 +325,8 @@ const metaOf = (cid) => views.get(cid)?.meta || [...list.items, ...temporary, ..
 function patch(cid, fields) {
   const c = metaOf(cid);
   if (!c) return;
-  const next = { ...c, ...fields }, v = views.get(cid);
-  if (v) { v.meta = next; v.version = next.version; }
+  const v = views.get(cid), next = { ...c, ...fields, version: v ? known(v, fields.version) : fields.version };
+  if (v) v.meta = next;
   put(next);
   changed();
 }
@@ -500,7 +505,7 @@ export async function sendEdit(v) {
 export async function select(v, i, id) {
   if (v.loading) await ready(v);
   if (occupied(v)) return;
-  try { const answer = await api.chatsSelect(v.cid, id); v.hold = i; show(v, answer); v.error = null; }
+  try { const answer = await api.chatsSelect(v.cid, id); v.hold = i; await switched(v, answer); v.error = null; }
   catch (e) { v.error = coded(e); if (e.code === 'chat_not_found') await reread(v); }
   changed();
 }
@@ -533,6 +538,7 @@ export async function removeMessage(v, i, text) {
       if (back) { if (back.loading) await ready(back); back.hold = i; await load(back); }
     });
     offer(entry, gone.undo_ms);
+    known(v, gone.version); // a reading that began before the delete is out of date
     v.hold = i;
     v.error = null;
     await load(v);
@@ -579,7 +585,7 @@ async function ask(v, command, { user = null, beside = [], besideUser = [], word
     }
     if (user) Object.assign(user, { id: turn.user, siblings: [...besideUser, turn.user], parent: v.messages.at(-3)?.id ?? null });
     Object.assign(reply, { id: turn.reply, parent: turn.user ?? user?.id ?? v.messages.at(-2)?.id, siblings: [...beside, turn.reply], requestId: turn.request });
-    Object.assign(v, { id: turn.request, version: turn.version, busy: true, made: false });
+    Object.assign(v, { id: turn.request, version: known(v, turn.version), busy: true, made: false });
     live.add(v.cid);
     touch(v);
     return true;
@@ -713,7 +719,7 @@ function onDelta(v, p) {
 function ended(v, p) {
   live.delete(v.cid);
   Object.assign(v, { unsaved: null, busy: false });
-  if (p.version != null) v.version = Math.max(v.version, p.version);
+  known(v, p.version);
   touch(v);
   void load(v);
   changed();
@@ -723,7 +729,7 @@ function onCompact(v, p) {
   if (!p.done) { v.compact = { pass: p.pass, part: p.part, parts: p.parts }; if (S.chat === v) changed(); return; }
   Object.assign(v, { compacting: null, compact: p.cancelled ? { stopped: true } : null, compactError: p.error || null });
   live.delete(v.cid);
-  if (p.version != null) { v.version = p.version; void load(v); }
+  if (p.version != null) { known(v, p.version); void load(v); }
   changed();
 }
 chatEvents.delta = route(onDelta);

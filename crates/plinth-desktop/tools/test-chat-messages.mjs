@@ -138,6 +138,58 @@ test('what is done with a message right after the end of a reply is not undone b
   }), ['ONE', '']);
 });
 
+test('an answer that is older than what the page knows by then takes nothing back', async () => {
+  /** The backend does `cmd` at once, but its answer comes after the reply has ended. */
+  const late = (cmd) => {
+    const g = gate(), real = fake[cmd].bind(fake);
+    fake[cmd] = (req) => { const answer = structuredClone(real(req)); delete fake[cmd]; return g.wait.then(() => answer); };
+    return g;
+  };
+  const writing = async () => {
+    const c = await h.open([['one', 'a'], ['two', 'b']]);
+    await h.say('three');
+    fake.delta(c.id, 'c');
+    h.flush();
+    return c;
+  };
+  const right = (c, texts) => { assert.deepEqual(h.texts(), texts); assert.equal(S.chat.version, c.version); assert.equal(S.chat.busy, false); assert.equal(notes().trim(), ''); };
+  // deleting: what is read at the end of the reply was looked up before the delete
+  const c = await writing(), read = late('chats_get'), real = fake.chats_delete_message.bind(fake), asked = gate();
+  fake.chats_delete_message = async (req) => { await asked.wait; delete fake.chats_delete_message; return real(req); };
+  void act('chats-delete-message', item(0, 'chats-delete-message'));
+  await settle();
+  fake.end(c.id);
+  await settle();
+  asked.open();
+  await settle();
+  read.open();
+  await settle();
+  right(c, []);
+  // a new name, and a message that was looked for
+  const d = await writing(), named = late('chats_rename');
+  void chats.rename(d.id, 'New');
+  await settle();
+  fake.end(d.id);
+  await settle();
+  named.open();
+  await settle();
+  right(d, ['one', 'a', 'two', 'b', 'three', 'c']);
+  assert.equal($('#h-chat').textContent, 'New');
+  const e = await h.open([['one', 'a']]), [first, other] = [...e.messages.keys()];
+  fake.add(e, first, 'assistant', 'A');
+  await chats.load(S.chat);
+  await h.say('two');
+  fake.delta(e.id, 'b');
+  const found = late('chats_select');
+  void chats.openHit(e.id, other);
+  await settle();
+  fake.end(e.id);
+  await settle();
+  found.open();
+  await settle();
+  right(e, ['one', 'a']);
+});
+
 /* ---------- going on ---------- */
 
 test('going on is offered only for a last reply that ended too early and has words', async () => {
