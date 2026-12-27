@@ -91,9 +91,6 @@ pub(crate) fn open(chat: &Path, migrations: &[&str]) -> Result<Opened> {
     configure(&conn, true)?;
 
     let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    if version == 0 && conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0))? > 0 {
-        return Err(Error::Invalid("chat.db is a database of another program"));
-    }
     let upgraded = version > 0 && version < supported;
     if upgraded {
         snapshot(&conn, chat, supported)?;
@@ -162,6 +159,10 @@ fn look_with(db: &Path, access: OpenFlags, supported: i64) -> Result<Look> {
     let verdict: String = conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
     if verdict != "ok" {
         return Err(Error::Corrupt(rusqlite::ffi::SQLITE_CORRUPT));
+    }
+    // ours gets its version in the transaction that makes its tables
+    if found == 0 && conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get::<_, i64>(0))? > 0 {
+        return Err(Error::Invalid("chat.db is a database of another program"));
     }
     Ok(Look::Good)
 }

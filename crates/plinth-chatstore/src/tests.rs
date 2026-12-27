@@ -1015,9 +1015,9 @@ fn a_database_of_another_program_is_left_alone() {
     let d = tempfile::tempdir().unwrap();
     std::fs::create_dir(d.path().join("chat")).unwrap();
     Connection::open(db(d.path())).unwrap().execute_batch("CREATE TABLE notes (x)").unwrap();
+    let before = everything(d.path());
     assert!(matches!(ChatStore::open(d.path()).err(), Some(Error::Invalid(_))));
-    let conn = Connection::open(db(d.path())).unwrap();
-    assert_eq!(conn.query_row("SELECT group_concat(name) FROM sqlite_master", [], |r| r.get::<_, String>(0)).unwrap(), "notes");
+    assert_eq!(everything(d.path()), before, "not even its journal mode is changed");
 }
 
 // ---------- versions
