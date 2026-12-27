@@ -209,7 +209,8 @@ are the host's, and an unknown field is refused. An error is the coded JSON of e
   stand for yet. An answer that was cut off for its length (`finish_reason: "length"`) counts as complete: it stays as it is and can
   still be continued. A conversation writes a reply or is summarized, not both: the other command fails with `chat_compacting` or `chat_busy`.
 - The notes are saved once, when all of them are there; a stop, an error or quitting leaves nothing. A new title, a pin or another
-  branch does not matter meanwhile. Deleting one of the messages or the conversation ends it with `chat_compact_changed` at any time.
+  branch does not matter meanwhile. Deleting one of the messages the notes stand for, or the whole conversation, ends it with
+  `chat_compact_changed` at any time. Deleting the last question or its answer, or a message on another branch, does not.
 - Choosing another target or saving the service again keeps every further request from being sent, for the next part or the next pass:
   it ends with `chat_compact_changed` or `chat_service_changed`, and nothing is saved. The last request needs no other after it, so its
   answer is still saved when the service is saved again while it is out or after it came back, and when another target is chosen after it
