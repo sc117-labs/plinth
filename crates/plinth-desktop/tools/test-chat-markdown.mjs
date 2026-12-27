@@ -145,6 +145,23 @@ test('a formula that cannot be read shows its source, and the rest of the reply 
   assert.match(m.textContent, /before[\s\S]*after/);
 });
 
+test('when the code colours or the parser itself fail, the words are still there', async () => {
+  const hljs = (await load('screens/chat/third-party/highlight/highlight.min.mjs')).default;
+  const MarkdownIt = (await load('screens/chat/third-party/markdown-it/markdown-it.esm.min.mjs')).default;
+  const { highlight } = hljs, { parse } = MarkdownIt.prototype;
+  const broken = () => { throw new Error('broken'); };
+  try {
+    hljs.highlight = broken;
+    assert.equal(draw('```js\nlet a = "<b>";\n```\n\nafter').querySelector('pre').textContent, 'let a = "<b>";');
+    MarkdownIt.prototype.parse = broken;
+    const source = '# Title\n\n<b>all</b> of it';
+    assert.equal(draw(source).querySelector('.md').textContent, source);
+    const s = stream();
+    s.say(source);
+    assert.equal(s.md().textContent, source);
+  } finally { hljs.highlight = highlight; MarkdownIt.prototype.parse = parse; }
+});
+
 test('nothing a model writes becomes markup of its own, and links are http, https or mailto only', () => {
   const m = draw('<script>alert(1)</script>\n\n<img src=x onerror=alert(1)>\n\n<iframe src=x></iframe>\n\n[a](javascript:alert(1)) [b](data:text/html,x) [c](file:///C:/x) [d](JaVaScRiPt:alert(1))\n\n<javascript:alert(1)>\n\n$\\href{javascript:alert(1)}{x}$ $\\class{x}{y}$\n\n```"><img src=x>\ncode\n```');
   assert.equal(count(m, 'script,img,iframe,.md-link,[onerror]'), 0);
