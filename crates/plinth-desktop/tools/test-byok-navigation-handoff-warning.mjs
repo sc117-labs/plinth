@@ -2552,3 +2552,685 @@ test('automatic anonymous reminder removal restores heading focus only from a vi
     await flush();
   }
 });
+
+// Continuation E: after editing the restored draft, a stale old receipt must not change
+// the current edited state or DOM. Configuration failure absorbs only unresolved A.
+test('edited restored draft ignores old receipt and configuration failure omits a resolved A source', async () => {
+  for (const outcome of ['false', 'true', 'stale']) {
+    resetFixture();
+    const review = deferred();
+    const cancel = deferred();
+    try {
+      const state = { prepares: [], reviews: [], cancels: [], current: profileA, ticket: `ticket-e-${outcome}` };
+      handler = async (cmd, req) => {
+        if (cmd === 'byok_get' || cmd === 'byok_check_target') return state.current;
+        if (cmd === 'byok_prepare_turn') { state.prepares.push(req.text); return state.ticket; }
+        if (cmd === 'byok_review_turn') { state.reviews.push(req.id); return review.promise; }
+        if (cmd === 'byok_cancel_turn') { state.cancels.push(req.id); return cancel.promise; }
+        if (cmd === 'byok_save' || cmd === 'byok_delete') throw 'byok_failed';
+        throw new Error('unexpected bridge call ' + cmd);
+      };
+      const active = await openPreviewView('en', handler);
+      await flush();
+      typeInBox(active, 'E ORIGINAL DRAFT');
+      active.button.click();
+      await flush();
+      assert.deepEqual(state.reviews, [state.ticket]);
+      const recheck = actions['chat-byok']();
+      await flush();
+      await recheck;
+      await flush();
+      assert.equal(active.box.value, 'E ORIGINAL DRAFT');
+      assert.equal(active.statusText.includes(en['chat.turn_stopped']), true);
+      assert.deepEqual(state.cancels, [state.ticket]);
+      typeInBox(active, 'E EDITED DRAFT');
+      await flush();
+      const box = active.box, status = active.status, button = active.button;
+      const writesBeforeReceipt = active.htmlWrites;
+      const callsBeforeReceipt = calls.length;
+      if (outcome === 'false') cancel.resolve(false);
+      else if (outcome === 'true') cancel.resolve(true);
+      else cancel.reject('byok_stale');
+      await flush();
+      assert.equal(active.box, box, `${outcome}: edited textarea node stays`);
+      assert.equal(active.status, status, `${outcome}: edited status node stays`);
+      assert.equal(active.button, button, `${outcome}: button stays`);
+      assert.equal(active.box.value, 'E EDITED DRAFT');
+      assert.equal(active.statusText.includes(en['chat.turn_stopped']), true, `${outcome}: edited draft keeps conservative warning`);
+      assert.equal(active.statusText.includes(en['chat.turn_cancelled']), false);
+      assert.equal(active.htmlWrites, writesBeforeReceipt, `${outcome}: stale receipt does not redraw`);
+      assert.equal(calls.length, callsBeforeReceipt, `${outcome}: stale receipt makes no bridge call`);
+      assert.deepEqual(state.prepares, ['E ORIGINAL DRAFT']);
+      assert.deepEqual(state.reviews, [state.ticket]);
+      assert.deepEqual(state.cancels, [state.ticket]);
+      let changes = 0;
+      const onChange = () => { changes += 1; };
+      byokChanges.addEventListener('change', onChange);
+      try {
+        await assert.rejects(apiModule.api.saveByok({ baseUrl: profileA.baseUrl, model: profileA.model, apiKey: 'synthetic-config-key', previousRef: profileA.keyRef }));
+      } finally {
+        byokChanges.removeEventListener('change', onChange);
+      }
+      assert.equal(changes, 2, `${outcome}: real save failure emits exactly two change events`);
+      assert.equal(calls.filter(([cmd]) => cmd === 'byok_save').length, 1, `${outcome}: actual save attempted once`);
+      await actions['chat-local']();
+      await flush();
+      const expected = outcome === 'false' ? 0 : 1;
+      assert.equal(countText(active.html, 'data-byok-change-prior'), expected, `${outcome}: resolved A yields zero anonymous nodes; unknown A yields one`);
+      assert.equal(active.html.includes(en['chat.byok_change_prior']), expected === 1);
+      assert.equal(active.html.includes('E ORIGINAL DRAFT'), false);
+      assert.equal(active.html.includes('E EDITED DRAFT'), false);
+      assert.equal(chat.draftText(), localDraft);
+      assert.equal(S.chat.messages.length, 1);
+      assert.deepEqual(state.prepares, ['E ORIGINAL DRAFT'], `${outcome}: no automatic prepare retry`);
+      assert.deepEqual(state.reviews, [state.ticket], `${outcome}: no automatic review retry`);
+      assert.deepEqual(state.cancels, [state.ticket], `${outcome}: no extra cancel`);
+      review.resolve('E LATE ANSWER MUST NOT SURFACE');
+      await flush();
+      assert.equal(active.html.includes('E LATE ANSWER MUST NOT SURFACE'), false);
+      assert.equal(countText(active.html, 'data-byok-change-prior'), expected);
+    } finally {
+      cancel.resolve(false);
+      review.resolve('LATE CLEANUP');
+      await flush();
+    }
+  }
+});
+
+// Continuation R: retry B is pending while old A false arrives; B wait/prior and nodes stay
+// unchanged. Configuration failure absorbs only B; B false clears it, B true/stale keeps it.
+test('pending retry B isolates old A receipt and configuration failure absorbs only B source', async () => {
+  for (const outcome of ['false', 'true', 'stale']) {
+    resetFixture();
+    const reviewA = deferred(), reviewB = deferred();
+    const cancelA = deferred(), cancelB = deferred();
+    try {
+      const state = { prepares: [], reviews: [], cancels: [], current: profileA, tickets: ['ticket-r-A', 'ticket-r-B'] };
+      handler = async (cmd, req) => {
+        if (cmd === 'byok_get' || cmd === 'byok_check_target') return state.current;
+        if (cmd === 'byok_prepare_turn') { state.prepares.push(req.text); return state.tickets[state.prepares.length - 1]; }
+        if (cmd === 'byok_review_turn') {
+          state.reviews.push(req.id);
+          if (req.id === 'ticket-r-A') return reviewA.promise;
+          if (req.id === 'ticket-r-B') return reviewB.promise;
+          throw new Error('unexpected ticket ' + req.id);
+        }
+        if (cmd === 'byok_cancel_turn') {
+          state.cancels.push(req.id);
+          if (req.id === 'ticket-r-A') return cancelA.promise;
+          if (req.id === 'ticket-r-B') return cancelB.promise;
+          throw new Error('unexpected ticket ' + req.id);
+        }
+        if (cmd === 'byok_save' || cmd === 'byok_delete') throw 'byok_failed';
+        throw new Error('unexpected bridge call ' + cmd);
+      };
+      const active = await openPreviewView('en', handler);
+      await flush();
+      typeInBox(active, 'R A DRAFT');
+      active.button.click();
+      await flush();
+      assert.deepEqual(state.reviews, ['ticket-r-A']);
+      active.button.click();
+      await flush();
+      assert.deepEqual(state.cancels, ['ticket-r-A']);
+      typeInBox(active, 'R B DRAFT');
+      active.button.click();
+      await flush();
+      assert.deepEqual(state.prepares, ['R A DRAFT', 'R B DRAFT']);
+      assert.deepEqual(state.reviews, ['ticket-r-A', 'ticket-r-B']);
+      const boxB = active.box, statusNodeB = active.status, buttonB = active.button;
+      const htmlB = active.html;
+      const writesBeforeOld = active.htmlWrites;
+      const callsBeforeOld = calls.length;
+      assert.equal(active.statusText.includes(en['chat.turn_wait']), true, 'B waiting status');
+      assert.equal(active.statusText.includes(en['chat.byok_prior_uncertain']), true, 'B prior warning from pending A');
+      cancelA.resolve(false);
+      await flush();
+      assert.equal(active.box, boxB, 'A stale false keeps B textarea node');
+      assert.equal(active.status, statusNodeB, 'A stale false keeps B status node');
+      assert.equal(active.button, buttonB, 'A stale false keeps B button');
+      assert.equal(active.html, htmlB, 'A stale false keeps B rendered state');
+      assert.equal(active.statusText.includes(en['chat.turn_wait']), true);
+      assert.equal(active.statusText.includes(en['chat.byok_prior_uncertain']), true);
+      assert.equal(active.htmlWrites, writesBeforeOld, 'A stale false does not redraw B');
+      assert.equal(calls.length, callsBeforeOld, 'A stale false makes no bridge call');
+      let changes = 0;
+      const onChange = () => { changes += 1; };
+      byokChanges.addEventListener('change', onChange);
+      try {
+        await assert.rejects(apiModule.api.saveByok({ baseUrl: profileA.baseUrl, model: profileA.model, apiKey: 'synthetic-config-key', previousRef: profileA.keyRef }));
+      } finally {
+        byokChanges.removeEventListener('change', onChange);
+      }
+      assert.equal(changes, 2, `${outcome}: real save failure emits exactly two change events`);
+      assert.equal(calls.filter(([cmd]) => cmd === 'byok_save').length, 1, 'actual save attempted once');
+      await actions['chat-local']();
+      await flush();
+      assert.equal(countText(active.html, 'data-byok-change-prior'), 1, 'only B unresolved source produces one anonymous reminder');
+      assert.equal(active.html.includes(en['chat.byok_change_prior']), true);
+      assert.equal(active.html.includes('R A DRAFT'), false);
+      assert.equal(active.html.includes('R B DRAFT'), false);
+      assert.equal(chat.draftText(), localDraft);
+      assert.equal(S.chat.messages.length, 1);
+      assert.deepEqual(state.prepares, ['R A DRAFT', 'R B DRAFT'], 'no automatic prepare retry');
+      assert.deepEqual(state.reviews, ['ticket-r-A', 'ticket-r-B'], 'no automatic review retry');
+      assert.deepEqual(state.cancels, ['ticket-r-A', 'ticket-r-B'], 'only A Stop and B config cancel calls');
+      const writesAfterLocal = active.htmlWrites;
+      const callsAfterConfig = calls.length;
+      if (outcome === 'false') cancelB.resolve(false);
+      else if (outcome === 'true') cancelB.resolve(true);
+      else cancelB.reject('byok_stale');
+      await flush();
+      const expected = outcome === 'false' ? 0 : 1;
+      assert.equal(countText(active.html, 'data-byok-change-prior'), expected, `B ${outcome}: only B source resolution controls reminder`);
+      assert.equal(active.html.includes(en['chat.byok_change_prior']), expected === 1);
+      assert.equal(active.htmlWrites, writesAfterLocal, `B ${outcome}: receipt updates dedicated node only`);
+      assert.equal(calls.length, callsAfterConfig, `B ${outcome}: receipt makes no bridge call`);
+      assert.equal(active.html.includes('R A DRAFT'), false);
+      assert.equal(active.html.includes('R B DRAFT'), false);
+      reviewA.resolve('R LATE A ANSWER MUST NOT SURFACE');
+      reviewB.resolve('R LATE B ANSWER MUST NOT SURFACE');
+      await flush();
+      assert.equal(active.html.includes('R LATE A ANSWER MUST NOT SURFACE'), false);
+      assert.equal(active.html.includes('R LATE B ANSWER MUST NOT SURFACE'), false);
+      assert.equal(countText(active.html, 'data-byok-change-prior'), expected);
+      assert.equal(calls.length, callsAfterConfig, `B ${outcome}: late replies make no bridge calls`);
+      assert.equal(chat.draftText(), localDraft);
+      assert.equal(S.chat.messages.length, 1);
+    } finally {
+      cancelA.resolve(false);
+      cancelB.resolve(false);
+      reviewA.resolve('LATE CLEANUP A');
+      reviewB.resolve('LATE CLEANUP B');
+      await flush();
+    }
+  }
+});
+
+// Continuation 193: an explicitly resolved inherited A token must not hide B's
+// independent post-handoff failure risk when configuration changes via Settings.
+// Configuration failure is simulated through the real api.saveByok wrapper and
+// synthetic bridge, not a real Settings form or WebView.
+test('resolved inherited source does not hide independent B after-handoff risk on configuration failure', async () => {
+  for (const resolvedBy of ['stop-false', 'review-cancelled']) {
+    for (const bFailure of ['byok_after_handoff', 'byok_request_failed']) {
+      for (const trigger of ['settings-destroy', 'direct']) {
+        resetFixture();
+        const reviewA = deferred();
+        const cancelA = deferred();
+        try {
+          const state = { prepares: [], reviews: [], cancels: [], current: profileA, tickets: ['ticket-193-A', 'ticket-193-B'] };
+          handler = async (cmd, req) => {
+            if (cmd === 'byok_get' || cmd === 'byok_check_target') return state.current;
+            if (cmd === 'byok_prepare_turn') { state.prepares.push(req.text); return state.tickets[state.prepares.length - 1]; }
+            if (cmd === 'byok_review_turn') {
+              state.reviews.push(req.id);
+              if (req.id === 'ticket-193-A') return reviewA.promise;
+              if (req.id === 'ticket-193-B') throw bFailure;
+              throw new Error('unexpected ticket ' + req.id);
+            }
+            if (cmd === 'byok_cancel_turn') {
+              state.cancels.push(req.id);
+              if (req.id === 'ticket-193-A') return cancelA.promise;
+              throw new Error('unexpected cancel ' + req.id);
+            }
+            if (cmd === 'byok_save' || cmd === 'byok_delete') throw 'byok_failed';
+            throw new Error('unexpected bridge call ' + cmd);
+          };
+          const active = await openPreviewView('en', handler);
+          await flush();
+          typeInBox(active, '193 A DRAFT');
+          active.button.click();
+          await flush();
+          active.button.click();
+          await flush();
+          assert.deepEqual(state.cancels, ['ticket-193-A']);
+          const recheck = actions['chat-byok']();
+          await flush();
+          await recheck;
+          await flush();
+          if (resolvedBy === 'stop-false') {
+            cancelA.resolve(false);
+            await flush();
+          } else {
+            reviewA.reject('byok_cancelled');
+            await flush();
+          }
+          assert.equal(active.statusText.includes(en['chat.turn_stopped']), true, 'resolved A source stays inherited in current state');
+          typeInBox(active, '193 B HANDOFF DRAFT');
+          active.button.click();
+          await flush();
+          assert.deepEqual(state.prepares, ['193 A DRAFT', '193 B HANDOFF DRAFT']);
+          assert.deepEqual(state.reviews, ['ticket-193-A', 'ticket-193-B']);
+          const statusKey = bFailure === 'byok_after_handoff' ? 'chat.turn_discarded' : 'chat.turn_failed';
+          assert.equal(active.statusText.includes(en[statusKey]), true, 'independent B risk visible before Settings');
+          // After B fails, only edit the draft; do not start a third ticket.
+          typeInBox(active, '193 B EDITED AFTER FAILURE');
+          await flush();
+          assert.equal(active.box.value, '193 B EDITED AFTER FAILURE');
+          assert.deepEqual(state.prepares, ['193 A DRAFT', '193 B HANDOFF DRAFT'], 'edit starts no third prepare');
+          assert.deepEqual(state.reviews, ['ticket-193-A', 'ticket-193-B'], 'edit starts no third review');
+          if (trigger === 'settings-destroy') {
+            chat.destroy();
+            await flush();
+          }
+          let changes = 0;
+          const onChange = () => { changes += 1; };
+          byokChanges.addEventListener('change', onChange);
+          try {
+            await assert.rejects(apiModule.api.saveByok({ baseUrl: profileA.baseUrl, model: profileA.model, apiKey: 'synthetic-config-key', previousRef: profileA.keyRef }));
+          } finally {
+            byokChanges.removeEventListener('change', onChange);
+          }
+          assert.equal(changes, 2, 'real save failure emits exactly two change events');
+          assert.equal(calls.filter(([cmd]) => cmd === 'byok_save').length, 1, 'actual save attempted once');
+          await actions['chat-local']();
+          await flush();
+          assert.equal(countText(active.html, 'data-byok-change-prior'), 1, `${resolvedBy}/${bFailure}/${trigger}: independent B risk yields one anonymous reminder`);
+          assert.equal(active.html.includes(en['chat.byok_change_prior']), true);
+          assert.equal(active.html.includes('193 A DRAFT'), false);
+          assert.equal(active.html.includes('193 B HANDOFF DRAFT'), false);
+          assert.equal(active.html.includes('193 B EDITED AFTER FAILURE'), false);
+          assert.equal(chat.draftText(), localDraft);
+          assert.equal(S.chat.messages.length, 1);
+          assert.deepEqual(state.prepares, ['193 A DRAFT', '193 B HANDOFF DRAFT'], 'no automatic prepare retry');
+          assert.deepEqual(state.reviews, ['ticket-193-A', 'ticket-193-B'], 'no automatic review retry');
+          assert.ok(state.cancels.includes('ticket-193-A'));
+        } finally {
+          cancelA.resolve(false);
+          reviewA.resolve('LATE CLEANUP 193 A');
+          await flush();
+        }
+      }
+    }
+  }
+});
+
+test('independent B handoff risk survives when the last older inherited source is later resolved false', async () => {
+  resetFixture();
+  const reviewA = deferred();
+  const cancelA = deferred();
+  try {
+    const state = { prepares: [], reviews: [], cancels: [], current: profileA, tickets: ['ticket-193-multi-A', 'ticket-193-multi-B'] };
+    handler = async (cmd, req) => {
+      if (cmd === 'byok_get' || cmd === 'byok_check_target') return state.current;
+      if (cmd === 'byok_prepare_turn') { state.prepares.push(req.text); return state.tickets[state.prepares.length - 1]; }
+      if (cmd === 'byok_review_turn') {
+        state.reviews.push(req.id);
+        if (req.id === 'ticket-193-multi-A') return reviewA.promise;
+        if (req.id === 'ticket-193-multi-B') throw 'byok_after_handoff';
+        throw new Error('unexpected ticket ' + req.id);
+      }
+      if (cmd === 'byok_cancel_turn') {
+        state.cancels.push(req.id);
+        if (req.id === 'ticket-193-multi-A') return cancelA.promise;
+        throw new Error('unexpected cancel ' + req.id);
+      }
+      if (cmd === 'byok_save' || cmd === 'byok_delete') throw 'byok_failed';
+      throw new Error('unexpected bridge call ' + cmd);
+    };
+    const active = await openPreviewView('en', handler);
+    await flush();
+    typeInBox(active, '193 MULTI A DRAFT');
+    active.button.click();
+    await flush();
+    active.button.click();
+    await flush();
+    assert.deepEqual(state.cancels, ['ticket-193-multi-A']);
+    typeInBox(active, '193 MULTI B DRAFT');
+    active.button.click();
+    await flush();
+    assert.deepEqual(state.prepares, ['193 MULTI A DRAFT', '193 MULTI B DRAFT']);
+    assert.deepEqual(state.reviews, ['ticket-193-multi-A', 'ticket-193-multi-B']);
+    assert.equal(active.statusText.includes(en['chat.turn_discarded']), true);
+    cancelA.resolve(false);
+    await flush();
+    assert.equal(active.statusText.includes(en['chat.turn_discarded']), true, 'resolving old A source does not clear independent B risk');
+    assert.equal(state.prepares.length, 2, 'no automatic prepare retry');
+    assert.equal(state.reviews.length, 2, 'no automatic review retry');
+    chat.destroy();
+    await flush();
+    await assert.rejects(apiModule.api.saveByok({ baseUrl: profileA.baseUrl, model: profileA.model, apiKey: 'synthetic-config-key', previousRef: profileA.keyRef }));
+    await actions['chat-local']();
+    await flush();
+    assert.equal(countText(active.html, 'data-byok-change-prior'), 1, 'independent B hard risk remains after last older source resolves');
+    assert.equal(active.html.includes('193 MULTI A DRAFT'), false);
+    assert.equal(active.html.includes('193 MULTI B DRAFT'), false);
+    assert.equal(chat.draftText(), localDraft);
+    assert.equal(S.chat.messages.length, 1);
+  } finally {
+    cancelA.resolve(false);
+    reviewA.resolve('LATE CLEANUP MULTI A');
+    await flush();
+  }
+});
+
+test('resolved inherited source without independent B risk yields zero anonymous reminders', async () => {
+  for (const resolvedBy of ['stop-false', 'review-cancelled']) {
+    resetFixture();
+    const reviewA = deferred();
+    const cancelA = deferred();
+    try {
+      const state = { prepares: [], reviews: [], cancels: [], current: profileA, ticket: 'ticket-193-only-A' };
+      handler = async (cmd, req) => {
+        if (cmd === 'byok_get' || cmd === 'byok_check_target') return state.current;
+        if (cmd === 'byok_prepare_turn') { state.prepares.push(req.text); return state.ticket; }
+        if (cmd === 'byok_review_turn') { state.reviews.push(req.id); return reviewA.promise; }
+        if (cmd === 'byok_cancel_turn') { state.cancels.push(req.id); return cancelA.promise; }
+        if (cmd === 'byok_save' || cmd === 'byok_delete') throw 'byok_failed';
+        throw new Error('unexpected bridge call ' + cmd);
+      };
+      const active = await openPreviewView('en', handler);
+      await flush();
+      typeInBox(active, '193 ONLY A DRAFT');
+      active.button.click();
+      await flush();
+      active.button.click();
+      await flush();
+      const recheck = actions['chat-byok']();
+      await flush();
+      await recheck;
+      await flush();
+      if (resolvedBy === 'stop-false') {
+        cancelA.resolve(false);
+        await flush();
+      } else {
+        reviewA.reject('byok_cancelled');
+        await flush();
+      }
+      chat.destroy();
+      await flush();
+      await assert.rejects(apiModule.api.saveByok({ baseUrl: profileA.baseUrl, model: profileA.model, apiKey: 'synthetic-config-key', previousRef: profileA.keyRef }));
+      await actions['chat-local']();
+      await flush();
+      assert.equal(countText(active.html, 'data-byok-change-prior'), 0, `${resolvedBy}: no independent B risk yields zero anonymous reminders`);
+      assert.equal(active.html.includes(en['chat.byok_change_prior']), false);
+      assert.equal(active.html.includes('193 ONLY A DRAFT'), false);
+      assert.equal(chat.draftText(), localDraft);
+      assert.equal(S.chat.messages.length, 1);
+      assert.deepEqual(state.prepares, ['193 ONLY A DRAFT']);
+      assert.deepEqual(state.reviews, ['ticket-193-only-A']);
+    } finally {
+      cancelA.resolve(false);
+      reviewA.resolve('LATE CLEANUP ONLY A');
+      await flush();
+    }
+  }
+});
+
+// Continuation 194/195: shared real-local render checks and exact ticket accounting.
+function assertNoticeConsistency(active, expectedCount, context) {
+  const nodes = active.view.querySelectorAll('[data-byok-change-prior]');
+  assert.equal(nodes.length, expectedCount, `${context}: view.querySelectorAll notice count ${expectedCount}`);
+  assert.equal(countText(active.html, 'data-byok-change-prior'), expectedCount, `${context}: rendered notice marker count ${expectedCount}`);
+  assert.equal(active.html.includes(en['chat.byok_change_prior']), expectedCount === 1, `${context}: reminder text presence matches ${expectedCount}`);
+  if (expectedCount === 1) {
+    assert.ok(active.notice, `${context}: current notice pointer exists`);
+    assert.equal(nodes[0], active.notice, `${context}: querySelectorAll returns current notice pointer`);
+  } else {
+    assert.equal(active.notice, null, `${context}: notice pointer absent`);
+  }
+}
+
+function assertRealLocalRender(active, historyBefore, oldTexts, context) {
+  assert.equal(active.html.includes('id="chat-in"'), true, `${context}: chat-in rendered`);
+  assert.equal(active.html.includes('id="byok-text"'), false, `${context}: byok-text absent in local chat`);
+  assert.ok(active.localInput, `${context}: localInput node captured`);
+  assert.equal(active.view.querySelector('#chat-in'), active.localInput, `${context}: chat-in is the actual local input node`);
+  assert.equal(active.localInput.value, localDraft, `${context}: actual localInput value equals localDraft`);
+  assert.equal(chat.draftText(), localDraft, `${context}: draftText equals localDraft`);
+  assert.deepEqual(S.chat.messages, historyBefore, `${context}: preloaded local history deep-equals original snapshot`);
+  for (const text of oldTexts) assert.equal(active.html.includes(text), false, `${context}: old draft absent ${text}`);
+}
+
+async function failConfigAndReturnLocal(active, expectedNotice, historyBefore, oldTexts, context) {
+  let changes = 0;
+  const onChange = () => { changes += 1; };
+  byokChanges.addEventListener('change', onChange);
+  try {
+    await assert.rejects(apiModule.api.saveByok({ baseUrl: profileA.baseUrl, model: profileA.model, apiKey: 'synthetic-config-key', previousRef: profileA.keyRef }));
+  } finally {
+    byokChanges.removeEventListener('change', onChange);
+  }
+  assert.equal(changes, 2, `${context}: configuration failure emits exactly two change events`);
+  assert.equal(calls.filter(([cmd]) => cmd === 'byok_save').length, 1, `${context}: exactly one actual byok_save`);
+  await flush();
+  // Baseline immediately before the real local-return render, after save failure settled.
+  const writesBeforeLocal = active.htmlWrites;
+  await actions['chat-local']();
+  await flush();
+  const writesAfterLocal = active.htmlWrites;
+  assert.equal(writesAfterLocal, writesBeforeLocal + 1, `${context}: local route actually rendered once (${writesBeforeLocal} -> ${writesAfterLocal})`);
+  assertRealLocalRender(active, historyBefore, oldTexts, context);
+  assertNoticeConsistency(active, expectedNotice, context);
+  return { writesAfterLocal, noticePointer: active.notice };
+}
+
+function assertExactTicketCalls(state, expectedPrepares, expectedReviews, expectedCancels, context) {
+  assert.deepEqual(state.prepares, expectedPrepares, `${context}: exact prepare texts at end`);
+  assert.deepEqual(state.reviews, expectedReviews, `${context}: exact review tickets at end`);
+  assert.deepEqual(state.cancels, expectedCancels, `${context}: exact cancel tickets at end`);
+  assert.equal(calls.filter(([cmd]) => cmd === 'byok_prepare_turn').length, expectedPrepares.length, `${context}: exact prepare call count`);
+  assert.equal(calls.filter(([cmd]) => cmd === 'byok_review_turn').length, expectedReviews.length, `${context}: exact review call count`);
+  assert.equal(calls.filter(([cmd]) => cmd === 'byok_cancel_turn').length, expectedCancels.length, `${context}: exact cancel call count`);
+  assert.equal(calls.filter(([cmd]) => cmd === 'byok_save').length, 1, `${context}: exactly one save call at end`);
+}
+
+async function settleLateAAndRecheck(active, baseline, expectedNotice, historyBefore, oldTexts, context, settle) {
+  const writesBeforeLate = active.htmlWrites;
+  const pointerBefore = active.notice;
+  // The single independent A cancel deferred is settled late; B/C never share it.
+  settle();
+  await flush();
+  assert.equal(active.htmlWrites, writesBeforeLate, `${context}: late A settlement does not redraw local`);
+  assert.equal(active.notice, pointerBefore, `${context}: notice pointer unchanged after late A settlement`);
+  assert.equal(active.notice, baseline.noticePointer, `${context}: baseline notice pointer unchanged after late A settlement`);
+  assertRealLocalRender(active, historyBefore, oldTexts, `${context} after late settlement`);
+  assertNoticeConsistency(active, expectedNotice, `${context} after late settlement`);
+}
+
+// Continuation 194/195: when only an explicitly resolved token remains, a B cancelled
+// review must not synthesize a new hard source from CANCELLED_AFTER_UNCERTAIN.
+test('explicit cancelled A and B leave zero anonymous reminder when only resolved token remains', async () => {
+  for (const order of ['stale-first', 'review-first', 'stale-after-local']) {
+    resetFixture();
+    const historyBefore = JSON.parse(JSON.stringify(S.chat.messages));
+    const reviewA = deferred();
+    const reviewB = deferred();
+    const cancelA = deferred();
+    try {
+      const state = { prepares: [], reviews: [], cancels: [], current: profileA };
+      handler = async (cmd, req) => {
+        if (cmd === 'byok_get' || cmd === 'byok_check_target') return state.current;
+        if (cmd === 'byok_prepare_turn') { state.prepares.push(req.text); return `ticket-194-${state.prepares.length}`; }
+        if (cmd === 'byok_review_turn') {
+          state.reviews.push(req.id);
+          if (req.id === 'ticket-194-1') return reviewA.promise;
+          if (req.id === 'ticket-194-2') return reviewB.promise;
+          throw new Error('unexpected review ticket ' + req.id);
+        }
+        if (cmd === 'byok_cancel_turn') {
+          state.cancels.push(req.id);
+          if (req.id === 'ticket-194-1') return cancelA.promise;
+          throw new Error('unexpected cancel ticket ' + req.id);
+        }
+        if (cmd === 'byok_save' || cmd === 'byok_delete') throw 'byok_failed';
+        throw new Error('unexpected bridge call ' + cmd);
+      };
+      const active = await openPreviewView('en', handler);
+      await flush();
+      typeInBox(active, '194 A DRAFT');
+      active.button.click();
+      await flush();
+      active.button.click();
+      await flush();
+      assert.deepEqual(state.cancels, ['ticket-194-1']);
+      if (order === 'stale-first') {
+        cancelA.reject('byok_stale');
+        await flush();
+        reviewA.reject('byok_cancelled');
+        await flush();
+      } else if (order === 'review-first') {
+        reviewA.reject('byok_cancelled');
+        await flush();
+        cancelA.reject('byok_stale');
+        await flush();
+      } else {
+        reviewA.reject('byok_cancelled');
+        await flush();
+      }
+      typeInBox(active, '194 B DRAFT');
+      active.button.click();
+      await flush();
+      assert.deepEqual(state.prepares, ['194 A DRAFT', '194 B DRAFT']);
+      assert.deepEqual(state.reviews, ['ticket-194-1', 'ticket-194-2']);
+      assert.equal(active.statusText.includes(en['chat.turn_wait']), true, `${order}: B review pending is consumed before leave`);
+      reviewB.reject('byok_cancelled');
+      await flush();
+      assert.equal(active.statusText.includes(en['chat.turn_wait']), false, `${order}: no turn_wait before leaving`);
+      assert.equal(active.statusText.includes(en['chat.byok_cancelled_after_uncertain']), true, 'B cancelled shows cancelled-after-uncertain state');
+      assert.deepEqual(state.prepares, ['194 A DRAFT', '194 B DRAFT']);
+      assert.deepEqual(state.reviews, ['ticket-194-1', 'ticket-194-2']);
+      assert.deepEqual(state.cancels, ['ticket-194-1']);
+      chat.destroy();
+      await flush();
+      const baseline = await failConfigAndReturnLocal(active, 0, historyBefore, ['194 A DRAFT', '194 B DRAFT'], order);
+      await settleLateAAndRecheck(active, baseline, 0, historyBefore, ['194 A DRAFT', '194 B DRAFT'], order, () => cancelA.reject('byok_stale'));
+      assertExactTicketCalls(state, ['194 A DRAFT', '194 B DRAFT'], ['ticket-194-1', 'ticket-194-2'], ['ticket-194-1'], order);
+    } finally {
+      cancelA.resolve(false);
+      reviewA.resolve('LATE CLEANUP 194 A');
+      reviewB.resolve('LATE CLEANUP 194 B');
+      await flush();
+    }
+  }
+});
+
+test('explicit cancelled B then C does not synthesize fake hard from resolved source', async () => {
+  resetFixture();
+  const historyBefore = JSON.parse(JSON.stringify(S.chat.messages));
+  const reviewA = deferred();
+  const reviewB = deferred();
+  const reviewC = deferred();
+  const cancelA = deferred();
+  try {
+    const state = { prepares: [], reviews: [], cancels: [], current: profileA };
+    handler = async (cmd, req) => {
+      if (cmd === 'byok_get' || cmd === 'byok_check_target') return state.current;
+      if (cmd === 'byok_prepare_turn') { state.prepares.push(req.text); return `ticket-194-${state.prepares.length}`; }
+      if (cmd === 'byok_review_turn') {
+        state.reviews.push(req.id);
+        if (req.id === 'ticket-194-1') return reviewA.promise;
+        if (req.id === 'ticket-194-2') return reviewB.promise;
+        if (req.id === 'ticket-194-3') return reviewC.promise;
+        throw new Error('unexpected review ticket ' + req.id);
+      }
+      if (cmd === 'byok_cancel_turn') {
+        state.cancels.push(req.id);
+        if (req.id === 'ticket-194-1') return cancelA.promise;
+        throw new Error('unexpected cancel ticket ' + req.id);
+      }
+      if (cmd === 'byok_save' || cmd === 'byok_delete') throw 'byok_failed';
+      throw new Error('unexpected bridge call ' + cmd);
+    };
+    const active = await openPreviewView('en', handler);
+    await flush();
+    typeInBox(active, '194 C-A DRAFT');
+    active.button.click();
+    await flush();
+    active.button.click();
+    await flush();
+    reviewA.reject('byok_cancelled');
+    await flush();
+    typeInBox(active, '194 C-B DRAFT');
+    active.button.click();
+    await flush();
+    assert.equal(active.statusText.includes(en['chat.turn_wait']), true, 'B pending before cancellation arrives');
+    reviewB.reject('byok_cancelled');
+    await flush();
+    assert.equal(active.statusText.includes(en['chat.turn_wait']), false, 'B cancellation consumed before C/leave');
+    assert.deepEqual(state.reviews, ['ticket-194-1', 'ticket-194-2']);
+    typeInBox(active, '194 C-C DRAFT');
+    active.button.click();
+    await flush();
+    assert.equal(active.statusText.includes(en['chat.turn_wait']), true, 'C pending before cancellation arrives');
+    reviewC.reject('byok_cancelled');
+    await flush();
+    assert.equal(active.statusText.includes(en['chat.turn_wait']), false, 'C cancellation consumed before leave');
+    assert.equal(active.statusText.includes(en['chat.byok_cancelled_after_uncertain']), true, 'C cancelled keeps cancelled-after-uncertain state without hard');
+    chat.destroy();
+    await flush();
+    const baseline = await failConfigAndReturnLocal(active, 0, historyBefore, ['194 C-A DRAFT', '194 C-B DRAFT', '194 C-C DRAFT'], 'B then C');
+    await settleLateAAndRecheck(active, baseline, 0, historyBefore, ['194 C-A DRAFT', '194 C-B DRAFT', '194 C-C DRAFT'], 'B then C', () => cancelA.reject('byok_stale'));
+    assertExactTicketCalls(state, ['194 C-A DRAFT', '194 C-B DRAFT', '194 C-C DRAFT'], ['ticket-194-1', 'ticket-194-2', 'ticket-194-3'], ['ticket-194-1'], 'B then C');
+  } finally {
+    cancelA.resolve(false);
+    reviewA.resolve('LATE CLEANUP 194 C-A');
+    reviewB.resolve('LATE CLEANUP 194 C-B');
+    reviewC.resolve('LATE CLEANUP 194 C-C');
+    await flush();
+  }
+});
+
+test('resolved token alongside independent earlier risk keeps one anonymous reminder', async () => {
+  resetFixture();
+  const historyBefore = JSON.parse(JSON.stringify(S.chat.messages));
+  const reviewA = deferred();
+  const reviewB = deferred();
+  const cancelA = deferred();
+  try {
+    const state = { prepares: [], reviews: [], cancels: [], current: profileA };
+    handler = async (cmd, req) => {
+      if (cmd === 'byok_get' || cmd === 'byok_check_target') return state.current;
+      if (cmd === 'byok_prepare_turn') { state.prepares.push(req.text); return `ticket-194-p${state.prepares.length}`; }
+      if (cmd === 'byok_review_turn') {
+        state.reviews.push(req.id);
+        if (req.id === 'ticket-194-p1') throw 'byok_after_handoff';
+        if (req.id === 'ticket-194-p2') return reviewA.promise;
+        if (req.id === 'ticket-194-p3') return reviewB.promise;
+        throw new Error('unexpected review ticket ' + req.id);
+      }
+      if (cmd === 'byok_cancel_turn') {
+        state.cancels.push(req.id);
+        if (req.id === 'ticket-194-p2') return cancelA.promise;
+        throw new Error('unexpected cancel ticket ' + req.id);
+      }
+      if (cmd === 'byok_save' || cmd === 'byok_delete') throw 'byok_failed';
+      throw new Error('unexpected bridge call ' + cmd);
+    };
+    const active = await openPreviewView('en', handler);
+    await flush();
+    typeInBox(active, '194 PRIOR DRAFT');
+    active.button.click();
+    await flush();
+    assert.deepEqual(state.reviews, ['ticket-194-p1']);
+    assert.equal(active.statusText.includes(en['chat.turn_discarded']), true);
+    typeInBox(active, '194 A DRAFT');
+    active.button.click();
+    await flush();
+    assert.deepEqual(state.prepares, ['194 PRIOR DRAFT', '194 A DRAFT']);
+    active.button.click();
+    await flush();
+    reviewA.reject('byok_cancelled');
+    await flush();
+    typeInBox(active, '194 B DRAFT');
+    active.button.click();
+    await flush();
+    assert.equal(active.statusText.includes(en['chat.turn_wait']), true, 'B pending before cancellation arrives');
+    reviewB.reject('byok_cancelled');
+    await flush();
+    assert.equal(active.statusText.includes(en['chat.turn_wait']), false, 'B cancellation consumed before leave');
+    assert.deepEqual(state.reviews, ['ticket-194-p1', 'ticket-194-p2', 'ticket-194-p3']);
+    assert.equal(active.statusText.includes(en['chat.byok_cancelled_after_uncertain']), true);
+    chat.destroy();
+    await flush();
+    const baseline = await failConfigAndReturnLocal(active, 1, historyBefore, ['194 PRIOR DRAFT', '194 A DRAFT', '194 B DRAFT'], 'earlier risk');
+    await settleLateAAndRecheck(active, baseline, 1, historyBefore, ['194 PRIOR DRAFT', '194 A DRAFT', '194 B DRAFT'], 'earlier risk', () => cancelA.reject('byok_stale'));
+    assertExactTicketCalls(state, ['194 PRIOR DRAFT', '194 A DRAFT', '194 B DRAFT'], ['ticket-194-p1', 'ticket-194-p2', 'ticket-194-p3'], ['ticket-194-p2'], 'earlier risk');
+  } finally {
+    cancelA.resolve(false);
+    reviewA.resolve('LATE CLEANUP 194 PRIOR A');
+    reviewB.resolve('LATE CLEANUP 194 PRIOR B');
+    await flush();
+  }
+});

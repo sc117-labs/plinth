@@ -415,6 +415,7 @@ const PRIOR_UNCERTAIN = 'chat.byok_prior_uncertain';
 const ANONYMOUS_CHANGE_REMINDER = 'chat.byok_change_prior';
 let anonymousRiskSources = null;
 let anonymousRiskEpoch = 0;
+const resolvedAnonymousTokens = new WeakSet();
 let parked = null;
 let parkedEpoch = 0;
 // Content-free identity tag for pending cancel callbacks. Module-level factories receive
@@ -448,9 +449,12 @@ function cancelMarkOf(holder) {
 function ignoreCancelError() {}
 function cancelStopReceipt(mark, stopToken) {
   return (handed) => {
-    const wasExternal = cancelMarkOf(external) === mark;
-    applyCancelReceipt(stopToken, handed !== false);
-    if (wasExternal && handed === false) {
+    applyAnonymousCancelReceipt(stopToken, handed !== false);
+    if (cancelMarkOf(external) !== mark) return;
+    if (handed === false) {
+      if (external.sources && external.sources.includes(stopToken)) {
+        applySourceRemoval(external, stopToken, false, false);
+      }
       external.status = (external.sources && external.sources.length) ? CANCELLED_AFTER_UNCERTAIN : 'chat.turn_cancelled';
       updateTurnStatusOnly();
     }
@@ -458,13 +462,24 @@ function cancelStopReceipt(mark, stopToken) {
 }
 function cancelDraftReceipt(draftMark, draftToken) {
   return (handed) => {
-    const wasParked = cancelMarkOf(parked) === draftMark;
-    const wasExternal = cancelMarkOf(external) === draftMark;
-    applyCancelReceipt(draftToken, handed !== false);
-    const state = wasParked && cancelMarkOf(parked) === draftMark ? parked
-      : wasExternal && cancelMarkOf(external) === draftMark ? external : null;
-    if (!state) return;
+    applyAnonymousCancelReceipt(draftToken, handed !== false);
+    let state = null;
+    if (cancelMarkOf(parked) === draftMark) {
+      state = parked;
+    } else if (!parked && cancelMarkOf(external) === draftMark) {
+      state = external;
+    } else {
+      return;
+    }
     if (!handed) {
+      if (state.sources && state.sources.includes(draftToken)) {
+        const result = applySourceRemoval(state, draftToken, false, state === parked);
+        if (result === 'clear-parked') {
+          parked = null;
+          parkedEpoch++;
+          return;
+        }
+      }
       state.status = state.sources && state.sources.length ? CANCELLED_AFTER_UNCERTAIN : null;
       if (!state.sources && state.tokenWarning) delete state.tokenWarning;
     } else {
@@ -483,9 +498,14 @@ let summaryProtected = null;
 let summaryCheck = null;
 function riskSourcesOf(state) {
   if (!state) return [];
-  const out = stateSources(state).slice();
-  if (!out.length && state.tokenWarning === true) out.push({ kind: 'hard' });
-  return out;
+  const raw = state.sources ? state.sources.slice() : [];
+  const unresolved = raw.filter((source) => !resolvedAnonymousTokens.has(source));
+  if (statusIndependent(state)) return appendHard(unresolved);
+  if (state.status === CANCELLED_AFTER_UNCERTAIN && !unresolved.length && state.tokenWarning !== true && raw.length === 0) {
+    return appendHard(unresolved);
+  }
+  if (!raw.length && state.tokenWarning === true) return [{ kind: 'hard' }];
+  return unresolved;
 }
 function mergeAnonymousRiskSources(sources) {
   if (!sources || !sources.length) return;
@@ -504,6 +524,7 @@ function absorbAnonymousRisk(state) {
   mergeAnonymousRiskSources(riskSourcesOf(state));
 }
 function applyAnonymousCancelReceipt(token, unknown) {
+  if (!unknown && token && typeof token === 'object') resolvedAnonymousTokens.add(token);
   if (!anonymousRiskSources || !anonymousRiskSources.includes(token)) return;
   if (unknown) return;
   const index = anonymousRiskSources.indexOf(token);
@@ -819,7 +840,7 @@ async function reviewTurn() {
   } catch (e) {
     if (e?.raw === 'byok_cancelled') {
       const token = job[ATTEMPT_TOKEN];
-      if (token) applyCancelReceipt(token, false);
+      if (token) applyAnonymousCancelReceipt(token, false);
     }
     if (!same()) return;
     const staleBeforeTicket = e?.raw === 'byok_stale' && job.id == null;
