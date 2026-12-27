@@ -143,6 +143,11 @@ jobs:
       - name: Check that plinth-desktop compiles
         run: cargo check -p plinth-desktop
 
+      # The demo backend is compiled by nothing else here. The screenshot and walk-through scripts in crates/plinth-desktop/tools
+      # need it, and it once broke unnoticed. Only plinth-desktop itself is checked again.
+      - name: Check that plinth-desktop compiles with the demo backend
+        run: cargo check -p plinth-desktop --features mock-backend
+
       # Keep the production check above. Only related PRs also link the desktop
       # library test harness. No GUI, OS credentials or live service in these tests.
       # The harness is built once and started directly for each group: another `cargo test` would build plinth-desktop again,

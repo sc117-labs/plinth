@@ -190,7 +190,7 @@ pub async fn start_instance(app: &AppHandle, mock: &Arc<Mock>, repo: &str, file:
     let port: u16 = if engine == "llama_cpp" { 18081 } else { 18082 };
     {
         let mut g = mock.inner.lock().unwrap();
-        g.instance = Instance { state: "starting", repo: repo.into(), name: name.clone(), file: file.into(), engine: engine.into(), port, pid: 0, vram_mb: 0, ram_mb: 0, ctx: 0, started_ms: 0, tok_s_hint: 0.0, message: m(Code::InstLoading) };
+        g.instance = Instance { state: "starting", repo: repo.into(), name: name.clone(), file: file.into(), engine: engine.into(), port, message: m(Code::InstLoading), ..Instance::stopped() };
     }
     mock.emit_instance(app);
     let ctx = preset["ctx"].as_u64().map(|c| c as u32).or(verdict.as_ref().map(|v| v.ctx)).unwrap_or(8192);
