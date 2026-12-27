@@ -339,6 +339,70 @@ test('a question that was refused can be edited, but not answered again', async 
   assert.equal(button(2, 'chats-edit').disabled, false);
 });
 
+/* ---------- going on elsewhere while something takes its time ---------- */
+
+test('what was asked for in one conversation takes nobody out of another one, and no focus out of a field', async () => {
+  /** Presses something in a conversation, does `then` while the backend is busy with `cmd`, and lets it finish. */
+  const during = async (cmd, press, then) => {
+    const b = await h.open([['other', 'thing']], { title: 'B' }), a = await h.open([['one', 'a'], ['two', 'b']], { title: 'A' });
+    fake.add(a, [...a.messages.keys()][2], 'assistant', 'B');
+    await chats.load(S.chat);
+    h.flush();
+    const g = gate();
+    fake.hold[cmd] = g.wait;
+    const pressed = press();
+    pressed.focus();
+    void act(pressed.dataset.action, pressed);
+    await settle();
+    await then(b);
+    g.open();
+    await settle();
+    const focus = document.activeElement, where = S.chat.cid === a.id ? 'A' : S.chat.cid === b.id ? 'B' : 'new';
+    return [where, !focus.isConnected ? 'none' : focus.id || focus.dataset.action || 'none', a];
+  };
+  const away = async (b) => { await chats.open(b.id); await settle(); $('#chat-in').focus(); };
+  const typing = () => $('#chat-in').focus();
+  const waits = {
+    chats_fork: [() => item(1, 'chats-fork'), ['new', 'h-chat'], ['new', 'chat-in']],
+    chats_import: [() => $('[data-action="chats-import"]'), ['new', 'h-chat'], ['new', 'chat-in']],
+    chats_select: [() => steps(3)[0], ['A', 'chats-version'], ['A', 'chat-in']],
+    chats_delete_message: [() => item(2, 'chats-delete-message'), ['A', 'undo'], ['A', 'chat-in']],
+  };
+  for (const [cmd, [press, stayed, typed]] of Object.entries(waits)) {
+    const [where, focus] = await during(cmd, press, () => {});
+    assert.deepEqual([where, focus.replace(/^undo-.*/, 'undo')], stayed, `${cmd}, waited for`);
+    assert.deepEqual((await during(cmd, press, typing)).slice(0, 2), typed, `${cmd}, typing meanwhile`);
+    const count = chats.list.items.length;
+    assert.deepEqual((await during(cmd, press, away)).slice(0, 2), ['B', 'chat-in'], `${cmd}, elsewhere by then`);
+    assert.equal(chats.list.items.length - count, 2 + (cmd === 'chats_fork' || cmd === 'chats_import'), 'what was made is in the list');
+  }
+});
+
+test('an editor that opens late takes the focus only from the message it was asked for at', async () => {
+  const late = async (then) => {
+    const b = await h.open([['x', 'y']]);
+    chats.beginEdit(S.chat, 0);
+    await settle();
+    const c = await withFiles();
+    await settle();
+    for (const m of S.chat.messages) for (const a of m.attachments || []) delete a.hash; // sent a moment ago
+    const g = gate();
+    fake.hold.chats_get = g.wait;
+    const edit = button(0, 'chats-edit');
+    edit.focus();
+    void act('chats-edit', edit);
+    await settle();
+    await then(b);
+    g.open();
+    await settle();
+    assert.equal(S.chat.cid === c.id || S.chat.cid === b.id, true);
+    return document.activeElement.id;
+  };
+  assert.equal(await late(() => {}), 'chat-edit');
+  assert.equal(await late(() => $('#chat-in').focus()), 'chat-in');
+  assert.equal(await late(async (b) => { await chats.open(b.id); await settle(); assert.ok($('#chat-edit')); $('#chat-search').focus(); }), 'chat-search');
+});
+
 /* ---------- export and import ---------- */
 
 test('a conversation is exported in both forms, and says where it went', async () => {

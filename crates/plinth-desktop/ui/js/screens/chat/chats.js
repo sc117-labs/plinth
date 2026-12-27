@@ -481,10 +481,19 @@ export async function select(v, i, id) {
   changed();
 }
 
-/** A new conversation with everything up to this message. */
+/** Lists a conversation that was just made and shows it, unless another one was chosen since `at`. Its id when it is shown. */
+async function arrive(c, at) {
+  put(c);
+  changed();
+  if (moves !== at) return null;
+  await open(c.id);
+  return isOpen(c.id) ? c.id : null;
+}
+/** A new conversation with everything up to this message. Its id when it is shown. */
 export async function fork(v, i, title) {
-  try { const c = await api.chatsFork(v.cid, v.messages[i].id, title); put(c); await open(c.id); }
-  catch (e) { v.error = coded(e); changed(); }
+  const at = moves;
+  try { return await arrive(await api.chatsFork(v.cid, v.messages[i].id, title), at); }
+  catch (e) { v.error = coded(e); changed(); return null; }
 }
 
 /** Deletes a message with everything under it, in every version. `text` words how many went. */
@@ -517,15 +526,18 @@ export async function save(cid, format) {
 /** What happened to an import: `{ busy }` or `{ error }`. */
 export const importing = { busy: false, error: null };
 export async function bringIn() {
-  if (importing.busy) return;
+  if (importing.busy) return null;
+  const at = moves;
+  let shown = null;
   Object.assign(importing, { busy: true, error: null });
   changed();
   try {
     const { cancelled, conversation } = await api.chatsImport();
-    if (!cancelled) { put(conversation); await open(conversation.id); }
+    if (!cancelled) shown = await arrive(conversation, at);
   } catch (e) { importing.error = coded(e); }
   importing.busy = false;
   changed();
+  return shown;
 }
 
 const answer = () => ({ role: 'assistant', model: S.instance?.name || '', content: '', thinking: '', done: false, status: 'generating', _new: true });

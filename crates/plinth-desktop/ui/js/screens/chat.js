@@ -1075,7 +1075,7 @@ export const actions = {
     await chats.select(c, i, Number(b.dataset.id));
     // the button went with the version it belonged to; the one in its place takes the focus, or its neighbour at the end
     const now = [...(nodes.get(c.messages[i])?.querySelectorAll('[data-action="chats-version"]') || [])];
-    if (S.chat === c) (now[after ? 1 : 0]?.disabled ? now[after ? 0 : 1] : now[after ? 1 : 0])?.focus({ preventScroll: true });
+    if (S.chat === c && side.focusFree('.versions')) (now[after ? 1 : 0]?.disabled ? now[after ? 0 : 1] : now[after ? 1 : 0])?.focus({ preventScroll: true });
   },
   'chats-regenerate'(b) {
     side.closeMenu();
@@ -1084,7 +1084,9 @@ export const actions = {
   'chats-continue'() { return chats.goOn(S.chat, t('chats.continue_word')); },
   async 'chats-edit'(b) {
     side.closeMenu();
-    await chats.beginEdit(S.chat, Number(b.dataset.i));
+    const c = S.chat;
+    await chats.beginEdit(c, Number(b.dataset.i));
+    if (S.chat !== c || !side.focusFree('#chat-menu, .msg-foot')) return;
     const box = $('#chat-edit');
     box?.focus({ preventScroll: true });
     box?.setSelectionRange?.(box.value.length, box.value.length);
@@ -1093,9 +1095,8 @@ export const actions = {
   'chats-edit-send'() { return sendEdit(); },
   async 'chats-fork'(b) {
     side.closeMenu();
-    const c = S.chat;
-    await chats.fork(c, Number(b.dataset.i), t('chats.fork_title', { title: side.nameOf(c.meta) }));
-    if (S.chat !== c) $('#h-chat')?.focus(); // another page now: say its name, and do not leave the focus nowhere
+    const c = S.chat, shown = await chats.fork(c, Number(b.dataset.i), t('chats.fork_title', { title: side.nameOf(c.meta) }));
+    if (shown != null && side.focusFree()) $('#h-chat')?.focus(); // another page now: say its name, and do not leave the focus nowhere
   },
   async 'chats-delete-message'(b) {
     side.closeMenu();

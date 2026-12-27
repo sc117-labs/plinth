@@ -278,7 +278,11 @@ export const actions = {
   },
   'chats-more'() { return chats.more(); },
   'chats-search-again'() { const { search } = chats; return chats.find(search.query, search.items.length ? search.next : null); },
-  async 'chats-import'() { const before = S.chat; await chats.bringIn(); if (S.chat !== before) $('#h-chat')?.focus(); },
+  async 'chats-import'() {
+    if (await chats.bringIn() == null || !focusFree('[data-action="chats-import"]')) return;
+    closeDrawer();
+    $('#h-chat')?.focus();
+  },
   async 'chats-export'(b) {
     closeMenu();
     try {
