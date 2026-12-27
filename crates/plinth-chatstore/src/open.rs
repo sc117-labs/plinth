@@ -16,7 +16,7 @@ pub(crate) const MIN_SQLITE: i32 = 3_051_003;
 pub(crate) const MIGRATIONS: &[&str] = &[include_str!("schema.sql")];
 
 /// How long a write waits for a lock another program holds (a backup tool, a database viewer) before it is [`Error::Busy`].
-const BUSY_WAIT: Duration = Duration::from_secs(2);
+pub(crate) const BUSY_WAIT: Duration = Duration::from_secs(2);
 
 const DB: &str = "chat.db";
 const FILES: &str = "files";
@@ -60,7 +60,8 @@ pub(crate) fn open(chat: &Path, migrations: &[&str]) -> Result<Opened> {
     if fresh {
         // The database is gone but what belongs to it is not. SQLite would delete the old WAL when it makes the new file, and the
         // first sweep would remove every attachment, so they are set aside like a damaged database.
-        if size_of(&chat.join("chat.db-wal"))? > 0 || any_in(&chat.join(FILES)) || !snapshots(chat)?.is_empty() {
+        // An old rollback journal would even be played back into the new file.
+        if size_of(&chat.join("chat.db-wal"))? > 0 || size_of(&chat.join("chat.db-journal"))? > 0 || any_in(&chat.join(FILES)) || !snapshots(chat)?.is_empty() {
             preserved = Some(preserve(chat)?);
         }
     } else {

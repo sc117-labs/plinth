@@ -27,6 +27,8 @@ pub(crate) struct Inner {
     pub pending: HashMap<MessageId, Pending>,
     /// The version of a database only a newer Plinth may write.
     newer: Option<i64>,
+    /// Purged text may still be in the write-ahead log: the log is to be emptied by the next purge that can.
+    log_owed: bool,
     _lock: Option<std::fs::File>,
 }
 
@@ -67,13 +69,15 @@ impl ChatStore {
         let opened = open::open(&chat, migrations)?;
         let mut report = OpenReport { preserved: opened.preserved, read_only: opened.newer.is_some(), interrupted: 0, upgraded: opened.upgraded };
         let mut inner =
-            Inner { conn: opened.conn, files: Files::Dir(chat.join("files")), pending: HashMap::new(), newer: opened.newer, _lock: Some(lock) };
+            Inner { conn: opened.conn, files: Files::Dir(chat.join("files")), pending: HashMap::new(), newer: opened.newer, log_owed: true, _lock: Some(lock) };
         if !report.read_only {
             report.interrupted = inner.conn.execute("UPDATE messages SET status = 'interrupted' WHERE status = 'generating'", [])?;
             // the housekeeping of the last run: none of it may keep the user from the conversations
             let tidy = if report.upgraded { Ok(()) } else { open::drop_snapshots(&inner.conn, &chat) };
-            if let Err(e) = tidy.and_then(|()| inner.purge(i64::MAX).map(|_| ())) {
-                log::warn!("chat store: cleaning up at the start failed: {e}");
+            for done in [tidy, inner.purge(i64::MAX).map(|_| ())] {
+                if let Err(e) = done {
+                    log::warn!("chat store: cleaning up at the start failed: {e}");
+                }
             }
         }
         log::info!(
@@ -97,7 +101,7 @@ impl ChatStore {
         for table in ["conversations", "messages", "deletions"] {
             conn.execute("INSERT INTO sqlite_sequence (name, seq) VALUES (?1, ?2)", params![table, start])?;
         }
-        let inner = Inner { conn, files: Files::Memory(HashMap::new()), pending: HashMap::new(), newer: None, _lock: None };
+        let inner = Inner { conn, files: Files::Memory(HashMap::new()), pending: HashMap::new(), newer: None, log_owed: false, _lock: None };
         Ok(ChatStore { inner: Mutex::new(inner) })
     }
 
@@ -297,6 +301,8 @@ impl Inner {
             }
             Ok(Purged { conversations: conversations.len(), messages: (before - count()?) as usize, ..Default::default() })
         })?;
+        let purged = done.messages + done.conversations > 0;
+        self.log_owed |= purged;
         // The references are gone for good only now. The files follow in a transaction of their own that looks again at what is
         // still used, so nothing can start to use one in between.
         (done.files, done.files_left) = self.write(|tx, files| {
@@ -306,18 +312,33 @@ impl Inner {
                 .collect::<rusqlite::Result<_>>()?;
             files.sweep(&keep)
         })?;
-        if done.messages + done.conversations > 0 {
-            // the deleted text is still in the write-ahead log: copy the log into the database and empty it
-            let busy: i64 = self.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+        if self.log_owed {
+            self.empty_log();
+        }
+        if purged {
             log::info!(
-                "chat store: purged {} conversations, {} messages, {} files ({} left, log busy {busy})",
+                "chat store: purged {} conversations, {} messages, {} files ({} left, log to empty {})",
                 done.conversations,
                 done.messages,
                 done.files,
-                done.files_left
+                done.files_left,
+                self.log_owed
             );
         }
         Ok(done)
+    }
+
+    /// Copies the write-ahead log into the database and empties it, which takes the purged text out of it. Another program that
+    /// is reading prevents that; the purge is still good, so this only stays owed. It does not wait for the reader.
+    fn empty_log(&mut self) {
+        let emptied = self.conn.busy_timeout(Duration::ZERO).and_then(|()| {
+            self.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get::<_, i64>(0))
+        });
+        let restored = self.conn.busy_timeout(open::BUSY_WAIT);
+        match emptied.and_then(|busy| restored.map(|()| busy)).map_err(Error::from) {
+            Ok(busy) => self.log_owed = busy != 0,
+            Err(e) => log::warn!("chat store: emptying the log failed: {e}"),
+        }
     }
 }
 

@@ -205,6 +205,12 @@ impl ChatStore {
             }
             tx.execute("UPDATE messages SET deletion_id = NULL WHERE deletion_id = ?1", [deletion])?;
             tx.execute("UPDATE summaries SET deletion_id = NULL WHERE deletion_id = ?1", [deletion])?;
+            // The rule of `finish`, the other way round: a question with a reply that was not refused is not refused either.
+            tx.execute(
+                "UPDATE messages SET status = 'done' WHERE id = ?1 AND role = 'user' AND status = 'refused'
+                     AND (SELECT status FROM messages WHERE id = ?2) <> 'refused'",
+                params![parent, top],
+            )?;
             tx.execute("DELETE FROM deletions WHERE id = ?1", [deletion])?;
 
             let now_selected = selected(tx, id, parent)?;

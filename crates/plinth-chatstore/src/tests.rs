@@ -487,6 +487,26 @@ fn two_deletions_are_undone_in_any_order_that_makes_sense() {
     assert_eq!((count(&s, "messages"), count(&s, "deletions")), (0, 0));
 }
 
+/// A refusal marks the question only while it has no other reply, so a reply that comes back takes the mark away again.
+#[test]
+fn an_undone_reply_brings_back_its_question_when_that_was_refused_meanwhile() {
+    let s = ChatStore::temporary().unwrap();
+    let c = chat(&s, "t");
+    let (q, a) = say(&s, c, None, "q", "a");
+    let question = || s.thread(c, q).unwrap()[0].message.status;
+    let first = s.delete_message(c, a).unwrap();
+    let refused = turn(&s, c, Some(q), TurnOp::Regenerate).reply;
+    s.finish(refused, Finish::new(Status::Refused)).unwrap();
+    assert_eq!(question(), Status::Refused);
+    // the refused reply itself coming back changes nothing
+    let second = s.delete_message(c, refused).unwrap();
+    s.undo_delete_message(second.deletion).unwrap();
+    assert_eq!(question(), Status::Refused);
+    s.undo_delete_message(first.deletion).unwrap();
+    assert_eq!(question(), Status::Done);
+    assert_eq!(texts(&s.path(c, a).unwrap().messages), ["q", "a"]);
+}
+
 #[test]
 fn a_shared_attachment_stays_until_nothing_uses_it() {
     let d = tempfile::tempdir().unwrap();
@@ -537,6 +557,27 @@ fn purged_text_is_gone_from_the_disk_and_what_was_hidden_is_purged_at_the_next_s
     let s = open(d.path());
     assert!(!holds(d.path(), "ERASE-ME-"));
     assert_eq!((count(&s, "conversations"), count(&s, "messages")), (1, 0));
+}
+
+#[test]
+fn a_log_that_was_in_use_is_emptied_by_the_next_purge() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let c = chat(&s, "t");
+    let (q, _) = say(&s, c, None, "ERASE-ME-question", "ERASE-ME-answer");
+    let reader = Connection::open(db(d.path())).unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    assert_eq!(reader.query_row("SELECT count(*) FROM messages", [], |r| r.get::<_, i64>(0)).unwrap(), 2);
+    s.delete_message(c, q).unwrap();
+    let started = Instant::now();
+    assert_eq!(s.purge_deleted(i64::MAX).unwrap().messages, 2, "a reader does not make it fail");
+    assert!(started.elapsed() < Duration::from_secs(1), "nor wait");
+    assert!(holds(d.path(), "ERASE-ME-"), "the reader still needs the log");
+    reader.execute_batch("COMMIT").unwrap();
+    assert_eq!(s.purge_deleted(i64::MAX).unwrap(), Purged::default(), "nothing new to purge");
+    let wal = std::fs::read(d.path().join("chat").join("chat.db-wal")).unwrap();
+    assert!(!wal.windows(9).any(|w| w == b"ERASE-ME-"));
+    assert!(!holds(d.path(), "ERASE-ME-"));
 }
 
 // ---------- list, search, settings
@@ -1010,6 +1051,21 @@ fn a_missing_database_does_not_cost_its_attachments_or_its_wal() {
     let kept = report.preserved.unwrap();
     assert!(kept.join("chat.db-wal").exists());
     assert_eq!(std::fs::read_dir(kept.join("files")).unwrap().count(), 1);
+}
+
+#[test]
+fn an_old_journal_without_its_database_is_set_aside() {
+    let d = tempfile::tempdir().unwrap();
+    let chat_dir = d.path().join("chat");
+    std::fs::create_dir(&chat_dir).unwrap();
+    std::fs::write(chat_dir.join("chat.db-journal"), b"an old journal").unwrap();
+    let (s, report) = ChatStore::open(d.path()).unwrap();
+    assert_eq!(std::fs::read(report.preserved.unwrap().join("chat.db-journal")).unwrap(), b"an old journal");
+    assert!(!chat_dir.join("chat.db-journal").exists());
+    let c = chat(&s, "new");
+    say(&s, c, None, "q", "a");
+    drop(s);
+    assert_eq!(ChatStore::open(d.path()).unwrap().1, OpenReport::default());
 }
 
 #[test]
