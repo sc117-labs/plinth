@@ -193,6 +193,7 @@ const long = await page.evaluate(() => {
 const go = (id, message) => page.evaluate(({ id, message }) => import('/js/screens/chat/chats.js').then((c) => (message ? c.openHit(id, message) : c.open(id))), { id, message });
 await go(long);
 await frame();
+assert.equal(await page.evaluate(() => { const m = document.querySelector('#main'); return m.scrollHeight - m.clientHeight; }), 0, 'only the parts of the page scroll, never the page');
 const place = () => page.evaluate(() => { const l = document.querySelector('#chat-list'); return { top: Math.round(l.scrollTop), gap: Math.round(l.scrollHeight - l.scrollTop - l.clientHeight), n: l.querySelectorAll('.msg').length, first: l.querySelector('.msg p').textContent }; });
 assert.deepEqual([(await place()).gap, (await place()).n], [0, 30], 'opened at its end');
 await page.setViewportSize({ width: 1280, height: 600 });
