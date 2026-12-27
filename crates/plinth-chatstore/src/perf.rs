@@ -91,3 +91,31 @@ fn measure_five_thousand_conversations_with_a_hundred_thousand_messages() {
         t.request.messages.len()
     });
 }
+
+/// Twice the messages must take about twice the time, in one long line and as versions of one message.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn measure_imports_of_very_many_messages() {
+    for line in [true, false] {
+        for n in [50_000i64, 100_000, 200_000, 400_000] {
+            let messages: Vec<_> = (1..=n)
+                .map(|i| {
+                    let parent = if i == 1 { None } else if line { Some(i - 1) } else { Some(1) };
+                    let role = if i % 2 == 1 { "user" } else { "assistant" };
+                    serde_json::json!({"id": i, "parent": parent, "selected_child": null, "role": role, "status": "done", "content": "text", "thinking": "",
+                        "model": null, "target": null, "usage": null, "finish_reason": null, "created_at": 0, "updated_at": 0, "files": []})
+                })
+                .collect();
+            let json = serde_json::json!({"format": "plinth-chat", "version": 1, "title": "t", "created_at": 0, "updated_at": 0, "current_leaf": n,
+                "selected_root": 1, "target": null, "settings": {}, "messages": messages, "summaries": [], "files": {}})
+            .to_string();
+            let s = ChatStore::temporary().unwrap();
+            let t = Instant::now();
+            let c = s.import_json(json.as_bytes()).unwrap();
+            let import = t.elapsed();
+            let t = Instant::now();
+            s.export_json(c.id).unwrap();
+            println!("{} {n}: import {import:?}, export {:?}", if line { "line" } else { "versions" }, t.elapsed());
+        }
+    }
+}

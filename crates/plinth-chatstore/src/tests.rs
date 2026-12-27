@@ -1198,21 +1198,168 @@ fn an_export_comes_back_the_same_with_new_ids_and_no_target_to_send_to() {
     assert_eq!(r, Err(Error::NoTarget));
     assert_eq!(thread_texts(&to, new.id), ["look", "a cat", "which one?", "the grey one"]);
 
-    // apart from the ids and the time of the import the two exports say the same
-    let plain = |json: &str| {
-        let mut v: Value = serde_json::from_str(json).unwrap();
-        let ids: Vec<i64> = v["messages"].as_array().unwrap().iter().map(|m| m["id"].as_i64().unwrap()).collect();
-        let index = |x: &mut Value| *x = x.as_i64().map_or(Value::Null, |i| json!(ids.iter().position(|id| *id == i).unwrap()));
-        for m in v["messages"].as_array_mut().unwrap() {
-            ["id", "parent", "selected_child"].iter().for_each(|k| index(&mut m[k]));
-        }
-        index(&mut v["current_leaf"]);
-        index(&mut v["selected_root"]);
-        index(&mut v["summaries"][0]["covers_to"]);
-        v["updated_at"] = Value::Null;
-        v
-    };
     assert_eq!(plain(&to.export_json(new.id).unwrap()), plain(&json));
+}
+
+/// An export without what an import has to change: the ids become places in the list, a reply that was being written is
+/// interrupted, and the time of the last use is the time of the import.
+fn plain(json: &str) -> Value {
+    let mut v: Value = serde_json::from_str(json).unwrap();
+    let ids: Vec<i64> = v["messages"].as_array().unwrap().iter().map(|m| m["id"].as_i64().unwrap()).collect();
+    let index = |x: &mut Value| *x = x.as_i64().map_or(Value::Null, |i| json!(ids.iter().position(|id| *id == i).unwrap()));
+    for m in v["messages"].as_array_mut().unwrap() {
+        ["id", "parent", "selected_child"].iter().for_each(|k| index(&mut m[k]));
+        if m["status"] == "generating" {
+            m["status"] = json!("interrupted");
+        }
+    }
+    index(&mut v["current_leaf"]);
+    index(&mut v["selected_root"]);
+    v["summaries"].as_array_mut().unwrap().iter_mut().for_each(|s| index(&mut s["covers_to"]));
+    v["updated_at"] = Value::Null;
+    v
+}
+
+/// Everything a conversation can hold through the interface, the odd values too.
+fn crowded(s: &ChatStore) -> ConversationId {
+    let c = rich(s);
+    let leaf = s.get(c).unwrap().current_leaf;
+    let shared: Vec<u8> = (0..5_000u32).map(|i| (i * 7 % 256) as u8).collect();
+    let odd_name = TurnFile::New { name: "..\\a/ \u{7}名字 \".png ".into(), mime: "not a type".into(), bytes: vec![] };
+    let t = turn(s, c, leaf, TurnOp::Send { content: "\u{0}\u{1b} \"引号\" \\ 😀\r\n".into(), files: vec![picture(&shared), odd_name] });
+    s.append(t.reply, "kept\0 text", "thought\u{8}").unwrap();
+    let mut deep = json!(1);
+    for _ in 0..70 {
+        deep = json!([deep]);
+    }
+    s.finish(t.reply, Finish { finish_reason: Some("".into()), model: Some("http://m".into()), usage: Some(deep), ..Finish::new(Status::Failed) }).unwrap();
+    // a refused turn with the same picture, beside a good one
+    let refused = turn(s, c, Some(t.reply), TurnOp::Send { content: "no".into(), files: vec![picture(&shared), picture(&shared)] });
+    s.finish(refused.reply, Finish { finish_reason: Some("content_filter".into()), ..Finish::new(Status::Refused) }).unwrap();
+    let good = turn(s, c, Some(t.reply), TurnOp::Send { content: "yes".into(), files: vec![] });
+    let usage = json!({"tok_s": 0.1 + 0.2, "ms": 116.608_024_753_191_43, "n": u64::MAX, "tiny": 5e-324});
+    s.finish(good.reply, Finish { usage: Some(usage), finish_reason: Some("长度".into()), content: Some("fine".into()), ..Finish::new(Status::Done) }).unwrap();
+    s.add_summary(c, t.reply, "later notes", Some("small")).unwrap();
+    // a second first message, a hidden branch, and an undo after the user has moved on
+    say(s, c, None, "another beginning", "hello");
+    say(s, c, Some(good.reply), "to be hidden", "HIDDEN");
+    let hidden = s.get(c).unwrap().current_leaf.unwrap();
+    s.delete_message(c, hidden).unwrap();
+    s.select_branch(c, refused.user.unwrap()).unwrap();
+    let gone = s.delete_message(c, refused.user.unwrap()).unwrap();
+    say(s, c, Some(good.reply), "moved on", "yes");
+    s.undo_delete_message(gone.deletion).unwrap();
+    // and a reply in the middle of being written, partly not on the disk yet
+    let at = s.get(c).unwrap().current_leaf;
+    let live = turn(s, c, at, send_op("still going"));
+    s.append(live.reply, "half a", "hm").unwrap();
+    flush_due(s);
+    s.append(live.reply, " sent", "").unwrap();
+    s.append(live.reply, "ence", "").unwrap();
+    c
+}
+
+#[test]
+fn whatever_can_be_exported_comes_back_as_it_was() {
+    for from_disk in [false, true] {
+        let d = tempfile::tempdir().unwrap();
+        let s = if from_disk { open(d.path()) } else { ChatStore::temporary().unwrap() };
+        let c = crowded(&s);
+        let json = s.export_json(c).unwrap();
+        assert!(!json.contains("HIDDEN"));
+        let to = ChatStore::temporary().unwrap();
+        let new = to.import_json(json.as_bytes()).unwrap();
+        let again = to.export_json(new.id).unwrap();
+        assert_eq!(plain(&again), plain(&json));
+        assert!(again.contains("116.60802475319143"), "a number comes back to the last digit");
+        // what the page and a request get is the same too, down to the bytes of the attachments
+        let (old_leaf, new_leaf) = (s.get(c).unwrap().current_leaf.unwrap(), new.current_leaf.unwrap());
+        assert_eq!(thread_texts(&to, new.id), thread_texts(&s, c));
+        assert_eq!(thread_texts(&to, new.id).last().unwrap(), "half a sentence");
+        let parent = |s: &ChatStore, c, leaf| s.thread(c, leaf).unwrap().iter().rev().nth(1).unwrap().message.id;
+        let (one, two) = (s.path(c, parent(&s, c, old_leaf)).unwrap(), to.path(new.id, parent(&to, new.id, new_leaf)).unwrap());
+        assert_eq!((texts(&one.covered), texts(&one.messages)), (texts(&two.covered), texts(&two.messages)));
+        assert_eq!(one.summary.unwrap().content, two.summary.unwrap().content);
+        let files = |s: &ChatStore, c| -> Vec<(FileRef, Vec<u8>)> {
+            let messages = crate::tree::all_messages(&s.lock().conn, c).unwrap();
+            messages.into_iter().flat_map(|m| m.files).map(|f| (f.clone(), s.read_file(&f.hash).unwrap())).collect()
+        };
+        assert_eq!(files(&s, c), files(&to, new.id));
+        assert_eq!(files(&s, c).len(), 5);
+    }
+}
+
+#[test]
+fn a_streamed_reply_longer_than_a_message_may_be_comes_back() {
+    let s = ChatStore::temporary().unwrap();
+    let c = chat(&s, "long");
+    let t = turn(&s, c, None, send_op("q"));
+    let part = "x".repeat(MAX_TEXT_BYTES / 2 + 1);
+    s.append(t.reply, &part, "").unwrap();
+    s.append(t.reply, &part, "").unwrap();
+    s.finish(t.reply, Finish::new(Status::Done)).unwrap();
+    let new = s.import_json(s.export_json(c).unwrap().as_bytes()).unwrap();
+    assert_eq!(thread_texts(&s, new.id)[1].len(), part.len() * 2);
+    // a user message has the limit on both ways in
+    let r = s.begin_turn(TurnRequest { conversation: c, parent: Some(t.reply), expected_version: version(&s, c), op: send_op(&part.repeat(2)) });
+    assert!(matches!(r, Err(Error::Invalid(_))));
+}
+
+#[test]
+fn export_and_import_share_one_limit_to_the_byte() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let c = crowded(&s);
+    let json = s.export_json(c).unwrap();
+    let size = json.len();
+    let too_large = |limit: usize| Error::TooLarge { size: size as u64, limit: limit as u64 };
+    assert_eq!(s.export_within(c, size).unwrap(), json);
+    let new = s.import_within(json.as_bytes(), size).unwrap();
+    assert_eq!(plain(&s.export_json(new.id).unwrap()), plain(&json));
+    let (rows, stored) = (count(&s, "messages"), attachments(d.path()));
+    assert_eq!(s.export_within(c, size - 1), Err(too_large(size - 1)));
+    assert_eq!(s.import_within(json.as_bytes(), size - 1), Err(too_large(size - 1)));
+    assert_eq!((count(&s, "messages"), attachments(d.path())), (rows, stored));
+    assert_eq!(s.export_json(c).unwrap(), json, "nothing was dropped to make it fit");
+
+    // far over the limit is known from the database: the attachments are not even there to read
+    std::fs::remove_dir_all(d.path().join("chat").join("files")).unwrap();
+    assert_eq!(s.export_json(c), Err(Error::NotFound));
+    let r = s.export_within(c, 1_000);
+    assert!(matches!(r, Err(Error::TooLarge { size: s, limit: 1_000 }) if s > 6_000 && s <= size as u64), "{r:?}");
+    let labels = MarkdownLabels { user: "You".into(), assistant: "Model".into(), attachments: "Files".into() };
+    assert!(s.export_markdown(c, &labels).is_ok(), "Markdown has no attachments and no limit");
+}
+
+#[test]
+fn settings_and_usage_are_never_deeper_than_an_import_can_read() {
+    let s = ChatStore::temporary().unwrap();
+    let c = chat(&s, "deep");
+    let nested = |levels: usize| (0..levels).fold(json!(1), |v, _| json!({"a": v}));
+    s.set_settings(c, &nested(64)).unwrap();
+    assert!(matches!(s.set_settings(c, &nested(65)), Err(Error::Invalid(_))));
+    for (levels, kept) in [(64, true), (65, false), (120, false)] {
+        let t = turn(&s, c, None, send_op("q"));
+        s.finish(t.reply, Finish { usage: Some(nested(levels)), content: Some("a".into()), ..Finish::new(Status::Done) }).unwrap();
+        assert_eq!(s.thread(c, t.reply).unwrap()[1].message.usage.is_some(), kept, "{levels}");
+    }
+    let new = s.import_json(s.export_json(c).unwrap().as_bytes()).unwrap();
+    assert_eq!(new.settings, nested(64));
+}
+
+/// An undo that brings back a branch the user has left must not make it the selected one on the way to where they are.
+#[test]
+fn an_undo_keeps_the_selected_versions_on_the_way_to_the_page() {
+    let s = ChatStore::temporary().unwrap();
+    let c = chat(&s, "t");
+    let (q, a) = say(&s, c, None, "q", "a");
+    let b = turn(&s, c, Some(q), TurnOp::Regenerate).reply;
+    done(&s, b, "b");
+    let gone = s.delete_message(c, b).unwrap();
+    let (_, on) = say(&s, c, Some(a), "on", "yes");
+    s.undo_delete_message(gone.deletion).unwrap();
+    assert_eq!(s.get(c).unwrap().current_leaf, Some(on));
+    assert_eq!(s.thread(c, on).unwrap()[0].message.selected_child, Some(a));
 }
 
 #[test]
@@ -1238,7 +1385,11 @@ fn a_hostile_import_is_refused_or_made_harmless_and_never_half_saved() {
     refused("a selected child that is no child", &|v| v["messages"][0]["selected_child"] = id(3));
     refused("a summary of nothing", &|v| v["summaries"][0]["covers_to"] = json!(1));
     refused("a system message", &|v| v["messages"][0]["role"] = json!("system"));
-    refused("other bytes", &|v| v["files"][&hash] = json!("00"));
+    refused("other bytes", &|v| v["files"][&hash] = json!("b3RoZXI="));
+    refused("base64 without its padding", &|v| v["files"][&hash] = json!(v["files"][&hash].as_str().unwrap().trim_end_matches('=').to_string() + "="));
+    refused("no base64", &|v| v["files"][&hash] = json!("-_*"));
+    refused("an address as the finish reason", &|v| v["messages"][1]["finish_reason"] = json!("https://x"));
+    refused("an address as the model", &|v| v["messages"][1]["model"] = json!("https://x"));
     refused("no bytes", &|v| v["files"] = json!({}));
     refused("a wrong size", &|v| v["messages"][0]["files"][0]["size"] = json!(4_000_000_000u64));
     refused("a path for a hash", &|v| {

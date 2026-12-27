@@ -216,6 +216,9 @@ impl ChatStore {
             } else if leaf == parent {
                 // the page stands where the messages end only because these were gone
                 set_leaf(tx, id, Some(descend(tx, top)?))?;
+            } else {
+                // the user moved on: the versions on the way to where they are stay the selected ones
+                set_leaf(tx, id, leaf)?;
             }
             bump(tx, id, false)?;
             live_conversation(tx, id)

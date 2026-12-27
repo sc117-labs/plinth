@@ -8,13 +8,14 @@ use serde_json::Value;
 /// The largest attachment. The page's own limits (`plinth_engines::attachments`) are lower; this one is the store's.
 pub const MAX_FILE_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_FILES_PER_MESSAGE: usize = 32;
-/// The longest message, thinking or summary, in bytes.
+/// The longest user message or summary, in bytes. A reply has no limit of its own: what a model wrote is kept.
 pub const MAX_TEXT_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_TITLE_CHARS: usize = 500;
 pub const MAX_QUERY_CHARS: usize = 500;
-/// The largest JSON export that is read back, in bytes (attachments are hex, so two bytes each).
-pub const MAX_IMPORT_BYTES: usize = 512 * 1024 * 1024;
-pub const MAX_IMPORT_MESSAGES: usize = 100_000;
+/// The largest JSON export, in bytes, for writing and for reading back: whatever can be exported can be imported.
+pub const MAX_TRANSFER_BYTES: usize = 512 * 1024 * 1024;
+/// How deep settings and usage may be nested. serde_json reads 128 levels, and an export puts them a few levels down.
+const MAX_JSON_DEPTH: usize = 64;
 
 macro_rules! id {
     ($(#[$doc:meta])* $name:ident) => {
@@ -178,6 +179,15 @@ pub(crate) fn reject_secrets(value: &Value) -> Result<()> {
         Value::Object(map) => map.iter().try_for_each(|(name, v)| if secret_name(name) { Err(Error::SecretField) } else { reject_secrets(v) }),
         Value::Array(list) => list.iter().try_for_each(reject_secrets),
         _ => Ok(()),
+    }
+}
+
+/// Checked before anything else walks the value, and never deeper than the limit itself.
+fn nested_within(value: &Value, levels: usize) -> bool {
+    match value {
+        Value::Object(map) => levels > 0 && map.values().all(|v| nested_within(v, levels - 1)),
+        Value::Array(list) => levels > 0 && list.iter().all(|v| nested_within(v, levels - 1)),
+        _ => true,
     }
 }
 
@@ -419,10 +429,17 @@ pub(crate) fn text(s: &str) -> Result<()> {
     if s.len() > MAX_TEXT_BYTES { Err(Error::Invalid("the text is too long")) } else { Ok(()) }
 }
 
+/// What a service says about a reply, when it is a plain name. It may say anything, and none of it is worth the reply: an odd
+/// value is stored as none. The import refuses it, so it must not get into the database either.
+pub(crate) fn reported(s: Option<String>) -> Option<String> {
+    s.filter(|s| label(s).is_ok())
+}
+
 /// Settings as text for the database: an object without secrets.
 pub(crate) fn settings_json(v: &Value) -> Result<String> {
     match v {
         Value::Null => Ok("{}".into()),
+        Value::Object(_) if !nested_within(v, MAX_JSON_DEPTH) => Err(Error::Invalid("the settings are nested too deep")),
         Value::Object(_) => reject_secrets(v).map(|()| v.to_string()),
         _ => Err(Error::Invalid("the settings are not an object")),
     }
@@ -433,9 +450,9 @@ pub(crate) fn target_json(t: Option<Target>) -> Result<Option<String>> {
 }
 
 /// What a service reports about a finished reply. A field named like a secret is left out rather than refused: an odd field in
-/// the numbers must not cost the user the reply they belong to.
+/// the numbers must not cost the user the reply they belong to. Numbers nested without end are left out altogether.
 pub(crate) fn usage_json(v: Option<&Value>) -> Option<String> {
-    v.map(|v| {
+    v.filter(|v| !v.is_null() && nested_within(v, MAX_JSON_DEPTH)).map(|v| {
         let mut v = v.clone();
         drop_secrets(&mut v);
         v.to_string()

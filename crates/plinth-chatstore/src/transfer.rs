@@ -7,6 +7,8 @@ use crate::model::*;
 use crate::store::{insert_conversation, ChatStore};
 use crate::tree::*;
 use crate::turns::{insert_message, insert_summary};
+use base64::prelude::{Engine, BASE64_STANDARD};
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::cmp::Reverse;
@@ -29,7 +31,7 @@ struct Export {
     settings: Value,
     messages: Vec<ExportMessage>,
     summaries: Vec<ExportSummary>,
-    /// The bytes of the attachments in hex, by their SHA-256.
+    /// The bytes of the attachments in standard base64 with padding, by their SHA-256.
     files: BTreeMap<String, String>,
 }
 
@@ -63,15 +65,22 @@ struct ExportSummary {
 
 impl ChatStore {
     /// The whole conversation, every branch and every attachment, as JSON that [`import_json`](Self::import_json) reads back.
+    /// One that could not be read back because of its size is [`Error::TooLarge`] and never written.
     pub fn export_json(&self, id: ConversationId) -> Result<String> {
+        self.export_within(id, MAX_TRANSFER_BYTES)
+    }
+
+    pub(crate) fn export_within(&self, id: ConversationId, limit: usize) -> Result<String> {
         let inner = self.lock();
         let c = live_conversation(&inner.conn, id)?;
+        // before a text or an attachment is read into memory
+        within(least_size(&inner.conn, id)?, limit)?;
         let mut messages = all_messages(&inner.conn, id)?;
         inner.add_pending(&mut messages);
         let mut files = BTreeMap::new();
         for f in messages.iter().flat_map(|m| &m.files) {
             if !files.contains_key(&f.hash) {
-                files.insert(f.hash.clone(), hex::encode(inner.files.read(&f.hash)?));
+                files.insert(f.hash.clone(), BASE64_STANDARD.encode(inner.files.read(&f.hash)?));
             }
         }
         let export = Export {
@@ -91,7 +100,9 @@ impl ChatStore {
                 .collect(),
             files,
         };
-        serde_json::to_string(&export).map_err(|_| Error::Invalid("the conversation cannot be written as JSON"))
+        let json = serde_json::to_string(&export).map_err(|_| Error::Invalid("the conversation cannot be written as JSON"))?;
+        within(json.len() as u64, limit)?;
+        Ok(json)
     }
 
     /// The current branch as Markdown: the title, then who said what. Attachments are named, not included.
@@ -125,9 +136,11 @@ impl ChatStore {
     /// Reads an export into a new conversation, with new ids for everything. Its target is kept only to show
     /// ([`Conversation::imported_target`]): the user picks one here before anything can be sent. Nothing is saved on an error.
     pub fn import_json(&self, json: &[u8]) -> Result<Conversation> {
-        if json.len() > MAX_IMPORT_BYTES {
-            return Err(Error::Invalid("the import is too large"));
-        }
+        self.import_within(json, MAX_TRANSFER_BYTES)
+    }
+
+    pub(crate) fn import_within(&self, json: &[u8], limit: usize) -> Result<Conversation> {
+        within(json.len() as u64, limit)?;
         // the reason serde gives can quote the text, so it is dropped
         let import: Export = serde_json::from_slice(json).map_err(|_| Error::Invalid("the import is not a Plinth chat export"))?;
         if import.format != FORMAT || import.version != FORMAT_VERSION {
@@ -197,8 +210,10 @@ impl From<Message> for ExportMessage {
 impl ExportMessage {
     /// The message as it may be stored: every field within its limits, no reply that is still "being written".
     fn checked(self) -> Result<Message> {
-        text(&self.content)?;
-        text(&self.thinking)?;
+        // a reply may be as long as the file allows, as it may when it is streamed
+        if self.role == Role::User {
+            text(&self.content)?;
+        }
         self.model.as_deref().map(label).transpose()?;
         self.finish_reason.as_deref().map(label).transpose()?;
         if self.files.len() > MAX_FILES_PER_MESSAGE {
@@ -223,6 +238,27 @@ impl ExportMessage {
     }
 }
 
+fn within(size: u64, limit: usize) -> Result<()> {
+    let limit = limit as u64;
+    if size > limit { Err(Error::TooLarge { size, limit }) } else { Ok(()) }
+}
+
+fn base64_len(bytes: usize) -> usize {
+    bytes.div_ceil(3) * 4
+}
+
+/// What an export has at the very least: each attachment once as base64, and the texts without quotes and escapes.
+fn least_size(c: &Connection, conversation: ConversationId) -> Result<u64> {
+    let size: i64 = c.query_row(
+        "SELECT (SELECT coalesce(sum((size + 2) / 3 * 4), 0) FROM (SELECT DISTINCT f.hash, f.size FROM messages m JOIN message_files f ON f.message_id = m.id
+                    WHERE m.conversation_id = ?1 AND m.deletion_id IS NULL))
+              + (SELECT coalesce(sum(octet_length(content) + octet_length(thinking)), 0) FROM messages WHERE conversation_id = ?1 AND deletion_id IS NULL)",
+        [conversation],
+        |r| r.get(0),
+    )?;
+    Ok(size as u64)
+}
+
 /// A time of an import: never before 1970 and never after now.
 fn time(ms: i64) -> i64 {
     ms.clamp(0, crate::now_ms())
@@ -231,9 +267,6 @@ fn time(ms: i64) -> i64 {
 /// The order to write the messages in: parents first, otherwise by their old ids. A missing parent, a repeated id or a cycle is
 /// refused: a message on a cycle never becomes ready.
 fn parents_first(messages: &[ExportMessage]) -> Result<Vec<usize>> {
-    if messages.len() > MAX_IMPORT_MESSAGES {
-        return Err(Error::Invalid("the import has too many messages"));
-    }
     let mut ids = HashMap::with_capacity(messages.len());
     let mut under: HashMap<MessageId, Vec<usize>> = HashMap::new();
     let mut ready = BinaryHeap::new();
@@ -274,8 +307,8 @@ fn check_files(import: &Export) -> Result<HashMap<String, Vec<u8>>> {
     let mut files: HashMap<String, Vec<u8>> = HashMap::new();
     for f in import.messages.iter().flat_map(|m| &m.files) {
         if !files.contains_key(&f.hash) {
-            let data = import.files.get(&f.hash).filter(|d| is_hash(&f.hash) && d.len() <= MAX_FILE_BYTES * 2).ok_or(BAD)?;
-            let bytes = hex::decode(data).map_err(|_| BAD)?;
+            let data = import.files.get(&f.hash).filter(|d| is_hash(&f.hash) && d.len() <= base64_len(MAX_FILE_BYTES)).ok_or(BAD)?;
+            let bytes = BASE64_STANDARD.decode(data).map_err(|_| BAD)?;
             if sha256(&bytes) != f.hash {
                 return Err(BAD);
             }

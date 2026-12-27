@@ -34,6 +34,10 @@ pub enum Error {
     NoTarget,
     #[error("a field that may hold a secret is not stored in the chat database")]
     SecretField,
+    /// A JSON export that is, or would be, larger than what can be read back. Nothing is cut short to make it fit. For an export
+    /// that is given up before it is written, `size` is what its text and attachments alone would take.
+    #[error("the conversation takes {size} bytes as a file; the limit is {limit}")]
+    TooLarge { size: u64, limit: u64 },
     #[error("not accepted: {0}")]
     Invalid(&'static str),
     #[error("the chat database refused the operation (code {0})")]

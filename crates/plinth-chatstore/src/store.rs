@@ -253,11 +253,7 @@ impl Inner {
         if end.status == Status::Generating {
             return Err(Error::Invalid("a finished reply is not still being written"));
         }
-        for s in [&end.content, &end.thinking].into_iter().flatten() {
-            text(s)?;
-        }
-        // a service may name its model any way it likes; an odd name must not cost the user the reply
-        let model = end.model.filter(|m| label(m).is_ok());
+        let (model, finish_reason) = (reported(end.model), reported(end.finish_reason));
         let usage = usage_json(end.usage.as_ref());
         let (content, thinking) = self.pending.get(&reply).map_or_else(Default::default, |p| (p.content.clone(), p.thinking.clone()));
         let version = self.write(|tx, _| {
@@ -265,7 +261,7 @@ impl Inner {
             tx.execute(
                 "UPDATE messages SET status = ?2, content = coalesce(?3, content || ?4), thinking = coalesce(?5, thinking || ?6),
                      model = coalesce(?7, model), usage = ?8, finish_reason = ?9, updated_at = ?10 WHERE id = ?1",
-                params![reply, end.status, end.content, content, end.thinking, thinking, model, usage, end.finish_reason, now_ms()],
+                params![reply, end.status, end.content, content, end.thinking, thinking, model, usage, finish_reason, now_ms()],
             )?;
             if end.status == Status::Refused {
                 tx.execute(
