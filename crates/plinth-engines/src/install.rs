@@ -1979,6 +1979,13 @@ mod tests {
         }
     }
 
+    /// Generous upper bound for cancellation to return from a final-move wait. The uncancelled
+    /// in-use retry waits `crate::fsretry::SETTLE` (5 s), so returning under 4 s still proves that
+    /// cancellation took effect instead of waiting out the original timeout, with room for a
+    /// loaded CI runner (a Windows CI run took 682 ms where the old 450 ms bound failed).
+    #[cfg(windows)]
+    const FINAL_MOVE_CANCEL_RETURN_LIMIT: std::time::Duration = std::time::Duration::from_secs(4);
+
     /// A deterministic gate for the final-move cancellation tests, with no timed fixture sleeps.
     ///
     /// The fixture opens a real file handle before the final move. Once the finish/body step arms this
@@ -2532,10 +2539,15 @@ mod tests {
         let poll_latency = sink.last_poll_at().duration_since(set_at);
         let return_latency = call_returned_at.duration_since(set_at);
         assert!(
-            return_latency < std::time::Duration::from_millis(450),
-            "cancellation did not return from the install promptly: set-to-last-poll {poll_latency:?}, set-to-call-return {return_latency:?}, whole {elapsed:?}"
+            return_latency < FINAL_MOVE_CANCEL_RETURN_LIMIT,
+            "cancellation did not return from the install before {FINAL_MOVE_CANCEL_RETURN_LIMIT:?} (the uncancelled in-use retry timeout is {:?}): set-to-last-poll {poll_latency:?}, set-to-call-return {return_latency:?}, whole {elapsed:?}",
+            crate::fsretry::SETTLE
         );
-        assert!(elapsed < std::time::Duration::from_millis(450), "cancellation did not finish the whole call promptly: set-to-last-poll {poll_latency:?}, set-to-call-return {return_latency:?}, whole {elapsed:?}");
+        assert!(
+            elapsed < FINAL_MOVE_CANCEL_RETURN_LIMIT,
+            "cancellation did not finish the whole call before {FINAL_MOVE_CANCEL_RETURN_LIMIT:?} (the uncancelled in-use retry timeout is {:?}): set-to-last-poll {poll_latency:?}, set-to-call-return {return_latency:?}, whole {elapsed:?}",
+            crate::fsretry::SETTLE
+        );
         eprintln!("cancellation timing: set-to-last-poll={poll_latency:?}, set-to-call-return={return_latency:?}, whole={elapsed:?}");
         assert!(!dest.exists(), "nothing may be published after cancellation");
         assert!(lib.downloads_dir().join("test-poly-engine.zip").is_file(), "the archive is kept for a retry after cancellation");
@@ -2617,8 +2629,9 @@ mod tests {
         let poll_latency = sink.last_poll_at().duration_since(set_at);
         let return_latency = call_returned_at.duration_since(set_at);
         assert!(
-            return_latency < std::time::Duration::from_millis(450),
-            "cancellation did not return from the install promptly: set-to-last-poll {poll_latency:?}, set-to-call-return {return_latency:?}, whole {elapsed:?}"
+            return_latency < FINAL_MOVE_CANCEL_RETURN_LIMIT,
+            "cancellation did not return from the retry wait before {FINAL_MOVE_CANCEL_RETURN_LIMIT:?} (the uncancelled in-use retry timeout is {:?}): set-to-last-poll {poll_latency:?}, set-to-call-return {return_latency:?}, whole {elapsed:?}",
+            crate::fsretry::SETTLE
         );
         eprintln!("competing-target cancellation timing: set-to-last-poll={poll_latency:?}, set-to-call-return={return_latency:?}, whole={elapsed:?}");
         holder.join().unwrap();
@@ -2682,10 +2695,15 @@ mod tests {
         let poll_latency = sink.last_poll_at().duration_since(set_at);
         let return_latency = call_returned_at.duration_since(set_at);
         assert!(
-            return_latency < std::time::Duration::from_millis(450),
-            "component cancellation did not return from the call promptly: set-to-last-poll {poll_latency:?}, set-to-call-return {return_latency:?}, whole {elapsed:?}"
+            return_latency < FINAL_MOVE_CANCEL_RETURN_LIMIT,
+            "component cancellation did not return from the call before {FINAL_MOVE_CANCEL_RETURN_LIMIT:?} (the uncancelled in-use retry timeout is {:?}): set-to-last-poll {poll_latency:?}, set-to-call-return {return_latency:?}, whole {elapsed:?}",
+            crate::fsretry::SETTLE
         );
-        assert!(elapsed < std::time::Duration::from_millis(450), "component cancellation did not finish the whole call promptly: set-to-last-poll {poll_latency:?}, set-to-call-return {return_latency:?}, whole {elapsed:?}");
+        assert!(
+            elapsed < FINAL_MOVE_CANCEL_RETURN_LIMIT,
+            "component cancellation did not finish the whole call before {FINAL_MOVE_CANCEL_RETURN_LIMIT:?} (the uncancelled in-use retry timeout is {:?}): set-to-last-poll {poll_latency:?}, set-to-call-return {return_latency:?}, whole {elapsed:?}",
+            crate::fsretry::SETTLE
+        );
         eprintln!("component cancellation timing: set-to-last-poll={poll_latency:?}, set-to-call-return={return_latency:?}, whole={elapsed:?}");
         assert!(!dest.exists(), "nothing may be published after component cancellation");
         holder.join().unwrap();

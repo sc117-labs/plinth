@@ -505,6 +505,14 @@ fn a_truncated_journal_is_left_alone() {
 #[test]
 fn with_an_empty_table_an_unknown_journal_is_reported_and_never_replayed() {
     let f = fx();
+    // Keep this fixture's lock files inside its own temporary library instead of relying on a shared test
+    // lock folder. A lock file is named from the model's identity (device + inode on Linux); in the old
+    // process-wide throwaway folder, Linux could hand a deleted temp file's inode to this fixture's model
+    // while another test still held that lock name, so recovery refused the untouched fixture with "is in
+    // use: a start is loading or running it" although no start existed. Per-thread hook folders isolate
+    // parallel tests; scoping this fixture to its own folder makes this test independent of that hook and
+    // removes the folder with the temp library.
+    plinth_runtime::filelock::test_hooks::use_lock_dir_on_this_thread(f._dir.path().join("locks"));
     let (patch, _) = write_valid_journal(&f);
     patch_one_range(&patch, &f.path);
     let patched = std::fs::read(&f.path).unwrap();
