@@ -1,0 +1,573 @@
+// The saved conversations on the chat page: the list, switching, streaming into the right one, undo, and every state in which
+// nothing can be sent or saved.
+//
+// The real chat page runs on the small DOM of mini-dom.mjs; fake-chats.mjs stands in for the backend and follows the rules of
+// README.md ("Saved conversations"). Looks, focus, the drawer, real scrolling and speed: tools/proof-chats.mjs.
+// Run: node --test tools/test-chats.mjs
+import assert from 'node:assert/strict';
+import { beforeEach, test } from 'node:test';
+import { chatPage, gate, MODEL, TARGET } from './chat-harness.mjs';
+
+const h = await chatPage();
+const { S, chat, chats, fake, $, settle, act } = h;
+const DAY = 86_400_000;
+
+beforeEach(async () => {
+  // a fresh backend and a fresh page for every test
+  fake.reset();
+  for (const u of chats.undos.splice(0)) clearTimeout(u.timer);
+  chats.list.items.length = chats.temporary.length = 0;
+  Object.assign(chats.list, { next: null, loading: false, loaded: false, error: null });
+  Object.assign(chats.search, { query: '', items: [], next: null, loading: false, error: null });
+  Object.assign(chats.store, { status: null, asking: null, seen: new Set() });
+  chats.live.clear();
+  S.instance = { ...MODEL };
+  chats.start();
+  Object.assign(S.chat, { draft: '', attachments: [], error: null, temporary: false });
+  chat.render();
+  await settle();
+});
+
+/* ---------- a conversation is made, saved and found again ---------- */
+
+test('the first message makes the conversation, named after its first words, and sends with its version', async () => {
+  await h.say('  # Plan a trip\nto the sea  ');
+  const [made] = h.calls('chats_create'), [sent] = h.calls('chats_send');
+  assert.deepEqual(made, { title: 'Plan a trip', target: { kind: 'local' }, temporary: false });
+  assert.deepEqual(Object.keys(sent).sort(), ['content', 'files', 'id', 'parent', 'version'], 'no history, no target, no address');
+  assert.deepEqual([sent.parent, sent.version, sent.content], [null, 1, '  # Plan a trip\nto the sea  ']);
+  fake.delta(sent.id, 'Sure.');
+  fake.end(sent.id);
+  h.flush();
+  assert.deepEqual(h.texts(), ['  # Plan a trip\nto the sea  ', 'Sure.']);
+  assert.equal($('#h-chat').textContent, 'Plan a trip');
+  assert.deepEqual(h.rows(), ['Today', 'Plan a trip']);
+  await h.say('And then?');
+  const again = h.calls('chats_send')[1];
+  assert.deepEqual([again.id, again.parent, again.version], [sent.id, 2, 3], 'the reply before it, and the version the last event brought');
+});
+
+test('a long first line is cut for the title, and a message of files only is named after the first', async () => {
+  assert.equal([...chats.titleOf('字'.repeat(60))].length, 41);
+  assert.equal(chats.titleOf('', [{ name: 'notes.txt' }]), 'notes.txt');
+});
+
+test('a command that fails leaves nothing behind: the words are back in the composer and no empty conversation is kept', async () => {
+  fake.fail.chats_send = 'chat_store_disk_full';
+  await h.say('keep these words');
+  assert.deepEqual(h.texts(), []);
+  assert.equal($('#chat-in').value, 'keep these words');
+  assert.match($('#chat-part-notes').textContent, /The disk is full/);
+  assert.deepEqual(chats.list.items, []);
+  assert.equal(h.calls('chats_delete').length, 1);
+  await h.say('keep these words');
+  assert.equal(h.calls('chats_send').length, 2);
+  assert.deepEqual(h.texts(), ['keep these words', '']);
+});
+
+test('a first message that fails while the person looks elsewhere waits in the new chat, with the reason', async () => {
+  const c = fake.seed({ title: 'T', target: TARGET, turns: [['q', 'a']] });
+  const g = gate();
+  fake.hold.chats_send = g.wait;
+  fake.fail.chats_send = 'chat_store_disk_full';
+  await h.say('do not lose me');
+  await chats.open(c.id);
+  g.open();
+  await settle();
+  assert.deepEqual(h.texts(), ['q', 'a']);
+  assert.equal($('#chat-in').value, '');
+  await act('chats-new');
+  assert.equal($('#chat-in').value, 'do not lose me');
+  assert.match($('#chat-part-notes').textContent, /The disk is full/);
+});
+
+test('a reply goes on while another page is open, and is there on the way back', async () => {
+  const c = await h.open([['q', 'a']]);
+  await h.say('go');
+  fake.delta(c.id, 'one ');
+  h.flush();
+  chat.destroy();
+  h.view.hidden = true;
+  fake.delta(c.id, 'two');
+  h.flush();
+  assert.equal(h.texts().at(-1), 'one', 'a hidden page is not drawn');
+  fake.end(c.id);
+  h.view.hidden = false;
+  chat.render();
+  assert.equal(h.texts().at(-1), 'one two');
+  assert.equal(S.chat.busy, false);
+});
+
+/* ---------- events in any order ---------- */
+
+test('events that come before the answer of their command are kept and applied once', async () => {
+  const g = gate();
+  const real = fake.chats_send.bind(fake);
+  // the backend answers late: by then the reply has begun, and ended
+  fake.chats_send = (req) => { const turn = real(req); fake.delta(req.id, 'Early '); fake.delta(req.id, 'words.'); fake.end(req.id); return g.wait.then(() => turn); };
+  try {
+    await h.say('hi');
+    assert.deepEqual(h.texts(), ['hi', '']);
+    g.open();
+    await settle();
+  } finally { delete fake.chats_send; }
+  assert.deepEqual(h.texts(), ['hi', 'Early words.']);
+  assert.equal(S.chat.busy, false);
+  assert.equal(S.chat.version, fake.conversations.get(S.chat.cid).version);
+});
+
+test('a reply goes on in its own conversation while another one is open, and is there on the way back', async () => {
+  const a = await h.open([['old', 'answer']], { title: 'A' });
+  await h.say('question for A');
+  fake.delta(a.id, 'one ');
+  const b = await h.open([['other', 'thing']], { title: 'B' });
+  fake.delta(a.id, 'two ');
+  h.flush();
+  assert.deepEqual(h.texts(), ['other', 'thing'], 'nothing of A is on the page of B');
+  assert.ok($(`.chat-row-main[data-id="${a.id}"]`).textContent.includes('Writing'));
+  assert.equal($('#chat-send').dataset.action, 'chat-send', 'B is free');
+  await h.say('question for B');
+  fake.delta(b.id, 'for B');
+  fake.delta(a.id, 'three');
+  fake.end(a.id);
+  h.flush();
+  assert.deepEqual(h.texts(), ['other', 'thing', 'question for B', 'for B']);
+  await act('chats-open', $(`.chat-row-main[data-id="${a.id}"]`));
+  assert.deepEqual(h.texts(), ['old', 'answer', 'question for A', 'one two three']);
+  assert.equal($(`.chat-row-main[data-id="${a.id}"]`).textContent.includes('Writing'), false);
+});
+
+test('events with another request, another reply or no known conversation change nothing', async () => {
+  const c = await h.open([['q', 'a']]);
+  await h.say('next');
+  fake.delta(c.id, 'right');
+  const run = fake.running.get(c.id);
+  const send = (more) => fake.emit('chat://delta', { id: run.request, conversation: c.id, reply: run.reply, done: false, delta: 'WRONG', thinking: '', at: { delta: 5, thinking: 0 }, ...more });
+  send({ id: 'turn-999' });
+  send({ reply: 2 });
+  send({ conversation: 4711 });
+  fake.emit('chats://saved', { conversation: 4711, reply: 1, version: 9 });
+  h.flush();
+  assert.deepEqual(h.texts(), ['q', 'a', 'next', 'right']);
+});
+
+test('a page that loads while a reply is written takes up exactly where the loaded text ends', async () => {
+  const c = fake.seed({ title: 'T', target: TARGET, turns: [['q', 'a']] });
+  await fake.handle('chats_send', { id: c.id, parent: 2, version: 1, content: 'more', files: [] });
+  fake.delta(c.id, '一二', { tell: false });
+  const g = gate();
+  fake.hold.chats_get = g.wait;
+  const opening = chats.open(c.id);
+  await settle();
+  // the backend writes first and tells then: these words are in what is loaded, and in an event as well
+  fake.delta(c.id, '三四');
+  fake.delta(c.id, '五');
+  g.open();
+  await opening;
+  fake.delta(c.id, '六');
+  h.flush();
+  assert.equal(h.texts().at(-1), '一二三四五六');
+  assert.equal($('#chat-send').dataset.action, 'chat-stop');
+  // an event that was told twice, or late, adds nothing
+  fake.emit('chat://delta', { id: fake.running.get(c.id).request, conversation: c.id, reply: 4, done: false, delta: '五', thinking: '', at: { delta: 4, thinking: 0 } });
+  fake.end(c.id);
+  h.flush();
+  assert.equal(h.texts().at(-1), '一二三四五六');
+});
+
+test('an event that was lost is noticed, and the conversation is read again', async () => {
+  const c = await h.open([['q', 'a']]);
+  await h.say('go');
+  fake.delta(c.id, 'one ');
+  fake.delta(c.id, 'two ', { tell: false });
+  fake.delta(c.id, 'three');
+  await settle();
+  assert.equal(h.texts().at(-1), 'one two three');
+  assert.equal(h.calls('chats_get').length, 2);
+});
+
+test('drafts and staged files belong to their conversation', async () => {
+  const a = await h.open([['q', 'a']], { title: 'A' });
+  h.type('draft of A');
+  const file = { kind: 'text', name: 'a.txt', size: 1, mime: 'text/plain', url: 'data:text/plain;base64,YQ==' };
+  S.chat.attachments = [file];
+  await h.open([['q', 'b']], { title: 'B' });
+  assert.equal($('#chat-in').value, '');
+  assert.equal($('#chat-attach-area').children.length, 0);
+  h.type('draft of B');
+  await act('chats-open', $(`.chat-row-main[data-id="${a.id}"]`));
+  assert.equal($('#chat-in').value, 'draft of A');
+  assert.ok($('#chat-attach-area').textContent.includes('a.txt'));
+  await act('chat-send');
+  assert.deepEqual(h.calls('chats_send').at(-1).files, [{ name: 'a.txt', mime: 'text/plain', data: 'YQ==' }]);
+  await act('chats-new');
+  assert.equal($('#chat-in').value, '');
+});
+
+test('chat_changed reads the conversation again, keeps the words and does not send them by itself', async () => {
+  const c = await h.open([['q', 'a']]);
+  // changed elsewhere, which this page has not heard of
+  fake.change(c.id, { title: 'Renamed elsewhere' });
+  await h.say('my words');
+  assert.equal(h.calls('chats_send').length, 1);
+  assert.deepEqual(h.texts(), ['q', 'a']);
+  assert.equal($('#chat-in').value, 'my words');
+  assert.equal($('#h-chat').textContent, 'Renamed elsewhere');
+  assert.match($('#chat-part-notes').textContent, /The conversation has changed/);
+  await act('chat-send');
+  assert.equal(h.calls('chats_send').length, 2);
+  assert.deepEqual(h.texts(), ['q', 'a', 'my words', '']);
+  assert.equal($('#chat-part-notes').textContent.trim(), '');
+});
+
+test('Stop ends the reply that is being written, also when it is pressed before the command has answered', async () => {
+  const c = await h.open([['q', 'a']]);
+  const g = gate();
+  fake.hold.chats_send = g.wait;
+  await h.say('long one');
+  await act('chat-stop');
+  assert.equal(h.calls('chat_cancel').length, 0);
+  g.open();
+  await settle();
+  assert.deepEqual(h.calls('chat_cancel'), [{ id: 'turn-1' }]);
+  assert.equal(S.chat.busy, false);
+  assert.equal(fake.running.has(c.id), false);
+  assert.ok($('.msg-tail').textContent.includes('stopped'));
+});
+
+test('a reply that failed can be asked for again, with its error in words', async () => {
+  const c = await h.open([['q', 'a']]);
+  await h.say('go');
+  fake.end(c.id, 'failed', { error: { code: 'chat_failed', params: { status: 500 }, next: [{ key: 'act.retry', action: 'retry' }] } });
+  h.flush();
+  assert.ok($('#chat-part-notes [data-action="chat-retry"]'));
+  await act('chat-retry');
+  assert.deepEqual(h.calls('chats_regenerate'), [{ id: c.id, parent: 3, version: 3 }]);
+  fake.delta(c.id, 'worked');
+  fake.end(c.id);
+  h.flush();
+  assert.deepEqual(h.texts(), ['q', 'a', 'go', 'worked']);
+});
+
+test('a refused message says so, gives its words back, and is not part of the next', async () => {
+  const c = await h.open([['q', 'a']]);
+  await h.say('look at this');
+  fake.end(c.id, 'refused', { sent: false, error: { code: 'chat_vision_required', params: { model: 'm' } } });
+  h.flush();
+  assert.ok($('.msg.refused').textContent.includes('Not sent'));
+  assert.equal($('#chat-in').value, 'look at this');
+});
+
+/* ---------- saving ---------- */
+
+test('a reply that cannot be saved says so until it is, and the conversation waits for it', async () => {
+  const c = await h.open([['q', 'a']]);
+  await h.say('go');
+  fake.delta(c.id, 'all of it');
+  fake.endUnsaved(c.id);
+  h.flush();
+  const notes = () => $('#chat-part-notes').textContent;
+  assert.match(notes(), /The last reply is not saved yet/);
+  assert.match(notes(), /The disk is full/);
+  assert.equal(h.texts().at(-1), 'all of it');
+  h.type('next question');
+  await act('chat-send');
+  assert.equal(h.calls('chats_send').length, 1, 'the backend would refuse it');
+  assert.equal($('#chat-in').value, 'next question', 'and the words stay');
+  // looking at it again meanwhile does not make it look unfinished
+  await chats.load(S.chat);
+  h.flush();
+  assert.match(notes(), /not saved yet/);
+  assert.equal($('.msg.live'), null);
+  fake.saved(c.id);
+  h.flush();
+  assert.equal(notes().trim(), '');
+  await act('chat-send');
+  assert.equal(h.calls('chats_send').at(-1).version, 3);
+});
+
+/* ---------- the list ---------- */
+
+test('the list has pinned, today and earlier, page after page, with nothing twice', async () => {
+  const now = Date.now();
+  for (let i = 0; i < 120; i++) fake.seed({ title: `C${i}`, target: TARGET, updated_at: now - 2 * DAY - i * 1000 });
+  fake.seed({ title: 'Old but pinned', pinned: true, target: TARGET, updated_at: now - 90 * DAY });
+  fake.seed({ title: 'Just now', target: TARGET, updated_at: now });
+  chats.list.loaded = false;
+  await chats.more();
+  h.flush();
+  assert.deepEqual(h.rows().slice(0, 6), ['Pinned', 'Old but pinned', 'Today', 'Just now', 'Earlier', 'C0']);
+  assert.equal(chats.list.items.length, 50);
+  // one from a page that is not read yet is used: it moves up, and does not come again with its page
+  const late = [...fake.conversations.values()].find((c) => c.title === 'C100');
+  await chats.open(late.id);
+  await h.say('hello');
+  fake.end(late.id);
+  h.flush();
+  assert.equal(h.rows()[3], 'C100');
+  await chats.more();
+  await chats.more();
+  await chats.more();
+  h.flush();
+  const titles = h.rows().filter((t) => /^C\d+$/.test(t));
+  assert.equal(titles.length, 120);
+  assert.equal(new Set(titles).size, 120);
+  assert.equal(h.calls('chats_list').at(-1).after.id > 0, true);
+});
+
+test('a title and a pin are changed from the menu, and neither makes the next message fail', async () => {
+  const c = await h.open([['q', 'a']]);
+  chat.actions['chats-menu']($(`.chat-row [data-action="chats-menu"][data-id="${c.id}"]`) || $('#chat-title-menu'));
+  await act('chats-pin', $('#chat-menu').querySelector('[data-action="chats-pin"]'));
+  assert.deepEqual(h.rows(), ['Pinned', 'T']);
+  chat.actions['chats-menu']($('#chat-title-menu'));
+  await act('chats-rename', $('#chat-menu').querySelector('[data-action="chats-rename"]'));
+  const field = $('#chat-rename');
+  field.value = '  <b>New</b>   name ';
+  chat.onInput({ target: field });
+  chat.onKey({ key: 'Enter', target: field, preventDefault() {} });
+  await settle();
+  assert.equal(c.title, '<b>New</b> name');
+  assert.equal($('#h-chat').textContent, '<b>New</b> name');
+  assert.equal($('#h-chat').children.length, 0, 'a title is text, whatever is in it');
+  await h.say('still works');
+  assert.equal(h.calls('chats_send')[0].version, 3);
+});
+
+test('a conversation is deleted at once and can be brought back with its draft, for as long as the backend can', async () => {
+  const c = await h.open([['q', 'a']]);
+  h.type('unsent');
+  chat.actions['chats-menu']($('#chat-title-menu'));
+  await act('chats-delete', $('#chat-menu').querySelector('[data-action="chats-delete"]'));
+  assert.deepEqual(h.rows(), ['No conversations yet. The first message starts one.']);
+  assert.equal($('#h-chat').textContent, 'New chat');
+  assert.ok($('#chat-undos').textContent.includes('Deleted "T"'));
+  await act('chats-undo', $('#chat-undos').querySelector('button'));
+  assert.deepEqual(h.rows(), ['Today', 'T']);
+  assert.deepEqual(h.texts(), ['q', 'a']);
+  assert.equal($('#chat-in').value, 'unsent');
+  assert.equal($('#chat-undos').children.length, 0);
+  // the offer goes when the time is up
+  fake.undoMs = 320;
+  try {
+    await chats.remove(c.id);
+    h.flush();
+    assert.equal($('#chat-undos').children.length, 1);
+    await new Promise((r) => setTimeout(r, 60));
+    h.flush();
+    assert.equal($('#chat-undos').children.length, 0);
+  } finally { fake.undoMs = 10_000; }
+});
+
+test('deleting a conversation that is being answered stops it, and its last words go nowhere', async () => {
+  const c = await h.open([['q', 'a']]);
+  await h.say('go');
+  fake.delta(c.id, 'half');
+  await chats.remove(c.id);
+  h.flush();
+  assert.deepEqual(h.texts(), []);
+  assert.equal(chats.live.size, 0);
+  await act('chats-undo', $('#chat-undos').querySelector('button'));
+  assert.deepEqual(h.texts(), ['q', 'a', 'go', 'half']);
+  assert.equal(S.chat.busy, false);
+});
+
+/* ---------- search ---------- */
+
+test('search shows the words where they are, and opens the message, also when it is in another version', async () => {
+  const c = fake.seed({ title: 'Trip', target: TARGET, turns: [['where', 'the <i>first</i> Answer'], ['x', 'y']] });
+  const other = fake.add(c, 1, 'assistant', 'the second one');
+  fake.seed({ title: 'first things', target: TARGET, turns: [['nothing', 'here']] });
+  assert.equal(c.current_leaf, other.id);
+  await chats.find('FIRST');
+  h.flush();
+  assert.deepEqual(h.rows(), ['first things', 'Trip']);
+  const [title, message] = $('#chat-rows').children;
+  assert.equal(title.querySelector('mark'), null, 'a title that matches is the row itself');
+  assert.equal(message.querySelector('mark').textContent, 'first');
+  assert.ok(message.querySelector('.chat-row-sub').textContent.includes('the <i>first</i> Answer'), 'found text is text');
+  await act('chats-open', message.querySelector('.chat-row-main'));
+  assert.deepEqual(h.calls('chats_select'), [{ id: c.id, message: 2 }]);
+  assert.deepEqual(h.texts(), ['where', 'the <i>first</i> Answer', 'x', 'y']);
+  assert.ok($('.msg.found').textContent.includes('first'));
+  await chats.find('nowhere to be found');
+  h.flush();
+  assert.deepEqual(h.rows(), ['Nothing found']);
+  await chats.find('');
+  h.flush();
+  assert.equal(h.rows().includes('Trip'), true);
+});
+
+test('an answer to words that were typed before does not replace the newer one', async () => {
+  fake.seed({ title: 'alpha', target: TARGET });
+  fake.seed({ title: 'alphabet', target: TARGET });
+  const g = gate();
+  fake.hold.chats_search = g.wait;
+  const first = chats.find('alpha');
+  await chats.find('alphabet');
+  g.open();
+  await first;
+  h.flush();
+  assert.deepEqual(h.rows(), ['alphabet']);
+});
+
+/* ---------- when it cannot go on ---------- */
+
+test('a temporary conversation says what it is, is not in the saved list, and is never asked to be saved', async () => {
+  await act('chats-new-temporary');
+  assert.ok($('.chat-temporary').textContent.includes('Not saved, and gone when Plinth quits.'));
+  await h.say('secret');
+  assert.equal(h.calls('chats_create')[0].temporary, true);
+  fake.end(S.chat.cid);
+  h.flush();
+  assert.deepEqual(h.rows(), ['Temporary, not saved', 'secret']);
+  assert.ok($('.chat-temporary'));
+  await act('chats-new');
+  assert.equal($('.chat-temporary'), null);
+  assert.deepEqual(h.rows(), ['Temporary, not saved', 'secret'], 'it stays in reach for as long as Plinth runs');
+});
+
+async function reopen(status) {
+  fake.status = status;
+  Object.assign(chats.store, { status: null });
+  Object.assign(chats.list, { loaded: false, next: null });
+  chats.list.items.length = 0;
+  chat.render();
+  await settle();
+}
+
+test('a store of a newer Plinth can be read and searched, and nothing in it can be changed', async () => {
+  const c = fake.seed({ title: 'T', target: TARGET, turns: [['q', 'a']] });
+  await reopen({ state: 'ready', read_only: true, preserved: null, interrupted: 0, upgraded: false });
+  assert.match($('#chat-side-notes').textContent, /read-only here/);
+  await act('chats-open', $(`.chat-row-main[data-id="${c.id}"]`));
+  assert.deepEqual(h.texts(), ['q', 'a']);
+  chat.actions['chats-menu']($('#chat-title-menu'));
+  assert.equal($('#chat-menu').querySelectorAll('button').every((b) => b.disabled), true);
+  h.type('words');
+  await act('chat-send');
+  assert.equal(h.calls('chats_send').length, 0);
+  assert.equal($('#chat-in').value, 'words');
+  // a temporary one works, and the offer is right there
+  await act('chats-new-temporary', $('#chat-why').querySelector('button'));
+  await h.say('go');
+  assert.equal(h.calls('chats_send').length, 1);
+});
+
+test('a store that does not open says why, can be tried again, and leaves the temporary conversations working', async () => {
+  await reopen({ state: 'failed', error: { code: 'chat_store_in_use', params: {} } });
+  assert.match($('#chat-side-notes').textContent, /Another Plinth is using/);
+  assert.equal(h.calls('chats_list').length, 1, 'only the one from before');
+  await act('chats-new-temporary');
+  await h.say('meanwhile');
+  assert.deepEqual(h.texts(), ['meanwhile', '']);
+  fake.afterRetry = { state: 'ready', read_only: false, preserved: null, interrupted: 0, upgraded: false };
+  fake.seed({ title: 'Back', target: TARGET });
+  try { await act('chats-retry'); } finally { delete fake.afterRetry; }
+  assert.equal($('#chat-side-notes').textContent.trim(), '');
+  assert.equal(h.rows().includes('Back'), true);
+});
+
+test('damaged files that were set aside and replies that were cut off are told once, and can be dismissed', async () => {
+  await reopen({ state: 'ready', read_only: false, preserved: 'D:\\Plinth\\chats\\damaged-1', interrupted: 2, upgraded: false });
+  const notes = $('#chat-side-notes');
+  assert.ok(notes.textContent.includes('D:\\Plinth\\chats\\damaged-1'));
+  assert.ok(notes.textContent.includes('while 2 replies were being written'));
+  for (const b of notes.querySelectorAll('button')) await act('chats-dismiss', b);
+  assert.equal(notes.textContent.trim(), '');
+});
+
+test('without a running model the history can be read, searched and managed; only sending waits', async () => {
+  const c = fake.seed({ title: 'T', target: TARGET, turns: [['q', 'needle']] });
+  S.instance = { state: 'stopped' };
+  await reopen(fake.status);
+  assert.match($('#chat-why').textContent, /Start a model first/);
+  await act('chats-open', $(`.chat-row-main[data-id="${c.id}"]`));
+  assert.deepEqual(h.texts(), ['q', 'needle']);
+  assert.match($('#chat-why').textContent, /This conversation uses m\.gguf, and no model is running/);
+  assert.equal($('#chat-why').querySelector('[data-action="chats-use-running"]'), null, 'there is none to use');
+  await chats.find('needle');
+  assert.equal(chats.search.items.length, 1);
+  await chats.rename(c.id, 'Other');
+  h.type('a draft for later');
+  await act('chat-send');
+  assert.equal(h.calls('chats_send').length, 0);
+  assert.equal($('#chat-in').value, 'a draft for later');
+  // the model starts: the same page sends
+  S.instance = { ...MODEL };
+  chat.update('instance');
+  assert.equal($('#chat-why'), null);
+  await act('chat-send');
+  assert.equal(h.calls('chats_send').length, 1);
+});
+
+test('a conversation for another model says which, and goes on with the running one only when it is told to', async () => {
+  const c = await h.open([['q', 'a']], { target: { kind: 'local', model: 'r/other.gguf', instance_alias: 'other' } });
+  assert.match($('#chat-why').textContent, /uses other\.gguf/);
+  S.instance = { ...MODEL, name: '<img src=x>' };
+  chat.update('instance');
+  assert.equal($('#chat-why [data-action="chats-use-running"]').textContent, 'Use <img src=x> instead');
+  assert.equal(h.calls('chats_set_target').length, 0);
+  await act('chats-use-running');
+  assert.deepEqual(h.calls('chats_set_target'), [{ id: c.id, target: { kind: 'local' } }]);
+  assert.equal($('#chat-why'), null);
+  await h.say('go on');
+  assert.equal(h.calls('chats_send')[0].version, 2);
+});
+
+test('an imported conversation shows where it was from and waits for a choice', async () => {
+  await h.open([['q', 'a']], { target: null, imported_target: { kind: 'service', model: 'gpt-x', host: 'api.example.com' } });
+  assert.match($('#chat-why').textContent, /imported\. It was with gpt-x at api\.example\.com/);
+  assert.equal(h.calls('chats_set_target').length, 0);
+  assert.ok($('[data-action="chats-use-running"]'));
+});
+
+/* ---------- summarizing ---------- */
+
+test('summarizing shows its progress, can be stopped, and says when it failed', async () => {
+  const c = await h.open([['one', 'a'], ['two', 'b'], ['three', 'c']]);
+  h.type('草稿');
+  await act('chat-compact');
+  assert.deepEqual(h.calls('chats_compact'), [{ id: c.id, leaf: 6, version: 1, draft_bytes: 6 }]);
+  fake.compactStep(c.id, 1, 2, 3);
+  h.flush();
+  assert.ok($('#chat-space').textContent.includes('pass 1 · 2/3'));
+  assert.equal($('#chat-send').dataset.action, 'chat-stop');
+  await act('chat-stop');
+  assert.ok($('#chat-space').textContent.includes('Stopped. Nothing was changed.'));
+  await act('chat-compact');
+  fake.compactEnd(c.id, { error: { code: 'chat_compact_thinking', params: {} } });
+  h.flush();
+  assert.match($('#chat-part-notes').textContent, /The model only thought and wrote no summary/);
+  assert.equal($('.chat-cut'), null);
+  assert.equal($('#chat-in').value, '草稿');
+});
+
+test('after a summary every message can still be read, and a line says from where on nothing is sent any more', async () => {
+  const c = await h.open([['one', 'a'], ['two', 'b'], ['three', 'c']]);
+  await act('chat-compact');
+  fake.compactEnd(c.id, { content: 'They <b>counted</b>.' });
+  await settle();
+  assert.deepEqual(h.texts(), ['one', 'a', 'two', 'b', 'three', 'c']);
+  const nodes = $('#chat-list').children, cut = $('.chat-cut');
+  assert.equal(nodes.indexOf(cut), 4, 'after the last message the notes stand for');
+  assert.equal(cut.querySelector('p').textContent, 'They <b>counted</b>.');
+  assert.ok(cut.querySelector('summary').textContent.includes('no longer sent'));
+  await h.say('four');
+  assert.equal(h.calls('chats_send')[0].version, 2, 'the version the summary made');
+});
+
+/* ---------- long conversations ---------- */
+
+test('a long conversation is drawn from its end, and more of it on the way up, with every node kept', async () => {
+  const turns = Array.from({ length: 100 }, (_, i) => [`q${i}`, `a${i}`]);
+  await h.open(turns);
+  assert.equal(h.texts().length, 30);
+  assert.equal(h.texts().at(-1), 'a99');
+  const last = $('#chat-list').lastElementChild;
+  await act('chats-earlier');
+  assert.equal(h.texts().length, 60);
+  assert.equal(h.texts()[0], 'q70');
+  assert.equal($('#chat-list').lastElementChild, last);
+  assert.ok($('.chat-earlier').textContent.includes('140'));
+});

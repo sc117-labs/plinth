@@ -1,0 +1,538 @@
+// The saved conversations as the page knows them: the list, the one that is open, and what is being written in any of them.
+// The backend owns all of it (README.md, "Saved conversations"); this keeps a view and asks. No DOM in here.
+//
+// A *view* is one conversation with everything the page adds to it: its messages, the draft and the files in the composer, an
+// error. `S.chat` is the view that is open. The views of other conversations stay, so a draft survives a switch and a reply goes
+// on into the right one: every event names its conversation, and one that fits no view and no request is dropped.
+//
+// Three things can come in any order: the answer of a command, the events of the reply it started, and `chats_get`. While an
+// answer is out, events wait in `early`. Each event says where in the reply its words belong (`at`), so words that a load
+// already brought are skipped, none are doubled, and a gap is noticed and loaded again.
+import { api } from '../../api.js';
+import { S, notify, chatEvents } from '../../store.js';
+
+const PAGE = 50;
+/** Views that are kept only so that going back is instant. One with a draft or a running reply is always kept. */
+const KEEP = 12;
+
+/** A conversation that does not exist yet: it is made with its first message. */
+export const blank = (temporary = false) => ({
+  cid: null, meta: null, temporary, version: 0, messages: [], summary: null, draft: '', attachments: [], attachError: null,
+  busy: false, id: null, sending: false, compacting: null, compact: null, unsaved: null, error: null, stats: null, early: [],
+  loading: null, loaded: true, from: null,
+});
+
+export const list = { items: [], next: null, loading: false, error: null, loaded: false };
+/** The temporary ones. The backend does not list them, so they are listed here for as long as the window lives. */
+export const temporary = [];
+export const search = { query: '', items: [], next: null, loading: false, error: null };
+/** `null` until the first answer; then what `chats_status` said. */
+export const store = { status: null, asking: null, seen: new Set() };
+/** Deleted a moment ago: `{ key, title, undo(), until }`, newest last. */
+export const undos = [];
+/** Conversations a reply or a summary is being written in, for the mark in the list. */
+export const live = new Set();
+
+const views = new Map();
+S.chat = blank();
+
+/** Whether anything but the words of a reply has changed since the page was drawn. */
+export const news = { any: true };
+function changed() { news.any = true; notify('chat'); }
+const coded = (e) => (e?.code ? { code: e.code, params: e.params || {}, next: e.next || [] } : { what: e?.message || String(e), why: '' });
+export const occupied = (v) => !!(v.busy || v.sending || v.compacting || v.unsaved);
+export const isOpen = (cid) => S.chat.cid != null && S.chat.cid === cid;
+
+/* ---------- messages ---------- */
+
+/** What the engine measured, from the figures saved with a reply or told with its last event. */
+const FIGURES = ['ttft_ms', 'total_tokens', 'completion_tokens', 'prompt_tokens', 'prefill_tps', 'decode_tps', 'tokens', 'tok_s', 'elapsed_ms', 'vram_mb'];
+function figures(into, from) {
+  for (const key of FIGURES) if (Number.isFinite(from?.[key]) && from[key] >= 0) into[key] = from[key];
+  return into;
+}
+function setStatus(m, status) {
+  m.status = status;
+  m.done = status !== 'generating';
+  m.cancelled = status === 'stopped';
+  m.failed = status === 'failed';
+  m.interrupted = status === 'interrupted';
+  m.refused = status === 'refused';
+}
+const isImage = (f) => /^image\//.test(f.mime || '') || /\.(png|jpe?g|webp|gif|bmp)$/i.test(f.name || '');
+
+/** Brings a message object up to what the backend says. The object stays the same, so the page keeps its node. */
+function take(m, r) {
+  // words that came as events after the backend looked are not taken back
+  const ahead = r.status === 'generating' && m.done === false && (m.content?.length > r.content.length || m.thinking?.length > r.thinking.length);
+  if (!ahead) Object.assign(m, { content: r.content, thinking: r.thinking });
+  const target = r.target?.model?.split('/').at(-1);
+  Object.assign(m, { id: r.id, parent: r.parent, role: r.role, siblings: r.siblings || [r.id], finish_reason: r.finish_reason, created_at: r.created_at, model: r.model || target || m.model || '' });
+  setStatus(m, r.status);
+  if (r.usage) m.stats = figures({}, r.usage);
+  const before = m.attachments || [];
+  if (r.files?.length) {
+    // a file that was just sent is here already; what is saved only adds the name it is saved under
+    m.attachments = r.files.map((f, i) => {
+      const had = before.find((a) => a.hash === f.hash) || (before[i] && !before[i].hash && before[i].name === f.name ? before[i] : null);
+      return Object.assign(had || { kind: isImage(f) ? 'image' : 'text' }, { name: f.name, size: f.size, mime: f.mime, hash: f.hash });
+    });
+  } else delete m.attachments;
+  return m;
+}
+
+/** Puts the answer of `chats_get` into a view. */
+function show(v, answer) {
+  const known = new Map(v.messages.filter((m) => m.id != null).map((m) => [m.id, m]));
+  // a reply that has ended but could not be saved yet is still "being written" for the backend; the page has all of it
+  const waits = v.unsaved && answer.running?.reply === v.unsaved.reply ? known.get(v.unsaved.reply) : null;
+  v.messages = answer.messages.map((r) => (waits && r.id === waits.id ? waits : take(known.get(r.id) || {}, r)));
+  v.meta = answer.conversation;
+  v.cid = v.meta.id;
+  v.temporary = !!v.meta.temporary;
+  v.version = v.meta.version;
+  v.summary = answer.summary;
+  v.id = answer.running?.request ?? v.id;
+  v.busy = !!answer.running && !waits;
+  if (v.compacting !== answer.compacting) v.compact = null;
+  v.compacting = answer.compacting;
+  if (!waits) v.unsaved = null;
+  if (waits || v.busy || v.compacting) live.add(v.cid); else live.delete(v.cid);
+  put(v.meta);
+}
+
+/* ---------- loading and switching ---------- */
+
+/** Reads a conversation again. Events that come meanwhile are kept and applied after it. */
+export function load(v) {
+  if (v.cid == null) return Promise.resolve();
+  if (v.loading) return v.loading;
+  const cid = v.cid;
+  v.loading = (async () => {
+    try {
+      const answer = await api.chatsGet(cid);
+      show(v, answer);
+      v.loaded = true;
+      v.loadError = null;
+    } catch (e) {
+      v.loadError = coded(e);
+      if (e.code === 'chat_not_found') forget(cid);
+    } finally {
+      v.loading = null;
+      catchUp(v);
+      if (S.chat === v) changed();
+    }
+  })();
+  return v.loading;
+}
+
+/** Shows a conversation. What is being written elsewhere goes on. */
+export function open(cid) {
+  let v = views.get(cid);
+  if (!v) {
+    v = { ...blank(), cid, loaded: false, early: [], messages: [], attachments: [] };
+    v.meta = [...list.items, ...temporary, ...search.items.map((h) => h.conversation)].find((c) => c.id === cid) || null;
+    v.temporary = !!v.meta?.temporary;
+  }
+  views.delete(cid);
+  views.set(cid, v); // last used last
+  leave();
+  S.chat = v;
+  prune();
+  changed();
+  return v.loaded ? Promise.resolve() : load(v);
+}
+
+/** The one conversation that is not made yet waits with its draft while the person looks at others. */
+let unmade = S.chat;
+function leave() { if (S.chat.cid == null && !S.chat.sending) unmade = S.chat; }
+
+/** An empty page for a new conversation. A draft that was begun there is still there. */
+export function start(temporary = false) {
+  leave();
+  const kept = unmade.cid == null && !unmade.sending && !unmade.messages.length ? unmade : blank();
+  unmade = kept;
+  kept.temporary = temporary;
+  if (!kept.draft) kept.error = null; // with a draft it says why that was not sent
+  S.chat = kept;
+  changed();
+}
+
+const wanted = (v) => v === S.chat || occupied(v) || v.loading || v.draft || v.attachments?.length || v.reading?.();
+function prune() {
+  const spare = [...views.values()].filter((v) => !wanted(v));
+  for (const v of spare.slice(0, Math.max(0, spare.length - KEEP))) views.delete(v.cid);
+}
+
+/* ---------- the list ---------- */
+
+const order = (a, b) => b.pinned - a.pinned || b.updated_at - a.updated_at || b.id - a.id;
+/** Whether a row belongs behind the last page that was read. It is listed when that page comes. */
+const beyond = (c) => list.next && order(c, list.next) > 0;
+
+/** Adds a conversation to the list or replaces its row, in the order the backend lists them. */
+export function put(c) {
+  const rows = c.temporary ? temporary : list.items;
+  if (undos.some((u) => u.cid === c.id)) return;
+  const at = rows.findIndex((x) => x.id === c.id);
+  if (at >= 0) rows.splice(at, 1);
+  const to = rows.findIndex((x) => order(c, x) < 0);
+  rows.splice(to < 0 ? rows.length : to, 0, c);
+  const hit = search.items.find((h) => h.conversation.id === c.id);
+  if (hit) hit.conversation = c;
+}
+export const rows = () => list.items.filter((c) => !beyond(c) || isOpen(c.id));
+function drop(cid) {
+  for (const l of [list.items, temporary]) { const at = l.findIndex((c) => c.id === cid); if (at >= 0) l.splice(at, 1); }
+  search.items = search.items.filter((h) => h.conversation.id !== cid);
+}
+/** Something happened in it just now. */
+function touch(v) {
+  if (!v.meta) return;
+  v.meta = { ...v.meta, updated_at: Math.max(Date.now(), v.meta.updated_at), version: v.version };
+  put(v.meta);
+}
+/** It is gone: deleted elsewhere, or never saved. */
+function forget(cid) {
+  drop(cid);
+  live.delete(cid);
+  const v = views.get(cid);
+  views.delete(cid);
+  if (v) v.gone = true;
+}
+
+/** Opens the store once and reads the first page. */
+export function begin(retry = false) {
+  if (store.asking) return store.asking;
+  if (store.status && !retry) return Promise.resolve();
+  store.asking = (async () => {
+    try { store.status = await api.chatsStatus(retry); }
+    catch (e) { store.status = { state: 'failed', error: coded(e) }; }
+    store.asking = null;
+    changed();
+    if (store.status.state === 'ready') await more();
+  })();
+  return store.asking;
+}
+export const readOnly = () => store.status?.state === 'ready' && store.status.read_only;
+/** Whether a conversation can be saved at all. A temporary one can always be begun. */
+export const canSave = () => !store.status || (store.status.state === 'ready' && !store.status.read_only);
+
+/** The next page of the list. */
+export async function more() {
+  if (list.loading || (list.loaded && !list.next)) return;
+  list.loading = true;
+  list.error = null;
+  changed();
+  try {
+    const { items, next } = await api.chatsList(list.next, PAGE);
+    list.next = next;
+    list.loaded = true;
+    // what the page knows of a conversation it has open is newer than what was read a moment ago
+    for (const c of items) { const v = views.get(c.id); if (!v?.meta || v.meta.version <= c.version) { if (v) v.meta = c; put(c); } else put(v.meta); }
+  } catch (e) { list.error = coded(e); }
+  list.loading = false;
+  changed();
+}
+
+let asked = 0;
+/** Looks for words in titles and messages. An answer to earlier words is dropped. */
+export async function find(query, next = null) {
+  const mine = ++asked;
+  search.query = query;
+  if (!query.trim()) { Object.assign(search, { items: [], next: null, loading: false, error: null }); changed(); return; }
+  search.loading = true;
+  search.error = null;
+  changed();
+  try {
+    const page = await api.chatsSearch(query, next, PAGE);
+    if (mine !== asked) return;
+    search.items = next ? [...search.items, ...page.items] : page.items;
+    search.next = page.next;
+  } catch (e) {
+    if (mine !== asked) return;
+    search.error = coded(e);
+    if (!next) search.items = [];
+  }
+  search.loading = false;
+  changed();
+}
+
+/** Opens the conversation of a hit with the message in view. It may be in another version of the conversation than the one that
+ *  is shown; then that version is shown, as if the person had switched to it. */
+export async function openHit(cid, message) {
+  await open(cid);
+  const v = views.get(cid);
+  if (!v || message == null || S.chat !== v) return;
+  if (!v.messages.some((m) => m.id === message)) {
+    try { show(v, await api.chatsSelect(cid, message)); } catch (e) { v.error = coded(e); changed(); return; }
+  }
+  v.jump = message;
+  changed();
+}
+
+/* ---------- changing a conversation ---------- */
+
+const metaOf = (cid) => views.get(cid)?.meta || [...list.items, ...temporary, ...search.items.map((h) => h.conversation)].find((c) => c.id === cid);
+function patch(cid, fields) {
+  const c = metaOf(cid);
+  if (!c) return;
+  const next = { ...c, ...fields }, v = views.get(cid);
+  if (v) { v.meta = next; v.version = next.version; }
+  put(next);
+  changed();
+}
+export const rename = async (cid, title) => {
+  const clean = title.split(/\s+/).join(' ').trim().slice(0, 200);
+  patch(cid, { ...(await api.chatsRename(cid, clean)), title: clean });
+};
+export const pin = async (cid, pinned) => { patch(cid, { ...(await api.chatsPin(cid, pinned)), pinned }); };
+
+/** From now on this conversation goes to the model that runs. Nothing is sent by it. */
+export async function useRunning(v) {
+  if (v.cid == null) return;
+  try { patch(v.cid, await api.chatsSetTarget(v.cid, { kind: 'local' })); v.error = null; } catch (e) { v.error = coded(e); }
+  changed();
+}
+
+export async function remove(cid) {
+  const c = metaOf(cid), v = views.get(cid), wasOpen = isOpen(cid);
+  const { undo_ms } = await api.chatsDelete(cid);
+  drop(cid);
+  views.delete(cid);
+  live.delete(cid);
+  const entry = { key: `c${cid}`, cid, title: c?.title || '' };
+  entry.undo = async () => {
+    expire(entry);
+    const back = await api.chatsUndoDelete(cid);
+    put(back);
+    // the draft was never saved, so it comes back from here; the messages are read again, because a reply was stopped
+    if (v) { v.gone = false; v.loaded = false; v.meta = back; views.set(cid, v); }
+    if (wasOpen && S.chat.cid == null && !S.chat.draft && !S.chat.messages.length) await open(cid);
+    else changed();
+  };
+  offer(entry, undo_ms);
+  if (wasOpen) start(false);
+  changed();
+}
+function expire(entry) {
+  clearTimeout(entry.timer);
+  const at = undos.indexOf(entry);
+  if (at >= 0) undos.splice(at, 1);
+}
+/** Shows an undo for as long as the backend can still do it, and not a moment longer. */
+export function offer(entry, ms) {
+  undos.push(entry);
+  entry.timer = setTimeout(() => {
+    expire(entry);
+    changed();
+  }, Math.max(0, ms - 300));
+}
+
+/* ---------- sending ---------- */
+
+const encoder = new TextEncoder();
+/** The first words of the first message. The person can change it. */
+export function titleOf(text, files = []) {
+  const line = text.split('\n').map((l) => l.replace(/^[\s#>*-]+/, '').trim()).find(Boolean) || files[0]?.name || '';
+  const chars = [...line.split(/\s+/).join(' ')];
+  return chars.length > 40 ? `${chars.slice(0, 40).join('').trimEnd()}…` : chars.join('');
+}
+/** A staged file as the backend takes it: its bytes in base64, cut from the `data:` URL the composer read. */
+const wire = (a) => ({ name: a.name, mime: a.mime || '', data: a.url.slice(a.url.indexOf(',') + 1) });
+
+/**
+ * Sends a message. It is on the page at once. If the command fails, nothing was saved and nothing was sent: the message goes away
+ * again and its words and files are back in the composer. `typed` is false for an example: nobody wrote it, so it does not
+ * come back in front of what is there.
+ */
+export async function send(v, text, files = [], typed = true) {
+  if (v.loading) await v.loading;
+  if (occupied(v) || v.gone) return false;
+  const user = { role: 'user', content: text, done: true, _new: true, ...(files.length ? { attachments: files } : {}) };
+  const parent = v.messages.at(-1)?.id ?? null;
+  v.messages.push(user, answer());
+  return ask(v, async () => {
+    if (v.cid == null) {
+      const c = await api.chatsCreate({ title: titleOf(text, files), target: { kind: 'local' }, temporary: v.temporary });
+      if (unmade === v) unmade = blank();
+      Object.assign(v, { cid: c.id, meta: c, version: c.version, made: true });
+      views.set(c.id, v);
+      put(c);
+    }
+    return api.chatsSend({ id: v.cid, parent, version: v.version, content: text, files: files.map(wire) });
+  }, {
+    user,
+    undone() {
+      if (!typed) return;
+      v.draft = v.draft ? `${text}\n\n${v.draft}` : text;
+      v.attachments = [...files, ...(v.attachments || [])];
+    },
+  });
+}
+
+/** Has the last question answered once more. The reply that failed stays as another version. */
+export async function again(v) {
+  const last = v.messages.at(-1), question = v.messages.at(-2);
+  if (occupied(v) || !last?.done || last.role !== 'assistant' || question?.role !== 'user' || question.id == null) return false;
+  v.messages[v.messages.length - 1] = answer();
+  return ask(v, () => api.chatsRegenerate({ id: v.cid, parent: question.id, version: v.version }), {
+    beside: last.siblings || [last.id],
+    undone() { v.messages.push(last); },
+  });
+}
+
+const answer = () => ({ role: 'assistant', model: S.instance?.name || '', content: '', thinking: '', done: false, status: 'generating', _new: true });
+
+/** Runs the command of a turn, with the messages it will make already on the page. */
+async function ask(v, command, { user = null, beside = [], undone }) {
+  const reply = v.messages.at(-1);
+  Object.assign(v, { sending: true, stopPending: false, error: null, stats: null, compactError: null });
+  changed();
+  try {
+    const turn = await command();
+    if (user) Object.assign(user, { id: turn.user, siblings: [turn.user], parent: v.messages.at(-3)?.id ?? null });
+    Object.assign(reply, { id: turn.reply, parent: turn.user ?? user?.id ?? v.messages.at(-2)?.id, siblings: [...beside, turn.reply], requestId: turn.request });
+    Object.assign(v, { id: turn.request, version: turn.version, busy: true, made: false });
+    live.add(v.cid);
+    touch(v);
+    return true;
+  } catch (e) {
+    v.messages.splice(v.messages.indexOf(reply), 1);
+    if (user) v.messages.splice(v.messages.indexOf(user), 1);
+    undone();
+    v.error = coded(e);
+    if (v.made) {
+      // it was only made for this message, and an empty conversation in the list helps nobody
+      const cid = v.cid;
+      forget(cid);
+      Object.assign(v, { cid: null, meta: null, version: 0, made: false, gone: false });
+      unmade = v;
+      void api.chatsDelete(cid).catch(() => {});
+    } else if (e.code === 'chat_changed') await reread(v);
+    return false;
+  } finally {
+    v.sending = false;
+    catchUp(v);
+    if (v.stopPending && v.busy) void api.chatCancel(v.id).catch(() => {});
+    v.stopPending = false;
+    changed();
+  }
+}
+/** The page was behind. It reads the conversation again and says so; the person decides whether to send once more. */
+async function reread(v) {
+  const { error } = v;
+  await load(v);
+  v.error = error;
+}
+
+export function stop(v) {
+  const id = v.compacting || (v.busy ? v.id : null);
+  if (id) return void api.chatCancel(id).catch(() => {});
+  if (v.sending) v.stopPending = true;
+}
+
+/** Has notes made that stand for everything before the last question. The progress comes as events. */
+export async function compact(v) {
+  if (occupied(v) || !v.messages.length) return;
+  Object.assign(v, { sending: true, compactError: null, error: null, compact: {} });
+  changed();
+  try {
+    const { request } = await api.chatsCompact({ id: v.cid, leaf: v.messages.at(-1).id, version: v.version, draft_bytes: encoder.encode(v.draft).length });
+    v.compacting = request;
+    live.add(v.cid);
+  } catch (e) {
+    v.compactError = coded(e);
+    if (e.code === 'chat_changed') await load(v);
+  }
+  v.sending = false;
+  catchUp(v);
+  changed();
+}
+
+/** The bytes of a saved picture, for the page to draw. The CSP allows `data:` pictures and nothing else. */
+export async function picture(v, a) {
+  if (a.url || a.asked) return false;
+  a.asked = true;
+  const bytes = new Uint8Array(await api.chatsFile(v.cid, a.hash));
+  let text = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) text += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  const ext = a.name.split('.').at(-1).toLowerCase();
+  a.url = `data:${/^image\/[\w.+-]+$/.test(a.mime) ? a.mime : `image/${ext === 'jpg' ? 'jpeg' : ext}`};base64,${btoa(text)}`;
+  return true;
+}
+
+/* ---------- events ---------- */
+
+/** Applies what waited while an answer was out. */
+function catchUp(v) {
+  if (v.loading || v.sending) return;
+  // one of them may find a gap and load again; the rest then waits for that
+  while (!v.loading && v.early.length) { const [apply, p] = v.early.shift(); apply(v, p); }
+}
+function route(apply) {
+  return (p) => {
+    const v = views.get(p.conversation);
+    if (!v) {
+      // a conversation nobody looks at: only its mark in the list
+      if (p.done !== false) live.delete(p.conversation); else if (live.has(p.conversation)) return; else live.add(p.conversation);
+      return changed();
+    }
+    if (v.loading || v.sending) v.early.push([apply, p]);
+    else apply(v, p);
+  };
+}
+
+function onDelta(v, p) {
+  const m = v.messages.findLast((x) => x.id === p.reply);
+  if (!m || m.done || p.id !== v.id) return;
+  if (!p.done) {
+    m.requestId = p.id;
+    const stats = m.stats ||= {};
+    if (stats.ttft_ms == null && Number.isFinite(p.elapsed_ms)) stats.ttft_ms = p.elapsed_ms;
+    figures(stats, p);
+    for (const [field, words, at] of [['thinking', p.thinking, p.at?.thinking], ['content', p.delta, p.at?.delta]]) {
+      if (!words) continue;
+      const have = m[field].length;
+      if (at > have) return void load(v); // something between was missed
+      if (at + words.length > have) m[field] += words.slice(have - at);
+    }
+    if (S.chat === v) notify('chat');
+    return;
+  }
+  setStatus(m, p.status);
+  m.finish_reason = p.finish_reason;
+  m.requestId = p.id;
+  m.stats = figures(m.stats || {}, p);
+  v.busy = false;
+  v.error = p.error || null;
+  if (p.save_error) { v.unsaved = { reply: p.reply, error: p.save_error }; changed(); return; }
+  live.delete(v.cid);
+  if (p.version != null) v.version = p.version;
+  if (p.status === 'refused') {
+    // not one of its words left this PC: they are back in the composer, unless something else was begun there
+    const question = v.messages.at(-2);
+    if (question?.role === 'user') { setStatus(question, 'refused'); if (!v.draft && !v.attachments.length) v.draft = question.content; }
+  }
+  touch(v);
+  changed();
+}
+function onSaved(v, p) {
+  live.delete(v.cid);
+  if (v.unsaved?.reply !== p.reply || p.version == null) { v.unsaved = null; v.busy = false; void load(v); return; }
+  v.unsaved = null;
+  v.version = p.version;
+  touch(v);
+  changed();
+}
+function onCompact(v, p) {
+  if (p.id !== v.compacting) return;
+  if (!p.done) { v.compact = { pass: p.pass, part: p.part, parts: p.parts }; if (S.chat === v) changed(); return; }
+  Object.assign(v, { compacting: null, compact: p.cancelled ? { stopped: true } : null, compactError: p.error || null });
+  live.delete(v.cid);
+  if (p.version != null) { v.version = p.version; void load(v); }
+  changed();
+}
+chatEvents.delta = route(onDelta);
+chatEvents.saved = route((v, p) => onSaved(v, p));
+chatEvents.compact = route(onCompact);

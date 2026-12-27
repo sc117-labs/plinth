@@ -1,15 +1,10 @@
-// The chat send race (issue #83): the request id comes back over the same bridge the events arrive on, so an
-// early error or first chunk can reach the listener before `await api.chat` resolves.
-//
-// Before the fix, store.js dropped every event whose id differed from S.chat.id — which was still null — so an
-// early terminal error was lost while `busy` stayed true forever (send() had no try/catch/finally), and
-// chat-clear never cancelled the pending reply. Now: send() buffers early events and replays them once the id
-// is known, releases busy on a failed command, and clear cancels first.
+// The one-message preview of an external service on the chat page: what is sent only after the native question, what is kept
+// across a navigation, and what an uncertain outcome says. (The local chat is in test-chats.mjs.)
 //
 // The real store.js, api.js and screens/chat.js run in Node (the temp-copy loading test-dialog-close.mjs uses,
 // because the UI modules import each other relatively). window.__TAURI__.core.invoke is the stub; events are
 // delivered by calling the listener registered through the stubbed event.listen.
-// Run: node --test tools/test-chat-race.mjs
+// Run: node --test tools/test-byok-preview.mjs
 import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, writeFileSync, cpSync, existsSync } from 'node:fs';
 import os from 'node:os';
@@ -58,13 +53,12 @@ globalThis.document = {
 // --- the Tauri bridge stub: invoke records calls, listen captures the chat handler --------------
 const calls = [];
 const listeners = {};
-let chatBehavior = null; // (messages) => id | throws; set per test
 globalThis.window.__TAURI__ = {
   core: {
     invoke: async (cmd, args) => {
       calls.push([cmd, args?.req]);
-      if (cmd === 'chat_send') return chatBehavior(args.req.messages);
       if (cmd === 'chat_cancel') return undefined;
+      if (cmd.startsWith('chats_')) throw 'no saved conversations here';
       if (cmd === 'settings_get') return {};
       return {};
     },
@@ -74,10 +68,9 @@ globalThis.window.__TAURI__ = {
     listen: async (name, fn) => { listeners[name] = (payload) => fn({ payload }); },
   },
 };
-const emit = (p) => listeners['chat://delta'](p);
 
 // --- load the real modules from a temp copy (relative imports intact) ---------------------------
-const dir = mkdtempSync(path.join(os.tmpdir(), 'plinth-chat-'));
+const dir = mkdtempSync(path.join(os.tmpdir(), 'plinth-byok-'));
 for (const f of ['motion.js', 'util.js', 'routes.js', 'i18n.js', 'api.js', 'store.js', 'downloadreg.js', 'libroot.js', 'chat-context.js', 'attachments.js', 'compose.js', 'service-discovery.mjs']) {
   writeFileSync(path.join(dir, f), readFileSync(path.join(js, f), 'utf8'));
 }
@@ -98,364 +91,11 @@ function reset() {
   calls.length = 0;
 }
 
-test('an early terminal error released busy and is not lost when it beats the id', async () => {
-  reset();
-  let resolveChat;
-  chatBehavior = () => new Promise((r) => { resolveChat = r; });
-  const pending = send('hello');
-  // the backend answered (with an error) before invoke resolved: the event already arrived
-  emit({ id: 'chat-1', delta: '', done: true, error: { code: 'chat_no_model', what: 'No model' } });
-  assert.equal(S.chat.busy, true, 'still waiting for the id');
-  assert.equal(S.chat.early.length, 1, 'the early event is buffered, not dropped');
-  resolveChat('chat-1');
-  assert.equal(await pending, true);
-  assert.equal(S.chat.busy, false, 'the replayed error released busy');
-  assert.deepEqual(S.chat.error, { code: 'chat_no_model', what: 'No model' });
-  assert.deepEqual(S.chat.early, []);
-});
-
-test('early chunks replay in order once the id is known', async () => {
-  reset();
-  let resolveChat;
-  chatBehavior = () => new Promise((r) => { resolveChat = r; });
-  const pending = send('stream please');
-  emit({ id: 'chat-2', delta: 'Hel', done: false, tok_s: 10, tokens: 3 });
-  emit({ id: 'chat-2', delta: 'lo', done: false });
-  resolveChat('chat-2');
-  assert.equal(await pending, true);
-  const last = S.chat.messages.at(-1);
-  assert.equal(last.content, 'Hello');
-  assert.equal(S.chat.busy, true, 'no done event yet: still streaming');
-  emit({ id: 'chat-2', delta: '', done: true, tok_s: 12, tokens: 5 });
-  assert.equal(S.chat.busy, false);
-  assert.equal(last.done, true);
-  // the finished turn took its speed figures with it
-  assert.equal(S.chat.stats.tok_s, 12);
-});
-
-test('buffered events for another id are dropped, not applied', async () => {
-  reset();
-  let resolveChat;
-  chatBehavior = () => new Promise((r) => { resolveChat = r; });
-  const pending = send('mine');
-  emit({ id: 'chat-other', delta: 'STALE', done: true, error: { code: 'x' } });
-  emit({ id: 'chat-3', delta: 'mine', done: false });
-  resolveChat('chat-3');
-  assert.equal(await pending, true);
-  assert.equal(S.chat.messages.at(-1).content, 'mine');
-  assert.equal(S.chat.error, null);
-  assert.deepEqual(S.chat.early, []);
-});
-
-test('a failed chat command releases busy and surfaces the error instead of hanging', async () => {
-  reset();
-  // the real bridge rejects with the backend's coded JSON string, which api.call wraps in an ApiError with .code
-  chatBehavior = () => { throw JSON.stringify({ code: 'chat_gateway_down', params: {} }); };
-  // send() reports the failure itself; it must not throw (the old code had no catch at all)
-  const r = await send('hello?');
-  assert.equal(r, false);
-  assert.equal(S.chat.busy, false, 'busy released: the page is not stuck');
-  assert.equal(S.chat.error.code, 'chat_gateway_down');
-  assert.deepEqual(S.chat.early, []);
-  // and a following send is allowed (not blocked by a stale busy)
-  chatBehavior = () => 'chat-9';
-  assert.equal(await send('again'), true);
-  assert.equal(S.chat.busy, true);
-});
-
-test('a failed local turn renders Retry with a handled action', async () => {
-  reset();
-  chatBehavior = () => 'chat-fail-1';
-  const view = { ...fakeEl(), innerHTML: '', hidden: false };
-  const orig = document.querySelector;
-  document.querySelector = sel => sel === '[data-view=chat]' ? view : null;
-  try {
-    actions['chat-local']();
-    assert.equal(await send('please fail'), true);
-    emit({ id: 'chat-fail-1', delta: 'partial ', done: false });
-    emit({ id: 'chat-fail-1', delta: '', done: true, error: { code: 'chat_gateway_down', params: {}, next: [{ key: 'act.retry', action: 'retry' }] } });
-    assert.equal(S.chat.busy, false);
-    chat.render();
-    assert.match(view.innerHTML, /data-action="chat-retry"/);
-    assert.doesNotMatch(view.innerHTML, /data-action="retry"/);
-  } finally { document.querySelector = orig; }
-});
-
-test('chat-retry resends the failed turn with its own files and keeps the new draft', async () => {
-  reset();
-  S.instance = { state: 'running', name: 'm', alias: 'm', file: 'f.gguf', pid: 1, started_ms: 1, ctx: 4096 };
-  const oldFile = { kind: 'text', name: 'old.txt', size: 3, mime: 'text/plain', text: 'old' };
-  S.chat.attachments = [oldFile];
-  const requests = [];
-  chatBehavior = (messages) => { requests.push(messages); return `chat-r-${requests.length}`; };
-  const view = { ...fakeEl(), innerHTML: '', hidden: false };
-  const orig = document.querySelector;
-  document.querySelector = sel => sel === '[data-view=chat]' ? view : null;
-  try {
-    actions['chat-local']();
-    assert.equal(await send('please fail'), true);
-    emit({ id: 'chat-r-1', delta: 'partial ', done: false });
-    emit({ id: 'chat-r-1', delta: '', done: true, error: { code: 'chat_gateway_down', params: {}, next: [{ key: 'act.retry', action: 'retry' }] } });
-    assert.equal(S.chat.messages.at(-1).failed, true);
-    chat.onInput({ target: { id: 'chat-in', value: 'new draft' } });
-    const newFile = { kind: 'text', name: 'new.txt', size: 3, mime: 'text/plain', text: 'new' };
-    S.chat.attachments = [newFile];
-    await actions['chat-retry']();
-    assert.equal(requests.length, 2);
-    assert.deepEqual(requests[1], [{ role: 'user', content: 'please fail', attachments: [oldFile] }]);
-    assert.deepEqual(S.chat.messages.map(m => [m.role, m.content]), [['user', 'please fail'], ['assistant', '']]);
-    assert.deepEqual(S.chat.attachments, [newFile]);
-    assert.equal(chat.draftText(), 'new draft');
-    emit({ id: 'chat-r-2', delta: 'retried ok', done: true });
-    assert.equal(S.chat.messages.at(-1).content, 'retried ok');
-  } finally { document.querySelector = orig; }
-});
-
-test('chat-retry only accepts the current failed turn', async () => {
-  reset();
-  S.instance = { state: 'running', name: 'm', alias: 'm', file: 'f.gguf', pid: 1, started_ms: 1, ctx: 4096 };
-  let sends = 0;
-  chatBehavior = () => { sends++; return 'chat-only'; };
-  const view = { ...fakeEl(), innerHTML: '', hidden: false };
-  const orig = document.querySelector;
-  const key = JSON.stringify(['m', 'f.gguf', 1, 1]);
-  document.querySelector = sel => sel === '[data-view=chat]' ? view : null;
-  try {
-    actions['chat-local']();
-    S.chat = { messages: [{ role: 'user', content: 'x' }, { role: 'assistant', content: '', done: true, failed: true }], busy: false, id: 'old', stats: null, early: [], attachments: [], error: null, modelKey: key };
-    await actions['chat-retry']();
-    S.chat = { messages: [{ role: 'user', content: 'x' }, { role: 'assistant', content: '', done: true, failed: true }, { role: 'user', content: 'new' }], busy: false, id: 'old', stats: null, early: [], attachments: [], error: { code: 'chat_gateway_down', params: {}, next: [] }, modelKey: key };
-    await actions['chat-retry']();
-    S.chat = { messages: [{ role: 'user', content: 'pic', refused: true }, { role: 'assistant', content: '', done: true, failed: true }], busy: false, id: 'old', stats: null, early: [], attachments: [], error: { code: 'chat_vision_required', params: {}, next: [{ key: 'act.retry', action: 'retry' }] }, modelKey: key };
-    await actions['chat-retry']();
-    S.chat = { messages: [{ role: 'user', content: 'x' }, { role: 'assistant', content: 'partial', done: true, cancelled: true }], busy: false, id: 'old', stats: null, early: [], attachments: [], error: { code: 'chat_gateway_down', params: {}, next: [] }, modelKey: key };
-    await actions['chat-retry']();
-    assert.equal(sends, 0);
-  } finally { document.querySelector = orig; }
-});
-
-test('chat-retry refuses a changed model or a cleared conversation', async () => {
-  reset();
-  S.instance = { state: 'running', name: 'Alpha', alias: 'alpha', file: 'a.gguf', pid: 1, started_ms: 1, ctx: 4096 };
-  const requests = [];
-  chatBehavior = (messages) => { requests.push(messages); return `chat-chg-${requests.length}`; };
-  const view = { ...fakeEl(), innerHTML: '', hidden: false };
-  const orig = document.querySelector;
-  document.querySelector = sel => sel === '[data-view=chat]' ? view : null;
-  try {
-    actions['chat-local']();
-    assert.equal(await send('fail alpha'), true);
-    emit({ id: 'chat-chg-1', delta: 'partial ', done: false });
-    emit({ id: 'chat-chg-1', delta: '', done: true, error: { code: 'chat_gateway_down', params: {}, next: [{ key: 'act.retry', action: 'retry' }] } });
-    const failed = S.chat.messages.slice();
-    S.instance = { ...S.instance, name: 'Beta', alias: 'beta', file: 'b.gguf', pid: 2, started_ms: 2 };
-    await actions['chat-retry']();
-    assert.equal(requests.length, 1);
-    assert.deepEqual(S.chat.messages, failed);
-    S.instance = { ...S.instance, name: 'Alpha', alias: 'alpha', file: 'a.gguf', pid: 3, started_ms: 3 };
-    await actions['chat-retry']();
-    assert.equal(requests.length, 1);
-    assert.deepEqual(S.chat.messages, failed);
-    S.instance = { ...S.instance, name: 'Alpha', alias: 'alpha', file: 'a.gguf', pid: 1, started_ms: 1 };
-    clearChat();
-    await actions['chat-retry']();
-    assert.equal(requests.length, 1);
-    assert.deepEqual(S.chat.messages, []);
-  } finally { document.querySelector = orig; }
-});
-
-test('chat-retry ignores repeated clicks and late replies from the failed turn', async () => {
-  reset();
-  S.instance = { state: 'running', name: 'Alpha', alias: 'alpha', file: 'a.gguf', pid: 1, started_ms: 1, ctx: 4096 };
-  const requests = [];
-  let release;
-  chatBehavior = (messages) => {
-    requests.push(messages);
-    if (requests.length === 1) return 'chat-late-1';
-    return new Promise(resolve => { release = resolve; });
-  };
-  const view = { ...fakeEl(), innerHTML: '', hidden: false };
-  const orig = document.querySelector;
-  document.querySelector = sel => sel === '[data-view=chat]' ? view : null;
-  try {
-    actions['chat-local']();
-    assert.equal(await send('fail once'), true);
-    emit({ id: 'chat-late-1', delta: 'partial old', done: false });
-    emit({ id: 'chat-late-1', delta: '', done: true, error: { code: 'chat_gateway_down', params: {}, next: [{ key: 'act.retry', action: 'retry' }] } });
-    const first = actions['chat-retry']();
-    const second = actions['chat-retry']();
-    assert.equal(requests.length, 2);
-    emit({ id: 'chat-late-1', delta: 'OLD-LATE ', done: true });
-    release('chat-late-2');
-    await Promise.all([first, second]);
-    emit({ id: 'chat-late-2', delta: 'new ', done: false });
-    emit({ id: 'chat-late-1', delta: 'STALE ', done: false });
-    emit({ id: 'chat-late-2', delta: 'reply', done: true });
-    assert.equal(requests.length, 2);
-    assert.equal(S.chat.messages.at(-1).content, 'new reply');
-    assert.equal(S.chat.messages.some(m => String(m.content).includes('OLD-LATE') || String(m.content).includes('STALE')), false);
-  } finally { document.querySelector = orig; }
-});
-
-test('chat-retry stays local and does not bypass a BYOK preview', async () => {
-  reset();
-  S.instance = { state: 'running', name: 'Alpha', alias: 'alpha', file: 'a.gguf', pid: 1, started_ms: 1, ctx: 4096 };
-  const requests = [];
-  chatBehavior = (messages) => { requests.push(messages); return `chat-byok-preview-${requests.length}`; };
-  const view = { ...fakeEl(), innerHTML: '', hidden: false };
-  const orig = document.querySelector;
-  const invoke = window.__TAURI__.core.invoke;
-  const profile = { model: 'M', baseUrl: 'https://example.invalid/v1', keyRef: 'ref' };
-  const seen = [];
-  document.querySelector = sel => sel === '[data-view=chat]' ? view : null;
-  window.__TAURI__.core.invoke = async (cmd, args) => {
-    seen.push([cmd, args]);
-    if (cmd === 'byok_get' || cmd === 'byok_check_target') return profile;
-    if (cmd === 'chat_send') return chatBehavior(args.req.messages);
-    return invoke(cmd, args);
-  };
-  try {
-    actions['chat-local']();
-    assert.equal(await send('local fail'), true);
-    emit({ id: 'chat-byok-preview-1', delta: '', done: true, error: { code: 'chat_gateway_down', params: {}, next: [{ key: 'act.retry', action: 'retry' }] } });
-    await actions['chat-byok']();
-    assert.match(view.innerHTML, /example\.invalid/);
-    assert.equal(requests.length, 1);
-    assert.equal(await actions['chat-retry'](), undefined);
-    assert.equal(requests.length, 1);
-    assert.equal(seen.some(([cmd]) => ['byok_prepare_turn', 'byok_review_turn', 'byok_cancel_turn'].includes(cmd)), false);
-    actions['chat-local']();
-    const retry = actions['chat-retry']();
-    assert.equal(requests.length, 2);
-    emit({ id: 'chat-byok-preview-2', delta: 'recovered', done: true });
-    await retry;
-    assert.equal(S.chat.messages.at(-1).content, 'recovered');
-  } finally {
-    actions['chat-local']();
-    window.__TAURI__.core.invoke = invoke;
-    document.querySelector = orig;
-    clearChat();
-  }
-});
-
-test('clear cancels the pending reply before replacing the conversation', async () => {
-  reset();
-  S.chat.messages = [{ role: 'user', content: 'hi', done: true }, { role: 'assistant', content: '', done: false }];
-  S.chat.busy = true;
-  S.chat.id = 'chat-5';
-  clearChat();
-  assert.deepEqual(calls, [['chat_cancel', { id: 'chat-5' }]], 'cancel goes out first, with the pending id');
-  assert.deepEqual(S.chat.messages, []);
-  assert.equal(S.chat.busy, false);
-  assert.equal(S.chat.id, null);
-  // a late event for the cleared conversation is dropped, not resurrected
-  emit({ id: 'chat-5', delta: 'ghost', done: true });
-  assert.deepEqual(S.chat.messages, []);
-  assert.equal(S.chat.busy, false);
-});
-
-test('chat-clear action routes through clearChat (cancel then render)', async () => {
-  reset();
-  S.chat.busy = true;
-  S.chat.id = 'chat-6';
-  S.chat.messages = [{ role: 'assistant', content: 'x', done: false }];
-  let rendered = false;
-  // render() needs the chat view element; stub the minimum by temporarily replacing document.querySelector
-  const orig = document.querySelector;
-  document.querySelector = () => ({ innerHTML: '', querySelectorAll: () => [] });
-  try {
-    await actions['chat-clear']();
-    rendered = true;
-  } finally {
-    document.querySelector = orig;
-  }
-  assert.equal(rendered, true);
-  // the redraw also asks whether the running model can see (issue #239), which is not this test's subject
-  assert.deepEqual(calls.filter(([c]) => c !== 'chat_capabilities'), [['chat_cancel', { id: 'chat-6' }]]);
-  assert.deepEqual(S.chat.messages, []);
-});
-
-test('events for a finished conversation are ignored', async () => {
-  reset();
-  S.chat.busy = false;
-  S.chat.id = 'chat-7';
-  S.chat.messages = [{ role: 'assistant', content: 'done already', done: true }];
-  emit({ id: 'chat-7', delta: ' more', done: false });
-  // same id, no pending turn: the listener still applies by id (the old behaviour for the live turn);
-  // the guard that matters is that a *different* id never applies
-  emit({ id: 'chat-8', delta: ' intruder', done: true });
-  assert.equal(S.chat.messages[0].content, 'done already more');
-  assert.equal(S.chat.busy, false);
-});
-
-test('each reply owns usage including early thinking, independent of later turns', async () => {
-  reset();
-  chatBehavior = async () => {
-    emit({ id: 'a', thinking: 'thought', elapsed_ms: 132 });
-    return 'a';
-  };
-  await send('one');
-  const first = S.chat.messages.at(-1);
-  assert.equal(first.stats.ttft_ms, 132);
-  emit({ id: 'a', done: true, delta: 'first', ttft_ms: 132.321, total_tokens: 81, completion_tokens: 29, prefill_tps: 42, decode_tps: 10 });
-  const html = chat.replyHtml(first);
-  assert.match(html, /132.321 ms/);
-  assert.match(html, /81 token/);
-  assert.match(html, /42.00 token\/s/);
-  assert.match(html, /10.00 token\/s/);
-  assert.match(html, /29 token/);
-  chatBehavior = async () => 'b';
-  await send('two');
-  emit({ id: 'a', done: true, total_tokens: 999 });
-  emit({ id: 'b', done: true, delta: 'second', tokens: 7, tok_s: 12 });
-  assert.equal(chat.replyHtml(first), html);
-  const second = chat.replyHtml(S.chat.messages.at(-1));
-  assert.match(second, /≈ 7 token/);
-  assert.doesNotMatch(second, /81 token|999 token/);
-  assert.doesNotMatch(chat.replyHtml({ role: 'assistant', content: 'old', done: true }), /0 token/);
-});
-
-test('summary events are isolated, cancellation and a late result cannot change a new chat', async () => {
-  reset();
-  S.instance.ctx = 1536;
-  const original = S.chat.messages = ['old', 'answer', 'recent', 'reply'].map((content, i) => ({
-    role: i % 2 ? 'assistant' : 'user', done: true, content,
-  }));
-  original.at(-1).stats = { total_tokens: 1528 };
-  const pendingFiles = S.chat.attachments = [{ name: 'draft.txt', text: 'x'.repeat(2000) }];
-  const before = calls.length;
-  await chat.summarize();
-  assert.equal(S.chat.attachments, pendingFiles);
-  assert.equal(S.chat.messages, original);
-  assert.equal(calls.length, before);
-  S.chat.attachments = [];
-  chatBehavior = () => {
-    emit({id: 'summary-1', delta: 'partial'});
-    emit({id: 'summary-1', error: {code:'chat_failed'}, done:true});
-    return 'summary-1';
-  };
-  await chat.summarize();
-  assert.equal(S.chat.messages, original);
-  assert.equal(S.chat.summaryError, 'chat.compact_fail');
-  assert.equal(S.chat.messages.at(-1).stats.total_tokens, 1528);
-  chatBehavior = () => 'cancelled-summary';
-  const stopped = chat.summarize();
-  chat.stopChat();
-  await stopped;
-  assert.equal(S.chat.messages, original);
-  assert.equal(original.at(-1).stats.total_tokens, 1528);
-  assert.equal(original.at(-1).beforeCompaction, undefined);
-  let resolve;
-  chatBehavior = () => new Promise(r => { resolve = r; });
-  const pending = chat.summarize();
-  clearChat();
-  resolve('summary-2');
-  emit({id: 'summary-2', delta:'stale', done:true});
-  await pending;
-  assert.deepEqual(S.chat.messages, []);
-  assert.equal(original.at(-1).content, 'reply');
-  assert.ok(calls.some(([name, req]) => name === 'chat_cancel' && req.id === 'summary-2'));
-});
+/** Opens the preview and types into it. */
+async function previewWith(f, text) {
+  await actions['chat-byok']();
+  f.type(text);
+}
 
 test('offline BYOK selection sends only the reference and never dispatches the local draft', async () => {
   reset();
@@ -481,7 +121,7 @@ test('offline BYOK selection sends only the reference and never dispatches the l
     assert.match(view.innerHTML, /example\.invalid\/proxy\/v1/);
     assert.doesNotMatch(view.innerHTML, /opaque-only|chat-send|local history|local draft|private\.txt/);
     assert.equal(await send('never send'), false);
-    await chat.summarize();
+    await actions['chat-compact']();
     await actions['chat-suggest']({ dataset: { text: 'no' } });
     assert.deepEqual(seen, [['byok_get', {}], ['byok_check_target', { req: { keyRef: 'opaque-only' } }]]);
     const { api } = await import(pathToFileURL(path.join(dir, 'api.js')));
@@ -493,12 +133,10 @@ test('offline BYOK selection sends only the reference and never dispatches the l
     assert.equal(chat.draftText(), 'local draft');
     assert.equal(S.chat.attachments[0].text, 'private');
     assert.equal(S.chat.messages[0].content, 'local history');
-    chatBehavior = () => 'explicit-local';
-    assert.equal(await send('local only'), true);
-    assert.equal(seen.filter(([cmd]) => cmd === 'chat_send').length, 1);
-    assert.equal(JSON.stringify(seen.at(-1)).includes('opaque-only'), false);
-    await actions['chat-byok']();
-    assert.equal(seen.filter(([cmd]) => cmd === 'byok_get').length, 1);
+    // back on the local page nothing of the service goes along
+    await send('local only');
+    assert.ok(seen.some(([cmd]) => cmd === 'chats_create'));
+    assert.equal(JSON.stringify(seen.filter(([cmd]) => cmd.startsWith('chats_'))).includes('opaque-only'), false);
     clearChat();
   } finally {
     window.__TAURI__.core.invoke = invoke;
@@ -547,7 +185,7 @@ test('navigation keeps an unsent BYOK draft only for the same profile in this wi
     await actions['chat-byok']();
     assert.equal(box.value, unsent, 'leaving Chat keeps the unsent draft for the same verified profile');
     assert.equal(JSON.stringify(seen).includes('parked'), false);
-    assert.equal(seen.some(([cmd]) => cmd === 'chat_send' || cmd === 'byok_prepare_turn'), false);
+    assert.equal(seen.some(([cmd]) => cmd === 'chats_send' || cmd === 'byok_prepare_turn'), false);
 
     // An explicit return to local chat still clears the external preview text.
     actions['chat-local']();
@@ -702,7 +340,7 @@ test('BYOK possibly-sent text keeps its warning across navigation and is never a
     await actions['chat-byok']();
     const onlyPreview = (before, label) => {
       assert.deepEqual(f.seen.slice(before).map(([cmd]) => cmd), ['byok_get', 'byok_check_target'], label);
-      assert.equal(f.seen.slice(before).some(([cmd]) => cmd === 'chat_send' || cmd === 'byok_prepare_turn' || cmd === 'byok_review_turn'), false, label);
+      assert.equal(f.seen.slice(before).some(([cmd]) => cmd === 'chats_send' || cmd === 'byok_prepare_turn' || cmd === 'byok_review_turn'), false, label);
     };
 
     // Stop after handoff: keep the warning and text, ignore a late answer, and preserve both across repeated navigation.
@@ -863,7 +501,7 @@ test('BYOK pre-send cancel stays an unsent draft while caution text obeys clear 
     await actions['chat-byok']();
     const onlyPreview = (before, label) => {
       assert.deepEqual(f.seen.slice(before).map(([cmd]) => cmd), ['byok_get', 'byok_check_target'], label);
-      assert.equal(f.seen.slice(before).some(([cmd]) => cmd === 'chat_send' || cmd === 'byok_prepare_turn' || cmd === 'byok_review_turn'), false, label);
+      assert.equal(f.seen.slice(before).some(([cmd]) => cmd === 'chats_send' || cmd === 'byok_prepare_turn' || cmd === 'byok_review_turn'), false, label);
     };
 
     // Cancel resolved before handoff: restored as an ordinary unsent draft.
@@ -992,7 +630,7 @@ test('temporary preview failure keeps the same-profile draft hidden until verifi
     chat.destroy();
     const onlyPreview = (before, label) => {
       assert.deepEqual(f.seen.slice(before).map(([cmd]) => cmd), ['byok_get', 'byok_check_target'], label);
-      assert.equal(f.seen.slice(before).some(([cmd]) => cmd === 'chat_send' || cmd === 'byok_prepare_turn' || cmd === 'byok_review_turn'), false, label);
+      assert.equal(f.seen.slice(before).some(([cmd]) => cmd === 'chats_send' || cmd === 'byok_prepare_turn' || cmd === 'byok_review_turn'), false, label);
       assert.equal(JSON.stringify(f.seen.slice(before)).includes(draft), false, label);
     };
 
@@ -1041,7 +679,7 @@ test('temporary preview failure keeps the same-profile draft hidden until verifi
     await actions['chat-byok']();
     assert.equal(f.box, null);
     assert.equal(f.html.includes('id="byok-text"'), false);
-    assert.equal(f.seen.slice(recheckSeen).some(([cmd]) => cmd === 'byok_prepare_turn' || cmd === 'byok_review_turn' || cmd === 'chat_send'), false);
+    assert.equal(f.seen.slice(recheckSeen).some(([cmd]) => cmd === 'byok_prepare_turn' || cmd === 'byok_review_turn' || cmd === 'chats_send'), false);
     f.setCheck(() => f.profile);
     recheckSeen = f.seen.length;
     await actions['chat-byok']();
@@ -1212,7 +850,7 @@ test('confirmed missing, stale, target change, repair and explicit clears discar
     await previewEmpty('repair');
 
     assert.equal(JSON.stringify(f.seen).includes('drop by'), false);
-    assert.equal(f.seen.some(([cmd]) => cmd === 'chat_send' || cmd === 'byok_prepare_turn' || cmd === 'byok_review_turn'), false);
+    assert.equal(f.seen.some(([cmd]) => cmd === 'chats_send' || cmd === 'byok_prepare_turn' || cmd === 'byok_review_turn'), false);
   } finally {
     chat.destroy();
     f.restore();
@@ -1352,7 +990,7 @@ test('BYOK review and stop clicks isolate drafts, tickets, failed and late repli
     assert.equal(chat.draftText(), 'local draft');
     assert.equal(S.chat.messages[0].content, 'local history');
     assert.equal(S.chat.attachments[0].text, 'private');
-    assert.doesNotMatch(JSON.stringify(seen), /local history|private|local draft|chat_send/);
+    assert.doesNotMatch(JSON.stringify(seen), /local history|private|local draft|chats_send/);
   } finally {
     chat.destroy();
     window.__TAURI__.core.invoke = invoke;
@@ -1424,7 +1062,7 @@ test('byok_caller_unverified shows the explicit not-sent error in both languages
         assert.equal(box.value, draft, `${lang}/${stage}: BYOK draft must remain`);
         assert.equal(chat.draftText(), localDraft, `${lang}/${stage}: local draft must remain`);
         assert.deepEqual(seen.slice(before)[0], ['byok_prepare_turn', { keyRef: 'ref-unverified', text: draft }]);
-        assert.equal(seen.some(([cmd]) => cmd === 'chat_send'), false);
+        assert.equal(seen.some(([cmd]) => cmd === 'chats_send'), false);
         assert.equal(seen.some(([cmd]) => cmd === 'byok_cancel_turn'), false);
         if (stage === 'prepare') assert.equal(seen.slice(before).some(([cmd]) => cmd === 'byok_review_turn'), false);
         else assert.deepEqual(seen.slice(-1), [['byok_review_turn', { id: 'ticket-unverified' }]]);
@@ -1511,7 +1149,7 @@ test('post-confirm BYOK failure states uncertainty, keeps the editable draft, an
       assert.doesNotMatch(html, /id="byok-text"[^>]*readonly/, `${lang}: failed textarea is editable`);
       assert.equal(chat.draftText(), localDraft, `${lang}: local draft untouched`);
       assert.equal(seen.length, 2, `${lang}: neither automatic resend nor automatic retry`);
-      assert.equal(seen.some(([cmd]) => cmd === 'chat_send'), false);
+      assert.equal(seen.some(([cmd]) => cmd === 'chats_send'), false);
       const edited = draft + ' edited after failure';
       type(edited);
       assert.equal(box.value, edited);
@@ -1537,295 +1175,6 @@ test('post-confirm BYOK failure states uncertainty, keeps the editable draft, an
   }
 });
 
-test('summary BYOK preview carries only the chosen editable summary and never sends automatically', async () => {
-  reset();
-  chat.destroy();
-  S.instance = { state: 'stopped' };
-  const view = fakeEl(), original = document.querySelector, invoke = window.__TAURI__.core.invoke;
-  const profile = { keyRef: 'ref-summary', baseUrl: 'https://example.invalid/v1', model: 'M' };
-  const seen = [];
-  let html, box, button;
-  const settle = () => new Promise(resolve => setImmediate(resolve));
-  Object.defineProperty(view, 'innerHTML', {
-    get: () => html,
-    set(value) {
-      html = value;
-      box = value.includes('id="byok-text"') ? new EventTarget() : null;
-      button = value.includes('id="byok-review"') ? new EventTarget() : null;
-      if (button) button.click = () => button.dispatchEvent(new Event('click'));
-    },
-  });
-  document.querySelector = sel => ({ '[data-view=chat]': view, '#byok-text': box, '#byok-review': button })[sel] || null;
-  window.__TAURI__.core.invoke = async (cmd, args) => {
-    seen.push([cmd, args?.req]);
-    if (cmd === 'byok_get' || cmd === 'byok_check_target') return profile;
-    if (cmd === 'byok_prepare_turn') return 'ticket-summary';
-    if (cmd === 'byok_review_turn') return 'summary reply';
-    if (cmd === 'byok_cancel_turn') return false;
-    return invoke(cmd, args);
-  };
-  const summary = '  SELECTED-SUMMARY  ';
-  const localDraft = 'local-draft-secret';
-  const localFile = { kind: 'text', name: 'private.txt', size: 7, mime: 'text/plain', text: 'private' };
-  try {
-    S.chat = {
-      messages: [
-        { role: 'user', content: 'local-history-secret', done: true },
-        { role: 'system', content: summary, done: true },
-        { role: 'system', content: 'OTHER-SUMMARY', done: true },
-        { role: 'assistant', content: 'local-reply-secret', done: true },
-      ],
-      busy: false, id: null, stats: null, early: [], attachments: [localFile], caps: null, attachError: null,
-    };
-    chat.onInput({ target: { id: 'chat-in', value: localDraft } });
-    actions['chat-local']();
-    chat.render();
-    assert.match(html, /data-action="chat-summary-byok" data-i="1"/);
-    assert.match(html, /data-action="chat-summary-byok" data-i="2"/);
-    assert.equal(seen.length, 0);
-    await actions['chat-summary-byok']({ dataset: { i: '1' } });
-    assert.deepEqual(seen, [['byok_get', undefined], ['byok_check_target', { keyRef: 'ref-summary' }]]);
-    assert.match(html, /example\.invalid\/v1\/chat\/completions/);
-    assert.equal(box.value, summary);
-    assert.equal(box.value.includes(localDraft), false);
-    assert.equal(box.value.includes('local-history-secret'), false);
-    assert.equal(box.value.includes('private'), false);
-    assert.equal(seen.some(([cmd]) => cmd === 'byok_prepare_turn' || cmd === 'byok_review_turn'), false);
-    assert.equal(chat.draftText(), localDraft);
-    assert.deepEqual(S.chat.attachments, [localFile]);
-    box.value = summary + ' edited';
-    box.dispatchEvent(new Event('input'));
-    button.click();
-    await settle();
-    await settle();
-    assert.deepEqual(seen.slice(-2), [
-      ['byok_prepare_turn', { keyRef: 'ref-summary', text: summary + ' edited' }],
-      ['byok_review_turn', { id: 'ticket-summary' }],
-    ]);
-    assert.match(html, /summary reply/);
-    assert.equal(chat.draftText(), localDraft);
-    assert.deepEqual(S.chat.attachments, [localFile]);
-    assert.equal(seen.some(([cmd]) => cmd === 'chat_send'), false);
-  } finally {
-    chat.destroy();
-    window.__TAURI__.core.invoke = invoke;
-    document.querySelector = original;
-  }
-});
-
-test('summary BYOK preview cancels on return and ignores a late reply', async () => {
-  reset();
-  chat.destroy();
-  S.instance = { state: 'stopped' };
-  const view = fakeEl(), original = document.querySelector, invoke = window.__TAURI__.core.invoke;
-  const profile = { keyRef: 'ref-summary', baseUrl: 'https://example.invalid/v1', model: 'M' };
-  const seen = [];
-  let html, box, button, releaseReview;
-  const settle = () => new Promise(resolve => setImmediate(resolve));
-  Object.defineProperty(view, 'innerHTML', {
-    get: () => html,
-    set(value) {
-      html = value;
-      box = value.includes('id="byok-text"') ? new EventTarget() : null;
-      button = value.includes('id="byok-review"') ? new EventTarget() : null;
-      if (button) button.click = () => button.dispatchEvent(new Event('click'));
-    },
-  });
-  document.querySelector = sel => ({ '[data-view=chat]': view, '#byok-text': box, '#byok-review': button })[sel] || null;
-  window.__TAURI__.core.invoke = async (cmd, args) => {
-    seen.push([cmd, args?.req]);
-    if (cmd === 'byok_get' || cmd === 'byok_check_target') return profile;
-    if (cmd === 'byok_prepare_turn') return 'ticket-cancel';
-    if (cmd === 'byok_review_turn') return new Promise(resolve => { releaseReview = resolve; });
-    if (cmd === 'byok_cancel_turn') return false;
-    return invoke(cmd, args);
-  };
-  try {
-    S.chat = {
-      messages: [{ role: 'system', content: 'summary cancel', done: true }],
-      busy: false, id: null, stats: null, early: [], attachments: [], caps: null, attachError: null,
-    };
-    chat.onInput({ target: { id: 'chat-in', value: 'local draft keep' } });
-    actions['chat-local']();
-    chat.render();
-    await actions['chat-summary-byok']({ dataset: { i: '0' } });
-    assert.equal(box.value, 'summary cancel');
-    button.click();
-    await settle();
-    await settle();
-    assert.equal(seen.filter(([cmd]) => cmd === 'byok_prepare_turn').length, 1);
-    assert.equal(seen.filter(([cmd]) => cmd === 'byok_review_turn').length, 1);
-    button.click();
-    await settle();
-    await settle();
-    assert.deepEqual(seen.at(-1), ['byok_cancel_turn', { id: 'ticket-cancel' }]);
-    assert.match(html, /Cancelled before handoff/);
-    releaseReview('LATE-SUMMARY-REPLY');
-    await settle();
-    await settle();
-    assert.doesNotMatch(html, /LATE-SUMMARY-REPLY/);
-    assert.equal(chat.draftText(), 'local draft keep');
-    actions['chat-local']();
-    assert.equal(chat.draftText(), 'local draft keep');
-    assert.doesNotMatch(html, /LATE-SUMMARY-REPLY/);
-    await actions['chat-byok']();
-    assert.equal(box.value, '');
-  } finally {
-    chat.destroy();
-    window.__TAURI__.core.invoke = invoke;
-    document.querySelector = original;
-  }
-});
-
-test('a selected local summary keeps CR/LF bytes through the editable BYOK preview into confirmation', async () => {
-  reset();
-  chat.destroy();
-  S.instance = { state: 'stopped' };
-  const view = fakeEl(), original = document.querySelector, invoke = window.__TAURI__.core.invoke;
-  const profile = { keyRef: 'ref-summary-bytes', baseUrl: 'https://example.invalid/v1', model: 'M' };
-  const seen = [];
-  let html, box, button;
-  const settle = () => new Promise(resolve => setImmediate(resolve));
-  class BrowserTextarea extends EventTarget {
-    #value = '';
-    get value() { return this.#value; }
-    set value(v) { this.#value = String(v).replace(/\r\n?/g, '\n'); }
-  }
-  Object.defineProperty(view, 'innerHTML', {
-    get: () => html,
-    set(value) {
-      html = value;
-      box = value.includes('id="byok-text"') ? new BrowserTextarea() : null;
-      button = value.includes('id="byok-review"') ? new EventTarget() : null;
-      if (button) button.click = () => button.dispatchEvent(new Event('click'));
-    },
-  });
-  document.querySelector = sel => ({ '[data-view=chat]': view, '#byok-text': box, '#byok-review': button })[sel] || null;
-  window.__TAURI__.core.invoke = async (cmd, args) => {
-    seen.push([cmd, args?.req]);
-    if (cmd === 'byok_get' || cmd === 'byok_check_target') return profile;
-    if (cmd === 'byok_prepare_turn') return 'ticket-summary-bytes';
-    if (cmd === 'byok_review_turn') return 'summary-bytes reply';
-    if (cmd === 'byok_cancel_turn') return false;
-    return invoke(cmd, args);
-  };
-  const summary = '  本地摘要：首行\r\n第二行\r结尾😼\t"引用"  \nEND-OF-SUMMARY-BYTES  ';
-  try {
-    S.chat = {
-      messages: [{ role: 'system', content: summary, done: true }],
-      busy: false, id: null, stats: null, early: [], attachments: [], caps: null, attachError: null,
-    };
-    chat.onInput({ target: { id: 'chat-in', value: 'local draft stays' } });
-    actions['chat-local']();
-    chat.render();
-    await actions['chat-summary-byok']({ dataset: { i: '0' } });
-    // Browsers normalize textarea line endings for display; selection itself must not be lost.
-    assert.equal(box.value, summary.replace(/\r\n?/g, '\n'));
-    assert.notEqual(box.value, summary);
-    button.click();
-    await settle();
-    await settle();
-    const prepare = seen.find(([cmd]) => cmd === 'byok_prepare_turn');
-    assert.ok(prepare, 'Review must call byok_prepare_turn');
-    assert.equal(prepare[1].keyRef, profile.keyRef);
-    assert.equal(prepare[1].text, summary, 'untouched local summary must reach confirmation byte-for-byte');
-    assert.equal(Buffer.from(prepare[1].text, 'utf8').equals(Buffer.from(summary, 'utf8')), true);
-    assert.deepEqual(seen.slice(-2), [
-      ['byok_prepare_turn', { keyRef: profile.keyRef, text: summary }],
-      ['byok_review_turn', { id: 'ticket-summary-bytes' }],
-    ]);
-    assert.equal(seen.some(([cmd]) => cmd === 'chat_send'), false);
-    assert.equal(chat.draftText(), 'local draft stays');
-  } finally {
-    chat.destroy();
-    window.__TAURI__.core.invoke = invoke;
-    document.querySelector = original;
-  }
-});
-
-test('local summary extraction feeds only the selected summary into BYOK preview', async () => {
-  reset();
-  chat.destroy();
-  S.instance = {
-    state: 'running', name: 'M', alias: 'm', file: 'm.gguf', pid: 1, started_ms: 1, ctx: 2048,
-  };
-  const view = fakeEl(), original = document.querySelector, invoke = window.__TAURI__.core.invoke;
-  const profile = { keyRef: 'ref-summary-flow', baseUrl: 'https://example.invalid/v1', model: 'M' };
-  const seen = [];
-  let html, box, button;
-  Object.defineProperty(view, 'innerHTML', {
-    get: () => html,
-    set(value) {
-      html = value;
-      box = value.includes('id="byok-text"') ? new EventTarget() : null;
-      button = value.includes('id="byok-review"') ? new EventTarget() : null;
-    },
-  });
-  document.querySelector = sel => ({ '[data-view=chat]': view, '#byok-text': box, '#byok-review': button })[sel] || null;
-  window.__TAURI__.core.invoke = async (cmd, args) => {
-    seen.push([cmd, args?.req]);
-    if (cmd === 'byok_get' || cmd === 'byok_check_target') return profile;
-    if (cmd === 'chat_capabilities') return { model: 'M', vision: false };
-    if (cmd === 'chat_send') {
-      emit({ id: 'summary-flow-1', delta: 'SUMMARY-EXTRACTED', done: false });
-      emit({ id: 'summary-flow-1', delta: '', done: true });
-      return 'summary-flow-1';
-    }
-    throw new Error(`unexpected bridge call ${cmd}`);
-  };
-  const localFile = { kind: 'text', name: 'attachment-only-marker.txt', size: 22, mime: 'text/plain', text: 'ATTACHMENT-ONLY-MARKER' };
-  try {
-    actions['chat-local']();
-    S.chat = {
-      messages: [
-        { role: 'user', content: 'ORIGINAL-ONLY-MARKER', done: true },
-        { role: 'tool', content: 'TOOL-ONLY-MARKER', done: true },
-        { role: 'assistant', content: 'HISTORY-ONLY-MARKER', done: true },
-        { role: 'user', content: 'recent question', done: true },
-        { role: 'assistant', content: 'recent answer', done: true, stats: { total_tokens: 12 } },
-      ],
-      busy: false, id: null, stats: null, early: [], attachments: [], caps: null, attachError: null,
-    };
-    chat.onInput({ target: { id: 'chat-in', value: 'LOCAL-DRAFT-MARKER' } });
-    await chat.summarize();
-    const sends = seen.filter(([cmd]) => cmd === 'chat_send');
-    assert.equal(sends.length, 1);
-    assert.equal(sends[0][1].summary_tokens, 256);
-    assert.equal(sends[0][1].messages.length, 2);
-    assert.equal(sends[0][1].messages[0].role, 'system');
-    const source = sends[0][1].messages[1].content;
-    assert.ok(source.includes('ORIGINAL-ONLY-MARKER'));
-    assert.ok(source.includes('TOOL-ONLY-MARKER'));
-    assert.ok(source.includes('HISTORY-ONLY-MARKER'));
-    assert.equal(source.includes('LOCAL-DRAFT-MARKER'), false);
-    assert.deepEqual(S.chat.messages.map((m) => [m.role, m.content]), [
-      ['system', 'SUMMARY-EXTRACTED'],
-      ['user', 'recent question'],
-      ['assistant', 'recent answer'],
-    ]);
-    assert.equal(S.chat.messages[2].beforeCompaction, true);
-    S.chat.attachments = [localFile];
-    S.instance = { state: 'stopped' };
-    const beforePreview = seen.length;
-    await actions['chat-summary-byok']({ dataset: { i: '0' } });
-    assert.deepEqual(seen.slice(beforePreview).map(([cmd]) => cmd), ['byok_get', 'byok_check_target']);
-    assert.match(html, /example\.invalid\/v1\/chat\/completions/);
-    assert.equal(box.value, 'SUMMARY-EXTRACTED');
-    for (const marker of ['ORIGINAL-ONLY-MARKER', 'TOOL-ONLY-MARKER', 'HISTORY-ONLY-MARKER', 'ATTACHMENT-ONLY-MARKER', 'LOCAL-DRAFT-MARKER']) {
-      assert.equal(box.value.includes(marker), false, marker);
-      assert.equal(html.includes(marker), false, marker);
-    }
-    assert.equal(seen.some(([cmd]) => cmd === 'byok_prepare_turn' || cmd === 'byok_review_turn'), false);
-    assert.equal(chat.draftText(), 'LOCAL-DRAFT-MARKER');
-    assert.deepEqual(S.chat.attachments, [localFile]);
-  } finally {
-    actions['chat-local']();
-    chat.destroy();
-    window.__TAURI__.core.invoke = invoke;
-    document.querySelector = original;
-  }
-});
-
 test('editing during a pending BYOK review cancels the old ticket and requires a fresh confirmation', async () => {
   const f = byokTurnFixture();
   let releaseReview;
@@ -1838,7 +1187,7 @@ test('editing during a pending BYOK review cancels the old ticket and requires a
     };
     chat.onInput({ target: { id: 'chat-in', value: 'local draft stays' } });
     actions['chat-local']();
-    await actions['chat-summary-byok']({ dataset: { i: '0' } });
+    await previewWith(f, S.chat.messages[0].content);
     f.setPrepare(() => `ticket-${++prepared}`);
     f.setReview(() => {
       reviews++;
@@ -1886,7 +1235,7 @@ test('editing during a pending BYOK review cancels the old ticket and requires a
   }
 });
 
-test('changing BYOK provider during a pending summary confirmation cancels the old ticket and isolates the new target', async () => {
+test('changing BYOK provider during a pending confirmation cancels the old ticket and isolates the new target', async () => {
   const f = byokTurnFixture();
   const oldProfile = { keyRef: 'ref-old-provider', baseUrl: 'https://old.invalid/v1', model: 'Old-M' };
   const newProfile = { keyRef: 'ref-new-provider', baseUrl: 'https://new.invalid/v1', model: 'New-M' };
@@ -1909,7 +1258,7 @@ test('changing BYOK provider during a pending summary confirmation cancels the o
     };
     chat.onInput({ target: { id: 'chat-in', value: 'local draft stays' } });
     actions['chat-local']();
-    await actions['chat-summary-byok']({ dataset: { i: '0' } });
+    await previewWith(f, S.chat.messages[0].content);
     assert.match(f.html, /old\.invalid\/v1\/chat\/completions/);
     f.type('  OLD-TARGET-ONLY  ');
     f.button.click();
@@ -1929,9 +1278,9 @@ test('changing BYOK provider during a pending summary confirmation cancels the o
     f.setCheck(() => newProfile);
     byokChanges.dispatchEvent(new Event('change'));
 
-    // The new target shows only the selected local summary, never the old target's draft or model.
+    // The new target shows only what is typed for it, never the old target's draft or model.
     const beforePreview = f.seen.length;
-    await actions['chat-summary-byok']({ dataset: { i: '0' } });
+    await previewWith(f, S.chat.messages[0].content);
     assert.deepEqual(f.seen.slice(beforePreview).map(([cmd]) => cmd), ['byok_get', 'byok_check_target']);
     assert.match(f.html, /new\.invalid\/v1\/chat\/completions/);
     assert.doesNotMatch(f.html, /old\.invalid|Old-M|OLD-TARGET-ONLY/);
@@ -1958,7 +1307,7 @@ test('changing BYOK provider during a pending summary confirmation cancels the o
     assert.equal(f.seen.filter(([cmd]) => cmd === 'byok_cancel_turn').length, 1);
     assert.deepEqual(f.seen.filter(([cmd]) => cmd === 'byok_review_turn').map(([, req]) => req.id), ['ticket-1', 'ticket-2']);
     assert.deepEqual(f.seen.filter(([cmd]) => cmd === 'byok_prepare_turn').map(([, req]) => req.keyRef), [oldProfile.keyRef, newProfile.keyRef]);
-    assert.equal(f.seen.some(([cmd]) => cmd === 'chat_send'), false);
+    assert.equal(f.seen.some(([cmd]) => cmd === 'chats_send'), false);
     assert.equal(chat.draftText(), 'local draft stays');
   } finally {
     actions['chat-local']();
@@ -1967,7 +1316,7 @@ test('changing BYOK provider during a pending summary confirmation cancels the o
   }
 });
 
-test('changing Chat session during a pending summary confirmation keeps a late reply out of the new ticket', async () => {
+test('changing Chat session during a pending confirmation keeps a late reply out of the new ticket', async () => {
   const f = byokTurnFixture();
   let releaseOldReview, releaseNewReview;
   let prepares = 0, reviews = 0;
@@ -1986,7 +1335,7 @@ test('changing Chat session during a pending summary confirmation keeps a late r
     };
     chat.onInput({ target: { id: 'chat-in', value: 'local draft stays' } });
     actions['chat-local']();
-    await actions['chat-summary-byok']({ dataset: { i: '0' } });
+    await previewWith(f, S.chat.messages[0].content);
     f.type('  OLD-SESSION-ONLY  ');
     f.button.click();
     await f.settle();
@@ -2007,7 +1356,7 @@ test('changing Chat session during a pending summary confirmation keeps a late r
     chat.onInput({ target: { id: 'chat-in', value: 'new local draft' } });
 
     const beforePreview = f.seen.length;
-    await actions['chat-summary-byok']({ dataset: { i: '0' } });
+    await previewWith(f, S.chat.messages[0].content);
     assert.deepEqual(f.seen.slice(beforePreview).map(([cmd]) => cmd), ['byok_get', 'byok_check_target']);
     assert.equal(f.box.value, '  NEW-SESSION-SUMMARY  ');
     assert.equal(f.html.includes('OLD-SESSION-ONLY'), false);
@@ -2032,7 +1381,7 @@ test('changing Chat session during a pending summary confirmation keeps a late r
     assert.equal(f.html.includes('OLD-SESSION-LATE-REPLY'), false);
     assert.equal(f.seen.filter(([cmd]) => cmd === 'byok_cancel_turn').length, 1);
     assert.deepEqual(f.seen.filter(([cmd]) => cmd === 'byok_review_turn').map(([, req]) => req.id), ['ticket-1', 'ticket-2']);
-    assert.equal(f.seen.some(([cmd]) => cmd === 'chat_send'), false);
+    assert.equal(f.seen.some(([cmd]) => cmd === 'chats_send'), false);
     assert.equal(chat.draftText(), 'new local draft');
   } finally {
     actions['chat-local']();
@@ -2041,228 +1390,3 @@ test('changing Chat session during a pending summary confirmation keeps a late r
   }
 });
 
-test('actively edited summary reaches confirmation as the visible textarea text with normalized CRLF and intact Unicode', async () => {
-  reset();
-  chat.destroy();
-  S.instance = { state: 'stopped' };
-  const view = fakeEl(), original = document.querySelector, invoke = window.__TAURI__.core.invoke;
-  const profile = { keyRef: 'ref-edit-bytes', baseUrl: 'https://example.invalid/v1', model: 'M' };
-  const seen = [];
-  let html, box, button;
-  const settle = () => new Promise(resolve => setImmediate(resolve));
-  class BrowserTextarea extends EventTarget {
-    #value = '';
-    get value() { return this.#value; }
-    set value(v) { this.#value = String(v).replace(/\r\n?/g, '\n'); }
-  }
-  Object.defineProperty(view, 'innerHTML', {
-    get: () => html,
-    set(value) {
-      html = value;
-      box = value.includes('id="byok-text"') ? new BrowserTextarea() : null;
-      button = value.includes('id="byok-review"') ? new EventTarget() : null;
-      if (button) button.click = () => button.dispatchEvent(new Event('click'));
-    },
-  });
-  document.querySelector = sel => ({ '[data-view=chat]': view, '#byok-text': box, '#byok-review': button })[sel] || null;
-  window.__TAURI__.core.invoke = async (cmd, args) => {
-    seen.push([cmd, args?.req]);
-    if (cmd === 'byok_get' || cmd === 'byok_check_target') return profile;
-    if (cmd === 'byok_prepare_turn') return 'ticket-edit-bytes';
-    if (cmd === 'byok_review_turn') return 'edit-bytes reply';
-    if (cmd === 'byok_cancel_turn') return false;
-    return invoke(cmd, args);
-  };
-  const selected = '  \t原始摘要 e\u0301𠮷😼\r\n第二行 a\u0308\r尾空格  ';
-  const visibleInitial = selected.replace(/\r\n?/g, '\n');
-  const appendedRaw = '\r\n追加组合 a\u0308 非BMP𠮷😼\r\n末行  \n  ';
-  const visibleEdited = visibleInitial + appendedRaw.replace(/\r\n?/g, '\n');
-  try {
-    S.chat = {
-      messages: [{ role: 'system', content: selected, done: true }],
-      busy: false, id: null, stats: null, early: [], attachments: [], caps: null, attachError: null,
-    };
-    chat.onInput({ target: { id: 'chat-in', value: 'local draft stays' } });
-    actions['chat-local']();
-    chat.render();
-    await actions['chat-summary-byok']({ dataset: { i: '0' } });
-    assert.equal(box.value, visibleInitial, 'textarea display normalizes selected CRLF/CR to LF');
-    assert.notEqual(box.value, selected);
-    box.value = box.value + appendedRaw;
-    assert.equal(box.value, visibleEdited, 'active edit exposes the normalized visible textarea text');
-    assert.notEqual(box.value, visibleInitial + appendedRaw);
-    box.dispatchEvent(new Event('input'));
-    assert.equal(seen.some(([cmd]) => cmd === 'byok_prepare_turn' || cmd === 'byok_review_turn'), false);
-    button.click();
-    await settle();
-    await settle();
-    const prepare = seen.find(([cmd]) => cmd === 'byok_prepare_turn');
-    assert.ok(prepare, 'Review must call byok_prepare_turn');
-    assert.equal(prepare[1].keyRef, profile.keyRef);
-    assert.equal(prepare[1].text, visibleEdited, 'confirmation text is the visible textarea text');
-    assert.equal(Buffer.from(prepare[1].text, 'utf8').equals(Buffer.from(visibleEdited, 'utf8')), true);
-    assert.equal(prepare[1].text.includes('\r'), false, 'no CR remains in edited text');
-    assert.equal(prepare[1].text.startsWith('  \t'), true, 'leading whitespace preserved');
-    assert.equal(prepare[1].text.endsWith('\n  '), true, 'trailing newline and spaces preserved');
-    assert.equal(prepare[1].text.includes('e\u0301'), true, 'combining acute stays decomposed');
-    assert.equal(prepare[1].text.includes('a\u0308'), true, 'combining diaeresis stays decomposed');
-    assert.equal(prepare[1].text.includes('\u00e9'), false);
-    assert.equal(prepare[1].text.includes('\u00e4'), false);
-    assert.equal(prepare[1].text.includes('𠮷'), true, 'non-BMP CJK preserved');
-    assert.equal(prepare[1].text.includes('😼'), true, 'non-BMP emoji preserved');
-    assert.deepEqual(seen.slice(-2), [
-      ['byok_prepare_turn', { keyRef: profile.keyRef, text: visibleEdited }],
-      ['byok_review_turn', { id: 'ticket-edit-bytes' }],
-    ]);
-    assert.match(html, /edit-bytes reply/);
-    assert.equal(seen.some(([cmd]) => cmd === 'chat_send'), false);
-    assert.equal(chat.draftText(), 'local draft stays');
-  } finally {
-    chat.destroy();
-    window.__TAURI__.core.invoke = invoke;
-    document.querySelector = original;
-  }
-});
-
-test('a cancelled or replaced local summary cannot fill a new session, overwrite an edited draft, or enter BYOK preview', async () => {
-  reset();
-  chat.destroy();
-  S.instance = {
-    state: 'running', name: 'M', alias: 'm', file: 'm.gguf', pid: 1, started_ms: 1, ctx: 2048,
-  };
-  const settle = () => new Promise(resolve => setImmediate(resolve));
-  const oldMessages = [
-    { role: 'user', content: 'OLD-ORIGINAL-USER', done: true },
-    { role: 'assistant', content: 'OLD-ORIGINAL-ANSWER', done: true },
-    { role: 'user', content: 'OLD-RECENT-USER', done: true },
-    { role: 'assistant', content: 'OLD-RECENT-ASSISTANT', done: true, stats: { total_tokens: 120 } },
-  ];
-  const newSessionMessage = { role: 'user', content: 'NEW-SESSION-USER-MARKER', done: true };
-  try {
-    // Active cancel while a local summary stream is pending; edit the draft and deliver a late summary.
-    S.chat = {
-      messages: oldMessages,
-      busy: false, id: null, stats: null, early: [], attachments: [], caps: null, attachError: null,
-    };
-    const oldOriginal = S.chat.messages;
-    const oldOriginalJson = JSON.stringify(oldOriginal);
-    chat.onInput({ target: { id: 'chat-in', value: 'DRAFT-DURING-SUMMARY' } });
-    chatBehavior = () => 'summary-late-1';
-    const pending = chat.summarize();
-    await settle();
-    chat.onInput({ target: { id: 'chat-in', value: 'EDITED-DRAFT-AFTER-CANCEL-MARKER' } });
-    assert.equal(chat.draftText(), 'EDITED-DRAFT-AFTER-CANCEL-MARKER');
-    chat.stopChat();
-    emit({ id: 'summary-late-1', delta: 'LATE-SUMMARY-CANCEL-MARKER', done: false });
-    emit({ id: 'summary-late-1', delta: '', done: true });
-    await pending;
-    assert.equal(S.chat.messages, oldOriginal, 'cancelled late summary must not replace old messages');
-    assert.equal(JSON.stringify(S.chat.messages), oldOriginalJson);
-    assert.equal(JSON.stringify(S.chat.messages).includes('LATE-SUMMARY-CANCEL-MARKER'), false);
-    assert.equal(S.chat.messages.some(m => m.role === 'system'), false);
-    assert.equal(S.chat.summaryError, null);
-    assert.equal(chat.draftText(), 'EDITED-DRAFT-AFTER-CANCEL-MARKER');
-    assert.equal(S.chat.busy, false);
-    assert.ok(calls.some(([name, req]) => name === 'chat_cancel' && req?.id === 'summary-late-1'));
-    const beforePreview = calls.length;
-    await actions['chat-summary-byok']({ dataset: { i: '0' } });
-    assert.equal(calls.slice(beforePreview).some(([cmd]) => cmd === 'byok_prepare_turn' || cmd === 'byok_review_turn'), false);
-
-    // Switch to a new session while another summary stream is pending; late old summary events must not touch it.
-    reset();
-    S.instance = {
-      state: 'running', name: 'M', alias: 'm', file: 'm.gguf', pid: 1, started_ms: 1, ctx: 2048,
-    };
-    S.chat = {
-      messages: oldMessages.map(m => ({ ...m })),
-      busy: false, id: null, stats: null, early: [], attachments: [], caps: null, attachError: null,
-    };
-    const oldSessionMessages = S.chat.messages;
-    const oldSessionJson = JSON.stringify(oldSessionMessages);
-    chat.onInput({ target: { id: 'chat-in', value: 'OLD-SESSION-DRAFT' } });
-    chatBehavior = () => 'summary-late-2';
-    const pendingSwitch = chat.summarize();
-    await settle();
-    clearChat();
-    S.chat.messages = [newSessionMessage];
-    chat.onInput({ target: { id: 'chat-in', value: 'NEW-SESSION-DRAFT-MARKER' } });
-    emit({ id: 'summary-late-2', delta: 'LATE-SUMMARY-SESSION-MARKER', done: false });
-    emit({ id: 'summary-late-2', delta: '', done: true });
-    await pendingSwitch;
-    assert.equal(JSON.stringify(oldSessionMessages), oldSessionJson);
-    assert.equal(JSON.stringify(S.chat.messages).includes('LATE-SUMMARY-SESSION-MARKER'), false);
-    assert.equal(S.chat.messages.length, 1);
-    assert.equal(S.chat.messages[0], newSessionMessage);
-    assert.equal(S.chat.messages.some(m => m.role === 'system'), false);
-    assert.equal(S.chat.summaryError ?? null, null);
-    assert.equal(chat.draftText(), 'NEW-SESSION-DRAFT-MARKER');
-    assert.equal(S.chat.busy, false);
-    assert.ok(calls.some(([name, req]) => name === 'chat_cancel' && req?.id === 'summary-late-2'));
-    const beforePreview2 = calls.length;
-    await actions['chat-summary-byok']({ dataset: { i: '0' } });
-    assert.equal(calls.slice(beforePreview2).some(([cmd]) => cmd === 'byok_prepare_turn' || cmd === 'byok_review_turn'), false);
-    assert.equal(JSON.stringify(calls).includes('NEW-SESSION-DRAFT-MARKER'), false);
-  } finally {
-    chatBehavior = null;
-    clearChat();
-    chat.destroy();
-  }
-});
-
-test('cancelling a summary before chat_send returns its id preserves the edited draft and never triggers BYOK preview', async () => {
-  reset();
-  chat.destroy();
-  S.instance = {
-    state: 'running', name: 'M', alias: 'm', file: 'm.gguf', pid: 1, started_ms: 1, ctx: 2048,
-  };
-  const settle = () => new Promise(resolve => setImmediate(resolve));
-  const original = [
-    { role: 'user', content: 'PRE-ID-ORIGINAL-USER', done: true },
-    { role: 'assistant', content: 'PRE-ID-ORIGINAL-ANSWER', done: true },
-    { role: 'user', content: 'PRE-ID-RECENT-USER', done: true },
-    { role: 'assistant', content: 'PRE-ID-RECENT-ASSISTANT', done: true, stats: { total_tokens: 120 } },
-  ];
-  let resolveSummaryId;
-  try {
-    S.chat = {
-      messages: original,
-      busy: false, id: null, stats: null, early: [], attachments: [], caps: null, attachError: null,
-    };
-    const originalJson = JSON.stringify(original);
-    chat.onInput({ target: { id: 'chat-in', value: 'DRAFT-BEFORE-ID' } });
-    chatBehavior = () => new Promise(resolve => { resolveSummaryId = resolve; });
-    const pendingSummary = actions['chat-compact']();
-    await settle();
-    assert.ok(calls.some(([name, req]) => name === 'chat_send' && req?.summary_tokens === 256), 'summary request reached bridge');
-    assert.equal(S.chat.busy, true);
-    assert.ok(S.chat.summary, 'summary job is pending before its id arrives');
-    // Cancel through the same action the Stop button uses while the summary id has not arrived.
-    actions['chat-stop']();
-    assert.equal(S.chat.busy, true, 'pre-id cancel waits for the id before busy clears');
-    assert.equal(calls.some(([name]) => name === 'chat_cancel'), false, 'no id yet: cancel command cannot be sent until id arrives');
-    chat.onInput({ target: { id: 'chat-in', value: 'EDITED-DRAFT-WHILE-ID-PENDING-MARKER' } });
-    assert.equal(chat.draftText(), 'EDITED-DRAFT-WHILE-ID-PENDING-MARKER');
-    resolveSummaryId('summary-preid-1');
-    await pendingSummary;
-    assert.equal(S.chat.busy, false);
-    assert.equal(S.chat.summary, null);
-    assert.equal(JSON.stringify(S.chat.messages), originalJson);
-    assert.equal(S.chat.messages.some(m => m.role === 'system'), false);
-    assert.equal(S.chat.summaryError ?? null, null);
-    assert.equal(chat.draftText(), 'EDITED-DRAFT-WHILE-ID-PENDING-MARKER');
-    assert.deepEqual(calls.find(([name]) => name === 'chat_cancel'), ['chat_cancel', { id: 'summary-preid-1' }]);
-    // Late summary stream events after the late id/cancel must be dropped, not committed or previewed.
-    emit({ id: 'summary-preid-1', delta: 'LATE-PREID-SUMMARY-MARKER', done: false });
-    emit({ id: 'summary-preid-1', delta: '', done: true });
-    await settle();
-    assert.equal(JSON.stringify(S.chat.messages).includes('LATE-PREID-SUMMARY-MARKER'), false);
-    assert.equal(JSON.stringify(S.chat.messages), originalJson);
-    assert.equal(chat.draftText(), 'EDITED-DRAFT-WHILE-ID-PENDING-MARKER');
-    assert.equal(calls.some(([name]) => name === 'byok_prepare_turn' || name === 'byok_review_turn'), false);
-    assert.equal(calls.some(([name]) => name === 'byok_get' || name === 'byok_check_target'), false);
-  } finally {
-    chatBehavior = null;
-    clearChat();
-    chat.destroy();
-  }
-});

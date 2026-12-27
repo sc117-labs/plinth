@@ -1,29 +1,13 @@
 // The chat page's Markdown replies in a real browser: screenshots, behaviour and speed.
 //   node tools/proof-chat-markdown.mjs <output directory> [browser channel, default msedge]
-// playwright-core comes from design/mockups or PLINTH_PLAYWRIGHT_FROM, as in drive.mjs.
-//
-// The real ui/ runs in Edge (the engine of WebView2) with a stand-in for the backend: no app process, no build, no model,
-// no user data. Every file is served with the CSP of tauri.conf.json, and anything it blocks fails the run. So does any
-// request that is not for a file of this checkout, which is how "a picture in a reply is never loaded" is checked.
+// How the page is served, and what fails the run by itself: ui-in-edge.mjs. The conversations themselves: proof-chats.mjs.
 import assert from 'node:assert/strict';
-import { createRequire } from 'node:module';
-import { mkdirSync, readFileSync } from 'node:fs';
-import { extname, resolve, sep } from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { mkdirSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { openUi } from './ui-in-edge.mjs';
 
-const here = fileURLToPath(new URL('.', import.meta.url));
-const require = createRequire(process.env.PLINTH_PLAYWRIGHT_FROM || resolve(here, '../../../design/mockups/package.json'));
-const { chromium } = require('playwright-core');
 const out = resolve(process.argv[2] || 'tmp/chat-markdown');
 mkdirSync(out, { recursive: true });
-const ui = resolve(here, '../ui');
-const design = resolve(ui, '../../../design');
-const csp = JSON.parse(readFileSync(resolve(here, '../tauri.conf.json'), 'utf8')).app.security.csp;
-const vendor = {
-  'vendor/mockup.css': 'mockups/app.css', 'vendor/tokens.css': 'tokens/tokens.css',
-  'vendor/sprite.svg': 'icons/sprite.svg', 'vendor/brand/favicon.svg': 'brand/icons/favicon.svg',
-};
-const TYPES = { '.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css', '.json': 'application/json', '.svg': 'image/svg+xml', '.woff2': 'font/woff2' };
 
 // A longer one with every kind of block, for the speed runs.
 const REPLY = {
@@ -98,53 +82,20 @@ $$\\pi(x) \\approx \\int_2^x \\frac{dt}{\\ln t}$$`,
 const ASK = { en: 'How do I check whether a number is prime?', 'zh-CN': '怎么判断一个数是不是质数？' };
 const THOUGHT = { en: 'The person wants a short function. Trial division up to the square root is the simplest correct answer.', 'zh-CN': '用户要一个简短的函数。试除到平方根是最简单又正确的做法。' };
 
-const browser = await chromium.launch({ channel: process.argv[3] || 'msedge' });
-const outside = [], blocked = [], errors = [];
+const u = await openUi({ channel: process.argv[3] || 'msedge' });
+const { browser, page, lang, theme, frame } = u;
 try {
-  const page = await browser.newPage({ viewport: { width: 1280, height: 900 } });
-  page.setDefaultTimeout(8000);
-  page.on('pageerror', (e) => errors.push(e.message));
-  page.on('console', (m) => { if (/Content.Security.Policy/i.test(m.text())) blocked.push(m.text()); });
-  await page.route('**/*', (route) => {
-    const url = new URL(route.request().url());
-    const path = url.pathname.slice(1) || 'index.html';
-    const file = Object.hasOwn(vendor, path) ? resolve(design, vendor[path]) : resolve(ui, path);
-    if (url.origin !== 'https://plinth.test' || !(file.startsWith(ui + sep) || file.startsWith(design + sep))) { outside.push(url.href); return route.abort(); }
-    return route.fulfill({ body: readFileSync(file), headers: { 'content-type': TYPES[extname(file)] || 'application/octet-stream', 'content-security-policy': csp } });
-  });
-  await page.addInitScript(() => {
-    const settings = { theme: 'light', ui_language: 'en', onboarding: { done: true }, presets: {} };
-    const answers = {
-      hardware_profile: { gpus: [] }, settings_get: settings, settings_set: settings,
-      instance_status: { instance: { state: 'running', name: 'Qwen3.5-9B', file: 'model.gguf', ctx: 32768, started_ms: 1 } },
-      gateway_status: { listening: false }, engine_list: [], engine_scan_list: { folders: [], env: [] }, library_list: [], logs_tail: [],
-      metrics_snapshot: { available: false }, update_status: { state: 'idle' }, chat_capabilities: { model: 'Qwen3.5-9B', vision: false },
-      chat_send: 'c1',
-    };
-    window.events = {}; window.opened = []; window.copied = []; window.clipboardWorks = true;
-    Object.defineProperty(navigator, 'clipboard', { value: { writeText: async (text) => { if (!window.clipboardWorks) throw new Error('denied'); window.copied.push(text); } } });
-    window.__TAURI__ = {
-      core: { async invoke(cmd, args) {
-        if (cmd === 'settings_set') return Object.assign(settings, args.req.patch);
-        // what the backend's own check does: https, or http to this PC
-        if (cmd === 'open_url') { window.opened.push(args.req.url); if (!/^https:/.test(args.req.url)) throw JSON.stringify({ code: 'fb_not_web_url', params: {} }); return null; }
-        if (cmd in answers) return answers[cmd];
-        throw Error('no fixture for ' + cmd);
-      } },
-      event: { async listen(name, cb) { window.events[name] = (payload) => cb({ payload }); } },
-    };
-  });
-  await page.goto('https://plinth.test/?noonb#/chat');
-  await page.waitForSelector('#chat-in');
-  await page.evaluate(() => document.fonts.ready);
-
-  const lang = (l) => page.evaluate(async (l) => { await (await import('/js/main.js')).changeLanguage(l); }, l);
-  const theme = (v) => page.evaluate((v) => { document.documentElement.dataset.theme = v; }, v);
-  const messages = (list) => page.evaluate((list) => { const { S } = window.__plinth; Object.assign(S.chat, { busy: false, id: null, error: null, messages: list }); return import('/js/store.js').then((m) => m.notify('chat')); }, list);
-  const emit = (p) => page.evaluate((p) => { window.events['chat://delta']({ id: 'c1', ...p }); }, p);
-  const frame = () => page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
-  const begin = async (text = 'go') => { await page.evaluate((t) => { document.querySelector('#chat-in').value = t; document.querySelector('#chat-send').click(); }, text); await page.waitForFunction(() => window.__plinth.S.chat.id === 'c1'); };
-  const clear = () => page.evaluate(() => document.querySelector('[data-action="chat-clear"]').click());
+  const messages = (list) => page.evaluate(async (list) => {
+    const { S } = window.__plinth, { blank } = await import('/js/screens/chat/chats.js');
+    S.chat = { ...blank(), messages: list };
+    (await import('/js/store.js')).notify('chat');
+  }, list);
+  const emit = ({ delta = '', thinking = '', done, ...more }) => page.evaluate(([delta, thinking, done, more]) => {
+    const [id] = fake.running.keys();
+    if (done) fake.end(id); else fake.delta(id, delta, { thinking, ...more });
+  }, [delta, thinking, done, more]);
+  const clear = () => page.evaluate(() => document.querySelector('[data-action="chats-new"]').click());
+  const begin = async (text = 'go') => { await page.fill('#chat-in', text); await page.press('#chat-in', 'Enter'); await page.waitForFunction(() => window.__plinth.S.chat.busy); };
 
   /* ---------- screenshots ---------- */
   for (const l of ['zh-CN', 'en']) for (const v of ['light', 'dark']) {
@@ -268,7 +219,7 @@ try {
     await clear();
     await begin();
     const r = await page.evaluate(async ({ head, unit, size, field }) => {
-      const send = window.events['chat://delta'];
+      const [id] = fake.running.keys();
       let text = head === unit ? '' : head;
       for (let n = 1; text.length < size; n++) text += unit.replaceAll('#N', n);
       const gaps = [], long = [];
@@ -278,12 +229,13 @@ try {
       let at = 0, last = performance.now();
       const chunk = 120;
       while (at < text.length) {
-        send({ id: 'c1', [field]: text.slice(at, at += chunk), tok_s: 60, tokens: at });
+        const words = text.slice(at, at += chunk);
+        if (field === 'thinking') fake.delta(id, '', { thinking: words }); else fake.delta(id, words, { tok_s: 60, tokens: at });
         await new Promise(requestAnimationFrame);
         const now = performance.now(); gaps.push(now - last); last = now;
       }
       const t0 = performance.now();
-      send({ id: 'c1', done: true });
+      fake.end(id);
       document.querySelector('#chat-list').getBoundingClientRect();
       const end = performance.now() - t0;
       await new Promise((r) => setTimeout(r, 100));
@@ -307,8 +259,6 @@ try {
   await speed('one paragraph 50k', '', '第 #N 句话，没有换行。');
   await speed('plain thinking 50k', '', '想一想第 #N 步。', 'thinking');
 
-  assert.deepEqual(errors, []);
-  assert.deepEqual(blocked, []);
-  assert.deepEqual(outside, []);
+  u.done();
   console.log(`ok: ${browser.version()}, screenshots in ${out}`);
 } finally { await browser.close(); }

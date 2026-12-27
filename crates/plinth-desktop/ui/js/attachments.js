@@ -2,8 +2,8 @@
 // and the finished message show. No imports and no DOM, so tools/test-chat-attachments.mjs can load this file as a data
 // URL and pin the rules without a window.
 //
-// The page reads the file locally — a picker, a drop or a paste hands it the bytes — and sends the text or a `data:`
-// URL with the message. Nothing is uploaded: the only reader is the local engine, through the gateway on this PC.
+// The page reads the file locally — a picker, a drop or a paste hands it the bytes — into a `data:` URL and hands those bytes
+// to the backend with the message, which saves them with the conversation. Nothing is uploaded: the only reader is the local engine, through the gateway on this PC.
 //
 // These limits mirror `plinth_engines::attachments` (the backend checks them again, because the bytes of a message
 // reach the request builder from here). PDF and Office files are not read in this stage: a scan is refused with the
@@ -120,8 +120,3 @@ export function messageHtml(a, h) {
   const cut = isTruncated(a) ? ` · ${h.esc(h.t('chat.attachment_truncated', { size: h.size(ATTACH.include_bytes) }))}` : '';
   return `<span class="chip attach-file">${h.ico('file', true)}<span class="attach-name" title="${h.esc(a.name)}">${h.esc(a.name)}</span><span class="t-meta">${h.esc(h.size(a.size))}${cut}</span></span>`;
 }
-
-/** The value one message sends: the attachment as the page holds it, without a copy of its bytes. */
-export const wire = (a) => (a.kind === 'image'
-  ? { kind: a.kind, name: a.name, size: a.size, mime: a.mime, url: a.url }
-  : { kind: a.kind, name: a.name, size: a.size, mime: a.mime, text: a.text });

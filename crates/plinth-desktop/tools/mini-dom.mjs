@@ -30,6 +30,12 @@ class Node {
     n.parentNode = p;
     this.parentNode = null;
   }
+  insertBefore(n, before) {
+    if (!before) { this.append(n); return; }
+    n.remove();
+    this.childNodes.splice(this.childNodes.indexOf(before), 0, n);
+    n.parentNode = this;
+  }
   contains(n) { for (; n; n = n.parentNode) if (n === this) return true; return false; }
   get children() { return this.childNodes.filter((n) => n.nodeType === 1); }
   get firstElementChild() { return this.children[0] || null; }
@@ -58,20 +64,25 @@ class Fragment extends Node {
   nodeName = '#document-fragment';
 }
 
-/** One simple selector: a tag, #id, .class and [attr] or [attr=value] in any mix, with commas. No combinators. */
+/** Selectors of tags, #id, .class and [attr] or [attr=value] in any mix, inside one another, with commas. No other combinator. */
 function matches(el, sel) {
-  return sel.split(',').map((s) => s.trim()).some((one) => {
-    const parts = one.match(/[#.]?[\w-]+|\[[^\]]+\]/g) || [];
-    if (parts.join('') !== one) throw new Error(`mini-dom cannot read the selector ${one}`);
-    return parts.every((p) => {
-      if (p[0] === '#') return el.id === p.slice(1);
-      if (p[0] === '.') return el.classList.contains(p.slice(1));
-      if (p[0] === '[') {
-        const [, name, value] = /^\[([\w-]+)(?:="?([^"\]]*)"?)?\]$/.exec(p);
-        return el.hasAttribute(name) && (value === undefined || el.getAttribute(name) === value);
-      }
-      return el.nodeName.toLowerCase() === p;
-    });
+  return sel.split(',').map((s) => s.trim().split(/\s+/)).some((chain) => {
+    if (!matchesOne(el, chain.pop())) return false;
+    for (let up = el.parentNode; chain.length && up; up = up.parentNode) if (up.nodeType === 1 && matchesOne(up, chain.at(-1))) chain.pop();
+    return !chain.length;
+  });
+}
+function matchesOne(el, one) {
+  const parts = one.match(/[#.]?[\w-]+|\[[^\]]+\]/g) || [];
+  if (parts.join('') !== one) throw new Error(`mini-dom cannot read the selector ${one}`);
+  return parts.every((p) => {
+    if (p[0] === '#') return el.id === p.slice(1);
+    if (p[0] === '.') return el.classList.contains(p.slice(1));
+    if (p[0] === '[') {
+      const [, name, value] = /^\[([\w-]+)(?:="?([^"\]]*)"?)?\]$/.exec(p);
+      return el.hasAttribute(name) && (value === undefined || el.getAttribute(name) === value);
+    }
+    return el.nodeName.toLowerCase() === p;
   });
 }
 
@@ -111,6 +122,7 @@ class Element extends Node {
   addEventListener() {}
   removeEventListener() {}
   focus() { document.activeElement = this; }
+  getBoundingClientRect() { return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }; }
   select() {}
   get value() { return this.typed ?? (this.nodeName === 'TEXTAREA' ? this.textContent : this.getAttribute('value') || ''); }
   set value(v) { this.typed = v; }
@@ -168,6 +180,8 @@ export function installDom(html) {
       querySelectorAll: (s) => root.querySelectorAll(s),
     },
     window: globalThis,
+    innerWidth: 1280,
+    innerHeight: 900,
     HTMLTemplateElement: Element,
     HTMLDialogElement: class {},
     MutationObserver: class { observe() {} disconnect() {} },

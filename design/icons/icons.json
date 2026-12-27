@@ -338,5 +338,30 @@
   "name": "chevron-right",
   "group": "ui",
   "fillable": false
+ },
+ {
+  "name": "sidebar",
+  "group": "ui",
+  "fillable": true
+ },
+ {
+  "name": "more",
+  "group": "ui",
+  "fillable": false
+ },
+ {
+  "name": "edit",
+  "group": "action",
+  "fillable": true
+ },
+ {
+  "name": "pin",
+  "group": "action",
+  "fillable": true
+ },
+ {
+  "name": "trash",
+  "group": "action",
+  "fillable": true
  }
 ]

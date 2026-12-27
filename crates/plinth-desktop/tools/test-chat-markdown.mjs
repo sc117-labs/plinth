@@ -6,32 +6,20 @@
 // Run: node --test tools/test-chat-markdown.mjs
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { cpSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
-import os from 'node:os';
+import { readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
-import { after, test } from 'node:test';
-import { fileURLToPath, pathToFileURL } from 'node:url';
-import { installDom } from './mini-dom.mjs';
+import { test } from 'node:test';
+import { chatPage, MODEL, ui } from './chat-harness.mjs';
 
-const here = path.dirname(fileURLToPath(import.meta.url));
-const ui = path.join(here, '..', 'ui');
-const { root, flush } = installDom('<section data-view="chat"></section><div id="toasts"></div><dialog id="dlg-info"><h2 id="di-t"></h2><div id="di-body"></div><div id="di-foot"></div></dialog>');
+const h = await chatPage();
+const { S, chat, chats, fake, i18n, load, root, view, flush } = h;
 
-const opened = [], copied = [], listeners = {};
+const opened = [], copied = [];
 let openFails = false, clipboard = true, selected = null;
-globalThis.__TAURI__ = {
-  core: {
-    invoke: async (cmd, args) => {
-      if (cmd === 'chat_send') return 'c1';
-      if (cmd === 'open_url') {
-        opened.push(args.req.url);
-        if (openFails) throw JSON.stringify({ code: 'fb_not_web_url', params: {} });
-        return null;
-      }
-      return {};
-    },
-  },
-  event: { listen: async (name, fn) => { listeners[name] = (payload) => fn({ payload }); } },
+h.commands.open_url = (req) => {
+  opened.push(req.url);
+  if (openFails) throw JSON.stringify({ code: 'fb_not_web_url', params: {} });
+  return null;
 };
 Object.defineProperty(globalThis, 'navigator', {
   configurable: true,
@@ -39,35 +27,22 @@ Object.defineProperty(globalThis, 'navigator', {
 });
 globalThis.getSelection = () => ({ removeAllRanges() {}, addRange(r) { selected = r.node; } });
 document.createRange = () => ({ selectNodeContents(n) { this.node = n; } });
+chat.render();
+await h.settle();
 
-const dir = mkdtempSync(path.join(os.tmpdir(), 'plinth-chat-md-'));
-after(() => rmSync(dir, { recursive: true, force: true }));
-cpSync(path.join(ui, 'js'), dir, { recursive: true });
-writeFileSync(path.join(dir, 'package.json'), '{"type":"module"}');
-const load = (f) => import(pathToFileURL(path.join(dir, f)).href);
-const { S, wire } = await load('store.js');
-const chat = await load('screens/chat.js');
-const i18n = await load('i18n.js');
-i18n.setCatalogs(Object.fromEntries(['en', 'zh-CN'].map((l) => [l, JSON.parse(readFileSync(path.join(ui, 'i18n', `${l}.json`), 'utf8'))])));
-i18n.setLanguage('en');
-await wire();
-
-const view = root.querySelector('[data-view=chat]');
-const conversation = (messages, more = {}) => {
-  S.instance = { state: 'running', name: 'm', ctx: 4096 };
-  S.chat = { messages, busy: false, id: null, stats: null, early: [], attachments: [], caps: null, attachError: null, ...more };
-  chat.render();
-};
+const conversation = (messages) => { S.chat = { ...chats.blank(), messages }; chat.render(); };
 /** The bubble of one finished reply. */
 function draw(content, more) {
   conversation([{ role: 'assistant', model: 'm', content, done: true, ...more }]);
   return view.querySelector('.msg');
 }
 /** A turn that is streaming: `say` sends a chunk and lets the page draw it. */
-function stream() {
-  conversation([{ role: 'user', content: 'q', done: true }, { role: 'assistant', model: 'm', content: '', thinking: '', done: false }], { busy: true, id: 'c1' });
-  const say = (delta, more = {}) => { listeners['chat://delta']({ id: 'c1', delta, ...more }); chat.update('chat'); flush(); };
-  return { say, end: () => say('', { done: true }), md: () => view.querySelector('.md'), list: () => view.querySelector('#chat-list') };
+async function stream() {
+  S.instance = { ...MODEL };
+  const c = await h.open();
+  await h.say('q');
+  const say = (delta, more = {}) => { fake.delta(c.id, delta, more); flush(); };
+  return { say, end() { fake.end(c.id); flush(); }, md: () => view.querySelectorAll('.md').at(-1), list: () => view.querySelector('#chat-list') };
 }
 const count = (el, sel) => el.querySelectorAll(sel).length;
 const tick = () => new Promise((r) => setImmediate(r));
@@ -156,7 +131,7 @@ test('when the code colours or the parser itself fail, the words are still there
     MarkdownIt.prototype.parse = broken;
     const source = '# Title\n\n<b>all</b> of it';
     assert.equal(draw(source).querySelector('.md').textContent, source);
-    const s = stream();
+    const s = await stream();
     s.say(source);
     assert.equal(s.md().textContent, source);
   } finally { hljs.highlight = highlight; MarkdownIt.prototype.parse = parse; }
@@ -246,8 +221,8 @@ test('a link opens through the backend; refused, its address is copied; with no 
   } finally { openFails = false; clipboard = true; }
 });
 
-test('the thinking is open while it streams, folds when the answer starts, and a choice of the person stays', () => {
-  const s = stream();
+test('the thinking is open while it streams, folds when the answer starts, and a choice of the person stays', async () => {
+  const s = await stream();
   s.say('', { thinking: 'hm' });
   const fold = () => view.querySelector('details.think');
   assert.equal(fold()?.open, true);
@@ -265,8 +240,8 @@ test('the thinking is open while it streams, folds when the answer starts, and a
   assert.equal(fold().open, true);
 });
 
-test('an open code block, table and formula are drawn as they grow', () => {
-  const s = stream();
+test('an open code block, table and formula are drawn as they grow', async () => {
+  const s = await stream();
   s.say('Text\n\n```python\ndef f():\n');
   const pre = view.querySelector('pre');
   assert.equal(pre?.textContent, 'def f():');
@@ -287,8 +262,8 @@ test('an open code block, table and formula are drawn as they grow', () => {
   assert.equal(view.querySelector('table'), table);
 });
 
-test('a marker that is not finished yet does not flash as something else', () => {
-  const s = stream();
+test('a marker that is not finished yet does not flash as something else', async () => {
+  const s = await stream();
   const kinds = () => s.md()?.children.map((n) => n.nodeName);
   s.say('A paragraph\n-');
   assert.deepEqual(kinds(), ['P']);
@@ -299,8 +274,8 @@ test('a marker that is not finished yet does not flash as something else', () =>
   assert.equal(s.md().children[2].children.length, 2, 'the second item joins the list');
 });
 
-test('a finished paragraph is never rebuilt, not by later text and not by the end of the reply', () => {
-  const s = stream();
+test('a finished paragraph is never rebuilt, not by later text and not by the end of the reply', async () => {
+  const s = await stream();
   s.say('First.\n\nSecond.\n\nThi');
   assert.equal(s.md()?.children.length, 3);
   const [first, second, third] = s.md().children, words = third.firstChild;
@@ -322,22 +297,22 @@ test('a finished paragraph is never rebuilt, not by later text and not by the en
   } finally { i18n.setLanguage('en'); }
 });
 
-test('streaming in any chunks ends in the same reply as drawing it at once', () => {
+test('streaming in any chunks ends in the same reply as drawing it at once', async () => {
   const source = '# 标题\n\n段落 $a_1$ 和 **粗体**\n下一行\n\n- a\n\n- b\n  1. c\n\n     d\n\n```js\nlet a = `x`;\n\n# not a heading\n```\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\n\\[\nx\n- y\n\\]\n\n[ref] text\n\n---\n\n> q\n> - r\n\n    indented\n\nend\n\n[ref]: https://example.com/\n';
   const whole = draw(source).querySelector('.md')?.innerHTML;
   assert.ok(whole?.includes('data-url="https://example.com/"'));
   let seed = 7;
   const random = (n) => { seed = (seed * 48271) % 2147483647; return seed % n; };
   for (let round = 0; round < 25; round++) {
-    const s = stream();
+    const s = await stream();
     for (let at = 0; at < source.length;) { const n = 1 + random(round < 5 ? 3 : 40); s.say(source.slice(at, at + n)); at += n; }
     s.end();
     assert.equal(s.md().innerHTML, whole);
   }
 });
 
-test('the list follows the end until the reader moves up, even a little, and never pulls them back', () => {
-  const s = stream(), l = s.list();
+test('the list follows the end until the reader moves up, even a little, and never pulls them back', async () => {
+  const s = await stream(), l = s.list();
   let top = 0;
   const height = () => Math.max(100, l.textContent.length);
   Object.defineProperties(l, {
@@ -353,6 +328,25 @@ test('the list follows the end until the reader moves up, even a little, and nev
   s.end();
   assert.equal(view.querySelector('#chat-list'), l);
   assert.equal(l.scrollTop, place);
+});
+
+test('a round that fails to draw freezes nothing: the next one shows every block once', async () => {
+  const MarkdownIt = (await load('screens/chat/third-party/markdown-it/markdown-it.esm.min.mjs')).default;
+  const { ReplyFeed } = await load('screens/chat/markdown.js');
+  const Renderer = Object.getPrototypeOf(new MarkdownIt().renderer), { render } = Renderer;
+  const text = (r) => r.blocks.join('').replace(/<[^>]+>/g, ' ').split(/\s+/).filter(Boolean);
+  const feed = new ReplyFeed();
+  feed.update('one\n\ntwo\n\nthree', false);
+  let left = 2;
+  Renderer.render = function (...args) { if (left-- === 0) throw new Error('broken'); return render.apply(this, args); };
+  try {
+    // the third of these blocks fails, after two of them have been drawn
+    assert.deepEqual(text(feed.update('one\n\ntwo\n\nthree\n\nfour\n\nfive', false)), ['one', 'two', 'three', 'four', 'five']);
+    assert.equal(feed.frozen.length, 1, 'only what was frozen before');
+  } finally { Renderer.render = render; }
+  const next = feed.update('one\n\ntwo\n\nthree\n\nfour\n\nfive\n\nsix', false);
+  assert.deepEqual(text(next), ['one', 'two', 'three', 'four', 'five', 'six']);
+  assert.equal(next.stable, 4);
 });
 
 test('a long reply costs its last blocks, not its length', async () => {

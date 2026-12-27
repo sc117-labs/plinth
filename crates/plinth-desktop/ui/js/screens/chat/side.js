@@ -1,0 +1,299 @@
+// The list of conversations: new, search, groups, the menu of a row, and undo. What it shows comes from chats.js.
+import { $, esc, ico, toast, errorBlock, errParts } from '../../util.js';
+import { t, ta, locale } from '../../i18n.js';
+import { composing } from '../../compose.js';
+import { S } from '../../store.js';
+import * as chats from './chats.js';
+import { syncRows } from './view.js';
+
+/* ---------- small state of the page ---------- */
+
+/** The row the arrow keys stand on: the only one Tab stops at, so a long list is one stop and not hundreds. */
+let stop = null;
+/** `{ cid, where: 'row' | 'top', value }` while a title is being typed. */
+export let renaming = null;
+let menuFor = null;
+/** Only in a narrow window, where the list is a drawer. */
+let drawer = false;
+
+const WIDE = '(min-width: 900px)';
+const wide = () => typeof matchMedia !== 'function' || matchMedia(WIDE).matches;
+export const nameOf = (c) => c?.title || t('chats.untitled');
+const day = (ms) => new Date(ms).setHours(0, 0, 0, 0);
+const isToday = (ms) => day(ms) >= day(Date.now());
+// making a formatter takes far longer than using one, and a list can have thousands of rows
+const formats = new Map();
+function format(ms, kind, options) {
+  const key = locale() + kind;
+  if (!formats.has(key)) formats.set(key, new Intl.DateTimeFormat(locale(), options));
+  return formats.get(key).format(ms);
+}
+function when(ms) {
+  if (isToday(ms)) return format(ms, 'time', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+  const date = { month: 'short', day: 'numeric' };
+  return new Date(ms).getFullYear() === new Date().getFullYear() ? format(ms, 'day', date) : format(ms, 'year', { ...date, year: 'numeric' });
+}
+
+/* ---------- markup ---------- */
+
+export const renameHtml = () => `<input class="input chat-rename" id="chat-rename" maxlength="200" value="${esc(renaming.value)}" aria-label="${ta('chats.rename_label')}">`;
+
+export const headHtml = () => `<div class="chat-side-head">
+    <button type="button" class="btn btn-primary sm" data-action="chats-new">${ico('plus', true)}<span>${t('chats.new')}</span></button>
+    <button type="button" class="btn btn-outline sm" data-action="chats-new-temporary" title="${ta('chats.temporary_note')}">${ico('clock', true)}<span>${t('chats.temporary')}</span></button>
+    <button type="button" class="icon-btn chat-drawer-close" data-action="chats-drawer" aria-label="${ta('chats.close_list')}">${ico('close', true)}</button>
+  </div>
+  <div class="chat-search"><span class="si">${ico('search', true)}</span><input class="input" type="search" id="chat-search" autocomplete="off" spellcheck="false" placeholder="${ta('chats.search')}" aria-label="${ta('chats.search')}" value="${esc(chats.search.query)}"></div>`;
+
+/** The words that were looked for, marked in the piece of text the backend cut out around them. */
+function marked(text, query) {
+  const words = query.trim(), at = text.toLowerCase().indexOf(words.toLowerCase());
+  if (!words || at < 0) return esc(text);
+  // a row is one short line: with all of the text in front of them the words would be past its end
+  const from = at > 16 ? at - 12 : 0;
+  return `${from ? '…' : ''}${esc(text.slice(from, at))}<mark>${esc(text.slice(at, at + words.length))}</mark>${esc(text.slice(at + words.length))}`;
+}
+
+function rowHtml(c, { key, sub, message = null }) {
+  const on = chats.isOpen(c.id), tab = key === stop ? 0 : -1, name = nameOf(c);
+  if (renaming?.where === 'row' && renaming.cid === c.id) return `<li class="chat-row renaming" data-key="${key}">${renameHtml()}</li>`;
+  const busy = chats.live.has(c.id) ? `<span class="chat-live"><i aria-hidden="true"></i>${t('chats.writing')}</span>` : '';
+  return `<li class="chat-row${on ? ' on' : ''}" data-key="${key}">`
+    + `<button type="button" class="chat-row-main" data-action="chats-open" data-id="${c.id}"${message == null ? '' : ` data-message="${message}"`} tabindex="${tab}"${on ? ' aria-current="true"' : ''}>`
+    + `<span class="chat-row-title" title="${esc(name)}">${esc(name)}</span><span class="chat-row-sub">${busy}${busy && sub ? ' · ' : ''}${sub}</span></button>`
+    + `<button type="button" class="icon-btn" data-action="chats-menu" data-id="${c.id}" tabindex="${tab}" aria-haspopup="menu" aria-label="${ta('chats.more_for', { name })}">${ico('more', true)}</button></li>`;
+}
+const group = (key, title) => ({ key, html: `<li class="chat-group"><h2>${title}</h2></li>` });
+const line = (key, html) => ({ key, html: `<li class="chat-group">${html}</li>` });
+
+function rows() {
+  const { search, list, temporary, store } = chats;
+  const out = [];
+  if (search.query.trim()) {
+    for (const h of search.items) out.push({ key: `h${h.conversation.id}`, c: h.conversation, sub: h.message == null ? when(h.conversation.updated_at) : marked(h.excerpt, search.query), message: h.message });
+    if (search.error) out.push(line('error', errorBlock({ ...search.error, noReport: true })));
+    else if (search.loading) out.push(line('state', `<p role="status">${t('chats.searching')}</p>`));
+    else if (!search.items.length) out.push(line('state', `<p role="status">${t('chats.no_match')}</p>`));
+    return out;
+  }
+  const add = (title, key, items) => {
+    if (!items.length) return;
+    out.push(group(key, title));
+    for (const c of items) out.push({ key: `c${c.id}`, c, sub: when(c.updated_at) });
+  };
+  const saved = chats.rows();
+  add(t('chats.group_temporary'), 'temporary', temporary);
+  add(t('chats.group_pinned'), 'pinned', saved.filter((c) => c.pinned));
+  add(t('chats.group_today'), 'today', saved.filter((c) => !c.pinned && isToday(c.updated_at)));
+  add(t('chats.group_earlier'), 'earlier', saved.filter((c) => !c.pinned && !isToday(c.updated_at)));
+  if (list.error) out.push(line('error', `${errorBlock({ ...list.error, noReport: true })}<button type="button" class="btn btn-outline sm" data-action="chats-more">${t('chats.try_again')}</button>`));
+  else if (store.asking || list.loading) out.push(line('state', `<p role="status">${t('chats.loading')}</p>`));
+  else if (list.loaded && !saved.length && !temporary.length) out.push(line('state', `<p>${t('chats.none')}</p>`));
+  return out;
+}
+const drawn = (r) => (r.c ? { key: r.key, html: rowHtml(r.c, r) } : r);
+
+/** What the store said when it was opened, each until it is dismissed or no longer true. */
+function notesHtml() {
+  const s = chats.store.status;
+  if (!s) return '';
+  const note = (id, text, icon = 'info') => (chats.store.seen.has(id) ? '' : `<div class="notice" role="status">${ico(icon, true)}<span>${text}</span><button type="button" class="icon-btn" data-action="chats-dismiss" data-note="${id}" aria-label="${ta('chats.dismiss')}">${ico('close', true)}</button></div>`);
+  if (s.state !== 'ready') {
+    return `${errorBlock({ ...s.error, noReport: true })}<p class="t-meta">${t('chats.failed_note')}</p><button type="button" class="btn btn-outline sm" data-action="chats-retry">${t('chats.try_again')}</button>`;
+  }
+  const { what, why } = errParts({ code: 'chat_store_newer', params: {} });
+  return [
+    s.read_only ? `<div class="notice" role="status">${ico('lock', true)}<span><b>${esc(what)}</b> ${esc(why)}</span></div>` : '',
+    s.preserved ? note('preserved', esc(t('chats.preserved', { path: s.preserved })), 'warning') : '',
+    s.interrupted ? note('interrupted', esc(t('chats.interrupted', { count: s.interrupted }))) : '',
+  ].join('');
+}
+const undoHtml = (u) => `<div class="chat-undo"><span>${esc(u.text?.() || t('chats.deleted', { name: u.title || t('chats.untitled') }))}</span><button type="button" class="btn btn-outline sm" id="undo-${u.key}" data-action="chats-undo" data-key="${u.key}">${t('chats.undo')}</button></div>`;
+
+/** The list as one string. With `draws` its rows are left out: drawSide puts them in. */
+export function sideHtml(draws) {
+  const all = draws ? [] : rows();
+  return `<div id="chat-side-head">${headHtml()}</div><div class="chat-side-notes" id="chat-side-notes">${notesHtml()}</div>
+    <ul class="chat-rows" id="chat-rows" aria-label="${ta('chats.list')}">${all.map((r) => drawn(r).html).join('')}</ul>`;
+}
+export const undosHtml = () => chats.undos.map(undoHtml).join('');
+
+function stopAt(all) {
+  const keys = all.filter((r) => r.c).map((r) => r.key);
+  if (keys.includes(stop)) return stop;
+  return keys.find((k) => k === `c${S.chat.cid}` || k === `h${S.chat.cid}`) ?? keys[0] ?? null;
+}
+
+/* ---------- drawing in place ---------- */
+
+const last = new Map();
+/** Replaces the inside of an element when it is not what was put there last. */
+export function put(id, html) {
+  const node = $(`#${id}`);
+  if (!node || last.get(node) === html) return false;
+  last.set(node, html);
+  for (const n of last.keys()) if (!n.isConnected) last.delete(n);
+  node.innerHTML = html;
+  return true;
+}
+export function drawSide() {
+  const box = $('#chat-rows');
+  if (!box) return;
+  put('chat-side-notes', notesHtml());
+  const all = rows();
+  stop = stopAt(all);
+  syncRows(box, all.map(drawn));
+  drawUndos();
+  if (!$('#chat-search').value.trim() !== !chats.search.query.trim() && !composing(null, $('#chat-search'))) $('#chat-search').value = chats.search.query;
+}
+function drawUndos() {
+  const box = $('#chat-undos');
+  if (box) syncRows(box, chats.undos.map((u) => ({ key: u.key, html: undoHtml(u) })));
+}
+
+/* ---------- the drawer of a narrow window ---------- */
+
+function setDrawer(open) {
+  if (drawer === open) return;
+  drawer = open;
+  $('.chat-app')?.classList[open ? 'add' : 'remove']('drawer');
+  // what is behind the drawer cannot be reached while it is open; the closed drawer is `display: none`, so neither can it
+  if (open) $('#chat-card')?.setAttribute('inert', ''); else $('#chat-card')?.removeAttribute('inert');
+  $('#chat-drawer')?.setAttribute('aria-expanded', String(open));
+  if (open) $('#chat-search')?.focus(); else if (!wide()) $('#chat-drawer')?.focus();
+}
+export const closeDrawer = () => setDrawer(false);
+export const drawerOpen = () => drawer;
+if (typeof matchMedia === 'function') matchMedia(WIDE).addEventListener?.('change', () => setDrawer(false));
+
+/* ---------- the menu of a conversation ---------- */
+
+function menuHtml(c) {
+  const off = !c.temporary && chats.readOnly();
+  const item = (action, icon, label) => `<button type="button" role="menuitem" class="chat-menu-item" data-action="${action}" data-id="${c.id}"${off ? ' disabled' : ''}>${ico(icon, true)}<span>${label}</span></button>`;
+  return item('chats-rename', 'edit', t('chats.rename'))
+    + (c.temporary ? '' : item('chats-pin', 'pin', c.pinned ? t('chats.unpin') : t('chats.pin')))
+    + item('chats-delete', 'trash', t('chats.delete'));
+}
+const find = (cid) => (S.chat.cid === cid ? S.chat.meta : null) || [...chats.list.items, ...chats.temporary, ...chats.search.items.map((h) => h.conversation)].find((c) => c.id === cid);
+const menuItems = () => [...$('#chat-menu').querySelectorAll('button')].filter((b) => !b.disabled);
+function openMenu(b) {
+  const menu = $('#chat-menu'), c = find(Number(b.dataset.id));
+  if (!menu || !c) return;
+  menuFor = { cid: c.id, where: b.dataset.where || 'row' };
+  menu.innerHTML = menuHtml(c);
+  menu.showPopover?.();
+  const at = b.getBoundingClientRect(), size = menu.getBoundingClientRect();
+  menu.style.left = `${Math.max(8, Math.min(at.right - size.width, innerWidth - size.width - 8))}px`;
+  menu.style.top = `${at.bottom + size.height + 8 > innerHeight ? Math.max(8, at.top - size.height - 4) : at.bottom + 4}px`;
+  menuItems()[0]?.focus();
+}
+const closeMenu = () => { try { $('#chat-menu')?.hidePopover?.(); } catch { /* it was closed */ } };
+
+/* ---------- renaming ---------- */
+
+let redraw = () => {};
+/** chat.js draws the page; it is told here because the two would import each other otherwise. */
+export const onRedraw = (fn) => { redraw = fn; };
+
+function beginRename(cid, where) {
+  renaming = { cid, where, value: find(cid)?.title || '' };
+  redraw();
+  $('#chat-rename')?.focus();
+  $('#chat-rename')?.select();
+}
+async function endRename(keep) {
+  if (!renaming) return;
+  const { cid, where, value } = renaming, before = find(cid)?.title || '';
+  renaming = null;
+  redraw();
+  if (where === 'top') $('#chat-title-menu')?.focus(); else $(`#chat-rows [data-id="${cid}"]`)?.focus();
+  if (!keep || !value.trim() || value.trim() === before) return;
+  try { await chats.rename(cid, value); } catch (e) { toast(e.message, 'error'); }
+}
+document.addEventListener('focusout', (e) => { if (e.target?.id === 'chat-rename' && e.target.isConnected) void endRename(true); });
+
+/* ---------- actions ---------- */
+
+/** After a delete the row is gone and the focus with it: Undo is what the person may want next. */
+const focusUndo = () => $('#chat-undos')?.lastElementChild?.querySelector('button')?.focus();
+
+export const actions = {
+  'chats-open'(b) {
+    const cid = Number(b.dataset.id), message = b.dataset.message;
+    stop = b.closest('.chat-row')?.dataset.key ?? stop;
+    closeDrawer();
+    return message == null ? chats.open(cid) : chats.openHit(cid, Number(message));
+  },
+  'chats-more'() { return chats.more(); },
+  'chats-retry'() { return chats.begin(true); },
+  'chats-dismiss'(b) { chats.store.seen.add(b.dataset.note); redraw(); },
+  'chats-drawer'() { setDrawer(!drawer); },
+  'chats-menu'(b) { openMenu(b); },
+  'chats-rename'(b) { closeMenu(); beginRename(Number(b.dataset.id), menuFor?.where || 'row'); },
+  async 'chats-pin'(b) {
+    closeMenu();
+    const c = find(Number(b.dataset.id));
+    try { await chats.pin(c.id, !c.pinned); } catch (e) { toast(e.message, 'error'); }
+  },
+  async 'chats-delete'(b) {
+    closeMenu();
+    try { await chats.remove(Number(b.dataset.id)); focusUndo(); } catch (e) { toast(e.message, 'error'); }
+  },
+  async 'chats-undo'(b) {
+    const u = chats.undos.find((x) => x.key === b.dataset.key);
+    if (!u) return;
+    try { await u.undo(); } catch (e) { toast(e.message, 'error'); redraw(); }
+  },
+};
+
+/* ---------- keys, typing, scrolling ---------- */
+
+let typing = 0;
+export function onInput(e) {
+  if (e.target?.id === 'chat-rename' && renaming) renaming.value = e.target.value;
+  if (e.target?.id !== 'chat-search') return;
+  const words = e.target.value;
+  clearTimeout(typing);
+  // each look goes through every conversation, so it waits for a pause in the typing; an empty field shows the list at once
+  if (words.trim()) typing = setTimeout(() => chats.find(words), 180); else void chats.find('');
+}
+
+function step(from, by, all) {
+  const to = by === 'first' ? 0 : by === 'last' ? all.length - 1 : all.indexOf(from) + by;
+  const next = all[to];
+  if (next) next.focus();
+  return !!next;
+}
+export function onKey(e) {
+  const at = e.target;
+  if (at?.id === 'chat-rename') {
+    if (composing(e)) return;
+    if (e.key === 'Enter' || e.key === 'Escape') { e.preventDefault(); void endRename(e.key === 'Enter'); }
+    return;
+  }
+  const by = { ArrowDown: 1, ArrowUp: -1, Home: 'first', End: 'last' }[e.key];
+  if (by !== undefined && at?.closest?.('#chat-menu')) { e.preventDefault(); step(at, by, menuItems()); return; }
+  if (by !== undefined && at?.closest?.('#chat-rows')) {
+    e.preventDefault();
+    const kind = at.classList.contains('chat-row-main') ? '.chat-row-main' : '.chat-row .icon-btn';
+    step(at, by, [...$('#chat-rows').querySelectorAll(kind)]);
+    return;
+  }
+  if (e.key === 'ArrowDown' && at?.id === 'chat-search' && !composing(e)) { e.preventDefault(); $('#chat-rows .chat-row-main')?.focus(); return; }
+  if (e.key === 'Escape' && drawer) { e.preventDefault(); closeDrawer(); }
+}
+// The row that has the focus is the one Tab comes back to.
+document.addEventListener('focusin', (e) => {
+  const row = e.target?.closest?.('#chat-rows .chat-row');
+  if (!row || row.dataset.key === stop) return;
+  for (const n of $('#chat-rows').querySelectorAll('.chat-row button[tabindex="0"]')) n.setAttribute('tabindex', '-1');
+  for (const n of row.querySelectorAll('button')) n.setAttribute('tabindex', '0');
+  stop = row.dataset.key;
+});
+document.addEventListener('scroll', (e) => {
+  const box = e.target;
+  if (box?.id !== 'chat-rows' || box.scrollHeight - box.scrollTop - box.clientHeight > 600) return;
+  const { search, list } = chats;
+  if (search.query.trim()) { if (search.next && !search.loading) void chats.find(search.query, search.next); } else if (list.next && !list.error) void chats.more();
+}, true);

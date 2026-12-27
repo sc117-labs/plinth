@@ -322,16 +322,17 @@ export class ReplyFeed {
       let blocks = parse(tail, true);
       const table = healTable(tail, blocks.at(-1));
       if (table) blocks = parse(table, true);
+      // All of them are drawn before any is kept: one that fails must not leave half of this round frozen, or the next
+      // round would show those blocks twice.
+      const html = blocks.map((b) => b.html());
       const settled = blocks.length - 2;
       if (settled > 0) {
-        for (const b of blocks.slice(0, settled)) this.frozen.push(b.html());
         let at = 0;
         for (let n = blocks[settled].line; n > 0; n--) at = tail.indexOf('\n', at) + 1;
+        this.frozen.push(...html.splice(0, settled));
         this.head += tail.slice(0, at);
-        blocks = blocks.slice(settled);
       }
-      const stable = this.frozen.length;
-      return { blocks: [...this.frozen, ...blocks.map((b) => b.html())], stable };
+      return { blocks: [...this.frozen, ...html], stable: this.frozen.length };
     } catch {
       return { blocks: [...this.frozen, ...plain(tail)], stable: this.frozen.length };
     }

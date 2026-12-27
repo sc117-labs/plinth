@@ -6,6 +6,7 @@ import { createRequire } from 'node:module';
 import { mkdirSync, writeFileSync } from 'node:fs';
 import { resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { FakeChats } from './fake-chats.mjs';
 const require = createRequire(import.meta.url);
 const { chromium } = require('playwright-core');
 const { PNG } = require('pngjs');
@@ -30,6 +31,7 @@ try {
     if (url.origin !== 'https://plinth.test' || !(file.startsWith(ui) || file.startsWith(design + sep))) return route.abort();
     return route.fulfill({ path: file });
   });
+  await page.addInitScript({ content: `window.FakeChats = ${FakeChats};` });
   await page.addInitScript(() => {
     const settings = { theme: 'light', ui_language: 'en', onboarding: { done: true }, presets: {} };
     const answers = {
@@ -40,12 +42,14 @@ try {
       metrics_snapshot: { available: false }, update_status: { state: 'idle' },
     };
     window.events = {};
+    window.fake = new FakeChats({ emit: (name, p) => events[name](structuredClone(p)), instance: () => window.__plinth.S.instance });
     window.__TAURI__ = {
       core: { async invoke(cmd, args) {
         if (cmd === 'settings_get') await new Promise(r => { window.finishBoot = r; });
         if (cmd === 'settings_set') return Object.assign(settings, args.req.patch);
         if (cmd === 'feedback_info') return new Promise(resolve => { window.release = () => resolve({ links: {} }); });
         if (cmd in answers) return answers[cmd];
+        if (fake.handles(cmd)) return fake.handle(cmd, args.req);
         throw Error('no fixture for ' + cmd);
       } },
       event: { async listen(name, cb) { window.events[name] = payload => cb({ payload }); } },
@@ -182,10 +186,12 @@ try {
   assert.equal(await page.evaluate(() => document.activeElement.id), 'vt-monitor-api');
   await page.evaluate(() => {
     const { S } = window.__plinth;
-    S.instance = { state: 'running', name: 'Fixture', port: 1234 };
-    Object.assign(S.chat, { busy: true, id: 'mock', messages: [{ role: 'assistant', content: '', done: false }] });
+    S.instance = { state: 'running', name: 'Fixture', port: 1234, repo: 'r', file: 'f.gguf', alias: 'f' };
   });
   await go('chat');
+  await page.fill('#chat-in', 'hello');
+  await page.press('#chat-in', 'Enter');
+  await page.waitForFunction(() => window.__plinth.S.chat.busy);
   await page.waitForTimeout(300);
   assert(await page.evaluate(async () => {
     const input = document.querySelector('#chat-in');
@@ -194,11 +200,11 @@ try {
     input.value = 'draft';
     (await import('/js/store.js')).notify('refresh');
     for (const delta of 'streaming') {
-      events['chat://delta']({ id: 'mock', delta });
+      fake.delta(window.__plinth.S.chat.cid, delta);
       events['update://progress']({ pct: .4 });
       await new Promise(requestAnimationFrame);
     }
-    events['chat://delta']({ id: 'mock', done: true });
+    fake.end(window.__plinth.S.chat.cid);
     const kept = input === document.activeElement && document.querySelector('#chat-list').innerText.includes('streaming');
     input.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
     await new Promise(requestAnimationFrame);

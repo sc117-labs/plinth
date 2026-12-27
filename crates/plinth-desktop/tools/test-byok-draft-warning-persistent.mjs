@@ -67,7 +67,7 @@ globalThis.__TAURI__ = {
         if (deleteFailure) throw deleteFailure;
         return null;
       }
-      if (cmd === 'byok_prepare_turn' || cmd === 'byok_review_turn' || cmd === 'chat_send' || cmd.startsWith('chat_')) {
+      if (cmd === 'byok_prepare_turn' || cmd === 'byok_review_turn' || cmd.startsWith('chat')) {
         sendAttempts.push(cmd);
         throw new Error('unexpected send command: ' + cmd);
       }
@@ -305,7 +305,7 @@ test('persistent draft warning survives missing-key, save failure, edit/retry an
     assert.equal(d.nodes['#byok-warning'].textContent.includes(otherCat['byok.draft_warning']), false);
   }
 
-  assert.deepEqual(sendAttempts, [], 'no prepare/review/chat_send command was ever attempted');
+  assert.deepEqual(sendAttempts, [], 'no prepare, review or chat command was ever attempted');
   assert.equal(totalSaveAttempts, 2, 'one fake failed save attempt per language');
   assert.equal(totalDeleteAttempts, 2, 'one fake failed remove attempt per language; no successful delete');
 });

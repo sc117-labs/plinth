@@ -4,7 +4,6 @@
 /* wrappers that let a redraw replace what is around the conversation without touching the conversation */
 .chat-part { display: contents; }
 
-.chat-layout .msg.assistant:not(details) { max-width: 100%; }
 /* what a model wrote stays inside its bubble, a formula with negative space included */
 .md { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-12); min-width: 0; position: relative; overflow: clip; overflow-clip-margin: var(--space-4); overflow-wrap: anywhere; color: var(--color-ink); line-height: 1.6; }
 .md:empty { display: none; }

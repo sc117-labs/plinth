@@ -216,7 +216,7 @@ test('manual resend after an uncertain stop edits, re-previews, confirms with a 
       ]);
       assert.deepEqual(reviews, ['ticket-old', 'ticket-new']);
       assert.deepEqual(cancels, ['ticket-old']);
-      assert.equal(calls.some(([cmd]) => cmd === 'chat_send'), false);
+      assert.equal(calls.some(([cmd]) => cmd === 'chats_send'), false);
       assert.equal(chat.draftText(), 'local draft stays');
       const after = calls.length;
       await flush();

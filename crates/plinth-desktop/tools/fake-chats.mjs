@@ -1,0 +1,300 @@
+// The saved conversations without Rust: the `chats_*` commands as README.md ("Saved conversations") describes them, kept in
+// memory. The node tests and the browser proof use the same one, so both check the page against one set of rules.
+//
+// Replies are written by the test: `chats_send` only opens one, and `delta()`, `end()` and `endUnsaved()` play the backend.
+// The class uses nothing from outside itself, because the proof hands its source to the browser.
+export class FakeChats {
+  static TEMPORARY = 2 ** 40;
+
+  constructor({ emit = () => {}, now = () => Date.now(), instance = () => null } = {}) {
+    Object.assign(this, { emit, now, instance, undoMs: 10_000 });
+    this.reset();
+  }
+  /** Empty again. The ids of conversations go on: the page may still know the old ones. */
+  reset() {
+    this.conversations = new Map();
+    this.files = new Map();
+    this.running = new Map(); // conversation -> { request, reply, at, compacting }
+    this.deletions = new Map();
+    this.next = { conversation: this.next?.conversation ?? 1, temporary: this.next?.temporary ?? FakeChats.TEMPORARY, message: 1, request: 1, deletion: 1 };
+    this.status = { state: 'ready', read_only: false, preserved: null, interrupted: 0, upgraded: false };
+    this.calls = [];
+    /** Set by a test: the next call of a command waits for a promise, or fails with a code. */
+    this.hold = {};
+    this.fail = {};
+  }
+
+  /* ---------- helpers ---------- */
+  error(code, params = {}) { return JSON.stringify({ code, params }); }
+  need(id) {
+    const c = this.conversations.get(id);
+    if (!c || c.deleted) throw this.error('chat_not_found');
+    return c;
+  }
+  open() { if (this.status.state !== 'ready') throw this.error(this.status.error.code, this.status.error.params); }
+  writable(id) { if (id < FakeChats.TEMPORARY) { this.open(); if (this.status.read_only) throw this.error('chat_store_newer'); } }
+  meta(c) {
+    const { id, title, pinned, created_at, updated_at, version, current_leaf, target, imported_target } = c;
+    return structuredClone({ id, title, pinned, created_at, updated_at, version, current_leaf, target, imported_target, settings: {}, temporary: id >= FakeChats.TEMPORARY });
+  }
+  localTarget() {
+    const i = this.instance();
+    if (i?.state !== 'running') throw this.error('chat_no_model');
+    return { kind: 'local', model: i.library_id || `${i.repo}/${i.file}`, instance_alias: i.alias };
+  }
+  live(c) { return [...c.messages.values()].filter((m) => !m.deletion); }
+  children(c, parent) { return this.live(c).filter((m) => m.parent === parent).sort((a, b) => a.id - b.id); }
+  selected(c, parent) { return parent == null ? c.first : c.messages.get(parent).selected_child; }
+  select(c, parent, id) { if (parent == null) c.first = id; else c.messages.get(parent).selected_child = id; }
+  path(c, leaf) {
+    const out = [];
+    for (let id = leaf; id != null; id = c.messages.get(id).parent) out.unshift(c.messages.get(id));
+    return out;
+  }
+  descend(c, id) {
+    for (;;) {
+      const next = c.messages.get(id).selected_child;
+      if (next == null || c.messages.get(next)?.deletion) return id;
+      id = next;
+    }
+  }
+  setLeaf(c, leaf) {
+    for (const m of leaf == null ? [] : this.path(c, leaf)) this.select(c, m.parent, m.id);
+    c.current_leaf = leaf;
+  }
+  summaryFor(c, leaf) {
+    const on = new Set(leaf == null ? [] : this.path(c, leaf).map((m) => m.id));
+    return c.summaries.filter((s) => on.has(s.covers_to) && s.covers_to !== leaf).at(-1) || null;
+  }
+  get(id) {
+    const c = this.need(id);
+    const run = this.running.get(id);
+    const messages = (c.current_leaf == null ? [] : this.path(c, c.current_leaf)).map(({ deletion, ...m }) => ({ ...m, siblings: this.children(c, m.parent).map((s) => s.id) }));
+    return structuredClone({
+      conversation: this.meta(c), messages, summary: this.summaryFor(c, c.current_leaf),
+      running: run && !run.compacting ? { request: run.request, reply: run.reply } : null, compacting: run?.compacting ? run.request : null,
+    });
+  }
+  add(c, parent, role, content, more = {}) {
+    const at = this.now();
+    const m = { id: this.next.message++, parent, selected_child: null, role, status: 'done', content, thinking: '', model: null, target: c.target, usage: null, finish_reason: null, created_at: at, updated_at: at, files: [], deletion: null, ...more };
+    c.messages.set(m.id, m);
+    this.setLeaf(c, m.id);
+    return m;
+  }
+  /** A finished conversation, for a test to begin with: `turns` are [question, answer] pairs. */
+  seed({ title = '', turns = [], target = null, updated_at = this.now(), pinned = false, temporary = false, imported_target = null } = {}) {
+    const id = temporary ? this.next.temporary++ : this.next.conversation++;
+    const c = { id, title, pinned, created_at: updated_at, updated_at, version: 1, current_leaf: null, first: null, target, imported_target, messages: new Map(), summaries: [], deleted: false };
+    this.conversations.set(id, c);
+    for (const [q, a, more] of turns) {
+      this.add(c, c.current_leaf, 'user', q);
+      this.add(c, c.current_leaf, 'assistant', a, more);
+    }
+    return c;
+  }
+  begin(c, parent, compacting = false) {
+    const run = this.running.get(c.id);
+    if (run) throw this.error(run.compacting ? 'chat_compacting' : 'chat_busy');
+    const request = `turn-${this.next.request++}`;
+    this.running.set(c.id, { request, reply: null, at: { thinking: 0, delta: 0 }, compacting });
+    return request;
+  }
+  turn(req, op) {
+    this.writable(req.id);
+    const c = this.need(req.id);
+    if (this.running.has(c.id)) throw this.error(this.running.get(c.id).compacting ? 'chat_compacting' : 'chat_busy');
+    if (c.version !== req.version) throw this.error('chat_changed', { current: c.version });
+    if (!c.target) throw this.error('chat_no_target');
+    if (c.target.kind === 'local') {
+      const i = this.instance();
+      if (i?.state !== 'running' || JSON.stringify(this.localTarget()) !== JSON.stringify(c.target)) throw this.error('chat_model_changed', { model: c.target.model });
+    }
+    let user = null, parent = req.parent ?? null;
+    if (op !== 'regenerate' && op !== 'continue') {
+      const files = (req.files || []).map((f) => {
+        if (f.hash) return { ...c.messages.get(f.message).files.find((x) => x.hash === f.hash) };
+        const hash = `h${this.files.size + 1}`.padEnd(64, '0');
+        this.files.set(hash, f.data);
+        return { hash, name: f.name, mime: f.mime, size: Math.floor(f.data.length * 3 / 4) };
+      });
+      user = this.add(c, parent, 'user', req.content, { files }).id;
+      parent = user;
+    }
+    const request = this.begin(c, parent);
+    const reply = this.add(c, parent, 'assistant', '', { status: 'generating' }).id;
+    this.running.get(c.id).reply = reply;
+    c.version++;
+    c.updated_at = this.now();
+    return { request, conversation: c.id, version: c.version, user, reply };
+  }
+
+  /* ---------- what the backend does by itself ---------- */
+  /** The next words of the reply that is being written. `tell: false` writes them without an event (it got lost, or comes later). */
+  delta(id, delta, { thinking = '', tell = true, ...more } = {}) {
+    const run = this.running.get(id), m = this.conversations.get(id).messages.get(run.reply);
+    const event = { id: run.request, conversation: id, reply: run.reply, done: false, delta, thinking, at: { ...run.at }, elapsed_ms: 100, ...more };
+    m.content += delta; m.thinking += thinking;
+    run.at.delta += delta.length; run.at.thinking += thinking.length;
+    if (tell) this.emit('chat://delta', event);
+    return event;
+  }
+  finish(id, status, more) {
+    const run = this.running.get(id), c = this.conversations.get(id), m = c.messages.get(run.reply);
+    const event = { id: run.request, conversation: id, reply: run.reply, done: true, delta: '', status, finish_reason: status === 'done' ? 'stop' : null, sent: true, elapsed_ms: 900, tokens: 20, tok_s: 50, ...(status === 'stopped' ? { cancelled: true } : {}), ...more };
+    Object.assign(m, { status, finish_reason: event.finish_reason, usage: { tokens: 20, tok_s: 50, elapsed_ms: 900, total_tokens: 120 }, model: this.instance()?.name || null });
+    if (status === 'refused' && this.children(c, m.parent).length === 1) c.messages.get(m.parent).status = 'refused';
+    c.updated_at = this.now();
+    return { event, c };
+  }
+  end(id, status = 'done', more = {}) {
+    const { event, c } = this.finish(id, status, more);
+    this.running.delete(id);
+    event.version = ++c.version;
+    if (more.tell !== false) this.emit('chat://delta', event);
+    return event;
+  }
+  /** The reply ended but the disk refused it; `saved()` is the try that works. */
+  endUnsaved(id, code = 'chat_store_disk_full') {
+    const { event } = this.finish(id, 'done', {});
+    this.emit('chat://delta', { ...event, save_error: { code, params: {} } });
+  }
+  saved(id) {
+    const { reply } = this.running.get(id), c = this.conversations.get(id);
+    this.running.delete(id);
+    this.emit('chats://saved', { conversation: id, reply, version: ++c.version });
+  }
+  compactStep(id, pass, part, parts) { this.emit('chats://compact', { id: this.running.get(id).request, conversation: id, done: false, pass, part, parts }); }
+  compactEnd(id, { content = 'Notes.', error = null, cancelled = false } = {}) {
+    const { request, end } = this.running.get(id), c = this.conversations.get(id);
+    this.running.delete(id);
+    const event = { id: request, conversation: id, done: true, sent: true };
+    if (cancelled) event.cancelled = true;
+    else if (error) event.error = error;
+    else { c.summaries.push({ covers_to: end, content, model: 'm', created_at: this.now() }); event.version = ++c.version; }
+    this.emit('chats://compact', event);
+  }
+
+  /* ---------- the commands ---------- */
+  handles(cmd) { return cmd.startsWith('chats_') || cmd === 'chat_cancel'; }
+  async handle(cmd, req = {}) {
+    this.calls.push([cmd, structuredClone(req)]);
+    if (this.hold[cmd]) { const wait = this.hold[cmd]; delete this.hold[cmd]; await wait; }
+    if (this.fail[cmd]) { const e = this.fail[cmd]; delete this.fail[cmd]; throw this.error(e.code || e, e.params); }
+    return this[cmd](req);
+  }
+  chats_status({ retry }) { if (retry && this.afterRetry) this.status = this.afterRetry; return structuredClone(this.status); }
+  chats_create({ title = '', target = null, temporary = false }) {
+    if (!temporary) this.writable(0);
+    return this.meta(this.seed({ title, target: target ? this.localTarget() : null, temporary }));
+  }
+  ordered() {
+    return [...this.conversations.values()].filter((c) => !c.deleted && c.id < FakeChats.TEMPORARY)
+      .sort((a, b) => b.pinned - a.pinned || b.updated_at - a.updated_at || b.id - a.id);
+  }
+  page(rows, after, limit, of = (x) => x) {
+    const past = (c) => !after || c.pinned < after.pinned || (c.pinned === after.pinned && (c.updated_at < after.updated_at || (c.updated_at === after.updated_at && c.id < after.id)));
+    const items = rows.filter((r) => past(of(r))).slice(0, limit), last = items.at(-1) && of(items.at(-1));
+    return { items, next: items.length === limit ? { pinned: last.pinned, updated_at: last.updated_at, id: last.id } : null };
+  }
+  chats_list({ after = null, limit = 50 }) {
+    this.open();
+    const { items, next } = this.page(this.ordered(), after, limit);
+    return { items: items.map((c) => this.meta(c)), next };
+  }
+  chats_search({ query, after = null, limit = 50 }) {
+    this.open();
+    const words = query.trim().toLowerCase();
+    const hits = !words ? [] : this.ordered().flatMap((c) => {
+      const m = this.live(c).filter((x) => x.content.toLowerCase().includes(words)).at(-1);
+      const text = m ? m.content : c.title.toLowerCase().includes(words) ? c.title : null;
+      if (text == null) return [];
+      const at = text.toLowerCase().indexOf(words);
+      return [{ conversation: c, message: m?.id ?? null, excerpt: text.slice(Math.max(0, at - 40), at + words.length + 40).split(/\s+/).join(' ').trim() }];
+    });
+    const { items, next } = this.page(hits, after, limit, (h) => h.conversation);
+    return { items: items.map((h) => ({ ...h, conversation: this.meta(h.conversation) })), next };
+  }
+  chats_get({ id }) { if (id < FakeChats.TEMPORARY) this.open(); return this.get(id); }
+  chats_file({ hash }) { return Uint8Array.from(atob(this.files.get(hash)), (c) => c.charCodeAt(0)).buffer; }
+  change(id, set) { this.writable(id); const c = this.need(id); Object.assign(c, set); return { version: ++c.version }; }
+  chats_rename({ id, title }) { return this.change(id, { title: title.split(/\s+/).join(' ').trim() }); }
+  chats_pin({ id, pinned }) { return this.change(id, { pinned }); }
+  chats_set_target({ id }) { const target = this.localTarget(); return { ...this.change(id, { target }), target }; }
+  chats_delete({ id }) {
+    this.writable(id);
+    const run = this.running.get(id);
+    this.need(id).deleted = true;
+    if (run) { if (run.compacting) this.compactEnd(id, { error: { code: 'chat_compact_changed', params: {} } }); else this.end(id, 'stopped'); }
+    return { undo_ms: this.undoMs };
+  }
+  chats_undo_delete({ id }) {
+    const c = this.conversations.get(id);
+    if (!c?.deleted) throw this.error('chat_not_found');
+    c.deleted = false;
+    return this.meta(c);
+  }
+  chats_delete_message({ id, message }) {
+    this.writable(id);
+    const c = this.need(id), top = c.messages.get(message);
+    if (!top || top.deletion) throw this.error('chat_not_found');
+    const deletion = this.next.deletion++, old = { leaf: c.current_leaf, selected: this.selected(c, top.parent) };
+    let messages = 0;
+    const hide = (m) => { m.deletion = deletion; messages++; this.live(c).filter((x) => x.parent === m.id).forEach(hide); };
+    hide(top);
+    const beside = this.children(c, top.parent);
+    if (old.selected === message) this.select(c, top.parent, (beside.filter((m) => m.id < message).at(-1) || beside[0])?.id ?? null);
+    if (c.messages.get(c.current_leaf)?.deletion) {
+      const go = this.selected(c, top.parent);
+      this.setLeaf(c, go == null ? top.parent : this.descend(c, go));
+    }
+    this.deletions.set(deletion, { id, old });
+    c.version++;
+    return { deletion, messages, version: c.version, current_leaf: c.current_leaf, undo_ms: this.undoMs };
+  }
+  chats_undo_delete_message({ id, deletion }) {
+    const c = this.need(id), d = this.deletions.get(deletion);
+    if (!d) throw this.error('chat_not_found');
+    this.deletions.delete(deletion);
+    for (const m of c.messages.values()) if (m.deletion === deletion) m.deletion = null;
+    this.setLeaf(c, d.old.leaf);
+    c.version++;
+    return this.meta(c);
+  }
+  chats_select({ id, message }) {
+    this.writable(id);
+    const c = this.need(id), m = c.messages.get(message);
+    if (!m || m.deletion) throw this.error('chat_not_found');
+    this.setLeaf(c, this.descend(c, message));
+    c.version++;
+    return this.get(id);
+  }
+  chats_fork({ id, message, title }) {
+    const from = this.need(id);
+    const c = this.seed({ title, target: from.target, temporary: id >= FakeChats.TEMPORARY });
+    for (const m of this.path(from, message)) this.add(c, c.current_leaf, m.role, m.content, { status: m.status, files: m.files, model: m.model, usage: m.usage });
+    return this.meta(c);
+  }
+  chats_send(req) { return this.turn(req, 'send'); }
+  chats_edit(req) { return this.turn(req, 'edit'); }
+  chats_regenerate(req) { return this.turn(req, 'regenerate'); }
+  chats_continue(req) { return this.turn(req, 'continue'); }
+  chats_compact({ id, leaf, version }) {
+    this.writable(id);
+    const c = this.need(id);
+    if (c.version !== version) throw this.error('chat_changed', { current: c.version });
+    const path = this.path(c, leaf), question = path.findLastIndex((m) => m.role === 'user');
+    if (question < 2 || path.at(-1).status !== 'done') throw this.error('chat_compact_unready');
+    const request = this.begin(c, null, true);
+    this.running.get(id).end = path[question].parent;
+    return { request, conversation: id };
+  }
+  chat_cancel({ id }) {
+    for (const [conversation, run] of this.running) {
+      if (run.request !== id) continue;
+      if (run.compacting) this.compactEnd(conversation, { cancelled: true }); else this.end(conversation, 'stopped');
+    }
+  }
+  chats_export() { return { cancelled: false, path: 'C:/chat.json' }; }
+  chats_import() { return { cancelled: false, conversation: this.meta(this.seed({ title: 'Imported', turns: [['q', 'a']], imported_target: { kind: 'service', model: 'gpt-x', host: 'api.example.com' } })) }; }
+}

@@ -139,8 +139,7 @@ dialog .in .items > li, dialog .in .row { min-width: 0; }
 .prep-space details .t-item { margin-top: var(--space-8); }
 
 /* chat */
-.chat-card { gap: var(--space-14); }
-.chat-list { display: grid; gap: var(--space-12); align-content: start; min-height: 260px; max-height: calc(100vh - 380px); overflow: auto; padding: var(--space-4); }
+.chat-list { display: grid; gap: var(--space-12); align-content: start; overflow: auto; padding: var(--space-4); }
 .chat-empty { display: grid; gap: var(--space-8); justify-items: start; }
 .msg { display: grid; gap: var(--space-4); max-width: 80%; padding: var(--space-12) var(--space-16); border-radius: var(--radius-panel); background: var(--color-chip); }
 .msg.user { justify-self: end; background: var(--color-action); color: var(--color-on-action); }
@@ -149,8 +148,6 @@ dialog .in .items > li, dialog .in .row { min-width: 0; }
 .caret { display: inline-block; width: var(--space-8); height: var(--space-14); vertical-align: text-bottom; background: currentColor; border-radius: var(--radius-tile); animation: breathe var(--motion-pulse) var(--motion-ease-standard) infinite alternate; }
 .composer { display: flex; gap: var(--space-8); align-items: flex-end; }
 .composer textarea { flex: 1; min-height: var(--layout-control-h); padding: var(--space-10) var(--space-16); resize: none; }
-.chat-stats { display: flex; gap: var(--space-8); flex-wrap: wrap; }
-.chat-stats b { font-variant-numeric: tabular-nums; color: var(--color-ink); }
 /* attachments (issue #239): the composer's preview chips, the quiet line a text-only model shows, and the drop target.
    The picture is drawn from the one `data:` URL the message keeps and sends — there is no second copy for a thumbnail. */
 .chat-card { position: relative; }
@@ -220,8 +217,6 @@ dialog.onb[open] { display: grid; animation: onb-in var(--motion-long) var(--mot
 .row.pick .tail { display: grid; gap: var(--space-4); justify-items: end; flex: none; }
 .onb-or { display: flex; align-items: center; gap: var(--space-12); }
 .onb-or::before, .onb-or::after { content: ""; flex: 1; border-top: var(--layout-hairline) solid var(--color-hairline); }
-.onb-chat { display: grid; gap: var(--space-12); }
-.onb-chat .chat-list { min-height: 180px; max-height: 300px; }
 .guide { display: grid; gap: var(--space-12); background: var(--color-pebble); border-radius: var(--radius-card); padding: var(--layout-card-padding); }
 
 @media (max-width: 1100px) {
@@ -762,26 +757,16 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
 .next-step b { flex: none; background: var(--color-pebble); border-radius: 50%; width: 30px; line-height: 30px; text-align: center; }
 .next-step > div, .studio-recent > div, #library-query { flex: 1; min-width: 0; }
 .studio-overview { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--layout-card-gap); }
-.studio-more > summary, #chat-settings > summary { cursor: pointer; padding: var(--space-8) 0; }
-.chat-layout { display: grid; gap: var(--layout-card-gap); grid-template-columns: minmax(0, 1.45fr) minmax(320px, .65fr); }
-.chat-side { display: grid; gap: var(--layout-card-gap); align-content: start; min-width: 0; }
-.chat-layout .chat-card { display: flex; flex-direction: column; min-height: 570px; }
-.chat-card header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--space-12); }
-.chat-layout .chat-list { flex: 1 1 280px; min-width: 0; grid-template-columns: minmax(0, 1fr); gap: var(--space-20); padding: var(--space-4); }
-.chat-layout .msg .who { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
-.chat-layout .msg { width: fit-content; max-width: 78%; min-width: 0; }
+.studio-more > summary { cursor: pointer; padding: var(--space-8) 0; }
 .reply-block { display: grid; gap: var(--space-8); min-width: 0; grid-template-columns: minmax(0, 1fr); }
 .reply-stats { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-4) var(--space-12); font: var(--type-meta); color: var(--color-secondary); font-variant-numeric: tabular-nums; }
 .reply-stats strong { color: var(--color-ink); font-weight: 500; }
-.chat-layout .composer { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; }
 .chat-limit { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: var(--space-8); min-width: 0; }
 /* the 16ch box leaves room for the whole English placeholder (or seven digits) beside its padding, border and native
    spinner; a narrow card wraps the field under the caption instead of squeezing the text (issue #587) */
 .chat-limit .input { width: 16ch; max-width: 100%; }
-.chat-name { max-width: 40vw; overflow-wrap: anywhere; white-space: normal; height: auto; }
 @media (max-width: 1040px) {
-  .chat-layout, .studio-overview, .studio-grid { grid-template-columns: minmax(0, 1fr); }
-  .chat-layout .msg { max-width: 92%; }
+  .studio-overview, .studio-grid { grid-template-columns: minmax(0, 1fr); }
 }
 
 .view:is([data-view=settings], [data-view=engines], [data-view=monitor], [data-view=help], [data-view=feedback]) {

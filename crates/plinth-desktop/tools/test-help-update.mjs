@@ -24,7 +24,7 @@ const jsDir = path.join(here, '..', 'ui', 'js');
 const mainSrc = readFileSync(path.join(jsDir, 'main.js'), 'utf8');
 const onboardingSrc = readFileSync(path.join(jsDir, 'onboarding.js'), 'utf8');
 // The UI modules import each other relatively and the checkout has no "type": "module" (the temp-copy loading
-// tools/test-chat-race.mjs uses).
+// tools/test-byok-preview.mjs uses).
 const dir = mkdtempSync(path.join(os.tmpdir(), 'plinth-help-update-'));
 cpSync(jsDir, dir, { recursive: true });
 writeFileSync(path.join(dir, 'package.json'), '{"type":"module"}');

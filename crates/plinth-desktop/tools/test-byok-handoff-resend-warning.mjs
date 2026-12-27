@@ -5,7 +5,7 @@
 // do not resend before checking, and never false not-sent/definite-failure/local-chat wording.
 // turn_failed stays generic (cannot confirm whether sent, does not assert handoff); ticket-less,
 // pre-handoff cancelled/stale/unverified, definite not-sent, and local chat do not get these
-// warnings. It also checks drafts/local chat stay intact and no automatic resend or chat_send
+// warnings. It also checks drafts/local chat stay intact and no automatic resend or local send
 // occurs. No real WebView/Tauri IPC, settings, credentials, network, models or engines.
 import assert from 'node:assert/strict';
 import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -150,7 +150,7 @@ async function submitDraft(active, text) {
 }
 
 function turnCalls() {
-  return calls.filter(([cmd]) => ['byok_prepare_turn', 'byok_review_turn', 'byok_cancel_turn', 'chat_send'].includes(cmd));
+  return calls.filter(([cmd]) => ['byok_prepare_turn', 'byok_review_turn', 'byok_cancel_turn', 'chats_send'].includes(cmd));
 }
 
 test('uncertain post-ticket warnings cover service records and duplicate resend only for turn_stopped, turn_discarded, and turn_failed', () => {
@@ -234,7 +234,7 @@ test('byok_after_handoff shows turn_discarded warning, keeps an editable draft, 
     assert.equal(active.box.value, draft, `${lang}: draft kept`);
     assert.doesNotMatch(active.html, /id="byok-text"[^>]*readonly/, `${lang}: draft remains editable`);
     assert.equal(chat.draftText(), 'local draft stays', `${lang}: local chat draft untouched`);
-    assert.equal(calls.some(([cmd]) => cmd === 'chat_send'), false, `${lang}: no local chat_send`);
+    assert.equal(calls.some(([cmd]) => cmd === 'chats_send'), false, `${lang}: no local send`);
     const after = calls.length;
     await flush();
     assert.equal(calls.length, after, `${lang}: no automatic retry`);
@@ -346,7 +346,7 @@ test('ticket-unknown review failures show turn_failed duplicate warning without 
       assert.equal(active.box.value, draft, `${lang}/${raw}: draft kept`);
       assert.doesNotMatch(active.html, /id="byok-text"[^>]*readonly/, `${lang}/${raw}: editable draft`);
       assert.equal(chat.draftText(), 'local draft stays', `${lang}/${raw}: local draft untouched`);
-      assert.equal(calls.some(([cmd]) => cmd === 'chat_send'), false, `${lang}/${raw}: no chat_send`);
+      assert.equal(calls.some(([cmd]) => cmd === 'chats_send'), false, `${lang}/${raw}: no local send`);
       const after = calls.length;
       await flush();
       assert.equal(calls.length, after, `${lang}/${raw}: no automatic retry`);
@@ -360,7 +360,7 @@ test('ticket-unknown review failures show turn_failed duplicate warning without 
   }
 });
 
-test('manual retry after an uncertain warning needs an explicit fresh ticket, never chat_send', async () => {
+test('manual retry after an uncertain warning needs an explicit fresh ticket, never a local send', async () => {
   for (const lang of ['en', 'zh-CN']) {
     const catalog = lang === 'en' ? en : zh;
     for (const [firstError, firstKey] of [['byok_after_handoff', 'chat.turn_discarded'], ['byok_request_failed', 'chat.turn_failed']]) {
@@ -395,7 +395,7 @@ test('manual retry after an uncertain warning needs an explicit fresh ticket, ne
         ['byok_prepare_turn', { keyRef: profile.keyRef, text: edited }],
         ['byok_review_turn', { id: 'ticket-2' }],
       ], `${lang}/${firstError}: manual retry uses fresh explicit prepare/review ticket`);
-      assert.equal(calls.slice(before).some(([cmd]) => cmd === 'chat_send'), false, `${lang}/${firstError}: manual retry never calls chat_send`);
+      assert.equal(calls.slice(before).some(([cmd]) => cmd === 'chats_send'), false, `${lang}/${firstError}: manual retry never sends locally`);
       assert.equal(active.html.includes(catalog['chat.turn_cancelled']), true, `${lang}/${firstError}: fresh attempt reaches cancelled state`);
       assert.equal(active.html.includes(catalog[firstKey]), false, `${lang}/${firstError}: old warning replaced by explicit attempt result`);
       assert.equal(active.box.value, edited);
@@ -456,7 +456,7 @@ test('post-handoff stop and unknown cancel show turn_stopped warning; pre-handof
       const afterCancel = calls.length;
       await flush();
       assert.equal(calls.length, afterCancel, `${lang}/${String(behavior)}: no automatic retry after stop/cancel`);
-      assert.equal(calls.some(([cmd]) => cmd === 'chat_send'), false, `${lang}/${String(behavior)}: no local chat_send`);
+      assert.equal(calls.some(([cmd]) => cmd === 'chats_send'), false, `${lang}/${String(behavior)}: no local send`);
       settleReview.resolve('late synthetic answer');
       await flush();
       assert.equal(active.html.includes('late synthetic answer'), false, `${lang}/${String(behavior)}: late reply ignored`);

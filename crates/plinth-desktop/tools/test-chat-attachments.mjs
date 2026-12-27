@@ -123,13 +123,8 @@ test('the composer keeps a list, refuses a ninth file and removes by position', 
   assert.deepEqual(A.removeAt(undefined, 0), []);
 });
 
-test('a picture keeps one data URL and a text file one string, and the wire value copies neither', () => {
+test('a picture is drawn from its one data URL', () => {
   const img = { kind: 'image', name: 'shot.png', size: 12, mime: 'image/png', url: 'data:image/png;base64,AAAA' };
-  const txt = { kind: 'text', name: 'a.txt', size: 3, mime: 'text/plain', text: 'abc' };
-  assert.deepEqual(A.wire(img), { kind: 'image', name: 'shot.png', size: 12, mime: 'image/png', url: 'data:image/png;base64,AAAA' });
-  assert.deepEqual(A.wire(txt), { kind: 'text', name: 'a.txt', size: 3, mime: 'text/plain', text: 'abc' });
-  // the wire object carries the same string, not a second buffer
-  assert.equal(A.wire(img).url, img.url);
   assert.equal(A.chipHtml(img, 0, h).match(/data:image\/png;base64,AAAA/g).length, 1, 'one copy in the chip');
   assert.equal(A.messageHtml(img, h).match(/data:image\/png;base64,AAAA/g).length, 1, 'one copy in the message');
 });

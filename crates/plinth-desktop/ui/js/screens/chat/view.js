@@ -92,6 +92,32 @@ export function patchBlocks(host, blocks, stable = 0) {
   while (node) { const next = node.nextElementSibling; node.remove(); node = next; }
 }
 
+const rowsOf = new WeakMap(); // node -> { key, html }
+/**
+ * Makes the children of `box` the given rows, in this order: `{ key, html }`, or `{ key, make, patch }` for a row that draws
+ * itself. A row that is there already keeps its node, and a row whose markup is the same is not touched.
+ */
+export function syncRows(box, rows) {
+  const wanted = new Set(rows.map((r) => r.key)), have = new Map();
+  for (const node of [...box.children]) {
+    const key = rowsOf.get(node)?.key;
+    if (wanted.has(key)) have.set(key, node); else node.remove();
+  }
+  let at = box.firstElementChild;
+  for (const row of rows) {
+    let node = have.get(row.key);
+    if (!node) {
+      node = row.make ? row.make() : parseHtml(row.html).firstElementChild;
+      rowsOf.set(node, { key: row.key, html: row.html });
+    } else if (row.patch) row.patch(node);
+    else if (rowsOf.get(node).html !== row.html) {
+      morph(node, parseHtml(row.html).firstElementChild);
+      rowsOf.get(node).html = row.html;
+    }
+    if (node === at) at = at.nextElementSibling; else box.insertBefore(node, at);
+  }
+}
+
 /**
  * Keeps a scrolling box at its end while its content grows, until the reader moves up; coming back to the end follows
  * again. `before()` goes ahead of a change and `after()` behind it.
@@ -110,5 +136,7 @@ export function follower(box, near = 36) {
       else if (gap() <= 1) on = true; // nothing left below (the conversation was cleared): at the end again
       last = box.scrollTop;
     },
+    /** The page itself moved the box; that says nothing about the reader. */
+    moved() { on = gap() < near; last = box.scrollTop; },
   };
 }

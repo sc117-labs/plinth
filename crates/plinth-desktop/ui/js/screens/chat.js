@@ -1,27 +1,31 @@
-// Chat: built-in chat test page. Streams from the running instance and shows speed and VRAM.
+// Chat: the conversations of this PC, saved by Plinth and answered by the running model.
+//
+// chat/chats.js knows the conversations and talks to the backend, chat/side.js draws the list, and this file draws the open
+// conversation and the composer. The page sends new words and files with the version it shows; the history is the backend's.
 //
 // Attachments (issue #239): a picture or a text file can be attached from the button, by dropping it on the card, or by
 // pasting a picture. The file is read here, on this PC — nothing is uploaded — and the bytes go only to the local
-// engine, through the gateway the chat has always used. js/attachments.js holds the rules (what a file is, how big it
-// may be, what the chip says); this screen reads the file, keeps one copy in the message and asks the backend whether
-// the running model can see (the same facts the library card shows).
-import { $, esc, ico, bad, toast, gb, hint, errorBlock, redrawKeepFocus, copyText, markCopied, infoDialog } from '../util.js';
-import { S, running, applyChat } from '../store.js';
+// engine, through the gateway the chat has always used, and to the folder of the saved conversations. js/attachments.js holds
+// the rules (what a file is, how big it may be, what the chip says); this screen reads the file, keeps one copy in the message
+// and asks the backend whether the running model can see (the same facts the library card shows).
+import { $, esc, ico, bad, toast, errorBlock, errParts, redrawKeepFocus, copyText, markCopied, infoDialog } from '../util.js';
+import { S, running } from '../store.js';
 import { api, byokChanges } from '../api.js';
 import { chatTarget } from './chat-target.mjs';
 import { t, th, ta, lz, raw } from '../i18n.js';
-import { ATTACH, IMAGE_EXT, TEXT_EXT, kindOf, problemOf, removeAt, sizeLabel, chipHtml, messageHtml, wire } from '../attachments.js';
-
-import { compact, context, canCompact } from '../chat-context.js';
+import { ATTACH, IMAGE_EXT, TEXT_EXT, kindOf, problemOf, removeAt, sizeLabel, chipHtml, messageHtml } from '../attachments.js';
+import { context } from '../chat-context.js';
 import { composing } from '../compose.js';
 import { ReplyFeed } from './chat/markdown.js';
-import { canPatch, applyStyles, parseHtml, morph, patchText, patchBlocks, adoptBlocks, follower } from './chat/view.js';
+import { canPatch, parseHtml, morph, patchText, patchBlocks, adoptBlocks, follower, syncRows } from './chat/view.js';
+import * as chats from './chat/chats.js';
+import * as side from './chat/side.js';
 
 const el = () => $('[data-view=chat]');
 const target = chatTarget(api);
 const local = () => target.state.kind === 'local';
 byokChanges.addEventListener('change', () => {
-  dropParked(true);
+  dropParked();
   if (local()) return;
   forgetTurn();
   target.invalidate();
@@ -35,16 +39,6 @@ const chatSet = () => S.settings?.chat || {};
 const h = { t, ico, esc, size: sizeLabel };
 /** What the file picker offers: the same extensions js/attachments.js accepts. */
 const ACCEPT = [...IMAGE_EXT, ...TEXT_EXT].map((e) => `.${e}`).join(',');
-/** The text in the composer, kept across a redraw (attaching a file redraws the card, and the words must stay). */
-let draft = '';
-/** Per-chat draft/attachment revision counters and the active ordinary-send refusal recovery record. */
-const editGenerations = new WeakMap();
-function editGeneration(c) {
-  let g = editGenerations.get(c);
-  if (!g) { g = { draft: 0, attachments: 0 }; editGenerations.set(c, g); }
-  return g;
-}
-let refusalRecovery = null;
 /** Per-session pending/failed attachment entries, bounded reads and selection-order commits. Memory only. */
 const ATTACH_READ_LIMIT = 2;
 const attachSessions = new WeakMap();
@@ -89,11 +83,11 @@ function releaseAttachSlot(job, pump = true) {
   if (!job.slot) return;
   job.slot = false;
   job.st.inFlight = Math.max(0, job.st.inFlight - 1);
-  if (pump && S.chat === job.c) pumpAttachQueue(job.c, job.st);
+  if (pump && !job.c.gone) pumpAttachQueue(job.c, job.st);
 }
 /** Start queued reads up to the per-session limit, skipping entries removed before they start. */
 function pumpAttachQueue(c, st) {
-  if (S.chat !== c) return;
+  if (c.gone) return;
   while (st.inFlight < ATTACH_READ_LIMIT && st.queue.length) {
     const job = st.queue.shift();
     if (job.entry.cancelled || !st.entries.includes(job.entry)) continue;
@@ -109,40 +103,13 @@ function abortAttachRead(job) {
   job.cancelRead = null;
   try { cancel(); } catch {}
 }
-/** Cancel all attachment work for a cleared session: drop waiting Files, abort started readers, mark stale. */
-function cancelAttachSession(c) {
-  const st = attachSessions.get(c);
-  if (!st) return;
-  for (const job of st.queue) {
-    job.file = null;
-    job.entry = null;
-  }
-  st.queue.length = 0;
-  for (const entry of st.entries) {
-    entry.cancelled = true;
-    const job = entry.job;
-    if (job) {
-      job.file = null;
-      abortAttachRead(job);
-      releaseAttachSlot(job, false);
-    }
-    entry.job = null;
-    if (entry.counted) {
-      entry.counted = false;
-      st.active = Math.max(0, st.active - 1);
-    }
-  }
-  st.entries.length = 0;
-}
 /** The model the capability answer belongs to: asking again on every redraw would be a loop, asking again for another
  *  model is the point. */
 let capsFor = null;
 
+let caps = null;
 /** Whether the running model can see, from the backend's own answer for this exact model. */
-const vision = () => {
-  const c = S.chat.caps;
-  return !!(c?.vision && c.model && c.model === S.instance?.name);
-};
+const vision = () => !!(caps?.vision && caps.model && caps.model === S.instance?.name);
 
 /** Asks the backend for the running model's vision facts once per model (a start, a switch or a stop changes the key). */
 function ensureCaps() {
@@ -151,57 +118,23 @@ function ensureCaps() {
   const key = `${S.instance?.state}|${S.instance?.name || ''}|${S.instance?.file || ''}|${S.instance?.started_ms || 0}`;
   if (capsFor === key) return;
   capsFor = key;
-  S.chat.caps = null;
+  caps = null;
   api.chatCapabilities()
     .then((c) => {
       if (capsFor !== key) return;
-      const changed = S.chat.caps?.model !== c.model || S.chat.caps?.vision !== c.vision;
-      S.chat.caps = c;
+      const changed = caps?.model !== c.model || caps?.vision !== c.vision;
+      caps = c;
       if (changed && el() && !el().hidden) render();
     })
-    .catch(() => { if (capsFor === key) S.chat.caps = null; });
+    .catch(() => { if (capsFor === key) caps = null; });
 }
-
-/** The refusals the backend answers a turn with before anything is sent (issue #282): a picture on a model that cannot
- *  see, a file this stage does not send, one too large, or too many of them. */
-const REFUSAL_CODES = new Set(['chat_vision_required', 'chat_attachment_type', 'chat_attachment_size', 'chat_attachment_count']);
 
 /** The backend's next-step buttons this screen owns. Other actions (View logs, Start it in Studio, Report)
  *  already have a global handler; without this mapping Retry is rendered with an action nobody handles. */
 const ERROR_ACTIONS = { retry: 'chat-retry' };
 
-/** A turn the backend refused: the message stays on screen (the conversation is not rewritten behind the person's
- *  back), but it is never sent again with the history — otherwise one refused picture would make every later plain
- *  text turn fail too — and its words come back to the box, so nothing typed is lost. The files stay on the refused
- *  message: putting them back in the composer would send them again with the next turn, which is the very thing that
- *  was just refused. Restoration is one-shot and only for an ordinary composer send whose chat, draft revision,
- *  attachment revision and input state (including an open composition) are unchanged; retry and example sends never
- *  establish a recovery record.
- *  Returns whether anything changed, so the caller redraws once. */
-export function adoptRefusal(c) {
-  const code = c?.error?.code;
-  if (!code || !REFUSAL_CODES.has(code)) return false;
-  const m = c.messages[c.messages.length - 2];
-  if (!m || m.role !== 'user' || m.refused) return false;
-  m.refused = true;
-  const recovery = refusalRecovery && refusalRecovery.chat === c && refusalRecovery.user === m
-    ? refusalRecovery
-    : null;
-  if (recovery) refusalRecovery = null;
-  if (recovery && S.chat === c && m.content) {
-    const g = editGeneration(c);
-    const input = $('#chat-in');
-    const imeOpen = !!input && composing(null, input);
-    if (g.draft === recovery.draft && g.attachments === recovery.attachments && !imeOpen) draft = m.content;
-  }
-  return true;
-}
-
-/** The words in the composer, kept across a redraw. The page writes it through `onInput`; a test reads it here. */
-export function draftText() { return draft; }
-
-/** The chat whose ordinary-send refusal can still be restored, or null once consumed or cleared. Tests read it here. */
-export function refusalRecoveryChat() { return refusalRecovery?.chat ?? null; }
+/** The words in the composer of the open conversation. A test reads them here. */
+export function draftText() { return S.chat.draft ?? ''; }
 
 /** One attachment of a message: the picture once (the same `data:` URL the request carries), or a file's text. */
 function attachmentsHtml(m) {
@@ -228,25 +161,17 @@ function thinkHtml(m, i, shell) {
 /** `shell` leaves out the two parts that stream (the thinking and the answer): patchMessage puts those in place itself. */
 export function msgHtml(m, i, shell = false) {
   // _new is set once, when the message is pushed: the bubble rises as it arrives, and a streamed patch never re-enters.
-  if (m.role === 'system') {
-    // A summary is local history. Only an explicit click copies its own text into the separate editable BYOK preview;
-    // nothing is sent until the user reviews and confirms the host's native dialog.
-    const pick = Number.isInteger(i)
-      ? `<div class="chips"><button type="button" class="btn btn-outline sm" data-action="chat-summary-byok" data-i="${i}" ${S.chat?.busy ? 'disabled' : ''}>${t('chat.summary_to_byok')}</button></div>`
-      : '';
-    return `<details class="msg assistant"><summary>${t('chat.summary')}</summary><p>${esc(m.content)}</p>${pick}</details>`;
-  }
-  const refused = m.refused ? `<p class="t-meta">${t('chat.turn_refused')}</p>` : '';
+  const refused = m.refused && m.role === 'user' ? `<p class="t-meta">${t('chats.refused')}</p>` : '';
   const live = m.done === false;
   const open = `<div class="msg ${m.role}${live ? ' live' : ''}${m._new ? ' enter' : ''}${m.refused ? ' refused' : ''}"${live ? ' aria-busy="true"' : ''}>`;
   // what the person typed stays exactly what they typed
   if (m.role === 'user') return `${open}<span class="who">${t('chat.you')}</span><p>${esc(m.content)}</p>${attachmentsHtml(m)}${refused}</div>`;
-  const tail = live && !m.content ? '<span class="caret"></span>' : m.cancelled ? t('chat.stopped') : '';
+  const ended = m.cancelled ? t('chat.stopped') : m.interrupted ? `<span class="t-meta">${t('chats.cut_off')}</span>` : m.failed ? `<span class="t-meta">${t('chats.reply_failed')}</span>` : '';
+  const tail = live && !m.content ? '<span class="caret"></span>' : ended;
   return `${open}<span class="who">${esc(m.model || S.instance.name || t('common.models'))}</span>${thinkHtml(m, i, shell)}`
     + `<div class="md" data-keep>${shell ? '' : blocksOf(m).blocks.join('')}</div>${tail ? `<p class="msg-tail">${tail}</p>` : ''}${attachmentsHtml(m)}${refused}</div>`;
 }
 
-// Keep the global stats strip for onboarding only. Each desktop answer owns its footer.
 export function replyHtml(m, i, shell = false) {
   const bubble = msgHtml(m, i, shell);
   if (m.role !== 'assistant') return bubble;
@@ -267,18 +192,14 @@ export function replyHtml(m, i, shell = false) {
   const footer = !m.stats || metrics.every(([,v]) => v === '—')
     ? (m.done ? t('chat.unavailable') : t('common.generating'))
     : `<span class="badge ${estimated ? 'mist' : 'sage'} plain">${label}</span>${metrics.map(([k, v]) => `<span>${k} <strong>${v}</strong></span>`).join('')}`;
+  // only the last reply: an earlier one would take what came after it out of view
+  const retry = (m.failed || m.interrupted) && m === S.chat.messages?.at(-1) && !S.chat.error && !chats.occupied(S.chat)
+    ? `<button type="button" class="btn btn-ghost sm" data-action="chat-retry">${ico('refresh', true)}<span>${t('chats.try_again')}</span></button>`
+    : '';
   const copy = m.done !== false && m.content
     ? `<button type="button" class="btn btn-ghost sm reply-copy" data-action="chat-copy" data-i="${i}" title="${ta('chat.copy_reply')}">${ico('copy', true)}<span>${t('common.copy')}</span></button>`
     : '';
-  return `<div class="reply-block">${bubble}<div class="reply-foot"><div class="reply-stats" aria-label="${ta('chat.reply_stats')}" title="${ta('chat.stats_note')}">${footer}</div>${copy}</div></div>`;
-}
-
-export function statsHtml() {
-  const s = S.chat.stats, i = S.instance;
-  return `<div class="chat-stats" aria-label="${ta('chat.status')}">
-    <span class="chip">${ico('clock', true)}${th('chat.speed_tok_s', { tok_s: raw(s ? s.tok_s.toFixed(1) : '—') })} ${hint('toks', '?')}</span>
-    <span class="chip">${ico('gpu', true)}${th('chat.vram_gb', { vram_mb: raw(gb((s?.vram_mb ?? i.vram_mb ?? 0) / 1024, 2)) })}</span>
-    <span class="chip">${ico('terminal', true)}${th('chat.wrote_tokens', { tokens: raw(s?.tokens ?? 0) })}</span></div>`;
+  return `<div class="reply-block">${bubble}<div class="reply-foot"><div class="reply-stats" aria-label="${ta('chat.reply_stats')}" title="${ta('chat.stats_note')}">${footer}</div>${retry}${copy}</div></div>`;
 }
 
 /** One pending or failed attachment row; a failed row renders its own stored refusal reason. */
@@ -311,8 +232,6 @@ function refreshAttachments(c) {
     if (!el() || el().hidden) return;
     const area = $('#chat-attach-area');
     if (area) area.innerHTML = attachmentAreaHtml(c);
-    const space = $('#chat-space');
-    if (space) space.innerHTML = spaceHtml();
     const locked = attachBlocked(c);
     const send = $('#chat-send');
     if (send && send.dataset?.action === 'chat-send') {
@@ -321,40 +240,113 @@ function refreshAttachments(c) {
         send.setAttribute?.('aria-disabled', 'true');
       } else {
         send.disabled = false;
-        if (running()) send.removeAttribute?.('aria-disabled');
+        if (sendable(c)) send.removeAttribute?.('aria-disabled');
         else send.setAttribute?.('aria-disabled', 'true');
       }
     }
     const suggests = el().querySelectorAll?.('[data-action="chat-suggest"]');
-    if (suggests) suggests.forEach((button) => { button.disabled = locked || !running() || c.busy; });
+    if (suggests) suggests.forEach((button) => { button.disabled = locked || !sendable(c); });
   } catch {}
 }
-/** The composer's own row: the attach button, the preview chips, the refusal in words, and the field. */
-function composerHtml(on) {
-  const c = S.chat;
+
+/* ---------- where a message goes ---------- */
+
+/** Whether the model a conversation is for is the one that runs. Only for the page: the backend checks the same before a send. */
+function fits(target) {
+  const i = S.instance;
+  return running() && target?.kind === 'local' && target.instance_alias === i.alias && target.model === (i.library_id || `${i.repo}/${i.file}`);
+}
+/** Why the open conversation cannot send now, or null. Each of these is refused by the backend too; here it is said before
+ *  anything was typed for nothing, with what to do instead. */
+function hindrance(c) {
+  if (!c.temporary && !chats.canSave()) return 'store';
+  if (c.cid == null) return running() ? null : 'no-model';
+  const target = c.meta?.target;
+  if (target && fits(target)) return null;
+  if (!c.meta) return null; // still loading
+  return !target ? 'no-target' : target.kind === 'service' ? 'service' : 'other-model';
+}
+const sendable = (c) => !hindrance(c) && !chats.occupied(c);
+const short = (model) => String(model || '').split('/').at(-1);
+
+function hindranceHtml(c) {
+  const why = hindrance(c), target = c.meta?.target;
+  if (!why) return '';
+  const studio = `<button class="link" data-action="goto" data-to="workspace">${t('chat.go_to_studio_to_start')}</button>`;
+  const use = running() ? `<div class="chips"><button type="button" class="btn btn-outline sm" data-action="chats-use-running">${th('chats.use_running', { model: S.instance.name })}</button></div>` : ` ${studio}`;
+  const box = (text, more) => `<div class="notice" id="chat-why">${ico('info')}<div class="grow"><span>${text}</span>${more}</div></div>`;
+  if (why === 'store') return box(t('chats.cannot_save'), `<div class="chips"><button type="button" class="btn btn-outline sm" data-action="chats-new-temporary">${t('chats.new_temporary')}</button></div>`);
+  if (why === 'no-model') return box(t('chat.start_a_model_first_to'), ` ${studio}`);
+  if (why === 'no-target') {
+    const from = c.meta.imported_target;
+    return box(from ? th(from.host ? 'chats.imported_from_host' : 'chats.imported_from', { model: short(from.model), host: from.host || '' }) : t('chats.no_target'), use);
+  }
+  if (why === 'service') return box(th('chats.service_target', { model: short(target.model), host: target.host || '' }), use);
+  return box(th(running() ? 'chats.other_model' : 'chats.model_off', { model: short(target.model) }), use);
+}
+
+/** What stands between the conversation and the composer: why nothing can be sent, what went wrong, what is not saved yet. */
+function notesHtml(c) {
+  const why = hindranceHtml(c);
+  // the reason above says the same as these answers of the backend, and has the button
+  const same = why && ['chat_model_changed', 'chat_no_target', 'chat_no_model', 'chat_store_newer'].includes(c.error?.code);
+  const unsaved = c.unsaved
+    ? `<div class="notice caution" role="alert">${ico('warning')}<div class="grow"><p class="t-item">${t('chats.unsaved')}</p><p class="t-meta">${esc(errParts(c.unsaved.error).what)} ${t('chats.unsaved_note')}</p></div></div>`
+    : '';
+  const loading = c.loadError ? `${errorBlock({ ...c.loadError, noReport: true })}<div class="chips"><button type="button" class="btn btn-outline sm" data-action="chats-reload">${t('chats.try_again')}</button></div>` : '';
+  return `${loading}${unsaved}${c.compactError ? errorBlock({ ...c.compactError, next: [] }) : ''}${c.error && !same ? errorBlock(c.error, ERROR_ACTIONS) : ''}${why}`;
+}
+
+/** The composer's buttons: one to send, or one to stop what is being written. */
+function sendHtml(c) {
+  if (c.busy || c.sending || c.compacting) return `<button class="btn btn-outline" id="chat-send" data-action="chat-stop">${ico('stop', true)}${t('common.stop')}</button>`;
   const locked = attachBlocked(c);
+  return `<button class="btn btn-primary" id="chat-send" data-action="chat-send" ${sendable(c) && !locked ? '' : 'aria-disabled="true"'} ${locked ? 'disabled' : ''}>${ico('send', true)}${t('common.send')}</button>`;
+}
+/** The composer's own row: the attach button, the preview chips, the refusal in words, and the field. It stays on the page while
+ *  replies come and go, so what is typed, and how far an input method has got with it, is never in the way of a redraw. */
+function composerHtml(c) {
   return `<div id="chat-attach-area">${attachmentAreaHtml(c)}</div>
     <div class="composer">
       <input type="file" id="chat-file" hidden multiple accept="${esc(ACCEPT)}">
-      <button type="button" class="icon-btn" data-action="chat-attach" aria-label="${ta('chat.attach_a_file')}" title="${ta('chat.attach_a_file')}" ${on ? '' : 'aria-disabled="true"'}>${ico('attach')}</button>
-      <textarea class="input" id="chat-in" rows="2" placeholder="${ta('chat.type_here_enter_sends_shift')}" aria-label="${ta('common.type_a_message')}" ${on ? '' : 'disabled'}>${esc(draft)}</textarea>
-      ${c.busy ? `<button class="btn btn-outline" id="chat-send" data-action="chat-stop">${ico('stop', true)}${t('common.stop')}</button>` : `<button class="btn btn-primary" id="chat-send" data-action="chat-send" ${on && !locked ? '' : 'aria-disabled="true"'} ${locked ? 'disabled' : ''}>${ico('send', true)}${t('common.send')}</button>`}
-    </div>`;
+      <button type="button" class="icon-btn" data-action="chat-attach" aria-label="${ta('chat.attach_a_file')}" title="${ta('chat.attach_a_file')}">${ico('attach')}</button>
+      <textarea class="input" id="chat-in" rows="2" placeholder="${ta('chat.type_here_enter_sends_shift')}" aria-label="${ta('common.type_a_message')}">${esc(c.draft ?? '')}</textarea>
+      <span class="chat-part" id="chat-part-send">${sendHtml(c)}</span>
+    </div>
+    <div class="chat-space" id="chat-space">${spaceHtml(c)}</div>`;
 }
 
-const modelKey = () => JSON.stringify([S.instance?.alias, S.instance?.file, S.instance?.pid, S.instance?.started_ms]);
-function spaceHtml() {
-  const c = S.chat;
-  const same = !c.modelKey || c.modelKey === modelKey();
-  const pendingFiles = !!c.attachments?.length || attachBlocked(c);
-  const info = context(same ? c.messages : [], S.instance.ctx, draft);
-  const n = v => raw(v ?? '—');
-  return `<p class="t-meta">${th('chat.space_line', { used: n((info.estimated ? '≈' : '') + (info.used ?? '—')), max: n(info.max), left: n(info.left) })}</p>
-    ${info.warn ? `<p class="t-item">${t('chat.space_warn')}</p>` : ''}
-    ${c.summary ? `<p role="status">${esc(c.progress || '')}</p>` : ''}
-    ${c.summaryError ? `<p role="alert">${t(c.summaryError)}</p>` : ''}
-    ${pendingFiles ? `<p role="status">${t('chat.compact_files')}</p>` : ''}
-    ${same && canCompact(c.messages) ? `<button class="btn btn-pebble sm" data-action="chat-compact" ${pendingFiles || c.busy || !info.max ? 'disabled' : ''}>${t('chat.compact')}</button>` : ''}`;
+/** What a request of this conversation would carry: the notes in place of what they stand for, then the rest. */
+function carried(c) {
+  if (!c.summary) return c.messages;
+  const from = c.messages.findIndex((m) => m.id === c.summary.covers_to) + 1;
+  const rest = c.messages.slice(from), last = rest.at(-1);
+  // the figures of a reply from before the notes count what the notes have replaced
+  if (last && last.created_at < c.summary.created_at) rest[rest.length - 1] = { ...last, beforeCompaction: true };
+  return [{ role: 'system', content: c.summary.content }, ...rest];
+}
+/** Whether there is something to summarize: a complete answer to the last question, and more than one message before it. */
+function canCompact(c) {
+  const list = carried(c), question = list.findLastIndex((m) => m.role === 'user');
+  return c.cid != null && question >= 2 && list.at(-1).status === 'done' && !!list.at(-1).content.trim();
+}
+function spaceHtml(c) {
+  if (!local() || !c.messages?.length) return '';
+  const parts = [];
+  if (fits(c.meta?.target)) {
+    const info = context(carried(c), S.instance.ctx, c.draft ?? '');
+    const n = (v) => raw(v ?? '—');
+    parts.push(`<span>${th('chat.space_line', { used: n((info.estimated ? '≈' : '') + (info.used ?? '—')), max: n(info.max), left: n(info.left) })}</span>`);
+    if (info.warn) parts.push(`<b>${t('chat.space_warn')}</b>`);
+  }
+  if (c.compacting || (c.sending && c.compact)) {
+    const { pass, part, parts: total } = c.compact || {};
+    parts.push(`<span role="status">${pass ? t('chat.compacting', { pass, part, total }) : t('chats.compact_starting')}</span>`);
+  } else {
+    if (c.compact?.stopped) parts.push(`<span role="status">${t('chats.compact_stopped')}</span>`);
+    if (sendable(c) && canCompact(c)) parts.push(`<button type="button" class="btn btn-pebble sm" data-action="chat-compact">${t('chat.compact')}</button>`);
+  }
+  return parts.join('');
 }
 
 // External drafts and answers never enter local chat history or settings.
@@ -367,20 +359,9 @@ let external = { text: '' };
 const MAYBE_SENT = new Set(['chat.turn_stopped', 'chat.turn_discarded', 'chat.turn_failed']);
 let parked = null;
 let parkedEpoch = 0;
-// A pending summary-preview choice stays in memory only; it never holds or renders the parked draft text.
-let summaryReplace = null;
-// A summary preview protects the parked draft/status until the same target verifies or the user consumes it.
-let summaryProtected = null;
-let summaryCheck = null;
-function dropParked(redraw = false) {
+function dropParked() {
   parked = null;
   parkedEpoch++;
-  summaryProtected = null;
-  summaryCheck = null;
-  if (summaryReplace) {
-    summaryReplace = null;
-    if (redraw && local() && el() && !el().hidden) render();
-  }
 }
 function cautionStatus(status) {
   return MAYBE_SENT.has(status) ? status : null;
@@ -396,8 +377,6 @@ function forgetTurn() {
 }
 
 export function destroy() {
-  summaryReplace = null;
-  summaryCheck = null;
   // Retire the ticket/reply as before; verified text stays in memory, and a possibly-sent
   // or unknown outcome also keeps its warning across navigation.
   if (target.state.kind === 'verified') {
@@ -494,160 +473,226 @@ function renderPreview() {
   });
 }
 
+/* ---------- the page ---------- */
+
+/** The settings of every local chat, behind a button of the conversation's head. */
+function optionsHtml() {
+  const i = S.instance;
+  return `<label class="switch"><input type="checkbox" id="chat-thinking" data-chat="thinking" ${chatSet().thinking !== false ? 'checked' : ''}><span class="track"></span><span>${t('chat.thinking')}</span></label>
+    <p class="t-meta">${t('chat.thinking_hint')}</p>
+    <label class="chat-limit"><span>${t('chat.longest_answer')}</span><input class="input mono" id="chat-max" type="number" min="1" max="1048576" data-chat="max_tokens" value="${chatSet().max_tokens ?? ''}" placeholder="${ta('chat.no_limit')}"></label>
+    <p class="t-meta">${t('chat.no_limit_means_the_engine')}</p>
+    ${running() && i.ctx > 0 ? `<p class="t-item">${th('hub.context', { context: i.ctx })}</p>` : ''}
+    <div class="chips"><button class="btn btn-ghost sm" data-action="goto" data-to="monitor">${t('common.monitor')}</button>
+      <button class="btn btn-ghost sm" data-action="goto" data-to="models/downloaded">${t('chat.switch_model')}</button>
+      <button class="btn btn-outline sm" data-action="chat-byok">${t('chat.target_preview')}</button></div>`;
+}
+function headHtml(c) {
+  const name = c.cid == null ? (c.temporary ? t('chats.new_temporary') : t('chats.new')) : side.nameOf(c.meta);
+  const title = side.renaming?.where === 'top' && side.renaming.cid === c.cid ? side.renameHtml() : `<h1 class="t-card" id="h-chat" tabindex="-1" title="${esc(name)}">${esc(name)}</h1>`;
+  const menu = c.cid == null ? '' : `<button type="button" class="icon-btn" id="chat-title-menu" data-action="chats-menu" data-where="top" data-id="${c.cid}" aria-haspopup="menu" aria-label="${ta('chats.more_for', { name })}">${ico('more', true)}</button>`;
+  const model = running() ? `<span class="chip chat-name" title="${esc(S.instance.file || '')}">${esc(S.instance.name)}</span>` : '';
+  return `<button type="button" class="icon-btn" id="chat-drawer" data-action="chats-drawer" aria-expanded="${side.drawerOpen()}" aria-controls="chat-side" aria-label="${ta('chats.open_list')}">${ico('sidebar', true)}</button>
+    <div class="chat-title">${title}${menu}</div>
+    ${c.temporary ? `<span class="badge plain mist">${t('chats.temporary')}</span>` : ''}${model}`;
+}
+const temporaryHtml = (c) => (c.temporary ? `<p class="chat-temporary">${ico('clock', true)}<span>${t('chats.temporary_note')}</span></p>` : '');
+
+const emptyHtml = (c) => (c.loaded === false
+  ? `<div class="chat-empty"><p class="t-meta" role="status">${c.loadError ? '' : t('chats.loading_one')}</p></div>`
+  : `<div class="chat-empty"><p class="t-item">${t('chat.say_something')}</p><p class="t-meta">${t('chat.type_here_enter_sends_shift')}</p>
+      <div class="chips">${SUGGEST.map((s, j) => `<button class="btn btn-pebble sm" id="chat-example-${j}" data-action="chat-suggest" data-text="${esc(s)}" ${sendable(c) && !attachBlocked(c) ? '' : 'disabled'}>${t('chat.example_' + j)}</button>`).join('')}</div></div>`);
+
+/** The parts that are drawn again as a whole, when they are not what they were. The conversation, the composer's field and the
+ *  search field are not among them: those are patched, or left alone. */
+const parts = (c) => ({
+  'chat-part-head': headHtml(c),
+  'chat-part-temporary': temporaryHtml(c),
+  'chat-part-notes': notesHtml(c),
+  'chat-part-send': sendHtml(c),
+  'chat-space': spaceHtml(c),
+  'chat-options': optionsHtml(),
+});
+
+let drawnLanguage = null;
 export function render() {
   if (!local()) return renderPreview();
-  const c = S.chat, on = running(), i = S.instance;
-  if (on) ensureCaps();
-  else { capsFor = null; c.caps = null; }
-  const known = on && c.caps?.model === i.name && !!c.caps;
-  const expanded = $('#chat-settings')?.open;
-  const badge = (enabled, pending = false) => `<span class="badge ${enabled ? 'sage' : 'mist'} plain">${pending ? '—' : enabled ? t('chat.available') : t('chat.unsupported')}</span>`;
-  const parts = {
-    head: `<div class="page-head">
-      <div><div class="page-title-row"><h1 class="t-display" id="h-chat" tabindex="-1">${t('common.chat')}</h1>
-        ${on ? `<span class="badge ink">${t('downloads.server_running')}</span>` : ''}</div>
-        <p class="t-meta">${on ? t('chat.intro') : t('common.no_model_is_running')}</p></div>
-      ${on ? `<div class="chips"><span class="chip chat-name" title="${esc(i.file)}">${esc(i.name)}</span><span class="chip">${ico('lock', true)}${t('chat.processed_on_this_pc_only')}</span></div>` : ''}
-    </div>`,
-    top: `<p class="attach-drop" aria-hidden="true">${ico('attach', true)}<span>${t('chat.drop_to_attach')}</span></p>
-      <header><h2 class="t-card">${t('chat.conversation')}</h2>
-        <div class="chips"><button class="btn btn-ghost sm" data-action="chat-clear" ${c.messages.length ? '' : 'disabled'}>${t('chat.clear_conversation')}</button>
-        ${on ? `<button class="btn btn-pebble sm" data-action="goto" data-to="models/downloaded">${t('chat.switch_model')}</button>` : ''}</div>
-      </header>
-      ${on ? '' : `<div class="notice">${ico('info')}<span>${t('chat.start_a_model_first_to')} <button class="link" data-action="goto" data-to="workspace">${t('chat.go_to_studio_to_start')}</button></span></div>`}`,
-    foot: `${summaryReplace ? `<div class="notice" role="alert" id="chat-summary-replace">${ico('info')}<div><span>${t('chat.summary_replace_prompt')}</span>${parked?.status ? `<p class="t-meta">${t(parked.status)}</p>` : ''}<div class="chips"><button type="button" class="btn btn-outline sm" data-action="chat-summary-replace-cancel">${t('chat.summary_replace_cancel')}</button><button type="button" class="btn btn-primary sm" data-action="chat-summary-replace-confirm">${t('chat.summary_replace_confirm')}</button></div></div></div>` : ''}
-      ${c.error ? errorBlock(c.error, ERROR_ACTIONS) : ''}
-      ${composerHtml(on)}`,
-    side: `<section class="card chat-opts">
-        <header><h2 class="t-card">${t('chat.controls')}</h2><span id="chat-stats" class="chat-stats">${hint('toks', '?')}</span></header>
-        <div class="chips"><span class="chip">${t('chat.target_local')}</span>
-          <button class="btn btn-outline sm" data-action="chat-byok" ${c.busy ? 'disabled' : ''}>${t('chat.target_preview')}</button></div>
-        ${on ? `<div id="chat-space">${spaceHtml()}</div>` : ''}
-        <label class="switch"><input type="checkbox" id="chat-thinking" data-chat="thinking" ${chatSet().thinking !== false ? 'checked' : ''}><span class="track"></span><span>${t('chat.thinking')}</span></label>
-        <label class="chat-limit"><span>${t('chat.longest_answer')}</span><input class="input mono" id="chat-max" type="number" min="1" max="1048576" data-chat="max_tokens" value="${chatSet().max_tokens ?? ''}" placeholder="${ta('chat.no_limit')}"></label>
-        <details id="chat-settings" ${expanded ? 'open' : ''}><summary>${t('chat.context')}</summary>
-          <p class="t-meta">${t('chat.stats_note')}</p><p class="t-meta">${t('chat.no_limit_means_the_engine')}</p><p class="t-meta">${t('chat.thinking_hint')}</p>
-          ${on && i.ctx > 0 ? `<p class="t-item">${th('hub.context', { context: i.ctx })}</p>` : ''}
-          <button class="btn btn-ghost sm" data-action="goto" data-to="monitor">${t('common.monitor')}</button>
-        </details>
-      </section>
-      <section class="card"><h2 class="t-card">${t('chat.capabilities')}</h2>
-        <div class="split">${t('chat.text')}${badge(on, !on)}</div>
-        <div class="split">${t('chat.image')}${badge(known && vision(), !known)}</div>
-        ${known && !vision() ? `<p class="t-meta attach-hint">${t('chat.pictures_need_a_vision_model')}</p>` : ''}
-      </section>
-      <section class="card"><h2 class="t-card">${t('chat.examples')}</h2>
-        <div class="chips">${SUGGEST.map((s,j) => `<button class="btn btn-pebble sm" id="chat-example-${j}" data-action="chat-suggest" data-text="${esc(s)}" ${on && !c.busy && !attachBlocked(c) ? '' : 'disabled'}>${t('chat.example_' + j)}</button>`).join('')}</div>
-      </section>`,
-  };
-  const list = canPatch() ? $('#chat-list', el()) : null;
+  const c = S.chat;
+  if (running()) ensureCaps(); else { capsFor = null; caps = null; }
+  void chats.begin();
+  if (canPatch() && $('#chat-list', el()) && drawnLanguage === t('common.copy')) return draw();
+  drawnLanguage = t('common.copy');
+  const at = parts(c), part = (name) => `<div class="chat-part" id="chat-part-${name}">${at[`chat-part-${name}`]}</div>`;
   redrawKeepFocus(el(), () => {
-    // The conversation stays on the page and only what changed in it is patched: a redraw at the end of a reply (or for a
-    // model that stopped) must not take away a selection, the scroll of a code block or the reader's place.
-    if (list) {
-      for (const [name, html] of Object.entries(parts)) $(`#chat-part-${name}`).innerHTML = html;
-      $('#chat-card').setAttribute('aria-label', t('common.chat'));
-      list.setAttribute('aria-label', t('chat.conversation'));
-      drawList(list);
-      return;
-    }
-    const part = (name) => `<div class="chat-part" id="chat-part-${name}">${parts[name]}</div>`;
     el().innerHTML = `
-    ${part('head')}
-    <div class="chat-layout">
-    <section class="card chat-card" id="chat-card" aria-label="${ta('common.chat')}">
-      ${part('top')}
-      <div class="chat-list" id="chat-list" role="log" aria-live="polite" aria-label="${ta('chat.conversation')}">${c.messages.length ? c.messages.map((m, i) => replyHtml(m, i)).join('') : emptyHtml()}</div>
-      ${part('foot')}
-    </section>
-    <aside class="chat-side">${part('side')}</aside>
+    <div class="chat-app${side.drawerOpen() ? ' drawer' : ''}">
+      <aside class="card chat-side" id="chat-side" aria-label="${ta('chats.list')}">${side.sideHtml(canPatch())}</aside>
+      <div class="chat-scrim" data-action="chats-drawer" aria-hidden="true"></div>
+      <section class="card chat-card" id="chat-card" aria-label="${ta('common.chat')}">
+        <p class="attach-drop" aria-hidden="true">${ico('attach', true)}<span>${t('chat.drop_to_attach')}</span></p>
+        <header class="chat-head">${part('head')}
+          <details class="chat-more" id="chat-settings"><summary class="btn btn-ghost sm">${ico('tuning', true)}<span>${t('chats.options')}</span></summary><div class="chat-options" id="chat-options">${at['chat-options']}</div></details>
+        </header>
+        ${part('temporary')}
+        <div class="chat-list" id="chat-list" role="log" aria-live="polite" aria-label="${ta('chat.conversation')}">${canPatch() ? '' : threadHtml(c)}</div>
+        ${part('notes')}
+        ${composerHtml(c)}
+      </section>
+      <div class="chat-undos" id="chat-undos" role="status">${side.undosHtml()}</div>
     </div>
+    <div class="chat-menu" id="chat-menu" popover role="menu"></div>
     <p class="sr" role="status" id="chat-said"></p>`;
-    const l = $('#chat-list');
-    if (l && canPatch()) adoptList(l);
-    if (l) l.scrollTop = l.scrollHeight;
   });
+  const l = $('#chat-list');
+  shownView = null;
+  if (l && canPatch()) draw();
+  for (const m of c.messages) delete m._new;
+}
+side.onRedraw(() => { if (local() && el() && !el().hidden) render(); });
+
+/** Brings the page up to date without building it again. */
+function draw() {
+  const c = S.chat;
+  chats.news.any = false;
+  side.drawSide();
+  redrawKeepFocus(el(), () => { for (const [id, html] of Object.entries(parts(c))) side.put(id, html); });
+  const box = $('#chat-in');
+  if (box && box.value !== (c.draft ?? '') && !composing(null, box)) box.value = c.draft ?? '';
+  const l = $('#chat-list');
+  if (shownView !== c) $('#chat-attach-area').innerHTML = attachmentAreaHtml(c);
+  drawList(l);
   // every message was on screen at that point: only a message pushed later rises in
   for (const m of c.messages) delete m._new;
 }
 
 export function update(what) {
   if (!local() && document.activeElement?.id === 'byok-text') return;
-  if (!local() || what !== 'chat') return render();
+  if (!local() || what !== 'chat' || !canPatch()) return render();
   const c = S.chat, l = $('#chat-list');
-  // a turn the backend refused is marked once, here: the message stays, the history drops it, the words come back
-  if (adoptRefusal(c)) return render();
-  // streaming: patch the last message, keep the composer and its focus alone. Everything else (the end of a turn, a
-  // message this list does not show yet, an empty conversation) is a redraw.
-  if (!l || !c.busy || !canPatch() || !c.messages.length || shown.get(l.lastElementChild)?.m !== c.messages.at(-1)) return render();
-  soon();
+  // Words of a reply that is on the page: patch it, and leave the rest alone. Everything else is a redraw.
+  if (l && c.busy && !chats.news.any && shownView === c && nodes.get(c.messages.at(-1))?.parentNode === l) return soon();
+  render();
 }
 
 /* ---------- the conversation on the page ---------- */
 
-const emptyHtml = () => `<div class="chat-empty"><p class="t-item">${t('chat.say_something')}</p><p class="t-meta">${t('chat.type_here_enter_sends_shift')}</p></div>`;
-/** What each node of the list shows: its message, and the markup around the streamed parts as last drawn. */
-const shown = new WeakMap();
+/** How many messages are drawn at first, and how many more each time the reader gets to the top. A long conversation would
+ *  otherwise take seconds to draw, and most of it is never looked at. */
+const WINDOW = 30;
+/** The node of each message that is drawn, and the markup around its streamed parts as last drawn. */
+const nodes = new WeakMap();
+const drawnAs = new WeakMap();
 const followers = new WeakMap();
+/** The conversation the list shows. */
+let shownView = null;
 function followerOf(l) {
-  if (!followers.has(l)) followers.set(l, follower(l));
+  if (!followers.has(l)) {
+    const follow = follower(l);
+    followers.set(l, follow);
+    // a smaller window, or a note above the composer, must not leave a reader who was at the end short of it
+    if (typeof ResizeObserver === 'function') new ResizeObserver(() => { follow.before(); follow.after(); }).observe(l);
+  }
   return followers.get(l);
 }
 
-/** Notes what a list drawn as one string holds, so later changes patch it. */
-function adoptList(l) {
-  applyStyles(l);
-  S.chat.messages.forEach((m, i) => {
-    const node = l.children[i];
-    if (!node) return;
-    shown.set(node, { m, html: null });
-    const md = $('.md', node);
-    if (md) adoptBlocks(md, blocksOf(m).blocks);
-    settle(node);
-  });
-}
 /** The bubble of a list entry: a reply has its figures around it, another message is the bubble itself. */
 const bubbleOf = (node) => (node.matches('.msg') ? node : $('.msg', node));
-/** The entrance class goes when its animation ends, or every later visit to the page would play it again. */
-function settle(node) {
+
+function makeMessage(m, i) {
+  const node = parseHtml(replyHtml(m, i)).firstElementChild;
+  nodes.set(m, node);
+  drawnAs.set(node, null);
+  const md = $('.md', node);
+  if (md) adoptBlocks(md, blocksOf(m).blocks);
+  // The entrance class goes when its animation ends, or every later visit to the page would play it again.
   const bubble = bubbleOf(node);
   bubble.addEventListener('animationend', (e) => { if (e.target === bubble) bubble.classList.remove('enter'); });
+  return node;
 }
-
 /** Brings one message up to date in place. */
 function patchMessage(node, m, i) {
-  const at = shown.get(node);
   const html = replyHtml(m, i, true);
-  if (at.html !== html) {
+  if (drawnAs.get(node) !== html) {
     const fresh = parseHtml(html).firstElementChild;
     if (bubbleOf(node).matches('.enter')) bubbleOf(fresh).classList.add('enter'); // let a running entrance finish
-    if (m.role === 'system' && node.open) fresh.open = true;
     morph(node, fresh);
-    at.html = html;
+    drawnAs.set(node, html);
   }
   const think = $('.think-text', node), md = $('.md', node);
   if (think) patchText(think, m.thinking);
   if (md) { const { blocks, stable } = blocksOf(m); patchBlocks(md, blocks, stable); }
 }
 
-function drawList(l) {
-  const { messages } = S.chat;
-  const follow = followerOf(l);
-  follow.before();
-  if (!messages.length) l.innerHTML = emptyHtml();
-  messages.forEach((m, i) => {
-    const node = l.children[i];
-    if (node && shown.get(node)?.m === m) return patchMessage(node, m, i);
-    const fresh = parseHtml(replyHtml(m, i)).firstElementChild;
-    shown.set(fresh, { m, html: null });
-    const md = $('.md', fresh);
-    if (md) adoptBlocks(md, blocksOf(m).blocks);
-    settle(fresh);
-    if (node) node.replaceWith(fresh); else l.append(fresh);
-  });
-  while (messages.length && l.children.length > messages.length) l.lastElementChild.remove();
-  follow.after();
+const earlierHtml = (n) => `<div class="chat-earlier"><button type="button" class="btn btn-ghost sm" data-action="chats-earlier">${t('chats.show_earlier', { count: n })}</button></div>`;
+/** The line between what the notes stand for and what is still sent. The messages above it stay readable. */
+const cutHtml = (s) => `<details class="chat-cut"><summary><span>${t('chats.cut')}</span></summary><p>${esc(s.content)}</p></details>`;
+const keys = new WeakMap();
+let nextKey = 1;
+const keyOf = (m) => { if (!keys.has(m)) keys.set(m, `m${nextKey++}`); return keys.get(m); };
+
+/** What the list shows, from top to bottom. */
+function entries(c) {
+  const n = c.messages.length;
+  if (!n) { c.from = null; return [{ key: 'empty', html: emptyHtml(c) }]; }
+  // a load can bring fewer messages than were shown; the end is always in view
+  c.from = Math.min(c.from ?? Infinity, Math.max(0, n - WINDOW));
+  const out = c.from ? [{ key: 'earlier', html: earlierHtml(c.from) }] : [];
+  for (let i = c.from; i < n; i++) {
+    const m = c.messages[i];
+    out.push({ key: keyOf(m), make: () => makeMessage(m, i), patch: (node) => patchMessage(node, m, i) });
+    if (c.summary && m.id === c.summary.covers_to) out.push({ key: 'cut', html: cutHtml(c.summary) });
+  }
+  return out;
 }
+/** The same as one string, for the tests that draw without a DOM. */
+const threadHtml = (c) => (c.messages.length ? c.messages.map((m, i) => replyHtml(m, i)).join('') : emptyHtml(c));
+
+function drawList(l) {
+  const c = S.chat, follow = followerOf(l);
+  if (shownView && shownView !== c) shownView.scroll = l.scrollHeight - l.scrollTop - l.clientHeight < 36 ? null : l.scrollTop;
+  const other = shownView !== c;
+  if (!other) follow.before();
+  if (c.jump != null) { const i = c.messages.findIndex((m) => m.id === c.jump); if (i >= 0) c.from = Math.min(c.from ?? Infinity, Math.max(0, i - 3)); }
+  syncRows(l, entries(c));
+  shownView = c;
+  if (other) { l.scrollTop = c.scroll ?? l.scrollHeight; follow.moved(); } else follow.after();
+  if (c.jump != null && c.loaded) jumpTo(c, l, follow);
+  for (const m of c.messages.slice(c.from)) for (const a of m.attachments || []) if (a.kind === 'image' && !a.url && a.hash) fetchPicture(c, a);
+}
+/** Brings the message that was looked for into view and marks it for a moment. */
+function jumpTo(c, l, follow) {
+  const node = nodes.get(c.messages.find((m) => m.id === c.jump));
+  c.jump = null;
+  if (!node?.isConnected) return;
+  const top = node.getBoundingClientRect().top - l.getBoundingClientRect().top;
+  l.scrollTop += top - 16;
+  follow.moved();
+  node.setAttribute('tabindex', '-1');
+  node.focus({ preventScroll: true });
+  bubbleOf(node).classList.add('found');
+  setTimeout(() => bubbleOf(node).classList.remove('found'), 1600);
+}
+function fetchPicture(c, a) {
+  chats.picture(c, a).then((got) => { if (got && S.chat === c && el() && !el().hidden) render(); }).catch(() => {});
+}
+
+/** Draws more of what came before, with the message at the top of the view staying where it is. */
+function showEarlier() {
+  const c = S.chat, l = $('#chat-list');
+  if (!l || !c.from || shownView !== c) return;
+  const below = l.scrollHeight - l.scrollTop;
+  const first = c.messages[c.from];
+  const hadFocus = l.querySelector('.chat-earlier')?.contains(document.activeElement);
+  c.from = Math.max(0, c.from - WINDOW);
+  syncRows(l, entries(c));
+  l.scrollTop = l.scrollHeight - below;
+  followerOf(l).moved();
+  // at the top the button is gone, and the focus must not go with it
+  if (hadFocus && !c.from) { const node = nodes.get(first); node?.setAttribute('tabindex', '-1'); node?.focus({ preventScroll: true }); }
+}
+document.addEventListener('scroll', (e) => { if (e.target?.id === 'chat-list' && e.target.scrollTop < 240 && S.chat.from && shownView === S.chat) showEarlier(); }, true);
+// the options of the head close like a menu: on a click elsewhere, or with Escape
+document.addEventListener('click', (e) => { const d = $('#chat-settings'); if (d?.open && !d.contains(e.target)) d.open = false; });
 
 // Tokens can arrive faster than the screen refreshes. The reply is drawn at most once per frame, and when drawing itself
 // takes long (one enormous code block) at most a quarter of the time goes into it, so typing and scrolling stay smooth.
@@ -661,12 +706,12 @@ function soon() {
 }
 function drawLive() {
   waiting = false;
-  const c = S.chat, l = $('#chat-list'), m = c.messages.at(-1);
+  const c = S.chat, l = $('#chat-list'), m = c.messages.at(-1), node = m && nodes.get(m);
   // the turn ended or the page changed meanwhile: that drew everything already
-  if (!c.busy || !m || !l || !local() || el().hidden || shown.get(l.lastElementChild)?.m !== m) return;
+  if (!c.busy || !l || !local() || el().hidden || shownView !== c || node?.parentNode !== l) return;
   const start = performance.now(), follow = followerOf(l);
   follow.before();
-  patchMessage(l.lastElementChild, m, c.messages.length - 1);
+  patchMessage(node, m, c.messages.length - 1);
   follow.after();
   lastDraw = performance.now();
   cost = lastDraw - start;
@@ -701,94 +746,31 @@ async function openLink(url) {
   box?.select();
 }
 
-/** Stop the pending reply: tell the backend to drop the stream (it then stops generating). Also used by onboarding. */
-export function stopChat() {
-  const c = S.chat;
-  if (c.summary) { c.summary.cancel(); return; }
-  if (c.id && c.busy) api.chatCancel(c.id).catch(() => {});
-  else if (c.busy) c.stopPending = true;
-  // No id yet (the command is still out): the request is already registered backend-side, and its first event
-  // arrives after the id is known — send()'s finally releases busy either way once the id lands, and the
-  // cancelled turn's done event finds c.id still set for it.
+/** Goes to the end of the conversation and follows it from there. */
+function toEnd() {
+  const l = $('#chat-list');
+  if (!l || !canPatch()) return;
+  l.scrollTop = l.scrollHeight;
+  followerOf(l).moved();
 }
-
-/** Clear the conversation: cancel the pending reply first (issue #83 — clearing used to leave it generating),
- *  then replace the conversation. The fresh object drops any buffered early events with it, and any staged file. */
+/** Begins a new conversation. What is being written in another one goes on. */
+function startNew(temporary) {
+  chats.start(temporary);
+  if (local() && el() && !el().hidden) render();
+  $('#chat-in')?.focus();
+}
+/** The same from outside the page, with everything of an external preview dropped. */
 export function clearChat() {
-  refusalRecovery = null;
-  cancelAttachSession(S.chat);
   destroy();
   dropParked();
-  stopChat();
-  S.chat = { messages: [], busy: false, id: null, stats: null, early: [], attachments: [], caps: S.chat.caps, attachError: null };
-  draft = '';
+  startNew(false);
 }
 
-/** `replay` is a history retry; `ordinary` is false for the example shortcut so its refusal never restores its text. */
-export async function send(text, ui = { list: '#chat-list', stats: '#chat-stats', input: '#chat-in', btn: '#chat-send' }, replay = null, ordinary = true) {
+/** Sends to the open conversation. False when it cannot be sent now; the draft is then still there. */
+export async function send(text, files = [], typed = true) {
   const c = S.chat;
-  if (!local()) return false;
-  if (!replay && attachBlocked(c)) return false;
-  const atts = replay ? (replay.attachments || []) : (c.attachments || []);
-  if (!text.trim() && !atts.length) return;
-  if (c.busy) return;
-  if (!running()) return false;
-  refusalRecovery = null;
-  c.summaryError = null;
-  c.modelKey = modelKey();
-  c.error = null;
-  c.stats = null;
-  c.id = null;
-  c.early = [];
-  // The message keeps the one copy of the file's bytes (its text, or its `data:` URL): the composer's list is the same
-  // objects, and it lets go of them here. History and the request read that one copy; nothing is stored twice.
-  // A retried turn brings its own attachments and leaves the composer's current draft and staged files untouched.
-  const user = { role: 'user', content: text, done: true, _new: true, ...(atts.length ? { attachments: atts } : {}) };
-  c.messages.push(user);
-  const g = editGeneration(c);
-  if (!replay) {
-    c.attachments = [];
-    c.attachError = null;
-    g.attachments += 1;
-  }
-  const reply = { role: 'assistant', model: S.instance.name, content: '', thinking: '', done: false, _new: true };
-  c.messages.push(reply);
-  if (!replay && ordinary) refusalRecovery = { chat: c, user, draft: g.draft, attachments: g.attachments };
-  c.stopPending = false;
-  c.busy = true;
-  // The request goes out now and the id comes back over the same bridge the events arrive on (issue #83): an early
-  // error or first chunk can reach the listener before `await api.chat` resolves. The listener buffers those in
-  // c.early until the id is known (store.js), and anything buffered for another id is dropped below. If the
-  // command itself fails, the catch releases `busy` — without it the page stayed busy forever.
-  try {
-    // A message the backend refused is never sent again (issue #282): its picture would make every later turn fail,
-    // plain text included. It stays on screen and in the conversation, but not in the request.
-    const history = c.messages
-      .filter((m) => !m.refused && (m.content || m.role === 'user'))
-      .map((m) => ({ role: m.role, content: m.content, ...(m.attachments?.length ? { attachments: m.attachments.map(wire) } : {}) }));
-    const id = await api.chat(history);
-    if (S.chat !== c || c.stopPending) api.chatCancel(id).catch(() => {});
-    if (S.chat !== c) return false;
-    c.id = reply.requestId = id;
-    // Replay what arrived early, in arrival order, and only what belongs to this request.
-    const early = (c.early || []).filter((p) => p.id === id);
-    c.early = [];
-    for (const p of early) applyChat(p);
-    return true;
-  } catch (e) {
-    // No id came back, so no event will ever finish this turn: say why here, and drop whatever was buffered.
-    reply.done = reply.failed = true;
-    c.error = e && e.code ? { code: e.code, params: e.params || {}, next: e.next || [] } : { what: e?.message || String(e), why: '' };
-    c.early = [];
-    // the command itself refused the turn (no id, so no event will ever finish it): the same rule as the event path
-    adoptRefusal(c);
-    return false;
-  } finally {
-    // A turn whose command never came back must not stay busy (the catch above set the error). A streaming turn
-    // keeps its flag until its done/error event. A conversation cleared mid-flight now lives in a fresh object
-    // that is not this one, so nothing here may touch it.
-    if (S.chat === c && c.id == null) c.busy = false;
-  }
+  if (!local() || (!text.trim() && !files.length) || attachBlocked(c) || !sendable(c)) return false;
+  return chats.send(c, text, files, typed);
 }
 
 /* ---------- files ---------- */
@@ -815,13 +797,9 @@ const dataUrl = (file, onReader) => new Promise((resolve, reject) => {
   try { r.readAsDataURL(file); } catch (e) { finish(reject, e); }
 });
 
-/** Reads one accepted file into the attachment the message keeps. Text is read up to the included part only. */
+/** Reads one accepted file into the attachment the message keeps: all of it, because the saved conversation keeps all of it. */
 async function readAttachment(f, onReader) {
-  const kind = kindOf(f.name, f.type);
-  if (kind === 'image') return { kind, name: f.name, size: f.size, mime: f.type || '', url: await dataUrl(f, onReader) };
-  // A few bytes past the cap, so the backend's cut can land on a character boundary instead of splitting a letter.
-  const text = await f.slice(0, ATTACH.include_bytes + 4).text();
-  return { kind, name: f.name, size: f.size, mime: f.type || '', text };
+  return { kind: kindOf(f.name, f.type), name: f.name, size: f.size, mime: f.type || '', url: await dataUrl(f, onReader) };
 }
 
 /** Reads one reserved file; successful merge commits in selection order and removes its placeholder only after merge. */
@@ -834,7 +812,7 @@ async function runAttachmentJob(job) {
     try {
       att = await readAttachment(file, (cancel) => {
         if (!cancel) { job.cancelRead = null; return; }
-        if (entry.cancelled || S.chat !== c || !st.entries.includes(entry)) {
+        if (entry.cancelled || c.gone || !st.entries.includes(entry)) {
           try { cancel(); } catch {}
           return;
         }
@@ -843,7 +821,7 @@ async function runAttachmentJob(job) {
     } catch {
       problem = { key: 'chat.attach_read_failed', params: { name: entry.name } };
     }
-    if (S.chat !== c || entry.cancelled || !st.entries.includes(entry)) return;
+    if (c.gone || entry.cancelled || !st.entries.includes(entry)) return;
     if (!problem) {
       const current = c.attachments || [];
       if (current.length >= ATTACH.count) {
@@ -859,7 +837,6 @@ async function runAttachmentJob(job) {
         candidate.splice(at, 0, att);
         st.orders.set(att, entry.order);
         c.attachments = candidate;
-        editGeneration(c).attachments += 1;
         committed = true;
         const entryIndex = st.entries.indexOf(entry);
         if (entryIndex >= 0) st.entries.splice(entryIndex, 1);
@@ -869,7 +846,6 @@ async function runAttachmentJob(job) {
     entry.status = 'failed';
     entry.problem = problem;
     c.attachError = problem;
-    editGeneration(c).attachments += 1;
     notifyAttach(c, problem);
   } catch {
     if (committed) {
@@ -880,7 +856,6 @@ async function runAttachmentJob(job) {
       entry.status = 'failed';
       entry.problem = problem;
       c.attachError = problem;
-      editGeneration(c).attachments += 1;
       notifyAttach(c, problem);
     }
   } finally {
@@ -888,13 +863,6 @@ async function runAttachmentJob(job) {
     if (entry.counted) {
       entry.counted = false;
       st.active = Math.max(0, st.active - 1);
-    }
-    if (S.chat !== c) {
-      const entryIndex = st.entries.indexOf(entry);
-      if (entryIndex >= 0) {
-        st.entries.splice(entryIndex, 1);
-        editGeneration(c).attachments += 1;
-      }
     }
     releaseAttachSlot(job);
     if (S.chat === c && !entry.cancelled) refreshAttachments(c);
@@ -904,15 +872,15 @@ async function runAttachmentJob(job) {
 /** Adds files picked/dropped/pasted. Valid files synchronously reserve visible entries, then queued reads start. */
 async function addFiles(files) {
   if (!local() || !files?.length) return;
-  if (!running()) { toast(t('chat.no_model_is_running_yet'), 'error'); return; }
   const c = S.chat;
   const st = attachSession(c);
+  c.reading = () => attachBlocked(c); // chats.js keeps a conversation while its files are read
   ensureAttachmentOrders(c, st);
   let refused = null;
   let added = 0;
   let count = (c.attachments || []).length + st.entries.filter((e) => e.status === 'reading').length;
   for (const f of files) {
-    const problem = problemOf(f, { vision: vision(), count });
+    const problem = problemOf(f, { vision: vision() || !running(), count });
     if (problem) {
       refused = problem;
       c.attachError = problem;
@@ -937,7 +905,6 @@ async function addFiles(files) {
     entry.job = job;
     st.queue.push(job);
   }
-  if (added > 0 || refused !== null) editGeneration(c).attachments += 1;
   if (refused === null && added > 0 && !st.entries.some((e) => e.status === 'failed')) c.attachError = null;
   refreshAttachments(c);
   $('#chat-in')?.focus();
@@ -970,85 +937,12 @@ document.addEventListener('paste', (e) => {
   addFiles(files);
 });
 
-// Summary streams are isolated from applyChat. Buffer bridge events until the id arrives.
-export async function summarize() {
-  if (!local()) return;
-  const c = S.chat, key = modelKey(), original = c.messages, limit = S.instance?.ctx;
-  if (c.attachments?.length || attachBlocked(c) || c.busy || !running() || (c.modelKey && key !== c.modelKey)) return;
-  const job = { cancelled: false, receive() {}, cancel() {
-    this.cancelled = true;
-    if (this.id) api.chatCancel(this.id).catch(() => {});
-    this.reject?.(new Error('cancelled'));
-  } };
-  const current = () => !c.attachments?.length && !attachBlocked(c) && !job.cancelled && S.chat === c && c.summary === job && c.messages === original && running() && key === modelKey() && limit === S.instance.ctx;
-  const draw = () => { if (S.chat === c && el() && !el().hidden) render(); };
-  c.summary = job;
-  c.busy = true;
-  c.summaryError = c.progress = null;
-  try {
-    const result = await compact({
-      messages: original, limit, draft: () => draft, current,
-      progress(pass, part, total) { c.progress = t('chat.compacting', { pass, part, total }); draw(); },
-      async generate(messages, max) {
-        const early = [];
-        job.receive = p => early.push(p);
-        job.id = await api.chat(messages, max);
-        if (!current()) { job.cancel(); throw new Error('cancelled'); }
-        return new Promise((resolve, reject) => {
-          let text = '';
-          job.reject = reject;
-          job.receive = p => {
-            if (p.id !== job.id) return;
-            if (p.error || p.cancelled || !current()) return reject(new Error('failed'));
-            text += p.delta || '';
-            if (p.done) resolve(text);
-          };
-          early.forEach(job.receive);
-        });
-      },
-    });
-    if (current()) { c.messages = result; c.stats = c.error = null; }
-  } catch (error) {
-    if (!job.cancelled) c.summaryError = error.message === 'space' ? 'chat.compact_space' : 'chat.compact_fail';
-  } finally {
-    c.busy = false;
-    c.summary = null;
-    draw();
-  }
-}
-
-function summaryReplaceNeeded(text) {
-  return typeof parked?.text === 'string' && parked.text.length > 0 && parked.text !== text;
-}
-
-async function previewSummary(text) {
-  const draft = parked;
-  const revision = parkedEpoch;
-  if (draft) summaryProtected = draft;
-  const job = { draft, revision, text };
-  summaryCheck = job;
-  forgetTurn();
-  const cleared = external;
-  const pending = target.preview();
-  render();
-  await pending;
-  if (summaryCheck === job) summaryCheck = null;
-  if (external !== cleared) return;
-  if (target.state.kind === 'verified') {
-    if (draft && !sameParked(target.state, draft)) {
-      if (parkedEpoch === revision) dropParked();
-      else if (summaryProtected === draft) summaryProtected = null;
-    } else {
-      external.text = text;
-      if (draft && draft.text === text && draft.status) external.status = draft.status;
-      if (parkedEpoch === revision) dropParked();
-      else if (summaryProtected === draft) summaryProtected = null;
-    }
-  }
-  if (!local() && el() && !el().hidden) render();
-}
-
 export const actions = {
+  ...side.actions,
+  'chats-new'() { side.closeDrawer(); clearChat(); $('#chat-in')?.focus(); },
+  'chats-new-temporary'() { side.closeDrawer(); startNew(true); },
+  'chats-use-running'() { return chats.useRunning(S.chat); },
+  'chats-earlier'() { showEarlier(); },
   'chat-copy'(b) {
     const m = S.chat.messages[Number(b.dataset.i)];
     if (m?.content) return copyFrom(b, m.content, $('.md', b.closest('.reply-block')));
@@ -1064,8 +958,7 @@ export const actions = {
     if (m) m.thinkOpen = !b.parentElement.open;
   },
   async 'chat-byok'() {
-    if (S.chat.busy || target.state.kind === 'checking') return;
-    summaryReplace = null;
+    if (target.state.kind === 'checking') return;
     // A verified recheck or a return from navigation requires the same keyRef, URL and model
     // in preview(). Retire the ticket immediately; only unsent text can survive that exact check.
     let draft = null;
@@ -1076,7 +969,7 @@ export const actions = {
       } : null;
       parked = draft;
       parkedEpoch++;
-    } else if (local() || target.state.kind === 'unavailable' || (parked && summaryProtected === parked)) {
+    } else if (local() || target.state.kind === 'unavailable') {
       draft = parked;
     } else {
       dropParked();
@@ -1095,97 +988,47 @@ export const actions = {
         dropParked();
       } else if (target.state.kind === 'verified') {
         dropParked();
-      } else if (target.state.kind !== 'unavailable' && !(draft && summaryProtected === draft)) {
+      } else if (target.state.kind !== 'unavailable') {
         dropParked();
       }
     }
     if (!local() && el() && !el().hidden) render();
   },
-  async 'chat-summary-byok'(b) {
-    if (!local() || S.chat.busy || external.busy || target.state.kind === 'checking') return;
-    const i = Number(b?.dataset?.i);
-    const m = S.chat.messages[i];
-    if (!m || m.role !== 'system' || typeof m.content !== 'string' || !m.content.trim()) return;
-    if (summaryReplaceNeeded(m.content)) {
-      summaryReplace = { index: i, content: m.content };
-      render();
-      return;
-    }
-    summaryReplace = null;
-    await previewSummary(m.content);
-  },
-  'chat-summary-replace-cancel'() {
-    if (!summaryReplace) return;
-    summaryReplace = null;
-    render();
-  },
-  async 'chat-summary-replace-confirm'() {
-    const choice = summaryReplace;
-    summaryReplace = null;
-    if (!choice) return;
-    if (!local() || S.chat.busy || external.busy || target.state.kind === 'checking') { render(); return; }
-    const m = S.chat.messages[choice.index];
-    if (!m || m.role !== 'system' || m.content !== choice.content) { render(); return; }
-    if (!summaryReplaceNeeded(m.content)) { render(); return; }
-    await previewSummary(m.content);
-  },
   'chat-local'() {
-    const keepParked = !!parked && summaryProtected === parked;
     destroy();
-    if (!keepParked) dropParked();
+    dropParked();
     render();
   },
   async 'chat-send'(b) {
-    if (!local()) return;
-    if (S.chat.busy) return;
-    if (attachBlocked(S.chat)) return;
-    const box = $('#chat-in'); const text = box.value;
-    if (!text.trim() && !(S.chat.attachments || []).length) return bad(box);
-    if (!running()) { bad(b, t('chat.no_model_is_running_yet')); return; }
-    draft = '';
-    box.value = '';
-    const request = send(text);
-    render();
-    $('#chat-list').scrollTop = $('#chat-list').scrollHeight;
-    $('#chat-in').focus();
-    await request;
-    if (!el().hidden) render();
-  },
-  'chat-retry'() {
     const c = S.chat;
-    if (!local() || c.busy || !c.error) return;
-    if (!running()) { toast(t('chat.no_model_is_running_yet'), 'error'); return; }
-    // A retry belongs to the exact local running instance and failed turn that showed it. A switch, restart,
-    // another model or a new conversation must never send the old text or attachments to the new target.
-    if (c.modelKey !== modelKey()) return;
-    const last = c.messages.at(-1), user = c.messages.at(-2);
-    if (!last || last.role !== 'assistant' || !last.failed || last.cancelled || !user || user.role !== 'user' || user.refused) return;
-    c.messages.splice(-2, 2);
-    const request = send(user.content, undefined, { attachments: user.attachments || [] });
-    render();
-    const list = $('#chat-list');
-    if (list) list.scrollTop = list.scrollHeight;
-    $('#chat-in')?.focus();
-    return request.then(() => { if (el() && !el().hidden) render(); });
-  },
-  'chat-compact'() { return summarize(); },
-  'chat-stop'() { stopChat(); },
-  'chat-clear'() { clearChat(); render(); },
-  async 'chat-suggest'(b) {
-    if (!local() || attachBlocked(S.chat)) return;
-    const request = send(b.dataset.text, undefined, null, false);
-    render();
-    $('#chat-list').scrollTop = $('#chat-list').scrollHeight;
+    if (!local() || chats.occupied(c) || attachBlocked(c)) return;
+    const box = $('#chat-in'), text = box ? box.value : draftText();
+    const files = c.attachments || [];
+    if (!text.trim() && !files.length) return bad(box);
+    // the button says no with a shake; the reason stands above the composer
+    if (!sendable(c)) { bad(b); return; }
+    Object.assign(c, { draft: '', attachments: [], attachError: null });
+    if (box) box.value = '';
+    refreshAttachments(c);
+    const request = send(text, files);
+    toEnd();
     $('#chat-in')?.focus();
     await request;
-    if (!el().hidden) render();
+  },
+  'chat-retry'() { if (local()) return chats.again(S.chat); },
+  'chats-reload'() { return chats.load(S.chat); },
+  'chat-compact'() { if (local()) return chats.compact(S.chat); },
+  'chat-stop'() { chats.stop(S.chat); },
+  async 'chat-suggest'(b) {
+    const request = send(b.dataset.text, [], false);
+    $('#chat-in')?.focus();
+    await request;
   },
   'chat-attach'() { $('#chat-file')?.click(); },
   'chat-unattach'(b) {
     const next = removeAt(S.chat.attachments, Number(b.dataset.i));
     if (next !== S.chat.attachments) {
       S.chat.attachments = next;
-      editGeneration(S.chat).attachments += 1;
     }
     S.chat.attachError = attachFailureProblem(attachSessions.get(S.chat));
     render();
@@ -1201,7 +1044,6 @@ export const actions = {
     const entry = st.entries[at];
     entry.cancelled = true;
     st.entries.splice(at, 1);
-    editGeneration(c).attachments += 1;
     if (entry.counted) {
       entry.counted = false;
       st.active = Math.max(0, st.active - 1);
@@ -1246,13 +1088,12 @@ export function onChange(e) {
   save({ ...cur, max_tokens: v ? n : null });
 }
 
-/** Keeps what was typed across a redraw (attaching a file rebuilds the card). */
+/** Keeps what was typed with its conversation. */
 export function onInput(e) {
+  side.onInput(e);
   if (e.target?.id === 'chat-in') {
-    if (S.chat) editGeneration(S.chat).draft += 1;
-    draft = e.target.value;
-    const box = $('#chat-space');
-    if (box) box.innerHTML = spaceHtml();
+    S.chat.draft = e.target.value;
+    side.put('chat-space', spaceHtml(S.chat));
   }
 }
 
@@ -1268,6 +1109,7 @@ async function save(chat) {
 }
 
 export function onKey(e) {
+  side.onKey(e);
   // a link of a reply has no href (its address is untrusted), so Enter is ours to handle
   if (e.key === 'Enter' && e.target.matches?.('[data-action="chat-link"]')) { e.preventDefault(); void openLink(e.target.dataset.url); return; }
   if (e.target.id === 'chat-in' && e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); actions['chat-send']($('#chat-send')); }
