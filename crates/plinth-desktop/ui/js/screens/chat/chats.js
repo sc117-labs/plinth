@@ -437,7 +437,7 @@ export function stop(v) {
 /** Has notes made that stand for everything before the last question. The progress comes as events. */
 export async function compact(v) {
   if (occupied(v) || !v.messages.length) return;
-  Object.assign(v, { sending: true, compactError: null, error: null, compact: {} });
+  Object.assign(v, { sending: true, stopPending: false, compactError: null, error: null, compact: {} });
   changed();
   try {
     const { request } = await api.chatsCompact({ id: v.cid, leaf: v.messages.at(-1).id, version: v.version, draft_bytes: encoder.encode(v.draft).length });
@@ -449,6 +449,8 @@ export async function compact(v) {
   }
   v.sending = false;
   catchUp(v);
+  if (v.stopPending && v.compacting) void api.chatCancel(v.compacting).catch(() => {});
+  v.stopPending = false;
   changed();
 }
 

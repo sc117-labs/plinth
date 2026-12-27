@@ -632,6 +632,26 @@ test('summarizing shows its progress, can be stopped, and says when it failed', 
   assert.equal($('#chat-in').value, '草稿');
 });
 
+test('a stop pressed before the summary has its number is sent once it has', async () => {
+  const c = await h.open([['one', 'a'], ['two', 'b'], ['three', 'c']]);
+  const g = gate();
+  fake.hold.chats_compact = g.wait;
+  void act('chat-compact', inMenu('chat-compact'));
+  await settle();
+  assert.equal($('#chat-send').dataset.action, 'chat-stop');
+  await act('chat-stop');
+  assert.equal(h.calls('chat_cancel').length, 0, 'there is no number to stop yet');
+  g.open();
+  await settle();
+  assert.equal(h.calls('chat_cancel').length, 1);
+  assert.equal(fake.running.has(c.id), false);
+  assert.ok($('#chat-space').textContent.includes('Stopped. Nothing was changed.'));
+  // it was meant for that summary and not for the next one
+  await act('chat-compact', inMenu('chat-compact'));
+  assert.equal(h.calls('chat_cancel').length, 1);
+  assert.equal(fake.running.has(c.id), true);
+});
+
 test('after a summary every message can still be read, and a line says from where on nothing is sent any more', async () => {
   const c = await h.open([['one', 'a'], ['two', 'b'], ['three', 'c']]);
   await act('chat-compact', inMenu('chat-compact'));
