@@ -1,0 +1,358 @@
+use crate::error::{Error, Result};
+use crate::files::Files;
+use crate::model::*;
+use crate::now_ms;
+use crate::open;
+use crate::tree::*;
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+/// How long appended text may wait in memory. A crash loses at most this much, plus the time to the next `append`.
+const FLUSH_EVERY: Duration = Duration::from_secs(1);
+
+/// The saved conversations of one data folder, or one set of temporary ones. Share it behind an `Arc`: calls from several
+/// threads run one after another.
+pub struct ChatStore {
+    inner: Mutex<Inner>,
+}
+
+pub(crate) struct Inner {
+    // the connection is dropped before the lock is let go
+    pub conn: Connection,
+    pub files: Files,
+    /// Streamed text that is not in the database yet.
+    pub pending: HashMap<MessageId, Pending>,
+    /// The version of a database only a newer Plinth may write.
+    newer: Option<i64>,
+    _lock: Option<std::fs::File>,
+}
+
+pub(crate) struct Pending {
+    content: String,
+    thinking: String,
+    pub since: Instant,
+}
+
+/// What opening the store found.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OpenReport {
+    /// The database was damaged (or gone, with its attachments still there) and an empty one took its place: the folder with
+    /// everything the old one had. Tell the user; nothing here ever removes it.
+    pub preserved: Option<PathBuf>,
+    /// The database is of a newer Plinth: it can be read, and every change is [`Error::Newer`].
+    pub read_only: bool,
+    /// Replies the last run was still writing.
+    pub interrupted: usize,
+    /// The schema was upgraded; a copy from before is kept until the next good start.
+    pub upgraded: bool,
+}
+
+const START: Cursor = Cursor { pinned: true, updated_at: i64::MAX, id: ConversationId(i64::MAX) };
+
+impl ChatStore {
+    /// Opens the conversations of a data folder, or makes them. A lock, a full disk, a missing permission or an I/O error is
+    /// returned and leaves the files as they are; only a database that SQLite itself finds damaged is set aside and replaced.
+    pub fn open(data_dir: &Path) -> Result<(ChatStore, OpenReport)> {
+        Self::open_with(data_dir, open::MIGRATIONS)
+    }
+
+    pub(crate) fn open_with(data_dir: &Path, migrations: &[&str]) -> Result<(ChatStore, OpenReport)> {
+        open::check_sqlite()?;
+        let chat = data_dir.join("chat");
+        crate::files::private_dir(&chat)?;
+        let lock = open::lock(&chat)?;
+        let opened = open::open(&chat, migrations)?;
+        let mut report = OpenReport { preserved: opened.preserved, read_only: opened.newer.is_some(), interrupted: 0, upgraded: opened.upgraded };
+        let mut inner =
+            Inner { conn: opened.conn, files: Files::Dir(chat.join("files")), pending: HashMap::new(), newer: opened.newer, _lock: Some(lock) };
+        if !report.read_only {
+            report.interrupted = inner.conn.execute("UPDATE messages SET status = 'interrupted' WHERE status = 'generating'", [])?;
+            // the housekeeping of the last run: none of it may keep the user from the conversations
+            let tidy = if report.upgraded { Ok(()) } else { open::drop_snapshots(&inner.conn, &chat) };
+            if let Err(e) = tidy.and_then(|()| inner.purge(i64::MAX).map(|_| ())) {
+                log::warn!("chat store: cleaning up at the start failed: {e}");
+            }
+        }
+        log::info!(
+            "chat store: open (read-only {}, interrupted {}, set aside {})",
+            report.read_only,
+            report.interrupted,
+            report.preserved.is_some()
+        );
+        Ok((ChatStore { inner: Mutex::new(inner) }, report))
+    }
+
+    /// Conversations that are gone when this is dropped, with attachments kept in memory. The interface is the same.
+    pub fn temporary() -> Result<ChatStore> {
+        open::check_sqlite()?;
+        let conn = Connection::open_in_memory()?;
+        open::configure(&conn, false)?;
+        conn.execute_batch(&open::MIGRATIONS.concat())?;
+        // Ids far from those of the saved conversations, so a mixed-up id finds nothing instead of another conversation. They
+        // still fit a JavaScript number.
+        let start = (1i64 << 40) + (now_ms() & 0xffff_ffff) * 1024;
+        for table in ["conversations", "messages", "deletions"] {
+            conn.execute("INSERT INTO sqlite_sequence (name, seq) VALUES (?1, ?2)", params![table, start])?;
+        }
+        let inner = Inner { conn, files: Files::Memory(HashMap::new()), pending: HashMap::new(), newer: None, _lock: None };
+        Ok(ChatStore { inner: Mutex::new(inner) })
+    }
+
+    pub(crate) fn lock(&self) -> MutexGuard<'_, Inner> {
+        // a panic inside a call rolled its transaction back, so the store is still good
+        self.inner.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    pub fn create(&self, new: NewConversation) -> Result<Conversation> {
+        let (title, target, settings) = (title_label(&new.title)?, target_json(new.target)?, settings_json(&new.settings)?);
+        self.lock().write(|tx, _| {
+            let id = insert_conversation(tx, &title, now_ms(), target, None, settings)?;
+            live_conversation(tx, id)
+        })
+    }
+
+    pub fn get(&self, id: ConversationId) -> Result<Conversation> {
+        live_conversation(&self.lock().conn, id)
+    }
+
+    /// One page of the conversations: pinned first, then the last used first. `after` is the last row of the page before.
+    pub fn list(&self, after: Option<Cursor>, limit: usize) -> Result<Vec<Conversation>> {
+        let after = after.unwrap_or(START);
+        let inner = self.lock();
+        let mut st = inner.conn.prepare(&format!("{LIST} LIMIT ?4"))?;
+        let rows = st.query_map(params![after.pinned as i64, after.updated_at, after.id, limit as i64], conversation)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The conversations whose title or any message contains `words` exactly as typed (upper and lower case of A-Z are the
+    /// same), in the order of [`list`](Self::list).
+    pub fn search(&self, words: &str, after: Option<Cursor>, limit: usize) -> Result<Vec<SearchHit>> {
+        let words = words.trim();
+        if words.is_empty() {
+            return Ok(Vec::new());
+        }
+        if words.chars().count() > MAX_QUERY_CHARS || words.contains('\0') {
+            return Err(Error::Invalid("the search text"));
+        }
+        let pattern = format!("%{}%", words.replace('\\', "\\\\").replace('%', "\\%").replace('_', "\\_"));
+        let after = after.unwrap_or(START);
+        let inner = self.lock();
+        let mut title = inner.conn.prepare("SELECT ?1 LIKE ?2 ESCAPE '\\'")?;
+        let mut newest = inner.conn.prepare(
+            "SELECT id, content FROM messages WHERE conversation_id = ?1 AND deletion_id IS NULL AND content LIKE ?2 ESCAPE '\\'
+             ORDER BY id DESC LIMIT 1",
+        )?;
+        // one conversation at a time, so a full page stops the search
+        let mut st = inner.conn.prepare(LIST)?;
+        let mut rows = st.query(params![after.pinned as i64, after.updated_at, after.id])?;
+        let mut hits = Vec::new();
+        while hits.len() < limit {
+            let Some(row) = rows.next()? else { break };
+            let conversation = conversation(row)?;
+            let found: Option<(MessageId, String)> =
+                newest.query_row(params![conversation.id, pattern], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+            let (message, text) = match found {
+                Some((id, content)) => (Some(id), content),
+                None if title.query_row(params![conversation.title, pattern], |r| r.get(0))? => (None, conversation.title.clone()),
+                None => continue,
+            };
+            hits.push(SearchHit { message, excerpt: excerpt(&text, words), conversation });
+        }
+        Ok(hits)
+    }
+
+    pub fn rename(&self, id: ConversationId, title: &str) -> Result<i64> {
+        self.set(id, "title", title_label(title)?)
+    }
+
+    pub fn set_pinned(&self, id: ConversationId, pinned: bool) -> Result<i64> {
+        self.set(id, "pinned", pinned)
+    }
+
+    /// Where the next turns go. Only the fields of [`Target`] exist, so there is nowhere to put a key.
+    pub fn set_target(&self, id: ConversationId, target: Option<Target>) -> Result<i64> {
+        self.set(id, "target", target_json(target)?)
+    }
+
+    pub fn set_settings(&self, id: ConversationId, settings: &serde_json::Value) -> Result<i64> {
+        self.set(id, "settings", settings_json(settings)?)
+    }
+
+    fn set(&self, id: ConversationId, column: &'static str, value: impl rusqlite::ToSql) -> Result<i64> {
+        self.lock().write(|tx, _| {
+            live_conversation(tx, id)?;
+            tx.execute(&format!("UPDATE conversations SET {column} = ?2 WHERE id = ?1"), params![id, value])?;
+            bump(tx, id, false)
+        })
+    }
+}
+
+const LIST: &str = "SELECT c.id, c.title, c.pinned, c.created_at, c.updated_at, c.version, c.current_leaf, c.target, c.imported_target, c.settings
+    FROM conversations c WHERE c.deleted_at IS NULL AND (c.pinned, c.updated_at, c.id) < (?1, ?2, ?3)
+    ORDER BY c.pinned DESC, c.updated_at DESC, c.id DESC";
+
+impl Inner {
+    pub fn writable(&self) -> Result<()> {
+        match self.newer {
+            Some(found) => Err(Error::Newer { found, supported: open::MIGRATIONS.len() as i64 }),
+            None => Ok(()),
+        }
+    }
+
+    /// Runs `f` in one write transaction: all of it is saved, durably, before this returns, or none of it is.
+    pub fn write<T>(&mut self, f: impl FnOnce(&Transaction, &mut Files) -> Result<T>) -> Result<T> {
+        self.writable()?;
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let value = f(&tx, &mut self.files)?;
+        tx.commit()?;
+        Ok(value)
+    }
+
+    /// Text that is still waiting to be written belongs to what the user sees.
+    pub fn add_pending(&self, list: &mut [Message]) {
+        for m in list.iter_mut().filter(|m| m.status == Status::Generating) {
+            if let Some(p) = self.pending.get(&m.id) {
+                m.content.push_str(&p.content);
+                m.thinking.push_str(&p.thinking);
+            }
+        }
+    }
+
+    pub fn append(&mut self, reply: MessageId, content: &str, thinking: &str) -> Result<bool> {
+        self.writable()?;
+        if !self.pending.contains_key(&reply) {
+            generating(&self.conn, reply)?;
+        }
+        let p = self.pending.entry(reply).or_insert_with(|| Pending { content: String::new(), thinking: String::new(), since: Instant::now() });
+        p.content.push_str(content);
+        p.thinking.push_str(thinking);
+        if p.since.elapsed() < FLUSH_EVERY {
+            return Ok(false);
+        }
+        p.since = Instant::now();
+        if p.content.is_empty() && p.thinking.is_empty() {
+            return Ok(false);
+        }
+        let changed = self.conn.execute(
+            "UPDATE messages SET content = content || ?2, thinking = thinking || ?3, updated_at = ?4 WHERE id = ?1 AND status = 'generating'",
+            params![reply, p.content, p.thinking, now_ms()],
+        )?;
+        if changed == 0 {
+            self.pending.remove(&reply);
+            return Err(Error::NotGenerating);
+        }
+        p.content.clear();
+        p.thinking.clear();
+        Ok(true)
+    }
+
+    pub fn finish(&mut self, reply: MessageId, end: Finish) -> Result<i64> {
+        if end.status == Status::Generating {
+            return Err(Error::Invalid("a finished reply is not still being written"));
+        }
+        for s in [&end.content, &end.thinking].into_iter().flatten() {
+            text(s)?;
+        }
+        // a service may name its model any way it likes; an odd name must not cost the user the reply
+        let model = end.model.filter(|m| label(m).is_ok());
+        let usage = usage_json(end.usage.as_ref());
+        let (content, thinking) = self.pending.get(&reply).map_or_else(Default::default, |p| (p.content.clone(), p.thinking.clone()));
+        let version = self.write(|tx, _| {
+            let (conversation, parent) = generating(tx, reply)?;
+            tx.execute(
+                "UPDATE messages SET status = ?2, content = coalesce(?3, content || ?4), thinking = coalesce(?5, thinking || ?6),
+                     model = coalesce(?7, model), usage = ?8, finish_reason = ?9, updated_at = ?10 WHERE id = ?1",
+                params![reply, end.status, end.content, content, end.thinking, thinking, model, usage, end.finish_reason, now_ms()],
+            )?;
+            if end.status == Status::Refused {
+                tx.execute(
+                    "UPDATE messages SET status = 'refused' WHERE id = ?1 AND role = 'user' AND NOT EXISTS
+                         (SELECT 1 FROM messages k WHERE k.parent_id = ?1 AND k.id <> ?2 AND k.status <> 'refused' AND k.deletion_id IS NULL)",
+                    params![parent, reply],
+                )?;
+            }
+            bump(tx, conversation, true)
+        })?;
+        // only now: after an error the text is still here for another try
+        self.pending.remove(&reply);
+        Ok(version)
+    }
+
+    pub fn purge(&mut self, until: i64) -> Result<Purged> {
+        let mut done = self.write(|tx, _| {
+            let count = || tx.query_row("SELECT count(*) FROM messages", [], |r| r.get::<_, i64>(0));
+            let ids = |sql: &str| -> rusqlite::Result<Vec<i64>> { tx.prepare(sql)?.query_map([until], |r| r.get(0))?.collect() };
+            let messages = ids("SELECT top FROM deletions WHERE created_at <= ?1")?;
+            let conversations = ids("SELECT id FROM conversations WHERE deleted_at <= ?1")?;
+            if messages.is_empty() && conversations.is_empty() {
+                return Ok(Purged::default());
+            }
+            let before = count()?;
+            for top in messages {
+                // Everything under it goes, also what an earlier deletion hid there: without its parent it cannot come back.
+                tx.execute(&format!("{DOWN} DELETE FROM deletions WHERE top IN (SELECT id FROM down)"), [top])?;
+                tx.execute(&format!("{DOWN} DELETE FROM messages WHERE id IN (SELECT id FROM down)"), [top])?;
+            }
+            for id in &conversations {
+                tx.execute("DELETE FROM conversations WHERE id = ?1", [id])?;
+            }
+            Ok(Purged { conversations: conversations.len(), messages: (before - count()?) as usize, ..Default::default() })
+        })?;
+        // The references are gone for good only now. The files follow in a transaction of their own that looks again at what is
+        // still used, so nothing can start to use one in between.
+        (done.files, done.files_left) = self.write(|tx, files| {
+            let keep: HashSet<String> = tx
+                .prepare("SELECT hash FROM message_files UNION SELECT hash FROM snapshot_files")?
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            files.sweep(&keep)
+        })?;
+        if done.messages + done.conversations > 0 {
+            // the deleted text is still in the write-ahead log: copy the log into the database and empty it
+            let busy: i64 = self.conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get(0))?;
+            log::info!(
+                "chat store: purged {} conversations, {} messages, {} files ({} left, log busy {busy})",
+                done.conversations,
+                done.messages,
+                done.files,
+                done.files_left
+            );
+        }
+        Ok(done)
+    }
+}
+
+/// The conversation and the parent of a reply that is still being written.
+fn generating(c: &Connection, reply: MessageId) -> Result<(ConversationId, Option<MessageId>)> {
+    let (status, conversation, parent): (Status, _, _) =
+        c.query_row("SELECT status, conversation_id, parent_id FROM messages WHERE id = ?1", [reply], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+    if status == Status::Generating { Ok((conversation, parent)) } else { Err(Error::NotGenerating) }
+}
+
+pub(crate) fn insert_conversation(
+    c: &Connection,
+    title: &str,
+    created_at: i64,
+    target: Option<String>,
+    imported_target: Option<String>,
+    settings: String,
+) -> Result<ConversationId> {
+    c.execute(
+        "INSERT INTO conversations (title, created_at, updated_at, target, imported_target, settings) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![title, created_at, now_ms(), target, imported_target, settings],
+    )?;
+    Ok(ConversationId(c.last_insert_rowid()))
+}
+
+/// The first place `text` has the words, with up to 40 characters on each side.
+fn excerpt(text: &str, words: &str) -> String {
+    // lower-casing A-Z only keeps every byte where it is, so the position fits the original text
+    let at = text.to_ascii_lowercase().find(&words.to_ascii_lowercase()).unwrap_or(0);
+    let start = text[..at].char_indices().rev().nth(39).map_or(0, |(i, _)| i);
+    let after = (at + words.len()).min(text.len());
+    let end = text.get(after..).and_then(|rest| rest.char_indices().nth(40)).map_or(text.len(), |(i, _)| after + i);
+    text[start..end].split_whitespace().collect::<Vec<_>>().join(" ")
+}

@@ -1,0 +1,289 @@
+//! Export and import. The JSON holds the whole tree and the attachments; Markdown is the current branch to read. Whatever an
+//! import says is checked before a row is written: it may come from anywhere.
+
+use crate::error::{Error, Result};
+use crate::files::{is_hash, sha256};
+use crate::model::*;
+use crate::store::{insert_conversation, ChatStore};
+use crate::tree::*;
+use crate::turns::{insert_message, insert_summary};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BinaryHeap, HashMap};
+
+const FORMAT: &str = "plinth-chat";
+const FORMAT_VERSION: u32 = 1;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Export {
+    format: String,
+    version: u32,
+    title: String,
+    created_at: i64,
+    updated_at: i64,
+    current_leaf: Option<MessageId>,
+    selected_root: Option<MessageId>,
+    target: Option<Target>,
+    settings: Value,
+    messages: Vec<ExportMessage>,
+    summaries: Vec<ExportSummary>,
+    /// The bytes of the attachments in hex, by their SHA-256.
+    files: BTreeMap<String, String>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExportMessage {
+    id: MessageId,
+    parent: Option<MessageId>,
+    selected_child: Option<MessageId>,
+    role: Role,
+    status: Status,
+    content: String,
+    thinking: String,
+    model: Option<String>,
+    target: Option<Target>,
+    usage: Option<Value>,
+    finish_reason: Option<String>,
+    created_at: i64,
+    updated_at: i64,
+    files: Vec<FileRef>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExportSummary {
+    covers_to: MessageId,
+    content: String,
+    model: Option<String>,
+    created_at: i64,
+}
+
+impl ChatStore {
+    /// The whole conversation, every branch and every attachment, as JSON that [`import_json`](Self::import_json) reads back.
+    pub fn export_json(&self, id: ConversationId) -> Result<String> {
+        let inner = self.lock();
+        let c = live_conversation(&inner.conn, id)?;
+        let mut messages = all_messages(&inner.conn, id)?;
+        inner.add_pending(&mut messages);
+        let mut files = BTreeMap::new();
+        for f in messages.iter().flat_map(|m| &m.files) {
+            if !files.contains_key(&f.hash) {
+                files.insert(f.hash.clone(), hex::encode(inner.files.read(&f.hash)?));
+            }
+        }
+        let export = Export {
+            format: FORMAT.into(),
+            version: FORMAT_VERSION,
+            title: c.title,
+            created_at: c.created_at,
+            updated_at: c.updated_at,
+            current_leaf: c.current_leaf,
+            selected_root: selected(&inner.conn, id, None)?,
+            target: c.target.or(c.imported_target),
+            settings: c.settings,
+            messages: messages.into_iter().map(ExportMessage::from).collect(),
+            summaries: summaries(&inner.conn, id)?
+                .into_iter()
+                .map(|s| ExportSummary { covers_to: s.covers_to, content: s.content, model: s.model, created_at: s.created_at })
+                .collect(),
+            files,
+        };
+        serde_json::to_string(&export).map_err(|_| Error::Invalid("the conversation cannot be written as JSON"))
+    }
+
+    /// The current branch as Markdown: the title, then who said what. Attachments are named, not included.
+    pub fn export_markdown(&self, id: ConversationId, labels: &MarkdownLabels) -> Result<String> {
+        let inner = self.lock();
+        let c = live_conversation(&inner.conn, id)?;
+        let mut messages = c.current_leaf.map(|leaf| ancestors(&inner.conn, id, leaf)).transpose()?.unwrap_or_default();
+        inner.add_pending(&mut messages);
+        let mut out = format!("# {}\n", c.title);
+        for m in messages {
+            if m.content.trim().is_empty() && m.files.is_empty() {
+                continue;
+            }
+            let who = match (m.role, &m.model) {
+                (Role::User, _) => labels.user.clone(),
+                (Role::Assistant, Some(model)) => format!("{} ({model})", labels.assistant),
+                (Role::Assistant, None) => labels.assistant.clone(),
+            };
+            out += &format!("\n## {who}\n");
+            if !m.content.trim().is_empty() {
+                out += &format!("\n{}\n", m.content.trim_end());
+            }
+            if !m.files.is_empty() {
+                let names: Vec<_> = m.files.iter().map(|f| format!("`{}`", f.name.replace('`', "'"))).collect();
+                out += &format!("\n{}: {}\n", labels.attachments, names.join(", "));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Reads an export into a new conversation, with new ids for everything. Its target is kept only to show
+    /// ([`Conversation::imported_target`]): the user picks one here before anything can be sent. Nothing is saved on an error.
+    pub fn import_json(&self, json: &[u8]) -> Result<Conversation> {
+        if json.len() > MAX_IMPORT_BYTES {
+            return Err(Error::Invalid("the import is too large"));
+        }
+        // the reason serde gives can quote the text, so it is dropped
+        let import: Export = serde_json::from_slice(json).map_err(|_| Error::Invalid("the import is not a Plinth chat export"))?;
+        if import.format != FORMAT || import.version != FORMAT_VERSION {
+            return Err(Error::Invalid("the import has another format or a newer version"));
+        }
+        let order = parents_first(&import.messages)?;
+        check_pointers(&import)?;
+        let files = check_files(&import)?;
+        let title = title_label(&import.title)?;
+        let (target, settings) = (target_json(import.target)?, settings_json(&import.settings)?);
+        for s in &import.summaries {
+            text(&s.content)?;
+            s.model.as_deref().map(label).transpose()?;
+        }
+        let mut messages: Vec<Option<ExportMessage>> = import.messages.into_iter().map(Some).collect();
+
+        self.lock().write(|tx, store| {
+            for bytes in files.values() {
+                store.put(bytes)?;
+            }
+            let id = insert_conversation(tx, &title, time(import.created_at), None, target, settings)?;
+            let mut new_id: HashMap<MessageId, MessageId> = HashMap::new();
+            let mut choices = Vec::new();
+            for i in order {
+                let m = messages[i].take().expect("each message is in the order once");
+                let (old, parent, choice) = (m.id, m.parent.map(|p| new_id[&p]), m.selected_child);
+                let new = insert_message(tx, id, parent, &m.checked()?)?;
+                new_id.insert(old, new);
+                choices.extend(choice.map(|child| (new, child)));
+            }
+            for (parent, child) in choices {
+                select(tx, id, Some(parent), Some(new_id[&child]))?;
+            }
+            select(tx, id, None, import.selected_root.map(|m| new_id[&m]))?;
+            for s in &import.summaries {
+                insert_summary(tx, id, new_id[&s.covers_to], &s.content, s.model.as_deref(), time(s.created_at))?;
+            }
+            // the place it was at, or the newest message when it names none
+            let at = import.current_leaf.map(|m| new_id[&m]).or_else(|| new_id.values().max().copied());
+            set_leaf(tx, id, at.map(|m| descend(tx, m)).transpose()?)?;
+            live_conversation(tx, id)
+        })
+    }
+}
+
+impl From<Message> for ExportMessage {
+    fn from(m: Message) -> ExportMessage {
+        ExportMessage {
+            id: m.id,
+            parent: m.parent,
+            selected_child: m.selected_child,
+            role: m.role,
+            status: m.status,
+            content: m.content,
+            thinking: m.thinking,
+            model: m.model,
+            target: m.target,
+            usage: m.usage,
+            finish_reason: m.finish_reason,
+            created_at: m.created_at,
+            updated_at: m.updated_at,
+            files: m.files,
+        }
+    }
+}
+
+impl ExportMessage {
+    /// The message as it may be stored: every field within its limits, no reply that is still "being written".
+    fn checked(self) -> Result<Message> {
+        text(&self.content)?;
+        text(&self.thinking)?;
+        self.model.as_deref().map(label).transpose()?;
+        self.finish_reason.as_deref().map(label).transpose()?;
+        if self.files.len() > MAX_FILES_PER_MESSAGE {
+            return Err(Error::Invalid("too many attachments"));
+        }
+        Ok(Message {
+            id: self.id,
+            parent: None,
+            selected_child: None,
+            role: self.role,
+            status: if self.status == Status::Generating { Status::Interrupted } else { self.status },
+            content: self.content,
+            thinking: self.thinking,
+            model: self.model,
+            target: self.target.map(Target::checked).transpose()?,
+            usage: self.usage,
+            finish_reason: self.finish_reason,
+            created_at: time(self.created_at),
+            updated_at: time(self.updated_at),
+            files: self.files.into_iter().map(|f| FileRef { name: file_label(&f.name), mime: mime_label(&f.mime), ..f }).collect(),
+        })
+    }
+}
+
+/// A time of an import: never before 1970 and never after now.
+fn time(ms: i64) -> i64 {
+    ms.clamp(0, crate::now_ms())
+}
+
+/// The order to write the messages in: parents first, otherwise by their old ids. A missing parent, a repeated id or a cycle is
+/// refused: a message on a cycle never becomes ready.
+fn parents_first(messages: &[ExportMessage]) -> Result<Vec<usize>> {
+    if messages.len() > MAX_IMPORT_MESSAGES {
+        return Err(Error::Invalid("the import has too many messages"));
+    }
+    let mut ids = HashMap::with_capacity(messages.len());
+    let mut under: HashMap<MessageId, Vec<usize>> = HashMap::new();
+    let mut ready = BinaryHeap::new();
+    for (i, m) in messages.iter().enumerate() {
+        if ids.insert(m.id, i).is_some() {
+            return Err(Error::Invalid("the import has a message twice"));
+        }
+        match m.parent {
+            Some(p) => under.entry(p).or_default().push(i),
+            None => ready.push(Reverse((m.id, i))),
+        }
+    }
+    let mut order = Vec::with_capacity(messages.len());
+    while let Some(Reverse((id, i))) = ready.pop() {
+        order.push(i);
+        ready.extend(under.remove(&id).into_iter().flatten().map(|i| Reverse((messages[i].id, i))));
+    }
+    if order.len() != messages.len() {
+        return Err(Error::Invalid("the messages of the import are not a tree"));
+    }
+    Ok(order)
+}
+
+/// Every pointer names a message of the import that may stand there.
+fn check_pointers(import: &Export) -> Result<()> {
+    let parents: HashMap<_, _> = import.messages.iter().map(|m| (m.id, m.parent)).collect();
+    let child_of = |child: Option<MessageId>, parent| child.is_none_or(|c| parents.get(&c) == Some(&parent));
+    let good = import.messages.iter().all(|m| child_of(m.selected_child, Some(m.id)))
+        && child_of(import.selected_root, None)
+        && import.current_leaf.is_none_or(|m| parents.contains_key(&m))
+        && import.summaries.iter().all(|s| parents.contains_key(&s.covers_to));
+    if good { Ok(()) } else { Err(Error::Invalid("the import points at a message it does not have")) }
+}
+
+/// The attachments the messages use, each checked against its size and hash.
+fn check_files(import: &Export) -> Result<HashMap<String, Vec<u8>>> {
+    const BAD: Error = Error::Invalid("an attachment does not match its size or hash");
+    let mut files: HashMap<String, Vec<u8>> = HashMap::new();
+    for f in import.messages.iter().flat_map(|m| &m.files) {
+        if !files.contains_key(&f.hash) {
+            let data = import.files.get(&f.hash).filter(|d| is_hash(&f.hash) && d.len() <= MAX_FILE_BYTES * 2).ok_or(BAD)?;
+            let bytes = hex::decode(data).map_err(|_| BAD)?;
+            if sha256(&bytes) != f.hash {
+                return Err(BAD);
+            }
+            files.insert(f.hash.clone(), bytes);
+        }
+        if files[&f.hash].len() as u64 != f.size {
+            return Err(BAD);
+        }
+    }
+    Ok(files)
+}

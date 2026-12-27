@@ -1,0 +1,443 @@
+//! What the store holds, and the checks every value passes before it is written.
+
+use crate::error::{Error, Result};
+use rusqlite::types::{Assign, FromSql, FromSqlResult, ToSql, ValueRef};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// The largest attachment. The page's own limits (`plinth_engines::attachments`) are lower; this one is the store's.
+pub const MAX_FILE_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_FILES_PER_MESSAGE: usize = 32;
+/// The longest message, thinking or summary, in bytes.
+pub const MAX_TEXT_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_TITLE_CHARS: usize = 500;
+pub const MAX_QUERY_CHARS: usize = 500;
+/// The largest JSON export that is read back, in bytes (attachments are hex, so two bytes each).
+pub const MAX_IMPORT_BYTES: usize = 512 * 1024 * 1024;
+pub const MAX_IMPORT_MESSAGES: usize = 100_000;
+
+macro_rules! id {
+    ($(#[$doc:meta])* $name:ident) => {
+        $(#[$doc])*
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        #[serde(transparent)]
+        pub struct $name(pub i64);
+
+        impl ToSql for $name {
+            fn to_sql(&self, a: Assign) -> rusqlite::Result<()> {
+                self.0.to_sql(a)
+            }
+        }
+
+        impl FromSql for $name {
+            fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+                i64::column_result(value).map($name)
+            }
+        }
+    };
+}
+
+id!(ConversationId);
+id!(
+    /// Ids grow with time, so a parent always has a smaller id than its children.
+    MessageId
+);
+id!(
+    /// One "delete this message and what follows", to undo or purge.
+    DeletionId
+);
+
+macro_rules! names {
+    ($name:ident { $($variant:ident = $text:literal),* $(,)? } or $fallback:ident) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+        pub enum $name { $(#[serde(rename = $text)] $variant),* }
+
+        impl $name {
+            pub fn as_str(self) -> &'static str {
+                match self { $($name::$variant => $text),* }
+            }
+        }
+
+        impl ToSql for $name {
+            fn to_sql(&self, a: Assign) -> rusqlite::Result<()> {
+                self.as_str().to_sql(a)
+            }
+        }
+
+        impl FromSql for $name {
+            fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+                // a word only a newer version writes; this version can only read such a database
+                Ok(match value.as_str()? { $($text => $name::$variant,)* _ => $name::$fallback })
+            }
+        }
+    };
+}
+
+names!(Role { User = "user", Assistant = "assistant" } or Assistant);
+names!(Status {
+    Generating = "generating",
+    Done = "done",
+    Stopped = "stopped",
+    Failed = "failed",
+    Interrupted = "interrupted",
+    Refused = "refused",
+} or Failed);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetKind {
+    /// A model this Plinth runs.
+    Local,
+    /// A saved external service.
+    Service,
+}
+
+/// Where a request goes, as far as the database may know it. These five fields are all there is: JSON with any other field (a
+/// key, a header, a whole address) does not become a `Target`, and [`Target::checked`] cuts an address down to its host.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Target {
+    pub kind: TargetKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_id: Option<String>,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instance_alias: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+}
+
+impl Target {
+    /// Reads a target from JSON the way the store accepts it.
+    pub fn from_json(value: Value) -> Result<Target> {
+        reject_secrets(&value)?;
+        serde_json::from_value::<Target>(value).map_err(|_| Error::Invalid("a target with a missing or unknown field"))?.checked()
+    }
+
+    /// The same target with `host` reduced to `host[:port]`, or an error when a field is not what its name says.
+    pub fn checked(self) -> Result<Target> {
+        label(&self.model)?;
+        for field in [&self.service_id, &self.instance_alias].into_iter().flatten() {
+            label(field)?;
+        }
+        Ok(Target { host: self.host.as_deref().map(host_only).transpose()?, ..self })
+    }
+}
+
+/// A name, not an address: an address in one of these fields could carry a password or a key in its query.
+pub(crate) fn label(s: &str) -> Result<()> {
+    if s.trim().is_empty() || s.len() > 500 || s.chars().any(char::is_control) || s.contains("://") {
+        return Err(Error::Invalid("a name in the target or model field"));
+    }
+    Ok(())
+}
+
+/// `https://user:password@host:8080/v1?key=x` -> `host:8080`.
+fn host_only(address: &str) -> Result<String> {
+    const BAD: Error = Error::Invalid("the host of the target");
+    let rest = address.trim();
+    let rest = rest.split_once("://").map_or(rest, |(_, r)| r);
+    let (authority, after) = rest.split_at(rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len()));
+    // `user:pa/ss@host`: what comes before the first slash is then half a password, not a host
+    if after.contains('@') {
+        return Err(BAD);
+    }
+    let host_port = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let (host, port) = match host_port.strip_prefix('[') {
+        Some(v6) => {
+            let (ip, port) = v6.split_once(']').ok_or(BAD)?;
+            ip.parse::<std::net::Ipv6Addr>().map_err(|_| BAD)?;
+            (&host_port[..ip.len() + 2], if port.is_empty() { None } else { Some(port.strip_prefix(':').ok_or(BAD)?) })
+        }
+        None => {
+            let (host, port) = host_port.split_once(':').map_or((host_port, None), |(h, p)| (h, Some(p)));
+            if host.is_empty() || host.len() > 253 || !host.chars().all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_')) {
+                return Err(BAD);
+            }
+            (host, port)
+        }
+    };
+    match port {
+        Some(p) => Ok(format!("{host}:{}", p.parse::<u16>().map_err(|_| BAD)?)),
+        None => Ok(host.to_string()),
+    }
+}
+
+/// Whether a JSON field is named like a secret. `max_tokens` and `prompt_tokens` are not secrets, so a name that only contains
+/// "token" is none; one that ends in it is.
+fn secret_name(name: &str) -> bool {
+    const ENDINGS: [&str; 11] =
+        ["key", "token", "secret", "password", "passwd", "passphrase", "authorization", "bearer", "credential", "credentials", "cookie"];
+    let name: String = name.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect();
+    name == "headers" || ENDINGS.iter().any(|end| name.ends_with(end))
+}
+
+/// Refuses JSON with a field that is named like a secret, at any depth.
+pub(crate) fn reject_secrets(value: &Value) -> Result<()> {
+    match value {
+        Value::Object(map) => map.iter().try_for_each(|(name, v)| if secret_name(name) { Err(Error::SecretField) } else { reject_secrets(v) }),
+        Value::Array(list) => list.iter().try_for_each(reject_secrets),
+        _ => Ok(()),
+    }
+}
+
+fn drop_secrets(value: &mut Value) {
+    match value {
+        Value::Object(map) => {
+            map.retain(|name, _| !secret_name(name));
+            map.values_mut().for_each(drop_secrets);
+        }
+        Value::Array(list) => list.iter_mut().for_each(drop_secrets),
+        _ => {}
+    }
+}
+
+/// A row of the conversation list.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Conversation {
+    pub id: ConversationId,
+    pub title: String,
+    pub pinned: bool,
+    /// Milliseconds since 1970, like every time here.
+    pub created_at: i64,
+    /// The last turn. A new title or a pin does not move it.
+    pub updated_at: i64,
+    /// Grows with every change of the conversation except [`append`](crate::ChatStore::append). A turn must name it.
+    pub version: i64,
+    pub current_leaf: Option<MessageId>,
+    pub target: Option<Target>,
+    /// The target an imported conversation had where it came from. Only to show: it is never used to send, and the conversation
+    /// has no `target` until the user picks one here.
+    pub imported_target: Option<Target>,
+    pub settings: Value,
+}
+
+/// Where the next page of a list starts: the last row of this page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cursor {
+    pub pinned: bool,
+    pub updated_at: i64,
+    pub id: ConversationId,
+}
+
+impl From<&Conversation> for Cursor {
+    fn from(c: &Conversation) -> Cursor {
+        Cursor { pinned: c.pinned, updated_at: c.updated_at, id: c.id }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SearchHit {
+    pub conversation: Conversation,
+    /// The newest message with the words, on any branch. `None` when only the title has them.
+    pub message: Option<MessageId>,
+    /// The words with some text around them.
+    pub excerpt: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FileRef {
+    /// SHA-256 in lower-case hex; read the bytes with [`read_file`](crate::ChatStore::read_file).
+    pub hash: String,
+    /// A label, never a path.
+    pub name: String,
+    pub mime: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Message {
+    pub id: MessageId,
+    pub parent: Option<MessageId>,
+    pub selected_child: Option<MessageId>,
+    pub role: Role,
+    pub status: Status,
+    pub content: String,
+    pub thinking: String,
+    pub model: Option<String>,
+    /// Where this reply was asked for, as it was then.
+    pub target: Option<Target>,
+    pub usage: Option<Value>,
+    pub finish_reason: Option<String>,
+    pub created_at: i64,
+    pub updated_at: i64,
+    pub files: Vec<FileRef>,
+}
+
+impl Message {
+    /// Whether a later request may carry this message: not when it was refused, is still being written, or is a reply without
+    /// text. A stopped, failed or interrupted reply with text is carried, because the user sees it and talks on from it.
+    pub fn is_sent(&self) -> bool {
+        !matches!(self.status, Status::Refused | Status::Generating) && (self.role == Role::User || !self.content.trim().is_empty())
+    }
+}
+
+/// A message on screen, with the versions beside it (itself included, oldest first).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ThreadMessage {
+    #[serde(flatten)]
+    pub message: Message,
+    pub siblings: Vec<MessageId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Summary {
+    /// The last message it stands for; it stands for all of that message's ancestors too.
+    pub covers_to: MessageId,
+    pub content: String,
+    pub model: Option<String>,
+    pub created_at: i64,
+}
+
+/// What a request may contain, and the only place to take it from: ancestors of one message, without what is never sent.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RequestPath {
+    /// Stands for `covered`. Send it, then `messages`.
+    pub summary: Option<Summary>,
+    /// The messages the summary stands for, for a caller that has room to send them instead of it.
+    pub covered: Vec<Message>,
+    pub messages: Vec<Message>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct NewConversation {
+    pub title: String,
+    pub target: Option<Target>,
+    /// A JSON object; `Null` means none.
+    pub settings: Value,
+}
+
+#[derive(Debug, Clone)]
+pub enum TurnFile {
+    New { name: String, mime: String, bytes: Vec<u8> },
+    /// A file a message of the same conversation already has (an edit that keeps its pictures).
+    Reuse { message: MessageId, hash: String },
+}
+
+#[derive(Debug, Clone)]
+pub enum TurnOp {
+    /// A new message under `parent` (the current leaf, or `None` in an empty conversation), and its reply.
+    Send { content: String, files: Vec<TurnFile> },
+    /// Another version of a message: `parent` is the parent **of the message that is edited** (`None` for the first one).
+    Edit { content: String, files: Vec<TurnFile> },
+    /// Another reply to the user message `parent`.
+    Regenerate,
+    /// A further reply under the reply `parent`, which stopped too early.
+    Continue,
+}
+
+#[derive(Debug, Clone)]
+pub struct TurnRequest {
+    pub conversation: ConversationId,
+    pub parent: Option<MessageId>,
+    /// The version the page shows.
+    pub expected_version: i64,
+    pub op: TurnOp,
+}
+
+/// A turn that is saved. `request` and `target` are what they were in the transaction that saved it: send exactly these.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Turn {
+    pub version: i64,
+    /// The new user message; `None` for a regenerate or a continue.
+    pub user: Option<MessageId>,
+    /// The empty reply to append to.
+    pub reply: MessageId,
+    pub request: RequestPath,
+    pub target: Target,
+}
+
+/// How a reply ended.
+#[derive(Debug, Clone)]
+pub struct Finish {
+    pub status: Status,
+    /// The final text; `None` keeps what was appended.
+    pub content: Option<String>,
+    pub thinking: Option<String>,
+    /// The model that answered, when the service names another one than the target.
+    pub model: Option<String>,
+    pub usage: Option<Value>,
+    pub finish_reason: Option<String>,
+}
+
+impl Finish {
+    pub fn new(status: Status) -> Finish {
+        Finish { status, content: None, thinking: None, model: None, usage: None, finish_reason: None }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Deleted {
+    pub deletion: DeletionId,
+    pub messages: usize,
+    pub version: i64,
+    pub current_leaf: Option<MessageId>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Purged {
+    pub conversations: usize,
+    pub messages: usize,
+    pub files: usize,
+    /// Files nothing uses that could not be removed now (another program has them open); the next purge or start tries again.
+    pub files_left: usize,
+}
+
+/// The words of a Markdown export, from the caller's language.
+#[derive(Debug, Clone)]
+pub struct MarkdownLabels {
+    pub user: String,
+    pub assistant: String,
+    pub attachments: String,
+}
+
+/// The name of an attachment as it is kept: the last part of whatever path came in, without control characters.
+pub(crate) fn file_label(name: &str) -> String {
+    let last = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    let clean: String = last.chars().filter(|c| !c.is_control()).take(255).collect();
+    match clean.trim() {
+        "" | "." | ".." => "file".to_string(),
+        s => s.to_string(),
+    }
+}
+
+pub(crate) fn mime_label(mime: &str) -> String {
+    let ok = mime.len() <= 127 && mime.contains('/') && mime.chars().all(|c| c.is_ascii_alphanumeric() || "/.+-_;= ".contains(c));
+    if ok { mime.to_string() } else { "application/octet-stream".to_string() }
+}
+
+pub(crate) fn title_label(title: &str) -> Result<String> {
+    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    if title.chars().count() > MAX_TITLE_CHARS {
+        return Err(Error::Invalid("the title is too long"));
+    }
+    Ok(title)
+}
+
+pub(crate) fn text(s: &str) -> Result<()> {
+    if s.len() > MAX_TEXT_BYTES { Err(Error::Invalid("the text is too long")) } else { Ok(()) }
+}
+
+/// Settings as text for the database: an object without secrets.
+pub(crate) fn settings_json(v: &Value) -> Result<String> {
+    match v {
+        Value::Null => Ok("{}".into()),
+        Value::Object(_) => reject_secrets(v).map(|()| v.to_string()),
+        _ => Err(Error::Invalid("the settings are not an object")),
+    }
+}
+
+pub(crate) fn target_json(t: Option<Target>) -> Result<Option<String>> {
+    t.map(|t| t.checked().map(|t| serde_json::to_string(&t).expect("a target is plain JSON"))).transpose()
+}
+
+/// What a service reports about a finished reply. A field named like a secret is left out rather than refused: an odd field in
+/// the numbers must not cost the user the reply they belong to.
+pub(crate) fn usage_json(v: Option<&Value>) -> Option<String> {
+    v.map(|v| {
+        let mut v = v.clone();
+        drop_secrets(&mut v);
+        v.to_string()
+    })
+}

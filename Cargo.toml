@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/plinth-core", "crates/plinth-hub", "crates/plinth-runtime", "crates/plinth-engines", "crates/plinth-audio-host", "crates/plinth-cli", "crates/plinth-desktop"]
+members = ["crates/plinth-core", "crates/plinth-hub", "crates/plinth-runtime", "crates/plinth-engines", "crates/plinth-audio-host", "crates/plinth-cli", "crates/plinth-chatstore", "crates/plinth-desktop"]
 
 [workspace.package]
 version = "0.1.11"
@@ -15,6 +15,7 @@ plinth-core = { path = "crates/plinth-core" }
 plinth-runtime = { path = "crates/plinth-runtime" }
 plinth-engines = { path = "crates/plinth-engines" }
 plinth-hub = { path = "crates/plinth-hub" }
+plinth-chatstore = { path = "crates/plinth-chatstore" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Version precedence for the release gate (0.1.7-rc.1 < 0.1.7); already in the tree through Tauri.
@@ -23,6 +24,9 @@ sha2 = "0.11"
 hex = "0.4"
 thiserror = "2"
 same-file = "1"
+# SQLite for the saved conversations (`plinth-chatstore` only). `bundled` compiles the SQLite that Cargo.lock pins, never a system
+# one; it must stay at 3.51.3 or later (the WAL-reset fix), which the store checks when it starts.
+rusqlite = { version = "0.44", default-features = false, features = ["bundled", "backup"] }
 fs4 = { version = "1", features = ["sync"] }
 # Detached minisign signatures over the update manifest (the verification half of the updater key scheme), and over the
 # engine manifest (`plinth_core::appupdate::trust::verify_detached`, used by `plinth-engines`).

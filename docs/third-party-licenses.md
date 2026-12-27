@@ -23,6 +23,24 @@ MPL-2.0, MIT) are already in the bundle as full text through other crates that s
 notices; no change to `gen-notices.mjs` or the notices was needed. The separate follow-up the readiness listed (checking that the
 four packages really carry no license file) is done: they really do not, and the notices say so.
 
+## SQLite (the saved chat conversations)
+
+`plinth-chatstore`, which only `plinth-desktop` uses, stores conversations in SQLite through `rusqlite` with its `bundled`
+feature: the C source that comes in `libsqlite3-sys` is compiled into the app, and no SQLite of the system is loaded. SQLite
+itself is in the public domain (<https://www.sqlite.org/copyright.html>). The crates it brings, all with their license files in
+the package and their texts in the notices:
+
+| Crate | License | What it is |
+|---|---|---|
+| `rusqlite` 0.44.0 | `MIT` | the Rust interface to SQLite |
+| `libsqlite3-sys` 0.41.0 | `MIT` | the bindings and the SQLite 3.55.0 source |
+| `fallible-iterator` 0.3.0 | `MIT/Apache-2.0` | used by `rusqlite` |
+| `fallible-streaming-iterator` 0.1.9 | `MIT/Apache-2.0` | used by `rusqlite` |
+| `vcpkg` 0.2.15 | `MIT/Apache-2.0` | build script only, not linked in, so not in the notices |
+
+`Cargo.lock` pins the version. It must stay at SQLite 3.51.3 or later, the first with the fix for the WAL-reset bug; the store
+refuses to open with an older one.
+
 ## Bundled Linux libraries
 
 The Linux AppImage also carries binary libraries that no Cargo crate links statically. linuxdeploy collects the GTK 3,
