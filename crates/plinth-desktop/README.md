@@ -182,6 +182,8 @@ are the host's, and an unknown field is refused. An error is the coded JSON of e
   `model` and `host`. The page shows that `host` beside the composer,
   and says that the connection is not encrypted when the `baseUrl` of `byok_get` begins with `http:`.
 - A file is `{ name, mime, data }` with standard base64, or `{ message, hash }` for one that a message of the conversation has.
+- Questions without an answer between them (the reply failed or was stopped before a word came) are sent as one message; what is saved
+  and shown does not change.
 - A turn answers `{ request, conversation, version, user, reply }`; `user` is null when no message was added. If the command fails,
   nothing was saved and nothing was sent.
 - `chat://delta` carries `id` (the request), `conversation` and `reply`. While `done` is false: `thinking`, `delta` and `at: { thinking,

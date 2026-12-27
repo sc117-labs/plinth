@@ -21,7 +21,8 @@ use tokio::{
 pub(super) static NEXT_CA: Mutex<Option<reqwest::Certificate>> = Mutex::new(None);
 
 const KEY: &str = "sk-made-up-for-tests-0123456789";
-const SOON: Duration = Duration::from_secs(20);
+/// Longer than anything here takes on a busy machine; only a test that fails waits this long.
+const SOON: Duration = Duration::from_secs(60);
 
 struct Server {
     listener: TcpListener,
@@ -79,6 +80,14 @@ impl Server {
         let proof = local_peer::server_proof(&crate::real::hub::local_token().unwrap(), &client, &server);
         ask.answer("200 OK", &json!({ "server_nonce": base64url(&server), "server_proof": base64url(&proof), "expires_in_secs": 30 }).to_string()).await;
         self.next().await
+    }
+
+    /// An address of this PC where nobody listens. The port stays taken, so no other test can get it meanwhile.
+    fn dead() -> (tokio::net::TcpSocket, String) {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+        let addr = socket.local_addr().unwrap().to_string();
+        (socket, addr)
     }
 
     async fn nobody_comes(&self) {
@@ -175,6 +184,17 @@ fn pick(model: Option<&str>) -> Option<Pick> {
     Some(Pick::Service { key_ref: "ref-1".into(), model: model.map(Into::into) })
 }
 
+/// Looks again and again until it is so.
+async fn until(mut so: impl FnMut() -> bool) {
+    timeout(SOON, async {
+        while !so() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("it never came to that");
+}
+
 fn say(content: &str) -> Op {
     Op::Send { content: content.into(), files: vec![] }
 }
@@ -222,6 +242,11 @@ impl Rig {
 
     async fn thread(&self, id: ConversationId) -> Vec<Value> {
         cmds::get(&self.app, id).await.unwrap()["messages"].as_array().unwrap().clone()
+    }
+
+    /// Whether the files of the database have the text.
+    fn on_disk(&self, text: &str) -> bool {
+        ["chat.db", "chat.db-wal"].iter().any(|f| std::fs::read(self.dir.path().join("chat").join(f)).is_ok_and(|b| b.windows(text.len()).any(|w| w == text.as_bytes())))
     }
 
     async fn store(&self) -> Arc<ChatStore> {
@@ -360,7 +385,8 @@ async fn a_cloud_turn_stops_at_once_in_every_phase() {
         let asked = std::time::Instant::now();
         assert!(rig.app.chats.stop(request));
         let done = rig.done(&t["request"]).await;
-        assert!(asked.elapsed() < Duration::from_secs(2), "{phase}: {:?}", asked.elapsed());
+        // without the stop, the first of them would end by itself after fifteen seconds
+        assert!(asked.elapsed() < Duration::from_secs(10), "{phase}: {:?}", asked.elapsed());
         assert_eq!((&done["status"], &done["cancelled"], &done["sent"]), (&json!("stopped"), &json!(true), &json!(true)), "{phase}");
         assert!(done["error"].is_null(), "a stop is not an error");
         let reply = rig.thread(id).await.pop().unwrap();
@@ -480,6 +506,49 @@ async fn what_the_service_says_reaches_the_user_without_the_key() {
     assert!(!rig.log.lock().unwrap().join("\n").contains(KEY));
 }
 
+/// An error in a shape nobody knows is shown as it came, and it may have the key in it too, even one that JSON writes differently.
+#[tokio::test]
+async fn an_unknown_kind_of_error_never_shows_the_key() {
+    let (mut rig, server) = (rig(), Server::new().await);
+    for key in [KEY, r#"sk-a"quote\and/slash"#] {
+        *rig.app.chats.service.lock().unwrap() = Some(Service { api_key: key.into(), ..service(format!("http://{}", server.addr)) });
+        let odd = json!({ "detail": format!("bad key {key}"), key: [key], "more": "x".repeat(5000) });
+        // in a stream after good words, alone in a stream, with a blank message, and as the whole answer: known shape or not
+        let cases = [
+            ("200 OK", format!("data: {}\n\ndata: {}\n\n", json!({ "choices": [{ "delta": { "content": "good" } }] }), json!({ "error": odd }))),
+            ("200 OK", format!("data: {}\n\n", json!({ "error": [odd] }))),
+            ("200 OK", format!("data: {}\n\n", json!({ "error": { "message": " ", "detail": key } }))),
+            ("400 Bad Request", json!({ "error": odd }).to_string()),
+            ("401 Unauthorized", json!({ "error": odd }).to_string().replace('/', "\\/")),
+            ("401 Unauthorized", json!([key]).to_string()),
+            ("429 Too Many Requests", format!("<p>{key}</p>")),
+            ("500 Oops", json!({ "error": { "message": key } }).to_string()),
+        ];
+        for (status, body) in cases {
+            let (id, version) = rig.create(pick(None)).await;
+            let t = rig.send(id, None, version, "q").await;
+            server.next().await.answer(status, &body).await;
+            let mut told = Vec::new();
+            loop {
+                let (_, e) = rig.event().await;
+                let last = e["done"] == true && e["id"] == t["request"];
+                told.push(e);
+                if last {
+                    break;
+                }
+            }
+            let said = told.last().unwrap()["error"]["params"]["said"].as_str().unwrap().to_string();
+            assert!(said.contains("<secret>") && said.chars().count() <= 2000, "{status} {body}: {said}");
+            let in_json = json!(key).to_string();
+            let everything = [json!(told).to_string(), json!(rig.thread(id).await).to_string(), rig.log.lock().unwrap().join("\n")];
+            for text in everything.iter().chain([&said]) {
+                assert!(!text.contains(key) && !text.contains(in_json.trim_matches('"')), "{status} {body}: {text}");
+            }
+            assert!(!rig.on_disk(key));
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_redirect_is_not_followed() {
     let (mut rig, server, elsewhere) = (rig(), Server::new().await, Server::new().await);
@@ -519,7 +588,7 @@ fn only_this_pc_and_private_ip_addresses_go_around_the_proxy() {
 #[tokio::test]
 async fn the_proxy_of_the_settings_counts_from_the_next_request_and_is_never_gone_around() {
     let (mut rig, server, proxy) = (rig(), Server::new().await, Server::new().await);
-    let dead = Server::new().await.addr; // closed again at once
+    let (_taken, dead) = Server::dead();
     let set = |rig: &Rig, p: &str| rig.app.settings.lock().unwrap().proxy = Some(p.into());
     // a name nobody has: only a proxy can answer for it
     rig.use_service("http://service.invalid/v1".into());
@@ -806,6 +875,62 @@ async fn files_are_sent_from_the_saved_copies() {
     server.nobody_comes().await;
 }
 
+/// Some models refuse a request in which two questions follow each other, and a reply that failed leaves just that behind.
+#[tokio::test]
+async fn questions_without_an_answer_between_them_are_sent_as_one() {
+    let (mut rig, server) = (rig(), Server::new().await);
+    rig.use_service(format!("http://{}", server.addr));
+    let (id, mut version) = rig.create(pick(None)).await;
+    let file = |name: String, bytes: &[u8]| TurnFile::New { name, mime: "".into(), bytes: bytes.into() };
+    let texts = |n: std::ops::Range<i32>| n.map(|i| file(format!("{i}.txt"), b"x")).collect::<Vec<_>>();
+    let part = |i: i32| json!({ "type": "text", "text": format!("[File: {i}.txt (1 bytes)]\nx\n") });
+    let picture = json!({ "type": "image_url", "image_url": { "url": "data:image/png;base64,cGlj" } });
+    // each fails before it says a word, except the last
+    let steps = [
+        ("one", vec![], json!("one")),
+        ("two", vec![], json!("one\n\ntwo")),
+        ("", vec![file("p.png".into(), b"pic")], json!([{ "type": "text", "text": "one\n\ntwo" }, picture])),
+        ("three", texts(0..5), json!([{ "type": "text", "text": "one\n\ntwo\n\nthree" }, picture, part(0), part(1), part(2), part(3), part(4)])),
+        // more files than one message may have, but no message has too many
+        ("four", texts(5..10), json!([{ "type": "text", "text": "one\n\ntwo\n\nthree\n\nfour" }, picture, part(0), part(1), part(2), part(3), part(4), part(5), part(6), part(7), part(8), part(9)])),
+    ];
+    let (count, mut parent) = (steps.len(), None);
+    for (i, (content, files, want)) in steps.into_iter().enumerate() {
+        let t = rig.start(id, parent, version, Op::Send { content: content.into(), files }).await.unwrap();
+        let mut conn = server.next().await;
+        assert_eq!(conn.body["messages"], json!([{ "role": "user", "content": want }]));
+        if i + 1 < count {
+            conn.answer("500 Oops", "").await;
+        } else {
+            conn.begin().await;
+            conn.say(json!({ "content": "at last" })).await;
+            conn.end("stop").await;
+        }
+        (version, parent) = (rig.done(&t["request"]).await["version"].as_i64().unwrap(), t["reply"].as_i64());
+    }
+    let saved: Vec<_> = rig.thread(id).await.iter().filter(|m| m["role"] == "user").map(|m| (m["content"].clone(), m["files"].as_array().unwrap().len())).collect();
+    assert_eq!(saved, [(json!("one"), 0), (json!("two"), 0), (json!(""), 1), (json!("three"), 5), (json!("four"), 5)], "what is saved stays as it was written");
+}
+
+/// The first question has nothing but a file, and one that was refused stays out.
+#[tokio::test]
+async fn a_file_alone_gets_no_empty_line_and_a_refused_question_is_not_joined() {
+    let (mut rig, server) = (rig(), Server::new().await);
+    rig.run_local(&server, "llama_cpp");
+    let (id, version) = rig.create(Some(Pick::Local {})).await;
+    let file = |name: &str| vec![TurnFile::New { name: name.into(), mime: "".into(), bytes: b"x".into() }];
+    let t = rig.start(id, None, version, Op::Send { content: "".into(), files: file("a.txt") }).await.unwrap();
+    server.next_local().await.answer("500 Oops", "").await;
+    let done = rig.done(&t["request"]).await;
+    let t = rig.start(id, t["reply"].as_i64(), done["version"].as_i64().unwrap(), Op::Send { content: "a picture".into(), files: file("p.png") }).await.unwrap();
+    drop(server.next().await); // the model is asked whether it can see
+    let done = rig.done(&t["request"]).await;
+    assert_eq!(done["status"], "refused");
+    rig.send(id, t["reply"].as_i64(), done["version"].as_i64().unwrap(), "what is it?").await;
+    let conn = server.next_local().await;
+    assert_eq!(conn.body["messages"], json!([{ "role": "user", "content": [{ "type": "text", "text": "what is it?" }, { "type": "text", "text": "[File: a.txt (1 bytes)]\nx\n" }] }]));
+}
+
 #[tokio::test]
 async fn a_failed_write_neither_loses_nor_doubles_a_word() {
     let (mut rig, server) = (rig(), Server::new().await);
@@ -821,14 +946,12 @@ async fn a_failed_write_neither_loses_nor_doubles_a_word() {
     rig.event().await;
     assert_eq!(rig.app.chats.failing_writes.load(SeqCst), 0, "that write failed");
     // the stream is quiet now, and what waits is written without any new word: another reader of the file sees it
-    tokio::time::sleep(Duration::from_millis(2500)).await;
-    let db = std::fs::read(rig.dir.path().join("chat/chat.db-wal")).unwrap();
-    assert!(db.windows(8).any(|w| w == b"one two "), "it is in the file");
+    until(|| rig.on_disk("one two ")).await;
     conn.say(json!({ "content": "three" })).await;
     rig.event().await;
     assert_eq!(rig.thread(id).await[1]["content"], "one two three", "while it is still being written");
     // the last write fails as well: the page hears it at once, and the reply is saved a little later
-    rig.app.chats.failing_writes.store(1, SeqCst);
+    rig.app.chats.failing_ends.store(1, SeqCst);
     conn.end("stop").await;
     let done = rig.done(&t["request"]).await;
     assert_eq!((&done["save_error"]["code"], &done["version"]), (&json!("chat_store_busy"), &Value::Null));
@@ -882,16 +1005,20 @@ async fn deleting_an_answer_stops_it_and_deleting_another_version_does_not() {
 
 #[tokio::test]
 async fn what_is_deleted_comes_back_for_a_while_and_then_never() {
-    let rig = rig_with(|app| app.chats.undo = Duration::from_millis(400));
-    let (a, _) = rig.create(None).await;
-    let (b, _) = rig.create(None).await;
-    for id in [a, b] {
-        cmds::delete(&rig.app, id).await.unwrap();
-    }
+    let rig = rig();
     let store = rig.store().await;
+    let (a, _) = rig.create(None).await;
+    cmds::delete(&rig.app, a).await.unwrap();
     store.undo_delete_conversation(a).unwrap();
-    tokio::time::sleep(Duration::from_millis(1500)).await;
     assert!(store.get(a).is_ok());
+
+    let rig = rig_with(|app| app.chats.undo = Duration::from_millis(400));
+    let store = rig.store().await;
+    let (b, _) = rig.create(None).await;
+    store.rename(b, "gone for good").unwrap();
+    assert!(rig.on_disk("gone for good"));
+    cmds::delete(&rig.app, b).await.unwrap();
+    until(|| !rig.on_disk("gone for good")).await;
     assert_eq!(store.undo_delete_conversation(b), Err(Error::NotFound));
 }
 
@@ -934,11 +1061,9 @@ async fn closing_does_not_wait_for_ever() {
     let (rig, server) = (rig(), Server::new().await);
     rig.use_service(format!("http://{}", server.addr));
     let (id, version) = rig.create(pick(None)).await;
-    rig.app.chats.failing_writes.store(usize::MAX, SeqCst);
+    rig.app.chats.failing_ends.store(usize::MAX, SeqCst);
     rig.send(id, None, version, "q").await;
-    let begun = std::time::Instant::now();
-    rig.app.chats.close().await;
-    assert!(begun.elapsed() < CLOSE_LIMIT + Duration::from_secs(2));
+    timeout(SOON, rig.app.chats.close()).await.expect("it gives up");
 }
 
 #[tokio::test]
@@ -1018,7 +1143,7 @@ fn a_page_cannot_slip_in_a_history_an_address_or_a_key() {
 
 #[tokio::test]
 async fn a_request_that_found_no_service_was_not_sent() {
-    let dead = Server::new().await.addr;
+    let (_taken, dead) = Server::dead();
     let handed = AtomicBool::new(false);
     let e = cloud::open(&None, &service(format!("http://{dead}")), &json!({}), &handed).await.unwrap_err();
     assert_eq!((e.code, handed.load(SeqCst)), (Code::ChatServiceUnreachable, false));

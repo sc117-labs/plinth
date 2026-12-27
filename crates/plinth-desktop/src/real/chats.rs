@@ -44,9 +44,11 @@ pub struct Chats {
     /// What the tests use instead of the Credential Manager. Without one there is no service.
     #[cfg(test)]
     service: Mutex<Option<cloud::Service>>,
-    /// How many of the next writes to the store report a failure.
+    /// How many of the next writes of words, and of the ends of replies, report a failure.
     #[cfg(test)]
     failing_writes: std::sync::atomic::AtomicUsize,
+    #[cfg(test)]
+    failing_ends: std::sync::atomic::AtomicUsize,
 }
 
 enum Saved {
@@ -84,6 +86,8 @@ impl Chats {
             service: Mutex::default(),
             #[cfg(test)]
             failing_writes: Default::default(),
+            #[cfg(test)]
+            failing_ends: Default::default(),
         }
     }
 
@@ -136,10 +140,10 @@ impl Chats {
     }
 
     #[cfg(test)]
-    fn fails_now(&self) -> bool {
+    fn fails_now(&self, left: &std::sync::atomic::AtomicUsize) -> bool {
         use std::sync::atomic::Ordering::SeqCst;
-        let n = self.failing_writes.load(SeqCst);
-        self.failing_writes.store(n.saturating_sub(1), SeqCst);
+        let n = left.load(SeqCst);
+        left.store(n.saturating_sub(1), SeqCst);
         n > 0
     }
 

@@ -12,10 +12,10 @@ use super::{
 };
 use base64::prelude::{Engine, BASE64_STANDARD};
 use futures_util::StreamExt;
-use plinth_chatstore::{ChatStore, ConversationId, Error, FileRef, Finish, Message, MessageId, RequestPath, Role, Status, Target, TargetKind, TurnFile, TurnOp, TurnRequest};
+use plinth_chatstore::{ChatStore, ConversationId, Error, FileRef, Finish, MessageId, RequestPath, Role, Status, Target, TargetKind, TurnFile, TurnOp, TurnRequest};
 use plinth_core::msg::{Code, Coded, HasCode};
 use plinth_engines::{
-    attachments::{self, Kind, Refusal},
+    attachments::{self, Attachment, Kind, Refusal},
     EngineId,
 };
 use serde_json::{json, Value};
@@ -203,28 +203,44 @@ fn is_image(f: &FileRef) -> bool {
 }
 
 /// What the request carries: the notes in place of what they stand for, then the messages, each with its files from the saved
-/// copies. Thinking and errors are not part of it. A reply that was continued is one message again.
+/// copies. Thinking and errors are not part of it.
 fn messages(store: &ChatStore, path: &RequestPath) -> plinth_chatstore::Result<Vec<Value>> {
     let mut out: Vec<Value> = path.summary.iter().map(|s| json!({ "role": "system", "content": s.content })).collect();
-    let mut last: Option<&Message> = None;
     for m in &path.messages {
-        if m.role == Role::Assistant && last.is_some_and(|l| l.role == Role::Assistant) {
-            let joined = format!("{}{}", out.last().and_then(|v| v["content"].as_str()).unwrap_or_default(), m.content);
-            *out.last_mut().expect("there is a message before this one") = json!({ "role": "assistant", "content": joined });
-            continue;
-        }
         let mut v = json!({ "role": m.role.as_str(), "content": m.content });
         let files = m.files.iter().map(|f| attachment(store, f)).collect::<plinth_chatstore::Result<Vec<_>>>()?;
         if !files.is_empty() {
             v["attachments"] = json!(files);
         }
         out.push(v);
-        last = Some(m);
     }
     Ok(out)
 }
 
-/// A saved file in the shape `attachments::request_messages` takes.
+/// The same messages as they go out, with the roles taking turns: the templates of some models (Gemma, Mistral) refuse a request
+/// where they do not. Questions without an answer between them become one, with an empty line between the texts and all their files
+/// after them. A reply that was continued is one message again. The limit on files is for each message the user wrote, so the files
+/// are checked before the messages are joined.
+fn taking_turns(list: &[Value], images: bool, model: &str) -> Result<Vec<Value>, Refusal> {
+    let mut out: Vec<(&str, String, Vec<Attachment>)> = Vec::new();
+    for m in list {
+        let (role, text) = (m["role"].as_str().unwrap_or_default(), m["content"].as_str().unwrap_or_default());
+        let files = attachments::parse_attachments(m, images, model)?;
+        match out.last_mut().filter(|l| l.0 == role) {
+            Some((_, all, all_files)) => {
+                if role == Role::User.as_str() && !all.trim().is_empty() && !text.trim().is_empty() {
+                    all.push_str("\n\n");
+                }
+                all.push_str(text);
+                all_files.extend(files);
+            }
+            None => out.push((role, text.to_string(), files)),
+        }
+    }
+    Ok(out.into_iter().map(|(role, text, files)| json!({ "role": role, "content": attachments::openai_content(&text, &files) })).collect())
+}
+
+/// A saved file in the shape `attachments::parse_attachments` takes.
 fn attachment(store: &ChatStore, f: &FileRef) -> plinth_chatstore::Result<Value> {
     let bytes = store.read_file(&f.hash)?;
     let mut v = json!({ "name": f.name, "mime": f.mime, "size": f.size });
@@ -311,7 +327,7 @@ impl Reply {
             Route::Cloud { model, .. } => (model.clone(), true),
         };
         let list = ask(&self.store, move |s| messages(s, &path)).await.map_err(failed)?;
-        let list = attachments::request_messages(&list, images, &name).map_err(|r| End { status: Status::Refused, error: Some(UiErr::of(r.coded())) })?;
+        let list = taking_turns(&list, images, &name).map_err(|r| End { status: Status::Refused, error: Some(UiErr::of(r.coded())) })?;
         #[cfg(test)]
         self.app.cross_test_gate("chats.after_history").await;
         let settings = self.app.settings();
@@ -430,7 +446,7 @@ impl Reply {
         tokio::task::spawn_blocking(move || {
             let written = store.append(id, &content, &thinking);
             #[cfg(test)]
-            if app.chats.fails_now() {
+            if app.chats.fails_now(&app.chats.failing_writes) {
                 return Err(Error::Busy(5));
             }
             written
@@ -545,7 +561,7 @@ impl Reply {
             };
             let id = self.id;
             #[cfg(test)]
-            let fails = self.app.chats.fails_now();
+            let fails = self.app.chats.fails_now(&self.app.chats.failing_ends);
             #[cfg(not(test))]
             let fails = false;
             match if fails { Err(Error::Busy(5)) } else { on(&self.store, move |s| s.finish(id, last)).await } {

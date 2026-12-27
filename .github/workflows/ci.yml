@@ -220,6 +220,30 @@ jobs:
             if (!lines.has('test ' + name + ' ... ok')) throw new Error('Missing pass for ' + name)
           }
 
+      # The saved conversations: what is sent, where to, and that the key never shows. Servers on this machine, made-up keys and
+      # temporary folders only. The same test binary as the step above, so it is built once. No test run is a failure.
+      - name: Saved conversations of the desktop app on related PRs
+        if: github.event_name == 'pull_request'
+        shell: node {0}
+        run: |
+          const { execFileSync, spawnSync } = require('node:child_process')
+          const changed = execFileSync('git', ['diff', '--name-only', 'HEAD^1', 'HEAD', '--',
+            '.github/workflows/ci.yml', 'crates/plinth-chatstore',
+            'crates/plinth-desktop/src/real/chats.rs', 'crates/plinth-desktop/src/real/chats',
+            'crates/plinth-desktop/src/real/chat.rs', 'crates/plinth-desktop/src/real/byok.rs'], { encoding: 'utf8' })
+          if (!changed) {
+            console.log('No changes to the saved conversations')
+            process.exit(0)
+          }
+          const run = spawnSync('cargo', ['test', '--locked', '--offline', '-p', 'plinth-desktop',
+            '--lib', '--', '--format', 'pretty', '--color', 'never', 'real::chats::'],
+            { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'], maxBuffer: 64 * 1024 * 1024 })
+          console.log(run.stdout)
+          if (run.status !== 0) throw new Error(`cargo test ended with ${run.error || run.status}`)
+          const passed = run.stdout.split(/\r?\n/).filter((line) => /^test real::chats::\S+ \.\.\. ok$/.test(line)).length
+          if (!passed) throw new Error('No test of real::chats:: ran')
+          console.log(`${passed} tests of real::chats:: passed`)
+
       # NInfer is Windows-only: the library --lib step above does not select the desktop test
       # harness, and ninfer_review is an integration test that generates temp fixtures without
       # a real engine or model. Run those focused cases on PRs that touch the NInfer paths.

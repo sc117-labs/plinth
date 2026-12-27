@@ -147,7 +147,7 @@ async fn accepted(answer: Response, service: &Service) -> Result<Response, Coded
     let bytes = read(answer, ERROR_BYTES).await.unwrap_or_default();
     let text = String::from_utf8_lossy(&bytes);
     let (said, kind) = match serde_json::from_slice::<Value>(&bytes) {
-        Ok(v) => (said(&v).unwrap_or_else(|| text.to_string()), v["error"]["code"].as_str().unwrap_or_default().to_string()),
+        Ok(v) => (said(&v).unwrap_or_else(|| v.to_string()), v["error"]["code"].as_str().unwrap_or_default().to_string()),
         Err(_) => (text.to_string(), String::new()),
     };
     let said = clean(&said, service).unwrap_or_else(|| status.to_string());
@@ -164,7 +164,7 @@ async fn accepted(answer: Response, service: &Service) -> Result<Response, Coded
 
 /// An error inside a stream that began well.
 pub(super) fn stream_error(v: &Value, service: &Service) -> Coded {
-    let said = said(v).and_then(|s| clean(&s, service)).unwrap_or_else(|| v["error"].to_string());
+    let said = said(v).and_then(|s| clean(&s, service)).or_else(|| clean(&v["error"].to_string(), service)).unwrap_or_default();
     let code = if too_long(&said, v["error"]["code"].as_str().unwrap_or_default()) { Code::ChatServiceContext } else { Code::ChatServiceRefused };
     let mut c = coded(code, &[("host", json!(host(service))), ("said", json!(said))]);
     if code == Code::ChatServiceRefused {
@@ -178,9 +178,11 @@ fn said(v: &Value) -> Option<String> {
     ["/error/message", "/error", "/message", "/detail"].iter().find_map(|p| v.pointer(p)?.as_str()).map(str::to_string)
 }
 
-/// Without the key, and short enough for a page. `None` when nothing is left.
+/// Without the key, and short enough for a page. `None` when nothing is left. Everything a service says goes through here before it
+/// is shown or saved. A key with a quote or a backslash looks different inside JSON, and an error of an unknown shape is shown as JSON.
 fn clean(said: &str, service: &Service) -> Option<String> {
-    let said: String = said.replace(&service.api_key, "<secret>").trim().chars().take(2000).collect();
+    let in_json = json!(service.api_key).to_string();
+    let said: String = said.replace(in_json.trim_matches('"'), "<secret>").replace(&service.api_key, "<secret>").trim().chars().take(2000).collect();
     (!said.is_empty()).then_some(said)
 }
 
