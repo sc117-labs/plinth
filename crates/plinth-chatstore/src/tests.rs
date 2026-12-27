@@ -732,6 +732,23 @@ fn the_first_words_survive_an_error_of_the_disk() {
     }
 }
 
+#[test]
+fn purging_a_reply_that_is_being_written_drops_its_waiting_text() {
+    let s = ChatStore::temporary().unwrap();
+    let (gone, stays) = (chat(&s, "gone"), chat(&s, "stays"));
+    let (one, two) = (turn(&s, gone, None, send_op("q")).reply, turn(&s, stays, None, send_op("q")).reply);
+    for reply in [one, two] {
+        s.append(reply, "waiting", "").unwrap();
+    }
+    s.delete_conversation(gone).unwrap();
+    assert_eq!(s.lock().pending.len(), 2, "it can still be undone");
+    s.purge_deleted(now_ms()).unwrap();
+    assert_eq!(s.lock().pending.keys().copied().collect::<Vec<_>>(), [two]);
+    assert_eq!(s.finish(one, Finish::new(Status::Done)), Err(Error::NotFound));
+    s.finish(two, Finish::new(Status::Done)).unwrap();
+    assert_eq!(thread_texts(&s, stays), ["q", "waiting"]);
+}
+
 const CHILD: &str = "PLINTH_CHATSTORE_TEST_CHILD";
 
 /// Not a test of its own: the process [`a_killed_process_leaves_the_text_it_had_written`] starts and kills.
@@ -1584,6 +1601,20 @@ fn an_import_that_fails_while_it_writes_leaves_a_file_only_until_the_next_cleanu
         assert_eq!(attachments(d.path()), 1);
         assert_eq!(s.read_file(&t.request.messages[0].files[0].hash).unwrap(), b"mine");
     }
+}
+
+#[test]
+fn summaries_count_before_an_export_reads_them() {
+    let s = ChatStore::temporary().unwrap();
+    let c = chat(&s, "t");
+    let (_, a) = say(&s, c, None, "q", "a");
+    for _ in 0..3 {
+        s.add_summary(c, a, &"n".repeat(1_000), None).unwrap();
+    }
+    let real = s.export_json(c).unwrap().len() as u64;
+    // the size of an early answer is an estimate, so it is below the real one
+    let r = s.export_within(c, 2_000);
+    assert!(matches!(r, Err(Error::TooLarge { size, .. }) if (3_000..real).contains(&size)), "{r:?}");
 }
 
 #[test]

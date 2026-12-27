@@ -315,6 +315,11 @@ impl Inner {
         })?;
         let purged = done.messages + done.conversations > 0;
         self.log_owed |= purged;
+        if purged {
+            // text that was waiting for a reply that is gone now
+            let conn = &self.conn;
+            self.pending.retain(|reply, _| !matches!(generating(conn, *reply), Err(Error::NotFound | Error::NotGenerating)));
+        }
         // The references are gone for good only now. The files follow in a transaction of their own that looks again at what is
         // still used, so nothing can start to use one in between.
         (done.files, done.files_left) = self.write(|tx, files| {

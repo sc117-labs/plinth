@@ -249,12 +249,13 @@ fn base64_len(bytes: usize) -> usize {
     bytes.div_ceil(3) * 4
 }
 
-/// What an export has at the very least: each attachment once as base64, and the texts without quotes and escapes.
+/// What an export has at the very least: each attachment once as base64, and the texts and summaries without quotes and escapes.
 fn least_size(c: &Connection, conversation: ConversationId) -> Result<u64> {
     let size: i64 = c.query_row(
         "SELECT (SELECT coalesce(sum((size + 2) / 3 * 4), 0) FROM (SELECT DISTINCT f.hash, f.size FROM messages m JOIN message_files f ON f.message_id = m.id
                     WHERE m.conversation_id = ?1 AND m.deletion_id IS NULL))
-              + (SELECT coalesce(sum(octet_length(content) + octet_length(thinking)), 0) FROM messages WHERE conversation_id = ?1 AND deletion_id IS NULL)",
+              + (SELECT coalesce(sum(octet_length(content) + octet_length(thinking)), 0) FROM messages WHERE conversation_id = ?1 AND deletion_id IS NULL)
+              + (SELECT coalesce(sum(octet_length(content)), 0) FROM summaries WHERE conversation_id = ?1 AND deletion_id IS NULL)",
         [conversation],
         |r| r.get(0),
     )?;
