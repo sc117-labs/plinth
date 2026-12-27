@@ -46,8 +46,13 @@ export const headHtml = () => `<div class="chat-side-head">
   <div class="chat-search"><span class="si">${ico('search', true)}</span><input class="input" type="search" id="chat-search" autocomplete="off" spellcheck="false" placeholder="${ta('chats.search')}" aria-label="${ta('chats.search')}" value="${esc(chats.search.query)}"></div>`;
 
 /** The words that were looked for, marked in the piece of text the backend cut out around them. */
-function marked(text, query) {
-  const words = query.trim(), at = text.toLowerCase().indexOf(words.toLowerCase());
+/** Without the marks of Markdown: a row shows words, not how they are set. The end of the piece can cut a link in two. */
+const unmarked = (text) => text.replace(/!?\[([^\]]*)\]\([^)\s]*(?:\)|$)/g, '$1').replace(/`+|\*\*|__|~~/g, '')
+  .replace(/(^|\s)(?:#{1,6}|>|\|)(?=\s|$)/g, '$1').replace(/(^|[\s(])\*(\S(?:[^*]*\S)?)\*/g, '$1$2').replace(/\s+/g, ' ').trim();
+function marked(excerpt, query) {
+  const words = query.trim(), find = (s) => s.toLowerCase().indexOf(words.toLowerCase());
+  let text = unmarked(excerpt), at = find(text);
+  if (at < 0) { text = excerpt; at = find(text); } // the marks are what was looked for
   if (!words || at < 0) return esc(text);
   // a row is one short line: with all of the text in front of them the words would be past its end
   const from = at > 16 ? at - 12 : 0;
@@ -66,12 +71,15 @@ function rowHtml(c, { key, sub, message = null }) {
 const group = (key, title) => ({ key, html: `<li class="chat-group"><h2>${title}</h2></li>` });
 const line = (key, html) => ({ key, html: `<li class="chat-group">${html}</li>` });
 
+/** What could not be read, and the only way to ask for it again: scrolling does not, or a dead disk would be asked all the time. */
+const failed = (e, action) => line('error', `${errorBlock({ ...e, noReport: true })}<button type="button" class="btn btn-outline sm" data-action="${action}">${t('chats.try_again')}</button>`);
+
 function rows() {
   const { search, list, temporary, store } = chats;
   const out = [];
   if (search.query.trim()) {
     for (const h of search.items) out.push({ key: `h${h.conversation.id}`, c: h.conversation, sub: h.message == null ? when(h.conversation.updated_at) : marked(h.excerpt, search.query), message: h.message });
-    if (search.error) out.push(line('error', errorBlock({ ...search.error, noReport: true })));
+    if (search.error) out.push(failed(search.error, 'chats-search-again'));
     else if (search.loading) out.push(line('state', `<p role="status">${t('chats.searching')}</p>`));
     else if (!search.items.length) out.push(line('state', `<p role="status">${t('chats.no_match')}</p>`));
     return out;
@@ -86,7 +94,7 @@ function rows() {
   add(t('chats.group_pinned'), 'pinned', saved.filter((c) => c.pinned));
   add(t('chats.group_today'), 'today', saved.filter((c) => !c.pinned && isToday(c.updated_at)));
   add(t('chats.group_earlier'), 'earlier', saved.filter((c) => !c.pinned && !isToday(c.updated_at)));
-  if (list.error) out.push(line('error', `${errorBlock({ ...list.error, noReport: true })}<button type="button" class="btn btn-outline sm" data-action="chats-more">${t('chats.try_again')}</button>`));
+  if (list.error) out.push(failed(list.error, 'chats-more'));
   else if (store.asking || list.loading) out.push(line('state', `<p role="status">${t('chats.loading')}</p>`));
   else if (list.loaded && !saved.length && !temporary.length) out.push(line('state', `<p>${t('chats.none')}</p>`));
   return out;
@@ -168,27 +176,39 @@ if (typeof matchMedia === 'function') matchMedia(WIDE).addEventListener?.('chang
 
 /* ---------- the menu of a conversation ---------- */
 
+/** What chat.js adds for the conversation that is open: `[action, icon, label]`. */
+let more = () => [];
+export const menuMore = (fn) => { more = fn; };
 function menuHtml(c) {
   const off = !c.temporary && chats.readOnly();
-  const item = (action, icon, label) => `<button type="button" role="menuitem" class="chat-menu-item" data-action="${action}" data-id="${c.id}"${off ? ' disabled' : ''}>${ico(icon, true)}<span>${label}</span></button>`;
-  return item('chats-rename', 'edit', t('chats.rename'))
-    + (c.temporary ? '' : item('chats-pin', 'pin', c.pinned ? t('chats.unpin') : t('chats.pin')))
-    + item('chats-delete', 'trash', t('chats.delete'));
+  const item = ([action, icon, label]) => `<button type="button" role="menuitem" class="chat-menu-item" data-action="${action}" data-id="${c.id}"${off ? ' disabled' : ''}>${ico(icon, true)}<span>${label}</span></button>`;
+  return [
+    ['chats-rename', 'edit', t('chats.rename')],
+    ...(c.temporary ? [] : [['chats-pin', 'pin', c.pinned ? t('chats.unpin') : t('chats.pin')]]),
+    ...more(c.id),
+    ['chats-delete', 'trash', t('chats.delete')],
+  ].map(item).join('');
 }
 const find = (cid) => (S.chat.cid === cid ? S.chat.meta : null) || [...chats.list.items, ...chats.temporary, ...chats.search.items.map((h) => h.conversation)].find((c) => c.id === cid);
 const menuItems = () => [...$('#chat-menu').querySelectorAll('button')].filter((b) => !b.disabled);
+/** Fills a small window and opens it beside its button. The browser closes it with Escape or a click elsewhere, and gives the
+ *  focus back. `start`: its left edge is at the button's, for a button on the left of the page. */
+export function openBeside(box, b, html, start = false) {
+  box.innerHTML = html;
+  box.showPopover?.();
+  const at = b.getBoundingClientRect(), size = box.getBoundingClientRect();
+  box.style.left = `${Math.max(8, Math.min(start ? at.left : at.right - size.width, innerWidth - size.width - 8))}px`;
+  box.style.top = `${at.bottom + size.height + 8 > innerHeight ? Math.max(8, at.top - size.height - 4) : at.bottom + 4}px`;
+  box.focus({ preventScroll: true });
+}
 function openMenu(b) {
-  const menu = $('#chat-menu'), c = find(Number(b.dataset.id));
-  if (!menu || !c) return;
+  const c = find(Number(b.dataset.id));
+  if (!c) return;
   menuFor = { cid: c.id, where: b.dataset.where || 'row' };
-  menu.innerHTML = menuHtml(c);
-  menu.showPopover?.();
-  const at = b.getBoundingClientRect(), size = menu.getBoundingClientRect();
-  menu.style.left = `${Math.max(8, Math.min(at.right - size.width, innerWidth - size.width - 8))}px`;
-  menu.style.top = `${at.bottom + size.height + 8 > innerHeight ? Math.max(8, at.top - size.height - 4) : at.bottom + 4}px`;
+  openBeside($('#chat-menu'), b, menuHtml(c));
   menuItems()[0]?.focus();
 }
-const closeMenu = () => { try { $('#chat-menu')?.hidePopover?.(); } catch { /* it was closed */ } };
+export const closeMenu = () => { try { $('#chat-menu')?.hidePopover?.(); } catch { /* it was closed */ } };
 
 /* ---------- renaming ---------- */
 
@@ -226,6 +246,7 @@ export const actions = {
     return message == null ? chats.open(cid) : chats.openHit(cid, Number(message));
   },
   'chats-more'() { return chats.more(); },
+  'chats-search-again'() { const { search } = chats; return chats.find(search.query, search.items.length ? search.next : null); },
   'chats-retry'() { return chats.begin(true); },
   'chats-dismiss'(b) { chats.store.seen.add(b.dataset.note); redraw(); },
   'chats-drawer'() { setDrawer(!drawer); },
@@ -295,5 +316,5 @@ document.addEventListener('scroll', (e) => {
   const box = e.target;
   if (box?.id !== 'chat-rows' || box.scrollHeight - box.scrollTop - box.clientHeight > 600) return;
   const { search, list } = chats;
-  if (search.query.trim()) { if (search.next && !search.loading) void chats.find(search.query, search.next); } else if (list.next && !list.error) void chats.more();
+  if (search.query.trim()) { if (search.next && !search.loading && !search.error) void chats.find(search.query, search.next); } else if (list.next && !list.error) void chats.more();
 }, true);

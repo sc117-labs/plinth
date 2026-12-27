@@ -107,7 +107,7 @@ export const isTruncated = (a) => a?.kind === 'text' && Number(a.size) > ATTACH.
 
 /** The composer's preview chip: a thumbnail for a picture, the name and size for a file, and its remove button. */
 export function chipHtml(a, index, h) {
-  const face = a.kind === 'image'
+  const face = a.kind === 'image' && a.url
     ? `<img class="attach-thumb" src="${h.esc(a.url)}" alt="">`
     : `<span class="attach-glyph">${h.ico('file', true)}</span>`;
   const cut = isTruncated(a) ? ` · ${h.esc(h.t('chat.attachment_truncated', { size: h.size(ATTACH.include_bytes) }))}` : '';
@@ -116,7 +116,8 @@ export function chipHtml(a, index, h) {
 
 /** The chip a finished message keeps for one attachment: the picture itself once, or the file's name and size. */
 export function messageHtml(a, h) {
-  if (a.kind === 'image') return `<img class="msg-attach-img" src="${h.esc(a.url)}" alt="${h.esc(a.name)}" title="${h.esc(a.name)}">`;
+  // a saved picture is a name until its bytes are here
+  if (a.kind === 'image' && a.url) return `<img class="msg-attach-img" src="${h.esc(a.url)}" alt="${h.esc(a.name)}" title="${h.esc(a.name)}">`;
   const cut = isTruncated(a) ? ` · ${h.esc(h.t('chat.attachment_truncated', { size: h.size(ATTACH.include_bytes) }))}` : '';
   return `<span class="chip attach-file">${h.ico('file', true)}<span class="attach-name" title="${h.esc(a.name)}">${h.esc(a.name)}</span><span class="t-meta">${h.esc(h.size(a.size))}${cut}</span></span>`;
 }

@@ -258,6 +258,34 @@ test('a refused message says so, gives its words back, and is not part of the ne
   assert.equal($('#chat-in').value, 'look at this');
 });
 
+test('the files of a refused message come back with its words, unless something else was begun', async () => {
+  const picture = { kind: 'image', name: 'a.png', size: 3, mime: 'image/png', url: `data:image/png;base64,${btoa('PNG')}` };
+  const refuse = (c) => { fake.end(c.id, 'refused', { sent: false, error: { code: 'chat_vision_required', params: { model: 'm' } } }); h.flush(); };
+  const c = await h.open([['q', 'a']]);
+  S.chat.attachments = [picture];
+  await h.say('look at this');
+  refuse(c);
+  assert.deepEqual(S.chat.attachments.map((a) => a.name), ['a.png']);
+  assert.ok($('#chat-attach-area').textContent.includes('a.png'));
+  await act('chat-send');
+  assert.deepEqual(h.calls('chats_send').at(-1).files, [{ name: 'a.png', mime: 'image/png', data: btoa('PNG') }]);
+  h.type('something new');
+  refuse(c);
+  assert.equal($('#chat-in').value, 'something new');
+  assert.deepEqual(S.chat.attachments, []);
+  // a page that read the conversation meanwhile has no bytes; it names the saved file instead
+  const d = await h.open([['q', 'a']]);
+  S.chat.attachments = [{ ...picture, kind: 'text', name: 'b.txt', mime: 'text/plain' }];
+  await h.say('and this');
+  for (const m of S.chat.messages) delete m.attachments;
+  await chats.load(S.chat);
+  refuse(d);
+  await act('chat-send');
+  const [file] = h.calls('chats_send').at(-1).files;
+  assert.deepEqual(file, { message: [...d.messages.values()].at(-4).id, hash: file.hash });
+  assert.ok(file.hash);
+});
+
 /* ---------- saving ---------- */
 
 test('a reply that cannot be saved says so until it is, and the conversation waits for it', async () => {
@@ -390,6 +418,11 @@ test('search shows the words where they are, and opens the message, also when it
   assert.deepEqual(h.calls('chats_select'), [{ id: c.id, message: 2 }]);
   assert.deepEqual(h.texts(), ['where', 'the <i>first</i> Answer', 'x', 'y']);
   assert.ok($('.msg.found').textContent.includes('first'));
+  // a found piece is shown without the marks of Markdown, unless they are what was looked for
+  fake.seed({ title: 'M', target: TARGET, turns: [['x', 'see **EXIF** in `a.jpg`, [the *guide*](https://x.y/z)']] });
+  const sub = async (words) => { await chats.find(words); h.flush(); const row = $('#chat-rows .chat-row-sub'); return [row.textContent, row.querySelector('mark')?.textContent]; };
+  assert.deepEqual(await sub('EXIF'), ['see EXIF in a.jpg, the guide', 'EXIF']);
+  assert.deepEqual(await sub('**exif'), ['see **EXIF** in `a.jpg`, [the *guide*](https://x.y', '**EXIF']);
   await chats.find('nowhere to be found');
   h.flush();
   assert.deepEqual(h.rows(), ['Nothing found']);
@@ -409,6 +442,29 @@ test('an answer to words that were typed before does not replace the newer one',
   await first;
   h.flush();
   assert.deepEqual(h.rows(), ['alphabet']);
+});
+
+test('a page of the search that fails is not asked for again by scrolling, only by the button', async () => {
+  for (let i = 0; i < 70; i++) fake.seed({ title: `word ${i}`, target: TARGET });
+  await chats.find('word');
+  fake.fail.chats_search = 'chat_store_busy';
+  h.fire('scroll', $('#chat-rows'));
+  await settle();
+  assert.equal(h.calls('chats_search').length, 2);
+  assert.equal(chats.search.items.length, 50, 'what was found stays');
+  for (let i = 0; i < 5; i++) { h.fire('scroll', $('#chat-rows')); await settle(); }
+  assert.equal(h.calls('chats_search').length, 2);
+  assert.match($('#chat-rows').textContent, /Another program is using/);
+  await act('chats-search-again');
+  assert.equal(chats.search.items.length, 70);
+  assert.equal(h.calls('chats_search').at(-1).after.id > 0, true, 'from where it stopped');
+  // the first page can fail as well
+  fake.fail.chats_search = 'chat_store_busy';
+  await chats.find('word 1');
+  h.flush();
+  assert.equal(chats.search.items.length, 0);
+  await act('chats-search-again');
+  assert.equal(chats.search.items.length, 11);
 });
 
 /* ---------- when it cannot go on ---------- */
@@ -522,12 +578,45 @@ test('an imported conversation shows where it was from and waits for a choice', 
   assert.ok($('[data-action="chats-use-running"]'));
 });
 
+/* ---------- the quiet line under a reply ---------- */
+
+test('a reply has one short line of figures, and all of them behind a button', async () => {
+  await h.open([['q', 'a', { usage: { ttft_ms: 84.2, total_tokens: 512, prefill_tps: 940.04, decode_tps: 61.3, completion_tokens: 431 } }], ['q', 'b', { usage: { tokens: 20, tok_s: 49.96, elapsed_ms: 900 } }], ['q', 'c']]);
+  const [measured, estimated, none] = $('#chat-list').children.filter((n) => n.matches('.reply-block')).map((n) => n.querySelector('.reply-stats'));
+  assert.equal(measured.textContent, '61.3 token/s · 431 token');
+  assert.equal(estimated.textContent, '≈ 50.0 token/s · ≈ 20 token');
+  assert.equal(none.textContent, '');
+  await act('chat-figures', measured.querySelector('button'));
+  const all = $('#chat-figures').textContent;
+  for (const part of ['measured', 'First token84 ms', 'Prefill940.0 token/s', 'Total512 token']) assert.ok(all.includes(part), part);
+  await act('chat-figures', estimated.querySelector('button'));
+  assert.ok($('#chat-figures').textContent.includes('Estimated'));
+  assert.ok($('#chat-figures').textContent.includes('First token—'), 'what nobody measured is not made up');
+});
+
 /* ---------- summarizing ---------- */
+
+const inMenu = (action) => { chat.actions['chats-menu']($('#chat-title-menu')); return $(`#chat-menu [data-action="${action}"]`); };
+
+test('summarizing is offered beside the composer from half of the context on, and in the menu before', async () => {
+  const turns = [['one', 'a'], ['two', 'b'], ['three', 'c']];
+  const used = (total_tokens) => turns.map((x, i) => (i === 2 ? [...x, { usage: { total_tokens } }] : x));
+  await h.open(used(2047));
+  assert.equal($('#chat-space [data-action="chat-compact"]'), null);
+  await act('chat-compact', inMenu('chat-compact'));
+  assert.equal(h.calls('chats_compact').length, 1);
+  await h.open(used(2048));
+  assert.ok($('#chat-space [data-action="chat-compact"]'));
+  await h.open([['only', 'one']]);
+  assert.equal(inMenu('chat-compact'), null, 'nothing to summarize');
+});
+
+
 
 test('summarizing shows its progress, can be stopped, and says when it failed', async () => {
   const c = await h.open([['one', 'a'], ['two', 'b'], ['three', 'c']]);
   h.type('草稿');
-  await act('chat-compact');
+  await act('chat-compact', inMenu('chat-compact'));
   assert.deepEqual(h.calls('chats_compact'), [{ id: c.id, leaf: 6, version: 1, draft_bytes: 6 }]);
   fake.compactStep(c.id, 1, 2, 3);
   h.flush();
@@ -535,7 +624,7 @@ test('summarizing shows its progress, can be stopped, and says when it failed', 
   assert.equal($('#chat-send').dataset.action, 'chat-stop');
   await act('chat-stop');
   assert.ok($('#chat-space').textContent.includes('Stopped. Nothing was changed.'));
-  await act('chat-compact');
+  await act('chat-compact', inMenu('chat-compact'));
   fake.compactEnd(c.id, { error: { code: 'chat_compact_thinking', params: {} } });
   h.flush();
   assert.match($('#chat-part-notes').textContent, /The model only thought and wrote no summary/);
@@ -545,7 +634,7 @@ test('summarizing shows its progress, can be stopped, and says when it failed', 
 
 test('after a summary every message can still be read, and a line says from where on nothing is sent any more', async () => {
   const c = await h.open([['one', 'a'], ['two', 'b'], ['three', 'c']]);
-  await act('chat-compact');
+  await act('chat-compact', inMenu('chat-compact'));
   fake.compactEnd(c.id, { content: 'They <b>counted</b>.' });
   await settle();
   assert.deepEqual(h.texts(), ['one', 'a', 'two', 'b', 'three', 'c']);

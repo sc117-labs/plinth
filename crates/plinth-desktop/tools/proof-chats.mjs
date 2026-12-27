@@ -67,6 +67,19 @@ for (const l of ['zh-CN', 'en']) {
     await page.evaluate(() => { document.querySelector('#chat-list').scrollTop = 0; });
     await shot('1-conversation');
 
+    await page.click('[data-action="chat-figures"] >> nth=0');
+    await shot('1b-figures');
+    await page.keyboard.press('Escape');
+    // the same conversation with more than half of the context used
+    await page.evaluate(async (id) => {
+      const last = [...fake.conversations.get(id).messages.values()].at(-1), before = last.usage;
+      last.usage = { ...before, total_tokens: 19450 };
+      await (await import('/js/screens/chat/chats.js')).load(window.__plinth.S.chat);
+      last.usage = before;
+      const l = document.querySelector('#chat-list'); l.scrollTop = l.scrollHeight;
+    }, id);
+    await shot('1c-half-full');
+
     await page.fill('#chat-search', w.query);
     await page.waitForFunction(() => document.querySelectorAll('#chat-rows mark').length > 0);
     await page.click('#chat-rows .chat-row-main');
@@ -81,7 +94,8 @@ for (const l of ['zh-CN', 'en']) {
     await page.click('.chat-undo button');
 
     await open(id);
-    await page.click('[data-action="chat-compact"]');
+    await page.click('#chat-title-menu');
+    await page.click('#chat-menu [data-action="chat-compact"]');
     await page.evaluate(({ id, notes }) => { fake.compactStep(id, 1, 1, 1); fake.compactEnd(id, { content: notes }); }, { id, notes: w.notes });
     await page.waitForSelector('.chat-cut');
     await page.click('.chat-cut summary');
@@ -204,9 +218,17 @@ await go(long, target);
 await frame();
 assert.match(await page.evaluate(() => document.querySelector('.msg.found').textContent), /Answer 2\./);
 assert.equal(await page.evaluate(() => { const l = document.querySelector('#chat-list').getBoundingClientRect(), m = document.querySelector('.msg.found').getBoundingClientRect(); return m.top >= l.top && m.top < l.bottom; }), true);
+// it has the focus, for the keyboard, and a tint that goes; no ring stays around it
+await page.keyboard.press('Shift');
+const tint = () => page.evaluate(() => { const n = document.activeElement, b = n.matches('.msg') ? n : n.querySelector('.msg'); return [getComputedStyle(n).outlineStyle, Number(getComputedStyle(b, '::after').opacity) > 0]; });
+await page.waitForTimeout(500);
+assert.deepEqual(await tint(), ['none', true]);
+await page.waitForTimeout(1900);
+assert.deepEqual(await tint(), ['none', false]);
+await page.evaluate(() => document.activeElement.classList.add('was-found'));
 // a selection, and half a word of an input method, while a reply in another conversation ends and this one is redrawn
 await page.evaluate(() => {
-  const p = document.querySelector('.msg.found .md p'); const r = document.createRange(); r.setStart(p.firstChild, 0); r.setEnd(p.firstChild, 6);
+  const p = document.querySelector('.was-found .md p'); const r = document.createRange(); r.setStart(p.firstChild, 0); r.setEnd(p.firstChild, 6);
   getSelection().removeAllRanges(); getSelection().addRange(r);
   document.querySelector('#chat-in').value = 'typed'; document.querySelector('#chat-in').dispatchEvent(new InputEvent('input', { bubbles: true }));
   window.field = document.querySelector('#chat-in');

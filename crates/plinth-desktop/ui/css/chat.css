@@ -49,6 +49,14 @@
 .chat-menu-item:hover:not(:disabled), .chat-menu-item:focus-visible { background: var(--color-hover); color: var(--color-ink); }
 .chat-menu-item:disabled { opacity: 0.5; }
 
+.chat-figures { width: 264px; padding: var(--space-14) var(--space-16); }
+.chat-figures:popover-open { display: grid; justify-items: start; gap: var(--space-10); }
+.chat-figures:focus-visible { outline: none; }
+.chat-figures dl { width: 100%; margin: 0; display: grid; gap: var(--space-4); font-variant-numeric: tabular-nums; }
+.chat-figures dl > div { display: flex; justify-content: space-between; gap: var(--space-12); font: var(--type-meta); }
+.chat-figures dt { color: var(--color-secondary); }
+.chat-figures dd { margin: 0; color: var(--color-ink); }
+
 /* undo: over the foot of the list, for as long as it works */
 .chat-undos { position: absolute; left: 0; bottom: 0; z-index: 2; display: grid; gap: var(--space-8); grid-template-columns: minmax(0, 1fr); width: 284px; padding: var(--space-10); pointer-events: none; }
 .chat-undos:empty { display: none; }
@@ -79,8 +87,12 @@
 .chat-app .msg .who { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
 .chat-app .msg { width: fit-content; max-width: 78%; min-width: 0; }
 .chat-app .msg.assistant { max-width: 100%; }
-.chat-list :is(.reply-block, .msg):focus-visible { outline-offset: 0; border-radius: var(--radius-panel); }
-.msg.found { outline: var(--layout-focus-w) solid var(--color-focus); }
+/* a message is focused by the page after a search, for the keyboard and a screen reader; it is no control, so it has no ring */
+.chat-list > [tabindex="-1"]:focus-visible { outline: none; animation: none; }
+/* the message that was looked for: a tint behind its words that fades by itself */
+.msg.mark { position: relative; isolation: isolate; }
+.msg.mark::after { content: ""; position: absolute; inset: 0; z-index: -1; border-radius: inherit; background: currentColor; opacity: 0; transition: opacity var(--motion-long) var(--motion-ease-standard); }
+.msg.mark.found::after { opacity: 0.12; }
 .chat-earlier { display: grid; justify-items: center; }
 .chat-cut > summary { list-style: none; display: flex; align-items: center; gap: var(--space-12); font: var(--type-meta); color: var(--color-secondary); border-radius: var(--radius-tile); }
 .chat-cut > summary::before, .chat-cut > summary::after { content: ""; flex: 1; border-top: var(--layout-hairline) solid var(--color-secondary); }
@@ -93,7 +105,7 @@
 .chat-app .notice { overflow-wrap: anywhere; }
 .chat-app .notice .grow { flex: 1; min-width: 0; display: grid; gap: var(--space-8); }
 .chat-app .composer { flex: none; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: end; }
-.chat-app .composer textarea { min-height: 60px; }
+.chat-app .composer textarea { min-height: 60px; font: var(--type-body); }
 #chat-attach-area { flex: none; display: grid; gap: var(--space-8); }
 #chat-attach-area:empty { display: none; }
 .chat-space { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-4) var(--space-12); padding-left: var(--space-48); font: var(--type-meta); color: var(--color-secondary); font-variant-numeric: tabular-nums; }

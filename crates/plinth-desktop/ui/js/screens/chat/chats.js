@@ -338,8 +338,10 @@ export function titleOf(text, files = []) {
   const chars = [...line.split(/\s+/).join(' ')];
   return chars.length > 40 ? `${chars.slice(0, 40).join('').trimEnd()}…` : chars.join('');
 }
-/** A staged file as the backend takes it: its bytes in base64, cut from the `data:` URL the composer read. */
-const wire = (a) => ({ name: a.name, mime: a.mime || '', data: a.url.slice(a.url.indexOf(',') + 1) });
+/** A staged file as the backend takes it: one that a message has already by its name there, a new one by its bytes in base64, cut
+ *  from the `data:` URL the composer read. */
+const wire = (a) => (a.message != null && a.hash 
+  ? { message: a.message, hash: a.hash } : { name: a.name, mime: a.mime || '', data: a.url.slice(a.url.indexOf(',') + 1) });
 
 /**
  * Sends a message. It is on the page at once. If the command fails, nothing was saved and nothing was sent: the message goes away
@@ -510,9 +512,15 @@ function onDelta(v, p) {
   live.delete(v.cid);
   if (p.version != null) v.version = p.version;
   if (p.status === 'refused') {
-    // not one of its words left this PC: they are back in the composer, unless something else was begun there
+    // nothing of it left this PC: its words and files are back in the composer, unless something else was begun there
     const question = v.messages.at(-2);
-    if (question?.role === 'user') { setStatus(question, 'refused'); if (!v.draft && !v.attachments.length) v.draft = question.content; }
+    if (question?.role === 'user') {
+      setStatus(question, 'refused');
+      if (!v.draft && !v.attachments.length && !v.reading?.()) {
+        v.draft = question.content;
+        v.attachments = (question.attachments || []).map((a) => ({ ...a, message: question.id }));
+      }
+    }
   }
   touch(v);
   changed();

@@ -12,7 +12,7 @@ import { $, esc, ico, bad, toast, errorBlock, errParts, redrawKeepFocus, copyTex
 import { S, running } from '../store.js';
 import { api, byokChanges } from '../api.js';
 import { chatTarget } from './chat-target.mjs';
-import { t, th, ta, lz, raw } from '../i18n.js';
+import { t, th, ta, lz, raw, getLang } from '../i18n.js';
 import { ATTACH, IMAGE_EXT, TEXT_EXT, kindOf, problemOf, removeAt, sizeLabel, chipHtml, messageHtml } from '../attachments.js';
 import { context } from '../chat-context.js';
 import { composing } from '../compose.js';
@@ -172,26 +172,33 @@ export function msgHtml(m, i, shell = false) {
     + `<div class="md" data-keep>${shell ? '' : blocksOf(m).blocks.join('')}</div>${tail ? `<p class="msg-tail">${tail}</p>` : ''}${attachmentsHtml(m)}${refused}</div>`;
 }
 
+/** A figure as it is shown: a measured one, or an estimate with ≈, or null when nobody has it. */
+const figure = (measured, estimate, digits, unit) => (Number.isFinite(measured) ? `${measured.toFixed(digits)} ${unit}`
+  : Number.isFinite(estimate) && estimate > 0 ? `≈ ${estimate.toFixed(digits)} ${unit}` : null);
+const speedOf = (s) => figure(s.decode_tps, s.tok_s, 1, 'token/s');
+const countOf = (s) => figure(s.completion_tokens, s.tokens, 0, 'token');
+/** All figures of a reply, for the small window behind the (i) of its foot. */
+function figuresHtml(m) {
+  const s = m.stats || {}, speed = speedOf(s), count = countOf(s);
+  const rows = [
+    [t('chat.decode'), speed], [t('chat.generated'), count], [t('chat.ttft'), figure(s.ttft_ms, null, 0, 'ms')],
+    [t('chat.prefill'), figure(s.prefill_tps, null, 1, 'token/s')], [t('chat.total'), figure(s.total_tokens, null, 0, 'token')],
+  ];
+  const estimated = `${speed}${count}`.includes('≈');
+  return `<span class="badge ${estimated ? 'mist' : 'sage'} plain">${estimated ? t('chat.approx') : t('studio.measured')}</span>
+    <dl>${rows.map(([k, v]) => `<div><dt>${k}</dt><dd>${v ?? '—'}</dd></div>`).join('')}</dl><p class="t-meta">${t('chat.stats_note')}</p>`;
+}
+/** One quiet line: how fast and how much. The rest is one press away. */
+function statsHtml(m, i) {
+  const line = [m.done === false ? t('common.generating') : null, speedOf(m.stats || {}), countOf(m.stats || {})].filter(Boolean).join(' · ');
+  if (!line) return '';
+  const all = m.done === false ? '' : `<button type="button" class="icon-btn" data-action="chat-figures" data-i="${i}" aria-haspopup="dialog" aria-label="${ta('chats.all_figures')}" title="${ta('chats.all_figures')}">${ico('info', true)}</button>`;
+  return `<span>${line}</span>${all}`;
+}
+
 export function replyHtml(m, i, shell = false) {
   const bubble = msgHtml(m, i, shell);
   if (m.role !== 'assistant') return bubble;
-  const s = m.stats || {};
-  const number = (v, digits, unit) => Number.isFinite(v) ? `${v.toFixed(digits)} ${unit}` : '—';
-  const approx = (v, digits, unit) => Number.isFinite(v) && v > 0 ? '≈ ' + number(v, digits, unit) : '—';
-  const speed = s.decode_tps == null ? approx(s.tok_s, 2, 'token/s') : number(s.decode_tps, 2, 'token/s');
-  const generated = s.completion_tokens == null ? approx(s.tokens, 0, 'token') : number(s.completion_tokens, 0, 'token');
-  const metrics = [
-    [t('chat.ttft'), number(s.ttft_ms, 3, 'ms')],
-    [t('chat.total'), number(s.total_tokens, 0, 'token')],
-    [t('chat.prefill'), number(s.prefill_tps, 2, 'token/s')],
-    [t('chat.decode'), speed],
-    [t('chat.generated'), generated],
-  ];
-  const estimated = speed.startsWith('≈') || generated.startsWith('≈');
-  const label = !m.done ? t('common.generating') : estimated ? t('chat.approx') : t('studio.measured');
-  const footer = !m.stats || metrics.every(([,v]) => v === '—')
-    ? (m.done ? t('chat.unavailable') : t('common.generating'))
-    : `<span class="badge ${estimated ? 'mist' : 'sage'} plain">${label}</span>${metrics.map(([k, v]) => `<span>${k} <strong>${v}</strong></span>`).join('')}`;
   // only the last reply: an earlier one would take what came after it out of view
   const retry = (m.failed || m.interrupted) && m === S.chat.messages?.at(-1) && !S.chat.error && !chats.occupied(S.chat)
     ? `<button type="button" class="btn btn-ghost sm" data-action="chat-retry">${ico('refresh', true)}<span>${t('chats.try_again')}</span></button>`
@@ -199,7 +206,7 @@ export function replyHtml(m, i, shell = false) {
   const copy = m.done !== false && m.content
     ? `<button type="button" class="btn btn-ghost sm reply-copy" data-action="chat-copy" data-i="${i}" title="${ta('chat.copy_reply')}">${ico('copy', true)}<span>${t('common.copy')}</span></button>`
     : '';
-  return `<div class="reply-block">${bubble}<div class="reply-foot"><div class="reply-stats" aria-label="${ta('chat.reply_stats')}" title="${ta('chat.stats_note')}">${footer}</div>${retry}${copy}</div></div>`;
+  return `<div class="reply-block">${bubble}<div class="reply-foot"><div class="reply-stats" role="group" aria-label="${ta('chat.reply_stats')}">${statsHtml(m, i)}</div>${retry}${copy}</div></div>`;
 }
 
 /** One pending or failed attachment row; a failed row renders its own stored refusal reason. */
@@ -225,13 +232,21 @@ function attachmentAreaHtml(c) {
   const err = c.attachError ? `<p class="attach-error" role="alert">${ico('warning', true)}<span>${esc(t(c.attachError.key, c.attachError.params))}</span></p>` : '';
   return `${list}${reading}${err}`;
 }
+/** What the area shows, without the bytes: a picture is megabytes of text, and that is not built again for every redraw. */
+const filesKey = (c) => JSON.stringify([getLang(), (c.attachments || []).map((a) => [a.name, a.size, !!a.url]), (attachSessions.get(c)?.entries || []).map((e) => [e.id, e.status]), c.attachError]);
+let filesDrawn = { area: null, key: null };
+function drawFiles(c) {
+  const area = $('#chat-attach-area'), key = filesKey(c);
+  if (!area || (filesDrawn.area === area && filesDrawn.key === key)) return;
+  filesDrawn = { area, key };
+  area.innerHTML = attachmentAreaHtml(c);
+}
 /** Patch only the attachment area/space/controls, never textarea/draft/focus; a DOM refresh error cannot strand state. */
 function refreshAttachments(c) {
   if (S.chat !== c || !local()) return;
   try {
     if (!el() || el().hidden) return;
-    const area = $('#chat-attach-area');
-    if (area) area.innerHTML = attachmentAreaHtml(c);
+    drawFiles(c);
     const locked = attachBlocked(c);
     const send = $('#chat-send');
     if (send && send.dataset?.action === 'chat-send') {
@@ -333,10 +348,12 @@ function canCompact(c) {
 function spaceHtml(c) {
   if (!local() || !c.messages?.length) return '';
   const parts = [];
+  let full = false;
   if (fits(c.meta?.target)) {
     const info = context(carried(c), S.instance.ctx, c.draft ?? '');
     const n = (v) => raw(v ?? '—');
     parts.push(`<span>${th('chat.space_line', { used: n((info.estimated ? '≈' : '') + (info.used ?? '—')), max: n(info.max), left: n(info.left) })}</span>`);
+    full = info.warn || info.used * 2 >= info.max;
     if (info.warn) parts.push(`<b>${t('chat.space_warn')}</b>`);
   }
   if (c.compacting || (c.sending && c.compact)) {
@@ -344,7 +361,8 @@ function spaceHtml(c) {
     parts.push(`<span role="status">${pass ? t('chat.compacting', { pass, part, total }) : t('chats.compact_starting')}</span>`);
   } else {
     if (c.compact?.stopped) parts.push(`<span role="status">${t('chats.compact_stopped')}</span>`);
-    if (sendable(c) && canCompact(c)) parts.push(`<button type="button" class="btn btn-pebble sm" data-action="chat-compact">${t('chat.compact')}</button>`);
+    // before half of it is used there is no reason to, and the menu of the conversation has it for who wants to
+    if (full && sendable(c) && canCompact(c)) parts.push(`<button type="button" class="btn btn-pebble sm" data-action="chat-compact">${t('chat.compact')}</button>`);
   }
   return parts.join('');
 }
@@ -541,6 +559,7 @@ export function render() {
       <div class="chat-undos" id="chat-undos" role="status">${side.undosHtml()}</div>
     </div>
     <div class="chat-menu" id="chat-menu" popover role="menu"></div>
+    <div class="chat-menu chat-figures" id="chat-figures" popover role="dialog" tabindex="-1" aria-label="${ta('chat.reply_stats')}"></div>
     <p class="sr" role="status" id="chat-said"></p>`;
   });
   const l = $('#chat-list');
@@ -548,6 +567,7 @@ export function render() {
   if (l && canPatch()) draw();
   for (const m of c.messages) delete m._new;
 }
+side.menuMore((cid) => (chats.isOpen(cid) && sendable(S.chat) && canCompact(S.chat) ? [['chat-compact', 'dedup', t('chat.compact')]] : []));
 side.onRedraw(() => { if (local() && el() && !el().hidden) render(); });
 
 /** Brings the page up to date without building it again. */
@@ -559,7 +579,7 @@ function draw() {
   const box = $('#chat-in');
   if (box && box.value !== (c.draft ?? '') && !composing(null, box)) box.value = c.draft ?? '';
   const l = $('#chat-list');
-  if (shownView !== c) $('#chat-attach-area').innerHTML = attachmentAreaHtml(c);
+  drawFiles(c);
   drawList(l);
   // every message was on screen at that point: only a message pushed later rises in
   for (const m of c.messages) delete m._new;
@@ -667,10 +687,12 @@ function jumpTo(c, l, follow) {
   const top = node.getBoundingClientRect().top - l.getBoundingClientRect().top;
   l.scrollTop += top - 16;
   follow.moved();
+  // for the keyboard and a screen reader; it is no control, so it gets no ring (css/chat.css)
   node.setAttribute('tabindex', '-1');
   node.focus({ preventScroll: true });
-  bubbleOf(node).classList.add('found');
-  setTimeout(() => bubbleOf(node).classList.remove('found'), 1600);
+  const bubble = bubbleOf(node);
+  bubble.classList.add('mark', 'found');
+  setTimeout(() => bubble.classList.remove('found'), 1600); // and it fades
 }
 function fetchPicture(c, a) {
   chats.picture(c, a).then((got) => { if (got && S.chat === c && el() && !el().hidden) render(); }).catch(() => {});
@@ -951,6 +973,10 @@ export const actions = {
     const code = $('code', b.closest('.md-code'));
     return copyFrom(b, code.textContent, code);
   },
+  'chat-figures'(b) {
+    const m = S.chat.messages[Number(b.dataset.i)];
+    if (m) side.openBeside($('#chat-figures'), b, figuresHtml(m), true);
+  },
   'chat-link'(a) { return openLink(a.dataset.url); },
   // The click comes before the browser opens or closes the fold, so the new state is the opposite of the current one.
   'chat-think'(b) {
@@ -1017,7 +1043,7 @@ export const actions = {
   },
   'chat-retry'() { if (local()) return chats.again(S.chat); },
   'chats-reload'() { return chats.load(S.chat); },
-  'chat-compact'() { if (local()) return chats.compact(S.chat); },
+  'chat-compact'() { side.closeMenu(); if (local()) return chats.compact(S.chat); },
   'chat-stop'() { chats.stop(S.chat); },
   async 'chat-suggest'(b) {
     const request = send(b.dataset.text, [], false);

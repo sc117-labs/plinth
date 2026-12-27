@@ -170,11 +170,11 @@ for (const k of ['open', 'hidden', 'disabled', 'checked']) {
 export function installDom(html) {
   root = new Element('body');
   root.innerHTML = html;
-  const frames = [];
+  const frames = [], listeners = [];
   Object.assign(globalThis, {
     document: {
       documentElement: { lang: 'en', style: { setProperty() {} }, dataset: {} },
-      compatMode: 'CSS1Compat', hidden: false, body: root, activeElement: null, addEventListener() {}, execCommand: () => false,
+      compatMode: 'CSS1Compat', hidden: false, body: root, activeElement: null, addEventListener: (type, fn) => { listeners.push([type, fn]); }, execCommand: () => false,
       createElement: (tag) => new Element(tag),
       querySelector: (s) => root.querySelector(s),
       querySelectorAll: (s) => root.querySelectorAll(s),
@@ -192,5 +192,10 @@ export function installDom(html) {
     cancelAnimationFrame() {},
     performance: { now: () => 0 }, // drawing takes no time, so a frame is never put off
   });
-  return { root, flush() { while (frames.length) frames.shift()(0); } };
+  return {
+    root,
+    flush() { while (frames.length) frames.shift()(0); },
+    /** Tells the listeners of the document about an event at `target`. */
+    fire(type, target) { for (const [t, fn] of listeners) if (t === type) fn({ type, target, preventDefault() {} }); },
+  };
 }

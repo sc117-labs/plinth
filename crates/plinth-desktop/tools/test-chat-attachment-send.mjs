@@ -169,6 +169,7 @@ test('files of a message whose command failed are staged again, before those tha
   await settle();
   assert.deepEqual(staged(), ['one.txt', 'two.txt']);
   assert.equal($('#chat-in').value, 'words');
+  assert.match($('#chat-attach-area').textContent, /one\.txt[\s\S]*two\.txt/);
 });
 
 test('a saved picture is read from the conversation and shown, and a text file stays a name', async () => {

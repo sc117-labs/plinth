@@ -13,7 +13,7 @@ export const MODEL = { state: 'running', name: 'm', repo: 'r', file: 'm.gguf', l
 export const TARGET = { kind: 'local', model: 'r/m.gguf', instance_alias: 'm' };
 
 export async function chatPage() {
-  const { root, flush } = installDom('<section data-view="chat"></section><div id="toasts"></div><dialog id="dlg-info"><h2 id="di-t"></h2><div id="di-body"></div><div id="di-foot"></div></dialog>');
+  const { root, flush, fire } = installDom('<section data-view="chat"></section><div id="toasts"></div><dialog id="dlg-info"><h2 id="di-t"></h2><div id="di-body"></div><div id="di-foot"></div></dialog>');
   const listeners = {};
   /** What the other commands answer. A test may replace one. */
   const commands = { chat_capabilities: () => ({ model: 'm', vision: true }) };
@@ -42,7 +42,7 @@ export async function chatPage() {
   const settle = async () => { for (let i = 0; i < 12; i++) await new Promise((r) => setImmediate(r)); flush(); };
   const act = async (name, node) => { const done = chat.actions[name](node ?? view.querySelector(`[data-action="${name}"]`)); await settle(); return done; };
   return {
-    S, chat, chats, i18n, fake, commands, load, root, view, $, flush, settle, act,
+    S, chat, chats, i18n, fake, commands, load, root, view, $, flush, fire, settle, act,
     /** An open conversation: `turns` are [question, answer] pairs. */
     async open(turns = [], more = {}) {
       const c = fake.seed({ title: 'T', target: TARGET, turns, ...more });
