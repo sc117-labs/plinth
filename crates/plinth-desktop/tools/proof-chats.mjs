@@ -332,6 +332,34 @@ await stays('sending the edit', 6, async () => {
 assert((await place()).gap > 200, 'and the answer that is written below does not pull it away');
 await page.evaluate((id) => fake.end(id), talk);
 
+/* ---------- where the versions are ---------- */
+// They are seen also while the buttons are not, so they are beside something: the figures of a reply, the edge of a question.
+const places = await page.evaluate(async () => {
+  const { S } = window.__plinth, chats = await import('/js/screens/chat/chats.js');
+  const target = { kind: 'local', model: instanceFixture.library_id, instance_alias: instanceFixture.alias }, usage = { completion_tokens: 96, decode_tps: 61.3 };
+  const c = fake.seed({ title: 'Versions', target, turns: [['one', 'a', { usage }]] });
+  const [q, a] = [...c.messages.values()];
+  fake.add(c, q.id, 'assistant', 'A', { usage });
+  fake.add(c, c.current_leaf, 'user', 'two');
+  const [, , A] = [...c.messages.values()];
+  fake.add(c, A.id, 'user', 'TWO');
+  fake.add(c, c.current_leaf, 'assistant', 'b');
+  await chats.open(c.id);
+  await new Promise((r) => setTimeout(r, 300));
+  const box = (n) => n.getBoundingClientRect(), [reply] = document.querySelectorAll('.reply-block'), ask = document.querySelectorAll('.ask-block')[1];
+  const part = (n, s) => box(n.querySelector(s));
+  return {
+    open: S.chat.cid === c.id,
+    reply: part(reply, '.versions').left - part(reply, '.reply-stats').right,
+    replyButtons: box(reply).right - part(reply, '.msg-actions').right,
+    ask: part(ask, '.msg').right - part(ask, '.versions').right,
+    askButtons: part(ask, '.versions').left - part(ask, '.msg-actions').right,
+  };
+});
+assert(places.open && places.reply >= 0 && places.reply <= 10 && Math.abs(places.replyButtons) <= 1 && Math.abs(places.ask) <= 1 && places.askButtons >= 0 && places.askButtons <= 10, `the versions are at the edge: ${JSON.stringify(places)}`);
+await go(talk);
+await frame();
+
 /* ---------- the buttons of a message without a pointer that hovers ---------- */
 const shownIn = (i) => page.evaluate((i) => { const n = document.querySelectorAll('#chat-list > :is(.ask-block, .reply-block)')[i], a = n.querySelector('.msg-actions'); return [getComputedStyle(a).opacity === '1', [...a.querySelectorAll('button')].filter((b) => b.offsetParent).length]; }, i);
 await page.mouse.move(5, 5);
@@ -342,6 +370,9 @@ assert.deepEqual(await shownIn(7), [true, 3], 'the last reply has its buttons');
 await page.locator('#chat-list > .reply-block').nth(0).locator('.msg-actions button').first().focus();
 await page.waitForTimeout(400);
 assert.deepEqual(await shownIn(1), [true, 3], 'they come with the focus');
+assert.deepEqual([(await at()).what, (await press('Tab')).what, (await press('Tab')).what], ['chat-copy', 'chats-regenerate', 'chats-message-menu'], 'the keyboard reaches each of them');
+assert.equal((await press('Enter')).what, 'chats-fork', 'so the menu does not have them again');
+assert.equal((await press('Escape')).what, 'chats-message-menu');
 await page.evaluate(() => document.activeElement.blur());
 await page.emulateMedia({ reducedMotion: 'reduce' });
 assert.equal(await page.evaluate(() => document.querySelector('.chat-app').getAnimations({ subtree: true }).filter((a) => a.effect.getKeyframes().some((k) => k.transform && k.transform !== 'none')).length), 0);
@@ -359,6 +390,7 @@ await finger.page.evaluate(() => {
 await finger.frame();
 assert.deepEqual(await finger.page.evaluate(() => [...document.querySelectorAll('.msg-actions')].map((a) => getComputedStyle(a).opacity === '1' && [...a.querySelectorAll('button')].filter((b) => b.offsetParent).length)), [1, 1, 1, 3], 'the menu of every message is there, and the last reply has its buttons');
 await finger.page.tap('.reply-block [data-action="chats-message-menu"]');
+assert.deepEqual(await finger.page.evaluate(() => [...document.querySelectorAll('#chat-menu button')].map((b) => b.dataset.action)), ['chat-copy', 'chats-regenerate', 'chats-fork', 'chats-delete-message'], 'and has everything');
 await finger.page.tap('#chat-menu [data-action="chats-fork"]');
 await finger.page.waitForFunction(() => document.querySelector('#h-chat').textContent === 'Touched (branch)');
 await finger.page.tap('#chat-rows .chat-row >> nth=1 >> .icon-btn');

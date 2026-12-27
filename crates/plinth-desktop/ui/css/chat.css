@@ -91,9 +91,11 @@
 .ask-block { display: grid; grid-template-columns: minmax(0, 1fr); }
 .reply-block { gap: var(--space-4); }
 /* one quiet line under a message. Under a question it hangs into the gap below, so the reply does not move away for it */
-.msg-foot { display: flex; align-items: center; justify-content: space-between; gap: var(--space-8); min-height: var(--layout-control-h-sm); font: var(--type-meta); color: var(--color-secondary); font-variant-numeric: tabular-nums; }
+.msg-foot { display: flex; align-items: center; gap: var(--space-8); min-height: var(--layout-control-h-sm); font: var(--type-meta); color: var(--color-secondary); font-variant-numeric: tabular-nums; }
 .ask-block > .msg-foot { justify-content: flex-end; margin-bottom: calc(var(--space-26) * -1); }
-.msg-foot > .reply-stats { flex: 0 1 auto; min-width: 0; margin-right: auto; }
+.msg-foot > .reply-stats { flex: 0 1 auto; min-width: 0; }
+.msg-foot > .reply-stats:empty { display: none; }
+.reply-block > .msg-foot > .msg-actions { margin-left: auto; }
 .msg-foot .btn.sm { padding: 0 var(--space-10); gap: var(--space-4); }
 .msg-foot .icon-btn:disabled { opacity: 0.4; }
 .versions { flex: none; display: inline-flex; align-items: center; }

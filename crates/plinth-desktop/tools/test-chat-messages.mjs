@@ -52,7 +52,7 @@ test('a reply is written again as another version, and the old one is a press aw
 
 test('an earlier reply written again takes what followed it along to its own version', async () => {
   const c = await h.open([['one', 'a'], ['two', 'b'], ['three', 'c']]);
-  await act('chats-regenerate', item(1, 'chats-regenerate'));
+  await act('chats-regenerate', button(1, 'chats-regenerate'));
   fake.delta(c.id, 'A');
   fake.end(c.id);
   h.flush();
@@ -64,19 +64,27 @@ test('an earlier reply written again takes what followed it along to its own ver
 test('a command that fails puts every message back where it was', async () => {
   await h.open([['one', 'a'], ['two', 'b']]);
   fake.fail.chats_regenerate = 'chat_store_disk_full';
-  await act('chats-regenerate', item(1, 'chats-regenerate'));
+  await act('chats-regenerate', button(1, 'chats-regenerate'));
   assert.deepEqual(h.texts(), ['one', 'a', 'two', 'b']);
   assert.match(notes(), /The disk is full/);
 });
 
-test('the last reply shows its buttons, the others have them in their menu as well', async () => {
+test('the menu of a message has what is not beside it already, and all of it where nothing can hover', async () => {
   await h.open([['one', 'a'], ['two', 'b']]);
   assert.deepEqual([1, 3].map((i) => entry(i).classList.contains('last')), [false, true]);
-  assert.ok(button(3, 'chat-copy') && button(3, 'chats-regenerate'));
-  item(1, 'chat-copy');
-  assert.deepEqual($('#chat-menu').querySelectorAll('button').map((b) => b.textContent), ['Copy', 'Regenerate', 'New chat from here', 'Delete']);
-  item(0, 'chat-copy');
-  assert.deepEqual($('#chat-menu').querySelectorAll('button').map((b) => b.textContent), ['Copy', 'Edit', 'Delete']);
+  const menu = (i) => { item(i, ''); return $('#chat-menu').querySelectorAll('button').map((b) => b.textContent); };
+  for (const i of [1, 3]) {
+    assert.ok(button(i, 'chat-copy') && button(i, 'chats-regenerate'));
+    assert.deepEqual(menu(i), ['New chat from here', 'Delete']);
+  }
+  assert.ok(button(0, 'chats-edit'));
+  assert.deepEqual(menu(0), ['Copy', 'Delete']);
+  const real = globalThis.matchMedia;
+  globalThis.matchMedia = (query) => ({ matches: query !== '(hover: hover)' });
+  try {
+    for (const i of [1, 3]) assert.deepEqual(menu(i), ['Copy', 'Regenerate', 'New chat from here', 'Delete']);
+    assert.deepEqual(menu(0), ['Copy', 'Edit', 'Delete']);
+  } finally { globalThis.matchMedia = real; }
 });
 
 test('while a reply is written, what the backend would refuse cannot be pressed; if it refuses after all, it says why', async () => {
@@ -87,7 +95,7 @@ test('while a reply is written, what the backend would refuse cannot be pressed;
   await h.say('three');
   assert.deepEqual(steps(3).map((b) => b.disabled), [true, true]);
   assert.equal(button(0, 'chats-edit').disabled, true);
-  assert.equal(item(1, 'chats-regenerate').disabled, true);
+  assert.equal(button(1, 'chats-regenerate').disabled, true);
   assert.equal(item(1, 'chats-fork').disabled, false, 'a copy of what is finished is no trouble');
   assert.equal(button(5, 'chats-message-menu'), null, 'nothing to do with a reply that is not there yet');
   fake.end(c.id);
@@ -99,6 +107,35 @@ test('while a reply is written, what the backend would refuse cannot be pressed;
   await act('chats-version', steps(3)[0]);
   assert.match(notes(), /Another program is using/);
   assert.equal(h.texts().length, 6);
+});
+
+test('what is done with a message right after the end of a reply is not undone by the reading of it', async () => {
+  /** A reply ends, something is done at once, and only then comes what was read at the end. */
+  const meanwhile = async (run) => {
+    const c = await h.open([['one', 'a'], ['two', 'b']]);
+    await act('chats-regenerate', button(3, 'chats-regenerate'));
+    fake.delta(c.id, 'B');
+    const g = gate(), real = fake.chats_get.bind(fake);
+    fake.chats_get = (req) => { const answer = real(req); delete fake.chats_get; return g.wait.then(() => answer); };
+    fake.end(c.id);
+    h.flush();
+    void run();
+    await settle();
+    g.open();
+    await settle();
+    assert.equal(S.chat.version, c.version);
+    assert.equal(notes().trim(), '');
+    return h.texts();
+  };
+  assert.deepEqual(await meanwhile(() => act('chats-version', steps(3)[0])), ['one', 'a', 'two', 'b']);
+  assert.deepEqual(await meanwhile(() => act('chats-delete-message', item(2, 'chats-delete-message'))), ['one', 'a']);
+  assert.deepEqual(await meanwhile(() => act('chats-regenerate', button(1, 'chats-regenerate'))), ['one', '']);
+  await meanwhile(() => act('chats-edit', button(2, 'chats-edit')));
+  assert.equal($('#chat-edit').value, 'two');
+  assert.deepEqual(await meanwhile(async () => {
+    S.chat.editing = { id: S.chat.messages[0].id, draft: 'ONE', attachments: [], attachError: null };
+    return chats.sendEdit(S.chat);
+  }), ['ONE', '']);
 });
 
 /* ---------- going on ---------- */
@@ -129,7 +166,7 @@ test('an engine that takes up its last word goes on without a message; another i
   h.flush();
   assert.deepEqual(h.texts(), ['q', 'half a sen', 'tence.', 'Continue', 'More.']);
   // written again, it is the question that is answered, not the message before it on the page
-  await act('chats-regenerate', item(2, 'chats-regenerate'));
+  await act('chats-regenerate', button(2, 'chats-regenerate'));
   assert.equal(h.calls('chats_regenerate')[0].parent, 1);
   assert.deepEqual(h.texts(), ['q', '']);
 });
@@ -280,6 +317,17 @@ test('an edit stays with its conversation', async () => {
   await chats.open(c.id);
   await settle();
   assert.equal($('#chat-edit').value, 'half done');
+});
+
+test('an edit is still there, with its files, after a look at many other conversations', async () => {
+  const c = await withFiles();
+  await act('chats-edit', button(0, 'chats-edit'));
+  write('half done');
+  for (let i = 0; i < 15; i++) await h.open([['x', `${i}`]]);
+  await chats.open(c.id);
+  await settle();
+  assert.equal($('#chat-edit')?.value, 'half done');
+  assert.deepEqual($('#chat-edit-files').querySelectorAll('.attach-name').map((n) => n.textContent), ['a.txt', 'b.txt']);
 });
 
 test('a question that was refused can be edited, but not answered again', async () => {

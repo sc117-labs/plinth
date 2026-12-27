@@ -228,7 +228,7 @@ function canRepeat(c, i) { const q = c.messages[chats.questionOf(c, i)]; return 
 /** The backend goes on only with a reply that ended too early and has words. */
 const canGoOn = (c, m) => isLast(c, m) && (m.cancelled || m.interrupted || m.finish_reason === 'length') && !!m.content.trim();
 
-/** What can be done with a message, all of it: `[action, icon, label, off]`. The usual ones are buttons beside it as well. */
+/** What can be done with a message, all of it: `[action, icon, label, off]`. */
 function choices(c, m, i) {
   if (m.role === 'user') {
     return [
@@ -245,7 +245,8 @@ function choices(c, m, i) {
   ];
 }
 /** The line under a message. The last reply shows its buttons; those of the others come with the pointer or the focus, and where
- *  nothing can hover the "…" is always there and has them all. */
+ *  nothing can hover the "…" is always there and has them all. The versions are always seen, so they are at the edge the message
+ *  is at: after the figures of a reply, and last under a question. */
 function footHtml(m, i) {
   const c = S.chat;
   if (m.id == null || m.done === false || (c.editing && c.editing.id === m.id)) return '';
@@ -255,7 +256,8 @@ function footHtml(m, i) {
     : (canGoOn(c, m) ? button('chats-continue', 'resume', t('chats.go_on'), !sendable(c)) : '')
       + (m.content ? button('chat-copy', 'copy', t('common.copy'), false, t('chat.copy_reply')) : '')
       + button('chats-regenerate', 'refresh', t('chats.regenerate'), !canRepeat(c, i));
-  return `${versionsHtml(c, m, i)}<span class="msg-actions">${quick}<button type="button" class="icon-btn" data-action="chats-message-menu" data-i="${i}" aria-haspopup="menu" aria-label="${ta('chats.more_actions')}">${ico('more', true)}</button></span>`;
+  const versions = versionsHtml(c, m, i), actions = `<span class="msg-actions">${quick}<button type="button" class="icon-btn" data-action="chats-message-menu" data-i="${i}" aria-haspopup="menu" aria-label="${ta('chats.more_actions')}">${ico('more', true)}</button></span>`;
+  return m.role === 'user' ? actions + versions : versions + actions;
 }
 
 export function replyHtml(m, i, shell = false) {
@@ -1063,7 +1065,10 @@ export const actions = {
   },
   'chats-message-menu'(b) {
     const c = S.chat, i = Number(b.dataset.i), m = c.messages[i];
-    if (m) side.openItems(b, choices(c, m, i).map((x) => [...x, `data-i="${i}"`]));
+    if (!m) return;
+    // the buttons beside it are reached with a pointer, the keyboard and a screen reader; only where nothing hovers are they not shown
+    const beside = matchMedia('(hover: hover)').matches ? [...b.parentElement.querySelectorAll('.quick')].map((q) => q.dataset.action) : [];
+    side.openItems(b, choices(c, m, i).filter(([action]) => !beside.includes(action)).map((x) => [...x, `data-i="${i}"`]));
   },
   async 'chats-version'(b) {
     const c = S.chat, i = Number(b.dataset.i), after = b === b.parentElement.lastElementChild;
