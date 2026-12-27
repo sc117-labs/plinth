@@ -206,10 +206,14 @@ are the host's, and an unknown field is refused. An error is the coded JSON of e
   with `chat://delta`.
 - `chats_compact` sends the earlier messages to the target of the conversation; the line beside the composer that names the host covers it.
   It needs a complete answer to the last question and something before it, and no attachments in the messages that no notes
-  stand for yet. A conversation writes a reply or is summarized, not both: the other command fails with `chat_compacting` or `chat_busy`.
+  stand for yet. An answer that was cut off for its length (`finish_reason: "length"`) counts as complete: it stays as it is and can
+  still be continued. A conversation writes a reply or is summarized, not both: the other command fails with `chat_compacting` or `chat_busy`.
 - The notes are saved once, when all of them are there; a stop, an error or quitting leaves nothing. A new title, a pin or another
-  branch does not matter meanwhile. Deleting one of the messages, deleting the conversation or choosing another target ends it with
-  `chat_compact_changed`, saving the service again ends it with `chat_service_changed`, and nothing more is sent.
+  branch does not matter meanwhile. Deleting one of the messages or the conversation ends it with `chat_compact_changed` at any time.
+- Choosing another target or saving the service again keeps every further request from being sent, for the next part or the next pass:
+  it ends with `chat_compact_changed` or `chat_service_changed`, and nothing is saved. The last request needs no other after it, so its
+  answer is still saved when the service is saved again while it is out or after it came back, and when another target is chosen after it
+  came back. Another target chosen while it is out ends it.
 - From then on requests that have these messages on their branch carry the notes instead. The messages stay on the page. `summary` is
   null while the branch ends with the last message the notes stand for.
 - `interrupted` replies, those that were `stopped` and those with `finish_reason: "length"` are the ones to offer "continue" for, when they

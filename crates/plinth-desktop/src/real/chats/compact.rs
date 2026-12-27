@@ -188,7 +188,7 @@ pub(super) async fn start(app: &Arc<App>, page: Page, conversation: Conversation
     let answer = json!({ "request": held.request, "conversation": conversation });
     let stop = held.stop.clone();
     let covered = Covered { store, conversation, end, target };
-    let job = Job { app: app.clone(), page, held, covered, route, handed: AtomicBool::new(false) };
+    let job = Job { app: app.clone(), page, held, covered, route, sent: false, handed: AtomicBool::new(false) };
     tokio::spawn(job.run(notes, stop));
     Ok(answer)
 }
@@ -245,6 +245,9 @@ struct Job {
     held: Turn,
     covered: Covered,
     route: Route,
+    /// An earlier request has left this PC.
+    sent: bool,
+    /// The one that is out, or was the last, may have. It is taken back when there was no connection for it.
     handed: AtomicBool,
 }
 
@@ -291,6 +294,7 @@ impl Job {
                 event["part"] = json!(i + 1);
                 event["parts"] = json!(texts.len());
                 (self.page.emit)("chats://compact", event);
+                self.sent |= self.handed.swap(false, Ordering::SeqCst);
                 answers.push(self.note(text, notes.output).await?);
             }
             if let Some(summary) = notes.answered(&answers).map_err(space)? {
@@ -365,7 +369,7 @@ impl Job {
 
     fn finish(self, end: Result<i64, Option<UiErr>>) {
         let mut event = self.event(true);
-        event["sent"] = json!(self.handed.load(Ordering::SeqCst));
+        event["sent"] = json!(self.sent || self.handed.load(Ordering::SeqCst));
         match end {
             Ok(version) => event["version"] = json!(version),
             Err(None) => event["cancelled"] = json!(true),

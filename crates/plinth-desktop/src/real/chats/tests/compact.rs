@@ -414,6 +414,81 @@ async fn a_deleted_message_or_another_target_ends_it_without_another_request() {
     }
 }
 
+/// `sent` speaks for all of the requests, not only for the last one.
+#[tokio::test]
+async fn a_part_that_finds_no_connection_does_not_take_back_the_one_before() {
+    let (mut rig, proxy) = (rig(), Server::new().await);
+    let (_taken, dead) = Server::dead();
+    let set = |rig: &Rig, addr: &str| rig.app.settings.lock().unwrap().proxy = Some(format!("http://{addr}"));
+    // only the proxy answers for this name, so the next request can be made to find nobody
+    rig.use_service("http://service.invalid".into());
+    for first_goes in [false, true] {
+        let (id, ids, version) = long_conversation(&rig).await;
+        set(&rig, if first_goes { &proxy.addr } else { &dead });
+        let t = rig.compact(id, ids[2].1, version, 0).await.unwrap();
+        if first_goes {
+            let conn = proxy.next().await;
+            set(&rig, &dead);
+            conn.notes("n1").await;
+        }
+        let (done, steps) = rig.compacted(&t["request"]).await;
+        assert_eq!((&done["error"]["code"], &done["sent"], steps.len()), (&json!("chat_service_unreachable"), &json!(first_goes), 1 + usize::from(first_goes)));
+        proxy.nobody_comes().await;
+        rig.is_unchanged(id, version).await;
+    }
+}
+
+/// The last request may end after the service was saved again, but no other may begin.
+#[tokio::test]
+async fn a_service_saved_again_lets_the_last_answer_in_and_no_further_request_out() {
+    let (mut rig, server) = (rig(), Server::new().await);
+    let again = |rig: &Rig| *rig.app.chats.service.lock().unwrap() = Some(Service { key_ref: "ref-2".into(), model: "model-b".into(), ..service(format!("http://{}", server.addr)) });
+    rig.use_service(format!("http://{}", server.addr));
+    let (id, _) = rig.create(pick(None)).await;
+    let (ids, version) = rig.fill(id, None, &[("q1", Some("a1")), ("q2", Some("a2"))]).await;
+    let t = rig.compact(id, ids[1].1, version, 0).await.unwrap();
+    let conn = server.next().await;
+    again(&rig);
+    conn.notes("the notes").await;
+    let (done, _) = rig.compacted(&t["request"]).await;
+    assert_eq!(done["version"], version + 1);
+    let summary = &cmds::get(&rig.app, id).await.unwrap()["summary"];
+    assert_eq!((&summary["content"], &summary["model"]), (&json!("the notes"), &json!("model-a")));
+    server.nobody_comes().await;
+
+    // notes that must be summarized again need another request
+    rig.use_service(format!("http://{}", server.addr));
+    let (id, ids, version) = long_conversation(&rig).await;
+    let t = rig.compact(id, ids[2].1, version, 0).await.unwrap();
+    server.next().await.notes(&"a".repeat(20_000)).await;
+    let conn = server.next().await;
+    again(&rig);
+    conn.notes(&"b".repeat(20_000)).await;
+    let (done, steps) = rig.compacted(&t["request"]).await;
+    assert_eq!((&done["error"]["code"], &done["sent"], steps), (&json!("chat_service_changed"), &json!(true), vec![(1, 1, 2), (1, 2, 2)]));
+    server.nobody_comes().await;
+    rig.is_unchanged(id, version).await;
+}
+
+/// It reached its end as far as it could. It stays word for word, so it can still be continued.
+#[tokio::test]
+async fn an_answer_cut_off_for_its_length_counts_as_whole() {
+    let (mut rig, server) = (rig(), Server::new().await);
+    rig.run_local(&server, "llama_cpp");
+    rig.local_context(4096);
+    let (id, _) = rig.create(Some(Pick::Local {})).await;
+    let (ids, version) = rig.fill(id, None, &[("q1", Some("a1"))]).await;
+    let store = rig.store().await;
+    let op = TurnOp::Send { content: "tell me".into(), files: vec![] };
+    let t = store.begin_turn(TurnRequest { conversation: id, parent: Some(ids[0].1), expected_version: version, op }).unwrap();
+    let version = store.finish(t.reply, Finish { content: Some("It is a long st".into()), finish_reason: Some("length".into()), ..Finish::new(Status::Done) }).unwrap();
+    let request = rig.compact(id, t.reply, version, 0).await.unwrap();
+    server.next_local().await.notes("the notes").await;
+    let version = rig.compacted(&request["request"]).await.0["version"].as_i64().unwrap();
+    rig.start(id, Some(t.reply.0), version, Op::Continue { content: "go on".into() }).await.unwrap();
+    assert_eq!(server.next_local().await.contents(), pairs([("system", "the notes"), ("user", "tell me"), ("assistant", "It is a long st")]));
+}
+
 /// Between the last answer and the save only what the notes stand for still matters.
 #[tokio::test]
 async fn after_the_last_answer_only_a_deletion_counts() {
