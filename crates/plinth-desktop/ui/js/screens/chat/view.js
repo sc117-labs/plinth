@@ -121,22 +121,50 @@ export function syncRows(box, rows) {
 /**
  * Keeps a scrolling box at its end while its content grows, until the reader moves up; coming back to the end follows
  * again. `before()` goes ahead of a change and `after()` behind it.
+ *
+ * `hold()` keeps the place instead: what the reader has just worked on stays where it is, also when there is less below it now
+ * than the box needs to scroll that far. The missing room is made with `--tail` (css/chat.css), and goes as it is filled or as
+ * the reader moves up.
  */
 export function follower(box, near = 36) {
-  const gap = () => box.scrollHeight - box.scrollTop - box.clientHeight;
-  let on = gap() < near, last = box.scrollTop;
+  let tail = 0;
+  const setTail = (px) => {
+    const next = Math.max(0, Math.ceil(px));
+    if (next === tail) return;
+    tail = next;
+    box.style.setProperty('--tail', `${tail}px`);
+  };
+  const gap = () => box.scrollHeight - tail - box.scrollTop - box.clientHeight;
+  /** The room that is missing below for the box to stand at `top`. */
+  const missing = (top) => {
+    const end = box.lastElementChild;
+    return end ? top + box.clientHeight - (end.getBoundingClientRect().bottom - box.getBoundingClientRect().top + box.scrollTop) : 0;
+  };
+  let on = gap() < near, last = box.scrollTop, held = false;
+  /** While the place is held, the browser must not move the box by its own idea of what the reader looks at. */
+  const setHeld = (v) => { held = v; box.style.setProperty('overflow-anchor', v ? 'none' : 'auto'); };
   return {
     before() {
       const top = box.scrollTop;
-      if (top < last - 1) on = gap() <= 1; // moved up, even by a few pixels: stay there
-      else if (top > last + 1 && gap() < near) on = true;
+      if (top < last - 1) on = gap() <= 1 && !tail; // moved up, even by a few pixels: stay there
+      else if (top > last + 1 && gap() < near) { on = true; setHeld(false); }
     },
     after() {
-      if (on) box.scrollTop = box.scrollHeight;
+      if (on) { setTail(0); box.scrollTop = box.scrollHeight; }
+      else if (held) setTail(missing(box.scrollTop));
       else if (gap() <= 1) on = true; // nothing left below (the conversation was cleared): at the end again
       last = box.scrollTop;
     },
     /** The page itself moved the box; that says nothing about the reader. */
-    moved() { on = gap() < near; last = box.scrollTop; },
+    moved() { setTail(0); on = gap() < near; setHeld(false); last = box.scrollTop; },
+    /** Stay at `top`, whatever is written below, until the reader goes to the end. */
+    hold(top) {
+      on = false;
+      setHeld(true);
+      setTail(missing(top));
+      box.scrollTop = last = top;
+    },
+    /** The reader scrolls: room that was made and is out of view again is not needed any more. */
+    scrolled() { if (tail && box.scrollTop < last) { setTail(Math.min(tail, missing(box.scrollTop))); last = box.scrollTop; } },
   };
 }

@@ -33,7 +33,7 @@ await h.settle();
 const conversation = (messages) => { S.chat = { ...chats.blank(), messages }; chat.render(); };
 /** The bubble of one finished reply. */
 function draw(content, more) {
-  conversation([{ role: 'assistant', model: 'm', content, done: true, ...more }]);
+  conversation([{ id: 1, role: 'assistant', model: 'm', content, done: true, ...more }]);
   return view.querySelector('.msg');
 }
 /** A turn that is streaming: `say` sends a chunk and lets the page draw it. */
@@ -293,7 +293,7 @@ test('a finished paragraph is never rebuilt, not by later text and not by the en
   i18n.setLanguage('zh-CN');
   try {
     chat.render();
-    assert.equal(view.querySelector('.reply-copy').textContent.trim(), '复制');
+    assert.equal(view.querySelector('.msg-foot [data-action="chat-copy"]').textContent.trim(), '复制');
   } finally { i18n.setLanguage('en'); }
 });
 

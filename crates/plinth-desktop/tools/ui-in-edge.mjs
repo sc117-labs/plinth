@@ -47,12 +47,12 @@ function backend({ running }) {
   };
 }
 
-export async function openUi({ channel = 'msedge', viewport = { width: 1280, height: 900 }, running = true, seed = null, seedArg = null, hash = '#/chat', scale = 1 } = {}) {
+export async function openUi({ channel = 'msedge', viewport = { width: 1280, height: 900 }, running = true, seed = null, seedArg = null, hash = '#/chat', touch = false } = {}) {
   const require = createRequire(process.env.PLINTH_PLAYWRIGHT_FROM || resolve(design, 'mockups/package.json'));
   const browser = await require('playwright-core').chromium.launch({ channel });
   const csp = JSON.parse(readFileSync(resolve(here, '../tauri.conf.json'), 'utf8')).app.security.csp;
   const outside = [], blocked = [], errors = [];
-  const page = await browser.newPage({ viewport, deviceScaleFactor: scale });
+  const page = await browser.newPage({ viewport, hasTouch: touch, isMobile: touch });
   page.setDefaultTimeout(8000);
   page.on('pageerror', (e) => errors.push(e.stack || e.message));
   page.on('console', (m) => { if (/Content.Security.Policy/i.test(m.text())) blocked.push(m.text()); });

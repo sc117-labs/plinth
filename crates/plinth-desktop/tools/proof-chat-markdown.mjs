@@ -87,7 +87,7 @@ const { browser, page, lang, theme, frame } = u;
 try {
   const messages = (list) => page.evaluate(async (list) => {
     const { S } = window.__plinth, { blank } = await import('/js/screens/chat/chats.js');
-    S.chat = { ...blank(), messages: list };
+    S.chat = { ...blank(), messages: list.map((m, i) => ({ id: i + 1, ...m })) };
     (await import('/js/store.js')).notify('chat');
   }, list);
   const emit = ({ delta = '', thinking = '', done, ...more }) => page.evaluate(([delta, thinking, done, more]) => {
@@ -132,13 +132,13 @@ try {
   await page.waitForFunction(() => window.copied.length === 1);
   assert.equal(await page.evaluate(() => window.copied[0]), source);
   await page.waitForFunction(() => document.querySelector('#chat-said').textContent === 'Copied');
-  assert.match(await page.locator('.reply-copy').innerText(), /Copied/);
+  assert.match(await page.locator('.msg-foot [data-action="chat-copy"]').innerText(), /Copied/);
   await page.evaluate(() => document.querySelector('.md-code button').focus());
   await page.keyboard.press('Space');
   await page.waitForFunction(() => window.copied.length === 2);
   assert.equal(await page.evaluate(() => window.copied[1]), 'const a = 1;\n\tb();');
   await page.waitForTimeout(1600);
-  assert.equal((await page.locator('.reply-copy').innerText()).trim(), 'Copy');
+  assert.equal((await page.locator('.msg-foot [data-action="chat-copy"]').innerText()).trim(), 'Copy');
   await page.locator('.md-link').nth(0).focus();
   await page.keyboard.press('Enter');
   await page.locator('.md-link').nth(1).click();

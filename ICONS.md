@@ -65,10 +65,10 @@ node .kiro/skills/draw-icons/scripts/sheet.mjs <out.png> 24 [--dark] [--fill] de
 |---|---|
 | Navigation (fillable pairs through CSS) | `studio` `prepare` `tuning` `assets` `logs` `pulse` |
 | Engines | `engine-llama` `engine-strata` `engine-polystrata` `engine-basalt` |
-| Actions | `download` `mirror-switch` `resume` `convert` `verify` `start` `stop` `pause` `restart` `refresh` `terminal` `copy` `check` `api` `send` `save` `reset` `external` `link` `folder` `edit` `pin` `trash` |
+| Actions | `download` `mirror-switch` `resume` `convert` `verify` `start` `stop` `pause` `restart` `refresh` `terminal` `copy` `check` `api` `send` `save` `reset` `external` `link` `folder` `edit` `pin` `trash` `fork` |
 | Hardware and data | `gpu` `ram` `cpu` `disk` `dedup` `cache` `stale-cache` `globe` `clock` `lock` `flask` `gauge` `thermo` `bolt` `key` |
 | Status | `warning` `error` `success` `info` `loader` |
-| Interface | `sun` `moon` `monitor` `eye` `eye-off` `search` `plus` `minus` `close` `chevron-down` `chevron-right` `sidebar` `more` |
+| Interface | `sun` `moon` `monitor` `eye` `eye-off` `search` `plus` `minus` `close` `chevron-down` `chevron-right` `chevron-left` `sidebar` `more` |
 
 Where each one is used is in `design/mockups/README.md`.
 

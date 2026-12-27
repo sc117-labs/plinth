@@ -85,9 +85,6 @@ msqrt > :is(mi, mn), msqrt > mrow:not(:has(> :nth-child(3))) > :is(mi, mn):first
   animation: var(--md-caret) var(--motion-pulse) var(--motion-ease-standard) infinite alternate;
 }
 
-.reply-foot { display: flex; align-items: center; justify-content: space-between; gap: var(--space-12); }
-.reply-foot > .reply-stats { flex: 1; min-width: 0; }
-.reply-copy { flex: none; }
 
 @media (prefers-reduced-motion: reduce) {
   .msg.live { --md-caret: fade-in; }

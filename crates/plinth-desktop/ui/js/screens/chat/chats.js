@@ -326,20 +326,27 @@ export async function remove(cid) {
   views.delete(cid);
   live.delete(cid);
   const entry = { key: `c${cid}`, cid, title: c?.title || '' };
-  entry.undo = async () => {
-    expire(entry);
+  entry.undo = () => once(entry, async () => {
     const back = await api.chatsUndoDelete(cid);
+    expire(entry); // before the row can be put back
     put(back);
     // the draft was never saved, so it comes back from here; the messages are read again, because a reply was stopped
     if (v) { v.gone = false; v.loaded = false; v.meta = back; views.set(cid, v); }
     const { draft, attachments, messages, reading } = S.chat;
     if (moves === left && !draft && !attachments.length && !messages.length && !reading?.()) await open(cid);
-    else changed();
-  };
+  });
   offer(entry, undo_ms);
   if (wasOpen) start(false);
   const left = wasOpen ? moves : null; // the empty page in its place
   changed();
+}
+/** Runs an undo. The offer goes only when it worked, or can never work: of two deletions the later one may have to come first. */
+async function once(entry, undo) {
+  if (entry.busy) return;
+  entry.busy = true;
+  try { await undo(); expire(entry); }
+  catch (e) { if (e.code === 'chat_not_found') expire(entry); throw e; }
+  finally { entry.busy = false; changed(); }
 }
 function expire(entry) {
   clearTimeout(entry.timer);
@@ -366,7 +373,7 @@ export function titleOf(text, files = []) {
 }
 /** A staged file as the backend takes it: one that a message has already by its name there, a new one by its bytes in base64, cut
  *  from the `data:` URL the composer read. */
-const wire = (a) => (a.message != null && a.hash 
+const wire = (a) => (a.message != null && a.hash
   ? { message: a.message, hash: a.hash } : { name: a.name, mime: a.mime || '', data: a.url.slice(a.url.indexOf(',') + 1) });
 
 /**
@@ -397,28 +404,144 @@ export async function send(v, text, files = [], typed = true) {
   }, { user, undone });
 }
 
-/** Has the last question answered once more. The reply that failed stays as another version. */
-export async function again(v) {
+/** Where the question is that the reply at `i` answers. A reply that was continued has another one between. */
+export const questionOf = (v, i) => { let q = i - 1; while (q >= 0 && v.messages[q].role !== 'user') q--; return q; };
+
+/**
+ * Has a question answered once more. The reply stays as another version, with everything that followed it; the page goes on from
+ * the new one. `i` is the reply, the last one when it is not named.
+ */
+export async function again(v, i = v.messages.length - 1) {
   if (v.loading) await ready(v);
-  const last = v.messages.at(-1), question = v.messages.at(-2);
-  if (occupied(v) || !last?.done || last.role !== 'assistant' || question?.role !== 'user' || question.id == null) return false;
-  v.messages[v.messages.length - 1] = answer();
+  const q = questionOf(v, i), question = v.messages[q], old = v.messages[q + 1];
+  if (occupied(v) || !old?.done || question?.id == null) return false;
+  if (i < v.messages.length - 1) v.hold = q + 1;
+  const rest = v.messages.splice(q + 1);
+  v.messages.push(answer());
   return ask(v, () => api.chatsRegenerate({ id: v.cid, parent: question.id, version: v.version }), {
-    beside: last.siblings || [last.id],
-    undone() { v.messages.push(last); },
+    beside: old.siblings || [old.id],
+    undone() { v.messages.push(...rest); },
   });
+}
+
+/** Goes on with the last reply. An engine that can takes up its last word; another one is sent `word`, which is then a message. */
+export async function goOn(v, word) {
+  if (v.loading) await ready(v);
+  const last = v.messages.at(-1);
+  if (occupied(v) || !last?.done || last.id == null) return false;
+  v.messages.push(answer());
+  return ask(v, () => api.chatsContinue({ id: v.cid, parent: last.id, version: v.version, content: word }), { word, undone() {} });
+}
+
+/* ---------- editing ---------- */
+
+/** Opens a message of the person for editing, with its text and its files. */
+export async function beginEdit(v, i) {
+  if (v.loading) await ready(v);
+  const m = v.messages[i];
+  // a file that was sent a moment ago has no name in the store yet
+  if (m.attachments?.some((a) => !a.hash) && !occupied(v)) await load(v);
+  const files = (m.attachments || []).map((a) => ({ ...a, message: m.id }));
+  v.editing = { id: m.id, draft: m.content, attachments: files, attachError: null };
+  v.hold = i;
+  changed();
+}
+export function endEdit(v) {
+  if (!v.editing) return;
+  v.editing.gone = true; // a file that is still read for it ends nowhere
+  v.hold = Math.max(0, v.messages.findIndex((m) => m.id === v.editing.id));
+  v.editing = null;
+  changed();
+}
+/** Sends the edited text as another version of the message. What followed the old one stays with the old one. */
+export async function sendEdit(v) {
+  if (v.loading) await ready(v);
+  const e = v.editing, i = v.messages.findIndex((m) => m.id === e?.id), old = v.messages[i];
+  if (!old || occupied(v)) return false;
+  const { draft: text, attachments: files } = e, parent = v.messages[i - 1]?.id ?? null;
+  const user = { role: 'user', content: text, done: true, ...(files.length ? { attachments: files } : {}) };
+  const rest = v.messages.splice(i);
+  v.messages.push(user, answer());
+  v.editing = null;
+  v.hold = i;
+  return ask(v, () => api.chatsEdit({ id: v.cid, parent, version: v.version, content: text, files: files.map(wire) }), {
+    user, besideUser: old.siblings || [old.id],
+    undone() { v.messages.push(...rest); v.editing = e; v.hold = i; },
+  });
+}
+
+/* ---------- versions, branches, deleting ---------- */
+
+/** Shows another version of a message, with what followed that one. */
+export async function select(v, i, id) {
+  if (v.loading) await ready(v);
+  if (occupied(v)) return;
+  try { const answer = await api.chatsSelect(v.cid, id); v.hold = i; show(v, answer); v.error = null; }
+  catch (e) { v.error = coded(e); if (e.code === 'chat_not_found') await reread(v); }
+  changed();
+}
+
+/** A new conversation with everything up to this message. */
+export async function fork(v, i, title) {
+  try { const c = await api.chatsFork(v.cid, v.messages[i].id, title); put(c); await open(c.id); }
+  catch (e) { v.error = coded(e); changed(); }
+}
+
+/** Deletes a message with everything under it, in every version. `text` words how many went. */
+export async function removeMessage(v, i, text) {
+  if (v.loading) await ready(v);
+  const { cid } = v, { id } = v.messages[i];
+  try {
+    const gone = await api.chatsDeleteMessage(cid, id);
+    const entry = { key: `m${gone.deletion}`, text: () => text(gone.messages) };
+    entry.undo = () => once(entry, async () => {
+      put(await api.chatsUndoDeleteMessage(cid, gone.deletion));
+      const back = views.get(cid);
+      if (back) { if (back.loading) await ready(back); back.hold = i; await load(back); }
+    });
+    offer(entry, gone.undo_ms);
+    v.hold = i;
+    v.error = null;
+    await load(v);
+  } catch (e) { v.error = coded(e); if (e.code === 'chat_not_found') await reread(v); }
+  changed();
+}
+
+/* ---------- files of a conversation ---------- */
+
+/** Saves a conversation where the person picks. The path, or null when they changed their mind. */
+export async function save(cid, format) {
+  const { cancelled, path } = await api.chatsExport(cid, format);
+  return cancelled ? null : path;
+}
+/** What happened to an import: `{ busy }` or `{ error }`. */
+export const importing = { busy: false, error: null };
+export async function bringIn() {
+  if (importing.busy) return;
+  Object.assign(importing, { busy: true, error: null });
+  changed();
+  try {
+    const { cancelled, conversation } = await api.chatsImport();
+    if (!cancelled) { put(conversation); await open(conversation.id); }
+  } catch (e) { importing.error = coded(e); }
+  importing.busy = false;
+  changed();
 }
 
 const answer = () => ({ role: 'assistant', model: S.instance?.name || '', content: '', thinking: '', done: false, status: 'generating', _new: true });
 
 /** Runs the command of a turn, with the messages it will make already on the page. */
-async function ask(v, command, { user = null, beside = [], undone }) {
+async function ask(v, command, { user = null, beside = [], besideUser = [], word = null, undone }) {
   const reply = v.messages.at(-1);
   Object.assign(v, { sending: true, stopPending: false, error: null, stats: null, compactError: null });
   changed();
   try {
     const turn = await command();
-    if (user) Object.assign(user, { id: turn.user, siblings: [turn.user], parent: v.messages.at(-3)?.id ?? null });
+    if (word != null && turn.user != null) {
+      user = { role: 'user', content: word, done: true };
+      v.messages.splice(v.messages.length - 1, 0, user);
+    }
+    if (user) Object.assign(user, { id: turn.user, siblings: [...besideUser, turn.user], parent: v.messages.at(-3)?.id ?? null });
     Object.assign(reply, { id: turn.reply, parent: turn.user ?? user?.id ?? v.messages.at(-2)?.id, siblings: [...beside, turn.reply], requestId: turn.request });
     Object.assign(v, { id: turn.request, version: turn.version, busy: true, made: false });
     live.add(v.cid);
@@ -514,8 +637,13 @@ function route(apply) {
 }
 
 function onDelta(v, p) {
+  if (p.id !== v.id) return;
   const m = v.messages.findLast((x) => x.id === p.reply);
-  if (!m || m.done || p.id !== v.id) return;
+  if (!m && p.done && v.busy) {
+    // the reply is not on the page any more (it was deleted while it was written), but the conversation is free again
+    ended(v, p);
+  }
+  if (!m || m.done) return;
   if (!p.done) {
     m.requestId = p.id;
     const stats = m.stats ||= {};
@@ -549,7 +677,7 @@ function onDelta(v, p) {
 function ended(v, p) {
   live.delete(v.cid);
   Object.assign(v, { unsaved: null, busy: false });
-  if (p.version != null) v.version = p.version;
+  if (p.version != null) v.version = Math.max(v.version, p.version);
   touch(v);
   void load(v);
   changed();

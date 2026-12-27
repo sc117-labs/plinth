@@ -345,6 +345,16 @@
   "fillable": true
  },
  {
+  "name": "chevron-left",
+  "group": "ui",
+  "fillable": false
+ },
+ {
+  "name": "fork",
+  "group": "action",
+  "fillable": true
+ },
+ {
   "name": "more",
   "group": "ui",
   "fillable": false

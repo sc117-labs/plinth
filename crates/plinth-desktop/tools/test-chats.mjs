@@ -822,7 +822,8 @@ test('a store of a newer Plinth can be read and searched, and nothing in it can 
   await act('chats-open', $(`.chat-row-main[data-id="${c.id}"]`));
   assert.deepEqual(h.texts(), ['q', 'a']);
   chat.actions['chats-menu']($('#chat-title-menu'));
-  assert.equal($('#chat-menu').querySelectorAll('button').every((b) => b.disabled), true);
+  assert.deepEqual($('#chat-menu').querySelectorAll('button').filter((b) => !b.disabled).map((b) => b.textContent), ['Export as Markdown', 'Export as JSON']);
+  assert.equal($('[data-action="chats-import"]').disabled, true);
   h.type('words');
   await act('chat-send');
   assert.equal(h.calls('chats_send').length, 0);

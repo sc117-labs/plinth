@@ -105,6 +105,19 @@ const drawn = (r) => (r.c ? { key: r.key, html: rowHtml(r.c, r) } : r);
 function notesHtml() {
   const s = chats.store.status;
   if (!s) return '';
+  return importHtml() + statusHtml(s);
+}
+/** Why a file did not become a conversation. The store says it in English and without a code of its own, so its words are looked
+ *  up here; tools/test-chats.mjs checks that they are still the ones it says. */
+export const IMPORT_REASONS = { 'is not a Plinth chat export': 'chats.import_not_plinth', 'has another format or a newer version': 'chats.import_newer' };
+function importHtml() {
+  const e = chats.importing.error;
+  if (!e) return '';
+  const { what, why } = errParts(e), known = Object.entries(IMPORT_REASONS).find(([words]) => String(e.params?.detail).includes(words))?.[1];
+  const reason = e.code === 'chat_not_accepted' ? t(known || 'chats.import_damaged') : `${what}${t('sep.sentence')}${why}`;
+  return `<div class="notice" role="alert">${ico('warning', true)}<span><b>${t('chats.import_failed')}</b> ${esc(reason)} ${t('chats.import_nothing')}</span><button type="button" class="icon-btn" data-action="chats-dismiss" data-note="import" aria-label="${ta('chats.dismiss')}">${ico('close', true)}</button></div>`;
+}
+function statusHtml(s) {
   const note = (id, text, icon = 'info') => (chats.store.seen.has(id) ? '' : `<div class="notice" role="status">${ico(icon, true)}<span>${text}</span><button type="button" class="icon-btn" data-action="chats-dismiss" data-note="${id}" aria-label="${ta('chats.dismiss')}">${ico('close', true)}</button></div>`);
   if (s.state !== 'ready') {
     return `${errorBlock({ ...s.error, noReport: true })}<p class="t-meta">${t('chats.failed_note')}</p><button type="button" class="btn btn-outline sm" data-action="chats-retry">${t('chats.try_again')}</button>`;
@@ -118,11 +131,15 @@ function notesHtml() {
 }
 const undoHtml = (u) => `<div class="chat-undo"><span>${esc(u.text?.() || t('chats.deleted', { name: u.title || t('chats.untitled') }))}</span><button type="button" class="btn btn-outline sm" id="undo-${u.key}" data-action="chats-undo" data-key="${u.key}">${t('chats.undo')}</button></div>`;
 
+function footHtml() {
+  const { importing } = chats, off = importing.busy || !chats.canSave();
+  return `<button type="button" class="btn btn-ghost sm" data-action="chats-import"${off ? ' disabled' : ''}>${ico('folder', true)}<span>${importing.busy ? t('chats.importing') : t('chats.import')}</span></button>`;
+}
 /** The list as one string. With `draws` its rows are left out: drawSide puts them in. */
 export function sideHtml(draws) {
   const all = draws ? [] : rows();
   return `<div id="chat-side-head">${headHtml()}</div><div class="chat-side-notes" id="chat-side-notes">${notesHtml()}</div>
-    <ul class="chat-rows" id="chat-rows" aria-label="${ta('chats.list')}">${all.map((r) => drawn(r).html).join('')}</ul>`;
+    <ul class="chat-rows" id="chat-rows" aria-label="${ta('chats.list')}">${all.map((r) => drawn(r).html).join('')}</ul><div class="chat-side-foot" id="chat-side-foot">${footHtml()}</div>`;
 }
 export const undosHtml = () => chats.undos.map(undoHtml).join('');
 
@@ -148,6 +165,7 @@ export function drawSide() {
   const box = $('#chat-rows');
   if (!box) return;
   put('chat-side-notes', notesHtml());
+  put('chat-side-foot', footHtml());
   const all = rows();
   stop = stopAt(all);
   syncRows(box, all.map(drawn));
@@ -179,15 +197,17 @@ if (typeof matchMedia === 'function') matchMedia(WIDE).addEventListener?.('chang
 /** What chat.js adds for the conversation that is open: `[action, icon, label]`. */
 let more = () => [];
 export const menuMore = (fn) => { more = fn; };
-function menuHtml(c) {
-  const off = !c.temporary && chats.readOnly();
-  const item = ([action, icon, label]) => `<button type="button" role="menuitem" class="chat-menu-item" data-action="${action}" data-id="${c.id}"${off ? ' disabled' : ''}>${ico(icon, true)}<span>${label}</span></button>`;
+const itemHtml = ([action, icon, label, off, data]) => `<button type="button" role="menuitem" class="chat-menu-item" data-action="${action}" ${data}${off ? ' disabled' : ''}>${ico(icon, true)}<span>${label}</span></button>`;
+function itemsOf(c) {
+  const off = !c.temporary && chats.readOnly(), data = `data-id="${c.id}"`;
   return [
-    ['chats-rename', 'edit', t('chats.rename')],
-    ...(c.temporary ? [] : [['chats-pin', 'pin', c.pinned ? t('chats.unpin') : t('chats.pin')]]),
-    ...more(c.id),
-    ['chats-delete', 'trash', t('chats.delete')],
-  ].map(item).join('');
+    ['chats-rename', 'edit', t('chats.rename'), off, data],
+    ...(c.temporary ? [] : [['chats-pin', 'pin', c.pinned ? t('chats.unpin') : t('chats.pin'), off, data]]),
+    ...more(c.id).map((x) => [...x, false, data]),
+    ['chats-export', 'save', t('chats.export_markdown'), false, `${data} data-format="markdown"`],
+    ['chats-export', 'save', t('chats.export_json'), false, `${data} data-format="json"`],
+    ['chats-delete', 'trash', t('chats.delete'), off, data],
+  ];
 }
 const find = (cid) => (S.chat.cid === cid ? S.chat.meta : null) || [...chats.list.items, ...chats.temporary, ...chats.search.items.map((h) => h.conversation)].find((c) => c.id === cid);
 const menuItems = () => [...$('#chat-menu').querySelectorAll('button')].filter((b) => !b.disabled);
@@ -205,7 +225,11 @@ function openMenu(b) {
   const c = find(Number(b.dataset.id));
   if (!c) return;
   menuFor = { cid: c.id, where: b.dataset.where || 'row' };
-  openBeside($('#chat-menu'), b, menuHtml(c));
+  openItems(b, itemsOf(c));
+}
+/** A menu at a button: `[action, icon, label, off, data]` for each item. */
+export function openItems(b, items) {
+  openBeside($('#chat-menu'), b, items.map(itemHtml).join(''));
   menuItems()[0]?.focus();
 }
 export const closeMenu = () => { try { $('#chat-menu')?.hidePopover?.(); } catch { /* it was closed */ } };
@@ -243,7 +267,7 @@ export function focusFree(places = '#chat-menu') {
   return !at || at === document.body || !at.isConnected || !!at.closest(places);
 }
 /** After a delete the row is gone and the focus with it: Undo is what the person may want next. */
-const focusUndo = () => { if (focusFree()) $('#chat-undos')?.lastElementChild?.querySelector('button')?.focus(); };
+export const focusUndo = () => { if (focusFree()) $('#chat-undos')?.lastElementChild?.querySelector('button')?.focus(); };
 
 export const actions = {
   'chats-open'(b) {
@@ -254,8 +278,16 @@ export const actions = {
   },
   'chats-more'() { return chats.more(); },
   'chats-search-again'() { const { search } = chats; return chats.find(search.query, search.items.length ? search.next : null); },
+  async 'chats-import'() { const before = S.chat; await chats.bringIn(); if (S.chat !== before) $('#h-chat')?.focus(); },
+  async 'chats-export'(b) {
+    closeMenu();
+    try {
+      const path = await chats.save(Number(b.dataset.id), b.dataset.format);
+      if (path) toast(t('chats.exported', { path }));
+    } catch (e) { toast(e.message, 'error'); }
+  },
   'chats-retry'() { return chats.begin(true); },
-  'chats-dismiss'(b) { chats.store.seen.add(b.dataset.note); redraw(); },
+  'chats-dismiss'(b) { if (b.dataset.note === 'import') chats.importing.error = null; else chats.store.seen.add(b.dataset.note); redraw(); },
   'chats-drawer'() { setDrawer(!drawer); },
   'chats-menu'(b) { openMenu(b); },
   'chats-rename'(b) { closeMenu(); beginRename(Number(b.dataset.id), menuFor?.where || 'row'); },

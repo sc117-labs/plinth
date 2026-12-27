@@ -57,6 +57,8 @@
 .chat-figures dt { color: var(--color-secondary); }
 .chat-figures dd { margin: 0; color: var(--color-ink); }
 
+.chat-side-foot { flex: none; display: flex; }
+
 /* undo: over the foot of the list, for as long as it works */
 .chat-undos { position: absolute; left: 0; bottom: 0; z-index: 2; display: grid; gap: var(--space-8); grid-template-columns: minmax(0, 1fr); width: 284px; padding: var(--space-10); pointer-events: none; }
 .chat-undos:empty { display: none; }
@@ -81,11 +83,33 @@
 .chat-options { position: absolute; right: 0; top: calc(100% + var(--space-8)); z-index: 3; display: grid; gap: var(--space-10); width: min(340px, 80vw); padding: var(--space-16); border: var(--layout-hairline) solid var(--color-outline); border-radius: var(--radius-panel); background: var(--color-pebble); }
 .chat-temporary { flex: none; display: flex; align-items: center; gap: var(--space-8); padding: var(--space-8) var(--space-14); border: var(--layout-outline-w) dashed var(--color-outline); border-radius: var(--radius-day-box); font: var(--type-meta); color: var(--color-text); }
 .chat-temporary .icon { flex: none; }
-.chat-app .chat-list { position: relative; flex: 1 1 0; min-height: 0; min-width: 0; max-height: none; grid-template-columns: minmax(0, 1fr); gap: var(--space-20); padding: var(--space-4); }
+.chat-app .chat-list { position: relative; flex: 1 1 0; min-height: 0; min-width: 0; max-height: none; grid-template-columns: minmax(0, 1fr); gap: var(--space-20); padding: var(--space-4) var(--space-4) calc(var(--space-4) + var(--tail, 0px)); }
 .chat-app .chat-empty { align-self: center; justify-items: center; text-align: center; padding: var(--space-26) 0; }
 .chat-empty .chips { justify-content: center; margin-top: var(--space-8); }
 .chat-app .msg .who { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
 .chat-app .msg { width: fit-content; max-width: 78%; min-width: 0; }
+.ask-block { display: grid; grid-template-columns: minmax(0, 1fr); }
+.reply-block { gap: var(--space-4); }
+/* one quiet line under a message. Under a question it hangs into the gap below, so the reply does not move away for it */
+.msg-foot { display: flex; align-items: center; justify-content: space-between; gap: var(--space-8); min-height: var(--layout-control-h-sm); font: var(--type-meta); color: var(--color-secondary); font-variant-numeric: tabular-nums; }
+.ask-block > .msg-foot { justify-content: flex-end; margin-bottom: calc(var(--space-26) * -1); }
+.msg-foot > .reply-stats { flex: 0 1 auto; min-width: 0; margin-right: auto; }
+.msg-foot .btn.sm { padding: 0 var(--space-10); gap: var(--space-4); }
+.msg-foot .icon-btn:disabled { opacity: 0.4; }
+.versions { flex: none; display: inline-flex; align-items: center; }
+.msg-actions { flex: none; display: inline-flex; align-items: center; opacity: 0; transition: opacity var(--t-fast); }
+:is(.ask-block, .reply-block):is(:hover, :focus-within, .last) > .msg-foot > .msg-actions { opacity: 1; }
+@media (hover: none) {
+  .msg-actions { opacity: 1; }
+  :is(.ask-block, .reply-block):not(.last) .quick { display: none; }
+}
+.chat-app .msg.editing { width: 100%; max-width: 100%; gap: var(--space-8); background: var(--color-chip); color: var(--color-text); }
+.editing textarea { min-height: 60px; max-height: 40vh; field-sizing: content; resize: none; padding: var(--space-10) var(--space-16); font: var(--type-body); background: var(--color-pebble); }
+#chat-edit-files:empty { display: none; }
+#chat-edit-files .attach-chip { background: var(--color-pebble); }
+#chat-edit-files .attach-glyph { background: var(--color-chip); }
+.edit-foot { display: flex; align-items: center; gap: var(--space-8); }
+.edit-foot > .icon-btn { margin-right: auto; }
 .chat-app .msg.assistant { max-width: 100%; }
 /* a message is focused by the page after a search, for the keyboard and a screen reader; it is no control, so it has no ring */
 .chat-list > [tabindex="-1"]:focus-visible { outline: none; animation: none; }

@@ -54,7 +54,7 @@ export async function chatPage() {
     type(text) { $('#chat-in').value = text; chat.onInput({ target: $('#chat-in') }); },
     async say(text) { this.type(text); void chat.actions['chat-send']($('#chat-send')); await settle(); },
     /** The words of the messages on the page, from top to bottom. */
-    texts: () => $('#chat-list').children.map((n) => (n.matches('.msg') ? n.querySelector('p') : n.querySelector('.md'))?.textContent).filter((x) => x != null),
+    texts: () => $('#chat-list').children.map((n) => (n.querySelector('.md') ?? n.querySelector('.msg p'))?.textContent).filter((x) => x != null),
     rows: () => $('#chat-rows').children.map((n) => n.querySelector('h2')?.textContent ?? n.querySelector('.chat-row-title')?.textContent ?? n.textContent),
     calls: (cmd) => fake.calls.filter(([c]) => c === cmd).map(([, req]) => req),
   };

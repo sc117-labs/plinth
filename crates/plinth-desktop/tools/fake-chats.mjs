@@ -7,7 +7,7 @@ export class FakeChats {
   static TEMPORARY = 2 ** 40;
 
   constructor({ emit = () => {}, now = () => Date.now(), instance = () => null } = {}) {
-    Object.assign(this, { emit, now, instance, undoMs: 10_000 });
+    Object.assign(this, { emit, now, instance, undoMs: 10_000, prefill: true });
     this.reset();
   }
   /** Empty again. The ids of conversations go on: the page may still know the old ones. */
@@ -111,7 +111,10 @@ export class FakeChats {
       if (i?.state !== 'running' || JSON.stringify(this.localTarget()) !== JSON.stringify(c.target)) throw this.error('chat_model_changed', { model: c.target.model });
     }
     let user = null, parent = req.parent ?? null;
-    if (op !== 'regenerate' && op !== 'continue') {
+    if (op === 'regenerate' && !(c.messages.get(parent)?.role === 'user' && c.messages.get(parent).status !== 'refused')) throw this.error('chat_not_accepted', { detail: 'not accepted: only a user message that was not refused can be answered again' });
+    if (op === 'continue' && !c.messages.get(parent)?.content.trim()) throw this.error('chat_nothing_to_continue');
+    // an engine that cannot take up its own last word is asked with a message
+    if (op !== 'regenerate' && !(op === 'continue' && this.prefill)) {
       const files = (req.files || []).map((f) => {
         if (f.hash) return { ...c.messages.get(f.message).files.find((x) => x.hash === f.hash) };
         const hash = `h${this.files.size + 1}`.padEnd(64, '0');
@@ -252,13 +255,16 @@ export class FakeChats {
       const go = this.selected(c, top.parent);
       this.setLeaf(c, go == null ? top.parent : this.descend(c, go));
     }
-    this.deletions.set(deletion, { id, old });
+    this.deletions.set(deletion, { id, old, top });
     c.version++;
+    const run = this.running.get(id);
+    if (run?.reply && c.messages.get(run.reply).deletion) { this.running.delete(id); this.emit('chat://delta', { id: run.request, conversation: id, reply: run.reply, done: true, delta: '', status: 'stopped', cancelled: true, version: null }); }
     return { deletion, messages, version: c.version, current_leaf: c.current_leaf, undo_ms: this.undoMs };
   }
   chats_undo_delete_message({ id, deletion }) {
     const c = this.need(id), d = this.deletions.get(deletion);
     if (!d) throw this.error('chat_not_found');
+    if (d.top.parent != null && c.messages.get(d.top.parent).deletion) throw this.error('chat_not_accepted', { detail: 'not accepted: a message above it is deleted as well' });
     this.deletions.delete(deletion);
     for (const m of c.messages.values()) if (m.deletion === deletion) m.deletion = null;
     this.setLeaf(c, d.old.leaf);

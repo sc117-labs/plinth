@@ -240,6 +240,8 @@ const icons = [
 
   // the conversation list and the menu of a conversation
   ['sidebar', 'ui', { b: [rect(3.5, 4.5, 17, 15, 3)], k: [P('M9.5 4.5v15')] }],
+  ['chevron-left', 'ui', { d: [P('M14.5 6.5 9 12l5.5 5.5')] }],
+  ['fork', 'action', { b: [circle(6.5, 6, 2.25), circle(17.5, 6, 2.25), circle(12, 18.5, 2.25)], d: [P('M6.5 8.25V9.5a3 3 0 0 0 3 3h5a3 3 0 0 0 3-3V8.25'), P('M12 12.5v3.75')] }],
   ['more', 'ui', { d: [P('M6 12v.01'), P('M12 12v.01'), P('M18 12v.01')] }],
   ['edit', 'action', { b: [P('M15.5 4.5a2.1 2.1 0 0 1 3 0l1 1a2.1 2.1 0 0 1 0 3L9 19l-5 1 1-5Z')], k: [P('M13.5 6.5l4 4')] }],
   ['pin', 'action', { b: [P('M8.5 4h7l-1 6 3 3.5h-11l3-3.5Z')], d: [P('M12 13.5V20')] }],

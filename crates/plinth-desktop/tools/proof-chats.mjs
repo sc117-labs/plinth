@@ -103,6 +103,40 @@ for (const l of ['zh-CN', 'en']) {
     await page.evaluate(() => { const l = document.querySelector('#chat-list'); l.scrollTop += document.querySelector('.chat-cut').getBoundingClientRect().top - l.getBoundingClientRect().top - 170; });
     await shot('4-summary');
 
+    // one message: its versions, its menu, the editor, and what a delete says
+    const versions = await page.evaluate(({ w }) => {
+      const usage = { completion_tokens: 96, decode_tps: 61.3 };
+      const c = fake.seed({ title: w.today[0], target: { kind: 'local', model: instanceFixture.library_id, instance_alias: instanceFixture.alias }, turns: [[w.ask, w.thirdAnswer, { usage }]] });
+      fake.add(c, Math.min(...c.messages.keys()), 'assistant', w.moreAnswer, { usage });
+      const [, , shown] = [...c.messages.values()];
+      fake.add(c, shown.id, 'user', w.more);
+      fake.add(c, c.current_leaf, 'assistant', w.thirdAnswer, { usage });
+      return c.id;
+    }, { w });
+    await open(versions);
+    await page.hover('.ask-block >> nth=0');
+    await page.mouse.move(700, 300);
+    await shot('10-versions');
+    await page.hover('.reply-block >> nth=0');
+    await page.click('.reply-block >> nth=0 >> [data-action="chats-message-menu"]');
+    await shot('11-message-menu');
+    await page.keyboard.press('Escape');
+    await page.hover('.ask-block >> nth=1');
+    await page.click('.ask-block >> nth=1 >> [data-action="chats-edit"]');
+    await shot('12-edit');
+    await page.keyboard.press('Escape');
+    await page.click('.ask-block >> nth=1 >> [data-action="chats-message-menu"]');
+    await page.click('#chat-menu [data-action="chats-delete-message"]');
+    await page.waitForSelector('.chat-undo');
+    await shot('13-delete-message');
+    await page.click('.chat-undo button');
+    await page.waitForFunction(() => document.querySelectorAll('.ask-block').length === 2);
+    await page.evaluate(() => { fake.fail.chats_import = { code: 'chat_not_accepted', params: { detail: 'not accepted: the import is not a Plinth chat export' } }; });
+    await page.click('[data-action="chats-import"]');
+    await page.waitForSelector('[data-note="import"]');
+    await shot('14-import-failed');
+    await page.click('[data-note="import"]');
+
     await page.click('[data-action="chats-new-temporary"]');
     await page.fill('#chat-in', w.temporary);
     await page.press('#chat-in', 'Enter');
@@ -141,8 +175,8 @@ const at = () => page.evaluate(() => { const e = document.activeElement; return 
 const press = async (...keys) => { for (const k of keys) { await page.keyboard.press(k); await frame(); } return at(); };
 await page.focus('[data-action="chats-new"]');
 const stops = [];
-for (let i = 0; i < 6; i++) { await press('Tab'); await page.waitForTimeout(250); stops.push(await at()); }
-assert.deepEqual(stops.map((s) => s.what), ['chats-new-temporary', 'chat-search', 'chats-open', 'chats-menu', 'SUMMARY', 'chat-suggest'], 'the list is one stop, with its menu');
+for (let i = 0; i < 7; i++) { await press('Tab'); await page.waitForTimeout(250); stops.push(await at()); }
+assert.deepEqual(stops.map((s) => s.what), ['chats-new-temporary', 'chat-search', 'chats-open', 'chats-menu', 'chats-import', 'SUMMARY', 'chat-suggest'], 'the list is one stop, with its menu');
 assert(stops.every((s) => s.ring === 'solid' && s.shown), `every stop is seen: ${JSON.stringify(stops)}`);
 await page.focus('#chat-search');
 const first = await press('ArrowDown'), second = await press('ArrowDown');
@@ -250,11 +284,87 @@ await page.evaluate(async () => {
 });
 await frame();
 assert.deepEqual(await page.evaluate(() => [String(getSelection()), window.field.isConnected, window.field.value]), ['Answer', true, 'typed']);
+/* ---------- a message that something is done to stays where it is ---------- */
+const talk = await page.evaluate(() => {
+  const target = { kind: 'local', model: instanceFixture.library_id, instance_alias: instanceFixture.alias };
+  const c = fake.seed({ title: 'Talk', target, turns: Array.from({ length: 12 }, (_, i) => [`Question ${i}`, `Answer ${i}. ${'More words. '.repeat(40)}`]) });
+  const fifth = [...c.messages.values()][11];
+  // a second version of an answer in the middle, with less below it
+  c.other = fake.add(c, fifth.parent, 'assistant', `Other answer. ${'Fewer. '.repeat(10)}`).id;
+  fake.setLeaf(c, [...c.messages.keys()][23]);
+  return c.id;
+});
+await go(talk);
+await frame();
+/** Brings the message at `i` near the top, and tells where it is. */
+const topOf = (i, scroll) => page.evaluate(([i, scroll]) => {
+  const l = document.querySelector('#chat-list'), n = l.querySelectorAll('.ask-block, .reply-block')[i];
+  if (scroll) l.scrollTop += n.getBoundingClientRect().top - l.getBoundingClientRect().top - 90;
+  return Math.round(n.getBoundingClientRect().top);
+}, [i, scroll]);
+const stays = async (what, i, run) => {
+  const was = await topOf(i, true);
+  await frame();
+  await run();
+  await frame();
+  assert(Math.abs(await topOf(i) - was) <= 1, `${what}: from ${was} to ${await topOf(i)}`);
+};
+const pressIn = async (i, action, item) => {
+  const box = page.locator('#chat-list > :is(.ask-block, .reply-block)').nth(i);
+  await box.hover();
+  await box.locator(`[data-action="${item ? 'chats-message-menu' : action}"]`).first().click();
+  if (item) await page.click(`#chat-menu [data-action="${action}"]`);
+};
+await stays('another version', 11, async () => {
+  await page.locator('#chat-list > .reply-block').nth(5).locator('[data-action="chats-version"]').last().click();
+  await page.waitForFunction(() => document.querySelectorAll('.ask-block').length === 6);
+});
+assert.equal((await at()).what, 'chats-version', 'the focus is on the button beside it');
+await stays('and back', 11, async () => { await page.keyboard.press('Enter'); await page.waitForFunction(() => document.querySelectorAll('.ask-block').length === 12); });
+await stays('deleting', 14, async () => { await pressIn(14, 'chats-delete-message', true); await page.waitForSelector('.chat-undo'); await page.click('.chat-undo button'); await page.waitForFunction(() => document.querySelectorAll('.ask-block').length === 12); });
+await stays('editing', 6, () => pressIn(6, 'chats-edit'));
+await stays('sending the edit', 6, async () => {
+  await page.keyboard.type(' Changed.');
+  await page.keyboard.press('Enter');
+  await page.waitForFunction(() => window.__plinth.S.chat.busy);
+  await page.evaluate((id) => { for (let i = 0; i < 60; i++) fake.delta(id, `Line ${i} of the new answer.\n\n`); }, talk);
+});
+assert((await place()).gap > 200, 'and the answer that is written below does not pull it away');
+await page.evaluate((id) => fake.end(id), talk);
+
+/* ---------- the buttons of a message without a pointer that hovers ---------- */
+const shownIn = (i) => page.evaluate((i) => { const n = document.querySelectorAll('#chat-list > :is(.ask-block, .reply-block)')[i], a = n.querySelector('.msg-actions'); return [getComputedStyle(a).opacity === '1', [...a.querySelectorAll('button')].filter((b) => b.offsetParent).length]; }, i);
+await page.mouse.move(5, 5);
+await page.evaluate(() => document.activeElement.blur());
+await page.waitForTimeout(400);
+assert.deepEqual(await shownIn(1), [false, 3], 'quiet');
+assert.deepEqual(await shownIn(7), [true, 3], 'the last reply has its buttons');
+await page.locator('#chat-list > .reply-block').nth(0).locator('.msg-actions button').first().focus();
+await page.waitForTimeout(400);
+assert.deepEqual(await shownIn(1), [true, 3], 'they come with the focus');
+await page.evaluate(() => document.activeElement.blur());
 await page.emulateMedia({ reducedMotion: 'reduce' });
 assert.equal(await page.evaluate(() => document.querySelector('.chat-app').getAnimations({ subtree: true }).filter((a) => a.effect.getKeyframes().some((k) => k.transform && k.transform !== 'none')).length), 0);
 await page.emulateMedia({ reducedMotion: 'no-preference' });
 u.done();
 await u.browser.close();
+
+/* ---------- a touch screen ---------- */
+const finger = await openUi({ channel, touch: true });
+await finger.page.evaluate(() => {
+  const target = { kind: 'local', model: instanceFixture.library_id, instance_alias: instanceFixture.alias };
+  const { id } = fake.seed({ title: 'Touched', target, turns: [['one', 'a'], ['two', 'b']] });
+  return import('/js/screens/chat/chats.js').then(async (c) => { c.list.loaded = false; await c.more(); await c.open(id); });
+});
+await finger.frame();
+assert.deepEqual(await finger.page.evaluate(() => [...document.querySelectorAll('.msg-actions')].map((a) => getComputedStyle(a).opacity === '1' && [...a.querySelectorAll('button')].filter((b) => b.offsetParent).length)), [1, 1, 1, 3], 'the menu of every message is there, and the last reply has its buttons');
+await finger.page.tap('.reply-block [data-action="chats-message-menu"]');
+await finger.page.tap('#chat-menu [data-action="chats-fork"]');
+await finger.page.waitForFunction(() => document.querySelector('#h-chat').textContent === 'Touched (branch)');
+await finger.page.tap('#chat-rows .chat-row >> nth=1 >> .icon-btn');
+await finger.page.waitForSelector('#chat-menu [data-action="chats-export"]');
+finger.done();
+await finger.browser.close();
 
 /* ---------- speed ---------- */
 // The stand-in backend runs on the same thread, so its own work is measured first and taken off.
