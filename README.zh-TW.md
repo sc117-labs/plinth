@@ -42,7 +42,7 @@ llama.cpp、Strata、PolyStrata、Basalt 都在清單裡。Plinth 會依你的�
 
 ## 資料留在你的電腦裡
 
-模型在你自己的硬體上執行，對話內容也就留在這裡。不用註冊帳號，也沒有遙測。分享給其他裝置的功能預設關閉，需要時再開啟。只有當你用自己的 API 金鑰設定了外部服務，訊息才會離開這台電腦，而且每一則都要你確認。[Plinth 會連到哪些地方（英文）](docs/network-and-privacy.md)
+模型在你自己的硬體上執行，對話內容也就留在這裡。不用註冊帳號，也沒有遙測。分享給其他裝置的功能預設關閉，需要時再開啟。只有當你用自己的 API 金鑰設定了外部服務，並在某個對話中選用它，那個對話才會離開這台電腦。[Plinth 會連到哪些地方（英文）](docs/network-and-privacy.md)
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/home-dark.svg"><img src="docs/readme/home-light.svg" alt="光點在電腦螢幕裡飄動，碰到邊框就彈回來，沒有一個跑出去" width="100%"></picture>
 

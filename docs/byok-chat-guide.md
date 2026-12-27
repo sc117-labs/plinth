@@ -25,12 +25,15 @@ Requests to the service use your account there and **may cost money**.
 
 A service that you add from a conversation is used by that conversation at once.
 
+**Saving the service again**, even with nothing but another model, makes it a new one. If you opened the form from a conversation that was with the service, that conversation goes on with the new one at once. Every other conversation that used the old one asks once, with **Go on with** the host, before it sends anything. A reply that is on its way meanwhile still comes in full from the service it was asked from.
+
 ### Use it
 
 - Press the name of the model at the top and choose the service. You can type another model's name, or press **Get the model list**. The list is asked for only when you press that.
 - Choosing sends nothing, and keeps what you have written and attached.
 - While a conversation goes to the service, a line above the message field says so: **Cloud · the host · what it gets**. With an `http://` address it also says **not encrypted**: anybody between you and the service can read such a request, and the key.
 - **The service gets the whole conversation each time you send**, with the files of its messages. When there are files the line says how many; press it to see their names. Earlier messages for which there is a summary are replaced by the summary.
+- **Summarize earlier messages and continue** sends those messages to the same service, which writes the summary.
 - New conversations begin with the kind you chose last, on this PC or in the cloud.
 - Conversations are saved on this PC like all others.
 
@@ -48,7 +51,7 @@ You can go back to a model on your PC at any time, in the same conversation.
 | Too many requests | Wait a little and try again. |
 | The conversation is longer than the model can read | Begin a new conversation from an earlier message, leave out large files, or choose a model with a longer context. |
 
-The words of the service are shown with each of these. Plinth sends nothing twice by itself. **Stop** ends the reply on your PC, but the service may already have done, and charged for, the work.
+What the service said is shown with most errors. If it repeats your key, Plinth takes the key out. That is done only with errors: a normal answer is shown and saved just as it came. Plinth sends nothing twice by itself. **Stop** ends the reply on your PC, but the service may already have done, and charged for, the work.
 
 Plinth uses the proxy from Settings, or that of Windows. Addresses in your own network are reached directly. Plinth does not follow a redirect, so that the key never goes to another host.
 
@@ -79,12 +82,15 @@ Open the form again and press **Remove**. The service and its key are deleted fr
 
 从某个对话里添加的服务，那个对话会马上用上。
 
+**重新保存服务**后，哪怕只改了模型，也算一个新的服务。如果是从正在用云端服务的对话里打开表单的，那个对话会马上用上新的；其他用过旧服务的对话，要先点一次**继续用**那个主机名，才会再发送。这期间已经发出的消息，仍由发出时的那个服务答完。
+
 ### 使用
 
 - 点顶部的模型名，选择云端服务。可以直接输入别的模型名，也可以点**获取模型列表**；只有点了才会向服务请求列表。
 - 选择本身不发送任何内容，已经写的文字和附件都留着。
 - 对话使用云端服务时，输入框上方一直有一行提示：**云端 · 主机名 · 会发送什么**。地址是 `http://` 时还会写**未加密**：中间经过的人能看到请求内容和密钥。
 - **每次发送，服务都会收到整个对话**，包括消息里的附件。有附件时，这一行会写明几个文件，点开能看到文件名。已经总结过的较早消息，会用总结代替。
+- 点**总结旧消息并继续**时，这些旧消息也会发给同一个服务，由它写总结。
 - 新对话跟着你最近一次选的种类：本机或云端。
 - 对话和其他对话一样保存在这台电脑上。
 
@@ -102,7 +108,7 @@ Open the form again and press **Remove**. The service and its key are deleted fr
 | 请求太频繁 | 稍等一会儿再试。 |
 | 对话超过了模型能读的长度 | 从较早的消息分出新对话、去掉大附件，或换一个上下文更长的模型。 |
 
-每种提示都会附上服务商的原话。Plinth 不会自动重发。点**停止**只是让本机停下，服务那边可能已经处理并计费。
+多数报错会附上服务商的原话；如果里面带有你的密钥，Plinth 会把密钥去掉。只有报错会这样处理，正常的回答照原样显示和保存。Plinth 不会自动重发。点**停止**只是让本机停下，服务那边可能已经处理并计费。
 
 Plinth 使用设置里的代理，没有填就用 Windows 的。内网地址直接连接。Plinth 不跟随跳转，密钥不会被带到别的主机。
 

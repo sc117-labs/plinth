@@ -42,7 +42,7 @@ llama.cpp, Strata, PolyStrata, Basalt를 모두 고를 수 있습니다. Plinth�
 
 ## 데이터는 이 PC에 남습니다
 
-모델이 내 하드웨어에서 돌아가므로 대화 내용도 내 PC에 남습니다. 계정을 만들 필요도, 사용 정보 수집(텔레메트리)도 없습니다. 다른 기기와의 공유는 직접 켜기 전까지 꺼져 있습니다. 메시지가 PC 밖으로 나가는 경우는 내 API 키로 외부 서비스를 설정했을 때뿐이며, 보낼 때마다 확인을 받습니다. [Plinth가 연결하는 곳(영어)](docs/network-and-privacy.md)
+모델이 내 하드웨어에서 돌아가므로 대화 내용도 내 PC에 남습니다. 계정을 만들 필요도, 사용 정보 수집(텔레메트리)도 없습니다. 다른 기기와의 공유는 직접 켜기 전까지 꺼져 있습니다. 대화가 PC 밖으로 나가는 경우는 내 API 키로 외부 서비스를 설정하고 그 대화에서 선택했을 때뿐입니다. [Plinth가 연결하는 곳(영어)](docs/network-and-privacy.md)
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/home-dark.svg"><img src="docs/readme/home-light.svg" alt="점들이 컴퓨터 화면 안을 떠다니다 가장자리에 닿으면 튕겨 나옵니다. 밖으로 나가는 점은 없습니다" width="100%"></picture>
 

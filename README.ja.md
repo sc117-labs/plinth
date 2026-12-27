@@ -42,7 +42,7 @@ llama.cpp、Strata、PolyStrata、Basalt のどれでも選べます。Plinth �
 
 ## データはこのパソコンの中に
 
-モデルは手元のハードウェアで動くので、会話の内容も手元に残ります。アカウント登録もテレメトリもありません。ほかの端末との共有は、自分でオンにするまで無効です。メッセージが外に出るのは、自分の API キーで外部サービスを設定したときだけで、送信のたびに確認が入ります。[Plinth の接続先（英語）](docs/network-and-privacy.md)
+モデルは手元のハードウェアで動くので、会話の内容も手元に残ります。アカウント登録もテレメトリもありません。ほかの端末との共有は、自分でオンにするまで無効です。会話が外に出るのは、自分の API キーで外部サービスを設定し、その会話で選んだときだけです。[Plinth の接続先（英語）](docs/network-and-privacy.md)
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/home-dark.svg"><img src="docs/readme/home-light.svg" alt="パソコンの画面の中を点が漂い、縁に当たると跳ね返ります。外に出る点はありません" width="100%"></picture>
 

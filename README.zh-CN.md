@@ -44,7 +44,7 @@ llama.cpp、Strata、PolyStrata、Basalt 都在列表里。Plinth 按你的显�
 
 ## 你的数据，不出这台电脑
 
-模型在你自己的硬件上跑，聊天内容也就留在这里。不用注册，没有遥测。局域网共享默认关闭，要用才打开。只有你用自己的 API 密钥接了外部服务，消息才会发出去，而且每一条都要你确认。[Plinth 会连哪里](docs/network-and-privacy.zh-CN.md)
+模型在你自己的硬件上跑，聊天内容也就留在这里。不用注册，没有遥测。局域网共享默认关闭，要用才打开。只有你用自己的 API 密钥接了外部服务，并在某个对话里选用它，这个对话才会发出去。[Plinth 会连哪里](docs/network-and-privacy.zh-CN.md)
 
 <picture><source media="(prefers-color-scheme: dark)" srcset="docs/readme/home-dark.svg"><img src="docs/readme/home-light.svg" alt="光点在电脑屏幕里游动，碰到边框就弹回来，一个也没有出去" width="100%"></picture>
 
