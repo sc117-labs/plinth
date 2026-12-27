@@ -3829,7 +3829,7 @@
   "chats.models_cloud": "Cloud service",
   "chats.find_model": "Find a model on this PC",
   "chats.reading_service": "Reading the saved service…",
-  "chats.cloud_none": "Use the API of a provider in the same chat.",
+  "chats.cloud_none": "There is no cloud service yet. Add one to use the API of a provider in the same chat.",
   "chats.add_service": "Add a cloud service",
   "chats.edit_service": "Change the service",
   "chats.other_model_name": "Another model's name",

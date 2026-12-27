@@ -3829,7 +3829,7 @@
   "chats.models_cloud": "云端服务",
   "chats.find_model": "搜索已下载的模型",
   "chats.reading_service": "正在读取保存的服务…",
-  "chats.cloud_none": "在同一个聊天里使用服务商的 API。",
+  "chats.cloud_none": "还没有云端服务。添加后可以在同一个聊天里使用服务商的 API。",
   "chats.add_service": "添加云端服务",
   "chats.edit_service": "修改云端服务",
   "chats.other_model_name": "其他模型的名字",

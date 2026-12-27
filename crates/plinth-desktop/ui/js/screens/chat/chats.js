@@ -370,13 +370,20 @@ export const rename = async (cid, title) => {
 };
 export const pin = async (cid, pinned) => { patch(cid, { ...(await api.chatsPin(cid, pinned)), pinned }); };
 
+const saving = new Set();
+/** Keeps the promise of a command that tells the backend to use the model that runs: it looks which one that is when it gets there. */
+function track(p) { saving.add(p); const done = () => saving.delete(p); p.then(done, done); return p; }
+/** Waits until every conversation has what was chosen for it, or was refused it. */
+export async function chosen() { while (saving.size) await Promise.allSettled(saving); }
+export const isSaving = () => saving.size > 0;
+
 /** Where this conversation goes from now on. Nothing is sent by it. The last choice counts, whichever is answered first. One that is not
  *  made yet is told with its first message. Resolves to whether the last choice was taken. */
 export function choose(v, pick) {
   v.pick = pick;
   v.error = null;
   if (v.cid == null) { changed(); return true; }
-  v.choosing ||= (async () => {
+  v.choosing ||= track((async () => {
     let taken = true;
     while (v.pick) {
       while (v.sending) await v.doing; // a turn that begins names the version, and this makes a new one
@@ -387,7 +394,7 @@ export function choose(v, pick) {
     v.choosing = null;
     changed();
     return taken;
-  })();
+  })());
   changed();
   return v.choosing;
 }
@@ -474,7 +481,7 @@ export async function send(v, text, files = [], typed = true, target = { kind: '
     v.messages.push(user, answer());
     return ask(v, async () => {
       if (v.cid == null) {
-        const c = await api.chatsCreate({ title: titleOf(text, files), target, temporary: v.temporary });
+        const c = await track(api.chatsCreate({ title: titleOf(text, files), target, temporary: v.temporary }));
         if (v.pick === pick) v.pick = null;
         if (unmade === v) unmade = blank();
         sent(v);

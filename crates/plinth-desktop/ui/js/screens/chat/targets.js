@@ -7,7 +7,7 @@ import { api, byokChanges } from '../../api.js';
 import { S, running, subscribe } from '../../store.js';
 import { libraryIdentity, quantOf } from '../../modelidentity.js';
 import { mainEntries, startFile } from '../assets.js';
-import { choose, changed } from './chats.js';
+import { choose, changed, chosen, isSaving } from './chats.js';
 
 /* ---------- the cloud service ---------- */
 
@@ -142,10 +142,14 @@ export function start(v, model) {
   launch.next = launch.now?.key === model.key ? null : model;
   step();
 }
-/** Goes on when the instance has settled. */
+let held = false;
+/** Goes on when the instance has settled. The next model waits until the conversations have what they were given: for the backend that is
+ *  "the model that runs", and this start would change which one it is. Everything is looked at again after the wait. */
 function step() {
   arrive();
-  if (!launch.now && launch.next && !['starting', 'stopping'].includes(S.instance?.state)) {
+  if (launch.next && isSaving()) {
+    if (!held) { held = true; void chosen().then(() => { held = false; step(); }); }
+  } else if (!launch.now && launch.next && !['starting', 'stopping'].includes(S.instance?.state)) {
     const model = launch.next;
     launch.next = null;
     if (!isRunning(model)) void run(model);
@@ -165,7 +169,7 @@ async function run(model) {
   launch.now = model;
   let error = null;
   try {
-    await startFile(model.row, model.file);
+    await startFile(model.row, model.file, chosen);
     if (!isRunning(model)) S.instance = (await api.status()).instance ?? S.instance; // the event may still be on its way
   } catch (e) { error = e; }
   launch.now = null;

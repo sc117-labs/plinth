@@ -1,7 +1,7 @@
 // Downloaded models: what is on disk, where, whether its fingerprint is checked, and how much space is left.
 import { $, esc, ico, toast, go, tabBar, fmtGb, hint, applyVars, mediaLabel, openDlg, closeDlg, errorBlock, redrawKeepFocus, later, confirmDialog, ENGINE_NAME } from '../util.js';
 import { openLastGood, targetEngineFor } from '../lastgood.js';
-import { S, setCurrent, card, instanceBusy, isRunningSelection, serverLibraryRow, currentSaveMessage, realFileName } from '../store.js';
+import { S, setCurrent, card, instanceBusy, isRunningSelection, serverLibraryRow, currentSaveMessage, realFileName, sameSelection } from '../store.js';
 import { api } from '../api.js';
 import { searchFromLibrary } from './models.js';
 import { hfNotices } from './workspace.js';
@@ -538,11 +538,12 @@ export async function useFile(l, w, switching) {
 }
 
 /** Starts one file of a library row, as the Studio would: with the engine it is bound to, its saved parameters and its profile. A
- *  model that runs is stopped by the backend first. Resolves when it runs; the error is that of the start. */
-export async function startFile(l, file) {
+ *  model that runs is stopped by the backend first. `ready` is waited for just before that. Resolves when it runs; the error is that of
+ *  the start. */
+export async function startFile(l, file, ready = async () => {}) {
   const revision = l.revision || null, library_id = revision ? null : (file.id || null);
   if (!revision && !library_id) throw new Error(t('assets.row_not_identified'));
-  const before = S.current;
+  const before = S.current, same = (a, b) => a === b || sameSelection(a, b);
   // the selection of another model would end a download
   const free = () => { if (runActive(S.run)) throw Object.assign(new Error(t('downloads.busy')), { downloading: true }); };
   free();
@@ -550,10 +551,12 @@ export async function startFile(l, file) {
   const preset = S.settings?.presets?.[l.repo]?.[file.name] ?? null;
   const profile = await defaultProfileFor(l.repo, file.name, engine, revision, library_id);
   // the look for the engine can take seconds, and what was chosen in the Studio meanwhile counts
-  if (S.current !== before) throw new Error(t('assets.changed'));
+  if (!same(S.current, before)) throw new Error(t('assets.changed'));
   free();
   const saved = await setCurrent({ repo: l.repo, file: file.name, engine, ...(revision ? { revision } : { library_id }) }, { loadCard: false, report: false });
   if (!saved.ok) throw new Error(currentSaveMessage(saved.error));
+  await ready();
+  if (!same(S.current, saved.selection)) throw new Error(t('assets.changed'));
   await api.switchTo(l.repo, file.name, engine, preset, profile, revision, library_id);
 }
 

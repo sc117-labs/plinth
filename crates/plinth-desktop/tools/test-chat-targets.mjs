@@ -283,6 +283,78 @@ test('another model that is chosen while one starts comes after it; of several t
   assert.equal(why(), null);
 });
 
+test('the next model waits until what the conversations were given is saved', async () => {
+  for (const fails of [false, true]) {
+    const other = await open(TARGET(0)), c = await open(TARGET(0));
+    starts = [];
+    await starting(1);
+    await chats.open(other.id);
+    await settle();
+    await starting(2);
+    const g = gate(), before = c.version;
+    fake.hold.chats_set_target = g.wait;
+    if (fails) fake.fail.chats_set_target = 'chat_store_disk_full';
+    starts[0].runs();
+    await settle();
+    // the events of the instance keep coming meanwhile
+    fake.emit('instance://state', RUNS(1));
+    await settle();
+    assert.deepEqual(starts.map((s) => s.i), [1], '`local` is the model that runs when the backend looks');
+    g.open();
+    await settle();
+    assert.deepEqual(starts.map((s) => s.i), [1, 2], 'once, and also when the choice could not be saved');
+    assert.equal(c.target.model, fails ? TARGET(0).model : TARGET(1).model);
+    assert.equal(c.version - before, fails ? 0 : 1);
+    starts[1].runs();
+    await settle();
+    assert.equal(other.target.model, TARGET(2).model);
+    runs(0);
+    await settle();
+  }
+});
+
+test('a model that is not wanted any more is not started after that wait', async () => {
+  const other = await open(TARGET(0));
+  await open(TARGET(0));
+  await starting(1);
+  await chats.open(other.id);
+  await settle();
+  await starting(2);
+  const g = gate();
+  fake.hold.chats_set_target = g.wait;
+  starts[0].runs();
+  await settle();
+  void pick('chat-pick-running');
+  await settle();
+  g.open();
+  await settle();
+  assert.deepEqual(starts.map((s) => s.i), [1]);
+  assert.equal(other.target.model, TARGET(1).model);
+  assert.equal(why(), null);
+});
+
+test('the running model that is chosen while the engine of another is looked up is saved before that one stops it', async () => {
+  const other = await open(TARGET(2)), c = await open(TARGET(0));
+  const engine = gate(), save = gate();
+  commands.hub_call = () => engine.wait.then(() => ({ status: 404, body: {} }));
+  await starting(1);
+  await chats.open(other.id);
+  await settle();
+  fake.hold.chats_set_target = save.wait;
+  await tap('chat-pick-running');
+  engine.open();
+  await settle();
+  assert.equal(starts.length, 0);
+  save.open();
+  await settle();
+  delete commands.hub_call;
+  assert.equal(starts.length, 1);
+  assert.equal(other.target.model, TARGET(0).model);
+  starts[0].runs();
+  await settle();
+  assert.equal(c.target.model, TARGET(1).model);
+});
+
 test('a start that fails says why in the conversation, and can be tried again', async () => {
   await open(TARGET(0));
   await starting(1);
@@ -309,6 +381,22 @@ test('no model is started while a download goes on, because that would end it', 
   // the model the conversation is with still runs
   await h.say('go on');
   assert.equal(h.calls('chats_send').length, 1);
+  assert.equal(why(), null);
+});
+
+test('settings that are read again during a start do not look like another choice', async () => {
+  S.current = { repo: 'org/Alpha-9B', file: 'alpha-Q4_K_M.gguf', engine: 'llama_cpp' };
+  await open(TARGET(0));
+  const g = gate();
+  commands.hub_call = () => g.wait.then(() => ({ status: 404, body: {} }));
+  await starting(1);
+  S.current = { ...S.current };
+  g.open();
+  await settle();
+  delete commands.hub_call;
+  assert.equal(starts.length, 1);
+  starts[0].runs();
+  await settle();
   assert.equal(why(), null);
 });
 
@@ -540,6 +628,7 @@ test('with no model and no service there is a way to each', async () => {
   S.library = [];
   S.instance = { state: 'stopped' };
   await service(null);
+  assert.match((await panel()).textContent, /There is no cloud service yet/);
   await act('chats-new');
   assert.match(why(), /no model on this PC yet/);
   assert.deepEqual(buttons(), ['Find a model', 'Add a cloud service']);
