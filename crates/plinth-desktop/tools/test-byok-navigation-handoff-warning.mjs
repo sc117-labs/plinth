@@ -34,7 +34,7 @@ const fakeEl = () => ({
 });
 globalThis.document = {
   documentElement: { lang: 'en', style: { setProperty() {} } },
-  hidden: false, addEventListener() {},
+  hidden: false, activeElement: null, addEventListener() {},
   querySelector: () => null, querySelectorAll: () => [], createElement: () => fakeEl(), body: fakeEl(),
 };
 
@@ -93,6 +93,17 @@ const cancelledKey = 'chat.byok_cancelled_after_uncertain';
 
 function decodeHtml(s) {
   return s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&');
+}
+function parseTagAttributes(tag) {
+  const attrs = {};
+  const body = String(tag).replace(/^<\s*[a-zA-Z0-9-]+\b/, '').replace(/\/?>\s*$/, '');
+  const re = /([^\s=<>/]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+  let match;
+  while ((match = re.exec(body))) {
+    const name = match[1].toLowerCase();
+    attrs[name] = match[2] ?? match[3] ?? match[4] ?? '';
+  }
+  return attrs;
 }
 
 function installView() {
@@ -761,9 +772,18 @@ function installPreviewView() {
   let previewButton = null;
   let status = null;
   let statusWrites = 0;
+  let htmlWrites = 0;
+  let notice = null;
+  let closeButton = null;
+  let closeButtonCount = 0;
+  let closeButtonStartTag = null;
+  let heading = null;
+  let localInput = null;
+  const headingFocusCalls = [];
   Object.defineProperty(view, 'innerHTML', {
     get: () => html,
     set: (value) => {
+      htmlWrites += 1;
       html = String(value);
       box = html.includes('id="byok-text"') ? new EventTarget() : null;
       if (box) compose.watchInput(box, () => {});
@@ -790,6 +810,89 @@ function installPreviewView() {
           setAttribute(k, v) { this.attributes[k] = String(v); },
         };
       }
+      const headingMatch = html.match(/<h1\b[^>]*id="h-chat"[^>]*>/);
+      heading = headingMatch ? {
+        attributes: { id: 'h-chat', tabindex: '-1' },
+        focusCalls: [],
+        focus(options) { headingFocusCalls.push(options); document.activeElement = heading; },
+        getAttribute(k) { return this.attributes[k] ?? null; },
+        setAttribute(k, v) { this.attributes[k] = String(v); },
+      } : null;
+      const inputMatch = html.match(/<textarea\b[^>]*id="chat-in"[^>]*>([\s\S]*?)<\/textarea>/);
+      if (inputMatch) {
+        const input = new EventTarget();
+        input.value = decodeHtml(inputMatch[1]);
+        input.selectionStart = 0;
+        input.selectionEnd = 0;
+        localInput = input;
+      } else localInput = null;
+      notice = null;
+      closeButton = null;
+      closeButtonCount = 0;
+      closeButtonStartTag = null;
+      if (html.includes('data-byok-change-prior')) {
+        const start = html.indexOf('<div class="notice" role="status" id="byok-change-prior"');
+        const end = start >= 0 ? html.indexOf('</div>', start) : -1;
+        const noticeHtml = start >= 0 && end >= 0 ? html.slice(start, end + 6) : '';
+        const noticeTag = noticeHtml.match(/^<div\b[^>]*>/);
+        const noticeAttrs = noticeTag ? parseTagAttributes(noticeTag[0]) : {};
+        const self = {
+          dataset: { riskEpoch: Object.prototype.hasOwnProperty.call(noticeAttrs, 'data-risk-epoch') ? noticeAttrs['data-risk-epoch'] : '' },
+          contains(node) { return Boolean(closeButton && node === closeButton); },
+          remove() {
+            if (notice !== self) return;
+            const removeStart = html.indexOf('<div class="notice" role="status" id="byok-change-prior"');
+            if (removeStart >= 0) {
+              const removeEnd = html.indexOf('</div>', removeStart);
+              if (removeEnd >= 0) html = html.slice(0, removeStart) + html.slice(removeEnd + 6);
+            }
+            if (closeButton) {
+              closeButton._attached = false;
+              if (document.activeElement === closeButton) document.activeElement = document.body;
+              closeButton = null;
+            }
+            if (notice === self) notice = null;
+          },
+        };
+        notice = self;
+        // Simulated click delegation only: read the complete rendered start tag inside
+        // this unique reminder and apply the real attribute/disabled/aria-disabled guard
+        // shape before dispatching through the registered action map. Not real main.js
+        // and not a real WebView DOM.
+        const buttonTags = noticeHtml.match(/<button\b[^>]*>/g) || [];
+        closeButtonCount = buttonTags.length;
+        const buttonTag = buttonTags.find((tag) => parseTagAttributes(tag).id === 'byok-change-prior-close') || null;
+        closeButtonStartTag = buttonTag;
+        if (buttonTag) {
+          const attrs = parseTagAttributes(buttonTag);
+          const selfButton = new EventTarget();
+          const dataset = {};
+          if (Object.prototype.hasOwnProperty.call(attrs, 'data-action')) dataset.action = attrs['data-action'];
+          if (Object.prototype.hasOwnProperty.call(attrs, 'data-risk-epoch')) dataset.riskEpoch = attrs['data-risk-epoch'];
+          selfButton.dataset = dataset;
+          selfButton.disabled = Object.prototype.hasOwnProperty.call(attrs, 'disabled');
+          selfButton.type = Object.prototype.hasOwnProperty.call(attrs, 'type') ? attrs.type : 'submit';
+          selfButton._attached = true;
+          selfButton.getAttribute = (name) => {
+            const key = String(name).toLowerCase();
+            return Object.prototype.hasOwnProperty.call(attrs, key) ? attrs[key] : null;
+          };
+          selfButton.closest = (sel) => {
+            if (sel === '[data-byok-change-prior]') return selfButton._attached ? notice : null;
+            if (sel === '[data-action]') return Object.prototype.hasOwnProperty.call(attrs, 'data-action') ? selfButton : null;
+            return null;
+          };
+          selfButton.click = () => {
+            const el = selfButton.closest('[data-action]');
+            if (!el || el.disabled) return;
+            const ariaDisabled = el.getAttribute('aria-disabled');
+            if (ariaDisabled === 'true' && !String(el.dataset.action || '').startsWith('onb-')) return;
+            const act = actions[el.dataset.action];
+            if (typeof act === 'function') act(el, { target: el });
+          };
+          closeButton = selfButton;
+        }
+      }
     },
   });
   view.querySelector = (sel) => {
@@ -797,14 +900,21 @@ function installPreviewView() {
     if (sel === '#byok-review') return button;
     if (sel === '#byok-text') return box;
     if (sel === '#byok-round-preview') return previewButton;
+    if (sel === '#byok-change-prior-close') return closeButton;
+    if (sel === '#h-chat') return heading;
+    if (sel === '#chat-in') return localInput;
     return null;
   };
-  view.contains = (node) => Boolean(node && (node === box || node === button || node === previewButton || node === status));
+  view.querySelectorAll = (sel) => sel === '[data-byok-change-prior]' ? (notice ? [notice] : []) : [];
+  view.contains = (node) => Boolean(node && (node === box || node === button || node === previewButton || node === status || node === notice || node === closeButton || node === heading || node === localInput));
   document.querySelector = (sel) => ({
     '[data-view=chat]': view,
     '#byok-text': box,
     '#byok-review': button,
     '#byok-round-preview': previewButton,
+    '#byok-change-prior-close': closeButton,
+    '#h-chat': heading,
+    '#chat-in': localInput,
   })[sel] || null;
   return {
     view,
@@ -815,6 +925,14 @@ function installPreviewView() {
     get status() { return status; },
     get statusText() { return status?.textContent || ''; },
     get statusWrites() { return statusWrites; },
+    get htmlWrites() { return htmlWrites; },
+    get heading() { return heading; },
+    get headingFocusCalls() { return headingFocusCalls; },
+    get closeButton() { return closeButton; },
+    get closeButtonCount() { return closeButtonCount; },
+    get closeButtonStartTag() { return closeButtonStartTag; },
+    get notice() { return notice; },
+    get localInput() { return localInput; },
   };
 }
 
@@ -1635,5 +1753,802 @@ test('third attempt Stop and pre-ticket not-sent preserve only genuine earlier u
     }
   } finally {
     bridge.invoke = originalInvoke;
+  }
+});
+
+const countText = (text, needle) => text.split(needle).length - 1;
+
+function configureState(kind, lang, review, cancel) {
+  const state = { prepares: [], reviews: [], cancels: [], current: profileA, ticket: `ticket-cfg-${kind}-${lang}` };
+  handler = async (cmd, req) => {
+    if (cmd === 'byok_get' || cmd === 'byok_check_target') return state.current;
+    if (cmd === 'byok_prepare_turn') { state.prepares.push(req.text); return state.ticket; }
+    if (cmd === 'byok_review_turn') { state.reviews.push(req.id); return review.promise; }
+    if (cmd === 'byok_cancel_turn') { state.cancels.push(req.id); return cancel.promise; }
+    if (cmd === 'byok_save') throw 'byok_stale';
+    if (cmd === 'byok_delete') throw 'byok_request_failed';
+    throw new Error('unexpected bridge call ' + cmd);
+  };
+  return state;
+}
+
+async function configureFailureToLocal(lang, kind, active, state, review, cancel, oldDraft) {
+  await flush();
+  typeInBox(active, oldDraft);
+  active.button.click();
+  await flush();
+  assert.deepEqual(state.reviews, [state.ticket]);
+  chat.destroy();
+  await flush();
+  assert.deepEqual(state.cancels, [state.ticket]);
+  let changes = 0;
+  const onChange = () => { changes += 1; };
+  byokChanges.addEventListener('change', onChange);
+  try {
+    if (kind === 'save') await assert.rejects(apiModule.api.saveByok({ baseUrl: profileA.baseUrl, model: profileA.model, apiKey: 'synthetic-config-key', previousRef: profileA.keyRef }));
+    else await assert.rejects(apiModule.api.deleteByok(profileA.keyRef));
+  } finally {
+    byokChanges.removeEventListener('change', onChange);
+  }
+  assert.equal(changes, 2, `${lang}/${kind}: one mutation emits exactly two change events`);
+  const command = kind === 'save' ? 'byok_save' : 'byok_delete';
+  const other = kind === 'save' ? 'byok_delete' : 'byok_save';
+  assert.equal(calls.filter(([cmd]) => cmd === command).length, 1, `${lang}/${kind}: actual ${kind} command called once`);
+  assert.equal(calls.filter(([cmd]) => cmd === other).length, 0, `${lang}/${kind}: other mutation command not called`);
+  await actions['chat-local']();
+  await flush();
+  return state;
+}
+
+test('configuration save and delete failures keep one anonymous local reminder without old content or preview attachment', async () => {
+  const oldKeys = ['chat.turn_stopped', 'chat.turn_discarded', 'chat.byok_prior_uncertain', 'chat.byok_cancelled_after_uncertain'];
+  for (const lang of ['en', 'zh-CN']) {
+    for (const kind of ['save', 'delete']) {
+      resetFixture();
+      const cat = lang === 'en' ? en : zh;
+      const oldDraft = `CONFIG-${lang}-${kind}-OLD-DRAFT-MUST-NOT-RETURN`;
+      const review = deferred(), cancel = deferred();
+      const state = configureState(kind, lang, review, cancel);
+      const active = await openPreviewView(lang, handler);
+      await configureFailureToLocal(lang, kind, active, state, review, cancel, oldDraft);
+      const reminder = cat['chat.byok_change_prior'];
+      assert.equal(countText(active.html, 'data-byok-change-prior'), 1, `${lang}/${kind}: exactly one anonymous reminder node`);
+      assert.equal(countText(active.html, reminder), 1, `${lang}/${kind}: exactly one anonymous reminder text`);
+      for (const key of oldKeys) assert.equal(active.html.includes(cat[key]), false, `${lang}/${kind}: old warning key absent ${key}`);
+      assert.equal(active.html.includes(oldDraft), false, `${lang}/${kind}: old external draft absent`);
+      assert.equal(active.html.includes('route-a.invalid'), false, `${lang}/${kind}: old base absent`);
+      assert.equal(active.html.includes('Model-Route-A'), false, `${lang}/${kind}: old model absent`);
+      assertLocalUntouched(`${lang}/${kind} after settings failure`);
+      const writesAfterReturn = active.htmlWrites;
+      byokChanges.dispatchEvent(new Event('change'));
+      await flush();
+      assert.equal(active.htmlWrites, writesAfterReturn, `${lang}/${kind}: repeated change does not redraw local`);
+      assert.equal(countText(active.html, 'data-byok-change-prior'), 1, `${lang}/${kind}: repeated change does not duplicate reminder`);
+      const beforeCalls = calls.length;
+      const beforePrepares = state.prepares.length, beforeReviews = state.reviews.length, beforeCancels = state.cancels.length;
+      state.current = profileB;
+      await actions['chat-byok']();
+      await flush();
+      assert.match(active.html, /route-b\.invalid\/v1/, `${lang}/${kind}: new target shown`);
+      assert.equal(active.html.includes(reminder), false, `${lang}/${kind}: reminder hidden in BYOK preview`);
+      assert.equal(countText(active.html, 'data-byok-change-prior'), 0, `${lang}/${kind}: no reminder node in preview`);
+      for (const key of oldKeys) assert.equal(active.html.includes(cat[key]), false, `${lang}/${kind}: preview old key absent ${key}`);
+      assert.equal(active.statusText, '', `${lang}/${kind}: preview turn status clean`);
+      assert.equal(active.box.value, '', `${lang}/${kind}: preview draft empty`);
+      assert.equal(active.html.includes('route-a.invalid'), false, `${lang}/${kind}: old target absent in preview`);
+      assert.equal(active.html.includes('Model-Route-A'), false, `${lang}/${kind}: old model absent in preview`);
+      assert.equal(active.html.includes(oldDraft), false, `${lang}/${kind}: old draft absent in preview`);
+      assert.equal(state.prepares.length, beforePrepares, `${lang}/${kind}: no automatic prepare retry`);
+      assert.equal(state.reviews.length, beforeReviews, `${lang}/${kind}: no automatic review retry`);
+      assert.equal(state.cancels.length, beforeCancels, `${lang}/${kind}: no extra cancel call`);
+      assert.equal(calls.length, beforeCalls + 2, `${lang}/${kind}: preview only reads and checks new target`);
+      await actions['chat-local']();
+      await flush();
+      assert.equal(countText(active.html, 'data-byok-change-prior'), 1, `${lang}/${kind}: reminder returns in local chat`);
+      assert.equal(countText(active.html, reminder), 1, `${lang}/${kind}: reminder text stays single in local chat`);
+      assertLocalUntouched(`${lang}/${kind} after preview return`);
+      cancel.resolve(false);
+      review.resolve('LATE CONFIG FAILURE ANSWER MUST NOT SURFACE');
+      await flush();
+      assert.equal(active.html.includes('LATE CONFIG FAILURE ANSWER MUST NOT SURFACE'), false);
+    }
+  }
+});
+
+test('same-ticket cancel false clears only its anonymous source while earlier independent risk remains', async () => {
+  resetFixture();
+  const laterReview = deferred(), laterCancel = deferred();
+  const state = { prepares: [], reviews: [], cancels: [], tickets: ['ticket-earlier', 'ticket-later'], current: profileA };
+  handler = async (cmd, req) => {
+    if (cmd === 'byok_get' || cmd === 'byok_check_target') return state.current;
+    if (cmd === 'byok_prepare_turn') { state.prepares.push(req.text); return state.tickets[state.prepares.length - 1]; }
+    if (cmd === 'byok_review_turn') {
+      state.reviews.push(req.id);
+      if (req.id === 'ticket-earlier') throw 'byok_after_handoff';
+      return laterReview.promise;
+    }
+    if (cmd === 'byok_cancel_turn') { state.cancels.push(req.id); return laterCancel.promise; }
+    if (cmd === 'byok_save') throw 'byok_failed';
+    throw new Error('unexpected bridge call ' + cmd);
+  };
+  const active = await openPreviewView('en', handler);
+  await flush();
+  typeInBox(active, 'EARLIER-UNCERTAIN-CONFIG-DRAFT');
+  active.button.click();
+  await flush();
+  assert.equal(active.statusText.includes(en['chat.turn_discarded']), true, 'earlier uncertainty established');
+  typeInBox(active, 'LATER-PENDING-CONFIG-DRAFT');
+  active.button.click();
+  await flush();
+  assert.deepEqual(state.prepares, ['EARLIER-UNCERTAIN-CONFIG-DRAFT', 'LATER-PENDING-CONFIG-DRAFT']);
+  assert.deepEqual(state.reviews, ['ticket-earlier', 'ticket-later']);
+  chat.destroy();
+  await flush();
+  assert.deepEqual(state.cancels, ['ticket-later']);
+  await assert.rejects(apiModule.api.saveByok({ baseUrl: profileA.baseUrl, model: profileA.model, apiKey: 'synthetic-config-key', previousRef: profileA.keyRef }));
+  await actions['chat-local']();
+  await flush();
+  assert.equal(countText(active.html, 'data-byok-change-prior'), 1);
+  assert.equal(countText(active.html, en['chat.byok_change_prior']), 1);
+  const writesBeforeReceipt = active.htmlWrites;
+  const callsBeforeReceipt = calls.length;
+  laterCancel.resolve(false);
+  await flush();
+  assert.equal(countText(active.html, 'data-byok-change-prior'), 1, 'earlier independent source keeps reminder after newer ticket false');
+  assert.equal(countText(active.html, en['chat.byok_change_prior']), 1);
+  assert.equal(active.htmlWrites, writesBeforeReceipt, 'retaining reminder does not redraw local chat');
+  assert.equal(calls.length, callsBeforeReceipt, 'cancel receipt makes no bridge call');
+  assert.equal(active.html.includes('EARLIER-UNCERTAIN-CONFIG-DRAFT'), false);
+  assert.equal(active.html.includes('LATER-PENDING-CONFIG-DRAFT'), false);
+  assertLocalUntouched('earlier source retained');
+  laterReview.resolve('LATE EARLIER-RISK REPLY MUST NOT SURFACE');
+  await flush();
+  assert.equal(active.html.includes('LATE EARLIER-RISK REPLY MUST NOT SURFACE'), false);
+  assert.equal(countText(active.html, 'data-byok-change-prior'), 1);
+  assert.equal(calls.length, callsBeforeReceipt, 'late reply makes no bridge call');
+});
+
+// Synthetic bridge timing: both tickets are staged and both false receipts are held in JS
+// while the test chooses their delivery order; this does not infer unsent from a stale ticket.
+test('earlier and later same-ticket cancel false receipts clear only their own anonymous source in either order', async () => {
+  for (const order of ['earlier-first', 'later-first']) {
+    resetFixture();
+    const reviews = { one: deferred(), two: deferred() };
+    const cancels = { one: deferred(), two: deferred() };
+    const state = { prepares: [], reviews: [], cancels: [], tickets: ['ticket-one', 'ticket-two'], current: profileA };
+    handler = async (cmd, req) => {
+      if (cmd === 'byok_get' || cmd === 'byok_check_target') return state.current;
+      if (cmd === 'byok_prepare_turn') { state.prepares.push(req.text); return state.tickets[state.prepares.length - 1]; }
+      if (cmd === 'byok_review_turn') {
+        state.reviews.push(req.id);
+        if (req.id === 'ticket-one') return reviews.one.promise;
+        if (req.id === 'ticket-two') return reviews.two.promise;
+        throw new Error('unexpected ticket ' + req.id);
+      }
+      if (cmd === 'byok_cancel_turn') {
+        state.cancels.push(req.id);
+        if (req.id === 'ticket-one') return cancels.one.promise;
+        if (req.id === 'ticket-two') return cancels.two.promise;
+        throw new Error('unexpected ticket ' + req.id);
+      }
+      if (cmd === 'byok_save') throw 'byok_failed';
+      throw new Error('unexpected bridge call ' + cmd);
+    };
+    const active = await openPreviewView('en', handler);
+    await flush();
+    const firstDraft = `ORDER-${order}-FIRST-DRAFT`;
+    const secondDraft = `ORDER-${order}-SECOND-DRAFT`;
+    typeInBox(active, firstDraft);
+    active.button.click();
+    await flush();
+    assert.deepEqual(state.reviews, ['ticket-one']);
+    chat.destroy();
+    await flush();
+    assert.deepEqual(state.cancels, ['ticket-one']);
+    await actions['chat-byok']();
+    await flush();
+    assert.equal(active.statusText.includes(en['chat.turn_stopped']), true, `${order}: first pending warning restored`);
+    typeInBox(active, secondDraft);
+    active.button.click();
+    await flush();
+    assert.deepEqual(state.reviews, ['ticket-one', 'ticket-two']);
+    chat.destroy();
+    await flush();
+    assert.deepEqual(state.cancels, ['ticket-one', 'ticket-two']);
+    await assert.rejects(apiModule.api.saveByok({ baseUrl: profileA.baseUrl, model: profileA.model, apiKey: 'synthetic-config-key', previousRef: profileA.keyRef }));
+    await actions['chat-local']();
+    await flush();
+    assert.equal(countText(active.html, 'data-byok-change-prior'), 1, `${order}: one reminder for two sources`);
+    const writesBeforeReceipts = active.htmlWrites;
+    const callsBeforeReceipts = calls.length;
+    const first = order === 'earlier-first' ? 'one' : 'two';
+    const second = first === 'one' ? 'two' : 'one';
+    cancels[first].resolve(false);
+    await flush();
+    assert.equal(countText(active.html, 'data-byok-change-prior'), 1, `${order}: first false leaves the other source active`);
+    assert.equal(active.htmlWrites, writesBeforeReceipts, `${order}: first false does not redraw local`);
+    cancels[second].resolve(false);
+    await flush();
+    assert.equal(active.html.includes(en['chat.byok_change_prior']), false, `${order}: second false clears remaining reminder`);
+    assert.equal(countText(active.html, 'data-byok-change-prior'), 0);
+    assert.equal(active.htmlWrites, writesBeforeReceipts, `${order}: both receipts update dedicated node without full redraw`);
+    assert.equal(calls.length, callsBeforeReceipts, `${order}: cancel receipts make no bridge calls`);
+    assert.equal(active.html.includes(firstDraft), false, `${order}: first draft absent`);
+    assert.equal(active.html.includes(secondDraft), false, `${order}: second draft absent`);
+    assertLocalUntouched('two-token ' + order);
+    reviews.one.resolve('LATE-ONE-' + order);
+    reviews.two.resolve('LATE-TWO-' + order);
+    await flush();
+    assert.equal(active.html.includes('LATE-ONE-' + order), false);
+    assert.equal(active.html.includes('LATE-TWO-' + order), false);
+    assert.equal(countText(active.html, 'data-byok-change-prior'), 0, `${order}: late replies do not revive reminder`);
+    assert.equal(calls.length, callsBeforeReceipts, `${order}: late replies make no bridge calls`);
+  }
+});
+
+test('same-ticket cancel false clears anonymous reminder live without redraw or late answer revival', async () => {
+  resetFixture();
+  const review = deferred(), cancel = deferred();
+  const state = { prepares: [], reviews: [], cancels: [], current: profileA, ticket: 'ticket-live-clear' };
+  handler = async (cmd, req) => {
+    if (cmd === 'byok_get' || cmd === 'byok_check_target') return state.current;
+    if (cmd === 'byok_prepare_turn') { state.prepares.push(req.text); return state.ticket; }
+    if (cmd === 'byok_review_turn') { state.reviews.push(req.id); return review.promise; }
+    if (cmd === 'byok_cancel_turn') { state.cancels.push(req.id); return cancel.promise; }
+    if (cmd === 'byok_save') throw 'byok_failed';
+    throw new Error('unexpected bridge call ' + cmd);
+  };
+  const active = await openPreviewView('en', handler);
+  await flush();
+  typeInBox(active, 'CONFIG-LIVE-CLEAR-DRAFT');
+  active.button.click();
+  await flush();
+  chat.destroy();
+  await flush();
+  await assert.rejects(apiModule.api.saveByok({ baseUrl: profileA.baseUrl, model: profileA.model, apiKey: 'synthetic-config-key', previousRef: profileA.keyRef }));
+  await actions['chat-local']();
+  await flush();
+  assert.equal(countText(active.html, 'data-byok-change-prior'), 1);
+  const writesBeforeReceipt = active.htmlWrites;
+  const callsBeforeReceipt = calls.length;
+  cancel.resolve(false);
+  await flush();
+  assert.equal(active.html.includes(en['chat.byok_change_prior']), false, 'same-ticket false clears reminder live');
+  assert.equal(countText(active.html, 'data-byok-change-prior'), 0);
+  assert.equal(active.htmlWrites, writesBeforeReceipt, 'same-ticket clear updates dedicated node without full redraw');
+  assert.equal(calls.length, callsBeforeReceipt, 'cancel receipt makes no bridge call');
+  assertLocalUntouched('same-ticket live clear');
+  assert.equal(active.html.includes('CONFIG-LIVE-CLEAR-DRAFT'), false);
+  review.resolve('LATE AFTER LIVE CLEAR MUST NOT SURFACE');
+  await flush();
+  assert.equal(active.html.includes('LATE AFTER LIVE CLEAR MUST NOT SURFACE'), false);
+  assert.equal(active.html.includes(en['chat.byok_change_prior']), false, 'late reply does not revive reminder');
+  assert.equal(calls.length, callsBeforeReceipt, 'late reply makes no bridge call');
+});
+
+test('Clear conversation removes anonymous reminder and late receipts or config events do not revive it', async () => {
+  resetFixture();
+  const review = deferred(), cancel = deferred();
+  const state = { prepares: [], reviews: [], cancels: [], current: profileA, ticket: 'ticket-clear-all' };
+  handler = async (cmd, req) => {
+    if (cmd === 'byok_get' || cmd === 'byok_check_target') return state.current;
+    if (cmd === 'byok_prepare_turn') { state.prepares.push(req.text); return state.ticket; }
+    if (cmd === 'byok_review_turn') { state.reviews.push(req.id); return review.promise; }
+    if (cmd === 'byok_cancel_turn') { state.cancels.push(req.id); return cancel.promise; }
+    if (cmd === 'byok_save') throw 'byok_failed';
+    throw new Error('unexpected bridge call ' + cmd);
+  };
+  const active = await openPreviewView('en', handler);
+  await flush();
+  typeInBox(active, 'CONFIG-CLEAR-ALL-DRAFT');
+  active.button.click();
+  await flush();
+  chat.destroy();
+  await flush();
+  await assert.rejects(apiModule.api.saveByok({ baseUrl: profileA.baseUrl, model: profileA.model, apiKey: 'synthetic-config-key', previousRef: profileA.keyRef }));
+  await actions['chat-local']();
+  await flush();
+  assert.equal(countText(active.html, 'data-byok-change-prior'), 1);
+  await actions['chat-clear']();
+  await flush();
+  assert.equal(active.html.includes(en['chat.byok_change_prior']), false, 'Clear conversation removes reminder');
+  assert.equal(countText(active.html, 'data-byok-change-prior'), 0);
+  assert.equal(chat.draftText(), '', 'Clear conversation clears local draft');
+  assert.deepEqual(S.chat.messages, [], 'Clear conversation clears local history');
+  assert.equal(active.html.includes('LOCAL-HISTORY-MUST-STAY-OUTSIDE'), false);
+  assert.equal(active.html.includes('CONFIG-CLEAR-ALL-DRAFT'), false);
+  const callsBeforeLate = calls.length;
+  const writesAfterClear = active.htmlWrites;
+  cancel.resolve(false);
+  review.resolve('LATE AFTER CLEAR MUST NOT SURFACE');
+  byokChanges.dispatchEvent(new Event('change'));
+  await flush();
+  assert.equal(active.html.includes(en['chat.byok_change_prior']), false, 'late events do not revive reminder');
+  assert.equal(countText(active.html, 'data-byok-change-prior'), 0);
+  assert.equal(chat.draftText(), '', 'late events do not restore local draft');
+  assert.deepEqual(S.chat.messages, [], 'late events do not restore local history');
+  assert.equal(active.html.includes('LATE AFTER CLEAR MUST NOT SURFACE'), false);
+  assert.equal(calls.length, callsBeforeLate, 'late receipts and config event make no bridge call');
+  assert.equal(active.htmlWrites, writesAfterClear, 'late events do not redraw local chat');
+});
+
+// Synthetic bridge timing: refusal/cancel RPCs may already have completed on the backend;
+// the deferred cancel promises hold only the JS receipt callbacks. A reused or expired ticket
+// that rejects stale is never treated as proof that the request was not sent.
+test('Stop and reachable recheck keep source identity across config change until all sources resolve', async () => {
+  for (const mode of ['stop', 'recheck']) {
+    for (const bResult of ['false', 'true', 'stale']) {
+      resetFixture();
+      const reviewA = deferred(), reviewB = deferred();
+      const cancelA = deferred(), cancelB = deferred();
+      const checkGate = deferred();
+      let gatedChecks = 0;
+      const state = { prepares: [], reviews: [], cancels: [], current: profileA, tickets: ['ticket-A', 'ticket-B'] };
+      handler = async (cmd, req) => {
+        if (cmd === 'byok_get') return state.current;
+        if (cmd === 'byok_check_target') {
+          if (mode === 'recheck' && state.reviews.includes('ticket-B') && gatedChecks === 0) {
+            gatedChecks += 1;
+            return checkGate.promise;
+          }
+          return state.current;
+        }
+        if (cmd === 'byok_prepare_turn') {
+          state.prepares.push(req.text);
+          return state.tickets[state.prepares.length - 1];
+        }
+        if (cmd === 'byok_review_turn') {
+          state.reviews.push(req.id);
+          if (req.id === 'ticket-A') return reviewA.promise;
+          if (req.id === 'ticket-B') return reviewB.promise;
+          throw new Error('unexpected ticket ' + req.id);
+        }
+        if (cmd === 'byok_cancel_turn') {
+          state.cancels.push(req.id);
+          if (req.id === 'ticket-A') return cancelA.promise;
+          if (req.id === 'ticket-B') return cancelB.promise;
+          throw new Error('unexpected ticket ' + req.id);
+        }
+        if (cmd === 'byok_save') throw 'byok_failed';
+        throw new Error('unexpected bridge call ' + cmd);
+      };
+      const active = await openPreviewView('en', handler);
+      await flush();
+      const draftA = `DUAL-${mode}-${bResult}-A-OLD-DRAFT`;
+      const draftB = `DUAL-${mode}-${bResult}-B-OLD-DRAFT`;
+      typeInBox(active, draftA);
+      active.button.click();
+      await flush();
+      assert.deepEqual(state.reviews, ['ticket-A']);
+      chat.destroy();
+      await flush();
+      assert.deepEqual(state.cancels, ['ticket-A']);
+      await actions['chat-byok']();
+      await flush();
+      assert.equal(active.statusText.includes(en['chat.turn_stopped']), true, `${mode}/${bResult}: A warning restored on same target`);
+      typeInBox(active, draftB);
+      active.button.click();
+      await flush();
+      assert.deepEqual(state.prepares, [draftA, draftB]);
+      assert.deepEqual(state.reviews, ['ticket-A', 'ticket-B']);
+      let recheckPromise = null;
+      if (mode === 'stop') {
+        active.button.click();
+        await flush();
+        assert.deepEqual(state.cancels, ['ticket-A', 'ticket-B']);
+        assert.equal(active.statusText.includes(en['chat.turn_stopped']), true, `${mode}/${bResult}: B Stop warning active`);
+      } else {
+        recheckPromise = actions['chat-byok']();
+        await flush();
+        assert.deepEqual(state.cancels, ['ticket-A', 'ticket-B']);
+        assert.equal(gatedChecks, 1, `${mode}/${bResult}: recheck entered checking before receipts`);
+      }
+      chat.destroy();
+      await flush();
+      await assert.rejects(apiModule.api.saveByok({ baseUrl: profileA.baseUrl, model: profileA.model, apiKey: 'synthetic-config-key', previousRef: profileA.keyRef }));
+      await actions['chat-local']();
+      await flush();
+      assert.equal(countText(active.html, 'data-byok-change-prior'), 1, `${mode}/${bResult}: one anonymous reminder after config change`);
+      assert.equal(countText(active.html, en['chat.byok_change_prior']), 1);
+      assert.equal(active.html.includes(draftA), false, `${mode}/${bResult}: A draft absent`);
+      assert.equal(active.html.includes(draftB), false, `${mode}/${bResult}: B draft absent`);
+      assertLocalUntouched(`${mode}/${bResult} after config change`);
+      const writesBeforeReceipts = active.htmlWrites;
+      const callsBeforeReceipts = calls.length;
+      if (bResult === 'false') cancelB.resolve(false);
+      else if (bResult === 'true') cancelB.resolve(true);
+      else cancelB.reject('byok_stale');
+      await flush();
+      assert.equal(countText(active.html, 'data-byok-change-prior'), 1, `${mode}/${bResult}: B receipt leaves earlier A source active`);
+      assert.equal(active.htmlWrites, writesBeforeReceipts, `${mode}/${bResult}: B receipt does not redraw local`);
+      assert.equal(calls.length, callsBeforeReceipts, `${mode}/${bResult}: B receipt makes no bridge call`);
+      cancelA.resolve(false);
+      await flush();
+      if (bResult === 'false') {
+        assert.equal(active.html.includes(en['chat.byok_change_prior']), false, `${mode}/${bResult}: A false clears final reminder`);
+        assert.equal(countText(active.html, 'data-byok-change-prior'), 0);
+      } else {
+        assert.equal(countText(active.html, 'data-byok-change-prior'), 1, `${mode}/${bResult}: B true or stale keeps conservative reminder after A false`);
+        assert.equal(active.html.includes(en['chat.byok_change_prior']), true);
+      }
+      assert.equal(active.htmlWrites, writesBeforeReceipts, `${mode}/${bResult}: receipts update dedicated node without full redraw`);
+      assert.equal(calls.length, callsBeforeReceipts, `${mode}/${bResult}: receipts make no extra bridge calls`);
+      assert.equal(active.html.includes(draftA), false);
+      assert.equal(active.html.includes(draftB), false);
+      const expectedAfter = bResult === 'false' ? 0 : 1;
+      await actions['chat-local']();
+      await flush();
+      assert.equal(countText(active.html, 'data-byok-change-prior'), expectedAfter, `${mode}/${bResult}: local re-entry preserves cleared or uncleared state`);
+      await actions['chat-byok']();
+      await flush();
+      assert.equal(active.html.includes(en['chat.byok_change_prior']), false, `${mode}/${bResult}: preview hides reminder`);
+      await actions['chat-local']();
+      await flush();
+      assert.equal(countText(active.html, 'data-byok-change-prior'), expectedAfter, `${mode}/${bResult}: returning local keeps state`);
+      if (mode === 'recheck') {
+        checkGate.resolve(profileA);
+        await flush();
+        await recheckPromise;
+        await flush();
+      }
+      reviewA.resolve(`DUAL-${mode}-${bResult}-LATE-A-ANSWER`);
+      reviewB.resolve(`DUAL-${mode}-${bResult}-LATE-B-ANSWER`);
+      await flush();
+      assert.equal(active.html.includes(`DUAL-${mode}-${bResult}-LATE-A-ANSWER`), false);
+      assert.equal(active.html.includes(`DUAL-${mode}-${bResult}-LATE-B-ANSWER`), false);
+      assert.equal(countText(active.html, 'data-byok-change-prior'), expectedAfter, `${mode}/${bResult}: late replies do not revive or clear reminder`);
+      assertLocalUntouched(`${mode}/${bResult} final`);
+    }
+  }
+});
+
+// Synthetic bridge timing: A cancel already completed on the backend and returned false;
+// only its JS receipt promise is delayed. B then read the next version and prepared
+// successfully. A parallel B cancel rejecting stale is not proof of not sent, so only
+// the explicit same-ticket review result byok_cancelled clears B's matching source.
+test('explicit cancelled review clears only its matching anonymous source despite parallel stale cancel', async () => {
+  for (const order of ['review-cancel-first', 'stale-cancel-first']) {
+    resetFixture();
+    const reviewA = deferred(), reviewB = deferred();
+    const cancelA = deferred(), cancelB = deferred();
+    const state = { prepares: [], reviews: [], cancels: [], current: profileA, tickets: ['ticket-A', 'ticket-B'] };
+    handler = async (cmd, req) => {
+      if (cmd === 'byok_get' || cmd === 'byok_check_target') return state.current;
+      if (cmd === 'byok_prepare_turn') {
+        state.prepares.push(req.text);
+        return state.tickets[state.prepares.length - 1];
+      }
+      if (cmd === 'byok_review_turn') {
+        state.reviews.push(req.id);
+        if (req.id === 'ticket-A') return reviewA.promise;
+        if (req.id === 'ticket-B') return reviewB.promise;
+        throw new Error('unexpected ticket ' + req.id);
+      }
+      if (cmd === 'byok_cancel_turn') {
+        state.cancels.push(req.id);
+        if (req.id === 'ticket-A') return cancelA.promise;
+        if (req.id === 'ticket-B') return cancelB.promise;
+        throw new Error('unexpected ticket ' + req.id);
+      }
+      if (cmd === 'byok_save') throw 'byok_failed';
+      throw new Error('unexpected bridge call ' + cmd);
+    };
+    const active = await openPreviewView('en', handler);
+    await flush();
+    const draftA = `EXPLICIT-${order}-A-OLD-DRAFT`;
+    const draftB = `EXPLICIT-${order}-B-OLD-DRAFT`;
+    typeInBox(active, draftA);
+    active.button.click();
+    await flush();
+    assert.deepEqual(state.reviews, ['ticket-A']);
+    chat.destroy();
+    await flush();
+    assert.deepEqual(state.cancels, ['ticket-A']);
+    await actions['chat-byok']();
+    await flush();
+    typeInBox(active, draftB);
+    active.button.click();
+    await flush();
+    assert.deepEqual(state.reviews, ['ticket-A', 'ticket-B']);
+    chat.destroy();
+    await flush();
+    assert.deepEqual(state.cancels, ['ticket-A', 'ticket-B']);
+    await assert.rejects(apiModule.api.saveByok({ baseUrl: profileA.baseUrl, model: profileA.model, apiKey: 'synthetic-config-key', previousRef: profileA.keyRef }));
+    await actions['chat-local']();
+    await flush();
+    assert.equal(countText(active.html, 'data-byok-change-prior'), 1, `${order}: two anonymous sources before receipts`);
+    const writesBeforeReceipts = active.htmlWrites;
+    const callsBeforeReceipts = calls.length;
+    if (order === 'review-cancel-first') {
+      reviewB.reject('byok_cancelled');
+      await flush();
+      assert.equal(countText(active.html, 'data-byok-change-prior'), 1, `${order}: explicit cancelled clears only B source, A remains`);
+      assert.equal(active.htmlWrites, writesBeforeReceipts, `${order}: explicit cancelled keeps dedicated node`);
+      cancelB.reject('byok_stale');
+      await flush();
+      assert.equal(countText(active.html, 'data-byok-change-prior'), 1, `${order}: later stale cancel cannot revive B or add identityless hard`);
+      cancelA.resolve(false);
+      await flush();
+      assert.equal(active.html.includes(en['chat.byok_change_prior']), false, `${order}: A false clears final anonymous reminder`);
+      assert.equal(countText(active.html, 'data-byok-change-prior'), 0);
+      assert.equal(active.htmlWrites, writesBeforeReceipts, `${order}: final source clears dedicated node only`);
+      assert.equal(calls.length, callsBeforeReceipts, `${order}: final receipt makes no bridge calls`);
+    } else {
+      cancelB.reject('byok_stale');
+      await flush();
+      assert.equal(countText(active.html, 'data-byok-change-prior'), 1, `${order}: stale cancel alone preserves conservative reminder`);
+      cancelA.resolve(false);
+      await flush();
+      assert.equal(countText(active.html, 'data-byok-change-prior'), 1, `${order}: A false first keeps the stale B source visible`);
+      assert.equal(active.html.includes(en['chat.byok_change_prior']), true, `${order}: B unknown source still shows local reminder`);
+      assert.equal(active.htmlWrites, writesBeforeReceipts, `${order}: A false without clearing B does not redraw local`);
+      assert.equal(calls.length, callsBeforeReceipts, `${order}: A false without clearing B makes no bridge calls`);
+      reviewB.reject('byok_cancelled');
+      await flush();
+      assert.equal(active.html.includes(en['chat.byok_change_prior']), false, `${order}: later explicit cancelled clears only B source`);
+      assert.equal(countText(active.html, 'data-byok-change-prior'), 0);
+      assert.equal(active.htmlWrites, writesBeforeReceipts, `${order}: final source clears dedicated node only`);
+      assert.equal(calls.length, callsBeforeReceipts, `${order}: final receipt makes no bridge calls`);
+    }
+    assert.equal(active.htmlWrites, writesBeforeReceipts, `${order}: matching source receipts do not full redraw`);
+    assert.equal(calls.length, callsBeforeReceipts, `${order}: receipts make no bridge calls`);
+    assert.equal(active.html.includes(draftA), false);
+    assert.equal(active.html.includes(draftB), false);
+    assertLocalUntouched(`${order} after receipts`);
+    await actions['chat-local']();
+    await flush();
+    assert.equal(countText(active.html, 'data-byok-change-prior'), 0, `${order}: re-entry local does not revive reminder`);
+    await actions['chat-byok']();
+    await flush();
+    assert.equal(active.html.includes(en['chat.byok_change_prior']), false, `${order}: preview has no reminder`);
+    await actions['chat-local']();
+    await flush();
+    assert.equal(countText(active.html, 'data-byok-change-prior'), 0, `${order}: second local re-entry stays clear`);
+    reviewA.resolve('EXPLICIT-' + order + '-LATE-A-ANSWER');
+    await flush();
+    assert.equal(active.html.includes('EXPLICIT-' + order + '-LATE-A-ANSWER'), false);
+    assert.equal(countText(active.html, 'data-byok-change-prior'), 0, `${order}: late old reply does not revive reminder`);
+    assertLocalUntouched(`${order} final`);
+  }
+});
+
+async function armLocalAnonymousRisk(lang, state, review, cancel, draft) {
+  handler = async (cmd, req) => {
+    if (cmd === 'byok_get' || cmd === 'byok_check_target') return state.current;
+    if (cmd === 'byok_prepare_turn') { state.prepares.push(req.text); return state.ticket; }
+    if (cmd === 'byok_review_turn') { state.reviews.push(req.id); return review.promise; }
+    if (cmd === 'byok_cancel_turn') { state.cancels.push(req.id); return cancel.promise; }
+    if (cmd === 'byok_save' || cmd === 'byok_delete') throw 'byok_failed';
+    throw new Error('unexpected bridge call ' + cmd);
+  };
+  const active = await openPreviewView(lang, handler);
+  await flush();
+  typeInBox(active, draft);
+  active.button.click();
+  await flush();
+  assert.deepEqual(state.reviews, [state.ticket]);
+  chat.destroy();
+  await flush();
+  assert.deepEqual(state.cancels, [state.ticket]);
+  await assert.rejects(apiModule.api.deleteByok(profileA.keyRef));
+  await actions['chat-local']();
+  await flush();
+  assert.equal(countText(active.html, 'data-byok-change-prior'), 1, `${lang}: local anonymous reminder rendered`);
+  assert.ok(active.closeButton, `${lang}: close button exists`);
+  assert.equal(active.closeButton.disabled, false, `${lang}: close button enabled`);
+  return active;
+}
+
+// Simulated main.js data-action click delegation: the fixture reads the unique rendered
+// reminder button start tag, then applies the data-action/disabled/aria-disabled guard and
+// registered-action dispatch. This is not the real main.js entry or WebView DOM.
+test('local anonymous reminder close button works with empty history and no model while blocking stale generations', async () => {
+  assert.equal(en['chat.byok_change_prior_close'], 'Close this reminder');
+  assert.equal(zh['chat.byok_change_prior_close'], '关闭此提醒');
+  const pendingReviews = [], pendingCancels = [];
+  try {
+  resetFixture('en');
+  S.chat.messages = [];
+  S.chat.attachments = [];
+  assert.equal(S.instance.state, 'stopped', 'no local model running');
+  const review1 = deferred(), cancel1 = deferred();
+  pendingReviews.push(review1);
+  pendingCancels.push(cancel1);
+  const state1 = { prepares: [], reviews: [], cancels: [], current: profileA, ticket: 'ticket-close-1' };
+  const active = await armLocalAnonymousRisk('en', state1, review1, cancel1, 'CLOSE-EMPTY-HISTORY-DRAFT');
+  assert.equal(S.chat.messages.length, 0, 'local history stays empty');
+  assert.equal(active.html.includes('data-action="chat-clear" disabled'), true, 'Clear conversation stays disabled on empty history');
+  assert.equal(active.closeButtonCount, 1, 'reminder contains exactly one button');
+  assert.ok(active.closeButtonStartTag && /^<button\b/.test(active.closeButtonStartTag), 'full rendered button start tag captured');
+  assert.equal(active.closeButton.getAttribute('type'), 'button', 'native type=button close control');
+  assert.equal(active.closeButton.getAttribute('data-action'), 'chat-byok-change-prior-close', 'rendered data-action attribute');
+  assert.equal(active.closeButton.dataset.action, 'chat-byok-change-prior-close', 'dataset action from rendered attribute');
+  assert.equal(typeof actions[active.closeButton.dataset.action], 'function', 'close action is registered');
+  assert.equal(active.closeButton.disabled, false, 'close control enabled without disabled attribute');
+  assert.notEqual(active.closeButton.getAttribute('aria-disabled'), 'true', 'close control not aria-disabled');
+  assert.equal(active.closeButton.getAttribute('aria-disabled'), null, 'no aria-disabled attribute on enabled close control');
+  assert.equal(active.html.includes(en['chat.byok_change_prior']), true, 'reminder text visible');
+  assert.equal(active.html.includes(en['chat.byok_change_prior_close']), true, 'close label visible');
+  assert.equal(chat.draftText(), localDraft, 'local draft present');
+  assert.equal(active.localInput.value, localDraft, 'draft rendered in local input');
+  // Attachments are in-memory array markers only here; no files, IPC, or persistence.
+  const attachmentMarker = { name: 'KEEP-ATTACHMENT', size: 7, kind: 'text' };
+  S.chat.attachments = [attachmentMarker];
+  document.activeElement = active.localInput;
+  active.localInput.selectionStart = 2;
+  active.localInput.selectionEnd = 5;
+  compose.imeStart(active.localInput);
+  const down = new Event('mousedown', { cancelable: true });
+  active.closeButton.dispatchEvent(down);
+  assert.equal(down.defaultPrevented, true, 'mouse press protects active composing input selection');
+  assert.equal(document.activeElement, active.localInput, 'mouse press does not steal input focus');
+  const oldButton = active.closeButton;
+  const writesBefore = active.htmlWrites;
+  const callsBefore = calls.length;
+  oldButton.click();
+  assert.equal(active.notice, null, 'normal delegated click removes reminder');
+  assert.equal(active.closeButton, null);
+  assert.equal(active.html.includes(en['chat.byok_change_prior']), false);
+  assert.equal(active.html.includes('data-byok-change-prior'), false);
+  assert.equal(active.htmlWrites, writesBefore, 'close removes dedicated notice without full redraw');
+  assert.equal(calls.length, callsBefore, 'close makes no bridge call');
+  assert.equal(document.activeElement, active.localInput, 'close preserves input focus');
+  assert.equal(active.localInput.selectionStart, 2);
+  assert.equal(active.localInput.selectionEnd, 5);
+  assert.equal(active.localInput.value, localDraft);
+  assert.equal(chat.draftText(), localDraft);
+  assert.equal(S.chat.messages.length, 0);
+  assert.equal(S.chat.attachments[0], attachmentMarker);
+  assert.equal(active.headingFocusCalls.length, 0, 'input focus prevents heading fallback');
+  compose.imeEnd(active.localInput);
+  // Repeated click on the removed button is inert.
+  oldButton.click();
+  await flush();
+  assert.equal(active.notice, null);
+  assert.equal(active.htmlWrites, writesBefore);
+  assert.equal(calls.length, callsBefore);
+  // Late cancel, late reply, and change events do not revive the closed reminder.
+  cancel1.resolve(false);
+  review1.resolve('LATE AFTER CLOSE MUST NOT SURFACE');
+  byokChanges.dispatchEvent(new Event('change'));
+  await flush();
+  assert.equal(active.html.includes(en['chat.byok_change_prior']), false);
+  assert.equal(active.html.includes('LATE AFTER CLOSE MUST NOT SURFACE'), false);
+  assert.equal(active.htmlWrites, writesBefore);
+  assert.equal(calls.length, callsBefore);
+  assert.equal(chat.draftText(), localDraft);
+  S.chat.attachments = [];
+  // A later independent risk gets a new generation; the old button and free-floating nodes cannot clear it.
+  const review2 = deferred(), cancel2 = deferred();
+  pendingReviews.push(review2);
+  pendingCancels.push(cancel2);
+  const state2 = { prepares: [], reviews: [], cancels: [], current: profileA, ticket: 'ticket-close-2' };
+  const active2 = await armLocalAnonymousRisk('en', state2, review2, cancel2, 'CLOSE-SECOND-RISK-DRAFT');
+  const attachmentMarker2 = { name: 'KEEP-ATTACHMENT-2', size: 9, kind: 'text' };
+  S.chat.attachments = [attachmentMarker2];
+  assert.ok(active2.closeButton);
+  assert.notEqual(active2.closeButton.dataset.riskEpoch, oldButton.dataset.riskEpoch, 'new risk uses new epoch');
+  const writes2 = active2.htmlWrites;
+  const calls2 = calls.length;
+  oldButton.click();
+  assert.equal(countText(active2.html, 'data-byok-change-prior'), 1, 'old epoch button cannot clear later reminder');
+  assert.equal(active2.htmlWrites, writes2);
+  assert.equal(calls.length, calls2);
+  const floating = new EventTarget();
+  floating.dataset = { action: 'chat-byok-change-prior-close', riskEpoch: active2.notice.dataset.riskEpoch };
+  floating.disabled = false;
+  floating.getAttribute = () => null;
+  floating.closest = () => null;
+  floating.click = () => {
+    const el = floating.closest('[data-action]');
+    if (!el || el.disabled) return;
+    if (el.getAttribute('aria-disabled') === 'true') return;
+    const act = actions[el.dataset.action];
+    if (typeof act === 'function') act(el, { target: el });
+  };
+  floating.click();
+  assert.equal(countText(active2.html, 'data-byok-change-prior'), 1, 'detached free-floating button cannot clear current reminder');
+  assert.equal(active2.htmlWrites, writes2);
+  assert.equal(calls.length, calls2);
+  // Focus currently on the removed button falls back to the Chat heading with preventScroll.
+  document.activeElement = active2.closeButton;
+  active2.closeButton.click();
+  assert.equal(active2.notice, null);
+  assert.equal(active2.htmlWrites, writes2, 'focused close still removes only dedicated node');
+  assert.deepEqual(active2.headingFocusCalls, [{ preventScroll: true }], 'button focus falls back to heading without scroll');
+  assert.equal(document.activeElement, active2.heading);
+  assert.equal(chat.draftText(), localDraft);
+  assert.equal(S.chat.attachments[0], attachmentMarker2);
+  assert.equal(calls.length, calls2);
+  } finally {
+    for (const cancel of pendingCancels) cancel.resolve(false);
+    for (const review of pendingReviews) review.resolve('LATE CLEANUP');
+    await flush();
+  }
+});
+
+test('automatic anonymous reminder removal restores heading focus only from a visible local reminder', async () => {
+  const pendingReviews = [], pendingCancels = [];
+  try {
+  // Focus inside the reminder while local is visible: automatic exact-ticket removal falls back to heading.
+  resetFixture('en');
+  S.chat.messages = [];
+  const review1 = deferred(), cancel1 = deferred();
+  pendingReviews.push(review1);
+  pendingCancels.push(cancel1);
+  const state1 = { prepares: [], reviews: [], cancels: [], current: profileA, ticket: 'ticket-auto-1' };
+  const active1 = await armLocalAnonymousRisk('en', state1, review1, cancel1, 'AUTO-FOCUS-DRAFT');
+  document.activeElement = active1.closeButton;
+  const writes1 = active1.htmlWrites;
+  const calls1 = calls.length;
+  cancel1.resolve(false);
+  await flush();
+  assert.equal(active1.notice, null, 'exact ticket false removes reminder');
+  assert.equal(active1.htmlWrites, writes1, 'automatic removal does not redraw local chat');
+  assert.equal(calls.length, calls1, 'automatic removal makes no bridge call');
+  assert.deepEqual(active1.headingFocusCalls, [{ preventScroll: true }], 'focused reminder auto-removal falls back to heading');
+  assert.equal(document.activeElement, active1.heading);
+  // Focus outside the reminder: automatic removal does not steal current control focus.
+  resetFixture('en');
+  const review2 = deferred(), cancel2 = deferred();
+  pendingReviews.push(review2);
+  pendingCancels.push(cancel2);
+  const state2 = { prepares: [], reviews: [], cancels: [], current: profileA, ticket: 'ticket-auto-2' };
+  const active2 = await armLocalAnonymousRisk('en', state2, review2, cancel2, 'AUTO-INPUT-FOCUS-DRAFT');
+  document.activeElement = active2.localInput;
+  active2.localInput.selectionStart = 1;
+  active2.localInput.selectionEnd = 4;
+  cancel2.resolve(false);
+  await flush();
+  assert.equal(active2.notice, null);
+  assert.equal(document.activeElement, active2.localInput, 'input focus stays when reminder did not own focus');
+  assert.equal(active2.localInput.selectionStart, 1);
+  assert.equal(active2.localInput.selectionEnd, 4);
+  assert.equal(active2.headingFocusCalls.length, 0);
+  // Preview / non-visible local state: automatic removal does not focus heading.
+  resetFixture('en');
+  const review3 = deferred(), cancel3 = deferred();
+  pendingReviews.push(review3);
+  pendingCancels.push(cancel3);
+  const state3 = { prepares: [], reviews: [], cancels: [], current: profileA, ticket: 'ticket-auto-3' };
+  const active3 = await armLocalAnonymousRisk('en', state3, review3, cancel3, 'AUTO-PREVIEW-FOCUS-DRAFT');
+  document.activeElement = active3.closeButton;
+  await actions['chat-byok']();
+  await flush();
+  cancel3.resolve(false);
+  await flush();
+  assert.equal(active3.notice, null);
+  assert.equal(active3.headingFocusCalls.length, 0, 'preview transition never focuses chat heading');
+  // Hidden local view: automatic removal does not focus heading.
+  resetFixture('en');
+  const review4 = deferred(), cancel4 = deferred();
+  pendingReviews.push(review4);
+  pendingCancels.push(cancel4);
+  const state4 = { prepares: [], reviews: [], cancels: [], current: profileA, ticket: 'ticket-auto-4' };
+  const active4 = await armLocalAnonymousRisk('en', state4, review4, cancel4, 'AUTO-HIDDEN-FOCUS-DRAFT');
+  document.activeElement = active4.closeButton;
+  active4.view.hidden = true;
+  cancel4.resolve(false);
+  await flush();
+  assert.equal(active4.notice, null);
+  assert.equal(active4.headingFocusCalls.length, 0, 'hidden local view does not focus heading');
+  // Chinese UI text and delegated close remain available.
+  resetFixture('zh-CN');
+  S.chat.messages = [];
+  const review5 = deferred(), cancel5 = deferred();
+  pendingReviews.push(review5);
+  pendingCancels.push(cancel5);
+  const state5 = { prepares: [], reviews: [], cancels: [], current: profileA, ticket: 'ticket-auto-zh' };
+  const active5 = await armLocalAnonymousRisk('zh-CN', state5, review5, cancel5, '关闭提醒中文草稿');
+  assert.equal(active5.html.includes(zh['chat.byok_change_prior_close']), true);
+  const callsZh = calls.length;
+  active5.closeButton.click();
+  assert.equal(active5.notice, null);
+  assert.equal(calls.length, callsZh);
+  assert.equal(chat.draftText(), localDraft);
+  } finally {
+    for (const cancel of pendingCancels) cancel.resolve(false);
+    for (const review of pendingReviews) review.resolve('LATE CLEANUP');
+    await flush();
   }
 });
