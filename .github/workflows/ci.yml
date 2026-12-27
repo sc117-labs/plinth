@@ -157,18 +157,29 @@ jobs:
           const { execFileSync, spawnSync } = require('node:child_process')
           const desktop = 'crates/plinth-desktop/src/real/'
           const changed = execFileSync('git', ['diff', '--name-only', 'HEAD^1', 'HEAD', '--', '.github/workflows/ci.yml', 'crates/plinth-chatstore',
-            ...['chats.rs', 'chats', 'chat.rs', 'byok.rs', 'byok'].map((name) => desktop + name)], { encoding: 'utf8' })
+            ...['chats.rs', 'chats', 'chat.rs', 'byok.rs', 'byok', 'cmds.rs', 'mod.rs', 'prepare*'].map((name) => desktop + name)], { encoding: 'utf8' })
           if (!changed) {
             console.log('No changes to the saved conversations, the cloud service or CI')
             process.exit(0)
           }
+          // a chat with a model of this machine, through the real gateway and a stand-in engine
+          const local = ['real::prepare::tests::adopted_start_publishes_the_effective_explicit_projector',
+            'real::prepare::tests::poly_workbench::desktop_chat_bound_to_runner_after_peer_proof']
+          // what may never go missing, also when a test is renamed
+          const always = ['a_redirect_is_not_followed', 'tls::nothing_goes_to_a_service_whose_certificate_does_not_hold', 'nothing_is_sent_a_second_time',
+            'what_the_service_says_reaches_the_user_without_the_key', 'an_unknown_kind_of_error_never_shows_the_key',
+            'a_service_that_was_saved_again_is_chosen_again_before_anything_goes_to_it'].map((name) => 'real::chats::tests::' + name)
           const { stdout, status, error } = spawnSync('cargo', ['test', '--locked', '--offline', '-p', 'plinth-desktop', '--lib', '--',
-            '--format', 'pretty', '--color', 'never', 'real::chats::', 'real::byok::'],
+            '--format', 'pretty', '--color', 'never', 'real::chats::', 'real::byok::', ...local],
             { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'], maxBuffer: 64 * 1024 * 1024 })
           console.log(stdout)
           if (status !== 0) throw new Error(`The tests ended with ${error || status}`)
+          const lines = stdout.split(/\r?\n/)
+          for (const name of [...always, ...local]) {
+            if (!lines.includes('test ' + name + ' ... ok')) throw new Error('Missing pass for ' + name)
+          }
           for (const group of ['real::chats::', 'real::byok::']) {
-            const passed = stdout.split(/\r?\n/).filter((line) => line.startsWith('test ' + group) && line.endsWith(' ... ok')).length
+            const passed = lines.filter((line) => line.startsWith('test ' + group) && line.endsWith(' ... ok')).length
             if (!passed) throw new Error('No test of ' + group + ' ran')
             console.log(`${passed} tests of ${group} passed`)
           }

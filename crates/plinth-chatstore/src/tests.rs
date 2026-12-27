@@ -1516,7 +1516,18 @@ fn a_hostile_import_is_refused_or_made_harmless_and_never_half_saved() {
         ("no format", r#"[{"role":"user","content":"hi"}]"#, ImportFault::NotPlinth),
         ("another format in the same shape", &whole.replace("plinth-chat", "plinth-notes"), ImportFault::Version),
         ("a newer version with a field of its own", r#"{"format":"plinth-chat","version":2,"news":[]}"#, ImportFault::Version),
+        ("the same with its fields the other way round", "{\n \"news\": [], \"version\": 2 ,\n\t\"format\" : \"plinth-chat\"\n}", ImportFault::Version),
+        ("a version nobody could count to", r#"{"format":"plinth-chat","version":99999999999}"#, ImportFault::Version),
+        ("no version", r#"{"format":"plinth-chat"}"#, ImportFault::Damaged),
+        ("no version, last", "{ \"title\": \"t\",\n \"format\": \"plinth-chat\" }", ImportFault::Damaged),
+        ("a version in words", r#"{"version":"2","format":"plinth-chat"}"#, ImportFault::Damaged),
+        ("half a version", r#"{"format":"plinth-chat","version":1.5}"#, ImportFault::Damaged),
+        ("less than none", r#"{"format":"plinth-chat","version":-1}"#, ImportFault::Damaged),
+        ("a format that is no text", r#"{"format":1,"version":1}"#, ImportFault::NotPlinth),
         ("a file that was cut off", &cut[..cut.len() / 2], ImportFault::Damaged),
+        ("cut off right after its format", &cut[..cut.find(",").unwrap()], ImportFault::Damaged),
+        ("cut off and written with spaces", "\r\n {\n\t\"format\"\n:  \"plinth-chat\" ,\n \"version\": 1, \"ti", ImportFault::Damaged),
+        ("cut off before its format was whole", r#"{"format":"plinth-ch"#, ImportFault::NotPlinth),
     ] {
         let r = to.import_json(text.as_bytes());
         assert!(matches!(&r, Err(Error::Import(fault, _)) if *fault == want), "{what}: {r:?}");

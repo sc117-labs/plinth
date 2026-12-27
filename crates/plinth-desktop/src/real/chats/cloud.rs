@@ -24,7 +24,7 @@ const CONNECT: Duration = Duration::from_secs(15);
 const SILENCE: Duration = Duration::from_secs(600);
 /// A list of models is one small answer; the button that asks for it must come back.
 const LIST_LIMIT: Duration = Duration::from_secs(60);
-const LIST_BYTES: usize = 4 * 1024 * 1024;
+pub(super) const LIST_BYTES: usize = 4 * 1024 * 1024;
 const ERROR_BYTES: usize = 64 * 1024;
 
 impl From<NoService> for Coded {
@@ -115,12 +115,24 @@ pub(super) async fn open(proxy: &Option<String>, service: &Service, body: &Value
 
 /// The ids of the models the service has, in its own order and nothing else of its answer: `{ data: [{ id }] }`.
 pub(super) async fn models(proxy: &Option<String>, service: &Service) -> Result<Value, Coded> {
+    models_within(proxy, service, LIST_LIMIT).await
+}
+
+pub(super) async fn models_within(proxy: &Option<String>, service: &Service, limit: Duration) -> Result<Value, Coded> {
     let host = host(service);
+    let failed = |e: reqwest::Error| {
+        // the limit is for all of it, not for a silence
+        if e.is_timeout() && !e.is_connect() { coded(Code::ChatServiceTimeout, &[("host", json!(host)), ("seconds", json!(limit.as_secs()))]) } else { failure(&e, &host) }
+    };
     let url = endpoint(&service.base_url, "/models")?;
-    let request = client(proxy, &url)?.request(Method::GET, url).timeout(LIST_LIMIT).bearer_auth(&service.api_key);
-    let answer = accepted(request.send().await.map_err(|e| failure(&e, &host))?, service).await?;
-    let bytes = read(answer, LIST_BYTES).await.map_err(|e| failure(&e, &host))?;
+    let request = client(proxy, &url)?.request(Method::GET, url).timeout(limit).bearer_auth(&service.api_key);
+    let answer = accepted(request.send().await.map_err(failed)?, service).await?;
     let unclear = || coded(Code::ChatServiceAnswer, &[("host", json!(host))]);
+    // one byte more than allowed tells a list that is too long from one that just fits
+    let bytes = read(answer, LIST_BYTES + 1).await.map_err(failed)?;
+    if bytes.len() > LIST_BYTES {
+        return Err(unclear());
+    }
     let list: Value = serde_json::from_slice(&bytes).map_err(|_| unclear())?;
     if !list["error"].is_null() {
         return Err(stream_error(&list, service));

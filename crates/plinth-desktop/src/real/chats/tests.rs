@@ -680,7 +680,12 @@ async fn the_model_list_is_asked_for_once_and_gives_ids_only() {
         cmds::models(&rig.app, "ref-1")
     );
     assert_eq!(got.unwrap(), json!({ "data": [{ "id": "b" }, { "id": "a" }] }));
-    let huge = format!(r#"{{"data":[{{"id":"{}"}}]}}"#, "x".repeat(5 << 20));
+    // good JSON both times: only the length decides
+    let list = r#"{"data":[{"id":"a"}]}"#;
+    let fits = list.to_string() + &" ".repeat(cloud::LIST_BYTES - list.len());
+    let (_, got) = tokio::join!(async { server.next().await.answer("200 OK", &fits).await }, cmds::models(&rig.app, "ref-1"));
+    assert_eq!(got.unwrap(), json!({ "data": [{ "id": "a" }] }));
+    let huge = fits + " ";
     for (status, body, want) in [
         ("200 OK", r#"{"models":[]}"#, Code::ChatServiceAnswer),
         ("200 OK", r#"{"data":[["model"]]}"#, Code::ChatServiceAnswer),
@@ -697,6 +702,77 @@ async fn the_model_list_is_asked_for_once_and_gives_ids_only() {
         };
         let (_, got) = tokio::join!(answered, cmds::models(&rig.app, "ref-1"));
         assert_eq!(code(got), want, "{status}");
+    }
+    server.nobody_comes().await;
+}
+
+#[tokio::test]
+async fn a_list_that_does_not_come_is_given_up_and_not_asked_for_again() {
+    let server = Server::new().await;
+    let asked = service(format!("http://{}", server.addr));
+    let (seen, got) = tokio::join!(server.next(), cloud::models_within(&None, &asked, Duration::from_secs(1)));
+    let e = got.unwrap_err();
+    assert_eq!((e.code, &e.params["seconds"]), (Code::ChatServiceTimeout, &json!(1)));
+    seen.closed().await;
+    server.nobody_comes().await;
+}
+
+/// A list belongs to the service it was asked from, and only as long as that is the one that is saved.
+#[tokio::test]
+async fn a_list_of_a_service_that_was_replaced_or_removed_meanwhile_is_dropped() {
+    let (rig, server) = (rig(), Server::new().await);
+    for replaced in [true, false] {
+        rig.use_service(format!("http://{}", server.addr));
+        let slow = async {
+            let conn = server.next().await;
+            // the same host, another account
+            *rig.app.chats.service.lock().unwrap() = replaced.then(|| Service { key_ref: "ref-2".into(), api_key: "sk-of-somebody-else".into(), ..service(format!("http://{}", server.addr)) });
+            conn.answer("200 OK", r#"{"data":[{"id":"of-the-first"}]}"#).await;
+        };
+        let (_, got) = tokio::join!(slow, cmds::models(&rig.app, "ref-1"));
+        assert_eq!(code(got), Code::ChatServiceChanged);
+        server.nobody_comes().await;
+    }
+}
+
+#[test]
+fn only_the_page_of_the_main_window_may_ask() {
+    assert!(cmds::is_page("main").is_ok());
+    for label in ["", "Main", "main ", "main-2", "settings"] {
+        assert_eq!(cmds::is_page(label), Err("caller_unverified".to_string()), "{label:?}");
+    }
+}
+
+/// A request that is out ends as it began, with the service it was sent to. The next one asks the user to choose.
+#[tokio::test]
+async fn a_request_that_is_out_ends_with_the_service_it_was_sent_to() {
+    const NEXT: &str = "sk-the-key-that-came-after";
+    let (mut rig, server) = (rig(), Server::new().await);
+    for next in [Some(NEXT), None] {
+        for fails in [false, true] {
+            rig.use_service(format!("http://{}", server.addr));
+            let (id, version) = rig.create(pick(None)).await;
+            let t = rig.send(id, None, version, "q").await;
+            let mut conn = server.next().await;
+            *rig.app.chats.service.lock().unwrap() = next.map(|key| Service { key_ref: "ref-2".into(), api_key: key.into(), ..service(format!("http://{}", server.addr)) });
+            if fails {
+                conn.answer("401 No", &json!({ "error": { "message": format!("bad key {KEY}") } }).to_string()).await;
+            } else {
+                conn.begin().await;
+                conn.say(json!({ "content": "whole" })).await;
+                conn.end("stop").await;
+            }
+            let done = rig.done(&t["request"]).await;
+            let saved = rig.thread(id).await.pop().unwrap();
+            if fails {
+                assert_eq!(done["error"]["params"]["said"], "bad key <secret>");
+                assert!(!done.to_string().contains(KEY) && !saved.to_string().contains(KEY) && !rig.log.lock().unwrap().join("\n").contains(KEY));
+            } else {
+                assert_eq!((&done["status"], &saved["content"]), (&json!("done"), &json!("whole")));
+            }
+            let again = rig.start(id, t["reply"].as_i64(), done["version"].as_i64().unwrap(), say("more")).await;
+            assert_eq!(code(again), if next.is_some() { Code::ChatServiceChanged } else { Code::ChatServiceMissing });
+        }
     }
     server.nobody_comes().await;
 }

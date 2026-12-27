@@ -24,7 +24,11 @@ type R<T> = Result<T, String>;
 
 /// Only the page of the main window may use the conversations.
 fn from_page(view: &Webview) -> R<()> {
-    if view.label() == "main" { Ok(()) } else { Err("caller_unverified".into()) }
+    is_page(view.label())
+}
+
+pub(super) fn is_page(label: &str) -> R<()> {
+    if label == "main" { Ok(()) } else { Err("caller_unverified".into()) }
 }
 
 fn plain(e: Coded) -> String {
@@ -467,7 +471,14 @@ pub(super) async fn models(app: &App, key_ref: &str) -> Result<Value, Coded> {
     if service.key_ref != key_ref {
         return Err(Coded::new(Code::ChatServiceChanged));
     }
-    cloud::models(&app.settings().proxy, &service).await
+    let list = cloud::models(&app.settings().proxy, &service).await;
+    // the answer took its time: a list of a service that was saved again or removed meanwhile is nobody's list
+    match app.chats.service().await {
+        Ok(now) if now.key_ref == key_ref => list,
+        Ok(_) => Err(Coded::new(Code::ChatServiceChanged)),
+        Err(e) if e.code == Code::ChatServiceMissing => Err(Coded::new(Code::ChatServiceChanged)),
+        Err(e) => Err(e),
+    }
 }
 
 #[derive(Deserialize, Clone, Copy, PartialEq)]

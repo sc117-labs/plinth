@@ -184,22 +184,33 @@ impl ChatStore {
 /// The export, or which kind of file this is instead. The reason serde gives can quote the text, so it is dropped.
 fn read_export(json: &[u8]) -> Result<Export> {
     const VERSION: Error = Error::Import(ImportFault::Version, "the import has another format or a newer version");
-    /// Only these two are read; the rest may be anything.
+    /// Only these two are read, whatever they are; the rest may be anything.
     #[derive(Deserialize)]
     struct Head {
-        format: String,
-        version: u32,
+        #[serde(default)]
+        format: Value,
+        #[serde(default)]
+        version: Value,
     }
     if let Ok(import) = serde_json::from_slice::<Export>(json) {
         return if import.format == FORMAT && import.version == FORMAT_VERSION { Ok(import) } else { Err(VERSION) };
     }
-    // An export begins with its format, which is all that is left to tell one that was cut off.
-    let begins = || json.trim_ascii_start().starts_with(format!("{{\"format\":\"{FORMAT}\"").as_bytes());
-    Err(match serde_json::from_slice::<Head>(json) {
-        Ok(head) if head.format == FORMAT && head.version != FORMAT_VERSION => VERSION,
-        Ok(head) if head.format == FORMAT => Error::Import(ImportFault::Damaged, "the import was changed"),
-        Err(_) if begins() => Error::Import(ImportFault::Damaged, "the import was cut off or changed"),
-        _ => Error::Import(ImportFault::NotPlinth, "the import is not a Plinth chat export"),
+    let damaged = |what| Err(Error::Import(ImportFault::Damaged, what));
+    match serde_json::from_slice::<Head>(json) {
+        // a version is a whole number; without one there is no telling what the file was
+        Ok(head) if head.format == FORMAT && head.version.as_u64().is_some_and(|v| v != u64::from(FORMAT_VERSION)) => Err(VERSION),
+        Ok(head) if head.format == FORMAT => damaged("the import was changed"),
+        Err(_) if begins_like_ours(json) => damaged("the import was cut off or changed"),
+        _ => Err(Error::Import(ImportFault::NotPlinth, "the import is not a Plinth chat export")),
+    }
+}
+
+/// An export begins with its format, which is all there is to tell one that was cut off. Cut before that is written out, it could be
+/// anything and does not count as one of ours.
+fn begins_like_ours(json: &[u8]) -> bool {
+    let mut rest = json;
+    ["{", "\"format\"", ":", &format!("\"{FORMAT}\"")].iter().all(|token| {
+        rest.trim_ascii_start().strip_prefix(token.as_bytes()).map(|after| rest = after).is_some()
     })
 }
 

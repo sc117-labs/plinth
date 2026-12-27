@@ -176,7 +176,7 @@ are the host's, and an unknown field is refused. An error is the coded JSON of e
 | `chat_cancel` | `{ id }` | nothing. `id` is the `request` of a turn or of `chats_compact` |
 | `chats_models` | `{ key_ref }` | `{ data: [{ id }] }` from the saved service. Only on a click |
 | `chats_export` | `{ id, format: "json" or "markdown" }` | `{ cancelled, path }`, after a save dialog |
-| `chats_import` | `{}` | `{ cancelled, conversation? }`, after an open dialog. A file that is not taken fails with `chat_import_not_plinth`, `chat_import_version` or `chat_import_damaged` |
+| `chats_import` | `{}` | `{ cancelled, conversation? }`, after an open dialog. A file that is not taken fails with `chat_import_not_plinth`, `chat_import_version` or `chat_import_damaged`, before anything is written. When the disk fails while the import is written, no conversation is there, but attachments can be left until the next cleanup or start |
 
 - A `target` in a request is `{ kind: "local" }` (the model that runs now) or `{ kind: "service", key_ref, model? }` (the saved
   service; its own model when none is named). In an answer it is what the conversation keeps: `model` and `instance_alias`, or
@@ -187,6 +187,8 @@ are the host's, and an unknown field is refused. An error is the coded JSON of e
   a new one, and the conversations that used the old one then fail with `chat_service_changed`, with nothing sent. The page has the
   user choose the target once more (`chats_set_target`) and needs no other question. The reference is not a secret and allows nothing,
   but a JSON export has it in it.
+- A request that is out when the service is saved again or removed ends with the service it was sent to, and its answer is saved. A list of
+  models that comes back after that is dropped with `chat_service_changed`.
 - An imported conversation has `target: null`. Its `imported_target` is only there to be shown: the page must not choose a target from it
   by itself.
 - A file is `{ name, mime, data }` with standard base64, or `{ message, hash }` for one that a message of the conversation has.
