@@ -15,12 +15,14 @@ import { S, notify, chatEvents } from '../../store.js';
 const PAGE = 50;
 /** Views that are kept only so that going back is instant. One with a draft or a running reply is always kept. */
 const KEEP = 12;
+/** How often a conversation is read before the page says that it cannot be brought up to date. */
+const READS = 5;
 
 /** A conversation that does not exist yet: it is made with its first message. */
 export const blank = (temporary = false) => ({
   cid: null, meta: null, temporary, version: 0, messages: [], summary: null, draft: '', attachments: [], attachError: null,
   busy: false, id: null, sending: false, compacting: null, compact: null, unsaved: null, error: null, stats: null, early: [],
-  loading: null, loaded: true, from: null,
+  loading: null, loaded: true, from: null, doing: null, editing: null, edits: new Map(),
 });
 
 export const list = { items: [], next: null, loading: false, error: null, loaded: false };
@@ -45,7 +47,9 @@ const deleting = new Set();
 export const news = { any: true };
 function changed() { news.any = true; notify('chat'); }
 const coded = (e) => (e?.code ? { code: e.code, params: e.params || {}, next: e.next || [] } : { what: e?.message || String(e), why: '' });
-export const occupied = (v) => !!(v.busy || v.sending || v.compacting || v.unsaved);
+/** Whether the backend would refuse another turn: it writes a reply or a summary, or has one that is not saved. */
+const taken = (v) => !!(v.busy || v.sending || v.compacting || v.unsaved);
+export const occupied = (v) => taken(v) || !!v.doing;
 export const isOpen = (cid) => S.chat.cid != null && S.chat.cid === cid;
 
 /* ---------- messages ---------- */
@@ -129,14 +133,15 @@ export function load(v) {
   const cid = v.cid;
   v.loading = (async () => {
     try {
-      let answer = await api.chatsGet(cid);
-      // something was changed while it was read, a title for example
-      if (answer.conversation.version < v.version) answer = await api.chatsGet(cid);
+      let answer, tries = READS;
+      // something was changed while it was read, a title for example; what is older than the page is never shown
+      do answer = await api.chatsGet(cid); while (answer.conversation.version < v.version && --tries);
+      if (!tries) throw Object.assign(new Error('stale'), { stale: true });
       show(v, answer);
       v.loaded = true;
       v.loadError = null;
     } catch (e) {
-      v.loadError = coded(e);
+      v.loadError = e.stale ? { stale: true } : coded(e);
       if (e.code === 'chat_not_found' && !deleting.has(cid)) forget(cid);
     } finally {
       v.loading = null;
@@ -148,6 +153,30 @@ export function load(v) {
 }
 /** Waits until nothing is being read. What changes the messages begins after it, or an older answer would take that away again. */
 async function ready(v) { while (v.loading) await v.loading; }
+/**
+ * Everything that changes the messages of a conversation goes through here, one at a time, from the press to the end. Another one is
+ * not taken meanwhile, and not kept for later: it was pressed on a page that is about to be a different one. With `wait` it is, for
+ * what does not depend on the messages that are shown. Nothing begins on a page that could not be brought up to date.
+ */
+async function alone(v, run, wait = false) {
+  if (wait) while (v.doing) await v.doing;
+  if (v.doing) return false;
+  let end;
+  v.doing = new Promise((r) => { end = r; });
+  // most of it is over before the buttons could be seen to change
+  const slow = setTimeout(changed, 150);
+  try {
+    if (v.loading) await ready(v);
+    if (v.loadError && !wait && !v.gone) { await load(v); if (v.loadError) return false; }
+    return await run();
+  } finally {
+    clearTimeout(slow);
+    v.doing = null;
+    end();
+    changed();
+  }
+}
+const at = (v, id) => (id == null ? -1 : v.messages.findIndex((m) => m.id === id));
 
 /** Shows a conversation. What is being written elsewhere goes on. */
 export function open(cid) {
@@ -173,7 +202,7 @@ let unmade = S.chat;
  *  each has a row in the list until it is sent or emptied. */
 export const unsent = [];
 const begun = (v) => !!(v.draft || v.attachments.length || v.reading?.());
-function sent(v) { const at = unsent.indexOf(v); if (at >= 0) unsent.splice(at, 1); }
+function sent(v) { const i = unsent.indexOf(v); if (i >= 0) unsent.splice(i, 1); }
 function leave() {
   if (S.chat.cid != null || S.chat.sending) return;
   if (!unsent.includes(S.chat)) unmade = S.chat; else if (!begun(S.chat)) sent(S.chat);
@@ -206,7 +235,7 @@ export function start(temporary = false) {
   changed();
 }
 
-const wanted = (v) => v === S.chat || occupied(v) || v.loading || v.draft || v.attachments?.length || v.editing || v.reading?.();
+const wanted = (v) => v === S.chat || occupied(v) || v.loading || v.draft || v.attachments?.length || v.editing || v.edits?.size || v.reading?.();
 function prune() {
   const spare = [...views.values()].filter((v) => !wanted(v));
   for (const v of spare.slice(0, Math.max(0, spare.length - KEEP))) views.delete(v.cid);
@@ -312,10 +341,13 @@ export async function openHit(cid, message) {
   await open(cid);
   const v = views.get(cid);
   if (!v || message == null || S.chat !== v) return;
-  if (!v.messages.some((m) => m.id === message)) {
-    try { await switched(v, await api.chatsSelect(cid, message)); } catch (e) { v.error = coded(e); changed(); return; }
+  if (at(v, message) < 0) {
+    await alone(v, async () => {
+      if (at(v, message) >= 0) return;
+      try { await switched(v, await api.chatsSelect(cid, message)); } catch (e) { v.error = coded(e); }
+    }, true);
   }
-  if (S.chat === v) v.jump = message;
+  if (S.chat === v && at(v, message) >= 0) v.jump = message;
   changed();
 }
 
@@ -415,135 +447,159 @@ export async function send(v, text, files = [], typed = true) {
     v.draft = v.draft ? `${text}\n\n${v.draft}` : text;
     v.attachments = [...files, ...(v.attachments || [])];
   };
-  if (v.loading) await ready(v);
-  if (occupied(v) || v.gone) { undone(); changed(); return false; }
-  const user = { role: 'user', content: text, done: true, _new: true, ...(files.length ? { attachments: files } : {}) };
-  const parent = v.messages.at(-1)?.id ?? null;
-  v.messages.push(user, answer());
-  return ask(v, async () => {
-    if (v.cid == null) {
-      const c = await api.chatsCreate({ title: titleOf(text, files), target: { kind: 'local' }, temporary: v.temporary });
-      if (unmade === v) unmade = blank();
-      sent(v);
-      Object.assign(v, { cid: c.id, meta: c, version: c.version, made: true });
-      views.set(c.id, v);
-      put(c);
-    }
-    return api.chatsSend({ id: v.cid, parent, version: v.version, content: text, files: files.map(wire) });
-  }, { user, undone });
+  let begun = false;
+  const done = await alone(v, () => {
+    if (taken(v) || v.gone) return false;
+    begun = true;
+    const parent = v.messages.at(-1)?.id ?? null;
+    const user = { role: 'user', content: text, done: true, _new: true, ...(files.length ? { attachments: files } : {}) };
+    v.messages.push(user, answer());
+    return ask(v, async () => {
+      if (v.cid == null) {
+        const c = await api.chatsCreate({ title: titleOf(text, files), target: { kind: 'local' }, temporary: v.temporary });
+        if (unmade === v) unmade = blank();
+        sent(v);
+        Object.assign(v, { cid: c.id, meta: c, version: c.version, made: true });
+        views.set(c.id, v);
+        put(c);
+      }
+      return api.chatsSend({ id: v.cid, parent, version: v.version, content: text, files: files.map(wire) });
+    }, { user, undone });
+  });
+  if (!begun) { undone(); changed(); }
+  return done;
 }
 
 /** Where the question is that the reply at `i` answers. A reply that was continued has another one between. */
 export const questionOf = (v, i) => { let q = i - 1; while (q >= 0 && v.messages[q].role !== 'user') q--; return q; };
 
-/**
- * Has a question answered once more. The reply stays as another version, with everything that followed it; the page goes on from
- * the new one. `i` is the reply, the last one when it is not named.
- */
-export async function again(v, i = v.messages.length - 1) {
-  if (v.loading) await ready(v);
-  const q = questionOf(v, i), question = v.messages[q], old = v.messages[q + 1];
-  if (occupied(v) || !old?.done || question?.id == null) return false;
-  if (i < v.messages.length - 1) v.hold = q + 1;
-  const rest = v.messages.splice(q + 1);
-  v.messages.push(answer());
-  return ask(v, () => api.chatsRegenerate({ id: v.cid, parent: question.id, version: v.version }), {
-    beside: old.siblings || [old.id],
-    undone() { v.messages.push(...rest); },
+/** Has a question answered once more. The reply with the id `reply`, the last one when it is not named, stays as another version, with
+ *  everything that followed it; the page goes on from the new one. */
+export function again(v, reply = v.messages.at(-1)?.id) {
+  return alone(v, () => {
+    const q = questionOf(v, at(v, reply)), question = v.messages[q], old = v.messages[q + 1];
+    if (taken(v) || !old?.done || question?.id == null) return false;
+    if (reply !== v.messages.at(-1).id) v.hold = q + 1;
+    const rest = v.messages.splice(q + 1);
+    v.messages.push(answer());
+    return ask(v, () => api.chatsRegenerate({ id: v.cid, parent: question.id, version: v.version }), { beside: old.siblings || [old.id], rest });
   });
 }
 
 /** Goes on with the last reply. An engine that can takes up its last word; another one is sent `word`, which is then a message. */
-export async function goOn(v, word) {
-  if (v.loading) await ready(v);
-  const last = v.messages.at(-1);
-  if (occupied(v) || !last?.done || last.id == null) return false;
-  v.messages.push(answer());
-  return ask(v, () => api.chatsContinue({ id: v.cid, parent: last.id, version: v.version, content: word }), { word, undone() {} });
+export function goOn(v, word) {
+  const reply = v.messages.at(-1)?.id;
+  return alone(v, () => {
+    const last = v.messages.at(-1);
+    if (taken(v) || !last?.done || last.id == null || last.id !== reply) return false;
+    v.messages.push(answer());
+    return ask(v, () => api.chatsContinue({ id: v.cid, parent: last.id, version: v.version, content: word }), { word });
+  });
 }
 
 /* ---------- editing ---------- */
 
-/** Opens a message of the person for editing, with its text and its files. */
-export async function beginEdit(v, i) {
-  if (v.loading) await ready(v);
-  const m = v.messages[i];
-  // a file that was sent a moment ago has no name in the store yet
-  if (m.attachments?.some((a) => !a.hash) && !occupied(v)) await load(v);
-  const files = (m.attachments || []).map((a) => ({ ...a, message: m.id }));
-  v.editing = { id: m.id, draft: m.content, attachments: files, attachError: null };
-  v.hold = i;
-  changed();
+// `editing` is the message that is edited, with its text and its files. Changes to another one that were neither sent nor given up
+// wait in `edits`, by the id of their message. Only the page has them.
+const edited = (e) => e.draft !== e.was.draft || e.attachments.length !== e.was.files.length || e.attachments.some((a, i) => a !== e.was.files[i]) || !!e.reading?.();
+/** Leaves the editor. What was changed in it is kept for the next time. */
+function putAside(v) {
+  const e = v.editing;
+  v.editing = null;
+  if (!e) return;
+  if (edited(e)) v.edits.set(e.id, e); else e.gone = true;
 }
+export const hasEdit = (v, id) => !!v.edits?.has(id);
+
+/** Opens a message of the person for editing, as it is or as it was left. */
+export function beginEdit(v, id) {
+  return alone(v, async () => {
+    if (v.editing?.id === id || at(v, id) < 0) return;
+    // a file that was sent a moment ago has no name in the store yet
+    if (!v.edits.has(id) && v.messages[at(v, id)].attachments?.some((a) => !a.hash) && !taken(v)) await load(v);
+    const i = at(v, id), m = v.messages[i];
+    if (!m) return;
+    putAside(v);
+    const files = (m.attachments || []).map((a) => ({ ...a, message: id }));
+    v.editing = v.edits.get(id) || { id, draft: m.content, attachments: files, attachError: null, was: { draft: m.content, files } };
+    v.edits.delete(id);
+    v.hold = i;
+  });
+}
+/** Gives an edit up. */
 export function endEdit(v) {
   if (!v.editing) return;
   v.editing.gone = true; // a file that is still read for it ends nowhere
-  v.hold = Math.max(0, v.messages.findIndex((m) => m.id === v.editing.id));
+  v.hold = Math.max(0, at(v, v.editing.id));
   v.editing = null;
   changed();
 }
 /** Sends the edited text as another version of the message. What followed the old one stays with the old one. */
-export async function sendEdit(v) {
-  if (v.loading) await ready(v);
-  const e = v.editing, i = v.messages.findIndex((m) => m.id === e?.id), old = v.messages[i];
-  if (!old || occupied(v)) return false;
-  const { draft: text, attachments: files } = e, parent = v.messages[i - 1]?.id ?? null;
-  const user = { role: 'user', content: text, done: true, ...(files.length ? { attachments: files } : {}) };
-  const rest = v.messages.splice(i);
-  v.messages.push(user, answer());
-  v.editing = null;
-  v.hold = i;
-  return ask(v, () => api.chatsEdit({ id: v.cid, parent, version: v.version, content: text, files: files.map(wire) }), {
-    user, besideUser: old.siblings || [old.id],
-    undone() { v.messages.push(...rest); v.editing = e; v.hold = i; },
+export function sendEdit(v) {
+  const e = v.editing;
+  return alone(v, () => {
+    const i = at(v, e?.id), old = v.messages[i];
+    if (!old || v.editing !== e || taken(v)) return false;
+    const { draft: text, attachments: files } = e, parent = v.messages[i - 1]?.id ?? null;
+    const user = { role: 'user', content: text, done: true, ...(files.length ? { attachments: files } : {}) };
+    const rest = v.messages.splice(i);
+    v.messages.push(user, answer());
+    v.editing = null;
+    v.hold = i;
+    return ask(v, () => api.chatsEdit({ id: v.cid, parent, version: v.version, content: text, files: files.map(wire) }), {
+      user, besideUser: old.siblings || [old.id], rest,
+      undone() { putAside(v); v.editing = e; v.hold = i; },
+    });
   });
 }
 
 /* ---------- versions, branches, deleting ---------- */
 
-/** Shows another version of a message, with what followed that one. */
-export async function select(v, i, id) {
-  if (v.loading) await ready(v);
-  if (occupied(v)) return;
-  try { const answer = await api.chatsSelect(v.cid, id); v.hold = i; await switched(v, answer); v.error = null; }
-  catch (e) { v.error = coded(e); if (e.code === 'chat_not_found') await reread(v); }
-  changed();
+/** Shows the version `id` in place of the message `from`, with what followed it. */
+export function select(v, from, id) {
+  return alone(v, async () => {
+    const i = at(v, from);
+    if (i < 0 || taken(v)) return;
+    try { const answer = await api.chatsSelect(v.cid, id); v.hold = i; await switched(v, answer); v.error = null; }
+    catch (e) { v.error = coded(e); if (e.code === 'chat_not_found') await reread(v); }
+  });
 }
 
-/** Lists a conversation that was just made and shows it, unless another one was chosen since `at`. Its id when it is shown. */
-async function arrive(c, at) {
+/** Lists a conversation that was just made and shows it, unless another one was chosen since `from`. Its id when it is shown. */
+async function arrive(c, from) {
   put(c);
   changed();
-  if (moves !== at) return null;
+  if (moves !== from) return null;
   await open(c.id);
   return isOpen(c.id) ? c.id : null;
 }
 /** A new conversation with everything up to this message. Its id when it is shown. */
-export async function fork(v, i, title) {
-  const at = moves;
-  try { return await arrive(await api.chatsFork(v.cid, v.messages[i].id, title), at); }
+export async function fork(v, id, title) {
+  const from = moves;
+  try { return await arrive(await api.chatsFork(v.cid, id, title), from); }
   catch (e) { v.error = coded(e); changed(); return null; }
 }
 
 /** Deletes a message with everything under it, in every version. `text` words how many went. */
-export async function removeMessage(v, i, text) {
-  if (v.loading) await ready(v);
-  const { cid } = v, { id } = v.messages[i];
-  try {
-    const gone = await api.chatsDeleteMessage(cid, id);
-    const entry = { key: `m${gone.deletion}`, text: () => text(gone.messages) };
-    entry.undo = () => once(entry, async () => {
-      put(await api.chatsUndoDeleteMessage(cid, gone.deletion));
-      const back = views.get(cid);
-      if (back) { if (back.loading) await ready(back); back.hold = i; await load(back); }
-    });
-    offer(entry, gone.undo_ms);
-    known(v, gone.version); // a reading that began before the delete is out of date
-    v.hold = i;
-    v.error = null;
-    await load(v);
-  } catch (e) { v.error = coded(e); if (e.code === 'chat_not_found') await reread(v); }
-  changed();
+export function removeMessage(v, id, text) {
+  return alone(v, async () => {
+    const { cid } = v, i = at(v, id);
+    if (i < 0) return;
+    try {
+      const gone = await api.chatsDeleteMessage(cid, id);
+      const entry = { key: `m${gone.deletion}`, text: () => text(gone.messages) };
+      const undo = async () => put(await api.chatsUndoDeleteMessage(cid, gone.deletion));
+      entry.undo = () => once(entry, () => {
+        const back = views.get(cid);
+        return back ? alone(back, async () => { await undo(); back.hold = i; await load(back); }, true) : undo();
+      });
+      offer(entry, gone.undo_ms);
+      known(v, gone.version); // a reading that began before the delete is out of date
+      v.hold = i;
+      v.error = null;
+      await load(v);
+    } catch (e) { v.error = coded(e); if (e.code === 'chat_not_found') await reread(v); }
+  });
 }
 
 /* ---------- files of a conversation ---------- */
@@ -557,13 +613,13 @@ export async function save(cid, format) {
 export const importing = { busy: false, error: null };
 export async function bringIn() {
   if (importing.busy) return null;
-  const at = moves;
+  const from = moves;
   let shown = null;
   Object.assign(importing, { busy: true, error: null });
   changed();
   try {
     const { cancelled, conversation } = await api.chatsImport();
-    if (!cancelled) shown = await arrive(conversation, at);
+    if (!cancelled) shown = await arrive(conversation, from);
   } catch (e) { importing.error = coded(e); }
   importing.busy = false;
   changed();
@@ -573,25 +629,28 @@ export async function bringIn() {
 const answer = () => ({ role: 'assistant', model: S.instance?.name || '', content: '', thinking: '', done: false, status: 'generating', _new: true });
 
 /** Runs the command of a turn, with the messages it will make already on the page. */
-async function ask(v, command, { user = null, beside = [], besideUser = [], word = null, undone }) {
-  const reply = v.messages.at(-1);
+async function ask(v, command, { user = null, beside = [], besideUser = [], word = null, rest = [], undone = () => {} }) {
+  const reply = v.messages.at(-1), before = v.messages.at(user ? -3 : -2)?.id ?? null;
+  // a reading that came between may have put other messages in the place of these
+  const here = () => v.messages.includes(reply) && (!user || v.messages.includes(user));
+  let lost = false;
   Object.assign(v, { sending: true, stopPending: false, error: null, stats: null, compactError: null });
   changed();
   try {
     const turn = await command();
+    lost = !here();
     if (word != null && turn.user != null) {
       user = { role: 'user', content: word, done: true };
-      v.messages.splice(v.messages.length - 1, 0, user);
+      if (!lost) v.messages.splice(v.messages.indexOf(reply), 0, user);
     }
-    if (user) Object.assign(user, { id: turn.user, siblings: [...besideUser, turn.user], parent: v.messages.at(-3)?.id ?? null });
-    Object.assign(reply, { id: turn.reply, parent: turn.user ?? user?.id ?? v.messages.at(-2)?.id, siblings: [...beside, turn.reply], requestId: turn.request });
+    if (user) Object.assign(user, { id: turn.user, siblings: [...besideUser, turn.user], parent: before });
+    Object.assign(reply, { id: turn.reply, parent: turn.user ?? before, siblings: [...beside, turn.reply], requestId: turn.request });
     Object.assign(v, { id: turn.request, version: known(v, turn.version), busy: true, made: false });
     live.add(v.cid);
     touch(v);
     return true;
   } catch (e) {
-    v.messages.splice(v.messages.indexOf(reply), 1);
-    if (user) v.messages.splice(v.messages.indexOf(user), 1);
+    if (here()) v.messages = [...v.messages.filter((m) => m !== reply && m !== user), ...rest]; else lost = v.cid != null && !v.made;
     undone();
     v.error = coded(e);
     if (v.made) {
@@ -600,12 +659,13 @@ async function ask(v, command, { user = null, beside = [], besideUser = [], word
       forget(cid);
       Object.assign(v, { cid: null, meta: null, version: 0, made: false, gone: false });
       void api.chatsDelete(cid).catch(() => {});
-    } else if (e.code === 'chat_changed') await reread(v);
+    } else if (e.code === 'chat_changed') { lost = false; await reread(v); }
     if (v.cid == null) keep(v);
     return false;
   } finally {
     v.sending = false;
-    catchUp(v);
+    // the events of the turn wait for that reading
+    if (lost) void reread(v); else catchUp(v);
     if (v.stopPending && v.busy) void api.chatCancel(v.id).catch(() => {});
     v.stopPending = false;
     changed();
@@ -625,24 +685,24 @@ export function stop(v) {
 }
 
 /** Has notes made that stand for everything before the last question. The progress comes as events. */
-export async function compact(v) {
-  if (v.loading) await ready(v);
-  if (occupied(v) || !v.messages.length) return;
-  Object.assign(v, { sending: true, stopPending: false, compactError: null, error: null, compact: {} });
-  changed();
-  try {
-    const { request } = await api.chatsCompact({ id: v.cid, leaf: v.messages.at(-1).id, version: v.version, draft_bytes: encoder.encode(v.draft).length });
-    v.compacting = request;
-    live.add(v.cid);
-  } catch (e) {
-    v.compactError = coded(e);
-    if (e.code === 'chat_changed') await load(v);
-  }
-  v.sending = false;
-  catchUp(v);
-  if (v.stopPending && v.compacting) void api.chatCancel(v.compacting).catch(() => {});
-  v.stopPending = false;
-  changed();
+export function compact(v) {
+  return alone(v, async () => {
+    if (taken(v) || !v.messages.length) return;
+    Object.assign(v, { sending: true, stopPending: false, compactError: null, error: null, compact: {} });
+    changed();
+    try {
+      const { request } = await api.chatsCompact({ id: v.cid, leaf: v.messages.at(-1).id, version: v.version, draft_bytes: encoder.encode(v.draft).length });
+      v.compacting = request;
+      live.add(v.cid);
+    } catch (e) {
+      v.compactError = coded(e);
+      if (e.code === 'chat_changed') await load(v);
+    }
+    v.sending = false;
+    catchUp(v);
+    if (v.stopPending && v.compacting) void api.chatCancel(v.compacting).catch(() => {});
+    v.stopPending = false;
+  });
 }
 
 /** The bytes of a saved picture, for the page to draw. The CSP allows `data:` pictures and nothing else. */

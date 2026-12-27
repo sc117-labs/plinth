@@ -88,6 +88,7 @@
 .chat-empty .chips { justify-content: center; margin-top: var(--space-8); }
 .chat-app .msg .who { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
 .chat-app .msg { width: fit-content; max-width: 78%; min-width: 0; }
+.chat-app .msg.user:not(.refused, .editing) > .t-meta { color: inherit; }
 .ask-block { display: grid; grid-template-columns: minmax(0, 1fr); }
 .reply-block { gap: var(--space-4); }
 /* one quiet line under a message. Under a question it hangs into the gap below, so the reply does not move away for it */

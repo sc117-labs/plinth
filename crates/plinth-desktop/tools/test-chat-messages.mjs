@@ -133,7 +133,7 @@ test('what is done with a message right after the end of a reply is not undone b
   await meanwhile(() => act('chats-edit', button(2, 'chats-edit')));
   assert.equal($('#chat-edit').value, 'two');
   assert.deepEqual(await meanwhile(async () => {
-    S.chat.editing = { id: S.chat.messages[0].id, draft: 'ONE', attachments: [], attachError: null };
+    S.chat.editing = { id: S.chat.messages[0].id, draft: 'ONE', attachments: [], attachError: null, was: { draft: 'one', files: [] } };
     return chats.sendEdit(S.chat);
   }), ['ONE', '']);
 });
@@ -188,6 +188,148 @@ test('an answer that is older than what the page knows by then takes nothing bac
   found.open();
   await settle();
   right(e, ['one', 'a']);
+});
+
+test('what is pressed at a message is done to that message, also when the list is another one by then', async () => {
+  /** Deletes the message at 2 in a conversation of three turns, and presses something while the page still reads what is left. */
+  const pressed = async (press) => {
+    const c = await h.open([['one', 'a'], ['two', 'b'], ['three', 'c']]);
+    const g = gate(), real = fake.chats_get.bind(fake);
+    fake.chats_get = (req) => { const answer = real(req); delete fake.chats_get; return g.wait.then(() => answer); };
+    void act('chats-delete-message', item(2, 'chats-delete-message'));
+    await settle();
+    void press();
+    await settle();
+    g.open();
+    await settle();
+    assert.deepEqual(h.texts(), ['one', 'a']);
+    assert.equal(notes().trim(), '');
+    return c;
+  };
+  // the one below went with it, so there is nothing left to do
+  await pressed(() => act('chats-delete-message', item(4, 'chats-delete-message')));
+  assert.equal(h.calls('chats_delete_message').length, 1);
+  await pressed(() => act('chats-edit', button(4, 'chats-edit')));
+  assert.equal($('#chat-edit'), null);
+  await pressed(() => act('chats-regenerate', button(5, 'chats-regenerate')));
+  assert.equal(h.calls('chats_regenerate').length, 0);
+  await pressed(() => chats.goOn(S.chat, 'Continue'));
+  assert.equal(h.calls('chats_continue').length, 0);
+});
+
+test('a second press on a row that has another version by then does not go to that version', async () => {
+  for (const [name, cmd] of [['chats-delete-message', 'chats_delete_message'], ['chats-edit', 'chats_edit'], ['chats-regenerate', 'chats_regenerate']]) {
+    const user = name === 'chats-edit', at = user ? 2 : 3;
+    const c = await h.open([['one', 'a'], ['two', 'b']]);
+    const [, , question, reply] = [...c.messages.keys()];
+    // the version that takes the place of the one that is deleted
+    if (user) { fake.add(c, 2 + (question - 3), 'user', 'TWO'); fake.add(c, c.current_leaf, 'assistant', 'B'); fake.setLeaf(c, reply); }
+    else { fake.add(c, question, 'assistant', 'B'); fake.setLeaf(c, reply); }
+    await chats.load(S.chat);
+    await settle();
+    const g = gate(), real = fake.chats_get.bind(fake);
+    fake.chats_get = (req) => { const answer = real(req); delete fake.chats_get; return g.wait.then(() => answer); };
+    const second = name === 'chats-delete-message' ? () => item(at, name) : () => button(at, name), pressed = second();
+    void act('chats-delete-message', item(at, 'chats-delete-message'));
+    await settle();
+    void act(name, name === 'chats-delete-message' ? second() : pressed);
+    await settle();
+    g.open();
+    await settle();
+    assert.equal(versions(at), null);
+    assert.deepEqual(h.texts(), user ? ['one', 'a', 'TWO', 'B'] : ['one', 'a', 'two', 'B'], `${name}: the other version is there`);
+    assert.equal(h.calls('chats_delete_message').length, 1);
+    if (cmd !== 'chats_delete_message') assert.equal(h.calls(cmd).length, 0);
+    assert.equal($('#chat-edit'), null);
+    for (const u of chats.undos.splice(0)) clearTimeout(u.timer);
+    fake.calls.length = 0;
+  }
+});
+
+test('an item of a menu that was open when the messages changed is about the message it was opened at', async () => {
+  const c = await h.open([['one', 'a'], ['two', 'b'], ['three', 'c']]);
+  const pressed = item(3, 'chats-delete-message'), id = [...c.messages.keys()][3];
+  // the first two messages are not on this branch any more
+  fake.add(c, null, 'user', 'ONE');
+  await chats.load(S.chat);
+  await settle();
+  assert.deepEqual(h.texts(), ['ONE']);
+  await act('chats-delete-message', pressed);
+  assert.deepEqual(h.calls('chats_delete_message').filter((r) => r.message !== id), []);
+  assert.deepEqual(h.texts(), ['ONE']);
+});
+
+test('while another version is on its way nothing is sent or edited, and nothing is lost', async () => {
+  const c = await h.open([['one', 'a'], ['two', 'b']]);
+  const [first, , , last] = [...c.messages.keys()];
+  fake.add(c, first, 'assistant', 'A');
+  fake.setLeaf(c, last);
+  await chats.load(S.chat);
+  h.flush();
+  const g = gate();
+  fake.hold.chats_select = g.wait;
+  fake.fail.chats_send = 'chat_store_disk_full';
+  const before = steps(1)[1];
+  void act('chats-version', before);
+  await settle();
+  h.type('not yet');
+  void act('chat-send');
+  void chats.send(S.chat, 'behind its back');
+  void act('chats-edit', button(2, 'chats-edit'));
+  await settle();
+  g.open();
+  await settle();
+  assert.deepEqual(h.texts(), ['one', 'A'], 'the version that was asked for, whole');
+  assert.equal(h.calls('chats_send').length, 0);
+  assert.match($('#chat-in').value, /not yet/);
+  assert.equal($('#chat-edit'), null);
+  // and the send that fails on it takes only its own two messages away
+  await act('chat-send');
+  assert.deepEqual(h.texts(), ['one', 'A']);
+  assert.match(notes(), /disk is full/);
+});
+
+test('a turn that fails after the page has read another branch leaves that branch alone', async () => {
+  const c = await h.open([['one', 'a'], ['two', 'b']]);
+  for (const works of [false, true]) {
+    const g = gate();
+    fake.hold.chats_regenerate = g.wait;
+    if (!works) fake.fail.chats_regenerate = 'chat_store_disk_full';
+    void act('chats-regenerate', button(3, 'chats-regenerate'));
+    await settle();
+    await chats.load(S.chat); // "Try again" of an earlier failure, for example
+    g.open();
+    await settle();
+    assert.deepEqual(h.texts(), works ? ['one', 'a', 'two', ''] : ['one', 'a', 'two', 'b']);
+  }
+  fake.delta(c.id, 'B');
+  fake.end(c.id);
+  await settle();
+  assert.deepEqual(h.texts(), ['one', 'a', 'two', 'B']);
+});
+
+test('an old answer is never shown, however often it comes; then there is a button to try again', async () => {
+  const c = await h.open([['one', 'a'], ['two', 'b']]);
+  const old = structuredClone(fake.get(c.id)), real = fake.chats_get.bind(fake);
+  let stale = 2;
+  fake.chats_get = (req) => (stale-- > 0 ? structuredClone(old) : real(req));
+  try {
+    await act('chats-delete-message', item(2, 'chats-delete-message'));
+    assert.deepEqual(h.texts(), ['one', 'a'], 'twice an old one');
+    await act('chats-undo', $('#chat-undos button'));
+    stale = Infinity;
+    old.conversation.version = S.chat.version;
+    await act('chats-delete-message', item(2, 'chats-delete-message'));
+    assert.match(notes(), /could not be brought up to date/);
+    h.type('keep me');
+    await act('chat-send');
+    assert.equal(h.calls('chats_send').length, 0, 'nothing is built on what is out of date');
+    assert.equal($('#chat-in').value, 'keep me');
+    stale = 0;
+    await act('chats-reload');
+    assert.deepEqual(h.texts(), ['one', 'a']);
+    assert.equal(notes().trim(), '');
+  } finally { delete fake.chats_get; }
 });
 
 /* ---------- going on ---------- */
@@ -371,6 +513,54 @@ test('an edit stays with its conversation', async () => {
   assert.equal($('#chat-edit').value, 'half done');
 });
 
+test('each message keeps its own unsent changes until they are sent or given up', async () => {
+  const c = await withFiles();
+  await h.say('second');
+  fake.delta(c.id, 'fine');
+  fake.end(c.id);
+  await settle();
+  const marked = () => [0, 2].map((i) => entry(i).textContent.includes('Unsent changes'));
+  const names = () => $('#chat-edit-files').querySelectorAll('.attach-name').map((n) => n.textContent);
+  // nothing was changed, so there is nothing to keep
+  await act('chats-edit', button(0, 'chats-edit'));
+  await act('chats-edit', button(2, 'chats-edit'));
+  assert.deepEqual(marked(), [false, false]);
+  write('SECOND');
+  await act('chats-edit', button(0, 'chats-edit'));
+  assert.deepEqual(marked(), [false, true]);
+  write('LOOK');
+  await act('chat-unattach', $('#chat-edit-files').querySelectorAll('[data-action="chat-unattach"]')[0]);
+  // a file that is still read when the other message is edited
+  let done;
+  const reader = globalThis.FileReader;
+  globalThis.FileReader = class { readAsDataURL() { done = () => { this.result = 'data:text/plain;base64,Yw=='; this.onload(); }; } abort() {} };
+  try {
+    $('#chat-file').click = () => {};
+    await act('chat-attach', $('.editing [data-action="chat-attach"]'));
+    Object.assign($('#chat-file'), { files: [{ name: 'c.txt', type: 'text/plain', size: 1 }] });
+    chat.onChange({ target: $('#chat-file') });
+    await settle();
+    await act('chats-edit', button(2, 'chats-edit'));
+    assert.equal($('#chat-edit').value, 'SECOND');
+    assert.deepEqual(marked(), [true, false]);
+    done();
+    await settle();
+  } finally { globalThis.FileReader = reader; }
+  assert.deepEqual(names(), [], 'the file went to the message it was added to');
+  await act('chats-edit', button(0, 'chats-edit'));
+  assert.deepEqual([$('#chat-edit').value, names()], ['LOOK', ['b.txt', 'c.txt']]);
+  await act('chats-edit-cancel');
+  assert.deepEqual(marked(), [false, true], 'given up is gone, and the other one waits');
+  assert.equal(entry(0).querySelector('.msg-attach').querySelectorAll('[data-action="chat-unattach"]').length, 0, 'the message has its own files again, not those of the editor');
+  assert.deepEqual(['a.txt', 'b.txt', 'c.txt'].map((n) => entry(0).textContent.includes(n)), [true, true, false]);
+  await act('chats-edit', button(0, 'chats-edit'));
+  assert.deepEqual([$('#chat-edit').value, names()], ['look', ['a.txt', 'b.txt']]);
+  await act('chats-edit', button(2, 'chats-edit'));
+  await act('chats-edit-send');
+  assert.deepEqual(h.texts(), ['look', 'seen', 'SECOND', '']);
+  assert.deepEqual(marked(), [false, false]);
+});
+
 test('an edit is still there, with its files, after a look at many other conversations', async () => {
   const c = await withFiles();
   await act('chats-edit', button(0, 'chats-edit'));
@@ -433,7 +623,7 @@ test('what was asked for in one conversation takes nobody out of another one, an
 test('an editor that opens late takes the focus only from the message it was asked for at', async () => {
   const late = async (then) => {
     const b = await h.open([['x', 'y']]);
-    chats.beginEdit(S.chat, 0);
+    chats.beginEdit(S.chat, S.chat.messages[0].id);
     await settle();
     const c = await withFiles();
     await settle();

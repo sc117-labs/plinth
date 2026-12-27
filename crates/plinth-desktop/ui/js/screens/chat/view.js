@@ -58,7 +58,8 @@ export function morph(a, b) {
     const nextY = y.nextSibling;
     if (!x) { a.append(y); y = nextY; continue; }
     const nextX = x.nextSibling;
-    if (x.nodeType !== y.nodeType || x.nodeName !== y.nodeName) x.replaceWith(y);
+    // what someone else patches is never made into a part that is drawn from here, nor the other way round
+    if (x.nodeType !== y.nodeType || x.nodeName !== y.nodeName || (x.nodeType === 1 && x.hasAttribute('data-keep') !== y.hasAttribute('data-keep'))) x.replaceWith(y);
     else if (x.nodeType !== 1) setText(x, y.data);
     else if (kept(x)) { if (x.hasAttribute('data-keep')) patchAttrs(x, y); }
     else morph(x, y);

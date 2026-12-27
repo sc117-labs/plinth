@@ -165,7 +165,8 @@ function thinkHtml(m, i, shell) {
 /** `shell` leaves out the two parts that stream (the thinking and the answer): patchMessage puts those in place itself. */
 export function msgHtml(m, i, shell = false) {
   // _new is set once, when the message is pushed: the bubble rises as it arrives, and a streamed patch never re-enters.
-  const refused = m.refused && m.role === 'user' ? `<p class="t-meta">${t('chats.refused')}</p>` : '';
+  const refused = (m.refused && m.role === 'user' ? `<p class="t-meta">${t('chats.refused')}</p>` : '')
+    + (chats.hasEdit(S.chat, m.id) ? `<p class="t-meta">${t('chats.unsent_edit')}</p>` : '');
   const live = m.done === false;
   const open = `<div class="msg ${m.role}${live ? ' live' : ''}${m._new ? ' enter' : ''}${m.refused ? ' refused' : ''}"${live ? ' aria-busy="true"' : ''}>`;
   // what the person typed stays exactly what they typed
@@ -213,11 +214,11 @@ function editHtml(c) {
 }
 
 /** ‹2/3›: which version of this message is shown, and the way to the others. */
-function versionsHtml(c, m, i) {
+function versionsHtml(c, m) {
   const all = m.siblings || [], at = all.indexOf(m.id);
   if (all.length < 2 || at < 0) return '';
   const off = chats.occupied(c) || lockedAway(c);
-  const step = (to, icon, label) => `<button type="button" class="icon-btn" data-action="chats-version" data-i="${i}" data-id="${all[to] ?? ''}" aria-label="${label}" title="${label}"${off || all[to] == null ? ' disabled' : ''}>${ico(icon, true)}</button>`;
+  const step = (to, icon, label) => `<button type="button" class="icon-btn" data-action="chats-version" data-from="${m.id}" data-id="${all[to] ?? ''}" aria-label="${label}" title="${label}"${off || all[to] == null ? ' disabled' : ''}>${ico(icon, true)}</button>`;
   return `<span class="versions" role="group" aria-label="${ta('chats.version_of', { at: at + 1, all: all.length })}">${step(at - 1, 'chevron-left', ta('chats.version_before'))}<span aria-hidden="true">${at + 1}/${all.length}</span>${step(at + 1, 'chevron-right', ta('chats.version_after'))}</span>`;
 }
 /** Whether nothing in this conversation can be changed: the saved ones are those of a newer Plinth. */
@@ -234,14 +235,14 @@ function choices(c, m, i) {
     return [
       ['chat-copy', 'copy', t('chats.copy_text'), !m.content],
       ['chats-edit', 'edit', t('chats.edit'), !sendable(c)],
-      ['chats-delete-message', 'trash', t('chats.delete'), lockedAway(c) || c.sending],
+      ['chats-delete-message', 'trash', t('chats.delete'), lockedAway(c) || c.sending || !!c.doing],
     ];
   }
   return [
     ['chat-copy', 'copy', t('common.copy'), !m.content],
     ['chats-regenerate', 'refresh', t('chats.regenerate'), !canRepeat(c, i)],
     ['chats-fork', 'fork', t('chats.fork'), lockedAway(c)],
-    ['chats-delete-message', 'trash', t('chats.delete'), lockedAway(c) || c.sending],
+    ['chats-delete-message', 'trash', t('chats.delete'), lockedAway(c) || c.sending || !!c.doing],
   ];
 }
 /** The line under a message. The last reply shows its buttons; those of the others come with the pointer or the focus, and where
@@ -250,13 +251,13 @@ function choices(c, m, i) {
 function footHtml(m, i) {
   const c = S.chat;
   if (m.id == null || m.done === false || (c.editing && c.editing.id === m.id)) return '';
-  const button = (action, icon, label, off, title = label) => `<button type="button" class="btn btn-ghost sm quick" data-action="${action}" data-i="${i}" title="${esc(title)}"${off ? ' disabled' : ''}>${ico(icon, true)}<span>${label}</span></button>`;
+  const button = (action, icon, label, off, title = label) => `<button type="button" class="btn btn-ghost sm quick" data-action="${action}" data-id="${m.id}" title="${esc(title)}"${off ? ' disabled' : ''}>${ico(icon, true)}<span>${label}</span></button>`;
   const quick = m.role === 'user'
     ? button('chats-edit', 'edit', t('chats.edit'), !sendable(c))
     : (canGoOn(c, m) ? button('chats-continue', 'resume', t('chats.go_on'), !sendable(c)) : '')
       + (m.content ? button('chat-copy', 'copy', t('common.copy'), false, t('chat.copy_reply')) : '')
       + button('chats-regenerate', 'refresh', t('chats.regenerate'), !canRepeat(c, i));
-  const versions = versionsHtml(c, m, i), actions = `<span class="msg-actions">${quick}<button type="button" class="icon-btn" data-action="chats-message-menu" data-i="${i}" aria-haspopup="menu" aria-label="${ta('chats.more_actions')}">${ico('more', true)}</button></span>`;
+  const versions = versionsHtml(c, m), actions = `<span class="msg-actions">${quick}<button type="button" class="icon-btn" data-action="chats-message-menu" data-id="${m.id}" aria-haspopup="menu" aria-label="${ta('chats.more_actions')}">${ico('more', true)}</button></span>`;
   return m.role === 'user' ? actions + versions : versions + actions;
 }
 
@@ -366,7 +367,8 @@ function notesHtml(c) {
   const unsaved = c.unsaved
     ? `<div class="notice caution" role="alert">${ico('warning')}<div class="grow"><p class="t-item">${t('chats.unsaved')}</p><p class="t-meta">${esc(errParts(c.unsaved.error).what)} ${t('chats.unsaved_note')}</p></div></div>`
     : '';
-  const loading = c.loadError ? `${errorBlock({ ...c.loadError, noReport: true })}<div class="chips"><button type="button" class="btn btn-outline sm" data-action="chats-reload">${t('chats.try_again')}</button></div>` : '';
+  const failed = c.loadError?.stale ? { what: t('chats.stale'), why: t('chats.stale_note') } : c.loadError;
+  const loading = failed ? `${errorBlock({ ...failed, noReport: true })}<div class="chips"><button type="button" class="btn btn-outline sm" data-action="chats-reload">${t('chats.try_again')}</button></div>` : '';
   return `${loading}${unsaved}${c.compactError ? errorBlock({ ...c.compactError, next: [] }) : ''}${c.error && !same ? errorBlock(c.error, ERROR_ACTIONS) : ''}${why}`;
 }
 
@@ -1050,6 +1052,10 @@ document.addEventListener('paste', (e) => {
   addFiles(files, holderAt(e.target));
 });
 
+/** The message a button or an item of a menu was drawn for. The list may be another one by the time it is pressed, so it names the message
+ *  and not its place. */
+const messageOf = (b) => S.chat.messages.find((m) => m.id === Number(b.dataset.id));
+
 export const actions = {
   ...side.actions,
   'chats-new'() { side.closeDrawer(); clearChat(); $('#chat-in')?.focus(); },
@@ -1057,35 +1063,35 @@ export const actions = {
   'chats-use-running'() { return chats.useRunning(S.chat); },
   'chats-earlier'() { showEarlier(); },
   'chat-copy'(b) {
-    const m = S.chat.messages[Number(b.dataset.i)], node = nodes.get(m);
+    const m = messageOf(b), node = nodes.get(m);
     if (!m?.content) return;
     if (!b.closest('#chat-menu')) return copyFrom(b, m.content, $('.md', node));
     side.closeMenu(); // its button is gone before it could say "Copied"
     return copyFrom(null, m.content, $(m.role === 'user' ? 'p' : '.md', bubbleOf(node)));
   },
   'chats-message-menu'(b) {
-    const c = S.chat, i = Number(b.dataset.i), m = c.messages[i];
+    const c = S.chat, m = messageOf(b);
     if (!m) return;
     // the buttons beside it are reached with a pointer, the keyboard and a screen reader; only where nothing hovers are they not shown
     const beside = matchMedia('(hover: hover)').matches ? [...b.parentElement.querySelectorAll('.quick')].map((q) => q.dataset.action) : [];
-    side.openItems(b, choices(c, m, i).filter(([action]) => !beside.includes(action)).map((x) => [...x, `data-i="${i}"`]));
+    side.openItems(b, choices(c, m, c.messages.indexOf(m)).filter(([action]) => !beside.includes(action)).map((x) => [...x, `data-id="${m.id}"`]));
   },
   async 'chats-version'(b) {
-    const c = S.chat, i = Number(b.dataset.i), after = b === b.parentElement.lastElementChild;
-    await chats.select(c, i, Number(b.dataset.id));
+    const c = S.chat, id = Number(b.dataset.id), after = b === b.parentElement.lastElementChild;
+    await chats.select(c, Number(b.dataset.from), id);
     // the button went with the version it belonged to; the one in its place takes the focus, or its neighbour at the end
-    const now = [...(nodes.get(c.messages[i])?.querySelectorAll('[data-action="chats-version"]') || [])];
+    const now = [...(nodes.get(c.messages.find((m) => m.id === id))?.querySelectorAll('[data-action="chats-version"]') || [])];
     if (S.chat === c && side.focusFree('.versions')) (now[after ? 1 : 0]?.disabled ? now[after ? 0 : 1] : now[after ? 1 : 0])?.focus({ preventScroll: true });
   },
   'chats-regenerate'(b) {
     side.closeMenu();
-    return chats.again(S.chat, Number(b.dataset.i));
+    return chats.again(S.chat, Number(b.dataset.id));
   },
   'chats-continue'() { return chats.goOn(S.chat, t('chats.continue_word')); },
   async 'chats-edit'(b) {
     side.closeMenu();
     const c = S.chat;
-    await chats.beginEdit(c, Number(b.dataset.i));
+    await chats.beginEdit(c, Number(b.dataset.id));
     if (S.chat !== c || !side.focusFree('#chat-menu, .msg-foot')) return;
     const box = $('#chat-edit');
     box?.focus({ preventScroll: true });
@@ -1095,12 +1101,12 @@ export const actions = {
   'chats-edit-send'() { return sendEdit(); },
   async 'chats-fork'(b) {
     side.closeMenu();
-    const c = S.chat, shown = await chats.fork(c, Number(b.dataset.i), t('chats.fork_title', { title: side.nameOf(c.meta) }));
+    const c = S.chat, shown = await chats.fork(c, Number(b.dataset.id), t('chats.fork_title', { title: side.nameOf(c.meta) }));
     if (shown != null && side.focusFree()) $('#h-chat')?.focus(); // another page now: say its name, and do not leave the focus nowhere
   },
   async 'chats-delete-message'(b) {
     side.closeMenu();
-    await chats.removeMessage(S.chat, Number(b.dataset.i), (count) => t('chats.deleted_messages', { count }));
+    await chats.removeMessage(S.chat, Number(b.dataset.id), (count) => t('chats.deleted_messages', { count }));
     side.focusUndo();
   },
   'chat-copy-code'(b) {
