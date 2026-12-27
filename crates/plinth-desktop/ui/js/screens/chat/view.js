@@ -35,7 +35,11 @@ export function patchText(el, text) {
 }
 
 function patchAttrs(a, b) {
-  for (const { name } of [...a.attributes]) if (name !== 'style' && !b.hasAttribute(name)) a.removeAttribute(name);
+  for (const { name } of [...a.attributes]) {
+    if (name === 'style' || b.hasAttribute(name)) continue;
+    a.removeAttribute(name);
+    if (name === 'data-ms') a.style.cssText = ''; // the styles it set go with it
+  }
   for (const { name, value } of [...b.attributes]) {
     if (name === 'style' || a.getAttribute(name) === value) continue;
     a.setAttribute(name, value);

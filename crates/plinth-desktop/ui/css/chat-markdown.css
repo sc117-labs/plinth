@@ -1,5 +1,5 @@
 /* A model's reply drawn from Markdown (js/screens/chat/markdown.js). Tokens only, like desktop.css.
-   No hue: code is told apart by weight, shade and slant, the way DESIGN.md builds hierarchy. */
+   Code is the one place with hues besides the badges (DESIGN.md). Bold keywords and slanted comments tell it apart without them. */
 
 /* wrappers that let a redraw replace what is around the conversation without touching the conversation */
 .chat-part { display: contents; }
@@ -41,12 +41,14 @@
 .md-lang { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: var(--type-meta); color: var(--color-secondary); }
 .md-code pre { overflow-x: auto; padding: var(--space-4) var(--space-16) var(--space-14); font: var(--type-code); tab-size: 4; white-space: pre; overflow-wrap: normal; color: var(--color-text); }
 .md-code pre:focus-visible, .md-table:focus-visible { outline-offset: calc(var(--layout-focus-w) * -1); border-radius: var(--radius-day-box); }
-.hljs-keyword, .hljs-built_in, .hljs-tag .hljs-name, .hljs-selector-tag, .hljs-section, .hljs-meta .hljs-keyword { color: var(--color-ink); font-weight: 700; }
-.hljs-title, .hljs-type, .hljs-attr, .hljs-variable, .hljs-property, .hljs-selector-class, .hljs-selector-id { color: var(--color-ink); }
-.hljs-literal, .hljs-number, .hljs-symbol { color: var(--color-ink); font-style: italic; }
-.hljs-string, .hljs-regexp, .hljs-attribute { color: var(--color-secondary); }
-.hljs-comment, .hljs-quote, .hljs-meta, .hljs-doctag { color: var(--color-secondary); font-style: italic; }
-.hljs-addition { color: var(--color-ink); font-weight: 700; }
+.hljs-keyword, .hljs-tag .hljs-name, .hljs-selector-tag, .hljs-section { color: var(--color-code-keyword); font-weight: 700; }
+.hljs-title, .hljs-built_in { color: var(--color-code-function); }
+.hljs-literal, .hljs-number, .hljs-symbol { color: var(--color-code-number); }
+.hljs-string, .hljs-regexp { color: var(--color-code-string); }
+.hljs-comment, .hljs-quote, .hljs-meta, .hljs-doctag { color: var(--color-code-comment); font-style: italic; }
+.hljs-type, .hljs-attr, .hljs-attribute, .hljs-variable, .hljs-property, .hljs-selector-class, .hljs-selector-id { color: var(--color-ink); }
+.hljs-subst { color: var(--color-text); }
+.hljs-addition { color: var(--color-code-string); font-weight: 700; }
 .hljs-deletion { color: var(--color-secondary); text-decoration: line-through; }
 .hljs-emphasis { font-style: italic; }
 .hljs-strong { font-weight: 700; }

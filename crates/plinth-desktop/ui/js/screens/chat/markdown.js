@@ -58,10 +58,19 @@ function codeHtml(source, info) {
 /* ---------- formulas ---------- */
 const MATH_TAGS = /^(?:math|semantics|none|m(?:i|n|o|s|row|sup|sub|subsup|under|over|underover|frac|sqrt|root|table|tr|td|text|space|style|padded|phantom|enclose|multiscripts|prescripts|error))$/;
 const MATH_ATTRS = /^(?:class|accent|accentunder|columnalign|depth|display|displaystyle|fence|form|height|largeop|linebreak|linethickness|lspace|mathbackground|mathcolor|mathsize|mathvariant|maxsize|minsize|movablelimits|notation|rowspacing|rspace|scriptlevel|separator|stretchy|symmetric|voffset|width)$/;
+// Every CSS property the pinned Temml (0.14.1) writes on a MathML node, read from its source, except position, right and
+// bottom (\llap): a formula may not leave its place in the text. An update of Temml means reading that list again.
+const MATH_STYLES = new Set(['border', 'border-top', 'border-right', 'border-bottom', 'border-left', 'color', 'display', 'font-family', 'font-style',
+  'font-weight', 'height', 'justify-content', 'left', 'margin-left', 'math-depth', 'padding', 'padding-top', 'padding-right', 'padding-bottom',
+  'padding-left', 'text-align', 'transform', 'width']);
 const TAG = /<(\/?)([A-Za-z][\w-]*)((?:\s+[\w:-]+="[^"<>]*")*)\s*\/?>/g;
 
+/** The declarations of a `style` attribute that are on the list, with plain values: no url(), no var(), no escapes. */
+const mathStyle = (value) => value.split(';').map((s) => /^\s*([a-z-]+)\s*:\s*((?:[-\w#.%,'\s]|scaleX\(-1\))+)$/.exec(s))
+  .filter((m) => m && MATH_STYLES.has(m[1])).map((m) => `${m[1]}:${m[2].trim()}`).join(';');
+
 /** Temml's markup with only MathML left in it. Anything else in it is an error, and the caller shows the source. */
-function cleanMath(markup) {
+export function cleanMath(markup) {
   if (markup.replace(TAG, '').includes('<')) throw new Error('unexpected markup');
   return markup.replace(TAG, (_, close, tag, attrs) => {
     if (!MATH_TAGS.test(tag) && tag !== 'span') throw new Error('unexpected tag');
@@ -69,7 +78,7 @@ function cleanMath(markup) {
     let kept = '';
     for (const [, name, value] of attrs.matchAll(/([\w:-]+)="([^"]*)"/g)) {
       if (name === 'style') {
-        const safe = value.split(';').filter((s) => /^[a-z-]+:[-\w#.%\s()]*$/.test(s) && !/url|expression/i.test(s)).join(';');
+        const safe = mathStyle(value);
         if (safe) kept += ` data-ms="${safe}"`;
       } else if (MATH_ATTRS.test(name)) kept += ` ${name}="${value}"`;
     }

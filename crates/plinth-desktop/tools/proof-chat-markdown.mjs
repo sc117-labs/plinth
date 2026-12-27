@@ -67,9 +67,9 @@ const SHOT = {
 $n$ is prime when nothing from 2 to $\\sqrt{n}$ divides it. A cloud GPU at $2 to $4 an hour is **not** needed.
 
 \`\`\`python
-def is_prime(n: int) -> bool:
-    # the square root is enough
+def is_prime(n: int) -> bool:  # the square root is enough
     return n > 1 and all(n % d for d in range(2, int(n ** 0.5) + 1))
+print("prime" if is_prime(97) else "not prime")
 \`\`\`
 
 | Method | Time | Good for |
@@ -83,9 +83,9 @@ $$\\pi(x) \\approx \\int_2^x \\frac{dt}{\\ln t}$$`,
 从 2 到 $\\sqrt{n}$ 都不能整除 $n$ 时，$n$ 就是质数。**不需要**每小时 $2 到 $4 的云显卡。
 
 \`\`\`python
-def is_prime(n: int) -> bool:
-    # 试到平方根就够了
+def is_prime(n: int) -> bool:  # 试到平方根就够了
     return n > 1 and all(n % d for d in range(2, int(n ** 0.5) + 1))
+print("是质数" if is_prime(97) else "不是质数")
 \`\`\`
 
 | 方法 | 时间复杂度 | 适合 |

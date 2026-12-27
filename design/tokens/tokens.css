@@ -32,6 +32,11 @@
   --color-scrim: rgba(22, 23, 24, 0.45);
   --color-focus: #161718;
   --color-danger-wash: rgba(22, 23, 24, 0.12);
+  --color-code-keyword: #684D9D;
+  --color-code-string: #396A48;
+  --color-code-number: #795B2A;
+  --color-code-comment: #66696B;
+  --color-code-function: #38618A;
   --color-on-slab: #FFFFFF;
   --color-on-slab-meta: rgba(255, 255, 255, 0.62);
   --color-on-slab-faint: rgba(255, 255, 255, 0.50);
@@ -73,6 +78,11 @@
     --color-scrim: rgba(0, 0, 0, 0.6);
     --color-focus: #F2F3F3;
     --color-danger-wash: rgba(242, 243, 243, 0.14);
+    --color-code-keyword: #BEACE2;
+    --color-code-string: #98C3A5;
+    --color-code-number: #D3BA92;
+    --color-code-comment: #8F9294;
+    --color-code-function: #A2BDD7;
     --color-on-slab: #FFFFFF;
     --color-on-slab-meta: rgba(255, 255, 255, 0.62);
     --color-on-slab-faint: rgba(255, 255, 255, 0.50);
@@ -112,6 +122,11 @@
   --color-scrim: rgba(0, 0, 0, 0.6);
   --color-focus: #F2F3F3;
   --color-danger-wash: rgba(242, 243, 243, 0.14);
+  --color-code-keyword: #BEACE2;
+  --color-code-string: #98C3A5;
+  --color-code-number: #D3BA92;
+  --color-code-comment: #8F9294;
+  --color-code-function: #A2BDD7;
   --color-on-slab: #FFFFFF;
   --color-on-slab-meta: rgba(255, 255, 255, 0.62);
   --color-on-slab-faint: rgba(255, 255, 255, 0.50);

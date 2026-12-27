@@ -162,6 +162,31 @@ test('when the code colours or the parser itself fail, the words are still there
   } finally { hljs.highlight = highlight; MarkdownIt.prototype.parse = parse; }
 });
 
+test('of a formula\'s styles only the ones Temml lays out with get through', async () => {
+  const { cleanMath } = await load('screens/chat/markdown.js');
+  const kept = (style) => /data-ms="([^"]*)"/.exec(cleanMath(`<mrow style="${style}"><mi>x</mi></mrow>`))?.[1] ?? '';
+  for (const style of ['position:fixed', 'position: absolute', 'right:0', 'bottom:0', 'top:0', 'inset:0', 'z-index:9', 'background:red', 'background-image:url(https://evil.test/x)', 'background-color:#fff', 'content:x', 'opacity:0', 'cursor:none', 'animation:x 1s', '--x:1', 'POSITION:fixed', 'width:calc(1px)', 'color:var(--x)', 'border:url(x)', 'transform:scale(99)', 'color:\\72 ed']) assert.equal(kept(style), '', style);
+  assert.equal(kept('position:fixed;padding:3pt;background:red;border:1px solid;'), 'padding:3pt;border:1px solid');
+  for (const style of ['padding-left:0em', 'border-top:0.06em dashed', 'color:#ff0000', 'display:block math', 'math-depth:0', 'text-align:left', 'transform:scaleX(-1)', "font-family:Cambria, 'Times New Roman', serif"]) assert.equal(kept(style), style);
+  // the same from real formulas
+  assert.doesNotMatch(draw('$$a\\llap{b}\\colorbox{red}{c}$$').querySelector('.md').innerHTML, /position|background-|right:|bottom:/);
+  assert.match(draw('$$\\color{red}x$$').querySelector('.md').innerHTML, /data-ms="color:#ff0000"/);
+});
+
+test('a node that loses its styles in a patch loses them on the page too', async () => {
+  const { morph, parseHtml } = await load('screens/chat/view.js');
+  const one = (html) => parseHtml(html).firstElementChild;
+  const live = one('<math><mrow data-ms="color:#ff0000;padding:3pt"><mi>x</mi></mrow></math>');
+  const row = live.firstElementChild;
+  assert.equal(row.style.cssText, 'color:#ff0000;padding:3pt');
+  morph(live, one('<math><mrow><mi>x</mi></mrow></math>'));
+  assert.equal(live.firstElementChild, row, 'the node is reused');
+  assert.equal(row.hasAttribute('data-ms'), false);
+  assert.equal(row.style.cssText, '');
+  morph(live, one('<math><mrow data-ms="color:#00ff00"><mi>x</mi></mrow></math>'));
+  assert.equal(row.style.cssText, 'color:#00ff00');
+});
+
 test('nothing a model writes becomes markup of its own, and links are http, https or mailto only', () => {
   const m = draw('<script>alert(1)</script>\n\n<img src=x onerror=alert(1)>\n\n<iframe src=x></iframe>\n\n[a](javascript:alert(1)) [b](data:text/html,x) [c](file:///C:/x) [d](JaVaScRiPt:alert(1))\n\n<javascript:alert(1)>\n\n$\\href{javascript:alert(1)}{x}$ $\\class{x}{y}$\n\n```"><img src=x>\ncode\n```');
   assert.equal(count(m, 'script,img,iframe,.md-link,[onerror]'), 0);
@@ -353,6 +378,31 @@ test('text made to be slow to read is not slow', async () => {
     new ReplyFeed().update(src, false);
     assert.ok(Date.now() - start < 3000, `${name} took ${Date.now() - start} ms`);
   }
+});
+
+test('code colours read well in both themes, and not by colour alone', () => {
+  const tokens = path.join(ui, '../../../design/tokens');
+  const { theme } = JSON.parse(readFileSync(path.join(tokens, 'tokens.json'), 'utf8'));
+  const generated = readFileSync(path.join(tokens, 'tokens.css'), 'utf8');
+  const css = readFileSync(path.join(ui, 'css/chat-markdown.css'), 'utf8');
+  assert.match(css, /\.md-code \{[^}]*background: var\(--color-pebble\)/, 'the ground the colours are measured on');
+  const light = (hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255)
+    .map((v) => (v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4)).reduce((sum, v, i) => sum + v * [0.2126, 0.7152, 0.0722][i], 0);
+  const contrast = (a, b) => { const [lo, hi] = [light(a), light(b)].sort((x, y) => x - y); return (hi + 0.05) / (lo + 0.05); };
+  const names = ['keyword', 'string', 'number', 'comment', 'function'].map((n) => `code-${n}`);
+  for (const [name, colours] of Object.entries(theme)) {
+    for (const key of [...names, 'text', 'ink', 'secondary']) {
+      const ratio = contrast(colours[key], colours.pebble);
+      assert.ok(ratio >= 4.5, `${name} ${key}: ${ratio.toFixed(2)}:1`);
+      // light is written once; dark twice, for the system setting and for the switch
+      const times = generated.split(`--color-${key}: ${colours[key]};`).length - 1;
+      assert.ok(times >= (name === 'dark' ? 2 : 1), `tokens.css is out of date: run design/mockups/tools/build-tokens.mjs (${name} ${key})`);
+    }
+    assert.equal(new Set(names.map((k) => colours[k])).size, names.length, `${name}: one colour each`);
+  }
+  for (const key of names) assert.ok(css.includes(`var(--color-${key})`), key);
+  assert.match(css, /\.hljs-keyword[^}]*var\(--color-code-keyword\); font-weight: 700/);
+  assert.match(css, /\.hljs-comment[^}]*var\(--color-code-comment\); font-style: italic/);
 });
 
 test('the vendored libraries are the published files, unchanged', () => {
