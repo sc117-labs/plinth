@@ -1477,7 +1477,8 @@ fn a_hostile_import_is_refused_or_made_harmless_and_never_half_saved() {
         let mut v = good.clone();
         change(&mut v);
         let r = to.import_json(v.to_string().as_bytes());
-        assert!(matches!(r, Err(Error::Invalid(_) | Error::SecretField)), "{what}: {r:?}");
+        let want = if what == "a later format" { ImportFault::Version } else { ImportFault::Damaged };
+        assert!(matches!(&r, Err(Error::Import(fault, _)) if *fault == want), "{what}: {r:?}");
     };
     refused("a cycle", &|v| v["messages"][0]["parent"] = id(3));
     refused("its own parent", &|v| v["messages"][2]["parent"] = id(2));
@@ -1505,7 +1506,21 @@ fn a_hostile_import_is_refused_or_made_harmless_and_never_half_saved() {
     refused("a field nobody knows", &|v| v["extra"] = json!(1));
     refused("a later format", &|v| v["version"] = json!(2));
     refused("an endless title", &|v| v["title"] = json!("x".repeat(501)));
-    assert!(to.import_json(b"[[[[").is_err());
+    refused("a missing field", &|v| drop(v.as_object_mut().unwrap().remove("messages")));
+    let whole = good.to_string();
+    let cut = s.export_json(rich(&s)).unwrap();
+    for (what, text, want) in [
+        ("no JSON", "[[[[", ImportFault::NotPlinth),
+        ("nothing", "", ImportFault::NotPlinth),
+        ("the JSON of somebody else", r#"{"format":"other","version":1,"messages":[]}"#, ImportFault::NotPlinth),
+        ("no format", r#"[{"role":"user","content":"hi"}]"#, ImportFault::NotPlinth),
+        ("another format in the same shape", &whole.replace("plinth-chat", "plinth-notes"), ImportFault::Version),
+        ("a newer version with a field of its own", r#"{"format":"plinth-chat","version":2,"news":[]}"#, ImportFault::Version),
+        ("a file that was cut off", &cut[..cut.len() / 2], ImportFault::Damaged),
+    ] {
+        let r = to.import_json(text.as_bytes());
+        assert!(matches!(&r, Err(Error::Import(fault, _)) if *fault == want), "{what}: {r:?}");
+    }
     assert_eq!((count(&to, "conversations"), count(&to, "messages")), (0, 0));
 
     let mut v = good.clone();
@@ -1544,7 +1559,7 @@ fn a_refused_import_leaves_no_attachment_behind() {
         let mut v = good.clone();
         change(&mut v);
         let r = to.import_json(v.to_string().as_bytes());
-        assert!(matches!(r, Err(Error::Invalid(_))), "{what}: {r:?}");
+        assert!(matches!(r, Err(Error::Import(ImportFault::Damaged, _))), "{what}: {r:?}");
         assert_eq!((attachments(d.path()), count(&to, "conversations")), (0, 0), "{what}");
     };
     // the last message, so that everything before it has passed
@@ -1563,7 +1578,7 @@ fn a_refused_import_leaves_no_attachment_behind() {
     let hash = good["messages"][0]["files"][0]["hash"].as_str().unwrap();
     let mut v = good.clone();
     v["messages"][4]["finish_reason"] = json!("https://x");
-    assert!(matches!(to.import_json(v.to_string().as_bytes()), Err(Error::Invalid(_))));
+    assert!(matches!(to.import_json(v.to_string().as_bytes()), Err(Error::Import(ImportFault::Damaged, _))));
     for _ in 0..2 {
         let mine = to.thread(c, t.reply).unwrap()[0].message.files[0].clone();
         assert_eq!((mine.hash.as_str(), to.read_file(&mine.hash).unwrap()), (hash, b"pic".to_vec()));
@@ -1623,7 +1638,7 @@ fn an_attachment_may_have_its_limit_and_not_one_byte_more() {
     let json = with_a_new_file().to_string();
     let size = b"pic".len();
     // three bytes and two take the same four characters of base64
-    assert!(matches!(s.import_within(json.as_bytes(), json.len(), size - 1), Err(Error::Invalid(_))));
+    assert!(matches!(s.import_within(json.as_bytes(), json.len(), size - 1), Err(Error::Import(ImportFault::Damaged, _))));
     assert_eq!(count(&s, "conversations"), 0);
     assert!(s.import_within(json.as_bytes(), json.len(), size).is_ok());
 }

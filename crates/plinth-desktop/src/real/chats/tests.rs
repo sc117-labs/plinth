@@ -2,6 +2,7 @@
 //! is in a folder of its own.
 
 mod compact;
+mod tls;
 
 use super::{
     cloud::{self, Service},
@@ -19,8 +20,8 @@ use tokio::{
     time::timeout,
 };
 
-/// The certificate the next client trusts instead of the system's; only `a_service_opened_by_ip_...` sets it.
-pub(super) static NEXT_CA: Mutex<Option<reqwest::Certificate>> = Mutex::new(None);
+/// The one certificate a client trusts instead of the system's, by the port of its server.
+pub(super) static TRUSTED: std::sync::LazyLock<Mutex<HashMap<u16, reqwest::Certificate>>> = std::sync::LazyLock::new(Mutex::default);
 
 const KEY: &str = "sk-made-up-for-tests-0123456789";
 /// Longer than anything here takes on a busy machine; only a test that fails waits this long.
@@ -168,13 +169,19 @@ fn rig() -> Rig {
     rig_with(|_| {})
 }
 
-/// One turn on the model that runs, in a conversation of its own: its last event. For the tests with a real gateway and runner.
-pub(in crate::real) async fn local_turn(app: &Arc<App>, content: &str) -> Value {
-    let c = cmds::create(app, CreateReq { title: "".into(), target: Some(Pick::Local {}), temporary: true }).await.unwrap();
+/// One turn on the model that runs, in a conversation of its own: its last event, or the refusal in the same shape. For the tests
+/// with a real gateway and runner.
+pub(in crate::real) async fn local_turn(app: &Arc<App>, content: &str, files: Vec<TurnFile>) -> Value {
     let (tx, mut events) = unbounded_channel();
     let page = Page { emit: Arc::new(move |_, v| drop(tx.send(v))), log: Arc::new(|l| eprintln!("{l}")) };
-    let ask = Ask { conversation: ConversationId(c["id"].as_i64().unwrap()), parent: None, version: c["version"].as_i64().unwrap(), op: say(content) };
-    turn::start(app, page, ask).await.unwrap();
+    let begun = async {
+        let c = cmds::create(app, CreateReq { title: "".into(), target: Some(Pick::Local {}), temporary: true }).await?;
+        let op = Op::Send { content: content.into(), files };
+        turn::start(app, page, Ask { conversation: ConversationId(c["id"].as_i64().unwrap()), parent: None, version: c["version"].as_i64().unwrap(), op }).await
+    };
+    if let Err(e) = begun.await {
+        return json!({ "done": true, "error": e.to_json() });
+    }
     loop {
         let e: Value = events.recv().await.unwrap();
         if e["done"] == true {
@@ -576,6 +583,7 @@ fn an_address_without_a_path_gets_v1_and_one_with_a_path_is_kept() {
         ("http://192.168.1.4:8000", "http://192.168.1.4:8000/v1/models"),
         ("https://api.example.com/v1", "https://api.example.com/v1/models"),
         ("https://api.example.com/api/v3/", "https://api.example.com/api/v3/models"),
+        ("https://api.example.com/team/甲/v1/", "https://api.example.com/team/%E7%94%B2/v1/models"),
     ] {
         assert_eq!(cloud::endpoint(base, "/models").unwrap().as_str(), want, "{base}");
     }
@@ -672,9 +680,23 @@ async fn the_model_list_is_asked_for_once_and_gives_ids_only() {
         cmds::models(&rig.app, "ref-1")
     );
     assert_eq!(got.unwrap(), json!({ "data": [{ "id": "b" }, { "id": "a" }] }));
-    for (status, body, want) in [("200 OK", r#"{"models":[]}"#, Code::ChatServiceAnswer), ("401 No", "", Code::ChatServiceKey)] {
-        let (_, got) = tokio::join!(async { server.next().await.answer(status, body).await }, cmds::models(&rig.app, "ref-1"));
-        assert_eq!(code(got), want);
+    let huge = format!(r#"{{"data":[{{"id":"{}"}}]}}"#, "x".repeat(5 << 20));
+    for (status, body, want) in [
+        ("200 OK", r#"{"models":[]}"#, Code::ChatServiceAnswer),
+        ("200 OK", r#"{"data":[["model"]]}"#, Code::ChatServiceAnswer),
+        ("200 OK", "invalid", Code::ChatServiceAnswer),
+        ("200 OK", &huge, Code::ChatServiceAnswer),
+        ("200 OK", r#"{"data":[],"error":{"message":"not today"}}"#, Code::ChatServiceRefused),
+        ("302 Found", "", Code::ChatServiceRedirect),
+        ("401 No", "", Code::ChatServiceKey),
+    ] {
+        let answered = async {
+            let mut conn = server.next().await;
+            // a list that is too long is not read to its end, so the rest of it may find nobody
+            let _ = conn.tcp.write_all(format!("HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}", body.len()).as_bytes()).await;
+        };
+        let (_, got) = tokio::join!(answered, cmds::models(&rig.app, "ref-1"));
+        assert_eq!(code(got), want, "{status}");
     }
     server.nobody_comes().await;
 }
@@ -698,32 +720,6 @@ fn a_certificate_for_another_name_is_told_apart() {
     assert!(cloud::name_mismatch(&wrapped(C::NotValidForName)));
     assert!(!cloud::name_mismatch(&wrapped(C::UnknownIssuer)));
     assert!(!cloud::name_mismatch(&std::io::Error::other("something else")));
-}
-
-/// The same with a real handshake. The folder holds a disposable `ca.pem`, and `leaf.pem` with `leaf.key` for the name localhost only.
-#[tokio::test]
-#[ignore = "needs PLINTH_CHAT_TEST_TLS_DIR"]
-async fn a_service_opened_by_ip_with_a_certificate_for_its_name() {
-    use rustls::pki_types::{pem::PemObject, CertificateDer, PrivateKeyDer};
-    use std::io::{Read, Write};
-    let dir = PathBuf::from(std::env::var_os("PLINTH_CHAT_TEST_TLS_DIR").unwrap());
-    let leaf = CertificateDer::from_pem_file(dir.join("leaf.pem")).unwrap();
-    let key = PrivateKeyDer::from_pem_file(dir.join("leaf.key")).unwrap();
-    plinth_runtime::download::remote::init_tls();
-    let config = Arc::new(rustls::ServerConfig::builder().with_no_client_auth().with_single_cert(vec![leaf], key).unwrap());
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    std::thread::spawn(move || loop {
-        let mut tls = rustls::StreamOwned::new(rustls::ServerConnection::new(config.clone()).unwrap(), listener.accept().unwrap().0);
-        if tls.read(&mut [0; 4096]).is_ok() {
-            let _ = tls.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 11\r\n\r\n{\"data\":[]}");
-        }
-    });
-    let trust = || *NEXT_CA.lock().unwrap() = Some(reqwest::Certificate::from_pem(&std::fs::read(dir.join("ca.pem")).unwrap()).unwrap());
-    trust();
-    assert_eq!(code(cloud::models(&None, &service(format!("https://127.0.0.1:{port}"))).await), Code::ChatServiceCertName);
-    trust();
-    cloud::models(&None, &service(format!("https://localhost:{port}"))).await.expect("the right name is accepted");
 }
 
 #[tokio::test]
@@ -849,6 +845,27 @@ async fn another_service_does_not_get_a_conversation_chosen_for_the_first() {
     assert_eq!(second.next().await.body["model"], "picked");
 }
 
+/// What 0.2.3 wrote into the Credential Manager, letter for letter: the place, the shape and the fields.
+#[tokio::test]
+async fn a_service_saved_by_0_2_3_works_without_being_entered_again() {
+    use crate::real::byok;
+    use plinth_runtime::secrets::{CredentialStore, MemorySecrets, SecretStore};
+    let server = Server::new().await;
+    let store = MemorySecrets::default();
+    let key_ref = "Ab3-_".repeat(8) + "xyz";
+    let raw = format!(r#"{{"profile":{{"baseUrl":"http://{}/v1/","model":"org/model","keyRef":"{key_ref}"}},"api_key":"{KEY}"}}"#, server.addr);
+    store.set("byok_openai_v1", &raw).unwrap();
+    assert_eq!(CredentialStore::new("Plinth").target("byok_openai_v1"), "Plinth/secret/byok_openai_v1");
+    let rig = rig();
+    *rig.app.chats.service.lock().unwrap() = Some(byok::service_in(&store).ok().expect("it is read"));
+    assert_eq!(store.get("byok_openai_v1").unwrap().unwrap(), raw, "and left as it is");
+    let (id, version) = rig.create(Some(Pick::Service { key_ref, model: None })).await;
+    rig.send(id, None, version, "hi").await;
+    let conn = server.next().await;
+    assert!(conn.head.starts_with("POST /v1/chat/completions ") && conn.head.contains(&format!("Bearer {KEY}")));
+    assert_eq!(conn.body["model"], "org/model");
+}
+
 /// The same host can be another project, another account or an open line. Saving a service gives it a new reference each time.
 #[tokio::test]
 async fn a_service_that_was_saved_again_is_chosen_again_before_anything_goes_to_it() {
@@ -941,29 +958,6 @@ async fn a_line_without_an_end_is_given_up_and_the_words_before_it_stay() {
     assert_eq!(rig.thread(id).await[1]["content"], "kept!");
     let sent = timeout(SOON, endless).await.expect("the connection is dropped").unwrap();
     assert!(sent < 64 << 20, "it was read no further: {sent}");
-}
-
-/// The chat page of before reads its streams with the same code.
-#[tokio::test]
-async fn the_old_chat_page_gives_up_a_line_without_an_end_too() {
-    use tauri::Listener;
-    let (rig, server) = (rig(), Server::new().await);
-    rig.run_local(&server, "llama_cpp");
-    let handle = tauri::Builder::default().any_thread().build(tauri::generate_context!()).unwrap().handle().clone();
-    let (tx, mut events) = unbounded_channel();
-    handle.listen("chat://delta", move |e| drop(tx.send(serde_json::from_str::<Value>(e.payload()).unwrap())));
-    let gateway = async {
-        // it always asks first what the model can read
-        server.next_local().await.answer("404 No", "").await;
-        let mut conn = server.next_local().await;
-        conn.begin().await;
-        conn.say(json!({ "content": "kept" })).await;
-        while conn.tcp.write_all(&[b'x'; 65536]).await.is_ok() {}
-    };
-    let turn = crate::real::chat::run_chat(rig.app.clone(), handle.clone(), "chat-1".into(), vec![json!({ "role": "user", "content": "q" })], None);
-    timeout(SOON, async { tokio::join!(turn, gateway) }).await.expect("the connection is dropped");
-    assert_eq!(events.recv().await.unwrap()["delta"], "kept");
-    assert_eq!(events.recv().await.unwrap()["error"]["code"], "chat_interrupted");
 }
 
 #[tokio::test]
@@ -1311,8 +1305,16 @@ async fn a_conversation_can_be_taken_out_and_brought_back() {
     assert_eq!((&back["conversation"]["target"], &back["conversation"]["imported_target"]["model"]), (&Value::Null, &json!("/m.gguf")));
     let (_, md) = cmds::exported(&rig.app, c.id, Format::Markdown).await.unwrap();
     assert!(md.contains("\nq\n") && md.contains("\na\n") && !md.contains("chats.export"), "{md}");
-    std::fs::write(&file, "{}").unwrap();
-    assert_eq!(code(cmds::imported(&rig.app, &file).await), Code::ChatNotAccepted);
+    let export = std::fs::read_to_string(&file).unwrap();
+    for (text, want, says) in [
+        ("{}".into(), Code::ChatImportNotPlinth, "the import is not a Plinth chat export"),
+        (export.replace("\"version\":1", "\"version\":2"), Code::ChatImportVersion, "the import has another format or a newer version"),
+        (export[..export.len() - 9].into(), Code::ChatImportDamaged, "the import was cut off or changed"),
+    ] {
+        std::fs::write(&file, text).unwrap();
+        let e = cmds::imported(&rig.app, &file).await.unwrap_err();
+        assert_eq!((e.code, &e.params["detail"]), (want, &json!(says)));
+    }
     let big = store_error(Error::TooLarge { size: 700, limit: 512 });
     assert_eq!((big.code, big.params["size"].as_u64(), big.params["limit"].as_u64()), (Code::ChatTooLarge, Some(700), Some(512)));
     assert!(big.english().contains("at least"));

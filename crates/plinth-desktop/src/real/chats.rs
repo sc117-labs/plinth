@@ -12,7 +12,7 @@ mod turn;
 pub(super) mod tests;
 
 use super::{errors::coded, state::App};
-use plinth_chatstore::{ChatStore, ConversationId, Error, MessageId, OpenReport};
+use plinth_chatstore::{ChatStore, ConversationId, Error, ImportFault, MessageId, OpenReport};
 use plinth_core::msg::{Code, Coded};
 use serde_json::{json, Value};
 use std::{
@@ -283,6 +283,14 @@ fn store_error(e: Error) -> Coded {
         Error::NoTarget => Coded::new(Code::ChatNoTarget),
         Error::TooLarge { size, limit } => coded(Code::ChatTooLarge, &[("size", json!(size)), ("limit", json!(limit))]),
         e @ (Error::Io(_) | Error::Database(_)) => coded(Code::ChatStoreFailed, &[("detail", json!(e.to_string()))]),
+        Error::Import(fault, what) => {
+            let code = match fault {
+                ImportFault::NotPlinth => Code::ChatImportNotPlinth,
+                ImportFault::Version => Code::ChatImportVersion,
+                ImportFault::Damaged => Code::ChatImportDamaged,
+            };
+            coded(code, &[("detail", json!(what))])
+        }
         e @ (Error::NotGenerating | Error::SecretField | Error::Invalid(_)) => coded(Code::ChatNotAccepted, &[("detail", json!(e.to_string()))]),
     }
 }

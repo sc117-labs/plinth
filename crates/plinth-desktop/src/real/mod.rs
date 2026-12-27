@@ -50,7 +50,7 @@ mod window;
 
 use state::{App, Slot};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     sync::{atomic::{AtomicBool, AtomicU64, AtomicUsize}, Arc, Mutex},
 };
 use tauri::{Emitter, Manager, RunEvent, WindowEvent};
@@ -109,7 +109,6 @@ fn build_app() -> Arc<App> {
         tasks: Mutex::new(HashMap::new()),
         history_errors: Mutex::default(),
         runs: Mutex::new(HashMap::new()),
-        chat_cancel: Mutex::new(HashSet::new()),
         chats: chats::Chats::new(dir.clone()),
         seq: AtomicU64::new(0),
         probes: Mutex::new(HashMap::new()),
@@ -201,10 +200,6 @@ pub fn run() {
     let builder = tauri::Builder::default();
     #[cfg(not(test))]
     let builder = builder.plugin(crate::custom_engine_binding_menu::plugin());
-    #[cfg(all(windows, not(test)))]
-    let builder = builder
-        .plugin(byok::listing_lifecycle())
-        .plugin(byok::turn_lifecycle());
     let built = builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -279,10 +274,6 @@ pub fn run() {
             cmds::instance_logs,
             cmds::gateway_status,
             cmds::byok_get,
-            cmds::byok_check_target,
-            cmds::byok_prepare_turn,
-            cmds::byok_review_turn,
-            cmds::byok_cancel_turn,
             cmds::byok_save,
             cmds::byok_delete,
             cmds::settings_get,
@@ -297,7 +288,6 @@ pub fn run() {
             storage::library_move_status,
             cmds::model_settings_set,
             cmds::logs_tail,
-            cmds::chat_send,
             cmds::chat_capabilities,
             cmds::chat_cancel,
             chats::cmds::chats_status,

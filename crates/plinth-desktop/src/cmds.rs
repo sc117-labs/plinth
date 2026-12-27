@@ -1251,20 +1251,6 @@ pub fn logs_tail(m: M<'_>, req: TailReq) -> Vec<crate::mock::LogLine> {
     g.logs.iter().skip(skip).cloned().collect()
 }
 
-#[derive(Deserialize)]
-pub struct ChatReq {
-    messages: Vec<Value>,
-}
-
-#[tauri::command]
-pub fn chat_send(app: AppHandle, m: M<'_>, req: ChatReq) -> String {
-    let id = m.next_id("chat");
-    let prompt = req.messages.iter().rev().find(|x| x["role"] == "user").and_then(|x| x["content"].as_str()).unwrap_or("").to_string();
-    let (mm, i) = (m.inner().clone(), id.clone());
-    tauri::async_runtime::spawn(async move { run::run_chat(app, mm, i, prompt).await });
-    id
-}
-
 /// The mock's composer capability (issue #239): the demo instance is a native pack, so the demo page can attach a
 /// picture and the walkthrough scripts can stage a composer without a real engine. `mock_vision: false` in the mock's
 /// settings answers like a text-only model, which the proofs use for the "switch to a vision model" refusal.
@@ -1281,16 +1267,6 @@ pub fn chat_capabilities(m: M<'_>) -> R<Value> {
         "model": inst.name,
         "file": inst.file,
     }))
-}
-
-#[derive(Deserialize)]
-pub struct IdReq {
-    id: String,
-}
-
-#[tauri::command]
-pub fn chat_cancel(m: M<'_>, req: IdReq) {
-    m.inner.lock().unwrap().chat_cancel.insert(req.id);
 }
 
 

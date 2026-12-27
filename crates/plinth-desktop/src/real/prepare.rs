@@ -3401,25 +3401,12 @@ mod tests {
         let facts = crate::real::chat::run_facts(&app, &page).await;
         assert!(facts.images, "the live adopted gateway accepts image attachments: {:?} {:?}", facts.state, facts.run);
 
-        // Send a real data-URL attachment through the adopted loopback chat. A monitor takeover
+        // Send a real picture through the adopted loopback chat. A monitor takeover
         // reads the same host RunInfo checked above, so it cannot repair the page to automatic/Off.
-        use tauri::Listener;
-        let handle = tauri::Builder::default().any_thread().manage(app.clone())
-            .build(tauri::generate_context!()).expect("isolated Tauri handle").handle().clone();
-        let events = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
-        let events2 = events.clone();
-        handle.listen("chat://delta", move |event| {
-            events2.lock().unwrap().push(serde_json::from_str(event.payload()).unwrap());
-        });
-        let messages = || vec![json!({
-            "role": "user", "content": "inspect this pixel",
-            "attachments": [{"kind": "image", "name": "pixel.png", "size": 1, "mime": "image/png", "url": "data:image/png;base64,iVBORw0KGgo="}]
-        })];
-        crate::real::chat::run_chat(app.clone(), handle.clone(), "adopted-image".into(), messages(), None).await;
-        let sent = events.lock().unwrap().clone();
-        let done = sent.iter().rev().find(|e| e["id"] == "adopted-image" && e["done"] == true).expect("image chat completes");
-        let chat_logs = app.logs.lock().unwrap().iter().map(|l| format!("{} {}: {}", l.level, l.source, l.text)).collect::<Vec<_>>();
-        assert!(done.get("error").is_none(), "the actual image attachment was accepted, not refused: {sent:?}; logs={chat_logs:?}");
+        let picture = || vec![plinth_chatstore::TurnFile::New { name: "pixel.png".into(), mime: "image/png".into(), bytes: b"\x89PNG\r\n\x1a\n".to_vec() }];
+        let turn = || crate::real::chats::tests::local_turn(&app, "inspect this pixel", picture());
+        let done = turn().await;
+        assert_eq!(done["status"], "done", "the actual picture was accepted, not refused: {done}");
 
         {
             let _gate = app.switch_gate.lock().await;
@@ -3434,10 +3421,8 @@ mod tests {
         assert_eq!(off_page.mmproj, Some(plinth_engines::MmprojChoice::Off));
         assert_eq!(host.running().unwrap().options.mmproj, Some(plinth_engines::MmprojChoice::Off));
         assert!(!crate::real::chat::run_facts(&app, &off_page).await.images, "Off disables image attachments for this exact run");
-        crate::real::chat::run_chat(app.clone(), handle, "adopted-image-off".into(), messages(), None).await;
-        let refused = events.lock().unwrap().clone();
-        let off_done = refused.iter().rev().find(|e| e["id"] == "adopted-image-off" && e["done"] == true).expect("Off refusal completes");
-        assert!(off_done.get("error").is_some(), "explicit Off really refuses the image attachment: {refused:?}");
+        let refused = turn().await;
+        assert_eq!(refused["error"]["code"], "chat_vision_required", "explicit Off really refuses the picture: {refused}");
 
         let _gate = app.switch_gate.lock().await;
         crate::real::engine::stop_instance_locked_inner(&app, None).await.expect("Off alpha stops after the check");

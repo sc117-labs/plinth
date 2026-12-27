@@ -83,7 +83,7 @@ fn client(proxy: &Option<String>, url: &Url) -> Result<Client, Coded> {
         .connect_timeout(CONNECT)
         .read_timeout(SILENCE);
     #[cfg(test)]
-    if let Some(ca) = super::tests::NEXT_CA.lock().unwrap().take() {
+    if let Some(ca) = url.port().and_then(|port| super::tests::TRUSTED.lock().unwrap().get(&port).cloned()) {
         b = b.tls_certs_only([ca]);
     }
     let bad = |detail: String| coded(Code::ChatServiceProxyBad, &[("detail", json!(detail))]);
@@ -122,6 +122,9 @@ pub(super) async fn models(proxy: &Option<String>, service: &Service) -> Result<
     let bytes = read(answer, LIST_BYTES).await.map_err(|e| failure(&e, &host))?;
     let unclear = || coded(Code::ChatServiceAnswer, &[("host", json!(host))]);
     let list: Value = serde_json::from_slice(&bytes).map_err(|_| unclear())?;
+    if !list["error"].is_null() {
+        return Err(stream_error(&list, service));
+    }
     let ids: Option<Vec<&str>> = list["data"].as_array().ok_or_else(unclear)?.iter().map(|m| m["id"].as_str()).collect();
     let ids = ids.ok_or_else(unclear)?;
     Ok(json!({ "data": ids.into_iter().filter(|id| !id.contains(&service.api_key)).map(|id| json!({ "id": id })).collect::<Vec<_>>() }))
@@ -167,7 +170,7 @@ async fn accepted(answer: Response, service: &Service) -> Result<Response, Coded
     Err(coded(code, &[("host", json!(host)), ("said", json!(said))]))
 }
 
-/// An error inside a stream that began well.
+/// An error in an answer with a good status: inside a stream, or instead of a list.
 pub(super) fn stream_error(v: &Value, service: &Service) -> Coded {
     let said = said(v).and_then(|s| clean(&s, service)).or_else(|| clean(&v["error"].to_string(), service)).unwrap_or_default();
     let code = if too_long(&said, v["error"]["code"].as_str().unwrap_or_default()) { Code::ChatServiceContext } else { Code::ChatServiceRefused };

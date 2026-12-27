@@ -1,21 +1,11 @@
-//! One optional OpenAI-compatible profile for desktop Chat and Agent.
-//! The whole binding lives in one credential. Neither settings file can redirect a saved key.
-//! Chat can request a native confirmation but cannot choose a URL or read a key.
+//! The one saved cloud service: its address, model and key, together in one entry of the Windows Credential Manager. No settings
+//! file can redirect a saved key, and the page gets everything but the key. `chats/cloud.rs` sends to it.
 use super::diag;
 use plinth_runtime::secrets::SecretStore;
 use serde::{Deserialize, Serialize};
 
 #[cfg(windows)]
 mod gate;
-
-#[cfg(all(windows, not(test)))]
-pub(super) use turn::{listing_lifecycle, turn_lifecycle};
-
-/// Nothing is sent when the host-owned main WebView turn instance is not available.
-pub(crate) const CALLER_UNVERIFIED: &str = "byok_caller_unverified";
-
-#[cfg(all(windows, not(test)))]
-pub(super) type TurnHostState = std::sync::Arc<turn::TurnHost<turn::NativePresenter>>;
 
 const SLOT: &str = "byok_openai_v1";
 const STORE: &str = "byok_store";
@@ -160,12 +150,6 @@ fn checked_profile(store: &dyn SecretStore, key_ref: &str) -> Result<Profile> {
     read(store)?.filter(|p| p.key_ref == key_ref).ok_or(STALE)
 }
 
-fn preview_profile(store: &dyn SecretStore, key_ref: &str) -> Result<Profile> {
-    let profile = checked_profile(store, key_ref)?;
-    check_raw_url(&profile.base_url)?;
-    Ok(profile)
-}
-
 fn remove(store: &dyn SecretStore, req: KeyRef) -> Result<()> {
     checked_profile(store, &req.key_ref)?;
     store.delete(SLOT).map_err(|_| STORE)?;
@@ -208,11 +192,6 @@ pub fn replace(req: Save) -> Result<Profile> {
         let key_ref = plinth_runtime::settings::generate_access_key().map_err(|_| STORE)?;
         save(store, req, key_ref)
     })
-}
-
-// A snapshot for offline selection only. Never authorize a later send with this result.
-pub fn check_target(req: KeyRef) -> Result<Profile> {
-    with_store(|store| preview_profile(store, &req.key_ref))
 }
 
 pub fn delete(req: KeyRef) -> Result<()> {
@@ -258,19 +237,3 @@ pub(super) fn service_in(store: &dyn SecretStore) -> std::result::Result<Service
 
 #[cfg(test)]
 mod tests;
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct Draft {
-    key_ref: String,
-    text: String,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Ticket {
-    pub id: String,
-}
-
-#[cfg(windows)]
-pub mod turn;

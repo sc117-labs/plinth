@@ -128,7 +128,7 @@ Diagnostics and issue reports: the diagnostics zip leaves out the engine's raw l
 Commands (`src/real/cmds.rs`): `hardware_profile`, `hub_search`, `hub_probe`, `hub_compat`, `catalog_starters`,
 `catalog_refresh`, `library_list`, `library_import_folder`, `pick_folder`, `download_start`, `download_pause`,
 `download_cancel`, `task_active` (the prepare and download runs still going, for a page that reloaded; issue #130), `engine_list`, `engine_install`, `prepare_plan`, `prepare_run`, `instance_start`, `instance_stop`,
-`instance_status`, `gateway_status`, `settings_get`, `settings_set`, `logs_tail`, `chat_send`, `chat_cancel`,
+`instance_status`, `gateway_status`, `settings_get`, `settings_set`, `logs_tail`, `chat_capabilities`, `chat_cancel`, `byok_get`, `byok_save`, `byok_delete`,
 the `chats_*` commands of the saved conversations (below),
 and for the 0.1.9 instance definitions (`docs/instances-v1.md`; `src/real/instances.rs`): `instances_list`,
 `instance_create`, `instance_remove`, `instances_start`, `instances_stop`, `instances_restart`, `instance_logs`,
@@ -173,10 +173,10 @@ are the host's, and an unknown field is refused. An error is the coded JSON of e
 | `chats_regenerate` | `{ id, parent, version }` | a turn. `parent` is the user message |
 | `chats_continue` | `{ id, parent, version, content }` | a turn. `parent` is the reply. `content` is the word for "continue": it is sent as a visible message when the engine cannot take up its own last word |
 | `chats_compact` | `{ id, leaf, version, draft_bytes? }` | `{ request, conversation }`. Has notes made that stand for everything before the last question. `leaf` is the last message on the page, `draft_bytes` the UTF-8 length of the draft. Only on a click |
-| `chat_cancel` | `{ id }` | nothing. The same command stops both chats; here `id` is the `request` of the turn or of `chats_compact` |
+| `chat_cancel` | `{ id }` | nothing. `id` is the `request` of a turn or of `chats_compact` |
 | `chats_models` | `{ key_ref }` | `{ data: [{ id }] }` from the saved service. Only on a click |
 | `chats_export` | `{ id, format: "json" or "markdown" }` | `{ cancelled, path }`, after a save dialog |
-| `chats_import` | `{}` | `{ cancelled, conversation? }`, after an open dialog |
+| `chats_import` | `{}` | `{ cancelled, conversation? }`, after an open dialog. A file that is not taken fails with `chat_import_not_plinth`, `chat_import_version` or `chat_import_damaged` |
 
 - A `target` in a request is `{ kind: "local" }` (the model that runs now) or `{ kind: "service", key_ref, model? }` (the saved
   service; its own model when none is named). In an answer it is what the conversation keeps: `model` and `instance_alias`, or

@@ -35,7 +35,7 @@ mod perf;
 #[cfg(test)]
 mod tests;
 
-pub use error::{Error, Result};
+pub use error::{Error, ImportFault, Result};
 pub use model::*;
 pub use store::{ChatStore, OpenReport};
 

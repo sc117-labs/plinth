@@ -281,7 +281,7 @@ fn invalid_raw_urls_are_rejected_without_losing_legacy_profiles() {
         let req = || Save { base_url: base_url.clone(), ..input() };
         let Some(error) = error.as_deref() else {
             save(&store, req(), first()).unwrap();
-            assert_eq!(preview_profile(&store, &first()).unwrap().base_url, base_url);
+            assert_eq!(service_in(&store).ok().unwrap().base_url, base_url);
             continue;
         };
         store.fail_writes.store(true, Ordering::SeqCst);
@@ -311,14 +311,12 @@ fn invalid_raw_urls_are_rejected_without_losing_legacy_profiles() {
         let public = read(&store).unwrap().unwrap();
         assert_eq!(public.base_url, base_url);
         assert!(!serde_json::to_string(&public).unwrap().contains(FAKE));
-        assert_eq!(preview_profile(&store, &second()).err(), Some(STALE));
-        assert_eq!(preview_profile(&store, &first()).err(), Some(error));
+        assert_eq!(service_in(&store).err(), Some(NoService::Unreadable), "nothing is sent to it");
         assert_eq!(remove(&store, KeyRef { key_ref: second() }), Err(STALE));
         assert!(store.get(SLOT).unwrap().as_deref() == Some(raw.as_str()));
         let fixed = Save { previous_ref: Some(first()), ..input() };
         save(&store, fixed, second()).unwrap();
-        assert_eq!(preview_profile(&store, &first()).err(), Some(STALE));
-        assert_eq!(preview_profile(&store, &second()).unwrap().base_url, input().base_url);
+        assert_eq!(service_in(&store).ok().map(|s| (s.key_ref, s.base_url)), Some((second(), input().base_url)));
 
         store.set(SLOT, &raw).unwrap();
         remove(&store, KeyRef { key_ref: first() }).unwrap();

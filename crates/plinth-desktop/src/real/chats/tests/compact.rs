@@ -5,7 +5,7 @@ use super::{
     *,
 };
 
-/// The page of the version before and this backend answer the same cases (`tools/test-chat-compact-cases.mjs`).
+/// The chat page of the gateway and this backend answer the same cases (`tools/test-chat-compact-cases.mjs`).
 #[test]
 fn the_text_is_cut_as_the_page_has_always_cut_it() {
     let cases: Vec<Value> = serde_json::from_str(include_str!("../../../../tools/chat-compact-cases.json")).unwrap();

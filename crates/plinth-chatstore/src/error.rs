@@ -40,8 +40,21 @@ pub enum Error {
     TooLarge { size: u64, limit: u64 },
     #[error("not accepted: {0}")]
     Invalid(&'static str),
+    /// A file that is not imported, and what is wrong with it.
+    #[error("not accepted: {1}")]
+    Import(ImportFault, &'static str),
     #[error("the chat database refused the operation (code {0})")]
     Database(i32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportFault {
+    /// Something else than a conversation of Plinth.
+    NotPlinth,
+    /// Another format, or the version of a newer Plinth.
+    Version,
+    /// It was a conversation of Plinth, but it was cut off or changed since.
+    Damaged,
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

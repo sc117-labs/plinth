@@ -1,8 +1,9 @@
 //! "Summarize the earlier messages and continue": the last question and its answer stay as they are, and notes made by the model
 //! of the conversation stand for everything before them. Nothing is saved before all of the notes are there.
 //!
-//! How the text is cut and when it is given up is the rule of `ui/js/chat-context.js`; `tools/chat-compact-cases.json` has cases
-//! that both must answer the same way.
+//! The chat that a gateway serves to other devices (`plinth-engines`, `gateway/chat/chat.js`) summarizes in the browser, with
+//! `ui/js/chat-context.js`. How the text is cut and when it is given up is the same rule in both; `tools/chat-compact-cases.json`
+//! has cases that both must answer the same way.
 
 use super::{
     super::{

@@ -1076,70 +1076,6 @@ pub async fn gateway_status(app: A<'_>) -> R<Value> {
     Ok(app.gateway_status_json().await)
 }
 
-// Use the host-owned main WebView turn instance created by the lifecycle plugin. The renderer never supplies a
-// Window/owner identity, URL or key; the native confirmation shows the exact snapshot before the one POST.
-#[cfg(all(windows, not(test)))]
-fn current_turn_host(handle: &AppHandle) -> Result<super::byok::turn::TurnInstance<super::byok::turn::NativePresenter>, String> {
-    use tauri::Manager as _;
-    let host = handle.try_state::<super::byok::TurnHostState>().ok_or_else(|| super::byok::CALLER_UNVERIFIED.to_string())?;
-    host.current().ok_or_else(|| super::byok::CALLER_UNVERIFIED.to_string())
-}
-
-#[tauri::command]
-pub async fn byok_prepare_turn(handle: AppHandle, req: super::byok::Draft) -> R<String> {
-    #[cfg(all(windows, not(test)))]
-    {
-        let instance = current_turn_host(&handle)?;
-        let abandon = instance.clone();
-        let id = tokio::task::spawn_blocking(move || instance.prepare(req))
-            .await.map_err(|_| "byok_request_failed".to_string())?
-            .map_err(String::from)?;
-        let expired = id.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_secs(60)).await;
-            let _ = abandon.expire(&expired);
-        });
-        return Ok(id);
-    }
-    #[cfg(any(not(windows), test))]
-    {
-        let _ = (handle, req);
-        Err("byok_unavailable".into())
-    }
-}
-
-#[tauri::command]
-pub async fn byok_cancel_turn(handle: AppHandle, req: super::byok::Ticket) -> R<bool> {
-    #[cfg(all(windows, not(test)))]
-    {
-        let instance = current_turn_host(&handle)?;
-        return tokio::task::spawn_blocking(move || instance.cancel(&req.id))
-            .await.map_err(|_| "byok_request_failed".to_string())?
-            .map_err(String::from);
-    }
-    #[cfg(any(not(windows), test))]
-    {
-        let _ = (handle, req);
-        Err("byok_unavailable".into())
-    }
-}
-
-#[tauri::command]
-pub async fn byok_review_turn(handle: AppHandle, req: super::byok::Ticket) -> R<String> {
-    #[cfg(all(windows, not(test)))]
-    {
-        let instance = current_turn_host(&handle)?;
-        return tokio::task::spawn_blocking(move || instance.review(&req.id))
-            .await.map_err(|_| "byok_request_failed".to_string())?
-            .map_err(String::from);
-    }
-    #[cfg(any(not(windows), test))]
-    {
-        let _ = (handle, req);
-        Err("byok_unavailable".into())
-    }
-}
-
 #[tauri::command]
 pub async fn byok_get() -> R<Option<super::byok::Profile>> {
     super::byok::current().map_err(String::from)
@@ -1148,11 +1084,6 @@ pub async fn byok_get() -> R<Option<super::byok::Profile>> {
 #[tauri::command]
 pub async fn byok_save(req: super::byok::Save) -> R<super::byok::Profile> {
     super::byok::replace(req).map_err(String::from)
-}
-
-#[tauri::command]
-pub async fn byok_check_target(req: super::byok::KeyRef) -> R<super::byok::Profile> {
-    super::byok::check_target(req).map_err(String::from)
 }
 
 #[tauri::command]
@@ -1289,24 +1220,6 @@ fn read_logs_tail(app: &App, n: usize) -> Vec<LogLine> {
     out.into_iter().skip(skip).collect()
 }
 
-#[derive(Deserialize)]
-pub struct ChatReq {
-    messages: Vec<Value>,
-    summary_tokens: Option<u32>,
-}
-
-#[tauri::command]
-pub fn chat_send(handle: AppHandle, app: A<'_>, req: ChatReq) -> String {
-    let app = app.inner().clone();
-    let id = app.next_id("chat");
-    // Registered before the spawn (issue #83): a stop or clear that lands while the command is still returning
-    // already finds the id in the set, so the stream is dropped at its first cancel check instead of running on.
-    app.chat_cancel.lock().unwrap().remove(&id);
-    let i = id.clone();
-    tauri::async_runtime::spawn(async move { chat::run_chat(app, handle, i, req.messages, req.summary_tokens).await });
-    id
-}
-
 /// What the chat composer may attach (issue #239): whether the running model can see, so the page can refuse a picture
 /// before it is read and name the model in the sentence.
 ///
@@ -1338,14 +1251,8 @@ pub struct IdReq {
 
 #[tauri::command]
 pub fn chat_cancel(app: A<'_>, req: IdReq) {
-    // a turn of a saved conversation is known from before its task began, so there is nothing to keep for later
-    if req.id.starts_with("turn-") {
-        app.chats.stop(&req.id);
-        return;
-    }
-    // Idempotent (issue #83): a cancel for an id nobody has registered yet is kept, so a stop pressed before
-    // chat_send returned still cancels the stream at its first check.
-    app.chat_cancel.lock().unwrap().insert(req.id);
+    // a turn is known from before its task begins, so there is nothing to keep for later
+    app.chats.stop(&req.id);
 }
 
 /// Same as the tray's "Quit": stops the running model, closes the gateway, exits. (The window's close button only hides the window.)

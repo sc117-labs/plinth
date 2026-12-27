@@ -1,24 +1,19 @@
-//! The in-app chat. It goes through the same gateway an outside client uses (`http://127.0.0.1:<port>/v1`), so what the
-//! chat shows is what an API client gets. The reply is streamed (SSE) and pushed as `chat://delta`.
+//! What the in-app chat needs of a model on this PC: what it can read, the request, and the way there. It goes through the same
+//! gateway an outside client uses (`http://127.0.0.1:<port>/v1`), so what the chat shows is what an API client gets. `chats/turn.rs`
+//! runs a reply from it.
 
 use super::{
     errors::{ui, UiErr, GO_LAUNCH, OPEN_LOGS, RETRY},
     library,
     state::{App, Instance},
 };
-use plinth_core::msg::{Code, HasCode};
+use plinth_core::msg::Code;
 use plinth_engines::modality::{InputModalities, RunVision};
 use plinth_engines::vision::MultimodalState;
-use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::{sync::{atomic::{AtomicBool, Ordering}, Arc}, time::Instant};
-use tauri::{AppHandle, Emitter};
 
 pub(super) const CHAT_COMPLETIONS: &str = "/v1/chat/completions";
-
-fn done_err(h: &AppHandle, id: &str, e: UiErr) {
-    let _ = h.emit("chat://delta", json!({ "id": id, "delta": "", "done": true, "error": e.json() }));
-}
 
 /// Why the chat request was not sent or not answered.
 enum SendError {
@@ -79,7 +74,7 @@ pub fn instance_state(path: &std::path::Path, inst: &Instance) -> MultimodalStat
 /// The two facts of the run that is happening now, and the one answer they make together (issue #282): what **this
 /// instance's** start asked the engine for, and what the engine that is running right now says it can read. The saved
 /// vision setting is neither of them. This is the one place the answer is made, so the composer (`chat_capabilities`)
-/// and the turn itself (`run_chat`) cannot disagree.
+/// and the turn itself (`chats/turn.rs`) cannot disagree.
 pub struct RunFacts {
     /// What this instance's own files and its own start say.
     pub state: Option<MultimodalState>,
@@ -294,7 +289,7 @@ async fn send_bound(
 }
 
 /// Sends one request to the model that `inst` was when the turn began, and returns the open stream. A model that has been stopped,
-/// replaced or restarted since then does not get it: the turn fails instead of going to whatever runs now. Both chats use it.
+/// replaced or restarted since then does not get it: the turn fails instead of going to whatever runs now.
 pub(super) async fn open_local(app: &Arc<App>, inst: &Instance, body: &Value, handed: &AtomicBool, log: impl Fn(String)) -> Result<reqwest::Response, UiErr> {
     let gone = || ui(Code::ChatNoModel, &[], &[GO_LAUNCH]);
     let addr = app.gateway_addr.lock().unwrap().clone();
@@ -352,115 +347,6 @@ impl SseLines {
         let whole: Vec<u8> = self.0.drain(..=before + end).collect();
         String::from_utf8_lossy(&whole).lines().filter_map(|l| Some(l.trim().strip_prefix("data:")?.trim().to_string())).collect()
     }
-}
-
-pub async fn run_chat(app: Arc<App>, h: AppHandle, id: String, messages: Vec<Value>, summary_tokens: Option<u32>) {
-    let inst = app.instance.lock().unwrap().clone();
-    if inst.state != "running" {
-        return done_err(&h, &id, ui(Code::ChatNoModel, &[], &[GO_LAUNCH]));
-    }
-    // Attachments (issue #239) before anything goes out: the page's attachment lists become the `content` parts the
-    // gateway passes through, and a picture on a model that cannot see it is refused here, with a sentence that says
-    // which model and what to do — never silently dropped.
-    //
-    // Two facts, kept apart (issue #282): what **this instance's** start asked the engine for, and what the engine that
-    // is running right now says it can read. An engine that answers `text` only refuses pictures even when Plinth asked
-    // for them; an engine that says nothing is not a refusal, and is never called "on". The saved vision setting is
-    // neither: saving "off" while this model runs changes the next start, not this one.
-    let facts = run_facts(&app, &inst).await;
-    #[cfg(test)]
-    app.cross_test_gate("chat.after_facts").await;
-    if facts.run.contradicted() {
-        app.log(&h, "warn", "gateway", format!("The chat asked {} for pictures, but the engine that is running now says it takes text only; pictures are refused for this run.", inst.name));
-    }
-    let images = facts.images;
-    let messages = match plinth_engines::attachments::request_messages(&messages, images, &inst.name) {
-        Ok(m) => m,
-        Err(r) => {
-            let e = UiErr::of(r.coded());
-            app.log(&h, "error", "gateway", format!("The chat request was not sent: {}", e.english()));
-            return done_err(&h, &id, e);
-        }
-    };
-    let mut body = chat_body(&inst.alias, &messages, &app.settings().chat);
-    if let Some(n) = summary_tokens {
-        body["max_tokens"] = json!(n.clamp(1, 512));
-        body["chat_template_kwargs"] = json!({"enable_thinking":false});
-    }
-    let started = Instant::now();
-    let resp = match open_local(&app, &inst, &body, &AtomicBool::new(false), |text| app.log(&h, "error", "gateway", text)).await {
-        Ok(r) => r,
-        Err(e) => return done_err(&h, &id, e),
-    };
-    let mut stream = resp.bytes_stream();
-    let mut lines = SseLines::default();
-    let mut tokens: u64 = 0;
-    let mut usage_tokens: Option<u64> = None;
-    let mut reply = ReplyUsage::default();
-    let vram = inst.vram_mb;
-    let mut clock = GenClock::new();
-    let mut complete = false;
-    loop {
-        if app.chat_cancel.lock().unwrap().remove(&id) {
-            let _ = h.emit("chat://delta", json!({ "id": id, "delta": "", "done": true, "cancelled": true, "tokens": tokens }));
-            return; // dropping the stream closes the connection, llama.cpp stops generating
-        }
-        let next = tokio::time::timeout(std::time::Duration::from_millis(250), stream.next()).await;
-        let chunk = match next {
-            Err(_) => continue,
-            Ok(None) => break,
-            Ok(Some(Err(e))) => {
-                app.log(&h, "error", "gateway", format!("The chat was interrupted: {e}"));
-                return done_err(&h, &id, ui(Code::ChatInterrupted, &[], &[OPEN_LOGS, RETRY]));
-            }
-            Ok(Some(Ok(c))) => c,
-        };
-        for data in lines.feed(&chunk) {
-            if data == "[DONE]" {
-                complete = true;
-                continue;
-            }
-            let Ok(v) = serde_json::from_str::<Value>(&data) else { continue };
-            if summary_tokens.is_some() && (v.get("error").is_some() || v["choices"][0]["finish_reason"] == "length") {
-                return done_err(&h, &id, ui(Code::ChatInterrupted, &[], &[RETRY]));
-            }
-            complete |= v["choices"][0]["finish_reason"] == "stop";
-            reply.observe(&v);
-            let (think, delta, usage) = sse_pieces(&v);
-            if let Some(n) = usage {
-                usage_tokens = Some(n);
-            }
-            // Thinking counts for the clock exactly like an answer chunk (issue #83): the generation starts at the
-            // first thinking token, not at the first answer token.
-            clock.note(!think.is_empty(), !delta.is_empty());
-            if !think.is_empty() {
-                let el = started.elapsed().as_millis() as u64;
-                let _ = h.emit("chat://delta", json!({ "id": id, "thinking": think, "done": false, "elapsed_ms": el }));
-            }
-            if delta.is_empty() {
-                continue;
-            }
-            tokens += 1;
-            let el = started.elapsed().as_millis() as u64;
-            let _ = h.emit("chat://delta", json!({ "id": id, "delta": delta, "done": false, "tokens": tokens, "tok_s": clock.speed(tokens), "vram_mb": vram, "elapsed_ms": el }));
-        }
-        if lines.too_long() {
-            app.log(&h, "error", "gateway", "The chat was interrupted: a line of the stream did not end".to_string());
-            return done_err(&h, &id, ui(Code::ChatInterrupted, &[], &[OPEN_LOGS, RETRY]));
-        }
-    }
-    if summary_tokens.is_some() && !complete {
-        return done_err(&h, &id, ui(Code::ChatInterrupted, &[], &[RETRY]));
-    }
-    // One numerator and one clock (issue #83): when the engine sent its usage total, the speed is that total over the
-    // generation time measured from the first chunk of either kind; without it, the counted answer chunks. A turn
-    // that produced nothing has nothing to divide, so it reports 0 rather than a speed over the 1 ms floor.
-    let total = usage_tokens.unwrap_or(tokens);
-    let el = started.elapsed().as_millis() as u64;
-    let tok_s = if clock.any() { clock.speed(total) } else { 0.0 };
-    let mut event = json!({ "id": id, "delta": "", "done": true, "tokens": total, "tok_s": tok_s, "vram_mb": vram, "elapsed_ms": el });
-    reply.finish(&mut event, usage_tokens, clock.first_after(started));
-    let _ = h.emit("chat://delta", event);
 }
 
 #[cfg(test)]

@@ -388,7 +388,11 @@ impl Reply {
         let (name, images) = match &self.route {
             Route::Local(inst) => {
                 let pictures = path.messages.iter().flat_map(|m| &m.files).any(is_image);
-                (inst.name.clone(), pictures && chat::run_facts(&self.app, inst).await.images)
+                let facts = if pictures { Some(chat::run_facts(&self.app, inst).await) } else { None };
+                if facts.as_ref().is_some_and(|f| f.run.contradicted()) {
+                    (self.page.log)(format!("Pictures were asked for when {} started, but its engine says that it takes text only; they are refused", inst.name));
+                }
+                (inst.name.clone(), facts.is_some_and(|f| f.images))
             }
             // a service does not say whether a model can see; if it cannot, its own answer says so
             Route::Cloud { model, .. } => (model.clone(), true),

@@ -148,100 +148,29 @@ jobs:
       - name: Check that plinth-desktop compiles with the demo backend
         run: cargo check -p plinth-desktop --features mock-backend
 
-      # Keep the production check above. Only related PRs also link the desktop
-      # library test harness. No GUI, OS credentials or live service in these tests.
-      # The harness is built once and started directly for each group: another `cargo test` would build plinth-desktop again,
-      # because its build script stages files into the ui folder it watches.
-      - name: Check BYOK and saved conversations on related PRs
+      # The saved conversations and the saved cloud service: what is sent, where to, and that the key never shows. Servers on this
+      # machine, made-up keys and temporary folders only; no window, no real credential. No test run is a failure.
+      - name: Saved conversations and cloud service on related PRs
         if: github.event_name == 'pull_request'
         shell: node {0}
         run: |
           const { execFileSync, spawnSync } = require('node:child_process')
           const desktop = 'crates/plinth-desktop/src/real/'
-          const changed = (...paths) => execFileSync('git', ['diff', '--name-only', 'HEAD^1', 'HEAD', '--',
-            '.github/workflows/ci.yml', ...paths], { encoding: 'utf8' }) !== ''
-          const byok = changed(desktop + 'byok.rs', desktop + 'byok')
-          const chats = changed(desktop + 'chats.rs', desktop + 'chats', desktop + 'chat.rs', desktop + 'byok.rs', 'crates/plinth-chatstore')
-          if (!byok && !chats) {
-            console.log('No changes to BYOK, the saved conversations or CI')
+          const changed = execFileSync('git', ['diff', '--name-only', 'HEAD^1', 'HEAD', '--', '.github/workflows/ci.yml', 'crates/plinth-chatstore',
+            ...['chats.rs', 'chats', 'chat.rs', 'byok.rs', 'byok'].map((name) => desktop + name)], { encoding: 'utf8' })
+          if (!changed) {
+            console.log('No changes to the saved conversations, the cloud service or CI')
             process.exit(0)
           }
-
-          const tests = [
-            'tests::one_explicit_bodyless_get_uses_only_the_saved_slot',
-            'tests::no_transport_after_denial_expiry_cancel_delete_or_rotation',
-            'tests::wait_releases_both_locks_and_late_rows_are_discarded',
-            'tests::provider_failures_redirects_and_secret_echoes_are_opaque',
-            'tests::timeout_drops_pending_transport_without_a_second_attempt',
-            'tickets::tests::only_originating_main_window_can_consume_once',
-            'tickets::tests::expired_cancelled_superseded_and_closed_tickets_never_prompt',
-            'tickets::tests::denial_or_changed_native_readback_consumes_the_ticket',
-            'tickets::tests::deletion_or_rotation_during_the_question_cannot_authorize_a_get',
-            'tickets::tests::cancellation_or_replacement_during_prompt_rejects_a_late_receipt',
-            'tickets::wire_tls::reviewed_listing_over_private_tls',
-            'tickets::tests::lifecycle_destroy_discards_in_flight_result',
-            'tickets::tests::lifecycle_destroy_during_confirmation_prevents_handoff',
-            'tickets::tests::lifecycle_replacing_same_handle_rejects_old_owner_and_late_destroy',
-            'tickets::tests::host_tickets_prepare_scope_exit_consumes_once',
-            'tickets::tests::host_tickets_cancel_and_destroy_reject_later_scope',
-            'tickets::tests::host_tickets_old_generation_destroy_does_not_revoke_new',
-            'tickets::tests::ticket_holder_send_sync_contract',
-          ].map(name => 'real::byok::turn::https::models::' + name)
-            .concat([
-              'real::byok::turn::https::wire_tls::host_confirmed_summary_reaches_private_tls_once_and_cancel_zero',
-              'real::byok::turn::https::wire_tls::edited_lf_unicode_summary_reaches_private_tls_body_once',
-              'real::byok::turn::https::wire_tls::controlled_tls_failures_count_connections_posts_and_never_retry',
-              'real::byok::turn::https::wire_tls::edited_lf_unicode_body_read_then_eof_without_response_is_uncertain_once_and_never_retries',
-              'real::byok::turn::https::wire_tls::edited_lf_unicode_truncated_200_response_body_is_uncertain_once_and_never_reuses_ticket',
-              'real::byok::turn::https::wire_tls::edited_lf_unicode_uncertain_first_then_reconfirmed_manual_resend_sends_only_new_body_once',
-              'real::byok::turn::https::wire_tls::edited_lf_unicode_uncertain_first_then_reconfirm_cancelled_sends_no_second_post',
-              'real::byok::turn::https::wire_tls::selected_previous_round_fixed_vector_display_and_single_json_post_body_match',
-              'real::byok::turn::https::wire_tls::round1_parsed_reply_builds_round2_selected_text_cancel_zero_post_then_fresh_ticket_exact_bytes',
-              'real::byok::turn::confirmation::tests::prewritten_previous_qa_confirmation_matches_utf16_units',
-              'real::byok::turn::confirmation::tests::prewritten_cleared_selection_confirmation_matches_utf16_units',
-              'real::byok::turn::confirmation::tests::prewritten_cancel_old_confirmation_matches_utf16_units',
-              'real::byok::turn::confirmation::tests::prewritten_reconfirm_edited_confirmation_matches_utf16_units',
-            ])
-            .concat([
-              'host_turns_require_verified_owner_token',
-              'host_turns_same_label_replacement_revokes_old_ticket',
-              'host_turns_tray_hide_cancel_close_and_destroy',
-              'host_turns_invalidation_during_confirmation_and_late_reply_discarded',
-              'host_turns_and_listing_tickets_are_isolated',
-              'host_turns_native_presenter_binds_one_selected_summary_and_owner',
-              'host_turns_native_presenter_rejects_cancel_tamper_and_window_loss',
-              'host_turns_native_presenter_rejects_receipt_for_another_summary',
-              'host_turns_native_presenter_discards_late_reply_after_window_loss',
-              'host_turns_wiring_attach_reuses_owner_and_replaces_old',
-              'host_turns_wiring_cancel_close_destroy_and_reopen',
-              'host_turns_wiring_keeps_listing_lifecycle_isolated',
-              'host_turns_wiring_modal_runs_outside_locks_and_destroy_cancels_it',
-              'completed_review_releases_slot_old_cancel_is_stale_and_next_turn_still_works',
-              'response_parser_and_next_round_confirmation_preserve_mixed_line_endings',
-              'round2_selected_reference_rejects_stale_or_single_cr_escape_receipt_then_cancel_needs_fresh_ticket',
-            ].map(name => 'real::byok::turn::tests::' + name))
-          const options = { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'], maxBuffer: 256 * 1024 * 1024 }
-          const built = execFileSync('cargo', ['test', '--locked', '--offline', '-p', 'plinth-desktop',
-            '--lib', '--no-run', '--message-format', 'json-render-diagnostics'], options)
-          const harness = built.split(/\r?\n/).filter((line) => line.startsWith('{')).map((line) => JSON.parse(line))
-            .find((m) => m.reason === 'compiler-artifact' && m.executable && m.target.name === 'plinth_desktop_lib').executable
-          const run = (...args) => {
-            const { stdout, status, error } = spawnSync(harness, ['--format', 'pretty', '--color', 'never', ...args],
-              { ...options, cwd: 'crates/plinth-desktop' })
-            console.log(stdout)
-            if (status !== 0) throw new Error(`The tests ended with ${error || status}`)
-            return stdout.split(/\r?\n/)
-          }
-          if (byok) {
-            const lines = new Set(run('--exact', ...tests))
-            for (const name of tests) {
-              if (!lines.has('test ' + name + ' ... ok')) throw new Error('Missing pass for ' + name)
-            }
-          }
-          if (chats) {
-            const passed = run('real::chats::').filter((line) => /^test real::chats::\S+ \.\.\. ok$/.test(line)).length
-            if (!passed) throw new Error('No test of real::chats:: ran')
-            console.log(`${passed} tests of real::chats:: passed`)
+          const { stdout, status, error } = spawnSync('cargo', ['test', '--locked', '--offline', '-p', 'plinth-desktop', '--lib', '--',
+            '--format', 'pretty', '--color', 'never', 'real::chats::', 'real::byok::'],
+            { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'], maxBuffer: 64 * 1024 * 1024 })
+          console.log(stdout)
+          if (status !== 0) throw new Error(`The tests ended with ${error || status}`)
+          for (const group of ['real::chats::', 'real::byok::']) {
+            const passed = stdout.split(/\r?\n/).filter((line) => line.startsWith('test ' + group) && line.endsWith(' ... ok')).length
+            if (!passed) throw new Error('No test of ' + group + ' ran')
+            console.log(`${passed} tests of ${group} passed`)
           }
 
       # NInfer is Windows-only: the library --lib step above does not select the desktop test

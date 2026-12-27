@@ -385,7 +385,6 @@ pub struct App {
     pub runs: Mutex<HashMap<String, Arc<RunRec>>>,
     /// Libraries with a missed checkpoint during this session.
     pub history_errors: Mutex<HashSet<PathBuf>>,
-    pub chat_cancel: Mutex<HashSet<String>>,
     /// The saved conversations and the turns that run in them.
     pub chats: super::chats::Chats,
     pub seq: AtomicU64,
@@ -945,7 +944,6 @@ impl App {
             tasks: Mutex::new(HashMap::new()),
             history_errors: Mutex::default(),
             runs: Mutex::new(HashMap::new()),
-            chat_cancel: Mutex::new(HashSet::new()),
             chats: super::chats::Chats::new(dir.to_path_buf()),
             seq: AtomicU64::new(0),
             probes: Mutex::new(HashMap::new()),

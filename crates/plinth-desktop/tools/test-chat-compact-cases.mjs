@@ -1,5 +1,5 @@
-// The chat page and the backend cut a conversation for its summary in the same places: ui/js/chat-context.js and
-// src/real/chats/compact.rs both answer the cases of chat-compact-cases.json (the Rust side: `real::chats::tests::the_text_is_cut_...`).
+// A conversation is cut for its summary in the same places by the desktop app (src/real/chats/compact.rs) and by the chat page that
+// the gateway serves to other devices, which gets ui/js/chat-context.js as /chat/context.js. Both answer the cases of chat-compact-cases.json (the Rust side: `real::chats::tests::the_text_is_cut_...`).
 // Run: node --test tools/test-chat-compact-cases.mjs. After a change of the rule: node tools/test-chat-compact-cases.mjs --write
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';

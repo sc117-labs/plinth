@@ -566,6 +566,9 @@ codes! {
     ChatCompactLong = "chat_compact_long" [] WhatWhy;
     ChatCompactChanged = "chat_compact_changed" [] WhatWhy;
     ChatNoTarget = "chat_no_target" [] WhatWhy;
+    ChatImportNotPlinth = "chat_import_not_plinth" ["detail"] WhatWhy;
+    ChatImportVersion = "chat_import_version" ["detail"] WhatWhy;
+    ChatImportDamaged = "chat_import_damaged" ["detail"] WhatWhy;
     ChatNotAccepted = "chat_not_accepted" ["detail"] WhatWhy;
     ChatTooLarge = "chat_too_large" ["size", "limit"] WhatWhy;
     ChatClosing = "chat_closing" [] WhatWhy;

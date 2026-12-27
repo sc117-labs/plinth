@@ -415,23 +415,9 @@ impl Drop for PolyGithubEnv {
     }
 }
 
-async fn desktop_turn(app: &Arc<App>, handle: &tauri::AppHandle, id: &'static str) -> String {
-    use tauri::Listener;
-    let result = Arc::new(std::sync::Mutex::new(None));
-    let observed = result.clone();
-    let listener = handle.listen("chat://delta", move |event| {
-        let v: Value = serde_json::from_str(event.payload()).unwrap();
-        if v["id"] == id && v["done"] == true {
-            let outcome = match v.get("error") {
-                Some(err) => err["code"].as_str().expect("coded refusal"),
-                None => "ok",
-            };
-            *observed.lock().unwrap() = Some(outcome.to_owned());
-        }
-    });
-    crate::real::chat::run_chat(app.clone(), handle.clone(), id.into(), vec![json!({"role":"user","content":"hello"})], None).await;
-    handle.unlisten(listener);
-    let outcome = result.lock().unwrap().take().expect("desktop chat completes");
+async fn desktop_turn(app: &Arc<App>, id: &'static str) -> String {
+    let done = crate::real::chats::tests::local_turn(app, "hello", vec![]).await;
+    let outcome = done["error"]["code"].as_str().unwrap_or("ok").to_owned();
     eprintln!("CHAT {id} state={} result={outcome}", app.instance.lock().unwrap().state);
     outcome
 }
@@ -490,7 +476,7 @@ async fn poly_update_with_missing_tokenizer_keeps_the_running_instance_then_swit
     assert_eq!(old_page.state, "running");
     assert_eq!(v1_chat(host.gateway.addr().port(), &old_ad.alias).await.0, 200);
     app.gateway_is_live(host.gateway.addr());
-    let chat = |id| desktop_turn(&app, &handle, id);
+    let chat = |id| desktop_turn(&app, id);
     assert_eq!(chat("before").await, "ok");
 
     let src = "deadbeef12345678";
@@ -590,7 +576,7 @@ async fn poly_update_with_missing_tokenizer_keeps_the_running_instance_then_swit
         wait(&stage).await;
         let live = chat("before-switch").await;
         // A turn that was still inspecting the old run must not be sent to its successor.
-        let probe = app.test_gate("chat.after_facts");
+        let probe = app.test_gate("chats.after_history");
         let mut pending = Box::pin(chat("cross-switch"));
         tokio::select! {
             result = &mut pending => panic!("turn finished before the probe gate: {result}"),
@@ -756,7 +742,7 @@ async fn desktop_chat_bound_to_runner_after_peer_proof() {
         let old = host.adopted_run().unwrap();
         app.eng_update.lock().unwrap().staging_instance = Some(engine::adopted_page_token(&old));
         let gate = app.test_gate("chat.after_proof");
-        let mut pending = Box::pin(desktop_turn(app, &rig.handle, "after-proof"));
+        let mut pending = Box::pin(desktop_turn(app, "after-proof"));
         tokio::select! {
             result = &mut pending => panic!("turn finished before POST gate: {result}"),
             reached = tokio::time::timeout(std::time::Duration::from_secs(30), gate.reached()) => reached.unwrap(),
@@ -782,52 +768,12 @@ async fn desktop_chat_bound_to_runner_after_peer_proof() {
         let delta = bytes_seen().await - before;
         eprintln!("POST_GATE same_alias={same_alias} result={result} successor_chat_bytes={delta}");
         outcomes.push((result, delta));
-        assert_eq!(desktop_turn(app, &rig.handle, "current").await, "ok");
+        assert_eq!(desktop_turn(app, "current").await, "ok");
         assert!(bytes_seen().await > before + delta);
         assert_eq!(v1_chat(host.gateway.addr().port(), &old.alias).await.0, 200, "ordinary compatibility routing still works");
     }
     engine::stop_instance_locked_inner(app, None).await.unwrap();
     assert!(outcomes.iter().all(|(result, delta)| result != "ok" && *delta == 0), "{outcomes:?}");
-}
-
-/// The saved conversations send through the same bound channel: a turn that has its proof when the model is stopped and started
-/// again under the same name does not reach the new one.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_saved_conversation_is_bound_to_its_runner_too() {
-    let rig = SplitRig::new().await;
-    let (app, host, registry) = (&rig.app, &rig.host, &rig.layer.registry);
-    app.gateway_is_live(host.gateway.addr());
-    for name in ["alpha", "beta"] {
-        registry.remove(name).await.unwrap();
-    }
-    let bytes_seen = async || {
-        let port = host.running().unwrap().port;
-        let health = app.http.get(format!("http://127.0.0.1:{port}/health")).send().await.unwrap();
-        health.json::<Value>().await.unwrap()["chat_bytes"].as_u64().unwrap()
-    };
-    let turn = |text: &'static str| crate::real::chats::tests::local_turn(app, text);
-    rig.start(None).await.unwrap();
-    let first = turn("hello").await;
-    assert_eq!((&first["status"], &first["error"]), (&json!("done"), &Value::Null), "{first}");
-    assert!(bytes_seen().await > 0);
-
-    let gate = app.test_gate("chat.after_proof");
-    let mut pending = Box::pin(turn("for the old one"));
-    tokio::select! {
-        e = &mut pending => panic!("the turn ended before the gate: {e}"),
-        reached = tokio::time::timeout(std::time::Duration::from_secs(30), gate.reached()) => reached.unwrap(),
-    }
-    let old = host.adopted_run().unwrap();
-    engine::stop_instance_locked_inner(app, None).await.unwrap();
-    rig.start(None).await.unwrap();
-    assert_eq!(host.adopted_run().unwrap().alias, old.alias, "the new one has the same name");
-    let before = bytes_seen().await;
-    gate.open();
-    let late = pending.await;
-    assert_eq!(late["status"], "failed", "{late}");
-    assert_eq!(bytes_seen().await, before);
-    assert_eq!(turn("for the new one").await["status"], "done");
-    engine::stop_instance_locked_inner(app, None).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -906,7 +852,7 @@ async fn poly_user_stop_wins_over_update_and_recovery() {
     assert_eq!(plinth_engines::active::read(lib, EngineId::Polystrata).unwrap().active, dir);
     if revived { engine::stop_instance_locked_inner(app, None).await.unwrap(); }
     rig.start(None).await.unwrap();
-    assert_eq!(desktop_turn(app, handle, "explicit-after-stop").await, "ok");
+    assert_eq!(desktop_turn(app, "explicit-after-stop").await, "ok");
     engine::stop_instance_locked_inner(app, None).await.unwrap();
 
     // Fail the replacement after preflight. Stop while rollback is about to
@@ -932,7 +878,7 @@ async fn poly_user_stop_wins_over_update_and_recovery() {
         assert_eq!(plinth_engines::active::read(lib, EngineId::Polystrata).unwrap().active, "0.1.66-cuda13");
         restored.push((failed, running));
         if !running { rig.start(None).await.unwrap(); }
-        assert_eq!(desktop_turn(app, handle, "after-rollback").await, "ok");
+        assert_eq!(desktop_turn(app, "after-rollback").await, "ok");
         engine::stop_instance_locked_inner(app, None).await.unwrap();
     }
     assert!(!revived && !restored[0].1 && restored[1].1);
@@ -956,7 +902,7 @@ async fn poly_user_stop_wins_over_update_and_recovery() {
     assert_ne!(successor, old);
     delayed.await.unwrap();
     assert_eq!(host.adopted_run(), Some(successor));
-    assert_eq!(desktop_turn(app, handle, "successor-after-late-stop").await, "ok");
+    assert_eq!(desktop_turn(app, "successor-after-late-stop").await, "ok");
     engine::stop_instance_locked_inner(app, None).await.unwrap();
 }
 
@@ -1081,7 +1027,7 @@ async fn poly_deferred_rollback_respects_another_hosts_selection() {
         }
     }
     host.set_adopted_registry(Some(rig.layer.registry.clone()));
-    assert_eq!(desktop_turn(&rig.app, &rig.handle, "still serving").await, "ok");
+    assert_eq!(desktop_turn(&rig.app, "still serving").await, "ok");
     engine::stop_instance_locked_inner(&rig.app, None).await.unwrap();
     Arc::try_unwrap(other).ok().unwrap().shutdown().await;
     assert!(failures.is_empty(), "{failures:?}");
@@ -1213,7 +1159,7 @@ async fn ready_stop_failure(during_recovery: bool) {
     assert_eq!(host.adopted_run(), Some(successor));
     assert_eq!(count(), expected + 1);
     assert_eq!(pointer(), selected);
-    assert_eq!(desktop_turn(app, handle, "successor").await, "ok");
+    assert_eq!(desktop_turn(app, "successor").await, "ok");
     engine::stop_instance_locked_inner(app, None).await.unwrap();
 }
 
@@ -1361,7 +1307,7 @@ async fn poly_restart_failure_and_stop() {
         if let Some(selected) = chosen { assert_eq!(pointer(), selected); }
         if let Some(ad) = successor { assert_eq!(host.adopted_run(), Some(ad)); }
         if host.running().is_some() {
-            assert_eq!(desktop_turn(app, handle, case).await, "ok");
+            assert_eq!(desktop_turn(app, case).await, "ok");
             engine::stop_instance_locked_inner(app, None).await.unwrap();
         }
     }

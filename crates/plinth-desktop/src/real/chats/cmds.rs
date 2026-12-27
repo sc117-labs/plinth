@@ -3,7 +3,6 @@
 
 use super::{
     super::{
-        byok::CALLER_UNVERIFIED,
         errors::{coded, coded_string},
         state::App,
     },
@@ -25,7 +24,7 @@ type R<T> = Result<T, String>;
 
 /// Only the page of the main window may use the conversations.
 fn from_page(view: &Webview) -> R<()> {
-    if view.label() == "main" { Ok(()) } else { Err(CALLER_UNVERIFIED.into()) }
+    if view.label() == "main" { Ok(()) } else { Err("caller_unverified".into()) }
 }
 
 fn plain(e: Coded) -> String {
