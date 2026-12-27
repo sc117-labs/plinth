@@ -200,7 +200,10 @@ are the host's, and an unknown field is refused. An error is the coded JSON of e
 - Listen all the time. An event can come before the answer of its command, or while `chats_get` is loading: keep it until the answer is
   there, then apply what is at or after the length the reply already has.
 - When the end of a reply cannot be saved, the last event has `save_error` and no `version`, and the conversation stays busy
-  (`chat_busy`) until `chats://saved` brings `{ conversation, reply, version }`.
+  (`chat_busy`) until `chats://saved` brings `{ conversation, reply, version }`. That event does not say again how the reply ended:
+  act on `status` when `save_error` comes, for `refused` as well.
+- A last piece that was lost leaves no gap to notice. After the last event without `save_error`, and after `chats://saved`, the page reads
+  the conversation once more with `chats_get`; what is saved is right. A command that changes the messages waits for that.
 - `chats://compact` carries `id` (the request) and `conversation`. While `done` is false: `pass`, `part` and `parts`, before each request.
   The last one has `done: true`, `sent`, and either the new `version` (the notes are saved), `cancelled` or `error`. It never mixes
   with `chat://delta`.

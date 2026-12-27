@@ -314,6 +314,166 @@ test('a reply that cannot be saved says so until it is, and the conversation wai
   assert.equal(h.calls('chats_send').at(-1).version, 3);
 });
 
+test('a refused message whose end cannot be saved gives its words and files back at once, and only once', async () => {
+  const c = await h.open([['q', 'a']]);
+  S.chat.attachments = [{ kind: 'text', name: 'b.txt', size: 1, mime: 'text/plain', url: 'data:text/plain;base64,YQ==' }];
+  await h.say('look at this');
+  fake.endUnsaved(c.id, { code: 'chat_store_busy', status: 'refused', sent: false, error: { code: 'chat_vision_required', params: { model: 'm' } } });
+  await settle();
+  const shown = () => {
+    assert.ok($('.msg.refused')?.textContent.includes('Not sent'));
+    assert.equal($('#chat-in').value, 'look at this');
+    assert.deepEqual(S.chat.attachments.map((a) => a.name), ['b.txt']);
+  };
+  shown();
+  assert.match($('#chat-part-notes').textContent, /not saved yet/);
+  await act('chat-send');
+  assert.equal(h.calls('chats_send').length, 1, 'the conversation is still taken');
+  // for the backend the question is a sent one until that is saved
+  await chats.load(S.chat);
+  await settle();
+  shown();
+  fake.saved(c.id);
+  await settle();
+  shown();
+  assert.equal($('#chat-part-notes').textContent.includes('not saved yet'), false);
+  assert.equal(h.calls('chats_send').length, 1, 'nothing is sent by itself');
+  await act('chat-send');
+  assert.equal(h.calls('chats_send').length, 2);
+  assert.equal(h.calls('chats_send')[1].files.length, 1);
+});
+
+test('a refused message whose end is saved late does not touch what was begun meanwhile', async () => {
+  const refusal = { code: 'chat_store_busy', status: 'refused', sent: false, error: { code: 'chat_vision_required', params: { model: 'm' } } };
+  const c = await h.open([['q', 'a']]);
+  await h.say('look at this');
+  h.type('something new');
+  fake.endUnsaved(c.id, refusal);
+  await settle();
+  h.type('');
+  fake.saved(c.id);
+  await settle();
+  assert.equal($('#chat-in').value, '', 'it was offered once, and is not offered again');
+  const d = await h.open([['q', 'a']]);
+  await h.say('and this');
+  S.chat.reading = () => true;
+  fake.endUnsaved(d.id, refusal);
+  fake.saved(d.id);
+  await settle();
+  assert.equal($('#chat-in').value, '', 'a file is being read there');
+  assert.ok($('.msg.refused'));
+});
+
+/* ---------- the end of a reply ---------- */
+
+test('the last words of a reply are there also when their event was lost or came after the end', async () => {
+  const c = await h.open([['q', 'a']]);
+  await h.say('one');
+  fake.delta(c.id, 'All but ');
+  fake.delta(c.id, 'the end.', { thinking: 'hm', tell: false });
+  fake.end(c.id);
+  await settle();
+  assert.equal(h.texts().at(-1), 'All but the end.');
+  assert.equal(S.chat.messages.at(-1).thinking, 'hm');
+  await h.say('two');
+  fake.delta(c.id, 'Once ');
+  const late = fake.delta(c.id, 'more.', { tell: false });
+  fake.end(c.id);
+  fake.emit('chat://delta', late);
+  await settle();
+  fake.emit('chat://delta', late);
+  await settle();
+  assert.equal(h.texts().at(-1), 'Once more.');
+  await h.say('three');
+  fake.delta(c.id, 'Saved ');
+  fake.delta(c.id, 'late.', { tell: false });
+  fake.endUnsaved(c.id);
+  await settle();
+  fake.saved(c.id);
+  await settle();
+  assert.equal(h.texts().at(-1), 'Saved late.');
+  assert.equal(S.chat.busy, false);
+});
+
+test('a reply that came whole is read once more, and nothing on the page changes by it', async () => {
+  const c = await h.open([['q', 'a']]);
+  await h.say('go');
+  fake.delta(c.id, '', { thinking: 'let me see' });
+  fake.delta(c.id, 'The **answer**.');
+  const g = gate(), reads = h.calls('chats_get').length;
+  fake.hold.chats_get = g.wait;
+  fake.end(c.id);
+  h.type('a draft');
+  await settle();
+  const list = $('#chat-list'), nodes = [...list.children], strong = list.querySelector('strong'), was = list.textContent, stats = structuredClone(S.chat.messages.at(-1).stats);
+  g.open();
+  await settle();
+  assert.equal(h.calls('chats_get').length, reads + 1);
+  assert.deepEqual([S.chat.messages.at(-1).thinking, S.chat.messages.at(-1).content], ['let me see', 'The **answer**.']);
+  assert.ok([...list.children].every((n, i) => n === nodes[i]) && list.querySelector('strong') === strong, 'the same nodes');
+  assert.equal(list.textContent, was);
+  assert.deepEqual(S.chat.messages.at(-1).stats, stats);
+  assert.equal($('#chat-in').value, 'a draft');
+});
+
+/** The next `chats_get` looks now and answers late, so its answer is old by then. */
+function lateRead() {
+  const g = gate(), real = fake.chats_get.bind(fake);
+  fake.chats_get = (req) => { const answer = real(req); delete fake.chats_get; return g.wait.then(() => answer); };
+  return g;
+}
+
+test('a message sent right after the end of a reply is not taken away by what was read before it', async () => {
+  const c = await h.open([['q', 'a']]);
+  await h.say('one');
+  fake.delta(c.id, 'first');
+  const g = lateRead();
+  fake.end(c.id);
+  h.flush();
+  await h.say('two');
+  h.type('three');
+  void act('chat-send');
+  await settle();
+  g.open();
+  await settle();
+  assert.deepEqual(h.texts(), ['q', 'a', 'one', 'first', 'two', '']);
+  assert.deepEqual(h.calls('chats_send').map((r) => r.content), ['one', 'two']);
+  assert.equal($('#chat-in').value, 'three', 'the one that was too early is back in the composer');
+  fake.delta(c.id, 'second');
+  fake.end(c.id);
+  await settle();
+  assert.deepEqual(h.texts(), ['q', 'a', 'one', 'first', 'two', 'second']);
+  assert.equal(S.chat.version, c.version);
+});
+
+test('a reply written again, a summary or a new title right after the end of a reply is not undone by the reading either', async () => {
+  const c = await h.open([['q', 'a'], ['r', 'b']]);
+  /** Ends the reply that is written, does something before that was read again, and lets the reading finish. */
+  const meanwhile = async (run) => {
+    const g = lateRead();
+    fake.end(c.id);
+    h.flush();
+    void run();
+    await settle();
+    g.open();
+    await settle();
+  };
+  await h.say('go');
+  fake.delta(c.id, 'first');
+  await meanwhile(() => chats.again(S.chat));
+  assert.deepEqual(h.texts(), ['q', 'a', 'r', 'b', 'go', '']);
+  assert.equal($('#chat-send').dataset.action, 'chat-stop');
+  fake.delta(c.id, 'second');
+  await meanwhile(() => chats.rename(c.id, 'New name'));
+  assert.equal($('#h-chat').textContent, 'New name');
+  assert.equal(S.chat.version, c.version);
+  await h.say('more');
+  fake.delta(c.id, 'third');
+  await meanwhile(() => chats.compact(S.chat));
+  assert.equal(h.calls('chats_compact').length, 1);
+  assert.equal(S.chat.compacting, fake.running.get(c.id).request);
+});
+
 /* ---------- the list ---------- */
 
 test('the list has pinned, today and earlier, page after page, with nothing twice', async () => {

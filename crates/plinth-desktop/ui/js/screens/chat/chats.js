@@ -7,7 +7,8 @@
 //
 // Three things can come in any order: the answer of a command, the events of the reply it started, and `chats_get`. While an
 // answer is out, events wait in `early`. Each event says where in the reply its words belong (`at`), so words that a load
-// already brought are skipped, none are doubled, and a gap is noticed and loaded again.
+// already brought are skipped, none are doubled, and a gap is noticed and loaded again. Words that are missing at the very end leave
+// no gap, so a reply that has ended is read once more: what is saved is right.
 import { api } from '../../api.js';
 import { S, notify, chatEvents } from '../../store.js';
 
@@ -69,7 +70,7 @@ function take(m, r) {
   const target = r.target?.model?.split('/').at(-1);
   Object.assign(m, { id: r.id, parent: r.parent, role: r.role, siblings: r.siblings || [r.id], finish_reason: r.finish_reason, created_at: r.created_at, model: r.model || target || m.model || '' });
   setStatus(m, r.status);
-  if (r.usage) m.stats = figures({}, r.usage);
+  if (r.usage) m.stats = figures(m.stats || {}, r.usage);
   const before = m.attachments || [];
   if (r.files?.length) {
     // a file that was just sent is here already; what is saved only adds the name it is saved under
@@ -81,12 +82,21 @@ function take(m, r) {
   return m;
 }
 
+/** Marks the question of a reply that was refused, by the rule of the backend: not when it has another answer. */
+function refuse(v, reply) {
+  const question = v.messages[v.messages.indexOf(reply) - 1];
+  if (question?.role !== 'user' || reply.siblings?.length > 1) return null;
+  setStatus(question, 'refused');
+  return question;
+}
+
 /** Puts the answer of `chats_get` into a view. */
 function show(v, answer) {
   const known = new Map(v.messages.filter((m) => m.id != null).map((m) => [m.id, m]));
   // a reply that has ended but could not be saved yet is still "being written" for the backend; the page has all of it
   const waits = v.unsaved && answer.running?.reply === v.unsaved.reply ? known.get(v.unsaved.reply) : null;
   v.messages = answer.messages.map((r) => (waits && r.id === waits.id ? waits : take(known.get(r.id) || {}, r)));
+  if (waits?.refused) refuse(v, waits);
   v.meta = answer.conversation;
   v.cid = v.meta.id;
   v.temporary = !!v.meta.temporary;
@@ -110,7 +120,9 @@ export function load(v) {
   const cid = v.cid;
   v.loading = (async () => {
     try {
-      const answer = await api.chatsGet(cid);
+      let answer = await api.chatsGet(cid);
+      // something was changed while it was read, a title for example
+      if (answer.conversation.version < v.version) answer = await api.chatsGet(cid);
       show(v, answer);
       v.loaded = true;
       v.loadError = null;
@@ -125,6 +137,8 @@ export function load(v) {
   })();
   return v.loading;
 }
+/** Waits until nothing is being read. What changes the messages begins after it, or an older answer would take that away again. */
+async function ready(v) { while (v.loading) await v.loading; }
 
 /** Shows a conversation. What is being written elsewhere goes on. */
 export function open(cid) {
@@ -349,8 +363,13 @@ const wire = (a) => (a.message != null && a.hash
  * come back in front of what is there.
  */
 export async function send(v, text, files = [], typed = true) {
-  if (v.loading) await v.loading;
-  if (occupied(v) || v.gone) return false;
+  const undone = () => {
+    if (!typed) return;
+    v.draft = v.draft ? `${text}\n\n${v.draft}` : text;
+    v.attachments = [...files, ...(v.attachments || [])];
+  };
+  if (v.loading) await ready(v);
+  if (occupied(v) || v.gone) { undone(); changed(); return false; }
   const user = { role: 'user', content: text, done: true, _new: true, ...(files.length ? { attachments: files } : {}) };
   const parent = v.messages.at(-1)?.id ?? null;
   v.messages.push(user, answer());
@@ -363,18 +382,12 @@ export async function send(v, text, files = [], typed = true) {
       put(c);
     }
     return api.chatsSend({ id: v.cid, parent, version: v.version, content: text, files: files.map(wire) });
-  }, {
-    user,
-    undone() {
-      if (!typed) return;
-      v.draft = v.draft ? `${text}\n\n${v.draft}` : text;
-      v.attachments = [...files, ...(v.attachments || [])];
-    },
-  });
+  }, { user, undone });
 }
 
 /** Has the last question answered once more. The reply that failed stays as another version. */
 export async function again(v) {
+  if (v.loading) await ready(v);
   const last = v.messages.at(-1), question = v.messages.at(-2);
   if (occupied(v) || !last?.done || last.role !== 'assistant' || question?.role !== 'user' || question.id == null) return false;
   v.messages[v.messages.length - 1] = answer();
@@ -436,6 +449,7 @@ export function stop(v) {
 
 /** Has notes made that stand for everything before the last question. The progress comes as events. */
 export async function compact(v) {
+  if (v.loading) await ready(v);
   if (occupied(v) || !v.messages.length) return;
   Object.assign(v, { sending: true, stopPending: false, compactError: null, error: null, compact: {} });
   changed();
@@ -510,29 +524,22 @@ function onDelta(v, p) {
   m.stats = figures(m.stats || {}, p);
   v.busy = false;
   v.error = p.error || null;
-  if (p.save_error) { v.unsaved = { reply: p.reply, error: p.save_error }; changed(); return; }
-  live.delete(v.cid);
-  if (p.version != null) v.version = p.version;
-  if (p.status === 'refused') {
+  const question = m.refused ? refuse(v, m) : null;
+  if (question && !v.draft && !v.attachments.length && !v.reading?.()) {
     // nothing of it left this PC: its words and files are back in the composer, unless something else was begun there
-    const question = v.messages.at(-2);
-    if (question?.role === 'user') {
-      setStatus(question, 'refused');
-      if (!v.draft && !v.attachments.length && !v.reading?.()) {
-        v.draft = question.content;
-        v.attachments = (question.attachments || []).map((a) => ({ ...a, message: question.id }));
-      }
-    }
+    v.draft = question.content;
+    v.attachments = (question.attachments || []).map((a) => ({ ...a, message: question.id }));
   }
-  touch(v);
-  changed();
+  if (p.save_error) { v.unsaved = { reply: p.reply, error: p.save_error }; changed(); return; }
+  ended(v, p);
 }
-function onSaved(v, p) {
+/** The end of a reply is saved: the conversation is free, and what is saved is read. */
+function ended(v, p) {
   live.delete(v.cid);
-  if (v.unsaved?.reply !== p.reply || p.version == null) { v.unsaved = null; v.busy = false; void load(v); return; }
-  v.unsaved = null;
-  v.version = p.version;
+  Object.assign(v, { unsaved: null, busy: false });
+  if (p.version != null) v.version = p.version;
   touch(v);
+  void load(v);
   changed();
 }
 function onCompact(v, p) {
@@ -544,5 +551,5 @@ function onCompact(v, p) {
   changed();
 }
 chatEvents.delta = route(onDelta);
-chatEvents.saved = route((v, p) => onSaved(v, p));
+chatEvents.saved = route(ended);
 chatEvents.compact = route(onCompact);

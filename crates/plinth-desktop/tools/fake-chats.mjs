@@ -141,7 +141,7 @@ export class FakeChats {
   }
   finish(id, status, more) {
     const run = this.running.get(id), c = this.conversations.get(id), m = c.messages.get(run.reply);
-    const event = { id: run.request, conversation: id, reply: run.reply, done: true, delta: '', status, finish_reason: status === 'done' ? 'stop' : null, sent: true, elapsed_ms: 900, tokens: 20, tok_s: 50, ...(status === 'stopped' ? { cancelled: true } : {}), ...more };
+    const event = { id: run.request, conversation: id, reply: run.reply, done: true, delta: '', status, finish_reason: status === 'done' ? 'stop' : null, sent: true, elapsed_ms: 900, tokens: 20, tok_s: 50, total_tokens: 120, ...(status === 'stopped' ? { cancelled: true } : {}), ...more };
     Object.assign(m, { status, finish_reason: event.finish_reason, usage: { tokens: 20, tok_s: 50, elapsed_ms: 900, total_tokens: 120 }, model: this.instance()?.name || null });
     if (status === 'refused' && this.children(c, m.parent).length === 1) c.messages.get(m.parent).status = 'refused';
     c.updated_at = this.now();
@@ -154,13 +154,17 @@ export class FakeChats {
     if (more.tell !== false) this.emit('chat://delta', event);
     return event;
   }
-  /** The reply ended but the disk refused it; `saved()` is the try that works. */
-  endUnsaved(id, code = 'chat_store_disk_full') {
-    const { event } = this.finish(id, 'done', {});
+  /** The reply ended but the disk refused it, so nothing of that is in what `chats_get` answers; `saved()` is the try that works. */
+  endUnsaved(id, { code = 'chat_store_disk_full', status = 'done', ...more } = {}) {
+    const before = structuredClone([...this.conversations.get(id).messages.values()]);
+    const { event, c } = this.finish(id, status, more);
+    this.running.get(id).ended = [status, more];
+    for (const m of before) c.messages.set(m.id, m);
     this.emit('chat://delta', { ...event, save_error: { code, params: {} } });
   }
   saved(id) {
-    const { reply } = this.running.get(id), c = this.conversations.get(id);
+    const { reply, ended } = this.running.get(id), c = this.conversations.get(id);
+    this.finish(id, ...ended);
     this.running.delete(id);
     this.emit('chats://saved', { conversation: id, reply, version: ++c.version });
   }
