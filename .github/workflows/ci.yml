@@ -145,16 +145,20 @@ jobs:
 
       # Keep the production check above. Only related PRs also link the desktop
       # library test harness. No GUI, OS credentials or live service in these tests.
-      - name: Check BYOK model listing and tickets on related PRs
+      # The harness is built once and started directly for each group: another `cargo test` would build plinth-desktop again,
+      # because its build script stages files into the ui folder it watches.
+      - name: Check BYOK and saved conversations on related PRs
         if: github.event_name == 'pull_request'
         shell: node {0}
         run: |
-          const { execFileSync } = require('node:child_process')
-          const changed = execFileSync('git', ['diff', '--name-only', 'HEAD^1', 'HEAD', '--',
-            '.github/workflows/ci.yml', 'crates/plinth-desktop/src/real/byok.rs',
-            'crates/plinth-desktop/src/real/byok'], { encoding: 'utf8' })
-          if (!changed) {
-            console.log('No BYOK or CI changes')
+          const { execFileSync, spawnSync } = require('node:child_process')
+          const desktop = 'crates/plinth-desktop/src/real/'
+          const changed = (...paths) => execFileSync('git', ['diff', '--name-only', 'HEAD^1', 'HEAD', '--',
+            '.github/workflows/ci.yml', ...paths], { encoding: 'utf8' }) !== ''
+          const byok = changed(desktop + 'byok.rs', desktop + 'byok')
+          const chats = changed(desktop + 'chats.rs', desktop + 'chats', desktop + 'chat.rs', desktop + 'byok.rs', 'crates/plinth-chatstore')
+          if (!byok && !chats) {
+            console.log('No changes to BYOK, the saved conversations or CI')
             process.exit(0)
           }
 
@@ -211,38 +215,29 @@ jobs:
               'response_parser_and_next_round_confirmation_preserve_mixed_line_endings',
               'round2_selected_reference_rejects_stale_or_single_cr_escape_receipt_then_cancel_needs_fresh_ticket',
             ].map(name => 'real::byok::turn::tests::' + name))
-          const output = execFileSync('cargo', ['test', '--locked', '--offline', '-p', 'plinth-desktop',
-            '--lib', '--', '--exact', '--format', 'pretty', '--color', 'never', ...tests],
-            { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] })
-          console.log(output)
-          const lines = new Set(output.split(/\r?\n/))
-          for (const name of tests) {
-            if (!lines.has('test ' + name + ' ... ok')) throw new Error('Missing pass for ' + name)
+          const options = { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'], maxBuffer: 256 * 1024 * 1024 }
+          const built = execFileSync('cargo', ['test', '--locked', '--offline', '-p', 'plinth-desktop',
+            '--lib', '--no-run', '--message-format', 'json-render-diagnostics'], options)
+          const harness = built.split(/\r?\n/).filter((line) => line.startsWith('{')).map((line) => JSON.parse(line))
+            .find((m) => m.reason === 'compiler-artifact' && m.executable && m.target.name === 'plinth_desktop_lib').executable
+          const run = (...args) => {
+            const { stdout, status, error } = spawnSync(harness, ['--format', 'pretty', '--color', 'never', ...args],
+              { ...options, cwd: 'crates/plinth-desktop' })
+            console.log(stdout)
+            if (status !== 0) throw new Error(`The tests ended with ${error || status}`)
+            return stdout.split(/\r?\n/)
           }
-
-      # The saved conversations: what is sent, where to, and that the key never shows. Servers on this machine, made-up keys and
-      # temporary folders only. The same test binary as the step above, so it is built once. No test run is a failure.
-      - name: Saved conversations of the desktop app on related PRs
-        if: github.event_name == 'pull_request'
-        shell: node {0}
-        run: |
-          const { execFileSync, spawnSync } = require('node:child_process')
-          const changed = execFileSync('git', ['diff', '--name-only', 'HEAD^1', 'HEAD', '--',
-            '.github/workflows/ci.yml', 'crates/plinth-chatstore',
-            'crates/plinth-desktop/src/real/chats.rs', 'crates/plinth-desktop/src/real/chats',
-            'crates/plinth-desktop/src/real/chat.rs', 'crates/plinth-desktop/src/real/byok.rs'], { encoding: 'utf8' })
-          if (!changed) {
-            console.log('No changes to the saved conversations')
-            process.exit(0)
+          if (byok) {
+            const lines = new Set(run('--exact', ...tests))
+            for (const name of tests) {
+              if (!lines.has('test ' + name + ' ... ok')) throw new Error('Missing pass for ' + name)
+            }
           }
-          const run = spawnSync('cargo', ['test', '--locked', '--offline', '-p', 'plinth-desktop',
-            '--lib', '--', '--format', 'pretty', '--color', 'never', 'real::chats::'],
-            { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'], maxBuffer: 64 * 1024 * 1024 })
-          console.log(run.stdout)
-          if (run.status !== 0) throw new Error(`cargo test ended with ${run.error || run.status}`)
-          const passed = run.stdout.split(/\r?\n/).filter((line) => /^test real::chats::\S+ \.\.\. ok$/.test(line)).length
-          if (!passed) throw new Error('No test of real::chats:: ran')
-          console.log(`${passed} tests of real::chats:: passed`)
+          if (chats) {
+            const passed = run('real::chats::').filter((line) => /^test real::chats::\S+ \.\.\. ok$/.test(line)).length
+            if (!passed) throw new Error('No test of real::chats:: ran')
+            console.log(`${passed} tests of real::chats:: passed`)
+          }
 
       # NInfer is Windows-only: the library --lib step above does not select the desktop test
       # harness, and ninfer_review is an integration test that generates temp fixtures without
