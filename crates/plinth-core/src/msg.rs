@@ -555,6 +555,16 @@ codes! {
     ChatChanged = "chat_changed" ["current"] WhatWhy;
     ChatBusy = "chat_busy" [] WhatWhy;
     ChatNothingToContinue = "chat_nothing_to_continue" [] WhatWhy;
+    ChatCompacting = "chat_compacting" [] WhatWhy;
+    ChatCompactUnready = "chat_compact_unready" [] WhatWhy;
+    ChatCompactFiles = "chat_compact_files" [] WhatWhy;
+    ChatCompactSpace = "chat_compact_space" [] WhatWhy;
+    ChatCompactContext = "chat_compact_context" [] WhatWhy;
+    ChatCompactThinking = "chat_compact_thinking" [] WhatWhy;
+    ChatCompactEmpty = "chat_compact_empty" [] WhatWhy;
+    ChatCompactCut = "chat_compact_cut" [] WhatWhy;
+    ChatCompactLong = "chat_compact_long" [] WhatWhy;
+    ChatCompactChanged = "chat_compact_changed" [] WhatWhy;
     ChatNoTarget = "chat_no_target" [] WhatWhy;
     ChatNotAccepted = "chat_not_accepted" ["detail"] WhatWhy;
     ChatTooLarge = "chat_too_large" ["size", "limit"] WhatWhy;

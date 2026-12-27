@@ -50,7 +50,7 @@ pub(super) enum Op {
 }
 
 /// Where a turn goes, fixed before anything is saved or sent.
-enum Route {
+pub(super) enum Route {
     Local(Instance),
     Cloud { service: cloud::Service, model: String },
 }
@@ -64,7 +64,7 @@ pub(super) fn local_target(inst: &Instance) -> Target {
 
 /// The target of the conversation as it can be reached now. The local checks are for a local target only; a cloud target needs
 /// no model on this PC.
-async fn route(app: &App, target: &Target) -> Result<Route, Coded> {
+pub(super) async fn route(app: &App, target: &Target) -> Result<Route, Coded> {
     if target.kind == TargetKind::Local {
         let inst = app.instance.lock().unwrap().clone();
         if inst.state != "running" || local_target(&inst) != *target {
@@ -81,25 +81,86 @@ async fn route(app: &App, target: &Target) -> Result<Route, Coded> {
     Ok(Route::Cloud { service, model: target.model.clone() })
 }
 
-/// A turn in the table of running turns, for as long as this lives.
-struct Turn {
+/// Where a request writes what the user need not see.
+type Log<'a> = &'a (dyn Fn(String) + Send + Sync);
+
+impl Route {
+    /// Sends one request and returns the open stream. `handed` is set when the request may have left this PC.
+    pub async fn send(&self, app: &Arc<App>, body: &Value, handed: &AtomicBool, log: Log<'_>) -> Result<reqwest::Response, UiErr> {
+        match self {
+            Route::Local(inst) => chat::open_local(app, inst, body, handed, log).await,
+            Route::Cloud { service, .. } => {
+                let proxy = app.settings().proxy;
+                cloud::open(&proxy, service, body, handed).await.map_err(|e| {
+                    log(format!("A cloud service did not answer the chat: {}", e.code));
+                    UiErr::of(e)
+                })
+            }
+        }
+    }
+
+    /// The stream ended before the answer did.
+    pub fn cut(&self, e: Option<reqwest::Error>, log: Log) -> UiErr {
+        match self {
+            Route::Local(_) => {
+                log(format!("The chat was interrupted: {}", e.map_or("the stream ended early".into(), |e| e.to_string())));
+                UiErr::of(Coded::new(Code::ChatInterrupted))
+            }
+            Route::Cloud { service, .. } => {
+                let host = cloud::host(service);
+                UiErr::of(e.map_or_else(|| coded(Code::ChatServiceCut, &[("host", json!(host))]), |e| cloud::failure(&e, &host)))
+            }
+        }
+    }
+
+    /// A good status, but no event stream behind it.
+    pub fn unreadable(&self, log: Log) -> UiErr {
+        match self {
+            Route::Local(_) => self.cut(None, log),
+            Route::Cloud { service, .. } => UiErr::of(coded(Code::ChatServiceAnswer, &[("host", json!(cloud::host(service)))])),
+        }
+    }
+
+    /// An error in the middle of the stream.
+    pub fn refused(&self, v: &Value, log: Log) -> UiErr {
+        match self {
+            Route::Local(_) => {
+                log(format!("The model reported an error in the middle of a reply: {}", v["error"]));
+                ui(Code::ChatFailed, &[("status", json!(v["error"]["code"].as_u64().unwrap_or(500)))], &[RETRY])
+            }
+            Route::Cloud { service, .. } => UiErr::of(cloud::stream_error(v, service)),
+        }
+    }
+}
+
+/// The thinking, the words and the count of tokens in one event of a stream.
+pub(super) fn words(v: &Value) -> (&str, &str, Option<u64>) {
+    let (think, delta, completion) = chat::sse_pieces(v);
+    // OpenRouter and newer vLLM name the thinking `reasoning`
+    let think = if think.is_empty() { v["choices"][0]["delta"]["reasoning"].as_str().unwrap_or_default() } else { think };
+    (think, delta, completion)
+}
+
+/// A turn in the table of running turns, for as long as this lives. Summarizing a conversation is in the same table, so a
+/// conversation has only one of the two at a time.
+pub(super) struct Turn {
     app: Arc<App>,
-    request: String,
-    stop: watch::Receiver<bool>,
+    pub request: String,
+    pub stop: watch::Receiver<bool>,
 }
 
 impl Turn {
     /// Takes the conversation: one reply at a time. The stop signal is there before any task is.
-    fn begin(app: &Arc<App>, conversation: ConversationId) -> Result<Turn, Coded> {
+    pub fn begin(app: &Arc<App>, conversation: ConversationId, compacting: bool) -> Result<Turn, Coded> {
         let mut turns = app.chats.turns.lock().unwrap();
         if turns.closing {
             return Err(Coded::new(Code::ChatClosing));
         }
-        if turns.running.values().any(|t| t.conversation == conversation) {
-            return Err(Coded::new(Code::ChatBusy));
+        if let Some(t) = turns.running.values().find(|t| t.conversation == conversation) {
+            return Err(Coded::new(if t.compacting { Code::ChatCompacting } else { Code::ChatBusy }));
         }
         let (request, (stop, asked)) = (app.next_id("turn"), watch::channel(false));
-        turns.running.insert(request.clone(), Running { conversation, reply: None, stop });
+        turns.running.insert(request.clone(), Running { conversation, reply: None, compacting, stop });
         app.chats.count.send_modify(|n| *n += 1);
         Ok(Turn { app: app.clone(), request, stop: asked })
     }
@@ -119,7 +180,7 @@ impl Drop for Turn {
 }
 
 /// Resolves when the turn is to stop.
-async fn asked(stop: &mut watch::Receiver<bool>) {
+pub(super) async fn asked(stop: &mut watch::Receiver<bool>) {
     let _ = stop.wait_for(|s| *s).await;
 }
 
@@ -128,7 +189,7 @@ async fn asked(stop: &mut watch::Receiver<bool>) {
 pub(super) async fn start(app: &Arc<App>, page: Page, turn: Ask) -> Result<Value, Coded> {
     let Ask { conversation, parent, version, op } = turn;
     let store = app.chats.of(conversation).await?;
-    let held = Turn::begin(app, conversation)?;
+    let held = Turn::begin(app, conversation, false)?;
     let now = ask(&store, move |s| s.get(conversation)).await?;
     // `begin_turn` checks the version again, so the target read here is the one it finds
     if now.version != version {
@@ -324,7 +385,6 @@ impl Reply {
 
     /// Builds the request and sends it once. Dropping this at any point drops the request with it.
     async fn open(&self, path: RequestPath) -> Result<reqwest::Response, End> {
-        let failed = |e: Coded| End::failed(UiErr::of(e));
         let (name, images) = match &self.route {
             Route::Local(inst) => {
                 let pictures = path.messages.iter().flat_map(|m| &m.files).any(is_image);
@@ -333,31 +393,29 @@ impl Reply {
             // a service does not say whether a model can see; if it cannot, its own answer says so
             Route::Cloud { model, .. } => (model.clone(), true),
         };
-        let list = ask(&self.store, move |s| messages(s, &path)).await.map_err(failed)?;
+        let list = ask(&self.store, move |s| messages(s, &path)).await.map_err(|e| End::failed(UiErr::of(e)))?;
         let list = taking_turns(&list, images, &name).map_err(|r| End { status: Status::Refused, error: Some(UiErr::of(r.coded())) })?;
         #[cfg(test)]
         self.app.cross_test_gate("chats.after_history").await;
         let settings = self.app.settings();
-        match &self.route {
+        let body = match &self.route {
             Route::Local(inst) => {
                 let mut body = chat::chat_body(&inst.alias, &list, &settings.chat);
                 if self.prefill {
                     // the answer has begun, so there is nothing to think about first; an older llama.cpp refuses the pair
                     body["chat_template_kwargs"] = json!({ "enable_thinking": false });
                 }
-                chat::open_local(&self.app, inst, &body, &self.handed, |text| (self.page.log)(text)).await.map_err(End::failed)
+                body
             }
-            Route::Cloud { service, model } => {
+            Route::Cloud { model, .. } => {
                 let mut body = json!({ "model": model, "messages": list, "stream": true, "stream_options": { "include_usage": true } });
                 if let Some(n) = settings.chat.max_tokens {
                     body["max_tokens"] = json!(n);
                 }
-                cloud::open(&settings.proxy, service, &body, &self.handed).await.map_err(|e| {
-                    (self.page.log)(format!("A cloud service did not answer the chat: {}", e.code));
-                    failed(e)
-                })
+                body
             }
-        }
+        };
+        self.route.send(&self.app, &body, &self.handed, &*self.page.log).await.map_err(End::failed)
     }
 
     async fn read(&mut self, answer: reqwest::Response, stop: &mut watch::Receiver<bool>) -> End {
@@ -372,8 +430,8 @@ impl Reply {
                     Some(Ok(chunk)) => chunk,
                     // the reply was complete; only the end of the stream is missing
                     _ if self.finish_reason.is_some() => return End { status: Status::Done, error: None },
-                    Some(Err(e)) => return self.cut(Some(e)),
-                    None if events => return self.cut(None),
+                    Some(Err(e)) => return self.cut_off(Some(e)),
+                    None if events => return self.cut_off(None),
                     None => return self.unreadable(),
                 },
                 // two empty strings: write what still waits
@@ -388,7 +446,7 @@ impl Reply {
                 }
                 let Ok(v) = serde_json::from_str::<Value>(&data) else { continue };
                 if !v["error"].is_null() {
-                    end = Some(self.refused(&v));
+                    end = Some(End::failed(self.route.refused(&v, &*self.page.log)));
                     break;
                 }
                 self.note(&v, &mut thinking, &mut content);
@@ -432,16 +490,13 @@ impl Reply {
 
     fn note(&mut self, v: &Value, thinking: &mut String, content: &mut String) {
         self.usage.observe(v);
-        let (think, delta, completion) = chat::sse_pieces(v);
-        let choice = &v["choices"][0];
-        // OpenRouter and newer vLLM name the thinking `reasoning`
-        let think = if think.is_empty() { choice["delta"]["reasoning"].as_str().unwrap_or_default() } else { think };
+        let (think, delta, completion) = words(v);
         self.completion = completion.or(self.completion);
         self.clock.note(!think.is_empty(), !delta.is_empty());
         self.chunks += !delta.is_empty() as u64;
         thinking.push_str(think);
         content.push_str(delta);
-        if let Some(r) = choice["finish_reason"].as_str() {
+        if let Some(r) = v["choices"][0]["finish_reason"].as_str() {
             self.finish_reason = Some(r.to_string());
         }
         if let (Route::Cloud { .. }, Some(m)) = (&self.route, v["model"].as_str().filter(|m| !m.is_empty())) {
@@ -491,36 +546,13 @@ impl Reply {
         json!({ "id": self.held.request, "conversation": self.conversation, "reply": self.id, "elapsed_ms": self.started.elapsed().as_millis() as u64 })
     }
 
-    fn cut(&self, e: Option<reqwest::Error>) -> End {
-        let error = match &self.route {
-            Route::Local(_) => {
-                (self.page.log)(format!("The chat was interrupted: {}", e.map_or("the stream ended early".into(), |e| e.to_string())));
-                UiErr::of(Coded::new(Code::ChatInterrupted))
-            }
-            Route::Cloud { service, .. } => {
-                let host = cloud::host(service);
-                UiErr::of(e.map_or_else(|| coded(Code::ChatServiceCut, &[("host", json!(host))]), |e| cloud::failure(&e, &host)))
-            }
-        };
-        End { status: Status::Interrupted, error: Some(error) }
+    fn cut_off(&self, e: Option<reqwest::Error>) -> End {
+        End { status: Status::Interrupted, error: Some(self.route.cut(e, &*self.page.log)) }
     }
 
-    /// A good status, but no event stream behind it.
     fn unreadable(&self) -> End {
-        match &self.route {
-            Route::Local(_) => self.cut(None),
-            Route::Cloud { service, .. } => End::failed(UiErr::of(coded(Code::ChatServiceAnswer, &[("host", json!(cloud::host(service)))]))),
-        }
-    }
-
-    fn refused(&self, v: &Value) -> End {
-        End::failed(match &self.route {
-            Route::Local(_) => {
-                (self.page.log)(format!("The model reported an error in the middle of a reply: {}", v["error"]));
-                ui(Code::ChatFailed, &[("status", json!(v["error"]["code"].as_u64().unwrap_or(500)))], &[RETRY])
-            }
-            Route::Cloud { service, .. } => UiErr::of(cloud::stream_error(v, service)),
-        })
+        let status = if matches!(self.route, Route::Local(_)) { Status::Interrupted } else { Status::Failed };
+        End { status, error: Some(self.route.unreadable(&*self.page.log)) }
     }
 
     /// The figures of the reply: saved with it, and told once at the end. What nobody measured is null.

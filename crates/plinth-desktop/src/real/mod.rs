@@ -319,6 +319,7 @@ pub fn run() {
             chats::cmds::chats_edit,
             chats::cmds::chats_regenerate,
             chats::cmds::chats_continue,
+            chats::cmds::chats_compact,
             chats::cmds::chats_models,
             chats::cmds::chats_export,
             chats::cmds::chats_import,

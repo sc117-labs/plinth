@@ -1,6 +1,8 @@
 //! A server on this PC stands in for the service, the proxy and the gateway; keys and conversations are made up, and every store
 //! is in a folder of its own.
 
+mod compact;
+
 use super::{
     cloud::{self, Service},
     cmds::{self, CreateReq, Format, Pick, WriteReq},

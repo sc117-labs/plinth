@@ -1,11 +1,12 @@
 //! The saved conversations of the chat page and the turns sent from them. The page names a conversation, a message and the version
 //! it shows; what is sent, where and with which key is decided here, from `plinth-chatstore` and the saved service.
 //!
-//! `turn.rs` runs one reply, `cloud.rs` is the client of a cloud service, `cmds.rs` has the commands. A local reply goes through
+//! `turn.rs` runs one reply, `compact.rs` has notes made that stand for earlier messages, `cloud.rs` is the client of a cloud service, `cmds.rs` has the commands. A local reply goes through
 //! `chat::open_local`, the same way as the chat test page.
 
 mod cloud;
 pub mod cmds;
+mod compact;
 mod turn;
 #[cfg(test)]
 pub(super) mod tests;
@@ -79,6 +80,8 @@ struct Running {
     conversation: ConversationId,
     /// Known once the turn is saved.
     reply: Option<MessageId>,
+    /// It writes no reply but summarizes the conversation.
+    compacting: bool,
     stop: watch::Sender<bool>,
 }
 
@@ -190,6 +193,16 @@ impl Chats {
     /// The turn that is writing in a conversation: its request id and its reply.
     fn running(&self, id: ConversationId) -> Option<(String, MessageId)> {
         self.turns.lock().unwrap().running.iter().find(|(_, t)| t.conversation == id).and_then(|(request, t)| Some((request.clone(), t.reply?)))
+    }
+
+    /// The request that is summarizing a conversation.
+    fn compacting(&self, id: ConversationId) -> Option<String> {
+        self.turns.lock().unwrap().running.iter().find(|(_, t)| t.conversation == id && t.compacting).map(|(request, _)| request.clone())
+    }
+
+    /// Whether the saved conversations are those of a newer Plinth, which cannot be changed here.
+    async fn read_only(&self) -> bool {
+        matches!(&*self.saved.lock().await, Saved::Open(_, r) if r.read_only)
     }
 
     /// Before Plinth quits or installs an update: no new turn begins, those in progress are stopped and saved, then the database

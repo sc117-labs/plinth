@@ -7,7 +7,7 @@ use super::{
         errors::{coded, coded_string},
         state::App,
     },
-    ask, cloud, store_error,
+    ask, cloud, compact, store_error,
     turn::{self, Ask, Op},
     Page, TEMPORARY_FROM,
 };
@@ -160,7 +160,8 @@ pub struct IdReq {
     id: ConversationId,
 }
 
-/// One conversation with the messages of the branch it stands on, and the turn that is writing in it, if any.
+/// One conversation with the messages of the branch it stands on, the notes that stand for the earlier ones, and what is running in
+/// it, if anything.
 #[tauri::command]
 pub async fn chats_get(view: Webview, app: A<'_>, req: IdReq) -> R<Value> {
     from_page(&view)?;
@@ -171,10 +172,10 @@ pub(super) async fn get(app: &App, id: ConversationId) -> Result<Value, Coded> {
     let store = app.chats.of(id).await?;
     // A turn that ends between the two looks would leave a reply that is being written by nobody; the second look finds it saved.
     for last in [false, true] {
-        let (c, messages) = ask(&store, move |s| {
+        let (c, messages, summary) = ask(&store, move |s| {
             let c = s.get(id)?;
-            let messages = c.current_leaf.map(|leaf| s.thread(id, leaf)).transpose()?.unwrap_or_default();
-            Ok((c, messages))
+            let Some(leaf) = c.current_leaf else { return Ok((c, Vec::new(), None)) };
+            Ok((c, s.thread(id, leaf)?, s.path(id, leaf)?.summary))
         })
         .await?;
         let running = app.chats.running(id);
@@ -183,7 +184,7 @@ pub(super) async fn get(app: &App, id: ConversationId) -> Result<Value, Coded> {
             continue;
         }
         let running = running.filter(|_| writing).map(|(request, reply)| json!({ "request": request, "reply": reply }));
-        return Ok(json!({ "conversation": conversation(&c), "messages": messages, "running": running }));
+        return Ok(json!({ "conversation": conversation(&c), "messages": messages, "summary": summary, "running": running, "compacting": app.chats.compacting(id) }));
     }
     unreachable!("the second look returns")
 }
@@ -428,6 +429,25 @@ pub struct ContinueReq {
 pub async fn chats_continue(view: Webview, handle: AppHandle, app: A<'_>, req: ContinueReq) -> R<Value> {
     from_page(&view)?;
     turn::start(app.inner(), Page::of(app.inner(), &handle), Ask { conversation: req.id, parent: Some(req.parent), version: req.version, op: Op::Continue { content: req.content } }).await.map_err(plain)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CompactReq {
+    id: ConversationId,
+    /// The last message on the page.
+    leaf: MessageId,
+    version: i64,
+    /// The length of the draft in the composer in UTF-8 bytes: that much room is left for it.
+    #[serde(default)]
+    draft_bytes: u64,
+}
+
+/// Has the model of the conversation write notes that stand for everything before the last question. Only on a click.
+#[tauri::command]
+pub async fn chats_compact(view: Webview, handle: AppHandle, app: A<'_>, req: CompactReq) -> R<Value> {
+    from_page(&view)?;
+    compact::start(app.inner(), Page::of(app.inner(), &handle), req.id, req.leaf, req.version, req.draft_bytes).await.map_err(plain)
 }
 
 #[derive(Deserialize)]

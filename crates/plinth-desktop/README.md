@@ -133,7 +133,7 @@ the `chats_*` commands of the saved conversations (below),
 and for the 0.1.9 instance definitions (`docs/instances-v1.md`; `src/real/instances.rs`): `instances_list`,
 `instance_create`, `instance_remove`, `instances_start`, `instances_stop`, `instances_restart`, `instance_logs`,
 `quit_app`, and for the monitor and remote access (`src/real/monitor.rs`, `remote.rs`): `metrics_snapshot`, `metrics_history`, `metrics_export_csv`, `remote_status`, `remote_keys`, `remote_enable`, `remote_disable`, `remote_management`, `remote_regenerate`, `firewall_check`, `firewall_open`. Events: `task://progress` (kinds `prepare`, `engine`, `import`), `instance://state`, `log://line`,
-`chat://delta`, `chats://saved`, `metrics://sample` (not sent while the window is hidden or minimised), `metrics://state`, `metrics://request`. Keys are returned only by `remote_keys`; they are not in `settings_get`, logs, or the diagnostics zip. Every command takes one `req` object (`invoke(cmd, { req })`).
+`chat://delta`, `chats://saved`, `chats://compact`, `metrics://sample` (not sent while the window is hidden or minimised), `metrics://state`, `metrics://request`. Keys are returned only by `remote_keys`; they are not in `settings_get`, logs, or the diagnostics zip. Every command takes one `req` object (`invoke(cmd, { req })`).
 
 | Module | Job |
 | --- | --- |
@@ -160,7 +160,7 @@ are the host's, and an unknown field is refused. An error is the coded JSON of e
 | `chats_create` | `{ title?, target?, temporary? }` | a conversation |
 | `chats_list` | `{ after?, limit? }` | `{ items: [conversation], next }`; `next` is the `after` of the next page, or null |
 | `chats_search` | `{ query, after?, limit? }` | `{ items: [{ conversation, message, excerpt }], next }` |
-| `chats_get` | `{ id }` | `{ conversation, messages, running: { request, reply } or null }`: the branch the conversation stands on, each message with its `siblings` |
+| `chats_get` | `{ id }` | `{ conversation, messages, summary, running, compacting }`: the branch the conversation stands on, each message with its `siblings`; `summary` is `{ covers_to, content, model, created_at }` or null; `running` is `{ request, reply }` or null; `compacting` is the request of `chats_compact` or null |
 | `chats_file` | `{ id, hash }` | the bytes of a saved attachment (`ArrayBuffer`) |
 | `chats_rename`, `chats_pin` | `{ id, title }`, `{ id, pinned }` | `{ version }` |
 | `chats_set_target` | `{ id, target }` | `{ version, target }` |
@@ -172,7 +172,8 @@ are the host's, and an unknown field is refused. An error is the coded JSON of e
 | `chats_send`, `chats_edit` | `{ id, parent, version, content, files? }` | a turn. `parent`: the last message on the page, or for an edit the parent of the edited message; null for the first |
 | `chats_regenerate` | `{ id, parent, version }` | a turn. `parent` is the user message |
 | `chats_continue` | `{ id, parent, version, content }` | a turn. `parent` is the reply. `content` is the word for "continue": it is sent as a visible message when the engine cannot take up its own last word |
-| `chat_cancel` | `{ id }` | nothing. The same command stops both chats; here `id` is the `request` of the turn |
+| `chats_compact` | `{ id, leaf, version, draft_bytes? }` | `{ request, conversation }`. Has notes made that stand for everything before the last question. `leaf` is the last message on the page, `draft_bytes` the UTF-8 length of the draft. Only on a click |
+| `chat_cancel` | `{ id }` | nothing. The same command stops both chats; here `id` is the `request` of the turn or of `chats_compact` |
 | `chats_models` | `{ key_ref }` | `{ data: [{ id }] }` from the saved service. Only on a click |
 | `chats_export` | `{ id, format: "json" or "markdown" }` | `{ cancelled, path }`, after a save dialog |
 | `chats_import` | `{}` | `{ cancelled, conversation? }`, after an open dialog |
@@ -200,6 +201,17 @@ are the host's, and an unknown field is refused. An error is the coded JSON of e
   there, then apply what is at or after the length the reply already has.
 - When the end of a reply cannot be saved, the last event has `save_error` and no `version`, and the conversation stays busy
   (`chat_busy`) until `chats://saved` brings `{ conversation, reply, version }`.
+- `chats://compact` carries `id` (the request) and `conversation`. While `done` is false: `pass`, `part` and `parts`, before each request.
+  The last one has `done: true`, `sent`, and either the new `version` (the notes are saved), `cancelled` or `error`. It never mixes
+  with `chat://delta`.
+- `chats_compact` sends the earlier messages to the target of the conversation; the line beside the composer that names the host covers it.
+  It needs a complete answer to the last question and something before it, and no attachments in the messages that no notes
+  stand for yet. A conversation writes a reply or is summarized, not both: the other command fails with `chat_compacting` or `chat_busy`.
+- The notes are saved once, when all of them are there; a stop, an error or quitting leaves nothing. A new title, a pin or another
+  branch does not matter meanwhile. Deleting one of the messages, deleting the conversation or choosing another target ends it with
+  `chat_compact_changed`, saving the service again ends it with `chat_service_changed`, and nothing more is sent.
+- From then on requests that have these messages on their branch carry the notes instead. The messages stay on the page. `summary` is
+  null while the branch ends with the last message the notes stand for.
 - `interrupted` replies, those that were `stopped` and those with `finish_reason: "length"` are the ones to offer "continue" for, when they
   have text. Without any (only thinking, or blank) `chats_continue` fails with `chat_nothing_to_continue`; offer to write it again.
 - A temporary conversation (`temporary: true`) is not in the list and is gone when Plinth quits. Every other command works on it.
