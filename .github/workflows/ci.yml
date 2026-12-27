@@ -80,6 +80,13 @@ jobs:
           PLINTH_TEST_PYTHON: ${{ steps.python.outputs.python-path }}
         run: cargo test -p plinth-runtime -p plinth-engines -p plinth-cli --lib
 
+      # The saved conversations: temporary folders only, no desktop build, no network. `grep` fails the step when no test ran.
+      - name: Saved conversations tests (plinth-chatstore)
+        shell: bash
+        run: |
+          cargo test -p plinth-chatstore --lib 2>&1 | tee "$RUNNER_TEMP/chatstore.log"
+          grep -E 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/chatstore.log"
+
       - name: Engine preview CLI tests (no engine, model, network or real user folders)
         run: |
           cargo test -p plinth-cli --test engine_preview

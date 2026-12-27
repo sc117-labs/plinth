@@ -79,28 +79,18 @@ pub(crate) fn open(chat: &Path, migrations: &[&str]) -> Result<Opened> {
         }
     }
 
-    let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    if fresh {
-        flags |= OpenFlags::SQLITE_OPEN_CREATE;
-    }
-    let mut conn = Connection::open_with_flags(&db, flags)?;
-    // SQLite falls back to reading without an error; the first write would then fail much later
-    if conn.is_readonly("main")? {
-        return Err(Error::Access(rusqlite::ffi::SQLITE_READONLY));
-    }
-    configure(&conn, true)?;
-
-    let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    let upgraded = version > 0 && version < supported;
+    let (mut conn, version) = writer(&db, fresh, supported)?;
+    let steps = migrations.get(version..).ok_or(BAD_VERSION)?;
+    let upgraded = version > 0 && !steps.is_empty();
     if upgraded {
         snapshot(&conn, chat, supported)?;
     }
-    if version < supported {
+    if !steps.is_empty() {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         if upgraded {
             tx.execute("INSERT OR IGNORE INTO snapshot_files SELECT DISTINCT hash FROM message_files", [])?;
         }
-        for step in &migrations[version as usize..] {
+        for step in steps {
             tx.execute_batch(step)?;
         }
         tx.pragma_update(None, "user_version", supported)?;
@@ -108,6 +98,39 @@ pub(crate) fn open(chat: &Path, migrations: &[&str]) -> Result<Opened> {
         log::info!("chat store: schema {version} -> {supported}");
     }
     Ok(Opened { conn, newer: None, preserved, upgraded })
+}
+
+const BAD_VERSION: Error = Error::Invalid("the version number of chat.db is not one Plinth writes");
+
+/// The version in the file as the number of steps it has had; `None` when a newer Plinth wrote it. No Plinth writes a negative
+/// one. That is neither an empty database nor proof of damage, so it is refused and the files stay as they are.
+pub(crate) fn steps_done(found: i64, supported: i64) -> Result<Option<usize>> {
+    if found > supported {
+        return Ok(None);
+    }
+    usize::try_from(found).map(Some).map_err(|_| BAD_VERSION)
+}
+
+/// The connection that writes, and the version of the database. The version is read again and checked before anything is set:
+/// another program could have changed it since [`look`].
+pub(crate) fn writer(db: &Path, fresh: bool, supported: i64) -> Result<(Connection, usize)> {
+    let mut flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    if fresh {
+        flags |= OpenFlags::SQLITE_OPEN_CREATE;
+    }
+    let conn = Connection::open_with_flags(db, flags)?;
+    // SQLite falls back to reading without an error; the first write would then fail much later
+    if conn.is_readonly("main")? {
+        return Err(Error::Access(rusqlite::ffi::SQLITE_READONLY));
+    }
+    // until the version is known to be ours, closing must not write the WAL into the database
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+    conn.busy_timeout(BUSY_WAIT)?;
+    let found = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    let version = steps_done(found, supported)?.ok_or(Error::Newer { found, supported })?;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, false)?;
+    configure(&conn, true)?;
+    Ok((conn, version))
 }
 
 /// The settings every connection has. `disk` is false for a temporary conversation, which has no journal to choose.
@@ -150,7 +173,7 @@ fn look_with(db: &Path, access: OpenFlags, supported: i64) -> Result<Look> {
     conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
     conn.busy_timeout(BUSY_WAIT)?;
     let found: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    if found > supported {
+    if steps_done(found, supported)?.is_none() {
         if access.contains(OpenFlags::SQLITE_OPEN_READ_WRITE) {
             return Err(Error::Newer { found, supported });
         }

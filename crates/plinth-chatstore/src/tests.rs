@@ -801,7 +801,9 @@ fn a_folder_that_cannot_be_written_is_an_error_and_stays_as_it_is() {
     let locked = ReadOnlyDir::new(&chat);
     if std::fs::write(chat.join("probe"), b"x").is_ok() {
         // root on Linux writes everywhere; there is nothing to test then
-        assert!(cfg!(unix), "the folder can still be written");
+        if cfg!(windows) {
+            panic!("the folder can still be written");
+        }
         return;
     }
     assert!(matches!(ChatStore::open(d.path()).err(), Some(Error::Access(_))));
@@ -1052,6 +1054,67 @@ fn a_newer_database_is_read_and_never_changed() {
     assert!(s.read_file(&hash).is_ok(), "an attachment only the newer version knows a use for stays");
     drop(s);
     assert_eq!(std::fs::read(db(d.path())).unwrap(), before);
+}
+
+#[test]
+fn only_version_numbers_plinth_writes_are_taken() {
+    use crate::open::steps_done;
+    let refused = Err(Error::Invalid("the version number of chat.db is not one Plinth writes"));
+    for bad in [i64::MIN, i64::from(i32::MIN), -2, -1] {
+        assert_eq!(steps_done(bad, 1), refused, "{bad}");
+    }
+    assert_eq!((steps_done(0, 1), steps_done(1, 1)), (Ok(Some(0)), Ok(Some(1))));
+    for newer in [2, i64::from(i32::MAX), i64::MAX] {
+        assert_eq!(steps_done(newer, 1), Ok(None), "{newer}");
+    }
+}
+
+/// Writes another version number, committed but only in the WAL, like the last change of [`crashed`].
+fn set_version(dir: &Path, version: i32) {
+    let conn = Connection::open(db(dir)).unwrap();
+    conn.set_db_config(rusqlite::config::DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true).unwrap();
+    conn.pragma_update(None, "user_version", version).unwrap();
+}
+
+#[test]
+fn a_version_below_zero_is_refused_and_nothing_is_touched() {
+    for version in [-1, i32::MIN] {
+        let d = tempfile::tempdir().unwrap();
+        let c = crashed(d.path());
+        set_version(d.path(), version);
+        let before = everything(d.path());
+        assert_eq!(before.len(), 3, "the database, its WAL and the attachment");
+        for steps in [&[crate::open::MIGRATIONS[0]][..], &[crate::open::MIGRATIONS[0], V2]] {
+            let r = ChatStore::open_with(d.path(), steps).map(|_| ());
+            assert!(matches!(r, Err(Error::Invalid(_))), "{version}: {r:?}");
+        }
+        // the connection that writes asks again by itself, before it sets anything
+        let r = crate::open::writer(&db(d.path()), false, 1).map(|_| ());
+        assert!(matches!(r, Err(Error::Invalid(_))), "{version}: {r:?}");
+        assert_eq!(everything(d.path()), before, "{version}: no upgrade, no new database, no renaming, no cleaning");
+
+        set_version(d.path(), 1);
+        let (s, report) = ChatStore::open(d.path()).unwrap();
+        assert_eq!(report, OpenReport::default());
+        assert_eq!(s.get(c).unwrap().title, "in the wal", "the newest change is still there");
+        let thread = s.thread(c, s.get(c).unwrap().current_leaf.unwrap()).unwrap();
+        assert_eq!(s.read_file(&thread[0].message.files[0].hash).unwrap(), b"kept");
+    }
+}
+
+#[test]
+fn the_largest_version_is_a_newer_one_and_stays_read_only() {
+    let d = tempfile::tempdir().unwrap();
+    let c = crashed(d.path());
+    set_version(d.path(), i32::MAX);
+    let before = everything(d.path());
+    let (s, report) = ChatStore::open(d.path()).unwrap();
+    assert!(report.read_only);
+    assert_eq!(s.get(c).unwrap().title, "in the wal");
+    drop(s);
+    let newer = Error::Newer { found: i64::from(i32::MAX), supported: 1 };
+    assert_eq!(crate::open::writer(&db(d.path()), false, 1).err(), Some(newer));
+    assert_eq!(everything(d.path()), before);
 }
 
 const V2: &str = "ALTER TABLE conversations ADD COLUMN note TEXT NOT NULL DEFAULT 'v2';";
