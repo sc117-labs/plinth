@@ -798,6 +798,36 @@ test('a service that is set up from a conversation is used by it, and by no othe
   assert.match(why(), /saved again/);
 });
 
+test('the form and the reading of what it saved can end in any order', async () => {
+  const change = () => byokChanges.dispatchEvent(new Event('change'));
+  // [how the reading ends, whether the form is closed before it ends, whether the conversation gets the service that was saved]
+  for (const [ends, first, gets] of [['saved', true, true], ['saved', false, true], ['same', true, false], ['same', false, false], ['fails', true, false], ['fails', false, false], ['removed', true, false], ['removed', false, false]]) {
+    const what = `${ends}, closed ${first ? 'before' : 'after'}`;
+    await service();
+    const c = await open(CLOUD);
+    let close;
+    targets.addFor(S.chat, { addEventListener(_, fn) { close = fn; } });
+    const g = gate(), real = fake.byok_get.bind(fake);
+    fake.byok_get = async () => { await g.wait; delete fake.byok_get; return real(); };
+    change();
+    if (ends === 'saved') fake.service = { ...SERVICE, keyRef: 'ref-new' };
+    if (ends === 'removed') fake.service = null;
+    if (ends === 'fails') fake.serviceError = 'byok_store';
+    change();
+    if (first) close();
+    g.open();
+    await settle();
+    if (!first) close();
+    assert.equal(c.target.service_id, gets ? 'ref-new' : 'ref-a', what);
+    // one that is saved in the settings later is nobody's choice here
+    fake.serviceError = null;
+    fake.service = { ...SERVICE, keyRef: 'ref-later' };
+    change();
+    await settle();
+    assert.equal(c.target.service_id, gets ? 'ref-new' : 'ref-a', `${what}, later`);
+  }
+});
+
 test('the page asks for no key and calls none of the commands of the old single message', () => {
   const files = ['js/api.js', ...['js/screens/chat', 'js/screens'].flatMap((d) => readdirSync(`${ui}/${d}`).filter((f) => /\.m?js$/.test(f)).map((f) => `${d}/${f}`))];
   for (const f of files) assert.doesNotMatch(readFileSync(`${ui}/${f}`, 'utf8'), /byok_(prepare|review|cancel|check)_t/, f);

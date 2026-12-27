@@ -17,7 +17,7 @@ export const service = { state: 'unknown', ref: null, host: '', model: '', open:
 /** `host[:port]`, spelled as the backend does it. */
 function hostOf(url) { try { return new URL(url).host; } catch { return ''; } }
 
-let asked = 0;
+let asked = 0, answered = 0;
 /** Reads what is saved. Another reference is another service, also when it has the same address. */
 export async function readService() {
   const mine = ++asked;
@@ -27,27 +27,29 @@ export async function readService() {
     next = p ? { state: 'ready', ref: p.keyRef, host: hostOf(p.baseUrl), model: p.model, open: /^http:/i.test(p.baseUrl) } : { state: 'none' };
   } catch (e) { next = { state: e.raw === 'byok_unavailable' ? 'unsupported' : 'failed' }; }
   if (mine !== asked) return;
+  answered = mine;
   const other = (next.ref ?? null) !== service.ref;
   if (other) { listing++; service.listing = false; }
-  if (!other || next.state === 'failed') saved = false; // the form has saved nothing that is known
   Object.assign(service, { ref: null, host: '', model: '', open: false }, next, other ? { models: null, listError: null } : {});
-  if (adding && other && next.state !== 'failed') { // saved, or removed: either way the form has done its work
-    const v = adding;
-    adding = null;
-    if (next.state === 'ready') pickService(v);
-  }
+  const v = form?.v;
+  // the form saved a service, or removed it: that is done. Anything else leaves the form as it is, or is the last of one that is closed
+  if (form && ((other && next.state !== 'failed') || form.closed)) form = null;
+  if (v && other && next.state === 'ready') pickService(v);
   changed();
 }
 export function ensureService() { if (!asked) void readService(); }
 
-/** The conversation the service is being set up from. It gets the service when that is saved, and nothing when the form is closed. A
- *  conversation that is with a model of this PC, and only has the service changed, stays with it. */
-let adding = null, saved = false;
-byokChanges.addEventListener('change', () => { saved = true; void readService(); });
+/** The form that a conversation has opened: `{ v, closed }`. What it saves is given to that conversation, when it has no service yet or is
+ *  with this one; a conversation that is with a model of this PC stays with it. The form closes before what it saved has been read, so a
+ *  reading that is on its way then decides, and with none on its way there is nothing to come. */
+let form = null;
+byokChanges.addEventListener('change', () => void readService());
 export function addFor(v, dialog) {
-  adding = service.state === 'none' || targetOf(v)?.kind === 'service' ? v : null;
-  saved = false;
-  dialog?.addEventListener('close', () => { if (!saved) adding = null; }, { once: true });
+  const mine = form = service.state === 'none' || targetOf(v)?.kind === 'service' ? { v, closed: false } : null;
+  dialog?.addEventListener('close', () => {
+    if (form !== mine || !mine) return;
+    if (answered === asked) form = null; else mine.closed = true;
+  }, { once: true });
 }
 
 let listing = 0;
@@ -103,7 +105,7 @@ function remember(pick) {
 }
 function pick(v, target) {
   forgetWant(v);
-  adding = null;
+  form = null;
   remember(target.kind === 'local' ? { kind: 'local' } : target);
   return choose(v, target);
 }
@@ -140,7 +142,7 @@ function forgetWant(v) {
 /** Starts a model for a conversation, and lets the conversation use it when it runs. */
 export function start(v, model) {
   forgetWant(v);
-  adding = null;
+  form = null;
   remember({ kind: 'local' });
   v.want = model;
   waiting.add(v);
