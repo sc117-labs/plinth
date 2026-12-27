@@ -1,0 +1,93 @@
+/* A model's reply drawn from Markdown (js/screens/chat/markdown.js). Tokens only, like desktop.css.
+   No hue: code is told apart by weight, shade and slant, the way DESIGN.md builds hierarchy. */
+
+/* wrappers that let a redraw replace what is around the conversation without touching the conversation */
+.chat-part { display: contents; }
+
+.chat-layout .msg.assistant:not(details) { max-width: 100%; }
+/* what a model wrote stays inside its bubble, a formula with negative space included */
+.md { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-12); min-width: 0; position: relative; overflow: clip; overflow-clip-margin: var(--space-4); overflow-wrap: anywhere; color: var(--color-ink); line-height: 1.6; }
+.md:empty { display: none; }
+.msg .md p { white-space: normal; }
+.msg .md .md-plain { white-space: pre-wrap; }
+.md strong { font-weight: 700; }
+.md :is(h3, h4, h5, h6) { font: var(--type-item-title); color: var(--color-ink); margin-top: var(--space-4); }
+.md .md-h1 { font: var(--type-section-head); }
+.md .md-h2 { font: var(--type-card-title); }
+.md > :first-child { margin-top: 0; }
+.md :is(ul, ol) { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-4); padding-left: var(--space-22); }
+.md ul { list-style: disc; }
+.md ul ul { list-style: circle; }
+.md ol { list-style: decimal; padding-left: var(--space-26); }
+.md li > * + * { margin-top: var(--space-8); }
+.md li > :is(ul, ol) { margin-top: var(--space-4); }
+.md li > :is(strong, em, s, code, a, math, br, .md-box) { margin-top: 0; }
+.md li::marker { color: var(--color-secondary); font-variant-numeric: tabular-nums; }
+.md li.md-task { list-style: none; margin-left: calc(var(--space-22) * -1); padding-left: var(--space-26); position: relative; }
+.md-box { position: absolute; left: 0; top: var(--space-4); display: grid; place-items: center; width: var(--space-16); height: var(--space-16); border: var(--layout-outline-w) solid var(--color-secondary); border-radius: var(--space-4); }
+.md-box.on { background: var(--color-ink); border-color: var(--color-ink); color: var(--color-pebble); }
+.md-box .icon { width: var(--space-14); height: var(--space-14); }
+.md blockquote { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-8); padding-left: var(--space-14); border-left: var(--space-2) solid var(--color-secondary); color: var(--color-text); }
+.md hr { width: 100%; border: 0; border-top: var(--layout-hairline) solid var(--color-outline); }
+.md s { color: var(--color-secondary); }
+.md :not(pre) > code { padding: 0 var(--space-4); border-radius: var(--space-4); background: var(--color-pebble); font: var(--type-code); color: var(--color-ink); }
+.md-link { color: var(--color-ink); text-decoration: underline; text-decoration-color: var(--color-secondary); text-underline-offset: var(--space-2); cursor: pointer; border-radius: var(--radius-tile); }
+.md-link:hover { background: var(--color-hover); text-decoration-color: currentColor; }
+.md-link .icon { width: var(--space-14); height: var(--space-14); vertical-align: text-bottom; margin-right: var(--space-2); }
+
+/* code: a pebble on the bubble; a long line scrolls inside it */
+.md-code { min-width: 0; border-radius: var(--radius-day-box); background: var(--color-pebble); overflow: hidden; }
+.md-code-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-8); padding: var(--space-4) var(--space-4) 0 var(--space-16); }
+.md-lang { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font: var(--type-meta); color: var(--color-secondary); }
+.md-code pre { overflow-x: auto; padding: var(--space-4) var(--space-16) var(--space-14); font: var(--type-code); tab-size: 4; white-space: pre; overflow-wrap: normal; color: var(--color-text); }
+.md-code pre:focus-visible, .md-table:focus-visible { outline-offset: calc(var(--layout-focus-w) * -1); border-radius: var(--radius-day-box); }
+.hljs-keyword, .hljs-built_in, .hljs-tag .hljs-name, .hljs-selector-tag, .hljs-section, .hljs-meta .hljs-keyword { color: var(--color-ink); font-weight: 700; }
+.hljs-title, .hljs-type, .hljs-attr, .hljs-variable, .hljs-property, .hljs-selector-class, .hljs-selector-id { color: var(--color-ink); }
+.hljs-literal, .hljs-number, .hljs-symbol { color: var(--color-ink); font-style: italic; }
+.hljs-string, .hljs-regexp, .hljs-attribute { color: var(--color-secondary); }
+.hljs-comment, .hljs-quote, .hljs-meta, .hljs-doctag { color: var(--color-secondary); font-style: italic; }
+.hljs-addition { color: var(--color-ink); font-weight: 700; }
+.hljs-deletion { color: var(--color-secondary); text-decoration: line-through; }
+.hljs-emphasis { font-style: italic; }
+.hljs-strong { font-weight: 700; }
+
+.md-table { min-width: 0; overflow-x: auto; border-radius: var(--radius-day-box); background: var(--color-pebble); }
+.md-table table { width: 100%; border-collapse: collapse; font: var(--type-meta); line-height: 1.5; font-variant-numeric: tabular-nums; }
+.md-table :is(th, td) { padding: var(--space-8) var(--space-16); text-align: left; vertical-align: top; min-width: 5em; overflow-wrap: break-word; }
+.md-table th { font-weight: 700; color: var(--color-ink); white-space: nowrap; }
+.md-table td { color: var(--color-text); border-top: var(--layout-hairline) solid var(--color-outline); }
+.md-table .md-center { text-align: center; }
+.md-table .md-right { text-align: right; }
+.md-table :not(pre) > code { background: var(--color-chip); }
+
+.md-math { min-width: 0; overflow-x: auto; overflow-y: hidden; padding: var(--space-4) 0; }
+.md math { font-size: 1.1em; }
+.md-tex { white-space: pre-wrap; }
+/* Temml-Local.css names a small font of its own for script letters. It is not shipped: the system math font has them. */
+math .mathscr, mo.tml-prime { font-family: inherit; }
+mo.tml-prime { margin-left: -0.12em; }
+/* a root over one letter: with Cambria Math the sign hangs below the line unless the letter is a little taller */
+msqrt > :is(mi, mn), msqrt > mrow:not(:has(> :nth-child(3))) > :is(mi, mn):first-child { padding-top: 0.18em; }
+
+/* the thinking: quiet, and one line once the answer has started */
+.msg .think { margin-bottom: var(--space-4); }
+.msg .think > summary { width: fit-content; font: var(--type-meta); color: var(--color-secondary); border-radius: var(--radius-tile); padding: var(--space-4) 0; }
+.msg .think > summary:hover { color: var(--color-ink); }
+.msg .think-text { font: var(--type-meta); line-height: 1.5; color: var(--color-secondary); padding-left: var(--space-14); border-left: var(--space-2) solid var(--color-outline); }
+
+/* where the reply is being written: after the last words, not on a line of its own */
+.msg.live { --md-caret: breathe; }
+.msg.live .md > :is(p, h3, h4, h5, h6):last-child::after,
+.msg.live .md > :is(ul, ol):last-child > li:last-child:not(:has(> :is(ul, ol, p, div)))::after,
+.msg.live .md > .md-code:last-child code::after {
+  content: ""; display: inline-block; width: var(--space-8); height: var(--space-14); margin-left: var(--space-2); vertical-align: text-bottom; background: currentColor; border-radius: var(--radius-tile);
+  animation: var(--md-caret) var(--motion-pulse) var(--motion-ease-standard) infinite alternate;
+}
+
+.reply-foot { display: flex; align-items: center; justify-content: space-between; gap: var(--space-12); }
+.reply-foot > .reply-stats { flex: 1; min-width: 0; }
+.reply-copy { flex: none; }
+
+@media (prefers-reduced-motion: reduce) {
+  .msg.live { --md-caret: fade-in; }
+}

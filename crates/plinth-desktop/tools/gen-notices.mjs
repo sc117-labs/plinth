@@ -2,8 +2,9 @@
 //   node tools/gen-notices.mjs            (needs the crates in the cargo cache; runs `cargo metadata --offline`, no build)
 //
 // "Ships" means: reachable from plinth-desktop through normal dependencies for x86_64-pc-windows-msvc. Build scripts,
-// dev dependencies and proc-macro crates (they run at compile time and are not linked in) are left out. The UI has no
-// third-party JavaScript (ui/js is ours, there is no bundler); the only third-party asset is the font in ui/fonts.
+// dev dependencies and proc-macro crates (they run at compile time and are not linked in) are left out. The UI's own code has
+// no bundler; its third-party parts are listed in Part 2 by hand: the font, the model marks, and the three libraries that draw
+// a chat reply (pinned files, see ui/js/screens/chat/third-party/README.md).
 // The text is deterministic: sorted, no dates, so the file only changes when the dependency set changes.
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -81,7 +82,19 @@ lines.push('    source:  https://github.com/lobehub/lobe-icons (packages/static-
 lines.push('    Copyright (c) 2023 LobeHub.');
 lines.push('    The marks in Plinth are Modified Versions (path data only, inset 0.5px, recoloured with currentColor).');
 lines.push('');
-lines.push('The rest of the user interface itself (HTML, CSS, JavaScript, icons) is written for Plinth and has no third-party JavaScript.');
+lines.push('markdown-it 15.2.2 (reads the Markdown of a chat reply; contains entities, linkify-it, mdurl, punycode.js and uc.micro)');
+lines.push('    license: MIT; entities is BSD-2-Clause (texts below)');
+lines.push('    source:  https://github.com/markdown-it/markdown-it');
+lines.push('');
+lines.push('highlight.js 11.13.0 (tells apart the parts of a code block in a chat reply)');
+lines.push('    license: BSD-3-Clause (text below)');
+lines.push('    source:  https://github.com/highlightjs/highlight.js');
+lines.push('');
+lines.push('Temml 0.14.1 (draws the formulas of a chat reply as MathML)');
+lines.push('    license: MIT (text below)');
+lines.push('    source:  https://github.com/ronkok/Temml');
+lines.push('');
+lines.push('The rest of the user interface itself (HTML, CSS, JavaScript, icons) is written for Plinth and has no other third-party JavaScript.');
 lines.push('');
 const ofl = norm(readFileSync(join(here, '..', 'ui', 'fonts', 'OFL.txt'), 'utf8'));
 lines.push(`${rule}\nPart 3. License texts\n${rule}\n`);
@@ -93,6 +106,12 @@ const lobeMit = lobeNotice.slice(lobeNotice.indexOf('MIT License'));
 lines.push('--- MIT License, as shipped with LobeHub lobe-icons (model family marks) ---\n');
 lines.push(lobeMit);
 lines.push('');
+const chatLibs = join(here, '..', 'ui', 'js', 'screens', 'chat', 'third-party');
+for (const [name, file] of [['markdown-it', 'markdown-it/LICENSE'], ['the packages inside markdown-it', 'markdown-it/LICENSE-bundled.txt'], ['highlight.js', 'highlight/LICENSE'], ['Temml', 'temml/LICENSE']]) {
+  lines.push(`--- License text, as shipped with ${name} (chat replies) ---\n`);
+  lines.push(norm(readFileSync(join(chatLibs, file), 'utf8')));
+  lines.push('');
+}
 const sorted = [...texts.values()].sort((a, b) => [...a.users][0].localeCompare([...b.users][0]) || a.text.localeCompare(b.text));
 sorted.forEach((e, i) => {
   const users = [...e.users].sort();

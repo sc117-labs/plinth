@@ -5,7 +5,7 @@
 // engine, through the gateway the chat has always used. js/attachments.js holds the rules (what a file is, how big it
 // may be, what the chip says); this screen reads the file, keeps one copy in the message and asks the backend whether
 // the running model can see (the same facts the library card shows).
-import { $, esc, ico, bad, toast, gb, hint, errorBlock, redrawKeepFocus } from '../util.js';
+import { $, esc, ico, bad, toast, gb, hint, errorBlock, redrawKeepFocus, copyText, markCopied, infoDialog } from '../util.js';
 import { S, running, applyChat } from '../store.js';
 import { api, byokChanges } from '../api.js';
 import { chatTarget } from './chat-target.mjs';
@@ -14,6 +14,8 @@ import { ATTACH, IMAGE_EXT, TEXT_EXT, kindOf, problemOf, removeAt, sizeLabel, ch
 
 import { compact, context, canCompact } from '../chat-context.js';
 import { composing } from '../compose.js';
+import { ReplyFeed } from './chat/markdown.js';
+import { canPatch, applyStyles, parseHtml, morph, patchText, patchBlocks, adoptBlocks, follower } from './chat/view.js';
 
 const el = () => $('[data-view=chat]');
 const target = chatTarget(api);
@@ -206,10 +208,25 @@ function attachmentsHtml(m) {
   return m.attachments?.length ? `<div class="msg-attach">${m.attachments.map((a) => messageHtml(a, h)).join('')}</div>` : '';
 }
 
-export function msgHtml(m, i) {
-  // The model's thinking streams before its answer (the event carries it as `thinking`, see store.js); it is shown as
-  // plain text before the answer, quiet, and never mixed into what the conversation sends back.
-  const think = m.thinking ? `<p class="think">${esc(m.thinking)}</p>` : '';
+/** A reply's Markdown as blocks, kept with the message: a redraw for another reason does not parse it again. */
+const feeds = new WeakMap();
+function blocksOf(m) {
+  let feed = feeds.get(m);
+  if (!feed) { feed = new ReplyFeed(); feeds.set(m, feed); }
+  return feed.update(m.content, m.done !== false);
+}
+
+/** The thinking is open until the answer starts, then one line. Once the person has opened or closed it, their choice stays. */
+const thinkOpen = (m) => m.thinkOpen ?? !String(m.content || '').trim();
+/** The model's thinking streams before its answer (the event carries it as `thinking`, see store.js); it is shown as plain
+ *  text, quiet, and never mixed into what the conversation sends back. */
+function thinkHtml(m, i, shell) {
+  if (!m.thinking) return '';
+  return `<details class="think"${thinkOpen(m) ? ' open' : ''}><summary data-action="chat-think" data-i="${i}">${t('chat.think_process')}</summary><p class="think-text" data-keep>${shell ? '' : esc(m.thinking)}</p></details>`;
+}
+
+/** `shell` leaves out the two parts that stream (the thinking and the answer): patchMessage puts those in place itself. */
+export function msgHtml(m, i, shell = false) {
   // _new is set once, when the message is pushed: the bubble rises as it arrives, and a streamed patch never re-enters.
   if (m.role === 'system') {
     // A summary is local history. Only an explicit click copies its own text into the separate editable BYOK preview;
@@ -220,12 +237,18 @@ export function msgHtml(m, i) {
     return `<details class="msg assistant"><summary>${t('chat.summary')}</summary><p>${esc(m.content)}</p>${pick}</details>`;
   }
   const refused = m.refused ? `<p class="t-meta">${t('chat.turn_refused')}</p>` : '';
-  return `<div class="msg ${m.role}${m.done === false ? ' live' : ''}${m._new ? ' enter' : ''}${m.refused ? ' refused' : ''}"><span class="who">${m.role === 'user' ? t('chat.you') : esc(m.model || S.instance.name || t('common.models'))}</span>${think}<p>${esc(m.content) || (m.done === false ? '<span class="caret"></span>' : '')}${m.done === false && m.content ? '<span class="caret"></span>' : ''}${m.cancelled ? t('chat.stopped') : ''}</p>${attachmentsHtml(m)}${refused}</div>`;
+  const live = m.done === false;
+  const open = `<div class="msg ${m.role}${live ? ' live' : ''}${m._new ? ' enter' : ''}${m.refused ? ' refused' : ''}"${live ? ' aria-busy="true"' : ''}>`;
+  // what the person typed stays exactly what they typed
+  if (m.role === 'user') return `${open}<span class="who">${t('chat.you')}</span><p>${esc(m.content)}</p>${attachmentsHtml(m)}${refused}</div>`;
+  const tail = live && !m.content ? '<span class="caret"></span>' : m.cancelled ? t('chat.stopped') : '';
+  return `${open}<span class="who">${esc(m.model || S.instance.name || t('common.models'))}</span>${thinkHtml(m, i, shell)}`
+    + `<div class="md" data-keep>${shell ? '' : blocksOf(m).blocks.join('')}</div>${tail ? `<p class="msg-tail">${tail}</p>` : ''}${attachmentsHtml(m)}${refused}</div>`;
 }
 
 // Keep the global stats strip for onboarding only. Each desktop answer owns its footer.
-export function replyHtml(m, i) {
-  const bubble = msgHtml(m, i);
+export function replyHtml(m, i, shell = false) {
+  const bubble = msgHtml(m, i, shell);
   if (m.role !== 'assistant') return bubble;
   const s = m.stats || {};
   const number = (v, digits, unit) => Number.isFinite(v) ? `${v.toFixed(digits)} ${unit}` : '—';
@@ -244,7 +267,10 @@ export function replyHtml(m, i) {
   const footer = !m.stats || metrics.every(([,v]) => v === '—')
     ? (m.done ? t('chat.unavailable') : t('common.generating'))
     : `<span class="badge ${estimated ? 'mist' : 'sage'} plain">${label}</span>${metrics.map(([k, v]) => `<span>${k} <strong>${v}</strong></span>`).join('')}`;
-  return `<div class="reply-block">${bubble}<div class="reply-stats" aria-label="${ta('chat.reply_stats')}" title="${ta('chat.stats_note')}">${footer}</div></div>`;
+  const copy = m.done !== false && m.content
+    ? `<button type="button" class="btn btn-ghost sm reply-copy" data-action="chat-copy" data-i="${i}" title="${ta('chat.copy_reply')}">${ico('copy', true)}<span>${t('common.copy')}</span></button>`
+    : '';
+  return `<div class="reply-block">${bubble}<div class="reply-foot"><div class="reply-stats" aria-label="${ta('chat.reply_stats')}" title="${ta('chat.stats_note')}">${footer}</div>${copy}</div></div>`;
 }
 
 export function statsHtml() {
@@ -476,31 +502,23 @@ export function render() {
   const known = on && c.caps?.model === i.name && !!c.caps;
   const expanded = $('#chat-settings')?.open;
   const badge = (enabled, pending = false) => `<span class="badge ${enabled ? 'sage' : 'mist'} plain">${pending ? '—' : enabled ? t('chat.available') : t('chat.unsupported')}</span>`;
-  const old = $('#chat-list');
-  const scroll = old && old.clientHeight && old.scrollHeight - old.scrollTop - old.clientHeight > 36 ? old.scrollTop : null;
-  redrawKeepFocus(el(), () => {
-    el().innerHTML = `
-    <div class="page-head">
+  const parts = {
+    head: `<div class="page-head">
       <div><div class="page-title-row"><h1 class="t-display" id="h-chat" tabindex="-1">${t('common.chat')}</h1>
         ${on ? `<span class="badge ink">${t('downloads.server_running')}</span>` : ''}</div>
         <p class="t-meta">${on ? t('chat.intro') : t('common.no_model_is_running')}</p></div>
       ${on ? `<div class="chips"><span class="chip chat-name" title="${esc(i.file)}">${esc(i.name)}</span><span class="chip">${ico('lock', true)}${t('chat.processed_on_this_pc_only')}</span></div>` : ''}
-    </div>
-    <div class="chat-layout">
-    <section class="card chat-card" aria-label="${ta('common.chat')}">
-      <p class="attach-drop" aria-hidden="true">${ico('attach', true)}<span>${t('chat.drop_to_attach')}</span></p>
+    </div>`,
+    top: `<p class="attach-drop" aria-hidden="true">${ico('attach', true)}<span>${t('chat.drop_to_attach')}</span></p>
       <header><h2 class="t-card">${t('chat.conversation')}</h2>
         <div class="chips"><button class="btn btn-ghost sm" data-action="chat-clear" ${c.messages.length ? '' : 'disabled'}>${t('chat.clear_conversation')}</button>
         ${on ? `<button class="btn btn-pebble sm" data-action="goto" data-to="models/downloaded">${t('chat.switch_model')}</button>` : ''}</div>
       </header>
-      ${on ? '' : `<div class="notice">${ico('info')}<span>${t('chat.start_a_model_first_to')} <button class="link" data-action="goto" data-to="workspace">${t('chat.go_to_studio_to_start')}</button></span></div>`}
-      <div class="chat-list" id="chat-list" role="log" aria-live="polite" aria-label="${ta('chat.conversation')}">${c.messages.length ? c.messages.map((m, i) => replyHtml(m, i)).join('') : `<div class="chat-empty"><p class="t-item">${t('chat.say_something')}</p><p class="t-meta">${t('chat.type_here_enter_sends_shift')}</p></div>`}</div>
-      ${summaryReplace ? `<div class="notice" role="alert" id="chat-summary-replace">${ico('info')}<div><span>${t('chat.summary_replace_prompt')}</span>${parked?.status ? `<p class="t-meta">${t(parked.status)}</p>` : ''}<div class="chips"><button type="button" class="btn btn-outline sm" data-action="chat-summary-replace-cancel">${t('chat.summary_replace_cancel')}</button><button type="button" class="btn btn-primary sm" data-action="chat-summary-replace-confirm">${t('chat.summary_replace_confirm')}</button></div></div></div>` : ''}
+      ${on ? '' : `<div class="notice">${ico('info')}<span>${t('chat.start_a_model_first_to')} <button class="link" data-action="goto" data-to="workspace">${t('chat.go_to_studio_to_start')}</button></span></div>`}`,
+    foot: `${summaryReplace ? `<div class="notice" role="alert" id="chat-summary-replace">${ico('info')}<div><span>${t('chat.summary_replace_prompt')}</span>${parked?.status ? `<p class="t-meta">${t(parked.status)}</p>` : ''}<div class="chips"><button type="button" class="btn btn-outline sm" data-action="chat-summary-replace-cancel">${t('chat.summary_replace_cancel')}</button><button type="button" class="btn btn-primary sm" data-action="chat-summary-replace-confirm">${t('chat.summary_replace_confirm')}</button></div></div></div>` : ''}
       ${c.error ? errorBlock(c.error, ERROR_ACTIONS) : ''}
-      ${composerHtml(on)}
-    </section>
-    <aside class="chat-side">
-      <section class="card chat-opts">
+      ${composerHtml(on)}`,
+    side: `<section class="card chat-opts">
         <header><h2 class="t-card">${t('chat.controls')}</h2><span id="chat-stats" class="chat-stats">${hint('toks', '?')}</span></header>
         <div class="chips"><span class="chip">${t('chat.target_local')}</span>
           <button class="btn btn-outline sm" data-action="chat-byok" ${c.busy ? 'disabled' : ''}>${t('chat.target_preview')}</button></div>
@@ -520,11 +538,35 @@ export function render() {
       </section>
       <section class="card"><h2 class="t-card">${t('chat.examples')}</h2>
         <div class="chips">${SUGGEST.map((s,j) => `<button class="btn btn-pebble sm" id="chat-example-${j}" data-action="chat-suggest" data-text="${esc(s)}" ${on && !c.busy && !attachBlocked(c) ? '' : 'disabled'}>${t('chat.example_' + j)}</button>`).join('')}</div>
-      </section>
-    </aside>
-    </div>`;
+      </section>`,
+  };
+  const list = canPatch() ? $('#chat-list', el()) : null;
+  redrawKeepFocus(el(), () => {
+    // The conversation stays on the page and only what changed in it is patched: a redraw at the end of a reply (or for a
+    // model that stopped) must not take away a selection, the scroll of a code block or the reader's place.
+    if (list) {
+      for (const [name, html] of Object.entries(parts)) $(`#chat-part-${name}`).innerHTML = html;
+      $('#chat-card').setAttribute('aria-label', t('common.chat'));
+      list.setAttribute('aria-label', t('chat.conversation'));
+      drawList(list);
+      return;
+    }
+    const part = (name) => `<div class="chat-part" id="chat-part-${name}">${parts[name]}</div>`;
+    el().innerHTML = `
+    ${part('head')}
+    <div class="chat-layout">
+    <section class="card chat-card" id="chat-card" aria-label="${ta('common.chat')}">
+      ${part('top')}
+      <div class="chat-list" id="chat-list" role="log" aria-live="polite" aria-label="${ta('chat.conversation')}">${c.messages.length ? c.messages.map((m, i) => replyHtml(m, i)).join('') : emptyHtml()}</div>
+      ${part('foot')}
+    </section>
+    <aside class="chat-side">${part('side')}</aside>
+    </div>
+    <p class="sr" role="status" id="chat-said"></p>`;
+    const l = $('#chat-list');
+    if (l && canPatch()) adoptList(l);
+    if (l) l.scrollTop = l.scrollHeight;
   });
-  const l = $('#chat-list'); if (l) l.scrollTop = scroll ?? l.scrollHeight;
   // every message was on screen at that point: only a message pushed later rises in
   for (const m of c.messages) delete m._new;
 }
@@ -532,20 +574,131 @@ export function render() {
 export function update(what) {
   if (!local() && document.activeElement?.id === 'byok-text') return;
   if (!local() || what !== 'chat') return render();
-  // streaming: patch the last message and stats, keep the composer and its focus alone
   const c = S.chat, l = $('#chat-list');
   // a turn the backend refused is marked once, here: the message stays, the history drops it, the words come back
   if (adoptRefusal(c)) return render();
-  if (!l) return render();
-  // Nothing to patch in an empty conversation (the capability answer can arrive before the first message): a redraw
-  // is the whole change. Without this the patch read a message that is not there and threw.
-  if (!c.messages.length) return render();
-  const msgs = [...l.querySelectorAll('.msg')];
-  if (msgs.length !== c.messages.length) return render();
-  const follow = l.scrollHeight - l.scrollTop - l.clientHeight < 36;
-  l.lastElementChild.outerHTML = replyHtml(c.messages.at(-1), c.messages.length - 1);
-  if (follow) l.scrollTop = l.scrollHeight;
-  if (!c.busy) render();
+  // streaming: patch the last message, keep the composer and its focus alone. Everything else (the end of a turn, a
+  // message this list does not show yet, an empty conversation) is a redraw.
+  if (!l || !c.busy || !canPatch() || !c.messages.length || shown.get(l.lastElementChild)?.m !== c.messages.at(-1)) return render();
+  soon();
+}
+
+/* ---------- the conversation on the page ---------- */
+
+const emptyHtml = () => `<div class="chat-empty"><p class="t-item">${t('chat.say_something')}</p><p class="t-meta">${t('chat.type_here_enter_sends_shift')}</p></div>`;
+/** What each node of the list shows: its message, and the markup around the streamed parts as last drawn. */
+const shown = new WeakMap();
+const followers = new WeakMap();
+function followerOf(l) {
+  if (!followers.has(l)) followers.set(l, follower(l));
+  return followers.get(l);
+}
+
+/** Notes what a list drawn as one string holds, so later changes patch it. */
+function adoptList(l) {
+  applyStyles(l);
+  S.chat.messages.forEach((m, i) => {
+    const node = l.children[i];
+    if (!node) return;
+    shown.set(node, { m, html: null });
+    const md = $('.md', node);
+    if (md) adoptBlocks(md, blocksOf(m).blocks);
+    settle(node);
+  });
+}
+/** The bubble of a list entry: a reply has its figures around it, another message is the bubble itself. */
+const bubbleOf = (node) => (node.matches('.msg') ? node : $('.msg', node));
+/** The entrance class goes when its animation ends, or every later visit to the page would play it again. */
+function settle(node) {
+  const bubble = bubbleOf(node);
+  bubble.addEventListener('animationend', (e) => { if (e.target === bubble) bubble.classList.remove('enter'); });
+}
+
+/** Brings one message up to date in place. */
+function patchMessage(node, m, i) {
+  const at = shown.get(node);
+  const html = replyHtml(m, i, true);
+  if (at.html !== html) {
+    const fresh = parseHtml(html).firstElementChild;
+    if (bubbleOf(node).matches('.enter')) bubbleOf(fresh).classList.add('enter'); // let a running entrance finish
+    if (m.role === 'system' && node.open) fresh.open = true;
+    morph(node, fresh);
+    at.html = html;
+  }
+  const think = $('.think-text', node), md = $('.md', node);
+  if (think) patchText(think, m.thinking);
+  if (md) { const { blocks, stable } = blocksOf(m); patchBlocks(md, blocks, stable); }
+}
+
+function drawList(l) {
+  const { messages } = S.chat;
+  const follow = followerOf(l);
+  follow.before();
+  if (!messages.length) l.innerHTML = emptyHtml();
+  messages.forEach((m, i) => {
+    const node = l.children[i];
+    if (node && shown.get(node)?.m === m) return patchMessage(node, m, i);
+    const fresh = parseHtml(replyHtml(m, i)).firstElementChild;
+    shown.set(fresh, { m, html: null });
+    const md = $('.md', fresh);
+    if (md) adoptBlocks(md, blocksOf(m).blocks);
+    settle(fresh);
+    if (node) node.replaceWith(fresh); else l.append(fresh);
+  });
+  while (messages.length && l.children.length > messages.length) l.lastElementChild.remove();
+  follow.after();
+}
+
+// Tokens can arrive faster than the screen refreshes. The reply is drawn at most once per frame, and when drawing itself
+// takes long (one enormous code block) at most a quarter of the time goes into it, so typing and scrolling stay smooth.
+let waiting = false, cost = 0, lastDraw = 0;
+function soon() {
+  if (waiting) return;
+  waiting = true;
+  const rest = lastDraw + cost * 3 - performance.now();
+  if (rest > 16) setTimeout(() => requestAnimationFrame(drawLive), rest);
+  else requestAnimationFrame(drawLive);
+}
+function drawLive() {
+  waiting = false;
+  const c = S.chat, l = $('#chat-list'), m = c.messages.at(-1);
+  // the turn ended or the page changed meanwhile: that drew everything already
+  if (!c.busy || !m || !l || !local() || el().hidden || shown.get(l.lastElementChild)?.m !== m) return;
+  const start = performance.now(), follow = followerOf(l);
+  follow.before();
+  patchMessage(l.lastElementChild, m, c.messages.length - 1);
+  follow.after();
+  lastDraw = performance.now();
+  cost = lastDraw - start;
+}
+
+/* ---------- copying and links ---------- */
+
+/** Read out by a screen reader. Cleared first, so the same words twice are said twice. */
+function say(text) {
+  const box = $('#chat-said');
+  if (!box) return;
+  box.textContent = '';
+  requestAnimationFrame(() => { box.textContent = text; });
+}
+/** Copies and says so, on the button and aloud. When the clipboard refuses, the text is selected for Ctrl+C instead. */
+async function copyFrom(b, text, node) {
+  if (await copyText(text)) { markCopied(b); say(t('common.copied')); return; }
+  const range = document.createRange();
+  range.selectNodeContents(node);
+  getSelection().removeAllRanges();
+  getSelection().addRange(range);
+  toast(t('chat.copy_failed'), 'error');
+}
+/** Opens a link of a reply in the system browser. The backend opens https (and http to this PC) only; for any other
+ *  address, or when no browser starts, the address is copied, and when that fails too it is shown ready to be copied. */
+async function openLink(url) {
+  try { await api.openUrl(url); return; } catch { /* say what to do instead */ }
+  if (await copyText(url)) { toast(t('chat.link_copied')); return; }
+  infoDialog({ title: t('chat.link_title'), body: `<p>${t('chat.link_by_hand')}</p><textarea class="input mono" id="chat-link-url" rows="3" readonly aria-label="${ta('chat.link_title')}">${esc(url)}</textarea>` });
+  const box = $('#chat-link-url');
+  box?.focus();
+  box?.select();
 }
 
 /** Stop the pending reply: tell the backend to drop the stream (it then stops generating). Also used by onboarding. */
@@ -896,6 +1049,20 @@ async function previewSummary(text) {
 }
 
 export const actions = {
+  'chat-copy'(b) {
+    const m = S.chat.messages[Number(b.dataset.i)];
+    if (m?.content) return copyFrom(b, m.content, $('.md', b.closest('.reply-block')));
+  },
+  'chat-copy-code'(b) {
+    const code = $('code', b.closest('.md-code'));
+    return copyFrom(b, code.textContent, code);
+  },
+  'chat-link'(a) { return openLink(a.dataset.url); },
+  // The click comes before the browser opens or closes the fold, so the new state is the opposite of the current one.
+  'chat-think'(b) {
+    const m = S.chat.messages[Number(b.dataset.i)];
+    if (m) m.thinkOpen = !b.parentElement.open;
+  },
   async 'chat-byok'() {
     if (S.chat.busy || target.state.kind === 'checking') return;
     summaryReplace = null;
@@ -1101,5 +1268,7 @@ async function save(chat) {
 }
 
 export function onKey(e) {
+  // a link of a reply has no href (its address is untrusted), so Enter is ours to handle
+  if (e.key === 'Enter' && e.target.matches?.('[data-action="chat-link"]')) { e.preventDefault(); void openLink(e.target.dataset.url); return; }
   if (e.target.id === 'chat-in' && e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); actions['chat-send']($('#chat-send')); }
 }

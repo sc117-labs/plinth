@@ -1,0 +1,110 @@
+// Puts rendered replies on the page without rebuilding what is already there.
+//
+// A streamed reply changes at its end only. Replacing its markup on every chunk (what the chat did before) threw away
+// the reader's selection, the sideways scroll of a code block and the focus, and drew the whole text again. Here a
+// finished block is never touched, and the block being written is patched in place: a text node that only grew gets the
+// new characters appended, which keeps a selection inside it.
+
+/** The page can be patched. Off in the node tests that draw into plain strings. */
+export const canPatch = () => typeof document !== 'undefined' && typeof HTMLTemplateElement === 'function';
+
+/** Temml's layout styles, set through CSSOM: the CSP blocks a `style` attribute, not this. */
+export function applyStyles(root) {
+  for (const el of root.querySelectorAll('[data-ms]')) el.style.cssText = el.dataset.ms;
+}
+
+/** Markup as nodes. A template is inert, so nothing in it loads or runs. */
+export function parseHtml(html) {
+  const box = document.createElement('template');
+  box.innerHTML = html;
+  applyStyles(box.content);
+  return box.content;
+}
+
+/** Sets a node's text; when it only grew, by appending. */
+function setText(node, text) {
+  if (node.data === text) return;
+  if (text.startsWith(node.data)) node.appendData(text.slice(node.data.length));
+  else node.data = text;
+}
+
+/** The text of an element that holds one text node (the thinking), kept as that one node. */
+export function patchText(el, text) {
+  if (el.firstChild?.nodeType === 3 && !el.firstChild.nextSibling) setText(el.firstChild, text);
+  else el.textContent = text;
+}
+
+function patchAttrs(a, b) {
+  for (const { name } of [...a.attributes]) if (name !== 'style' && !b.hasAttribute(name)) a.removeAttribute(name);
+  for (const { name, value } of [...b.attributes]) {
+    if (name === 'style' || a.getAttribute(name) === value) continue;
+    a.setAttribute(name, value);
+    if (name === 'data-ms') a.style.cssText = value;
+  }
+}
+
+/** Left as it is: content someone else patches (`data-keep`), and a button that is saying "Copied" right now. */
+const kept = (n) => n.nodeType === 1 && (n.hasAttribute('data-keep') || n.classList.contains('copied'));
+
+/** Makes the live node `a` look like `b`, reusing every node that still fits. `b` is used up. */
+export function morph(a, b) {
+  patchAttrs(a, b);
+  let x = a.firstChild, y = b.firstChild;
+  while (y) {
+    const nextY = y.nextSibling;
+    if (!x) { a.append(y); y = nextY; continue; }
+    const nextX = x.nextSibling;
+    if (x.nodeType !== y.nodeType || x.nodeName !== y.nodeName) x.replaceWith(y);
+    else if (x.nodeType !== 1) setText(x, y.data);
+    else if (kept(x)) { if (x.hasAttribute('data-keep')) patchAttrs(x, y); }
+    else morph(x, y);
+    x = nextX; y = nextY;
+  }
+  while (x) { const next = x.nextSibling; x.remove(); x = next; }
+}
+
+const drawn = new WeakMap();
+/** Says what is already in `host` (it was drawn as one string), so the first patch compares instead of redrawing. */
+export const adoptBlocks = (host, blocks) => { drawn.set(host, blocks); };
+
+/** Shows `blocks` (one element each) in `host`; the first `stable` are known not to have changed since the last call. */
+export function patchBlocks(host, blocks, stable = 0) {
+  const old = drawn.get(host) || [];
+  drawn.set(host, blocks);
+  // Only blocks that were frozen *and already drawn* may be skipped: one can be written and frozen within a single tick.
+  let i = 0;
+  while (i < stable && i < old.length && old[i] === blocks[i]) i++;
+  let node = host.children[i] || null;
+  for (; i < blocks.length; i++) {
+    const next = node?.nextElementSibling || null;
+    if (!node) host.append(parseHtml(blocks[i]));
+    else if (old[i] !== blocks[i]) {
+      const fresh = parseHtml(blocks[i]).firstElementChild;
+      if (node.nodeName === fresh.nodeName && node.className === fresh.className) morph(node, fresh);
+      else node.replaceWith(fresh);
+    }
+    node = next;
+  }
+  while (node) { const next = node.nextElementSibling; node.remove(); node = next; }
+}
+
+/**
+ * Keeps a scrolling box at its end while its content grows, until the reader moves up; coming back to the end follows
+ * again. `before()` goes ahead of a change and `after()` behind it.
+ */
+export function follower(box, near = 36) {
+  const gap = () => box.scrollHeight - box.scrollTop - box.clientHeight;
+  let on = gap() < near, last = box.scrollTop;
+  return {
+    before() {
+      const top = box.scrollTop;
+      if (top < last - 1) on = gap() <= 1; // moved up, even by a few pixels: stay there
+      else if (top > last + 1 && gap() < near) on = true;
+    },
+    after() {
+      if (on) box.scrollTop = box.scrollHeight;
+      else if (gap() <= 1) on = true; // nothing left below (the conversation was cleared): at the end again
+      last = box.scrollTop;
+    },
+  };
+}

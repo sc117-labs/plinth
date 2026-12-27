@@ -121,21 +121,33 @@ export function bad(el, msg) {
 
 export function flash(el) { if (!el) return; el.classList.remove('pulse'); void el.offsetWidth; el.classList.add('pulse'); }
 
+/** Copies `text`. False when neither way worked, so the caller can say so instead of claiming it. */
 export async function copyText(text) {
-  try { await navigator.clipboard.writeText(text); } catch {
+  try { await navigator.clipboard.writeText(text); return true; } catch {
+    const back = document.activeElement;
     const ta = document.createElement('textarea'); ta.value = text; document.body.append(ta); ta.select();
-    try { document.execCommand('copy'); } catch { /* ignore */ }
+    let ok = false;
+    try { ok = document.execCommand('copy') !== false; } catch { /* ignore */ }
     ta.remove();
+    back?.focus?.({ preventScroll: true }); // the helper field took the focus from the button
+    return ok;
   }
 }
 
+// Buttons saying "Copied" right now: a second press must not store that word as the label to go back to.
+const marked = new WeakSet();
 /** Marks a button as copied for a moment (drawn check, label change). */
-export async function copyButton(btn, text, label = lz('common.copied')) {
-  await copyText(text);
+export function markCopied(btn, label = lz('common.copied')) {
+  if (marked.has(btn)) return;
+  marked.add(btn);
   const old = btn.innerHTML;
   btn.classList.add('copied');
   btn.innerHTML = `${ico('check', true)}<span>${esc(label)}</span>`;
-  later(() => { btn.classList.remove('copied'); btn.innerHTML = old; }, 1400);
+  later(() => { marked.delete(btn); btn.classList.remove('copied'); btn.innerHTML = old; }, 1400);
+}
+export async function copyButton(btn, text, label) {
+  await copyText(text);
+  markCopied(btn, label);
 }
 
 /**

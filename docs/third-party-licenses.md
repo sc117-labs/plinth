@@ -23,6 +23,12 @@ MPL-2.0, MIT) are already in the bundle as full text through other crates that s
 notices; no change to `gen-notices.mjs` or the notices was needed. The separate follow-up the readiness listed (checking that the
 four packages really carry no license file) is done: they really do not, and the notices say so.
 
+## Chat page libraries
+
+The chat page draws a model's reply with three pinned JavaScript libraries: markdown-it (MIT), highlight.js (BSD-3-Clause) and
+Temml (MIT). The files are in `crates/plinth-desktop/ui/js/screens/chat/third-party/`, with their licenses, and its `README.md`
+gives the version, source and SHA-256 of each. They are in the notices, Part 2 and Part 3.
+
 ## Bundled Linux libraries
 
 The Linux AppImage also carries binary libraries that no Cargo crate links statically. linuxdeploy collects the GTK 3,

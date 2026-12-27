@@ -151,8 +151,6 @@ dialog .in .items > li, dialog .in .row { min-width: 0; }
 .composer textarea { flex: 1; min-height: var(--layout-control-h); padding: var(--space-10) var(--space-16); resize: none; }
 .chat-stats { display: flex; gap: var(--space-8); flex-wrap: wrap; }
 .chat-stats b { font-variant-numeric: tabular-nums; color: var(--color-ink); }
-/* the chat's own settings (thinking, longest answer) sit above the stats; the thinking itself is quiet text before the answer */
-.msg .think { font: var(--type-meta); color: var(--color-secondary); opacity: var(--motion-hover-opacity); }
 /* attachments (issue #239): the composer's preview chips, the quiet line a text-only model shows, and the drop target.
    The picture is drawn from the one `data:` URL the message keeps and sends — there is no second copy for a thumbnail. */
 .chat-card { position: relative; }
@@ -768,7 +766,7 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
 .chat-layout { display: grid; gap: var(--layout-card-gap); grid-template-columns: minmax(0, 1.45fr) minmax(320px, .65fr); }
 .chat-side { display: grid; gap: var(--layout-card-gap); align-content: start; min-width: 0; }
 .chat-layout .chat-card { display: flex; flex-direction: column; min-height: 570px; }
-.chat-card > header { flex-wrap: wrap; }
+.chat-card header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--space-12); }
 .chat-layout .chat-list { flex: 1 1 280px; min-width: 0; grid-template-columns: minmax(0, 1fr); gap: var(--space-20); padding: var(--space-4); }
 .chat-layout .msg .who { position: absolute; clip-path: inset(50%); width: 1px; height: 1px; overflow: hidden; }
 .chat-layout .msg { width: fit-content; max-width: 78%; min-width: 0; }
