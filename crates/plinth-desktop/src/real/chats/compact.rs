@@ -119,7 +119,12 @@ impl Notes {
     /// The next pass over a document. Its texts are cut one by one, for how much fits is learned while it is read.
     pub fn begin_pass(&mut self) -> Result<Reading, NoSpace> {
         self.pass += 1;
-        if self.pass > PASSES { Err(NoSpace) } else { Ok(Reading { left: self.parts.iter().map(|p| size(p)).sum(), rest: self.parts.iter().cloned().collect() }) }
+        if self.pass > PASSES {
+            return Err(NoSpace);
+        }
+        let mut left = 0;
+        let rest = self.parts.iter().map(|p| { let n = size(p); left += n; Line { text: p.clone(), at: 0, left: n } }).collect();
+        Ok(Reading { left, rest })
     }
 
     /// What the engine counted for a request that was estimated as `size`. Before the first one the estimate is all there is, and it is too
@@ -161,9 +166,16 @@ impl Notes {
     }
 }
 
+/// One line of what is still to be read, with the bytes already taken from its front and how much is left of it.
+struct Line {
+    text: String,
+    at: usize,
+    left: i64,
+}
+
 /// What of a document is still to be read in a pass.
 pub(super) struct Reading {
-    rest: VecDeque<String>,
+    rest: VecDeque<Line>,
     left: i64,
 }
 
@@ -171,20 +183,33 @@ impl Reading {
     /// The next text for one request, of whole lines as long as they fit. `None` at the end.
     pub fn next(&mut self, most: i64) -> Option<String> {
         let (mut text, mut used) = (String::new(), 0);
-        while let Some(line) = self.rest.pop_front() {
-            let n = size(&line);
-            if used + n <= most {
-                text.push_str(&line);
-                used += n;
+        while let Some(mut line) = self.rest.pop_front() {
+            if line.left <= most - used {
+                text.push_str(&line.text[line.at..]);
+                used += line.left;
                 continue;
             }
             if text.is_empty() {
-                // one line that is too long by itself
-                let end = line.char_indices().find(|(_, c)| { used += if c.is_ascii() { 1 } else { 3 }; used > most }).map_or(line.len(), |(i, c)| if i == 0 { c.len_utf8() } else { i });
-                let after = line[end..].to_string();
-                text = line[..end].to_string();
-                used = size(&text);
-                self.rest.push_front(after);
+                // one line that is too long by itself: only as much of it as fits is looked at, and the rest stays where it is
+                let rest = &line.text[line.at..];
+                let mut add = 0i64;
+                let mut end = rest.len();
+                for (i, c) in rest.char_indices() {
+                    let n = if c.is_ascii() { 1 } else { 3 };
+                    if add + n > most {
+                        end = if i == 0 { c.len_utf8() } else { i };
+                        if i == 0 { add += n; }
+                        break;
+                    }
+                    add += n;
+                }
+                text.push_str(&rest[..end]);
+                used = add;
+                line.at += end;
+                line.left -= used;
+                if line.at < line.text.len() {
+                    self.rest.push_front(line);
+                }
             } else {
                 self.rest.push_front(line);
             }
@@ -198,7 +223,8 @@ impl Reading {
     pub fn again(&mut self, text: String) {
         self.left += size(&text);
         for line in text.split_inclusive('\n').rev() {
-            self.rest.push_front(line.into());
+            let n = size(line);
+            self.rest.push_front(Line { text: line.into(), at: 0, left: n });
         }
     }
 

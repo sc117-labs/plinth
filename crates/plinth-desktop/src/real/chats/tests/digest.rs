@@ -172,3 +172,25 @@ async fn notes_that_stay_too_long_end_the_reply_with_a_reason() {
     assert_eq!((&done["error"]["code"], &done["status"]), (&json!("chat_digest_space"), &json!("failed")));
     assert!(asked <= 2, "{asked}");
 }
+
+/// A single line of several megabytes without a line break is read by its place in the text, not counted and copied again for
+/// every part it is cut into.
+#[test]
+fn a_single_long_line_is_read_quickly() {
+    let text = "a".repeat(4 * 1024 * 1024);
+    let mut notes = super::super::compact::Notes::of_document(&text, "sum it up", &[], Some(8192), 1.0).unwrap();
+    let most = notes.most();
+    let mut reading = notes.begin_pass().unwrap();
+    let started = std::time::Instant::now();
+    let mut read = String::with_capacity(text.len());
+    let mut parts = 0usize;
+    while let Some(piece) = reading.next(most) {
+        parts += 1;
+        read.push_str(&piece);
+    }
+    let took = started.elapsed();
+    println!("one 4 MiB line: {parts} parts in {took:?}");
+    assert_eq!((read.len(), read == text), (text.len(), true), "{parts} parts");
+    assert!(parts > 50, "{parts}");
+    assert!(took.as_millis() < 2000, "one 4 MiB line took {took:?} in {parts} parts");
+}
