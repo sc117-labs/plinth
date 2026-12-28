@@ -176,7 +176,7 @@ const press = async (...keys) => { for (const k of keys) { await page.keyboard.p
 await page.focus('[data-action="chats-new"]');
 const stops = [];
 for (let i = 0; i < 8; i++) { await press('Tab'); await page.waitForTimeout(250); stops.push(await at()); }
-assert.deepEqual(stops.map((s) => s.what), ['chats-new-temporary', 'chat-search', 'chats-open', 'chats-menu', 'chats-import', 'chat-models', 'SUMMARY', 'chat-suggest'], 'the list is one stop, with its menu');
+assert.deepEqual(stops.map((s) => s.what), ['chats-new-temporary', 'chat-search', 'chats-open', 'chats-menu', 'chats-import', 'chat-models', 'chat-options', 'chat-suggest'], 'the list is one stop, with its menu');
 assert(stops.every((s) => s.ring === 'solid' && s.shown), `every stop is seen: ${JSON.stringify(stops)}`);
 await page.focus('#chat-search');
 const first = await press('ArrowDown'), second = await press('ArrowDown');

@@ -33,7 +33,7 @@ beforeEach(async () => {
 test('the first message makes the conversation, named after its first words, and sends with its version', async () => {
   await h.say('  # Plan a trip\nto the sea  ');
   const [made] = h.calls('chats_create'), [sent] = h.calls('chats_send');
-  assert.deepEqual(made, { title: 'Plan a trip', target: { kind: 'local' }, temporary: false });
+  assert.deepEqual(made, { title: 'Plan a trip', target: { kind: 'local' }, temporary: false, settings: { params: {} } });
   assert.deepEqual(Object.keys(sent).sort(), ['content', 'files', 'id', 'parent', 'version'], 'no history, no target, no address');
   assert.deepEqual([sent.parent, sent.version, sent.content], [null, 1, '  # Plan a trip\nto the sea  ']);
   fake.delta(sent.id, 'Sure.');

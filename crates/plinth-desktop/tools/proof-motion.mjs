@@ -195,11 +195,12 @@ try {
     await settle();
 
     // 4. a switch: the knob has weight and settles
-    await go('#/chat');
-    await page.evaluate(() => { document.querySelector('#chat-settings').open = true; });
-    const sw = await rect('.chat-options .switch .track', 18);
-    await strip('switch', mode, { clip: sw, start: () => page.evaluate(() => document.querySelector('input[data-chat="thinking"]').click()), count: 10 });
-    await page.evaluate(() => document.querySelector('input[data-chat="thinking"]').click());
+    await go('#/settings');
+    const SWITCH = '[data-view="settings"] input[data-s="notifications"]';
+    await page.evaluate((s) => document.querySelector(s).scrollIntoView({ block: 'center' }), SWITCH);
+    const sw = await rect(`${SWITCH} + .track`, 18);
+    await strip('switch', mode, { clip: sw, start: () => page.evaluate((s) => document.querySelector(s).click(), SWITCH), count: 10 });
+    await page.evaluate((s) => document.querySelector(s).click(), SWITCH);
     await settle();
 
     // 5 + 6. a dialog opens and closes on the same path

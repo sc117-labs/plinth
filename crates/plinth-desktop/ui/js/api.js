@@ -153,6 +153,7 @@ export const api = {
   chatsRename: (id, title) => call('chats_rename', { id, title }),
   chatsPin: (id, pinned) => call('chats_pin', { id, pinned }),
   chatsSetTarget: (id, target) => call('chats_set_target', { id, target }),
+  chatsSetSettings: (id, settings) => call('chats_set_settings', { id, settings }),
   chatsDelete: (id) => call('chats_delete', { id }),
   chatsUndoDelete: (id) => call('chats_undo_delete', { id }),
   chatsSelect: (id, message) => call('chats_select', { id, message }),

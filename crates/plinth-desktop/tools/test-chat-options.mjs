@@ -1,0 +1,153 @@
+// The options of a conversation: what is in the panel, when it is saved, and that nothing goes out with other options than the page shows.
+// The real chat page on mini-dom.mjs with the backend of fake-chats.mjs. Looks and the keyboard: tools/proof-chat-options.mjs.
+import assert from 'node:assert/strict';
+import { beforeEach, test } from 'node:test';
+import { chatPage, gate } from './chat-harness.mjs';
+
+const h = await chatPage();
+const { S, chat, chats, fake, $, settle, act } = h;
+beforeEach(async () => { fake.reset(); S.settings = {}; chats.start(); chats.dropSettings(S.chat); await settle(); });
+
+const panel = () => act('chat-options', $('#chat-settings'));
+const field = (name) => $('#chat-options').querySelector(`#chat-option-${name}`);
+const put = async (name, text) => { field(name).value = text; chat.onChange({ target: field(name) }); await settle(); };
+const think = async (value) => { const all = $('#chat-options').querySelectorAll('[data-option="thinking"]'), f = all.find((x) => (x.getAttribute('value') ?? '') === value); all.forEach((x) => { x.checked = x === f; }); Object.assign(f, { value, type: 'radio' }); chat.onChange({ target: f }); await settle(); };
+const saved = () => h.calls('chats_set_settings').map((r) => r.settings);
+const why = () => $('#chat-why')?.textContent ?? '';
+
+test('what is filled in is saved as it is left, an emptied field is gone, and what else is in there stays', async () => {
+  const c = await h.open([['q', 'a']], { settings: { params: {}, assistant: { id: 'x', name: 'X' } } });
+  await panel();
+  assert.deepEqual(['system_prompt', 'temperature', 'top_p', 'top_k', 'min_p', 'max_tokens'].map((n) => field(n).value ?? ''), ['', '', '', '', '', '']);
+  assert.equal(field('temperature').getAttribute('placeholder'), 'Default');
+  await put('system_prompt', 'Say {name} in {{braces}}.\n');
+  await put('temperature', '0,7');
+  await put('top_k', '40');
+  await put('max_tokens', '2000000');
+  await think('off');
+  assert.deepEqual(c.settings, { assistant: { id: 'x', name: 'X' }, system_prompt: 'Say {name} in {{braces}}.\n', params: { temperature: 0.7, top_k: 40, max_tokens: 2000000, thinking: false } });
+  await think('on');
+  assert.equal(c.settings.params.thinking, true);
+  for (const name of ['system_prompt', 'temperature', 'top_k', 'max_tokens']) await put(name, ' ');
+  await think('');
+  assert.deepEqual(c.settings, { params: {}, assistant: { id: 'x', name: 'X' } });
+  const n = saved().length;
+  await put('top_p', '');
+  assert.equal(saved().length, n, 'what is not changed is not saved');
+});
+
+test('what is no number is not saved and says so, and any number is for the engine to judge', async () => {
+  await h.open([['q', 'a']]);
+  await panel();
+  for (const [name, text] of [['temperature', 'warm'], ['top_k', '1.5'], ['max_tokens', '0'], ['max_tokens', 'Infinity']]) {
+    await put(name, text);
+    assert.equal(field(name).getAttribute('aria-invalid'), 'true', `${name} ${text}`);
+    assert.equal(field(name).value, text, 'and it is left as it was typed');
+  }
+  assert.deepEqual(saved(), []);
+  for (const [name, text] of [['temperature', '9'], ['top_k', '-1'], ['top_p', '0'], ['max_tokens', '1']]) { await put(name, text); assert.equal(field(name).getAttribute('aria-invalid'), null); }
+  assert.deepEqual(saved().at(-1), { params: { temperature: 9, top_k: -1, top_p: 0, max_tokens: 1 } });
+});
+
+test('a new conversation is made with its options, and another one does not have them', async () => {
+  S.settings = { chat: { max_tokens: 300, thinking: false } };
+  await panel();
+  assert.equal(field('max_tokens').value, '300', 'what every chat had before is where it begins');
+  await put('system_prompt', 'Be brief.');
+  assert.ok($('#chat-part-head').textContent.includes('Has a system prompt'));
+  await h.say('first');
+  assert.deepEqual(h.calls('chats_create')[0].settings, { system_prompt: 'Be brief.', params: { max_tokens: 300, thinking: false } });
+  assert.deepEqual(saved(), []);
+  fake.end(S.chat.cid);
+  await act('chats-new');
+  assert.equal($('#chat-part-head').textContent.includes('Has a system prompt'), false);
+});
+
+test('a message waits for the options that are being saved, and goes with them', async () => {
+  const c = await h.open([['q', 'a']]), g = gate();
+  await panel();
+  fake.hold.chats_set_settings = g.wait;
+  await put('temperature', '1');
+  await h.say('next');
+  assert.equal(h.calls('chats_send').length, 0);
+  g.open();
+  await settle();
+  assert.deepEqual([h.calls('chats_send').length, c.settings], [1, { params: { temperature: 1 } }]);
+});
+
+test('options that are changed while a press waits stop it, and the words stay', async () => {
+  await h.open([['q', 'a']]);
+  const g = gate(), slow = gate();
+  await panel();
+  fake.hold.chats_get = g.wait;
+  void chats.load(S.chat);
+  await h.say('next');
+  fake.hold.chats_set_settings = slow.wait;
+  await put('system_prompt', 'New.');
+  g.open();
+  await settle();
+  slow.open();
+  await settle();
+  // either it went with the new prompt or not at all
+  if (h.calls('chats_send').length) assert.equal(fake.calls.findIndex(([x]) => x === 'chats_send') > fake.calls.findIndex(([x]) => x === 'chats_set_settings'), true);
+  else assert.equal($('#chat-in').value, 'next');
+});
+
+test('options that cannot be saved stay, nothing is sent, and one can try again or give them up', async () => {
+  for (const drop of [false, true]) {
+    const c = await h.open([['q', 'a']]);
+    await panel();
+    fake.fail.chats_set_settings = 'chat_store_disk_full';
+    await put('system_prompt', 'Be brief.');
+    assert.equal(field('system_prompt').value, 'Be brief.');
+    assert.match(why(), /not saved yet/);
+    const n = h.calls('chats_send').length;
+    await h.say('next');
+    await chats.again(S.chat);
+    assert.deepEqual([h.calls('chats_send').length, h.calls('chats_regenerate').length], [n, 0]);
+    assert.equal($('#chat-in').value, 'next');
+    // it is still there after another conversation was looked at
+    const other = fake.seed({ title: 'T', turns: [['q', 'a']], target: c.target });
+    await chats.open(other.id);
+    await chats.open(c.id);
+    await settle();
+    assert.match(why(), /not saved yet/);
+    await act(drop ? 'chat-options-drop' : 'chat-options-retry');
+    assert.equal(why(), '');
+    assert.deepEqual(c.settings, drop ? {} : { system_prompt: 'Be brief.', params: {} });
+    await act('chat-send');
+    assert.equal(h.calls('chats_send').length, n + 1);
+    fake.end(c.id);
+    await settle();
+  }
+});
+
+test('a copy has the same options, and an imported prompt is seen', async () => {
+  const c = await h.open([['q', 'a']], { settings: { system_prompt: 'Be brief.', params: { top_p: 0.5 } } });
+  await act('chats-fork', { dataset: { id: String([...c.messages.values()].at(-1).id) } });
+  assert.notEqual(S.chat.cid, c.id);
+  assert.deepEqual(chats.settingsOf(S.chat), c.settings);
+  assert.ok($('#chat-part-head').textContent.includes('Has a system prompt'));
+});
+
+test('a conversation from before goes on with what every chat had, and has it for itself with the first change', async () => {
+  S.settings = { chat: { max_tokens: 300, thinking: false } };
+  const c = await h.open([['q', 'a']]);
+  await panel();
+  assert.equal(field('max_tokens').value, '300');
+  await put('temperature', '1');
+  assert.deepEqual(c.settings, { params: { max_tokens: 300, thinking: false, temperature: 1 } });
+  await put('max_tokens', '');
+  assert.deepEqual(c.settings, { params: { thinking: false, temperature: 1 } });
+  assert.equal(h.commands.settings_set, undefined);
+});
+
+test('a request that is refused leads to the options', async () => {
+  for (const code of ['chat_engine_refused', 'chat_service_refused']) {
+    const c = await h.open([['q', 'a']]);
+    await h.say('next');
+    fake.end(c.id, 'failed', { error: { code, params: { status: 400, said: 'min_p is not supported', host: 'x' } } });
+    await settle();
+    assert.ok($('#chat-part-notes').querySelector('[data-action="chat-options"]'), code);
+  }
+});

@@ -117,7 +117,7 @@ for (const l of ['zh-CN', 'en']) {
     await page.click('#chat-model');
     await shot('15-narrow');
     await page.keyboard.press('Escape');
-    await page.click('#chat-settings summary');
+    await page.click('#chat-settings');
     u.done();
     await u.browser.close();
   }

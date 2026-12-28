@@ -39,8 +39,10 @@ export class FakeChats {
   writable(id) { if (id < FakeChats.TEMPORARY) { this.open(); if (this.status.read_only) throw this.error('chat_store_newer'); } }
   meta(c) {
     const { id, title, pinned, created_at, updated_at, version, current_leaf, target, imported_target } = c;
-    return structuredClone({ id, title, pinned, created_at, updated_at, version, current_leaf, target, imported_target, settings: {}, temporary: id >= FakeChats.TEMPORARY });
+    return structuredClone({ id, title, pinned, created_at, updated_at, version, current_leaf, target, imported_target, settings: c.settings || {}, temporary: id >= FakeChats.TEMPORARY });
   }
+  /** A row of the list: without the settings, for a system prompt can be long. */
+  row(c) { const m = this.meta(c); delete m.settings; return m; }
   localTarget() {
     const i = this.instance();
     if (i?.state !== 'running') throw this.error('chat_no_model');
@@ -99,9 +101,9 @@ export class FakeChats {
     return m;
   }
   /** A finished conversation, for a test to begin with: `turns` are [question, answer] pairs. */
-  seed({ title = '', turns = [], target = null, updated_at = this.now(), pinned = false, temporary = false, imported_target = null } = {}) {
+  seed({ title = '', turns = [], target = null, updated_at = this.now(), pinned = false, temporary = false, imported_target = null, settings = {} } = {}) {
     const id = temporary ? this.next.temporary++ : this.next.conversation++;
-    const c = { id, title, pinned, created_at: updated_at, updated_at, version: 1, current_leaf: null, first: null, target, imported_target, messages: new Map(), summaries: [], deleted: false };
+    const c = { id, title, pinned, created_at: updated_at, updated_at, version: 1, current_leaf: null, first: null, target, imported_target, settings, messages: new Map(), summaries: [], deleted: false };
     this.conversations.set(id, c);
     for (const [q, a, more] of turns) {
       this.add(c, c.current_leaf, 'user', q);
@@ -215,9 +217,9 @@ export class FakeChats {
     return this[cmd](req);
   }
   chats_status({ retry }) { if (retry && this.afterRetry) this.status = this.afterRetry; return structuredClone(this.status); }
-  chats_create({ title = '', target = null, temporary = false }) {
+  chats_create({ title = '', target = null, temporary = false, settings = {} }) {
     if (!temporary) this.writable(0);
-    return this.meta(this.seed({ title, target: target ? this.picked(target) : null, temporary }));
+    return this.meta(this.seed({ title, target: target ? this.picked(target) : null, temporary, settings }));
   }
   ordered() {
     return [...this.conversations.values()].filter((c) => !c.deleted && c.id < FakeChats.TEMPORARY)
@@ -231,7 +233,7 @@ export class FakeChats {
   chats_list({ after = null, limit = 50 }) {
     this.open();
     const { items, next } = this.page(this.ordered(), after, limit);
-    return { items: items.map((c) => this.meta(c)), next };
+    return { items: items.map((c) => this.row(c)), next };
   }
   chats_search({ query, after = null, limit = 50 }) {
     this.open();
@@ -244,7 +246,7 @@ export class FakeChats {
       return [{ conversation: c, message: m?.id ?? null, excerpt: text.slice(Math.max(0, at - 40), at + words.length + 40).split(/\s+/).join(' ').trim() }];
     });
     const { items, next } = this.page(hits, after, limit, (h) => h.conversation);
-    return { items: items.map((h) => ({ ...h, conversation: this.meta(h.conversation) })), next };
+    return { items: items.map((h) => ({ ...h, conversation: this.row(h.conversation) })), next };
   }
   chats_get({ id }) { if (id < FakeChats.TEMPORARY) this.open(); return this.get(id); }
   chats_file({ hash }) { return Uint8Array.from(atob(this.files.get(hash)), (c) => c.charCodeAt(0)).buffer; }
@@ -252,6 +254,7 @@ export class FakeChats {
   chats_rename({ id, title }) { return this.change(id, { title: title.split(/\s+/).join(' ').trim() }); }
   chats_pin({ id, pinned }) { return this.change(id, { pinned }); }
   chats_set_target({ id, target: asked }) { const target = this.picked(asked); return { ...this.change(id, { target }), target }; }
+  chats_set_settings({ id, settings }) { return this.change(id, { settings: structuredClone(settings) }); }
   chats_delete({ id }) {
     this.writable(id);
     const run = this.running.get(id);
@@ -305,7 +308,7 @@ export class FakeChats {
   }
   chats_fork({ id, message, title }) {
     const from = this.need(id);
-    const c = this.seed({ title, target: from.target, temporary: id >= FakeChats.TEMPORARY });
+    const c = this.seed({ title, target: from.target, temporary: id >= FakeChats.TEMPORARY, settings: structuredClone(from.settings) });
     for (const m of this.path(from, message)) this.add(c, c.current_leaf, m.role, m.content, { status: m.status, files: m.files, model: m.model, usage: m.usage });
     return this.meta(c);
   }
