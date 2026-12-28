@@ -62,6 +62,43 @@ async fn a_long_document_is_read_in_parts_and_answered_from_the_notes() {
     server.nobody_comes().await;
 }
 
+/// A table of numbers and codes has more tokens than it was estimated to have, and a part of it leaves no room for the notes. Real workbooks
+/// ended like that.
+#[tokio::test]
+async fn a_part_that_was_too_much_is_read_in_halves_and_the_next_ones_by_what_was_counted() {
+    let (mut rig, server) = (rig(), Server::new().await);
+    rig.run_local(&server, "llama_cpp");
+    rig.app.instance.lock().unwrap().ctx = 4096;
+    let (id, version) = rig.create(Some(Pick::Local {})).await;
+    let table: String = (0..1200).map(|n| format!("| {n} | ERR-{n:05} |\n")).collect();
+    let t = rig.start(id, None, version, Op::Send { content: "sum it up".into(), files: document(&[table.clone()]) }).await.unwrap();
+    let (mut read, mut sizes, mut n) = (String::new(), Vec::new(), 0);
+    loop {
+        let mut conn = server.next_local().await;
+        let last = conn.contents().pop().unwrap().1;
+        if last.starts_with("sum it up") {
+            conn.notes("codes").await;
+            break;
+        }
+        sizes.push(last.len());
+        conn.begin().await;
+        n += 1;
+        conn.say(json!({ "content": format!("notes {n}") })).await;
+        if n == 1 {
+            conn.end("length").await;
+            continue;
+        }
+        read += &last;
+        conn.raw(&format!("data: {}\n\n", json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }] }))).await;
+        // twice of what a token for three characters would be
+        conn.raw(&format!("data: {}\n\ndata: [DONE]\n\n", json!({ "choices": [], "usage": { "prompt_tokens": (last.len() + turn::PART.len() + 9) * 2 / 3 } }))).await;
+    }
+    assert_eq!(rig.done(&t["request"]).await["status"], "done");
+    // no line was lost with the part that was read again, and none was read twice
+    assert_eq!(read, table);
+    assert!(sizes[1] <= sizes[0] / 2 && sizes[2..].iter().all(|s| *s <= sizes[0] / 2), "{sizes:?}");
+}
+
 /// The figures are there to find out why a reply was slow. The reading would be all of the first-token delay otherwise.
 #[tokio::test]
 async fn the_figures_are_those_of_the_answer_and_not_of_the_reading() {

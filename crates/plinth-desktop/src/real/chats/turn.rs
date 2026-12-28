@@ -9,7 +9,7 @@ use super::{
         state::{App, Instance},
     },
     ask, cloud,
-    compact::{note, scale_of, NoSpace, Notes},
+    compact::{note, scale_of, size, NoSpace, Notes},
     on,
     own::Own,
     Page, Running,
@@ -489,19 +489,34 @@ impl Reply {
         let instruction = format!("{PART}{question}");
         let mut requests = 0;
         loop {
-            let texts = notes.next_pass().map_err(space)?;
-            requests += texts.len();
-            let (mut answers, mut page) = (Vec::with_capacity(texts.len()), 1);
-            for (i, text) in texts.iter().enumerate() {
+            let mut reading = notes.begin_pass().map_err(space)?;
+            let (mut answers, mut page, mut halved) = (Vec::new(), 1, 0);
+            while let Some(text) = reading.next(notes.most()) {
                 // read again for each request, as for a summary of the conversation: none goes out after the address or key has changed
                 let now = if let Route::Cloud { .. } = self.route { Some(route(&self.app, &self.target).await.map_err(|e| End::failed(UiErr::of(e)))?) } else { None };
                 let to = page + text.matches(PAGE).count();
                 let mut event = self.event();
                 event["done"] = json!(false);
-                event["reading"] = json!({ "pass": notes.pass, "part": i + 1, "parts": texts.len(), "from": page, "to": to });
-                page = to;
+                event["reading"] = json!({ "pass": notes.pass, "part": answers.len() + 1, "parts": answers.len() + 1 + reading.more(notes.most()), "from": page, "to": to });
                 (self.page.emit)("chat://delta", event);
-                answers.push(note(&self.app, now.as_ref().unwrap_or(&self.route), &self.handed, &instruction, &pages(text)).await.map_err(End::failed)?);
+                requests += 1;
+                match note(&self.app, now.as_ref().unwrap_or(&self.route), &self.handed, &instruction, &pages(&text)).await {
+                    Ok((answer, tokens)) => {
+                        if let (Route::Local(_), Some(tokens)) = (&self.route, tokens) {
+                            notes.counted(size(&instruction) + size(&text), tokens);
+                        }
+                        answers.push(answer);
+                        (page, halved) = (to, 0);
+                    }
+                    // The text left no room for the notes, or did not fit at all: it was more than estimated. Half of it, and half of that,
+                    // is tried before it is given up.
+                    Err(e) if halved < 2 && matches!(e.coded.code, Code::ChatCompactCut | Code::ChatEngineRefused | Code::ChatServiceContext) => {
+                        halved += 1;
+                        notes.halve(size(&text));
+                        reading.again(text);
+                    }
+                    Err(e) => return Err(End::failed(e)),
+                }
             }
             if let Some(notes) = notes.answered(&answers).map_err(space)? {
                 put(&format!("notes on all of {name}"), &notes);

@@ -21,6 +21,7 @@ use plinth_chatstore::{ChatStore, ConversationId, Error, MessageId, RequestPath,
 use plinth_core::msg::{Code, Coded};
 use serde_json::{json, Value};
 use std::{
+    collections::VecDeque,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -59,6 +60,10 @@ pub(super) struct Notes {
     capacity: i64,
     /// The most the finished notes may have, as a [`size`].
     room: i64,
+    /// How many tokens the model makes of an estimated one, as far as that is known.
+    scale: f64,
+    /// Half of a text that was too much. Nothing larger is asked for after that.
+    limit: i64,
     pub pass: usize,
 }
 
@@ -75,7 +80,7 @@ impl Notes {
         // An eighth stays free for the notes. That only says how much text goes into one request: the model may write more.
         let capacity = i64::from(context) - INSTRUCTION_TOKENS - 128 - i64::from(context / 8);
         let sizes = |tokens: i64| (tokens as f64 * 3.0 / scale).floor() as i64;
-        if capacity < 64 || room < 48 { Err(NoSpace) } else { Ok(Notes { parts: parts(earlier), capacity: sizes(capacity), room: sizes(room), pass: 0 }) }
+        if capacity < 64 || room < 48 { Err(NoSpace) } else { Ok(Notes { parts: parts(earlier), capacity: sizes(capacity), room: sizes(room), scale, limit: i64::MAX, pass: 0 }) }
     }
 
     /// For a service, whose limit is not known: the notes are done after one pass, unless they are longer than one text and not even
@@ -83,7 +88,7 @@ impl Notes {
     pub fn for_service(earlier: &[(&str, &str)]) -> Notes {
         let parts = parts(earlier);
         let shorter = parts.iter().map(|p| size(p)).sum::<i64>() - 1;
-        Notes { parts, capacity: SERVICE_TEXT, room: SERVICE_TEXT.max(shorter), pass: 0 }
+        Notes { parts, capacity: SERVICE_TEXT, room: SERVICE_TEXT.max(shorter), scale: 1.0, limit: i64::MAX, pass: 0 }
     }
 
     /// For a document in front of a question: its lines are the parts, and `beside` is what the last request has besides the notes. The
@@ -92,7 +97,7 @@ impl Notes {
         let parts: Vec<String> = text.split_inclusive('\n').map(Into::into).collect();
         let mut notes = match context {
             Some(context) => Notes::new(&[], beside, context, i64::from(context / 8) * 3, scale)?,
-            None => Notes { parts: Vec::new(), capacity: SERVICE_TEXT, room: SERVICE_TEXT, pass: 0 },
+            None => Notes { parts: Vec::new(), capacity: SERVICE_TEXT, room: SERVICE_TEXT, scale: 1.0, limit: i64::MAX, pass: 0 },
         };
         notes.capacity -= size(question);
         notes.parts = parts;
@@ -111,6 +116,35 @@ impl Notes {
         if self.pass > PASSES { Err(NoSpace) } else { Ok(partition(&self.parts, self.capacity)) }
     }
 
+    /// The next pass over a document. Its texts are cut one by one, for how much fits is learned while it is read.
+    pub fn begin_pass(&mut self) -> Result<Reading, NoSpace> {
+        self.pass += 1;
+        if self.pass > PASSES { Err(NoSpace) } else { Ok(Reading { left: self.parts.iter().map(|p| size(p)).sum(), rest: self.parts.iter().cloned().collect() }) }
+    }
+
+    /// What the engine counted for a request that was estimated as `size`. Before the first one the estimate is all there is, and it is too
+    /// low for tables full of numbers and codes.
+    pub fn counted(&mut self, size: i64, tokens: u64) {
+        if size < 600 {
+            return; // the template would be most of it
+        }
+        let scale = (tokens as f64 * 3.0 / size as f64).clamp(0.5, 3.0);
+        let by = self.scale / scale;
+        self.capacity = ((self.capacity as f64 * by) as i64).max(192);
+        self.room = (self.room as f64 * by) as i64;
+        self.scale = scale;
+    }
+
+    /// The most text for the next request, as a [`size`].
+    pub fn most(&self) -> i64 {
+        self.capacity.min(self.limit)
+    }
+
+    /// A text of this size was too much.
+    pub fn halve(&mut self, size: i64) {
+        self.limit = (size / 2).max(192);
+    }
+
     /// Takes the answers of a pass. `None`: together they are still too long, so they are summarized again.
     pub fn answered(&mut self, answers: &[String]) -> Result<Option<String>, NoSpace> {
         let notes: Vec<String> = answers.iter().map(|a| format!("{}\n", trimmed(a))).collect();
@@ -124,6 +158,53 @@ impl Notes {
         }
         self.parts = notes;
         Ok(None)
+    }
+}
+
+/// What of a document is still to be read in a pass.
+pub(super) struct Reading {
+    rest: VecDeque<String>,
+    left: i64,
+}
+
+impl Reading {
+    /// The next text for one request, of whole lines as long as they fit. `None` at the end.
+    pub fn next(&mut self, most: i64) -> Option<String> {
+        let (mut text, mut used) = (String::new(), 0);
+        while let Some(line) = self.rest.pop_front() {
+            let n = size(&line);
+            if used + n <= most {
+                text.push_str(&line);
+                used += n;
+                continue;
+            }
+            if text.is_empty() {
+                // one line that is too long by itself
+                let end = line.char_indices().find(|(_, c)| { used += if c.is_ascii() { 1 } else { 3 }; used > most }).map_or(line.len(), |(i, c)| if i == 0 { c.len_utf8() } else { i });
+                let after = line[end..].to_string();
+                text = line[..end].to_string();
+                used = size(&text);
+                self.rest.push_front(after);
+            } else {
+                self.rest.push_front(line);
+            }
+            break;
+        }
+        self.left -= used;
+        (!text.is_empty()).then_some(text)
+    }
+
+    /// A text that was too much is to be read again.
+    pub fn again(&mut self, text: String) {
+        self.left += size(&text);
+        for line in text.split_inclusive('\n').rev() {
+            self.rest.push_front(line.into());
+        }
+    }
+
+    /// About how many more texts there are.
+    pub fn more(&self, most: i64) -> usize {
+        ((self.left + most - 1) / most).max(0) as usize
     }
 }
 
@@ -368,7 +449,7 @@ impl Job {
                 event["parts"] = json!(texts.len());
                 (self.page.emit)("chats://compact", event);
                 self.sent |= self.handed.swap(false, Ordering::SeqCst);
-                answers.push(note(&self.app, &self.route, &self.handed, INSTRUCTION, text).await?);
+                answers.push(note(&self.app, &self.route, &self.handed, INSTRUCTION, text).await?.0);
             }
             if let Some(summary) = notes.answered(&answers).map_err(space)? {
                 self.covered.as_it_was().await?;
@@ -399,8 +480,8 @@ impl Job {
     }
 }
 
-/// One request: the notes for one text, without the thinking.
-pub(super) async fn note(app: &Arc<App>, route: &Route, handed: &AtomicBool, instruction: &str, text: &str) -> Result<String, UiErr> {
+/// One request: the notes for one text, without the thinking, and how many tokens the engine counted for it.
+pub(super) async fn note(app: &Arc<App>, route: &Route, handed: &AtomicBool, instruction: &str, text: &str) -> Result<(String, Option<u64>), UiErr> {
     let messages = [json!({ "role": "system", "content": instruction }), json!({ "role": "user", "content": text })];
     let body = match route {
         Route::Local(inst) => {
@@ -413,7 +494,7 @@ pub(super) async fn note(app: &Arc<App>, route: &Route, handed: &AtomicBool, ins
     let quiet = |_: String| {};
     let mut stream = route.send(app, &body, handed, &quiet).await?.bytes_stream();
     let mut lines = SseLines::default();
-    let (mut notes, mut thought, mut events, mut whole) = (String::new(), false, false, None);
+    let (mut notes, mut thought, mut events, mut whole, mut counted) = (String::new(), false, false, None, None);
     'answer: loop {
         let next = tokio::select! {
             biased;
@@ -436,6 +517,7 @@ pub(super) async fn note(app: &Arc<App>, route: &Route, handed: &AtomicBool, ins
             if !v["error"].is_null() {
                 return Err(route.refused(&v, &quiet));
             }
+            counted = v["usage"]["prompt_tokens"].as_u64().filter(|n| *n > 0).or(counted);
             let (think, delta, _) = words(&v);
             thought |= !think.is_empty();
             notes.push_str(delta);
@@ -457,7 +539,7 @@ pub(super) async fn note(app: &Arc<App>, route: &Route, handed: &AtomicBool, ins
     }
     let answer = without_thinking(&notes);
     if !trimmed(answer).is_empty() {
-        return Ok(answer.to_string());
+        return Ok((answer.to_string(), counted));
     }
     Err(because(if thought || !trimmed(&notes).is_empty() { Code::ChatCompactThinking } else { Code::ChatCompactEmpty }))
 }
