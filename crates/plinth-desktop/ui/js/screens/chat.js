@@ -447,11 +447,13 @@ function canCompact(c) {
   const list = carried(c), question = list.findLastIndex((m) => m.role === 'user');
   return c.cid != null && question >= 2 && list.at(-1).status === 'done' && !!list.at(-1).content.trim();
 }
-/** The same with the system prompt, which goes in front of the notes in one message. */
+/** The line between the system prompt and the notes, as the backend sends it (own.rs, `NOTES`). */
+const NOTES = 'Summary of the earlier part of this conversation:';
+/** The same with the system prompt, which goes in front of the notes in one message. The engine counts all of it, so all of it is here. */
 function withPrompt(c, list) {
-  const prompt = options.promptOf(c), [first, ...rest] = list;
-  if (!prompt) return list;
-  return first?.role === 'system' ? [{ ...first, content: `${prompt}\n\n${first.content}` }, ...rest] : [{ role: 'system', content: prompt }, ...list];
+  if (!options.promptOf(c)) return list;
+  const { system_prompt: prompt } = chats.settingsOf(c), [first, ...rest] = list;
+  return first?.role === 'system' ? [{ ...first, content: `${prompt}\n\n${NOTES}\n${first.content}` }, ...rest] : [{ role: 'system', content: prompt }, ...list];
 }
 function spaceHtml(c) {
   if (!c.messages?.length) return '';

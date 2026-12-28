@@ -1,6 +1,7 @@
 // The options of a conversation: what is in the panel, when it is saved, and that nothing goes out with other options than the page shows.
 // The real chat page on mini-dom.mjs with the backend of fake-chats.mjs. Looks and the keyboard: tools/proof-chat-options.mjs.
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { beforeEach, test } from 'node:test';
 import { chatPage, gate } from './chat-harness.mjs';
 
@@ -154,4 +155,20 @@ test('a request that is refused leads to the options', async () => {
     await settle();
     assert.ok($('#chat-part-notes').querySelector('[data-action="chat-options"]'), code);
   }
+});
+
+test('the context counts the system message that the backend really sends: the prompt, the line after it, and the notes', async () => {
+  const rust = readFileSync(new URL('../src/real/chats/own.rs', import.meta.url), 'utf8'), line = /const NOTES: &str = "(.*)";/.exec(rust)[1];
+  assert.ok(rust.includes('format!("{prompt}\\n\\n{NOTES}\\n{notes}")'), 'its parts are put together as here');
+  const prompt = ' Translate 中文. \n', notes = 'What was said.', c = fake.seed({ title: 'T', turns: [['one', 'a'], ['two', 'b']], settings: { system_prompt: prompt, params: {} }, target: { kind: 'local', model: 'r/m.gguf', instance_alias: 'm' } });
+  // as compact.rs counts: three ASCII characters or one other are a token, and 16 for each message
+  const tokens = (text) => 16 + Math.ceil([...text].reduce((n, ch) => n + (ch.charCodeAt(0) < 128 ? 1 : 3), 0) / 3), rest = tokens('two') + tokens('b');
+  const used = () => Number(/≈([\d,]+)/.exec($('#chat-space').textContent)[1].replaceAll(',', ''));
+  await chats.open(c.id);
+  await settle();
+  assert.equal(used(), tokens(prompt) + tokens('one') + tokens('a') + rest);
+  c.summaries.push({ covers_to: [...c.messages.keys()][1], content: notes, model: 'm', created_at: 1 });
+  await chats.load(S.chat);
+  await settle();
+  assert.equal(used(), tokens(`${prompt}\n\n${line}\n${notes}`) + rest);
 });
