@@ -326,8 +326,8 @@ impl Job {
         'answer: loop {
             let next = tokio::select! {
                 biased;
-                next = stream.next() => next,
                 _ = passed(whole, self.app.chats.tail) => break,
+                next = stream.next() => next,
             };
             let chunk = match next {
                 Some(Ok(chunk)) => chunk,

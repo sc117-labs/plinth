@@ -199,6 +199,24 @@ async fn notes_are_complete_without_the_rest_of_the_stream() {
     conn.closed().await;
 }
 
+/// Neither an error that is there already when the limit has passed, nor the endless rest.
+#[tokio::test]
+async fn a_service_that_never_falls_silent_does_not_keep_complete_notes_open() {
+    let (mut rig, server) = (rig_with(|app| app.chats.tail = Duration::ZERO), Server::new().await);
+    rig.use_service(format!("http://{}", server.addr));
+    let (id, _) = rig.create(pick(None)).await;
+    let (ids, version) = rig.fill(id, None, &[("q1", Some("a1")), ("q2", Some("a2"))]).await;
+    let t = rig.compact(id, ids[1].1, version, 0).await.unwrap();
+    let mut conn = server.next().await;
+    conn.begin_pieces().await;
+    let said = json!({ "choices": [{ "delta": { "content": "they spoke" }, "finish_reason": "stop" }] });
+    let error = json!({ "error": { "message": "too late" } });
+    conn.raw(&(piece(&format!("data: {said}\n\n")) + &piece(&format!("data: {error}\n\n")))).await;
+    let (_, (done, _)) = tokio::join!(conn.never_silent(), rig.compacted(&t["request"]));
+    assert_eq!((&done["version"], &done["error"]), (&json!(version + 1), &Value::Null));
+    assert_eq!(cmds::get(&rig.app, id).await.unwrap()["summary"]["content"], "they spoke");
+}
+
 #[tokio::test]
 async fn notes_that_are_too_long_together_are_summarized_again() {
     let (mut rig, server) = (rig(), Server::new().await);

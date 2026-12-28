@@ -475,6 +475,59 @@ impl Conn {
     }
 }
 
+impl Conn {
+    /// Begins an answer whose pieces reach the reader one by one, also when they come together.
+    async fn begin_pieces(&mut self) {
+        self.raw("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nTransfer-Encoding: chunked\r\n\r\n").await;
+    }
+
+    /// Says "still here" and repeats the finish reason, without a pause, until Plinth lets go of the connection.
+    async fn never_silent(mut self) {
+        let last = format!("data: {}\n\n", json!({ "choices": [{ "delta": {}, "finish_reason": "stop" }] }));
+        let many = (piece(": still here\n\n") + &piece(&last)).repeat(500);
+        let flood = async { while self.tcp.write_all(many.as_bytes()).await.is_ok() {} };
+        timeout(SOON, flood).await.expect("the connection is dropped");
+    }
+}
+
+fn piece(text: &str) -> String {
+    format!("{:x}\r\n{text}\r\n", text.len())
+}
+
+/// The limit counts from the first finish reason, whatever else the service says.
+#[tokio::test]
+async fn a_service_that_never_falls_silent_does_not_keep_a_complete_reply_open() {
+    let (mut rig, server) = (rig_with(|app| app.chats.tail = Duration::from_millis(50)), Server::new().await);
+    rig.use_service(format!("http://{}", server.addr));
+    let (id, version) = rig.create(pick(None)).await;
+    let t = rig.send(id, None, version, "hello").await;
+    let mut conn = server.next().await;
+    conn.begin_pieces().await;
+    let said = json!({ "choices": [{ "delta": { "content": "all of it" }, "finish_reason": "stop" }] });
+    conn.raw(&piece(&format!("data: {said}\n\n"))).await;
+    let (_, done) = tokio::join!(conn.never_silent(), rig.done(&t["request"]));
+    assert_eq!((&done["status"], &done["finish_reason"], &done["error"]), (&json!("done"), &json!("stop"), &Value::Null));
+    assert_eq!(rig.thread(id).await[1]["content"], "all of it");
+}
+
+/// The error is there already when the limit has passed, but nobody reads it any more. The usage in the piece that was read counts.
+#[tokio::test]
+async fn an_error_after_the_limit_does_not_change_a_complete_reply() {
+    let (mut rig, server) = (rig_with(|app| app.chats.tail = Duration::ZERO), Server::new().await);
+    rig.use_service(format!("http://{}", server.addr));
+    let (id, version) = rig.create(pick(None)).await;
+    let t = rig.send(id, None, version, "hello").await;
+    let mut conn = server.next().await;
+    conn.begin_pieces().await;
+    let said = json!({ "choices": [{ "delta": { "content": "all" }, "finish_reason": "stop" }], "usage": { "prompt_tokens": 3, "completion_tokens": 4 } });
+    let error = json!({ "error": { "message": "too late" } });
+    conn.raw(&(piece(&format!("data: {said}\n\n")) + &piece(&format!("data: {error}\n\n")))).await;
+    let done = rig.done(&t["request"]).await;
+    assert_eq!((&done["status"], &done["error"], &done["total_tokens"]), (&json!("done"), &Value::Null, &json!(7)));
+    assert_eq!(rig.thread(id).await[1]["usage"]["completion_tokens"], 4);
+    conn.closed().await;
+}
+
 /// Some services say why they finished and then nothing more, with the connection open.
 #[tokio::test]
 async fn a_complete_reply_ends_without_the_rest_of_the_stream() {

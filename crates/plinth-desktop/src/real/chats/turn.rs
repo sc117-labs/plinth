@@ -189,10 +189,16 @@ pub(super) fn finish_reason(v: &Value) -> Option<&str> {
     v["choices"][0]["finish_reason"].as_str().filter(|r| !r.is_empty())
 }
 
-/// Resolves when `tail` has passed since the finish reason came. Never without one.
+/// Resolves when `tail` has passed since the finish reason came. Never without one. The clock is read here, for a timer that is late
+/// already is not ready at its first poll, and a stream that always has something would come first each time.
 pub(super) async fn passed(finished: Option<Instant>, tail: Duration) {
     match finished {
-        Some(at) => tokio::time::sleep_until((at + tail).into()).await,
+        Some(at) => {
+            let left = tail.saturating_sub(at.elapsed());
+            if !left.is_zero() {
+                tokio::time::sleep(left).await;
+            }
+        }
         None => std::future::pending().await,
     }
 }
@@ -450,6 +456,8 @@ impl Reply {
             let chunk = tokio::select! {
                 biased;
                 _ = asked(stop) => return self.halted(),
+                // before the stream: a service that never falls silent does not put it off, and what comes too late changes nothing
+                _ = passed(self.finished, self.app.chats.tail) => return End::done(),
                 next = stream.next() => match next {
                     Some(Ok(chunk)) => chunk,
                     // the reply was complete; only the end of the stream is missing
@@ -458,8 +466,6 @@ impl Reply {
                     None if events => return self.cut_off(None),
                     None => return self.unreadable(),
                 },
-                // after the stream, so what has arrived by then still counts
-                _ = passed(self.finished, self.app.chats.tail) => return End::done(),
                 // two empty strings: write what still waits
                 _ = tokio::time::sleep(QUIET), if self.unwritten => Default::default(),
             };
