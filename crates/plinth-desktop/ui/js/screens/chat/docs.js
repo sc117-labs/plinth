@@ -137,13 +137,14 @@ const plain = (x) => x.a.url && x.how === 'whole' && !x.d.by && !(x.free == null
 /** A long one can be chosen from also when nobody knows whether it fits. */
 const choosable = (x) => x.d.pieces.length > 1 && (x.how !== 'whole' || x.d.by || x.free == null);
 
-/** Pages of a PDF that are only pictures: that is said, and what can be done about it. `sent`: they are among the files by now. */
+/** Pages of a PDF that are only pictures: that is said, and what can be done about it. */
 function picturesHtml(x) {
   const { d, i } = x, { pictures, drawing } = d;
   if (!pictures?.length) return '';
-  const pages = documents.rangesOf(pictures).map(([a, b]) => (a === b ? a : `${a}\u2013${b}`)).join(t('sep.list')), sent = x.holder.attachments.some((a) => a.of === d);
+  const named = (numbers) => documents.rangesOf(numbers).map(([a, b]) => (a === b ? a : `${a}\u2013${b}`)).join(t('sep.list')), pages = named(pictures);
+  const sent = x.holder.attachments.filter((a) => a.of === d).map((a) => a.page); // each can be taken away again
   if (drawing) return `<div class="doc-pictures"><span class="grow t-meta">${t('chats.doc_drawing', { n: drawing.n, count: pictures.length })}<progress class="doc-bar" max="${pictures.length}" value="${drawing.n}" aria-label="${ta('chats.doc_progress')}"></progress></span>${button('chat-doc-stop', i, t('common.cancel'))}</div>`;
-  if (sent) return `<div class="doc-pictures"><span class="grow t-meta">${t('chats.doc_as_pictures', { pages })}</span></div>`;
+  if (sent.length) return `<div class="doc-pictures"><span class="grow t-meta">${t('chats.doc_as_pictures', { pages: named(sent) })}</span></div>`;
   const sees = page.sees(), words = `${d.blank ? t('chats.doc_all_pictures', { count: d.parts.length }) : t('chats.doc_some_pictures', { pages })}${sees ? '' : `${t('sep.sentence')}${t('chats.doc_cannot_see')}`}`;
   return `<div class="doc-pictures"><span class="grow t-meta">${words}${d.failed ? ` <b role="alert">${t('chats.doc_draw_failed')}</b>` : ''}</span>${sees ? button('chat-doc-pictures', i, t('chats.doc_send_pictures'), 'btn-outline') : `<button type="button" class="btn btn-outline sm" data-action="chat-models" aria-haspopup="dialog">${t('chats.choose_model')}</button>`}</div>`;
 }
@@ -288,7 +289,7 @@ export const actions = {
         d.drawing.n++;
         page.changed(holder);
         const url = await pdf.picture(n);
-        made.push({ kind: 'image', name: `${d.name} ${t('chats.doc_page', { n })}.jpg`, size: Math.round((url.length - url.indexOf(',') - 1) * 0.75), mime: 'image/jpeg', url, of: d });
+        made.push({ kind: 'image', name: `${d.name} ${t('chats.doc_page', { n })}.jpg`, size: Math.round((url.length - url.indexOf(',') - 1) * 0.75), mime: 'image/jpeg', url, of: d, page: n });
       }
     } catch { made.length = 0; d.failed = !stop.signal.aborted; }
     pdf?.close();
@@ -326,7 +327,7 @@ export async function readPdf(file, { signal, progress }) {
     if (key) e.problem = { key, params: { name } };
     throw e;
   } finally { pdf?.close(); }
-  const doc = documents.documentOf({ name, unit: 'page', parts, file, pictures: parts.flatMap((p, i) => (p.picture ? [i + 1] : [])) });
+  const doc = await documents.readDocument({ name, unit: 'page', parts, file, pictures: parts.flatMap((p, i) => (p.picture ? [i + 1] : [])) });
   if (doc.blank && !doc.pictures.length) throw Object.assign(new Error('no text'), { problem: { key: 'chats.doc_blank', params: { name } } });
   return doc;
 }

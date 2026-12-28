@@ -69,6 +69,27 @@ test('pages without text are named, and go as pictures only when somebody says s
   assert.equal(sent()[1][2], 'page 3');
 });
 
+test('the card names the pictures that are still there, and offers them again when none is', async () => {
+  h.type('Sum it up');
+  await attach(pdf('Bills.pdf', ['One', 'picture', 'picture', 'picture']));
+  await press('chat-doc-pictures');
+  const drop = (name) => act('chat-unattach', { dataset: { i: String(S.chat.attachments.findIndex((a) => a.name === name)) } });
+  await drop('Bills.pdf page 3.jpg');
+  assert.match(area(), /Page 2, 4 goes along as pictures/);
+  await drop('Bills.pdf page 2.jpg');
+  await drop('Bills.pdf page 4.jpg');
+  assert.match(area(), /Only pictures on page 2–4, no text ?Send as pictures/);
+  await press('chat-doc-pictures');
+  assert.match(area(), /Page 2–4 goes along as pictures/);
+});
+
+test('a PDF is cut and prepared while it is read, in steps, and not at the first question', async () => {
+  await attach(pdf('Long.pdf', ['Rent is due on the first day. '.repeat(300), 'Pets are not allowed.']));
+  const { doc } = S.chat.attachments[0];
+  assert.ok(doc.passages?.length > 2);
+  assert.equal(doc.passages.at(-1).piece.n, 2);
+});
+
 test('a scan without any text waits: as pictures, or with another model', async () => {
   h.type('Read it');
   await attach(pdf('Scan.pdf', ['picture', 'picture']));

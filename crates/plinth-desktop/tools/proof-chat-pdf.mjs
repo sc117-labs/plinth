@@ -73,6 +73,21 @@ for (const l of ['zh-CN', 'en']) for (const v of ['light', 'dark']) {
     await shot('9-pages');
     assert.equal(await off(), false);
   }
+  if (l === 'en' && v === 'light') {
+    // very much text, as from thousands of full pages: putting it together must not hold the page up either
+    await clear();
+    await page.evaluate(async () => {
+      const docs = await import('/js/screens/chat/docs.js'), open = docs.reader.open, text = 'Rent is due on the first day of the month.\n'.repeat(100);
+      docs.reader.open = async () => ({ pages: 4000, close() {}, page: async (n) => { if (n % 50 === 0) await new Promise((r) => setTimeout(r)); return { text, picture: false }; } });
+      window.gaps = []; let last = performance.now(); const step = () => { const n = performance.now(); window.gaps.push(n - last); last = n; window.beat = setTimeout(step, 5); }; step();
+      window.back = () => { docs.reader.open = open; };
+    });
+    await page.setInputFiles('#chat-file', PDF('table.pdf'));
+    await page.waitForSelector('.doc-panel', { timeout: 60_000 });
+    const worst = await page.evaluate(() => { clearTimeout(window.beat); window.back(); return Math.round(Math.max(...window.gaps)); });
+    console.log(`the longest pause with 17 MB of text on 4,000 pages: ${worst} ms`);
+    assert(worst < 500, `the page stood still for ${worst} ms`);
+  }
   u.done();
   await u.browser.close();
 }
