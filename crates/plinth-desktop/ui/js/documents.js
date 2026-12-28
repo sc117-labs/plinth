@@ -94,7 +94,7 @@ function* making({ name, unit, parts, ...more }) {
   for (const p of parts) {
     const whole = size(p.text), cuts = unit === 'text' || (unit === 'sheet' && whole > 2 * PIECE) ? yield* cutting(p.text, PIECE) : [{ head: '', text: p.text }];
     for (const [i, c] of cuts.entries()) {
-      pieces.push({ n: pieces.length + 1, name: p.name || '', k: i + 1, of: cuts.length, hidden: !!p.hidden, ...c, size: size(c.head) + size(c.text) });
+      pieces.push({ n: pieces.length + 1, name: (p.name || '').replace(/\s+/g, ' ').trim(), k: i + 1, of: cuts.length, hidden: !!p.hidden, ...c, size: size(c.head) + size(c.text) });
       if (i % 50 === 49) yield;
     }
   }
@@ -108,10 +108,10 @@ function* making({ name, unit, parts, ...more }) {
 export const keptText = (d) => d.parts.map((p) => p.text.replaceAll('\f', '\n')).join('\f');
 export const keptMime = (d) => `text/plain; unit=${d.unit}; plinth=kept`;
 export const isKept = (a) => /;\s*plinth=kept\b/i.test(a?.mime || '');
-/** The document of a kept file. The heading of a sheet or slide is its name. */
+/** The document of a kept file. The first heading of a sheet or slide is its name; a sheet can have a page header above it. */
 export function documentOfKept(a, text) {
   const unit = /;\s*unit=(page|slide|sheet)\b/.exec(a.mime)?.[1] || 'text';
-  const parts = (unit === 'text' ? [text] : text.split('\f')).map((x) => ({ name: /^##? (.*)/.exec(x)?.[1] || '', text: x }));
+  const parts = (unit === 'text' ? [text] : text.split('\f')).map((x) => ({ name: /^##? (.*)/m.exec(x)?.[1] || '', text: x }));
   return readDocument({ name: a.name.replace(/\.txt$/, ''), unit, parts, saved: true });
 }
 

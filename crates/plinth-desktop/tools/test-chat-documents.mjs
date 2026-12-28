@@ -39,8 +39,9 @@ test('pages are chosen by numbers', () => {
 });
 
 test('a document that is kept is found again with its sheets', async () => {
-  const d = D.documentOf({ name: 'a.xlsx', unit: 'sheet', parts: [{ name: 'S 1', text: '## S 1\n\n| 1 |\n| --- |' }, { name: 'T', text: '## T' }] });
+  const d = D.documentOf({ name: 'a.xlsx', unit: 'sheet', parts: [{ name: 'S\n1', text: 'printed on top\n\n## S 1\n\n| 1 |\n| --- |' }, { name: 'T', text: '## T' }] });
   const back = await D.documentOfKept({ name: 'a.xlsx.txt', mime: D.keptMime(d) }, D.keptText(d));
+  assert.deepEqual(d.pieces.map((p) => p.name), ['S 1', 'T']);
   assert.deepEqual([back.name, back.unit, back.pieces.map((p) => p.name), back.text], ['a.xlsx', 'sheet', ['S 1', 'T'], d.text]);
   assert.ok(D.isKept({ mime: D.keptMime(d) }) && !D.isKept({ mime: 'text/plain' }));
 });
