@@ -44,8 +44,8 @@ pub struct Chats {
     saved: tokio::sync::Mutex<Saved>,
     temporary: Mutex<Option<Arc<ChatStore>>>,
     turns: Mutex<Turns>,
-    /// Held while the file of the assistants is read or written.
-    assistants: tokio::sync::Mutex<()>,
+    /// Held while the file of the assistants is read or written. Whether that has happened since Plinth started.
+    assistants: tokio::sync::Mutex<bool>,
     /// How many turns there are, for `close` to wait on.
     count: watch::Sender<usize>,
     undo: Duration,

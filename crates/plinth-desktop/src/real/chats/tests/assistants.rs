@@ -7,8 +7,20 @@ async fn save(rig: &Rig, v: Value) -> Result<Value, Coded> {
     assistants::save(&rig.app, serde_json::from_value(v).unwrap()).await
 }
 
-fn covers(rig: &Rig) -> usize {
-    std::fs::read_dir(rig.dir.path().join("chat/covers")).map_or(0, |d| d.count())
+/// What the page gets the first time after a start.
+async fn restart(rig: &Rig) -> Value {
+    *rig.app.chats.assistants.lock().await = false;
+    let mut v = assistants::read(&rig.app).await.unwrap();
+    v.as_object_mut().unwrap().remove("damaged");
+    v
+}
+
+/// Assistants with one picture each, saved, and the names of the pictures.
+async fn with_pictures(rig: &Rig, pictures: &[&[u8]]) -> (Value, Vec<String>) {
+    let list: Vec<_> = pictures.iter().enumerate().map(|(i, p)| json!({ "id": format!("a{i}"), "cover": { "mime": "image/png", "data": BASE64_STANDARD.encode(p) } })).collect();
+    let v = save(rig, json!({ "assistants": list })).await.unwrap();
+    let names = v["assistants"].as_array().unwrap()[1..].iter().map(|a| a["cover"]["image"].as_str().unwrap().to_string()).collect();
+    (v, names)
 }
 
 #[tokio::test]
@@ -25,7 +37,7 @@ async fn the_plain_assistant_is_always_there_and_begins_with_what_the_user_had_c
 }
 
 #[tokio::test]
-async fn what_is_saved_comes_back_as_it_was_and_a_picture_goes_with_its_assistant() {
+async fn what_is_saved_comes_back_as_it_was() {
     let rig = rig();
     let picture = b"not really a picture";
     let v = json!({
@@ -46,20 +58,6 @@ async fn what_is_saved_comes_back_as_it_was_and_a_picture_goes_with_its_assistan
     assert_eq!(again, saved);
     assert_eq!((&again["assistants"][1]["system_prompt"], &again["assistants"][1]["model"], &again["snippets"]), (&v["assistants"][1]["system_prompt"], &v["assistants"][1]["model"], &v["snippets"]));
 
-    // a copy has the same picture, which stays as long as one of them is there
-    let mut two = saved.clone();
-    let mut copy = two["assistants"][1].clone();
-    copy["id"] = json!("tr2");
-    two["assistants"].as_array_mut().unwrap().push(copy);
-    let mut one = save(&rig, two).await.unwrap();
-    one["assistants"].as_array_mut().unwrap().remove(1);
-    let one = save(&rig, one).await.unwrap();
-    assert_eq!(covers(&rig), 1);
-    let mut none = one;
-    none["assistants"].as_array_mut().unwrap().pop();
-    save(&rig, none).await.unwrap();
-    assert_eq!(covers(&rig), 0);
-    assert_eq!(code(assistants::cover(&rig.app, image).await), Code::ChatNotFound);
     assert_eq!(code(assistants::cover(&rig.app, "../assistants.json".into()).await), Code::ChatNotFound);
 }
 
@@ -84,4 +82,47 @@ async fn a_save_that_fails_says_so_and_a_damaged_file_is_kept() {
     assert_eq!(v["assistants"].as_array().unwrap().len(), 1);
     save(&rig, json!({})).await.unwrap();
     assert!(std::fs::read_to_string(v["damaged"].as_str().unwrap()).unwrap().contains("by hand"));
+}
+
+/// The damaged file is the only one that names the pictures, and the user may repair it days later.
+#[tokio::test]
+async fn pictures_outlast_a_damaged_file() {
+    let rig = rig();
+    let path = rig.dir.path().join("chat/assistants.json");
+    let (saved, names) = with_pictures(&rig, &[b"one", b"two"]).await;
+    let good = std::fs::read(&path).unwrap();
+    std::fs::write(&path, &good[..good.len() - 5]).unwrap();
+    let v = assistants::read(&rig.app).await.unwrap();
+    save(&rig, json!({})).await.unwrap();
+    restart(&rig).await;
+    // repaired and put back
+    std::fs::remove_file(v["damaged"].as_str().unwrap()).unwrap();
+    std::fs::write(&path, &good).unwrap();
+    assert_eq!(restart(&rig).await, saved);
+    for (name, bytes) in names.iter().zip([b"one", b"two"]) {
+        assert_eq!(assistants::cover(&rig.app, name.clone()).await.unwrap(), bytes);
+    }
+}
+
+/// Undo is a save of what was there before. Only the next start removes the picture of an assistant that is gone.
+#[tokio::test]
+async fn an_assistant_comes_back_with_its_picture_until_the_next_start() {
+    let rig = rig();
+    let (before, names) = with_pictures(&rig, &[b"gone", b"shared", b"shared"]).await;
+    assert_eq!(names[1], names[2]);
+    let foreign = rig.dir.path().join("chat/covers/holiday.png");
+    std::fs::write(&foreign, b"mine").unwrap();
+    let mut after = before.clone();
+    after["assistants"].as_array_mut().unwrap().drain(1..3); // the first, and one of the two that share
+    save(&rig, after.clone()).await.unwrap();
+    assistants::read(&rig.app).await.unwrap();
+    save(&rig, before.clone()).await.unwrap();
+    assert_eq!(restart(&rig).await, before);
+    assert_eq!(assistants::cover(&rig.app, names[0].clone()).await.unwrap(), b"gone");
+
+    save(&rig, after).await.unwrap();
+    restart(&rig).await;
+    assert_eq!(code(assistants::cover(&rig.app, names[0].clone()).await), Code::ChatNotFound);
+    assert_eq!(assistants::cover(&rig.app, names[1].clone()).await.unwrap(), b"shared");
+    assert!(foreign.exists(), "a file of the user is left alone");
 }
