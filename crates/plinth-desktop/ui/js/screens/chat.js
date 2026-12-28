@@ -790,8 +790,8 @@ function startNew(temporary) {
 export function clearChat() { startNew(false); }
 
 /** Sends to the open conversation. False when it cannot be sent now; the draft is then still there. */
-export async function send(text, files = [], typed = true, target = targets.pickOf(S.chat)) {
-  const c = S.chat;
+export async function send(text, files = [], typed = true) {
+  const c = S.chat, target = targets.pickOf(c);
   if ((!text.trim() && !files.length) || attachBlocked(c) || !sendable(c)) return false;
   c.launchError = null;
   return chats.send(c, text, files, typed, target);
@@ -1068,7 +1068,9 @@ export const actions = {
     Object.assign(c, { draft: '', attachments: [], attachError: null });
     if (box) box.value = '';
     refreshAttachments(c);
-    const request = send(text, files, true, target);
+    c.launchError = null;
+    // everything was checked with the words still there; from here only chats.js decides, and it gives them back
+    const request = chats.send(c, text, files, true, target);
     toEnd();
     $('#chat-in')?.focus();
     await request;

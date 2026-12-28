@@ -934,6 +934,24 @@ test('a draft that is emptied follows again, and one that failed keeps its targe
   assert.equal(h.calls('chats_create').at(-1).target.kind, 'service');
 });
 
+test('a draft for the service is sent also when the usual target is a model that does not run', async () => {
+  await service();
+  await pick('chat-pick-service');
+  await act('chats-new');
+  h.type('for the service');
+  await open(TARGET(0));
+  await pick('chat-pick-running');
+  S.instance = { state: 'stopped' };
+  chat.update('instance');
+  await act('chats-new');
+  S.chat.attachments = [{ kind: 'text', name: 'a.txt', size: 1, mime: 'text/plain', url: 'data:text/plain;base64,YQ==' }];
+  chat.render();
+  assert.equal(why(), null);
+  await act('chat-send');
+  assert.equal(h.calls('chats_create').at(-1)?.target.kind, 'service');
+  assert.deepEqual([h.calls('chats_send').at(-1).content, h.calls('chats_send').at(-1).files.length], ['for the service', 1]);
+});
+
 test('a draft that was begun with no model running can use the one that is started', async () => {
   S.instance = { state: 'stopped' };
   await act('chats-new');
