@@ -2215,7 +2215,7 @@ mod tests {
         p.build.root = root.clone();
         p.build.bin_dir = root.clone();
         p.build.server_exe = exe;
-        let card = GpuFacts { name: "RTX 4080 SUPER".into(), vendor: GpuVendor::Nvidia, vram_total_mib: 32_760, vram_free_mib: Some(31_000), compute_capability: Some((8, 9)), driver_version: Some("617.42".into()) };
+        let card = GpuFacts { name: "RTX 4080 SUPER".into(), vendor: GpuVendor::Nvidia, vram_total_mib: 32_760, vram_free_mib: Some(31_000), compute_capability: Some((8, 9)), driver_version: Some("617.42".into()), uuid: None };
         let hw = HardwareFacts { gpus: vec![card], ram_total_bytes: 137 << 30, ram_free_bytes: Some(100 << 30) };
         let lib = Library::new(t.path().join("lib"));
         let dl: Arc<dyn Downloader> = Arc::new(crate::download::RuntimeDownloader::new(lib.root()).unwrap());
