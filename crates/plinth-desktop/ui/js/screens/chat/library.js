@@ -30,6 +30,7 @@ const matches = (a, words) => !words || `${nameOf(a)}\n${a.system_prompt || ''}`
 
 const chosenId = (v) => chats.settingsOf(v).assistant?.id ?? null;
 async function use(v, a) {
+  targets.hold(v);
   const done = chats.assist(v, a);
   const kept = a.model && targets.useModel(v, a.model) === false;
   await done;

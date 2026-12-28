@@ -7,7 +7,7 @@ import { chatPage, gate } from './chat-harness.mjs';
 
 const h = await chatPage();
 const { S, chat, chats, fake, $, settle, act } = h;
-const assistants = await h.load('screens/chat/assistants.js');
+const assistants = await h.load('screens/chat/assistants.js'), targets = await h.load('screens/chat/targets.js');
 const TRANSLATE = { id: 't', name: 'Translate', system_prompt: 'Translate {text} to English.', params: { temperature: 0.3 }, cover: 'tide' };
 const CODE = { id: 'c', name: 'Code', system_prompt: 'Write code.', params: { thinking: true }, cover: 'orbit' };
 const PLAIN = { id: 'plain', name: '', system_prompt: '', params: {}, cover: 'dawn' };
@@ -17,6 +17,7 @@ beforeEach(async () => {
   S.settings = {};
   await assistants.again();
   chats.start();
+  Object.assign(S.chat, { draft: '', attachments: [], pick: null });
   chats.dropSettings(S.chat);
   await settle();
 });
@@ -158,4 +159,87 @@ test('a conversation keeps its model when that of the assistant does not run, an
   await act('assistant-use', button('t'));
   assert.match(said(), /Other-9B, meant for 'Translate', is not running\. The current model stays/);
   assert.deepEqual([c.target, c.settings.assistant.id, h.calls('instance_start').length + h.calls('prepare_run').length], [before, 't', 0]);
+});
+
+test('the way back after another assistant is gone once the options were saved again', async () => {
+  const c = await h.open([['q', 'a']], { settings: { system_prompt: 'Typed by hand.', params: {} } });
+  await act('assistant-use', button('c'));
+  const entry = chats.undos.at(-1);
+  assert.match($('#chat-undos').textContent, /Changed to 'Code'/);
+  await chats.configure(S.chat, { ...chats.settingsOf(S.chat), params: { temperature: 0.8 } });
+  await settle();
+  assert.equal(chats.undos.includes(entry), false);
+  assert.doesNotMatch($('#chat-undos').textContent, /Changed to 'Code'/);
+  assert.deepEqual(c.settings.params, { temperature: 0.8 });
+});
+
+/** What the last message really went out with: the model, the assistant, the prompt and the parameters. */
+function wentOut() {
+  const sent = h.calls('chats_send').at(-1), made = h.calls('chats_create').at(-1), c = fake.conversations.get(sent.id);
+  assert.deepEqual(c.settings, made.settings);
+  return [c.target.model, c.settings.assistant.id, c.settings.system_prompt, c.settings.params];
+}
+const T = ['r/m.gguf', 't', TRANSLATE.system_prompt, TRANSLATE.params], C = ['cloud-code', 'c', CODE.system_prompt, CODE.params];
+const FILE = { name: 'a.txt', mime: 'text/plain', size: 2, kind: 'text', url: 'data:text/plain;base64,aGk=' };
+/** Translate runs on this PC and is the default; Code is for the service. */
+const twoModels = async () => {
+  fake.service = { baseUrl: 'https://h.example/v1', model: 'gpt', keyRef: 'k' };
+  await targets.readService();
+  await assistants.save((all) => { all.assistants[1].model = { kind: 'local', model: 'r/m.gguf' }; all.assistants[2].model = { kind: 'service', host: 'h.example', model: 'cloud-code' }; all.default = 't'; });
+  await settle();
+  assert.equal(targets.targetOf(S.chat).model, 'r/m.gguf');
+};
+const otherDefault = async () => { await assistants.save((all) => { all.default = 'c'; }); await settle(); };
+const press = async () => { void chat.actions['chat-send']($('#chat-send')); await settle(); };
+
+test('a draft with words goes out as it was begun, also when another assistant becomes the default', async () => {
+  await twoModels();
+  h.type('hello');
+  await otherDefault();
+  assert.equal(chats.settingsOf(S.chat).assistant.id, 't', 'the page shows it too');
+  await press();
+  assert.deepEqual(wentOut(), T);
+});
+
+test('so does a draft with only a file', async () => {
+  await twoModels();
+  S.chat.attachments = [FILE];
+  chats.changed();
+  await settle();
+  await otherDefault();
+  await press();
+  assert.deepEqual(wentOut(), T);
+});
+
+test('a new conversation that nobody has touched takes all of the new default, its model too', async () => {
+  await twoModels();
+  await otherDefault();
+  assert.deepEqual([chats.settingsOf(S.chat).assistant.id, targets.targetOf(S.chat).model], ['c', 'cloud-code']);
+  await h.say('hello');
+  assert.deepEqual(wentOut(), C);
+  // a draft that was emptied follows again
+  await act('chats-new');
+  h.type('x');
+  h.type('');
+  await assistants.save((all) => { all.default = 't'; });
+  await h.say('hello');
+  assert.deepEqual(wentOut(), T);
+});
+
+test('a model or an assistant that was picked by hand stays, whatever becomes the default', async () => {
+  await twoModels();
+  targets.pickService(S.chat, 'by-hand');
+  await settle();
+  await otherDefault();
+  await h.say('hello');
+  assert.deepEqual(wentOut(), ['by-hand', ...T.slice(1)]);
+  // an assistant without a model of its own keeps the one that was shown
+  await assistants.save((all) => { all.default = 't'; delete all.assistants[2].model; });
+  await act('chats-new');
+  assert.equal(targets.targetOf(S.chat).model, 'r/m.gguf');
+  await act('assistant-use', button('c'));
+  await assistants.save((all) => { all.default = 'plain'; all.assistants[0].model = { kind: 'service', host: 'h.example', model: 'cloud-plain' }; });
+  await settle();
+  await h.say('hello');
+  assert.deepEqual(wentOut(), ['r/m.gguf', ...C.slice(1)]);
 });

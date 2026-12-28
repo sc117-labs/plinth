@@ -8,7 +8,7 @@ import { S, running, subscribe } from '../../store.js';
 import { t } from '../../i18n.js';
 import { libraryIdentity, quantOf } from '../../modelidentity.js';
 import { mainEntries, startFile } from '../assets.js';
-import { begun, choose, changed, chosen, isSaving } from './chats.js';
+import { settled, settingsOf, choose, changed, chosen, isSaving } from './chats.js';
 import * as assistants from './assistants.js';
 
 /* ---------- the cloud service ---------- */
@@ -96,10 +96,10 @@ export function useModel(v, model) {
   v.choices++;
   return choose(v, pick);
 }
-/** What a new conversation begins with: the model of the assistant that is the default, or the kind that was picked last, by hand, in any
- *  conversation. */
-function usual() {
-  const own = pickFor(assistants.usual()?.model);
+/** What a new conversation begins with: the model of its assistant, which is the default one until something is chosen, or the kind that
+ *  was picked last, by hand, in any conversation. */
+function usual(v) {
+  const own = pickFor(modelOf(v));
   if (own) return own;
   const last = S.settings?.chat_target;
   if (last?.kind !== 'service' || !['ready', 'unknown'].includes(service.state)) return localPick();
@@ -107,16 +107,23 @@ function usual() {
   if (service.state === 'unknown') return last;
   return servicePick(last.key_ref === service.ref ? last.model : null);
 }
+const modelOf = (v) => assistants.find(settingsOf(v).assistant?.id)?.model;
+/** Whether what it begins with can be known by now; before that nothing is fixed. */
+const known = (v) => assistants.lib.state !== 'unknown' && !(service.state === 'unknown' && modelOf(v)?.kind === 'service');
 /**
  * Where a conversation that is not made yet goes: what was chosen for it, or else the usual. With the first word or file the usual target is
  * fixed for it, so what is chosen in another conversation or saved in the settings later does not send this draft somewhere else. An
  * emptied one follows again. When no model ran, only "on this PC" is fixed.
  */
 export function pickOf(v) {
-  if (!v.pick && !begun(v) && !v.sending) v.pinned = null;
-  const pick = v.pick || (begun(v) || v.sending ? v.pinned ||= usual() : usual());
+  if (!settled(v)) v.pinned = null;
+  const pick = v.pick || v.pinned || usual(v);
+  if (settled(v) && known(v)) v.pinned = pick;
   return pick.kind === 'local' && pick.model == null ? localPick() : pick;
 }
+
+/** Fixes the model that is shown, before somebody chooses an assistant that may have none of its own. */
+export function hold(v) { if (v.cid == null && known(v)) v.pinned = pickOf(v); }
 
 /** `{ kind, model, host }` as the page shows it, or null when nothing is chosen. */
 export function targetOf(v) {

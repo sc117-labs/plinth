@@ -26,7 +26,7 @@ export const blank = (temporary = false) => ({
   cid: null, meta: null, temporary, version: 0, messages: [], summary: null, draft: '', attachments: [], attachError: null,
   busy: false, id: null, sending: false, compacting: null, compact: null, unsaved: null, error: null, stats: null, early: [],
   loading: null, loaded: true, from: null, doing: null, editing: null, edits: new Map(),
-  pick: null, pinned: null, choices: 0, choosing: null, want: null, launchError: null,
+  pick: null, pinned: null, began: null, choices: 0, choosing: null, want: null, launchError: null,
   settings: null, settingsError: null, configuring: null,
 });
 
@@ -224,6 +224,8 @@ let unmade = S.chat;
 export const unsent = [];
 /** Whether something is written or attached that is not sent yet. */
 export const begun = (v) => !!(v.draft || v.attachments?.length || v.reading?.());
+/** Whether a new conversation keeps what it shows: something is in it, or an assistant, options or a model were chosen by hand. */
+export const settled = (v) => !!(begun(v) || v.sending || v.pick || v.settings);
 function sent(v) { const i = unsent.indexOf(v); if (i >= 0) unsent.splice(i, 1); }
 function leave() {
   if (S.chat.cid != null || S.chat.sending) return;
@@ -252,7 +254,7 @@ export function start(temporary = false) {
   unmade = kept;
   kept.temporary = temporary;
   if (!kept.draft) kept.error = null; // with a draft it says why that was not sent
-  if (!begun(kept)) kept.pick = null; // nothing is begun with that model
+  if (!begun(kept) && !kept.settings) kept.pick = null; // nothing is begun with that model
   S.chat = kept;
   moves++;
   changed();
@@ -430,19 +432,24 @@ export function choose(v, pick) {
 
 /** What goes along with the messages of a conversation: `{ system_prompt?, params, assistant? }`. What is not saved yet counts, for the page
  *  shows it. One without `params` is from before there were any, and the backend goes on with those of the settings. A new one begins with
- *  the assistant that is the default. */
+ *  the assistant that is the default, and keeps that one from the first word on: another default is for others. */
 export function settingsOf(v) {
   const own = v.settings || v.meta?.settings;
   if (own?.params) return own;
-  const usual = v.cid == null && !own && assistants.usual();
-  if (usual) return assistants.templateOf(usual);
+  if (v.cid == null && !own) {
+    if (!settled(v)) v.began = null;
+    const usual = assistants.usual(), began = v.began || (usual && assistants.templateOf(usual));
+    if (settled(v)) v.began = began;
+    if (began) return began;
+  }
   const { max_tokens, thinking } = S.settings?.chat || {};
   return { ...own, params: { ...(max_tokens == null ? {} : { max_tokens }), ...(thinking == null ? {} : { thinking }) } };
 }
 /** Gives a conversation other options, all of them at once. The last ones count. One that is not made yet is made with them. Resolves to
  *  whether they are saved; if not they stay in `v.settings`, and nothing is sent before they are saved or given up. */
 export function configure(v, settings) {
-  Object.assign(v, { settings, settingsError: null });
+  for (const entry of undos.filter((u) => u.options === v)) expire(entry); // it would take these back as well
+  Object.assign(v, { settings, settingsError: null, given: settings });
   if (v.cid == null) { changed(); return Promise.resolve(true); }
   v.configuring ||= (async () => {
     while (v.settings && !v.settingsError) {
@@ -461,13 +468,14 @@ export function configure(v, settings) {
   changed();
   return v.configuring;
 }
-/** Gives a conversation what an assistant has, all of it. A prompt that is in no assistant is not lost: it can be brought back. */
+/** Gives a conversation what an assistant has, all of it. A prompt that is in no assistant is not lost: it can be brought back, until the
+ *  options are saved again. */
 export async function assist(v, a) {
   const before = settingsOf(v), prompt = before.system_prompt?.trim();
   assistants.remember(a.id);
-  const done = await configure(v, assistants.templateOf(a));
-  if (!done || !prompt || assistants.lib.assistants.some((x) => x.system_prompt?.trim() === prompt)) return done;
-  const entry = { key: `s${++swaps}`, text: () => t('chats.assistant_chosen', { name: assistants.nameOf(a) }), undo: () => once(entry, async () => { if (!v.gone && !await configure(v, before)) throw Object.assign(new Error(), v.settingsError); }) };
+  const own = assistants.templateOf(a), done = await configure(v, own);
+  if (!done || v.given !== own || !prompt || assistants.lib.assistants.some((x) => x.system_prompt?.trim() === prompt)) return done;
+  const entry = { key: `s${++swaps}`, options: v, text: () => t('chats.assistant_chosen', { name: assistants.nameOf(a) }), undo: () => once(entry, async () => { if (!v.gone && !await configure(v, before)) throw Object.assign(new Error(), v.settingsError); }) };
   offer(entry, 10_000);
   changed();
   return done;
@@ -541,15 +549,15 @@ const wire = (a) => (a.message != null && a.hash
  * again and its words and files are back in the composer. `typed` is false for an example: nobody wrote it, so it does not
  * come back in front of what is there.
  */
-export async function send(v, text, files = [], typed = true, target = { kind: 'local' }) {
+export async function send(v, text, files = [], typed = true, target = { kind: 'local' }, settings = settingsOf(v)) {
   const undone = () => {
     if (!typed) return;
     v.draft = v.draft ? `${text}\n\n${v.draft}` : text;
     v.attachments = [...files, ...(v.attachments || [])];
   };
   let went = false;
-  const { pick } = v, settings = settingsOf(v);
-  if (v.cid == null) v.pinned = target; // also when it comes back into the composer
+  const { pick } = v;
+  if (v.cid == null) Object.assign(v, { pinned: target, began: settings }); // also when it comes back into the composer
   const done = await asking(v, () => {
     if (v.gone) return false;
     went = true;
@@ -769,7 +777,7 @@ async function ask(v, command, { user = null, beside = [], besideUser = [], word
       // it was only made for this message, and an empty conversation in the list helps nobody
       const cid = v.cid;
       forget(cid);
-      Object.assign(v, { settings: v.settings || v.meta?.settings, cid: null, meta: null, version: 0, made: false, gone: false });
+      Object.assign(v, { began: v.settings || v.meta?.settings, settings: null, cid: null, meta: null, version: 0, made: false, gone: false });
       void api.chatsDelete(cid).catch(() => {});
     } else if (e.code === 'chat_changed') { lost = false; await reread(v); }
     if (v.cid == null) keep(v);

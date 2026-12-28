@@ -1074,13 +1074,13 @@ export const actions = {
     if (!text.trim() && !files.length) return bad(box);
     // the button says no with a shake; the reason stands above the composer
     if (!sendable(c)) { bad(b); return; }
-    const target = targets.pickOf(c); // the one that is shown; an empty composer would follow the usual one again
+    const target = targets.pickOf(c), settings = chats.settingsOf(c); // what is shown; an empty composer would follow the usual again
     Object.assign(c, { draft: '', attachments: [], attachError: null });
     if (box) box.value = '';
     refreshAttachments(c);
     c.launchError = null;
     // everything was checked with the words still there; from here only chats.js decides, and it gives them back
-    const request = chats.send(c, text, files, true, target);
+    const request = chats.send(c, text, files, true, target, settings);
     toEnd();
     $('#chat-in')?.focus();
     await request;
