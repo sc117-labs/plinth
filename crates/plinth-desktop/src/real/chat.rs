@@ -161,10 +161,10 @@ impl GenClock {
         }
     }
 
-    /// Seconds since the first chunk, never below the time one chunk takes to emit (the floor the old code used).
+    /// Seconds from the first chunk to `end`, never below the time one chunk takes to emit (the floor the old code used).
     /// With no chunk at all there is no generation to time, and the caller reports no speed.
-    fn secs(&self) -> f64 {
-        self.first.map(|f| f.elapsed().as_secs_f64()).unwrap_or(0.0).max(0.001)
+    fn secs(&self, end: Instant) -> f64 {
+        self.first.map(|f| end.saturating_duration_since(f).as_secs_f64()).unwrap_or(0.0).max(0.001)
     }
 
     pub(super) fn any(&self) -> bool {
@@ -173,8 +173,8 @@ impl GenClock {
 
     /// Tokens over the generation time. The live figure counts answer chunks (the only count known mid-stream);
     /// the final figure uses the engine's `completion_tokens` total when it sent one, over the same clock.
-    pub(super) fn speed(&self, tokens: u64) -> f64 {
-        tokens as f64 / self.secs()
+    pub(super) fn speed(&self, tokens: u64, end: Instant) -> f64 {
+        tokens as f64 / self.secs(end)
     }
 
     /// Milliseconds from `started` to the first chunk, if one came.
@@ -442,10 +442,10 @@ mod tests {
         c.note(true, false); // a thinking chunk, no answer yet
         c.first = Some(Instant::now() - std::time::Duration::from_millis(2000));
         // the old code never set `first` here and divided the usage total by the 1 ms floor (x1000)
-        let secs = c.secs();
+        let secs = c.secs(Instant::now());
         assert!(secs >= 2.0, "the clock must run from the first thinking chunk, not the floor: {secs}");
         let total = 50u64; // what the engine would report as completion_tokens for a thinking-only turn
-        let s = c.speed(total);
+        let s = c.speed(total, Instant::now());
         assert!(s < 100.0, "50 thinking tokens over 2 s is 25 tok/s, not thousands: {s}");
         assert_eq!(c.thinking_chunks, 1);
         assert_eq!(c.content_chunks, 0);
@@ -478,7 +478,7 @@ mod tests {
         c.first = Some(Instant::now() - std::time::Duration::from_millis(1000));
         // 30 completion tokens (thinking + answer) over the 1 s the generation took: the numerator and the clock
         // now describe the same span, so the figure is the engine's own generation pace.
-        let s = c.speed(30);
+        let s = c.speed(30, Instant::now());
         assert!((25.0..=35.0).contains(&s), "expected about 30 tok/s, got {s}");
     }
 

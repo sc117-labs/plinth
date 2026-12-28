@@ -184,6 +184,19 @@ pub(super) async fn asked(stop: &mut watch::Receiver<bool>) {
     let _ = stop.wait_for(|s| *s).await;
 }
 
+/// The finish reason of an event. Some services send an empty one with every piece.
+pub(super) fn finish_reason(v: &Value) -> Option<&str> {
+    v["choices"][0]["finish_reason"].as_str().filter(|r| !r.is_empty())
+}
+
+/// Resolves when `tail` has passed since the finish reason came. Never without one.
+pub(super) async fn passed(finished: Option<Instant>, tail: Duration) {
+    match finished {
+        Some(at) => tokio::time::sleep_until((at + tail).into()).await,
+        None => std::future::pending().await,
+    }
+}
+
 /// Checks a turn, saves it and starts it. An error means that nothing was saved and nothing was sent. The answer names the
 /// request (`chat_cancel`), the messages that were made and the new version; the rest comes as `chat://delta`.
 pub(super) async fn start(app: &Arc<App>, page: Page, turn: Ask) -> Result<Value, Coded> {
@@ -240,6 +253,7 @@ pub(super) async fn start(app: &Arc<App>, page: Page, turn: Ask) -> Result<Value
         chunks: 0,
         model: None,
         finish_reason: None,
+        finished: None,
     };
     tokio::spawn(reply.run(saved.request, stop));
     Ok(answer)
@@ -338,6 +352,10 @@ impl End {
         End { status: Status::Failed, error: Some(error) }
     }
 
+    fn done() -> End {
+        End { status: Status::Done, error: None }
+    }
+
     fn stopped() -> End {
         End { status: Status::Stopped, error: None }
     }
@@ -367,6 +385,8 @@ struct Reply {
     chunks: u64,
     model: Option<String>,
     finish_reason: Option<String>,
+    /// When the finish reason came. The reply is complete then; only figures can follow.
+    finished: Option<Instant>,
 }
 
 impl Reply {
@@ -429,15 +449,17 @@ impl Reply {
         loop {
             let chunk = tokio::select! {
                 biased;
-                _ = asked(stop) => return End::stopped(),
+                _ = asked(stop) => return self.halted(),
                 next = stream.next() => match next {
                     Some(Ok(chunk)) => chunk,
                     // the reply was complete; only the end of the stream is missing
-                    _ if self.finish_reason.is_some() => return End { status: Status::Done, error: None },
+                    _ if self.finished.is_some() => return End::done(),
                     Some(Err(e)) => return self.cut_off(Some(e)),
                     None if events => return self.cut_off(None),
                     None => return self.unreadable(),
                 },
+                // after the stream, so what has arrived by then still counts
+                _ = passed(self.finished, self.app.chats.tail) => return End::done(),
                 // two empty strings: write what still waits
                 _ = tokio::time::sleep(QUIET), if self.unwritten => Default::default(),
             };
@@ -445,7 +467,7 @@ impl Reply {
             for data in lines.feed(&chunk) {
                 events = true;
                 if data == "[DONE]" {
-                    end = Some(End { status: Status::Done, error: None });
+                    end = Some(End::done());
                     break;
                 }
                 let Ok(v) = serde_json::from_str::<Value>(&data) else { continue };
@@ -474,7 +496,7 @@ impl Reply {
                     drop(stream);
                     let _ = write.await;
                     self.tell(thinking, content);
-                    return End::stopped();
+                    return self.halted();
                 }
                 written = &mut write => written.unwrap_or(Err(Error::Database(0))),
             };
@@ -500,8 +522,9 @@ impl Reply {
         self.chunks += !delta.is_empty() as u64;
         thinking.push_str(think);
         content.push_str(delta);
-        if let Some(r) = v["choices"][0]["finish_reason"].as_str() {
+        if let Some(r) = finish_reason(v) {
             self.finish_reason = Some(r.to_string());
+            self.finished.get_or_insert_with(Instant::now);
         }
         if let (Route::Cloud { .. }, Some(m)) = (&self.route, v["model"].as_str().filter(|m| !m.is_empty())) {
             self.model = Some(m.to_string());
@@ -536,7 +559,7 @@ impl Reply {
         // a chunk is a token for the engines of this PC; what a chunk of a service holds is not known
         if let Route::Local(inst) = &self.route {
             event["tokens"] = json!(self.chunks);
-            event["tok_s"] = json!(self.clock.speed(self.chunks));
+            event["tok_s"] = json!(self.clock.speed(self.chunks, Instant::now()));
             event["vram_mb"] = json!(inst.vram_mb);
         }
         self.at.0 += thinking.encode_utf16().count();
@@ -550,6 +573,11 @@ impl Reply {
         json!({ "id": self.held.request, "conversation": self.conversation, "reply": self.id, "elapsed_ms": self.started.elapsed().as_millis() as u64 })
     }
 
+    /// How a stop ends the reply: one that is complete is not cut short by it.
+    fn halted(&self) -> End {
+        if self.finished.is_some() { End::done() } else { End::stopped() }
+    }
+
     fn cut_off(&self, e: Option<reqwest::Error>) -> End {
         End { status: Status::Interrupted, error: Some(self.route.cut(e, &*self.page.log)) }
     }
@@ -561,11 +589,13 @@ impl Reply {
 
     /// The figures of the reply: saved with it, and told once at the end. What nobody measured is null.
     fn figures(&self) -> Value {
-        let mut v = json!({ "elapsed_ms": self.started.elapsed().as_millis() as u64 });
+        // the wait for what may follow a complete reply is no part of its time
+        let end = self.finished.unwrap_or_else(Instant::now);
+        let mut v = json!({ "elapsed_ms": (end - self.started).as_millis() as u64 });
         let local = matches!(self.route, Route::Local(_));
         let tokens = self.completion.or(local.then_some(self.chunks));
         v["tokens"] = json!(tokens);
-        v["tok_s"] = json!(tokens.filter(|_| self.clock.any()).map(|n| self.clock.speed(n)));
+        v["tok_s"] = json!(tokens.filter(|_| self.clock.any()).map(|n| self.clock.speed(n, end)));
         if let Route::Local(inst) = &self.route {
             v["vram_mb"] = json!(inst.vram_mb);
         }

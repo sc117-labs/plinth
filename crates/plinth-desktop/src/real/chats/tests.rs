@@ -469,6 +469,95 @@ async fn a_stop_ends_one_of_two_turns_and_late_words_change_nothing() {
     assert!(rig.events.try_recv().is_err(), "a turn ends once");
 }
 
+impl Conn {
+    async fn finish(&mut self, last: &str) {
+        self.raw(&format!("data: {}\n\n", json!({ "choices": [{ "delta": { "content": last }, "finish_reason": "stop" }] }))).await;
+    }
+}
+
+/// Some services say why they finished and then nothing more, with the connection open.
+#[tokio::test]
+async fn a_complete_reply_ends_without_the_rest_of_the_stream() {
+    let (mut rig, server) = (rig_with(|app| app.chats.tail = Duration::from_millis(50)), Server::new().await);
+    rig.use_service(format!("http://{}", server.addr));
+    let (id, version) = rig.create(pick(None)).await;
+    let t = rig.send(id, None, version, "hello").await;
+    let mut conn = server.next().await;
+    conn.begin().await;
+    conn.say(json!({ "content": "all " })).await;
+    conn.finish("of it").await;
+    let done = rig.done(&t["request"]).await;
+    assert_eq!((&done["status"], &done["finish_reason"], &done["error"], &done["cancelled"]), (&json!("done"), &json!("stop"), &Value::Null, &Value::Null));
+    let reply = rig.thread(id).await.pop().unwrap();
+    assert_eq!((&reply["status"], &reply["content"], &reply["finish_reason"]), (&json!("done"), &json!("all of it"), &json!("stop")));
+    conn.closed().await;
+    server.nobody_comes().await;
+}
+
+/// The usage comes on its own after the finish reason, from a service as from an engine of this PC. `[DONE]` ends the wait: here it would
+/// outlast the test.
+#[tokio::test]
+async fn the_usage_that_comes_after_the_finish_reason_counts() {
+    let (mut rig, server) = (rig_with(|app| app.chats.tail = SOON * 60), Server::new().await);
+    rig.use_service(format!("http://{}", server.addr));
+    rig.run_local(&server, "llama_cpp");
+    for target in [pick(None), Some(Pick::Local {})] {
+        let local = matches!(target, Some(Pick::Local {}));
+        let (id, version) = rig.create(target).await;
+        let asked = std::time::Instant::now();
+        let t = rig.send(id, None, version, "hello").await;
+        let mut conn = if local { server.next_local().await } else { server.next().await };
+        conn.begin().await;
+        conn.finish("all").await;
+        assert_eq!(rig.event().await.1["delta"], "all");
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        conn.raw(&format!("data: {}\n\ndata: [DONE]\n\n", json!({ "choices": [], "usage": { "prompt_tokens": 3, "completion_tokens": 4 } }))).await;
+        let done = rig.done(&t["request"]).await;
+        assert_eq!((&done["status"], &done["finish_reason"], &done["total_tokens"]), (&json!("done"), &json!("stop"), &json!(7)), "local: {local}");
+        // the wait is neither in the time of the reply nor in its speed
+        let (all, writing) = (done["elapsed_ms"].as_f64().unwrap(), 4000.0 / done["tok_s"].as_f64().unwrap());
+        assert!(all.max(writing) + 1000.0 <= asked.elapsed().as_secs_f64() * 1000.0, "{all} {writing}");
+        assert_eq!(rig.thread(id).await[1]["usage"]["completion_tokens"], 4);
+        conn.closed().await;
+    }
+}
+
+#[tokio::test]
+async fn a_stop_after_the_finish_reason_leaves_the_reply_complete() {
+    let (mut rig, server) = (rig_with(|app| app.chats.tail = SOON * 60), Server::new().await);
+    rig.use_service(format!("http://{}", server.addr));
+    let (id, version) = rig.create(pick(None)).await;
+    let t = rig.send(id, None, version, "hello").await;
+    let mut conn = server.next().await;
+    conn.begin().await;
+    conn.finish("all").await;
+    assert_eq!(rig.event().await.1["delta"], "all");
+    assert!(rig.app.chats.stop(t["request"].as_str().unwrap()));
+    let done = rig.done(&t["request"]).await;
+    assert_eq!((&done["status"], &done["cancelled"]), (&json!("done"), &Value::Null));
+    conn.closed().await;
+}
+
+/// Only a finish reason starts the short wait. An empty one, as some services send with every piece, is none.
+#[tokio::test]
+async fn a_pause_without_a_finish_reason_does_not_end_a_reply() {
+    let (mut rig, server) = (rig_with(|app| app.chats.tail = Duration::ZERO), Server::new().await);
+    rig.use_service(format!("http://{}", server.addr));
+    let (id, version) = rig.create(pick(None)).await;
+    let t = rig.send(id, None, version, "hello").await;
+    let mut conn = server.next().await;
+    conn.begin().await;
+    for word in ["not ", "yet "] {
+        conn.raw(&format!("data: {}\n\n", json!({ "choices": [{ "delta": { "content": word }, "finish_reason": "" }] }))).await;
+        assert_eq!(rig.event().await.1["delta"], word);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    drop(conn);
+    let done = rig.done(&t["request"]).await;
+    assert_eq!((&done["status"], &done["finish_reason"], &done["error"]["code"]), (&json!("interrupted"), &Value::Null, &json!("chat_service_cut")));
+    assert_eq!(rig.thread(id).await[1]["content"], "not yet ");
+}
+
 #[tokio::test]
 async fn nothing_is_sent_a_second_time() {
     let (mut rig, server) = (rig(), Server::new().await);

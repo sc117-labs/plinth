@@ -200,6 +200,9 @@ are the host's, and an unknown field is refused. An error is the coded JSON of e
   delta }`, the place of these words in the reply, counted like the `length` of a JavaScript string. The last one has `done: true`,
   `status` (`done`, `stopped`, `failed`, `interrupted`, `refused`), the new `version`, `finish_reason`, `sent`, the figures (null when
   nobody measured them), and `error` or `cancelled` when that applies. Only `sent: false` means that nothing left this PC.
+- A reply is complete with its finish reason. The usage and `[DONE]` may still follow, for five seconds; then the turn ends as `done` and
+  the connection is dropped, for some services send neither. A stop in that time gives `done` as well. `elapsed_ms` and `tok_s` do not
+  count the wait. Without a finish reason nothing is cut short.
 - Listen all the time. An event can come before the answer of its command, or while `chats_get` is loading: keep it until the answer is
   there, then apply what is at or after the length the reply already has.
 - When the end of a reply cannot be saved, the last event has `save_error` and no `version`, and the conversation stays busy

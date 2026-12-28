@@ -24,6 +24,8 @@ use std::{
 use tauri::{AppHandle, Emitter};
 use tokio::sync::watch;
 
+/// How long the usage and `[DONE]` may take after a finish reason. Some services send neither and leave the connection open.
+const TAIL: Duration = Duration::from_secs(5);
 /// How long a deletion can be undone.
 const UNDO: Duration = Duration::from_secs(10);
 /// How long a purge that failed waits before it tries again.
@@ -42,6 +44,7 @@ pub struct Chats {
     /// How many turns there are, for `close` to wait on.
     count: watch::Sender<usize>,
     undo: Duration,
+    tail: Duration,
     /// What the tests use instead of the Credential Manager. Without one there is no service.
     #[cfg(test)]
     service: Mutex<Option<cloud::Service>>,
@@ -94,6 +97,7 @@ impl Chats {
             turns: Mutex::default(),
             count: watch::Sender::new(0),
             undo: UNDO,
+            tail: TAIL,
             #[cfg(test)]
             service: Mutex::default(),
             #[cfg(test)]

@@ -12,7 +12,7 @@ use super::{
         state::App,
     },
     ask, on,
-    turn::{asked, route, words, Route, Turn},
+    turn::{asked, finish_reason, passed, route, words, Route, Turn},
     Page, TEMPORARY_FROM,
 };
 use futures_util::StreamExt;
@@ -24,7 +24,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::watch;
 
@@ -322,11 +322,16 @@ impl Job {
         let quiet = |_: String| {};
         let mut stream = self.route.send(&self.app, &body, &self.handed, &quiet).await?.bytes_stream();
         let mut lines = SseLines::default();
-        let (mut notes, mut thought, mut events, mut whole) = (String::new(), false, false, false);
+        let (mut notes, mut thought, mut events, mut whole) = (String::new(), false, false, None);
         'answer: loop {
-            let chunk = match stream.next().await {
+            let next = tokio::select! {
+                biased;
+                next = stream.next() => next,
+                _ = passed(whole, self.app.chats.tail) => break,
+            };
+            let chunk = match next {
                 Some(Ok(chunk)) => chunk,
-                _ if whole => break,
+                _ if whole.is_some() => break,
                 Some(Err(e)) => return Err(self.route.cut(Some(e), &quiet)),
                 None if events => return Err(self.route.cut(None, &quiet)),
                 None => return Err(self.route.unreadable(&quiet)),
@@ -346,10 +351,12 @@ impl Job {
                 if notes.len() > LONGEST {
                     return Err(because(Code::ChatCompactLong));
                 }
-                match v["choices"][0]["finish_reason"].as_str() {
+                match finish_reason(&v) {
                     Some("length") if trimmed(without_thinking(&notes)).is_empty() => return Err(because(Code::ChatCompactThinking)),
                     Some("length") => return Err(because(Code::ChatCompactCut)),
-                    Some(_) => whole = true,
+                    Some(_) => {
+                        whole.get_or_insert_with(Instant::now);
+                    }
                     None => {}
                 }
             }

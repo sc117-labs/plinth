@@ -184,6 +184,22 @@ async fn the_notes_take_the_place_of_the_old_messages_in_the_next_request() {
 }
 
 #[tokio::test]
+async fn notes_are_complete_without_the_rest_of_the_stream() {
+    let (mut rig, server) = (rig_with(|app| app.chats.tail = Duration::from_millis(50)), Server::new().await);
+    rig.use_service(format!("http://{}", server.addr));
+    let (id, _) = rig.create(pick(None)).await;
+    let (ids, version) = rig.fill(id, None, &[("q1", Some("a1")), ("q2", Some("a2"))]).await;
+    let t = rig.compact(id, ids[1].1, version, 0).await.unwrap();
+    let mut conn = server.next().await;
+    conn.begin().await;
+    conn.finish("they spoke").await;
+    let (done, _) = rig.compacted(&t["request"]).await;
+    assert_eq!((&done["version"], &done["error"]), (&json!(version + 1), &Value::Null));
+    assert_eq!(cmds::get(&rig.app, id).await.unwrap()["summary"]["content"], "they spoke");
+    conn.closed().await;
+}
+
+#[tokio::test]
 async fn notes_that_are_too_long_together_are_summarized_again() {
     let (mut rig, server) = (rig(), Server::new().await);
     rig.run_local(&server, "llama_cpp");
