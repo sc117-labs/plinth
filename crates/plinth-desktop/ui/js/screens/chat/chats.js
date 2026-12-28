@@ -51,9 +51,6 @@ const coded = (e) => (e?.code ? { code: e.code, params: e.params || {}, next: e.
 /** Whether the backend would refuse another turn: it writes a reply or a summary, or has one that is not saved. */
 const taken = (v) => !!(v.busy || v.sending || v.compacting || v.unsaved);
 export const occupied = (v) => taken(v) || !!v.doing;
-/** Whether nothing may be asked now: also not while the conversation waits for a model, because it still has what it went to before. It is
- *  looked at once more right before a request, for a press can have waited while something else was chosen. */
-const barred = (v) => taken(v) || !!v.want;
 export const isOpen = (cid) => S.chat.cid != null && S.chat.cid === cid;
 
 /* ---------- messages ---------- */
@@ -180,6 +177,18 @@ async function alone(v, run, wait = false) {
     end();
     changed();
   }
+}
+/** Where the page says that a conversation goes, and by which choice; null while it waits for a model or has no target. A choice is the same
+ *  before and after it is saved. */
+function goesTo(v) {
+  const to = v.want ? null : v.pick || (v.cid == null ? v.pinned : v.meta?.target);
+  return to ? JSON.stringify([v.choices, to.kind, to.key_ref ?? to.service_id ?? null, to.model]) : null;
+}
+/** Everything that sends something goes through here. A press goes where the page said at that moment, or nowhere: it can have to wait, and
+ *  when the target is another one by then, whatever changed it, nothing is asked and the person presses once more. */
+function asking(v, run) {
+  const to = goesTo(v);
+  return alone(v, () => (to != null && goesTo(v) === to && !taken(v) ? run() : false));
 }
 const at = (v, id) => (id == null ? -1 : v.messages.findIndex((m) => m.id === id));
 
@@ -485,8 +494,8 @@ export async function send(v, text, files = [], typed = true, target = { kind: '
   let went = false;
   const { pick } = v;
   if (v.cid == null) v.pinned = target; // also when it comes back into the composer
-  const done = await alone(v, () => {
-    if (barred(v) || v.gone) return false;
+  const done = await asking(v, () => {
+    if (v.gone) return false;
     went = true;
     const parent = v.messages.at(-1)?.id ?? null;
     const user = { role: 'user', content: text, done: true, _new: true, ...(files.length ? { attachments: files } : {}) };
@@ -516,9 +525,9 @@ export const questionOf = (v, i) => { let q = i - 1; while (q >= 0 && v.messages
 /** Has a question answered once more. The reply with the id `reply`, the last one when it is not named, stays as another version, with
  *  everything that followed it; the page goes on from the new one. */
 export function again(v, reply = v.messages.at(-1)?.id) {
-  return alone(v, () => {
+  return asking(v, () => {
     const q = questionOf(v, at(v, reply)), question = v.messages[q], old = v.messages[q + 1];
-    if (barred(v) || !old?.done || question?.id == null) return false;
+    if (!old?.done || question?.id == null) return false;
     if (reply !== v.messages.at(-1).id) v.hold = q + 1;
     const rest = v.messages.splice(q + 1);
     v.messages.push(answer());
@@ -529,9 +538,9 @@ export function again(v, reply = v.messages.at(-1)?.id) {
 /** Goes on with the last reply. An engine that can takes up its last word; another one is sent `word`, which is then a message. */
 export function goOn(v, word) {
   const reply = v.messages.at(-1)?.id;
-  return alone(v, () => {
+  return asking(v, () => {
     const last = v.messages.at(-1);
-    if (barred(v) || !last?.done || last.id == null || last.id !== reply) return false;
+    if (!last?.done || last.id == null || last.id !== reply) return false;
     v.messages.push(answer());
     return ask(v, () => api.chatsContinue({ id: v.cid, parent: last.id, version: v.version, content: word }), { word });
   });
@@ -577,9 +586,9 @@ export function endEdit(v) {
 /** Sends the edited text as another version of the message. What followed the old one stays with the old one. */
 export function sendEdit(v) {
   const e = v.editing;
-  return alone(v, () => {
+  return asking(v, () => {
     const i = at(v, e?.id), old = v.messages[i];
-    if (!old || v.editing !== e || barred(v)) return false;
+    if (!old || v.editing !== e) return false;
     const { draft: text, attachments: files } = e, parent = v.messages[i - 1]?.id ?? null;
     const user = { role: 'user', content: text, done: true, ...(files.length ? { attachments: files } : {}) };
     const rest = v.messages.splice(i);
@@ -730,8 +739,8 @@ export function stop(v) {
 
 /** Has notes made that stand for everything before the last question. The progress comes as events. */
 export function compact(v) {
-  return alone(v, async () => {
-    if (barred(v) || !v.messages.length) return;
+  return asking(v, async () => {
+    if (!v.messages.length) return;
     Object.assign(v, { sending: true, stopPending: false, compactError: null, error: null, compact: {} });
     changed();
     try {

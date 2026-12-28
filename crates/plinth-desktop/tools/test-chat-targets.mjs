@@ -416,36 +416,93 @@ test('who starts a model before a copy has come stays in the conversation it was
   assert.deepEqual(c.target, TARGET(1));
 });
 
-test('a press that had to wait asks nothing when a model was started meanwhile, and what was typed stays', async () => {
+/** The five that send something. Each is pressed in a conversation of two questions, and can be pressed again. */
+const PICTURE = { kind: 'image', name: 'a.png', size: 3, mime: 'image/png', url: 'data:image/png;base64,YWFh' };
+const PRESSES = {
+  chats_send: () => act('chat-send'), chats_regenerate: () => chats.again(S.chat), chats_continue: () => chats.goOn(S.chat, 'Continue'),
+  chats_edit: () => chats.sendEdit(S.chat), chats_compact: () => chats.compact(S.chat),
+};
+const asked = () => fake.calls.filter(([cmd]) => Object.hasOwn(PRESSES, cmd)).map(([cmd]) => cmd);
+async function readyFor(cmd, target) {
+  runs(0);
+  starts = [];
+  const c = await h.open([['q', 'a'], ['q2', 'a2']], { target });
+  if (cmd === 'chats_send') { h.type('mine'); S.chat.attachments = [PICTURE]; }
+  if (cmd === 'chats_edit') { await chats.beginEdit(S.chat, [...c.messages.values()][2].id); Object.assign(S.chat.editing, { draft: 'changed', attachments: [PICTURE] }); }
+  fake.calls = [];
+  return c;
+}
+function untouched(cmd) {
+  assert.deepEqual([asked(), S.chat.messages.length], [[], 4], cmd);
+  if (cmd === 'chats_send') assert.deepEqual([$('#chat-in').value, S.chat.attachments.map((a) => a.name)], ['mine', ['a.png']]);
+  if (cmd === 'chats_edit') assert.deepEqual([S.chat.editing.draft, S.chat.editing.attachments.map((a) => a.name)], ['changed', ['a.png']]);
+}
+/** Presses while the conversation is read again, does `meanwhile`, and lets the reading end. */
+async function waiting(cmd, meanwhile) {
+  const g = gate();
+  fake.hold.chats_get = g.wait;
+  void chats.load(S.chat);
+  void PRESSES[cmd]();
+  await settle();
+  await meanwhile();
+  await settle();
+  g.open();
+  await settle();
+}
+
+test('a press goes where the page said at that moment or nowhere: another target while it waits stops it, and the next press goes there', async () => {
   await service();
-  const PICTURE = { kind: 'image', name: 'a.png', size: 3, mime: 'image/png', url: 'data:image/png;base64,YWFh' };
-  const asked = () => fake.calls.filter(([cmd]) => /^chats_(send|edit|regenerate|continue|compact)$/.test(cmd)).map(([cmd]) => cmd);
-  const presses = {
-    send: () => { S.chat.attachments = [PICTURE]; h.type('only for this PC'); return act('chat-send'); },
-    again: () => chats.again(S.chat), goOn: () => chats.goOn(S.chat, 'Continue'), compact: () => chats.compact(S.chat),
-    sendEdit: () => chats.sendEdit(S.chat),
-  };
-  for (const [name, press] of Object.entries(presses)) {
-    const c = await h.open([['q', 'a'], ['q2', 'a2']], { target: CLOUD }), g = gate();
-    runs(0);
-    starts = [];
-    if (name === 'sendEdit') { await chats.beginEdit(S.chat, [...c.messages.values()][2].id); S.chat.editing.draft = 'changed'; }
-    fake.calls = [];
-    fake.hold.chats_get = g.wait;
-    void chats.load(S.chat);
-    void press();
-    await settle();
-    await starting(1);
-    g.open();
-    await settle();
-    assert.deepEqual(asked(), [], name);
-    assert.equal(S.chat.messages.length, 4, name);
-    if (name === 'send') assert.deepEqual([$('#chat-in').value, S.chat.attachments.map((a) => a.name)], ['only for this PC', ['a.png']]);
-    if (name === 'sendEdit') assert.equal(S.chat.editing.draft, 'changed');
+  const ways = [[TARGET(0), CLOUD, () => pick('chat-pick-service')], [CLOUD, TARGET(0), () => pick('chat-pick-running')]];
+  for (const cmd of Object.keys(PRESSES)) for (const [from, to, choose] of ways) {
+    const c = await readyFor(cmd, from);
+    await waiting(cmd, choose);
+    untouched(cmd);
+    assert.deepEqual(c.target, to, cmd);
+    await PRESSES[cmd]();
+    assert.deepEqual([asked(), c.target], [[cmd], to], cmd);
+  }
+});
+
+test('a model that is started while a press waits stops it as well', async () => {
+  await service();
+  for (const cmd of Object.keys(PRESSES)) {
+    const c = await readyFor(cmd, CLOUD);
+    await waiting(cmd, () => starting(1));
+    untouched(cmd);
+    await PRESSES[cmd]();
+    untouched(cmd);
     starts[0].runs();
     await settle();
-    assert.deepEqual([asked(), c.target], [[], TARGET(1)], name);
-    if (name === 'send') { S.chat.attachments = []; await act('chat-send'); assert.deepEqual([asked(), c.target.kind], [['chats_send'], 'local']); }
+    untouched(cmd);
+    await PRESSES[cmd]();
+    assert.deepEqual([asked(), c.target], [[cmd], TARGET(1)], cmd);
+  }
+});
+
+test('so does a target that was changed elsewhere and comes with the reading', async () => {
+  await service();
+  for (const cmd of Object.keys(PRESSES)) {
+    const c = await readyFor(cmd, TARGET(0));
+    await waiting(cmd, () => { c.target = CLOUD; c.version++; });
+    untouched(cmd);
+    assert.ok(cloudLine().includes('api.example.com'), 'now the page says it');
+    await PRESSES[cmd]();
+    assert.deepEqual(asked(), [cmd]);
+  }
+});
+
+test('a choice from before the press that is still being saved is no change: it is asked once, there', async () => {
+  await service();
+  for (const cmd of Object.keys(PRESSES)) for (const [from, to, action] of [[TARGET(0), CLOUD, 'chat-pick-service'], [CLOUD, TARGET(0), 'chat-pick-running']]) {
+    const c = await readyFor(cmd, from), g = gate();
+    fake.hold.chats_set_target = g.wait;
+    await tap(action);
+    void PRESSES[cmd]();
+    await settle();
+    assert.deepEqual(asked(), [], cmd);
+    g.open();
+    await settle();
+    assert.deepEqual([asked(), c.target], [[cmd], to], cmd);
   }
 });
 
