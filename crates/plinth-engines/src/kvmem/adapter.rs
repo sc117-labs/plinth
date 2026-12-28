@@ -227,6 +227,28 @@ fn absolute_path(path: &Path) -> Result<PathBuf> {
     }
 }
 
+/// Bind every model part to an absolute path against the caller's working directory before any
+/// lock, approval, preparation or launch step sees it. This is lexical (no symlink following), so
+/// the path remains the caller's named file and the launch can never inherit a relative spelling
+/// after the child working directory changes to the run folder.
+fn absolute_model(model: &ModelFiles) -> Result<ModelFiles> {
+    let shards = model
+        .shards
+        .iter()
+        .map(|path| absolute_path(path))
+        .collect::<Result<Vec<_>>>()?;
+    let companions = model
+        .companions
+        .iter()
+        .map(|path| absolute_path(path))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(ModelFiles {
+        shards,
+        companions,
+        ..model.clone()
+    })
+}
+
 fn component_path(build: &InstalledBuild, key: &str) -> Result<PathBuf> {
     build
         .components
@@ -240,11 +262,17 @@ fn component_path(build: &InstalledBuild, key: &str) -> Result<PathBuf> {
         })
 }
 
-fn validate_installed(build: &InstalledBuild) -> Result<PackageInfo> {
+fn validate_installed(build: &InstalledBuild) -> Result<(PackageInfo, InstalledBuild)> {
     if build.build.engine != EngineId::Kvmem {
         return Err(Error::Unsupported("this build is not a KVMem build".into()));
     }
     let root = component_path(build, "package_root")?;
+    if !root.is_absolute() {
+        return Err(Error::Unsupported(format!(
+            "The KVMem package root {} is not an absolute path; import the package again.",
+            root.display()
+        )));
+    }
     let info = inspect_package(&root).map_err(|why| {
         Error::Unsupported(format!(
             "The KVMem package in {} no longer matches the reviewed release: {why} Nothing was started; import the package again.",
@@ -271,6 +299,12 @@ fn validate_installed(build: &InstalledBuild) -> Result<PackageInfo> {
     ] {
         let recorded = component_path(build, key)?;
         let expected = root.join(rel);
+        if !recorded.is_absolute() {
+            return Err(Error::Unsupported(format!(
+                "The KVMem build's {key} component {} is not an absolute path; import the package again.",
+                recorded.display()
+            )));
+        }
         let same = match (recorded.canonicalize(), expected.canonicalize()) {
             (Ok(a), Ok(b)) => a == b,
             _ => false,
@@ -284,6 +318,12 @@ fn validate_installed(build: &InstalledBuild) -> Result<PackageInfo> {
             )));
         }
     }
+    if !build.server_exe.is_absolute() {
+        return Err(Error::Unsupported(format!(
+            "The KVMem build's Python executable {} is not an absolute path; import the package again.",
+            build.server_exe.display()
+        )));
+    }
     let python = component_path(build, "python")?;
     let same_python = match (build.server_exe.canonicalize(), python.canonicalize()) {
         (Ok(a), Ok(b)) => a == b,
@@ -295,7 +335,11 @@ fn validate_installed(build: &InstalledBuild) -> Result<PackageInfo> {
                 .into(),
         ));
     }
-    Ok(info)
+    // Launch uses these verified lexical absolute paths, never a raw record alias or relative spelling.
+    let mut verified = build.clone();
+    verified.server_exe = root.join(PYTHON_REL);
+    verified.components = package_components(&root);
+    Ok((info, verified))
 }
 
 fn package_components(root: &Path) -> BTreeMap<String, PathBuf> {
@@ -333,8 +377,11 @@ impl KvmemAdapter {
     pub fn with_scan_dir(mut self, dir: impl Into<PathBuf>, origin: impl Into<String>) -> Self {
         let dir = dir.into();
         // The scan folder is fixed relative to the caller's original working directory; the launch child later
-        // runs in a different directory. Keep the lexical path (do not resolve a symlinked package root).
-        let dir = std::path::absolute(&dir).unwrap_or(dir);
+        // runs in a different directory. Keep the lexical path (do not resolve a symlinked package root). If it
+        // cannot be resolved now, do not keep a relative spelling that a later working directory could reinterpret.
+        let Ok(dir) = absolute_path(&dir) else {
+            return self;
+        };
         if !self.scan_dirs.iter().any(|(d, _)| d == &dir) {
             self.scan_dirs.push((dir, origin.into()));
         }
@@ -470,6 +517,8 @@ impl KvmemAdapter {
             .alias
             .clone()
             .unwrap_or_else(|| prepared.model.name.clone());
+        // `prepared_readonly` stored the lexical absolute paths returned by `validate_installed`;
+        // the command and wrapper/source/worker operands below name those same verified package files.
         let package_root = component_path(build, "package_root")
             .unwrap_or_else(|_| build.root.clone());
         let python = build.server_exe.clone();
@@ -480,10 +529,13 @@ impl KvmemAdapter {
         let worker = component_path(build, "worker")
             .unwrap_or_else(|_| package_root.join(WORKER_REL));
         let context = context_for(preset.id, &prepared.options);
-        // The run folder is this launch's cwd, so a model opened through a relative CLI argument must be fixed to
-        // the caller's original directory before it is handed to the packaged launcher.
-        let model_path = std::path::absolute(prepared.model.first())
-            .unwrap_or_else(|_| prepared.model.first().to_path_buf());
+        // Every shard was bound to an absolute path in `plan`/`prepared_readonly`; launch the exact
+        // absolute first shard, never a relative path re-resolved against the child's run folder cwd.
+        let model_path = prepared.model.first();
+        debug_assert!(
+            prepared.model.shards.iter().all(|path| path.is_absolute()),
+            "KVMem prepared model shards must be absolute"
+        );
         let request = token_request(&prepared.options, context).unwrap_or(TokenRequest {
             block: 32,
             budget: 32_768,
@@ -762,6 +814,7 @@ impl EngineAdapter for KvmemAdapter {
 
     fn plan(&self, model: &ModelFiles, opts: &LaunchOptions) -> Result<PrepPlan> {
         check_extra_args_for(EngineId::Kvmem, false, &opts.extra_args).map_err(Error::Unsupported)?;
+        let model = absolute_model(model)?;
         if !model
             .first()
             .extension()
@@ -773,7 +826,7 @@ impl EngineAdapter for KvmemAdapter {
                 model.first().display()
             )));
         }
-        qwen4::require_gguf("KVMem × PolyStrata", model).map_err(Error::Unsupported)?;
+        qwen4::require_gguf("KVMem × PolyStrata", &model).map_err(Error::Unsupported)?;
         let build = crate::engine_build::selected_build(
             &self.library,
             EngineId::Kvmem,
@@ -782,7 +835,7 @@ impl EngineAdapter for KvmemAdapter {
         .ok_or_else(|| Error::NoBuild {
             engine: "KVMem".into(),
         })?;
-        let info = validate_installed(&build)?;
+        let (info, build) = validate_installed(&build)?;
         if let Some(mib) = opts.tuning.vram_reserve_mib {
             if !(256..=65_536).contains(&mib) {
                 return Err(Error::Unsupported(format!(
@@ -862,7 +915,7 @@ impl EngineAdapter for KvmemAdapter {
             warnings,
             derived: None,
             write_cap: None,
-            input_identity: Some(qwen4::input_identity(&self.library, model)),
+            input_identity: Some(qwen4::input_identity(&self.library, &model)),
             native_pack: None,
         })
     }
@@ -891,13 +944,23 @@ impl EngineAdapter for KvmemAdapter {
 
     fn prepared_readonly(&self, plan: &PrepPlan) -> Result<Prepared> {
         qwen4::check_approved_inputs(&self.library, plan)?;
-        let info = validate_installed(&plan.build)?;
-        let model = plan.model.first();
-        if !model.is_file() {
-            return Err(Error::Io {
-                path: model.to_path_buf(),
-                source: std::io::Error::from(std::io::ErrorKind::NotFound),
-            });
+        let (info, build) = validate_installed(&plan.build)?;
+        // The approval above is checked against the plan's shard naming; bind those same files to
+        // absolute paths now, before a run folder becomes the child's cwd. Resolution failure is
+        // rejected here instead of falling back to a relative launch argument.
+        let model = absolute_model(&plan.model)?;
+        if model.shards.is_empty() {
+            return Err(Error::Unsupported(
+                "KVMem reads GGUF files in place; this model has no shards.".into(),
+            ));
+        }
+        for shard in &model.shards {
+            if !shard.is_file() {
+                return Err(Error::Io {
+                    path: shard.clone(),
+                    source: std::io::Error::from(std::io::ErrorKind::NotFound),
+                });
+            }
         }
         let port = free_port().map_err(|e| Error::Io {
             path: PathBuf::from("127.0.0.1"),
@@ -916,12 +979,12 @@ impl EngineAdapter for KvmemAdapter {
             shards: Vec<(String, u64, u64)>,
             options: &'a LaunchOptions,
         }
-        let package_root = component_path(&plan.build, "package_root")?;
-        let exe_len = std::fs::metadata(&plan.build.server_exe)
+        let package_root = component_path(&build, "package_root")?;
+        let exe_len = std::fs::metadata(&build.server_exe)
             .map(|m| m.len())
             .unwrap_or(0);
         let mut shards = Vec::new();
-        for s in &plan.model.shards {
+        for s in &model.shards {
             let m = std::fs::metadata(s).map_err(|source| Error::Io {
                 path: s.clone(),
                 source,
@@ -939,11 +1002,11 @@ impl EngineAdapter for KvmemAdapter {
             upstream: info.upstream,
             source_revision: info.source_revision,
             archive_sha256: info.archive_sha256,
-            build: &plan.build.build,
+            build: &build.build,
             package_root: package_root.to_string_lossy().into_owned(),
             server_exe: format!(
                 "{}:{}:{}",
-                plan.build.server_exe.display(),
+                build.server_exe.display(),
                 exe_len,
                 info.variant.target()
             ),
@@ -954,9 +1017,9 @@ impl EngineAdapter for KvmemAdapter {
         let fingerprint = hex::encode(Sha256::digest(bytes));
         Ok(Prepared {
             engine: EngineId::Kvmem,
-            model: plan.model.clone(),
+            model,
             options: plan.options.clone(),
-            build: plan.build.clone(),
+            build,
             port,
             fingerprint,
             artifacts: BTreeMap::new(),

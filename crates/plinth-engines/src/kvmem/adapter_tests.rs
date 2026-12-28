@@ -786,6 +786,143 @@ fn relative_gguf_path_is_fixed_absolute_before_the_run_folder_becomes_cwd() {
 }
 
 #[test]
+fn relative_model_shards_are_all_bound_absolute_and_failed_resolution_is_rejected() {
+    let lab = cwd_lab("relative-shards");
+    let (adapter, _build, _pkg) = adapter_with_package(&lab, Variant::NvidiaRtx50);
+    let first_path = lab.path().join("part model-a.gguf");
+    let second_path = lab.path().join("part model-b.gguf");
+    let bytes = inert("GGUF marker, not a model");
+    fs::write(&first_path, &bytes).unwrap();
+    fs::write(&second_path, &bytes).unwrap();
+    let relative_first = relative_to_cwd(&first_path);
+    let relative_second = relative_to_cwd(&second_path);
+    assert!(!relative_first.is_absolute());
+    assert!(!relative_second.is_absolute());
+    let model = ModelFiles {
+        name: "part model".into(),
+        shards: vec![relative_first.clone(), relative_second.clone()],
+        total_bytes: (bytes.len() * 2) as u64,
+        facts: GgufFacts {
+            architecture: Some("qwen4exp".into()),
+            ..Default::default()
+        },
+        companions: Vec::new(),
+    };
+    let hw = astral_hw();
+    let plan = adapter
+        .plan_for_hardware(&model, &LaunchOptions::default(), &hw)
+        .unwrap();
+    let expected = vec![
+        std::path::absolute(&relative_first).unwrap(),
+        std::path::absolute(&relative_second).unwrap(),
+    ];
+    assert_eq!(plan.model.shards, expected, "plan binds every shard to an absolute path");
+    assert!(plan.model.shards.iter().all(|path| path.is_absolute()));
+
+    let plan = adapter.resolve_inputs(plan, &NoProgress).unwrap();
+    let prepared = adapter.prepare(&plan, &NoProgress).unwrap();
+    assert_eq!(prepared.model.shards, expected, "prepare keeps every shard absolute");
+    let preset = adapter
+        .presets()
+        .into_iter()
+        .find(|p| p.id == PresetId::Balanced)
+        .unwrap();
+    let spec = adapter.launch_spec(&prepared, &preset, &hw);
+    let launched = flag_value(&spec.args, "--model");
+    assert!(Path::new(launched).is_absolute(), "--model must be absolute: {launched}");
+    assert_eq!(Path::new(launched), prepared.model.first().as_path());
+
+    // Failure path: a relative shard that cannot be made absolute is rejected, never kept relative.
+    let bad = ModelFiles {
+        name: "bad model".into(),
+        shards: vec![std::path::absolute(&first_path).unwrap(), PathBuf::new()],
+        total_bytes: bytes.len() as u64,
+        facts: GgufFacts {
+            architecture: Some("qwen4exp".into()),
+            ..Default::default()
+        },
+        companions: Vec::new(),
+    };
+    let err = adapter
+        .plan_for_hardware(&bad, &LaunchOptions::default(), &hw)
+        .unwrap_err();
+    assert!(err.to_string().contains("cannot resolve"), "{err}");
+}
+
+#[test]
+fn launch_uses_verified_absolute_program_paths_and_rejects_relative_records() {
+    let lab = Lab::new("verified-program");
+    let (adapter, _build, pkg) = adapter_with_package(&lab, Variant::NvidiaRtx50);
+    let hw = astral_hw();
+    let model = sample_model(lab.path(), "qwen4exp");
+    let mut plan = adapter
+        .plan_for_hardware(&model, &LaunchOptions::default(), &hw)
+        .unwrap();
+    plan = adapter.resolve_inputs(plan, &NoProgress).unwrap();
+
+    // A valid record may name the same files through extra `..` components; validation canonicalizes
+    // for comparison, but the launch still has to use the verified lexical absolute package entries.
+    let alias_python = pkg
+        .join("runtime")
+        .join("..")
+        .join("runtime")
+        .join("python")
+        .join("python.exe");
+    let alias_wrapper = pkg
+        .join("tools")
+        .join("..")
+        .join("tools")
+        .join("polystrata")
+        .join("server.py");
+    let expected_python = pkg.join("runtime/python/python.exe");
+    let expected_wrapper = pkg.join("tools/polystrata/server.py");
+    assert_ne!(alias_python, expected_python, "test fixture needs a distinct lexical alias");
+    assert_ne!(alias_wrapper, expected_wrapper, "test fixture needs a distinct lexical alias");
+    let mut aliased = plan.build.clone();
+    aliased.server_exe = alias_python;
+    let _ = aliased.components.insert("wrapper".to_string(), alias_wrapper);
+    plan.build = aliased;
+
+    let prepared = adapter.prepare(&plan, &NoProgress).unwrap();
+    assert_eq!(prepared.build.server_exe, expected_python);
+    assert_eq!(prepared.build.components.get("wrapper"), Some(&expected_wrapper));
+    let preset = adapter
+        .presets()
+        .into_iter()
+        .find(|p| p.id == PresetId::Balanced)
+        .unwrap();
+    let spec = adapter.launch_spec(&prepared, &preset, &hw);
+    assert_eq!(spec.command, expected_python);
+    assert_eq!(spec.args[0], expected_wrapper.to_string_lossy());
+    assert_eq!(
+        flag_value(&spec.args, "--source"),
+        pkg.join("backends/polystrata").to_string_lossy()
+    );
+    assert_eq!(
+        flag_value(&spec.args, "--worker"),
+        pkg.join("workers/polystrata/strata-poly.exe").to_string_lossy()
+    );
+    assert!(Path::new(flag_value(&spec.args, "--model")).is_absolute());
+
+    // A relative executable record must be rejected instead of being resolved against a later cwd.
+    let mut relative_python = plan.build.clone();
+    relative_python.server_exe = PathBuf::from("runtime/python/python.exe");
+    plan.build = relative_python;
+    let err = adapter.prepare(&plan, &NoProgress).unwrap_err();
+    assert!(err.to_string().contains("not an absolute path"), "{err}");
+
+    // The same rule applies to a relative package root record.
+    let mut relative_root = plan.build.clone();
+    relative_root.server_exe = expected_python;
+    let _ = relative_root
+        .components
+        .insert("package_root".to_string(), PathBuf::from("relative-package"));
+    plan.build = relative_root;
+    let err = adapter.prepare(&plan, &NoProgress).unwrap_err();
+    assert!(err.to_string().contains("not an absolute path"), "{err}");
+}
+
+#[test]
 fn registration_is_opt_in_and_update_is_manual_import_only() {
     assert_eq!("kvmem".parse::<EngineId>().unwrap(), EngineId::Kvmem);
     assert_eq!("kvmem_polystrata".parse::<EngineId>().unwrap(), EngineId::Kvmem);
