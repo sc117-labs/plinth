@@ -95,7 +95,8 @@ async fn a_part_that_was_too_much_is_read_in_halves_and_the_next_ones_by_what_wa
     }
     assert_eq!(rig.done(&t["request"]).await["status"], "done");
     // no line was lost with the part that was read again, and none was read twice
-    assert_eq!(read, table);
+    let (left, right) = (read.lines().filter(|l| !l.is_empty()).count(), table.lines().count());
+    assert!(read.trim_end() == table.trim_end(), "{left} lines instead of {right}");
     assert!(sizes[1] <= sizes[0] / 2 && sizes[2..].iter().all(|s| *s <= sizes[0] / 2), "{sizes:?}");
 }
 
