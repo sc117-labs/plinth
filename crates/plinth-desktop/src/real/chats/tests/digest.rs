@@ -194,3 +194,20 @@ fn a_single_long_line_is_read_quickly() {
     assert!(parts > 50, "{parts}");
     assert!(took.as_millis() < 2000, "one 4 MiB line took {took:?} in {parts} parts");
 }
+
+/// Several documents read together keep each file's name, so the notes can tell which figure came from which file.
+#[tokio::test]
+async fn several_documents_are_read_with_their_file_names() {
+    let (mut rig, server) = (rig(), Server::new().await);
+    rig.use_service(format!("http://{}", server.addr));
+    let (id, version) = rig.create(pick(None)).await;
+    let file = |name: &str, text: &str| TurnFile::New { name: name.into(), mime: WHOLE.into(), bytes: text.into() };
+    let files = vec![file("before.xlsx.txt", "the total was 10\n"), file("after.xlsx.txt", "the total was 20\n")];
+    let t = rig.start(id, None, version, Op::Send { content: "compare the totals".into(), files }).await.unwrap();
+    let conn = server.next().await;
+    let text = conn.contents().pop().unwrap().1;
+    assert!(text.contains("[File: before.xlsx.txt (17 bytes)]\nthe total was 10\n"), "{text}");
+    assert!(text.contains("[File: after.xlsx.txt (17 bytes)]\nthe total was 20\n"), "{text}");
+    conn.notes("before 10, after 20").await;
+    assert_eq!(rig.done(&t["request"]).await["status"], "done");
+}

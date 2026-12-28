@@ -461,8 +461,16 @@ impl Reply {
             let files: Vec<FileRef> = files;
             let mut text = String::new();
             for f in &files {
-                text.push_str(&String::from_utf8_lossy(&s.read_file(&f.hash)?));
-                text.push('\n');
+                let bytes = s.read_file(&f.hash)?;
+                let body = String::from_utf8_lossy(&bytes);
+                if files.len() > 1 {
+                    // each file keeps its name, so the notes can say which figures belong to which file
+                    text.push_str(&attachments::text_context(&f.name, &body));
+                    text.push('\n');
+                } else {
+                    text.push_str(&body);
+                    text.push('\n');
+                }
             }
             whole.messages.iter_mut().try_for_each(|m| with_texts(s, m))?;
             Ok((text, files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(", "), whole))
