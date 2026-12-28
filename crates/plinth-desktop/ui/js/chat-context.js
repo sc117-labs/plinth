@@ -52,7 +52,8 @@ export async function compact({ messages, limit, draft, current, generate, progr
   if (!canCompact(messages) || !valid(limit)) fail('space');
   const recent = messages.slice(-2);
   const prefix = messages.slice(0, -2);
-  const output = Math.min(256, Math.floor(limit / 8));
+  // the same limits as OUTPUT and `Notes::cut` in src/real/chats/compact.rs
+  const output = Math.min(1024, Math.floor(limit / 8));
   const capacity = limit - bytes(instruction) - 128 - output;
   const available = () => limit - cost(recent) - bytes(draft()) - replySpace(limit) - 128;
   if (capacity < 64 || available() < 48) fail('space');

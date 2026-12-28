@@ -6,7 +6,7 @@
   "draft": 0,
   "answers": [["notes",1]],
   "expect": { "summary": {"bytes":5,"sha256":"ab5aa97074c454a0632057e704220d9a6678fbf773a0a5806fc09b8173b07309"}, "requests": [
-   {"pass":1,"part":1,"parts":1,"output":256,"bytes":32,"sha256":"94514875cfd24c43e3b955b1fbfc86b037ea61938817ebe7cef864ffb1ad8e9c"}] }
+   {"pass":1,"part":1,"parts":1,"output":512,"bytes":32,"sha256":"94514875cfd24c43e3b955b1fbfc86b037ea61938817ebe7cef864ffb1ad8e9c"}] }
  },
  {
   "name": "a long question of wide characters goes over many requests and passes",
@@ -231,5 +231,49 @@
    {"pass":1,"part":3,"parts":4,"output":192,"bytes":1063,"sha256":"a6045cb525e64b33243d265ba3b94eb6a047f4e6a603a4090a5e338b30f48c34"},
    {"pass":1,"part":4,"parts":4,"output":192,"bytes":880,"sha256":"2be7f518126564d195f907eaa63d0233b4a0469c9b31a58f4a1408ed7fc05dd7"},
    {"pass":2,"part":1,"parts":1,"output":192,"bytes":240,"sha256":"141c14d16e9548f47eea00dc0f96c6f04b1c8a1f782584e135648c90e14594a9"}] }
+ },
+ {
+  "name": "the output and the pieces for a context of 2048",
+  "messages": [["user","ü",2048],["assistant","r",1],["user","recent",1],["assistant","answer",1]],
+  "limit": 2048,
+  "draft": 0,
+  "answers": [["n",40]],
+  "expect": { "summary": {"bytes":122,"sha256":"f26c4346bcc63942212e187c3d25406b78e307fd97a1ef2e3434ed0c2856e076"}, "requests": [
+   {"pass":1,"part":1,"parts":3,"output":256,"bytes":1510,"sha256":"9aa0b99fd5f8accce43a23199a366da249eabf9532023537f551a305e318d222"},
+   {"pass":1,"part":2,"parts":3,"output":256,"bytes":1510,"sha256":"e739e9084a6b8ed7ce992fdffb6020c5d38c2336f8ad2f6bbfb6d971235423f1"},
+   {"pass":1,"part":3,"parts":3,"output":256,"bytes":1096,"sha256":"e5e747ea85141f3bf650ec8558163f78be05dbcb485db4a0d85c6947864267cf"}] }
+ },
+ {
+  "name": "the output and the pieces for a context of 4096",
+  "messages": [["user","ü",4096],["assistant","r",1],["user","recent",1],["assistant","answer",1]],
+  "limit": 4096,
+  "draft": 0,
+  "answers": [["n",40]],
+  "expect": { "summary": {"bytes":122,"sha256":"f26c4346bcc63942212e187c3d25406b78e307fd97a1ef2e3434ed0c2856e076"}, "requests": [
+   {"pass":1,"part":1,"parts":3,"output":512,"bytes":3302,"sha256":"e2504caf352f75172ef7c7d0fe6b2c085f415322c04772ff92416109f8527015"},
+   {"pass":1,"part":2,"parts":3,"output":512,"bytes":3302,"sha256":"169cd37f9a64dc017add031894b39699395ad14d1f0f10ebfbde2001bdf1a26a"},
+   {"pass":1,"part":3,"parts":3,"output":512,"bytes":1608,"sha256":"64d07d782dbf86b7c4c3e99c4106a79d544cf34e5bfbda5e1a5ed9f14070fabc"}] }
+ },
+ {
+  "name": "the output and the pieces for a context of 8192",
+  "messages": [["user","ü",8192],["assistant","r",1],["user","recent",1],["assistant","answer",1]],
+  "limit": 8192,
+  "draft": 0,
+  "answers": [["n",40]],
+  "expect": { "summary": {"bytes":122,"sha256":"f26c4346bcc63942212e187c3d25406b78e307fd97a1ef2e3434ed0c2856e076"}, "requests": [
+   {"pass":1,"part":1,"parts":3,"output":1024,"bytes":6886,"sha256":"b6be8037ffbf834bddc3fc9f9962eedcad9026a1330d611c70288eac0d6329af"},
+   {"pass":1,"part":2,"parts":3,"output":1024,"bytes":6886,"sha256":"34c527e41f59e8cc59f12946ab3de9cbf0843098f405d23f81d08f2a8db827a8"},
+   {"pass":1,"part":3,"parts":3,"output":1024,"bytes":2632,"sha256":"910ac228cf83dfcb768260be9291dce8ba731710b2c1c2db1cc5899e03e57473"}] }
+ },
+ {
+  "name": "the output and the pieces for a context of 32768",
+  "messages": [["user","ü",32768],["assistant","r",1],["user","recent",1],["assistant","answer",1]],
+  "limit": 32768,
+  "draft": 0,
+  "answers": [["n",40]],
+  "expect": { "summary": {"bytes":122,"sha256":"f26c4346bcc63942212e187c3d25406b78e307fd97a1ef2e3434ed0c2856e076"}, "requests": [
+   {"pass":1,"part":1,"parts":3,"output":1024,"bytes":31462,"sha256":"13c4d6b1fbc85b5eb1f7089d99c3cbc6c45f6941d6b26e3706db1fa917de20da"},
+   {"pass":1,"part":2,"parts":3,"output":1024,"bytes":31462,"sha256":"90ca1eecf054fbad079f869ac77868e813d81e5bd249f81eb7508d0514179061"},
+   {"pass":1,"part":3,"parts":3,"output":1024,"bytes":2632,"sha256":"910ac228cf83dfcb768260be9291dce8ba731710b2c1c2db1cc5899e03e57473"}] }
  }
 ]

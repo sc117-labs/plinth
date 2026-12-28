@@ -43,6 +43,19 @@ fn the_text_is_cut_as_the_page_has_always_cut_it() {
     }
 }
 
+/// An eighth of the context up to 1024 tokens; up to a context of 2048 that is what it has always been.
+#[test]
+fn the_notes_get_more_room_in_a_larger_context() {
+    for (context, output) in [(512, 64), (1024, 128), (2048, 256), (4096, 512), (8191, 1023), (8192, 1024), (131_072, 1024)] {
+        let text = "x".repeat(context as usize * 2);
+        let mut notes = Notes::new(&[("user", &text)], &["q", "a"], context, 0).unwrap();
+        assert_eq!(notes.output, output, "{context}");
+        // the instruction, the margin and the longest notes fit beside the text, even if each byte is a token
+        let longest = notes.next_pass().unwrap().iter().map(String::len).max().unwrap();
+        assert_eq!(longest + INSTRUCTION.len() + 128 + output as usize, context as usize, "{context}");
+    }
+}
+
 #[test]
 fn a_service_gets_pieces_of_one_size_whatever_the_rest_takes() {
     let text = "字".repeat(40_000);
@@ -150,7 +163,7 @@ async fn the_notes_take_the_place_of_the_old_messages_in_the_next_request() {
     let t = rig.compact(id, ids[2].1, version, 20).await.unwrap();
     let conn = server.next_local().await;
     assert_eq!(conn.contents(), pairs([("system", INSTRUCTION), ("user", "user: q1\nassistant: a1\nuser: q2\nassistant: a2\n")]));
-    assert_eq!((&conn.body["model"], &conn.body["max_tokens"], &conn.body["chat_template_kwargs"]["enable_thinking"]), (&json!("m"), &json!(256), &json!(false)));
+    assert_eq!((&conn.body["model"], &conn.body["max_tokens"], &conn.body["chat_template_kwargs"]["enable_thinking"]), (&json!("m"), &json!(512), &json!(false)));
     let mut conn = conn;
     conn.begin().await;
     conn.say(json!({ "reasoning_content": "a secret thought" })).await;
@@ -181,6 +194,33 @@ async fn the_notes_take_the_place_of_the_old_messages_in_the_next_request() {
     assert_eq!(code(rig.compact(id, leaf, done["version"].as_i64().unwrap(), 0).await), Code::ChatCompactUnready);
     let log = rig.log.lock().unwrap().join("\n");
     assert!(log.is_empty(), "{log}");
+}
+
+/// An engine that is cut off at `max_tokens`. A summary that ends by itself is saved; one that fills all of it is not.
+#[tokio::test]
+async fn a_long_summary_is_saved_and_one_that_was_cut_off_is_not() {
+    let (mut rig, server) = (rig(), Server::new().await);
+    rig.run_local(&server, "llama_cpp");
+    rig.local_context(8192);
+    for (tokens, saved) in [(300, true), (1000, true), (1024, false)] {
+        let (id, _) = rig.create(Some(Pick::Local {})).await;
+        let (ids, version) = rig.fill(id, None, &[("q1", Some("a1")), ("q2", Some("a2"))]).await;
+        let t = rig.compact(id, ids[1].1, version, 0).await.unwrap();
+        let mut conn = server.next_local().await;
+        assert_eq!(conn.body["max_tokens"], 1024);
+        let notes = "word ".repeat(tokens);
+        conn.begin().await;
+        conn.say(json!({ "content": notes })).await;
+        conn.end(if tokens < 1024 { "stop" } else { "length" }).await;
+        let (done, _) = rig.compacted(&t["request"]).await;
+        if saved {
+            assert_eq!((&done["version"], &done["error"]), (&json!(version + 1), &Value::Null), "{tokens}");
+            assert_eq!(cmds::get(&rig.app, id).await.unwrap()["summary"]["content"], notes.trim(), "{tokens}");
+        } else {
+            assert_eq!(done["error"]["code"], "chat_compact_cut");
+            rig.is_unchanged(id, version).await;
+        }
+    }
 }
 
 #[tokio::test]
