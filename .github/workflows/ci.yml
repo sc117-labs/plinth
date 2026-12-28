@@ -80,10 +80,19 @@ jobs:
           PLINTH_TEST_PYTHON: ${{ steps.python.outputs.python-path }}
         run: cargo test -p plinth-runtime -p plinth-engines -p plinth-cli --lib
 
+      # The saved conversations: temporary folders only, no desktop build, no network. `grep` fails the step when no test ran.
+      - name: Saved conversations tests (plinth-chatstore)
+        shell: bash
+        run: |
+          cargo test -p plinth-chatstore --lib 2>&1 | tee "$RUNNER_TEMP/chatstore.log"
+          grep -E 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/chatstore.log"
+
       - name: Engine preview CLI tests (no engine, model, network or real user folders)
         run: |
           cargo test -p plinth-cli --test engine_preview
           cargo test -p plinth-cli --test agent_cli only_the_removal_confirmation_and_bounded_preview_read_stdin
+          cargo test -p plinth-cli --bin plinth cli_dry_run_
+          cargo test -p plinth-cli --bin plinth engine_prepare_strata_note_
 
       # It is an integration test, so `--lib` above does not select it, but it is not one of the heavy
       # kind: no engine binary, no model bytes, no port, no network and no GPU. The test writes a few
@@ -134,65 +143,54 @@ jobs:
       - name: Check that plinth-desktop compiles
         run: cargo check -p plinth-desktop
 
-      # Keep the production check above. Only related PRs also link the desktop
-      # library test harness. No GUI, OS credentials or live service in these tests.
-      - name: Check BYOK model listing and tickets on related PRs
+      # The demo backend is compiled by nothing else here. The screenshot and walk-through scripts in crates/plinth-desktop/tools
+      # need it, and it once broke unnoticed. Only plinth-desktop itself is checked again.
+      - name: Check that plinth-desktop compiles with the demo backend
+        run: cargo check -p plinth-desktop --features mock-backend
+
+      # The saved conversations and the saved cloud service: what is sent, where to, and that the key never shows. Servers on this
+      # machine, made-up keys and temporary folders only; no window, no real credential. No test run is a failure.
+      - name: Saved conversations and cloud service on related PRs
         if: github.event_name == 'pull_request'
         shell: node {0}
         run: |
-          const { execFileSync } = require('node:child_process')
-          const changed = execFileSync('git', ['diff', '--name-only', 'HEAD^1', 'HEAD', '--',
-            '.github/workflows/ci.yml', 'crates/plinth-desktop/src/real/byok.rs',
-            'crates/plinth-desktop/src/real/byok'], { encoding: 'utf8' })
+          const { execFileSync, spawnSync } = require('node:child_process')
+          const desktop = 'crates/plinth-desktop/src/real/'
+          const changed = execFileSync('git', ['diff', '--name-only', 'HEAD^1', 'HEAD', '--', '.github/workflows/ci.yml', 'crates/plinth-chatstore',
+            ...['chats.rs', 'chats', 'chat.rs', 'byok.rs', 'byok', 'cmds.rs', 'mod.rs', 'prepare*'].map((name) => desktop + name)], { encoding: 'utf8' })
           if (!changed) {
-            console.log('No BYOK or CI changes')
+            console.log('No changes to the saved conversations, the cloud service or CI')
             process.exit(0)
           }
-
-          const tests = [
-            'tests::one_explicit_bodyless_get_uses_only_the_saved_slot',
-            'tests::no_transport_after_denial_expiry_cancel_delete_or_rotation',
-            'tests::wait_releases_both_locks_and_late_rows_are_discarded',
-            'tests::provider_failures_redirects_and_secret_echoes_are_opaque',
-            'tests::timeout_drops_pending_transport_without_a_second_attempt',
-            'tickets::tests::only_originating_main_window_can_consume_once',
-            'tickets::tests::expired_cancelled_superseded_and_closed_tickets_never_prompt',
-            'tickets::tests::denial_or_changed_native_readback_consumes_the_ticket',
-            'tickets::tests::deletion_or_rotation_during_the_question_cannot_authorize_a_get',
-            'tickets::tests::cancellation_or_replacement_during_prompt_rejects_a_late_receipt',
-            'tickets::wire_tls::reviewed_listing_over_private_tls',
-            'tickets::tests::lifecycle_destroy_discards_in_flight_result',
-            'tickets::tests::lifecycle_destroy_during_confirmation_prevents_handoff',
-            'tickets::tests::lifecycle_replacing_same_handle_rejects_old_owner_and_late_destroy',
-            'tickets::tests::host_tickets_prepare_scope_exit_consumes_once',
-            'tickets::tests::host_tickets_cancel_and_destroy_reject_later_scope',
-            'tickets::tests::host_tickets_old_generation_destroy_does_not_revoke_new',
-            'tickets::tests::ticket_holder_send_sync_contract',
-          ].map(name => 'real::byok::turn::https::models::' + name)
-            .concat(['real::byok::turn::https::wire_tls::host_confirmed_summary_reaches_private_tls_once_and_cancel_zero'])
-            .concat([
-              'host_turns_require_verified_owner_token',
-              'host_turns_same_label_replacement_revokes_old_ticket',
-              'host_turns_tray_hide_cancel_close_and_destroy',
-              'host_turns_invalidation_during_confirmation_and_late_reply_discarded',
-              'host_turns_and_listing_tickets_are_isolated',
-              'host_turns_native_presenter_binds_one_selected_summary_and_owner',
-              'host_turns_native_presenter_rejects_cancel_tamper_and_window_loss',
-              'host_turns_native_presenter_rejects_receipt_for_another_summary',
-              'host_turns_native_presenter_discards_late_reply_after_window_loss',
-              'host_turns_wiring_attach_reuses_owner_and_replaces_old',
-              'host_turns_wiring_cancel_close_destroy_and_reopen',
-              'host_turns_wiring_keeps_listing_lifecycle_isolated',
-              'host_turns_wiring_modal_runs_outside_locks_and_destroy_cancels_it',
-            ].map(name => 'real::byok::turn::tests::' + name))
-          const output = execFileSync('cargo', ['test', '--locked', '--offline', '-p', 'plinth-desktop',
-            '--lib', '--', '--exact', '--format', 'pretty', '--color', 'never', ...tests],
-            { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'] })
-          console.log(output)
-          const lines = new Set(output.split(/\r?\n/))
-          for (const name of tests) {
-            if (!lines.has('test ' + name + ' ... ok')) throw new Error('Missing pass for ' + name)
+          // a chat with a model of this machine, through the real gateway and a stand-in engine
+          const local = ['real::prepare::tests::adopted_start_publishes_the_effective_explicit_projector',
+            'real::prepare::tests::poly_workbench::desktop_chat_bound_to_runner_after_peer_proof']
+          // what may never go missing, also when a test is renamed
+          const always = ['a_redirect_is_not_followed', 'tls::nothing_goes_to_a_service_whose_certificate_does_not_hold', 'nothing_is_sent_a_second_time',
+            'what_the_service_says_reaches_the_user_without_the_key', 'an_unknown_kind_of_error_never_shows_the_key',
+            'a_service_that_was_saved_again_is_chosen_again_before_anything_goes_to_it'].map((name) => 'real::chats::tests::' + name)
+          const { stdout, status, error } = spawnSync('cargo', ['test', '--locked', '--offline', '-p', 'plinth-desktop', '--lib', '--',
+            '--format', 'pretty', '--color', 'never', 'real::chats::', 'real::byok::', ...local],
+            { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'], maxBuffer: 64 * 1024 * 1024 })
+          console.log(stdout)
+          if (status !== 0) throw new Error(`The tests ended with ${error || status}`)
+          const lines = stdout.split(/\r?\n/)
+          for (const name of [...always, ...local]) {
+            if (!lines.includes('test ' + name + ' ... ok')) throw new Error('Missing pass for ' + name)
           }
+          for (const group of ['real::chats::', 'real::byok::']) {
+            const passed = lines.filter((line) => line.startsWith('test ' + group) && line.endsWith(' ... ok')).length
+            if (!passed) throw new Error('No test of ' + group + ' ran')
+            console.log(`${passed} tests of ${group} passed`)
+          }
+
+      # Office files are read by the program started again (src/office.rs), so this needs the program itself. No window is opened.
+      - name: Office files on related PRs
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          git diff --quiet HEAD^1 HEAD -- .github/workflows/ci.yml Cargo.lock crates/plinth-desktop/src/office.rs crates/plinth-desktop/src/main.rs crates/plinth-desktop/tests/office.rs ||
+            cargo test --locked -p plinth-desktop --test office
 
       # NInfer is Windows-only: the library --lib step above does not select the desktop test
       # harness, and ninfer_review is an integration test that generates temp fixtures without
@@ -233,6 +231,8 @@ jobs:
             'strata_unpinned_plan_reuses_ready_conversion_on_another_compatible_backend',
             'strata_unpinned_probe_failure_falls_back_to_healthy_recommended_build',
             'strata_unpinned_reuse_respects_selected_device_scope',
+            'optional_coded_cause_serializes_without_changing_cause_free_errors',
+            'unsupported_error_keeps_raw_reason_and_serializes_only_the_cause_code',
             // #453 shared-companion import recovery/conflict tests (cfg(windows))
             'desktop_replace_pending_recovery_refuses_before_library_adoption',
             'desktop_replace_retained_only_recovery_refuses_before_library_adoption',
@@ -246,6 +246,12 @@ jobs:
             'preview_inside_library_uses_component_containment_and_never_creates_the_root',
             'desktop_preview_reports_confirmed_inside_library_sources_read_only',
             'desktop_preview_reports_inside_through_existing_library_root_junction',
+            'preview_local_model_top_level_count_counts_companion_files_but_not_subdirectories',
+            'preview_local_registration_bounds_and_fallbacks',
+            'desktop_preview_reports_local_registration_read_only_detail',
+            'candidates_json_includes_not_listed_parts_only_when_some',
+            'confirm_strip_removes_preview_evidence_but_keeps_other_candidate_fields',
+            'actual_scan_and_preview_only_second_shard_reports_not_listed_without_fake_candidate',
           ]
           execFileSync('cargo', ['test', '-p', 'plinth-desktop', '--lib', '--', ...desktopFilters], {
             stdio: 'inherit'

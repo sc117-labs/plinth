@@ -432,7 +432,8 @@ pub fn relaunch(app: &std::sync::Arc<App>, h: &AppHandle) -> Result<(), String> 
     cmd.spawn().map_err(|e| format!("{}: {e}", path.display()))?;
     let (st, hh) = (app.clone(), h.clone());
     tauri::async_runtime::spawn(async move {
-        super::engine::shutdown(&st, &hh).await;
+        // the new file has started, so there is no way back from here
+        super::engine::shutdown(&st, &hh, super::chats::Leaving::Quit).await;
         hh.exit(0);
     });
     Ok(())

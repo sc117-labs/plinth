@@ -206,7 +206,7 @@ fn ninfer_specs(facts: &Facts) -> Vec<ParamSpec> {
     }
     v.extend([
         spec("tuning.ninfer_default_max_tokens", "number", "speed", "params.ninfer_default_max_tokens", "params.ninfer_default_max_tokens_why", "tokens", json!(null), true, &["ninfer"], &["ninfer"], false),
-        with_options(spec("tuning.ninfer_reasoning_effort", "enum", "speed", "params.ninfer_reasoning_effort", "params.ninfer_reasoning_effort_why", "none", json!("none"), true, &["ninfer"], &["ninfer"], false), &["none", "minimal", "low", "medium", "high", "xhigh", "max"]),
+        with_options(spec("tuning.ninfer_reasoning_effort", "enum", "speed", "params.ninfer_reasoning_effort", "params.ninfer_reasoning_effort_why", "none", json!(null), true, &["ninfer"], &["ninfer"], false), &["none", "minimal", "low", "medium", "high", "xhigh", "max"]),
         spec("tuning.ninfer_thinking_budget", "number", "advanced", "params.ninfer_thinking_budget", "params.ninfer_thinking_budget_why", "tokens", json!(null), true, &["ninfer"], &["ninfer"], true),
         spec("tuning.ninfer_temperature", "number", "speed", "params.ninfer_temperature", "params.ninfer_temperature_why", "none", json!(null), true, &["ninfer"], &["ninfer"], true),
         spec("tuning.ninfer_top_p", "number", "speed", "params.ninfer_top_p", "params.ninfer_top_p_why", "none", json!(null), true, &["ninfer"], &["ninfer"], true),

@@ -96,7 +96,7 @@ The old addresses `#/tuning`, `#/assets`, `#/logs` and `#/feedback` are rewritte
 | 工作台 | Current model and engine, start/stop, VRAM and RAM rings, dedup saving, gateway address. Model-aware, not tied to one model. |
 | 模型 | Discover: search any Hugging Face repo or paste a link, starter picks by VRAM tier (4 / 8 / 12 / 16 / 24 GB), trending and most downloaded, folder import ("我已有模型文件"). Each card: plain verdict (能流畅运行 / 能运行但会慢一些 / 显存不够 / 暂不支持), estimated VRAM and disk, engine, verified or not, and a file (quant) picker with a recommended file. |
 | 准备 | Plan, then check → download or reuse → convert → start, with progress, pause, cancel, mirror fail-over. A plan that does not fit the disk disables the buttons and offers "换个存放位置" and "选更小的文件". |
-| 对话 | Streaming chat test page with tok/s and VRAM. |
+| 对话 | The conversations of this PC (`js/screens/chat/chats.js` talks to the `chats_*` commands below, `side.js` draws the list, `../chat.js` the open conversation). A list with search, pins, temporary conversations and undo; replies go on while another conversation or page is open. A message can be edited, answered again, continued, copied into a new conversation or deleted with undo; every version stays, one press away. A first message that could not be sent while another new conversation was begun waits in the list, only until Plinth quits. A conversation is exported from its menu and imported below the list. In a narrow window the list is a drawer. A document (`js/documents.js`, `chat/docs.js`) goes along whole when it fits. When it does not, its pages, slides, sheets or parts are chosen, or the passages with the words of the question that is typed are found; what is shown is what is sent, and all of the text is kept with the message for the next question. Under every reply stand its figures: first token, total, prefill, decode and generated, marked as measured or estimated, with a dash for what nobody knows; when all five are unknown, the line says 暂无统计 (No timing data) instead. They are for finding out what went wrong, so all of them are always seen; do not put them behind a press or show them only under the pointer. The name of the model at the top opens a panel (`chat/picker.js`, `chat/targets.js`): what runs, what is on this PC and can be started, and the saved cloud service with its models. "Options" (`chat/options.js`) has the system prompt and the parameters of this conversation only: a field is saved when it is left, an empty one is not sent, and nothing goes out before what the panel shows is saved. A field that holds no number says what is used meanwhile, and does not hold a message back. A mark beside the title says that there is a system prompt, also when it came with an import. A line above the composer names the host and the files whenever a conversation leaves this PC. An assistant (`chat/assistants.js`, `chat/library.js`) is a system prompt, parameters and a model under a name and a cover: a new conversation begins with one, the button in the title changes it later, and the conversation keeps a copy, so editing an assistant changes no conversation. The first, 直接聊 (Just chat), adds nothing and cannot be deleted. Choosing one never starts a model. A picture of one's own is shown whole, never cropped; the six covers are from [dsh-soul-md](https://github.com/Scorp1o117/dsh-soul-md) (MIT), in the colors of `chat.css`. Quick phrases (`chat/snippets.js`) open with the button beside the composer or with `/` at the start or after a space; one is put where the cursor is and never sent by itself. Assistants and phrases are saved as one whole, and what could not be saved stays in the editor. |
 | 参数 | Context, GPU layers, cache precision, flash attention, batch, threads, with a VRAM estimate and the exact command line. |
 | 资产 | Library with reuse and hard-link saving. |
 | 监控 | Two tabs. Live: model state pill (loading / ready / generating / idle / error), prefill and decode tok/s (latest and the average of the last 20), time to first token, context used vs max, and VRAM, RAM, GPU use, temperature and power with a 15-minute sparkline each. History: request table (time, client, local or other device, model, engine, tokens, TTFT, speeds, duration, result), 1 h / 24 h / 7 d / 30 d and per-model filters, requests, tokens and average-speed charts, CSV export through a save dialog. Charts are SVG drawn in `ui/js/charts.js`. The page updates once per sample and not while the window is hidden. A live strip on the 工作台 slab and the top status pill show VRAM and decode speed while generating and link here. |
@@ -128,11 +128,12 @@ Diagnostics and issue reports: the diagnostics zip leaves out the engine's raw l
 Commands (`src/real/cmds.rs`): `hardware_profile`, `hub_search`, `hub_probe`, `hub_compat`, `catalog_starters`,
 `catalog_refresh`, `library_list`, `library_import_folder`, `pick_folder`, `download_start`, `download_pause`,
 `download_cancel`, `task_active` (the prepare and download runs still going, for a page that reloaded; issue #130), `engine_list`, `engine_install`, `prepare_plan`, `prepare_run`, `instance_start`, `instance_stop`,
-`instance_status`, `gateway_status`, `settings_get`, `settings_set`, `logs_tail`, `chat_send`, `chat_cancel`,
+`instance_status`, `gateway_status`, `settings_get`, `settings_set`, `logs_tail`, `chat_capabilities`, `chat_cancel`, `byok_get`, `byok_save`, `byok_delete`,
+the `chats_*` commands of the saved conversations (below),
 and for the 0.1.9 instance definitions (`docs/instances-v1.md`; `src/real/instances.rs`): `instances_list`,
 `instance_create`, `instance_remove`, `instances_start`, `instances_stop`, `instances_restart`, `instance_logs`,
 `quit_app`, and for the monitor and remote access (`src/real/monitor.rs`, `remote.rs`): `metrics_snapshot`, `metrics_history`, `metrics_export_csv`, `remote_status`, `remote_keys`, `remote_enable`, `remote_disable`, `remote_management`, `remote_regenerate`, `firewall_check`, `firewall_open`. Events: `task://progress` (kinds `prepare`, `engine`, `import`), `instance://state`, `log://line`,
-`chat://delta`, `metrics://sample` (not sent while the window is hidden or minimised), `metrics://state`, `metrics://request`. Keys are returned only by `remote_keys`; they are not in `settings_get`, logs, or the diagnostics zip. Every command takes one `req` object (`invoke(cmd, { req })`).
+`chat://delta`, `chats://saved`, `chats://compact`, `metrics://sample` (not sent while the window is hidden or minimised), `metrics://state`, `metrics://request`. Keys are returned only by `remote_keys`; they are not in `settings_get`, logs, or the diagnostics zip. Every command takes one `req` object (`invoke(cmd, { req })`).
 
 | Module | Job |
 | --- | --- |
@@ -145,7 +146,114 @@ and for the 0.1.9 instance definitions (`docs/instances-v1.md`; `src/real/instan
 | `chat.rs` | streaming chat through the gateway like any other client, but each request carries a per-request local proof signed with this Windows user's local token and **no access key**; with no local token nothing is sent at all (the connection is not even opened). The reply length and the thinking switch are settings (`chat.max_tokens`, `chat.thinking`), and a model's thinking streams as its own quiet text above the answer |
 | `monitor.rs` | metrics snapshot, history, CSV export (`PLINTH_EXPORT_PATH=<file>` skips the save dialog, for scripted proofs), the event pump |
 | `remote.rs` | remote access: keys, gateway rebind, management API, firewall check and elevated rule |
+| `../office.rs` | takes the text out of a Word, Excel or PowerPoint file, in a process of its own: the same program started again with `__plinth-office` |
+| `chats.rs`, `chats/` | the saved conversations (`plinth-chatstore`): the `chats_*` commands, one turn from save to reply (`turn.rs`) and the client of a cloud service (`cloud.rs`). See "Saved conversations" below |
 | `errors.rs` | backend errors to `{what, why, next:[{label, action}]}` (task events, chat) or one plain sentence (command errors) |
+
+## Saved conversations
+
+The commands of `src/real/chats/cmds.rs`. The page names ids, versions, new words and files; the history, the address and the key
+are the host's, and an unknown field is refused. An error is the coded JSON of every command (`{ code, params }`).
+
+| Command | `req` | Answer |
+| --- | --- | --- |
+| `chats_status` | `{ retry? }` | `{ state: "ready", read_only, preserved, interrupted, upgraded }` or `{ state: "failed", error }`. The first call opens the store and can take a while; `retry` opens it again after a failure |
+| `chats_create` | `{ title?, target?, temporary?, settings? }` | a conversation |
+| `chats_list` | `{ after?, limit? }` | `{ items: [conversation], next }`, without the `settings` of each; `next` is the `after` of the next page, or null |
+| `chats_search` | `{ query, after?, limit? }` | `{ items: [{ conversation, message, excerpt }], next }` |
+| `chats_get` | `{ id }` | `{ conversation, messages, summary, running, compacting }`: the branch the conversation stands on, each message with its `siblings`; `summary` is `{ covers_to, content, model, created_at }` or null; `running` is `{ request, reply }` or null; `compacting` is the request of `chats_compact` or null |
+| `chats_file` | `{ id, hash }` | the bytes of a saved attachment (`ArrayBuffer`) |
+| `chats_read_office` | `{ reading, name, data }` | `{ parts: [{ name, hidden, text }], incomplete, no_result }`, or null when it was stopped: the text of a Word, Excel or PowerPoint file, old or new. `reading` is any name for this reading, `data` is base64. A part is a sheet or a slide; a Word file is one part. `no_result` is how many formulas have no result in the file. Nothing is saved |
+| `chats_stop_reading` | `{ reading }` | null. Stops that reading; one that is over is no error |
+| `chats_rename`, `chats_pin` | `{ id, title }`, `{ id, pinned }` | `{ version }` |
+| `chats_set_target` | `{ id, target }` | `{ version, target }` |
+| `chats_set_settings` | `{ id, settings }` | `{ version }`. Replaces the whole `settings` |
+| `chats_assistants` | `{}` | `{ default, assistants, snippets, damaged }`. `damaged` is null, or where a file that could not be read was put |
+| `chats_save_assistants` | `{ default, assistants, snippets }` | the same as it is saved now. On an error nothing has changed |
+| `chats_cover` | `{ image }` | the bytes of a picture (`ArrayBuffer`) |
+| `chats_delete`, `chats_undo_delete` | `{ id }` | `{ undo_ms }`, the conversation |
+| `chats_delete_message` | `{ id, message }` | `{ deletion, messages, version, current_leaf, undo_ms }`; `messages` is how many went |
+| `chats_undo_delete_message` | `{ id, deletion }` | the conversation |
+| `chats_select` | `{ id, message }` | as `chats_get`, on the branch of that version |
+| `chats_fork` | `{ id, message, title }` | the new conversation |
+| `chats_send`, `chats_edit` | `{ id, parent, version, content, files? }` | a turn. `parent`: the last message on the page, or for an edit the parent of the edited message; null for the first. |
+| `chats_regenerate` | `{ id, parent, version }` | a turn. `parent` is the user message |
+| `chats_continue` | `{ id, parent, version, content }` | a turn. `parent` is the reply. `content` is the word for "continue": it is sent as a visible message when the engine cannot take up its own last word |
+| `chats_compact` | `{ id, leaf, version, draft_tokens? }` | `{ request, conversation }`. Has notes made that stand for everything before the last question. `leaf` is the last message on the page, `draft_tokens` the estimate of `ui/js/chat-context.js` for the draft. Only on a click |
+| `chat_cancel` | `{ id }` | nothing. `id` is the `request` of a turn or of `chats_compact` |
+| `chats_models` | `{ key_ref }` | `{ data: [{ id }] }` from the saved service. Only on a click |
+| `chats_export` | `{ id, format: "json" or "markdown" }` | `{ cancelled, path }`, after a save dialog |
+| `chats_import` | `{}` | `{ cancelled, conversation? }`, after an open dialog. A file that is not taken fails with `chat_import_not_plinth`, `chat_import_version` or `chat_import_damaged`, before anything is written. When the disk fails while the import is written, no conversation is there, but attachments can be left until the next cleanup or start |
+
+- A `target` in a request is `{ kind: "local" }` (the model that runs now) or `{ kind: "service", key_ref, model? }` (the saved
+  service; its own model when none is named). In an answer it is what the conversation keeps: `model` and `instance_alias`, or
+  `model` and `host`. The page shows that `host` beside the composer,
+  and says that the connection is not encrypted when the `baseUrl` of `byok_get` begins with `http:`. What the person chose last is in the
+  setting `chat_target`, which only the page reads: a new conversation begins with it.
+- `service_id` in a target is the random `keyRef` the service was saved under. Saving a service again, even only with another model, gives
+  a new one, and the conversations that used the old one then fail with `chat_service_changed`, with nothing sent. The page has the
+  user choose the target once more (`chats_set_target`) and needs no other question. The reference is not a secret and allows nothing,
+  but a JSON export has it in it.
+- A request that is out when the service is saved again or removed ends with the service it was sent to, and its answer is saved. A list of
+  models that comes back after that is dropped with `chat_service_changed`.
+- An imported conversation has `target: null`. Its `imported_target` is only there to be shown: the page must not choose a target from it
+  by itself.
+- A file is `{ name, mime, data }` with standard base64, or `{ message, hash }` for one that a message of the conversation has. A text
+  with `; plinth=kept` at the end of its `mime` is saved with the message and not sent.
+- Questions without an answer between them (the reply failed or was stopped before a word came) are sent as one message; what is saved
+  and shown does not change.
+- A turn answers `{ request, conversation, version, user, reply }`; `user` is null when no message was added. If the command fails,
+  nothing was saved and nothing was sent.
+- `chat://delta` carries `id` (the request), `conversation` and `reply`. While `done` is false: `thinking`, `delta` and `at: { thinking,
+  delta }`, the place of these words in the reply, counted like the `length` of a JavaScript string. The last one has `done: true`,
+  `status` (`done`, `stopped`, `failed`, `interrupted`, `refused`), the new `version`, `finish_reason`, `sent`, the figures (null when
+  nobody measured them), and `error` or `cancelled` when that applies. Only `sent: false` means that nothing left this PC.
+- A reply is complete with its finish reason. The usage and `[DONE]` may still follow, for five seconds; then the turn ends as `done` and
+  the connection is dropped, for some services send neither. A stop in that time gives `done` as well. `elapsed_ms` and `tok_s` do not
+  count the wait. Without a finish reason nothing is cut short.
+- Listen all the time. An event can come before the answer of its command, or while `chats_get` is loading: keep it until the answer is
+  there, then apply what is at or after the length the reply already has.
+- When the end of a reply cannot be saved, the last event has `save_error` and no `version`, and the conversation stays busy
+  (`chat_busy`) until `chats://saved` brings `{ conversation, reply, version }`. That event does not say again how the reply ended:
+  act on `status` when `save_error` comes, for `refused` as well.
+- A last piece that was lost leaves no gap to notice. After the last event without `save_error`, and after `chats://saved`, the page reads
+  the conversation once more with `chats_get`; what is saved is right. A command that changes the messages waits for that.
+- `chats://compact` carries `id` (the request) and `conversation`. While `done` is false: `pass`, `part` and `parts`, before each request.
+  The last one has `done: true`, `sent`, and either the new `version` (the notes are saved), `cancelled` or `error`. It never mixes
+  with `chat://delta`.
+- `settings` of a conversation is `{ system_prompt?, params, assistant? }`. `params` has `max_tokens`, `thinking`, `temperature`, `top_p`,
+  `top_k` and `min_p`, each only when the user filled it in; what is not there is not sent, and the engine or the service uses its own
+  default. `assistant` is `{ id, name }` and only shown. `thinking` is not sent to a cloud service. A conversation without `params` is
+  from before there were any and goes on with `chat` of the settings. The next request takes what is saved then, also to answer again or
+  to go on with a reply.
+- An assistant is `{ id, name, system_prompt, params, model?, cover }`, a phrase `{ id, title, text }`. The page copies the prompt and the
+  parameters into the `settings` of a new conversation; a later change of the assistant does not reach it. The one with the id `plain`
+  is always there and first; the page has the word for it while its `name` is empty. `model` is `{ kind: "local", model }` or
+  `{ kind: "service", host, model }`. `cover` is the name of one that the page draws, or `{ image }`; to save a new picture the page
+  sends `{ mime, data }` in its place (PNG, JPEG or WebP in base64). All of it is in `chat/assistants.json` and `chat/covers`, not in
+  the settings, which go into the diagnostics package. A text is never searched for variables.
+- The system prompt and the notes of a summary are one system message, the prompt first. The prompt is not summarized.
+- `chat_engine_refused` and the errors of a service have in `said` what the engine or the service said. That can have words of the
+  conversation in it: it is shown, and goes neither into the log nor into a report.
+- `chats_compact` sends the earlier messages to the target of the conversation; the line beside the composer that names the host covers it.
+  It needs a complete answer to the last question and something before it, and no pictures in the messages that no notes
+  stand for yet. An answer that was cut off for its length (`finish_reason: "length"`) counts as complete: it stays as it is and can
+  still be continued. The notes may be as long as the context allows: the request has no `max_tokens`, not even that of the settings, and
+  any number of requests is made. A model that fills its context, or makes nothing shorter in a pass, ends it without notes.
+  A conversation writes a reply or is summarized, not both: the other command fails with `chat_compacting` or `chat_busy`.
+- The notes are saved once, when all of them are there; a stop, an error or quitting leaves nothing. A new title, a pin or another
+  branch does not matter meanwhile. Deleting one of the messages the notes stand for, or the whole conversation, ends it with
+  `chat_compact_changed` at any time. Deleting the last question or its answer, or a message on another branch, does not.
+- Choosing another target or saving the service again keeps every further request from being sent, for the next part or the next pass:
+  it ends with `chat_compact_changed` or `chat_service_changed`, and nothing is saved. The last request needs no other after it, so its
+  answer is still saved when the service is saved again while it is out or after it came back, and when another target is chosen after it
+  came back. Another target chosen while it is out ends it.
+- From then on requests that have these messages on their branch carry the notes instead. The messages stay on the page. `summary` is
+  null while the branch ends with the last message the notes stand for.
+- `interrupted` replies, those that were `stopped` and those with `finish_reason: "length"` are the ones to offer "continue" for, when they
+  have text. Without any (only thinking, or blank) `chats_continue` fails with `chat_nothing_to_continue`; offer to write it again.
+- A temporary conversation (`temporary: true`) is not in the list and is gone when Plinth quits. Every other command works on it.
+  It is still there when an update could not be installed.
 
 Behaviour worth knowing:
 
@@ -211,7 +319,8 @@ cargo test --workspace
 | `proof-import-groups.mjs` | real | Issue #39 part 2: a parent folder is listed as the models it holds (the split shards and the projector stay with their model, the ids are shown), select all/none, only the ticked models are imported as their own `local/<folder>` models, and the imported folder is byte-identical afterwards. 10 checks, zh-CN dark screenshots in `screenshots/issue39-import/`. |
 | `proof-misc.mjs` | real | Earlier-Plinth notice and by-reference import (fixture folder, files stay byte-identical), cache cleanup with confirm, start with Windows (test Run key), tray, notification, proxy settings. |
 | `proof-179-single-instance.mjs` | real | One Plinth per data folder (issue #179): the first start's window, the X button hiding it to the tray, a second start of the same profile exiting 0 by itself with the first window back and in front (from the tray, and with the window already up), another data folder starting its own instance (which is what keeps the throw-away profiles under `tools/` working), and no stale lock after a hard end. 13 checks over two throw-away profiles; the window state is Windows' own answer (`win-instance.ps1`). Needs a debug build with `--features custom-protocol`. |
-| `walk.mjs`, `tour.mjs`, `gateway-check.mjs`, `kbd-check.mjs` | mock | Build with `--features "custom-protocol mock-backend"` first. |
+| `walk.mjs`, `tour.mjs`, `gateway-check.mjs`, `kbd-check.mjs` | mock | Build with `--features "custom-protocol mock-backend"` first. The mock backend has no conversations; scripts that chat put `fake-chats.mjs` behind the page with `demo-chats.mjs`. |
+| `proof-chats.mjs`, `proof-chat-targets.mjs`, `proof-chat-documents.mjs`, `proof-chat-markdown.mjs` | - | The chat page in Edge without the app: `ui-in-edge.mjs` serves `ui/` with the CSP of the app and `fake-chats.mjs` as the backend. No build. |
 | `make-tray.mjs` | - | Regenerates the two tray PNGs from the tokens. |
 
 Screenshots of the mock are in `screenshots/`; real runs in `screenshots/real/`.

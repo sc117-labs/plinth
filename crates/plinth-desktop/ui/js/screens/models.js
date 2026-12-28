@@ -138,6 +138,22 @@ function projectorLine(c) {
   return n ? `<p class="t-meta">${ico('download', true)}${th(n.key, n.params)}</p>` : '';
 }
 
+// Hub card data carries the repository listing, not the pack manifest. The backend's two missing-companion
+// details are filename/listing based, so show a neutral bilingual wording with the explicit missing files;
+// structural sidecar-only, metadata and support details keep their original wording.
+const STRATA_HUB_REQUIRES = /^Strata requires (.+) beside the pack\.$/;
+const STRATA_HUB_HINTED = /^Qwen4 companion (.+) is missing beside .+\. The path or name also contains .+, which may indicate a .+ Strata native pack; if it is one, this build does not support that shape, and the Qwen4 PLE table and tokenizer files do not apply to it\. Nothing was downloaded\.$/;
+function hubNativeCardReason(reason) {
+  const p = reason?.params || {};
+  if (reason?.code === 'hub_pack_unavailable' && p.engine === 'Strata' && typeof p.detail === 'string') {
+    const simple = p.detail.match(STRATA_HUB_REQUIRES);
+    const hinted = simple ? null : p.detail.match(STRATA_HUB_HINTED);
+    const missing = simple?.[1] || hinted?.[1];
+    if (missing) return t('msg.hub_pack_unconfirmed_companions', { file: p.file || '', engine: p.engine, missing });
+  }
+  return msgText(reason);
+}
+
 function cardHtml(c) {
   const v = c.verdict, f = c.files.find((x) => x.name === c.selected_file) || c.files[c.recommended];
   const cur = S.current?.repo === c.repo;
@@ -145,7 +161,7 @@ function cardHtml(c) {
   return `<article class="mcard${cur ? ' sel' : ''}" data-repo="${esc(c.repo)}">
     ${c._role ? `<p class="t-eyebrow">${esc(t('starter.role.' + c._role))}</p>` : ''}
     <header><span class="fam-card">${cardFamilyIcon(c)}</span><div class="grow"><h3 class="t-card">${esc(c.name)}</h3><p class="t-meta">${esc(authorLabel(c))}${c.params_b > 0 ? ` · ${c.params_b}B ${hint('params', '?')}` : ''}${f.native_engine ? '' : ` · ${esc(t('task.' + c.task))}${c.moe ? t('models.mixture_of_experts') : ''}`}</p></div>${verdictBadge(v)}</header>
-    <p class="t-meta">${f.native_engine ? esc(msgText(v.reason)) : esc(msgText(c.summary))}</p>
+    <p class="t-meta">${f.native_engine ? esc(hubNativeCardReason(v.reason)) : esc(msgText(c.summary))}</p>
     ${projectorLine(c)}
     <div class="chips">
       ${eng ? `<span class="badge ${ENGINE_KIND[eng] || 'mist'}">${esc(ENGINE_NAME[eng] || eng)}</span>` : ''}
@@ -606,22 +622,110 @@ function mixedWeightsMissingShards(candidates) {
   return found;
 }
 
+/**
+ * Single-candidate name-only evidence already returned by the backend's completed scan. Accepts only
+ * one non-companion candidate and bounded unique integer part numbers; legacy absent, malformed, or
+ * multi-candidate payloads fall back to no hint. Never asserts files are missing on disk.
+ */
+function singleGroupNotListed(candidates) {
+  if (!Array.isArray(candidates) || candidates.length !== 1) return null;
+  const c = candidates[0];
+  if (!c || c.companion_only === true) return null;
+  const raw = c.not_listed_shard_parts;
+  if (raw === undefined || raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const total = raw.total;
+  const parts = raw.not_listed_parts;
+  if (!Number.isInteger(total) || total < 2 || total > MISSING_SHARD_LIMITS.total) return null;
+  if (!Array.isArray(parts) || parts.length === 0 || parts.length > MISSING_SHARD_LIMITS.parts) return null;
+  const seen = new Set();
+  const clean = [];
+  for (const part of parts) {
+    if (!Number.isInteger(part) || part < 1 || part > total || seen.has(part)) return null;
+    seen.add(part);
+    clean.push(part);
+  }
+  clean.sort((a, b) => a - b);
+  return { total, parts: clean };
+}
+
+/** Local import preview only: the folder scan has file names/sizes but no pack manifest, so keep the explicit
+ *  missing-file evidence from the backend without asserting a family or that those files are required companions. */
+const STRATA_PREVIEW_UNCERTAIN = new Set(['import_strata_companions', 'strata_shape_unsupported']);
+function importPreviewWarningText(candidate, warning, result, imported) {
+  if (!(candidate.format === 'strata' && warning && STRATA_PREVIEW_UNCERTAIN.has(warning.code))) return msgText(warning);
+  const missing = String(warning.params?.missing || warning.params?.files || '').trim();
+  if (!missing) return msgText(warning);
+  const key = !result?.added ? 'models.import_strata_unconfirmed_companions'
+    : imported.has(candidate.id) ? 'models.import_strata_unconfirmed_imported'
+    : 'models.import_strata_unconfirmed_unticked';
+  return t(key, { missing });
+}
+
 function importHtml() {
   const i = M.imp;
   const path = $('#imp-path')?.value ?? i?.path ?? '';
   const sel = i?.selected || [];
+  // After confirmation the backend lists the entries it really imported; fall back to the ticks only for older responses.
+  const imported = new Set(Array.isArray(i?.imported) ? i.imported.map((r) => r?.id || r?.repo).filter(Boolean) : sel);
+  const rowSelection = i?.added ? [...imported] : sel;
+  const notImported = i?.added ? (i?.candidates || []).filter((c) => !imported.has(c.id)) : [];
   const total = i?.candidates?.length || 0;
   const all = total > 0 && sel.length === total;
   const hasMixedWeights = i?.folder_hint === 'mixed_weights';
   const folderHint = hasMixedWeights ? (mixedWeightsHint(i?.candidates) || 'models.import_mixed_weights')
     : i?.folder_hint === 'multiple_folders' ? 'models.import_multiple_folders' : null;
   const insideLibraryHint = i?.source_inside_library === true && !i.added && !i.error && !i.conflict;
+  const topLevelSignal = i?.local_model_top_level;
+  const topLevelHint = i?.source_inside_library === true
+    && topLevelSignal?.status === 'unconfirmed'
+    && Number.isInteger(topLevelSignal.file_count)
+    && topLevelSignal.file_count > 0
+    && !i.added && !i.error && !i.conflict
+    ? th('models.import_local_model_top_level', { files: raw(topLevelSignal.file_count) })
+    : null;
+  const standardSplitParts = topLevelSignal?.standard_split_parts;
+  const standardSplitHint = i?.source_inside_library === true
+    && topLevelSignal?.status === 'unconfirmed'
+    && Number.isInteger(topLevelSignal.file_count)
+    && topLevelSignal.file_count > 0
+    && Number.isInteger(standardSplitParts)
+    && standardSplitParts >= 2
+    && standardSplitParts <= topLevelSignal.file_count
+    && !i.added && !i.error && !i.conflict
+    ? th('models.import_local_model_top_level_standard_split', { parts: raw(standardSplitParts) })
+    : null;
+  const localRegistration = i?.local_registration;
+  const singleCandidate = Array.isArray(i?.candidates)
+    && i.candidates.length === 1
+    && !!i.candidates[0]
+    && i.candidates[0].companion_only !== true;
+  const localRegistrationStatus = i?.source_inside_library === true
+    && singleCandidate
+    && localRegistration !== null
+    && typeof localRegistration === 'object'
+    && !Array.isArray(localRegistration)
+    && localRegistration.verification === 'not_performed'
+    && (localRegistration.status === 'clue' || localRegistration.status === 'no_clue' || localRegistration.status === 'unknown')
+    ? localRegistration.status : null;
+  const localRegistrationText = !i?.added && !i?.error && !i?.conflict
+    ? (localRegistrationStatus === 'clue'
+        ? t('models.import_local_registration_clue')
+        : localRegistrationStatus === 'no_clue'
+          ? t('models.import_local_registration_no_clue')
+          : localRegistrationStatus === 'unknown'
+            ? t('models.import_local_registration_unknown')
+            : null)
+    : null;
   const missingShardGroups = hasMixedWeights && folderHint === 'models.import_mixed_weights_shards' && !i?.added && !i?.error && !i?.conflict
     ? mixedWeightsMissingShards(i?.candidates) : null;
   const missingShardHint = missingShardGroups
     ? t('models.import_mixed_weights_missing_shards', {
         groups: missingShardGroups.map((g) => th('models.import_mixed_weights_missing_group', { base: g.base, parts: g.parts.map(String), total: g.total })).join(t('sep.list')),
       })
+    : null;
+  const notListedSignal = singleGroupNotListed(i?.candidates);
+  const notListedHint = notListedSignal && !i?.added && !i?.error && !i?.conflict
+    ? th('models.import_single_group_not_listed', { parts: notListedSignal.parts.map(String), total: notListedSignal.total })
     : null;
   const totalLabel = hasMixedWeights || i?.candidates?.some((c) => c.companion_only) ? th('models.import_entries', { n: raw(total) })
     : total === 1 ? t('models.one_model_in_this_folder') : th('models.models_in_this_folder', { n: raw(total) });
@@ -631,21 +735,25 @@ function importHtml() {
     <p class="t-meta" id="import-folder-guidance">${t('models.import_folder_guidance')}</p>
     <div class="input-row"><input class="input mono" id="imp-path" placeholder="${ta('common.d_models_some_model')}" value="${esc(path)}" aria-label="${ta('models.model_folder_path')}" autocomplete="off"><button class="btn btn-outline" id="imp-pick" data-action="imp-pick">${ico('folder', true)}${t('models.choose_folder')}</button><button class="btn btn-primary" id="imp-scan" data-action="imp-scan">${ico('search', true)}${t('common.check')}</button></div>
     ${insideLibraryHint ? `<p class="t-meta" id="import-inside-library-hint" role="status">${ico('info', true)} ${esc(t('msg.lib_import_inside'))}</p>` : ''}
+    ${topLevelHint ? `<p class="t-meta" id="import-local-model-top-level-hint" role="status">${ico('info', true)} ${topLevelHint}</p>` : ''}
+    ${standardSplitHint ? `<p class="t-meta" id="import-local-model-standard-split-hint" role="status">${ico('info', true)} ${standardSplitHint}</p>` : ''}
+    ${localRegistrationText ? `<p class="t-meta" id="import-local-registration-hint" role="status">${ico('info', true)} ${esc(localRegistrationText)}</p>` : ''}
     ${i?.error ? errorBlock({ what: t('common.this_folder_cant_be_used'), why: i.error, next: [{ label: t('models.choose_again'), action: 'imp-pick' }] }) : ''}
     ${i?.conflict ? `<div class="err-block" role="alert">${ico('warning')}<div class="grow"><p class="t-item">${esc(i.conflict.what)}</p><p class="t-meta">${esc(i.conflict.why)}</p><div class="chips"><button class="btn btn-primary sm" data-action="imp-replace" ${S.importing ? 'aria-disabled="true"' : ''}>${ico('refresh', true)}${t('models.replace_existing')}</button><button class="btn btn-ghost sm" data-action="imp-conflict-back">${t('common.cancel')}</button></div></div></div>` : ''}
     ${total ? `<div class="imp-res">
       <div class="acts-row"><p class="t-item">${totalLabel}${i.guess_repo ? th('models.looks_like', { guess_repo: i.guess_repo }) : ''}</p>
-        ${total > 1 ? `<button class="btn btn-ghost sm" data-action="imp-toggle" data-mode="${all ? 'none' : 'all'}">${ico(all ? 'check' : 'plus', true)}${all ? t('models.select_none') : t('models.select_all')}</button>` : ''}</div>
+        ${total > 1 && !i?.added ? `<button class="btn btn-ghost sm" data-action="imp-toggle" data-mode="${all ? 'none' : 'all'}">${ico(all ? 'check' : 'plus', true)}${all ? t('models.select_none') : t('models.select_all')}</button>` : ''}</div>
       ${folderHint && !i.added && !i.error && !i.conflict ? `<p class="t-meta" id="import-folder-hint" role="status">${ico('info', true)} ${t(folderHint)}</p>` : ''}
       ${missingShardHint ? `<p class="t-meta" id="import-missing-shards-hint" role="status">${ico('info', true)} ${missingShardHint}</p>` : ''}
-      <ul class="items imp-cands">${candidateRows(i.candidates, sel)}</ul>
+      ${notListedHint ? `<p class="t-meta" id="import-single-group-not-listed-hint" role="status">${ico('info', true)} ${notListedHint}</p>` : ''}
+      <ul class="items imp-cands">${candidateRows(i.candidates, rowSelection, (c, w) => importPreviewWarningText(c, w, i, imported), { readOnly: !!i?.added })}</ul>
       ${sharedPreviewHtml(i)}
       ${i.depth_limited ? `<p class="t-meta">${ico('info', true)} ${t('models.scan_depth_limited')}</p>` : ''}
       ${importStorageHtml(i)}
       ${sharedFailureHtml(i)}
       ${sharedResultHtml(i)}
       ${importBar(S.importing)}
-      <div class="foot-row">${i.added ? `<span class="badge sage">${ico('success', true)}${i.refreshed ? t('models.already_in_library') : t('models.added_to_the_model_library')}</span><button class="btn btn-primary sm" data-action="imp-use">${ico('start', true)}${t('models.use_it_to_prepare')}</button>` : `<button class="btn btn-ghost sm" data-action="imp-cancel" ${S.importing ? 'disabled' : ''}>${t('common.cancel')}</button><button class="btn btn-primary sm" data-action="imp-add" ${S.importing || !hasSelectedModel(i) || sharedIncomplete(i) || !!i.shared_failure ? 'aria-disabled="true"' : ''}>${ico('plus', true)}${t('models.add_to_library')}</button>`}</div></div>` : ''}
+      <div class="foot-row">${i.added ? `<span class="badge sage">${ico('success', true)}${i.refreshed ? t('models.already_in_library') : t('models.added_to_the_model_library')}</span>${notImported.length ? `<span class="t-meta" id="import-receipt-unticked">${esc(t('models.import_receipt_unticked', { n: notImported.length }))}</span>` : ''}<button class="btn btn-primary sm" data-action="imp-use">${ico('start', true)}${t('models.use_it_to_prepare')}</button>` : `<button class="btn btn-ghost sm" data-action="imp-cancel" ${S.importing ? 'disabled' : ''}>${t('common.cancel')}</button><button class="btn btn-primary sm" data-action="imp-add" ${S.importing || !hasSelectedModel(i) || sharedIncomplete(i) || !!i.shared_failure ? 'aria-disabled="true"' : ''}>${ico('plus', true)}${t('models.add_to_library')}</button>`}</div></div>` : ''}
   </section>`;
 }
 
@@ -782,7 +890,7 @@ function detailHtml() {
   const nativePack = M.sel === rec.name ? packHtml(c) : '';
   return `<div class="in">
     <header class="dm-head"><span class="fam-card">${cardFamilyIcon(c, false)}</span><div class="grow"><p class="t-eyebrow">${esc(c.repo)}</p><h2 class="t-section" id="dm-t">${esc(c.name)}</h2></div><button class="icon-btn" data-action="dlg-close" data-dlg="dlg-model" aria-label="${ta('common.close')}">${ico('close')}</button></header>
-    <div class="verdict-box" data-level="${v.level}">${verdictBadge(v)}<p class="t-item">${esc(msgText(v.reason))}</p></div>
+    <div class="verdict-box" data-level="${v.level}">${verdictBadge(v)}<p class="t-item">${esc(hubNativeCardReason(v.reason))}</p></div>
     <h3 class="t-card">${t('models.pick_a_file')} ${hint('quant', t('models.what_is_quantization'))}</h3>
     <div class="file-list" role="radiogroup" aria-label="${ta('models.file_version')}">${c.files.map((x) => `<button class="row${x.name === f.name ? ' sel' : ''}" role="radio" aria-checked="${x.name === f.name}" data-action="model-file" data-file="${esc(x.name)}">
       <span class="grow"><span class="t-item">${esc(quantLabel(x.quant))}${x.recommended ? t('models.recommended') : ''}</span><span class="t-meta mono">${esc(x.name)}${x.split > 1 ? t('models.other_2', { split: x.split }) : ''}</span></span>
@@ -923,7 +1031,7 @@ export const actions = {
   async 'imp-scan'() { if (S.importing) return; M.imp = { path: $('#imp-path').value.trim() }; await scan(); },
   // Select all / none: the boxes already on screen tick or untick in place (no redraw), so the check animates.
   'imp-toggle'(b) {
-    if (S.importing || !M.imp?.candidates) return;
+    if (S.importing || M.imp?.added || !M.imp?.candidates) return;
     const all = M.imp.candidates.map((c) => c.id);
     M.imp.selected = b.dataset.mode === 'all' ? all : [];
     if (M.imp.candidates.some((c) => c.files?.some((f) => SHARED_ROLES.some((role) => role.kind === f.kind)))) {
@@ -994,7 +1102,7 @@ export const actions = {
  * backend refreshes the record and says so (`refreshed`), and the screen ends on a success message either way.
  */
 async function doImport(replace) {
-  if (S.importing || !M.imp?.path || M.imp.shared_failure || !hasSelectedModel(M.imp) || sharedIncomplete(M.imp)) return;
+  if (S.importing || !M.imp?.path || M.imp.added || M.imp.shared_failure || !hasSelectedModel(M.imp) || sharedIncomplete(M.imp)) return;
   S.importing = { pct: 0, message: null };
   if (replace) M.imp = { ...M.imp, conflict: null };
   draw();
@@ -1030,6 +1138,7 @@ async function doImport(replace) {
 export function onChange(e) {
   if (S.importing) return;
   const box = e.target;
+  if (M.imp?.added && (box?.dataset?.imp || box?.dataset?.sharedRole || box?.dataset?.sharedCompanion || box?.dataset?.sharedModel || box?.dataset?.sharedProfile)) return;
   if (box?.dataset?.sharedRole && M.imp) {
     const s = sharedState(M.imp)[box.dataset.sharedRole];
     if (s) { s.on = !!box.checked; draw(); }
@@ -1081,6 +1190,7 @@ export function onChange(e) {
 
 /** The draft profile name is kept while typing; no other field uses this input. */
 export function onInput(e) {
+  if (M.imp?.added) return;
   if (e.target?.dataset?.sharedProfile && M.imp) {
     const s = sharedState(M.imp).draft;
     if (s) s.profile = e.target.value;

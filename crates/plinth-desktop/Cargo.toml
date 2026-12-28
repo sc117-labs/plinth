@@ -23,11 +23,14 @@ tauri-plugin-updater = "2"
 tauri-plugin-notification = "2"
 tauri-plugin-opener = "2"
 regex = "1"
+base64.workspace = true
 zip = { workspace = true }
+# the text of Word, Excel and PowerPoint files, old and new (src/office.rs)
+office_oxide = "0.1.17"
 sha2.workspace = true
 serde = { workspace = true }
 serde_json = { workspace = true }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "io-util", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "time", "net", "io-util", "sync"] }
 fs4 = { workspace = true }
 same-file.workspace = true
 percent-encoding = "2"
@@ -35,6 +38,7 @@ tempfile = { workspace = true }
 plinth-core = { workspace = true }
 plinth-runtime = { workspace = true }
 plinth-hub = { workspace = true }
+plinth-chatstore = { workspace = true }
 plinth-engines = { workspace = true }
 reqwest = { workspace = true }
 rustls = { workspace = true }
@@ -47,7 +51,7 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 winreg = { workspace = true }
-windows-sys = { workspace = true, features = ["Win32_Security_Credentials", "Win32_UI_WindowsAndMessaging", "Win32_UI_Controls", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_Globalization", "Win32_System_DataExchange", "Win32_Graphics_Gdi"] }
+windows-sys = { workspace = true, features = ["Win32_Security_Credentials", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_Globalization", "Win32_System_DataExchange", "Win32_Graphics_Gdi"] }
 
 [dev-dependencies]
 flate2.workspace = true

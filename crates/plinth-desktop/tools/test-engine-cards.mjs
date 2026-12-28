@@ -395,3 +395,83 @@ test('Install asks only for an engine; an unidentified Radeon never suggests swi
     bridge.event.listen = listen;
   }
 });
+
+test('Strata RC/final desktop can_update gates the Update button and keeps latest distinct from verified (#554)', async () => {
+  setup();
+  const { engUpdCard } = await import(file('engupd.js'));
+  const base = {
+    id: 'strata', installed: true, installed_backend: 'hip_rdna4', support: 'automatic', control_repair: false,
+    trust: 'github_official', download_bytes: 10_000_000, problem: null, previous: { version: '0.1.85' },
+  };
+  const row = (card, id = 'strata') => card.split(`<li data-engine="${id}"`)[1]?.split('</li>')[0] || '';
+  for (const language of ['zh-CN', 'en']) {
+    i18n.setLanguage(language);
+    S.engUpdRun = { busy: false };
+    // RC -> trusted final: backend can_update=true renders the Update button.
+    S.engUpd = { checked_ms: Date.now(), engines: [{ ...base, installed_version: '0.1.89-rc.1', latest_version: '0.1.89', upstream_version: '0.1.89', verified_version: '0.1.89', update_available: true, can_update: true, blocked: null }] };
+    let r = row(engUpdCard());
+    assert.ok(r.includes('data-action="engupd-update"') && r.includes('data-can-update="true"'), r);
+    assert.ok(r.includes(t('engupd.action.update', { version: '0.1.89', size: '10 MB' })), r);
+    assert.ok(r.includes('0.1.89') && !r.includes(t('engupd.blocked.ahead')), r);
+    // Final -> candidate RC: backend blocked=ahead/can_update=false renders no Update button.
+    S.engUpd = { checked_ms: Date.now(), engines: [{ ...base, installed_version: '0.1.89', latest_version: '0.1.89-rc.1', upstream_version: '0.1.89-rc.1', verified_version: '0.1.89-rc.1', update_available: false, can_update: false, blocked: 'ahead' }] };
+    r = row(engUpdCard());
+    assert.ok(!r.includes('data-action="engupd-update"') && r.includes('data-can-update="false"'), r);
+    assert.ok(r.includes(t('engupd.badge.ahead')) && r.includes(t('engupd.blocked.ahead')), r);
+    // Same-version companion repair still shows the repair action.
+    S.engUpd = { checked_ms: Date.now(), engines: [{ ...base, installed_version: '0.1.89', latest_version: '0.1.89', upstream_version: '0.1.89', verified_version: '0.1.89', update_available: true, can_update: true, control_repair: true, blocked: null }] };
+    r = row(engUpdCard());
+    assert.ok(r.includes('data-action="engupd-update"') && r.includes('data-control-repair="true"'), r);
+    assert.ok(r.includes(t('engupd.action.repair_nosize', { version: '0.1.89' })), r);
+    // Unknown version, offline cache and untrusted latest stay blocked with no Update button.
+    for (const [blocked, trusted, verified] of [['unknown_version', 'github_official', '0.1.89'], ['offline', 'github_official', '0.1.89'], ['mirror_only', 'mirror_only', null]]) {
+      S.engUpd = { checked_ms: Date.now(), engines: [{ ...base, installed_version: '0.1.89-rc.1', latest_version: '0.1.89', upstream_version: '0.1.89', verified_version: verified, update_available: true, can_update: false, blocked, trust: trusted }] };
+      r = row(engUpdCard());
+      assert.ok(!r.includes('data-action="engupd-update"') && r.includes('data-can-update="false"'), `${blocked}: ${r}`);
+      assert.ok(r.includes(t(`engupd.blocked.${blocked}`)), `${blocked}: ${r}`);
+      if (!verified) assert.ok(!r.includes(t('engupd.verified', { version: '0.1.89' })), `untrusted latest is not shown as verified: ${r}`);
+    }
+  }
+});
+
+test('a failed engine check shows a fixed bilingual retry hint without raw error details (#551)', async () => {
+  setup();
+  const { engUpdCard } = await import(file('engupd.js'));
+  const rawSensitive = 'GitHub could not be reached: https://user:secret@mirror.example/private/path?token=abc /home/alice/.config/plinth C:\Users\alice\AppData\plinth';
+  const hostile = 'remote said <img src=x onerror=alert(1)> & https://mirror.example/leak token=abc';
+  const engineRow = (card, id) => card.split(`<li data-engine="${id}"`)[1]?.split('</li>')[0] || '';
+  for (const language of ['zh-CN', 'en']) {
+    i18n.setLanguage(language);
+    S.engUpdRun = { busy: false };
+    const fixed = t('engupd.problem');
+    assert.ok(fixed && !fixed.includes('{detail}') && !fixed.includes('{'), `${language} fixed hint has no detail placeholder: ${fixed}`);
+    assert.notEqual(fixed, t('engupd.retry_hint'), `${language} fixed hint does not blame the network`);
+    S.engUpd = { checked_ms: Date.now(), engines: [
+      { id: 'strata', installed: true, installed_version: '0.1.85', installed_backend: 'hip_rdna4', problem: rawSensitive, previous: { version: '0.1.83' } },
+      { id: 'basalt', installed: true, installed_version: 'v0.7.1', blocked: 'converter', problem: hostile },
+      { id: 'polystrata', installed: true, installed_version: 'poly.12', problem: hostile },
+    ] };
+    const card = engUpdCard();
+    const strata = engineRow(card, 'strata');
+    assert.ok(strata.includes(t('engupd.badge.unknown')), card);
+    assert.ok(strata.includes(fixed), card);
+    assert.ok(strata.includes('data-action="engupd-check"'), `${language} retry action remains: ${strata}`);
+    for (const raw of ['GitHub could not be reached', 'user:secret', 'mirror.example', 'private/path', 'token=abc', '/home/alice', 'C:\Users\alice', rawSensitive]) {
+      assert.ok(!strata.includes(raw), `${language} raw problem detail leaked (${raw}): ${strata}`);
+    }
+    assert.ok(strata.includes(t('engupd.action.back', { version: '0.1.83' })), card);
+    const basalt = engineRow(card, 'basalt');
+    assert.ok(basalt.includes(t('engupd.blocked.converter')), card);
+    assert.ok(!basalt.includes('remote said') && !basalt.includes('mirror.example'), card);
+    const polystrata = engineRow(card, 'polystrata');
+    assert.ok(polystrata.includes(fixed), card);
+    assert.ok(polystrata.includes('data-action="engupd-check"'), polystrata);
+    assert.ok(!polystrata.includes('<img') && !polystrata.includes('mirror.example') && !polystrata.includes('token=abc'), polystrata);
+    // Network failures also show only the fixed hint, never the raw hostname/URL/path.
+    S.engUpd.engines = [{ id: 'strata', installed: true, installed_version: '0.1.85', installed_backend: 'hip_rdna4', problem: 'GitHub could not be reached: api.github.com did not answer (https://api.github.com/repos/Niko1221/Strata /tmp/cache)' }];
+    const net = engineRow(engUpdCard(), 'strata');
+    assert.ok(net.includes(fixed), net);
+    assert.ok(net.includes('data-action="engupd-check"'), net);
+    for (const raw of ['api.github.com', 'https://', '/tmp/cache', 'GitHub could not be reached']) assert.ok(!net.includes(raw), `${language} raw network detail leaked (${raw}): ${net}`);
+  }
+});

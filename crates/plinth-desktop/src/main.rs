@@ -9,6 +9,10 @@ fn main() {
     if let Some(code) = plinth_engines::native_step::maybe_run() {
         std::process::exit(code);
     }
+    // a Word, Excel or PowerPoint file is read by this program started again as well (src/office.rs)
+    if let Some(code) = plinth_desktop_lib::office::maybe_run() {
+        std::process::exit(code);
+    }
     // Windows names a notification, and groups its taskbar button, by the app id: claim the one the installer writes on
     // the shortcuts, before any window exists (src/app_id.rs). Nothing to do on the other platforms.
     let app_id = plinth_desktop_lib::app_id::claim_process_identity();

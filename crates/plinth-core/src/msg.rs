@@ -272,6 +272,10 @@ codes! {
     // definition resolves does not hold the content its `model.sha256` records, so nothing is started
     // and nothing is rewritten. Both digests are shown, so a person can see which file changed.
     InstanceModelMismatch = "instance_model_mismatch" ["path", "expected", "found"] Text;
+    // A saved instance of an engine that has no instance launch bridge in this release (for
+    // example Strata or NInfer): the saved record is kept and the model can still start normally
+    // from the workbench's direct path.
+    InstanceEngineUnavailable = "instance_engine_unavailable" ["engine"] Text;
     MmprojNotFound = "mmproj_not_found" ["detail"] Text;
     ProfileNotFound = "profile_not_found" ["name"] Text;
     DraftNotFound = "draft_not_found" ["detail"] Text;
@@ -375,6 +379,12 @@ codes! {
     // A manually imported CUDA build whose kernels were compiled for another card (its `archs`, or its own fatbin): the start
     // says which targets the build has and what this card reports, and goes on — the engine's own error stays the last word.
     EngineBuildCudaArchMismatch = "engine_build_cuda_arch_mismatch" ["engine", "version", "archs", "compute_capability", "gpu", "source"] Text;
+    // A CUDA llama.cpp build that lists no CUDA device: advisory only, at import/enable, never a refusal.
+    EngineCudaNoDevice = "engine_cuda_no_device" ["version", "cuda", "files"] Text;
+    // A CUDA llama.cpp start that was asked to use CUDA but loaded no layers on the GPU and ran on the CPU: a notice only.
+    EngineCudaCpuFallback = "engine_cuda_cpu_fallback" ["version", "cuda", "files"] Text;
+    // A CUDA llama.cpp build that reports no CUDA device although all expected runtime files are beside the llama-server executable.
+    EngineCudaNoDeviceRuntimePresent = "engine_cuda_no_device_runtime_present" ["version", "cuda"] Text;
     // Why an engine is in the recommendation order (see plinth_engines::recommend), and the retry a failed start offers.
     // One code per (engine, card class): the row has to say why it is there *on this PC*, not in general.
     EngineChoiceBasalt = "engine_choice_basalt" [] Text;
@@ -523,14 +533,67 @@ codes! {
     ChatGatewayDown = "chat_gateway_down" [] WhatWhy;
     ChatNotReady = "chat_not_ready" [] WhatWhy;
     ChatFailed = "chat_failed" ["status"] WhatWhy;
+    ChatEngineRefused = "chat_engine_refused" ["status", "said"] WhatWhy;
     ChatInterrupted = "chat_interrupted" [] WhatWhy;
     ChatNoLocalToken = "chat_no_local_token" [] WhatWhy;
     // Attachments in the in-app chat (0.1.7): the composer refuses these before a request is sent, and the
     // backend refuses them again, because the file bytes reach the request builder from the page.
-    ChatAttachmentCount = "chat_attachment_count" ["limit"] WhatWhy;
     ChatAttachmentType = "chat_attachment_type" ["name"] WhatWhy;
     ChatAttachmentSize = "chat_attachment_size" ["name", "size", "limit"] WhatWhy;
+    // A Word, Excel or PowerPoint file of which Plinth takes the text itself.
+    ChatDocumentPassword = "chat_document_password" ["name"] WhatWhy;
+    ChatDocumentUnreadable = "chat_document_unreadable" ["name"] WhatWhy;
     ChatVisionRequired = "chat_vision_required" ["model"] WhatWhy;
+    // The saved conversations and the turns that are sent from them. "Nothing was sent" is only in a sentence for what is refused
+    // before the request leaves.
+    ChatStoreInUse = "chat_store_in_use" [] WhatWhy;
+    ChatStoreBusy = "chat_store_busy" ["code"] WhatWhy;
+    ChatStoreDiskFull = "chat_store_disk_full" [] WhatWhy;
+    ChatStoreAccess = "chat_store_access" ["code"] WhatWhy;
+    ChatStoreDamaged = "chat_store_damaged" ["code"] WhatWhy;
+    ChatStoreNotSetAside = "chat_store_not_set_aside" ["code"] WhatWhy;
+    ChatStoreNewer = "chat_store_newer" [] WhatWhy;
+    ChatStoreFailed = "chat_store_failed" ["detail"] WhatWhy;
+    ChatNotFound = "chat_not_found" [] WhatWhy;
+    ChatChanged = "chat_changed" ["current"] WhatWhy;
+    ChatBusy = "chat_busy" [] WhatWhy;
+    ChatNothingToContinue = "chat_nothing_to_continue" [] WhatWhy;
+    ChatCompacting = "chat_compacting" [] WhatWhy;
+    ChatCompactUnready = "chat_compact_unready" [] WhatWhy;
+    ChatCompactFiles = "chat_compact_files" [] WhatWhy;
+    ChatCompactSpace = "chat_compact_space" [] WhatWhy;
+    ChatCompactContext = "chat_compact_context" [] WhatWhy;
+    ChatCompactThinking = "chat_compact_thinking" [] WhatWhy;
+    ChatCompactEmpty = "chat_compact_empty" [] WhatWhy;
+    ChatCompactCut = "chat_compact_cut" [] WhatWhy;
+    ChatCompactLong = "chat_compact_long" [] WhatWhy;
+    ChatCompactChanged = "chat_compact_changed" [] WhatWhy;
+    ChatNoTarget = "chat_no_target" [] WhatWhy;
+    ChatImportNotPlinth = "chat_import_not_plinth" ["detail"] WhatWhy;
+    ChatImportVersion = "chat_import_version" ["detail"] WhatWhy;
+    ChatImportDamaged = "chat_import_damaged" ["detail"] WhatWhy;
+    ChatNotAccepted = "chat_not_accepted" ["detail"] WhatWhy;
+    ChatTooLarge = "chat_too_large" ["size", "limit"] WhatWhy;
+    ChatClosing = "chat_closing" [] WhatWhy;
+    ChatModelChanged = "chat_model_changed" ["model"] WhatWhy;
+    ChatServiceUnsupported = "chat_service_unsupported" [] WhatWhy;
+    ChatServiceMissing = "chat_service_missing" [] WhatWhy;
+    ChatServiceChanged = "chat_service_changed" [] WhatWhy;
+    ChatServiceUnreadable = "chat_service_unreadable" [] WhatWhy;
+    ChatServiceProxyBad = "chat_service_proxy_bad" ["detail"] WhatWhy;
+    ChatServiceUnreachable = "chat_service_unreachable" ["host", "detail"] WhatWhy;
+    ChatServiceTimeout = "chat_service_timeout" ["host", "seconds"] WhatWhy;
+    ChatServiceCertName = "chat_service_cert_name" ["host"] WhatWhy;
+    ChatServiceSilent = "chat_service_silent" ["host", "minutes"] WhatWhy;
+    ChatServiceCut = "chat_service_cut" ["host"] WhatWhy;
+    ChatServiceRedirect = "chat_service_redirect" ["host"] WhatWhy;
+    ChatServiceAnswer = "chat_service_answer" ["host"] WhatWhy;
+    ChatServiceKey = "chat_service_key" ["host", "said"] WhatWhy;
+    ChatServicePayment = "chat_service_payment" ["host", "said"] WhatWhy;
+    ChatServiceNotFound = "chat_service_not_found" ["host", "said"] WhatWhy;
+    ChatServiceLimit = "chat_service_limit" ["host", "said"] WhatWhy;
+    ChatServiceContext = "chat_service_context" ["host", "said"] WhatWhy;
+    ChatServiceRefused = "chat_service_refused" ["host", "status", "said"] WhatWhy;
 
     MonitorBadRange = "monitor_bad_range" [] Text;
     MonitorNoRecords = "monitor_no_records" [] Text;

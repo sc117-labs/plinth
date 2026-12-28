@@ -1,5 +1,7 @@
 # The plinth command for agents and scripts
 
+[中文摘要](cli-for-agents.zh-CN.md)
+
 `plinth` is meant to be driven by Claude Code, Codex, Kiro, shell scripts and people alike. This page is the
 contract: what every command prints, how it fails, what it may write, and which guards it keeps. Windows calls the
 program `plinth.exe`; on Linux it is `plinth`, installed by the `.deb` as `/usr/bin/plinth`. Both are the same
@@ -384,6 +386,58 @@ selects another file).
 Each `--json` service row carries `protocol`, canonical `baseUrl` and the derived `modelsUrl`; nothing fetches that
 `modelsUrl` at registration or list time. `--protocol` is required and is never inferred from the address.
 
+**Self-managed local service example: Magnitude on `/inference/v1` / 自管本机服务示例：Magnitude 的 `/inference/v1`**
+
+Suppose the person runs Magnitude on this computer themselves and its local OpenAI-compatible API base is
+`http://127.0.0.1:10100/inference/v1` (Magnitude's documented local default; see
+[Magnitude's API overview](https://github.com/magnitudedev/magnitude/blob/440ae4c78f68e778e2544e4ada1cc71273aa879c/docs/api/overview.mdx)).
+Registering it is only an address record, not a claim that Plinth supports, hosts, starts, stops, forwards to or
+manages Magnitude:
+
+    plinth service add --protocol openai http://127.0.0.1:10100/inference/v1 --json
+    # baseUrl:   http://127.0.0.1:10100/inference/v1
+    # modelsUrl: http://127.0.0.1:10100/inference/v1/models
+
+Registering a service is the user's own decision: this document does not run the command for you. `--protocol` is
+required and `BASE_URL` is the positional argument; `--settings FILE` or `PLINTH_SETTINGS` selects another settings
+file. A URL with a path keeps that path: `/inference/v1` is preserved (not replaced by the bare-origin default `/v1`),
+trailing slashes are removed, and `/models` is appended to derive `modelsUrl`. `plinth service add` writes only
+`{protocol, baseUrl}` under `external_services` in `settings.json`; it creates no local instance, stores no key,
+does not enable LAN or remote access, and contacts nothing. `service list --json` also reports only the stored
+protocol, canonical `baseUrl` and derived `modelsUrl` (`local_instance: false`).
+
+To use the service, a client points its OpenAI base URL directly at `http://127.0.0.1:10100/inference/v1` (Magnitude's
+documented chat path is `/inference/v1/chat/completions`), not at Plinth's gateway; Plinth's gateway does not forward
+to or route registered external services. The request's model ID comes from the service's own model list,
+`GET http://127.0.0.1:10100/inference/v1/models` (`data[].id`): Magnitude's documentation says to use the exact `id`
+from that response and that display names are not accepted, and describes its own IDs as `hf:<owner>/<repo>/<file>` or
+`local:<name>-<quant>:<hash>`
+([custom models](https://github.com/magnitudedev/magnitude/blob/440ae4c78f68e778e2544e4ada1cc71273aa879c/cli/src/agent-docs/topics/custom-models.md)).
+Plinth does not fetch that list or store the ID; this example has not been tested against a live service, and
+registering the address promises no compatibility, model support, memory or VRAM use, hosting, routing or forwarding.
+
+假设用户自己在这台电脑上运行 Magnitude，其本机 OpenAI 兼容 API 基址为 `http://127.0.0.1:10100/inference/v1`
+（Magnitude 文档中的本机默认地址，见 [Magnitude API 概览](https://github.com/magnitudedev/magnitude/blob/440ae4c78f68e778e2544e4ada1cc71273aa879c/docs/api/overview.mdx)）。
+登记它只是一条地址记录，不代表 Plinth 支持、托管、启动、停止、转发或管理 Magnitude：
+
+    plinth service add --protocol openai http://127.0.0.1:10100/inference/v1 --json
+    # baseUrl:   http://127.0.0.1:10100/inference/v1
+    # modelsUrl: http://127.0.0.1:10100/inference/v1/models
+
+是否登记该服务由用户自行决定：本文档不会代为运行该命令。`--protocol` 必填，`BASE_URL` 是位置参数；
+`--settings FILE` 或 `PLINTH_SETTINGS` 可指定另一个设置文件。带路径的地址会保留该路径：`/inference/v1` 原样保留
+（不会被裸源默认的 `/v1` 替换），尾部斜杠被去掉，再追加 `/models` 派生 `modelsUrl`。`plinth service add` 只在 `settings.json` 的
+`external_services` 下写入 `{protocol, baseUrl}`；不创建本地实例、不保存密钥、不开启局域网或远程访问，也不连接任何地址。
+`service list --json` 同样只报告已存的协议、规范 `baseUrl` 和派生的 `modelsUrl`（`local_instance: false`）。
+
+要使用该服务，客户端直接以其为 OpenAI 基址（`http://127.0.0.1:10100/inference/v1`，Magnitude 文档中的聊天路径为
+`/inference/v1/chat/completions`），而不是连接 Plinth 的网关；Plinth 网关不会转发或路由到已登记的外部服务。
+请求中的模型 ID 来自该服务自己的模型列表 `GET http://127.0.0.1:10100/inference/v1/models`（`data[].id`）：
+Magnitude 文档要求使用该响应中的精确 `id`、不接受显示名，并说明它自己的 ID 形如 `hf:<owner>/<repo>/<file>` 或
+`local:<name>-<quant>:<hash>`
+（[自定义模型](https://github.com/magnitudedev/magnitude/blob/440ae4c78f68e778e2544e4ada1cc71273aa879c/cli/src/agent-docs/topics/custom-models.md)）。
+Plinth 不会获取该列表，也不保存模型 ID；本例未在真实服务上实测，登记地址不承诺兼容性、模型支持、内存或显存占用、托管、路由或转发。
+
 **Probe this PC.**
 
     plinth hw --json                       # exit 0; cpu, memory, gpus[], volumes[] (free bytes per drive)
@@ -413,6 +467,7 @@ repository of the same name; `source` in the report and in every search hit says
 **Download.** Check first. The dry run asks the server for the size and hash and checks free space and the disk budget.
 
     plinth download Qwen/Qwen3-0.6B-GGUF Qwen3-0.6B-Q8_0.gguf --library D:\Plinth --dry-run --json
+    plinth download <repo> <file> --modelscope-endpoint https://modelscope.cn   # honour the settings source order
     # exit 0: would_write_bytes, guards.ok true.  exit 2: a guard refuses (guards.disk / guards.budget say which)
     plinth download Qwen/Qwen3-0.6B-GGUF Qwen3-0.6B-Q8_0.gguf --library D:\Plinth --json
 
@@ -598,6 +653,16 @@ The fields below are the ones to rely on; more may be added, none will be rename
 - Errors: `error{code,params,message}`. Codes you will meet: `model_not_found`, `blob_missing`, `corrupt_blob`,
   `no_build`, `already_running`, `step_cancelled`, `budget_exceeded`, `disk_full`, `all_endpoints_failed`, `io_error`,
   `invalid_request`. Their parameters are listed in `plinth-core`'s message catalog.
+
+## Engine downloads, unpacked space and freed bytes / 引擎下载量、解压占用与已释放字节
+
+For `engine install --dry-run` and `engine update --dry-run` only, the download figure is the sum of compressed package sizes to download and does not include the unpacked engine files. On `engine install --dry-run`, both `download_bytes` and `would_write_bytes` equal this figure, so the guards use that same value. On `engine update --dry-run`, `info.download_bytes` (when present) is this figure, but `would_write_bytes` is that figure only when `update_available` is true (0 if `info.download_bytes` is absent); when `update_available` is false, `would_write_bytes` is 0 even if `info.download_bytes` is non-zero. In both dry runs, `guards.needed_bytes` equals `would_write_bytes` and `guards.reserve_bytes` reports the reserve; `guards.disk.needs_free_bytes` equals `would_write_bytes` plus the reserve (and `guards.disk.enough` compares free space with that sum), while `guards.budget` compares `would_write_bytes` alone with what remains of `PLINTH_MAX_NEW_BYTES` and is `null` when the variable is unset; `guards.ok` combines the disk and budget checks. A real install or update also needs extra disk space for the unpacked engine files and can still refuse for space when it runs, so a dry-run `ok` is not proof that the unpacked engine will fit. On `engine update --dry-run`, `--to` is echoed in the JSON `to` field but does not change the check or estimate: `info` and `would_write_bytes` are still for the latest release, not the selected alternate build, and the text output states this when `--to` is given. This caveat does not apply to the other dry runs: `engine get-pack --dry-run` reports `plan.download_bytes` and `plan.write_bytes` and guards on `plan.peak_bytes`, and `download --dry-run` reports a model file's `bytes` (and `would_write_bytes` is 0 when the file is already in the store).
+
+For freed bytes, `engine update` on llama.cpp reports `pruned[].bytes` and `reclaimed_bytes` for deleted downloaded build folders; `cache scan` reports `deletable_bytes`, `archives.bytes` and `runs.bytes`; and `cache clean` reports `deleted.archive_bytes`, `deleted.run_bytes` and `freed_bytes`. These figures count file lengths for the listed or removed names (`engine update` sums top-level regular files of the deleted build folder; `cache scan` and `cache clean` count archive file lengths and walk run folders recursively), not a measurement of physical disk space recovered: deleting one name of a hard-linked file frees no disk space until the last link is removed, and these counters make no link-count adjustment.
+
+仅适用于 `engine install --dry-run` 与 `engine update --dry-run`：下载数字是待下载压缩包大小之和，不含解压后的引擎文件。`engine install --dry-run` 的 `download_bytes` 与 `would_write_bytes` 都等于该数字，guards 也使用同一个值。`engine update --dry-run` 的 `info.download_bytes`（存在时）是该数字，但 `would_write_bytes` 仅在 `update_available` 为真时才等于它（`info.download_bytes` 缺失时为 0）；`update_available` 为假时，即使 `info.download_bytes` 是非零数字，`would_write_bytes` 也为 0。在这两个 dry-run 中，`guards.needed_bytes` 等于 `would_write_bytes`，`guards.reserve_bytes` 报告保留空间；`guards.disk.needs_free_bytes` 等于 `would_write_bytes` 加保留空间（`guards.disk.enough` 用这个和比较可用空间），而 `guards.budget` 只把 `would_write_bytes` 与 `PLINTH_MAX_NEW_BYTES` 的剩余额度比较，未设置该变量时为 `null`；`guards.ok` 汇总磁盘与预算检查。真实安装或更新还需要额外磁盘空间存放解压后的引擎文件，运行过程中仍可能因空间不足而拒绝，因此 dry-run 的 `ok` 不能证明解压后的引擎一定放得下。`engine update --dry-run` 中 `--to` 只回显在 JSON 的 `to` 字段，不改变检查或估算：`info` 与 `would_write_bytes` 仍按最新发行版而非所选的其他构建计算（传 `--to` 时文本输出会说明尺寸是最新发行版的）。本说明不适用于其他 dry-run：`engine get-pack --dry-run` 分别报告 `plan.download_bytes` 与 `plan.write_bytes`，guards 按 `plan.peak_bytes` 检查；`download --dry-run` 的 `bytes` 是模型文件大小（文件已在存储中时 `would_write_bytes` 为 0）。
+
+已释放字节方面：`engine update` 在 llama.cpp 上报告 `pruned[].bytes` 与 `reclaimed_bytes`，对应被删掉的已下载构建目录；`cache scan` 报告 `deletable_bytes`、`archives.bytes` 与 `runs.bytes`；`cache clean` 报告 `deleted.archive_bytes`、`deleted.run_bytes` 与 `freed_bytes`。这些数字按所列或所删名字的文件长度累计（`engine update` 只累计被删构建目录顶层的普通文件；`cache scan` 与 `cache clean` 的归档按文件长度计，run 目录递归遍历），不是实际回收物理空间的测量：文件存在硬链接时，删除其中一个名字不会释放磁盘空间，直到最后一个链接也被删除；这些计数没有按硬链接数校正。
 
 ## Safety guards
 

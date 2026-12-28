@@ -1,6 +1,7 @@
 // Walks the onboarding on the mock backend end to end and screenshots every step.
 // node tools/walk.mjs <outDir> [W H] [dark]
 import { mkdirSync } from 'node:fs';
+import { demoChats } from './demo-chats.mjs';
 import { launch } from './drive.mjs';
 import { WORK } from './workdir.mjs';
 
@@ -13,6 +14,7 @@ const { page } = app;
 const shot = async (name) => { await page.waitForTimeout(700); await page.screenshot({ path: `${out}/${name}-${tag}.png` }); };
 await page.setViewportSize({ width: W, height: H });
 await page.waitForTimeout(2000);
+await demoChats(page);
 if (dark) await page.evaluate(() => { document.documentElement.dataset.theme = 'dark'; });
 const next = () => page.click('#onb [data-action="onb-next"]');
 const must = async (cond, msg) => { if (!(await page.evaluate(cond))) throw new Error(msg); };

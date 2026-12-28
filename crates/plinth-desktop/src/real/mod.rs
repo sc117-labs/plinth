@@ -8,6 +8,7 @@ mod basalt_pack;
 mod byok;
 mod cache;
 mod chat;
+mod chats;
 mod cli;
 mod cmds;
 mod diag;
@@ -36,6 +37,7 @@ mod official;
 mod prepare;
 mod qeng;
 mod remote;
+mod runtime_warning;
 mod settings;
 mod shared_bindings;
 mod state;
@@ -48,7 +50,7 @@ mod window;
 
 use state::{App, Slot};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, VecDeque},
     sync::{atomic::{AtomicBool, AtomicU64, AtomicUsize}, Arc, Mutex},
 };
 use tauri::{Emitter, Manager, RunEvent, WindowEvent};
@@ -107,7 +109,7 @@ fn build_app() -> Arc<App> {
         tasks: Mutex::new(HashMap::new()),
         history_errors: Mutex::default(),
         runs: Mutex::new(HashMap::new()),
-        chat_cancel: Mutex::new(HashSet::new()),
+        chats: chats::Chats::new(dir.clone()),
         seq: AtomicU64::new(0),
         probes: Mutex::new(HashMap::new()),
         searches: Mutex::new(VecDeque::new()),
@@ -173,7 +175,7 @@ pub fn quit(st: &Arc<App>, h: &tauri::AppHandle) {
     }
     let (st, h) = (st.clone(), h.clone());
     tauri::async_runtime::spawn(async move {
-        engine::shutdown(&st, &h).await;
+        engine::shutdown(&st, &h, chats::Leaving::Quit).await;
         h.exit(0);
     });
 }
@@ -198,10 +200,6 @@ pub fn run() {
     let builder = tauri::Builder::default();
     #[cfg(not(test))]
     let builder = builder.plugin(crate::custom_engine_binding_menu::plugin());
-    #[cfg(all(windows, not(test)))]
-    let builder = builder
-        .plugin(byok::listing_lifecycle())
-        .plugin(byok::turn_lifecycle());
     let built = builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
@@ -276,10 +274,6 @@ pub fn run() {
             cmds::instance_logs,
             cmds::gateway_status,
             cmds::byok_get,
-            cmds::byok_check_target,
-            cmds::byok_prepare_turn,
-            cmds::byok_review_turn,
-            cmds::byok_cancel_turn,
             cmds::byok_save,
             cmds::byok_delete,
             cmds::settings_get,
@@ -294,9 +288,37 @@ pub fn run() {
             storage::library_move_status,
             cmds::model_settings_set,
             cmds::logs_tail,
-            cmds::chat_send,
             cmds::chat_capabilities,
             cmds::chat_cancel,
+            chats::cmds::chats_status,
+            chats::cmds::chats_create,
+            chats::cmds::chats_list,
+            chats::cmds::chats_search,
+            chats::cmds::chats_get,
+            chats::cmds::chats_file,
+            chats::cmds::chats_rename,
+            chats::cmds::chats_pin,
+            chats::cmds::chats_set_target,
+            chats::cmds::chats_set_settings,
+            chats::cmds::chats_assistants,
+            chats::cmds::chats_save_assistants,
+            chats::cmds::chats_cover,
+            chats::cmds::chats_delete,
+            chats::cmds::chats_undo_delete,
+            chats::cmds::chats_delete_message,
+            chats::cmds::chats_undo_delete_message,
+            chats::cmds::chats_select,
+            chats::cmds::chats_fork,
+            chats::cmds::chats_send,
+            chats::cmds::chats_edit,
+            chats::cmds::chats_regenerate,
+            chats::cmds::chats_continue,
+            chats::cmds::chats_compact,
+            chats::cmds::chats_models,
+            chats::cmds::chats_export,
+            chats::cmds::chats_import,
+            chats::cmds::chats_read_office,
+            chats::cmds::chats_stop_reading,
             audio::audio_transcribe,
             audio::audio_speech,
             audio::audio_cancel,

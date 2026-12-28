@@ -107,7 +107,7 @@ pub fn token() -> Option<String> {
 
 // ---- Opening addresses ----------------------------------------------------------------------------------------------
 
-/// Only web addresses: https anywhere, http to this machine (tests). Anything else (file:, javascript:, a program) is refused.
+/// The addresses the settings may name: https anywhere, http to this machine (tests).
 pub fn url_allowed(url: &str) -> bool {
     let l = url.trim();
     if l.len() > 12000 || l.chars().any(|c| c.is_control() || c == ' ') {
@@ -116,10 +116,25 @@ pub fn url_allowed(url: &str) -> bool {
     super::urlcheck::https_or_loopback_http(l)
 }
 
+/// What a click may open: any web address, plain http too, and a mail address. The links of a chat come from a model, so the
+/// address may not carry a password, and a mail link may not name a file to attach: some mail programs attach it without asking.
+pub fn link_allowed(url: &str) -> bool {
+    let l = url.trim();
+    if l.len() > 12000 || l.chars().any(|c| c.is_control() || c == ' ') {
+        return false;
+    }
+    let Ok(u) = reqwest::Url::parse(l) else { return false };
+    match u.scheme() {
+        "https" | "http" => u.host_str().is_some_and(|h| !h.is_empty()) && u.username().is_empty() && u.password().is_none(),
+        "mailto" => !u.query_pairs().any(|(k, _)| k.to_ascii_lowercase().starts_with("attach")),
+        _ => false,
+    }
+}
+
 /// Open an address in the default browser. With `PLINTH_OPEN_LOG=<file>` the address is appended to that file instead
 /// (the tests read it; no browser starts).
 pub fn open_external(app: &Arc<App>, h: &AppHandle, url: &str) -> Result<(), String> {
-    if !url_allowed(url) {
+    if !link_allowed(url) {
         return Err(err(Code::FbNotWebUrl, &[]));
     }
     if let Some(f) = std::env::var_os("PLINTH_OPEN_LOG") {
@@ -560,6 +575,28 @@ mod tests {
         assert!(!url_allowed("file:///C:/Windows/System32/calc.exe"));
         assert!(!url_allowed("javascript:alert(1)"));
         assert!(!url_allowed("https://x.com/a b"));
+    }
+
+    #[test]
+    fn a_link_opens_the_web_or_a_mail_and_nothing_else() {
+        for ok in ["https://github.com/owner/name", "http://example.com/a?b=c", "http://127.0.0.1:9000/x", "mailto:a@example.com?subject=hi&body=x", "HTTPS://Example.com"] {
+            assert!(link_allowed(ok), "{ok}");
+        }
+        for bad in [
+            "file:///C:/Windows/System32/calc.exe",
+            "javascript:alert(1)",
+            "ms-settings:privacy",
+            "C:\\Windows\\System32\\calc.exe",
+            "\\\\server\\share\\x.exe",
+            "https://user:pw@example.com/",
+            "http://github.com@evil.test/",
+            "https://x.com/a b",
+            "mailto:a@example.com?attach=C:%5Csecret.txt",
+            "mailto:a@example.com?Attachment=/etc/passwd",
+            "",
+        ] {
+            assert!(!link_allowed(bad), "{bad}");
+        }
     }
 
     #[test]

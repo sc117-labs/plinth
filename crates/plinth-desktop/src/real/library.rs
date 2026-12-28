@@ -9,7 +9,7 @@ use super::{
 use plinth_core::msg::{Code, Coded};
 use plinth_core::native::is_ninfer_override_table;
 use plinth_runtime::{
-    library::{folder_files, native_hub_commit, native_hub_manifest, FolderCap, FolderFile, FolderIndex, MANIFEST_FILE},
+    library::{folder_files, native_hub_commit, native_hub_manifest, FolderCap, FolderFile, FolderIndex, IMPORT_SIDECAR, MANIFEST_FILE},
     progress::FnSink,
     ImportPlacement, Library, TaskProgress, TaskState,
 };
@@ -1324,17 +1324,32 @@ fn guess_from_path(p: &Path) -> Option<String> {
 
 /// What a folder holds, before anything is imported: one entry per nearest folder that holds weights (issue #39).
 /// Every candidate starts ticked; the screen sends the ones the person kept in `only`.
+fn strip_preview_only_fields(preview: &mut [Value]) {
+    for entry in preview {
+        if let Some(object) = entry.as_object_mut() {
+            object.remove("not_listed_shard_parts");
+        }
+    }
+}
+
 fn candidates_json(candidates: &[plinth_runtime::ImportCandidate]) -> Vec<Value> {
     candidates
         .iter()
         .map(|c| {
-            json!({
+            let mut v = json!({
                 "id": c.id, "rel": c.rel, "folder": c.folder, "format": c.format.as_str(), "family": c.family,
                 "file_count": c.file_count, "bytes": c.bytes, "size_gb": gb(c.bytes),
                 // What a native Strata package still lacks (issues #75, #94): the import goes ahead, the warning names the
                 // files and the folder they belong in.
                 "warnings": c.warnings.iter().map(|w| w.to_json()).collect::<Vec<_>>(),
-            })
+            });
+            if let Some(parts) = &c.not_listed_shard_parts {
+                v["not_listed_shard_parts"] = json!({
+                    "total": parts.total,
+                    "not_listed_parts": parts.not_listed_parts,
+                });
+            }
+            v
         })
         .collect()
 }
@@ -1441,6 +1456,708 @@ pub fn import_source_folders(root: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// Cap on direct top-level entries inspected for the optional preview count signal.
+const PREVIEW_TOP_LEVEL_ENTRY_LIMIT: usize = 64;
+/// Small metadata byte caps for the exact expected local import record next to the selected
+/// folder (`imported/plinth.manifest.json` and optional `imported/plinth.import.json`).
+/// A file over either cap is rejected from metadata before being opened/read; the observation
+/// falls back to unknown/over_limit.
+const PREVIEW_REGISTRATION_METADATA_FILE_LIMIT: u64 = 32 * 1024;
+const PREVIEW_REGISTRATION_METADATA_TOTAL_LIMIT: u64 = 48 * 1024;
+/// Caps on parsed metadata entries (manifest `files` and sidecar `referenced`). Exceeding
+/// either cap falls back to unknown/over_limit.
+const PREVIEW_REGISTRATION_LIST_LIMIT: usize = 64;
+
+fn preview_entry_is_link_or_reparse(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn preview_plain_directory(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| !preview_entry_is_link_or_reparse(&meta) && meta.is_dir())
+}
+
+fn preview_exact_local_model_name(relative: &Path) -> Option<&std::ffi::OsStr> {
+    let components: Vec<std::path::Component<'_>> = relative.components().collect();
+    if components.len() != 3 {
+        return None;
+    }
+    if !matches!(components[0], std::path::Component::Normal(name) if name == std::ffi::OsStr::new("models")) {
+        return None;
+    }
+    if !matches!(components[1], std::path::Component::Normal(name) if name == std::ffi::OsStr::new("local")) {
+        return None;
+    }
+    let std::path::Component::Normal(model_name) = components[2] else {
+        return None;
+    };
+    #[cfg(windows)]
+    {
+        let name = model_name.to_string_lossy();
+        if name.ends_with(['.', ' ']) {
+            return None;
+        }
+    }
+    Some(model_name)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PreviewTopLevelObservation {
+    file_count: usize,
+    /// Part count of one continuously numbered standard split GGUF name sequence by file name.
+    /// Only the count is retained: no file names or paths are returned, contents and model or
+    /// companion roles are not read or verified, and registration is never inferred.
+    standard_split_parts: Option<u32>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PreviewStableStamp {
+    len: u64,
+    modified: std::time::SystemTime,
+}
+
+fn preview_stable_stamp(meta: &std::fs::Metadata) -> Option<PreviewStableStamp> {
+    Some(PreviewStableStamp { len: meta.len(), modified: meta.modified().ok()? })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreviewTopLevelReject {
+    NotExactTarget,
+    Boundary,
+    LinkOrReparse,
+    EntryLimit,
+    UnsafeEntry,
+    Changed,
+    Unreadable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PreviewTopLevelScan {
+    observation: PreviewTopLevelObservation,
+    stamp: PreviewStableStamp,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreviewMetadataState {
+    Absent,
+    Present,
+    Valid,
+    Invalid,
+    LinkOrReparse,
+    OverLimit,
+    Changed,
+    Unreadable,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreviewDirectFilenameSet {
+    None,
+    Complete,
+    AmbiguousOrIncomplete,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PreviewLocalRegistrationStatus {
+    Unknown,
+    NoClue,
+    Clue,
+    /// Reserved for a later explicit revalidation after recording a valid metadata clue AND
+    /// proving every listed/referenced file's identity, size and SHA-256 without following
+    /// links. The in-library preview never constructs this state.
+    VerifiedRegistered,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PreviewLocalRegistrationObservation {
+    status: PreviewLocalRegistrationStatus,
+    reason: &'static str,
+}
+
+impl PreviewLocalRegistrationObservation {
+    fn unknown(reason: &'static str) -> Self {
+        Self { status: PreviewLocalRegistrationStatus::Unknown, reason }
+    }
+
+    fn to_json(&self) -> Value {
+        let (status, verification) = match self.status {
+            PreviewLocalRegistrationStatus::Unknown => ("unknown", "not_performed"),
+            PreviewLocalRegistrationStatus::NoClue => ("no_clue", "not_performed"),
+            PreviewLocalRegistrationStatus::Clue => ("clue", "not_performed"),
+            PreviewLocalRegistrationStatus::VerifiedRegistered => ("verified", "content_revalidated"),
+        };
+        json!({ "status": status, "verification": verification, "reason": self.reason })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PreviewLocalInLibraryObservation {
+    top_level: Option<PreviewTopLevelObservation>,
+    registration: PreviewLocalRegistrationObservation,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PreviewLocalRegistrationFacts {
+    direct: PreviewDirectFilenameSet,
+    imported_present: bool,
+    manifest: PreviewMetadataState,
+    sidecar: PreviewMetadataState,
+    metadata_conflict: bool,
+}
+
+/// Whether `name` is a part spelling the actual split resolver can select for this parsed part.
+/// Mirrors the opener's plain expected, unique `.gguf`-extension-case, and downloader-renamed
+/// rules without an extra directory lookup. The expected stem check enforces the exact
+/// five-digit numeric positions (`parse_shard_name` itself accepts a leading `+`).
+fn preview_standard_part_name_is_selectable(name: &str, parsed: &plinth_core::shard::ShardName) -> bool {
+    let Some(expected_stem) = parsed.expected.strip_suffix(".gguf") else {
+        return false;
+    };
+    if parsed.renamed {
+        return name.starts_with(expected_stem);
+    }
+    name == parsed.expected || plinth_engines::extension_case_variant(name, &parsed.expected)
+}
+
+/// Filename-numbering continuity check for one standard multi-part GGUF name sequence. Reuses
+/// the existing standard parser and the opener's selectable-name rules; returns only the part
+/// count (>= 2), never names or paths. Parsed but unselectable spellings (for example an
+/// unrenamed `+0002` decoy) are ignored like the opener ignores them, while unrelated weight,
+/// companion/sidecar, multiple-group, missing/duplicate/case/total conflict, one-part or unsafe
+/// names fall back to None. This is continuity of file names only: contents and model/companion
+/// roles are not verified, and split-style companion names are deliberately not gated by name.
+fn preview_single_complete_standard_split(names: &[String]) -> Option<u32> {
+    struct Group {
+        bases: std::collections::BTreeSet<String>,
+        totals: std::collections::BTreeSet<u32>,
+        parts: std::collections::BTreeMap<u32, usize>,
+    }
+    let mut groups: std::collections::BTreeMap<String, Group> = std::collections::BTreeMap::new();
+    let mut invalid_parsed_bases: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    let mut saw_standard = false;
+    for name in names {
+        if name.is_empty()
+            || name.contains('/')
+            || name.contains('\\')
+            || name.contains(':')
+            || name.contains('\0')
+        {
+            return None;
+        }
+        let lower = name.to_ascii_lowercase();
+        if let Some(parsed) = plinth_core::shard::parse_shard_name(name) {
+            if parsed.total < 2 {
+                return None;
+            }
+            if !preview_standard_part_name_is_selectable(name, &parsed) {
+                // Parsed only because the parser accepts lenient spellings (for example a
+                // leading `+`). Do not count it as a part; keep its base so an unrelated
+                // such `.gguf` still makes filename-only grouping ambiguous.
+                invalid_parsed_bases.insert(parsed.base.to_ascii_lowercase());
+                continue;
+            }
+            saw_standard = true;
+            let group = groups.entry(parsed.base.to_ascii_lowercase()).or_insert_with(|| Group {
+                bases: std::collections::BTreeSet::new(),
+                totals: std::collections::BTreeSet::new(),
+                parts: std::collections::BTreeMap::new(),
+            });
+            group.bases.insert(parsed.base);
+            group.totals.insert(parsed.total);
+            *group.parts.entry(parsed.index).or_insert(0usize) += 1;
+        } else if lower.ends_with(".gguf")
+            || lower.ends_with(".safetensors")
+            || lower.ends_with(".strata")
+            || lower.ends_with(".basalt")
+            || lower.ends_with(".ninfer")
+        {
+            // Another top-level weight or companion/sidecar name (standalone GGUF, mmproj,
+            // draft/MTP, PLE, native sidecar/pack): filename-only grouping is ambiguous.
+            return None;
+        }
+    }
+    if !saw_standard || groups.len() != 1 {
+        return None;
+    }
+    if invalid_parsed_bases.iter().any(|base| !groups.contains_key(base)) {
+        return None;
+    }
+    let (_, group) = groups.into_iter().next()?;
+    if group.bases.len() != 1 || group.totals.len() != 1 {
+        return None;
+    }
+    let total = *group.totals.iter().next()?;
+    if total as usize > names.len() || group.parts.len() != total as usize {
+        return None;
+    }
+    for part in 1..=total {
+        match group.parts.get(&part) {
+            Some(&count) if count == 1 => {}
+            _ => return None,
+        }
+    }
+    Some(total)
+}
+
+fn preview_local_target_is_plain(requested: &Path, src: &Path, root: &Path) -> bool {
+    let Ok(relative) = requested.strip_prefix(root) else { return false };
+    if preview_exact_local_model_name(relative).is_none() {
+        return false;
+    }
+    let raw_models = root.join("models");
+    let raw_local = raw_models.join("local");
+    for path in [root, raw_models.as_path(), raw_local.as_path(), requested, src] {
+        if !preview_plain_directory(path) {
+            return false;
+        }
+    }
+    let Ok(canonical_root) = plinth_runtime::library::canonical_import_source(root) else { return false };
+    let Ok(src_relative) = src.strip_prefix(&canonical_root) else { return false };
+    if preview_exact_local_model_name(src_relative).is_none() {
+        return false;
+    }
+    plinth_runtime::library::canonical_import_source(requested).ok().as_deref() == Some(src)
+}
+
+/// Checked read-only observation of direct top-level regular files: exact selected local model
+/// location, plain-directory/no-reparse chain, bounded immediate-entry enumeration, no link or
+/// reparse entry, stable selected directory during the walk, and at least one regular file for
+/// the legacy count wrapper. No file content is opened or hashed and no names or paths leave
+/// this function. Over-limit/unsafe/changed entries remain distinguishable as a rejection for
+/// the read-only registration observation below; the legacy wrapper still returns None.
+fn preview_local_model_top_level_scanned(requested: &Path, src: &Path, root: &Path) -> Result<PreviewTopLevelScan, PreviewTopLevelReject> {
+    let Ok(relative) = requested.strip_prefix(root) else { return Err(PreviewTopLevelReject::NotExactTarget) };
+    if preview_exact_local_model_name(relative).is_none() {
+        return Err(PreviewTopLevelReject::NotExactTarget);
+    }
+    if !preview_local_target_is_plain(requested, src, root) {
+        return Err(PreviewTopLevelReject::Boundary);
+    }
+    let before = std::fs::symlink_metadata(src).map_err(|_| PreviewTopLevelReject::Unreadable)?;
+    if preview_entry_is_link_or_reparse(&before) || !before.is_dir() {
+        return Err(PreviewTopLevelReject::LinkOrReparse);
+    }
+    let Some(stamp) = preview_stable_stamp(&before) else { return Err(PreviewTopLevelReject::Changed) };
+    let rd = std::fs::read_dir(src).map_err(|_| PreviewTopLevelReject::Unreadable)?;
+    let mut entries_seen = 0usize;
+    let mut names: Vec<String> = Vec::new();
+    for entry in rd {
+        if entries_seen >= PREVIEW_TOP_LEVEL_ENTRY_LIMIT {
+            return Err(PreviewTopLevelReject::EntryLimit);
+        }
+        let entry = entry.map_err(|_| PreviewTopLevelReject::Unreadable)?;
+        entries_seen += 1;
+        let meta = std::fs::symlink_metadata(entry.path()).map_err(|_| PreviewTopLevelReject::Changed)?;
+        if preview_entry_is_link_or_reparse(&meta) {
+            return Err(PreviewTopLevelReject::LinkOrReparse);
+        }
+        if meta.is_dir() {
+            continue;
+        }
+        if !meta.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { return Err(PreviewTopLevelReject::UnsafeEntry) };
+        if name.contains('/') || name.contains(std::path::MAIN_SEPARATOR) {
+            return Err(PreviewTopLevelReject::UnsafeEntry);
+        }
+        names.push(name.to_owned());
+    }
+    let after = std::fs::symlink_metadata(src).map_err(|_| PreviewTopLevelReject::Changed)?;
+    if preview_entry_is_link_or_reparse(&after) || !after.is_dir() {
+        return Err(PreviewTopLevelReject::Boundary);
+    }
+    if preview_stable_stamp(&after) != Some(stamp) || !preview_local_target_is_plain(requested, src, root) {
+        return Err(PreviewTopLevelReject::Changed);
+    }
+    let standard_split_parts = preview_single_complete_standard_split(&names);
+    Ok(PreviewTopLevelScan {
+        observation: PreviewTopLevelObservation { file_count: names.len(), standard_split_parts },
+        stamp,
+    })
+}
+
+fn preview_top_level_reject_reason(reject: PreviewTopLevelReject) -> &'static str {
+    match reject {
+        PreviewTopLevelReject::NotExactTarget => "not_exact_target",
+        PreviewTopLevelReject::Boundary | PreviewTopLevelReject::LinkOrReparse => "boundary_link_or_reparse",
+        PreviewTopLevelReject::EntryLimit => "entry_limit",
+        PreviewTopLevelReject::UnsafeEntry => "unsafe_scan_entry",
+        PreviewTopLevelReject::Changed => "changed_during_scan",
+        PreviewTopLevelReject::Unreadable => "scan_unreadable",
+    }
+}
+
+/// Read-only bounded observation of direct top-level regular files for the optional
+/// `local_model_top_level` preview signal. `requested` is the original selected path before
+/// canonicalization (canonicalization would otherwise hide target/intermediate junctions or
+/// symlinks); `src` is the already-canonical preview source; `root` is the configured library
+/// root. The signal is emitted only when the original path is lexically and canonically exactly
+/// `<root>/models/local/<model>`, every component from the library root through the target is a
+/// plain directory (no reparse point/symlink/escape), enumeration is complete within the entry
+/// cap, no top-level link/reparse point is present, and at least one top-level regular file exists.
+/// Subdirectories (including revision and nested companion folders) are skipped without being
+/// entered; top-level companion files are ordinary files and are counted. `standard_split_parts`
+/// is filled only from the same traversal's direct names when they are continuously numbered
+/// for one standard split sequence using selectable spellings and no other top-level weight/
+/// companion/sidecar ambiguity. This is filename-numbering continuity only (no content or model/
+/// companion-role verification and no name-based companion gate). No content is opened/hashed,
+/// no names or paths are returned, and no model count or registration inference is made.
+fn preview_local_model_top_level(requested: &Path, src: &Path, root: &Path) -> Option<PreviewTopLevelObservation> {
+    let scan = preview_local_model_top_level_scanned(requested, src, root).ok()?;
+    (scan.observation.file_count > 0).then_some(scan.observation)
+}
+
+/// Bounded metadata read for one exact registration record file. Uses the existing no-follow,
+/// no-recall, identity-checked cache-guard open (`open_local_cache_content`) and reads at most the
+/// remaining metadata budget plus one byte, so an oversized or growing file is never read into
+/// memory. Pre/post path and handle stamps must agree; any link/reparse, size growth, read error or
+/// observed change maps to a conservative state, never a registration claim.
+fn preview_read_registration_metadata(path: &Path, budget: &mut u64) -> (PreviewMetadataState, Option<Vec<u8>>) {
+    use std::io::Read;
+    let before = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return (PreviewMetadataState::Absent, None),
+        Err(_) => return (PreviewMetadataState::Unreadable, None),
+    };
+    if preview_entry_is_link_or_reparse(&before) {
+        return (PreviewMetadataState::LinkOrReparse, None);
+    }
+    if !before.is_file() {
+        return (PreviewMetadataState::Invalid, None);
+    }
+    let Some(stamp) = preview_stable_stamp(&before) else { return (PreviewMetadataState::Changed, None) };
+    if before.len() > PREVIEW_REGISTRATION_METADATA_FILE_LIMIT {
+        return (PreviewMetadataState::OverLimit, None);
+    }
+    let remaining = PREVIEW_REGISTRATION_METADATA_TOTAL_LIMIT.saturating_sub(*budget);
+    if before.len() > remaining {
+        return (PreviewMetadataState::OverLimit, None);
+    }
+    let mut file = match plinth_runtime::cache_guard::open_local_cache_content(path) {
+        Some(file) => file,
+        None => return (PreviewMetadataState::LinkOrReparse, None),
+    };
+    let handle_before = match file.metadata() {
+        Ok(meta) if meta.is_file() && !preview_entry_is_link_or_reparse(&meta) => {
+            match preview_stable_stamp(&meta) {
+                Some(stamp) => stamp,
+                None => return (PreviewMetadataState::Changed, None),
+            }
+        }
+        _ => return (PreviewMetadataState::LinkOrReparse, None),
+    };
+    if handle_before != stamp {
+        return (PreviewMetadataState::Changed, None);
+    }
+    let cap = remaining.min(PREVIEW_REGISTRATION_METADATA_FILE_LIMIT);
+    let mut bytes = Vec::new();
+    {
+        let mut limited = file.by_ref().take(cap.saturating_add(1));
+        if limited.read_to_end(&mut bytes).is_err() {
+            return (PreviewMetadataState::Unreadable, None);
+        }
+    }
+    if bytes.len() as u64 > cap {
+        return (PreviewMetadataState::OverLimit, None);
+    }
+    let handle_after = match file.metadata() {
+        Ok(meta) if meta.is_file() && !preview_entry_is_link_or_reparse(&meta) => {
+            match preview_stable_stamp(&meta) {
+                Some(stamp) => stamp,
+                None => return (PreviewMetadataState::Changed, None),
+            }
+        }
+        _ => return (PreviewMetadataState::Changed, None),
+    };
+    if handle_after != handle_before || bytes.len() as u64 != handle_before.len {
+        return (PreviewMetadataState::Changed, None);
+    }
+    let after = match std::fs::symlink_metadata(path) {
+        Ok(meta) if meta.is_file() && !preview_entry_is_link_or_reparse(&meta) => {
+            match preview_stable_stamp(&meta) {
+                Some(stamp) => stamp,
+                None => return (PreviewMetadataState::Changed, None),
+            }
+        }
+        _ => return (PreviewMetadataState::Changed, None),
+    };
+    if after != handle_before {
+        return (PreviewMetadataState::Changed, None);
+    }
+    *budget = budget.saturating_add(bytes.len() as u64);
+    (PreviewMetadataState::Present, Some(bytes))
+}
+
+fn preview_classify_local_registration(
+    facts: PreviewLocalRegistrationFacts,
+    content_verified: bool,
+) -> PreviewLocalRegistrationObservation {
+    use PreviewLocalRegistrationStatus as Status;
+    if matches!(facts.manifest, PreviewMetadataState::OverLimit)
+        || matches!(facts.sidecar, PreviewMetadataState::OverLimit)
+    {
+        return PreviewLocalRegistrationObservation::unknown("metadata_over_limit");
+    }
+    if matches!(facts.manifest, PreviewMetadataState::LinkOrReparse)
+        || matches!(facts.sidecar, PreviewMetadataState::LinkOrReparse)
+    {
+        return PreviewLocalRegistrationObservation::unknown("boundary_link_or_reparse");
+    }
+    if matches!(facts.manifest, PreviewMetadataState::Changed)
+        || matches!(facts.sidecar, PreviewMetadataState::Changed)
+    {
+        return PreviewLocalRegistrationObservation::unknown("changed_during_scan");
+    }
+    if matches!(
+        facts.manifest,
+        PreviewMetadataState::Invalid | PreviewMetadataState::Unreadable | PreviewMetadataState::Present
+    ) || matches!(
+        facts.sidecar,
+        PreviewMetadataState::Invalid | PreviewMetadataState::Unreadable | PreviewMetadataState::Present
+    ) || facts.metadata_conflict
+    {
+        return PreviewLocalRegistrationObservation::unknown("metadata_conflict_or_invalid");
+    }
+    match facts.manifest {
+        PreviewMetadataState::Valid => {
+            if !matches!(facts.sidecar, PreviewMetadataState::Absent | PreviewMetadataState::Valid) {
+                return PreviewLocalRegistrationObservation::unknown("metadata_conflict_or_invalid");
+            }
+            if facts.direct != PreviewDirectFilenameSet::None {
+                return PreviewLocalRegistrationObservation::unknown("direct_files_beside_registration_metadata");
+            }
+            if content_verified {
+                return PreviewLocalRegistrationObservation {
+                    status: Status::VerifiedRegistered,
+                    reason: "registration_metadata_and_content_revalidated",
+                };
+            }
+            PreviewLocalRegistrationObservation {
+                status: Status::Clue,
+                reason: "registration_metadata_clue_unverified",
+            }
+        }
+        PreviewMetadataState::Absent => {
+            if facts.sidecar != PreviewMetadataState::Absent {
+                return PreviewLocalRegistrationObservation::unknown("metadata_conflict_or_invalid");
+            }
+            if facts.imported_present {
+                return PreviewLocalRegistrationObservation::unknown("imported_directory_without_manifest");
+            }
+            match facts.direct {
+                PreviewDirectFilenameSet::Complete => PreviewLocalRegistrationObservation {
+                    status: Status::NoClue,
+                    reason: "no_registration_clue_direct_filename_set_only",
+                },
+                PreviewDirectFilenameSet::None => PreviewLocalRegistrationObservation {
+                    status: Status::NoClue,
+                    reason: "no_registration_clue_no_direct_files",
+                },
+                PreviewDirectFilenameSet::AmbiguousOrIncomplete => {
+                    PreviewLocalRegistrationObservation::unknown("direct_filename_set_incomplete_or_ambiguous")
+                }
+            }
+        }
+        _ => PreviewLocalRegistrationObservation::unknown("metadata_conflict_or_invalid"),
+    }
+}
+
+/// Read-only identification observation for the existing in-library preview. It reads only the
+/// selected exact local-model directory metadata, the exact `imported/` directory metadata, and
+/// the two bounded small record files `plinth.manifest.json` / optional `plinth.import.json`
+/// under that directory. It never enumerates the whole library, opens model/shard content, stats
+/// sidecar referenced paths outside the selected folder, or computes any file hash. A valid
+/// metadata record is only an unverified clue (`verification: not_performed`); verified
+/// registration is reserved for a later explicit revalidation using content/identity checks.
+fn preview_local_registration_observation(
+    requested: &Path,
+    src: &Path,
+    root: &Path,
+    scan: PreviewTopLevelObservation,
+    scan_stamp: PreviewStableStamp,
+) -> PreviewLocalRegistrationObservation {
+    use std::collections::{BTreeMap, BTreeSet};
+    let direct = if scan.file_count == 0 {
+        PreviewDirectFilenameSet::None
+    } else if scan.standard_split_parts.is_some() {
+        PreviewDirectFilenameSet::Complete
+    } else {
+        PreviewDirectFilenameSet::AmbiguousOrIncomplete
+    };
+    if !preview_local_target_is_plain(requested, src, root) {
+        return PreviewLocalRegistrationObservation::unknown("changed_during_scan");
+    }
+    let src_before = match std::fs::symlink_metadata(src) {
+        Ok(meta) if meta.is_dir() && !preview_entry_is_link_or_reparse(&meta) => preview_stable_stamp(&meta),
+        _ => None,
+    };
+    if src_before != Some(scan_stamp) {
+        return PreviewLocalRegistrationObservation::unknown("changed_during_scan");
+    }
+    let imported_path = src.join("imported");
+    let imported_stamp = match std::fs::symlink_metadata(&imported_path) {
+        Ok(meta) => {
+            if preview_entry_is_link_or_reparse(&meta) || !meta.is_dir() {
+                return PreviewLocalRegistrationObservation::unknown("boundary_link_or_reparse");
+            }
+            match preview_stable_stamp(&meta) {
+                Some(stamp) => Some(stamp),
+                None => return PreviewLocalRegistrationObservation::unknown("changed_during_scan"),
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => return PreviewLocalRegistrationObservation::unknown("metadata_unreadable_or_invalid"),
+    };
+    let imported_present = imported_stamp.is_some();
+    let mut metadata_bytes = 0u64;
+    let mut manifest_state = PreviewMetadataState::Absent;
+    let mut sidecar_state = PreviewMetadataState::Absent;
+    let mut metadata_conflict = false;
+    if imported_present {
+        let manifest_path = imported_path.join(MANIFEST_FILE);
+        let (state, bytes) = preview_read_registration_metadata(&manifest_path, &mut metadata_bytes);
+        let manifest: Option<plinth_core::manifest::Variant> = match (state, bytes) {
+            (PreviewMetadataState::Present, Some(bytes)) => {
+                match serde_json::from_slice::<plinth_core::manifest::Variant>(&bytes) {
+                    Ok(variant) => {
+                        if variant.files.len() > PREVIEW_REGISTRATION_LIST_LIMIT {
+                            manifest_state = PreviewMetadataState::OverLimit;
+                            None
+                        } else if variant.validate().is_ok() {
+                            manifest_state = PreviewMetadataState::Valid;
+                            Some(variant)
+                        } else {
+                            manifest_state = PreviewMetadataState::Invalid;
+                            None
+                        }
+                    }
+                    Err(_) => {
+                        manifest_state = PreviewMetadataState::Invalid;
+                        None
+                    }
+                }
+            }
+            (PreviewMetadataState::Present, None) => {
+                manifest_state = PreviewMetadataState::Invalid;
+                None
+            }
+            (state, _) => {
+                manifest_state = state;
+                None
+            }
+        };
+        if manifest_state == PreviewMetadataState::Valid {
+            if let Some(manifest) = manifest.as_ref() {
+                let sidecar_path = imported_path.join(IMPORT_SIDECAR);
+                let (state, bytes) = preview_read_registration_metadata(&sidecar_path, &mut metadata_bytes);
+                match (state, bytes) {
+                    (PreviewMetadataState::Absent, _) => sidecar_state = PreviewMetadataState::Absent,
+                    (PreviewMetadataState::Present, Some(bytes)) => {
+                        match serde_json::from_slice::<plinth_runtime::library::ImportSidecar>(&bytes) {
+                            Ok(sidecar) => {
+                                if sidecar.schema != 1
+                                    || sidecar.source_folder.as_os_str().is_empty()
+                                    || !sidecar.source_folder.is_absolute()
+                                {
+                                    sidecar_state = PreviewMetadataState::Invalid;
+                                } else if sidecar.referenced.len() > PREVIEW_REGISTRATION_LIST_LIMIT {
+                                    sidecar_state = PreviewMetadataState::OverLimit;
+                                } else {
+                                    let files: BTreeMap<&str, (u64, &str)> = manifest
+                                        .files
+                                        .iter()
+                                        .map(|file| (file.path.as_str(), (file.size, file.sha256.as_str())))
+                                        .collect();
+                                    let mut seen = BTreeSet::new();
+                                    let mut sidecar_valid = true;
+                                    for reference in &sidecar.referenced {
+                                        if !seen.insert(reference.path.as_str())
+                                            || reference.absolute.as_os_str().is_empty()
+                                            || !reference.absolute.is_absolute()
+                                        {
+                                            sidecar_valid = false;
+                                            break;
+                                        }
+                                        match files.get(reference.path.as_str()) {
+                                            Some(&(size, sha)) if size == reference.size && sha == reference.sha256.as_str() => {}
+                                            _ => metadata_conflict = true,
+                                        }
+                                    }
+                                    sidecar_state = if sidecar_valid {
+                                        PreviewMetadataState::Valid
+                                    } else {
+                                        PreviewMetadataState::Invalid
+                                    };
+                                }
+                            }
+                            Err(_) => sidecar_state = PreviewMetadataState::Invalid,
+                        }
+                    }
+                    (PreviewMetadataState::Present, None) => sidecar_state = PreviewMetadataState::Invalid,
+                    (state, _) => sidecar_state = state,
+                }
+            }
+        }
+    }
+    let src_after = match std::fs::symlink_metadata(src) {
+        Ok(meta) if meta.is_dir() && !preview_entry_is_link_or_reparse(&meta) => preview_stable_stamp(&meta),
+        _ => None,
+    };
+    let imported_after = match std::fs::symlink_metadata(&imported_path) {
+        Ok(meta) if meta.is_dir() && !preview_entry_is_link_or_reparse(&meta) => preview_stable_stamp(&meta),
+        _ => None,
+    };
+    if src_after != Some(scan_stamp)
+        || imported_after != imported_stamp
+        || !preview_local_target_is_plain(requested, src, root)
+    {
+        return PreviewLocalRegistrationObservation::unknown("changed_during_scan");
+    }
+    preview_classify_local_registration(
+        PreviewLocalRegistrationFacts { direct, imported_present, manifest: manifest_state, sidecar: sidecar_state, metadata_conflict },
+        false,
+    )
+}
+
+fn preview_local_in_library_observation(
+    requested: &Path,
+    src: &Path,
+    root: &Path,
+) -> Option<PreviewLocalInLibraryObservation> {
+    let relative = requested.strip_prefix(root).ok()?;
+    preview_exact_local_model_name(relative)?;
+    let scan = match preview_local_model_top_level_scanned(requested, src, root) {
+        Ok(scan) => scan,
+        Err(PreviewTopLevelReject::NotExactTarget) => return None,
+        Err(reject) => {
+            return Some(PreviewLocalInLibraryObservation {
+                top_level: None,
+                registration: PreviewLocalRegistrationObservation::unknown(preview_top_level_reject_reason(reject)),
+            });
+        }
+    };
+    let top_level = (scan.observation.file_count > 0).then_some(scan.observation);
+    let registration = preview_local_registration_observation(requested, src, root, scan.observation, scan.stamp);
+    Some(PreviewLocalInLibraryObservation { top_level, registration })
+}
+
+/// Existing read-only count view, kept for the helper's tests; it uses the same single traversal.
+#[cfg(test)]
+fn preview_local_model_top_level_count(requested: &Path, src: &Path, root: &Path) -> Option<usize> {
+    preview_local_model_top_level(requested, src, root).map(|observation| observation.file_count)
+}
+
 /// Whether the already-canonical preview source is inside the existing library root. Read-only:
 /// uses the runtime's canonical source helper for the root (canonicalize + strip verbatim + is a
 /// folder), matching `Library::import_source` without creating a missing root. Missing or
@@ -1503,6 +2220,24 @@ pub async fn import_folder_with_shared(
     let total: u64 = scan.candidates.iter().map(|c| c.bytes).sum();
     let same = same_volume(&src, &root);
     let source_inside_library = !confirm && preview_source_inside_library(&src, &root);
+    let local_in_library = if source_inside_library {
+        preview_local_in_library_observation(&requested, &src, &root).map(|mut observation| {
+            // The registration observation is folder-level. A preview with more than one entry
+            // (including companion-only entries) must not lend a folder-level clue or absence to
+            // a candidate; convert only clue/no_clue to unknown and preserve existing unknown causes.
+            if (scan.candidates.len() != 1 || model_count != 1)
+                && matches!(
+                    observation.registration.status,
+                    PreviewLocalRegistrationStatus::Clue | PreviewLocalRegistrationStatus::NoClue
+                )
+            {
+                observation.registration = PreviewLocalRegistrationObservation::unknown("multiple_model_candidates");
+            }
+            observation
+        })
+    } else {
+        None
+    };
     // A guess is only worth showing for one model, when the Hub knows it (quick lookup, a few seconds at most).
     let mut guess: Option<String> = None;
     if scan.candidates.len() == 1 {
@@ -1516,6 +2251,9 @@ pub async fn import_folder_with_shared(
     }
     let first = &scan.candidates[0];
     let mut preview = candidates_json_at(&scan.candidates, &src);
+    if confirm {
+        strip_preview_only_fields(&mut preview);
+    }
     for entry in &mut preview[model_count..] {
         entry["companion_only"] = json!(true);
     }
@@ -1532,6 +2270,16 @@ pub async fn import_folder_with_shared(
     });
     if source_inside_library {
         result["source_inside_library"] = json!(true);
+    }
+    if let Some(local) = local_in_library.as_ref() {
+        if let Some(observation) = local.top_level {
+            let mut signal = json!({"status": "unconfirmed", "file_count": observation.file_count});
+            if let Some(parts) = observation.standard_split_parts {
+                signal["standard_split_parts"] = json!(parts);
+            }
+            result["local_model_top_level"] = signal;
+        }
+        result["local_registration"] = local.registration.to_json();
     }
     if !confirm {
         return Ok(result);
@@ -3374,6 +4122,222 @@ mod tests {
         assert!(!preview_source_inside_library(&sibling_src, &file_root), "a non-folder root is indeterminate");
         assert!(!preview_source_inside_library(&sibling_src, Path::new("")), "an empty root is indeterminate");
         assert_eq!(std::fs::read(&file_root).unwrap(), b"not a folder");
+    }
+
+    #[test]
+    fn preview_local_model_top_level_count_counts_companion_files_but_not_subdirectories() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("library");
+        let selected = root.join("models").join("local").join("Model");
+        write(&selected.join("Model-00001-of-00002.gguf"), b"direct");
+        write(&selected.join("mmproj-F16.gguf"), b"top-level companion");
+        write(&selected.join("tokenizer").join("tokenizer.json"), b"{}");
+        write(&selected.join("MTP").join("model-MTP.gguf"), b"nested draft");
+        write(&selected.join("imported").join("Model-00001-of-00002.gguf"), b"revision");
+        let src = plinth_runtime::library::canonical_import_source(&selected).unwrap();
+        assert_eq!(preview_local_model_top_level_count(&selected, &src, &root), Some(2), "top-level companion is an ordinary file; subdirs are skipped");
+
+        // Only top-level companion files still count as ordinary files, without inferring models.
+        let top_only = root.join("models").join("local").join("TopOnly");
+        write(&top_only.join("mmproj-F16.gguf"), b"companion");
+        write(&top_only.join("config.json"), b"{}");
+        write(&top_only.join("tokenizer").join("tokenizer.json"), b"{}");
+        let top_only_src = plinth_runtime::library::canonical_import_source(&top_only).unwrap();
+        assert_eq!(preview_local_model_top_level_count(&top_only, &top_only_src, &root), Some(2));
+
+        // Only companion subdirectories (zero top-level ordinary files) fall back.
+        let subdir_only = root.join("models").join("local").join("SubdirOnly");
+        write(&subdir_only.join("tokenizer").join("tokenizer.json"), b"{}");
+        write(&subdir_only.join("MTP").join("model-MTP.gguf"), b"draft");
+        let subdir_src = plinth_runtime::library::canonical_import_source(&subdir_only).unwrap();
+        assert_eq!(preview_local_model_top_level_count(&subdir_only, &subdir_src, &root), None);
+
+        // Non-target/deeper locations fall back.
+        for wrong in [selected.join("imported"), selected.join("tokenizer"), root.join("models").join("local")] {
+            let wrong_src = plinth_runtime::library::canonical_import_source(&wrong).unwrap();
+            assert_eq!(preview_local_model_top_level_count(&wrong, &wrong_src, &root), None, "{wrong:?}");
+        }
+
+        // Lexical `..` escapes are rejected even when canonicalization resolves to the target.
+        let escape_requested = root.join("models").join("local").join("..").join("local").join("Model");
+        let escape_src = plinth_runtime::library::canonical_import_source(&escape_requested).unwrap();
+        assert_eq!(escape_src, src);
+        assert_eq!(preview_local_model_top_level_count(&escape_requested, &escape_src, &root), None, "lexical escape falls back");
+
+        // Exactly 64 top-level entries are accepted; the 65th entry falls back as truncated.
+        let exact = root.join("models").join("local").join("Exact64");
+        for i in 0..PREVIEW_TOP_LEVEL_ENTRY_LIMIT {
+            write(&exact.join(format!("f{i:03}.bin")), b"x");
+        }
+        let exact_src = plinth_runtime::library::canonical_import_source(&exact).unwrap();
+        assert_eq!(preview_local_model_top_level_count(&exact, &exact_src, &root), Some(PREVIEW_TOP_LEVEL_ENTRY_LIMIT));
+        let over = root.join("models").join("local").join("Over64");
+        for i in 0..=PREVIEW_TOP_LEVEL_ENTRY_LIMIT {
+            write(&over.join(format!("g{i:03}.bin")), b"x");
+        }
+        let over_src = plinth_runtime::library::canonical_import_source(&over).unwrap();
+        assert_eq!(preview_local_model_top_level_count(&over, &over_src, &root), None);
+
+        // Missing root is indeterminate and is not created.
+        let missing = d.path().join("missing-library");
+        let missing_requested = missing.join("models").join("local").join("Model");
+        assert_eq!(preview_local_model_top_level_count(&missing_requested, &src, &missing), None);
+        assert!(!missing.exists());
+
+        // Original-path reparse points are rejected even when canonical src/root paths are exact.
+        #[cfg(windows)]
+        {
+            let real_target = root.join("models").join("local").join("RealModel");
+            write(&real_target.join("direct.gguf"), b"direct");
+            let target_link = root.join("models").join("local").join("TargetLink");
+            let target_junction = test_junction(&target_link, &real_target);
+            let target_src = plinth_runtime::library::canonical_import_source(&target_link).unwrap();
+            assert_eq!(preview_local_model_top_level_count(&target_link, &target_src, &root), None, "target reparse point falls back after canonicalization");
+            drop(target_junction);
+            assert!(std::fs::symlink_metadata(&target_link).is_err());
+            assert!(real_target.join("direct.gguf").is_file());
+
+            let alt_root = d.path().join("alt-library");
+            let real_local = alt_root.join("real-local");
+            write(&real_local.join("Model").join("direct.gguf"), b"direct");
+            std::fs::create_dir_all(alt_root.join("models")).unwrap();
+            let local_link = alt_root.join("models").join("local");
+            let local_junction = test_junction(&local_link, &real_local);
+            let intermediate_requested = local_link.join("Model");
+            let intermediate_src = plinth_runtime::library::canonical_import_source(&intermediate_requested).unwrap();
+            assert_eq!(preview_local_model_top_level_count(&intermediate_requested, &intermediate_src, &alt_root), None, "intermediate reparse point falls back");
+            drop(local_junction);
+            assert!(std::fs::symlink_metadata(&local_link).is_err());
+            assert!(real_local.join("Model").join("direct.gguf").is_file());
+
+            let real_root = d.path().join("real-root");
+            write(&real_root.join("models").join("local").join("Model").join("direct.gguf"), b"direct");
+            let root_link = d.path().join("root-link");
+            let root_junction = test_junction(&root_link, &real_root);
+            let root_requested = root_link.join("models").join("local").join("Model");
+            let root_src = plinth_runtime::library::canonical_import_source(&root_requested).unwrap();
+            assert_eq!(preview_local_model_top_level_count(&root_requested, &root_src, &root_link), None, "root reparse point falls back even when canonical paths match");
+            drop(root_junction);
+            assert!(std::fs::symlink_metadata(&root_link).is_err());
+            assert!(real_root.join("models").join("local").join("Model").join("direct.gguf").is_file());
+
+            let link_model = root.join("models").join("local").join("TopLevelLink");
+            write(&link_model.join("Model-00001-of-00002.gguf"), b"one");
+            write(&link_model.join("Model-00002-of-00002.gguf"), b"two");
+            let link_target = d.path().join("top-level-link-target");
+            write(&link_target.join("outside.bin"), b"outside");
+            let escaping = test_junction(&link_model.join("escape"), &link_target);
+            let link_src = plinth_runtime::library::canonical_import_source(&link_model).unwrap();
+            assert!(preview_local_model_top_level(&link_model, &link_src, &root).is_none(), "top-level link falls back");
+            drop(escaping);
+            assert!(std::fs::symlink_metadata(&link_model.join("escape")).is_err());
+            assert!(link_target.join("outside.bin").is_file());
+        }
+
+        // Existing count observation stays for grouping fallbacks; continuous standard split
+        // numbering is reported only as a parts count, with no names, paths, content/model-role
+        // reads, registration inference or name-based companion gate.
+        let selected_observation = preview_local_model_top_level(&selected, &src, &root).unwrap();
+        assert_eq!(selected_observation.file_count, 2);
+        assert_eq!(selected_observation.standard_split_parts, None, "incomplete group plus mmproj falls back");
+
+        let complete = root.join("models").join("local").join("StandardComplete");
+        write(&complete.join("Model-00001-of-00002.gguf"), b"one");
+        write(&complete.join("Model-00002-of-00002.gguf"), b"two");
+        write(&complete.join("config.json"), b"{}");
+        write(&complete.join("imported").join("plinth.manifest.json"), b"manifest");
+        write(&complete.join("imported").join("Model-00001-of-00002.gguf"), b"revision");
+        let complete_src = plinth_runtime::library::canonical_import_source(&complete).unwrap();
+        let observation = preview_local_model_top_level(&complete, &complete_src, &root).unwrap();
+        assert_eq!(observation.file_count, 3);
+        assert_eq!(observation.standard_split_parts, Some(2));
+        let debug = format!("{observation:?}");
+        for forbidden in [
+            root.to_string_lossy().into_owned(),
+            complete.to_string_lossy().into_owned(),
+            "Model-00001".to_string(),
+            "plinth.manifest".to_string(),
+            "registered".to_string(),
+        ] {
+            assert!(!debug.contains(forbidden.as_str()), "observation must not leak names/paths or registration: {debug}");
+        }
+
+        let split_hint = |names: &[&str]| -> Option<u32> {
+            preview_single_complete_standard_split(&names.iter().map(|name| (*name).to_string()).collect::<Vec<_>>())
+        };
+        assert_eq!(split_hint(&["Model-00001-of-00002.gguf", "Model-00002-of-00002.gguf", "config.json"]), Some(2));
+        assert_eq!(split_hint(&["Model-00001-of-00002.gguf", "Model-00002-of-00002-2.gguf"]), Some(2), "unique renamed part is accepted by the parser");
+        assert_eq!(split_hint(&["Model-00001-of-00003.gguf"]), None, "missing shard falls back");
+        assert_eq!(split_hint(&["Model-00001-of-00002.gguf", "Model-00002-of-00002.gguf", "Model-00002-of-00002-2.gguf"]), None, "duplicate part falls back");
+        assert_eq!(split_hint(&["Model-00001-of-00002.gguf", "model-00002-of-00002.gguf"]), None, "case-conflicting base falls back");
+        assert_eq!(split_hint(&["Model-00001-of-00002.gguf", "Model-00002-of-00003.gguf"]), None, "conflicting totals fall back");
+        assert_eq!(split_hint(&["Model-00001-of-00002.gguf", "Model-00002-of-00002.gguf", "mmproj-F16.gguf"]), None, "projector sidecar ambiguity falls back");
+        assert_eq!(split_hint(&["Model-00001-of-00002.gguf", "Model-00002-of-00002.gguf", "Model-MTP.gguf"]), None, "draft sidecar ambiguity falls back");
+        assert_eq!(split_hint(&["Model-00001-of-00002.gguf", "Model-00002-of-00002.gguf", "Other.gguf"]), None, "standalone GGUF ambiguity falls back");
+        assert_eq!(split_hint(&["Alpha-00001-of-00002.gguf", "Alpha-00002-of-00002.gguf", "Beta-00001-of-00002.gguf", "Beta-00002-of-00002.gguf"]), None, "multiple complete groups fall back");
+        assert_eq!(split_hint(&["Alpha-00001-of-00002.gguf", "Alpha-00002-of-00002.gguf", "Gamma-00001-of-00002.gguf"]), None, "complete plus incomplete group falls back");
+        assert_eq!(split_hint(&["One-00001-of-00001.gguf"]), None, "one-part shard name falls back");
+        assert_eq!(split_hint(&["nested/Model-00001-of-00002.gguf"]), None, "unsafe direct name falls back");
+
+        // Strict numeric positions / actual selection rule: parser-accepted unrenamed `+` forms
+        // are ignored like the opener ignores them and cannot complete a group.
+        assert_eq!(split_hint(&["Set-Plus-00001-of-00002.gguf", "Set-Plus-+0002-of-00002.GGUF"]), None, "unrenamed +0002 decoy cannot complete a group");
+        assert_eq!(split_hint(&["Set-Plus-00001-of-00002.gguf", "Set-Plus-00002-of-00002.GGUF", "Set-Plus-+0002-of-00002.GGUF"]), Some(2), "valid .GGUF sibling completes while +0002 decoy is ignored like the opener");
+        assert_eq!(split_hint(&["Set-Plus-+0001-of-00002.gguf", "Set-Plus-00002-of-00002.gguf"]), None, "leading + part 1 is not selectable");
+        assert_eq!(split_hint(&["Set-Plus-00001-of-00002.gguf", "Set-Plus-+0002-of-00002-2.gguf"]), None, "strict numeric positions reject +0002 even with a downloader suffix");
+
+        // Split-style companion names remain filename numbering continuity only (no main-model
+        // claim and no mmproj/MTP/PLE filename gate). Existing name-based weight classification
+        // differs and header-aware roles (not names) decide real model vs companion elsewhere.
+        for (first, second, weight_by_name) in [
+            ("mmproj-F16-00001-of-00002.gguf", "mmproj-F16-00002-of-00002.gguf", false),
+            ("Qwen3.8-27B-MTP-Q8_0-00001-of-00002.gguf", "Qwen3.8-27B-MTP-Q8_0-00002-of-00002.gguf", false),
+            ("Qwen4-35B-A3B-PLE-Q4-00001-of-00002.gguf", "Qwen4-35B-A3B-PLE-Q4-00002-of-00002.gguf", true),
+        ] {
+            assert_eq!(split_hint(&[first, second]), Some(2), "filename numbering continuity only; no name gate for {first}");
+            assert_eq!(plinth_runtime::library::is_weight_file(first), weight_by_name, "existing weight/companion name boundary for {first}");
+        }
+        assert!(!plinth_runtime::library::is_weight_file("Qwen4-35B-A3B-PLE-Q4.gguf"), "exact PLE sidecar name stays distinct from split-style PLE names");
+
+        // Duplicate plain + downloader-renamed copy: the opener picks the plain part while the
+        // filename hint conservatively falls back and the existing #590 count is preserved.
+        let dup_dir = root.join("models").join("local").join("DuplicateSample");
+        write(&dup_dir.join("Model-00001-of-00002.gguf"), b"one");
+        write(&dup_dir.join("Model-00002-of-00002.gguf"), b"two");
+        write(&dup_dir.join("Model-00002-of-00002-2.gguf"), b"two copy");
+        assert_eq!(split_part_file(&dup_dir, "Model", 2, 2), Some(dup_dir.join("Model-00002-of-00002.gguf")), "opener prefers plain while hint stays conservative");
+
+        // Non-Unicode ordinary file keeps existing #590 `to_str()?` fallback (no new false hint).
+        #[cfg(any(windows, unix))]
+        {
+            use std::ffi::OsString;
+            #[cfg(windows)]
+            let bad_name = {
+                use std::os::windows::ffi::OsStringExt;
+                OsString::from_wide(&[0xD800])
+            };
+            #[cfg(unix)]
+            let bad_name = {
+                use std::os::unix::ffi::OsStringExt;
+                OsString::from_vec(vec![0xFF])
+            };
+            let bad_dir = root.join("models").join("local").join("BadNameSample");
+            write(&bad_dir.join("Model-00001-of-00002.gguf"), b"one");
+            write(&bad_dir.join("Model-00002-of-00002.gguf"), b"two");
+            let bad_src = plinth_runtime::library::canonical_import_source(&bad_dir).unwrap();
+            assert_eq!(preview_local_model_top_level(&bad_dir, &bad_src, &root).unwrap().standard_split_parts, Some(2));
+            write(&bad_dir.join(bad_name), b"x");
+            assert!(preview_local_model_top_level(&bad_dir, &bad_src, &root).is_none(), "non-Unicode ordinary file keeps existing #590 count fallback");
+        }
+
+        let over_split = root.join("models").join("local").join("OverSplit");
+        write(&over_split.join("Model-00001-of-00002.gguf"), b"one");
+        write(&over_split.join("Model-00002-of-00002.gguf"), b"two");
+        for i in 0..PREVIEW_TOP_LEVEL_ENTRY_LIMIT - 1 {
+            write(&over_split.join(format!("h{i:03}.bin")), b"x");
+        }
+        let over_split_src = plinth_runtime::library::canonical_import_source(&over_split).unwrap();
+        assert!(preview_local_model_top_level(&over_split, &over_split_src, &root).is_none(), "over-limit fallback");
     }
 
     #[test]
@@ -5320,5 +6284,614 @@ mod tests {
         drop(junction);
         assert!(std::fs::symlink_metadata(&link).is_err(), "safe cleanup removes only the link");
         assert_eq!(snapshot_tree(&target), before, "the junction target survives cleanup untouched");
+    }
+
+    fn preview_weight_entry(path: &str, size: u64, sha: &str) -> Value {
+        json!({ "path": path, "role": "weights", "size": size, "sha256": sha, "shared": false })
+    }
+
+    fn preview_manifest_bytes(id: &str, files: Vec<Value>) -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "schema": 1, "id": id, "family": "synthetic", "variant": "custom",
+            "name": "Q4", "engines": ["llama_cpp"], "files": files,
+        }))
+        .unwrap()
+    }
+
+    fn preview_sidecar_entry(source: &Path, name: &str, size: u64, sha: &str) -> Value {
+        json!({
+            "path": name,
+            "absolute": source.join(name).to_string_lossy().into_owned(),
+            "size": size,
+            "sha256": sha,
+        })
+    }
+
+    fn preview_sidecar_bytes(source: &Path, referenced: Vec<Value>) -> Vec<u8> {
+        serde_json::to_vec(&json!({
+            "schema": 1,
+            "source_folder": source.to_string_lossy().into_owned(),
+            "imported_unix": 0,
+            "referenced": referenced,
+        }))
+        .unwrap()
+    }
+
+    fn preview_padded_metadata(mut bytes: Vec<u8>, len: usize) -> Vec<u8> {
+        assert!(bytes.len() <= len, "synthetic metadata is larger than its padding target");
+        bytes.resize(len, b' ');
+        bytes
+    }
+
+    fn preview_observe_registration(root: &Path, selected: &Path) -> PreviewLocalInLibraryObservation {
+        let src = plinth_runtime::library::canonical_import_source(selected).unwrap();
+        preview_local_in_library_observation(selected, &src, root).unwrap()
+    }
+
+    #[test]
+    fn preview_local_registration_bounds_and_fallbacks() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("library");
+        let root_text = root.to_string_lossy().into_owned();
+        let models = root.join("models").join("local");
+        let sha_a = "a".repeat(64);
+        let sha_b = "b".repeat(64);
+
+        let no_clue = models.join("NoClue");
+        write(&no_clue.join("Model-00001-of-00002.gguf"), b"not opened one");
+        write(&no_clue.join("Model-00002-of-00002.gguf"), b"not opened two");
+        let observation = preview_observe_registration(&root, &no_clue);
+        assert_eq!(observation.registration.status, PreviewLocalRegistrationStatus::NoClue);
+        assert_eq!(observation.registration.reason, "no_registration_clue_direct_filename_set_only");
+        assert_eq!(observation.top_level.unwrap().file_count, 2);
+        let json = observation.registration.to_json().to_string();
+        assert!(!json.contains(root_text.as_str()) && !json.contains("NoClue") && !json.contains("Model-00001"));
+
+        let missing = models.join("Missing");
+        write(&missing.join("Model-00001-of-00002.gguf"), b"one");
+        let observation = preview_observe_registration(&root, &missing);
+        assert_eq!(observation.registration.status, PreviewLocalRegistrationStatus::Unknown);
+        assert_eq!(observation.registration.reason, "direct_filename_set_incomplete_or_ambiguous");
+        assert_eq!(observation.top_level.unwrap().file_count, 1);
+
+        // Metadata-only clue: listed model files do not exist and are never opened/statted.
+        let clue = models.join("Clue");
+        let imported = clue.join("imported");
+        write(
+            &imported.join(MANIFEST_FILE),
+            &preview_manifest_bytes("local/Clue", vec![preview_weight_entry("absent-shard.gguf", 7, &sha_a)]),
+        );
+        let observation = preview_observe_registration(&root, &clue);
+        assert_eq!(observation.registration.status, PreviewLocalRegistrationStatus::Clue);
+        assert_eq!(observation.registration.reason, "registration_metadata_clue_unverified");
+        assert!(observation.top_level.is_none());
+        let clue_json = observation.registration.to_json();
+        assert_eq!(clue_json["status"], json!("clue"));
+        assert_eq!(clue_json["verification"], json!("not_performed"));
+        assert_eq!(clue_json.as_object().unwrap().len(), 3, "only fixed code fields leave the backend");
+        let clue_text = clue_json.to_string();
+        assert!(!clue_text.contains("\"status\":\"verified\"") && !clue_text.contains("content_revalidated") && !clue_text.contains(root_text.as_str()));
+        assert!(!clue_text.contains("absent-shard") && !clue_text.contains("plinth.manifest.json"));
+
+        // A sidecar reference outside the library is metadata only: never followed, statted or read.
+        let sidecar_case = models.join("Sidecar");
+        let sidecar_imported = sidecar_case.join("imported");
+        let outside_source = d.path().join("outside source");
+        write(
+            &sidecar_imported.join(MANIFEST_FILE),
+            &preview_manifest_bytes("local/Sidecar", vec![preview_weight_entry("outside.gguf", 9, &sha_a)]),
+        );
+        write(
+            &sidecar_imported.join(IMPORT_SIDECAR),
+            &preview_sidecar_bytes(&outside_source, vec![preview_sidecar_entry(&outside_source, "outside.gguf", 9, &sha_a)]),
+        );
+        let observation = preview_observe_registration(&root, &sidecar_case);
+        assert_eq!(observation.registration.status, PreviewLocalRegistrationStatus::Clue);
+        assert!(!outside_source.exists(), "preview must not create or touch the external reference path");
+
+        let malformed = models.join("Malformed");
+        write(&malformed.join("imported").join(MANIFEST_FILE), b"{ not json");
+        assert_eq!(preview_observe_registration(&root, &malformed).registration.reason, "metadata_conflict_or_invalid");
+
+        let mismatch = models.join("Mismatch");
+        let mismatch_imported = mismatch.join("imported");
+        write(
+            &mismatch_imported.join(MANIFEST_FILE),
+            &preview_manifest_bytes("local/Mismatch", vec![preview_weight_entry("a.gguf", 1, &sha_a)]),
+        );
+        write(
+            &mismatch_imported.join(IMPORT_SIDECAR),
+            &preview_sidecar_bytes(&outside_source, vec![preview_sidecar_entry(&outside_source, "b.gguf", 1, &sha_b)]),
+        );
+        assert_eq!(preview_observe_registration(&root, &mismatch).registration.reason, "metadata_conflict_or_invalid");
+
+        // Exact metadata caps are accepted; one byte over each falls back to unknown/over_limit.
+        let exact_file = models.join("ExactFile");
+        let exact_file_manifest = preview_padded_metadata(
+            preview_manifest_bytes("local/ExactFile", vec![preview_weight_entry("a.gguf", 1, &sha_a)]),
+            PREVIEW_REGISTRATION_METADATA_FILE_LIMIT as usize,
+        );
+        write(&exact_file.join("imported").join(MANIFEST_FILE), &exact_file_manifest);
+        assert_eq!(preview_observe_registration(&root, &exact_file).registration.status, PreviewLocalRegistrationStatus::Clue);
+        let over_file = models.join("OverFile");
+        write(
+            &over_file.join("imported").join(MANIFEST_FILE),
+            &preview_padded_metadata(exact_file_manifest, PREVIEW_REGISTRATION_METADATA_FILE_LIMIT as usize + 1),
+        );
+        let over = preview_observe_registration(&root, &over_file);
+        assert_eq!(over.registration.status, PreviewLocalRegistrationStatus::Unknown);
+        assert_eq!(over.registration.reason, "metadata_over_limit");
+
+        let exact_total = models.join("ExactTotal");
+        let exact_total_imported = exact_total.join("imported");
+        write(
+            &exact_total_imported.join(MANIFEST_FILE),
+            &preview_padded_metadata(preview_manifest_bytes("local/ExactTotal", vec![preview_weight_entry("a.gguf", 1, &sha_a)]), 24 * 1024),
+        );
+        let sidecar_base = preview_sidecar_bytes(&outside_source, Vec::new());
+        write(&exact_total_imported.join(IMPORT_SIDECAR), &preview_padded_metadata(sidecar_base.clone(), 24 * 1024));
+        assert_eq!(preview_observe_registration(&root, &exact_total).registration.status, PreviewLocalRegistrationStatus::Clue);
+        let over_total = models.join("OverTotal");
+        let over_total_imported = over_total.join("imported");
+        write(
+            &over_total_imported.join(MANIFEST_FILE),
+            &preview_padded_metadata(preview_manifest_bytes("local/OverTotal", vec![preview_weight_entry("a.gguf", 1, &sha_a)]), 24 * 1024),
+        );
+        write(&over_total_imported.join(IMPORT_SIDECAR), &preview_padded_metadata(sidecar_base, 24 * 1024 + 1));
+        let over = preview_observe_registration(&root, &over_total);
+        assert_eq!(over.registration.status, PreviewLocalRegistrationStatus::Unknown);
+        assert_eq!(over.registration.reason, "metadata_over_limit");
+
+        // Entry list caps are independent of candidate count and over-limit is always unknown.
+        let list_manifest = |id: &str, count: usize| {
+            let files: Vec<Value> = (0..count)
+                .map(|i| preview_weight_entry(&format!("f{i:02}.gguf"), 1, &format!("{i:064x}")))
+                .collect();
+            preview_manifest_bytes(id, files)
+        };
+        let exact_list = models.join("ExactList");
+        write(&exact_list.join("imported").join(MANIFEST_FILE), &list_manifest("local/ExactList", PREVIEW_REGISTRATION_LIST_LIMIT));
+        assert_eq!(preview_observe_registration(&root, &exact_list).registration.status, PreviewLocalRegistrationStatus::Clue);
+        let over_list = models.join("OverList");
+        write(&over_list.join("imported").join(MANIFEST_FILE), &list_manifest("local/OverList", PREVIEW_REGISTRATION_LIST_LIMIT + 1));
+        let over = preview_observe_registration(&root, &over_list);
+        assert_eq!(over.registration.status, PreviewLocalRegistrationStatus::Unknown);
+        assert_eq!(over.registration.reason, "metadata_over_limit");
+
+        let exact_refs = models.join("ExactRefs");
+        let exact_refs_files = (0..PREVIEW_REGISTRATION_LIST_LIMIT)
+            .map(|i| preview_weight_entry(&format!("r{i:02}.gguf"), 1, &format!("{i:064x}")))
+            .collect::<Vec<_>>();
+        let exact_refs_manifest = preview_manifest_bytes("local/ExactRefs", exact_refs_files.clone());
+        let exact_refs_values: Vec<Value> = (0..PREVIEW_REGISTRATION_LIST_LIMIT)
+            .map(|i| preview_sidecar_entry(&outside_source, &format!("r{i:02}.gguf"), 1, &format!("{i:064x}")))
+            .collect();
+        write(&exact_refs.join("imported").join(MANIFEST_FILE), &exact_refs_manifest);
+        write(
+            &exact_refs.join("imported").join(IMPORT_SIDECAR),
+            &preview_sidecar_bytes(&outside_source, exact_refs_values),
+        );
+        assert_eq!(preview_observe_registration(&root, &exact_refs).registration.status, PreviewLocalRegistrationStatus::Clue);
+        let over_refs = models.join("OverRefs");
+        let over_refs_imported = over_refs.join("imported");
+        write(
+            &over_refs_imported.join(MANIFEST_FILE),
+            &preview_manifest_bytes("local/OverRefs", vec![preview_weight_entry("only.gguf", 1, &sha_a)]),
+        );
+        let over_refs_values: Vec<Value> = (0..PREVIEW_REGISTRATION_LIST_LIMIT + 1)
+            .map(|i| preview_sidecar_entry(&outside_source, &format!("x{i}.gguf"), 1, &sha_a))
+            .collect();
+        write(
+            &over_refs_imported.join(IMPORT_SIDECAR),
+            &preview_sidecar_bytes(&outside_source, over_refs_values),
+        );
+        let over = preview_observe_registration(&root, &over_refs);
+        assert_eq!(over.registration.status, PreviewLocalRegistrationStatus::Unknown);
+        assert_eq!(over.registration.reason, "metadata_over_limit");
+
+        // The top-level entry cap is one fixed pass over immediate entries: nested candidate folders
+        // do not multiply traversal/reads and one entry over the cap is unknown/entry_limit.
+        let top_exact = models.join("TopExact");
+        write(&top_exact.join("Set-00001-of-00002.gguf"), b"one");
+        write(&top_exact.join("Set-00002-of-00002.gguf"), b"two");
+        for i in 0..(PREVIEW_TOP_LEVEL_ENTRY_LIMIT - 2) {
+            let nested = top_exact.join(format!("candidate{i:02}"));
+            write(&nested.join("nested-00001-of-00002.gguf"), b"nested shard content must not be read");
+        }
+        let observation = preview_observe_registration(&root, &top_exact);
+        assert_eq!(observation.registration.status, PreviewLocalRegistrationStatus::NoClue);
+        assert_eq!(observation.top_level.unwrap().file_count, 2);
+        let top_over = models.join("TopOver");
+        write(&top_over.join("Set-00001-of-00002.gguf"), b"one");
+        write(&top_over.join("Set-00002-of-00002.gguf"), b"two");
+        for i in 0..(PREVIEW_TOP_LEVEL_ENTRY_LIMIT - 1) {
+            write(&top_over.join(format!("candidate{i:02}")).join("nested.gguf"), b"nested");
+        }
+        let observation = preview_observe_registration(&root, &top_over);
+        assert!(observation.top_level.is_none());
+        assert_eq!(observation.registration.status, PreviewLocalRegistrationStatus::Unknown);
+        assert_eq!(observation.registration.reason, "entry_limit");
+
+        let conflict = models.join("Conflict");
+        write(&conflict.join("Set-00001-of-00002.gguf"), b"one");
+        write(&conflict.join("Set-00002-of-00002.gguf"), b"two");
+        write(
+            &conflict.join("imported").join(MANIFEST_FILE),
+            &preview_manifest_bytes("local/Conflict", vec![preview_weight_entry("a.gguf", 1, &sha_a)]),
+        );
+        assert_eq!(preview_observe_registration(&root, &conflict).registration.reason, "direct_files_beside_registration_metadata");
+
+        let facts = PreviewLocalRegistrationFacts {
+            direct: PreviewDirectFilenameSet::None,
+            imported_present: true,
+            manifest: PreviewMetadataState::Valid,
+            sidecar: PreviewMetadataState::Absent,
+            metadata_conflict: false,
+        };
+        let clue = preview_classify_local_registration(facts, false);
+        assert_eq!(clue.status, PreviewLocalRegistrationStatus::Clue);
+        assert_eq!(clue.to_json()["verification"], json!("not_performed"));
+        let verified = preview_classify_local_registration(facts, true);
+        assert_eq!(verified.status, PreviewLocalRegistrationStatus::VerifiedRegistered);
+        assert_eq!(verified.to_json()["verification"], json!("content_revalidated"));
+        let over = preview_classify_local_registration(
+            PreviewLocalRegistrationFacts { manifest: PreviewMetadataState::OverLimit, ..facts },
+            true,
+        );
+        assert_eq!(over.status, PreviewLocalRegistrationStatus::Unknown);
+        let changed = preview_classify_local_registration(
+            PreviewLocalRegistrationFacts { manifest: PreviewMetadataState::Changed, ..facts },
+            true,
+        );
+        assert_eq!(changed.status, PreviewLocalRegistrationStatus::Unknown);
+        assert_eq!(changed.reason, "changed_during_scan");
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let locked = models.join("LockedModel");
+            let locked_imported = locked.join("imported");
+            write(&locked_imported.join("Model.gguf"), b"listed model content must stay unopened");
+            write(
+                &locked_imported.join(MANIFEST_FILE),
+                &preview_manifest_bytes("local/LockedModel", vec![preview_weight_entry("Model.gguf", 1, &sha_a)]),
+            );
+            let _hold = std::fs::OpenOptions::new().read(true).share_mode(0).open(locked_imported.join("Model.gguf")).unwrap();
+            assert_eq!(preview_observe_registration(&root, &locked).registration.status, PreviewLocalRegistrationStatus::Clue);
+
+            let junction_case = models.join("JunctionCase");
+            let outside_imported = d.path().join("outside-imported");
+            write(
+                &outside_imported.join(MANIFEST_FILE),
+                &preview_manifest_bytes("local/JunctionCase", vec![preview_weight_entry("a.gguf", 1, &sha_a)]),
+            );
+            write(&junction_case.join("Set-00001-of-00002.gguf"), b"one");
+            write(&junction_case.join("Set-00002-of-00002.gguf"), b"two");
+            let junction = test_junction(&junction_case.join("imported"), &outside_imported);
+            let observation = preview_observe_registration(&root, &junction_case);
+            assert_eq!(observation.registration.status, PreviewLocalRegistrationStatus::Unknown);
+            assert_eq!(observation.registration.reason, "boundary_link_or_reparse");
+            drop(junction);
+            assert!(outside_imported.join(MANIFEST_FILE).is_file(), "junction target must stay intact");
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn desktop_preview_reports_local_registration_read_only_detail() {
+        let rig = desktop_import_rig(DesktopRecoveryCase::None, true);
+        let root = rig.library_b.clone();
+        let root_text = root.to_string_lossy().into_owned();
+        let models = root.join("models").join("local");
+        let settings_before = std::fs::read(&rig.settings_path).unwrap();
+        let sha_a = "a".repeat(64);
+
+        let clue = models.join("Reg Clue");
+        write(&clue.join("imported").join("Model-00001-of-00002.gguf"), b"shard");
+        write(
+            &clue.join("imported").join(MANIFEST_FILE),
+            &preview_manifest_bytes("local/Reg Clue", vec![preview_weight_entry("Model-00001-of-00002.gguf", 5, &sha_a)]),
+        );
+        let no_clue = models.join("Reg NoClue");
+        write(&no_clue.join("Model-00001-of-00002.gguf"), b"one");
+        write(&no_clue.join("Model-00002-of-00002.gguf"), b"two");
+        let missing = models.join("Reg Missing");
+        write(&missing.join("Model-00001-of-00002.gguf"), b"one");
+        let conflict = models.join("Reg Conflict");
+        write(&conflict.join("Set-00001-of-00002.gguf"), b"one");
+        write(&conflict.join("Set-00002-of-00002.gguf"), b"two");
+        write(
+            &conflict.join("imported").join(MANIFEST_FILE),
+            &preview_manifest_bytes("local/Reg Conflict", vec![preview_weight_entry("a.gguf", 1, &sha_a)]),
+        );
+        let over = models.join("Reg OverLimit");
+        write(&over.join("imported").join("Model.gguf"), b"shard");
+        write(
+            &over.join("imported").join(MANIFEST_FILE),
+            &preview_padded_metadata(
+                preview_manifest_bytes("local/Reg OverLimit", vec![preview_weight_entry("Model.gguf", 1, &sha_a)]),
+                PREVIEW_REGISTRATION_METADATA_FILE_LIMIT as usize + 1,
+            ),
+        );
+        // Multiple preview entries must not inherit/combine the folder-level clue; even a
+        // no_clue result becomes unknown instead of a negative result across candidates.
+        let multi_clue = models.join("Reg Multi Clue");
+        write(&multi_clue.join("sub-a").join("Model.gguf"), b"a");
+        write(&multi_clue.join("sub-b").join("Model.gguf"), b"b");
+        write(
+            &multi_clue.join("imported").join(MANIFEST_FILE),
+            &preview_manifest_bytes("local/Reg Multi Clue", vec![preview_weight_entry("a.gguf", 1, &sha_a)]),
+        );
+        let multi_no_clue = models.join("Reg Multi NoClue");
+        write(&multi_no_clue.join("Set-00001-of-00002.gguf"), b"one");
+        write(&multi_no_clue.join("Set-00002-of-00002.gguf"), b"two");
+        write(&multi_no_clue.join("sub").join("Model.gguf"), b"sub");
+
+        let models_before = snapshot_tree(&root.join("models"));
+        let clue_before = snapshot_tree(&clue);
+        let preview = preview_desktop_import(&rig, &clue).await.unwrap();
+        assert_eq!(preview["source_inside_library"], json!(true), "{preview}");
+        assert_eq!(preview["local_registration"]["status"], json!("clue"));
+        assert_eq!(preview["local_registration"]["verification"], json!("not_performed"));
+        assert_eq!(preview["local_registration"]["reason"], json!("registration_metadata_clue_unverified"));
+        assert_eq!(preview["local_registration"].as_object().unwrap().len(), 3);
+        assert!(preview.get("local_model_top_level").is_none(), "no top-level regular files keeps existing signal omitted");
+        let registration_text = preview["local_registration"].to_string();
+        assert!(!registration_text.contains("\"status\":\"verified\"") && !registration_text.contains("content_revalidated") && !registration_text.contains("Reg Clue"));
+        assert!(!registration_text.contains("plinth.manifest") && !registration_text.contains(root_text.as_str()));
+        assert_eq!(snapshot_tree(&clue), clue_before);
+
+        let preview = preview_desktop_import(&rig, &no_clue).await.unwrap();
+        assert_eq!(preview["local_registration"]["status"], json!("no_clue"));
+        assert_eq!(preview["local_registration"]["reason"], json!("no_registration_clue_direct_filename_set_only"));
+        assert_eq!(preview["local_model_top_level"]["file_count"], json!(2));
+        assert_eq!(preview["local_model_top_level"]["standard_split_parts"], json!(2));
+
+        let preview = preview_desktop_import(&rig, &missing).await.unwrap();
+        assert_eq!(preview["local_registration"]["status"], json!("unknown"));
+        assert_eq!(preview["local_registration"]["reason"], json!("direct_filename_set_incomplete_or_ambiguous"));
+        assert_eq!(preview["local_model_top_level"]["file_count"], json!(1));
+        assert!(preview["local_model_top_level"].get("standard_split_parts").is_none());
+
+        let preview = preview_desktop_import(&rig, &conflict).await.unwrap();
+        assert_eq!(preview["local_registration"]["status"], json!("unknown"));
+        assert_eq!(preview["local_registration"]["reason"], json!("direct_files_beside_registration_metadata"));
+
+        let preview = preview_desktop_import(&rig, &over).await.unwrap();
+        assert_eq!(preview["local_registration"]["status"], json!("unknown"));
+        assert_eq!(preview["local_registration"]["reason"], json!("metadata_over_limit"));
+
+        let preview = preview_desktop_import(&rig, &multi_clue).await.unwrap();
+        assert!(preview["candidates"].as_array().is_some_and(|rows| rows.len() >= 2), "{preview}");
+        assert_eq!(preview["local_registration"]["status"], json!("unknown"));
+        assert_eq!(preview["local_registration"]["reason"], json!("multiple_model_candidates"));
+        assert_ne!(preview["local_registration"]["status"], json!("clue"));
+
+        let preview = preview_desktop_import(&rig, &multi_no_clue).await.unwrap();
+        assert!(preview["candidates"].as_array().is_some_and(|rows| rows.len() >= 2), "{preview}");
+        assert_eq!(preview["local_registration"]["status"], json!("unknown"));
+        assert_eq!(preview["local_registration"]["reason"], json!("multiple_model_candidates"));
+        assert_ne!(preview["local_registration"]["status"], json!("no_clue"));
+
+        let non_target = clue.join("imported");
+        let preview = preview_desktop_import(&rig, &non_target).await.unwrap();
+        assert_eq!(preview["source_inside_library"], json!(true), "{preview}");
+        assert!(preview.get("local_registration").is_none(), "non-target inside-library paths keep the field absent");
+        assert!(preview.get("local_model_top_level").is_none());
+
+        assert_eq!(snapshot_tree(&root.join("models")), models_before, "preview must not write registration or library records");
+        assert_eq!(std::fs::read(&rig.settings_path).unwrap(), settings_before, "preview must not change settings");
+        assert_eq!(rig.app.settings().active_library, Some(root));
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn actual_scan_and_preview_only_second_shard_reports_not_listed_without_fake_candidate() {
+        let rig = desktop_import_rig(DesktopRecoveryCase::None, true);
+        let temp = rig._temp.path();
+        let settings_before = std::fs::read(&rig.settings_path).unwrap();
+        let library_before = snapshot_tree(&rig.library_b);
+
+        // Empty synthetic folder: the actual scan has no candidate and preview returns the
+        // existing lib_no_weights error, instead of a fabricated candidate or hint field.
+        let empty = temp.join("preview source").join("Empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let empty_before = snapshot_tree(&empty);
+        let err = preview_desktop_import(&rig, &empty).await.unwrap_err();
+        let err: Value = serde_json::from_str(&err).unwrap_or_else(|_| panic!("not coded error: {err}"));
+        assert_eq!(err["code"], json!("lib_no_weights"), "{err}");
+        assert!(err.get("candidates").is_none(), "no candidate or preview hint is fabricated: {err}");
+        assert!(err.get("not_listed_shard_parts").is_none(), "no response-level preview hint is fabricated: {err}");
+        assert_eq!(snapshot_tree(&empty), empty_before, "preview must not write into the empty folder");
+        assert_eq!(rig.app.settings().active_library, Some(rig.library_b.clone()));
+
+        // Only the second shard exists: the actual walk creates its one existing candidate; the
+        // preview attaches the evidence to that candidate and mounts its files relative to its
+        // relative directory. No first-shard candidate or file is synthesized.
+        let only_second = temp.join("preview source").join("Model");
+        write(&only_second.join("Model-00002-of-00002.gguf"), b"second shard fixture bytes");
+        let source_before = snapshot_tree(&only_second);
+        let preview = preview_desktop_import(&rig, &only_second).await.unwrap();
+        let candidates = preview["candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), 1, "one existing candidate only: {preview}");
+        let one = &candidates[0];
+        assert_eq!(one["id"], json!("local/Model"), "{preview}");
+        assert_eq!(one["rel"], json!(""), "{preview}");
+        assert_eq!(one["file_count"], json!(1), "{preview}");
+        assert_eq!(one["not_listed_shard_parts"], json!({"total": 2, "not_listed_parts": [1]}), "{preview}");
+        assert_eq!(one["not_listed_shard_parts"].as_object().unwrap().len(), 2, "only total and part numbers leave the backend: {preview}");
+        let files = one["files"].as_array().unwrap();
+        assert_eq!(files.len(), 1, "the first shard is not listed or fabricated: {preview}");
+        assert_eq!(files[0]["name"], json!("Model-00002-of-00002.gguf"), "{preview}");
+        assert_eq!(files[0]["kind"], json!("model"), "{preview}");
+        assert_eq!(files[0]["bindable"], json!(false), "a later shard is not offered as a shared companion: {preview}");
+        assert!(one.get("companion_only").is_none(), "the existing candidate is not a companion: {preview}");
+        assert_eq!(preview.get("not_listed_shard_parts"), None, "preview evidence stays on the candidate, not the response: {preview}");
+        assert_eq!(preview["added"], json!(false), "{preview}");
+        assert_eq!(snapshot_tree(&only_second), source_before, "preview must not write or rewrite the source");
+        assert_eq!(std::fs::read(&rig.settings_path).unwrap(), settings_before, "preview must not change settings");
+        assert_eq!(rig.app.settings().active_library, Some(rig.library_b.clone()));
+
+        // Nested relative directory: walk_models records rel "nested"; the evidence keyed by that
+        // relative directory reaches the candidate, and candidates_json_at mounts its file there.
+        let nested = temp.join("preview source").join("Collection");
+        write(&nested.join("nested").join("Model").join("Model-00002-of-00002.gguf"), b"nested second shard fixture");
+        let nested_before = snapshot_tree(&nested);
+        let preview = preview_desktop_import(&rig, &nested).await.unwrap();
+        let candidates = preview["candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), 1, "one nested candidate only: {preview}");
+        let one = &candidates[0];
+        assert_eq!(one["id"], json!("local/Model"), "{preview}");
+        assert_eq!(one["folder"], json!("Model"), "{preview}");
+        assert_eq!(one["rel"], json!("nested/Model"), "{preview}");
+        assert_eq!(one["not_listed_shard_parts"], json!({"total": 2, "not_listed_parts": [1]}), "{preview}");
+        let files = one["files"].as_array().unwrap();
+        assert_eq!(files.len(), 1, "{preview}");
+        assert_eq!(files[0]["name"], json!("Model-00002-of-00002.gguf"), "{preview}");
+        assert_eq!(files[0]["kind"], json!("model"), "{preview}");
+        assert_eq!(snapshot_tree(&nested), nested_before, "nested preview must not write");
+
+        // Only the first shard exists: the one real candidate reports part 2 as not listed;
+        // the missing second file is never synthesized as a candidate or file entry.
+        let only_first = temp.join("preview source").join("FirstOnly");
+        write(&only_first.join("Model-00001-of-00002.gguf"), b"first shard fixture bytes");
+        let first_before = snapshot_tree(&only_first);
+        let preview = preview_desktop_import(&rig, &only_first).await.unwrap();
+        let candidates = preview["candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), 1, "one first-shard candidate only: {preview}");
+        let one = &candidates[0];
+        assert_eq!(one["id"], json!("local/FirstOnly"), "{preview}");
+        assert_eq!(one["rel"], json!(""), "{preview}");
+        assert_eq!(one["file_count"], json!(1), "{preview}");
+        assert_eq!(one["not_listed_shard_parts"], json!({"total": 2, "not_listed_parts": [2]}), "{preview}");
+        assert_eq!(one["not_listed_shard_parts"].as_object().unwrap().len(), 2, "{preview}");
+        let files = one["files"].as_array().unwrap();
+        assert_eq!(files.len(), 1, "the second shard is not listed or fabricated: {preview}");
+        assert_eq!(files[0]["name"], json!("Model-00001-of-00002.gguf"), "{preview}");
+        assert_eq!(files[0]["kind"], json!("model"), "{preview}");
+        assert_eq!(files[0]["bindable"], json!(true), "the first shard stays a valid shared target: {preview}");
+        assert!(one.get("companion_only").is_none(), "{preview}");
+        assert_eq!(preview.get("not_listed_shard_parts"), None, "{preview}");
+        assert_eq!(preview["added"], json!(false), "{preview}");
+        assert_eq!(snapshot_tree(&only_first), first_before, "first-only preview must not write");
+
+        // Complete two-shard group: one candidate with both files and no not-listed field.
+        let complete = temp.join("preview source").join("Complete");
+        write(&complete.join("Model-00001-of-00002.gguf"), b"complete first shard");
+        write(&complete.join("Model-00002-of-00002.gguf"), b"complete second shard");
+        let complete_before = snapshot_tree(&complete);
+        let preview = preview_desktop_import(&rig, &complete).await.unwrap();
+        let candidates = preview["candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), 1, "complete pair is one candidate: {preview}");
+        let one = &candidates[0];
+        assert_eq!(one["id"], json!("local/Complete"), "{preview}");
+        assert_eq!(one["rel"], json!(""), "{preview}");
+        assert_eq!(one["file_count"], json!(2), "{preview}");
+        assert!(one.get("not_listed_shard_parts").is_none(), "complete two-shard group emits no not-listed hint: {preview}");
+        let files = one["files"].as_array().unwrap();
+        assert_eq!(files.len(), 2, "{preview}");
+        assert_eq!(files[0]["name"], json!("Model-00001-of-00002.gguf"), "{preview}");
+        assert_eq!(files[1]["name"], json!("Model-00002-of-00002.gguf"), "{preview}");
+        assert!(files.iter().all(|f| f["kind"] == "model"), "{preview}");
+        assert_eq!(preview.get("not_listed_shard_parts"), None, "{preview}");
+        assert_eq!(preview["added"], json!(false), "{preview}");
+        assert_eq!(snapshot_tree(&complete), complete_before, "complete preview must not write");
+
+        // Same shard base in two candidate directories must not cross-group into a not-listed
+        // claim for either candidate; each directory keeps its own candidate and relative mount.
+        let cross = temp.join("preview source").join("Cross");
+        write(&cross.join("One").join("Model-00001-of-00002.gguf"), b"cross directory first shard");
+        write(&cross.join("Two").join("Model-00002-of-00002.gguf"), b"cross directory second shard");
+        let cross_before = snapshot_tree(&cross);
+        let preview = preview_desktop_import(&rig, &cross).await.unwrap();
+        let candidates = preview["candidates"].as_array().unwrap();
+        assert_eq!(candidates.len(), 2, "two directory candidates stay separate: {preview}");
+        let one = candidates.iter().find(|c| c["rel"] == json!("One")).unwrap_or_else(|| panic!("One candidate missing: {preview}"));
+        assert_eq!(one["id"], json!("local/One"), "{preview}");
+        assert_eq!(one["folder"], json!("One"), "{preview}");
+        assert_eq!(one["file_count"], json!(1), "{preview}");
+        assert_eq!(one["files"][0]["name"], json!("Model-00001-of-00002.gguf"), "{preview}");
+        assert!(one.get("not_listed_shard_parts").is_none(), "cross-directory same base must not attach a hint: {preview}");
+        let two = candidates.iter().find(|c| c["rel"] == json!("Two")).unwrap_or_else(|| panic!("Two candidate missing: {preview}"));
+        assert_eq!(two["id"], json!("local/Two"), "{preview}");
+        assert_eq!(two["folder"], json!("Two"), "{preview}");
+        assert_eq!(two["file_count"], json!(1), "{preview}");
+        assert_eq!(two["files"][0]["name"], json!("Model-00002-of-00002.gguf"), "{preview}");
+        assert!(two.get("not_listed_shard_parts").is_none(), "cross-directory same base must not attach a hint: {preview}");
+        assert_eq!(preview.get("not_listed_shard_parts"), None, "{preview}");
+        assert_eq!(preview["added"], json!(false), "{preview}");
+        assert_eq!(snapshot_tree(&cross), cross_before, "cross-directory preview must not write");
+
+        // Every preview in this test is read-only: source folders, settings, active library and
+        // the isolated temp library remain unchanged after all previews.
+        assert_eq!(std::fs::read(&rig.settings_path).unwrap(), settings_before, "previews must not change settings");
+        assert_eq!(rig.app.settings().active_library, Some(rig.library_b.clone()));
+        assert_eq!(snapshot_tree(&rig.library_b), library_before, "previews must not write the isolated temp library");
+
+        // Confirmation receipt: reuse the same isolated temp rig with a fresh candidate folder so
+        // it does not conflict with the rig's pre-imported local/Model. Only the receipt field
+        // stripping and unchanged synthetic source are asserted; writes stay inside the temp rig.
+        let receipt_src = temp.join("preview source").join("ReceiptOnlySecond");
+        write(&receipt_src.join("Model-00002-of-00002.gguf"), b"receipt second shard fixture");
+        let receipt_before = snapshot_tree(&receipt_src);
+        let receipt = import_folder_with_shared(
+            &rig.app,
+            &rig.handle,
+            receipt_src.to_string_lossy().into_owned(),
+            true,
+            vec![],
+            false,
+            vec![],
+        ).await.unwrap();
+        assert_eq!(receipt["added"], json!(true), "{receipt}");
+        assert_eq!(receipt["refreshed"], json!(false), "{receipt}");
+        let receipt_candidates = receipt["candidates"].as_array().unwrap();
+        assert_eq!(receipt_candidates.len(), 1, "{receipt}");
+        assert_eq!(receipt_candidates[0]["id"], json!("local/ReceiptOnlySecond"), "{receipt}");
+        assert_eq!(receipt_candidates[0]["file_count"], json!(1), "{receipt}");
+        assert!(receipt_candidates[0].get("not_listed_shard_parts").is_none(), "confirmation receipt must strip preview evidence: {receipt}");
+        assert_eq!(receipt.get("not_listed_shard_parts"), None, "{receipt}");
+        let imported = receipt["imported"].as_array().unwrap();
+        assert_eq!(imported.len(), 1, "{receipt}");
+        assert_eq!(imported[0]["id"], json!("local/ReceiptOnlySecond"), "{receipt}");
+        assert_eq!(snapshot_tree(&receipt_src), receipt_before, "confirmation must keep the synthetic source unchanged");
+        assert_eq!(std::fs::read(&rig.settings_path).unwrap(), settings_before, "active-library confirmation must not save settings");
+    }
+}
+
+#[cfg(test)]
+mod single_group_not_listed_preview_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn candidate(field: Option<plinth_runtime::StandardSplitNotListed>) -> plinth_runtime::ImportCandidate {
+        plinth_runtime::ImportCandidate {
+            rel: String::new(), folder: "Model".into(), id: "local/Model".into(),
+            format: plinth_runtime::ModelFormat::Gguf, family: String::new(),
+            files: vec!["Model-00001-of-00002.gguf".into(), "config.json".into()],
+            file_count: 2, bytes: 100, warnings: Vec::new(), not_listed_shard_parts: field,
+        }
+    }
+
+    #[test]
+    fn candidates_json_includes_not_listed_parts_only_when_some() {
+        let with = candidates_json(&[candidate(Some(plinth_runtime::StandardSplitNotListed {
+            total: 2, not_listed_parts: vec![2],
+        }))]);
+        assert_eq!(with[0]["not_listed_shard_parts"], json!({"total": 2, "not_listed_parts": [2]}));
+        let without = candidates_json(&[candidate(None)]);
+        assert!(without[0].get("not_listed_shard_parts").is_none());
+    }
+
+    #[test]
+    fn confirm_strip_removes_preview_evidence_but_keeps_other_candidate_fields() {
+        let mut preview = vec![json!({
+            "id": "local/Model", "rel": "", "file_count": 2,
+            "not_listed_shard_parts": {"total": 2, "not_listed_parts": [2]}
+        })];
+        strip_preview_only_fields(&mut preview);
+        assert!(preview[0].get("not_listed_shard_parts").is_none());
+        assert_eq!(preview[0]["id"], json!("local/Model"));
+        assert_eq!(preview[0]["file_count"], json!(2));
     }
 }

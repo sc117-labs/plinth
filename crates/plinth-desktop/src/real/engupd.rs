@@ -107,7 +107,10 @@ pub(crate) fn engine_json(u: &Updater, i: &EngineUpdateInfo) -> Value {
     let trusted = i.checksum_trust.is_some_and(|t| t.is_trusted());
     // why the button is missing for an engine that is updated automatically
     let baseline = if i.engine == EngineId::Polystrata { i.installed_release.as_ref().or(i.installed_version.as_ref()) } else { i.installed_version.as_ref() };
-    let ordering = i.latest_version.as_ref().zip(baseline).and_then(|(new, old)| plinth_engines::update::issues::compare_versions(new, old));
+    let ordering = i.latest_version.as_ref().zip(baseline).and_then(|(new, old)| match i.engine {
+        EngineId::Strata => plinth_engines::strata::packages::component_order(new, old),
+        _ => plinth_engines::update::issues::compare_versions(new, old),
+    });
     let blocked = if i.source == Some(plinth_engines::update::FetchOrigin::StaleCache) {
         Some("offline")
     } else if let Some(reason) = &i.blocked {
@@ -482,6 +485,15 @@ async fn sync_instance(app: &Arc<App>, handle: &AppHandle, host: &plinth_engines
         if !current {
             return;
         }
+        let runtime_warning = super::runtime_warning::for_running(
+            host.library.root(),
+            info.engine,
+            Some(&info.build),
+            &info.options,
+        );
+        if let Some(w) = &runtime_warning {
+            app.log(handle, "warn", "engines", format!("Runtime notice: {}", w.english()));
+        }
         *app.run_dir.lock().unwrap() = run_dir;
         if !workbench {
             *app.launch_spec.lock().unwrap() = None;
@@ -501,17 +513,24 @@ async fn sync_instance(app: &Arc<App>, handle: &AppHandle, host: &plinth_engines
             g.pid = pid;
             g.instance_id = info.instance;
             g.mmproj = info.options.mmproj;
+            g.runtime_warning = runtime_warning;
             g.message = Some(Coded::new(Code::InstRunning));
         }
         app.emit_instance(handle);
         return;
     }
     let status = host.supervisor.status().await;
-    let known_build = host.running().map(|r| r.build);
+    let known = host.running().map(|r| (r.build, r.options));
     {
         let _page = app.page_publication.lock().unwrap_or_else(|p| p.into_inner());
         match status {
             Some(st) if st.pid.is_some() && !matches!(st.state, plinth_engines::supervisor::InstanceState::Crashed { .. }) => {
+                let runtime_warning = known.as_ref().and_then(|(b, options)| {
+                    super::runtime_warning::for_running(host.library.root(), st.engine, Some(b), options)
+                });
+                if let Some(w) = &runtime_warning {
+                    app.log(handle, "warn", "engines", format!("Runtime notice: {}", w.english()));
+                }
                 *app.run_dir.lock().unwrap() = Some(st.run_dir.clone());
                 *app.launch_spec.lock().unwrap() = None;
                 {
@@ -519,11 +538,12 @@ async fn sync_instance(app: &Arc<App>, handle: &AppHandle, host: &plinth_engines
                     g.state = "running";
                     g.alias = st.alias.clone();
                     g.engine = st.engine.to_string();
-                    g.build = known_build;
+                    g.build = known.as_ref().map(|(b, _)| b.clone());
                     g.port = st.port;
                     g.pid = st.pid.unwrap_or(0);
                     g.instance_id = st.id.clone();
                     g.started_ms = now_ms();
+                    g.runtime_warning = runtime_warning;
                     g.message = Some(Coded::new(Code::InstRunning));
                 }
             }
@@ -977,6 +997,86 @@ pub(crate) async fn rv_accept_run_update(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn engine_info(engine: EngineId, installed: &str, latest: &str, trust: ChecksumTrust, update_available: bool) -> EngineUpdateInfo {
+        EngineUpdateInfo {
+            engine,
+            label: engine.label().into(),
+            support: UpdateSupport::Automatic,
+            support_note: None,
+            installed_version: Some(installed.into()),
+            installed_backend: Some(plinth_engines::Backend::HipRdna4),
+            installed_release: None,
+            latest_version: Some(latest.into()),
+            upstream_version: Some(latest.into()),
+            blocked: None,
+            latest_release: None,
+            release_notes_url: Some("https://example.invalid/release".into()),
+            published_at: None,
+            download_bytes: Some(10_000_000),
+            update_available,
+            control_repair: false,
+            sha256_published: true,
+            checksum_trust: Some(trust),
+            compat_data: None,
+            known_issues: vec![],
+            previous_build: None,
+            checked_at: "2026-12-22T00:00:00Z".into(),
+            source: Some(plinth_engines::update::FetchOrigin::Network),
+            note: None,
+            problem: None,
+            derived: None,
+            other_gpus: None,
+        }
+    }
+
+    #[test]
+    fn strata_engine_json_uses_component_order_for_can_update_and_keeps_latest_distinct_from_verified() {
+        let t = tempfile::tempdir().unwrap();
+        let u = Updater::new(EngLibrary::new(t.path()), &[], None).unwrap();
+        // Installed RC + trusted final: the desktop must expose can_update=true (the Update button's gate)
+        // and report the final package as latest/verified.
+        let rc = engine_info(EngineId::Strata, "0.1.89-rc.1", "0.1.89", ChecksumTrust::GithubOfficial, true);
+        let j = engine_json(&u, &rc);
+        assert_eq!((j["blocked"].as_str(), j["can_update"].as_bool(), j["update_available"].as_bool()), (None, Some(true), Some(true)), "{j}");
+        assert_eq!((j["installed_version"].as_str(), j["latest_version"].as_str(), j["verified_version"].as_str()), (Some("0.1.89-rc.1"), Some("0.1.89"), Some("0.1.89")), "{j}");
+
+        // Installed final + candidate RC: the RC is older, so blocked=ahead and no Update button.
+        let ahead = engine_info(EngineId::Strata, "0.1.89", "0.1.89-rc.1", ChecksumTrust::GithubOfficial, false);
+        let j = engine_json(&u, &ahead);
+        assert_eq!((j["blocked"].as_str(), j["can_update"].as_bool()), (Some("ahead"), Some(false)), "{j}");
+        assert_eq!(j["latest_version"].as_str(), Some("0.1.89-rc.1"));
+        assert_eq!(j["verified_version"].as_str(), Some("0.1.89-rc.1"), "latest and verified stay governed by trust/block rules; the candidate is not offered as an update");
+
+        // Same-version companion repair remains available and is not reclassified as ahead.
+        let mut repair = engine_info(EngineId::Strata, "0.1.89", "0.1.89", ChecksumTrust::GithubOfficial, true);
+        repair.control_repair = true;
+        let j = engine_json(&u, &repair);
+        assert_eq!((j["blocked"].as_str(), j["can_update"].as_bool(), j["control_repair"].as_bool()), (None, Some(true), Some(true)), "{j}");
+
+        // Unknown version ordering blocks with unknown_version.
+        let unknown = engine_info(EngineId::Strata, "not-a-version", "0.1.89", ChecksumTrust::GithubOfficial, true);
+        let j = engine_json(&u, &unknown);
+        assert_eq!((j["blocked"].as_str(), j["can_update"].as_bool()), (Some("unknown_version"), Some(false)), "{j}");
+
+        // Offline cache still wins over ordering.
+        let mut offline = engine_info(EngineId::Strata, "0.1.89-rc.1", "0.1.89", ChecksumTrust::GithubOfficial, true);
+        offline.source = Some(plinth_engines::update::FetchOrigin::StaleCache);
+        let j = engine_json(&u, &offline);
+        assert_eq!((j["blocked"].as_str(), j["can_update"].as_bool()), (Some("offline"), Some(false)), "{j}");
+
+        // Untrusted final is not offered; latest_version remains the feed version while verified_version is null.
+        let untrusted = engine_info(EngineId::Strata, "0.1.89-rc.1", "0.1.89", ChecksumTrust::MirrorOnly, true);
+        let j = engine_json(&u, &untrusted);
+        assert_eq!((j["blocked"].as_str(), j["can_update"].as_bool()), (Some("mirror_only"), Some(false)), "{j}");
+        assert_eq!(j["latest_version"].as_str(), Some("0.1.89"));
+        assert!(j["verified_version"].is_null(), "untrusted latest is not verified: {j}");
+
+        // Other engines keep the existing global comparator: b13132 is newer than b12977 -> ahead.
+        let llama = engine_info(EngineId::LlamaCpp, "b13132", "b12977", ChecksumTrust::GithubOfficial, false);
+        let j = engine_json(&u, &llama);
+        assert_eq!((j["blocked"].as_str(), j["can_update"].as_bool()), (Some("ahead"), Some(false)), "{j}");
+    }
 
     #[test]
     fn without_a_live_model_the_update_never_stops_one() {

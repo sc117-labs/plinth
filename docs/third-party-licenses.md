@@ -23,6 +23,12 @@ MPL-2.0, MIT) are already in the bundle as full text through other crates that s
 notices; no change to `gen-notices.mjs` or the notices was needed. The separate follow-up the readiness listed (checking that the
 four packages really carry no license file) is done: they really do not, and the notices say so.
 
+## Chat page libraries
+
+The chat page draws a model's reply with three pinned JavaScript libraries: markdown-it (MIT), highlight.js (BSD-3-Clause) and
+Temml (MIT). The files are in `crates/plinth-desktop/ui/js/screens/chat/third-party/`, with their licenses, and its `README.md`
+gives the version, source and SHA-256 of each. They are in the notices, Part 2 and Part 3.
+
 ## Bundled Linux libraries
 
 The Linux AppImage also carries binary libraries that no Cargo crate links statically. linuxdeploy collects the GTK 3,
@@ -32,3 +38,34 @@ packaging fix it no longer skips the vendor-neutral GL/EGL/GLX dispatch librarie
 and `libglvnd0` packages. Their copyright and license text ship inside the package at
 `licenses/libglvnd-MIT.txt` (next to `licenses/THIRD-PARTY-NOTICES.txt`, which is generated from `Cargo.lock` and does
 not cover system libraries). The `.deb` does not bundle them; it depends on the distribution packages instead.
+
+## SQLite (the saved chat conversations)
+
+`plinth-chatstore`, which only `plinth-desktop` uses, stores conversations in SQLite through `rusqlite` with its `bundled`
+feature: the C source that comes in `libsqlite3-sys` is compiled into the app, and no SQLite of the system is loaded. SQLite
+itself is in the public domain (<https://www.sqlite.org/copyright.html>). The crates it brings, all with their license files in
+the package and their texts in the notices:
+
+| Crate | License | What it is |
+|---|---|---|
+| `rusqlite` 0.44.0 | `MIT` | the Rust interface to SQLite |
+| `libsqlite3-sys` 0.41.0 | `MIT` | the bindings and the SQLite 3.55.0 source |
+| `fallible-iterator` 0.3.0 | `MIT/Apache-2.0` | used by `rusqlite` |
+| `fallible-streaming-iterator` 0.1.9 | `MIT/Apache-2.0` | used by `rusqlite` |
+| `vcpkg` 0.2.15 | `MIT/Apache-2.0` | build script only, not linked in, so not in the notices |
+
+`Cargo.lock` pins the version. It must stay at SQLite 3.51.3 or later, the first with the fix for the WAL-reset bug; the store
+refuses to open with an older one.
+
+## Website
+
+The site in `site/` serves everything itself and carries these third-party files:
+
+| What | Where | Source and license |
+|---|---|---|
+| App and model icons | `site/assets/icons/`, symbols in `site/index.html` | `@lobehub/icons-static-svg` 1.107.0, MIT. Text in `site/assets/icons/LICENSE.txt` |
+| Ko-fi icon | symbol in `site/index.html` | `simple-icons` 16.41.0, CC0 1.0 |
+| Resource Han Rounded, subset | `site/assets/fonts/` | SIL Open Font License 1.1. Text in `site/assets/fonts/OFL.txt` |
+
+The Plinth marks, the engine and coming-soon icons and the chat bubble are Plinth's own. Product names and logos belong to their owners
+and only show that the app or model works with Plinth.

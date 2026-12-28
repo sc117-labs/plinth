@@ -483,7 +483,17 @@ fn refresh_placement(root: &Path, cas: &mut Cas, target: &ImportTarget, abs: &Pa
         if m.is_file() && m.len() == f.size {
             let digest = match digests::recorded(root, dest) {
                 Some(hash) => hash,
-                None => sha256_file(dest)?.0,
+                None => {
+                    // Capture the version before the read so a file changed during it is never recorded.
+                    let at = digests::stat(dest);
+                    let (hash, _) = sha256_file(dest)?;
+                    if hash == f.sha256 {
+                        if let Some(at) = at {
+                            let _ = digests::record_at(root, dest, &hash, digests::Origin::Import, at);
+                        }
+                    }
+                    hash
+                }
             };
             if digest == f.sha256 {
                 return Ok((ImportPlacement::AlreadyInStore, None));
@@ -859,6 +869,26 @@ pub struct ImportCandidate {
     /// coded warnings for the preview, never a refusal. Empty for every other format and for a complete package.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<Coded>,
+    /// Name-only preview evidence from this scan: for one incomplete standard GGUF split group in
+    /// this candidate's own directory, the part numbers the scan did not list. Never proof that
+    /// files are missing on disk, and never registration/import/selection/launch data.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub not_listed_shard_parts: Option<StandardSplitNotListed>,
+}
+
+/// Bounds for the optional `not_listed_shard_parts` hint. These mirror the existing missing-shard
+/// UI limits (`MISSING_SHARD_LIMITS`: files 256, total 64, parts 4, base 64); exceeding any bound
+/// suppresses the hint. The scanner's own `SCAN_MAX_FILES = 20_000` already bounds the complete walk.
+const STANDARD_SPLIT_MAX_DIRECT_FILES: usize = 256;
+const STANDARD_SPLIT_MAX_TOTAL: u32 = 64;
+const STANDARD_SPLIT_MAX_NOT_LISTED: usize = 4;
+const STANDARD_SPLIT_MAX_BASE: usize = 64;
+
+/// Part numbers not listed in the current scan for one incomplete standard GGUF split group.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StandardSplitNotListed {
+    pub total: u32,
+    pub not_listed_parts: Vec<u32>,
 }
 
 impl ImportCandidate {
@@ -1076,9 +1106,16 @@ fn projector_identity_suffix(dir: &Path, files: &[String]) -> Result<String> {
 }
 
 fn scan_candidates(src: &Path, max_files: usize, include_projectors: bool) -> Result<(ImportScan, usize)> {
-    let mut st = Scan { candidates: vec![], files: 0, dirs: 0, max_files, include_projectors, projectors: vec![], unavailable_projectors: vec![] };
+    let mut st = Scan { candidates: vec![], files: 0, dirs: 0, max_files, include_projectors, projectors: vec![], unavailable_projectors: vec![], direct_listings: vec![] };
     walk_models(src, src, "", 0, None, &mut st)?;
+    // Name-only missing-part evidence uses only the direct regular filenames already collected by
+    // list_dir during the walk; no additional I/O. Any incomplete/unknown listing or a directory
+    // over the existing hint bound suppresses every hint.
+    let not_listed_by_rel = not_listed_shard_parts_by_rel(&st.direct_listings);
     for candidate in &mut st.candidates {
+        if candidate.format == ModelFormat::Gguf {
+            candidate.not_listed_shard_parts = not_listed_by_rel.get(&candidate.rel).cloned();
+        }
         candidate.files.sort();
         candidate.file_count = candidate.files.len();
         candidate.family = guess_quant(&candidate.folder, &candidate.files.iter().map(PathBuf::from).collect::<Vec<_>>()).unwrap_or_default();
@@ -1127,6 +1164,9 @@ struct Scan {
     files: usize,
     dirs: usize,
     max_files: usize,
+    /// Direct regular filenames of every visited directory, captured from the existing list_dir call
+    /// so split evidence needs no extra directory reads.
+    direct_listings: Vec<(String, Vec<String>, bool)>,
 }
 
 fn too_big(path: &Path, files: usize) -> Error {
@@ -1134,22 +1174,27 @@ fn too_big(path: &Path, files: usize) -> Error {
 }
 
 /// The names directly in `dir` (files and folders apart), without following symlinks.
-fn list_dir(root: &Path, dir: &Path, st: &mut Scan) -> Result<(Vec<String>, Vec<String>)> {
+/// The third result is false when a non-regular/special entry (for example a symlink) was skipped;
+/// such an unknown listing must not produce a name-only missing-part hint.
+fn list_dir(root: &Path, dir: &Path, st: &mut Scan) -> Result<(Vec<String>, Vec<String>, bool)> {
     let mut files = Vec::new();
     let mut dirs = Vec::new();
+    let mut complete = true;
     for e in fs::read_dir(dir).at(dir)? {
         let e = e.at(dir)?;
         let name = e.file_name().to_string_lossy().into_owned();
         match e.file_type().at(e.path())? {
-            t if t.is_dir() && !name.starts_with('.') => {
-                st.dirs += 1;
-                dirs.push(name);
+            t if t.is_dir() => {
+                if !name.starts_with('.') {
+                    st.dirs += 1;
+                    dirs.push(name);
+                }
             }
             t if t.is_file() => {
                 st.files += 1;
                 files.push(name);
             }
-            _ => {}
+            _ => complete = false,
         }
         if st.files > st.max_files || st.dirs > st.max_files {
             return Err(too_big(root, st.max_files));
@@ -1157,7 +1202,7 @@ fn list_dir(root: &Path, dir: &Path, st: &mut Scan) -> Result<(Vec<String>, Vec<
     }
     files.sort();
     dirs.sort();
-    Ok((files, dirs))
+    Ok((files, dirs, complete))
 }
 
 /// Whether `name` is `expected` with only the `.gguf` extension's ASCII case different. The full
@@ -1168,6 +1213,119 @@ fn extension_case_variant(name: &str, expected: &str) -> bool {
     let Some(stem) = expected.strip_suffix(".gguf") else { return false };
     let Some((name_stem, ext)) = name.rsplit_once('.') else { return false };
     name_stem == stem && ext.eq_ignore_ascii_case("gguf")
+}
+
+/// Strict selectability rule shared with the desktop preview's complete-split helper: a downloader
+/// renamed part must start with the expected stem; an unrenamed part must be exact or differ only
+/// in the .gguf extension's ASCII case. Leading-plus decoys and other noncanonical spellings fail.
+fn standard_part_name_is_selectable(name: &str, parsed: &plinth_core::shard::ShardName) -> bool {
+    let Some(expected_stem) = parsed.expected.strip_suffix(".gguf") else { return false };
+    if parsed.renamed {
+        return name.starts_with(expected_stem);
+    }
+    name == parsed.expected || extension_case_variant(name, &parsed.expected)
+}
+
+/// Pure, no-I/O analysis of one directory's complete direct regular filenames. Returns the group
+/// key only when there is exactly one selectable standard multi-part GGUF group, no duplicate
+/// part/base/total conflict, no extra weight/companion/sidecar extension, and bounded sizes.
+fn standard_split_not_listed_with_key(names: &[String]) -> Option<(String, StandardSplitNotListed)> {
+    if names.is_empty() || names.len() > STANDARD_SPLIT_MAX_DIRECT_FILES {
+        return None;
+    }
+    struct Group {
+        bases: BTreeSet<String>,
+        totals: BTreeSet<u32>,
+        parts: BTreeMap<u32, usize>,
+    }
+    let mut groups: BTreeMap<String, Group> = BTreeMap::new();
+    for name in names {
+        if name.is_empty()
+            || name.contains('/')
+            || name.contains('\\')
+            || name.contains(':')
+            || name.contains('\0')
+            || name.contains('\u{FFFD}')
+        {
+            return None;
+        }
+        let lower = name.to_ascii_lowercase();
+        if let Some(parsed) = plinth_core::shard::parse_shard_name(name) {
+            if parsed.total < 2
+                || parsed.total > STANDARD_SPLIT_MAX_TOTAL
+                || parsed.base.len() > STANDARD_SPLIT_MAX_BASE
+            {
+                return None;
+            }
+            if !standard_part_name_is_selectable(name, &parsed) {
+                return None;
+            }
+            let key = parsed.base.to_ascii_lowercase();
+            let group = groups.entry(key.clone()).or_insert_with(|| Group {
+                bases: BTreeSet::new(),
+                totals: BTreeSet::new(),
+                parts: BTreeMap::new(),
+            });
+            group.bases.insert(parsed.base);
+            group.totals.insert(parsed.total);
+            *group.parts.entry(parsed.index).or_insert(0) += 1;
+        } else if lower.ends_with(".gguf")
+            || lower.ends_with(".safetensors")
+            || lower.ends_with(".strata")
+            || lower.ends_with(".basalt")
+            || lower.ends_with(".ninfer")
+        {
+            return None;
+        }
+    }
+    if groups.len() != 1 {
+        return None;
+    }
+    let (key, group) = groups.into_iter().next()?;
+    if group.bases.len() != 1 || group.totals.len() != 1 {
+        return None;
+    }
+    let total = *group.totals.iter().next()?;
+    if group.parts.values().any(|&count| count != 1) {
+        return None;
+    }
+    let not_listed: Vec<u32> = (1..=total).filter(|part| !group.parts.contains_key(part)).collect();
+    if not_listed.is_empty() || not_listed.len() > STANDARD_SPLIT_MAX_NOT_LISTED {
+        return None;
+    }
+    Some((key, StandardSplitNotListed { total, not_listed_parts: not_listed }))
+}
+
+/// Apply the pure per-directory analysis to the direct listings already collected by `walk_models`.
+/// No extra I/O: only the existing `list_dir` names and completeness flags are inspected. A global
+/// incomplete/unknown/truncated listing suppresses every hint; a shard base appearing in another
+/// visited directory suppresses the affected group (no cross-directory pairing or guessing).
+fn not_listed_shard_parts_by_rel(
+    direct_listings: &[(String, Vec<String>, bool)],
+) -> BTreeMap<String, StandardSplitNotListed> {
+    if !direct_listings
+        .iter()
+        .all(|(_, names, complete)| *complete && names.len() <= STANDARD_SPLIT_MAX_DIRECT_FILES)
+    {
+        return BTreeMap::new();
+    }
+    let mut split_dirs: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (rel, names, _) in direct_listings {
+        for name in names {
+            if let Some(parsed) = plinth_core::shard::parse_shard_name(name) {
+                split_dirs.entry(parsed.base.to_ascii_lowercase()).or_default().insert(rel.clone());
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    for (rel, names, _) in direct_listings {
+        if let Some((base, evidence)) = standard_split_not_listed_with_key(names) {
+            if split_dirs.get(&base).is_some_and(|dirs| dirs.len() == 1) {
+                out.insert(rel.clone(), evidence);
+            }
+        }
+    }
+    out
 }
 
 /// Return header-identified adapters to leave out of a folder that also holds a confirmed GGUF base.
@@ -1313,10 +1471,11 @@ fn holds_weights(dir: &Path, files: &[String]) -> bool {
 }
 
 fn walk_models(root: &Path, dir: &Path, rel: &str, depth: u32, parent: Option<usize>, st: &mut Scan) -> Result<()> {
-    let (files, dirs) = list_dir(root, dir, st)?;
+    let (files, dirs, complete) = list_dir(root, dir, st)?;
     if depth >= SCAN_MAX_DEPTH && !dirs.is_empty() {
         return Err(Error::InvalidRequest(format!("{} exceeds the import scan depth of {SCAN_MAX_DEPTH}; choose a folder closer to the model", root.display())));
     }
+    st.direct_listings.push((rel.to_string(), files.clone(), complete));
     let owner = if holds_weights(dir, &files) {
         let folder = dir.file_name().and_then(|n| n.to_str())
             .ok_or_else(|| Error::InvalidRequest(format!("{} has no usable folder name", dir.display())))?;
@@ -1325,6 +1484,7 @@ fn walk_models(root: &Path, dir: &Path, rel: &str, depth: u32, parent: Option<us
         st.candidates.push(ImportCandidate {
             rel: rel.to_string(), folder: folder.to_string(), id: String::new(), format,
             family: String::new(), files: Vec::new(), file_count: 0, bytes: 0, warnings: Vec::new(),
+            not_listed_shard_parts: None,
         });
         Some(index)
     } else {
@@ -1403,6 +1563,7 @@ fn walk_models(root: &Path, dir: &Path, rel: &str, depth: u32, parent: Option<us
                     rel: rel.to_string(), folder: folder.to_string(), id: String::new(),
                     format: ModelFormat::Gguf, family: String::new(),
                     file_count: assets.len(), files: assets, bytes, warnings: Vec::new(),
+                    not_listed_shard_parts: None,
                 });
             }
         }
@@ -1740,6 +1901,73 @@ mod tests {
         assert_eq!(scan.candidates[0].files, [first]);
         let lib = Library::open(d.path().join("lib")).unwrap();
         assert!(lib.import_folder(&missing, &crate::progress::NullSink).is_ok(), "importing a kept shard is allowed; the engine reports the missing part");
+    }
+
+    /// Actual runtime scan with a Unix sibling symlink beside a real second-shard file. The
+    /// regular file remains the one real candidate, the skipped link makes the direct listing
+    /// incomplete (suppressing the hint the link-free fixture reports), and neither a symlinked
+    /// directory nor a symlinked file is followed, counted or opened. Link and targets are all
+    /// inside this synthetic temp root.
+    #[cfg(unix)]
+    #[test]
+    fn unix_sibling_symlink_keeps_real_candidate_suppresses_not_listed_and_is_not_followed() {
+        use std::os::unix::fs::symlink;
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+
+        // Control: the same real only-second-shard fixture without a link reports part 1.
+        let clean = root.join("Clean");
+        write(&clean.join("Model-00002-of-00002.gguf"), b"clean second shard bytes");
+        let clean_scan = scan_import(&clean).unwrap();
+        assert_eq!(clean_scan.candidates.len(), 1, "one real clean candidate: {clean_scan:?}");
+        assert_eq!(clean_scan.candidates[0].id, "local/Clean");
+        assert_eq!(
+            clean_scan.candidates[0].not_listed_shard_parts,
+            Some(StandardSplitNotListed { total: 2, not_listed_parts: vec![1] }),
+            "without a link the only-second-shard scan reports the not-listed part"
+        );
+
+        let target = root.join("link-target");
+        let target_dir_file = target.join("Linked-00001-of-00002.gguf");
+        let target_file = target.join("Linked-00002-of-00002.gguf");
+        write(&target_dir_file, b"linked directory target first");
+        write(&target_file, b"linked file target second");
+        let src = root.join("WithLink");
+        let regular = src.join("Model-00002-of-00002.gguf");
+        write(&regular, b"regular second shard bytes");
+        let dir_link = src.join("linked-target");
+        let file_link = src.join("linked-file.gguf");
+        assert!(target.starts_with(root) && target_file.starts_with(root), "targets stay in the synthetic temp root");
+        symlink(&target, &dir_link).unwrap();
+        symlink(&target_file, &file_link).unwrap();
+        assert!(dir_link.starts_with(root) && file_link.starts_with(root), "links stay in the synthetic temp root");
+        assert!(std::fs::symlink_metadata(&dir_link).unwrap().file_type().is_symlink());
+        assert!(std::fs::symlink_metadata(&file_link).unwrap().file_type().is_symlink());
+
+        let scan = scan_import(&src).unwrap();
+        assert_eq!(scan.candidates.len(), 1, "the real second-shard file is one existing candidate; the linked target is not: {scan:?}");
+        let candidate = &scan.candidates[0];
+        assert_eq!(candidate.id, "local/WithLink");
+        assert_eq!(candidate.rel, "");
+        assert_eq!(candidate.format, ModelFormat::Gguf);
+        assert_eq!(candidate.files, ["Model-00002-of-00002.gguf"]);
+        assert_eq!(candidate.file_count, 1);
+        assert_eq!(candidate.bytes, b"regular second shard bytes".len() as u64, "only the regular file's bytes are counted");
+        assert_eq!(scan.files_scanned, 1, "the linked directory/file are not walked or counted");
+        assert_eq!(
+            candidate.not_listed_shard_parts,
+            None,
+            "the skipped symlink makes the direct listing incomplete, suppressing the not-listed hint"
+        );
+        assert!(
+            !candidate.files.iter().any(|f| f.contains("linked") || f.contains("Linked")),
+            "no linked name enters the candidate files: {scan:?}"
+        );
+        assert_eq!(std::fs::read(&regular).unwrap(), b"regular second shard bytes");
+        assert_eq!(std::fs::read(&target_dir_file).unwrap(), b"linked directory target first");
+        assert_eq!(std::fs::read(&target_file).unwrap(), b"linked file target second");
+        assert!(std::fs::symlink_metadata(&dir_link).unwrap().file_type().is_symlink());
+        assert!(std::fs::symlink_metadata(&file_link).unwrap().file_type().is_symlink());
     }
 
     #[test]
@@ -2932,6 +3160,108 @@ mod tests {
         assert_eq!(fs::read(old2_src.join("old.gguf")).unwrap(), b"old normal");
     }
 
+    #[cfg(windows)]
+    struct FixJunctionCleanup {
+        link: PathBuf,
+    }
+
+    #[cfg(windows)]
+    impl Drop for FixJunctionCleanup {
+        fn drop(&mut self) {
+            fix_remove_dir_link(&self.link);
+        }
+    }
+
+    /// Windows actual runtime scan with a sibling directory junction beside a real second-shard
+    /// file. Reuses this module's existing ordinary-permission `fix_make_dir_link` and link-only
+    /// `fix_remove_dir_link` helper without changing either or adding a command/dependency; all
+    /// fixed synthetic names stay inside one self-created tempdir. Creation failure fails the test
+    /// (never skipped/green), the actual scan keeps the real candidate, suppresses the not-listed
+    /// hint and does not follow/count the junction, and cleanup removes only the self-created link
+    /// while preserving the target and source bytes.
+    #[cfg(windows)]
+    #[test]
+    fn windows_junction_sibling_keeps_real_candidate_suppresses_not_listed_and_is_not_followed() {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+
+        // Control: the same real only-second-shard fixture without a junction reports part 1.
+        let clean = root.join("Clean");
+        write(&clean.join("Model-00002-of-00002.gguf"), b"clean second shard bytes");
+        let clean_scan = scan_import(&clean).unwrap();
+        assert_eq!(clean_scan.candidates.len(), 1, "one real clean candidate: {clean_scan:?}");
+        assert_eq!(clean_scan.candidates[0].id, "local/Clean");
+        assert_eq!(
+            clean_scan.candidates[0].not_listed_shard_parts,
+            Some(StandardSplitNotListed { total: 2, not_listed_parts: vec![1] }),
+            "without a junction the only-second-shard scan reports the not-listed part"
+        );
+
+        let target = root.join("junction-target");
+        let target_dir_file = target.join("Linked-00001-of-00002.gguf");
+        let target_file = target.join("Linked-00002-of-00002.gguf");
+        write(&target_dir_file, b"junction directory target first");
+        write(&target_file, b"junction directory target second");
+        let src = root.join("WithJunction");
+        let regular = src.join("Model-00002-of-00002.gguf");
+        write(&regular, b"regular second shard bytes");
+        let link = src.join("linked-target");
+        assert!(
+            link.starts_with(root) && target.starts_with(root) && target_dir_file.starts_with(root) && target_file.starts_with(root),
+            "fixed junction link and target must stay inside the self-created temp root"
+        );
+        assert!(std::fs::symlink_metadata(&link).is_err(), "fresh temp root has no junction link yet");
+        let cleanup = FixJunctionCleanup { link: link.clone() };
+        assert!(
+            fix_make_dir_link(&link, &target),
+            "this test needs a real Windows directory junction; fix_make_dir_link failure must fail, not skip"
+        );
+        let junction_meta = std::fs::symlink_metadata(&link).expect("the created junction entry must exist");
+        assert!(
+            junction_meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0,
+            "fix_make_dir_link must create a real reparse-point directory junction"
+        );
+        assert!(link.exists(), "the created junction must resolve to its target directory");
+        let target_before = fix_snapshot_tree(&target);
+
+        let scan = scan_import(&src).unwrap();
+        assert_eq!(scan.candidates.len(), 1, "the real second-shard file is one existing candidate; the junction target is not scanned: {scan:?}");
+        let candidate = &scan.candidates[0];
+        assert_eq!(candidate.id, "local/WithJunction");
+        assert_eq!(candidate.rel, "");
+        assert_eq!(candidate.format, ModelFormat::Gguf);
+        assert_eq!(candidate.files, ["Model-00002-of-00002.gguf"]);
+        assert_eq!(candidate.file_count, 1);
+        assert_eq!(candidate.bytes, b"regular second shard bytes".len() as u64, "only the regular file's bytes are counted");
+        assert_eq!(scan.files_scanned, 1, "the junction target is not walked or counted");
+        assert_eq!(
+            candidate.not_listed_shard_parts,
+            None,
+            "the skipped junction makes the direct listing incomplete, suppressing the not-listed hint"
+        );
+        assert!(
+            !candidate.files.iter().any(|f| f.contains("linked") || f.contains("Linked")),
+            "no junction target name enters the candidate files: {scan:?}"
+        );
+        assert_eq!(std::fs::read(&regular).unwrap(), b"regular second shard bytes");
+        assert_eq!(fix_snapshot_tree(&target), target_before, "scan_import must leave the junction target untouched");
+        let after_scan = std::fs::symlink_metadata(&link).expect("scan must not remove or alter the junction entry");
+        assert!(
+            after_scan.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0,
+            "the junction remains a reparse point after scan"
+        );
+
+        drop(cleanup);
+        assert!(
+            std::fs::symlink_metadata(&link).is_err(),
+            "cleanup must remove only the self-created junction link"
+        );
+        assert_eq!(std::fs::read(&regular).unwrap(), b"regular second shard bytes", "cleanup must leave the source file untouched");
+        assert_eq!(fix_snapshot_tree(&target), target_before, "cleanup must leave the junction target intact");
+    }
+
     #[cfg(any(windows, unix))]
     #[test]
     fn unreadable_optional_parent_projector_keeps_models_and_refuses_stale_selection() {
@@ -3499,5 +3829,377 @@ mod sidecar_verification_tests {
         for name in &names {
             assert_eq!(fs::read(retry.model_dir.join(name)).unwrap(), fs::read(src.join(name)).unwrap(), "{name}");
         }
+    }
+}
+
+#[cfg(test)]
+mod single_group_not_listed_tests {
+    use super::*;
+
+    fn listing(rel: &str, names: &[&str], complete: bool) -> (String, Vec<String>, bool) {
+        (rel.to_string(), names.iter().map(|s| (*s).to_string()).collect(), complete)
+    }
+
+    #[test]
+    fn single_incomplete_group_reports_only_not_listed_part_numbers() {
+        let root = not_listed_shard_parts_by_rel(&[listing("", &["Model-00001-of-00002.gguf"], true)]);
+        assert_eq!(root.get("").map(|x| (x.total, x.not_listed_parts.clone())), Some((2, vec![2])));
+
+        let middle = not_listed_shard_parts_by_rel(&[listing(
+            "",
+            &["Model-00001-of-00003.gguf", "Model-00003-of-00003.gguf", "config.json"],
+            true,
+        )]);
+        assert_eq!(middle.get("").map(|x| (x.total, x.not_listed_parts.clone())), Some((3, vec![2])));
+
+        let complete = not_listed_shard_parts_by_rel(&[listing("", &["Model-00001-of-00002.gguf", "Model-00002-of-00002.gguf"], true)]);
+        assert!(complete.is_empty(), "complete group needs no not-listed hint");
+    }
+
+    #[test]
+    fn only_second_or_only_first_shard_is_reported_without_fabricating_other_parts() {
+        let second_only = not_listed_shard_parts_by_rel(&[listing("Model", &["Model-00002-of-00002.gguf"], true)]);
+        assert_eq!(second_only.get("Model").map(|x| (x.total, x.not_listed_parts.clone())), Some((2, vec![1])));
+
+        let first_only = not_listed_shard_parts_by_rel(&[listing("Model", &["Model-00001-of-00002.gguf"], true)]);
+        assert_eq!(first_only.get("Model").map(|x| (x.total, x.not_listed_parts.clone())), Some((2, vec![2])));
+
+        let none = not_listed_shard_parts_by_rel(&[listing("Model", &[], true)]);
+        assert!(none.is_empty(), "no directory files yields no fake evidence");
+    }
+
+    #[test]
+    fn unknown_truncated_and_cross_directory_listings_suppress_all_hints() {
+        let unknown = not_listed_shard_parts_by_rel(&[
+            listing("root", &["Model-00001-of-00002.gguf"], false),
+            listing("other", &["Other-00001-of-00002.gguf"], true),
+        ]);
+        assert!(unknown.is_empty());
+
+        let mut over = vec!["Model-00001-of-00002.gguf".to_string()];
+        over.extend((0..STANDARD_SPLIT_MAX_DIRECT_FILES).map(|i| format!("note-{i}.txt")));
+        let truncated = not_listed_shard_parts_by_rel(&[("root".into(), over, true)]);
+        assert!(truncated.is_empty());
+
+        let cross = not_listed_shard_parts_by_rel(&[
+            listing("a", &["Model-00001-of-00002.gguf"], true),
+            listing("b", &["Model-00002-of-00002.gguf"], true),
+        ]);
+        assert!(cross.is_empty(), "same base across directories must not hint");
+
+        let independent = not_listed_shard_parts_by_rel(&[
+            listing("a", &["Alpha-00001-of-00002.gguf"], true),
+            listing("b", &["Beta-00001-of-00003.gguf"], true),
+        ]);
+        assert_eq!(independent.len(), 2);
+        assert_eq!(independent.get("a").map(|x| x.not_listed_parts.clone()), Some(vec![2]));
+        assert_eq!(independent.get("b").map(|x| x.not_listed_parts.clone()), Some(vec![2, 3]));
+    }
+
+    #[test]
+    fn ambiguous_malformed_and_oversized_counts_suppress_hints() {
+        for names in [
+            vec!["Alpha-00001-of-00002.gguf", "Beta-00001-of-00002.gguf"],
+            vec!["Model-00001-of-00002.gguf", "Model-00001-of-00002-2.gguf"],
+            vec!["Model-00001-of-00002.gguf", "model-00002-of-00002.gguf"],
+            vec!["Model-00001-of-00002.gguf", "Model-00001-of-00003.gguf"],
+            vec!["Model-00001-of-00002.gguf", "Model-+0002-of-00002.gguf"],
+            vec!["Model-00001-of-00002.gguf", "mmproj-F16.gguf"],
+            vec!["Model-00001-of-00002.gguf", "other.safetensors"],
+            vec!["Model-00001-of-00002.gguf", "dir/Model-00002-of-00002.gguf"],
+            vec!["Model-00001-of-00001.gguf"],
+            vec!["Model-00001-of-00006.gguf"],
+            vec!["Model-00001-of-00065.gguf"],
+        ] {
+            let got = not_listed_shard_parts_by_rel(&[("root".into(), names.iter().map(|s| s.to_string()).collect(), true)]);
+            assert!(got.is_empty(), "unsafe/ambiguous names must suppress: {names:?}");
+        }
+        let long_base = format!("{}-00001-of-00002.gguf", "A".repeat(STANDARD_SPLIT_MAX_BASE + 1));
+        let got = not_listed_shard_parts_by_rel(&[("root".into(), vec![long_base], true)]);
+        assert!(got.is_empty(), "base over bound suppresses");
+    }
+
+    #[test]
+    fn import_candidate_field_is_optional_and_old_json_deserializes_with_none() {
+        let old = serde_json::json!({
+            "rel": "", "folder": "M", "id": "local/M", "format": "gguf", "family": "",
+            "files": [], "file_count": 0, "bytes": 0, "warnings": []
+        });
+        let parsed: ImportCandidate = serde_json::from_value(old).expect("old candidate JSON remains readable");
+        assert_eq!(parsed.not_listed_shard_parts, None);
+
+        let with = ImportCandidate {
+            rel: String::new(), folder: "M".into(), id: "local/M".into(), format: ModelFormat::Gguf,
+            family: String::new(), files: vec!["Model-00001-of-00002.gguf".into()], file_count: 1,
+            bytes: 1, warnings: Vec::new(),
+            not_listed_shard_parts: Some(StandardSplitNotListed { total: 2, not_listed_parts: vec![2] }),
+        };
+        let v = serde_json::to_value(&with).unwrap();
+        assert_eq!(v["not_listed_shard_parts"], serde_json::json!({"total": 2, "not_listed_parts": [2]}));
+        let mut without = with.clone();
+        without.not_listed_shard_parts = None;
+        let v2 = serde_json::to_value(&without).unwrap();
+        assert!(v2.get("not_listed_shard_parts").is_none());
+    }
+}
+
+/// Regression coverage for repeated local imports (issue #652), using synthetic bytes in throw-away folders.
+#[cfg(test)]
+mod issue_652_tests {
+    use super::*;
+    use crate::progress::NullSink;
+
+    fn write_model(root: &Path, name: &str, payload: &[u8]) {
+        let dir = root.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("weights.gguf"), payload).unwrap();
+    }
+
+    #[test]
+    fn issue_652_refresh_backfills_a_destination_digest_after_the_verifying_full_read() {
+        crate::filelock::test_hooks::use_throwaway_lock_dir();
+        let temp = tempfile::tempdir().unwrap();
+        let payload = vec![0x5a; 256 * 1024 + 17];
+        let seed = temp.path().join("seed-source").join("Seed").join("seed.gguf");
+        let src = temp.path().join("source").join("Model");
+        let source = src.join("synthetic-Q4_K_M.gguf");
+        fs::create_dir_all(seed.parent().unwrap()).unwrap();
+        fs::create_dir_all(&src).unwrap();
+        fs::write(&seed, &payload).unwrap();
+        fs::write(&source, &payload).unwrap();
+
+        let lib = Library::open(temp.path().join("library")).unwrap();
+        lib.import_folder(seed.parent().unwrap(), &NullSink).unwrap();
+        let first = lib.import_folder(&src, &NullSink).unwrap();
+        assert_eq!(first.files[0].placement, ImportPlacement::AlreadyInStore);
+        let sha256 = first.files[0].sha256.clone();
+        let destination = first.model_dir.join("synthetic-Q4_K_M.gguf");
+        let recorded_source = first.source.join("synthetic-Q4_K_M.gguf");
+        assert_eq!(digests::recorded(lib.root(), &recorded_source).as_deref(), Some(sha256.as_str()));
+        assert_eq!(digests::recorded(lib.root(), &destination), None, "the fixture needs a destination cache miss");
+
+        // The miss forces a complete destination read. Once its SHA-256 matches the manifest,
+        // that verified digest must be recorded or every later refresh repeats the complete read.
+        let second = lib.import_folder(&src, &NullSink).unwrap();
+        assert!(second.refreshed);
+        assert_eq!(second.files[0].sha256, sha256);
+        assert_eq!(
+            digests::recorded(lib.root(), &destination).as_deref(),
+            Some(sha256.as_str()),
+            "the matching full destination read was not backfilled",
+        );
+
+        let third = lib.import_folder(&src, &NullSink).unwrap();
+        assert!(third.refreshed);
+        assert_eq!(third.files[0].sha256, sha256);
+        assert_eq!(fs::read(source).unwrap(), payload);
+    }
+
+    #[test]
+    fn issue_652_adding_two_models_does_not_rehash_unchanged_files_on_the_next_import_of_the_same_13() {
+        crate::filelock::test_hooks::use_throwaway_lock_dir();
+        let temp = tempfile::tempdir().unwrap();
+        let payloads: Vec<Vec<u8>> = (0..13u8)
+            .map(|i| {
+                let mut bytes = vec![i; 64 * 1024 + usize::from(i) * 13 + 1];
+                bytes[..4].copy_from_slice(&u32::from(i).to_le_bytes());
+                bytes
+            })
+            .collect();
+        let model_name = |i: usize| format!("model-{i:02}");
+        let model_id = |i: usize| format!("local/{}", model_name(i));
+
+        // Seed the throw-away store with the first 11 payloads under another synthetic model, so the
+        // first import of the 11 model files takes the natural "already in store" path: their
+        // destinations are linked but get no digest record yet.
+        let seed_dir = temp.path().join("seed").join("Seed");
+        fs::create_dir_all(&seed_dir).unwrap();
+        fs::write(seed_dir.join("seed-00.gguf"), &payloads[0]).unwrap();
+        for (i, payload) in payloads.iter().enumerate().take(11).skip(1) {
+            fs::write(seed_dir.join(format!("seed-{i:02}.bin")), payload).unwrap();
+        }
+        let lib = Library::open(temp.path().join("library")).unwrap();
+        lib.import_folder(&seed_dir, &NullSink).unwrap();
+
+        let root = temp.path().join("source").join("collection");
+        for i in 0..11 {
+            write_model(&root, &model_name(i), &payloads[i]);
+        }
+        let scan = lib.import_scan(&root).unwrap();
+        assert_eq!(scan.candidates.len(), 11);
+        let first = lib.import_selected(&root, &scan.ids(), &NullSink).unwrap();
+        assert_eq!(first.len(), 11);
+        assert!(first.iter().all(|r| r.files.len() == 1 && r.files[0].placement == ImportPlacement::AlreadyInStore));
+        let old_sources: Vec<_> = first.iter().map(|r| r.source.join("weights.gguf")).collect();
+        let old_destinations: Vec<_> = first.iter().map(|r| r.model_dir.join("weights.gguf")).collect();
+        for dest in &old_destinations {
+            assert_eq!(digests::recorded(lib.root(), dest), None, "fixture: the destination has no digest record yet");
+            plinth_core::hash::test_hooks::reset_file_hashes(dest);
+        }
+        for source in &old_sources {
+            plinth_core::hash::test_hooks::reset_file_hashes(source);
+        }
+
+        // Add two models and import all 13. The old destinations had no record, so this pass fully
+        // hashes each once and must keep the digests it verified.
+        for i in 11..13 {
+            write_model(&root, &model_name(i), &payloads[i]);
+        }
+        let scan = lib.import_scan(&root).unwrap();
+        assert_eq!(scan.candidates.len(), 13);
+        let grown = lib.import_selected(&root, &scan.ids(), &NullSink).unwrap();
+        assert_eq!(grown.len(), 13);
+        assert_eq!(grown.iter().filter(|r| r.refreshed).count(), 11);
+        for (i, report) in grown.iter().enumerate() {
+            assert_eq!(report.manifest_id, model_id(i));
+        }
+        for i in 0..11 {
+            assert_eq!(
+                plinth_core::hash::test_hooks::file_hashes(&old_destinations[i]),
+                1,
+                "the first pass after the missing record must fully verify model-{i:02} once",
+            );
+            assert_eq!(plinth_core::hash::test_hooks::file_hashes(&old_sources[i]), 0, "the source digest was already recorded");
+        }
+        let sources: Vec<_> = grown.iter().map(|r| r.source.join("weights.gguf")).collect();
+        let destinations: Vec<_> = grown.iter().map(|r| r.model_dir.join("weights.gguf")).collect();
+
+        // Import the same 13 again: every destination now has a valid record, so no unchanged file is read in full.
+        for path in sources.iter().chain(destinations.iter()) {
+            plinth_core::hash::test_hooks::reset_file_hashes(path);
+        }
+        let scan = lib.import_scan(&root).unwrap();
+        assert_eq!(scan.candidates.len(), 13);
+        let again = lib.import_selected(&root, &scan.ids(), &NullSink).unwrap();
+        assert_eq!(again.len(), 13);
+        assert!(again.iter().all(|r| r.refreshed));
+        for (i, path) in destinations.iter().enumerate() {
+            assert_eq!(
+                plinth_core::hash::test_hooks::file_hashes(path),
+                0,
+                "unchanged destination {i} was fully read again on the second import of the same 13",
+            );
+        }
+        for path in &sources {
+            assert_eq!(plinth_core::hash::test_hooks::file_hashes(path), 0, "unchanged source {} was fully read again", path.display());
+        }
+        for (i, report) in grown.iter().enumerate() {
+            assert_eq!(
+                digests::recorded(lib.root(), &destinations[i]).as_deref(),
+                Some(report.files[0].sha256.as_str()),
+                "the verified destination digest for model-{i:02} was not recorded",
+            );
+        }
+        for (i, payload) in payloads.iter().enumerate() {
+            assert_eq!(&fs::read(&sources[i]).unwrap(), payload);
+            assert_eq!(&fs::read(&destinations[i]).unwrap(), payload);
+        }
+    }
+
+    #[test]
+    fn issue_652_refresh_does_not_backfill_a_mismatching_destination() {
+        crate::filelock::test_hooks::use_throwaway_lock_dir();
+        let temp = tempfile::tempdir().unwrap();
+        let payload = vec![0x5a; 256 * 1024 + 17];
+        let seed = temp.path().join("seed-source").join("Seed").join("seed.gguf");
+        let src = temp.path().join("source").join("Model");
+        fs::create_dir_all(seed.parent().unwrap()).unwrap();
+        fs::create_dir_all(&src).unwrap();
+        fs::write(&seed, &payload).unwrap();
+        fs::write(src.join("synthetic-Q4_K_M.gguf"), &payload).unwrap();
+
+        let lib = Library::open(temp.path().join("library")).unwrap();
+        lib.import_folder(seed.parent().unwrap(), &NullSink).unwrap();
+        let first = lib.import_folder(&src, &NullSink).unwrap();
+        assert_eq!(first.files[0].placement, ImportPlacement::AlreadyInStore);
+        let destination = first.model_dir.join("synthetic-Q4_K_M.gguf");
+        assert_eq!(digests::recorded(lib.root(), &destination), None);
+
+        // This synthetic destination is a hard link to the throw-away CAS blob. Changing it does not
+        // touch any real data; its digest now differs from the target manifest and must not be cached.
+        fs::write(&destination, vec![0x6b; payload.len()]).unwrap();
+        let error = lib.import_folder(&src, &NullSink).unwrap_err();
+        assert!(matches!(error, Error::Core(CoreError::DestinationExists { .. })));
+        assert_eq!(digests::recorded(lib.root(), &destination), None);
+    }
+
+    #[test]
+    fn issue_652_a_changed_or_replaced_destination_is_still_fully_verified() {
+        crate::filelock::test_hooks::use_throwaway_lock_dir();
+        let temp = tempfile::tempdir().unwrap();
+        let payload = vec![0x5a; 128 * 1024 + 17];
+        let src = temp.path().join("source").join("Model");
+        fs::create_dir_all(&src).unwrap();
+        let source = src.join("synthetic-Q4_K_M.gguf");
+        fs::write(&source, &payload).unwrap();
+        let lib = Library::open(temp.path().join("library")).unwrap();
+        let first = lib.import_folder(&src, &NullSink).unwrap();
+        let destination = first.model_dir.join("synthetic-Q4_K_M.gguf");
+        let original_time = fs::metadata(&destination).unwrap().modified().unwrap();
+        assert!(digests::recorded(lib.root(), &destination).is_some());
+
+        // Break the hard link with a different file of the same size: the stale record no longer
+        // covers this version, so refresh must read it in full and refuse it.
+        fs::remove_file(&destination).unwrap();
+        fs::write(&destination, vec![0x6b; payload.len()]).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&destination)
+            .unwrap()
+            .set_modified(original_time + std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(digests::recorded(lib.root(), &destination), None);
+        plinth_core::hash::test_hooks::reset_file_hashes(&destination);
+        let error = lib.import_folder(&src, &NullSink).unwrap_err();
+        assert!(matches!(error, Error::Core(CoreError::DestinationExists { .. })));
+        assert_eq!(plinth_core::hash::test_hooks::file_hashes(&destination), 1, "a changed destination must be fully hashed");
+        assert_eq!(digests::recorded(lib.root(), &destination), None);
+
+        // A replacement with the same size and the old modification time is still another file; the
+        // recorded file identity no longer matches, so it is verified in full too.
+        let other = temp.path().join("replacement.gguf");
+        fs::write(&other, vec![0x6c; payload.len()]).unwrap();
+        fs::File::options().write(true).open(&other).unwrap().set_modified(original_time).unwrap();
+        fs::rename(&other, &destination).unwrap();
+        assert_eq!(digests::recorded(lib.root(), &destination), None);
+        plinth_core::hash::test_hooks::reset_file_hashes(&destination);
+        let error = lib.import_folder(&src, &NullSink).unwrap_err();
+        assert!(matches!(error, Error::Core(CoreError::DestinationExists { .. })));
+        assert_eq!(plinth_core::hash::test_hooks::file_hashes(&destination), 1, "a replaced destination must be fully hashed");
+        assert_eq!(digests::recorded(lib.root(), &destination), None);
+
+        // A resized replacement is refused without trusting the old record.
+        fs::write(&destination, vec![0x6d; payload.len() - 1]).unwrap();
+        assert_eq!(digests::recorded(lib.root(), &destination), None);
+        let error = lib.import_folder(&src, &NullSink).unwrap_err();
+        assert!(matches!(error, Error::Core(CoreError::DestinationExists { .. })));
+        assert_eq!(digests::recorded(lib.root(), &destination), None);
+        assert_eq!(fs::read(&source).unwrap(), payload);
+    }
+
+    #[test]
+    fn issue_652_a_version_changed_after_the_full_read_is_not_backfilled() {
+        crate::filelock::test_hooks::use_throwaway_lock_dir();
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("library");
+        let file = temp.path().join("destination.gguf");
+        let payload = vec![0x5a; 256 * 1024 + 17];
+        fs::write(&file, &payload).unwrap();
+        let before = digests::stat(&file).unwrap();
+        let modified = fs::metadata(&file).unwrap().modified().unwrap();
+        let (hash, _) = plinth_core::hash::sha256_file(&file).unwrap();
+
+        // Keep the size unchanged but make the post-read version unambiguously different.
+        fs::write(&file, vec![0x6b; payload.len()]).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&file)
+            .unwrap()
+            .set_modified(modified + std::time::Duration::from_secs(2))
+            .unwrap();
+        assert_ne!(digests::stat(&file), Some(before));
+        assert!(digests::record_at(&root, &file, &hash, digests::Origin::Import, before).is_err());
+        assert_eq!(digests::recorded(&root, &file), None);
+        assert!(!digests::cache_path(&root).exists());
     }
 }

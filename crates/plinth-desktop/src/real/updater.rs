@@ -313,11 +313,14 @@ pub async fn download(app: &Arc<App>, h: &AppHandle, install_now: bool) -> Resul
 async fn install(app: &Arc<App>, h: &AppHandle, u: &Update, bytes: &[u8]) -> Result<(), String> {
     app.log(h, "info", "update", format!("Installing {}: stopping the running model first, then starting the installer", u.version));
     set_status(h, json!({ "state": "installing", "version": u.version }));
-    super::engine::shutdown(app, h).await;
+    super::engine::shutdown(app, h, super::chats::Leaving::Install).await;
     let u = u.clone();
     let b = bytes.to_vec();
     // On Windows a successful call starts the installer and exits this process.
-    let r = tokio::task::spawn_blocking(move || u.install(b)).await.map_err(|e| e.to_string())?;
+    let r = tokio::task::spawn_blocking(move || u.install(b)).await;
+    // Plinth is still here, so it goes on (a successful install never gets this far on Windows)
+    app.chats.reopen().await;
+    let r = r.map_err(|e| e.to_string())?;
     r.map_err(|e| {
         let m = plain_err(&e);
         app.log(h, "error", "update", format!("The installation did not start: {m}"));

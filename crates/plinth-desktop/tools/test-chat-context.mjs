@@ -2,9 +2,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 const source = readFileSync(new URL('../ui/js/chat-context.js', import.meta.url));
-const { context, compact } = await import('data:text/javascript;base64,' + source.toString('base64'));
+const { context, compact, size } = await import('data:text/javascript;base64,' + source.toString('base64'));
 const messages = [
-  { role: 'user', content: '旧🙂'.repeat(800) },
+  { role: 'user', content: '旧🙂'.repeat(4800) },
   { role: 'assistant', content: 'first' },
   { role: 'user', content: 'recent' },
   { role: 'assistant', content: 'answer', stats: { total_tokens: 1528 } },
@@ -18,15 +18,44 @@ test('usage is per request, unknown limit stays unknown, 8 left warns', () => {
   assert.equal(context(messages.slice(0, 2), 1536).estimated, true);
 });
 
+test('what the engine counted is used, and only the rest is estimated, at the rate of this model', () => {
+  const used = (list, draft) => context(list.map(([role, content, more]) => ({ role, content, ...more })), 100_000, draft);
+  const zh = '中'.repeat(1000), en = 'word '.repeat(600), q = ['user', zh];
+  assert.deepEqual([zh, en, '🙂é'].map(size), [3000, 3000, 6]);
+  // nothing is counted yet, or not any more: Chinese is about a token for each character, not three
+  assert.equal(used([q]).used, 1016);
+  // the last reply has no count: the one before it stands, and what came later is taken at its rate, 0.7 here
+  const a = ['assistant', 'ok', { stats: { prompt_tokens: 711, total_tokens: 713 } }];
+  assert.deepEqual([used([q, a]).used, used([q, a]).estimated], [713, false]);
+  assert.deepEqual([used([q, a, q, ['assistant', en]]).used, used([q, a, q]).estimated], [713 + 16 + 700 + 16 + 700, true]);
+  // thinking is in the total, but the next request has only the words
+  const thought = ['assistant', en, { thinking: 'hm', stats: { prompt_tokens: 711, total_tokens: 9000 } }];
+  assert.equal(used([q, thought]).used, 711 + 16 + 700);
+  assert.equal(used([q, ['assistant', en, { thinking: 'hm', stats: { total_tokens: 9000 } }]]).used, 9000);
+  // a short question says nothing about the model, most of it is the template
+  assert.equal(used([['user', 'hi'], ['assistant', 'hello', { stats: { prompt_tokens: 60, total_tokens: 70 } }], q]).used, 70 + 1016);
+  // what a picture takes is not known: a request with one gives no rate, and one that is not counted yet no number
+  const picture = { attachments: [{ kind: 'image', size: 5e6 }] }, seen = ['assistant', 'ok', { stats: { prompt_tokens: 5000, total_tokens: 5001 } }];
+  assert.equal(used([['user', zh, picture], seen, q]).used, 5001 + 1016);
+  assert.equal(used([q, a, ['user', zh, picture], seen, q]).used, 5001 + 16 + 700);
+  assert.equal(used([q, a, ['user', zh, picture]]).used, null);
+  // the system prompt is in every request, so it is part of what was counted
+  assert.equal(used([['system', zh.repeat(3)], q, ['assistant', 'ok', { stats: { prompt_tokens: 2822, total_tokens: 2824 } }], q]).used, 2824 + 16 + 700);
+  // a text file counts as text
+  assert.equal(used([['user', '', { attachments: [{ kind: 'text', size: 600_000 }] }]]).used, 200_016);
+  // the whole text of a document that is only kept is not sent
+  assert.equal(used([['user', '', { attachments: [{ kind: 'text', size: 600_000, mime: 'text/plain; plinth=kept' }, { kind: 'text', size: 3000, mime: 'text/plain' }] }]]).used, 1016);
+});
+
 test('large Unicode turn splits safely and independent calls merge until draft and reply fit', async () => {
   let pass, calls = 0, input = '';
-  const result = await compact({ ...opts, progress(n) { pass = n; }, generate: async (m, output) => {
+  const result = await compact({ ...opts, progress(n) { pass = n; }, generate: async (m) => {
     calls++;
     assert.equal(m.length, 2);
-    assert.ok(Buffer.byteLength(m[0].content + m[1].content) + output + 128 <= 1536);
+    assert.ok((size(m[0].content) + size(m[1].content)) / 3 + 1536 / 8 + 128 <= 1536);
     assert.ok(!m[1].content.includes('�'));
     if (pass === 1) input += m[1].content;
-    return pass === 1 ? 'a'.repeat(190) : 'merged';
+    return pass === 1 ? 'a'.repeat(600) : 'merged';
   } });
   assert.ok(calls > 6 && pass === 2);
   assert.equal(input, 'user: ' + messages[0].content + '\nassistant: first\n');
@@ -42,13 +71,23 @@ test('large Unicode turn splits safely and independent calls merge until draft a
   assert.equal(result[0].content, 'merged\nmerged');
 });
 
+test('a megabyte is summarized in a small context, and long notes in a large one stay whole', async () => {
+  const talk = [...Array(50)].flatMap(() => [{ role: 'user', content: 'words '.repeat(1700) }, { role: 'assistant', content: 'words '.repeat(1700) }]);
+  let calls = 0;
+  const small = await compact({ ...opts, messages: [...talk, ...messages.slice(-2)], limit: 8192, generate: async m => { calls++; return m[1].content.slice(0, m[1].content.length / 8); } });
+  assert.ok(calls > 50 && size(small[0].content) / 3 < 8192);
+  const notes = 'note '.repeat(20000).trim();
+  const large = await compact({ ...opts, messages: [...talk.slice(0, 20), ...messages.slice(-2)], limit: 262144, generate: async (...all) => { assert.equal(all.length, 1); return notes; } });
+  assert.equal(large[0].content, notes);
+});
+
 test('failure, empty output, cancellation, late completion, lack of progress or space preserve all messages', async () => {
   const before = JSON.stringify(messages);
   for (const reason of ['fail', 'empty', 'cancelled', 'stale', 'progress', 'space', 'unknown']) {
     let n = 0;
     await assert.rejects(compact({ ...opts,
       limit: reason === 'unknown' ? null : 1536,
-      draft: () => reason === 'space' ? 'x'.repeat(1400) : 'draft',
+      draft: () => reason === 'space' ? 'x'.repeat(4200) : 'draft',
       current: () => !(reason === 'cancelled' && n >= 2 || reason === 'stale' && n >= 6),
       generate: async m => {
         n++;

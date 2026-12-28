@@ -162,6 +162,10 @@ pub struct Instance {
     pub started_ms: u64,
     pub tok_s_hint: f64,
     pub message: Option<Coded>,
+    /// An advisory notice about this running launch (for example a CUDA llama.cpp build that fell back to the CPU
+    /// because its runtime libraries are missing). It never changes or blocks the launch.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub runtime_warning: Option<Coded>,
     /// One cleanup failure on the desktop. Never send the internal run identity to the UI.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stop_retry: Option<String>,
@@ -219,6 +223,7 @@ impl Instance {
             started_ms: 0,
             tok_s_hint: 0.0,
             message: None,
+            runtime_warning: None,
             alias: String::new(),
             origin: "manual",
             profile: String::new(),
@@ -380,7 +385,8 @@ pub struct App {
     pub runs: Mutex<HashMap<String, Arc<RunRec>>>,
     /// Libraries with a missed checkpoint during this session.
     pub history_errors: Mutex<HashSet<PathBuf>>,
-    pub chat_cancel: Mutex<HashSet<String>>,
+    /// The saved conversations and the turns that run in them.
+    pub chats: super::chats::Chats,
     pub seq: AtomicU64,
     pub probes: Mutex<HashMap<String, (Instant, Arc<ProbeReport>, u64)>>,
     /// The recent free-text model searches, kept so "Load more" continues through the same
@@ -938,7 +944,7 @@ impl App {
             tasks: Mutex::new(HashMap::new()),
             history_errors: Mutex::default(),
             runs: Mutex::new(HashMap::new()),
-            chat_cancel: Mutex::new(HashSet::new()),
+            chats: super::chats::Chats::new(dir.to_path_buf()),
             seq: AtomicU64::new(0),
             probes: Mutex::new(HashMap::new()),
             searches: Mutex::new(VecDeque::new()),

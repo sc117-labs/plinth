@@ -8,6 +8,7 @@
 import { copyFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { demoChats } from './demo-chats.mjs';
 import { launch } from './drive.mjs';
 import { FIT } from './layout-audit.mjs';
 import { WORK } from './workdir.mjs';
@@ -54,6 +55,7 @@ try {
   for (let i = 0; i < 120 && (await state()) !== 'running'; i++) await page.waitForTimeout(500);
   if ((await state()) !== 'running') throw new Error(`the demo model did not start (state ${await state()})`);
 
+  await demoChats(page);
   await go('chat');
   await page.waitForTimeout(1200);
   await theme('dark');

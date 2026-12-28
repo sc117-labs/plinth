@@ -5,6 +5,8 @@ import { t, th, ta, lz, raw, msgText, msgParts, parseCoded, isEn, fmtNum as grou
 // Small DOM helpers and formatters shared by every screen.
 export const $ = (s, r = document) => r.querySelector(s);
 export const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+/** Parts with a dot between them. One that is empty, or ends in a dot because its own last word is missing, leaves no dot behind. */
+export const joined = (...parts) => parts.map((p) => String(p ?? '').replace(/[\s·]+$/, '')).filter(Boolean).join(' · ');
 export const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 /** The unified API address only while the gateway is listening: a leftover address from a failed bind can point at another program. */
 export const gatewayBase = (g) => (g?.listening && typeof g?.base_url === 'string' ? g.base_url : '');
@@ -78,12 +80,16 @@ export const hint = (id, text = lz('common.what_is_this')) => `<button type="but
 const timers = new Set();
 export const later = (fn, ms) => { const id = setTimeout(() => { timers.delete(id); fn(); }, ms); timers.add(id); return id; };
 
+/** A page with a field at the bottom says what is above it: a toast is over that, and not over the field. */
+export const toastPlace = { above: null };
 export function toast(msg, icon = 'success') {
   const el = document.createElement('div');
   el.className = 'toast';
   el.innerHTML = `<span class="draw">${ico(icon, true)}</span><span>${esc(msg)}</span>`;
   const host = $('#toasts');
   host.append(el);
+  const above = toastPlace.above?.()?.getBoundingClientRect();
+  if (toastPlace.above) Object.assign(host.style, above?.height ? { bottom: `${window.innerHeight - above.bottom + 8}px`, left: `${above.left + above.width / 2}px` } : { bottom: '', left: '' });
   // A popover sits in the top layer, so a toast shows above an open modal dialog.
   try { if (host.matches(':popover-open')) host.hidePopover(); host.showPopover(); } catch { /* older engine: plain overlay */ }
   dropIn(el);
@@ -121,21 +127,33 @@ export function bad(el, msg) {
 
 export function flash(el) { if (!el) return; el.classList.remove('pulse'); void el.offsetWidth; el.classList.add('pulse'); }
 
+/** Copies `text`. False when neither way worked, so the caller can say so instead of claiming it. */
 export async function copyText(text) {
-  try { await navigator.clipboard.writeText(text); } catch {
+  try { await navigator.clipboard.writeText(text); return true; } catch {
+    const back = document.activeElement;
     const ta = document.createElement('textarea'); ta.value = text; document.body.append(ta); ta.select();
-    try { document.execCommand('copy'); } catch { /* ignore */ }
+    let ok = false;
+    try { ok = document.execCommand('copy') !== false; } catch { /* ignore */ }
     ta.remove();
+    back?.focus?.({ preventScroll: true }); // the helper field took the focus from the button
+    return ok;
   }
 }
 
+// Buttons saying "Copied" right now: a second press must not store that word as the label to go back to.
+const marked = new WeakSet();
 /** Marks a button as copied for a moment (drawn check, label change). */
-export async function copyButton(btn, text, label = lz('common.copied')) {
-  await copyText(text);
+export function markCopied(btn, label = lz('common.copied')) {
+  if (marked.has(btn)) return;
+  marked.add(btn);
   const old = btn.innerHTML;
   btn.classList.add('copied');
   btn.innerHTML = `${ico('check', true)}<span>${esc(label)}</span>`;
-  later(() => { btn.classList.remove('copied'); btn.innerHTML = old; }, 1400);
+  later(() => { marked.delete(btn); btn.classList.remove('copied'); btn.innerHTML = old; }, 1400);
+}
+export async function copyButton(btn, text, label) {
+  await copyText(text);
+  markCopied(btn, label);
 }
 
 /**
@@ -173,8 +191,10 @@ export function errorBlock(e, actions = {}) {
     return `<button class="btn ${i === 0 ? 'btn-primary' : 'btn-outline'} sm" data-action="${esc(action)}">${esc(n.key ? t(n.key) : n.label)}</button>`;
   }).join('');
   // Every error can be reported in one click: the issue page opens pre-filled (see screens/feedback.js).
-  const code = e.code ? JSON.stringify({ code: e.code, params: e.params || {} }) : '';
-  const report = e.noReport ? '' : `<button class="btn btn-ghost sm" data-action="report-issue" data-what="${esc(what)}" data-why="${esc(why)}" data-code="${esc(code)}" data-step="${esc(e.step || '')}">${ico('feedback', true)}${t('common.report_this_problem')}</button>`;
+  // What an engine or a service said (`said`) can have words of the conversation in it, so it is not put into a public issue.
+  const { said, ...params } = e.params || {};
+  const code = e.code ? JSON.stringify({ code: e.code, params: said == null ? params : { ...params, said: '…' } }) : '';
+  const report = e.noReport ? '' : `<button class="btn btn-ghost sm" data-action="report-issue" data-what="${esc(what)}" data-why="${esc(said == null ? why : '')}" data-code="${esc(code)}" data-step="${esc(e.step || '')}">${ico('feedback', true)}${t('common.report_this_problem')}</button>`;
   return `<div class="err-block" role="alert">${ico('error')}<div class="grow"><p class="t-item">${esc(what)}</p>${why ? `<p class="t-meta">${esc(why)}</p>` : ''}${next || report ? `<div class="chips">${next}${report}</div>` : ''}</div></div>`;
 }
 
@@ -340,14 +360,19 @@ export const fmtTps = (v) => (v == null ? '—' : v >= 100 ? v.toFixed(0) : v.to
 /* ---------- import candidates (issue #39) ---------- */
 
 /** The models a scanned folder holds, one row each: its manifest id, file count, size and format or family. Every row
- *  carries its tick (`data-imp` = the candidate id); the screen keeps the selection and sends it with the import. */
-export function candidateRows(cands, selected) {
+ *  carries its tick (`data-imp` = the candidate id); the screen keeps the selection and sends it with the import.
+ *  `warningText(candidate, warning)` lets a call site word a warning in its own context; by default every warning
+ *  keeps `msgText(warning)` so shared/future callers retain the existing wording. `readOnly` renders the ticks as
+ *  disabled checkboxes for a successful receipt, while the default keeps the ordinary selectable preview rows. */
+export function candidateRows(cands, selected, warningText = (_candidate, warning) => msgText(warning), { readOnly = false } = {}) {
   return cands.map((c) => {
     const kind = c.companion_only ? t('models.shared_role_vision') : c.family ? `${t(`models.kind_${c.format}`)} · ${c.family}` : t(`models.kind_${c.format}`);
     // What a native Strata package still lacks (issues #75 and #94): the import is allowed, and the warning names the files
-    // and the folder they belong in, so it is shown on the candidate itself.
-    const warns = (c.warnings || []).map((w) => `<span class="t-meta">${ico('warning', true)}${esc(msgText(w))}</span>`).join('');
-    return `<li class="imp-cand"><label class="check"><input type="checkbox" data-imp="${esc(c.id)}"${selected.includes(c.id) ? ' checked' : ''}>
+    // and the folder they belong in, so it is shown on the candidate itself unless the call site words it differently.
+    const warns = (c.warnings || []).map((w) => `<span class="t-meta">${ico('warning', true)}${esc(warningText(c, w))}</span>`).join('');
+    const checked = selected.includes(c.id) ? ' checked' : '';
+    const locked = readOnly ? ' disabled' : '';
+    return `<li class="imp-cand"><label class="check"><input type="checkbox" data-imp="${esc(c.id)}"${checked}${locked}>
       <span class="grow"><span class="t-item mono">${esc(c.id)}</span><span class="t-meta">${th('models.candidate_meta', { files: raw(c.file_count), size: raw(fmtGb(c.size_gb)), kind })}</span>${warns}</span></label></li>`;
   }).join('');
 }

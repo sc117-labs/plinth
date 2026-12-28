@@ -2,3 +2,5 @@
 # `core.autocrlf=true` would add a CR to every line and make every signature fail. They are marked binary so no
 # conversion ever touches them (sign with `scripts/engine-manifest.mjs`, see docs/engine-manifest.md).
 crates/plinth-engines/tests/fixtures/engine-manifest/** -text
+# Vendored browser libraries are checked against their published SHA-256 (tools/test-chat-markdown.mjs).
+crates/plinth-desktop/ui/js/screens/chat/third-party/** -text

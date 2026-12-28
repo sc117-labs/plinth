@@ -1,5 +1,5 @@
 // Shell: routing, top bar, global actions. Screens live in js/screens/*.js.
-import { $, $$, esc, ico, toast, later, openDlg, closeDlg, copyButton, go, bad, autoPlainBadges, applyVars, fmtTps } from './util.js';
+import { $, $$, esc, ico, toast, later, openDlg, closeDlg, copyButton, go, bad, autoPlainBadges, applyVars, fmtTps, joined } from './util.js';
 import { pillStart, settlePill, followControl, swapView, viewPosition, slideView, glideRail, syncSegs } from './motion.js';
 import { S, liveDownloads, init, refresh, subscribe, running, saveFailureDetail } from './store.js';
 import { inTauri, api } from './api.js';
@@ -182,10 +182,10 @@ function renderStatus() {
   const before = $('#status-dot').dataset.s !== dot && pillStart(pill);
   $('#status-dot').dataset.s = dot;
   const gateway = !S.gateway ? t('shell.connecting') : S.gateway.listening ? t('app.service_connected') : t('app.service_not_connected');
-  const status = `${gateway} · ${txt}`;
+  const status = joined(gateway, txt); // a start can fail before the model has a name
   const label = $('#status-text');
   if (label.textContent !== status) label.textContent = status;
-  pill.title = [status, i.file, t('shell.open_monitor')].filter(Boolean).join(' · ');
+  pill.title = joined(status, i.file, t('shell.open_monitor'));
   // While a model is generating, the pill also carries the live numbers and links to the monitor page.
   const live = liveText();
   const lv = $('#status-live');

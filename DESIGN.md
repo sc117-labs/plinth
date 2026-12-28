@@ -139,6 +139,8 @@ Colour is almost absent. The only hues are tiny **pastel arch badges** (lavender
 
 Badges never grow beyond ~70pt wide, never appear in chrome, never tint text.
 
+The code block is the one exception to every rule here that keeps colour for the badges: its keywords (bold), strings, numbers and function names take the lavender, sage, sand and mist hues, darkened or lightened to at least 4.5:1 on the block, and its comments stay grey italic (`color.code-*` in `design/tokens/tokens.json`).
+
 ### Semantic
 - Success, warning and error are expressed in words and filled vs outline glyphs — no green/red UI. If a destructive confirm is unavoidable, use Basalt fill with white text and say exactly what will be lost.
 

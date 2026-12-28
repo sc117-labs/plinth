@@ -33,6 +33,22 @@ fn round_trip_exposes_only_a_reference_and_tracks_the_key_for_diagnostics() {
 }
 
 #[test]
+fn the_host_reads_the_whole_entry_in_place_and_says_why_when_it_cannot() {
+    let store = MemorySecrets::default();
+    assert_eq!(service_in(&store).err(), Some(NoService::Missing));
+    // an entry as an earlier version wrote it, over plain http
+    let raw = json!({ "profile": { "baseUrl": "http://192.168.1.4:8000", "model": "m", "keyRef": first() }, "api_key": FAKE }).to_string();
+    store.set(SLOT, &raw).unwrap();
+    let s = service_in(&store).ok().unwrap();
+    assert_eq!((s.base_url.as_str(), s.model.as_str(), s.key_ref, s.api_key.as_str()), ("http://192.168.1.4:8000", "m", first(), FAKE));
+    assert_eq!(store.get(SLOT).unwrap().unwrap(), raw, "reading does not rewrite it");
+    store.set(SLOT, &raw.replace(":8000", ":8000/../x")).unwrap();
+    assert_eq!(service_in(&store).err(), Some(NoService::Unreadable));
+    store.set(SLOT, "{}").unwrap();
+    assert_eq!(service_in(&store).err(), Some(NoService::Unreadable));
+}
+
+#[test]
 fn no_silent_rebinding_or_stale_delete() {
     let store = MemorySecrets::default();
     save(&store, input(), first()).unwrap();
@@ -265,7 +281,7 @@ fn invalid_raw_urls_are_rejected_without_losing_legacy_profiles() {
         let req = || Save { base_url: base_url.clone(), ..input() };
         let Some(error) = error.as_deref() else {
             save(&store, req(), first()).unwrap();
-            assert_eq!(preview_profile(&store, &first()).unwrap().base_url, base_url);
+            assert_eq!(service_in(&store).ok().unwrap().base_url, base_url);
             continue;
         };
         store.fail_writes.store(true, Ordering::SeqCst);
@@ -295,14 +311,12 @@ fn invalid_raw_urls_are_rejected_without_losing_legacy_profiles() {
         let public = read(&store).unwrap().unwrap();
         assert_eq!(public.base_url, base_url);
         assert!(!serde_json::to_string(&public).unwrap().contains(FAKE));
-        assert_eq!(preview_profile(&store, &second()).err(), Some(STALE));
-        assert_eq!(preview_profile(&store, &first()).err(), Some(error));
+        assert_eq!(service_in(&store).err(), Some(NoService::Unreadable), "nothing is sent to it");
         assert_eq!(remove(&store, KeyRef { key_ref: second() }), Err(STALE));
         assert!(store.get(SLOT).unwrap().as_deref() == Some(raw.as_str()));
         let fixed = Save { previous_ref: Some(first()), ..input() };
         save(&store, fixed, second()).unwrap();
-        assert_eq!(preview_profile(&store, &first()).err(), Some(STALE));
-        assert_eq!(preview_profile(&store, &second()).unwrap().base_url, input().base_url);
+        assert_eq!(service_in(&store).ok().map(|s| (s.key_ref, s.base_url)), Some((second(), input().base_url)));
 
         store.set(SLOT, &raw).unwrap();
         remove(&store, KeyRef { key_ref: first() }).unwrap();

@@ -857,10 +857,9 @@ async fn plan_inner(app: &Arc<App>, h: &AppHandle, mut req: PlanReq, selected_bu
                 adopt_live_hub_match(&root, &sel, selected_size, selected_sha.as_deref()).await
             };
             if let Some(adopted) = adopted {
-                // Explicit engine and build choices win: do not replace a different requested
-                // engine/build with an instance's recorded one.
-                if super::instance_adopt::engine_choice_allows(req.engine.as_deref(), &adopted.engine)
-                    && adoption_allows_selected_build(&root, &adopted, selected_build) {
+                // Explicit engine and build choices win, and an engine without an instance launch
+                // path falls through to the ordinary direct plan instead of adopting a dead end.
+                if adoption_allowed_for_plan(&root, &adopted, req.engine.as_deref(), selected_build) {
                     // Bind the adoption approval to every live shard of the selected row. An
                     // incomplete split (for example a missing PLE-last part the Strata explicit
                     // table can pair, #356) is not adopted: it falls through to the ordinary plan
@@ -1079,6 +1078,14 @@ fn adopted_definition_build(root: &Path, adopted: &super::instance_adopt::AdoptM
         let configured = engine_ref.configured_build()?;
         installed.into_iter().find(|b| b.build == configured).map(|b| b.build)
     }
+}
+
+/// Whether this Prepare selection may adopt `adopted`: explicit engine/build choices win and an
+/// engine with no saved-instance launch path keeps the ordinary direct plan.
+fn adoption_allowed_for_plan(root: &Path, adopted: &super::instance_adopt::AdoptMatch, asked_engine: Option<&str>, selected_build: Option<&str>) -> bool {
+    super::instance_adopt::engine_choice_allows(asked_engine, &adopted.engine)
+        && super::instance_adopt::engine_can_start_instance(&adopted.engine)
+        && adoption_allows_selected_build(root, adopted, selected_build)
 }
 
 /// An explicit Prepare build choice wins over instance adoption: a saved instance pinned to
@@ -2235,6 +2242,10 @@ pub(crate) async fn match_instance_for(
     // Saved split-model records store the total shard bytes, not the selected first shard's size.
     let total_bytes = super::instance_adopt::row_total_bytes(&sel)?;
     let adopted = super::instance_adopt::find_for_row(root, &sel.library_id, Some(total_bytes), sha.as_deref())?;
+    // An engine with no saved-instance launch path starts through the ordinary direct path as before.
+    if !super::instance_adopt::engine_can_start_instance(&adopted.engine) {
+        return None;
+    }
     // A migrated record with no build selected (or not following the active build) cannot be
     // adopted by the workbench; letting the ordinary start path handle it avoids a dead end.
     let text = std::fs::read_to_string(root.join("instances").join(format!("{}.json", adopted.alias))).ok()?;
@@ -2972,6 +2983,33 @@ mod tests {
     }
 
     #[test]
+    fn prepare_adoption_skips_engines_with_no_saved_instance_launch_path() {
+        for (name, engine, expected) in [
+            ("strata", plinth_engines::EngineId::Strata, false),
+            ("ninfer", plinth_engines::EngineId::Ninfer, false),
+            ("llama_cpp", plinth_engines::EngineId::LlamaCpp, true),
+        ] {
+            let t = tempfile::tempdir().unwrap();
+            let root = t.path().join(format!("lib-{name}"));
+            let (id, size, sha) = put_local_model_for_test(&root);
+            put_saved_engine_instance_for_test(
+                &root, &format!("saved-{name}"), id, "model.gguf", size, Some(&sha),
+                plinth_engines::instances::EngineRef::new(engine, "0.1.83", Backend::Cpu, None),
+            );
+            let adopted = saved_adopt_match_for_test(&root, id, size, &sha);
+            assert_eq!(
+                adoption_allowed_for_plan(&root, &adopted, None, None),
+                expected,
+                "{name}: a saved instance is adopted only when its engine has an instance launch path"
+            );
+            if !expected {
+                assert!(!adoption_allowed_for_plan(&root, &adopted, Some(engine.as_str()), None),
+                    "{name}: an explicit engine choice must not adopt an engine with no launch path either");
+            }
+        }
+    }
+
+    #[test]
     fn a_saved_instance_with_a_missing_build_is_never_adopted_for_an_explicit_choice() {
         let t = tempfile::tempdir().unwrap();
         let root = t.path().join("lib");
@@ -3363,25 +3401,12 @@ mod tests {
         let facts = crate::real::chat::run_facts(&app, &page).await;
         assert!(facts.images, "the live adopted gateway accepts image attachments: {:?} {:?}", facts.state, facts.run);
 
-        // Send a real data-URL attachment through the adopted loopback chat. A monitor takeover
+        // Send a real picture through the adopted loopback chat. A monitor takeover
         // reads the same host RunInfo checked above, so it cannot repair the page to automatic/Off.
-        use tauri::Listener;
-        let handle = tauri::Builder::default().any_thread().manage(app.clone())
-            .build(tauri::generate_context!()).expect("isolated Tauri handle").handle().clone();
-        let events = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
-        let events2 = events.clone();
-        handle.listen("chat://delta", move |event| {
-            events2.lock().unwrap().push(serde_json::from_str(event.payload()).unwrap());
-        });
-        let messages = || vec![json!({
-            "role": "user", "content": "inspect this pixel",
-            "attachments": [{"kind": "image", "name": "pixel.png", "size": 1, "mime": "image/png", "url": "data:image/png;base64,iVBORw0KGgo="}]
-        })];
-        crate::real::chat::run_chat(app.clone(), handle.clone(), "adopted-image".into(), messages(), None).await;
-        let sent = events.lock().unwrap().clone();
-        let done = sent.iter().rev().find(|e| e["id"] == "adopted-image" && e["done"] == true).expect("image chat completes");
-        let chat_logs = app.logs.lock().unwrap().iter().map(|l| format!("{} {}: {}", l.level, l.source, l.text)).collect::<Vec<_>>();
-        assert!(done.get("error").is_none(), "the actual image attachment was accepted, not refused: {sent:?}; logs={chat_logs:?}");
+        let picture = || vec![plinth_chatstore::TurnFile::New { name: "pixel.png".into(), mime: "image/png".into(), bytes: b"\x89PNG\r\n\x1a\n".to_vec() }];
+        let turn = || crate::real::chats::tests::local_turn(&app, "inspect this pixel", picture());
+        let done = turn().await;
+        assert_eq!(done["status"], "done", "the actual picture was accepted, not refused: {done}");
 
         {
             let _gate = app.switch_gate.lock().await;
@@ -3396,10 +3421,8 @@ mod tests {
         assert_eq!(off_page.mmproj, Some(plinth_engines::MmprojChoice::Off));
         assert_eq!(host.running().unwrap().options.mmproj, Some(plinth_engines::MmprojChoice::Off));
         assert!(!crate::real::chat::run_facts(&app, &off_page).await.images, "Off disables image attachments for this exact run");
-        crate::real::chat::run_chat(app.clone(), handle, "adopted-image-off".into(), messages(), None).await;
-        let refused = events.lock().unwrap().clone();
-        let off_done = refused.iter().rev().find(|e| e["id"] == "adopted-image-off" && e["done"] == true).expect("Off refusal completes");
-        assert!(off_done.get("error").is_some(), "explicit Off really refuses the image attachment: {refused:?}");
+        let refused = turn().await;
+        assert_eq!(refused["error"]["code"], "chat_vision_required", "explicit Off really refuses the picture: {refused}");
 
         let _gate = app.switch_gate.lock().await;
         crate::real::engine::stop_instance_locked_inner(&app, None).await.expect("Off alpha stops after the check");
