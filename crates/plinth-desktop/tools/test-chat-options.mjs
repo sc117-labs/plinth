@@ -224,3 +224,59 @@ test('a list that arrives after the conversation was opened leaves its options a
   await put('temperature', '0.7');
   assert.deepEqual(c.settings, { ...mine, params: { top_k: 5, temperature: 0.7 } });
 });
+
+test('while a conversation is read its options are unknown, not empty: none can be saved, and no assistant chosen', async () => {
+  const mine = { system_prompt: 'Keep me.', params: { top_k: 5 } }, assistants = await h.load('screens/chat/assistants.js');
+  const c = fake.seed({ title: 'T', turns: [['q', 'a']], settings: mine }), row = fake.row(c);
+  await assistants.save((all) => { all.assistants.push({ id: 'z', name: 'Z', system_prompt: 'Other.', params: {}, cover: 'dawn' }); });
+  Object.assign(chats.list, { items: [row], loaded: true });
+  const early = async (what) => {
+    const g = gate();
+    fake.hold.chats_get = g.wait;
+    const opened = chats.open(c.id);
+    await settle();
+    await what();
+    delete fake.hold.chats_get;
+    g.open();
+    await opened;
+    await settle();
+    assert.deepEqual([c.settings, saved(), chats.settingsOf(S.chat)], [mine, [], mine]);
+  };
+  await early(async () => {
+    await panel();
+    assert.ok(field('temperature').disabled || field('temperature').hasAttribute?.('disabled'));
+    await put('temperature', '0.7');
+    void act('assistant-use', { dataset: { id: 'z' } });
+    void chats.configure(S.chat, { params: { temperature: 0.7 } });
+    await settle();
+  });
+  // so it is after a deleted one came back
+  await chats.remove(c.id);
+  const undo = chats.undos.at(-1), g = gate();
+  fake.hold.chats_get = g.wait;
+  const back = undo.undo();
+  await settle();
+  void act('assistant-use', { dataset: { id: 'z' } });
+  await settle();
+  delete fake.hold.chats_get;
+  g.open();
+  await back;
+  await settle();
+  assert.deepEqual([fake.conversations.get(c.id).settings, saved()], [mine, []]);
+  await panel();
+  await put('temperature', '0.7');
+  assert.deepEqual(fake.conversations.get(c.id).settings, { ...mine, params: { top_k: 5, temperature: 0.7 } });
+});
+
+test('a list that arrives before the conversation it has is read is taken as well', async () => {
+  const mine = { system_prompt: 'Keep me.', params: {} }, c = fake.seed({ title: 'T', turns: [['q', 'a']], settings: mine }), g = gate();
+  fake.hold.chats_get = g.wait;
+  Object.assign(chats.list, { items: [], next: null, loaded: false, loading: false, error: null });
+  const opened = chats.open(c.id);
+  await chats.more();
+  assert.deepEqual([chats.list.error, chats.list.items.map((x) => x.id)], [null, [c.id]]);
+  g.open();
+  await opened;
+  await settle();
+  assert.deepEqual(chats.settingsOf(S.chat), mine);
+});

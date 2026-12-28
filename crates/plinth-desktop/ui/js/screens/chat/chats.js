@@ -331,7 +331,8 @@ export async function more() {
     list.next = next;
     list.loaded = true;
     // what the page knows of a conversation it has open is newer than what was read a moment ago
-    for (const c of items) { const v = views.get(c.id); if (!v?.meta || v.meta.version <= c.version) { if (v) v.meta = { settings: v.meta.settings, ...c }; put(c); } else put(v.meta); }
+    // a row has no options, so those that were read stay
+    for (const c of items) { const v = views.get(c.id); if (!v?.meta || v.meta.version <= c.version) { if (v) v.meta = { settings: v.meta?.settings, ...c }; put(c); } else put(v.meta); }
   } catch (e) { list.error = coded(e); }
   list.loading = false;
   changed();
@@ -445,6 +446,8 @@ export function settingsOf(v) {
   const { max_tokens, thinking } = S.settings?.chat || {};
   return { ...own, params: { ...(max_tokens == null ? {} : { max_tokens }), ...(thinking == null ? {} : { thinking }) } };
 }
+/** A row of the list has no options, so until the conversation is read nobody knows which it has. */
+export const unread = (v) => v.loaded === false;
 /** These options are saved. The way back to others from before would take them back as well. */
 function kept(v, settings) {
   for (const entry of undos.filter((u) => u.options === v)) expire(entry);
@@ -453,6 +456,7 @@ function kept(v, settings) {
 /** Gives a conversation other options, all of them at once. The last ones count. One that is not made yet is made with them. Resolves to
  *  whether they are saved; if not they stay in `v.settings`, and nothing is sent before they are saved or given up. */
 export function configure(v, settings) {
+  if (unread(v)) return Promise.resolve(false); // all of them are saved at once, and what is there is not known yet
   Object.assign(v, { settings, settingsError: null });
   if (v.cid == null) { kept(v, settings); changed(); return Promise.resolve(true); }
   v.configuring ||= (async () => {

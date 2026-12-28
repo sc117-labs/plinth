@@ -30,6 +30,7 @@ const matches = (a, words) => !words || `${nameOf(a)}\n${a.system_prompt || ''}`
 
 const chosenId = (v) => chats.settingsOf(v).assistant?.id ?? null;
 async function use(v, a) {
+  if (chats.unread(v)) return;
   targets.hold(v);
   const done = chats.assist(v, a);
   const kept = a.model && targets.useModel(v, a.model) === false;
@@ -55,7 +56,7 @@ export function introHtml(v) {
 }
 /** Who a conversation is with, in its title; the plain one too, for it can be changed there. */
 export function titleHtml(v) {
-  if (lib.state !== 'ready' || v.loaded === false || (v.cid == null && !v.messages.length)) return '';
+  if (lib.state !== 'ready' || chats.unread(v) || (v.cid == null && !v.messages.length)) return '';
   const own = chats.settingsOf(v).assistant, a = own && find(own.id), name = a ? nameOf(a) : own?.name?.trim() || t('chats.assistant');
   return `<button type="button" class="btn btn-pebble sm chat-assistant" id="chat-assistant" data-action="assistants-menu" aria-haspopup="dialog" title="${ta('chats.assistant')} · ${esc(name)}">${coverHtml(a?.cover || COVERS[0], 'mini')}<span>${esc(name)}</span></button>`;
 }

@@ -18,7 +18,7 @@ const P = { v: null, said: '', wrong: {} };
 /** Whether the panel of this conversation is open: what is wrong is said in there then, and not above the composer as well. */
 export const showing = (v) => P.v === v;
 const box = () => $('#chat-options');
-const locked = (v) => (!v.temporary && chats.readOnly()) || v.loaded === false;
+const locked = (v) => (!v.temporary && chats.readOnly()) || chats.unread(v);
 
 export const promptOf = (v) => String(chats.settingsOf(v).system_prompt || '').trim();
 
