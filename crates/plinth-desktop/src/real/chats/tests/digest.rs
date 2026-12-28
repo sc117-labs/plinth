@@ -62,6 +62,25 @@ async fn a_long_document_is_read_in_parts_and_answered_from_the_notes() {
     server.nobody_comes().await;
 }
 
+/// The last request has the notes and the conversation. While the last part is read, the user saves another service.
+#[tokio::test]
+async fn the_notes_go_to_no_service_that_was_saved_meanwhile() {
+    let (mut rig, server, other) = (rig(), Server::new().await, Server::new().await);
+    rig.use_service(format!("http://{}", server.addr));
+    let (id, version) = rig.create(pick(None)).await;
+    let pages: Vec<String> = (1..=3).map(|n| page(n, 500)).collect();
+    let t = rig.start(id, None, version, Op::Send { content: "sum it up".into(), files: document(&pages) }).await.unwrap();
+    server.next().await.notes("notes 1").await;
+    let last = server.next().await;
+    *rig.app.chats.service.lock().unwrap() = Some(cloud::Service { key_ref: "ref-2".into(), api_key: "sk-another".into(), ..service(format!("http://{}", other.addr)) });
+    last.notes("notes 2").await;
+    let done = rig.done(&t["request"]).await;
+    // two parts have left this PC, so the page must not say that nothing did
+    assert_eq!((&done["error"]["code"], &done["status"], &done["sent"]), (&json!("chat_service_changed"), &json!("failed"), &json!(true)));
+    server.nobody_comes().await;
+    other.nobody_comes().await;
+}
+
 /// The page decided by an estimate, or the model was changed since: what fits after all needs no notes.
 #[tokio::test]
 async fn a_document_that_fits_is_read_at_once() {

@@ -444,8 +444,8 @@ impl Reply {
     }
 
     /// Reads a document in parts and puts the notes on them into the question, as a text file. A text that needs no parts goes in as it is.
-    /// `chat://delta` says which part is read. Dropping this drops the request that is out.
-    async fn digest(&self, path: &mut RequestPath) -> Result<(), End> {
+    /// `chat://delta` says which part is read. Dropping this drops the request that is out. The answer is whether it was read in parts.
+    async fn digest(&self, path: &mut RequestPath) -> Result<bool, End> {
         let own = self.own.clone();
         let mut whole = path.clone();
         let last = path.messages.last_mut().expect("the question");
@@ -479,7 +479,7 @@ impl Reply {
         };
         if let Some(text) = notes.at_once() {
             put(&name, &text);
-            return Ok(());
+            return Ok(false);
         }
         let instruction = format!("{PART}{question}");
         loop {
@@ -498,16 +498,14 @@ impl Reply {
             }
             if let Some(notes) = notes.answered(&answers).map_err(space)? {
                 put(&format!("notes on all of {name}"), &notes);
-                return Ok(());
+                return Ok(true);
             }
         }
     }
 
     /// Builds the request and sends it once. Dropping this at any point drops the request with it.
-    async fn open(&self, mut path: RequestPath) -> Result<reqwest::Response, End> {
-        if path.messages.last().is_some_and(is_digest) {
-            self.digest(&mut path).await?;
-        }
+    async fn open(&mut self, mut path: RequestPath) -> Result<reqwest::Response, End> {
+        let in_parts = path.messages.last().is_some_and(is_digest) && self.digest(&mut path).await?;
         let (name, images) = match &self.route {
             Route::Local(inst) => {
                 let pictures = path.messages.iter().flat_map(|m| &m.files).any(is_image);
@@ -525,6 +523,11 @@ impl Reply {
         let list = taking_turns(&list, images, &name).map_err(|r| End { status: Status::Refused, error: Some(UiErr::of(r.coded())) })?;
         #[cfg(test)]
         self.app.cross_test_gate("chats.after_history").await;
+        if in_parts {
+            // Reading took its time, and the service or the model may be another one by now: the notes and the conversation go only to
+            // the one that was chosen. Nothing waits between this and the sending.
+            self.route = route(&self.app, &self.target).await.map_err(|e| End::failed(UiErr::of(e)))?;
+        }
         let params = self.own.params(&self.app);
         let body = match &self.route {
             Route::Local(inst) => {
