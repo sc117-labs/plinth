@@ -49,6 +49,8 @@ for (const l of ['zh-CN', 'en']) for (const v of ['light', 'dark']) {
   await page.click('#chat-assistant');
   await page.click('#chat-assistants [data-action="assistants-open"]');
   await page.click('[data-action="assistant-default"][data-id="a1"]');
+  const cards = await page.evaluate(() => { const d = document.querySelector('#dlg-assistants').getBoundingClientRect(); return [...document.querySelectorAll('.assistant-card')].map((c) => { const r = c.querySelector('.assistant-tools').getBoundingClientRect(); return { top: Math.round(c.getBoundingClientRect().top), tools: Math.round(r.top), seen: r.bottom <= d.bottom, fits: c.scrollWidth <= c.clientWidth }; }); });
+  for (const c of cards) assert(c.seen && c.fits && c.tools === cards.find((o) => o.top === c.top).tools, `two rows are seen whole, with their buttons in a line: ${JSON.stringify(cards)}`);
   await shot('5-library');
   await page.click('[data-action="assistant-edit"][data-id="a0"]');
   await page.setInputFiles('#assistant-file', { name: 'wide.png', mimeType: 'image/png', buffer: Buffer.from(await page.evaluate(RED), 'base64') });
@@ -83,6 +85,16 @@ for (const l of ['zh-CN', 'en']) for (const v of ['light', 'dark']) {
   await page.waitForTimeout(400);
   await page.evaluate(() => chats.start(false));
   await shot('10-narrow-new-chat');
+  await page.evaluate(async () => { fake.seed({ title: 'Long', target: { kind: 'local', model: instanceFixture.library_id, instance_alias: instanceFixture.alias }, turns: [['one', 'a'], ['two', 'b', { usage: { total_tokens: 30000 } }]] }); await chats.open([...fake.conversations.keys()].at(-1)); });
+  await page.waitForSelector('[data-action="chat-compact"]');
+  assert(await page.evaluate(() => { const b = document.querySelector('.chat-space [data-action="chat-compact"]'), r = b.getBoundingClientRect(), c = document.querySelector('.chat-card').getBoundingClientRect(); return r.right <= c.right && b.scrollWidth <= b.clientWidth && b.scrollHeight <= b.clientHeight; }), 'the button to summarize is whole');
+  await shot('10-narrow-summary');
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await page.evaluate(async () => { const a = await import('/js/screens/chat/assistants.js'); await a.save((all) => { all.assistants[1].model = { kind: 'local', model: 'Qwen/Qwen3.5-9B-Q4_K_M.gguf' }; }); });
+  await page.click('#chat-assistant');
+  await page.click('#chat-assistants [data-action="assistant-use"][data-id="a0"]');
+  await page.waitForSelector('#toasts .toast');
+  await shot('11-model-off');
   u.done();
   await u.browser.close();
 }

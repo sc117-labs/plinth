@@ -137,3 +137,25 @@ test('a slash opens the phrases at the beginning or after a space only', () => {
   assistants.lib.snippets.push({ id: 'x', title: 'Brief', text: '' }, { id: 'y', title: 'Not brief', text: '' });
   assert.deepEqual(assistants.matching('brief').map((s) => s.id), ['x', 'y', 's'], 'the title before the text');
 });
+
+test('the first page shows the assistant that is chosen, and the examples only without one', async () => {
+  const page = () => $('.chat-empty').textContent;
+  assert.match(page(), /Say something.*Introduce yourself/s);
+  await assistants.save((all) => { all.assistants[1].system_prompt = 'First line.\nSecond line.'; });
+  await act('assistant-use', button('t'));
+  assert.match(page(), /Translate\s*First line\./);
+  assert.doesNotMatch(page(), /Second line|Say something|Introduce yourself|Enter sends/);
+  await act('assistant-use', button('plain'));
+  assert.match(page(), /Introduce yourself/);
+});
+
+test('a conversation keeps its model when that of the assistant does not run, and it is said; nothing is started', async () => {
+  const c = await h.open([['q', 'a']]), before = structuredClone(c.target);
+  const said = () => document.querySelector('#toasts').textContent;
+  await assistants.save((all) => { all.assistants[1].model = { kind: 'local', model: 'org/Other-9B' }; all.assistants[2].model = { kind: 'local', model: before.model }; });
+  await act('assistant-use', button('c'));
+  assert.doesNotMatch(said(), /is not running/, 'the one it has');
+  await act('assistant-use', button('t'));
+  assert.match(said(), /Other-9B, meant for 'Translate', is not running\. The current model stays/);
+  assert.deepEqual([c.target, c.settings.assistant.id, h.calls('instance_start').length + h.calls('prepare_run').length], [before, 't', 0]);
+});

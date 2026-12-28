@@ -87,10 +87,11 @@ function pickFor(model) {
   return model?.kind === 'service' && service.state === 'ready' && service.host === model.host ? servicePick(model.model) : null;
 }
 /** Lets a conversation use the model of an assistant that was chosen for it. Nothing is started by it: a new conversation then says that the
- *  model does not run, with the button. One that exists keeps what it has when the model does not run, for the backend takes only that. */
+ *  model does not run, with the button. One that exists keeps what it has when the model does not run, for the backend takes only that. False when
+ *  another model than this one stays. */
 export function useModel(v, model) {
-  const pick = pickFor(model);
-  if (!pick || (v.cid != null && pick.kind === 'local' && pick.model !== runningId())) return undefined;
+  const pick = pickFor(model), now = targetOf(v);
+  if (!pick || (v.cid != null && pick.kind === 'local' && pick.model !== runningId())) return now?.kind === model.kind && now.model === model.model && now.host === model.host;
   forgetWant(v);
   v.choices++;
   return choose(v, pick);

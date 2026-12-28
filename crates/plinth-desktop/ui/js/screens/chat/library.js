@@ -2,7 +2,7 @@
 // phrases are kept (`#dlg-assistants`). assistants.js has what is saved; what is being written is here.
 //
 // A draft stays until it is saved or given up: through a save that fails, a look at another assistant, and closing the window.
-import { $, esc, ico, bad, errParts, openDlg, closeDlg } from '../../util.js';
+import { $, esc, ico, bad, errParts, openDlg, closeDlg, toast } from '../../util.js';
 import { S } from '../../store.js';
 import { t, th, ta } from '../../i18n.js';
 import { composing } from '../../compose.js';
@@ -31,8 +31,11 @@ const matches = (a, words) => !words || `${nameOf(a)}\n${a.system_prompt || ''}`
 const chosenId = (v) => chats.settingsOf(v).assistant?.id ?? null;
 async function use(v, a) {
   const done = chats.assist(v, a);
-  if (a.model) targets.useModel(v, a.model);
+  const kept = a.model && targets.useModel(v, a.model) === false;
   await done;
+  if (!kept || S.chat !== v) return;
+  const { kind, model, host } = a.model, name = nameOf(a);
+  toast(kind === 'local' ? t('chats.model_not_running', { name, model: targets.onDisk(a.model)?.name || model.split('/').at(-1).replace(/\.gguf$/i, '') }) : t('chats.model_not_set_up', { name, model, host }), 'info');
 }
 /** The first page of a new conversation: the plain one, those used last, and the way to all of them. */
 export function rowHtml(v) {
@@ -41,6 +44,13 @@ export function rowHtml(v) {
   if (own && !first.includes(own)) first.splice(1, 0, own);
   const item = (a) => `<button type="button" class="assistant-pick" data-action="assistant-use" data-id="${esc(a.id)}" aria-pressed="${a.id === now}">${coverHtml(a.cover, 'small')}<span>${esc(nameOf(a))}</span></button>`;
   return `<div class="assistant-row" role="group" aria-label="${ta('chats.assistants')}">${first.filter(Boolean).slice(0, 5).map(item).join('')}<button type="button" class="assistant-pick" data-action="assistants-open"><span class="cover small all" aria-hidden="true">${ico('assets')}</span><span>${t('chats.all_assistants')}</span></button></div>`;
+}
+/** What the first page says about the one that is chosen: its name, and how the prompt begins. Nothing for the plain one. */
+export function introHtml(v) {
+  const { assistant: own, system_prompt } = chats.settingsOf(v), a = own && find(own.id);
+  if (!own || own.id === PLAIN) return '';
+  const line = system_prompt?.trim().split('\n')[0];
+  return `<p class="t-item">${esc(a ? nameOf(a) : own.name?.trim() || t('chats.unnamed_assistant'))}</p>${line ? `<p class="t-meta assistant-line">${esc(line)}</p>` : ''}`;
 }
 /** Who a conversation is with, in its title; the plain one too, for it can be changed there. */
 export function titleHtml(v) {
@@ -87,7 +97,7 @@ function cardHtml(a) {
   const marks = `${usual ? `<span>${ico('check', true)}${t('chats.is_default')}</span>` : ''}${drafts.has(a.id) ? `<span>${ico('edit', true)}${t('chats.has_draft')}</span>` : ''}`;
   return `<li class="assistant-card"><button type="button" class="assistant-open" data-action="assistant-edit" ${data} aria-label="${ta('chats.edit_assistant', { name })}">${coverHtml(a.cover)}<span class="assistant-name">${esc(name)}</span><span class="assistant-text">${esc(text)}</span></button>
     <p class="assistant-marks">${marks}</p>
-    <div class="assistant-tools"><button type="button" class="btn btn-outline sm" data-action="assistant-begin" ${data}>${t(L.into ? 'chats.use_here' : 'chats.use_assistant')}</button><span class="grow"></span>${usual ? '' : iconButton('assistant-default', 'pin', ta('chats.make_default'), data)}${iconButton('assistant-copy', 'copy', ta('chats.copy_assistant'), data)}${a.id === PLAIN ? '' : iconButton('assistant-delete', 'trash', ta('chats.delete'), data)}</div></li>`;
+    <div class="assistant-tools"><button type="button" class="btn btn-outline sm" data-action="assistant-begin" ${data}>${t(L.into ? 'chats.use_here' : 'chats.use_assistant')}</button><span class="grow"></span>${iconButton('assistant-edit', 'edit', ta('chats.edit_assistant', { name }), data)}${usual ? '' : iconButton('assistant-default', 'pin', ta('chats.make_default'), data)}${iconButton('assistant-copy', 'copy', ta('chats.copy_assistant'), data)}${a.id === PLAIN ? '' : iconButton('assistant-delete', 'trash', ta('chats.delete'), data)}</div></li>`;
 }
 function listHtml() {
   const words = L.find.trim().toLowerCase(), all = lib.assistants.filter((a) => matches(a, words));

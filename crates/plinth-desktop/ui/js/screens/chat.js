@@ -426,6 +426,10 @@ function sendHtml(c) {
   const locked = attachBlocked(c);
   return `<button class="btn btn-primary" id="chat-send" data-action="chat-send" ${sendable(c) && !locked ? '' : 'aria-disabled="true"'} ${locked ? 'disabled' : ''}>${ico('send', true)}${t('common.send')}</button>`;
 }
+/** What the empty field says; in a narrow window there is no room for the keys. */
+const narrow = typeof matchMedia === 'function' ? matchMedia('(max-width: 520px)') : null;
+const hint = () => t(narrow?.matches ? 'chats.type_here' : 'chat.type_here_enter_sends_shift');
+narrow?.addEventListener?.('change', () => { const field = $('#chat-in'); if (field) field.placeholder = hint(); });
 /** The composer's own row: the attach button, the preview chips, the refusal in words, and the field. It stays on the page while
  *  replies come and go, so what is typed, and how far an input method has got with it, is never in the way of a redraw. */
 function composerHtml(c) {
@@ -434,7 +438,7 @@ function composerHtml(c) {
       <input type="file" id="chat-file" hidden multiple accept="${esc(ACCEPT)}">
       <button type="button" class="icon-btn" data-action="chat-attach" aria-label="${ta('chat.attach_a_file')}" title="${ta('chat.attach_a_file')}">${ico('attach')}</button>
       <span class="chat-part" id="chat-part-snippets">${snippets.buttonHtml()}</span>
-      <textarea class="input" id="chat-in" rows="2" placeholder="${ta('chat.type_here_enter_sends_shift')}" aria-label="${ta('common.type_a_message')}">${esc(c.draft ?? '')}</textarea>
+      <textarea class="input" id="chat-in" rows="2" placeholder="${esc(hint())}" aria-label="${ta('common.type_a_message')}">${esc(c.draft ?? '')}</textarea>
       <span class="chat-part" id="chat-part-send">${sendHtml(c)}</span>
     </div>
     <div class="chat-space" id="chat-space">${spaceHtml(c)}</div>`;
@@ -504,8 +508,8 @@ const temporaryHtml = (c) => (c.temporary ? `<p class="chat-temporary">${ico('cl
 
 const emptyHtml = (c) => (c.loaded === false
   ? `<div class="chat-empty"><p class="t-meta" role="status">${c.loadError ? '' : t('chats.loading_one')}</p></div>`
-  : `<div class="chat-empty">${library.rowHtml(c)}<p class="t-item">${t('chat.say_something')}</p><p class="t-meta">${t('chat.type_here_enter_sends_shift')}</p>
-      <div class="chips">${SUGGEST.map((s, j) => `<button class="btn btn-pebble sm" id="chat-example-${j}" data-action="chat-suggest" data-text="${esc(s)}" ${sendable(c) && !attachBlocked(c) ? '' : 'disabled'}>${t('chat.example_' + j)}</button>`).join('')}</div></div>`);
+  : `<div class="chat-empty">${library.rowHtml(c)}${library.introHtml(c) || `<p class="t-item">${t('chat.say_something')}</p>
+      <div class="chips">${SUGGEST.map((s, j) => `<button class="btn btn-pebble sm" id="chat-example-${j}" data-action="chat-suggest" data-text="${esc(s)}" ${sendable(c) && !attachBlocked(c) ? '' : 'disabled'}>${t('chat.example_' + j)}</button>`).join('')}</div>`}</div>`);
 
 /** The parts that are drawn again as a whole, when they are not what they were. The conversation, the composer's field and the
  *  search field are not among them: those are patched, or left alone. */
