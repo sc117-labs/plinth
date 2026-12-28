@@ -533,6 +533,7 @@ codes! {
     ChatGatewayDown = "chat_gateway_down" [] WhatWhy;
     ChatNotReady = "chat_not_ready" [] WhatWhy;
     ChatFailed = "chat_failed" ["status"] WhatWhy;
+    ChatEngineRefused = "chat_engine_refused" ["status", "said"] WhatWhy;
     ChatInterrupted = "chat_interrupted" [] WhatWhy;
     ChatNoLocalToken = "chat_no_local_token" [] WhatWhy;
     // Attachments in the in-app chat (0.1.7): the composer refuses these before a request is sent, and the

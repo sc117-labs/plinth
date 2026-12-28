@@ -1691,6 +1691,8 @@
   "msg.chat_compacting.why": "等它完成，或先停止它",
   "msg.chat_failed.what": "这次对话没有成功",
   "msg.chat_failed.why": "接口返回了 {status}",
+  "msg.chat_engine_refused.what": "引擎没有接受这次请求",
+  "msg.chat_engine_refused.why": "引擎的回应（{status}）：{said}",
   "msg.chat_gateway_down.what": "连不上统一接口",
   "msg.chat_gateway_down.why": "应用内部的统一接口没有回应。到“监控”页的“日志”标签看看接口是否在监听",
   "msg.chat_import_damaged.what": "这个文件损坏了，或被改动过",

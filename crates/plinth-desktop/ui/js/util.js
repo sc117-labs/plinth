@@ -187,8 +187,10 @@ export function errorBlock(e, actions = {}) {
     return `<button class="btn ${i === 0 ? 'btn-primary' : 'btn-outline'} sm" data-action="${esc(action)}">${esc(n.key ? t(n.key) : n.label)}</button>`;
   }).join('');
   // Every error can be reported in one click: the issue page opens pre-filled (see screens/feedback.js).
-  const code = e.code ? JSON.stringify({ code: e.code, params: e.params || {} }) : '';
-  const report = e.noReport ? '' : `<button class="btn btn-ghost sm" data-action="report-issue" data-what="${esc(what)}" data-why="${esc(why)}" data-code="${esc(code)}" data-step="${esc(e.step || '')}">${ico('feedback', true)}${t('common.report_this_problem')}</button>`;
+  // What an engine or a service said (`said`) can have words of the conversation in it, so it is not put into a public issue.
+  const { said, ...params } = e.params || {};
+  const code = e.code ? JSON.stringify({ code: e.code, params: said == null ? params : { ...params, said: '…' } }) : '';
+  const report = e.noReport ? '' : `<button class="btn btn-ghost sm" data-action="report-issue" data-what="${esc(what)}" data-why="${esc(said == null ? why : '')}" data-code="${esc(code)}" data-step="${esc(e.step || '')}">${ico('feedback', true)}${t('common.report_this_problem')}</button>`;
   return `<div class="err-block" role="alert">${ico('error')}<div class="grow"><p class="t-item">${esc(what)}</p>${why ? `<p class="t-meta">${esc(why)}</p>` : ''}${next || report ? `<div class="chips">${next}${report}</div>` : ''}</div></div>`;
 }
 

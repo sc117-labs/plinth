@@ -103,7 +103,7 @@ impl Rig {
 
     /// Writes exchanges into the store as they would be after their turns. An answer of `None` failed before it said a word.
     /// Gives the ids of the questions and the answers, and the version.
-    async fn fill(&self, id: ConversationId, mut parent: Option<MessageId>, list: &[(&str, Option<&str>)]) -> (Vec<(MessageId, MessageId)>, i64) {
+    pub(super) async fn fill(&self, id: ConversationId, mut parent: Option<MessageId>, list: &[(&str, Option<&str>)]) -> (Vec<(MessageId, MessageId)>, i64) {
         let store = self.store_of(id).await;
         let mut version = store.get(id).unwrap().version;
         let mut ids = Vec::new();
@@ -122,12 +122,12 @@ impl Rig {
         self.app.chats.of(id).await.unwrap()
     }
 
-    async fn compact(&self, id: ConversationId, leaf: MessageId, version: i64, draft: u64) -> Result<Value, Coded> {
+    pub(super) async fn compact(&self, id: ConversationId, leaf: MessageId, version: i64, draft: u64) -> Result<Value, Coded> {
         compact::start(&self.app, self.page.clone(), id, leaf, version, draft).await
     }
 
     /// The last event of a summary, and the progress before it as (pass, part, parts).
-    async fn compacted(&mut self, request: &Value) -> (Value, Vec<(i64, i64, i64)>) {
+    pub(super) async fn compacted(&mut self, request: &Value) -> (Value, Vec<(i64, i64, i64)>) {
         let mut steps = Vec::new();
         loop {
             let (name, v) = self.event().await;
@@ -150,7 +150,7 @@ impl Rig {
 }
 
 impl Conn {
-    async fn notes(mut self, text: &str) {
+    pub(super) async fn notes(mut self, text: &str) {
         self.begin().await;
         self.say(json!({ "content": text })).await;
         self.end("stop").await;
@@ -498,7 +498,7 @@ async fn an_answer_that_is_no_summary_leaves_nothing_and_says_why() {
     rig.run_local(&server, "llama_cpp");
     rig.local_context(65_536);
     let version = cmds::set_target(&rig.app, id, Pick::Local {}).await.unwrap()["version"].as_i64().unwrap();
-    for (status, body, want) in [("500 Oops", echo.to_string(), "chat_failed"), ("200 OK", data(json!({ "error": { "message": echo } })), "chat_failed")] {
+    for (status, body, want) in [("500 Oops", echo.to_string(), "chat_engine_refused"), ("200 OK", data(json!({ "error": { "message": echo } })), "chat_engine_refused")] {
         let t = rig.compact(id, ids[2].1, version, 0).await.unwrap();
         server.next_local().await.answer(status, &body).await;
         assert_eq!(rig.compacted(&t["request"]).await.0["error"]["code"], want);
@@ -805,7 +805,7 @@ async fn conversations_of_a_newer_plinth_are_not_summarized() {
 async fn a_temporary_conversation_can_be_summarized_too() {
     let (mut rig, server) = (rig(), Server::new().await);
     rig.use_service(format!("http://{}", server.addr));
-    let c = cmds::create(&rig.app, CreateReq { title: "".into(), target: pick(None), temporary: true }).await.unwrap();
+    let c = cmds::create(&rig.app, CreateReq { title: "".into(), target: pick(None), temporary: true, settings: None }).await.unwrap();
     let id = ConversationId(c["id"].as_i64().unwrap());
     let (ids, version) = rig.fill(id, None, &[("q1", Some("a1")), ("q2", Some("a2"))]).await;
     let t = rig.compact(id, ids[1].1, version, 0).await.unwrap();

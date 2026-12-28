@@ -157,13 +157,14 @@ are the host's, and an unknown field is refused. An error is the coded JSON of e
 | Command | `req` | Answer |
 | --- | --- | --- |
 | `chats_status` | `{ retry? }` | `{ state: "ready", read_only, preserved, interrupted, upgraded }` or `{ state: "failed", error }`. The first call opens the store and can take a while; `retry` opens it again after a failure |
-| `chats_create` | `{ title?, target?, temporary? }` | a conversation |
-| `chats_list` | `{ after?, limit? }` | `{ items: [conversation], next }`; `next` is the `after` of the next page, or null |
+| `chats_create` | `{ title?, target?, temporary?, settings? }` | a conversation |
+| `chats_list` | `{ after?, limit? }` | `{ items: [conversation], next }`, without the `settings` of each; `next` is the `after` of the next page, or null |
 | `chats_search` | `{ query, after?, limit? }` | `{ items: [{ conversation, message, excerpt }], next }` |
 | `chats_get` | `{ id }` | `{ conversation, messages, summary, running, compacting }`: the branch the conversation stands on, each message with its `siblings`; `summary` is `{ covers_to, content, model, created_at }` or null; `running` is `{ request, reply }` or null; `compacting` is the request of `chats_compact` or null |
 | `chats_file` | `{ id, hash }` | the bytes of a saved attachment (`ArrayBuffer`) |
 | `chats_rename`, `chats_pin` | `{ id, title }`, `{ id, pinned }` | `{ version }` |
 | `chats_set_target` | `{ id, target }` | `{ version, target }` |
+| `chats_set_settings` | `{ id, settings }` | `{ version }`. Replaces the whole `settings` |
 | `chats_delete`, `chats_undo_delete` | `{ id }` | `{ undo_ms }`, the conversation |
 | `chats_delete_message` | `{ id, message }` | `{ deletion, messages, version, current_leaf, undo_ms }`; `messages` is how many went |
 | `chats_undo_delete_message` | `{ id, deletion }` | the conversation |
@@ -213,6 +214,14 @@ are the host's, and an unknown field is refused. An error is the coded JSON of e
 - `chats://compact` carries `id` (the request) and `conversation`. While `done` is false: `pass`, `part` and `parts`, before each request.
   The last one has `done: true`, `sent`, and either the new `version` (the notes are saved), `cancelled` or `error`. It never mixes
   with `chat://delta`.
+- `settings` of a conversation is `{ system_prompt?, params, assistant? }`. `params` has `max_tokens`, `thinking`, `temperature`, `top_p`,
+  `top_k` and `min_p`, each only when the user filled it in; what is not there is not sent, and the engine or the service uses its own
+  default. `assistant` is `{ id, name }` and only shown. `thinking` is not sent to a cloud service. A conversation without `params` is
+  from before there were any and goes on with `chat` of the settings. The next request takes what is saved then, also to answer again or
+  to go on with a reply.
+- The system prompt and the notes of a summary are one system message, the prompt first. The prompt is not summarized.
+- `chat_engine_refused` and the errors of a service have in `said` what the engine or the service said. That can have words of the
+  conversation in it: it is shown, and goes neither into the log nor into a report.
 - `chats_compact` sends the earlier messages to the target of the conversation; the line beside the composer that names the host covers it.
   It needs a complete answer to the last question and something before it, and no attachments in the messages that no notes
   stand for yet. An answer that was cut off for its length (`finish_reason: "length"`) counts as complete: it stays as it is and can

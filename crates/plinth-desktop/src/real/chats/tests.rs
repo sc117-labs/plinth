@@ -2,6 +2,7 @@
 //! is in a folder of its own.
 
 mod compact;
+mod own;
 mod tls;
 
 use super::{
@@ -175,7 +176,7 @@ pub(in crate::real) async fn local_turn(app: &Arc<App>, content: &str, files: Ve
     let (tx, mut events) = unbounded_channel();
     let page = Page { emit: Arc::new(move |_, v| drop(tx.send(v))), log: Arc::new(|l| eprintln!("{l}")) };
     let begun = async {
-        let c = cmds::create(app, CreateReq { title: "".into(), target: Some(Pick::Local {}), temporary: true }).await?;
+        let c = cmds::create(app, CreateReq { title: "".into(), target: Some(Pick::Local {}), temporary: true, settings: None }).await?;
         let op = Op::Send { content: content.into(), files };
         turn::start(app, page, Ask { conversation: ConversationId(c["id"].as_i64().unwrap()), parent: None, version: c["version"].as_i64().unwrap(), op }).await
     };
@@ -228,7 +229,7 @@ impl Rig {
     }
 
     async fn create(&self, target: Option<Pick>) -> (ConversationId, i64) {
-        let c = cmds::create(&self.app, CreateReq { title: "t".into(), target, temporary: false }).await.unwrap();
+        let c = cmds::create(&self.app, CreateReq { title: "t".into(), target, temporary: false, settings: None }).await.unwrap();
         (ConversationId(c["id"].as_i64().unwrap()), c["version"].as_i64().unwrap())
     }
 
@@ -949,7 +950,7 @@ async fn a_local_turn_goes_through_the_gateway_with_its_own_settings() {
     let mut conn = server.next_local().await;
     assert!(conn.head.starts_with("POST /v1/chat/completions ") && conn.head.contains(plinth_runtime::local_peer::PROOF_HEADER));
     assert!(!conn.head.to_ascii_lowercase().contains("authorization"));
-    assert_eq!((&conn.body["model"], &conn.body["chat_template_kwargs"]["enable_thinking"]), (&json!("m"), &json!(true)));
+    assert_eq!((&conn.body["model"], conn.body.get("chat_template_kwargs")), (&json!("m"), None));
     conn.begin().await;
     conn.say(json!({ "content": "A cut " })).await;
     assert_eq!(rig.event().await.1["tokens"], 1);
@@ -1050,7 +1051,7 @@ async fn a_model_that_was_replaced_after_the_history_was_read_does_not_get_it() 
 #[tokio::test]
 async fn another_service_does_not_get_a_conversation_chosen_for_the_first() {
     let (rig, first, second) = (rig(), Server::new().await, Server::new().await);
-    let none = CreateReq { title: "".into(), target: pick(None), temporary: false };
+    let none = CreateReq { title: "".into(), target: pick(None), temporary: false, settings: None };
     assert_eq!(code(cmds::create(&rig.app, none).await), Code::ChatServiceMissing);
     rig.use_service(format!("http://{}", first.addr));
     let (id, version) = rig.create(pick(Some("picked"))).await;
@@ -1417,7 +1418,7 @@ async fn closing_saves_the_last_words_and_sends_nothing_more() {
 async fn temporary_conversations_outlive_an_update_that_was_not_installed_but_not_plinth() {
     let (mut rig, server) = (rig(), Server::new().await);
     rig.use_service(format!("http://{}", server.addr));
-    let c = cmds::create(&rig.app, CreateReq { title: "".into(), target: pick(None), temporary: true }).await.unwrap();
+    let c = cmds::create(&rig.app, CreateReq { title: "".into(), target: pick(None), temporary: true, settings: None }).await.unwrap();
     let id = ConversationId(c["id"].as_i64().unwrap());
     let t = rig.send(id, None, c["version"].as_i64().unwrap(), "between us").await;
     let mut conn = server.next().await;
@@ -1492,7 +1493,7 @@ async fn a_temporary_conversation_stays_off_the_disk() {
     let (mut rig, server) = (rig(), Server::new().await);
     rig.use_service(format!("http://{}", server.addr));
     assert_eq!(code(rig.app.chats.of(ConversationId(TEMPORARY_FROM + 5)).await), Code::ChatNotFound);
-    let c = cmds::create(&rig.app, CreateReq { title: "".into(), target: pick(None), temporary: true }).await.unwrap();
+    let c = cmds::create(&rig.app, CreateReq { title: "".into(), target: pick(None), temporary: true, settings: None }).await.unwrap();
     let id = ConversationId(c["id"].as_i64().unwrap());
     assert!(id.0 >= TEMPORARY_FROM && c["temporary"] == true, "the id says which store it is in");
     let t = rig.send(id, None, c["version"].as_i64().unwrap(), "between us").await;

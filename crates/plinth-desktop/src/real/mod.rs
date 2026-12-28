@@ -299,6 +299,7 @@ pub fn run() {
             chats::cmds::chats_rename,
             chats::cmds::chats_pin,
             chats::cmds::chats_set_target,
+            chats::cmds::chats_set_settings,
             chats::cmds::chats_delete,
             chats::cmds::chats_undo_delete,
             chats::cmds::chats_delete_message,

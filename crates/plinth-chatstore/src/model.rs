@@ -346,7 +346,7 @@ pub struct TurnRequest {
     pub op: TurnOp,
 }
 
-/// A turn that is saved. `request` and `target` are what they were in the transaction that saved it: send exactly these.
+/// A turn that is saved. `request`, `target` and `settings` are what they were in the transaction that saved it: send exactly these.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Turn {
     pub version: i64,
@@ -356,6 +356,7 @@ pub struct Turn {
     pub reply: MessageId,
     pub request: RequestPath,
     pub target: Target,
+    pub settings: Value,
 }
 
 /// How a reply ended.

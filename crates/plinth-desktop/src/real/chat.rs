@@ -3,6 +3,7 @@
 //! runs a reply from it.
 
 use super::{
+    chats::own::Params,
     errors::{ui, UiErr, GO_LAUNCH, OPEN_LOGS, RETRY},
     library,
     state::{App, Instance},
@@ -118,21 +119,18 @@ pub async fn run_vision(app: &Arc<App>, inst: &Instance, requested: bool) -> Run
 
 /// The body of the chat request. Split out so a test can check it without a model.
 ///
-/// `max_tokens` is only sent when the chat settings name a number: empty means no limit from Plinth, and the engine writes
-/// until the model's context is full (it then stops with `finish_reason: "length"` like any truncation, which is why the
-/// setting exists at all). `enable_thinking` is on unless the setting says otherwise — a model whose chat template has no such
-/// switch ignores it, and a reasoning model answers better with its thinking shown (it is streamed separately and shown as
-/// quiet text above the answer, never mixed into the reply).
-pub(super) fn chat_body(alias: &str, messages: &[Value], s: &plinth_runtime::settings::ChatSettings) -> Value {
+/// What the user has not filled in is not sent, so the engine's own default stands: without `max_tokens` it writes until the
+/// model's context is full, without `enable_thinking` the chat template decides. A template without that switch ignores it.
+pub(super) fn chat_body(alias: &str, messages: &[Value], params: &Params) -> Value {
     let mut body = json!({
         "model": alias,
         "messages": messages,
         "stream": true,
         "stream_options": { "include_usage": true },
-        "chat_template_kwargs": { "enable_thinking": s.thinking.unwrap_or(true) },
     });
-    if let Some(n) = s.max_tokens {
-        body["max_tokens"] = json!(n);
+    params.put(&mut body);
+    if let Some(on) = params.thinking {
+        body["chat_template_kwargs"] = json!({ "enable_thinking": on });
     }
     body
 }
@@ -323,8 +321,26 @@ pub(super) async fn open_local(app: &Arc<App>, inst: &Instance, body: &Value, ha
     }
     let code = resp.status();
     let text = resp.text().await.unwrap_or_default();
-    log(format!("The chat request returned {code}: {text}"));
-    Err(if code.as_u16() == 503 { ui(Code::ChatNotReady, &[], &[RETRY, OPEN_LOGS]) } else { ui(Code::ChatFailed, &[("status", json!(code.as_u16()))], &[RETRY, OPEN_LOGS]) })
+    // the words can have the conversation in them: they are shown, but the log goes into reports
+    log(format!("The chat request returned {code}"));
+    if code.as_u16() == 503 {
+        return Err(ui(Code::ChatNotReady, &[], &[RETRY, OPEN_LOGS]));
+    }
+    Err(refused(code.as_u16().into(), serde_json::from_str::<Value>(&text).map_or(Some(text), |v| said(&v))))
+}
+
+/// The sentence in an error answer, in the shapes engines and services use.
+pub(super) fn said(v: &Value) -> Option<String> {
+    ["/error/message", "/error", "/message", "/detail"].iter().find_map(|p| v.pointer(p)?.as_str()).map(str::to_string)
+}
+
+/// An engine that does not take a request says why, for example which parameter it does not know.
+pub(super) fn refused(status: u64, said: Option<String>) -> UiErr {
+    let said: String = said.unwrap_or_default().trim().chars().take(2000).collect();
+    if said.is_empty() {
+        return ui(Code::ChatFailed, &[("status", json!(status))], &[RETRY, OPEN_LOGS]);
+    }
+    ui(Code::ChatEngineRefused, &[("status", json!(status)), ("said", json!(said))], &[RETRY])
 }
 
 /// The `data:` lines of a stream, whole ones only: a line, or a letter, that is cut by the end of a chunk waits for the next.
@@ -352,7 +368,6 @@ impl SseLines {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use plinth_runtime::settings::ChatSettings;
 
     #[test]
     fn reply_usage_keeps_split_frames_and_marks_missing_counts() {
@@ -404,26 +419,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let _ = send(&App::for_test(dir.path()), &origin, &Instance::stopped(), Some(&token), &body, &AtomicBool::new(false)).await;
         assert!(listener.accept().is_ok(), "a token must make the request go out");
-    }
-
-    /// Row 41: no number means no limit from Plinth; a number is sent as `max_tokens`. Row 42: thinking is on by default and
-    /// follows the switch when it is set.
-    #[test]
-    fn the_reply_length_is_left_out_unless_a_number_is_set_and_thinking_is_on_by_default() {
-        let dflt = ChatSettings::default();
-        let b = chat_body("m", &[json!({ "role": "user", "content": "hi" })], &dflt);
-        assert!(b.get("max_tokens").is_none(), "empty means the engine stops at the end of its context: {b}");
-        assert_eq!(b["chat_template_kwargs"]["enable_thinking"], true, "thinking is asked for unless switched off");
-        assert_eq!((b["stream"].clone(), b["model"].clone()), (json!(true), json!("m")), "the rest of the request is as before");
-        assert_eq!(b["stream_options"]["include_usage"], true);
-
-        let set = ChatSettings { max_tokens: Some(4096), thinking: Some(false) };
-        let b = chat_body("m", &[], &set);
-        assert_eq!(b["max_tokens"], 4096);
-        assert_eq!(b["chat_template_kwargs"]["enable_thinking"], false);
-
-        let on = ChatSettings { max_tokens: Some(1), thinking: Some(true) };
-        assert_eq!(chat_body("m", &[], &on)["chat_template_kwargs"]["enable_thinking"], true);
     }
 
     #[test]

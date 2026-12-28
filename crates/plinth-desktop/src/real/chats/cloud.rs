@@ -3,6 +3,7 @@
 //! No redirect is followed, so the key never goes to another host, and nothing is sent twice by itself.
 
 use super::super::{
+    chat,
     byok::NoService,
     errors::{coded, parse_proxy},
 };
@@ -167,7 +168,7 @@ async fn accepted(answer: Response, service: &Service) -> Result<Response, Coded
     let bytes = read(answer, ERROR_BYTES).await.unwrap_or_default();
     let text = String::from_utf8_lossy(&bytes);
     let (said, kind) = match serde_json::from_slice::<Value>(&bytes) {
-        Ok(v) => (said(&v).unwrap_or_else(|| v.to_string()), v["error"]["code"].as_str().unwrap_or_default().to_string()),
+        Ok(v) => (chat::said(&v).unwrap_or_else(|| v.to_string()), v["error"]["code"].as_str().unwrap_or_default().to_string()),
         Err(_) => (text.to_string(), String::new()),
     };
     let said = clean(&said, service).unwrap_or_else(|| status.to_string());
@@ -184,18 +185,13 @@ async fn accepted(answer: Response, service: &Service) -> Result<Response, Coded
 
 /// An error in an answer with a good status: inside a stream, or instead of a list.
 pub(super) fn stream_error(v: &Value, service: &Service) -> Coded {
-    let said = said(v).and_then(|s| clean(&s, service)).or_else(|| clean(&v["error"].to_string(), service)).unwrap_or_default();
+    let said = chat::said(v).and_then(|s| clean(&s, service)).or_else(|| clean(&v["error"].to_string(), service)).unwrap_or_default();
     let code = if too_long(&said, v["error"]["code"].as_str().unwrap_or_default()) { Code::ChatServiceContext } else { Code::ChatServiceRefused };
     let mut c = coded(code, &[("host", json!(host(service))), ("said", json!(said))]);
     if code == Code::ChatServiceRefused {
         c = c.with("status", v["error"]["code"].as_i64().unwrap_or(200));
     }
     c
-}
-
-/// The sentence in an error answer, in the shapes services use.
-fn said(v: &Value) -> Option<String> {
-    ["/error/message", "/error", "/message", "/detail"].iter().find_map(|p| v.pointer(p)?.as_str()).map(str::to_string)
 }
 
 /// Without the key, and short enough for a page. `None` when nothing is left. Everything a service says goes through here before it

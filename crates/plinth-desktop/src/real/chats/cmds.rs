@@ -6,7 +6,9 @@ use super::{
         errors::{coded, coded_string},
         state::App,
     },
-    ask, cloud, compact, store_error,
+    ask, cloud, compact,
+    own::Own,
+    store_error,
     turn::{self, Ask, Op},
     Page, TEMPORARY_FROM,
 };
@@ -38,6 +40,13 @@ fn plain(e: Coded) -> String {
 fn conversation(c: &Conversation) -> Value {
     let mut v = json!(c);
     v["temporary"] = json!(c.id.0 >= TEMPORARY_FROM);
+    v
+}
+
+/// A row of a list has no `settings`: a page of fifty would carry fifty system prompts.
+pub(super) fn row(c: &Conversation) -> Value {
+    let mut v = conversation(c);
+    v.as_object_mut().expect("an object").remove("settings");
     v
 }
 
@@ -97,6 +106,8 @@ pub struct CreateReq {
     /// Kept in memory only, and gone when Plinth quits.
     #[serde(default)]
     pub(super) temporary: bool,
+    #[serde(default)]
+    pub(super) settings: Option<Own>,
 }
 
 #[tauri::command]
@@ -111,7 +122,7 @@ pub(super) async fn create(app: &App, req: CreateReq) -> Result<Value, Coded> {
         None => None,
     };
     let store = if req.temporary { app.chats.temporary()? } else { app.chats.saved().await? };
-    let new = NewConversation { title: req.title, target, settings: Value::Null };
+    let new = NewConversation { title: req.title, target, settings: req.settings.map_or(Value::Null, Own::json) };
     Ok(conversation(&ask(&store, move |s| s.create(new)).await?))
 }
 
@@ -142,7 +153,7 @@ pub async fn chats_list(view: Webview, app: A<'_>, req: ListReq) -> R<Value> {
     let limit = req.limit();
     let rows = ask(&store, move |s| s.list(req.after, limit)).await.map_err(plain)?;
     let next = rows.last().filter(|_| rows.len() == limit).map(Cursor::from);
-    Ok(json!({ "items": rows.iter().map(conversation).collect::<Vec<_>>(), "next": next }))
+    Ok(json!({ "items": rows.iter().map(row).collect::<Vec<_>>(), "next": next }))
 }
 
 /// The conversations with the words in their title or any message, in the order of the list.
@@ -153,7 +164,7 @@ pub async fn chats_search(view: Webview, app: A<'_>, req: ListReq) -> R<Value> {
     let limit = req.limit();
     let hits = ask(&store, move |s| s.search(&req.query, req.after, limit)).await.map_err(plain)?;
     let next = hits.last().filter(|_| hits.len() == limit).map(|h| Cursor::from(&h.conversation));
-    let items: Vec<Value> = hits.iter().map(|h| json!({ "conversation": conversation(&h.conversation), "message": h.message, "excerpt": h.excerpt })).collect();
+    let items: Vec<Value> = hits.iter().map(|h| json!({ "conversation": row(&h.conversation), "message": h.message, "excerpt": h.excerpt })).collect();
     Ok(json!({ "items": items, "next": next }))
 }
 
@@ -257,6 +268,22 @@ pub(super) async fn set_target(app: &App, id: ConversationId, pick: Pick) -> Res
     let saved = target.clone();
     let version = ask(&store, move |s| s.set_target(id, Some(saved))).await?;
     Ok(json!({ "version": version, "target": target }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SettingsReq {
+    id: ConversationId,
+    settings: Own,
+}
+
+/// The system prompt and the parameters of the next requests, as a whole. A reply that is being written is not changed by it.
+#[tauri::command]
+pub async fn chats_set_settings(view: Webview, app: A<'_>, req: SettingsReq) -> R<Value> {
+    from_page(&view)?;
+    let store = app.chats.of(req.id).await.map_err(plain)?;
+    let version = ask(&store, move |s| s.set_settings(req.id, &req.settings.json())).await.map_err(plain)?;
+    Ok(json!({ "version": version }))
 }
 
 /// Hides a conversation and stops what is being written in it. It can be undone for `undo_ms`.

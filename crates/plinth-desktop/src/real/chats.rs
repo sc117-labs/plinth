@@ -1,12 +1,14 @@
 //! The saved conversations of the chat page and the turns sent from them. The page names a conversation, a message and the version
 //! it shows; what is sent, where and with which key is decided here, from `plinth-chatstore` and the saved service.
 //!
-//! `turn.rs` runs one reply, `compact.rs` has notes made that stand for earlier messages, `cloud.rs` is the client of a cloud service, `cmds.rs` has the commands. A local reply goes through
+//! `turn.rs` runs one reply, `compact.rs` has notes made that stand for earlier messages, `cloud.rs` is the client of a cloud service, `own.rs` is what a conversation
+//! sets for itself, `cmds.rs` has the commands. A local reply goes through
 //! `chat::open_local`, the same way as the chat test page.
 
 mod cloud;
 pub mod cmds;
 mod compact;
+pub(super) mod own;
 mod turn;
 #[cfg(test)]
 pub(super) mod tests;

@@ -5,10 +5,12 @@
 use super::{
     super::{
         chat::{self, GenClock, ReplyUsage, SseLines},
-        errors::{coded, ui, UiErr, RETRY},
+        errors::{coded, UiErr},
         state::{App, Instance},
     },
-    ask, cloud, on, Page, Running,
+    ask, cloud, on,
+    own::Own,
+    Page, Running,
 };
 use base64::prelude::{Engine, BASE64_STANDARD};
 use futures_util::StreamExt;
@@ -125,8 +127,8 @@ impl Route {
     pub fn refused(&self, v: &Value, log: Log) -> UiErr {
         match self {
             Route::Local(_) => {
-                log(format!("The model reported an error in the middle of a reply: {}", v["error"]));
-                ui(Code::ChatFailed, &[("status", json!(v["error"]["code"].as_u64().unwrap_or(500)))], &[RETRY])
+                log("The model reported an error in the middle of a reply".into());
+                chat::refused(v["error"]["code"].as_u64().unwrap_or(500), chat::said(v))
             }
             Route::Cloud { service, .. } => UiErr::of(cloud::stream_error(v, service)),
         }
@@ -246,6 +248,7 @@ pub(super) async fn start(app: &Arc<App>, page: Page, turn: Ask) -> Result<Value
         conversation,
         id: saved.reply,
         route,
+        own: Own::read(&saved.settings),
         prefill,
         handed: AtomicBool::new(false),
         started: Instant::now(),
@@ -290,10 +293,11 @@ fn is_image(f: &FileRef) -> bool {
     attachments::kind_of(&f.name, &f.mime) == Some(Kind::Image)
 }
 
-/// What the request carries: the notes in place of what they stand for, then the messages, each with its files from the saved
-/// copies. Thinking and errors are not part of it.
-fn messages(store: &ChatStore, path: &RequestPath) -> plinth_chatstore::Result<Vec<Value>> {
-    let mut out: Vec<Value> = path.summary.iter().map(|s| json!({ "role": "system", "content": s.content })).collect();
+/// What the request carries: the system prompt, the notes in place of what they stand for, then the messages, each with its files
+/// from the saved copies. Thinking and errors are not part of it.
+fn messages(store: &ChatStore, path: &RequestPath, own: &Own) -> plinth_chatstore::Result<Vec<Value>> {
+    let system = own.system(path.summary.as_ref().map(|s| s.content.as_str()));
+    let mut out: Vec<Value> = system.iter().map(|text| json!({ "role": "system", "content": text })).collect();
     for m in &path.messages {
         let mut v = json!({ "role": m.role.as_str(), "content": m.content });
         let files = m.files.iter().map(|f| attachment(store, f)).collect::<plinth_chatstore::Result<Vec<_>>>()?;
@@ -375,6 +379,7 @@ struct Reply {
     conversation: ConversationId,
     id: MessageId,
     route: Route,
+    own: Own,
     prefill: bool,
     /// The request may have left this PC. Until then the page may say that nothing was sent.
     handed: AtomicBool,
@@ -423,14 +428,15 @@ impl Reply {
             // a service does not say whether a model can see; if it cannot, its own answer says so
             Route::Cloud { model, .. } => (model.clone(), true),
         };
-        let list = ask(&self.store, move |s| messages(s, &path)).await.map_err(|e| End::failed(UiErr::of(e)))?;
+        let own = self.own.clone();
+        let list = ask(&self.store, move |s| messages(s, &path, &own)).await.map_err(|e| End::failed(UiErr::of(e)))?;
         let list = taking_turns(&list, images, &name).map_err(|r| End { status: Status::Refused, error: Some(UiErr::of(r.coded())) })?;
         #[cfg(test)]
         self.app.cross_test_gate("chats.after_history").await;
-        let settings = self.app.settings();
+        let params = self.own.params(&self.app);
         let body = match &self.route {
             Route::Local(inst) => {
-                let mut body = chat::chat_body(&inst.alias, &list, &settings.chat);
+                let mut body = chat::chat_body(&inst.alias, &list, &params);
                 if self.prefill {
                     // the answer has begun, so there is nothing to think about first; an older llama.cpp refuses the pair
                     body["chat_template_kwargs"] = json!({ "enable_thinking": false });
@@ -439,9 +445,7 @@ impl Reply {
             }
             Route::Cloud { model, .. } => {
                 let mut body = json!({ "model": model, "messages": list, "stream": true, "stream_options": { "include_usage": true } });
-                if let Some(n) = settings.chat.max_tokens {
-                    body["max_tokens"] = json!(n);
-                }
+                params.put(&mut body);
                 body
             }
         };

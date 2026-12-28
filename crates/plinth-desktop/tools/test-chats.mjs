@@ -307,8 +307,10 @@ test('Stop ends the reply that is being written, also when it is pressed before 
 test('a reply that failed can be asked for again, with its error in words', async () => {
   const c = await h.open([['q', 'a']]);
   await h.say('go');
-  fake.end(c.id, 'failed', { error: { code: 'chat_failed', params: { status: 500 }, next: [{ key: 'act.retry', action: 'retry' }] } });
+  fake.end(c.id, 'failed', { error: { code: 'chat_engine_refused', params: { status: 400, said: 'min_p: my words' }, next: [{ key: 'act.retry', action: 'retry' }] } });
   h.flush();
+  assert.ok($('#chat-part-notes').textContent.includes('min_p: my words'));
+  assert.equal(JSON.stringify($('#chat-part-notes [data-action="report-issue"]').dataset).includes('my words'), false, 'an issue is public');
   assert.ok($('#chat-part-notes [data-action="chat-retry"]'));
   await act('chat-retry');
   assert.deepEqual(h.calls('chats_regenerate'), [{ id: c.id, parent: 3, version: 3 }]);

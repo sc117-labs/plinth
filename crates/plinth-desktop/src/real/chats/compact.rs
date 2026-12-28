@@ -12,13 +12,13 @@ use super::{
         state::App,
     },
     ask, on,
+    own::{Own, Params},
     turn::{asked, finish_reason, passed, route, words, Route, Turn},
     Page, TEMPORARY_FROM,
 };
 use futures_util::StreamExt;
 use plinth_chatstore::{ChatStore, ConversationId, Error, MessageId, RequestPath, Role, Status, Target};
 use plinth_core::msg::{Code, Coded};
-use plinth_runtime::settings::ChatSettings;
 use serde_json::{json, Value};
 use std::{
     sync::{
@@ -140,7 +140,7 @@ fn partition(parts: &[String], capacity: usize) -> Vec<String> {
 }
 
 /// What a branch has to summarize, and the message the notes will end with.
-fn plan(path: &RequestPath, leaf: MessageId, route: &Route, draft: u64) -> Result<(MessageId, Notes), Coded> {
+fn plan(path: &RequestPath, leaf: MessageId, route: &Route, own: &Own, draft: u64) -> Result<(MessageId, Notes), Coded> {
     let unready = || Coded::new(Code::ChatCompactUnready);
     // the last question with its answer; one that was continued has several parts, and the last of them must be whole
     let question = path.messages.iter().rposition(|m| m.role == Role::User).ok_or_else(unready)?;
@@ -158,7 +158,8 @@ fn plan(path: &RequestPath, leaf: MessageId, route: &Route, draft: u64) -> Resul
     let end = recent[0].parent.ok_or_else(unready)?;
     let notes = path.summary.iter().map(|s| ("system", s.content.as_str()));
     let earlier: Vec<_> = notes.chain(before.iter().map(|m| (m.role.as_str(), m.content.as_str()))).collect();
-    let recent: Vec<_> = recent.iter().map(|m| m.content.as_str()).collect();
+    // the system prompt is not summarized, and stays in every request beside the notes
+    let recent: Vec<_> = recent.iter().map(|m| m.content.as_str()).chain(own.system_prompt.as_deref()).collect();
     let notes = match route {
         Route::Local(inst) if inst.ctx == 0 => return Err(Coded::new(Code::ChatCompactContext)),
         Route::Local(inst) => Notes::new(&earlier, &recent, inst.ctx, draft),
@@ -183,7 +184,7 @@ pub(super) async fn start(app: &Arc<App>, page: Page, conversation: Conversation
     let target = now.target.ok_or_else(|| Coded::new(Code::ChatNoTarget))?;
     let route = route(app, &target).await?;
     let path = ask(&store, move |s| s.path(conversation, leaf)).await?;
-    let (end, notes) = plan(&path, leaf, &route, draft)?;
+    let (end, notes) = plan(&path, leaf, &route, &Own::read(&now.settings), draft)?;
     let answer = json!({ "request": held.request, "conversation": conversation });
     let stop = held.stop.clone();
     let covered = Covered { store, conversation, end, target };
@@ -309,7 +310,7 @@ impl Job {
         let body = match &self.route {
             Route::Local(inst) => {
                 // without the longest answer of the settings: notes that are cut off are of no use
-                chat::chat_body(&inst.alias, &messages, &ChatSettings { max_tokens: None, thinking: Some(false) })
+                chat::chat_body(&inst.alias, &messages, &Params { thinking: Some(false), ..Params::default() })
             }
             Route::Cloud { model, .. } => json!({ "model": model, "messages": messages, "stream": true, "stream_options": { "include_usage": true } }),
         };

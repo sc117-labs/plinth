@@ -47,7 +47,7 @@ impl ChatStore {
             let reply = MessageId(tx.last_insert_rowid());
             set_leaf(tx, id, Some(reply))?;
             let request = request_path(tx, id, end)?;
-            Ok(Turn { version: bump(tx, id, true)?, user, reply, request, target })
+            Ok(Turn { version: bump(tx, id, true)?, user, reply, request, target, settings: conversation.settings })
         })
     }
 
