@@ -127,13 +127,18 @@ export const pickService = (v, model) => (service.state === 'ready' ? pick(v, se
 
 /* ---------- models on this PC ---------- */
 
-/** Files of these kinds turn text into numbers and cannot answer. */
-const NO_CHAT = /bert|^t5encoder$|^clip$|^mtmd$/i;
+/** Kinds of models that cannot answer in a chat: embeddings, speech, draft heads, text diffusion, encoders. The same as in
+ *  plinth-hub/src/compat.rs; tools/test-chat-targets.mjs compares them. */
+export const NO_CHAT = new Set([
+  'bert', 'modern-bert', 'nomic-bert', 'nomic-bert-moe', 'neo-bert', 'jina-bert-v2', 'jina-bert-v3', 'eurobert', 'gemma-embedding',
+  'gemma-embedding2', 'llama-embed', 't5encoder', 'wavtokenizer-dec', 'qwen3tts', 'pockettts', 'moshi', 'zonos3', 'kokoro',
+  'tiny-voca', 'eagle3', 'dflash', 'gemma4-assistant', 't5', 'clip', 'dream', 'llada', 'llada-moe', 'rnd1',
+]);
 /** The models that are here and can chat, one for each file that can be started: `{ key, name, quant, size, row, file }`. */
 export function downloaded() {
   return S.library.flatMap((row) => {
     const { name } = libraryIdentity(row, S.cards.get(row.repo)?.name || '');
-    return mainEntries(row).filter((e) => !NO_CHAT.test(e.file.gguf_arch || ''))
+    return mainEntries(row).filter((e) => !NO_CHAT.has(String(e.file.gguf_arch || '').toLowerCase()))
       .map((e) => ({ key: e.file.id || `${row.id}/${e.file.name}`, name, quant: quantOf(e.file.name) || '', size: e.size, row, file: e.file }));
   });
 }

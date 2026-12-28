@@ -74,6 +74,16 @@ test('the panel lists what runs, what is on this PC and can chat, and the servic
   assert.equal(h.calls('chats_models').length, 0, 'the service is asked for its models only on a click');
 });
 
+test('what the hub knows to be no chat model is not offered as one', async () => {
+  const hub = (f) => readFileSync(new URL(`../../plinth-hub/${f}`, import.meta.url), 'utf8'), source = hub('src/compat.rs');
+  const lists = [...source.matchAll(/const \w+_ARCHS: &\[&str\] = &\[([\s\S]*?)\];/g)].flatMap(([, list]) => [...list.matchAll(/"([^"]+)"/g)].map(([, n]) => n));
+  const known = [...lists, ...JSON.parse(hub('data/llama-archs.json')).traits.diffusion].filter((n) => n !== '(unknown)');
+  assert.ok(known.length > 10);
+  assert.deepEqual([...targets.NO_CHAT].sort(), [...new Set(known)].sort());
+  S.library = [...known.map((arch, i) => row(`org/No-${i}`, `no-${i}.gguf`, arch)), row('org/Yes', 'yes.gguf', 'llama'), row('org/Native', 'native.strata', null)];
+  assert.deepEqual(targets.downloaded().map((m) => m.file.name), ['yes.gguf', 'native.strata']);
+});
+
 test('many models can be searched, and so can a long list of the service', async () => {
   S.library = Array.from({ length: 12 }, (_, i) => row(`org/Model-${i}`, `m${i}.gguf`));
   fake.serviceModels = Array.from({ length: 300 }, (_, i) => `family-${i}`);
