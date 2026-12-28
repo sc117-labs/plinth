@@ -222,12 +222,12 @@ function itemsOf(c) {
 const find = (cid) => (S.chat.cid === cid ? S.chat.meta : null) || [...chats.list.items, ...chats.temporary, ...chats.search.items.map((h) => h.conversation)].find((c) => c.id === cid);
 const menuItems = () => [...$('#chat-menu').querySelectorAll('button')].filter((b) => !b.disabled);
 /** Fills a small window and opens it beside its button. The browser closes it with Escape or a click elsewhere, and gives the
- *  focus back. `start`: its left edge is at the button's, for a button on the left of the page. */
-export function openBeside(box, b, html, start = false) {
+ *  focus back. */
+export function openBeside(box, b, html) {
   box.innerHTML = html;
   box.showPopover?.();
   const at = b.getBoundingClientRect(), size = box.getBoundingClientRect();
-  box.style.left = `${Math.max(8, Math.min(start ? at.left : at.right - size.width, innerWidth - size.width - 8))}px`;
+  box.style.left = `${Math.max(8, Math.min(at.right - size.width, innerWidth - size.width - 8))}px`;
   box.style.top = `${at.bottom + size.height + 8 > innerHeight ? Math.max(8, at.top - size.height - 4) : at.bottom + 4}px`;
   box.focus({ preventScroll: true });
 }

@@ -171,28 +171,20 @@ export function msgHtml(m, i, shell = false) {
     + `<div class="md" data-keep>${shell ? '' : blocksOf(m).blocks.join('')}</div>${tail ? `<p class="msg-tail">${tail}</p>` : ''}${attachmentsHtml(m)}${refused}</div>`;
 }
 
-/** A figure as it is shown: a measured one, or an estimate with ≈, or null when nobody has it. */
-const figure = (measured, estimate, digits, unit) => (Number.isFinite(measured) ? `${measured.toFixed(digits)} ${unit}`
-  : Number.isFinite(estimate) && estimate > 0 ? `≈ ${estimate.toFixed(digits)} ${unit}` : null);
-const speedOf = (s) => figure(s.decode_tps, s.tok_s, 1, 'token/s');
-const countOf = (s) => figure(s.completion_tokens, s.tokens, 0, 'token');
-/** All figures of a reply, for the small window behind the (i) of its foot. */
-function figuresHtml(m) {
-  const s = m.stats || {}, speed = speedOf(s), count = countOf(s);
-  const rows = [
-    [t('chat.decode'), speed], [t('chat.generated'), count], [t('chat.ttft'), figure(s.ttft_ms, null, 0, 'ms')],
-    [t('chat.prefill'), figure(s.prefill_tps, null, 1, 'token/s')], [t('chat.total'), figure(s.total_tokens, null, 0, 'token')],
-  ];
-  const estimated = `${speed}${count}`.includes('≈');
-  return `<span class="badge ${estimated ? 'mist' : 'sage'} plain">${estimated ? t('chat.approx') : t('studio.measured')}</span>
-    <dl>${rows.map(([k, v]) => `<div><dt>${k}</dt><dd>${v ?? '—'}</dd></div>`).join('')}</dl><p class="t-meta">${t('chat.stats_note')}</p>`;
-}
-/** One quiet line: how fast and how much. The rest is one press away. */
-function statsHtml(m, i) {
-  const line = [m.done === false ? t('common.generating') : null, speedOf(m.stats || {}), countOf(m.stats || {})].filter(Boolean).join(' · ');
-  if (!line) return '';
-  const all = m.done === false ? '' : `<button type="button" class="icon-btn" data-action="chat-figures" data-i="${i}" aria-haspopup="dialog" aria-label="${ta('chats.all_figures')}" title="${ta('chats.all_figures')}">${ico('info', true)}</button>`;
-  return `<span>${line}</span>${all}`;
+/** A figure as it is shown: a measured one, an estimate with ≈, or a dash when nobody has it. */
+const figure = (measured, digits, unit, estimate = null) => (Number.isFinite(measured) ? `${measured.toFixed(digits)} ${unit}`
+  : Number.isFinite(estimate) && estimate > 0 ? `≈ ${estimate.toFixed(digits)} ${unit}` : '—');
+/** The figures of a reply, for checking how it went. All of them are always there, under every reply, with their names: none is put behind
+ *  a press or shown only under the pointer. That is a rule of the owner (README.md, "Screens"), and tests hold it. While the reply is written
+ *  the line is there from the start, so nothing moves when it fills. */
+function statsHtml(m) {
+  const s = m.stats || {};
+  const speed = figure(s.decode_tps, 2, 'token/s', s.tok_s), generated = figure(s.completion_tokens, 0, 'token', s.tokens);
+  const all = [[t('chat.ttft'), figure(s.ttft_ms, 3, 'ms')], [t('chat.total'), figure(s.total_tokens, 0, 'token')], [t('chat.prefill'), figure(s.prefill_tps, 2, 'token/s')], [t('chat.decode'), speed], [t('chat.generated'), generated]];
+  const writing = m.done === false;
+  if (!writing && all.every(([, v]) => v === '—')) return t('chat.unavailable');
+  const estimated = `${speed}${generated}`.includes('≈');
+  return `<span class="badge ${estimated ? 'mist' : 'sage'} plain">${writing ? t('common.generating') : estimated ? t('chat.approx') : t('studio.measured')}</span>${all.map(([k, v]) => `<span>${k} <strong>${v}</strong></span>`).join('')}`;
 }
 
 /** The editor in place of a message of the person. Its field and its files are left alone by a redraw. */
@@ -241,7 +233,7 @@ function choices(c, m, i) {
 }
 /** The line under a message. The last reply shows its buttons; those of the others come with the pointer or the focus, and where
  *  nothing can hover the "…" is always there and has them all. The versions are always seen, so they are at the edge the message
- *  is at: after the figures of a reply, and last under a question. */
+ *  is at: first under the figures of a reply, and last under a question. */
 function footHtml(m, i) {
   const c = S.chat;
   if (m.id == null || m.done === false || (c.editing && c.editing.id === m.id)) return '';
@@ -258,7 +250,7 @@ function footHtml(m, i) {
 export function replyHtml(m, i, shell = false) {
   const bubble = msgHtml(m, i, shell), last = isLast(S.chat, m) ? ' last' : '';
   if (m.role !== 'assistant') return `<div class="ask-block">${bubble}<div class="msg-foot">${footHtml(m, i)}</div></div>`;
-  return `<div class="reply-block${last}">${bubble}<div class="msg-foot"><div class="reply-stats" role="group" aria-label="${ta('chat.reply_stats')}">${statsHtml(m, i)}</div>${footHtml(m, i)}</div></div>`;
+  return `<div class="reply-block${last}">${bubble}<div class="reply-stats" role="group" aria-live="off" aria-label="${ta('chat.reply_stats')}" title="${ta('chat.stats_note')}">${statsHtml(m)}</div><div class="msg-foot">${footHtml(m, i)}</div></div>`;
 }
 
 /** One pending or failed attachment row; a failed row renders its own stored refusal reason. */
@@ -547,7 +539,6 @@ export function render() {
       <div class="chat-undos" id="chat-undos" role="status">${side.undosHtml()}</div>
     </div>
     <div class="chat-menu" id="chat-menu" popover role="menu"></div>
-    <div class="chat-menu chat-figures" id="chat-figures" popover role="dialog" tabindex="-1" aria-label="${ta('chat.reply_stats')}"></div>
     <div class="chat-menu chat-models" id="chat-models" popover role="dialog" tabindex="-1" aria-label="${ta('chats.choose_model')}"></div>
     <p class="sr" role="status" id="chat-said"></p>`;
   });
@@ -1045,10 +1036,6 @@ export const actions = {
   'chat-copy-code'(b) {
     const code = $('code', b.closest('.md-code'));
     return copyFrom(b, code.textContent, code);
-  },
-  'chat-figures'(b) {
-    const m = S.chat.messages[Number(b.dataset.i)];
-    if (m) side.openBeside($('#chat-figures'), b, figuresHtml(m), true);
   },
   'chat-link'(a) { return openLink(a.dataset.url); },
   // The click comes before the browser opens or closes the fold, so the new state is the opposite of the current one.

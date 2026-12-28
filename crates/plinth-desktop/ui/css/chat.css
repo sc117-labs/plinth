@@ -49,14 +49,6 @@
 .chat-menu-item:hover:not(:disabled), .chat-menu-item:focus-visible { background: var(--color-hover); color: var(--color-ink); }
 .chat-menu-item:disabled { opacity: 0.5; }
 
-.chat-figures { width: 264px; padding: var(--space-14) var(--space-16); }
-.chat-figures:popover-open { display: grid; justify-items: start; gap: var(--space-10); }
-.chat-figures:focus-visible { outline: none; }
-.chat-figures dl { width: 100%; margin: 0; display: grid; gap: var(--space-4); font-variant-numeric: tabular-nums; }
-.chat-figures dl > div { display: flex; justify-content: space-between; gap: var(--space-12); font: var(--type-meta); }
-.chat-figures dt { color: var(--color-secondary); }
-.chat-figures dd { margin: 0; color: var(--color-ink); }
-
 /* choosing a model */
 .chat-models { width: min(400px, calc(100vw - 16px)); max-height: 70vh; overflow-y: auto; padding: var(--space-14); overflow-wrap: anywhere; }
 .chat-models:focus-visible { outline: none; }
@@ -129,8 +121,8 @@ p.chat-cloud, .chat-cloud > summary { display: flex; align-items: center; gap: v
 /* one quiet line under a message. Under a question it hangs into the gap below, so the reply does not move away for it */
 .msg-foot { display: flex; align-items: center; gap: var(--space-8); min-height: var(--layout-control-h-sm); font: var(--type-meta); color: var(--color-secondary); font-variant-numeric: tabular-nums; }
 .ask-block > .msg-foot { justify-content: flex-end; margin-bottom: calc(var(--space-26) * -1); }
-.msg-foot > .reply-stats { flex: 0 1 auto; min-width: 0; }
-.msg-foot > .reply-stats:empty { display: none; }
+/* under a reply as well, below its figures */
+.reply-block:not(.last) > .msg-foot { margin-bottom: calc(var(--space-14) * -1); }
 .reply-block > .msg-foot > .msg-actions { margin-left: auto; }
 .msg-foot .btn.sm { padding: 0 var(--space-10); gap: var(--space-4); }
 .msg-foot .icon-btn:disabled { opacity: 0.4; }

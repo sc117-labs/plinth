@@ -67,9 +67,9 @@ for (const l of ['zh-CN', 'en']) {
     await page.evaluate(() => { document.querySelector('#chat-list').scrollTop = 0; });
     await shot('1-conversation');
 
-    await page.click('[data-action="chat-figures"] >> nth=0');
-    await shot('1b-figures');
-    await page.keyboard.press('Escape');
+    await page.setViewportSize({ width: 640, height: 900 });
+    await shot('1b-figures-narrow');
+    await page.setViewportSize({ width: 1280, height: 900 });
     // the same conversation with more than half of the context used
     await page.evaluate(async (id) => {
       const last = [...fake.conversations.get(id).messages.values()].at(-1), before = last.usage;
@@ -333,7 +333,7 @@ assert((await place()).gap > 200, 'and the answer that is written below does not
 await page.evaluate((id) => fake.end(id), talk);
 
 /* ---------- where the versions are ---------- */
-// They are seen also while the buttons are not, so they are beside something: the figures of a reply, the edge of a question.
+// They are seen also while the buttons are not, so they are at an edge: below the figures of a reply, at the right of a question.
 const places = await page.evaluate(async () => {
   const { S } = window.__plinth, chats = await import('/js/screens/chat/chats.js');
   const target = { kind: 'local', model: instanceFixture.library_id, instance_alias: instanceFixture.alias }, usage = { completion_tokens: 96, decode_tps: 61.3 };
@@ -350,13 +350,64 @@ const places = await page.evaluate(async () => {
   const part = (n, s) => box(n.querySelector(s));
   return {
     open: S.chat.cid === c.id,
-    reply: part(reply, '.versions').left - part(reply, '.reply-stats').right,
+    reply: part(reply, '.versions').left - box(reply).left,
+    below: part(reply, '.versions').top - part(reply, '.reply-stats').bottom,
     replyButtons: box(reply).right - part(reply, '.msg-actions').right,
     ask: part(ask, '.msg').right - part(ask, '.versions').right,
     askButtons: part(ask, '.versions').left - part(ask, '.msg-actions').right,
   };
 });
-assert(places.open && places.reply >= 0 && places.reply <= 10 && Math.abs(places.replyButtons) <= 1 && Math.abs(places.ask) <= 1 && places.askButtons >= 0 && places.askButtons <= 10, `the versions are at the edge: ${JSON.stringify(places)}`);
+assert(places.open && Math.abs(places.reply) <= 1 && places.below >= 0 && Math.abs(places.replyButtons) <= 1 && Math.abs(places.ask) <= 1 && places.askButtons >= 0 && places.askButtons <= 10, `the versions are at the edge: ${JSON.stringify(places)}`);
+/* ---------- the figures of a reply are always there ---------- */
+// A rule of the owner: all five, under every reply, on the page itself. This fails when they are folded away, shown only under the
+// pointer, cut off, or covered, whatever the markup is then.
+await page.mouse.move(5, 5);
+await page.evaluate(async () => {
+  const target = { kind: 'local', model: instanceFixture.library_id, instance_alias: instanceFixture.alias };
+  const usage = { ttft_ms: 12084.204, total_tokens: 131072, prefill_tps: 12940.04, decode_tps: 161.3, completion_tokens: 32768 };
+  const c = fake.seed({ title: 'Figures', target, turns: [['one', 'a', { usage }], ['two', 'b', { usage, status: 'stopped' }], ['three', 'c', { usage }]] });
+  await (await import('/js/screens/chat/chats.js')).open(c.id);
+  document.activeElement?.blur();
+});
+for (const width of [1280, 760, 420]) {
+  await page.setViewportSize({ width, height: 900 });
+  await page.waitForTimeout(300);
+  const wrong = await page.evaluate(() => [...document.querySelectorAll('.reply-block')].flatMap((n, i) => {
+    const bar = n.querySelector('.reply-stats'), box = bar?.getBoundingClientRect(), out = [];
+    if (!bar?.checkVisibility({ opacityProperty: true, visibilityProperty: true, contentVisibilityAuto: false })) return [`${i}: not seen`];
+    const values = [...bar.querySelectorAll('strong')];
+    if (values.length !== 5) out.push(`${i}: ${values.length} figures`);
+    for (const part of bar.children) {
+      const r = part.getBoundingClientRect();
+      if (r.left < box.left - 1 || r.right > box.right + 1 || r.bottom > box.bottom + 1 || part.scrollWidth > part.clientWidth + 1 && getComputedStyle(part).overflow !== 'visible') out.push(`${i}: ${part.textContent} is cut off`);
+    }
+    if (bar.scrollWidth > bar.clientWidth + 1 || n.scrollWidth > n.clientWidth + 1) out.push(`${i}: wider than the page`);
+    for (const b of n.querySelectorAll('.msg-foot button')) if (b.getBoundingClientRect().top < box.bottom - 1) out.push(`${i}: a button covers it`);
+    const mid = values[0].getBoundingClientRect();
+    if (box.top > 0 && box.bottom < innerHeight && !bar.contains(document.elementFromPoint(mid.left + 2, mid.top + mid.height / 2))) out.push(`${i}: something is in front of it`);
+    return out;
+  }));
+  assert.deepEqual(wrong, [], `${width} px`);
+}
+await page.setViewportSize({ width: 1280, height: 900 });
+// while a reply is written, the line keeps its height, and a reader further up is not moved
+const grew = await page.evaluate(async () => {
+  const { S } = window.__plinth, wait = () => new Promise((r) => setTimeout(r, 40)), list = document.querySelector('#chat-list');
+  void (await import('/js/screens/chat/chats.js')).send(S.chat, 'go');
+  await wait();
+  const id = S.chat.cid, bar = () => list.querySelector('.reply-block:last-child .reply-stats').getBoundingClientRect().height, heights = new Set([Math.round(bar())]);
+  for (let i = 0; i < 30; i++) { fake.delta(id, `Line ${i}\n\n`, { tokens: 7 ** (i % 5) + i, tok_s: 3.14 * 5 ** (i % 4) }); await wait(); heights.add(Math.round(bar())); }
+  list.scrollTop = 0;
+  await wait();
+  const top = () => Math.round(list.querySelector('.ask-block').getBoundingClientRect().top), before = top();
+  for (let i = 0; i < 10; i++) { fake.delta(id, 'more ', { tokens: 10 ** (i % 5), tok_s: 10 ** (i % 4) }); await wait(); }
+  fake.end(id, 'done', { decode_tps: 99.5, completion_tokens: 1234 });
+  await wait(); await wait();
+  heights.add(Math.round(bar()));
+  return { heights: [...heights], moved: top() - before };
+});
+assert.deepEqual([grew.heights.length, grew.moved], [1, 0], `the figures move nothing: ${JSON.stringify(grew)}`);
+
 await go(talk);
 await frame();
 

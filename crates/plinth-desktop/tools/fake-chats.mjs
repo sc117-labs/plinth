@@ -161,8 +161,11 @@ export class FakeChats {
   }
   finish(id, status, more) {
     const run = this.running.get(id), c = this.conversations.get(id), m = c.messages.get(run.reply);
-    const event = { id: run.request, conversation: id, reply: run.reply, done: true, delta: '', status, finish_reason: status === 'done' ? 'stop' : null, sent: true, elapsed_ms: 900, tokens: 20, tok_s: 50, total_tokens: 120, ...(status === 'stopped' ? { cancelled: true } : {}), ...more };
-    Object.assign(m, { status, finish_reason: event.finish_reason, usage: { tokens: 20, tok_s: 50, elapsed_ms: 900, total_tokens: 120 }, model: this.instance()?.name || null });
+    // what is saved with the reply is what its last event tells
+    const usage = { ttft_ms: 100.5, total_tokens: 120, completion_tokens: null, prefill_tps: null, decode_tps: null, tokens: 20, tok_s: 50, elapsed_ms: 900 };
+    for (const key of Object.keys(usage)) if (key in more) usage[key] = more[key];
+    const event = { id: run.request, conversation: id, reply: run.reply, done: true, delta: '', status, finish_reason: status === 'done' ? 'stop' : null, sent: true, ...usage, ...(status === 'stopped' ? { cancelled: true } : {}), ...more };
+    Object.assign(m, { status, finish_reason: event.finish_reason, usage, model: this.instance()?.name || null });
     if (status === 'refused' && this.children(c, m.parent).length === 1) c.messages.get(m.parent).status = 'refused';
     c.updated_at = this.now();
     return { event, c };

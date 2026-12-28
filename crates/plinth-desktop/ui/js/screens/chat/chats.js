@@ -79,7 +79,7 @@ function take(m, r) {
   const target = r.target?.model?.split('/').at(-1);
   Object.assign(m, { id: r.id, parent: r.parent, role: r.role, siblings: r.siblings || [r.id], finish_reason: r.finish_reason, created_at: r.created_at, model: r.model || target || m.model || '' });
   setStatus(m, r.status);
-  if (r.usage) m.stats = figures(m.stats || {}, r.usage);
+  if (r.usage) m.stats = figures({}, r.usage);
   const before = m.attachments || [];
   if (r.files?.length) {
     // a file that was just sent is here already; what is saved only adds the name it is saved under
@@ -800,7 +800,7 @@ function onDelta(v, p) {
   setStatus(m, p.status);
   m.finish_reason = p.finish_reason;
   m.requestId = p.id;
-  m.stats = figures(m.stats || {}, p);
+  m.stats = figures({}, p); // what was counted on the way does not stand in for what is not known at the end
   v.busy = false;
   v.error = p.error || null;
   const question = m.refused ? refuse(v, m) : null;

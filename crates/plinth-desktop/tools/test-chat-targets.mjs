@@ -623,9 +623,21 @@ test('what only a model on this PC has is not shown for the service', async () =
   assert.equal($('#chat-options [data-to="monitor"]'), null);
   assert.ok($('#chat-max'), 'the longest answer counts for both');
   await h.say('hi');
-  fake.end(S.chat.cid, 'done', { tokens: null, tok_s: null, elapsed_ms: 900 });
+  const bar = () => { const n = $('#chat-list').querySelectorAll('.reply-stats').at(-1); return [n.querySelector('.badge')?.textContent, n.querySelectorAll('strong').map((v) => v.textContent)]; };
+  // a service that reports what was used, and one that reports nothing
+  fake.delta(S.chat.cid, 'words');
+  fake.end(S.chat.cid, 'done', { ttft_ms: 812.4, total_tokens: 90, completion_tokens: 40, tokens: 40, tok_s: 25 });
   await settle();
-  assert.equal($('.reply-stats')?.textContent ?? '', '', 'no figures, and no zeros either');
+  assert.deepEqual(bar(), ['Estimated', ['812.400 ms', '90 token', '—', '≈ 25.00 token/s', '40 token']]);
+  await h.say('and now');
+  fake.delta(S.chat.cid, 'words', { tokens: 7, tok_s: 9 });
+  fake.end(S.chat.cid, 'done', { ttft_ms: 700, total_tokens: null, completion_tokens: null, tokens: null, tok_s: null });
+  await settle();
+  const missing = ['measured', ['700.000 ms', '—', '—', '—', '—']];
+  assert.deepEqual(bar(), missing, 'what the service did not say is not replaced by what was counted here');
+  await chats.load(S.chat);
+  await settle();
+  assert.deepEqual(bar(), missing, 'nor when it is read again');
 });
 
 test('an error of the service is shown in its own words, with something to do', async () => {

@@ -759,7 +759,8 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
 .studio-overview { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--layout-card-gap); }
 .studio-more > summary { cursor: pointer; padding: var(--space-8) 0; }
 .reply-block { display: grid; gap: var(--space-8); min-width: 0; grid-template-columns: minmax(0, 1fr); }
-.reply-stats { display: flex; align-items: center; gap: var(--space-4); min-height: var(--layout-control-h-sm); font: var(--type-meta); color: var(--color-secondary); font-variant-numeric: tabular-nums; }
+.reply-stats { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-4) var(--space-12); font: var(--type-meta); color: var(--color-secondary); font-variant-numeric: tabular-nums; }
+.reply-stats strong { color: var(--color-ink); font-weight: 500; white-space: nowrap; }
 .chat-limit { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: var(--space-8); min-width: 0; }
 /* the 16ch box leaves room for the whole English placeholder (or seven digits) beside its padding, border and native
    spinner; a narrow card wraps the field under the caption instead of squeezing the text (issue #587) */

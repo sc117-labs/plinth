@@ -89,6 +89,12 @@ for (const l of ['zh-CN', 'en']) {
     await shot('7-cloud-files-open-line');
 
     await page.evaluate(() => t.service({ ...SAVED }));
+    // what a service said about a reply, and one that said nothing
+    await page.evaluate(async (w) => {
+      const c = window.fake.seed({ title: w.title, target: t.cloud, turns: [[w.ask, w.answer, { usage: { ttft_ms: 812.402, total_tokens: 90, completion_tokens: 40, tokens: 40, tok_s: 25.4 } }], [w.draft, w.answer, { usage: { ttft_ms: 640.118, elapsed_ms: 2000 } }], [w.draft, w.answer]] });
+      await t.chats.open(c.id);
+    }, w);
+    await shot('16-cloud-figures');
     await open(1);
     await shot('8-other-model');
     await page.evaluate(() => t.stop());
