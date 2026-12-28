@@ -203,7 +203,8 @@ are the host's, and an unknown field is refused. An error is the coded JSON of e
   answer to this message, and is in no later request. Meanwhile `chat://delta` has `reading: { pass, part, parts, from, to }`: the parts of
   a document that are being read, counted by the form feeds in the text (only in the first pass). When more than one file is read in parts,
   `reading` also has `file` and `unit` (`page`, `slide`, `sheet` or `text`) of the file this part starts in, and `from` and `to` are that
-  file's own pages. The figures of such a reply are those of its last request; `reading_requests` and
+  file's own pages. A name too long for a small share of a part is shortened in the request's label (number, end of the name and
+  extension), while the progress event keeps the full name. The figures of such a reply are those of its last request; `reading_requests` and
   `reading_ms` say how many there were before it and how long they took.
 - Questions without an answer between them (the reply failed or was stopped before a word came) are sent as one message; what is saved
   and shown does not change.

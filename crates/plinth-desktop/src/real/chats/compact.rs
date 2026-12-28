@@ -280,8 +280,42 @@ pub(super) struct Reading {
 }
 
 impl Reading {
-    fn label(&self, file: usize) -> &str {
-        if self.labeled { self.labels.get(file).map(String::as_str).unwrap_or("") } else { "" }
+    /// The room a file's label may take in a part of `most`. A long name never takes more than a small share of the part.
+    fn label_cap(most: i64) -> i64 {
+        (most / 4).max(48).min((most - 3).max(1))
+    }
+
+    /// The label of a file in a part of `most`. When the whole name does not fit in the small share, the label keeps the
+    /// file's number, the end of its name and its extension, so two long names with the same beginning stay apart.
+    fn label(&self, file: usize, most: i64) -> String {
+        if !self.labeled {
+            return String::new();
+        }
+        let full = self.labels.get(file).cloned().unwrap_or_default();
+        let cap = Self::label_cap(most);
+        if size(&full) <= cap {
+            return full;
+        }
+        let doc = match self.docs.get(file) {
+            Some(doc) => doc,
+            None => return full,
+        };
+        let head = format!("[File: #{} \u{2026}", file + 1);
+        let tail = format!(" ({} bytes)]\n", doc.bytes);
+        let mut keep = String::new();
+        let fixed = size(&head) + size(&tail);
+        if fixed <= cap {
+            for c in doc.name.chars().rev() {
+                let mut next = String::new();
+                next.push(c);
+                next.push_str(&keep);
+                if fixed + size(&next) > cap {
+                    break;
+                }
+                keep = next;
+            }
+        }
+        format!("{head}{keep}{tail}")
     }
 
     /// The file a piece starts in.
@@ -296,7 +330,7 @@ impl Reading {
 
 
     /// The next text for one request, of whole lines as long as they fit. `None` at the end.
-    pub fn next(&mut self, most: i64) -> Result<Option<Piece>, NoSpace> {
+    pub fn next(&mut self, most: i64) -> Option<Piece> {
         let (mut text, mut used) = (String::new(), 0i64);
         let mut ranges = Vec::new();
         let mut left_used = 0i64;
@@ -306,10 +340,11 @@ impl Reading {
         while let Some(mut line) = self.rest.pop_front() {
             let file = line.file;
             let needs_label = self.labeled && current_file != Some(file);
-            let label_size = if needs_label { size(self.label(file)) } else { 0 };
+            let label = if needs_label { self.label(file, most) } else { String::new() };
+            let label_size = size(&label);
             if line.left <= most - used - label_size {
                 if needs_label {
-                    text.push_str(self.label(file));
+                    text.push_str(&label);
                     used += label_size;
                     current_file = Some(file);
                 }
@@ -332,12 +367,8 @@ impl Reading {
                 continue;
             }
             if text.is_empty() {
-                if needs_label && most <= label_size {
-                    // The file name alone is larger than a whole part. No part of this file can be read with its name.
-                    return Err(NoSpace);
-                }
                 if needs_label {
-                    text.push_str(self.label(file));
+                    text.push_str(&label);
                     used += label_size;
                 }
                 // one line that is too long by itself: only as much of it as fits is looked at, and the rest stays where it is
@@ -379,7 +410,7 @@ impl Reading {
             break;
         }
         if text.is_empty() {
-            return Ok(None);
+            return None;
         }
         self.left -= left_used;
         let file = first_file.unwrap_or(0);
@@ -393,7 +424,7 @@ impl Reading {
                 *page += *pages;
             }
         }
-        Ok(Some(Piece { text, file, from, to, ranges, left_used, page_restore }))
+        Some(Piece { text, file, from, to, ranges, left_used, page_restore })
     }
 
     /// A text that was too much is to be read again.
@@ -414,7 +445,7 @@ impl Reading {
 
     /// About how many more texts there are.
     pub fn more(&self, most: i64) -> usize {
-        let label = if self.labeled { self.rest.front().map(|line| size(self.label(line.file))).unwrap_or(0) } else { 0 };
+        let label = if self.labeled { self.rest.front().map(|line| size(&self.label(line.file, most))).unwrap_or(0) } else { 0 };
         let room = (most - label).max(1);
         ((self.left + room - 1) / room).max(0) as usize
     }

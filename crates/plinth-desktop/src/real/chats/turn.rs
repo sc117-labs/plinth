@@ -505,7 +505,7 @@ impl Reply {
         loop {
             let mut reading = notes.begin_pass().map_err(space)?;
             let (mut answers, mut halved) = (Vec::new(), 0);
-            while let Some(piece) = reading.next(notes.most()).map_err(space)? {
+            while let Some(piece) = reading.next(notes.most()) {
                 // read again for each request, as for a summary of the conversation: none goes out after the address or key has changed
                 let now = if let Route::Cloud { .. } = self.route { Some(route(&self.app, &self.target).await.map_err(|e| End::failed(UiErr::of(e)))?) } else { None };
                 let mut event = self.event();

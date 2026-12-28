@@ -184,7 +184,7 @@ fn a_single_long_line_is_read_quickly() {
     let started = std::time::Instant::now();
     let mut read = String::with_capacity(text.len());
     let mut parts = 0usize;
-    while let Some(piece) = reading.next(most).unwrap() {
+    while let Some(piece) = reading.next(most) {
         parts += 1;
         read.push_str(&piece.text);
     }
@@ -225,7 +225,7 @@ fn a_file_label_is_counted_in_the_limit_of_a_part() {
     let most = notes.most();
     let mut reading = notes.begin_pass().unwrap();
     let (mut alpha, mut beta, mut current) = (0, 0, None);
-    while let Some(piece) = reading.next(most).unwrap() {
+    while let Some(piece) = reading.next(most) {
         assert!(size(&piece.text) <= most, "a part is {} > {most}", size(&piece.text));
         for line in piece.text.lines() {
             if line == labels[0] {
@@ -246,18 +246,70 @@ fn a_file_label_is_counted_in_the_limit_of_a_part() {
     assert_eq!((alpha, beta), (400, 400));
 }
 
-/// A file name that alone is larger than a whole part is refused, instead of producing one-character parts forever.
+/// Two files whose names share the same long beginning and only differ at the end: after halving to 192, every part is
+/// within the limit, starts with its own file's shortened label (number, end of the name, extension), and keeps the content.
 #[test]
-fn a_file_label_larger_than_a_part_is_refused() {
-    let name = format!("{}.txt", "a".repeat(220));
-    let docs = vec![(name.clone(), "text".into(), "line\n".repeat(400)), ("b.txt".into(), "text".into(), "other\n".repeat(400))];
+fn long_file_names_keep_their_own_short_labels_when_a_part_is_halved() {
+    let prefix = "x".repeat(200);
+    let first = format!("{prefix}_before.xlsx.txt");
+    let second = format!("{prefix}_after.xlsx.txt");
+    let alpha = "alpha line\n".repeat(200);
+    let beta = "beta line\n".repeat(200);
+    let docs = vec![(first.clone(), "sheet".into(), alpha.clone()), (second.clone(), "sheet".into(), beta.clone())];
     let mut notes = super::super::compact::Notes::of_documents(docs, "compare", &[], Some(2048), 1.0).unwrap();
-    // Halving leaves 192 characters for a part, less than this name's label.
-    notes.halve(400);
+    // Halving leaves 192 characters for a part, less than either full label.
+    notes.halve(384);
     let most = notes.most();
+    assert!(most <= 192, "{most}");
     let mut reading = notes.begin_pass().unwrap();
-    assert!(most < super::super::compact::size(&format!("[File: {name} (2000 bytes)]\n")));
-    assert!(reading.next(most).is_err(), "a label that cannot fit in a part is refused");
+    let mut seen = [0usize, 0usize];
+    let mut current: Option<usize> = None;
+    let mut pieces = 0;
+    let mut content = [0usize, 0usize];
+    while let Some(piece) = reading.next(most) {
+        pieces += 1;
+        assert!(super::super::compact::size(&piece.text) <= most, "a part is {} > {most}", super::super::compact::size(&piece.text));
+        let first_line = piece.text.lines().next().unwrap();
+        let own = if first_line.starts_with("[File: #1 \u{2026}") && first_line.contains("_before.xlsx.txt") {
+            0
+        } else if first_line.starts_with("[File: #2 \u{2026}") && first_line.contains("_after.xlsx.txt") {
+            1
+        } else {
+            panic!("{}", piece.text)
+        };
+        assert_eq!(piece.file, own, "{}", piece.text);
+        seen[own] += 1;
+        for line in piece.text.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            if line.starts_with("[File: #") {
+                current = if line.starts_with("[File: #1 ") { Some(0) } else { Some(1) };
+            } else {
+                let file = current.unwrap_or_else(|| panic!("content before a label: {}", piece.text));
+                let expected = if line.starts_with("alpha ") { 0 } else { 1 };
+                assert_eq!(file, expected, "{}", piece.text);
+                content[file] += 1;
+            }
+        }
+        current = None;
+        // The progress event names the full file and its unit, and the range of this file's own sheets.
+        let doc = reading.doc(piece.file).unwrap();
+        assert_eq!(doc.name.as_str(), if own == 0 { first.as_str() } else { second.as_str() });
+        assert_eq!(doc.unit, "sheet");
+        assert!(piece.from >= 1 && piece.to >= piece.from, "{}", piece.text);
+    }
+    assert!(pieces > 4, "{pieces}");
+    assert!(seen[0] >= 2 && seen[1] >= 2, "{seen:?}");
+    assert_eq!(content, [200, 200], "every line once: {content:?}");
+    // A part read again in halves comes back with its own labels.
+    let mut reading = notes.begin_pass().unwrap();
+    let piece = reading.next(most).unwrap();
+    let text = piece.text.clone();
+    reading.again(piece);
+    let again = reading.next(most).unwrap();
+    assert!(again.text.starts_with("[File: #1 \u{2026}"), "{}", again.text);
+    assert_eq!(again.text, text, "the same part is read again");
 }
 
 /// Two long documents with the same headings are read side by side. Each request names the file its content comes from,
