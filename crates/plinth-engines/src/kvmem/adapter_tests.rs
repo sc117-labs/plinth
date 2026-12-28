@@ -791,13 +791,17 @@ fn relative_model_shards_are_all_bound_absolute_and_failed_resolution_is_rejecte
     let (adapter, _build, _pkg) = adapter_with_package(&lab, Variant::NvidiaRtx50);
     let first_path = lab.path().join("part model-a.gguf");
     let second_path = lab.path().join("part model-b.gguf");
+    let companion_path = lab.path().join("part model.mmproj");
     let bytes = inert("GGUF marker, not a model");
     fs::write(&first_path, &bytes).unwrap();
     fs::write(&second_path, &bytes).unwrap();
+    fs::write(&companion_path, &bytes).unwrap();
     let relative_first = relative_to_cwd(&first_path);
     let relative_second = relative_to_cwd(&second_path);
+    let relative_companion = relative_to_cwd(&companion_path);
     assert!(!relative_first.is_absolute());
     assert!(!relative_second.is_absolute());
+    assert!(!relative_companion.is_absolute());
     let model = ModelFiles {
         name: "part model".into(),
         shards: vec![relative_first.clone(), relative_second.clone()],
@@ -806,7 +810,7 @@ fn relative_model_shards_are_all_bound_absolute_and_failed_resolution_is_rejecte
             architecture: Some("qwen4exp".into()),
             ..Default::default()
         },
-        companions: Vec::new(),
+        companions: vec![relative_companion.clone()],
     };
     let hw = astral_hw();
     let plan = adapter
@@ -816,12 +820,16 @@ fn relative_model_shards_are_all_bound_absolute_and_failed_resolution_is_rejecte
         std::path::absolute(&relative_first).unwrap(),
         std::path::absolute(&relative_second).unwrap(),
     ];
+    let expected_companion = std::path::absolute(&relative_companion).unwrap();
     assert_eq!(plan.model.shards, expected, "plan binds every shard to an absolute path");
+    assert_eq!(plan.model.companions, vec![expected_companion.clone()], "plan binds companions absolute too");
     assert!(plan.model.shards.iter().all(|path| path.is_absolute()));
+    assert!(plan.model.companions.iter().all(|path| path.is_absolute()));
 
     let plan = adapter.resolve_inputs(plan, &NoProgress).unwrap();
     let prepared = adapter.prepare(&plan, &NoProgress).unwrap();
     assert_eq!(prepared.model.shards, expected, "prepare keeps every shard absolute");
+    assert_eq!(prepared.model.companions, vec![expected_companion], "prepare keeps companions absolute");
     let preset = adapter
         .presets()
         .into_iter()
