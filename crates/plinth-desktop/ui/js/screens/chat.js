@@ -24,6 +24,10 @@ import * as side from './chat/side.js';
 import * as targets from './chat/targets.js';
 import * as picker from './chat/picker.js';
 import * as options from './chat/options.js';
+import * as assistants from './chat/assistants.js';
+import * as library from './chat/library.js';
+import * as snippets from './chat/snippets.js';
+import { fillCovers } from './chat/covers.js';
 
 const el = () => $('[data-view=chat]');
 const SUGGEST = [lz('common.introduce_yourself_in_three_sentences'), lz('chat.help_me_translate_the_weather'), lz('chat.write_a_python_function_that')];
@@ -326,6 +330,7 @@ const shownTarget = () => JSON.stringify(targets.targetOf(S.chat));
  *  anything was typed for nothing, with what to do instead. */
 function hindrance(c) {
   if (!c.temporary && !chats.canSave()) return 'store';
+  if (c.cid == null && assistants.lib.state === 'unknown') return 'assistants-unknown'; // what it begins with is on its way
   if (c.want) return 'starting';
   if (c.settingsError) return 'options';
   const target = targets.targetOf(c);
@@ -344,7 +349,7 @@ const short = (model) => String(model || '').split('/').at(-1);
 function hindranceHtml(c) {
   // a start that failed is told also when the conversation can go on with what it had
   const why = hindrance(c) || (c.launchError ? 'not-started' : null), target = targets.targetOf(c), { service } = targets;
-  if (!why || why === 'service-unknown' || (why === 'options' && options.showing(c))) return '';
+  if (!why || why === 'service-unknown' || why === 'assistants-unknown' || (why === 'options' && options.showing(c))) return '';
   const button = (action, label, data = '') => `<button type="button" class="btn btn-outline sm" data-action="${action}" ${data}>${label}</button>`;
   const box = (text, ...buttons) => `<div class="notice" id="chat-why">${ico('info')}<div class="grow"><span>${text}</span>${buttons.some(Boolean) ? `<div class="chips">${buttons.join('')}</div>` : ''}</div></div>`;
   const use = running() ? button('chat-pick-running', th('chats.use_running', { model: S.instance.name })) : '';
@@ -428,6 +433,7 @@ function composerHtml(c) {
     <div class="composer">
       <input type="file" id="chat-file" hidden multiple accept="${esc(ACCEPT)}">
       <button type="button" class="icon-btn" data-action="chat-attach" aria-label="${ta('chat.attach_a_file')}" title="${ta('chat.attach_a_file')}">${ico('attach')}</button>
+      <span class="chat-part" id="chat-part-snippets">${snippets.buttonHtml()}</span>
       <textarea class="input" id="chat-in" rows="2" placeholder="${ta('chat.type_here_enter_sends_shift')}" aria-label="${ta('common.type_a_message')}">${esc(c.draft ?? '')}</textarea>
       <span class="chat-part" id="chat-part-send">${sendHtml(c)}</span>
     </div>
@@ -485,7 +491,7 @@ function headHtml(c) {
   const menu = c.cid == null ? '' : `<button type="button" class="icon-btn" id="chat-title-menu" data-action="chats-menu" data-where="top" data-id="${c.cid}" aria-haspopup="menu" aria-label="${ta('chats.more_for', { name })}">${ico('more', true)}</button>`;
   return `<button type="button" class="icon-btn" id="chat-drawer" data-action="chats-drawer" aria-expanded="${side.drawerOpen()}" aria-controls="chat-side" aria-label="${ta('chats.open_list')}">${ico('sidebar', true)}</button>
     <div class="chat-title">${title}${menu}</div>
-    ${c.temporary ? `<span class="badge plain mist">${t('chats.temporary')}</span>` : ''}${options.promptOf(c) ? `<button type="button" class="badge plain chat-prompted" data-action="chat-options" title="${ta('chats.has_prompt')}">${ico('edit', true)}<span>${t('chats.has_prompt')}</span></button>` : ''}${modelHtml(c)}`;
+    ${c.temporary ? `<span class="badge plain mist">${t('chats.temporary')}</span>` : ''}${library.titleHtml(c)}${options.promptOf(c) ? `<button type="button" class="badge plain chat-prompted" data-action="chat-options" title="${ta('chats.has_prompt')}">${ico('edit', true)}<span>${t('chats.has_prompt')}</span></button>` : ''}${modelHtml(c)}`;
 }
 /** The name of what answers this conversation, and the way to another one. */
 function modelHtml(c) {
@@ -498,7 +504,7 @@ const temporaryHtml = (c) => (c.temporary ? `<p class="chat-temporary">${ico('cl
 
 const emptyHtml = (c) => (c.loaded === false
   ? `<div class="chat-empty"><p class="t-meta" role="status">${c.loadError ? '' : t('chats.loading_one')}</p></div>`
-  : `<div class="chat-empty"><p class="t-item">${t('chat.say_something')}</p><p class="t-meta">${t('chat.type_here_enter_sends_shift')}</p>
+  : `<div class="chat-empty">${library.rowHtml(c)}<p class="t-item">${t('chat.say_something')}</p><p class="t-meta">${t('chat.type_here_enter_sends_shift')}</p>
       <div class="chips">${SUGGEST.map((s, j) => `<button class="btn btn-pebble sm" id="chat-example-${j}" data-action="chat-suggest" data-text="${esc(s)}" ${sendable(c) && !attachBlocked(c) ? '' : 'disabled'}>${t('chat.example_' + j)}</button>`).join('')}</div></div>`);
 
 /** The parts that are drawn again as a whole, when they are not what they were. The conversation, the composer's field and the
@@ -509,6 +515,7 @@ const parts = (c) => ({
   'chat-part-notes': notesHtml(c),
   'chat-part-cloud': cloudHtml(c),
   'chat-part-send': sendHtml(c),
+  'chat-part-snippets': snippets.buttonHtml(),
   'chat-space': spaceHtml(c),
 });
 
@@ -518,6 +525,7 @@ export function render() {
   if (running()) ensureCaps(); else { capsFor = null; caps = null; }
   void chats.begin();
   targets.ensureService();
+  void assistants.ensure();
   if (canPatch() && $('#chat-list', el()) && drawnLanguage === t('common.copy')) return draw();
   drawnLanguage = t('common.copy');
   const at = parts(c), part = (name) => `<div class="chat-part" id="chat-part-${name}">${at[`chat-part-${name}`]}</div>`;
@@ -542,6 +550,8 @@ export function render() {
     <div class="chat-menu" id="chat-menu" popover role="menu"></div>
     <div class="chat-menu chat-models" id="chat-models" popover role="dialog" tabindex="-1" aria-label="${ta('chats.choose_model')}"></div>
     <div class="chat-menu chat-options" id="chat-options" popover role="dialog" tabindex="-1" aria-label="${ta('chats.options')}"></div>
+    <div class="chat-menu chat-assistants" id="chat-assistants" popover role="dialog" tabindex="-1" aria-label="${ta('chats.assistants')}"></div>
+    <div class="chat-menu chat-snippets" id="chat-snippets" popover></div>
     <p class="sr" role="status" id="chat-said"></p>`;
   });
   const l = $('#chat-list');
@@ -564,7 +574,9 @@ function draw() {
   drawFiles(c);
   picker.drawPicker();
   options.drawOptions();
+  library.drawAssistants();
   drawList(l);
+  fillCovers(el());
   // every message was on screen at that point: only a message pushed later rises in
   for (const m of c.messages) delete m._new;
 }
@@ -986,6 +998,8 @@ export const actions = {
   'chats-new-temporary'() { side.closeDrawer(); startNew(true); },
   ...picker.actions,
   ...options.actions,
+  ...library.actions,
+  ...snippets.actions,
   'chat-service-edit'(b) {
     picker.closePicker();
     targets.addFor(S.chat, document.getElementById('dlg-byok'));
@@ -1122,7 +1136,7 @@ export const actions = {
 
 export function onChange(e) {
   const box = e.target;
-  if (!el()?.contains(box)) return;
+  if (library.onChange(e) || !el()?.contains(box)) return;
   if (box.id === 'chat-file') {
     addFiles([...(box.files || [])], pickFor && inView(pickFor) ? pickFor : S.chat);
     pickFor = null;
@@ -1136,6 +1150,8 @@ export function onChange(e) {
 export function onInput(e) {
   side.onInput(e);
   picker.onInput(e);
+  library.onInput(e);
+  snippets.onInput(e);
   if (e.target?.id === 'chat-edit' && S.chat.editing) S.chat.editing.draft = e.target.value;
   if (e.target?.id === 'chat-in') {
     const before = shownTarget();
@@ -1146,6 +1162,7 @@ export function onInput(e) {
 }
 
 export function onKey(e) {
+  if (snippets.onKey(e)) return;
   side.onKey(e);
   picker.onKey(e);
   if (e.target.id === 'chat-edit' && !composing(e)) {

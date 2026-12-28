@@ -82,8 +82,8 @@ await page.focus('#chat-settings');
 await page.keyboard.press('Enter');
 assert(await isOpen(page));
 const stops = [];
-for (let i = 0; i < 9; i++) { await page.keyboard.press('Tab'); stops.push(await at()); }
-assert.deepEqual(stops, ['chat-options-close', 'chat-option-system_prompt', 'chat-option-temperature', 'chat-option-top_p', 'chat-option-top_k', 'chat-option-min_p', 'chat-option-max_tokens', 'thinking', 'goto'], 'every field is a stop, in the order it is read');
+for (let i = 0; i < 10; i++) { await page.keyboard.press('Tab'); stops.push(await at()); }
+assert.deepEqual(stops, ['chat-options-close', 'chat-option-assistant', 'chat-option-system_prompt', 'chat-option-temperature', 'chat-option-top_p', 'chat-option-top_k', 'chat-option-min_p', 'chat-option-max_tokens', 'thinking', 'goto'], 'every field is a stop, in the order it is read');
 await page.keyboard.press('Shift+Tab');
 await page.keyboard.press('ArrowRight');
 await page.waitForFunction((id) => window.fake.conversations.get(id).settings.params.thinking === true, id);

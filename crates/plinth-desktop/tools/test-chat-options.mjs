@@ -51,13 +51,12 @@ test('what is no number is not saved and says so, and any number is for the engi
 });
 
 test('a new conversation is made with its options, and another one does not have them', async () => {
-  S.settings = { chat: { max_tokens: 300, thinking: false } };
   await panel();
-  assert.equal(field('max_tokens').value, '300', 'what every chat had before is where it begins');
+  await put('max_tokens', '300');
   await put('system_prompt', 'Be brief.');
   assert.ok($('#chat-part-head').textContent.includes('Has a system prompt'));
   await h.say('first');
-  assert.deepEqual(h.calls('chats_create')[0].settings, { system_prompt: 'Be brief.', params: { max_tokens: 300, thinking: false } });
+  assert.deepEqual(h.calls('chats_create')[0].settings, { system_prompt: 'Be brief.', params: { max_tokens: 300 }, assistant: { id: 'plain', name: '' } });
   assert.deepEqual(saved(), []);
   fake.end(S.chat.cid);
   await act('chats-new');
@@ -171,4 +170,28 @@ test('the context counts the system message that the backend really sends: the p
   await chats.load(S.chat);
   await settle();
   assert.equal(used(), tokens(`${prompt}\n\n${line}\n${notes}`) + rest);
+});
+
+test('a field that holds no number says what goes out meanwhile, and that is what goes out', async () => {
+  const c = await h.open([['q', 'a']], { settings: { params: { temperature: 0.7 } } }), said = (name) => $('#chat-options').querySelector(`#chat-option-wrong-${name}`).textContent;
+  await panel();
+  await put('temperature', 'warm');
+  await put('top_k', 'x');
+  assert.match(said('temperature'), /Enter a number\. For now 0\.7 is used/);
+  assert.match(said('top_k'), /For now it is not sent/);
+  await h.say('next');
+  assert.equal(h.calls('chats_send').length, 1, 'it is not held back');
+  assert.deepEqual([c.settings, saved()], [{ params: { temperature: 0.7 } }, []]);
+});
+
+test('what is wrong in a field stays with this conversation, and is gone when the panel is opened again', async () => {
+  const other = fake.seed({ title: 'T', turns: [['q', 'a']], settings: { params: { temperature: 0.2 } } }), c = await h.open([['q', 'a']], { settings: { params: { temperature: 0.7 } } });
+  for (const [id, want] of [[other.id, '0.2'], [c.id, '0.7']]) {
+    await panel();
+    await put('temperature', 'warm');
+    await chats.open(id);
+    await settle();
+    await panel();
+    assert.deepEqual([field('temperature').value, field('temperature').getAttribute('aria-invalid'), $('#chat-options').querySelector('#chat-option-wrong-temperature').textContent], [want, null, '']);
+  }
 });

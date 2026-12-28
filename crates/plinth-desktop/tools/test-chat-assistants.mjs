@@ -1,0 +1,139 @@
+// The assistants and the phrases: what a conversation gets from one, that a save which fails changes nothing and loses nothing, and when a
+// slash opens the phrases. The real chat page on mini-dom.mjs with the backend of fake-chats.mjs. Looks, the keyboard and the pictures:
+// tools/proof-chat-assistants.mjs.
+import assert from 'node:assert/strict';
+import { beforeEach, test } from 'node:test';
+import { chatPage, gate } from './chat-harness.mjs';
+
+const h = await chatPage();
+const { S, chat, chats, fake, $, settle, act } = h;
+const assistants = await h.load('screens/chat/assistants.js');
+const TRANSLATE = { id: 't', name: 'Translate', system_prompt: 'Translate {text} to English.', params: { temperature: 0.3 }, cover: 'tide' };
+const CODE = { id: 'c', name: 'Code', system_prompt: 'Write code.', params: { thinking: true }, cover: 'orbit' };
+const PLAIN = { id: 'plain', name: '', system_prompt: '', params: {}, cover: 'dawn' };
+beforeEach(async () => {
+  fake.reset();
+  fake.library = { default: 'plain', assistants: structuredClone([PLAIN, TRANSLATE, CODE]), snippets: [{ id: 's', title: 'Short', text: 'Be brief, {name}.' }] };
+  S.settings = {};
+  await assistants.again();
+  chats.start();
+  chats.dropSettings(S.chat);
+  await settle();
+});
+const button = (id) => ({ dataset: { id } });
+const dialog = () => $('#dlg-assistants') ?? h.root.querySelector('#dlg-assistants');
+const type = (id, value) => { const n = dialog().querySelector(id); n.value = value; chat.onInput({ target: n }); };
+
+test('a new conversation begins with the default one, or with the one that is chosen, and has a copy', async () => {
+  await h.say('one');
+  assert.deepEqual(h.calls('chats_create')[0].settings, { params: {}, assistant: { id: 'plain', name: '' } });
+  fake.end(S.chat.cid);
+  await act('chats-new');
+  await act('assistant-use', button('t'));
+  assert.ok($('#chat-part-head').textContent.includes('Has a system prompt'));
+  await h.say('two');
+  const cid = S.chat.cid, want = { system_prompt: 'Translate {text} to English.', params: { temperature: 0.3 }, assistant: { id: 't', name: 'Translate' } };
+  assert.deepEqual(h.calls('chats_create')[1].settings, want);
+  fake.end(cid);
+  await assistants.save((all) => { Object.assign(all.assistants[1], { system_prompt: 'New.', name: 'Other' }); });
+  await settle();
+  assert.deepEqual(fake.conversations.get(cid).settings, want, 'a change of the assistant changes no conversation');
+  await act('assistant-again');
+  assert.equal(fake.conversations.get(cid).settings.system_prompt, 'New.', 'until it is taken once more');
+  await assistants.save((all) => { all.default = 'c'; });
+  await act('chats-new');
+  assert.equal(chats.settingsOf(S.chat).assistant.id, 'c');
+  assert.deepEqual(assistants.recent().map((a) => a.id), ['t'], 'chosen by hand, not by default');
+});
+
+test('another assistant in the middle replaces everything, and a prompt that was typed can be brought back', async () => {
+  const mine = { system_prompt: 'Typed by hand.', params: { top_k: 5 } }, c = await h.open([['q', 'a']], { settings: mine });
+  await act('assistant-use', button('c'));
+  assert.deepEqual(c.settings, { system_prompt: 'Write code.', params: { thinking: true }, assistant: { id: 'c', name: 'Code' } });
+  assert.match($('#chat-undos').textContent, /Changed to 'Code'/);
+  await chats.undos.at(-1).undo();
+  assert.deepEqual(c.settings, mine);
+  await act('assistant-use', button('c'));
+  await chats.undos.at(-1).undo();
+  const n = chats.undos.length;
+  await h.open([['q', 'a']], { settings: assistants.templateOf(TRANSLATE) });
+  await act('assistant-use', button('c'));
+  assert.equal(chats.undos.length, n, 'nothing is lost when it was the prompt of an assistant');
+});
+
+test('a save that fails says so, changes nothing, and keeps the draft, also when the window is closed', async () => {
+  await act('assistants-open');
+  await act('assistant-edit', button('t'));
+  type('#assistant-system_prompt', 'A long new prompt.');
+  type('#assistant-temperature', '1');
+  fake.fail.chats_save_assistants = 'chat_store_disk_full';
+  await act('assistant-save', dialog().querySelector('[data-action="assistant-save"]'));
+  assert.match(dialog().textContent, /Not saved\. What was there is unchanged/);
+  assert.equal(dialog().querySelector('#assistant-system_prompt').value, 'A long new prompt.');
+  assert.deepEqual(fake.library.assistants[1], TRANSLATE);
+  assert.deepEqual(assistants.find('t'), TRANSLATE);
+  await act('assistants-open');
+  assert.match(dialog().textContent, /Unsaved changes/);
+  await act('assistant-edit', button('t'));
+  assert.equal(dialog().querySelector('#assistant-system_prompt').value, 'A long new prompt.');
+  // something else that is saved meanwhile does not take it away
+  await assistants.save((all) => { all.default = 'c'; });
+  await settle();
+  assert.equal(dialog().querySelector('#assistant-temperature').value, '1');
+  await act('assistant-save', dialog().querySelector('[data-action="assistant-save"]'));
+  assert.deepEqual(fake.library.assistants[1], { ...TRANSLATE, system_prompt: 'A long new prompt.', params: { temperature: 1 } });
+  assert.equal(fake.library.default, 'c');
+  assert.doesNotMatch(dialog().textContent, /Unsaved changes/);
+});
+
+test('what cannot be used is said under its field, and nothing is saved', async () => {
+  await act('assistants-open');
+  await act('assistant-new');
+  type('#assistant-top_k', 'x');
+  const n = h.calls('chats_save_assistants').length;
+  await act('assistant-save', dialog().querySelector('[data-action="assistant-save"]'));
+  assert.equal(h.calls('chats_save_assistants').length, n);
+  assert.match(dialog().querySelector('#assistant-wrong-name').textContent, /name/);
+  assert.match(dialog().querySelector('#assistant-wrong-top_k').textContent, /number/);
+  type('#assistant-name', 'Mine');
+  type('#assistant-top_k', '');
+  await act('assistant-save', dialog().querySelector('[data-action="assistant-save"]'));
+  assert.deepEqual([fake.library.assistants.at(-1).name, fake.library.assistants.at(-1).params], ['Mine', {}]);
+});
+
+test('one that is deleted comes back to its place, also as the default; a copy is another one', async () => {
+  await assistants.save((all) => { all.default = 't'; });
+  await act('assistants-open');
+  await act('assistant-delete', button('t'));
+  assert.deepEqual([fake.library.default, fake.library.assistants.map((a) => a.id)], ['plain', ['plain', 'c']]);
+  await act('assistant-default', button('c'));
+  await act('assistant-delete', button('c'));
+  await act('library-undo');
+  assert.deepEqual([fake.library.default, fake.library.assistants.map((a) => a.id)], ['c', ['plain', 'c']]);
+  assert.equal(dialog().querySelector('[data-action="assistant-delete"][data-id="plain"]'), null, 'the plain one stays');
+  await act('assistant-copy', button('c'));
+  const [, first, second] = fake.library.assistants;
+  assert.deepEqual({ ...second, id: 'c', name: 'Code' }, first);
+  assert.notEqual(second.id, first.id);
+});
+
+test('two saves come one after the other, each with what the one before made', async () => {
+  const g = gate();
+  fake.hold.chats_save_assistants = g.wait;
+  const one = assistants.save((all) => { all.default = 'c'; }), two = assistants.save((all) => { all.snippets.push({ id: 'n', title: '', text: 'x' }); });
+  g.open();
+  await Promise.all([one, two]);
+  assert.deepEqual([fake.library.default, fake.library.snippets.length], ['c', 2]);
+});
+
+test('a slash opens the phrases at the beginning or after a space only', () => {
+  const at = (text) => assistants.slashAt(text, text.length);
+  assert.deepEqual(at('/'), { from: 0, word: '' });
+  assert.deepEqual(at('hello /br'), { from: 6, word: 'br' });
+  assert.deepEqual(at('a\n/x'), { from: 2, word: 'x' });
+  for (const text of ['https://', 'https://a.b/c', '1/2', 'and/or', '/a b', '/etc/', '//', '']) assert.equal(at(text), null, text);
+  assert.deepEqual(assistants.slashAt('/ab cd', 2), { from: 0, word: 'a' }, 'what counts is before the cursor');
+  assert.deepEqual(assistants.matching('BRIEF').map((s) => s.id), ['s']);
+  assistants.lib.snippets.push({ id: 'x', title: 'Brief', text: '' }, { id: 'y', title: 'Not brief', text: '' });
+  assert.deepEqual(assistants.matching('brief').map((s) => s.id), ['x', 'y', 's'], 'the title before the text');
+});

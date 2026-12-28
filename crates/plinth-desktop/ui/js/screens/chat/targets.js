@@ -9,6 +9,7 @@ import { t } from '../../i18n.js';
 import { libraryIdentity, quantOf } from '../../modelidentity.js';
 import { mainEntries, startFile } from '../assets.js';
 import { begun, choose, changed, chosen, isSaving } from './chats.js';
+import * as assistants from './assistants.js';
 
 /* ---------- the cloud service ---------- */
 
@@ -80,8 +81,25 @@ const runningId = () => (running() ? S.instance.library_id || `${S.instance.repo
 const localPick = () => ({ kind: 'local', model: runningId(), instance_alias: S.instance?.alias });
 const servicePick = (model) => ({ kind: 'service', key_ref: service.ref, model: model || service.model, host: service.host });
 
-/** What a new conversation begins with: the kind that was picked last, by hand, in any conversation. */
+/** The model an assistant is meant for, as a choice; null when it has none, or one of a service that is not the saved one. */
+function pickFor(model) {
+  if (model?.kind === 'local') return { kind: 'local', model: model.model, instance_alias: runningId() === model.model ? S.instance.alias : null };
+  return model?.kind === 'service' && service.state === 'ready' && service.host === model.host ? servicePick(model.model) : null;
+}
+/** Lets a conversation use the model of an assistant that was chosen for it. Nothing is started by it: a new conversation then says that the
+ *  model does not run, with the button. One that exists keeps what it has when the model does not run, for the backend takes only that. */
+export function useModel(v, model) {
+  const pick = pickFor(model);
+  if (!pick || (v.cid != null && pick.kind === 'local' && pick.model !== runningId())) return undefined;
+  forgetWant(v);
+  v.choices++;
+  return choose(v, pick);
+}
+/** What a new conversation begins with: the model of the assistant that is the default, or the kind that was picked last, by hand, in any
+ *  conversation. */
 function usual() {
+  const own = pickFor(assistants.usual()?.model);
+  if (own) return own;
   const last = S.settings?.chat_target;
   if (last?.kind !== 'service' || !['ready', 'unknown'].includes(service.state)) return localPick();
   // before the service is read, the draft of somebody quick is for the one that was chosen
@@ -109,7 +127,7 @@ export function targetOf(v) {
 /** Whether it can be sent there now. Only for the page: the backend checks the same before it sends. */
 export function fits(target) {
   if (target?.kind === 'service') return service.state === 'ready' && target.service_id === service.ref && target.host === service.host;
-  return running() && target?.kind === 'local' && target.instance_alias === S.instance.alias && target.model === runningId();
+  return running() && target?.kind === 'local' && (target.instance_alias ?? S.instance.alias) === S.instance.alias && target.model === runningId();
 }
 
 /** Remembers what was picked by hand, for the next new conversation. */

@@ -861,10 +861,10 @@ test('what only a model on this PC has is not shown for the service', async () =
   await open(TARGET(0));
   const options = () => act('chat-options', $('#chat-settings')), has = (sel) => !!$('#chat-options').querySelector(sel), LIMIT = '#chat-option-max_tokens';
   await options();
-  assert.deepEqual(['#chat-thinking', '[data-to="monitor"]', LIMIT].map(has), [true, true, true]);
+  assert.deepEqual(['#chat-option-thinking', '[data-to="monitor"]', LIMIT].map(has), [true, true, true]);
   await pick('chat-pick-service');
   await options();
-  assert.deepEqual(['#chat-thinking', '[data-to="monitor"]', LIMIT].map(has), [false, false, true], 'the longest answer counts for both');
+  assert.deepEqual(['#chat-option-thinking', '[data-to="monitor"]', LIMIT].map(has), [false, false, true], 'the longest answer counts for both');
   await h.say('hi');
   const bar = () => { const n = $('#chat-list').querySelectorAll('.reply-stats').at(-1); return [n.querySelector('.badge')?.textContent, n.querySelectorAll('strong').map((v) => v.textContent)]; };
   // a service that reports what was used, and one that reports nothing

@@ -176,7 +176,7 @@ const press = async (...keys) => { for (const k of keys) { await page.keyboard.p
 await page.focus('[data-action="chats-new"]');
 const stops = [];
 for (let i = 0; i < 8; i++) { await press('Tab'); await page.waitForTimeout(250); stops.push(await at()); }
-assert.deepEqual(stops.map((s) => s.what), ['chats-new-temporary', 'chat-search', 'chats-open', 'chats-menu', 'chats-import', 'chat-models', 'chat-options', 'chat-suggest'], 'the list is one stop, with its menu');
+assert.deepEqual(stops.map((s) => s.what), ['chats-new-temporary', 'chat-search', 'chats-open', 'chats-menu', 'chats-import', 'chat-models', 'chat-options', 'assistant-use'], 'the list is one stop, with its menu');
 assert(stops.every((s) => s.ring === 'solid' && s.shown), `every stop is seen: ${JSON.stringify(stops)}`);
 await page.focus('#chat-search');
 const first = await press('ArrowDown'), second = await press('ArrowDown');
@@ -383,8 +383,9 @@ for (const width of [1280, 760, 420]) {
     }
     if (bar.scrollWidth > bar.clientWidth + 1 || n.scrollWidth > n.clientWidth + 1) out.push(`${i}: wider than the page`);
     for (const b of n.querySelectorAll('.msg-foot button')) if (b.getBoundingClientRect().top < box.bottom - 1) out.push(`${i}: a button covers it`);
+    bar.scrollIntoView({ block: 'center', behavior: 'instant' });
     const mid = values[0].getBoundingClientRect();
-    if (box.top > 0 && box.bottom < innerHeight && !bar.contains(document.elementFromPoint(mid.left + 2, mid.top + mid.height / 2))) out.push(`${i}: something is in front of it`);
+    if (!bar.contains(document.elementFromPoint(mid.left + 2, mid.top + mid.height / 2))) out.push(`${i}: something is in front of it`);
     return out;
   }));
   assert.deepEqual(wrong, [], `${width} px`);

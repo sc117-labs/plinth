@@ -12,6 +12,8 @@
 import { api } from '../../api.js';
 import { size } from '../../chat-context.js';
 import { S, notify, chatEvents } from '../../store.js';
+import * as assistants from './assistants.js';
+import { t } from '../../i18n.js';
 
 const PAGE = 50;
 /** Views that are kept only so that going back is instant. One with a draft or a running reply is always kept. */
@@ -49,6 +51,7 @@ const deleting = new Set();
 /** Whether anything but the words of a reply has changed since the page was drawn. */
 export const news = { any: true };
 export function changed() { news.any = true; notify('chat'); }
+assistants.onChange(changed);
 const coded = (e) => (e?.code ? { code: e.code, params: e.params || {}, next: e.next || [] } : { what: e?.message || String(e), why: '' });
 /** Whether the backend would refuse another turn: it writes a reply or a summary, or has one that is not saved. */
 const taken = (v) => !!(v.busy || v.sending || v.compacting || v.unsaved);
@@ -426,11 +429,13 @@ export function choose(v, pick) {
 /* ---------- options ---------- */
 
 /** What goes along with the messages of a conversation: `{ system_prompt?, params, assistant? }`. What is not saved yet counts, for the page
- *  shows it. One without `params` is from before there were any, and the backend goes on with those of the settings; a new one begins
- *  with them. */
+ *  shows it. One without `params` is from before there were any, and the backend goes on with those of the settings. A new one begins with
+ *  the assistant that is the default. */
 export function settingsOf(v) {
   const own = v.settings || v.meta?.settings;
   if (own?.params) return own;
+  const usual = v.cid == null && !own && assistants.usual();
+  if (usual) return assistants.templateOf(usual);
   const { max_tokens, thinking } = S.settings?.chat || {};
   return { ...own, params: { ...(max_tokens == null ? {} : { max_tokens }), ...(thinking == null ? {} : { thinking }) } };
 }
@@ -456,6 +461,18 @@ export function configure(v, settings) {
   changed();
   return v.configuring;
 }
+/** Gives a conversation what an assistant has, all of it. A prompt that is in no assistant is not lost: it can be brought back. */
+export async function assist(v, a) {
+  const before = settingsOf(v), prompt = before.system_prompt?.trim();
+  assistants.remember(a.id);
+  const done = await configure(v, assistants.templateOf(a));
+  if (!done || !prompt || assistants.lib.assistants.some((x) => x.system_prompt?.trim() === prompt)) return done;
+  const entry = { key: `s${++swaps}`, text: () => t('chats.assistant_chosen', { name: assistants.nameOf(a) }), undo: () => once(entry, async () => { if (!v.gone && !await configure(v, before)) throw Object.assign(new Error(), v.settingsError); }) };
+  offer(entry, 10_000);
+  changed();
+  return done;
+}
+let swaps = 0;
 /** Goes back to the options that are saved. */
 export function dropSettings(v) { Object.assign(v, { settings: null, settingsError: null }); changed(); }
 

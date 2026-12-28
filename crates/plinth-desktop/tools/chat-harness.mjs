@@ -13,7 +13,7 @@ export const MODEL = { state: 'running', name: 'm', repo: 'r', file: 'm.gguf', l
 export const TARGET = { kind: 'local', model: 'r/m.gguf', instance_alias: 'm' };
 
 export async function chatPage() {
-  const { root, flush, fire } = installDom('<section data-view="chat"></section><div id="toasts"></div><dialog id="dlg-info"><h2 id="di-t"></h2><div id="di-body"></div><div id="di-foot"></div></dialog>');
+  const { root, flush, fire } = installDom('<section data-view="chat"></section><div id="toasts"></div><dialog id="dlg-info"><h2 id="di-t"></h2><div id="di-body"></div><div id="di-foot"></div></dialog><dialog id="dlg-assistants"></dialog>');
   const listeners = {};
   /** What the other commands answer. A test may replace one. */
   const commands = { chat_capabilities: () => ({ model: 'm', vision: true }) };

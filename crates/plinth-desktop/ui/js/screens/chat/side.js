@@ -4,6 +4,7 @@ import { t, ta, locale } from '../../i18n.js';
 import { composing } from '../../compose.js';
 import { S } from '../../store.js';
 import * as chats from './chats.js';
+import { lib } from './assistants.js';
 import { syncRows } from './view.js';
 
 /* ---------- small state of the page ---------- */
@@ -137,6 +138,7 @@ function statusHtml(s) {
     s.read_only ? `<div class="notice" role="status">${ico('lock', true)}<span><b>${esc(what)}</b> ${esc(why)}</span></div>` : '',
     s.preserved ? note('preserved', esc(t('chats.preserved', { path: s.preserved })), 'warning') : '',
     s.interrupted ? note('interrupted', esc(t('chats.interrupted', { count: s.interrupted }))) : '',
+    lib.damaged ? note('assistants', esc(t('chats.assistants_damaged', { path: lib.damaged })), 'warning') : '',
   ].join('');
 }
 const undoHtml = (u) => `<div class="chat-undo"><span>${esc(u.text?.() || t('chats.deleted', { name: u.title || t('chats.untitled') }))}</span><button type="button" class="btn btn-outline sm" id="undo-${u.key}" data-action="chats-undo" data-key="${u.key}">${t('chats.undo')}</button></div>`;

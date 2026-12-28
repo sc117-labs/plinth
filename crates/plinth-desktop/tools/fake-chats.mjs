@@ -26,6 +26,10 @@ export class FakeChats {
     this.service = null;
     this.serviceError = null;
     this.serviceModels = [];
+    /** What `chats_assistants` has. */
+    this.library = { default: 'plain', assistants: [{ id: 'plain', name: '', system_prompt: '', params: {}, cover: 'dawn' }], snippets: [] };
+    this.damaged = null;
+    this.covers = new Map();
   }
 
   /* ---------- helpers ---------- */
@@ -255,6 +259,15 @@ export class FakeChats {
   chats_pin({ id, pinned }) { return this.change(id, { pinned }); }
   chats_set_target({ id, target: asked }) { const target = this.picked(asked); return { ...this.change(id, { target }), target }; }
   chats_set_settings({ id, settings }) { return this.change(id, { settings: structuredClone(settings) }); }
+  chats_assistants() { return { ...structuredClone(this.library), damaged: this.damaged }; }
+  chats_save_assistants(all) {
+    const next = structuredClone(all);
+    for (const a of next.assistants) if (a.cover?.data) { const image = `${this.covers.size + 1}`.padEnd(64, '0') + '.webp'; this.covers.set(image, a.cover.data); a.cover = { image }; }
+    if (!next.assistants.some((a) => a.id === 'plain')) next.assistants.unshift(this.library.assistants.find((a) => a.id === 'plain'));
+    if (!next.assistants.some((a) => a.id === next.default)) next.default = 'plain';
+    return structuredClone(this.library = next);
+  }
+  chats_cover({ image }) { return Uint8Array.from(atob(this.covers.get(image)), (c) => c.charCodeAt(0)).buffer; }
   chats_delete({ id }) {
     this.writable(id);
     const run = this.running.get(id);
