@@ -6,6 +6,10 @@ import { t, ta } from '../../i18n.js';
 /** The numbers, as [name in the settings, label]. */
 const NUMBERS = [['temperature', 'chats.temperature'], ['top_p', 'chats.top_p'], ['top_k', 'chats.top_k'], ['min_p', 'chats.min_p']];
 const WHOLE = new Set(['top_k', 'max_tokens']);
+/** The engine keeps whole numbers in 32 bits: a larger one would become another one there, without a word. */
+const MOST = 2 ** 31 - 1;
+const numberOf = (text) => Number(String(text).trim().replace(',', '.'));
+const tooBig = (name, n) => WHOLE.has(name) && Number.isFinite(n) && Math.abs(n) > MOST;
 const THINKING = [['', 'chats.default'], ['on', 'chats.on'], ['off', 'chats.off']];
 export const PARAMS = [...NUMBERS.map(([name]) => name), 'max_tokens', 'thinking'];
 
@@ -16,22 +20,22 @@ export function shown(settings, name) {
   if (name === 'thinking') return value == null ? '' : value ? 'on' : 'off';
   return value == null ? '' : String(value);
 }
-/** The settings with this field in them, or null when what is in it is no number. */
+/** The settings with this field in them, or null when what is in it is no number, or too large a one. */
 export function withField(settings, name, text) {
   const next = structuredClone(settings), { params } = next, clean = String(text).trim();
   if (name === 'system_prompt') { if (clean) next.system_prompt = text; else delete next.system_prompt; return next; }
   if (!clean) delete params[name];
   else if (name === 'thinking') params.thinking = clean === 'on';
   else {
-    const n = Number(clean.replace(',', '.'));
-    if (!Number.isFinite(n) || (WHOLE.has(name) && !Number.isInteger(n)) || (name === 'max_tokens' && n < 1)) return null;
+    const n = numberOf(clean);
+    if (!Number.isFinite(n) || tooBig(name, n) || (WHOLE.has(name) && !Number.isInteger(n)) || (name === 'max_tokens' && n < 1)) return null;
     params[name] = n;
   }
   return next;
 }
-/** What is said about a field that holds no number. With `used`, what is saved for it, also what goes out meanwhile. */
-export function wrongText(name, used = null) {
-  const what = t(WHOLE.has(name) ? 'chats.not_whole' : 'chats.not_a_number');
+/** What is said about a field whose text `withField` did not take. With `used`, what is saved for it, also what goes out meanwhile. */
+export function wrongText(name, text, used = null) {
+  const what = t(tooBig(name, numberOf(text)) ? 'chats.too_big' : WHOLE.has(name) ? 'chats.not_whole' : 'chats.not_a_number');
   return used == null ? what : used === '' ? t('chats.wrong_unset', { what }) : t('chats.wrong_used', { what, value: used });
 }
 

@@ -8,7 +8,7 @@
 // sent, and the line above the composer says so for a cloud service. js/attachments.js holds
 // the rules (what a file is, how big it may be, what the chip says); this screen reads the file, keeps one copy in the message
 // and asks the backend whether the running model can see (the same facts the library card shows).
-import { $, esc, ico, bad, toast, errorBlock, errParts, redrawKeepFocus, copyText, markCopied, infoDialog } from '../util.js';
+import { $, esc, ico, bad, toast, toastPlace, errorBlock, errParts, redrawKeepFocus, copyText, markCopied, infoDialog } from '../util.js';
 import { S, running } from '../store.js';
 import { api } from '../api.js';
 import { t, th, ta, lz, raw, getLang } from '../i18n.js';
@@ -564,6 +564,7 @@ export function render() {
   for (const m of c.messages) delete m._new;
 }
 side.menuMore((cid) => (chats.isOpen(cid) && sendable(S.chat) && canCompact(S.chat) ? [['chat-compact', 'dedup', t('chat.compact')]] : []));
+toastPlace.above = () => $('#chat-list');
 side.onRedraw(() => { if (el() && !el().hidden) render(); });
 
 /** Brings the page up to date without building it again. */

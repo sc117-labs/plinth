@@ -3887,6 +3887,7 @@
   "chats.needs_text": "It needs a text",
   "chats.not_a_number": "Enter a number",
   "chats.not_whole": "Enter a whole number",
+  "chats.too_big": "The number is too large",
   "chats.wrong_unset": "{what}. For now it is not sent",
   "chats.wrong_used": "{what}. For now {value} is used",
   "chats.show_earlier": "{count, plural, one {Show # earlier message} other {Show # earlier messages}}",

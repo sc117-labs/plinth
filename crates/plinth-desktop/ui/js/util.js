@@ -80,12 +80,16 @@ export const hint = (id, text = lz('common.what_is_this')) => `<button type="but
 const timers = new Set();
 export const later = (fn, ms) => { const id = setTimeout(() => { timers.delete(id); fn(); }, ms); timers.add(id); return id; };
 
+/** A page with a field at the bottom says what is above it: a toast is over that, and not over the field. */
+export const toastPlace = { above: null };
 export function toast(msg, icon = 'success') {
   const el = document.createElement('div');
   el.className = 'toast';
   el.innerHTML = `<span class="draw">${ico(icon, true)}</span><span>${esc(msg)}</span>`;
   const host = $('#toasts');
   host.append(el);
+  const above = toastPlace.above?.()?.getBoundingClientRect();
+  if (toastPlace.above) Object.assign(host.style, above?.height ? { bottom: `${window.innerHeight - above.bottom + 8}px`, left: `${above.left + above.width / 2}px` } : { bottom: '', left: '' });
   // A popover sits in the top layer, so a toast shows above an open modal dialog.
   try { if (host.matches(':popover-open')) host.hidePopover(); host.showPopover(); } catch { /* older engine: plain overlay */ }
   dropIn(el);

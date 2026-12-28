@@ -229,7 +229,7 @@ dialog.onb[open] { display: grid; animation: onb-in var(--motion-long) var(--mot
   .onb-steps li.on { transform: none; }
 }
 
-.toasts[popover] { margin: 0; padding: 0; border: 0; background: transparent; color: inherit; overflow: visible; inset: auto auto var(--space-26) 50%; }
+.toasts[popover] { margin: 0; padding: 0; border: 0; background: transparent; color: inherit; overflow: visible; inset: auto auto var(--space-26) 50%; width: max-content; max-width: calc(100vw - var(--space-34)); }
 .toasts[popover]:not(:popover-open) { display: none; }
 .standalone { padding: var(--space-48); max-width: 560px; margin: auto; }
 

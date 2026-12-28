@@ -3887,6 +3887,7 @@
   "chats.needs_text": "要有内容",
   "chats.not_a_number": "要填数字",
   "chats.not_whole": "要填整数",
+  "chats.too_big": "数字太大",
   "chats.wrong_unset": "{what}，目前不发送这一项",
   "chats.wrong_used": "{what}，目前仍按 {value}",
   "chats.show_earlier": "显示更早的 {count} 条消息",

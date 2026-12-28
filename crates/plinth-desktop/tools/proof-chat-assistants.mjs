@@ -95,6 +95,7 @@ for (const l of ['zh-CN', 'en']) for (const v of ['light', 'dark']) {
   await page.click('#chat-assistants [data-action="assistant-use"][data-id="a0"]');
   await page.waitForSelector('#toasts .toast');
   await shot('11-model-off');
+  assert(await page.evaluate(() => document.querySelector('#toasts .toast').getBoundingClientRect().bottom <= document.querySelector('.composer').getBoundingClientRect().top), 'a toast is not over the composer');
   u.done();
   await u.browser.close();
 }

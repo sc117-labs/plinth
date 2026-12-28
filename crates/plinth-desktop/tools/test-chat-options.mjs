@@ -195,3 +195,15 @@ test('what is wrong in a field stays with this conversation, and is gone when th
     assert.deepEqual([field('temperature').value, field('temperature').getAttribute('aria-invalid'), $('#chat-options').querySelector('#chat-option-wrong-temperature').textContent], [want, null, '']);
   }
 });
+
+test('a whole number that is too large for the engine is said at its field, and never saved', async () => {
+  const c = await h.open([['q', 'a']], { settings: { params: { max_tokens: 900 } } }), said = (name) => $('#chat-options').querySelector(`#chat-option-wrong-${name}`).textContent;
+  await panel();
+  await put('max_tokens', '2147483648');
+  await put('top_k', '99999999999');
+  assert.match(said('max_tokens'), /^The number is too large\. For now 900 is used$/);
+  assert.match(said('top_k'), /The number is too large\. For now it is not sent/);
+  assert.deepEqual([c.settings.params, saved()], [{ max_tokens: 900 }, []]);
+  await put('max_tokens', '2147483647');
+  assert.deepEqual([c.settings.params, said('max_tokens')], [{ max_tokens: 2147483647 }, '']);
+});

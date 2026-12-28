@@ -72,7 +72,7 @@ function commit(f) {
   if (f.value === shown(settings, name)) { right(name); return; }
   const next = withField(settings, name, f.value);
   if (!next) {
-    P.wrong[name] = wrongText(name, shown(settings, name));
+    P.wrong[name] = wrongText(name, f.value, shown(settings, name));
     drawOptions();
     return;
   }

@@ -155,7 +155,7 @@ function fillEditor(all) {
 function made() {
   const f = now(), bads = {};
   let settings = { params: {} };
-  for (const p of PARAMS) { const next = withField(settings, p, f[p]); if (next) settings = next; else bads[p] = wrongText(p); }
+  for (const p of PARAMS) { const next = withField(settings, p, f[p]); if (next) settings = next; else bads[p] = wrongText(p, f[p]); }
   if (!f.name.trim() && L.id !== PLAIN) bads.name = t('chats.needs_name');
   if (Object.keys(bads).length) { drafts.set(L.id, { fields: { ...f }, wrong: bads }); return null; }
   return { id: L.id === NEW ? crypto.randomUUID() : L.id, name: f.name.trim(), system_prompt: f.system_prompt, params: settings.params, cover: f.cover, ...(f.model ? { model: JSON.parse(f.model) } : {}) };
