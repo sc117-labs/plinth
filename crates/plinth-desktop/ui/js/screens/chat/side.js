@@ -117,15 +117,15 @@ function notesHtml() {
   if (!s) return '';
   return importHtml() + statusHtml(s);
 }
-/** Why a file did not become a conversation. The store says it in English and without a code of its own, so its words are looked
- *  up here; tools/test-chats.mjs checks that they are still the ones it says. */
-export const IMPORT_REASONS = { 'is not a Plinth chat export': 'chats.import_not_plinth', 'has another format or a newer version': 'chats.import_newer' };
+/** Why a file did not become a conversation. The words of a `chat_import_*` code say everything: what is wrong with the file, what to do,
+ *  and that nothing was imported. Any other code only says what went wrong. */
 function importHtml() {
   const e = chats.importing.error;
   if (!e) return '';
-  const { what, why } = errParts(e), known = Object.entries(IMPORT_REASONS).find(([words]) => String(e.params?.detail).includes(words))?.[1];
-  const reason = e.code === 'chat_not_accepted' ? t(known || 'chats.import_damaged') : `${what}${t('sep.sentence')}${why}`;
-  return `<div class="notice" role="alert">${ico('warning', true)}<span><b>${t('chats.import_failed')}</b> ${esc(reason)} ${t('chats.import_nothing')}</span><button type="button" class="icon-btn" data-action="chats-dismiss" data-note="import" aria-label="${ta('chats.dismiss')}">${ico('close', true)}</button></div>`;
+  const { what, why } = errParts(e);
+  const text = e.code?.startsWith('chat_import_') ? `<b>${esc(what)}</b>${t('sep.sentence')}${esc(why)}`
+    : `<b>${t('chats.import_failed')}</b> ${esc(what)}${t('sep.sentence')}${esc(why)} ${t('chats.import_nothing')}`;
+  return `<div class="notice" role="alert">${ico('warning', true)}<span>${text}</span><button type="button" class="icon-btn" data-action="chats-dismiss" data-note="import" aria-label="${ta('chats.dismiss')}">${ico('close', true)}</button></div>`;
 }
 function statusHtml(s) {
   const note = (id, text, icon = 'info') => (chats.store.seen.has(id) ? '' : `<div class="notice" role="status">${ico(icon, true)}<span>${text}</span><button type="button" class="icon-btn" data-action="chats-dismiss" data-note="${id}" aria-label="${ta('chats.dismiss')}">${ico('close', true)}</button></div>`);

@@ -20,10 +20,10 @@ With different English and Chinese fixture texts, compaction changes the active 
 ## Reproduce
 
 1. Run `cargo check -p plinth-desktop` to stage the UI and `cargo test -p plinth-engines --test lan_chat` to build the fixture and check the permission boundary.
-2. From the repository root run `python crates/plinth-desktop/tools/proof-lan-chat.py <path-to-lan_chat-test-executable>` with Python Playwright and Edge installed. The script starts the ignored fixture itself. Output goes to `target/lan-chat-evidence`.
+2. From the repository root run `python crates/plinth-desktop/tools/proof-lan-chat.py <path-to-lan_chat-test-executable>` with Python Playwright and Edge installed. The script starts the ignored fixture itself. Output goes to `target/lan-chat-evidence`. It checks the page in the browser and the address to copy. The desktop chat that the desktop and WebView2 pictures show was replaced since; `tools/test-chats.mjs` checks how it summarizes now.
 3. In `crates/plinth-desktop`, run `node --test tools/test-*.mjs`. The context tests exercise independent requests, splitting a Unicode turn, second-pass reduction, cancellation, empty or stale output, insufficient space and no progress. The chat race tests exercise the desktop bridge.
 
-4. Run `cargo test -p plinth-engines --test gateway_instances`. For the native proof on Windows, build `cargo build -p plinth-desktop --features mock-backend,custom-protocol` immediately before `python crates/plinth-desktop/tools/proof-lan-chat-native.py`. Use only the mock binary. Its demo gateway uses loopback port 17870. The script uses an ephemeral WebView2 debugging port and a fresh data directory.
+4. Run `cargo test -p plinth-engines --test gateway_instances`.
 
 ## Two-device acceptance still required
 

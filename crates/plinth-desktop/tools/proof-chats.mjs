@@ -131,7 +131,7 @@ for (const l of ['zh-CN', 'en']) {
     await shot('13-delete-message');
     await page.click('.chat-undo button');
     await page.waitForFunction(() => document.querySelectorAll('.ask-block').length === 2);
-    await page.evaluate(() => { fake.fail.chats_import = { code: 'chat_not_accepted', params: { detail: 'not accepted: the import is not a Plinth chat export' } }; });
+    await page.evaluate(() => { fake.fail.chats_import = { code: 'chat_import_not_plinth', params: { detail: 'the import is not a Plinth chat export' } }; });
     await page.click('[data-action="chats-import"]');
     await page.waitForSelector('[data-note="import"]');
     await shot('14-import-failed');

@@ -5,7 +5,6 @@
 // that every button is reached with the keyboard and without a pointer that hovers, is checked by tools/proof-chats.mjs.
 // Run: node --test tools/test-chat-messages.mjs
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
 import { beforeEach, test } from 'node:test';
 import { chatPage, gate, MODEL, TARGET } from './chat-harness.mjs';
 
@@ -693,19 +692,16 @@ test('a file that cannot be imported says why, adds nothing, and the note can be
   await h.open([['q', 'a']]);
   const before = chats.list.items.length;
   const refused = async (code, params) => { fake.fail.chats_import = { code, params }; await act('chats-import'); return $('#chat-side-notes').textContent; };
-  const said = (detail) => refused('chat_not_accepted', { detail: `not accepted: ${detail}` });
-  assert.match(await said('the import is not a Plinth chat export'), /not a conversation that Plinth exported/);
-  assert.match(await said('the import has another format or a newer version'), /Update Plinth/);
-  assert.match(await said('an attachment does not match its size or hash'), /damaged or was changed/);
+  const reasons = { chat_import_not_plinth: 'not a conversation exported from Plinth', chat_import_version: 'Update Plinth', chat_import_damaged: 'damaged or was changed' };
+  for (const [code, words] of Object.entries(reasons)) {
+    const said = await refused(code, { detail: 'English words of the store' });
+    assert.ok(said.includes(words), said);
+    assert.equal(said.match(/Nothing was/g).length, 1, 'it is said once');
+    assert.equal(said.includes('of the store'), false);
+  }
   assert.match(await refused('chat_too_large', { size: 6e8, limit: 5.4e8 }), /too large[\s\S]*Nothing was added/);
   assert.match(await refused('io_error', { path: 'D:/x.json', detail: 'gone' }), /D:\/x\.json/);
   assert.equal(chats.list.items.length, before);
   await act('chats-dismiss');
   assert.equal($('#chat-side-notes').textContent.trim(), '');
-});
-
-test('the words the page looks for in a refused import are the ones the store says', async () => {
-  const { IMPORT_REASONS } = await h.load('screens/chat/side.js');
-  const store = readFileSync(new URL('../../plinth-chatstore/src/transfer.rs', import.meta.url), 'utf8');
-  for (const words of Object.keys(IMPORT_REASONS)) assert.ok(store.includes(words), words);
 });

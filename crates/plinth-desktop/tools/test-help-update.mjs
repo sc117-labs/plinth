@@ -23,8 +23,8 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const jsDir = path.join(here, '..', 'ui', 'js');
 const mainSrc = readFileSync(path.join(jsDir, 'main.js'), 'utf8');
 const onboardingSrc = readFileSync(path.join(jsDir, 'onboarding.js'), 'utf8');
-// The UI modules import each other relatively and the checkout has no "type": "module" (the temp-copy loading
-// tools/test-byok-preview.mjs uses).
+// The UI modules import each other relatively and the checkout has no "type": "module", so they are
+// loaded from a temporary copy that has one.
 const dir = mkdtempSync(path.join(os.tmpdir(), 'plinth-help-update-'));
 cpSync(jsDir, dir, { recursive: true });
 writeFileSync(path.join(dir, 'package.json'), '{"type":"module"}');
