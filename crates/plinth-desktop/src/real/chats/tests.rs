@@ -1252,6 +1252,36 @@ async fn a_text_that_is_only_kept_is_saved_and_not_sent() {
     assert_eq!((&saved["mime"], &saved["size"]), (&json!("text/plain; plinth=kept"), &json!(5_000_000)));
 }
 
+/// Whatever is asked later goes by the saved files: a text that was only kept still stays here, also in an import, and a long one that was
+/// added when only its first 256,000 bytes went out goes out whole.
+#[tokio::test]
+async fn later_requests_have_saved_texts_whole_and_kept_ones_not_at_all() {
+    let (mut rig, server) = (rig(), Server::new().await);
+    rig.use_service(format!("http://{}", server.addr));
+    let (id, version) = rig.create(pick(None)).await;
+    let store = rig.store().await;
+    let text = |name: &str, mime: &str, bytes: String| TurnFile::New { name: name.into(), mime: mime.into(), bytes: bytes.into() };
+    let long = format!("{}the end", "x".repeat(300_000));
+    let files = vec![text("r.pdf.txt", "text/plain; plinth=kept", "only kept".into()), text("log.txt", "text/plain", long.clone())];
+    let t = store.begin_turn(TurnRequest { conversation: id, parent: None, expected_version: version, op: TurnOp::Send { content: "q".into(), files } }).unwrap();
+    store.finish(t.reply, Finish { content: Some("a".into()), ..Finish::new(Status::Done) }).unwrap();
+    let copy = store.import_json(store.export_json(id).unwrap().as_bytes()).unwrap().id;
+    cmds::set_target(&rig.app, copy, pick(None).unwrap()).await.unwrap();
+
+    let want = json!([{ "type": "text", "text": "q" }, { "type": "text", "text": format!("[File: log.txt (300007 bytes)]\n{long}\n") }]);
+    for id in [id, copy] {
+        let (question, reply) = (rig.thread(id).await[0]["id"].as_i64(), rig.thread(id).await[1]["id"].as_i64());
+        for (parent, op) in [(reply, say("more")), (question, Op::Regenerate)] {
+            let version = store.get(id).unwrap().version;
+            let t = rig.start(id, parent, version, op).await.unwrap();
+            let conn = server.next().await;
+            assert!(conn.body["messages"][0]["content"] == want, "{:.300}", conn.body);
+            conn.answer("500 Oops", "").await;
+            rig.done(&t["request"]).await;
+        }
+    }
+}
+
 /// Some models refuse a request in which two questions follow each other, and a reply that failed leaves just that behind.
 #[tokio::test]
 async fn questions_without_an_answer_between_them_are_sent_as_one() {
