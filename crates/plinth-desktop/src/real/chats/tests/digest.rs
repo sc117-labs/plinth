@@ -62,6 +62,27 @@ async fn a_long_document_is_read_in_parts_and_answered_from_the_notes() {
     server.nobody_comes().await;
 }
 
+/// The figures are there to find out why a reply was slow. The reading would be all of the first-token delay otherwise.
+#[tokio::test]
+async fn the_figures_are_those_of_the_answer_and_not_of_the_reading() {
+    let (mut rig, server) = (rig(), Server::new().await);
+    rig.use_service(format!("http://{}", server.addr));
+    let (id, version) = rig.create(pick(None)).await;
+    let pages: Vec<String> = (1..=3).map(|n| page(n, 500)).collect();
+    let t = rig.start(id, None, version, Op::Send { content: "sum it up".into(), files: document(&pages) }).await.unwrap();
+    for _ in 0..2 {
+        let conn = server.next().await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        conn.notes("notes").await;
+    }
+    server.next().await.notes("a house").await;
+    let done = rig.done(&t["request"]).await;
+    let ms = |key: &str| done[key].as_f64().unwrap();
+    assert!(ms("ttft_ms") < 1500.0 && ms("elapsed_ms") < 1500.0 && ms("reading_ms") >= 3000.0, "{done}");
+    assert_eq!(done["reading_requests"], 2);
+    assert_eq!(rig.thread(id).await[1]["usage"]["reading_requests"], 2);
+}
+
 /// The last request has the notes and the conversation. While the last part is read, the user saves another service.
 #[tokio::test]
 async fn the_notes_go_to_no_service_that_was_saved_meanwhile() {

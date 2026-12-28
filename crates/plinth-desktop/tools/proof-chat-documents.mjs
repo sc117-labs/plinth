@@ -80,8 +80,9 @@ for (const l of ['zh-CN', 'en']) for (const v of ['light', 'dark']) {
   await page.evaluate(() => { const [id, run] = [...window.fake.running][0]; window.fake.emit('chat://delta', { id: run.request, conversation: id, reply: run.reply, done: false, elapsed_ms: 9, reading: { pass: 1, part: 2, parts: 3, from: 4, to: 6 } }); });
   await page.waitForSelector('.doc-reading');
   await shot('13-reading');
-  await page.evaluate(() => { const [id] = window.fake.running.keys(); window.fake.end(id, 'done'); });
+  await page.evaluate((words) => { const [id, run] = [...window.fake.running][0]; window.fake.conversations.get(id).messages.get(run.reply).content = words; window.fake.end(id, 'done', { reading_requests: 3, reading_ms: 130_000 }); }, w.slides.slice(0, 5).join('\n\n'));
   await page.waitForSelector('.msg-attach [data-action="chat-doc-again"]');
+  await shot('14-summary');
   await u.seed({ target: cloud });
   await u.add(w.name, u.long);
   await shot('9-cloud');

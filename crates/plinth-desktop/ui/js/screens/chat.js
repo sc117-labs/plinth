@@ -200,9 +200,11 @@ function statsHtml(m) {
   const speed = figure(s.decode_tps, 2, 'token/s', s.tok_s), generated = figure(s.completion_tokens, 0, 'token', s.tokens);
   const all = [[t('chat.ttft'), figure(s.ttft_ms, 3, 'ms')], [t('chat.total'), figure(s.total_tokens, 0, 'token')], [t('chat.prefill'), figure(s.prefill_tps, 2, 'token/s')], [t('chat.decode'), speed], [t('chat.generated'), generated]];
   const writing = m.done === false;
-  if (!writing && all.every(([, v]) => v === '—')) return t('chat.unavailable');
+  // a document was read in parts first: that is no part of the figures of the reply
+  const read = s.reading_requests ? `<span>${t('chats.doc_read_took', { count: s.reading_requests, time: docs.duration(s.reading_ms) })}</span>` : '';
+  if (!writing && all.every(([, v]) => v === '—')) return `${t('chat.unavailable')}${read}`;
   const estimated = `${speed}${generated}`.includes('≈');
-  return `<span class="badge ${estimated ? 'mist' : 'sage'} plain">${writing ? t('common.generating') : estimated ? t('chat.approx') : t('studio.measured')}</span>${all.map(([k, v]) => `<span>${k} <strong>${v}</strong></span>`).join('')}`;
+  return `<span class="badge ${estimated ? 'mist' : 'sage'} plain">${writing ? t('common.generating') : estimated ? t('chat.approx') : t('studio.measured')}</span>${all.map(([k, v]) => `<span>${k} <strong>${v}</strong></span>`).join('')}${read}`;
 }
 
 /** The editor in place of a message of the person. Its field and its files are left alone by a redraw. */

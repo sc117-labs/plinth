@@ -239,6 +239,8 @@ export function draw(holder) {
   }
 }
 
+/** How long something took, in seconds or minutes and seconds. */
+export const duration = (ms) => { const s = Math.max(1, Math.round((ms || 0) / 1000)); return s < 60 ? t('common.s', { s }) : t('common.min_s', { ms: Math.floor(s / 60), ms2: s % 60 }); };
 /** What is said while a document is read for the reply `m`: which part, and which pages of the document in `question` that is. */
 export function readingHtml(m, question) {
   const { pass, part, parts, from, to } = m.reading, a = question?.attachments?.find(documents.readInParts), unit = /;\s*unit=(\w+)/.exec(a?.mime)?.[1];

@@ -61,7 +61,7 @@ export const isOpen = (cid) => S.chat.cid != null && S.chat.cid === cid;
 /* ---------- messages ---------- */
 
 /** What the engine measured, from the figures saved with a reply or told with its last event. */
-const FIGURES = ['ttft_ms', 'total_tokens', 'completion_tokens', 'prompt_tokens', 'prefill_tps', 'decode_tps', 'tokens', 'tok_s', 'elapsed_ms', 'vram_mb'];
+const FIGURES = ['ttft_ms', 'total_tokens', 'completion_tokens', 'prompt_tokens', 'prefill_tps', 'decode_tps', 'tokens', 'tok_s', 'elapsed_ms', 'vram_mb', 'reading_requests', 'reading_ms'];
 function figures(into, from) {
   for (const key of FIGURES) if (Number.isFinite(from?.[key]) && from[key] >= 0) into[key] = from[key];
   return into;

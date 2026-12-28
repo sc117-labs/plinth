@@ -256,6 +256,7 @@ pub(super) async fn start(app: &Arc<App>, page: Page, turn: Ask) -> Result<Value
         prefill,
         handed: AtomicBool::new(false),
         started: Instant::now(),
+        reading: None,
         content: String::new(),
         thinking: String::new(),
         at: (0, 0),
@@ -412,7 +413,10 @@ struct Reply {
     prefill: bool,
     /// The request may have left this PC. Until then the page may say that nothing was sent.
     handed: AtomicBool,
+    /// When the turn began, or the last request of one for which a document was read in parts.
     started: Instant,
+    /// How many requests the reading took, and how long.
+    reading: Option<(usize, Duration)>,
     content: String,
     thinking: String,
     /// The length of the thinking and the content so far, in the units of a JavaScript string.
@@ -444,8 +448,9 @@ impl Reply {
     }
 
     /// Reads a document in parts and puts the notes on them into the question, as a text file. A text that needs no parts goes in as it is.
-    /// `chat://delta` says which part is read. Dropping this drops the request that is out. The answer is whether it was read in parts.
-    async fn digest(&self, path: &mut RequestPath) -> Result<bool, End> {
+    /// `chat://delta` says which part is read. Dropping this drops the request that is out. The answer is how many requests
+    /// that took.
+    async fn digest(&self, path: &mut RequestPath) -> Result<usize, End> {
         let own = self.own.clone();
         let mut whole = path.clone();
         let last = path.messages.last_mut().expect("the question");
@@ -479,11 +484,13 @@ impl Reply {
         };
         if let Some(text) = notes.at_once() {
             put(&name, &text);
-            return Ok(false);
+            return Ok(0);
         }
         let instruction = format!("{PART}{question}");
+        let mut requests = 0;
         loop {
             let texts = notes.next_pass().map_err(space)?;
+            requests += texts.len();
             let (mut answers, mut page) = (Vec::with_capacity(texts.len()), 1);
             for (i, text) in texts.iter().enumerate() {
                 // read again for each request, as for a summary of the conversation: none goes out after the address or key has changed
@@ -498,14 +505,14 @@ impl Reply {
             }
             if let Some(notes) = notes.answered(&answers).map_err(space)? {
                 put(&format!("notes on all of {name}"), &notes);
-                return Ok(true);
+                return Ok(requests);
             }
         }
     }
 
     /// Builds the request and sends it once. Dropping this at any point drops the request with it.
     async fn open(&mut self, mut path: RequestPath) -> Result<reqwest::Response, End> {
-        let in_parts = path.messages.last().is_some_and(is_digest) && self.digest(&mut path).await?;
+        let requests = if path.messages.last().is_some_and(is_digest) { self.digest(&mut path).await? } else { 0 };
         let (name, images) = match &self.route {
             Route::Local(inst) => {
                 let pictures = path.messages.iter().flat_map(|m| &m.files).any(is_image);
@@ -523,10 +530,13 @@ impl Reply {
         let list = taking_turns(&list, images, &name).map_err(|r| End { status: Status::Refused, error: Some(UiErr::of(r.coded())) })?;
         #[cfg(test)]
         self.app.cross_test_gate("chats.after_history").await;
-        if in_parts {
+        if requests > 0 {
             // Reading took its time, and the service or the model may be another one by now: the notes and the conversation go only to
             // the one that was chosen. Nothing waits between this and the sending.
             self.route = route(&self.app, &self.target).await.map_err(|e| End::failed(UiErr::of(e)))?;
+            // the figures are those of the answer; how long the reading took is told beside them
+            self.reading = Some((requests, self.started.elapsed()));
+            self.started = Instant::now();
         }
         let params = self.own.params(&self.app);
         let body = match &self.route {
@@ -697,6 +707,10 @@ impl Reply {
         // the wait for what may follow a complete reply is no part of its time
         let end = self.finished.unwrap_or_else(Instant::now);
         let mut v = json!({ "elapsed_ms": (end - self.started).as_millis() as u64 });
+        if let Some((requests, took)) = self.reading {
+            v["reading_requests"] = json!(requests);
+            v["reading_ms"] = json!(took.as_millis() as u64);
+        }
         let local = matches!(self.route, Route::Local(_));
         let tokens = self.completion.or(local.then_some(self.chunks));
         v["tokens"] = json!(tokens);

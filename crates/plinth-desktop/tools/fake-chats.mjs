@@ -168,7 +168,7 @@ export class FakeChats {
   finish(id, status, more) {
     const run = this.running.get(id), c = this.conversations.get(id), m = c.messages.get(run.reply);
     // what is saved with the reply is what its last event tells
-    const usage = { ttft_ms: 100.5, total_tokens: 120, completion_tokens: null, prefill_tps: null, decode_tps: null, tokens: 20, tok_s: 50, elapsed_ms: 900 };
+    const usage = { ttft_ms: 100.5, total_tokens: 120, completion_tokens: null, prefill_tps: null, decode_tps: null, tokens: 20, tok_s: 50, elapsed_ms: 900, reading_requests: null, reading_ms: null };
     for (const key of Object.keys(usage)) if (key in more) usage[key] = more[key];
     const event = { id: run.request, conversation: id, reply: run.reply, done: true, delta: '', status, finish_reason: status === 'done' ? 'stop' : null, sent: true, ...usage, ...(status === 'stopped' ? { cancelled: true } : {}), ...more };
     Object.assign(m, { status, finish_reason: event.finish_reason, usage, model: this.instance()?.name || null });

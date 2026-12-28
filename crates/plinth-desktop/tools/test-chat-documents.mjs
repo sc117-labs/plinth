@@ -249,8 +249,9 @@ test('a document is summarized in parts: how many is said before, where it is wh
   await settle();
   assert.match($('.doc-reading').textContent, /Summarizing talk\.pptx\s*part 2 of 3 . slide 4\u20136/);
   assert.equal(S.chat.messages.at(-1).stats?.ttft_ms, undefined, 'the reply has not begun');
-  fake.end(S.chat.cid, 'done');
+  fake.end(S.chat.cid, 'done', { reading_requests: 4, reading_ms: 130_000 });
   await settle();
+  assert.match($('.reply-block.last .reply-stats').textContent, /Reading the file: 4 requests, 2 min 10 s$/, 'beside the figures of the reply, not in them');
   assert.equal($('.doc-reading'), null);
   assert.match($('#chat-list').textContent, /talk\.pptx . Summarize in parts/);
   assert.ok($('[data-action="chat-doc-again"]'), 'and it can be chosen from');
