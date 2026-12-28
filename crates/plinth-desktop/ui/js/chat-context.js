@@ -48,6 +48,14 @@ export function context(messages, limit, draft = '') {
   return { used, max, left, estimated: used != null && rest.length > 0, warn: left != null && left < replySpace(max) + 80 + tokens(draft, scale) };
 }
 
+/** How much another message can have beside its own words, in tokens: what is left after an eighth of the context, which stays free for the
+ *  answer. `scale` is what this model makes of an estimated token. Null when nobody knows. */
+export function room(messages, limit, draft = '') {
+  const { used } = messages.length ? context(messages, limit) : { used: 0 }, scale = scaleOf(messages);
+  if (used == null || !valid(limit)) return null;
+  return { scale, free: Math.max(0, limit - used - 16 - tokens(draft, scale) - Math.max(replySpace(limit) + 80, Math.floor(limit / 8))) };
+}
+
 export function canCompact(messages) {
   return messages.length >= 4 && messages.at(-2).role === 'user' && messages.at(-1).role === 'assistant' &&
     messages.at(-1).content.trim().length > 0 && !messages.some(m => m.cancelled || m.failed || m.done === false || m.attachments?.length);

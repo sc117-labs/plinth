@@ -82,7 +82,7 @@ test('a file over its limit is refused with its size and the limit', () => {
   assert.equal(img.params.limit, '10 MB');
   const doc = A.problemOf(file('huge.txt', 'text/plain', A.ATTACH.text_bytes + 1), { vision: false });
   assert.equal(doc.key, 'chat.attach_too_large');
-  assert.equal(doc.params.limit, '4.0 MB');
+  assert.equal(doc.params.limit, '32 MB');
   // at the limit itself it is fine
   assert.equal(A.problemOf(file('big.png', 'image/png', A.ATTACH.image_bytes), { vision: true }), null);
   assert.equal(A.problemOf(file('huge.txt', 'text/plain', A.ATTACH.text_bytes), { vision: false }), null);

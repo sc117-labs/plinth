@@ -562,7 +562,7 @@ export async function send(v, text, files = [], typed = true, target = { kind: '
   const undone = () => {
     if (!typed) return;
     v.draft = v.draft ? `${text}\n\n${v.draft}` : text;
-    v.attachments = [...files, ...(v.attachments || [])];
+    v.attachments = [...(files.from || files), ...(v.attachments || [])]; // a document as it was chosen from
   };
   let went = false;
   const { pick } = v;
@@ -575,7 +575,7 @@ export async function send(v, text, files = [], typed = true, target = { kind: '
     v.messages.push(user, answer());
     return ask(v, async () => {
       if (v.cid == null) {
-        const c = await track(api.chatsCreate({ title: titleOf(text, files), target: told(target), temporary: v.temporary, settings }));
+        const c = await track(api.chatsCreate({ title: titleOf(text, files.from || files), target: told(target), temporary: v.temporary, settings }));
         if (v.pick === pick) v.pick = null;
         if (v.settings === settings) v.settings = null;
         if (unmade === v) unmade = blank();
@@ -659,12 +659,12 @@ export function endEdit(v) {
   changed();
 }
 /** Sends the edited text as another version of the message. What followed the old one stays with the old one. */
-export function sendEdit(v) {
+export function sendEdit(v, files = v.editing?.attachments) {
   const e = v.editing;
   return asking(v, () => {
     const i = at(v, e?.id), old = v.messages[i];
     if (!old || v.editing !== e) return false;
-    const { draft: text, attachments: files } = e, parent = v.messages[i - 1]?.id ?? null;
+    const { draft: text } = e, parent = v.messages[i - 1]?.id ?? null;
     const user = { role: 'user', content: text, done: true, ...(files.length ? { attachments: files } : {}) };
     const rest = v.messages.splice(i);
     v.messages.push(user, answer());

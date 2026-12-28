@@ -13,8 +13,8 @@
 export const ATTACH = {
   /** A picture's bytes on disk. */
   image_bytes: 10_000_000,
-  /** A text file's bytes on disk. */
-  text_bytes: 4_000_000,
+  /** A text file's bytes on disk, about what the store keeps of one file. One that does not fit into the context is chosen from (chat/docs.js). */
+  text_bytes: 32_000_000,
 };
 
 export const IMAGE_EXT = ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp'];

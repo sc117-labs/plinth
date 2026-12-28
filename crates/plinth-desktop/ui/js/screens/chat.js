@@ -13,7 +13,8 @@ import { S, running } from '../store.js';
 import { api } from '../api.js';
 import { t, th, ta, lz, raw, getLang } from '../i18n.js';
 import { IMAGE_EXT, TEXT_EXT, kindOf, problemOf, removeAt, sizeLabel, chipHtml, messageHtml } from '../attachments.js';
-import { context } from '../chat-context.js';
+import { context, room } from '../chat-context.js';
+import { isKept } from '../documents.js';
 import { composing } from '../compose.js';
 import { launchIssue } from '../launchcheck.js';
 import { actions as byokActions } from './byok.js';
@@ -27,6 +28,7 @@ import * as options from './chat/options.js';
 import * as assistants from './chat/assistants.js';
 import * as library from './chat/library.js';
 import * as snippets from './chat/snippets.js';
+import * as docs from './chat/docs.js';
 import { fillCovers } from './chat/covers.js';
 
 const el = () => $('[data-view=chat]');
@@ -35,7 +37,7 @@ const SUGGEST = [lz('common.introduce_yourself_in_three_sentences'), lz('chat.he
 /** What the chip and the message render with (attachments.js imports nothing). */
 const h = { t, ico, esc, size: sizeLabel };
 /** What the file picker offers: the same extensions js/attachments.js accepts. */
-const ACCEPT = [...IMAGE_EXT, ...TEXT_EXT].map((e) => `.${e}`).join(',');
+const ACCEPT = [...IMAGE_EXT, ...TEXT_EXT, ...docs.OFFICE].map((e) => `.${e}`).join(',');
 /** Per-session pending/failed attachment entries, bounded reads and selection-order commits. Memory only. */
 const ATTACH_READ_LIMIT = 2;
 const attachSessions = new WeakMap();
@@ -47,10 +49,10 @@ function attachSession(c) {
   }
   return st;
 }
-/** True while any accepted-in-progress entry is still counted or any failed entry needs explicit removal. */
+/** True while any accepted-in-progress entry is still counted, any failed entry needs explicit removal, or nothing of a document is chosen. */
 function attachBlocked(c) {
   const st = attachSessions.get(c);
-  return !!st && (st.active > 0 || st.entries.length > 0);
+  return (!!st && (st.active > 0 || st.entries.length > 0)) || docs.undecided(c);
 }
 // A set of files belongs to a *holder*: a conversation, for its composer, or its `editing`, for the message that is edited.
 const inView = (c) => S.chat === c || S.chat.editing === c;
@@ -139,7 +141,10 @@ export function draftText() { return S.chat.draft ?? ''; }
 
 /** One attachment of a message: the picture once (the same `data:` URL the request carries), or a file's text. */
 function attachmentsHtml(m) {
-  return m.attachments?.length ? `<div class="msg-attach">${m.attachments.map((a) => messageHtml(a, h)).join('')}</div>` : '';
+  if (!m.attachments?.length) return '';
+  // the whole text of a document is kept in front of the part that was sent; it is there to choose from again
+  const one = (a, i) => (isKept(a) ? '' : messageHtml({ ...a, name: docs.shownName(a.name) }, h) + (isKept(m.attachments[i - 1]) && m.attachments[i - 1].hash ? `<button type="button" class="btn btn-ghost sm" data-action="chat-doc-again" data-id="${m.id}" data-hash="${esc(m.attachments[i - 1].hash)}">${t('chats.doc_again')}</button>` : ''));
+  return `<div class="msg-attach">${m.attachments.map(one).join('')}</div>`;
 }
 
 /** A reply's Markdown as blocks, kept with the message: a redraw for another reason does not parse it again. */
@@ -198,6 +203,7 @@ function editHtml(c) {
   const e = c.editing;
   return `<div class="msg user editing"><textarea class="input" id="chat-edit" data-keep rows="2" aria-label="${ta('chats.edit_label')}">${esc(e.draft)}</textarea>
     <div id="chat-edit-files" data-keep></div>
+    <div id="chat-edit-docs" data-keep></div>
     <div id="chat-edit-cloud" data-keep></div>
     <div class="edit-foot"><button type="button" class="icon-btn" data-action="chat-attach" aria-label="${ta('chat.attach_a_file')}" title="${ta('chat.attach_a_file')}">${ico('attach', true)}</button>
       <button type="button" class="btn btn-ghost sm" data-action="chats-edit-cancel">${t('common.cancel')}</button>
@@ -272,7 +278,8 @@ function attachmentAreaHtml(c) {
   const atts = c.attachments || [];
   const st = attachSessions.get(c);
   const entries = st ? st.entries.slice() : [];
-  const rows = `${atts.map((a, i) => chipHtml(a, i, h)).join('')}${entries.map(attachEntryHtml).join('')}`;
+  const here = docs.drawnHere(c);
+  const rows = `${atts.map((a, i) => (here.has(i) || isKept(a) ? '' : chipHtml({ ...a, name: docs.shownName(a.name) }, i, h))).join('')}${entries.map(attachEntryHtml).join('')}`;
   const list = rows ? `<ul class="attach-list" aria-label="${ta('chat.attachments')}">${rows}</ul>` : '';
   const reading = st && st.active > 0
     ? `<p class="t-meta attach-reading" role="status">${ico('clock', true)}<span>${esc(t('chat.attach_reading'))}</span></p>`
@@ -282,9 +289,10 @@ function attachmentAreaHtml(c) {
   return `${list}${reading}${err}`;
 }
 /** What the area shows, without the bytes: a picture is megabytes of text, and that is not built again for every redraw. */
-const filesKey = (c) => JSON.stringify([getLang(), (c.attachments || []).map((a) => [a.name, a.size, !!a.url]), (attachSessions.get(c)?.entries || []).map((e) => [e.id, e.status]), c.attachError]);
+const filesKey = (c) => JSON.stringify([getLang(), (c.attachments || []).map((a) => [a.name, a.size, !!a.url]), [...docs.drawnHere(c)], (attachSessions.get(c)?.entries || []).map((e) => [e.id, e.status]), c.attachError]);
 const filesDrawn = new WeakMap(); // area -> key
 function drawFiles(c) {
+  docs.draw(c);
   const area = areaOf(c), key = filesKey(c);
   if (!area || filesDrawn.get(area) === key) return;
   filesDrawn.set(area, key);
@@ -392,7 +400,7 @@ function hindranceHtml(c) {
  *  before the edited one, and the files of the edit. */
 function filesSent(c, edit) {
   const messages = edit ? c.messages.slice(0, Math.max(0, c.messages.findIndex((m) => m.id === edit.id))) : c.messages;
-  return [...carried({ ...c, messages }).filter((m) => !m.refused).flatMap((m) => m.attachments || []), ...((edit || c).attachments || [])];
+  return [...carried({ ...c, messages }).filter((m) => !m.refused).flatMap((m) => m.attachments || []), ...((edit || c).attachments || [])].filter((a) => !isKept(a));
 }
 /** Always there while messages of the conversation go to the cloud service: who gets it, and what. When nothing can be sent there, the
  *  reason above names the host. */
@@ -402,7 +410,7 @@ function cloudHtml(c, edit = null) {
   const files = filesSent(c, edit), { open } = targets.service;
   const line = `${ico('globe', true)}<span>${t('chats.cloud')} · <bdi>${esc(target.host)}</bdi>${open ? ` · <b>${t('chats.not_encrypted')}</b>` : ''} · ${files.length ? t('chats.cloud_sends_files', { count: files.length }) : t('chats.cloud_sends')}</span>`;
   if (!files.length) return `<p class="chat-cloud">${line}</p>`;
-  return `<details class="chat-cloud"><summary>${line}${ico('chevron-down', true)}</summary><ul>${files.map((f) => `<li>${esc(f.name)}</li>`).join('')}</ul></details>`;
+  return `<details class="chat-cloud"><summary>${line}${ico('chevron-down', true)}</summary><ul>${files.map((f) => `<li>${esc(docs.shownName(f.name))}</li>`).join('')}</ul></details>`;
 }
 
 /** An engine or a service that refuses a request may not like one of the options. */
@@ -434,6 +442,7 @@ narrow?.addEventListener?.('change', () => { const field = $('#chat-in'); if (fi
  *  replies come and go, so what is typed, and how far an input method has got with it, is never in the way of a redraw. */
 function composerHtml(c) {
   return `<div id="chat-attach-area">${attachmentAreaHtml(c)}</div>
+    <div id="chat-docs">${docs.html(c)}</div>
     <div class="composer">
       <input type="file" id="chat-file" hidden multiple accept="${esc(ACCEPT)}">
       <button type="button" class="icon-btn" data-action="chat-attach" aria-label="${ta('chat.attach_a_file')}" title="${ta('chat.attach_a_file')}">${ico('attach')}</button>
@@ -465,6 +474,19 @@ function withPrompt(c, list) {
   const { system_prompt: prompt } = chats.settingsOf(c), [first, ...rest] = list;
   return first?.role === 'system' ? [{ ...first, content: `${prompt}\n\n${NOTES}\n${first.content}` }, ...rest] : [{ role: 'system', content: prompt }, ...list];
 }
+docs.use({
+  room(holder) {
+    const c = S.chat, target = targets.targetOf(c), edit = c.editing === holder ? holder : null;
+    if (target?.kind !== 'local' || !fits(target)) return null;
+    const messages = edit ? c.messages.slice(0, Math.max(0, c.messages.findIndex((m) => m.id === edit.id))) : c.messages || [];
+    const known = room(withPrompt(c, carried({ ...c, messages })), S.instance.ctx, holder.draft ?? '');
+    // the other files of the message: a picture takes nobody knows what, and is left out
+    return known && { ...known, free: Math.max(0, known.free - (holder.attachments || []).reduce((n, a) => n + (a.doc || a.kind === 'image' || isKept(a) ? 0 : Math.ceil((a.size * known.scale) / 3)), 0)) };
+  },
+  host: () => { const target = targets.targetOf(S.chat); return target?.kind === 'service' ? target.host : null; },
+  draft: (holder) => holder.draft ?? '',
+  changed: refreshAttachments,
+});
 function spaceHtml(c) {
   if (!c.messages?.length) return '';
   const parts = [];
@@ -816,7 +838,7 @@ function sendEdit() {
   const c = S.chat, e = c.editing;
   if (!e || editLocked(c)) return;
   if (!e.draft.trim() && !e.attachments.length) return bad($('#chat-edit'));
-  const request = chats.sendEdit(c);
+  const request = chats.sendEdit(c, docs.outgoing(e));
   $('#chat-in')?.focus({ preventScroll: true });
   return request;
 }
@@ -847,7 +869,9 @@ const dataUrl = (file, onReader) => new Promise((resolve, reject) => {
 
 /** Reads one accepted file into the attachment the message keeps: all of it, because the saved conversation keeps all of it. */
 async function readAttachment(f, onReader) {
-  return { kind: kindOf(f.name, f.type), name: f.name, size: f.size, mime: f.type || '', url: await dataUrl(f, onReader) };
+  const a = { kind: kindOf(f.name, f.type), name: f.name, size: f.size, mime: f.type || '', url: await dataUrl(f, onReader) };
+  if (docs.accepts(f.name)) return { kind: 'text', name: f.name, size: f.size, mime: '', doc: await docs.readOffice(f.name, a.url, onReader) };
+  return a.kind === 'text' ? docs.readText(a) : a;
 }
 
 /** Reads one reserved file; successful merge commits in selection order and removes its placeholder only after merge. */
@@ -866,8 +890,8 @@ async function runAttachmentJob(job) {
         }
         job.cancelRead = cancel;
       });
-    } catch {
-      problem = { key: 'chat.attach_read_failed', params: { name: entry.name } };
+    } catch (e) {
+      problem = e?.problem || { key: 'chat.attach_read_failed', params: { name: entry.name } };
     }
     if (c.gone || entry.cancelled || !st.entries.includes(entry)) return;
     if (!problem) {
@@ -922,7 +946,7 @@ async function addFiles(files, c = S.chat) {
   let refused = null;
   let added = 0;
   for (const f of files) {
-    const problem = problemOf(f, { vision: vision() || !running() || targets.targetOf(S.chat)?.kind === 'service' });
+    const problem = docs.accepts(f.name) ? null : problemOf(f, { vision: vision() || !running() || targets.targetOf(S.chat)?.kind === 'service' });
     if (problem) {
       refused = problem;
       c.attachError = problem;
@@ -999,6 +1023,16 @@ export const actions = {
   ...options.actions,
   ...library.actions,
   ...snippets.actions,
+  ...docs.actions,
+  async 'chat-doc-again'(b) {
+    const c = S.chat, a = messageOf(b)?.attachments?.find((x) => x.hash === b.dataset.hash);
+    if (!a) return;
+    try {
+      const now = await docs.again(c, a);
+      c.attachments = [...(c.attachments || []), now];
+      if (S.chat === c) { refreshAttachments(c); $('#chat-in')?.focus(); }
+    } catch (e) { toast(errParts(e).what, 'error'); }
+  },
   'chat-service-edit'(b) {
     picker.closePicker();
     targets.addFor(S.chat, document.getElementById('dlg-byok'));
@@ -1065,10 +1099,11 @@ export const actions = {
     const c = S.chat;
     if (chats.occupied(c) || attachBlocked(c)) return;
     const box = $('#chat-in'), text = box ? box.value : draftText();
-    const files = c.attachments || [];
-    if (!text.trim() && !files.length) return bad(box);
+    c.draft = text; // what is found in a document goes by it
+    if (!text.trim() && !c.attachments?.length) return bad(box);
     // the button says no with a shake; the reason stands above the composer
     if (!sendable(c)) { bad(b); return; }
+    const files = docs.outgoing(c);
     const target = targets.pickOf(c), settings = chats.settingsOf(c); // what is shown; an empty composer would follow the usual again
     Object.assign(c, { draft: '', attachments: [], attachError: null });
     if (box) box.value = '';
@@ -1093,7 +1128,9 @@ export const actions = {
   'chat-unattach'(b) {
     const c = holderAt(b);
     const before = shownTarget();
-    c.attachments = removeAt(c.attachments, Number(b.dataset.i));
+    const i = Number(b.dataset.i);
+    c.attachments = removeAt(c.attachments, i);
+    if (isKept(c.attachments[i - 1])) c.attachments = removeAt(c.attachments, i - 1); // it is there for that part only
     c.attachError = attachFailureProblem(attachSessions.get(c));
     refreshAttachments(c);
     if (shownTarget() !== before) render();
@@ -1135,7 +1172,7 @@ export const actions = {
 
 export function onChange(e) {
   const box = e.target;
-  if (library.onChange(e) || !el()?.contains(box)) return;
+  if (library.onChange(e) || docs.onChange(e) || !el()?.contains(box)) return;
   if (box.id === 'chat-file') {
     addFiles([...(box.files || [])], pickFor && inView(pickFor) ? pickFor : S.chat);
     pickFor = null;
@@ -1151,10 +1188,12 @@ export function onInput(e) {
   picker.onInput(e);
   library.onInput(e);
   snippets.onInput(e);
-  if (e.target?.id === 'chat-edit' && S.chat.editing) S.chat.editing.draft = e.target.value;
+  docs.onInput(e);
+  if (e.target?.id === 'chat-edit' && S.chat.editing) { S.chat.editing.draft = e.target.value; docs.typed(S.chat.editing); }
   if (e.target?.id === 'chat-in') {
     const before = shownTarget();
     S.chat.draft = e.target.value;
+    docs.typed(S.chat);
     // the first word fixes the target, and the last one that goes lets it follow the usual one again
     if (shownTarget() !== before) render(); else side.put('chat-space', spaceHtml(S.chat));
   }

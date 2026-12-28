@@ -27,8 +27,8 @@ use crate::vision::{MultimodalState, VisionKind};
 
 /// The largest picture accepted: the bytes on disk, which is also what the base64 payload is measured against.
 pub const MAX_IMAGE_BYTES: u64 = 10_000_000;
-/// The largest text file accepted. Longer files are refused with a clear size message instead of being sent.
-pub const MAX_TEXT_FILE_BYTES: u64 = 4_000_000;
+/// The largest text file accepted: what the store keeps of one file. The page lets the user choose from one that does not fit.
+pub const MAX_TEXT_FILE_BYTES: u64 = 32_000_000;
 /// The parameter of a MIME type that says that a text is kept with its message and not sent: all of a document, of which another
 /// file of the message has the pages or passages that were. An older Plinth does not know it and sends the text.
 const KEPT: &str = "plinth=kept";

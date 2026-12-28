@@ -275,8 +275,6 @@ fn checked(files: Vec<TurnFile>) -> Result<Vec<TurnFile>, Coded> {
         if let TurnFile::New { name, mime, bytes } = f {
             let limit = match attachments::kind_of(name, mime) {
                 Some(Kind::Image) => attachments::MAX_IMAGE_BYTES,
-                // the whole text of a document can be longer than what a message may carry
-                Some(Kind::Text) if attachments::is_kept(mime) => plinth_chatstore::MAX_FILE_BYTES as u64,
                 Some(Kind::Text) => attachments::MAX_TEXT_FILE_BYTES,
                 None => return refuse(Refusal::Unsupported { name: name.clone() }),
             };

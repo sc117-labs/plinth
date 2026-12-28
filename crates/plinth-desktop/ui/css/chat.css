@@ -318,3 +318,44 @@ dialog.library { width: min(920px, calc(100vw - var(--space-34))); }
   .assistant-row { flex-wrap: nowrap; justify-content: flex-start; max-width: 100%; margin-bottom: var(--space-14); overflow-x: auto; }
   .assistant-pick { flex: none; }
 }
+
+/* A document in the composer: a card when it goes whole or is chosen, a panel while it is chosen from. */
+#chat-docs, #chat-edit-docs { flex: none; min-width: 0; max-height: 60vh; overflow: auto; }
+:is(#chat-docs, #chat-edit-docs):empty { display: none; }
+.chat-docs { display: grid; gap: var(--space-8); min-width: 0; }
+.doc-card, .doc-panel { min-width: 0; border: var(--layout-hairline) solid var(--color-hairline); border-radius: var(--radius-panel); background: var(--color-pebble); }
+.doc-card, .doc-head { display: flex; align-items: center; gap: var(--space-8) var(--space-12); }
+.doc-card { padding: var(--space-8) var(--space-12); }
+.doc-panel { display: grid; gap: var(--space-10); padding: var(--space-12); }
+:is(.doc-card, .doc-head, .doc-foot) > .grow { flex: 1; min-width: 0; display: grid; gap: var(--space-4); }
+:is(.doc-card, .doc-head) b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+:is(.doc-card, .doc-head) .t-meta { overflow-wrap: anywhere; }
+:is(.doc-card, .doc-head, .doc-foot) > :is(.btn, .icon-btn) { flex: none; }
+.doc-kind { flex: none; display: grid; place-items: center; min-width: var(--space-34); height: var(--space-34); padding-inline: var(--space-4); border-radius: var(--radius-day-box); background: var(--color-chip); font: var(--type-meta); }
+.doc-panel > .seg { justify-self: start; }
+.doc-range { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-8) var(--space-12); }
+.doc-range > .input { width: 12em; }
+.doc-list { display: grid; align-content: start; gap: var(--space-2); max-height: min(260px, 26vh); overflow: auto; margin: 0; padding: 0; list-style: none; }
+.doc-row { display: flex; align-items: flex-start; gap: var(--space-10); width: 100%; padding: var(--space-8) var(--space-10); border: 0; border-radius: var(--radius-day-box); background: none; color: inherit; font: inherit; text-align: start; cursor: pointer; }
+.doc-row:is(:hover, [aria-checked="true"]) { background: var(--color-chip); }
+.doc-row:disabled { color: var(--color-secondary); background: none; cursor: default; }
+.doc-check { flex: none; display: grid; place-items: center; width: 18px; height: 18px; margin-top: 2px; border: 1.5px solid var(--color-secondary); border-radius: 5px; }
+.doc-row[aria-checked="true"] .doc-check { border-color: var(--color-action); background: var(--color-action); color: var(--color-on-action); }
+.doc-check .icon { width: 12px; height: 12px; }
+.doc-at { flex: none; min-width: 5em; max-width: 12em; color: var(--color-secondary); overflow-wrap: anywhere; }
+.doc-words { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.doc-words mark { background: var(--color-chip); color: inherit; font-weight: 600; border-radius: 3px; }
+.doc-row[aria-checked="true"] mark { background: var(--color-pebble); }
+.doc-foot { display: flex; align-items: center; gap: var(--space-12); }
+.doc-over { color: var(--color-ink); font-weight: 600; }
+#chat-edit-docs :is(.doc-card, .doc-panel) { color: var(--color-text); text-align: start; }
+/* in the bubble of the person, which is dark on light and light on dark */
+.msg.user .msg-attach > .btn { color: inherit; }
+@media (max-width: 520px) {
+  #chat-docs { max-height: 42vh; }
+  .doc-card, .doc-row { flex-wrap: wrap; }
+  .doc-card > .grow { flex-basis: 60%; }
+  .doc-row > .doc-at { flex: 1; max-width: none; }
+  .doc-words { flex-basis: 100%; }
+  .doc-list { max-height: none; }
+}

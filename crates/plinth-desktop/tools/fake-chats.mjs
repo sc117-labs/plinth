@@ -253,6 +253,9 @@ export class FakeChats {
     return { items: items.map((h) => ({ ...h, conversation: this.row(h.conversation) })), next };
   }
   chats_get({ id }) { if (id < FakeChats.TEMPORARY) this.open(); return this.get(id); }
+  /** What an Office file says: `office`, which a test sets. */
+  chats_read_office() { return this.office; }
+  chats_stop_reading() { return null; }
   chats_file({ hash }) { return Uint8Array.from(atob(this.files.get(hash)), (c) => c.charCodeAt(0)).buffer; }
   change(id, set) { this.writable(id); const c = this.need(id); Object.assign(c, set); return { version: ++c.version }; }
   chats_rename({ id, title }) { return this.change(id, { title: title.split(/\s+/).join(' ').trim() }); }
