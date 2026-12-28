@@ -910,20 +910,16 @@ impl NinferAdapter {
             }
         }
 
-        let max_tokens = t.ninfer_default_max_tokens.unwrap_or(if preset.id == PresetId::LowVram {
-            8192
-        } else if preset.id == PresetId::LongContext {
-            16384
-        } else {
-            12288
-        });
+        // Without the flag NInfer ends an answer at 8192 tokens (`kDefaultMaxTokens`), so no limit is said as the whole context
         if caps.has("--default-max-tokens") {
-            push!("--default-max-tokens", max_tokens);
+            push!("--default-max-tokens", t.ninfer_default_max_tokens.unwrap_or(ctx));
         }
-        let effort = t.ninfer_reasoning_effort.as_deref().map(str::trim).filter(|s| !s.is_empty()).unwrap_or("none");
-        let effort_ok = !caps.probed || caps.reasoning_effort_options().iter().any(|o| o.eq_ignore_ascii_case(effort));
-        if caps.has("--default-reasoning-effort") && effort_ok {
-            push!("--default-reasoning-effort", effort);
+        // Without the flag the template of the model decides whether it thinks
+        if let Some(effort) = t.ninfer_reasoning_effort.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let effort_ok = !caps.probed || caps.reasoning_effort_options().iter().any(|o| o.eq_ignore_ascii_case(effort));
+            if caps.has("--default-reasoning-effort") && effort_ok {
+                push!("--default-reasoning-effort", effort);
+            }
         }
         if caps.has("--max-concurrency") {
             push!("--max-concurrency", if ring_active { 1 } else { parallel });
@@ -933,22 +929,20 @@ impl NinferAdapter {
             push!("--max-shared-prefixes", shared_prefixes);
         }
         // Only what the person has set: for a flag that is left out NInfer takes the value of the model itself, with thinking or without
-        if let Some(v) = t.ninfer_presence_penalty.as_deref().filter(|_| caps.has("--presence-penalty")) {
-            push!("--presence-penalty", decimal_word(Some(v), 0.0));
+        if let Some(v) = decimal_word(&t.ninfer_presence_penalty).filter(|_| caps.has("--presence-penalty")) {
+            push!("--presence-penalty", v);
         }
-        if let Some(v) = t.ninfer_temperature.as_deref().filter(|_| caps.has("--temperature")) {
-            push!("--temperature", decimal_word(Some(v), 0.8));
+        if let Some(v) = decimal_word(&t.ninfer_temperature).filter(|_| caps.has("--temperature")) {
+            push!("--temperature", v);
         }
-        if let Some(v) = t.ninfer_top_p.as_deref().filter(|_| caps.has("--top-p")) {
-            push!("--top-p", decimal_word(Some(v), 0.9));
+        if let Some(v) = decimal_word(&t.ninfer_top_p).filter(|_| caps.has("--top-p")) {
+            push!("--top-p", v);
         }
         if let Some(v) = t.ninfer_top_k.filter(|_| caps.has("--top-k")) {
             push!("--top-k", v);
         }
-        if let Some(v) = t.ninfer_min_p.as_deref() {
-            if allow("--min-p") {
-                push!("--min-p", decimal_word(Some(v), 0.0));
-            }
+        if let Some(v) = decimal_word(&t.ninfer_min_p).filter(|_| allow("--min-p")) {
+            push!("--min-p", v);
         }
         if t.ninfer_greedy == Some(true) && allow("--greedy") {
             push!("--greedy");
@@ -1052,8 +1046,9 @@ impl NinferAdapter {
     }
 }
 
-fn decimal_word(text: Option<&str>, default: f64) -> String {
-    let n = text.and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(default);
+/// The number as NInfer reads it; `None` for a text that is no number, which counts as not set.
+fn decimal_word(text: &Option<String>) -> Option<String> {
+    let n = text.as_deref()?.trim().parse::<f64>().ok().filter(|n| n.is_finite())?;
     let mut s = format!("{n:.6}");
     while s.contains('.') && s.ends_with('0') {
         s.pop();
@@ -1064,7 +1059,7 @@ fn decimal_word(text: Option<&str>, default: f64) -> String {
     if s == "-0" {
         s = "0".into();
     }
-    s
+    Some(s)
 }
 
 fn launch_plan_warnings(build: &InstalledBuild, opts: &LaunchOptions, has_vision: bool, has_mtp: bool) -> Vec<String> {
@@ -1301,6 +1296,21 @@ mod tests {
             let one = args(Tuning { ninfer_temperature: Some("0".into()), ..Default::default() }, &caps);
             assert_eq!(value_after(&one, "--temperature").as_deref(), Some("0"));
             assert_eq!(one.iter().filter(|a| sampling.contains(&a.as_str())).count(), 1, "{one:?}");
+            // a text that is no number is not a setting
+            let odd = Tuning { ninfer_temperature: Some(String::new()), ninfer_top_p: Some("high".into()), ninfer_min_p: Some("NaN".into()), ninfer_presence_penalty: Some(" ".into()), ..Default::default() };
+            let odd = args(odd, &caps);
+            assert!(odd.iter().all(|a| !sampling.contains(&a.as_str())), "{odd:?}");
+        }
+    }
+
+    #[test]
+    fn an_answer_that_nobody_limited_may_fill_the_context_and_the_model_decides_whether_it_thinks() {
+        for caps in [full_caps(false), Capabilities::default()] {
+            for id in [PresetId::Balanced, PresetId::LongContext, PresetId::LowVram] {
+                let args = NinferAdapter::new(Library::new(std::env::temp_dir())).launch_spec_with(&prepared_with(Tuning::default(), Vec::new()), &preset(id), &caps, true, true, &mixed_hardware()).args;
+                assert_eq!(value_after(&args, "--default-max-tokens"), value_after(&args, "--max-context"), "{args:?}");
+                assert!(!args.iter().any(|a| a == "--default-reasoning-effort"), "{args:?}");
+            }
         }
     }
 
