@@ -196,6 +196,6 @@ export function installDom(html) {
     root,
     flush() { while (frames.length) frames.shift()(0); },
     /** Tells the listeners of the document about an event at `target`. */
-    fire(type, target) { for (const [t, fn] of listeners) if (t === type) fn({ type, target, preventDefault() {} }); },
+    fire(type, target, more = {}) { for (const [t, fn] of listeners) if (t === type) fn({ type, target, preventDefault() {}, ...more }); },
   };
 }
