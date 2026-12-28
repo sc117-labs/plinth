@@ -183,7 +183,7 @@ export function msgHtml(m, i, shell = false) {
   if (m.role === 'user') return `${open}<span class="who">${t('chat.you')}</span><p>${esc(m.content)}</p>${attachmentsHtml(m)}${refused}</div>`;
   const ended = m.cancelled ? t('chat.stopped') : m.interrupted ? `<span class="t-meta">${t('chats.cut_off')}</span>` : m.failed ? `<span class="t-meta">${t('chats.reply_failed')}</span>` : m.finish_reason === 'length' ? `<span class="t-meta">${t('chats.at_limit')}</span>`
     : m.status === 'done' && !live && !String(m.content || '').trim() ? `<span class="t-meta">${t('chats.no_words')}</span>` : '';
-  const reading = live && m.reading && !m.content && !m.thinking ? docs.readingHtml(m, S.chat.messages[chats.questionOf(S.chat, i)]) : '';
+  const reading = live && m.reading && !m.content && !m.thinking ? docs.summingHtml(m, S.chat.messages[chats.questionOf(S.chat, i)]) : '';
   const tail = reading ? '' : live && !m.content ? '<span class="caret"></span>' : ended;
   return `${open}<span class="who">${esc(m.model || S.instance.name || t('common.models'))}</span>${thinkHtml(m, i, shell)}`
     + `<div class="md" data-keep>${shell ? '' : blocksOf(m).blocks.join('')}</div>${reading}${tail ? `<p class="msg-tail">${tail}</p>` : ''}${attachmentsHtml(m)}${refused}</div>`;

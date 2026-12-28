@@ -242,7 +242,7 @@ export function draw(holder) {
 /** How long something took, in seconds or minutes and seconds. */
 export const duration = (ms) => { const s = Math.max(1, Math.round((ms || 0) / 1000)); return s < 60 ? t('common.s', { s }) : t('common.min_s', { ms: Math.floor(s / 60), ms2: s % 60 }); };
 /** What is said while a document is read for the reply `m`: which part, and which pages of the document in `question` that is. */
-export function readingHtml(m, question) {
+export function summingHtml(m, question) {
   const { pass, part, parts, from, to } = m.reading, a = question?.attachments?.find(documents.readInParts), unit = /;\s*unit=(\w+)/.exec(a?.mime)?.[1];
   const where = pass === 1 && UNITS[unit] && unit !== 'text' ? ` · ${t(UNITS[unit], { n: from === to ? from : `${from}\u2013${to}` })}` : '';
   return `<div class="doc-reading" role="status"><b>${esc(t('chats.doc_summing', { name: a ? shownName(a.name) : '' }))}</b><span class="t-meta">${esc(t(pass === 1 ? 'chats.doc_sum_part' : 'chats.doc_sum_joining', { part, parts }) + where)}</span><span class="bar"><i data-ms="--p: ${((part - 1) / parts).toFixed(2)}"></i></span><span class="t-meta">${t('chats.doc_sum_after')}</span></div>`;
