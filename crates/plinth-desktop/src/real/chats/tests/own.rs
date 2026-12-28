@@ -83,7 +83,7 @@ async fn the_prompt_and_the_notes_are_one_message_and_the_prompt_takes_its_room(
     rig.done(&t["request"]).await;
 
     // nothing is left beside this prompt, so notes would not help
-    let (id, _) = rig.create_with(Some(Pick::Local {}), json!({ "system_prompt": "p".repeat(1400) })).await;
+    let (id, _) = rig.create_with(Some(Pick::Local {}), json!({ "system_prompt": "p".repeat(4200) })).await;
     let (ids, version) = rig.fill(id, None, &[("q1", Some("a1")), ("q2", Some("a2"))]).await;
     assert_eq!(code(rig.compact(id, ids[1].1, version, 0).await), Code::ChatCompactSpace);
 }

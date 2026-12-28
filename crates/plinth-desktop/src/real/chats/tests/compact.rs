@@ -2,6 +2,7 @@
 
 use super::{
     super::compact::{self, scale_of, size, Notes, INSTRUCTION, INSTRUCTION_TOKENS, LONGEST},
+    super::own::Own,
     *,
 };
 use plinth_chatstore::{Message, RequestPath, Role, Summary};

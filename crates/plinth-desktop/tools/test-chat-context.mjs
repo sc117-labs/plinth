@@ -39,6 +39,8 @@ test('what the engine counted is used, and only the rest is estimated, at the ra
   assert.equal(used([['user', zh, picture], seen, q]).used, 5001 + 1016);
   assert.equal(used([q, a, ['user', zh, picture], seen, q]).used, 5001 + 16 + 700);
   assert.equal(used([q, a, ['user', zh, picture]]).used, null);
+  // the system prompt is in every request, so it is part of what was counted
+  assert.equal(used([['system', zh.repeat(3)], q, ['assistant', 'ok', { stats: { prompt_tokens: 2822, total_tokens: 2824 } }], q]).used, 2824 + 16 + 700);
   // a text file counts as text
   assert.equal(used([['user', '', { attachments: [{ kind: 'text', size: 3000 }] }]]).used, 1016);
 });
