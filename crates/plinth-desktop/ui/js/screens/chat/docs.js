@@ -147,7 +147,7 @@ const first = (text) => text.split('\n').map((l) => l.replace(/^[\s#>*|-]+|[\s|]
 const hidden = (p) => (p.hidden ? ` <span class="t-meta">${t('chats.doc_hidden')}</span>` : '');
 
 function panelHtml(x) {
-  const { d, i } = x, over = x.free != null && x.cost > x.free;
+  const { d, i } = x, over = x.free != null && x.cost > x.free, whole = x.free == null || x.whole <= x.free;
   const tab = (by, label) => `<label><input type="radio" name="chat-doc-${i}" value="${by}" data-doc-by="${i}"${x.by === by ? ' checked' : ''}><span>${label}</span></label>`;
   const head = x.free == null ? t('chats.doc_size', { count: about(x.whole) }) : t('chats.doc_too_long', { count: about(x.whole), free: about(x.free) });
   let list, note = '';
@@ -165,7 +165,7 @@ function panelHtml(x) {
   const what = x.by === 'find' || (d.unit === 'sheet' && d.pieces.length > d.parts.length) ? t('chats.doc_places', { count: x.list.length }) : t(COUNTS[d.unit], { count: x.by === 'pick' ? d.pieces.filter((p) => d.picked?.has(p.n)).length : 0 });
   const chosen = t(x.free == null ? 'chats.doc_chosen' : 'chats.doc_chosen_of', { what, tokens: about(x.how === 'whole' ? x.whole : x.cost), free: about(x.free ?? 0) });
   return `<div class="doc-panel" role="group" aria-label="${esc(d.name)}"><div class="doc-head">${glyph(d)}<div class="grow"><b title="${esc(d.name)}">${esc(d.name)}</b><span class="t-meta">${[head, ...flaws(d)].map(esc).join(' · ')}</span></div>${away(x)}</div>
-    <div class="seg" role="radiogroup" aria-label="${ta('chats.doc_how')}">${x.free == null || x.whole <= x.free ? tab('whole', t('chats.doc_whole')) : ''}${tab('pick', t({ page: 'chats.doc_pick_pages', slide: 'chats.doc_pick_slides', sheet: 'chats.doc_pick_sheets', text: 'chats.doc_pick_pieces' }[d.unit]))}${tab('find', t('chats.doc_find'))}</div>
+    <div class="seg" data-keep data-by="${x.by}" data-tabs="${getLang()} ${whole}" role="radiogroup" aria-label="${ta('chats.doc_how')}">${whole ? tab('whole', t('chats.doc_whole')) : ''}${tab('pick', t({ page: 'chats.doc_pick_pages', slide: 'chats.doc_pick_slides', sheet: 'chats.doc_pick_sheets', text: 'chats.doc_pick_pieces' }[d.unit]))}${tab('find', t('chats.doc_find'))}</div>
     ${list}${note ? `<p class="t-meta">${note}</p>` : ''}
     <div class="doc-foot"><div class="grow"><span class="t-meta${over ? ' doc-over' : ''}" role="status">${chosen}${over ? ` · ${t('chats.doc_over')}` : ''}</span>${x.free == null ? '' : `<span class="bar"><i data-ms="--p: ${Math.min(1, x.cost / Math.max(1, x.free)).toFixed(2)}"></i></span>`}</div>${x.list.length || x.how === 'whole' ? button('chat-doc-view', i, t('chats.doc_view')) + (x.by === 'pick' ? button('chat-doc-done', i, t('chats.doc_use', { what }), 'btn-primary') : '') : ''}</div></div>`;
 }
@@ -185,7 +185,16 @@ export function draw(holder) {
   const now = html(holder);
   if (drawn.get(area) === now) return;
   drawn.set(area, now);
-  if (!canPatch() || !now || !area.firstElementChild) area.innerHTML = now; else morph(area.firstElementChild, parseHtml(now).firstElementChild);
+  if (!canPatch() || !now || !area.firstElementChild) area.innerHTML = now;
+  else {
+    const was = new Map([...area.querySelectorAll('.seg')].map((n) => [n, n.dataset.tabs])), next = parseHtml(now), tabs = [...next.querySelectorAll('.seg')].map((n) => n.innerHTML);
+    morph(area.firstElementChild, next.firstElementChild);
+    // motion.js puts the pill of a segmented control among the labels, so they are not patched but set
+    [...area.querySelectorAll('.seg')].forEach((n, i) => {
+      if (was.has(n) && was.get(n) !== n.dataset.tabs) n.innerHTML = tabs[i];
+      n.querySelector(`[value="${n.dataset.by}"]`).checked = true;
+    });
+  }
   if (canPatch()) for (const n of area.querySelectorAll('[data-ms]')) n.style.cssText = n.dataset.ms;
   for (const f of area.querySelectorAll('[data-doc-range]')) {
     if (f === document.activeElement) continue;

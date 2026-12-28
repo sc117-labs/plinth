@@ -89,10 +89,26 @@ for (const l of ['zh-CN', 'en']) for (const v of ['light', 'dark']) {
   await u.browser.close();
 }
 
-/* ---------- the keyboard ---------- */
+/* ---------- the tabs and the keyboard ---------- */
 const u = await begin('en'), { page } = u;
 await u.seed();
 await u.add(W.en.name, u.long);
+/** The one that is chosen, by its button and by what is below it. The pill of motion.js is among the buttons, which only a real page has. */
+const chosen = () => page.evaluate(() => [[...document.querySelectorAll('[data-doc-by]')].filter((n) => n.checked).map((n) => n.value).join(), document.querySelector('[data-doc-range]') ? 'pick' : 'find']);
+for (const by of ['pick', 'find', 'pick', 'find']) {
+  await page.click(`[data-doc-by][value="${by}"]`);
+  await page.waitForTimeout(300);
+  assert.deepEqual(await chosen(), [by, by]);
+}
+// with more room "all of it" comes beside them, and the choice stays
+await page.click('[data-doc-by][value="pick"]');
+await page.evaluate(async () => { (await import('/js/store.js')).S.instance.ctx = 65536; chats.changed(); });
+await page.waitForSelector('[data-doc-by][value="whole"]');
+await page.waitForTimeout(300);
+assert.deepEqual(await chosen(), ['pick', 'pick']);
+await page.evaluate(async () => { (await import('/js/store.js')).S.instance.ctx = 8192; chats.changed(); });
+await page.waitForFunction(() => !document.querySelector('[data-doc-by][value="whole"]'));
+await page.click('[data-doc-by][value="find"]');
 await page.focus('[data-doc-by]:checked');
 await page.keyboard.press('ArrowLeft');
 await page.waitForSelector('[data-doc-range]');
