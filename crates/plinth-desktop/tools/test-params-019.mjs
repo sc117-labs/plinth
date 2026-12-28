@@ -1031,7 +1031,7 @@ test('the Windows NInfer command copy is disabled while its read-only preview st
     assert.equal(sampling(), '', 'what nobody set is left to NInfer');
     const flag = (name) => clipboardWrites.at(-1).match(new RegExp(`${name} (\\S+)`))?.[1];
     assert.equal(flag('--default-max-tokens'), flag('--max-context'), 'an answer that nobody limited may fill the context');
-    assert.equal(flag('--default-reasoning-effort'), undefined, 'the model decides whether it thinks');
+    assert.deepEqual(['--default-reasoning-effort', '--default-thinking-budget'].map(flag), [undefined, undefined], 'the model decides how it thinks');
     await open(f2, { disk: launchFile(ID(f2), { engine: 'ninfer', tuning: { ninfer_temperature: '0', ninfer_top_k: 10 } }), current: { repo: REPO, file: f2, engine: 'ninfer', revision: REV } });
     await params.actions['params-copy'](btn());
     assert.equal(sampling(), '--temperature 0 --top-k 10', 'what is set goes with the start');

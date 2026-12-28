@@ -3940,7 +3940,7 @@
   "params.ninfer_reasoning_effort": "Default reasoning effort",
   "params.ninfer_reasoning_effort_why": "NInfer's --default-reasoning-effort; for requests that say nothing about thinking. The choices come from this build's help. Empty: the model's own template decides; none turns thinking off.",
   "params.ninfer_thinking_budget": "Default thinking budget (tokens)",
-  "params.ninfer_thinking_budget_why": "NInfer's --default-thinking-budget, 600 by default.",
+  "params.ninfer_thinking_budget_why": "NInfer's --default-thinking-budget: after so many tokens the model is told to stop thinking and answer. Empty: no limit.",
   "params.ninfer_temperature": "Temperature",
   "params.ninfer_temperature_why": "NInfer's --temperature. Left empty, NInfer uses the value that suits the model.",
   "params.ninfer_top_p": "Top-P",

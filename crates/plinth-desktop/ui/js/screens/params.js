@@ -961,7 +961,7 @@ function ninferPreview(v, name, extra, quote) {
     a.push('--auto-long-anchors');
     if (catOk('tuning.ninfer_long_anchor_spacing')) a.push('--long-anchor-spacing', num(v.ninfer_long_anchor_spacing, 0));
   }
-  if (catOk('tuning.ninfer_thinking_budget')) a.push('--default-thinking-budget', num(v.ninfer_thinking_budget, 600));
+  if (catOk('tuning.ninfer_thinking_budget') && num(v.ninfer_thinking_budget, '') !== '') a.push('--default-thinking-budget', num(v.ninfer_thinking_budget, ''));
   const visionOn = v.ninfer_vision !== 'off' && (v.ninfer_vision === 'on' || T.probe?.vision === true);
   if (visionOn && catOk('tuning.ninfer_vision')) {
     a.push('--vision');

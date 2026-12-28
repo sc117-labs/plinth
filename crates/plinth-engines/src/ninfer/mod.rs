@@ -965,8 +965,9 @@ impl NinferAdapter {
         if anchors_on && caps.has("--long-anchor-spacing") {
             push!("--long-anchor-spacing", t.ninfer_long_anchor_spacing.unwrap_or(0));
         }
-        if caps.has("--default-thinking-budget") {
-            push!("--default-thinking-budget", t.ninfer_thinking_budget.unwrap_or(600));
+        // Without the flag NInfer puts no limit on the thinking
+        if let Some(v) = t.ninfer_thinking_budget.filter(|_| caps.has("--default-thinking-budget")) {
+            push!("--default-thinking-budget", v);
         }
 
         let pictures_off = matches!(prepared.options.mmproj, Some(crate::MmprojChoice::Off));
@@ -1304,12 +1305,12 @@ mod tests {
     }
 
     #[test]
-    fn an_answer_that_nobody_limited_may_fill_the_context_and_the_model_decides_whether_it_thinks() {
+    fn an_answer_that_nobody_limited_may_fill_the_context_and_the_model_decides_how_it_thinks() {
         for caps in [full_caps(false), Capabilities::default()] {
             for id in [PresetId::Balanced, PresetId::LongContext, PresetId::LowVram] {
                 let args = NinferAdapter::new(Library::new(std::env::temp_dir())).launch_spec_with(&prepared_with(Tuning::default(), Vec::new()), &preset(id), &caps, true, true, &mixed_hardware()).args;
                 assert_eq!(value_after(&args, "--default-max-tokens"), value_after(&args, "--max-context"), "{args:?}");
-                assert!(!args.iter().any(|a| a == "--default-reasoning-effort"), "{args:?}");
+                assert!(!args.iter().any(|a| a == "--default-reasoning-effort" || a == "--default-thinking-budget"), "{args:?}");
             }
         }
     }
