@@ -29,6 +29,10 @@ The chat page draws a model's reply with three pinned JavaScript libraries: mark
 Temml (MIT). The files are in `crates/plinth-desktop/ui/js/screens/chat/third-party/`, with their licenses, and its `README.md`
 gives the version, source and SHA-256 of each. They are in the notices, Part 2 and Part 3.
 
+It reads PDF files with pdf.js (Apache-2.0), pinned in the same folder. With it come two picture decoders in plain JavaScript (from PDFium,
+BSD-3-Clause, and OpenJPEG, BSD-2-Clause), Adobe's character maps (BSD-3-Clause) and PDFium's fonts (BSD-3-Clause). The Liberation
+fonts of that package are left out, because they are under the GPL.
+
 ## Bundled Linux libraries
 
 The Linux AppImage also carries binary libraries that no Cargo crate links statically. linuxdeploy collects the GTK 3,

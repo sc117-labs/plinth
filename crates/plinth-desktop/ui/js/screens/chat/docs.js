@@ -10,6 +10,7 @@ import { t, th, ta, getLang } from '../../i18n.js';
 import { ATTACH } from '../../attachments.js';
 import * as documents from '../../documents.js';
 import { canPatch, parseHtml, morph } from './view.js';
+import { openPdf } from './pdf.js';
 
 /** How many rows of a list are drawn. Everything can be chosen by its number. */
 const LISTED = 500;
@@ -17,7 +18,7 @@ const LISTED = 500;
 const GOOD = 0.4, WORTH = 0.2;
 
 /** What chat.js knows: `room(holder)` is `{ free, scale }` for the files of a message in tokens, or null when nobody knows; `host()` is where a
- *  message goes when that is a service; `draft(holder)` the words; `changed(holder)` draws what depends on it. */
+ *  message goes when that is a service; `draft(holder)` the words; `sees()` whether the model takes pictures; `changed(holder)` draws what depends on it. */
 let page = {};
 export const use = (knows) => { page = knows; };
 
@@ -68,8 +69,8 @@ export function sorted(holder) {
     return at;
   });
 }
-/** Whether nothing of a document would go along, although it is there. */
-export const undecided = (holder) => sorted(holder).some((x) => x.how !== 'whole' && !x.list.length);
+/** Whether nothing of a document would go along, although it is there: nothing is chosen, or it is a scan without any text. */
+export const undecided = (holder) => sorted(holder).some((x) => x.d.blank || !!x.d.drawing || (x.how !== 'whole' && !x.list.length));
 
 const LIMIT = ATTACH.text_bytes;
 const dataUrl = (text) => {
@@ -136,11 +137,33 @@ const plain = (x) => x.a.url && x.how === 'whole' && !x.d.by && !(x.free == null
 /** A long one can be chosen from also when nobody knows whether it fits. */
 const choosable = (x) => x.d.pieces.length > 1 && (x.how !== 'whole' || x.d.by || x.free == null);
 
+/** Pages of a PDF that are only pictures: that is said, and what can be done about it. `sent`: they are among the files by now. */
+function picturesHtml(x) {
+  const { d, i } = x, { pictures, drawing } = d;
+  if (!pictures?.length) return '';
+  const pages = documents.rangesOf(pictures).map(([a, b]) => (a === b ? a : `${a}\u2013${b}`)).join(t('sep.list')), sent = x.holder.attachments.some((a) => a.of === d);
+  if (drawing) return `<div class="doc-pictures"><span class="grow t-meta">${t('chats.doc_drawing', { n: drawing.n, count: pictures.length })}<progress class="doc-bar" max="${pictures.length}" value="${drawing.n}" aria-label="${ta('chats.doc_progress')}"></progress></span>${button('chat-doc-stop', i, t('common.cancel'))}</div>`;
+  if (sent) return `<div class="doc-pictures"><span class="grow t-meta">${t('chats.doc_as_pictures', { pages })}</span></div>`;
+  const sees = page.sees(), words = `${d.blank ? t('chats.doc_all_pictures', { count: d.parts.length }) : t('chats.doc_some_pictures', { pages })}${sees ? '' : `${t('sep.sentence')}${t('chats.doc_cannot_see')}`}`;
+  return `<div class="doc-pictures"><span class="grow t-meta">${words}${d.failed ? ` <b role="alert">${t('chats.doc_draw_failed')}</b>` : ''}</span>${sees ? button('chat-doc-pictures', i, t('chats.doc_send_pictures'), 'btn-outline') : `<button type="button" class="btn btn-outline sm" data-action="chat-models" aria-haspopup="dialog">${t('chats.choose_model')}</button>`}</div>`;
+}
+/** A PDF while it is read. `e` is its entry in chat.js, `at` the page it is at and how many there are. */
+const reads = (e) => (e.at ? t('chats.doc_reading', { n: e.at[0], count: e.at[1] }) : t('chats.doc_opening'));
+export const readingHtml = (e) => `<li class="doc-card">${glyph(e)}<div class="grow"><b title="${esc(e.name)}">${esc(e.name)}</b><span class="t-meta" data-doc-at="${e.id}">${reads(e)}</span><progress class="doc-bar" data-doc-bar="${e.id}" max="${e.at?.[1] || 1}" value="${e.at?.[0] || 0}" aria-label="${ta('chats.doc_progress')}"></progress></div><button type="button" class="btn btn-ghost sm" data-action="chat-attach-entry-remove" data-id="${e.id}" aria-label="${ta('chats.doc_stop', { name: e.name })}">${t('common.cancel')}</button></li>`;
+/** Moves its bar in place: the button beside it keeps the focus, and hundreds of pages do not draw the list again. */
+export function moveBar(area, e) {
+  const words = area?.querySelector(`[data-doc-at="${e.id}"]`), bar = area?.querySelector(`[data-doc-bar="${e.id}"]`);
+  if (!words || !bar) return;
+  words.textContent = reads(e);
+  [bar.max, bar.value] = [e.at[1], e.at[0]];
+}
+
 function cardHtml(x) {
+  if (x.d.blank) return `<div class="doc-card">${glyph(x.d)}<div class="grow"><b title="${esc(x.d.name)}">${esc(x.d.name)}</b>${picturesHtml(x)}</div>${away(x)}</div>`;
   const { d } = x, host = page.host(), tokens = t('chats.doc_tokens', { count: about(x.cost) });
   const what = x.how === 'whole' ? t('chats.doc_whole') : rangeOf(d, x.list);
   const line = [host ? t('chats.doc_goes_to', { host, what }) : `${t(COUNTS[d.unit], { count: d.unit === 'sheet' ? d.parts.length : d.pieces.length })} · ${what}`, tokens, ...flaws(d)];
-  return `<div class="doc-card">${glyph(d)}<div class="grow"><b title="${esc(d.name)}">${esc(d.name)}</b><span class="t-meta">${line.map(esc).join(' · ')}</span></div>${button('chat-doc-view', x.i, t('chats.doc_view'))}${choosable(x) ? button('chat-doc-choose', x.i, t(x.how === 'whole' ? 'chats.doc_some' : 'chats.doc_change')) : ''}${away(x)}</div>`;
+  return `<div class="doc-card">${glyph(d)}<div class="grow"><b title="${esc(d.name)}">${esc(d.name)}</b><span class="t-meta">${line.map(esc).join(' · ')}</span>${picturesHtml(x)}</div>${button('chat-doc-view', x.i, t('chats.doc_view'))}${choosable(x) ? button('chat-doc-choose', x.i, t(x.how === 'whole' ? 'chats.doc_some' : 'chats.doc_change')) : ''}${away(x)}</div>`;
 }
 const row = (x, n, on, name, words, off = '') => `<li><button type="button" class="doc-row" role="checkbox" aria-checked="${on}" data-action="chat-doc-row" data-i="${x.i}" data-n="${n}"${off}><span class="doc-check">${on ? ico('check', true) : ''}</span><span class="doc-at">${esc(name)}</span><span class="doc-words">${words}</span></button></li>`;
 const first = (text) => text.split('\n').map((l) => l.replace(/^[\s#>*|-]+|[\s|]+$/g, '').replace(/\s*\|[\s|]*/g, ' · ')).find(Boolean)?.slice(0, 120) || '';
@@ -152,7 +175,7 @@ function panelHtml(x) {
   const head = x.free == null ? t('chats.doc_size', { count: about(x.whole) }) : t('chats.doc_too_long', { count: about(x.whole), free: about(x.free) });
   let list, note = '';
   if (x.by === 'pick') {
-    const rows = d.pieces.slice(0, LISTED).map((p) => { const none = !p.text.trim(); return row(x, p.n, !!d.picked?.has(p.n), labelOf(d, d.unit === 'slide' ? { ...p, name: '' } : p), `${esc(none ? t('chats.doc_no_words') : first(p.text))}${hidden(p)}`, none ? ' disabled' : ''); });
+    const rows = d.pieces.slice(0, LISTED).map((p) => { const none = !p.text.trim(); return row(x, p.n, !!d.picked?.has(p.n), labelOf(d, d.unit === 'slide' ? { ...p, name: '' } : p), `${esc(none ? t(d.pictures?.includes(p.n) ? 'chats.doc_picture_page' : 'chats.doc_no_words') : first(p.text))}${hidden(p)}`, none ? ' disabled' : ''); });
     list = `<label class="doc-range"><input class="input" data-keep data-doc-range="${i}" id="chat-doc-range-${i}" inputmode="numeric" autocomplete="off" aria-label="${ta('chats.doc_range')}" placeholder="${ta('chats.doc_range_hint')}"><span class="t-meta">${t('chats.doc_or_press')}</span></label><ul class="doc-list" data-list="${i}">${rows.join('')}</ul>`;
     if (!d.picked?.size) note = t('chats.doc_pick_first');
     else if (d.pieces.length > LISTED) note = t('chats.doc_more', { count: d.pieces.length - LISTED });
@@ -164,7 +187,7 @@ function panelHtml(x) {
   }
   const what = x.by === 'find' || (d.unit === 'sheet' && d.pieces.length > d.parts.length) ? t('chats.doc_places', { count: x.list.length }) : t(COUNTS[d.unit], { count: x.by === 'pick' ? d.pieces.filter((p) => d.picked?.has(p.n)).length : 0 });
   const chosen = t(x.free == null ? 'chats.doc_chosen' : 'chats.doc_chosen_of', { what, tokens: about(x.how === 'whole' ? x.whole : x.cost), free: about(x.free ?? 0) });
-  return `<div class="doc-panel" role="group" aria-label="${esc(d.name)}"><div class="doc-head">${glyph(d)}<div class="grow"><b title="${esc(d.name)}">${esc(d.name)}</b><span class="t-meta">${[head, ...flaws(d)].map(esc).join(' · ')}</span></div>${away(x)}</div>
+  return `<div class="doc-panel" role="group" aria-label="${esc(d.name)}"><div class="doc-head">${glyph(d)}<div class="grow"><b title="${esc(d.name)}">${esc(d.name)}</b><span class="t-meta">${[head, ...flaws(d)].map(esc).join(' · ')}</span>${picturesHtml(x)}</div>${away(x)}</div>
     <div class="seg" data-keep data-by="${x.by}" data-tabs="${getLang()} ${whole}" role="radiogroup" aria-label="${ta('chats.doc_how')}">${whole ? tab('whole', t('chats.doc_whole')) : ''}${tab('pick', t({ page: 'chats.doc_pick_pages', slide: 'chats.doc_pick_slides', sheet: 'chats.doc_pick_sheets', text: 'chats.doc_pick_pieces' }[d.unit]))}${tab('find', t('chats.doc_find'))}</div>
     ${list}${note ? `<p class="t-meta">${note}</p>` : ''}
     <div class="doc-foot"><div class="grow"><span class="t-meta${over ? ' doc-over' : ''}" role="status">${chosen}${over ? ` · ${t('chats.doc_over')}` : ''}</span>${x.free == null ? '' : `<span class="bar"><i data-ms="--p: ${Math.min(1, x.cost / Math.max(1, x.free)).toFixed(2)}"></i></span>`}</div>${x.list.length || x.how === 'whole' ? button('chat-doc-view', i, t('chats.doc_view')) + (x.by === 'pick' ? button('chat-doc-done', i, t('chats.doc_use', { what }), 'btn-primary') : '') : ''}</div></div>`;
@@ -250,6 +273,31 @@ export const actions = {
     Object.assign(d, { by: x.by, closed: true });
     page.changed(holder);
   },
+  /** The pages without text go as pictures, each a file of its own: all of them, or none when it is stopped or fails. Of a scan without any text
+   *  only they are left. */
+  async 'chat-doc-pictures'(b) {
+    const { holder, a, d } = docAt(b);
+    if (!d?.file || d.drawing) return;
+    const stop = new AbortController(), made = [];
+    Object.assign(d, { drawing: { n: 0, stop: () => stop.abort() }, failed: false });
+    let pdf = null;
+    try {
+      page.changed(holder);
+      pdf = await reader.open(d.file, { signal: stop.signal });
+      for (const n of d.pictures) {
+        d.drawing.n++;
+        page.changed(holder);
+        const url = await pdf.picture(n);
+        made.push({ kind: 'image', name: `${d.name} ${t('chats.doc_page', { n })}.jpg`, size: Math.round((url.length - url.indexOf(',') - 1) * 0.75), mime: 'image/jpeg', url, of: d });
+      }
+    } catch { made.length = 0; d.failed = !stop.signal.aborted; }
+    pdf?.close();
+    d.drawing = null;
+    const at = holder.attachments.indexOf(a);
+    if (made.length && at >= 0 && !holder.gone) holder.attachments = [...holder.attachments.slice(0, d.blank ? at : at + 1), ...made, ...holder.attachments.slice(at + 1)];
+    page.changed(holder);
+  },
+  'chat-doc-stop'(b) { docAt(b).d?.drawing?.stop(); },
   'chat-doc-view'(b) {
     const { x } = docAt(b);
     if (!x) return;
@@ -263,7 +311,25 @@ export const actions = {
 /* ---------- reading ---------- */
 
 /** What the file picker offers beside pictures and texts. */
-export const accepts = documents.isOffice, { OFFICE } = documents;
+export const READ = [...documents.OFFICE, 'pdf'], isPdf = (name) => /\.pdf$/i.test(name), accepts = (name) => documents.isOffice(name) || isPdf(name);
+/** What opens a PDF. A test puts its own here. */
+export const reader = { open: openPdf };
+/** Takes the text out of a PDF, page by page. `progress(n, count)` is told before each. An error has a `problem`, as with an Office file. */
+export async function readPdf(file, { signal, progress }) {
+  const { name } = file, parts = [];
+  let pdf = null;
+  try {
+    pdf = await reader.open(file, { signal });
+    for (let n = 1; n <= pdf.pages; n++) { progress(n, pdf.pages); parts.push(await pdf.page(n)); }
+  } catch (e) {
+    const key = { password: 'chats.pdf_password', damaged: 'chats.pdf_damaged' }[e?.code];
+    if (key) e.problem = { key, params: { name } };
+    throw e;
+  } finally { pdf?.close(); }
+  const doc = documents.documentOf({ name, unit: 'page', parts, file, pictures: parts.flatMap((p, i) => (p.picture ? [i + 1] : [])) });
+  if (doc.blank && !doc.pictures.length) throw Object.assign(new Error('no text'), { problem: { key: 'chats.doc_blank', params: { name } } });
+  return doc;
+}
 let readings = 0;
 /** Takes the text out of an Office file whose bytes are in `url`. `onReader` gets what stops it, and null when it is over. An error has a
  *  `problem` when there is something to say. */

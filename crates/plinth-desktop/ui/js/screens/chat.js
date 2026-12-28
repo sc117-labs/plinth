@@ -37,7 +37,7 @@ const SUGGEST = [lz('common.introduce_yourself_in_three_sentences'), lz('chat.he
 /** What the chip and the message render with (attachments.js imports nothing). */
 const h = { t, ico, esc, size: sizeLabel };
 /** What the file picker offers: the same extensions js/attachments.js accepts. */
-const ACCEPT = [...IMAGE_EXT, ...TEXT_EXT, ...docs.OFFICE].map((e) => `.${e}`).join(',');
+const ACCEPT = [...IMAGE_EXT, ...TEXT_EXT, ...docs.READ].map((e) => `.${e}`).join(',');
 /** Per-session pending/failed attachment entries, bounded reads and selection-order commits. Memory only. */
 const ATTACH_READ_LIMIT = 2;
 const attachSessions = new WeakMap();
@@ -131,6 +131,9 @@ function ensureCaps() {
     })
     .catch(() => { if (capsFor === key) caps = null; });
 }
+
+/** Whether the model that answers takes pictures. While none runs nobody knows, and the backend looks once more. */
+const seesPictures = () => vision() || !running() || targets.targetOf(S.chat)?.kind === 'service';
 
 /** The backend's next-step buttons this screen owns. Other actions (View logs, Start it in Studio, Report)
  *  already have a global handler; without this mapping Retry is rendered with an action nobody handles. */
@@ -267,6 +270,7 @@ export function replyHtml(m, i, shell = false) {
 /** One pending or failed attachment row; a failed row renders its own stored refusal reason. */
 function attachEntryHtml(e) {
   const failed = e.status === 'failed';
+  if (e.pages && !failed) return docs.readingHtml(e);
   const problem = failed ? (e.problem || { key: 'chat.attach_read_failed', params: { name: e.name } }) : null;
   const label = failed
     ? t(problem.key, problem.params)
@@ -281,8 +285,8 @@ function attachmentAreaHtml(c) {
   const here = docs.drawnHere(c);
   const rows = `${atts.map((a, i) => (here.has(i) || isKept(a) ? '' : chipHtml({ ...a, name: docs.shownName(a.name) }, i, h))).join('')}${entries.map(attachEntryHtml).join('')}`;
   const list = rows ? `<ul class="attach-list" aria-label="${ta('chat.attachments')}">${rows}</ul>` : '';
-  const reading = st && st.active > 0
-    ? `<p class="t-meta attach-reading" role="status">${ico('clock', true)}<span>${esc(t('chat.attach_reading'))}</span></p>`
+  const reading = st && st.active > 0 // a PDF has its own bar, so then it is only for who does not see that
+    ? `<p class="t-meta attach-reading${entries.every((e) => e.pages) ? ' sr' : ''}" role="status">${ico('clock', true)}<span>${esc(t('chat.attach_reading'))}</span></p>`
     : '';
   // The refusal stays on screen while any failed entry remains; removal recomputes the remaining failure.
   const err = c.attachError ? `<p class="attach-error" role="alert">${ico('warning', true)}<span>${esc(t(c.attachError.key, c.attachError.params))}</span></p>` : '';
@@ -485,6 +489,7 @@ docs.use({
   },
   host: () => { const target = targets.targetOf(S.chat); return target?.kind === 'service' ? target.host : null; },
   draft: (holder) => holder.draft ?? '',
+  sees: seesPictures,
   changed: refreshAttachments,
 });
 function spaceHtml(c) {
@@ -868,7 +873,17 @@ const dataUrl = (file, onReader) => new Promise((resolve, reject) => {
 });
 
 /** Reads one accepted file into the attachment the message keeps: all of it, because the saved conversation keeps all of it. */
-async function readAttachment(f, onReader) {
+async function readAttachment(f, onReader, entry) {
+  if (docs.isPdf(f.name)) {
+    const stop = new AbortController();
+    onReader(() => stop.abort());
+    let next = null; // hundreds of pages in a second: the bar moves a few times in it
+    const { c } = entry.job, show = () => { next = null; if (inView(c)) docs.moveBar(areaOf(c), entry); };
+    try {
+      const doc = await docs.readPdf(f, { signal: stop.signal, progress(...at) { entry.at = at; next ??= setTimeout(show, at[0] === 1 ? 0 : 60); } });
+      return { kind: 'text', name: f.name, size: f.size, mime: '', doc };
+    } finally { clearTimeout(next); }
+  }
   const a = { kind: kindOf(f.name, f.type), name: f.name, size: f.size, mime: f.type || '', url: await dataUrl(f, onReader) };
   if (docs.accepts(f.name)) return { kind: 'text', name: f.name, size: f.size, mime: '', doc: await docs.readOffice(f.name, a.url, onReader) };
   return a.kind === 'text' ? docs.readText(a) : a;
@@ -889,7 +904,7 @@ async function runAttachmentJob(job) {
           return;
         }
         job.cancelRead = cancel;
-      });
+      }, entry);
     } catch (e) {
       problem = e?.problem || { key: 'chat.attach_read_failed', params: { name: entry.name } };
     }
@@ -946,7 +961,7 @@ async function addFiles(files, c = S.chat) {
   let refused = null;
   let added = 0;
   for (const f of files) {
-    const problem = docs.accepts(f.name) ? null : problemOf(f, { vision: vision() || !running() || targets.targetOf(S.chat)?.kind === 'service' });
+    const problem = docs.accepts(f.name) ? null : problemOf(f, { vision: seesPictures() });
     if (problem) {
       refused = problem;
       c.attachError = problem;
@@ -962,6 +977,7 @@ async function addFiles(files, c = S.chat) {
       order: st.nextOrder++,
       problem: null,
       job: null,
+      pages: docs.isPdf(f.name),
     };
     st.entries.push(entry);
     st.active += 1;
@@ -1129,6 +1145,7 @@ export const actions = {
     const c = holderAt(b);
     const before = shownTarget();
     const i = Number(b.dataset.i);
+    c.attachments[i]?.doc?.drawing?.stop();
     c.attachments = removeAt(c.attachments, i);
     if (isKept(c.attachments[i - 1])) c.attachments = removeAt(c.attachments, i - 1); // it is there for that part only
     c.attachError = attachFailureProblem(attachSessions.get(c));

@@ -402,13 +402,15 @@ test('code colours read well in both themes, and not by colour alone', () => {
 test('the vendored libraries are the published files, unchanged', () => {
   const base = path.join(ui, 'js/screens/chat/third-party');
   const listed = [...readFileSync(path.join(base, 'README.md'), 'utf8').matchAll(/^\| `([^`]+)` \|.*\| `([0-9a-f]{64})` \|\r?$/gm)].map((m) => [m[1], m[2]]);
-  const files = readdirSync(base, { recursive: true }).map((f) => f.replaceAll('\\', '/')).filter((f) => /\.(mjs|css)$/.test(f)).sort();
-  assert.deepEqual(listed.map(([f]) => f).sort(), files);
+  const files = readdirSync(base, { recursive: true }).map((f) => f.replaceAll('\\', '/')).filter((f) => /\.(m?js|css|wasm|ttf|otf|pfb|bcmap)$/.test(f));
+  const sha = (bytes) => createHash('sha256').update(bytes).digest('hex'), inFolder = (row) => files.filter((f) => path.posix.dirname(f) === path.posix.dirname(row) && f.endsWith(path.posix.extname(row))).sort();
+  assert.deepEqual(listed.flatMap(([f]) => (f.includes('*') ? inFolder(f) : [f])).sort(), files.sort());
   for (const [file, want] of listed) {
+    if (file.includes('*')) { assert.equal(sha(inFolder(file).map((f) => `${path.posix.basename(f)} ${sha(readFileSync(path.join(base, f)))}\n`).join('')), want, file); continue; }
     let bytes = readFileSync(path.join(base, file));
     // Temml publishes a classic script; one export line was added so it loads as a module
     const added = '\nexport default temml;\n';
     if (file === 'temml/temml.min.mjs') { assert.ok(bytes.toString().endsWith(added)); bytes = bytes.subarray(0, bytes.length - added.length); }
-    assert.equal(createHash('sha256').update(bytes).digest('hex'), want, file);
+    assert.equal(sha(bytes), want, file);
   }
 });

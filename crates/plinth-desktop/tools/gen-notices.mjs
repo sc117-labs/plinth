@@ -3,8 +3,8 @@
 //
 // "Ships" means: reachable from plinth-desktop through normal dependencies for x86_64-pc-windows-msvc. Build scripts,
 // dev dependencies and proc-macro crates (they run at compile time and are not linked in) are left out. The UI's own code has
-// no bundler; its third-party parts are listed in Part 2 by hand: the font, the model marks, and the three libraries that draw
-// a chat reply (pinned files, see ui/js/screens/chat/third-party/README.md).
+// no bundler; its third-party parts are listed in Part 2 by hand: the font, the model marks, and the libraries of the
+// chat page (pinned files, see ui/js/screens/chat/third-party/README.md).
 // The text is deterministic: sorted, no dates, so the file only changes when the dependency set changes.
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
@@ -94,6 +94,11 @@ lines.push('Temml 0.14.1 (draws the formulas of a chat reply as MathML)');
 lines.push('    license: MIT (text below)');
 lines.push('    source:  https://github.com/ronkok/Temml');
 lines.push('');
+lines.push('pdf.js 6.5.438 (reads the PDF files added to a chat), with its decoders for JBIG2 and JPEG 2000 pictures (from PDFium and OpenJPEG),');
+lines.push('the character maps of Adobe and the fonts of PDFium');
+lines.push('    license: Apache-2.0; decoders BSD-3-Clause, BSD-2-Clause and Apache-2.0; character maps and fonts BSD-3-Clause (texts below)');
+lines.push('    source:  https://github.com/mozilla/pdf.js');
+lines.push('');
 lines.push('The rest of the user interface itself (HTML, CSS, JavaScript, icons) is written for Plinth and has no other third-party JavaScript.');
 lines.push('');
 const ofl = norm(readFileSync(join(here, '..', 'ui', 'fonts', 'OFL.txt'), 'utf8'));
@@ -107,8 +112,9 @@ lines.push('--- MIT License, as shipped with LobeHub lobe-icons (model family ma
 lines.push(lobeMit);
 lines.push('');
 const chatLibs = join(here, '..', 'ui', 'js', 'screens', 'chat', 'third-party');
-for (const [name, file] of [['markdown-it', 'markdown-it/LICENSE'], ['the packages inside markdown-it', 'markdown-it/LICENSE-bundled.txt'], ['highlight.js', 'highlight/LICENSE'], ['Temml', 'temml/LICENSE']]) {
-  lines.push(`--- License text, as shipped with ${name} (chat replies) ---\n`);
+for (const [name, file] of [['markdown-it', 'markdown-it/LICENSE'], ['the packages inside markdown-it', 'markdown-it/LICENSE-bundled.txt'], ['highlight.js', 'highlight/LICENSE'], ['Temml', 'temml/LICENSE'],
+  ['pdf.js', 'pdfjs/LICENSE'], ...['JBIG2', 'PDFJS_JBIG2', 'OPENJPEG', 'PDFJS_OPENJPEG'].map((n) => [`the picture decoders of pdf.js (${n})`, `pdfjs/decoders/LICENSE_${n}`]), ['the character maps of pdf.js', 'pdfjs/cmaps/LICENSE'], ['the fonts of pdf.js', 'pdfjs/fonts/LICENSE_FOXIT']]) {
+  lines.push(`--- License text, as shipped with ${name} (chat page) ---\n`);
   lines.push(norm(readFileSync(join(chatLibs, file), 'utf8')));
   lines.push('');
 }
