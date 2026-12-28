@@ -877,6 +877,7 @@ function onDelta(v, p) {
   if (!m || m.done) return;
   if (!p.done) {
     m.requestId = p.id;
+    if (p.reading) { m.reading = p.reading; if (S.chat === v) changed(); return; } // a document is read; the reply has not begun
     const stats = m.stats ||= {};
     if (stats.ttft_ms == null && Number.isFinite(p.elapsed_ms)) stats.ttft_ms = p.elapsed_ms;
     figures(stats, p);
@@ -890,6 +891,7 @@ function onDelta(v, p) {
     return;
   }
   setStatus(m, p.status);
+  delete m.reading;
   m.finish_reason = p.finish_reason;
   m.requestId = p.id;
   m.stats = figures({}, p); // what was counted on the way does not stand in for what is not known at the end

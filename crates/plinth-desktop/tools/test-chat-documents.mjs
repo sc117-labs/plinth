@@ -234,3 +234,24 @@ test('a file with a password is refused in words, and a reading can be stopped',
   assert.equal(h.calls('chats_stop_reading')[0].reading, h.calls('chats_read_office').at(-1).reading);
   assert.deepEqual(S.chat.attachments, []);
 });
+
+test('a document is summarized in parts: how many is said before, where it is while it reads, and the next question goes on from there', async () => {
+  await attach('talk.pptx');
+  chat.onChange({ target: $('#chat-docs [data-doc-by][value="sum"]') });
+  await settle();
+  assert.match(docs(), /in about 2 parts/);
+  assert.equal($('#chat-send').disabled, false);
+  await act('chat-doc-sum');
+  assert.equal(h.calls('chats_send').at(-1).content, 'Please summarize this document.', 'no words are needed');
+  assert.deepEqual(sent(), [['talk.pptx.txt', 'text/plain; unit=slide; plinth=kept; read=all', SLIDES.map((s) => s.text).join('\f')]]);
+  const run = fake.running.get(S.chat.cid);
+  fake.emit('chat://delta', { id: run.request, conversation: S.chat.cid, reply: run.reply, done: false, elapsed_ms: 5, reading: { pass: 1, part: 2, parts: 3, from: 4, to: 6 } });
+  await settle();
+  assert.match($('.doc-reading').textContent, /Summarizing talk\.pptx\s*part 2 of 3 . slide 4\u20136/);
+  assert.equal(S.chat.messages.at(-1).stats?.ttft_ms, undefined, 'the reply has not begun');
+  fake.end(S.chat.cid, 'done');
+  await settle();
+  assert.equal($('.doc-reading'), null);
+  assert.match($('#chat-list').textContent, /talk\.pptx . Summarize in parts/);
+  assert.ok($('[data-action="chat-doc-again"]'), 'and it can be chosen from');
+});

@@ -17,7 +17,8 @@ const replySpace = limit => Math.min(256, Math.floor(limit / 6));
 // The retained reply still owns its original footer, but its request included
 // the discarded prefix. The next reply belongs to the compacted transcript.
 const counted = (m, field) => !m.beforeCompaction && valid(m.stats?.[field]);
-// A text file is known here only by its bytes. Three are a token, in English and in Chinese. One that is only kept is not sent.
+// A text file is known here only by its bytes. Three are a token, in English and in Chinese. One that is only kept is not
+// sent, and one that was read in parts is in no later request.
 const sized = m => size(m.content) + (m.attachments || []).reduce((n, a) => n + (/;\s*plinth=kept\b/i.test(a.mime) ? 0 : a.size || 0), 0);
 const cost = (messages, scale) => messages.reduce((n, m) => n + 16 + Math.ceil(sized(m) * scale / 3), 0);
 const picture = m => m.attachments?.some(a => a.kind === 'image' || /^image\//.test(a.mime));
@@ -54,6 +55,11 @@ export function room(messages, limit, draft = '') {
   const { used } = messages.length ? context(messages, limit) : { used: 0 }, scale = scaleOf(messages);
   if (used == null || !valid(limit)) return null;
   return { scale, free: Math.max(0, limit - used - 16 - tokens(draft, scale) - Math.max(replySpace(limit) + 80, Math.floor(limit / 8))) };
+}
+
+/** In how many requests about so long a text is read (compact.rs, `of_document`): for a service, whose limit nobody knows, 32,768 at a time. */
+export function readings(n, limit, scale = 1) {
+  return Math.ceil(n / (valid(limit) ? Math.max(192, (limit - instructionTokens - 128 - Math.floor(limit / 8)) * 3 / scale) : 32_768));
 }
 
 export function canCompact(messages) {

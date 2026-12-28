@@ -71,6 +71,17 @@ for (const l of ['zh-CN', 'en']) for (const v of ['light', 'dark']) {
   await page.waitForSelector('#chat-edit-docs .doc-panel');
   await page.waitForTimeout(300);
   await shot('8b-edit');
+  await u.seed();
+  await u.add(w.name, u.long);
+  await page.click('[data-doc-by][value="sum"]');
+  await shot('12-sum');
+  await page.click('[data-action="chat-doc-sum"]');
+  await page.waitForFunction(() => window.fake.running.size);
+  await page.evaluate(() => { const [id, run] = [...window.fake.running][0]; window.fake.emit('chat://delta', { id: run.request, conversation: id, reply: run.reply, done: false, elapsed_ms: 9, reading: { pass: 1, part: 2, parts: 3, from: 4, to: 6 } }); });
+  await page.waitForSelector('.doc-reading');
+  await shot('13-reading');
+  await page.evaluate(() => { const [id] = window.fake.running.keys(); window.fake.end(id, 'done'); });
+  await page.waitForSelector('.msg-attach [data-action="chat-doc-again"]');
   await u.seed({ target: cloud });
   await u.add(w.name, u.long);
   await shot('9-cloud');
@@ -94,8 +105,8 @@ const u = await begin('en'), { page } = u;
 await u.seed();
 await u.add(W.en.name, u.long);
 /** The one that is chosen, by its button and by what is below it. The pill of motion.js is among the buttons, which only a real page has. */
-const chosen = () => page.evaluate(() => [[...document.querySelectorAll('[data-doc-by]')].filter((n) => n.checked).map((n) => n.value).join(), document.querySelector('[data-doc-range]') ? 'pick' : 'find']);
-for (const by of ['pick', 'find', 'pick', 'find']) {
+const chosen = () => page.evaluate(() => [[...document.querySelectorAll('[data-doc-by]')].filter((n) => n.checked).map((n) => n.value).join(), document.querySelector('[data-doc-range]') ? 'pick' : document.querySelector('[data-action="chat-doc-sum"]') ? 'sum' : 'find']);
+for (const by of ['pick', 'find', 'sum', 'pick', 'sum', 'find']) {
   await page.click(`[data-doc-by][value="${by}"]`);
   await page.waitForTimeout(300);
   assert.deepEqual(await chosen(), [by, by]);

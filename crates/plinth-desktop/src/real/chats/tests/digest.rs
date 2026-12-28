@@ -1,0 +1,96 @@
+//! A question about all of a document that does not fit: it is read in parts, and the answer is written from the notes.
+
+use super::*;
+
+const WHOLE: &str = "text/plain; unit=page; plinth=kept; read=all";
+
+fn document(pages: &[String]) -> Vec<TurnFile> {
+    vec![TurnFile::New { name: "r.pdf.txt".into(), mime: WHOLE.into(), bytes: pages.join("\u{c}").into() }]
+}
+/// A page of `lines` lines that begin with its number.
+fn page(n: usize, lines: usize) -> String {
+    format!("page {n} says something about the house\n").repeat(lines)
+}
+
+#[tokio::test]
+async fn a_long_document_is_read_in_parts_and_answered_from_the_notes() {
+    assert!(turn::PART.len() as i64 <= 3 * super::super::compact::INSTRUCTION_TOKENS);
+    let (mut rig, server) = (rig(), Server::new().await);
+    rig.use_service(format!("http://{}", server.addr));
+    let (id, version) = rig.create(pick(None)).await;
+    // about 57,000 characters; a service gets 32,768 at a time
+    let pages: Vec<String> = (1..=3).map(|n| page(n, 500)).collect();
+    // another file of the message goes along as always, and not into the notes
+    let mut files = document(&pages);
+    files.push(TurnFile::New { name: "rules.txt".into(), mime: "".into(), bytes: b"be short".into() });
+    let t = rig.start(id, None, version, Op::Send { content: "sum it up".into(), files }).await.unwrap();
+    let mut read = String::new();
+    for (part, from, to) in [(1, 1, 2), (2, 2, 3)] {
+        let conn = server.next().await;
+        let [(system, told), (user, text)] = &conn.contents()[..] else { panic!("{}", conn.body) };
+        assert_eq!((system.as_str(), user.as_str()), ("system", "user"));
+        assert!(told.starts_with("Write notes on this part of a document") && told.ends_with("The request: sum it up"));
+        read += text;
+        let event = rig.event().await.1;
+        assert_eq!((&event["done"], &event["reading"]), (&json!(false), &json!({ "pass": 1, "part": part, "parts": 2, "from": from, "to": to })));
+        conn.notes(&format!("notes {part}")).await;
+    }
+    // every line once, and none was cut in two
+    assert!(read.lines().filter(|l| !l.is_empty()).eq(pages.concat().lines()));
+    let mut conn = server.next().await;
+    let part = |text: &str| json!({ "type": "text", "text": text });
+    let rules = part("[File: rules.txt (8 bytes)]\nbe short\n");
+    assert_eq!(conn.body["messages"], json!([{ "role": "user", "content": [part("sum it up\n\n[File: notes on all of r.pdf.txt (15 bytes)]\nnotes 1\nnotes 2\n"), rules] }]));
+    conn.begin().await;
+    conn.say(json!({ "content": "a house" })).await;
+    conn.end("stop").await;
+    let done = rig.done(&t["request"]).await;
+    assert_eq!((&done["status"], &rig.thread(id).await[1]["content"]), (&json!("done"), &json!("a house")));
+
+    // the next question goes on from the answer; the document is not sent again
+    let t = rig.send(id, t["reply"].as_i64(), done["version"].as_i64().unwrap(), "and the garden?").await;
+    let conn = server.next().await;
+    assert_eq!(conn.body["messages"], json!([{ "role": "user", "content": [part("sum it up"), rules] }, { "role": "assistant", "content": "a house" }, { "role": "user", "content": "and the garden?" }]));
+    conn.answer("500 Oops", "").await;
+    let done = rig.done(&t["request"]).await;
+    // asked once more, it is read once more
+    let first = rig.thread(id).await[0]["id"].as_i64();
+    let t = rig.start(id, first, done["version"].as_i64().unwrap(), Op::Regenerate).await.unwrap();
+    assert!(server.next().await.contents()[0].1.starts_with("Write notes on this part"));
+    rig.app.chats.stop(t["request"].as_str().unwrap());
+    assert_eq!(rig.done(&t["request"]).await["status"], "stopped");
+    server.nobody_comes().await;
+}
+
+/// The page decided by an estimate, or the model was changed since: what fits after all needs no notes.
+#[tokio::test]
+async fn a_document_that_fits_is_read_at_once() {
+    let (mut rig, server) = (rig(), Server::new().await);
+    rig.run_local(&server, "llama_cpp");
+    rig.app.instance.lock().unwrap().ctx = 4096;
+    let (id, version) = rig.create(Some(Pick::Local {})).await;
+    let t = rig.start(id, None, version, Op::Send { content: "sum it up".into(), files: document(&["one".into(), "two".into()]) }).await.unwrap();
+    let conn = server.next_local().await;
+    assert_eq!(conn.contents(), pairs([("user", "sum it up\n\n[File: r.pdf.txt (9 bytes)]\none\n\ntwo\n")]));
+    conn.notes("both").await;
+    rig.done(&t["request"]).await;
+}
+
+/// Six rounds of notes that do not get shorter would be asked for otherwise.
+#[tokio::test]
+async fn notes_that_stay_too_long_end_the_reply_with_a_reason() {
+    let (mut rig, server) = (rig(), Server::new().await);
+    rig.run_local(&server, "llama_cpp");
+    rig.app.instance.lock().unwrap().ctx = 1536;
+    let (id, version) = rig.create(Some(Pick::Local {})).await;
+    let t = rig.start(id, None, version, Op::Send { content: "sum it up".into(), files: document(&[page(1, 80)]) }).await.unwrap();
+    let mut asked = 0;
+    let done = loop {
+        tokio::select! {
+            conn = server.next_local() => { asked += 1; conn.notes(&page(1, 80)).await; }
+            done = rig.done(&t["request"]) => break done,
+        }
+    };
+    assert_eq!((&done["error"]["code"], &done["status"]), (&json!("chat_digest_space"), &json!("failed")));
+    assert!(asked <= 2, "{asked}");
+}

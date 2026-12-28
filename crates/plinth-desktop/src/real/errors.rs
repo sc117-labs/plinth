@@ -88,7 +88,7 @@ pub fn default_next(code: Code) -> Vec<Next> {
         C::ChatInterrupted => &[OPEN_LOGS, RETRY],
         C::ChatCompactThinking | C::ChatCompactEmpty | C::ChatCompactCut | C::ChatCompactLong | C::ChatCompactChanged => &[RETRY],
         C::ChatImportNotPlinth | C::ChatImportVersion | C::ChatImportDamaged | C::ChatServiceContext | C::ChatServiceUnsupported | C::ChatNothingToContinue | C::ChatCompacting | C::ChatCompactUnready | C::ChatCompactFiles | C::ChatCompactSpace | C::ChatCompactContext => &[],
-        C::ChatAttachmentType | C::ChatAttachmentSize | C::ChatDocumentPassword | C::ChatDocumentUnreadable => &[],
+        C::ChatDigestSpace | C::ChatAttachmentType | C::ChatAttachmentSize | C::ChatDocumentPassword | C::ChatDocumentUnreadable => &[],
         C::QengNinferMissing => &[GO_ENGINES],
         C::InstanceEngineUnavailable => &[GO_WORKSPACE],
         _ => &[OPEN_LOGS],

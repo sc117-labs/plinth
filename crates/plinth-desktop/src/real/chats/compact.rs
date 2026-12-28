@@ -13,7 +13,7 @@ use super::{
     },
     ask, on,
     own::{Own, Params},
-    turn::{asked, finish_reason, passed, route, with_texts, words, Route, Turn},
+    turn::{asked, finish_reason, is_digest, passed, route, with_texts, words, Route, Turn},
     Page, TEMPORARY_FROM,
 };
 use futures_util::StreamExt;
@@ -84,6 +84,25 @@ impl Notes {
         let parts = parts(earlier);
         let shorter = parts.iter().map(|p| size(p)).sum::<i64>() - 1;
         Notes { parts, capacity: SERVICE_TEXT, room: SERVICE_TEXT.max(shorter), pass: 0 }
+    }
+
+    /// For a document in front of a question: its lines are the parts, and `beside` is what the last request has besides the notes. The
+    /// question is in every request. The answer has an eighth of the context.
+    pub fn of_document(text: &str, question: &str, beside: &[&str], context: Option<u32>, scale: f64) -> Result<Notes, NoSpace> {
+        let parts: Vec<String> = text.split_inclusive('\n').map(Into::into).collect();
+        let mut notes = match context {
+            Some(context) => Notes::new(&[], beside, context, i64::from(context / 8) * 3, scale)?,
+            None => Notes { parts: Vec::new(), capacity: SERVICE_TEXT, room: SERVICE_TEXT, pass: 0 },
+        };
+        notes.capacity -= size(question);
+        notes.parts = parts;
+        if notes.capacity < 192 { Err(NoSpace) } else { Ok(notes) }
+    }
+
+    /// The whole text, when it can be read in the last request itself.
+    pub fn at_once(&self) -> Option<String> {
+        let all: i64 = self.parts.iter().map(|p| size(p)).sum();
+        (all <= self.room).then(|| self.parts.concat())
     }
 
     /// The texts of the next pass, one for each request.
@@ -226,7 +245,15 @@ pub(super) async fn start(app: &Arc<App>, page: Page, conversation: Conversation
     let route = route(app, &target).await?;
     let path = ask(&store, move |s| {
         let mut path = s.path(conversation, leaf)?;
-        path.messages.iter_mut().try_for_each(|m| with_texts(s, m))?;
+        let mut digest = false;
+        for m in &mut path.messages {
+            // what was counted for a summary of a document had the document in it, and later requests do not
+            if digest {
+                m.usage = None;
+            }
+            digest = is_digest(m);
+            with_texts(s, m)?;
+        }
         Ok(path)
     })
     .await?;
@@ -341,76 +368,13 @@ impl Job {
                 event["parts"] = json!(texts.len());
                 (self.page.emit)("chats://compact", event);
                 self.sent |= self.handed.swap(false, Ordering::SeqCst);
-                answers.push(self.note(text).await?);
+                answers.push(note(&self.app, &self.route, &self.handed, INSTRUCTION, text).await?);
             }
             if let Some(summary) = notes.answered(&answers).map_err(space)? {
                 self.covered.as_it_was().await?;
                 return Ok(summary);
             }
         }
-    }
-
-    /// One request: the notes for one text, without the thinking.
-    async fn note(&self, text: &str) -> Result<String, UiErr> {
-        let messages = [json!({ "role": "system", "content": INSTRUCTION }), json!({ "role": "user", "content": text })];
-        let body = match &self.route {
-            Route::Local(inst) => {
-                // without the longest answer of the settings: notes that are cut off are of no use
-                chat::chat_body(&inst.alias, &messages, &Params { thinking: Some(false), ..Params::default() })
-            }
-            Route::Cloud { model, .. } => json!({ "model": model, "messages": messages, "stream": true, "stream_options": { "include_usage": true } }),
-        };
-        // What an engine says about an error can have the conversation in it, so only the code of an error is logged (`finish`).
-        let quiet = |_: String| {};
-        let mut stream = self.route.send(&self.app, &body, &self.handed, &quiet).await?.bytes_stream();
-        let mut lines = SseLines::default();
-        let (mut notes, mut thought, mut events, mut whole) = (String::new(), false, false, None);
-        'answer: loop {
-            let next = tokio::select! {
-                biased;
-                _ = passed(whole, self.app.chats.tail) => break,
-                next = stream.next() => next,
-            };
-            let chunk = match next {
-                Some(Ok(chunk)) => chunk,
-                _ if whole.is_some() => break,
-                Some(Err(e)) => return Err(self.route.cut(Some(e), &quiet)),
-                None if events => return Err(self.route.cut(None, &quiet)),
-                None => return Err(self.route.unreadable(&quiet)),
-            };
-            for data in lines.feed(&chunk) {
-                events = true;
-                if data == "[DONE]" {
-                    break 'answer;
-                }
-                let Ok(v) = serde_json::from_str::<Value>(&data) else { continue };
-                if !v["error"].is_null() {
-                    return Err(self.route.refused(&v, &quiet));
-                }
-                let (think, delta, _) = words(&v);
-                thought |= !think.is_empty();
-                notes.push_str(delta);
-                if notes.len() > LONGEST.max(text.len()) {
-                    return Err(because(Code::ChatCompactLong));
-                }
-                match finish_reason(&v) {
-                    Some("length") if trimmed(without_thinking(&notes)).is_empty() => return Err(because(Code::ChatCompactThinking)),
-                    Some("length") => return Err(because(Code::ChatCompactCut)),
-                    Some(_) => {
-                        whole.get_or_insert_with(Instant::now);
-                    }
-                    None => {}
-                }
-            }
-            if lines.too_long() {
-                return Err(self.route.unreadable(&quiet));
-            }
-        }
-        let answer = without_thinking(&notes);
-        if !trimmed(answer).is_empty() {
-            return Ok(answer.to_string());
-        }
-        Err(because(if thought || !trimmed(&notes).is_empty() { Code::ChatCompactThinking } else { Code::ChatCompactEmpty }))
     }
 
     fn event(&self, done: bool) -> Value {
@@ -433,6 +397,69 @@ impl Job {
         drop(held);
         (page.emit)("chats://compact", event);
     }
+}
+
+/// One request: the notes for one text, without the thinking.
+pub(super) async fn note(app: &Arc<App>, route: &Route, handed: &AtomicBool, instruction: &str, text: &str) -> Result<String, UiErr> {
+    let messages = [json!({ "role": "system", "content": instruction }), json!({ "role": "user", "content": text })];
+    let body = match route {
+        Route::Local(inst) => {
+            // without the longest answer of the settings: notes that are cut off are of no use
+            chat::chat_body(&inst.alias, &messages, &Params { thinking: Some(false), ..Params::default() })
+        }
+        Route::Cloud { model, .. } => json!({ "model": model, "messages": messages, "stream": true, "stream_options": { "include_usage": true } }),
+    };
+    // What an engine says about an error can have the conversation in it, so only the code of an error is logged (`finish`).
+    let quiet = |_: String| {};
+    let mut stream = route.send(app, &body, handed, &quiet).await?.bytes_stream();
+    let mut lines = SseLines::default();
+    let (mut notes, mut thought, mut events, mut whole) = (String::new(), false, false, None);
+    'answer: loop {
+        let next = tokio::select! {
+            biased;
+            _ = passed(whole, app.chats.tail) => break,
+            next = stream.next() => next,
+        };
+        let chunk = match next {
+            Some(Ok(chunk)) => chunk,
+            _ if whole.is_some() => break,
+            Some(Err(e)) => return Err(route.cut(Some(e), &quiet)),
+            None if events => return Err(route.cut(None, &quiet)),
+            None => return Err(route.unreadable(&quiet)),
+        };
+        for data in lines.feed(&chunk) {
+            events = true;
+            if data == "[DONE]" {
+                break 'answer;
+            }
+            let Ok(v) = serde_json::from_str::<Value>(&data) else { continue };
+            if !v["error"].is_null() {
+                return Err(route.refused(&v, &quiet));
+            }
+            let (think, delta, _) = words(&v);
+            thought |= !think.is_empty();
+            notes.push_str(delta);
+            if notes.len() > LONGEST.max(text.len()) {
+                return Err(because(Code::ChatCompactLong));
+            }
+            match finish_reason(&v) {
+                Some("length") if trimmed(without_thinking(&notes)).is_empty() => return Err(because(Code::ChatCompactThinking)),
+                Some("length") => return Err(because(Code::ChatCompactCut)),
+                Some(_) => {
+                    whole.get_or_insert_with(Instant::now);
+                }
+                None => {}
+            }
+        }
+        if lines.too_long() {
+            return Err(route.unreadable(&quiet));
+        }
+    }
+    let answer = without_thinking(&notes);
+    if !trimmed(answer).is_empty() {
+        return Ok(answer.to_string());
+    }
+    Err(because(if thought || !trimmed(&notes).is_empty() { Code::ChatCompactThinking } else { Code::ChatCompactEmpty }))
 }
 
 /// Some services leave the thinking in the text, between tags; the first tag can be missing.

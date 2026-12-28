@@ -353,6 +353,7 @@ dialog.library { width: min(920px, calc(100vw - var(--space-34))); }
 .doc-words mark { background: var(--color-chip); color: inherit; font-weight: 600; border-radius: 3px; }
 .doc-row[aria-checked="true"] mark { background: var(--color-pebble); }
 .doc-foot { display: flex; align-items: center; gap: var(--space-12); }
+.doc-reading { display: grid; gap: var(--space-8); min-width: min(320px, 60vw); }
 .doc-over { color: var(--color-ink); font-weight: 600; }
 #chat-edit-docs :is(.doc-card, .doc-panel) { color: var(--color-text); text-align: start; }
 /* in the bubble of the person, which is dark on light and light on dark */

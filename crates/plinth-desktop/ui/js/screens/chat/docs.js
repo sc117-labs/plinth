@@ -8,6 +8,7 @@ import { S } from '../../store.js';
 import { api } from '../../api.js';
 import { t, th, ta, getLang } from '../../i18n.js';
 import { ATTACH } from '../../attachments.js';
+import { readings } from '../../chat-context.js';
 import * as documents from '../../documents.js';
 import { canPatch, parseHtml, morph } from './view.js';
 import { openPdf } from './pdf.js';
@@ -35,7 +36,7 @@ function search(d, question) {
 }
 
 /**
- * What of each document goes along: `[{ a, i, d, how, list, rows, cost, free, whole }]`. `how` is 'whole', 'pick' or 'find'. `free` is what is
+ * What of each document goes along: `[{ a, i, d, how, list, rows, cost, free, whole }]`. `how` is 'whole', 'pick', 'find', or 'sum' for one that is read in parts. `free` is what is
  * left for it, or null. The ones before it have taken theirs.
  */
 export function sorted(holder) {
@@ -63,14 +64,17 @@ export function sorted(holder) {
     }
     // all of the pages are the whole document, and that is what is sent then
     const how = by === 'pick' && list.length === d.pieces.length ? 'whole' : by;
-    if (how !== 'whole') cost = inTokens(list.reduce((n, p) => n + p.size + LABEL, 0), scale);
+    if (how === 'sum') cost = 0; // only notes on it go into the last request, as long as there is room for
+    else if (how !== 'whole') cost = inTokens(list.reduce((n, p) => n + p.size + LABEL, 0), scale);
     const at = { ...x, by, how, list, rows, cost, free, whole };
     if (free != null) free = Math.max(0, free - cost);
     return at;
   });
 }
 /** Whether nothing of a document would go along, although it is there: nothing is chosen, or it is a scan without any text. */
-export const undecided = (holder) => sorted(holder).some((x) => x.d.blank || !!x.d.drawing || (x.how !== 'whole' && !x.list.length));
+export const undecided = (holder) => sorted(holder).some((x) => x.d.blank || !!x.d.drawing || ((x.how === 'pick' || x.how === 'find') && !x.list.length));
+/** Whether a document is to be summarized: that needs no words. */
+export const summing = (holder) => sorted(holder).some((x) => x.how === 'sum');
 
 const LIMIT = ATTACH.text_bytes;
 const dataUrl = (text) => {
@@ -88,6 +92,12 @@ function words(x) {
   if (x.how === 'whole') return [d.text, nameOf(d)];
   return [documents.together(x.list, (p) => labelOf(d, p)), `${d.name} ${rangeOf(d, x.list)}.txt`];
 }
+/** All of a document, as it is kept with a message. */
+function keptFile({ a, d }, more = '') {
+  const name = `${d.name}.txt`, mime = documents.keptMime(d) + more;
+  // a text file is there in this form already, and 32 MB take a second to write anew
+  return a.url && !d.text.includes('\f') ? { kind: 'text', name, mime, size: a.size, url: a.url } : file(name, mime, documents.keptText(d));
+}
 /** The files of a message as they are sent and saved. A document of which only a part goes out is kept beside it, all of it, for the next
  *  question; one that is kept already is not kept again. */
 export function outgoing(holder) {
@@ -95,11 +105,10 @@ export function outgoing(holder) {
   const files = (holder.attachments || []).flatMap((a) => {
     const x = at.get(a);
     if (!x || (x.how === 'whole' && a.url)) return [a]; // a text file goes as it is
+    if (x.how === 'sum') return [keptFile(x, '; read=all')];
     const part = file(words(x)[1], 'text/plain', words(x)[0]);
     if (x.how === 'whole' || x.d.saved) return [part];
-    const name = `${x.d.name}.txt`, mime = documents.keptMime(x.d);
-    // a text file is there in this form already, and 32 MB take a second to write anew
-    const kept = a.url && !x.d.text.includes('\f') ? { kind: 'text', name, mime, size: a.size, url: a.url } : file(name, mime, documents.keptText(x.d));
+    const kept = keptFile(x);
     // the backend finds a file of an edit by what is in it, so there are never two with the same words
     return kept.size > LIMIT || kept.url.split(',')[1] === part.url.split(',')[1] ? [part] : [kept, part];
   });
@@ -174,8 +183,11 @@ function panelHtml(x) {
   const { d, i } = x, over = x.free != null && x.cost > x.free, whole = x.free == null || x.whole <= x.free;
   const tab = (by, label) => `<label><input type="radio" name="chat-doc-${i}" value="${by}" data-doc-by="${i}"${x.by === by ? ' checked' : ''}><span>${label}</span></label>`;
   const head = x.free == null ? t('chats.doc_size', { count: about(x.whole) }) : t('chats.doc_too_long', { count: about(x.whole), free: about(x.free) });
-  let list, note = '';
-  if (x.by === 'pick') {
+  let list = '', note = '';
+  if (x.by === 'sum') {
+    const room = page.room(x.holder);
+    note = t(room ? 'chats.doc_sum_note' : 'chats.doc_sum_note_cloud', { count: readings(d.size, room?.limit, room?.scale) });
+  } else if (x.by === 'pick') {
     const rows = d.pieces.slice(0, LISTED).map((p) => { const none = !p.text.trim(); return row(x, p.n, !!d.picked?.has(p.n), labelOf(d, d.unit === 'slide' ? { ...p, name: '' } : p), `${esc(none ? t(d.pictures?.includes(p.n) ? 'chats.doc_picture_page' : 'chats.doc_no_words') : first(p.text))}${hidden(p)}`, none ? ' disabled' : ''); });
     list = `<label class="doc-range"><input class="input" data-keep data-doc-range="${i}" id="chat-doc-range-${i}" inputmode="numeric" autocomplete="off" aria-label="${ta('chats.doc_range')}" placeholder="${ta('chats.doc_range_hint')}"><span class="t-meta">${t('chats.doc_or_press')}</span></label><ul class="doc-list" data-list="${i}">${rows.join('')}</ul>`;
     if (!d.picked?.size) note = t('chats.doc_pick_first');
@@ -189,9 +201,9 @@ function panelHtml(x) {
   const what = x.by === 'find' || (d.unit === 'sheet' && d.pieces.length > d.parts.length) ? t('chats.doc_places', { count: x.list.length }) : t(COUNTS[d.unit], { count: x.by === 'pick' ? d.pieces.filter((p) => d.picked?.has(p.n)).length : 0 });
   const chosen = t(x.free == null ? 'chats.doc_chosen' : 'chats.doc_chosen_of', { what, tokens: about(x.how === 'whole' ? x.whole : x.cost), free: about(x.free ?? 0) });
   return `<div class="doc-panel" role="group" aria-label="${esc(d.name)}"><div class="doc-head">${glyph(d)}<div class="grow"><b title="${esc(d.name)}">${esc(d.name)}</b><span class="t-meta">${[head, ...flaws(d)].map(esc).join(' · ')}</span>${picturesHtml(x)}</div>${away(x)}</div>
-    <div class="seg" data-keep data-by="${x.by}" data-tabs="${getLang()} ${whole}" role="radiogroup" aria-label="${ta('chats.doc_how')}">${whole ? tab('whole', t('chats.doc_whole')) : ''}${tab('pick', t({ page: 'chats.doc_pick_pages', slide: 'chats.doc_pick_slides', sheet: 'chats.doc_pick_sheets', text: 'chats.doc_pick_pieces' }[d.unit]))}${tab('find', t('chats.doc_find'))}</div>
+    <div class="seg" data-keep data-by="${x.by}" data-tabs="${getLang()} ${whole}" role="radiogroup" aria-label="${ta('chats.doc_how')}">${whole ? tab('whole', t('chats.doc_whole')) : ''}${tab('pick', t({ page: 'chats.doc_pick_pages', slide: 'chats.doc_pick_slides', sheet: 'chats.doc_pick_sheets', text: 'chats.doc_pick_pieces' }[d.unit]))}${tab('find', t('chats.doc_find'))}${tab('sum', t('chats.doc_sum'))}</div>
     ${list}${note ? `<p class="t-meta">${note}</p>` : ''}
-    <div class="doc-foot"><div class="grow"><span class="t-meta${over ? ' doc-over' : ''}" role="status">${chosen}${over ? ` · ${t('chats.doc_over')}` : ''}</span>${x.free == null ? '' : `<span class="bar"><i data-ms="--p: ${Math.min(1, x.cost / Math.max(1, x.free)).toFixed(2)}"></i></span>`}</div>${x.list.length || x.how === 'whole' ? button('chat-doc-view', i, t('chats.doc_view')) + (x.by === 'pick' ? button('chat-doc-done', i, t('chats.doc_use', { what }), 'btn-primary') : '') : ''}</div></div>`;
+    ${x.by === 'sum' ? `<div class="doc-foot"><span class="grow"></span>${button('chat-doc-sum', i, t('chats.doc_sum_start'), 'btn-primary')}</div></div>` : `<div class="doc-foot"><div class="grow"><span class="t-meta${over ? ' doc-over' : ''}" role="status">${chosen}${over ? ` · ${t('chats.doc_over')}` : ''}</span>${x.free == null ? '' : `<span class="bar"><i data-ms="--p: ${Math.min(1, x.cost / Math.max(1, x.free)).toFixed(2)}"></i></span>`}</div>${x.list.length || x.how === 'whole' ? button('chat-doc-view', i, t('chats.doc_view')) + (x.by === 'pick' ? button('chat-doc-done', i, t('chats.doc_use', { what }), 'btn-primary') : '') : ''}</div></div>`}`;
 }
 const openPanel = (x) => x.by !== 'whole' && !x.d.closed;
 export function html(holder) {
@@ -225,6 +237,13 @@ export function draw(holder) {
     const d = holder.attachments[Number(f.dataset.docRange)]?.doc;
     f.value = documents.rangesOf([...(d?.picked || [])].sort((a, b) => a - b)).map(([a, b]) => (a === b ? a : `${a}-${b}`)).join(', ');
   }
+}
+
+/** What is said while a document is read for the reply `m`: which part, and which pages of the document in `question` that is. */
+export function readingHtml(m, question) {
+  const { pass, part, parts, from, to } = m.reading, a = question?.attachments?.find(documents.readInParts), unit = /;\s*unit=(\w+)/.exec(a?.mime)?.[1];
+  const where = pass === 1 && UNITS[unit] && unit !== 'text' ? ` · ${t(UNITS[unit], { n: from === to ? from : `${from}\u2013${to}` })}` : '';
+  return `<div class="doc-reading" role="status"><b>${esc(t('chats.doc_summing', { name: a ? shownName(a.name) : '' }))}</b><span class="t-meta">${esc(t(pass === 1 ? 'chats.doc_sum_part' : 'chats.doc_sum_joining', { part, parts }) + where)}</span><span class="bar"><i data-ms="--p: ${((part - 1) / parts).toFixed(2)}"></i></span><span class="t-meta">${t('chats.doc_sum_after')}</span></div>`;
 }
 
 /* ---------- choosing ---------- */
@@ -299,6 +318,7 @@ export const actions = {
     page.changed(holder);
   },
   'chat-doc-stop'(b) { docAt(b).d?.drawing?.stop(); },
+  'chat-doc-sum'(b) { return page.send(holderOf(b)); },
   'chat-doc-view'(b) {
     const { x } = docAt(b);
     if (!x) return;
@@ -331,11 +351,11 @@ export async function readPdf(file, { signal, progress }) {
   if (doc.blank && !doc.pictures.length) throw Object.assign(new Error('no text'), { problem: { key: 'chats.doc_blank', params: { name } } });
   return doc;
 }
-let readings = 0;
+let read = 0;
 /** Takes the text out of an Office file whose bytes are in `url`. `onReader` gets what stops it, and null when it is over. An error has a
  *  `problem` when there is something to say. */
 export async function readOffice(name, url, onReader) {
-  const reading = `r${++readings}`;
+  const reading = `r${++read}`;
   onReader?.(() => { void api.chatsStopReading(reading).catch(() => {}); });
   try {
     const r = await api.chatsReadOffice(reading, name, url.slice(url.indexOf(',') + 1));

@@ -3,6 +3,7 @@
 
 mod assistants;
 mod compact;
+mod digest;
 mod own;
 mod tls;
 

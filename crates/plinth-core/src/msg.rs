@@ -565,6 +565,7 @@ codes! {
     ChatCompactUnready = "chat_compact_unready" [] WhatWhy;
     ChatCompactFiles = "chat_compact_files" [] WhatWhy;
     ChatCompactSpace = "chat_compact_space" [] WhatWhy;
+    ChatDigestSpace = "chat_digest_space" [] WhatWhy;
     ChatCompactContext = "chat_compact_context" [] WhatWhy;
     ChatCompactThinking = "chat_compact_thinking" [] WhatWhy;
     ChatCompactEmpty = "chat_compact_empty" [] WhatWhy;

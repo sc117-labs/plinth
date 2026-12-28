@@ -107,6 +107,8 @@ function* making({ name, unit, parts, ...more }) {
 /** All of a document as one text that is only kept with a message. A form feed is between the parts, so they are found again. */
 export const keptText = (d) => d.parts.map((p) => p.text.replaceAll('\f', '\n')).join('\f');
 export const keptMime = (d) => `text/plain; unit=${d.unit}; plinth=kept`;
+/** One that is read in parts for the answer to its message. */
+export const readInParts = (a) => isKept(a) && /;\s*read=all\b/i.test(a.mime);
 export const isKept = (a) => /;\s*plinth=kept\b/i.test(a?.mime || '');
 /** The document of a kept file. The first heading of a sheet or slide is its name; a sheet can have a page header above it. */
 export function documentOfKept(a, text) {

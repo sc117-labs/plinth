@@ -33,9 +33,21 @@ pub const MAX_TEXT_FILE_BYTES: u64 = 32_000_000;
 /// file of the message has the pages or passages that were. An older Plinth does not know it and sends the text.
 const KEPT: &str = "plinth=kept";
 
+/// Beside [`KEPT`]: the question is about all of it, so it is read in parts for the answer.
+const READ: &str = "read=all";
+
+fn has(mime: &str, parameter: &str) -> bool {
+    mime.split(';').skip(1).any(|p| p.trim().eq_ignore_ascii_case(parameter))
+}
+
 /// Whether a file is only kept with its message ([`KEPT`]).
 pub fn is_kept(mime: &str) -> bool {
-    mime.split(';').skip(1).any(|p| p.trim().eq_ignore_ascii_case(KEPT))
+    has(mime, KEPT)
+}
+
+/// Whether a file that is kept is read in parts for the answer to its message.
+pub fn is_read_in_parts(mime: &str) -> bool {
+    has(mime, KEPT) && has(mime, READ)
 }
 
 /// A MIME type without its parameters, in lower case: `text/plain` of `text/plain; charset=utf-8`.
@@ -422,6 +434,7 @@ mod tests {
     fn a_kept_file_is_told_by_a_parameter_that_an_older_plinth_passes_over() {
         assert!(is_kept("text/plain; plinth=kept") && is_kept("text/markdown;charset=utf-8;plinth=kept"));
         assert!(!is_kept("text/plain") && !is_kept("text/plain; plinth=part") && !is_kept("plinth=kept"));
+        assert!(is_read_in_parts("text/plain; plinth=kept; read=all") && !is_read_in_parts("text/plain; plinth=kept") && !is_read_in_parts("text/plain; read=all"));
         assert_eq!(kind_of("report.pdf.txt", "text/plain; plinth=kept"), Some(Kind::Text));
         // a name without an extension: the type alone says what it is, whatever parameters it has
         assert_eq!(kind_of("notes", "text/plain; plinth=kept"), Some(Kind::Text));
