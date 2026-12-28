@@ -165,6 +165,9 @@ are the host's, and an unknown field is refused. An error is the coded JSON of e
 | `chats_rename`, `chats_pin` | `{ id, title }`, `{ id, pinned }` | `{ version }` |
 | `chats_set_target` | `{ id, target }` | `{ version, target }` |
 | `chats_set_settings` | `{ id, settings }` | `{ version }`. Replaces the whole `settings` |
+| `chats_assistants` | `{}` | `{ default, assistants, snippets, damaged }`. `damaged` is null, or where a file that could not be read was put |
+| `chats_save_assistants` | `{ default, assistants, snippets }` | the same as it is saved now. On an error nothing has changed |
+| `chats_cover` | `{ image }` | the bytes of a picture (`ArrayBuffer`) |
 | `chats_delete`, `chats_undo_delete` | `{ id }` | `{ undo_ms }`, the conversation |
 | `chats_delete_message` | `{ id, message }` | `{ deletion, messages, version, current_leaf, undo_ms }`; `messages` is how many went |
 | `chats_undo_delete_message` | `{ id, deletion }` | the conversation |
@@ -219,6 +222,12 @@ are the host's, and an unknown field is refused. An error is the coded JSON of e
   default. `assistant` is `{ id, name }` and only shown. `thinking` is not sent to a cloud service. A conversation without `params` is
   from before there were any and goes on with `chat` of the settings. The next request takes what is saved then, also to answer again or
   to go on with a reply.
+- An assistant is `{ id, name, system_prompt, params, model?, cover }`, a phrase `{ id, title, text }`. The page copies the prompt and the
+  parameters into the `settings` of a new conversation; a later change of the assistant does not reach it. The one with the id `plain`
+  is always there and first; the page has the word for it while its `name` is empty. `model` is `{ kind: "local", model }` or
+  `{ kind: "service", host, model }`. `cover` is the name of one that the page draws, or `{ image }`; to save a new picture the page
+  sends `{ mime, data }` in its place (PNG, JPEG or WebP in base64). All of it is in `chat/assistants.json` and `chat/covers`, not in
+  the settings, which go into the diagnostics package. A text is never searched for variables.
 - The system prompt and the notes of a summary are one system message, the prompt first. The prompt is not summarized.
 - `chat_engine_refused` and the errors of a service have in `said` what the engine or the service said. That can have words of the
   conversation in it: it is shown, and goes neither into the log nor into a report.

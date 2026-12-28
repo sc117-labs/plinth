@@ -6,7 +6,7 @@ use super::{
         errors::{coded, coded_string},
         state::App,
     },
-    ask, cloud, compact,
+    ask, assistants, cloud, compact,
     own::Own,
     store_error,
     turn::{self, Ask, Op},
@@ -284,6 +284,38 @@ pub async fn chats_set_settings(view: Webview, app: A<'_>, req: SettingsReq) -> 
     let store = app.chats.of(req.id).await.map_err(plain)?;
     let version = ask(&store, move |s| s.set_settings(req.id, &req.settings.json())).await.map_err(plain)?;
     Ok(json!({ "version": version }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NoReq {}
+
+/// The assistants, the phrases and which assistant is the default. `damaged` is where a file that could not be read was put.
+#[tauri::command]
+pub async fn chats_assistants(view: Webview, app: A<'_>, req: NoReq) -> R<Value> {
+    from_page(&view)?;
+    let NoReq {} = req;
+    assistants::read(app.inner()).await.map_err(plain)
+}
+
+/// Saves all of them. The answer is what is saved now, with a name for each new picture. On an error everything is as it was.
+#[tauri::command]
+pub async fn chats_save_assistants(view: Webview, app: A<'_>, req: assistants::Library) -> R<Value> {
+    from_page(&view)?;
+    assistants::save(app.inner(), req).await.map_err(plain)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CoverReq {
+    image: String,
+}
+
+/// The bytes of a picture of an assistant (an `ArrayBuffer` in the page).
+#[tauri::command]
+pub async fn chats_cover(view: Webview, app: A<'_>, req: CoverReq) -> R<tauri::ipc::Response> {
+    from_page(&view)?;
+    assistants::cover(app.inner(), req.image).await.map(tauri::ipc::Response::new).map_err(plain)
 }
 
 /// Hides a conversation and stops what is being written in it. It can be undone for `undo_ms`.

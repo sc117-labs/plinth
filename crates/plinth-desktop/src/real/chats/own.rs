@@ -28,7 +28,24 @@ pub struct Params {
     pub min_p: Option<f64>,
 }
 
+/// A field of a file or a row that may be from an import or a newer version: `None` when it cannot be read.
+fn field<T: DeserializeOwned>(v: &Value, name: &str) -> Option<T> {
+    serde_json::from_value(v.get(name)?.clone()).ok()
+}
+
 impl Params {
+    /// What can be read of them. The rest is left out.
+    pub fn read(v: &Value) -> Params {
+        Params {
+            max_tokens: field(v, "max_tokens"),
+            thinking: field(v, "thinking"),
+            temperature: field(v, "temperature"),
+            top_p: field(v, "top_p"),
+            top_k: field(v, "top_k"),
+            min_p: field(v, "min_p"),
+        }
+    }
+
     /// The parameters that have the same name everywhere.
     pub fn put(&self, body: &mut Value) {
         let mut own = json!(self);
@@ -62,17 +79,7 @@ impl Own {
     /// What the store has. It can be from an import or a newer version, so a field that cannot be read is left out: it must not keep the
     /// conversation from being used.
     pub fn read(settings: &Value) -> Own {
-        fn field<T: DeserializeOwned>(v: &Value, name: &str) -> Option<T> {
-            serde_json::from_value(v.get(name)?.clone()).ok()
-        }
-        let params = settings.get("params").filter(|p| p.is_object()).map(|p| Params {
-            max_tokens: field(p, "max_tokens"),
-            thinking: field(p, "thinking"),
-            temperature: field(p, "temperature"),
-            top_p: field(p, "top_p"),
-            top_k: field(p, "top_k"),
-            min_p: field(p, "min_p"),
-        });
+        let params = settings.get("params").filter(|p| p.is_object()).map(Params::read);
         Own { system_prompt: field(settings, "system_prompt").and_then(written), params, assistant: field(settings, "assistant") }
     }
 

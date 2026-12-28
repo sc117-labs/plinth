@@ -2,9 +2,10 @@
 //! it shows; what is sent, where and with which key is decided here, from `plinth-chatstore` and the saved service.
 //!
 //! `turn.rs` runs one reply, `compact.rs` has notes made that stand for earlier messages, `cloud.rs` is the client of a cloud service, `own.rs` is what a conversation
-//! sets for itself, `cmds.rs` has the commands. A local reply goes through
+//! sets for itself, `assistants.rs` has the templates for that, `cmds.rs` has the commands. A local reply goes through
 //! `chat::open_local`, the same way as the chat test page.
 
+mod assistants;
 mod cloud;
 pub mod cmds;
 mod compact;
@@ -43,6 +44,8 @@ pub struct Chats {
     saved: tokio::sync::Mutex<Saved>,
     temporary: Mutex<Option<Arc<ChatStore>>>,
     turns: Mutex<Turns>,
+    /// Held while the file of the assistants is read or written.
+    assistants: tokio::sync::Mutex<()>,
     /// How many turns there are, for `close` to wait on.
     count: watch::Sender<usize>,
     undo: Duration,
@@ -97,6 +100,7 @@ impl Chats {
             saved: tokio::sync::Mutex::new(Saved::Unopened),
             temporary: Mutex::default(),
             turns: Mutex::default(),
+            assistants: Default::default(),
             count: watch::Sender::new(0),
             undo: UNDO,
             tail: TAIL,

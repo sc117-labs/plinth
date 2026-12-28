@@ -1,0 +1,194 @@
+//! The assistants a new conversation can begin with, and the phrases the composer can insert: `chat/assistants.json`, with the pictures
+//! beside it in `chat/covers`. An assistant is a template. What it has is copied into a conversation, so nothing here changes one that
+//! exists. It is a file of its own because the settings go into the diagnostics package, and an old Plinth can open the database as before.
+
+use super::{own::Params, *};
+use base64::prelude::{Engine, BASE64_STANDARD};
+use plinth_core::{hash::sha256_bytes, msg::io_coded};
+use plinth_runtime::settings::ChatSettings;
+use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize};
+use std::{fs, io::Write, path::Path};
+
+/// The assistant that is always there. It has no name of its own unless the user gives it one: the page has the word.
+const PLAIN: &str = "plain";
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Library {
+    /// The assistant a new conversation begins with.
+    default: String,
+    assistants: Vec<Assistant>,
+    snippets: Vec<Snippet>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Assistant {
+    id: String,
+    name: String,
+    system_prompt: String,
+    #[serde(deserialize_with = "params")]
+    params: Params,
+    #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "readable")]
+    model: Option<Model>,
+    #[serde(deserialize_with = "readable")]
+    cover: Cover,
+}
+
+/// A newer Plinth may write more parameters or another kind of cover. That is left out here; the file as a whole is not damaged by it.
+fn params<'de, D: Deserializer<'de>>(d: D) -> Result<Params, D::Error> {
+    Value::deserialize(d).map(|v| Params::read(&v))
+}
+
+fn readable<'de, D: Deserializer<'de>, T: DeserializeOwned + Default>(d: D) -> Result<T, D::Error> {
+    Value::deserialize(d).map(|v| serde_json::from_value(v).unwrap_or_default())
+}
+
+/// Which model it is meant for. For a service the host is there as well, so the page notices when another service was saved since.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum Model {
+    Local { model: String },
+    Service { host: String, model: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+enum Cover {
+    /// One that the page can draw, by its name.
+    Drawn(String),
+    /// A picture in `covers`.
+    Image { image: String },
+    /// Only from the page: a picture that is not a file yet, in base64.
+    New { mime: String, data: String },
+}
+
+impl Default for Cover {
+    fn default() -> Cover {
+        Cover::Drawn("dawn".into())
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Snippet {
+    id: String,
+    title: String,
+    text: String,
+}
+
+impl Library {
+    /// The plain assistant is there and first, and the default is one that is there. Both can be missing in a file that was edited by hand,
+    /// and the default is after its assistant was deleted.
+    fn whole(mut self, chat: &ChatSettings) -> Library {
+        match self.assistants.iter().position(|a| a.id == PLAIN) {
+            Some(at) => self.assistants[..=at].rotate_right(1),
+            None => {
+                // what held for every conversation before there were assistants; what the user never changed stays empty
+                let params = Params { max_tokens: chat.max_tokens.and_then(std::num::NonZeroU32::new), thinking: chat.thinking, ..Params::default() };
+                self.assistants.insert(0, Assistant { id: PLAIN.into(), params, ..Assistant::default() });
+            }
+        }
+        if !self.assistants.iter().any(|a| a.id == self.default) {
+            self.default = PLAIN.into();
+        }
+        self
+    }
+}
+
+/// What the file says. One that is no JSON of ours (edited by hand, with a comma missing) is kept under another name, which is the second
+/// answer: the next save would write over it.
+fn load(chat: &Path, settings: &ChatSettings) -> Result<(Library, Option<PathBuf>), Coded> {
+    let path = chat.join("assistants.json");
+    let bytes = match fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Library::default().whole(settings), None)),
+        Err(e) => return Err(io_coded(&path, &e)),
+    };
+    if let Ok(library) = serde_json::from_slice::<Library>(&bytes) {
+        return Ok((library.whole(settings), None));
+    }
+    let kept = chat.join(format!("assistants.damaged-{}.json", plinth_chatstore::now_ms()));
+    fs::rename(&path, &kept).map_err(|e| io_coded(&path, &e))?;
+    Ok((Library::default().whole(settings), Some(kept)))
+}
+
+/// Saves everything, with new pictures first and pictures that nobody uses any more removed last. Whatever fails before the rename leaves
+/// what was there.
+fn store(chat: &Path, library: Library, settings: &ChatSettings) -> Result<Library, Coded> {
+    let (mut library, covers) = (library.whole(settings), chat.join("covers"));
+    for a in &mut library.assistants {
+        if let Cover::New { mime, data } = &a.cover {
+            let kind = match mime.as_str() {
+                "image/png" => "png",
+                "image/jpeg" => "jpg",
+                "image/webp" => "webp",
+                _ => return Err(not_accepted("the kind of the picture")),
+            };
+            let bytes = BASE64_STANDARD.decode(data).map_err(|_| not_accepted("the picture is no base64"))?;
+            let image = format!("{}.{kind}", sha256_bytes(&bytes));
+            fs::create_dir_all(&covers).map_err(|e| io_coded(&covers, &e))?;
+            replace(&covers.join(&image), &bytes)?;
+            a.cover = Cover::Image { image };
+        }
+    }
+    replace(&chat.join("assistants.json"), &serde_json::to_vec_pretty(&library).expect("plain JSON"))?;
+    for file in fs::read_dir(&covers).into_iter().flatten().flatten() {
+        let used = library.assistants.iter().any(|a| matches!(&a.cover, Cover::Image { image } if file.file_name() == **image));
+        if !used {
+            // the next save tries again
+            let _ = fs::remove_file(file.path());
+        }
+    }
+    Ok(library)
+}
+
+/// All of the new bytes or all of the old ones, also when the power goes.
+fn replace(path: &Path, bytes: &[u8]) -> Result<(), Coded> {
+    let tmp = path.with_extension("tmp");
+    let written = (|| {
+        let mut f = fs::File::create(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp, path)
+    })();
+    written.map_err(|e| io_coded(path, &e))
+}
+
+/// The bytes of a picture. The name comes from the page, so it must be a name and not a way to another folder.
+fn picture(chat: &Path, name: &str) -> Result<Vec<u8>, Coded> {
+    if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '.') {
+        return Err(Coded::new(Code::ChatNotFound));
+    }
+    let path = chat.join("covers").join(name);
+    fs::read(&path).map_err(|e| if e.kind() == std::io::ErrorKind::NotFound { Coded::new(Code::ChatNotFound) } else { io_coded(&path, &e) })
+}
+
+fn not_accepted(what: &str) -> Coded {
+    coded(Code::ChatNotAccepted, &[("detail", json!(what))])
+}
+
+/// Runs one of the above in the folder of the conversations. Opening the store makes that folder, readable for its owner only. One at a
+/// time, so two saves cannot write the same temporary file.
+async fn in_folder<T: Send + 'static>(app: &App, f: impl FnOnce(&Path, &ChatSettings) -> Result<T, Coded> + Send + 'static) -> Result<T, Coded> {
+    app.chats.saved().await?;
+    let _one = app.chats.assistants.lock().await;
+    let (chat, settings) = (app.chats.dir.join("chat"), app.settings().chat);
+    tokio::task::spawn_blocking(move || f(&chat, &settings)).await.unwrap_or_else(|_| Err(store_error(Error::Database(0))))
+}
+
+pub(super) async fn read(app: &App) -> Result<Value, Coded> {
+    let (library, damaged) = in_folder(app, load).await?;
+    let mut v = json!(library);
+    v["damaged"] = json!(damaged);
+    Ok(v)
+}
+
+pub(super) async fn save(app: &App, library: Library) -> Result<Value, Coded> {
+    in_folder(app, move |chat, settings| store(chat, library, settings)).await.map(|library| json!(library))
+}
+
+pub(super) async fn cover(app: &App, name: String) -> Result<Vec<u8>, Coded> {
+    in_folder(app, move |chat, _| picture(chat, &name)).await
+}

@@ -1,6 +1,7 @@
 //! A server on this PC stands in for the service, the proxy and the gateway; keys and conversations are made up, and every store
 //! is in a folder of its own.
 
+mod assistants;
 mod compact;
 mod own;
 mod tls;
