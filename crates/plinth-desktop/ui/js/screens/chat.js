@@ -327,6 +327,8 @@ function refreshAttachments(c) {
 /* ---------- where a message goes ---------- */
 
 const { fits } = targets;
+/** The target that the page shows, to see whether it has become another one. */
+const shownTarget = () => JSON.stringify(targets.targetOf(S.chat));
 /** Why the open conversation cannot send now, or null. Each of these is refused by the backend too; here it is said before
  *  anything was typed for nothing, with what to do instead. */
 function hindrance(c) {
@@ -788,11 +790,11 @@ function startNew(temporary) {
 export function clearChat() { startNew(false); }
 
 /** Sends to the open conversation. False when it cannot be sent now; the draft is then still there. */
-export async function send(text, files = [], typed = true) {
+export async function send(text, files = [], typed = true, target = targets.pickOf(S.chat)) {
   const c = S.chat;
   if ((!text.trim() && !files.length) || attachBlocked(c) || !sendable(c)) return false;
   c.launchError = null;
-  return chats.send(c, text, files, typed, targets.pickOf(c));
+  return chats.send(c, text, files, typed, target);
 }
 
 function cancelEdit() {
@@ -940,6 +942,7 @@ async function addFiles(files, c = S.chat) {
     entry.job = job;
     st.queue.push(job);
   }
+  targets.targetOf(c.messages ? c : S.chat); // the first file fixes the target as the first word does
   if (refused === null && added > 0 && !st.entries.some((e) => e.status === 'failed')) c.attachError = null;
   refreshAttachments(c);
   fieldOf(c)?.focus();
@@ -1061,10 +1064,11 @@ export const actions = {
     if (!text.trim() && !files.length) return bad(box);
     // the button says no with a shake; the reason stands above the composer
     if (!sendable(c)) { bad(b); return; }
+    const target = targets.pickOf(c); // the one that is shown; an empty composer would follow the usual one again
     Object.assign(c, { draft: '', attachments: [], attachError: null });
     if (box) box.value = '';
     refreshAttachments(c);
-    const request = send(text, files);
+    const request = send(text, files, true, target);
     toEnd();
     $('#chat-in')?.focus();
     await request;
@@ -1081,9 +1085,11 @@ export const actions = {
   'chat-attach'(b) { pickFor = holderAt(b); $('#chat-file')?.click(); },
   'chat-unattach'(b) {
     const c = holderAt(b);
+    const before = shownTarget();
     c.attachments = removeAt(c.attachments, Number(b.dataset.i));
     c.attachError = attachFailureProblem(attachSessions.get(c));
     refreshAttachments(c);
+    if (shownTarget() !== before) render();
     fieldOf(c)?.focus();
   },
   'chat-attach-entry-remove'(b) {
@@ -1093,7 +1099,7 @@ export const actions = {
     if (!st) return;
     const at = st.entries.findIndex((e) => e.id === id);
     if (at < 0) return;
-    const entry = st.entries[at];
+    const entry = st.entries[at], before = shownTarget();
     entry.cancelled = true;
     st.entries.splice(at, 1);
     if (entry.counted) {
@@ -1114,6 +1120,7 @@ export const actions = {
       releaseAttachSlot(job);
     }
     refreshAttachments(c);
+    if (shownTarget() !== before) render();
     pumpAttachQueue(c, st);
     fieldOf(c)?.focus();
   },
@@ -1147,8 +1154,10 @@ export function onInput(e) {
   picker.onInput(e);
   if (e.target?.id === 'chat-edit' && S.chat.editing) S.chat.editing.draft = e.target.value;
   if (e.target?.id === 'chat-in') {
+    const before = shownTarget();
     S.chat.draft = e.target.value;
-    side.put('chat-space', spaceHtml(S.chat));
+    // the first word fixes the target, and the last one that goes lets it follow the usual one again
+    if (shownTarget() !== before) render(); else side.put('chat-space', spaceHtml(S.chat));
   }
 }
 

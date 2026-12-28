@@ -35,13 +35,17 @@ async function call(cmd, req) {
 
 export const listen = (event, fn) => T.event.listen(event, (e) => fn(e.payload));
 
-// Even a failed readback can follow a successful mutation. Invalidate previews
-// before the operation and invalidate any selection started while it was pending.
+// A save or a removal is told twice, before and after, with the same `op`: who began it is known by that. The second event has what the
+// backend has saved as `profile` (null after a removal), or `failed`: then the write may have taken effect all the same.
 export const byokChanges = new EventTarget();
 async function mutateByok(cmd, req) {
-  byokChanges.dispatchEvent(new Event('change'));
-  try { return await call(cmd, req); }
-  finally { byokChanges.dispatchEvent(new Event('change')); }
+  const op = {}, tell = (more) => byokChanges.dispatchEvent(Object.assign(new Event('change'), { op }, more));
+  tell({ begins: true });
+  try {
+    const profile = await call(cmd, req);
+    tell({ profile: profile ?? null });
+    return profile;
+  } catch (e) { tell({ failed: true }); throw e; }
 }
 
 export const api = {

@@ -11,7 +11,7 @@ import { chatPage, gate, MODEL, ui } from './chat-harness.mjs';
 const h = await chatPage();
 const { S, chat, chats, fake, commands, $, settle, act } = h;
 const targets = await h.load('screens/chat/targets.js');
-const { byokChanges } = await h.load('api.js');
+const { api: bridge } = await h.load('api.js');
 
 const row = (repo, file, arch = 'qwen3') => ({ id: `${repo}@main`, repo, name: repo.split('/')[1], source: 'download', path: 'D:/m', size_gb: 5, files: [{ name: file, size_gb: 5, id: `${repo}/main/${file}`, kind: 'model', gguf_arch: arch }] });
 const LIBRARY = [row('org/Alpha-9B', 'alpha-Q4_K_M.gguf'), row('org/Beta-27B', 'beta-Q5_K_M.gguf'), row('org/Gamma-4B', 'gamma-Q8_0.gguf'), row('org/embed', 'embed.gguf', 'nomic-bert')];
@@ -28,7 +28,7 @@ commands.instance_status = () => ({ instance: S.instance });
 commands.instance_switch = (req) => {
   const g = gate(), i = LIBRARY.findIndex((l) => l.repo === req.repo);
   fake.emit('instance://state', { ...RUNS(i), state: 'starting' });
-  starts.push({ i, req, runs: () => { runs(i); g.open(); }, fails: (code) => { fake.emit('instance://state', { ...RUNS(i), state: 'error' }); g.open(JSON.stringify({ code, params: {} })); } });
+  starts.push({ i, req, answer: () => g.open(), runs: () => { runs(i); g.open(); }, fails: (code) => { fake.emit('instance://state', { ...RUNS(i), state: 'error' }); g.open(JSON.stringify({ code, params: {} })); } });
   return g.wait.then((error) => { if (error) throw error; return null; });
 };
 let saved = {};
@@ -491,7 +491,7 @@ test('when the Studio switches the model in the moment of a choice or a first me
   await settle();
   assert.equal(h.calls('chats_send').length, 0);
   assert.equal($('#chat-in').value, 'for Alpha');
-  assert.match($('#chat-part-notes').textContent, /org\/Alpha-9B/);
+  assert.match(why(), /uses Alpha-9B, which is not the model running now/, 'with what to do about it');
   assert.equal(fake.ordered().length, 0, 'no empty conversation is left');
   h.type('');
   // a choice, with a message that waits for it
@@ -744,88 +744,279 @@ test('with no model and no service there is a way to each', async () => {
 
 /* ---------- setting up the service ---------- */
 
+/** The form of the service, as a conversation opens it; `close` is what the dialog tells when it is closed. */
+function formFor(v) {
+  const on = [];
+  targets.addFor(v, { addEventListener(_, fn) { on.push(fn); } });
+  return () => on.splice(0).forEach((fn) => fn());
+}
+const saveService = (more = {}) => bridge.saveByok({ baseUrl: SERVICE.baseUrl, model: SERVICE.model, apiKey: 'k', previousRef: null, ...more }).catch(() => {});
+
 test('a service that is set up from a conversation is used by it, and by no other', async () => {
-  const save = async (next) => { fake.service = next; byokChanges.dispatchEvent(new Event('change')); byokChanges.dispatchEvent(new Event('change')); await settle(); };
-  const dialog = { listeners: [], addEventListener(_, fn) { this.listeners.push(fn); } }, close = () => dialog.listeners.splice(0).forEach((fn) => fn());
   await service(null);
   const other = await open(TARGET(0)), c = await open(TARGET(0));
   // looked at and closed: a service that is saved later in the settings changes nothing here
-  targets.addFor(S.chat, dialog);
-  close();
-  await save({ ...SERVICE });
+  formFor(S.chat)();
+  await saveService();
+  await settle();
   assert.equal(targetsSet().length, 0);
-  await save(null);
-  // saving failed, and the form was closed then
-  targets.addFor(S.chat, dialog);
-  await save(null);
+  assert.equal(targets.service.state, 'ready');
+  await bridge.deleteByok('x');
+  await settle();
+  assert.equal(targets.service.state, 'none');
+  let close = formFor(S.chat);
+  await saveService();
   close();
-  await save({ ...SERVICE });
-  assert.equal(targetsSet().length, 0);
-  await save(null);
-  targets.addFor(S.chat, dialog);
-  await save({ ...SERVICE });
-  close();
-  assert.equal(c.target.kind, 'service');
-  // changed from here: this conversation goes on with it
-  targets.addFor(S.chat, dialog);
-  await save({ ...SERVICE, keyRef: 'ref-b', model: 'newer' });
-  assert.deepEqual([c.target.service_id, c.target.model, why()], ['ref-b', 'newer', null]);
-  // removed from here: a service that is added in the settings later is not chosen by that
-  const count = targetsSet().length;
-  targets.addFor(S.chat, dialog);
-  await save(null);
-  close();
-  await save({ ...SERVICE, keyRef: 'ref-d' });
-  assert.equal(targetsSet().length, count);
-  assert.equal(c.target.service_id, 'ref-b');
-  await press('Go on with api.example.com');
-  // what was saved could not be read, and the form was closed then
-  targets.addFor(S.chat, dialog);
-  fake.serviceError = 'byok_store';
-  await save({ ...SERVICE, keyRef: 'ref-e' });
-  close();
-  fake.serviceError = null;
-  await save({ ...SERVICE, keyRef: 'ref-f' });
-  assert.equal(c.target.service_id, 'ref-d');
-  await press('Go on with api.example.com');
-  // a conversation on this PC stays there when only the service is changed
-  await chats.open(other.id);
-  targets.addFor(S.chat, dialog);
-  await save({ ...SERVICE, keyRef: 'ref-c' });
-  assert.equal(other.target.kind, 'local');
+  await settle();
+  assert.deepEqual([c.target.kind, c.target.service_id], ['service', targets.service.ref]);
+  // changed from here: this conversation goes on with it, and a second one that was with the old service is asked
+  const old = c.target.service_id, third = await open({ ...CLOUD, service_id: old });
   await chats.open(c.id);
+  close = formFor(S.chat);
+  await saveService({ model: 'newer' });
+  close();
+  await settle();
+  assert.deepEqual([c.target.service_id === old, c.target.model, why()], [false, 'newer', null]);
+  assert.equal(third.target.service_id, old);
+  await chats.open(third.id);
   await settle();
   assert.match(why(), /saved again/);
+  // a conversation on this PC stays there when only the service is changed
+  await chats.open(other.id);
+  close = formFor(S.chat);
+  await saveService();
+  close();
+  await settle();
+  assert.equal(other.target.kind, 'local');
+  // removed from here, and one added in the settings later
+  await chats.open(c.id);
+  const count = targetsSet().length;
+  close = formFor(S.chat);
+  await bridge.deleteByok('x');
+  close();
+  await saveService();
+  await settle();
+  assert.equal(targetsSet().length, count);
 });
 
-test('the form and the reading of what it saved can end in any order', async () => {
-  const change = () => byokChanges.dispatchEvent(new Event('change'));
-  // [how the reading ends, whether the form is closed before it ends, whether the conversation gets the service that was saved]
-  for (const [ends, first, gets] of [['saved', true, true], ['saved', false, true], ['same', true, false], ['same', false, false], ['fails', true, false], ['fails', false, false], ['removed', true, false], ['removed', false, false]]) {
-    const what = `${ends}, closed ${first ? 'before' : 'after'}`;
+test('what a form saves belongs to the conversation it was opened from, whatever is open when it is answered', async () => {
+  for (const fails of [false, true]) {
     await service();
-    const c = await open(CLOUD);
-    let close;
-    targets.addFor(S.chat, { addEventListener(_, fn) { close = fn; } });
-    const g = gate(), real = fake.byok_get.bind(fake);
-    fake.byok_get = async () => { await g.wait; delete fake.byok_get; return real(); };
-    change();
-    if (ends === 'saved') fake.service = { ...SERVICE, keyRef: 'ref-new' };
-    if (ends === 'removed') fake.service = null;
-    if (ends === 'fails') fake.serviceError = 'byok_store';
-    change();
-    if (first) close();
+    const a = await open(CLOUD), b = await open(CLOUD);
+    await chats.open(a.id);
+    const closeA = formFor(S.chat), g = gate();
+    fake.hold.byok_save = g.wait;
+    if (fails) fake.fail.byok_save = 'byok_store';
+    const saving = saveService({ model: 'from A' });
+    closeA();
+    await chats.open(b.id);
+    await settle();
+    const closeB = formFor(S.chat);
+    // a reading that began before is answered last
+    const late = gate(), real = fake.byok_get.bind(fake);
+    fake.byok_get = () => { delete fake.byok_get; const then = real(); return late.wait.then(() => then); };
+    void targets.readService();
     g.open();
+    await saving;
     await settle();
-    if (!first) close();
-    assert.equal(c.target.service_id, gets ? 'ref-new' : 'ref-a', what);
-    // one that is saved in the settings later is nobody's choice here
-    fake.serviceError = null;
-    fake.service = { ...SERVICE, keyRef: 'ref-later' };
-    change();
+    late.open();
     await settle();
-    assert.equal(c.target.service_id, gets ? 'ref-new' : 'ref-a', `${what}, later`);
+    assert.equal(b.target.service_id, 'ref-a', 'nobody did anything in the form of B');
+    assert.deepEqual([a.target.model, a.target.service_id === 'ref-a'], fails ? ['gpt-5-mini', true] : ['from A', false]);
+    assert.equal(targets.service.ref, fake.service.keyRef, 'an older reading does not win');
+    // and B gets what is saved from its own form
+    await saveService({ model: 'from B' });
+    closeB();
+    await settle();
+    assert.equal(b.target.model, 'from B');
+    assert.equal(a.target.model, fails ? 'gpt-5-mini' : 'from A');
   }
+});
+
+test('somebody who chose something else while the form was being saved keeps that', async () => {
+  await service();
+  const a = await open(CLOUD), close = formFor(S.chat), g = gate();
+  fake.hold.byok_save = g.wait;
+  const saving = saveService();
+  close();
+  await pick('chat-pick-running');
+  g.open();
+  await saving;
+  await settle();
+  assert.equal(a.target.kind, 'local');
+});
+
+/* ---------- a draft stays with the target it was begun for ---------- */
+
+test('a draft that is not sent yet does not follow what is chosen elsewhere', async () => {
+  const text = { kind: 'text', name: 'a.txt', size: 1, mime: 'text/plain', url: 'data:text/plain;base64,YQ==' };
+  const reader = globalThis.FileReader;
+  let read = null;
+  globalThis.FileReader = class { readAsDataURL() { read = () => { this.result = text.url; this.onload(); }; } abort() {} };
+  const addFile = async () => { $('#chat-file').files = [{ name: 'a.txt', type: 'text/plain', size: 1 }]; chat.onChange({ target: $('#chat-file') }); await settle(); };
+  const begins = {
+    words: async () => { h.type('a draft'); },
+    file: async () => { await addFile(); read(); await settle(); },
+    reading: addFile,
+  };
+  try {
+    for (const [how, begin] of Object.entries(begins)) {
+      for (const from of ['local', 'service']) {
+        await service();
+        S.settings = from === 'local' ? {} : { chat_target: { kind: 'service', key_ref: 'ref-a', model: 'gpt-5-mini' } };
+        Object.assign(S.chat, { draft: '', attachments: [] });
+        await act('chats-new');
+        const what = `${how}, ${from}`, shown = [name(), cloudLine()];
+        await begin();
+        if (from === 'local') {
+          await open(TARGET(0));
+          await pick('chat-pick-service');
+        } else await saveService({ baseUrl: 'https://other.example.com/v1', model: 'other' });
+        const made = h.calls('chats_create').length;
+        await act('chats-new');
+        assert.equal(name(), shown[0], what);
+        if (how === 'reading') { read(); await settle(); }
+        if (from === 'local') assert.deepEqual([cloudLine(), why()], [shown[1].replace(/ and 1 file/, ''), null], what);
+        else {
+          assert.match(why(), /saved again since this conversation used it \(api\.example\.com\)/, what);
+          await act('chat-send');
+          assert.equal(h.calls('chats_create').length, made, `${what}: nothing is made at the other service`);
+          assert.equal(S.chat.draft || S.chat.attachments.length ? 'kept' : 'lost', 'kept', what);
+          await press('Go on with other.example.com');
+          assert.match(cloudLine(), /other\.example\.com/);
+        }
+        await act('chat-send');
+        const { target } = h.calls('chats_create').at(-1);
+        assert.deepEqual([target.kind, target.key_ref], from === 'local' ? ['local', undefined] : ['service', targets.service.ref], what);
+        fake.end(S.chat.cid);
+        await settle();
+      }
+    }
+  } finally { globalThis.FileReader = reader; }
+});
+
+test('a draft that is emptied follows again, and one that failed keeps its target', async () => {
+  await service();
+  h.type('for Alpha');
+  await open(TARGET(0));
+  await pick('chat-pick-service');
+  await act('chats-new');
+  assert.equal(name(), 'Alpha-9B');
+  h.type('');
+  await settle();
+  assert.equal(name(), 'gpt-5-mini');
+  assert.match(cloudLine(), /api\.example\.com/, 'and the line says so at once');
+  // sent to the service, refused, and the usual target is another one by then
+  h.type('for the service');
+  const g = gate();
+  fake.hold.chats_send = g.wait;
+  fake.fail.chats_send = 'chat_store_disk_full';
+  void act('chat-send');
+  await settle();
+  assert.equal(name(), 'gpt-5-mini');
+  await open(TARGET(0));
+  await pick('chat-pick-running');
+  g.open();
+  await settle();
+  await act('chats-new');
+  assert.deepEqual([$('#chat-in').value, name()], ['for the service', 'gpt-5-mini']);
+  await act('chat-send');
+  assert.equal(h.calls('chats_create').at(-1).target.kind, 'service');
+});
+
+test('a draft that was begun with no model running can use the one that is started', async () => {
+  S.instance = { state: 'stopped' };
+  await act('chats-new');
+  h.type('early');
+  assert.match(why(), /No model is running/);
+  runs(1);
+  await settle();
+  assert.deepEqual([name(), why()], ['Beta-27B', null]);
+  await act('chat-send');
+  assert.equal(fake.conversations.get(S.chat.cid).target.model, TARGET(1).model);
+});
+
+test('what is typed before the service is read is for the one that was chosen, not for one that is there instead', async () => {
+  const last = { kind: 'service', key_ref: 'ref-a', model: 'gpt-5-mini', host: 'api.example.com' };
+  for (const ref of ['ref-a', 'ref-b']) {
+    Object.assign(targets.service, { state: 'unknown', ref: null, host: '', model: '' });
+    S.settings = { chat_target: last };
+    h.type('');
+    await act('chats-new');
+    h.type('quick');
+    const made = h.calls('chats_create').length;
+    await act('chat-send');
+    assert.equal(h.calls('chats_create').length, made, 'it waits for the service');
+    await service({ ...SERVICE, keyRef: ref });
+    if (ref === 'ref-a') {
+      assert.equal(why(), null);
+      await act('chat-send');
+      assert.equal(h.calls('chats_create').at(-1).target.key_ref, 'ref-a');
+      fake.end(S.chat.cid);
+      await settle();
+    } else {
+      assert.match(why(), /saved again since this conversation used it \(api\.example\.com\)/);
+      assert.equal(name(), 'gpt-5-mini');
+    }
+  }
+  h.type('');
+});
+
+test('the state that is asked for after a start does not replace a newer one', async () => {
+  const c = await open(TARGET(0)), g = gate(), status = commands.instance_status;
+  await starting(1);
+  // the start is answered before its event, and the Studio starts another model at once
+  commands.instance_status = () => g.wait.then(() => ({ instance: RUNS(1) }));
+  S.instance = { ...RUNS(1), state: 'starting' };
+  const { i } = starts[0];
+  assert.equal(i, 1);
+  const fire = runs;
+  starts[0].answer();
+  await settle();
+  fire(2);
+  g.open();
+  await settle();
+  commands.instance_status = status;
+  assert.equal(S.instance.name, RUNS(2).name);
+  assert.equal(c.target.model, TARGET(0).model);
+});
+
+test('an example goes to the target that is shown when it is pressed', async () => {
+  await service();
+  const g = gate();
+  fake.hold.chats_create = g.wait;
+  assert.equal(name(), 'Alpha-9B');
+  void act('chat-suggest', $('#chat-list [data-action="chat-suggest"]'));
+  await settle();
+  const other = fake.seed({ title: 'T', target: TARGET(0), turns: [['q', 'a']] });
+  await chats.open(other.id);
+  await pick('chat-pick-service');
+  g.open();
+  await settle();
+  assert.deepEqual(h.calls('chats_create')[0].target, { kind: 'local' });
+});
+
+/* ---------- starting as the Studio does ---------- */
+
+test('the model that is selected in the Studio starts with the engine and the build that are chosen there', async () => {
+  const chosen = { repo: 'org/Beta-27B', file: 'beta-Q5_K_M.gguf', engine: 'polystrata', library_id: 'org/Beta-27B/main/beta-Q5_K_M.gguf', build: { version: 'b9999', backend: 'vulkan' } };
+  const patches = [], set = commands.settings_set;
+  commands.settings_set = (req) => { patches.push(req.patch); return set(req); };
+  try {
+    S.current = structuredClone(chosen);
+    await open(TARGET(0));
+    await starting(1);
+    assert.deepEqual([starts[0].req.engine, starts[0].req.build], ['polystrata', 'b9999-vulkan']);
+    assert.deepEqual(patches.filter((p) => p.current_model).at(-1).current_model, chosen, 'and it stays the selection');
+    starts[0].runs();
+    await settle();
+    await starting(2);
+    assert.equal(starts[1].req.build, undefined, 'another model does not inherit it');
+    assert.equal(patches.filter((p) => p.current_model).at(-1).current_model.build, undefined);
+    assert.notEqual(starts[1].req.engine, 'polystrata');
+    starts[1].runs();
+    await settle();
+  } finally { commands.settings_set = set; }
 });
 
 test('the page asks for no key and calls none of the commands of the old single message', () => {

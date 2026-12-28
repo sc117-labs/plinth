@@ -7,7 +7,7 @@ import { api, byokChanges } from '../../api.js';
 import { S, running, subscribe } from '../../store.js';
 import { libraryIdentity, quantOf } from '../../modelidentity.js';
 import { mainEntries, startFile } from '../assets.js';
-import { choose, changed, chosen, isSaving } from './chats.js';
+import { begun, choose, changed, chosen, isSaving } from './chats.js';
 
 /* ---------- the cloud service ---------- */
 
@@ -17,39 +17,42 @@ export const service = { state: 'unknown', ref: null, host: '', model: '', open:
 /** `host[:port]`, spelled as the backend does it. */
 function hostOf(url) { try { return new URL(url).host; } catch { return ''; } }
 
-let asked = 0, answered = 0;
-/** Reads what is saved. Another reference is another service, also when it has the same address. */
-export async function readService() {
-  const mine = ++asked;
-  let next;
-  try {
-    const p = await api.byok();
-    next = p ? { state: 'ready', ref: p.keyRef, host: hostOf(p.baseUrl), model: p.model, open: /^http:/i.test(p.baseUrl) } : { state: 'none' };
-  } catch (e) { next = { state: e.raw === 'byok_unavailable' ? 'unsupported' : 'failed' }; }
-  if (mine !== asked) return;
-  answered = mine;
+let asked = 0;
+/** Takes what is saved: the public part of it, null when there is none, or why it cannot be had. Another reference is another service, also
+ *  when it has the same address. */
+function take(p, error = null) {
+  const next = error ? { state: error.raw === 'byok_unavailable' ? 'unsupported' : 'failed' }
+    : p ? { state: 'ready', ref: p.keyRef, host: hostOf(p.baseUrl), model: p.model, open: /^http:/i.test(p.baseUrl) } : { state: 'none' };
   const other = (next.ref ?? null) !== service.ref;
   if (other) { listing++; service.listing = false; }
   Object.assign(service, { ref: null, host: '', model: '', open: false }, next, other ? { models: null, listError: null } : {});
-  const v = form?.v;
-  // the form saved a service, or removed it: that is done. Anything else leaves the form as it is, or is the last of one that is closed
-  if (form && ((other && next.state !== 'failed') || form.closed)) form = null;
-  if (v && other && next.state === 'ready') pickService(v);
   changed();
+}
+export async function readService() {
+  const mine = ++asked;
+  let p = null, error = null;
+  try { p = await api.byok(); } catch (e) { error = e; }
+  if (mine === asked) take(p, error);
 }
 export function ensureService() { if (!asked) void readService(); }
 
-/** The form that a conversation has opened: `{ v, closed }`. What it saves is given to that conversation, when it has no service yet or is
- *  with this one; a conversation that is with a model of this PC stays with it. The form closes before what it saved has been read, so a
- *  reading that is on its way then decides, and with none on its way there is nothing to come. */
+/** The conversation whose form is open, and how often something had been chosen for it by then. */
 let form = null;
-byokChanges.addEventListener('change', () => void readService());
+/** Who began a save: its result is for that conversation, whatever is open when it comes. */
+const from = new WeakMap();
+byokChanges.addEventListener('change', (e) => {
+  if (e.begins) { if (form) from.set(e.op, form); return; }
+  if (!e.op || e.failed || (e.profile && !e.profile.keyRef)) { void readService(); return; }
+  asked++; // a reading that is on its way is older than this
+  take(e.profile);
+  const by = from.get(e.op);
+  if (e.profile && by && !by.v.gone && by.v.choices === by.choices) void pickService(by.v);
+});
+/** The form was opened from a conversation. What is saved in it is given to that one, when there was no service yet or it is with this one;
+ *  a conversation that is with a model of this PC stays with it. */
 export function addFor(v, dialog) {
-  const mine = form = service.state === 'none' || targetOf(v)?.kind === 'service' ? { v, closed: false } : null;
-  dialog?.addEventListener('close', () => {
-    if (form !== mine || !mine) return;
-    if (answered === asked) form = null; else mine.closed = true;
-  }, { once: true });
+  const mine = form = service.state === 'none' || targetOf(v)?.kind === 'service' ? { v, choices: v.choices } : null;
+  dialog?.addEventListener('close', () => { if (form === mine) form = null; }, { once: true });
 }
 
 let listing = 0;
@@ -74,23 +77,33 @@ export async function listModels(v) {
 const runningId = () => (running() ? S.instance.library_id || `${S.instance.repo}/${S.instance.file}` : null);
 /** The model that runs, by name: a choice stays the choice of this model also when another one runs later. */
 const localPick = () => ({ kind: 'local', model: runningId(), instance_alias: S.instance?.alias });
-const servicePick = (model) => ({ kind: 'service', key_ref: service.ref, model: model || service.model });
+const servicePick = (model) => ({ kind: 'service', key_ref: service.ref, model: model || service.model, host: service.host });
 
 /** What a new conversation begins with: the kind that was picked last, by hand, in any conversation. */
 function usual() {
   const last = S.settings?.chat_target;
   if (last?.kind !== 'service' || !['ready', 'unknown'].includes(service.state)) return localPick();
+  // before the service is read, the draft of somebody quick is for the one that was chosen
+  if (service.state === 'unknown') return last;
   return servicePick(last.key_ref === service.ref ? last.model : null);
 }
-/** What the command that makes a conversation is told. */
-export const pickOf = (v) => v.pick || usual();
+/**
+ * Where a conversation that is not made yet goes: what was chosen for it, or else the usual. With the first word or file the usual target is
+ * fixed for it, so what is chosen in another conversation or saved in the settings later does not send this draft somewhere else. An
+ * emptied one follows again. When no model ran, only "on this PC" is fixed.
+ */
+export function pickOf(v) {
+  if (!v.pick && !begun(v) && !v.sending) v.pinned = null;
+  const pick = v.pick || (begun(v) || v.sending ? v.pinned ||= usual() : usual());
+  return pick.kind === 'local' && pick.model == null ? localPick() : pick;
+}
 
 /** `{ kind, model, host }` as the page shows it, or null when nothing is chosen. */
 export function targetOf(v) {
   if (v.cid != null && !v.pick) return v.meta?.target ?? null;
   const pick = pickOf(v);
   if (pick.kind === 'local') return pick;
-  return { kind: 'service', model: pick.model, host: service.host, service_id: pick.key_ref };
+  return { kind: 'service', model: pick.model, host: pick.host || '', service_id: pick.key_ref };
 }
 /** Whether it can be sent there now. Only for the page: the backend checks the same before it sends. */
 export function fits(target) {
@@ -105,7 +118,7 @@ function remember(pick) {
 }
 function pick(v, target) {
   forgetWant(v);
-  form = null;
+  v.choices++;
   remember(target.kind === 'local' ? { kind: 'local' } : target);
   return choose(v, target);
 }
@@ -142,7 +155,7 @@ function forgetWant(v) {
 /** Starts a model for a conversation, and lets the conversation use it when it runs. */
 export function start(v, model) {
   forgetWant(v);
-  form = null;
+  v.choices++;
   remember({ kind: 'local' });
   v.want = model;
   waiting.add(v);
@@ -179,7 +192,10 @@ async function run(model) {
   let error = null;
   try {
     await startFile(model.row, model.file, chosen);
-    if (!isRunning(model)) S.instance = (await api.status()).instance ?? S.instance; // the event may still be on its way
+    if (!isRunning(model)) { // the event may still be on its way
+      const known = S.instance, { instance } = await api.status();
+      if (instance && S.instance === known) S.instance = instance;
+    }
   } catch (e) { error = e; }
   launch.now = null;
   arrive();

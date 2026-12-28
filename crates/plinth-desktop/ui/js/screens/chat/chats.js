@@ -23,7 +23,7 @@ export const blank = (temporary = false) => ({
   cid: null, meta: null, temporary, version: 0, messages: [], summary: null, draft: '', attachments: [], attachError: null,
   busy: false, id: null, sending: false, compacting: null, compact: null, unsaved: null, error: null, stats: null, early: [],
   loading: null, loaded: true, from: null, doing: null, editing: null, edits: new Map(),
-  pick: null, choosing: null, want: null, launchError: null,
+  pick: null, pinned: null, choices: 0, choosing: null, want: null, launchError: null,
 });
 
 export const list = { items: [], next: null, loading: false, error: null, loaded: false };
@@ -203,7 +203,8 @@ let unmade = S.chat;
 /** New conversations whose first message was not sent, while another new one was begun in the meantime. Only the page has them;
  *  each has a row in the list until it is sent or emptied. */
 export const unsent = [];
-const begun = (v) => !!(v.draft || v.attachments.length || v.reading?.());
+/** Whether something is written or attached that is not sent yet. */
+export const begun = (v) => !!(v.draft || v.attachments?.length || v.reading?.());
 function sent(v) { const i = unsent.indexOf(v); if (i >= 0) unsent.splice(i, 1); }
 function leave() {
   if (S.chat.cid != null || S.chat.sending) return;
@@ -372,7 +373,7 @@ export const rename = async (cid, title) => {
 export const pin = async (cid, pinned) => { patch(cid, { ...(await api.chatsPin(cid, pinned)), pinned }); };
 
 /** A choice as the backend takes it: for a model on this PC it is told only that, and looks itself which one runs. */
-const told = (pick) => (pick.kind === 'local' ? { kind: 'local' } : pick);
+const told = ({ kind, key_ref, model }) => (kind === 'local' ? { kind } : { kind, key_ref, model });
 /** The model that runs can change before the backend looks. Then the conversation has another one than was chosen, and nothing may be sent. */
 function meant(pick, target) {
   if (pick.kind === 'local' && pick.model && target?.model !== pick.model) throw Object.assign(new Error('another model'), { code: 'chat_model_changed', params: { model: pick.model } });
@@ -478,11 +479,12 @@ export async function send(v, text, files = [], typed = true, target = { kind: '
     v.draft = v.draft ? `${text}\n\n${v.draft}` : text;
     v.attachments = [...files, ...(v.attachments || [])];
   };
-  let begun = false;
+  let went = false;
   const { pick } = v;
+  if (v.cid == null) v.pinned = target; // also when it comes back into the composer
   const done = await alone(v, () => {
     if (taken(v) || v.gone) return false;
-    begun = true;
+    went = true;
     const parent = v.messages.at(-1)?.id ?? null;
     const user = { role: 'user', content: text, done: true, _new: true, ...(files.length ? { attachments: files } : {}) };
     v.messages.push(user, answer());
@@ -500,7 +502,7 @@ export async function send(v, text, files = [], typed = true, target = { kind: '
       return api.chatsSend({ id: v.cid, parent, version: v.version, content: text, files: files.map(wire) });
     }, { user, undone });
   });
-  if (!begun) { undone(); changed(); }
+  if (!went) { undone(); changed(); }
   if (v.cid == null) v.pick ??= pick; else if (v.pick && !v.choosing) void choose(v, v.pick); // chosen while it was being made
   return done;
 }
