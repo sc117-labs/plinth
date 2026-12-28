@@ -1,7 +1,7 @@
 //! Summarizing the earlier messages of a conversation.
 
 use super::{
-    super::compact::{self, Notes, INSTRUCTION, LONGEST},
+    super::compact::{self, Notes, INSTRUCTION, INSTRUCTION_TOKENS, LONGEST},
     *,
 };
 
@@ -27,7 +27,7 @@ fn the_text_is_cut_as_the_page_has_always_cut_it() {
                 let texts = notes.next_pass()?;
                 for (i, text) in texts.iter().enumerate() {
                     let mut request = seen(text);
-                    for (key, n) in [("pass", notes.pass), ("part", i + 1), ("parts", texts.len()), ("output", notes.output as usize)] {
+                    for (key, n) in [("pass", notes.pass), ("part", i + 1), ("parts", texts.len())] {
                         request[key] = json!(n);
                     }
                     requests.push(request);
@@ -43,23 +43,39 @@ fn the_text_is_cut_as_the_page_has_always_cut_it() {
     }
 }
 
-/// An eighth of the context up to 1024 tokens; up to a context of 2048 that is what it has always been.
+/// An eighth of every context stays free for the notes; up to a context of 2048 that is what it has always been.
 #[test]
 fn the_notes_get_more_room_in_a_larger_context() {
-    for (context, output) in [(512, 64), (1024, 128), (2048, 256), (4096, 512), (8191, 1023), (8192, 1024), (131_072, 1024)] {
+    assert!(INSTRUCTION.len() as i64 <= 3 * INSTRUCTION_TOKENS);
+    for (context, free) in [(512, 64), (1024, 128), (2048, 256), (4096, 512), (8192, 1024), (262_144, 32_768)] {
         let text = "x".repeat(context as usize * 2);
         let mut notes = Notes::new(&[("user", &text)], &["q", "a"], context, 0).unwrap();
-        assert_eq!(notes.output, output, "{context}");
-        // the instruction, the margin and the longest notes fit beside the text, even if each byte is a token
+        // even if each byte is a token
         let longest = notes.next_pass().unwrap().iter().map(String::len).max().unwrap();
-        assert_eq!(longest + INSTRUCTION.len() + 128 + output as usize, context as usize, "{context}");
+        assert_eq!(longest + INSTRUCTION_TOKENS as usize + 128 + free, context as usize, "{context}");
     }
+}
+
+/// Notes for a service are done after one pass, however long they are, if they are shorter than what they are about.
+#[test]
+fn notes_for_a_service_only_have_to_be_shorter() {
+    let text = "x".repeat(100_000);
+    let total = text.len() + "user: \n".len();
+    for (length, fits) in [(40_000, true), (total - 1, true), (total, false)] {
+        let mut notes = Notes::for_service(&[("user", &text)]);
+        notes.next_pass().unwrap();
+        assert_eq!(notes.answered(&["n".repeat(length)]).is_ok_and(|n| n.is_some()), fits, "{length}");
+    }
+    // a few words may become more
+    let mut notes = Notes::for_service(&[("user", "hi")]);
+    notes.next_pass().unwrap();
+    assert!(notes.answered(&["They said hello.".into()]).unwrap().is_some());
 }
 
 #[test]
 fn a_service_gets_pieces_of_one_size_whatever_the_rest_takes() {
     let text = "字".repeat(40_000);
-    let mut notes = Notes::for_service(&[("user", &text)]).unwrap();
+    let mut notes = Notes::for_service(&[("user", &text)]);
     let texts = notes.next_pass().unwrap();
     assert_eq!(texts.concat(), format!("user: {text}\n"));
     assert!(texts.len() == 4 && texts.iter().all(|t| t.len() <= 32_768));
@@ -158,12 +174,14 @@ async fn the_notes_take_the_place_of_the_old_messages_in_the_next_request() {
     let (mut rig, server) = (rig(), Server::new().await);
     rig.run_local(&server, "llama_cpp");
     rig.local_context(4096);
+    // the longest answer is for messages; notes are never cut off by it
+    rig.app.settings.lock().unwrap().chat.max_tokens = Some(77);
     let (id, _) = rig.create(Some(Pick::Local {})).await;
     let (ids, version) = rig.fill(id, None, &[("q1", Some("a1")), ("q2", Some("a2")), ("q3", Some("a3"))]).await;
     let t = rig.compact(id, ids[2].1, version, 20).await.unwrap();
     let conn = server.next_local().await;
     assert_eq!(conn.contents(), pairs([("system", INSTRUCTION), ("user", "user: q1\nassistant: a1\nuser: q2\nassistant: a2\n")]));
-    assert_eq!((&conn.body["model"], &conn.body["max_tokens"], &conn.body["chat_template_kwargs"]["enable_thinking"]), (&json!("m"), &json!(512), &json!(false)));
+    assert_eq!((&conn.body["model"], conn.body.get("max_tokens"), &conn.body["chat_template_kwargs"]["enable_thinking"]), (&json!("m"), None, &json!(false)));
     let mut conn = conn;
     conn.begin().await;
     conn.say(json!({ "reasoning_content": "a secret thought" })).await;
@@ -179,6 +197,7 @@ async fn the_notes_take_the_place_of_the_old_messages_in_the_next_request() {
     let t = rig.send(id, Some(ids[2].1 .0), version + 1, "q4").await;
     let conn = server.next_local().await;
     assert_eq!(conn.contents(), pairs([("system", "they spoke of q"), ("user", "q3"), ("assistant", "a3"), ("user", "q4")]));
+    assert_eq!(conn.body["max_tokens"], 77);
     conn.notes("a4").await;
     let version = rig.done(&t["request"]).await["version"].as_i64().unwrap();
     // the next summary begins with the notes of the first
@@ -196,31 +215,100 @@ async fn the_notes_take_the_place_of_the_old_messages_in_the_next_request() {
     assert!(log.is_empty(), "{log}");
 }
 
-/// An engine that is cut off at `max_tokens`. A summary that ends by itself is saved; one that fills all of it is not.
+/// About 200,000 tokens in a context of 256K, and notes of more than 20,000: they are saved as they are and go out with the next message.
 #[tokio::test]
-async fn a_long_summary_is_saved_and_one_that_was_cut_off_is_not() {
+async fn long_notes_of_a_long_conversation_are_kept_whole() {
+    let (mut rig, server) = (rig(), Server::new().await);
+    rig.run_local(&server, "llama_cpp");
+    rig.local_context(262_144);
+    let (id, _) = rig.create(Some(Pick::Local {})).await;
+    let (question, answer) = ("ask ".repeat(1000), "words ".repeat(2700));
+    let mut list = vec![(question.as_str(), Some(answer.as_str())); 40];
+    list.push(("last?", Some("last.")));
+    let (ids, version) = rig.fill(id, None, &list).await;
+    let leaf = ids[40].1;
+    // an answer that ended with the context is not whole
+    let t = rig.compact(id, leaf, version, 0).await.unwrap();
+    let mut conn = server.next_local().await;
+    conn.begin().await;
+    conn.say(json!({ "content": "half" })).await;
+    conn.end("length").await;
+    assert_eq!(rig.compacted(&t["request"]).await.0["error"]["code"], "chat_compact_cut");
+    rig.is_unchanged(id, version).await;
+
+    let t = rig.compact(id, leaf, version, 0).await.unwrap();
+    let notes = ["note ".repeat(20_000), "b ".repeat(500), "c ".repeat(500), "d ".repeat(500)];
+    assert!(notes[0].len() > LONGEST);
+    let mut text = String::new();
+    for n in &notes {
+        let conn = server.next_local().await;
+        assert_eq!(conn.body.get("max_tokens"), None);
+        text += &conn.contents().pop().unwrap().1;
+        conn.notes(n).await;
+    }
+    assert_eq!(text, format!("user: {question}\nassistant: {answer}\n").repeat(40), "all of it was read");
+    let (done, steps) = rig.compacted(&t["request"]).await;
+    assert_eq!((steps.len(), &done["error"]), (4, &Value::Null));
+    let summary = notes.map(|n| n.trim().to_string()).join("\n");
+    assert_eq!(cmds::get(&rig.app, id).await.unwrap()["summary"]["content"], summary);
+    let t = rig.send(id, Some(leaf.0), done["version"].as_i64().unwrap(), "next").await;
+    let conn = server.next_local().await;
+    assert_eq!(conn.contents(), pairs([("system", &summary), ("user", "last?"), ("assistant", "last."), ("user", "next")]));
+    conn.notes("fine").await;
+    assert_eq!(rig.done(&t["request"]).await["status"], "done");
+}
+
+/// A long conversation that goes on with a model of a small context: many texts and several passes, but it can be done.
+#[tokio::test]
+async fn a_megabyte_is_summarized_in_a_small_context() {
     let (mut rig, server) = (rig(), Server::new().await);
     rig.run_local(&server, "llama_cpp");
     rig.local_context(8192);
-    for (tokens, saved) in [(300, true), (1000, true), (1024, false)] {
-        let (id, _) = rig.create(Some(Pick::Local {})).await;
-        let (ids, version) = rig.fill(id, None, &[("q1", Some("a1")), ("q2", Some("a2"))]).await;
-        let t = rig.compact(id, ids[1].1, version, 0).await.unwrap();
-        let mut conn = server.next_local().await;
-        assert_eq!(conn.body["max_tokens"], 1024);
-        let notes = "word ".repeat(tokens);
-        conn.begin().await;
-        conn.say(json!({ "content": notes })).await;
-        conn.end(if tokens < 1024 { "stop" } else { "length" }).await;
-        let (done, _) = rig.compacted(&t["request"]).await;
+    let (id, _) = rig.create(Some(Pick::Local {})).await;
+    let long = "words ".repeat(1700);
+    let mut list = vec![(long.as_str(), Some(long.as_str())); 50];
+    list.push(("last?", Some("last.")));
+    let (ids, version) = rig.fill(id, None, &list).await;
+    let t = rig.compact(id, ids[50].1, version, 0).await.unwrap();
+    let mut requests = 0;
+    let (done, steps) = {
+        let answers = async {
+            loop {
+                let conn = server.next_local().await;
+                requests += 1;
+                let text = conn.contents().pop().unwrap().1;
+                conn.notes(&text[..text.len() / 8]).await;
+            }
+        };
+        tokio::select! {
+            over = rig.compacted(&t["request"]) => over,
+            _ = answers => unreachable!(),
+        }
+    };
+    assert_eq!((&done["version"], &done["error"]), (&json!(version + 1), &Value::Null));
+    assert!(steps[0].2 > 100 && steps.len() == requests && steps.last().unwrap().0 == 3, "{:?}", steps.last());
+}
+
+#[tokio::test]
+async fn long_notes_of_a_service_are_kept_whole() {
+    let (mut rig, server) = (rig(), Server::new().await);
+    rig.use_service(format!("http://{}", server.addr));
+    let (id, ids, version) = long_conversation(&rig).await;
+    for (each, saved) in [(22_000, false), (19_000, true)] {
+        let t = rig.compact(id, ids[2].1, version, 0).await.unwrap();
+        for _ in 0..2 {
+            server.next().await.notes(&"n".repeat(each)).await;
+        }
+        let (done, steps) = rig.compacted(&t["request"]).await;
+        assert_eq!(steps, [(1, 1, 2), (1, 2, 2)], "one pass");
         if saved {
-            assert_eq!((&done["version"], &done["error"]), (&json!(version + 1), &Value::Null), "{tokens}");
-            assert_eq!(cmds::get(&rig.app, id).await.unwrap()["summary"]["content"], notes.trim(), "{tokens}");
+            assert_eq!(cmds::get(&rig.app, id).await.unwrap()["summary"]["content"].as_str().unwrap().len(), 38_001);
         } else {
-            assert_eq!(done["error"]["code"], "chat_compact_cut");
+            assert_eq!(done["error"]["code"], "chat_compact_space");
             rig.is_unchanged(id, version).await;
         }
     }
+    server.nobody_comes().await;
 }
 
 #[tokio::test]
@@ -269,7 +357,7 @@ async fn notes_that_are_too_long_together_are_summarized_again() {
     let t = rig.compact(id, ids[2].1, version, 900).await.unwrap();
     for (sent, answer) in [(format!("user: {long}\nassistant: a1\n"), "a".repeat(150)), (format!("user: {long}\nassistant: a2\n"), "b".repeat(150))] {
         let conn = server.next_local().await;
-        assert_eq!((conn.contents().pop().unwrap().1, &conn.body["max_tokens"]), (sent, &json!(192)));
+        assert_eq!(conn.contents().pop().unwrap().1, sent);
         conn.notes(&answer).await;
     }
     let conn = server.next_local().await;
@@ -530,16 +618,15 @@ async fn a_service_saved_again_lets_the_last_answer_in_and_no_further_request_ou
     assert_eq!((&summary["content"], &summary["model"]), (&json!("the notes"), &json!("model-a")));
     server.nobody_comes().await;
 
-    // notes that must be summarized again need another request
+    // the second part needs another request
     rig.use_service(format!("http://{}", server.addr));
     let (id, ids, version) = long_conversation(&rig).await;
     let t = rig.compact(id, ids[2].1, version, 0).await.unwrap();
-    server.next().await.notes(&"a".repeat(20_000)).await;
     let conn = server.next().await;
     again(&rig);
-    conn.notes(&"b".repeat(20_000)).await;
+    conn.notes("n1").await;
     let (done, steps) = rig.compacted(&t["request"]).await;
-    assert_eq!((&done["error"]["code"], &done["sent"], steps), (&json!("chat_service_changed"), &json!(true), vec![(1, 1, 2), (1, 2, 2)]));
+    assert_eq!((&done["error"]["code"], &done["sent"], steps), (&json!("chat_service_changed"), &json!(true), vec![(1, 1, 2)]));
     server.nobody_comes().await;
     rig.is_unchanged(id, version).await;
 }

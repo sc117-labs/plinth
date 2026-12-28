@@ -64,7 +64,7 @@ class Engine(BaseHTTPRequestHandler):
             Engine.leaks.append(self.path)
         request = json.loads(body)
         Engine.requests.append(request)
-        summary = 'max_tokens' in request
+        summary = 'chat_template_kwargs' in request
         mode = Engine.mode
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')

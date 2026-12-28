@@ -185,6 +185,41 @@ async fn scoped_session_rotation_origin_and_no_key() {
     gw.shutdown().await;
 }
 
+/// What the page asks for and what the engine gets: a summary is made without thinking, and neither it nor a message has a limit.
+#[tokio::test]
+async fn the_engine_gets_no_limit_for_a_summary() {
+    let (tx, mut requests) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let engine = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(move |body: String| async move {
+            tx.send(serde_json::from_str(&body).unwrap()).unwrap();
+            ([("content-type", "text/event-stream")], "data: [DONE]\n\n")
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let engine = tokio::spawn(async move { axum::serve(listener, engine).await.unwrap() });
+    let gw = gateway().await;
+    gw.set_backend(Some(ActiveBackend { port, alias: "Qwen4 (fixture)".into(), engine: None, native_messages: false }));
+    let base = format!("http://{}", gw.addr());
+    let c = reqwest::Client::builder().no_proxy().build().unwrap();
+    let post = |path: &str, session: &str, body: Value| c.post(format!("{base}{path}")).header("Origin", &base).header("x-plinth-chat", session).json(&body).send();
+    let login: Value = post("/chat/session", "-", json!({ "key": KEY })).await.unwrap().json().await.unwrap();
+    let (session, model) = (login["session"].as_str().unwrap(), &login["model"]);
+    let messages = json!([{ "role": "user", "content": "hi" }]);
+    for (summary, thinking) in [(true, Some(json!({ "enable_thinking": false }))), (false, None)] {
+        let body = json!({ "model": model["id"], "generation": model["generation"], "messages": messages, "summary": summary });
+        let answer = post("/v1/chat/completions", session, body).await.unwrap();
+        assert_eq!(answer.status(), 200);
+        answer.text().await.unwrap();
+        let got = requests.recv().await.unwrap();
+        assert_eq!((&got["messages"], got.get("max_tokens"), got.get("summary")), (&messages, None, None));
+        assert_eq!(got.get("chat_template_kwargs"), thinking.as_ref());
+    }
+    gw.shutdown().await;
+    engine.abort();
+}
+
 /* ---------- a program behind the gateway that changes keys the way the desktop app does ---------- */
 
 /// One key patch this program received, and what became of it.

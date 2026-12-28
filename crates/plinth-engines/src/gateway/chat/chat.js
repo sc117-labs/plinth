@@ -101,8 +101,8 @@ async function refresh(signal, key) {
   if (!model) throw new Error('model');
   if (changed && messages.length) throw new Error('changed');
 }
-async function stream(history, signal, max_tokens, append) {
-  const r = await post('/v1/chat/completions', { model: model.id, generation: model.generation, messages: history, max_tokens }, signal);
+async function stream(history, signal, summary, append) {
+  const r = await post('/v1/chat/completions', { model: model.id, generation: model.generation, messages: history, summary }, signal);
   const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
   let buf = '', text = '', total, finished = false;
   try {
@@ -118,7 +118,7 @@ async function stream(history, signal, max_tokens, append) {
         if (data === '[DONE]') { finished = true; break; }
         const event = JSON.parse(data);
         const choice = event.choices?.[0];
-        if (event.error || (max_tokens && choice?.finish_reason === 'length')) throw new Error('failed');
+        if (event.error || (summary && choice?.finish_reason === 'length')) throw new Error('failed');
         const delta = choice?.delta?.content;
         if (delta) { text += delta; append?.(text); }
         total = event.usage?.total_tokens ?? total;
@@ -167,8 +167,8 @@ async function run(kind, key, retry) {
           status = t('正在总结 · 第 ' + pass + ' 轮', 'Summarizing · pass ' + pass) + ' · ' + n + '/' + count;
           paint();
         },
-        async generate(history, max) {
-          const result = await stream(history, signal, max);
+        async generate(history) {
+          const result = await stream(history, signal, true);
           await refresh(signal);
           return result.text;
         },
@@ -182,7 +182,7 @@ async function run(kind, key, retry) {
       bubble(user);
       const live = bubble({role:'assistant', content:'…'});
       const history = [...messages, user].map(({role, content}) => ({role, content}));
-      const {text, total} = await stream(history, signal, undefined, value => {
+      const {text, total} = await stream(history, signal, false, value => {
         live.data = value;
         $('log').scrollTop = $('log').scrollHeight;
       });

@@ -24,9 +24,9 @@ async function answer({ messages, limit, draft, answers }) {
       draft: () => 'x'.repeat(draft),
       current: () => true,
       progress(pass, part, parts) { at = { pass, part, parts }; },
-      async generate([system, user], output) {
+      async generate([system, user]) {
         assert.equal(system.role, 'system');
-        requests.push({ ...at, output, ...seen(user.content) });
+        requests.push({ ...at, ...seen(user.content) });
         // the last answer stands for all passes after it
         return long(answers[Math.min(at.pass, answers.length) - 1]);
       },

@@ -31,7 +31,7 @@ class Engine(SimpleHTTPRequestHandler):
         assert not any(h in self.headers for h in ['x-plinth-chat', 'cookie', 'authorization'])
         req = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         requests.append(req)
-        summary = 'max_tokens' in req
+        summary = 'chat_template_kwargs' in req
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')
         self.end_headers()

@@ -20,10 +20,10 @@ test('usage is per request, unknown limit stays unknown, 8 left warns', () => {
 
 test('large Unicode turn splits safely and independent calls merge until draft and reply fit', async () => {
   let pass, calls = 0, input = '';
-  const result = await compact({ ...opts, progress(n) { pass = n; }, generate: async (m, output) => {
+  const result = await compact({ ...opts, progress(n) { pass = n; }, generate: async (m) => {
     calls++;
     assert.equal(m.length, 2);
-    assert.ok(Buffer.byteLength(m[0].content + m[1].content) + output + 128 <= 1536);
+    assert.ok(Buffer.byteLength(m[0].content) / 3 + Buffer.byteLength(m[1].content) + 1536 / 8 + 128 <= 1536);
     assert.ok(!m[1].content.includes('�'));
     if (pass === 1) input += m[1].content;
     return pass === 1 ? 'a'.repeat(190) : 'merged';
@@ -40,6 +40,16 @@ test('large Unicode turn splits safely and independent calls merge until draft a
   assert.deepEqual(next, { used: 96, max: 1536, left: 1440, estimated: false, warn: false });
   assert.equal(result[0].role, 'system');
   assert.equal(result[0].content, 'merged\nmerged');
+});
+
+test('a megabyte is summarized in a small context, and long notes in a large one stay whole', async () => {
+  const talk = [...Array(50)].flatMap(() => [{ role: 'user', content: 'words '.repeat(1700) }, { role: 'assistant', content: 'words '.repeat(1700) }]);
+  let calls = 0;
+  const small = await compact({ ...opts, messages: [...talk, ...messages.slice(-2)], limit: 8192, generate: async m => { calls++; return m[1].content.slice(0, m[1].content.length / 8); } });
+  assert.ok(calls > 100 && Buffer.byteLength(small[0].content) < 8192);
+  const notes = 'note '.repeat(20000).trim();
+  const large = await compact({ ...opts, messages: [...talk.slice(0, 20), ...messages.slice(-2)], limit: 262144, generate: async (...all) => { assert.equal(all.length, 1); return notes; } });
+  assert.equal(large[0].content, notes);
 });
 
 test('failure, empty output, cancellation, late completion, lack of progress or space preserve all messages', async () => {
