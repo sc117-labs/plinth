@@ -1027,7 +1027,7 @@ export const actions = {
   async 'chats-fork'(b) {
     side.closeMenu();
     const c = S.chat, { want } = c, shown = await chats.fork(c, Number(b.dataset.id), t('chats.fork_title', { title: side.nameOf(c.meta) }));
-    if (shown != null && want) targets.start(S.chat, want); // the copy waits for the model as well
+    if (shown != null && want) targets.follow(S.chat, c, want);
     if (shown != null && side.focusFree()) $('#h-chat')?.focus(); // another page now: say its name, and do not leave the focus nowhere
   },
   async 'chats-delete-message'(b) {

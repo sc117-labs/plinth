@@ -170,6 +170,13 @@ export function start(v, model) {
   launch.next = launch.now?.key === model.key ? null : model;
   step();
 }
+/** A copy that was made while its conversation waited for `model` waits for it as well. By the time the copy is here the start can be over:
+ *  then the copy has what came of it, and one that failed is not tried again by itself. */
+export function follow(copy, v, model) {
+  if (v.want === model || isRunning(model)) return start(copy, model);
+  if (v.launchError?.model === model) copy.launchError = v.launchError;
+  changed();
+}
 function giveUp(v, error) {
   v.launchError = { model: v.want, error };
   v.want = null;

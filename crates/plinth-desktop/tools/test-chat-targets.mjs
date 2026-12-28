@@ -395,6 +395,27 @@ test('a copy that is made while a model starts waits for it as well', async () =
   assert.equal(starts.length, 1);
 });
 
+test('a copy that comes after the start is over has what came of it, and starts nothing again', async () => {
+  await service();
+  for (const fails of [true, false]) {
+    const c = await open(CLOUD), reply = [...c.messages.values()].at(-1), g = gate();
+    runs(0);
+    starts = [];
+    await starting(1);
+    fake.hold.chats_fork = g.wait;
+    void act('chats-fork', { dataset: { id: String(reply.id) } });
+    await settle();
+    if (fails) starts[0].fails('start_out_of_memory'); else starts[0].runs();
+    await settle();
+    g.open();
+    await settle();
+    assert.notEqual(S.chat.cid, c.id);
+    assert.equal(starts.length, 1);
+    assert.deepEqual(fake.conversations.get(S.chat.cid).target, fails ? CLOUD : TARGET(1));
+    if (fails) assert.match(why(), /Beta-27B did not start/); else assert.equal(why(), null);
+  }
+});
+
 test('another model that is chosen while one starts comes after it; of several the last', async () => {
   const c = await open(TARGET(0));
   await starting(1);
