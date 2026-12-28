@@ -110,7 +110,7 @@ fn load(chat: &Path, settings: &ChatSettings, first: bool) -> Result<(Library, O
     };
     if let Ok(library) = serde_json::from_slice::<Library>(&bytes) {
         if first {
-            sweep(chat, &library);
+            sweep(chat, &bytes);
         }
         return Ok((library.whole(settings), None));
     }
@@ -119,8 +119,12 @@ fn load(chat: &Path, settings: &ChatSettings, first: bool) -> Result<(Library, O
     Ok((Library::default().whole(settings), Some(kept)))
 }
 
-/// Removes our pictures that no assistant uses. While a damaged file is there, it may be the one that names them.
-fn sweep(chat: &Path, library: &Library) {
+/// Removes our pictures that the file does not name anywhere. Its JSON is asked as it is and not what was read from it, for a newer Plinth
+/// may name them in a way that is not known here. While a damaged file is there, it may be the one that names them.
+fn sweep(chat: &Path, file: &[u8]) {
+    let Some(file) = serde_json::from_slice::<Value>(file).ok().filter(|v| v["assistants"].is_array()) else { return };
+    // written again, so a name with escapes in it looks like any other
+    let file = file.to_string();
     let files = |dir: &Path| fs::read_dir(dir).into_iter().flatten().flatten().filter_map(|f| f.file_name().into_string().ok()).collect::<Vec<_>>();
     if files(chat).iter().any(|name| name.starts_with(DAMAGED)) {
         return;
@@ -128,8 +132,7 @@ fn sweep(chat: &Path, library: &Library) {
     let covers = chat.join("covers");
     for name in files(&covers) {
         let ours = name.split_once('.').is_some_and(|(hash, kind)| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) && ["png", "jpg", "webp"].contains(&kind));
-        let used = library.assistants.iter().any(|a| matches!(&a.cover, Cover::Image { image } if *image == name));
-        if ours && !used {
+        if ours && !file.contains(&name) {
             // the next start tries again
             let _ = fs::remove_file(covers.join(name));
         }

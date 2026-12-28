@@ -126,3 +126,24 @@ async fn an_assistant_comes_back_with_its_picture_until_the_next_start() {
     assert_eq!(assistants::cover(&rig.app, names[1].clone()).await.unwrap(), b"shared");
     assert!(foreign.exists(), "a file of the user is left alone");
 }
+
+/// A newer Plinth may write covers in another way, or the whole file. Its pictures are not ours to judge.
+#[tokio::test]
+async fn pictures_that_the_file_names_in_another_way_stay() {
+    for gone in ["cover", "assistants"] {
+        let rig = rig();
+        let path = rig.dir.path().join("chat/assistants.json");
+        let (_, names) = with_pictures(&rig, &[b"one"]).await;
+        let mut file: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        if gone == "cover" {
+            file["assistants"][1]["cover"] = json!({ "picture": { "file": names[0], "fit": "whole" } });
+        } else {
+            file.as_object_mut().unwrap().remove("assistants");
+        }
+        // JSON may escape any letter
+        let escaped = format!("\\u{:04x}{}", names[0].as_bytes()[0], &names[0][1..]);
+        std::fs::write(&path, file.to_string().replace(&names[0], &escaped)).unwrap();
+        restart(&rig).await;
+        assert_eq!(assistants::cover(&rig.app, names[0].clone()).await.unwrap(), b"one", "{gone}");
+    }
+}
