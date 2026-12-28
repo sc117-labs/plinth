@@ -144,8 +144,8 @@ function picturesHtml(x) {
   const named = (numbers) => documents.rangesOf(numbers).map(([a, b]) => (a === b ? a : `${a}\u2013${b}`)).join(t('sep.list')), pages = named(pictures);
   const sent = x.holder.attachments.filter((a) => a.of === d).map((a) => a.page); // each can be taken away again
   if (drawing) return `<div class="doc-pictures"><span class="grow t-meta">${t('chats.doc_drawing', { n: drawing.n, count: pictures.length })}<progress class="doc-bar" max="${pictures.length}" value="${drawing.n}" aria-label="${ta('chats.doc_progress')}"></progress></span>${button('chat-doc-stop', i, t('common.cancel'))}</div>`;
-  if (sent.length) return `<div class="doc-pictures"><span class="grow t-meta">${t('chats.doc_as_pictures', { pages: named(sent) })}</span></div>`;
-  const sees = page.sees(), words = `${d.blank ? t('chats.doc_all_pictures', { count: d.parts.length }) : t('chats.doc_some_pictures', { pages })}${sees ? '' : `${t('sep.sentence')}${t('chats.doc_cannot_see')}`}`;
+  if (sent.length) return `<div class="doc-pictures"><span class="grow t-meta">${t('chats.doc_as_pictures', { count: sent.length, pages: named(sent) })}</span></div>`;
+  const sees = page.sees(), words = `${d.blank ? t('chats.doc_all_pictures', { count: d.parts.length }) : t('chats.doc_some_pictures', { count: pictures.length, pages })}${sees ? '' : `${t('sep.sentence')}${t('chats.doc_cannot_see')}`}`;
   return `<div class="doc-pictures"><span class="grow t-meta">${words}${d.failed ? ` <b role="alert">${t('chats.doc_draw_failed')}</b>` : ''}</span>${sees ? button('chat-doc-pictures', i, t('chats.doc_send_pictures'), 'btn-outline') : `<button type="button" class="btn btn-outline sm" data-action="chat-models" aria-haspopup="dialog">${t('chats.choose_model')}</button>`}</div>`;
 }
 /** A PDF while it is read. `e` is its entry in chat.js, `at` the page it is at and how many there are. */

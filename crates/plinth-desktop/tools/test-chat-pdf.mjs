@@ -60,10 +60,10 @@ test('reading can be given up at any page, and nothing of it stays', async () =>
 test('pages without text are named, and go as pictures only when somebody says so', async () => {
   h.type('Sum it up');
   await attach(pdf('Bills.pdf', ['One', 'Two', 'picture', 'picture', 'picture', '', 'picture']));
-  assert.match(area(), /Only pictures on page 3–5, 7, no text/);
+  assert.match(area(), /Pages 3–5, 7 are pictures without text/);
   assert.equal(locked(), false, 'the text of the others can go');
   await press('chat-doc-pictures');
-  assert.match(area(), /Page 3–5, 7 goes along as pictures/);
+  assert.match(area(), /Pages 3–5, 7 are sent as pictures/);
   await act('chat-send');
   assert.deepEqual(sent().map(([name, mime]) => [name, mime]), [['Bills.pdf.txt', 'text/plain'], ...[3, 4, 5, 7].map((n) => [`Bills.pdf page ${n}.jpg`, 'image/jpeg'])]);
   assert.equal(sent()[1][2], 'page 3');
@@ -75,12 +75,13 @@ test('the card names the pictures that are still there, and offers them again wh
   await press('chat-doc-pictures');
   const drop = (name) => act('chat-unattach', { dataset: { i: String(S.chat.attachments.findIndex((a) => a.name === name)) } });
   await drop('Bills.pdf page 3.jpg');
-  assert.match(area(), /Page 2, 4 goes along as pictures/);
+  assert.match(area(), /Pages 2, 4 are sent as pictures/);
   await drop('Bills.pdf page 2.jpg');
+  assert.match(area(), /Page 4 is sent as a picture/);
   await drop('Bills.pdf page 4.jpg');
-  assert.match(area(), /Only pictures on page 2–4, no text ?Send as pictures/);
+  assert.match(area(), /Pages 2–4 are pictures without text ?Send as pictures/);
   await press('chat-doc-pictures');
-  assert.match(area(), /Page 2–4 goes along as pictures/);
+  assert.match(area(), /Pages 2–4 are sent as pictures/);
 });
 
 test('a PDF is cut and prepared while it is read, in steps, and not at the first question', async () => {
@@ -121,7 +122,7 @@ test('making pictures can be stopped, or fail, and then none is added', async ()
 test('of a long one pages are chosen, and those that are pictures cannot be', async () => {
   h.type('What about rent?');
   await attach(pdf('Manual.pdf', ['rent '.repeat(700), 'picture', 'other '.repeat(3000)]));
-  assert.match(area(), /Only pictures on page 2, no text/, 'it is said there as well');
+  assert.match(area(), /Page 2 is a picture without text/, 'it is said there as well');
   chat.onChange({ target: Object.assign($('#chat-docs').querySelector('[data-doc-by]'), { value: 'pick' }) });
   await settle();
   const rows = $('#chat-docs').querySelectorAll('[data-action="chat-doc-row"]');
