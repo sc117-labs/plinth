@@ -331,7 +331,7 @@ export async function more() {
     list.next = next;
     list.loaded = true;
     // what the page knows of a conversation it has open is newer than what was read a moment ago
-    for (const c of items) { const v = views.get(c.id); if (!v?.meta || v.meta.version <= c.version) { if (v) v.meta = c; put(c); } else put(v.meta); }
+    for (const c of items) { const v = views.get(c.id); if (!v?.meta || v.meta.version <= c.version) { if (v) v.meta = { settings: v.meta.settings, ...c }; put(c); } else put(v.meta); }
   } catch (e) { list.error = coded(e); }
   list.loading = false;
   changed();
@@ -445,12 +445,16 @@ export function settingsOf(v) {
   const { max_tokens, thinking } = S.settings?.chat || {};
   return { ...own, params: { ...(max_tokens == null ? {} : { max_tokens }), ...(thinking == null ? {} : { thinking }) } };
 }
+/** These options are saved. The way back to others from before would take them back as well. */
+function kept(v, settings) {
+  for (const entry of undos.filter((u) => u.options === v)) expire(entry);
+  v.kept = settings;
+}
 /** Gives a conversation other options, all of them at once. The last ones count. One that is not made yet is made with them. Resolves to
  *  whether they are saved; if not they stay in `v.settings`, and nothing is sent before they are saved or given up. */
 export function configure(v, settings) {
-  for (const entry of undos.filter((u) => u.options === v)) expire(entry); // it would take these back as well
-  Object.assign(v, { settings, settingsError: null, given: settings });
-  if (v.cid == null) { changed(); return Promise.resolve(true); }
+  Object.assign(v, { settings, settingsError: null });
+  if (v.cid == null) { kept(v, settings); changed(); return Promise.resolve(true); }
   v.configuring ||= (async () => {
     while (v.settings && !v.settingsError) {
       while (v.sending) await v.doing; // a turn that begins names the version, and this makes a new one
@@ -459,6 +463,7 @@ export function configure(v, settings) {
         const { version } = await api.chatsSetSettings(v.cid, mine);
         if (v.settings === mine) v.settings = null;
         patch(v.cid, { version, settings: mine });
+        kept(v, mine);
       } catch (e) { if (v.settings === mine) v.settingsError = coded(e); }
     }
     v.configuring = null;
@@ -474,7 +479,7 @@ export async function assist(v, a) {
   const before = settingsOf(v), prompt = before.system_prompt?.trim();
   assistants.remember(a.id);
   const own = assistants.templateOf(a), done = await configure(v, own);
-  if (!done || v.given !== own || !prompt || assistants.lib.assistants.some((x) => x.system_prompt?.trim() === prompt)) return done;
+  if (v.kept !== own || !prompt || assistants.lib.assistants.some((x) => x.system_prompt?.trim() === prompt)) return done;
   const entry = { key: `s${++swaps}`, options: v, text: () => t('chats.assistant_chosen', { name: assistants.nameOf(a) }), undo: () => once(entry, async () => { if (!v.gone && !await configure(v, before)) throw Object.assign(new Error(), v.settingsError); }) };
   offer(entry, 10_000);
   changed();

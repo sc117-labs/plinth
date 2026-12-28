@@ -55,7 +55,7 @@ export function introHtml(v) {
 }
 /** Who a conversation is with, in its title; the plain one too, for it can be changed there. */
 export function titleHtml(v) {
-  if (lib.state !== 'ready' || (v.cid == null && !v.messages.length)) return '';
+  if (lib.state !== 'ready' || v.loaded === false || (v.cid == null && !v.messages.length)) return '';
   const own = chats.settingsOf(v).assistant, a = own && find(own.id), name = a ? nameOf(a) : own?.name?.trim() || t('chats.assistant');
   return `<button type="button" class="btn btn-pebble sm chat-assistant" id="chat-assistant" data-action="assistants-menu" aria-haspopup="dialog" title="${ta('chats.assistant')} · ${esc(name)}">${coverHtml(a?.cover || COVERS[0], 'mini')}<span>${esc(name)}</span></button>`;
 }
@@ -224,10 +224,19 @@ async function store(change, then = () => {}) {
   return ok;
 }
 const put = (list, x) => { const at = list.findIndex((y) => y.id === x.id); if (at < 0) list.push(x); else list[at] = x; };
-/** Takes one out of a list of the library, with a way back to where it was. */
+/** Takes one out of a list of the library, with a way back to where it was. It is the default again only when nobody chose another one
+ *  meanwhile. What is there is looked up when it is saved: another save may have come first. */
 function remove(key, id, name) {
-  const at = lib[key].findIndex((x) => x.id === id), x = structuredClone(lib[key][at]), usual = lib.default;
-  return store((all) => { all[key].splice(at, 1); }, () => { L.gone = { name, back: (all) => { all[key].splice(at, 0, x); if (usual === id) all.default = id; } }; });
+  if (!lib[key].some((x) => x.id === id)) return undefined;
+  let at = -1, x = null, usual = false, then = null;
+  return store((all) => {
+    at = all[key].findIndex((y) => y.id === id);
+    usual = key === 'assistants' && all.default === id;
+    if (at >= 0) [x] = all[key].splice(at, 1);
+  }, () => {
+    then = lib.default;
+    if (x) L.gone = { name, back: (all) => { if (!all[key].some((y) => y.id === id)) all[key].splice(at, 0, x); if (usual && all.default === then) all.default = id; } };
+  });
 }
 
 export const actions = {
@@ -257,7 +266,7 @@ export const actions = {
     const a = find(b.dataset.id), id = crypto.randomUUID(), name = t('chats.copy_of', { name: nameOf(a) }).slice(0, 100);
     if (await store((all) => { all.assistants.splice(all.assistants.findIndex((x) => x.id === a.id) + 1, 0, { ...structuredClone(a), id, name }); })) show('edit', id);
   },
-  'assistant-delete'(b) { return remove('assistants', b.dataset.id, nameOf(find(b.dataset.id))); },
+  'assistant-delete'(b) { const a = find(b.dataset.id); return a ? remove('assistants', a.id, nameOf(a)) : undefined; },
   'assistant-cover'(b) { change('cover', b.dataset.cover); draw(); },
   'assistant-picture'() { $('#assistant-file')?.click(); },
   'assistant-drop'() { drafts.delete(L.id); if (L.id === NEW) show('list'); else { L.failed = null; draw(true); } },
@@ -274,7 +283,7 @@ export const actions = {
     if (!p.text.trim()) { p.wrong = true; draw(); document.getElementById(`phrase-text-${id}`)?.focus(); return undefined; }
     return store((all) => put(all.snippets, { id: id === NEW ? crypto.randomUUID() : id, title: p.title.trim(), text: p.text }), () => { phrases.delete(id); });
   },
-  'phrase-delete'(b) { return remove('snippets', b.dataset.id, assistants.snippetName(lib.snippets.find((x) => x.id === b.dataset.id))); },
+  'phrase-delete'(b) { const s = lib.snippets.find((x) => x.id === b.dataset.id); return s ? remove('snippets', s.id, assistants.snippetName(s)) : undefined; },
 };
 export function onInput(e) {
   const n = e.target;

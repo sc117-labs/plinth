@@ -173,6 +173,47 @@ test('the way back after another assistant is gone once the options were saved a
   assert.deepEqual(c.settings.params, { temperature: 0.8 });
 });
 
+test('it stays while the options could not be saved', async () => {
+  const c = await h.open([['q', 'a']], { settings: { system_prompt: 'Typed by hand.', params: {} } });
+  await act('assistant-use', button('c'));
+  const entry = chats.undos.at(-1);
+  fake.fail.chats_set_settings = 'chat_store_disk_full';
+  await chats.configure(S.chat, { ...chats.settingsOf(S.chat), params: { temperature: 0.8 } });
+  await settle();
+  assert.ok(S.chat.settingsError && chats.undos.includes(entry));
+  await entry.undo();
+  assert.deepEqual([c.settings, S.chat.settingsError], [{ system_prompt: 'Typed by hand.', params: {} }, null]);
+});
+
+test('deleting one that is gone deletes no other, and the place is looked up when it is saved', async () => {
+  const ids = () => [fake.library.default, ...fake.library.assistants.map((a) => a.id)];
+  await act('assistants-open');
+  const n = h.calls('chats_save_assistants').length;
+  await act('assistant-delete', button('nobody'));
+  await act('phrase-delete', button('nobody'));
+  assert.deepEqual([ids(), fake.library.snippets.length, h.calls('chats_save_assistants').length], [['plain', 'plain', 't', 'c'], 1, n]);
+  // another save is on its way and moves everything
+  const g = gate();
+  fake.hold.chats_save_assistants = g.wait;
+  const first = assistants.save((all) => { all.assistants.splice(1, 0, { ...CODE, id: 'new' }); });
+  const second = chat.actions['assistant-delete'](button('t'));
+  g.open();
+  await Promise.all([first, second]);
+  await settle();
+  assert.deepEqual(ids(), ['plain', 'plain', 'new', 'c']);
+  await act('library-undo');
+  assert.deepEqual(ids(), ['plain', 'plain', 'new', 't', 'c']);
+});
+
+test('a default that was deleted and comes back does not replace one that was chosen since', async () => {
+  await assistants.save((all) => { all.default = 't'; });
+  await act('assistants-open');
+  await act('assistant-delete', button('t'));
+  await act('assistant-default', button('c'));
+  await act('library-undo');
+  assert.deepEqual([fake.library.default, fake.library.assistants.map((a) => a.id)], ['c', ['plain', 't', 'c']]);
+});
+
 /** What the last message really went out with: the model, the assistant, the prompt and the parameters. */
 function wentOut() {
   const sent = h.calls('chats_send').at(-1), made = h.calls('chats_create').at(-1), c = fake.conversations.get(sent.id);

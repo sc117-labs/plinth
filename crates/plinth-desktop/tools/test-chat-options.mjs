@@ -207,3 +207,20 @@ test('a whole number that is too large for the engine is said at its field, and 
   await put('max_tokens', '2147483647');
   assert.deepEqual([c.settings.params, said('max_tokens')], [{ max_tokens: 2147483647 }, '']);
 });
+
+test('a list that arrives after the conversation was opened leaves its options alone', async () => {
+  const mine = { system_prompt: 'Keep me.', params: { top_k: 5 } }, c = fake.seed({ title: 'T', turns: [['q', 'a']], settings: mine });
+  const g = gate();
+  fake.hold.chats_list = g.wait;
+  Object.assign(chats.list, { items: [], next: null, loaded: false, loading: false });
+  const list = chats.more();
+  await chats.open(c.id);
+  await settle();
+  g.open();
+  await list;
+  await settle();
+  assert.ok($('#chat-part-head').textContent.includes('Has a system prompt'));
+  await panel();
+  await put('temperature', '0.7');
+  assert.deepEqual(c.settings, { ...mine, params: { top_k: 5, temperature: 0.7 } });
+});
