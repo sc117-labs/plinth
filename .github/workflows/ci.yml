@@ -184,6 +184,14 @@ jobs:
             console.log(`${passed} tests of ${group} passed`)
           }
 
+      # Office files are read by the program started again (src/office.rs), so this needs the program itself. No window is opened.
+      - name: Office files on related PRs
+        if: github.event_name == 'pull_request'
+        shell: bash
+        run: |
+          git diff --quiet HEAD^1 HEAD -- .github/workflows/ci.yml Cargo.lock crates/plinth-desktop/src/office.rs crates/plinth-desktop/src/main.rs crates/plinth-desktop/tests/office.rs ||
+            cargo test --locked -p plinth-desktop --test office
+
       # NInfer is Windows-only: the library --lib step above does not select the desktop test
       # harness, and ninfer_review is an integration test that generates temp fixtures without
       # a real engine or model. Run those focused cases on PRs that touch the NInfer paths.

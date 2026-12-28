@@ -146,6 +146,7 @@ and for the 0.1.9 instance definitions (`docs/instances-v1.md`; `src/real/instan
 | `chat.rs` | streaming chat through the gateway like any other client, but each request carries a per-request local proof signed with this Windows user's local token and **no access key**; with no local token nothing is sent at all (the connection is not even opened). The reply length and the thinking switch are settings (`chat.max_tokens`, `chat.thinking`), and a model's thinking streams as its own quiet text above the answer |
 | `monitor.rs` | metrics snapshot, history, CSV export (`PLINTH_EXPORT_PATH=<file>` skips the save dialog, for scripted proofs), the event pump |
 | `remote.rs` | remote access: keys, gateway rebind, management API, firewall check and elevated rule |
+| `../office.rs` | takes the text out of a Word, Excel or PowerPoint file, in a process of its own: the same program started again with `__plinth-office` |
 | `chats.rs`, `chats/` | the saved conversations (`plinth-chatstore`): the `chats_*` commands, one turn from save to reply (`turn.rs`) and the client of a cloud service (`cloud.rs`). See "Saved conversations" below |
 | `errors.rs` | backend errors to `{what, why, next:[{label, action}]}` (task events, chat) or one plain sentence (command errors) |
 
@@ -162,6 +163,8 @@ are the host's, and an unknown field is refused. An error is the coded JSON of e
 | `chats_search` | `{ query, after?, limit? }` | `{ items: [{ conversation, message, excerpt }], next }` |
 | `chats_get` | `{ id }` | `{ conversation, messages, summary, running, compacting }`: the branch the conversation stands on, each message with its `siblings`; `summary` is `{ covers_to, content, model, created_at }` or null; `running` is `{ request, reply }` or null; `compacting` is the request of `chats_compact` or null |
 | `chats_file` | `{ id, hash }` | the bytes of a saved attachment (`ArrayBuffer`) |
+| `chats_read_office` | `{ reading, name, data }` | `{ parts: [{ name, hidden, text }], incomplete, no_result }`, or null when it was stopped: the text of a Word, Excel or PowerPoint file, old or new. `reading` is any name for this reading, `data` is base64. A part is a sheet or a slide; a Word file is one part. `no_result` is how many formulas have no result in the file. Nothing is saved |
+| `chats_stop_reading` | `{ reading }` | null. Stops that reading; one that is over is no error |
 | `chats_rename`, `chats_pin` | `{ id, title }`, `{ id, pinned }` | `{ version }` |
 | `chats_set_target` | `{ id, target }` | `{ version, target }` |
 | `chats_set_settings` | `{ id, settings }` | `{ version }`. Replaces the whole `settings` |

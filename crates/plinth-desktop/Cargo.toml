@@ -25,10 +25,12 @@ tauri-plugin-opener = "2"
 regex = "1"
 base64.workspace = true
 zip = { workspace = true }
+# the text of Word, Excel and PowerPoint files, old and new (src/office.rs)
+office_oxide = "0.1.17"
 sha2.workspace = true
 serde = { workspace = true }
 serde_json = { workspace = true }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "io-util", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "time", "net", "io-util", "sync"] }
 fs4 = { workspace = true }
 same-file.workspace = true
 percent-encoding = "2"

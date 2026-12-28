@@ -25,7 +25,7 @@ use std::{
     time::Duration,
 };
 use tauri::{AppHandle, Emitter};
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 /// How long the usage and `[DONE]` may take after a finish reason. Some services send neither and leave the connection open.
 const TAIL: Duration = Duration::from_secs(5);
@@ -46,6 +46,8 @@ pub struct Chats {
     turns: Mutex<Turns>,
     /// Held while the file of the assistants is read or written. Whether that has happened since Plinth started.
     assistants: tokio::sync::Mutex<bool>,
+    /// The Office files that are being read, by the name the page gave the reading.
+    reading: Mutex<HashMap<String, oneshot::Sender<()>>>,
     /// How many turns there are, for `close` to wait on.
     count: watch::Sender<usize>,
     undo: Duration,
@@ -101,6 +103,7 @@ impl Chats {
             temporary: Mutex::default(),
             turns: Mutex::default(),
             assistants: Default::default(),
+            reading: Mutex::default(),
             count: watch::Sender::new(0),
             undo: UNDO,
             tail: TAIL,

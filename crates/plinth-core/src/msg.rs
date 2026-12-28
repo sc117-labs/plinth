@@ -541,6 +541,9 @@ codes! {
     ChatAttachmentCount = "chat_attachment_count" ["limit"] WhatWhy;
     ChatAttachmentType = "chat_attachment_type" ["name"] WhatWhy;
     ChatAttachmentSize = "chat_attachment_size" ["name", "size", "limit"] WhatWhy;
+    // A Word, Excel or PowerPoint file of which Plinth takes the text itself.
+    ChatDocumentPassword = "chat_document_password" ["name"] WhatWhy;
+    ChatDocumentUnreadable = "chat_document_unreadable" ["name"] WhatWhy;
     ChatVisionRequired = "chat_vision_required" ["model"] WhatWhy;
     // The saved conversations and the turns that are sent from them. "Nothing was sent" is only in a sentence for what is refused
     // before the request leaves.

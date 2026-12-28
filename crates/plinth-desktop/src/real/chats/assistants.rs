@@ -169,7 +169,11 @@ fn replace(path: &Path, bytes: &[u8]) -> Result<(), Coded> {
         f.write_all(bytes)?;
         f.sync_all()?;
         drop(f);
-        fs::rename(&tmp, path)
+        fs::rename(&tmp, path)?;
+        // on Linux the new name is on the disk only after this; the file is replaced already, so a failure changes nothing
+        #[cfg(unix)]
+        let _ = path.parent().map(|dir| fs::File::open(dir)?.sync_all());
+        Ok(())
     })();
     written.map_err(|e| io_coded(path, &e))
 }

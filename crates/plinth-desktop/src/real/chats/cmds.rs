@@ -12,7 +12,7 @@ use super::{
     turn::{self, Ask, Op},
     Page, TEMPORARY_FROM,
 };
-use crate::file_window::file_window;
+use crate::{file_window::file_window, office};
 use base64::prelude::{Engine, BASE64_STANDARD};
 use plinth_chatstore::{Conversation, ConversationId, Cursor, DeletionId, Error, MarkdownLabels, MessageId, NewConversation, Status, Target, TurnFile, MAX_TRANSFER_BYTES};
 use plinth_core::msg::{io_coded, Code, Coded};
@@ -20,6 +20,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{path::Path, sync::Arc};
 use tauri::{AppHandle, State, Webview};
+use tokio::sync::oneshot;
 
 type A<'a> = State<'a, Arc<App>>;
 type R<T> = Result<T, String>;
@@ -631,4 +632,52 @@ pub(super) async fn imported(app: &App, from: &Path) -> Result<Value, Coded> {
     .await
     .unwrap_or_else(|_| Err(store_error(Error::Database(0))))?;
     Ok(json!({ "cancelled": false, "conversation": conversation(&c) }))
+}
+
+/// A Word, Excel or PowerPoint file to take the text of. `reading` is a name the page makes up, to stop it by.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OfficeReq {
+    reading: String,
+    name: String,
+    /// Standard base64.
+    data: String,
+}
+
+/// What the file says (`office::Text`), or `null` when the reading was stopped. Nothing of it is saved.
+#[tauri::command]
+pub async fn chats_read_office(view: Webview, app: A<'_>, req: OfficeReq) -> R<Value> {
+    from_page(&view)?;
+    let refused = |code| plain(coded(code, &[("name", json!(req.name))]));
+    if !office::is_office(&req.name) {
+        return Err(refused(Code::ChatAttachmentType));
+    }
+    let (Ok(bytes), Ok(plinth)) = (BASE64_STANDARD.decode(&req.data), std::env::current_exe()) else { return Err(refused(Code::ChatDocumentUnreadable)) };
+    let (stop, stopped) = oneshot::channel();
+    app.chats.reading.lock().unwrap().insert(req.reading.clone(), stop);
+    let text = tokio::select! {
+        text = office::read(&plinth, &req.name, &bytes) => Some(text),
+        _ = stopped => None,
+    };
+    app.chats.reading.lock().unwrap().remove(&req.reading);
+    match text {
+        None => Ok(Value::Null),
+        Some(Ok(text)) => Ok(json!(text)),
+        Some(Err(office::Failed::Password)) => Err(refused(Code::ChatDocumentPassword)),
+        Some(Err(office::Failed::Unreadable)) => Err(refused(Code::ChatDocumentUnreadable)),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReadingReq {
+    reading: String,
+}
+
+#[tauri::command]
+pub async fn chats_stop_reading(view: Webview, app: A<'_>, req: ReadingReq) -> R<()> {
+    from_page(&view)?;
+    // dropping the sender stops it
+    app.chats.reading.lock().unwrap().remove(&req.reading);
+    Ok(())
 }

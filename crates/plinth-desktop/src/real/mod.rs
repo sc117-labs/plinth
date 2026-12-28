@@ -317,6 +317,8 @@ pub fn run() {
             chats::cmds::chats_models,
             chats::cmds::chats_export,
             chats::cmds::chats_import,
+            chats::cmds::chats_read_office,
+            chats::cmds::chats_stop_reading,
             audio::audio_transcribe,
             audio::audio_speech,
             audio::audio_cancel,

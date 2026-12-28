@@ -11,6 +11,7 @@ mod custom_engine_binding_menu;
 mod custom_engine_preview;
 mod file_window;
 pub mod i18n;
+pub mod office;
 pub mod release;
 pub mod single_instance;
 pub mod window_fit;
