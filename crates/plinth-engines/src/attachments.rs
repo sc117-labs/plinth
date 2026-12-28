@@ -200,10 +200,15 @@ pub fn accepts_images_for_run(state: &MultimodalState, run: &crate::modality::Ru
     accepts_images(state) && run.accepts_images()
 }
 
+/// The line that names a text file and its size, before its text.
+pub fn text_label(name: &str, bytes: usize) -> String {
+    format!("[File: {name} ({bytes} bytes)]\n")
+}
+
 /// A text file as the model sees it: its name and its size, then all of it. Plain ASCII around it, so no chat template can mistake it
 /// for markup.
 pub fn text_context(name: &str, body: &str) -> String {
-    format!("[File: {name} ({} bytes)]\n{body}{}", body.len(), if body.ends_with('\n') { "" } else { "\n" })
+    format!("{}{body}{}", text_label(name, body.len()), if body.ends_with('\n') { "" } else { "\n" })
 }
 
 /// Split a `data:` URL into its media type and its base64 payload, or `None` when it is not one.

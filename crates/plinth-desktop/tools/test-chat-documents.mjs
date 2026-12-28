@@ -249,6 +249,10 @@ test('a document is summarized in parts: how many is said before, where it is wh
   await settle();
   assert.match($('.doc-reading').textContent, /Summarizing talk\.pptx\s*part 2 of 3 . slide 4\u20136/);
   assert.equal(S.chat.messages.at(-1).stats?.ttft_ms, undefined, 'the reply has not begun');
+  // With several files, the progress names the file of this part and its own pages.
+  fake.emit('chat://delta', { id: run.request, conversation: S.chat.cid, reply: run.reply, done: false, elapsed_ms: 5, reading: { pass: 1, part: 3, parts: 5, from: 2, to: 3, file: 'after.pdf.txt', unit: 'page' } });
+  await settle();
+  assert.match($('.doc-reading').textContent, /Summarizing after\.pdf\s*part 3 of 5 . page 2\u20133/);
   fake.end(S.chat.cid, 'done', { reading_requests: 4, reading_ms: 130_000 });
   await settle();
   assert.match($('.reply-block.last .reply-stats').textContent, /Reading the file: 4 requests, 2 min 10 s$/, 'beside the figures of the reply, not in them');

@@ -3805,6 +3805,7 @@
   "chats.loading_one": "Loading the conversation…",
   "chats.doc_page": "page {n}",
   "chats.doc_slide": "slide {n}",
+  "chats.doc_sheet": "sheet {n}",
   "chats.doc_piece": "part {n}",
   "chats.doc_pages": "{count, plural, one {# page} other {# pages}}",
   "chats.doc_slides": "{count, plural, one {# slide} other {# slides}}",

@@ -339,7 +339,20 @@ pub(super) fn is_digest(m: &Message) -> bool {
 }
 
 /// Between the pages, slides or sheets of a kept document (`ui/js/documents.js`).
-const PAGE: char = '\u{c}';
+pub(super) const PAGE: char = '\u{c}';
+
+/// The unit of a kept document, from its MIME type (`unit=page`, `unit=slide`, `unit=sheet`).
+fn unit_of(mime: &str) -> String {
+    mime.split(';')
+        .skip(1)
+        .filter_map(|p| {
+            let lower = p.trim().to_ascii_lowercase();
+            lower.strip_prefix("unit=").map(|u| u.trim().to_string())
+        })
+        .next()
+        .filter(|u| !u.is_empty())
+        .unwrap_or_else(|| "text".into())
+}
 fn pages(text: &str) -> String {
     text.replace(PAGE, "\n\n")
 }
@@ -457,23 +470,16 @@ impl Reply {
         let question = last.content.clone();
         let (files, others) = std::mem::take(&mut last.files).into_iter().partition(|f| attachments::is_read_in_parts(&f.mime));
         last.files = others;
-        let (text, name, whole) = ask(&self.store, move |s| {
+        let (docs, name, whole) = ask(&self.store, move |s| {
             let files: Vec<FileRef> = files;
-            let mut text = String::new();
+            let mut docs = Vec::with_capacity(files.len());
             for f in &files {
                 let bytes = s.read_file(&f.hash)?;
-                let body = String::from_utf8_lossy(&bytes);
-                if files.len() > 1 {
-                    // each file keeps its name, so the notes can say which figures belong to which file
-                    text.push_str(&attachments::text_context(&f.name, &body));
-                    text.push('\n');
-                } else {
-                    text.push_str(&body);
-                    text.push('\n');
-                }
+                let body = String::from_utf8_lossy(&bytes).into_owned();
+                docs.push((f.name.clone(), unit_of(&f.mime), body));
             }
             whole.messages.iter_mut().try_for_each(|m| with_texts(s, m))?;
-            Ok((text, files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(", "), whole))
+            Ok((docs, files.iter().map(|f| f.name.as_str()).collect::<Vec<_>>().join(", "), whole))
         })
         .await
         .map_err(|e| End::failed(UiErr::of(e)))?;
@@ -485,7 +491,7 @@ impl Reply {
             Route::Local(inst) => Some(inst.ctx),
             Route::Cloud { .. } => None,
         };
-        let mut notes = Notes::of_document(&text, &question, &beside, context, scale_of(&whole, &own)).map_err(space)?;
+        let mut notes = Notes::of_documents(docs, &question, &beside, context, scale_of(&whole, &own)).map_err(space)?;
         let mut put = |name: &str, text: &str| {
             last.content.push_str("\n\n");
             last.content.push_str(&attachments::text_context(name, &pages(text)));
@@ -498,30 +504,36 @@ impl Reply {
         let mut requests = 0;
         loop {
             let mut reading = notes.begin_pass().map_err(space)?;
-            let (mut answers, mut page, mut halved) = (Vec::new(), 1, 0);
-            while let Some(text) = reading.next(notes.most()) {
+            let (mut answers, mut halved) = (Vec::new(), 0);
+            while let Some(piece) = reading.next(notes.most()) {
                 // read again for each request, as for a summary of the conversation: none goes out after the address or key has changed
                 let now = if let Route::Cloud { .. } = self.route { Some(route(&self.app, &self.target).await.map_err(|e| End::failed(UiErr::of(e)))?) } else { None };
-                let to = page + text.matches(PAGE).count();
                 let mut event = self.event();
                 event["done"] = json!(false);
-                event["reading"] = json!({ "pass": notes.pass, "part": answers.len() + 1, "parts": answers.len() + 1 + reading.more(notes.most()), "from": page, "to": to });
+                let mut reading_event = json!({ "pass": notes.pass, "part": answers.len() + 1, "parts": answers.len() + 1 + reading.more(notes.most()), "from": piece.from, "to": piece.to });
+                if reading.labeled() {
+                    if let Some(doc) = reading.doc(piece.file) {
+                        reading_event["file"] = json!(doc.name);
+                        reading_event["unit"] = json!(doc.unit);
+                    }
+                }
+                event["reading"] = reading_event;
                 (self.page.emit)("chat://delta", event);
                 requests += 1;
-                match note(&self.app, now.as_ref().unwrap_or(&self.route), &self.handed, &instruction, &pages(&text)).await {
+                match note(&self.app, now.as_ref().unwrap_or(&self.route), &self.handed, &instruction, &pages(&piece.text)).await {
                     Ok((answer, tokens)) => {
                         if let (Route::Local(_), Some(tokens)) = (&self.route, tokens) {
-                            notes.counted(size(&instruction) + size(&text), tokens);
+                            notes.counted(size(&instruction) + size(&piece.text), tokens);
                         }
                         answers.push(answer);
-                        (page, halved) = (to, 0);
+                        halved = 0;
                     }
                     // The text left no room for the notes, or did not fit at all: it was more than estimated. Half of it, and half of that,
                     // is tried before it is given up.
                     Err(e) if halved < 2 && matches!(e.coded.code, Code::ChatCompactCut | Code::ChatEngineRefused | Code::ChatServiceContext) => {
                         halved += 1;
-                        notes.halve(size(&text));
-                        reading.again(text);
+                        notes.halve(size(&piece.text));
+                        reading.again(piece);
                     }
                     Err(e) => return Err(End::failed(e)),
                 }

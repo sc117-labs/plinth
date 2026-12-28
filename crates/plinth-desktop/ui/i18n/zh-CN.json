@@ -3805,6 +3805,7 @@
   "chats.loading_one": "正在读取这个对话…",
   "chats.doc_page": "第 {n} 页",
   "chats.doc_slide": "第 {n} 张",
+  "chats.doc_sheet": "第 {n} 张表",
   "chats.doc_piece": "第 {n} 段",
   "chats.doc_pages": "{count} 页",
   "chats.doc_slides": "{count} 张幻灯片",

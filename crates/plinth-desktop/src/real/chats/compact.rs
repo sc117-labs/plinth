@@ -13,9 +13,10 @@ use super::{
     },
     ask, on,
     own::{Own, Params},
-    turn::{asked, finish_reason, is_digest, passed, route, with_texts, words, Route, Turn},
+    turn::{asked, finish_reason, is_digest, passed, route, with_texts, words, Route, Turn, PAGE},
     Page, TEMPORARY_FROM,
 };
+use plinth_engines::attachments;
 use futures_util::StreamExt;
 use plinth_chatstore::{ChatStore, ConversationId, Error, MessageId, RequestPath, Role, Status, Target};
 use plinth_core::msg::{Code, Coded};
@@ -53,6 +54,14 @@ fn tokens(size: i64, scale: f64) -> i64 {
     (size as f64 * scale / 3.0).ceil() as i64
 }
 
+/// One document of a message that is read in parts: its name, its unit (`page`, `slide`, `sheet` or `text`), and its bytes.
+#[derive(Clone)]
+pub(super) struct Doc {
+    pub name: String,
+    pub unit: String,
+    pub bytes: usize,
+}
+
 /// The text that is still to be summarized, one pass after the other.
 pub(super) struct Notes {
     parts: Vec<String>,
@@ -64,6 +73,12 @@ pub(super) struct Notes {
     scale: f64,
     /// Half of a text that was too much. Nothing larger is asked for after that.
     limit: i64,
+    /// For a document: the files it is made of, in reading order.
+    docs: Vec<Doc>,
+    /// For each line of a document, the file it belongs to. Empty when the lines have no file names.
+    line_docs: Vec<usize>,
+    /// Whether each request of a document names the file its text comes from.
+    labeled: bool,
     pub pass: usize,
 }
 
@@ -80,7 +95,7 @@ impl Notes {
         // An eighth stays free for the notes. That only says how much text goes into one request: the model may write more.
         let capacity = i64::from(context) - INSTRUCTION_TOKENS - 128 - i64::from(context / 8);
         let sizes = |tokens: i64| (tokens as f64 * 3.0 / scale).floor() as i64;
-        if capacity < 64 || room < 48 { Err(NoSpace) } else { Ok(Notes { parts: parts(earlier), capacity: sizes(capacity), room: sizes(room), scale, limit: i64::MAX, pass: 0 }) }
+        if capacity < 64 || room < 48 { Err(NoSpace) } else { Ok(Notes { parts: parts(earlier), capacity: sizes(capacity), room: sizes(room), scale, limit: i64::MAX, docs: Vec::new(), line_docs: Vec::new(), labeled: false, pass: 0 }) }
     }
 
     /// For a service, whose limit is not known: the notes are done after one pass, unless they are longer than one text and not even
@@ -88,7 +103,7 @@ impl Notes {
     pub fn for_service(earlier: &[(&str, &str)]) -> Notes {
         let parts = parts(earlier);
         let shorter = parts.iter().map(|p| size(p)).sum::<i64>() - 1;
-        Notes { parts, capacity: SERVICE_TEXT, room: SERVICE_TEXT.max(shorter), scale: 1.0, limit: i64::MAX, pass: 0 }
+        Notes { parts, capacity: SERVICE_TEXT, room: SERVICE_TEXT.max(shorter), scale: 1.0, limit: i64::MAX, docs: Vec::new(), line_docs: Vec::new(), labeled: false, pass: 0 }
     }
 
     /// For a document in front of a question: its lines are the parts, and `beside` is what the last request has besides the notes. The
@@ -97,17 +112,66 @@ impl Notes {
         let parts: Vec<String> = text.split_inclusive('\n').map(Into::into).collect();
         let mut notes = match context {
             Some(context) => Notes::new(&[], beside, context, i64::from(context / 8) * 3, scale)?,
-            None => Notes { parts: Vec::new(), capacity: SERVICE_TEXT, room: SERVICE_TEXT, scale: 1.0, limit: i64::MAX, pass: 0 },
+            None => Notes { parts: Vec::new(), capacity: SERVICE_TEXT, room: SERVICE_TEXT, scale: 1.0, limit: i64::MAX, docs: Vec::new(), line_docs: Vec::new(), labeled: false, pass: 0 },
         };
         notes.capacity -= size(question);
         notes.parts = parts;
         if notes.capacity < 192 { Err(NoSpace) } else { Ok(notes) }
     }
 
+    /// For several documents in front of a question. Every request that reads them names the file its text comes from, including
+    /// a request that starts in the middle of a file or changes files halfway.
+    pub fn of_documents(docs: Vec<(String, String, String)>, question: &str, beside: &[&str], context: Option<u32>, scale: f64) -> Result<Notes, NoSpace> {
+        let labeled = docs.len() > 1;
+        let mut parts = Vec::new();
+        let mut line_docs = Vec::new();
+        let mut meta = Vec::with_capacity(docs.len());
+        for (i, (name, unit, body)) in docs.into_iter().enumerate() {
+            meta.push(Doc { name, unit, bytes: body.len() });
+            let mut content = body;
+            if labeled && !content.ends_with('\n') {
+                content.push('\n');
+            }
+            content.push('\n');
+            for line in content.split_inclusive('\n') {
+                parts.push(line.to_string());
+                line_docs.push(i);
+            }
+        }
+        let mut notes = match context {
+            Some(context) => Notes::new(&[], beside, context, i64::from(context / 8) * 3, scale)?,
+            None => Notes { parts: Vec::new(), capacity: SERVICE_TEXT, room: SERVICE_TEXT, scale: 1.0, limit: i64::MAX, docs: Vec::new(), line_docs: Vec::new(), labeled: false, pass: 0 },
+        };
+        notes.capacity -= size(question);
+        notes.parts = parts;
+        notes.line_docs = line_docs;
+        notes.docs = meta;
+        notes.labeled = labeled;
+        if notes.capacity < 192 { Err(NoSpace) } else { Ok(notes) }
+    }
+
     /// The whole text, when it can be read in the last request itself.
     pub fn at_once(&self) -> Option<String> {
-        let all: i64 = self.parts.iter().map(|p| size(p)).sum();
-        (all <= self.room).then(|| self.parts.concat())
+        if !self.labeled {
+            let all: i64 = self.parts.iter().map(|p| size(p)).sum();
+            return (all <= self.room).then(|| self.parts.concat());
+        }
+        let labels: i64 = self.docs.iter().map(|doc| size(&attachments::text_label(&doc.name, doc.bytes))).sum();
+        let all: i64 = self.parts.iter().map(|p| size(p)).sum::<i64>() + labels;
+        if all > self.room {
+            return None;
+        }
+        let mut out = String::new();
+        let mut current = None;
+        for (line, &file) in self.parts.iter().zip(&self.line_docs) {
+            if current != Some(file) {
+                let doc = &self.docs[file];
+                out.push_str(&attachments::text_label(&doc.name, doc.bytes));
+                current = Some(file);
+            }
+            out.push_str(line);
+        }
+        Some(out)
     }
 
     /// The texts of the next pass, one for each request.
@@ -123,8 +187,19 @@ impl Notes {
             return Err(NoSpace);
         }
         let mut left = 0;
-        let rest = self.parts.iter().map(|p| { let n = size(p); left += n; Line { text: p.clone(), at: 0, left: n } }).collect();
-        Ok(Reading { left, rest })
+        let rest = self
+            .parts
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let n = size(p);
+                left += n;
+                Line { text: p.clone(), at: 0, left: n, file: self.line_docs.get(i).copied().unwrap_or(0) }
+            })
+            .collect();
+        let labels = if self.labeled { self.docs.iter().map(|doc| attachments::text_label(&doc.name, doc.bytes)).collect() } else { Vec::new() };
+        let pages = vec![1; self.docs.len().max(1)];
+        Ok(Reading { left, rest, docs: self.docs.clone(), labels, labeled: self.labeled, pages })
     }
 
     /// What the engine counted for a request that was estimated as `size`. Before the first one the estimate is all there is, and it is too
@@ -162,6 +237,9 @@ impl Notes {
             return Err(NoSpace);
         }
         self.parts = notes;
+        self.line_docs.clear();
+        self.docs.clear();
+        self.labeled = false;
         Ok(None)
     }
 }
@@ -171,42 +249,123 @@ struct Line {
     text: String,
     at: usize,
     left: i64,
+    /// The file of the document this line belongs to.
+    file: usize,
+}
+
+/// One request's text, with where its content came from and what it took from the document.
+pub(super) struct Piece {
+    pub text: String,
+    /// The file the content starts in.
+    pub file: usize,
+    /// The pages of that file this text covers, from and to (the form feeds before and after it).
+    pub from: usize,
+    pub to: usize,
+    ranges: Vec<(usize, usize, usize)>,
+    left_used: i64,
+    page_restore: Vec<(usize, usize)>,
 }
 
 /// What of a document is still to be read in a pass.
 pub(super) struct Reading {
     rest: VecDeque<Line>,
     left: i64,
+    /// The files of the document, in reading order.
+    docs: Vec<Doc>,
+    /// The label of each file, when the document has more than one.
+    labels: Vec<String>,
+    labeled: bool,
+    /// The next page of each file.
+    pages: Vec<usize>,
 }
 
 impl Reading {
+    fn label(&self, file: usize) -> &str {
+        if self.labeled { self.labels.get(file).map(String::as_str).unwrap_or("") } else { "" }
+    }
+
+    /// The file a piece starts in.
+    pub fn doc(&self, file: usize) -> Option<&Doc> {
+        self.docs.get(file)
+    }
+
+    /// Whether each request names the file its text comes from.
+    pub fn labeled(&self) -> bool {
+        self.labeled
+    }
+
+
     /// The next text for one request, of whole lines as long as they fit. `None` at the end.
-    pub fn next(&mut self, most: i64) -> Option<String> {
-        let (mut text, mut used) = (String::new(), 0);
+    pub fn next(&mut self, most: i64) -> Option<Piece> {
+        let (mut text, mut used) = (String::new(), 0i64);
+        let mut ranges = Vec::new();
+        let mut left_used = 0i64;
+        let mut first_file = None;
+        let mut current_file = None;
+        let mut page_counts: Vec<(usize, usize)> = Vec::new();
         while let Some(mut line) = self.rest.pop_front() {
-            if line.left <= most - used {
-                text.push_str(&line.text[line.at..]);
-                used += line.left;
+            let file = line.file;
+            let needs_label = self.labeled && current_file != Some(file);
+            let label_size = if needs_label { size(self.label(file)) } else { 0 };
+            if line.left <= most - used - label_size {
+                if needs_label {
+                    text.push_str(self.label(file));
+                    used += label_size;
+                    current_file = Some(file);
+                }
+                let slice = &line.text[line.at..];
+                let start = text.len();
+                text.push_str(slice);
+                let end = text.len();
+                ranges.push((start, end, file));
+                let n = line.left;
+                used += n;
+                left_used += n;
+                first_file.get_or_insert(file);
+                let pages = slice.matches(PAGE).count();
+                if pages > 0 {
+                    match page_counts.iter_mut().find(|(f, _)| *f == file) {
+                        Some((_, count)) => *count += pages,
+                        None => page_counts.push((file, pages)),
+                    }
+                }
                 continue;
             }
             if text.is_empty() {
+                if needs_label {
+                    text.push_str(self.label(file));
+                    used += label_size;
+                }
                 // one line that is too long by itself: only as much of it as fits is looked at, and the rest stays where it is
+                let limit = most - used;
                 let rest = &line.text[line.at..];
                 let mut add = 0i64;
                 let mut end = rest.len();
                 for (i, c) in rest.char_indices() {
                     let n = if c.is_ascii() { 1 } else { 3 };
-                    if add + n > most {
+                    if add + n > limit {
                         end = if i == 0 { c.len_utf8() } else { i };
                         if i == 0 { add += n; }
                         break;
                     }
                     add += n;
                 }
-                text.push_str(&rest[..end]);
-                used = add;
+                let slice = &rest[..end];
+                let start = text.len();
+                text.push_str(slice);
+                let endpos = text.len();
+                ranges.push((start, endpos, file));
+                first_file.get_or_insert(file);
+                let pages = slice.matches(PAGE).count();
+                if pages > 0 {
+                    match page_counts.iter_mut().find(|(f, _)| *f == file) {
+                        Some((_, count)) => *count += pages,
+                        None => page_counts.push((file, pages)),
+                    }
+                }
+                left_used += add;
                 line.at += end;
-                line.left -= used;
+                line.left -= add;
                 if line.at < line.text.len() {
                     self.rest.push_front(line);
                 }
@@ -215,22 +374,45 @@ impl Reading {
             }
             break;
         }
-        self.left -= used;
-        (!text.is_empty()).then_some(text)
+        if text.is_empty() {
+            return None;
+        }
+        self.left -= left_used;
+        let file = first_file.unwrap_or(0);
+        let from = self.pages.get(file).copied().unwrap_or(1);
+        let count = page_counts.iter().find(|(f, _)| *f == file).map(|(_, n)| *n).unwrap_or(0);
+        let to = from + count;
+        let mut page_restore = Vec::new();
+        for (f, pages) in &page_counts {
+            if let Some(page) = self.pages.get_mut(*f) {
+                page_restore.push((*f, *page));
+                *page += *pages;
+            }
+        }
+        Some(Piece { text, file, from, to, ranges, left_used, page_restore })
     }
 
     /// A text that was too much is to be read again.
-    pub fn again(&mut self, text: String) {
-        self.left += size(&text);
-        for line in text.split_inclusive('\n').rev() {
-            let n = size(line);
-            self.rest.push_front(Line { text: line.into(), at: 0, left: n });
+    pub fn again(&mut self, piece: Piece) {
+        let Piece { text, ranges, left_used, page_restore, .. } = piece;
+        self.left += left_used;
+        for (file, page) in page_restore.into_iter().rev() {
+            if let Some(p) = self.pages.get_mut(file) {
+                *p = page;
+            }
+        }
+        for (start, end, file) in ranges.into_iter().rev() {
+            let line = text[start..end].to_string();
+            let n = size(&line);
+            self.rest.push_front(Line { text: line, at: 0, left: n, file });
         }
     }
 
     /// About how many more texts there are.
     pub fn more(&self, most: i64) -> usize {
-        ((self.left + most - 1) / most).max(0) as usize
+        let label = if self.labeled { self.rest.front().map(|line| size(self.label(line.file))).unwrap_or(0) } else { 0 };
+        let room = (most - label).max(1);
+        ((self.left + room - 1) / room).max(0) as usize
     }
 }
 
