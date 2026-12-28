@@ -1027,6 +1027,11 @@ test('the Windows NInfer command copy is disabled while its read-only preview st
     await params.actions['params-copy'](btn());
     assert.equal(clipboardWrites.length, 1, 'NInfer outside Windows still copies the preview');
     assert.match(clipboardWrites[0], /^ninfer-serve\.exe /, 'the copied text is the command preview');
+    const sampling = () => (clipboardWrites.at(-1).match(/--(?:temperature|top-p|top-k|min-p|presence-penalty) \S+/g) || []).join(' ');
+    assert.equal(sampling(), '', 'what nobody set is left to NInfer');
+    await open(f2, { disk: launchFile(ID(f2), { engine: 'ninfer', tuning: { ninfer_temperature: '0', ninfer_top_k: 10 } }), current: { repo: REPO, file: f2, engine: 'ninfer', revision: REV } });
+    await params.actions['params-copy'](btn());
+    assert.equal(sampling(), '--temperature 0 --top-k 10', 'what is set goes with the start');
 
     // Another engine on Windows keeps its copy entry and action.
     clipboardWrites.length = 0;

@@ -948,11 +948,10 @@ function ninferPreview(v, name, extra, quote) {
   if (catOk('tuning.ninfer_reasoning_effort')) a.push('--default-reasoning-effort', word(v.ninfer_reasoning_effort, 'none'));
   if (catOk('tuning.parallel')) a.push('--max-concurrency', ringActive ? 1 : parallel);
   if (catOk('tuning.ninfer_max_shared_prefixes')) a.push('--max-shared-prefixes', ringActive ? 0 : num(v.ninfer_max_shared_prefixes, 7));
-  if (catOk('tuning.ninfer_presence_penalty')) a.push('--presence-penalty', word(v.ninfer_presence_penalty, '0'));
-  if (catOk('tuning.ninfer_temperature')) a.push('--temperature', word(v.ninfer_temperature, '0.8'));
-  if (catOk('tuning.ninfer_top_p')) a.push('--top-p', word(v.ninfer_top_p, '0.9'));
-  if (catOk('tuning.ninfer_top_k')) a.push('--top-k', num(v.ninfer_top_k, 20));
-  if (catOk('tuning.ninfer_min_p') && String(v.ninfer_min_p ?? '').trim() !== '') a.push('--min-p', word(v.ninfer_min_p, '0'));
+  // only what is set: NInfer has the values of each model itself
+  for (const [k, flag] of [['ninfer_presence_penalty', '--presence-penalty'], ['ninfer_temperature', '--temperature'], ['ninfer_top_p', '--top-p'], ['ninfer_top_k', '--top-k'], ['ninfer_min_p', '--min-p']]) {
+    if (catOk(`tuning.${k}`) && word(v[k], '')) a.push(flag, word(v[k], ''));
+  }
   if (v.ninfer_greedy === 'on' && catOk('tuning.ninfer_greedy')) a.push('--greedy');
   if (v.ninfer_structured_output === 'on' && catOk('tuning.ninfer_structured_output')) a.push('--structured-output');
   if (on(v.ninfer_derive_session_keys, true) && catOk('tuning.ninfer_derive_session_keys')) a.push('--derive-session-keys');

@@ -932,17 +932,18 @@ impl NinferAdapter {
         if caps.has("--max-shared-prefixes") {
             push!("--max-shared-prefixes", shared_prefixes);
         }
-        if caps.has("--presence-penalty") {
-            push!("--presence-penalty", decimal_word(t.ninfer_presence_penalty.as_deref(), 0.0));
+        // Only what the person has set: for a flag that is left out NInfer takes the value of the model itself, with thinking or without
+        if let Some(v) = t.ninfer_presence_penalty.as_deref().filter(|_| caps.has("--presence-penalty")) {
+            push!("--presence-penalty", decimal_word(Some(v), 0.0));
         }
-        if caps.has("--temperature") {
-            push!("--temperature", decimal_word(t.ninfer_temperature.as_deref(), 0.8));
+        if let Some(v) = t.ninfer_temperature.as_deref().filter(|_| caps.has("--temperature")) {
+            push!("--temperature", decimal_word(Some(v), 0.8));
         }
-        if caps.has("--top-p") {
-            push!("--top-p", decimal_word(t.ninfer_top_p.as_deref(), 0.9));
+        if let Some(v) = t.ninfer_top_p.as_deref().filter(|_| caps.has("--top-p")) {
+            push!("--top-p", decimal_word(Some(v), 0.9));
         }
-        if caps.has("--top-k") {
-            push!("--top-k", t.ninfer_top_k.unwrap_or(20));
+        if let Some(v) = t.ninfer_top_k.filter(|_| caps.has("--top-k")) {
+            push!("--top-k", v);
         }
         if let Some(v) = t.ninfer_min_p.as_deref() {
             if allow("--min-p") {
@@ -1284,6 +1285,23 @@ mod tests {
         assert!(!spec.args.iter().any(|a| a == "--auto-long-anchors"));
         assert_eq!(spec.args[spec.args.len() - 2..], ["--custom", "1"]);
         assert_eq!(spec.env.get("CUDA_DEVICE_ORDER").map(String::as_str), Some("PCI_BUS_ID"));
+    }
+
+    /// NInfer knows the values each model was made for. A default of ours would stand in their way.
+    #[test]
+    fn sampling_that_nobody_set_is_left_to_ninfer() {
+        let sampling = ["--temperature", "--top-p", "--top-k", "--presence-penalty", "--min-p"];
+        let args = |tuning: Tuning, caps: &Capabilities| {
+            NinferAdapter::new(Library::new(std::env::temp_dir())).launch_spec_with(&prepared_with(tuning, Vec::new()), &preset(PresetId::Balanced), caps, true, true, &mixed_hardware()).args
+        };
+        for caps in [full_caps(false), Capabilities::default()] {
+            let none = args(Tuning::default(), &caps);
+            assert!(none.iter().all(|a| !sampling.contains(&a.as_str())), "{none:?}");
+            // one that is set goes alone, and a zero is a value
+            let one = args(Tuning { ninfer_temperature: Some("0".into()), ..Default::default() }, &caps);
+            assert_eq!(value_after(&one, "--temperature").as_deref(), Some("0"));
+            assert_eq!(one.iter().filter(|a| sampling.contains(&a.as_str())).count(), 1, "{one:?}");
+        }
     }
 
     #[test]
