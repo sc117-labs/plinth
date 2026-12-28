@@ -705,3 +705,32 @@ test('a file that cannot be imported says why, adds nothing, and the note can be
   await act('chats-dismiss');
   assert.equal($('#chat-side-notes').textContent.trim(), '');
 });
+
+/* ---------- a reply without words ---------- */
+
+test('a reply that ended well without a word says so, with its thinking, and also after it is read again', async () => {
+  const tail = () => entry(1).querySelector('.msg-tail')?.textContent ?? null, NONE = 'The model returned no content.';
+  for (const [thinking, words] of [['', ''], ['Let me see.', ''], ['', ' \n']]) {
+    const c = await h.open([['q', 'old']]);
+    await act('chats-regenerate', button(1, 'chats-regenerate'));
+    fake.delta(c.id, words, { thinking });
+    h.flush();
+    assert.notEqual(tail(), NONE, 'not while it can still come');
+    fake.end(c.id);
+    await settle();
+    assert.equal(tail(), NONE);
+    assert.equal(entry(1).querySelector('.think-text')?.textContent ?? '', thinking);
+    await chats.load(S.chat);
+    await settle();
+    assert.equal(tail(), NONE);
+    assert.equal([...c.messages.values()].at(-1).content, words, 'what is saved is what came');
+  }
+  for (const [status, more, said] of [['done', { finish_reason: 'length' }, /limit/], ['stopped', {}, /[Ss]topped/], ['failed', {}, /failed/]]) {
+    const c = await h.open([['q', 'old']]);
+    await act('chats-regenerate', button(1, 'chats-regenerate'));
+    fake.end(c.id, status, more);
+    await settle();
+    assert.match(tail(), said);
+    assert.notEqual(tail(), NONE);
+  }
+});

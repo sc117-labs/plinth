@@ -158,6 +158,8 @@ p.chat-cloud, .chat-cloud > summary { display: flex; align-items: center; gap: v
 .chat-card > :is(.err-block, .notice, .chips) { flex: none; }
 .chat-app .notice { overflow-wrap: anywhere; }
 .chat-app .notice .grow { flex: 1; min-width: 0; display: grid; gap: var(--space-8); }
+.chat-app .notice summary { cursor: pointer; }
+.chat-app .notice pre { white-space: pre-wrap; font: var(--type-code); margin-top: var(--space-8); max-height: 10em; overflow: auto; }
 .chat-app .composer { flex: none; display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: end; }
 .chat-app .composer textarea { min-height: 60px; font: var(--type-body); }
 #chat-attach-area { flex: none; display: grid; gap: var(--space-8); }

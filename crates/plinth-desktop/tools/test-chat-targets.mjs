@@ -595,6 +595,18 @@ test('the running model that is chosen while the engine of another is looked up 
   assert.equal(c.target.model, TARGET(1).model);
 });
 
+test('a start that is refused for its settings says which one is wrong; the words of the backend are behind a press', async () => {
+  await open(TARGET(0));
+  const { instance_switch } = commands;
+  commands.instance_switch = () => { throw JSON.stringify({ code: 'params_file_invalid', params: { detail: 'D:\\\\deep\\\\<b>beta</b>.launch.json is not valid: context must be between 256 and 4194304 tokens' } }); };
+  try { await starting(1); await settle(); } finally { commands.instance_switch = instance_switch; }
+  const box = $('#chat-why'), details = box.querySelector('details');
+  assert.match(box.querySelector('span').textContent, /Beta-27B did not start\. The launch settings are not valid: Context length must be between 256 and 4194304\s*$/);
+  assert.match(details.querySelector('pre').textContent, /<b>beta<\/b>\.launch\.json is not valid/);
+  assert.equal(box.querySelector('b'), null);
+  assert.ok(buttons().includes('Try again'));
+});
+
 test('a start that fails says why in the conversation, and can be tried again', async () => {
   await open(TARGET(0));
   await starting(1);

@@ -226,16 +226,14 @@ pub async fn library_remove(app: A<'_>, req: RemoveReq) -> R<Value> {
 
 #[tauri::command]
 pub async fn pick_folder(handle: AppHandle) -> Option<String> {
-    use tauri_plugin_dialog::DialogExt;
-    handle.dialog().file().set_title(crate::i18n::tr("dialog.pick_folder", &[])).blocking_pick_folder().map(|p| p.to_string())
+    crate::file_window::file_window(&handle, crate::i18n::tr("dialog.pick_folder", &[])).blocking_pick_folder().map(|p| p.to_string())
 }
 
 /// Choose the PLE table file yourself (issue #62): the GGUF that holds `per_layer_token_embd.weight`,
 /// usually the last shard of a multi-shard model. The caller validates it before using it.
 #[tauri::command]
 pub async fn pick_ple_file(handle: AppHandle) -> Option<String> {
-    use tauri_plugin_dialog::DialogExt;
-    handle.dialog().file().set_title(crate::i18n::tr("dialog.pick_ple_file", &[])).add_filter(crate::i18n::tr("dialog.gguf_filter", &[]), &["gguf"]).blocking_pick_file().map(|p| p.to_string())
+    crate::file_window::file_window(&handle, crate::i18n::tr("dialog.pick_ple_file", &[])).add_filter(crate::i18n::tr("dialog.gguf_filter", &[]), &["gguf"]).blocking_pick_file().map(|p| p.to_string())
 }
 
 #[derive(Deserialize)]

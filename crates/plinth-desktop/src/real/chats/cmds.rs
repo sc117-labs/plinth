@@ -10,6 +10,7 @@ use super::{
     turn::{self, Ask, Op},
     Page, TEMPORARY_FROM,
 };
+use crate::file_window::file_window;
 use base64::prelude::{Engine, BASE64_STANDARD};
 use plinth_chatstore::{Conversation, ConversationId, Cursor, DeletionId, Error, MarkdownLabels, MessageId, NewConversation, Status, Target, TurnFile, MAX_TRANSFER_BYTES};
 use plinth_core::msg::{io_coded, Code, Coded};
@@ -17,7 +18,6 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{path::Path, sync::Arc};
 use tauri::{AppHandle, State, Webview};
-use tauri_plugin_dialog::DialogExt;
 
 type A<'a> = State<'a, Arc<App>>;
 type R<T> = Result<T, String>;
@@ -504,7 +504,7 @@ pub async fn chats_export(view: Webview, handle: AppHandle, app: A<'_>, req: Exp
     let name = format!("{}.{ext}", file_name(&title));
     let saved = tauri::async_runtime::spawn_blocking(move || {
         let tr = |key| crate::i18n::tr(key, &[]);
-        let Some(to) = handle.dialog().file().set_title(tr("dialog.export_chat")).set_file_name(name).add_filter(tr(filter), &[ext]).blocking_save_file().and_then(|p| p.into_path().ok()) else {
+        let Some(to) = file_window(&handle, tr("dialog.export_chat")).set_file_name(name).add_filter(tr(filter), &[ext]).blocking_save_file().and_then(|p| p.into_path().ok()) else {
             return Ok(None);
         };
         std::fs::write(&to, text).map_err(|e| io_coded(&to, &e)).map(|()| Some(to))
@@ -549,7 +549,7 @@ pub async fn chats_import(view: Webview, handle: AppHandle, app: A<'_>, req: Imp
     let ImportReq {} = req;
     let picked = tauri::async_runtime::spawn_blocking(move || {
         let tr = |key| crate::i18n::tr(key, &[]);
-        handle.dialog().file().set_title(tr("dialog.import_chat")).add_filter(tr("dialog.chat_filter"), &["json"]).blocking_pick_file().and_then(|p| p.into_path().ok())
+        file_window(&handle, tr("dialog.import_chat")).add_filter(tr("dialog.chat_filter"), &["json"]).blocking_pick_file().and_then(|p| p.into_path().ok())
     })
     .await
     .map_err(|e| e.to_string())?;

@@ -165,7 +165,8 @@ export function msgHtml(m, i, shell = false) {
   // what the person typed stays exactly what they typed
   if (m.role === 'user' && S.chat.editing && S.chat.editing.id === m.id) return editHtml(S.chat);
   if (m.role === 'user') return `${open}<span class="who">${t('chat.you')}</span><p>${esc(m.content)}</p>${attachmentsHtml(m)}${refused}</div>`;
-  const ended = m.cancelled ? t('chat.stopped') : m.interrupted ? `<span class="t-meta">${t('chats.cut_off')}</span>` : m.failed ? `<span class="t-meta">${t('chats.reply_failed')}</span>` : m.finish_reason === 'length' ? `<span class="t-meta">${t('chats.at_limit')}</span>` : '';
+  const ended = m.cancelled ? t('chat.stopped') : m.interrupted ? `<span class="t-meta">${t('chats.cut_off')}</span>` : m.failed ? `<span class="t-meta">${t('chats.reply_failed')}</span>` : m.finish_reason === 'length' ? `<span class="t-meta">${t('chats.at_limit')}</span>`
+    : m.status === 'done' && !live && !String(m.content || '').trim() ? `<span class="t-meta">${t('chats.no_words')}</span>` : '';
   const tail = live && !m.content ? '<span class="caret"></span>' : ended;
   return `${open}<span class="who">${esc(m.model || S.instance.name || t('common.models'))}</span>${thinkHtml(m, i, shell)}`
     + `<div class="md" data-keep>${shell ? '' : blocksOf(m).blocks.join('')}</div>${tail ? `<p class="msg-tail">${tail}</p>` : ''}${attachmentsHtml(m)}${refused}</div>`;
@@ -360,7 +361,9 @@ function hindranceHtml(c) {
       const { model, error } = c.launchError;
       if (error.downloading) return box(t('downloads.busy'), button('goto', t('common.downloads'), 'data-to="downloads"'), other);
       const issue = error.code ? launchIssue(error.coded || error) : null;
-      return box(`${th('chats.not_started', { model: model.name })} ${esc(issue ? issue.reason : error.message)}`, button('chat-start', t('chats.try_again'), `data-key="${esc(model.key)}"`), issue ? button(issue.action, esc(issue.label)) : '', other);
+      // what the engine or the file check said, in its own words: it can be long, and it has paths in it
+      const raw = issue?.raw.includes('\n') ? `</span><details><summary>${t('launchCheck.details')}</summary><pre dir="auto">${esc(issue.raw)}</pre></details><span>` : '';
+      return box(`${th('chats.not_started', { model: model.name })} ${esc(issue ? issue.reason : error.message)}${raw}`, button('chat-start', t('chats.try_again'), `data-key="${esc(model.key)}"`), issue ? button(issue.action, esc(issue.label)) : '', other);
     }
     case 'no-model': return targets.downloaded().length ? box(t('chats.nothing_runs'), other, add) : box(t('chats.no_model_at_all'), button('goto', t('chats.get_model'), 'data-to="models/find"'), add);
     case 'no-target': {

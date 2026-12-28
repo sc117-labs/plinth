@@ -535,7 +535,6 @@ const EXPORT_PATH_ENV: &str = "PLINTH_EXPORT_PATH";
 
 #[tauri::command]
 pub async fn metrics_export_csv(handle: AppHandle, app: A<'_>, req: HistReq) -> R<Value> {
-    use tauri_plugin_dialog::DialogExt;
     let (span, _) = range_of(&req.range)?;
     let Some(m) = service(app.inner()).await else {
         return Err(super::errors::err(Code::MonitorNoRecords, &[]));
@@ -552,7 +551,7 @@ pub async fn metrics_export_csv(handle: AppHandle, app: A<'_>, req: HistReq) -> 
         Some(p) => std::path::PathBuf::from(p),
         None => {
             let name = format!("plinth-requests-{}-{}.csv", req.range, chrono_stamp(to));
-            let pick = tauri::async_runtime::spawn_blocking(move || handle.dialog().file().set_title(crate::i18n::tr("dialog.export_requests", &[])).set_file_name(name).add_filter(crate::i18n::tr("dialog.csv_filter", &[]), &["csv"]).blocking_save_file())
+            let pick = tauri::async_runtime::spawn_blocking(move || crate::file_window::file_window(&handle, crate::i18n::tr("dialog.export_requests", &[])).set_file_name(name).add_filter(crate::i18n::tr("dialog.csv_filter", &[]), &["csv"]).blocking_save_file())
                 .await
                 .map_err(|e| e.to_string())?;
             let Some(p) = pick else { return Ok(json!({ "cancelled": true })) };

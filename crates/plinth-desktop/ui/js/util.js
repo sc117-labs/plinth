@@ -5,6 +5,8 @@ import { t, th, ta, lz, raw, msgText, msgParts, parseCoded, isEn, fmtNum as grou
 // Small DOM helpers and formatters shared by every screen.
 export const $ = (s, r = document) => r.querySelector(s);
 export const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+/** Parts with a dot between them. One that is empty, or ends in a dot because its own last word is missing, leaves no dot behind. */
+export const joined = (...parts) => parts.map((p) => String(p ?? '').replace(/[\s·]+$/, '')).filter(Boolean).join(' · ');
 export const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 /** The unified API address only while the gateway is listening: a leftover address from a failed bind can point at another program. */
 export const gatewayBase = (g) => (g?.listening && typeof g?.base_url === 'string' ? g.base_url : '');

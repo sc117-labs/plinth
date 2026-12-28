@@ -1973,8 +1973,7 @@ fn publish_staged_strata_after_test(
 }
 
 pub(super) fn pick_sample(handle: &AppHandle) -> Option<PathBuf> {
-    use tauri_plugin_dialog::DialogExt;
-    handle.dialog().file().set_title(crate::i18n::tr("dialog.pick_smoke_model", &[]))
+    crate::file_window::file_window(handle, crate::i18n::tr("dialog.pick_smoke_model", &[]))
         .add_filter(crate::i18n::tr("dialog.gguf_filter", &[]), &["gguf"])
         .blocking_pick_file()?.into_path().ok()
 }

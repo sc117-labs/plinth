@@ -9,6 +9,7 @@ pub mod app_id;
 pub mod audio_contract;
 mod custom_engine_binding_menu;
 mod custom_engine_preview;
+mod file_window;
 pub mod i18n;
 pub mod release;
 pub mod single_instance;

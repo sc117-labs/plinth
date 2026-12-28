@@ -12,7 +12,7 @@ import { S, cardOf, card, loadLibrary } from '../store.js';
 import { H, ask, exactIdOf, fitNow, fitText, rawDetails, extraRows, ensureModels, ensureMeta, settingsOf, saveProfile, profileNameProblem, PRESET_NAME } from '../hub.js';
 import { kvOptions as kvOptionsOf, basaltPreview, engineKvWord, notesHtml, kvAccepted, kvAcceptedOptions } from '../kv.js';
 import { api } from '../api.js';
-import { t, th, ta, raw } from '../i18n.js';
+import { paramsRule, t, th, ta, raw } from '../i18n.js';
 import { buildQueryValue, ninferDeviceBinding, ninferRingEnv, shellEnvPrefix } from '../ninfercmd.js';
 
 const el = () => $('[data-view=params]');
@@ -585,7 +585,7 @@ function fileProblem(e) {
   if (p.syntax) reason = t('params.invalid_json', { line: p.syntax[0], column: p.syntax[1] });
   else if (p.newerSchema) reason = t('params.newer_schema');
   else if (p.recoverable === false) reason = t('params.wrong_model');
-  else if (p.fingerprint) reason = t('params.invalid_values', { detail: reason.replace(/^is not valid: /, '') });
+  else if (p.fingerprint) reason = t('params.invalid_values', { detail: paramsRule(reason) || reason.replace(/^is not valid: /, '') });
   T.problem = { ...p, reason };
   T.path = T.problem.path || T.path;
   T.conflict = null;
