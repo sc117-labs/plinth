@@ -3834,6 +3834,7 @@
   "chats.doc_no_result": "有 {count} 格公式没有计算结果",
   "chats.doc_blank": "{name} 里没有文字",
   "chats.doc_again": "再选内容",
+  "chats.doc_pick_first": "选好后就能发送。",
   "chats.group_unsent": "未发送",
   "chats.group_temporary": "临时，不保存",
   "chats.group_pinned": "置顶",

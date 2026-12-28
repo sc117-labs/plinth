@@ -20,32 +20,57 @@ export function decode(bytes) {
   try { return as('gb18030', true); } catch { return as('utf-8'); }
 }
 
+/** What takes long is written as a generator that stops often. `now` runs it to its end; `slowly` lets the page go on every 40 ms, so that a
+ *  text of 32 MB does not keep it from answering. */
+function now(work) { for (;;) { const r = work.next(); if (r.done) return r.value; } }
+async function slowly(work) {
+  for (let since = performance.now(); ;) {
+    const r = work.next();
+    if (r.done) return r.value;
+    if (performance.now() - since > 40) { await new Promise((go) => setTimeout(go)); since = performance.now(); }
+  }
+}
+
+/** . ! ? ; and the same in Chinese: where a sentence ends. */
+const ENDS = new Set([0x2e, 0x21, 0x3f, 0x3b, 0x3002, 0xff01, 0xff1f, 0xff1b]);
 const TABLE = /^\s*\|.*\|\s*$/, RULE = /^\s*\|(\s*:?-+:?\s*\|)+\s*$/;
 /** Cuts a text at the ends of lines into `[{ head, text }]`, each of at most `most`. A piece that begins inside a table has the first row
  *  of that table as its `head`: without it nobody knows what the columns are. A line that is longer is cut after a sentence, or anywhere. */
-export function cut(text, most) {
+export const cut = (text, most) => now(cutting(text, most));
+function* cutting(text, most) {
   const out = [], lines = text.split('\n');
   let part = [], used = 0, head = '', mine = '';
   const close = () => { if (part.some((l) => l.trim())) out.push({ head: mine, text: part.join('\n').replace(/^\n+|\s+$/g, '') }); part = []; used = 0; };
   for (let i = 0; i < lines.length; i++) {
+    if (i % 500 === 499) yield;
     const line = lines[i], row = TABLE.test(line);
     if (!row) head = '';
-    let rest = line;
     // a heading goes with what follows it
     if (used > most / 2 && /^#{1,6}\s/.test(line)) close();
-    for (;;) {
-      const n = size(rest) + 1;
-      if (used && used + n > most) close();
+    // each character of a line is counted once, however long the line is
+    let at = 0, left = size(line) + 1;
+    while (left > most) {
+      if (used) close();
       if (!part.length) mine = head;
-      if (n <= most) { part.push(rest); used += n; break; }
-      let at = 0, end = 0;
-      for (let k = 0, m = 0; k < rest.length && m < most - 3; k++) { m += size(rest[k]); at = k + 1; if (/[.!?;\u3002\uff01\uff1f\uff1b]/.test(rest[k])) end = at; }
-      if (end > at / 2) at = end;
-      if (/[\udc00-\udfff]/.test(rest[at] || '')) at--;
-      part.push(rest.slice(0, at));
+      let to = at, end = 0, n = 0, upToEnd = 0;
+      while (to < line.length) {
+        const c = line.codePointAt(to), takes = c < 128 ? 1 : 3;
+        if (n + takes > most - 1) break;
+        n += takes;
+        to += c > 0xffff ? 2 : 1;
+        if (ENDS.has(c)) { end = to; upToEnd = n; }
+      }
+      if (upToEnd > n / 2) { to = end; n = upToEnd; }
+      part.push(line.slice(at, to));
       close();
-      rest = rest.slice(at);
+      yield;
+      at = to;
+      left -= n;
     }
+    if (used && used + left > most) close();
+    if (!part.length) mine = head;
+    part.push(at ? line.slice(at) : line);
+    used += left;
     if (row && !head && RULE.test(lines[i + 1] || '')) head = `${line}\n${lines[i + 1]}`;
   }
   close();
@@ -57,11 +82,21 @@ export function cut(text, most) {
  * `pieces` are what can be chosen: `{ n, name, k, of, hidden, head, text, size }`. `n` counts them from 1, and `k` of `of` says which piece of a
  * long sheet it is.
  */
-export function documentOf({ name, unit, parts, ...more }) {
+export const documentOf = (from) => now(making(from));
+/** The same without holding the page up, and ready to be searched. */
+export async function readDocument(from) {
+  const d = await slowly(making(from));
+  await slowly(preparing(d));
+  return d;
+}
+function* making({ name, unit, parts, ...more }) {
   const pieces = [];
   for (const p of parts) {
-    const whole = size(p.text), cuts = unit === 'text' || (unit === 'sheet' && whole > 2 * PIECE) ? cut(p.text, PIECE) : [{ head: '', text: p.text }];
-    cuts.forEach((c, i) => pieces.push({ n: pieces.length + 1, name: p.name || '', k: i + 1, of: cuts.length, hidden: !!p.hidden, ...c, size: size(c.head) + size(c.text) }));
+    const whole = size(p.text), cuts = unit === 'text' || (unit === 'sheet' && whole > 2 * PIECE) ? yield* cutting(p.text, PIECE) : [{ head: '', text: p.text }];
+    for (const [i, c] of cuts.entries()) {
+      pieces.push({ n: pieces.length + 1, name: p.name || '', k: i + 1, of: cuts.length, hidden: !!p.hidden, ...c, size: size(c.head) + size(c.text) });
+      if (i % 50 === 49) yield;
+    }
   }
   const text = parts.map((p) => p.text.replaceAll('\f', '\n')).join(unit === 'text' ? '\n' : '\n\n');
   return { ...more, name, unit, parts, pieces, text, size: size(text), blank: !text.trim() };
@@ -77,7 +112,7 @@ export const isKept = (a) => /;\s*plinth=kept\b/i.test(a?.mime || '');
 export function documentOfKept(a, text) {
   const unit = /;\s*unit=(page|slide|sheet)\b/.exec(a.mime)?.[1] || 'text';
   const parts = (unit === 'text' ? [text] : text.split('\f')).map((x) => ({ name: /^##? (.*)/.exec(x)?.[1] || '', text: x }));
-  return documentOf({ name: a.name.replace(/\.txt$/, ''), unit, parts, saved: true });
+  return readDocument({ name: a.name.replace(/\.txt$/, ''), unit, parts, saved: true });
 }
 
 /* ---------- finding ---------- */
@@ -109,11 +144,17 @@ function times(text, term) {
   return n;
 }
 
-/** The passages of a document: `{ id, piece, head, text, size }`. They are cut and prepared at the first question. */
+/** The passages of a document: `{ id, piece, head, text, size }`. They are cut and prepared once. */
 export function passages(d) {
-  d.passages ??= d.pieces.flatMap((piece) => cut(piece.text, PASSAGE).map((c) => ({ piece, head: c.head || piece.head, text: c.text })))
-    .map((p, id) => ({ ...p, id, size: size(p.head) + size(p.text), look: plain(p.text) }));
-  return d.passages;
+  return d.passages || now(preparing(d));
+}
+function* preparing(d) {
+  const all = [];
+  for (const piece of d.pieces) {
+    for (const c of cut(piece.text, PASSAGE)) all.push({ piece, id: all.length, head: c.head || piece.head, text: c.text, size: size(c.head || piece.head) + size(c.text), look: plain(c.text) });
+    yield;
+  }
+  return (d.passages = all);
 }
 /**
  * The passages with words of the question, best first: `[{ passage, score }]`, the score from 0 to 1 against the best one. BM25: a word counts

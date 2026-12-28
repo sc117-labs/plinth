@@ -2,7 +2,7 @@
 //   node tools/proof-chat-documents.mjs <output directory> [browser channel, default msedge]
 // The rules are in tools/test-chat-documents.mjs; how the page is served: ui-in-edge.mjs.
 import assert from 'node:assert/strict';
-import { mkdirSync } from 'node:fs';
+import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { openUi } from './ui-in-edge.mjs';
 
@@ -59,6 +59,11 @@ for (const l of ['zh-CN', 'en']) for (const v of ['light', 'dark']) {
   await page.evaluate(() => { const [id] = window.fake.running.keys(); window.fake.end(id, 'done'); });
   await page.waitForSelector('[data-action="chat-doc-again"]');
   await shot('8-sent');
+  await page.evaluate(() => window.fake.files.size); // the kept text was saved with the message
+  await page.click('[data-action="chat-doc-again"]');
+  await page.waitForSelector('#chat-docs .doc-panel');
+  await shot('8a-again');
+  await page.click('#chat-docs [data-action="chat-unattach"]');
   await page.locator('.ask-block [data-action="chats-edit"]').last().click({ force: true });
   await page.waitForSelector('#chat-edit');
   await page.locator('.editing [data-action="chat-attach"]').click();
@@ -99,4 +104,35 @@ await page.keyboard.press('Space');
 assert.deepEqual(await page.evaluate(() => [document.activeElement.dataset.n, document.querySelector('[data-doc-range]').value]), ['2', '1-3'], 'the row keeps the focus, and the numbers follow');
 u.done();
 await u.browser.close();
+
+/* ---------- a text file as large as one may be ---------- */
+const MB = 32_000_000, sentence = 'The quick brown fox signs the contract with Harbour Mills. ', times = [];
+for (const [name, unit] of [['one line', sentence], ['lines', `${sentence}\n`]]) {
+  const u = await begin('en'), { page } = u, big = resolve(out, 'long.txt');
+  writeFileSync(big, unit.repeat(Math.floor(MB / unit.length)));
+  await u.seed();
+  await page.evaluate(() => {
+    window.held = [];
+    new PerformanceObserver((l) => window.held.push(...l.getEntries().map((e) => [e.startTime, e.startTime + e.duration]))).observe({ type: 'longtask' });
+    document.querySelector('#chat-file').addEventListener('change', () => { window.since = performance.now(); }, true);
+  });
+  /** How long until `ready`, and the longest the page did not answer meanwhile. */
+  const measure = async (what, act, ready) => {
+    await page.evaluate(() => { window.held.length = 0; window.since = performance.now(); });
+    await act();
+    await page.waitForFunction(ready, null, { timeout: 120_000, polling: 20 });
+    const took = await page.evaluate(() => performance.now() - window.since);
+    await page.waitForTimeout(300);
+    times.push(`${name}, ${what}: ${Math.round(took)} ms, held up ${Math.round(await page.evaluate(() => Math.max(0, ...window.held.map(([from, to]) => to - Math.max(from, window.since)))))} ms at most`);
+  };
+  await measure('from choosing the file to the panel', () => page.setInputFiles('#chat-file', big), () => document.querySelector('.doc-panel'));
+  await measure('finding by a question', () => page.fill('#chat-in', 'What does the contract with Harbour Mills say?'), () => document.querySelector('.doc-words mark'));
+  await measure('choosing by hand', () => page.click('[data-doc-by][value="pick"]'), () => document.querySelectorAll('.doc-row').length > 100);
+  await page.fill('[data-doc-range]', '2-3');
+  await measure('sending a part, with all of it kept', () => page.click('#chat-send'), () => window.fake.calls.some(([c]) => c === 'chats_send'));
+  u.done();
+  await u.browser.close();
+  rmSync(big);
+}
+console.log(times.join('\n'));
 console.log(`ok: ${out}`);

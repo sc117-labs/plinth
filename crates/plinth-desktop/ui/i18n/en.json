@@ -3834,6 +3834,7 @@
   "chats.doc_no_result": "{count, plural, one {# formula has} other {# formulas have}} no result in the file",
   "chats.doc_blank": "There is no text in {name}",
   "chats.doc_again": "Choose again",
+  "chats.doc_pick_first": "You can send once something is chosen.",
   "chats.group_unsent": "Not sent",
   "chats.group_temporary": "Temporary, not saved",
   "chats.group_pinned": "Pinned",

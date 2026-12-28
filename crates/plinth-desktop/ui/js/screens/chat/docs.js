@@ -96,9 +96,11 @@ export function outgoing(holder) {
     if (!x || (x.how === 'whole' && a.url)) return [a]; // a text file goes as it is
     const part = file(words(x)[1], 'text/plain', words(x)[0]);
     if (x.how === 'whole' || x.d.saved) return [part];
-    const kept = file(`${x.d.name}.txt`, documents.keptMime(x.d), documents.keptText(x.d));
+    const name = `${x.d.name}.txt`, mime = documents.keptMime(x.d);
+    // a text file is there in this form already, and 32 MB take a second to write anew
+    const kept = a.url && !x.d.text.includes('\f') ? { kind: 'text', name, mime, size: a.size, url: a.url } : file(name, mime, documents.keptText(x.d));
     // the backend finds a file of an edit by what is in it, so there are never two with the same words
-    return kept.size > LIMIT || kept.url === part.url ? [part] : [kept, part];
+    return kept.size > LIMIT || kept.url.split(',')[1] === part.url.split(',')[1] ? [part] : [kept, part];
   });
   return Object.assign(files, { from: holder.attachments });
 }
@@ -152,7 +154,8 @@ function panelHtml(x) {
   if (x.by === 'pick') {
     const rows = d.pieces.slice(0, LISTED).map((p) => { const none = !p.text.trim(); return row(x, p.n, !!d.picked?.has(p.n), labelOf(d, d.unit === 'slide' ? { ...p, name: '' } : p), `${esc(none ? t('chats.doc_no_words') : first(p.text))}${hidden(p)}`, none ? ' disabled' : ''); });
     list = `<label class="doc-range"><input class="input" data-keep data-doc-range="${i}" id="chat-doc-range-${i}" inputmode="numeric" autocomplete="off" aria-label="${ta('chats.doc_range')}" placeholder="${ta('chats.doc_range_hint')}"><span class="t-meta">${t('chats.doc_or_press')}</span></label><ul class="doc-list" data-list="${i}">${rows.join('')}</ul>`;
-    if (d.pieces.length > LISTED) note = t('chats.doc_more', { count: d.pieces.length - LISTED });
+    if (!d.picked?.size) note = t('chats.doc_pick_first');
+    else if (d.pieces.length > LISTED) note = t('chats.doc_more', { count: d.pieces.length - LISTED });
   } else {
     const question = page.draft(x.holder);
     const chosen = new Set(x.list);
@@ -162,7 +165,7 @@ function panelHtml(x) {
   const what = x.by === 'find' || (d.unit === 'sheet' && d.pieces.length > d.parts.length) ? t('chats.doc_places', { count: x.list.length }) : t(COUNTS[d.unit], { count: x.by === 'pick' ? d.pieces.filter((p) => d.picked?.has(p.n)).length : 0 });
   const chosen = t(x.free == null ? 'chats.doc_chosen' : 'chats.doc_chosen_of', { what, tokens: about(x.how === 'whole' ? x.whole : x.cost), free: about(x.free ?? 0) });
   return `<div class="doc-panel" role="group" aria-label="${esc(d.name)}"><div class="doc-head">${glyph(d)}<div class="grow"><b title="${esc(d.name)}">${esc(d.name)}</b><span class="t-meta">${[head, ...flaws(d)].map(esc).join(' · ')}</span></div>${away(x)}</div>
-    <div class="seg" role="radiogroup" aria-label="${ta('chats.doc_how')}">${tab('pick', t({ page: 'chats.doc_pick_pages', slide: 'chats.doc_pick_slides', sheet: 'chats.doc_pick_sheets', text: 'chats.doc_pick_pieces' }[d.unit]))}${tab('find', t('chats.doc_find'))}</div>
+    <div class="seg" role="radiogroup" aria-label="${ta('chats.doc_how')}">${x.free == null || x.whole <= x.free ? tab('whole', t('chats.doc_whole')) : ''}${tab('pick', t({ page: 'chats.doc_pick_pages', slide: 'chats.doc_pick_slides', sheet: 'chats.doc_pick_sheets', text: 'chats.doc_pick_pieces' }[d.unit]))}${tab('find', t('chats.doc_find'))}</div>
     ${list}${note ? `<p class="t-meta">${note}</p>` : ''}
     <div class="doc-foot"><div class="grow"><span class="t-meta${over ? ' doc-over' : ''}" role="status">${chosen}${over ? ` · ${t('chats.doc_over')}` : ''}</span>${x.free == null ? '' : `<span class="bar"><i data-ms="--p: ${Math.min(1, x.cost / Math.max(1, x.free)).toFixed(2)}"></i></span>`}</div>${x.list.length || x.how === 'whole' ? button('chat-doc-view', i, t('chats.doc_view')) + (x.by === 'pick' ? button('chat-doc-done', i, t('chats.doc_use', { what }), 'btn-primary') : '') : ''}</div></div>`;
 }
@@ -215,7 +218,8 @@ export function onChange(e) {
   const f = e.target;
   if (f?.dataset?.docBy == null) return false;
   const { holder, d } = docAt(f, f.dataset.docBy);
-  if (d) { Object.assign(d, { by: f.value, closed: false }); page.changed(holder); }
+  // 'whole' is no choice that is kept: it is what happens as long as all of it fits
+  if (d) { Object.assign(d, { by: f.value === 'whole' ? null : f.value, closed: false }); page.changed(holder); }
   return true;
 }
 export const actions = {
@@ -261,7 +265,7 @@ export async function readOffice(name, url, onReader) {
     const r = await api.chatsReadOffice(reading, name, url.slice(url.indexOf(',') + 1));
     if (!r) throw new Error('stopped');
     const unit = /\.xls/i.test(name) ? 'sheet' : /\.p[po]/i.test(name) ? 'slide' : 'text';
-    const doc = documents.documentOf({ name, unit, parts: r.parts, incomplete: r.incomplete, no_result: r.no_result });
+    const doc = await documents.readDocument({ name, unit, parts: r.parts, incomplete: r.incomplete, no_result: r.no_result });
     if (doc.blank) throw Object.assign(new Error('no text'), { problem: { key: 'chats.doc_blank', params: { name } } });
     return doc;
   } catch (e) {
@@ -270,14 +274,17 @@ export async function readOffice(name, url, onReader) {
   } finally { onReader?.(null); }
 }
 /** A text file with its text. One in another encoding goes out in UTF-8: the model would get nonsense otherwise. */
-export function readText(a) {
-  const raw = atob(a.url.slice(a.url.indexOf(',') + 1)), bytes = Uint8Array.from(raw, (c) => c.charCodeAt(0)), text = documents.decode(bytes);
+export async function readText(a) {
+  const raw = atob(a.url.slice(a.url.indexOf(',') + 1)), bytes = new Uint8Array(raw.length);
+  for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+  const text = documents.decode(bytes);
   let again = null;
   try { new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch { again = dataUrl(text); }
-  return { ...a, ...again, doc: documents.documentOf({ name: a.name, unit: 'text', parts: [{ text }] }) };
+  return { ...a, ...again, doc: await documents.readDocument({ name: a.name, unit: 'text', parts: [{ text }] }) };
 }
-/** The document of which a message has a part, to choose from it once more. */
+/** The document of which a message has a part, to choose from it once more. Only a part went out before, so nothing is chosen for the user:
+ *  not all of it either, although it may fit now. */
 export async function again(v, a) {
   const buffer = await api.chatsFile(v.cid, a.hash);
-  return { kind: 'text', name: a.name, size: a.size, mime: '', doc: documents.documentOfKept(a, new TextDecoder().decode(buffer)) };
+  return { kind: 'text', name: a.name, size: a.size, mime: '', doc: Object.assign(await documents.documentOfKept(a, new TextDecoder().decode(buffer)), { by: 'pick' }) };
 }

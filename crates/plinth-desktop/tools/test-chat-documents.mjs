@@ -2,10 +2,11 @@
 // The first half is js/documents.js by itself, the second the real page on mini-dom.mjs. Run: node --test tools/test-chat-documents.mjs
 import assert from 'node:assert/strict';
 import { beforeEach, test } from 'node:test';
-import { chatPage } from './chat-harness.mjs';
+import { chatPage, TARGET } from './chat-harness.mjs';
 
 const h = await chatPage();
 const { S, chat, chats, fake, $, settle, act } = h;
+const targets = await h.load('screens/chat/targets.js'), CLOUD = { kind: 'service', service_id: 'ref-a', model: 'gpt-5-mini', instance_alias: null, host: 'api.example.com' };
 const D = await h.load('documents.js'), { size } = await h.load('chat-context.js');
 
 const text = (words, unit = 'text') => D.documentOf({ name: 'x', unit, parts: [].concat(words).map((x) => (x.text == null ? { text: x } : x)) });
@@ -16,6 +17,10 @@ test('a text is cut at the ends of lines, nothing is lost, and a table keeps its
   assert.ok(cuts.every((c) => size(c.text) <= 1200) && cuts.length > 3);
   assert.deepEqual(cuts.flatMap((c) => c.text.split('\n')).filter((l) => /^\| \d/.test(l)), rows);
   assert.deepEqual([cuts[0].head, cuts[1].head, cuts.at(-1).text.endsWith('after')], ['', '| a | b |\n| --- | --- |', true]);
+  // a line without an end takes as long as the same text in lines: it used to be counted again for every piece
+  const line = 'words of a line that has no end '.repeat(130_000), since = performance.now();
+  assert.equal(D.cut(line, 1200).map((c) => c.text).join('').replaceAll(' ', ''), line.replaceAll(' ', ''));
+  assert.ok(performance.now() - since < 2000, `${performance.now() - since} ms`);
   // one line without an end, with characters of two halves
   const long = D.cut('\u{1f642}\u5b57'.repeat(3000), 1200);
   assert.equal(long.map((c) => c.text).join(''), '\u{1f642}\u5b57'.repeat(3000));
@@ -33,9 +38,9 @@ test('pages are chosen by numbers', () => {
   assert.deepEqual(D.rangesOf([41, 42, 43, 58]), [[41, 43], [58, 58]]);
 });
 
-test('a document that is kept is found again with its sheets', () => {
+test('a document that is kept is found again with its sheets', async () => {
   const d = D.documentOf({ name: 'a.xlsx', unit: 'sheet', parts: [{ name: 'S 1', text: '## S 1\n\n| 1 |\n| --- |' }, { name: 'T', text: '## T' }] });
-  const back = D.documentOfKept({ name: 'a.xlsx.txt', mime: D.keptMime(d) }, D.keptText(d));
+  const back = await D.documentOfKept({ name: 'a.xlsx.txt', mime: D.keptMime(d) }, D.keptText(d));
   assert.deepEqual([back.name, back.unit, back.pieces.map((p) => p.name), back.text], ['a.xlsx', 'sheet', ['S 1', 'T'], d.text]);
   assert.ok(D.isKept({ mime: D.keptMime(d) }) && !D.isKept({ mime: 'text/plain' }));
 });
@@ -160,17 +165,61 @@ test('when sending fails the document is there again as it was chosen from', asy
   assert.match(docs(), /deposit is 900/);
 });
 
-test('the next question can choose from a document that was sent, without the file', async () => {
-  const c = await h.open([['q', 'a']]), hash = 'k'.repeat(64);
-  fake.files.set(hash, b64(SLIDES.map((s) => s.text).join('\f')));
-  [...c.messages.values()][0].files.push({ hash, name: 'talk.pptx.txt', mime: 'text/plain; unit=slide; plinth=kept', size: 9000 }, { hash: 'p'.repeat(64), name: 'talk.pptx slide 1.txt', mime: 'text/plain', size: 30 });
-  await chats.load(S.chat);
+/** What goes out for the next question about a document of which slide 1 was sent: nothing is chosen for the user, although all of it may fit now. */
+for (const [where, target, ctx] of [['a model of this PC that has room for all of it', TARGET, 262_144], ['a service, of which nobody knows how much it reads', CLOUD, 4096]]) {
+  test(`choosing again from a document that was sent: ${where}`, async () => {
+    S.instance.ctx = ctx;
+    fake.service = { baseUrl: 'https://api.example.com/v1', model: 'gpt-5-mini', keyRef: 'ref-a' };
+    await targets.readService();
+    const slides = Array.from({ length: 3 }, (_, i) => `## T${i + 1}\n\nmark-${i + 1}`), hash = 'k'.repeat(64), marks = (f) => f[2].match(/mark-\d/g);
+    for (const [choose, want] of [
+      [async () => {}, null],
+      [async () => { await act('chat-doc-row', button('chat-doc-row', '[data-n="2"]')); }, [['talk.pptx slide 2.txt', ['mark-2']]]],
+      [async () => { chat.onChange({ target: $('#chat-docs [data-doc-by][value="whole"]') }); await settle(); }, [['talk.pptx.txt', ['mark-1', 'mark-2', 'mark-3']]]],
+      [async () => { chat.onChange({ target: $('#chat-docs [data-doc-by][value="find"]') }); await type('and what is mark-3?'); }, [['talk.pptx slide 3.txt', ['mark-3']]]],
+    ]) {
+      fake.calls.length = 0;
+      const c = await h.open([['q', 'a']], { target });
+      fake.files.set(hash, b64(slides.join('\f')));
+      [...c.messages.values()][0].files.push({ hash, name: 'talk.pptx.txt', mime: 'text/plain; unit=slide; plinth=kept', size: 9000 }, { hash: 'p'.repeat(64), name: 'talk.pptx slide 1.txt', mime: 'text/plain', size: 30 });
+      await chats.load(S.chat);
+      await settle();
+      assert.equal($('.msg-attach').querySelectorAll('.attach-file').length, 1, 'what is only kept is not shown as sent');
+      await type('and what is next?');
+      await act('chat-doc-again');
+      assert.match(docs(), /You can send once something is chosen/);
+      assert.deepEqual([$('#chat-send').disabled, $('#chat-docs').querySelectorAll('[aria-checked="true"]').length, $('#chat-in').value], [true, 0, 'and what is next?']);
+      await choose();
+      await act('chat-send', $('#chat-send'));
+      if (!want) { assert.deepEqual([h.calls('chats_send').length, $('#chat-in').value], [0, 'and what is next?']); continue; }
+      // the files of this message only: what was sent before is in the conversation, and the page does not send it again
+      assert.deepEqual(sent().map((f) => [f[0], marks(f)]), want);
+      const [before] = [...c.messages.values()];
+      assert.deepEqual(before.files.map((f) => f.name), ['talk.pptx.txt', 'talk.pptx slide 1.txt']);
+      fake.end(S.chat.cid, 'done');
+      await settle();
+    }
+    S.instance.ctx = 4096;
+  });
+}
+
+test('a part can be given up for the whole again, as long as that fits', async () => {
+  fake.service = { baseUrl: 'https://api.example.com/v1', model: 'gpt-5-mini', keyRef: 'ref-a' };
+  await targets.readService();
+  await h.open([['q', 'a']], { target: CLOUD });
+  await attach('talk.pptx');
+  assert.match(docs(), /to api\.example\.com: all of it/);
+  await act('chat-doc-choose');
+  await act('chat-doc-row', button('chat-doc-row', '[data-n="2"]'));
+  chat.onChange({ target: $('#chat-docs [data-doc-by][value="whole"]') });
   await settle();
-  assert.equal($('.msg-attach').querySelectorAll('.attach-file').length, 1, 'what is only kept is not shown as sent');
-  await act('chat-doc-again');
-  await type('deposit');
-  await act('chat-send', $('#chat-send'));
-  assert.deepEqual(sent().map((f) => f[0]), ['talk.pptx slide 4.txt'], 'it is kept already');
+  assert.match(docs(), /to api\.example\.com: all of it/);
+  await h.say('go');
+  assert.deepEqual(sent().map((f) => f[0]), ['talk.pptx.txt']);
+  // where it does not fit there is no such button
+  await h.open([['q', 'a']]);
+  await attach('talk.pptx');
+  assert.equal($('#chat-docs [data-doc-by][value="whole"]'), null);
 });
 
 test('a file with a password is refused in words, and a reading can be stopped', async () => {
