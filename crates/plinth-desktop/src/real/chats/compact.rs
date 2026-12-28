@@ -100,7 +100,7 @@ impl Notes {
         if size(summary) <= self.room {
             return Ok(Some(summary.to_string()));
         }
-        if size(&all) >= self.parts.iter().map(|p| size(p)).sum() {
+        if size(&all) >= self.parts.iter().map(|p| size(p)).sum::<i64>() {
             return Err(NoSpace);
         }
         self.parts = notes;
