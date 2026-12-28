@@ -90,9 +90,9 @@ try {
   await page.waitForFunction(() => document.getElementById('chat-send')?.dataset.action === 'chat-send' && document.querySelectorAll('#chat-list .msg').length >= 2, null, { timeout: 240000 });
   await page.waitForTimeout(600);
   await shot('real-03-chat-switched-to-zh');
-  const chatTxt = await text('#chat-list'), stats = await text('#chat-stats');
+  const chatTxt = await text('#chat-list'), stats = await text('.reply-block.last .reply-stats'), send = await text('#chat-send');
   say('chat:', chatTxt.slice(0, 160), '|', stats);
-  check('the answer kept streaming across the language switch and the page words are Chinese', /速度|显存/.test(stats) && chatTxt.length > 30, stats);
+  check('the answer kept streaming across the language switch and the page words are Chinese', /发送/.test(send) && /token/.test(stats) && chatTxt.length > 30, `${send} | ${stats}`);
   await lang('en');
 
   // monitor in English with real data

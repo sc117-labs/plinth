@@ -92,11 +92,11 @@ try {
   });
   check('the segmented-control pill retargets with motion', !!segBefore && !!segAfter && segBefore.transform !== segAfter.transform && !/^0s/.test(segAfter.transition) && segAfter.checked === 'dark', JSON.stringify({ before: segBefore, after: segAfter }));
 
-  await go('#/chat');
-  await page.evaluate(() => { window.__opener = document.querySelector('.chat-stats button.hint'); });
-  await page.click('.chat-stats button.hint');
+  await go('#/downloads');
+  await page.evaluate(() => { window.__opener = document.querySelector('[data-view=downloads] button.hint'); });
+  await page.click('[data-view=downloads] button.hint');
   await page.waitForTimeout(350);
-  check('a term dialog opens from the chat hint', await page.evaluate(() => document.getElementById('dlg-term')?.open === true));
+  check('a term dialog opens from a hint', await page.evaluate(() => document.getElementById('dlg-term')?.open === true));
   await page.screenshot({ path: `${out}/dialog-open.png` });
   await page.keyboard.press('Escape');
   await page.waitForTimeout(900);

@@ -44,8 +44,6 @@ const rustList = (name) => {
 test('the page and the backend refuse at the same limits', () => {
   assert.equal(A.ATTACH.image_bytes, rustNum('MAX_IMAGE_BYTES'));
   assert.equal(A.ATTACH.text_bytes, rustNum('MAX_TEXT_FILE_BYTES'));
-  assert.equal(A.ATTACH.include_bytes, rustNum('MAX_TEXT_INCLUDED_BYTES'));
-  assert.equal(A.ATTACH.count, rustNum('MAX_MESSAGE_ATTACHMENTS'));
   // and the same lists decide what a file is
   assert.deepEqual([...A.IMAGE_EXT].sort(), rustList('IMAGE_EXTENSIONS'));
   assert.deepEqual([...A.TEXT_EXT].sort(), rustList('TEXT_EXTENSIONS'));
@@ -61,6 +59,7 @@ test('a file is a picture, text, or not sent in this stage', () => {
   assert.equal(A.kindOf('README.md', ''), 'text');
   assert.equal(A.kindOf('Makefile', ''), 'text');
   assert.equal(A.kindOf('notes', 'text/plain'), 'text');
+  assert.deepEqual(['text/plain; plinth=kept', 'Text/Plain;charset=utf-8', 'image/png; x=1'].map((m) => A.kindOf('notes', m)), ['text', 'text', 'image'], 'parameters do not change the type');
   // this stage does not send documents, archives, media or model files
   for (const n of ['scan.pdf', 'report.docx', 'sheet.xlsx', 'song.mp3', 'clip.mp4', 'data.zip', 'model.gguf', 'w.woff2', 'shot.ico']) {
     assert.equal(A.kindOf(n, 'text/plain'), null, `${n} must not ride in as text`);
@@ -83,7 +82,7 @@ test('a file over its limit is refused with its size and the limit', () => {
   assert.equal(img.params.limit, '10 MB');
   const doc = A.problemOf(file('huge.txt', 'text/plain', A.ATTACH.text_bytes + 1), { vision: false });
   assert.equal(doc.key, 'chat.attach_too_large');
-  assert.equal(doc.params.limit, '4.0 MB');
+  assert.equal(doc.params.limit, '32 MB');
   // at the limit itself it is fine
   assert.equal(A.problemOf(file('big.png', 'image/png', A.ATTACH.image_bytes), { vision: true }), null);
   assert.equal(A.problemOf(file('huge.txt', 'text/plain', A.ATTACH.text_bytes), { vision: false }), null);
@@ -104,32 +103,13 @@ test('a picture on a text-only model is refused with the sentence to switch mode
   assert.equal(A.problemOf(file('shot.png', 'image/png', 1000), { vision: true }), null);
 });
 
-test('the composer keeps a list, refuses a ninth file and removes by position', () => {
-  let list = [];
-  for (let i = 0; i < A.ATTACH.count; i++) {
-    const p = A.problemOf(file(`f${i}.txt`, 'text/plain', 1), { vision: false, count: list.length });
-    assert.equal(p, null, `file ${i}`);
-    list = A.addToList(list, { kind: 'text', name: `f${i}.txt`, size: 1, mime: 'text/plain', text: 'x' });
-  }
-  assert.equal(list.length, A.ATTACH.count);
-  const ninth = A.problemOf(file('more.txt', 'text/plain', 1), { vision: false, count: list.length });
-  assert.equal(ninth.key, 'chat.attach_too_many');
-  assert.equal(ninth.params.count, A.ATTACH.count);
-  assert.equal(A.addToList(list, { kind: 'text', name: 'more.txt' }).length, A.ATTACH.count, 'a full list does not grow');
-  const removed = A.removeAt(list, 2);
-  assert.equal(removed.length, A.ATTACH.count - 1);
-  assert.ok(!removed.some((a) => a.name === 'f2.txt'));
-  assert.equal(A.removeAt(list, 99).length, A.ATTACH.count, 'an index that is not there changes nothing');
-  assert.deepEqual(A.removeAt(undefined, 0), []);
+test('a file is taken off the list by its position', () => {
+  const list = ['a', 'b', 'c'];
+  assert.deepEqual([A.removeAt(list, 1), A.removeAt(list, 99), A.removeAt(undefined, 0)], [['a', 'c'], list, []]);
 });
 
-test('a picture keeps one data URL and a text file one string, and the wire value copies neither', () => {
+test('a picture is drawn from its one data URL', () => {
   const img = { kind: 'image', name: 'shot.png', size: 12, mime: 'image/png', url: 'data:image/png;base64,AAAA' };
-  const txt = { kind: 'text', name: 'a.txt', size: 3, mime: 'text/plain', text: 'abc' };
-  assert.deepEqual(A.wire(img), { kind: 'image', name: 'shot.png', size: 12, mime: 'image/png', url: 'data:image/png;base64,AAAA' });
-  assert.deepEqual(A.wire(txt), { kind: 'text', name: 'a.txt', size: 3, mime: 'text/plain', text: 'abc' });
-  // the wire object carries the same string, not a second buffer
-  assert.equal(A.wire(img).url, img.url);
   assert.equal(A.chipHtml(img, 0, h).match(/data:image\/png;base64,AAAA/g).length, 1, 'one copy in the chip');
   assert.equal(A.messageHtml(img, h).match(/data:image\/png;base64,AAAA/g).length, 1, 'one copy in the message');
 });
@@ -153,22 +133,6 @@ test('the chip shows a thumbnail or the file name and size, and its remove butto
   assert.match(nasty, /&lt;img src=x/);
 });
 
-test('a long text file says only its head was sent', () => {
-  const cut = { kind: 'text', name: 'big.log', size: A.ATTACH.include_bytes + 1, mime: '', text: 'x' };
-  assert.equal(A.isTruncated(cut), true);
-  I.setLanguage('en');
-  const chip = A.chipHtml(cut, 0, h);
-  assert.match(chip, /first 256 KB only/);
-  I.setLanguage('zh-CN');
-  assert.match(A.chipHtml(cut, 0, h), /只含前 256 KB/);
-  const whole = { kind: 'text', name: 'small.log', size: A.ATTACH.include_bytes, mime: '', text: 'x' };
-  assert.equal(A.isTruncated(whole), false);
-  assert.doesNotMatch(A.chipHtml(whole, 0, h), /只含前/);
-  // a message shows the same truth after sending
-  I.setLanguage('en');
-  assert.match(A.messageHtml(cut, h), /first 256 KB only/);
-});
-
 test('a size reads the way the rest of the app writes one', () => {
   assert.equal(A.sizeLabel(512), '512 B');
   assert.equal(A.sizeLabel(8192), '8.2 KB');
@@ -179,7 +143,7 @@ test('a size reads the way the rest of the app writes one', () => {
 });
 
 test('every sentence the composer can show exists in both languages', () => {
-  for (const k of ['chat.attach_a_file', 'chat.attach_remove_named', 'chat.attach_too_large', 'chat.attach_too_many', 'chat.attach_unsupported', 'chat.attach_read_failed', 'chat.attachment_truncated', 'chat.attachments', 'chat.drop_to_attach', 'chat.pictures_need_a_vision_model', 'msg.chat_attachment_count.what', 'msg.chat_attachment_count.why', 'msg.chat_attachment_size.what', 'msg.chat_attachment_size.why', 'msg.chat_attachment_type.what', 'msg.chat_attachment_type.why', 'msg.chat_vision_required.what', 'msg.chat_vision_required.why']) {
+  for (const k of ['chat.attach_a_file', 'chat.attach_remove_named', 'chat.attach_too_large', 'chat.attach_unsupported', 'chat.attach_read_failed', 'chat.attachments', 'chat.drop_to_attach', 'chat.pictures_need_a_vision_model', 'msg.chat_attachment_size.what', 'msg.chat_attachment_size.why', 'msg.chat_attachment_type.what', 'msg.chat_attachment_type.why', 'msg.chat_vision_required.what', 'msg.chat_vision_required.why']) {
     assert.equal(typeof zh[k], 'string', `zh-CN ${k}`);
     assert.equal(typeof en[k], 'string', `en ${k}`);
   }

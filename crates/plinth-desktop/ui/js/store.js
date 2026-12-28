@@ -15,8 +15,8 @@ export const S = {
   modelsFocus: null,      // a repo another screen asked the model page to open (the downloads rows' open model)
   partials: [],           // `.part.json` leftovers of runs that no longer exist (task_active, issue #130); files only
   planRead: null,         // a plan is reading a large model file: { file, part, parts, bytes_done, bytes_total, pct, message }
-  // `attachments` is what the composer has staged (see screens/chat.js), `caps` the running model's vision facts.
-  chat: { messages: [], busy: false, id: null, stats: null, early: [], attachments: [], caps: null, attachError: null },
+  // The conversation that is open (a view of screens/chat/chats.js, which replaces this one).
+  chat: { messages: [], busy: false, id: null, draft: '', attachments: [] },
   update: { state: 'idle' },   // the app's own update (settings screen, top bar chip)
   linux: null,                 // the Linux package update: { kind: 'appimage'|'deb'|'unmanaged', state, ... }
   gh: null,                    // GitHub device sign-in: { state, user_code, verification_uri, ... }
@@ -120,6 +120,42 @@ export async function loadLibrary() {
   if (await readLibrary()) notify('library');
 }
 
+const instancesScopeRoots = new WeakMap();
+let instancesScope = 0;
+
+const scopeRootOf = (i = S.instances) => instancesScopeRoots.get(i) || i.library || '';
+const setScopeRoot = (i, root) => {
+  if (root) instancesScopeRoots.set(i, root);
+  else instancesScopeRoots.delete(i);
+};
+
+/** The current library scope token: a switch or migration completion advances it, so earlier reads/actions cannot land. */
+export const instancesScopeToken = () => instancesScope;
+
+/**
+ * The active library changed: old rows, actions, logs and errors must not survive under the new library, and reads or
+ * operations started before this call must not write back. The next instances screen visit reads the new library.
+ */
+export function invalidateInstancesScope() {
+  instancesScope += 1;
+  instancesRead += 1;
+  const i = S.instances;
+  i.rows = [];
+  i.library = '';
+  i.routing = false;
+  i.routingSource = 'desktop';
+  i.refused = null;
+  i.migration = null;
+  i.loaded = false;
+  i.reading = false;
+  i.busy = null;
+  i.error = null;
+  i.opError = null;
+  i.logs = null;
+  setScopeRoot(i, S.settings?.library_root || '');
+  notify('instances');
+}
+
 export async function refresh(parts = ['instance', 'gateway', 'library', 'engines', 'engine_scan', 'settings']) {
   const jobs = {
     instance: async () => { const r = await api.status(); S.instance = r.instance; S.launchSpec = r.launch_spec; },
@@ -146,21 +182,33 @@ export async function refresh(parts = ['instance', 'gateway', 'library', 'engine
   if (unknown.length) console.warn(`refresh: no job for ${unknown.join(', ')} (skipped)`);
   if (!known.length) return;
   const oldRoot = S.settings?.library_root;
+  const scopeBefore = scopeRootOf();
+  if (scopeBefore && oldRoot && !sameLibrary(scopeBefore, oldRoot)) invalidateInstancesScope();
   await Promise.all(known.map((p) => jobs[p]()));
-  if (oldRoot && oldRoot !== S.settings?.library_root) await syncDownloads().catch(() => {});
+  const newRoot = S.settings?.library_root;
+  const scopeAfter = scopeRootOf();
+  if (scopeAfter && newRoot && !sameLibrary(scopeAfter, newRoot)) invalidateInstancesScope();
+  if (oldRoot && newRoot && !sameLibrary(oldRoot, newRoot)) await syncDownloads().catch(() => {});
   notify('refresh');
 }
+
+let instancesRead = 0;
 
 /**
  * The instance definitions of the library (`instances_list`): every record with its live state, the last exit and the
  * store's own notes, plus whether `/v1` routes them and which switch decided that, and what the eager migration did. A
  * failure is kept on the state (`error`), never thrown at the page that asked: the page words it and offers the next
- * step.
+ * step. Only the latest read may write back or finish loading: an older answer or error settling late is ignored.
  */
 export async function loadInstances() {
   const i = S.instances;
+  const scope = instancesScope;
+  const seq = ++instancesRead;
+  if (!instancesScopeRoots.has(i)) setScopeRoot(i, i.library || S.settings?.library_root || '');
+  i.reading = true;
   try {
     const r = await api.instancesList();
+    if (scope !== instancesScope || seq !== instancesRead) return i;
     i.rows = r?.instances || [];
     i.routing = !!r?.routing?.enabled;
     // Who decided it (`desktop` or `cli`, the CLI's own spelling of the switch): the page never calls an opt-in run
@@ -170,10 +218,13 @@ export async function loadInstances() {
     i.migration = r?.migration || null;
     i.library = r?.library || '';
     i.error = null;
+    setScopeRoot(i, i.library || S.settings?.library_root || '');
   } catch (e) {
+    if (scope !== instancesScope || seq !== instancesRead) return i;
     i.error = e?.coded || { code: null };
   }
   i.loaded = true;
+  i.reading = false;
   notify('instances');
   return i;
 }
@@ -182,10 +233,14 @@ export async function loadInstances() {
 export async function loadInstanceLogs(alias, lines = 0) {
   const logs = S.instances.logs;
   if (!logs || logs.alias !== alias) return null;
+  const scope = instancesScope;
+  const current = () => scope === instancesScope && S.instances.logs === logs;
   try {
     const r = await api.instanceLogs(alias, lines);
+    if (!current()) return S.instances.logs;
     S.instances.logs = { alias, loading: false, tail: r?.tail || '', run_dir: r?.run_dir || null, lines: r?.lines || 0, error: null };
   } catch (e) {
+    if (!current()) return S.instances.logs;
     S.instances.logs = { alias, loading: false, tail: '', run_dir: null, error: e?.coded || { code: null } };
   }
   notify('instlog');
@@ -646,25 +701,9 @@ function adoptTask(task_id) {
     .finally(() => { adopting = null; });
 }
 
-/** One chat event applied to the pending reply (see the listener in wire()): the error, the streamed thinking and
- * answer text, the speed figures and the end mark. `done` (or an error) releases `busy`. */
-export function applyChat(p) {
-  const c = S.chat;
-  const last = c.messages[c.messages.length - 1];
-  if (!last || last.role !== 'assistant' || p.id !== c.id || (last.requestId && (last.requestId !== p.id || last.done))) return;
-  if (p.error) { last.done = true; last.failed = true; c.error = p.error; c.busy = false; notify('chat'); return; }
-  // Counts on live events are chunks. Only final usage/timings are engine figures.
-  const stats = last.stats ||= {};
-  if ((p.thinking || p.delta) && stats.ttft_ms == null && Number.isFinite(p.elapsed_ms)) stats.ttft_ms = p.elapsed_ms;
-  for (const key of ['ttft_ms', 'total_tokens', 'completion_tokens', 'prompt_tokens', 'prefill_tps', 'decode_tps', 'tokens', 'tok_s', 'elapsed_ms', 'vram_mb']) {
-    if (Number.isFinite(p[key]) && p[key] >= 0) stats[key] = p[key];
-  }
-  if (p.thinking) last.thinking = (last.thinking || '') + p.thinking;
-  if (p.delta) last.content += p.delta;
-  if (p.tok_s) c.stats = { tok_s: p.tok_s, vram_mb: p.vram_mb, tokens: p.tokens, elapsed_ms: p.elapsed_ms };
-  if (p.done) { c.busy = false; last.done = true; if (p.cancelled) last.cancelled = true; }
-  notify('chat');
-}
+/** What the chat page does with the events of its conversations (screens/chat/chats.js). They are listened to all the time: a
+ *  reply goes on while another page is open. */
+export const chatEvents = { delta() {}, saved() {}, compact() {} };
 
 export async function wire() {
   // The settled gateway state (a real port or a coded failure) after the async start finishes: the page may have
@@ -747,15 +786,9 @@ export async function wire() {
   await listen('metrics://request', (p) => { S.mon.recent.push(p); if (S.mon.recent.length > 20) S.mon.recent.shift(); notify('mrequest'); });
   // A hidden window gets no samples; when it comes back, take the last 15 minutes again.
   document.addEventListener('visibilitychange', () => { S.mon.paused = document.hidden; if (!document.hidden) syncMonitor(); });
-  await listen('chat://delta', (p) => {
-    // The command returns the request id over the same bridge the events arrive on (issue #83): an early error or
-    // first chunk can beat it. Buffer those (by id) until send() learns the id, then replay them in order; an event
-    // for no pending request — a finished or cleared conversation (issue #83) — is dropped.
-    const c = S.chat;
-    if (c.summary) { c.summary.receive(p); return; }
-    if (p.id === c.id) return applyChat(p);
-    if (c.busy && p.id && !c.id) { (c.early ||= []).push(p); return; }
-  });
+  await listen('chat://delta', (p) => chatEvents.delta(p));
+  await listen('chats://saved', (p) => chatEvents.saved(p));
+  await listen('chats://compact', (p) => chatEvents.compact(p));
 }
 
 export async function init() {

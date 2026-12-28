@@ -12,7 +12,7 @@ import { S, cardOf, card, loadLibrary } from '../store.js';
 import { H, ask, exactIdOf, fitNow, fitText, rawDetails, extraRows, ensureModels, ensureMeta, settingsOf, saveProfile, profileNameProblem, PRESET_NAME } from '../hub.js';
 import { kvOptions as kvOptionsOf, basaltPreview, kvmemPreview, engineKvWord, notesHtml, kvAccepted, kvAcceptedOptions } from '../kv.js';
 import { api } from '../api.js';
-import { t, th, ta, raw } from '../i18n.js';
+import { paramsRule, t, th, ta, raw } from '../i18n.js';
 import { buildQueryValue, ninferDeviceBinding, ninferRingEnv, shellEnvPrefix } from '../ninfercmd.js';
 
 const el = () => $('[data-view=params]');
@@ -589,7 +589,7 @@ function fileProblem(e) {
   if (p.syntax) reason = t('params.invalid_json', { line: p.syntax[0], column: p.syntax[1] });
   else if (p.newerSchema) reason = t('params.newer_schema');
   else if (p.recoverable === false) reason = t('params.wrong_model');
-  else if (p.fingerprint) reason = t('params.invalid_values', { detail: reason.replace(/^is not valid: /, '') });
+  else if (p.fingerprint) reason = t('params.invalid_values', { detail: paramsRule(reason) || reason.replace(/^is not valid: /, '') });
   T.problem = { ...p, reason };
   T.path = T.problem.path || T.path;
   T.conflict = null;
@@ -910,10 +910,10 @@ const ropeFreqScale = (stated, target) => (stated / target).toFixed(6).replace(/
 function ninferPreview(v, name, extra, quote) {
   const preset = T.preset || 'balanced';
   const table = {
-    balanced: { ctx: 16384, kv: 16384, host: 3072, max: 12288 },
-    long_context: { ctx: 32768, kv: 16384, host: 4096, max: 16384 },
-    low_vram: { ctx: 8192, kv: 8192, host: 2048, max: 8192 },
-  }[preset] || { ctx: 16384, kv: 16384, host: 3072, max: 12288 };
+    balanced: { ctx: 16384, kv: 16384, host: 3072 },
+    long_context: { ctx: 32768, kv: 16384, host: 4096 },
+    low_vram: { ctx: 8192, kv: 8192, host: 2048 },
+  }[preset] || { ctx: 16384, kv: 16384, host: 3072 };
   const num = (x, fallback) => (x === '' || x == null || !Number.isFinite(Number(x)) ? fallback : Number(x));
   const word = (x, fallback) => String(x ?? '').trim() || String(fallback);
   const on = (x, fallback) => (x === 'on' ? true : x === 'off' ? false : fallback);
@@ -948,15 +948,14 @@ function ninferPreview(v, name, extra, quote) {
     if (catOk('tuning.ninfer_draft_tokens')) a.push('--draft-tokens', num(v.ninfer_draft_tokens, 1));
     if (catOk('tuning.ninfer_mtp_attention_window')) a.push('--mtp-attention-window', num(v.ninfer_mtp_attention_window, 8));
   }
-  if (catOk('tuning.ninfer_default_max_tokens')) a.push('--default-max-tokens', num(v.ninfer_default_max_tokens, table.max));
-  if (catOk('tuning.ninfer_reasoning_effort')) a.push('--default-reasoning-effort', word(v.ninfer_reasoning_effort, 'none'));
+  if (catOk('tuning.ninfer_default_max_tokens')) a.push('--default-max-tokens', num(v.ninfer_default_max_tokens, ctx));
+  if (catOk('tuning.ninfer_reasoning_effort') && word(v.ninfer_reasoning_effort, '')) a.push('--default-reasoning-effort', word(v.ninfer_reasoning_effort, ''));
   if (catOk('tuning.parallel')) a.push('--max-concurrency', ringActive ? 1 : parallel);
   if (catOk('tuning.ninfer_max_shared_prefixes')) a.push('--max-shared-prefixes', ringActive ? 0 : num(v.ninfer_max_shared_prefixes, 7));
-  if (catOk('tuning.ninfer_presence_penalty')) a.push('--presence-penalty', word(v.ninfer_presence_penalty, '0'));
-  if (catOk('tuning.ninfer_temperature')) a.push('--temperature', word(v.ninfer_temperature, '0.8'));
-  if (catOk('tuning.ninfer_top_p')) a.push('--top-p', word(v.ninfer_top_p, '0.9'));
-  if (catOk('tuning.ninfer_top_k')) a.push('--top-k', num(v.ninfer_top_k, 20));
-  if (catOk('tuning.ninfer_min_p') && String(v.ninfer_min_p ?? '').trim() !== '') a.push('--min-p', word(v.ninfer_min_p, '0'));
+  // only what is set: NInfer has the values of each model itself
+  for (const [k, flag] of [['ninfer_presence_penalty', '--presence-penalty'], ['ninfer_temperature', '--temperature'], ['ninfer_top_p', '--top-p'], ['ninfer_top_k', '--top-k'], ['ninfer_min_p', '--min-p']]) {
+    if (catOk(`tuning.${k}`) && num(word(v[k], ''), '') !== '') a.push(flag, word(v[k], ''));
+  }
   if (v.ninfer_greedy === 'on' && catOk('tuning.ninfer_greedy')) a.push('--greedy');
   if (v.ninfer_structured_output === 'on' && catOk('tuning.ninfer_structured_output')) a.push('--structured-output');
   if (on(v.ninfer_derive_session_keys, true) && catOk('tuning.ninfer_derive_session_keys')) a.push('--derive-session-keys');
@@ -966,7 +965,7 @@ function ninferPreview(v, name, extra, quote) {
     a.push('--auto-long-anchors');
     if (catOk('tuning.ninfer_long_anchor_spacing')) a.push('--long-anchor-spacing', num(v.ninfer_long_anchor_spacing, 0));
   }
-  if (catOk('tuning.ninfer_thinking_budget')) a.push('--default-thinking-budget', num(v.ninfer_thinking_budget, 600));
+  if (catOk('tuning.ninfer_thinking_budget') && num(v.ninfer_thinking_budget, '') !== '') a.push('--default-thinking-budget', num(v.ninfer_thinking_budget, ''));
   const visionOn = v.ninfer_vision !== 'off' && (v.ninfer_vision === 'on' || T.probe?.vision === true);
   if (visionOn && catOk('tuning.ninfer_vision')) {
     a.push('--vision');

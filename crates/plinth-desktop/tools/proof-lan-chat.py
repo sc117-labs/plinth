@@ -31,7 +31,7 @@ class Engine(SimpleHTTPRequestHandler):
         assert not any(h in self.headers for h in ['x-plinth-chat', 'cookie', 'authorization'])
         req = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
         requests.append(req)
-        summary = 'max_tokens' in req
+        summary = 'chat_template_kwargs' in req
         self.send_response(200)
         self.send_header('Content-Type', 'text/event-stream')
         self.end_headers()
@@ -163,15 +163,8 @@ def desktop(browser, url):
     p.goto(url)
     p.evaluate("""async () => {
       const handlers = {};
-      window.sent = [];
       window.__TAURI__ = { core: { invoke: async (cmd, args) => {
         if (cmd === 'firewall_check') return {checked:true, rule_exists:true};
-        if (cmd === 'chat_send') {
-          sent.push(args.req);
-          const id = 'fixture-' + sent.length;
-          handlers['chat://delta']({payload:{id, done:true, delta:'The project is called Polaris.', total_tokens:96}});
-          return id;
-        }
         return {};
       } }, event: {listen: async (name, fn) => { handlers[name] = fn; }} };
       const i = await import('/js/i18n.js');
@@ -179,34 +172,7 @@ def desktop(browser, url):
       i.setLanguage('en');
       const {S, wire} = await import('/js/store.js');
       await wire();
-      const chat = await import('/js/screens/chat.js');
-      S.instance = {state:'running', name:'Qwen4 (fixture)', alias:'fixture', ctx:1536};
-      S.settings = {};
-      S.chat.messages = ['Remember the project name, Polaris.', 'Got it.', 'What did we decide?', 'We chose Polaris.'].map((content,n) =>
-        ({content, role:n%2?'assistant':'user', done:true, stats:n===3?{total_tokens:1528}:null}));
-      document.querySelector('[data-view=chat]').hidden = false;
-      document.addEventListener('input', chat.onInput);
-      document.addEventListener('click', e => {
-        const b = e.target.closest('[data-action]');
-        if (b) chat.actions[b.dataset.action]?.(b);
-      });
-      chat.render();
     }""")
-    p.fill('#chat-in', 'How do you spell it?')
-    expect(p.locator('#chat-space')).to_contain_text('1528 / 1536')
-    expect(p.locator('#chat-space')).to_contain_text('8 left')
-    p.screenshot(path=out/'desktop-warning.png')
-    p.click('[data-action=chat-compact]')
-    expect(p.locator('#chat-in')).to_have_value('How do you spell it?')
-    expect(p.locator('#chat-list details')).to_have_count(1)
-    print('desktop after compaction', p.inner_text('#chat-space'), flush=True)
-    assert '≈' in p.inner_text('#chat-space') and '1528' not in p.inner_text('#chat-space')
-    expect(p.locator('#chat-list')).to_contain_text('1528')
-    p.screenshot(path=out/'desktop-compacted.png')
-    p.click('#chat-send')
-    assert p.evaluate('sent[1].messages.map(m=>m.role)') == ['system', 'user', 'assistant', 'user']
-    expect(p.locator('#chat-space')).to_contain_text('Context 96 / 1536 · 1440 left')
-    p.screenshot(path=out/'desktop-followup.png')
     copied = p.evaluate("""async () => {
       const {S} = await import('/js/store.js');
       const settings = await import('/js/screens/settings.js');

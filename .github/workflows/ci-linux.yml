@@ -72,10 +72,19 @@ jobs:
           PLINTH_TEST_PYTHON: ${{ steps.python.outputs.python-path }}
         run: cargo test -p plinth-core -p plinth-runtime -p plinth-engines -p plinth-cli -p plinth-hub --lib
 
+      # The saved conversations: temporary folders only, no desktop build, no network. `grep` fails the step when no test ran.
+      - name: Saved conversations tests (plinth-chatstore, Linux)
+        shell: bash
+        run: |
+          cargo test -p plinth-chatstore --lib 2>&1 | tee "$RUNNER_TEMP/chatstore.log"
+          grep -E 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/chatstore.log"
+
       - name: Engine preview CLI tests (no engine, model, network or real user folders, Linux)
         run: |
           cargo test -p plinth-cli --test engine_preview
           cargo test -p plinth-cli --test agent_cli only_the_removal_confirmation_and_bounded_preview_read_stdin
+          cargo test -p plinth-cli --bin plinth cli_dry_run_
+          cargo test -p plinth-cli --bin plinth engine_prepare_strata_note_
 
       - name: GGUF-only hub search contract test (no network, loopback fake)
         run: cargo test -p plinth-hub --test http cli_search_filters_non_gguf_hits_before_applying_the_requested_limit -- --exact

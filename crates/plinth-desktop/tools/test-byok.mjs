@@ -108,16 +108,14 @@ test('dismissal erases drafts and unavailable credentials never fall back to set
   assert.deepEqual(f.calls, ['get']);
 });
 
-test('the real bridge sends the four credential commands with the agreed payloads', async () => {
+test('the real bridge sends the three credential commands with the agreed payloads', async () => {
   assert.deepEqual(ipc, []);
   const req = { baseUrl: saved.baseUrl, model: saved.model, apiKey: fake, previousRef: null };
   await bridge.byok();
-  await bridge.checkByokTarget(saved.keyRef);
   await bridge.saveByok(req);
   await bridge.deleteByok(saved.keyRef);
   assert.deepEqual(ipc, [
     ['byok_get', {}],
-    ['byok_check_target', { req: { keyRef: saved.keyRef } }],
     ['byok_save', { req }],
     ['byok_delete', { req: { keyRef: saved.keyRef } }],
   ]);

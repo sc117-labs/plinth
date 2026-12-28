@@ -157,7 +157,7 @@ try {
       await page.click('[data-action="chat-send"]');
       await page.waitForFunction(() => document.getElementById('chat-send')?.dataset.action === 'chat-send' && document.querySelectorAll('#chat-list .msg').length >= 2, null, { timeout: 300000 });
       await shot('03-chat');
-      const chat = await page.evaluate(() => document.getElementById('chat-list').innerText + ' | ' + document.getElementById('chat-stats').innerText);
+      const chat = await page.evaluate(() => document.getElementById('chat-list').innerText + ' | ' + (document.querySelector('.reply-block.last .reply-stats')?.innerText || ''));
       say('chat:', chat.replace(/\s+/g, ' ').slice(0, 400));
       const reply = chat.replace(/\s+/g, ' ');
       check('one chat answered through the gateway', reply.length > 30 && !/出错|失败|error/i.test(reply.split('|')[0].slice(-80)), reply.slice(0, 200));

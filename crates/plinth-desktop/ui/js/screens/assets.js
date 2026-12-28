@@ -1,7 +1,7 @@
 // Downloaded models: what is on disk, where, whether its fingerprint is checked, and how much space is left.
 import { $, esc, ico, toast, go, tabBar, fmtGb, hint, applyVars, mediaLabel, openDlg, closeDlg, errorBlock, redrawKeepFocus, later, confirmDialog, ENGINE_NAME } from '../util.js';
 import { openLastGood, targetEngineFor } from '../lastgood.js';
-import { S, setCurrent, card, instanceBusy, isRunningSelection, serverLibraryRow, currentSaveMessage, realFileName } from '../store.js';
+import { S, setCurrent, card, instanceBusy, isRunningSelection, serverLibraryRow, currentSaveMessage, realFileName, sameSelection, buildKeyOf } from '../store.js';
 import { api } from '../api.js';
 import { searchFromLibrary } from './models.js';
 import { hfNotices } from './workspace.js';
@@ -30,7 +30,7 @@ const SHARD = /-(\d{5})-of-(\d{5})(?=\.[a-z0-9]+$)/i;
 
 /** The runnable entries of a row: one per model file, except a split, which is one entry (its first part, with the size
  *  of every part). A later part without its first part is not offered on its own: a start reads the first part. */
-function mainEntries(l) {
+export function mainEntries(l) {
   const all = mainFiles(l);
   const sizes = new Map();
   for (const f of all) {
@@ -535,6 +535,30 @@ export async function useFile(l, w, switching) {
     if (!revision && l.id !== `${l.repo}@main`) toast(t('models.selected_2', { name: l.name || l.repo, quant: quantOf(w.name) }), 'success');
     go('workspace');
   }
+}
+
+/** Starts one file of a library row, as the Studio would. The file that is selected there starts with the engine and the build that are
+ *  chosen for it; any other with the engine it is bound to, and never with the build of another model. A model that runs is stopped by the
+ *  backend first, and `ready` is waited for just before that. Resolves when it runs; the error is that of the start. */
+export async function startFile(l, file, ready = async () => {}) {
+  const revision = l.revision || null, library_id = revision ? null : (file.id || null);
+  if (!revision && !library_id) throw new Error(t('assets.row_not_identified'));
+  const before = S.current, same = (a, b) => a === b || sameSelection(a, b);
+  // the selection of another model would end a download
+  const free = () => { if (runActive(S.run)) throw Object.assign(new Error(t('downloads.busy')), { downloading: true }); };
+  free();
+  const selected = selectionMatches(l, file) ? before : null;
+  const engine = selected?.engine || await paramsEngineFor(l, file, revision, file.id || idOf(l.repo, file.name, revision));
+  const preset = S.settings?.presets?.[l.repo]?.[file.name] ?? null;
+  const profile = await defaultProfileFor(l.repo, file.name, engine, revision, library_id);
+  // the look for the engine can take seconds, and what was chosen in the Studio meanwhile counts
+  if (!same(S.current, before)) throw new Error(t('assets.changed'));
+  free();
+  const saved = await setCurrent(selected || { repo: l.repo, file: file.name, engine, ...(revision ? { revision } : { library_id }) }, { loadCard: false, report: false });
+  if (!saved.ok) throw new Error(currentSaveMessage(saved.error));
+  await ready();
+  if (!same(S.current, saved.selection)) throw new Error(t('assets.changed'));
+  await api.switchTo(l.repo, file.name, engine, preset, profile, revision, library_id, buildKeyOf(selected?.build) || null);
 }
 
 async function launchEngineFor(id) {

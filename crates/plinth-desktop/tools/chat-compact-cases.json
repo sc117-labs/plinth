@@ -1,0 +1,307 @@
+[
+ {
+  "name": "two exchanges fit one request",
+  "messages": [["user","question",1],["assistant","reply",1],["user","recent",1],["assistant","answer",1]],
+  "limit": 4096,
+  "draft": 0,
+  "answers": [["notes",1]],
+  "expect": { "summary": {"bytes":5,"sha256":"ab5aa97074c454a0632057e704220d9a6678fbf773a0a5806fc09b8173b07309"}, "requests": [
+   {"pass":1,"part":1,"parts":1,"bytes":32,"sha256":"94514875cfd24c43e3b955b1fbfc86b037ea61938817ebe7cef864ffb1ad8e9c"}] }
+ },
+ {
+  "name": "a long question of wide characters goes over many requests and passes",
+  "messages": [["user","旧🙂",4800],["assistant","first",1],["user","recent",1],["assistant","answer",1]],
+  "limit": 1536,
+  "draft": 5,
+  "answers": [["a",600],["merged",1]],
+  "expect": { "summary": {"bytes":13,"sha256":"1e22f9d8a0c5243b2d9b73ef606a41dc54483b30dce8e830c4a7563520239691"}, "requests": [
+   {"pass":1,"part":1,"parts":10,"bytes":3719,"sha256":"a4db4c79f99c809338772bbf3d3acfc5dd7a9d848a0d66be8f49a19fc4c8aa46"},
+   {"pass":1,"part":2,"parts":10,"bytes":3721,"sha256":"0e24cb50f44087aa1d11569ce1935d31581e5f753e3b846de877baec95a0db37"},
+   {"pass":1,"part":3,"parts":10,"bytes":3720,"sha256":"408333734f12478cbb1d4e26830368efa5cca1b1b2bd85987495f72fb12bb3bb"},
+   {"pass":1,"part":4,"parts":10,"bytes":3721,"sha256":"0e24cb50f44087aa1d11569ce1935d31581e5f753e3b846de877baec95a0db37"},
+   {"pass":1,"part":5,"parts":10,"bytes":3720,"sha256":"408333734f12478cbb1d4e26830368efa5cca1b1b2bd85987495f72fb12bb3bb"},
+   {"pass":1,"part":6,"parts":10,"bytes":3721,"sha256":"0e24cb50f44087aa1d11569ce1935d31581e5f753e3b846de877baec95a0db37"},
+   {"pass":1,"part":7,"parts":10,"bytes":3720,"sha256":"408333734f12478cbb1d4e26830368efa5cca1b1b2bd85987495f72fb12bb3bb"},
+   {"pass":1,"part":8,"parts":10,"bytes":3721,"sha256":"0e24cb50f44087aa1d11569ce1935d31581e5f753e3b846de877baec95a0db37"},
+   {"pass":1,"part":9,"parts":10,"bytes":3720,"sha256":"408333734f12478cbb1d4e26830368efa5cca1b1b2bd85987495f72fb12bb3bb"},
+   {"pass":1,"part":10,"parts":10,"bytes":141,"sha256":"6c26eb43d23f4df6c3fc1a314836a085208c3dffc3e48403608d38bba3711d67"},
+   {"pass":2,"part":1,"parts":2,"bytes":3005,"sha256":"107000358acff9cb08ac45a5d70e425f7d672a2b45996eeae2744c4a2dbeebbb"},
+   {"pass":2,"part":2,"parts":2,"bytes":3005,"sha256":"107000358acff9cb08ac45a5d70e425f7d672a2b45996eeae2744c4a2dbeebbb"}] }
+ },
+ {
+  "name": "notes that are there already come first",
+  "messages": [["system","earlier notes. ",40],["user","q1 ",100],["assistant","a1 ",200],["user","q2 ",10],["assistant","a2 ",10],["user","recent",1],["assistant","answer",1]],
+  "limit": 1536,
+  "draft": 12,
+  "answers": [["short",1]],
+  "expect": { "summary": {"bytes":5,"sha256":"f9b0078b5df596d2ea19010c001bbd009e651de2c57e8fb7e355f31eb9d3f739"}, "requests": [
+   {"pass":1,"part":1,"parts":1,"bytes":1607,"sha256":"7994289d84344fa8e83f170f8ca5f4775abbe6416d06bd3c9650ce687c900b13"}] }
+ },
+ {
+  "name": "small exchanges are packed as whole ones",
+  "messages": [["user","question 0 ",3],["assistant","reply 0 ",20],["user","question 1 ",4],["assistant","reply 1 ",19],["user","question 2 ",5],["assistant","reply 2 ",18],["user","question 3 ",6],["assistant","reply 3 ",17],["user","question 4 ",7],["assistant","reply 4 ",16],["user","question 5 ",8],["assistant","reply 5 ",15],["user","question 6 ",9],["assistant","reply 6 ",14],["user","question 7 ",10],["assistant","reply 7 ",13],["user","question 8 ",11],["assistant","reply 8 ",12],["user","question 9 ",12],["assistant","reply 9 ",11],["user","question 10 ",13],["assistant","reply 10 ",10],["user","question 11 ",14],["assistant","reply 11 ",9],["user","recent",1],["assistant","answer",1]],
+  "limit": 1024,
+  "draft": 0,
+  "answers": [["n",60],["m",30]],
+  "expect": { "summary": {"bytes":121,"sha256":"0485d18518663bc1ffd07c5b444782f29a174aeff9c8097428b52df6ee8908df"}, "requests": [
+   {"pass":1,"part":1,"parts":2,"bytes":1780,"sha256":"9bb96783d95bb61f8e21cf838cbe70f6720857479d32bbf02f5894948bf6da2e"},
+   {"pass":1,"part":2,"parts":2,"bytes":1008,"sha256":"6ab22ec0ec35b103a086b83c3cf9f915b562a1a6d15486ca93e60c3ea82936e7"}] }
+ },
+ {
+  "name": "an exchange that just fits is not cut",
+  "messages": [["user","x",3169],["assistant","y",1],["user","next",1],["assistant","z",1],["user","recent",1],["assistant","answer",1]],
+  "limit": 1536,
+  "draft": 0,
+  "answers": [["ok",1]],
+  "expect": { "summary": {"bytes":5,"sha256":"7e879ecf78f99ce3d0a751de209d3f72b9dcad18305ecb174a3d2fa94dab6d78"}, "requests": [
+   {"pass":1,"part":1,"parts":2,"bytes":3189,"sha256":"692a64f60bf3ac26e66e53e9f64ad84c99e7041b9ab35388e4874d27b7003af3"},
+   {"pass":1,"part":2,"parts":2,"bytes":24,"sha256":"043d2aa098fd2d8343810612b6d26f917fe6f2f5048d43067b2e703e1727275f"}] }
+ },
+ {
+  "name": "one letter more is",
+  "messages": [["user","x",3170],["assistant","y",1],["user","next",1],["assistant","z",1],["user","recent",1],["assistant","answer",1]],
+  "limit": 1536,
+  "draft": 0,
+  "answers": [["ok",1]],
+  "expect": { "summary": {"bytes":5,"sha256":"7e879ecf78f99ce3d0a751de209d3f72b9dcad18305ecb174a3d2fa94dab6d78"}, "requests": [
+   {"pass":1,"part":1,"parts":2,"bytes":3189,"sha256":"02b424ff82368b761ce7724c399a926d089a84dea0e96640477055b766182e59"},
+   {"pass":1,"part":2,"parts":2,"bytes":25,"sha256":"95630caf9d21552eba49031ad8b829489f4b3da5e62f46e5731e732c6ac1e07e"}] }
+ },
+ {
+  "name": "questions without an answer are parts of their own",
+  "messages": [["user","lost ",450],["user","lost too ",270],["assistant","late ",180],["assistant","and more ",90],["user","recent",1],["assistant","answer",1]],
+  "limit": 1536,
+  "draft": 3,
+  "answers": [["one",2]],
+  "expect": { "summary": {"bytes":20,"sha256":"32e0a30a724c8a4931a4731fece048e0d50ede6d23b910c8bac9abf4be59dd99"}, "requests": [
+   {"pass":1,"part":1,"parts":3,"bytes":2257,"sha256":"0361831befc02b57a226fdef6353c5c38e00de1846e65f4e86275833c5e81192"},
+   {"pass":1,"part":2,"parts":3,"bytes":3189,"sha256":"727fa8403441fe0eed34354015d7b87a3ecd065be46f2c2cbb290ff266fb0c6b"},
+   {"pass":1,"part":3,"parts":3,"bytes":982,"sha256":"0264a43a9087897d1e885f9dc22ad6c2c8074c8a2a5f177a253dc5f52297509c"}] }
+ },
+ {
+  "name": "white space around the notes does not count",
+  "messages": [["user","é",1500],["assistant","ß",10],["user","recent",1],["assistant","answer",1]],
+  "limit": 1536,
+  "draft": 0,
+  "answers": [["  ﻿ note \n",1]],
+  "expect": { "summary": {"bytes":13,"sha256":"9cb8a5578065cd5e9819b0457e6cf3fdfbcf351bdfd84378e1a386de95c327ec"}, "requests": [
+   {"pass":1,"part":1,"parts":2,"bytes":2128,"sha256":"7684c0828e56a7f0697592fe23d6fd47f5be0fb1788ba44b6ca60d31f09ed9de"},
+   {"pass":1,"part":2,"parts":2,"bytes":911,"sha256":"9515f255c70bed9017958a2fc05523b438a9789a51bdc32788263c9ce6c4d99d"}] }
+ },
+ {
+  "name": "notes that do not get shorter are given up",
+  "messages": [["user","word ",1800],["assistant","r",1],["user","recent",1],["assistant","answer",1]],
+  "limit": 1536,
+  "draft": 0,
+  "answers": [["b",3200]],
+  "expect": { "summary": null, "requests": [
+   {"pass":1,"part":1,"parts":3,"bytes":3189,"sha256":"471f716ecddf6fb33515ad77e60f6fe0030bb3ff5cc5174ca1bd44b5377def5b"},
+   {"pass":1,"part":2,"parts":3,"bytes":3189,"sha256":"b7334fe63104180bbc44e86c07ad48343cd8f9e0fa0b2870e7b58d7c13da6c6f"},
+   {"pass":1,"part":3,"parts":3,"bytes":2642,"sha256":"135ac198bb3c5039f544526f6bd87e8c3c82b773c5513f0ffcfbbf2c8592c5b0"}] }
+ },
+ {
+  "name": "and after six passes too",
+  "messages": [["user","w",9000],["assistant","r",1],["user","recent",1],["assistant","answer",1]],
+  "limit": 1536,
+  "draft": 2700,
+  "answers": [["b",3000],["b",2850],["b",2700],["b",2550],["b",2400],["b",2250],["b",2100]],
+  "expect": { "summary": null, "requests": [
+   {"pass":1,"part":1,"parts":3,"bytes":3189,"sha256":"6b570e6e4438fa28144fa2bf745c71f0146d0a499042bbc33f7ad65c3c778d5e"},
+   {"pass":1,"part":2,"parts":3,"bytes":3189,"sha256":"bd0264f2cf54e7a511a64f7cea4b69a5fe940d0537dfb6f3db02f0d3c5e94d17"},
+   {"pass":1,"part":3,"parts":3,"bytes":2642,"sha256":"9cee982bf45a682b3af10fed80c8a4af154ee8e88becec92b8f43fd69d219c51"},
+   {"pass":2,"part":1,"parts":3,"bytes":3001,"sha256":"ef4e6769c8d19fc704cfad2361d065778793cce85f0810ed9973d99aa1d78316"},
+   {"pass":2,"part":2,"parts":3,"bytes":3001,"sha256":"ef4e6769c8d19fc704cfad2361d065778793cce85f0810ed9973d99aa1d78316"},
+   {"pass":2,"part":3,"parts":3,"bytes":3001,"sha256":"ef4e6769c8d19fc704cfad2361d065778793cce85f0810ed9973d99aa1d78316"},
+   {"pass":3,"part":1,"parts":3,"bytes":2851,"sha256":"79e2e7fec6eba9105609cc64aa150bf60318ef7e710937786d8c9c282c64e603"},
+   {"pass":3,"part":2,"parts":3,"bytes":2851,"sha256":"79e2e7fec6eba9105609cc64aa150bf60318ef7e710937786d8c9c282c64e603"},
+   {"pass":3,"part":3,"parts":3,"bytes":2851,"sha256":"79e2e7fec6eba9105609cc64aa150bf60318ef7e710937786d8c9c282c64e603"},
+   {"pass":4,"part":1,"parts":3,"bytes":2701,"sha256":"5bbba3d8dd966a6f416337aa3355bdef0c356867df9575a894a690e926cdcf45"},
+   {"pass":4,"part":2,"parts":3,"bytes":2701,"sha256":"5bbba3d8dd966a6f416337aa3355bdef0c356867df9575a894a690e926cdcf45"},
+   {"pass":4,"part":3,"parts":3,"bytes":2701,"sha256":"5bbba3d8dd966a6f416337aa3355bdef0c356867df9575a894a690e926cdcf45"},
+   {"pass":5,"part":1,"parts":3,"bytes":2551,"sha256":"c0379152300cebdde696da515cc622851dee6aaddfa16f19c0d6c2b99deec73e"},
+   {"pass":5,"part":2,"parts":3,"bytes":2551,"sha256":"c0379152300cebdde696da515cc622851dee6aaddfa16f19c0d6c2b99deec73e"},
+   {"pass":5,"part":3,"parts":3,"bytes":2551,"sha256":"c0379152300cebdde696da515cc622851dee6aaddfa16f19c0d6c2b99deec73e"},
+   {"pass":6,"part":1,"parts":3,"bytes":2401,"sha256":"1f5508054b1a7663a0c2a9644b8733f7ca3373d6b568a419b52ae20801759726"},
+   {"pass":6,"part":2,"parts":3,"bytes":2401,"sha256":"1f5508054b1a7663a0c2a9644b8733f7ca3373d6b568a419b52ae20801759726"},
+   {"pass":6,"part":3,"parts":3,"bytes":2401,"sha256":"1f5508054b1a7663a0c2a9644b8733f7ca3373d6b568a419b52ae20801759726"}] }
+ },
+ {
+  "name": "any number of requests is made",
+  "messages": [["user","w",153100],["assistant","r",1],["user","recent",1],["assistant","answer",1]],
+  "limit": 1536,
+  "draft": 0,
+  "answers": [["b",1]],
+  "expect": { "summary": {"bytes":97,"sha256":"abe12917aaf6a870799503aa631e1a6c3a84a7403909a021d8b0395cfbb85f95"}, "requests": [
+   {"pass":1,"part":1,"parts":49,"bytes":3189,"sha256":"6b570e6e4438fa28144fa2bf745c71f0146d0a499042bbc33f7ad65c3c778d5e"},
+   {"pass":1,"part":2,"parts":49,"bytes":3189,"sha256":"bd0264f2cf54e7a511a64f7cea4b69a5fe940d0537dfb6f3db02f0d3c5e94d17"},
+   {"pass":1,"part":3,"parts":49,"bytes":3189,"sha256":"bd0264f2cf54e7a511a64f7cea4b69a5fe940d0537dfb6f3db02f0d3c5e94d17"},
+   {"pass":1,"part":4,"parts":49,"bytes":3189,"sha256":"bd0264f2cf54e7a511a64f7cea4b69a5fe940d0537dfb6f3db02f0d3c5e94d17"},
+   {"pass":1,"part":5,"parts":49,"bytes":3189,"sha256":"bd0264f2cf54e7a511a64f7cea4b69a5fe940d0537dfb6f3db02f0d3c5e94d17"},
+   {"pass":1,"part":6,"parts":49,"bytes":3189,"sha256":"bd0264f2cf54e7a511a64f7cea4b69a5fe940d0537dfb6f3db02f0d3c5e94d17"},
+   {"pass":1,"part":7,"parts":49,"bytes":3189,"sha256":"bd0264f2cf54e7a511a64f7cea4b69a5fe940d0537dfb6f3db02f0d3c5e94d17"},
+   {"pass":1,"part":8,"parts":49,"bytes":3189,"sha256":"bd0264f2cf54e7a511a64f7cea4b69a5fe940d0537dfb6f3db02f0d3c5e94d17"},
+   {"pass":1,"part":9,"parts":49,"bytes":3189,"sha256":"bd0264f2cf54e7a511a64f7cea4b69a5fe940d0537dfb6f3db02f0d3c5e94d17"},
+   {"pass":1,"part":10,"parts":49,"bytes":3189,"sha256":"bd0264f2cf54e7a511a64f7cea4b69a5fe940d0537dfb6f3db02f0d3c5e94d17"},
+   {"pass":1,"part":11,"parts":49,"bytes":3189,"sha256":"bd0264f2cf54e7a511a64f7cea4b69a5fe940d0537dfb6f3db02f0d3c5e94d17"},
+   {"pass":1,"part":12,"parts":49,"bytes":3189,"sha256":"bd0264f2cf54e7a511a64f7cea4b69a5fe940d0537dfb6f3db02f0d3c5e94d17"},
+   {"pass":1,"part":13,"parts":49,"bytes":3189,"sha256":"bd0264f2cf54e7a511a64f7cea4b69a5fe940d0537dfb6f3db02f0d3c5e94d17"},
+   {"pass":1,"part":14,"parts":49,"bytes":3189,"sha256":"bd0264f2cf54e7a511a64f7cea4b69a5fe940d0537dfb6f3db02f0d3c5e94d17"},
+   {"pass":1,"part":15,"parts":49,"bytes":3189,"sha256":"bd0264f2cf54e7a511a64f7cea4b69a5fe940d0537dfb6f3db02f0d3c5e94d17"},
+   {"pass":1,"part":16,"parts":49,"bytes":3189,"sha256":"bd0264f2cf54e7a511a64f7cea4b69a5fe940d0537dfb6f3db02f0d3c5e94d17"},
+   {"pass":1,"part":17,"parts":49,"bytes":3189,"sha256":"bd0264f2cf54e7a511a64f7cea4b69a5fe940d0537dfb6f3db02f0d3c5e94d17"},
+   {"pass":1,"part":18,"parts":49,"bytes":3189,"sha256":"bd0264f2cf54e7a511a64f7cea4b69a5fe940d0537dfb6f3db02f0d3c5e94d17"},
+   {"pass":1,"part":19,"parts":49,"bytes":3189,"sha256":"bd0264f2cf54e7a511a64f7cea4b69a5fe940d0537dfb6f3db02f0d3c5e94d17"},
+   {"pass":1,"part":20,"parts":49,"bytes":3189,"sha256":"bd0264f2cf54e7a511a64f7cea4b69a5fe940d0537dfb6f3db02f0d3c5e94d17"},
+   {"pass":1,"part":21,"parts":49,"bytes":3189,"sha256":"bd0264f2cf54e7a511a64f7cea4b69a5fe940d0537dfb6f3db02f0d3c5e94d17"},
+   {"pass":1,"part":22,"parts":49,"bytes":3189,"sha256":"bd0264f2cf54e7a511a64f7cea4b69a5fe940d0537dfb6f3db02f0d3c5e94d17"},
+   {"pass":1,"part":23,"parts":49,"bytes":3189,"sha256":"bd0264f2cf54e7a511a64f7cea4b69a5fe940d0537dfb6f3db02f0d3c5e94d17"},
+   {"pass":1,"part":24,"parts":49,"bytes":3189,"sha256":"bd0264f2cf54e7a511a64f7cea4b69a5fe940d0537dfb6f3db02f0d3c5e94d17"},
+   {"pass":1,"part":25,"parts":49,"bytes":3189,"sha256":"bd0264f2cf54e7a511a64f7cea4b69a5fe940d0537dfb6f3db02f0d3c5e94d17"},
+   {"pass":1,"part":26,"parts":49,"bytes":3189,"sha256":"bd0264f2cf54e7a511a64f7cea4b69a5fe940d0537dfb6f3db02f0d3c5e94d17"},
+   {"pass":1,"part":27,"parts":49,"bytes":3189,"sha256":"bd0264f2cf54e7a511a64f7cea4b69a5fe940d0537dfb6f3db02f0d3c5e94d17"},
+   {"pass":1,"part":28,"parts":49,"bytes":3189,"sha256":"bd0264f2cf54e7a511a64f7cea4b69a5fe940d0537dfb6f3db02f0d3c5e94d17"},
+   {"pass":1,"part":29,"parts":49,"bytes":3189,"sha256":"bd0264f2cf54e7a511a64f7cea4b69a5fe940d0537dfb6f3db02f0d3c5e94d17"},
+   {"pass":1,"part":30,"parts":49,"bytes":3189,"sha256":"bd0264f2cf54e7a511a64f7cea4b69a5fe940d0537dfb6f3db02f0d3c5e94d17"},
+   {"pass":1,"part":31,"parts":49,"bytes":3189,"sha256":"bd0264f2cf54e7a511a64f7cea4b69a5fe940d0537dfb6f3db02f0d3c5e94d17"},
+   {"pass":1,"part":32,"parts":49,"bytes":3189,"sha256":"bd0264f2cf54e7a511a64f7cea4b69a5fe940d0537dfb6f3db02f0d3c5e94d17"},
+   {"pass":1,"part":33,"parts":49,"bytes":3189,"sha256":"bd0264f2cf54e7a511a64f7cea4b69a5fe940d0537dfb6f3db02f0d3c5e94d17"},
+   {"pass":1,"part":34,"parts":49,"bytes":3189,"sha256":"bd0264f2cf54e7a511a64f7cea4b69a5fe940d0537dfb6f3db02f0d3c5e94d17"},
+   {"pass":1,"part":35,"parts":49,"bytes":3189,"sha256":"bd0264f2cf54e7a511a64f7cea4b69a5fe940d0537dfb6f3db02f0d3c5e94d17"},
+   {"pass":1,"part":36,"parts":49,"bytes":3189,"sha256":"bd0264f2cf54e7a511a64f7cea4b69a5fe940d0537dfb6f3db02f0d3c5e94d17"},
+   {"pass":1,"part":37,"parts":49,"bytes":3189,"sha256":"bd0264f2cf54e7a511a64f7cea4b69a5fe940d0537dfb6f3db02f0d3c5e94d17"},
+   {"pass":1,"part":38,"parts":49,"bytes":3189,"sha256":"bd0264f2cf54e7a511a64f7cea4b69a5fe940d0537dfb6f3db02f0d3c5e94d17"},
+   {"pass":1,"part":39,"parts":49,"bytes":3189,"sha256":"bd0264f2cf54e7a511a64f7cea4b69a5fe940d0537dfb6f3db02f0d3c5e94d17"},
+   {"pass":1,"part":40,"parts":49,"bytes":3189,"sha256":"bd0264f2cf54e7a511a64f7cea4b69a5fe940d0537dfb6f3db02f0d3c5e94d17"},
+   {"pass":1,"part":41,"parts":49,"bytes":3189,"sha256":"bd0264f2cf54e7a511a64f7cea4b69a5fe940d0537dfb6f3db02f0d3c5e94d17"},
+   {"pass":1,"part":42,"parts":49,"bytes":3189,"sha256":"bd0264f2cf54e7a511a64f7cea4b69a5fe940d0537dfb6f3db02f0d3c5e94d17"},
+   {"pass":1,"part":43,"parts":49,"bytes":3189,"sha256":"bd0264f2cf54e7a511a64f7cea4b69a5fe940d0537dfb6f3db02f0d3c5e94d17"},
+   {"pass":1,"part":44,"parts":49,"bytes":3189,"sha256":"bd0264f2cf54e7a511a64f7cea4b69a5fe940d0537dfb6f3db02f0d3c5e94d17"},
+   {"pass":1,"part":45,"parts":49,"bytes":3189,"sha256":"bd0264f2cf54e7a511a64f7cea4b69a5fe940d0537dfb6f3db02f0d3c5e94d17"},
+   {"pass":1,"part":46,"parts":49,"bytes":3189,"sha256":"bd0264f2cf54e7a511a64f7cea4b69a5fe940d0537dfb6f3db02f0d3c5e94d17"},
+   {"pass":1,"part":47,"parts":49,"bytes":3189,"sha256":"bd0264f2cf54e7a511a64f7cea4b69a5fe940d0537dfb6f3db02f0d3c5e94d17"},
+   {"pass":1,"part":48,"parts":49,"bytes":3189,"sha256":"bd0264f2cf54e7a511a64f7cea4b69a5fe940d0537dfb6f3db02f0d3c5e94d17"},
+   {"pass":1,"part":49,"parts":49,"bytes":48,"sha256":"79e4cacb794c3c1f489f58d69edce1501926879b66e43ad542726e24d111c1b4"}] }
+ },
+ {
+  "name": "a draft that leaves no room stops it at once",
+  "messages": [["user","q",50],["assistant","r",50],["user","recent",1],["assistant","answer",1]],
+  "limit": 1536,
+  "draft": 4200,
+  "answers": [["b",1]],
+  "expect": { "summary": null, "requests": [] }
+ },
+ {
+  "name": "a tiny context too",
+  "messages": [["user","q",50],["assistant","r",50],["user","recent",1],["assistant","answer",1]],
+  "limit": 390,
+  "draft": 0,
+  "answers": [["b",1]],
+  "expect": { "summary": null, "requests": [] }
+ },
+ {
+  "name": "notes may fill the room",
+  "messages": [["user","q",12000],["assistant","r",50],["user","recent",1],["assistant","answer",1]],
+  "limit": 1536,
+  "draft": 3105,
+  "answers": [["b",60],["c",10]],
+  "expect": { "summary": {"bytes":243,"sha256":"188127d3baeb3db2d7175a8165806df8e8a67673135e709aef762f230ec50620"}, "requests": [
+   {"pass":1,"part":1,"parts":4,"bytes":3189,"sha256":"4cec8eb3689018fe2f2966b44b750ff383820c23417c0184f884e7b1d2b3ef4e"},
+   {"pass":1,"part":2,"parts":4,"bytes":3189,"sha256":"0702b1b0e846351379770a20851d436ee39a532f9a8ac5560ff54ac3241b2bec"},
+   {"pass":1,"part":3,"parts":4,"bytes":3189,"sha256":"0702b1b0e846351379770a20851d436ee39a532f9a8ac5560ff54ac3241b2bec"},
+   {"pass":1,"part":4,"parts":4,"bytes":2502,"sha256":"6a7a2fbc61eb1d01c3f311d9ac1d81b4d7d2678b58e37b8b5ad92a2ea2ffd547"}] }
+ },
+ {
+  "name": "a little less room and they are summarized again",
+  "messages": [["user","q",12000],["assistant","r",50],["user","recent",1],["assistant","answer",1]],
+  "limit": 1536,
+  "draft": 3106,
+  "answers": [["b",60],["c",10]],
+  "expect": { "summary": {"bytes":10,"sha256":"d1616b874a96df2515da372a90bddc00792cbff027f5e097cafa31d3aea8b310"}, "requests": [
+   {"pass":1,"part":1,"parts":4,"bytes":3189,"sha256":"4cec8eb3689018fe2f2966b44b750ff383820c23417c0184f884e7b1d2b3ef4e"},
+   {"pass":1,"part":2,"parts":4,"bytes":3189,"sha256":"0702b1b0e846351379770a20851d436ee39a532f9a8ac5560ff54ac3241b2bec"},
+   {"pass":1,"part":3,"parts":4,"bytes":3189,"sha256":"0702b1b0e846351379770a20851d436ee39a532f9a8ac5560ff54ac3241b2bec"},
+   {"pass":1,"part":4,"parts":4,"bytes":2502,"sha256":"6a7a2fbc61eb1d01c3f311d9ac1d81b4d7d2678b58e37b8b5ad92a2ea2ffd547"},
+   {"pass":2,"part":1,"parts":1,"bytes":244,"sha256":"537c416536b57aa3c7e104eedceaa57879e336ff6a13af97773823c9f0c07237"}] }
+ },
+ {
+  "name": "an eighth of a context of 2048 stays free",
+  "messages": [["user","ü",2048],["assistant","r",1],["user","recent",1],["assistant","answer",1]],
+  "limit": 2048,
+  "draft": 0,
+  "answers": [["n",40]],
+  "expect": { "summary": {"bytes":81,"sha256":"b0f99dd4b08370842eeb96b9e5bb9ebcf1f8e15c01e3117304c7da265ebe9d21"}, "requests": [
+   {"pass":1,"part":1,"parts":2,"bytes":3024,"sha256":"6e096ffb172e66bc8a10cc4cd59aa7378112009eb70d3cecd182eb293eb86658"},
+   {"pass":1,"part":2,"parts":2,"bytes":1092,"sha256":"8af79030b09b48ca15e21099e326f945e557df266a1286bb53d348b5182574d8"}] }
+ },
+ {
+  "name": "an eighth of a context of 4096 stays free",
+  "messages": [["user","ü",4096],["assistant","r",1],["user","recent",1],["assistant","answer",1]],
+  "limit": 4096,
+  "draft": 0,
+  "answers": [["n",40]],
+  "expect": { "summary": {"bytes":81,"sha256":"b0f99dd4b08370842eeb96b9e5bb9ebcf1f8e15c01e3117304c7da265ebe9d21"}, "requests": [
+   {"pass":1,"part":1,"parts":2,"bytes":6608,"sha256":"9e4be60553b7bf14d74d078830ccb8f340e51e8b10363db82d951be6b1575dcb"},
+   {"pass":1,"part":2,"parts":2,"bytes":1604,"sha256":"6e8b603540ee2ff6551ba3272715de617ffffb14eae89b3aa39f3dfb1dff99b8"}] }
+ },
+ {
+  "name": "an eighth of a context of 8192 stays free",
+  "messages": [["user","ü",8192],["assistant","r",1],["user","recent",1],["assistant","answer",1]],
+  "limit": 8192,
+  "draft": 0,
+  "answers": [["n",40]],
+  "expect": { "summary": {"bytes":81,"sha256":"b0f99dd4b08370842eeb96b9e5bb9ebcf1f8e15c01e3117304c7da265ebe9d21"}, "requests": [
+   {"pass":1,"part":1,"parts":2,"bytes":13776,"sha256":"34d60b1bc1b74bbe9c13d4aa835ae7756dbb1084334d284ec05ad72c4b6c92c3"},
+   {"pass":1,"part":2,"parts":2,"bytes":2628,"sha256":"638294bc830ed72db6a1c18d95afd60c177b0dce4dcaf2a3f1235891d5e1b1ec"}] }
+ },
+ {
+  "name": "an eighth of a context of 262144 stays free",
+  "messages": [["user","ü",262144],["assistant","r",1],["user","recent",1],["assistant","answer",1]],
+  "limit": 262144,
+  "draft": 0,
+  "answers": [["n",80000],["m",10]],
+  "expect": { "summary": {"bytes":160001,"sha256":"ebd43919a6c5e36e524ce4fd67ccdd38f2eebfcf9913a1ffea2d223a6671f406"}, "requests": [
+   {"pass":1,"part":1,"parts":2,"bytes":458192,"sha256":"1c4c9b123f9b4ace2f1d5aadfa0935f7494d2768d342a5c7b105f92f51d4e134"},
+   {"pass":1,"part":2,"parts":2,"bytes":66116,"sha256":"ee865bd934be712db12e5fa21b8599a2ea088bfd294c39799529a344f2b8381e"}] }
+ },
+ {
+  "name": "what the engine counted decides how much fits",
+  "messages": [["user","word ",2400],["assistant","r",1],["user","recent",1],["assistant","answer",1,{"prompt_tokens":2700}]],
+  "limit": 2048,
+  "draft": 0,
+  "answers": [["n",40]],
+  "expect": { "summary": {"bytes":81,"sha256":"b0f99dd4b08370842eeb96b9e5bb9ebcf1f8e15c01e3117304c7da265ebe9d21"}, "requests": [
+   {"pass":1,"part":1,"parts":2,"bytes":6800,"sha256":"444a0da719edd5a0a8aff4f44362f0658a5ca1ebc2627ab588b7917c3d9980e8"},
+   {"pass":1,"part":2,"parts":2,"bytes":5220,"sha256":"4ecfdd55fe6d60b86bbf54870c7f6ce86cb315bb8288b159254b276e99d3152d"}] }
+ },
+ {
+  "name": "thinking is in the total and does not count",
+  "messages": [["user","word ",2400],["assistant","r",1],["user","recent",1],["assistant","answer",1,{"prompt_tokens":2700,"total_tokens":90000}]],
+  "limit": 2048,
+  "draft": 0,
+  "answers": [["n",40]],
+  "expect": { "summary": {"bytes":81,"sha256":"b0f99dd4b08370842eeb96b9e5bb9ebcf1f8e15c01e3117304c7da265ebe9d21"}, "requests": [
+   {"pass":1,"part":1,"parts":2,"bytes":6800,"sha256":"444a0da719edd5a0a8aff4f44362f0658a5ca1ebc2627ab588b7917c3d9980e8"},
+   {"pass":1,"part":2,"parts":2,"bytes":5220,"sha256":"4ecfdd55fe6d60b86bbf54870c7f6ce86cb315bb8288b159254b276e99d3152d"}] }
+ },
+ {
+  "name": "a short question says nothing about the model",
+  "messages": [["user","hi",1],["assistant","word ",2400,{"prompt_tokens":60}],["user","recent",1],["assistant","answer",1]],
+  "limit": 2048,
+  "draft": 0,
+  "answers": [["n",40]],
+  "expect": { "summary": {"bytes":122,"sha256":"f26c4346bcc63942212e187c3d25406b78e307fd97a1ef2e3434ed0c2856e076"}, "requests": [
+   {"pass":1,"part":1,"parts":3,"bytes":4533,"sha256":"d799244ef520630fec553a97836be765f5e297973ed7300cd851a4a51a300ef2"},
+   {"pass":1,"part":2,"parts":3,"bytes":4533,"sha256":"9cdbae16224684675aa355fb94c05b88e3622f4beaea37b01191b78cea0a1f8d"},
+   {"pass":1,"part":3,"parts":3,"bytes":2955,"sha256":"8a7673fe6e4de661f24e066d801ab04d75b30c3990a818ce2072d3bfaad8229e"}] }
+ },
+ {
+  "name": "a count without what was cached does not count in full",
+  "messages": [["user","word ",2400],["assistant","r",1],["user","recent",1],["assistant","answer",1,{"prompt_tokens":12}]],
+  "limit": 2048,
+  "draft": 0,
+  "answers": [["n",40]],
+  "expect": { "summary": {"bytes":81,"sha256":"b0f99dd4b08370842eeb96b9e5bb9ebcf1f8e15c01e3117304c7da265ebe9d21"}, "requests": [
+   {"pass":1,"part":1,"parts":2,"bytes":9066,"sha256":"04f9a770f0cd7b87b1e980e831c8fdcc2cf1785009ae2988f855ed0c0f948577"},
+   {"pass":1,"part":2,"parts":2,"bytes":2954,"sha256":"0debd88a6935bc4e7a979980e36254104c448453935612e91a5836cb82382185"}] }
+ }
+]

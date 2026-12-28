@@ -195,14 +195,17 @@ try {
     await settle();
 
     // 4. a switch: the knob has weight and settles
-    await go('#/chat');
-    const sw = await rect('.chat-opts .switch .track', 18);
-    await strip('switch', mode, { clip: sw, start: () => page.evaluate(() => document.querySelector('input[data-chat="thinking"]').click()), count: 10 });
-    await page.evaluate(() => document.querySelector('input[data-chat="thinking"]').click());
+    await go('#/settings');
+    const SWITCH = '[data-view="settings"] input[data-s="notifications"]';
+    await page.evaluate((s) => document.querySelector(s).scrollIntoView({ block: 'center' }), SWITCH);
+    const sw = await rect(`${SWITCH} + .track`, 18);
+    await strip('switch', mode, { clip: sw, start: () => page.evaluate((s) => document.querySelector(s).click(), SWITCH), count: 10 });
+    await page.evaluate((s) => document.querySelector(s).click(), SWITCH);
     await settle();
 
     // 5 + 6. a dialog opens and closes on the same path
-    await strip('dialog-open', mode, { start: () => page.evaluate(() => document.querySelector('.chat-stats button.hint').click()), count: 12, gap: 80 });
+    await go('#/downloads');
+    await strip('dialog-open', mode, { start: () => page.evaluate(() => document.querySelector('[data-view=downloads] button.hint').click()), count: 12, gap: 80 });
     await settle();
     const dlg = await rect('#dlg-term', 0);
     await strip('dialog-close', mode, { clip: dlg, start: () => page.keyboard.press('Escape'), count: 10 });

@@ -190,7 +190,7 @@ pub async fn start_instance(app: &AppHandle, mock: &Arc<Mock>, repo: &str, file:
     let port: u16 = if engine == "llama_cpp" { 18081 } else { 18082 };
     {
         let mut g = mock.inner.lock().unwrap();
-        g.instance = Instance { state: "starting", repo: repo.into(), name: name.clone(), file: file.into(), engine: engine.into(), port, pid: 0, vram_mb: 0, ram_mb: 0, ctx: 0, started_ms: 0, tok_s_hint: 0.0, message: m(Code::InstLoading) };
+        g.instance = Instance { state: "starting", repo: repo.into(), name: name.clone(), file: file.into(), engine: engine.into(), port, message: m(Code::InstLoading), ..Instance::stopped() };
     }
     mock.emit_instance(app);
     let ctx = preset["ctx"].as_u64().map(|c| c as u32).or(verdict.as_ref().map(|v| v.ctx)).unwrap_or(8192);
@@ -247,35 +247,3 @@ pub fn reply_text(model: &str, prompt: &str) -> String {
     let p: String = prompt.chars().take(40).collect();
     crate::i18n::tr("demo.reply", &[("model", json!(model)), ("prompt", json!(p))])
 }
-
-pub async fn run_chat(app: AppHandle, mock: Arc<Mock>, id: String, prompt: String) {
-    let (inst, ok) = {
-        let g = mock.inner.lock().unwrap();
-        (g.instance.clone(), g.instance.state == "running")
-    };
-    if !ok {
-        let _ = app.emit("chat://delta", json!({ "id": id, "delta": "", "done": true, "error": err_payload(&m(Code::NoModelRunning), &[("act.go_launch", "open_workspace")])["error"] }));
-        return;
-    }
-    let text = reply_text(&inst.name, &prompt);
-    let chars: Vec<char> = text.chars().collect();
-    let start = std::time::Instant::now();
-    let mut tokens = 0u32;
-    let per = (1000.0 / inst.tok_s_hint.max(1.0)) as u64;
-    // the command returns the stream id first; without this the first words arrive before the UI knows the id and are dropped
-    sleep(Duration::from_millis(120)).await;
-    for chunk in chars.chunks(3) {
-        if mock.inner.lock().unwrap().chat_cancel.remove(&id) {
-            let _ = app.emit("chat://delta", json!({ "id": id, "delta": "", "done": true, "cancelled": true, "tokens": tokens }));
-            return;
-        }
-        tokens += 2;
-        let el = start.elapsed().as_millis() as u64;
-        let _ = app.emit("chat://delta", json!({ "id": id, "delta": chunk.iter().collect::<String>(), "done": false, "tokens": tokens, "tok_s": tokens as f64 / (el.max(1) as f64 / 1000.0), "vram_mb": inst.vram_mb, "elapsed_ms": el }));
-        sleep(Duration::from_millis(per * 2)).await;
-    }
-    let el = start.elapsed().as_millis() as u64;
-    let _ = app.emit("chat://delta", json!({ "id": id, "delta": "", "done": true, "tokens": tokens, "tok_s": tokens as f64 / (el.max(1) as f64 / 1000.0), "vram_mb": inst.vram_mb, "elapsed_ms": el }));
-    mock.inner.lock().unwrap().requests += 1;
-}
-

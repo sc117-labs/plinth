@@ -1,0 +1,24 @@
+[package]
+name = "plinth-chatstore"
+description = "Plinth chat store: conversations, message branches and attachments in a local SQLite file"
+version.workspace = true
+edition.workspace = true
+# rusqlite 0.44 and the file lock of std need it; the desktop app, the only user of this crate, already needs more (Tauri)
+rust-version = "1.89"
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+base64.workspace = true
+hex.workspace = true
+log.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+# a number in the usage must come back from an export as the same number, to the last digit
+serde_json = { workspace = true, features = ["float_roundtrip"] }
+sha2.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

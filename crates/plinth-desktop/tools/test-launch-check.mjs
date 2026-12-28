@@ -183,13 +183,31 @@ test('flat coded launch failures keep the backend sentence and its next step', (
   const invalid = { code: 'params_file_invalid', params: { detail } };
   const issue = launchIssue(invalid);
   assert.equal(issue.action, 'open-params');
-  assert.match(issue.reason, /This launch file cannot be used: this model's launch file starts Strata; this start uses llama\.cpp\. Change the engine in Prepare or edit the file\./);
+  assert.match(issue.reason, /they are for Strata, and this start uses llama\.cpp$/);
   assert.doesNotMatch(issue.reason, /cause is unclear/i);
   assert.match(launchNotice(invalid), /this model(?:'|&#39;)s launch file starts Strata/);
   // The other flat Text codes routed to the parameter editor carry their detail/path too, not the unknown fallback.
   assert.match(launchIssue({ code: 'params_file_conflict', params: { path: 'C:/models/m.launch.json' } }).reason, /m\.launch\.json changed outside Plinth/);
   assert.match(launchIssue({ code: 'params_file_unwritable', params: { detail: 'permission denied' } }).reason, /permission denied/);
   assert.match(launchIssue({ code: 'invalid_preset', params: { detail: 'bad preset' } }).reason, /bad preset/);
+});
+
+test('a launch file that is refused is told in the language of the page: which value, what is allowed, and no path', () => {
+  const PATH = 'D:\\Plinth\\data\\params\\local\\Some-Model\\imported\\model.gguf.launch.json is not valid: ';
+  const said = (lang, detail) => { setLanguage(lang); return launchIssue({ code: 'params_file_invalid', params: { detail } }); };
+  const zh = said('zh-CN', `${PATH}context must be between 256 and 4194304 tokens`);
+  assert.equal(zh.reason, '启动参数不对：上下文长度要在 256 到 4194304 之间');
+  assert.match(zh.raw, /model\.gguf\.launch\.json is not valid: context must be/, 'the words of the backend are in the details');
+  assert.equal(said('en', `${PATH}threads must be between 1 and 1024`).reason, 'The launch settings are not valid: CPU threads must be between 1 and 1024');
+  assert.match(said('zh-CN', 'conversation_cache_mib must be between 0 and 1048576, or auto').reason, /要在 0 到 1048576 之间$/);
+  for (const detail of [`${PATH}the number of layers is not plausible`, `${PATH}ninfer_top_k must be between 0 and 100`, `${PATH}expected value at line 1 column 2`, undefined]) {
+    assert.equal(said('zh-CN', detail).reason, '这个模型的启动参数用不了，请到参数页检查');
+    assert.equal(msgText({ code: 'params_file_invalid', params: { detail } }), said('zh-CN', detail).reason, 'everywhere the same');
+  }
+  // the words are those of the backend
+  const rust = ['launchfile.rs', 'types.rs'].map((f) => readFileSync(new URL('../../plinth-engines/src/' + f, import.meta.url), 'utf8')).join();
+  for (const words of ['"context must be between 256 and 4194304 tokens"', 'format!("{name} must be between {lo} and {hi}")', '"conversation_cache_mib must be between']) assert.ok(rust.includes(words), words);
+  for (const name of ['batch', 'threads', 'parallel', 'ram_keep_gib', 'vram_reserve_mib', 'prefill', 'yarn_target']) assert.ok(rust.includes(`("${name}", self.${name},`), name);
 });
 
 test('an unready Basalt Python is explained in the start notice without suggesting a model download (#375)', () => {

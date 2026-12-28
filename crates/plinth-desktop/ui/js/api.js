@@ -35,13 +35,17 @@ async function call(cmd, req) {
 
 export const listen = (event, fn) => T.event.listen(event, (e) => fn(e.payload));
 
-// Even a failed readback can follow a successful mutation. Invalidate previews
-// before the operation and invalidate any selection started while it was pending.
+// A save or a removal is told twice, before and after, with the same `op`: who began it is known by that. The second event has what the
+// backend has saved as `profile` (null after a removal), or `failed`: then the write may have taken effect all the same.
 export const byokChanges = new EventTarget();
 async function mutateByok(cmd, req) {
-  byokChanges.dispatchEvent(new Event('change'));
-  try { return await call(cmd, req); }
-  finally { byokChanges.dispatchEvent(new Event('change')); }
+  const op = {}, tell = (more) => byokChanges.dispatchEvent(Object.assign(new Event('change'), { op }, more));
+  tell({ begins: true });
+  try {
+    const profile = await call(cmd, req);
+    tell({ profile: profile ?? null });
+    return profile;
+  } catch (e) { tell({ failed: true }); throw e; }
 }
 
 export const api = {
@@ -111,10 +115,6 @@ export const api = {
   audioHostStop: (req) => call('audio_host_stop', req),
   catalogRefresh: () => call('catalog_refresh'),
   byok: () => call('byok_get'),
-  prepareTurn: (keyRef, text) => call('byok_prepare_turn', { keyRef, text }),
-  reviewTurn: (id) => call('byok_review_turn', { id }),
-  cancelTurn: (id) => call('byok_cancel_turn', { id }),
-  checkByokTarget: (keyRef) => call('byok_check_target', { keyRef }),
   saveByok: (req) => mutateByok('byok_save', req),
   deleteByok: (keyRef) => mutateByok('byok_delete', { keyRef }),
   settings: () => call('settings_get'),
@@ -142,8 +142,37 @@ export const api = {
   instancesRestart: (alias) => call('instances_restart', { alias }),
   // What the composer may attach (issue #239): whether the running model can see, from the same facts the library card shows.
   chatCapabilities: () => call('chat_capabilities'),
-  chat: (messages, summary_tokens) => call('chat_send', { messages, summary_tokens }),
   chatCancel: (id) => call('chat_cancel', { id }),
+  // The saved conversations (README.md). The page names ids, versions, new words and files, and nothing else.
+  chatsStatus: (retry = false) => call('chats_status', retry ? { retry } : {}),
+  chatsCreate: (req) => call('chats_create', req),
+  chatsList: (after, limit) => call('chats_list', { ...(after ? { after } : {}), limit }),
+  chatsSearch: (query, after, limit) => call('chats_search', { query, ...(after ? { after } : {}), limit }),
+  chatsGet: (id) => call('chats_get', { id }),
+  chatsFile: (id, hash) => call('chats_file', { id, hash }),
+  chatsReadOffice: (reading, name, data) => call('chats_read_office', { reading, name, data }),
+  chatsStopReading: (reading) => call('chats_stop_reading', { reading }),
+  chatsRename: (id, title) => call('chats_rename', { id, title }),
+  chatsPin: (id, pinned) => call('chats_pin', { id, pinned }),
+  chatsSetTarget: (id, target) => call('chats_set_target', { id, target }),
+  chatsSetSettings: (id, settings) => call('chats_set_settings', { id, settings }),
+  chatsAssistants: () => call('chats_assistants', {}),
+  chatsSaveAssistants: (all) => call('chats_save_assistants', all),
+  chatsCover: (image) => call('chats_cover', { image }),
+  chatsDelete: (id) => call('chats_delete', { id }),
+  chatsUndoDelete: (id) => call('chats_undo_delete', { id }),
+  chatsSelect: (id, message) => call('chats_select', { id, message }),
+  chatsSend: (req) => call('chats_send', req),
+  chatsEdit: (req) => call('chats_edit', req),
+  chatsRegenerate: (req) => call('chats_regenerate', req),
+  chatsContinue: (req) => call('chats_continue', req),
+  chatsDeleteMessage: (id, message) => call('chats_delete_message', { id, message }),
+  chatsUndoDeleteMessage: (id, deletion) => call('chats_undo_delete_message', { id, deletion }),
+  chatsFork: (id, message, title) => call('chats_fork', { id, message, title }),
+  chatsModels: (key_ref) => call('chats_models', { key_ref }),
+  chatsExport: (id, format) => call('chats_export', { id, format }),
+  chatsImport: () => call('chats_import', {}),
+  chatsCompact: (req) => call('chats_compact', req),
   // updates, housekeeping, feedback
   updateStatus: () => call('update_status'),
   updateCheck: (manual = true) => call('update_check', { manual }),

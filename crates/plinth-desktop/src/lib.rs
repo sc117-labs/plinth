@@ -9,7 +9,9 @@ pub mod app_id;
 pub mod audio_contract;
 mod custom_engine_binding_menu;
 mod custom_engine_preview;
+mod file_window;
 pub mod i18n;
+pub mod office;
 pub mod release;
 pub mod single_instance;
 pub mod window_fit;
@@ -179,9 +181,7 @@ pub fn run() {
             cmds::model_settings_set,
             cmds::hub_call,
             cmds::logs_tail,
-            cmds::chat_send,
             cmds::chat_capabilities,
-            cmds::chat_cancel,
             mock_audio::audio_transcribe,
             mock_audio::audio_speech,
             mock_audio::audio_cancel,

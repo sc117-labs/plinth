@@ -82,3 +82,10 @@ test('policy off, a probe that could not tell, or no answer at all: nothing is s
   // only the backend's own `blocks_unsigned` decides: a bare state word is not a second opinion
   assert.equal(appControlNotice({ app_control: { state: 'on' } }), '', 'the flag the probe sets is the only signal');
 });
+
+test('parts with a dot between them leave none behind when one is missing', async () => {
+  const { joined } = await import(file('util.js'));
+  assert.equal(joined('Gateway online', 'Failed to start · '), 'Gateway online · Failed to start');
+  assert.equal(joined('Gateway online', 'Engine running · A · B :1'), 'Gateway online · Engine running · A · B :1');
+  assert.equal(joined('Gateway online', '', undefined, 'x'), 'Gateway online · x');
+});

@@ -18,6 +18,7 @@ use serde_json::Value;
 pub mod bridge;
 pub mod caps_shim;
 pub mod components;
+pub mod inkling_preview;
 pub mod package_host;
 pub mod package_policy;
 pub mod packages;
@@ -138,6 +139,17 @@ impl StrataAdapter {
 
     pub fn library(&self) -> &Library {
         &self.library
+    }
+
+    /// Read-only Inkling 2 preparation preview candidate (#389). It uses the existing
+    /// Strata surface but does not plan, install, start, update or alter the Qwen4 route;
+    /// unknown and conflicting manifests are returned explicitly, never guessed.
+    pub fn inkling_preparation_preview(
+        &self,
+        pack: &Path,
+        tokenizer_dir: Option<&Path>,
+    ) -> std::result::Result<inkling_preview::InklingPreparationLookup, inkling_preview::PreviewError> {
+        inkling_preview::inkling_preparation_preview(pack, tokenizer_dir)
     }
 
     /// Opt-in package inventory. The caller must supply the host trust and
@@ -1074,7 +1086,10 @@ const COMPONENT_MANIFEST: &str = "engine-component.json";
 pub(crate) struct EngineFolder {
     pub(crate) version: String,
     pub(crate) commit: Option<String>,
+    /// The first recognised backend, kept for existing callers and independent import records.
     pub(crate) backend: Backend,
+    /// Every backend family the verified manifest declares (a unified HIP archive lists several).
+    pub(crate) backends: Vec<Backend>,
     /// The executable the folder's own manifest (or legacy layout) names for Plinth's launch record.
     pub(crate) exe: String,
     /// The GGUF-route program when the package carries two separate programs (`strata[.exe]`); for a unified
@@ -1115,22 +1130,50 @@ impl std::fmt::Display for EngineProblem {
     }
 }
 
-fn component_backend(comp: &Value, build: &Value) -> Option<Backend> {
+/// Every backend family the manifest declares, in declaration order. Single-backend packages
+/// have one entry; a unified Windows HIP archive lists every gfx family its binaries cover.
+fn component_backends(comp: &Value, build: &Value) -> Vec<Backend> {
     let get = |key: &str| comp[key].as_str().or_else(|| build[key].as_str());
     let archs = comp["archs"].as_array().or_else(|| build["archs"].as_array());
     match get("backend") {
-        Some("cuda12") => Some(Backend::Cuda12),
-        Some("cuda13") => Some(Backend::Cuda13),
+        Some("cuda12") => vec![Backend::Cuda12],
+        Some("cuda13") => vec![Backend::Cuda13],
         Some("cuda") | None => {
             let cuda12 = get("variant") == Some("cuda12") || get("cuda").is_some_and(|v| v.starts_with("12"))
                 || archs.is_some_and(|a| a.iter().any(|v| matches!(v.as_str(), Some("sm_60" | "sm_61" | "sm_70"))));
-            Some(if cuda12 { Backend::Cuda12 } else { Backend::Cuda13 })
+            vec![if cuda12 { Backend::Cuda12 } else { Backend::Cuda13 }]
         }
         // Linux Strix Halo; by gfx1151 alone it would read as RDNA 3.
-        Some("hip") if get("variant") == Some("halo") => Some(Backend::HipIgpu),
-        Some("hip") => archs?.iter().filter_map(Value::as_str).find_map(Backend::hip_of_gfx),
-        Some("sycl") => Some(Backend::Sycl),
-        _ => None,
+        Some("hip") if get("variant") == Some("halo") => vec![Backend::HipIgpu],
+        Some("hip") => {
+            let mut out = Vec::new();
+            if let Some(archs) = archs {
+                for backend in archs.iter().filter_map(Value::as_str).filter_map(Backend::hip_of_gfx) {
+                    if !out.contains(&backend) {
+                        out.push(backend);
+                    }
+                }
+            }
+            out
+        }
+        Some("sycl") => vec![Backend::Sycl],
+        _ => Vec::new(),
+    }
+}
+
+fn component_backend(comp: &Value, build: &Value) -> Option<Backend> {
+    component_backends(comp, build).into_iter().next()
+}
+
+impl EngineFolder {
+    /// Whether the verified archive manifest declares `backend` among its gfx families.
+    pub(crate) fn declares_backend(&self, backend: Backend) -> bool {
+        self.backends.contains(&backend)
+    }
+
+    /// Declared backend labels in manifest order, for refusal messages.
+    pub(crate) fn backend_list(&self) -> String {
+        self.backends.iter().map(|b| b.label()).collect::<Vec<_>>().join(", ")
     }
 }
 
@@ -1406,8 +1449,10 @@ pub(crate) fn detect_engine_for_platform(dir: &Path, platform: &str) -> std::res
     let features = manifest_features(&comp)?;
     let min_runtime = manifest_min_runtime(&comp)?;
     let build: Value = std::fs::read(dir.join("BUILD.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
-    let backend = component_backend(&comp, &build)
-        .ok_or_else(|| EngineProblem::validation("its engine-component.json does not describe a backend or architecture Plinth recognises"))?;
+    let backends = component_backends(&comp, &build);
+    let Some(&backend) = backends.first() else {
+        return Err(EngineProblem::validation("its engine-component.json does not describe a backend or architecture Plinth recognises"));
+    };
     let q4_program = platform_exe(platform, "strata-q4-lite");
     let strata_program = platform_exe(platform, "strata");
     let find_exe = |stem: &str| -> std::result::Result<Option<String>, EngineProblem> {
@@ -1460,6 +1505,7 @@ pub(crate) fn detect_engine_for_platform(dir: &Path, platform: &str) -> std::res
             version,
             commit,
             backend,
+            backends,
             exe: q4_name,
             gguf_exe: Some(strata_name),
             shape: StrataPackageShape::Q4Lite,
@@ -1492,6 +1538,7 @@ pub(crate) fn detect_engine_for_platform(dir: &Path, platform: &str) -> std::res
         version,
         commit,
         backend,
+        backends,
         exe: ep.clone(),
         gguf_exe: Some(ep),
         shape: StrataPackageShape::Q4Lite,
@@ -1563,12 +1610,15 @@ pub(crate) fn detect_engine_upstream_checked(dir: &Path) -> std::result::Result<
         .to_string();
     let min_runtime = manifest_min_runtime(&comp)?;
     let build: Value = std::fs::read(dir.join("BUILD.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or(Value::Null);
-    let backend = component_backend(&comp, &build)
-        .ok_or_else(|| EngineProblem::validation("its engine-component.json does not describe a backend or architecture Plinth recognises"))?;
+    let backends = component_backends(&comp, &build);
+    let Some(&backend) = backends.first() else {
+        return Err(EngineProblem::validation("its engine-component.json does not describe a backend or architecture Plinth recognises"));
+    };
     Ok(EngineFolder {
         version,
         commit: build.get("commit").and_then(Value::as_str).map(str::to_string),
         backend,
+        backends,
         exe,
         gguf_exe: None,
         shape: StrataPackageShape::StrataEngine,
@@ -1604,25 +1654,40 @@ pub(crate) fn detect_engine_bare(dir: &Path) -> Option<EngineFolder> {
         _ => return None,
     }
     let archs: Vec<String> = build.get("archs").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
-    let backend = match (build.get("backend").and_then(Value::as_str), build.get("vision").and_then(Value::as_str)) {
-        (Some("cuda"), _) => match major {
-            Some(12) => Backend::Cuda12,
-            Some(13) => Backend::Cuda13,
-            _ => return None,
-        },
-        (_, Some(v)) if v.starts_with("gpu-cuda") => match v.rsplit("cuda").next().and_then(|s| s.parse::<u32>().ok()).or(major) {
-            Some(12) => Backend::Cuda12,
-            Some(13) => Backend::Cuda13,
-            _ => return None,
-        },
-        (Some("hip"), _) => archs.iter().find_map(|a| Backend::hip_of_gfx(a))?,
+    let (backend, backends) = match (build.get("backend").and_then(Value::as_str), build.get("vision").and_then(Value::as_str)) {
+        (Some("cuda"), _) => {
+            let b = match major {
+                Some(12) => Backend::Cuda12,
+                Some(13) => Backend::Cuda13,
+                _ => return None,
+            };
+            (b, vec![b])
+        }
+        (_, Some(v)) if v.starts_with("gpu-cuda") => {
+            let b = match v.rsplit("cuda").next().and_then(|s| s.parse::<u32>().ok()).or(major) {
+                Some(12) => Backend::Cuda12,
+                Some(13) => Backend::Cuda13,
+                _ => return None,
+            };
+            (b, vec![b])
+        }
+        (Some("hip"), _) => {
+            let mut list = Vec::new();
+            for b in archs.iter().filter_map(|a| Backend::hip_of_gfx(a)) {
+                if !list.contains(&b) {
+                    list.push(b);
+                }
+            }
+            let backend = *list.first()?;
+            (backend, list)
+        }
         _ => return None,
     };
-    let _ = &archs;
     Some(EngineFolder {
         commit: build.get("commit").and_then(Value::as_str).map(str::to_string),
         version,
         backend,
+        backends,
         exe: exe.into(),
         gguf_exe: None,
         shape: StrataPackageShape::StrataEngine,
@@ -1898,17 +1963,19 @@ impl EngineAdapter for StrataAdapter {
     }
 
     fn probe_model(&self, model: &ModelFiles, hw: &HardwareFacts) -> Support {
+        self.probe_model_with_cause(model, hw).0
+    }
+
+    fn probe_model_with_cause(&self, model: &ModelFiles, hw: &HardwareFacts) -> (Support, Option<plinth_core::msg::Code>) {
         let base = self.probe_support(hw);
         if qwen4::is_strata_native(model.first()) {
-            match qwen4::native_requirement(model) {
-                Ok(()) => qwen4::model_support(base, qwen4::native_warnings(model)),
-                Err(why) => Support { level: SupportLevel::Unsupported, reasons: vec![why.to_string()], warnings: qwen4::native_warnings(model) },
-            }
+            qwen4::native_probe(model, base)
         } else {
-            match qwen4::require_gguf("Strata", model) {
+            let support = match qwen4::require_gguf("Strata", model) {
                 Ok(()) => qwen4::gguf_support(&self.library, base, model, "Strata", qwen4::gguf_warnings("Strata", model)),
                 Err(why) => Support { level: SupportLevel::Unsupported, reasons: vec![why], warnings: Vec::new() },
-            }
+            };
+            (support, None)
         }
     }
 
@@ -3370,6 +3437,47 @@ mod tests {
     }
 
     #[test]
+    fn multi_family_hip_manifests_declare_every_gfx_family_without_changing_first() {
+        let t = tempfile::tempdir().unwrap();
+        let platform = host_manifest_platform().expect("host platform");
+        let dir = unified_fixture(&t.path().join("multi"), platform, "0.1.84", Some("0.1.84"));
+        let manifest = dir.join("engine-component.json");
+        let original: Value = serde_json::from_slice(&std::fs::read(&manifest).unwrap()).unwrap();
+        for (archs, first, declared) in [
+            (&["gfx1030", "gfx1201"][..], Backend::HipRdna2, vec![Backend::HipRdna2, Backend::HipRdna4]),
+            (&["gfx1201", "gfx1030"], Backend::HipRdna4, vec![Backend::HipRdna4, Backend::HipRdna2]),
+            (&["gfx1100", "gfx1030"], Backend::HipRdna3, vec![Backend::HipRdna3, Backend::HipRdna2]),
+            (&["gfx1200", "gfx1201", "gfx1200"], Backend::HipRdna4, vec![Backend::HipRdna4]),
+            (&["gfx1030", "gfx1100"], Backend::HipRdna2, vec![Backend::HipRdna2, Backend::HipRdna3]),
+        ] {
+            let mut m = original.clone();
+            m["archs"] = serde_json::json!(archs);
+            std::fs::write(&manifest, serde_json::to_vec_pretty(&m).unwrap()).unwrap();
+            let info = detect_engine_for_platform(&dir, platform).expect("manifest metadata is valid");
+            assert_eq!(info.backend, first, "{archs:?}");
+            assert_eq!(info.backends, declared, "{archs:?}");
+            for backend in [Backend::HipRdna2, Backend::HipRdna3, Backend::HipRdna4, Backend::Cuda13] {
+                assert_eq!(info.declares_backend(backend), declared.contains(&backend), "{archs:?} {backend:?}");
+            }
+        }
+        // Missing family and wrong backend are rejected by does-not-declare, never guessed.
+        let mut missing = original.clone();
+        missing["archs"] = serde_json::json!(["gfx1030", "gfx1100"]);
+        std::fs::write(&manifest, serde_json::to_vec_pretty(&missing).unwrap()).unwrap();
+        let info = detect_engine_for_platform(&dir, platform).unwrap();
+        assert!(!info.declares_backend(Backend::HipRdna4));
+        assert!(info.declares_backend(Backend::HipRdna2) && info.declares_backend(Backend::HipRdna3));
+        let mut wrong = original.clone();
+        wrong["backend"] = serde_json::json!("cuda");
+        wrong["variant"] = serde_json::json!("cuda13");
+        wrong["archs"] = serde_json::json!(["sm_89"]);
+        std::fs::write(&manifest, serde_json::to_vec_pretty(&wrong).unwrap()).unwrap();
+        let info = detect_engine_for_platform(&dir, platform).unwrap();
+        assert_eq!(info.declares_backend(Backend::Cuda13), true);
+        assert!(!info.declares_backend(Backend::HipRdna4));
+    }
+
+    #[test]
     fn gguf_spec_respects_drafting_off_and_raw_arguments() {
         let mut opts = LaunchOptions::default();
         opts.tuning.drafting = Some(Drafting::Off);
@@ -3677,6 +3785,37 @@ mod tests {
         // the plan does not refuse the model either (with no build installed it stops at that)
         let e = a.plan(&m, &LaunchOptions::default()).unwrap_err().to_string();
         assert!(!e.contains("only been verified"), "{e}");
+    }
+
+    #[test]
+    fn probe_model_with_cause_uses_one_native_probe_and_matches_probe_model() {
+        use plinth_core::msg::HasCode;
+        let t = tempfile::tempdir().unwrap();
+        let a = StrataAdapter::new(Library::new(t.path()));
+        let hw = HardwareFacts::default();
+        let pack = t.path().join("renamed.strata");
+        std::fs::write(&pack, b"pack").unwrap();
+        let m = qwen4::native_model(&pack).unwrap();
+        let expected = qwen4::native_requirement(&m).unwrap_err();
+        qwen4::NATIVE_REQUIREMENT_CALLS.with(|calls| calls.set(0));
+        let (support, cause) = a.probe_model_with_cause(&m, &hw);
+        assert_eq!(qwen4::NATIVE_REQUIREMENT_CALLS.with(|calls| calls.get()), 1, "one native_requirement probe yields both values");
+        assert_eq!(support.level, SupportLevel::Unsupported);
+        assert_eq!(cause, Some(expected.coded().code));
+        assert_eq!(support.reasons, vec![expected.to_string()], "support reason and cause code come from the same refusal");
+        assert_eq!(support, a.probe_model(&m, &hw), "existing probe_model answer is unchanged");
+        assert_eq!(support.warnings, qwen4::native_warnings(&m));
+
+        let gguf = ModelFiles {
+            name: "x".into(),
+            shards: vec![PathBuf::from("x.gguf")],
+            total_bytes: 1,
+            facts: crate::gguf::GgufFacts { architecture: Some("llama".into()), ..Default::default() },
+            companions: vec![],
+        };
+        let (gguf_support, gguf_cause) = a.probe_model_with_cause(&gguf, &hw);
+        assert_eq!(gguf_cause, None, "the GGUF route carries no native refusal code");
+        assert_eq!(gguf_support, a.probe_model(&gguf, &hw));
     }
 
     #[test]

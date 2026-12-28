@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
+import { demoChats } from './demo-chats.mjs';
 import { launch } from './drive.mjs';
 import { WORK } from './workdir.mjs';
 
@@ -140,7 +141,7 @@ for (const scale of process.argv.includes('--chat-only') ? [] : [1.5, 1]) {
   }
 }
 
-// A user click in the real composer exercises the mock's asynchronous chat://delta stream.
+// A user click in the real composer, with an answer that comes in pieces.
 const data = mkdtempSync(join(WORK, 'tmp', 'chat-'));
 writeFileSync(join(data, 'library.json'), JSON.stringify(library));
 writeFileSync(join(data, 'instance.json'), JSON.stringify({
@@ -152,6 +153,7 @@ try {
   const { page } = app;
   page.setDefaultTimeout(20000);
   await page.setViewportSize({ width: 860, height: 900 });
+  await demoChats(page);
   await page.click('#onb [data-step="chat"]');
   await page.waitForSelector('#chat-in.guide-target');
   assert.equal(await page.evaluate(() => window.__plinth.S.chat.messages.length), 0);

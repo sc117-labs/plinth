@@ -8,14 +8,15 @@
 //!   ([`crate::vision::MultimodalState`]) — a vision architecture with a projector beside its weights, or a
 //!   native pack whose engine reads pictures itself. On a text-only model the message is refused before it is
 //!   sent ([`Refusal::ImagesRefused`]), never silently dropped.
-//! * **Text files** (text, code, Markdown, and the web's own text formats) are sent as text with their name and
-//!   size; a part longer than [`MAX_TEXT_INCLUDED_BYTES`] is cut at a character boundary and says so.
+//! * **Text files** (text, code, Markdown, and the web's own text formats) are sent whole, as text with their name and
+//!   size. Whether that fits is a question of the context, which the page answers before anything is sent. A file that is
+//!   only kept with the message ([`is_kept`]) is not sent.
 //! * The request shapes are the ones the gateway already carries: OpenAI `content` parts (`text` and
 //!   `image_url`, a `data:` URL) for `/v1/chat/completions`, and Anthropic blocks (`text` and `image` with a
 //!   base64 `source`) for `/v1/messages`. The gateway's Anthropic translation turns the second into the first,
 //!   so both end up in front of the engine in the shape llama.cpp reads.
 //!
-//! PDF and Office parsing is deliberately not here: this stage reads text files only.
+//! PDF and Office files come here as the text that was taken out of them, under a name that says so (`report.pdf.txt`).
 
 use std::path::Path;
 
@@ -26,12 +27,21 @@ use crate::vision::{MultimodalState, VisionKind};
 
 /// The largest picture accepted: the bytes on disk, which is also what the base64 payload is measured against.
 pub const MAX_IMAGE_BYTES: u64 = 10_000_000;
-/// The largest text file accepted. Longer files are refused with a clear size message instead of being sent.
-pub const MAX_TEXT_FILE_BYTES: u64 = 4_000_000;
-/// How much of a text file goes into the request. The rest is left out and the model is told so.
-pub const MAX_TEXT_INCLUDED_BYTES: usize = 256_000;
-/// Most attachments on one message.
-pub const MAX_MESSAGE_ATTACHMENTS: usize = 8;
+/// The largest text file accepted: what the store keeps of one file. The page lets the user choose from one that does not fit.
+pub const MAX_TEXT_FILE_BYTES: u64 = 32_000_000;
+/// The parameter of a MIME type that says that a text is kept with its message and not sent: all of a document, of which another
+/// file of the message has the pages or passages that were. An older Plinth does not know it and sends the text.
+const KEPT: &str = "plinth=kept";
+
+/// Whether a file is only kept with its message ([`KEPT`]).
+pub fn is_kept(mime: &str) -> bool {
+    mime.split(';').skip(1).any(|p| p.trim().eq_ignore_ascii_case(KEPT))
+}
+
+/// A MIME type without its parameters, in lower case: `text/plain` of `text/plain; charset=utf-8`.
+pub fn media_type(mime: &str) -> String {
+    mime.split(';').next().unwrap_or_default().trim().to_ascii_lowercase()
+}
 
 /// The picture formats a local engine reads from a `data:` URL.
 pub const IMAGE_MEDIA_TYPES: &[&str] = &["image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp"];
@@ -117,7 +127,6 @@ pub struct Attachment {
 /// anything is sent; this is the backend's own answer when one gets through anyway.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Refusal {
-    TooMany { limit: usize },
     Unsupported { name: String },
     TooLarge { name: String, size: u64, limit: u64 },
     ImagesRefused { model: String },
@@ -127,7 +136,6 @@ pub enum Refusal {
 impl HasCode for Refusal {
     fn coded(&self) -> Coded {
         match self {
-            Refusal::TooMany { limit } => Coded::new(Code::ChatAttachmentCount).with("limit", json!(limit)),
             Refusal::Unsupported { name } => Coded::new(Code::ChatAttachmentType).with("name", json!(name)),
             Refusal::TooLarge { name, size, limit } => {
                 Coded::new(Code::ChatAttachmentSize).with("name", json!(name)).with("size", json!(size)).with("limit", json!(limit))
@@ -141,7 +149,7 @@ impl HasCode for Refusal {
 /// The kind of a file from its name and MIME type, or `None` when this stage does not send it (PDF, Office,
 /// audio, video, archives and SVG).
 pub fn kind_of(name: &str, mime: &str) -> Option<Kind> {
-    let m = mime.trim().to_ascii_lowercase();
+    let m = media_type(mime);
     let lower = name.to_ascii_lowercase();
     let ext = Path::new(&lower).extension().and_then(|e| e.to_str()).unwrap_or("").to_string();
     if !ext.is_empty() && BINARY_EXTENSIONS.contains(&ext.as_str()) {
@@ -180,35 +188,10 @@ pub fn accepts_images_for_run(state: &MultimodalState, run: &crate::modality::Ru
     accepts_images(state) && run.accepts_images()
 }
 
-/// The trivia a model sees around a text file: its name, its size, and — when the file is longer than the part that
-/// was sent — how much of it this is. Plain ASCII, so no chat template can mistake it for markup.
-pub fn text_context(a: &Attachment) -> String {
-    let (shown, clipped) = clip(&a.body);
-    let total = a.size.max(a.body.len() as u64);
-    // The page reads only the head of a long file, so the body can be short while the file is not: the note is about
-    // the file, not about what arrived here.
-    let cut = clipped || total > shown.len() as u64;
-    let mut out = format!("[File: {} ({} bytes)]\n", a.name, total);
-    out.push_str(shown);
-    if !out.ends_with('\n') {
-        out.push('\n');
-    }
-    if cut {
-        out.push_str(&format!("[Truncated: the first {} bytes of {} are shown]\n", shown.len(), total));
-    }
-    out
-}
-
-/// The part of a text file that is sent, cut at a character boundary, and whether anything was left out.
-fn clip(body: &str) -> (&str, bool) {
-    if body.len() <= MAX_TEXT_INCLUDED_BYTES {
-        return (body, false);
-    }
-    let mut end = MAX_TEXT_INCLUDED_BYTES;
-    while end > 0 && !body.is_char_boundary(end) {
-        end -= 1;
-    }
-    (&body[..end], true)
+/// A text file as the model sees it: its name and its size, then all of it. Plain ASCII around it, so no chat template can mistake it
+/// for markup.
+pub fn text_context(name: &str, body: &str) -> String {
+    format!("[File: {name} ({} bytes)]\n{body}{}", body.len(), if body.ends_with('\n') { "" } else { "\n" })
 }
 
 /// Split a `data:` URL into its media type and its base64 payload, or `None` when it is not one.
@@ -228,9 +211,6 @@ pub fn split_data_url(url: &str) -> Option<(&str, &str)> {
 /// name for the refusal sentence.
 pub fn parse_attachments(message: &Value, images: bool, model: &str) -> Result<Vec<Attachment>, Refusal> {
     let Some(list) = message.get("attachments").and_then(Value::as_array) else { return Ok(Vec::new()) };
-    if list.len() > MAX_MESSAGE_ATTACHMENTS {
-        return Err(Refusal::TooMany { limit: MAX_MESSAGE_ATTACHMENTS });
-    }
     let mut out = Vec::with_capacity(list.len());
     for a in list {
         let name = a.get("name").and_then(Value::as_str).unwrap_or("").to_string();
@@ -288,7 +268,7 @@ pub fn openai_content(text: &str, atts: &[Attachment]) -> Value {
     for a in atts {
         match a.kind {
             Kind::Image => parts.push(json!({ "type": "image_url", "image_url": { "url": a.body } })),
-            Kind::Text => parts.push(json!({ "type": "text", "text": text_context(a) })),
+            Kind::Text => parts.push(json!({ "type": "text", "text": text_context(&a.name, &a.body) })),
         }
     }
     json!(parts)
@@ -312,7 +292,7 @@ pub fn anthropic_content(text: &str, atts: &[Attachment]) -> Value {
                 // still the safe answer for a caller that built an Attachment by hand.
                 None => {}
             },
-            Kind::Text => blocks.push(json!({ "type": "text", "text": text_context(a) })),
+            Kind::Text => blocks.push(json!({ "type": "text", "text": text_context(&a.name, &a.body) })),
         }
     }
     json!(blocks)
@@ -429,36 +409,24 @@ mod tests {
         assert!(parse_attachments(&msg, true, "Qwen-VL").is_ok());
     }
 
+    /// It used to end after 256 KB, a third of what fits into a context of 256K tokens.
     #[test]
-    fn text_files_are_checked_sized_and_cut_at_a_character_boundary() {
-        // a file at the cap is sent whole, with no truncation line
-        let body = "a".repeat(MAX_TEXT_INCLUDED_BYTES);
-        let atts = parse_attachments(&json!({ "role": "user", "content": "", "attachments": [text_file("a.txt", &body, body.len() as u64)] }), false, "m").unwrap();
-        let ctx = text_context(&atts[0]);
-        assert!(ctx.starts_with(&format!("[File: a.txt ({} bytes)]\n", MAX_TEXT_INCLUDED_BYTES)));
-        assert!(ctx.trim_end().ends_with(&body));
-        assert!(!ctx.contains("Truncated"), "{ctx}");
+    fn a_text_file_is_sent_whole() {
+        for body in ["b".repeat(700_000), "汉".repeat(200_000)] {
+            let atts = parse_attachments(&json!({ "role": "user", "content": "", "attachments": [text_file("a.txt", &body, body.len() as u64)] }), false, "m").unwrap();
+            assert_eq!(openai_content("", &atts)[0]["text"], format!("[File: a.txt ({} bytes)]\n{body}\n", body.len()));
+        }
+    }
 
-        // a file the page already read only the head of (the page reports the whole size) says so too
-        let head = "c".repeat(MAX_TEXT_INCLUDED_BYTES);
-        let sliced = parse_attachments(&json!({ "role": "user", "content": "", "attachments": [text_file("cut.log", &head, 3_000_000)] }), false, "m").unwrap();
-        let ctx = text_context(&sliced[0]);
-        assert!(ctx.contains(&format!("the first {MAX_TEXT_INCLUDED_BYTES} bytes of 3000000")), "{ctx}");
-
-        // a longer file is cut and says how much is there
-        let long_body = "b".repeat(MAX_TEXT_INCLUDED_BYTES + 50);
-        let atts = parse_attachments(&json!({ "role": "user", "content": "", "attachments": [text_file("big.log", &long_body, 3_000_000)] }), false, "m").unwrap();
-        let ctx = text_context(&atts[0]);
-        assert!(ctx.contains(&format!("the first {MAX_TEXT_INCLUDED_BYTES} bytes of 3000000")), "{ctx}");
-        assert!(ctx.contains(&"b".repeat(MAX_TEXT_INCLUDED_BYTES)), "the included part is sent whole");
-        assert!(!ctx.contains(&"b".repeat(MAX_TEXT_INCLUDED_BYTES + 1)), "nothing past the cap is sent");
-
-        // cutting a multi-byte character in half is avoided: the part ends on a character boundary
-        let han = "汉".repeat(MAX_TEXT_INCLUDED_BYTES); // 3 bytes each: the cap lands inside a character
-        let atts = parse_attachments(&json!({ "role": "user", "content": "", "attachments": [text_file("zh.md", &han, han.len() as u64)] }), false, "m").unwrap();
-        let ctx = text_context(&atts[0]);
-        assert!(ctx.contains("Truncated"), "{ctx}");
-        assert_eq!(ctx.matches('汉').count(), MAX_TEXT_INCLUDED_BYTES / 3);
+    #[test]
+    fn a_kept_file_is_told_by_a_parameter_that_an_older_plinth_passes_over() {
+        assert!(is_kept("text/plain; plinth=kept") && is_kept("text/markdown;charset=utf-8;plinth=kept"));
+        assert!(!is_kept("text/plain") && !is_kept("text/plain; plinth=part") && !is_kept("plinth=kept"));
+        assert_eq!(kind_of("report.pdf.txt", "text/plain; plinth=kept"), Some(Kind::Text));
+        // a name without an extension: the type alone says what it is, whatever parameters it has
+        assert_eq!(kind_of("notes", "text/plain; plinth=kept"), Some(Kind::Text));
+        assert_eq!(kind_of("notes", "Text/Plain;charset=utf-8"), Some(Kind::Text));
+        assert_eq!(kind_of("pasted", "image/png; x=1"), Some(Kind::Image));
     }
 
     #[test]
@@ -495,13 +463,6 @@ mod tests {
         // SVG is markup, so it goes in as text rather than as a picture no engine could decode
         assert_eq!(kind_of("logo.svg", "image/svg+xml"), Some(Kind::Text));
         assert_eq!(kind_of("pasted-image", "image/png"), Some(Kind::Image));
-    }
-
-    #[test]
-    fn too_many_files_in_one_message_are_refused() {
-        let list: Vec<Value> = (0..=MAX_MESSAGE_ATTACHMENTS).map(|i| text_file(&format!("f{i}.txt"), "x", 1)).collect();
-        let msg = json!({ "role": "user", "content": "", "attachments": list });
-        assert_eq!(parse_attachments(&msg, false, "m").unwrap_err(), Refusal::TooMany { limit: MAX_MESSAGE_ATTACHMENTS });
     }
 
     #[test]

@@ -241,8 +241,8 @@ pub(super) async fn handle(
         return json_response(400, json!({}), &mut g);
     }
     let mut request = json!({"model":alias, "messages":messages, "stream":true, "stream_options":{"include_usage":true}});
-    if let Some(n) = v["max_tokens"].as_u64() {
-        request["max_tokens"] = json!(n.clamp(1, 512));
+    // The page says when it has earlier messages summarized. Like a message, that has no limit but the context of the model.
+    if v["summary"] == true {
         request["chat_template_kwargs"] = json!({"enable_thinking":false});
     }
     let mut clean = HeaderMap::new();
