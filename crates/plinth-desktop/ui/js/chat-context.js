@@ -17,8 +17,8 @@ const replySpace = limit => Math.min(256, Math.floor(limit / 6));
 // The retained reply still owns its original footer, but its request included
 // the discarded prefix. The next reply belongs to the compacted transcript.
 const counted = (m, field) => !m.beforeCompaction && valid(m.stats?.[field]);
-// A text file is known here only by its bytes, of which the app sends no more than this. Three are a token, in English and in Chinese.
-const sized = m => size(m.content) + (m.attachments || []).reduce((n, a) => n + Math.min(a.size || 0, 256_000), 0);
+// A text file is known here only by its bytes. Three are a token, in English and in Chinese. One that is only kept is not sent.
+const sized = m => size(m.content) + (m.attachments || []).reduce((n, a) => n + (/;\s*plinth=kept\b/i.test(a.mime) ? 0 : a.size || 0), 0);
 const cost = (messages, scale) => messages.reduce((n, m) => n + 16 + Math.ceil(sized(m) * scale / 3), 0);
 const picture = m => m.attachments?.some(a => a.kind === 'image' || /^image\//.test(a.mime));
 

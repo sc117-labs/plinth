@@ -9,16 +9,12 @@
 // reach the request builder from here). PDF and Office files are not read in this stage: a scan is refused with the
 // sentence that says so, never sent as bytes the model cannot read.
 
-/** The four limits the composer applies before it reads a byte. */
+/** The limits the composer applies before it reads a byte. */
 export const ATTACH = {
   /** A picture's bytes on disk. */
   image_bytes: 10_000_000,
   /** A text file's bytes on disk. */
   text_bytes: 4_000_000,
-  /** How much of a text file is sent; the rest is left out and the model is told so. */
-  include_bytes: 256_000,
-  /** Files on one message. */
-  count: 8,
 };
 
 export const IMAGE_EXT = ['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp'];
@@ -72,14 +68,12 @@ export function sizeLabel(bytes) {
 
 /**
  * Why one file cannot be attached, as a catalog key and its parameters (`null` when it can). `f` is the browser's
- * `File` (only `name`, `type` and `size` are read), `vision` whether the running model can see, `count` how many
- * files the message already carries.
+ * `File` (only `name`, `type` and `size` are read), `vision` whether the running model can see.
  */
-export function problemOf(f, { vision = false, count = 0 } = {}) {
+export function problemOf(f, { vision = false } = {}) {
   const name = String(f?.name || '');
   const kind = kindOf(name, f?.type);
   if (!kind) return { key: 'chat.attach_unsupported', params: { name } };
-  if (count >= ATTACH.count) return { key: 'chat.attach_too_many', params: { count: ATTACH.count } };
   const size = Number(f?.size) || 0;
   if (kind === 'image') {
     if (!vision) return { key: 'chat.pictures_need_a_vision_model', params: {} };
@@ -90,34 +84,23 @@ export function problemOf(f, { vision = false, count = 0 } = {}) {
   return null;
 }
 
-/** The list with one attachment added, or `list` itself when the message is already full. */
-export function addToList(list, att) {
-  if (!att || (list || []).length >= ATTACH.count) return list || [];
-  return [...(list || []), att];
-}
-
 /** The list without the attachment at `index` (an index that is not there changes nothing). */
 export function removeAt(list, index) {
   const l = list || [];
   return index >= 0 && index < l.length ? l.filter((_, i) => i !== index) : l;
 }
 
-/** Whether only the head of a text file is sent; the composer and the message then say so. */
-export const isTruncated = (a) => a?.kind === 'text' && Number(a.size) > ATTACH.include_bytes;
-
 /** The composer's preview chip: a thumbnail for a picture, the name and size for a file, and its remove button. */
 export function chipHtml(a, index, h) {
   const face = a.kind === 'image' && a.url
     ? `<img class="attach-thumb" src="${h.esc(a.url)}" alt="">`
     : `<span class="attach-glyph">${h.ico('file', true)}</span>`;
-  const cut = isTruncated(a) ? ` · ${h.esc(h.t('chat.attachment_truncated', { size: h.size(ATTACH.include_bytes) }))}` : '';
-  return `<li class="attach-chip">${face}<span class="attach-text"><span class="attach-name" title="${h.esc(a.name)}">${h.esc(a.name)}</span><span class="t-meta">${h.esc(h.size(a.size))}${cut}</span></span><button type="button" class="icon-btn attach-remove" data-action="chat-unattach" data-i="${index}" aria-label="${h.esc(h.t('chat.attach_remove_named', { name: a.name }))}">${h.ico('close', true)}</button></li>`;
+  return `<li class="attach-chip">${face}<span class="attach-text"><span class="attach-name" title="${h.esc(a.name)}">${h.esc(a.name)}</span><span class="t-meta">${h.esc(h.size(a.size))}</span></span><button type="button" class="icon-btn attach-remove" data-action="chat-unattach" data-i="${index}" aria-label="${h.esc(h.t('chat.attach_remove_named', { name: a.name }))}">${h.ico('close', true)}</button></li>`;
 }
 
 /** The chip a finished message keeps for one attachment: the picture itself once, or the file's name and size. */
 export function messageHtml(a, h) {
   // a saved picture is a name until its bytes are here
   if (a.kind === 'image' && a.url) return `<img class="msg-attach-img" src="${h.esc(a.url)}" alt="${h.esc(a.name)}" title="${h.esc(a.name)}">`;
-  const cut = isTruncated(a) ? ` · ${h.esc(h.t('chat.attachment_truncated', { size: h.size(ATTACH.include_bytes) }))}` : '';
-  return `<span class="chip attach-file">${h.ico('file', true)}<span class="attach-name" title="${h.esc(a.name)}">${h.esc(a.name)}</span><span class="t-meta">${h.esc(h.size(a.size))}${cut}</span></span>`;
+  return `<span class="chip attach-file">${h.ico('file', true)}<span class="attach-name" title="${h.esc(a.name)}">${h.esc(a.name)}</span><span class="t-meta">${h.esc(h.size(a.size))}</span></span>`;
 }

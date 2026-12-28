@@ -793,21 +793,32 @@ async fn broken_replies_take_part_with_what_they_said() {
     server.nobody_comes().await;
 }
 
+/// A text file is summarized with its message, a picture cannot be.
 #[tokio::test]
-async fn attachments_are_refused_until_notes_stand_for_them() {
+async fn text_files_are_summarized_and_pictures_are_not() {
     let (rig, server) = (rig(), Server::new().await);
     rig.use_service(format!("http://{}", server.addr));
-    let (id, version) = rig.create(pick(None)).await;
     let store = rig.store().await;
-    let files = vec![TurnFile::New { name: "a.txt".into(), mime: "text/plain".into(), bytes: b"x".into() }];
-    let t = store.begin_turn(TurnRequest { conversation: id, parent: None, expected_version: version, op: TurnOp::Send { content: "look".into(), files } }).unwrap();
-    store.finish(t.reply, Finish { content: Some("seen".into()), ..Finish::new(Status::Done) }).unwrap();
-    let (ids, version) = rig.fill(id, Some(t.reply), &[("q2", Some("a2")), ("q3", Some("a3"))]).await;
-    assert_eq!(code(rig.compact(id, ids[1].1, version, 0).await), Code::ChatCompactFiles);
-    server.nobody_comes().await;
-    let version = store.add_summary(id, t.reply, "a file", None).unwrap();
-    rig.compact(id, ids[1].1, version, 0).await.unwrap();
-    assert_eq!(server.next().await.contents()[1].1, "system: a file\nuser: q2\nassistant: a2\n");
+    let file = |name: &str, mime: &str| TurnFile::New { name: name.into(), mime: mime.into(), bytes: name.into() };
+    for picture in [false, true] {
+        let (id, version) = rig.create(pick(None)).await;
+        let mut files = vec![file("a.txt", "text/plain"), file("b.txt", "text/plain; plinth=kept")];
+        files.extend(picture.then(|| file("p.png", "image/png")));
+        let t = store.begin_turn(TurnRequest { conversation: id, parent: None, expected_version: version, op: TurnOp::Send { content: "look".into(), files } }).unwrap();
+        store.finish(t.reply, Finish { content: Some("seen".into()), ..Finish::new(Status::Done) }).unwrap();
+        let (ids, version) = rig.fill(id, Some(t.reply), &[("q2", Some("a2")), ("q3", Some("a3"))]).await;
+        if picture {
+            assert_eq!(code(rig.compact(id, ids[1].1, version, 0).await), Code::ChatCompactFiles);
+            server.nobody_comes().await;
+            // once notes stand for it, it is no hindrance
+            let version = store.add_summary(id, t.reply, "a file", None).unwrap();
+            rig.compact(id, ids[1].1, version, 0).await.unwrap();
+            assert_eq!(server.next().await.contents()[1].1, "system: a file\nuser: q2\nassistant: a2\n");
+        } else {
+            rig.compact(id, ids[1].1, version, 0).await.unwrap();
+            assert_eq!(server.next().await.contents()[1].1, "user: look\n\n[File: a.txt (5 bytes)]\na.txt\n\nassistant: seen\nuser: q2\nassistant: a2\n");
+        }
+    }
 }
 
 #[tokio::test]

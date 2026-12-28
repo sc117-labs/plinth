@@ -176,7 +176,7 @@ are the host's, and an unknown field is refused. An error is the coded JSON of e
 | `chats_undo_delete_message` | `{ id, deletion }` | the conversation |
 | `chats_select` | `{ id, message }` | as `chats_get`, on the branch of that version |
 | `chats_fork` | `{ id, message, title }` | the new conversation |
-| `chats_send`, `chats_edit` | `{ id, parent, version, content, files? }` | a turn. `parent`: the last message on the page, or for an edit the parent of the edited message; null for the first |
+| `chats_send`, `chats_edit` | `{ id, parent, version, content, files? }` | a turn. `parent`: the last message on the page, or for an edit the parent of the edited message; null for the first. |
 | `chats_regenerate` | `{ id, parent, version }` | a turn. `parent` is the user message |
 | `chats_continue` | `{ id, parent, version, content }` | a turn. `parent` is the reply. `content` is the word for "continue": it is sent as a visible message when the engine cannot take up its own last word |
 | `chats_compact` | `{ id, leaf, version, draft_tokens? }` | `{ request, conversation }`. Has notes made that stand for everything before the last question. `leaf` is the last message on the page, `draft_tokens` the estimate of `ui/js/chat-context.js` for the draft. Only on a click |
@@ -198,7 +198,8 @@ are the host's, and an unknown field is refused. An error is the coded JSON of e
   models that comes back after that is dropped with `chat_service_changed`.
 - An imported conversation has `target: null`. Its `imported_target` is only there to be shown: the page must not choose a target from it
   by itself.
-- A file is `{ name, mime, data }` with standard base64, or `{ message, hash }` for one that a message of the conversation has.
+- A file is `{ name, mime, data }` with standard base64, or `{ message, hash }` for one that a message of the conversation has. A text
+  with `; plinth=kept` at the end of its `mime` is saved with the message and not sent.
 - Questions without an answer between them (the reply failed or was stopped before a word came) are sent as one message; what is saved
   and shown does not change.
 - A turn answers `{ request, conversation, version, user, reply }`; `user` is null when no message was added. If the command fails,
@@ -235,7 +236,7 @@ are the host's, and an unknown field is refused. An error is the coded JSON of e
 - `chat_engine_refused` and the errors of a service have in `said` what the engine or the service said. That can have words of the
   conversation in it: it is shown, and goes neither into the log nor into a report.
 - `chats_compact` sends the earlier messages to the target of the conversation; the line beside the composer that names the host covers it.
-  It needs a complete answer to the last question and something before it, and no attachments in the messages that no notes
+  It needs a complete answer to the last question and something before it, and no pictures in the messages that no notes
   stand for yet. An answer that was cut off for its length (`finish_reason: "length"`) counts as complete: it stays as it is and can
   still be continued. The notes may be as long as the context allows: the request has no `max_tokens`, not even that of the settings, and
   any number of requests is made. A model that fills its context, or makes nothing shorter in a pass, ends it without notes.

@@ -282,9 +282,6 @@ impl ExportMessage {
         }
         self.model.as_deref().map(label).transpose()?;
         self.finish_reason.as_deref().map(label).transpose()?;
-        if self.files.len() > MAX_FILES_PER_MESSAGE {
-            return Err(Error::Invalid("too many attachments"));
-        }
         Ok(Message {
             id: self.id,
             parent: self.parent,

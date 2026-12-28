@@ -5,9 +5,9 @@ use rusqlite::types::{Assign, FromSql, FromSqlResult, ToSql, ValueRef};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// The largest attachment. The page's own limits (`plinth_engines::attachments`) are lower; this one is the store's.
+/// The largest attachment: one file must not swell the database and every export. The page's own limits (`plinth_engines::attachments`)
+/// are lower.
 pub const MAX_FILE_BYTES: usize = 32 * 1024 * 1024;
-pub const MAX_FILES_PER_MESSAGE: usize = 32;
 /// The longest user message or summary, in bytes. A reply has no limit of its own: what a model wrote is kept.
 pub const MAX_TEXT_BYTES: usize = 32 * 1024 * 1024;
 pub const MAX_TITLE_CHARS: usize = 500;

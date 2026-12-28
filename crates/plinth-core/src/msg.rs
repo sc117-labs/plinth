@@ -538,7 +538,6 @@ codes! {
     ChatNoLocalToken = "chat_no_local_token" [] WhatWhy;
     // Attachments in the in-app chat (0.1.7): the composer refuses these before a request is sent, and the
     // backend refuses them again, because the file bytes reach the request builder from the page.
-    ChatAttachmentCount = "chat_attachment_count" ["limit"] WhatWhy;
     ChatAttachmentType = "chat_attachment_type" ["name"] WhatWhy;
     ChatAttachmentSize = "chat_attachment_size" ["name", "size", "limit"] WhatWhy;
     // A Word, Excel or PowerPoint file of which Plinth takes the text itself.

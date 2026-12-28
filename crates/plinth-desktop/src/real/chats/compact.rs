@@ -13,7 +13,7 @@ use super::{
     },
     ask, on,
     own::{Own, Params},
-    turn::{asked, finish_reason, passed, route, words, Route, Turn},
+    turn::{asked, finish_reason, passed, route, with_texts, words, Route, Turn},
     Page, TEMPORARY_FROM,
 };
 use futures_util::StreamExt;
@@ -158,7 +158,7 @@ fn partition(parts: &[String], capacity: i64) -> Vec<String> {
 /// How many tokens this model makes of an estimated one: what the engine counted for a request, by the estimate of the same request. The
 /// last one that says something counts: with too little text the template is most of it. A token is at least a byte, so it is never over
 /// 3. Under a half means that the engine left out what it had in its cache. A reply from before the notes was asked for with what they
-/// have replaced. There are no attachments here (`plan`).
+/// have replaced. Text files are part of the messages here (`with_texts`), and there are no pictures (`plan`).
 pub(super) fn scale_of(path: &RequestPath, own: &Own) -> f64 {
     let (mut text, mut all, mut scale) = (0, 0, 1.0);
     let mut add = |content: &str| {
@@ -224,7 +224,12 @@ pub(super) async fn start(app: &Arc<App>, page: Page, conversation: Conversation
     }
     let target = now.target.ok_or_else(|| Coded::new(Code::ChatNoTarget))?;
     let route = route(app, &target).await?;
-    let path = ask(&store, move |s| s.path(conversation, leaf)).await?;
+    let path = ask(&store, move |s| {
+        let mut path = s.path(conversation, leaf)?;
+        path.messages.iter_mut().try_for_each(|m| with_texts(s, m))?;
+        Ok(path)
+    })
+    .await?;
     let (end, notes) = plan(&path, leaf, &route, &Own::read(&now.settings), draft)?;
     let answer = json!({ "request": held.request, "conversation": conversation });
     let stop = held.stop.clone();

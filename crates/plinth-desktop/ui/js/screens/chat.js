@@ -12,7 +12,7 @@ import { $, esc, ico, bad, toast, toastPlace, errorBlock, errParts, redrawKeepFo
 import { S, running } from '../store.js';
 import { api } from '../api.js';
 import { t, th, ta, lz, raw, getLang } from '../i18n.js';
-import { ATTACH, IMAGE_EXT, TEXT_EXT, kindOf, problemOf, removeAt, sizeLabel, chipHtml, messageHtml } from '../attachments.js';
+import { IMAGE_EXT, TEXT_EXT, kindOf, problemOf, removeAt, sizeLabel, chipHtml, messageHtml } from '../attachments.js';
 import { context } from '../chat-context.js';
 import { composing } from '../compose.js';
 import { launchIssue } from '../launchcheck.js';
@@ -872,24 +872,20 @@ async function runAttachmentJob(job) {
     if (c.gone || entry.cancelled || !st.entries.includes(entry)) return;
     if (!problem) {
       const current = c.attachments || [];
-      if (current.length >= ATTACH.count) {
-        problem = { key: 'chat.attach_too_many', params: { count: ATTACH.count } };
-      } else {
-        ensureAttachmentOrders(c, st);
-        const candidate = current.slice();
-        let at = candidate.length;
-        for (let i = 0; i < candidate.length; i += 1) {
-          const ord = st.orders.get(candidate[i]);
-          if (ord !== undefined && ord > entry.order) { at = i; break; }
-        }
-        candidate.splice(at, 0, att);
-        st.orders.set(att, entry.order);
-        c.attachments = candidate;
-        committed = true;
-        const entryIndex = st.entries.indexOf(entry);
-        if (entryIndex >= 0) st.entries.splice(entryIndex, 1);
-        return;
+      ensureAttachmentOrders(c, st);
+      const candidate = current.slice();
+      let at = candidate.length;
+      for (let i = 0; i < candidate.length; i += 1) {
+        const ord = st.orders.get(candidate[i]);
+        if (ord !== undefined && ord > entry.order) { at = i; break; }
       }
+      candidate.splice(at, 0, att);
+      st.orders.set(att, entry.order);
+      c.attachments = candidate;
+      committed = true;
+      const entryIndex = st.entries.indexOf(entry);
+      if (entryIndex >= 0) st.entries.splice(entryIndex, 1);
+      return;
     }
     entry.status = 'failed';
     entry.problem = problem;
@@ -925,9 +921,8 @@ async function addFiles(files, c = S.chat) {
   ensureAttachmentOrders(c, st);
   let refused = null;
   let added = 0;
-  let count = (c.attachments || []).length + st.entries.filter((e) => e.status === 'reading').length;
   for (const f of files) {
-    const problem = problemOf(f, { vision: vision() || !running() || targets.targetOf(S.chat)?.kind === 'service', count });
+    const problem = problemOf(f, { vision: vision() || !running() || targets.targetOf(S.chat)?.kind === 'service' });
     if (problem) {
       refused = problem;
       c.attachError = problem;
@@ -946,7 +941,6 @@ async function addFiles(files, c = S.chat) {
     };
     st.entries.push(entry);
     st.active += 1;
-    count += 1;
     added += 1;
     const job = { c, st, entry, file: f, slot: false, cancelRead: null };
     entry.job = job;

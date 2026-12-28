@@ -313,9 +313,6 @@ fn insert_user(
     if content.trim().is_empty() && list.is_empty() {
         return Err(Error::Invalid("an empty message"));
     }
-    if list.len() > MAX_FILES_PER_MESSAGE {
-        return Err(Error::Invalid("too many attachments"));
-    }
     let mut refs = Vec::with_capacity(list.len());
     for f in list {
         refs.push(match f {

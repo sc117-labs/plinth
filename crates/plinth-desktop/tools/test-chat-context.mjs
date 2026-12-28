@@ -42,7 +42,9 @@ test('what the engine counted is used, and only the rest is estimated, at the ra
   // the system prompt is in every request, so it is part of what was counted
   assert.equal(used([['system', zh.repeat(3)], q, ['assistant', 'ok', { stats: { prompt_tokens: 2822, total_tokens: 2824 } }], q]).used, 2824 + 16 + 700);
   // a text file counts as text
-  assert.equal(used([['user', '', { attachments: [{ kind: 'text', size: 3000 }] }]]).used, 1016);
+  assert.equal(used([['user', '', { attachments: [{ kind: 'text', size: 600_000 }] }]]).used, 200_016);
+  // the whole text of a document that is only kept is not sent
+  assert.equal(used([['user', '', { attachments: [{ kind: 'text', size: 600_000, mime: 'text/plain; plinth=kept' }, { kind: 'text', size: 3000, mime: 'text/plain' }] }]]).used, 1016);
 });
 
 test('large Unicode turn splits safely and independent calls merge until draft and reply fit', async () => {

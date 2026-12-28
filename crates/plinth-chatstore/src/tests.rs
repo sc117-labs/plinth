@@ -1578,10 +1578,6 @@ fn a_refused_import_leaves_no_attachment_behind() {
     refused("model", &|v| v["messages"][4]["model"] = json!(""));
     refused("target", &|v| v["messages"][4]["target"]["host"] = json!("a b"));
     refused("a long question", &|v| v["messages"][2]["content"] = json!("x".repeat(MAX_TEXT_BYTES + 1)));
-    refused("too many attachments", &|v| {
-        let file = v["messages"][0]["files"][0].clone();
-        v["messages"][4]["files"] = json!(vec![file; MAX_FILES_PER_MESSAGE + 1]);
-    });
     // the same file as one that is already here: it belongs to the message that has it and stays
     let c = chat(&to, "mine");
     let t = turn(&to, c, None, TurnOp::Send { content: "q".into(), files: vec![picture(b"pic")] });

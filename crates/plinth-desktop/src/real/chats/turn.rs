@@ -14,7 +14,7 @@ use super::{
 };
 use base64::prelude::{Engine, BASE64_STANDARD};
 use futures_util::StreamExt;
-use plinth_chatstore::{ChatStore, ConversationId, Error, FileRef, Finish, MessageId, RequestPath, Role, Status, Target, TargetKind, TurnFile, TurnOp, TurnRequest};
+use plinth_chatstore::{ChatStore, ConversationId, Error, FileRef, Finish, Message, MessageId, RequestPath, Role, Status, Target, TargetKind, TurnFile, TurnOp, TurnRequest};
 use plinth_core::msg::{Code, Coded, HasCode};
 use plinth_engines::{
     attachments::{self, Attachment, Kind, Refusal},
@@ -271,13 +271,12 @@ pub(super) async fn start(app: &Arc<App>, page: Page, turn: Ask) -> Result<Value
 /// The new files of a message, by the rules of the composer: refused here before anything is saved, so the draft stays.
 fn checked(files: Vec<TurnFile>) -> Result<Vec<TurnFile>, Coded> {
     let refuse = |r: Refusal| Err(r.coded());
-    if files.len() > attachments::MAX_MESSAGE_ATTACHMENTS {
-        return refuse(Refusal::TooMany { limit: attachments::MAX_MESSAGE_ATTACHMENTS });
-    }
     for f in &files {
         if let TurnFile::New { name, mime, bytes } = f {
             let limit = match attachments::kind_of(name, mime) {
                 Some(Kind::Image) => attachments::MAX_IMAGE_BYTES,
+                // the whole text of a document can be longer than what a message may carry
+                Some(Kind::Text) if attachments::is_kept(mime) => plinth_chatstore::MAX_FILE_BYTES as u64,
                 Some(Kind::Text) => attachments::MAX_TEXT_FILE_BYTES,
                 None => return refuse(Refusal::Unsupported { name: name.clone() }),
             };
@@ -300,7 +299,7 @@ fn messages(store: &ChatStore, path: &RequestPath, own: &Own) -> plinth_chatstor
     let mut out: Vec<Value> = system.iter().map(|text| json!({ "role": "system", "content": text })).collect();
     for m in &path.messages {
         let mut v = json!({ "role": m.role.as_str(), "content": m.content });
-        let files = m.files.iter().map(|f| attachment(store, f)).collect::<plinth_chatstore::Result<Vec<_>>>()?;
+        let files = m.files.iter().filter(|f| !attachments::is_kept(&f.mime)).map(|f| attachment(store, f)).collect::<plinth_chatstore::Result<Vec<_>>>()?;
         if !files.is_empty() {
             v["attachments"] = json!(files);
         }
@@ -311,8 +310,7 @@ fn messages(store: &ChatStore, path: &RequestPath, own: &Own) -> plinth_chatstor
 
 /// The same messages as they go out, with the roles taking turns: the templates of some models (Gemma, Mistral) refuse a request
 /// where they do not. Questions without an answer between them become one, with an empty line between the texts and all their files
-/// after them. A reply that was continued is one message again. The limit on files is for each message the user wrote, so the files
-/// are checked before the messages are joined.
+/// after them. A reply that was continued is one message again.
 fn taking_turns(list: &[Value], images: bool, model: &str) -> Result<Vec<Value>, Refusal> {
     let mut out: Vec<(&str, String, Vec<Attachment>)> = Vec::new();
     for m in list {
@@ -330,6 +328,19 @@ fn taking_turns(list: &[Value], images: bool, model: &str) -> Result<Vec<Value>,
         }
     }
     Ok(out.into_iter().map(|(role, text, files)| json!({ "role": role, "content": attachments::openai_content(&text, &files) })).collect())
+}
+
+/// Puts the text files of a message into its text, as they go out. Only what cannot be text stays a file.
+pub(super) fn with_texts(store: &ChatStore, m: &mut Message) -> plinth_chatstore::Result<()> {
+    for f in std::mem::take(&mut m.files) {
+        if attachments::kind_of(&f.name, &f.mime) != Some(Kind::Text) {
+            m.files.push(f);
+        } else if !attachments::is_kept(&f.mime) {
+            m.content.push_str("\n\n");
+            m.content.push_str(&attachments::text_context(&f.name, &String::from_utf8_lossy(&store.read_file(&f.hash)?)));
+        }
+    }
+    Ok(())
 }
 
 /// A saved file in the shape `attachments::parse_attachments` takes.
