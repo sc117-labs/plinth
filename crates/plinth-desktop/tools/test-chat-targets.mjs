@@ -859,11 +859,12 @@ test('files are in the line as soon as they are added, and an edit has a line of
 test('what only a model on this PC has is not shown for the service', async () => {
   await service();
   await open(TARGET(0));
-  assert.ok($('#chat-thinking') && $('#chat-options [data-to="monitor"]') && $('#chat-max'));
+  const options = () => act('chat-options', $('#chat-settings')), has = (sel) => !!$('#chat-options').querySelector(sel), LIMIT = '#chat-option-max_tokens';
+  await options();
+  assert.deepEqual(['#chat-thinking', '[data-to="monitor"]', LIMIT].map(has), [true, true, true]);
   await pick('chat-pick-service');
-  assert.equal($('#chat-thinking'), null);
-  assert.equal($('#chat-options [data-to="monitor"]'), null);
-  assert.ok($('#chat-max'), 'the longest answer counts for both');
+  await options();
+  assert.deepEqual(['#chat-thinking', '[data-to="monitor"]', LIMIT].map(has), [false, false, true], 'the longest answer counts for both');
   await h.say('hi');
   const bar = () => { const n = $('#chat-list').querySelectorAll('.reply-stats').at(-1); return [n.querySelector('.badge')?.textContent, n.querySelectorAll('strong').map((v) => v.textContent)]; };
   // a service that reports what was used, and one that reports nothing
