@@ -974,6 +974,10 @@ document.addEventListener('paste', (e) => {
  *  and not its place. */
 const messageOf = (b) => S.chat.messages.find((m) => m.id === Number(b.dataset.id));
 
+/** What asks the model once more. A button can be older than what was chosen since: while a model starts, nothing goes to where the
+ *  conversation went before. */
+const asks = (run) => (b) => { side.closeMenu(); return sendable(S.chat) ? run(b) : bad(b); };
+
 export const actions = {
   ...side.actions,
   'chats-new'() { side.closeDrawer(); clearChat(); $('#chat-in')?.focus(); },
@@ -1007,11 +1011,8 @@ export const actions = {
     const now = [...(nodes.get(c.messages.find((m) => m.id === id))?.querySelectorAll('[data-action="chats-version"]') || [])];
     if (S.chat === c && side.focusFree('.versions')) (now[after ? 1 : 0]?.disabled ? now[after ? 0 : 1] : now[after ? 1 : 0])?.focus({ preventScroll: true });
   },
-  'chats-regenerate'(b) {
-    side.closeMenu();
-    return chats.again(S.chat, Number(b.dataset.id));
-  },
-  'chats-continue'() { return chats.goOn(S.chat, t('chats.continue_word')); },
+  'chats-regenerate': asks((b) => chats.again(S.chat, Number(b.dataset.id))),
+  'chats-continue': asks(() => chats.goOn(S.chat, t('chats.continue_word'))),
   async 'chats-edit'(b) {
     side.closeMenu();
     const c = S.chat;
@@ -1025,7 +1026,8 @@ export const actions = {
   'chats-edit-send'() { return sendEdit(); },
   async 'chats-fork'(b) {
     side.closeMenu();
-    const c = S.chat, shown = await chats.fork(c, Number(b.dataset.id), t('chats.fork_title', { title: side.nameOf(c.meta) }));
+    const c = S.chat, { want } = c, shown = await chats.fork(c, Number(b.dataset.id), t('chats.fork_title', { title: side.nameOf(c.meta) }));
+    if (shown != null && want) targets.start(S.chat, want); // the copy waits for the model as well
     if (shown != null && side.focusFree()) $('#h-chat')?.focus(); // another page now: say its name, and do not leave the focus nowhere
   },
   async 'chats-delete-message'(b) {
@@ -1062,9 +1064,9 @@ export const actions = {
     $('#chat-in')?.focus();
     await request;
   },
-  'chat-retry'() { return chats.again(S.chat); },
+  'chat-retry': asks(() => chats.again(S.chat)),
   'chats-reload'() { return chats.load(S.chat); },
-  'chat-compact'() { side.closeMenu(); return chats.compact(S.chat); },
+  'chat-compact': asks(() => chats.compact(S.chat)),
   'chat-stop'() { chats.stop(S.chat); },
   async 'chat-suggest'(b) {
     const request = send(b.dataset.text, [], false);

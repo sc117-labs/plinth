@@ -5,6 +5,7 @@
 // meanwhile waits for its turn, and a conversation that was given something else in the meantime is left alone.
 import { api, byokChanges } from '../../api.js';
 import { S, running, subscribe } from '../../store.js';
+import { t } from '../../i18n.js';
 import { libraryIdentity, quantOf } from '../../modelidentity.js';
 import { mainEntries, startFile } from '../assets.js';
 import { begun, choose, changed, chosen, isSaving } from './chats.js';
@@ -49,9 +50,9 @@ byokChanges.addEventListener('change', (e) => {
   if (e.profile && by && !by.v.gone && by.v.choices === by.choices) void pickService(by.v);
 });
 /** The form was opened from a conversation. What is saved in it is given to that one, when there was no service yet or it is with this one;
- *  a conversation that is with a model of this PC stays with it. */
+ *  a conversation that is with a model of this PC, or waits for one, stays with it. */
 export function addFor(v, dialog) {
-  const mine = form = service.state === 'none' || targetOf(v)?.kind === 'service' ? { v, choices: v.choices } : null;
+  const mine = form = service.state === 'none' || (!v.want && targetOf(v)?.kind === 'service') ? { v, choices: v.choices } : null;
   dialog?.addEventListener('close', () => { if (form === mine) form = null; }, { once: true });
 }
 
@@ -164,10 +165,15 @@ export function start(v, model) {
   remember({ kind: 'local' });
   v.want = model;
   waiting.add(v);
-  // the conversations that wait for one that will not be started any more
-  if (launch.next && launch.next.key !== model.key) for (const w of [...waiting]) if (w !== v && w.want.key === launch.next.key) { w.want = null; waiting.delete(w); }
+  // the conversations that wait for one that will not be started any more are told: they still have what they had before
+  if (launch.next && launch.next.key !== model.key) for (const w of [...waiting]) if (w !== v && w.want.key === launch.next.key) giveUp(w, new Error(t('assets.changed')));
   launch.next = launch.now?.key === model.key ? null : model;
   step();
+}
+function giveUp(v, error) {
+  v.launchError = { model: v.want, error };
+  v.want = null;
+  waiting.delete(v);
 }
 let held = false;
 /** Goes on when the instance has settled. The next model waits until the conversations have what they were given: for the backend that is
@@ -206,18 +212,17 @@ async function run(model) {
   arrive();
   for (const v of [...waiting]) {
     if (v.want.key !== model.key || launch.next?.key === model.key) continue;
-    v.want = null;
-    waiting.delete(v);
-    v.launchError = { model, error: error || { code: 'start_failed', params: {} } };
+    giveUp(v, error || { code: 'start_failed', params: {} });
   }
   step();
 }
-/** Gives the conversations that waited for the model that runs now what they waited for. */
+/** Gives the conversations that waited for the model that runs now what they waited for. A person started it for them, so it does not matter
+ *  that what they had, the cloud service say, can still be used. */
 function arrive() {
   for (const v of [...waiting]) {
     if (!isRunning(v.want)) continue;
     v.want = null;
     waiting.delete(v);
-    if (v.cid == null || !fits(v.meta?.target)) void choose(v, localPick());
+    void choose(v, localPick());
   }
 }

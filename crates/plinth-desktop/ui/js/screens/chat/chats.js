@@ -613,6 +613,7 @@ async function arrive(c, from) {
 /** A new conversation with everything up to this message. Its id when it is shown. */
 export async function fork(v, id, title) {
   const from = moves;
+  await v.choosing; // the copy takes along where it goes
   try { return await arrive(await api.chatsFork(v.cid, id, title), from); }
   catch (e) { v.error = coded(e); changed(); return null; }
 }
