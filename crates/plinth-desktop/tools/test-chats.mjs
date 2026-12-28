@@ -1062,7 +1062,7 @@ test('summarizing shows its progress, can be stopped, and says when it failed', 
   const c = await h.open([['one', 'a'], ['two', 'b'], ['three', 'c']]);
   h.type('草稿');
   await act('chat-compact', inMenu('chat-compact'));
-  assert.deepEqual(h.calls('chats_compact'), [{ id: c.id, leaf: 6, version: 1, draft_bytes: 6 }]);
+  assert.deepEqual(h.calls('chats_compact'), [{ id: c.id, leaf: 6, version: 1, draft_tokens: 2 }]);
   fake.compactStep(c.id, 1, 2, 3);
   h.flush();
   assert.ok($('#chat-space').textContent.includes('pass 1 · 2/3'));

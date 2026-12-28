@@ -19,7 +19,7 @@ async function answer({ messages, limit, draft, answers }) {
   let at;
   try {
     const result = await compact({
-      messages: messages.map(([role, ...text]) => ({ role, content: long(text) })),
+      messages: messages.map(([role, text, times, stats]) => ({ role, content: long([text, times]), stats })),
       limit,
       draft: () => 'x'.repeat(draft),
       current: () => true,

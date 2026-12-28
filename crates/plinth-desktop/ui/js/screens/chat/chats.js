@@ -10,6 +10,7 @@
 // already brought are skipped, none are doubled, and a gap is noticed and loaded again. Words that are missing at the very end leave
 // no gap, so a reply that has ended is read once more: what is saved is right.
 import { api } from '../../api.js';
+import { size } from '../../chat-context.js';
 import { S, notify, chatEvents } from '../../store.js';
 
 const PAGE = 50;
@@ -468,7 +469,6 @@ export function offer(entry, ms) {
 
 /* ---------- sending ---------- */
 
-const encoder = new TextEncoder();
 /** The first words of the first message. The person can change it. */
 export function titleOf(text, files = []) {
   const line = text.split('\n').map((l) => l.replace(/^[\s#>*-]+/, '').trim()).find(Boolean) || files[0]?.name || '';
@@ -744,7 +744,7 @@ export function compact(v) {
     Object.assign(v, { sending: true, stopPending: false, compactError: null, error: null, compact: {} });
     changed();
     try {
-      const { request } = await api.chatsCompact({ id: v.cid, leaf: v.messages.at(-1).id, version: v.version, draft_bytes: encoder.encode(v.draft).length });
+      const { request } = await api.chatsCompact({ id: v.cid, leaf: v.messages.at(-1).id, version: v.version, draft_tokens: Math.ceil(size(v.draft) / 3) });
       v.compacting = request;
       live.add(v.cid);
     } catch (e) {

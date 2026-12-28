@@ -104,7 +104,7 @@ async function refresh(signal, key) {
 async function stream(history, signal, summary, append) {
   const r = await post('/v1/chat/completions', { model: model.id, generation: model.generation, messages: history, summary }, signal);
   const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
-  let buf = '', text = '', total, finished = false;
+  let buf = '', text = '', usage, thinking = false, finished = false;
   try {
     while (true) {
       const {value, done} = await reader.read();
@@ -121,13 +121,14 @@ async function stream(history, signal, summary, append) {
         if (event.error || (summary && choice?.finish_reason === 'length')) throw new Error('failed');
         const delta = choice?.delta?.content;
         if (delta) { text += delta; append?.(text); }
-        total = event.usage?.total_tokens ?? total;
+        thinking ||= !!choice?.delta?.reasoning_content;
+        usage = event.usage ?? usage;
       }
       if (finished) break;
     }
   } finally { await reader.cancel().catch(() => {}); }
   if (!finished || !text.trim()) throw new Error(finished ? 'failed' : 'offline');
-  return { text, total };
+  return { text, thinking, stats: { total_tokens: usage?.total_tokens, prompt_tokens: usage?.prompt_tokens } };
 }
 function restore(op) {
   if (!op?.prompt) return;
@@ -182,12 +183,12 @@ async function run(kind, key, retry) {
       bubble(user);
       const live = bubble({role:'assistant', content:'…'});
       const history = [...messages, user].map(({role, content}) => ({role, content}));
-      const {text, total} = await stream(history, signal, false, value => {
+      const {text, thinking, stats} = await stream(history, signal, false, value => {
         live.data = value;
         $('log').scrollTop = $('log').scrollHeight;
       });
       signal.throwIfAborted();
-      messages.push(user, {role:'assistant', name:model.name, content:text, stats:{total_tokens:total}});
+      messages.push(user, {role:'assistant', name:model.name, content:text, thinking, stats});
       op.prompt = null;
     }
   } catch (error) {

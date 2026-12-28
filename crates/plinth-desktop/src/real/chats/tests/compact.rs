@@ -1,9 +1,50 @@
 //! Summarizing the earlier messages of a conversation.
 
 use super::{
-    super::compact::{self, Notes, INSTRUCTION, INSTRUCTION_TOKENS, LONGEST},
+    super::compact::{self, scale_of, size, Notes, INSTRUCTION, INSTRUCTION_TOKENS, LONGEST},
     *,
 };
+use plinth_chatstore::{Message, RequestPath, Role, Summary};
+
+/// A branch with these messages, as (role, text, usage).
+fn path(messages: &[(&str, String, Value)]) -> RequestPath {
+    let message = |(i, (role, content, usage)): (usize, &(&str, String, Value))| Message {
+        id: MessageId(i as i64),
+        parent: None,
+        selected_child: None,
+        role: if *role == "user" { Role::User } else { Role::Assistant },
+        status: Status::Done,
+        content: content.clone(),
+        thinking: String::new(),
+        model: None,
+        target: None,
+        usage: Some(usage.clone()),
+        finish_reason: None,
+        created_at: i as i64,
+        updated_at: 0,
+        files: vec![],
+    };
+    let notes = messages.iter().find(|m| m.0 == "system").map(|m| Summary { covers_to: MessageId(0), content: m.1.clone(), model: None, created_at: 0 });
+    RequestPath { summary: notes, covered: vec![], messages: messages.iter().enumerate().filter(|(_, m)| m.0 != "system").map(message).collect() }
+}
+
+/// A reply from before the notes was asked for with everything they have replaced.
+#[test]
+fn a_count_from_before_the_notes_says_nothing() {
+    let mut p = path(&[("user", "x".repeat(6000), Value::Null), ("assistant", "ok".into(), json!({ "prompt_tokens": 1008 }))]);
+    assert_eq!(scale_of(&p, &Own::default()), 0.5);
+    p.summary = Some(Summary { covers_to: MessageId(0), content: "notes".into(), model: None, created_at: 5 });
+    assert_eq!(scale_of(&p, &Own::default()), 1.0);
+}
+
+/// The engine counts the system prompt with every request. Left out here, a long one with a short question would look like a model that
+/// makes three tokens of one, and there would be no room for any notes.
+#[test]
+fn the_system_prompt_is_part_of_what_the_engine_counted() {
+    let own = Own { system_prompt: Some("中".repeat(3000)), ..Default::default() };
+    let asked = |q: &str| scale_of(&path(&[("user", q.repeat(300), Value::Null), ("assistant", "ok".into(), json!({ "prompt_tokens": 2310 }))]), &own);
+    assert!((0.69..0.71).contains(&asked("中")), "{}", asked("中"));
+}
 
 /// The chat page of the gateway and this backend answer the same cases (`tools/test-chat-compact-cases.mjs`).
 #[test]
@@ -14,15 +55,16 @@ fn the_text_is_cut_as_the_page_has_always_cut_it() {
     assert!(cases.len() >= 16);
     for case in cases {
         let name = &case["name"];
-        let messages: Vec<(&str, String)> =
-            case["messages"].as_array().unwrap().iter().map(|m| (m[0].as_str().unwrap(), m[1].as_str().unwrap().repeat(m[2].as_u64().unwrap() as usize))).collect();
-        let messages: Vec<_> = messages.iter().map(|(role, text)| (*role, text.as_str())).collect();
+        let messages: Vec<(&str, String, Value)> =
+            case["messages"].as_array().unwrap().iter().map(|m| (m[0].as_str().unwrap(), m[1].as_str().unwrap().repeat(m[2].as_u64().unwrap() as usize), m[3].clone())).collect();
+        let scale = scale_of(&path(&messages), &Own::default());
+        let messages: Vec<_> = messages.iter().map(|(role, text, _)| (*role, text.as_str())).collect();
         let (earlier, recent) = messages.split_at(messages.len() - 2);
         let recent: Vec<_> = recent.iter().map(|m| m.1).collect();
         let answers = case["answers"].as_array().unwrap();
         let mut requests = Vec::new();
         let mut run = || {
-            let mut notes = Notes::new(earlier, &recent, case["limit"].as_u64().unwrap() as u32, case["draft"].as_u64().unwrap())?;
+            let mut notes = Notes::new(earlier, &recent, case["limit"].as_u64().unwrap() as u32, case["draft"].as_i64().unwrap(), scale)?;
             loop {
                 let texts = notes.next_pass()?;
                 for (i, text) in texts.iter().enumerate() {
@@ -48,11 +90,10 @@ fn the_text_is_cut_as_the_page_has_always_cut_it() {
 fn the_notes_get_more_room_in_a_larger_context() {
     assert!(INSTRUCTION.len() as i64 <= 3 * INSTRUCTION_TOKENS);
     for (context, free) in [(512, 64), (1024, 128), (2048, 256), (4096, 512), (8192, 1024), (262_144, 32_768)] {
-        let text = "x".repeat(context as usize * 2);
-        let mut notes = Notes::new(&[("user", &text)], &["q", "a"], context, 0).unwrap();
-        // even if each byte is a token
-        let longest = notes.next_pass().unwrap().iter().map(String::len).max().unwrap();
-        assert_eq!(longest + INSTRUCTION_TOKENS as usize + 128 + free, context as usize, "{context}");
+        let text = "字".repeat(context as usize * 2);
+        let mut notes = Notes::new(&[("user", &text)], &["q", "a"], context, 0, 1.0).unwrap();
+        let longest = notes.next_pass().unwrap().iter().map(|t| size(t)).max().unwrap();
+        assert_eq!(longest / 3 + INSTRUCTION_TOKENS + 128 + free, i64::from(context), "{context}");
     }
 }
 
@@ -122,7 +163,7 @@ impl Rig {
         self.app.chats.of(id).await.unwrap()
     }
 
-    pub(super) async fn compact(&self, id: ConversationId, leaf: MessageId, version: i64, draft: u64) -> Result<Value, Coded> {
+    pub(super) async fn compact(&self, id: ConversationId, leaf: MessageId, version: i64, draft: u32) -> Result<Value, Coded> {
         compact::start(&self.app, self.page.clone(), id, leaf, version, draft).await
     }
 
@@ -215,7 +256,7 @@ async fn the_notes_take_the_place_of_the_old_messages_in_the_next_request() {
     assert!(log.is_empty(), "{log}");
 }
 
-/// About 200,000 tokens in a context of 256K, and notes of more than 20,000: they are saved as they are and go out with the next message.
+/// More than 200,000 tokens in a context of 256K, and notes of more than 20,000: they are saved as they are and go out with the next message.
 #[tokio::test]
 async fn long_notes_of_a_long_conversation_are_kept_whole() {
     let (mut rig, server) = (rig(), Server::new().await);
@@ -237,7 +278,7 @@ async fn long_notes_of_a_long_conversation_are_kept_whole() {
     rig.is_unchanged(id, version).await;
 
     let t = rig.compact(id, leaf, version, 0).await.unwrap();
-    let notes = ["note ".repeat(20_000), "b ".repeat(500), "c ".repeat(500), "d ".repeat(500)];
+    let notes = ["note ".repeat(20_000), "b ".repeat(500)];
     assert!(notes[0].len() > LONGEST);
     let mut text = String::new();
     for n in &notes {
@@ -248,7 +289,7 @@ async fn long_notes_of_a_long_conversation_are_kept_whole() {
     }
     assert_eq!(text, format!("user: {question}\nassistant: {answer}\n").repeat(40), "all of it was read");
     let (done, steps) = rig.compacted(&t["request"]).await;
-    assert_eq!((steps.len(), &done["error"]), (4, &Value::Null));
+    assert_eq!((steps.len(), &done["error"]), (2, &Value::Null));
     let summary = notes.map(|n| n.trim().to_string()).join("\n");
     assert_eq!(cmds::get(&rig.app, id).await.unwrap()["summary"]["content"], summary);
     let t = rig.send(id, Some(leaf.0), done["version"].as_i64().unwrap(), "next").await;
@@ -286,7 +327,7 @@ async fn a_megabyte_is_summarized_in_a_small_context() {
         }
     };
     assert_eq!((&done["version"], &done["error"]), (&json!(version + 1), &Value::Null));
-    assert!(steps[0].2 > 100 && steps.len() == requests && steps.last().unwrap().0 == 3, "{:?}", steps.last());
+    assert!(steps[0].2 > 48 && steps.len() == requests && steps.last().unwrap().0 == 2, "{:?}", steps.last());
 }
 
 #[tokio::test]
@@ -351,17 +392,17 @@ async fn notes_that_are_too_long_together_are_summarized_again() {
     rig.run_local(&server, "llama_cpp");
     rig.local_context(1536);
     let (id, _) = rig.create(Some(Pick::Local {})).await;
-    let long = "words ".repeat(170);
+    let long = "words ".repeat(510);
     let (ids, version) = rig.fill(id, None, &[(&long, Some("a1")), (&long, Some("a2")), ("q3", Some("a3"))]).await;
     // a draft that leaves only a little room
     let t = rig.compact(id, ids[2].1, version, 900).await.unwrap();
-    for (sent, answer) in [(format!("user: {long}\nassistant: a1\n"), "a".repeat(150)), (format!("user: {long}\nassistant: a2\n"), "b".repeat(150))] {
+    for (sent, answer) in [(format!("user: {long}\nassistant: a1\n"), "a".repeat(400)), (format!("user: {long}\nassistant: a2\n"), "b".repeat(400))] {
         let conn = server.next_local().await;
         assert_eq!(conn.contents().pop().unwrap().1, sent);
         conn.notes(&answer).await;
     }
     let conn = server.next_local().await;
-    assert_eq!(conn.contents()[1].1, format!("{}\n{}\n", "a".repeat(150), "b".repeat(150)));
+    assert_eq!(conn.contents()[1].1, format!("{}\n{}\n", "a".repeat(400), "b".repeat(400)));
     conn.notes("both").await;
     let (done, steps) = rig.compacted(&t["request"]).await;
     assert_eq!((steps, &done["version"]), (vec![(1, 1, 2), (1, 2, 2), (2, 1, 1)], &json!(version + 1)));

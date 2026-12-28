@@ -434,9 +434,8 @@ function composerHtml(c) {
 function carried(c) {
   if (!c.summary) return c.messages;
   const from = c.messages.findIndex((m) => m.id === c.summary.covers_to) + 1;
-  const rest = c.messages.slice(from), last = rest.at(-1);
   // the figures of a reply from before the notes count what the notes have replaced
-  if (last && last.created_at < c.summary.created_at) rest[rest.length - 1] = { ...last, beforeCompaction: true };
+  const rest = c.messages.slice(from).map((m) => (m.created_at < c.summary.created_at ? { ...m, beforeCompaction: true } : m));
   return [{ role: 'system', content: c.summary.content }, ...rest];
 }
 /** Whether there is something to summarize: a complete answer to the last question, and more than one message before it. */

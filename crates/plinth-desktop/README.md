@@ -176,7 +176,7 @@ are the host's, and an unknown field is refused. An error is the coded JSON of e
 | `chats_send`, `chats_edit` | `{ id, parent, version, content, files? }` | a turn. `parent`: the last message on the page, or for an edit the parent of the edited message; null for the first |
 | `chats_regenerate` | `{ id, parent, version }` | a turn. `parent` is the user message |
 | `chats_continue` | `{ id, parent, version, content }` | a turn. `parent` is the reply. `content` is the word for "continue": it is sent as a visible message when the engine cannot take up its own last word |
-| `chats_compact` | `{ id, leaf, version, draft_bytes? }` | `{ request, conversation }`. Has notes made that stand for everything before the last question. `leaf` is the last message on the page, `draft_bytes` the UTF-8 length of the draft. Only on a click |
+| `chats_compact` | `{ id, leaf, version, draft_tokens? }` | `{ request, conversation }`. Has notes made that stand for everything before the last question. `leaf` is the last message on the page, `draft_tokens` the estimate of `ui/js/chat-context.js` for the draft. Only on a click |
 | `chat_cancel` | `{ id }` | nothing. `id` is the `request` of a turn or of `chats_compact` |
 | `chats_models` | `{ key_ref }` | `{ data: [{ id }] }` from the saved service. Only on a click |
 | `chats_export` | `{ id, format: "json" or "markdown" }` | `{ cancelled, path }`, after a save dialog |

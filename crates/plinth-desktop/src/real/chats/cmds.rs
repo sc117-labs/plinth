@@ -500,16 +500,16 @@ pub struct CompactReq {
     /// The last message on the page.
     leaf: MessageId,
     version: i64,
-    /// The length of the draft in the composer in UTF-8 bytes: that much room is left for it.
+    /// How long the draft in the composer is, estimated as `ui/js/chat-context.js` does: that much room is left for it.
     #[serde(default)]
-    draft_bytes: u64,
+    draft_tokens: u32,
 }
 
 /// Has the model of the conversation write notes that stand for everything before the last question. Only on a click.
 #[tauri::command]
 pub async fn chats_compact(view: Webview, handle: AppHandle, app: A<'_>, req: CompactReq) -> R<Value> {
     from_page(&view)?;
-    compact::start(app.inner(), Page::of(app.inner(), &handle), req.id, req.leaf, req.version, req.draft_bytes).await.map_err(plain)
+    compact::start(app.inner(), Page::of(app.inner(), &handle), req.id, req.leaf, req.version, req.draft_tokens).await.map_err(plain)
 }
 
 #[derive(Deserialize)]
