@@ -296,7 +296,7 @@ impl Reading {
 
 
     /// The next text for one request, of whole lines as long as they fit. `None` at the end.
-    pub fn next(&mut self, most: i64) -> Option<Piece> {
+    pub fn next(&mut self, most: i64) -> Result<Option<Piece>, NoSpace> {
         let (mut text, mut used) = (String::new(), 0i64);
         let mut ranges = Vec::new();
         let mut left_used = 0i64;
@@ -332,6 +332,10 @@ impl Reading {
                 continue;
             }
             if text.is_empty() {
+                if needs_label && most <= label_size {
+                    // The file name alone is larger than a whole part. No part of this file can be read with its name.
+                    return Err(NoSpace);
+                }
                 if needs_label {
                     text.push_str(self.label(file));
                     used += label_size;
@@ -375,7 +379,7 @@ impl Reading {
             break;
         }
         if text.is_empty() {
-            return None;
+            return Ok(None);
         }
         self.left -= left_used;
         let file = first_file.unwrap_or(0);
@@ -389,7 +393,7 @@ impl Reading {
                 *page += *pages;
             }
         }
-        Some(Piece { text, file, from, to, ranges, left_used, page_restore })
+        Ok(Some(Piece { text, file, from, to, ranges, left_used, page_restore }))
     }
 
     /// A text that was too much is to be read again.

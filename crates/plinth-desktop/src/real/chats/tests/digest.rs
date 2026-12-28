@@ -184,7 +184,7 @@ fn a_single_long_line_is_read_quickly() {
     let started = std::time::Instant::now();
     let mut read = String::with_capacity(text.len());
     let mut parts = 0usize;
-    while let Some(piece) = reading.next(most) {
+    while let Some(piece) = reading.next(most).unwrap() {
         parts += 1;
         read.push_str(&piece.text);
     }
@@ -225,7 +225,7 @@ fn a_file_label_is_counted_in_the_limit_of_a_part() {
     let most = notes.most();
     let mut reading = notes.begin_pass().unwrap();
     let (mut alpha, mut beta, mut current) = (0, 0, None);
-    while let Some(piece) = reading.next(most) {
+    while let Some(piece) = reading.next(most).unwrap() {
         assert!(size(&piece.text) <= most, "a part is {} > {most}", size(&piece.text));
         for line in piece.text.lines() {
             if line == labels[0] {
@@ -244,6 +244,20 @@ fn a_file_label_is_counted_in_the_limit_of_a_part() {
         current = None;
     }
     assert_eq!((alpha, beta), (400, 400));
+}
+
+/// A file name that alone is larger than a whole part is refused, instead of producing one-character parts forever.
+#[test]
+fn a_file_label_larger_than_a_part_is_refused() {
+    let name = format!("{}.txt", "a".repeat(220));
+    let docs = vec![(name.clone(), "text".into(), "line\n".repeat(400)), ("b.txt".into(), "text".into(), "other\n".repeat(400))];
+    let mut notes = super::super::compact::Notes::of_documents(docs, "compare", &[], Some(2048), 1.0).unwrap();
+    // Halving leaves 192 characters for a part, less than this name's label.
+    notes.halve(400);
+    let most = notes.most();
+    let mut reading = notes.begin_pass().unwrap();
+    assert!(most < super::super::compact::size(&format!("[File: {name} (2000 bytes)]\n")));
+    assert!(reading.next(most).is_err(), "a label that cannot fit in a part is refused");
 }
 
 /// Two long documents with the same headings are read side by side. Each request names the file its content comes from,
