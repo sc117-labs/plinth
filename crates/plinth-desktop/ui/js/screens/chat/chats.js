@@ -51,6 +51,9 @@ const coded = (e) => (e?.code ? { code: e.code, params: e.params || {}, next: e.
 /** Whether the backend would refuse another turn: it writes a reply or a summary, or has one that is not saved. */
 const taken = (v) => !!(v.busy || v.sending || v.compacting || v.unsaved);
 export const occupied = (v) => taken(v) || !!v.doing;
+/** Whether nothing may be asked now: also not while the conversation waits for a model, because it still has what it went to before. It is
+ *  looked at once more right before a request, for a press can have waited while something else was chosen. */
+const barred = (v) => taken(v) || !!v.want;
 export const isOpen = (cid) => S.chat.cid != null && S.chat.cid === cid;
 
 /* ---------- messages ---------- */
@@ -483,7 +486,7 @@ export async function send(v, text, files = [], typed = true, target = { kind: '
   const { pick } = v;
   if (v.cid == null) v.pinned = target; // also when it comes back into the composer
   const done = await alone(v, () => {
-    if (taken(v) || v.gone) return false;
+    if (barred(v) || v.gone) return false;
     went = true;
     const parent = v.messages.at(-1)?.id ?? null;
     const user = { role: 'user', content: text, done: true, _new: true, ...(files.length ? { attachments: files } : {}) };
@@ -515,7 +518,7 @@ export const questionOf = (v, i) => { let q = i - 1; while (q >= 0 && v.messages
 export function again(v, reply = v.messages.at(-1)?.id) {
   return alone(v, () => {
     const q = questionOf(v, at(v, reply)), question = v.messages[q], old = v.messages[q + 1];
-    if (taken(v) || !old?.done || question?.id == null) return false;
+    if (barred(v) || !old?.done || question?.id == null) return false;
     if (reply !== v.messages.at(-1).id) v.hold = q + 1;
     const rest = v.messages.splice(q + 1);
     v.messages.push(answer());
@@ -528,7 +531,7 @@ export function goOn(v, word) {
   const reply = v.messages.at(-1)?.id;
   return alone(v, () => {
     const last = v.messages.at(-1);
-    if (taken(v) || !last?.done || last.id == null || last.id !== reply) return false;
+    if (barred(v) || !last?.done || last.id == null || last.id !== reply) return false;
     v.messages.push(answer());
     return ask(v, () => api.chatsContinue({ id: v.cid, parent: last.id, version: v.version, content: word }), { word });
   });
@@ -576,7 +579,7 @@ export function sendEdit(v) {
   const e = v.editing;
   return alone(v, () => {
     const i = at(v, e?.id), old = v.messages[i];
-    if (!old || v.editing !== e || taken(v)) return false;
+    if (!old || v.editing !== e || barred(v)) return false;
     const { draft: text, attachments: files } = e, parent = v.messages[i - 1]?.id ?? null;
     const user = { role: 'user', content: text, done: true, ...(files.length ? { attachments: files } : {}) };
     const rest = v.messages.splice(i);
@@ -610,11 +613,14 @@ async function arrive(c, from) {
   await open(c.id);
   return isOpen(c.id) ? c.id : null;
 }
-/** A new conversation with everything up to this message. Its id when it is shown. */
+/** A new conversation with everything up to this message. Its id when it is shown. It goes where this one goes, so none is made while this
+ *  one waits for a model, and who chooses something here before the copy has come stays here. */
 export async function fork(v, id, title) {
   const from = moves;
-  await v.choosing; // the copy takes along where it goes
-  try { return await arrive(await api.chatsFork(v.cid, id, title), from); }
+  await v.choosing;
+  if (v.want) return null;
+  const { choices } = v;
+  try { const c = await api.chatsFork(v.cid, id, title); return await arrive(c, v.choices === choices ? from : null); }
   catch (e) { v.error = coded(e); changed(); return null; }
 }
 
@@ -725,7 +731,7 @@ export function stop(v) {
 /** Has notes made that stand for everything before the last question. The progress comes as events. */
 export function compact(v) {
   return alone(v, async () => {
-    if (taken(v) || !v.messages.length) return;
+    if (barred(v) || !v.messages.length) return;
     Object.assign(v, { sending: true, stopPending: false, compactError: null, error: null, compact: {} });
     changed();
     try {

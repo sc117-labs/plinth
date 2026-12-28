@@ -382,37 +382,70 @@ test('a model that another conversation takes the place of is not dropped withou
   assert.deepEqual([starts.map((x) => x.i), c.target, other.target], [[1, 2], CLOUD, TARGET(2)]);
 });
 
-test('a copy that is made while a model starts waits for it as well', async () => {
+test('no copy is made while a model starts, for it would go to where the conversation went before', async () => {
   await service();
-  const c = await open(CLOUD), reply = [...c.messages.values()].at(-1);
+  const c = await open(CLOUD), id = String([...c.messages.values()].at(-1).id), old = { dataset: { id }, classList: $('#chat-send').classList, addEventListener() {} };
+  const item = async () => { await act('chats-message-menu', $(`[data-action="chats-message-menu"][data-id="${id}"]`)); const found = $('#chat-menu').querySelector('[data-action="chats-fork"]') || $(`.msg-actions [data-action="chats-fork"]`); return found; };
+  assert.equal((await item()).disabled, false);
   await starting(1);
-  await act('chats-fork', { dataset: { id: String(reply.id) } });
+  assert.equal((await item()).disabled, true);
+  await act('chats-fork', old);
+  assert.equal(h.calls('chats_fork').length, 0, 'also not with a button from before');
+  assert.equal(S.chat.cid, c.id);
+  starts[0].runs();
+  await settle();
+  assert.equal((await item()).disabled, false);
+  await act('chats-fork', old);
   assert.notEqual(S.chat.cid, c.id);
+  assert.deepEqual(fake.conversations.get(S.chat.cid).target, TARGET(1));
+});
+
+test('who starts a model before a copy has come stays in the conversation it was started for', async () => {
+  await service();
+  const c = await open(CLOUD), g = gate();
+  fake.hold.chats_fork = g.wait;
+  void act('chats-fork', { dataset: { id: String([...c.messages.values()].at(-1).id) } });
+  await settle();
+  await starting(1);
+  g.open();
+  await settle();
+  assert.equal(S.chat.cid, c.id);
   assert.match(why(), /Starting Beta-27B/);
   starts[0].runs();
   await settle();
-  assert.deepEqual([c.target, fake.conversations.get(S.chat.cid).target], [TARGET(1), TARGET(1)]);
-  assert.equal(starts.length, 1);
+  assert.deepEqual(c.target, TARGET(1));
 });
 
-test('a copy that comes after the start is over has what came of it, and starts nothing again', async () => {
+test('a press that had to wait asks nothing when a model was started meanwhile, and what was typed stays', async () => {
   await service();
-  for (const fails of [true, false]) {
-    const c = await open(CLOUD), reply = [...c.messages.values()].at(-1), g = gate();
+  const PICTURE = { kind: 'image', name: 'a.png', size: 3, mime: 'image/png', url: 'data:image/png;base64,YWFh' };
+  const asked = () => fake.calls.filter(([cmd]) => /^chats_(send|edit|regenerate|continue|compact)$/.test(cmd)).map(([cmd]) => cmd);
+  const presses = {
+    send: () => { S.chat.attachments = [PICTURE]; h.type('only for this PC'); return act('chat-send'); },
+    again: () => chats.again(S.chat), goOn: () => chats.goOn(S.chat, 'Continue'), compact: () => chats.compact(S.chat),
+    sendEdit: () => chats.sendEdit(S.chat),
+  };
+  for (const [name, press] of Object.entries(presses)) {
+    const c = await h.open([['q', 'a'], ['q2', 'a2']], { target: CLOUD }), g = gate();
     runs(0);
     starts = [];
+    if (name === 'sendEdit') { await chats.beginEdit(S.chat, [...c.messages.values()][2].id); S.chat.editing.draft = 'changed'; }
+    fake.calls = [];
+    fake.hold.chats_get = g.wait;
+    void chats.load(S.chat);
+    void press();
+    await settle();
     await starting(1);
-    fake.hold.chats_fork = g.wait;
-    void act('chats-fork', { dataset: { id: String(reply.id) } });
-    await settle();
-    if (fails) starts[0].fails('start_out_of_memory'); else starts[0].runs();
-    await settle();
     g.open();
     await settle();
-    assert.notEqual(S.chat.cid, c.id);
-    assert.equal(starts.length, 1);
-    assert.deepEqual(fake.conversations.get(S.chat.cid).target, fails ? CLOUD : TARGET(1));
-    if (fails) assert.match(why(), /Beta-27B did not start/); else assert.equal(why(), null);
+    assert.deepEqual(asked(), [], name);
+    assert.equal(S.chat.messages.length, 4, name);
+    if (name === 'send') assert.deepEqual([$('#chat-in').value, S.chat.attachments.map((a) => a.name)], ['only for this PC', ['a.png']]);
+    if (name === 'sendEdit') assert.equal(S.chat.editing.draft, 'changed');
+    starts[0].runs();
+    await settle();
+    assert.deepEqual([asked(), c.target], [[], TARGET(1)], name);
+    if (name === 'send') { S.chat.attachments = []; await act('chat-send'); assert.deepEqual([asked(), c.target.kind], [['chats_send'], 'local']); }
   }
 });
 

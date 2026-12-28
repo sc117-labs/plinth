@@ -227,7 +227,7 @@ function choices(c, m, i) {
   return [
     ['chat-copy', 'copy', t('common.copy'), !m.content],
     ['chats-regenerate', 'refresh', t('chats.regenerate'), !canRepeat(c, i)],
-    ['chats-fork', 'fork', t('chats.fork'), lockedAway(c)],
+    ['chats-fork', 'fork', t('chats.fork'), lockedAway(c) || !!c.want], // the copy would go where this one went before
     ['chats-delete-message', 'trash', t('chats.delete'), lockedAway(c) || c.sending || !!c.doing],
   ];
 }
@@ -1026,8 +1026,8 @@ export const actions = {
   'chats-edit-send'() { return sendEdit(); },
   async 'chats-fork'(b) {
     side.closeMenu();
-    const c = S.chat, { want } = c, shown = await chats.fork(c, Number(b.dataset.id), t('chats.fork_title', { title: side.nameOf(c.meta) }));
-    if (shown != null && want) targets.follow(S.chat, c, want);
+    if (S.chat.want) return bad(b);
+    const c = S.chat, shown = await chats.fork(c, Number(b.dataset.id), t('chats.fork_title', { title: side.nameOf(c.meta) }));
     if (shown != null && side.focusFree()) $('#h-chat')?.focus(); // another page now: say its name, and do not leave the focus nowhere
   },
   async 'chats-delete-message'(b) {
