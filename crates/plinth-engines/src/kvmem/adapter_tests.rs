@@ -830,7 +830,7 @@ fn relative_model_shards_are_all_bound_absolute_and_failed_resolution_is_rejecte
     let spec = adapter.launch_spec(&prepared, &preset, &hw);
     let launched = flag_value(&spec.args, "--model");
     assert!(Path::new(launched).is_absolute(), "--model must be absolute: {launched}");
-    assert_eq!(Path::new(launched), prepared.model.first().as_path());
+    assert_eq!(Path::new(launched), prepared.model.first());
 
     // Failure path: a relative shard that cannot be made absolute is rejected, never kept relative.
     let bad = ModelFiles {
