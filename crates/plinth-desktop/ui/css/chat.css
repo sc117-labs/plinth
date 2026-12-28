@@ -105,17 +105,22 @@ p.chat-cloud, .chat-cloud > summary { display: flex; align-items: center; gap: v
 .chat-name > .icon { flex: none; }
 .chat-head .badge { flex: none; }
 .chat-more { flex: none; }
-.chat-prompted { flex: none; gap: var(--space-4); cursor: pointer; }
+.chat-prompted { flex: none; gap: var(--space-4); background: var(--color-chip); color: var(--color-text); cursor: pointer; }
+.chat-prompted:hover { background: var(--color-hover); }
 .chat-prompted .icon { width: 14px; height: 14px; }
 .chat-options { width: min(400px, calc(100vw - 16px)); max-height: calc(100dvh - 16px); overflow-y: auto; padding: var(--space-16); }
 .chat-options:focus-visible { outline: none; }
-.chat-options > div { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-10); }
-.chat-field { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-4); font: var(--type-meta); color: var(--color-text); }
+.chat-options > div { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--space-20); }
+.chat-options > div > div:not([class]) { display: grid; gap: var(--space-8); }
+.chat-options-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: calc(var(--space-8) * -1); }
+.chat-field { display: grid; grid-template-columns: minmax(0, 1fr); align-content: start; gap: var(--space-4); font: var(--type-meta); color: var(--color-text); }
 .chat-field > .seg { justify-self: start; }
 .chat-field textarea { min-height: 88px; max-height: 38vh; field-sizing: content; resize: vertical; padding: var(--space-10) var(--space-14); font: var(--type-body); }
 .chat-field [aria-invalid="true"] { border-color: var(--color-ink); background: var(--color-danger-wash); }
+.chat-wrong { color: var(--color-ink); font-weight: 600; }
+.chat-wrong:empty { display: none; }
 .chat-numbers { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--space-8); }
-.chat-options-note { padding-top: var(--space-10); border-top: var(--layout-hairline) solid var(--color-outline); }
+.chat-options-note { padding-top: var(--space-14); border-top: var(--layout-hairline) solid var(--color-outline); }
 .chat-options-foot { display: flex; align-items: center; gap: var(--space-12); }
 .chat-options-foot > .btn { margin-left: auto; }
 @media (max-width: 420px) { .chat-numbers { grid-template-columns: repeat(2, minmax(0, 1fr)); } }

@@ -344,7 +344,7 @@ const short = (model) => String(model || '').split('/').at(-1);
 function hindranceHtml(c) {
   // a start that failed is told also when the conversation can go on with what it had
   const why = hindrance(c) || (c.launchError ? 'not-started' : null), target = targets.targetOf(c), { service } = targets;
-  if (!why || why === 'service-unknown') return '';
+  if (!why || why === 'service-unknown' || (why === 'options' && options.showing(c))) return '';
   const button = (action, label, data = '') => `<button type="button" class="btn btn-outline sm" data-action="${action}" ${data}>${label}</button>`;
   const box = (text, ...buttons) => `<div class="notice" id="chat-why">${ico('info')}<div class="grow"><span>${text}</span>${buttons.some(Boolean) ? `<div class="chips">${buttons.join('')}</div>` : ''}</div></div>`;
   const use = running() ? button('chat-pick-running', th('chats.use_running', { model: S.instance.name })) : '';
@@ -484,7 +484,7 @@ function headHtml(c) {
   const menu = c.cid == null ? '' : `<button type="button" class="icon-btn" id="chat-title-menu" data-action="chats-menu" data-where="top" data-id="${c.cid}" aria-haspopup="menu" aria-label="${ta('chats.more_for', { name })}">${ico('more', true)}</button>`;
   return `<button type="button" class="icon-btn" id="chat-drawer" data-action="chats-drawer" aria-expanded="${side.drawerOpen()}" aria-controls="chat-side" aria-label="${ta('chats.open_list')}">${ico('sidebar', true)}</button>
     <div class="chat-title">${title}${menu}</div>
-    ${c.temporary ? `<span class="badge plain mist">${t('chats.temporary')}</span>` : ''}${options.promptOf(c) ? `<button type="button" class="badge plain sage chat-prompted" data-action="chat-options" title="${ta('chats.has_prompt')}">${ico('edit', true)}<span>${t('chats.has_prompt')}</span></button>` : ''}${modelHtml(c)}`;
+    ${c.temporary ? `<span class="badge plain mist">${t('chats.temporary')}</span>` : ''}${options.promptOf(c) ? `<button type="button" class="badge plain chat-prompted" data-action="chat-options" title="${ta('chats.has_prompt')}">${ico('edit', true)}<span>${t('chats.has_prompt')}</span></button>` : ''}${modelHtml(c)}`;
 }
 /** The name of what answers this conversation, and the way to another one. */
 function modelHtml(c) {

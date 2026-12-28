@@ -3,7 +3,7 @@
 //
 // A field is saved when it is left. What could not be saved stays in the field, and nothing is sent until it is saved or given up
 // (chats.js, `configure`): what goes out is always what the panel shows.
-import { $, esc, ico, bad, errParts } from '../../util.js';
+import { $, esc, ico, errParts } from '../../util.js';
 import { S, running } from '../../store.js';
 import { t, th, ta } from '../../i18n.js';
 import { parseHtml, morph } from './view.js';
@@ -16,8 +16,10 @@ const NUMBERS = [['temperature', 'chats.temperature'], ['top_p', 'chats.top_p'],
 const WHOLE = new Set(['top_k', 'max_tokens']);
 const THINKING = [['', 'chats.default'], ['on', 'chats.on'], ['off', 'chats.off']];
 
-/** The conversation the panel was opened for, while it is open, and what it said last. */
-const P = { v: null, said: '' };
+/** The conversation the panel was opened for, while it is open, what it said last, and the fields that hold no number: `{ name: words }`. */
+const P = { v: null, said: '', wrong: {} };
+/** Whether the panel of this conversation is open: what is wrong is said in there then, and not above the composer as well. */
+export const showing = (v) => P.v === v;
 const box = () => $('#chat-options');
 const locked = (v) => (!v.temporary && chats.readOnly()) || v.loaded === false;
 
@@ -47,19 +49,19 @@ function withField(settings, name, text) {
 
 /* ---------- the panel ---------- */
 
-const number = ([name, label], off) => `<label class="chat-field"><span>${t(label)}</span><input class="input mono" id="chat-option-${name}" data-keep data-option="${name}" type="text" inputmode="${WHOLE.has(name) ? 'numeric' : 'decimal'}" autocomplete="off" spellcheck="false" placeholder="${ta('chats.default')}"${off ? ' disabled' : ''}></label>`;
+const number = ([name, label], off) => `<label class="chat-field"><span>${t(label)}</span><input class="input" id="chat-option-${name}" data-keep data-option="${name}" type="text" inputmode="${WHOLE.has(name) ? 'numeric' : 'decimal'}" autocomplete="off" spellcheck="false" placeholder="${ta('chats.default')}" aria-describedby="chat-wrong-${name}"${P.wrong[name] ? ' aria-invalid="true"' : ''}${off ? ' disabled' : ''}><span class="chat-wrong" id="chat-wrong-${name}" role="alert">${P.wrong[name] || ''}</span></label>`;
 function html(v) {
   const off = locked(v), cloud = targets.targetOf(v)?.kind === 'service', i = S.instance;
   const failed = v.settingsError ? errParts(v.settingsError) : null;
   return `<div>
+    <header class="chat-options-head"><h2 class="t-card">${t('chats.options_title')}</h2><button type="button" class="icon-btn" data-action="chat-options-close" aria-label="${ta('common.close')}" title="${ta('common.close')}">${ico('close', true)}</button></header>
     ${failed ? `<div class="notice" role="alert">${ico('warning', true)}<div class="grow"><span>${t('chats.options_unsaved')} ${esc(failed.what)}</span><div class="chips"><button type="button" class="btn btn-outline sm" data-action="chat-options-retry">${t('chats.try_again')}</button><button type="button" class="btn btn-ghost sm" data-action="chat-options-drop">${t('chats.options_drop')}</button></div></div></div>` : ''}
     <label class="chat-field"><span>${t('chats.system_prompt')}</span><textarea class="input" id="chat-option-system_prompt" data-keep data-option="system_prompt" rows="4" placeholder="${ta('chats.system_prompt_empty')}"${off ? ' disabled' : ''}></textarea></label>
     <div class="chat-numbers">${NUMBERS.map((x) => number(x, off)).join('')}</div>
-    ${number(['max_tokens', 'chat.longest_answer'], off)}
-    <p class="t-meta">${t(cloud ? 'chats.no_limit_service' : 'chat.no_limit_means_the_engine')}</p>
-    ${cloud ? `<p class="t-meta">${t('chats.options_service')}</p>` : `<div class="chat-field"><span id="chat-thinking-name">${t('chat.thinking')}</span><div class="seg" id="chat-thinking" role="radiogroup" aria-labelledby="chat-thinking-name">${THINKING.map(([value, label]) => `<label><input type="radio" name="chat-thinking" data-keep data-option="thinking" value="${value}"${off ? ' disabled' : ''}><span>${t(label)}</span></label>`).join('')}</div></div>
-    <p class="t-meta">${t('chats.thinking_default')}</p>
-    <p class="t-meta">${t('chat.thinking_hint')}</p>`}
+    <div>${number(['max_tokens', 'chat.longest_answer'], off)}
+      <p class="t-meta">${t(cloud ? 'chats.no_limit_service' : 'chat.no_limit_means_the_engine')}</p></div>
+    ${cloud ? `<p class="t-meta">${t('chats.options_service')}</p>` : `<div><div class="chat-field"><span id="chat-thinking-name">${t('chat.thinking')}</span><div class="seg" id="chat-thinking" role="radiogroup" aria-labelledby="chat-thinking-name">${THINKING.map(([value, label]) => `<label><input type="radio" name="chat-thinking" data-keep data-option="thinking" value="${value}"${off ? ' disabled' : ''}><span>${t(label)}</span></label>`).join('')}</div></div>
+      <p class="t-meta">${t('chats.thinking_default')}</p></div>`}
     <p class="t-meta chat-options-note">${t('chats.options_from_next')}</p>
     <div class="chat-options-foot">${!cloud && running() && i.ctx > 0 ? `<span class="t-meta">${th('hub.context', { context: i.ctx })}</span>` : ''}<span class="t-meta" id="chat-options-said" role="status">${P.said}</span>${cloud ? '' : `<button type="button" class="btn btn-ghost sm" data-action="goto" data-to="monitor">${t('common.monitor')}</button>`}</div></div>`;
 }
@@ -69,15 +71,15 @@ function fill(all = false) {
   for (const f of box().querySelectorAll('[data-option]')) {
     const value = shown(settings, f.dataset.option);
     if (f.type === 'radio') { f.checked = f.value === value; continue; }
-    if (!all && (f === document.activeElement || f.getAttribute('aria-invalid') === 'true')) continue;
+    if (!all && (f === document.activeElement || P.wrong[f.dataset.option])) continue;
     if (f.value !== value) f.value = value;
-    f.removeAttribute('aria-invalid');
   }
 }
 export function openOptions(b) {
-  Object.assign(P, { v: S.chat, said: '' });
+  Object.assign(P, { v: S.chat, said: '', wrong: {} });
   openBeside(box(), b, html(S.chat));
   fill(true);
+  if (S.chat.settingsError) chats.changed(); // it is said in here now
 }
 export function closeOptions() { try { box()?.hidePopover?.(); } catch { /* it was closed */ } }
 /** The panel follows what happens while it is open: another model, a save that failed. */
@@ -88,15 +90,22 @@ export function drawOptions() {
   morph(b.firstElementChild, parseHtml(html(P.v)).firstElementChild);
   fill();
 }
+function right(name) {
+  if (P.wrong[name]) { delete P.wrong[name]; drawOptions(); }
+}
 /** Saves a field when it holds something else than is saved. */
 function commit(f) {
   const { v } = P, name = f.dataset.option;
   if (!v || f.disabled || (f.type === 'radio' && !f.checked)) return;
   const settings = chats.settingsOf(v);
-  if (f.value === shown(settings, name)) { f.removeAttribute('aria-invalid'); return; }
+  if (f.value === shown(settings, name)) { right(name); return; }
   const next = withField(settings, name, f.value);
-  if (!next) { f.setAttribute('aria-invalid', 'true'); bad(f, t(WHOLE.has(name) ? 'chats.not_whole' : 'chats.not_a_number', { name: t(NUMBERS.find(([n]) => n === name)?.[1] || 'chat.longest_answer') })); return; }
-  f.removeAttribute('aria-invalid');
+  if (!next) {
+    P.wrong[name] = t(WHOLE.has(name) ? 'chats.not_whole' : 'chats.not_a_number');
+    drawOptions();
+    return;
+  }
+  right(name);
   void save(v, next);
 }
 async function save(v, settings) {
@@ -108,11 +117,12 @@ async function save(v, settings) {
 }
 // Escape and a press elsewhere close it, and the field that was typed in may not have heard of it
 document.addEventListener('beforetoggle', (e) => { if (e.target?.id === 'chat-options' && e.newState === 'closed') for (const f of box().querySelectorAll('[data-option]')) commit(f); }, true);
-document.addEventListener('toggle', (e) => { if (e.target?.id === 'chat-options' && e.newState === 'closed') P.v = null; }, true);
+document.addEventListener('toggle', (e) => { if (e.target?.id === 'chat-options' && e.newState === 'closed') { P.v = null; chats.changed(); } }, true);
 document.addEventListener('click', (e) => { if (e.target?.closest?.('#chat-options [data-action="goto"]')) closeOptions(); });
 
 export const actions = {
   'chat-options'(b) { openOptions(b.id === 'chat-settings' ? b : $('#chat-settings')); },
+  'chat-options-close'() { closeOptions(); },
   'chat-options-retry'() { return save(S.chat, chats.settingsOf(S.chat)); },
   'chat-options-drop'() { chats.dropSettings(S.chat); if (P.v) { drawOptions(); fill(true); } },
 };

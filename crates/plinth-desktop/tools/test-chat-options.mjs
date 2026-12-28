@@ -100,6 +100,10 @@ test('options that cannot be saved stay, nothing is sent, and one can try again 
     fake.fail.chats_set_settings = 'chat_store_disk_full';
     await put('system_prompt', 'Be brief.');
     assert.equal(field('system_prompt').value, 'Be brief.');
+    assert.match($('#chat-options').textContent, /not saved yet/);
+    assert.equal(why(), '', 'it is said in one place: in the panel while that is open');
+    h.fire('toggle', $('#chat-options'), { newState: 'closed' });
+    await settle();
     assert.match(why(), /not saved yet/);
     const n = h.calls('chats_send').length;
     await h.say('next');
