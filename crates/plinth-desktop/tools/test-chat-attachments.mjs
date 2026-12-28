@@ -59,6 +59,7 @@ test('a file is a picture, text, or not sent in this stage', () => {
   assert.equal(A.kindOf('README.md', ''), 'text');
   assert.equal(A.kindOf('Makefile', ''), 'text');
   assert.equal(A.kindOf('notes', 'text/plain'), 'text');
+  assert.deepEqual(['text/plain; plinth=kept', 'Text/Plain;charset=utf-8', 'image/png; x=1'].map((m) => A.kindOf('notes', m)), ['text', 'text', 'image'], 'parameters do not change the type');
   // this stage does not send documents, archives, media or model files
   for (const n of ['scan.pdf', 'report.docx', 'sheet.xlsx', 'song.mp3', 'clip.mp4', 'data.zip', 'model.gguf', 'w.woff2', 'shot.ico']) {
     assert.equal(A.kindOf(n, 'text/plain'), null, `${n} must not ride in as text`);

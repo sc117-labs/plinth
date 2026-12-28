@@ -47,7 +47,7 @@ const extOf = (name) => {
 
 /** What a file is: 'image', 'text', or null when this stage does not send it (PDF, Office, audio, video, archives, SVG). */
 export function kindOf(name, mime) {
-  const m = String(mime || '').toLowerCase();
+  const m = String(mime || '').split(';')[0].trim().toLowerCase(); // without parameters such as `charset=utf-8`
   const ext = extOf(name);
   if (ext && BINARY_EXT.includes(ext)) return null;
   if (ext && IMAGE_EXT.includes(ext)) return 'image';

@@ -38,6 +38,11 @@ pub fn is_kept(mime: &str) -> bool {
     mime.split(';').skip(1).any(|p| p.trim().eq_ignore_ascii_case(KEPT))
 }
 
+/// A MIME type without its parameters, in lower case: `text/plain` of `text/plain; charset=utf-8`.
+pub fn media_type(mime: &str) -> String {
+    mime.split(';').next().unwrap_or_default().trim().to_ascii_lowercase()
+}
+
 /// The picture formats a local engine reads from a `data:` URL.
 pub const IMAGE_MEDIA_TYPES: &[&str] = &["image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp"];
 
@@ -144,7 +149,7 @@ impl HasCode for Refusal {
 /// The kind of a file from its name and MIME type, or `None` when this stage does not send it (PDF, Office,
 /// audio, video, archives and SVG).
 pub fn kind_of(name: &str, mime: &str) -> Option<Kind> {
-    let m = mime.trim().to_ascii_lowercase();
+    let m = media_type(mime);
     let lower = name.to_ascii_lowercase();
     let ext = Path::new(&lower).extension().and_then(|e| e.to_str()).unwrap_or("").to_string();
     if !ext.is_empty() && BINARY_EXTENSIONS.contains(&ext.as_str()) {
@@ -418,6 +423,10 @@ mod tests {
         assert!(is_kept("text/plain; plinth=kept") && is_kept("text/markdown;charset=utf-8;plinth=kept"));
         assert!(!is_kept("text/plain") && !is_kept("text/plain; plinth=part") && !is_kept("plinth=kept"));
         assert_eq!(kind_of("report.pdf.txt", "text/plain; plinth=kept"), Some(Kind::Text));
+        // a name without an extension: the type alone says what it is, whatever parameters it has
+        assert_eq!(kind_of("notes", "text/plain; plinth=kept"), Some(Kind::Text));
+        assert_eq!(kind_of("notes", "Text/Plain;charset=utf-8"), Some(Kind::Text));
+        assert_eq!(kind_of("pasted", "image/png; x=1"), Some(Kind::Image));
     }
 
     #[test]

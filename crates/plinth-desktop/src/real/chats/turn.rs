@@ -349,8 +349,9 @@ fn attachment(store: &ChatStore, f: &FileRef) -> plinth_chatstore::Result<Value>
     let mut v = json!({ "name": f.name, "mime": f.mime, "size": f.size });
     if is_image(f) {
         // a picture can come with no type of its own; its extension then says it
-        let mime = if attachments::IMAGE_MEDIA_TYPES.contains(&f.mime.as_str()) {
-            f.mime.clone()
+        let mime = attachments::media_type(&f.mime);
+        let mime = if attachments::IMAGE_MEDIA_TYPES.contains(&mime.as_str()) {
+            mime
         } else {
             let ext = f.name.rsplit('.').next().unwrap_or_default().to_ascii_lowercase();
             format!("image/{}", if ext == "jpg" { "jpeg" } else { &ext })
