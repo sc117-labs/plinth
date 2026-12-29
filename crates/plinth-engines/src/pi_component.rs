@@ -1073,9 +1073,11 @@ mod tests {
 
     #[test]
     fn the_license_text_is_the_official_mit_license() {
-        assert!(LICENSE_TEXT.starts_with("MIT License\n\nCopyright (c) 2026 Earendil Inc.\n"));
-        assert!(LICENSE_TEXT.contains("Permission is hereby granted, free of charge"));
-        assert!(LICENSE_TEXT.len() > 1000);
+        // Checkouts on Windows may rewrite the include file to CRLF; the license words are the same.
+        let text = LICENSE_TEXT.replace("\r\n", "\n");
+        assert!(text.starts_with("MIT License\n\nCopyright (c) 2026 Earendil Inc.\n"));
+        assert!(text.contains("Permission is hereby granted, free of charge"));
+        assert!(text.len() > 1000);
     }
 
     /// Explicit real-network verification (not run by CI): downloads both official v1.12.0
