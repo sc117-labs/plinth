@@ -2189,6 +2189,55 @@ fn tool_choice_is_validated_and_round_progress_is_written_with_the_text() {
 }
 
 #[test]
+fn pending_rounds_are_exported_and_a_fast_next_round_flushes_the_previous_one() {
+    let s = ChatStore::temporary().unwrap();
+    let c = chat(&s, "stream tools");
+    s.set_tools(c, &ToolsChoice { search: true, mcp: vec![] }).unwrap();
+    let t = turn(&s, c, None, send_op("q"));
+    s.begin_round(t.reply, 0, 0).unwrap();
+    s.add_tool_call(t.reply, &tool_call(0, 0, 0, "call_pending", ToolStatus::Awaiting)).unwrap();
+    assert!(!s
+        .append_round(t.reply, 0, "part one", "think ", "r1 ", ReasoningField::ReasoningContent, Some(&json!({"encrypted_content": "c1"})))
+        .unwrap());
+    // No flush has happened yet (much less than one second): the export must contain the buffered text and round fields.
+    let json = s.export_json(c).unwrap();
+    let v: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(v["version"], json!(2));
+    let msg = v["messages"].as_array().unwrap().iter().find(|m| m["role"] == "assistant").unwrap();
+    assert_eq!(msg["content"], json!("part one"));
+    assert_eq!(msg["thinking"], json!("think "));
+    assert_eq!(
+        msg["rounds"],
+        json!([{"round": 0, "at": 0, "reasoning": "r1 ", "reasoning_field": "reasoning_content", "extras": {"encrypted_content": "c1"}}])
+    );
+    let to = ChatStore::temporary().unwrap();
+    let new = to.import_json(json.as_bytes()).unwrap();
+    let leaf = new.current_leaf.unwrap();
+    assert_eq!(
+        to.rounds(new.id, leaf).unwrap(),
+        [MessageRound { round: 0, at: 0, reasoning: "r1 ".into(), reasoning_field: ReasoningField::ReasoningContent, extras: Some(json!({"encrypted_content": "c1"})) }]
+    );
+    assert_eq!(to.thread(new.id, leaf).unwrap()[1].message.content, "part one");
+
+    // Beginning the next round immediately flushes the previous one instead of rejecting the new round.
+    s.begin_round(t.reply, 1, 8).unwrap();
+    assert!(!s
+        .append_round(t.reply, 1, " part two", "", "r2", ReasoningField::Reasoning, Some(&json!({"encrypted_content": "c2"})))
+        .unwrap());
+    let flushed: String = s.lock().conn.query_row("SELECT content FROM messages WHERE id = ?1", [t.reply], |r| r.get(0)).unwrap();
+    assert_eq!(flushed, "part one", "the old round was flushed before the switch");
+    assert_eq!(thread_texts(&s, c), ["q", "part one part two"], "the new round's text still waits in memory");
+    let rounds = s.rounds(c, t.reply).unwrap();
+    assert_eq!((rounds[0].reasoning.as_str(), rounds[0].extras.clone()), ("r1 ", Some(json!({"encrypted_content": "c1"}))));
+    assert_eq!((rounds[1].reasoning.as_str(), rounds[1].extras.clone()), ("", None));
+    s.finish(t.reply, Finish { content: Some("part one part two".into()), thinking: Some("think ".into()), ..Finish::new(Status::Done) }).unwrap();
+    let rounds = s.rounds(c, t.reply).unwrap();
+    assert_eq!((rounds[1].reasoning.as_str(), rounds[1].reasoning_field), ("r2", ReasoningField::Reasoning));
+    assert_eq!(rounds[1].extras, Some(json!({"encrypted_content": "c2"})));
+    assert_eq!(thread_texts(&s, c), ["q", "part one part two"]);
+}
+
+#[test]
 fn markdown_with_tools_shows_the_calls_but_not_opaque_fields_or_thinking() {
     let s = ChatStore::temporary().unwrap();
     let (c, _, _) = tooly(&s);

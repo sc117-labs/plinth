@@ -305,11 +305,7 @@ impl Inner {
                 text(reasoning)?;
                 let extras = extras.map(opaque_json).transpose()?;
                 if let Some(pr) = self.pending.get(&reply).and_then(|p| p.round.as_ref()) {
-                    if pr.round != r {
-                        if pr.dirty || !pr.reasoning.is_empty() || pr.extras.is_some() {
-                            return Err(Error::Invalid("a reply has one round at a time"));
-                        }
-                    } else if pr.reasoning.len() + reasoning.len() > MAX_TEXT_BYTES {
+                    if pr.round == r && pr.reasoning.len() + reasoning.len() > MAX_TEXT_BYTES {
                         return Err(Error::Invalid("the text is too long"));
                     }
                 }
@@ -317,6 +313,18 @@ impl Inner {
             }
             None => None,
         };
+        // Starting another round flushes what the previous one still holds, rather than rejecting a fast reply.
+        let switch = round_args.as_ref().is_some_and(|(r, ..)| {
+            self.pending.get(&reply).is_some_and(|p| {
+                p.round.as_ref().is_none_or(|pr| pr.round != *r) && (!p.content.is_empty() || !p.thinking.is_empty() || p.round.as_ref().is_some_and(|pr| pr.dirty))
+            })
+        });
+        if switch {
+            self.flush_pending(reply)?;
+            if let Some(p) = self.pending.get_mut(&reply) {
+                p.since = Instant::now();
+            }
+        }
         let mut failed = None;
         if !self.pending.contains_key(&reply) {
             let known = generating(&self.conn, reply);
@@ -357,6 +365,15 @@ impl Inner {
         p.since = Instant::now();
         let round_dirty = p.round.as_ref().is_some_and(|r| r.dirty);
         if p.content.is_empty() && p.thinking.is_empty() && !round_dirty {
+            return Ok(false);
+        }
+        self.flush_pending(reply)
+    }
+
+    /// Writes what has been buffered for a reply, text and round together, in one transaction.
+    fn flush_pending(&mut self, reply: MessageId) -> Result<bool> {
+        let Some(p) = self.pending.get(&reply) else { return Ok(false) };
+        if p.content.is_empty() && p.thinking.is_empty() && !p.round.as_ref().is_some_and(|r| r.dirty) {
             return Ok(false);
         }
         let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -402,6 +419,21 @@ impl Inner {
             }
         }
         Ok(true)
+    }
+
+    /// Adds the round fields that still wait in memory to the rounds read from the database, for an export during streaming.
+    pub fn add_pending_rounds(&self, rounds: &mut HashMap<MessageId, Vec<MessageRound>>) {
+        for (id, p) in &self.pending {
+            let Some(pr) = &p.round else { continue };
+            let Some(r) = rounds.get_mut(id).and_then(|list| list.iter_mut().find(|r| r.round == pr.round)) else { continue };
+            r.reasoning.push_str(&pr.reasoning);
+            r.reasoning_field = pr.reasoning_field;
+            if let Some(extras) = &pr.extras {
+                if let Ok(value) = serde_json::from_str(extras) {
+                    r.extras = Some(value);
+                }
+            }
+        }
     }
 
     pub fn finish(&mut self, reply: MessageId, end: Finish) -> Result<i64> {

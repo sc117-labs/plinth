@@ -175,6 +175,7 @@ impl ChatStore {
         let target = target.or(imported_target);
         let json = if tool_version {
             let mut rounds = all_rounds(&inner.conn, id)?;
+            inner.add_pending_rounds(&mut rounds);
             let tool_settings = conversation_tools(&inner.conn, id)?;
             let messages = messages
                 .into_iter()
