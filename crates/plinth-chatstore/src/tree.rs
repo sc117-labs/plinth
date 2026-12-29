@@ -21,6 +21,9 @@ pub(crate) const DOWN: &str = "WITH RECURSIVE down (id) AS (
 const MESSAGE: &str = "m.id, m.parent_id, m.selected_child, m.role, m.status, m.content, m.thinking, m.model, m.target, m.usage, \
                        m.finish_reason, m.created_at, m.updated_at";
 
+const TOOL_COLUMNS: &str = "t.seq, t.round, t.at, t.call_id, t.server, t.tool, t.function_name, t.arguments, \
+                            t.status, t.result, t.is_error, t.ms, t.extra";
+
 const CONVERSATION: &str =
     "c.id, c.title, c.pinned, c.created_at, c.updated_at, c.version, c.current_leaf, c.target, c.imported_target, c.settings";
 
@@ -44,6 +47,26 @@ fn message(r: &Row) -> rusqlite::Result<Message> {
         created_at: r.get(11)?,
         updated_at: r.get(12)?,
         files: Vec::new(),
+        tools: Vec::new(),
+    })
+}
+
+fn tool_call(r: &Row, at: usize) -> rusqlite::Result<ToolCall> {
+    let extra: Option<String> = r.get(at + 12)?;
+    Ok(ToolCall {
+        seq: r.get(at)?,
+        round: r.get(at + 1)?,
+        at: r.get(at + 2)?,
+        call_id: r.get(at + 3)?,
+        server: r.get(at + 4)?,
+        tool: r.get(at + 5)?,
+        function_name: r.get(at + 6)?,
+        arguments: r.get(at + 7)?,
+        status: r.get(at + 8)?,
+        result: r.get(at + 9)?,
+        is_error: r.get::<_, i64>(at + 10)? != 0,
+        ms: r.get(at + 11)?,
+        extra: extra.and_then(|s| serde_json::from_str(&s).ok()),
     })
 }
 
@@ -80,7 +103,13 @@ pub(crate) fn alive(c: &Connection, conversation: ConversationId, id: Option<Mes
     Ok(c.query_row(sql, params![conversation, id], |r| r.get(0))?)
 }
 
-fn read_messages(c: &Connection, sql: &str, files_sql: &str, args: impl rusqlite::Params + Copy) -> Result<Vec<Message>> {
+fn read_messages(
+    c: &Connection,
+    sql: &str,
+    files_sql: &str,
+    tools_sql: &str,
+    args: impl rusqlite::Params + Copy,
+) -> Result<Vec<Message>> {
     let mut list = c.prepare(sql)?.query_map(args, message)?.collect::<rusqlite::Result<Vec<_>>>()?;
     let mut files: HashMap<MessageId, Vec<FileRef>> = HashMap::new();
     let mut st = c.prepare(files_sql)?;
@@ -89,8 +118,15 @@ fn read_messages(c: &Connection, sql: &str, files_sql: &str, args: impl rusqlite
         let file = FileRef { hash: r.get(1)?, name: r.get(2)?, mime: r.get(3)?, size: r.get::<_, i64>(4)? as u64 };
         files.entry(r.get(0)?).or_default().push(file);
     }
+    let mut tools: HashMap<MessageId, Vec<ToolCall>> = HashMap::new();
+    let mut st = c.prepare(tools_sql)?;
+    let mut rows = st.query(args)?;
+    while let Some(r) = rows.next()? {
+        tools.entry(r.get(0)?).or_default().push(tool_call(r, 1)?);
+    }
     for m in &mut list {
         m.files = files.remove(&m.id).unwrap_or_default();
+        m.tools = tools.remove(&m.id).unwrap_or_default();
     }
     Ok(list)
 }
@@ -103,6 +139,7 @@ pub(crate) fn ancestors(c: &Connection, conversation: ConversationId, leaf: Mess
         // a parent is always older than its child, so the order of the ids is the order of the path
         &format!("{UP} SELECT {MESSAGE} FROM up CROSS JOIN messages m ON m.id = up.id ORDER BY m.id"),
         &format!("{UP} SELECT f.message_id, f.hash, f.name, f.mime, f.size FROM up CROSS JOIN message_files f ON f.message_id = up.id ORDER BY f.message_id, f.position"),
+        &format!("{UP} SELECT t.message_id, {TOOL_COLUMNS} FROM up CROSS JOIN tool_calls t ON t.message_id = up.id ORDER BY t.message_id, t.seq"),
         params![conversation, leaf],
     )?;
     if list.is_empty() { Err(Error::NotFound) } else { Ok(list) }
@@ -115,6 +152,10 @@ pub(crate) fn all_messages(c: &Connection, conversation: ConversationId) -> Resu
         &format!("SELECT {MESSAGE} FROM messages m WHERE m.conversation_id = ?1 AND m.deletion_id IS NULL ORDER BY m.id"),
         "SELECT f.message_id, f.hash, f.name, f.mime, f.size FROM messages m JOIN message_files f ON f.message_id = m.id
          WHERE m.conversation_id = ?1 AND m.deletion_id IS NULL ORDER BY f.message_id, f.position",
+        &format!(
+            "SELECT t.message_id, {TOOL_COLUMNS} FROM messages m JOIN tool_calls t ON t.message_id = m.id
+             WHERE m.conversation_id = ?1 AND m.deletion_id IS NULL ORDER BY t.message_id, t.seq"
+        ),
         params![conversation],
     )
 }
@@ -126,6 +167,73 @@ pub(crate) fn summaries(c: &Connection, conversation: ConversationId) -> Result<
     )?;
     let rows = st.query_map([conversation], |r| Ok(Summary { covers_to: r.get(0)?, content: r.get(1)?, model: r.get(2)?, created_at: r.get(3)? }))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// Whether a message of a conversation is a live reply (for rounds and tool calls, which only replies have).
+pub(crate) fn message_role(c: &Connection, message: MessageId) -> Result<Role> {
+    let (role, deletion): (Role, Option<i64>) =
+        c.query_row("SELECT role, deletion_id FROM messages WHERE id = ?1", [message], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    if deletion.is_some() {
+        return Err(Error::NotFound);
+    }
+    Ok(role)
+}
+
+/// Whether the conversation, on any live branch, has at least one tool call row.
+pub(crate) fn has_tool_calls(c: &Connection, conversation: ConversationId) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS (SELECT 1 FROM tool_calls t JOIN messages m ON m.id = t.message_id
+         WHERE m.conversation_id = ?1 AND m.deletion_id IS NULL)",
+        [conversation],
+        |r| r.get(0),
+    )?)
+}
+
+/// The tools a conversation selected; none until something is saved.
+pub(crate) fn conversation_tools(c: &Connection, conversation: ConversationId) -> Result<ToolsChoice> {
+    let row: Option<(i64, String)> = c
+        .query_row("SELECT search, mcp FROM conversation_tools WHERE conversation_id = ?1", [conversation], |r| Ok((r.get(0)?, r.get(1)?)))
+        .optional()?;
+    let Some((search, mcp)) = row else { return Ok(ToolsChoice::default()) };
+    let mcp: Vec<String> = serde_json::from_str(&mcp).map_err(|_| Error::Database(0))?;
+    Ok(ToolsChoice { search: search != 0, mcp })
+}
+
+fn round_at(r: &Row, offset: usize) -> rusqlite::Result<MessageRound> {
+    let extras: Option<String> = r.get(offset + 4)?;
+    Ok(MessageRound {
+        round: r.get(offset)?,
+        at: r.get(offset + 1)?,
+        reasoning: r.get(offset + 2)?,
+        reasoning_field: r.get(offset + 3)?,
+        extras: extras.and_then(|s| serde_json::from_str(&s).ok()),
+    })
+}
+
+fn round(r: &Row) -> rusqlite::Result<MessageRound> {
+    round_at(r, 0)
+}
+
+/// The rounds of one reply, in order.
+pub(crate) fn rounds_of(c: &Connection, message: MessageId) -> Result<Vec<MessageRound>> {
+    let mut st = c.prepare("SELECT round, at, reasoning, reasoning_field, extras FROM message_rounds WHERE message_id = ?1 ORDER BY round")?;
+    let list = st.query_map([message], round)?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(list)
+}
+
+/// The rounds of every live message of a conversation, by message.
+pub(crate) fn all_rounds(c: &Connection, conversation: ConversationId) -> Result<HashMap<MessageId, Vec<MessageRound>>> {
+    let mut map: HashMap<MessageId, Vec<MessageRound>> = HashMap::new();
+    let mut st = c.prepare(
+        "SELECT r.message_id, r.round, r.at, r.reasoning, r.reasoning_field, r.extras
+         FROM messages m JOIN message_rounds r ON r.message_id = m.id
+         WHERE m.conversation_id = ?1 AND m.deletion_id IS NULL ORDER BY r.message_id, r.round",
+    )?;
+    let mut rows = st.query([conversation])?;
+    while let Some(r) = rows.next()? {
+        map.entry(r.get(0)?).or_default().push(round_at(r, 1)?);
+    }
+    Ok(map)
 }
 
 /// What a request that ends at `leaf` may contain.

@@ -86,6 +86,123 @@ impl ChatStore {
         self.lock().files.read(hash)
     }
 
+    /// Saves the start of a round of a reply: the text of the reply that comes after `at` belongs to it.
+    pub fn begin_round(&self, reply: MessageId, round: i64, at: i64) -> Result<()> {
+        if round < 0 || at < 0 {
+            return Err(Error::Invalid("a round field is negative"));
+        }
+        self.lock().write(|tx, _| {
+            if message_role(tx, reply)? != Role::Assistant {
+                return Err(Error::Invalid("rounds belong to replies"));
+            }
+            let exists: bool =
+                tx.query_row("SELECT EXISTS (SELECT 1 FROM message_rounds WHERE message_id = ?1 AND round = ?2)", params![reply, round], |r| r.get(0))?;
+            if exists {
+                return Err(Error::Invalid("a round of this reply is already saved"));
+            }
+            tx.execute(
+                "INSERT INTO message_rounds (message_id, round, at, reasoning, reasoning_field, extras) VALUES (?1, ?2, ?3, '', ?4, NULL)",
+                params![reply, round, at, ReasoningField::ReasoningContent],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Writes a whole round of a reply, adding it or replacing what was saved for its number.
+    pub fn save_round(&self, reply: MessageId, round: &MessageRound) -> Result<()> {
+        round.checked()?;
+        let extras = round.extras.as_ref().map(opaque_json).transpose()?;
+        self.lock().write(|tx, _| {
+            if message_role(tx, reply)? != Role::Assistant {
+                return Err(Error::Invalid("rounds belong to replies"));
+            }
+            tx.execute(
+                "INSERT INTO message_rounds (message_id, round, at, reasoning, reasoning_field, extras) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(message_id, round) DO UPDATE SET at = excluded.at, reasoning = excluded.reasoning,
+                     reasoning_field = excluded.reasoning_field, extras = excluded.extras",
+                params![reply, round.round, round.at, round.reasoning, round.reasoning_field, extras],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The rounds of a reply, in order.
+    pub fn rounds(&self, conversation: ConversationId, reply: MessageId) -> Result<Vec<MessageRound>> {
+        let inner = self.lock();
+        if !alive(&inner.conn, conversation, Some(reply))? {
+            return Err(Error::NotFound);
+        }
+        rounds_of(&inner.conn, reply)
+    }
+
+    /// Saves streamed text of a reply together with the current round's reasoning and opaque extras, about once a second.
+    /// The text and the round are written in one transaction. `extras` replaces what the round had; `None` leaves it.
+    pub fn append_round(
+        &self,
+        reply: MessageId,
+        round: i64,
+        content: &str,
+        thinking: &str,
+        reasoning: &str,
+        reasoning_field: ReasoningField,
+        extras: Option<&serde_json::Value>,
+    ) -> Result<bool> {
+        self.lock().append_round(reply, round, content, thinking, reasoning, reasoning_field, extras)
+    }
+
+    /// Adds a tool call row to a reply. It is written before the page hears of the call; a status change is saved with
+    /// [`update_tool_call`](Self::update_tool_call).
+    pub fn add_tool_call(&self, reply: MessageId, call: &ToolCall) -> Result<()> {
+        call.checked()?;
+        self.lock().write(|tx, _| {
+            if message_role(tx, reply)? != Role::Assistant {
+                return Err(Error::Invalid("tool calls belong to replies"));
+            }
+            let round_exists: bool =
+                tx.query_row("SELECT EXISTS (SELECT 1 FROM message_rounds WHERE message_id = ?1 AND round = ?2)", params![reply, call.round], |r| r.get(0))?;
+            if !round_exists {
+                return Err(Error::Invalid("the round of a tool call is not saved"));
+            }
+            let seq_exists: bool =
+                tx.query_row("SELECT EXISTS (SELECT 1 FROM tool_calls WHERE message_id = ?1 AND seq = ?2)", params![reply, call.seq], |r| r.get(0))?;
+            if seq_exists {
+                return Err(Error::Invalid("a tool call of this reply has this sequence number"));
+            }
+            insert_tool_call(tx, reply, call)
+        })
+    }
+
+    /// Saves a new status and result of a tool call, after the call was added.
+    pub fn update_tool_call(
+        &self,
+        reply: MessageId,
+        seq: i64,
+        status: ToolStatus,
+        result: Option<&str>,
+        is_error: bool,
+        ms: Option<i64>,
+    ) -> Result<()> {
+        if seq < 0 || ms.is_some_and(|ms| ms < 0) {
+            return Err(Error::Invalid("a tool call field is negative"));
+        }
+        if let Some(result) = result {
+            text(result)?;
+        }
+        self.lock().write(|tx, _| {
+            if message_role(tx, reply)? != Role::Assistant {
+                return Err(Error::Invalid("tool calls belong to replies"));
+            }
+            let changed = tx.execute(
+                "UPDATE tool_calls SET status = ?3, result = ?4, is_error = ?5, ms = ?6 WHERE message_id = ?1 AND seq = ?2",
+                params![reply, seq, status, result, is_error as i64, ms],
+            )?;
+            if changed == 0 {
+                return Err(Error::NotFound);
+            }
+            Ok(())
+        })
+    }
+
     /// Shows another version: `message` becomes the selected one among its siblings, and the conversation continues below it
     /// where the user last was. The choice is remembered.
     pub fn select_branch(&self, conversation: ConversationId, message: MessageId) -> Result<Conversation> {
@@ -132,8 +249,15 @@ impl ChatStore {
             let mut last = None;
             for m in &path {
                 let new = insert_message(tx, id, last, m)?;
+                copy_tools(tx, m.id, new)?;
                 copies.insert(m.id, new);
                 last = Some(new);
+            }
+            let choice: Option<(i64, String)> = tx
+                .query_row("SELECT search, mcp FROM conversation_tools WHERE conversation_id = ?1", [conversation], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?;
+            if let Some((search, mcp)) = choice {
+                tx.execute("INSERT INTO conversation_tools (conversation_id, search, mcp) VALUES (?1, ?2, ?3)", params![id, search, mcp])?;
             }
             for s in summaries(tx, conversation)? {
                 if let Some(end) = copies.get(&s.covers_to) {
@@ -256,6 +380,58 @@ impl ChatStore {
     pub fn purge_deleted(&self, until: i64) -> Result<Purged> {
         self.lock().purge(until)
     }
+}
+
+/// Adds a tool call row. Its values were checked by the caller.
+pub(crate) fn insert_tool_call(c: &Connection, message: MessageId, call: &ToolCall) -> Result<()> {
+    let extra = call.extra.as_ref().map(opaque_json).transpose()?;
+    c.execute(
+        "INSERT INTO tool_calls (message_id, seq, round, at, call_id, server, tool, function_name, arguments, status, result, is_error, ms, extra)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
+        params![
+            message,
+            call.seq,
+            call.round,
+            call.at,
+            call.call_id,
+            call.server,
+            call.tool,
+            call.function_name,
+            call.arguments,
+            call.status,
+            call.result,
+            call.is_error as i64,
+            call.ms,
+            extra
+        ],
+    )?;
+    Ok(())
+}
+
+/// Adds a round row. Its values were checked by the caller.
+pub(crate) fn insert_round(c: &Connection, message: MessageId, round: &MessageRound) -> Result<()> {
+    let extras = round.extras.as_ref().map(opaque_json).transpose()?;
+    c.execute(
+        "INSERT INTO message_rounds (message_id, round, at, reasoning, reasoning_field, extras) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![message, round.round, round.at, round.reasoning, round.reasoning_field, extras],
+    )?;
+    Ok(())
+}
+
+/// Copies the tool rows and rounds of a message to its copy made by a fork.
+fn copy_tools(c: &Connection, from: MessageId, to: MessageId) -> Result<()> {
+    c.execute(
+        "INSERT INTO tool_calls (message_id, seq, round, at, call_id, server, tool, function_name, arguments, status, result, is_error, ms, extra)
+         SELECT ?2, seq, round, at, call_id, server, tool, function_name, arguments, status, result, is_error, ms, extra
+         FROM tool_calls WHERE message_id = ?1",
+        params![from, to],
+    )?;
+    c.execute(
+        "INSERT INTO message_rounds (message_id, round, at, reasoning, reasoning_field, extras)
+         SELECT ?2, round, at, reasoning, reasoning_field, extras FROM message_rounds WHERE message_id = ?1",
+        params![from, to],
+    )?;
+    Ok(())
 }
 
 /// A copy of `m` under `parent` in `conversation`, with a new id and the same attachments. Its values were checked by the caller.

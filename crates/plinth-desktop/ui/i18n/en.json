@@ -4067,6 +4067,7 @@
   "chats.import_nothing": "Nothing was added.",
   "chats.export_assistant": "Assistant",
   "chats.export_attachments": "Attachments",
+  "chats.export_tools": "Tool calls",
   "chats.export_user": "Me",
   "params.engine_ninfer": "NInfer",
   "params.parallel_why_ninfer": "How many requests NInfer decodes at once (--max-concurrency, 1–8). The optional KV ring requires 1.",

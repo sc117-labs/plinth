@@ -4067,6 +4067,7 @@
   "chats.import_nothing": "没有添加任何内容。",
   "chats.export_assistant": "助手",
   "chats.export_attachments": "附件",
+  "chats.export_tools": "工具调用",
   "chats.export_user": "我",
   "params.engine_ninfer": "NInfer",
   "params.parallel_why_ninfer": "NInfer 同时解码多少个请求（--max-concurrency，1–8）。开启 KV 环时必须为 1。",

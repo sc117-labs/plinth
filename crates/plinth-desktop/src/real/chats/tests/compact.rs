@@ -24,6 +24,7 @@ fn path(messages: &[(&str, String, Value)]) -> RequestPath {
         created_at: i as i64,
         updated_at: 0,
         files: vec![],
+        tools: vec![],
     };
     let notes = messages.iter().find(|m| m.0 == "system").map(|m| Summary { covers_to: MessageId(0), content: m.1.clone(), model: None, created_at: 0 });
     RequestPath { summary: notes, covered: vec![], messages: messages.iter().enumerate().filter(|(_, m)| m.0 != "system").map(message).collect() }

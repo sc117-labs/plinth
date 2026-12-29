@@ -15,6 +15,46 @@ pub(crate) const MIN_SQLITE: i32 = 3_051_003;
 /// The schema, one step per version: `MIGRATIONS[0]` makes version 1. A step that has shipped is never edited.
 pub(crate) const MIGRATIONS: &[&str] = &[include_str!("schema.sql")];
 
+/// Tables added without raising `user_version`: older versions only read and write the tables they know and leave these
+/// alone. Every writable open makes sure they exist, so an old database gains them on its first open here, and opening the
+/// same file again changes nothing.
+pub(crate) const TOOLS_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS tool_calls (
+  message_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+  seq        INTEGER NOT NULL,
+  round      INTEGER NOT NULL,
+  at         INTEGER NOT NULL,
+  call_id    TEXT NOT NULL,
+  server     TEXT NOT NULL,
+  tool       TEXT NOT NULL,
+  function_name TEXT NOT NULL,
+  arguments  TEXT NOT NULL,
+  status     TEXT NOT NULL,
+  result     TEXT,
+  is_error   INTEGER NOT NULL DEFAULT 0,
+  ms         INTEGER,
+  extra      TEXT,
+  PRIMARY KEY (message_id, seq)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS tool_calls_message ON tool_calls(message_id);
+
+CREATE TABLE IF NOT EXISTS conversation_tools (
+  conversation_id INTEGER PRIMARY KEY REFERENCES conversations(id) ON DELETE CASCADE,
+  search INTEGER NOT NULL DEFAULT 0,
+  mcp    TEXT NOT NULL DEFAULT '[]'
+);
+
+CREATE TABLE IF NOT EXISTS message_rounds (
+  message_id       INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+  round            INTEGER NOT NULL,
+  at               INTEGER NOT NULL,
+  reasoning        TEXT NOT NULL DEFAULT '',
+  reasoning_field  TEXT NOT NULL DEFAULT 'reasoning_content',
+  extras           TEXT,
+  PRIMARY KEY (message_id, round)
+) WITHOUT ROWID;
+";
+
 /// How long a write waits for a lock another program holds (a backup tool, a database viewer) before it is [`Error::Busy`].
 pub(crate) const BUSY_WAIT: Duration = Duration::from_secs(2);
 

@@ -583,7 +583,7 @@ pub(super) async fn exported(app: &App, id: ConversationId, format: Format) -> R
             Format::Json => s.export_json(id)?,
             Format::Markdown => {
                 let tr = |key| crate::i18n::tr(key, &[]);
-                s.export_markdown(id, &MarkdownLabels { user: tr("chats.export_user"), assistant: tr("chats.export_assistant"), attachments: tr("chats.export_attachments") })?
+                s.export_markdown(id, &MarkdownLabels { user: tr("chats.export_user"), assistant: tr("chats.export_assistant"), attachments: tr("chats.export_attachments"), tools: tr("chats.export_tools") })?
             }
         };
         Ok((title, text))

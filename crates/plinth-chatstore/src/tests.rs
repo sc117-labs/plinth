@@ -18,6 +18,15 @@ thread_local! {
     static READ_ERROR: Cell<Option<Error>> = const { Cell::new(None) };
 }
 
+thread_local! {
+    /// Make the next creation of the additive tool tables fail just before it commits, once.
+    static FAIL_TOOLS_SCHEMA: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) fn fail_tools_schema_now() -> bool {
+    FAIL_TOOLS_SCHEMA.with(|f| f.replace(false))
+}
+
 pub(crate) fn failed_read() -> Option<Error> {
     READ_ERROR.take()
 }
@@ -1430,7 +1439,7 @@ fn export_and_import_share_one_limit_to_the_byte() {
     assert_eq!(s.export_json(c), Err(Error::NotFound));
     let r = s.export_within(c, 1_000);
     assert!(matches!(r, Err(Error::TooLarge { size: s, limit: 1_000 }) if s > 6_000 && s <= size as u64), "{r:?}");
-    let labels = MarkdownLabels { user: "You".into(), assistant: "Model".into(), attachments: "Files".into() };
+    let labels = MarkdownLabels { user: "You".into(), assistant: "Model".into(), attachments: "Files".into(), tools: "Tools".into() };
     assert!(s.export_markdown(c, &labels).is_ok(), "Markdown has no attachments and no limit");
 }
 
@@ -1504,7 +1513,7 @@ fn a_hostile_import_is_refused_or_made_harmless_and_never_half_saved() {
     refused("a key in a message's target", &|v| v["messages"][1]["target"]["api_key"] = json!("sk-1"));
     refused("a key in the settings", &|v| v["settings"]["api_key"] = json!("sk-1"));
     refused("a field nobody knows", &|v| v["extra"] = json!(1));
-    refused("a later format", &|v| v["version"] = json!(2));
+    refused("a later format", &|v| v["version"] = json!(3));
     refused("an endless title", &|v| v["title"] = json!("x".repeat(501)));
     refused("a missing field", &|v| drop(v.as_object_mut().unwrap().remove("messages")));
     let whole = good.to_string();
@@ -1515,8 +1524,8 @@ fn a_hostile_import_is_refused_or_made_harmless_and_never_half_saved() {
         ("the JSON of somebody else", r#"{"format":"other","version":1,"messages":[]}"#, ImportFault::NotPlinth),
         ("no format", r#"[{"role":"user","content":"hi"}]"#, ImportFault::NotPlinth),
         ("another format in the same shape", &whole.replace("plinth-chat", "plinth-notes"), ImportFault::Version),
-        ("a newer version with a field of its own", r#"{"format":"plinth-chat","version":2,"news":[]}"#, ImportFault::Version),
-        ("the same with its fields the other way round", "{\n \"news\": [], \"version\": 2 ,\n\t\"format\" : \"plinth-chat\"\n}", ImportFault::Version),
+        ("a newer version with a field of its own", r#"{"format":"plinth-chat","version":3,"news":[]}"#, ImportFault::Version),
+        ("the same with its fields the other way round", "{\n \"news\": [], \"version\": 3 ,\n\t\"format\" : \"plinth-chat\"\n}", ImportFault::Version),
         ("a version nobody could count to", r#"{"format":"plinth-chat","version":99999999999}"#, ImportFault::Version),
         ("no version", r#"{"format":"plinth-chat"}"#, ImportFault::Damaged),
         ("no version, last", "{ \"title\": \"t\",\n \"format\": \"plinth-chat\" }", ImportFault::Damaged),
@@ -1654,11 +1663,558 @@ fn an_attachment_may_have_its_limit_and_not_one_byte_more() {
 fn markdown_is_the_current_branch() {
     let s = ChatStore::temporary().unwrap();
     let c = rich(&s);
-    let labels = MarkdownLabels { user: "You".into(), assistant: "Model".into(), attachments: "Files".into() };
+    let labels = MarkdownLabels { user: "You".into(), assistant: "Model".into(), attachments: "Files".into(), tools: "Tools".into() };
     assert_eq!(
         s.export_markdown(c, &labels).unwrap(),
         "# rich\n\n## You\n\nlook\n\nFiles: `picture.png`\n\n## Model (test-model)\n\na cat\n\n## You\n\nwhich one?\n\n## Model (test-model)\n\nthe grey one\n"
     );
+}
+
+// ---------- tool calls, rounds and their export/import
+
+fn tool_call(seq: i64, round: i64, at: i64, call_id: &str, status: ToolStatus) -> ToolCall {
+    ToolCall {
+        seq,
+        round,
+        at,
+        call_id: call_id.into(),
+        server: "search".into(),
+        tool: "web_search".into(),
+        function_name: "web_search".into(),
+        arguments: r#"{"query":"rust"}"#.into(),
+        status,
+        result: None,
+        is_error: false,
+        ms: None,
+        extra: None,
+    }
+}
+
+/// A conversation with a reply of two rounds and two tool calls, one with opaque fields.
+fn tooly(s: &ChatStore) -> (ConversationId, MessageId, MessageId) {
+    let c = chat(s, "tools");
+    s.set_tools(c, &ToolsChoice { search: true, mcp: vec!["m1".into()] }).unwrap();
+    let t = turn(s, c, None, send_op("search please"));
+    s.begin_round(t.reply, 0, 0).unwrap();
+    assert!(!s
+        .append_round(t.reply, 0, "looking", "hmm", "think0", ReasoningField::ReasoningContent, Some(&json!({"encrypted_content": "cipher0"})))
+        .unwrap());
+    assert!(!s.append_round(t.reply, 0, "", "", " more", ReasoningField::ReasoningContent, None).unwrap());
+    flush_due(s);
+    assert!(s.append_round(t.reply, 0, "", "", "", ReasoningField::ReasoningContent, None).unwrap());
+    let mut call = tool_call(0, 0, 7, "call_1", ToolStatus::Running);
+    call.arguments = r#"{"query":"rust 😀"}"#.into();
+    call.extra = Some(json!({"google": {"thought_signature": "sig-0"}}));
+    s.add_tool_call(t.reply, &call).unwrap();
+    s.update_tool_call(t.reply, 0, ToolStatus::Done, Some("1. Rust\n   https://rust-lang.org"), false, Some(12)).unwrap();
+    let mut refused = tool_call(1, 1, 8, "call_2", ToolStatus::Denied);
+    refused.server = "m1".into();
+    refused.tool = "read_file".into();
+    refused.function_name = "m1_read_file".into();
+    refused.arguments = r#"{"path":"secret.txt"}"#.into();
+    refused.result = Some("not allowed".into());
+    s.begin_round(t.reply, 1, 7).unwrap();
+    assert!(!s
+        .append_round(t.reply, 1, " answer", "", "", ReasoningField::Reasoning, Some(&json!({"encrypted_content": "cipher1"})))
+        .unwrap());
+    s.add_tool_call(t.reply, &refused).unwrap();
+    s.finish(t.reply, Finish { content: Some("looking answer".into()), thinking: Some("think0 more".into()), ..Finish::new(Status::Done) })
+        .unwrap();
+    (c, t.user.unwrap(), t.reply)
+}
+
+fn first_reply(v: &mut Value) -> &mut Value {
+    v["messages"].as_array_mut().unwrap().iter_mut().find(|m| m["role"] == "assistant").expect("an assistant message")
+}
+
+fn first_question(v: &mut Value) -> &mut Value {
+    v["messages"].as_array_mut().unwrap().iter_mut().find(|m| m["role"] == "user").expect("a user message")
+}
+
+#[test]
+fn a_tool_conversation_exports_version_two_and_imports_as_history_only() {
+    let s = ChatStore::temporary().unwrap();
+    let (c, _, reply) = tooly(&s);
+    let json = s.export_json(c).unwrap();
+    let size = json.len();
+    assert_eq!(s.export_within(c, size).unwrap(), json);
+    assert_eq!(s.export_within(c, size - 1), Err(Error::TooLarge { size: size as u64, limit: (size - 1) as u64 }));
+    let v: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(v["version"], json!(2));
+    assert_eq!(v["tool_settings"], json!({"search": true, "mcp": ["m1"]}));
+    let msg = v["messages"].as_array().unwrap().iter().find(|m| m["id"] == json!(reply.0)).unwrap();
+    assert_eq!(
+        msg["rounds"],
+        json!([
+            {"round": 0, "at": 0, "reasoning": "think0 more", "reasoning_field": "reasoning_content", "extras": {"encrypted_content": "cipher0"}},
+            {"round": 1, "at": 7, "reasoning": "", "reasoning_field": "reasoning", "extras": {"encrypted_content": "cipher1"}}
+        ])
+    );
+    let tools = msg["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 2);
+    assert_eq!(
+        (&tools[0]["seq"], &tools[0]["round"], &tools[0]["at"], &tools[0]["call_id"], &tools[0]["status"]),
+        (&json!(0), &json!(0), &json!(7), &json!("call_1"), &json!("done"))
+    );
+    assert_eq!((&tools[0]["result"], &tools[0]["is_error"], &tools[0]["ms"]), (&json!("1. Rust\n   https://rust-lang.org"), &json!(false), &json!(12)));
+    assert_eq!(tools[0]["extra"], json!({"google": {"thought_signature": "sig-0"}}));
+    assert_eq!((&tools[1]["seq"], &tools[1]["server"], &tools[1]["tool"], &tools[1]["status"]), (&json!(1), &json!("m1"), &json!("read_file"), &json!("denied")));
+    assert!(tools[1].get("extra").is_none(), "no extra field when there is none");
+
+    // The page gets tools without opaque fields or rounds.
+    let thread = s.thread(c, reply).unwrap();
+    let page = serde_json::to_value(&thread).unwrap();
+    assert_eq!(page[0]["tools"], json!([]));
+    assert_eq!(page[1]["tools"].as_array().unwrap().len(), 2);
+    assert_eq!(page[1]["tools"][0]["function_name"], json!("web_search"));
+    let page_text = page.to_string();
+    assert!(!page_text.contains("thought_signature") && !page_text.contains("cipher") && !page_text.contains("\"extra\""), "{page_text}");
+    assert_eq!(thread[1].message.tools[0].extra, Some(json!({"google": {"thought_signature": "sig-0"}})));
+    assert_eq!(s.path(c, reply).unwrap().messages[1].tools.len(), 2);
+
+    let to = ChatStore::temporary().unwrap();
+    let new = to.import_json(json.as_bytes()).unwrap();
+    assert_eq!((new.target, new.imported_target.clone()), (None, Some(target())));
+    assert_eq!(to.tools(new.id).unwrap(), ToolsChoice::default(), "an imported conversation has no tools turned on");
+    let leaf = new.current_leaf.unwrap();
+    assert_eq!(to.rounds(new.id, leaf).unwrap(), s.rounds(c, reply).unwrap());
+    let new_thread = to.thread(new.id, leaf).unwrap();
+    assert_eq!(new_thread[1].message.tools, thread[1].message.tools);
+    let imported_page = serde_json::to_value(&new_thread).unwrap().to_string();
+    assert!(!imported_page.contains("thought_signature") && !imported_page.contains("cipher"), "no opaque fields through chats_get: {imported_page}");
+    let imported_path = serde_json::to_value(&to.path(new.id, leaf).unwrap()).unwrap().to_string();
+    assert!(!imported_path.contains("thought_signature") && !imported_path.contains("cipher"), "no opaque fields through the request path: {imported_path}");
+    let again = to.export_json(new.id).unwrap();
+    let av: Value = serde_json::from_str(&again).unwrap();
+    assert_eq!(av["version"], json!(2));
+    assert_eq!(av["tool_settings"], json!({"search": false, "mcp": []}), "imported tool_settings are not applied");
+    let mut left = plain(&json);
+    let mut right = plain(&again);
+    left["tool_settings"] = json!(null);
+    right["tool_settings"] = json!(null);
+    assert_eq!(left, right, "rounds, tools and opaque fields round-trip");
+}
+
+#[test]
+fn waiting_or_running_tools_become_interrupted_on_import_and_at_start_but_not_when_read_only() {
+    let s = ChatStore::temporary().unwrap();
+    let (c, _, _) = tooly(&s);
+    let mut v: Value = serde_json::from_str(&s.export_json(c).unwrap()).unwrap();
+    first_reply(&mut v)["tools"][0]["status"] = json!("running");
+    first_reply(&mut v)["tools"][1]["status"] = json!("awaiting");
+    let to = ChatStore::temporary().unwrap();
+    let new = to.import_json(v.to_string().as_bytes()).unwrap();
+    let leaf = new.current_leaf.unwrap();
+    let statuses: Vec<_> = to.thread(new.id, leaf).unwrap()[1].message.tools.iter().map(|t| t.status).collect();
+    assert_eq!(statuses, [ToolStatus::Interrupted, ToolStatus::Interrupted]);
+
+    // On disk: startup marks unfinished calls of a reply interrupted, keeps rounds, and repeats without changing anything.
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let (kept, _, kept_reply) = tooly(&s);
+    let c2 = chat(&s, "running");
+    let t = turn(&s, c2, None, send_op("q"));
+    s.begin_round(t.reply, 0, 0).unwrap();
+    let call = tool_call(0, 0, 0, "call_3", ToolStatus::Awaiting);
+    s.add_tool_call(t.reply, &call).unwrap();
+    s.update_tool_call(t.reply, 0, ToolStatus::Running, None, false, None).unwrap();
+    drop(s);
+    let (s, report) = ChatStore::open(d.path()).unwrap();
+    assert_eq!(report.interrupted, 1);
+    let leaf2 = s.get(c2).unwrap().current_leaf.unwrap();
+    let thread2 = s.thread(c2, leaf2).unwrap();
+    assert_eq!(thread2[1].message.status, Status::Interrupted);
+    assert_eq!(thread2[1].message.tools[0].status, ToolStatus::Interrupted);
+    assert_eq!(s.rounds(c2, leaf2).unwrap().len(), 1, "the round keeps what was written");
+    let kept_statuses: Vec<_> =
+        s.thread(kept, s.get(kept).unwrap().current_leaf.unwrap()).unwrap()[1].message.tools.iter().map(|t| t.status).collect();
+    assert_eq!(kept_statuses, [ToolStatus::Done, ToolStatus::Denied]);
+    drop(s);
+    let (s, report) = ChatStore::open(d.path()).unwrap();
+    assert_eq!(report, OpenReport::default(), "opening again changes nothing");
+    assert_eq!(s.thread(kept, kept_reply).unwrap()[1].message.tools.len(), 2);
+    drop(s);
+
+    // A newer database is read-only: neither message nor tool statuses are changed and the file stays byte for byte.
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let c3 = chat(&s, "newer");
+    let t = turn(&s, c3, None, send_op("q"));
+    s.begin_round(t.reply, 0, 0).unwrap();
+    s.add_tool_call(t.reply, &tool_call(0, 0, 0, "call_read_only", ToolStatus::Awaiting)).unwrap();
+    {
+        let inner = s.lock();
+        inner.conn.pragma_update(None, "user_version", 99).unwrap();
+    }
+    drop(s);
+    let before = std::fs::read(db(d.path())).unwrap();
+    let (s, report) = ChatStore::open(d.path()).unwrap();
+    assert!(report.read_only);
+    let leaf3 = s.get(c3).unwrap().current_leaf.unwrap();
+    let thread3 = s.thread(c3, leaf3).unwrap();
+    assert_eq!(thread3[1].message.status, Status::Generating);
+    assert_eq!(thread3[1].message.tools[0].status, ToolStatus::Awaiting);
+    drop(s);
+    assert_eq!(std::fs::read(db(d.path())).unwrap(), before);
+}
+
+#[test]
+fn a_conversation_without_a_tool_call_is_version_one_even_with_rounds_and_tools_enabled() {
+    let s = ChatStore::temporary().unwrap();
+    let c = chat(&s, "no tools");
+    s.set_tools(c, &ToolsChoice { search: true, mcp: vec!["m1".into()] }).unwrap();
+    let t = turn(&s, c, None, send_op("q"));
+    s.begin_round(t.reply, 0, 0).unwrap();
+    s.save_round(
+        t.reply,
+        &MessageRound {
+            round: 0,
+            at: 0,
+            reasoning: "secret thought".into(),
+            reasoning_field: ReasoningField::Reasoning,
+            extras: Some(json!({"encrypted_content": "cipher"})),
+        },
+    )
+    .unwrap();
+    s.finish(t.reply, Finish { content: Some("plain".into()), thinking: Some("secret thought".into()), ..Finish::new(Status::Done) }).unwrap();
+    let json = s.export_json(c).unwrap();
+    let v: Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(v["version"], json!(1));
+    assert!(v.get("tool_settings").is_none());
+    for m in v["messages"].as_array().unwrap() {
+        assert!(m.get("rounds").is_none() && m.get("tools").is_none(), "{m}");
+    }
+    assert!(!json.contains("cipher") && !json.contains("reasoning_field") && !json.contains("tool_settings"));
+
+    let to = ChatStore::temporary().unwrap();
+    let new = to.import_json(json.as_bytes()).unwrap();
+    let leaf = new.current_leaf.unwrap();
+    assert!(to.rounds(new.id, leaf).unwrap().is_empty(), "v1 falls back to one round");
+    assert_eq!(to.tools(new.id).unwrap(), ToolsChoice::default());
+    assert_eq!(to.thread(new.id, leaf).unwrap()[1].message.thinking, "secret thought");
+    assert_eq!(to.thread(new.id, leaf).unwrap()[1].message.tools, Vec::<ToolCall>::new());
+
+    // The version 1 export of a conversation that has tools (as an older version wrote it) still imports, without the tools.
+    let s = ChatStore::temporary().unwrap();
+    let (tool_c, _, _) = tooly(&s);
+    let mut old: Value = serde_json::from_str(&s.export_json(tool_c).unwrap()).unwrap();
+    old["version"] = json!(1);
+    old.as_object_mut().unwrap().remove("tool_settings");
+    for m in old["messages"].as_array_mut().unwrap() {
+        m.as_object_mut().unwrap().remove("rounds");
+        m.as_object_mut().unwrap().remove("tools");
+    }
+    let plain_old = to.import_json(old.to_string().as_bytes()).unwrap();
+    let leaf = plain_old.current_leaf.unwrap();
+    assert_eq!(to.thread(plain_old.id, leaf).unwrap()[1].message.content, "looking answer");
+    assert_eq!(to.thread(plain_old.id, leaf).unwrap()[1].message.thinking, "think0 more");
+    assert!(to.thread(plain_old.id, leaf).unwrap()[1].message.tools.is_empty());
+    assert!(to.rounds(plain_old.id, leaf).unwrap().is_empty());
+}
+
+#[test]
+fn a_tool_on_another_branch_makes_the_whole_export_version_two() {
+    let s = ChatStore::temporary().unwrap();
+    let c = chat(&s, "branches");
+    let (q, a) = say(&s, c, None, "q", "a");
+    let b = turn(&s, c, Some(q), TurnOp::Regenerate);
+    done(&s, b.reply, "b");
+    s.begin_round(b.reply, 0, 0).unwrap();
+    s.add_tool_call(b.reply, &tool_call(0, 0, 0, "call_b", ToolStatus::Failed)).unwrap();
+    s.select_branch(c, a).unwrap();
+    let v: Value = serde_json::from_str(&s.export_json(c).unwrap()).unwrap();
+    assert_eq!(v["version"], json!(2));
+    let messages = v["messages"].as_array().unwrap();
+    let other = messages.iter().find(|m| m["id"] == json!(b.reply.0)).unwrap();
+    assert_eq!(other["tools"][0]["call_id"], json!("call_b"));
+    let current = messages.iter().find(|m| m["id"] == json!(a.0)).unwrap();
+    assert!(current.get("tools").is_none());
+    assert_eq!(v["tool_settings"], json!({"search": false, "mcp": []}));
+}
+
+#[test]
+fn hostile_version_two_imports_are_refused_and_write_nothing() {
+    let s = ChatStore::temporary().unwrap();
+    let (c, _, _) = tooly(&s);
+    let good: Value = serde_json::from_str(&s.export_json(c).unwrap()).unwrap();
+    let to = ChatStore::temporary().unwrap();
+    let refused = |what: &str, change: &dyn Fn(&mut Value), want: ImportFault| {
+        let mut v = good.clone();
+        change(&mut v);
+        let before = (
+            count(&to, "conversations"),
+            count(&to, "messages"),
+            count(&to, "tool_calls"),
+            count(&to, "message_rounds"),
+            count(&to, "conversation_tools"),
+        );
+        let r = to.import_json(v.to_string().as_bytes());
+        assert!(matches!(&r, Err(Error::Import(fault, _)) if *fault == want), "{what}: {r:?}");
+        assert_eq!(
+            (
+                count(&to, "conversations"),
+                count(&to, "messages"),
+                count(&to, "tool_calls"),
+                count(&to, "message_rounds"),
+                count(&to, "conversation_tools"),
+            ),
+            before,
+            "{what}"
+        );
+    };
+    refused("a newer version", &|v| v["version"] = json!(3), ImportFault::Version);
+    refused("no tool settings", &|v| { v.as_object_mut().unwrap().remove("tool_settings"); }, ImportFault::Damaged);
+    refused("a field nobody knows", &|v| v["note"] = json!(1), ImportFault::Damaged);
+    refused("rounds on the question", &|v| first_question(v)["rounds"] = json!([{"round": 0, "at": 0, "reasoning": "", "reasoning_field": "reasoning_content"}]), ImportFault::Damaged);
+    refused("tools on the question", &|v| first_question(v)["tools"] = json!([]), ImportFault::Damaged);
+    refused("a round twice", &|v| { let r = first_reply(v)["rounds"][0].clone(); first_reply(v)["rounds"].as_array_mut().unwrap().push(r); }, ImportFault::Damaged);
+    refused("a missing round", &|v| first_reply(v)["rounds"][1]["round"] = json!(2), ImportFault::Damaged);
+    refused("rounds out of order", &|v| { first_reply(v)["rounds"][0]["at"] = json!(8); first_reply(v)["rounds"][1]["at"] = json!(7); }, ImportFault::Damaged);
+    refused("a round after the end", &|v| first_reply(v)["rounds"][0]["at"] = json!(15), ImportFault::Damaged);
+    refused("a negative round offset", &|v| first_reply(v)["rounds"][0]["at"] = json!(-1), ImportFault::Damaged);
+    refused("an unknown reasoning field", &|v| first_reply(v)["rounds"][0]["reasoning_field"] = json!("thoughts"), ImportFault::Damaged);
+    refused("a reasoning that is too long", &|v| first_reply(v)["rounds"][0]["reasoning"] = json!("x".repeat(MAX_TEXT_BYTES + 1)), ImportFault::Damaged);
+    refused("extras that are not an object", &|v| first_reply(v)["rounds"][0]["extras"] = json!([1]), ImportFault::Damaged);
+    refused("extras that are null", &|v| first_reply(v)["rounds"][0]["extras"] = Value::Null, ImportFault::Damaged);
+    refused("extras that are too large", &|v| first_reply(v)["rounds"][0]["extras"] = json!({"blob": "x".repeat(MAX_TEXT_BYTES)}), ImportFault::Damaged);
+    refused("a tool seq twice", &|v| first_reply(v)["tools"][1]["seq"] = json!(0), ImportFault::Damaged);
+    refused("a missing tool seq", &|v| first_reply(v)["tools"][1]["seq"] = json!(2), ImportFault::Damaged);
+    refused("a negative tool seq", &|v| first_reply(v)["tools"][0]["seq"] = json!(-1), ImportFault::Damaged);
+    refused("an unknown tool status", &|v| first_reply(v)["tools"][0]["status"] = json!("flying"), ImportFault::Damaged);
+    refused("a negative duration", &|v| first_reply(v)["tools"][0]["ms"] = json!(-1), ImportFault::Damaged);
+    refused("arguments that are too long", &|v| first_reply(v)["tools"][0]["arguments"] = json!("x".repeat(MAX_TEXT_BYTES + 1)), ImportFault::Damaged);
+    refused("a result that is too long", &|v| first_reply(v)["tools"][0]["result"] = json!("x".repeat(MAX_TEXT_BYTES + 1)), ImportFault::Damaged);
+    refused("a tool after the end", &|v| first_reply(v)["tools"][0]["at"] = json!(15), ImportFault::Damaged);
+    refused("a tool of a missing round", &|v| first_reply(v)["tools"][0]["round"] = json!(7), ImportFault::Damaged);
+    refused("a tool without rounds", &|v| { first_reply(v).as_object_mut().unwrap().remove("rounds"); }, ImportFault::Damaged);
+    refused("an empty call id", &|v| first_reply(v)["tools"][0]["call_id"] = json!(""), ImportFault::Damaged);
+    refused("an address as a server", &|v| first_reply(v)["tools"][0]["server"] = json!("https://x"), ImportFault::Damaged);
+    refused("an empty tool name", &|v| first_reply(v)["tools"][0]["tool"] = json!(""), ImportFault::Damaged);
+    refused("a function name with a space", &|v| first_reply(v)["tools"][0]["function_name"] = json!("bad name"), ImportFault::Damaged);
+    refused("a function name that is too long", &|v| first_reply(v)["tools"][0]["function_name"] = json!("a".repeat(65)), ImportFault::Damaged);
+    refused("extra that is not an object", &|v| first_reply(v)["tools"][0]["extra"] = json!("sig"), ImportFault::Damaged);
+    refused("extra that is null", &|v| first_reply(v)["tools"][0]["extra"] = Value::Null, ImportFault::Damaged);
+    refused("extra that is too large", &|v| first_reply(v)["tools"][0]["extra"] = json!({"blob": "x".repeat(MAX_TEXT_BYTES)}), ImportFault::Damaged);
+    refused("a repeated message", &|v| { let qid = first_question(v)["id"].clone(); first_reply(v)["id"] = qid; }, ImportFault::Damaged);
+
+    let mut v2_shape = good.clone();
+    v2_shape["tool_settings"] = json!({"search": true, "mcp": [""]});
+    assert!(matches!(to.import_json(v2_shape.to_string().as_bytes()), Err(Error::Import(ImportFault::Damaged, _))));
+
+    let mut v: Value = serde_json::from_str(&s.export_json(c).unwrap()).unwrap();
+    v["messages"].as_array_mut().unwrap().iter_mut().for_each(|m| {
+        m.as_object_mut().unwrap().remove("rounds");
+        m.as_object_mut().unwrap().remove("tools");
+    });
+    v["version"] = json!(1);
+    v["rounds"] = json!([]);
+    assert!(matches!(to.import_json(v.to_string().as_bytes()), Err(Error::Import(ImportFault::Damaged, _))), "version 1 keeps its old shape");
+    assert_eq!(count(&to, "conversations"), 0);
+}
+
+#[test]
+fn tool_records_follow_a_fork_and_are_removed_with_the_copy_and_its_origin() {
+    let s = ChatStore::temporary().unwrap();
+    let (c, _, reply) = tooly(&s);
+    let f = s.fork(c, reply, "copy").unwrap();
+    let f_leaf = f.current_leaf.unwrap();
+    assert_eq!(s.tools(f.id).unwrap(), ToolsChoice { search: true, mcp: vec!["m1".into()] });
+    let source = s.thread(c, reply).unwrap();
+    let copy = s.thread(f.id, f_leaf).unwrap();
+    let (f_user, f_reply) = (copy[0].message.id, copy[1].message.id);
+    assert_ne!(f_reply, reply);
+    assert_eq!(copy[1].message.tools, source[1].message.tools);
+    assert_eq!(s.rounds(f.id, f_reply).unwrap(), s.rounds(c, reply).unwrap());
+    assert_eq!((count(&s, "tool_calls"), count(&s, "message_rounds"), count(&s, "conversation_tools")), (4, 4, 2));
+
+    // Hiding a message keeps its records for an undo; purging the subtree cascades them away.
+    let gone = s.delete_message(f.id, f_reply).unwrap();
+    assert_eq!(count(&s, "tool_calls"), 4);
+    s.undo_delete_message(gone.deletion).unwrap();
+    assert_eq!(s.thread(f.id, f_reply).unwrap()[1].message.tools.len(), 2);
+    s.delete_message(f.id, f_reply).unwrap();
+    s.purge_deleted(i64::MAX).unwrap();
+    assert_eq!((count(&s, "tool_calls"), count(&s, "message_rounds")), (2, 2), "only the source rows remain");
+    assert_eq!(count(&s, "conversation_tools"), 2);
+
+    // Purging the source conversation cascades its rows and leaves the fork and its tools selection.
+    s.delete_conversation(c).unwrap();
+    assert_eq!(count(&s, "tool_calls"), 2, "still hidden, not purged yet");
+    s.purge_deleted(i64::MAX).unwrap();
+    assert_eq!((count(&s, "tool_calls"), count(&s, "message_rounds"), count(&s, "conversation_tools")), (0, 0, 1));
+    assert!(s.get(f.id).is_ok());
+    assert_eq!(s.thread(f.id, f_user).unwrap().len(), 1);
+    assert_eq!(s.tools(f.id).unwrap(), ToolsChoice { search: true, mcp: vec!["m1".into()] });
+
+    s.delete_conversation(f.id).unwrap();
+    s.purge_deleted(i64::MAX).unwrap();
+    assert_eq!(count(&s, "conversation_tools"), 0);
+}
+
+#[test]
+fn a_failed_tool_table_creation_rolls_back_as_a_whole_and_leaves_the_database_whole() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let c = rich(&s);
+    let old_export = s.export_json(c).unwrap();
+    drop(s);
+    {
+        let conn = Connection::open(db(d.path())).unwrap();
+        conn.execute_batch("DROP TABLE tool_calls; DROP TABLE conversation_tools; DROP TABLE message_rounds;").unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+    }
+    FAIL_TOOLS_SCHEMA.with(|f| f.set(true));
+    assert_eq!(ChatStore::open(d.path()).map(|_| ()), Err(Error::Database(0)));
+    let conn = Connection::open(db(d.path())).unwrap();
+    let tables: Vec<String> = conn
+        .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect();
+    for name in ["tool_calls", "conversation_tools", "message_rounds"] {
+        assert!(!tables.iter().any(|t| t == name), "{name} from a rolled-back open: {tables:?}");
+    }
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+    assert_eq!(version, 1);
+    let quick: String = conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0)).unwrap();
+    assert_eq!(quick, "ok");
+    drop(conn);
+    let (s, report) = ChatStore::open(d.path()).unwrap();
+    assert_eq!(report, OpenReport::default());
+    assert_eq!(s.export_json(c).unwrap(), old_export);
+    assert_eq!(count(&s, "tool_calls"), 0);
+}
+
+#[test]
+fn a_0_2_5_database_gains_the_tool_tables_without_changing_its_data_or_version() {
+    let d = tempfile::tempdir().unwrap();
+    let s = open(d.path());
+    let c = rich(&s);
+    let old_export = s.export_json(c).unwrap();
+    let old_texts = thread_texts(&s, c);
+    let old_file = {
+        let thread = s.thread(c, s.get(c).unwrap().current_leaf.unwrap()).unwrap();
+        let f = thread[0].message.files[0].clone();
+        (f, s.read_file(&thread[0].message.files[0].hash).unwrap())
+    };
+    drop(s);
+    // Turn the file into the shape 0.2.5 made: no additive tables, same version and rows.
+    {
+        let conn = Connection::open(db(d.path())).unwrap();
+        conn.execute_batch("DROP TABLE tool_calls; DROP TABLE conversation_tools; DROP TABLE message_rounds;").unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+    }
+    let (s, report) = ChatStore::open(d.path()).unwrap();
+    assert_eq!(report, OpenReport::default());
+    assert_eq!(s.export_json(c).unwrap(), old_export, "version 1 export stays byte for byte the old shape and data");
+    assert_eq!(thread_texts(&s, c), old_texts);
+    assert_eq!(s.read_file(&old_file.0.hash).unwrap(), old_file.1);
+    let conn = Connection::open(db(d.path())).unwrap();
+    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+    assert_eq!(version, 1);
+    let quick: String = conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0)).unwrap();
+    assert_eq!(quick, "ok");
+    let names: Vec<String> = conn.prepare("SELECT name FROM sqlite_master WHERE type IN ('table', 'index')").unwrap().query_map([], |r| r.get(0)).unwrap().map(|r| r.unwrap()).collect();
+    for want in ["tool_calls", "tool_calls_message", "conversation_tools", "message_rounds"] {
+        assert!(names.iter().any(|n| n == want), "{want} missing: {names:?}");
+    }
+    drop(conn);
+
+    // It can still be read, written and deleted, and repeated opens leave it as it was.
+    let t = turn(&s, c, s.get(c).unwrap().current_leaf, send_op("after upgrade"));
+    done(&s, t.reply, "new answer");
+    let (tool_conv, _, tool_reply) = tooly(&s);
+    let listed = s.list(None, 10).unwrap().into_iter().find(|c| c.title == "tools").map(|c| c.id).unwrap();
+    assert_eq!(listed, tool_conv);
+    let before = (count(&s, "tool_calls"), count(&s, "message_rounds"), count(&s, "conversation_tools"));
+    drop(s);
+    for _ in 0..3 {
+        let (s, report) = ChatStore::open(d.path()).unwrap();
+        assert_eq!(report, OpenReport::default());
+        let version: i64 = s.lock().conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
+        assert_eq!(version, 1);
+        let quick: String = s.lock().conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0)).unwrap();
+        assert_eq!(quick, "ok");
+        assert_eq!(thread_texts(&s, c).last().unwrap(), "new answer");
+        assert_eq!(s.thread(c, s.get(c).unwrap().current_leaf.unwrap()).unwrap().last().unwrap().message.tools.len(), 0);
+        assert_eq!(s.thread(tool_conv, tool_reply).unwrap()[1].message.tools.len(), 2);
+        assert_eq!(s.rounds(tool_conv, tool_reply).unwrap().len(), 2);
+        assert_eq!((count(&s, "tool_calls"), count(&s, "message_rounds"), count(&s, "conversation_tools")), before);
+    }
+    let s = open(d.path());
+    assert!(s.get(c).is_ok());
+    s.delete_conversation(c).unwrap();
+    s.purge_deleted(i64::MAX).unwrap();
+    assert_eq!(s.get(c), Err(Error::NotFound));
+}
+
+#[test]
+fn tool_choice_is_validated_and_round_progress_is_written_with_the_text() {
+    let s = ChatStore::temporary().unwrap();
+    let c = chat(&s, "choices");
+    for bad in [
+        ToolsChoice { search: false, mcp: vec![String::new()] },
+        ToolsChoice { search: true, mcp: vec!["x".repeat(501)] },
+        ToolsChoice { search: true, mcp: vec!["https://x".into()] },
+    ] {
+        assert!(matches!(s.set_tools(c, &bad), Err(Error::Invalid(_))), "{bad:?}");
+    }
+    let before = version(&s, c);
+    let after = s.set_tools(c, &ToolsChoice { search: true, mcp: vec!["m1".into()] }).unwrap();
+    assert_eq!(after, before + 1);
+    assert_eq!(s.tools(c).unwrap(), ToolsChoice { search: true, mcp: vec!["m1".into()] });
+    assert_eq!(s.tools(ConversationId(999)).unwrap_err(), Error::NotFound);
+
+    let t = turn(&s, c, None, send_op("q"));
+    assert!(matches!(s.add_tool_call(t.reply, &tool_call(0, 0, 0, "call_none", ToolStatus::Done)), Err(Error::Invalid(_))));
+    s.begin_round(t.reply, 0, 0).unwrap();
+    s.begin_round(t.reply, 1, 3).unwrap();
+    assert_eq!(s.append_round(t.reply, 0, "one ", "", "think ", ReasoningField::ReasoningContent, Some(&json!({"k": 1}))), Ok(false));
+    flush_due(&s);
+    assert_eq!(s.append_round(t.reply, 0, "", "", "", ReasoningField::ReasoningContent, None), Ok(true));
+    let rounds = s.rounds(c, t.reply).unwrap();
+    assert_eq!(rounds[0].reasoning, "think ");
+    assert_eq!(rounds[0].extras, Some(json!({"k": 1})));
+    assert_eq!(s.append_round(t.reply, 1, "two", "", "later", ReasoningField::Thinking, Some(&json!({"encrypted_content": "c2"}))), Ok(false));
+    s.finish(t.reply, Finish { content: Some("one two".into()), thinking: Some("t".into()), ..Finish::new(Status::Done) }).unwrap();
+    let rounds = s.rounds(c, t.reply).unwrap();
+    assert_eq!(rounds.len(), 2);
+    assert_eq!((rounds[0].round, rounds[0].at, rounds[0].reasoning.as_str(), rounds[0].reasoning_field), (0, 0, "think ", ReasoningField::ReasoningContent));
+    assert_eq!((rounds[1].round, rounds[1].at, rounds[1].reasoning.as_str(), rounds[1].reasoning_field), (1, 3, "later", ReasoningField::Thinking));
+    assert_eq!(rounds[1].extras, Some(json!({"encrypted_content": "c2"})));
+    assert_eq!(thread_texts(&s, c), ["q", "one two"]);
+    assert!(matches!(s.begin_round(t.reply, 0, 0), Err(Error::Invalid(_))), "a round is saved once");
+}
+
+#[test]
+fn markdown_with_tools_shows_the_calls_but_not_opaque_fields_or_thinking() {
+    let s = ChatStore::temporary().unwrap();
+    let (c, _, _) = tooly(&s);
+    let labels = MarkdownLabels { user: "You".into(), assistant: "Model".into(), attachments: "Files".into(), tools: "Tool calls".into() };
+    let md = s.export_markdown(c, &labels).unwrap();
+    assert!(md.contains("### Tool calls"), "{md}");
+    assert!(md.contains("#### web_search · done"), "{md}");
+    assert!(md.contains("{\"query\":\"rust 😀\"}"), "{md}");
+    assert!(md.contains("1. Rust\n   https://rust-lang.org"), "{md}");
+    assert!(md.contains("#### read_file · denied"), "{md}");
+    assert!(md.contains("not allowed"), "{md}");
+    assert!(!md.contains("sig-0") && !md.contains("cipher") && !md.contains("think0"), "no thinking or opaque fields in Markdown");
+
+    // A reply with tool calls but no text still appears, with fences longer than the backticks inside.
+    let c2 = chat(&s, "ticks");
+    let t = turn(&s, c2, None, send_op("q"));
+    s.begin_round(t.reply, 0, 0).unwrap();
+    let mut call = tool_call(0, 0, 0, "call_tick", ToolStatus::Done);
+    call.arguments = "```json\n{}\n```".into();
+    call.result = Some("````\nfour\n````".into());
+    s.add_tool_call(t.reply, &call).unwrap();
+    s.finish(t.reply, Finish { content: Some(String::new()), ..Finish::new(Status::Done) }).unwrap();
+    let md = s.export_markdown(c2, &labels).unwrap();
+    assert!(md.contains("#### web_search · done"), "{md}");
+    assert!(md.contains("````\n```json\n{}\n```\n````"), "{md}");
+    assert!(md.contains("`````\n````\nfour\n````\n`````"), "{md}");
 }
 
 // ---------- temporary conversations, threads, the log

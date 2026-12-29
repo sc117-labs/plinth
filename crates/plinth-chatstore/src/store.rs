@@ -36,6 +36,16 @@ pub(crate) struct Pending {
     content: String,
     thinking: String,
     pub since: Instant,
+    round: Option<PendingRound>,
+}
+
+#[derive(Clone)]
+struct PendingRound {
+    round: i64,
+    reasoning: String,
+    reasoning_field: ReasoningField,
+    extras: Option<String>,
+    dirty: bool,
 }
 
 /// What opening the store found.
@@ -66,12 +76,24 @@ impl ChatStore {
         let chat = data_dir.join("chat");
         crate::files::private_dir(&chat)?;
         let lock = open::lock(&chat)?;
-        let opened = open::open(&chat, migrations)?;
-        let mut report = OpenReport { preserved: opened.preserved, read_only: opened.newer.is_some(), interrupted: 0, upgraded: opened.upgraded };
+        let mut opened = open::open(&chat, migrations)?;
+        let read_only = opened.newer.is_some();
+        if !read_only {
+            // Additive tables only: `user_version` stays 1 and no existing row or table changes.
+            let tx = opened.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute_batch(open::TOOLS_SCHEMA)?;
+            #[cfg(test)]
+            if crate::tests::fail_tools_schema_now() {
+                return Err(Error::Database(0));
+            }
+            tx.commit()?;
+        }
+        let mut report = OpenReport { preserved: opened.preserved, read_only, interrupted: 0, upgraded: opened.upgraded };
         let mut inner =
             Inner { conn: opened.conn, files: Files::Dir(chat.join("files")), pending: HashMap::new(), newer: opened.newer, log_owed: true, _lock: Some(lock) };
         if !report.read_only {
             report.interrupted = inner.conn.execute("UPDATE messages SET status = 'interrupted' WHERE status = 'generating'", [])?;
+            inner.conn.execute("UPDATE tool_calls SET status = 'interrupted' WHERE status IN ('awaiting', 'running')", [])?;
             // the housekeeping of the last run: none of it may keep the user from the conversations
             let tidy = if report.upgraded { Ok(()) } else { open::drop_snapshots(&inner.conn, &chat) };
             for done in [tidy, inner.purge(i64::MAX).map(|_| ())] {
@@ -95,6 +117,7 @@ impl ChatStore {
         let conn = Connection::open_in_memory()?;
         open::configure(&conn, false)?;
         conn.execute_batch(&open::MIGRATIONS.concat())?;
+        conn.execute_batch(open::TOOLS_SCHEMA)?;
         // Ids far from those of the saved conversations, so a mixed-up id finds nothing instead of another conversation. They
         // still fit a JavaScript number.
         let start = (1i64 << 40) + (now_ms() & 0xffff_ffff) * 1024;
@@ -185,6 +208,28 @@ impl ChatStore {
         self.set(id, "settings", settings_json(settings)?)
     }
 
+    /// What a conversation selected for tools; none when nothing was saved yet.
+    pub fn tools(&self, id: ConversationId) -> Result<ToolsChoice> {
+        let inner = self.lock();
+        live_conversation(&inner.conn, id)?;
+        conversation_tools(&inner.conn, id)
+    }
+
+    /// Saves the tool selection of a conversation and returns its new version.
+    pub fn set_tools(&self, id: ConversationId, tools: &ToolsChoice) -> Result<i64> {
+        tools.checked()?;
+        let mcp = serde_json::to_string(&tools.mcp).map_err(|_| Error::Invalid("the tools of a conversation"))?;
+        self.lock().write(|tx, _| {
+            live_conversation(tx, id)?;
+            tx.execute(
+                "INSERT INTO conversation_tools (conversation_id, search, mcp) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(conversation_id) DO UPDATE SET search = excluded.search, mcp = excluded.mcp",
+                params![id, tools.search as i64, mcp],
+            )?;
+            bump(tx, id, false)
+        })
+    }
+
     fn set(&self, id: ConversationId, column: &'static str, value: impl rusqlite::ToSql) -> Result<i64> {
         self.lock().write(|tx, _| {
             live_conversation(tx, id)?;
@@ -226,7 +271,52 @@ impl Inner {
     }
 
     pub fn append(&mut self, reply: MessageId, content: &str, thinking: &str) -> Result<bool> {
+        self.append_into(reply, content, thinking, None)
+    }
+
+    /// The same as [`append`](Self::append), with the current round's reasoning and opaque extras kept in the same
+    /// transaction as the text. `extras` replaces what the round had; `None` leaves it as it is.
+    pub fn append_round(
+        &mut self,
+        reply: MessageId,
+        round: i64,
+        content: &str,
+        thinking: &str,
+        reasoning: &str,
+        reasoning_field: ReasoningField,
+        extras: Option<&serde_json::Value>,
+    ) -> Result<bool> {
+        self.append_into(reply, content, thinking, Some((round, reasoning, reasoning_field, extras)))
+    }
+
+    fn append_into(
+        &mut self,
+        reply: MessageId,
+        content: &str,
+        thinking: &str,
+        round: Option<(i64, &str, ReasoningField, Option<&serde_json::Value>)>,
+    ) -> Result<bool> {
         self.writable()?;
+        let round_args = match round {
+            Some((r, reasoning, field, extras)) => {
+                if r < 0 {
+                    return Err(Error::Invalid("a round of a reply is negative"));
+                }
+                text(reasoning)?;
+                let extras = extras.map(opaque_json).transpose()?;
+                if let Some(pr) = self.pending.get(&reply).and_then(|p| p.round.as_ref()) {
+                    if pr.round != r {
+                        if pr.dirty || !pr.reasoning.is_empty() || pr.extras.is_some() {
+                            return Err(Error::Invalid("a reply has one round at a time"));
+                        }
+                    } else if pr.reasoning.len() + reasoning.len() > MAX_TEXT_BYTES {
+                        return Err(Error::Invalid("the text is too long"));
+                    }
+                }
+                Some((r, reasoning, field, extras))
+            }
+            None => None,
+        };
         let mut failed = None;
         if !self.pending.contains_key(&reply) {
             let known = generating(&self.conn, reply);
@@ -239,9 +329,25 @@ impl Inner {
                 Err(e) => failed = Some(e),
             }
         }
-        let p = self.pending.entry(reply).or_insert_with(|| Pending { content: String::new(), thinking: String::new(), since: Instant::now() });
+        let p = self.pending.entry(reply).or_insert_with(|| Pending { content: String::new(), thinking: String::new(), since: Instant::now(), round: None });
         p.content.push_str(content);
         p.thinking.push_str(thinking);
+        if let Some((r, reasoning, field, extras)) = round_args {
+            let replace = p.round.as_ref().is_none_or(|pr| pr.round != r);
+            if replace {
+                p.round = Some(PendingRound { round: r, reasoning: String::new(), reasoning_field: field, extras: None, dirty: false });
+            }
+            let pr = p.round.as_mut().expect("a round is set");
+            pr.reasoning.push_str(reasoning);
+            pr.reasoning_field = field;
+            if let Some(extras) = extras {
+                pr.extras = Some(extras);
+                pr.dirty = true;
+            }
+            if !reasoning.is_empty() {
+                pr.dirty = true;
+            }
+        }
         if let Some(e) = failed {
             return Err(e);
         }
@@ -249,19 +355,52 @@ impl Inner {
             return Ok(false);
         }
         p.since = Instant::now();
-        if p.content.is_empty() && p.thinking.is_empty() {
+        let round_dirty = p.round.as_ref().is_some_and(|r| r.dirty);
+        if p.content.is_empty() && p.thinking.is_empty() && !round_dirty {
             return Ok(false);
         }
-        let changed = self.conn.execute(
-            "UPDATE messages SET content = content || ?2, thinking = thinking || ?3, updated_at = ?4 WHERE id = ?1 AND status = 'generating'",
-            params![reply, p.content, p.thinking, now_ms()],
-        )?;
+        let tx = self.conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let changed = if p.content.is_empty() && p.thinking.is_empty() {
+            tx.execute("UPDATE messages SET updated_at = ?2 WHERE id = ?1 AND status = 'generating'", params![reply, now_ms()])?
+        } else {
+            tx.execute(
+                "UPDATE messages SET content = content || ?2, thinking = thinking || ?3, updated_at = ?4 WHERE id = ?1 AND status = 'generating'",
+                params![reply, p.content.as_str(), p.thinking.as_str(), now_ms()],
+            )?
+        };
         if changed == 0 {
+            drop(tx);
             self.pending.remove(&reply);
             return Err(Error::NotGenerating);
         }
-        p.content.clear();
-        p.thinking.clear();
+        if let Some(pr) = &p.round {
+            if pr.dirty {
+                let current: Option<i64> =
+                    tx.query_row("SELECT octet_length(reasoning) FROM message_rounds WHERE message_id = ?1 AND round = ?2", params![reply, pr.round], |r| r.get(0)).optional()?;
+                let Some(current) = current else { return Err(Error::NotFound) };
+                if current + pr.reasoning.len() as i64 > MAX_TEXT_BYTES as i64 {
+                    return Err(Error::Invalid("the text is too long"));
+                }
+                let changed = tx.execute(
+                    "UPDATE message_rounds SET reasoning = reasoning || ?3, reasoning_field = ?4, extras = coalesce(?5, extras)
+                     WHERE message_id = ?1 AND round = ?2",
+                    params![reply, pr.round, pr.reasoning.as_str(), pr.reasoning_field, pr.extras.as_deref()],
+                )?;
+                if changed == 0 {
+                    return Err(Error::NotFound);
+                }
+            }
+        }
+        tx.commit()?;
+        if let Some(p) = self.pending.get_mut(&reply) {
+            p.content.clear();
+            p.thinking.clear();
+            if let Some(pr) = &mut p.round {
+                pr.reasoning.clear();
+                pr.extras = None;
+                pr.dirty = false;
+            }
+        }
         Ok(true)
     }
 
@@ -271,7 +410,10 @@ impl Inner {
         }
         let (model, finish_reason) = (reported(end.model), reported(end.finish_reason));
         let usage = usage_json(end.usage.as_ref());
-        let (content, thinking) = self.pending.get(&reply).map_or_else(Default::default, |p| (p.content.clone(), p.thinking.clone()));
+        let (content, thinking, round) = self
+            .pending
+            .get(&reply)
+            .map_or_else(Default::default, |p| (p.content.clone(), p.thinking.clone(), p.round.clone()));
         let version = self.write(|tx, _| {
             let (conversation, parent) = generating(tx, reply)?;
             tx.execute(
@@ -279,6 +421,25 @@ impl Inner {
                      model = coalesce(?7, model), usage = ?8, finish_reason = ?9, updated_at = ?10 WHERE id = ?1",
                 params![reply, end.status, end.content, content, end.thinking, thinking, model, usage, finish_reason, now_ms()],
             )?;
+            if let Some(pr) = &round {
+                if pr.dirty {
+                    let current: Option<i64> = tx
+                        .query_row("SELECT octet_length(reasoning) FROM message_rounds WHERE message_id = ?1 AND round = ?2", params![reply, pr.round], |r| r.get(0))
+                        .optional()?;
+                    let Some(current) = current else { return Err(Error::NotFound) };
+                    if current + pr.reasoning.len() as i64 > MAX_TEXT_BYTES as i64 {
+                        return Err(Error::Invalid("the text is too long"));
+                    }
+                    let changed = tx.execute(
+                        "UPDATE message_rounds SET reasoning = reasoning || ?3, reasoning_field = ?4, extras = coalesce(?5, extras)
+                         WHERE message_id = ?1 AND round = ?2",
+                        params![reply, pr.round, pr.reasoning.as_str(), pr.reasoning_field, pr.extras.as_deref()],
+                    )?;
+                    if changed == 0 {
+                        return Err(Error::NotFound);
+                    }
+                }
+            }
             if end.status == Status::Refused {
                 tx.execute(
                     "UPDATE messages SET status = 'refused' WHERE id = ?1 AND role = 'user' AND NOT EXISTS

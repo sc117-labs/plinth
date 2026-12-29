@@ -84,6 +84,157 @@ names!(Status {
     Refused = "refused",
 } or Failed);
 
+names!(ToolStatus {
+    Awaiting = "awaiting",
+    Running = "running",
+    Done = "done",
+    Failed = "failed",
+    Denied = "denied",
+    Stopped = "stopped",
+    Interrupted = "interrupted",
+} or Interrupted);
+
+names!(ReasoningField {
+    ReasoningContent = "reasoning_content",
+    Reasoning = "reasoning",
+    Thinking = "thinking",
+} or ReasoningContent);
+
+impl Default for ReasoningField {
+    fn default() -> ReasoningField {
+        ReasoningField::ReasoningContent
+    }
+}
+
+/// What a conversation selected for tools, kept apart from its settings so an older version that does not know tools can
+/// still save the settings it knows.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolsChoice {
+    pub search: bool,
+    /// Saved MCP server ids.
+    pub mcp: Vec<String>,
+}
+
+impl ToolsChoice {
+    pub(crate) fn checked(&self) -> Result<()> {
+        self.mcp.iter().try_for_each(|id| tool_label(id))
+    }
+}
+
+/// One tool call of a reply. `extra` is the opaque field of the call (such as Gemini's `extra_content`): kept in the
+/// database, in v2 exports and in Rust callers, but never sent to the page.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolCall {
+    pub seq: i64,
+    pub round: i64,
+    /// UTF-16 offset in `messages.content` where the call was made.
+    pub at: i64,
+    pub call_id: String,
+    pub server: String,
+    pub tool: String,
+    pub function_name: String,
+    pub arguments: String,
+    pub status: ToolStatus,
+    pub result: Option<String>,
+    pub is_error: bool,
+    pub ms: Option<i64>,
+    #[serde(skip)]
+    pub extra: Option<Value>,
+}
+
+impl ToolCall {
+    pub(crate) fn checked(&self) -> Result<()> {
+        for n in [self.seq, self.round, self.at] {
+            if n < 0 {
+                return Err(Error::Invalid("a tool call field is negative"));
+            }
+        }
+        if self.ms.is_some_and(|ms| ms < 0) {
+            return Err(Error::Invalid("the duration of a tool call is negative"));
+        }
+        tool_label(&self.call_id)?;
+        tool_label(&self.server)?;
+        tool_label(&self.tool)?;
+        function_name(&self.function_name)?;
+        text(&self.arguments)?;
+        if let Some(result) = &self.result {
+            text(result)?;
+        }
+        if let Some(extra) = &self.extra {
+            opaque_json(extra)?;
+        }
+        Ok(())
+    }
+}
+
+/// One model request of a reply: its part of the reply's text starts at `at` in UTF-16 units, with the thinking that was
+/// streamed in this round and any opaque fields on the assistant message. Server-side only, except in v2 exports.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MessageRound {
+    pub round: i64,
+    pub at: i64,
+    pub reasoning: String,
+    pub reasoning_field: ReasoningField,
+    #[serde(default, deserialize_with = "present_json", skip_serializing_if = "Option::is_none")]
+    pub extras: Option<Value>,
+}
+
+impl MessageRound {
+    pub(crate) fn checked(&self) -> Result<()> {
+        if self.round < 0 || self.at < 0 {
+            return Err(Error::Invalid("a round field is negative"));
+        }
+        text(&self.reasoning)?;
+        if let Some(extras) = &self.extras {
+            opaque_json(extras)?;
+        }
+        Ok(())
+    }
+}
+
+/// Keeps a JSON field that is written out as `null` apart from one that is missing, so an opaque object must really be an
+/// object.
+pub(crate) fn present_json<'de, D>(deserializer: D) -> std::result::Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
+}
+
+/// Checks a name or id stored with a tool call or a tool choice.
+pub(crate) fn tool_label(s: &str) -> Result<()> {
+    if s.is_empty() || s.len() > 500 || s.chars().any(char::is_control) || s.contains("://") {
+        return Err(Error::Invalid("a tool name, call id or server id"));
+    }
+    Ok(())
+}
+
+/// The name of a function sent to a model: ASCII letters, digits, `_` and `-`, at most 64 of them.
+pub(crate) fn function_name(s: &str) -> Result<()> {
+    if s.is_empty() || s.len() > 64 || !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+        return Err(Error::Invalid("the function name of a tool call"));
+    }
+    Ok(())
+}
+
+/// An opaque field as JSON text: an object, serialized within the text limit.
+pub(crate) fn opaque_json(v: &Value) -> Result<String> {
+    if !v.is_object() {
+        return Err(Error::Invalid("an opaque field is not a JSON object"));
+    }
+    let s = v.to_string();
+    text(&s)?;
+    Ok(s)
+}
+
+/// The length of a text as JavaScript counts it.
+pub(crate) fn utf16_len(s: &str) -> i64 {
+    s.encode_utf16().count() as i64
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TargetKind {
@@ -273,6 +424,7 @@ pub struct Message {
     pub created_at: i64,
     pub updated_at: i64,
     pub files: Vec<FileRef>,
+    pub tools: Vec<ToolCall>,
 }
 
 impl Message {
@@ -401,6 +553,7 @@ pub struct MarkdownLabels {
     pub user: String,
     pub assistant: String,
     pub attachments: String,
+    pub tools: String,
 }
 
 /// The name of an attachment as it is kept: the last part of whatever path came in, without control characters.
