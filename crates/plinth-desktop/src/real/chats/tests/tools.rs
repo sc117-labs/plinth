@@ -79,10 +79,10 @@ async fn a_tool_round_confirms_runs_search_and_returns_the_result_to_the_model()
     assert_eq!(conn.body["messages"], json!([{ "role": "user", "content": "今天有什么新闻" }]));
     conn.begin().await;
     delta(&mut conn, json!({ "reasoning_content": "先搜索", "content": "我先查一下。" })).await;
-    // 分片的 id、name、arguments 都要拼接
+    // 分片的 id、name、arguments 都要拼接；重复结尾的分片不能被当成重复值丢掉
     for part in [
-        json!({"index": 0, "id": "call_", "type": "function", "function": {"name": "web_", "arguments": "{\"qu"}}),
-        json!({"index": 0, "id": "a1", "function": {"name": "search", "arguments": "ery\":\"今日 新闻\"}"}}),
+        json!({"index": 0, "id": "call_1", "type": "function", "function": {"name": "web_", "arguments": "{\"qu"}}),
+        json!({"index": 0, "id": "1", "function": {"name": "search", "arguments": "ery\":\"今日 新闻\"}"}}),
     ] {
         delta(&mut conn, json!({ "tool_calls": [part] })).await;
     }
@@ -92,7 +92,7 @@ async fn a_tool_round_confirms_runs_search_and_returns_the_result_to_the_model()
     assert_eq!((&ev["conversation"], &ev["reply"]), (&json!(id.0), &t["reply"]));
     let call = &ev["call"];
     assert_eq!((&call["seq"], &call["round"], &call["status"]), (&json!(0), &json!(0), &json!("awaiting")));
-    assert_eq!((&call["call_id"], &call["server"], &call["tool"], &call["function_name"]), (&json!("call_a1"), &json!("search"), &json!("web_search"), &json!("web_search")));
+    assert_eq!((&call["call_id"], &call["server"], &call["tool"], &call["function_name"]), (&json!("call_11"), &json!("search"), &json!("web_search"), &json!("web_search")));
     assert_eq!(call["arguments"], "{\"query\":\"今日 新闻\"}");
     assert_eq!(call["result"], Value::Null);
     assert_eq!(call["is_error"], false);
@@ -125,8 +125,8 @@ async fn a_tool_round_confirms_runs_search_and_returns_the_result_to_the_model()
     assert_eq!((&messages[1]["role"], &messages[1]["content"]), (&json!("assistant"), &json!("我先查一下。")));
     assert_eq!(messages[1]["reasoning_content"], "先搜索");
     let tc = &messages[1]["tool_calls"][0];
-    assert_eq!((&tc["id"], &tc["type"], &tc["function"]["name"], &tc["function"]["arguments"]), (&json!("call_a1"), &json!("function"), &json!("web_search"), &json!("{\"query\":\"今日 新闻\"}")));
-    assert_eq!(messages[2], json!({ "role": "tool", "tool_call_id": "call_a1", "content": result }));
+    assert_eq!((&tc["id"], &tc["type"], &tc["function"]["name"], &tc["function"]["arguments"]), (&json!("call_11"), &json!("function"), &json!("web_search"), &json!("{\"query\":\"今日 新闻\"}")));
+    assert_eq!(messages[2], json!({ "role": "tool", "tool_call_id": "call_11", "content": result }));
     conn.begin().await;
     delta(&mut conn, json!({ "reasoning_content": "整理一下", "content": "根据搜索，有新闻。" })).await;
     finish(&mut conn, "stop", Some(json!({ "prompt_tokens": 20, "completion_tokens": 5 }))).await;

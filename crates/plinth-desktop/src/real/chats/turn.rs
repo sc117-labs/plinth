@@ -169,10 +169,10 @@ fn thought(v: &Value) -> (Option<ReasoningField>, &str) {
     (None, "")
 }
 
-/// Appends a streamed fragment of an id or a name; a repeated whole value is not doubled.
+/// Appends a streamed fragment of an id or a name as it came: every non-empty piece belongs to the value, even when it
+/// repeats the end of what is already there (`"call_1"` then `"1"` is `"call_11"`).
 fn push_fragment(target: &mut String, fragment: Option<&str>) {
-    let Some(fragment) = fragment.filter(|s| !s.is_empty()) else { return };
-    if target.is_empty() || !target.ends_with(fragment) {
+    if let Some(fragment) = fragment.filter(|s| !s.is_empty()) {
         target.push_str(fragment);
     }
 }
