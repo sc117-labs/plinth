@@ -1,0 +1,699 @@
+//! PiHost: the lazy, per-conversation owner of one Pi RPC child process. It clears the environment of secrets,
+//! starts Pi in an isolated agent directory with host-fixed arguments and a loopback model bridge, keeps the process
+//! tree under a Job Object (Windows) or process group (Linux), fences late events by process generation, and kills
+//! the whole tree on stop/exit/delete. The conversation store remains the only source of truth.
+
+pub(super) mod bridge;
+pub(super) mod session;
+pub(super) mod turn;
+
+use super::{super::state::App, own::Own};
+use plinth_chatstore::{ChatStore, ConversationId, Message, RequestPath, Target};
+use plinth_core::msg::{Code, Coded};
+use plinth_engines::job::{JobObject, SpawnError};
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    ffi::OsString,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    process::{ChildStdin, Command, Stdio},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, RwLock,
+    },
+    time::Duration,
+};
+use tokio::sync::{mpsc, watch};
+
+/// Missing configuration or executable is a fixed error; nothing falls back to ordinary chat.
+fn unavailable() -> Coded {
+    Coded::new(Code::PiUnavailable)
+}
+
+/// The process-tree cleanup after an abort on stop. Production gives Pi five seconds to settle, then kills its tree.
+const STOP_GRACE: Duration = Duration::from_secs(5);
+const KILL_WAIT: Duration = Duration::from_secs(3);
+const LONGEST_LINE: usize = 8 * 1024 * 1024;
+
+pub(super) struct PiHost {
+    data_dir: PathBuf,
+    executable: RwLock<Option<PathBuf>>,
+    runtimes: Mutex<HashMap<ConversationId, Arc<PiRuntime>>>,
+    generations: AtomicU64,
+    #[cfg(test)]
+    test_program: Mutex<Option<(String, Vec<OsString>)>>,
+    #[cfg(test)]
+    stop_grace: AtomicU64,
+}
+
+pub(super) struct PiRuntime {
+    state: Mutex<RuntimeState>,
+    /// Bumped by a forced stop/delete so a process spawned meanwhile is never kept as the current one.
+    epoch: AtomicU64,
+}
+
+struct RuntimeState {
+    process: Option<Arc<PiProcess>>,
+    generation: u64,
+    config_key: String,
+    history_key: Option<String>,
+}
+
+/// A process whose history matches the store's current branch and can take the next prompt.
+pub(super) struct Prepared {
+    pub runtime: Arc<PiRuntime>,
+    pub process: Arc<PiProcess>,
+    pub generation: u64,
+    pub workspace: PathBuf,
+}
+
+pub(super) struct PiProcess {
+    pub pid: u32,
+    job: Arc<JobObject>,
+    stdin: Mutex<Arc<Mutex<Option<ChildStdin>>>>,
+    pub events: tokio::sync::Mutex<mpsc::UnboundedReceiver<Value>>,
+    exited: watch::Receiver<bool>,
+    bridge: Mutex<Option<bridge::Bridge>>,
+}
+
+impl PiHost {
+    pub fn new(data_dir: PathBuf) -> PiHost {
+        PiHost {
+            data_dir,
+            executable: RwLock::new(None),
+            runtimes: Mutex::new(HashMap::new()),
+            generations: AtomicU64::new(1),
+            #[cfg(test)]
+            test_program: Mutex::new(None),
+            #[cfg(test)]
+            stop_grace: AtomicU64::new(STOP_GRACE.as_millis() as u64),
+        }
+    }
+
+    /// The executable path is given by the caller (the Pi component backend); this PR never downloads or guesses one.
+    pub fn set_executable(&self, path: Option<PathBuf>) {
+        *self.executable.write().unwrap_or_else(|p| p.into_inner()) = path;
+    }
+
+    pub(super) fn executable(&self) -> Option<PathBuf> {
+        self.executable.read().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    pub(super) fn stop_grace(&self) -> Duration {
+        #[cfg(test)]
+        {
+            Duration::from_millis(self.stop_grace.load(Ordering::SeqCst).max(1))
+        }
+        #[cfg(not(test))]
+        {
+            STOP_GRACE
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_test_program(&self, program: &str, prefix: Vec<OsString>) {
+        *self.test_program.lock().unwrap_or_else(|p| p.into_inner()) = Some((program.to_string(), prefix));
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_stop_grace(&self, d: Duration) {
+        self.stop_grace.store(d.as_millis().max(1) as u64, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(super) fn debug_pid(&self, id: ConversationId) -> Option<u32> {
+        let rt = self.runtimes.lock().unwrap_or_else(|p| p.into_inner()).get(&id).cloned()?;
+        let st = rt.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.process.as_ref().map(|p| p.pid)
+    }
+
+    #[cfg(test)]
+    pub(super) fn debug_bridge(&self, id: ConversationId) -> Option<(u16, String)> {
+        let rt = self.runtimes.lock().unwrap_or_else(|p| p.into_inner()).get(&id).cloned()?;
+        let st = rt.state.lock().unwrap_or_else(|p| p.into_inner());
+        let process = st.process.clone()?;
+        let out = process.bridge.lock().unwrap_or_else(|p| p.into_inner()).as_ref().map(|b| (b.port, b.cap.clone()));
+        out
+    }
+
+    pub(super) fn runtime(&self, id: ConversationId) -> Arc<PiRuntime> {
+        let mut map = self.runtimes.lock().unwrap_or_else(|p| p.into_inner());
+        map.entry(id).or_insert_with(|| {
+            Arc::new(PiRuntime {
+                state: Mutex::new(RuntimeState { process: None, generation: 0, config_key: String::new(), history_key: None }),
+                epoch: AtomicU64::new(0),
+            })
+        })
+        .clone()
+    }
+
+    fn next_generation(&self) -> u64 {
+        self.generations.fetch_add(1, Ordering::SeqCst)
+    }
+
+    /// Kills everything this conversation's runtime currently owns, synchronously, when the conversation is deleted.
+    pub(super) fn stop_conversation_now(&self, id: ConversationId) {
+        let rt = self.runtimes.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
+        if let Some(rt) = rt {
+            rt.epoch.fetch_add(1, Ordering::SeqCst);
+            let old = {
+                let mut st = rt.state.lock().unwrap_or_else(|p| p.into_inner());
+                st.generation = 0;
+                st.history_key = None;
+                st.process.take()
+            };
+            if let Some(p) = old {
+                p.kill_now();
+            }
+        }
+    }
+
+    /// Forced stop for all conversations (Plinth quit/close). Active turn runners also finish as stopped.
+    pub(super) async fn shutdown(&self) {
+        let runtimes: Vec<Arc<PiRuntime>> = self.runtimes.lock().unwrap_or_else(|p| p.into_inner()).drain().map(|(_, r)| r).collect();
+        let mut processes = Vec::new();
+        for rt in runtimes {
+            rt.epoch.fetch_add(1, Ordering::SeqCst);
+            let old = {
+                let mut st = rt.state.lock().unwrap_or_else(|p| p.into_inner());
+                st.generation = 0;
+                st.history_key = None;
+                st.process.take()
+            };
+            if let Some(p) = old {
+                p.kill_now();
+                processes.push(p);
+            }
+        }
+        for p in processes {
+            p.wait_exit(KILL_WAIT).await;
+        }
+    }
+
+    pub(super) fn ensure_executable(&self) -> Result<(PathBuf, Option<(String, Vec<OsString>)>), Coded> {
+        #[cfg(test)]
+        let test_program = self.test_program.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        #[cfg(not(test))]
+        let test_program: Option<(String, Vec<OsString>)> = None;
+        if let Some((program, prefix)) = test_program {
+            return Ok((PathBuf::from(&program), Some((program, prefix))));
+        }
+        let path = self.executable().ok_or_else(|| unavailable())?;
+        if !path.is_file() {
+            return Err(unavailable());
+        }
+        Ok((path, None))
+    }
+
+    /// The process for the next turn, reused only when alive and its stored history key equals the store's current
+    /// branch before the new prompt; otherwise a fresh isolated process and rebuilt session.
+    pub(super) async fn prepare(
+        &self,
+        app: &Arc<App>,
+        store: &Arc<ChatStore>,
+        conversation: ConversationId,
+        target: &Target,
+        inst: &super::super::state::Instance,
+        own: &Own,
+        path: &RequestPath,
+        prompt: &Message,
+    ) -> Result<Prepared, Coded> {
+        let (executable, test_program) = self.ensure_executable()?;
+        let workspace = self.resolve_workspace(own, conversation)?;
+        let history = session::history_without_prompt(path, Some(prompt));
+        let history_key = session::history_key(&history, target, &workspace);
+        let config_key = format!("{executable:?}|{test_program:?}|{}|{target:?}|{}", inst.instance_id, workspace.to_string_lossy());
+        let rt = self.runtime(conversation);
+
+        {
+            let st = rt.state.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(process) = st.process.clone() {
+                if st.generation != 0
+                    && process.alive()
+                    && st.config_key == config_key
+                    && st.history_key.as_deref() == Some(history_key.as_str())
+                {
+                    return Ok(Prepared { runtime: rt.clone(), process, generation: st.generation, workspace });
+                }
+            }
+        }
+
+        let old = rt.invalidate();
+        if let Some(old) = old {
+            old.terminate().await;
+        }
+        let epoch = rt.epoch.load(Ordering::SeqCst);
+        let generation = self.next_generation();
+        let process = self
+            .spawn_process(app, store, conversation, target, inst, own, &workspace, &history, &executable, test_program.as_ref().map(|(p, a)| (p.as_str(), a.as_slice())))
+            .await?;
+        if rt.epoch.load(Ordering::SeqCst) != epoch {
+            // Deleted/shut down while the process was starting: it must not survive.
+            let _ = (process.kill_now(), process.terminate().await);
+            return Err(unavailable());
+        }
+        {
+            let mut st = rt.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.process = Some(process.clone());
+            st.generation = generation;
+            st.config_key = config_key;
+            st.history_key = None;
+        }
+        Ok(Prepared { runtime: rt, process, generation, workspace })
+    }
+
+    pub(super) fn resolve_workspace(&self, own: &Own, conversation: ConversationId) -> Result<PathBuf, Coded> {
+        if let Some(ws) = own.workspace() {
+            let path = PathBuf::from(ws);
+            if !path.is_absolute() || !path.is_dir() {
+                return Err(Coded::new(Code::PiFailed));
+            }
+            return Ok(path);
+        }
+        let dir = self.data_dir.join("agent-workspaces").join(conversation.0.to_string());
+        std::fs::create_dir_all(&dir).map_err(|_| Coded::new(Code::PiFailed))?;
+        Ok(dir)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn spawn_process(
+        &self,
+        app: &Arc<App>,
+        store: &Arc<ChatStore>,
+        conversation: ConversationId,
+        target: &Target,
+        inst: &super::super::state::Instance,
+        own: &Own,
+        workspace: &Path,
+        history: &session::History<'_>,
+        executable: &Path,
+        test_program: Option<(&str, &[OsString])>,
+    ) -> Result<Arc<PiProcess>, Coded> {
+        let parent = self.data_dir.join("pi");
+        std::fs::create_dir_all(&parent).map_err(|_| Coded::new(Code::PiFailed))?;
+        let agent = tempfile::Builder::new().prefix("run-").tempdir_in(&parent).map_err(|_| Coded::new(Code::PiFailed))?;
+        let agent_dir = agent.path().to_path_buf();
+        let home = agent_dir.join("home");
+        let tmp = agent_dir.join("tmp");
+        let sessions = agent_dir.join("sessions");
+        for dir in [&home, &tmp, &sessions] {
+            std::fs::create_dir_all(dir).map_err(|_| Coded::new(Code::PiFailed))?;
+        }
+        let session_path = sessions.join("rebuild.jsonl");
+        // The store is the only source: rebuild before the process starts.
+        let session_store = store.clone();
+        let path_clone = history.messages.to_vec();
+        let summary_clone = history.summary.cloned();
+        let covered_clone = history.covered.to_vec();
+        let target_clone = target.clone();
+        let workspace_clone = workspace.to_path_buf();
+        let session_path_clone = session_path.clone();
+        let rebuilt = tokio::task::spawn_blocking(move || {
+            let owned = session::History { summary: summary_clone.as_ref(), covered: &covered_clone, messages: &path_clone };
+            session::write_session(&session_store, conversation, &owned, &target_clone, &workspace_clone, &session_path_clone)
+        })
+        .await
+        .unwrap_or(Err(plinth_chatstore::Error::Database(0)));
+        let rebuilt = rebuilt.map_err(|_| Coded::new(Code::PiSessionFailed))?;
+
+        let cap = plinth_runtime::local_token::LocalToken::generate().map_err(|_| Coded::new(Code::PiFailed))?.expose().to_string();
+        let listener = bridge::start(app.clone(), target.clone(), own.clone(), cap.clone()).await.map_err(|_| Coded::new(Code::PiFailed))?;
+        let host_header = format!("127.0.0.1:{}", listener.bridge.port);
+        let context = if inst.ctx > 0 { inst.ctx } else { 8192 };
+        let params = own.params(app);
+        let max_tokens = params.max_tokens.map(|n| n.get()).unwrap_or(1024).min(context.saturating_sub(4096).max(1));
+        let models = json!({
+            "providers": {
+                "plinth-host": {
+                    "baseUrl": format!("http://{host_header}/v1"),
+                    "api": "openai-completions",
+                    "apiKey": cap,
+                    "models": [{
+                        "id": target.model,
+                        "name": target.model,
+                        "reasoning": false,
+                        "input": ["text", "image"],
+                        "contextWindow": context,
+                        "maxTokens": max_tokens,
+                        "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
+                    }]
+                }
+            }
+        });
+        let settings = json!({
+            "quietStartup": true,
+            "defaultProjectTrust": "never",
+            "compaction": { "enabled": false },
+            "retry": { "enabled": false },
+            "cacheWarming": "off",
+        });
+        if std::fs::write(agent_dir.join("models.json"), models.to_string()).is_err() || std::fs::write(agent_dir.join("settings.json"), settings.to_string()).is_err() {
+            listener.bridge.stop();
+            return Err(Coded::new(Code::PiFailed));
+        }
+
+        let args = pi_args(&agent_dir, target, &session_path);
+        let env = isolated_env(&agent_dir, &home, &tmp);
+        let mut cmd = Command::new(executable);
+        if let Some((program, prefix)) = test_program {
+            cmd = Command::new(program);
+            for a in prefix {
+                cmd.arg(a);
+            }
+        }
+        cmd.args(&args);
+        cmd.current_dir(workspace);
+        cmd.env_clear();
+        cmd.envs(env);
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        let job = match JobObject::new() {
+            Ok(job) => Arc::new(job),
+            Err(_) => {
+                listener.bridge.stop();
+                return Err(Coded::new(Code::PiFailed));
+            }
+        };
+        let mut child = match job.spawn(&mut cmd, 0x0800_0000) {
+            Ok(child) => child,
+            Err(SpawnError::Start(_)) => {
+                listener.bridge.stop();
+                return Err(unavailable());
+            }
+            Err(SpawnError::Limit(_)) => {
+                listener.bridge.stop();
+                return Err(Coded::new(Code::PiFailed));
+            }
+        };
+        let pid = child.id();
+        let (event_tx, event_rx) = mpsc::unbounded_channel::<Value>();
+        let setup = (|| -> Result<(ChildStdin, watch::Receiver<bool>), Coded> {
+            let stdin = child.stdin.take().ok_or_else(|| Coded::new(Code::PiFailed))?;
+            let stdout = child.stdout.take().ok_or_else(|| Coded::new(Code::PiFailed))?;
+            let stderr = child.stderr.take().ok_or_else(|| Coded::new(Code::PiFailed))?;
+            std::thread::Builder::new()
+                .name("plinth-pi-stdout".into())
+                .spawn(move || read_stdout(stdout, event_tx))
+                .map_err(|_| Coded::new(Code::PiFailed))?;
+            std::thread::Builder::new()
+                .name("plinth-pi-stderr".into())
+                .spawn(move || read_stderr(stderr))
+                .map_err(|_| Coded::new(Code::PiFailed))?;
+            let (exit_tx, exit_rx) = watch::channel(false);
+            let bridge_cancel = listener.bridge.cancel.clone();
+            let guard = agent;
+            std::thread::Builder::new()
+                .name("plinth-pi-wait".into())
+                .spawn(move || {
+                    let mut child = child;
+                    let _ = child.wait();
+                    exit_tx.send_replace(true);
+                    bridge_cancel.send_replace(true);
+                    drop(guard);
+                })
+                .map_err(|_| Coded::new(Code::PiFailed))?;
+            Ok((stdin, exit_rx))
+        })();
+        let (stdin, exit_rx) = match setup {
+            Ok(v) => v,
+            Err(e) => {
+                listener.bridge.stop();
+                let _ = job.terminate();
+                return Err(e);
+            }
+        };
+        let _ = rebuilt.entries;
+        Ok(Arc::new(PiProcess {
+            pid,
+            job,
+            stdin: Mutex::new(Arc::new(Mutex::new(Some(stdin)))),
+            events: tokio::sync::Mutex::new(event_rx),
+            exited: exit_rx,
+            bridge: Mutex::new(Some(listener.bridge)),
+        }))
+    }
+}
+
+impl PiRuntime {
+    pub(super) fn generation(&self) -> u64 {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).generation
+    }
+
+    pub(super) fn is_current(&self, generation: u64) -> bool {
+        generation != 0 && self.generation() == generation
+    }
+
+    /// Marks the process as not reusable, without waiting for cleanup.
+    pub(super) fn fence(&self, generation: u64) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if st.generation == generation {
+            st.generation = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Records that a finished, healthy turn is now reflected in the live Pi session.
+    pub(super) fn mark_reusable(&self, generation: u64, history_key: String) {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if st.generation == generation && st.process.as_ref().is_some_and(|p| p.alive()) {
+            st.history_key = Some(history_key);
+        }
+    }
+
+    /// Makes sure this runtime cannot be reused and returns the process to terminate.
+    pub(super) fn invalidate(&self) -> Option<Arc<PiProcess>> {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.generation = 0;
+        st.history_key = None;
+        st.process.take()
+    }
+
+    pub(super) fn invalidate_generation(&self, generation: u64) -> Option<Arc<PiProcess>> {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if st.generation != generation {
+            return None;
+        }
+        st.generation = 0;
+        st.history_key = None;
+        st.process.take()
+    }
+}
+
+impl PiProcess {
+    pub(super) fn alive(&self) -> bool {
+        !*self.exited.borrow()
+    }
+
+    /// The host's only stdin writer. `bash` is a host RPC command, never a model tool action: this host refuses to
+    /// send it even if a future caller asks.
+    pub(super) async fn send(&self, record: Value) -> std::io::Result<()> {
+        if record.get("type").and_then(Value::as_str) == Some("bash") {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "the Pi host never sends bash"));
+        }
+        let mut line = serde_json::to_vec(&record).map_err(std::io::Error::other)?;
+        line.push(b'\n');
+        let stdin = self.stdin.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        tokio::task::spawn_blocking(move || {
+            let mut guard = stdin.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(pipe) = guard.as_mut() else { return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "stdin closed")) };
+            pipe.write_all(&line)?;
+            pipe.flush()
+        })
+        .await
+        .map_err(|_| std::io::Error::other("writer task failed"))?
+    }
+
+    pub(super) fn close_stdin(&self) {
+        let stdin = self.stdin.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        let mut guard = stdin.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(pipe) = guard.take() {
+            drop(pipe);
+        }
+    }
+
+    pub(super) fn cancel_bridge(&self) {
+        if let Some(b) = self.bridge.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            b.stop();
+        }
+    }
+
+    pub(super) fn kill_now(&self) {
+        self.close_stdin();
+        let _ = self.job.terminate();
+        self.cancel_bridge();
+    }
+
+    pub(super) async fn wait_exit(&self, limit: Duration) -> bool {
+        let mut rx = self.exited.clone();
+        if *rx.borrow() {
+            return true;
+        }
+        tokio::time::timeout(limit, async move {
+            let _ = rx.wait_for(|v| *v).await;
+        })
+        .await
+        .is_ok()
+    }
+
+    /// Ends the whole process tree (Job Object on Windows, process group on Linux), closes the bridge and waits a
+    /// bounded time for the reaper thread. Repeated calls are harmless.
+    pub(super) async fn terminate(&self) {
+        self.close_stdin();
+        if self.alive() {
+            let _ = self.job.terminate();
+        }
+        self.cancel_bridge();
+        let _ = self.wait_exit(KILL_WAIT).await;
+    }
+}
+
+impl Drop for PiProcess {
+    fn drop(&mut self) {
+        // On Windows the Job Object handle closing also kills the job; close the bridge and stdin everywhere.
+        self.close_stdin();
+        let _ = self.job.terminate();
+        self.cancel_bridge();
+    }
+}
+
+/// The fixed arguments of a zero-tool RPC child. Nothing from the page can add or replace one of these; the
+/// executable path and target are given by the host's configuration, and the session file is in the isolated agent dir.
+pub(super) fn pi_args(agent_dir: &Path, target: &Target, session: &Path) -> Vec<OsString> {
+    let mut args: Vec<OsString> = vec![
+        "--mode", "rpc", "--session",
+    ]
+    .into_iter()
+    .map(OsString::from)
+    .collect();
+    args.push(session.as_os_str().to_os_string());
+    args.extend(["--offline", "--agent-dir"].into_iter().map(OsString::from));
+    args.push(agent_dir.as_os_str().to_os_string());
+    args.extend(["--provider", "plinth-host", "--model"].into_iter().map(OsString::from));
+    args.push(OsString::from(&target.model));
+    args.extend([
+        "--thinking", "off", "--no-builtin-tools", "--tools", "", "--no-extensions", "--no-skills",
+        "--no-prompt-templates", "--no-themes", "--no-approve", "--no-mcp",
+    ]
+    .into_iter()
+    .map(OsString::from));
+    args
+}
+
+/// Only the minimal environment Pi needs, plus isolated HOME/TEMP/agent paths. No parent `*_API_KEY` or `*TOKEN`
+/// variable can pass through, even if someone puts one in an allowlisted name shape.
+pub(super) fn isolated_env(agent_dir: &Path, home: &Path, tmp: &Path) -> Vec<(OsString, OsString)> {
+    let mut env: Vec<(OsString, OsString)> = Vec::new();
+    for (key, value) in std::env::vars_os() {
+        let name = key.to_string_lossy();
+        if forbidden_env(&name) || !allowed_parent_env(&name) {
+            continue;
+        }
+        env.push((key, value));
+    }
+    let mut set = |k: &str, v: OsString| {
+        env.retain(|(key, _)| !key.to_string_lossy().eq_ignore_ascii_case(k));
+        env.push((OsString::from(k), v));
+    };
+    set("HOME", home.as_os_str().to_os_string());
+    set("USERPROFILE", home.as_os_str().to_os_string());
+    set("TEMP", tmp.as_os_str().to_os_string());
+    set("TMP", tmp.as_os_str().to_os_string());
+    set("TMPDIR", tmp.as_os_str().to_os_string());
+    set("PI_OFFLINE", OsString::from("1"));
+    set("PI_CODING_AGENT_DIR", agent_dir.as_os_str().to_os_string());
+    set("PI_CODING_AGENT_SESSION_DIR", agent_dir.join("sessions").into_os_string());
+    env
+}
+
+fn forbidden_env(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    upper.ends_with("_API_KEY") || upper == "API_KEY" || upper.ends_with("_TOKEN") || upper == "TOKEN" || upper == "AUTH_TOKEN"
+}
+
+fn allowed_parent_env(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    #[cfg(windows)]
+    {
+        matches!(upper.as_str(), "PATH" | "PATHEXT" | "SYSTEMROOT" | "WINDIR" | "TEMP" | "TMP" | "COMSPEC" | "NUMBER_OF_PROCESSORS" | "PROCESSOR_ARCHITECTURE" | "SYSTEMDRIVE")
+    }
+    #[cfg(not(windows))]
+    {
+        matches!(upper.as_str(), "PATH" | "LANG" | "LC_ALL" | "LC_CTYPE")
+    }
+}
+
+fn read_stdout(stdout: std::process::ChildStdout, tx: mpsc::UnboundedSender<Value>) {
+    let mut reader = stdout;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
+                    let mut line: Vec<u8> = buf.drain(..=pos).collect();
+                    line.pop();
+                    if line.last() == Some(&b'\r') {
+                        line.pop();
+                    }
+                    if line.iter().all(|b| b.is_ascii_whitespace()) {
+                        continue;
+                    }
+                    let value = serde_json::from_slice::<Value>(&line).unwrap_or_else(|_| json!({ "type": "__parse_error" }));
+                    if tx.send(value).is_err() {
+                        return;
+                    }
+                }
+                if buf.len() > LONGEST_LINE {
+                    let _ = tx.send(json!({ "type": "__parse_error" }));
+                    return;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    if !buf.is_empty() && !buf.iter().all(|b| b.is_ascii_whitespace()) {
+        let value = serde_json::from_slice::<Value>(&buf).unwrap_or_else(|_| json!({ "type": "__parse_error" }));
+        let _ = tx.send(value);
+    }
+}
+
+fn read_stderr(stderr: std::process::ChildStderr) {
+    // Drain stderr so a noisy child cannot block on a full pipe. Diagnostics are not echoed: they may quote the
+    // conversation, and the host reports fixed coded errors instead.
+    let mut reader = stderr;
+    let mut sink = [0u8; 4096];
+    while matches!(reader.read(&mut sink), Ok(n) if n > 0) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_environment_keeps_only_what_pi_needs_and_never_an_api_key_or_token() {
+        let dir = std::path::Path::new("/tmp/synthetic-agent");
+        let env = isolated_env(dir, &dir.join("home"), &dir.join("tmp"));
+        let keys: Vec<String> = env.iter().map(|(k, _)| k.to_string_lossy().to_string()).collect();
+        assert!(keys.iter().all(|k| !k.to_ascii_uppercase().ends_with("_API_KEY") && !k.to_ascii_uppercase().ends_with("_TOKEN")), "{keys:?}");
+        assert!(keys.iter().any(|k| k == "PI_OFFLINE"));
+        assert!(keys.iter().any(|k| k == "PI_CODING_AGENT_DIR"));
+        let home = env.iter().find(|(k, _)| k == "HOME").unwrap().1.to_string_lossy().to_string();
+        assert!(home.contains("synthetic-agent"));
+    }
+
+    #[test]
+    fn fixed_arguments_disable_tools_extensions_skills_templates_themes_and_approval() {
+        let target = Target { kind: plinth_chatstore::TargetKind::Local, service_id: None, model: "local/m".into(), instance_alias: Some("m".into()), host: None };
+        let args = pi_args(std::path::Path::new("/isolated/agent"), &target, std::path::Path::new("/isolated/agent/sessions/rebuild.jsonl"));
+        let args: Vec<String> = args.iter().map(|a| a.to_string_lossy().to_string()).collect();
+        for want in ["--mode", "rpc", "--offline", "--provider", "plinth-host", "--model", "local/m", "--thinking", "off", "--no-builtin-tools", "--tools", "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-themes", "--no-approve", "--no-mcp"] {
+            assert!(args.iter().any(|a| a == want), "missing {want} in {args:?}");
+        }
+        assert!(!args.iter().any(|a| a == "--no-context-files"), "project notes stay loadable, though untrusted");
+        assert!(!args.iter().any(|a| a == "--approve"));
+    }
+}

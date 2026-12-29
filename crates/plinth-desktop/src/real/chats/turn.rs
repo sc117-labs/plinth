@@ -247,7 +247,7 @@ impl Turn {
         Ok(Turn { app: app.clone(), request, stop: asked })
     }
 
-    fn saved_as(&self, reply: MessageId) {
+    pub(super) fn saved_as(&self, reply: MessageId) {
         if let Some(t) = self.app.chats.turns.lock().unwrap().running.get_mut(&self.request) {
             t.reply = Some(reply);
         }
@@ -297,7 +297,11 @@ pub(super) async fn start(app: &Arc<App>, page: Page, turn: Ask) -> Result<Value
     if now.version != version {
         return Err(coded(Code::ChatChanged, &[("current", json!(now.version))]));
     }
-    let target = now.target.ok_or_else(|| Coded::new(Code::ChatNoTarget))?;
+    let target = now.target.clone().ok_or_else(|| Coded::new(Code::ChatNoTarget))?;
+    let own = Own::read(&now.settings);
+    if own.mode() == super::own::ChatMode::Pi {
+        return super::pi::turn::start(app, page, store, held, target, own, Ask { conversation, parent, version, op }).await;
+    }
     let route = route(app, &target).await?;
     if let (Op::Continue { .. }, Some(parent)) = (&op, parent) {
         // before the ways part: a service would otherwise be asked to go on with nothing
@@ -390,7 +394,7 @@ pub(super) async fn start(app: &Arc<App>, page: Page, turn: Ask) -> Result<Value
 }
 
 /// The new files of a message, by the rules of the composer: refused here before anything is saved, so the draft stays.
-fn checked(files: Vec<TurnFile>) -> Result<Vec<TurnFile>, Coded> {
+pub(super) fn checked(files: Vec<TurnFile>) -> Result<Vec<TurnFile>, Coded> {
     let refuse = |r: Refusal| Err(r.coded());
     for f in &files {
         if let TurnFile::New { name, mime, bytes } = f {

@@ -5,6 +5,8 @@ mod assistants;
 mod compact;
 mod digest;
 mod own;
+mod pi;
+mod pi_real;
 mod tls;
 mod tools;
 mod history;

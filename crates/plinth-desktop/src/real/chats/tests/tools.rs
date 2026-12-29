@@ -885,6 +885,7 @@ async fn real_llama_cpp_tool_round() {
         system_prompt: Some("You can call the web_search tool. When the user asks you to search, call web_search first.".into()),
         params: Some(Default::default()),
         assistant: None,
+        ..Own::default()
     };
     let c = cmds::create(
         &rig.app,

@@ -10,6 +10,7 @@ mod cloud;
 pub mod cmds;
 mod compact;
 pub(super) mod own;
+mod pi;
 mod search;
 mod tools;
 mod turn;
@@ -43,6 +44,8 @@ const TEMPORARY_FROM: i64 = 1 << 40;
 
 pub struct Chats {
     dir: PathBuf,
+    /// The Pi RPC host: one lazy child process per active Pi conversation.
+    pi: pi::PiHost,
     saved: tokio::sync::Mutex<Saved>,
     temporary: Mutex<Option<Arc<ChatStore>>>,
     turns: Mutex<Turns>,
@@ -126,6 +129,7 @@ struct Running {
 impl Chats {
     pub fn new(dir: PathBuf) -> Chats {
         Chats {
+            pi: pi::PiHost::new(dir.clone()),
             dir,
             saved: tokio::sync::Mutex::new(Saved::Unopened),
             temporary: Mutex::default(),
@@ -149,6 +153,15 @@ impl Chats {
             #[cfg(test)]
             search_base: Mutex::default(),
         }
+    }
+
+    /// The executable path is handed in by the caller (the Pi component backend). Plinth never downloads or guesses one.
+    pub fn set_pi_executable(&self, path: PathBuf) {
+        self.pi.set_executable(Some(path));
+    }
+
+    pub fn clear_pi_executable(&self) {
+        self.pi.set_executable(None);
     }
 
     /// The saved conversations, opened by the first call. Opening checks the whole database, so it runs on a blocking thread;
@@ -237,6 +250,7 @@ impl Chats {
     }
 
     fn stop_conversation(&self, id: ConversationId) {
+        self.pi.stop_conversation_now(id);
         let requests: Vec<String> = {
             let turns = self.turns.lock().unwrap_or_else(|p| p.into_inner());
             turns.running.iter().filter(|(_, t)| t.conversation == id).map(|(r, t)| {
@@ -418,6 +432,7 @@ impl Chats {
         for request in requests {
             self.drop_decisions_for(&request);
         }
+        self.pi.shutdown().await;
         let mut count = self.count.subscribe();
         let _ = tokio::time::timeout(CLOSE_LIMIT, async {
             let _ = count.wait_for(|n| *n == 0).await;

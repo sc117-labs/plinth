@@ -1,0 +1,452 @@
+//! Pi RPC host, loopback model bridge and session rebuild tests: a synthetic JSONL child stands in for Pi, temporary
+//! folders and a stand-in gateway serve the model, and one env-gated case runs the official pi.exe with a real CPU model.
+
+use super::*;
+use super::super::own::{ChatMode, Own, Params};
+use crate::real::chats::Leaving;
+use plinth_chatstore::ReasoningField;
+use std::ffi::OsString;
+use std::num::NonZeroU32;
+use std::path::Path;
+use std::time::Duration;
+
+fn install_fake(rig: &Rig) -> String {
+    let script = rig.dir.path().join("fake_pi.mjs");
+    std::fs::write(&script, include_str!("fixtures/fake_pi.mjs")).unwrap();
+    rig.app.chats.pi.set_test_program("node", vec![OsString::from(script.to_string_lossy().into_owned())]);
+    script.to_string_lossy().into_owned()
+}
+
+fn workspace(rig: &Rig, name: &str) -> std::path::PathBuf {
+    let dir = rig.dir.path().join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+async fn create_pi(rig: &Rig, workspace: &Path, system_prompt: Option<&str>, params: Option<Params>) -> (ConversationId, i64) {
+    let settings = Own {
+        system_prompt: system_prompt.map(Into::into),
+        params,
+        assistant: None,
+        mode: ChatMode::Pi,
+        workspace: Some(workspace.to_string_lossy().into_owned()),
+    };
+    let c = cmds::create(&rig.app, CreateReq { title: "pi".into(), target: Some(Pick::Local {}), temporary: false, settings: Some(settings), tools: None }).await.unwrap();
+    (ConversationId(c["id"].as_i64().unwrap()), c["version"].as_i64().unwrap())
+}
+
+fn read_json(path: &Path) -> Value {
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+fn info(ws: &Path) -> Value {
+    read_json(&ws.join("fake-pi-start.json"))
+}
+
+fn rpc_log(ws: &Path) -> Vec<Value> {
+    std::fs::read_to_string(ws.join("fake-pi-rpc.jsonl")).unwrap_or_default().lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
+}
+
+fn pid_alive(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        plinth_engines::job::process_alive(pid)
+    }
+    #[cfg(not(windows))]
+    {
+        std::path::Path::new(&format!("/proc/{pid}")).exists()
+    }
+}
+
+async fn wait_file(path: &Path) {
+    timeout(SOON, async {
+        while !path.exists() {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("the fake child wrote its file");
+}
+
+async fn wait_pids_gone(pids: &[u32]) {
+    timeout(SOON, async {
+        while pids.iter().any(|p| pid_alive(*p)) {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("the whole Pi tree is gone");
+}
+
+async fn wait_isolated_dirs_gone(data_dir: &Path) {
+    timeout(SOON, async {
+        loop {
+            let left = std::fs::read_dir(data_dir.join("pi"))
+                .map(|entries| entries.flatten().any(|e| e.file_name().to_string_lossy().starts_with("run-")))
+                .unwrap_or(false);
+            if !left {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("isolated agent directories are removed when the Pi process exits");
+}
+
+/// Sends one HTTP/1.1 request to a loopback port and returns the response head (status line and headers).
+async fn raw_http(port: u16, request: &str) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut buf = Vec::new();
+    let mut part = [0u8; 4096];
+    loop {
+        match timeout(Duration::from_secs(5), stream.read(&mut part)).await {
+            Ok(Ok(0)) | Err(_) => break,
+            Ok(Ok(n)) => {
+                buf.extend_from_slice(&part[..n]);
+                if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
+            Ok(Err(_)) => break,
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+#[tokio::test]
+async fn a_pi_turn_saves_text_thinking_round_status_and_fixed_isolated_launch() {
+    let mut rig = rig_with(|app| app.instance.lock().unwrap().ctx = 8192);
+    install_fake(&rig);
+    let server = Server::new().await;
+    rig.run_local(&server, "llama_cpp");
+    let ws = workspace(&rig, "ws");
+    let (id, version) = create_pi(&rig, &ws, None, None).await;
+    let t = rig.send(id, None, version, "hello").await;
+    let done = rig.done(&t["request"]).await;
+    assert_eq!((&done["status"], &done["error"], &done["finish_reason"], &done["cancelled"]), (&json!("done"), &Value::Null, &json!("stop"), &Value::Null), "{done}");
+    assert!(done["version"].as_i64().is_some());
+    assert!(done["sent"] == true);
+    let thread = rig.thread(id).await;
+    assert_eq!(thread.len(), 2);
+    let reply = &thread[1];
+    assert_eq!((&reply["role"], &reply["content"], &reply["thinking"], &reply["status"]), (&json!("assistant"), &json!("reply:hello"), &json!("plan "), &json!("done")));
+    assert_eq!(reply["model"], json!("/m.gguf"));
+    assert_eq!(reply["usage"]["prompt_tokens"], 11);
+    assert_eq!(reply["usage"]["completion_tokens"], 7);
+    assert_eq!(reply["usage"]["total_tokens"], 18);
+    let reply_id = MessageId(t["reply"].as_i64().unwrap());
+    let rounds = rig.store().await.rounds(id, reply_id).unwrap();
+    assert_eq!(rounds.len(), 1);
+    assert_eq!((rounds[0].round, rounds[0].at, rounds[0].reasoning.as_str(), rounds[0].reasoning_field), (0, 0, "plan ", ReasoningField::Thinking));
+    let c = cmds::get(&rig.app, id).await.unwrap();
+    assert_eq!(c["conversation"]["settings"]["mode"], "pi");
+    assert_eq!(c["conversation"]["settings"]["workspace"], json!(ws.to_string_lossy()));
+    assert!(c["running"].is_null());
+
+    let start = info(&ws);
+    let args: Vec<String> = start["args"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+    for want in ["--mode", "rpc", "--offline", "--provider", "plinth-host", "--model", "/m.gguf", "--thinking", "off", "--no-builtin-tools", "--tools", "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-themes", "--no-approve", "--no-mcp", "--session"] {
+        assert!(args.iter().any(|a| a == want), "fixed arg {want} missing: {args:?}");
+    }
+    assert!(!args.iter().any(|a| a == "--no-context-files"));
+    assert_eq!(args[args.iter().position(|a| a == "--session").unwrap() + 1], start["sessionPath"].as_str().unwrap());
+    let agent = args[args.iter().position(|a| a == "--agent-dir").unwrap() + 1].to_string();
+    assert!(Path::new(&agent).starts_with(rig.dir.path().join("pi")));
+    let keys: Vec<String> = start["envKeys"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_ascii_uppercase()).collect();
+    assert!(keys.iter().all(|k| !k.ends_with("_API_KEY") && !k.ends_with("_TOKEN") && k != "TOKEN"), "{keys:?}");
+    assert_eq!(start["env"]["PI_OFFLINE"], "1");
+    assert_eq!(start["env"]["HOME"], json!(Path::new(&agent).join("home").to_string_lossy()));
+    assert_eq!(start["env"]["USERPROFILE"], start["env"]["HOME"]);
+    assert_eq!(start["cwd"], json!(ws.to_string_lossy()));
+    assert_eq!(start["model"], "/m.gguf");
+    assert!(start["baseUrl"].as_str().unwrap().starts_with("http://127.0.0.1:"));
+    assert!(start["apiKey"].as_str().unwrap().len() >= 32);
+    let log = rpc_log(&ws);
+    assert!(log.iter().any(|c| c["type"] == "prompt" && c["message"] == "hello"));
+    assert!(!log.iter().any(|c| c["type"] == "bash"), "the host never sends the RPC bash command");
+    for c in &log {
+        let t = c["type"].as_str().unwrap();
+        assert!(["prompt", "clear_queue", "abort", "extension_ui_response"].contains(&t), "unexpected RPC command {t}");
+    }
+    rig.app.chats.close(Leaving::Quit).await;
+}
+
+#[tokio::test]
+async fn the_loopback_bridge_checks_capability_host_and_origin_and_forwards_local_chat_settings() {
+    let mut rig = rig_with(|app| app.instance.lock().unwrap().ctx = 8192);
+    install_fake(&rig);
+    let model = Server::new().await;
+    rig.run_local(&model, "llama_cpp");
+    let ws = workspace(&rig, "ws-model");
+    let params = Params { max_tokens: NonZeroU32::new(128), thinking: Some(false), ..Params::default() };
+    let (id, version) = create_pi(&rig, &ws, Some("be brief"), Some(params)).await;
+    let model_task = tokio::spawn(async move {
+        let conn = model.next_local().await;
+        assert_eq!(conn.body["model"], "m");
+        assert_eq!(conn.body["stream"], true);
+        assert_eq!(conn.body["max_tokens"], 128);
+        assert_eq!(conn.body["chat_template_kwargs"], json!({ "enable_thinking": false }));
+        assert!(conn.body.get("temperature").is_none(), "Pi SDK parameters do not override the conversation settings");
+        assert!(conn.body.get("tools").is_none(), "zero tools: none are forwarded");
+        assert_eq!(conn.body["messages"], json!([{ "role": "system", "content": "be brief" }, { "role": "user", "content": "model:hi" }]));
+        let mut conn = conn;
+        conn.begin().await;
+        conn.say(json!({ "reasoning_content": "from model", "content": "bridge-ok" })).await;
+        conn.end("stop").await;
+    });
+    let t = rig.send(id, None, version, "model:hi").await;
+    let (done, joined) = tokio::join!(rig.done(&t["request"]), model_task);
+    joined.unwrap();
+    assert_eq!((&done["status"], &done["error"]), (&json!("done"), &Value::Null), "{done}");
+    let thread = rig.thread(id).await;
+    assert_eq!((&thread[1]["content"], &thread[1]["thinking"]), (&json!("bridge-ok"), &json!("from model")));
+
+    // The live bridge refuses missing/wrong capability, a foreign Host and any Origin before touching the model.
+    let (port, cap) = rig.app.chats.pi.debug_bridge(id).expect("the done Pi process stays alive for the next turn");
+    let body = "{\"model\":\"x\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}";
+    let post = |host: &str, auth: &str, origin: &str| {
+        format!("POST /v1/chat/completions HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{auth}{origin}\r\n{body}", body.len())
+    };
+    let good_auth = format!("Authorization: Bearer {cap}\r\n");
+    let missing = raw_http(port, &post(&format!("127.0.0.1:{port}"), "", "")).await;
+    assert!(missing.starts_with("HTTP/1.1 401"), "{missing}");
+    let wrong = raw_http(port, &post(&format!("127.0.0.1:{port}"), "Authorization: Bearer wrong-capability-0123456789\r\n", "")).await;
+    assert!(wrong.starts_with("HTTP/1.1 401"), "{wrong}");
+    let bad_host = raw_http(port, &post("localhost:12345", &good_auth, "")).await;
+    assert!(bad_host.starts_with("HTTP/1.1 403"), "{bad_host}");
+    let origin = raw_http(port, &post(&format!("127.0.0.1:{port}"), &good_auth, "Origin: http://127.0.0.1:12345\r\n")).await;
+    assert!(origin.starts_with("HTTP/1.1 403"), "{origin}");
+    let unknown = raw_http(port, &format!("POST /v1/bash HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{good_auth}Content-Length: {}\r\n\r\n{body}", body.len())).await;
+    assert!(unknown.starts_with("HTTP/1.1 404"), "{unknown}");
+    rig.app.chats.close(Leaving::Quit).await;
+}
+
+#[tokio::test]
+async fn stopping_a_pi_turn_aborts_kills_the_whole_tree_and_late_events_change_nothing() {
+    let mut rig = rig();
+    install_fake(&rig);
+    rig.app.chats.pi.set_stop_grace(Duration::from_millis(300));
+    let server = Server::new().await;
+    rig.run_local(&server, "llama_cpp");
+    let ws = workspace(&rig, "ws-stop");
+    let (id, version) = create_pi(&rig, &ws, None, None).await;
+    let first_cap = {
+        let t = rig.send(id, None, version, "HANG please").await;
+        wait_file(&ws.join("fake-pids.json")).await;
+        let pids = read_json(&ws.join("fake-pids.json"));
+        let (fakepid, child) = (pids["pid"].as_u64().unwrap() as u32, pids["child"].as_u64().unwrap() as u32);
+        assert!(pid_alive(fakepid) && pid_alive(child), "fake Pi and its child are running");
+        let mut saw_started = false;
+        while !saw_started {
+            let (name, v) = rig.event().await;
+            if name == "chat://delta" && v["delta"] == "started " {
+                saw_started = true;
+            }
+        }
+        let request = t["request"].as_str().unwrap().to_string();
+        assert_eq!(rig.app.chats.running(id).unwrap().0, request);
+        assert!(rig.app.chats.stop(&request));
+        let done = rig.done(&t["request"]).await;
+        assert_eq!((&done["status"], &done["cancelled"], &done["error"]), (&json!("stopped"), &json!(true), &Value::Null), "{done}");
+        let reply = rig.thread(id).await.pop().unwrap();
+        assert_eq!((&reply["status"], &reply["content"]), (&json!("stopped"), &json!("started ")));
+        wait_pids_gone(&[fakepid, child]).await;
+        wait_isolated_dirs_gone(rig.dir.path()).await;
+        let log = rpc_log(&ws);
+        let kinds: Vec<&str> = log.iter().map(|c| c["type"].as_str().unwrap()).collect();
+        assert!(kinds.contains(&"clear_queue") && kinds.contains(&"abort"), "{kinds:?}");
+        assert!(!kinds.contains(&"bash"));
+        let pos = |k: &str| kinds.iter().position(|x| *x == k).unwrap();
+        assert!(pos("clear_queue") < pos("abort"));
+        info(&ws)["apiKey"].as_str().unwrap().to_string()
+    };
+    // The next turn starts a fresh process from the store: history is the stopped turn that was saved.
+    let c = cmds::get(&rig.app, id).await.unwrap();
+    let reply = c["messages"][1]["id"].as_i64().unwrap();
+    let version = c["conversation"]["version"].as_i64().unwrap();
+    let t = rig.send(id, Some(reply), version, "history:").await;
+    let done = rig.done(&t["request"]).await;
+    assert_eq!(done["status"], "done", "{done}");
+    let reply_text = rig.thread(id).await.pop().unwrap()["content"].as_str().unwrap().to_string();
+    assert_eq!(reply_text, "history=HANG please|started ", "{reply_text}");
+    let second_cap = rig.app.chats.pi.debug_bridge(id).unwrap().1;
+    assert_ne!(first_cap, second_cap, "each Pi process gets its own random capability");
+    rig.app.chats.close(Leaving::Quit).await;
+}
+
+#[tokio::test]
+async fn reopening_rebuilds_pi_sessions_only_from_the_conversation_store_and_follows_branches() {
+    let mut rig = rig();
+    install_fake(&rig);
+    let server = Server::new().await;
+    rig.run_local(&server, "llama_cpp");
+    let ws = workspace(&rig, "ws-reopen");
+    let (id, version) = create_pi(&rig, &ws, None, None).await;
+    let first = rig.send(id, None, version, "first").await;
+    let done = rig.done(&first["request"]).await;
+    assert_eq!(done["status"], "done");
+    let first_pid = info(&ws)["pid"].as_u64().unwrap();
+    let first_cap = rig.app.chats.pi.debug_bridge(id).unwrap().1;
+    let first_reply = first["reply"].as_i64().unwrap();
+    let version = done["version"].as_i64().unwrap();
+
+    rig.app.chats.close(Leaving::Quit).await;
+    rig.app.chats.reopen().await;
+    let c = cmds::get(&rig.app, id).await.unwrap();
+    assert_eq!(c["conversation"]["settings"]["mode"], "pi");
+    assert_eq!(c["conversation"]["settings"]["workspace"], json!(ws.to_string_lossy()));
+    let export = cmds::exported(&rig.app, id, Format::Json).await.unwrap().1;
+    assert!(export.contains("\"mode\":\"pi\"") && export.contains("workspace"));
+    let t = rig.send(id, Some(first_reply), version, "history:").await;
+    let done = rig.done(&t["request"]).await;
+    assert_eq!(done["status"], "done", "{done}");
+    let mut thread = rig.thread(id).await;
+    assert_eq!(thread.pop().unwrap()["content"], "history=first|reply:first");
+    let second_pid = info(&ws)["pid"].as_u64().unwrap();
+    assert_ne!(first_pid, second_pid, "reopening starts a new isolated Pi process");
+    assert_ne!(first_cap, rig.app.chats.pi.debug_bridge(id).unwrap().1);
+    let version = done["version"].as_i64().unwrap();
+    let history_reply = t["reply"].as_i64().unwrap();
+
+    // A new version of the first user message branches the store; the next Pi session is rebuilt from the new branch.
+    let edited = rig.start(id, None, version, Op::Edit { content: "edited".into(), files: vec![] }).await.unwrap();
+    let done = rig.done(&edited["request"]).await;
+    assert_eq!(done["status"], "done", "{done}");
+    let version = done["version"].as_i64().unwrap();
+    let edited_reply = edited["reply"].as_i64().unwrap();
+    let t = rig.send(id, Some(edited_reply), version, "history:").await;
+    let done = rig.done(&t["request"]).await;
+    assert_eq!(done["status"], "done", "{done}");
+    let mut thread = rig.thread(id).await;
+    assert_eq!(thread.pop().unwrap()["content"], "history=edited|reply:edited");
+    assert!(rig.store().await.path(id, MessageId(edited_reply)).unwrap().messages.iter().all(|m| m.content != "first"));
+    let _ = history_reply;
+    rig.app.chats.close(Leaving::Quit).await;
+}
+
+#[tokio::test]
+async fn missing_or_broken_pi_is_a_fixed_error_and_never_falls_back_to_ordinary_chat() {
+    let mut rig = rig();
+    let server = Server::new().await;
+    rig.run_local(&server, "llama_cpp");
+    let ws = workspace(&rig, "ws-errors");
+    let (id, version) = create_pi(&rig, &ws, None, None).await;
+    // No executable was given to the host.
+    let err = rig.start(id, None, version, say("hi")).await.err().expect("Pi unavailable");
+    assert_eq!(err.code, Code::PiUnavailable);
+    assert!(rig.thread(id).await.is_empty(), "nothing is saved and no chat fallback runs");
+    // An invalid path is still the fixed unavailable error.
+    rig.app.chats.set_pi_executable(rig.dir.path().join("does-not-exist.exe"));
+    let c = cmds::get(&rig.app, id).await.unwrap();
+    let err = rig.start(id, None, c["conversation"]["version"].as_i64().unwrap(), say("hi")).await.err().expect("Pi unavailable");
+    assert_eq!(err.code, Code::PiUnavailable);
+    // A cloud target is refused in Pi mode instead of falling back.
+    rig.use_service(format!("http://{}", server.addr));
+    let cloud = Own { mode: ChatMode::Pi, workspace: Some(ws.to_string_lossy().into_owned()), ..Own::default() };
+    let c = cmds::create(&rig.app, CreateReq { title: "pi-cloud".into(), target: pick(None), temporary: false, settings: Some(cloud), tools: None }).await.unwrap();
+    let err = rig.start(ConversationId(c["id"].as_i64().unwrap()), None, c["version"].as_i64().unwrap(), say("hi")).await.err().expect("cloud Pi refused");
+    assert_eq!(err.code, Code::PiTargetUnsupported);
+    assert!(rig.thread(ConversationId(c["id"].as_i64().unwrap())).await.is_empty());
+
+    install_fake(&rig);
+    let ws2 = workspace(&rig, "ws-error-turn");
+    let (id, version) = create_pi(&rig, &ws2, None, None).await;
+    let t = rig.send(id, None, version, "ERROR now").await;
+    let done = rig.done(&t["request"]).await;
+    assert_eq!((&done["status"], &done["error"]["code"]), (&json!("failed"), &json!("pi_failed")), "{done}");
+    let reply = rig.thread(id).await.pop().unwrap();
+    assert_eq!((&reply["status"], &reply["content"]), (&json!("failed"), &json!("")));
+    assert_eq!(cmds::get(&rig.app, id).await.unwrap()["conversation"]["settings"]["mode"], "pi");
+    rig.app.chats.close(Leaving::Quit).await;
+}
+
+#[tokio::test]
+async fn pi_settings_live_in_the_existing_settings_field_and_unknown_fields_do_not_break_reads_or_imports() {
+    let extra = json!({
+        "system_prompt": "be brief",
+        "params": { "max_tokens": 5 },
+        "mode": "pi",
+        "workspace": "C:/synthetic/ws",
+        "future_field": { "nested": 1 },
+    });
+    let own = Own::read(&extra);
+    assert_eq!(own.mode(), ChatMode::Pi);
+    assert_eq!(own.workspace(), Some("C:/synthetic/ws"));
+    assert_eq!(own.system_prompt.as_deref(), Some("be brief"));
+    assert_eq!(own.params.as_ref().unwrap().max_tokens, NonZeroU32::new(5));
+    let serialized = own.json();
+    assert_eq!(serialized["mode"], "pi");
+    assert_eq!(serialized["workspace"], "C:/synthetic/ws");
+    // A newer value we cannot read falls back to ordinary chat; a bad workspace type is ignored, not an error.
+    let fallback = Own::read(&json!({ "mode": "future-mode", "workspace": 17, "even_newer": {} }));
+    assert_eq!(fallback.mode(), ChatMode::Chat);
+    assert!(fallback.workspace().is_none());
+
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _) = ChatStore::open(dir.path()).unwrap();
+    let c = store.create(NewConversation { title: "t".into(), target: None, settings: json!({ "mode": "pi", "workspace": "C:/synthetic/ws", "future": 1 }) }).unwrap();
+    assert_eq!(store.get(c.id).unwrap().settings["mode"], "pi");
+    let export = store.export_json(c.id).unwrap();
+    assert!(export.contains("\"version\":1") && export.contains("\"mode\":\"pi\""));
+    let imported = store.import_json(export.as_bytes()).unwrap();
+    assert_eq!(store.get(imported.id).unwrap().settings["mode"], "pi");
+    assert_eq!(store.get(imported.id).unwrap().settings["workspace"], "C:/synthetic/ws");
+}
+
+#[tokio::test]
+async fn non_streaming_message_end_and_aborted_stop_paths_are_folded_into_the_store() {
+    let mut rig = rig();
+    install_fake(&rig);
+    let server = Server::new().await;
+    rig.run_local(&server, "llama_cpp");
+    let ws = workspace(&rig, "ws-shapes");
+    let (id, version) = create_pi(&rig, &ws, None, None).await;
+    let t = rig.send(id, None, version, "NO_THINK").await;
+    let done = rig.done(&t["request"]).await;
+    assert_eq!(done["status"], "done", "{done}");
+    let reply = rig.thread(id).await.pop().unwrap();
+    assert_eq!(reply["content"], "plain:NO_THINK");
+    let version = done["version"].as_i64().unwrap();
+    let reply_id = t["reply"].as_i64().unwrap();
+    let t = rig.send(id, Some(reply_id), version, "SLOW").await;
+    let mut saw_partial = false;
+    while !saw_partial {
+        let (name, v) = rig.event().await;
+        if name == "chat://delta" && v["delta"] == "partial " {
+            saw_partial = true;
+        }
+    }
+    assert!(rig.app.chats.stop(t["request"].as_str().unwrap()));
+    let done = rig.done(&t["request"]).await;
+    assert_eq!((&done["status"], &done["cancelled"]), (&json!("stopped"), &json!(true)), "{done}");
+    let reply = rig.thread(id).await.pop().unwrap();
+    assert_eq!((&reply["status"], &reply["content"]), (&json!("stopped"), &json!("partial ")));
+    rig.app.chats.close(Leaving::Quit).await;
+}
+
+
+#[tokio::test]
+async fn consecutive_turns_reuse_the_live_process_while_the_store_branch_is_unchanged() {
+    let mut rig = rig();
+    install_fake(&rig);
+    let server = Server::new().await;
+    rig.run_local(&server, "llama_cpp");
+    let ws = workspace(&rig, "ws-reuse");
+    let (id, version) = create_pi(&rig, &ws, None, None).await;
+    let t1 = rig.send(id, None, version, "one").await;
+    let done1 = rig.done(&t1["request"]).await;
+    assert_eq!(done1["status"], "done", "{done1}");
+    let pid1 = info(&ws)["pid"].as_u64().unwrap();
+    let t2 = rig.send(id, Some(t1["reply"].as_i64().unwrap()), done1["version"].as_i64().unwrap(), "two").await;
+    let done2 = rig.done(&t2["request"]).await;
+    assert_eq!(done2["status"], "done", "{done2}");
+    let pid2 = info(&ws)["pid"].as_u64().unwrap();
+    assert_eq!(pid1, pid2, "same process is reused for unchanged branch");
+    let mut thread = rig.thread(id).await;
+    assert_eq!(thread.pop().unwrap()["content"], "reply:two");
+    assert_eq!(thread[1]["content"], "reply:one");
+    rig.app.chats.close(Leaving::Quit).await;
+}

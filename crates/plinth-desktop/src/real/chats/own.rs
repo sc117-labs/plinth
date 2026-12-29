@@ -63,6 +63,21 @@ pub struct Assistant {
     name: String,
 }
 
+/// Which executor answers this conversation's turns. Ordinary chat is the default and is unchanged.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatMode {
+    #[default]
+    Chat,
+    Pi,
+}
+
+impl ChatMode {
+    fn is_chat(mode: &ChatMode) -> bool {
+        *mode == ChatMode::Chat
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Own {
@@ -73,19 +88,47 @@ pub struct Own {
     pub params: Option<Params>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub assistant: Option<Assistant>,
+    /// Added after the first schema. Older versions read settings field by field and ignore what they do not know.
+    #[serde(skip_serializing_if = "ChatMode::is_chat")]
+    pub mode: ChatMode,
+    /// The folder a Pi turn runs in. Kept here so no new table is needed; only a path, never a secret.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub workspace: Option<String>,
 }
 
 impl Own {
+    /// Which executor this conversation asks for. Anything an older/newer version wrote that cannot be read is ordinary chat.
+    pub fn mode(&self) -> ChatMode {
+        self.mode
+    }
+
+    /// The workspace chosen for the conversation, if any.
+    pub fn workspace(&self) -> Option<&str> {
+        self.workspace.as_deref().map(str::trim).filter(|s| !s.is_empty())
+    }
+
     /// What the store has. It can be from an import or a newer version, so a field that cannot be read is left out: it must not keep the
     /// conversation from being used.
     pub fn read(settings: &Value) -> Own {
         let params = settings.get("params").filter(|p| p.is_object()).map(Params::read);
-        Own { system_prompt: field(settings, "system_prompt").and_then(written), params, assistant: field(settings, "assistant") }
+        Own {
+            system_prompt: field(settings, "system_prompt").and_then(written),
+            params,
+            assistant: field(settings, "assistant"),
+            mode: field(settings, "mode").unwrap_or_default(),
+            workspace: field(settings, "workspace").filter(|w: &String| !w.trim().is_empty()),
+        }
     }
 
     /// As the store keeps it. From here on the conversation has parameters of its own, also when none is filled in.
     pub fn json(self) -> Value {
-        json!(Own { system_prompt: self.system_prompt.and_then(written), params: Some(self.params.unwrap_or_default()), assistant: self.assistant })
+        json!(Own {
+            system_prompt: self.system_prompt.and_then(written),
+            params: Some(self.params.unwrap_or_default()),
+            assistant: self.assistant,
+            mode: self.mode,
+            workspace: self.workspace.filter(|w| !w.trim().is_empty()),
+        })
     }
 
     /// The parameters of a request that is sent now.

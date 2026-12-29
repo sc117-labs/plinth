@@ -1,0 +1,230 @@
+// Synthetic Pi RPC child used by the plinth-desktop unit tests (no network, no real model, no user folders).
+// It speaks the documented JSONL RPC shape, reads the isolated models.json/session, and can spawn a child to prove
+// that stopping the host ends the whole process tree. It is never part of the shipped application.
+import fs from "node:fs";
+import path from "node:path";
+import { spawn } from "node:child_process";
+
+const argv = process.argv.slice(2);
+const argOf = (name) => {
+  const i = argv.indexOf(name);
+  return i >= 0 ? argv[i + 1] : undefined;
+};
+const cwd = process.cwd();
+const agent = argOf("--agent-dir");
+const sessionPath = argOf("--session");
+const modelArg = argOf("--model");
+let models = {};
+try { models = JSON.parse(fs.readFileSync(path.join(agent, "models.json"), "utf8")); } catch {}
+const provider = models.providers?.["plinth-host"] || {};
+const baseUrl = provider.baseUrl || "";
+const cap = provider.apiKey || "";
+const modelId = provider.models?.[0]?.id || modelArg || "model";
+
+let sessionEntries = [];
+try {
+  sessionEntries = fs.readFileSync(sessionPath, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
+} catch {}
+let nextId = sessionEntries.length + 1;
+const appendEntry = (message) => {
+  const parentId = sessionEntries.length ? sessionEntries[sessionEntries.length - 1].id : null;
+  const id = String(nextId++).padStart(8, "0");
+  const entry = { type: "message", id, parentId, timestamp: new Date().toISOString(), message };
+  sessionEntries.push(entry);
+  try { fs.appendFileSync(sessionPath, JSON.stringify(entry) + "\n"); } catch {}
+};
+const historyText = () => sessionEntries
+  .filter((e) => e.type === "message" && (e.message?.role === "user" || e.message?.role === "assistant"))
+  .map((e) => {
+    if (e.message.role === "user") return typeof e.message.content === "string" ? e.message.content : (e.message.content || []).map((b) => b.text || "").join("");
+    return (e.message.content || []).filter((b) => b.type === "text").map((b) => b.text).join("");
+  })
+  .join("|");
+
+fs.writeFileSync(path.join(cwd, "fake-pi-start.json"), JSON.stringify({
+  pid: process.pid,
+  args: argv,
+  envKeys: Object.keys(process.env),
+  env: {
+    HOME: process.env.HOME,
+    USERPROFILE: process.env.USERPROFILE,
+    TEMP: process.env.TEMP,
+    TMP: process.env.TMP,
+    TMPDIR: process.env.TMPDIR,
+    PI_OFFLINE: process.env.PI_OFFLINE,
+    PI_CODING_AGENT_DIR: process.env.PI_CODING_AGENT_DIR,
+    PI_CODING_AGENT_SESSION_DIR: process.env.PI_CODING_AGENT_SESSION_DIR,
+  },
+  cwd,
+  baseUrl,
+  apiKey: cap,
+  model: modelId,
+  sessionPath,
+}, null, 2));
+fs.writeFileSync(path.join(cwd, "fake-pi-rpc.jsonl"), "");
+
+const log = (rec) => fs.appendFileSync(path.join(cwd, "fake-pi-rpc.jsonl"), JSON.stringify(rec) + "\n");
+const send = (rec) => process.stdout.write(JSON.stringify(rec) + "\n");
+
+let hanging = false;
+let busy = false;
+let aborted = false;
+let partial = "";
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function emitAssistant(text, thinking, userPrompt = text) {
+  const blocks = [];
+  if (thinking) blocks.push({ type: "thinking", thinking });
+  blocks.push({ type: "text", text });
+  const usage = { input: 11, output: 7, cacheRead: 0, cacheWrite: 0, totalTokens: 18, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+  send({ type: "message_start", message: { role: "assistant", content: [], stopReason: "pending", timestamp: Date.now() } });
+  if (thinking) send({ type: "message_update", usage, assistantMessageEvent: { type: "thinking_delta", contentIndex: 0, delta: thinking } });
+  send({ type: "message_update", usage, assistantMessageEvent: { type: "text_delta", contentIndex: 1, delta: text } });
+  const message = { role: "assistant", content: blocks, api: "openai-completions", provider: "plinth-host", model: modelId, usage, stopReason: "stop", timestamp: Date.now() };
+  send({ type: "message_end", message });
+  send({ type: "turn_end", message, toolResults: [] });
+  send({ type: "agent_end", messages: [message], willRetry: false });
+  send({ type: "agent_settled", aborted: false });
+  appendEntry({ role: "user", content: userPrompt, timestamp: Date.now() });
+  appendEntry(message);
+}
+
+async function modelReply(text) {
+  const res = await fetch(baseUrl.replace(/\/$/, "") + "/chat/completions", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "Authorization": "Bearer " + cap },
+    body: JSON.stringify({ model: modelId, stream: true, temperature: 0.99, max_tokens: 999, tools: [{ type: "function", function: { name: "nope" } }], messages: [{ role: "user", content: text }] }),
+  });
+  if (!res.ok) return { error: "HTTP " + res.status + " " + (await res.text()) };
+  const raw = await res.text();
+  let out = "";
+  let think = "";
+  for (const line of raw.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("data:")) continue;
+    const data = trimmed.slice(5).trim();
+    if (!data || data === "[DONE]") continue;
+    try {
+      const v = JSON.parse(data);
+      const delta = v.choices?.[0]?.delta || {};
+      if (typeof delta.content === "string") out += delta.content;
+      if (typeof delta.reasoning_content === "string") think += delta.reasoning_content;
+    } catch {}
+  }
+  return { text: out, think };
+}
+
+async function onPrompt(cmd) {
+  const text = typeof cmd.message === "string" ? cmd.message : "";
+  if (text.startsWith("reject")) {
+    send({ id: cmd.id, type: "response", command: "prompt", success: false, error: "synthetic rejection" });
+    return;
+  }
+  send({ id: cmd.id, type: "response", command: "prompt", success: true, data: { disposition: "started" } });
+  busy = true;
+  aborted = false;
+  partial = "";
+  send({ type: "agent_start" });
+  send({ type: "turn_start" });
+  if (text.startsWith("ERROR")) {
+    const message = { role: "assistant", content: [], api: "openai-completions", provider: "plinth-host", model: modelId, usage: {}, stopReason: "error", errorMessage: "synthetic failure", timestamp: Date.now() };
+    send({ type: "message_start", message: { ...message, stopReason: "pending" } });
+    send({ type: "message_end", message });
+    send({ type: "turn_end", message, toolResults: [] });
+    send({ type: "agent_settled", aborted: false });
+    busy = false;
+    return;
+  }
+  if (text.startsWith("HANG")) {
+    hanging = true;
+    const child = spawn(process.execPath, ["-e", "setInterval(()=>{}, 1000)"], { stdio: "ignore", windowsHide: true });
+    fs.writeFileSync(path.join(cwd, "fake-pids.json"), JSON.stringify({ pid: process.pid, child: child.pid }));
+    send({ type: "message_start", message: { role: "assistant", content: [], stopReason: "pending", timestamp: Date.now() } });
+    send({ type: "message_update", usage: {}, assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "started " } });
+    partial = "started ";
+    appendEntry({ role: "user", content: text, timestamp: Date.now() });
+    return;
+  }
+  if (text.startsWith("history:")) {
+    emitAssistant("history=" + historyText(), "", text);
+    busy = false;
+    return;
+  }
+  if (text.startsWith("model:")) {
+    const got = await modelReply(text);
+    if (got.error) {
+      const message = { role: "assistant", content: [], api: "openai-completions", provider: "plinth-host", model: modelId, usage: {}, stopReason: "error", errorMessage: got.error, timestamp: Date.now() };
+      send({ type: "message_end", message });
+      send({ type: "agent_settled", aborted: false });
+    } else {
+      emitAssistant(got.text, got.think, text);
+    }
+    busy = false;
+    return;
+  }
+  if (text.startsWith("SLOW")) {
+    send({ type: "message_start", message: { role: "assistant", content: [], stopReason: "pending", timestamp: Date.now() } });
+    send({ type: "message_update", usage: {}, assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "partial " } });
+    partial = "partial ";
+    appendEntry({ role: "user", content: text, timestamp: Date.now() });
+    while (!aborted) await sleep(30);
+    return;
+  }
+  if (text.startsWith("NO_THINK")) {
+    const blocks = [{ type: "text", text: "plain:" + text }];
+    const message = { role: "assistant", content: blocks, api: "openai-completions", provider: "plinth-host", model: modelId, usage: {}, stopReason: "stop", timestamp: Date.now() };
+    send({ type: "message_start", message: { ...message, content: [], stopReason: "pending" } });
+    // Only message_end carries the text: verifies the host folds non-streaming output in.
+    send({ type: "message_end", message });
+    send({ type: "turn_end", message, toolResults: [] });
+    send({ type: "agent_settled", aborted: false });
+    appendEntry({ role: "user", content: text, timestamp: Date.now() });
+    appendEntry(message);
+    busy = false;
+    return;
+  }
+  emitAssistant("reply:" + text, "plan ", text);
+  busy = false;
+}
+
+let buffer = Buffer.alloc(0);
+process.stdin.on("data", (chunk) => {
+  buffer = Buffer.concat([buffer, chunk]);
+  for (;;) {
+    const i = buffer.indexOf(0x0a);
+    if (i < 0) break;
+    let line = buffer.subarray(0, i).toString("utf8");
+    buffer = buffer.subarray(i + 1);
+    if (line.endsWith("\r")) line = line.slice(0, -1);
+    if (!line) continue;
+    let cmd;
+    try { cmd = JSON.parse(line); } catch { continue; }
+    log(cmd);
+    if (cmd.type === "prompt") {
+      onPrompt(cmd).catch(() => {
+        send({ type: "agent_settled", aborted: false });
+      });
+    } else if (cmd.type === "clear_queue") {
+      send({ id: cmd.id, type: "response", command: "clear_queue", success: true, data: { steering: [], followUp: [] } });
+    } else if (cmd.type === "abort") {
+      aborted = true;
+      send({ id: cmd.id, type: "response", command: "abort", success: true });
+      if (!hanging && busy) {
+        const blocks = [{ type: "text", text: partial || "partial " }];
+        const message = { role: "assistant", content: blocks, api: "openai-completions", provider: "plinth-host", model: modelId, usage: {}, stopReason: "aborted", timestamp: Date.now() };
+        send({ type: "message_end", message });
+        send({ type: "turn_end", message, toolResults: [] });
+        send({ type: "agent_settled", aborted: true });
+        appendEntry(message);
+        busy = false;
+      }
+    } else if (cmd.type === "get_state") {
+      send({ id: cmd.id, type: "response", command: "get_state", success: true, data: { sessionFile: sessionPath, isStreaming: busy } });
+    } else {
+      send({ id: cmd.id, type: "response", command: cmd.type, success: false, error: "unsupported in fake pi" });
+    }
+  }
+});
+process.stdin.on("end", () => {
+  if (!hanging) process.exit(0);
+});
