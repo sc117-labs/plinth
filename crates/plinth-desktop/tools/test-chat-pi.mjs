@@ -22,6 +22,7 @@ beforeEach(async () => {
   fake.reset();
   delete fake.pi_component_status;
   delete fake.pi_component_install;
+  delete fake.pi_component_uninstall;
   piComp.reset();
   for (const u of chats.undos.splice(0)) clearTimeout(u.timer);
   chats.list.items.length = chats.temporary.length = 0;
@@ -384,7 +385,7 @@ test('cancelled before the install answer is not resurrected as running', async 
   assert.ok(piComp.piComponent.task);
 });
 
-test('an install finishing after the active library switched asks for the new library status', async () => {
+test('an install finishing after the active library switched is discarded and the new library stays on its own state', async () => {
   S.settings = { ...S.settings, library_root: 'C:\\OldLib' };
   await h.open([['q', 'a']], { target: TARGET });
   await switchTo('pi');
@@ -395,19 +396,76 @@ test('an install finishing after the active library switched asks for the new li
   assert.match(part().textContent, /not installed/i);
   await act('pi-install');
   const task = fake.piTask;
-  // The active library changes while the install task is still running. The old library finishes installing, but the
-  // backend's done event omits the old status (it cannot be applied to the new library); the page asks again.
+  // The active library changes while the install task is running. The old library finishes installing, but its done
+  // event must not touch the new library's state (which was already asked for through ensure()).
   S.settings = { ...S.settings, library_root: 'C:\\NewLib' };
   chats.changed();
   await settle();
   await settle();
+  assert.equal(piComp.piComponent.task, null, 'the old task is dropped when the root changes');
   const before = h.calls('pi_component_status').length;
   fake.emit('task://progress', { task_id: task, kind: 'pi', step: 'download', state: 'done', pct: 1, ts_ms: 1 });
   await settle();
   await settle();
-  assert.ok(h.calls('pi_component_status').length > before, 'done without status reloads the current library status');
+  assert.equal(h.calls('pi_component_status').length, before, 'the old done event is discarded');
   assert.equal(piComp.piComponent.task, null);
   assert.match(part().textContent, /not installed/i, 'the new library keeps showing its own state');
   assert.ok(part().querySelector('[data-action="pi-install"]'));
+  delete fake.pi_component_status;
+});
+
+test('a hanging status query from the old library is discarded after switching to the new one', async () => {
+  S.settings = { ...S.settings, library_root: 'C:\\LibA' };
+  await h.open([['q', 'a']], { target: TARGET });
+  const gA = gate();
+  const baseStatus = fake.piStatus.bind(fake);
+  fake.pi_component_status = () => {
+    if (S.settings.library_root === 'C:\\LibA') return gA.wait.then(() => ({ ...baseStatus(), installed: true }));
+    return Promise.resolve({ ...baseStatus(), installed: false });
+  };
+  await switchTo('pi');
+  assert.equal(h.calls('pi_component_status').length, 1, 'A is queried first and hangs');
+  assert.match(part().textContent, /checking/i);
+  S.settings = { ...S.settings, library_root: 'C:\\LibB' };
+  chats.changed();
+  await settle();
+  await settle();
+  assert.equal(h.calls('pi_component_status').length, 2, 'B starts its own query instead of reusing A\'s pending promise');
+  assert.match(part().textContent, /not installed/i);
+  gA.open();
+  await settle();
+  await settle();
+  assert.equal(piComp.piComponent.status.installed, false, 'the late A result is ignored');
+  assert.match(part().textContent, /not installed/i);
+  delete fake.pi_component_status;
+});
+
+test('an uninstall receipt from the old library is discarded after switching libraries', async () => {
+  S.settings = { ...S.settings, library_root: 'C:\\LibA' };
+  await h.open([['q', 'a']], { target: TARGET });
+  const baseStatus = fake.piStatus.bind(fake);
+  fake.pi_component_status = () => Promise.resolve({ ...baseStatus(), installed: true });
+  await switchTo('pi');
+  await settle();
+  await settle();
+  assert.match(part().textContent, /is installed/i);
+  const g = gate();
+  fake.pi_component_uninstall = () => g.wait.then(() => ({
+    removed: true,
+    status: { ...baseStatus(), installed: false, state: 'not_installed', version: null, exe: null },
+  }));
+  const pending = piComp.uninstall();
+  await settle();
+  S.settings = { ...S.settings, library_root: 'C:\\LibB' };
+  chats.changed();
+  await settle();
+  await settle();
+  assert.equal(piComp.piComponent.status.installed, true);
+  g.open();
+  await pending;
+  await settle();
+  await settle();
+  assert.equal(piComp.piComponent.status.installed, true, 'the old uninstall receipt did not overwrite LibB status');
+  delete fake.pi_component_uninstall;
   delete fake.pi_component_status;
 });

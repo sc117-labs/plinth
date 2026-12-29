@@ -703,6 +703,35 @@ async fn pi_component_path_is_wired_on_install_status_and_cleared_on_uninstall()
 }
 
 #[tokio::test]
+async fn a_replaced_pi_executable_is_rejected_before_the_next_launch_and_clears_the_path() {
+    let rig = rig();
+    let server = Server::new().await;
+    rig.run_local(&server, "llama_cpp");
+    let ws = workspace(&rig, "ws-tamper");
+    let (id, version) = create_pi(&rig, &ws, None, None).await;
+    let exe = rig.dir.path().join("pi-under-test.exe");
+    let good = b"synthetic pi stand-in bytes";
+    std::fs::write(&exe, good).unwrap();
+    let sha = plinth_core::hash::sha256_bytes(good);
+    rig.app.chats.pi.set_test_exe_pin(good.len() as u64, &sha);
+    rig.app.chats.set_pi_executable(exe.clone());
+
+    // The intact pinned file passes, and on Windows the open guard refuses a writer until it is dropped.
+    let verified = rig.app.chats.pi.verify_launch_executable().await.unwrap().expect("the matching executable verifies");
+    #[cfg(windows)]
+    assert!(std::fs::OpenOptions::new().write(true).open(&exe).is_err(), "the guard keeps FILE_SHARE_READ only");
+    drop(verified);
+
+    // Replacing the installed executable after verification is refused on the next turn, as Pi unavailable.
+    std::fs::write(&exe, b"replaced executable with other bytes").unwrap();
+    let err = rig.start(id, None, version, say("hi")).await.err().expect("a replaced executable is refused");
+    assert_eq!(err.code, Code::PiUnavailable);
+    assert_eq!(rig.app.chats.pi_executable_for_test(), None, "the untrusted path is cleared from the host");
+    assert!(rig.thread(id).await.is_empty(), "nothing was saved or launched");
+    rig.app.chats.close(Leaving::Quit).await;
+}
+
+#[tokio::test]
 async fn temporary_conversations_cannot_enable_pi_mode_and_fixed_errors_are_readable_codes() {
     let rig = rig();
     let server = Server::new().await;

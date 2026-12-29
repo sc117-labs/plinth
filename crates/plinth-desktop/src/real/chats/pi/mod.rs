@@ -12,10 +12,11 @@ use plinth_chatstore::{ChatStore, ConversationId, Message, RequestPath, Target};
 use plinth_core::msg::{Code, Coded};
 use plinth_engines::job::JobObject;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     ffi::OsString,
-    io::ErrorKind,
+    io::{ErrorKind, Read},
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
@@ -50,8 +51,20 @@ pub(super) struct PiHost {
     #[cfg(test)]
     test_program: Mutex<Option<(String, Vec<OsString>)>>,
     #[cfg(test)]
+    test_exe_pin: Mutex<Option<(u64, String)>>,
+    #[cfg(test)]
     stop_grace: AtomicU64,
 }
+
+/// The pinned executable opened for verification. On Windows the handle is kept open with FILE_SHARE_READ only until
+/// the child process has been spawned, so another handle cannot replace the bytes between verifying and launching.
+#[cfg(windows)]
+pub(super) struct VerifiedExe {
+    _handle: std::fs::File,
+}
+
+#[cfg(not(windows))]
+pub(super) struct VerifiedExe;
 
 pub(super) struct PiRuntime {
     state: Mutex<RuntimeState>,
@@ -94,6 +107,8 @@ impl PiHost {
             #[cfg(test)]
             test_program: Mutex::new(None),
             #[cfg(test)]
+            test_exe_pin: Mutex::new(None),
+            #[cfg(test)]
             stop_grace: AtomicU64::new(STOP_GRACE.as_millis() as u64),
         }
     }
@@ -121,6 +136,12 @@ impl PiHost {
     #[cfg(test)]
     pub(super) fn set_test_program(&self, program: &str, prefix: Vec<OsString>) {
         *self.test_program.lock().unwrap_or_else(|p| p.into_inner()) = Some((program.to_string(), prefix));
+    }
+
+    /// Tests only: verify a small stand-in executable against this size/SHA instead of the pinned Pi binary.
+    #[cfg(test)]
+    pub(super) fn set_test_exe_pin(&self, size: u64, sha256: &str) {
+        *self.test_exe_pin.lock().unwrap_or_else(|p| p.into_inner()) = Some((size, sha256.to_string()));
     }
 
     #[cfg(test)]
@@ -211,6 +232,72 @@ impl PiHost {
             return Err(unavailable());
         }
         Ok((path, None))
+    }
+
+    fn has_test_program(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.test_program.lock().unwrap_or_else(|p| p.into_inner()).is_some()
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
+    fn expected_exe_pin(&self) -> Option<(u64, String)> {
+        #[cfg(test)]
+        if let Some(pin) = self.test_exe_pin.lock().unwrap_or_else(|p| p.into_inner()).clone() {
+            return Some(pin);
+        }
+        pinned_exe_pin().map(|(size, sha)| (size, sha.to_string()))
+    }
+
+    fn clear_executable_if(&self, failed: &Path) {
+        let mut current = self.executable.write().unwrap_or_else(|p| p.into_inner());
+        if current.as_deref() == Some(failed) {
+            *current = None;
+        }
+    }
+
+    fn live_process(&self, id: ConversationId) -> bool {
+        let rt = self.runtimes.lock().unwrap_or_else(|p| p.into_inner()).get(&id).cloned();
+        rt.is_some_and(|rt| {
+            let st = rt.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.generation != 0 && st.process.as_ref().is_some_and(|p| p.alive())
+        })
+    }
+
+    /// Verifies the pinned executable again on a blocking thread immediately before a new process may start. A
+    /// mismatch is the fixed Pi-unavailable error and clears the host path. Test stand-in programs skip this check.
+    pub(super) async fn verify_launch_executable(&self) -> Result<Option<VerifiedExe>, Coded> {
+        if self.has_test_program() {
+            return Ok(None);
+        }
+        let path = self.executable().ok_or_else(unavailable)?;
+        if !path.is_file() {
+            self.clear_executable_if(&path);
+            return Err(unavailable());
+        }
+        let Some((size, sha256)) = self.expected_exe_pin() else { return Err(unavailable()) };
+        let candidate = path.clone();
+        let checked = tokio::task::spawn_blocking(move || verify_pinned_exe(&candidate, size, &sha256)).await.unwrap_or(Err(()));
+        match checked {
+            Ok(verified) => Ok(Some(verified)),
+            Err(()) => {
+                self.clear_executable_if(&path);
+                Err(unavailable())
+            }
+        }
+    }
+
+    /// Before saving a turn, reject a missing/mismatched executable at once when no live Pi process can be reused.
+    pub(super) async fn check_executable_before_turn(&self, conversation: ConversationId) -> Result<(), Coded> {
+        self.ensure_executable()?;
+        if self.live_process(conversation) {
+            return Ok(());
+        }
+        self.verify_launch_executable().await.map(|_| ())
     }
 
     /// The process for the next turn, reused only when alive and its stored history key equals the store's current
@@ -397,6 +484,15 @@ impl PiHost {
         {
             cmd.process_group(0);
         }
+        // Verify the pinned executable again right before spawning the new Pi process; on Windows the handle stays
+        // open with FILE_SHARE_READ only until the child is spawned. A test stand-in program skips this check.
+        let _verified = match self.verify_launch_executable().await {
+            Ok(verified) => verified,
+            Err(e) => {
+                listener.bridge.stop();
+                return Err(e);
+            }
+        };
         let mut child = match cmd.spawn() {
             Ok(child) => child,
             Err(_) => {
@@ -588,6 +684,72 @@ impl Drop for PiProcess {
         let _ = self.job.terminate();
         self.cancel_bridge();
         self.try_close_stdin();
+    }
+}
+
+/// The pinned executable size and SHA-256 for this host platform, matching `plinth_engines::pi_component`.
+fn pinned_exe_pin() -> Option<(u64, &'static str)> {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    {
+        Some((plinth_engines::pi_component::WINDOWS_X64_EXE_SIZE, plinth_engines::pi_component::WINDOWS_X64_EXE_SHA256))
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        Some((plinth_engines::pi_component::LINUX_X64_EXE_SIZE, plinth_engines::pi_component::LINUX_X64_EXE_SHA256))
+    }
+    #[cfg(not(any(all(windows, target_arch = "x86_64"), all(target_os = "linux", target_arch = "x86_64"))))]
+    {
+        None
+    }
+}
+
+/// Hashes an executable the host is about to launch against the pinned size and SHA-256. On Windows the file is opened
+/// with FILE_SHARE_READ only and the handle is returned to stay open until the child process has been spawned; on Unix
+/// the bytes are checked directly (a tiny verify-to-exec window remains). Other files in the component folder are
+/// trusted like the library folder itself.
+fn verify_pinned_exe(path: &Path, size: u64, expected: &str) -> Result<VerifiedExe, ()> {
+    #[cfg(windows)]
+    let mut file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        // 1 = FILE_SHARE_READ only: other handles cannot write or delete the executable while this guard lives.
+        std::fs::OpenOptions::new().read(true).share_mode(1).open(path).map_err(|_| ())?
+    };
+    #[cfg(not(windows))]
+    let mut file = std::fs::File::open(path).map_err(|_| ())?;
+    let meta = file.metadata().map_err(|_| ())?;
+    if !meta.is_file() || meta.len() != size {
+        return Err(());
+    }
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 4 * 1024 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = file.read(&mut buf).map_err(|_| ())?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > size {
+            return Err(());
+        }
+        hasher.update(&buf[..n]);
+    }
+    if total != size {
+        return Err(());
+    }
+    let digest = hasher.finalize();
+    let actual: String = digest.iter().map(|b| format!("{b:02x}")).collect();
+    if !actual.eq_ignore_ascii_case(expected) {
+        return Err(());
+    }
+    #[cfg(windows)]
+    {
+        Ok(VerifiedExe { _handle: file })
+    }
+    #[cfg(not(windows))]
+    {
+        drop(file);
+        Ok(VerifiedExe)
     }
 }
 

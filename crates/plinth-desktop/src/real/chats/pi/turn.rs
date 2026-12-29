@@ -47,7 +47,7 @@ pub(crate) async fn start(
         return Err(Coded::new(Code::PiContextTooSmall).with("context", inst.ctx).with("needed", 8192));
     }
     // Fixed failures happen before anything is saved.
-    app.chats.pi.ensure_executable()?;
+    app.chats.pi.check_executable_before_turn(ask.conversation).await?;
     app.chats.pi.resolve_workspace(&own, ask.conversation)?;
 
     let Ask { conversation, parent, version, op } = ask;
