@@ -24,7 +24,14 @@ const replySpace = limit => Math.min(256, Math.floor(limit / 6));
 // The retained reply still owns its original footer, but its request included
 // the discarded prefix. The next reply belongs to the compacted transcript.
 // A reply with tool rounds stores the last round's counts beside the reply's totals, for the context that follows it.
-const stat = (m, field) => m.stats?.[`last_${field}`] ?? m.stats?.[field];
+// When a reply has last-round fields, a missing one is not filled from the sums over all rounds: the last round may be partial.
+const lastRound = (m) => !!m.stats && (Object.hasOwn(m.stats, 'last_prompt_tokens') || Object.hasOwn(m.stats, 'last_total_tokens'));
+const stat = (m, field) => {
+  if (!m.stats) return undefined;
+  if (!lastRound(m)) return m.stats[field];
+  const v = m.stats[`last_${field}`];
+  return valid(v) ? v : null;
+};
 const counted = (m, field) => !m.beforeCompaction && valid(stat(m, field));
 // A text file is known here only by its bytes. Three are a token, in English and in Chinese. One that is only kept is not
 // sent, and one that was read in parts is in no later request.

@@ -63,7 +63,11 @@ export const isOpen = (cid) => S.chat.cid != null && S.chat.cid === cid;
 /** What the engine measured, from the figures saved with a reply or told with its last event. */
 const FIGURES = ['ttft_ms', 'total_tokens', 'completion_tokens', 'prompt_tokens', 'last_total_tokens', 'last_prompt_tokens', 'prefill_tps', 'decode_tps', 'tokens', 'tok_s', 'elapsed_ms', 'vram_mb', 'reading_requests', 'reading_ms'];
 function figures(into, from) {
-  for (const key of FIGURES) if (Number.isFinite(from?.[key]) && from[key] >= 0) into[key] = from[key];
+  for (const key of FIGURES) {
+    if (Number.isFinite(from?.[key]) && from[key] >= 0) into[key] = from[key];
+    // A multi-round reply keeps the last-round keys even when that round had no figures, so a null is a mark, not missing.
+    else if (key.startsWith('last_') && from && Object.hasOwn(from, key)) into[key] = null;
+  }
   return into;
 }
 function setStatus(m, status) {

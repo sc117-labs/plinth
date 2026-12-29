@@ -1374,11 +1374,10 @@ impl Reply {
         self.total_usage.finish(&mut v, self.completion_total, self.clock.first_after(self.started));
         if self.rounds_done > 1 {
             // The figures under the reply stay sums over every round; the context line and its warning use the last round.
+            // Both keys are present even when the last round reported neither, so the page never falls back to the sums.
             let (last_prompt, last_total) = self.last_counts;
-            if last_prompt.is_some() || last_total.is_some() {
-                v["last_prompt_tokens"] = json!(last_prompt);
-                v["last_total_tokens"] = json!(last_total);
-            }
+            v["last_prompt_tokens"] = json!(last_prompt);
+            v["last_total_tokens"] = json!(last_total);
         }
         if !self.tools.is_empty() {
             // 带工具的回复：decode_tps/tok_s 用总生成 token 除以生成时钟，不含等确认和跑工具的时间。

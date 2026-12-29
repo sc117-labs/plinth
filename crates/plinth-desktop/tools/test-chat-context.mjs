@@ -149,3 +149,17 @@ test('a tool reply uses its last round for the context and warnings while the re
   assert.equal(t.used, 900 + 16 + 1);
   assert.equal(t.warn, false);
 });
+
+test('a tool reply whose last round has only a prompt does not fall back to the summed total', () => {
+  const stats = { prompt_tokens: 1900, total_tokens: 2035, completion_tokens: 135, last_prompt_tokens: 900 };
+  const shown = (extra) => [{ role: 'user', content: 'q' }, { role: 'assistant', content: 'a'.repeat(84), stats: { ...stats, ...extra } }];
+  // window 2048: last prompt 900 plus the words, never the summed 2035 that showed 13 left and warned
+  assert.deepEqual(context(shown(), 2048), { used: 900 + 16 + 28, max: 2048, left: 1104, estimated: true, warn: false });
+  assert.deepEqual(context(shown({ last_total_tokens: null }), 2048), { used: 944, max: 2048, left: 1104, estimated: true, warn: false });
+  // a last round with only a total uses it and does not fall back to the summed prompt either
+  const onlyTotal = { prompt_tokens: 1900, total_tokens: 2035, completion_tokens: 135, last_total_tokens: 928 };
+  assert.deepEqual(context([{ role: 'user', content: 'q' }, { role: 'assistant', content: 'a'.repeat(84), stats: onlyTotal }], 2048), { used: 928, max: 2048, left: 1120, estimated: false, warn: false });
+  // both last-round fields explicitly empty: the reply is estimated, not read from the sums
+  const empty = { ...stats, last_prompt_tokens: null, last_total_tokens: null };
+  assert.equal(context([{ role: 'user', content: 'q' }, { role: 'assistant', content: 'a'.repeat(84), stats: empty }], 2048).used, 17 + 44);
+});

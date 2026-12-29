@@ -533,7 +533,12 @@ pub(super) fn scale_of(path: &RequestPath, own: &Own) -> f64 {
         let prompt = m
             .usage
             .as_ref()
-            .and_then(|u| u["last_prompt_tokens"].as_u64().filter(|n| *n > 0).or_else(|| u["prompt_tokens"].as_u64()))
+            .and_then(|u| {
+                // With last-round fields present a missing last prompt is not filled from the sums over all rounds.
+                let marked = u.get("last_prompt_tokens").is_some() || u.get("last_total_tokens").is_some();
+                let value = if marked { u["last_prompt_tokens"].as_u64() } else { u["prompt_tokens"].as_u64() };
+                value.filter(|n| *n > 0)
+            })
             .filter(|n| *n > 0 && m.created_at >= since);
         if let Some(prompt) = prompt {
             if before.0 >= 600 && plausible(prompt, before.1) {
