@@ -62,6 +62,16 @@ pub(super) struct Doc {
     pub bytes: usize,
 }
 
+/// The label of a file in a request. With several files each has a fixed number in the original order, so two files with
+/// the same name and size stay apart in every part; one file keeps its plain label.
+fn label_of(doc: &Doc, at: usize, labeled: bool) -> String {
+    if labeled {
+        format!("[File: #{} {} ({} bytes)]\n", at + 1, doc.name, doc.bytes)
+    } else {
+        attachments::text_label(&doc.name, doc.bytes)
+    }
+}
+
 /// The text that is still to be summarized, one pass after the other.
 pub(super) struct Notes {
     parts: Vec<String>,
@@ -156,7 +166,7 @@ impl Notes {
             let all: i64 = self.parts.iter().map(|p| size(p)).sum();
             return (all <= self.room).then(|| self.parts.concat());
         }
-        let labels: i64 = self.docs.iter().map(|doc| size(&attachments::text_label(&doc.name, doc.bytes))).sum();
+        let labels: i64 = self.docs.iter().enumerate().map(|(i, doc)| size(&label_of(doc, i, true))).sum();
         let all: i64 = self.parts.iter().map(|p| size(p)).sum::<i64>() + labels;
         if all > self.room {
             return None;
@@ -166,7 +176,7 @@ impl Notes {
         for (line, &file) in self.parts.iter().zip(&self.line_docs) {
             if current != Some(file) {
                 let doc = &self.docs[file];
-                out.push_str(&attachments::text_label(&doc.name, doc.bytes));
+                out.push_str(&label_of(doc, file, true));
                 current = Some(file);
             }
             out.push_str(line);
@@ -197,18 +207,18 @@ impl Notes {
                 Line { text: p.clone(), at: 0, left: n, file: self.line_docs.get(i).copied().unwrap_or(0) }
             })
             .collect();
-        let labels = if self.labeled { self.docs.iter().map(|doc| attachments::text_label(&doc.name, doc.bytes)).collect() } else { Vec::new() };
+        let labels = if self.labeled { self.docs.iter().enumerate().map(|(i, doc)| label_of(doc, i, true)).collect() } else { Vec::new() };
         let pages = vec![1; self.docs.len().max(1)];
         Ok(Reading { left, rest, docs: self.docs.clone(), labels, labeled: self.labeled, pages })
     }
 
     /// What the engine counted for a request that was estimated as `size`. Before the first one the estimate is all there is, and it is too
-    /// low for tables full of numbers and codes.
+    /// low for tables full of numbers and codes. A partial count (below a tenth of the text, see `plausible`) is not a rate and is skipped.
     pub fn counted(&mut self, size: i64, tokens: u64) {
-        if size < 600 {
-            return; // the template would be most of it
+        if size < 600 || !plausible(tokens, size) {
+            return; // the template would be most of it, or the engine left out what it had in its cache
         }
-        let scale = (tokens as f64 * 3.0 / size as f64).clamp(0.5, 3.0);
+        let scale = (tokens as f64 * 3.0 / size as f64).min(3.0);
         let by = self.scale / scale;
         self.capacity = ((self.capacity as f64 * by) as i64).max(192);
         self.room = (self.room as f64 * by) as i64;
@@ -498,9 +508,16 @@ fn partition(parts: &[String], capacity: i64) -> Vec<String> {
     chunks
 }
 
+/// A count below a tenth of what the text's size can make is no tokenizer's rate: a token would hold more than thirty characters.
+/// That is a partial count (it left out what it had in its cache, or was only the uncounted part), so it is not taken as the whole
+/// request nor as this model's rate. Nothing here assumes a cache from a low ratio alone: a genuine low rate above it is kept.
+pub(super) fn plausible(tokens: u64, size: i64) -> bool {
+    i128::from(tokens) * 30 >= i128::from(size)
+}
+
 /// How many tokens this model makes of an estimated one: what the engine counted for a request, by the estimate of the same request. The
 /// last one that says something counts: with too little text the template is most of it. A token is at least a byte, so it is never over
-/// 3. Under a half means that the engine left out what it had in its cache. A reply from before the notes was asked for with what they
+/// 3. A partial count is skipped, so the earlier rate (or 1) stands. A reply from before the notes was asked for with what they
 /// have replaced. Text files are part of the messages here (`with_texts`), and there are no pictures (`plan`).
 pub(super) fn scale_of(path: &RequestPath, own: &Own) -> f64 {
     let (mut text, mut all, mut scale) = (0, 0, 1.0);
@@ -514,8 +531,10 @@ pub(super) fn scale_of(path: &RequestPath, own: &Own) -> f64 {
     let since = path.summary.as_ref().map_or(0, |s| s.created_at);
     for m in &path.messages {
         let prompt = m.usage.as_ref().and_then(|u| u["prompt_tokens"].as_u64()).filter(|n| *n > 0 && m.created_at >= since);
-        if let Some(prompt) = prompt.filter(|_| before.0 >= 600) {
-            scale = (prompt as f64 * 3.0 / before.1 as f64).clamp(0.5, 3.0);
+        if let Some(prompt) = prompt {
+            if before.0 >= 600 && plausible(prompt, before.1) {
+                scale = (prompt as f64 * 3.0 / before.1 as f64).min(3.0);
+            }
         }
         before = add(&m.content);
     }

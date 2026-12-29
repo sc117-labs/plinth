@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 const source = readFileSync(new URL('../ui/js/chat-context.js', import.meta.url));
-const { context, compact, size } = await import('data:text/javascript;base64,' + source.toString('base64'));
+const { context, compact, size, byteLength, summaryBeyond, SUMMARY_LONGEST } = await import('data:text/javascript;base64,' + source.toString('base64'));
 const messages = [
   { role: 'user', content: '旧🙂'.repeat(4800) },
   { role: 'assistant', content: 'first' },
@@ -99,4 +99,25 @@ test('failure, empty output, cancellation, late completion, lack of progress or 
     assert.equal(JSON.stringify(messages), before);
     assert.equal(context(messages, 1536).left, 8);
   }
+});
+
+test('a partial count of the same model keeps the warning and does not set the rate; a genuine low rate is kept', () => {
+  const zh = '中'.repeat(1000), draft = '中'.repeat(1100);
+  const at = (stats) => [{ role: 'user', content: zh }, { role: 'assistant', content: 'a', stats }];
+  // 1. the same model's complete counts: remaining 1031 and the warning is there
+  assert.deepEqual(context(at({ prompt_tokens: 1016, total_tokens: 1017 }), 2048, draft), { used: 1017, max: 2048, left: 1031, estimated: false, warn: true });
+  // 2. an explicitly marked partial count (only the uncounted part): the text is estimated instead and the warning stays
+  const partial = context(at({ prompt_tokens: 10, total_tokens: 11 }), 2048, draft);
+  assert.deepEqual(partial, { used: 1033, max: 2048, left: 1015, estimated: true, warn: true });
+  // 3. a genuine low rate for this text (508 of 1016): counts and rate are kept, and it really fits
+  assert.deepEqual(context(at({ prompt_tokens: 508, total_tokens: 509 }), 2048, draft), { used: 509, max: 2048, left: 1539, estimated: false, warn: false });
+  // after a complete count, a partial one falls back to it and estimates only what came after it, not the cached prefix again
+  const before = { role: 'assistant', content: 'a', stats: { prompt_tokens: 1016, total_tokens: 1017 } };
+  const later = { role: 'assistant', content: 'b', stats: { prompt_tokens: 10, total_tokens: 11 } };
+  const fallback = context([{ role: 'user', content: zh }, before, { role: 'user', content: '中'.repeat(10) }, later], 2048, draft);
+  assert.equal(fallback.used, 1017 + 16 + 10 + 16 + 1);
+  assert.equal(fallback.warn, true);
+  // the summary cut rule counts UTF-8 bytes, as the desktop does
+  assert.deepEqual([byteLength('中'), byteLength('abc')], [3, 3]);
+  assert.deepEqual([summaryBeyond(SUMMARY_LONGEST, 37), summaryBeyond(SUMMARY_LONGEST + 1, 37), summaryBeyond(66000, 70000)], [false, true, false]);
 });

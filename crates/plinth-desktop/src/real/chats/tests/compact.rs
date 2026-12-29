@@ -868,3 +868,74 @@ async fn a_temporary_conversation_can_be_summarized_too() {
     assert_eq!(cmds::get(&rig.app, id).await.unwrap()["summary"]["content"], "between us");
     assert!(!rig.dir.path().join("chat").exists());
 }
+
+/// The same boundary as the gateway page: a summary may be as long as the text it is about, and no longer than 64 KiB
+/// when the text is shorter. No fixed output limit is sent. (tools/test-lan-chat-summary-long.mjs checks the page.)
+#[tokio::test]
+async fn a_summary_may_be_as_long_as_the_text_it_is_about_and_no_longer() {
+    let (mut rig, server) = (rig(), Server::new().await);
+    rig.run_local(&server, "llama_cpp");
+    rig.local_context(262_144);
+    let sse = |text: &str| format!("data: {}\n\ndata: [DONE]\n\n", json!({ "choices": [{ "delta": { "content": text }, "finish_reason": "stop" }] }));
+    // exactly 64 KiB with a short text before it: kept
+    let (id, _) = rig.create(Some(Pick::Local {})).await;
+    let (ids, version) = rig.fill(id, None, &[("q1", Some("a1")), ("q2", Some("a2"))]).await;
+    let t = rig.compact(id, ids[1].1, version, 0).await.unwrap();
+    let conn = server.next_local().await;
+    assert!(conn.body.get("max_tokens").is_none(), "no fixed output limit");
+    conn.answer("200 OK", &sse(&"x".repeat(LONGEST))).await;
+    let (done, _) = rig.compacted(&t["request"]).await;
+    assert_eq!(done["error"], Value::Null);
+    assert_eq!(cmds::get(&rig.app, id).await.unwrap()["summary"]["content"].as_str().map(str::len), Some(LONGEST));
+    // one byte more: stopped and the conversation stays as it was
+    let (id, _) = rig.create(Some(Pick::Local {})).await;
+    let (ids, version) = rig.fill(id, None, &[("q1", Some("a1")), ("q2", Some("a2"))]).await;
+    let t = rig.compact(id, ids[1].1, version, 0).await.unwrap();
+    let conn = server.next_local().await;
+    assert!(conn.body.get("max_tokens").is_none(), "no fixed output limit");
+    conn.answer("200 OK", &sse(&"x".repeat(LONGEST + 1))).await;
+    let (done, _) = rig.compacted(&t["request"]).await;
+    assert_eq!(&done["error"]["code"], &json!("chat_compact_long"));
+    rig.is_unchanged(id, version).await;
+    // a long text may have a summary over 64 KiB, up to the bytes of the text itself
+    let (id, _) = rig.create(Some(Pick::Local {})).await;
+    let long = "a".repeat(70_000);
+    let (ids, version) = rig.fill(id, None, &[(&long, Some("b")), ("q2", Some("a2"))]).await;
+    let t = rig.compact(id, ids[1].1, version, 0).await.unwrap();
+    let conn = server.next_local().await;
+    assert!(conn.body.get("max_tokens").is_none(), "no fixed output limit");
+    conn.answer("200 OK", &sse(&"y".repeat(66_000))).await;
+    let (done, _) = rig.compacted(&t["request"]).await;
+    assert_eq!(done["error"], Value::Null);
+    assert_eq!(cmds::get(&rig.app, id).await.unwrap()["summary"]["content"].as_str().map(str::len), Some(66_000));
+    server.nobody_comes().await;
+}
+
+/// The three samples of the context warning: a complete count sets the rate, a count far below the text (a partial count)
+/// is skipped, and a genuine low rate is still the model's rate.
+#[test]
+fn a_partial_count_is_not_the_rate_but_a_genuine_low_rate_is() {
+    let asked = |prompt: u64, total: u64| {
+        scale_of(
+            &path(&[
+                ("user", "中".repeat(1000), Value::Null),
+                ("assistant", "a".into(), json!({ "prompt_tokens": prompt, "total_tokens": total })),
+            ]),
+            &Own::default(),
+        )
+    };
+    assert_eq!(asked(1016, 1017), 1.0);
+    assert_eq!(asked(10, 11), 1.0, "ten tokens for a thousand characters is a partial count, not a rate");
+    assert_eq!(asked(508, 509), 0.5, "a genuine low rate stays the rate");
+}
+
+/// A partial count from a part of a document does not give the next parts more room; a genuine low rate does.
+#[test]
+fn a_partial_count_from_a_part_is_not_a_rate() {
+    let mut notes = Notes::of_document(&"x".repeat(1000), "sum", &[], Some(8192), 1.0).unwrap();
+    let before = notes.most();
+    notes.counted(3000, 10);
+    assert_eq!(notes.most(), before);
+    notes.counted(3000, 580);
+    assert!(notes.most() > before);
+}

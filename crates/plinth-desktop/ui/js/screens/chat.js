@@ -34,7 +34,7 @@ import { fillCovers } from './chat/covers.js';
 
 const el = () => $('[data-view=chat]');
 const SUGGEST = [lz('common.introduce_yourself_in_three_sentences'), lz('chat.help_me_translate_the_weather'), lz('chat.write_a_python_function_that')];
-/** The chat settings as saved: no number means no limit from Plinth, and thinking is on unless switched off. */
+/** The chat settings as saved: no number means no limit from Plinth, and thinking is left to the model unless switched on or off. */
 /** What the chip and the message render with (attachments.js imports nothing). */
 const h = { t, ico, esc, size: sizeLabel };
 /** What the file picker offers: the same extensions js/attachments.js accepts. */
@@ -389,7 +389,7 @@ function hindranceHtml(c) {
       if (error.downloading) return box(t('downloads.busy'), button('goto', t('common.downloads'), 'data-to="downloads"'), other);
       const issue = error.code ? launchIssue(error.coded || error) : null;
       // what the engine or the file check said, in its own words: it can be long, and it has paths in it
-      const raw = issue?.raw.includes('\n') ? `</span><details><summary>${t('launchCheck.details')}</summary><pre dir="auto">${esc(issue.raw)}</pre></details><span>` : '';
+      const raw = issue?.raw.includes('\n') ? `</span><details${c.launchError.open ? ' open' : ''}><summary data-action="chat-why-details">${t('launchCheck.details')}</summary><pre dir="auto">${esc(issue.raw)}</pre></details><span>` : '';
       return box(`${th('chats.not_started', { model: model.name })} ${esc(issue ? issue.reason : error.message)}${raw}`, button('chat-start', t('chats.try_again'), `data-key="${esc(model.key)}"`), issue ? button(issue.action, esc(issue.label)) : '', other);
     }
     case 'no-model': return targets.downloaded().length ? box(t('chats.nothing_runs'), other, add) : box(t('chats.no_model_at_all'), button('goto', t('chats.get_model'), 'data-to="models/find"'), add);
@@ -698,13 +698,16 @@ function entries(c) {
   const out = c.from ? [{ key: 'earlier', html: earlierHtml(c.from) }] : [];
   for (let i = c.from; i < n; i++) {
     const m = c.messages[i];
+    if (hiddenRefusal(m)) continue;
     out.push({ key: keyOf(m), make: () => makeMessage(m, i), patch: (node) => patchMessage(node, m, i) });
     if (c.summary && m.id === c.summary.covers_to) out.push({ key: 'cut', html: cutHtml(c.summary) });
   }
   return out;
 }
+/** A refused reply has no words: the question carries the refusal, and the empty reply is not drawn as a bubble. */
+const hiddenRefusal = (m) => m.role === 'assistant' && m.refused;
 /** The same as one string, for the tests that draw without a DOM. */
-const threadHtml = (c) => (c.messages.length ? c.messages.map((m, i) => replyHtml(m, i)).join('') : emptyHtml(c));
+const threadHtml = (c) => (c.messages.length ? c.messages.map((m, i) => hiddenRefusal(m) ? '' : replyHtml(m, i)).join('') : emptyHtml(c));
 
 function drawList(l) {
   const c = S.chat, follow = followerOf(l);
@@ -1124,6 +1127,10 @@ export const actions = {
   'chat-think'(b) {
     const m = S.chat.messages[Number(b.dataset.i)];
     if (m) m.thinkOpen = !b.parentElement.open;
+  },
+  // The same for the raw words of a start that failed: another language redraws the page, and the same error keeps its fold.
+  'chat-why-details'(b) {
+    if (S.chat.launchError) S.chat.launchError.open = !b.parentElement.open;
   },
   async 'chat-send'(b) {
     const c = S.chat;

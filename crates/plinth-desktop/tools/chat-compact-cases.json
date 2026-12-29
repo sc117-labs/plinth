@@ -295,13 +295,43 @@
    {"pass":1,"part":3,"parts":3,"bytes":2955,"sha256":"8a7673fe6e4de661f24e066d801ab04d75b30c3990a818ce2072d3bfaad8229e"}] }
  },
  {
-  "name": "a count without what was cached does not count in full",
+  "name": "a count far below the text is not taken as the model rate",
   "messages": [["user","word ",2400],["assistant","r",1],["user","recent",1],["assistant","answer",1,{"prompt_tokens":12}]],
   "limit": 2048,
   "draft": 0,
   "answers": [["n",40]],
+  "expect": { "summary": {"bytes":122,"sha256":"f26c4346bcc63942212e187c3d25406b78e307fd97a1ef2e3434ed0c2856e076"}, "requests": [
+   {"pass":1,"part":1,"parts":3,"bytes":4533,"sha256":"c3dc8aadf3fef9ee73b608bca5fbf393323956edbf0a99612c2f072d97bb01a7"},
+   {"pass":1,"part":2,"parts":3,"bytes":4533,"sha256":"15d76e320fed385c64430c94102375fbc2334915f8791ec5cee99da86bf49cef"},
+   {"pass":1,"part":3,"parts":3,"bytes":2954,"sha256":"0debd88a6935bc4e7a979980e36254104c448453935612e91a5836cb82382185"}] }
+ },
+ {
+  "name": "a complete count of the same model sets the rate",
+  "messages": [["user","中",1000],["assistant","a",1,{"prompt_tokens":1016,"total_tokens":1017}],["user","recent",1],["assistant","answer",1]],
+  "limit": 1024,
+  "draft": 0,
+  "answers": [["n",40]],
   "expect": { "summary": {"bytes":81,"sha256":"b0f99dd4b08370842eeb96b9e5bb9ebcf1f8e15c01e3117304c7da265ebe9d21"}, "requests": [
-   {"pass":1,"part":1,"parts":2,"bytes":9066,"sha256":"04f9a770f0cd7b87b1e980e831c8fdcc2cf1785009ae2988f855ed0c0f948577"},
-   {"pass":1,"part":2,"parts":2,"bytes":2954,"sha256":"0debd88a6935bc4e7a979980e36254104c448453935612e91a5836cb82382185"}] }
+   {"pass":1,"part":1,"parts":2,"bytes":1845,"sha256":"4649f6838d365c9f42111bdc46ab3ac2d2f2b61a0ff841174fbacec64939af9b"},
+   {"pass":1,"part":2,"parts":2,"bytes":1175,"sha256":"fd3bea94c2a60ec4d6d5c1e2eee5576fa97d9391c7ae95a28cf24ab85b168af7"}] }
+ },
+ {
+  "name": "an explicit partial count is not the model rate",
+  "messages": [["user","中",1000],["assistant","a",1,{"prompt_tokens":10,"total_tokens":11}],["user","recent",1],["assistant","answer",1]],
+  "limit": 1024,
+  "draft": 0,
+  "answers": [["n",40]],
+  "expect": { "summary": {"bytes":81,"sha256":"b0f99dd4b08370842eeb96b9e5bb9ebcf1f8e15c01e3117304c7da265ebe9d21"}, "requests": [
+   {"pass":1,"part":1,"parts":2,"bytes":1845,"sha256":"4649f6838d365c9f42111bdc46ab3ac2d2f2b61a0ff841174fbacec64939af9b"},
+   {"pass":1,"part":2,"parts":2,"bytes":1175,"sha256":"fd3bea94c2a60ec4d6d5c1e2eee5576fa97d9391c7ae95a28cf24ab85b168af7"}] }
+ },
+ {
+  "name": "a genuine low rate is still the model rate",
+  "messages": [["user","中",1000],["assistant","a",1,{"prompt_tokens":508,"total_tokens":509}],["user","recent",1],["assistant","answer",1]],
+  "limit": 1024,
+  "draft": 0,
+  "answers": [["n",40]],
+  "expect": { "summary": {"bytes":40,"sha256":"527ccc3e4ef98ed00c754fc1e6802e41e5fcd15503e1d26b92a03bd85f147f9e"}, "requests": [
+   {"pass":1,"part":1,"parts":1,"bytes":3020,"sha256":"94281465723a31892256f1fc47e807ceda3478fd53c7dccce41a6f4b6b817fd4"}] }
  }
 ]

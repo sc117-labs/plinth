@@ -1,4 +1,4 @@
-import { compact, context, canCompact } from './context.js';
+import { compact, context, canCompact, summaryBeyond, byteLength } from './context.js';
 
 const $ = id => document.getElementById(id);
 let appHeight = 0;
@@ -34,6 +34,7 @@ const errors = {
   space: t('空间不足，无法安全容纳摘要、最近一轮、草稿和回复。请缩短草稿或新建对话。', 'Not enough room for the summary, recent turn, draft and reply. Shorten the draft or start a new chat.'),
   failed: t('生成失败，请重试或新建对话。', 'Generation failed. Retry or start a new chat.'),
   changed: t('模型已更换，请重新连接。', 'Model changed. Reconnect.'),
+  long: t('模型写的总结太长，已停止接收。再试一次，或换一个模型。', 'The model wrote far too much. It became longer than the text it is about, so Plinth stopped it. Try again, or use another model.'),
 };
 let session = '-', model = null, messages = [], job = null, status = '', needsKey = false;
 const unsent = [];
@@ -104,7 +105,9 @@ async function refresh(signal, key) {
 async function stream(history, signal, summary, append) {
   const r = await post('/v1/chat/completions', { model: model.id, generation: model.generation, messages: history, summary }, signal);
   const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
-  let buf = '', text = '', usage, thinking = false, finished = false;
+  let buf = '', text = '', bytes = 0, usage, thinking = false, finished = false;
+  // A summary may be as long as the text it is about, and no longer than the desktop allows (compact.rs LONGEST).
+  const about = summary ? byteLength(String(history.at(-1)?.content ?? '')) : 0;
   try {
     while (true) {
       const {value, done} = await reader.read();
@@ -120,7 +123,12 @@ async function stream(history, signal, summary, append) {
         const choice = event.choices?.[0];
         if (event.error || (summary && choice?.finish_reason === 'length')) throw new Error('failed');
         const delta = choice?.delta?.content;
-        if (delta) { text += delta; append?.(text); }
+        if (delta) {
+          bytes += byteLength(delta);
+          if (summary && summaryBeyond(bytes, about)) throw new Error('long');
+          text += delta;
+          append?.(text);
+        }
         thinking ||= !!choice?.delta?.reasoning_content;
         usage = event.usage ?? usage;
       }

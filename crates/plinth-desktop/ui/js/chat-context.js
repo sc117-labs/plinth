@@ -11,6 +11,13 @@ export function size(text) {
   return n;
 }
 const tokens = (text, scale) => Math.ceil(size(text) * scale / 3);
+/** Notes longer than this, and longer than the text they are about, are no summary: compact.rs `LONGEST` stops the stream there. */
+export const SUMMARY_LONGEST = 64 * 1024;
+/** Whether a summary's bytes have grown beyond both limits, as compact.rs `note` checks. */
+export const summaryBeyond = (bytes, about) => bytes > Math.max(SUMMARY_LONGEST, about);
+/** The UTF-8 bytes of a text, as a Rust `String` counts them. */
+export const byteLength = (text) => new TextEncoder().encode(text).length;
+
 const valid = n => Number.isSafeInteger(n) && n > 0;
 const replySpace = limit => Math.min(256, Math.floor(limit / 6));
 
@@ -23,13 +30,20 @@ const sized = m => size(m.content) + (m.attachments || []).reduce((n, a) => n + 
 const cost = (messages, scale) => messages.reduce((n, m) => n + 16 + Math.ceil(sized(m) * scale / 3), 0);
 const picture = m => m.attachments?.some(a => a.kind === 'image' || /^image\//.test(a.mime));
 
+/** A count below a tenth of what the text's size can make is no tokenizer's rate: a token would hold more than thirty characters.
+ *  That is a partial count (it left out what it had in its cache, or was only the uncounted part), so it is not taken as the whole
+ *  request nor as this model's rate. Nothing here assumes a cache from a low ratio alone: a genuine low rate above it is kept. */
+const plausible = (tokens, all) => tokens * 30 >= all;
+
 /** How many tokens this model makes of an estimated one: what the engine counted for a request, by the estimate of the same request. The
  *  last one that says something counts: with too little text the template is most of it, and nobody knows what a picture takes. A token
- *  is at least a byte, so it is never over 3. Under a half means that the engine left out what it had in its cache. */
+ *  is at least a byte, so it is never over 3. A partial count is skipped, so the earlier rate (or 1) stands. */
 function scaleOf(messages) {
   let text = 0, all = 0, scale = 1;
   for (const m of messages) {
-    if (counted(m, 'prompt_tokens') && text >= 600) scale = Math.min(3, Math.max(0.5, m.stats.prompt_tokens * 3 / all));
+    if (counted(m, 'prompt_tokens') && text >= 600 && plausible(m.stats.prompt_tokens, all)) {
+      scale = Math.min(3, m.stats.prompt_tokens * 3 / all);
+    }
     if (picture(m)) break;
     text += sized(m);
     all += 48 + sized(m);
@@ -38,11 +52,23 @@ function scaleOf(messages) {
 }
 
 export function context(messages, limit, draft = '') {
-  // Up to the last reply with a count it is known, and only what came after it is estimated. The thinking of a reply is in its total
-  // but not in the next request, so its words are estimated as well.
-  const at = messages.findLastIndex(m => counted(m, 'total_tokens') || counted(m, 'prompt_tokens')), scale = scaleOf(messages);
-  const last = messages[at], whole = last && counted(last, 'total_tokens') && !(last.thinking && counted(last, 'prompt_tokens'));
-  const rest = messages.slice(whole ? at + 1 : Math.max(0, at)), known = messages.length && !rest.some(picture);
+  // Up to the last trusted reply with a count it is known, and only what came after it is estimated. The thinking of a reply is in its
+  // total but not in the next request, so its words are estimated as well. A partial count is skipped like no count at all: the reply
+  // before it already counts what is cached, and only what came after that is estimated, so nothing counted is counted twice.
+  const scale = scaleOf(messages);
+  let at = -1, whole = false, all = 0, pictured = false;
+  for (let i = 0; i < messages.length; i++) {
+    const m = messages[i];
+    const trusted = (field) => counted(m, field) && (pictured || plausible(m.stats[field], all));
+    const prompt = trusted('prompt_tokens'), total = trusted('total_tokens');
+    if (prompt || total) {
+      at = i;
+      whole = total && !(m.thinking && prompt);
+    }
+    if (picture(m)) pictured = true;
+    else if (!pictured) all += 48 + sized(m);
+  }
+  const last = messages[at], rest = messages.slice(whole ? at + 1 : Math.max(0, at)), known = messages.length && !rest.some(picture);
   const used = known ? (!last ? 0 : whole ? last.stats.total_tokens : last.stats.prompt_tokens) + cost(rest, scale) : null;
   const max = valid(limit) ? limit : null;
   const left = max && used != null ? Math.max(0, max - used) : null;

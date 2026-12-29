@@ -607,6 +607,34 @@ test('a start that is refused for its settings says which one is wrong; the word
   assert.ok(buttons().includes('Try again'));
 });
 
+test('the open raw diagnosis of the same failed start stays open when the language changes', async () => {
+  await open(TARGET(0));
+  const { instance_switch } = commands;
+  commands.instance_switch = () => { throw JSON.stringify({ code: 'params_file_invalid', params: { detail: 'D:\\deep\\<b>beta</b>.launch.json is not valid: context must be between 256 and 4194304 tokens' } }); };
+  try { await starting(1); await settle(); } finally { commands.instance_switch = instance_switch; }
+  const summary = () => $('#chat-why details summary');
+  const details = () => $('#chat-why details');
+  assert.equal(details().open, false);
+  // a press on the summary flips the fold after the handler records the pending state
+  chat.actions['chat-why-details'](summary());
+  details().open = true;
+  try {
+    h.i18n.setLanguage('zh-CN');
+    chat.render();
+    await settle();
+    assert.match($('#chat-why').textContent, /没能启动|启动参数不对/);
+    assert.equal(details().open, true, 'the same error keeps its diagnosis open in another language');
+    assert.ok(details().querySelector('pre').textContent.includes('<b>beta</b>.launch.json'));
+    // closing it and switching again keeps it closed
+    chat.actions['chat-why-details'](summary());
+    details().open = false;
+    h.i18n.setLanguage('en');
+    chat.render();
+    await settle();
+    assert.equal(details().open, false);
+  } finally { h.i18n.setLanguage('en'); chat.render(); await settle(); }
+});
+
 test('a start that fails says why in the conversation, and can be tried again', async () => {
   await open(TARGET(0));
   await starting(1);

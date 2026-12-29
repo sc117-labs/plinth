@@ -291,7 +291,7 @@ pub async fn set(app: &Arc<App>, patch: Value) -> Result<Value, String> {
                 s.proxy = v.as_str().map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
                 net_changed = true;
             }
-            // The chat's own settings: a reply length (empty = no limit from Plinth) and the thinking switch (empty = on).
+            // The chat's own settings: a reply length (empty = no limit from Plinth) and the thinking switch (empty = the model decides).
             "chat" => {
                 s.chat = serde_json::from_value(v).map_err(|_| err(Code::SettingsBadFormat, &[]))?;
             }

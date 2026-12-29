@@ -1153,7 +1153,7 @@
   "hub.vision_turned_off": "视觉已关闭",
   "hub.vision_use_the_file_in": "视觉：用同一个文件夹里的",
   "hub.warming_up": "预热",
-  "hub.when_a_request_needs_this": "有请求用到这个模型而它没在运行时，Plinth 会自动加载它。只有放得下才加载，也不会卸载别的模型",
+  "hub.when_a_request_needs_this": "有请求用到这个模型而它没在运行时，Plinth 会自动加载它。默认开启“请求要别的模型时切换模型”：会先停掉正在运行的模型再加载，可以在自动加载设置里关掉。显存和内存估计只作提示，从不阻止加载",
   "instances.api_aliases": "实例别名",
   "instances.api_no_aliases": "还没有别名",
   "instances.api_no_gateway": "网关还没有在监听",

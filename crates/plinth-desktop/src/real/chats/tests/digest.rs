@@ -206,8 +206,8 @@ async fn several_documents_are_read_with_their_file_names() {
     let t = rig.start(id, None, version, Op::Send { content: "compare the totals".into(), files }).await.unwrap();
     let conn = server.next().await;
     let text = conn.contents().pop().unwrap().1;
-    assert!(text.contains("[File: before.xlsx.txt (17 bytes)]\nthe total was 10\n"), "{text}");
-    assert!(text.contains("[File: after.xlsx.txt (17 bytes)]\nthe total was 20\n"), "{text}");
+    assert!(text.contains("[File: #1 before.xlsx.txt (17 bytes)]\nthe total was 10\n"), "{text}");
+    assert!(text.contains("[File: #2 after.xlsx.txt (17 bytes)]\nthe total was 20\n"), "{text}");
     conn.notes("before 10, after 20").await;
     assert_eq!(rig.done(&t["request"]).await["status"], "done");
 }
@@ -219,7 +219,7 @@ fn a_file_label_is_counted_in_the_limit_of_a_part() {
     let size = super::super::compact::size;
     let text = |mark: &str| (0..400).map(|n| format!("{mark} line {n}\n")).collect::<String>();
     let (alpha_text, beta_text) = (text("alpha"), text("beta"));
-    let labels = [format!("[File: a.txt ({} bytes)]", alpha_text.len()), format!("[File: b.txt ({} bytes)]", beta_text.len())];
+    let labels = [format!("[File: #1 a.txt ({} bytes)]", alpha_text.len()), format!("[File: #2 b.txt ({} bytes)]", beta_text.len())];
     let docs = vec![("a.txt".into(), "text".into(), alpha_text), ("b.txt".into(), "text".into(), beta_text)];
     let mut notes = super::super::compact::Notes::of_documents(docs, "compare", &[], Some(2048), 1.0).unwrap();
     let most = notes.most();
@@ -331,8 +331,8 @@ async fn long_documents_with_the_same_headings_keep_their_file_names_in_every_pa
     let file = |name: &str, text: &str| TurnFile::New { name: name.into(), mime: WHOLE.into(), bytes: text.into() };
     let files = vec![file("alpha.pdf.txt", &alpha), file("beta.pdf.txt", &beta)];
     let t = rig.start(id, None, version, Op::Send { content: "compare the reports".into(), files }).await.unwrap();
-    let label = |name: &str, text: &str| format!("[File: {name} ({} bytes)]", text.len());
-    let (alpha_label, beta_label) = (label("alpha.pdf.txt", &alpha), label("beta.pdf.txt", &beta));
+    let label = |n: usize, name: &str, text: &str| format!("[File: #{n} {name} ({} bytes)]", text.len());
+    let (alpha_label, beta_label) = (label(1, "alpha.pdf.txt", &alpha), label(2, "beta.pdf.txt", &beta));
     let mut reading = Vec::new();
     let mut events = Vec::new();
     let mut n = 0;
@@ -392,4 +392,149 @@ async fn long_documents_with_the_same_headings_keep_their_file_names_in_every_pa
     }
     assert!(seen.get("alpha.pdf.txt").is_some_and(|n| *n >= 2), "{seen:?}");
     assert!(seen.get("beta.pdf.txt").is_some_and(|n| *n >= 2), "{seen:?}");
+}
+
+/// Two files with the same name and byte length are told apart by their fixed number in reading order: read at once,
+/// in parts, or a part read again in halves.
+#[test]
+fn same_named_same_sized_files_keep_their_number_in_every_part() {
+    let size = super::super::compact::size;
+    let marker = |tag: &str| (0..150).map(|n| format!("{tag} report line {n:03}\n")).collect::<String>();
+    let (left, right) = (marker("AAAA"), marker("BBBB"));
+    assert_eq!(left.len(), right.len());
+    let docs = vec![("report.txt".into(), "text".into(), left.clone()), ("report.txt".into(), "text".into(), right.clone())];
+    let labels = [format!("[File: #1 report.txt ({} bytes)]", left.len()), format!("[File: #2 report.txt ({} bytes)]", right.len())];
+    // read at once
+    let notes = super::super::compact::Notes::of_documents(docs.clone(), "compare", &[], Some(262_144), 1.0).unwrap();
+    let all = notes.at_once().expect("fits in a large room");
+    let first = all.find(&labels[0]).expect("first label");
+    let second = all.find(&labels[1]).expect("second label");
+    assert!(first < second, "{all}");
+    let (one, two) = (&all[first + labels[0].len()..second], &all[second + labels[1].len()..]);
+    assert!(one.contains("AAAA report line 000") && !one.contains("BBBB"), "{one}");
+    assert!(two.contains("BBBB report line 000") && !two.contains("AAAA"), "{two}");
+    // split into parts
+    let mut notes = super::super::compact::Notes::of_documents(docs, "compare", &[], Some(1024), 1.0).unwrap();
+    let most = notes.most();
+    let mut reading = notes.begin_pass().unwrap();
+    let (mut seen, mut content) = ([0usize, 0usize], [0usize, 0usize]);
+    while let Some(piece) = reading.next(most) {
+        assert!(size(&piece.text) <= most);
+        let first_line = piece.text.lines().next().unwrap();
+        let own = if first_line.starts_with("[File: #1 ") { 0 } else if first_line.starts_with("[File: #2 ") { 1 } else { panic!("{}", piece.text) };
+        assert_eq!(piece.file, own);
+        let mut current = None;
+        for line in piece.text.lines() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            if line == labels[0] {
+                current = Some(0);
+                seen[0] += 1;
+            } else if line == labels[1] {
+                current = Some(1);
+                seen[1] += 1;
+            } else {
+                let file = current.unwrap_or_else(|| panic!("content before a label: {}", piece.text));
+                let expected = if line.starts_with("AAAA ") { 0 } else { 1 };
+                assert_eq!(file, expected, "{}", piece.text);
+                content[file] += 1;
+            }
+        }
+    }
+    assert!(seen[0] >= 2 && seen[1] >= 2, "{seen:?}");
+    assert_eq!(content, [150, 150], "every line once: {content:?}");
+    // a part read again in halves keeps the same number and content
+    let mut reading = notes.begin_pass().unwrap();
+    let piece = reading.next(most).unwrap();
+    let text = piece.text.clone();
+    reading.again(piece);
+    let again = reading.next(most).unwrap();
+    assert_eq!(again.text, text, "the same part is read again with the same label");
+    assert!(again.text.starts_with("[File: #1 report.txt"), "{}", again.text);
+}
+
+/// Two attachments with the same name and byte length are told apart by their fixed number in every request, including a
+/// request that crosses from one file to the next and a part that is read again in halves; when they fit at once too.
+#[tokio::test]
+async fn two_same_named_equal_files_keep_their_number_and_content_in_every_request() {
+    let (mut rig, server) = (rig(), Server::new().await);
+    rig.use_service(format!("http://{}", server.addr));
+    let (id, version) = rig.create(pick(None)).await;
+    let report = |mark: &str| {
+        let mut pages = Vec::new();
+        for page in 1..=2 {
+            let lines: String = (1..=160).map(|n| format!("Quarterly report\n{mark} page {page} line {n} says the total was the same\n")).collect();
+            pages.push(lines);
+        }
+        pages.join("\u{c}")
+    };
+    let (left, right) = (report("AAAA"), report("BBBB"));
+    assert_eq!(left.len(), right.len());
+    let file = |text: &str| TurnFile::New { name: "report.txt".into(), mime: WHOLE.into(), bytes: text.into() };
+    let t = rig.start(id, None, version, Op::Send { content: "compare the reports".into(), files: vec![file(&left), file(&right)] }).await.unwrap();
+    let labels = [format!("[File: #1 report.txt ({} bytes)]", left.len()), format!("[File: #2 report.txt ({} bytes)]", right.len())];
+    let (mut requests, mut n) = (Vec::new(), 0);
+    loop {
+        let mut conn = server.next().await;
+        let contents = conn.contents();
+        let text = contents.last().unwrap().1.clone();
+        if text.starts_with("compare the reports") {
+            conn.notes("both reports").await;
+            break;
+        }
+        n += 1;
+        requests.push(text);
+        if n == 1 {
+            conn.begin().await;
+            conn.say(json!({ "content": "too long" })).await;
+            conn.end("length").await;
+        } else {
+            conn.notes(&format!("notes {n}")).await;
+        }
+    }
+    assert!(n > 2, "the two reports took {n} reading requests");
+    assert_eq!(rig.done(&t["request"]).await["status"], "done");
+    let sizes: Vec<usize> = requests.iter().map(String::len).collect();
+    assert!(sizes[1] <= sizes[0] / 2, "the first part is read again in halves: {sizes:?}");
+    let mut seen = [0usize, 0usize];
+    for (i, text) in requests.iter().enumerate() {
+        let mut current: Option<usize> = None;
+        for line in text.lines() {
+            if line == labels[0] {
+                current = Some(0);
+                seen[0] += 1;
+            } else if line == labels[1] {
+                current = Some(1);
+                seen[1] += 1;
+            } else if line.trim().is_empty() || line == "Quarterly report" {
+                continue;
+            } else {
+                let file = current.unwrap_or_else(|| panic!("request {i} has content before a label: {text}"));
+                let expected = if line.starts_with("AAAA ") { 0 } else if line.starts_with("BBBB ") { 1 } else { panic!("request {i}: {line}") };
+                assert_eq!(file, expected, "request {i} has the wrong number for its content: {text}");
+            }
+        }
+    }
+    assert!(seen[0] >= 2 && seen[1] >= 2, "{seen:?}");
+    // both short files read at once still name their own number before their own text
+    let (id, version) = rig.create(pick(None)).await;
+    let short_left = "AAAA report line\n".repeat(2);
+    let short_right = "BBBB report line\n".repeat(2);
+    assert_eq!(short_left.len(), short_right.len());
+    let t = rig.start(id, None, version, Op::Send { content: "compare".into(), files: vec![file(&short_left), file(&short_right)] }).await.unwrap();
+    let conn = server.next().await;
+    let text = conn.contents().last().unwrap().1.clone();
+    let short_labels = [format!("[File: #1 report.txt ({} bytes)]", short_left.len()), format!("[File: #2 report.txt ({} bytes)]", short_right.len())];
+    let lines: Vec<&str> = text.lines().collect();
+    let first = lines.iter().position(|l| *l == short_labels[0]).expect(&text);
+    let second = lines.iter().position(|l| *l == short_labels[1]).expect(&text);
+    assert!(first < second, "{text}");
+    let one = lines[first + 1..second].join("\n");
+    let two = lines[second + 1..].join("\n");
+    assert!(one.contains("AAAA report line") && !one.contains("BBBB"), "{text}");
+    assert!(two.contains("BBBB report line") && !two.contains("AAAA"), "{text}");
+    conn.notes("same").await;
+    rig.done(&t["request"]).await;
+    server.nobody_comes().await;
 }

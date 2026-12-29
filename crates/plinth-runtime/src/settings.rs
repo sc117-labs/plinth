@@ -819,8 +819,8 @@ pub struct ChatSettings {
     /// Longest answer in tokens. `None` sends no `max_tokens` at all, so the engine writes until the model's context is full.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_tokens: Option<u32>,
-    /// Ask the model to show its thinking before the answer. `None` asks for it (the default): a model whose chat template has
-    /// no such switch simply ignores the request.
+    /// Ask the model to show its thinking before the answer. `None` sends nothing and leaves the decision to the model's own
+    /// chat template (the default); `Some(false)` asks for no thinking; a template without that switch ignores it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub thinking: Option<bool>,
 }
@@ -1469,7 +1469,7 @@ mod tests {
     use super::*;
 
     /// Rows 41 and 42: the chat's reply length and thinking are settings, and leaving them empty keeps the engine's own
-    /// behaviour (no `max_tokens`, thinking asked for).
+    /// behaviour (no `max_tokens`, thinking left to the model's chat template).
     /// Removing a model keeps no reference to it in the app's saved choices, and clears nothing else.
     #[test]
     fn a_removed_model_is_cleared_from_the_current_model_and_the_tutorial_choice() {
@@ -1579,7 +1579,7 @@ mod tests {
     fn the_chat_settings_default_to_the_engine_deciding() {
         let mut s = Settings::default();
         assert_eq!(s.chat.max_tokens, None, "no limit from Plinth");
-        assert_eq!(s.chat.thinking, None, "unset means ask for thinking (the default the audit asks for)");
+        assert_eq!(s.chat.thinking, None, "unset sends nothing: the model's chat template decides");
         assert!(s.validate().is_ok());
         // a settings file written before these fields still loads and gets the same defaults
         let old: Settings = serde_json::from_str(r#"{"gateway_port": 17999}"#).unwrap();

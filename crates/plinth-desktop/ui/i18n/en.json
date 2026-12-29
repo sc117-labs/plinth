@@ -1153,7 +1153,7 @@
   "hub.vision_turned_off": "Vision turned off.",
   "hub.vision_use_the_file_in": "Vision: use the file in the same folder",
   "hub.warming_up": "Warming up",
-  "hub.when_a_request_needs_this": "When a request needs this model and it isn't running, Plinth loads it automatically. It only loads if the model fits, and it never unloads another model.",
+  "hub.when_a_request_needs_this": "When a request needs this model and it isn't running, Plinth loads it automatically. By default, the model that is running is stopped first to make room; this can be turned off in the auto-load settings. The VRAM and RAM estimate is only shown for reference and never prevents loading.",
   "instances.api_aliases": "Instance aliases",
   "instances.api_no_aliases": "No aliases yet",
   "instances.api_no_gateway": "The gateway is not listening yet",

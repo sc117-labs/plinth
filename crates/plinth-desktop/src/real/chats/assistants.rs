@@ -7,7 +7,7 @@ use base64::prelude::{Engine, BASE64_STANDARD};
 use plinth_core::{hash::sha256_bytes, msg::io_coded};
 use plinth_runtime::settings::ChatSettings;
 use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize};
-use std::{fs, io::Write, path::Path};
+use std::{fs, io::Write, path::{Path, PathBuf}};
 
 /// The assistant that is always there. It has no name of its own unless the user gives it one: the page has the word.
 const PLAIN: &str = "plain";
@@ -114,7 +114,7 @@ fn load(chat: &Path, settings: &ChatSettings, first: bool) -> Result<(Library, O
         }
         return Ok((library.whole(settings), None));
     }
-    let kept = chat.join(format!("{DAMAGED}{}.json", plinth_chatstore::now_ms()));
+    let kept = damaged(chat, plinth_chatstore::now_ms());
     fs::rename(&path, &kept).map_err(|e| io_coded(&path, &e))?;
     Ok((Library::default().whole(settings), Some(kept)))
 }
@@ -139,10 +139,27 @@ fn sweep(chat: &Path, file: &[u8]) {
     }
 }
 
-/// Saves everything, new pictures first. Whatever fails before the rename leaves what was there.
+/// A free name for a file of ours that could not be read, so two damaged files in the same millisecond do not overwrite
+/// each other (and on Windows the rename still succeeds).
+pub(super) fn damaged(chat: &Path, ms: i64) -> PathBuf {
+    let mut n = 0u32;
+    loop {
+        let name = if n == 0 { format!("{DAMAGED}{ms}.json") } else { format!("{DAMAGED}{ms}-{n}.json") };
+        let path = chat.join(name);
+        if !path.exists() {
+            return path;
+        }
+        n += 1;
+    }
+}
+
+/// Saves everything, new pictures first. Whatever fails before the rename leaves what was there: pictures created by this
+/// save are removed again, while a picture that was there already (a shared one, or another file) stays.
 fn store(chat: &Path, library: Library, settings: &ChatSettings) -> Result<Library, Coded> {
     let (mut library, covers) = (library.whole(settings), chat.join("covers"));
-    for a in &mut library.assistants {
+    // Check and decode every new picture first, so a bad one leaves nothing behind either.
+    let mut fresh = Vec::new();
+    for a in &library.assistants {
         if let Cover::New { mime, data } = &a.cover {
             let kind = match mime.as_str() {
                 "image/png" => "png",
@@ -151,13 +168,39 @@ fn store(chat: &Path, library: Library, settings: &ChatSettings) -> Result<Libra
                 _ => return Err(not_accepted("the kind of the picture")),
             };
             let bytes = BASE64_STANDARD.decode(data).map_err(|_| not_accepted("the picture is no base64"))?;
-            let image = format!("{}.{kind}", sha256_bytes(&bytes));
-            fs::create_dir_all(&covers).map_err(|e| io_coded(&covers, &e))?;
-            replace(&covers.join(&image), &bytes)?;
-            a.cover = Cover::Image { image };
+            fresh.push((format!("{}.{kind}", sha256_bytes(&bytes)), bytes));
         }
     }
-    replace(&chat.join("assistants.json"), &serde_json::to_vec_pretty(&library).expect("plain JSON"))?;
+    let covers_existed = covers.exists();
+    let mut created: Vec<PathBuf> = Vec::new();
+    let mut next = 0;
+    let written = (|| {
+        for a in &mut library.assistants {
+            if let Cover::New { .. } = &a.cover {
+                let (image, bytes) = &fresh[next];
+                next += 1;
+                fs::create_dir_all(&covers).map_err(|e| io_coded(&covers, &e))?;
+                let dest = covers.join(image);
+                let existed = dest.exists();
+                replace(&dest, bytes)?;
+                if !existed {
+                    created.push(dest);
+                }
+                a.cover = Cover::Image { image: image.clone() };
+            }
+        }
+        replace(&chat.join("assistants.json"), &serde_json::to_vec_pretty(&library).expect("plain JSON"))?;
+        Ok::<(), Coded>(())
+    })();
+    if let Err(e) = written {
+        for path in created {
+            let _ = fs::remove_file(path);
+        }
+        if !covers_existed {
+            let _ = fs::remove_dir(&covers);
+        }
+        return Err(e);
+    }
     Ok(library)
 }
 
@@ -175,6 +218,9 @@ fn replace(path: &Path, bytes: &[u8]) -> Result<(), Coded> {
         let _ = path.parent().map(|dir| fs::File::open(dir)?.sync_all());
         Ok(())
     })();
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
     written.map_err(|e| io_coded(path, &e))
 }
 
@@ -193,25 +239,30 @@ fn not_accepted(what: &str) -> Coded {
 
 /// Runs one of the above in the folder of the conversations. Opening the store makes that folder, readable for its owner only. One at a
 /// time, so two saves cannot write the same temporary file.
-async fn in_folder<T: Send + 'static>(app: &App, f: impl FnOnce(&Path, &ChatSettings, bool) -> Result<T, Coded> + Send + 'static) -> Result<T, Coded> {
+async fn in_folder<T: Send + 'static>(app: &App, sweep: bool, f: impl FnOnce(&Path, &ChatSettings, bool) -> Result<T, Coded> + Send + 'static) -> Result<T, Coded> {
     app.chats.saved().await?;
     let mut used = app.chats.assistants.lock().await;
-    let first = !std::mem::replace(&mut *used, true);
+    // Only a successful read of the library sweeps, not a save or a cover read before it, and a failed read is tried again.
+    let first = sweep && !*used;
     let (chat, settings) = (app.chats.dir.join("chat"), app.settings().chat);
-    tokio::task::spawn_blocking(move || f(&chat, &settings, first)).await.unwrap_or_else(|_| Err(store_error(Error::Database(0))))
+    let result = tokio::task::spawn_blocking(move || f(&chat, &settings, first)).await.unwrap_or_else(|_| Err(store_error(Error::Database(0))));
+    if first && result.is_ok() {
+        *used = true;
+    }
+    result
 }
 
 pub(super) async fn read(app: &App) -> Result<Value, Coded> {
-    let (library, damaged) = in_folder(app, load).await?;
+    let (library, damaged) = in_folder(app, true, load).await?;
     let mut v = json!(library);
     v["damaged"] = json!(damaged);
     Ok(v)
 }
 
 pub(super) async fn save(app: &App, library: Library) -> Result<Value, Coded> {
-    in_folder(app, move |chat, settings, _| store(chat, library, settings)).await.map(|library| json!(library))
+    in_folder(app, false, move |chat, settings, _| store(chat, library, settings)).await.map(|library| json!(library))
 }
 
 pub(super) async fn cover(app: &App, name: String) -> Result<Vec<u8>, Coded> {
-    in_folder(app, move |chat, _, _| picture(chat, &name)).await
+    in_folder(app, false, move |chat, _, _| picture(chat, &name)).await
 }

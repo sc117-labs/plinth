@@ -52,7 +52,7 @@ pub struct Chats {
     decisions: Mutex<HashMap<(String, i64), DecisionSlot>>,
     /// How long a search request may wait for its service.
     search_timeout: Duration,
-    /// Held while the file of the assistants is read or written. Whether that has happened since Plinth started.
+    /// Held while the file of the assistants is read or written. Whether the first successful read since Plinth started has swept old pictures.
     assistants: tokio::sync::Mutex<bool>,
     /// The Office files that are being read, by the name the page gave the reading.
     reading: Mutex<HashMap<String, oneshot::Sender<()>>>,

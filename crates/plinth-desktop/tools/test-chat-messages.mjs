@@ -597,8 +597,40 @@ test('a question that was refused can be edited, but not answered again', async 
   await h.say('with a picture');
   fake.end(c.id, 'refused', { sent: false, error: { code: 'chat_vision_required', params: { model: 'm' } } });
   h.flush();
-  assert.equal(button(3, 'chats-regenerate').disabled, true);
+  await settle();
+  // the refused question is shown with its reason; there is no empty reply bubble under it
+  assert.deepEqual(h.texts(), ['one', 'a', 'with a picture']);
+  assert.equal($('#chat-list').children.length, 3);
+  assert.equal($('.msg.assistant.refused'), null);
+  assert.ok($('.msg.refused').textContent.includes('Not sent'));
+  assert.equal(notes().includes('The model returned no content.'), false);
   assert.equal(button(2, 'chats-edit').disabled, false);
+  assert.equal($('.msg.refused').parentElement.querySelector('[data-action="chats-regenerate"]'), null, 'the refused question cannot be answered again');
+});
+
+test('a picture refused by a model that reads text only leaves no blank reply and keeps the draft and file', async () => {
+  const picture = { kind: 'image', name: 'a.png', size: 3, mime: 'image/png', url: `data:image/png;base64,${btoa('PNG')}` };
+  const c = await h.open([['q', 'a']]);
+  S.chat.attachments = [picture];
+  await h.say('look at this');
+  fake.end(c.id, 'refused', { sent: false, error: { code: 'chat_vision_required', params: { model: 'm' } } });
+  h.flush();
+  await settle();
+  assert.match(notes(), /This model reads text only/);
+  assert.ok($('.msg.refused').textContent.includes('look at this') && $('.msg.refused').textContent.includes('Not sent'));
+  assert.equal($('.msg.assistant.refused'), null);
+  assert.equal(notes().includes('The model returned no content.'), false);
+  assert.equal($('#chat-list').children.length, 3);
+  assert.equal($('#chat-in').value, 'look at this');
+  assert.deepEqual(S.chat.attachments.map((a) => a.name), ['a.png']);
+  // reading the saved refusal again draws the same page: one refused question, no empty reply
+  await chats.load(S.chat);
+  await settle();
+  assert.deepEqual(h.texts(), ['q', 'a', 'look at this']);
+  assert.equal($('#chat-list').children.length, 3);
+  assert.equal($('.msg.assistant.refused'), null);
+  assert.equal($('#chat-in').value, 'look at this');
+  assert.deepEqual(S.chat.attachments.map((a) => a.name), ['a.png']);
 });
 
 /* ---------- going on elsewhere while something takes its time ---------- */

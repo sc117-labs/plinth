@@ -125,3 +125,37 @@ async fn a_list_does_not_carry_the_prompts() {
     assert_eq!(c["conversation"]["settings"], json!({ "system_prompt": "be brief", "params": {} }));
     assert_eq!(c["conversation"]["version"], version);
 }
+
+/// The local request body has the three states the settings describe: an old conversation with no global choice omits
+/// enable_thinking, an explicit Off still sends false, and a conversation saved with empty parameters sends nothing.
+#[tokio::test]
+async fn a_local_turn_omits_thinking_unless_it_is_switched_off() {
+    let (mut rig, server) = (rig(), Server::new().await);
+    rig.run_local(&server, "llama_cpp");
+    let (id, version) = rig.create(Some(Pick::Local {})).await;
+    let t = rig.send(id, None, version, "first").await;
+    let conn = server.next_local().await;
+    assert_eq!(conn.body.get("chat_template_kwargs"), None, "unset everywhere leaves it to the chat template");
+    conn.notes("ok").await;
+    let done = rig.done(&t["request"]).await;
+    rig.app.settings.lock().unwrap().chat = plinth_runtime::settings::ChatSettings { max_tokens: None, thinking: Some(false) };
+    let t = rig.send(id, t["reply"].as_i64(), done["version"].as_i64().unwrap(), "second").await;
+    let conn = server.next_local().await;
+    assert_eq!(conn.body["chat_template_kwargs"], json!({ "enable_thinking": false }), "an explicit Off still reaches the engine");
+    conn.notes("ok").await;
+    rig.done(&t["request"]).await;
+    // once a conversation has its own parameters, even all empty, the global switch is not its own
+    let (id, version) = rig.create_with(Some(Pick::Local {}), json!({ "params": {} })).await;
+    let t = rig.send(id, None, version, "own").await;
+    let conn = server.next_local().await;
+    assert_eq!(conn.body.get("chat_template_kwargs"), None);
+    conn.notes("ok").await;
+    rig.done(&t["request"]).await;
+    // a conversation that switched its own thinking off sends false
+    let (id, version) = rig.create_with(Some(Pick::Local {}), json!({ "params": { "thinking": false } })).await;
+    let t = rig.send(id, None, version, "off").await;
+    let conn = server.next_local().await;
+    assert_eq!(conn.body["chat_template_kwargs"], json!({ "enable_thinking": false }));
+    conn.notes("ok").await;
+    rig.done(&t["request"]).await;
+}
