@@ -428,3 +428,33 @@ test('a tool change made while the first message is being created is saved befor
   assert.equal(h.S.chat.cid, made.id);
   assert.equal(h.fake.running.has(made.id), true, 'the first turn started after the choice was saved');
 });
+
+test('turning search off while a reply runs stops the reply before saving, so a remembered call cannot dispatch', async () => {
+  const h = await chatPage();
+  h.fake.search = { provider: 'brave', key: 'BSA-key-0123456789' };
+  const c = await h.open([['q', 'a']], { tools: { search: true, mcp: [] } });
+  c.grants = [{ server: 'search', tool: 'web_search' }];
+  await h.chats.load(h.S.chat);
+  await h.settle();
+  await h.say('active');
+  const id = h.S.chat.cid;
+  assert.equal(h.S.chat.busy, true);
+  let releaseCancel;
+  h.fake.hold.chat_cancel = new Promise((r) => { releaseCancel = r; });
+  let releaseSave;
+  h.fake.hold.chats_set_tools = new Promise((r) => { releaseSave = r; });
+  const saving = h.chats.setTools(h.S.chat, { search: false, mcp: [] });
+  await h.settle();
+  assert.equal(h.calls('chat_cancel').length, 1, 'turning search off stops the active reply first');
+  assert.equal(h.calls('chats_set_tools').length, 0, 'the choice waits for the stop to go out');
+  assert.equal(h.S.chat.tools.search, true, 'the page keeps showing search on while the stop goes out');
+  releaseCancel();
+  await h.settle();
+  assert.equal(h.calls('chats_set_tools').length, 1, 'then the choice is saved');
+  assert.equal(h.S.chat.tools.search, false);
+  assert.equal(h.fake.running.size, 0, 'no active turn is left to dispatch a remembered call');
+  releaseSave();
+  assert.equal(await saving, true);
+  await h.settle();
+  assert.equal(h.fake.conversations.get(id).tools.search, false);
+});

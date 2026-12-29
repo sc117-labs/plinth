@@ -113,6 +113,9 @@ export function drawMenu() {
   if (!open) return;
   const next = parseHtml(menuHtml(S.chat)).firstElementChild;
   if (next) morph(box.firstElementChild, next);
+  // a checkbox the user clicked is dirty: the attribute alone does not put its tick back when a save fails or is reverted
+  const check = box.querySelector('#chat-tools-search');
+  if (check) check.checked = !!S.chat?.tools?.search;
 }
 
 /* ---------- where search words and tool results go (above the composer) ---------- */

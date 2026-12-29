@@ -168,6 +168,19 @@ const USAGE = { ttft_ms: 84.2, total_tokens: 512, completion_tokens: 431, prefil
   await u.theme('light');
   await page.keyboard.press('Escape');
 
+  // a failed save puts the tick back to what is saved, in a real browser too
+  await page.evaluate(() => { fake.chats_set_tools = () => { throw fake.error('chat_store_busy', { code: 5 }); }; });
+  await page.click('#chat-tools-button');
+  await page.waitForFunction(() => document.querySelector('#chat-tools #chat-tools-search') && !document.querySelector('#chat-tools-search').disabled);
+  await page.click('#chat-tools-search');
+  await page.waitForFunction(() => window.__plinth.S.chat.error?.code === 'chat_store_busy' && document.querySelector('#chat-tools-search')?.checked === true);
+  ok(await page.evaluate(() => !!document.querySelector('#chat-tools-search').checked), 'a failed toggle puts the tick back to what is saved');
+  ok((await page.locator('#chat-part-dest').innerText()).includes('api.search.brave.com'), 'and the destination line still shows search on');
+  await page.evaluate(() => { delete fake.chats_set_tools; window.__plinth.S.chat.error = null; });
+  await page.keyboard.press('Escape');
+  await page.evaluate(() => import('/js/screens/chat/chats.js').then((m) => m.changed()));
+  await page.waitForFunction(() => !document.querySelector('#chat-part-notes .err-block'));
+
   /* ---------- 2. the confirmation dialog: Cancel focused, full input, target, destination, Enter is Cancel ---------- */
   await send(cid, w.question);
   await page.evaluate(({ cid, before, query }) => { fake.delta(cid, before); fake.addTool(cid, { arguments: JSON.stringify({ query }) }); }, { cid, before: w.before, query: w.query });

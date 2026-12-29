@@ -720,8 +720,17 @@ export function sendEdit(v, files = v.editing?.attachments) {
 export async function setTools(v, tools) {
   const next = cloneTools(tools);
   if (sameTools(v.tools, next)) return true;
-  v.tools = next;
   v.error = null;
+  // Turning search off while a reply is running stops that reply first, while the page still shows search on: the
+  // active turn holds the tool definitions from its start, and a remembered call could otherwise pass the backend's
+  // re-read before this choice is saved and run without asking. The stop leaves no call to dispatch, and the page
+  // shows off only after the stop has gone out.
+  if (v.cid != null && !next.search && v.busy) {
+    const request = v.id;
+    changed();
+    if (request) { try { await api.chatCancel(request); } catch { /* it may have ended meanwhile */ } }
+  }
+  v.tools = next;
   changed();
   if (v.cid == null) { v.toolsSaved = cloneTools(next); return true; }
   v.toolsSaving = (v.toolsSaving || 0) + 1;
