@@ -266,9 +266,15 @@ async fn handle(
     // Stream usage is part of the existing local chat shape; anything else the Pi SDK sent (its own max tokens,
     // temperature, tool definitions) is not forwarded as conversation settings.
     let handed = std::sync::atomic::AtomicBool::new(false);
-    let response = match chat::open_local(&app, &inst, &forward, &handed, |line| eprintln!("pi model bridge: {line}")).await {
-        Ok(r) => r,
-        Err(e) => return refuse_ui(&mut stream, &e).await,
+    let response = tokio::select! {
+        biased;
+        // A stop/delete closes the bridge even while the gateway or model has not answered the headers yet; dropping
+        // the future cancels the local request instead of leaving it running after the Pi process is gone.
+        _ = cancel.changed() => return Ok(()),
+        result = chat::open_local(&app, &inst, &forward, &handed, |line| eprintln!("pi model bridge: {line}")) => match result {
+            Ok(r) => r,
+            Err(e) => return refuse_ui(&mut stream, &e).await,
+        },
     };
     stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n").await?;
     use futures_util::StreamExt;

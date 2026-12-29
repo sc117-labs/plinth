@@ -550,3 +550,33 @@ async fn changing_the_system_prompt_or_generation_params_takes_effect_on_the_nex
     assert_eq!(thread[1]["content"], "first-ok");
     rig.app.chats.close(Leaving::Quit).await;
 }
+
+
+#[tokio::test]
+async fn stopping_a_pi_turn_cancels_an_upstream_request_still_waiting_for_headers() {
+    let mut rig = rig();
+    install_fake(&rig);
+    let model = Server::new().await;
+    rig.run_local(&model, "llama_cpp");
+    let ws = workspace(&rig, "ws-stall");
+    let (id, version) = create_pi(&rig, &ws, None, None).await;
+    let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel::<()>();
+    let (closed_tx, closed_rx) = tokio::sync::oneshot::channel::<()>();
+    let stalled = tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let mut conn = model.next_local().await;
+        let _ = arrived_tx.send(());
+        // Hold the response headers forever; only closing/dropping the request can end this read.
+        let mut rest = Vec::new();
+        let _ = conn.tcp.read_to_end(&mut rest).await;
+        let _ = closed_tx.send(());
+    });
+    let t = rig.send(id, None, version, "model:hi").await;
+    tokio::time::timeout(Duration::from_secs(10), arrived_rx).await.expect("the bridge started the upstream request").unwrap();
+    assert!(rig.app.chats.stop(t["request"].as_str().unwrap()));
+    let done = tokio::time::timeout(Duration::from_secs(5), rig.done(&t["request"])).await.expect("stopped turn finishes");
+    assert_eq!((&done["status"], &done["cancelled"]), (&json!("stopped"), &json!(true)), "{done}");
+    tokio::time::timeout(Duration::from_secs(3), closed_rx).await.expect("the pending upstream request was cancelled, not left running").unwrap();
+    stalled.await.unwrap();
+    rig.app.chats.close(Leaving::Quit).await;
+}
