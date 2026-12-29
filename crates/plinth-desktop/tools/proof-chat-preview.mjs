@@ -175,7 +175,7 @@ try {
 
   /* ---------- static HTML: sandboxed srcdoc frame, whitelist DOM, CSSOM, no scripts, no remote loads ---------- */
   const evilHtml = `<!doctype html>
-<html lang="zh-CN"><head><meta charset="utf-8">
+<html lang="zh-CN" class="root-page" style="background-color: rgb(250, 250, 250); background-image: url(https://evil.test/htmlbg.png)" onclick="window.top.__htmlHit='html'"><head><meta charset="utf-8">
 <meta http-equiv="refresh" content="0;url=https://evil.test/nav">
 <link rel="stylesheet" href="https://evil.test/site.css">
 <style>
@@ -186,15 +186,21 @@ try {
   .custom { --u: url(https://evil.test/custom.png); background-image: var(--u); }
   .safe { color: rgb(1, 2, 3); }
   .icon { background-image: url(${SVG_ICON}); }
+  .w-1\\/2 { width: 50%; }
+  .sm\\:flex { display: flex; }
+  .quote::before { content: "\\A"; color: rgb(7, 8, 9); }
+  .page #escaped { color: rgb(5, 6, 7); }
+  .root-page #escaped { padding-left: 11px; }
 </style>
 <script>window.top.__htmlHit = 'script'; fetch('https://evil.test/fetch')</script>
-</head><body onload="window.top.__htmlHit='body'">
+</head><body class="page" style="color: rgb(10, 20, 30); background-color: rgb(240, 240, 240); background-image: url(https://evil.test/bodybg.png)" onload="window.top.__htmlHit='body'">
   <h1>静态预览</h1>
   <p class="safe">safe text</p>
   <p class="evil">evil text</p>
   <p class="escape">escape text</p>
   <p class="custom">custom text</p>
-  <p id="inline" style="color: rgb(9, 8, 7); background-image: url(https://evil.test/inline.png)" onclick="window.top.__htmlHit='click'">inline text</p>
+  <p id="escaped" class="w-1/2 sm:flex quote" style="--marker: '\\A'; border-top: 3px solid rgb(4, 5, 6)" onclick="window.top.__htmlHit='escaped'">escaped text</p>
+  <p id="inline" style="color: rgb(9, 8, 7); background-image: url(https://evil.test/inline.png); border-left: 2px solid; border-image-source: \\75 rl(https://evil.test/inline-esc.png)" onclick="window.top.__htmlHit='click'">inline text</p>
   <span class="icon">icon</span>
   <img src="https://evil.test/remote.png" onerror="window.top.__htmlHit='remote'" alt="remote alt">
   <img src="${DOT_PNG}" alt="dot" onerror="window.top.__htmlHit='dot'">
@@ -275,7 +281,30 @@ try {
       customBg: styleOf('.custom', 'background-image'),
       inlineColor: styleOf('#inline', 'color'),
       inlineBg: styleOf('#inline', 'background-image'),
+      inlineBorderImage: styleOf('#inline', 'border-image-source'),
+      inlineBorderLeft: styleOf('#inline', 'border-left-width'),
       iconBg: styleOf('.icon', 'background-image'),
+      bodyClass: document.body.className,
+      bodyColor: styleOf('body', 'color'),
+      bodyBg: styleOf('body', 'background-color'),
+      bodyBgImage: styleOf('body', 'background-image'),
+      bodyOnAttrs: [...document.body.attributes].map((a) => a.name).filter((n) => n.startsWith('on')),
+      htmlLang: document.documentElement.getAttribute('lang'),
+      htmlClass: document.documentElement.className,
+      htmlBg: styleOf('html', 'background-color'),
+      htmlBgImage: styleOf('html', 'background-image'),
+      htmlOnAttrs: [...document.documentElement.attributes].map((a) => a.name).filter((n) => n.startsWith('on')),
+      escapedDisplay: styleOf('.sm\\:flex', 'display'),
+      escapedWidth: styleOf('.w-1\\/2', 'width'),
+      escapedPadding: styleOf('#escaped', 'padding-left'),
+      escapedColor: styleOf('#escaped', 'color'),
+      escapedBeforeContent: (() => { const el = document.querySelector('#escaped'); return el ? getComputedStyle(el, '::before').content : null; })(),
+      escapedBeforeColor: (() => { const el = document.querySelector('#escaped'); return el ? getComputedStyle(el, '::before').color : null; })(),
+      escapedBorder: styleOf('#escaped', 'border-top-width'),
+      escapedBorderColor: styleOf('#escaped', 'border-top-color'),
+      escapedMarker: (() => { const el = document.querySelector('#escaped'); return el ? el.style.getPropertyValue('--marker') : null; })(),
+      bodyWidth: document.body.clientWidth,
+      sheets: document.adoptedStyleSheets.map((s) => [...s.cssRules].map((r) => r.cssText)),
       scripts: document.querySelectorAll('script').length,
       hit: window.__htmlHit,
     };
@@ -308,8 +337,31 @@ try {
   assert.equal(frameInfo.escapeColor, 'rgb(11, 22, 33)', 'a rule with an escaped url() keeps its safe declarations');
   assert.equal(frameInfo.escapeBg, 'none', 'escaped url() is removed too');
   assert.equal(frameInfo.customBg, 'none', 'url() hidden in a custom property is removed');
+  assert.equal(frameInfo.bodyClass, 'page', 'safe class on <body> is copied');
+  assert.equal(frameInfo.bodyColor, 'rgb(10, 20, 30)', 'safe inline style on <body> is applied');
+  assert.equal(frameInfo.bodyBg, 'rgb(240, 240, 240)', 'safe background colour on <body> is applied');
+  assert.equal(frameInfo.bodyBgImage, 'none', 'external url() on <body> is removed');
+  assert.deepEqual(frameInfo.bodyOnAttrs, [], 'event attributes on <body> are dropped');
+  assert.equal(frameInfo.htmlLang, 'zh-CN', 'safe lang on <html> is copied');
+  assert.equal(frameInfo.htmlClass, 'root-page', 'safe class on <html> is copied');
+  assert.equal(frameInfo.htmlBg, 'rgb(250, 250, 250)', 'safe inline style on <html> is applied');
+  assert.equal(frameInfo.htmlBgImage, 'none', 'external url() on <html> is removed');
+  assert.deepEqual(frameInfo.htmlOnAttrs, [], 'event attributes on <html> are dropped');
+  assert.equal(frameInfo.escapedPadding, '11px', 'stylesheet rule reached through the html class applies');
+  assert.equal(frameInfo.escapedColor, 'rgb(5, 6, 7)', 'stylesheet rule reached through the body class applies');
+  assert.equal(frameInfo.escapedDisplay, 'flex', 'escaped class selector .sm\\:flex still matches');
+  assert.ok(Math.abs(parseFloat(frameInfo.escapedWidth) - frameInfo.bodyWidth / 2) <= 1, `escaped class selector .w-1\\/2 still matches: ${frameInfo.escapedWidth} of ${frameInfo.bodyWidth}`);
+  assert.match(frameInfo.escapedBeforeContent, /\\a/i, 'escaped string content "\\A" keeps its escape instead of becoming a raw newline');
+  assert.equal(frameInfo.escapedBeforeColor, 'rgb(7, 8, 9)', 'the rule with an escaped string keeps its other declarations');
+  assert.equal(frameInfo.escapedBorder, '3px', 'inline style with an escaped string keeps its other declarations');
+  assert.equal(frameInfo.escapedBorderColor, 'rgb(4, 5, 6)', 'inline style colour with an escaped value survives');
+  assert.match(frameInfo.escapedMarker, /\\a/i, 'inline custom property keeps its CSS escape');
+  assert.ok(frameInfo.sheets.some((rules) => rules.some((t) => t.includes('.sm\\:flex'))), 'the stylesheet was parsed from the original escaped CSS');
+  assert.ok(frameInfo.sheets.some((rules) => rules.some((t) => t.includes('.w-1\\/2'))), 'escaped selector survives in the parsed stylesheet');
   assert.equal(frameInfo.inlineColor, 'rgb(9, 8, 7)', 'style attribute applied through CSSOM');
   assert.equal(frameInfo.inlineBg, 'none', 'external url() in a style attribute is removed');
+  assert.equal(frameInfo.inlineBorderImage, 'none', 'escaped url() in a style attribute is removed too');
+  assert.equal(frameInfo.inlineBorderLeft, '2px', 'the safe declaration next to the escaped inline url still applies');
   assert.match(frameInfo.iconBg, /data:image\/svg\+xml/, 'data: image in CSS url() is kept');
   assert.deepEqual(offsite(), [], 'no external request was made by the HTML preview');
   assert.deepEqual(requests.slice(beforeHtml).filter((url) => !url.startsWith('data:') && !url.startsWith('about:') && !/\/js\/screens\/chat\/preview-runtime\.js\?channel=[a-f0-9]{32}$/.test(url)), [], 'the preview only loaded the app runtime script');

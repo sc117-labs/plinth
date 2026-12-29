@@ -24,6 +24,7 @@
   const ALLOWED = new Set(['p', 'div', 'span', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'ul', 'ol', 'li', 'table', 'thead', 'tbody', 'tr', 'th', 'td', 'code', 'pre', 'blockquote', 'strong', 'em', 'b', 'i', 'u', 's', 'br', 'hr', 'img']);
   // Containers whose content must not be kept (style is collected for CSSOM before this check).
   const DROP = new Set(['script', 'style', 'link', 'meta', 'iframe', 'object', 'embed', 'form', 'input', 'button', 'svg', 'foreignobject', 'template', 'noscript', 'base', 'title', 'frame', 'frameset', 'applet', 'portal', 'select', 'option', 'optgroup', 'textarea', 'datalist', 'output', 'progress', 'meter', 'canvas', 'audio', 'video', 'source', 'track']);
+  // Same attribute whitelist for every kept element, including the destination <html> and <body> themselves.
   const GLOBAL_ATTRS = new Set(['class', 'id', 'title', 'lang', 'dir']);
   const TAG_ATTRS = {
     img: new Set(['src', 'alt', 'width', 'height']),
@@ -111,13 +112,18 @@
     }
   }
 
-  /** Applies the model's <style> text through constructable stylesheets (CSSOM), with unsafe rules removed first. */
+  /**
+   * Applies the model's <style> text through constructable stylesheets (CSSOM), with unsafe rules removed first.
+   * The stylesheet is parsed from the original text so valid CSS escapes (selectors like `.w-1\/2`, string values
+   * like "\A") keep their meaning. Decoding is only used inside safeCssValue for the security inspection of each
+   * resolved declaration value.
+   */
   function adoptStyles(texts) {
     if (!texts.length || typeof CSSStyleSheet !== 'function') return;
     const sheets = [];
     for (const raw of texts) {
       if (!raw) continue;
-      const css = stripImports(decodeCss(String(raw)));
+      const css = stripImports(String(raw));
       if (!css.trim()) continue;
       let sheet;
       try {
@@ -133,11 +139,14 @@
     try { document.adoptedStyleSheets = [...document.adoptedStyleSheets, ...sheets]; } catch { /* older engine */ }
   }
 
-  /** Applies one style attribute declaration by declaration through CSSOM after removing unsafe properties. */
+  /**
+   * Applies one style attribute declaration by declaration through CSSOM after removing unsafe properties. The
+   * attribute is parsed as written (escapes intact) and each resolved value is checked for unsafe loaders.
+   */
   function applyInlineStyle(el, raw) {
     if (!raw) return;
     const probe = document.createElement('span');
-    try { probe.style.cssText = stripImports(decodeCss(String(raw))); } catch { return; }
+    try { probe.style.cssText = stripImports(String(raw)); } catch { return; }
     for (let i = 0; i < probe.style.length; i++) {
       const prop = probe.style[i];
       const value = probe.style.getPropertyValue(prop);
@@ -221,7 +230,13 @@
         if (style.namespaceURI === XHTML && !style.closest('noscript, template')) state.styles.push(style.textContent || '');
       }
     }
-    if (parsed.body) copyTree(parsed.body, fragment, 0, state);
+    // Safe attributes and styles written on the page's <html> and <body> (class, lang, dir, title, id, style) move
+    // onto this frame's documentElement and body with the same whitelist, so page-wide rules keep working.
+    if (parsed.documentElement && document.documentElement) copyAttrs(parsed.documentElement, document.documentElement, 'html');
+    if (parsed.body && document.body) {
+      copyAttrs(parsed.body, document.body, 'body');
+      copyTree(parsed.body, fragment, 0, state);
+    }
     const root = document.body || document.documentElement;
     root.textContent = '';
     root.appendChild(fragment);
