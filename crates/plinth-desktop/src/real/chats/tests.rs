@@ -1577,7 +1577,8 @@ async fn a_conversation_can_be_taken_out_and_brought_back() {
     let export = std::fs::read_to_string(&file).unwrap();
     for (text, want, says) in [
         ("{}".into(), Code::ChatImportNotPlinth, "the import is not a Plinth chat export"),
-        (export.replace("\"version\":1", "\"version\":2"), Code::ChatImportVersion, "the import has another format or a newer version"),
+        (export.replace("\"version\":1", "\"version\":3"), Code::ChatImportVersion, "the import has another format or a newer version"),
+        (export.replace("\"version\":1", "\"version\":2"), Code::ChatImportDamaged, "the import was changed"),
         (export[..export.len() - 9].into(), Code::ChatImportDamaged, "the import was cut off or changed"),
     ] {
         std::fs::write(&file, text).unwrap();
