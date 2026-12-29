@@ -1,4 +1,4 @@
-// The chat page's SVG and Mermaid previews in a real browser (Edge, same engine as WebView2), under the app's real CSP.
+// The chat page's SVG, Mermaid and static HTML previews in a real browser (Edge, same engine as WebView2), under the app's real CSP.
 //   node tools/proof-chat-preview.mjs <output directory> [browser channel, default msedge]
 // How the page is served, and what fails the run by itself: ui-in-edge.mjs. The conversations themselves: proof-chats.mjs.
 import assert from 'node:assert/strict';
@@ -33,12 +33,27 @@ const LONG_FLOW = `flowchart LR
   C --> E[按住 DISP/BACK 开机升级]
   E --> F[完成后格式化卡]`;
 const fenced = (lang, code) => '```' + lang + '\n' + code + '\n```';
+const DOT_PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+const SVG_ICON = 'data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20width%3D%2220%22%20height%3D%2220%22%3E%3Crect%20width%3D%2220%22%20height%3D%2220%22%20rx%3D%224%22%20fill%3D%22%231d6b3a%22%2F%3E%3Cpath%20d%3D%22M5%2010l3%203%207-7%22%20stroke%3D%22%23fff%22%20stroke-width%3D%222%22%20fill%3D%22none%22%2F%3E%3C%2Fsvg%3E';
 
-const u = await openUi({ channel: process.argv[3] || 'msedge' });
+// Edge runs a sandboxed srcdoc frame out of process; with site isolation on, Playwright's page.route does not see the
+// frame's own script request and the intercepted test server cannot serve it. Turning site isolation trials off for
+// this proof keeps the real CSP and sandbox checks (opaque origin, parent DOM and Tauri objects still blocked).
+const u = await openUi({ channel: process.argv[3] || 'msedge', args: ['--disable-site-isolation-trials'] });
 const { browser, page, lang, theme, frame } = u;
 const requests = [];
 page.on('request', (r) => requests.push(r.url()));
+const offsite = () => requests.filter((url) => !url.startsWith('https://plinth.test/') && !url.startsWith('data:') && !url.startsWith('about:'));
 const mermaidRequests = () => requests.filter((url) => /\/third-party\/mermaid\/mermaid\.min\.js(\?|$)/.test(url)).length;
+const runtimeRequests = () => requests.filter((url) => /\/js\/screens\/chat\/preview-runtime\.js\?channel=[a-f0-9]{32}$/.test(url)).length;
+const childFrame = async () => {
+  for (let i = 0; i < 200; i++) {
+    const f = page.frames().find((fr) => fr !== page.mainFrame());
+    if (f) return f;
+    await page.waitForTimeout(50);
+  }
+  throw new Error('no preview frame');
+};
 try {
   const messages = (list) => page.evaluate(async (list) => {
     const { S } = window.__plinth, { blank } = await import('/js/screens/chat/chats.js');
@@ -54,13 +69,13 @@ try {
   });
   const errorText = () => page.locator('.md-preview .md-preview-error').innerText();
 
-  /* ---------- only svg and mermaid, only when the reply is finished ---------- */
+  /* ---------- only svg, mermaid and html, only when the reply is finished ---------- */
   await messages([
-    { role: 'assistant', model: 'm', content: `${fenced('js', 'const a = 1;')}\n\n${fenced('svg', SVG)}\n\n${fenced('mermaid', FLOW)}`, done: true },
+    { role: 'assistant', model: 'm', content: `${fenced('js', 'const a = 1;')}\n\n${fenced('svg', SVG)}\n\n${fenced('mermaid', FLOW)}\n\n${fenced('html', '<p>hi</p>')}`, done: true },
   ]);
   await frame();
-  assert.equal(await previewButton().count(), 2, 'svg and mermaid blocks have a preview button, js does not');
-  assert.equal(await page.locator('[data-action="chat-copy-code"]').count(), 3, 'every block keeps its copy button');
+  assert.equal(await previewButton().count(), 3, 'svg, mermaid and html blocks have a preview button, js does not');
+  assert.equal(await page.locator('[data-action="chat-copy-code"]').count(), 4, 'every block keeps its copy button');
   assert.equal(await previewButton().nth(0).getAttribute('aria-expanded'), 'false');
   assert.equal(await previewPanel().count(), 0, 'nothing is expanded before a click');
 
@@ -158,6 +173,197 @@ try {
   assert.deepEqual(requests.slice(beforeEvilMm).filter((url) => !url.startsWith('data:')), [], 'the diagram made no network request');
   await previewButton().click();
 
+  /* ---------- static HTML: sandboxed srcdoc frame, whitelist DOM, CSSOM, no scripts, no remote loads ---------- */
+  const evilHtml = `<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta http-equiv="refresh" content="0;url=https://evil.test/nav">
+<link rel="stylesheet" href="https://evil.test/site.css">
+<style>
+  @import url(https://evil.test/import.css);
+  @font-face { font-family: EvilFont; src: url(https://evil.test/evil.woff2); }
+  .evil { background-image: url(https://evil.test/bg.png); color: rgb(200, 10, 10); }
+  .escape { background-image: \\75 rl(https://evil.test/esc.png); color: rgb(11, 22, 33); }
+  .custom { --u: url(https://evil.test/custom.png); background-image: var(--u); }
+  .safe { color: rgb(1, 2, 3); }
+  .icon { background-image: url(${SVG_ICON}); }
+</style>
+<script>window.top.__htmlHit = 'script'; fetch('https://evil.test/fetch')</script>
+</head><body onload="window.top.__htmlHit='body'">
+  <h1>静态预览</h1>
+  <p class="safe">safe text</p>
+  <p class="evil">evil text</p>
+  <p class="escape">escape text</p>
+  <p class="custom">custom text</p>
+  <p id="inline" style="color: rgb(9, 8, 7); background-image: url(https://evil.test/inline.png)" onclick="window.top.__htmlHit='click'">inline text</p>
+  <span class="icon">icon</span>
+  <img src="https://evil.test/remote.png" onerror="window.top.__htmlHit='remote'" alt="remote alt">
+  <img src="${DOT_PNG}" alt="dot" onerror="window.top.__htmlHit='dot'">
+  <img src="data:image/png;base64,@@@bad" alt="bad" onerror="window.top.__htmlHit='bad'">
+  <iframe src="https://evil.test/frame"></iframe>
+  <object data="https://evil.test/obj"></object>
+  <embed src="https://evil.test/embed">
+  <svg onload="window.top.__htmlHit='svg'"><foreignObject><img src="https://evil.test/fo.png" onerror="window.top.__htmlHit='fo'"></foreignObject></svg>
+  <a href="https://evil.test/link" target="_top">a link</a>
+  <form action="https://evil.test/form"><input name="x"><button>submit</button></form>
+  <table><thead><tr><th>名</th><th>值</th></tr></thead><tbody><tr><td rowspan="1">一</td><td>二</td></tr></tbody></table>
+  <ul><li>项</li></ul>
+  <pre><code>code</code></pre>
+  <blockquote>quote</blockquote>
+  <strong>bold</strong><em>em</em><br><hr>
+</body></html>`;
+  await one(fenced('html', evilHtml));
+  await frame();
+  const beforeHtml = requests.length;
+  const runtimeBefore = runtimeRequests();
+  const urlBefore = page.url();
+  await previewButton().click();
+  await page.waitForSelector('.md-preview iframe.md-preview-frame');
+  const iframeAttrs = await page.evaluate(() => {
+    const f = document.querySelector('.md-preview iframe.md-preview-frame');
+    return {
+      sandbox: f.getAttribute('sandbox'),
+      referrer: f.getAttribute('referrerpolicy'),
+      title: f.getAttribute('title'),
+      srcdoc: f.getAttribute('srcdoc'),
+      src: f.getAttribute('src'),
+      kind: document.querySelector('.md-preview')?.dataset.kind,
+      note: document.querySelector('.md-preview .md-preview-note')?.textContent,
+    };
+  });
+  assert.equal(iframeAttrs.sandbox, 'allow-scripts', 'the frame only gets allow-scripts, never allow-same-origin');
+  assert.equal(iframeAttrs.sandbox.includes('allow-same-origin'), false);
+  assert.equal(iframeAttrs.referrer, 'no-referrer');
+  assert.equal(iframeAttrs.title, 'HTML preview');
+  assert.equal(iframeAttrs.src, null, 'the frame has no src; only the fixed srcdoc shell');
+  assert.match(iframeAttrs.srcdoc, /^<!doctype html>/);
+  assert.match(iframeAttrs.srcdoc, /src="\/js\/screens\/chat\/preview-runtime\.js\?channel=[a-f0-9]{32}"/);
+  assert.doesNotMatch(iframeAttrs.srcdoc, /evil\.test|onerror|window\.top|静态预览/);
+  assert.equal(iframeAttrs.kind, 'html');
+  assert.match(iframeAttrs.note, /Static preview: scripts do not run and remote images and resources do not load/);
+  const htmlFrame = await childFrame();
+  await htmlFrame.waitForSelector('h1', { timeout: 5000 });
+  await page.waitForTimeout(400);
+  const frameInfo = await htmlFrame.evaluate(() => {
+    const all = [...document.body.querySelectorAll('*')];
+    const attrs = all.flatMap((el) => [...el.attributes].map((a) => a.name));
+    const styleOf = (sel, prop) => { const el = document.querySelector(sel); return el ? getComputedStyle(el).getPropertyValue(prop) : null; };
+    let parentDoc = 'open';
+    try { parentDoc = !!parent.document; } catch (e) { parentDoc = 'blocked:' + e.name; }
+    let storage = 'open';
+    try { void localStorage.length; } catch (e) { storage = 'blocked:' + e.name; }
+    let parentTauri = 'open';
+    try { parentTauri = typeof parent.__TAURI__; } catch (e) { parentTauri = 'blocked:' + e.name; }
+    let topHit = 'blocked';
+    try { topHit = String(window.top.__htmlHit); } catch { topHit = 'blocked'; }
+    return {
+      origin: window.origin,
+      href: location.href,
+      parentDoc,
+      storage,
+      parentTauri,
+      topHit,
+      internals: typeof window.__TAURI_INTERNALS__,
+      tags: all.map((el) => el.localName),
+      attrs,
+      text: document.body.textContent,
+      images: [...document.images].map((img) => ({ src: String(img.getAttribute('src') || '').slice(0, 32), alt: img.alt, w: img.naturalWidth })),
+      safeColor: styleOf('.safe', 'color'),
+      evilColor: styleOf('.evil', 'color'),
+      evilBg: styleOf('.evil', 'background-image'),
+      escapeColor: styleOf('.escape', 'color'),
+      escapeBg: styleOf('.escape', 'background-image'),
+      customBg: styleOf('.custom', 'background-image'),
+      inlineColor: styleOf('#inline', 'color'),
+      inlineBg: styleOf('#inline', 'background-image'),
+      iconBg: styleOf('.icon', 'background-image'),
+      scripts: document.querySelectorAll('script').length,
+      hit: window.__htmlHit,
+    };
+  });
+  const forbidden = new Set(['script', 'style', 'link', 'meta', 'iframe', 'object', 'embed', 'form', 'input', 'button', 'svg', 'foreignobject', 'a', 'template', 'noscript', 'video', 'audio', 'canvas']);
+  assert.deepEqual(frameInfo.tags.filter((t) => forbidden.has(t)), [], 'no active or form elements in the built DOM');
+  assert.equal(frameInfo.attrs.filter((n) => n.startsWith('on')).length, 0, 'no event handler attributes copied');
+  assert.equal(frameInfo.scripts, 0, 'no script element in the rendered frame');
+  assert.equal(frameInfo.origin, 'null', 'the sandboxed frame has an opaque origin');
+  assert.equal(frameInfo.href, 'about:srcdoc');
+  assert.match(frameInfo.parentDoc, /^blocked:/, 'the frame cannot read the parent document');
+  assert.match(frameInfo.storage, /^blocked:/, 'the frame cannot use the app origin storage');
+  assert.match(frameInfo.parentTauri, /^blocked:/, 'the frame cannot reach the parent Tauri objects');
+  assert.equal(frameInfo.internals, 'undefined', 'no Tauri internals in this Edge context');
+  assert.equal(frameInfo.topHit, 'blocked');
+  assert.equal(frameInfo.hit, undefined);
+  assert.equal(await page.evaluate(() => window.__htmlHit), undefined, 'model scripts and event handlers did not run');
+  assert.match(frameInfo.text, /静态预览/);
+  assert.match(frameInfo.text, /safe text/);
+  assert.match(frameInfo.text, /evil text/);
+  assert.match(frameInfo.text, /remote alt/, 'remote images become their alt text');
+  assert.match(frameInfo.text, /a link/, 'link text stays, without an anchor');
+  assert.doesNotMatch(frameInfo.text, /submit/, 'button and form controls are dropped');
+  assert.ok(frameInfo.images.length >= 1, 'embedded data image is kept');
+  assert.ok(frameInfo.images.every((i) => i.src.startsWith('data:image/')), 'only data: image sources are created');
+  assert.ok(frameInfo.images.some((i) => i.w > 0), 'the embedded data image loads');
+  assert.equal(frameInfo.safeColor, 'rgb(1, 2, 3)', 'style element applied through CSSOM despite @import');
+  assert.equal(frameInfo.evilColor, 'rgb(200, 10, 10)', 'safe declarations of a rule with an external url still apply');
+  assert.equal(frameInfo.evilBg, 'none', 'external url() in a style element is removed');
+  assert.equal(frameInfo.escapeColor, 'rgb(11, 22, 33)', 'a rule with an escaped url() keeps its safe declarations');
+  assert.equal(frameInfo.escapeBg, 'none', 'escaped url() is removed too');
+  assert.equal(frameInfo.customBg, 'none', 'url() hidden in a custom property is removed');
+  assert.equal(frameInfo.inlineColor, 'rgb(9, 8, 7)', 'style attribute applied through CSSOM');
+  assert.equal(frameInfo.inlineBg, 'none', 'external url() in a style attribute is removed');
+  assert.match(frameInfo.iconBg, /data:image\/svg\+xml/, 'data: image in CSS url() is kept');
+  assert.deepEqual(offsite(), [], 'no external request was made by the HTML preview');
+  assert.deepEqual(requests.slice(beforeHtml).filter((url) => !url.startsWith('data:') && !url.startsWith('about:') && !/\/js\/screens\/chat\/preview-runtime\.js\?channel=[a-f0-9]{32}$/.test(url)), [], 'the preview only loaded the app runtime script');
+  assert.equal(runtimeRequests(), runtimeBefore + 1, 'the trusted runtime is loaded once from the app itself');
+  assert.equal(page.url(), urlBefore, 'the page did not navigate');
+  await htmlFrame.locator('p.safe').click();
+  await page.waitForTimeout(150);
+  assert.equal(page.url(), urlBefore, 'clicking rendered text does not navigate');
+
+  // Closing removes the frame; opening again uses a fresh random channel.
+  await previewButton().click();
+  assert.equal(await previewPanel().count(), 0, 'a second click puts the html preview away');
+  await previewButton().click();
+  await page.waitForSelector('.md-preview iframe.md-preview-frame');
+  const secondSrc = await page.evaluate(() => document.querySelector('.md-preview iframe')?.getAttribute('srcdoc') || '');
+  const firstChannel = /channel=([a-f0-9]{32})/.exec(iframeAttrs.srcdoc)?.[1];
+  const secondChannel = /channel=([a-f0-9]{32})/.exec(secondSrc)?.[1];
+  assert.ok(firstChannel && secondChannel && firstChannel !== secondChannel, 'each preview uses a fresh channel');
+  const htmlFrame2 = await childFrame();
+  await htmlFrame2.waitForSelector('h1', { timeout: 5000 });
+  await previewButton().click();
+  assert.equal(await previewPanel().count(), 0);
+
+  // Oversized source is refused before a frame is made; source and copy stay.
+  const tooBigHtml = '<!doctype html><div>' + '<p>很长的段落</p>'.repeat(30000) + '</div>';
+  assert.ok(tooBigHtml.length > 200_000);
+  await one(fenced('html', tooBigHtml));
+  await frame();
+  const tHtmlBig = Date.now();
+  await previewButton().click();
+  await page.waitForSelector('.md-preview .md-preview-error');
+  assert.match(await errorText(), /Too large to preview/);
+  assert.ok(Date.now() - tHtmlBig < 3000, 'oversized HTML is refused quickly');
+  assert.equal(await page.locator('.md-preview iframe').count(), 0, 'no frame is made for an oversized page');
+  assert.equal(await page.locator('.md-code pre code').innerText(), tooBigHtml, 'the huge source stays');
+  await page.evaluate(() => { window.copied.length = 0; });
+  await page.locator('[data-action="chat-copy-code"]').click();
+  assert.deepEqual(await page.evaluate(() => window.copied), [tooBigHtml], 'copy still copies the huge source');
+  await previewButton().click();
+
+  // A page under the source limit but over the frame's element budget is refused by the runtime.
+  const manyNodes = '<!doctype html>' + '<b>x</b>'.repeat(21000);
+  assert.ok(manyNodes.length < 200_000);
+  await one(fenced('html', manyNodes));
+  await frame();
+  const tMany = Date.now();
+  await previewButton().click();
+  await page.waitForSelector('.md-preview .md-preview-error');
+  assert.match(await errorText(), /Too large to preview/);
+  assert.ok(Date.now() - tMany < 5000, 'the element budget stops a huge DOM in bounded time');
+  assert.equal(await page.locator('.md-preview iframe').count(), 0);
+  assert.equal(await page.locator('.md-code pre code').innerText(), manyNodes);
+  await previewButton().click();
+
   /* ---------- bad syntax: short reason, source and copy button stay ---------- */
   await lang('en');
   await one(fenced('mermaid', 'flowchart TD\n  A[开始 --> B'));
@@ -221,6 +427,20 @@ try {
   assert.ok(Date.now() - started < 15_000, 'large diagram drew in bounded time');
   await previewButton().click();
 
+  // Exceeding the 500-edge default limit shows the existing diagram error instead of drawing a huge graph.
+  const tooManyEdges = 'flowchart TD\n' + Array.from({ length: 501 }, (_, i) => `  N${i} --> N${i + 1}`).join('\n');
+  assert.ok(tooManyEdges.length < 50_000);
+  await one(fenced('mermaid', tooManyEdges));
+  await frame();
+  await previewButton().click();
+  await page.waitForSelector('.md-preview .md-preview-error');
+  const edgeError = await errorText();
+  assert.match(edgeError, /Diagram syntax error: can't preview/);
+  assert.match(edgeError, /Edge limit exceeded/);
+  assert.match(edgeError, /500/);
+  assert.equal(await page.locator('.md-code pre code').innerText(), tooManyEdges);
+  await previewButton().click();
+
   /* ---------- screenshots: Chinese nodes, flowchart, sequence, light and dark ---------- */
   await lang('zh-CN');
   await theme('light');
@@ -258,6 +478,53 @@ try {
   await page.waitForTimeout(200);
   await page.screenshot({ path: resolve(out, 'chat-preview-svg-zh-light.png') });
 
+  /* ---------- screenshots: static HTML preview, Chinese typography light and dark ---------- */
+  const NICE_HTML = `<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<style>
+  body { margin: 0; padding: 18px 22px; font-family: "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans CJK SC", sans-serif; color: #1f2328; background: #fff; line-height: 1.65; }
+  h1 { margin: 0 0 6px; font-size: 20px; font-weight: 700; color: #161718; }
+  p { margin: 6px 0 12px; font-size: 14px; }
+  .card { border: 1px solid #d9dce0; border-radius: 10px; padding: 12px 14px; background: #f7f8f9; }
+  .row { display: flex; align-items: center; gap: 10px; margin: 8px 0; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; background: #e8f2ec; color: #1d6b3a; font-size: 12px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 6px; }
+  th, td { border: 1px solid #d9dce0; padding: 6px 10px; text-align: left; }
+  th { background: #f2f3f5; font-weight: 600; }
+  ul { margin: 6px 0 0; padding-left: 20px; font-size: 13px; }
+  .muted { color: #6a7178; font-size: 12px; margin-bottom: 0; }
+</style></head><body>
+  <h1>周末出行清单</h1>
+  <p>这是一个<strong>静态预览</strong>：页面按白名单渲染，脚本和远程图片都不会运行或加载。</p>
+  <div class="card">
+    <div class="row"><img src="${SVG_ICON}" width="24" height="24" alt="图标"><span class="badge">已整理</span><span>杭州 · 小雨转多云 · 18°C</span></div>
+    <table><thead><tr><th>物品</th><th>数量</th><th>备注</th></tr></thead>
+    <tbody><tr><td>折叠伞</td><td>1</td><td>放在背包侧袋</td></tr><tr><td>充电宝</td><td>1</td><td>提前充满，记得带线</td></tr><tr><td>身份证</td><td>1</td><td>入住和取票都要用</td></tr></tbody></table>
+    <ul><li>出发前检查门窗和电源</li><li>地铁 2 号线到东站，预留 40 分钟</li></ul>
+    <p class="muted">最后更新：周五 21:30</p>
+  </div>
+</body></html>`;
+  await theme('light');
+  await one(`HTML 静态预览：\n\n${fenced('html', NICE_HTML)}`);
+  await frame();
+  await previewButton().click();
+  const niceFrame = await childFrame();
+  await niceFrame.waitForSelector('h1', { timeout: 5000 });
+  await page.evaluate(() => document.querySelector('.md-preview')?.scrollIntoView({ block: 'center' }));
+  await page.waitForTimeout(200);
+  await page.screenshot({ path: resolve(out, 'chat-preview-html-zh-light.png') });
+
+  await theme('dark');
+  await one(`HTML 静态预览（深色）：\n\n${fenced('html', NICE_HTML)}`);
+  await frame();
+  await previewButton().click();
+  const darkFrame = await childFrame();
+  await darkFrame.waitForSelector('h1', { timeout: 5000 });
+  await page.evaluate(() => document.querySelector('.md-preview')?.scrollIntoView({ block: 'center' }));
+  await page.waitForTimeout(200);
+  await page.screenshot({ path: resolve(out, 'chat-preview-html-zh-dark.png') });
+
+  assert.deepEqual(offsite(), [], 'no request left the app throughout the proof');
   u.done();
   console.log(`ok: ${browser.version()}, screenshots in ${out}`);
 } finally { await browser.close(); }

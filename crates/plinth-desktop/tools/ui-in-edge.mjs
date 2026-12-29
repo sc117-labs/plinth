@@ -47,9 +47,10 @@ function backend({ running }) {
   };
 }
 
-export async function openUi({ channel = 'msedge', viewport = { width: 1280, height: 900 }, running = true, seed = null, seedArg = null, hash = '#/chat', touch = false } = {}) {
+export async function openUi({ channel = 'msedge', viewport = { width: 1280, height: 900 }, running = true, seed = null, seedArg = null, hash = '#/chat', touch = false, args = [] } = {}) {
   const require = createRequire(process.env.PLINTH_PLAYWRIGHT_FROM || resolve(design, 'mockups/package.json'));
-  const browser = await require('playwright-core').chromium.launch({ channel });
+  // args is only for a proof that needs a launch flag (for example to let page.route see an opaque sandboxed frame).
+  const browser = await require('playwright-core').chromium.launch({ channel, args });
   const csp = JSON.parse(readFileSync(resolve(here, '../tauri.conf.json'), 'utf8')).app.security.csp;
   const outside = [], blocked = [], errors = [];
   const page = await browser.newPage({ viewport, hasTouch: touch, isMobile: touch });

@@ -44,7 +44,7 @@ function colour(code, lang) {
   try { return hljs.highlight(code, { language: lang, ignoreIllegals: true }).value; } catch { return esc(code); }
 }
 
-const PREVIEW_LANGS = new Set(['mermaid', 'svg']);
+const PREVIEW_LANGS = new Set(['mermaid', 'svg', 'html']);
 
 function codeHtml(source, info, done = false) {
   const code = source.replace(/\n$/, '');

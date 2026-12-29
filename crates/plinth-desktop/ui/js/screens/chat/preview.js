@@ -1,14 +1,19 @@
-// Previews of `svg` and `mermaid` code blocks in a finished reply, shown below the block as a static picture.
+// Previews of `svg`, `mermaid` and `html` code blocks in a finished reply, shown below the block.
 //
 // The model's text never runs: an SVG is loaded in an <img> (static mode: no scripts, no external resources), and
 // Mermaid runs from the app's own pinned file with securityLevel 'strict'; its SVG output is shown the same way.
-// The Mermaid file is imported only when a mermaid preview is opened. No network is used; the data: URL is allowed by
-// the existing img-src of the app's content security policy.
+// An `html` block is rendered by the app's fixed runtime inside a sandboxed srcdoc iframe (sandbox="allow-scripts",
+// never allow-same-origin): the runtime builds a whitelisted DOM and applies CSS through CSSOM, so model scripts and
+// event attributes do not run and remote resources are not loaded. The Mermaid file is imported only when a mermaid
+// preview is opened. No network is used; data: URLs are allowed by the existing img-src of the app's CSP.
 import { t } from '../../i18n.js';
 
 /** Sources past these sizes are refused with a short reason instead of freezing the page. */
 const SVG_MAX = 500_000;
 const MERMAID_MAX = 50_000;
+const HTML_MAX = 200_000;
+const RUNTIME_PATH = '/js/screens/chat/preview-runtime.js';
+const cleanups = new WeakMap();
 const SVG_NS = 'http://www.w3.org/2000/svg';
 const MERMAID_FILE = './third-party/mermaid/mermaid.min.js';
 // System fonts that both the page's canvas measurement and the SVG-as-image document resolve the same way.
@@ -114,7 +119,10 @@ function renderMermaid(api, source) {
       theme: isDark() ? 'dark' : 'default',
       suppressErrorRendering: true,
       maxTextSize: MERMAID_MAX,
-      maxEdges: 5000,
+      // Mermaid's documented default is 500 edges. The pinned 13.0.0 bundle falls back to 5000 unless this is set,
+      // so keep the 500 limit here to avoid very large diagrams freezing the page; over it, Mermaid reports its
+      // "Edge limit exceeded" error, which the preview shows as the usual diagram syntax error.
+      maxEdges: 500,
       fontFamily: MERMAID_FONT,
     });
     const id = `plinth-diagram-${++mermaidSeq}`;
@@ -141,10 +149,10 @@ function errorBox(key, detail = '') {
   return box;
 }
 
-function note() {
+function note(key = 'chat.preview_static') {
   const p = document.createElement('p');
   p.className = 'md-preview-note';
-  p.textContent = t('chat.preview_static');
+  p.textContent = t(key);
   return p;
 }
 
@@ -187,20 +195,96 @@ function firstLine(error) {
   return collapse(text.split(/\r?\n/).map((s) => s.trim()).find(Boolean) || '', 220);
 }
 
+function randomChannel() {
+  const bytes = new Uint8Array(16);
+  if (globalThis.crypto?.getRandomValues) globalThis.crypto.getRandomValues(bytes);
+  else for (let i = 0; i < bytes.length; i++) bytes[i] = Math.floor(Math.random() * 256);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+function dispose(panel) {
+  const cleanup = cleanups.get(panel);
+  if (cleanup) { cleanups.delete(panel); cleanup(); }
+  panel?.remove();
+}
+
+function prepareHtml(source) {
+  if (!source.trim()) return { key: 'chat.preview_empty' };
+  if (source.length > HTML_MAX) return { key: 'chat.preview_html_too_large' };
+  return {};
+}
+
+/**
+ * Shows a static HTML preview in a sandboxed srcdoc frame. The frame's srcdoc is a fixed shell that loads only the
+ * app's own runtime script; the model's HTML is sent afterwards as a string with a random channel. The runtime
+ * builds the DOM from a whitelist, so model scripts never run and remote resources are never requested.
+ */
+function showHtml(panel, source) {
+  const channel = randomChannel();
+  const iframe = document.createElement('iframe');
+  iframe.className = 'md-preview-frame';
+  iframe.setAttribute('sandbox', 'allow-scripts');
+  iframe.setAttribute('referrerpolicy', 'no-referrer');
+  iframe.setAttribute('title', t('chat.preview_alt_html'));
+
+  let timer = null;
+  let sent = false;
+  const cleanup = () => {
+    if (timer) { clearTimeout(timer); timer = null; }
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') window.removeEventListener('message', onMessage);
+  };
+  const stop = () => { cleanup(); cleanups.delete(panel); };
+  const fail = (key = 'chat.preview_failed') => {
+    stop();
+    if (!panel.isConnected) return;
+    panel.textContent = '';
+    panel.append(errorBox(key));
+  };
+  const onMessage = (event) => {
+    if (!panel.isConnected) { stop(); return; }
+    if (event.source !== iframe.contentWindow) return;
+    const data = event.data;
+    if (!data || typeof data !== 'object' || data.channel !== channel) return;
+    if (data.type === 'ready') {
+      if (sent) return;
+      sent = true;
+      if (timer) { clearTimeout(timer); timer = null; }
+      try {
+        if (iframe.contentWindow) iframe.contentWindow.postMessage({ channel, html: source }, '*');
+      } catch {
+        fail();
+      }
+    } else if (data.type === 'done') {
+      stop();
+    } else if (data.type === 'error') {
+      fail(data.code === 'too_large' ? 'chat.preview_html_too_large' : 'chat.preview_failed');
+    }
+  };
+  cleanups.set(panel, stop);
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') window.addEventListener('message', onMessage);
+  timer = setTimeout(() => {
+    if (!panel.isConnected) { stop(); return; }
+    fail();
+  }, 8000);
+  if (timer && typeof timer.unref === 'function') timer.unref();
+  panel.append(iframe, note('chat.preview_html_note'));
+  iframe.srcdoc = `<!doctype html><meta charset="utf-8"><body><script src="${RUNTIME_PATH}?channel=${channel}"></script></body>`;
+}
+
 /** Expands or collapses the preview panel below the code block of `button`. */
 export async function togglePreview(button) {
   const block = button?.closest?.('.md-code');
   if (!block) return;
   const old = block.querySelector('.md-preview');
   if (button.getAttribute('aria-expanded') === 'true') {
-    old?.remove();
+    if (old) dispose(old);
     setButton(button, false);
     return;
   }
-  old?.remove();
+  if (old) dispose(old);
   setButton(button, true);
 
-  const kind = button.dataset.kind === 'mermaid' ? 'mermaid' : 'svg';
+  const kind = button.dataset.kind === 'mermaid' ? 'mermaid' : button.dataset.kind === 'html' ? 'html' : 'svg';
   const source = block.querySelector('code')?.textContent ?? '';
   const panel = document.createElement('div');
   panel.className = 'md-preview';
@@ -214,6 +298,13 @@ export async function togglePreview(button) {
     if (ready.key) { panel.append(errorBox(ready.key, ready.detail)); return; }
     const img = picture(ready.url, t('chat.preview_alt_svg'), () => showFailure(panel, 'chat.preview_failed'));
     panel.append(img, note());
+    return;
+  }
+
+  if (kind === 'html') {
+    const ready = prepareHtml(source);
+    if (ready.key) { panel.append(errorBox(ready.key)); return; }
+    showHtml(panel, source);
     return;
   }
 

@@ -85,10 +85,10 @@ test('a code block has its language, its colours and a button that copies the ex
   assert.equal(draw('```nosuch\na < b\n```').querySelector('code').textContent, 'a < b');
 });
 
-test('only svg and mermaid blocks get a preview button, and only once the reply is finished', async () => {
-  const m = draw(['```js', 'const a = 1;', '```', '', '```svg', '<svg viewBox="0 0 10 10"></svg>', '```', '', '```mermaid', 'flowchart TD', '  A --> B', '```'].join('\n'));
-  assert.equal(count(m, '[data-action="chat-preview"]'), 2);
-  assert.equal(count(m, '[data-action="chat-copy-code"]'), 3);
+test('only svg, mermaid and html blocks get a preview button, and only once the reply is finished', async () => {
+  const m = draw(['```js', 'const a = 1;', '```', '', '```svg', '<svg viewBox="0 0 10 10"></svg>', '```', '', '```mermaid', 'flowchart TD', '  A --> B', '```', '', '```html', '<p>hi</p>', '```'].join('\n'));
+  assert.equal(count(m, '[data-action="chat-preview"]'), 3);
+  assert.equal(count(m, '[data-action="chat-copy-code"]'), 4);
   assert.equal(m.querySelector('[data-action="chat-preview"]').getAttribute('aria-expanded'), 'false');
   const s = await stream();
   s.say('```mermaid\nflowchart TD\n  A[开始] --> B[结束]\n```');
@@ -126,6 +126,45 @@ test('a preview opens and closes below the block; a huge diagram keeps its sourc
   const fail = huge.querySelector('.md-preview');
   assert.ok(fail.querySelector('.md-preview-error'));
   assert.match(fail.textContent, /Too large to preview/);
+  assert.equal(huge.querySelector('code').textContent, big);
+  assert.ok(huge.querySelector('[data-action="chat-copy-code"]'));
+});
+
+test('an html preview opens in a sandboxed srcdoc frame and closes again; a too-large page keeps its source', async () => {
+  const html = '<!doctype html><style>.a{color:red}</style><p class="a">你好</p><script>window.pwn=1</script>';
+  const m = draw('```html\n' + html + '\n```');
+  const block = m.querySelector('.md-code'), btn = block.querySelector('[data-action="chat-preview"]');
+  assert.equal(btn.dataset.kind, 'html');
+  await chat.actions['chat-preview'](btn);
+  const panel = block.querySelector('.md-preview');
+  assert.ok(panel, 'the panel is under the code block');
+  assert.equal(panel.dataset.kind, 'html');
+  const iframe = panel.querySelector('iframe');
+  assert.ok(iframe, 'the preview is a sandboxed iframe');
+  assert.equal(iframe.getAttribute('sandbox'), 'allow-scripts', 'scripts only, never allow-same-origin');
+  assert.notEqual(iframe.getAttribute('sandbox').includes('allow-same-origin'), true);
+  assert.equal(iframe.getAttribute('referrerpolicy'), 'no-referrer');
+  assert.equal(iframe.getAttribute('title'), 'HTML preview');
+  const srcdoc = iframe.getAttribute('srcdoc') || iframe.srcdoc;
+  assert.match(srcdoc, /^<!doctype html>/);
+  assert.match(srcdoc, /src="\/js\/screens\/chat\/preview-runtime\.js\?channel=[a-f0-9]{32}"/);
+  assert.doesNotMatch(srcdoc, /window\.pwn|<style>|<p/, 'the model html is not put into srcdoc');
+  assert.match(panel.textContent, /Static preview: scripts do not run and remote images and resources do not load/);
+  assert.equal(btn.getAttribute('aria-expanded'), 'true');
+  assert.equal(btn.querySelector('span').textContent, 'Hide preview');
+  await chat.actions['chat-preview'](btn);
+  assert.equal(block.querySelector('.md-preview'), null);
+  assert.equal(btn.getAttribute('aria-expanded'), 'false');
+  assert.equal(block.querySelector('code').textContent, html, 'the source is unchanged');
+
+  const big = '<p>' + 'x'.repeat(200_010) + '</p>';
+  const huge = draw('```html\n' + big + '\n```');
+  const hugeBtn = huge.querySelector('[data-action="chat-preview"]');
+  await chat.actions['chat-preview'](hugeBtn);
+  const fail = huge.querySelector('.md-preview');
+  assert.ok(fail.querySelector('.md-preview-error'));
+  assert.match(fail.textContent, /Too large to preview/);
+  assert.equal(fail.querySelector('iframe'), null, 'no frame is made for an oversized page');
   assert.equal(huge.querySelector('code').textContent, big);
   assert.ok(huge.querySelector('[data-action="chat-copy-code"]'));
 });
