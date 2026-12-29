@@ -417,6 +417,10 @@ fn messages(store: &ChatStore, path: &RequestPath, own: &Own) -> plinth_chatstor
     let system = own.system(path.summary.as_ref().map(|s| s.content.as_str()));
     let mut out: Vec<Value> = system.iter().map(|text| json!({ "role": "system", "content": text })).collect();
     for m in &path.messages {
+        // 不带工具的请求仍和以前一样：只有工具调用、没有正文的助手消息不进请求。
+        if m.role == Role::Assistant && m.content.trim().is_empty() {
+            continue;
+        }
         let mut v = json!({ "role": m.role.as_str(), "content": m.content });
         let files = m.files.iter().filter(|f| !attachments::is_kept(&f.mime)).map(|f| attachment(store, f)).collect::<plinth_chatstore::Result<Vec<_>>>()?;
         if !files.is_empty() {

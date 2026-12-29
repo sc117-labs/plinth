@@ -429,9 +429,11 @@ pub struct Message {
 
 impl Message {
     /// Whether a later request may carry this message: not when it was refused, is still being written, or is a reply without
-    /// text. A stopped, failed or interrupted reply with text is carried, because the user sees it and talks on from it.
+    /// text and without tool calls. A stopped, failed or interrupted reply with text is carried, because the user sees it and
+    /// talks on from it; a reply that only called tools is carried too, so the tool records and their results stay in the
+    /// history the next request is rebuilt from.
     pub fn is_sent(&self) -> bool {
-        !matches!(self.status, Status::Refused | Status::Generating) && (self.role == Role::User || !self.content.trim().is_empty())
+        !matches!(self.status, Status::Refused | Status::Generating) && (self.role == Role::User || !self.content.trim().is_empty() || !self.tools.is_empty())
     }
 }
 

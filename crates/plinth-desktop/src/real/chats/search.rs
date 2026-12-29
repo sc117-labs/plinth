@@ -63,11 +63,6 @@ impl Provider {
     }
 }
 
-/// The secret slot of one provider's key, as `api.md` names it.
-pub(super) fn slot(provider: Provider) -> String {
-    format!("chat_search_key_{}", provider.as_str())
-}
-
 /// A saved provider and its key. No `Debug`, so it cannot be printed by accident.
 #[derive(Clone)]
 pub(super) struct Config {

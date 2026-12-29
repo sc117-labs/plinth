@@ -1037,3 +1037,36 @@ async fn imported_messages_drop_opaque_fields_but_fresh_replies_keep_theirs() {
     finish(&mut conn, "stop", None).await;
     rig.done(&t3["request"]).await;
 }
+
+#[tokio::test]
+async fn a_tool_only_reply_is_carried_in_later_history() {
+    let (mut rig, model, search) = (rig(), Server::new().await, Server::new().await);
+    rig.use_service(format!("http://{}", model.addr));
+    rig.search_key("brave", SEARCH_KEY).await;
+    rig.search_at(&format!("http://{}", search.addr));
+    let (id, version) = rig.create_tools(pick(None), true).await;
+    let t = rig.send(id, None, version, "q").await;
+    let mut conn = model.next().await;
+    conn.begin().await;
+    // 模型只调工具，没有正文；停在确认框
+    delta(&mut conn, json!({ "tool_calls": [{ "index": 0, "id": "only", "function": { "name": "web_search", "arguments": "{\"query\":\"a\"}" } }] })).await;
+    finish(&mut conn, "tool_calls", None).await;
+    assert_eq!(rig.tool_event().await["call"]["status"], "awaiting");
+    rig.app.chats.stop(t["request"].as_str().unwrap());
+    assert_eq!(rig.tool_event().await["call"]["status"], "stopped");
+    let done = rig.done(&t["request"]).await;
+    assert_eq!(done["status"], "stopped");
+    assert!(done["version"].is_i64());
+    // 下一句：只有工具调用的助手消息仍在历史里，带一条“没有执行”
+    let t2 = rig.send(id, Some(t["reply"].as_i64().unwrap()), done["version"].as_i64().unwrap(), "next").await;
+    let mut conn = model.next().await;
+    let messages = conn.body["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 4, "{messages:?}");
+    assert_eq!((&messages[1]["role"], &messages[1]["content"], &messages[1]["tool_calls"][0]["id"]), (&json!("assistant"), &json!(""), &json!("only")));
+    assert_eq!(messages[2], json!({ "role": "tool", "tool_call_id": "only", "content": "这次调用没有执行：用户停止了回答。" }));
+    conn.begin().await;
+    delta(&mut conn, json!({ "content": "ok" })).await;
+    finish(&mut conn, "stop", None).await;
+    rig.done(&t2["request"]).await;
+    search.nobody_comes().await;
+}
