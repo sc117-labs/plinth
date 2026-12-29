@@ -580,3 +580,38 @@ async fn stopping_a_pi_turn_cancels_an_upstream_request_still_waiting_for_header
     stalled.await.unwrap();
     rig.app.chats.close(Leaving::Quit).await;
 }
+
+
+#[tokio::test]
+async fn applying_an_assistant_template_preserves_pi_mode_and_workspace_until_explicitly_changed() {
+    let rig = rig();
+    let server = Server::new().await;
+    rig.run_local(&server, "llama_cpp");
+    let ws = workspace(&rig, "ws-assistant");
+    let (id, _) = create_pi(&rig, &ws, Some("old prompt"), None).await;
+    // An assistant template carries only prompt, params and assistant: mode/workspace must survive.
+    cmds::set_settings(
+        &rig.app,
+        id,
+        json!({ "system_prompt": "assistant prompt", "params": { "temperature": 0.2 }, "assistant": { "id": "a", "name": "n" } }),
+    )
+    .await
+    .unwrap();
+    let saved = cmds::get(&rig.app, id).await.unwrap()["conversation"]["settings"].clone();
+    assert_eq!(saved["mode"], "pi", "{saved}");
+    assert_eq!(saved["workspace"], json!(ws.to_string_lossy()), "{saved}");
+    assert_eq!(saved["system_prompt"], "assistant prompt");
+    assert_eq!(saved["assistant"]["id"], "a");
+    // Explicit values still switch back to chat and clear the workspace.
+    cmds::set_settings(&rig.app, id, json!({ "system_prompt": "chat", "params": {}, "mode": "chat", "workspace": null })).await.unwrap();
+    let saved = cmds::get(&rig.app, id).await.unwrap()["conversation"]["settings"].clone();
+    assert!(saved.get("mode").is_none(), "{saved}");
+    assert!(saved.get("workspace").is_none(), "{saved}");
+    let own = Own::read(&saved);
+    assert_eq!(own.mode(), ChatMode::Chat);
+    assert!(own.workspace().is_none());
+    // Unknown fields are still refused with a coded error.
+    let err = cmds::set_settings(&rig.app, id, json!({ "tempratur": 1 })).await.err().expect("bad settings refused");
+    assert_eq!(err.code, Code::ChatNotAccepted);
+    rig.app.chats.close(Leaving::Quit).await;
+}

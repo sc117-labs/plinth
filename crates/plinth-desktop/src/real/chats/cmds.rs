@@ -308,15 +308,37 @@ pub(super) async fn set_target(app: &App, id: ConversationId, pick: Pick) -> Res
 #[serde(deny_unknown_fields)]
 pub struct SettingsReq {
     id: ConversationId,
-    settings: Own,
+    /// The option fields plus, when a caller sends them, the executor mode and workspace. Kept raw so fields an
+    /// assistant template omits (mode, workspace) preserve what the conversation already had instead of switching it
+    /// back to ordinary chat.
+    settings: Value,
 }
 
 /// The system prompt and the parameters of the next requests, as a whole. A reply that is being written is not changed by it.
 #[tauri::command]
 pub async fn chats_set_settings(view: Webview, app: A<'_>, req: SettingsReq) -> R<Value> {
     from_page(&view)?;
-    let store = app.chats.of(req.id).await.map_err(plain)?;
-    let version = ask(&store, move |s| s.set_settings(req.id, &req.settings.json())).await.map_err(plain)?;
+    set_settings(app.inner(), req.id, req.settings).await.map_err(plain)
+}
+
+pub(super) async fn set_settings(app: &App, id: ConversationId, settings: Value) -> Result<Value, Coded> {
+    let own: Own = serde_json::from_value(settings.clone()).map_err(|_| coded(Code::ChatNotAccepted, &[("detail", json!("the chat settings could not be read"))]))?;
+    let present = settings.as_object().cloned().ok_or_else(|| coded(Code::ChatNotAccepted, &[("detail", json!("the chat settings are not an object"))]))?;
+    let store = app.chats.of(id).await?;
+    let current = ask(&store, move |s| s.get(id)).await?.settings;
+    let mut next = own.json();
+    let out = next.as_object_mut().expect("Own::json is an object");
+    if !present.contains_key("mode") {
+        if let Some(mode) = current.get("mode") {
+            out.insert("mode".into(), mode.clone());
+        }
+    }
+    if !present.contains_key("workspace") {
+        if let Some(workspace) = current.get("workspace") {
+            out.insert("workspace".into(), workspace.clone());
+        }
+    }
+    let version = ask(&store, move |s| s.set_settings(id, &next)).await?;
     Ok(json!({ "version": version }))
 }
 
