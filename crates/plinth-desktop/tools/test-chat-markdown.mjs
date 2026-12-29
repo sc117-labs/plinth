@@ -85,6 +85,51 @@ test('a code block has its language, its colours and a button that copies the ex
   assert.equal(draw('```nosuch\na < b\n```').querySelector('code').textContent, 'a < b');
 });
 
+test('only svg and mermaid blocks get a preview button, and only once the reply is finished', async () => {
+  const m = draw(['```js', 'const a = 1;', '```', '', '```svg', '<svg viewBox="0 0 10 10"></svg>', '```', '', '```mermaid', 'flowchart TD', '  A --> B', '```'].join('\n'));
+  assert.equal(count(m, '[data-action="chat-preview"]'), 2);
+  assert.equal(count(m, '[data-action="chat-copy-code"]'), 3);
+  assert.equal(m.querySelector('[data-action="chat-preview"]').getAttribute('aria-expanded'), 'false');
+  const s = await stream();
+  s.say('```mermaid\nflowchart TD\n  A[开始] --> B[结束]\n```');
+  assert.equal(count(s.md(), '[data-action="chat-preview"]'), 0, 'no preview button while streaming');
+  s.end();
+  assert.equal(count(s.md(), '[data-action="chat-preview"]'), 1, 'the button appears when the reply ends');
+});
+
+test('a preview opens and closes below the block; a huge diagram keeps its source and says why', async () => {
+  const svg = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 10"><text x="1" y="8">中文</text></svg>';
+  const m = draw('```svg\n' + svg + '\n```');
+  const block = m.querySelector('.md-code'), btn = block.querySelector('[data-action="chat-preview"]');
+  await chat.actions['chat-preview'](btn);
+  const panel = block.querySelector('.md-preview');
+  assert.ok(panel, 'the panel is under the code block');
+  assert.equal(panel.dataset.kind, 'svg');
+  const img = panel.querySelector('img');
+  assert.equal(img.getAttribute('alt'), 'SVG preview');
+  assert.equal(Buffer.from(img.getAttribute('src').split(',')[1], 'base64').toString('utf8'), svg);
+  assert.equal(btn.getAttribute('aria-expanded'), 'true');
+  assert.equal(btn.querySelector('span').textContent, 'Hide preview');
+  assert.match(panel.textContent, /scripts do not run/);
+  await chat.actions['chat-preview'](btn);
+  assert.equal(block.querySelector('.md-preview'), null);
+  assert.equal(btn.getAttribute('aria-expanded'), 'false');
+  assert.equal(btn.querySelector('span').textContent, 'Preview');
+  assert.equal(block.querySelector('code').textContent, svg);
+  assert.ok(block.querySelector('[data-action="chat-copy-code"]'));
+
+  const big = 'flowchart TD\n' + '  A[x] --> B[y]\n'.repeat(4000);
+  assert.ok(big.length > 50_000);
+  const huge = draw('```mermaid\n' + big + '\n```');
+  const hugeBtn = huge.querySelector('[data-action="chat-preview"]');
+  await chat.actions['chat-preview'](hugeBtn);
+  const fail = huge.querySelector('.md-preview');
+  assert.ok(fail.querySelector('.md-preview-error'));
+  assert.match(fail.textContent, /Too large to preview/);
+  assert.equal(huge.querySelector('code').textContent, big);
+  assert.ok(huge.querySelector('[data-action="chat-copy-code"]'));
+});
+
 test('a very long line stays one line in its own scrolling box', () => {
   const line = '长x'.repeat(10_000);
   assert.equal(draw(`\`\`\`\n${line}\n\`\`\``).querySelector('pre')?.textContent, line);

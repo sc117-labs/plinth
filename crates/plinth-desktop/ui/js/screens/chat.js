@@ -29,6 +29,7 @@ import * as assistants from './chat/assistants.js';
 import * as library from './chat/library.js';
 import * as snippets from './chat/snippets.js';
 import * as docs from './chat/docs.js';
+import * as preview from './chat/preview.js';
 import { fillCovers } from './chat/covers.js';
 
 const el = () => $('[data-view=chat]');
@@ -1052,6 +1053,7 @@ export const actions = {
   ...library.actions,
   ...snippets.actions,
   ...docs.actions,
+  ...preview.actions,
   async 'chat-doc-again'(b) {
     const c = S.chat, a = messageOf(b)?.attachments?.find((x) => x.hash === b.dataset.hash);
     if (!a) return;

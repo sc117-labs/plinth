@@ -25,13 +25,17 @@ four packages really carry no license file) is done: they really do not, and the
 
 ## Chat page libraries
 
-The chat page draws a model's reply with three pinned JavaScript libraries: markdown-it (MIT), highlight.js (BSD-3-Clause) and
-Temml (MIT). The files are in `crates/plinth-desktop/ui/js/screens/chat/third-party/`, with their licenses, and its `README.md`
-gives the version, source and SHA-256 of each. They are in the notices, Part 2 and Part 3.
+The chat page draws a model's reply with four pinned JavaScript libraries: markdown-it (MIT), highlight.js (BSD-3-Clause),
+Temml (MIT) and Mermaid (MIT). The files are in `crates/plinth-desktop/ui/js/screens/chat/third-party/`, with their licenses, and
+their `README.md` gives the version, source and SHA-256 of each. They are in the notices, Part 2 and Part 3.
 
 It reads PDF files with pdf.js (Apache-2.0), pinned in the same folder. With it come two picture decoders in plain JavaScript (from PDFium,
 BSD-3-Clause, and OpenJPEG, BSD-2-Clause), Adobe's character maps (BSD-3-Clause) and PDFium's fonts (BSD-3-Clause). The Liberation
 fonts of that package are left out, because they are under the GPL.
+
+It draws flowchart and sequence code blocks with Mermaid 13.0.0 (MIT), pinned beside the other libraries and loaded only when a preview
+is opened. The package bundles third-party parts, mostly d3-sankey under BSD-3-Clause; its LICENSE and THIRD_PARTY_NOTICES travel with
+`mermaid.min.js`. The generated SVG is shown as a `data:image/svg+xml` picture, so model-written scripts do not run and no network is used.
 
 ## Bundled Linux libraries
 

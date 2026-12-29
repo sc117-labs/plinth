@@ -99,6 +99,10 @@ lines.push('the character maps of Adobe and the fonts of PDFium');
 lines.push('    license: Apache-2.0; decoders BSD-3-Clause, BSD-2-Clause and Apache-2.0; character maps and fonts BSD-3-Clause (texts below)');
 lines.push('    source:  https://github.com/mozilla/pdf.js');
 lines.push('');
+lines.push('Mermaid 13.0.0 (draws the mermaid diagrams of a chat reply as SVG pictures; loaded on demand)');
+lines.push('    license: MIT; bundled third-party notices (d3-sankey and others) below');
+lines.push('    source:  https://github.com/mermaid-js/mermaid');
+lines.push('');
 lines.push('The rest of the user interface itself (HTML, CSS, JavaScript, icons) is written for Plinth and has no other third-party JavaScript.');
 lines.push('');
 const ofl = norm(readFileSync(join(here, '..', 'ui', 'fonts', 'OFL.txt'), 'utf8'));
@@ -113,6 +117,7 @@ lines.push(lobeMit);
 lines.push('');
 const chatLibs = join(here, '..', 'ui', 'js', 'screens', 'chat', 'third-party');
 for (const [name, file] of [['markdown-it', 'markdown-it/LICENSE'], ['the packages inside markdown-it', 'markdown-it/LICENSE-bundled.txt'], ['highlight.js', 'highlight/LICENSE'], ['Temml', 'temml/LICENSE'],
+  ['Mermaid', 'mermaid/LICENSE'], ['the third-party parts bundled into Mermaid', 'mermaid/THIRD_PARTY_NOTICES'],
   ['pdf.js', 'pdfjs/LICENSE'], ...['JBIG2', 'PDFJS_JBIG2', 'OPENJPEG', 'PDFJS_OPENJPEG'].map((n) => [`the picture decoders of pdf.js (${n})`, `pdfjs/decoders/LICENSE_${n}`]), ['the character maps of pdf.js', 'pdfjs/cmaps/LICENSE'], ['the fonts of pdf.js', 'pdfjs/fonts/LICENSE_FOXIT']]) {
   lines.push(`--- License text, as shipped with ${name} (chat page) ---\n`);
   lines.push(norm(readFileSync(join(chatLibs, file), 'utf8')));

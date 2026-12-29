@@ -19,6 +19,7 @@ checks every file here against the SHA-256 in the table, so an edited or swapped
 | `pdfjs/decoders/openjpeg_nowasm_fallback.js` | pdfjs-dist 6.5.438, `wasm/openjpeg_nowasm_fallback.js` | 338458 | `2855f1590e7fd7abbbf204cd13a5c09d30c92fe2c9313fb72b64aa763fe8b4f3` |
 | `pdfjs/cmaps/*.bcmap` | pdfjs-dist 6.5.438, `cmaps/`, 168 files | 1165667 | `23e8773cd40806cda110ca65ea38c7634a48038b701118a7827a2b1aeefa760a` |
 | `pdfjs/fonts/*.pfb` | pdfjs-dist 6.5.438, `standard_fonts/`, 10 files | 200615 | `45e4810ad7be294edced1cf7ad032ae171962dc8cf5719d6ca0345471365faf7` |
+| `mermaid/mermaid.min.js` | mermaid 13.0.0, `dist/mermaid.min.js` | 2661855 | `bf855332d909c8a5ec994c173e012110dea009ff1fc5d562cd736a76d4971bc5` |
 
 The hash of a folder is that of a text with one line for each file, in order of the names: the name, a space, its SHA-256.
 
@@ -28,6 +29,12 @@ Two differences from the packages:
 - `temml.min.mjs` has one line added at its end, `export default temml;`: the package publishes its minified build as a classic
   script. The hash above is of the file without that line. The font `Temml.woff2` that the CSS names is not shipped;
   `css/chat-markdown.css` uses the system's math font instead.
+
+Mermaid draws `mermaid` code blocks (`../preview.js`). Its single classic-script file is loaded on demand with a dynamic import;
+the bundle runs in the page (allowed by `script-src 'self'`) and is called with `securityLevel: 'strict'`. Its output is
+shown as a `data:image/svg+xml` picture, like an `svg` code block, so no script of the diagram runs. The package's
+`LICENSE` and `THIRD_PARTY_NOTICES` (the notices bundled into `mermaid.min.js`, including d3-sankey and other third-party
+parts) are shipped beside it.
 
 pdf.js reads PDF files (`../pdf.js`). What is not taken from its package, and why:
 
@@ -44,6 +51,7 @@ pdf.js reads PDF files (`../pdf.js`). What is not taken from its package, and wh
 | @highlightjs/cdn-assets 11.13.0 | BSD-3-Clause (`highlight/LICENSE`) | <https://github.com/highlightjs/highlight.js> | sha512-MLjGCvvXhQmBPuCFA0UWl7FGwL8mAsHASG6XJ2PdEq2ZGy/bVwEZRejnUIWzvfbtxUFR0ULNYU0jaw6pHjYJPg== |
 | temml 0.14.1 | MIT (`temml/LICENSE`) | <https://github.com/ronkok/Temml> | sha512-g4mi74qfAvLPLxI6QRnIIxOVhy3q7cZPMrXFWyh0JOVM47yYWpz5zd7n+Sk+aPDEue/t9rvSnxSW7KKvYPJHRg== |
 | pdfjs-dist 6.5.438 | Apache-2.0 (`pdfjs/LICENSE`); decoders: BSD-3-Clause, BSD-2-Clause and Apache-2.0 (`pdfjs/decoders/LICENSE*`); character maps: BSD-3-Clause, Adobe (`pdfjs/cmaps/LICENSE`); fonts: BSD-3-Clause, PDFium (`pdfjs/fonts/LICENSE_FOXIT`) | <https://github.com/mozilla/pdf.js> | sha512-vg8Pw1x+AFKy4AMDvhuWl5cOYV8d698UoEANoFFhc79hqXDnZQqnOXoxw3HG907WHOg1JYOvLhP756boddFxpA== |
+| mermaid 13.0.0 | MIT (`mermaid/LICENSE`); bundled third-party notices: `mermaid/THIRD_PARTY_NOTICES` (d3-sankey BSD-3-Clause and others) | <https://github.com/mermaid-js/mermaid> | sha512-0Uk8PJOpT+swi1Pl+tuja0rpeBFNpC8KXNQwFqyBvggxR3ywmM6fA4JJDSJCTjFvPHSjlly7dsuedjHZR4GGIQ== |
 
 To update one: `npm pack <package>@<version>` in an empty folder, copy the file named above, and change its row here. The same
 libraries are named in `licenses/THIRD-PARTY-NOTICES.txt` (written by `tools/gen-notices.mjs`).

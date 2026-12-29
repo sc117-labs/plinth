@@ -44,14 +44,22 @@ function colour(code, lang) {
   try { return hljs.highlight(code, { language: lang, ignoreIllegals: true }).value; } catch { return esc(code); }
 }
 
-function codeHtml(source, info) {
+const PREVIEW_LANGS = new Set(['mermaid', 'svg']);
+
+function codeHtml(source, info, done = false) {
   const code = source.replace(/\n$/, '');
   const lang = String(info || '').trim().split(/\s+/)[0].slice(0, 40);
   const known = lang && code.length <= CODE_COLOUR_MAX && hljs.getLanguage(lang);
   const body = known ? colour(code, lang) : esc(code);
   const label = lang || t('chat.code_plain');
+  const kind = lang.toLowerCase();
+  // a preview is offered only for a finished reply: a streaming block has no button to redraw
+  const preview = done && PREVIEW_LANGS.has(kind)
+    ? `<button type="button" class="btn btn-ghost sm" data-action="chat-preview" data-kind="${kind}" aria-expanded="false" title="${ta('chat.preview')}">${ico('eye', true)}<span>${t('chat.preview')}</span></button>`
+    : '';
+  const copy = `<button type="button" class="btn btn-ghost sm" data-action="chat-copy-code" title="${ta('chat.copy_code')}">${ico('copy', true)}<span>${t('common.copy')}</span></button>`;
   return `<div class="md-code"><div class="md-code-head"><span class="md-lang">${esc(label)}</span>`
-    + `<button type="button" class="btn btn-ghost sm" data-action="chat-copy-code" title="${ta('chat.copy_code')}">${ico('copy', true)}<span>${t('common.copy')}</span></button></div>`
+    + `<span class="md-code-acts">${preview}${copy}</span></div>`
     + `<pre tabindex="0" role="group" aria-label="${esc(label)}"><code>${body}</code></pre></div>`;
 }
 
@@ -223,7 +231,7 @@ R.task = (tokens, i) => {
   const { done } = tokens[i].meta;
   return `<span class="md-box${done ? ' on' : ''}" role="img" aria-label="${ta(done ? 'chat.task_done' : 'chat.task_open')}">${done ? ico('check', true) : ''}</span>`;
 };
-R.fence = (tokens, i) => codeHtml(tokens[i].content, tokens[i].info);
+R.fence = (tokens, i, options, env) => codeHtml(tokens[i].content, tokens[i].info, !env?.live);
 R.code_block = (tokens, i) => codeHtml(tokens[i].content, '');
 R.code_inline = (tokens, i) => `<code>${esc(tokens[i].content)}</code>`;
 R.link_open = (tokens, i) => linkOpen(tokens[i].attrGet('href') || '');

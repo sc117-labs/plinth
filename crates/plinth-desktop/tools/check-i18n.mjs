@@ -58,7 +58,11 @@ for (const k of zk) {
 }
 
 /* ---------- 1. CJK literals in the code ---------- */
-const walk = (d) => readdirSync(d).flatMap((n) => { const p = join(d, n); return statSync(p).isDirectory() ? walk(p) : /\.(js|html)$/.test(n) ? [p] : []; });
+// Vendored libraries are pinned upstream files, not UI code: their strings are not catalog keys (see chat/third-party/README.md).
+const walk = (d) => readdirSync(d).flatMap((n) => {
+  const p = join(d, n);
+  return statSync(p).isDirectory() ? (n === 'third-party' ? [] : walk(p)) : /\.(js|html)$/.test(n) ? [p] : [];
+});
 const files = walk(join(ui, 'js')).concat(join(ui, 'index.html'));
 
 /** The source with comments blanked out (string, template and regex literals are kept). */
