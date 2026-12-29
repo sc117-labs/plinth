@@ -56,8 +56,13 @@ cargo test -p plinth-cli      --lib      # the command line
 cargo test -p plinth-chatstore --lib     # saved conversations
 ```
 
-The commands are the same on Windows and Linux. Some `plinth-engines` tests start a stand-in engine that `--lib` does not
-build, so build it first: `cargo build -p plinth-engines --bin plinth_fake_engine`.
+The commands are the same on Windows and Linux. Some `plinth-engines` unit tests start the stand-in engine
+`plinth_fake_engine`, and one runs the `fake_engine` example; `--lib` builds neither, so build both first:
+
+```powershell
+cargo build -p plinth-engines --bin plinth_fake_engine
+cargo build -p plinth-engines --example fake_engine
+```
 
 Do not run the whole workspace before every change: the desktop crate alone pulls in about 500
 crates. `cargo test --workspace` is for a release build, not for a pull request.

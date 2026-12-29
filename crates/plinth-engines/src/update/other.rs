@@ -3122,7 +3122,7 @@ mod tests {
             .skip(1)
             .map(|a| a.join("examples").join(name))
             .find(|p| p.is_file())
-            .expect("the fake_engine example is built beside the tests (cargo test -p plinth-engines builds examples)");
+            .expect("the fake_engine example is missing above the test binary: run `cargo build -p plinth-engines --example fake_engine` first");
         let t = tempfile::tempdir().unwrap();
         let (code, out) = run_probe(&exe, &["-c", "print(PYTHONDONTWRITEBYTECODE)"], &[], t.path(), "env").unwrap();
         assert_eq!(code, 0);
