@@ -1198,7 +1198,10 @@ export const actions = {
   'chat-compact': asks(() => chats.compact(S.chat)),
   'chat-tools-off-retry': asks(async () => {
     const c = S.chat;
-    if (c.tools?.search) await chats.setTools(c, { search: false, mcp: c.tools.mcp || [] });
+    if (c.tools?.search) {
+      const ok = await chats.setTools(c, { search: false, mcp: c.tools.mcp || [] });
+      if (!ok) return false;
+    }
     return chats.again(c);
   }),
   'chat-stop'() { chats.stop(S.chat); },

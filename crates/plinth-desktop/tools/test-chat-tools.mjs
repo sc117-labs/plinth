@@ -349,3 +349,51 @@ test('a turn waits for a tool choice that is still being saved', async () => {
   assert.equal(h.calls('chats_send').length, 1, 'the turn starts once the choice is saved');
   assert.equal(h.fake.conversations.get(c.id).tools.search, false, 'the backend has the choice the page showed');
 });
+
+test('a send waiting for a failed tool save is not sent, keeps the draft and shows the saved choice', async () => {
+  const h = await chatPage();
+  h.fake.search = { provider: 'brave', key: 'BSA-key-0123456789' };
+  await h.open([['q', 'a']], { tools: { search: true, mcp: [] } });
+  let reject;
+  h.fake.chats_set_tools = () => new Promise((_, r) => { reject = () => r(h.fake.error('chat_store_busy', { code: 5 })); });
+  const saving = h.chats.setTools(h.S.chat, { search: false, mcp: [] });
+  h.type('wait for save');
+  const sending = h.chat.actions['chat-send'](h.$('#chat-send'));
+  await h.settle();
+  assert.equal(h.calls('chats_send').length, 0, 'nothing is sent while the choice is saving');
+  assert.equal(typeof reject, 'function');
+  reject();
+  assert.equal(await saving, false);
+  await sending;
+  await h.settle();
+  assert.equal(h.calls('chats_send').length, 0, 'a send waiting for a failed save does not go out with the tools the user turned off');
+  assert.equal(h.S.chat.draft, 'wait for save', 'the words are back in the composer');
+  assert.equal(h.S.chat.tools.search, true, 'the choice is back to what is saved');
+  assert.equal(h.S.chat.error?.code, 'chat_store_busy');
+  assert.ok(h.$('#chat-part-notes').textContent.trim().length > 0, 'the failure is said above the composer');
+  await h.act('chat-tools-open');
+  assert.equal(h.$('#chat-tools-search').checked, true, 'the menu shows search on, the saved choice');
+});
+
+test('several failed toggles in a row leave the menu showing what is actually saved', async () => {
+  const h = await chatPage();
+  h.fake.search = { provider: 'brave', key: 'BSA-key-0123456789' };
+  const c = await h.open([['q', 'a']], { tools: { search: true, mcp: [] } });
+  const reject = [];
+  h.fake.chats_set_tools = () => new Promise((_, r) => { reject.push(() => r(h.fake.error('chat_store_busy', { code: 5 }))); });
+  const p1 = h.chats.setTools(h.S.chat, { search: false, mcp: [] });
+  const p2 = h.chats.setTools(h.S.chat, { search: true, mcp: [] });
+  await h.settle();
+  assert.equal(reject.length, 1, 'the second save waits for the first');
+  reject.shift()();
+  await h.settle();
+  assert.equal(reject.length, 1, 'the second save is sent after the first failed');
+  reject.shift()();
+  await h.settle();
+  assert.equal(await p1, false);
+  assert.equal(await p2, false);
+  assert.equal(h.S.chat.tools.search, true, 'the page falls back to the saved choice, not the last failed toggle');
+  assert.equal(h.fake.conversations.get(c.id).tools.search, true, 'the backend still has search on');
+  await h.act('chat-tools-open');
+  assert.equal(h.$('#chat-tools-search').checked, true, 'the menu shows what is actually saved');
+});

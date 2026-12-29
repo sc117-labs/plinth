@@ -28,8 +28,12 @@ export const blank = (temporary = false) => ({
   loading: null, loaded: true, from: null, doing: null, editing: null, edits: new Map(),
   pick: null, pinned: null, began: null, choices: 0, choosing: null, want: null, launchError: null,
   settings: null, settingsError: null, configuring: null,
-  tools: { search: false, mcp: [] }, grants: [], toolsSaving: 0,
+  tools: { search: false, mcp: [] }, toolsSaved: { search: false, mcp: [] }, grants: [], toolsSaving: 0,
 });
+
+/** A tool choice as the page keeps it and compares it by value. */
+const cloneTools = (tools) => ({ search: !!tools?.search, mcp: Array.isArray(tools?.mcp) ? [...tools.mcp] : [] });
+const sameTools = (a, b) => !!a && !!b && !!a.search === !!b.search && JSON.stringify(a.mcp || []) === JSON.stringify(b.mcp || []);
 
 export const list = { items: [], next: null, loading: false, error: null, loaded: false };
 /** The temporary ones. The backend does not list them, so they are listed here for as long as the window lives. */
@@ -118,7 +122,9 @@ function show(v, answer) {
   v.temporary = !!v.meta.temporary;
   v.version = v.meta.version;
   v.summary = answer.summary;
-  if (!v.toolsSaving) v.tools = answer.tools ? { search: !!answer.tools.search, mcp: [...(answer.tools.mcp || [])] } : { search: false, mcp: [] };
+  // what the backend says is saved; while a choice is still being saved the optimistic choice stays on the page
+  v.toolsSaved = cloneTools(answer.tools);
+  if (!v.toolsSaving) v.tools = cloneTools(v.toolsSaved);
   v.grants = Array.isArray(answer.grants) ? answer.grants.map((g) => ({ server: g.server, tool: g.tool })) : [];
   v.id = answer.running?.request ?? v.id;
   v.busy = !!answer.running && !waits;
@@ -180,10 +186,16 @@ async function alone(v, run, wait = false) {
     if (v.choosing && !await v.choosing) return false; // it would go where it was not meant to go
     await v.configuring;
     // a tool choice that is still being saved must be saved before the next turn begins: the backend reads the saved
-    // choice when the turn starts, and what the page shows is what must go out
-    await v.toolSave;
+    // choice when the turn starts, and what the page shows is what must go out. A choice whose save failed is not sent:
+    // the turn waits for the whole chain and starts only when the last save worked.
+    let toolsOk = true;
+    while (v.toolSave) {
+      const pending = v.toolSave;
+      toolsOk = await pending;
+      if (v.toolSave === pending) break;
+    }
     if (v.loadError && !wait && !v.gone) { await load(v); if (v.loadError) return false; }
-    return await run();
+    return await run(toolsOk);
   } finally {
     clearTimeout(slow);
     v.doing = null;
@@ -202,7 +214,7 @@ function goesTo(v) {
 function asking(v, run) {
   const to = goesTo(v);
   // options that are not saved, or are being changed now, are on the page and not in what the backend would send
-  return alone(v, () => (to != null && goesTo(v) === to && !taken(v) && !v.settingsError && !v.configuring ? run() : false));
+  return alone(v, (toolsOk) => (toolsOk && !v.toolSave && to != null && goesTo(v) === to && !taken(v) && !v.settingsError && !v.configuring ? run() : false));
 }
 const at = (v, id) => (id == null ? -1 : v.messages.findIndex((m) => m.id === id));
 
@@ -588,6 +600,7 @@ export async function send(v, text, files = [], typed = true, target = { kind: '
         if (unmade === v) unmade = blank();
         sent(v);
         Object.assign(v, { cid: c.id, meta: { ...c, settings }, version: c.version, made: true });
+        v.toolsSaved = cloneTools(v.tools);
         views.set(c.id, v);
         put(c);
         meant(target, c.target);
@@ -689,13 +702,12 @@ export function sendEdit(v, files = v.editing?.attachments) {
 /** Selects a conversation's tools. For a conversation that is not made yet the choice goes with `chats_create`; for an
  *  existing one it is saved at once. On failure the choice goes back and `v.error` says why. */
 export async function setTools(v, tools) {
-  const next = { search: !!tools?.search, mcp: Array.isArray(tools?.mcp) ? [...tools.mcp] : [] };
-  const before = v.tools || { search: false, mcp: [] };
-  if (before.search === next.search && JSON.stringify(before.mcp) === JSON.stringify(next.mcp)) return true;
+  const next = cloneTools(tools);
+  if (sameTools(v.tools, next)) return true;
   v.tools = next;
   v.error = null;
   changed();
-  if (v.cid == null) return true;
+  if (v.cid == null) { v.toolsSaved = cloneTools(next); return true; }
   v.toolsSaving = (v.toolsSaving || 0) + 1;
   // Saves are chained in order, and turn-starting actions (`alone`) wait for the chain: sending right after a toggle
   // must not start a turn with the choice the backend saved before it.
@@ -705,11 +717,14 @@ export async function setTools(v, tools) {
     try {
       const res = await api.chatsSetTools({ id: v.cid, tools: next });
       known(v, res.version);
-      if (v.tools === next && res.tools) v.tools = { search: !!res.tools.search, mcp: [...(res.tools.mcp || [])] };
+      const saved = res.tools ? cloneTools(res.tools) : cloneTools(next);
+      v.toolsSaved = saved;
+      if (sameTools(v.tools, next)) v.tools = cloneTools(saved);
       return true;
     } catch (e) {
-      if (v.tools === next) v.tools = before;
+      // show what is really saved: the last choice the backend confirmed, also after several failed toggles in a row
       v.error = coded(e);
+      if (sameTools(v.tools, next)) v.tools = cloneTools(v.toolsSaved);
       return false;
     } finally {
       v.toolsSaving = Math.max(0, (v.toolsSaving || 1) - 1);
