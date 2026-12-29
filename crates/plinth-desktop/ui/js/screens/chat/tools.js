@@ -79,6 +79,8 @@ export function menuHtml(c) {
   const search = lib.search;
   const on = !!c?.tools?.search;
   const off = !win || noTemplate || !search.configured;
+  // while the first message (create) or a turn start is in flight the choice must not change underneath the command
+  const blocked = off || !!c?.sending;
   let desc;
   if (!win) desc = t('chats.tools_platform_unsupported');
   else if (noTemplate) desc = t('chats.tools_template_unsupported');
@@ -92,7 +94,7 @@ export function menuHtml(c) {
   return `<div class="chat-tools-menu">
     <p class="chat-tools-title">${t('chats.tools_title')}</p>
     <div class="chat-tools-row${off ? ' off' : ''}${on && !off ? ' on' : ''}">
-      <input type="checkbox" id="chat-tools-search"${on ? ' checked' : ''}${off ? ' disabled' : ''}>
+      <input type="checkbox" id="chat-tools-search"${on ? ' checked' : ''}${blocked ? ' disabled' : ''}>
       <label for="chat-tools-search" class="grow"><b>${t('chats.tools_search')}</b><span class="t-meta">${esc(desc)}</span></label>
       ${win ? `<button type="button" class="btn btn-ghost sm" data-action="chat-search-settings">${t('chats.tools_search_settings')}</button>` : ''}
     </div>
@@ -425,6 +427,7 @@ async function clearSearch() {
 
 async function toggleSearch(checked) {
   const c = S.chat;
+  if (c.sending) { chats.changed(); return; }
   const ok = await chats.setTools(c, { search: checked, mcp: c.tools?.mcp || [] });
   if (!ok && c.error) toast(errParts(c.error).what, 'error');
 }

@@ -397,3 +397,34 @@ test('several failed toggles in a row leave the menu showing what is actually sa
   await h.act('chat-tools-open');
   assert.equal(h.$('#chat-tools-search').checked, true, 'the menu shows what is actually saved');
 });
+
+test('a tool change made while the first message is being created is saved before the first turn', async () => {
+  const h = await chatPage();
+  h.fake.search = { provider: 'brave', key: 'BSA-key-0123456789' };
+  h.chats.start();
+  h.chat.render();
+  await h.settle();
+  await h.chats.setTools(h.S.chat, { search: true, mcp: [] });
+  let open;
+  const gate = new Promise((r) => { open = r; });
+  h.fake.hold.chats_create = gate;
+  h.type('first message');
+  const sending = h.chat.actions['chat-send'](h.$('#chat-send'));
+  await h.settle();
+  assert.equal(h.S.chat.sending, true, 'the create command is in flight');
+  await h.act('chat-tools-open');
+  assert.equal(h.$('#chat-tools-search').disabled, true, 'the checkbox cannot be changed while the first message is being created');
+  // a change that still happens (made before the menu noticed the create) is saved after creation, before chats_send
+  await h.chats.setTools(h.S.chat, { search: false, mcp: [] });
+  assert.equal(h.S.chat.tools.search, false);
+  open();
+  await sending;
+  await h.settle();
+  const order = h.fake.calls.map(([c]) => c).filter((c) => ['chats_create', 'chats_set_tools', 'chats_send'].includes(c));
+  assert.deepEqual(order, ['chats_create', 'chats_set_tools', 'chats_send'], 'the newer choice is saved after creation and before the first send');
+  const made = [...h.fake.conversations.values()].at(-1);
+  assert.equal(made.tools.search, false, 'the backend conversation has the choice the page showed');
+  assert.equal(h.S.chat.tools.search, false);
+  assert.equal(h.S.chat.cid, made.id);
+  assert.equal(h.fake.running.has(made.id), true, 'the first turn started after the choice was saved');
+});

@@ -594,16 +594,32 @@ export async function send(v, text, files = [], typed = true, target = { kind: '
     v.messages.push(user, answer());
     return ask(v, async () => {
       if (v.cid == null) {
-        const c = await track(api.chatsCreate({ title: titleOf(text, files.from || files), target: told(target), temporary: v.temporary, settings, tools: v.tools || { search: false, mcp: [] } }));
+        // the choice that goes with the create request; a choice changed while it was out is saved before the first turn
+        const createdWith = cloneTools(v.tools);
+        const c = await track(api.chatsCreate({ title: titleOf(text, files.from || files), target: told(target), temporary: v.temporary, settings, tools: createdWith }));
         if (v.pick === pick) v.pick = null;
         if (v.settings === settings) v.settings = null;
         if (unmade === v) unmade = blank();
         sent(v);
         Object.assign(v, { cid: c.id, meta: { ...c, settings }, version: c.version, made: true });
-        v.toolsSaved = cloneTools(v.tools);
+        v.toolsSaved = cloneTools(createdWith);
         views.set(c.id, v);
         put(c);
         meant(target, c.target);
+        if (!sameTools(v.tools, createdWith)) {
+          const wanted = cloneTools(v.tools);
+          try {
+            const res = await api.chatsSetTools({ id: c.id, tools: wanted });
+            known(v, res.version);
+            v.toolsSaved = res.tools ? cloneTools(res.tools) : wanted;
+            if (sameTools(v.tools, wanted)) v.tools = cloneTools(v.toolsSaved);
+          } catch (e) {
+            // not saved: the first turn must not start with the choice the user turned off
+            v.tools = cloneTools(v.toolsSaved);
+            v.error = coded(e);
+            throw e;
+          }
+        }
       }
       return api.chatsSend({ id: v.cid, parent, version: v.version, content: text, files: files.map(wire) });
     }, { user, undone });
