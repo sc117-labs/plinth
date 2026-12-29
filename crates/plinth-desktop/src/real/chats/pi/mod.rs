@@ -10,21 +10,25 @@ pub(super) mod turn;
 use super::{super::state::App, own::Own};
 use plinth_chatstore::{ChatStore, ConversationId, Message, RequestPath, Target};
 use plinth_core::msg::{Code, Coded};
-use plinth_engines::job::{JobObject, SpawnError};
+use plinth_engines::job::JobObject;
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     ffi::OsString,
-    io::{Read, Write},
+    io::ErrorKind,
     path::{Path, PathBuf},
-    process::{ChildStdin, Command, Stdio},
+    process::Stdio,
     sync::{
         atomic::{AtomicU64, Ordering},
         Arc, Mutex, RwLock,
     },
     time::Duration,
 };
-use tokio::sync::{mpsc, watch};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::{ChildStdin, ChildStderr, ChildStdout, Command},
+    sync::{mpsc, watch},
+};
 
 /// Missing configuration or executable is a fixed error; nothing falls back to ordinary chat.
 fn unavailable() -> Coded {
@@ -34,6 +38,8 @@ fn unavailable() -> Coded {
 /// The process-tree cleanup after an abort on stop. Production gives Pi five seconds to settle, then kills its tree.
 const STOP_GRACE: Duration = Duration::from_secs(5);
 const KILL_WAIT: Duration = Duration::from_secs(3);
+/// A single JSONL write is bounded so a child that never reads its stdin cannot hang a turn forever.
+const SEND_LIMIT: Duration = Duration::from_secs(15);
 const LONGEST_LINE: usize = 8 * 1024 * 1024;
 
 pub(super) struct PiHost {
@@ -71,7 +77,7 @@ pub(super) struct Prepared {
 pub(super) struct PiProcess {
     pub pid: u32,
     job: Arc<JobObject>,
-    stdin: Mutex<Arc<Mutex<Option<ChildStdin>>>>,
+    stdin: tokio::sync::Mutex<Option<ChildStdin>>,
     pub events: tokio::sync::Mutex<mpsc::UnboundedReceiver<Value>>,
     exited: watch::Receiver<bool>,
     bridge: Mutex<Option<bridge::Bridge>>,
@@ -223,7 +229,13 @@ impl PiHost {
         let workspace = self.resolve_workspace(own, conversation)?;
         let history = session::history_without_prompt(path, Some(prompt));
         let history_key = session::history_key(&history, target, &workspace);
-        let config_key = format!("{executable:?}|{test_program:?}|{}|{target:?}|{}", inst.instance_id, workspace.to_string_lossy());
+        let effective = serde_json::to_string(&json!({
+            "own": own,
+            "params": own.params(app),
+            "system_prompt": own.system(None),
+        }))
+        .unwrap_or_default();
+        let config_key = format!("{executable:?}|{test_program:?}|{}|{target:?}|{}|{effective}", inst.instance_id, workspace.to_string_lossy());
         let rt = self.runtime(conversation);
 
         {
@@ -355,6 +367,14 @@ impl PiHost {
 
         let args = pi_args(&agent_dir, target, &session_path);
         let env = isolated_env(&agent_dir, &home, &tmp);
+        plinth_runtime::dialogs::no_system_error_dialogs();
+        let job = match JobObject::new() {
+            Ok(job) => Arc::new(job),
+            Err(_) => {
+                listener.bridge.stop();
+                return Err(Coded::new(Code::PiFailed));
+            }
+        };
         let mut cmd = Command::new(executable);
         if let Some((program, prefix)) = test_program {
             cmd = Command::new(program);
@@ -367,66 +387,72 @@ impl PiHost {
         cmd.env_clear();
         cmd.envs(env);
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let job = match JobObject::new() {
-            Ok(job) => Arc::new(job),
-            Err(_) => {
-                listener.bridge.stop();
-                return Err(Coded::new(Code::PiFailed));
-            }
-        };
-        let mut child = match job.spawn(&mut cmd, 0x0800_0000) {
+        #[cfg(windows)]
+        {
+            // Started suspended so the process joins its Job Object before it runs a single instruction.
+            cmd.creation_flags(0x0800_0000 | 0x0000_0004);
+        }
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
+        let mut child = match cmd.spawn() {
             Ok(child) => child,
-            Err(SpawnError::Start(_)) => {
+            Err(_) => {
                 listener.bridge.stop();
                 return Err(unavailable());
             }
-            Err(SpawnError::Limit(_)) => {
-                listener.bridge.stop();
-                return Err(Coded::new(Code::PiFailed));
-            }
         };
-        let pid = child.id();
-        let (event_tx, event_rx) = mpsc::unbounded_channel::<Value>();
-        let setup = (|| -> Result<(ChildStdin, watch::Receiver<bool>), Coded> {
-            let stdin = child.stdin.take().ok_or_else(|| Coded::new(Code::PiFailed))?;
-            let stdout = child.stdout.take().ok_or_else(|| Coded::new(Code::PiFailed))?;
-            let stderr = child.stderr.take().ok_or_else(|| Coded::new(Code::PiFailed))?;
-            std::thread::Builder::new()
-                .name("plinth-pi-stdout".into())
-                .spawn(move || read_stdout(stdout, event_tx))
-                .map_err(|_| Coded::new(Code::PiFailed))?;
-            std::thread::Builder::new()
-                .name("plinth-pi-stderr".into())
-                .spawn(move || read_stderr(stderr))
-                .map_err(|_| Coded::new(Code::PiFailed))?;
-            let (exit_tx, exit_rx) = watch::channel(false);
-            let bridge_cancel = listener.bridge.cancel.clone();
-            let guard = agent;
-            std::thread::Builder::new()
-                .name("plinth-pi-wait".into())
-                .spawn(move || {
-                    let mut child = child;
-                    let _ = child.wait();
-                    exit_tx.send_replace(true);
-                    bridge_cancel.send_replace(true);
-                    drop(guard);
-                })
-                .map_err(|_| Coded::new(Code::PiFailed))?;
-            Ok((stdin, exit_rx))
-        })();
-        let (stdin, exit_rx) = match setup {
-            Ok(v) => v,
-            Err(e) => {
+        let pid = child.id().unwrap_or_default();
+        #[cfg(windows)]
+        {
+            let attached = {
+                let Some(raw) = child.raw_handle() else {
+                    listener.bridge.stop();
+                    let _ = job.terminate();
+                    let _ = child.start_kill();
+                    return Err(Coded::new(Code::PiFailed));
+                };
+                let raw = raw as *mut std::ffi::c_void;
+                job.assign(raw).and_then(|()| plinth_engines::job::resume_process(raw))
+            };
+            if attached.is_err() {
                 listener.bridge.stop();
                 let _ = job.terminate();
-                return Err(e);
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
+                return Err(Coded::new(Code::PiFailed));
             }
+        }
+        #[cfg(not(windows))]
+        {
+            job.set_leader(pid);
+        }
+        let (Some(stdin), Some(stdout), Some(stderr)) = (child.stdin.take(), child.stdout.take(), child.stderr.take()) else {
+            listener.bridge.stop();
+            let _ = job.terminate();
+            let _ = child.start_kill();
+            let _ = child.wait().await;
+            return Err(Coded::new(Code::PiFailed));
         };
+        let (event_tx, event_rx) = mpsc::unbounded_channel::<Value>();
+        tokio::spawn(read_stdout(stdout, event_tx));
+        tokio::spawn(read_stderr(stderr));
+        let (exit_tx, exit_rx) = watch::channel(false);
+        let bridge_cancel = listener.bridge.cancel.clone();
+        let guard = agent;
+        tokio::spawn(async move {
+            let mut child = child;
+            let _ = child.wait().await;
+            exit_tx.send_replace(true);
+            bridge_cancel.send_replace(true);
+            drop(guard);
+        });
         let _ = rebuilt.entries;
         Ok(Arc::new(PiProcess {
             pid,
             job,
-            stdin: Mutex::new(Arc::new(Mutex::new(Some(stdin)))),
+            stdin: tokio::sync::Mutex::new(Some(stdin)),
             events: tokio::sync::Mutex::new(event_rx),
             exited: exit_rx,
             bridge: Mutex::new(Some(listener.bridge)),
@@ -487,29 +513,34 @@ impl PiProcess {
     }
 
     /// The host's only stdin writer. `bash` is a host RPC command, never a model tool action: this host refuses to
-    /// send it even if a future caller asks.
+    /// send it even if a future caller asks. The write is asynchronous and bounded, so a child that stops reading does
+    /// not block the runtime or cleanup.
     pub(super) async fn send(&self, record: Value) -> std::io::Result<()> {
         if record.get("type").and_then(Value::as_str) == Some("bash") {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "the Pi host never sends bash"));
+            return Err(std::io::Error::new(ErrorKind::InvalidInput, "the Pi host never sends bash"));
         }
         let mut line = serde_json::to_vec(&record).map_err(std::io::Error::other)?;
         line.push(b'\n');
-        let stdin = self.stdin.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        tokio::task::spawn_blocking(move || {
-            let mut guard = stdin.lock().unwrap_or_else(|p| p.into_inner());
-            let Some(pipe) = guard.as_mut() else { return Err(std::io::Error::new(std::io::ErrorKind::BrokenPipe, "stdin closed")) };
-            pipe.write_all(&line)?;
-            pipe.flush()
+        let mut guard = tokio::time::timeout(SEND_LIMIT, self.stdin.lock())
+            .await
+            .map_err(|_| std::io::Error::new(ErrorKind::TimedOut, "the Pi stdin stayed busy"))?;
+        let Some(pipe) = guard.as_mut() else { return Err(std::io::Error::new(ErrorKind::BrokenPipe, "stdin closed")) };
+        tokio::time::timeout(SEND_LIMIT, async {
+            pipe.write_all(&line).await?;
+            pipe.flush().await
         })
         .await
-        .map_err(|_| std::io::Error::other("writer task failed"))?
+        .map_err(|_| std::io::Error::new(ErrorKind::TimedOut, "the Pi stdin write timed out"))??;
+        Ok(())
     }
 
-    pub(super) fn close_stdin(&self) {
-        let stdin = self.stdin.lock().unwrap_or_else(|p| p.into_inner()).clone();
-        let mut guard = stdin.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(pipe) = guard.take() {
-            drop(pipe);
+    /// Closes stdin only if nobody is writing right now. Cleanup never waits for a blocked writer; the process tree
+    /// is killed first, which makes any pending pipe write fail and release its handle.
+    fn try_close_stdin(&self) {
+        if let Ok(mut guard) = self.stdin.try_lock() {
+            if let Some(pipe) = guard.take() {
+                drop(pipe);
+            }
         }
     }
 
@@ -520,9 +551,10 @@ impl PiProcess {
     }
 
     pub(super) fn kill_now(&self) {
-        self.close_stdin();
+        // Kill the tree before touching stdin: a writer blocked on a full pipe holds the stdin lock otherwise.
         let _ = self.job.terminate();
         self.cancel_bridge();
+        self.try_close_stdin();
     }
 
     pub(super) async fn wait_exit(&self, limit: Duration) -> bool {
@@ -538,23 +570,23 @@ impl PiProcess {
     }
 
     /// Ends the whole process tree (Job Object on Windows, process group on Linux), closes the bridge and waits a
-    /// bounded time for the reaper thread. Repeated calls are harmless.
+    /// bounded time for the wait task. Killing the tree comes before any stdin cleanup, so a blocked writer cannot
+    /// hold stop/exit indefinitely. Repeated calls are harmless.
     pub(super) async fn terminate(&self) {
-        self.close_stdin();
-        if self.alive() {
-            let _ = self.job.terminate();
-        }
+        let _ = self.job.terminate();
         self.cancel_bridge();
+        self.try_close_stdin();
         let _ = self.wait_exit(KILL_WAIT).await;
     }
 }
 
 impl Drop for PiProcess {
     fn drop(&mut self) {
-        // On Windows the Job Object handle closing also kills the job; close the bridge and stdin everywhere.
-        self.close_stdin();
+        // Kill first: closing or locking stdin must never wait on a blocked writer. On Windows closing the Job Object
+        // handle also kills the job; on Unix terminate sends SIGKILL to the process group.
         let _ = self.job.terminate();
         self.cancel_bridge();
+        self.try_close_stdin();
     }
 }
 
@@ -624,12 +656,11 @@ fn allowed_parent_env(name: &str) -> bool {
     }
 }
 
-fn read_stdout(stdout: std::process::ChildStdout, tx: mpsc::UnboundedSender<Value>) {
-    let mut reader = stdout;
+async fn read_stdout(mut stdout: ChildStdout, tx: mpsc::UnboundedSender<Value>) {
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 8192];
     loop {
-        match reader.read(&mut chunk) {
+        match stdout.read(&mut chunk).await {
             Ok(0) => break,
             Ok(n) => {
                 buf.extend_from_slice(&chunk[..n]);
@@ -661,12 +692,11 @@ fn read_stdout(stdout: std::process::ChildStdout, tx: mpsc::UnboundedSender<Valu
     }
 }
 
-fn read_stderr(stderr: std::process::ChildStderr) {
+async fn read_stderr(mut stderr: ChildStderr) {
     // Drain stderr so a noisy child cannot block on a full pipe. Diagnostics are not echoed: they may quote the
     // conversation, and the host reports fixed coded errors instead.
-    let mut reader = stderr;
     let mut sink = [0u8; 4096];
-    while matches!(reader.read(&mut sink), Ok(n) if n > 0) {}
+    while matches!(stderr.read(&mut sink).await, Ok(n) if n > 0) {}
 }
 
 #[cfg(test)]

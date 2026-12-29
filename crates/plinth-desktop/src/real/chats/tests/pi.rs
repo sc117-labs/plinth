@@ -450,3 +450,103 @@ async fn consecutive_turns_reuse_the_live_process_while_the_store_branch_is_unch
     assert_eq!(thread[1]["content"], "reply:one");
     rig.app.chats.close(Leaving::Quit).await;
 }
+
+
+#[tokio::test]
+async fn a_child_that_never_reads_stdin_does_not_block_stop_or_shutdown() {
+    let mut rig = rig();
+    install_fake(&rig);
+    let server = Server::new().await;
+    rig.run_local(&server, "llama_cpp");
+
+    // Stop while the prompt write is blocked on a full pipe: the stop path must drop the write and end the tree.
+    let ws = workspace(&rig, "ws-noread");
+    std::fs::write(ws.join("noread.flag"), b"1").unwrap();
+    let (id, version) = create_pi(&rig, &ws, None, None).await;
+    let huge = "x".repeat(1024 * 1024);
+    let t = rig.start(id, None, version, say(&huge)).await.unwrap();
+    wait_file(&ws.join("fake-pids.json")).await;
+    let pids = read_json(&ws.join("fake-pids.json"));
+    let first = [pids["pid"].as_u64().unwrap() as u32, pids["child"].as_u64().unwrap() as u32];
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(rig.app.chats.stop(t["request"].as_str().unwrap()));
+    let done = timeout(Duration::from_secs(5), rig.done(&t["request"])).await.expect("stop is bounded while stdin is blocked");
+    assert_eq!(done["status"], "stopped", "{done}");
+    wait_pids_gone(&first).await;
+    wait_isolated_dirs_gone(rig.dir.path()).await;
+
+    // Shutdown/kill_now while another prompt write is blocked on a full pipe: terminate before locking stdin.
+    let ws2 = workspace(&rig, "ws-noread-shutdown");
+    std::fs::write(ws2.join("noread.flag"), b"1").unwrap();
+    let (id2, version2) = create_pi(&rig, &ws2, None, None).await;
+    let t2 = rig.start(id2, None, version2, say(&huge)).await.unwrap();
+    wait_file(&ws2.join("fake-pids.json")).await;
+    let pids2 = read_json(&ws2.join("fake-pids.json"));
+    let second = [pids2["pid"].as_u64().unwrap() as u32, pids2["child"].as_u64().unwrap() as u32];
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    timeout(Duration::from_secs(5), rig.app.chats.pi.shutdown()).await.expect("shutdown is bounded while stdin is blocked");
+    wait_pids_gone(&second).await;
+    let done2 = timeout(Duration::from_secs(5), rig.done(&t2["request"])).await.expect("blocked turn ends after shutdown");
+    assert!(matches!(done2["status"].as_str(), Some("failed" | "stopped")), "{done2}");
+    wait_isolated_dirs_gone(rig.dir.path()).await;
+    rig.app.chats.close(Leaving::Quit).await;
+}
+
+#[tokio::test]
+async fn changing_the_system_prompt_or_generation_params_takes_effect_on_the_next_turn() {
+    let mut rig = rig_with(|app| app.instance.lock().unwrap().ctx = 8192);
+    install_fake(&rig);
+    let model = Server::new().await;
+    rig.run_local(&model, "llama_cpp");
+    let ws = workspace(&rig, "ws-settings-change");
+    let first_params = Params { max_tokens: NonZeroU32::new(128), thinking: Some(false), ..Params::default() };
+    let (id, version) = create_pi(&rig, &ws, Some("first prompt"), Some(first_params)).await;
+    let first_model = tokio::spawn(async move {
+        let mut conn = model.next_local().await;
+        assert_eq!(conn.body["messages"][0], json!({ "role": "system", "content": "first prompt" }));
+        assert_eq!(conn.body["max_tokens"], 128);
+        assert_eq!(conn.body["chat_template_kwargs"], json!({ "enable_thinking": false }));
+        conn.begin().await;
+        conn.say(json!({ "content": "first-ok" })).await;
+        conn.end("stop").await;
+    });
+    let t1 = rig.send(id, None, version, "model:one").await;
+    let (done1, joined1) = tokio::join!(rig.done(&t1["request"]), first_model);
+    joined1.unwrap();
+    assert_eq!(done1["status"], "done", "{done1}");
+    let pid1 = info(&ws)["pid"].as_u64().unwrap();
+
+    // Change both the conversation system prompt and its generation parameters between turns.
+    let store = rig.store().await;
+    let second_params = Params { max_tokens: NonZeroU32::new(256), thinking: Some(true), temperature: Some(0.4), ..Params::default() };
+    let settings = Own {
+        system_prompt: Some("second prompt".into()),
+        params: Some(second_params),
+        assistant: None,
+        mode: ChatMode::Pi,
+        workspace: Some(ws.to_string_lossy().into_owned()),
+    };
+    let version2 = store.set_settings(id, &settings.json()).unwrap();
+    let model2 = Server::new().await;
+    rig.run_local(&model2, "llama_cpp");
+    let second_model = tokio::spawn(async move {
+        let mut conn = model2.next_local().await;
+        assert_eq!(conn.body["messages"][0], json!({ "role": "system", "content": "second prompt" }));
+        assert_eq!(conn.body["max_tokens"], 256);
+        assert_eq!(conn.body["temperature"], 0.4);
+        assert_eq!(conn.body["chat_template_kwargs"], json!({ "enable_thinking": true }));
+        conn.begin().await;
+        conn.say(json!({ "content": "second-ok" })).await;
+        conn.end("stop").await;
+    });
+    let t2 = rig.send(id, Some(t1["reply"].as_i64().unwrap()), version2, "model:two").await;
+    let (done2, joined2) = tokio::join!(rig.done(&t2["request"]), second_model);
+    joined2.unwrap();
+    assert_eq!(done2["status"], "done", "{done2}");
+    let pid2 = info(&ws)["pid"].as_u64().unwrap();
+    assert_ne!(pid1, pid2, "changed effective settings restart Pi so the new bridge snapshot applies");
+    let mut thread = rig.thread(id).await;
+    assert_eq!(thread.pop().unwrap()["content"], "second-ok");
+    assert_eq!(thread[1]["content"], "first-ok");
+    rig.app.chats.close(Leaving::Quit).await;
+}

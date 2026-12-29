@@ -11,6 +11,7 @@ const argOf = (name) => {
   return i >= 0 ? argv[i + 1] : undefined;
 };
 const cwd = process.cwd();
+const noRead = fs.existsSync(path.join(cwd, "noread.flag"));
 const agent = argOf("--agent-dir");
 const sessionPath = argOf("--session");
 const modelArg = argOf("--model");
@@ -187,6 +188,11 @@ async function onPrompt(cmd) {
   busy = false;
 }
 
+if (noRead) {
+  const child = spawn(process.execPath, ["-e", "setInterval(()=>{}, 1000)"], { stdio: "ignore", windowsHide: true });
+  fs.writeFileSync(path.join(cwd, "fake-pids.json"), JSON.stringify({ pid: process.pid, child: child.pid }));
+  setInterval(() => {}, 1000);
+} else {
 let buffer = Buffer.alloc(0);
 process.stdin.on("data", (chunk) => {
   buffer = Buffer.concat([buffer, chunk]);
@@ -228,3 +234,4 @@ process.stdin.on("data", (chunk) => {
 process.stdin.on("end", () => {
   if (!hanging) process.exit(0);
 });
+}

@@ -128,11 +128,25 @@ async fn run(
     if !prompt.images.is_empty() {
         command["images"] = json!(prompt.images);
     }
-    if process.send(command).await.is_err() {
-        drop(events);
-        stop_tree(&runtime, &process, generation).await;
-        finish_turn(&page, &store, held, reply, &target, &request, conversation, started, Status::Failed, Some(Coded::new(Code::PiFailed)), String::new(), String::new(), None, None).await;
-        return;
+    let sent = tokio::select! {
+        biased;
+        _ = wait_stop(&mut stop) => None,
+        r = process.send(command) => Some(r),
+    };
+    match sent {
+        None => {
+            drop(events);
+            stop_tree(&runtime, &process, generation).await;
+            finish_turn(&page, &store, held, reply, &target, &request, conversation, started, Status::Stopped, None, String::new(), String::new(), None, None).await;
+            return;
+        }
+        Some(Err(_)) => {
+            drop(events);
+            stop_tree(&runtime, &process, generation).await;
+            finish_turn(&page, &store, held, reply, &target, &request, conversation, started, Status::Failed, Some(Coded::new(Code::PiFailed)), String::new(), String::new(), None, None).await;
+            return;
+        }
+        Some(Ok(())) => {}
     }
 
     let mut rounds: Vec<RoundState> = Vec::new();
@@ -152,9 +166,9 @@ async fn run(
 
     'turn: loop {
         if !stopping && *stop.borrow() {
-            let _ = begin_stop(&process, &prompt_id).await;
             stopping = true;
             stop_deadline = Some(Instant::now() + stop_grace);
+            let _ = tokio::time::timeout(Duration::from_millis(500), begin_stop(&process, &prompt_id)).await;
         }
         enum Next {
             Event(Option<Value>),
