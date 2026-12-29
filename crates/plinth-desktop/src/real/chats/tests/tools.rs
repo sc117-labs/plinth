@@ -343,6 +343,51 @@ async fn remembering_a_tool_skips_the_next_question_until_the_target_changes() {
     rig.done(&t3["request"]).await;
 }
 
+/// 正在运行（或等确认）的回复里，用户在本对话关掉了联网搜索：后续调用即使有“本次对话内允许”，也不再发出搜索请求。
+#[tokio::test]
+async fn turning_search_off_in_the_conversation_stops_a_remembered_call_before_dispatch() {
+    let (mut rig, model, search) = (rig(), Server::new().await, Server::new().await);
+    rig.use_service(format!("http://{}", model.addr));
+    rig.search_key("brave", SEARCH_KEY).await;
+    rig.search_at(&format!("http://{}", search.addr));
+    let (id, version) = rig.create_tools(pick(None), true).await;
+    let t = rig.send(id, None, version, "q").await;
+    let mut conn = model.next().await;
+    conn.begin().await;
+    delta(&mut conn, json!({ "tool_calls": [
+        { "index": 0, "id": "c0", "function": { "name": "web_search", "arguments": "{\"query\":\"a\"}" } },
+        { "index": 1, "id": "c1", "function": { "name": "web_search", "arguments": "{\"query\":\"b\"}" } }
+    ] })).await;
+    finish(&mut conn, "tool_calls", None).await;
+    assert_eq!(rig.tool_event().await["call"]["status"], "awaiting");
+    allow(&rig, id, &t, 0, true).await;
+    assert_eq!(rig.tool_event().await["call"]["status"], "running");
+    let held = search.next().await; // 第一个搜索收下不答
+    // 回复还在跑时，用户在本对话里关掉联网搜索
+    cmds::set_tools(&rig.app, id, ToolsChoice { search: false, mcp: vec![] }).await.unwrap();
+    held.answer("200 OK", &brave_ok()).await;
+    assert_eq!(rig.tool_event().await["call"]["status"], "done");
+    // 第二个调用原本被“本次对话内允许”覆盖，但搜索已关：不再发请求，记为失败
+    let running = rig.tool_event().await;
+    assert_eq!((&running["call"]["seq"], &running["call"]["status"]), (&json!(1), &json!("running")));
+    let stopped = rig.tool_event().await;
+    assert_eq!((&stopped["call"]["seq"], &stopped["call"]["status"], &stopped["call"]["is_error"]), (&json!(1), &json!("failed"), &json!(true)));
+    assert!(stopped["call"]["result"].as_str().unwrap().contains("关闭"), "{:?}", stopped);
+    search.nobody_comes().await;
+    let mut conn = model.next().await;
+    let messages = conn.body["messages"].as_array().unwrap();
+    assert_eq!(messages[2]["tool_call_id"], "c0");
+    assert!(messages[2]["content"].as_str().unwrap().contains("标题一"));
+    assert!(messages[3]["content"].as_str().unwrap().contains("关闭"));
+    conn.begin().await;
+    delta(&mut conn, json!({ "content": "好。" })).await;
+    finish(&mut conn, "stop", None).await;
+    rig.done(&t["request"]).await;
+    let c = cmds::get(&rig.app, id).await.unwrap();
+    assert_eq!(c["tools"], json!({ "search": false, "mcp": [] }));
+    assert_eq!(c["messages"][1]["tools"][1]["status"], "failed");
+}
+
 #[tokio::test]
 async fn invalid_arguments_and_unknown_tools_fail_without_asking() {
     let (mut rig, model, search) = (rig(), Server::new().await, Server::new().await);

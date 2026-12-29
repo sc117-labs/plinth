@@ -1192,16 +1192,16 @@ impl Reply {
                 self.emit_tool(&row);
                 continue;
             }
-            let granted = self.app.chats.granted(self.conversation, "search", tools::WEB_SEARCH, &self.search_dest);
+            let auto_granted = self.app.chats.granted(self.conversation, "search", tools::WEB_SEARCH, &self.search_dest);
             let seq = self.seq_next;
             self.seq_next += 1;
-            let status = if granted { ToolStatus::Running } else { ToolStatus::Awaiting };
+            let status = if auto_granted { ToolStatus::Running } else { ToolStatus::Awaiting };
             let mut row = tool_row(self.round, seq, &calls[i], status, None, false, None);
             if let Err(e) = self.save_tool_call(row.clone()).await {
                 return Some(db_end(e));
             }
             // 先挂好等决定的口子再发事件，页面一收到 awaiting 就能决定。
-            let rx = if granted {
+            let rx = if auto_granted {
                 None
             } else {
                 let (tx, rx) = oneshot::channel();
@@ -1240,6 +1240,33 @@ impl Reply {
                     return Some(db_end(e));
                 }
                 self.emit_tool(&row);
+            }
+            // 上一轮工具或等确认期间，用户可能在本对话关掉了搜索，或撤销了“本次对话内允许”：执行前再读一次，
+            // 关了或撤了就不再发出搜索请求，记为失败。
+            let conversation = self.conversation;
+            let still_on = match on(&self.store, move |s| s.tools(conversation)).await {
+                Ok(choice) => choice.search,
+                Err(e) => return Some(db_end(e)),
+            };
+            let refused_by_choice = if !still_on {
+                (self.page.log)("A search was not sent: web search was turned off in this conversation while the call waited".into());
+                Some("联网搜索已在本对话关闭，这次调用没有发出。".to_string())
+            } else if auto_granted && !self.app.chats.granted(self.conversation, "search", tools::WEB_SEARCH, &self.search_dest) {
+                (self.page.log)("A search was not sent: the remembered permission was revoked while the call waited".into());
+                Some("本次对话内允许已被撤销，这次调用没有发出。".to_string())
+            } else {
+                None
+            };
+            if let Some(reason) = refused_by_choice {
+                row.status = ToolStatus::Failed;
+                row.result = Some(reason);
+                row.is_error = true;
+                row.ms = Some(0);
+                if let Some(end) = self.update_tool_result(&row, stop).await {
+                    return Some(end);
+                }
+                self.emit_tool(&row);
+                continue;
             }
             // 等待确认期间用户可能改了搜索服务或清掉了密钥：发送前再读一次。供应商变了或已清除，这次调用记为失败，
             // 不把搜索词发给另一家服务，也不用已经删除的密钥。同一家的新密钥可以用，后面的调用也改用它。
