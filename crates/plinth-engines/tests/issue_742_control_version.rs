@@ -459,7 +459,19 @@ fn control_version_reads_legacy_bundle_and_new_version_file() {
     // Empty, multi-token, non-version and non-UTF-8 VERSION files are never guessed into a version.
     let bad = t.path().join("bad");
     std::fs::create_dir_all(&bad).unwrap();
-    for (i, bytes) in [b"".as_slice(), b" \r\n\t\n".as_slice(), b"not-a-version\n".as_slice(), b"0.1.96\n0.1.97\n".as_slice(), &[0xff, 0xfe][..]].into_iter().enumerate() {
+    for (i, bytes) in [
+        b"".as_slice(),
+        b" \r\n\t\n".as_slice(),
+        b"not-a-version\n".as_slice(),
+        b"0.1.96\n0.1.97\n".as_slice(),
+        b"1abc2\n".as_slice(),
+        b"1.2x\n".as_slice(),
+        b"0.1.999999999999999999999999999999\n".as_slice(),
+        &[0xff, 0xfe][..],
+    ]
+    .into_iter()
+    .enumerate()
+    {
         std::fs::write(bad.join("VERSION"), bytes).unwrap();
         assert_eq!(control::control_version_from_release(&bad.join("VERSION")), None, "case {i}");
         assert_eq!(control::release_versions(&bad.join("VERSION")), None, "case {i}");
@@ -571,12 +583,15 @@ fn legacy_bundle_control_update_still_works_and_is_recorded_as_before() {
 
 #[test]
 fn missing_empty_or_invalid_version_control_is_refused_and_keeps_the_old_build() {
-    let cases: [(&str, Meta, &str); 6] = [
+    let cases: [(&str, Meta, &str); 9] = [
         ("missing VERSION and BUNDLE", Meta::NoVersion, "BUNDLE.json or VERSION"),
         ("empty VERSION", Meta::RawVersion(Vec::new()), "VERSION"),
         ("whitespace-only VERSION", Meta::RawVersion(b" \r\n\t\n".to_vec()), "VERSION"),
         ("non-version text", Meta::RawVersion(b"not-a-version\n".to_vec()), "VERSION"),
         ("multiple tokens", Meta::RawVersion(b"0.1.96\n0.1.97\n".to_vec()), "VERSION"),
+        ("non-version characters", Meta::RawVersion(b"1abc2\n".to_vec()), "VERSION"),
+        ("non-version suffix", Meta::RawVersion(b"1.2x\n".to_vec()), "VERSION"),
+        ("numeric overflow", Meta::RawVersion(b"0.1.999999999999999999999999999999\n".to_vec()), "VERSION"),
         ("non-UTF-8 VERSION", Meta::RawVersion(vec![0xff, 0xfe]), "VERSION"),
     ];
     for (case, meta, needle) in cases {

@@ -3052,6 +3052,8 @@ fn run_probe(exe: &Path, args: &[&str], extra: &[PathBuf], log_dir: &Path, name:
     let mut cmd = Command::new(exe);
     cmd.args(args)
         .env(crate::platform::lib_path_var(), lib_path)
+        // The start-up probe must not write bytecode caches into the Control component it is verifying.
+        .env("PYTHONDONTWRITEBYTECODE", "1")
         .current_dir(exe.parent().unwrap_or(Path::new(".")))
         .stdin(Stdio::null())
         .stdout(std::fs::File::create(&so).map_err(|e| e.to_string())?)
@@ -3108,6 +3110,24 @@ impl From<OFail> for UpdateOtherError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The start-up probe must never write Python bytecode caches into the Control component: the component
+    /// receipt is written before the probe and checked again afterwards (issue #742 real-package acceptance).
+    #[test]
+    fn probes_disable_python_bytecode_writes() {
+        let me = std::env::current_exe().unwrap();
+        let name = if cfg!(windows) { "fake_engine.exe" } else { "fake_engine" };
+        let exe = me
+            .ancestors()
+            .skip(1)
+            .map(|a| a.join("examples").join(name))
+            .find(|p| p.is_file())
+            .expect("the fake_engine example is built beside the tests (cargo test -p plinth-engines builds examples)");
+        let t = tempfile::tempdir().unwrap();
+        let (code, out) = run_probe(&exe, &["-c", "print(PYTHONDONTWRITEBYTECODE)"], &[], t.path(), "env").unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(out.trim(), "1");
+    }
 
     #[test]
     fn basalt_switch_owns_only_its_exact_write() {

@@ -110,16 +110,27 @@ fn newest_bundle(base: &Path) -> Vec<PathBuf> {
 }
 
 /// The plain-text version in a 0.1.95+ root `VERSION` file: surrounding whitespace (including the trailing newline
-/// upstream writes) is ignored, and the file must hold exactly one comparable version token such as `0.1.96`.
-/// Empty, multi-token or non-version content is unusable rather than guessed at.
+/// upstream writes) is ignored, and the file must hold exactly one dotted numeric version token with two to four
+/// components such as `0.1.96` or `0.1.74.1`. Every component must be non-empty ASCII digits without a leading zero
+/// on multi-digit parts and within `u64` (no numeric overflow); non-version characters, empty/multi-token content and
+/// other shapes are unusable rather than guessed at.
 pub fn parse_version_file_text(text: &str) -> Option<String> {
     let version = text.trim();
-    if version.is_empty()
-        || version.split_whitespace().count() != 1
-        || !version.starts_with(|c: char| c.is_ascii_digit())
-        || crate::update::issues::compare_versions(version, version).is_none()
-    {
+    if version.is_empty() || version.split_whitespace().count() != 1 {
         return None;
+    }
+    let parts: Vec<&str> = version.split('.').collect();
+    if !(2..=4).contains(&parts.len()) {
+        return None;
+    }
+    for part in parts {
+        if part.is_empty()
+            || !part.bytes().all(|b| b.is_ascii_digit())
+            || (part.len() > 1 && part.starts_with('0'))
+            || part.parse::<u64>().is_err()
+        {
+            return None;
+        }
     }
     Some(version.to_string())
 }
@@ -1462,10 +1473,27 @@ mod tests {
         assert_eq!(release_json_path(&both), both.join("BUNDLE.json"));
         assert_eq!(find_release_json(&both), Some(both.join("BUNDLE.json")));
 
-        for bad in ["", " \r\n\t", "not-a-version\n", "0.1.96\n0.1.97\n"] {
+        for bad in [
+            "",
+            " \r\n\t",
+            "not-a-version\n",
+            "0.1.96\n0.1.97\n",
+            "1abc2",
+            "1.2x",
+            "0.1.96x",
+            "0.1.999999999999999999999999999999",
+            "18446744073709551616.1",
+            "123",
+            "0.1.",
+            ".1.2",
+            "0.1.02.3",
+            "0.1.2.3.4",
+        ] {
             assert_eq!(parse_version_file_text(bad), None, "{bad:?}");
         }
-        assert_eq!(parse_version_file_text("0.1.74.1\n").as_deref(), Some("0.1.74.1"));
+        for good in ["0.1.74.1", "1.0", "10.20.30.40"] {
+            assert_eq!(parse_version_file_text(&format!("{good}\n")).as_deref(), Some(good));
+        }
         let bad = t.path().join("bad");
         std::fs::create_dir_all(&bad).unwrap();
         for bytes in [b"".as_slice(), b" \n".as_slice(), b"not-a-version\n".as_slice(), &[0xff, 0xfe][..]] {
