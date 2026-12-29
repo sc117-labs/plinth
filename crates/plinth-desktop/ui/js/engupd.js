@@ -23,10 +23,13 @@ const ver = (v, backend) => (v ? esc(v) + (backend ? ` <span class="t-meta">(${e
 export const llamaUpdate = () => { const e = llama(); return e?.can_update ? e : null; };
 
 /** What the update found out about the files already prepared for a model: do they still work with the new build? */
+function derivedKey(d) {
+  return d.status === 'cannot_run' && d.reason === 'qwen35moe' ? 'engupd.derived.cannot_run_qwen35moe' : `engupd.derived.${d.status}`;
+}
 function derivedLine(d, extra = {}) {
   if (!d) return '';
-  const text = t(`engupd.derived.${d.status}`, { size: size(d.conversion_bytes), minutes: d.conversion_minutes || '', ...extra });
-  return `<span class="t-meta" data-derived="${esc(d.status)}" data-derived-what="${esc(d.what)}">${esc(text)}</span>`;
+  const text = t(derivedKey(d), { size: size(d.conversion_bytes), minutes: d.conversion_minutes || '', ...extra });
+  return `<span class="t-meta" data-derived="${esc(d.status)}" data-derived-what="${esc(d.what)}"${d.reason ? ` data-derived-reason="${esc(d.reason)}"` : ''}>${esc(text)}</span>`;
 }
 function row(e, prefix) {
   const upd = !!e.can_update;
@@ -139,7 +142,7 @@ function resultHtml(prefix) {
   const detail = r.result && !(ok && last.kind !== 'rollback') ? `<p class="t-meta" id="${prefix}engupd-detail">${esc(msgText(r.result))}</p>` : '';
   const facts = r.downloaded_bytes > 0 ? `<p class="t-meta">${esc(t('engupd.facts', { size: size(r.downloaded_bytes), secs: Math.max(1, Math.round((r.elapsed_ms || 0) / 1000)) }))}</p>` : '';
   // the prepared files against the new build; with a conversion needed, the model keeps the old build until the person converts
-  const derived = r.derived && !last.kind.startsWith('rollback') && ['updated', 'switched'].includes(r.outcome) ? `<p class="t-meta" id="${prefix}engupd-derived" data-derived="${esc(r.derived.status)}">${esc(t(`engupd.derived.${r.derived.status}`, { size: size(r.derived.conversion_bytes), minutes: r.derived.conversion_minutes || '' }))}${['needs_conversion', 'needs_conversion_requant'].includes(r.derived.status) ? ' ' + esc(t('engupd.derived.kept_old', { version: r.from || '' })) : ''}</p>` : '';
+  const derived = r.derived && !last.kind.startsWith('rollback') && ['updated', 'switched'].includes(r.outcome) ? `<p class="t-meta" id="${prefix}engupd-derived" data-derived="${esc(r.derived.status)}"${r.derived.reason ? ` data-derived-reason="${esc(r.derived.reason)}"` : ''}>${esc(t(derivedKey(r.derived), { size: size(r.derived.conversion_bytes), minutes: r.derived.conversion_minutes || '' }))}${['needs_conversion', 'needs_conversion_requant'].includes(r.derived.status) ? ' ' + esc(t('engupd.derived.kept_old', { version: r.from || '' })) : ''}</p>` : '';
   const stopped = last.kind === 'rollback' && r.model_stopped ? `<p class="t-meta">${t('engupd.model.stopped')}</p>` : '';
   return `<div class="notice ${ok ? 'ok-note' : 'caution'}" id="${prefix}engupd-result" data-ts="${esc(String(last.ts_ms || ''))}" data-kind="${esc(last.kind || '')}" data-state="${esc(last.state || '')}" data-outcome="${esc(r.outcome || '')}" role="status">${ico(ok ? 'success' : 'warning')}
     <div class="grow"><p class="t-item">${esc(head)}</p>${detail}${smokeHtml(r.smoke, prefix)}${derived}${modelHtml(r.model, r.outcome, prefix)}${stopped}${facts}</div></div>`;

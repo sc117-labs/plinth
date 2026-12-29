@@ -159,6 +159,7 @@ pub(crate) fn engine_json(u: &Updater, i: &EngineUpdateInfo) -> Value {
             "what": d.what,
             "conversion_bytes": d.conversion_bytes,
             "conversion_minutes": d.conversion_minutes,
+            "reason": d.reason,
         })),
         "other_gpus": i.other_gpus.is_some(),
         "fixed_upstream": i.known_issues.iter().filter(|k| k.state == IssueState::FixedUpstream).count(),
@@ -400,7 +401,7 @@ fn update_result(r: &UpdateAndRestart) -> Value {
     });
     json!({
         "engine": u.engine.as_str(),
-        "derived": u.derived.as_ref().map(|d| json!({ "status": d.status, "what": d.what, "conversion_bytes": d.conversion_bytes, "conversion_minutes": d.conversion_minutes })),
+        "derived": u.derived.as_ref().map(|d| json!({ "status": d.status, "what": d.what, "conversion_bytes": d.conversion_bytes, "conversion_minutes": d.conversion_minutes, "reason": d.reason })),
         "outcome": match u.outcome { UpdateOutcome::Updated => "updated", UpdateOutcome::SwitchedToExisting => "switched", UpdateOutcome::AlreadyLatest => "already_latest", UpdateOutcome::Failed => "failed" },
         "from": u.from,
         "to": u.to,

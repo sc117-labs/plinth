@@ -2045,6 +2045,36 @@ pub mod extra_args {
         }
     }
 
+    /// The five Basalt flags removed in v0.12.0 (replaced by `--adapter` and the config's `adapter` key).
+    pub(crate) const REMOVED_BASALT_CONTROL_VECTOR_FLAGS: &[&str] = &[
+        "--control-vector",
+        "--control-vector-scaled",
+        "--control-vector-layer-range",
+        "--cvec-mode",
+        "--cvec-dir",
+    ];
+
+    /// If `args` contains any of the control-vector flags Basalt 0.12.0 removed, the sentence telling the person before
+    /// the engine starts, pointing at `--adapter`. The arguments are never rewritten or dropped by Plinth.
+    pub(crate) fn removed_basalt_control_vector_message(args: &[String]) -> Option<String> {
+        let mut found: Vec<&str> = Vec::new();
+        for a in args {
+            let flag = a.split_once('=').map_or(a.as_str(), |(f, _)| f);
+            if let Some(name) = REMOVED_BASALT_CONTROL_VECTOR_FLAGS.iter().copied().find(|f| *f == flag) {
+                if !found.contains(&name) {
+                    found.push(name);
+                }
+            }
+        }
+        if found.is_empty() {
+            return None;
+        }
+        let list = found.iter().map(|f| format!("`{f}`")).collect::<Vec<_>>().join(", ");
+        Some(format!(
+            "Basalt 0.12.0 removed {list}: use `--adapter FILE[,scale=S][,layers=A-B][,mode=add|project][,decode-only=1|0]` (or the `adapter` key in the config) instead. Plinth did not change your extra arguments; remove or replace them yourself. Basalt is started with a generated config file (serve --config) and takes no extra arguments, so it cannot start with them."
+        ))
+    }
+
     /// The extra arguments refused for `engine`, with the reason in one sentence, or `Ok(())` when the engine takes them
     /// all as they are. The shape rules run first. `strata_native` tells the Strata native route from its GGUF route
     /// (only the GGUF route reads pictures through a reader program; extra arguments go to the engine program either way).
@@ -2055,6 +2085,9 @@ pub mod extra_args {
         }
         let label = engine.label();
         if engine == EngineId::Basalt {
+            if let Some(message) = removed_basalt_control_vector_message(args) {
+                return Err(message);
+            }
             return Err(format!(
                 "{label} takes no extra arguments: it is started with a generated config file (serve --config), not an argument line. Use the Parameters controls for the settings Basalt reads, and remove the extra arguments from this profile"
             ));
@@ -2214,6 +2247,19 @@ mod tests {
         assert!(check_extra_args_for(EngineId::Basalt, false, &[]).is_ok());
         let e = check_extra_args_for(EngineId::Basalt, false, &["--temp".into()]).unwrap_err();
         assert!(e.contains("Basalt") && e.contains("config file"), "{e}");
+    }
+
+    #[test]
+    fn removed_control_vector_flags_point_at_adapter_without_rewriting_arguments() {
+        for flag in extra_args::REMOVED_BASALT_CONTROL_VECTOR_FLAGS {
+            let original = vec![flag.to_string(), "vector.gguf".to_string()];
+            let args = original.clone();
+            let e = check_extra_args_for(EngineId::Basalt, false, &args).unwrap_err();
+            assert!(e.contains(flag) && e.contains("--adapter") && e.contains("did not change"), "{flag}: {e}");
+            assert_eq!(args, original, "the person's arguments are kept as they are");
+        }
+        let e = check_extra_args_for(EngineId::Basalt, false, &["--cvec-mode=project".into(), "--cvec-dir".into(), "dir".into()]).unwrap_err();
+        assert!(e.contains("--cvec-mode") && e.contains("--cvec-dir") && e.contains("--adapter"), "{e}");
     }
 
     #[test]

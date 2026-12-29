@@ -20,6 +20,9 @@
 //!   signed feed (`q4_lite`, `hy4`, `inkling2`, `ling32`, `dsv41`).
 //! * PolyStrata — `README.md` "It runs fourteen models" and each family's page under `docs/models/`.
 //! * Basalt — `README.md` "Models" table and `docs/building.md#building-only-some-models` (`-DBASALT_MODELS` ids).
+//!   Official release archives from v0.12.0 leave `qwen35moe` out (the model is deprecated and opt-in with
+//!   `-DBASALT_MODELS=qwen35moe`), so that row does not list Basalt; a locally built binary that includes it is still
+//!   offered by the adapter's own probe (unlisted, not blocked).
 //! * llama.cpp — `crates/plinth-hub/data/llama-archs.json`, generated from `llama-arch.cpp` at the pinned release.
 //!
 //! An architecture no row names is [`llama.cpp`](EngineId::LlamaCpp) only, which is what the table has always meant:
@@ -50,7 +53,9 @@ pub const FAMILIES: &[Family] = &[
     Family {
         arch: "qwen35moe",
         label: "Qwen3.6-35B-A3B, Ornith 1.5, Tiel Coder, MiniCPM-V 4.7",
-        engines: &[EngineId::Strata, EngineId::Polystrata, EngineId::Basalt, EngineId::LlamaCpp],
+        // Official Basalt v0.12.0+ release archives omit Qwen3.6-35B-A3B; a build made with `-DBASALT_MODELS=qwen35moe`
+        // is still offered by the adapter (with the unlisted reason), never blocked.
+        engines: &[EngineId::Strata, EngineId::Polystrata, EngineId::LlamaCpp],
     },
     Family {
         arch: "hy_v4_flash",
@@ -170,6 +175,8 @@ mod tests {
         assert!(!reads(EngineId::Polystrata, "deepseek41"));
         // a Hy4-Flash pack is a Strata shape, and PolyStrata ships one too
         assert!(reads(EngineId::Strata, "hy_v4_flash") && reads(EngineId::Polystrata, "hy_v4_flash"));
+        // Basalt's official release archives from v0.12.0 no longer ship qwen35moe (a user-built binary may still run it)
+        assert!(!reads(EngineId::Basalt, "qwen35moe"));
     }
 
     #[test]

@@ -217,6 +217,10 @@ pub struct DerivedCompat {
     pub detail: String,
     pub conversion_bytes: Option<u64>,
     pub conversion_minutes: Option<u32>,
+    /// Why a `CannotRun` applies, for the window to word in the reader's language: `qwen35moe` when the model is
+    /// Qwen3.6-35B-A3B and the new official Basalt release no longer ships it; absent for the older layer-count case.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 impl DerivedCompat {
@@ -228,7 +232,7 @@ impl DerivedCompat {
             (CompatStatus::SmallRebuild, _) => (Some(TOKENIZER_BYTES), Some(1)),
             _ => (None, None),
         };
-        Self { status, what: what.into(), detail: detail.into(), conversion_bytes: bytes, conversion_minutes: minutes }
+        Self { status, what: what.into(), detail: detail.into(), conversion_bytes: bytes, conversion_minutes: minutes, reason: None }
     }
 }
 
@@ -1273,6 +1277,9 @@ impl Updater {
     }
 
     fn basalt_preview(&self, current: &InstalledBuild, t: &EngineTarget) -> DerivedCompat {
+        if t.repo == BASALT_REPO && crate::basalt::version_drops_qwen35moe(&t.version) && crate::basalt::library_has_qwen35moe(&self.lib) {
+            return cannot_run_qwen35moe_compat(&t.version, &current.build.version);
+        }
         if let Some(g) = crate::basalt::pinned_layer_groups_problem(&t.version) {
             return cannot_run_compat(&t.version, g);
         }
@@ -1834,6 +1841,13 @@ impl Updater {
         if let Err(e) = engine_build::write_engine_json(&staging, &meta, InstallMode::Downloaded, true) {
             cleanup(&staging);
             return Err(OFail::new("switch", Coded::new(Code::UpdateSwitchFailed).with("detail", e.to_string()), format!("The new build could not be recorded: {e}.")).into());
+        }
+        // An official Basalt release archive: mark it before the manifest is written, so verify/reuse sees the same bytes.
+        if engine == EngineId::Basalt {
+            if let Err(e) = engine_build::mark_official_release(&staging) {
+                cleanup(&staging);
+                return Err(OFail::new("switch", Coded::new(Code::UpdateSwitchFailed).with("detail", e.to_string()), format!("The new build could not be recorded: {e}.")).into());
+            }
         }
         let staged = match engine_build::installed_from(&staging) {
             Some(b) => b,
@@ -2397,6 +2411,9 @@ impl Updater {
                 })
             }
             EngineId::Basalt => {
+                if t.repo == BASALT_REPO && crate::basalt::version_drops_qwen35moe(&staged.build.version) && crate::basalt::library_has_qwen35moe(&self.lib) {
+                    return Some(cannot_run_qwen35moe_compat(&staged.build.version, &current.build.version));
+                }
                 if let Some(g) = crate::basalt::pinned_layer_groups_problem(&staged.build.version) {
                     return Some(cannot_run_compat(&staged.build.version, g));
                 }
@@ -2810,6 +2827,20 @@ pub(crate) fn pack_compat(pack: u32, formats: crate::basalt::FormatVersions) -> 
 /// The card for a build that cannot take the model file at all: said before the download, and no conversion is offered.
 pub(crate) fn cannot_run_compat(release: &str, g: crate::basalt::LayerGroups) -> DerivedCompat {
     DerivedCompat::new(CompatStatus::CannotRun, "pack", format!("{} Your model keeps using the old build.", crate::basalt::layer_groups_sentence(release, g)))
+}
+
+/// The official Basalt release `release` is v0.12.0 or newer and leaves `qwen35moe` out, and the library holds a
+/// Qwen3.6-35B-A3B model: the update can install the new official build, but that model keeps using the old build.
+pub(crate) fn cannot_run_qwen35moe_compat(release: &str, old: &str) -> DerivedCompat {
+    let mut c = DerivedCompat::new(
+        CompatStatus::CannotRun,
+        "pack",
+        format!(
+            "Basalt {release} no longer builds or ships Qwen3.6-35B-A3B (qwen35moe): its official release archives leave qwen35moe out, and only a build made with `-DBASALT_MODELS=qwen35moe` can run its packs. Your Qwen3.6-35B-A3B model keeps using the old build {old}; Plinth does not convert or change anything. The successor is Qwen4-35B-A3B."
+        ),
+    );
+    c.reason = Some("qwen35moe".into());
+    c
 }
 
 pub(crate) fn pack_made_by_compat(made_by: &str, release: &str) -> DerivedCompat {

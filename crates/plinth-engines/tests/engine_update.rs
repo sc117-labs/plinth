@@ -15,6 +15,7 @@ use plinth_engines::update::github::GithubClient;
 use plinth_engines::update::other::{read_record, CompatStatus};
 use plinth_engines::update::{ChecksumTrust, UpdateOptions, UpdateOutcome, UpdateSupport, Updater};
 use plinth_engines::*;
+use plinth_hub::gguf::builder::{GgufBuilder, V};
 use sha2::{Digest, Sha256};
 
 // ---- the fake server ---------------------------------------------------------------------------
@@ -382,6 +383,93 @@ fn setup() -> (tempfile::TempDir, Library, Fake) {
     install_old_poly(&lib);
     install_old_basalt(&lib);
     (t, lib, start_fake())
+}
+
+fn tiny_gguf_bytes(arch: &str) -> Vec<u8> {
+    GgufBuilder::new()
+        .kv("general.architecture", V::Str(arch.into()))
+        .kv(&format!("{arch}.block_count"), V::U32(40))
+        .tensor("blk.0.attn_q.weight", &[32, 32], 0)
+        .build(0)
+}
+
+/// A model file in the library, with an architecture header the manager and the update report read.
+fn library_model(lib: &Library, name: &str, arch: &str) -> PathBuf {
+    let path = lib.root().join("models").join("owner").join("repo").join("main").join(name);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, tiny_gguf_bytes(arch)).unwrap();
+    path
+}
+
+fn model_of(path: PathBuf, arch: &str) -> ModelFiles {
+    ModelFiles {
+        name: path.file_name().unwrap().to_string_lossy().into_owned(),
+        shards: vec![path],
+        total_bytes: 4,
+        facts: plinth_engines::gguf::GgufFacts { architecture: Some(arch.into()), block_count: Some(40), ..Default::default() },
+        companions: vec![],
+    }
+}
+
+fn blackwell() -> HardwareFacts {
+    HardwareFacts {
+        gpus: vec![GpuFacts {
+            name: "RTX 5070 Ti".into(),
+            vendor: GpuVendor::Nvidia,
+            vram_total_mib: 16_303,
+            vram_free_mib: None,
+            compute_capability: Some((12, 0)),
+            driver_version: Some("621.40".into()),
+            uuid: None,
+        }],
+        ram_total_bytes: 32 << 30,
+        ram_free_bytes: None,
+    }
+}
+
+fn update_basalt_to(fake: &Fake, lib: &Library, tag: &str) -> plinth_engines::update::UpdateReport {
+    fake.publish(BASALT, tag, vec![basalt_zip(tag, 2)]);
+    let u = fake.updater_with_converter(lib, tag);
+    let rep = u.update(EngineId::Basalt, &UpdateOptions::default(), &NoProgress).unwrap();
+    assert_eq!(rep.outcome, UpdateOutcome::Updated, "{tag}: {}", rep.message);
+    rep
+}
+
+/// A minimal version 2 `.basalt` container whose `meta` section names `architecture`.
+fn native_pack_with_arch(arch: &str) -> Vec<u8> {
+    let meta = serde_json::json!({ "gguf_kv": { "general.architecture": arch } }).to_string().into_bytes();
+    let offset = 64u64 + 128;
+    let total = offset + meta.len() as u64;
+    let mut b = vec![0u8; total as usize];
+    b[..8].copy_from_slice(b"BASALTMF");
+    b[8..12].copy_from_slice(&2u32.to_le_bytes());
+    b[12..16].copy_from_slice(&1u32.to_le_bytes());
+    b[16..24].copy_from_slice(&total.to_le_bytes());
+    b[64..68].copy_from_slice(b"meta");
+    b[128..136].copy_from_slice(&offset.to_le_bytes());
+    b[136..144].copy_from_slice(&(meta.len() as u64).to_le_bytes());
+    b[192..].copy_from_slice(&meta);
+    b
+}
+
+fn install_self_built_basalt(lib: &Library, version: &str) {
+    let d = lib.build_dir(EngineId::Basalt, &format!("{version}-cuda13"));
+    std::fs::create_dir_all(d.join("bin")).unwrap();
+    std::fs::create_dir_all(d.join("serve")).unwrap();
+    std::fs::create_dir_all(d.join("tools")).unwrap();
+    std::fs::create_dir_all(d.join("runtime")).unwrap();
+    std::fs::create_dir_all(d.join("converter")).unwrap();
+    std::fs::write(d.join("bin").join("basalt.exe"), engine_exe()).unwrap();
+    std::fs::write(d.join("bin").join("version.txt"), version).unwrap();
+    std::fs::write(d.join("serve").join("__init__.py"), "").unwrap();
+    std::fs::write(d.join("tools").join("model_file.py"), "VERSION = 2\n").unwrap();
+    std::fs::write(d.join("runtime").join("cudart64_13.dll"), "cuda").unwrap();
+    std::fs::write(d.join("converter").join("convert.py"), "# converter").unwrap();
+    write_engine_json_mode(&d, "basalt", version, "hardlinked", "bin/basalt.exe", "bin", serde_json::json!({
+        "runtime_dir": "root:runtime",
+        "converter_dir": "root:converter",
+        "python": example("fake_engine.exe").to_string_lossy(),
+    }));
 }
 
 fn active(lib: &Library, engine: EngineId) -> String {
@@ -923,6 +1011,139 @@ fn a_build_that_was_put_in_the_library_by_hand_is_never_the_update_even_with_the
         assert!(!by_hand.join(plinth_engines::build_manifest::MANIFEST_FILE).exists(), "{mode}");
         assert_eq!(dirs(&lib, EngineId::Basalt), ["v0.6.2-cuda13", "v0.7.2-cuda13"], "{mode}");
     }
+}
+
+#[test]
+fn basalt_011_to_012_keeps_qwen35moe_on_the_old_build_and_rollback_restores_it() {
+    let (t, lib, fake) = setup();
+    update_basalt_to(&fake, &lib, "v0.11.0");
+    assert_eq!(active(&lib, EngineId::Basalt), "v0.11.0");
+
+    let qwen_path = library_model(&lib, "qwen35moe.gguf", "qwen35moe");
+    let qwen = model_of(qwen_path, "qwen35moe");
+    fake.publish(BASALT, "v0.12.0", vec![basalt_zip("v0.12.0", 2)]);
+    let u = fake.updater_with_converter(&lib, "v0.12.0");
+    let check = u.check(EngineId::Basalt, true);
+    assert!(check.update_available, "{check:?}");
+    let d = check.derived.expect("the Qwen3.6 model is reported before the update");
+    assert_eq!(d.status, CompatStatus::CannotRun, "{}", d.detail);
+    assert_eq!(d.reason.as_deref(), Some("qwen35moe"));
+    assert!(d.detail.contains("qwen35moe") && d.detail.contains("-DBASALT_MODELS=qwen35moe") && d.detail.contains("v0.11.0"), "{}", d.detail);
+
+    let rep = u.update(EngineId::Basalt, &UpdateOptions::default(), &NoProgress).unwrap();
+    assert_eq!(rep.outcome, UpdateOutcome::Updated, "{}", rep.message);
+    assert_eq!(active(&lib, EngineId::Basalt), "v0.12.0");
+    let after = rep.derived.as_ref().expect("the update reports the model result");
+    assert_eq!(after.status, CompatStatus::CannotRun);
+    assert_eq!(after.reason.as_deref(), Some("qwen35moe"));
+    let builds = engine_build::installed_builds(&lib, EngineId::Basalt);
+    assert_eq!(builds[0].build.version, "v0.12.0");
+    assert!(engine_build::is_official_release_build(&builds[0].root));
+    assert!(!plinth_engines::basalt::official_release_without_qwen35moe(&builds[1]), "the older build still runs qwen35moe");
+
+    let ad = plinth_engines::basalt::BasaltAdapter::new(lib.clone());
+    let hw = blackwell();
+    // The model stays on v0.11.0 and says why; the other model uses v0.12.0.
+    let (chosen, why) = ad.pick_build_for(&LaunchOptions::default(), &qwen).unwrap();
+    assert_eq!(chosen.build.version, "v0.11.0");
+    let why = why.expect("the reason for keeping the old build is shown");
+    assert!(why.contains("v0.12.0") && why.contains("qwen35moe") && why.contains("-DBASALT_MODELS=qwen35moe"), "{why}");
+    let probe = ad.probe_model(&qwen, &hw);
+    assert_ne!(probe.level, SupportLevel::Unsupported, "{:?}", probe.reasons);
+    assert!(probe.warnings.iter().any(|w| w.contains("keeps using Basalt v0.11.0") && w.contains("-DBASALT_MODELS=qwen35moe")), "{:?}", probe.warnings);
+    // An explicit choice of the official v0.12.0 build is refused with the same explanation.
+    let mut explicit = LaunchOptions::default();
+    explicit.build = Some(builds[0].build.clone());
+    let err = ad.pick_build_for(&explicit, &qwen).unwrap_err().to_string();
+    assert!(err.contains("v0.12.0") && err.contains("qwen35moe") && err.contains("-DBASALT_MODELS=qwen35moe"), "{err}");
+
+    let other_path = t.path().join("qwen4.gguf");
+    std::fs::write(&other_path, tiny_gguf_bytes("qwen4exp")).unwrap();
+    let other = model_of(other_path, "qwen4exp");
+    let (chosen, why) = ad.pick_build_for(&LaunchOptions::default(), &other).unwrap();
+    assert_eq!(chosen.build.version, "v0.12.0");
+    assert!(why.is_none(), "{why:?}");
+    let other_probe = ad.probe_model(&other, &hw);
+    assert_ne!(other_probe.level, SupportLevel::Unsupported, "{:?}", other_probe.reasons);
+    assert!(!other_probe.warnings.iter().any(|w| w.contains("qwen35moe")), "{:?}", other_probe.warnings);
+
+    let back = u.rollback(EngineId::Basalt, false).unwrap();
+    assert_eq!(back.to, "v0.11.0");
+    assert_eq!(active(&lib, EngineId::Basalt), "v0.11.0");
+}
+
+#[test]
+fn basalt_011_to_012_for_other_models_reports_no_qwen35moe_refusal() {
+    let (_t, lib, fake) = setup();
+    update_basalt_to(&fake, &lib, "v0.11.0");
+    // A model of another architecture in the library must not be mistaken for qwen35moe.
+    let other_path = library_model(&lib, "qwen4.gguf", "qwen4exp");
+    let other = model_of(other_path, "qwen4exp");
+    fake.publish(BASALT, "v0.12.0", vec![basalt_zip("v0.12.0", 2)]);
+    let u = fake.updater_with_converter(&lib, "v0.12.0");
+    let check = u.check(EngineId::Basalt, true);
+    let d = check.derived.as_ref().expect("the derived report is present");
+    assert_ne!(d.status, CompatStatus::CannotRun, "{}", d.detail);
+    assert!(d.reason.is_none());
+    assert!(!d.detail.contains("qwen35moe"), "{}", d.detail);
+    let rep = u.update(EngineId::Basalt, &UpdateOptions::default(), &NoProgress).unwrap();
+    assert_eq!(rep.outcome, UpdateOutcome::Updated, "{}", rep.message);
+    assert_eq!(active(&lib, EngineId::Basalt), "v0.12.0");
+    let ad = plinth_engines::basalt::BasaltAdapter::new(lib.clone());
+    let probe = ad.probe_model(&other, &blackwell());
+    assert_ne!(probe.level, SupportLevel::Unsupported, "{:?}", probe.reasons);
+    let (chosen, why) = ad.pick_build_for(&LaunchOptions::default(), &other).unwrap();
+    assert_eq!(chosen.build.version, "v0.12.0");
+    assert!(why.is_none(), "{why:?}");
+}
+
+#[test]
+fn a_self_built_basalt_012_with_qwen35moe_is_not_blocked_while_an_official_release_is() {
+    let t = tempfile::tempdir().unwrap();
+    let lib = Library::new(t.path().join("lib-self"));
+    install_self_built_basalt(&lib, "v0.12.0");
+    let qwen_path = library_model(&lib, "qwen35moe.gguf", "qwen35moe");
+    let qwen = model_of(qwen_path, "qwen35moe");
+    let ad = plinth_engines::basalt::BasaltAdapter::new(lib.clone());
+    let hw = blackwell();
+    let probe = ad.probe_model(&qwen, &hw);
+    assert_ne!(probe.level, SupportLevel::Unsupported, "self-built builds are not blocked: {:?}", probe.reasons);
+    assert!(!probe.warnings.iter().any(|w| w.contains("no longer include")), "{:?}", probe.warnings);
+    let (chosen, why) = ad.pick_build_for(&LaunchOptions::default(), &qwen).unwrap();
+    assert_eq!(chosen.build.version, "v0.12.0");
+    assert!(why.is_none(), "{why:?}");
+
+    let pack_path = t.path().join("native.basalt");
+    let pack_bytes = native_pack_with_arch("qwen35moe");
+    std::fs::write(&pack_path, &pack_bytes).unwrap();
+    let native = ModelFiles {
+        name: "native.basalt".into(),
+        shards: vec![pack_path],
+        total_bytes: pack_bytes.len() as u64,
+        facts: plinth_engines::gguf::GgufFacts { architecture: Some("qwen35moe".into()), ..Default::default() },
+        companions: vec![],
+    };
+    let plan = ad.plan(&native, &LaunchOptions::default()).expect("a self-built qwen35moe build plans a native pack");
+    assert_eq!(plan.build.build.version, "v0.12.0");
+
+    // The same version from an official release archive is refused with the explanation.
+    let official = Library::new(t.path().join("lib-official"));
+    install_self_built_basalt(&official, "v0.12.0");
+    let build = &engine_build::installed_builds(&official, EngineId::Basalt)[0];
+    engine_build::mark_official_release(&build.root).unwrap();
+    let official_ad = plinth_engines::basalt::BasaltAdapter::new(official.clone());
+    let refused = official_ad.probe_model(&qwen, &hw);
+    assert_eq!(refused.level, SupportLevel::Unsupported);
+    assert!(refused.reasons[0].contains("qwen35moe") && refused.reasons[0].contains("-DBASALT_MODELS=qwen35moe"), "{:?}", refused.reasons);
+    let err = official_ad.pick_build_for(&LaunchOptions::default(), &qwen).unwrap_err().to_string();
+    assert!(err.contains("qwen35moe") && err.contains("-DBASALT_MODELS=qwen35moe"), "{err}");
+    let err = official_ad.plan(&native, &LaunchOptions::default()).unwrap_err().to_string();
+    assert!(err.contains("qwen35moe") && err.contains("-DBASALT_MODELS=qwen35moe"), "{err}");
+    let other_path = t.path().join("other.gguf");
+    std::fs::write(&other_path, tiny_gguf_bytes("qwen4exp")).unwrap();
+    let other = model_of(other_path, "qwen4exp");
+    let other_probe = official_ad.probe_model(&other, &hw);
+    assert_ne!(other_probe.level, SupportLevel::Unsupported, "other models stay offered: {:?}", other_probe.reasons);
 }
 
 // ---- rollback: which earlier builds may be started again ---------------------------------------

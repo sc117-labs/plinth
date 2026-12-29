@@ -1328,6 +1328,10 @@ fn install_engine_files(
             return Err(Error::Cancelled);
         }
         engine_build::write_engine_json(&staging, &meta, InstallMode::Downloaded, true)?;
+        if engine == EngineId::Basalt {
+            // Installed from Plinth's pinned official release: never a locally compiled build with the same version string.
+            engine_build::mark_official_release(&staging)?;
+        }
         // what the pinned checksums made, recorded before anything in the folder is run: an update that meets this build again
         // checks its files against it before it reuses it
         crate::build_manifest::write(&staging, engine, &meta.build.version, upstream.clone())?;

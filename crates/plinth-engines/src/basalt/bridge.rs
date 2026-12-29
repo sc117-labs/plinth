@@ -411,10 +411,10 @@ impl BasaltEngine {
         port: u16,
     ) -> ContractResult<crate::types::Prepared> {
         if !prepared.options.extra_args.is_empty() {
-            return Err(ContractError::blocked(
-                BlockCode::InvalidLaunchSpec,
-                "Basalt reads a generated config and cannot take extra arguments; nothing was started",
-            ));
+            let detail = crate::types::extra_args::removed_basalt_control_vector_message(&prepared.options.extra_args).unwrap_or_else(|| {
+                "Basalt reads a generated config and cannot take extra arguments; nothing was started".to_string()
+            });
+            return Err(ContractError::blocked(BlockCode::InvalidLaunchSpec, detail));
         }
         if !matches!(
             prepared.model.format,

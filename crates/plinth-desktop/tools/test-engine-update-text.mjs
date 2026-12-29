@@ -7,7 +7,8 @@ import { setCatalogs, setLanguage, t } from '../ui/js/i18n.js';
 test('PolyStrata tokenizer notes stay conditional, keep rebuild paths and distinguish verified sizes (#523/#351)', () => {
   const key = 'engupd.derived.small_rebuild';
   const source = readFileSync(new URL('../ui/js/engupd.js', import.meta.url), 'utf8');
-  assert.ok(source.split('engupd.derived.${').length - 1 >= 2, 'both the update card and the update result render the shared key');
+  assert.ok(source.includes('derivedKey(d)') && source.includes('derivedKey(r.derived)'), 'both the update card and the update result render the shared key');
+  assert.ok(source.includes('engupd.derived.cannot_run_qwen35moe'), 'the Qwen3.6-35B-A3B update result has its own explanation');
   for (const [lang, conditional, restart, prepare, cli, api, estimate] of [
     [
       'en',

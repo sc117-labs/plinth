@@ -808,6 +808,25 @@ fn detect_release_with(root: &Path, exe: &Path, pins: &[(&str, u64, &str)]) -> O
     })
 }
 
+/// The version line of `basalt --version`: `v0.7.2`, or the release format from later archives, `v0.12.0 (09a63c2896)`
+/// (with an optional `-dirty` inside the parentheses). A banner with any other trailing words is not a version answer.
+fn parse_version_line(text: &str) -> Option<String> {
+    let line = text.trim().lines().next()?.trim();
+    let version = match line.find(char::is_whitespace) {
+        None => line.to_string(),
+        Some(i) => {
+            let version = &line[..i];
+            let inside = line[i..].trim().strip_prefix('(')?.strip_suffix(')')?;
+            let commit = inside.strip_suffix("-dirty").unwrap_or(inside);
+            if commit.is_empty() || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return None;
+            }
+            version.to_string()
+        }
+    };
+    is_release_version(&version).then_some(version)
+}
+
 /// `basalt --version` (for example `v0.7.2`): the release folder's second witness. `None` when the exe will not answer.
 fn basalt_version_of(exe: &Path) -> Option<String> {
     use std::process::{Command, Stdio};
@@ -834,9 +853,7 @@ fn basalt_version_of(exe: &Path) -> Option<String> {
     if let Some(mut e) = child.stderr.take() {
         let _ = e.read_to_string(&mut text);
     }
-    let v = text.trim().lines().next()?.trim().to_string();
-    // `v0.7.2` exactly: a banner with more words is not a version answer.
-    is_release_version(&v).then_some(v)
+    parse_version_line(&text)
 }
 
 /// What checking a Basalt build's Python environment against the build's own `uv.lock` found.
@@ -1369,12 +1386,45 @@ impl BasaltAdapter {
         .ok_or_else(|| Error::NoBuild { engine: "Basalt".into() })
     }
 
-    /// The build whose pack this model uses. An explicit `opts.build` wins. Otherwise the first installed build (the active one
-    /// first) that can read the prepared pack: the pack's stamp names the build's own Basalt version (and the converter files and settings), and the pack's single-file header format must be one the
-    /// build's `tools/model_file.py` declares it reads (`VERSION` or `LEGACY_VERSION`). The format version alone is not enough, and a newer multi-part format is not claimed as supported. With none, the active build (the pack would be converted for it).
+    /// A build for a native `.basalt` pack, which needs no converted pack: an explicit `opts.build` wins; otherwise the first
+    /// compatible installed build (the active one first). An official Basalt release from v0.12.0 on no longer contains
+    /// Qwen3.6-35B-A3B (`qwen35moe`), so such a build is skipped for that model with the reason, never chosen over an older
+    /// or locally built one that can run it.
+    fn pick_native_build(&self, opts: &LaunchOptions, model: &ModelFiles) -> Result<(InstalledBuild, Option<String>)> {
+        let installed = self.installed();
+        let qwen35moe = model_is_qwen35moe(model);
+        if let Some(want) = &opts.build {
+            let build = installed.into_iter().find(|b| &b.build == want).ok_or_else(|| Error::NoBuild { engine: "Basalt".into() })?;
+            if qwen35moe && official_release_without_qwen35moe(&build) {
+                return Err(Error::Unsupported(qwen35moe_refusal_sentence(&build.build.version)));
+            }
+            return Ok((build, None));
+        }
+        let first = installed.first().cloned().ok_or_else(|| Error::NoBuild { engine: "Basalt".into() })?;
+        if !qwen35moe || !official_release_without_qwen35moe(&first) {
+            return Ok((first, None));
+        }
+        match installed.iter().find(|b| !official_release_without_qwen35moe(b)) {
+            Some(b) => Ok((b.clone(), Some(qwen35moe_old_build_sentence(&first.build.version, &b.build.version)))),
+            None => Err(Error::Unsupported(qwen35moe_refusal_sentence(&first.build.version))),
+        }
+    }
+
+    /// The build whose pack this model uses. An explicit `opts.build` wins (unless it is a known official release that
+    /// cannot run a `qwen35moe` model). Otherwise the first installed build (the active one first) that can read the
+    /// prepared pack: the pack's stamp names the build's own Basalt version (and the converter files and settings), and the
+    /// pack's single-file header format must be one the build's `tools/model_file.py` declares it reads (`VERSION` or
+    /// `LEGACY_VERSION`). The format version alone is not enough, and a newer multi-part format is not claimed as supported.
+    /// With none, the active build (the pack would be converted for it), except that a `qwen35moe` model stays on an older
+    /// build that can run it when the newest is an official release without that architecture.
     pub fn pick_build_for(&self, opts: &LaunchOptions, model: &ModelFiles) -> Result<(InstalledBuild, Option<String>)> {
+        let qwen35moe = model_is_qwen35moe(model);
         if opts.build.is_some() {
-            return Ok((self.pick_build(opts)?, None));
+            let build = self.pick_build(opts)?;
+            if qwen35moe && official_release_without_qwen35moe(&build) {
+                return Err(Error::Unsupported(qwen35moe_refusal_sentence(&build.build.version)));
+            }
+            return Ok((build, None));
         }
         let installed = self.installed();
         let first = installed.first().cloned().ok_or_else(|| Error::NoBuild { engine: "Basalt".into() })?;
@@ -1388,15 +1438,29 @@ impl BasaltAdapter {
             },
             _ => false,
         };
+        let compatible = |b: &InstalledBuild| !(qwen35moe && official_release_without_qwen35moe(b));
+        if qwen35moe && !compatible(&first) {
+            // The newest official release cannot run this architecture at all: keep the model on the first older or
+            // locally built build that can, preferring one that already has its converted pack.
+            let chosen = installed.iter().skip(1).find(|b| compatible(b) && usable(b)).or_else(|| installed.iter().skip(1).find(|b| compatible(b)));
+            return match chosen {
+                Some(b) => Ok((b.clone(), Some(qwen35moe_old_build_sentence(&first.build.version, &b.build.version)))),
+                None => Err(Error::Unsupported(qwen35moe_refusal_sentence(&first.build.version))),
+            };
+        }
         if usable(&first) {
             return Ok((first, None));
         }
-        match installed.iter().skip(1).find(|b| usable(b)) {
+        match installed.iter().skip(1).find(|b| compatible(b) && usable(b)) {
             Some(b) => {
-                let why = format!(
-                    "Basalt {} is the newest build, but it has no converted pack of this model: the pack that exists was made by Basalt {} (its stamp records that version, the converter files and the settings) and {} cannot be shown to read it, so this model runs on {}. Converting the pack again would take about an hour and 37 GB; Plinth never does that by itself.",
-                    first.build.version, b.build.version, first.build.version, b.build.version
-                );
+                let why = if qwen35moe {
+                    qwen35moe_old_build_sentence(&first.build.version, &b.build.version)
+                } else {
+                    format!(
+                        "Basalt {} is the newest build, but it has no converted pack of this model: the pack that exists was made by Basalt {} (its stamp records that version, the converter files and the settings) and {} cannot be shown to read it, so this model runs on {}. Converting the pack again would take about an hour and 37 GB; Plinth never does that by itself.",
+                        first.build.version, b.build.version, first.build.version, b.build.version
+                    )
+                };
                 Ok((b.clone(), Some(why)))
             }
             None => Ok((first, None)),
@@ -2116,6 +2180,91 @@ pub fn version_shape_known(version: &str) -> bool {
     crate::update::issues::compare_versions(version, "v0.7.0").is_some()
 }
 
+/// The architecture id of Qwen3.6-35B-A3B, deprecated upstream and left out of official release archives from v0.12.0 on.
+pub const QWEN35MOE_ARCH: &str = "qwen35moe";
+/// The first official release whose archives and default builds leave `qwen35moe` out.
+pub const QWEN35MOE_REMOVED_IN: &str = "v0.12.0";
+
+/// Whether an official release of this version no longer ships Qwen3.6-35B-A3B (`qwen35moe`). Only a version string
+/// that can be compared with `v0.12.0` and is at least that new qualifies; an unknown string is never treated as new.
+pub fn version_drops_qwen35moe(version: &str) -> bool {
+    crate::update::issues::compare_versions(version, QWEN35MOE_REMOVED_IN).is_some_and(|o| o != std::cmp::Ordering::Less)
+}
+
+/// Whether this model is Qwen3.6-35B-A3B by the architecture its own header or pack metadata declares.
+pub fn model_is_qwen35moe(model: &ModelFiles) -> bool {
+    model.facts.architecture.as_deref().is_some_and(|a| a.eq_ignore_ascii_case(QWEN35MOE_ARCH))
+}
+
+/// Whether `build` is an official Basalt release archive of v0.12.0 or newer, whose default build and release
+/// archives leave Qwen3.6-35B-A3B (`qwen35moe`) out. A build made from source with `-DBASALT_MODELS=qwen35moe` has no
+/// official release provenance (or a different upstream record) and is never treated as missing the model.
+pub fn official_release_without_qwen35moe(build: &InstalledBuild) -> bool {
+    if !version_drops_qwen35moe(&build.build.version) {
+        return false;
+    }
+    if engine_build::is_official_release_build(&build.root) {
+        return true;
+    }
+    match crate::build_manifest::read(&build.root) {
+        crate::build_manifest::ManifestState::Present(m) => {
+            m.engine == EngineId::Basalt
+                && m.upstream.repo == crate::update::BASALT_REPO
+                && m.upstream.trust.is_trusted()
+                && m.version == build.build.version
+        }
+        _ => false,
+    }
+}
+
+/// The plain reason an official release without `qwen35moe` is refused for that model.
+pub fn qwen35moe_refusal_sentence(version: &str) -> String {
+    format!(
+        "Official Basalt {version} release archives no longer include Qwen3.6-35B-A3B ({QWEN35MOE_ARCH}): only a build made with `-DBASALT_MODELS={QWEN35MOE_ARCH}` can run its packs. Plinth did not start this model; keep a compatible older build or use a build made with that option."
+    )
+}
+
+/// Why a model stays on an older build when the newest installed build is an official release without `qwen35moe`.
+pub fn qwen35moe_old_build_sentence(newest: &str, chosen: &str) -> String {
+    format!(
+        "Basalt {newest} is the newest build, but it is an official release archive without Qwen3.6-35B-A3B ({QWEN35MOE_ARCH}); only a build made with `-DBASALT_MODELS={QWEN35MOE_ARCH}` can run it. This model keeps using Basalt {chosen}, which can run it."
+    )
+}
+
+/// The architecture a model file in the library declares, read from its header (GGUF) or its `meta` section (`.basalt`).
+fn architecture_of_model_path(path: &Path) -> Option<String> {
+    match path.extension().and_then(|e| e.to_str()) {
+        Some(e) if e.eq_ignore_ascii_case("basalt") => pack_meta::facts(path).and_then(|f| f.architecture),
+        Some(e) if e.eq_ignore_ascii_case("gguf") => plinth_runtime::gguf_peek::file_role_with_arch(path).1,
+        _ => None,
+    }
+}
+
+/// Whether the library holds any Qwen3.6-35B-A3B (`qwen35moe`) model (a GGUF or native `.basalt` in `models/`, or a
+/// converted `.basalt` pack in `derived/basalt`). Used by the update report to say why an official Basalt 0.12.0+
+/// update cannot replace the build that runs such a model. Reads headers and pack metadata only; nothing is written.
+pub fn library_has_qwen35moe(lib: &Library) -> bool {
+    for m in crate::manage::list_library_models(lib) {
+        let Ok(path) = crate::manage::resolve_model(lib, &m.id) else { continue };
+        if architecture_of_model_path(&path).is_some_and(|a| a.eq_ignore_ascii_case(QWEN35MOE_ARCH)) {
+            return true;
+        }
+    }
+    if let Ok(rd) = std::fs::read_dir(lib.root().join("derived").join(EngineId::Basalt.as_str())) {
+        for e in rd.flatten() {
+            if !e.file_name().to_string_lossy().starts_with("pack-") {
+                continue;
+            }
+            if let Some(pack) = find_pack(&e.path()) {
+                if pack_meta::facts(&pack).and_then(|f| f.architecture).is_some_and(|a| a.eq_ignore_ascii_case(QWEN35MOE_ARCH)) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 pub(crate) fn config_json(pack: &Path, alias: &str, ctx: u32, port: u16, budget_gib: f64) -> String {
     config_json_for(pack, alias, ctx, port, Some(budget_gib), true, false, 0, false)
@@ -2408,6 +2557,7 @@ impl BasaltAdapter {
         // refused here, in one sentence (a start could not run it), and a file a release merely ships beside them (the probe
         // helper, the licence files) is linked only when it is there (issue #124: a missing optional file is not a reason to
         // refuse a folder).
+        let official_release = !is_pinned && release.is_some();
         let (exe_rel, parts, version) = if is_pinned {
             (
                 PathBuf::from("src/bin/basalt.exe"),
@@ -2506,8 +2656,13 @@ impl BasaltAdapter {
             }
         }
         let external_components: Vec<(String, PathBuf)> = comp("python").map(|py| vec![("python".into(), py)]).unwrap_or_default();
+        let build_ref = BuildRef { engine: EngineId::Basalt, version, backend: Backend::Cuda13 };
+        // An existing build of the same version/backend is returned as it is by import_build (it may be the user's own
+        // compiled build); only a newly imported official folder is marked as an official release.
+        let dest = self.library.build_dir(build_ref.engine, &build_ref.dir_name());
+        let already_installed = engine_build::installed_from(&dest).is_some();
         let meta = BuildMeta {
-            build: BuildRef { engine: EngineId::Basalt, version, backend: Backend::Cuda13 },
+            build: build_ref,
             commit: found.commit.clone(),
             server_exe_rel: exe_rel.clone(),
             linked_components: linked,
@@ -2515,7 +2670,11 @@ impl BasaltAdapter {
             library_components,
             imported_from: found.root.clone(),
         };
-        engine_build::import_build(&self.library, &meta, &items, sink)
+        let build = engine_build::import_build(&self.library, &meta, &items, sink)?;
+        if official_release && !already_installed {
+            engine_build::mark_official_release(&build.root)?;
+        }
+        Ok(build)
     }
 }
 
@@ -2540,25 +2699,51 @@ impl EngineAdapter for BasaltAdapter {
 
     fn probe_model(&self, model: &ModelFiles, hw: &HardwareFacts) -> Support {
         let base = self.probe_support(hw);
+        let qwen35moe = model_is_qwen35moe(model);
+        let installed = self.installed();
+        // Official Basalt 0.12.0+ archives leave Qwen3.6-35B-A3B (qwen35moe) out. Only when every installed build is
+        // known to be such an official release is the model unsupported here; a build made with
+        // `-DBASALT_MODELS=qwen35moe` (or an older official build) stays allowed and the engine decides.
+        let qwen35moe_unavailable = qwen35moe && !installed.is_empty() && installed.iter().all(official_release_without_qwen35moe);
+        let skipped_newest = || {
+            installed.first().filter(|b| official_release_without_qwen35moe(b)).and_then(|newest| {
+                installed.iter().find(|b| !official_release_without_qwen35moe(b)).map(|older| qwen35moe_old_build_sentence(&newest.build.version, &older.build.version))
+            })
+        };
         // A `.basalt` pack is Basalt's file: any of them is offered. The published pack is verified and gets no
         // warning; any other — an upstream or third-party pack whose bytes Plinth cannot confirm — is offered as
         // unverified, named by its file, size and recorded digest when there is one. Whether Basalt can load it is
         // Basalt's answer at start, never a Plinth pre-check on its digest.
         if native_pack::is_basalt_pack(model) {
-            if native_pack::is_verified(&self.library, model) {
-                return base;
+            if qwen35moe_unavailable {
+                return Support { level: SupportLevel::Unsupported, reasons: vec![qwen35moe_refusal_sentence(installed.first().map_or(VERSION, |b| b.build.version.as_str()))], warnings: Vec::new() };
             }
-            let file = model.first();
-            let size = std::fs::metadata(file).map(|m| m.len()).unwrap_or(model.total_bytes);
-            let sha = model_digest::known(&self.library, file);
             let mut s = base;
-            s.warnings.push(native_pack::unverified_sentence(file, size, sha.as_deref()));
+            if qwen35moe {
+                if let Some(w) = skipped_newest() {
+                    s.warnings.push(w);
+                }
+            }
+            if !native_pack::is_verified(&self.library, model) {
+                let file = model.first();
+                let size = std::fs::metadata(file).map(|m| m.len()).unwrap_or(model.total_bytes);
+                let sha = model_digest::known(&self.library, file);
+                s.warnings.push(native_pack::unverified_sentence(file, size, sha.as_deref()));
+            }
             return s;
         }
         match qwen4::require_gguf("Basalt", model) {
             Ok(()) => {
+                if qwen35moe_unavailable {
+                    return Support { level: SupportLevel::Unsupported, reasons: vec![qwen35moe_refusal_sentence(installed.first().map_or(VERSION, |b| b.build.version.as_str()))], warnings: Vec::new() };
+                }
                 let mut warnings = qwen4::gguf_warnings("Basalt", model);
-                let version = self.installed().first().map(|b| b.build.version.clone()).unwrap_or_else(|| VERSION.to_string());
+                if qwen35moe {
+                    if let Some(w) = skipped_newest() {
+                        warnings.push(w);
+                    }
+                }
+                let version = installed.first().map(|b| b.build.version.clone()).unwrap_or_else(|| VERSION.to_string());
                 if let Some(g) = layer_groups_problem(&version, &model.facts) {
                     warnings.push(format!("{} Plinth converts the file anyway and the engine decides at start.", layer_groups_sentence(&version, g)));
                 }
@@ -2644,9 +2829,12 @@ impl EngineAdapter for BasaltAdapter {
         // load). A GGUF, whatever its name or architecture, is never replaced by it; it converts below.
         if native_pack::is_basalt_pack(model) {
             let pack = model.first().to_path_buf();
-            let build = self.pick_build(opts)?;
+            let (build, why_old_build) = self.pick_native_build(opts, model)?;
             let verified = native_pack::is_verified(&self.library, model);
             let mut warnings = vec!["The engine's result is recorded as it is, including a failed load.".to_string()];
+            if let Some(why) = why_old_build {
+                warnings.push(why);
+            }
             warnings.extend(missing_part_warnings(&build));
             warnings.extend(kv_plan_warnings(&build, model, opts));
             // `basalt_mtp` decides a conversion, not this pack: a native pack is run as it is and carries whatever drafter
@@ -7207,6 +7395,32 @@ mod serve_python_env_tests {
         let dir = prepare_isolated_env(&build).expect("an existing prepared folder is accepted without overwriting");
         assert_eq!(dir, recovery);
         assert_eq!(std::fs::read(recovery.join("uv.lock")).unwrap(), b"user edited lock", "an existing project file is preserved");
+    }
+}
+
+/// Official Basalt v0.12.0's `--version` prints `v0.12.0 (short-hash)`, and official release archives from that version
+/// leave Qwen3.6-35B-A3B (`qwen35moe`) out.
+#[cfg(test)]
+mod release_version_and_qwen35moe {
+    use super::{parse_version_line, version_drops_qwen35moe};
+
+    #[test]
+    fn version_line_accepts_the_release_banner_with_a_short_commit_hash() {
+        assert_eq!(parse_version_line("v0.7.2\n").as_deref(), Some("v0.7.2"));
+        assert_eq!(parse_version_line("v0.12.0 (09a63c2896)\n").as_deref(), Some("v0.12.0"));
+        assert_eq!(parse_version_line("v0.12.0 (09a63c2896-dirty)\n").as_deref(), Some("v0.12.0"));
+        assert_eq!(parse_version_line("fake-engine v0.12.0").as_deref(), None);
+        assert_eq!(parse_version_line("v0.12.0 (not-hex)").as_deref(), None);
+    }
+
+    #[test]
+    fn qwen35moe_is_removed_from_official_releases_starting_at_v0_12_0() {
+        assert!(!version_drops_qwen35moe("v0.11.0"));
+        assert!(!version_drops_qwen35moe("v0.11.9"));
+        assert!(version_drops_qwen35moe("v0.12.0"));
+        assert!(version_drops_qwen35moe("v0.12.1"));
+        assert!(version_drops_qwen35moe("v0.13.0"));
+        assert!(!version_drops_qwen35moe("unknown"));
     }
 }
 

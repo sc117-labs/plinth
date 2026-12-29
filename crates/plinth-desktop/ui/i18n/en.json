@@ -662,6 +662,7 @@
   "engupd.confirm.repair_running": "The running model {model} is stopped first and started again with the repaired Control companion. If it does not start, Plinth restores the previous build records and starts it again.",
   "engupd.confirm.repair_title": "Repair the Control companion for {engine} {version}",
   "engupd.derived.cannot_run": "The new build cannot run your model file: its layer count is not a multiple of 4, so converting it would not help and Plinth does not offer it. Your model keeps using the old build. You can use Basalt 0.6.2 or the official Basalt pack of this model.",
+  "engupd.derived.cannot_run_qwen35moe": "Official Basalt 0.12.0 and newer releases no longer include Qwen3.6-35B-A3B (qwen35moe); only a build made with -DBASALT_MODELS=qwen35moe can run it. Plinth installs the new build, but your Qwen3.6-35B-A3B model keeps using the old build; nothing is converted or changed. The successor is Qwen4-35B-A3B.",
   "engupd.derived.compatible": "The files already converted for your model keep working with the new build.",
   "engupd.derived.kept_old": "Your model keeps using the old build {version}.",
   "engupd.derived.needs_conversion": "The files already converted for your model do not work with the new build. Converting again takes about {minutes} min and {size} of disk space. Plinth never starts that by itself: until you convert, your model keeps using the old build.",

@@ -760,6 +760,41 @@ pub fn write_engine_json(dir: &Path, meta: &BuildMeta, mode: InstallMode, manife
     std::fs::write(&path, serde_json::to_vec_pretty(&json).map_err(|source| Error::Json { path: path.clone(), source })?).at(&path)
 }
 
+const OFFICIAL_RELEASE_KEY: &str = "official_release";
+
+/// Marks a build folder imported from an official Basalt release package: the folder's files were checked against the
+/// official release archive or executable (not compiled locally with the same version string). The fact is kept beside
+/// `engine.json`'s fields as extra metadata; older readers ignore it, and a user-built binary never gets it.
+pub fn mark_official_release(dir: &Path) -> Result<()> {
+    let path = dir.join(ENGINE_JSON);
+    let bytes = std::fs::read(&path).at(&path)?;
+    let mut value: serde_json::Value = serde_json::from_slice(&bytes).map_err(|source| Error::Json { path: path.clone(), source })?;
+    let Some(obj) = value.as_object_mut() else {
+        return Err(Error::Unsupported(format!("{} is not a JSON object.", path.display())));
+    };
+    obj.insert(OFFICIAL_RELEASE_KEY.into(), serde_json::Value::Bool(true));
+    let tmp = dir.join(".engine.json.official.tmp");
+    let payload = serde_json::to_vec_pretty(&value).map_err(|source| Error::Json { path: path.clone(), source })?;
+    if let Err(source) = std::fs::write(&tmp, payload).at(&tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(source);
+    }
+    if let Err(source) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(Error::Io { path, source });
+    }
+    Ok(())
+}
+
+/// Whether this library build was imported from a verified official release package (`mark_official_release`).
+pub fn is_official_release_build(dir: &Path) -> bool {
+    std::fs::read(dir.join(ENGINE_JSON))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|value| value.get(OFFICIAL_RELEASE_KEY).and_then(serde_json::Value::as_bool))
+        .unwrap_or(false)
+}
+
 /// The bytes of an existing library build's `engine.json` with only the recorded `components` paths rewritten.
 /// The component values are relative to `library_root` and recorded with the `lib:` prefix, exactly as an update writes
 /// them. Used when the same engine version keeps its engine folder and only its Control companion is repaired.

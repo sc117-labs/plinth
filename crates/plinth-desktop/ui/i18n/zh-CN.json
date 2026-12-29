@@ -662,6 +662,7 @@
   "engupd.confirm.repair_running": "正在运行的模型 {model} 会先停止，再用修复后的 Control 组件重新启动。如果启动失败，Plinth 会恢复先前的构建记录并重新启动它",
   "engupd.confirm.repair_title": "修复 {engine} {version} 的 Control 组件",
   "engupd.derived.cannot_run": "新版本跑不了你的模型文件：它的层数不是 4 的整数倍，转换也没有用，所以 Plinth 不提供转换。你的模型继续使用旧版本。可以改用 Basalt 0.6.2，或者用 Basalt 官方发布的这个模型的包",
+  "engupd.derived.cannot_run_qwen35moe": "Basalt 0.12.0 及更新的官方发布不再包含 Qwen3.6-35B-A3B（qwen35moe），只有用 -DBASALT_MODELS=qwen35moe 自行编译的版本才能运行它。Plinth 会安装新版本，但你的 Qwen3.6-35B-A3B 模型继续使用旧版本，不会自动转换或改动任何文件。后继模型是 Qwen4-35B-A3B。",
   "engupd.derived.compatible": "你的模型已经转换好的文件在新版本上继续可用",
   "engupd.derived.kept_old": "你的模型继续使用旧版本 {version}",
   "engupd.derived.needs_conversion": "你的模型已经转换好的文件在新版本上不能用。重新转换大约需要 {minutes} 分钟和 {size} 磁盘空间。Plinth 不会自动开始转换，转换之前模型继续使用旧版本",
