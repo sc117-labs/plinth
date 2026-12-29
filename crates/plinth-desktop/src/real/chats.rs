@@ -21,7 +21,7 @@ use plinth_chatstore::{ChatStore, ConversationId, Error, ImportFault, MessageId,
 use plinth_core::msg::{Code, Coded};
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
@@ -50,6 +50,10 @@ pub struct Chats {
     grants: Mutex<HashMap<(ConversationId, String, String), String>>,
     /// Tool calls waiting for `chats_tool_decide`, by (request, seq).
     decisions: Mutex<HashMap<(String, i64), DecisionSlot>>,
+    /// Message ids that came from an import, by conversation. In memory only; messages made after an import are not in it.
+    imported: Mutex<HashSet<(ConversationId, MessageId)>>,
+    /// Imported conversations whose existing messages were already recorded.
+    imported_seeded: Mutex<HashSet<ConversationId>>,
     /// How long a search request may wait for its service.
     search_timeout: Duration,
     /// Held while the file of the assistants is read or written. Whether that has happened since Plinth started.
@@ -132,6 +136,8 @@ impl Chats {
             turns: Mutex::default(),
             grants: Mutex::default(),
             decisions: Mutex::default(),
+            imported: Mutex::default(),
+            imported_seeded: Mutex::default(),
             search_timeout: search::SILENCE,
             assistants: Default::default(),
             reading: Mutex::default(),
@@ -337,6 +343,32 @@ impl Chats {
         self.grants.lock().unwrap_or_else(|p| p.into_inner()).retain(|(_, server, _), _| server != "search");
     }
 
+    /// Remembers every message an imported conversation holds now as brought in by the import.
+    async fn mark_imported(&self, store: &Arc<ChatStore>, conversation: ConversationId) {
+        let ids = on(store, move |s| s.message_ids(conversation)).await.unwrap_or_default();
+        {
+            let mut imported = self.imported.lock().unwrap_or_else(|p| p.into_inner());
+            for id in ids {
+                imported.insert((conversation, id));
+            }
+        }
+        self.imported_seeded.lock().unwrap_or_else(|p| p.into_inner()).insert(conversation);
+    }
+
+    /// The message ids of a conversation that came from an import. For an imported conversation first seen after a
+    /// start, every message already there counts as imported; replies written from now on have ids outside the set.
+    async fn imported_of(&self, store: &Arc<ChatStore>, conversation: ConversationId, imported: bool) -> HashSet<MessageId> {
+        if !imported {
+            return HashSet::new();
+        }
+        let seeded = self.imported_seeded.lock().unwrap_or_else(|p| p.into_inner()).contains(&conversation);
+        if !seeded {
+            self.mark_imported(store, conversation).await;
+        }
+        let map = self.imported.lock().unwrap_or_else(|p| p.into_inner());
+        map.iter().filter(|(c, _)| *c == conversation).map(|(_, id)| *id).collect()
+    }
+
     /// The saved search service with its key, for a turn that selected web search. `None` when there is none (or the
     /// platform has nowhere to keep the key).
     async fn search_config(&self) -> Option<search::Config> {
@@ -429,6 +461,8 @@ impl Chats {
         if leaving == Leaving::Quit {
             *self.temporary.lock().unwrap() = None;
             self.grants.lock().unwrap_or_else(|p| p.into_inner()).clear();
+            self.imported.lock().unwrap_or_else(|p| p.into_inner()).clear();
+            self.imported_seeded.lock().unwrap_or_else(|p| p.into_inner()).clear();
         }
     }
 

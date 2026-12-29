@@ -28,7 +28,7 @@ use plinth_engines::{
 };
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashSet},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -201,6 +201,10 @@ fn db_end(e: Error) -> End {
     }
 }
 
+fn complete_json_object(text: &str) -> bool {
+    serde_json::from_str::<Value>(text).is_ok_and(|value| value.is_object())
+}
+
 fn tool_row(round: i64, seq: i64, call: &PendingCall, status: ToolStatus, result: Option<String>, is_error: bool, ms: Option<i64>) -> ToolCall {
     ToolCall {
         seq,
@@ -315,6 +319,8 @@ pub(super) async fn start(app: &Arc<App>, page: Page, turn: Ask) -> Result<Value
         }
         Op::Continue { content } => TurnOp::Send { content, files: Vec::new() },
     };
+    // 在 begin_turn 写新回复之前记下导入带来的消息：新回复的 id 不在里面，它的不透明字段可以回传。
+    let imported_ids = app.chats.imported_of(&store, conversation, imported).await;
     let saved = ask(&store, move |s| s.begin_turn(TurnRequest { conversation, parent, expected_version: version, op })).await?;
     held.saved_as(saved.reply);
     let choice = ask(&store, move |s| s.tools(conversation)).await?;
@@ -366,7 +372,7 @@ pub(super) async fn start(app: &Arc<App>, page: Page, turn: Ask) -> Result<Value
         tools: tools_defs,
         search,
         search_dest,
-        imported,
+        imported: imported_ids,
         total_usage: ReplyUsage::default(),
         completion_total: None,
         rounds_done: 0,
@@ -586,8 +592,8 @@ struct Reply {
     search: Option<search::Config>,
     /// Destination of a remembered permission: route (local/cloud target) plus the search provider host.
     search_dest: String,
-    /// Whether this conversation came from an import (opaque fields are never sent back there).
-    imported: bool,
+    /// Ids of messages that came from an import: their opaque fields are never sent back.
+    imported: HashSet<MessageId>,
     /// The figures over all model requests of this reply.
     total_usage: ReplyUsage,
     completion_total: Option<u64>,
@@ -771,7 +777,7 @@ impl Reply {
         let own = self.own.clone();
         let tools_on = !self.tools.is_empty();
         let (conversation, reply_id) = (self.conversation, self.id);
-        let history = tools::History { target: self.target.clone(), local: matches!(self.route, Route::Local(_)), imported: self.imported };
+        let history = tools::History { target: self.target.clone(), local: matches!(self.route, Route::Local(_)), imported: self.imported.clone() };
         let path_for = path.clone();
         let current = round > 0;
         let list = on(&self.store, move |s| {
@@ -967,7 +973,29 @@ impl Reply {
         if let Some(list) = delta.get("tool_calls").and_then(Value::as_array) {
             let at = self.at.1 as i64 + content.encode_utf16().count() as i64;
             for (pos, item) in list.iter().enumerate() {
-                let index = item.get("index").and_then(Value::as_u64).map(|n| n as usize).unwrap_or(if list.len() == 1 { 0 } else { pos });
+                let explicit = item.get("index").and_then(Value::as_u64).map(|n| n as usize);
+                let index = match explicit {
+                    Some(index) => index,
+                    None if list.len() > 1 => pos,
+                    None => {
+                        // 单个且没有 index：可能是同一调用的后续分片，也可能是下一个完整调用（Gemini 兼容流）。
+                        // 前一个调用参数已经完整、这一片的 id 又不同，就当成新调用，否则并到最后一个调用上。
+                        let last = self.round_calls.keys().next_back().copied();
+                        let incoming = item.get("id").and_then(Value::as_str).filter(|s| !s.is_empty());
+                        let starts_new = match (last, incoming) {
+                            (Some(last), Some(id)) => self
+                                .round_calls
+                                .get(&last)
+                                .is_some_and(|builder| !builder.id.is_empty() && builder.id != id && complete_json_object(&builder.arguments)),
+                            _ => false,
+                        };
+                        match last {
+                            Some(last) if starts_new => last + 1,
+                            Some(last) => last,
+                            None => 0,
+                        }
+                    }
+                };
                 let builder = self.round_calls.entry(index).or_insert_with(|| CallBuild { id: String::new(), name: String::new(), arguments: String::new(), extra: None, extra_bad: false, at });
                 push_fragment(&mut builder.id, item.get("id").and_then(Value::as_str));
                 if let Some(func) = item.get("function") {

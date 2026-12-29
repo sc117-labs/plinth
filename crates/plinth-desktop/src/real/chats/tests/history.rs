@@ -3,7 +3,8 @@
 use super::*;
 use super::super::own::Own;
 use super::super::tools::{self, History};
-use plinth_chatstore::{ChatStore, ConversationId, Finish, MessageRound, NewConversation, ReasoningField, RequestPath, Status, Target, TargetKind, ToolStatus, TurnOp, TurnRequest};
+use plinth_chatstore::{ChatStore, ConversationId, Finish, MessageId, MessageRound, NewConversation, ReasoningField, RequestPath, Status, Target, TargetKind, ToolStatus, TurnOp, TurnRequest};
+use std::collections::HashSet;
 
 fn cloud_target(host: &str, model: &str) -> Target {
     Target { kind: TargetKind::Service, service_id: Some("ref-1".into()), model: model.into(), instance_alias: None, host: Some(host.into()) }
@@ -13,6 +14,7 @@ struct HistoryFixture {
     _dir: tempfile::TempDir,
     store: ChatStore,
     conversation: ConversationId,
+    reply: MessageId,
     path: RequestPath,
 }
 
@@ -58,11 +60,12 @@ fn history_fixture(stored: Target, reasoning_field: ReasoningField, with_rounds:
     }
     let version = store.get(c).unwrap().version;
     let t2 = store.begin_turn(TurnRequest { conversation: c, parent: Some(t.reply), expected_version: version, op: TurnOp::Send { content: "next".into(), files: vec![] } }).unwrap();
-    HistoryFixture { _dir: dir, store, conversation: c, path: t2.request }
+    HistoryFixture { _dir: dir, store, conversation: c, reply: t.reply, path: t2.request }
 }
 
 impl HistoryFixture {
     fn messages(&self, current: Target, local: bool, imported: bool) -> Vec<Value> {
+        let imported = if imported { HashSet::from([self.reply]) } else { HashSet::new() };
         let history = History { target: current, local, imported };
         tools::messages(&self.store, self.conversation, &self.path, None, &Own::default(), &history).unwrap()
     }
@@ -106,11 +109,16 @@ fn history_sends_thinking_by_host_rules_and_opaque_fields_only_for_the_same_targ
         assert!(list[0].get("encrypted_content").is_none() && list[0]["tool_calls"][0].get("extra_content").is_none(), "{host}");
     }
 
-    // 导入的对话：不透明字段一律不回传，纯文本思考照旧
+    // 导入的对话：导入消息的不透明字段一律不回传，纯文本思考照旧；导入后新写的回复（不在集合里）仍可带
     let imported = fixture.messages(stored.clone(), false, true);
     let list = assistants(&imported);
     assert_eq!(list[0]["reasoning_content"], "think0");
     assert!(list[0].get("encrypted_content").is_none() && list[0]["tool_calls"][0].get("extra_content").is_none());
+    let fresh = History { target: stored.clone(), local: false, imported: HashSet::from([MessageId(999_999)]) };
+    let fresh_messages = tools::messages(&fixture.store, fixture.conversation, &fixture.path, None, &Own::default(), &fresh).unwrap();
+    let fresh_list = assistants(&fresh_messages);
+    assert_eq!(fresh_list[0]["encrypted_content"], "cipher0");
+    assert_eq!(fresh_list[0]["tool_calls"][0]["extra_content"], json!({ "google": { "thought_signature": "sig0" } }));
 
     // Gemini：不要 reasoning_content；同目标时带不透明字段
     let gemini_target = cloud_target("generativelanguage.googleapis.com", "gemini-3");

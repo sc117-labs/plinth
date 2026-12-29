@@ -64,6 +64,15 @@ impl ChatStore {
         self.lock().flush_pending(reply)
     }
 
+    /// The ids of every message of a conversation that is not deleted, oldest first.
+    pub fn message_ids(&self, id: ConversationId) -> Result<Vec<MessageId>> {
+        let inner = self.lock();
+        live_conversation(&inner.conn, id)?;
+        let mut st = inner.conn.prepare("SELECT id FROM messages WHERE conversation_id = ?1 AND deletion_id IS NULL ORDER BY id")?;
+        let list = st.query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<Vec<MessageId>>>()?;
+        Ok(list)
+    }
+
     /// Ends a reply: its final text, how it ended and what it used. Returns the new version of the conversation. A turn that was
     /// refused marks its user message as well, unless that message has another reply: neither is sent again.
     pub fn finish(&self, reply: MessageId, end: Finish) -> Result<i64> {

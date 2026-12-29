@@ -6,9 +6,10 @@
 //! it was.
 
 use super::own::Own;
-use plinth_chatstore::{ChatStore, ConversationId, Message, MessageRound, ReasoningField, RequestPath, Role, Target, ToolCall, ToolStatus};
+use plinth_chatstore::{ChatStore, ConversationId, Message, MessageId, MessageRound, ReasoningField, RequestPath, Role, Target, ToolCall, ToolStatus};
 use plinth_engines::attachments::{self, Attachment, Refusal};
 use serde_json::{json, Map, Value};
+use std::collections::HashSet;
 
 pub(super) const WEB_SEARCH: &str = "web_search";
 pub(super) const DENIED: &str = "用户不允许执行这次工具调用。";
@@ -106,8 +107,9 @@ pub(super) enum HostRule {
 pub(super) struct History {
     pub target: Target,
     pub local: bool,
-    /// A conversation from an import never sends opaque fields back (`api.md` 7.1).
-    pub imported: bool,
+    /// Message ids that came from an import: their opaque fields are never sent back (`api.md` 7.1). Messages
+    /// generated after the import are not in this set and keep their fresh fields.
+    pub imported: HashSet<MessageId>,
 }
 
 impl History {
@@ -174,7 +176,7 @@ fn assistant_messages(store: &ChatStore, conversation: ConversationId, m: &Messa
     let total = m.content.encode_utf16().count() as i64;
     let rule = history.rule();
     let same = same_target(m.target.as_ref(), &history.target);
-    let opaque = !history.local && !history.imported && same;
+    let opaque = !history.local && same && !history.imported.contains(&m.id);
     for (i, r) in rounds.iter().enumerate() {
         let start = r.at.clamp(0, total);
         let end = rounds.get(i + 1).map_or(total, |n| n.at).clamp(start, total);

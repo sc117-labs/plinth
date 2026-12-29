@@ -918,3 +918,122 @@ async fn real_llama_cpp_tool_round() {
     assert!(!reply["content"].as_str().unwrap().trim().is_empty());
     println!("real llama.cpp answer: {}", reply["content"]);
 }
+
+#[tokio::test]
+async fn unindexed_complete_tool_calls_in_separate_deltas_stay_separate() {
+    let (mut rig, model, search) = (rig(), Server::new().await, Server::new().await);
+    rig.use_service(format!("http://{}", model.addr));
+    rig.search_key("brave", SEARCH_KEY).await;
+    rig.search_at(&format!("http://{}", search.addr));
+    let (id, version) = rig.create_tools(pick(None), true).await;
+    let t = rig.send(id, None, version, "q").await;
+    let mut conn = model.next().await;
+    conn.begin().await;
+    // 没有 index，两个完整的调用分在两个只有一项的分片里
+    delta(&mut conn, json!({ "tool_calls": [{ "id": "c0", "type": "function", "function": { "name": "web_search", "arguments": "{\"query\":\"a\"}" } }] })).await;
+    delta(&mut conn, json!({ "tool_calls": [{ "id": "c1", "type": "function", "function": { "name": "web_search", "arguments": "{\"query\":\"b\"}" } }] })).await;
+    finish(&mut conn, "tool_calls", None).await;
+    let first = rig.tool_event().await;
+    assert_eq!((&first["call"]["seq"], &first["call"]["call_id"], &first["call"]["arguments"]), (&json!(0), &json!("c0"), &json!("{\"query\":\"a\"}")));
+    allow(&rig, id, &t, 0, false).await;
+    assert_eq!(rig.tool_event().await["call"]["status"], "running");
+    search.next().await.answer("200 OK", &brave_ok()).await;
+    assert_eq!(rig.tool_event().await["call"]["status"], "done");
+    let second = rig.tool_event().await;
+    assert_eq!((&second["call"]["seq"], &second["call"]["call_id"], &second["call"]["status"]), (&json!(1), &json!("c1"), &json!("awaiting")));
+    assert_eq!(second["call"]["arguments"], "{\"query\":\"b\"}");
+    allow(&rig, id, &t, 1, false).await;
+    assert_eq!(rig.tool_event().await["call"]["status"], "running");
+    search.next().await.answer("200 OK", &brave_ok()).await;
+    assert_eq!(rig.tool_event().await["call"]["status"], "done");
+    let mut conn = model.next().await;
+    let messages = conn.body["messages"].as_array().unwrap();
+    let assistant = messages.iter().find(|m| m["role"] == "assistant").unwrap();
+    let calls = assistant["tool_calls"].as_array().unwrap();
+    assert_eq!(calls.len(), 2, "{assistant}");
+    assert_eq!((&calls[0]["id"], &calls[0]["function"]["name"], &calls[0]["function"]["arguments"]), (&json!("c0"), &json!("web_search"), &json!("{\"query\":\"a\"}")));
+    assert_eq!((&calls[1]["id"], &calls[1]["function"]["name"], &calls[1]["function"]["arguments"]), (&json!("c1"), &json!("web_search"), &json!("{\"query\":\"b\"}")));
+    conn.begin().await;
+    delta(&mut conn, json!({ "content": "ok" })).await;
+    finish(&mut conn, "stop", None).await;
+    let done = rig.done(&t["request"]).await;
+    assert_eq!(done["status"], "done");
+    let c = cmds::get(&rig.app, id).await.unwrap();
+    let tools = c["messages"][1]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 2);
+    assert!(tools.iter().all(|t| t["status"] == "done"));
+}
+
+#[tokio::test]
+async fn imported_messages_drop_opaque_fields_but_fresh_replies_keep_theirs() {
+    let (mut rig, model, search) = (rig(), Server::new().await, Server::new().await);
+    rig.use_service(format!("http://{}", model.addr));
+    rig.search_key("brave", SEARCH_KEY).await;
+    rig.search_at(&format!("http://{}", search.addr));
+    let (id, version) = rig.create_tools(pick(None), true).await;
+    let t = rig.send(id, None, version, "old").await;
+    let mut conn = model.next().await;
+    conn.begin().await;
+    delta(&mut conn, json!({ "tool_calls": [{ "id": "old_call", "function": { "name": "web_search", "arguments": "{\"query\":\"old\"}" }, "extra_content": { "google": { "thought_signature": "sig-old" } } }] })).await;
+    delta(&mut conn, json!({ "encrypted_content": "cipher-old" })).await;
+    finish(&mut conn, "tool_calls", None).await;
+    rig.tool_event().await;
+    allow(&rig, id, &t, 0, false).await;
+    rig.tool_event().await;
+    search.next().await.answer("200 OK", &brave_ok()).await;
+    rig.tool_event().await;
+    let mut conn = model.next().await;
+    conn.begin().await;
+    delta(&mut conn, json!({ "content": "old answer" })).await;
+    finish(&mut conn, "stop", None).await;
+    rig.done(&t["request"]).await;
+
+    let store = rig.store().await;
+    let bytes = store.export_json(id).unwrap().into_bytes();
+    let imported = store.import_json(&bytes).unwrap();
+    assert!(imported.target.is_none() && imported.imported_target.is_some());
+    // 选回同一个服务/模型（消息的 target 会与当前目标相同），打开工具
+    let v = cmds::set_target(&rig.app, imported.id, Pick::Service { key_ref: "ref-1".into(), model: None }).await.unwrap()["version"].as_i64().unwrap();
+    let v = cmds::set_tools(&rig.app, imported.id, ToolsChoice { search: true, mcp: vec![] }).await.unwrap()["version"].as_i64().unwrap();
+    assert!(v > 0);
+    let leaf = imported.current_leaf.unwrap();
+    let t2 = rig.send(imported.id, Some(leaf.0), v, "new").await;
+    let mut conn = model.next().await;
+    let messages = conn.body["messages"].as_array().unwrap();
+    let old = messages.iter().find(|m| m["role"] == "assistant" && m["tool_calls"][0]["id"] == "old_call").unwrap();
+    assert!(old.get("encrypted_content").is_none() && old["tool_calls"][0].get("extra_content").is_none(), "imported opaque fields must not go back: {old}");
+    conn.begin().await;
+    delta(&mut conn, json!({ "tool_calls": [{ "id": "new_call", "function": { "name": "web_search", "arguments": "{\"query\":\"new\"}" }, "extra_content": { "google": { "thought_signature": "sig-new" } } }] })).await;
+    delta(&mut conn, json!({ "encrypted_content": "cipher-new" })).await;
+    finish(&mut conn, "tool_calls", None).await;
+    rig.tool_event().await;
+    allow(&rig, imported.id, &t2, 0, false).await;
+    rig.tool_event().await;
+    search.next().await.answer("200 OK", &brave_ok()).await;
+    rig.tool_event().await;
+    let mut conn = model.next().await;
+    let messages = conn.body["messages"].as_array().unwrap();
+    let old = messages.iter().find(|m| m["role"] == "assistant" && m["tool_calls"][0]["id"] == "old_call").unwrap();
+    assert!(old.get("encrypted_content").is_none() && old["tool_calls"][0].get("extra_content").is_none());
+    let fresh = messages.iter().find(|m| m["role"] == "assistant" && m["tool_calls"][0]["id"] == "new_call").unwrap();
+    assert_eq!(fresh["encrypted_content"], "cipher-new");
+    assert_eq!(fresh["tool_calls"][0]["extra_content"], json!({ "google": { "thought_signature": "sig-new" } }));
+    conn.begin().await;
+    delta(&mut conn, json!({ "content": "new answer" })).await;
+    finish(&mut conn, "stop", None).await;
+    let done = rig.done(&t2["request"]).await;
+    assert_eq!(done["status"], "done");
+    // 再下一句：新回复的不透明字段仍然保留，导入的旧回复仍不带
+    let t3 = rig.send(imported.id, Some(t2["reply"].as_i64().unwrap()), done["version"].as_i64().unwrap(), "third").await;
+    let mut conn = model.next().await;
+    let messages = conn.body["messages"].as_array().unwrap();
+    let old = messages.iter().find(|m| m["role"] == "assistant" && m["tool_calls"][0]["id"] == "old_call").unwrap();
+    assert!(old.get("encrypted_content").is_none() && old["tool_calls"][0].get("extra_content").is_none());
+    let fresh = messages.iter().find(|m| m["role"] == "assistant" && m["tool_calls"][0]["id"] == "new_call").unwrap();
+    assert_eq!(fresh["encrypted_content"], "cipher-new");
+    assert_eq!(fresh["tool_calls"][0]["extra_content"], json!({ "google": { "thought_signature": "sig-new" } }));
+    conn.begin().await;
+    delta(&mut conn, json!({ "content": "end" })).await;
+    finish(&mut conn, "stop", None).await;
+    rig.done(&t3["request"]).await;
+}
