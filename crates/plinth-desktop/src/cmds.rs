@@ -610,6 +610,67 @@ pub struct FoundReq {
     root: String,
 }
 
+fn mock_pi_status(installed: bool) -> Value {
+    let platform = if cfg!(windows) { "windows-x64" } else if cfg!(target_os = "linux") { "linux-x64" } else { "unsupported" };
+    let version = "1.12.0";
+    let dir = if cfg!(windows) {
+        "C:\\Plinth\\components\\pi\\1.12.0\\windows-x64".to_string()
+    } else {
+        "/home/plinth/Plinth/components/pi/1.12.0/linux-x64".to_string()
+    };
+    let exe = if cfg!(windows) { format!("{}\\pi.exe", dir.replace('/', "\\")) } else { format!("{dir}/pi") };
+    let (name, size, sha) = if cfg!(windows) {
+        ("pi-windows-x64.zip", 62_104_500u64, "e5a6085dabaeb534bf3893efab2976c56513dc14b61434e8e70c62af624950ee")
+    } else {
+        ("pi-linux-x64.tar.gz", 59_087_655u64, "993e539ef8b49a0b90e6ea2bf343521af1f340917e4bbeef66c30b71711a0966")
+    };
+    json!({
+        "installed": installed,
+        "supported": platform != "unsupported",
+        "state": if installed { "installed" } else if platform == "unsupported" { "unsupported" } else { "not_installed" },
+        "pinned_version": version,
+        "version": if installed { json!(version) } else { Value::Null },
+        "exe": if installed { json!(exe) } else { Value::Null },
+        "dir": dir,
+        "component_dir": if cfg!(windows) { "C:\\Plinth\\components\\pi" } else { "/home/plinth/Plinth/components/pi" },
+        "platform": if platform == "unsupported" { Value::Null } else { json!(platform) },
+        "license": if installed { json!(format!("{}/{}", dir, "LICENSE")) } else { Value::Null },
+        "download_bytes": size,
+        "asset": { "name": name, "url": format!("https://github.com/earendil-works/pi/releases/download/v1.12.0/{name}"), "size": size, "sha256": sha },
+    })
+}
+
+#[tauri::command]
+pub fn pi_component_status(m: M<'_>) -> Value {
+    let installed = m.inner.lock().unwrap().pi_installed;
+    mock_pi_status(installed)
+}
+
+#[tauri::command]
+pub fn pi_component_install(app: AppHandle, m: M<'_>) -> Value {
+    let task = m.next_id("pi");
+    let (mm, t) = (m.inner().clone(), task.clone());
+    tauri::async_runtime::spawn(async move {
+        for i in 0..=5 {
+            let _ = app.emit("task://progress", json!({ "task_id": t, "kind": "pi", "step": "download", "state": "running", "pct": i as f64 / 5.0, "message": "Installing Pi (demo)", "ts_ms": now_ms() }));
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        }
+        mm.inner.lock().unwrap().pi_installed = true;
+        let status = mock_pi_status(true);
+        let _ = app.emit("task://progress", json!({ "task_id": t, "kind": "pi", "step": "download", "state": "done", "pct": 1.0, "message": "Pi installed (demo)", "status": status, "ts_ms": now_ms() }));
+    });
+    json!({ "task_id": task })
+}
+
+#[tauri::command]
+pub fn pi_component_uninstall(m: M<'_>) -> Value {
+    let mut g = m.inner.lock().unwrap();
+    let removed = g.pi_installed;
+    g.pi_installed = false;
+    let status = mock_pi_status(false);
+    json!({ "removed": removed, "status": status })
+}
+
 /// In the mock backend a found build always passes its start-up test: the real test runs the program.
 #[tauri::command]
 pub fn engine_use_found(m: M<'_>, req: FoundReq) -> R<Value> {

@@ -102,6 +102,13 @@ pub enum Error {
         actual: String,
     },
 
+    #[error("size mismatch for {path}: expected {expected} bytes, got {actual}")]
+    SizeMismatch {
+        path: PathBuf,
+        expected: u64,
+        actual: u64,
+    },
+
     #[error("unpacking {archive} failed: {reason}")]
     Archive { archive: PathBuf, reason: String },
 
@@ -308,6 +315,9 @@ impl plinth_core::msg::HasCode for Error {
             Error::Download { url, reason } => Coded::new(Code::EngineDownloadFailed).with("url", url.clone()).with("reason", reason.clone()),
             Error::HashMismatch { path, expected, actual } => {
                 Coded::new(Code::EngineHashMismatch).path("path", path).with("expected", expected.clone()).with("actual", actual.clone())
+            }
+            Error::SizeMismatch { expected, actual, .. } => {
+                Coded::new(Code::DownloadSizeMismatch).with("expected", expected.to_string()).with("actual", actual.to_string())
             }
             Error::Archive { archive, reason } => Coded::new(Code::ArchiveUnreadable).path("archive", archive).with("reason", reason.clone()),
             Error::AlreadyRunning { id } => Coded::new(Code::AlreadyRunning).with("id", id.clone()),
