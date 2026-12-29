@@ -526,12 +526,15 @@ pub enum DefaultBuildChoice {
 /// The default build choice shared by management `load` and `/models/fit` when the request names no build.
 /// For llama.cpp a library without an `active.json` must keep the adapter's hardware-aware selection rather
 /// than pin the first build in backend-rank order; for Strata it must keep the model-aware fallback to the
-/// build whose converted files are ready rather than pin the newest installation. An active pointer and
-/// explicit choices still pin exactly in both cases, and a broken pointer is never treated as absent.
+/// build whose converted files are ready rather than pin the newest installation; for Basalt it must keep
+/// the model-aware fallback that leaves a `qwen35moe` model on an older compatible build when the active
+/// official 0.12.0+ release no longer ships that architecture. The active build still comes first in the
+/// adapter's installed order, explicit choices still pin exactly in every case, and a broken pointer is never
+/// treated as absent.
 pub fn default_build_choice(lib: &Library, engine: EngineId) -> DefaultBuildChoice {
     let selection = selected_build_state(lib, engine, None);
     if selection.active_absent {
-        if matches!(engine, EngineId::LlamaCpp | EngineId::Strata) {
+        if matches!(engine, EngineId::LlamaCpp | EngineId::Strata | EngineId::Basalt) {
             return DefaultBuildChoice::Unpinned;
         }
         return match selection.build {
@@ -540,6 +543,7 @@ pub fn default_build_choice(lib: &Library, engine: EngineId) -> DefaultBuildChoi
         };
     }
     match selection.build {
+        Some(_) if engine == EngineId::Basalt => DefaultBuildChoice::Unpinned,
         Some(build) => DefaultBuildChoice::Pinned(build.build),
         None => DefaultBuildChoice::MissingActive,
     }
@@ -1179,6 +1183,19 @@ mod tests {
         let poly_new = written_build(&lib, EngineId::Polystrata, "0.1.66", Backend::Cuda13);
         assert_eq!(selected_build(&lib, EngineId::Polystrata, Some(&poly_old)).map(|b| b.build), Some(poly_old.clone()));
         assert_eq!(default_build_choice(&lib, EngineId::Polystrata), DefaultBuildChoice::Pinned(poly_new));
+    }
+
+    #[test]
+    fn basalt_default_load_stays_model_aware_for_retained_builds() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let old = written_build(&lib, EngineId::Basalt, "v0.11.0", Backend::Cuda13);
+        let new = written_build(&lib, EngineId::Basalt, "v0.12.0", Backend::Cuda13);
+        assert_eq!(default_build_choice(&lib, EngineId::Basalt), DefaultBuildChoice::Unpinned, "no pointer: Basalt keeps model-aware selection");
+        crate::active::write(&lib, EngineId::Basalt, &new.dir_name(), Some(&old.dir_name()), "basalt default test").unwrap();
+        assert_eq!(default_build_choice(&lib, EngineId::Basalt), DefaultBuildChoice::Unpinned, "active newer build: adapter may keep qwen35moe on the older compatible build");
+        std::fs::remove_dir_all(lib.build_dir(EngineId::Basalt, &new.dir_name())).unwrap();
+        assert_eq!(default_build_choice(&lib, EngineId::Basalt), DefaultBuildChoice::MissingActive, "a broken pointer is never treated as absent");
     }
 
     #[test]

@@ -69,10 +69,13 @@ pub(super) fn preflight(req: &RestartRequest, approved: &InputIdentity, expected
     if build.version != expected {
         return Err(changed("the active Basalt build changed during the update"));
     }
-    opts.build = Some(build.clone());
+    // The update target is active, but the model's own model-aware build choice must still win when the
+    // new official release leaves its architecture (qwen35moe) out or cannot read its converted pack:
+    // keeping the running model on the older compatible build is what lets the engine update succeed.
+    opts.build = None;
     let plan = req.route.plan_for_hardware(&req.model, &opts, &req.hw).map_err(|e| clean_error(&e))?;
-    if plan.build.build != build {
-        return Err(changed("the Basalt plan did not select the updated build"));
+    if !plan.build.root.starts_with(req.library.root()) {
+        return Err(changed("the Basalt plan selected a build outside the library"));
     }
     plinth_engines::qwen4::check_against_approved(approved, &plan).map_err(|e| clean_error(&e))?;
     let ready = req.route.prepared_readonly(&plan).map_err(|e| clean_error(&e))?;
@@ -86,9 +89,21 @@ pub(super) async fn resume(
     approved: &InputIdentity, prior: &LaunchIdentity,
     expected: &plinth_engines::active::ActivePointer, cancelled: impl Fn() -> bool + Sync,
 ) -> Result<Option<workbench::Outcome>, UiErr> {
-    let mut opts = req.opts.clone();
-    opts.build = Some(match build { Some(old) => old, None => active_build(req)? });
     let hw = host.hardware_after_stop(&req.hw);
+    let mut opts = req.opts.clone();
+    let selected = match build {
+        Some(old) => old,
+        None => {
+            // After a successful engine update the active pointer names the new build, but a model that
+            // cannot run it (qwen35moe on official 0.12.0+) stays on its older compatible build. Ask the
+            // adapter with no explicit pin and restart on the build it selects.
+            let mut probe = req.opts.clone();
+            probe.build = None;
+            let plan = req.route.plan_for_hardware(&req.model, &probe, &hw).map_err(|e| clean_error(&e))?;
+            plan.build.build
+        }
+    };
+    opts.build = Some(selected);
     let result = start(host, layer, req.route.clone(), &req.model, &opts, req.preset,
         req.profile.clone(), &hw, req.library.root(), &req.id, approved, Some((prior, expected)), &cancelled).await?;
     Ok(result.map(|(report, watch, restart)| workbench::Outcome::Started(report, watch, restart)))
@@ -576,7 +591,12 @@ mod tests {
     fn write_pack(lib: &Library, model: &ModelFiles, projector: Option<&Path>) {
         let adapter = BasaltAdapter::new(lib.clone());
         let build = adapter.installed().into_iter().next().expect("fake Basalt build");
-        let inputs = adapter.pack_inputs_for(&build, model, projector).unwrap();
+        write_pack_for(lib, model, projector, &build);
+    }
+
+    fn write_pack_for(lib: &Library, model: &ModelFiles, projector: Option<&Path>, build: &plinth_engines::types::InstalledBuild) {
+        let adapter = BasaltAdapter::new(lib.clone());
+        let inputs = adapter.pack_inputs_for(build, model, projector).unwrap();
         let dir = plinth_engines::derived::derived_dir(lib, EngineId::Basalt, "pack", &inputs).unwrap();
         std::fs::create_dir_all(&dir).unwrap();
         let pack = dir.join(basalt::PACK_NAME);
@@ -1032,6 +1052,116 @@ mod tests {
             assert!(std::time::Instant::now() < deadline, "the approved Basalt child did not stop");
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
+        let _ = host.stop().await;
+    }
+
+    fn write_fake_build(lib: &Library, version: &str, official: bool) -> PathBuf {
+        let fake = fake_python_example();
+        let root = lib.build_dir(EngineId::Basalt, &format!("{version}-cuda13"));
+        let bin = root.join("src/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::copy(&fake, bin.join("basalt.exe")).unwrap();
+        std::fs::copy(&fake, root.join("python.exe")).unwrap();
+        std::fs::create_dir_all(root.join("tools")).unwrap();
+        std::fs::write(root.join("tools/model_file.py"), "VERSION = 2\n").unwrap();
+        let converter = root.join("converter");
+        for name in basalt::CONVERTER_FILES {
+            let p = converter.join(name);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, format!("# fixture converter placeholder {name}\n")).unwrap();
+        }
+        std::fs::write(
+            root.join("engine.json"),
+            json!({
+                "engine": "basalt", "version": version, "backend": "cuda13", "commit": null,
+                "mode": "downloaded", "server_exe": "src/bin/basalt.exe", "bin_dir": "src/bin",
+                "components": {"python": root.join("python.exe"), "converter_dir": converter},
+                "imported_from": null, "created_at": "2026-01-01T00:00:00.000Z"
+            })
+            .to_string(),
+        )
+        .unwrap();
+        if official {
+            plinth_engines::engine_build::mark_official_release(&root).unwrap();
+        }
+        root
+    }
+
+    fn qwen35moe_fixture(t: &tempfile::TempDir) -> (Library, PathBuf, plinth_engines::types::InstalledBuild) {
+        let lib = Library::new(t.path().join("lib"));
+        write_fake_build(&lib, "v0.11.0", true);
+        write_fake_build(&lib, "v0.12.0", true);
+        plinth_engines::active::write(&lib, EngineId::Basalt, "v0.11.0-cuda13", None, "fixture old build").unwrap();
+        let model_dir = lib.root().join("models/local/approved/main");
+        std::fs::create_dir_all(&model_dir).unwrap();
+        let model_path = model_dir.join("Model.gguf");
+        let bytes = GgufBuilder::new()
+            .kv("general.architecture", V::Str("qwen35moe".into()))
+            .kv("general.name", V::Str("retained qwen35moe model".into()))
+            .kv("qwen35moe.block_count", V::U32(40))
+            .kv("qwen35moe.context_length", V::U32(4096))
+            .tensor("blk.0.attn_q.weight", &[4, 4], 0)
+            .build(64);
+        std::fs::write(&model_path, bytes).unwrap();
+        let model = ModelFiles::from_gguf(&model_path).unwrap();
+        plinth_engines::qwen4::resolve_content(&lib, &model, &NoProgress).unwrap();
+        let old = BasaltAdapter::new(lib.clone()).installed().into_iter().find(|b| b.build.version == "v0.11.0").unwrap();
+        write_pack_for(&lib, &model, None, &old);
+        (lib, model_path, old)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn approved_update_keeps_qwen35moe_running_on_old_build_after_official_012_activates() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let (lib, model_path, old) = qwen35moe_fixture(&t);
+        let model = ModelFiles::from_gguf(&model_path).unwrap();
+        let approved = plinth_engines::qwen4::basalt_input_identity_now(&lib, &model, None);
+        assert!(approved.approvable(), "fixture identity is approvable");
+        let layer = Arc::new(Instances::build(&lib, None, Arc::new(NeverLauncher), t.path(), true).unwrap());
+        let host = test_host(&layer).await;
+        let app = Arc::new(App::for_test(t.path()));
+        *app.ui.lock().unwrap() = json!({"notifications": false});
+        *app.hw.lock().unwrap() = Some(Arc::new(blackwell_profile()));
+        app.settings.lock().unwrap().active_library = Some(lib.root().to_path_buf());
+        *app.slot.lock().await = Slot::Host(host.clone());
+        *app.instances.lock().unwrap() = Some(layer.clone());
+        let handle = tauri::Builder::default().any_thread().manage(app.clone()).build(tauri::generate_context!()).expect("isolated Tauri handle").handle().clone();
+        let facts = engine_facts(&blackwell_profile());
+        let opts = LaunchOptions::default();
+        let restart = {
+            let _guard = host.operation().await;
+            let (report, watch, restart) = start(&host, &layer, Arc::new(BasaltAdapter::new(lib.clone())), &model, &opts, PresetId::Balanced,
+                None, &facts, lib.root(), ID, &approved, None, &|| false)
+                .await
+                .unwrap_or_else(|u| panic!("{}", u.plain()))
+                .expect("approved Basalt session starts");
+            let _ = report;
+            workbench::watch_page(&app, &handle, &host, watch, restart.clone()).await.unwrap_or_else(|u| panic!("{}", u.plain()));
+            restart
+        };
+        let adopted = host.adopted_run().expect("old runner is adopted");
+        let running_old = host.running().expect("old runner status").build.version;
+        assert_eq!(running_old, old.build.version);
+        assert_eq!(running_old, "v0.11.0");
+
+        // The engine update installs v0.12.0 and makes it active before calling preflight; the running
+        // qwen35moe model must keep its compatible v0.11.0 build instead of failing the update.
+        let new_active = "v0.12.0-cuda13";
+        plinth_engines::active::write(&lib, EngineId::Basalt, new_active, Some("v0.11.0-cuda13"), "simulated 0.12 update").unwrap();
+        restart.preflight_update_build("v0.12.0").unwrap_or_else(|u| panic!("preflight retains the compatible build: {}", u.plain()));
+        assert_eq!(host.running().expect("old runner still published").build.version, "v0.11.0");
+
+        // The host stops the adopted runner after preflight; resume starts it on the retained build while
+        // the active pointer stays on the newly installed official release.
+        host.stop_adopted_for_switch(&adopted).await.unwrap();
+        let expected = plinth_engines::active::read(&lib, EngineId::Basalt).expect("active pointer after update");
+        let page = app.instance.lock().unwrap().clone();
+        let resumed = restart.resume_checked(&app, &handle, &host, page, None, Some(&expected)).await;
+        assert!(matches!(resumed, Ok(workbench::Resume::Started)), "resume on retained build: {:?}", resumed.err().map(|u| u.plain()));
+        let running = host.running().expect("approved model serves again");
+        assert_eq!(running.build.version, "v0.11.0");
+        assert_eq!(plinth_engines::active::read(&lib, EngineId::Basalt).unwrap().active, new_active, "the engine update stays active while the model keeps its compatible build");
         let _ = host.stop().await;
     }
 }
