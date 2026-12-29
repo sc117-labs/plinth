@@ -268,6 +268,71 @@ fn is_regular_file(path: &Path) -> std::result::Result<bool, Error> {
     }
 }
 
+/// Checks an existing path is a plain folder (not a link/junction/reparse point and not a file);
+/// a missing path is allowed. This guards every ancestor of the component target so a linked
+/// `components/pi` or version folder can never redirect an install, replacement or removal outside
+/// the library.
+fn check_real_dir_if_exists(path: &Path) -> std::result::Result<bool, Error> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if reparse::metadata_is_link(path, &meta) {
+                return Err(Error::Unsupported(format!(
+                    "{} is a link, not a Pi component folder; Plinth left it in place and did not follow it",
+                    path.display()
+                )));
+            }
+            if !meta.is_dir() {
+                return Err(Error::Unsupported(format!("{} is a file, not a Pi component folder; Plinth left it in place", path.display())));
+            }
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(source) => Err(Error::Io { path: path.to_path_buf(), source }),
+    }
+}
+
+/// Creates one level of the component folder chain, never following or replacing a link or file.
+fn ensure_real_dir(path: &Path) -> Result<()> {
+    for _ in 0..4 {
+        if check_real_dir_if_exists(path)? {
+            return Ok(());
+        }
+        match fs::create_dir(path) {
+            Ok(()) => {
+                if check_real_dir_if_exists(path)? {
+                    return Ok(());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(source) => return Err(Error::Io { path: path.to_path_buf(), source }),
+        }
+    }
+    if check_real_dir_if_exists(path)? {
+        Ok(())
+    } else {
+        Err(Error::Unsupported(format!("could not create the Pi component folder {}", path.display())))
+    }
+}
+
+/// Refuses to remove a tree that contains any link or reparse point, so removal can never walk
+/// through a linked version folder (or a link inside one) into a folder outside the library.
+fn refuse_links_in_tree(path: &Path) -> Result<()> {
+    let meta = fs::symlink_metadata(path).at(path)?;
+    if reparse::metadata_is_link(path, &meta) {
+        return Err(Error::Unsupported(format!(
+            "{} is a link, not a Pi component folder; Plinth refused to remove it or follow it",
+            path.display()
+        )));
+    }
+    if meta.is_dir() {
+        for entry in fs::read_dir(path).at(path)? {
+            let entry = entry.at(path)?;
+            refuse_links_in_tree(&entry.path())?;
+        }
+    }
+    Ok(())
+}
+
 fn read_receipt(dir: &Path) -> Option<Receipt> {
     let bytes = fs::read(dir.join(RECEIPT)).ok()?;
     serde_json::from_slice(&bytes).ok()
@@ -290,6 +355,14 @@ fn healthy(dir: &Path, pkg: &Package) -> std::result::Result<bool, Error> {
     let meta = fs::symlink_metadata(&exe).at(&exe)?;
     if meta.len() != pkg.exe_size {
         return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // The owner must be able to execute it; a copy/migration that lost the bit is a corrupt install.
+        if meta.permissions().mode() & 0o100 == 0 {
+            return Ok(false);
+        }
     }
     if sha256_file(&exe)? != pkg.exe_sha256 {
         return Ok(false);
@@ -321,6 +394,12 @@ fn status_from(lib: &Library, pkg: &Package, dir: PathBuf, installed: bool, stat
 
 fn status_for(lib: &Library, pkg: &Package) -> PiStatus {
     let dir = target_dir(lib, pkg);
+    let components = lib.root().join("components");
+    let root = components.join(COMPONENT_ID);
+    let version = root.join(&pkg.version);
+    if check_real_dir_if_exists(&components).is_err() || check_real_dir_if_exists(&root).is_err() || check_real_dir_if_exists(&version).is_err() {
+        return status_from(lib, pkg, dir, false, "corrupt");
+    }
     match fs::symlink_metadata(&dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let partial = partial_dir_for(&dir);
@@ -560,6 +639,17 @@ fn publish(partial: &Path, target: &Path, sink: &dyn Progress) -> Result<()> {
     if sink.cancelled() {
         return Err(Error::Cancelled);
     }
+    // Re-check the ancestors right before touching the target in case one was swapped to a link
+    // while the archive was downloading/unpacking.
+    if let Some(version_dir) = target.parent() {
+        check_real_dir_if_exists(version_dir)?;
+        if let Some(root) = version_dir.parent() {
+            check_real_dir_if_exists(root)?;
+            if let Some(components) = root.parent() {
+                check_real_dir_if_exists(components)?;
+            }
+        }
+    }
     let backup = match fs::symlink_metadata(target) {
         Ok(meta) => {
             if reparse::metadata_is_link(target, &meta) {
@@ -601,7 +691,14 @@ fn publish(partial: &Path, target: &Path, sink: &dyn Progress) -> Result<()> {
 
 fn install_package(lib: &Library, pkg: &Package, sink: &dyn Progress, options: &InstallOptions) -> Result<PiStatus> {
     let _lock = lock_component(lib)?;
-    let target = target_dir(lib, pkg);
+    let components = lib.root().join("components");
+    let root = components.join(COMPONENT_ID);
+    let version_dir = root.join(&pkg.version);
+    // Refuse linked/junction ancestors before reading status, creating anything, downloading or moving.
+    check_real_dir_if_exists(&components)?;
+    check_real_dir_if_exists(&root)?;
+    check_real_dir_if_exists(&version_dir)?;
+    let target = version_dir.join(pkg.platform);
     let partial = partial_dir_for(&target);
 
     if healthy(&target, pkg)? {
@@ -612,8 +709,9 @@ fn install_package(lib: &Library, pkg: &Package, sink: &dyn Progress, options: &
         return Err(Error::Cancelled);
     }
 
-    let parent = target.parent().ok_or_else(|| Error::Unsupported(format!("cannot install Pi at {}", target.display())))?;
-    fs::create_dir_all(parent).at(parent)?;
+    ensure_real_dir(&components)?;
+    ensure_real_dir(&root)?;
+    ensure_real_dir(&version_dir)?;
     // A link or file at the target is refused before anything is downloaded or touched.
     let exists = is_real_dir(&target)?;
     if fs::symlink_metadata(&target).is_ok() && !exists {
@@ -676,6 +774,22 @@ pub fn install(lib: &Library, sink: &dyn Progress, options: &InstallOptions) -> 
 /// than followed or deleted.
 pub fn uninstall(lib: &Library) -> Result<bool> {
     let _lock = lock_component(lib)?;
+    let components = lib.root().join("components");
+    match fs::symlink_metadata(&components) {
+        Ok(meta) => {
+            if reparse::metadata_is_link(&components, &meta) {
+                return Err(Error::Unsupported(format!(
+                    "{} is a link, not a Pi component folder; Plinth refused to remove anything through it",
+                    components.display()
+                )));
+            }
+            if !meta.is_dir() {
+                return Ok(false);
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(source) => return Err(Error::Io { path: components, source }),
+    }
     let root = component_root(lib);
     match fs::symlink_metadata(&root) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -687,6 +801,9 @@ pub fn uninstall(lib: &Library) -> Result<bool> {
             if !meta.is_dir() {
                 return Err(Error::Unsupported(format!("{} is a file, not a Pi component folder; Plinth left it in place", root.display())));
             }
+            // A version folder (or anything below it) that is a link/junction must not be traversed or
+            // removed: refuse the whole uninstall and leave both the link and its target untouched.
+            refuse_links_in_tree(&root)?;
             fsretry::remove_dir_all(&root).at(&root)?;
             Ok(true)
         }
@@ -768,6 +885,30 @@ mod tests {
             exe_name: exe_name.into(),
             exe_size: exe.len() as u64,
             exe_sha256: sha256_bytes(exe),
+        }
+    }
+
+    fn make_dir_link(link: &Path, target: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            if std::os::windows::fs::symlink_dir(target, link).is_ok() {
+                return true;
+            }
+            std::process::Command::new("cmd")
+                .arg("/C")
+                .arg("mklink")
+                .arg("/J")
+                .arg(link)
+                .arg(target)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false)
         }
     }
 
@@ -1051,7 +1192,99 @@ mod tests {
         }
     }
 
+    #[test]
+    fn library_move_keeps_the_pi_component_installed() {
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("lib");
+        let lib = Library::new(&src);
+        let (_f, pkg) = valid_fixture();
+        let bytes = fs::read(&_f.path).unwrap();
+        let installed = install_package(&lib, &pkg, &crate::NoProgress, &opts(downloader(bytes))).unwrap();
+        let old_exe = installed.exe.unwrap();
+        assert!(old_exe.starts_with(&src));
+        let target = t.path().join("moved");
+        let plan = plinth_runtime::library::plan_move(&src, &target).unwrap();
+        assert!(plan.dirs.iter().any(|d| d == "components"), "migration takes components: {:?}", plan.dirs);
+        plinth_runtime::library::move_library(&plan, &plinth_runtime::library::CollectMoveSink::default(), &plinth_runtime::library::CancelToken::default()).unwrap();
+        let moved_lib = Library::new(&target);
+        let st = status_for(&moved_lib, &pkg);
+        assert!(st.installed, "Pi still reports installed at the new library root: {st:?}");
+        let exe = st.exe.unwrap();
+        assert!(exe.starts_with(&target) && exe.is_file());
+        assert_eq!(fs::read(&exe).unwrap(), EXE_BYTES);
+        assert_eq!(fs::read(target.join("components/pi/1.12.0").join(pkg.platform).join(LICENSE_FILE)).unwrap(), LICENSE_TEXT.as_bytes());
+        assert!(!src.join("components").exists(), "the same-volume move renamed components out of the old root");
+    }
+
     #[cfg(unix)]
+    #[test]
+    fn lost_execute_permission_is_corrupt_and_reinstall_repairs_it() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let (_f, pkg) = valid_fixture();
+        let bytes = fs::read(&_f.path).unwrap();
+        let st = install_package(&lib, &pkg, &crate::NoProgress, &opts(downloader(bytes.clone()))).unwrap();
+        let exe = st.exe.unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o644)).unwrap();
+        let st = status_for(&lib, &pkg);
+        assert!(!st.installed, "missing execute bit is a corrupt installation");
+        assert_eq!(st.state, "corrupt");
+        assert_eq!(installed_exe_for(&lib, &pkg), None);
+
+        let repaired = install_package(&lib, &pkg, &crate::NoProgress, &opts(downloader(bytes))).unwrap();
+        assert!(repaired.installed);
+        let exe = repaired.exe.unwrap();
+        assert_ne!(fs::metadata(&exe).unwrap().permissions().mode() & 0o100, 0, "reinstall restores execute permission");
+        assert!(status_for(&lib, &pkg).installed);
+    }
+
+    #[cfg(unix)]
+    fn installed_exe_for(lib: &Library, pkg: &Package) -> Option<PathBuf> {
+        let dir = target_dir(lib, pkg);
+        healthy(&dir, pkg).ok().filter(|ok| *ok).map(|_| dir.join(&pkg.exe_name))
+    }
+
+    #[test]
+    fn links_at_the_component_root_or_version_folder_are_refused_by_install_and_uninstall() {
+        for (label, at_version) in [("components/pi", false), ("version folder", true)] {
+            let t = tempfile::tempdir().unwrap();
+            let lib = Library::new(t.path().join("lib"));
+            let (_f, pkg) = valid_fixture();
+            let bytes = fs::read(&_f.path).unwrap();
+            let outside = t.path().join("outside");
+            fs::create_dir_all(&outside).unwrap();
+            fs::write(outside.join("canary.txt"), b"keep").unwrap();
+            let components = lib.root().join("components");
+            fs::create_dir_all(&components).unwrap();
+            let link = if at_version {
+                fs::create_dir_all(components.join(COMPONENT_ID)).unwrap();
+                components.join(COMPONENT_ID).join(&pkg.version)
+            } else {
+                components.join(COMPONENT_ID)
+            };
+            if !make_dir_link(&link, &outside) {
+                eprintln!("skipping {label}: this system could not make a directory link");
+                continue;
+            }
+
+            let err = install_package(&lib, &pkg, &crate::NoProgress, &opts(downloader(bytes))).unwrap_err();
+            assert!(err.to_string().to_lowercase().contains("link"), "{label}: install refused a link, got {err}");
+            assert_eq!(fs::read(outside.join("canary.txt")).unwrap(), b"keep", "{label}: outside folder untouched by install");
+            assert!(!outside.join(&pkg.version).exists(), "{label}: no version folder created outside the library");
+            assert!(!outside.join(pkg.platform).exists(), "{label}: no component installed outside the library");
+            assert!(!outside.join(RECEIPT).exists() && !outside.join(LICENSE_FILE).exists(), "{label}: nothing written outside");
+
+            let err = uninstall(&lib).unwrap_err();
+            assert!(err.to_string().to_lowercase().contains("link"), "{label}: uninstall refused a link, got {err}");
+            assert_eq!(fs::read(outside.join("canary.txt")).unwrap(), b"keep", "{label}: outside folder untouched by uninstall");
+            let meta = fs::symlink_metadata(&link).unwrap();
+            assert!(reparse::metadata_is_link(&link, &meta), "{label}: the link itself was not deleted");
+            let st = status_for(&lib, &pkg);
+            assert!(!st.installed, "{label}: status does not report an installation through a link");
+        }
+    }
+
     #[test]
     fn a_link_at_the_component_target_is_refused_and_not_followed() {
         let t = tempfile::tempdir().unwrap();
@@ -1064,7 +1297,10 @@ mod tests {
         let outside = t.path().join("outside");
         fs::create_dir_all(&outside).unwrap();
         fs::write(outside.join("canary.txt"), b"keep").unwrap();
-        std::os::unix::fs::symlink(&outside, &target).unwrap();
+        if !make_dir_link(&target, &outside) {
+            eprintln!("skipping: this system could not make a directory link");
+            return;
+        }
         let err = install_package(&lib, &pkg, &crate::NoProgress, &opts(downloader(bytes))).unwrap_err();
         assert!(err.to_string().contains("link"), "{err}");
         assert_eq!(fs::read(outside.join("canary.txt")).unwrap(), b"keep");

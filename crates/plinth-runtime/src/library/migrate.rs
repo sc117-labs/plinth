@@ -1,8 +1,9 @@
 //! Moving a model library root (issue #125): what a move would take, and the move itself.
 //!
 //! A library root (ADR 0002, "Data root") is one folder with managed sub-folders: `store/`, `models/`, `engines/`,
-//! `derived/`, `runs/`, `downloads/` and `venvs/` (the isolated recovery environments of repaired builds, kept outside
-//! the build folders so install manifests stay intact). Switching the active root to another folder only changes which
+//! `derived/`, `runs/`, `downloads/`, `venvs/` (the isolated recovery environments of repaired builds, kept outside
+//! the build folders so install manifests stay intact) and `components/` (shared engine components and the pinned Pi
+//! runtime, whose receipts live inside their own folders). Switching the active root to another folder only changes which
 //! one Plinth uses: no file moves, and the old folder stays a known root. *Moving* the library is this module: on one
 //! volume its managed folders are renamed into the new root; across volumes they are copied to the new root and the old
 //! managed folders stay intact there as a locatable source copy, beside anything the person put in the root themselves.
@@ -35,8 +36,9 @@ use crate::filelock::{self, FileIdentity};
 /// The folders a library root holds. A move takes these and nothing else: a file the person keeps in the root itself
 /// stays where it is, so a bookkeeping file next to the library is never swept away with it. `venvs` holds the isolated
 /// recovery environments of repaired builds; moving the library must take them so the selected interpreter does not stay
-/// behind in the old location.
-pub const LAYOUT_DIRS: [&str; 7] = ["store", "models", "engines", "derived", "runs", "downloads", "venvs"];
+/// behind in the old location. `components` holds shared engine components and the pinned Pi runtime; moving the library
+/// must take them so installed components (and Pi's executable/receipt) stay usable at the new root.
+pub const LAYOUT_DIRS: [&str; 8] = ["store", "models", "engines", "derived", "runs", "downloads", "venvs", "components"];
 
 /// The staging folder of a copy: `<target>.plinth-migrating`, next to the target so the final step is one rename.
 pub const STAGING_SUFFIX: &str = ".plinth-migrating";
@@ -1707,6 +1709,32 @@ mod tests {
         assert_eq!(fs::read(target.join("venvs/basalt/v0.8.0-cuda13/.venv/pyvenv.cfg")).unwrap(), b"home = C:/Python312\n");
         assert_eq!(fs::read(target.join("venvs/basalt/v0.8.0-cuda13/.venv/Lib/site-packages/demo-1.0.dist-info/METADATA")).unwrap(), b"Metadata-Version: 2.1\nName: demo\nVersion: 1.0\n");
         assert_eq!(fs::read(src.join("notes.txt")).unwrap(), b"mine", "the old root keeps only what the person put there");
+    }
+
+    /// Shared components live under `<library>/components`: the Strata control bundle and the pinned Pi component
+    /// (its receipt and executable inside `<components>/pi/<version>/<platform>/`). A move must take the whole folder so
+    /// Pi and the shared engine components still work at the new root.
+    #[test]
+    fn a_move_takes_components_including_pi_and_the_strata_control() {
+        let d = tempfile::tempdir().unwrap();
+        let src = library(d.path());
+        let pi = src.join("components/pi/1.12.0/windows-x64");
+        write(&pi.join("component.json"), b"{\"component\":\"pi\",\"version\":\"1.12.0\"}");
+        write(&pi.join("pi.exe"), b"fake pi executable");
+        let control = src.join("components/strata-control-0.1.77");
+        write(&control.join("component.json"), b"{\"component\":\"strata-control-0.1.77\"}");
+        write(&control.join("python/python.exe"), b"fake python");
+
+        let target = d.path().join("Plinth2");
+        let plan = plan_move_with(&src, &target, MoveOptions { force_copy: true, available_bytes: None }).unwrap();
+        assert!(plan.dirs.iter().any(|dir| dir == "components"), "components is part of the move: {:?}", plan.dirs);
+        let out = move_library(&plan, &CollectMoveSink::default(), &CancelToken::default()).unwrap();
+        assert!(out.left_behind.contains(&src.join("components")), "{:?}", out.left_behind);
+        assert_eq!(fs::read(target.join("components/pi/1.12.0/windows-x64/component.json")).unwrap(), b"{\"component\":\"pi\",\"version\":\"1.12.0\"}");
+        assert_eq!(fs::read(target.join("components/pi/1.12.0/windows-x64/pi.exe")).unwrap(), b"fake pi executable");
+        assert_eq!(fs::read(target.join("components/strata-control-0.1.77/component.json")).unwrap(), b"{\"component\":\"strata-control-0.1.77\"}");
+        assert_eq!(fs::read(target.join("components/strata-control-0.1.77/python/python.exe")).unwrap(), b"fake python");
+        assert!(src.join("components/pi/1.12.0/windows-x64/pi.exe").is_file(), "the source copy stays in a cross-volume move");
     }
 
     /// If a move cannot write its staging copy (here the target's parent is a user's file), the isolated environment
