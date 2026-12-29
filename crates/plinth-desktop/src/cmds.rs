@@ -1264,6 +1264,7 @@ pub fn chat_capabilities(m: M<'_>) -> R<Value> {
         "multimodal": if !running { Value::Null } else if vision { json!({ "understands_images": true, "turned_off": false, "projector_present": false, "projector_fetchable": false, "kind": "native_pack", "projector": null }) } else { text_only },
         "model": inst.name,
         "file": inst.file,
+        "tools": { "supported": Value::Null, "why": "not_reported" },
     }))
 }
 

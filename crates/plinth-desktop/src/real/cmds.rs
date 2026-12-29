@@ -1229,9 +1229,17 @@ pub async fn chat_capabilities(app: A<'_>) -> R<Value> {
     let app = app.inner().clone();
     let inst = app.instance.lock().unwrap().clone();
     if inst.state != "running" {
-        return Ok(json!({ "vision": false, "multimodal": Value::Null, "run_vision": Value::Null, "model": inst.name, "file": inst.file }));
+        return Ok(json!({
+            "vision": false,
+            "multimodal": Value::Null,
+            "run_vision": Value::Null,
+            "model": inst.name,
+            "file": inst.file,
+            "tools": { "supported": Value::Null, "why": "not_reported" },
+        }));
     }
     let facts = chat::run_facts(&app, &inst).await;
+    let supported = chat::template_supports_tools(&inst).await;
     Ok(json!({
         "vision": facts.images,
         "multimodal": facts.state.as_ref().map(|s| serde_json::to_value(s).unwrap_or(Value::Null)).unwrap_or(Value::Null),
@@ -1239,6 +1247,7 @@ pub async fn chat_capabilities(app: A<'_>) -> R<Value> {
         "run_vision": serde_json::to_value(facts.run).unwrap_or(Value::Null),
         "model": inst.name,
         "file": inst.file,
+        "tools": { "supported": supported, "why": if supported.is_some() { "chat_template" } else { "not_reported" } },
     }))
 }
 

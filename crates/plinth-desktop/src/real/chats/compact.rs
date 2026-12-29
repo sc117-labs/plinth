@@ -18,7 +18,7 @@ use super::{
 };
 use plinth_engines::attachments;
 use futures_util::StreamExt;
-use plinth_chatstore::{ChatStore, ConversationId, Error, MessageId, RequestPath, Role, Status, Target};
+use plinth_chatstore::{ChatStore, ConversationId, Error, Message, MessageId, RequestPath, Role, Status, Target};
 use plinth_core::msg::{Code, Coded};
 use serde_json::{json, Value};
 use std::{
@@ -522,6 +522,18 @@ pub(super) fn scale_of(path: &RequestPath, own: &Own) -> f64 {
     scale
 }
 
+/// A message's text with its tool calls and results as plain text, for a summary that does not know tools.
+fn with_tools_text(m: &Message) -> String {
+    if m.tools.is_empty() {
+        return m.content.clone();
+    }
+    let mut text = m.content.clone();
+    for t in &m.tools {
+        text.push_str(&format!("\n[工具 {} · {}]\n参数：{}\n结果：{}\n", t.tool, t.status.as_str(), t.arguments, t.result.as_deref().unwrap_or("（没有执行）")));
+    }
+    text
+}
+
 /// What a branch has to summarize, and the message the notes will end with.
 fn plan(path: &RequestPath, leaf: MessageId, route: &Route, own: &Own, draft: u32) -> Result<(MessageId, Notes), Coded> {
     let unready = || Coded::new(Code::ChatCompactUnready);
@@ -541,9 +553,12 @@ fn plan(path: &RequestPath, leaf: MessageId, route: &Route, own: &Own, draft: u3
     let end = recent[0].parent.ok_or_else(unready)?;
     let scale = scale_of(path, own);
     let notes = path.summary.iter().map(|s| ("system", s.content.as_str()));
-    let earlier: Vec<_> = notes.chain(before.iter().map(|m| (m.role.as_str(), m.content.as_str()))).collect();
+    // 工具轮次按文字并入：工具名、参数、结果。总结模型不需要支持工具，也不带思考和不透明字段。
+    let before_texts: Vec<(&str, String)> = before.iter().map(|m| (m.role.as_str(), with_tools_text(m))).collect();
+    let earlier: Vec<(&str, &str)> = notes.chain(before_texts.iter().map(|(role, text)| (*role, text.as_str()))).collect();
     // the system prompt is not summarized, and stays in every request beside the notes
-    let recent: Vec<_> = recent.iter().map(|m| m.content.as_str()).chain(own.system_prompt.as_deref()).collect();
+    let recent_texts: Vec<String> = recent.iter().map(with_tools_text).collect();
+    let recent: Vec<&str> = recent_texts.iter().map(String::as_str).chain(own.system_prompt.as_deref()).collect();
     let notes = match route {
         Route::Local(inst) if inst.ctx == 0 => return Err(Coded::new(Code::ChatCompactContext)),
         Route::Local(inst) => Notes::new(&earlier, &recent, inst.ctx, draft as i64 * 3, scale),

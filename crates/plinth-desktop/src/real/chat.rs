@@ -12,7 +12,7 @@ use plinth_core::msg::Code;
 use plinth_engines::modality::{InputModalities, RunVision};
 use plinth_engines::vision::MultimodalState;
 use serde_json::{json, Value};
-use std::{sync::{atomic::{AtomicBool, Ordering}, Arc}, time::Instant};
+use std::{sync::{atomic::{AtomicBool, Ordering}, Arc}, time::{Duration, Instant}};
 
 pub(super) const CHAT_COMPLETIONS: &str = "/v1/chat/completions";
 
@@ -117,6 +117,22 @@ pub async fn run_vision(app: &Arc<App>, inst: &Instance, requested: bool) -> Run
     RunVision { requested, engine: InputModalities::from_models_response(&body, &inst.alias) }
 }
 
+/// What the engine's own `/props` says about the chat template's tool support (`chat_template_caps.supports_tools`).
+/// `None` when the engine does not answer or does not report it (NInfer, or an older engine): unknown, allowed to try.
+/// Asked on the loopback port of the running engine; the gateway has no `/props`.
+pub async fn template_supports_tools(inst: &Instance) -> Option<bool> {
+    if inst.port == 0 {
+        return None;
+    }
+    let client = reqwest::Client::builder().no_proxy().timeout(std::time::Duration::from_secs(2)).build().ok()?;
+    let answer = client.get(format!("http://127.0.0.1:{}/props", inst.port)).send().await.ok()?;
+    if !answer.status().is_success() {
+        return None;
+    }
+    let body: Value = answer.json().await.ok()?;
+    body["chat_template_caps"]["supports_tools"].as_bool()
+}
+
 /// The body of the chat request. Split out so a test can check it without a model.
 ///
 /// What the user has not filled in is not sent, so the engine's own default stands: without `max_tokens` it writes until the
@@ -139,15 +155,23 @@ pub(super) fn chat_body(alias: &str, messages: &[Value], params: &Params) -> Val
 /// measures generating, not the wait for the first token. It used to start only on an answer chunk, while the final
 /// total was the engine's `completion_tokens` (thinking + answer): a turn that only thought divided a real token
 /// count by the 1 ms floor and reported a speed a thousand times too large (issue #83). One clock, one pair of counts.
-pub(super) struct GenClock { first: Option<Instant>, content_chunks: u64, thinking_chunks: u64 }
+pub(super) struct GenClock {
+    first: Option<Instant>,
+    content_chunks: u64,
+    thinking_chunks: u64,
+    /// Time between model requests (waiting for a decision, running a tool) that is no part of generating.
+    paused: Duration,
+    paused_at: Option<Instant>,
+}
 
 impl GenClock {
     pub(super) fn new() -> Self {
-        GenClock { first: None, content_chunks: 0, thinking_chunks: 0 }
+        GenClock { first: None, content_chunks: 0, thinking_chunks: 0, paused: Duration::ZERO, paused_at: None }
     }
 
     /// One streamed chunk: thinking and answer both start the clock. Returns nothing; the counts are read back with `speed`.
     pub(super) fn note(&mut self, thinking: bool, content: bool) {
+        self.resume();
         if thinking || content {
             self.first.get_or_insert_with(Instant::now);
         }
@@ -159,10 +183,28 @@ impl GenClock {
         }
     }
 
+    /// The stream of one model request ended; the time until the next chunk is not generating.
+    pub(super) fn pause(&mut self) {
+        if self.first.is_some() && self.paused_at.is_none() {
+            self.paused_at = Some(Instant::now());
+        }
+    }
+
+    /// A chunk of the next request arrived (or the pause is taken back).
+    pub(super) fn resume(&mut self) {
+        if let Some(at) = self.paused_at.take() {
+            self.paused += at.elapsed();
+        }
+    }
+
+    fn paused_until(&self, end: Instant) -> Duration {
+        self.paused + self.paused_at.map_or(Duration::ZERO, |at| end.saturating_duration_since(at))
+    }
+
     /// Seconds from the first chunk to `end`, never below the time one chunk takes to emit (the floor the old code used).
     /// With no chunk at all there is no generation to time, and the caller reports no speed.
     fn secs(&self, end: Instant) -> f64 {
-        self.first.map(|f| end.saturating_duration_since(f).as_secs_f64()).unwrap_or(0.0).max(0.001)
+        self.first.map(|f| end.saturating_duration_since(f).saturating_sub(self.paused_until(end)).as_secs_f64()).unwrap_or(0.0).max(0.001)
     }
 
     pub(super) fn any(&self) -> bool {
@@ -182,7 +224,7 @@ impl GenClock {
 }
 
 // Usage and timings may arrive on separate events, including a final event with no choices.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct ReplyUsage {
     prompt: Option<u64>,
     total: Option<u64>,
@@ -205,6 +247,34 @@ impl ReplyUsage {
         self.decode = positive("predicted_per_second").or(self.decode);
         self.prompt_ms = positive("prompt_ms").or(self.prompt_ms);
         self.predicted_ms = positive("predicted_ms").or(self.predicted_ms);
+    }
+
+    /// Adds another model request's figures of the same reply: prompt, total and the timing sums add up; the first
+    /// request is the one that carries the time to the first word and the engine's pace.
+    pub(super) fn merge(&mut self, other: &ReplyUsage, first: bool) {
+        fn sum(a: Option<u64>, b: Option<u64>) -> Option<u64> {
+            match (a, b) {
+                (Some(a), Some(b)) => Some(a + b),
+                (a, None) => a,
+                (None, b) => b,
+            }
+        }
+        fn sumf(a: Option<f64>, b: Option<f64>) -> Option<f64> {
+            match (a, b) {
+                (Some(a), Some(b)) => Some(a + b),
+                (a, None) => a,
+                (None, b) => b,
+            }
+        }
+        self.prompt = sum(self.prompt, other.prompt);
+        self.total = sum(self.total, other.total);
+        self.prompt_ms = sumf(self.prompt_ms, other.prompt_ms);
+        self.predicted_ms = sumf(self.predicted_ms, other.predicted_ms);
+        if first {
+            self.prefill = self.prefill.or(other.prefill);
+            self.decode = self.decode.or(other.decode);
+            self.first_ms = self.first_ms.or(other.first_ms);
+        }
     }
 
     pub(super) fn finish(&self, event: &mut Value, completion: Option<u64>, ttft_ms: Option<f64>) {

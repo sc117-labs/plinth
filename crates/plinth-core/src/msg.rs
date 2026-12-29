@@ -598,6 +598,12 @@ codes! {
     ChatServiceLimit = "chat_service_limit" ["host", "said"] WhatWhy;
     ChatServiceContext = "chat_service_context" ["host", "said"] WhatWhy;
     ChatServiceRefused = "chat_service_refused" ["host", "status", "said"] WhatWhy;
+    ChatToolGone = "chat_tool_gone" [] WhatWhy;
+    ChatToolsRefused = "chat_tools_refused" ["said"] WhatWhy;
+    ChatToolsSpace = "chat_tools_space" ["used", "max"] WhatWhy;
+    ChatToolsRepeat = "chat_tools_repeat" [] WhatWhy;
+    ChatMcpFailed = "chat_mcp_failed" ["server", "detail"] WhatWhy;
+    ChatSearchKey = "chat_search_key" [] WhatWhy;
 
     MonitorBadRange = "monitor_bad_range" [] Text;
     MonitorNoRecords = "monitor_no_records" [] Text;

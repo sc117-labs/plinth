@@ -8,7 +8,7 @@ fn own(v: Value) -> Own {
 
 impl Rig {
     async fn create_with(&self, target: Option<Pick>, settings: Value) -> (ConversationId, i64) {
-        let c = cmds::create(&self.app, CreateReq { title: "t".into(), target, temporary: false, settings: Some(own(settings)) }).await.unwrap();
+        let c = cmds::create(&self.app, CreateReq { title: "t".into(), target, temporary: false, settings: Some(own(settings)), tools: None }).await.unwrap();
         (ConversationId(c["id"].as_i64().unwrap()), c["version"].as_i64().unwrap())
     }
 }

@@ -371,7 +371,7 @@ impl Inner {
     }
 
     /// Writes what has been buffered for a reply, text and round together, in one transaction.
-    fn flush_pending(&mut self, reply: MessageId) -> Result<bool> {
+    pub(crate) fn flush_pending(&mut self, reply: MessageId) -> Result<bool> {
         let Some(p) = self.pending.get(&reply) else { return Ok(false) };
         if p.content.is_empty() && p.thinking.is_empty() && !p.round.as_ref().is_some_and(|r| r.dirty) {
             return Ok(false);

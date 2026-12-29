@@ -58,6 +58,12 @@ impl ChatStore {
         self.lock().append(reply, content, thinking)
     }
 
+    /// Writes what waits in memory for a reply at once: its text, its thinking and the current round's reasoning and extras.
+    /// `true` when something was written.
+    pub fn flush_reply(&self, reply: MessageId) -> Result<bool> {
+        self.lock().flush_pending(reply)
+    }
+
     /// Ends a reply: its final text, how it ended and what it used. Returns the new version of the conversation. A turn that was
     /// refused marks its user message as well, unless that message has another reply: neither is sent again.
     pub fn finish(&self, reply: MessageId, end: Finish) -> Result<i64> {

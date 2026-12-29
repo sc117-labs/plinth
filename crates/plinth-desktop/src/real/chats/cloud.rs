@@ -76,7 +76,7 @@ pub(super) fn direct(url: &Url) -> bool {
 
 /// A client for one request, so the network settings of this moment count. The proxy of the settings is used when there is one,
 /// else that of the system. A proxy that cannot be used is an error, never a direct connection.
-fn client(proxy: &Option<String>, url: &Url) -> Result<Client, Coded> {
+pub(super) fn client(proxy: &Option<String>, url: &Url) -> Result<Client, Coded> {
     plinth_runtime::download::remote::init_tls();
     let mut b = Client::builder()
         .redirect(reqwest::redirect::Policy::none())

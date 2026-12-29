@@ -14,7 +14,7 @@ use super::{
 };
 use crate::{file_window::file_window, office};
 use base64::prelude::{Engine, BASE64_STANDARD};
-use plinth_chatstore::{Conversation, ConversationId, Cursor, DeletionId, Error, MarkdownLabels, MessageId, NewConversation, Status, Target, TurnFile, MAX_TRANSFER_BYTES};
+use plinth_chatstore::{Conversation, ConversationId, Cursor, DeletionId, Error, MarkdownLabels, MessageId, NewConversation, Status, Target, ToolsChoice, TurnFile, MAX_TRANSFER_BYTES};
 use plinth_core::msg::{io_coded, Code, Coded};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -109,6 +109,9 @@ pub struct CreateReq {
     pub(super) temporary: bool,
     #[serde(default)]
     pub(super) settings: Option<Own>,
+    /// 工具选择，不传就是工具全关。
+    #[serde(default)]
+    pub(super) tools: Option<ToolsChoice>,
 }
 
 #[tauri::command]
@@ -117,14 +120,32 @@ pub async fn chats_create(view: Webview, app: A<'_>, req: CreateReq) -> R<Value>
     create(app.inner(), req).await.map_err(plain)
 }
 
+/// 没有实现的服务器（MCP 这一步只留接口）都不算已保存的服务器。
+fn checked_tools(tools: &ToolsChoice) -> Result<(), Coded> {
+    if let Some(id) = tools.mcp.first() {
+        return Err(coded(Code::ChatNotAccepted, &[("detail", json!(format!("unknown MCP server: {id}")))]));
+    }
+    Ok(())
+}
+
 pub(super) async fn create(app: &App, req: CreateReq) -> Result<Value, Coded> {
+    if let Some(tools) = &req.tools {
+        checked_tools(tools)?;
+    }
     let target = match req.target {
         Some(pick) => Some(picked(app, pick).await?),
         None => None,
     };
     let store = if req.temporary { app.chats.temporary()? } else { app.chats.saved().await? };
     let new = NewConversation { title: req.title, target, settings: req.settings.map_or(Value::Null, Own::json) };
-    Ok(conversation(&ask(&store, move |s| s.create(new)).await?))
+    let mut c = ask(&store, move |s| s.create(new)).await?;
+    if let Some(tools) = req.tools {
+        if tools != ToolsChoice::default() {
+            let id = c.id;
+            c.version = ask(&store, move |s| s.set_tools(id, &tools)).await?;
+        }
+    }
+    Ok(conversation(&c))
 }
 
 #[derive(Deserialize)]
@@ -187,10 +208,11 @@ pub(super) async fn get(app: &App, id: ConversationId) -> Result<Value, Coded> {
     let store = app.chats.of(id).await?;
     // A turn that ends between the two looks would leave a reply that is being written by nobody; the second look finds it saved.
     for last in [false, true] {
-        let (c, messages, summary) = ask(&store, move |s| {
+        let (c, messages, summary, tools) = ask(&store, move |s| {
             let c = s.get(id)?;
-            let Some(leaf) = c.current_leaf else { return Ok((c, Vec::new(), None)) };
-            Ok((c, s.thread(id, leaf)?, s.path(id, leaf)?.summary))
+            let tools = s.tools(id)?;
+            let Some(leaf) = c.current_leaf else { return Ok((c, Vec::new(), None, tools)) };
+            Ok((c, s.thread(id, leaf)?, s.path(id, leaf)?.summary, tools))
         })
         .await?;
         let running = app.chats.running(id);
@@ -199,7 +221,16 @@ pub(super) async fn get(app: &App, id: ConversationId) -> Result<Value, Coded> {
             continue;
         }
         let running = running.filter(|_| writing).map(|(request, reply)| json!({ "request": request, "reply": reply }));
-        return Ok(json!({ "conversation": conversation(&c), "messages": messages, "summary": summary, "running": running, "compacting": app.chats.compacting(id) }));
+        let grants = app.chats.grants(id);
+        return Ok(json!({
+            "conversation": conversation(&c),
+            "messages": messages,
+            "summary": summary,
+            "running": running,
+            "compacting": app.chats.compacting(id),
+            "tools": tools,
+            "grants": grants,
+        }));
     }
     unreachable!("the second look returns")
 }
@@ -268,6 +299,8 @@ pub(super) async fn set_target(app: &App, id: ConversationId, pick: Pick) -> Res
     let store = app.chats.of(id).await?;
     let saved = target.clone();
     let version = ask(&store, move |s| s.set_target(id, Some(saved))).await?;
+    // 换了模型或服务，本对话记住的允许就作废。
+    app.chats.forget_all_grants(id);
     Ok(json!({ "version": version, "target": target }))
 }
 
@@ -330,6 +363,7 @@ pub(super) async fn delete(app: &App, id: ConversationId) -> Result<Value, Coded
     let store = app.chats.of(id).await?;
     ask(&store, move |s| s.delete_conversation(id)).await?;
     app.chats.stop_conversation(id);
+    app.chats.forget_all_grants(id);
     app.chats.purge_later(&store);
     Ok(json!({ "undo_ms": app.chats.undo.as_millis() as u64 }))
 }
@@ -539,6 +573,158 @@ pub(super) async fn models(app: &App, key_ref: &str) -> Result<Value, Coded> {
         Err(e) if e.code == Code::ChatServiceMissing => Err(Coded::new(Code::ChatServiceChanged)),
         Err(e) => Err(e),
     }
+}
+
+// ---- 工具：联网搜索的设置与确认（MCP 这一步只留命令位置，不实现）-------------------------------------------------
+
+/// `chats_tools_get {}`: 搜索服务是否已配置（永不返回密钥）和已保存的 MCP 服务器。
+#[tauri::command]
+pub async fn chats_tools_get(view: Webview, app: A<'_>, req: NoReq) -> R<Value> {
+    from_page(&view)?;
+    let NoReq {} = req;
+    tools_get(app.inner()).await.map_err(plain)
+}
+
+pub(super) async fn tools_get(app: &App) -> Result<Value, Coded> {
+    let search = app.chats.search_state().await?;
+    Ok(json!({ "search": search, "mcp": [] }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SaveSearchReq {
+    #[serde(default)]
+    pub(super) provider: Option<String>,
+    #[serde(default)]
+    pub(super) key: Option<String>,
+    #[serde(default)]
+    pub(super) clear: bool,
+}
+
+/// `chats_tools_save_search`: 保存或清除搜索服务。不测试、不发网络请求，密钥不返回。
+#[tauri::command]
+pub async fn chats_tools_save_search(view: Webview, app: A<'_>, req: SaveSearchReq) -> R<Value> {
+    from_page(&view)?;
+    tools_save_search(app.inner(), req).await.map_err(plain)
+}
+
+pub(super) async fn tools_save_search(app: &App, req: SaveSearchReq) -> Result<Value, Coded> {
+    if req.clear {
+        if req.provider.is_some() || req.key.is_some() {
+            return Err(coded(Code::ChatNotAccepted, &[("detail", json!("clear cannot be combined with provider or key"))]));
+        }
+        let search = app.chats.save_search(None, None, true).await?;
+        return Ok(json!({ "search": search }));
+    }
+    let Some(provider) = req.provider.as_deref().and_then(super::search::Provider::parse) else {
+        return Err(coded(Code::ChatNotAccepted, &[("detail", json!("provider must be brave or bocha"))]));
+    };
+    let search = app.chats.save_search(Some(provider), req.key, false).await?;
+    Ok(json!({ "search": search }))
+}
+
+/// `chats_tools_save_mcp`: 接口位置，MCP 客户端在后续步骤实现。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SaveMcpReq {
+    #[serde(default, rename = "servers")]
+    _servers: Vec<Value>,
+}
+
+#[tauri::command]
+pub async fn chats_tools_save_mcp(view: Webview, app: A<'_>, req: SaveMcpReq) -> R<Value> {
+    from_page(&view)?;
+    let _ = (app, req);
+    Err(plain(coded(Code::Unsupported, &[("detail", json!("MCP servers are not available yet"))])))
+}
+
+/// `chats_mcp_tools`: 接口位置，MCP 客户端在后续步骤实现。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpToolsReq {
+    #[serde(rename = "server")]
+    _server: String,
+}
+
+#[tauri::command]
+pub async fn chats_mcp_tools(view: Webview, app: A<'_>, req: McpToolsReq) -> R<Value> {
+    from_page(&view)?;
+    let _ = (app, req);
+    Err(plain(coded(Code::Unsupported, &[("detail", json!("MCP servers are not available yet"))])))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetToolsReq {
+    pub(super) id: ConversationId,
+    pub(super) tools: ToolsChoice,
+}
+
+/// `chats_set_tools`: 只改本对话的工具选择，下次发送开始生效。
+#[tauri::command]
+pub async fn chats_set_tools(view: Webview, app: A<'_>, req: SetToolsReq) -> R<Value> {
+    from_page(&view)?;
+    set_tools(app.inner(), req.id, req.tools).await.map_err(plain)
+}
+
+pub(super) async fn set_tools(app: &App, id: ConversationId, tools: ToolsChoice) -> Result<Value, Coded> {
+    checked_tools(&tools)?;
+    let store = app.chats.of(id).await?;
+    let saved = tools.clone();
+    let version = ask(&store, move |s| s.set_tools(id, &saved)).await?;
+    Ok(json!({ "version": version, "tools": tools }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecideReq {
+    pub(super) id: ConversationId,
+    pub(super) request: String,
+    pub(super) seq: i64,
+    pub(super) allow: bool,
+    #[serde(default)]
+    pub(super) remember: bool,
+}
+
+/// `chats_tool_decide`: 允许或拒绝一次等确认的工具调用。
+#[tauri::command]
+pub async fn chats_tool_decide(view: Webview, app: A<'_>, req: DecideReq) -> R<Value> {
+    from_page(&view)?;
+    decide(app.inner(), req).map_err(plain)
+}
+
+pub(super) fn decide(app: &App, req: DecideReq) -> Result<Value, Coded> {
+    if req.seq < 0 {
+        return Err(Coded::new(Code::ChatToolGone));
+    }
+    app.chats.decide(req.id, &req.request, req.seq, req.allow, req.remember)?;
+    Ok(json!({}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ForgetReq {
+    pub(super) id: ConversationId,
+    #[serde(default)]
+    pub(super) server: Option<String>,
+    #[serde(default)]
+    pub(super) tool: Option<String>,
+}
+
+/// `chats_tool_forget`: 清掉本对话全部或一个“本次对话内允许”。
+#[tauri::command]
+pub async fn chats_tool_forget(view: Webview, app: A<'_>, req: ForgetReq) -> R<Value> {
+    from_page(&view)?;
+    forget(app.inner(), req).map_err(plain)
+}
+
+pub(super) fn forget(app: &App, req: ForgetReq) -> Result<Value, Coded> {
+    match (&req.server, &req.tool) {
+        (Some(server), Some(tool)) => app.chats.forget_grants(req.id, Some(server), Some(tool)),
+        (None, None) => app.chats.forget_grants(req.id, None, None),
+        _ => return Err(coded(Code::ChatNotAccepted, &[("detail", json!("server and tool go together"))])),
+    }
+    Ok(json!({}))
 }
 
 #[derive(Deserialize, Clone, Copy, PartialEq)]

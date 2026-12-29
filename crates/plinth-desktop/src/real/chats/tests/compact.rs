@@ -859,7 +859,7 @@ async fn conversations_of_a_newer_plinth_are_not_summarized() {
 async fn a_temporary_conversation_can_be_summarized_too() {
     let (mut rig, server) = (rig(), Server::new().await);
     rig.use_service(format!("http://{}", server.addr));
-    let c = cmds::create(&rig.app, CreateReq { title: "".into(), target: pick(None), temporary: true, settings: None }).await.unwrap();
+    let c = cmds::create(&rig.app, CreateReq { title: "".into(), target: pick(None), temporary: true, settings: None, tools: None }).await.unwrap();
     let id = ConversationId(c["id"].as_i64().unwrap());
     let (ids, version) = rig.fill(id, None, &[("q1", Some("a1")), ("q2", Some("a2"))]).await;
     let t = rig.compact(id, ids[1].1, version, 0).await.unwrap();

@@ -173,6 +173,13 @@ export const api = {
   chatsExport: (id, format) => call('chats_export', { id, format }),
   chatsImport: () => call('chats_import', {}),
   chatsCompact: (req) => call('chats_compact', req),
+  chatsToolsGet: () => call('chats_tools_get', {}),
+  chatsToolsSaveSearch: (req) => call('chats_tools_save_search', req),
+  chatsToolsSaveMcp: (req) => call('chats_tools_save_mcp', req),
+  chatsMcpTools: (server) => call('chats_mcp_tools', { server }),
+  chatsSetTools: (req) => call('chats_set_tools', req),
+  chatsToolDecide: (req) => call('chats_tool_decide', req),
+  chatsToolForget: (req) => call('chats_tool_forget', req),
   // updates, housekeeping, feedback
   updateStatus: () => call('update_status'),
   updateCheck: (manual = true) => call('update_check', { manual }),

@@ -10,6 +10,8 @@ mod cloud;
 pub mod cmds;
 mod compact;
 pub(super) mod own;
+mod search;
+mod tools;
 mod turn;
 #[cfg(test)]
 pub(super) mod tests;
@@ -44,6 +46,12 @@ pub struct Chats {
     saved: tokio::sync::Mutex<Saved>,
     temporary: Mutex<Option<Arc<ChatStore>>>,
     turns: Mutex<Turns>,
+    /// "本次对话内允许": (conversation, server, tool) -> destination, in memory only.
+    grants: Mutex<HashMap<(ConversationId, String, String), String>>,
+    /// Tool calls waiting for `chats_tool_decide`, by (request, seq).
+    decisions: Mutex<HashMap<(String, i64), DecisionSlot>>,
+    /// How long a search request may wait for its service.
+    search_timeout: Duration,
     /// Held while the file of the assistants is read or written. Whether that has happened since Plinth started.
     assistants: tokio::sync::Mutex<bool>,
     /// The Office files that are being read, by the name the page gave the reading.
@@ -60,6 +68,26 @@ pub struct Chats {
     failing_writes: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     failing_ends: std::sync::atomic::AtomicUsize,
+    /// The test store for the search keys (never the real Credential Manager).
+    #[cfg(test)]
+    pub(super) search_secrets: plinth_runtime::secrets::MemorySecrets,
+    /// Where tests point the search client.
+    #[cfg(test)]
+    pub(super) search_base: Mutex<Option<String>>,
+}
+
+/// One tool call that waits for the page's decision. In memory only.
+pub(super) struct DecisionSlot {
+    pub conversation: ConversationId,
+    pub server: String,
+    pub tool: String,
+    pub destination: String,
+    pub tx: oneshot::Sender<Decision>,
+}
+
+/// The page's answer to one waiting call.
+pub(super) struct Decision {
+    pub allow: bool,
 }
 
 /// Why Plinth closes its conversations.
@@ -102,6 +130,9 @@ impl Chats {
             saved: tokio::sync::Mutex::new(Saved::Unopened),
             temporary: Mutex::default(),
             turns: Mutex::default(),
+            grants: Mutex::default(),
+            decisions: Mutex::default(),
+            search_timeout: search::SILENCE,
             assistants: Default::default(),
             reading: Mutex::default(),
             count: watch::Sender::new(0),
@@ -113,6 +144,10 @@ impl Chats {
             failing_writes: Default::default(),
             #[cfg(test)]
             failing_ends: Default::default(),
+            #[cfg(test)]
+            search_secrets: Default::default(),
+            #[cfg(test)]
+            search_base: Mutex::default(),
         }
     }
 
@@ -194,12 +229,162 @@ impl Chats {
 
     /// Asks one turn to stop. `false`: there is no such turn (any more).
     pub fn stop(&self, request: &str) -> bool {
-        self.turns.lock().unwrap().running.get(request).is_some_and(|t| t.stop.send(true).is_ok())
+        let stopped = self.turns.lock().unwrap_or_else(|p| p.into_inner()).running.get(request).is_some_and(|t| t.stop.send(true).is_ok());
+        if stopped {
+            self.drop_decisions_for(request);
+        }
+        stopped
     }
 
     fn stop_conversation(&self, id: ConversationId) {
-        for t in self.turns.lock().unwrap().running.values().filter(|t| t.conversation == id) {
-            t.stop.send_replace(true);
+        let requests: Vec<String> = {
+            let turns = self.turns.lock().unwrap_or_else(|p| p.into_inner());
+            turns.running.iter().filter(|(_, t)| t.conversation == id).map(|(r, t)| {
+                t.stop.send_replace(true);
+                r.clone()
+            }).collect()
+        };
+        for request in requests {
+            self.drop_decisions_for(&request);
+        }
+    }
+
+    /// A call waiting for the user's decision, by its request and sequence number.
+    pub(super) fn wait_decision(&self, request: String, seq: i64, slot: DecisionSlot) {
+        self.decisions.lock().unwrap_or_else(|p| p.into_inner()).insert((request, seq), slot);
+    }
+
+    /// The call no longer waits for a decision (answered, stopped or gone).
+    pub(super) fn drop_decision(&self, request: &str, seq: i64) {
+        self.decisions.lock().unwrap_or_else(|p| p.into_inner()).remove(&(request.to_string(), seq));
+    }
+
+    /// Every call of a request stops waiting; a later decision answers `chat_tool_gone`.
+    pub(super) fn drop_decisions_for(&self, request: &str) {
+        self.decisions.lock().unwrap_or_else(|p| p.into_inner()).retain(|(r, _), _| r != request);
+    }
+
+    /// The page's answer to a waiting call: `allow`, and with it whether to remember the tool for this conversation
+    /// and destination. A call that is no longer waiting is `chat_tool_gone`.
+    pub(super) fn decide(&self, id: ConversationId, request: &str, seq: i64, allow: bool, remember: bool) -> Result<(), Coded> {
+        let running = {
+            let turns = self.turns.lock().unwrap_or_else(|p| p.into_inner());
+            turns.running.get(request).is_some_and(|t| t.conversation == id && !t.compacting)
+        };
+        if !running {
+            return Err(Coded::new(Code::ChatToolGone));
+        }
+        let slot = {
+            let mut decisions = self.decisions.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(slot) = decisions.get(&(request.to_string(), seq)) else {
+                return Err(Coded::new(Code::ChatToolGone));
+            };
+            if slot.conversation != id {
+                return Err(Coded::new(Code::ChatToolGone));
+            }
+            decisions.remove(&(request.to_string(), seq)).expect("it is there")
+        };
+        let DecisionSlot { tx, server, tool, destination, .. } = slot;
+        let remember = allow && remember;
+        if remember {
+            self.grants.lock().unwrap_or_else(|p| p.into_inner()).insert((id, server.clone(), tool.clone()), destination);
+        }
+        if tx.send(Decision { allow }).is_err() {
+            if remember {
+                self.grants.lock().unwrap_or_else(|p| p.into_inner()).remove(&(id, server, tool));
+            }
+            return Err(Coded::new(Code::ChatToolGone));
+        }
+        Ok(())
+    }
+
+    /// The tools this conversation is allowed to call without asking again, for the page to show.
+    pub(super) fn grants(&self, id: ConversationId) -> Vec<Value> {
+        let grants = self.grants.lock().unwrap_or_else(|p| p.into_inner());
+        let mut list: Vec<(String, String)> = grants.keys().filter(|(c, _, _)| *c == id).map(|(_, s, t)| (s.clone(), t.clone())).collect();
+        list.sort();
+        list.dedup();
+        list.into_iter().map(|(server, tool)| json!({ "server": server, "tool": tool })).collect()
+    }
+
+    /// Whether this conversation remembers this tool for this very destination.
+    pub(super) fn granted(&self, id: ConversationId, server: &str, tool: &str, destination: &str) -> bool {
+        self.grants
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&(id, server.to_string(), tool.to_string()))
+            .is_some_and(|d| d == destination)
+    }
+
+    /// Forgets one remembered tool, or all of a conversation.
+    pub(super) fn forget_grants(&self, id: ConversationId, server: Option<&str>, tool: Option<&str>) {
+        let mut grants = self.grants.lock().unwrap_or_else(|p| p.into_inner());
+        match (server, tool) {
+            (Some(server), Some(tool)) => {
+                grants.remove(&(id, server.to_string(), tool.to_string()));
+            }
+            _ => grants.retain(|(c, _, _), _| *c != id),
+        }
+    }
+
+    /// A changed target or a deleted conversation has no remembered permissions any more.
+    pub(super) fn forget_all_grants(&self, id: ConversationId) {
+        self.grants.lock().unwrap_or_else(|p| p.into_inner()).retain(|(c, _, _), _| *c != id);
+    }
+
+    /// Changing or clearing the search service drops the search grants bound to the old host.
+    fn forget_search_grants(&self) {
+        self.grants.lock().unwrap_or_else(|p| p.into_inner()).retain(|(_, server, _), _| server != "search");
+    }
+
+    /// The saved search service with its key, for a turn that selected web search. `None` when there is none (or the
+    /// platform has nowhere to keep the key).
+    async fn search_config(&self) -> Option<search::Config> {
+        #[cfg(test)]
+        {
+            search::read(&self.search_secrets).ok().flatten()
+        }
+        #[cfg(all(not(test), windows))]
+        {
+            tokio::task::spawn_blocking(|| search::with_store(|store| search::read(store))).await.ok().and_then(|r| r.ok()).flatten()
+        }
+        #[cfg(all(not(test), not(windows)))]
+        {
+            None
+        }
+    }
+
+    /// What `chats_tools_get` shows about search: never the key.
+    async fn search_state(&self) -> Result<Value, Coded> {
+        let config = self.search_config().await;
+        Ok(search::state_json(config.as_ref()))
+    }
+
+    /// Saves or clears the search service (`chats_tools_save_search`).
+    async fn save_search(&self, provider: Option<search::Provider>, key: Option<String>, clear: bool) -> Result<Value, Coded> {
+        #[cfg(any(test, windows))]
+        {
+            let saved = {
+                #[cfg(test)]
+                {
+                    search::save(&self.search_secrets, provider, key.as_deref(), clear)?
+                }
+                #[cfg(all(not(test), windows))]
+                {
+                    tokio::task::spawn_blocking(move || search::with_store(|store| search::save(store, provider, key.as_deref(), clear)))
+                        .await
+                        .map_err(|_| Coded::new(Code::ChatServiceUnreadable))??
+                }
+            };
+            if saved.provider_changed {
+                self.forget_search_grants();
+            }
+            Ok(search::state_json(saved.config.as_ref()))
+        }
+        #[cfg(all(not(test), not(windows)))]
+        {
+            let _ = (provider, key, clear);
+            Err(Coded::new(Code::ChatServiceUnsupported))
         }
     }
 
@@ -222,12 +407,16 @@ impl Chats {
     /// is closed. Bounded: a disk that hangs must not keep Plinth from quitting. The temporary conversations go when Plinth quits. For an
     /// installer they stay in memory, because nothing could bring them back if it does not start.
     pub async fn close(&self, leaving: Leaving) {
-        {
+        let requests: Vec<String> = {
             let mut turns = self.turns.lock().unwrap();
             turns.closing = true;
             turns.running.values().for_each(|t| {
                 t.stop.send_replace(true);
             });
+            turns.running.keys().cloned().collect()
+        };
+        for request in requests {
+            self.drop_decisions_for(&request);
         }
         let mut count = self.count.subscribe();
         let _ = tokio::time::timeout(CLOSE_LIMIT, async {
@@ -239,6 +428,7 @@ impl Chats {
         .await;
         if leaving == Leaving::Quit {
             *self.temporary.lock().unwrap() = None;
+            self.grants.lock().unwrap_or_else(|p| p.into_inner()).clear();
         }
     }
 

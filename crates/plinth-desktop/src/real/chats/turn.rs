@@ -12,11 +12,15 @@ use super::{
     compact::{note, scale_of, size, NoSpace, Notes},
     on,
     own::Own,
-    Page, Running,
+    search, tools,
+    DecisionSlot, Page, Running,
 };
 use base64::prelude::{Engine, BASE64_STANDARD};
 use futures_util::StreamExt;
-use plinth_chatstore::{ChatStore, ConversationId, Error, FileRef, Finish, Message, MessageId, RequestPath, Role, Status, Target, TargetKind, TurnFile, TurnOp, TurnRequest};
+use plinth_chatstore::{
+    ChatStore, ConversationId, Error, FileRef, Finish, Message, MessageId, ReasoningField, RequestPath, Role, Status, Target, TargetKind, ToolCall, ToolStatus,
+    TurnFile, TurnOp, TurnRequest,
+};
 use plinth_core::msg::{Code, Coded, HasCode};
 use plinth_engines::{
     attachments::{self, Attachment, Kind, Refusal},
@@ -24,13 +28,17 @@ use plinth_engines::{
 };
 use serde_json::{json, Value};
 use std::{
+    collections::BTreeMap,
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
     },
     time::{Duration, Instant},
 };
-use tokio::{sync::watch, task::JoinHandle};
+use tokio::{
+    sync::{oneshot, watch},
+    task::JoinHandle,
+};
 
 /// How long the stream may be quiet before the words that wait in memory are written.
 const QUIET: Duration = Duration::from_secs(1);
@@ -145,6 +153,72 @@ pub(super) fn words(v: &Value) -> (&str, &str, Option<u64>) {
     (think, delta, completion)
 }
 
+/// The thinking of one event and the field it came from (`api.md` 7.2): `reasoning_content`, then `reasoning`, then
+/// the top-level `delta.thinking`. Empty fields are skipped.
+fn thought(v: &Value) -> (Option<ReasoningField>, &str) {
+    let delta = &v["choices"][0]["delta"];
+    if let Some(text) = delta["reasoning_content"].as_str().filter(|s| !s.is_empty()) {
+        return (Some(ReasoningField::ReasoningContent), text);
+    }
+    if let Some(text) = delta["reasoning"].as_str().filter(|s| !s.is_empty()) {
+        return (Some(ReasoningField::Reasoning), text);
+    }
+    if let Some(text) = v["delta"]["thinking"].as_str().filter(|s| !s.is_empty()) {
+        return (Some(ReasoningField::Thinking), text);
+    }
+    (None, "")
+}
+
+/// Appends a streamed fragment of an id or a name; a repeated whole value is not doubled.
+fn push_fragment(target: &mut String, fragment: Option<&str>) {
+    let Some(fragment) = fragment.filter(|s| !s.is_empty()) else { return };
+    if target.is_empty() || !target.ends_with(fragment) {
+        target.push_str(fragment);
+    }
+}
+
+/// Merges two opaque JSON values; object keys merge, everything else is taken as it came.
+fn merge_json(dst: &mut Value, src: &Value) {
+    match (dst, src) {
+        (Value::Object(d), Value::Object(s)) => {
+            for (key, value) in s {
+                match d.get_mut(key) {
+                    Some(existing) => merge_json(existing, value),
+                    None => {
+                        d.insert(key.clone(), value.clone());
+                    }
+                }
+            }
+        }
+        (dst, src) => *dst = src.clone(),
+    }
+}
+
+fn db_end(e: Error) -> End {
+    match e {
+        Error::NotFound | Error::NotGenerating => End::stopped(),
+        e => End::failed(UiErr::of(super::store_error(e))),
+    }
+}
+
+fn tool_row(round: i64, seq: i64, call: &PendingCall, status: ToolStatus, result: Option<String>, is_error: bool, ms: Option<i64>) -> ToolCall {
+    ToolCall {
+        seq,
+        round,
+        at: call.at,
+        call_id: call.call_id.clone(),
+        server: call.server.clone(),
+        tool: call.tool.clone(),
+        function_name: call.function_name.clone(),
+        arguments: call.arguments.clone(),
+        status,
+        result,
+        is_error,
+        ms,
+        extra: call.extra.clone(),
+    }
+}
+
 /// A turn in the table of running turns, for as long as this lives. Summarizing a conversation is in the same table, so a
 /// conversation has only one of the two at a time.
 pub(super) struct Turn {
@@ -179,6 +253,7 @@ impl Turn {
 impl Drop for Turn {
     fn drop(&mut self) {
         self.app.chats.turns.lock().unwrap_or_else(|p| p.into_inner()).running.remove(&self.request);
+        self.app.chats.drop_decisions_for(&self.request);
         self.app.chats.count.send_modify(|n| *n -= 1);
     }
 }
@@ -218,6 +293,7 @@ pub(super) async fn start(app: &Arc<App>, page: Page, turn: Ask) -> Result<Value
     if now.version != version {
         return Err(coded(Code::ChatChanged, &[("current", json!(now.version))]));
     }
+    let imported = now.imported_target.is_some();
     let target = now.target.ok_or_else(|| Coded::new(Code::ChatNoTarget))?;
     let route = route(app, &target).await?;
     if let (Op::Continue { .. }, Some(parent)) = (&op, parent) {
@@ -241,6 +317,24 @@ pub(super) async fn start(app: &Arc<App>, page: Page, turn: Ask) -> Result<Value
     };
     let saved = ask(&store, move |s| s.begin_turn(TurnRequest { conversation, parent, expected_version: version, op })).await?;
     held.saved_as(saved.reply);
+    let choice = ask(&store, move |s| s.tools(conversation)).await?;
+    let mut search = if choice.search { app.chats.search_config().await } else { None };
+    let mut tools_defs = if search.is_some() { tools::definitions() } else { Vec::new() };
+    if !tools_defs.is_empty() {
+        if let Route::Local(inst) = &route {
+            if chat::template_supports_tools(inst).await == Some(false) {
+                tools_defs.clear();
+            }
+        }
+    }
+    if tools_defs.is_empty() {
+        search = None;
+    }
+    let route_key = match &route {
+        Route::Local(inst) => format!("local|{}|{}", inst.alias, inst.file),
+        Route::Cloud { service, model } => format!("cloud|{}|{}|{}", service.key_ref, cloud::host(service), model),
+    };
+    let search_dest = format!("{route_key}|search:{}", search.as_ref().map_or("", |c| c.provider.host()));
     let answer = json!({ "request": held.request, "conversation": conversation, "version": saved.version, "user": saved.user, "reply": saved.reply });
     let stop = held.stop.clone();
     let reply = Reply {
@@ -268,6 +362,22 @@ pub(super) async fn start(app: &Arc<App>, page: Page, turn: Ask) -> Result<Value
         model: None,
         finish_reason: None,
         finished: None,
+        ended: None,
+        tools: tools_defs,
+        search,
+        search_dest,
+        imported,
+        total_usage: ReplyUsage::default(),
+        completion_total: None,
+        rounds_done: 0,
+        round: 0,
+        round_field: ReasoningField::ReasoningContent,
+        round_calls: BTreeMap::new(),
+        round_extras: None,
+        round_begun: false,
+        seq_next: 0,
+        last_call: None,
+        repeat: 0,
     };
     tokio::spawn(reply.run(saved.request, stop));
     Ok(answer)
@@ -291,7 +401,7 @@ fn checked(files: Vec<TurnFile>) -> Result<Vec<TurnFile>, Coded> {
     Ok(files)
 }
 
-fn is_image(f: &FileRef) -> bool {
+pub(super) fn is_image(f: &FileRef) -> bool {
     attachments::kind_of(&f.name, &f.mime) == Some(Kind::Image)
 }
 
@@ -374,7 +484,7 @@ pub(super) fn with_texts(store: &ChatStore, m: &mut Message) -> plinth_chatstore
 }
 
 /// A saved file in the shape `attachments::parse_attachments` takes.
-fn attachment(store: &ChatStore, f: &FileRef) -> plinth_chatstore::Result<Value> {
+pub(super) fn attachment(store: &ChatStore, f: &FileRef) -> plinth_chatstore::Result<Value> {
     let bytes = store.read_file(&f.hash)?;
     let mut v = json!({ "name": f.name, "mime": f.mime, "size": f.size });
     if is_image(f) {
@@ -413,6 +523,29 @@ impl End {
     }
 }
 
+/// A tool call as it arrives in pieces.
+struct CallBuild {
+    id: String,
+    name: String,
+    arguments: String,
+    extra: Option<Value>,
+    extra_bad: bool,
+    at: i64,
+}
+
+/// One complete tool call of a round, checked before anything is written or asked.
+struct PendingCall {
+    call_id: String,
+    function_name: String,
+    server: String,
+    tool: String,
+    arguments: String,
+    extra: Option<Value>,
+    at: i64,
+    query: Option<String>,
+    invalid: Option<String>,
+}
+
 struct Reply {
     app: Arc<App>,
     page: Page,
@@ -437,6 +570,7 @@ struct Reply {
     /// The store holds words that are not in the database yet.
     unwritten: bool,
     clock: GenClock,
+    /// The figures of the current model request.
     usage: ReplyUsage,
     completion: Option<u64>,
     chunks: u64,
@@ -444,20 +578,94 @@ struct Reply {
     finish_reason: Option<String>,
     /// When the finish reason came. The reply is complete then; only figures can follow.
     finished: Option<Instant>,
+    /// When a reply with tools ended (the whole time, tool waits included).
+    ended: Option<Instant>,
+    /// Tool definitions sent with this request; empty means no tools, and then everything stays as it was.
+    tools: Vec<Value>,
+    /// The saved search service, read at the start of the turn when search is selected.
+    search: Option<search::Config>,
+    /// Destination of a remembered permission: route (local/cloud target) plus the search provider host.
+    search_dest: String,
+    /// Whether this conversation came from an import (opaque fields are never sent back there).
+    imported: bool,
+    /// The figures over all model requests of this reply.
+    total_usage: ReplyUsage,
+    completion_total: Option<u64>,
+    rounds_done: usize,
+    /// The current model request.
+    round: i64,
+    round_field: ReasoningField,
+    round_calls: BTreeMap<usize, CallBuild>,
+    round_extras: Option<Value>,
+    round_begun: bool,
+    /// The next sequence number of a tool call in this reply.
+    seq_next: i64,
+    /// The last tool call (function name, raw arguments) and how often it repeated in a row.
+    last_call: Option<(String, String)>,
+    repeat: u32,
 }
 
 impl Reply {
     async fn run(mut self, path: RequestPath, mut stop: watch::Receiver<bool>) {
-        let end = tokio::select! {
-            biased;
-            _ = asked(&mut stop) => Err(End::stopped()),
-            opened = self.open(path) => opened,
-        };
-        let end = match end {
-            Ok(answer) => self.read(answer, &mut stop).await,
-            Err(end) => end,
-        };
+        let end = self.turn(path, &mut stop).await;
+        if !self.tools.is_empty() {
+            self.ended = Some(Instant::now());
+        }
         self.finish(end).await;
+    }
+
+    /// 请求 → 模型要调工具 → 确认 → 执行 → 把结果放回请求 → 再请求。没有工具时循环只走一轮，和以前一样。
+    async fn turn(&mut self, mut path: RequestPath, stop: &mut watch::Receiver<bool>) -> End {
+        let mut round = 0i64;
+        loop {
+            if *stop.borrow() {
+                return End::stopped();
+            }
+            self.round = round;
+            self.round_field = ReasoningField::ReasoningContent;
+            self.round_calls.clear();
+            self.round_extras = None;
+            self.round_begun = false;
+            self.usage = ReplyUsage::default();
+            self.completion = None;
+            self.finish_reason = None;
+            self.finished = None;
+            let opened = tokio::select! {
+                biased;
+                _ = asked(stop) => Err(End::stopped()),
+                r = self.open(&mut path, round) => r,
+            };
+            let answer = match opened {
+                Ok(answer) => answer,
+                Err(end) => return end,
+            };
+            let end = self.read(answer, stop).await;
+            self.close_round();
+            if end.status == Status::Done && end.error.is_none() && !self.round_calls.is_empty() {
+                // 这一轮结束了：先把思考、不透明字段和正文写进库，再决定、执行调用。
+                if let Err(end) = self.flush_round(stop).await {
+                    return end;
+                }
+                let builds: Vec<CallBuild> = std::mem::take(&mut self.round_calls).into_values().collect();
+                let calls = self.prepare_calls(builds);
+                if let Some(end) = self.run_calls(calls, stop).await {
+                    return end;
+                }
+                round += 1;
+                continue;
+            }
+            return end;
+        }
+    }
+
+    fn close_round(&mut self) {
+        let usage = std::mem::take(&mut self.usage);
+        self.total_usage.merge(&usage, self.rounds_done == 0);
+        if let Some(done) = self.completion.take() {
+            self.completion_total = Some(self.completion_total.unwrap_or(0).saturating_add(done));
+        }
+        self.rounds_done += 1;
+        self.clock.pause();
     }
 
     /// Reads a document in parts and puts the notes on them into the question, as a text file. A text that needs no parts goes in as it is.
@@ -546,8 +754,8 @@ impl Reply {
     }
 
     /// Builds the request and sends it once. Dropping this at any point drops the request with it.
-    async fn open(&mut self, mut path: RequestPath) -> Result<reqwest::Response, End> {
-        let requests = if path.messages.last().is_some_and(is_digest) { self.digest(&mut path).await? } else { 0 };
+    async fn open(&mut self, path: &mut RequestPath, round: i64) -> Result<reqwest::Response, End> {
+        let requests = if round == 0 && path.messages.last().is_some_and(is_digest) { self.digest(path).await? } else { 0 };
         let (name, images) = match &self.route {
             Route::Local(inst) => {
                 let pictures = path.messages.iter().flat_map(|m| &m.files).any(is_image);
@@ -561,23 +769,64 @@ impl Reply {
             Route::Cloud { model, .. } => (model.clone(), true),
         };
         let own = self.own.clone();
-        let list = ask(&self.store, move |s| messages(s, &path, &own)).await.map_err(|e| End::failed(UiErr::of(e)))?;
-        let list = taking_turns(&list, images, &name).map_err(|r| End { status: Status::Refused, error: Some(UiErr::of(r.coded())) })?;
+        let tools_on = !self.tools.is_empty();
+        let (conversation, reply_id) = (self.conversation, self.id);
+        let history = tools::History { target: self.target.clone(), local: matches!(self.route, Route::Local(_)), imported: self.imported };
+        let path_for = path.clone();
+        let current = round > 0;
+        let list = on(&self.store, move |s| {
+            if tools_on {
+                let reply = if current {
+                    let mut messages = s.thread(conversation, reply_id)?;
+                    Some(messages.pop().map(|m| m.message).ok_or(Error::NotFound)?)
+                } else {
+                    None
+                };
+                tools::messages(s, conversation, &path_for, reply.as_ref(), &own, &history)
+            } else {
+                messages(s, &path_for, &own)
+            }
+        })
+        .await
+        .map_err(db_end)?;
+        let list = if tools_on {
+            tools::taking_turns_tools(&list, images, &name).map_err(|r| End { status: Status::Refused, error: Some(UiErr::of(r.coded())) })?
+        } else {
+            taking_turns(&list, images, &name).map_err(|r| End { status: Status::Refused, error: Some(UiErr::of(r.coded())) })?
+        };
         #[cfg(test)]
         self.app.cross_test_gate("chats.after_history").await;
-        if requests > 0 {
-            // Reading took its time, and the service or the model may be another one by now: the notes and the conversation go only to
-            // the one that was chosen. Nothing waits between this and the sending.
+        if requests > 0 || round > 0 {
+            // Reading or the tool calls took their time, and the service or the model may be another one by now: the notes,
+            // the conversation and the tool results go only to the one that was chosen. Nothing waits between this and sending.
             self.route = route(&self.app, &self.target).await.map_err(|e| End::failed(UiErr::of(e)))?;
-            // the figures are those of the answer; how long the reading took is told beside them
-            self.reading = Some((requests, self.started.elapsed()));
-            self.started = Instant::now();
+            if requests > 0 {
+                // the figures are those of the answer; how long the reading took is told beside them
+                self.reading = Some((requests, self.started.elapsed()));
+                self.started = Instant::now();
+            }
+        }
+        if tools_on && round > 0 {
+            if let Route::Local(inst) = &self.route {
+                if inst.ctx > 0 {
+                    let used = tools::estimate_tokens(&list);
+                    if used > i64::from(inst.ctx) {
+                        return Err(End::failed(UiErr::of(coded(Code::ChatToolsSpace, &[("used", json!(used)), ("max", json!(inst.ctx))]))));
+                    }
+                }
+            }
+        }
+        // 每轮请求开始先把这一轮的 (round, at) 写进 message_rounds，再发请求。
+        let at = self.at.1 as i64;
+        match on(&self.store, move |s| s.begin_round(reply_id, round, at)).await {
+            Ok(()) => self.round_begun = true,
+            Err(e) => return Err(db_end(e)),
         }
         let params = self.own.params(&self.app);
-        let body = match &self.route {
+        let mut body = match &self.route {
             Route::Local(inst) => {
                 let mut body = chat::chat_body(&inst.alias, &list, &params);
-                if self.prefill {
+                if self.prefill && round == 0 {
                     // the answer has begun, so there is nothing to think about first; an older llama.cpp refuses the pair
                     body["chat_template_kwargs"] = json!({ "enable_thinking": false });
                 }
@@ -589,7 +838,24 @@ impl Reply {
                 body
             }
         };
-        self.route.send(&self.app, &body, &self.handed, &*self.page.log).await.map_err(End::failed)
+        if tools_on {
+            body["tools"] = json!(self.tools);
+        }
+        let prior = self.handed.load(Ordering::SeqCst);
+        let round_handed = AtomicBool::new(false);
+        // 这一轮可能被停止打断而丢掉 future：只要之前或这一轮已经发出去，sent 就要留着。
+        struct KeepSent<'a>(&'a AtomicBool, &'a AtomicBool, bool);
+        impl Drop for KeepSent<'_> {
+            fn drop(&mut self) {
+                if self.2 || self.1.load(Ordering::SeqCst) {
+                    self.0.store(true, Ordering::SeqCst);
+                }
+            }
+        }
+        let keep = KeepSent(&self.handed, &round_handed, prior);
+        let sent = self.route.send(&self.app, &body, &round_handed, &*self.page.log).await;
+        drop(keep);
+        sent.map_err(|e| End::failed(self.refusal(e)))
     }
 
     async fn read(&mut self, answer: reqwest::Response, stop: &mut watch::Receiver<bool>) -> End {
@@ -607,13 +873,20 @@ impl Reply {
                     // the reply was complete; only the end of the stream is missing
                     _ if self.finished.is_some() => return End::done(),
                     Some(Err(e)) => return self.cut_off(Some(e)),
-                    None if events => return self.cut_off(None),
+                    // 流结束时成完整调用：工具调用已经收全，就按这一轮结束处理。
+                    None if events => {
+                        if !self.round_calls.is_empty() {
+                            return End::done();
+                        }
+                        return self.cut_off(None);
+                    }
                     None => return self.unreadable(),
                 },
                 // two empty strings: write what still waits
                 _ = tokio::time::sleep(QUIET), if self.unwritten => Default::default(),
             };
             let (mut thinking, mut content, mut end) = (String::new(), String::new(), None);
+            let mut extras_touched = false;
             for data in lines.feed(&chunk) {
                 events = true;
                 if data == "[DONE]" {
@@ -622,24 +895,26 @@ impl Reply {
                 }
                 let Ok(v) = serde_json::from_str::<Value>(&data) else { continue };
                 if !v["error"].is_null() {
-                    end = Some(End::failed(self.route.refused(&v, &*self.page.log)));
+                    let refused = self.route.refused(&v, &*self.page.log);
+                    end = Some(End::failed(self.refusal(refused)));
                     break;
                 }
-                self.note(&v, &mut thinking, &mut content);
+                self.note(&v, &mut thinking, &mut content, &mut extras_touched);
             }
             if end.is_none() && lines.too_long() {
                 end = Some(self.unreadable());
             }
-            let words = !(thinking.is_empty() && content.is_empty());
+            let dirty = !(thinking.is_empty() && content.is_empty()) || extras_touched;
             // a service that only says "still here" must not keep what waits from being written
-            if !words && !self.unwritten {
+            if !dirty && !self.unwritten {
                 match end {
                     Some(end) => return end,
                     None => continue,
                 }
             }
+            let extras = extras_touched.then(|| self.round_extras.clone().unwrap_or_else(|| json!({})));
             // The write comes before the event: a page that loads the conversation finds at least what the events have told.
-            let mut write = self.write(&content, &thinking);
+            let mut write = self.write(&content, &thinking, extras);
             let written = tokio::select! {
                 biased;
                 _ = asked(stop) => {
@@ -655,7 +930,7 @@ impl Reply {
                 // the reply was deleted and purged: nobody waits for the rest
                 Err(Error::NotFound | Error::NotGenerating) => return End::stopped(),
                 // the store keeps the words and writes them the next time; sending them again would double them
-                Ok(false) | Err(_) => self.unwritten |= words,
+                Ok(false) | Err(_) => self.unwritten |= dirty,
             }
             self.tell(thinking, content);
             if let Some(end) = end {
@@ -664,14 +939,55 @@ impl Reply {
         }
     }
 
-    fn note(&mut self, v: &Value, thinking: &mut String, content: &mut String) {
+    fn note(&mut self, v: &Value, thinking: &mut String, content: &mut String, extras_touched: &mut bool) {
         self.usage.observe(v);
-        let (think, delta, completion) = words(v);
-        self.completion = completion.or(self.completion);
-        self.clock.note(!think.is_empty(), !delta.is_empty());
-        self.chunks += !delta.is_empty() as u64;
+        let delta = &v["choices"][0]["delta"];
+        let (field, think) = thought(v);
+        let delta_text = delta["content"].as_str().unwrap_or("");
+        self.completion = v["usage"]["completion_tokens"].as_u64().or(self.completion);
+        self.clock.note(!think.is_empty(), !delta_text.is_empty());
+        self.chunks += !delta_text.is_empty() as u64;
+        if let Some(field) = field {
+            self.round_field = field;
+        }
         thinking.push_str(think);
-        content.push_str(delta);
+        content.push_str(delta_text);
+        // 不透明字段（消息级）：encrypted_content、extra_content。只有这些、没有正文和思考的帧也要留下。
+        for key in ["encrypted_content", "extra_content"] {
+            if let Some(value) = delta.get(key).filter(|v| !v.is_null()) {
+                let map = self.round_extras.get_or_insert_with(|| json!({}));
+                if let Some(obj) = map.as_object_mut() {
+                    if obj.get(key) != Some(value) {
+                        obj.insert(key.to_string(), value.clone());
+                        *extras_touched = true;
+                    }
+                }
+            }
+        }
+        if let Some(list) = delta.get("tool_calls").and_then(Value::as_array) {
+            let at = self.at.1 as i64 + content.encode_utf16().count() as i64;
+            for (pos, item) in list.iter().enumerate() {
+                let index = item.get("index").and_then(Value::as_u64).map(|n| n as usize).unwrap_or(if list.len() == 1 { 0 } else { pos });
+                let builder = self.round_calls.entry(index).or_insert_with(|| CallBuild { id: String::new(), name: String::new(), arguments: String::new(), extra: None, extra_bad: false, at });
+                push_fragment(&mut builder.id, item.get("id").and_then(Value::as_str));
+                if let Some(func) = item.get("function") {
+                    push_fragment(&mut builder.name, func.get("name").and_then(Value::as_str));
+                    if let Some(args) = func.get("arguments").and_then(Value::as_str) {
+                        builder.arguments.push_str(args);
+                    }
+                }
+                if let Some(extra) = item.get("extra_content").filter(|v| !v.is_null()) {
+                    if extra.is_object() {
+                        match &mut builder.extra {
+                            Some(existing) => merge_json(existing, extra),
+                            None => builder.extra = Some(extra.clone()),
+                        }
+                    } else {
+                        builder.extra_bad = true;
+                    }
+                }
+            }
+        }
         if let Some(r) = finish_reason(v) {
             self.finish_reason = Some(r.to_string());
             self.finished.get_or_insert_with(Instant::now);
@@ -681,18 +997,284 @@ impl Reply {
         }
     }
 
-    fn write(&self, content: &str, thinking: &str) -> JoinHandle<plinth_chatstore::Result<bool>> {
-        let (store, id, content, thinking) = (self.store.clone(), self.id, content.to_string(), thinking.to_string());
+    fn write(&self, content: &str, thinking: &str, extras: Option<Value>) -> JoinHandle<plinth_chatstore::Result<bool>> {
+        let (store, id, round, field) = (self.store.clone(), self.id, self.round, self.round_field);
+        let (content, thinking) = (content.to_string(), thinking.to_string());
         #[cfg(test)]
         let app = self.app.clone();
         tokio::task::spawn_blocking(move || {
-            let written = store.append(id, &content, &thinking);
+            let written = store.append_round(id, round, &content, &thinking, &thinking, field, extras.as_ref());
             #[cfg(test)]
             if app.chats.fails_now(&app.chats.failing_writes) {
                 return Err(Error::Busy(5));
             }
             written
         })
+    }
+
+    /// Writes what the round still holds in memory (text, thinking, reasoning, extras) before anything else happens.
+    async fn flush_round(&self, stop: &mut watch::Receiver<bool>) -> Result<(), End> {
+        let (store, id) = (self.store.clone(), self.id);
+        let mut told = false;
+        loop {
+            match on(&store, move |s| s.flush_reply(id)).await {
+                Ok(_) => return Ok(()),
+                Err(Error::NotFound | Error::NotGenerating) => return Err(End::stopped()),
+                Err(e) => {
+                    if !told {
+                        (self.page.log)(format!("A reply could not be saved yet: {e}"));
+                        let mut event = self.event();
+                        event["save_error"] = super::store_error(e).to_json();
+                        event["done"] = json!(false);
+                        (self.page.emit)("chat://delta", event);
+                        told = true;
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = asked(stop) => return Err(End::stopped()),
+                        _ = tokio::time::sleep(SAVE_AGAIN) => {}
+                    }
+                }
+            }
+        }
+    }
+
+    fn prepare_calls(&self, builds: Vec<CallBuild>) -> Vec<PendingCall> {
+        let available = !self.tools.is_empty();
+        builds
+            .into_iter()
+            .enumerate()
+            .map(|(i, b)| {
+                let known = available && b.name == tools::WEB_SEARCH;
+                let call_id = tools::legal_label(&b.id, &format!("call_{}_{}", self.id.0, i));
+                let extra = b.extra.filter(|v| v.is_object());
+                let verdict = tools::check(available, &b.name, &b.arguments, b.extra_bad);
+                let (server, tool, function_name) = if known {
+                    ("search".to_string(), tools::WEB_SEARCH.to_string(), tools::WEB_SEARCH.to_string())
+                } else {
+                    ("unknown".to_string(), tools::legal_label(&b.name, "unknown"), tools::legal_function_name(&b.name))
+                };
+                let (query, invalid) = match verdict {
+                    tools::Verdict::Search { query } => (Some(query), None),
+                    tools::Verdict::Invalid { result } => (None, Some(result)),
+                };
+                PendingCall { call_id, function_name, server, tool, arguments: b.arguments, extra, at: b.at, query, invalid }
+            })
+            .collect()
+    }
+
+    async fn save_tool_call(&self, call: ToolCall) -> plinth_chatstore::Result<()> {
+        let (store, id) = (self.store.clone(), self.id);
+        on(&store, move |s| s.add_tool_call(id, &call)).await
+    }
+
+    async fn update_tool(&self, call: &ToolCall) -> plinth_chatstore::Result<()> {
+        let (store, id, seq, status, result, is_error, ms) = (self.store.clone(), self.id, call.seq, call.status, call.result.clone(), call.is_error, call.ms);
+        on(&store, move |s| s.update_tool_call(id, seq, status, result.as_deref(), is_error, ms)).await
+    }
+
+    async fn update_tool_result(&self, call: &ToolCall, stop: &mut watch::Receiver<bool>) -> Option<End> {
+        let mut told = false;
+        loop {
+            match self.update_tool(call).await {
+                Ok(()) => return None,
+                Err(Error::NotFound | Error::NotGenerating) => return Some(End::stopped()),
+                Err(e) => {
+                    if !told {
+                        (self.page.log)(format!("A tool result could not be saved yet: {e}"));
+                        let mut event = self.event();
+                        event["save_error"] = super::store_error(e).to_json();
+                        event["done"] = json!(false);
+                        (self.page.emit)("chat://delta", event);
+                        told = true;
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = asked(stop) => {
+                            let mut stopped = call.clone();
+                            stopped.status = ToolStatus::Stopped;
+                            stopped.result = None;
+                            stopped.is_error = false;
+                            stopped.ms = None;
+                            let _ = self.update_tool(&stopped).await;
+                            return Some(End::stopped());
+                        }
+                        _ = tokio::time::sleep(SAVE_AGAIN) => {}
+                    }
+                }
+            }
+        }
+    }
+
+    fn emit_tool(&self, call: &ToolCall) {
+        (self.page.emit)("chat://tool", json!({ "id": self.held.request, "conversation": self.conversation, "reply": self.id, "call": call }));
+    }
+
+    async fn mark_stopped(&self, row: &mut ToolCall) {
+        row.status = ToolStatus::Stopped;
+        row.result = None;
+        row.is_error = false;
+        row.ms = None;
+        match self.update_tool(row).await {
+            Ok(()) => self.emit_tool(row),
+            Err(e) => (self.page.log)(format!("A stopped tool call could not be saved: {e}")),
+        }
+    }
+
+    async fn record_stopped(&mut self, calls: &[PendingCall]) {
+        for call in calls {
+            let seq = self.seq_next;
+            self.seq_next += 1;
+            let row = tool_row(self.round, seq, call, ToolStatus::Stopped, None, false, None);
+            match self.save_tool_call(row.clone()).await {
+                Ok(()) => self.emit_tool(&row),
+                Err(e) => (self.page.log)(format!("A stopped tool call could not be saved: {e}")),
+            }
+        }
+    }
+
+    /// 一轮里的调用按 seq 顺序一个一个处理：先写库再发事件，无效的只记结果，其余等用户确认或凭已允许的授权直接执行。
+    async fn run_calls(&mut self, calls: Vec<PendingCall>, stop: &mut watch::Receiver<bool>) -> Option<End> {
+        for i in 0..calls.len() {
+            if *stop.borrow() {
+                self.record_stopped(&calls[i..]).await;
+                return Some(End::stopped());
+            }
+            let key = (calls[i].function_name.clone(), calls[i].arguments.clone());
+            if self.last_call.as_ref() == Some(&key) {
+                self.repeat = self.repeat.saturating_add(1);
+            } else {
+                self.repeat = 1;
+                self.last_call = Some(key);
+            }
+            if self.repeat >= 20 {
+                self.record_stopped(&calls[i..]).await;
+                return Some(End::failed(UiErr::of(Coded::new(Code::ChatToolsRepeat))));
+            }
+            if let Some(reason) = &calls[i].invalid {
+                let seq = self.seq_next;
+                self.seq_next += 1;
+                let row = tool_row(self.round, seq, &calls[i], ToolStatus::Failed, Some(reason.clone()), true, None);
+                if let Err(e) = self.save_tool_call(row.clone()).await {
+                    return Some(db_end(e));
+                }
+                self.emit_tool(&row);
+                continue;
+            }
+            let granted = self.app.chats.granted(self.conversation, "search", tools::WEB_SEARCH, &self.search_dest);
+            let seq = self.seq_next;
+            self.seq_next += 1;
+            let status = if granted { ToolStatus::Running } else { ToolStatus::Awaiting };
+            let mut row = tool_row(self.round, seq, &calls[i], status, None, false, None);
+            if let Err(e) = self.save_tool_call(row.clone()).await {
+                return Some(db_end(e));
+            }
+            // 先挂好等决定的口子再发事件，页面一收到 awaiting 就能决定。
+            let rx = if granted {
+                None
+            } else {
+                let (tx, rx) = oneshot::channel();
+                self.app.chats.wait_decision(
+                    self.held.request.clone(),
+                    seq,
+                    DecisionSlot { conversation: self.conversation, server: row.server.clone(), tool: row.tool.clone(), destination: self.search_dest.clone(), tx },
+                );
+                Some(rx)
+            };
+            self.emit_tool(&row);
+            if let Some(rx) = rx {
+                let decision = tokio::select! {
+                    biased;
+                    _ = asked(stop) => None,
+                    answer = rx => answer.ok(),
+                };
+                self.app.chats.drop_decision(&self.held.request, seq);
+                let Some(decision) = decision else {
+                    self.mark_stopped(&mut row).await;
+                    self.record_stopped(&calls[i + 1..]).await;
+                    return Some(End::stopped());
+                };
+                if !decision.allow {
+                    row.status = ToolStatus::Denied;
+                    row.result = Some(tools::DENIED.to_string());
+                    row.is_error = true;
+                    if let Err(e) = self.update_tool(&row).await {
+                        return Some(db_end(e));
+                    }
+                    self.emit_tool(&row);
+                    continue;
+                }
+                row.status = ToolStatus::Running;
+                if let Err(e) = self.update_tool(&row).await {
+                    return Some(db_end(e));
+                }
+                self.emit_tool(&row);
+            }
+            let Some(config) = self.search.clone() else {
+                row.status = ToolStatus::Failed;
+                row.result = Some("搜索服务没有配置。".into());
+                row.is_error = true;
+                row.ms = Some(0);
+                if let Some(end) = self.update_tool_result(&row, stop).await {
+                    return Some(end);
+                }
+                self.emit_tool(&row);
+                continue;
+            };
+            let query = calls[i].query.clone().unwrap_or_default();
+            let started = Instant::now();
+            let proxy = self.app.settings().proxy;
+            let base = self.search_base();
+            let timeout = self.app.chats.search_timeout;
+            let outcome = tokio::select! {
+                biased;
+                _ = asked(stop) => None,
+                res = search::run(&proxy, &config, &query, base.as_deref(), timeout) => Some(res),
+            };
+            let Some(outcome) = outcome else {
+                self.mark_stopped(&mut row).await;
+                self.record_stopped(&calls[i + 1..]).await;
+                return Some(End::stopped());
+            };
+            let ms = Some(started.elapsed().as_millis().min(i64::MAX as u128) as i64);
+            match outcome {
+                Ok(text) => {
+                    row.status = ToolStatus::Done;
+                    row.result = Some(text);
+                    row.is_error = false;
+                }
+                Err(failure) => {
+                    (self.page.log)(failure.log);
+                    row.status = ToolStatus::Failed;
+                    row.result = Some(failure.message);
+                    row.is_error = true;
+                }
+            }
+            row.ms = ms;
+            if let Some(end) = self.update_tool_result(&row, stop).await {
+                return Some(end);
+            }
+            self.emit_tool(&row);
+        }
+        None
+    }
+
+    fn refusal(&self, e: UiErr) -> UiErr {
+        if self.tools.is_empty() || !matches!(e.coded.code, Code::ChatEngineRefused | Code::ChatServiceRefused) {
+            return e;
+        }
+        let said = e.coded.params.get("said").cloned().unwrap_or_else(|| json!(""));
+        UiErr::of(Coded::new(Code::ChatToolsRefused).with("said", said))
+    }
+
+    #[cfg(test)]
+    fn search_base(&self) -> Option<String> {
+        self.app.chats.search_base.lock().unwrap_or_else(|p| p.into_inner()).clone()
+    }
+
+    #[cfg(not(test))]
+    fn search_base(&self) -> Option<String> {
+        None
     }
 
     /// Tells the page about new words. `at` is where they begin, so a page that has just loaded the conversation knows which ones
@@ -739,21 +1321,28 @@ impl Reply {
 
     /// The figures of the reply: saved with it, and told once at the end. What nobody measured is null.
     fn figures(&self) -> Value {
-        // the wait for what may follow a complete reply is no part of its time
-        let end = self.finished.unwrap_or_else(Instant::now);
+        // the wait for what may follow a complete reply is no part of its time; with tools, the whole reply counts
+        let end = if self.tools.is_empty() { self.finished.unwrap_or_else(Instant::now) } else { self.ended.unwrap_or_else(Instant::now) };
         let mut v = json!({ "elapsed_ms": (end - self.started).as_millis() as u64 });
         if let Some((requests, took)) = self.reading {
             v["reading_requests"] = json!(requests);
             v["reading_ms"] = json!(took.as_millis() as u64);
         }
         let local = matches!(self.route, Route::Local(_));
-        let tokens = self.completion.or(local.then_some(self.chunks));
+        let tokens = self.completion_total.or(local.then_some(self.chunks));
+        let speed = tokens.filter(|_| self.clock.any()).map(|n| self.clock.speed(n, end));
         v["tokens"] = json!(tokens);
-        v["tok_s"] = json!(tokens.filter(|_| self.clock.any()).map(|n| self.clock.speed(n, end)));
+        v["tok_s"] = json!(speed);
         if let Route::Local(inst) = &self.route {
             v["vram_mb"] = json!(inst.vram_mb);
         }
-        self.usage.finish(&mut v, self.completion, self.clock.first_after(self.started));
+        self.total_usage.finish(&mut v, self.completion_total, self.clock.first_after(self.started));
+        if !self.tools.is_empty() {
+            // 带工具的回复：decode_tps/tok_s 用总生成 token 除以生成时钟，不含等确认和跑工具的时间。
+            v["tok_s"] = json!(speed);
+            v["decode_tps"] = json!(speed);
+            v["speed_source"] = json!(speed.map(|_| "desktop"));
+        }
         v
     }
 
