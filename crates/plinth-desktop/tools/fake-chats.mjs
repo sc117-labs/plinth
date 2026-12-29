@@ -30,6 +30,41 @@ export class FakeChats {
     this.library = { default: 'plain', assistants: [{ id: 'plain', name: '', system_prompt: '', params: {}, cover: 'dawn' }], snippets: [] };
     this.damaged = null;
     this.covers = new Map();
+    /** The saved web search service, with its key in memory only: `chats_tools_get` never returns the key. */
+    this.search = null;
+  }
+  static HOSTS = { brave: 'api.search.brave.com', bocha: 'api.bocha.cn' };
+  searchState() {
+    return this.search ? { configured: true, provider: this.search.provider, host: FakeChats.HOSTS[this.search.provider] } : { configured: false, provider: null, host: null };
+  }
+  /** The whole in-memory backend as plain JSON, for a page reload in a proof (`restore` puts it back). */
+  snapshot() {
+    return structuredClone({
+      conversations: [...this.conversations.values()].map((c) => ({ ...c, messages: [...c.messages.values()] })),
+      running: [...this.running.entries()],
+      search: this.search,
+      service: this.service,
+      serviceModels: this.serviceModels,
+      next: this.next,
+      status: this.status,
+      library: this.library,
+      files: [...this.files.entries()],
+    });
+  }
+  restore(snap) {
+    const s = structuredClone(snap);
+    this.conversations = new Map(s.conversations.map((c) => {
+      const { messages, ...rest } = c;
+      return [c.id, { ...rest, messages: new Map(messages.map((m) => [m.id, { tools: [], ...m }])) }];
+    }));
+    this.running = new Map(s.running);
+    this.search = s.search ?? null;
+    this.service = s.service ?? null;
+    this.serviceModels = s.serviceModels || [];
+    this.next = s.next;
+    this.status = s.status;
+    this.library = s.library;
+    this.files = new Map(s.files || []);
   }
 
   /* ---------- helpers ---------- */
@@ -95,19 +130,20 @@ export class FakeChats {
     return structuredClone({
       conversation: this.meta(c), messages, summary: this.summaryFor(c, c.current_leaf),
       running: run && !run.compacting ? { request: run.request, reply: run.reply } : null, compacting: run?.compacting ? run.request : null,
+      tools: structuredClone(c.tools || { search: false, mcp: [] }), grants: structuredClone(c.grants || []),
     });
   }
   add(c, parent, role, content, more = {}) {
     const at = this.now();
-    const m = { id: this.next.message++, parent, selected_child: null, role, status: 'done', content, thinking: '', model: null, target: c.target, usage: null, finish_reason: null, created_at: at, updated_at: at, files: [], deletion: null, ...more };
+    const m = { id: this.next.message++, parent, selected_child: null, role, status: 'done', content, thinking: '', model: null, target: c.target, usage: null, finish_reason: null, created_at: at, updated_at: at, files: [], deletion: null, tools: [], ...more };
     c.messages.set(m.id, m);
     this.setLeaf(c, m.id);
     return m;
   }
   /** A finished conversation, for a test to begin with: `turns` are [question, answer] pairs. */
-  seed({ title = '', turns = [], target = null, updated_at = this.now(), pinned = false, temporary = false, imported_target = null, settings = {} } = {}) {
+  seed({ title = '', turns = [], target = null, updated_at = this.now(), pinned = false, temporary = false, imported_target = null, settings = {}, tools = null } = {}) {
     const id = temporary ? this.next.temporary++ : this.next.conversation++;
-    const c = { id, title, pinned, created_at: updated_at, updated_at, version: 1, current_leaf: null, first: null, target, imported_target, settings, messages: new Map(), summaries: [], deleted: false };
+    const c = { id, title, pinned, created_at: updated_at, updated_at, version: 1, current_leaf: null, first: null, target, imported_target, settings, messages: new Map(), summaries: [], deleted: false, tools: structuredClone(tools || { search: false, mcp: [] }), grants: [] };
     this.conversations.set(id, c);
     for (const [q, a, more] of turns) {
       this.add(c, c.current_leaf, 'user', q);
@@ -221,9 +257,97 @@ export class FakeChats {
     return this[cmd](req);
   }
   chats_status({ retry }) { if (retry && this.afterRetry) this.status = this.afterRetry; return structuredClone(this.status); }
-  chats_create({ title = '', target = null, temporary = false, settings = {} }) {
+  chats_create({ title = '', target = null, temporary = false, settings = {}, tools = null }) {
     if (!temporary) this.writable(0);
-    return this.meta(this.seed({ title, target: target ? this.picked(target) : null, temporary, settings }));
+    return this.meta(this.seed({ title, target: target ? this.picked(target) : null, temporary, settings, tools: this.checkedTools(tools) }));
+  }
+  checkedTools(tools) {
+    const out = { search: !!tools?.search, mcp: Array.isArray(tools?.mcp) ? [...tools.mcp] : [] };
+    if (out.mcp.some((id) => !this.mcpIds().includes(id))) throw this.error('chat_not_accepted', { detail: 'not accepted: unknown MCP server' });
+    return out;
+  }
+  mcpIds() { return []; }
+  chats_tools_get() { return { search: this.searchState(), mcp: [] }; }
+  chats_tools_save_search({ provider, key, clear } = {}) {
+    if (clear) {
+      if (provider != null || key != null) throw this.error('chat_not_accepted', { detail: 'clear cannot be combined with provider or key' });
+      const had = !!this.search;
+      this.search = null;
+      if (had) for (const c of this.conversations.values()) c.grants = (c.grants || []).filter((g) => g.server !== 'search');
+      return { search: this.searchState() };
+    }
+    if (!provider || !(provider in FakeChats.HOSTS)) throw this.error('chat_not_accepted', { detail: 'provider must be brave or bocha' });
+    let k = key;
+    if (k == null) {
+      if (this.search?.provider === provider && this.search.key) k = this.search.key; else throw this.error('chat_search_key');
+    } else if (typeof k !== 'string' || !k || !/^[\x21-\x7e]{1,4096}$/.test(k)) throw this.error('chat_search_key');
+    const changed = this.search?.provider !== provider;
+    this.search = { provider, key: k };
+    if (changed) for (const c of this.conversations.values()) c.grants = (c.grants || []).filter((g) => g.server !== 'search');
+    return { search: this.searchState() };
+  }
+  chats_set_tools({ id, tools }) {
+    this.writable(id);
+    const c = this.need(id);
+    const next = this.checkedTools(tools);
+    c.tools = next;
+    return { version: ++c.version, tools: structuredClone(next) };
+  }
+  toolCall(id, seq) {
+    const c = this.need(id), run = this.running.get(id);
+    if (!run) throw this.error('chat_tool_gone');
+    const m = c.messages.get(run.reply);
+    const call = (m?.tools || []).find((x) => x.seq === seq);
+    if (!call) throw this.error('chat_tool_gone');
+    return { c, run, m, call };
+  }
+  /** A tool call the model made: written on the running reply and told with `chat://tool`. */
+  addTool(id, call = {}) {
+    const c = this.need(id), run = this.running.get(id);
+    if (!run) throw this.error('chat_tool_busy');
+    const m = c.messages.get(run.reply);
+    const seq = call.seq ?? (m.tools?.length || 0);
+    const granted = (c.grants || []).some((g) => g.server === (call.server || 'search') && g.tool === (call.tool || 'web_search'));
+    const full = { seq, round: 0, at: m.content.length, call_id: `call_${seq}`, server: 'search', tool: 'web_search', function_name: 'web_search', arguments: '{"query":"test"}', status: granted ? 'running' : 'awaiting', result: null, is_error: false, ms: null, ...call };
+    m.tools ||= [];
+    const at = m.tools.findIndex((x) => x.seq === seq);
+    if (at >= 0) m.tools[at] = full; else m.tools.push(full);
+    m.tools.sort((a, b) => a.seq - b.seq);
+    this.emit('chat://tool', { id: run.request, conversation: id, reply: run.reply, call: structuredClone(full) });
+    return full;
+  }
+  /** Moves a call to another state (running/done/failed/stopped) and tells the page. */
+  stepTool(id, seq, patch = {}) {
+    const { run, m, call } = this.toolCall(id, seq);
+    Object.assign(call, patch);
+    this.emit('chat://tool', { id: run.request, conversation: id, reply: run.reply, call: structuredClone(call) });
+    return call;
+  }
+  chats_tool_decide({ id, request, seq, allow, remember = false }) {
+    const c = this.need(id), run = this.running.get(id);
+    if (!run || run.request !== request) throw this.error('chat_tool_gone');
+    const m = c.messages.get(run.reply);
+    const call = (m?.tools || []).find((x) => x.seq === seq && x.status === 'awaiting');
+    if (!call) throw this.error('chat_tool_gone');
+    if (!allow) {
+      call.status = 'denied'; call.result = '用户不允许执行这次工具调用。'; call.is_error = true;
+      this.emit('chat://tool', { id: request, conversation: id, reply: run.reply, call: structuredClone(call) });
+      return {};
+    }
+    if (remember) {
+      c.grants ||= [];
+      if (!c.grants.some((g) => g.server === call.server && g.tool === call.tool)) c.grants.push({ server: call.server, tool: call.tool });
+    }
+    call.status = 'running';
+    this.emit('chat://tool', { id: request, conversation: id, reply: run.reply, call: structuredClone(call) });
+    return {};
+  }
+  chats_tool_forget({ id, server, tool }) {
+    this.writable(id);
+    const c = this.need(id);
+    if ((server == null) !== (tool == null)) throw this.error('chat_not_accepted', { detail: 'server and tool go together' });
+    c.grants = server == null ? [] : (c.grants || []).filter((g) => !(g.server === server && g.tool === tool));
+    return {};
   }
   ordered() {
     return [...this.conversations.values()].filter((c) => !c.deleted && c.id < FakeChats.TEMPORARY)
@@ -260,7 +384,7 @@ export class FakeChats {
   change(id, set) { this.writable(id); const c = this.need(id); Object.assign(c, set); return { version: ++c.version }; }
   chats_rename({ id, title }) { return this.change(id, { title: title.split(/\s+/).join(' ').trim() }); }
   chats_pin({ id, pinned }) { return this.change(id, { pinned }); }
-  chats_set_target({ id, target: asked }) { const target = this.picked(asked); return { ...this.change(id, { target }), target }; }
+  chats_set_target({ id, target: asked }) { const target = this.picked(asked); const c = this.need(id); c.grants = []; return { ...this.change(id, { target }), target }; }
   chats_set_settings({ id, settings }) { return this.change(id, { settings: structuredClone(settings) }); }
   chats_assistants() { return { ...structuredClone(this.library), damaged: this.damaged }; }
   chats_save_assistants(all) {
@@ -345,7 +469,14 @@ export class FakeChats {
   chat_cancel({ id }) {
     for (const [conversation, run] of this.running) {
       if (run.request !== id) continue;
-      if (run.compacting) this.compactEnd(conversation, { cancelled: true }); else this.end(conversation, 'stopped');
+      if (run.compacting) { this.compactEnd(conversation, { cancelled: true }); continue; }
+      const c = this.conversations.get(conversation), m = run.reply != null ? c.messages.get(run.reply) : null;
+      for (const call of m?.tools || []) {
+        if (call.status !== 'awaiting' && call.status !== 'running') continue;
+        Object.assign(call, { status: 'stopped', result: null, is_error: false, ms: null });
+        this.emit('chat://tool', { id: run.request, conversation, reply: run.reply, call: structuredClone(call) });
+      }
+      this.end(conversation, 'stopped');
     }
   }
   chats_export() { return { cancelled: false, path: 'C:/chat.json' }; }

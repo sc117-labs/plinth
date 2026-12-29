@@ -1241,9 +1241,33 @@ impl Reply {
                 }
                 self.emit_tool(&row);
             }
-            let Some(config) = self.search.clone() else {
+            // 等待确认期间用户可能改了搜索服务或清掉了密钥：发送前再读一次。供应商变了或已清除，这次调用记为失败，
+            // 不把搜索词发给另一家服务，也不用已经删除的密钥。同一家的新密钥可以用，后面的调用也改用它。
+            let fresh = self.app.chats.search_config().await;
+            let mut refusal = None;
+            let config = match (self.search.clone(), fresh) {
+                (Some(old), Some(now)) if now.provider == old.provider => {
+                    self.search = Some(now.clone());
+                    Some(now)
+                }
+                (Some(old), Some(now)) => {
+                    (self.page.log)(format!("A search was not sent: the search service changed from {} to {} while it waited", old.provider.host(), now.provider.host()));
+                    refusal = Some(format!("搜索服务已从 {} 换成 {}，这次调用没有发出。", old.provider.host(), now.provider.host()));
+                    None
+                }
+                (Some(_), None) => {
+                    (self.page.log)("A search was not sent: the search service or its key was removed while it waited".into());
+                    refusal = Some("搜索服务已被清除或密钥已删除，这次调用没有发出。".into());
+                    None
+                }
+                (None, _) => {
+                    refusal = Some("搜索服务没有配置。".into());
+                    None
+                }
+            };
+            let Some(config) = config else {
                 row.status = ToolStatus::Failed;
-                row.result = Some("搜索服务没有配置。".into());
+                row.result = refusal;
                 row.is_error = true;
                 row.ms = Some(0);
                 if let Some(end) = self.update_tool_result(&row, stop).await {

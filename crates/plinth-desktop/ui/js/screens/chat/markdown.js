@@ -274,10 +274,30 @@ function parse(src, live) {
 const plain = (src) => (src ? [`<p class="md-plain">${esc(src)}</p>`] : []);
 const newlines = (s) => (s.includes('\r') ? s.replace(/\r\n?/g, '\n') : s);
 
+/** The UTF-16 offset where each line of `src` begins, counting both `\n` and `\r\n` as one break (as the markdown parser does). */
+function lineStarts(src) {
+  const out = [0];
+  for (let i = 0; i < src.length; i++) {
+    if (src[i] === '\n') out.push(i + 1);
+    else if (src[i] === '\r') { if (src[i + 1] === '\n') i++; out.push(i + 1); }
+  }
+  return out;
+}
+
+/** A finished reply: one `{ html, at }` per top-level block, `at` being the block's UTF-16 offset in the reply text. */
+export function markdownBlocksAt(content) {
+  const src = String(content ?? '');
+  try {
+    const starts = lineStarts(src);
+    return parse(newlines(src), false).map((b) => ({ html: b.html(), at: starts[b.line] ?? src.length }));
+  } catch {
+    return plain(src).map((html) => ({ html, at: 0 }));
+  }
+}
+
 /** A finished reply: one HTML string per top-level block. */
 export function markdownBlocks(content) {
-  const src = String(content ?? '');
-  try { return parse(newlines(src), false).map((b) => b.html()); } catch { return plain(src); }
+  return markdownBlocksAt(content).map((b) => b.html);
 }
 
 /* ---------- while the reply streams ---------- */
@@ -310,7 +330,7 @@ function healTable(src, block) {
  */
 export class ReplyFeed {
   constructor() { this.reset(); }
-  reset() { this.head = ''; this.frozen = []; this.result = null; this.key = null; }
+  reset() { this.head = ''; this.frozen = []; this.frozenAt = []; this.result = null; this.key = null; }
   update(content, done) {
     const raw = String(content ?? '');
     // the blocks carry words of the interface (Copy), so another language is another result
@@ -319,30 +339,40 @@ export class ReplyFeed {
     if (this.key !== key) this.reset();
     this.key = key;
     this.raw = raw;
-    this.result = done ? { blocks: markdownBlocks(raw), stable: 0 } : this.grow(newlines(raw));
+    if (done) {
+      const list = markdownBlocksAt(raw);
+      this.result = { blocks: list.map((b) => b.html), at: list.map((b) => b.at), stable: 0 };
+    } else {
+      this.result = this.grow(newlines(raw));
+    }
     return this.result;
   }
   grow(src) {
-    if (!src.startsWith(this.head)) { this.head = ''; this.frozen = []; }
+    if (!src.startsWith(this.head)) { this.head = ''; this.frozen = []; this.frozenAt = []; }
     let tail = src.slice(this.head.length);
     try {
       tail = dropHalfLine(tail);
-      let blocks = parse(tail, true);
+      let text = tail;
+      let blocks = parse(text, true);
       const table = healTable(tail, blocks.at(-1));
-      if (table) blocks = parse(table, true);
+      if (table) { text = table; blocks = parse(text, true); }
       // All of them are drawn before any is kept: one that fails must not leave half of this round frozen, or the next
       // round would show those blocks twice.
       const html = blocks.map((b) => b.html());
+      const starts = lineStarts(text);
+      const offs = blocks.map((b) => this.head.length + (starts[b.line] ?? text.length));
       const settled = blocks.length - 2;
       if (settled > 0) {
         let at = 0;
         for (let n = blocks[settled].line; n > 0; n--) at = tail.indexOf('\n', at) + 1;
         this.frozen.push(...html.splice(0, settled));
+        this.frozenAt.push(...offs.splice(0, settled));
         this.head += tail.slice(0, at);
       }
-      return { blocks: [...this.frozen, ...html], stable: this.frozen.length };
+      return { blocks: [...this.frozen, ...html], at: [...this.frozenAt, ...offs], stable: this.frozen.length };
     } catch {
-      return { blocks: [...this.frozen, ...plain(tail)], stable: this.frozen.length };
+      const fallback = plain(tail);
+      return { blocks: [...this.frozen, ...fallback], at: [...this.frozenAt, ...fallback.map(() => this.head.length)], stable: this.frozen.length };
     }
   }
 }

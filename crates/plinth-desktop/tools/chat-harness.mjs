@@ -30,6 +30,8 @@ export async function chatPage() {
   const { S, wire, subscribe } = await load('store.js');
   const page = { S };
   S.instance = { ...MODEL };
+  // The hardware profile a real Windows backend answers: the tools menu asks it whether keys can be kept safely.
+  S.hw = { gpus: [], os: 'Windows 11' };
   const chat = await load('screens/chat.js'), chats = await load('screens/chat/chats.js');
   const i18n = await load('i18n.js');
   i18n.setCatalogs(Object.fromEntries(['en', 'zh-CN'].map((l) => [l, JSON.parse(readFileSync(path.join(ui, 'i18n', `${l}.json`), 'utf8'))])));

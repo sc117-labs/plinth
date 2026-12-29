@@ -28,6 +28,7 @@ export const blank = (temporary = false) => ({
   loading: null, loaded: true, from: null, doing: null, editing: null, edits: new Map(),
   pick: null, pinned: null, began: null, choices: 0, choosing: null, want: null, launchError: null,
   settings: null, settingsError: null, configuring: null,
+  tools: { search: false, mcp: [] }, grants: [], toolsSaving: 0,
 });
 
 export const list = { items: [], next: null, loading: false, error: null, loaded: false };
@@ -93,6 +94,7 @@ function take(m, r) {
       return Object.assign(had || { kind: isImage(f) ? 'image' : 'text' }, { name: f.name, size: f.size, mime: f.mime, hash: f.hash });
     });
   } else delete m.attachments;
+  m.tools = Array.isArray(r.tools) ? r.tools.map((c) => ({ ...c })) : (m.tools || []);
   return m;
 }
 
@@ -116,6 +118,8 @@ function show(v, answer) {
   v.temporary = !!v.meta.temporary;
   v.version = v.meta.version;
   v.summary = answer.summary;
+  if (!v.toolsSaving) v.tools = answer.tools ? { search: !!answer.tools.search, mcp: [...(answer.tools.mcp || [])] } : { search: false, mcp: [] };
+  v.grants = Array.isArray(answer.grants) ? answer.grants.map((g) => ({ server: g.server, tool: g.tool })) : [];
   v.id = answer.running?.request ?? v.id;
   v.busy = !!answer.running && !waits;
   if (v.compacting !== answer.compacting) v.compact = null;
@@ -575,7 +579,7 @@ export async function send(v, text, files = [], typed = true, target = { kind: '
     v.messages.push(user, answer());
     return ask(v, async () => {
       if (v.cid == null) {
-        const c = await track(api.chatsCreate({ title: titleOf(text, files.from || files), target: told(target), temporary: v.temporary, settings }));
+        const c = await track(api.chatsCreate({ title: titleOf(text, files.from || files), target: told(target), temporary: v.temporary, settings, tools: v.tools || { search: false, mcp: [] } }));
         if (v.pick === pick) v.pick = null;
         if (v.settings === settings) v.settings = null;
         if (unmade === v) unmade = blank();
@@ -675,6 +679,51 @@ export function sendEdit(v, files = v.editing?.attachments) {
       undone() { putAside(v); v.editing = e; v.hold = i; },
     });
   });
+}
+
+/* ---------- tools (web search for now) ---------- */
+
+/** Selects a conversation's tools. For a conversation that is not made yet the choice goes with `chats_create`; for an
+ *  existing one it is saved at once. On failure the choice goes back and `v.error` says why. */
+export async function setTools(v, tools) {
+  const next = { search: !!tools?.search, mcp: Array.isArray(tools?.mcp) ? [...tools.mcp] : [] };
+  const before = v.tools || { search: false, mcp: [] };
+  if (before.search === next.search && JSON.stringify(before.mcp) === JSON.stringify(next.mcp)) return true;
+  v.tools = next;
+  v.error = null;
+  changed();
+  if (v.cid == null) return true;
+  v.toolsSaving = (v.toolsSaving || 0) + 1;
+  try {
+    const res = await api.chatsSetTools({ id: v.cid, tools: next });
+    known(v, res.version);
+    if (v.tools === next && res.tools) v.tools = { search: !!res.tools.search, mcp: [...(res.tools.mcp || [])] };
+    return true;
+  } catch (e) {
+    if (v.tools === next) v.tools = before;
+    v.error = coded(e);
+    return false;
+  } finally {
+    v.toolsSaving = Math.max(0, (v.toolsSaving || 1) - 1);
+    changed();
+  }
+}
+
+/** Records an allowance the backend just saved (same shape as `chats_get.grants`). */
+export function noteGrant(cid, server, tool) {
+  const v = views.get(cid) || (S.chat.cid === cid ? S.chat : null);
+  if (!v) return;
+  v.grants ||= [];
+  if (!v.grants.some((g) => g.server === server && g.tool === tool)) v.grants.push({ server, tool });
+  changed();
+}
+
+/** Drops one allowance or all of a conversation's (the backend has already forgotten them). */
+export function dropGrants(cid, server = null, tool = null) {
+  const v = views.get(cid) || (S.chat.cid === cid ? S.chat : null);
+  if (!v) return;
+  v.grants = server == null ? [] : (v.grants || []).filter((g) => !(g.server === server && g.tool === tool));
+  changed();
 }
 
 /* ---------- versions, branches, deleting ---------- */
@@ -915,6 +964,23 @@ function ended(v, p) {
   void load(v);
   changed();
 }
+function onTool(v, p) {
+  if (p.id !== v.id) return;
+  const m = v.messages.findLast((x) => x.id === p.reply);
+  if (!m) return;
+  const list = m.tools || (m.tools = []);
+  const at = list.findIndex((c) => c.seq === p.call.seq);
+  if (at >= 0) list[at] = p.call; else { list.push(p.call); list.sort((a, b) => a.seq - b.seq); }
+  changed();
+}
+/** `chat://tool`: a call of the turn that is being written changed. A conversation nobody looks at gets its mark in the
+ *  list; coming back to it reads the whole state with `chats_get`. */
+function toolRoute(p) {
+  const v = views.get(p.conversation);
+  if (!v) { live.add(p.conversation); return changed(); }
+  if (v.loading || v.sending) v.early.push([onTool, p]);
+  else onTool(v, p);
+}
 function onCompact(v, p) {
   if (p.id !== v.compacting) return;
   if (!p.done) { v.compact = { pass: p.pass, part: p.part, parts: p.parts }; if (S.chat === v) changed(); return; }
@@ -926,3 +992,4 @@ function onCompact(v, p) {
 chatEvents.delta = route(onDelta);
 chatEvents.saved = route(ended);
 chatEvents.compact = route(onCompact);
+chatEvents.tool = toolRoute;

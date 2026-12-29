@@ -703,7 +703,7 @@ function adoptTask(task_id) {
 
 /** What the chat page does with the events of its conversations (screens/chat/chats.js). They are listened to all the time: a
  *  reply goes on while another page is open. */
-export const chatEvents = { delta() {}, saved() {}, compact() {} };
+export const chatEvents = { delta() {}, saved() {}, compact() {}, tool() {} };
 
 export async function wire() {
   // The settled gateway state (a real port or a coded failure) after the async start finishes: the page may have
@@ -789,6 +789,7 @@ export async function wire() {
   await listen('chat://delta', (p) => chatEvents.delta(p));
   await listen('chats://saved', (p) => chatEvents.saved(p));
   await listen('chats://compact', (p) => chatEvents.compact(p));
+  await listen('chat://tool', (p) => chatEvents.tool(p));
 }
 
 export async function init() {

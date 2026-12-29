@@ -1,0 +1,510 @@
+// Tools of a chat: the composer's Tools button and menu, the web search settings, the confirmation dialog, the tool
+// cards inside a reply, and the lines that say where search words and tool results go. No key ever comes back to the
+// page: the backend keeps it and only says which service is saved.
+import { $, esc, ico, toast, errParts, openDlg, closeDlg } from '../../util.js';
+import { S } from '../../store.js';
+import { t, ta, msgText } from '../../i18n.js';
+import { api } from '../../api.js';
+import * as chats from './chats.js';
+import * as side from './side.js';
+import * as targets from './targets.js';
+import { parseHtml, morph } from './view.js';
+
+const HOSTS = { brave: 'api.search.brave.com', bocha: 'api.bocha.cn' };
+const BADGE = { awaiting: 'sand', running: 'ink', done: 'sage', failed: 'rose', denied: 'rose', stopped: 'mist', interrupted: 'sand' };
+
+/** What `chats_tools_get` said: never a key, only whether one is saved and where search words would go. */
+export const lib = { loaded: false, loading: null, error: null, search: { configured: false, provider: null, host: null }, mcp: [] };
+
+/** The capabilities of the running model (`chat_capabilities.tools`), for the template note in the menu. */
+let capsInfo = null;
+export function setCaps(caps) {
+  capsInfo = caps || null;
+}
+
+/** Whether this PC can keep a search key safely (Windows Credential Manager). Elsewhere search is not offered. */
+export const onWindows = () => {
+  const os = S.hw?.os;
+  if (typeof os === 'string' && os.trim()) return /windows/i.test(os);
+  const what = typeof navigator !== 'undefined' ? `${navigator.platform || ''} ${navigator.userAgent || ''}` : '';
+  return /windows|win32|win64|wow64/i.test(what);
+};
+
+/** The tools menu / confirmation dialog need the saved search service; reads it once. */
+export function ensure() {
+  if (lib.loaded) return Promise.resolve(lib);
+  if (lib.loading) return lib.loading;
+  lib.loading = api.chatsToolsGet().then((r) => {
+    lib.search = r?.search && typeof r.search === 'object' ? { configured: !!r.search.configured, provider: r.search.provider || null, host: r.search.host || null } : lib.search;
+    lib.mcp = Array.isArray(r?.mcp) ? r.mcp : [];
+    lib.loaded = true;
+    lib.error = null;
+    if (lib.search.provider && !lib.search.host) lib.search.host = HOSTS[lib.search.provider] || null;
+  }).catch((e) => { lib.error = e; }).finally(() => {
+    lib.loading = null;
+    chats.changed();
+  });
+  return lib.loading;
+}
+
+const providerShort = (p) => (p === 'brave' ? t('chats.search_provider_brave_short') : p === 'bocha' ? t('chats.search_provider_bocha_short') : '');
+const hostOf = () => lib.search.host || HOSTS[lib.search.provider] || '';
+
+/** Whether the running model's chat template says it takes no tools. Unknown and cloud targets are allowed to try. */
+export function templateNoTools(c) {
+  const target = targets.targetOf(c);
+  if (target?.kind === 'service') return false;
+  return !!(capsInfo?.model && capsInfo.model === S.instance?.name && S.instance?.state === 'running' && capsInfo.tools?.supported === false);
+}
+
+/** Whether a search the model asks for would really go out for this conversation: the tool is on, a key is saved, the
+ *  platform can keep one, and the model's template takes tools. */
+export function searchOn(c) {
+  return onWindows() && !templateNoTools(c) && !!lib.search.configured && !!c?.tools?.search;
+}
+
+const enabledCount = (c) => (searchOn(c) ? 1 : 0) + (c?.tools?.mcp?.length || 0);
+const grantLabel = (g) => (g.server === 'search' ? t('chats.tool_search_name') : `${g.server} · ${g.tool}`);
+
+/* ---------- the composer button and its menu ---------- */
+
+export function buttonHtml(c) {
+  const count = enabledCount(c);
+  return `<button type="button" class="btn btn-ghost sm chat-tools-btn${count ? ' on' : ''}" id="chat-tools-button" data-action="chat-tools-open" aria-haspopup="dialog" aria-expanded="false" aria-label="${ta('chats.tools_hint')}" title="${ta('chats.tools_hint')}">${ico('search', true)}<span>${t('chats.tools')}</span>${count ? `<span class="chat-tools-count">${count}</span>` : ''}</button>`;
+}
+
+export function menuHtml(c) {
+  const win = onWindows();
+  const noTemplate = templateNoTools(c);
+  const search = lib.search;
+  const on = !!c?.tools?.search;
+  const off = !win || noTemplate || !search.configured;
+  let desc;
+  if (!win) desc = t('chats.tools_platform_unsupported');
+  else if (noTemplate) desc = t('chats.tools_template_unsupported');
+  else if (!search.configured) desc = t('chats.tools_search_no_key');
+  else if (on) desc = t('chats.tools_search_desc', { provider: providerShort(search.provider), host: hostOf() });
+  else desc = t('chats.tools_search_off_named', { provider: providerShort(search.provider), host: hostOf() });
+  const grants = (c?.grants || []).slice();
+  const grantRows = grants.length
+    ? `<ul class="chat-tools-grants">${grants.map((g) => `<li><span class="grow">${esc(grantLabel(g))}</span><button type="button" class="btn btn-ghost sm" data-action="chat-tool-forget" data-server="${esc(g.server)}" data-tool="${esc(g.tool)}">${t('chats.tools_revoke')}</button></li>`).join('')}</ul><div><button type="button" class="btn btn-ghost sm" data-action="chat-tool-forget" data-all="1">${t('chats.tools_revoke_all')}</button></div>`
+    : `<p class="t-meta chat-tools-empty">${t('chats.tools_no_grants')}</p>`;
+  return `<div class="chat-tools-menu">
+    <p class="chat-tools-title">${t('chats.tools_title')}</p>
+    <div class="chat-tools-row${off ? ' off' : ''}${on && !off ? ' on' : ''}">
+      <input type="checkbox" id="chat-tools-search"${on ? ' checked' : ''}${off ? ' disabled' : ''}>
+      <label for="chat-tools-search" class="grow"><b>${t('chats.tools_search')}</b><span class="t-meta">${esc(desc)}</span></label>
+      ${win ? `<button type="button" class="btn btn-ghost sm" data-action="chat-search-settings">${t('chats.tools_search_settings')}</button>` : ''}
+    </div>
+    <p class="chat-tools-title">${t('chats.tools_allowed_title')}</p>
+    ${grantRows}
+    <p class="t-meta chat-tools-note">${t('chats.tools_menu_note')}</p>
+  </div>`;
+}
+
+/** Keeps an open tools menu up to date (a checkbox, an API answer). */
+export function drawMenu() {
+  const box = $('#chat-tools');
+  if (!box || !box.firstElementChild) return;
+  let open = false;
+  try { open = box.matches(':popover-open'); } catch { return; }
+  if (!open) return;
+  const next = parseHtml(menuHtml(S.chat)).firstElementChild;
+  if (next) morph(box.firstElementChild, next);
+}
+
+/* ---------- where search words and tool results go (above the composer) ---------- */
+
+export function destHtml(c) {
+  const parts = [];
+  if (searchOn(c)) {
+    const target = targets.targetOf(c);
+    const cloud = target?.kind === 'service';
+    const text = cloud ? t('chats.search_dest_cloud', { host: hostOf() }) : t('chats.search_dest_local', { host: hostOf() });
+    parts.push(`<p class="chat-cloud chat-dest-search">${ico('search', true)}<span>${esc(text)}</span></p>`);
+  }
+  const grants = c?.grants || [];
+  if (grants.length) {
+    const chips = grants.map((g) => `<span class="chat-grant"><span>${esc(grantLabel(g))}</span><button type="button" class="icon-btn" data-action="chat-tool-forget" data-server="${esc(g.server)}" data-tool="${esc(g.tool)}" aria-label="${ta('chats.tools_revoke')}" title="${ta('chats.tools_revoke')}">${ico('close', true)}</button></span>`).join('');
+    parts.push(`<div class="chat-grants"><span>${t('chats.tools_allowed_title')}</span>${chips}<button type="button" class="btn btn-ghost sm" data-action="chat-tool-forget" data-all="1">${t('chats.tools_revoke_all')}</button></div>`);
+  }
+  return parts.join('');
+}
+
+/* ---------- the cards inside a reply ---------- */
+
+const openCards = new Set();
+const cardKey = (m, seq) => `${m.id ?? m.requestId ?? 'live'}:${seq}`;
+
+export function prettyInput(raw) {
+  const text = String(raw ?? '');
+  try {
+    const v = JSON.parse(text);
+    if (v !== null && typeof v === 'object') return JSON.stringify(v, null, 2);
+  } catch { /* not JSON: show it as it came */ }
+  return text;
+}
+
+function summaryOf(call) {
+  const raw = String(call.arguments ?? '');
+  try {
+    const v = JSON.parse(raw);
+    if (v && typeof v === 'object' && !Array.isArray(v)) {
+      if (typeof v.query === 'string') return `query: ${v.query.replace(/\s+/g, ' ').trim()}`;
+      const one = JSON.stringify(v).replace(/\s+/g, ' ');
+      return one.length > 120 ? `${one.slice(0, 120)}…` : one;
+    }
+  } catch { /* not JSON */ }
+  const one = raw.replace(/\s+/g, ' ').trim();
+  return one.length > 120 ? `${one.slice(0, 120)}…` : one;
+}
+
+/** The result as plain text; a line that is only an http(s) address becomes a link handed to the system browser. */
+function resultHtml(text) {
+  return String(text ?? '').split(/\r?\n/).map((line) => {
+    const url = line.trim();
+    if (/^https?:\/\/\S+$/i.test(url)) return `<a class="md-link" role="link" tabindex="0" data-action="chat-link" data-url="${esc(url)}" title="${esc(url)}">${esc(line)}</a>`;
+    return esc(line);
+  }).join('\n');
+}
+
+const callName = (call) => (call.server === 'search' ? t('chats.tool_search_name') : t('chats.tool_unknown_name', { name: call.tool || call.function_name || '' }));
+
+export function cardHtml(m, call) {
+  const state = call.status || 'failed';
+  const key = cardKey(m, call.seq);
+  const open = openCards.has(key);
+  const summary = summaryOf(call);
+  const spin = state === 'running' ? '<span class="chat-tool-spin" aria-hidden="true"></span>' : '';
+  const pill = `<span class="badge plain ${BADGE[state] || 'mist'}">${spin}${t(`chats.tool_status_${state}`)}</span>`;
+  const stop = state === 'running' ? `<button type="button" class="btn btn-ghost sm" data-action="chat-tool-stop">${t('common.stop')}</button>` : '';
+  const toggle = `<button type="button" class="btn btn-ghost sm" data-action="chat-tool-toggle" data-seq="${call.seq}" aria-expanded="${open}">${ico(open ? 'chevron-down' : 'chevron-right', true)}<span>${t(open ? 'chats.tool_collapse' : 'chats.tool_expand')}</span></button>`;
+  let note = '';
+  if (state === 'denied') note = t('chats.tool_denied_note');
+  else if (state === 'stopped') note = t('chats.tool_stopped_note');
+  else if (state === 'interrupted') note = t('chats.tool_interrupted_note');
+  else if (state === 'failed' && call.result) note = String(call.result);
+  const result = call.result != null ? `<p class="t-meta">${t('chats.tool_result_label')}</p><pre class="chat-tool-pre chat-tool-result" tabindex="0">${resultHtml(call.result)}</pre>` : '';
+  const body = open ? `<div class="chat-tool-body">
+      <p class="t-meta">${t('chats.tool_input_label')}</p>
+      <pre class="chat-tool-pre" tabindex="0">${esc(prettyInput(call.arguments))}</pre>
+      ${result}
+      ${state === 'done' || state === 'failed' ? `<p class="t-meta chat-tool-untrusted">${t('chats.tool_from_tool')}</p>` : ''}
+    </div>` : '';
+  return `<div class="chat-tool" data-state="${esc(state)}" data-seq="${call.seq}" data-msg-id="${esc(m.id ?? '')}">
+    <div class="chat-tool-head">
+      <span class="chat-tool-ic">${ico(call.server === 'search' ? 'search' : 'info', true)}</span>
+      <span class="chat-tool-title"><b>${esc(callName(call))}</b>${summary ? `<span class="chat-tool-sub">${esc(summary)}</span>` : ''}</span>
+      <span class="chat-tool-state">${pill}</span>${stop}${toggle}
+    </div>${note ? `<p class="chat-tool-note">${esc(note)}</p>` : ''}${body}</div>`;
+}
+
+/* ---------- the confirmation dialog ---------- */
+
+let pending = null;
+
+function awaitingCall(c) {
+  if (c.cid == null || !c.busy || !c.id) return null;
+  const m = [...c.messages].reverse().find((x) => x.role === 'assistant' && x.done === false);
+  const call = (m?.tools || []).find((x) => x.status === 'awaiting');
+  if (!m || !call) return null;
+  return { c, cid: c.cid, request: c.id, reply: m.id, seq: call.seq, call: { ...call } };
+}
+
+function ensureDialog(id, cls) {
+  let dlg = $(`#${id}`);
+  if (!dlg) {
+    dlg = document.createElement('dialog');
+    dlg.setAttribute('id', id);
+    if (cls) dlg.setAttribute('class', cls);
+    document.body.append(dlg);
+  }
+  return dlg;
+}
+
+const confirmTarget = (c, call) => {
+  if (call.server === 'search') {
+    const host = hostOf();
+    return host ? t('chats.tool_target_search', { host }) : t('chats.tool_target_search_unknown');
+  }
+  return `${call.server || ''} · ${call.tool || call.function_name || ''}`;
+};
+
+const confirmDestination = (c, call) => {
+  const target = targets.targetOf(c);
+  const cloud = target?.kind === 'service';
+  const model = cloud ? target.model : (S.instance?.name || target?.model || '');
+  const host = target?.host || '';
+  if (call.server === 'search') {
+    const searchHost = hostOf() || t('chats.tool_target_search_unknown');
+    return cloud ? t('chats.tool_dest_search_cloud', { host: searchHost, cloud: host, model }) : t('chats.tool_dest_search_local', { host: searchHost, model });
+  }
+  return cloud ? t('chats.tool_dest_cloud', { cloud: host, model }) : t('chats.tool_dest_local', { model });
+};
+
+function paintConfirm() {
+  const dlg = $('#dlg-chat-tool');
+  if (!dlg || !pending) return;
+  const { c, call } = pending;
+  dlg.setAttribute('aria-labelledby', 'chat-tool-confirm-title');
+  const allowLabel = t(pending.remember ? 'chats.tool_allow' : 'chats.tool_allow_once');
+  dlg.innerHTML = `<div class="in chat-tool-confirm">
+    <h2 class="t-section" id="chat-tool-confirm-title">${t('chats.tool_confirm_title')}</h2>
+    <dl class="kv">
+      <dt>${t('chats.tool_confirm_tool')}</dt><dd><b>${esc(callName(call))}</b></dd>
+      <dt>${t('chats.tool_confirm_target')}</dt><dd>${esc(confirmTarget(c, call))}</dd>
+      <dt>${t('chats.tool_confirm_input')}</dt><dd><pre class="chat-tool-pre" tabindex="0">${esc(prettyInput(call.arguments))}</pre></dd>
+      <dt>${t('chats.tool_confirm_dest')}</dt><dd>${esc(confirmDestination(c, call))}</dd>
+    </dl>
+    <p class="t-meta chat-tool-untrusted">${t('chats.tool_untrusted_note')}</p>
+    <label class="chat-tool-remember"><input type="checkbox" id="chat-tool-remember"${pending.remember ? ' checked' : ''}><span class="grow"><span>${esc(t('chats.tool_remember', { tool: call.tool || call.function_name || '' }))}</span><span class="t-meta">${t('chats.tool_remember_note')}</span></span></label>
+    <p class="chat-tool-error t-meta" id="chat-tool-error" role="alert"></p>
+    <div class="foot chat-tool-foot"><span class="t-meta chat-tool-esc">${t('chats.tool_enter_cancels')}</span><button type="button" class="btn btn-ghost" id="chat-tool-cancel" data-action="chat-tool-cancel">${t('common.cancel')}</button><button type="button" class="btn btn-primary" id="chat-tool-allow" data-action="chat-tool-allow">${allowLabel}</button></div>
+  </div>`;
+}
+
+function openConfirm(want) {
+  pending = { ...want, remember: false, busy: false };
+  const dlg = ensureDialog('dlg-chat-tool', 'chat-tool-dialog');
+  paintConfirm();
+  openDlg(dlg);
+  if (!dlg.open && typeof dlg.showModal !== 'function') dlg.setAttribute('open', '');
+  dlg.querySelector('#chat-tool-cancel')?.focus();
+}
+
+function closeConfirm() {
+  pending = null;
+  hideDialog($('#dlg-chat-tool'));
+}
+
+/** Closes a dialog the way the page does; the small test DOM has no HTMLDialogElement, so an open attribute is enough there. */
+function hideDialog(dlg) {
+  if (!dlg) return;
+  if (typeof dlg.close === 'function') { if (dlg.open) closeDlg(dlg); }
+  else dlg.removeAttribute?.('open');
+}
+
+/** Keeps the confirmation dialog in step with the open conversation: opens it for a waiting call (also after a reload
+ *  or a switch), and closes it when the call is no longer waiting (stopped, decided, another conversation). */
+export function sync() {
+  const c = S.chat;
+  const want = awaitingCall(c);
+  if (pending) {
+    if (!want || want.cid !== pending.cid || want.request !== pending.request || want.seq !== pending.seq) closeConfirm();
+    return;
+  }
+  if (!want) return;
+  if (!lib.loaded && !lib.error) { ensure(); return; }
+  openConfirm(want);
+}
+
+async function decide(allow, remember = false) {
+  if (!pending || pending.busy) return;
+  const p = pending;
+  p.busy = true;
+  try {
+    await api.chatsToolDecide({ id: p.cid, request: p.request, seq: p.seq, allow, remember: allow && remember });
+    if (pending === p) closeConfirm();
+    if (allow && remember) chats.noteGrant(p.cid, p.call.server, p.call.tool);
+  } catch (e) {
+    if (pending !== p) return;
+    p.busy = false;
+    if (e?.code === 'chat_tool_gone') { closeConfirm(); toast(msgText(e), 'error'); return; }
+    const line = $('#chat-tool-error');
+    if (line) { const parts = errParts(e); line.textContent = [parts.what, parts.why].filter(Boolean).join(t('sep.sentence')); }
+  }
+}
+
+/* ---------- the web search settings ---------- */
+
+const searchForm = { provider: null, error: null, busy: false };
+
+function searchDialogHtml() {
+  const provider = searchForm.provider || lib.search.provider || 'brave';
+  const keep = lib.search.configured && lib.search.provider === provider;
+  const saved = lib.search.configured ? t('chats.search_key_saved') : t('chats.search_key_empty');
+  const err = searchForm.error ? errParts(searchForm.error) : null;
+  const errText = err ? [err.what, err.why].filter(Boolean).join(t('sep.sentence')) : '';
+  const radio = (id, value, label, note) => `<label class="chat-search-provider${provider === value ? ' on' : ''}" for="chat-search-${id}"><input type="radio" id="chat-search-${id}" name="chat-search-provider" value="${value}"${provider === value ? ' checked' : ''}><span class="grow"><b>${label}</b><span class="t-meta">${note}</span></span></label>`;
+  return `<div class="in chat-search-dialog">
+    <header class="chat-dialog-head"><h2 class="t-section" id="chat-search-title">${t('chats.search_settings_title')}</h2><button type="button" class="icon-btn" data-action="chat-search-close" aria-label="${ta('common.close')}" title="${ta('common.close')}">${ico('close', true)}</button></header>
+    <div class="chat-search-providers" role="radiogroup" aria-labelledby="chat-search-title">
+      ${radio('brave', 'brave', t('chats.search_provider_brave'), t('chats.search_provider_brave_note'))}
+      ${radio('bocha', 'bocha', t('chats.search_provider_bocha'), t('chats.search_provider_bocha_note'))}
+    </div>
+    <label class="chat-field"><span>${t('chats.search_key_label')}</span><input class="input mono" id="chat-search-key" type="password" autocomplete="new-password" spellcheck="false" autocapitalize="off" placeholder="${esc(keep ? t('chats.search_key_placeholder_keep') : t('chats.search_key_placeholder_new'))}" aria-describedby="chat-search-saved"></label>
+    <p class="t-meta" id="chat-search-saved">${esc(saved)}</p>
+    <p class="t-meta chat-search-note">${t('chats.search_note')}</p>
+    <p class="t-meta chat-search-error" id="chat-search-error" role="alert">${esc(errText)}</p>
+    <div class="foot">${lib.search.configured ? `<button type="button" class="btn btn-ghost" data-action="chat-search-clear">${t('chats.search_clear')}</button>` : ''}<button type="button" class="btn btn-ghost" data-action="chat-search-close">${t('common.cancel')}</button><button type="button" class="btn btn-primary" data-action="chat-search-save">${t('chats.search_save')}</button></div>
+  </div>`;
+}
+
+function paintSearch() {
+  const dlg = $('#dlg-chat-search');
+  if (!dlg) return;
+  dlg.setAttribute('aria-labelledby', 'chat-search-title');
+  dlg.innerHTML = searchDialogHtml();
+}
+
+function closeSearch() {
+  hideDialog($('#dlg-chat-search'));
+}
+
+function closeToolsMenu() {
+  const box = $('#chat-tools');
+  try { box?.hidePopover?.(); } catch { /* it was closed */ }
+  $('#chat-tools-button')?.setAttribute('aria-expanded', 'false');
+}
+
+export async function openSearchSettings() {
+  closeToolsMenu();
+  await ensure();
+  if (!onWindows()) return;
+  searchForm.provider = lib.search.provider || 'brave';
+  searchForm.error = null;
+  const dlg = ensureDialog('dlg-chat-search', 'chat-search-dialog');
+  paintSearch();
+  openDlg(dlg);
+  if (!dlg.open && typeof dlg.showModal !== 'function') dlg.setAttribute('open', '');
+  dlg.querySelector(`#chat-search-${searchForm.provider}`)?.focus();
+}
+
+async function saveSearch() {
+  if (searchForm.busy) return;
+  const provider = searchForm.provider || lib.search.provider || 'brave';
+  const key = String($('#chat-search-key')?.value || '').trim();
+  if (!onWindows()) return;
+  searchForm.busy = true;
+  try {
+    const res = await api.chatsToolsSaveSearch(key ? { provider, key } : { provider });
+    lib.search = res?.search && typeof res.search === 'object' ? { configured: !!res.search.configured, provider: res.search.provider || null, host: res.search.host || null } : lib.search;
+    lib.error = null;
+    searchForm.busy = false;
+    searchForm.error = null;
+    closeSearch();
+    toast(t('chats.search_saved'));
+    if (S.chat.cid != null) void chats.load(S.chat);
+    chats.changed();
+  } catch (e) {
+    searchForm.busy = false;
+    searchForm.error = e;
+    const line = $('#chat-search-error');
+    if (line) { const parts = errParts(e); line.textContent = [parts.what, parts.why].filter(Boolean).join(t('sep.sentence')); }
+  }
+}
+
+async function clearSearch() {
+  if (searchForm.busy) return;
+  searchForm.busy = true;
+  try {
+    const res = await api.chatsToolsSaveSearch({ clear: true });
+    lib.search = res?.search && typeof res.search === 'object' ? { configured: !!res.search.configured, provider: res.search.provider || null, host: res.search.host || null } : { configured: false, provider: null, host: null };
+    lib.error = null;
+    searchForm.busy = false;
+    searchForm.error = null;
+    const line = $('#chat-search-key');
+    if (line) line.value = '';
+    paintSearch();
+    $('#chat-search-key')?.focus();
+    toast(t('chats.search_cleared'));
+    if (S.chat.cid != null) void chats.load(S.chat);
+    chats.changed();
+  } catch (e) {
+    searchForm.busy = false;
+    searchForm.error = e;
+    const line = $('#chat-search-error');
+    if (line) { const parts = errParts(e); line.textContent = [parts.what, parts.why].filter(Boolean).join(t('sep.sentence')); }
+  }
+}
+
+async function toggleSearch(checked) {
+  const c = S.chat;
+  const ok = await chats.setTools(c, { search: checked, mcp: c.tools?.mcp || [] });
+  if (!ok && c.error) toast(errParts(c.error).what, 'error');
+}
+
+/* ---------- events ---------- */
+
+export function onChange(e) {
+  const tgt = e.target;
+  if (!tgt) return false;
+  if (tgt.id === 'chat-tools-search') { void toggleSearch(!!tgt.checked); return true; }
+  if (tgt.id === 'chat-tool-remember') {
+    if (pending) {
+      pending.remember = !!tgt.checked;
+      const btn = $('#chat-tool-allow');
+      if (btn) btn.textContent = t(pending.remember ? 'chats.tool_allow' : 'chats.tool_allow_once');
+    }
+    return true;
+  }
+  if (String(tgt.getAttribute?.('name') || tgt.name || '') === 'chat-search-provider' && tgt.checked) {
+    searchForm.provider = String(tgt.getAttribute?.('value') || tgt.value || 'brave');
+    searchForm.error = null;
+    paintSearch();
+    $(`#chat-search-${searchForm.provider}`)?.focus();
+    return true;
+  }
+  return false;
+}
+
+/** Enter in the confirmation dialog is Cancel: the default button is Cancel and the focus starts on it. A button the
+ *  person tabbed to keeps its own Enter. */
+export function onKey(e) {
+  if (!pending || e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return false;
+  const dlg = $('#dlg-chat-tool');
+  if (!dlg?.open || !e.target?.closest?.('#dlg-chat-tool')) return false;
+  if (e.target.closest('button')) return false;
+  e.preventDefault();
+  void decide(false);
+  return true;
+}
+
+// Escape, the backdrop and the close button all end in a close: a dialog closed without an answer is a refusal.
+if (typeof document !== 'undefined') {
+  document.addEventListener('close', (e) => {
+    if (e.target?.id !== 'dlg-chat-tool') return;
+    if (pending) void decide(false);
+  }, true);
+  document.addEventListener('toggle', (e) => {
+    if (e.target?.id === 'chat-tools' && e.newState === 'closed') $('#chat-tools-button')?.setAttribute('aria-expanded', 'false');
+  }, true);
+}
+
+const toolCardOf = (b) => b.closest?.('.chat-tool');
+
+export const actions = {
+  'chat-tools-open'(b) {
+    const box = $('#chat-tools');
+    if (!box) return;
+    ensure();
+    side.openBeside(box, b, menuHtml(S.chat));
+    b.setAttribute('aria-expanded', 'true');
+  },
+  'chat-search-settings'() { return openSearchSettings(); },
+  'chat-search-close'() { closeSearch(); },
+  'chat-search-save'() { return saveSearch(); },
+  'chat-search-clear'() { return clearSearch(); },
+  'chat-tool-cancel'() { return decide(false); },
+  'chat-tool-allow'() { return decide(true, pending?.remember); },
+  'chat-tool-stop'() { const c = S.chat; if (c.busy || c.sending) chats.stop(c); },
+  'chat-tool-toggle'(b) {
+    const root = toolCardOf(b);
+    const msg = S.chat.messages.find((m) => String(m.id) === String(root?.dataset.msgId));
+    const seq = Number(root?.dataset.seq ?? b.dataset.seq);
+    if (!msg) return;
+    const key = cardKey(msg, seq);
+    if (openCards.has(key)) openCards.delete(key); else openCards.add(key);
+    chats.changed();
+  },
+  async 'chat-tool-forget'(b) {
+    const c = S.chat;
+    if (c.cid == null) return;
+    const all = b.dataset.all === '1' || !b.dataset.server;
+    const req = all ? { id: c.cid } : { id: c.cid, server: b.dataset.server, tool: b.dataset.tool };
+    try {
+      await api.chatsToolForget(req);
+      chats.dropGrants(c.cid, all ? null : req.server, all ? null : req.tool);
+    } catch (e) { toast(errParts(e).what, 'error'); }
+  },
+};

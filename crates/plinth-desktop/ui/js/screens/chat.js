@@ -30,6 +30,7 @@ import * as library from './chat/library.js';
 import * as snippets from './chat/snippets.js';
 import * as docs from './chat/docs.js';
 import * as preview from './chat/preview.js';
+import * as tools from './chat/tools.js';
 import { fillCovers } from './chat/covers.js';
 
 const el = () => $('[data-view=chat]');
@@ -126,11 +127,12 @@ function ensureCaps() {
   api.chatCapabilities()
     .then((c) => {
       if (capsFor !== key) return;
-      const changed = caps?.model !== c.model || caps?.vision !== c.vision;
+      const changed = caps?.model !== c.model || caps?.vision !== c.vision || JSON.stringify(caps?.tools) !== JSON.stringify(c.tools);
       caps = c;
+      tools.setCaps(c);
       if (changed && el() && !el().hidden) render();
     })
-    .catch(() => { if (capsFor === key) caps = null; });
+    .catch(() => { if (capsFor === key) { caps = null; tools.setCaps(null); } });
 }
 
 /** Whether the model that answers takes pictures. While none runs nobody knows, and the backend looks once more. */
@@ -162,6 +164,21 @@ function blocksOf(m) {
   if (!feed) { feed = new ReplyFeed(); feeds.set(m, feed); }
   return feed.update(m.content, m.done !== false);
 }
+/** The blocks shown inside a reply: its Markdown, with the tool cards placed where the model made the call (`at`, in
+ *  the same UTF-16 units as the reply text). */
+function shownBlocks(m) {
+  const { blocks, at, stable } = blocksOf(m);
+  const calls = (m.tools || []).slice().sort((a, b) => a.seq - b.seq);
+  if (!calls.length) return { blocks, stable };
+  const out = [];
+  let k = 0;
+  blocks.forEach((html, i) => {
+    while (k < calls.length && (calls[k].at ?? 0) <= (at?.[i] ?? 0)) { out.push(tools.cardHtml(m, calls[k])); k += 1; }
+    out.push(html);
+  });
+  while (k < calls.length) { out.push(tools.cardHtml(m, calls[k])); k += 1; }
+  return { blocks: out, stable: 0 };
+}
 
 /** The thinking is open until the answer starts, then one line. Once the person has opened or closed it, their choice stays. */
 const thinkOpen = (m) => m.thinkOpen ?? !String(m.content || '').trim();
@@ -187,7 +204,7 @@ export function msgHtml(m, i, shell = false) {
   const reading = live && m.reading && !m.content && !m.thinking ? docs.summingHtml(m, S.chat.messages[chats.questionOf(S.chat, i)]) : '';
   const tail = reading ? '' : live && !m.content ? '<span class="caret"></span>' : ended;
   return `${open}<span class="who">${esc(m.model || S.instance.name || t('common.models'))}</span>${thinkHtml(m, i, shell)}`
-    + `<div class="md" data-keep>${shell ? '' : blocksOf(m).blocks.join('')}</div>${reading}${tail ? `<p class="msg-tail">${tail}</p>` : ''}${attachmentsHtml(m)}${refused}</div>`;
+    + `<div class="md" data-keep>${shell ? '' : shownBlocks(m).blocks.join('')}</div>${reading}${tail ? `<p class="msg-tail">${tail}</p>` : ''}${attachmentsHtml(m)}${refused}</div>`;
 }
 
 /** A figure as it is shown: a measured one, an estimate with ≈, or a dash when nobody has it. */
@@ -314,6 +331,7 @@ function drawFiles(c) {
 function drawCloud() {
   const c = S.chat;
   side.put('chat-part-cloud', cloudHtml(c));
+  side.put('chat-part-dest', tools.destHtml(c));
   if (c.editing) side.put('chat-edit-cloud', cloudHtml(c, c.editing));
 }
 /** Patch only the attachment area/space/controls, never textarea/draft/focus; a DOM refresh error cannot strand state. */
@@ -420,13 +438,24 @@ function cloudHtml(c, edit = null) {
   const target = targets.targetOf(c);
   if (target?.kind !== 'service' || !fits(target) || c.want) return '';
   const files = filesSent(c, edit), { open } = targets.service;
-  const line = `${ico('globe', true)}<span>${t('chats.cloud')} · <bdi>${esc(target.host)}</bdi>${open ? ` · <b>${t('chats.not_encrypted')}</b>` : ''} · ${files.length ? t('chats.cloud_sends_files', { count: files.length }) : t('chats.cloud_sends')}</span>`;
+  const what = files.length ? t('chats.cloud_sends_files', { count: files.length }) : t('chats.cloud_sends');
+  const sends = searchOn(c) ? t('chats.cloud_sends_tools', { base: raw(what) }) : what;
+  const line = `${ico('globe', true)}<span>${t('chats.cloud')} · <bdi>${esc(target.host)}</bdi>${open ? ` · <b>${t('chats.not_encrypted')}</b>` : ''} · ${sends}</span>`;
   if (!files.length) return `<p class="chat-cloud">${line}</p>`;
   return `<details class="chat-cloud"><summary>${line}${ico('chevron-down', true)}</summary><ul>${files.map((f) => `<li>${esc(docs.shownName(f.name))}</li>`).join('')}</ul></details>`;
 }
+/** Where the search words and tool results of this conversation go: the cloud line first, then the search line and the
+ *  tools allowed for this conversation. */
+const searchOn = (c) => tools.searchOn(c);
+const destHtml = (c) => `${cloudHtml(c)}${tools.destHtml(c)}`;
 
 /** An engine or a service that refuses a request may not like one of the options. */
-const refusal = (e) => (['chat_engine_refused', 'chat_service_refused'].includes(e.code) ? { ...e, next: [...(e.next || []), { key: 'chats.open_options', action: 'chat-options' }] } : e);
+const refusal = (e) => {
+  if (['chat_engine_refused', 'chat_service_refused'].includes(e.code)) return { ...e, next: [...(e.next || []), { key: 'chats.open_options', action: 'chat-options' }] };
+  const extra = e.code === 'chat_tools_refused' ? [{ key: 'chats.tools_off_retry', action: 'chat-tools-off-retry' }]
+    : e.code === 'chat_tools_space' ? [{ key: 'chats.choose_model', action: 'chat-models' }] : [];
+  return extra.length ? { ...e, next: [...(e.next || []), ...extra] } : e;
+};
 /** What stands between the conversation and the composer: why nothing can be sent, what went wrong, what is not saved yet. */
 function notesHtml(c) {
   const why = hindranceHtml(c);
@@ -459,6 +488,7 @@ function composerHtml(c) {
       <input type="file" id="chat-file" hidden multiple accept="${esc(ACCEPT)}">
       <button type="button" class="icon-btn" data-action="chat-attach" aria-label="${ta('chat.attach_a_file')}" title="${ta('chat.attach_a_file')}">${ico('attach')}</button>
       <span class="chat-part" id="chat-part-snippets">${snippets.buttonHtml()}</span>
+      <span class="chat-part" id="chat-part-tools">${tools.buttonHtml(c)}</span>
       <textarea class="input" id="chat-in" rows="2" placeholder="${esc(hint())}" aria-label="${ta('common.type_a_message')}">${esc(c.draft ?? '')}</textarea>
       <span class="chat-part" id="chat-part-send">${sendHtml(c)}</span>
     </div>
@@ -557,15 +587,18 @@ const parts = (c) => ({
   'chat-part-temporary': temporaryHtml(c),
   'chat-part-notes': notesHtml(c),
   'chat-part-cloud': cloudHtml(c),
+  'chat-part-dest': tools.destHtml(c),
   'chat-part-send': sendHtml(c),
   'chat-part-snippets': snippets.buttonHtml(),
+  'chat-part-tools': tools.buttonHtml(c),
   'chat-space': spaceHtml(c),
 });
 
 let drawnLanguage = null;
 export function render() {
   const c = S.chat;
-  if (running()) ensureCaps(); else { capsFor = null; caps = null; }
+  if (running()) ensureCaps(); else { capsFor = null; caps = null; tools.setCaps(null); }
+  tools.ensure();
   void chats.begin();
   targets.ensureService();
   void assistants.ensure();
@@ -586,6 +619,7 @@ export function render() {
         <div class="chat-list" id="chat-list" role="log" aria-live="polite" aria-label="${ta('chat.conversation')}">${canPatch() ? '' : threadHtml(c)}</div>
         ${part('notes')}
         ${part('cloud')}
+        ${part('dest')}
         ${composerHtml(c)}
       </section>
       <div class="chat-undos" id="chat-undos" role="status">${side.undosHtml()}</div>
@@ -595,11 +629,13 @@ export function render() {
     <div class="chat-menu chat-options" id="chat-options" popover role="dialog" tabindex="-1" aria-label="${ta('chats.options')}"></div>
     <div class="chat-menu chat-assistants" id="chat-assistants" popover role="dialog" tabindex="-1" aria-label="${ta('chats.assistants')}"></div>
     <div class="chat-menu chat-snippets" id="chat-snippets" popover></div>
+    <div class="chat-menu chat-tools" id="chat-tools" popover role="dialog" aria-label="${ta('chats.tools_title')}"></div>
     <p class="sr" role="status" id="chat-said"></p>`;
   });
   const l = $('#chat-list');
   shownView = null;
   if (l && canPatch()) draw();
+  tools.sync();
   for (const m of c.messages) delete m._new;
 }
 side.menuMore((cid) => (chats.isOpen(cid) && sendable(S.chat) && canCompact(S.chat) ? [['chat-compact', 'dedup', t('chat.compact')]] : []));
@@ -621,12 +657,15 @@ function draw() {
   library.drawAssistants();
   drawList(l);
   fillCovers(el());
+  tools.drawMenu();
+  tools.sync();
   // every message was on screen at that point: only a message pushed later rises in
   for (const m of c.messages) delete m._new;
 }
 
 export function update(what) {
   if (what !== 'chat' || !canPatch()) return render();
+  tools.sync();
   const c = S.chat, l = $('#chat-list');
   // Words of a reply that is on the page: patch it, and leave the rest alone. Everything else is a redraw.
   if (l && c.busy && !chats.news.any && shownView === c && nodes.get(c.messages.at(-1))?.parentNode === l) return soon();
@@ -662,7 +701,7 @@ function makeMessage(m, i) {
   nodes.set(m, node);
   drawnAs.set(node, null);
   const md = $('.md', node);
-  if (md) adoptBlocks(md, blocksOf(m).blocks);
+  if (md) adoptBlocks(md, shownBlocks(m).blocks);
   // The entrance class goes when its animation ends, or every later visit to the page would play it again.
   const bubble = bubbleOf(node);
   bubble.addEventListener('animationend', (e) => { if (e.target === bubble) bubble.classList.remove('enter'); });
@@ -679,7 +718,7 @@ function patchMessage(node, m, i) {
   }
   const think = $('.think-text', node), md = $('.md', node);
   if (think) patchText(think, m.thinking);
-  if (md) { const { blocks, stable } = blocksOf(m); patchBlocks(md, blocks, stable); }
+  if (md) { const { blocks, stable } = shownBlocks(m); patchBlocks(md, blocks, stable); }
 }
 
 const earlierHtml = (n) => `<div class="chat-earlier"><button type="button" class="btn btn-ghost sm" data-action="chats-earlier">${t('chats.show_earlier', { count: n })}</button></div>`;
@@ -1058,6 +1097,7 @@ export const actions = {
   ...snippets.actions,
   ...docs.actions,
   ...preview.actions,
+  ...tools.actions,
   async 'chat-doc-again'(b) {
     const c = S.chat, a = messageOf(b)?.attachments?.find((x) => x.hash === b.dataset.hash);
     if (!a) return;
@@ -1156,6 +1196,11 @@ export const actions = {
   'chat-retry': asks(() => chats.again(S.chat)),
   'chats-reload'() { return chats.load(S.chat); },
   'chat-compact': asks(() => chats.compact(S.chat)),
+  'chat-tools-off-retry': asks(async () => {
+    const c = S.chat;
+    if (c.tools?.search) await chats.setTools(c, { search: false, mcp: c.tools.mcp || [] });
+    return chats.again(c);
+  }),
   'chat-stop'() { chats.stop(S.chat); },
   async 'chat-suggest'(b) {
     const request = send(b.dataset.text, [], false);
@@ -1211,6 +1256,7 @@ export const actions = {
 
 export function onChange(e) {
   const box = e.target;
+  if (tools.onChange(e)) return;
   if (library.onChange(e) || docs.onChange(e) || !el()?.contains(box)) return;
   if (box.id === 'chat-file') {
     addFiles([...(box.files || [])], pickFor && inView(pickFor) ? pickFor : S.chat);
@@ -1239,6 +1285,7 @@ export function onInput(e) {
 }
 
 export function onKey(e) {
+  if (tools.onKey(e)) return;
   if (snippets.onKey(e)) return;
   side.onKey(e);
   picker.onKey(e);

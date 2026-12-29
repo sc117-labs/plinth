@@ -30,8 +30,10 @@ function backend({ running }) {
   const answers = {
     hardware_profile: { gpus: [] }, settings_get: settings, settings_set: settings, gateway_status: { listening: false },
     engine_list: [], engine_scan_list: { folders: [], env: [] }, library_list: [], logs_tail: [],
-    metrics_snapshot: { available: false }, update_status: { state: 'idle' }, chat_capabilities: { model: instance.name, vision: true },
+    metrics_snapshot: { available: false }, update_status: { state: 'idle' }, chat_capabilities: { model: instance.name, vision: true, tools: { supported: true, why: 'chat_template' } },
   };
+  // A proof may change what the backend would answer next (the model's template support, for one).
+  window.capAnswers = answers;
   Object.defineProperty(navigator, 'clipboard', { value: { writeText: async (text) => { if (!window.clipboardWorks) throw new Error('denied'); window.copied.push(text); } } });
   window.__TAURI__ = {
     core: { async invoke(cmd, args) {

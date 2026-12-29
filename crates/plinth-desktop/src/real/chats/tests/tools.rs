@@ -802,6 +802,130 @@ async fn a_local_engine_that_refuses_tools_also_says_chat_tools_refused() {
 }
 
 #[tokio::test]
+async fn changing_or_clearing_the_search_service_while_a_call_waits_fails_it_without_sending() {
+    let (mut rig, model, search) = (rig(), Server::new().await, Server::new().await);
+    rig.use_service(format!("http://{}", model.addr));
+    rig.search_key("brave", SEARCH_KEY).await;
+    rig.search_at(&format!("http://{}", search.addr));
+    let (id, version) = rig.create_tools(pick(None), true).await;
+    let t = rig.send(id, None, version, "q").await;
+    let mut conn = model.next().await;
+    conn.begin().await;
+    delta(&mut conn, json!({ "tool_calls": [{ "index": 0, "id": "c0", "function": { "name": "web_search", "arguments": "{\"query\":\"secret words\"}" } }] })).await;
+    finish(&mut conn, "tool_calls", None).await;
+    assert_eq!(rig.tool_event().await["call"]["status"], "awaiting");
+    // 确认框弹着时，用户把搜索服务从 Brave 换成博查：旧密钥删掉，这次调用不发出去
+    rig.save_search(Some("bocha"), Some("sk-made-up-bocha-key-0123456789"), false).await.unwrap();
+    allow(&rig, id, &t, 0, false).await;
+    assert_eq!(rig.tool_event().await["call"]["status"], "running");
+    let failed = rig.tool_event().await;
+    assert_eq!((&failed["call"]["status"], &failed["call"]["is_error"]), (&json!("failed"), &json!(true)));
+    let said = failed["call"]["result"].as_str().unwrap().to_string();
+    assert!(said.contains("api.search.brave.com") && said.contains("api.bocha.cn"), "{said}");
+    search.nobody_comes().await;
+    // 失败结果照常交给模型，模型可以继续回答
+    let mut conn = model.next().await;
+    let messages = conn.body["messages"].as_array().unwrap();
+    assert_eq!(messages[2], json!({ "role": "tool", "tool_call_id": "c0", "content": said }));
+    conn.begin().await;
+    delta(&mut conn, json!({ "content": "搜索设置改了。" })).await;
+    finish(&mut conn, "stop", None).await;
+    let done = rig.done(&t["request"]).await;
+    assert_eq!((&done["status"], &done["error"]), (&json!("done"), &Value::Null));
+    assert_eq!(cmds::get(&rig.app, id).await.unwrap()["messages"][1]["tools"][0]["status"], "failed");
+
+    // 同一家服务换了新密钥：可以用新密钥发，后面的调用也改用它
+    let (id_keep, version_keep) = rig.create_tools(pick(None), true).await;
+    let t_keep = rig.send(id_keep, None, version_keep, "q").await;
+    let mut conn = model.next().await;
+    conn.begin().await;
+    delta(&mut conn, json!({ "tool_calls": [{ "index": 0, "id": "c2", "function": { "name": "web_search", "arguments": "{\"query\":\"a\"}" } }] })).await;
+    finish(&mut conn, "tool_calls", None).await;
+    assert_eq!(rig.tool_event().await["call"]["status"], "awaiting");
+    let new_key = "sk-made-up-bocha-key-new-9876543210";
+    rig.save_search(Some("bocha"), Some(new_key), false).await.unwrap();
+    allow(&rig, id_keep, &t_keep, 0, false).await;
+    assert_eq!(rig.tool_event().await["call"]["status"], "running");
+    let sc = search.next().await;
+    assert!(sc.head.starts_with("POST /v1/web-search "), "{}", sc.head);
+    assert!(sc.head.to_ascii_lowercase().contains(&format!("authorization: bearer {}", new_key.to_ascii_lowercase())), "{}", sc.head);
+    sc.answer("200 OK", &json!({ "data": { "webPages": { "value": [{ "name": "标题", "url": "https://example.com/1", "snippet": "摘要" }] } } }).to_string()).await;
+    let done_keep = rig.tool_event().await;
+    assert_eq!((&done_keep["call"]["status"], &done_keep["call"]["is_error"]), (&json!("done"), &json!(false)));
+    let mut conn = model.next().await;
+    conn.begin().await;
+    delta(&mut conn, json!({ "content": "好。" })).await;
+    finish(&mut conn, "stop", None).await;
+    rig.done(&t_keep["request"]).await;
+
+    // 确认框弹着时清掉搜索服务：同样记为失败，不发请求
+    let (id2, version2) = rig.create_tools(pick(None), true).await;
+    let t2 = rig.send(id2, None, version2, "q").await;
+    let mut conn = model.next().await;
+    conn.begin().await;
+    delta(&mut conn, json!({ "tool_calls": [{ "index": 0, "id": "c1", "function": { "name": "web_search", "arguments": "{\"query\":\"x\"}" } }] })).await;
+    finish(&mut conn, "tool_calls", None).await;
+    assert_eq!(rig.tool_event().await["call"]["status"], "awaiting");
+    rig.save_search(None, None, true).await.unwrap();
+    allow(&rig, id2, &t2, 0, false).await;
+    assert_eq!(rig.tool_event().await["call"]["status"], "running");
+    let failed2 = rig.tool_event().await;
+    assert_eq!((&failed2["call"]["status"], &failed2["call"]["is_error"]), (&json!("failed"), &json!(true)));
+    assert!(failed2["call"]["result"].as_str().unwrap().contains("清除"), "{:?}", failed2);
+    search.nobody_comes().await;
+    let mut conn = model.next().await;
+    conn.begin().await;
+    delta(&mut conn, json!({ "content": "好。" })).await;
+    finish(&mut conn, "stop", None).await;
+    rig.done(&t2["request"]).await;
+}
+
+/// 带工具的本机 llama.cpp 连着“继续写”两次：继续写的回复的父消息也是助手回复，历史里不能留下末尾两条助手消息
+/// （llama.cpp 的 prefill 会报 “Cannot have 2 or more assistant messages at the end of the list.”），合成一条并带上思考。
+#[tokio::test]
+async fn continuing_twice_with_tools_keeps_one_assistant_prefill() {
+    let (mut rig, model, search) = (rig(), Server::new().await, Server::new().await);
+    rig.run_local(&model, "llama_cpp");
+    rig.search_key("brave", SEARCH_KEY).await;
+    rig.search_at(&format!("http://{}", search.addr));
+    let (id, version) = rig.create_tools(Some(Pick::Local {}), true).await;
+    let t = rig.send(id, None, version, "写一首诗").await;
+    let mut conn = model.next_local().await;
+    assert!(conn.body["tools"].is_array());
+    conn.begin().await;
+    delta(&mut conn, json!({ "reasoning_content": "想第一节", "content": "白日" })).await;
+    conn.end("length").await;
+    let done = rig.done(&t["request"]).await;
+    assert_eq!(done["finish_reason"], "length");
+
+    // 第一次继续写：prefill 是唯一的一条末尾助手消息，带它的思考
+    let t2 = rig.start(id, t["reply"].as_i64(), done["version"].as_i64().unwrap(), Op::Continue { content: "继续".into() }).await.unwrap();
+    let mut conn = model.next_local().await;
+    assert_eq!(conn.body["chat_template_kwargs"], json!({ "enable_thinking": false }));
+    let messages = conn.body["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    assert_eq!(messages[1], json!({ "role": "assistant", "content": "白日", "reasoning_content": "想第一节" }));
+    conn.begin().await;
+    delta(&mut conn, json!({ "reasoning_content": "想第二节", "content": "依山" })).await;
+    conn.end("length").await;
+    let done2 = rig.done(&t2["request"]).await;
+    assert_eq!(done2["finish_reason"], "length");
+
+    // 第二次继续写：两条连续的助手回复合成一条 prefill，否则 llama.cpp 会拒绝
+    let t3 = rig.start(id, t2["reply"].as_i64(), done2["version"].as_i64().unwrap(), Op::Continue { content: "继续".into() }).await.unwrap();
+    let mut conn = model.next_local().await;
+    assert_eq!(conn.body["chat_template_kwargs"], json!({ "enable_thinking": false }));
+    let messages = conn.body["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    assert_eq!(messages[1], json!({ "role": "assistant", "content": "白日依山", "reasoning_content": "想第一节想第二节" }));
+    conn.begin().await;
+    delta(&mut conn, json!({ "content": "尽" })).await;
+    finish(&mut conn, "stop", None).await;
+    let done3 = rig.done(&t3["request"]).await;
+    assert_eq!((&done3["status"], &done3["error"]), (&json!("done"), &Value::Null));
+}
+
+#[tokio::test]
 async fn a_plain_reply_in_a_tool_conversation_keeps_its_round_and_can_be_continued() {
     // 工具开着但模型没调工具：单轮回答，之后“继续写”仍按带工具的格式重建历史
     let (mut rig, model, search) = (rig(), Server::new().await, Server::new().await);
