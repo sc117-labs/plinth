@@ -44,7 +44,8 @@ pub async fn pi_component_install(handle: AppHandle, app: A<'_>) -> R<Value> {
     let root = app.library_root().await;
     // Same mirrors/proxy the engine installs use, from the saved settings.
     let options = InstallOptions::with_settings(&app.settings());
-    let (task, ctl) = app.register_task("pi")?;
+    // The running task is what the library move gate sees: a move refuses while this task is unfinished.
+    let (task, ctl) = begin_install_task(&app)?;
     let t = task.clone();
     tauri::async_runtime::spawn(async move {
         let _done = DoneOnDrop(ctl.clone());
@@ -99,13 +100,25 @@ pub async fn pi_component_install(handle: AppHandle, app: A<'_>) -> R<Value> {
     Ok(json!({ "task_id": task }))
 }
 
+fn begin_install_task(app: &Arc<App>) -> R<(String, Arc<TaskCtl>)> {
+    app.register_task("pi")
+}
+
 /// Remove the Pi component's own folder (`<library>/components/pi`) and nothing else, then answer
-/// the resulting status. Refuses to follow or delete a link/file at that path.
+/// the resulting status. Refuses to follow or delete a link/file at that path. Like the library's
+/// other removal commands this takes the library write gate before resolving the root and holds it
+/// through the blocking removal, so a concurrent Settings -> Storage library move cannot overlap.
 #[tauri::command]
 pub async fn pi_component_uninstall(app: A<'_>) -> R<Value> {
-    let app = app.inner().clone();
+    uninstall_inner(app.inner().clone()).await
+}
+
+async fn uninstall_inner(app: Arc<App>) -> R<Value> {
+    let _write = app.begin_write()?;
     let root = app.library_root().await;
     tokio::task::spawn_blocking(move || -> R<Value> {
+        // Keep the write guard alive until the blocking uninstall has finished.
+        let _write = _write;
         let lib = EngLibrary::new(root);
         let removed = pi_component::uninstall(&lib).map_err(|e| errors::from_engines(&e).plain())?;
         let status = status_value(&lib);
@@ -157,5 +170,51 @@ impl Progress for PiProgress {
 
     fn cancelled(&self) -> bool {
         self.ctl.cancelled.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pi_install_registers_a_task_that_the_library_move_gate_sees() {
+        let d = tempfile::tempdir().unwrap();
+        let app = Arc::new(App::for_test(d.path()));
+        let gate = app.begin_move().unwrap();
+        assert!(begin_install_task(&app).is_err(), "an install cannot start while the library moves");
+        drop(gate);
+        let (_task, ctl) = begin_install_task(&app).expect("install registers its task once the move ends");
+        let err = app.begin_move().err().expect("a running Pi install refuses the move");
+        assert!(err.contains("lib_move_writing"), "{err}");
+        ctl.done.store(true, Ordering::SeqCst);
+        assert!(app.begin_move().is_ok(), "once finished the move is free again");
+    }
+
+    #[tokio::test]
+    async fn pi_uninstall_holds_the_library_write_gate_and_refuses_during_a_move() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("lib");
+        let canary = root.join("components/pi/1.12.0/windows-x64/canary.txt");
+        std::fs::create_dir_all(canary.parent().unwrap()).unwrap();
+        std::fs::write(&canary, b"keep").unwrap();
+        let app = Arc::new(App::for_test(d.path()));
+        app.settings.lock().unwrap().active_library = Some(root.clone());
+
+        let gate = app.begin_move().unwrap();
+        let err = uninstall_inner(app.clone()).await.unwrap_err();
+        assert!(err.contains("lib_move_in_progress"), "uninstall is refused while the library moves: {err}");
+        assert_eq!(std::fs::read(&canary).unwrap(), b"keep", "a refused uninstall removed nothing");
+        drop(gate);
+
+        // Once the move ends the uninstall removes the component; its write guard is moved into the
+        // blocking closure and released only after removal returns, so a move cannot overlap it.
+        let out = uninstall_inner(app.clone()).await.unwrap();
+        assert_eq!(out["removed"], json!(true));
+        assert!(!root.join("components/pi").exists());
+        let write = app.begin_write().unwrap();
+        assert!(app.begin_move().is_err(), "a writer blocks a move");
+        drop(write);
+        assert!(app.begin_move().is_ok());
     }
 }
