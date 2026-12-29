@@ -175,7 +175,7 @@ function thinkHtml(m, i, shell) {
 /** `shell` leaves out the two parts that stream (the thinking and the answer): patchMessage puts those in place itself. */
 export function msgHtml(m, i, shell = false) {
   // _new is set once, when the message is pushed: the bubble rises as it arrives, and a streamed patch never re-enters.
-  const refused = (m.refused && m.role === 'user' ? `<p class="t-meta">${t('chats.refused')}</p>` : '')
+  const refused = (m.refused ? `<p class="t-meta">${t('chats.refused')}</p>` : '')
     + (chats.hasEdit(S.chat, m.id) ? `<p class="t-meta">${t('chats.unsent_edit')}</p>` : '');
   const live = m.done === false;
   const open = `<div class="msg ${m.role}${live ? ' live' : ''}${m._new ? ' enter' : ''}${m.refused ? ' refused' : ''}"${live ? ' aria-busy="true"' : ''}>`;
@@ -704,8 +704,9 @@ function entries(c) {
   }
   return out;
 }
-/** A refused reply has no words: the question carries the refusal, and the empty reply is not drawn as a bubble. */
-const hiddenRefusal = (m) => m.role === 'assistant' && m.refused;
+/** A refused reply has no words: the question carries the refusal, and the empty reply is not drawn as a bubble. A refused reply
+ *  with earlier versions keeps its entry (with the version navigation, and its refusal in words) so the earlier answer stays reachable. */
+const hiddenRefusal = (m) => m.role === 'assistant' && m.refused && !(m.siblings?.length > 1);
 /** The same as one string, for the tests that draw without a DOM. */
 const threadHtml = (c) => (c.messages.length ? c.messages.map((m, i) => hiddenRefusal(m) ? '' : replyHtml(m, i)).join('') : emptyHtml(c));
 

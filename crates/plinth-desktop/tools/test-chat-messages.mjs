@@ -608,6 +608,23 @@ test('a question that was refused can be edited, but not answered again', async 
   assert.equal($('.msg.refused').parentElement.querySelector('[data-action="chats-regenerate"]'), null, 'the refused question cannot be answered again');
 });
 
+test('a refused regenerated reply keeps the way back to the earlier answer and is not a blank bubble', async () => {
+  const c = await h.open([['q', 'good']]);
+  await act('chats-regenerate', button(1, 'chats-regenerate'));
+  fake.end(c.id, 'refused', { sent: false, error: { code: 'chat_vision_required', params: { model: 'm' } } });
+  h.flush();
+  await settle();
+  const row = $('#chat-list').children[1];
+  assert.ok(row.classList.contains('reply-block'));
+  assert.ok(row.querySelector('.msg.assistant.refused').textContent.includes('Not sent'));
+  assert.equal(row.querySelector('.msg.assistant.refused').textContent.includes('good'), false);
+  const steps = row.querySelectorAll('[data-action="chats-version"]');
+  assert.equal(steps.length, 2, 'the earlier answer is a version away');
+  assert.equal(steps[0].disabled, false);
+  await act('chats-version', steps[0]);
+  assert.deepEqual(h.texts(), ['q', 'good']);
+});
+
 test('a picture refused by a model that reads text only leaves no blank reply and keeps the draft and file', async () => {
   const picture = { kind: 'image', name: 'a.png', size: 3, mime: 'image/png', url: `data:image/png;base64,${btoa('PNG')}` };
   const c = await h.open([['q', 'a']]);
