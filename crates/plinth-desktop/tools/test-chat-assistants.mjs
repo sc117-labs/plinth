@@ -284,3 +284,49 @@ test('a model or an assistant that was picked by hand stays, whatever becomes th
   await h.say('hello');
   assert.deepEqual(wentOut(), ['r/m.gguf', ...C.slice(1)]);
 });
+
+
+test('two assistant choices keep Pi mode and workspace, and ordinary chat gets neither field', async () => {
+  const pi = await h.open([['q', 'a']], { settings: { params: {}, assistant: { id: 'plain', name: '' }, mode: 'pi', workspace: 'C:/synthetic/ws' } });
+  await act('assistant-use', button('t'));
+  await settle();
+  assert.deepEqual([pi.settings.mode, pi.settings.workspace, pi.settings.assistant.id], ['pi', 'C:/synthetic/ws', 't']);
+  await act('assistant-use', button('c'));
+  await settle();
+  assert.deepEqual([pi.settings.mode, pi.settings.workspace, pi.settings.assistant.id], ['pi', 'C:/synthetic/ws', 'c'], 'the second choice keeps mode/workspace too');
+  assert.deepEqual([fake.conversations.get(pi.id).settings.mode, fake.conversations.get(pi.id).settings.workspace], ['pi', 'C:/synthetic/ws']);
+
+  const ordinary = await h.open([['q', 'a']], { settings: { params: {}, assistant: { id: 'plain', name: '' } } });
+  await act('assistant-use', button('t'));
+  await settle();
+  for (const settings of [ordinary.settings, fake.conversations.get(ordinary.id).settings, chats.settingsOf(S.chat)]) {
+    assert.equal(Object.hasOwn(settings, 'mode'), false, JSON.stringify(settings));
+    assert.equal(Object.hasOwn(settings, 'workspace'), false, JSON.stringify(settings));
+  }
+  assert.equal(ordinary.settings.assistant.id, 't');
+});
+
+test('a conversation not created yet keeps mode and workspace chosen before two assistant choices', async () => {
+  await act('chats-new');
+  await chats.configure(S.chat, { ...chats.settingsOf(S.chat), mode: 'pi', workspace: 'C:/synthetic/ws' });
+  await settle();
+  await act('assistant-use', button('t'));
+  await act('assistant-use', button('c'));
+  assert.deepEqual([S.chat.settings.mode, S.chat.settings.workspace, S.chat.settings.assistant.id], ['pi', 'C:/synthetic/ws', 'c']);
+  await h.say('hello');
+  const created = h.calls('chats_create').at(-1).settings;
+  assert.deepEqual([created.mode, created.workspace, created.assistant.id], ['pi', 'C:/synthetic/ws', 'c']);
+  fake.end(S.chat.cid);
+});
+
+test('a new ordinary conversation choosing an assistant does not grow mode or workspace', async () => {
+  await act('chats-new');
+  await act('assistant-use', button('t'));
+  assert.equal(Object.hasOwn(S.chat.settings, 'mode'), false, JSON.stringify(S.chat.settings));
+  assert.equal(Object.hasOwn(S.chat.settings, 'workspace'), false, JSON.stringify(S.chat.settings));
+  await h.say('hello');
+  const created = h.calls('chats_create').at(-1).settings;
+  assert.equal(Object.hasOwn(created, 'mode'), false, JSON.stringify(created));
+  assert.equal(Object.hasOwn(created, 'workspace'), false, JSON.stringify(created));
+  fake.end(S.chat.cid);
+});

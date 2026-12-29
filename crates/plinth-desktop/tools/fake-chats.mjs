@@ -261,7 +261,13 @@ export class FakeChats {
   chats_rename({ id, title }) { return this.change(id, { title: title.split(/\s+/).join(' ').trim() }); }
   chats_pin({ id, pinned }) { return this.change(id, { pinned }); }
   chats_set_target({ id, target: asked }) { const target = this.picked(asked); return { ...this.change(id, { target }), target }; }
-  chats_set_settings({ id, settings }) { return this.change(id, { settings: structuredClone(settings) }); }
+  chats_set_settings({ id, settings }) {
+    const c = this.need(id), current = c.settings || {}, next = structuredClone(settings);
+    // As the real command: an assistant template (or an older page) omits mode/workspace, so the saved values stay.
+    if (!Object.hasOwn(settings, 'mode') && Object.hasOwn(current, 'mode')) next.mode = structuredClone(current.mode);
+    if (!Object.hasOwn(settings, 'workspace') && Object.hasOwn(current, 'workspace')) next.workspace = structuredClone(current.workspace);
+    return this.change(id, { settings: next });
+  }
   chats_assistants() { return { ...structuredClone(this.library), damaged: this.damaged }; }
   chats_save_assistants(all) {
     const next = structuredClone(all);

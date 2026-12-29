@@ -486,7 +486,12 @@ export function configure(v, settings) {
 export async function assist(v, a) {
   const before = settingsOf(v), prompt = before.system_prompt?.trim();
   assistants.remember(a.id);
-  const own = assistants.templateOf(a), done = await configure(v, own);
+  const own = assistants.templateOf(a);
+  // Choosing an assistant changes only the assistant's fields; the executor mode and workspace already chosen for this
+  // conversation stay (and are not added to ordinary conversations that never had them).
+  if (Object.hasOwn(before, 'mode')) own.mode = before.mode;
+  if (Object.hasOwn(before, 'workspace')) own.workspace = before.workspace;
+  const done = await configure(v, own);
   if (v.kept !== own || !prompt || assistants.lib.assistants.some((x) => x.system_prompt?.trim() === prompt)) return done;
   const entry = { key: `s${++swaps}`, options: v, text: () => t('chats.assistant_chosen', { name: assistants.nameOf(a) }), undo: () => once(entry, async () => { if (!v.gone && !await configure(v, before)) throw Object.assign(new Error(), v.settingsError); }) };
   offer(entry, 10_000);
