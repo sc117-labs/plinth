@@ -227,7 +227,7 @@ async fn run(
                     "select" | "input" | "editor" => json!({ "type": "extension_ui_response", "id": id, "cancelled": true }),
                     _ => continue,
                 };
-                let _ = process.send(answer).await;
+                let _ = tokio::time::timeout(Duration::from_millis(500), process.send(answer)).await;
             }
             "message_start" if value["message"]["role"] == "assistant" && !stopping => {
                 let round = rounds.len() as i64;
