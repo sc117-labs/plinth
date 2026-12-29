@@ -277,12 +277,17 @@ impl ReplyUsage {
         }
     }
 
+    /// The prompt and total of one request, not the sums of a whole reply over several tool rounds.
+    pub(super) fn counts(&self, completion: Option<u64>) -> (Option<u64>, Option<u64>) {
+        (self.prompt, self.total.or_else(|| self.prompt?.checked_add(completion?)))
+    }
+
     pub(super) fn finish(&self, event: &mut Value, completion: Option<u64>, ttft_ms: Option<f64>) {
-        let total = self.total.or_else(|| self.prompt?.checked_add(completion?));
+        let (prompt, total) = self.counts(completion);
         event["ttft_ms"] = json!(self.first_ms.or(ttft_ms));
         event["ttft_source"] = json!(self.first_ms.map(|_| "engine").or(ttft_ms.map(|_| "desktop")));
         event["speed_source"] = json!(if self.decode.is_some() { Some("engine") } else if ttft_ms.is_some() { Some("desktop") } else { None });
-        event["prompt_tokens"] = json!(self.prompt);
+        event["prompt_tokens"] = json!(prompt);
         event["completion_tokens"] = json!(completion);
         event["total_tokens"] = json!(total);
         event["tokens_estimated"] = json!(completion.is_none());

@@ -280,3 +280,22 @@ test('a list that arrives before the conversation it has is read is taken as wel
   await settle();
   assert.deepEqual(chats.settingsOf(S.chat), mine);
 });
+
+test('the context line and warning count the last tool round, while the reply figures keep the totals', async () => {
+  const prev = S.instance;
+  try {
+    S.instance = { ...prev, ctx: 2048 };
+    const usage = { prompt_tokens: 1900, total_tokens: 2035, completion_tokens: 135, last_prompt_tokens: 900, last_total_tokens: 928 };
+    const c = fake.seed({ title: 'T', turns: [['q', 'a', { usage }]], target: { kind: 'local', model: 'r/m.gguf', instance_alias: 'm' } });
+    await chats.open(c.id);
+    await settle();
+    const space = $('#chat-space').textContent;
+    assert.ok(space.includes('928'), space);
+    assert.ok(space.includes('1120'), space);
+    assert.equal(space.includes('2035') || space.includes('2,035'), false, space);
+    assert.equal(space.includes('The next turn may not fit.'), false, space);
+    const figures = $('.reply-stats').textContent;
+    assert.ok(figures.includes('2035'), figures);
+    assert.ok(figures.includes('135'), figures);
+  } finally { S.instance = prev; }
+});

@@ -121,3 +121,31 @@ test('a partial count of the same model keeps the warning and does not set the r
   assert.deepEqual([byteLength('中'), byteLength('abc')], [3, 3]);
   assert.deepEqual([summaryBeyond(SUMMARY_LONGEST, 37), summaryBeyond(SUMMARY_LONGEST + 1, 37), summaryBeyond(66000, 70000)], [false, true, false]);
 });
+
+test('a partial prompt with a completion-inflated total still falls back to the previous count and the estimate', () => {
+  // window 2048: the previous complete reply counted 1755, the next reports prompt 10 / total 150 (a partial prompt with completion tokens)
+  const messages = [
+    { role: 'user', content: '中'.repeat(1000) },
+    { role: 'assistant', content: 'a', stats: { prompt_tokens: 1016, total_tokens: 1755 } },
+    { role: 'user', content: 'b'.repeat(300) },
+    { role: 'assistant', content: 'c'.repeat(144), stats: { prompt_tokens: 10, total_tokens: 150 } },
+  ];
+  assert.deepEqual(context(messages, 2048), { used: 1935, max: 2048, left: 113, estimated: true, warn: true });
+  // even without an earlier count, a partial prompt does not let its inflated total stand in for the context
+  const only = messages.slice(2);
+  assert.deepEqual(context(only, 2048), { used: 180, max: 2048, left: 1868, estimated: true, warn: false });
+});
+
+test('a tool reply uses its last round for the context and warnings while the reply keeps its totals', () => {
+  const stats = { prompt_tokens: 1900, total_tokens: 2035, completion_tokens: 135, last_prompt_tokens: 900, last_total_tokens: 928 };
+  const messages = [{ role: 'user', content: 'q' }, { role: 'assistant', content: 'a'.repeat(84), stats }];
+  assert.deepEqual(context(messages, 2048), { used: 928, max: 2048, left: 1120, estimated: false, warn: false });
+  // the summed counts alone would show 13 left and warn
+  const sums = [{ role: 'user', content: 'q' }, { role: 'assistant', content: 'a'.repeat(84), stats: { prompt_tokens: 1900, total_tokens: 2035, completion_tokens: 135 } }];
+  assert.deepEqual(context(sums, 2048), { used: 2035, max: 2048, left: 13, estimated: false, warn: true });
+  // thinking is not in the next request: the last round's prompt plus the words is used, not the summed prompt
+  const thinking = [{ role: 'user', content: 'q' }, { role: 'assistant', content: 'a', thinking: 'hm', stats }];
+  const t = context(thinking, 2048);
+  assert.equal(t.used, 900 + 16 + 1);
+  assert.equal(t.warn, false);
+});

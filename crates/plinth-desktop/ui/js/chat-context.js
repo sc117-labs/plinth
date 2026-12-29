@@ -23,7 +23,9 @@ const replySpace = limit => Math.min(256, Math.floor(limit / 6));
 
 // The retained reply still owns its original footer, but its request included
 // the discarded prefix. The next reply belongs to the compacted transcript.
-const counted = (m, field) => !m.beforeCompaction && valid(m.stats?.[field]);
+// A reply with tool rounds stores the last round's counts beside the reply's totals, for the context that follows it.
+const stat = (m, field) => m.stats?.[`last_${field}`] ?? m.stats?.[field];
+const counted = (m, field) => !m.beforeCompaction && valid(stat(m, field));
 // A text file is known here only by its bytes. Three are a token, in English and in Chinese. One that is only kept is not
 // sent, and one that was read in parts is in no later request.
 const sized = m => size(m.content) + (m.attachments || []).reduce((n, a) => n + (/;\s*plinth=kept\b/i.test(a.mime) ? 0 : a.size || 0), 0);
@@ -41,8 +43,8 @@ const plausible = (tokens, all) => tokens * 30 >= all;
 function scaleOf(messages) {
   let text = 0, all = 0, scale = 1;
   for (const m of messages) {
-    if (counted(m, 'prompt_tokens') && text >= 600 && plausible(m.stats.prompt_tokens, all)) {
-      scale = Math.min(3, m.stats.prompt_tokens * 3 / all);
+    if (counted(m, 'prompt_tokens') && text >= 600 && plausible(stat(m, 'prompt_tokens'), all)) {
+      scale = Math.min(3, stat(m, 'prompt_tokens') * 3 / all);
     }
     if (picture(m)) break;
     text += sized(m);
@@ -59,8 +61,11 @@ export function context(messages, limit, draft = '') {
   let at = -1, whole = false, all = 0, pictured = false;
   for (let i = 0; i < messages.length; i++) {
     const m = messages[i];
-    const trusted = (field) => counted(m, field) && (pictured || plausible(m.stats[field], all));
-    const prompt = trusted('prompt_tokens'), total = trusted('total_tokens');
+    // A partial prompt makes the whole count partial: its total may include completion tokens and must not pass the check.
+    const hasPrompt = counted(m, 'prompt_tokens');
+    const prompt = hasPrompt && (pictured || plausible(stat(m, 'prompt_tokens'), all));
+    const partial = hasPrompt && !prompt;
+    const total = !partial && counted(m, 'total_tokens') && (pictured || plausible(stat(m, 'total_tokens'), all));
     if (prompt || total) {
       at = i;
       whole = total && !(m.thinking && prompt);
@@ -69,7 +74,7 @@ export function context(messages, limit, draft = '') {
     else if (!pictured) all += 48 + sized(m);
   }
   const last = messages[at], rest = messages.slice(whole ? at + 1 : Math.max(0, at)), known = messages.length && !rest.some(picture);
-  const used = known ? (!last ? 0 : whole ? last.stats.total_tokens : last.stats.prompt_tokens) + cost(rest, scale) : null;
+  const used = known ? (!last ? 0 : whole ? stat(last, 'total_tokens') : stat(last, 'prompt_tokens')) + cost(rest, scale) : null;
   const max = valid(limit) ? limit : null;
   const left = max && used != null ? Math.max(0, max - used) : null;
   return { used, max, left, estimated: used != null && rest.length > 0, warn: left != null && left < replySpace(max) + 80 + tokens(draft, scale) };

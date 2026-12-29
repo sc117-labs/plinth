@@ -373,6 +373,7 @@ pub(super) async fn start(app: &Arc<App>, page: Page, turn: Ask) -> Result<Value
         search_dest,
         imported: imported_ids,
         total_usage: ReplyUsage::default(),
+        last_counts: (None, None),
         completion_total: None,
         rounds_done: 0,
         round: 0,
@@ -599,6 +600,8 @@ struct Reply {
     imported: HashSet<MessageId>,
     /// The figures over all model requests of this reply.
     total_usage: ReplyUsage,
+    /// The prompt and total of its last round (the context that remains after it).
+    last_counts: (Option<u64>, Option<u64>),
     completion_total: Option<u64>,
     rounds_done: usize,
     /// The current model request.
@@ -669,6 +672,7 @@ impl Reply {
 
     fn close_round(&mut self) {
         let usage = std::mem::take(&mut self.usage);
+        self.last_counts = usage.counts(self.completion);
         self.total_usage.merge(&usage, self.rounds_done == 0);
         if let Some(done) = self.completion.take() {
             self.completion_total = Some(self.completion_total.unwrap_or(0).saturating_add(done));
@@ -1368,6 +1372,14 @@ impl Reply {
             v["vram_mb"] = json!(inst.vram_mb);
         }
         self.total_usage.finish(&mut v, self.completion_total, self.clock.first_after(self.started));
+        if self.rounds_done > 1 {
+            // The figures under the reply stay sums over every round; the context line and its warning use the last round.
+            let (last_prompt, last_total) = self.last_counts;
+            if last_prompt.is_some() || last_total.is_some() {
+                v["last_prompt_tokens"] = json!(last_prompt);
+                v["last_total_tokens"] = json!(last_total);
+            }
+        }
         if !self.tools.is_empty() {
             // 带工具的回复：decode_tps/tok_s 用总生成 token 除以生成时钟，不含等确认和跑工具的时间。
             v["tok_s"] = json!(speed);

@@ -333,5 +333,15 @@
   "answers": [["n",40]],
   "expect": { "summary": {"bytes":40,"sha256":"527ccc3e4ef98ed00c754fc1e6802e41e5fcd15503e1d26b92a03bd85f147f9e"}, "requests": [
    {"pass":1,"part":1,"parts":1,"bytes":3020,"sha256":"94281465723a31892256f1fc47e807ceda3478fd53c7dccce41a6f4b6b817fd4"}] }
+ },
+ {
+  "name": "a tool reply's last round sets the rate",
+  "messages": [["user","中",1000],["assistant","a",1,{"prompt_tokens":1900,"total_tokens":2035,"last_prompt_tokens":900,"last_total_tokens":928}],["user","recent",1],["assistant","answer",1]],
+  "limit": 1024,
+  "draft": 0,
+  "answers": [["n",40]],
+  "expect": { "summary": {"bytes":81,"sha256":"b0f99dd4b08370842eeb96b9e5bb9ebcf1f8e15c01e3117304c7da265ebe9d21"}, "requests": [
+   {"pass":1,"part":1,"parts":2,"bytes":2082,"sha256":"4a7ae77cd6cd657018e15c54de43220bffae2dd485e4c7e42b28927db4c35d14"},
+   {"pass":1,"part":2,"parts":2,"bytes":938,"sha256":"191490a4e4db7c3824ff4e64fffcc4bcc11887cbb2dbf301d7afe428faf746a5"}] }
  }
 ]

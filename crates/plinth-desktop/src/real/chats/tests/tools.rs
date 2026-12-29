@@ -134,12 +134,15 @@ async fn a_tool_round_confirms_runs_search_and_returns_the_result_to_the_model()
     assert_eq!(done["status"], "done");
     assert_eq!(done["error"], Value::Null);
     assert_eq!((&done["prompt_tokens"], &done["completion_tokens"], &done["total_tokens"]), (&json!(30), &json!(8), &json!(38)));
+    assert_eq!((&done["last_prompt_tokens"], &done["last_total_tokens"]), (&json!(20), &json!(25)), "the last round's counts are beside the sums");
     assert_eq!(done["tokens"], 8);
     assert_eq!(done["decode_tps"], done["tok_s"], "带工具的回复：总生成 token 除以生成时钟");
 
     let c = cmds::get(&rig.app, id).await.unwrap();
     let reply = &c["messages"][1];
     assert_eq!((&reply["content"], &reply["thinking"], &reply["status"]), (&json!("我先查一下。根据搜索，有新闻。"), &json!("先搜索整理一下"), &json!("done")));
+    assert_eq!((&reply["usage"]["prompt_tokens"], &reply["usage"]["total_tokens"]), (&json!(30), &json!(38)), "the reply's figures stay sums over all rounds");
+    assert_eq!((&reply["usage"]["last_prompt_tokens"], &reply["usage"]["last_total_tokens"]), (&json!(20), &json!(25)), "the context line uses the last round");
     let tool = &reply["tools"][0];
     assert_eq!((&tool["status"], &tool["is_error"], &tool["result"]), (&json!("done"), &json!(false), &json!(result)));
     assert!(tool.get("extra").is_none());
