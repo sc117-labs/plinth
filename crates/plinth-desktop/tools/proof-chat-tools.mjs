@@ -129,6 +129,7 @@ const USAGE = { ttft_ms: 84.2, total_tokens: 512, completion_tokens: 431, prefil
   const savedCall = await page.evaluate(() => fake.calls.filter(([c]) => c === 'chats_tools_save_search').at(-1)[1]);
   ok(savedCall.provider === 'brave' && savedCall.key === KEY, 'the key goes to the backend only');
   ok(await page.evaluate((key) => !document.body.innerHTML.includes(key), KEY), 'the key is not in the page');
+  ok(await page.evaluate(() => (document.querySelector('#chat-search-key')?.value || '') === ''), 'the key field is empty again after saving');
   await page.evaluate(() => fake.calls.length = 0);
 
   // the menu now lets search be turned on; settings show the key as saved without its value
@@ -144,8 +145,11 @@ const USAGE = { ttft_ms: 84.2, total_tokens: 512, completion_tokens: 431, prefil
   await shot(`search-settings-${l}-light`);
   await u.theme('dark');
   await shot(`search-settings-${l}-dark`);
+  await u.theme('light');
+  await page.fill('#chat-search-key', 'BSA-typed-before-dismissing-0001');
   await page.keyboard.press('Escape');
   await page.waitForFunction(() => !document.querySelector('#dlg-chat-search')?.open);
+  ok(await page.evaluate(() => (document.querySelector('#chat-search-key')?.value || '') === ''), 'a key typed and then dismissed with Escape is cleared');
   await u.theme('light');
 
   // turn search on from the menu

@@ -179,6 +179,9 @@ async function alone(v, run, wait = false) {
     if (v.loading) await ready(v);
     if (v.choosing && !await v.choosing) return false; // it would go where it was not meant to go
     await v.configuring;
+    // a tool choice that is still being saved must be saved before the next turn begins: the backend reads the saved
+    // choice when the turn starts, and what the page shows is what must go out
+    await v.toolSave;
     if (v.loadError && !wait && !v.gone) { await load(v); if (v.loadError) return false; }
     return await run();
   } finally {
@@ -694,18 +697,30 @@ export async function setTools(v, tools) {
   changed();
   if (v.cid == null) return true;
   v.toolsSaving = (v.toolsSaving || 0) + 1;
+  // Saves are chained in order, and turn-starting actions (`alone`) wait for the chain: sending right after a toggle
+  // must not start a turn with the choice the backend saved before it.
+  const prev = v.toolSave || Promise.resolve();
+  const mine = (async () => {
+    await prev;
+    try {
+      const res = await api.chatsSetTools({ id: v.cid, tools: next });
+      known(v, res.version);
+      if (v.tools === next && res.tools) v.tools = { search: !!res.tools.search, mcp: [...(res.tools.mcp || [])] };
+      return true;
+    } catch (e) {
+      if (v.tools === next) v.tools = before;
+      v.error = coded(e);
+      return false;
+    } finally {
+      v.toolsSaving = Math.max(0, (v.toolsSaving || 1) - 1);
+      changed();
+    }
+  })();
+  v.toolSave = mine;
   try {
-    const res = await api.chatsSetTools({ id: v.cid, tools: next });
-    known(v, res.version);
-    if (v.tools === next && res.tools) v.tools = { search: !!res.tools.search, mcp: [...(res.tools.mcp || [])] };
-    return true;
-  } catch (e) {
-    if (v.tools === next) v.tools = before;
-    v.error = coded(e);
-    return false;
+    return await mine;
   } finally {
-    v.toolsSaving = Math.max(0, (v.toolsSaving || 1) - 1);
-    changed();
+    if (v.toolSave === mine) v.toolSave = null;
   }
 }
 

@@ -348,6 +348,9 @@ function paintSearch() {
 }
 
 function closeSearch() {
+  const field = $('#chat-search-key');
+  if (field) field.value = '';
+  searchForm.error = null;
   hideDialog($('#dlg-chat-search'));
 }
 
@@ -382,6 +385,8 @@ async function saveSearch() {
     lib.error = null;
     searchForm.busy = false;
     searchForm.error = null;
+    const field = $('#chat-search-key');
+    if (field) field.value = '';
     closeSearch();
     toast(t('chats.search_saved'));
     if (S.chat.cid != null) void chats.load(S.chat);
@@ -463,8 +468,13 @@ export function onKey(e) {
 // Escape, the backdrop and the close button all end in a close: a dialog closed without an answer is a refusal.
 if (typeof document !== 'undefined') {
   document.addEventListener('close', (e) => {
-    if (e.target?.id !== 'dlg-chat-tool') return;
-    if (pending) void decide(false);
+    if (e.target?.id === 'dlg-chat-tool') { if (pending) void decide(false); return; }
+    if (e.target?.id === 'dlg-chat-search') {
+      // the key field is cleared also when the dialog was dismissed with Escape or the backdrop
+      const field = $('#chat-search-key');
+      if (field) field.value = '';
+      searchForm.error = null;
+    }
   }, true);
   document.addEventListener('toggle', (e) => {
     if (e.target?.id === 'chat-tools' && e.newState === 'closed') $('#chat-tools-button')?.setAttribute('aria-expanded', 'false');

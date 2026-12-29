@@ -40,6 +40,7 @@ test('the tools menu: no key means search cannot be turned on, and the settings 
   globalThis.document.querySelector('#chat-search-key').value = KEY;
   await h.act('chat-search-save');
   assert.deepEqual(h.calls('chats_tools_save_search').at(-1), { provider: 'brave', key: KEY });
+  assert.equal(globalThis.document.querySelector('#chat-search-key')?.value || '', '', 'the key field is empty again after saving');
   assert.equal(h.fake.search.provider, 'brave');
   assert.ok(!JSON.stringify(h.S.chat).includes(KEY), 'the key is not on the view');
   assert.ok(!globalThis.document.querySelector('#dlg-chat-search')?.innerHTML.includes(KEY), 'nor in the dialog');
@@ -315,4 +316,36 @@ test('a tool card is placed where the model made the call, between the Markdown 
   // the card at 2 lies inside the first paragraph; the one at the start of the second paragraph comes before it
   assert.deepEqual(order.map((x) => (x.includes('chat-tool') ? 'card' : x)), ['P', 'card', 'card', 'P']);
   assert.ok(globalThis.document.querySelectorAll('#chat-list .chat-tool').length === 2);
+});
+
+test('closing the search settings clears a typed key, and a typed key is cleared on save', async () => {
+  const h = await chatPage();
+  await h.open([], { tools: { search: false, mcp: [] } });
+  await h.act('chat-search-settings');
+  globalThis.document.querySelector('#chat-search-key').value = 'BSA-typed-then-cancelled-123456';
+  await h.act('chat-search-close');
+  assert.equal(globalThis.document.querySelector('#chat-search-key')?.value || '', '', 'a cancelled key is not kept in the hidden dialog');
+  await h.act('chat-search-settings');
+  globalThis.document.querySelector('#chat-search-key').value = 'BSA-typed-then-saved-1234567890';
+  await h.act('chat-search-save');
+  assert.equal(globalThis.document.querySelector('#chat-search-key')?.value || '', '', 'a saved key is cleared from the field');
+});
+
+test('a turn waits for a tool choice that is still being saved', async () => {
+  const h = await chatPage();
+  const c = await h.open([['q', 'a']], { tools: { search: true, mcp: [] } });
+  let open;
+  const gate = new Promise((r) => { open = r; });
+  h.fake.hold.chats_set_tools = gate;
+  const saving = h.chats.setTools(h.S.chat, { search: false, mcp: [] });
+  h.type('next');
+  const sending = h.chat.actions['chat-send'](h.$('#chat-send'));
+  await h.settle();
+  assert.equal(h.calls('chats_send').length, 0, 'nothing is sent while the tool choice is being saved');
+  assert.equal(h.calls('chats_set_tools').length, 1);
+  open();
+  await Promise.all([saving, sending]);
+  await h.settle();
+  assert.equal(h.calls('chats_send').length, 1, 'the turn starts once the choice is saved');
+  assert.equal(h.fake.conversations.get(c.id).tools.search, false, 'the backend has the choice the page showed');
 });
