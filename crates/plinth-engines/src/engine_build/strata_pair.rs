@@ -77,18 +77,18 @@ fn record(a: &Activation, backend: Backend, created_at: String) -> Result<Engine
     let windows = engine.key.track.platform.as_deref() == Some("windows-x86_64");
     let python = ctl.root.join(if windows { "python/python.exe" } else { "python/bin/python" });
     let exe = engine.root.join(&engine.entry);
-    let bundle = ctl.root.join("BUNDLE.json");
+    let metadata = crate::control::release_json_path(&ctl.root);
     let mut components = BTreeMap::from([
         ("python".into(), text(&python)?),
         ("control_dir".into(), text(&ctl.root)?),
-        ("release_json".into(), text(&bundle)?),
+        ("release_json".into(), text(&metadata)?),
     ]);
     let mut files = BTreeMap::new();
     for (role, path) in [
         ("entry", exe.clone()),
         ("manifest", engine.root.join("engine-component.json")),
         ("python", python),
-        ("bundle", bundle),
+        ("bundle", metadata),
         ("control", ctl.root.join(&ctl.entry)),
         ("server", ctl.root.join("serve/server.py")),
     ] {
@@ -402,20 +402,20 @@ pub(crate) fn installed_registered(dir: &Path) -> Result<InstalledBuild> {
     } else {
         "python/bin/python"
     });
-    let bundle = control_root.join("BUNDLE.json");
+    let metadata = crate::control::release_json_path(&control_root);
     let control_entry = control_root.join("strata.py");
     let server = control_root.join("serve/server.py");
     let gguf = engine_root.join(if windows { "strata.exe" } else { "strata" });
     let mut components = BTreeMap::from([
         ("python".to_string(), text(&python)?),
         ("control_dir".to_string(), text(&control_root)?),
-        ("release_json".to_string(), text(&bundle)?),
+        ("release_json".to_string(), text(&metadata)?),
     ]);
     let mut expected_files = BTreeMap::from([
         ("entry".to_string(), identity(&exe_path)?),
         ("manifest".to_string(), identity(&manifest_path)?),
         ("python".to_string(), identity(&python)?),
-        ("bundle".to_string(), identity(&bundle)?),
+        ("bundle".to_string(), identity(&metadata)?),
         ("control".to_string(), identity(&control_entry)?),
         ("server".to_string(), identity(&server)?),
     ]);
@@ -427,17 +427,25 @@ pub(crate) fn installed_registered(dir: &Path) -> Result<InstalledBuild> {
         pair.files == expected_files,
         "Strata pair file identities differ from the installed packages",
     )?;
-    let bundle_json: serde_json::Value = serde_json::from_slice(&fs::read(&bundle)?)?;
-    ensure(
-        bundle_json.get("component").and_then(|v| v.as_str()) == Some("strata-control")
-            && bundle_json.get("version").and_then(|v| v.as_str())
-                == Some(control_key.version.as_str())
-            && bundle_json
-                .get("platform")
-                .and_then(|v| v.as_str())
-                .is_none_or(|value| value == platform),
-        "paired Control manifest differs from its package",
-    )?;
+    if metadata.file_name().is_some_and(|n| n == "BUNDLE.json") {
+        let bundle_json: serde_json::Value = serde_json::from_slice(&fs::read(&metadata)?)?;
+        ensure(
+            bundle_json.get("component").and_then(|v| v.as_str()) == Some("strata-control")
+                && bundle_json.get("version").and_then(|v| v.as_str())
+                    == Some(control_key.version.as_str())
+                && bundle_json
+                    .get("platform")
+                    .and_then(|v| v.as_str())
+                    .is_none_or(|value| value == platform),
+            "paired Control manifest differs from its package",
+        )?;
+    } else {
+        ensure(
+            crate::control::control_version_from_release(&metadata).as_deref()
+                == Some(control_key.version.as_str()),
+            "paired Control manifest differs from its package",
+        )?;
+    }
     let expected = EngineJson {
         engine: EngineId::Strata,
         version: engine_key.version.clone(),

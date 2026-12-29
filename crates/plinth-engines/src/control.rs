@@ -109,9 +109,72 @@ fn newest_bundle(base: &Path) -> Vec<PathBuf> {
     found.pop().map(|(_, p)| p).into_iter().collect()
 }
 
+/// The plain-text version in a 0.1.95+ root `VERSION` file: surrounding whitespace (including the trailing newline
+/// upstream writes) is ignored, and the file must hold exactly one comparable version token such as `0.1.96`.
+/// Empty, multi-token or non-version content is unusable rather than guessed at.
+pub fn parse_version_file_text(text: &str) -> Option<String> {
+    let version = text.trim();
+    if version.is_empty()
+        || version.split_whitespace().count() != 1
+        || !version.starts_with(|c: char| c.is_ascii_digit())
+        || crate::update::issues::compare_versions(version, version).is_none()
+    {
+        return None;
+    }
+    Some(version.to_string())
+}
+
+/// Reads a 0.1.95+ root `VERSION` file.
+fn version_from_file(path: &Path) -> Option<String> {
+    parse_version_file_text(&std::fs::read_to_string(path).ok()?)
+}
+
+fn is_version_file(path: &Path) -> bool {
+    path.file_name().is_some_and(|n| n == "VERSION")
+}
+
+/// The file `release_json` names, or, when a caller asks for the legacy `BUNDLE.json` and it is absent, the root
+/// `VERSION` beside it (0.1.95+). An existing `BUNDLE.json` always wins, even when its content is unreadable.
+fn existing_release_file(release_json: &Path) -> Option<PathBuf> {
+    match std::fs::symlink_metadata(release_json) {
+        Ok(_) => return Some(release_json.to_path_buf()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+    if release_json.file_name().is_some_and(|n| n == "BUNDLE.json") {
+        let version = release_json.with_file_name("VERSION");
+        if std::fs::symlink_metadata(&version).is_ok() {
+            return Some(version);
+        }
+    }
+    None
+}
+
+/// The Control bundle metadata file: legacy `BUNDLE.json` (0.1.94 and older) when present, otherwise the root
+/// `VERSION` file (0.1.95 and newer). `COMMIT`, when present, is not required.
+pub fn control_version_file(control_dir: &Path) -> Option<PathBuf> {
+    ["BUNDLE.json", "VERSION"].into_iter().map(|name| control_dir.join(name)).find(|p| std::fs::symlink_metadata(p).is_ok())
+}
+
+/// The Control version named by a Control folder, preferring `BUNDLE.json` and falling back to root `VERSION`.
+pub fn control_version_from_dir(control_dir: &Path) -> Option<String> {
+    control_version_file(control_dir).and_then(|p| control_version_from_release(&p))
+}
+
+/// The file recorded as a build's `components["release_json"]`: `BUNDLE.json` for legacy bundles, root `VERSION`
+/// for 0.1.95+ bundles (whose text holds the Control version). `COMMIT` is not required.
+pub fn release_json_path(control_dir: &Path) -> PathBuf {
+    control_version_file(control_dir).unwrap_or_else(|| control_dir.join("BUNDLE.json"))
+}
+
 /// `(product_version, control_version)` from the release file next to the control folder.
 pub fn release_versions(release_json: &Path) -> Option<(String, String)> {
-    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(release_json).ok()?).ok()?;
+    let path = existing_release_file(release_json)?;
+    if is_version_file(&path) {
+        // 0.1.95+ bundles name the Control version in plain `VERSION` instead of `BUNDLE.json`.
+        return version_from_file(&path).map(|v| (v, String::new()));
+    }
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
     if let Some(p) = v.get("product_version").and_then(|x| x.as_str()) {
         return Some((p.to_string(), v.get("control_version").and_then(|x| x.as_str()).unwrap_or("").to_string()));
     }
@@ -119,15 +182,20 @@ pub fn release_versions(release_json: &Path) -> Option<(String, String)> {
     (v.get("component")?.as_str()? == "strata-control").then(|| (v.get("version").and_then(|x| x.as_str()).unwrap_or("").to_string(), String::new())).filter(|(p, _)| !p.is_empty())
 }
 
-/// The Control's own version from a release file: `control_version` in a checkout's `docs/data/release.json`, or
-/// `version` in the `BUNDLE.json` a release bundle carries. This is the version the upstream engine manifest's
-/// `min_runtime` is compared against (never the app/product version).
+/// The Control's own version from a release file: `control_version` in a checkout's `docs/data/release.json`,
+/// `version` in the `BUNDLE.json` a legacy release bundle carries, or the text of the root `VERSION` file a 0.1.95+
+/// bundle carries. This is the version the upstream engine manifest's `min_runtime` is compared against (never the
+/// app/product version).
 pub fn control_version_from_release(release_json: &Path) -> Option<String> {
-    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(release_json).ok()?).ok()?;
+    let path = existing_release_file(release_json)?;
+    if is_version_file(&path) {
+        return version_from_file(&path);
+    }
+    let v: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).ok()?).ok()?;
     if let Some(c) = v.get("control_version").and_then(|x| x.as_str()).filter(|s| !s.trim().is_empty()) {
         return Some(c.to_string());
     }
-    let is_bundle = release_json.file_name().is_some_and(|n| n == "BUNDLE.json")
+    let is_bundle = path.file_name().is_some_and(|n| n == "BUNDLE.json")
         || v.get("component").and_then(|x| x.as_str()) == Some("strata-control");
     if is_bundle {
         return v.get("version").and_then(|x| x.as_str()).filter(|s| !s.trim().is_empty()).map(str::to_string);
@@ -135,10 +203,11 @@ pub fn control_version_from_release(release_json: &Path) -> Option<String> {
     None
 }
 
-/// The release file of a Strata checkout: `<terminal>/../docs/data/release.json`.
+/// The release file of a Strata checkout or Control bundle: `<terminal>/../docs/data/release.json`,
+/// `<terminal>/docs/data/release.json`, legacy `BUNDLE.json`, or the 0.1.95+ root `VERSION`.
 pub fn find_release_json(control_dir: &Path) -> Option<PathBuf> {
     let parent = control_dir.parent()?;
-    [parent.join("docs").join("data").join("release.json"), control_dir.join("docs").join("data").join("release.json"), control_dir.join("BUNDLE.json")].into_iter().find(|p| p.is_file())
+    [parent.join("docs").join("data").join("release.json"), control_dir.join("docs").join("data").join("release.json"), control_dir.join("BUNDLE.json"), control_dir.join("VERSION")].into_iter().find(|p| p.is_file())
 }
 
 /// SHA-256 of tool files in `<control>/tools`, in the order of `names`.
@@ -1356,5 +1425,53 @@ mod tests {
         assert_eq!("4096".parse::<ConversationCache>(), Ok(ConversationCache::Mib(4096)));
         assert!("".parse::<ConversationCache>().is_err(), "an empty word is not a value: the field stays unset");
         assert!("12x".parse::<ConversationCache>().is_err());
+    }
+
+    /// Issue #742: Control bundles from 0.1.95 on carry root `VERSION` (+ optional `COMMIT`) instead of
+    /// `BUNDLE.json`; legacy bundles keep working and `BUNDLE.json` remains authoritative when both exist.
+    #[test]
+    fn control_version_metadata_accepts_legacy_bundle_and_root_version() {
+        let t = tempfile::tempdir().unwrap();
+        let old = t.path().join("old");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("BUNDLE.json"), br#"{"schema_version":1,"component":"strata-control","version":"0.1.94"}"#).unwrap();
+        assert_eq!(control_version_file(&old), Some(old.join("BUNDLE.json")));
+        assert_eq!(release_json_path(&old), old.join("BUNDLE.json"));
+        assert_eq!(control_version_from_dir(&old).as_deref(), Some("0.1.94"));
+        assert_eq!(release_versions(&old.join("BUNDLE.json")), Some(("0.1.94".into(), String::new())));
+
+        let new = t.path().join("new");
+        std::fs::create_dir_all(&new).unwrap();
+        std::fs::write(new.join("VERSION"), " \r\n0.1.96\t\n").unwrap();
+        std::fs::write(new.join("COMMIT"), "0123456789abcdef\n").unwrap();
+        assert_eq!(control_version_file(&new), Some(new.join("VERSION")));
+        assert_eq!(release_json_path(&new), new.join("VERSION"));
+        assert_eq!(control_version_from_dir(&new).as_deref(), Some("0.1.96"));
+        assert_eq!(release_versions(&new.join("VERSION")), Some(("0.1.96".into(), String::new())));
+        assert_eq!(find_release_json(&new), Some(new.join("VERSION")));
+        // A missing legacy BUNDLE.json path falls back to the root VERSION beside it.
+        assert_eq!(control_version_from_release(&new.join("BUNDLE.json")).as_deref(), Some("0.1.96"));
+        assert_eq!(release_versions(&new.join("BUNDLE.json")), Some(("0.1.96".into(), String::new())));
+
+        let both = t.path().join("both");
+        std::fs::create_dir_all(&both).unwrap();
+        std::fs::write(both.join("BUNDLE.json"), br#"{"schema_version":1,"component":"strata-control","version":"0.1.94"}"#).unwrap();
+        std::fs::write(both.join("VERSION"), "0.1.96\n").unwrap();
+        assert_eq!(control_version_file(&both), Some(both.join("BUNDLE.json")));
+        assert_eq!(control_version_from_dir(&both).as_deref(), Some("0.1.94"));
+        assert_eq!(release_json_path(&both), both.join("BUNDLE.json"));
+        assert_eq!(find_release_json(&both), Some(both.join("BUNDLE.json")));
+
+        for bad in ["", " \r\n\t", "not-a-version\n", "0.1.96\n0.1.97\n"] {
+            assert_eq!(parse_version_file_text(bad), None, "{bad:?}");
+        }
+        assert_eq!(parse_version_file_text("0.1.74.1\n").as_deref(), Some("0.1.74.1"));
+        let bad = t.path().join("bad");
+        std::fs::create_dir_all(&bad).unwrap();
+        for bytes in [b"".as_slice(), b" \n".as_slice(), b"not-a-version\n".as_slice(), &[0xff, 0xfe][..]] {
+            std::fs::write(bad.join("VERSION"), bytes).unwrap();
+            assert_eq!(control_version_from_dir(&bad), None);
+            assert_eq!(release_versions(&bad.join("VERSION")), None);
+        }
     }
 }

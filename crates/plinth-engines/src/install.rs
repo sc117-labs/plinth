@@ -226,7 +226,7 @@ pub fn strata_control(lib: &Library) -> Option<StrataControlPaths> {
     let c = strata_control_component();
     component_ready(lib, c).then(|| {
         let dir = component_dir(lib, c);
-        StrataControlPaths { python: control_python(&dir), release_json: dir.join("BUNDLE.json"), dir }
+        StrataControlPaths { python: control_python(&dir), release_json: crate::control::release_json_path(&dir), dir }
     })
 }
 
@@ -1144,6 +1144,27 @@ pub(crate) fn check_converter_files(root: &Path, zip: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Checks a freshly unpacked Control bundle's version metadata: legacy `BUNDLE.json` when present, otherwise the
+/// 0.1.95+ root `VERSION` file with a valid version token. `COMMIT` is not required.
+fn check_control_version_metadata(dir: &Path, archive: &Path) -> Result<()> {
+    let bundle = dir.join("BUNDLE.json");
+    if bundle.is_file() {
+        return Ok(());
+    }
+    if std::fs::symlink_metadata(&bundle).is_ok() {
+        return Err(Error::Archive { archive: archive.to_path_buf(), reason: "the bundle has no usable BUNDLE.json".into() });
+    }
+    let version = dir.join("VERSION");
+    if !version.is_file() {
+        return Err(Error::Archive { archive: archive.to_path_buf(), reason: "the bundle has no BUNDLE.json or VERSION".into() });
+    }
+    let text = std::fs::read_to_string(&version).map_err(|e| Error::Archive { archive: archive.to_path_buf(), reason: format!("the bundle's VERSION cannot be read: {e}") })?;
+    if crate::control::parse_version_file_text(&text).is_none() {
+        return Err(Error::Archive { archive: archive.to_path_buf(), reason: "the bundle has an empty or invalid VERSION".into() });
+    }
+    Ok(())
+}
+
 /// Installs one shared component (a no-op when its receipt is there).
 pub fn install_component(ctx: &Ctx<'_>, c: Component) -> Result<PathBuf> {
     build_component(ctx, c, &|partial| match c {
@@ -1151,11 +1172,12 @@ pub fn install_component(ctx: &Ctx<'_>, c: Component) -> Result<PathBuf> {
             let zip = ctx.fetch(&assets::STRATA_CONTROL)?;
             let prof = ctx.fetch(&assets::STRATA_MAKE_PROFILE)?;
             extract::extract_zip(&zip, partial, &|n| Some(PathBuf::from(n)), "unpack strata-control", ctx.sink, ctx.budget.as_ref())?;
-            for need in ["python/python.exe", "serve/server.py", "tools/qwen4_split_gguf.py", "tools/iq_pack.py", "tools/strata_tokenizer.py", "BUNDLE.json"] {
+            for need in ["python/python.exe", "serve/server.py", "tools/qwen4_split_gguf.py", "tools/iq_pack.py", "tools/strata_tokenizer.py"] {
                 if !partial.join(need).is_file() {
                     return Err(Error::Archive { archive: zip.clone(), reason: format!("the bundle has no {need}") });
                 }
             }
+            check_control_version_metadata(partial, &zip)?;
             let tools = partial.join("tools");
             std::fs::copy(&prof, tools.join("make_profile.py")).at(tools.join("make_profile.py"))?;
             Ok(())
@@ -1164,11 +1186,12 @@ pub fn install_component(ctx: &Ctx<'_>, c: Component) -> Result<PathBuf> {
             let tar = ctx.fetch(&assets::STRATA_CONTROL_LINUX)?;
             let prof = ctx.fetch(&assets::STRATA_MAKE_PROFILE)?;
             extract::extract_tar_gz(&tar, partial, "unpack strata-control", ctx.sink, ctx.budget.as_ref())?;
-            for need in ["python/bin/python", "serve/server.py", "tools/qwen4_split_gguf.py", "tools/iq_pack.py", "tools/strata_tokenizer.py", "BUNDLE.json"] {
+            for need in ["python/bin/python", "serve/server.py", "tools/qwen4_split_gguf.py", "tools/iq_pack.py", "tools/strata_tokenizer.py"] {
                 if !partial.join(need).is_file() {
                     return Err(Error::Archive { archive: tar.clone(), reason: format!("the bundle has no {need}") });
                 }
             }
+            check_control_version_metadata(partial, &tar)?;
             // The bundled interpreter and its libraries resolve through the links the archive carries
             // (`python/bin/python` is a small launcher next to `python3.12`/`libpython`); make the
             // executable bits the archive intended, in case they were lost on the way.
@@ -1382,7 +1405,7 @@ pub fn install_strata(ctx: &Ctx<'_>, backend: Backend) -> Result<InstalledBuild>
                 return Err(Error::Unsupported(format!("The Strata archive declares {}, but the install plan selected {}.", info.backend_list(), backend.label())));
             }
             if let Some(required) = &info.min_runtime {
-                let actual = crate::control::control_version_from_release(&ctl.join("BUNDLE.json"));
+                let actual = crate::control::control_version_from_dir(&ctl);
                 crate::strata::check_control_requirement(required, actual.as_deref(), &format!("Strata {} ({})", info.version, info.shape.label()))
                     .map_err(|why| Error::Unsupported(format!("The installed Strata Control does not satisfy the engine package: {why}; it was not installed.")))?;
             }
@@ -1402,7 +1425,7 @@ pub fn install_strata(ctx: &Ctx<'_>, backend: Backend) -> Result<InstalledBuild>
                 library_components: vec![
                     ("python".into(), rel(&control_python(&ctl))),
                     ("control_dir".into(), rel(&ctl)),
-                    ("release_json".into(), rel(&ctl.join("BUNDLE.json"))),
+                    ("release_json".into(), rel(&crate::control::release_json_path(&ctl))),
                 ],
                 imported_from: PathBuf::new(),
             };

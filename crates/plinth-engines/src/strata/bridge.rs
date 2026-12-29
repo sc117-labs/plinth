@@ -524,6 +524,7 @@ impl Request {
         }
         for (role, path) in [
             ("control-bundle", py.control_dir.join("BUNDLE.json")),
+            ("control-version", py.control_dir.join("VERSION")),
             ("control-release", py.control_dir.join("docs/data/release.json")),
             ("build-identity", b.root.join(crate::update::other::IDENTITY_FILE)),
         ] {
