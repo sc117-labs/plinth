@@ -1,7 +1,7 @@
 use super::*;
 use crate::engine_manifest::Trust;
 use crate::engine_build::{imported_from, installed_builds, installed_from};
-use crate::strata::packages::tests::{installed_hip_pair, installed_pair, FakeHost};
+use crate::strata::packages::tests::{installed_hip_pair, installed_pair, installed_pair_new_format_control, FakeHost};
 use std::sync::Barrier;
 use tempfile::tempdir;
 
@@ -74,6 +74,28 @@ fn explicit_pair_reopens_both_paths_and_is_discoverable_without_activation() {
         assert!(inventory.rejected.is_empty());
         assert!(s.state(&a.package.key.track).unwrap().active.is_none());
     });
+}
+
+#[test]
+fn new_format_control_pair_records_version_file_and_reopens() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let host = FakeHost::default();
+    let store = Store::new(root, &host).unwrap();
+    let a = installed_pair_new_format_control(&store, &root.join("first"), "new-format", "0.1.96");
+    let m = manifest();
+    assert!(register_in(&store, &a, CUDA, &m).unwrap().is_some());
+    let guard = reopen_in(&store, &a, CUDA, &m).unwrap();
+    let b = guard.build();
+    let ctl = control(&a).unwrap();
+    assert_eq!(b.components["control_dir"], ctl.root);
+    assert_eq!(b.components["release_json"], ctl.root.join("VERSION"));
+    assert!(ctl.root.join("VERSION").is_file());
+    assert!(!ctl.root.join("BUNDLE.json").exists());
+    guard.recheck_in(&store).unwrap();
+    let rows = installed_builds(&Library::new(root), EngineId::Strata);
+    assert_eq!(rows.len(), 1);
+    assert_eq!(&rows[0], b);
 }
 
 #[test]

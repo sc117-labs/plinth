@@ -235,6 +235,31 @@ fn assistant_messages(store: &ChatStore, conversation: ConversationId, m: &Messa
         if !meaningful {
             continue;
         }
+        // 继续写会留下中间没有用户消息的连续助手回复。不需要工具时 `taking_turns` 把它们合成一条；这里也一样，
+        // 否则本机 llama.cpp 的 prefill 会在末尾看到两条助手消息而报
+        // “Cannot have 2 or more assistant messages at the end of the list.”。带工具调用的助手消息不合并。
+        if calls.is_empty() {
+            if let Some(Value::Object(last)) = out.last_mut() {
+                if last.get("role").and_then(Value::as_str) == Some("assistant") && last.get("tool_calls").is_none() {
+                    let mut content = last.get("content").and_then(Value::as_str).unwrap_or_default().to_string();
+                    content.push_str(slice);
+                    last.insert("content".into(), Value::String(content));
+                    for key in ["reasoning_content", "reasoning", "thinking"] {
+                        if let Some(Value::String(add)) = msg.get(key) {
+                            let mut joined = last.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
+                            joined.push_str(add);
+                            last.insert(key.into(), Value::String(joined));
+                        }
+                    }
+                    for (key, value) in msg.iter() {
+                        if !matches!(key.as_str(), "role" | "content" | "tool_calls" | "reasoning_content" | "reasoning" | "thinking") && !last.contains_key(key) {
+                            last.insert(key.clone(), value.clone());
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
         out.push(Value::Object(msg));
         for c in &calls {
             let content = match (c.status, c.result.as_deref()) {

@@ -160,6 +160,41 @@ fn control(s: &Store, root: &Path, version: &str) -> Installed {
     s.install_control(&asset(&k), root, &f).unwrap()
 }
 
+fn control_new_format(s: &Store, root: &Path, version: &str) -> Installed {
+    let f = [
+        file(root, "VERSION", format!("{version}\n").as_bytes()),
+        file(root, "COMMIT", b"0123456789abcdef0123456789abcdef01234567\n"),
+        file(root, "strata.py", b"print('synthetic')\n"),
+        file(root, "serve/server.py", b"synthetic"),
+        file(root, "python/python.exe", b"synthetic"),
+    ];
+    let sha = hash(&serde_json::to_vec(&f).unwrap());
+    let k = Key {
+        track: Track {
+            kind: Kind::Control,
+            platform: Some(WIN.into()),
+            backends: vec![],
+            variant: String::new(),
+        },
+        version: version.into(),
+        build_id: sha.clone(),
+        fingerprint: sha,
+    };
+    s.install_control(&asset(&k), root, &f).unwrap()
+}
+
+pub(crate) fn installed_pair_new_format_control(
+    s: &Store,
+    root: &Path,
+    build: &str,
+    version: &str,
+) -> Activation {
+    let c = candidate(&root.join("engine"), "", build);
+    let package = s.install(&asset(c.key()), &c).unwrap();
+    let control = Some(control_new_format(s, &root.join("control"), version));
+    Activation { package, control }
+}
+
 #[test]
 fn same_slot_all_shapes_and_distinct_builds() {
     let t = tempdir().unwrap();
@@ -379,6 +414,66 @@ fn min_runtime_uses_control_version_and_never_product_version() {
             }
         )
         .is_err());
+}
+
+#[test]
+fn new_format_control_with_version_file_is_inspected_and_installed() {
+    let t = tempdir().unwrap();
+    let root = t.path();
+    let host = FakeHost::default();
+    let s = Store::new(root, &host).unwrap();
+    let old = control(&s, &root.join("old"), "0.1.94");
+    assert_eq!(s.open(&old.root).unwrap(), old);
+    let new = control_new_format(&s, &root.join("new"), "0.1.96");
+    assert_eq!(s.open(&new.root).unwrap(), new);
+    assert!(new.root.join("VERSION").is_file() && !new.root.join("BUNDLE.json").exists());
+    // A VERSION that names another version is refused as an identity mismatch.
+    let wrong = root.join("wrong");
+    let f = [
+        file(&wrong, "VERSION", b"0.1.95\n"),
+        file(&wrong, "strata.py", b"print('synthetic')\n"),
+        file(&wrong, "serve/server.py", b"synthetic"),
+        file(&wrong, "python/python.exe", b"synthetic"),
+    ];
+    let sha = hash(&serde_json::to_vec(&f).unwrap());
+    let k = Key {
+        track: Track { kind: Kind::Control, platform: Some(WIN.into()), backends: vec![], variant: String::new() },
+        version: "0.1.96".into(),
+        build_id: sha.clone(),
+        fingerprint: sha,
+    };
+    let err = s.install_control(&asset(&k), &wrong, &f).unwrap_err().to_string();
+    assert!(err.contains("incorrect Control identity"), "{err}");
+    // Empty or missing VERSION without BUNDLE.json is refused too.
+    let empty = root.join("empty");
+    let f = [
+        file(&empty, "VERSION", b" \n"),
+        file(&empty, "strata.py", b"print('synthetic')\n"),
+        file(&empty, "serve/server.py", b"synthetic"),
+        file(&empty, "python/python.exe", b"synthetic"),
+    ];
+    let sha = hash(&serde_json::to_vec(&f).unwrap());
+    let k = Key {
+        track: Track { kind: Kind::Control, platform: Some(WIN.into()), backends: vec![], variant: String::new() },
+        version: "0.1.96".into(),
+        build_id: sha.clone(),
+        fingerprint: sha,
+    };
+    assert!(s.install_control(&asset(&k), &empty, &f).unwrap_err().to_string().contains("invalid Control VERSION"));
+    let missing = root.join("missing");
+    let f = [
+        file(&missing, "strata.py", b"print('synthetic')\n"),
+        file(&missing, "serve/server.py", b"synthetic"),
+        file(&missing, "python/python.exe", b"synthetic"),
+    ];
+    let sha = hash(&serde_json::to_vec(&f).unwrap());
+    let k = Key {
+        track: Track { kind: Kind::Control, platform: Some(WIN.into()), backends: vec![], variant: String::new() },
+        version: "0.1.96".into(),
+        build_id: sha.clone(),
+        fingerprint: sha,
+    };
+    assert!(s.install_control(&asset(&k), &missing, &f).unwrap_err().to_string().contains("incomplete Control"));
 }
 
 #[test]

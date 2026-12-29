@@ -28,7 +28,12 @@ export const blank = (temporary = false) => ({
   loading: null, loaded: true, from: null, doing: null, editing: null, edits: new Map(),
   pick: null, pinned: null, began: null, choices: 0, choosing: null, want: null, launchError: null,
   settings: null, settingsError: null, configuring: null,
+  tools: { search: false, mcp: [] }, toolsSaved: { search: false, mcp: [] }, grants: [], toolsSaving: 0,
 });
+
+/** A tool choice as the page keeps it and compares it by value. */
+const cloneTools = (tools) => ({ search: !!tools?.search, mcp: Array.isArray(tools?.mcp) ? [...tools.mcp] : [] });
+const sameTools = (a, b) => !!a && !!b && !!a.search === !!b.search && JSON.stringify(a.mcp || []) === JSON.stringify(b.mcp || []);
 
 export const list = { items: [], next: null, loading: false, error: null, loaded: false };
 /** The temporary ones. The backend does not list them, so they are listed here for as long as the window lives. */
@@ -97,6 +102,7 @@ function take(m, r) {
       return Object.assign(had || { kind: isImage(f) ? 'image' : 'text' }, { name: f.name, size: f.size, mime: f.mime, hash: f.hash });
     });
   } else delete m.attachments;
+  m.tools = Array.isArray(r.tools) ? r.tools.map((c) => ({ ...c })) : (m.tools || []);
   return m;
 }
 
@@ -120,6 +126,10 @@ function show(v, answer) {
   v.temporary = !!v.meta.temporary;
   v.version = v.meta.version;
   v.summary = answer.summary;
+  // what the backend says is saved; while a choice is still being saved the optimistic choice stays on the page
+  v.toolsSaved = cloneTools(answer.tools);
+  if (!v.toolsSaving) v.tools = cloneTools(v.toolsSaved);
+  v.grants = Array.isArray(answer.grants) ? answer.grants.map((g) => ({ server: g.server, tool: g.tool })) : [];
   v.id = answer.running?.request ?? v.id;
   v.busy = !!answer.running && !waits;
   if (v.compacting !== answer.compacting) v.compact = null;
@@ -179,8 +189,17 @@ async function alone(v, run, wait = false) {
     if (v.loading) await ready(v);
     if (v.choosing && !await v.choosing) return false; // it would go where it was not meant to go
     await v.configuring;
+    // a tool choice that is still being saved must be saved before the next turn begins: the backend reads the saved
+    // choice when the turn starts, and what the page shows is what must go out. A choice whose save failed is not sent:
+    // the turn waits for the whole chain and starts only when the last save worked.
+    let toolsOk = true;
+    while (v.toolSave) {
+      const pending = v.toolSave;
+      toolsOk = await pending;
+      if (v.toolSave === pending) break;
+    }
     if (v.loadError && !wait && !v.gone) { await load(v); if (v.loadError) return false; }
-    return await run();
+    return await run(toolsOk);
   } finally {
     clearTimeout(slow);
     v.doing = null;
@@ -199,7 +218,7 @@ function goesTo(v) {
 function asking(v, run) {
   const to = goesTo(v);
   // options that are not saved, or are being changed now, are on the page and not in what the backend would send
-  return alone(v, () => (to != null && goesTo(v) === to && !taken(v) && !v.settingsError && !v.configuring ? run() : false));
+  return alone(v, (toolsOk) => (toolsOk && !v.toolSave && to != null && goesTo(v) === to && !taken(v) && !v.settingsError && !v.configuring ? run() : false));
 }
 const at = (v, id) => (id == null ? -1 : v.messages.findIndex((m) => m.id === id));
 
@@ -584,15 +603,32 @@ export async function send(v, text, files = [], typed = true, target = { kind: '
     v.messages.push(user, answer());
     return ask(v, async () => {
       if (v.cid == null) {
-        const c = await track(api.chatsCreate({ title: titleOf(text, files.from || files), target: told(target), temporary: v.temporary, settings }));
+        // the choice that goes with the create request; a choice changed while it was out is saved before the first turn
+        const createdWith = cloneTools(v.tools);
+        const c = await track(api.chatsCreate({ title: titleOf(text, files.from || files), target: told(target), temporary: v.temporary, settings, tools: createdWith }));
         if (v.pick === pick) v.pick = null;
         if (v.settings === settings) v.settings = null;
         if (unmade === v) unmade = blank();
         sent(v);
         Object.assign(v, { cid: c.id, meta: { ...c, settings }, version: c.version, made: true });
+        v.toolsSaved = cloneTools(createdWith);
         views.set(c.id, v);
         put(c);
         meant(target, c.target);
+        if (!sameTools(v.tools, createdWith)) {
+          const wanted = cloneTools(v.tools);
+          try {
+            const res = await api.chatsSetTools({ id: c.id, tools: wanted });
+            known(v, res.version);
+            v.toolsSaved = res.tools ? cloneTools(res.tools) : wanted;
+            if (sameTools(v.tools, wanted)) v.tools = cloneTools(v.toolsSaved);
+          } catch (e) {
+            // not saved: the first turn must not start with the choice the user turned off
+            v.tools = cloneTools(v.toolsSaved);
+            v.error = coded(e);
+            throw e;
+          }
+        }
       }
       return api.chatsSend({ id: v.cid, parent, version: v.version, content: text, files: files.map(wire) });
     }, { user, undone });
@@ -684,6 +720,74 @@ export function sendEdit(v, files = v.editing?.attachments) {
       undone() { putAside(v); v.editing = e; v.hold = i; },
     });
   });
+}
+
+/* ---------- tools (web search for now) ---------- */
+
+/** Selects a conversation's tools. For a conversation that is not made yet the choice goes with `chats_create`; for an
+ *  existing one it is saved at once. On failure the choice goes back and `v.error` says why. */
+export async function setTools(v, tools) {
+  const next = cloneTools(tools);
+  if (sameTools(v.tools, next)) return true;
+  v.error = null;
+  // Turning search off while a reply is running stops that reply first, while the page still shows search on: the
+  // active turn holds the tool definitions from its start, and a remembered call could otherwise pass the backend's
+  // re-read before this choice is saved and run without asking. The stop leaves no call to dispatch, and the page
+  // shows off only after the stop has gone out.
+  if (v.cid != null && !next.search && v.busy) {
+    const request = v.id;
+    changed();
+    if (request) { try { await api.chatCancel(request); } catch { /* it may have ended meanwhile */ } }
+  }
+  v.tools = next;
+  changed();
+  if (v.cid == null) { v.toolsSaved = cloneTools(next); return true; }
+  v.toolsSaving = (v.toolsSaving || 0) + 1;
+  // Saves are chained in order, and turn-starting actions (`alone`) wait for the chain: sending right after a toggle
+  // must not start a turn with the choice the backend saved before it.
+  const prev = v.toolSave || Promise.resolve();
+  const mine = (async () => {
+    await prev;
+    try {
+      const res = await api.chatsSetTools({ id: v.cid, tools: next });
+      known(v, res.version);
+      const saved = res.tools ? cloneTools(res.tools) : cloneTools(next);
+      v.toolsSaved = saved;
+      if (sameTools(v.tools, next)) v.tools = cloneTools(saved);
+      return true;
+    } catch (e) {
+      // show what is really saved: the last choice the backend confirmed, also after several failed toggles in a row
+      v.error = coded(e);
+      if (sameTools(v.tools, next)) v.tools = cloneTools(v.toolsSaved);
+      return false;
+    } finally {
+      v.toolsSaving = Math.max(0, (v.toolsSaving || 1) - 1);
+      changed();
+    }
+  })();
+  v.toolSave = mine;
+  try {
+    return await mine;
+  } finally {
+    if (v.toolSave === mine) v.toolSave = null;
+  }
+}
+
+/** Records an allowance the backend just saved (same shape as `chats_get.grants`). */
+export function noteGrant(cid, server, tool) {
+  const v = views.get(cid) || (S.chat.cid === cid ? S.chat : null);
+  if (!v) return;
+  v.grants ||= [];
+  if (!v.grants.some((g) => g.server === server && g.tool === tool)) v.grants.push({ server, tool });
+  changed();
+}
+
+/** Drops one allowance or all of a conversation's (the backend has already forgotten them). */
+export function dropGrants(cid, server = null, tool = null) {
+  const v = views.get(cid) || (S.chat.cid === cid ? S.chat : null);
+  if (!v) return;
+  v.grants = server == null ? [] : (v.grants || []).filter((g) => !(g.server === server && g.tool === tool));
+  changed();
 }
 
 /* ---------- versions, branches, deleting ---------- */
@@ -924,6 +1028,23 @@ function ended(v, p) {
   void load(v);
   changed();
 }
+function onTool(v, p) {
+  if (p.id !== v.id) return;
+  const m = v.messages.findLast((x) => x.id === p.reply);
+  if (!m) return;
+  const list = m.tools || (m.tools = []);
+  const at = list.findIndex((c) => c.seq === p.call.seq);
+  if (at >= 0) list[at] = p.call; else { list.push(p.call); list.sort((a, b) => a.seq - b.seq); }
+  changed();
+}
+/** `chat://tool`: a call of the turn that is being written changed. A conversation nobody looks at gets its mark in the
+ *  list; coming back to it reads the whole state with `chats_get`. */
+function toolRoute(p) {
+  const v = views.get(p.conversation);
+  if (!v) { live.add(p.conversation); return changed(); }
+  if (v.loading || v.sending) v.early.push([onTool, p]);
+  else onTool(v, p);
+}
 function onCompact(v, p) {
   if (p.id !== v.compacting) return;
   if (!p.done) { v.compact = { pass: p.pass, part: p.part, parts: p.parts }; if (S.chat === v) changed(); return; }
@@ -935,3 +1056,4 @@ function onCompact(v, p) {
 chatEvents.delta = route(onDelta);
 chatEvents.saved = route(ended);
 chatEvents.compact = route(onCompact);
+chatEvents.tool = toolRoute;

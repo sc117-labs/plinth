@@ -67,6 +67,7 @@ pub mod mirrors;
 pub mod multigpu;
 pub mod native_step;
 pub mod params;
+pub mod pi_component;
 pub mod model_digest;
 pub(crate) mod ple_gguf;
 pub mod mtp;

@@ -1551,7 +1551,7 @@ impl Updater {
         let mut updated = current.clone();
         updated.components.insert("python".into(), crate::install::control_python(&ctl_dir));
         updated.components.insert("control_dir".into(), ctl_dir.clone());
-        updated.components.insert("release_json".into(), ctl_dir.join("BUNDLE.json"));
+        updated.components.insert("release_json".into(), control::release_json_path(&ctl_dir));
         step(sink, "smoke_test", format!("starting Strata {} with the repaired Control bundle", current.build.version));
         let mut smoke = self.smoke_other(&updated, t, &log_dir.join("smoke"));
         force_smoke_failure(opts, &mut smoke);
@@ -1574,7 +1574,7 @@ impl Updater {
         let updates = [
             ("python", crate::install::control_python(&ctl_dir)),
             ("control_dir", ctl_dir.clone()),
-            ("release_json", ctl_dir.join("BUNDLE.json")),
+            ("release_json", control::release_json_path(&ctl_dir)),
         ];
         let new_engine_json = match engine_build::rewritten_library_components(&current.root, self.lib.root(), &updates) {
             Ok(bytes) => bytes,
@@ -1626,7 +1626,7 @@ impl Updater {
         for p in &paths {
             let _ = std::fs::remove_file(p);
         }
-        let new_ctl_version = control::control_version_from_release(&ctl_dir.join("BUNDLE.json")).unwrap_or_else(|| "unknown".into());
+        let new_ctl_version = control::control_version_from_dir(&ctl_dir).unwrap_or_else(|| "unknown".into());
         Ok(UpdateReport {
             engine: EngineId::Strata,
             outcome: UpdateOutcome::Updated,
@@ -1998,10 +1998,13 @@ impl Updater {
         }
         let root_canon = std::fs::canonicalize(dest).map_err(|e| Self::unpack_error(ctl_name, e))?;
         let python_need = if linux { "python/bin/python" } else { "python/python.exe" };
-        for need in [python_need, "serve/server.py", "tools/qwen4_split_gguf.py", "tools/iq_pack.py", "tools/strata_tokenizer.py", "BUNDLE.json"] {
+        for need in [python_need, "serve/server.py", "tools/qwen4_split_gguf.py", "tools/iq_pack.py", "tools/strata_tokenizer.py"] {
             if !control_component_path_usable(&root_canon, &dest.join(need)) {
                 return Err(Self::unpack_error(ctl_name, format!("the bundle has no usable {need}")));
             }
+        }
+        if let Err(why) = control_version_metadata_problem(&root_canon, dest) {
+            return Err(Self::unpack_error(ctl_name, format!("the bundle has {why}")));
         }
         let helper_dest = dest.join("tools").join("make_profile.py");
         if let Some(parent) = helper_dest.parent() {
@@ -2125,7 +2128,7 @@ impl Updater {
     /// the oldest Control that may start it), never a hard-coded version.
     fn check_strata_control(&self, t: &EngineTarget, ctl_dir: &Path, required: Option<&str>, what: &str) -> std::result::Result<(), OFail> {
         let Some(required) = required else { return Ok(()) };
-        let actual = control::control_version_from_release(&ctl_dir.join("BUNDLE.json"));
+        let actual = control::control_version_from_dir(ctl_dir);
         crate::strata::check_control_requirement(required, actual.as_deref(), what).map_err(|why| {
             OFail::new(
                 "unpack",
@@ -2174,7 +2177,7 @@ impl Updater {
             server_exe_rel: PathBuf::from(&info.exe),
             linked_components: info.gguf_exe.map(|gguf| vec![("gguf_exe".into(), PathBuf::from(gguf))]).unwrap_or_default(),
             external_components: vec![],
-            library_components: vec![("python".into(), rel(&crate::install::control_python(&ctl_dir))), ("control_dir".into(), rel(&ctl_dir)), ("release_json".into(), rel(&ctl_dir.join("BUNDLE.json")))],
+            library_components: vec![("python".into(), rel(&crate::install::control_python(&ctl_dir))), ("control_dir".into(), rel(&ctl_dir)), ("release_json".into(), rel(&control::release_json_path(&ctl_dir)))],
             imported_from: PathBuf::new(),
         };
         // Files converted for the old build keep their identity when the new bundle has the very same conversion tools.
@@ -2612,6 +2615,31 @@ fn control_component_path_usable(root_canon: &Path, path: &Path) -> bool {
     }
 }
 
+/// Why a Control bundle's version metadata is unusable: an existing legacy `BUNDLE.json` must be a usable file (its
+/// content is read where the version is needed, as before); when it is absent, the root `VERSION` file (0.1.95+) must
+/// exist, be usable, and hold a valid version token. `COMMIT` is never a dependency.
+fn control_version_metadata_problem(root_canon: &Path, dir: &Path) -> std::result::Result<(), String> {
+    let bundle = dir.join("BUNDLE.json");
+    match std::fs::symlink_metadata(&bundle) {
+        Ok(_) => {
+            return control_component_path_usable(root_canon, &bundle)
+                .then_some(())
+                .ok_or_else(|| "no usable BUNDLE.json".to_string());
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("no usable BUNDLE.json: {e}")),
+    }
+    let version = dir.join("VERSION");
+    if !control_component_path_usable(root_canon, &version) {
+        return Err("no usable BUNDLE.json or VERSION".into());
+    }
+    let text = std::fs::read_to_string(&version).map_err(|e| format!("a VERSION that cannot be read: {e}"))?;
+    if crate::control::parse_version_file_text(&text).is_none() {
+        return Err("an empty or invalid VERSION".into());
+    }
+    Ok(())
+}
+
 /// One generation token for a fresh control component or its private partial folder.
 fn strata_component_generation() -> String {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2689,7 +2717,6 @@ fn strata_control_component_problem(dir: &Path, expected_id: &str, inputs: &Valu
         "tools/iq_pack.py",
         "tools/strata_tokenizer.py",
         "tools/make_profile.py",
-        "BUNDLE.json",
     ];
     let root = match std::fs::canonicalize(dir) {
         Ok(p) => p,
@@ -2699,6 +2726,9 @@ fn strata_control_component_problem(dir: &Path, expected_id: &str, inputs: &Valu
         if !control_component_path_usable(&root, &dir.join(need)) {
             return Some(format!("it has no usable {need}"));
         }
+    }
+    if let Err(why) = control_version_metadata_problem(&root, dir) {
+        return Some(format!("it has {why}"));
     }
     match sha256_file(&dir.join("tools").join("make_profile.py")) {
         Ok(got) if got.eq_ignore_ascii_case(mp_sha) => {}
@@ -3022,6 +3052,8 @@ fn run_probe(exe: &Path, args: &[&str], extra: &[PathBuf], log_dir: &Path, name:
     let mut cmd = Command::new(exe);
     cmd.args(args)
         .env(crate::platform::lib_path_var(), lib_path)
+        // The start-up probe must not write bytecode caches into the Control component it is verifying.
+        .env("PYTHONDONTWRITEBYTECODE", "1")
         .current_dir(exe.parent().unwrap_or(Path::new(".")))
         .stdin(Stdio::null())
         .stdout(std::fs::File::create(&so).map_err(|e| e.to_string())?)
@@ -3078,6 +3110,24 @@ impl From<OFail> for UpdateOtherError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The start-up probe must never write Python bytecode caches into the Control component: the component
+    /// receipt is written before the probe and checked again afterwards (issue #742 real-package acceptance).
+    #[test]
+    fn probes_disable_python_bytecode_writes() {
+        let me = std::env::current_exe().unwrap();
+        let name = if cfg!(windows) { "fake_engine.exe" } else { "fake_engine" };
+        let exe = me
+            .ancestors()
+            .skip(1)
+            .map(|a| a.join("examples").join(name))
+            .find(|p| p.is_file())
+            .expect("the fake_engine example is missing above the test binary: run `cargo build -p plinth-engines --example fake_engine` first");
+        let t = tempfile::tempdir().unwrap();
+        let (code, out) = run_probe(&exe, &["-c", "print(PYTHONDONTWRITEBYTECODE)"], &[], t.path(), "env").unwrap();
+        assert_eq!(code, 0);
+        assert_eq!(out.trim(), "1");
+    }
 
     #[test]
     fn basalt_switch_owns_only_its_exact_write() {

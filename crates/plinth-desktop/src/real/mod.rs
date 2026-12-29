@@ -34,6 +34,7 @@ mod mtp;
 mod netdiag;
 mod notify;
 mod official;
+mod pi;
 mod prepare;
 mod qeng;
 mod remote;
@@ -250,6 +251,10 @@ pub fn run() {
             cmds::prepare_plan,
             cmds::prepare_run,
             cmds::basalt_pack_run,
+            // Pi coding-agent component: status, install and uninstall only (no UI here; the chat page's PR drives these).
+            pi::pi_component_status,
+            pi::pi_component_install,
+            pi::pi_component_uninstall,
             mtp::mtp_status,
             mtp::mtp_check,
             mtp::mtp_plan,

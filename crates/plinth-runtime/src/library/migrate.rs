@@ -1,8 +1,9 @@
 //! Moving a model library root (issue #125): what a move would take, and the move itself.
 //!
 //! A library root (ADR 0002, "Data root") is one folder with managed sub-folders: `store/`, `models/`, `engines/`,
-//! `derived/`, `runs/`, `downloads/` and `venvs/` (the isolated recovery environments of repaired builds, kept outside
-//! the build folders so install manifests stay intact). Switching the active root to another folder only changes which
+//! `derived/`, `runs/`, `downloads/`, `venvs/` (the isolated recovery environments of repaired builds, kept outside
+//! the build folders so install manifests stay intact) and `components/` (shared engine components and the pinned Pi
+//! runtime, whose receipts live inside their own folders). Switching the active root to another folder only changes which
 //! one Plinth uses: no file moves, and the old folder stays a known root. *Moving* the library is this module: on one
 //! volume its managed folders are renamed into the new root; across volumes they are copied to the new root and the old
 //! managed folders stay intact there as a locatable source copy, beside anything the person put in the root themselves.
@@ -13,7 +14,9 @@
 //! are: writers outside Plinth cannot be excluded, so a final digest is not treated as mutual exclusion and the old copy
 //! is kept at its original, locatable path and reported in `left_behind`. A hard link is copied once: the second name of
 //! the same data becomes a hard link on the target instead of a second copy, so `store/` and the links in `models/` stay
-//! one copy on the new disk. A copy that fails, is cancelled or cannot fit is taken back whole: the half-written copy
+//! one copy on the new disk. Relative symlinks whose target stays inside the library root are kept (renamed on one
+//! volume, recreated and verified across volumes); links leaving the root are still refused (issue #751). A copy that
+//! fails, is cancelled or cannot fit is taken back whole: the half-written copy
 //! lives in a staging folder next to the target, which is removed, and neither the source nor anything already in the
 //! target is changed or deleted.
 
@@ -35,8 +38,9 @@ use crate::filelock::{self, FileIdentity};
 /// The folders a library root holds. A move takes these and nothing else: a file the person keeps in the root itself
 /// stays where it is, so a bookkeeping file next to the library is never swept away with it. `venvs` holds the isolated
 /// recovery environments of repaired builds; moving the library must take them so the selected interpreter does not stay
-/// behind in the old location.
-pub const LAYOUT_DIRS: [&str; 7] = ["store", "models", "engines", "derived", "runs", "downloads", "venvs"];
+/// behind in the old location. `components` holds shared engine components and the pinned Pi runtime; moving the library
+/// must take them so installed components (and Pi's executable/receipt) stay usable at the new root.
+pub const LAYOUT_DIRS: [&str; 8] = ["store", "models", "engines", "derived", "runs", "downloads", "venvs", "components"];
 
 /// The staging folder of a copy: `<target>.plinth-migrating`, next to the target so the final step is one rename.
 pub const STAGING_SUFFIX: &str = ".plinth-migrating";
@@ -146,8 +150,9 @@ pub enum MoveError {
     /// A target the operating system cannot place (a volume root, for example) is not a library folder.
     #[error("{path} is not a folder Plinth can move the library into")]
     BadTarget { path: PathBuf },
-    /// Something in the library is neither a file nor a folder (a symlink or a junction): copying it would silently
-    /// change what it points at, so a move refuses and names it.
+    /// A link whose target leaves the library root (an absolute link or a relative link escaping the root), or a link
+    /// on a platform that cannot recreate it: moving it would silently change what it points at, so a move refuses
+    /// and names it. Relative links whose target stays inside the library are preserved (issue #751).
     #[error("{path} is a link, not a file or a folder: Plinth does not move links")]
     Link { path: PathBuf },
     /// A download or a conversion is unfinished under the root: moving it now would strand the partial file.
@@ -393,6 +398,9 @@ pub fn move_library(plan: &MovePlan, sink: &dyn MoveSink, cancel: &CancelToken) 
 
 /// One volume, so every managed folder is renamed into the new root. Instant, and a failure puts back what was moved.
 fn rename_dirs(plan: &MovePlan, sink: &dyn MoveSink, cancel: &CancelToken) -> Result<MoveOutcome> {
+    // A link may have appeared or changed since the plan was made; validate before touching the target so a link
+    // leaving the library still refuses the move with both roots unchanged.
+    validate_links(&plan.source, &plan.dirs)?;
     let existed = plan.target.exists();
     fs::create_dir_all(&plan.target).at(&plan.target)?;
     let mut moved: Vec<&String> = Vec::new();
@@ -446,7 +454,10 @@ fn copy_dirs(plan: &MovePlan, sink: &dyn MoveSink, cancel: &CancelToken) -> Resu
         // remove before starting over.
         fs::remove_dir_all(&staging).at(&staging)?;
     }
+    let initial_dirs = managed_dirs(&plan.source);
     let mut state = CopyState {
+        root: &plan.source,
+        moved_dirs: &initial_dirs,
         sink,
         cancel,
         seen: HashMap::new(),
@@ -459,7 +470,6 @@ fn copy_dirs(plan: &MovePlan, sink: &dyn MoveSink, cancel: &CancelToken) -> Resu
     };
     let result = (|| -> Result<()> {
         fs::create_dir_all(&staging).at(&staging)?;
-        let initial_dirs = managed_dirs(&plan.source);
         if initial_dirs.is_empty() {
             return Err(MoveError::SourceMissing { path: plan.source.clone() }.into());
         }
@@ -503,7 +513,7 @@ fn copy_dirs(plan: &MovePlan, sink: &dyn MoveSink, cancel: &CancelToken) -> Resu
             return Err(fail_and_clean(&staging, &state, sink, e, kind));
         }
         for d in &current_dirs {
-            if let Err(e) = reconcile_dir(&plan.source.join(d), &staging.join(d), cancel) {
+            if let Err(e) = reconcile_dir(&plan.source, &current_dirs, &plan.source.join(d), &staging.join(d), cancel) {
                 let kind = if matches!(e, Error::Cancelled) { MoveState::Cancelled } else { MoveState::Failed };
                 return Err(fail_and_clean(&staging, &state, sink, e, kind));
             }
@@ -511,7 +521,7 @@ fn copy_dirs(plan: &MovePlan, sink: &dyn MoveSink, cancel: &CancelToken) -> Resu
         run_after_reconcile_hook();
         let mut mismatch: Option<Error> = None;
         for d in &current_dirs {
-            match verify_tree_equal(&plan.source.join(d), &staging.join(d), cancel) {
+            match verify_tree_equal(&plan.source, &current_dirs, &plan.source.join(d), &staging.join(d), cancel) {
                 Ok(()) => {}
                 Err(e) if matches!(e, Error::Cancelled) => {
                     return Err(fail_and_clean(&staging, &state, sink, e, MoveState::Cancelled));
@@ -528,7 +538,7 @@ fn copy_dirs(plan: &MovePlan, sink: &dyn MoveSink, cancel: &CancelToken) -> Resu
         }
         if mismatch.is_none() {
             for d in &current_dirs {
-                match verify_tree_equal(&plan.source.join(d), &staging.join(d), cancel) {
+                match verify_tree_equal(&plan.source, &current_dirs, &plan.source.join(d), &staging.join(d), cancel) {
                     Ok(()) => {}
                     Err(e) if matches!(e, Error::Cancelled) => {
                         return Err(fail_and_clean(&staging, &state, sink, e, MoveState::Cancelled));
@@ -701,7 +711,7 @@ fn sync_staging_dirs(staging: &Path, dirs: &[String], cancel: &CancelToken) -> R
 /// Make the staging copy match the live source folder: copy files that appeared or changed while the first copy ran,
 /// remove files that disappeared from the source, and keep directories in sync. Every copied file is hashed against
 /// the source bytes. The live source itself is never changed, hidden or deleted.
-fn reconcile_dir(src: &Path, dst: &Path, cancel: &CancelToken) -> Result<()> {
+fn reconcile_dir(root: &Path, moved_dirs: &[String], src: &Path, dst: &Path, cancel: &CancelToken) -> Result<()> {
     if cancel.is_cancelled() {
         return Err(Error::Cancelled);
     }
@@ -727,7 +737,7 @@ fn reconcile_dir(src: &Path, dst: &Path, cancel: &CancelToken) -> Result<()> {
         let to = dst.join(&name);
         let kind = e.file_type().at(&from)?;
         if kind.is_dir() {
-            reconcile_dir(&from, &to, cancel)?;
+            reconcile_dir(root, moved_dirs, &from, &to, cancel)?;
         } else if kind.is_file() {
             let (src_sha, src_size) = plinth_core::hash::sha256_file(&from).map_err(Error::from)?;
             let same = match fs::symlink_metadata(&to) {
@@ -740,6 +750,16 @@ fn reconcile_dir(src: &Path, dst: &Path, cancel: &CancelToken) -> Result<()> {
             if !same {
                 remove_any(&to)?;
                 copy_file_verified(&from, &to, cancel)?;
+            }
+        } else if kind.is_symlink() {
+            let target = internal_link_target(root, moved_dirs, &from)?;
+            let same = match fs::symlink_metadata(&to) {
+                Ok(m) if m.file_type().is_symlink() => matches!(fs::read_link(&to), Ok(existing) if existing == target),
+                _ => false,
+            };
+            if !same {
+                remove_any(&to)?;
+                create_symlink(&target, &to)?;
             }
         } else {
             return Err(MoveError::Link { path: from }.into());
@@ -825,7 +845,7 @@ fn sha256_file_cancellable(path: &Path, cancel: &CancelToken) -> Result<(String,
 }
 
 /// Full recursive check that two trees have the same names, kinds, sizes and SHA-256 content digests.
-fn verify_tree_equal(a: &Path, b: &Path, cancel: &CancelToken) -> Result<()> {
+fn verify_tree_equal(root: &Path, moved_dirs: &[String], a: &Path, b: &Path, cancel: &CancelToken) -> Result<()> {
     if cancel.is_cancelled() {
         return Err(Error::Cancelled);
     }
@@ -837,7 +857,17 @@ fn verify_tree_equal(a: &Path, b: &Path, cancel: &CancelToken) -> Result<()> {
         }
         Err(e) => return Err(Error::io(b, e)),
     };
-    if ma.is_dir() {
+    if ma.file_type().is_symlink() {
+        let target_a = internal_link_target(root, moved_dirs, a)?;
+        if !mb.file_type().is_symlink() {
+            return Err(MoveError::VerifyFailed { path: b.to_path_buf() }.into());
+        }
+        let target_b = fs::read_link(b).at(b)?;
+        if target_a != target_b {
+            return Err(MoveError::VerifyFailed { path: b.to_path_buf() }.into());
+        }
+        Ok(())
+    } else if ma.is_dir() {
         if !mb.is_dir() {
             return Err(MoveError::VerifyFailed { path: b.to_path_buf() }.into());
         }
@@ -852,7 +882,7 @@ fn verify_tree_equal(a: &Path, b: &Path, cancel: &CancelToken) -> Result<()> {
             if x.file_name() != y.file_name() {
                 return Err(MoveError::VerifyFailed { path: b.to_path_buf() }.into());
             }
-            verify_tree_equal(&x.path(), &y.path(), cancel)?;
+            verify_tree_equal(root, moved_dirs, &x.path(), &y.path(), cancel)?;
         }
         Ok(())
     } else if ma.is_file() {
@@ -871,6 +901,10 @@ fn verify_tree_equal(a: &Path, b: &Path, cancel: &CancelToken) -> Result<()> {
 }
 
 struct CopyState<'a> {
+    /// The library root the copied tree comes from, used to check that links stay inside its moved trees.
+    root: &'a Path,
+    /// The managed directories actually being copied in this pass.
+    moved_dirs: &'a [String],
     sink: &'a dyn MoveSink,
     cancel: &'a CancelToken,
     /// The file already written for each identity: the second name of one data becomes a hard link, not a copy.
@@ -921,6 +955,12 @@ impl CopyState<'_> {
                 self.copy_dir(&from, &to, &rel)?;
             } else if kind.is_file() {
                 self.copy_file(&from, &to, &rel)?;
+            } else if kind.is_symlink() {
+                let target = internal_link_target(self.root, self.moved_dirs, &from)?;
+                self.label = rel;
+                create_symlink(&target, &to)?;
+                self.files_done += 1;
+                self.emit(MoveState::Running);
             } else {
                 return Err(MoveError::Link { path: from }.into());
             }
@@ -1004,12 +1044,17 @@ fn measure(source: &Path, dirs: &[String], cancel: Option<&CancelToken>) -> Resu
     let mut seen: HashMap<FileIdentity, ()> = HashMap::new();
     for d in dirs {
         walk(
+            source,
+            dirs,
             &source.join(d),
-            &mut |p: &Path, size: u64| {
+            &mut |p: &Path, size: Option<u64>| {
                 if cancel.is_some_and(|c| c.is_cancelled()) {
                     return Err(Error::Cancelled);
                 }
                 files += 1;
+                // A symlink is one entry without bytes of its own; it must not share the identity of the file it
+                // points at, or that file's bytes could be skipped from the free-space total.
+                let Some(size) = size else { return Ok(()) };
                 match filelock::identity_of(p) {
                     Ok(id) => {
                         if seen.insert(id, ()).is_none() {
@@ -1028,7 +1073,21 @@ fn measure(source: &Path, dirs: &[String], cancel: Option<&CancelToken>) -> Resu
     Ok((files, bytes))
 }
 
-fn walk(dir: &Path, f: &mut impl FnMut(&Path, u64) -> Result<()>, cancel: Option<&CancelToken>) -> Result<()> {
+/// Check the managed trees without copying anything: in-tree relative links are accepted, while links leaving the
+/// library and special files are refused. A managed root that disappeared after planning is skipped here so the
+/// existing rename failure and rollback still handle it.
+fn validate_links(root: &Path, dirs: &[String]) -> Result<()> {
+    for d in dirs {
+        let dir = root.join(d);
+        if fs::symlink_metadata(&dir).is_err() {
+            continue;
+        }
+        walk(root, dirs, &dir, &mut |_, _| Ok(()), None)?;
+    }
+    Ok(())
+}
+
+fn walk(root: &Path, moved_dirs: &[String], dir: &Path, f: &mut impl FnMut(&Path, Option<u64>) -> Result<()>, cancel: Option<&CancelToken>) -> Result<()> {
     if cancel.is_some() {
         run_measure_hook();
         if cancel.is_some_and(|c| c.is_cancelled()) {
@@ -1044,14 +1103,137 @@ fn walk(dir: &Path, f: &mut impl FnMut(&Path, u64) -> Result<()>, cancel: Option
         let p = e.path();
         let kind = e.file_type().at(&p)?;
         if kind.is_dir() {
-            walk(&p, f, cancel)?;
+            walk(root, moved_dirs, &p, f, cancel)?;
         } else if kind.is_file() {
-            f(&p, e.metadata().at(&p)?.len())?;
+            f(&p, Some(e.metadata().at(&p)?.len()))?;
+        } else if kind.is_symlink() {
+            internal_link_target(root, moved_dirs, &p)?;
+            f(&p, None)?;
         } else {
             return Err(MoveError::Link { path: p }.into());
         }
     }
     Ok(())
+}
+
+/// Whether a symlink target stays inside the managed trees actually being moved. The target must be relative and is
+/// resolved component by component from the link's folder with existing symlinks expanded, including dangling ones;
+/// climbing above the library root or resolving into an unmanaged part of the root is refused. The unresolved tail of
+/// a dangling target is still checked lexically after existing prefixes have been resolved.
+#[cfg(unix)]
+fn link_target_within_moved(root: &Path, moved_dirs: &[String], link: &Path, target: &Path) -> bool {
+    use std::ffi::OsString;
+    use std::path::Component;
+    enum Seg {
+        Normal(OsString),
+        Parent,
+    }
+    if target.is_absolute() {
+        return false;
+    }
+    let Ok(root_real) = fs::canonicalize(root) else { return false };
+    let Some(parent) = link.parent() else { return false };
+    let Ok(parent_real) = fs::canonicalize(parent) else { return false };
+    let Ok(rel_parent) = parent_real.strip_prefix(&root_real) else { return false };
+    let mut resolved: Vec<OsString> = Vec::new();
+    for c in rel_parent.components() {
+        match c {
+            Component::Normal(name) => resolved.push(name.to_os_string()),
+            Component::CurDir => {}
+            _ => return false,
+        }
+    }
+    let mut cur = parent_real;
+    let push_target = |target: &Path, pending: &mut Vec<Seg>| -> bool {
+        if target.is_absolute() {
+            return false;
+        }
+        let mut parts = Vec::new();
+        for c in target.components() {
+            match c {
+                Component::Normal(name) => parts.push(Seg::Normal(name.to_os_string())),
+                Component::CurDir => {}
+                Component::ParentDir => parts.push(Seg::Parent),
+                Component::RootDir | Component::Prefix(_) => return false,
+            }
+        }
+        // `pending` is a stack processed from its end: push reversed so the target is resolved before what follows.
+        pending.extend(parts.into_iter().rev());
+        true
+    };
+    let mut pending: Vec<Seg> = Vec::new();
+    if !push_target(target, &mut pending) {
+        return false;
+    }
+    let mut expansions = 0usize;
+    while let Some(seg) = pending.pop() {
+        match seg {
+            Seg::Parent => {
+                if resolved.pop().is_none() {
+                    return false; // Climbed above the library root.
+                }
+                cur.pop();
+            }
+            Seg::Normal(name) => {
+                let candidate = cur.join(&name);
+                match fs::symlink_metadata(&candidate) {
+                    Ok(md) if md.file_type().is_symlink() => {
+                        expansions += 1;
+                        if expansions > 40 {
+                            return false;
+                        }
+                        let Ok(next) = fs::read_link(&candidate) else { return false };
+                        // A symlink target resolves relative to its own folder (`cur`), which does not advance.
+                        if !push_target(&next, &mut pending) {
+                            return false;
+                        }
+                    }
+                    Ok(_) => {
+                        cur.push(&name);
+                        resolved.push(name);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        // Keep the unresolved tail normalized lexically; a later `..` may still leave the root.
+                        cur.push(&name);
+                        resolved.push(name);
+                    }
+                    Err(_) => return false,
+                }
+            }
+        }
+    }
+    let Ok(rel) = cur.strip_prefix(&root_real) else { return false };
+    let mut components = rel.components();
+    let Some(Component::Normal(first)) = components.next() else { return false };
+    moved_dirs.iter().any(|d| std::ffi::OsStr::new(d) == first)
+}
+
+/// Read a symlink and keep it only when its target stays inside the managed trees being moved; absolute links,
+/// relative links that climb out of the root and links into unmanaged paths of the root are refused. On non-Unix
+/// platforms links stay refused as before.
+#[cfg(unix)]
+fn internal_link_target(root: &Path, moved_dirs: &[String], link: &Path) -> Result<PathBuf> {
+    let target = fs::read_link(link).at(link)?;
+    if link_target_within_moved(root, moved_dirs, link, &target) {
+        Ok(target)
+    } else {
+        Err(MoveError::Link { path: link.to_path_buf() }.into())
+    }
+}
+
+#[cfg(not(unix))]
+fn internal_link_target(_root: &Path, _moved_dirs: &[String], link: &Path) -> Result<PathBuf> {
+    Err(MoveError::Link { path: link.to_path_buf() }.into())
+}
+
+#[cfg(unix)]
+fn create_symlink(target: &Path, link: &Path) -> Result<()> {
+    std::os::unix::fs::symlink(target, link).at(link)
+}
+
+#[cfg(not(unix))]
+fn create_symlink(_target: &Path, link: &Path) -> Result<()> {
+    Err(MoveError::Link { path: link.to_path_buf() }.into())
 }
 
 /// A short, unique sibling path for holding an existing empty target directory while staging is published in its
@@ -1707,6 +1889,32 @@ mod tests {
         assert_eq!(fs::read(target.join("venvs/basalt/v0.8.0-cuda13/.venv/pyvenv.cfg")).unwrap(), b"home = C:/Python312\n");
         assert_eq!(fs::read(target.join("venvs/basalt/v0.8.0-cuda13/.venv/Lib/site-packages/demo-1.0.dist-info/METADATA")).unwrap(), b"Metadata-Version: 2.1\nName: demo\nVersion: 1.0\n");
         assert_eq!(fs::read(src.join("notes.txt")).unwrap(), b"mine", "the old root keeps only what the person put there");
+    }
+
+    /// Shared components live under `<library>/components`: the Strata control bundle and the pinned Pi component
+    /// (its receipt and executable inside `<components>/pi/<version>/<platform>/`). A move must take the whole folder so
+    /// Pi and the shared engine components still work at the new root.
+    #[test]
+    fn a_move_takes_components_including_pi_and_the_strata_control() {
+        let d = tempfile::tempdir().unwrap();
+        let src = library(d.path());
+        let pi = src.join("components/pi/1.12.0/windows-x64");
+        write(&pi.join("component.json"), b"{\"component\":\"pi\",\"version\":\"1.12.0\"}");
+        write(&pi.join("pi.exe"), b"fake pi executable");
+        let control = src.join("components/strata-control-0.1.77");
+        write(&control.join("component.json"), b"{\"component\":\"strata-control-0.1.77\"}");
+        write(&control.join("python/python.exe"), b"fake python");
+
+        let target = d.path().join("Plinth2");
+        let plan = plan_move_with(&src, &target, MoveOptions { force_copy: true, available_bytes: None }).unwrap();
+        assert!(plan.dirs.iter().any(|dir| dir == "components"), "components is part of the move: {:?}", plan.dirs);
+        let out = move_library(&plan, &CollectMoveSink::default(), &CancelToken::default()).unwrap();
+        assert!(out.left_behind.contains(&src.join("components")), "{:?}", out.left_behind);
+        assert_eq!(fs::read(target.join("components/pi/1.12.0/windows-x64/component.json")).unwrap(), b"{\"component\":\"pi\",\"version\":\"1.12.0\"}");
+        assert_eq!(fs::read(target.join("components/pi/1.12.0/windows-x64/pi.exe")).unwrap(), b"fake pi executable");
+        assert_eq!(fs::read(target.join("components/strata-control-0.1.77/component.json")).unwrap(), b"{\"component\":\"strata-control-0.1.77\"}");
+        assert_eq!(fs::read(target.join("components/strata-control-0.1.77/python/python.exe")).unwrap(), b"fake python");
+        assert!(src.join("components/pi/1.12.0/windows-x64/pi.exe").is_file(), "the source copy stays in a cross-volume move");
     }
 
     /// If a move cannot write its staging copy (here the target's parent is a user's file), the isolated environment
@@ -3234,6 +3442,251 @@ mod tests {
                 assert!(!target.exists(), "the target created only for the move is removed on rollback");
             }
             assert_eq!(collect.events().last().unwrap().state, MoveState::Failed);
+        }
+    }
+
+    /// Issue #751: a relative symlink inside the library (like CPython's `python -> python3.12`) must survive a
+    /// same-volume rename with its target unchanged, so it still resolves at the new root.
+    #[cfg(unix)]
+    #[test]
+    fn a_same_volume_move_keeps_in_tree_relative_symlinks_working() {
+        use std::os::unix::fs::symlink;
+        let d = tempfile::tempdir().unwrap();
+        let src = library(d.path());
+        let engine = src.join("engines/llama_cpp/b1");
+        write(&engine.join("libggml.so.1"), b"ggml-bytes");
+        symlink("libggml.so.1", engine.join("libggml.so")).unwrap();
+        let model = src.join("models/local/M/imported");
+        symlink("m.gguf", model.join("m-alias.gguf")).unwrap();
+        symlink("../../../../store/sha256/aa/blob", model.join("store-blob.gguf")).unwrap();
+        let target = d.path().join("Plinth2");
+        let plan = plan_move(&src, &target).unwrap();
+        assert!(plan.same_volume);
+        let sink = CollectMoveSink::default();
+        let out = move_library(&plan, &sink, &CancelToken::default()).unwrap();
+        assert!(!out.copied);
+
+        let moved_engine = target.join("engines/llama_cpp/b1");
+        let moved_link = moved_engine.join("libggml.so");
+        assert!(fs::symlink_metadata(&moved_link).unwrap().file_type().is_symlink(), "the link stays a link");
+        assert_eq!(fs::read_link(&moved_link).unwrap(), PathBuf::from("libggml.so.1"));
+        assert_eq!(fs::read(&moved_link).unwrap(), b"ggml-bytes", "the link resolves at the new root");
+        assert_eq!(fs::read_link(target.join("models/local/M/imported/m-alias.gguf")).unwrap(), PathBuf::from("m.gguf"));
+        assert_eq!(fs::read(target.join("models/local/M/imported/m-alias.gguf")).unwrap(), vec![7u8; 4096]);
+        let moved_cross = target.join("models/local/M/imported/store-blob.gguf");
+        assert_eq!(fs::read_link(&moved_cross).unwrap(), PathBuf::from("../../../../store/sha256/aa/blob"));
+        assert_eq!(fs::read(&moved_cross).unwrap(), vec![7u8; 4096]);
+        assert!(!src.join("engines").exists() && !src.join("models").exists());
+        assert_eq!(fs::read(src.join("notes.txt")).unwrap(), b"mine");
+        assert_eq!(sink.events().last().unwrap().state, MoveState::Done);
+    }
+
+    /// Issue #751: a cross-volume copy with a forced copy path must recreate each in-tree relative link with the
+    /// same link target, verify it against the source, and still keep the source copy at the old root.
+    #[cfg(unix)]
+    #[test]
+    fn a_cross_volume_copy_rebuilds_in_tree_relative_symlinks_and_verifies_them() {
+        use std::os::unix::fs::symlink;
+        let d = tempfile::tempdir().unwrap();
+        let src = library(d.path());
+        let engine = src.join("engines/llama_cpp/b1");
+        write(&engine.join("python3.12"), b"python");
+        symlink("python3.12", engine.join("python")).unwrap();
+        write(&engine.join("libggml.so.1"), b"ggml");
+        symlink("libggml.so.1", engine.join("libggml.so")).unwrap();
+        let target = d.path().join("Plinth2");
+        let plan = plan_move_with(&src, &target, MoveOptions { force_copy: true, available_bytes: None }).unwrap();
+        assert!(!plan.same_volume);
+        let sink = CollectMoveSink::default();
+        let out = move_library(&plan, &sink, &CancelToken::default()).unwrap();
+        assert!(out.copied);
+
+        let moved_engine = target.join("engines/llama_cpp/b1");
+        for (name, expected, bytes) in [("python", "python3.12", b"python".as_slice()), ("libggml.so", "libggml.so.1", b"ggml".as_slice())] {
+            let link = moved_engine.join(name);
+            assert!(fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "{name} is rebuilt as a link");
+            assert_eq!(fs::read_link(&link).unwrap(), PathBuf::from(expected), "{name} keeps its relative target");
+            assert_eq!(fs::read(&link).unwrap(), bytes, "{name} resolves at the new root");
+        }
+        assert!(fs::symlink_metadata(engine.join("python")).unwrap().file_type().is_symlink(), "source link stays");
+        assert_eq!(fs::read_link(engine.join("python")).unwrap(), PathBuf::from("python3.12"));
+        assert!(leftover_staging(&target).is_none());
+        assert_eq!(sink.events().last().unwrap().state, MoveState::Done);
+        assert_eq!(out.files, plan.files);
+    }
+
+    /// The verification step compares link targets, not only that both entries are links: a staged link changed to a
+    /// different (even in-tree) target is a mismatch, not a successful move.
+    #[cfg(unix)]
+    #[test]
+    fn verification_compares_link_targets_not_only_link_kind() {
+        use std::os::unix::fs::symlink;
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("src");
+        let dst = d.path().join("dst");
+        fs::create_dir_all(src.join("engines/b1")).unwrap();
+        fs::create_dir_all(dst.join("engines/b1")).unwrap();
+        write(&src.join("engines/b1/libggml.so.1"), b"one");
+        write(&src.join("engines/b1/libggml.so.2"), b"two");
+        write(&dst.join("engines/b1/libggml.so.1"), b"one");
+        write(&dst.join("engines/b1/libggml.so.2"), b"two");
+        symlink("libggml.so.1", src.join("engines/b1/libggml.so")).unwrap();
+        symlink("libggml.so.2", dst.join("engines/b1/libggml.so")).unwrap();
+        let dirs = vec!["engines".to_string()];
+        let err = verify_tree_equal(&src, &dirs, &src.join("engines"), &dst.join("engines"), &CancelToken::default()).unwrap_err();
+        assert!(matches!(err, Error::Move(MoveError::VerifyFailed { .. })), "{err:?}");
+    }
+
+    /// Issue #751: absolute links and relative links that climb out of the library root are still refused, both when
+    /// planning and when a link is added after planning, and neither the source nor an existing empty target changes.
+    #[cfg(unix)]
+    #[test]
+    fn links_leaving_the_library_are_still_refused_and_leave_source_and_target_unchanged() {
+        use std::os::unix::fs::symlink;
+        for kind in ["absolute", "relative_escape"] {
+            for copy in [false, true] {
+                for target_exists in [false, true] {
+                    let d = tempfile::tempdir().unwrap();
+                    let src = library(d.path());
+                    let outside = d.path().join("outside.txt");
+                    write(&outside, b"outside");
+                    let target = d.path().join("Plinth2");
+                    let target_handle = if target_exists {
+                        fs::create_dir_all(&target).unwrap();
+                        Some(same_file::Handle::from_path(&target).unwrap())
+                    } else {
+                        None
+                    };
+                    let opts = MoveOptions { force_copy: copy, available_bytes: None };
+                    let plan = plan_move_with(&src, &target, opts).unwrap();
+                    let link = src.join("engines/llama_cpp/b1/bad-link");
+                    let link_target = if kind == "absolute" { outside.clone() } else { PathBuf::from("../../../../outside.txt") };
+                    symlink(&link_target, &link).unwrap();
+
+                    let plan_err = plan_move_with(&src, &target, opts).unwrap_err();
+                    match &plan_err {
+                        Error::Move(MoveError::Link { path }) => assert_eq!(path, &link, "{kind} copy={copy}"),
+                        other => panic!("{kind} copy={copy}: {other:?}"),
+                    }
+                    let err = move_library(&plan, &CollectMoveSink::default(), &CancelToken::default()).unwrap_err();
+                    match &err {
+                        Error::Move(MoveError::Link { path }) => {
+                            assert_eq!(path, &link, "{kind} copy={copy} target_exists={target_exists}")
+                        }
+                        other => panic!("{kind} copy={copy} target_exists={target_exists}: {other:?}"),
+                    }
+                    assert_eq!(fs::read(&outside).unwrap(), b"outside");
+                    assert!(src.join("store/sha256/aa/blob").is_file(), "source files stay");
+                    assert!(src.join("models/local/M/imported/m.gguf").is_file(), "source models stay");
+                    assert_eq!(fs::read_link(&link).unwrap(), link_target, "the refused link stays untouched");
+                    assert_eq!(fs::read(src.join("notes.txt")).unwrap(), b"mine");
+                    assert!(leftover_staging(&target).is_none(), "no staging copy remains");
+                    if let Some(handle) = target_handle {
+                        assert!(target.is_dir() && is_empty(&target), "existing empty target stays empty");
+                        assert_eq!(same_file::Handle::from_path(&target).unwrap(), handle, "target directory identity stays");
+                    } else {
+                        assert!(!target.exists(), "no target root is created");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Codex P2 #753: a link may stay inside the library root and still point outside every managed folder that is
+    /// actually moved. Such a link would dangle after the move, so it is refused both at plan time and at move time.
+    #[cfg(unix)]
+    #[test]
+    fn links_to_unmanaged_parts_of_the_root_are_refused() {
+        use std::os::unix::fs::symlink;
+        for kind in ["root_file", "unmanaged_dir"] {
+            for copy in [false, true] {
+                for target_exists in [false, true] {
+                    let d = tempfile::tempdir().unwrap();
+                    let src = library(d.path());
+                    write(&src.join("custom").join("data.txt"), b"unmanaged");
+                    let target = d.path().join("Plinth2");
+                    let target_handle = if target_exists {
+                        fs::create_dir_all(&target).unwrap();
+                        Some(same_file::Handle::from_path(&target).unwrap())
+                    } else {
+                        None
+                    };
+                    let opts = MoveOptions { force_copy: copy, available_bytes: None };
+                    let plan = plan_move_with(&src, &target, opts).unwrap();
+                    let (link, link_target, expected): (PathBuf, PathBuf, &[u8]) = if kind == "root_file" {
+                        (src.join("engines/notes-link"), PathBuf::from("../notes.txt"), b"mine")
+                    } else {
+                        (src.join("engines/custom-link"), PathBuf::from("../custom/data.txt"), b"unmanaged")
+                    };
+                    symlink(&link_target, &link).unwrap();
+                    assert_eq!(fs::read(&link).unwrap(), expected, "the link works in the source before the move");
+
+                    let plan_err = plan_move_with(&src, &target, opts).unwrap_err();
+                    match &plan_err {
+                        Error::Move(MoveError::Link { path }) => assert_eq!(path, &link, "{kind} copy={copy}"),
+                        other => panic!("{kind} copy={copy}: {other:?}"),
+                    }
+                    let err = move_library(&plan, &CollectMoveSink::default(), &CancelToken::default()).unwrap_err();
+                    match &err {
+                        Error::Move(MoveError::Link { path }) => {
+                            assert_eq!(path, &link, "{kind} copy={copy} target_exists={target_exists}")
+                        }
+                        other => panic!("{kind} copy={copy} target_exists={target_exists}: {other:?}"),
+                    }
+                    assert_eq!(fs::read_link(&link).unwrap(), link_target);
+                    assert_eq!(fs::read(src.join("store/sha256/aa/blob")).unwrap(), vec![7u8; 4096]);
+                    assert_eq!(fs::read(src.join("custom/data.txt")).unwrap(), b"unmanaged");
+                    assert_eq!(fs::read(src.join("notes.txt")).unwrap(), b"mine");
+                    assert!(leftover_staging(&target).is_none(), "no staging copy remains");
+                    if let Some(handle) = target_handle {
+                        assert!(target.is_dir() && is_empty(&target), "existing empty target stays empty");
+                        assert_eq!(same_file::Handle::from_path(&target).unwrap(), handle, "target directory identity stays");
+                    } else {
+                        assert!(!target.exists(), "no target root is created");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Codex P2 #753: an existing symlink in the prefix (`engines/a -> .`) must be resolved before checking depth, so
+    /// `a/../../outside/missing` is refused even though the lexically normalized depth looks inside the root and the
+    /// final component does not exist.
+    #[cfg(unix)]
+    #[test]
+    fn a_dangling_link_target_through_a_symlink_cannot_escape_the_root() {
+        use std::os::unix::fs::symlink;
+        for copy in [false, true] {
+            let d = tempfile::tempdir().unwrap();
+            let src = library(d.path());
+            let target = d.path().join("Plinth2");
+            let opts = MoveOptions { force_copy: copy, available_bytes: None };
+            let a = src.join("engines/a");
+            symlink(".", &a).unwrap();
+            assert!(a.is_dir(), "the in-tree self-folder link works before the move");
+            // The legitimate `.` link is accepted, so the plan succeeds before the escaping dangling link is added.
+            let plan = plan_move_with(&src, &target, opts).unwrap();
+            let b = src.join("engines/b");
+            let escape = "a/../../outside/missing";
+            symlink(escape, &b).unwrap();
+            assert!(!d.path().join("outside/missing").exists(), "the escaping tail is dangling");
+
+            let plan_err = plan_move_with(&src, &target, opts).unwrap_err();
+            match &plan_err {
+                Error::Move(MoveError::Link { path }) => assert_eq!(path, &b, "copy={copy}"),
+                other => panic!("copy={copy}: {other:?}"),
+            }
+            let err = move_library(&plan, &CollectMoveSink::default(), &CancelToken::default()).unwrap_err();
+            match &err {
+                Error::Move(MoveError::Link { path }) => assert_eq!(path, &b, "copy={copy}"),
+                other => panic!("copy={copy}: {other:?}"),
+            }
+            assert!(a.is_dir(), "the legitimate link and its folder stay usable in the source");
+            assert_eq!(fs::read_link(&a).unwrap(), PathBuf::from("."));
+            assert_eq!(fs::read_link(&b).unwrap(), PathBuf::from(escape));
+            assert_eq!(fs::read(src.join("store/sha256/aa/blob")).unwrap(), vec![7u8; 4096]);
+            assert!(!target.exists(), "no target root is created");
+            assert!(leftover_staging(&target).is_none(), "no staging copy remains");
         }
     }
 

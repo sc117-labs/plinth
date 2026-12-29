@@ -416,6 +416,29 @@ pub fn basalt_exe_name() -> &'static str {
 pub const BASALT_EXE_SIZE: u64 = 207_360_512;
 pub const BASALT_EXE_SHA256: &str = "0604d8dcfee097aaad5fb2ec50314d21fec29ab12cf2c6997c9f4ef54af6e2c7";
 
+// ---- Pi coding agent -------------------------------------------------------------------------
+
+/// The official Pi release Plinth pins. The version moves only with a Plinth release: the URLs,
+/// exact sizes and SHA-256 values below are compile-time pins, checked again after every download
+/// and again before an archive is unpacked.
+pub const PI_VERSION: &str = "1.12.0";
+
+/// Official Pi v1.12.0 Windows x64 standalone archive (zip, `pi.exe` at the archive root).
+pub const PI_WINDOWS_X64: Asset = Asset {
+    name: "pi-windows-x64.zip",
+    url: "https://github.com/earendil-works/pi/releases/download/v1.12.0/pi-windows-x64.zip",
+    size: 62_104_500,
+    sha256: "e5a6085dabaeb534bf3893efab2976c56513dc14b61434e8e70c62af624950ee",
+};
+
+/// Official Pi v1.12.0 Linux x64 standalone archive (tar.gz, executable and assets below `pi/`).
+pub const PI_LINUX_X64: Asset = Asset {
+    name: "pi-linux-x64.tar.gz",
+    url: "https://github.com/earendil-works/pi/releases/download/v1.12.0/pi-linux-x64.tar.gz",
+    size: 59_087_655,
+    sha256: "993e539ef8b49a0b90e6ea2bf343521af1f340917e4bbeef66c30b71711a0966",
+};
+
 // ---- Checking ------------------------------------------------------------------------------
 
 /// What a size check found for one URL of an asset.

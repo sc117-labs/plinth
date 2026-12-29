@@ -345,7 +345,7 @@ fn check_control_metadata(root: &Path, files: &[FileEntry], key: &Key) -> Result
     } else {
         "python/bin/python"
     };
-    for required in ["BUNDLE.json", "strata.py", "serve/server.py", python] {
+    for required in ["strata.py", "serve/server.py", python] {
         require(
             files
                 .iter()
@@ -353,18 +353,39 @@ fn check_control_metadata(root: &Path, files: &[FileEntry], key: &Key) -> Result
             "incomplete Control package",
         )?;
     }
-    let bundle: serde_json::Value =
-        serde_json::from_slice(&read_small(&root.join("BUNDLE.json"), 8 * 1024 * 1024)?)
-            .map_err(|error| invalid(format!("invalid Control BUNDLE.json: {error}")))?;
-    require(
-        bundle["component"] == "strata-control" && bundle["version"] == key.version,
-        "incorrect Control identity",
-    )?;
-    if let Some(platform_value) = bundle.get("platform") {
+    let bundle_entry = files.iter().find(|file| file.path == "BUNDLE.json");
+    if bundle_entry.is_some_and(|file| file.bytes == 0) {
+        return Err(invalid("incomplete Control package"));
+    }
+    if bundle_entry.is_some() {
+        // Legacy 0.1.94 and older Control bundles carry BUNDLE.json; it stays authoritative when present.
+        let bundle: serde_json::Value =
+            serde_json::from_slice(&read_small(&root.join("BUNDLE.json"), 8 * 1024 * 1024)?)
+                .map_err(|error| invalid(format!("invalid Control BUNDLE.json: {error}")))?;
         require(
-            platform_value.as_str() == Some(platform),
-            "incorrect Control platform",
+            bundle["component"] == "strata-control" && bundle["version"] == key.version,
+            "incorrect Control identity",
         )?;
+        if let Some(platform_value) = bundle.get("platform") {
+            require(
+                platform_value.as_str() == Some(platform),
+                "incorrect Control platform",
+            )?;
+        }
+    } else {
+        // 0.1.95 and newer Control bundles carry root VERSION (and usually COMMIT); COMMIT is not required.
+        require(
+            files
+                .iter()
+                .any(|file| file.path == "VERSION" && file.bytes > 0),
+            "incomplete Control package",
+        )?;
+        let raw = read_small(&root.join("VERSION"), 64 * 1024)?;
+        let text = String::from_utf8(raw)
+            .map_err(|_| invalid("invalid Control VERSION: not UTF-8"))?;
+        let version = crate::control::parse_version_file_text(&text)
+            .ok_or_else(|| invalid("invalid Control VERSION"))?;
+        require(version == key.version, "incorrect Control identity")?;
     }
     Ok(())
 }

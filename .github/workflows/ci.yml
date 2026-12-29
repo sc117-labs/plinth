@@ -75,6 +75,10 @@ jobs:
       - name: Build fake engine helper for adopted standard-benchmark unit tests
         run: cargo build -p plinth-engines --bin plinth_fake_engine
 
+      # The Strata Control version regression test runs the fake engine example beside its synthetic packages.
+      - name: Build fake Strata engine example for issue #742 regression test
+        run: cargo build -p plinth-engines --example fake_engine
+
       - name: Unit tests of plinth-runtime, plinth-engines and plinth-cli
         env:
           PLINTH_TEST_PYTHON: ${{ steps.python.outputs.python-path }}
@@ -101,6 +105,11 @@ jobs:
       # here on purpose: nothing in this file starts Python.
       - name: Engine order integration test (in-process, no engine or model)
         run: cargo test -p plinth-engines --test engine_order
+
+      # Issue #742 regression: legacy BUNDLE.json and 0.1.95+ VERSION-only Strata Control bundles, using synthetic
+      # packages, a loopback fake GitHub and the fake engine; no real download, model, GPU or user folder.
+      - name: Strata Control version regression test (synthetic packages, no GPU or model)
+        run: cargo test -p plinth-engines --test issue_742_control_version
 
       # The contract suite starts the fake helper (a real loopback process, fixed bytes) and checks
       # launch -> health -> one streaming chat -> one audio request -> stop -> the port is free. No

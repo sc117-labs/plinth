@@ -31,7 +31,13 @@ fn main() {
             if !script.contains("incompatible") { println!("--gguf --out --no-vision --compat-bf16 --mmproj --verify"); }
         }
         Some("--list-flags") => println!("--model --serve --adapt-decay\n--adapt-every"),
-        Some("-c") => println!("3"),
+        Some("-c") => {
+            if args.get(1).is_some_and(|a| a.contains("PYTHONDONTWRITEBYTECODE")) {
+                println!("{}", std::env::var("PYTHONDONTWRITEBYTECODE").unwrap_or_default());
+            } else {
+                println!("3");
+            }
+        }
         _ => std::process::exit(1),
     }
 }

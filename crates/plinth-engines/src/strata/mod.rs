@@ -768,7 +768,7 @@ impl StrataAdapter {
                 }
                 if let Some(required) = &info.min_runtime {
                     let actual = components.get("release_json").and_then(|p| control::control_version_from_release(p))
-                        .or_else(|| components.get("control_dir").and_then(|d| control::control_version_from_release(&d.join("BUNDLE.json"))));
+                        .or_else(|| components.get("control_dir").and_then(|d| control::control_version_from_dir(d)));
                     if let Err(why) = check_control_requirement(required, actual.as_deref(), &format!("Strata {} ({})", info.version, info.shape.label())) {
                         if !rejected.iter().any(|r| r.root == dir) {
                             rejected.push(RejectedBuild {
@@ -783,7 +783,7 @@ impl StrataAdapter {
                     }
                 }
                 let mut missing: Vec<String> = Vec::new();
-                for (k, what) in [("python", "Python interpreter (--python)"), ("control_dir", "control server folder (--control, the Strata terminal folder with serve/server.py)"), ("release_json", "release.json of the control folder (docs/data/release.json or BUNDLE.json)")] {
+                for (k, what) in [("python", "Python interpreter (--python)"), ("control_dir", "control server folder (--control, the Strata terminal folder with serve/server.py)"), ("release_json", "release file of the control folder (docs/data/release.json, BUNDLE.json or VERSION)")] {
                     if !components.contains_key(k) {
                         missing.push(what.to_string());
                     }
@@ -1334,7 +1334,7 @@ pub(crate) fn build_control_version(build: &InstalledBuild) -> Option<String> {
         return Some(v);
     }
     build.components.get("control_dir").and_then(|dir| {
-        crate::control::control_version_from_release(&dir.join("BUNDLE.json"))
+        crate::control::control_version_from_dir(dir)
             .or_else(|| crate::control::control_version_from_release(&dir.join("docs").join("data").join("release.json")))
     })
 }
@@ -2033,7 +2033,7 @@ impl EngineAdapter for StrataAdapter {
         let required = manifest_min_runtime_of(&found.root, &found.server_exe).map_err(Error::Unsupported)?;
         if let Some(required) = &required {
             let actual = found.components.get("release_json").and_then(|p| control::control_version_from_release(p))
-                .or_else(|| found.components.get("control_dir").and_then(|d| control::control_version_from_release(&d.join("BUNDLE.json"))));
+                .or_else(|| found.components.get("control_dir").and_then(|d| control::control_version_from_dir(d)));
             check_control_requirement(required, actual.as_deref(), &format!("Strata {} ({})", found.version, found.backend.as_str()))
                 .map_err(|why| Error::Unsupported(format!("The Strata engine folder {} failed validation: {why}. Nothing was changed.", found.root.display())))?;
         }
@@ -4368,6 +4368,41 @@ mod tests {
         assert_eq!(b.components["control_dir"], ctl);
         assert!(b.components["python"].is_file());
         assert!(b.server_exe.ends_with("strata.exe"));
+    }
+
+    /// 0.1.95+ Terminal/Control bundles have root VERSION + COMMIT instead of BUNDLE.json; scanning, min_runtime
+    /// validation and import must all read the version from VERSION and record that file.
+    #[test]
+    fn a_new_format_terminal_install_is_found_and_imported_with_version_file() {
+        let t = tempfile::tempdir().unwrap();
+        let data = t.path().join("Strata");
+        let dir = upstream_folder_version(&data.join("components/engine/0.1.96-windows-x86_64-cuda-cuda12"), "0.1.96");
+        let manifest_path = dir.join("engine-component.json");
+        let mut manifest: serde_json::Value = serde_json::from_slice(&std::fs::read(&manifest_path).unwrap()).unwrap();
+        manifest["min_runtime"] = serde_json::json!("0.1.96");
+        std::fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
+        let ctl = data.join("terminal").join("0.2.44");
+        std::fs::create_dir_all(ctl.join("serve")).unwrap();
+        std::fs::create_dir_all(ctl.join("tools")).unwrap();
+        std::fs::write(ctl.join("serve/server.py"), b"x").unwrap();
+        std::fs::write(ctl.join("tools/strata_tokenizer.py"), b"x").unwrap();
+        let py = crate::install::control_python(&ctl);
+        std::fs::create_dir_all(py.parent().unwrap()).unwrap();
+        std::fs::write(&py, b"py").unwrap();
+        std::fs::write(ctl.join("VERSION"), b"0.1.96\n").unwrap();
+        std::fs::write(ctl.join("COMMIT"), b"abc\n").unwrap();
+        let a = StrataAdapter::new(Library::new(t.path().join("lib"))).with_scan_dir(&data, "a folder you added");
+        let found = a.discover_existing();
+        assert_eq!(found.len(), 1, "{found:?} rejected={:?}", a.discover_rejected());
+        let f = &found[0];
+        assert_eq!(f.components["control_dir"], ctl);
+        assert_eq!(f.components["release_json"], ctl.join("VERSION"));
+        assert!(f.missing.is_empty(), "{:?}", f.missing);
+        let b = a.import(f, &crate::adapter::NoProgress).unwrap();
+        assert_eq!(b.components["control_dir"], ctl);
+        assert_eq!(b.components["release_json"], ctl.join("VERSION"));
+        assert_eq!(build_control_version(&b).as_deref(), Some("0.1.96"));
+        assert_eq!(StrataAdapter::control_version_of(&b).unwrap(), "strata-control 0.1.96");
     }
 
     #[test]

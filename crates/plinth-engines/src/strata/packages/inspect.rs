@@ -367,7 +367,7 @@ pub fn inspect_drafter(root: &Path, asset: &Asset) -> Result<Candidate> {
     })
 }
 
-/// The host supplies the complete, approved extraction inventory. BUNDLE.json
+/// The host supplies the complete, approved extraction inventory. `BUNDLE.json`/`VERSION`
 /// alone cannot authenticate the other files of a Control tree.
 pub(super) fn control(root: &Path, key: &Key, files: &[FileEntry]) -> Result<Candidate> {
     key.check()?;
@@ -376,23 +376,40 @@ pub(super) fn control(root: &Path, key: &Key, files: &[FileEntry]) -> Result<Can
     } else {
         "python/bin/python"
     };
+    let bundle_entry = files.iter().find(|f| f.path == "BUNDLE.json");
+    if bundle_entry.is_some_and(|f| f.bytes == 0) {
+        return Err(invalid("incomplete Control"));
+    }
+    let has_bundle = bundle_entry.is_some();
+    let has_version = files.iter().any(|f| f.path == "VERSION" && f.bytes > 0);
     require(
         key.track.kind == Kind::Control
-            && ["BUNDLE.json", "strata.py", "serve/server.py", python]
+            && ["strata.py", "serve/server.py", python]
                 .iter()
-                .all(|name| files.iter().any(|f| f.path == *name && f.bytes > 0)),
+                .all(|name| files.iter().any(|f| f.path == *name && f.bytes > 0))
+            && (has_bundle || has_version),
         "incomplete Control",
     )?;
     check_files(root, files)?;
-    let bundle: serde_json::Value = serde_json::from_slice(&read(&root.join("BUNDLE.json"))?)?;
-    require(
-        bundle["component"] == "strata-control"
-            && bundle["version"] == key.version
-            && bundle
-                .get("platform")
-                .is_none_or(|p| p.as_str() == key.track.platform.as_deref()),
-        "incorrect Control identity",
-    )?;
+    if has_bundle {
+        // Legacy 0.1.94 and older Control bundles carry BUNDLE.json; it stays authoritative when present.
+        let bundle: serde_json::Value = serde_json::from_slice(&read(&root.join("BUNDLE.json"))?)?;
+        require(
+            bundle["component"] == "strata-control"
+                && bundle["version"] == key.version
+                && bundle
+                    .get("platform")
+                    .is_none_or(|p| p.as_str() == key.track.platform.as_deref()),
+            "incorrect Control identity",
+        )?;
+    } else {
+        // 0.1.95 and newer Control bundles carry root VERSION (and usually COMMIT); COMMIT is not required.
+        let text = String::from_utf8(read(&root.join("VERSION"))?)
+            .map_err(|_| invalid("invalid Control VERSION: not UTF-8"))?;
+        let version = crate::control::parse_version_file_text(&text)
+            .ok_or_else(|| invalid("invalid Control VERSION"))?;
+        require(version == key.version, "incorrect Control identity")?;
+    }
     Ok(Candidate {
         src: root.into(),
         key: key.clone(),

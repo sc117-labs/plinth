@@ -269,6 +269,79 @@ fn local_control(store: &Store<'_>, root: &Path, version: &str) -> Installed {
     store.install_control(&asset, root, &files).unwrap()
 }
 
+#[test]
+fn control_metadata_accepts_legacy_bundle_and_new_version_file() {
+    let t = tempdir().unwrap();
+    let root = t.path().join("new-format-control");
+    let version = "0.1.96";
+    let entries: Vec<(&str, Vec<u8>)> = vec![
+        ("VERSION", format!("{version}\n").into_bytes()),
+        ("COMMIT", b"0123456789abcdef0123456789abcdef01234567\n".to_vec()),
+        ("strata.py", b"print('synthetic')\n".to_vec()),
+        ("serve/server.py", b"synthetic".to_vec()),
+        ("python/python.exe", b"synthetic".to_vec()),
+    ];
+    let files: Vec<FileEntry> = entries
+        .iter()
+        .map(|(path, bytes)| {
+            let target = root.join(path);
+            fs::create_dir_all(target.parent().unwrap()).unwrap();
+            fs::write(&target, bytes).unwrap();
+            FileEntry {
+                path: (*path).into(),
+                bytes: bytes.len() as u64,
+                sha256: hex::encode(Sha256::digest(bytes)),
+            }
+        })
+        .collect();
+    let key = Key {
+        track: Track {
+            kind: Kind::Control,
+            platform: Some("windows-x86_64".into()),
+            backends: vec![],
+            variant: String::new(),
+        },
+        version: version.into(),
+        build_id: "00".repeat(32),
+        fingerprint: "00".repeat(32),
+    };
+    check_control_metadata(&root, &files, &key).unwrap();
+    let wrong = Key { version: "0.1.97".into(), ..key.clone() };
+    assert!(check_control_metadata(&root, &files, &wrong).is_err());
+
+    // An empty VERSION is invalid, and COMMIT alone is not a version record.
+    fs::write(root.join("VERSION"), b" \n").unwrap();
+    let empty: Vec<FileEntry> = files
+        .iter()
+        .map(|f| {
+            if f.path == "VERSION" {
+                FileEntry { path: "VERSION".into(), bytes: 2, sha256: hex::encode(Sha256::digest(b" \n")) }
+            } else {
+                f.clone()
+            }
+        })
+        .collect();
+    assert!(check_control_metadata(&root, &empty, &key).is_err());
+    fs::remove_file(root.join("VERSION")).unwrap();
+    let no_version: Vec<FileEntry> = files.iter().filter(|f| f.path != "VERSION").cloned().collect();
+    assert!(check_control_metadata(&root, &no_version, &key)
+        .unwrap_err()
+        .to_string()
+        .contains("incomplete Control package"));
+
+    // The legacy BUNDLE.json path stays unchanged and authoritative when present.
+    let legacy = t.path().join("legacy-control");
+    let bundle = serde_json::to_vec(&json!({"component": "strata-control", "version": version})).unwrap();
+    let files = [("BUNDLE.json", bundle), ("strata.py", b"synthetic".to_vec()), ("serve/server.py", b"synthetic".to_vec()), ("python/python.exe", b"synthetic".to_vec())]
+        .map(|(path, bytes)| {
+            let target = legacy.join(path);
+            fs::create_dir_all(target.parent().unwrap()).unwrap();
+            fs::write(&target, &bytes).unwrap();
+            FileEntry { path: path.into(), bytes: bytes.len() as u64, sha256: hex::encode(Sha256::digest(&bytes)) }
+        });
+    check_control_metadata(&legacy, &files, &key).unwrap();
+}
+
 fn local_candidate(root: &Path, version: &str, build: &str) -> Candidate {
     fs::create_dir_all(root).unwrap();
     let bytes = b"synthetic";
