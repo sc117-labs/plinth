@@ -32,6 +32,11 @@ export class FakeChats {
     this.covers = new Map();
     /** The saved web search service, with its key in memory only: `chats_tools_get` never returns the key. */
     this.search = null;
+    /** The optional Pi component (off until an explicit install) and the folder `pick_folder` answers. */
+    this.piInstalled = false;
+    this.piSupported = true;
+    this.pickedFolder = null;
+    this.piTask = null;
   }
   static HOSTS = { brave: 'api.search.brave.com', bocha: 'api.bocha.cn' };
   searchState() {
@@ -49,6 +54,7 @@ export class FakeChats {
       status: this.status,
       library: this.library,
       files: [...this.files.entries()],
+      piInstalled: this.piInstalled,
     });
   }
   restore(snap) {
@@ -65,6 +71,7 @@ export class FakeChats {
     this.status = s.status;
     this.library = s.library;
     this.files = new Map(s.files || []);
+    this.piInstalled = !!s.piInstalled;
   }
 
   /* ---------- helpers ---------- */
@@ -245,7 +252,23 @@ export class FakeChats {
   }
 
   /* ---------- the commands ---------- */
-  handles(cmd) { return cmd.startsWith('chats_') || cmd === 'chat_cancel' || cmd.startsWith('byok_'); }
+  handles(cmd) { return cmd.startsWith('chats_') || cmd === 'chat_cancel' || cmd.startsWith('byok_') || cmd.startsWith('pi_component_') || cmd === 'download_cancel' || cmd === 'pick_folder'; }
+  piStatus() {
+    const installed = this.piInstalled, supported = this.piSupported;
+    const dir = 'C:\\Plinth\\components\\pi\\1.12.0\\windows-x64';
+    return {
+      installed, supported, state: installed ? 'installed' : supported ? 'not_installed' : 'unsupported', pinned_version: '1.12.0',
+      version: installed ? '1.12.0' : null, exe: installed ? `${dir}\\pi.exe` : null, dir,
+      component_dir: 'C:\\Plinth\\components\\pi', platform: supported ? 'windows-x64' : null, license: null,
+      download_bytes: 62_104_500,
+      asset: { name: 'pi-windows-x64.zip', url: 'https://github.com/earendil-works/pi/releases/download/v1.12.0/pi-windows-x64.zip', size: 62_104_500, sha256: 'e5a6085dabaeb534bf3893efab2976c56513dc14b61434e8e70c62af624950ee' },
+    };
+  }
+  pi_component_status() { return this.piStatus(); }
+  pi_component_install() { const id = `pi-${this.next.request++}`; this.piTask = id; return { task_id: id }; }
+  pi_component_uninstall() { const removed = this.piInstalled; this.piInstalled = false; this.piTask = null; return { removed, status: this.piStatus() }; }
+  download_cancel({ task_id } = {}) { return { task_id, cancelled: true }; }
+  pick_folder() { return this.pickedFolder; }
   byok_get() { if (this.serviceError) throw this.serviceError; return this.service && { ...this.service }; }
   byok_save({ baseUrl, model }) { this.service = { baseUrl, model, keyRef: `ref-${this.next.request++}` }; return { ...this.service }; }
   byok_delete() { this.service = null; }
@@ -259,6 +282,7 @@ export class FakeChats {
   chats_status({ retry }) { if (retry && this.afterRetry) this.status = this.afterRetry; return structuredClone(this.status); }
   chats_create({ title = '', target = null, temporary = false, settings = {}, tools = null }) {
     if (!temporary) this.writable(0);
+    if (temporary && settings?.mode === 'pi') throw this.error('pi_temporary_unsupported');
     return this.meta(this.seed({ title, target: target ? this.picked(target) : null, temporary, settings, tools: this.checkedTools(tools) }));
   }
   checkedTools(tools) {
@@ -387,6 +411,7 @@ export class FakeChats {
   chats_set_target({ id, target: asked }) { const target = this.picked(asked); const c = this.need(id); c.grants = []; return { ...this.change(id, { target }), target }; }
   chats_set_settings({ id, settings }) {
     const c = this.need(id), current = c.settings || {}, next = structuredClone(settings);
+    if (id >= FakeChats.TEMPORARY && next.mode === 'pi') throw this.error('pi_temporary_unsupported');
     // As the real command: an assistant template (or an older page) omits mode/workspace, so the saved values stay.
     if (!Object.hasOwn(settings, 'mode') && Object.hasOwn(current, 'mode')) next.mode = structuredClone(current.mode);
     if (!Object.hasOwn(settings, 'workspace') && Object.hasOwn(current, 'workspace')) next.workspace = structuredClone(current.workspace);

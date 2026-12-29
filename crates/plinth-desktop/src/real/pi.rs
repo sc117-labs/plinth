@@ -26,13 +26,20 @@ fn status_value(lib: &EngLibrary) -> Value {
     serde_json::to_value(pi_component::status(lib)).unwrap_or(Value::Null)
 }
 
+/// Keeps the Pi host in step with a component status (after install, uninstall, or a fresh status read).
+pub(super) fn sync_host_executable(app: &App, status: &pi_component::PiStatus) {
+    app.chats.sync_pi_status(status);
+}
+
 /// State of the pinned Pi component: whether a healthy copy is installed, its executable path and
 /// version, and the pinned archive's name, URL, size and SHA-256 for this platform. Reads only.
 #[tauri::command]
 pub async fn pi_component_status(app: A<'_>) -> R<Value> {
     let app = app.inner().clone();
     let root = app.library_root().await;
-    tokio::task::spawn_blocking(move || status_value(&EngLibrary::new(root))).await.map_err(|e| e.to_string())
+    let status = tokio::task::spawn_blocking(move || pi_component::status(&EngLibrary::new(root))).await.map_err(|e| e.to_string())?;
+    sync_host_executable(&app, &status);
+    Ok(serde_json::to_value(status).unwrap_or(Value::Null))
 }
 
 /// Start installing the pinned Pi component. Returns the task id; progress goes to
@@ -77,6 +84,7 @@ pub async fn pi_component_install(handle: AppHandle, app: A<'_>) -> R<Value> {
         .await;
         match result {
             Ok(Ok(status)) => {
+                sync_host_executable(&app, &status);
                 app.log(&handle, "info", "pi", format!("Pi {} installed at {}", status.pinned_version, status.dir.display()));
                 let status = serde_json::to_value(status).unwrap_or(Value::Null);
                 emit(&handle, "done", 1.0, json!("Pi installed"), None, Some(status));
@@ -113,10 +121,10 @@ pub async fn pi_component_uninstall(app: A<'_>) -> R<Value> {
     uninstall_inner(app.inner().clone()).await
 }
 
-async fn uninstall_inner(app: Arc<App>) -> R<Value> {
+pub(super) async fn uninstall_inner(app: Arc<App>) -> R<Value> {
     let _write = app.begin_write()?;
     let root = app.library_root().await;
-    tokio::task::spawn_blocking(move || -> R<Value> {
+    let result = tokio::task::spawn_blocking(move || -> R<Value> {
         // Keep the write guard alive until the blocking uninstall has finished.
         let _write = _write;
         let lib = EngLibrary::new(root);
@@ -125,7 +133,9 @@ async fn uninstall_inner(app: Arc<App>) -> R<Value> {
         Ok(json!({ "removed": removed, "status": status }))
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())??;
+    app.chats.clear_pi_executable();
+    Ok(result)
 }
 
 struct DoneOnDrop(Arc<TaskCtl>);

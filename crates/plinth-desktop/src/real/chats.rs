@@ -23,7 +23,7 @@ use plinth_core::msg::{Code, Coded};
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -162,6 +162,32 @@ impl Chats {
 
     pub fn clear_pi_executable(&self) {
         self.pi.set_executable(None);
+    }
+
+    /// What the Pi component status says the host should use: a healthy installed executable, or nothing. Keeps the
+    /// host in step after install, uninstall and startup without touching the component itself.
+    pub fn sync_pi_status(&self, status: &plinth_engines::pi_component::PiStatus) {
+        if status.installed {
+            if let Some(exe) = status.exe.clone() {
+                self.set_pi_executable(exe);
+                return;
+            }
+        }
+        self.clear_pi_executable();
+    }
+
+    /// Finds the pinned, healthy Pi executable under a library root at application start (or after the active library
+    /// changes), wiring it into the host when installed and clearing the old path otherwise.
+    pub fn refresh_pi_executable(&self, root: &Path) -> bool {
+        let exe = plinth_engines::pi_component::installed_exe(&plinth_engines::Library::new(root.to_path_buf()));
+        let found = exe.is_some();
+        self.pi.set_executable(exe);
+        found
+    }
+
+    #[cfg(test)]
+    pub(super) fn pi_executable_for_test(&self) -> Option<PathBuf> {
+        self.pi.executable()
     }
 
     /// The saved conversations, opened by the first call. Opening checks the whole database, so it runs on a blocking thread;
@@ -405,6 +431,11 @@ impl Chats {
     /// The turn that is writing in a conversation: its request id and its reply.
     fn running(&self, id: ConversationId) -> Option<(String, MessageId)> {
         self.turns.lock().unwrap().running.iter().find(|(_, t)| t.conversation == id).and_then(|(request, t)| Some((request.clone(), t.reply?)))
+    }
+
+    /// Whether any turn is currently held for a conversation, and whether it is summarizing it.
+    pub(super) fn busy_kind(&self, id: ConversationId) -> Option<bool> {
+        self.turns.lock().unwrap_or_else(|p| p.into_inner()).running.values().find(|t| t.conversation == id).map(|t| t.compacting)
     }
 
     /// The request that is summarizing a conversation.

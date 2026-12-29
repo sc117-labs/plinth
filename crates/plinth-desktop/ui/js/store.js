@@ -704,6 +704,10 @@ function adoptTask(task_id) {
 /** What the chat page does with the events of its conversations (screens/chat/chats.js). They are listened to all the time: a
  *  reply goes on while another page is open. */
 export const chatEvents = { delta() {}, saved() {}, compact() {}, tool() {} };
+/** What the chat page does with the events of its conversations (screens/chat/chats.js). They are listened to all the time: a
+ *  reply goes on while another page is open. */
+/** Component install progress (`task://progress` with `kind: "pi"`), routed to js/pi-component.js. */
+export const piEvents = { progress() {} };
 
 export async function wire() {
   // The settled gateway state (a real port or a coded failure) after the async start finishes: the page may have
@@ -731,6 +735,7 @@ export async function wire() {
       return;
     }
     if (p.kind === 'import') { S.importing = p.state === 'running' ? { pct: p.pct, message: p.message || null } : null; notify('import'); return; }
+    if (p.kind === 'pi') { piEvents.progress(p); return; }
     // a plan that is reading a model file before it can be approved: shown on the prepare screen while the plan is made
     if (p.kind === 'plan') { S.planRead = p.state === 'running' ? p : null; notify('plan'); return; }
     const terminal = p.finished || p.state === 'error' || p.state === 'cancelled';

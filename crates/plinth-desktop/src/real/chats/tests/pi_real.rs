@@ -4,6 +4,8 @@
 //!   set PLINTH_PI_MODEL=F:/Workspace/plinth/tmp/chat6e-work/models/qwen3-0.6b/Qwen3-0.6B-Q8_0.gguf
 //!   set PLINTH_LLAMA_SERVER=F:/llama.cpp/llama.cpp-hub/llamacpp/llama-b9670-bin-win-cpu-x64/llama-server.exe
 //!   cargo test -p plinth-desktop --lib real::chats::tests::pi_real:: -- --ignored --nocapture --test-threads=1
+//! With `PLINTH_PI_COMPONENT_LIB=<temp library root>` instead of `PLINTH_PI_EXE`, the test downloads/installs the pinned
+//! Pi component through the component backend and wires the executable from the library (the same path the app uses).
 
 use super::*;
 use super::super::own::{ChatMode, Own, Params};
@@ -61,7 +63,22 @@ fn newest_session_file(data_dir: &Path) -> Option<PathBuf> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs official pi.exe + a real CPU llama-server + model (PLINTH_PI_EXE, PLINTH_PI_MODEL, PLINTH_LLAMA_SERVER)"]
 async fn real_pi_v1_12_cpu_model_round_trip_stop_reopen_and_capability() {
-    let exe = PathBuf::from(std::env::var("PLINTH_PI_EXE").expect("PLINTH_PI_EXE"));
+    let component_lib = std::env::var_os("PLINTH_PI_COMPONENT_LIB").map(PathBuf::from);
+    let exe = if let Some(lib_root) = component_lib.clone() {
+        std::fs::create_dir_all(&lib_root).unwrap();
+        let root = lib_root.clone();
+        let status = tokio::task::spawn_blocking(move || {
+            let lib = plinth_engines::Library::new(root);
+            plinth_engines::pi_component::install(&lib, &plinth_engines::NoProgress, &plinth_engines::pi_component::InstallOptions::default())
+        })
+        .await
+        .expect("install task runs")
+        .expect("the pinned Pi component downloads, verifies and installs");
+        assert!(status.installed, "component status after install: {status:?}");
+        status.exe.expect("installed component has an executable")
+    } else {
+        PathBuf::from(std::env::var("PLINTH_PI_EXE").expect("PLINTH_PI_EXE or PLINTH_PI_COMPONENT_LIB"))
+    };
     let model_path = PathBuf::from(std::env::var("PLINTH_PI_MODEL").expect("PLINTH_PI_MODEL"));
     let llama = PathBuf::from(std::env::var("PLINTH_LLAMA_SERVER").expect("PLINTH_LLAMA_SERVER"));
     assert!(exe.is_file() && model_path.is_file() && llama.is_file());
@@ -121,7 +138,14 @@ async fn real_pi_v1_12_cpu_model_round_trip_stop_reopen_and_capability() {
         instance_id: "real-pi-e2e".into(),
         ..crate::real::state::Instance::stopped()
     };
-    rig.app.chats.set_pi_executable(exe);
+    if let Some(lib_root) = &component_lib {
+        // Startup/library wiring: resolve the installed executable from the library and hand it to the Pi host.
+        rig.app.settings.lock().unwrap().active_library = Some(lib_root.clone());
+        assert!(rig.app.chats.refresh_pi_executable(lib_root), "installed component is found from the library");
+        assert_eq!(rig.app.chats.pi_executable_for_test(), Some(exe.clone()));
+    } else {
+        rig.app.chats.set_pi_executable(exe);
+    }
     let mut rig = rig;
     let ws = rig.dir.path().join("real-ws");
     std::fs::create_dir_all(&ws).unwrap();
@@ -132,9 +156,18 @@ async fn real_pi_v1_12_cpu_model_round_trip_stop_reopen_and_capability() {
         mode: ChatMode::Pi,
         workspace: Some(ws.to_string_lossy().into_owned()),
     };
-    let c = cmds::create(&rig.app, CreateReq { title: "real".into(), target: Some(Pick::Local {}), temporary: false, settings: Some(base_own()), tools: None }).await.unwrap();
+    let initial = Own {
+        system_prompt: Some("Always answer with exactly the single word ALPHA and nothing else.".into()),
+        params: Some(Params { max_tokens: NonZeroU32::new(32), thinking: Some(false), ..Params::default() }),
+        assistant: None,
+        mode: ChatMode::Chat,
+        workspace: Some(ws.to_string_lossy().into_owned()),
+    };
+    let c = cmds::create(&rig.app, CreateReq { title: "real".into(), target: Some(Pick::Local {}), temporary: false, settings: Some(initial), tools: None }).await.unwrap();
     let id = ConversationId(c["id"].as_i64().unwrap());
-    let version = c["version"].as_i64().unwrap();
+    // Switch the conversation to Pi through the existing conversation settings command, as the chat page does.
+    let version = cmds::set_settings(&rig.app, id, base_own().json()).await.unwrap()["version"].as_i64().unwrap();
+    assert_eq!(cmds::get(&rig.app, id).await.unwrap()["conversation"]["settings"]["mode"], json!("pi"));
     let first_text = "The secret word is BANANA. Say hello.";
     let t = rig.send(id, None, version, first_text).await;
     let done = tokio::time::timeout(Duration::from_secs(180), rig.done(&t["request"])).await.expect("first turn finishes");

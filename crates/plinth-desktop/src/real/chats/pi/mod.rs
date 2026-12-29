@@ -85,6 +85,7 @@ pub(super) struct PiProcess {
 
 impl PiHost {
     pub fn new(data_dir: PathBuf) -> PiHost {
+        sweep_runs(&data_dir);
         PiHost {
             data_dir,
             executable: RwLock::new(None),
@@ -279,7 +280,7 @@ impl PiHost {
         if let Some(ws) = own.workspace() {
             let path = PathBuf::from(ws);
             if !path.is_absolute() || !path.is_dir() {
-                return Err(Coded::new(Code::PiFailed));
+                return Err(Coded::new(Code::PiWorkspaceUnsupported).with("path", ws));
             }
             return Ok(path);
         }
@@ -587,6 +588,27 @@ impl Drop for PiProcess {
         let _ = self.job.terminate();
         self.cancel_bridge();
         self.try_close_stdin();
+    }
+}
+
+/// Removes isolated agent directories left by a crashed Plinth. They hold session records, including those of
+/// temporary conversations, so startup sweeps every `run-*` entry before any conversation store is opened. Only
+/// entries under `data_dir/pi` with the prefix are touched; symlinks and plain files are removed without following.
+fn sweep_runs(data_dir: &Path) {
+    let parent = data_dir.join("pi");
+    let Ok(entries) = std::fs::read_dir(&parent) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with("run-") {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            let _ = std::fs::remove_dir_all(&path);
+        } else {
+            let _ = std::fs::remove_file(&path);
+        }
     }
 }
 

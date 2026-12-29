@@ -299,7 +299,7 @@ async fn reopening_rebuilds_pi_sessions_only_from_the_conversation_store_and_fol
     assert_eq!(c["conversation"]["settings"]["mode"], "pi");
     assert_eq!(c["conversation"]["settings"]["workspace"], json!(ws.to_string_lossy()));
     let export = cmds::exported(&rig.app, id, Format::Json).await.unwrap().1;
-    assert!(export.contains("\"mode\":\"pi\"") && export.contains("workspace"));
+    assert!(export.contains("\"mode\":\"pi\"") && !export.contains("\"workspace\""), "export keeps mode but drops the local workspace path: {export}");
     let t = rig.send(id, Some(first_reply), version, "history:").await;
     let done = rig.done(&t["request"]).await;
     assert_eq!(done["status"], "done", "{done}");
@@ -393,7 +393,7 @@ async fn pi_settings_live_in_the_existing_settings_field_and_unknown_fields_do_n
     assert!(export.contains("\"version\":1") && export.contains("\"mode\":\"pi\""));
     let imported = store.import_json(export.as_bytes()).unwrap();
     assert_eq!(store.get(imported.id).unwrap().settings["mode"], "pi");
-    assert_eq!(store.get(imported.id).unwrap().settings["workspace"], "C:/synthetic/ws");
+    assert!(store.get(imported.id).unwrap().settings.get("workspace").is_none(), "exported JSON carries no workspace path");
 }
 
 #[tokio::test]
@@ -613,5 +613,130 @@ async fn applying_an_assistant_template_preserves_pi_mode_and_workspace_until_ex
     // Unknown fields are still refused with a coded error.
     let err = cmds::set_settings(&rig.app, id, json!({ "tempratur": 1 })).await.err().expect("bad settings refused");
     assert_eq!(err.code, Code::ChatNotAccepted);
+    rig.app.chats.close(Leaving::Quit).await;
+}
+
+#[test]
+fn startup_sweeps_crashed_pi_run_directories_including_temporary_ones() {
+    let dir = tempfile::tempdir().unwrap();
+    let pi_dir = dir.path().join("pi");
+    let crash = pi_dir.join("run-temp-crash");
+    std::fs::create_dir_all(crash.join("sessions")).unwrap();
+    std::fs::write(crash.join("sessions").join("rebuild.jsonl"), b"{\"session\":\"temporary conversation record\"}\n").unwrap();
+    std::fs::write(crash.join("models.json"), b"{}").unwrap();
+    let crash_file = pi_dir.join("run-file-crash");
+    std::fs::write(&crash_file, b"leftover").unwrap();
+    let keep = pi_dir.join("keep");
+    std::fs::create_dir_all(&keep).unwrap();
+    std::fs::write(keep.join("note.txt"), b"keep").unwrap();
+
+    // Constructing the chat store (as the app does at startup) sweeps crash leftovers before any conversation opens.
+    drop(Chats::new(dir.path().to_path_buf()));
+    assert!(!crash.exists(), "the crashed temporary run directory and its session record are gone");
+    assert!(!crash_file.exists(), "a leftover run-* file is removed too");
+    assert_eq!(std::fs::read(keep.join("note.txt")).unwrap(), b"keep", "entries outside run-* are untouched");
+
+    // The same happens on a later start, when only a temporary conversation had left an isolated run folder.
+    let later = pi_dir.join("run-second-crash");
+    std::fs::create_dir_all(later.join("sessions")).unwrap();
+    std::fs::write(later.join("sessions").join("rebuild.jsonl"), b"temporary session").unwrap();
+    drop(Chats::new(dir.path().to_path_buf()));
+    assert!(!later.exists());
+    assert!(keep.exists());
+}
+
+#[tokio::test]
+async fn pi_component_path_is_wired_on_install_status_and_cleared_on_uninstall() {
+    use plinth_engines::pi_component::{self, PiStatus};
+
+    let rig = rig();
+    let lib_root = rig.dir.path().join("lib");
+    std::fs::create_dir_all(&lib_root).unwrap();
+    rig.app.settings.lock().unwrap().active_library = Some(lib_root);
+    let exe = rig.dir.path().join("lib/components/pi/1.12.0/windows-x64/pi.exe");
+    let status = PiStatus {
+        installed: true,
+        supported: true,
+        state: "installed".into(),
+        pinned_version: "1.12.0".into(),
+        version: Some("1.12.0".into()),
+        exe: Some(exe.clone()),
+        dir: exe.parent().unwrap().to_path_buf(),
+        component_dir: rig.dir.path().join("lib/components/pi"),
+        platform: Some("windows-x64"),
+        license: None,
+        download_bytes: 62_104_500,
+        asset: None,
+    };
+    crate::real::pi::sync_host_executable(&rig.app, &status);
+    assert_eq!(rig.app.chats.pi_executable_for_test(), Some(exe.clone()), "install/status wiring hands the executable to the host");
+
+    let absent = PiStatus { installed: false, exe: None, version: None, state: "not_installed".into(), ..status.clone() };
+    crate::real::pi::sync_host_executable(&rig.app, &absent);
+    assert_eq!(rig.app.chats.pi_executable_for_test(), None, "a status without a healthy install clears the path");
+
+    // Uninstall clears whatever path the host held, even if the component folder was already gone.
+    rig.app.chats.set_pi_executable(exe.clone());
+    let out = crate::real::pi::uninstall_inner(rig.app.clone()).await.unwrap();
+    assert_eq!(out["removed"], json!(false));
+    assert_eq!(rig.app.chats.pi_executable_for_test(), None, "uninstall clears the host executable");
+
+    // Startup resolution against an empty library leaves the host without a path; a stale path never survives.
+    rig.app.chats.set_pi_executable(exe);
+    assert!(!rig.app.chats.refresh_pi_executable(&rig.dir.path().join("empty-library")));
+    assert_eq!(rig.app.chats.pi_executable_for_test(), None, "startup refresh clears a path that is no longer installed");
+    let _ = pi_component::VERSION;
+    rig.app.chats.close(Leaving::Quit).await;
+}
+
+#[tokio::test]
+async fn temporary_conversations_cannot_enable_pi_mode_and_fixed_errors_are_readable_codes() {
+    let rig = rig();
+    let server = Server::new().await;
+    rig.run_local(&server, "llama_cpp");
+    let pi = Own { mode: ChatMode::Pi, ..Own::default() };
+    let err = cmds::create(&rig.app, CreateReq { title: "temp-pi".into(), target: Some(Pick::Local {}), temporary: true, settings: Some(pi), tools: None })
+        .await
+        .err()
+        .expect("temporary conversations cannot be created in Pi mode");
+    assert_eq!(err.code, Code::PiTemporaryUnsupported);
+
+    let c = cmds::create(&rig.app, CreateReq { title: "temp".into(), target: Some(Pick::Local {}), temporary: true, settings: None, tools: None }).await.unwrap();
+    let id = ConversationId(c["id"].as_i64().unwrap());
+    let err = cmds::set_settings(&rig.app, id, json!({ "mode": "pi" })).await.err().expect("temporary conversations stay in ordinary chat");
+    assert_eq!(err.code, Code::PiTemporaryUnsupported);
+    let ws = workspace(&rig, "ws-temp-check");
+    let err = cmds::set_settings(&rig.app, id, json!({ "mode": "pi", "workspace": ws.to_string_lossy() })).await.err().expect("temporary conversations cannot enable Pi");
+    assert_eq!(err.code, Code::PiTemporaryUnsupported);
+}
+
+#[tokio::test]
+async fn pi_refuses_cloud_targets_small_context_and_a_missing_workspace_with_fixed_codes() {
+    let rig = rig();
+    let server = Server::new().await;
+    rig.run_local(&server, "llama_cpp");
+    rig.app.instance.lock().unwrap().ctx = 4096;
+    let ws = workspace(&rig, "ws-small-ctx");
+    let (id, version) = create_pi(&rig, &ws, None, None).await;
+    // Context below 8192 is refused before a process is needed; the reason names the current size and the minimum.
+    let err = rig.start(id, None, version, say("hi")).await.err().expect("small context refused");
+    assert_eq!(err.code, Code::PiContextTooSmall);
+    assert_eq!(err.params["context"], json!(4096));
+    assert_eq!(err.params["needed"], json!(8192));
+    assert!(rig.thread(id).await.is_empty(), "nothing was saved or sent");
+
+    // A removed/relative working folder is its own readable code, not a generic Pi failure.
+    rig.app.instance.lock().unwrap().ctx = 8192;
+    let bad = Own { mode: ChatMode::Pi, workspace: Some("/not/a/real/folder".into()), ..Own::default() };
+    let err = cmds::set_settings(&rig.app, id, bad.json()).await.err().expect("missing workspace refused");
+    assert_eq!(err.code, Code::PiWorkspaceUnsupported);
+    assert_eq!(err.params["path"], json!("/not/a/real/folder"));
+
+    // A cloud target in Pi mode is refused instead of falling back to ordinary chat.
+    rig.use_service(format!("http://{}", server.addr));
+    let cloud = Own { mode: ChatMode::Pi, workspace: Some(ws.to_string_lossy().into_owned()), ..Own::default() };
+    let c = cmds::create(&rig.app, CreateReq { title: "pi-cloud-2".into(), target: pick(None), temporary: false, settings: Some(cloud), tools: None }).await.unwrap();
+    let err = rig.start(ConversationId(c["id"].as_i64().unwrap()), None, c["version"].as_i64().unwrap(), say("hi")).await.err().expect("cloud Pi refused");
+    assert_eq!(err.code, Code::PiTargetUnsupported);
     rig.app.chats.close(Leaving::Quit).await;
 }

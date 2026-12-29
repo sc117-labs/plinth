@@ -8,6 +8,7 @@ import { api } from '../../api.js';
 import * as chats from './chats.js';
 import * as side from './side.js';
 import * as targets from './targets.js';
+import * as pi from './pi.js';
 import { composing } from '../../compose.js';
 import { parseHtml, morph } from './view.js';
 
@@ -61,6 +62,8 @@ export function templateNoTools(c) {
 /** Whether a search the model asks for would really go out for this conversation: the tool is on, a key is saved, the
  *  platform can keep one, and the model's template takes tools. */
 export function searchOn(c) {
+  // Pi Agent does not use the ordinary chat tool loop (and has no tools in this version): web search stays ordinary chat only.
+  if (pi.isPi(c)) return false;
   return onWindows() && !templateNoTools(c) && !!lib.search.configured && !!c?.tools?.search;
 }
 
@@ -70,11 +73,14 @@ const grantLabel = (g) => (g.server === 'search' ? t('chats.tool_search_name') :
 /* ---------- the composer button and its menu ---------- */
 
 export function buttonHtml(c) {
+  // Pi Agent in this version has no tools: hide the ordinary web-search switch entirely in Pi mode.
+  if (pi.isPi(c)) return '';
   const count = enabledCount(c);
   return `<button type="button" class="btn btn-ghost sm chat-tools-btn${count ? ' on' : ''}" id="chat-tools-button" data-action="chat-tools-open" aria-haspopup="dialog" aria-expanded="false" aria-label="${ta('chats.tools_hint')}" title="${ta('chats.tools_hint')}">${ico('search', true)}<span>${t('chats.tools')}</span>${count ? `<span class="chat-tools-count">${count}</span>` : ''}</button>`;
 }
 
 export function menuHtml(c) {
+  if (pi.isPi(c)) return `<div class="chat-tools-menu"><p class="chat-tools-title">${t('chats.tools_title')}</p><p class="t-meta chat-tools-note">${t('chats.pi_no_tools')}</p></div>`;
   const win = onWindows();
   const noTemplate = templateNoTools(c);
   const search = lib.search;
@@ -122,6 +128,8 @@ export function drawMenu() {
 /* ---------- where search words and tool results go (above the composer) ---------- */
 
 export function destHtml(c) {
+  // No ordinary tool loop in Pi mode: neither the search destination line nor remembered search grants apply.
+  if (pi.isPi(c)) return '';
   const parts = [];
   if (searchOn(c)) {
     const target = targets.targetOf(c);

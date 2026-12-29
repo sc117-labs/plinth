@@ -36,8 +36,16 @@ pub(crate) async fn start(
     if target.kind != TargetKind::Local {
         return Err(Coded::new(Code::PiTargetUnsupported));
     }
+    if ask.conversation.0 >= super::super::TEMPORARY_FROM {
+        return Err(Coded::new(Code::PiTemporaryUnsupported));
+    }
     let route = route(app, &target).await?;
     let Route::Local(inst) = route else { return Err(Coded::new(Code::PiTargetUnsupported)) };
+    // Pi reserves its own prompt and output budget inside the model's context; below 8192 tokens the Pi SDK
+    // clamps generation to nearly nothing, so refuse before saving anything and say where to raise it.
+    if inst.ctx > 0 && inst.ctx < 8192 {
+        return Err(Coded::new(Code::PiContextTooSmall).with("context", inst.ctx).with("needed", 8192));
+    }
     // Fixed failures happen before anything is saved.
     app.chats.pi.ensure_executable()?;
     app.chats.pi.resolve_workspace(&own, ask.conversation)?;

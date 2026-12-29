@@ -1,0 +1,300 @@
+// Pi Agent mode in the chat page: per-conversation switch (saved through the existing settings command), beta / no-tools
+// notice, optional component download with size, progress and cancel, always-visible working folder, local-only and
+// context >= 8192 entry checks, hidden web search switch, temporary conversation restriction, and bilingual fixed errors.
+// Run: node --test tools/test-chat-pi.mjs
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { beforeEach, test } from 'node:test';
+import { chatPage, gate, MODEL, TARGET } from './chat-harness.mjs';
+
+const h = await chatPage();
+const { S, chat, chats, i18n, fake, $, settle, act } = h;
+const pi = await h.load('screens/chat/pi.js');
+const piComp = await h.load('pi-component.js');
+const targets = await h.load('screens/chat/targets.js');
+const tools = await h.load('screens/chat/tools.js');
+
+const PI_MODEL = { ...MODEL, ctx: 8192 };
+const CLOUD = { kind: 'service', service_id: 'ref-a', model: 'gpt-5-mini', instance_alias: null, host: 'api.example.com' };
+const SERVICE = { baseUrl: 'https://api.example.com/v1', model: 'gpt-5-mini', keyRef: 'ref-a' };
+
+beforeEach(async () => {
+  fake.reset();
+  piComp.reset();
+  for (const u of chats.undos.splice(0)) clearTimeout(u.timer);
+  chats.list.items.length = chats.temporary.length = 0;
+  Object.assign(chats.list, { next: null, loading: false, loaded: false, error: null });
+  Object.assign(chats.search, { query: '', items: [], next: null, loading: false, error: null });
+  Object.assign(chats.store, { status: null, asking: null, seen: new Set() });
+  chats.live.clear();
+  i18n.setLanguage('en');
+  S.instance = { ...PI_MODEL };
+  S.settings = { data_dir: 'C:\\PlinthData' };
+  chats.start();
+  Object.assign(S.chat, {
+    draft: '', attachments: [], queue: [], error: null, temporary: false, editing: null, busy: false, sending: false,
+    compacting: null, unsaved: null, doing: null, attachError: null, queueDraining: false, gone: false,
+  });
+  chat.render();
+  await settle();
+});
+
+const part = () => $('#chat-part-pi');
+const radio = (mode) => part().querySelector(`[data-pi-mode="${mode}"]`);
+const switchTo = async (mode) => {
+  const input = radio(mode);
+  assert.ok(input, `mode radio ${mode}`);
+  input.checked = true;
+  chat.onChange({ target: input });
+  await settle();
+  await settle();
+};
+const savedSettings = () => h.calls('chats_set_settings').at(-1);
+const why = () => $('#chat-why')?.textContent ?? '';
+const installed = () => { fake.piInstalled = true; };
+const readyConv = async (more = {}) => {
+  installed();
+  await targets.readService();
+  return h.open([['q', 'a']], { target: TARGET, ...more });
+};
+
+test('default is ordinary Chat; switching saves mode=pi per conversation through chats_set_settings and marks beta/no tools', async () => {
+  const c = await h.open([['q', 'a']], { target: TARGET });
+  assert.equal(radio('chat').checked, true);
+  assert.equal(radio('pi').checked, false);
+  assert.equal(part().querySelector('.chat-pi-panel'), null);
+  assert.match(part().textContent, /Beta/i);
+  assert.match(part().textContent, /no tools/i);
+
+  await switchTo('pi');
+  assert.equal(fake.conversations.get(c.id).settings.mode, 'pi');
+  assert.deepEqual(savedSettings(), { id: c.id, settings: { mode: 'pi', params: {} } });
+  assert.equal(radio('pi').checked, true);
+  assert.ok(part().querySelector('.chat-pi-panel'), 'Pi panel is shown');
+  assert.match(part().textContent, /beta/i);
+  assert.match(part().textContent, /no tools/i);
+  assert.equal(h.calls('pi_component_install').length, 0, 'switching never downloads the component automatically');
+
+  // Another conversation stays in ordinary chat; switching back is saved the same way.
+  const other = fake.seed({ title: 'Other', target: TARGET, turns: [] });
+  await chats.open(other.id);
+  await settle();
+  assert.equal(radio('chat').checked, true);
+  assert.equal(other.settings.mode ?? 'chat', 'chat');
+  await chats.open(c.id);
+  await settle();
+  assert.equal(radio('pi').checked, true, 'the mode is persistent for that conversation');
+  await switchTo('chat');
+  assert.equal(pi.modeOf(S.chat), 'chat');
+  assert.equal(savedSettings().settings.mode, 'chat');
+  assert.equal(part().querySelector('.chat-pi-panel'), null);
+});
+
+test('temporary conversations cannot switch to Pi and say why', async () => {
+  const c = await h.open([['q', 'a']], { target: TARGET, temporary: true });
+  const input = radio('pi');
+  assert.ok(input.disabled, 'the Pi choice is disabled for a temporary conversation');
+  assert.match(part().textContent, /Temporary conversations.*cannot use Pi Agent/i);
+  const ok = await pi.setMode(S.chat, 'pi');
+  assert.equal(ok, false);
+  assert.equal(h.calls('chats_set_settings').length, 0);
+  // The backend code is readable in both languages too.
+  for (const lang of ['en', 'zh-CN']) {
+    i18n.setLanguage(lang);
+    const text = i18n.msgText({ code: 'pi_temporary_unsupported', params: {} });
+    assert.doesNotMatch(text, /^pi_temporary_unsupported$/);
+    assert.ok(text.length > 10);
+  }
+  i18n.setLanguage('en');
+  assert.ok(c.id > 0);
+});
+
+test('the component says its size, downloads only on click, shows progress, cancels via download_cancel, and finishes installed', async () => {
+  await h.open([['q', 'a']], { target: TARGET });
+  await switchTo('pi');
+  const sizeText = part().textContent;
+  assert.match(sizeText, /62 MB/, 'the download size is stated at the switch');
+  assert.match(sizeText, /not installed/i);
+  assert.ok(part().querySelector('[data-action="pi-install"]'), 'a download button is offered');
+  assert.equal(h.calls('pi_component_install').length, 0, 'nothing downloaded automatically');
+  assert.equal($('#chat-send').getAttribute('aria-disabled'), 'true', 'sending waits for the component');
+
+  await act('pi-install');
+  assert.equal(h.calls('pi_component_install').length, 1);
+  const taskId = fake.piTask;
+  assert.ok(taskId, 'the command returned a task id');
+  assert.ok(part().querySelector('#pi-install-bar'), 'progress bar appears');
+  assert.ok(part().querySelector('[data-action="pi-install-cancel"]'));
+  fake.emit('task://progress', {
+    task_id: taskId, kind: 'pi', step: 'download', state: 'running', pct: 0.5,
+    bytes_done: 31_052_250, bytes_total: 62_104_500, ts_ms: 1,
+  });
+  await settle();
+  assert.equal(part().querySelector('#pi-install-bar').dataset.p, '0.500');
+  assert.match(part().textContent, /50%/);
+
+  await act('pi-install-cancel');
+  assert.deepEqual(h.calls('download_cancel'), [{ task_id: taskId }]);
+  fake.emit('task://progress', { task_id: taskId, kind: 'pi', step: 'download', state: 'cancelled', pct: 0.5, ts_ms: 2 });
+  await settle();
+  assert.match(part().textContent, /cancelled/i);
+  assert.ok(part().querySelector('[data-action="pi-install"]'), 'can download again after cancelling');
+
+  await act('pi-install');
+  const second = fake.piTask;
+  assert.notEqual(second, taskId);
+  fake.piInstalled = true;
+  fake.emit('task://progress', { task_id: second, kind: 'pi', step: 'download', state: 'done', pct: 1, status: fake.piStatus(), ts_ms: 3 });
+  await settle();
+  assert.match(part().textContent, /Pi 1\.12\.0 is installed|is installed/i);
+  assert.equal(part().querySelector('[data-action="pi-install"]'), null);
+  assert.equal($('#chat-send').getAttribute('aria-disabled'), null, 'sending is enabled once installed');
+  assert.equal(part().querySelector('#chat-tools-button'), null, 'the tools button stays hidden in Pi mode');
+});
+
+test('working folder is always visible in Pi mode, picker chooses it, and Use default clears it back to the managed folder', async () => {
+  await readyConv();
+  await switchTo('pi');
+  const ws = () => part().querySelector('.chat-pi-workspace');
+  assert.ok(ws(), 'working folder is shown in the panel');
+  assert.match(ws().textContent, /Working folder/);
+  assert.match(ws().textContent, /Default \(managed empty folder\)/);
+  assert.match(ws().textContent, /C:\\PlinthData\\agent-workspaces\\/, 'default path is shown for an existing conversation');
+  assert.ok(ws().querySelector('[data-action="pi-workspace-default"]').disabled, 'Use default is disabled when already default');
+
+  fake.pickedFolder = 'C:\\Synthetic\\Project Folder';
+  await act('pi-workspace-pick');
+  assert.equal(savedSettings().settings.mode, 'pi');
+  assert.equal(savedSettings().settings.workspace, 'C:\\Synthetic\\Project Folder');
+  assert.equal(fake.conversations.get(S.chat.cid).settings.workspace, 'C:\\Synthetic\\Project Folder');
+  assert.match(ws().textContent, /Project Folder/);
+  assert.match(ws().textContent, /C:\\Synthetic\\Project Folder/);
+  assert.equal(ws().querySelector('[data-action="pi-workspace-default"]').disabled, false);
+
+  await act('pi-workspace-default');
+  assert.equal(savedSettings().settings.workspace, null, 'default is saved explicitly as null so the backend drops the old path');
+  assert.equal(fake.conversations.get(S.chat.cid).settings.workspace, null);
+  assert.equal(ws().querySelector('[data-action="pi-workspace-default"]').disabled, true);
+
+  // Choosing nothing (dialog cancelled) does not save anything.
+  const before = h.calls('chats_set_settings').length;
+  fake.pickedFolder = null;
+  await act('pi-workspace-pick');
+  assert.equal(h.calls('chats_set_settings').length, before);
+});
+
+test('Pi mode refuses cloud targets with the reason and ways to switch, and keeps the conversation in Pi mode', async () => {
+  installed();
+  fake.service = { ...SERVICE };
+  await targets.readService();
+  await h.open([['q', 'a']], { target: CLOUD, settings: { mode: 'pi', params: {} } });
+  await settle();
+  await settle();
+  assert.match(why(), /supports local models only/i);
+  assert.match(why(), /cloud services are not connected/i);
+  assert.ok($('#chat-why').querySelector('[data-action="chat-models"]'), 'choose another model');
+  assert.ok($('#chat-why').querySelector('[data-action="chat-pick-running"]'), 'or use the running local model');
+  assert.ok($('#chat-why').querySelector('[data-action="pi-mode-chat"]'), 'or switch back to Chat');
+  assert.equal($('#chat-send').getAttribute('aria-disabled'), 'true');
+
+  await act('chat-pick-running');
+  await settle();
+  assert.equal(fake.conversations.get(S.chat.cid).target.kind, 'local');
+  assert.equal(why().includes('supports local models only'), false, 'choosing the local model clears the cloud hindrance');
+});
+
+test('Pi mode refuses a context below 8192, says where to change it, and accepts 8192', async () => {
+  installed();
+  S.instance = { ...MODEL, ctx: 4096 };
+  await targets.readService();
+  await h.open([['q', 'a']], { target: TARGET, settings: { mode: 'pi', params: {} } });
+  await settle();
+  await settle();
+  assert.match(why(), /at least 8192 tokens/i);
+  assert.match(why(), /4096/);
+  const goto = $('#chat-why').querySelector('[data-action="goto"]');
+  assert.ok(goto, 'a button opens where the context length is changed');
+  assert.match(goto.dataset.to, /^models\/params\//);
+  assert.equal($('#chat-send').getAttribute('aria-disabled'), 'true');
+
+  S.instance = { ...PI_MODEL };
+  chats.changed();
+  await settle();
+  assert.equal(why().includes('at least 8192 tokens'), false);
+  assert.equal($('#chat-send').getAttribute('aria-disabled'), null);
+});
+
+test('Pi mode hides the web search switch and destination line; Chat mode keeps them', async () => {
+  installed();
+  fake.search = { provider: 'brave', key: 'BSA-made-up-key-0123456789' };
+  Object.assign(tools.lib, { loaded: false, loading: null, error: null, search: { configured: false, provider: null, host: null }, mcp: [] });
+  await targets.readService();
+  await h.open([['q', 'a']], { target: TARGET, settings: { mode: 'pi', params: {} }, tools: { search: true, mcp: [] } });
+  await settle();
+  assert.equal(tools.searchOn(S.chat), false);
+  assert.equal($('#chat-tools-button'), null, 'the ordinary tools button is hidden in Pi mode');
+  assert.equal($('#chat-part-dest').textContent.trim(), '', 'no search destination line is shown for Pi');
+
+  await switchTo('chat');
+  await settle();
+  assert.ok($('#chat-tools-button'), 'the tools switch returns in ordinary Chat');
+  await tools.ensure();
+  await settle();
+  assert.equal(tools.searchOn(S.chat), true);
+  assert.match($('#chat-part-dest').textContent, /api\.search\.brave\.com/);
+  await tools.ensure();
+  await act('chat-tools-open');
+  assert.ok($('#chat-tools').querySelector('#chat-tools-search'), 'the web search checkbox is back in Chat');
+});
+
+test('switching modes is blocked while a reply is written; changing settings is not', async () => {
+  await readyConv();
+  await h.say('first');
+  const input = radio('pi');
+  assert.ok(input.disabled, 'the mode switch is disabled while generating');
+  const ok = await pi.setMode(S.chat, 'pi');
+  assert.equal(ok, false);
+  assert.equal(S.chat.meta?.settings?.mode ?? 'chat', 'chat');
+  fake.end(S.chat.cid, 'done');
+  await settle();
+  assert.equal(radio('pi').disabled, false);
+});
+
+test('every fixed Pi error code has readable English and Chinese what/why text', () => {
+  const source = readFileSync(new URL('../../plinth-core/src/msg.rs', import.meta.url), 'utf8');
+  const codes = [...source.matchAll(/^\s*(Pi\w+)\s*=\s*"([a-z0-9_]+)"/gm)].map(([, , code]) => code);
+  assert.ok(codes.includes('pi_unavailable') && codes.includes('pi_context_too_small') && codes.includes('pi_temporary_unsupported'));
+  const en = JSON.parse(readFileSync(new URL('../ui/i18n/en.json', import.meta.url), 'utf8'));
+  const zh = JSON.parse(readFileSync(new URL('../ui/i18n/zh-CN.json', import.meta.url), 'utf8'));
+  for (const code of codes) {
+    for (const cat of [en, zh]) {
+      for (const part of ['what', 'why']) {
+        const key = `msg.${code}.${part}`;
+        assert.equal(typeof cat[key], 'string', `${key} exists`);
+        assert.ok(cat[key].trim().length > 3, `${key} is readable`);
+      }
+    }
+    for (const lang of ['en', 'zh-CN']) {
+      i18n.setLanguage(lang);
+      const text = i18n.msgText({ code, params: { context: 4096, needed: 8192, path: 'C:/tmp/ws' } });
+      assert.ok(text.length > 10, `${lang} ${code}`);
+      assert.doesNotMatch(text, /\{[a-z]+\}/, `${lang} ${code} has no raw placeholder: ${text}`);
+      assert.notEqual(text, code, `${lang} ${code} is not just the code`);
+    }
+  }
+  i18n.setLanguage('en');
+  const zhText = (i18n.setLanguage('zh-CN'), i18n.msgText({ code: 'pi_context_too_small', params: { context: 4096, needed: 8192 } }));
+  assert.match(zhText, /8192/);
+  assert.match(zhText, /上下文/);
+  i18n.setLanguage('en');
+});
+
+test('a failed install shows the backend error and can be retried', async () => {
+  await h.open([['q', 'a']], { target: TARGET });
+  await switchTo('pi');
+  fake.fail.pi_component_install = { code: 'pi_failed', params: {} };
+  await act('pi-install');
+  assert.match(part().textContent, /Pi is not answering|not answering/i);
+  assert.ok(part().querySelector('[data-action="pi-install"]'), 'download button stays for retry');
+  assert.equal(piComp.piComponent.task, null);
+});

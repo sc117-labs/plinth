@@ -428,6 +428,12 @@ pub fn run() {
                 // A crash during an in-place MTP upgrade left a journal: put the old bytes back, and verify them, before the gateway
                 // exists - so its auto-load cannot race a replay (and the host refuses a start while a journal waits, anyway).
                 let root = st.library_root().await;
+                // Wire the pinned Pi executable from the active library before any chat turn can ask for it.
+                {
+                    let chat_app = st.clone();
+                    let chat_root = root.clone();
+                    let _ = tokio::task::spawn_blocking(move || chat_app.chats.refresh_pi_executable(&chat_root)).await;
+                }
                 mtp::recover_at_start(&st, &h, root).await;
                 let slot = state::start_gateway(&st, &h).await;
                 match &slot {

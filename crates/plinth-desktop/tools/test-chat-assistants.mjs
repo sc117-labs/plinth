@@ -7,12 +7,13 @@ import { chatPage, gate } from './chat-harness.mjs';
 
 const h = await chatPage();
 const { S, chat, chats, fake, $, settle, act } = h;
-const assistants = await h.load('screens/chat/assistants.js'), targets = await h.load('screens/chat/targets.js');
+const assistants = await h.load('screens/chat/assistants.js'), targets = await h.load('screens/chat/targets.js'), piComp = await h.load('pi-component.js');
 const TRANSLATE = { id: 't', name: 'Translate', system_prompt: 'Translate {text} to English.', params: { temperature: 0.3 }, cover: 'tide' };
 const CODE = { id: 'c', name: 'Code', system_prompt: 'Write code.', params: { thinking: true }, cover: 'orbit' };
 const PLAIN = { id: 'plain', name: '', system_prompt: '', params: {}, cover: 'dawn' };
 beforeEach(async () => {
   fake.reset();
+  piComp.reset();
   fake.library = { default: 'plain', assistants: structuredClone([PLAIN, TRANSLATE, CODE]), snippets: [{ id: 's', title: 'Short', text: 'Be brief, {name}.' }] };
   S.settings = {};
   await assistants.again();
@@ -307,6 +308,8 @@ test('two assistant choices keep Pi mode and workspace, and ordinary chat gets n
 });
 
 test('a conversation not created yet keeps mode and workspace chosen before two assistant choices', async () => {
+  fake.piInstalled = true;
+  S.instance = { ...S.instance, ctx: 8192 };
   await act('chats-new');
   await chats.configure(S.chat, { ...chats.settingsOf(S.chat), mode: 'pi', workspace: 'C:/synthetic/ws' });
   await settle();

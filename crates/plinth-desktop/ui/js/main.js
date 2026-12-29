@@ -455,7 +455,7 @@ async function boot() {
     if (what === 'chat' && current !== 'chat') return;
     // The glossary has no live data. Background jobs must not replace its search field or FAQ.
     // Chat renders on instance/settings changes and patches its own deltas.
-    if (current === 'chat' && !['chat', 'instance', 'refresh'].includes(what)) return;
+    if (current === 'chat' && !['chat', 'instance', 'refresh', 'pi'].includes(what)) return;
     if (current === 'chat' && document.activeElement?.id === 'chat-in' && composing(null, document.activeElement) && (what !== 'chat' || !S.chat.busy)) {
       deferredComposer = document.activeElement;
       return;

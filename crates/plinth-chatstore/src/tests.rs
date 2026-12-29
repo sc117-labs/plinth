@@ -2403,3 +2403,25 @@ fn imported_messages_stay_marked_across_reopen_new_replies_and_forks() {
     assert!(forked.len() >= marked.len(), "{forked:?}");
     assert!(forked.iter().all(|id| *id != t.reply));
 }
+
+#[test]
+fn export_json_omits_settings_workspace_without_changing_the_stored_setting() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = open(dir.path());
+    let c = s.create(NewConversation {
+        title: "pi".into(),
+        target: Some(target()),
+        settings: json!({ "mode": "pi", "workspace": "C:/Users/someone/private-folder", "params": { "max_tokens": 64 } }),
+    })
+    .unwrap()
+    .id;
+    let exported: Value = serde_json::from_str(&s.export_json(c).unwrap()).unwrap();
+    assert_eq!(exported["settings"]["mode"], json!("pi"), "mode still travels with the conversation");
+    assert_eq!(exported["settings"]["params"]["max_tokens"], json!(64));
+    assert!(exported["settings"].get("workspace").is_none(), "exported JSON never carries the local working folder: {exported}");
+    assert!(!s.export_json(c).unwrap().contains("private-folder"));
+    assert_eq!(s.get(c).unwrap().settings["workspace"], json!("C:/Users/someone/private-folder"), "the stored setting itself is kept");
+    let imported = s.import_json(s.export_json(c).unwrap().as_bytes()).unwrap();
+    assert_eq!(imported.settings["mode"], json!("pi"));
+    assert!(imported.settings.get("workspace").is_none());
+}

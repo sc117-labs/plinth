@@ -31,6 +31,7 @@ import * as snippets from './chat/snippets.js';
 import * as docs from './chat/docs.js';
 import * as preview from './chat/preview.js';
 import * as tools from './chat/tools.js';
+import * as pi from './chat/pi.js';
 import { fillCovers } from './chat/covers.js';
 
 const el = () => $('[data-view=chat]');
@@ -371,6 +372,10 @@ function hindrance(c) {
   if (c.cid == null && assistants.lib.state === 'unknown') return 'assistants-unknown'; // what it begins with is on its way
   if (c.want) return 'starting';
   if (c.settingsError) return 'options';
+  if (pi.isPi(c)) {
+    const why = pi.hindrance(c);
+    if (why) return why;
+  }
   const target = targets.targetOf(c);
   if (target && fits(target)) return null;
   if (c.launchError) return 'not-started';
@@ -422,6 +427,10 @@ function hindranceHtml(c) {
     case 'service-changed': return box(th('chats.service_changed', { host: target.host || '' }), button('chat-service-again', th('chats.go_on_with', { host: service.host })), use || other);
     case 'service-none': return box(th('chats.service_gone', { host: target.host || '' }), add, use || other);
     case 'service-unsupported': return box(t('chats.cloud_windows_only'), use || other);
+    case 'pi-temporary': return box(t('chats.pi_temporary_reason'), button('pi-mode-chat', t('chats.pi_switch_chat')));
+    case 'pi-cloud': return box(t('chats.pi_only_local'), use, other, button('pi-mode-chat', t('chats.pi_switch_chat')));
+    case 'pi-context': return box(th('chats.pi_context_too_small', { needed: 8192, context: Number(S.instance.ctx) || 0 }), button('goto', t('chats.pi_context_settings'), `data-to="${esc(pi.paramsTarget())}"`), other, button('pi-mode-chat', t('chats.pi_switch_chat')));
+    case 'pi-checking': case 'pi-unsupported': case 'pi-not-installed': case 'pi-installing': case 'pi-status-error': return '';
     default: return box(t('chats.service_unreadable'), button('chat-service-edit', t('chats.edit_service')), use || other);
   }
 }
@@ -549,6 +558,12 @@ function restoreQueue(v, items = v.queue) {
   }
   refreshQueueView(v);
 }
+/** Stops a turn and immediately puts queued messages back into the composer (Stop, Esc and tool-card Stop). */
+function stopChat(c) {
+  restoreQueue(c);
+  chats.stop(c);
+}
+chats.onStop((v) => { if (v.queue?.length) restoreQueue(v); });
 /** After a normal end, sends one queued item; the next waits for that turn's normal end. */
 async function drainQueue(v) {
   if (v.queueDraining || !v.queue?.length) return;
@@ -713,6 +728,7 @@ const emptyHtml = (c) => (c.loaded === false
 const parts = (c) => ({
   'chat-part-head': headHtml(c),
   'chat-part-temporary': temporaryHtml(c),
+  'chat-part-pi': pi.barHtml(c),
   'chat-part-notes': notesHtml(c),
   'chat-part-cloud': cloudHtml(c),
   'chat-part-dest': tools.destHtml(c),
@@ -745,6 +761,7 @@ export function render() {
           <button type="button" class="btn btn-ghost sm chat-more" id="chat-settings" data-action="chat-options" aria-haspopup="dialog" title="${ta('chats.options')}">${ico('tuning', true)}<span>${t('chats.options')}</span></button>
         </header>
         ${part('temporary')}
+        ${part('pi')}
         <div class="chat-list" id="chat-list" role="log" aria-live="polite" aria-label="${ta('chat.conversation')}">${canPatch() ? '' : threadHtml(c)}</div>
         ${part('notes')}
         ${part('cloud')}
@@ -1226,6 +1243,7 @@ export const actions = {
   'chats-new-temporary'() { side.closeDrawer(); startNew(true); },
   ...picker.actions,
   ...options.actions,
+  ...pi.actions,
   ...library.actions,
   ...snippets.actions,
   ...docs.actions,
@@ -1339,7 +1357,7 @@ export const actions = {
     }
     return chats.again(c);
   }),
-  'chat-stop'() { chats.stop(S.chat); },
+  'chat-stop'() { stopChat(S.chat); },
   async 'chat-suggest'(b) {
     const request = send(b.dataset.text, [], false);
     $('#chat-in')?.focus();
@@ -1402,6 +1420,7 @@ export const actions = {
 
 export function onChange(e) {
   const box = e.target;
+  if (pi.onChange(e)) return;
   if (tools.onChange(e)) return;
   if (library.onChange(e) || docs.onChange(e) || !el()?.contains(box)) return;
   if (box.id === 'chat-file') {
@@ -1461,7 +1480,11 @@ export function onKey(e) {
   if (e.target?.id === 'chat-in' && e.key === 'Enter' && !e.shiftKey && !composing(e)) { e.preventDefault(); actions['chat-send']($('#chat-send')); return; }
   if (e.key === 'Escape' && !composing(e)) {
     if (!el() || el().hidden || e.defaultPrevented || e.target?.closest?.('dialog') || overlayOpen()) return;
+    const tgt = e.target;
+    const tag = String(tgt?.tagName || tgt?.nodeName || '').toUpperCase();
+    const otherField = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || !!tgt?.isContentEditable;
+    if (otherField && tgt?.id !== 'chat-in') return;
     const c = S.chat;
-    if (generating(c)) { e.preventDefault(); chats.stop(c); }
+    if (generating(c)) { e.preventDefault(); stopChat(c); }
   }
 }

@@ -610,6 +610,9 @@ codes! {
     PiFailed = "pi_failed" [] WhatWhy;
     PiTargetUnsupported = "pi_target_unsupported" [] WhatWhy;
     PiSessionFailed = "pi_session_failed" [] WhatWhy;
+    PiTemporaryUnsupported = "pi_temporary_unsupported" [] WhatWhy;
+    PiContextTooSmall = "pi_context_too_small" ["context", "needed"] WhatWhy;
+    PiWorkspaceUnsupported = "pi_workspace_unsupported" ["path"] WhatWhy;
 
     MonitorBadRange = "monitor_bad_range" [] Text;
     MonitorNoRecords = "monitor_no_records" [] Text;

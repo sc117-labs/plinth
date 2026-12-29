@@ -635,3 +635,150 @@ test('a queued item uses the target and settings saved at send time', async () =
   assert.equal(h.calls('chats_send').at(-1).content, 'queued with new settings');
   assert.deepEqual(fake.conversations.get(id2).settings, settings);
 });
+
+test('#756: Esc in the left search box (or another input) does not stop generation or restore the queue', async () => {
+  await h.open([['q', 'a']]);
+  await h.say('first');
+  await typeAndQueue('stays queued');
+  const search = $('#chat-search');
+  assert.ok(search, 'the left search field is on the page');
+  assert.equal(press('Escape', { target: search }), false, 'the search field keeps the key');
+  await settle();
+  assert.equal(h.calls('chat_cancel').length, 0);
+  assert.equal(S.chat.busy, true);
+  assert.deepEqual(queue().map((x) => x.text), ['stays queued']);
+  assert.equal(S.chat.draft, '');
+  // A textarea/select/contenteditable outside the composer is also left alone.
+  for (const target of [{ nodeName: 'TEXTAREA', tagName: 'TEXTAREA', value: 'x' }, { nodeName: 'SELECT', tagName: 'SELECT' }, { nodeName: 'DIV', tagName: 'DIV', isContentEditable: true }]) {
+    assert.equal(press('Escape', { target }), false);
+    await settle();
+  }
+  assert.equal(h.calls('chat_cancel').length, 0);
+  assert.deepEqual(queue().map((x) => x.text), ['stays queued']);
+  // The composer itself still stops.
+  assert.equal(press('Escape', { target: $('#chat-in') }), true);
+  await settle();
+  assert.equal(h.calls('chat_cancel').length, 1);
+  assert.equal(S.chat.draft, 'stays queued');
+});
+
+test('#756: Stop restores the queue immediately, before the cancel answer or a normal completion can send it', async () => {
+  await h.open([['q', 'a']]);
+  await h.say('first');
+  const id = S.chat.cid, request = S.chat.id;
+  await typeAndQueue('queued one');
+  const g = gate();
+  fake.hold.chat_cancel = g.wait;
+  // Pressing Stop restores the queued text right away, while chat_cancel is still waiting.
+  await chat.actions['chat-stop']($('#chat-send'));
+  assert.deepEqual(queue(), []);
+  assert.equal(S.chat.draft, 'queued one');
+  assert.equal($('#chat-in').value, 'queued one');
+  assert.deepEqual(h.calls('chat_cancel'), [{ id: request }]);
+  // Even if the backend reports the reply as done before the cancel answer returns, the queue must not auto-send.
+  fake.end(id, 'done');
+  await settle();
+  assert.equal(h.calls('chats_send').length, 1, 'nothing was sent again');
+  g.open();
+  await settle();
+  assert.equal(h.calls('chats_send').length, 1);
+  assert.equal(S.chat.busy, false);
+  assert.equal(S.chat.draft, 'queued one');
+  assert.deepEqual(queue(), []);
+});
+
+test('#756: typing after Stop keeps the new words when the stop event finally arrives', async () => {
+  await h.open([['q', 'a']]);
+  await h.say('first');
+  const id = S.chat.cid;
+  await typeAndQueue('queued before stop');
+  const g = gate();
+  fake.hold.chat_cancel = g.wait;
+  await act('chat-stop');
+  assert.equal(S.chat.draft, 'queued before stop');
+  // The person goes on typing while the backend is still settling.
+  h.type('queued before stop plus new');
+  await settle();
+  assert.equal($('#chat-in').value, 'queued before stop plus new');
+  fake.end(id, 'stopped');
+  await settle();
+  assert.equal(S.chat.draft, 'queued before stop plus new');
+  assert.equal($('#chat-in').value, 'queued before stop plus new');
+  g.open();
+  await settle();
+  assert.equal(S.chat.draft, 'queued before stop plus new');
+  assert.equal($('#chat-in').value, 'queued before stop plus new');
+});
+
+test('#756: stopping during an IME composition restores the queue without overwriting unfinished pinyin', async () => {
+  await h.open([['q', 'a']]);
+  await h.say('first');
+  const id = S.chat.cid;
+  await typeAndQueue('queued compose');
+  const input = $('#chat-in');
+  h.type('draft');
+  const compose = await h.load('compose.js');
+  compose.imeStart(input);
+  input.value = 'draft ni';
+  const g = gate();
+  fake.hold.chat_cancel = g.wait;
+  await act('chat-stop');
+  assert.deepEqual(queue(), []);
+  assert.equal(S.chat.draft, 'queued compose\n\ndraft');
+  assert.equal(input.value, 'draft ni', 'the half-typed composition in the field is untouched');
+  g.open();
+  await settle();
+  assert.equal(input.value, 'draft ni', 'the late stop event does not overwrite the composition either');
+  compose.imeEnd(input);
+  input.value = 'draft 你';
+  chat.onInput({ target: input, type: 'compositionend' });
+  await settle();
+  assert.equal(S.chat.draft, 'queued compose\n\ndraft 你');
+  assert.equal(input.value, 'queued compose\n\ndraft 你');
+});
+
+test('#756: stopping a summary restores its queue right away, and stopping before chats_send answers cancels the new turn', async () => {
+  // Summary: Esc restores the queued text before the backend answers the cancellation.
+  await h.open([['one', 'a'], ['two', 'b'], ['three', 'c']]);
+  await chats.compact(S.chat);
+  await settle();
+  await typeAndQueue('after summary');
+  const g = gate();
+  fake.hold.chat_cancel = g.wait;
+  assert.equal(press('Escape'), true);
+  assert.deepEqual(queue(), []);
+  assert.equal(S.chat.draft, 'after summary');
+  assert.equal($('#chat-in').value, 'after summary');
+  fake.compactEnd(S.chat.cid, { cancelled: true });
+  await settle();
+  g.open();
+  await settle();
+  assert.equal(S.chat.compacting, null);
+  assert.equal(S.chat.draft, 'after summary');
+  assert.equal(h.calls('chats_send').length, 0);
+
+  // Stop pressed while chats_send has not returned: the queue still comes back at once and no second send happens.
+  await h.open([['q', 'a']]);
+  const slow = gate();
+  fake.hold.chats_send = slow.wait;
+  h.type('first');
+  const pending = chat.actions['chat-send']($('#chat-send'));
+  await settle();
+  assert.equal(S.chat.sending, true);
+  await typeAndQueue('queued during send');
+  await act('chat-stop');
+  assert.deepEqual(queue(), []);
+  assert.equal(S.chat.draft, 'queued during send');
+  assert.equal($('#chat-in').value, 'queued during send');
+  slow.open();
+  await pending;
+  await settle();
+  assert.equal(h.calls('chats_send').length, 1);
+  assert.ok(h.calls('chat_cancel').length >= 1, 'the newly created turn is asked to stop');
+  // Do not leave a running turn behind for the next test.
+  const id = S.chat.cid;
+  if (fake.running.has(id)) fake.end(id, 'stopped');
+  await settle();
+  assert.equal(S.chat.draft, 'queued during send');
+  assert.equal($('#chat-in').value, 'queued during send');
+});

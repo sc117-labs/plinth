@@ -60,6 +60,9 @@ assistants.onChange(changed);
 /** Tell chat.js how a turn or summary settled, so this view's queue is drained or restored. */
 let settledHandler = () => {};
 export const onSettled = (fn) => { settledHandler = fn; };
+/** Called when a turn is asked to stop, before the backend cancel goes out: the page puts queued text back right away. */
+let stopHandler = () => {};
+export const onStop = (fn) => { stopHandler = fn; };
 const coded = (e) => (e?.code ? { code: e.code, params: e.params || {}, next: e.next || [] } : { what: e?.message || String(e), why: '' });
 /** Whether the backend would refuse another turn: it writes a reply or a summary, or has one that is not saved. */
 const taken = (v) => !!(v.busy || v.sending || v.compacting || v.unsaved);
@@ -932,6 +935,7 @@ async function reread(v) {
 }
 
 export function stop(v) {
+  if (v.compacting || v.busy || v.sending) stopHandler(v);
   const id = v.compacting || (v.busy ? v.id : null);
   if (id) return void api.chatCancel(id).catch(() => {});
   if (v.sending) v.stopPending = true;

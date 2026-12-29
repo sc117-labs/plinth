@@ -132,6 +132,9 @@ pub(super) async fn create(app: &App, req: CreateReq) -> Result<Value, Coded> {
     if let Some(tools) = &req.tools {
         checked_tools(tools)?;
     }
+    if req.temporary && req.settings.as_ref().is_some_and(|own| own.mode() == super::own::ChatMode::Pi) {
+        return Err(Coded::new(Code::PiTemporaryUnsupported));
+    }
     let target = match req.target {
         Some(pick) => Some(picked(app, pick).await?),
         None => None,
@@ -326,6 +329,25 @@ pub(super) async fn set_settings(app: &App, id: ConversationId, settings: Value)
     let present = settings.as_object().cloned().ok_or_else(|| coded(Code::ChatNotAccepted, &[("detail", json!("the chat settings are not an object"))]))?;
     let store = app.chats.of(id).await?;
     let current = ask(&store, move |s| s.get(id)).await?.settings;
+    let current_own = Own::read(&current);
+    let mode_changed = own.mode() != current_own.mode();
+    let workspace_changed = own.workspace() != current_own.workspace();
+    if (mode_changed || workspace_changed) {
+        if let Some(compacting) = app.chats.busy_kind(id) {
+            return Err(Coded::new(if compacting { Code::ChatCompacting } else { Code::ChatBusy }));
+        }
+    }
+    if own.mode() == super::own::ChatMode::Pi {
+        if id.0 >= TEMPORARY_FROM {
+            return Err(Coded::new(Code::PiTemporaryUnsupported));
+        }
+        if let Some(ws) = own.workspace() {
+            let path = Path::new(ws);
+            if !path.is_absolute() || !path.is_dir() {
+                return Err(Coded::new(Code::PiWorkspaceUnsupported).with("path", ws));
+            }
+        }
+    }
     let mut next = own.json();
     let out = next.as_object_mut().expect("Own::json is an object");
     if !present.contains_key("mode") {

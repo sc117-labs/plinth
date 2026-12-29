@@ -171,8 +171,12 @@ impl ChatStore {
             .map(|s| ExportSummary { covers_to: s.covers_to, content: s.content, model: s.model, created_at: s.created_at })
             .collect();
         let root = selected(&inner.conn, id, None)?;
-        let Conversation { title, created_at, updated_at, current_leaf, target, imported_target, settings, .. } = c;
+        let Conversation { title, created_at, updated_at, current_leaf, target, imported_target, mut settings, .. } = c;
         let target = target.or(imported_target);
+        // A chosen working folder is a local path of this PC, not conversation data: exported JSON never carries it.
+        if let Some(map) = settings.as_object_mut() {
+            map.remove("workspace");
+        }
         let json = if tool_version {
             let mut rounds = all_rounds(&inner.conn, id)?;
             inner.add_pending_rounds(&mut rounds);

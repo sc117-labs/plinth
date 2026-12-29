@@ -1,9 +1,9 @@
 // Settings: updates, start-up behaviour, network, disk and cache cleanup, diagnostics, chat-app snippets, experiments.
-import { $, esc, ico, toast, bad, fmtGb, hint, copyButton, infoDialog, closeDlg, importBar, applyVars, patchBar, patchText, bytesExact, later, confirmDialog, driveLetter, gatewayBase, go } from '../util.js';
+import { $, esc, ico, toast, bad, fmtGb, hint, copyButton, infoDialog, closeDlg, importBar, applyVars, patchBar, patchText, bytesExact, later, confirmDialog, driveLetter, gatewayBase, go, errParts } from '../util.js';
 import { S, refresh, notify, refreshRemote, invalidateInstancesScope } from '../store.js';
 import { api, listen } from '../api.js';
 import { H, loadAuto, setAuto, AUTO_NOTE } from '../hub.js';
-import { t, th, ta, lz, raw, msgText, getLang, fmtDateTime } from '../i18n.js';
+import { t, th, ta, lz, raw, msgText, getLang, fmtDateTime, fmtBytes } from '../i18n.js';
 import { engUpdCard, engUpdActions, paintEngUpd } from '../engupd.js';
 import { updateAddressField } from '../updatesrc.js';
 import { notesHtml, notesView, releaseUrl } from '../updatenotes.js';
@@ -17,6 +17,7 @@ import { projectInfo } from './feedback.js';
 import { canForget } from '../datadir.js';
 import { speechHostOptions } from '../audio-host-options.js';
 import { applyUiFont, composeFontStacks, fontInputState, normalizeUiFont } from '../font.js';
+import { piComponent, ensure as ensurePi, uninstall as uninstallPi, cancel as cancelPi } from '../pi-component.js';
 
 const el = () => $('[data-view=settings]');
 const T = { guide: 'cherry', scan: null, scanning: false, cleaning: false, cleaned: null, diag: null, busyDiag: false, checking: false, legacyBusy: false, fw: undefined, show: { access: false, management: false }, busy: null, extBusy: false, extDraft: null, remoteErr: null, tokShow: false, tokEdit: false, tokDraft: '', msTokShow: false, msTokEdit: false, msTokDraft: '', customRole: null, customShow: false, customDraft: '', notesOpen: false, audioHosts: undefined, audioHostsLoading: false, audioHostOps: new Map(), audioStopErrors: new Map(), audioHostError: null, fontDraft: null, fontBusy: false, fontError: null };
@@ -198,6 +199,44 @@ function audioEntryCard() {
     <div class="stack-sm">${body}
       ${T.audioHostError ? `<div class="notice caution" role="alert">${ico('warning')}<div class="grow"><p class="t-meta">${esc(T.audioHostError)}</p></div></div>` : ''}
       <div class="chips"><button class="btn btn-outline sm" type="button" data-action="audio-host-refresh">${ico('refresh', true)}${t('audio.host_refresh')}</button><button class="btn btn-outline sm" type="button" data-action="open-audio">${ico('start', true)}${t('audio.entry_open')}</button></div>
+    </div>
+  </section>`;
+}
+
+function piCard() {
+  const st = piComponent.status, task = piComponent.task;
+  const err = piComponent.error || piComponent.uninstallError;
+  const errLine = err ? [errParts(err).what, errParts(err).why].filter(Boolean).join(t('sep.sentence')) : '';
+  let badge = '', body = '';
+  if (!st) {
+    body = piComponent.loading || !piComponent.loaded
+      ? `<p class="t-meta" role="status">${t('settings.pi_checking')}</p>`
+      : `<div class="notice caution" role="alert">${ico('warning')}<div class="grow"><p class="t-meta">${esc(errLine || t('settings.pi_unavailable'))}</p></div></div>`;
+  } else if (!st.supported) {
+    badge = `<span class="badge mist">${t('settings.pi_not_supported')}</span>`;
+    body = `<p class="t-meta">${t('settings.pi_unsupported')}</p>`;
+  } else {
+    badge = st.installed
+      ? `<span class="badge sage plain">${ico('check', true)}${t('settings.pi_installed')}</span>`
+      : `<span class="badge mist">${t('settings.pi_not_installed')}</span>`;
+    const version = st.installed ? (st.version || st.pinned_version) : st.pinned_version;
+    const size = Number(st.download_bytes || st.asset?.size) || 0;
+    const progress = task?.state === 'running'
+      ? `<div class="imp-prog"><div class="bar" id="pi-settings-bar" data-p="${Math.max(0, Math.min(1, Number(task.pct) || 0)).toFixed(3)}" role="progressbar" aria-valuenow="${Math.round(Math.max(0, Math.min(1, Number(task.pct) || 0)) * 100)}" aria-valuemin="0" aria-valuemax="100" aria-label="${ta('chats.pi_installing')}"><i></i></div><div class="chips"><button class="btn btn-ghost sm" type="button" data-action="pi-settings-cancel"${piComponent.cancelling ? ' aria-disabled="true"' : ''}>${t('chats.pi_cancel_download')}</button></div></div>`
+      : '';
+    body = `<dl class="kv"><dt>${t('settings.pi_version')}</dt><dd><code class="mono">${esc(version || '')}</code></dd>${st.installed ? '' : `<dt>${t('settings.pi_size')}</dt><dd>${esc(fmtBytes(size))}</dd>`}</dl>
+      ${progress}
+      ${errLine ? `<p class="t-meta" role="alert">${esc(errLine)}</p>` : ''}
+      ${st.installed
+        ? `<div class="chips"><button class="btn btn-outline sm" type="button" data-action="pi-settings-uninstall"${piComponent.uninstalling ? ' aria-disabled="true"' : ''}>${ico('trash', true)}${t(piComponent.uninstalling ? 'settings.pi_uninstalling' : 'settings.pi_uninstall')}</button></div>`
+        : `<p class="t-meta">${t('settings.pi_download_hint')}</p>`}
+      ${!st.installed && piComponent.cancelled ? `<p class="t-meta" role="status">${t('chats.pi_cancelled')}</p>` : ''}`;
+  }
+  return `<section class="card" id="sec-pi-component" aria-labelledby="h-pi-component">
+    <header><h2 class="t-card" id="h-pi-component">${t('settings.pi_title')}</h2>${badge}</header>
+    <p class="t-meta">${t('settings.pi_intro')}</p>
+    <div class="stack-sm">${body}
+      ${!st && err ? `<div class="chips"><button class="btn btn-outline sm" type="button" data-action="pi-settings-retry">${t('chats.pi_status_retry')}</button></div>` : ''}
     </div>
   </section>`;
 }
@@ -841,7 +880,7 @@ const groups = [
     </section>` + externalServicesCard()],
   ['remote', 'lock', () => `<section class="card" aria-labelledby="h-remote">${remoteBlock()}</section>${snippetCard()}`],
   ['storage', 'disk', () => storageCard() + cacheCard()],
-  ['general', 'tuning', () => startupCard() + cliCard() + audioEntryCard() + engineCard() + autoLoadCard() + diagCard() + advancedCard()],
+  ['general', 'tuning', () => startupCard() + piCard() + cliCard() + audioEntryCard() + engineCard() + autoLoadCard() + diagCard() + advancedCard()],
   ['project', 'info', () => '<div id="project-body" class="stack"></div>'],
 ];
 
@@ -922,6 +961,7 @@ export function render() {
   if (S.remote?.enabled && T.fw === undefined) loadFw();
   if (T.cli === undefined) loadCli();
   if (T.audioHosts === undefined) loadAudioHosts();
+  if (!piComponent.loaded && !piComponent.loading) void ensurePi();
 }
 
 export function update(what) {
@@ -941,7 +981,7 @@ export function update(what) {
     const bar = document.getElementById('lin-dl-bar');
     if (bar && patchBar(bar, S.linux.pct)) return;
   }
-  if (what === 'remote' || what === 'gateway' || ['update', 'linux', 'refresh', 'legacy', 'import', 'hub', 'move'].includes(what)) {
+  if (what === 'remote' || what === 'gateway' || ['update', 'linux', 'refresh', 'legacy', 'import', 'hub', 'move', 'pi'].includes(what)) {
     // Do not rebuild the page under a field the user is typing in.
     const a = document.activeElement;
     if (a && el().contains(a) && /^(INPUT|TEXTAREA)$/.test(a.tagName) && a.type !== 'checkbox' && a.type !== 'radio') return;
@@ -1078,6 +1118,9 @@ export const actions = {
   'ui-font-cancel'() { cancelFontDraft(); },
   'ui-font-reset'() { return resetUiFont(); },
   'open-audio'() { go('audio'); },
+  async 'pi-settings-uninstall'() { const ok = await uninstallPi(); if (ok) toast(t('settings.pi_uninstalled')); else toast(t('settings.pi_uninstall_failed'), 'error'); },
+  'pi-settings-retry'() { piComponent.error = null; return ensurePi(true); },
+  'pi-settings-cancel'() { return cancelPi(); },
   async 'audio-host-refresh'() {
     T.audioHostError = null;
     T.audioHosts = undefined;
