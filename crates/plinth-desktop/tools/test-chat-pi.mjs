@@ -298,3 +298,43 @@ test('a failed install shows the backend error and can be retried', async () => 
   assert.ok(part().querySelector('[data-action="pi-install"]'), 'download button stays for retry');
   assert.equal(piComp.piComponent.task, null);
 });
+
+test('a terminal progress event before the install answer is not resurrected as running', async () => {
+  await h.open([['q', 'a']], { target: TARGET });
+  await switchTo('pi');
+  const g = gate(), orig = fake.pi_component_install.bind(fake);
+  let answer = null;
+  fake.pi_component_install = () => { answer = orig(); return g.wait.then(() => answer); };
+  const pending = chat.actions['pi-install']();
+  await settle();
+  assert.ok(answer?.task_id, 'the task id was named before the held answer');
+  fake.emit('task://progress', { task_id: answer.task_id, kind: 'pi', step: 'download', state: 'error', error: { code: 'pi_failed', params: {} }, ts_ms: 1 });
+  await settle();
+  assert.equal(piComp.piComponent.task, null);
+  assert.match(part().textContent, /Pi is not answering|not answering/i);
+  g.open();
+  await pending;
+  await settle();
+  assert.equal(piComp.piComponent.task, null, 'the late install answer does not recreate the finished task');
+  assert.match(part().textContent, /Pi is not answering|not answering/i);
+  assert.ok(part().querySelector('[data-action="pi-install"]'), 'retry stays available');
+  fake.pi_component_install = orig;
+  await act('pi-install');
+  assert.ok(piComp.piComponent.task, 'a fresh install can start after the early error');
+});
+
+test('the component status is refetched when the active library root changes', async () => {
+  await readyConv();
+  await switchTo('pi');
+  const before = h.calls('pi_component_status').length;
+  assert.ok(before >= 1);
+  assert.match(part().textContent, /is installed/i);
+  fake.piInstalled = false;
+  S.settings = { ...S.settings, library_root: 'C:\\AnotherLibrary' };
+  chats.changed();
+  await settle();
+  await settle();
+  assert.ok(h.calls('pi_component_status').length > before, 'a different active library asks the status again');
+  assert.match(part().textContent, /not installed/i);
+  assert.ok(part().querySelector('[data-action="pi-install"]'));
+});

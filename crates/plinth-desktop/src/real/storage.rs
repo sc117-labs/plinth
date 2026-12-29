@@ -262,6 +262,7 @@ pub async fn library_root_keep(handle: AppHandle, app: A<'_>) -> R<Value> {
         return Ok(settings::get(app.inner()).await);
     }
     keep_automatic_folder(app.inner(), &target).await?;
+    super::pi::refresh_pi_executable_for_library(app.inner(), &target).await;
     app.log(&handle, "info", "library", format!("The model library folder {} was kept as this computer's chosen folder (nothing was moved or deleted)", target.display()));
     Ok(settings::get(app.inner()).await)
 }
@@ -292,9 +293,11 @@ pub async fn library_root_automatic(handle: AppHandle, app: A<'_>) -> R<Value> {
         .await;
         if let Some(old) = previous {
             let _ = engine::ensure_host(&app, &handle, &old).await;
+            super::pi::refresh_pi_executable_for_library(app.inner(), &old).await;
         }
         return Err(e.plain());
     }
+    super::pi::refresh_pi_executable_for_library(app.inner(), &target).await;
     app.log(&handle, "info", "library", format!("The model library is back to the folder Plinth picks for this computer: {} (nothing was moved or deleted)", target.display()));
     Ok(settings::get(app.inner()).await)
 }
@@ -434,11 +437,13 @@ pub async fn library_root_activate(handle: AppHandle, app: A<'_>, req: ActivateA
             })
             .await;
         let _ = engine::ensure_host(&app, &handle, &source).await;
+        super::pi::refresh_pi_executable_for_library(app.inner(), &source).await;
         if let Err(e2) = restore {
             app.log(&handle, "error", "library", format!("The old library root could not be put back after a refused switch: {e2}"));
         }
         return Err(e.plain());
     }
+    super::pi::refresh_pi_executable_for_library(app.inner(), &target).await;
     app.log(&handle, "info", "library", format!("The model library is now {} (only the path changed: no file was moved or deleted)", target.display()));
     Ok(json!({ "settings": settings::get(app.inner()).await, "move": Value::Null }))
 }
@@ -535,16 +540,18 @@ fn start_move(app: Arc<App>, handle: AppHandle, plan: MovePlan, gate: MoveStart,
             .unwrap_or_default();
         match res {
             Ok(out) => {
-                if let Err(e) = app
+                let switched = app
                     .change_settings({
                         let target = target.clone();
                         move |s| {
                             s.activate_library(&target);
                         }
                     })
-                    .await
-                {
+                    .await;
+                if let Err(e) = &switched {
                     app.log(&handle, "error", "library", format!("The library moved to {} but the settings could not be saved: {e}", target.display()));
+                } else {
+                    super::pi::refresh_pi_executable_for_library(&app, &target).await;
                 }
                 if let Err(e) = engine::ensure_host(&app, &handle, &target).await {
                     app.log(&handle, "warn", "library", format!("The library moved to {}; the engine host is rebuilt at the next start: {}", target.display(), e.english()));

@@ -1,7 +1,7 @@
 // The optional Pi Agent component as the page knows it: status, the running install task (with progress and cancel
 // through the generic task controls) and uninstall. Nothing is downloaded unless `install()` is called.
 import { api } from './api.js';
-import { piEvents, notify } from './store.js';
+import { S, piEvents, notify } from './store.js';
 
 export const piComponent = {
   status: null,
@@ -15,6 +15,10 @@ export const piComponent = {
   uninstalling: false,
   uninstallError: null,
 };
+/** Task ids whose terminal event already arrived; the command's later answer must not resurrect them as running. */
+const finishedTasks = new Set();
+/** The library root the cached status belongs to; a changed root refetches instead of trusting the old install state. */
+let statusRoot = null;
 
 /** Back to the initial state (tests use this between cases). */
 export function reset() {
@@ -22,6 +26,8 @@ export function reset() {
     status: null, loaded: false, loading: null, error: null, task: null, starting: false,
     cancelling: false, cancelled: false, uninstalling: false, uninstallError: null,
   });
+  finishedTasks.clear();
+  statusRoot = null;
 }
 
 function validStatus(s) {
@@ -30,8 +36,10 @@ function validStatus(s) {
 
 /** Reads the component state once; `force` asks the backend again after an install or removal. */
 export function ensure(force = false) {
+  const root = String(S.settings?.library_root || '');
   if (piComponent.loading) return piComponent.loading;
-  if (piComponent.loaded && !force) return Promise.resolve(piComponent.status);
+  if (piComponent.loaded && !force && statusRoot === root) return Promise.resolve(piComponent.status);
+  const askedRoot = root;
   piComponent.loading = (async () => {
     try {
       const s = await api.piComponentStatus();
@@ -42,9 +50,11 @@ export function ensure(force = false) {
         piComponent.error = { code: 'pi_failed', params: {} };
       }
       piComponent.loaded = true;
+      statusRoot = askedRoot;
     } catch (e) {
       piComponent.error = e;
       piComponent.loaded = true;
+      statusRoot = askedRoot;
     } finally {
       piComponent.loading = null;
       notify('pi');
@@ -64,7 +74,9 @@ export async function install() {
     const answer = await api.piComponentInstall();
     const id = answer?.task_id;
     if (!id) throw Object.assign(new Error('the backend did not name a task'), { code: 'pi_failed', params: {} });
-    if (!piComponent.task || piComponent.task.task_id !== id) piComponent.task = { task_id: id, state: 'running', pct: 0 };
+    if (!finishedTasks.has(id) && (!piComponent.task || piComponent.task.task_id !== id)) {
+      piComponent.task = { task_id: id, state: 'running', pct: 0 };
+    }
     return { ok: true, task_id: id };
   } catch (e) {
     piComponent.error = e;
@@ -93,6 +105,7 @@ export async function cancel() {
 /** One `task://progress` event of `kind: "pi"`. */
 export function onProgress(p) {
   if (!p || p.kind !== 'pi') return;
+  if (finishedTasks.has(p.task_id)) return;
   if (piComponent.task && piComponent.task.task_id !== p.task_id) return;
   if (p.state === 'running') {
     piComponent.task = {
@@ -108,21 +121,25 @@ export function onProgress(p) {
     piComponent.error = null;
     piComponent.cancelled = false;
   } else if (p.state === 'done') {
+    finishedTasks.add(p.task_id);
     piComponent.task = null;
     piComponent.cancelling = false;
     piComponent.cancelled = false;
     piComponent.error = null;
     if (validStatus(p.status)) {
       piComponent.status = p.status;
+      statusRoot = String(S.settings?.library_root || '');
       piComponent.loaded = true;
     } else {
       void ensure(true);
     }
   } else if (p.state === 'cancelled') {
+    finishedTasks.add(p.task_id);
     piComponent.task = null;
     piComponent.cancelling = false;
     piComponent.cancelled = true;
   } else if (p.state === 'error') {
+    finishedTasks.add(p.task_id);
     piComponent.task = null;
     piComponent.cancelling = false;
     piComponent.error = p.error || { code: 'pi_failed', params: {} };
@@ -142,6 +159,7 @@ export async function uninstall() {
     const answer = await api.piComponentUninstall();
     if (validStatus(answer?.status)) {
       piComponent.status = answer.status;
+      statusRoot = String(S.settings?.library_root || '');
       piComponent.loaded = true;
     } else {
       await ensure(true);

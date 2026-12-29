@@ -31,6 +31,14 @@ pub(super) fn sync_host_executable(app: &App, status: &pi_component::PiStatus) {
     app.chats.sync_pi_status(status);
 }
 
+/// Re-resolves the pinned Pi executable under the active library root on a blocking thread, so a library switch or move
+/// leaves the Pi host wired to that library's installed copy (or clear when the new root has none).
+pub(super) async fn refresh_pi_executable_for_library(app: &Arc<App>, root: &std::path::Path) -> bool {
+    let app = app.clone();
+    let root = root.to_path_buf();
+    tokio::task::spawn_blocking(move || app.chats.refresh_pi_executable(&root)).await.unwrap_or(false)
+}
+
 /// State of the pinned Pi component: whether a healthy copy is installed, its executable path and
 /// version, and the pinned archive's name, URL, size and SHA-256 for this platform. Reads only.
 #[tauri::command]

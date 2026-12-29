@@ -961,7 +961,7 @@ export function render() {
   if (S.remote?.enabled && T.fw === undefined) loadFw();
   if (T.cli === undefined) loadCli();
   if (T.audioHosts === undefined) loadAudioHosts();
-  if (!piComponent.loaded && !piComponent.loading) void ensurePi();
+  if (!piComponent.loading) void ensurePi();
 }
 
 export function update(what) {

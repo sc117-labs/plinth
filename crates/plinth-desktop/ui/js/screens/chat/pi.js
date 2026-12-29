@@ -32,9 +32,9 @@ const joinPath = (base, ...parts) => {
   return [String(base).replace(/[\\/]+$/, ''), ...parts].join(sep);
 };
 
-/** Loads the component state when a Pi conversation is on screen (once). */
+/** Loads the component state when a Pi conversation is on screen (and refetches if the active library changed). */
 export function ensureLoaded() {
-  if (!piComponent.loaded && !piComponent.loading && !piComponent.error) void ensurePi();
+  if (!piComponent.loading) void ensurePi();
 }
 
 function componentHtml(c) {

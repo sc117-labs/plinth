@@ -208,6 +208,7 @@ pub async fn set(app: &Arc<App>, patch: Value) -> Result<Value, String> {
     let mut s = app.settings();
     let mut ui_patch = Map::new();
     let mut net_changed = false;
+    let mut library_changed = false;
     // A change to the order itself marks it as the person's own, unless this same patch also says where it came
     // from (the network check's "use the suggested order" sends `network_source: detected` in one patch).
     let mut source_changed = false;
@@ -222,6 +223,7 @@ pub async fn set(app: &Arc<App>, patch: Value) -> Result<Value, String> {
                 // Creates the folder layout now so a bad location is reported here, not in the middle of a download.
                 plinth_runtime::Library::open(&p).map_err(|e| from_runtime(&e).plain())?;
                 s.active_library = Some(p);
+                library_changed = true;
             }
             "endpoints" => {
                 s.endpoints = match &v {
@@ -457,6 +459,10 @@ pub async fn set(app: &Arc<App>, patch: Value) -> Result<Value, String> {
     };
     committed?;
     drop(_library_gate);
+    if library_changed {
+        let root = app.library_root().await;
+        super::pi::refresh_pi_executable_for_library(app, &root).await;
+    }
     Ok(get(app).await)
 }
 
