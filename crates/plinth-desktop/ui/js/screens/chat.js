@@ -494,11 +494,20 @@ function drawQueue(c) {
   if (S.chat !== c || !el() || el().hidden) return;
   side.put('chat-part-queue', queueHtml(c));
 }
+const mergeDraft = (prefix, rest) => [...prefix, ...(rest ? [rest] : [])].filter((text) => text !== '').join('\n\n');
 /** Updates what the composer shows after the queue, draft or attachments changed. */
 function refreshQueueView(c) {
   if (S.chat !== c || !el() || el().hidden) return;
   const box = $('#chat-in');
-  if (box && box.value !== (c.draft ?? '') && !composing(null, box)) box.value = c.draft ?? '';
+  if (box) {
+    if (c.pendingQueueTexts) {
+      if (!composing(null, box)) {
+        if (box.value !== (c.draft ?? '')) c.draft = mergeDraft(c.pendingQueueTexts, box.value);
+        c.pendingQueueTexts = null;
+        box.value = c.draft ?? '';
+      }
+    } else if (box.value !== (c.draft ?? '') && !composing(null, box)) box.value = c.draft ?? '';
+  }
   refreshAttachments(c);
   drawQueue(c);
   side.put('chat-space', spaceHtml(c));
@@ -526,10 +535,18 @@ function queueComposer(c) {
 function restoreQueue(v, items = v.queue) {
   if (!items?.length) return;
   const texts = items.map((item) => item.text ?? '').filter((text) => text !== '');
-  const later = v.draft ? [v.draft] : [];
-  v.draft = [...texts, ...later].join('\n\n');
+  const box = S.chat === v ? $('#chat-in') : null;
+  const composingNow = !!(box && texts.length && composing(null, box));
   v.attachments = [...items.flatMap((item) => item.attachments || []), ...(v.attachments || [])];
   v.queue = [];
+  if (composingNow) {
+    // Keep the merged text for compositionend: the textarea still holds the IME's unfinished words.
+    v.pendingQueueTexts = texts;
+    v.draft = mergeDraft(texts, v.draft);
+  } else {
+    v.pendingQueueTexts = null;
+    v.draft = mergeDraft(texts, v.draft);
+  }
   refreshQueueView(v);
 }
 /** After a normal end, sends one queued item; the next waits for that turn's normal end. */
@@ -539,6 +556,7 @@ async function drainQueue(v) {
   v.queueDraining = true;
   try {
     while (v.queue?.length) {
+      if (v.doing) { try { await v.doing; } catch {} continue; }
       if (!sendable(v)) { restoreQueue(v); return; }
       const item = v.queue[0];
       let shifted = false, ok = false;
@@ -760,6 +778,10 @@ function draw() {
   side.drawSide();
   redrawKeepFocus(el(), () => { for (const [id, html] of Object.entries(parts(c))) side.put(id, html); });
   const box = $('#chat-in');
+  if (box && c.pendingQueueTexts && !composing(null, box)) {
+    if (box.value !== (c.draft ?? '')) c.draft = mergeDraft(c.pendingQueueTexts, box.value);
+    c.pendingQueueTexts = null;
+  }
   if (box && box.value !== (c.draft ?? '') && !composing(null, box)) box.value = c.draft ?? '';
   const l = $('#chat-list');
   drawFiles(c);
@@ -1400,11 +1422,19 @@ export function onInput(e) {
   docs.onInput(e);
   if (e.target?.id === 'chat-edit' && S.chat.editing) { S.chat.editing.draft = e.target.value; docs.typed(S.chat.editing); }
   if (e.target?.id === 'chat-in') {
-    const before = shownTarget();
-    S.chat.draft = e.target.value;
-    docs.typed(S.chat);
+    const c = S.chat, box = e.target, before = shownTarget();
+    if (c.pendingQueueTexts) {
+      if (composing(null, box)) return;
+      const pending = c.pendingQueueTexts;
+      c.pendingQueueTexts = null;
+      c.draft = mergeDraft(pending, box.value);
+      box.value = c.draft;
+    } else {
+      c.draft = box.value;
+    }
+    docs.typed(c);
     // the first word fixes the target, and the last one that goes lets it follow the usual one again
-    if (shownTarget() !== before) render(); else side.put('chat-space', spaceHtml(S.chat));
+    if (shownTarget() !== before) render(); else side.put('chat-space', spaceHtml(c));
   }
 }
 

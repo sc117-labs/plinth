@@ -23,7 +23,7 @@ const READS = 5;
 
 /** A conversation that does not exist yet: it is made with its first message. */
 export const blank = (temporary = false) => ({
-  cid: null, meta: null, temporary, version: 0, messages: [], summary: null, draft: '', attachments: [], attachError: null, queue: [],
+  cid: null, meta: null, temporary, version: 0, messages: [], summary: null, draft: '', attachments: [], attachError: null, queue: [], pendingQueueTexts: null, settledTurn: null,
   busy: false, id: null, sending: false, compacting: null, compact: null, unsaved: null, error: null, stats: null, early: [],
   loading: null, loaded: true, from: null, doing: null, editing: null, edits: new Map(),
   pick: null, pinned: null, began: null, choices: 0, choosing: null, want: null, launchError: null,
@@ -153,7 +153,7 @@ const switched = (v, answer) => (answer.conversation.version < v.version ? load(
 export function load(v) {
   if (v.cid == null) return Promise.resolve();
   if (v.loading) return v.loading;
-  const cid = v.cid;
+  const cid = v.cid, wasBusy = v.busy, request = v.id;
   v.loading = (async () => {
     try {
       let answer, tries = READS;
@@ -161,6 +161,8 @@ export function load(v) {
       do answer = await api.chatsGet(cid); while (answer.conversation.version < v.version && --tries);
       if (!tries) throw Object.assign(new Error('stale'), { stale: true });
       show(v, answer);
+      // A completed reply read while a turn was active settles the queue even if its terminal event never arrives.
+      if (wasBusy && !v.busy) settleTurn(v, request, loadedOutcome(v));
       v.loaded = true;
       v.loadError = null;
     } catch (e) {
@@ -985,6 +987,22 @@ function ending(p) {
   if (p.error) return 'failed';
   return ['done', 'stopped', 'failed', 'refused', 'interrupted'].includes(p.status) ? p.status : 'failed';
 }
+function loadedOutcome(v) {
+  if (v.unsaved) return 'unsaved';
+  const m = v.messages.at(-1);
+  if (m?.role !== 'assistant' || m.done === false) return 'failed';
+  if (m.failed) return 'failed';
+  if (m.cancelled) return 'stopped';
+  if (m.refused) return 'refused';
+  if (m.interrupted) return 'interrupted';
+  return m.status === 'done' ? 'done' : 'failed';
+}
+function settleTurn(v, request, outcome) {
+  const key = request != null ? request : `load:${outcome}:${v.version ?? 0}`;
+  if (v.settledTurn === key) return;
+  v.settledTurn = key;
+  settledHandler(v, outcome);
+}
 function onDelta(v, p) {
   if (p.id !== v.id) return;
   const m = v.messages.findLast((x) => x.id === p.reply);
@@ -992,9 +1010,12 @@ function onDelta(v, p) {
     // the reply is not on the page any more (it was deleted while it was written), but the conversation is free again
     const outcome = ending(p);
     ended(v, p);
-    settledHandler(v, outcome === 'done' ? 'interrupted' : outcome);
+    settleTurn(v, p.id, outcome === 'done' ? 'interrupted' : outcome);
   }
-  if (!m || m.done) return;
+  if (!m || m.done) {
+    if (p.done) settleTurn(v, p.id, ending(p));
+    return;
+  }
   if (!p.done) {
     m.requestId = p.id;
     if (p.reading) { m.reading = p.reading; if (S.chat === v) changed(); return; } // a document is read; the reply has not begun
@@ -1018,7 +1039,7 @@ function onDelta(v, p) {
   v.busy = false;
   v.error = p.error || null;
   const outcome = ending(p);
-  if (outcome !== 'done') settledHandler(v, outcome);
+  if (outcome !== 'done') settleTurn(v, p.id, outcome);
   const question = m.refused ? refuse(v, m) : null;
   if (question && !v.draft && !v.attachments.length && !v.reading?.()) {
     // nothing of it left this PC: its words and files are back in the composer, unless something else was begun there
@@ -1027,7 +1048,7 @@ function onDelta(v, p) {
   }
   if (p.save_error) { v.unsaved = { reply: p.reply, error: p.save_error }; changed(); return; }
   ended(v, p);
-  if (outcome === 'done') settledHandler(v, 'done');
+  if (outcome === 'done') settleTurn(v, p.id, 'done');
 }
 /** The end of a reply is saved: the conversation is free, and what is saved is read. */
 function ended(v, p) {

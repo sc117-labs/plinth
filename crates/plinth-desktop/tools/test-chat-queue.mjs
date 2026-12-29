@@ -97,6 +97,105 @@ test('Enter queues while generating, shows the summary and attachment count, and
   assert.match($('#chat-part-queue').textContent, /Enter queues, Esc stops/);
 });
 
+test('a normal completion that arrives before the send command answers still drains after it settles', async () => {
+  const c = await h.open([['q', 'a']]);
+  const g = gate();
+  const send = fake.chats_send.bind(fake);
+  fake.chats_send = (req) => { const answer = send(req); return g.wait.then(() => answer); };
+  await h.say('first');
+  assert.equal(S.chat.sending, true);
+  await typeAndQueue('second');
+  fake.end(c.id, 'done');
+  await settle();
+  assert.deepEqual(sendContents(), ['first']);
+  g.open();
+  await settle();
+  assert.deepEqual(sendContents(), ['first', 'second']);
+  assert.deepEqual(queue(), []);
+  assert.equal(S.chat.draft, '');
+  assert.equal(S.chat.busy, true);
+});
+
+test('restored queue text survives an open IME composition until its committed input arrives', async () => {
+  await h.open([['q', 'a']]);
+  await h.say('first');
+  await typeAndQueue('queued while composing');
+  const input = $('#chat-in');
+  h.type('draft');
+  const compose = await h.load('compose.js');
+  compose.imeStart(input);
+  input.value = 'draft ni';
+  fake.end(S.chat.cid, 'failed', { error: { code: 'chat_engine_refused', params: { status: 500, said: 'boom' } } });
+  await settle();
+  assert.equal(S.chat.draft, 'queued while composing\n\ndraft');
+  assert.equal(input.value, 'draft ni', 'the open composition stays in the field');
+  compose.imeEnd(input);
+  input.value = 'draft 你';
+  chat.onInput({ target: input, type: 'compositionend' });
+  await settle();
+  assert.equal(S.chat.draft, 'queued while composing\n\ndraft 你');
+  assert.equal(input.value, 'queued while composing\n\ndraft 你');
+});
+
+test('a completion loaded while chats_get is pending settles the queue once, with or without a buffered event', async () => {
+  // buffered terminal event, with the loaded reply already marked done
+  let c = await h.open([['q', 'a']]);
+  await h.say('first');
+  let id = S.chat.cid;
+  await typeAndQueue('second');
+  let g = gate();
+  fake.hold.chats_get = g.wait;
+  void chats.load(S.chat);
+  await settle();
+  fake.end(id, 'done');
+  await settle();
+  g.open();
+  await settle();
+  assert.equal(h.calls('chats_send').at(-1).content, 'second');
+  assert.deepEqual(queue(), []);
+  assert.equal(S.chat.draft, '');
+  assert.equal(S.chat.busy, true);
+  fake.end(id, 'done');
+  await settle();
+
+  // no terminal event at all: the loaded completed turn still settles and sends
+  c = await h.open([['q', 'a']]);
+  await h.say('first');
+  id = S.chat.cid;
+  await typeAndQueue('after silent end');
+  g = gate();
+  fake.hold.chats_get = g.wait;
+  void chats.load(S.chat);
+  await settle();
+  fake.end(id, 'done', { tell: false });
+  await settle();
+  g.open();
+  await settle();
+  assert.equal(h.calls('chats_send').at(-1).content, 'after silent end');
+  assert.deepEqual(queue(), []);
+  assert.equal(S.chat.busy, true);
+  fake.end(id, 'done');
+  await settle();
+
+  // a failure loaded while pending restores instead of sending
+  await h.open([['q', 'a']]);
+  await h.say('first');
+  id = S.chat.cid;
+  await typeAndQueue('after loaded failure');
+  const attempts = h.calls('chats_send').length;
+  g = gate();
+  fake.hold.chats_get = g.wait;
+  void chats.load(S.chat);
+  await settle();
+  fake.end(id, 'failed', { error: { code: 'chat_engine_refused', params: { status: 500, said: 'boom' } }, tell: false });
+  await settle();
+  g.open();
+  await settle();
+  assert.equal(h.calls('chats_send').length, attempts);
+  assert.equal(S.chat.draft, 'after loaded failure');
+  assert.deepEqual(queue(), []);
+});
+
 test('after normal ends queued messages send one at a time, in order', async () => {
   await h.open([['q', 'a']]);
   await h.say('first');
