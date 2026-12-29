@@ -541,7 +541,7 @@ function restoreQueue(v, items = v.queue) {
   v.queue = [];
   if (composingNow) {
     // Keep the merged text for compositionend: the textarea still holds the IME's unfinished words.
-    v.pendingQueueTexts = texts;
+    v.pendingQueueTexts = [...texts, ...(v.pendingQueueTexts || [])];
     v.draft = mergeDraft(texts, v.draft);
   } else {
     v.pendingQueueTexts = null;

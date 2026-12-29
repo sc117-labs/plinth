@@ -196,6 +196,91 @@ test('a completion loaded while chats_get is pending settles the queue once, wit
   assert.deepEqual(queue(), []);
 });
 
+test('a summary finishing while chats_get is pending settles the queue after success, silence or cancellation', async () => {
+  // buffered completion event with the loaded summary
+  let c = await h.open([['one', 'a'], ['two', 'b'], ['three', 'c']]);
+  await chats.compact(S.chat);
+  await settle();
+  await typeAndQueue('after summary reload');
+  let g = gate();
+  fake.hold.chats_get = g.wait;
+  void chats.load(S.chat);
+  await settle();
+  fake.compactEnd(c.id, { content: 'Notes.' });
+  await settle();
+  g.open();
+  await settle();
+  assert.equal(h.calls('chats_send').at(-1).content, 'after summary reload');
+  assert.deepEqual(queue(), []);
+  assert.ok(S.chat.summary);
+  fake.end(c.id, 'done');
+  await settle();
+
+  // no compact event at all: the loaded summary still sends the queue
+  c = await h.open([['one', 'a'], ['two', 'b'], ['three', 'c']]);
+  await chats.compact(S.chat);
+  await settle();
+  await typeAndQueue('after silent summary');
+  g = gate();
+  fake.hold.chats_get = g.wait;
+  void chats.load(S.chat);
+  await settle();
+  const emit = fake.emit;
+  fake.emit = () => {};
+  fake.compactEnd(c.id, { content: 'Notes.' });
+  fake.emit = emit;
+  await settle();
+  g.open();
+  await settle();
+  assert.equal(h.calls('chats_send').at(-1).content, 'after silent summary');
+  assert.deepEqual(queue(), []);
+  assert.ok(S.chat.summary);
+  fake.end(c.id, 'done');
+  await settle();
+
+  // a cancelled summary loaded while pending restores the queue
+  await h.open([['one', 'a'], ['two', 'b'], ['three', 'c']]);
+  await chats.compact(S.chat);
+  await settle();
+  await typeAndQueue('after cancelled summary');
+  const attempts = h.calls('chats_send').length;
+  g = gate();
+  fake.hold.chats_get = g.wait;
+  void chats.load(S.chat);
+  await settle();
+  fake.compactEnd(S.chat.cid, { cancelled: true });
+  await settle();
+  g.open();
+  await settle();
+  assert.equal(h.calls('chats_send').length, attempts);
+  assert.equal(S.chat.draft, 'after cancelled summary');
+  assert.deepEqual(queue(), []);
+});
+
+test('repeated restorations during an IME composition keep every queued text', async () => {
+  await h.open([['q', 'a']]);
+  await h.say('first');
+  const id = S.chat.cid;
+  await typeAndQueue('first queued');
+  await typeAndQueue('second queued');
+  const input = $('#chat-in');
+  h.type('draft');
+  const compose = await h.load('compose.js');
+  compose.imeStart(input);
+  input.value = 'draft ni';
+  fake.fail.chats_send = 'chat_store_busy';
+  fake.end(id, 'done');
+  await settle();
+  assert.equal(S.chat.draft, 'first queued\n\nsecond queued\n\ndraft');
+  assert.equal(input.value, 'draft ni');
+  compose.imeEnd(input);
+  input.value = 'draft 你';
+  chat.onInput({ target: input, type: 'compositionend' });
+  await settle();
+  assert.equal(S.chat.draft, 'first queued\n\nsecond queued\n\ndraft 你');
+  assert.equal(input.value, 'first queued\n\nsecond queued\n\ndraft 你');
+});
+
 test('after normal ends queued messages send one at a time, in order', async () => {
   await h.open([['q', 'a']]);
   await h.say('first');

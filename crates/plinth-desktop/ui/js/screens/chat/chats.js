@@ -24,7 +24,7 @@ const READS = 5;
 /** A conversation that does not exist yet: it is made with its first message. */
 export const blank = (temporary = false) => ({
   cid: null, meta: null, temporary, version: 0, messages: [], summary: null, draft: '', attachments: [], attachError: null, queue: [], pendingQueueTexts: null, settledTurn: null,
-  busy: false, id: null, sending: false, compacting: null, compact: null, unsaved: null, error: null, stats: null, early: [],
+  busy: false, id: null, sending: false, compacting: null, endedCompaction: null, settledCompact: null, compact: null, unsaved: null, error: null, stats: null, early: [],
   loading: null, loaded: true, from: null, doing: null, editing: null, edits: new Map(),
   pick: null, pinned: null, began: null, choices: 0, choosing: null, want: null, launchError: null,
   settings: null, settingsError: null, configuring: null,
@@ -153,7 +153,7 @@ const switched = (v, answer) => (answer.conversation.version < v.version ? load(
 export function load(v) {
   if (v.cid == null) return Promise.resolve();
   if (v.loading) return v.loading;
-  const cid = v.cid, wasBusy = v.busy, request = v.id;
+  const cid = v.cid, wasBusy = v.busy, request = v.id, wasCompacting = v.compacting, beforeSummary = v.summary;
   v.loading = (async () => {
     try {
       let answer, tries = READS;
@@ -163,6 +163,7 @@ export function load(v) {
       show(v, answer);
       // A completed reply read while a turn was active settles the queue even if its terminal event never arrives.
       if (wasBusy && !v.busy) settleTurn(v, request, loadedOutcome(v));
+      if (wasCompacting && !v.compacting) v.endedCompaction = wasCompacting;
       v.loaded = true;
       v.loadError = null;
     } catch (e) {
@@ -171,6 +172,10 @@ export function load(v) {
     } finally {
       v.loading = null;
       catchUp(v);
+      if (wasCompacting && v.endedCompaction === wasCompacting) {
+        v.endedCompaction = null;
+        settleCompact(v, wasCompacting, v.summary && JSON.stringify(v.summary) !== JSON.stringify(beforeSummary) ? 'compact-done' : 'compact-error');
+      }
       if (S.chat === v) changed();
     }
   })();
@@ -1003,6 +1008,12 @@ function settleTurn(v, request, outcome) {
   v.settledTurn = key;
   settledHandler(v, outcome);
 }
+function settleCompact(v, request, outcome) {
+  const key = request != null ? request : `compact:${outcome}:${v.version ?? 0}`;
+  if (v.settledCompact === key) return;
+  v.settledCompact = key;
+  settledHandler(v, outcome);
+}
 function onDelta(v, p) {
   if (p.id !== v.id) return;
   const m = v.messages.findLast((x) => x.id === p.reply);
@@ -1077,12 +1088,14 @@ function toolRoute(p) {
   else onTool(v, p);
 }
 function onCompact(v, p) {
-  if (p.id !== v.compacting) return;
+  const replay = p.done && v.endedCompaction === p.id;
+  if (p.id !== v.compacting && !replay) return;
   if (!p.done) { v.compact = { pass: p.pass, part: p.part, parts: p.parts }; if (S.chat === v) changed(); return; }
+  if (replay) v.endedCompaction = null;
   Object.assign(v, { compacting: null, compact: p.cancelled ? { stopped: true } : null, compactError: p.error || null });
   live.delete(v.cid);
   if (p.version != null) { known(v, p.version); void load(v); }
-  settledHandler(v, p.cancelled ? 'compact-stopped' : p.error ? 'compact-error' : 'compact-done');
+  settleCompact(v, p.id, p.cancelled ? 'compact-stopped' : p.error ? 'compact-error' : 'compact-done');
   changed();
 }
 chatEvents.delta = route(onDelta);
