@@ -19,6 +19,8 @@ export const piComponent = {
 const finishedTasks = new Set();
 /** The library root the cached status belongs to; a changed root refetches instead of trusting the old install state. */
 let statusRoot = null;
+/** Bumped per install request so a late answer of an old request cannot clear a newer request's starting flag. */
+let installSeq = 0;
 
 /** Back to the initial state (tests use this between cases). */
 export function reset() {
@@ -28,6 +30,7 @@ export function reset() {
   });
   finishedTasks.clear();
   statusRoot = null;
+  installSeq = 0;
 }
 
 function validStatus(s) {
@@ -66,6 +69,7 @@ export function ensure(force = false) {
 /** Starts the install on an explicit click. Progress arrives through `onProgress`. */
 export async function install() {
   if (piComponent.starting || piComponent.task?.state === 'running') return { ok: false, busy: true };
+  const token = ++installSeq;
   piComponent.starting = true;
   piComponent.error = null;
   piComponent.cancelled = false;
@@ -82,7 +86,7 @@ export async function install() {
     piComponent.error = e;
     return { ok: false, error: e };
   } finally {
-    piComponent.starting = false;
+    if (token === installSeq) piComponent.starting = false;
     notify('pi');
   }
 }
@@ -123,6 +127,7 @@ export function onProgress(p) {
   } else if (p.state === 'done') {
     finishedTasks.add(p.task_id);
     piComponent.task = null;
+    piComponent.starting = false;
     piComponent.cancelling = false;
     piComponent.cancelled = false;
     piComponent.error = null;
@@ -136,11 +141,13 @@ export function onProgress(p) {
   } else if (p.state === 'cancelled') {
     finishedTasks.add(p.task_id);
     piComponent.task = null;
+    piComponent.starting = false;
     piComponent.cancelling = false;
     piComponent.cancelled = true;
   } else if (p.state === 'error') {
     finishedTasks.add(p.task_id);
     piComponent.task = null;
+    piComponent.starting = false;
     piComponent.cancelling = false;
     piComponent.error = p.error || { code: 'pi_failed', params: {} };
   } else {

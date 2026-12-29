@@ -652,7 +652,7 @@ async fn pi_component_path_is_wired_on_install_status_and_cleared_on_uninstall()
     let rig = rig();
     let lib_root = rig.dir.path().join("lib");
     std::fs::create_dir_all(&lib_root).unwrap();
-    rig.app.settings.lock().unwrap().active_library = Some(lib_root);
+    rig.app.settings.lock().unwrap().active_library = Some(lib_root.clone());
     let exe = rig.dir.path().join("lib/components/pi/1.12.0/windows-x64/pi.exe");
     let status = PiStatus {
         installed: true,
@@ -674,6 +674,19 @@ async fn pi_component_path_is_wired_on_install_status_and_cleared_on_uninstall()
     let absent = PiStatus { installed: false, exe: None, version: None, state: "not_installed".into(), ..status.clone() };
     crate::real::pi::sync_host_executable(&rig.app, &absent);
     assert_eq!(rig.app.chats.pi_executable_for_test(), None, "a status without a healthy install clears the path");
+
+    // An install that finishes after the active library moved to another root is not applied to the new library:
+    // the host is refreshed from the current root and the done payload omits the old library's status.
+    let same = crate::real::pi::finish_install_in_root(&rig.app, &lib_root, &status).await;
+    assert_eq!(same["installed"], json!(true));
+    assert_eq!(rig.app.chats.pi_executable_for_test(), Some(exe.clone()));
+    let other = rig.dir.path().join("lib-other");
+    std::fs::create_dir_all(&other).unwrap();
+    rig.app.settings.lock().unwrap().active_library = Some(other.clone());
+    let moved = crate::real::pi::finish_install_in_root(&rig.app, &lib_root, &status).await;
+    assert!(moved.is_null(), "the done event carries no status from the previous library: {moved}");
+    assert_eq!(rig.app.chats.pi_executable_for_test(), None, "the host was refreshed from the new library, not wired to the old install");
+    rig.app.settings.lock().unwrap().active_library = Some(lib_root);
 
     // Uninstall clears whatever path the host held, even if the component folder was already gone.
     rig.app.chats.set_pi_executable(exe.clone());

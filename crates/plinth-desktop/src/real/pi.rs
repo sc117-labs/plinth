@@ -39,14 +39,38 @@ pub(super) async fn refresh_pi_executable_for_library(app: &Arc<App>, root: &std
     tokio::task::spawn_blocking(move || app.chats.refresh_pi_executable(&root)).await.unwrap_or(false)
 }
 
+/// Applies a finished install only when the active library is still the root the install targeted. When the active
+/// library changed meanwhile the host is refreshed from the current root and the status is omitted, so the done event
+/// cannot claim the previous library's install to the new one.
+pub(super) async fn finish_install_in_root(app: &Arc<App>, installed_root: &std::path::Path, status: &pi_component::PiStatus) -> Value {
+    let current = app.library_root().await;
+    if current == installed_root {
+        sync_host_executable(app, status);
+        serde_json::to_value(status).unwrap_or(Value::Null)
+    } else {
+        refresh_pi_executable_for_library(app, &current).await;
+        Value::Null
+    }
+}
+
 /// State of the pinned Pi component: whether a healthy copy is installed, its executable path and
 /// version, and the pinned archive's name, URL, size and SHA-256 for this platform. Reads only.
 #[tauri::command]
 pub async fn pi_component_status(app: A<'_>) -> R<Value> {
     let app = app.inner().clone();
-    let root = app.library_root().await;
-    let status = tokio::task::spawn_blocking(move || pi_component::status(&EngLibrary::new(root))).await.map_err(|e| e.to_string())?;
-    sync_host_executable(&app, &status);
+    let mut root = app.library_root().await;
+    // A path-only library switch can happen while hashing the component: report the current library's status and wire
+    // the host to the same library, never to the root captured before the switch.
+    let status = loop {
+        let probe_root = root.clone();
+        let status = tokio::task::spawn_blocking(move || pi_component::status(&EngLibrary::new(probe_root))).await.map_err(|e| e.to_string())?;
+        let current = app.library_root().await;
+        if current == root {
+            sync_host_executable(&app, &status);
+            break status;
+        }
+        root = current;
+    };
     Ok(serde_json::to_value(status).unwrap_or(Value::Null))
 }
 
@@ -57,6 +81,7 @@ pub async fn pi_component_status(app: A<'_>) -> R<Value> {
 pub async fn pi_component_install(handle: AppHandle, app: A<'_>) -> R<Value> {
     let app = app.inner().clone();
     let root = app.library_root().await;
+    let install_root = root.clone();
     // Same mirrors/proxy the engine installs use, from the saved settings.
     let options = InstallOptions::with_settings(&app.settings());
     // The running task is what the library move gate sees: a move refuses while this task is unfinished.
@@ -92,10 +117,10 @@ pub async fn pi_component_install(handle: AppHandle, app: A<'_>) -> R<Value> {
         .await;
         match result {
             Ok(Ok(status)) => {
-                sync_host_executable(&app, &status);
+                let status_json = finish_install_in_root(&app, &install_root, &status).await;
                 app.log(&handle, "info", "pi", format!("Pi {} installed at {}", status.pinned_version, status.dir.display()));
-                let status = serde_json::to_value(status).unwrap_or(Value::Null);
-                emit(&handle, "done", 1.0, json!("Pi installed"), None, Some(status));
+                let status = if status_json.is_null() { None } else { Some(status_json) };
+                emit(&handle, "done", 1.0, json!("Pi installed"), None, status);
             }
             Ok(Err(plinth_engines::Error::Cancelled)) => {
                 app.log(&handle, "warn", "pi", "Installing Pi was cancelled");
@@ -132,6 +157,7 @@ pub async fn pi_component_uninstall(app: A<'_>) -> R<Value> {
 pub(super) async fn uninstall_inner(app: Arc<App>) -> R<Value> {
     let _write = app.begin_write()?;
     let root = app.library_root().await;
+    let uninstall_root = root.clone();
     let result = tokio::task::spawn_blocking(move || -> R<Value> {
         // Keep the write guard alive until the blocking uninstall has finished.
         let _write = _write;
@@ -142,7 +168,12 @@ pub(super) async fn uninstall_inner(app: Arc<App>) -> R<Value> {
     })
     .await
     .map_err(|e| e.to_string())??;
-    app.chats.clear_pi_executable();
+    let current = app.library_root().await;
+    if current == uninstall_root {
+        app.chats.clear_pi_executable();
+    } else {
+        refresh_pi_executable_for_library(&app, &current).await;
+    }
     Ok(result)
 }
 

@@ -20,6 +20,8 @@ const SERVICE = { baseUrl: 'https://api.example.com/v1', model: 'gpt-5-mini', ke
 
 beforeEach(async () => {
   fake.reset();
+  delete fake.pi_component_status;
+  delete fake.pi_component_install;
   piComp.reset();
   for (const u of chats.undos.splice(0)) clearTimeout(u.timer);
   chats.list.items.length = chats.temporary.length = 0;
@@ -337,4 +339,75 @@ test('the component status is refetched when the active library root changes', a
   assert.ok(h.calls('pi_component_status').length > before, 'a different active library asks the status again');
   assert.match(part().textContent, /not installed/i);
   assert.ok(part().querySelector('[data-action="pi-install"]'));
+});
+
+test('done before the install answer is not resurrected as running', async () => {
+  await h.open([['q', 'a']], { target: TARGET });
+  await switchTo('pi');
+  const g = gate(), orig = fake.pi_component_install.bind(fake);
+  let answer = null;
+  fake.pi_component_install = () => { answer = orig(); return g.wait.then(() => answer); };
+  const pending = chat.actions['pi-install']();
+  await settle();
+  fake.piInstalled = true;
+  fake.emit('task://progress', { task_id: answer.task_id, kind: 'pi', step: 'download', state: 'done', pct: 1, status: fake.piStatus(), ts_ms: 1 });
+  await settle();
+  assert.equal(piComp.piComponent.task, null);
+  assert.match(part().textContent, /is installed/i);
+  g.open();
+  await pending;
+  await settle();
+  assert.equal(piComp.piComponent.task, null, 'the late answer does not recreate a completed task');
+  assert.match(part().textContent, /is installed/i);
+  assert.equal(part().querySelector('[data-action="pi-install"]'), null);
+});
+
+test('cancelled before the install answer is not resurrected as running', async () => {
+  await h.open([['q', 'a']], { target: TARGET });
+  await switchTo('pi');
+  const g = gate(), orig = fake.pi_component_install.bind(fake);
+  let answer = null;
+  fake.pi_component_install = () => { answer = orig(); return g.wait.then(() => answer); };
+  const pending = chat.actions['pi-install']();
+  await settle();
+  fake.emit('task://progress', { task_id: answer.task_id, kind: 'pi', step: 'download', state: 'cancelled', pct: 0.1, ts_ms: 1 });
+  await settle();
+  assert.equal(piComp.piComponent.task, null);
+  assert.match(part().textContent, /cancelled/i);
+  g.open();
+  await pending;
+  await settle();
+  assert.equal(piComp.piComponent.task, null, 'the late answer does not recreate a cancelled task');
+  assert.ok(part().querySelector('[data-action="pi-install"]'), 'download can be started again');
+  delete fake.pi_component_install;
+  await act('pi-install');
+  assert.ok(piComp.piComponent.task);
+});
+
+test('an install finishing after the active library switched asks for the new library status', async () => {
+  S.settings = { ...S.settings, library_root: 'C:\\OldLib' };
+  await h.open([['q', 'a']], { target: TARGET });
+  await switchTo('pi');
+  const baseStatus = fake.piStatus.bind(fake);
+  fake.pi_component_status = () => ({ ...baseStatus(), installed: S.settings.library_root === 'C:\\OldLib' });
+  chats.changed();
+  await settle();
+  assert.match(part().textContent, /not installed/i);
+  await act('pi-install');
+  const task = fake.piTask;
+  // The active library changes while the install task is still running. The old library finishes installing, but the
+  // backend's done event omits the old status (it cannot be applied to the new library); the page asks again.
+  S.settings = { ...S.settings, library_root: 'C:\\NewLib' };
+  chats.changed();
+  await settle();
+  await settle();
+  const before = h.calls('pi_component_status').length;
+  fake.emit('task://progress', { task_id: task, kind: 'pi', step: 'download', state: 'done', pct: 1, ts_ms: 1 });
+  await settle();
+  await settle();
+  assert.ok(h.calls('pi_component_status').length > before, 'done without status reloads the current library status');
+  assert.equal(piComp.piComponent.task, null);
+  assert.match(part().textContent, /not installed/i, 'the new library keeps showing its own state');
+  assert.ok(part().querySelector('[data-action="pi-install"]'));
+  delete fake.pi_component_status;
 });
