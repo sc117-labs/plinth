@@ -989,9 +989,13 @@ async fn imported_messages_drop_opaque_fields_but_fresh_replies_keep_theirs() {
     rig.done(&t["request"]).await;
 
     let store = rig.store().await;
-    let bytes = store.export_json(id).unwrap().into_bytes();
+    // 导出文件里对话级的 target 为空、消息自己的 target 保留：导入后 imported_target 也是空，不能靠它判断来源
+    let mut exported: Value = serde_json::from_str(&store.export_json(id).unwrap()).unwrap();
+    exported["target"] = Value::Null;
+    let bytes = exported.to_string().into_bytes();
     let imported = store.import_json(&bytes).unwrap();
-    assert!(imported.target.is_none() && imported.imported_target.is_some());
+    assert!(imported.target.is_none() && imported.imported_target.is_none());
+    assert!(!store.imported_message_ids(imported.id).unwrap().is_empty());
     // 选回同一个服务/模型（消息的 target 会与当前目标相同），打开工具
     let v = cmds::set_target(&rig.app, imported.id, Pick::Service { key_ref: "ref-1".into(), model: None }).await.unwrap()["version"].as_i64().unwrap();
     let v = cmds::set_tools(&rig.app, imported.id, ToolsChoice { search: true, mcp: vec![] }).await.unwrap()["version"].as_i64().unwrap();

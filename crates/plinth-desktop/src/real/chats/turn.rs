@@ -297,7 +297,6 @@ pub(super) async fn start(app: &Arc<App>, page: Page, turn: Ask) -> Result<Value
     if now.version != version {
         return Err(coded(Code::ChatChanged, &[("current", json!(now.version))]));
     }
-    let imported = now.imported_target.is_some();
     let target = now.target.ok_or_else(|| Coded::new(Code::ChatNoTarget))?;
     let route = route(app, &target).await?;
     if let (Op::Continue { .. }, Some(parent)) = (&op, parent) {
@@ -319,12 +318,8 @@ pub(super) async fn start(app: &Arc<App>, page: Page, turn: Ask) -> Result<Value
         }
         Op::Continue { content } => TurnOp::Send { content, files: Vec::new() },
     };
-    // 导入带来的消息（对话库记住来源）：它们的不透明字段不回传；导入后新写的回复不在里面。
-    let imported_ids = if imported {
-        ask(&store, move |s| s.imported_message_ids(conversation)).await?.into_iter().collect()
-    } else {
-        HashSet::new()
-    };
+    // 导入带来的消息（对话库记住来源，不靠 imported_target 判断）：它们的不透明字段不回传；导入后新写的回复不在里面。
+    let imported_ids = ask(&store, move |s| s.imported_message_ids(conversation)).await?.into_iter().collect();
     let saved = ask(&store, move |s| s.begin_turn(TurnRequest { conversation, parent, expected_version: version, op })).await?;
     held.saved_as(saved.reply);
     let choice = ask(&store, move |s| s.tools(conversation)).await?;
