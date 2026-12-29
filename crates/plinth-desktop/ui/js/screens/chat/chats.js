@@ -23,7 +23,7 @@ const READS = 5;
 
 /** A conversation that does not exist yet: it is made with its first message. */
 export const blank = (temporary = false) => ({
-  cid: null, meta: null, temporary, version: 0, messages: [], summary: null, draft: '', attachments: [], attachError: null,
+  cid: null, meta: null, temporary, version: 0, messages: [], summary: null, draft: '', attachments: [], attachError: null, queue: [],
   busy: false, id: null, sending: false, compacting: null, compact: null, unsaved: null, error: null, stats: null, early: [],
   loading: null, loaded: true, from: null, doing: null, editing: null, edits: new Map(),
   pick: null, pinned: null, began: null, choices: 0, choosing: null, want: null, launchError: null,
@@ -57,6 +57,9 @@ const deleting = new Set();
 export const news = { any: true };
 export function changed() { news.any = true; notify('chat'); }
 assistants.onChange(changed);
+/** Tell chat.js how a turn or summary settled, so this view's queue is drained or restored. */
+let settledHandler = () => {};
+export const onSettled = (fn) => { settledHandler = fn; };
 const coded = (e) => (e?.code ? { code: e.code, params: e.params || {}, next: e.next || [] } : { what: e?.message || String(e), why: '' });
 /** Whether the backend would refuse another turn: it writes a reply or a summary, or has one that is not saved. */
 const taken = (v) => !!(v.busy || v.sending || v.compacting || v.unsaved);
@@ -246,7 +249,7 @@ let unmade = S.chat;
  *  each has a row in the list until it is sent or emptied. */
 export const unsent = [];
 /** Whether something is written or attached that is not sent yet. */
-export const begun = (v) => !!(v.draft || v.attachments?.length || v.reading?.());
+export const begun = (v) => !!(v.draft || v.attachments?.length || v.queue?.length || v.reading?.());
 /** Whether a new conversation keeps what it shows: something is in it, or an assistant, options or a model were chosen by hand. */
 export const settled = (v) => !!(begun(v) || v.sending || v.pick || v.settings);
 function sent(v) { const i = unsent.indexOf(v); if (i >= 0) unsent.splice(i, 1); }
@@ -283,7 +286,7 @@ export function start(temporary = false) {
   changed();
 }
 
-const wanted = (v) => v === S.chat || occupied(v) || v.loading || v.draft || v.attachments?.length || v.editing || v.edits?.size || v.want || v.settings || v.reading?.();
+const wanted = (v) => v === S.chat || occupied(v) || v.loading || v.draft || v.attachments?.length || v.queue?.length || v.editing || v.edits?.size || v.want || v.settings || v.reading?.();
 function prune() {
   const spare = [...views.values()].filter((v) => !wanted(v));
   for (const v of spare.slice(0, Math.max(0, spare.length - KEEP))) views.delete(v.cid);
@@ -888,8 +891,9 @@ async function ask(v, command, { user = null, beside = [], besideUser = [], word
     return true;
   } catch (e) {
     if (here()) v.messages = [...v.messages.filter((m) => m !== reply && m !== user), ...rest]; else lost = v.cid != null && !v.made;
-    undone();
     v.error = coded(e);
+    settledHandler(v, 'failed');
+    undone();
     if (v.made) {
       // it was only made for this message, and an empty conversation in the list helps nobody
       const cid = v.cid;
@@ -933,6 +937,7 @@ export function compact(v) {
       live.add(v.cid);
     } catch (e) {
       v.compactError = coded(e);
+      settledHandler(v, 'compact-error');
       if (e.code === 'chat_changed') await load(v);
     }
     v.sending = false;
@@ -975,12 +980,19 @@ function route(apply) {
   };
 }
 
+function ending(p) {
+  if (p.save_error) return 'unsaved';
+  if (p.error) return 'failed';
+  return ['done', 'stopped', 'failed', 'refused', 'interrupted'].includes(p.status) ? p.status : 'failed';
+}
 function onDelta(v, p) {
   if (p.id !== v.id) return;
   const m = v.messages.findLast((x) => x.id === p.reply);
   if (!m && p.done && v.busy) {
     // the reply is not on the page any more (it was deleted while it was written), but the conversation is free again
+    const outcome = ending(p);
     ended(v, p);
+    settledHandler(v, outcome === 'done' ? 'interrupted' : outcome);
   }
   if (!m || m.done) return;
   if (!p.done) {
@@ -1005,6 +1017,8 @@ function onDelta(v, p) {
   m.stats = figures({}, p); // what was counted on the way does not stand in for what is not known at the end
   v.busy = false;
   v.error = p.error || null;
+  const outcome = ending(p);
+  if (outcome !== 'done') settledHandler(v, outcome);
   const question = m.refused ? refuse(v, m) : null;
   if (question && !v.draft && !v.attachments.length && !v.reading?.()) {
     // nothing of it left this PC: its words and files are back in the composer, unless something else was begun there
@@ -1013,6 +1027,7 @@ function onDelta(v, p) {
   }
   if (p.save_error) { v.unsaved = { reply: p.reply, error: p.save_error }; changed(); return; }
   ended(v, p);
+  if (outcome === 'done') settledHandler(v, 'done');
 }
 /** The end of a reply is saved: the conversation is free, and what is saved is read. */
 function ended(v, p) {
@@ -1046,6 +1061,7 @@ function onCompact(v, p) {
   Object.assign(v, { compacting: null, compact: p.cancelled ? { stopped: true } : null, compactError: p.error || null });
   live.delete(v.cid);
   if (p.version != null) { known(v, p.version); void load(v); }
+  settledHandler(v, p.cancelled ? 'compact-stopped' : p.error ? 'compact-error' : 'compact-done');
   changed();
 }
 chatEvents.delta = route(onDelta);

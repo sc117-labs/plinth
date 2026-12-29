@@ -8,6 +8,7 @@ import { api } from '../../api.js';
 import * as chats from './chats.js';
 import * as side from './side.js';
 import * as targets from './targets.js';
+import { composing } from '../../compose.js';
 import { parseHtml, morph } from './view.js';
 
 const HOSTS = { brave: 'api.search.brave.com', bocha: 'api.bocha.cn' };
@@ -460,11 +461,16 @@ export function onChange(e) {
 }
 
 /** Enter in the confirmation dialog is Cancel: the default button is Cancel and the focus starts on it. A button the
- *  person tabbed to keeps its own Enter. */
+ *  person tabbed to keeps its own Enter. Escape is a refusal too, even while the dialog is closing. */
 export function onKey(e) {
-  if (!pending || e.key !== 'Enter' || e.isComposing || e.keyCode === 229) return false;
+  if (!pending || composing(e)) return false;
   const dlg = $('#dlg-chat-tool');
-  if (!dlg?.open || !e.target?.closest?.('#dlg-chat-tool')) return false;
+  if (e.key === 'Escape' && (dlg?.open || e.target?.closest?.('#dlg-chat-tool'))) {
+    if (dlg?.open) e.preventDefault();
+    void decide(false);
+    return true;
+  }
+  if (e.key !== 'Enter' || !dlg?.open || !e.target?.closest?.('#dlg-chat-tool')) return false;
   if (e.target.closest('button')) return false;
   e.preventDefault();
   void decide(false);

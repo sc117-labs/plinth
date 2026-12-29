@@ -4230,5 +4230,10 @@
   "chats.search_dest_cloud": "Web search · search words go to {host}; the result goes to the cloud with the next message",
   "chats.cloud_sends_tools": "{base}; tool calls and results go to it too",
   "chats.tools_off_retry": "Turn tools off and try again",
-  "chats.tools_search_off_named": "{provider} · Off. When on, the model asks before each search (search words go to {host})"
+  "chats.tools_search_off_named": "{provider} · Off. When on, the model asks before each search (search words go to {host})",
+  "chats.queue_hint": "Enter queues, Esc stops",
+  "chats.queue_label": "Queued messages",
+  "chats.queue_attachments": "{count, plural, one {# attachment} other {# attachments}}",
+  "chats.queue_only_attachments": "Attachments only",
+  "chats.queue_withdraw": "Withdraw queued message {n}"
 }

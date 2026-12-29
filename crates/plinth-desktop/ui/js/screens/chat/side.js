@@ -350,20 +350,21 @@ function step(from, by, all) {
 export function onKey(e) {
   const at = e.target;
   if (at?.id === 'chat-rename') {
-    if (composing(e)) return;
-    if (e.key === 'Enter' || e.key === 'Escape') { e.preventDefault(); void endRename(e.key === 'Enter'); }
-    return;
+    if (composing(e)) return false;
+    if (e.key === 'Enter' || e.key === 'Escape') { e.preventDefault(); void endRename(e.key === 'Enter'); return true; }
+    return false;
   }
   const by = { ArrowDown: 1, ArrowUp: -1, Home: 'first', End: 'last' }[e.key];
-  if (by !== undefined && at?.closest?.('#chat-menu')) { e.preventDefault(); step(at, by, menuItems()); return; }
+  if (by !== undefined && at?.closest?.('#chat-menu')) { e.preventDefault(); step(at, by, menuItems()); return true; }
   if (by !== undefined && at?.closest?.('#chat-rows')) {
     e.preventDefault();
     const kind = at.classList.contains('chat-row-main') ? '.chat-row-main' : '.chat-row .icon-btn';
     step(at, by, [...$('#chat-rows').querySelectorAll(kind)]);
-    return;
+    return true;
   }
-  if (e.key === 'ArrowDown' && at?.id === 'chat-search' && !composing(e)) { e.preventDefault(); $('#chat-rows .chat-row-main')?.focus(); return; }
-  if (e.key === 'Escape' && drawer) { e.preventDefault(); closeDrawer(); }
+  if (e.key === 'ArrowDown' && at?.id === 'chat-search' && !composing(e)) { e.preventDefault(); $('#chat-rows .chat-row-main')?.focus(); return true; }
+  if (e.key === 'Escape' && drawer) { e.preventDefault(); closeDrawer(); return true; }
+  return false;
 }
 // The row that has the focus is the one Tab comes back to.
 document.addEventListener('focusin', (e) => {

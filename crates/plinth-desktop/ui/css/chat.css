@@ -181,6 +181,13 @@ p.chat-cloud, .chat-cloud > summary { display: flex; align-items: center; gap: v
 .chat-app .composer textarea { min-height: 60px; font: var(--type-body); }
 #chat-attach-area { flex: none; display: grid; gap: var(--space-8); }
 #chat-attach-area:empty { display: none; }
+#chat-part-queue:empty { display: none; }
+.chat-queue { display: grid; gap: var(--space-4); min-width: 0; }
+.chat-queue-list { display: grid; gap: var(--space-4); max-height: 132px; margin: 0; padding: 0; overflow-y: auto; list-style: none; }
+.chat-queue-item { width: 100%; max-width: 100%; padding: var(--space-4) var(--space-4) var(--space-4) var(--space-8); border-radius: var(--radius-day-box); }
+.chat-queue-num { font: var(--type-meta); font-variant-numeric: tabular-nums; }
+.chat-queue-summary { font: var(--type-meta); }
+.chat-queue-hint { margin: 0; padding: 0 var(--space-4); color: var(--color-secondary); }
 .chat-space { flex: none; display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-4) var(--space-12); padding-left: var(--space-48); font: var(--type-meta); color: var(--color-secondary); font-variant-numeric: tabular-nums; }
 .chat-space:empty { display: none; }
 .chat-space > .btn { max-width: 100%; height: auto; min-height: var(--layout-control-h-sm); padding-block: var(--space-4); white-space: normal; text-align: start; }

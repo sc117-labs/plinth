@@ -469,9 +469,118 @@ function notesHtml(c) {
   return `${loading}${unsaved}${c.compactError ? errorBlock({ ...c.compactError, next: [] }) : ''}${c.error && !same ? errorBlock(refusal(c.error), ERROR_ACTIONS) : ''}${why}`;
 }
 
+/* ---------- queued messages while a reply is written ---------- */
+
+let queueSeq = 0;
+const queueSummary = (item) => {
+  const line = String(item.text || '').split(/\r?\n/).map((s) => s.trim()).find(Boolean);
+  const text = line || item.attachments?.[0]?.name || t('chats.queue_only_attachments');
+  const chars = [...text];
+  return chars.length > 80 ? `${chars.slice(0, 80).join('')}…` : chars.join('');
+};
+/** The queued entries above the composer, and the busy hint while a reply is written. */
+function queueHtml(c) {
+  const q = c.queue || [], busy = generating(c) || !!c.queueDraining;
+  if (!q.length && !busy) return '';
+  const rows = q.map((item, i) => {
+    const n = item.attachments?.length || 0, label = ta('chats.queue_withdraw', { n: i + 1 }), summary = queueSummary(item);
+    return `<li class="attach-chip chat-queue-item" data-queue-id="${esc(item.id)}"><span class="attach-glyph chat-queue-num" aria-hidden="true">${i + 1}</span><span class="attach-text"><span class="attach-name chat-queue-summary" title="${esc(summary)}">${esc(summary)}</span>${n ? `<span class="t-meta">${esc(t('chats.queue_attachments', { count: n }))}</span>` : ''}</span><button type="button" class="icon-btn attach-remove" data-action="chat-queue-remove" data-id="${esc(item.id)}" aria-label="${label}" title="${label}">${ico('close', true)}</button></li>`;
+  }).join('');
+  const list = rows ? `<ol class="chat-queue-list" aria-label="${ta('chats.queue_label')}">${rows}</ol>` : '';
+  const hint = busy ? `<p class="chat-queue-hint t-meta" role="note">${t('chats.queue_hint')}</p>` : '';
+  return `<div class="chat-queue">${list}${hint}</div>`;
+}
+function drawQueue(c) {
+  if (S.chat !== c || !el() || el().hidden) return;
+  side.put('chat-part-queue', queueHtml(c));
+}
+/** Updates what the composer shows after the queue, draft or attachments changed. */
+function refreshQueueView(c) {
+  if (S.chat !== c || !el() || el().hidden) return;
+  const box = $('#chat-in');
+  if (box && box.value !== (c.draft ?? '') && !composing(null, box)) box.value = c.draft ?? '';
+  refreshAttachments(c);
+  drawQueue(c);
+  side.put('chat-space', spaceHtml(c));
+}
+/** Moves the current words and attachments into this conversation's queue and clears the composer. */
+function queueComposer(c) {
+  const box = $('#chat-in');
+  if (!box || attachBlocked(c)) return;
+  const typed = box.value ?? c.draft ?? '';
+  const text = !typed.trim() && docs.summing(c) ? t('chats.doc_sum_words') : typed;
+  if (!text.trim() && !c.attachments?.length) { bad(box); return; }
+  (c.queue ||= []).push({ id: ++queueSeq, text, attachments: (c.attachments || []).slice() });
+  c.draft = '';
+  c.attachments = [];
+  c.attachError = null;
+  box.value = '';
+  docs.typed(c);
+  if (S.chat === c) {
+    refreshAttachments(c);
+    drawQueue(c);
+    side.put('chat-space', spaceHtml(c));
+  }
+}
+/** Puts queued items back, in their order, in front of whatever draft and files were begun meanwhile. */
+function restoreQueue(v, items = v.queue) {
+  if (!items?.length) return;
+  const texts = items.map((item) => item.text ?? '').filter((text) => text !== '');
+  const later = v.draft ? [v.draft] : [];
+  v.draft = [...texts, ...later].join('\n\n');
+  v.attachments = [...items.flatMap((item) => item.attachments || []), ...(v.attachments || [])];
+  v.queue = [];
+  refreshQueueView(v);
+}
+/** After a normal end, sends one queued item; the next waits for that turn's normal end. */
+async function drainQueue(v) {
+  if (v.queueDraining || !v.queue?.length) return;
+  if (v.gone) { restoreQueue(v); return; }
+  v.queueDraining = true;
+  try {
+    while (v.queue?.length) {
+      if (!sendable(v)) { restoreQueue(v); return; }
+      const item = v.queue[0];
+      let shifted = false, ok = false;
+      try {
+        const holder = { ...v, draft: item.text, attachments: (item.attachments || []).slice(), editing: null };
+        if (attachBlocked(holder)) { restoreQueue(v); return; }
+        const files = docs.outgoing(holder);
+        const target = targets.pickOf(v), settings = chats.settingsOf(v);
+        v.queue.shift();
+        shifted = true;
+        drawQueue(v);
+        v.launchError = null;
+        ok = await chats.send(v, item.text, files, false, target, settings);
+      } catch { ok = false; }
+      if (!ok) {
+        restoreQueue(v, shifted ? [item, ...(v.queue || [])] : v.queue);
+        chats.changed();
+        return;
+      }
+      if (S.chat === v) toEnd();
+      return;
+    }
+  } finally {
+    v.queueDraining = false;
+    if (v.queue?.length && !v.gone && !generating(v)) {
+      if (sendable(v)) void drainQueue(v);
+      else restoreQueue(v);
+      chats.changed();
+    }
+  }
+}
+chats.onSettled((v, outcome) => {
+  if (!v.queue?.length) return;
+  if (outcome === 'done' || outcome === 'compact-done') { void drainQueue(v); return; }
+  restoreQueue(v);
+});
+
+/** Whether a reply or summary is being written: the Stop button is shown and Enter queues. */
+const generating = (c) => !!(c.busy || c.sending || c.compacting);
 /** The composer's buttons: one to send, or one to stop what is being written. */
 function sendHtml(c) {
-  if (c.busy || c.sending || c.compacting) return `<button class="btn btn-outline" id="chat-send" data-action="chat-stop">${ico('stop', true)}${t('common.stop')}</button>`;
+  if (generating(c)) return `<button class="btn btn-outline" id="chat-send" data-action="chat-stop">${ico('stop', true)}${t('common.stop')}</button>`;
   const locked = attachBlocked(c);
   return `<button class="btn btn-primary" id="chat-send" data-action="chat-send" ${sendable(c) && !locked ? '' : 'aria-disabled="true"'} ${locked ? 'disabled' : ''}>${ico('send', true)}${t('common.send')}</button>`;
 }
@@ -484,6 +593,7 @@ narrow?.addEventListener?.('change', () => { const field = $('#chat-in'); if (fi
 function composerHtml(c) {
   return `<div id="chat-attach-area">${attachmentAreaHtml(c)}</div>
     <div id="chat-docs">${docs.html(c)}</div>
+    <div class="chat-part" id="chat-part-queue">${queueHtml(c)}</div>
     <div class="composer">
       <input type="file" id="chat-file" hidden multiple accept="${esc(ACCEPT)}">
       <button type="button" class="icon-btn" data-action="chat-attach" aria-label="${ta('chat.attach_a_file')}" title="${ta('chat.attach_a_file')}">${ico('attach')}</button>
@@ -521,7 +631,7 @@ function withPrompt(c, list) {
 }
 docs.use({
   room(holder) {
-    const c = S.chat, target = targets.targetOf(c), edit = c.editing === holder ? holder : null;
+    const c = S.chat?.editing === holder ? S.chat : holder, target = targets.targetOf(c), edit = c?.editing === holder ? holder : null;
     if (target?.kind !== 'local' || !fits(target)) return null;
     const messages = edit ? c.messages.slice(0, Math.max(0, c.messages.findIndex((m) => m.id === edit.id))) : c.messages || [];
     const known = room(withPrompt(c, carried({ ...c, messages })), S.instance.ctx, holder.draft ?? '');
@@ -588,6 +698,7 @@ const parts = (c) => ({
   'chat-part-notes': notesHtml(c),
   'chat-part-cloud': cloudHtml(c),
   'chat-part-dest': tools.destHtml(c),
+  'chat-part-queue': queueHtml(c),
   'chat-part-send': sendHtml(c),
   'chat-part-snippets': snippets.buttonHtml(),
   'chat-part-tools': tools.buttonHtml(c),
@@ -1175,7 +1286,9 @@ export const actions = {
   },
   async 'chat-send'(b) {
     const c = S.chat;
-    if (chats.occupied(c) || attachBlocked(c)) return;
+    if (attachBlocked(c)) return;
+    if (generating(c)) { queueComposer(c); return; }
+    if (chats.occupied(c)) return;
     const box = $('#chat-in'), typed = box ? box.value : draftText(), text = !typed.trim() && docs.summing(c) ? t('chats.doc_sum_words') : typed;
     c.draft = text; // what is found in a document goes by it
     if (!text.trim() && !c.attachments?.length) return bad(box);
@@ -1255,6 +1368,14 @@ export const actions = {
     pumpAttachQueue(c, st);
     fieldOf(c)?.focus();
   },
+  'chat-queue-remove'(b) {
+    const c = S.chat, list = c.queue || [];
+    const at = list.findIndex((item) => String(item.id) === String(b.dataset.id));
+    if (at < 0) return;
+    list.splice(at, 1);
+    drawQueue(c);
+    $('#chat-in')?.focus({ preventScroll: true });
+  },
 };
 
 export function onChange(e) {
@@ -1287,16 +1408,30 @@ export function onInput(e) {
   }
 }
 
+/** Whether a dialog or one of the page's menus is open; Esc deals with those first. */
+function overlayOpen() {
+  if (document.querySelector('dialog[open]')) return true;
+  for (const box of document.querySelectorAll('[popover]')) {
+    if (box.getAttribute('popover') === 'manual') continue; // a toast is not a menu
+    try { if (box.matches(':popover-open')) return true; } catch { /* an engine without popover support */ }
+  }
+  return false;
+}
 export function onKey(e) {
   if (tools.onKey(e)) return;
   if (snippets.onKey(e)) return;
-  side.onKey(e);
+  if (side.onKey(e)) return;
   picker.onKey(e);
-  if (e.target.id === 'chat-edit' && !composing(e)) {
+  if (e.target?.id === 'chat-edit' && !composing(e)) {
     if (e.key === 'Escape') { e.preventDefault(); cancelEdit(); return; }
     if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); void sendEdit(); return; }
   }
   // a link of a reply has no href (its address is untrusted), so Enter is ours to handle
-  if (e.key === 'Enter' && e.target.matches?.('[data-action="chat-link"]')) { e.preventDefault(); void openLink(e.target.dataset.url); return; }
-  if (e.target.id === 'chat-in' && e.key === 'Enter' && !e.shiftKey && !e.isComposing && e.keyCode !== 229) { e.preventDefault(); actions['chat-send']($('#chat-send')); }
+  if (e.key === 'Enter' && e.target?.matches?.('[data-action="chat-link"]')) { e.preventDefault(); void openLink(e.target.dataset.url); return; }
+  if (e.target?.id === 'chat-in' && e.key === 'Enter' && !e.shiftKey && !composing(e)) { e.preventDefault(); actions['chat-send']($('#chat-send')); return; }
+  if (e.key === 'Escape' && !composing(e)) {
+    if (!el() || el().hidden || e.defaultPrevented || e.target?.closest?.('dialog') || overlayOpen()) return;
+    const c = S.chat;
+    if (generating(c)) { e.preventDefault(); chats.stop(c); }
+  }
 }

@@ -4230,5 +4230,10 @@
   "chats.search_dest_cloud": "联网搜索 · 搜索词会发给 {host}，结果会随下一条消息发给云端",
   "chats.cloud_sends_tools": "{base}，工具调用与结果也会发给它",
   "chats.tools_off_retry": "关掉工具并重试",
-  "chats.tools_search_off_named": "{provider} · 已关闭，勾选后每次搜索前都会先问你（搜索词会发给 {host}）"
+  "chats.tools_search_off_named": "{provider} · 已关闭，勾选后每次搜索前都会先问你（搜索词会发给 {host}）",
+  "chats.queue_hint": "回车排队，Esc 停止",
+  "chats.queue_label": "待发消息",
+  "chats.queue_attachments": "{count, plural, other {# 个附件}}",
+  "chats.queue_only_attachments": "仅附件",
+  "chats.queue_withdraw": "撤回第 {n} 条排队消息"
 }
