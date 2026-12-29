@@ -64,11 +64,14 @@ impl ChatStore {
         self.lock().flush_pending(reply)
     }
 
-    /// The ids of every message of a conversation that is not deleted, oldest first.
-    pub fn message_ids(&self, id: ConversationId) -> Result<Vec<MessageId>> {
+    /// The messages of a conversation that came from an import, oldest first. Their opaque fields are never sent back.
+    pub fn imported_message_ids(&self, id: ConversationId) -> Result<Vec<MessageId>> {
         let inner = self.lock();
         live_conversation(&inner.conn, id)?;
-        let mut st = inner.conn.prepare("SELECT id FROM messages WHERE conversation_id = ?1 AND deletion_id IS NULL ORDER BY id")?;
+        let mut st = inner.conn.prepare(
+            "SELECT i.message_id FROM imported_messages i JOIN messages m ON m.id = i.message_id
+             WHERE m.conversation_id = ?1 AND m.deletion_id IS NULL ORDER BY i.message_id",
+        )?;
         let list = st.query_map([id], |r| r.get(0))?.collect::<rusqlite::Result<Vec<MessageId>>>()?;
         Ok(list)
     }
@@ -265,6 +268,10 @@ impl ChatStore {
             for m in &path {
                 let new = insert_message(tx, id, last, m)?;
                 copy_tools(tx, m.id, new)?;
+                tx.execute(
+                    "INSERT OR IGNORE INTO imported_messages (message_id) SELECT ?2 WHERE EXISTS (SELECT 1 FROM imported_messages WHERE message_id = ?1)",
+                    params![m.id, new],
+                )?;
                 copies.insert(m.id, new);
                 last = Some(new);
             }
@@ -420,6 +427,12 @@ pub(crate) fn insert_tool_call(c: &Connection, message: MessageId, call: &ToolCa
             extra
         ],
     )?;
+    Ok(())
+}
+
+/// Marks a message as brought in by an import.
+pub(crate) fn insert_imported(c: &Connection, message: MessageId) -> Result<()> {
+    c.execute("INSERT OR IGNORE INTO imported_messages (message_id) VALUES (?1)", [message])?;
     Ok(())
 }
 

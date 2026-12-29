@@ -6,7 +6,7 @@ use crate::files::{is_hash, sha256};
 use crate::model::*;
 use crate::store::{insert_conversation, ChatStore};
 use crate::tree::*;
-use crate::turns::{insert_message, insert_round, insert_summary, insert_tool_call};
+use crate::turns::{insert_imported, insert_message, insert_round, insert_summary, insert_tool_call};
 use base64::prelude::{Engine, BASE64_STANDARD};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -317,6 +317,7 @@ impl ChatStore {
                 let m = messages[i].take().expect("each message is in the order once");
                 let (old, parent, choice) = (m.message.id, m.message.parent.map(|p| new_id[&p]), m.message.selected_child);
                 let new = insert_message(tx, id, parent, &m.message)?;
+                insert_imported(tx, new)?;
                 for r in &m.rounds {
                     insert_round(tx, new, r)?;
                 }

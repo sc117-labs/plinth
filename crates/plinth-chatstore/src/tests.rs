@@ -2372,3 +2372,34 @@ fn the_log_and_the_errors_never_quote_the_user() {
     assert!(lines.iter().any(|l| l.contains("purged 1 conversations")) && lines.iter().any(|l| l.contains("damaged")), "{lines:?}");
     assert!(lines.iter().all(|l| !l.contains(WORD)), "{lines:?}");
 }
+
+#[test]
+fn imported_messages_stay_marked_across_reopen_new_replies_and_forks() {
+    let src = tempfile::tempdir().unwrap();
+    let from = open(src.path());
+    let (c, _, reply) = tooly(&from);
+    let json = from.export_json(c).unwrap();
+    drop(from);
+    let dst = tempfile::tempdir().unwrap();
+    let to = open(dst.path());
+    let new = to.import_json(json.as_bytes()).unwrap();
+    to.set_target(new.id, Some(target())).unwrap();
+    let marked = to.imported_message_ids(new.id).unwrap();
+    assert!(!marked.is_empty());
+    let leaf = new.current_leaf.unwrap();
+    assert!(marked.contains(&leaf) && marked.contains(&reply), "{marked:?}");
+    // 导入后新写的回复不属于导入消息
+    let t = turn(&to, new.id, Some(leaf), send_op("after import"));
+    done(&to, t.reply, "fresh answer");
+    assert!(!to.imported_message_ids(new.id).unwrap().contains(&t.reply));
+    let before = to.imported_message_ids(new.id).unwrap();
+    // 重开应用后仍是这些
+    drop(to);
+    let (to, _) = ChatStore::open(dst.path()).unwrap();
+    assert_eq!(to.imported_message_ids(new.id).unwrap(), before);
+    // 分叉带上原消息的导入标记
+    let fork = to.fork(new.id, t.reply, "fork").unwrap();
+    let forked = to.imported_message_ids(fork.id).unwrap();
+    assert!(forked.len() >= marked.len(), "{forked:?}");
+    assert!(forked.iter().all(|id| *id != t.reply));
+}

@@ -53,6 +53,10 @@ CREATE TABLE IF NOT EXISTS message_rounds (
   extras           TEXT,
   PRIMARY KEY (message_id, round)
 ) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS imported_messages (
+  message_id INTEGER PRIMARY KEY REFERENCES messages(id) ON DELETE CASCADE
+) WITHOUT ROWID;
 ";
 
 /// How long a write waits for a lock another program holds (a backup tool, a database viewer) before it is [`Error::Busy`].

@@ -805,7 +805,6 @@ pub async fn chats_import(view: Webview, handle: AppHandle, app: A<'_>, req: Imp
 
 pub(super) async fn imported(app: &App, from: &Path) -> Result<Value, Coded> {
     let store = app.chats.saved().await?;
-    let importing = store.clone();
     let from = from.to_path_buf();
     let c = tokio::task::spawn_blocking(move || {
         // before the file is read into memory
@@ -814,12 +813,10 @@ pub(super) async fn imported(app: &App, from: &Path) -> Result<Value, Coded> {
             return Err(store_error(Error::TooLarge { size, limit: MAX_TRANSFER_BYTES as u64 }));
         }
         let bytes = std::fs::read(&from).map_err(|e| io_coded(&from, &e))?;
-        importing.import_json(&bytes).map_err(store_error)
+        store.import_json(&bytes).map_err(store_error)
     })
     .await
     .unwrap_or_else(|_| Err(store_error(Error::Database(0))))?;
-    // 导入带来的消息记住来源：它们的不透明字段以后不再发回；之后新写的回复不受影响。
-    app.chats.mark_imported(&store, c.id).await;
     Ok(json!({ "cancelled": false, "conversation": conversation(&c) }))
 }
 

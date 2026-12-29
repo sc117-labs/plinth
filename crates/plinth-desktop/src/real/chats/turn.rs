@@ -319,8 +319,12 @@ pub(super) async fn start(app: &Arc<App>, page: Page, turn: Ask) -> Result<Value
         }
         Op::Continue { content } => TurnOp::Send { content, files: Vec::new() },
     };
-    // 在 begin_turn 写新回复之前记下导入带来的消息：新回复的 id 不在里面，它的不透明字段可以回传。
-    let imported_ids = app.chats.imported_of(&store, conversation, imported).await;
+    // 导入带来的消息（对话库记住来源）：它们的不透明字段不回传；导入后新写的回复不在里面。
+    let imported_ids = if imported {
+        ask(&store, move |s| s.imported_message_ids(conversation)).await?.into_iter().collect()
+    } else {
+        HashSet::new()
+    };
     let saved = ask(&store, move |s| s.begin_turn(TurnRequest { conversation, parent, expected_version: version, op })).await?;
     held.saved_as(saved.reply);
     let choice = ask(&store, move |s| s.tools(conversation)).await?;
