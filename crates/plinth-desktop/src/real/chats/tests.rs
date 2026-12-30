@@ -7,6 +7,7 @@ mod digest;
 mod own;
 mod pi;
 mod pi_real;
+mod pi_tools;
 mod tls;
 mod tools;
 mod history;

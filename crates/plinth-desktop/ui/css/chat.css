@@ -457,4 +457,12 @@ dialog.library { width: min(920px, calc(100vw - var(--space-34))); }
 .chat-pi-ws-name { font: var(--type-body); color: var(--color-ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .chat-pi-ws-path { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--color-secondary); font: var(--type-code); }
 .chat-pi-workspace .chips { flex-wrap: wrap; justify-content: flex-end; }
+.chat-pi-tools-row { display: flex; align-items: flex-start; gap: var(--space-8); }
+.chat-pi-tools-row input { margin-top: var(--space-4); flex: none; }
+.chat-pi-tools-row .grow { flex: 1; min-width: 0; display: grid; gap: var(--space-2); }
+.chat-pi-context { display: grid; gap: var(--space-4); border-top: var(--layout-hairline) solid var(--color-outline); padding-top: var(--space-8); }
+.chat-pi-context p { margin: 0; }
+.chat-pi-context ul { margin: 0; padding-left: var(--space-16); display: grid; gap: var(--space-2); }
+.chat-pi-context code { overflow-wrap: anywhere; }
+.chat-tool-boundary { margin: 0; }
 @media (max-width: 700px) { .chat-pi-workspace { flex-wrap: wrap; } .chat-pi-workspace .chips { width: 100%; justify-content: flex-start; } }

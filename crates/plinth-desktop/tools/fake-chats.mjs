@@ -138,6 +138,7 @@ export class FakeChats {
       conversation: this.meta(c), messages, summary: this.summaryFor(c, c.current_leaf),
       running: run && !run.compacting ? { request: run.request, reply: run.reply } : null, compacting: run?.compacting ? run.request : null,
       tools: structuredClone(c.tools || { search: false, mcp: [] }), grants: structuredClone(c.grants || []),
+      pi: { context_files: structuredClone(c.piContextFiles || []) },
     });
   }
   add(c, parent, role, content, more = {}) {
@@ -150,7 +151,7 @@ export class FakeChats {
   /** A finished conversation, for a test to begin with: `turns` are [question, answer] pairs. */
   seed({ title = '', turns = [], target = null, updated_at = this.now(), pinned = false, temporary = false, imported_target = null, settings = {}, tools = null } = {}) {
     const id = temporary ? this.next.temporary++ : this.next.conversation++;
-    const c = { id, title, pinned, created_at: updated_at, updated_at, version: 1, current_leaf: null, first: null, target, imported_target, settings, messages: new Map(), summaries: [], deleted: false, tools: structuredClone(tools || { search: false, mcp: [] }), grants: [] };
+    const c = { id, title, pinned, created_at: updated_at, updated_at, version: 1, current_leaf: null, first: null, target, imported_target, settings, messages: new Map(), summaries: [], deleted: false, tools: structuredClone(tools || { search: false, mcp: [] }), grants: [], piContextFiles: [] };
     this.conversations.set(id, c);
     for (const [q, a, more] of turns) {
       this.add(c, c.current_leaf, 'user', q);
@@ -415,6 +416,7 @@ export class FakeChats {
     // As the real command: an assistant template (or an older page) omits mode/workspace, so the saved values stay.
     if (!Object.hasOwn(settings, 'mode') && Object.hasOwn(current, 'mode')) next.mode = structuredClone(current.mode);
     if (!Object.hasOwn(settings, 'workspace') && Object.hasOwn(current, 'workspace')) next.workspace = structuredClone(current.workspace);
+    if (!Object.hasOwn(settings, 'pi_tools') && Object.hasOwn(current, 'pi_tools')) next.pi_tools = structuredClone(current.pi_tools);
     return this.change(id, { settings: next });
   }
   chats_assistants() { return { ...structuredClone(this.library), damaged: this.damaged }; }

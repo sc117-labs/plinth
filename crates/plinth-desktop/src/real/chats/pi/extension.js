@@ -1,0 +1,281 @@
+// Plinth's Pi extension: a tool_call confirmation gate, result truncation and project-context reporting.
+// It is embedded in Plinth and written into the isolated agent directory before Pi starts; the only enabled tools of
+// this version are the built-in read and ls. Paths are checked by their resolved real location, so symlinks and
+// junctions that leave the working folder are asked about. This is a confirmation gate, not an OS boundary.
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const CONFIG_FILE = "plinth-pi-gate.json";
+const NOTIFY_KIND = "plinth-pi";
+const MAX_RESULT_BYTES = 20 * 1024;
+const MAX_RESULT_LINES = 2000;
+const MAX_TOOL_NAME_CHARS = 120;
+
+function readConfig() {
+  try {
+    const here = path.dirname(fileURLToPath(import.meta.url));
+    const parsed = JSON.parse(fs.readFileSync(path.join(here, CONFIG_FILE), "utf8"));
+    const enabled = Array.isArray(parsed.enabled) ? parsed.enabled.filter((n) => n === "read" || n === "ls") : [];
+    return { enabled, workspace: typeof parsed.workspace === "string" ? parsed.workspace : process.cwd() };
+  } catch {
+    return { enabled: [], workspace: process.cwd() };
+  }
+}
+
+function notifyHost(ctx, payload) {
+  try {
+    ctx.ui.notify(JSON.stringify({ plinth: NOTIFY_KIND, ...payload }), "info");
+  } catch {
+    // A notification is only a report to the host; the gate decision does not depend on it.
+  }
+}
+
+const UNICODE_SPACES = /[\u00A0\u2000-\u200A\u202F\u205F\u3000]/g;
+
+function normalizePath(input) {
+  let normalized = input;
+  if (process.platform === "win32" && normalized.startsWith("/") && !normalized.startsWith("//") && !normalized.includes("\\")) {
+    const m = normalized.match(/^\/(?:mnt\/|cygdrive\/)?([a-z])(?:\/(.*))?$/i);
+    if (m) normalized = `${m[1].toUpperCase()}:\\${(m[2] ?? "").replaceAll("/", "\\")}`;
+  }
+  const home = os.homedir();
+  if (normalized === "~") return home;
+  if (normalized.startsWith("~/") || (process.platform === "win32" && normalized.startsWith("~\\"))) {
+    return path.join(home, normalized.slice(2));
+  }
+  if (/^file:\/\//.test(normalized)) return fileURLToPath(normalized);
+  return normalized;
+}
+
+function resolveToCwd(input, cwd) {
+  const normalized = normalizePath(input);
+  return path.isAbsolute(normalized) ? path.resolve(normalized) : path.resolve(cwd, normalized);
+}
+
+// Mirrors Pi's readCandidates() spellings, so the path checked here is the one the tool will open.
+function variants(filePath) {
+  const decomposed = filePath.normalize("NFD");
+  return [
+    filePath,
+    filePath.replace(/ (AM|PM)\./gi, "\u202F$1."),
+    decomposed,
+    filePath.replace(/'/g, "\u2019"),
+    decomposed.replace(/'/g, "\u2019"),
+  ];
+}
+
+function forms(filePath) {
+  return [...variants(filePath), ...variants(filePath.replace(UNICODE_SPACES, " "))];
+}
+
+function urlForms(href) {
+  let url;
+  let names;
+  try {
+    url = new URL(href);
+    names = url.pathname.split("/").map((name) => forms(decodeURIComponent(name)));
+  } catch {
+    return [];
+  }
+  const changed = new Set();
+  for (let form = 1; form < names[0].length; form += 1) {
+    if (names.every((name) => name[form] === name[0])) continue;
+    try {
+      const varied = new URL(url);
+      varied.pathname = names.map((name) => encodeURIComponent(name[form]).replace(/%3A/gi, ":")).join("/");
+      changed.add(varied.href);
+    } catch {
+      // Ignore one spelling that cannot be represented as a URL.
+    }
+  }
+  return [...changed];
+}
+
+function readCandidates(filePath, cwd) {
+  const spellings = filePath.startsWith("file://") ? [filePath, ...urlForms(filePath)] : forms(filePath);
+  const seen = new Map();
+  for (const spelling of spellings) {
+    let absolutePath;
+    try {
+      absolutePath = resolveToCwd(spelling, cwd);
+    } catch {
+      continue;
+    }
+    if (!seen.has(absolutePath)) seen.set(absolutePath, { spelling, absolutePath });
+  }
+  return [...seen.values()];
+}
+
+function chosenCandidate(filePath, cwd) {
+  const candidates = readCandidates(filePath, cwd);
+  for (const candidate of candidates) {
+    try {
+      fs.lstatSync(candidate.absolutePath);
+      return candidate;
+    } catch (e) {
+      if (e && e.code !== "ENOENT" && e.code !== "ENOTDIR") return candidate;
+    }
+  }
+  return candidates[0] ?? null;
+}
+
+function realPathOf(candidatePath, depth = 0) {
+  const absolute = path.resolve(candidatePath);
+  try {
+    return fs.realpathSync.native ? fs.realpathSync.native(absolute) : fs.realpathSync(absolute);
+  } catch {
+    // Missing paths still need their links resolved: walk up to the deepest existing parent, and resolve dangling links.
+  }
+  if (depth >= 40) return absolute;
+  try {
+    const st = fs.lstatSync(absolute);
+    if (st.isSymbolicLink()) {
+      const link = fs.readlinkSync(absolute);
+      return realPathOf(path.resolve(path.dirname(absolute), link), depth + 1);
+    }
+  } catch {
+    // The entry does not exist; its parent decides where it would be.
+  }
+  const parent = path.dirname(absolute);
+  if (parent === absolute) return absolute;
+  return path.join(realPathOf(parent, depth + 1), path.basename(absolute));
+}
+
+function pathKey(p) {
+  const resolved = path.resolve(p);
+  return process.platform === "win32" ? resolved.toLowerCase() : resolved;
+}
+
+function isInside(root, target) {
+  const r = pathKey(root);
+  const t = pathKey(target);
+  if (t === r) return true;
+  const sep = path.sep;
+  return t.startsWith(r.endsWith(sep) ? r : r + sep);
+}
+
+function truncateUtf8(text, maxBytes) {
+  const bytes = Buffer.from(text, "utf8");
+  if (bytes.length <= maxBytes) return text;
+  let end = Math.max(0, maxBytes);
+  while (end > 0 && (bytes[end] & 0xc0) === 0x80) end -= 1;
+  return bytes.subarray(0, end).toString("utf8");
+}
+
+export default function plinthPiTools(pi) {
+  const config = readConfig();
+  const enabled = new Set(config.enabled);
+  const root = realPathOf(path.resolve(config.workspace));
+
+  const block = (reason, terminate = true) => ({ block: true, reason, terminate });
+
+  pi.on("session_start", async (event, ctx) => reportContext(event, ctx));
+  pi.on("before_agent_start", async (event, ctx) => reportContext(event, ctx));
+
+  function reportContext(event, ctx) {
+    try {
+      const options = event?.systemPromptOptions ?? (typeof ctx.getSystemPromptOptions === "function" ? ctx.getSystemPromptOptions() : null);
+      const files = Array.isArray(options?.contextFiles)
+        ? options.contextFiles.map((f) => (f && typeof f.path === "string" ? f.path : null)).filter(Boolean)
+        : [];
+      if (files.length) notifyHost(ctx, { kind: "context-files", files });
+    } catch {
+      // Project notes are extra information for the page; failing to report them never blocks a turn.
+    }
+  }
+
+  pi.on("tool_call", async (event, ctx) => {
+    const name = typeof event?.toolName === "string" ? event.toolName.slice(0, MAX_TOOL_NAME_CHARS) : "";
+    const callId = typeof event?.toolCallId === "string" ? event.toolCallId : "";
+    if (!enabled.has(name)) {
+      const reason = `Tool "${name || "unknown"}" is not enabled in this conversation`;
+      notifyHost(ctx, { kind: "tool-decision", toolCallId: callId, action: "block", reason });
+      return block(reason);
+    }
+    const input = event?.input && typeof event.input === "object" && !Array.isArray(event.input) ? event.input : {};
+    const rawPath = name === "ls" ? (input.path === undefined ? "." : input.path) : input.path;
+    if (typeof rawPath !== "string") {
+      const reason = `Invalid path for tool "${name}"`;
+      notifyHost(ctx, { kind: "tool-decision", toolCallId: callId, action: "block", reason });
+      return block(reason);
+    }
+    const cwd = config.workspace || process.cwd();
+    let inside = false;
+    try {
+      const candidate = chosenCandidate(rawPath, cwd);
+      inside = !!candidate && isInside(root, realPathOf(candidate.absolutePath));
+    } catch {
+      inside = false;
+    }
+    if (inside) {
+      notifyHost(ctx, { kind: "tool-decision", toolCallId: callId, action: "allow" });
+      return undefined;
+    }
+    const payload = {
+      plinth: NOTIFY_KIND,
+      kind: "tool-confirm",
+      toolCallId: callId,
+      toolName: name,
+      input,
+    };
+    let confirmed = false;
+    try {
+      confirmed = await ctx.ui.confirm("plinth:tool-confirm", JSON.stringify(payload), { blockedKind: "permission" });
+    } catch {
+      confirmed = false;
+    }
+    if (confirmed === true) return undefined;
+    return block("User did not allow this tool call.");
+  });
+
+  pi.on("tool_result", async (event) => {
+    const content = Array.isArray(event?.content) ? event.content : [];
+    const textBlocks = content.filter((b) => b && b.type === "text");
+    if (!textBlocks.length) return undefined;
+    const wholeText = textBlocks.map((b) => String(b.text ?? "")).join("\n");
+    const totalBytes = Buffer.byteLength(wholeText, "utf8");
+    const totalLines = wholeText.split("\n").length;
+    if (totalBytes <= MAX_RESULT_BYTES && totalLines <= MAX_RESULT_LINES) return undefined;
+
+    let bytesLeft = MAX_RESULT_BYTES;
+    let linesLeft = MAX_RESULT_LINES;
+    let keptBytes = 0;
+    const out = [];
+    let truncated = false;
+    for (const blockItem of content) {
+      if (!blockItem || blockItem.type !== "text") {
+        out.push(blockItem);
+        continue;
+      }
+      let text = String(blockItem.text ?? "");
+      let lines = text.split("\n");
+      if (lines.length > linesLeft) {
+        lines = lines.slice(0, Math.max(0, linesLeft));
+        truncated = true;
+      }
+      let kept = lines.join("\n");
+      if (Buffer.byteLength(kept, "utf8") > bytesLeft) {
+        kept = truncateUtf8(kept, bytesLeft);
+        truncated = true;
+      }
+      if (kept && bytesLeft > 0 && linesLeft > 0) {
+        const usedBytes = Buffer.byteLength(kept, "utf8");
+        const usedLines = kept.split("\n").length;
+        out.push({ ...blockItem, text: kept });
+        keptBytes += usedBytes;
+        bytesLeft = Math.max(0, bytesLeft - usedBytes);
+        linesLeft = Math.max(0, linesLeft - usedLines);
+      } else if (text.length > 0) {
+        truncated = true;
+      }
+    }
+    if (!truncated) return undefined;
+    out.push({
+      type: "text",
+      text: `\n\n[Output truncated: showing ${keptBytes} of ${totalBytes} bytes. Longer output was not shown.]`,
+    });
+    return { content: out };
+  });
+}

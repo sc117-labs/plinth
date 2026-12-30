@@ -61,13 +61,13 @@ const readyConv = async (more = {}) => {
   return h.open([['q', 'a']], { target: TARGET, ...more });
 };
 
-test('default is ordinary Chat; switching saves mode=pi per conversation through chats_set_settings and marks beta/no tools', async () => {
+test('default is ordinary Chat; switching saves mode=pi per conversation through chats_set_settings and marks beta with read-only tools', async () => {
   const c = await h.open([['q', 'a']], { target: TARGET });
   assert.equal(radio('chat').checked, true);
   assert.equal(radio('pi').checked, false);
   assert.equal(part().querySelector('.chat-pi-panel'), null);
   assert.match(part().textContent, /Beta/i);
-  assert.match(part().textContent, /no tools/i);
+  assert.match(part().textContent, /read files and list folders/i);
 
   await switchTo('pi');
   assert.equal(fake.conversations.get(c.id).settings.mode, 'pi');
@@ -75,7 +75,7 @@ test('default is ordinary Chat; switching saves mode=pi per conversation through
   assert.equal(radio('pi').checked, true);
   assert.ok(part().querySelector('.chat-pi-panel'), 'Pi panel is shown');
   assert.match(part().textContent, /beta/i);
-  assert.match(part().textContent, /no tools/i);
+  assert.match(part().textContent, /read files and list folders/i);
   assert.equal(h.calls('pi_component_install').length, 0, 'switching never downloads the component automatically');
 
   // Another conversation stays in ordinary chat; switching back is saved the same way.

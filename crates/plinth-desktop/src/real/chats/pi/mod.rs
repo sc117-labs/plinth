@@ -39,6 +39,10 @@ fn unavailable() -> Coded {
 /// The process-tree cleanup after an abort on stop. Production gives Pi five seconds to settle, then kills its tree.
 const STOP_GRACE: Duration = Duration::from_secs(5);
 const KILL_WAIT: Duration = Duration::from_secs(3);
+/// How long a tool call outside the working folder waits for the person's answer before it is denied.
+const CONFIRM_TIMEOUT: Duration = Duration::from_secs(120);
+/// The extension embedded into the executable and written into each isolated agent directory.
+pub(super) const PI_EXTENSION_JS: &str = include_str!("extension.js");
 /// A single JSONL write is bounded so a child that never reads its stdin cannot hang a turn forever.
 const SEND_LIMIT: Duration = Duration::from_secs(15);
 const LONGEST_LINE: usize = 8 * 1024 * 1024;
@@ -54,6 +58,8 @@ pub(super) struct PiHost {
     test_exe_pin: Mutex<Option<(u64, String)>>,
     #[cfg(test)]
     stop_grace: AtomicU64,
+    #[cfg(test)]
+    confirm_timeout: AtomicU64,
 }
 
 /// The pinned executable opened for verification. On Windows the handle is kept open with FILE_SHARE_READ only until
@@ -77,6 +83,7 @@ struct RuntimeState {
     generation: u64,
     config_key: String,
     history_key: Option<String>,
+    context_files: Vec<String>,
 }
 
 /// A process whose history matches the store's current branch and can take the next prompt.
@@ -110,6 +117,8 @@ impl PiHost {
             test_exe_pin: Mutex::new(None),
             #[cfg(test)]
             stop_grace: AtomicU64::new(STOP_GRACE.as_millis() as u64),
+            #[cfg(test)]
+            confirm_timeout: AtomicU64::new(CONFIRM_TIMEOUT.as_millis() as u64),
         }
     }
 
@@ -149,6 +158,29 @@ impl PiHost {
         self.stop_grace.store(d.as_millis().max(1) as u64, Ordering::SeqCst);
     }
 
+    pub(super) fn confirm_timeout(&self) -> Duration {
+        #[cfg(test)]
+        {
+            Duration::from_millis(self.confirm_timeout.load(Ordering::SeqCst).max(1))
+        }
+        #[cfg(not(test))]
+        {
+            CONFIRM_TIMEOUT
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_confirm_timeout(&self, d: Duration) {
+        self.confirm_timeout.store(d.as_millis().max(1) as u64, Ordering::SeqCst);
+    }
+
+    /// The context files the current Pi process reported it loaded, as paths only.
+    pub(super) fn context_files(&self, id: ConversationId) -> Vec<String> {
+        let Some(rt) = self.runtimes.lock().unwrap_or_else(|p| p.into_inner()).get(&id).cloned() else { return Vec::new() };
+        let st = rt.state.lock().unwrap_or_else(|p| p.into_inner());
+        st.context_files.clone()
+    }
+
     #[cfg(test)]
     pub(super) fn debug_pid(&self, id: ConversationId) -> Option<u32> {
         let rt = self.runtimes.lock().unwrap_or_else(|p| p.into_inner()).get(&id).cloned()?;
@@ -169,7 +201,7 @@ impl PiHost {
         let mut map = self.runtimes.lock().unwrap_or_else(|p| p.into_inner());
         map.entry(id).or_insert_with(|| {
             Arc::new(PiRuntime {
-                state: Mutex::new(RuntimeState { process: None, generation: 0, config_key: String::new(), history_key: None }),
+                state: Mutex::new(RuntimeState { process: None, generation: 0, config_key: String::new(), history_key: None, context_files: Vec::new() }),
                 epoch: AtomicU64::new(0),
             })
         })
@@ -312,6 +344,7 @@ impl PiHost {
         own: &Own,
         path: &RequestPath,
         prompt: &Message,
+        tools_enabled: bool,
     ) -> Result<Prepared, Coded> {
         let (executable, test_program) = self.ensure_executable()?;
         let workspace = self.resolve_workspace(own, conversation)?;
@@ -321,6 +354,7 @@ impl PiHost {
             "own": own,
             "params": own.params(app),
             "system_prompt": own.system(None),
+            "tools_enabled": tools_enabled,
         }))
         .unwrap_or_default();
         let config_key = format!("{executable:?}|{test_program:?}|{}|{target:?}|{}|{effective}", inst.instance_id, workspace.to_string_lossy());
@@ -346,7 +380,7 @@ impl PiHost {
         let epoch = rt.epoch.load(Ordering::SeqCst);
         let generation = self.next_generation();
         let process = self
-            .spawn_process(app, store, conversation, target, inst, own, &workspace, &history, &executable, test_program.as_ref().map(|(p, a)| (p.as_str(), a.as_slice())))
+            .spawn_process(app, store, conversation, target, inst, own, &workspace, &history, &executable, test_program.as_ref().map(|(p, a)| (p.as_str(), a.as_slice())), tools_enabled)
             .await?;
         if rt.epoch.load(Ordering::SeqCst) != epoch {
             // Deleted/shut down while the process was starting: it must not survive.
@@ -359,6 +393,7 @@ impl PiHost {
             st.generation = generation;
             st.config_key = config_key;
             st.history_key = None;
+            st.context_files.clear();
         }
         Ok(Prepared { runtime: rt, process, generation, workspace })
     }
@@ -389,6 +424,7 @@ impl PiHost {
         history: &session::History<'_>,
         executable: &Path,
         test_program: Option<(&str, &[OsString])>,
+        tools_enabled: bool,
     ) -> Result<Arc<PiProcess>, Coded> {
         let parent = self.data_dir.join("pi");
         std::fs::create_dir_all(&parent).map_err(|_| Coded::new(Code::PiFailed))?;
@@ -418,7 +454,7 @@ impl PiHost {
         let rebuilt = rebuilt.map_err(|_| Coded::new(Code::PiSessionFailed))?;
 
         let cap = plinth_runtime::local_token::LocalToken::generate().map_err(|_| Coded::new(Code::PiFailed))?.expose().to_string();
-        let listener = bridge::start(app.clone(), target.clone(), own.clone(), cap.clone()).await.map_err(|_| Coded::new(Code::PiFailed))?;
+        let listener = bridge::start(app.clone(), target.clone(), own.clone(), cap.clone(), tools_enabled).await.map_err(|_| Coded::new(Code::PiFailed))?;
         let host_header = format!("127.0.0.1:{}", listener.bridge.port);
         let context = if inst.ctx > 0 { inst.ctx } else { 8192 };
         let params = own.params(app);
@@ -452,8 +488,19 @@ impl PiHost {
             listener.bridge.stop();
             return Err(Coded::new(Code::PiFailed));
         }
+        let extension_path = agent_dir.join("plinth-pi-extension.js");
+        let gate_config = json!({
+            "enabled": if tools_enabled { vec!["read", "ls"] } else { Vec::<&str>::new() },
+            "workspace": workspace.to_string_lossy(),
+        });
+        if std::fs::write(&extension_path, PI_EXTENSION_JS).is_err()
+            || std::fs::write(agent_dir.join("plinth-pi-gate.json"), gate_config.to_string()).is_err()
+        {
+            listener.bridge.stop();
+            return Err(Coded::new(Code::PiFailed));
+        }
 
-        let args = pi_args(&agent_dir, target, &session_path);
+        let args = pi_args(&agent_dir, target, &session_path, &extension_path, tools_enabled);
         let env = isolated_env(&agent_dir, &home, &tmp);
         plinth_runtime::dialogs::no_system_error_dialogs();
         let job = match JobObject::new() {
@@ -571,6 +618,18 @@ impl PiRuntime {
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if st.generation == generation {
             st.generation = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Records the context files the extension reported loading for this process generation, as paths only.
+    /// Returns whether the list changed.
+    pub(super) fn set_context_files(&self, generation: u64, files: Vec<String>) -> bool {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if st.generation == generation && st.process.as_ref().is_some_and(|p| p.alive()) && st.context_files != files {
+            st.context_files = files;
             true
         } else {
             false
@@ -774,9 +833,10 @@ fn sweep_runs(data_dir: &Path) {
     }
 }
 
-/// The fixed arguments of a zero-tool RPC child. Nothing from the page can add or replace one of these; the
-/// executable path and target are given by the host's configuration, and the session file is in the isolated agent dir.
-pub(super) fn pi_args(agent_dir: &Path, target: &Target, session: &Path) -> Vec<OsString> {
+/// The fixed arguments of an RPC child. Nothing from the page can add or replace one of these; the executable path and
+/// target are given by the host's configuration, the enrichment extension is written by the host into the isolated agent
+/// directory, and the session file is in that directory too.
+pub(super) fn pi_args(agent_dir: &Path, target: &Target, session: &Path, extension: &Path, tools_enabled: bool) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec![
         "--mode", "rpc", "--session",
     ]
@@ -789,8 +849,19 @@ pub(super) fn pi_args(agent_dir: &Path, target: &Target, session: &Path) -> Vec<
     args.extend(["--provider", "plinth-host", "--model"].into_iter().map(OsString::from));
     args.push(OsString::from(&target.model));
     args.extend([
-        "--thinking", "off", "--no-builtin-tools", "--tools", "", "--no-extensions", "--no-skills",
-        "--no-prompt-templates", "--no-themes", "--no-approve", "--no-mcp",
+        "--thinking", "off", "--no-builtin-tools", "--tools",
+    ]
+    .into_iter()
+    .map(OsString::from));
+    args.push(OsString::from(if tools_enabled { "read,ls" } else { "" }));
+    args.extend([
+        "--no-extensions", "-e",
+    ]
+    .into_iter()
+    .map(OsString::from));
+    args.push(extension.as_os_str().to_os_string());
+    args.extend([
+        "--no-skills", "--no-prompt-templates", "--no-themes", "--no-approve", "--no-mcp",
     ]
     .into_iter()
     .map(OsString::from));
@@ -902,12 +973,29 @@ mod tests {
     #[test]
     fn fixed_arguments_disable_tools_extensions_skills_templates_themes_and_approval() {
         let target = Target { kind: plinth_chatstore::TargetKind::Local, service_id: None, model: "local/m".into(), instance_alias: Some("m".into()), host: None };
-        let args = pi_args(std::path::Path::new("/isolated/agent"), &target, std::path::Path::new("/isolated/agent/sessions/rebuild.jsonl"));
+        let args = pi_args(
+            std::path::Path::new("/isolated/agent"),
+            &target,
+            std::path::Path::new("/isolated/agent/sessions/rebuild.jsonl"),
+            std::path::Path::new("/isolated/agent/plinth-pi-extension.js"),
+            true,
+        );
         let args: Vec<String> = args.iter().map(|a| a.to_string_lossy().to_string()).collect();
-        for want in ["--mode", "rpc", "--offline", "--provider", "plinth-host", "--model", "local/m", "--thinking", "off", "--no-builtin-tools", "--tools", "--no-extensions", "--no-skills", "--no-prompt-templates", "--no-themes", "--no-approve", "--no-mcp"] {
+        for want in ["--mode", "rpc", "--offline", "--provider", "plinth-host", "--model", "local/m", "--thinking", "off", "--no-builtin-tools", "--tools", "read,ls", "--no-extensions", "-e", "/isolated/agent/plinth-pi-extension.js", "--no-skills", "--no-prompt-templates", "--no-themes", "--no-approve", "--no-mcp"] {
             assert!(args.iter().any(|a| a == want), "missing {want} in {args:?}");
         }
         assert!(!args.iter().any(|a| a == "--no-context-files"), "project notes stay loadable, though untrusted");
         assert!(!args.iter().any(|a| a == "--approve"));
+        let off = pi_args(
+            std::path::Path::new("/isolated/agent"),
+            &target,
+            std::path::Path::new("/isolated/agent/sessions/rebuild.jsonl"),
+            std::path::Path::new("/isolated/agent/plinth-pi-extension.js"),
+            false,
+        );
+        let off: Vec<String> = off.iter().map(|a| a.to_string_lossy().to_string()).collect();
+        let at = off.iter().position(|a| a == "--tools").unwrap();
+        assert_eq!(off[at + 1], "", "tools off launches with an empty allowlist");
+        assert!(off.iter().any(|a| a == "-e"), "the confirmation gate stays loaded even with tools off");
     }
 }

@@ -428,6 +428,11 @@ impl Chats {
         }
     }
 
+    /// The context files the current Pi process reported loading for a conversation, as paths only.
+    pub(super) fn pi_context_files(&self, id: ConversationId) -> Vec<String> {
+        self.pi.context_files(id)
+    }
+
     /// The turn that is writing in a conversation: its request id and its reply.
     fn running(&self, id: ConversationId) -> Option<(String, MessageId)> {
         self.turns.lock().unwrap().running.iter().find(|(_, t)| t.conversation == id).and_then(|(request, t)| Some((request.clone(), t.reply?)))

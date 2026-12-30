@@ -10,6 +10,7 @@
 // already brought are skipped, none are doubled, and a gap is noticed and loaded again. Words that are missing at the very end leave
 // no gap, so a reply that has ended is read once more: what is saved is right.
 import { api } from '../../api.js';
+import { ensure as ensurePi } from '../../pi-component.js';
 import { size } from '../../chat-context.js';
 import { S, notify, chatEvents } from '../../store.js';
 import * as assistants from './assistants.js';
@@ -29,6 +30,7 @@ export const blank = (temporary = false) => ({
   pick: null, pinned: null, began: null, choices: 0, choosing: null, want: null, launchError: null,
   settings: null, settingsError: null, configuring: null,
   tools: { search: false, mcp: [] }, toolsSaved: { search: false, mcp: [] }, grants: [], toolsSaving: 0,
+  piContextFiles: [],
 });
 
 /** A tool choice as the page keeps it and compares it by value. */
@@ -136,6 +138,7 @@ function show(v, answer) {
   v.toolsSaved = cloneTools(answer.tools);
   if (!v.toolsSaving) v.tools = cloneTools(v.toolsSaved);
   v.grants = Array.isArray(answer.grants) ? answer.grants.map((g) => ({ server: g.server, tool: g.tool })) : [];
+  v.piContextFiles = Array.isArray(answer.pi?.context_files) ? answer.pi.context_files.map(String) : [];
   v.id = answer.running?.request ?? v.id;
   v.busy = !!answer.running && !waits;
   if (v.compacting !== answer.compacting) v.compact = null;
@@ -905,6 +908,7 @@ async function ask(v, command, { user = null, beside = [], besideUser = [], word
     touch(v);
     return true;
   } catch (e) {
+    if (e.code === 'pi_unavailable') void ensurePi(true);
     if (here()) v.messages = [...v.messages.filter((m) => m !== reply && m !== user), ...rest]; else lost = v.cid != null && !v.made;
     v.error = coded(e);
     settledHandler(v, 'failed');
@@ -1058,6 +1062,7 @@ function onDelta(v, p) {
   m.stats = figures({}, p); // what was counted on the way does not stand in for what is not known at the end
   v.busy = false;
   v.error = p.error || null;
+  if (p.error?.code === 'pi_unavailable') void ensurePi(true);
   const outcome = ending(p);
   if (outcome !== 'done') settleTurn(v, p.id, outcome);
   const question = m.refused ? refuse(v, m) : null;
@@ -1107,7 +1112,19 @@ function onCompact(v, p) {
   settleCompact(v, p.id, p.cancelled ? 'compact-stopped' : p.error ? 'compact-error' : 'compact-done');
   changed();
 }
+function onPiContext(v, p) {
+  if (p.conversation !== v.cid) return;
+  v.piContextFiles = Array.isArray(p.files) ? p.files.map(String) : [];
+  if (S.chat === v) changed();
+}
+function piContextRoute(p) {
+  const v = views.get(p.conversation);
+  if (!v) return;
+  if (v.loading || v.sending) v.early.push([onPiContext, p]);
+  else onPiContext(v, p);
+}
 chatEvents.delta = route(onDelta);
 chatEvents.saved = route(ended);
 chatEvents.compact = route(onCompact);
 chatEvents.tool = toolRoute;
+chatEvents.piContext = piContextRoute;

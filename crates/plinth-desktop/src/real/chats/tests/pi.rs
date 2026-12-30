@@ -10,44 +10,45 @@ use std::num::NonZeroU32;
 use std::path::Path;
 use std::time::Duration;
 
-fn install_fake(rig: &Rig) -> String {
+pub(super) fn install_fake(rig: &Rig) -> String {
     let script = rig.dir.path().join("fake_pi.mjs");
     std::fs::write(&script, include_str!("fixtures/fake_pi.mjs")).unwrap();
     rig.app.chats.pi.set_test_program("node", vec![OsString::from(script.to_string_lossy().into_owned())]);
     script.to_string_lossy().into_owned()
 }
 
-fn workspace(rig: &Rig, name: &str) -> std::path::PathBuf {
+pub(super) fn workspace(rig: &Rig, name: &str) -> std::path::PathBuf {
     let dir = rig.dir.path().join(name);
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
 
-async fn create_pi(rig: &Rig, workspace: &Path, system_prompt: Option<&str>, params: Option<Params>) -> (ConversationId, i64) {
+pub(super) async fn create_pi(rig: &Rig, workspace: &Path, system_prompt: Option<&str>, params: Option<Params>) -> (ConversationId, i64) {
     let settings = Own {
         system_prompt: system_prompt.map(Into::into),
         params,
         assistant: None,
         mode: ChatMode::Pi,
         workspace: Some(workspace.to_string_lossy().into_owned()),
+        pi_tools: None,
     };
     let c = cmds::create(&rig.app, CreateReq { title: "pi".into(), target: Some(Pick::Local {}), temporary: false, settings: Some(settings), tools: None }).await.unwrap();
     (ConversationId(c["id"].as_i64().unwrap()), c["version"].as_i64().unwrap())
 }
 
-fn read_json(path: &Path) -> Value {
+pub(super) fn read_json(path: &Path) -> Value {
     serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
 }
 
-fn info(ws: &Path) -> Value {
+pub(super) fn info(ws: &Path) -> Value {
     read_json(&ws.join("fake-pi-start.json"))
 }
 
-fn rpc_log(ws: &Path) -> Vec<Value> {
+pub(super) fn rpc_log(ws: &Path) -> Vec<Value> {
     std::fs::read_to_string(ws.join("fake-pi-rpc.jsonl")).unwrap_or_default().lines().filter_map(|l| serde_json::from_str(l).ok()).collect()
 }
 
-fn pid_alive(pid: u32) -> bool {
+pub(super) fn pid_alive(pid: u32) -> bool {
     #[cfg(windows)]
     {
         plinth_engines::job::process_alive(pid)
@@ -58,7 +59,7 @@ fn pid_alive(pid: u32) -> bool {
     }
 }
 
-async fn wait_file(path: &Path) {
+pub(super) async fn wait_file(path: &Path) {
     timeout(SOON, async {
         while !path.exists() {
             tokio::time::sleep(Duration::from_millis(30)).await;
@@ -68,7 +69,7 @@ async fn wait_file(path: &Path) {
     .expect("the fake child wrote its file");
 }
 
-async fn wait_pids_gone(pids: &[u32]) {
+pub(super) async fn wait_pids_gone(pids: &[u32]) {
     timeout(SOON, async {
         while pids.iter().any(|p| pid_alive(*p)) {
             tokio::time::sleep(Duration::from_millis(30)).await;
@@ -78,7 +79,7 @@ async fn wait_pids_gone(pids: &[u32]) {
     .expect("the whole Pi tree is gone");
 }
 
-async fn wait_isolated_dirs_gone(data_dir: &Path) {
+pub(super) async fn wait_isolated_dirs_gone(data_dir: &Path) {
     timeout(SOON, async {
         loop {
             let left = std::fs::read_dir(data_dir.join("pi"))
@@ -95,7 +96,7 @@ async fn wait_isolated_dirs_gone(data_dir: &Path) {
 }
 
 /// Sends one HTTP/1.1 request to a loopback port and returns the response head (status line and headers).
-async fn raw_http(port: u16, request: &str) -> String {
+pub(super) async fn raw_http(port: u16, request: &str) -> String {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
     stream.write_all(request.as_bytes()).await.unwrap();
@@ -525,6 +526,7 @@ async fn changing_the_system_prompt_or_generation_params_takes_effect_on_the_nex
         assistant: None,
         mode: ChatMode::Pi,
         workspace: Some(ws.to_string_lossy().into_owned()),
+        pi_tools: None,
     };
     let version2 = store.set_settings(id, &settings.json()).unwrap();
     let model2 = Server::new().await;

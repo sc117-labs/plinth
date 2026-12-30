@@ -225,6 +225,7 @@ pub(super) async fn get(app: &App, id: ConversationId) -> Result<Value, Coded> {
         }
         let running = running.filter(|_| writing).map(|(request, reply)| json!({ "request": request, "reply": reply }));
         let grants = app.chats.grants(id);
+        let pi_context_files = app.chats.pi_context_files(id);
         return Ok(json!({
             "conversation": conversation(&c),
             "messages": messages,
@@ -233,6 +234,7 @@ pub(super) async fn get(app: &App, id: ConversationId) -> Result<Value, Coded> {
             "compacting": app.chats.compacting(id),
             "tools": tools,
             "grants": grants,
+            "pi": { "context_files": pi_context_files },
         }));
     }
     unreachable!("the second look returns")
@@ -332,7 +334,8 @@ pub(super) async fn set_settings(app: &App, id: ConversationId, settings: Value)
     let current_own = Own::read(&current);
     let mode_changed = own.mode() != current_own.mode();
     let workspace_changed = own.workspace() != current_own.workspace();
-    if (mode_changed || workspace_changed) {
+    let tools_changed = own.pi_tools_enabled() != current_own.pi_tools_enabled();
+    if mode_changed || workspace_changed || tools_changed {
         if let Some(compacting) = app.chats.busy_kind(id) {
             return Err(Coded::new(if compacting { Code::ChatCompacting } else { Code::ChatBusy }));
         }
@@ -360,7 +363,15 @@ pub(super) async fn set_settings(app: &App, id: ConversationId, settings: Value)
             out.insert("workspace".into(), workspace.clone());
         }
     }
+    if !present.contains_key("pi_tools") {
+        if let Some(pi_tools) = current.get("pi_tools") {
+            out.insert("pi_tools".into(), pi_tools.clone());
+        }
+    }
     let version = ask(&store, move |s| s.set_settings(id, &next)).await?;
+    if workspace_changed {
+        app.chats.forget_all_grants(id);
+    }
     Ok(json!({ "version": version }))
 }
 

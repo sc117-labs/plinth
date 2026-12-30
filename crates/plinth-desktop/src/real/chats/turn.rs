@@ -229,6 +229,8 @@ pub(super) struct Turn {
     app: Arc<App>,
     pub request: String,
     pub stop: watch::Receiver<bool>,
+    /// Whether this turn already left the running table (its task may still be finishing its after-work).
+    released: bool,
 }
 
 impl Turn {
@@ -244,7 +246,18 @@ impl Turn {
         let (request, (stop, asked)) = (app.next_id("turn"), watch::channel(false));
         turns.running.insert(request.clone(), Running { conversation, reply: None, compacting, stop });
         app.chats.count.send_modify(|n| *n += 1);
-        Ok(Turn { app: app.clone(), request, stop: asked })
+        Ok(Turn { app: app.clone(), request, stop: asked, released: false })
+    }
+
+    /// The turn no longer runs: another turn may begin, and late decisions get `chat_tool_gone`. The task keeps this
+    /// guard until its after-work is really done, so `close` waits for the task and its store handle before reopening.
+    pub(super) fn release_running(&mut self) {
+        if self.released {
+            return;
+        }
+        self.released = true;
+        self.app.chats.turns.lock().unwrap_or_else(|p| p.into_inner()).running.remove(&self.request);
+        self.app.chats.drop_decisions_for(&self.request);
     }
 
     pub(super) fn saved_as(&self, reply: MessageId) {
@@ -256,8 +269,7 @@ impl Turn {
 
 impl Drop for Turn {
     fn drop(&mut self) {
-        self.app.chats.turns.lock().unwrap_or_else(|p| p.into_inner()).running.remove(&self.request);
-        self.app.chats.drop_decisions_for(&self.request);
+        self.release_running();
         self.app.chats.count.send_modify(|n| *n -= 1);
     }
 }

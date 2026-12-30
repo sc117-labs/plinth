@@ -68,7 +68,13 @@ export function searchOn(c) {
 }
 
 const enabledCount = (c) => (searchOn(c) ? 1 : 0) + (c?.tools?.mcp?.length || 0);
-const grantLabel = (g) => (g.server === 'search' ? t('chats.tool_search_name') : `${g.server} · ${g.tool}`);
+const toolTitle = (server, tool, fn) => {
+  if (server === 'search') return t('chats.tool_search_name');
+  if (server === 'file' && tool === 'read') return t('chats.tool_read_name');
+  if (server === 'file' && tool === 'ls') return t('chats.tool_ls_name');
+  return t('chats.tool_unknown_name', { name: tool || fn || '' });
+};
+const grantLabel = (g) => toolTitle(g.server, g.tool, '');
 
 /* ---------- the composer button and its menu ---------- */
 
@@ -128,10 +134,8 @@ export function drawMenu() {
 /* ---------- where search words and tool results go (above the composer) ---------- */
 
 export function destHtml(c) {
-  // No ordinary tool loop in Pi mode: neither the search destination line nor remembered search grants apply.
-  if (pi.isPi(c)) return '';
   const parts = [];
-  if (searchOn(c)) {
+  if (!pi.isPi(c) && searchOn(c)) {
     const target = targets.targetOf(c);
     const cloud = target?.kind === 'service';
     const text = cloud ? t('chats.search_dest_cloud', { host: hostOf() }) : t('chats.search_dest_local', { host: hostOf() });
@@ -182,7 +186,7 @@ function resultHtml(text) {
   }).join('\n');
 }
 
-const callName = (call) => (call.server === 'search' ? t('chats.tool_search_name') : t('chats.tool_unknown_name', { name: call.tool || call.function_name || '' }));
+const callName = (call) => toolTitle(call.server, call.tool, call.function_name);
 
 export function cardHtml(m, call) {
   const state = call.status || 'failed';
@@ -207,7 +211,7 @@ export function cardHtml(m, call) {
     </div>` : '';
   return `<div class="chat-tool" data-state="${esc(state)}" data-seq="${call.seq}" data-msg-id="${esc(m.id ?? '')}">
     <div class="chat-tool-head">
-      <span class="chat-tool-ic">${ico(call.server === 'search' ? 'search' : 'info', true)}</span>
+      <span class="chat-tool-ic">${ico(call.server === 'search' ? 'search' : call.server === 'file' ? (call.tool === 'ls' ? 'folder' : 'file') : 'info', true)}</span>
       <span class="chat-tool-title"><b>${esc(callName(call))}</b>${summary ? `<span class="chat-tool-sub">${esc(summary)}</span>` : ''}</span>
       <span class="chat-tool-state">${pill}</span>${stop}${toggle}
     </div>${note ? `<p class="chat-tool-note">${esc(note)}</p>` : ''}${body}</div>`;
@@ -241,6 +245,7 @@ const confirmTarget = (c, call) => {
     const host = hostOf();
     return host ? t('chats.tool_target_search', { host }) : t('chats.tool_target_search_unknown');
   }
+  if (call.server === 'file') return t('chats.tool_target_file', { tool: call.tool || call.function_name || '' });
   return `${call.server || ''} · ${call.tool || call.function_name || ''}`;
 };
 
@@ -253,6 +258,7 @@ const confirmDestination = (c, call) => {
     const searchHost = hostOf() || t('chats.tool_target_search_unknown');
     return cloud ? t('chats.tool_dest_search_cloud', { host: searchHost, cloud: host, model }) : t('chats.tool_dest_search_local', { host: searchHost, model });
   }
+  if (pi.isPi(c)) return t('chats.pi_tool_dest_local', { model });
   return cloud ? t('chats.tool_dest_cloud', { cloud: host, model }) : t('chats.tool_dest_local', { model });
 };
 
@@ -260,6 +266,9 @@ function paintConfirm() {
   const dlg = $('#dlg-chat-tool');
   if (!dlg || !pending) return;
   const { c, call } = pending;
+  const isPi = pi.isPi(c);
+  const boundary = isPi ? `<p class="t-meta chat-tool-boundary">${t('chats.pi_confirm_boundary')}</p>` : '';
+  const rememberNote = t(isPi ? 'chats.pi_tool_remember_note' : 'chats.tool_remember_note');
   dlg.setAttribute('aria-labelledby', 'chat-tool-confirm-title');
   const allowLabel = t(pending.remember ? 'chats.tool_allow' : 'chats.tool_allow_once');
   dlg.innerHTML = `<div class="in chat-tool-confirm">
@@ -270,8 +279,9 @@ function paintConfirm() {
       <dt>${t('chats.tool_confirm_input')}</dt><dd><pre class="chat-tool-pre" tabindex="0">${esc(prettyInput(call.arguments))}</pre></dd>
       <dt>${t('chats.tool_confirm_dest')}</dt><dd>${esc(confirmDestination(c, call))}</dd>
     </dl>
+    ${boundary}
     <p class="t-meta chat-tool-untrusted">${t('chats.tool_untrusted_note')}</p>
-    <label class="chat-tool-remember"><input type="checkbox" id="chat-tool-remember"${pending.remember ? ' checked' : ''}><span class="grow"><span>${esc(t('chats.tool_remember', { tool: call.tool || call.function_name || '' }))}</span><span class="t-meta">${t('chats.tool_remember_note')}</span></span></label>
+    <label class="chat-tool-remember"><input type="checkbox" id="chat-tool-remember"${pending.remember ? ' checked' : ''}><span class="grow"><span>${esc(t('chats.tool_remember', { tool: call.tool || call.function_name || '' }))}</span><span class="t-meta">${rememberNote}</span></span></label>
     <p class="chat-tool-error t-meta" id="chat-tool-error" role="alert"></p>
     <div class="foot chat-tool-foot"><span class="t-meta chat-tool-esc">${t('chats.tool_enter_cancels')}</span><button type="button" class="btn btn-ghost" id="chat-tool-cancel" data-action="chat-tool-cancel">${t('common.cancel')}</button><button type="button" class="btn btn-primary" id="chat-tool-allow" data-action="chat-tool-allow">${allowLabel}</button></div>
   </div>`;

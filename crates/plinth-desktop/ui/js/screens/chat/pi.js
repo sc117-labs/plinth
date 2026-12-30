@@ -7,6 +7,7 @@ import { t, th, ta } from '../../i18n.js';
 import { api } from '../../api.js';
 import * as chats from './chats.js';
 import * as targets from './targets.js';
+import { templateNoTools } from './tools.js';
 import { piComponent, ensure as ensurePi, install as installPi, cancel as cancelPi } from '../../pi-component.js';
 
 export const modeOf = (v) => (chats.settingsOf(v)?.mode === 'pi' ? 'pi' : 'chat');
@@ -15,6 +16,8 @@ export const workspaceOf = (v) => {
   const w = chats.settingsOf(v)?.workspace;
   return typeof w === 'string' && w.trim() ? w.trim() : null;
 };
+/** Whether this conversation's Pi tools are on; absent means on. */
+export const toolsOn = (v) => chats.settingsOf(v)?.pi_tools !== false;
 export const paramsTarget = () => {
   const id = S.instance?.library_id || '';
   return id ? `models/params/${encodeURIComponent(id)}` : 'prepare/config';
@@ -99,7 +102,7 @@ function workspaceHtml(c) {
   </div>`;
 }
 
-/** The mode switch and, in Pi mode, the component panel and working folder. */
+/** The mode switch and, in Pi mode, the component panel, working folder, tools switch and loaded project notes. */
 export function barHtml(c) {
   const mode = modeOf(c);
   const temp = c.temporary;
@@ -121,7 +124,27 @@ export function barHtml(c) {
   </div>`;
   if (mode !== 'pi') return sw;
   ensureLoaded();
-  return `${sw}<div class="chat-pi-panel">${componentHtml(c)}${workspaceHtml(c)}</div>`;
+  return `${sw}<div class="chat-pi-panel">${componentHtml(c)}${workspaceHtml(c)}${toolsHtml(c)}${contextFilesHtml(c)}</div>`;
+}
+
+function toolsHtml(c) {
+  const unsupported = templateNoTools(c);
+  const on = toolsOn(c) && !unsupported;
+  const dis = editing(c) || unsupported ? ' disabled' : '';
+  const desc = unsupported ? t('chats.pi_template_no_tools') : t(on ? 'chats.pi_tools_on_desc' : 'chats.pi_tools_off_desc');
+  return `<div class="chat-pi-tools-row" role="group" aria-label="${ta('chats.pi_tools')}">
+    <input type="checkbox" id="chat-pi-tools"${on ? ' checked' : ''}${dis}>
+    <label for="chat-pi-tools" class="grow"><b>${t('chats.pi_tools')}</b><span class="t-meta">${esc(desc)}</span></label>
+  </div>`;
+}
+
+function contextFilesHtml(c) {
+  const files = Array.isArray(c.piContextFiles) ? c.piContextFiles.filter((p) => typeof p === 'string' && p.trim()) : [];
+  if (!files.length) return '';
+  return `<div class="chat-pi-context" role="note">
+    <p class="t-meta">${t('chats.pi_project_files')} <span>${t('chats.pi_project_files_untrusted')}</span></p>
+    <ul>${files.map((p) => `<li><code class="mono" dir="auto">${esc(p)}</code></li>`).join('')}</ul>
+  </div>`;
 }
 
 /** Why a Pi conversation cannot send right now (null when all entry checks pass). */
@@ -191,10 +214,26 @@ async function pickWorkspace(v) {
 
 export function onChange(e) {
   const tgt = e.target;
+  if (tgt?.id === 'chat-pi-tools') {
+    void saveTools(S.chat, !!tgt.checked);
+    return true;
+  }
   if (!tgt?.dataset?.piMode) return false;
   if (tgt.checked === false) return true;
   void setMode(S.chat, tgt.dataset.piMode);
   return true;
+}
+
+async function saveTools(v, on) {
+  if (!v || v.gone) return false;
+  if (editing(v)) {
+    toast(t('chats.pi_switch_idle'), 'info');
+    return false;
+  }
+  const settings = { ...chats.settingsOf(v), pi_tools: !!on };
+  const ok = await chats.configure(v, settings);
+  if (!ok) toast(errText(v.settingsError) || t('chats.pi_tools_failed'), 'error');
+  return ok;
 }
 
 export const actions = {

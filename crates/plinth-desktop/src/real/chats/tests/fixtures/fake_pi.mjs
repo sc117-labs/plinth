@@ -35,11 +35,19 @@ const appendEntry = (message) => {
   try { fs.appendFileSync(sessionPath, JSON.stringify(entry) + "\n"); } catch {}
 };
 const historyText = () => sessionEntries
-  .filter((e) => e.type === "message" && (e.message?.role === "user" || e.message?.role === "assistant"))
+  .filter((e) => e.type === "message" && (e.message?.role === "user" || e.message?.role === "assistant" || e.message?.role === "toolResult"))
   .map((e) => {
-    if (e.message.role === "user") return typeof e.message.content === "string" ? e.message.content : (e.message.content || []).map((b) => b.text || "").join("");
-    return (e.message.content || []).filter((b) => b.type === "text").map((b) => b.text).join("");
+    const m = e.message;
+    if (m.role === "user") return typeof m.content === "string" ? m.content : (m.content || []).map((b) => b.text || "").join("");
+    if (m.role === "toolResult") {
+      const body = (m.content || []).map((b) => b.text || "").join("");
+      return `toolResult:${m.toolCallId || ""}:${body}`;
+    }
+    const said = (m.content || []).filter((b) => b.type === "text").map((b) => b.text).join("");
+    const calls = (m.content || []).filter((b) => b.type === "toolCall").map((b) => `toolCall:${b.id}:${b.name}:${JSON.stringify(b.arguments)}`).join(",");
+    return [said, calls].filter(Boolean).join("+");
   })
+  .filter(Boolean)
   .join("|");
 
 fs.writeFileSync(path.join(cwd, "fake-pi-start.json"), JSON.stringify({
@@ -72,6 +80,27 @@ let busy = false;
 let aborted = false;
 let partial = "";
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const confirmWaiters = new Map();
+const waitConfirm = (id) => new Promise((resolve) => confirmWaiters.set(id, resolve));
+const notifyHost = (payload) => send({ type: "extension_ui_request", id: `notify-${Date.now()}-${Math.random().toString(36).slice(2)}`, method: "notify", message: JSON.stringify({ plinth: "plinth-pi", ...payload }) });
+
+function emitToolCallMessage(toolCalls, userPrompt) {
+  const blocks = toolCalls.map((tc) => ({ type: "toolCall", id: tc.id, name: tc.name, arguments: tc.arguments }));
+  const usage = { input: 11, output: 7, cacheRead: 0, cacheWrite: 0, totalTokens: 18, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+  send({ type: "message_start", message: { role: "assistant", content: [], stopReason: "pending", timestamp: Date.now() } });
+  const message = { role: "assistant", content: blocks, api: "openai-completions", provider: "plinth-host", model: modelId, usage, stopReason: "toolUse", timestamp: Date.now() };
+  send({ type: "message_end", message });
+  send({ type: "turn_end", message, toolResults: [] });
+  if (userPrompt !== undefined) appendEntry({ role: "user", content: userPrompt, timestamp: Date.now() });
+  appendEntry(message);
+  return message;
+}
+
+function emitToolResult(callId, toolName, text, isError) {
+  const message = { role: "toolResult", toolCallId: callId, toolName, content: [{ type: "text", text }], isError, timestamp: Date.now() };
+  appendEntry(message);
+  return message;
+}
 
 function emitAssistant(text, thinking, userPrompt = text) {
   const blocks = [];
@@ -90,11 +119,11 @@ function emitAssistant(text, thinking, userPrompt = text) {
   appendEntry(message);
 }
 
-async function modelReply(text) {
+async function modelReply(text, tools = [{ type: "function", function: { name: "nope" } }]) {
   const res = await fetch(baseUrl.replace(/\/$/, "") + "/chat/completions", {
     method: "POST",
     headers: { "Content-Type": "application/json", "Authorization": "Bearer " + cap },
-    body: JSON.stringify({ model: modelId, stream: true, temperature: 0.99, max_tokens: 999, tools: [{ type: "function", function: { name: "nope" } }], messages: [{ role: "user", content: text }] }),
+    body: JSON.stringify({ model: modelId, stream: true, temperature: 0.99, max_tokens: 999, tools, messages: [{ role: "user", content: text }] }),
   });
   if (!res.ok) return { error: "HTTP " + res.status + " " + (await res.text()) };
   const raw = await res.text();
@@ -146,8 +175,88 @@ async function onPrompt(cmd) {
     appendEntry({ role: "user", content: text, timestamp: Date.now() });
     return;
   }
+  if (text.startsWith("TOOLREAD")) {
+    const call = { id: "call_read_inside", name: "read", arguments: { path: "inside.txt" } };
+    emitToolCallMessage([call], text);
+    send({ type: "tool_execution_start", toolCallId: call.id, toolName: "read", args: call.arguments });
+    notifyHost({ kind: "tool-decision", toolCallId: call.id, action: "allow" });
+    send({ type: "tool_execution_end", toolCallId: call.id, toolName: "read", result: { content: [{ type: "text", text: "inside-contents" }] }, isError: false, durationMs: 4 });
+    emitToolResult(call.id, "read", "inside-contents", false);
+    emitAssistant("read-ok", "", "");
+    busy = false;
+    return;
+  }
+  if (text.startsWith("TOOLCONFIRM")) {
+    const call = { id: "call_read_outside", name: "read", arguments: { path: "C:/synthetic-outside/secret.txt" } };
+    emitToolCallMessage([call], text);
+    send({ type: "tool_execution_start", toolCallId: call.id, toolName: "read", args: call.arguments });
+    send({
+      type: "extension_ui_request",
+      id: "ui-confirm-outside",
+      method: "confirm",
+      title: "plinth:tool-confirm",
+      message: JSON.stringify({ plinth: "plinth-pi", kind: "tool-confirm", toolCallId: call.id, toolName: "read", input: call.arguments }),
+    });
+    const response = await waitConfirm("ui-confirm-outside");
+    if (aborted || response?.__aborted) {
+      busy = false;
+      return;
+    }
+    if (response?.confirmed === true) {
+      send({ type: "tool_execution_end", toolCallId: call.id, toolName: "read", result: { content: [{ type: "text", text: "outside-contents" }] }, isError: false, durationMs: 5 });
+      emitToolResult(call.id, "read", "outside-contents", false);
+      emitAssistant("confirmed-ok", "", "");
+    } else {
+      send({ type: "tool_execution_end", toolCallId: call.id, toolName: "read", result: { content: [{ type: "text", text: "User did not allow this tool call." }] }, isError: true });
+      emitToolResult(call.id, "read", "User did not allow this tool call.", true);
+      send({ type: "agent_settled", aborted: false });
+    }
+    busy = false;
+    return;
+  }
+  if (text.startsWith("TOOLRUN")) {
+    const call = { id: "call_read_running", name: "read", arguments: { path: "inside.txt" } };
+    emitToolCallMessage([call], text);
+    send({ type: "tool_execution_start", toolCallId: call.id, toolName: "read", args: call.arguments });
+    notifyHost({ kind: "tool-decision", toolCallId: call.id, action: "allow" });
+    while (!aborted) await sleep(30);
+    return;
+  }
+  if (text.startsWith("TOOLBIG")) {
+    const call = { id: "call_read_big", name: "read", arguments: { path: "big.txt" } };
+    emitToolCallMessage([call], text);
+    send({ type: "tool_execution_start", toolCallId: call.id, toolName: "read", args: call.arguments });
+    notifyHost({ kind: "tool-decision", toolCallId: call.id, action: "allow" });
+    const huge = "x".repeat(40_000);
+    send({ type: "tool_execution_end", toolCallId: call.id, toolName: "read", result: { content: [{ type: "text", text: huge }] }, isError: false, durationMs: 9 });
+    emitToolResult(call.id, "read", huge, false);
+    emitAssistant("big-ok", "", "");
+    busy = false;
+    return;
+  }
+  if (text.startsWith("CONTEXT")) {
+    notifyHost({ kind: "context-files", files: ["C:/synthetic-ws/AGENTS.md", "C:/synthetic-ws/CLAUDE.md"] });
+    emitAssistant("context-ok", "", text);
+    busy = false;
+    return;
+  }
   if (text.startsWith("history:")) {
     emitAssistant("history=" + historyText(), "", text);
+    busy = false;
+    return;
+  }
+  if (text.startsWith("model-tools:")) {
+    const got = await modelReply(text, [
+      { type: "function", function: { name: "read", description: "read", parameters: { type: "object", properties: { path: { type: "string" } } } } },
+      { type: "function", function: { name: "nope", description: "not allowed", parameters: { type: "object", properties: {} } } },
+    ]);
+    if (got.error) {
+      const message = { role: "assistant", content: [], api: "openai-completions", provider: "plinth-host", model: modelId, usage: {}, stopReason: "error", errorMessage: got.error, timestamp: Date.now() };
+      send({ type: "message_end", message });
+      send({ type: "agent_settled", aborted: false });
+    } else {
+      emitAssistant(got.text, got.think, text);
+    }
     busy = false;
     return;
   }
@@ -215,6 +324,10 @@ process.stdin.on("data", (chunk) => {
     } else if (cmd.type === "abort") {
       aborted = true;
       send({ id: cmd.id, type: "response", command: "abort", success: true });
+      for (const [id, resolve] of confirmWaiters) {
+        confirmWaiters.delete(id);
+        resolve({ confirmed: false, __aborted: true });
+      }
       if (!hanging && busy) {
         const blocks = [{ type: "text", text: partial || "partial " }];
         const message = { role: "assistant", content: blocks, api: "openai-completions", provider: "plinth-host", model: modelId, usage: {}, stopReason: "aborted", timestamp: Date.now() };
@@ -226,6 +339,12 @@ process.stdin.on("data", (chunk) => {
       }
     } else if (cmd.type === "get_state") {
       send({ id: cmd.id, type: "response", command: "get_state", success: true, data: { sessionFile: sessionPath, isStreaming: busy } });
+    } else if (cmd.type === "extension_ui_response") {
+      const waiter = confirmWaiters.get(cmd.id);
+      if (waiter) {
+        confirmWaiters.delete(cmd.id);
+        waiter(cmd);
+      }
     } else {
       send({ id: cmd.id, type: "response", command: cmd.type, success: false, error: "unsupported in fake pi" });
     }

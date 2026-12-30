@@ -8,21 +8,24 @@ use super::{
         super::{errors::UiErr, state::App},
         on,
         own::Own,
+        tools,
         turn::{checked, route, Ask, Route, Turn},
-        Page,
+        Decision, DecisionSlot, Page,
     },
     session, PiProcess, PiRuntime,
 };
 use plinth_chatstore::{
-    ChatStore, ConversationId, Error, Finish, MessageId, MessageRound, ReasoningField, RequestPath, Role, Status, Target, TargetKind, TurnOp, TurnRequest,
+    ChatStore, ConversationId, Error, Finish, MessageId, MessageRound, ReasoningField, RequestPath, Role, Status, Target, TargetKind, ToolCall,
+    ToolStatus, TurnOp, TurnRequest,
 };
 use plinth_core::msg::{Code, Coded};
 use serde_json::{json, Value};
 use std::{
+    collections::HashMap,
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::sync::watch;
+use tokio::sync::{oneshot, watch};
 
 pub(crate) async fn start(
     app: &Arc<App>,
@@ -49,6 +52,10 @@ pub(crate) async fn start(
     // Fixed failures happen before anything is saved.
     app.chats.pi.check_executable_before_turn(ask.conversation).await?;
     app.chats.pi.resolve_workspace(&own, ask.conversation)?;
+    // A chat template that declares it cannot call tools runs Pi in plain chat mode; tools are left off even when the
+    // conversation's switch is on, and the page explains why.
+    let template_tools = super::super::super::chat::template_supports_tools(&inst).await;
+    let tools_enabled = own.pi_tools_enabled() && template_tools != Some(false);
 
     let Ask { conversation, parent, version, op } = ask;
     let op = match op {
@@ -62,7 +69,21 @@ pub(crate) async fn start(
     let answer = json!({ "request": held.request, "conversation": conversation, "version": saved.version, "user": saved.user, "reply": saved.reply });
     let stop = held.stop.clone();
     let request = held.request.clone();
-    tokio::spawn(run(app.clone(), page, store, held, conversation, target, inst, own, saved.request, saved.reply, request, stop));
+    tokio::spawn(run(
+        app.clone(),
+        page,
+        held,
+        store,
+        conversation,
+        target,
+        inst,
+        own,
+        saved.request,
+        saved.reply,
+        request,
+        stop,
+        tools_enabled,
+    ));
     Ok(answer)
 }
 
@@ -83,8 +104,8 @@ struct RoundState {
 async fn run(
     app: Arc<App>,
     page: Page,
+    mut held: Turn,
     store: Arc<ChatStore>,
-    held: Turn,
     conversation: ConversationId,
     target: Target,
     inst: super::super::super::state::Instance,
@@ -93,11 +114,12 @@ async fn run(
     reply: MessageId,
     request: String,
     mut stop: watch::Receiver<bool>,
+    tools_enabled: bool,
 ) {
     let started = Instant::now();
 
     let Some(prompt_msg) = path.messages.last().filter(|m| m.role == Role::User).cloned() else {
-        finish_turn(&page, &store, held, reply, &target, &request, conversation, started, Status::Failed, Some(Coded::new(Code::PiFailed)), String::new(), String::new(), None, None).await;
+        finish_turn(&page, &store, &mut held, reply, &target, &request, conversation, started, Status::Failed, Some(Coded::new(Code::PiFailed)), String::new(), String::new(), None, None).await;
         return;
     };
     let prompt_store = store.clone();
@@ -105,29 +127,31 @@ async fn run(
     let prompt = match tokio::task::spawn_blocking(move || session::prompt_of(&prompt_store, &prompt_msg_for_io)).await {
         Ok(Ok(p)) => p,
         _ => {
-            finish_turn(&page, &store, held, reply, &target, &request, conversation, started, Status::Failed, Some(Coded::new(Code::PiFailed)), String::new(), String::new(), None, None).await;
+            finish_turn(&page, &store, &mut held, reply, &target, &request, conversation, started, Status::Failed, Some(Coded::new(Code::PiFailed)), String::new(), String::new(), None, None).await;
             return;
         }
     };
 
-    let prepared = match app.chats.pi.prepare(&app, &store, conversation, &target, &inst, &own, &path, &prompt_msg).await {
+    let prepared = match app.chats.pi.prepare(&app, &store, conversation, &target, &inst, &own, &path, &prompt_msg, tools_enabled).await {
         Ok(p) => p,
         Err(e) => {
             if *stop.borrow() {
-                finish_turn(&page, &store, held, reply, &target, &request, conversation, started, Status::Stopped, None, String::new(), String::new(), None, None).await;
+                finish_turn(&page, &store, &mut held, reply, &target, &request, conversation, started, Status::Stopped, None, String::new(), String::new(), None, None).await;
             } else {
-                finish_turn(&page, &store, held, reply, &target, &request, conversation, started, Status::Failed, Some(e), String::new(), String::new(), None, None).await;
+                finish_turn(&page, &store, &mut held, reply, &target, &request, conversation, started, Status::Failed, Some(e), String::new(), String::new(), None, None).await;
             }
             return;
         }
     };
     let (runtime, process, generation, workspace) = (prepared.runtime, prepared.process, prepared.generation, prepared.workspace);
+    let pi_destination = format!("pi|{}", workspace.to_string_lossy());
+    let confirm_timeout = app.chats.pi.confirm_timeout();
     let mut events = process.events.lock().await;
 
     if *stop.borrow() {
         drop(events);
         stop_tree(&runtime, &process, generation).await;
-        finish_turn(&page, &store, held, reply, &target, &request, conversation, started, Status::Stopped, None, String::new(), String::new(), None, None).await;
+        finish_turn(&page, &store, &mut held, reply, &target, &request, conversation, started, Status::Stopped, None, String::new(), String::new(), None, None).await;
         return;
     }
 
@@ -145,13 +169,13 @@ async fn run(
         None => {
             drop(events);
             stop_tree(&runtime, &process, generation).await;
-            finish_turn(&page, &store, held, reply, &target, &request, conversation, started, Status::Stopped, None, String::new(), String::new(), None, None).await;
+            finish_turn(&page, &store, &mut held, reply, &target, &request, conversation, started, Status::Stopped, None, String::new(), String::new(), None, None).await;
             return;
         }
         Some(Err(_)) => {
             drop(events);
             stop_tree(&runtime, &process, generation).await;
-            finish_turn(&page, &store, held, reply, &target, &request, conversation, started, Status::Failed, Some(Coded::new(Code::PiFailed)), String::new(), String::new(), None, None).await;
+            finish_turn(&page, &store, &mut held, reply, &target, &request, conversation, started, Status::Failed, Some(Coded::new(Code::PiFailed)), String::new(), String::new(), None, None).await;
             return;
         }
         Some(Ok(())) => {}
@@ -171,11 +195,14 @@ async fn run(
     let mut closed_without_settle = false;
     let stop_grace = app.chats.pi.stop_grace();
     let mut append_failed = false;
+    let mut tool_rows: HashMap<String, ToolCall> = HashMap::new();
+    let mut seq_next: i64 = 0;
 
     'turn: loop {
         if !stopping && *stop.borrow() {
             stopping = true;
             stop_deadline = Some(Instant::now() + stop_grace);
+            settle_tools(&mut tool_rows, ToolStatus::Stopped, None, &store, reply, &page, &request, conversation).await;
             let _ = tokio::time::timeout(Duration::from_millis(500), begin_stop(&process, &prompt_id)).await;
         }
         enum Next {
@@ -201,9 +228,10 @@ async fn run(
             Next::Stop => continue,
             Next::Deadline => {
                 // The abort did not settle inside the grace period: kill the whole tree now.
+                settle_tools(&mut tool_rows, ToolStatus::Stopped, None, &store, reply, &page, &request, conversation).await;
                 drop(events);
                 stop_tree(&runtime, &process, generation).await;
-                finish_turn(&page, &store, held, reply, &target, &request, conversation, started, Status::Stopped, None, content, thinking, None, None).await;
+                finish_turn(&page, &store, &mut held, reply, &target, &request, conversation, started, Status::Stopped, None, content, thinking, None, None).await;
                 return;
             }
             Next::Event(None) => {
@@ -228,14 +256,196 @@ async fn run(
                 }
             }
             "extension_ui_request" => {
-                // No extension is loaded in this pure-chat version, but a dialog must never hang Pi.
+                let method = value["method"].as_str().unwrap_or("");
+                if method == "notify" {
+                    if let Some(payload) = plinth_notify(&value) {
+                        match payload["kind"].as_str().unwrap_or("") {
+                            "context-files" => {
+                                let files = sanitize_context_files(&payload["files"]);
+                                if runtime.set_context_files(generation, files.clone()) {
+                                    (page.emit)("chat://pi-context", json!({ "conversation": conversation, "files": files }));
+                                }
+                            }
+                            "tool-decision" => {
+                                let raw = payload["toolCallId"].as_str().unwrap_or("");
+                                let action = payload["action"].as_str().unwrap_or("");
+                                if let Some(existing) = tool_rows.get(raw).cloned() {
+                                    let mut row = existing;
+                                    match action {
+                                        "allow" if row.status == ToolStatus::Awaiting => {
+                                            row.status = ToolStatus::Running;
+                                            update_tool_row(&store, reply, &row).await;
+                                            emit_tool(&page, &request, conversation, reply, &row);
+                                            if let Some(slot) = tool_rows.get_mut(raw) { *slot = row; }
+                                        }
+                                        "block" => {
+                                            let reason = sanitize_reason(payload["reason"].as_str().unwrap_or(""));
+                                            row.status = ToolStatus::Failed;
+                                            row.result = Some(reason);
+                                            row.is_error = true;
+                                            row.ms = Some(0);
+                                            update_tool_row(&store, reply, &row).await;
+                                            emit_tool(&page, &request, conversation, reply, &row);
+                                            if let Some(slot) = tool_rows.get_mut(raw) { *slot = row; }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    continue;
+                }
                 let id = value["id"].clone();
-                let answer = match value["method"].as_str().unwrap_or("") {
-                    "confirm" => json!({ "type": "extension_ui_response", "id": id, "confirmed": false }),
+                if method == "confirm" {
+                    let Some(payload) = plinth_confirm(&value) else {
+                        answer_confirm(&process, id, false).await;
+                        continue;
+                    };
+                    let raw_call = payload["toolCallId"].as_str().unwrap_or("").to_string();
+                    let tool_name = payload["toolName"].as_str().unwrap_or("").to_string();
+                    let input = payload.get("input").cloned().unwrap_or(Value::Null);
+                    let key = raw_call.clone();
+                    let mut row = if let Some(existing) = tool_rows.get(&key).cloned() {
+                        existing
+                    } else {
+                        let Ok(round) = ensure_tool_round(&mut rounds, &mut current_round, &store, reply, at_content).await else { break 'turn; };
+                        let seq = seq_next;
+                        seq_next += 1;
+                        let arguments = serde_json::to_string(&input).unwrap_or_else(|_| "null".to_string());
+                        let row = make_tool_row(seq, round, at_content, raw_call.clone(), &tool_name, arguments, reply);
+                        tool_rows.insert(key.clone(), row.clone());
+                        let stored = row.clone();
+                        if on(&store, move |s| s.add_tool_call(reply, &stored)).await.is_err() {
+                            break 'turn;
+                        }
+                        row
+                    };
+                    if !matches!(row.status, ToolStatus::Running | ToolStatus::Awaiting) {
+                        answer_confirm(&process, id, false).await;
+                        continue;
+                    }
+                    if app.chats.granted(conversation, &row.server, &row.tool, &pi_destination) {
+                        row.status = ToolStatus::Running;
+                        update_tool_row(&store, reply, &row).await;
+                        emit_tool(&page, &request, conversation, reply, &row);
+                        if let Some(slot) = tool_rows.get_mut(&key) { *slot = row; }
+                        answer_confirm(&process, id, true).await;
+                        continue;
+                    }
+                    // Move the row to awaiting and put its decision slot in place before telling the page, so an
+                    // immediate press on Allow/Cancel cannot answer "chat_tool_gone".
+                    row.status = ToolStatus::Awaiting;
+                    update_tool_row(&store, reply, &row).await;
+                    let (tx, rx) = oneshot::channel::<Decision>();
+                    app.chats.wait_decision(request.clone(), row.seq, DecisionSlot {
+                        conversation,
+                        server: row.server.clone(),
+                        tool: row.tool.clone(),
+                        destination: pi_destination.clone(),
+                        tx,
+                    });
+                    emit_tool(&page, &request, conversation, reply, &row);
+                    if let Some(slot) = tool_rows.get_mut(&key) { *slot = row.clone(); }
+                    enum ConfirmWait {
+                        Answer(Option<Decision>),
+                        Stop,
+                        Timeout,
+                    }
+                    let outcome = tokio::select! {
+                        biased;
+                        _ = wait_stop(&mut stop) => ConfirmWait::Stop,
+                        res = rx => ConfirmWait::Answer(res.ok()),
+                        _ = tokio::time::sleep(confirm_timeout) => ConfirmWait::Timeout,
+                    };
+                    app.chats.drop_decision(&request, row.seq);
+                    match outcome {
+                        ConfirmWait::Answer(Some(Decision { allow: true })) => {
+                            row.status = ToolStatus::Running;
+                            update_tool_row(&store, reply, &row).await;
+                            emit_tool(&page, &request, conversation, reply, &row);
+                            if let Some(slot) = tool_rows.get_mut(&key) { *slot = row; }
+                            answer_confirm(&process, id, true).await;
+                        }
+                        ConfirmWait::Timeout => {
+                            (page.log)("A Pi tool call outside the working folder timed out waiting for confirmation and was denied".into());
+                            row.status = ToolStatus::Denied;
+                            row.result = Some(tools::DENIED.to_string());
+                            row.is_error = true;
+                            row.ms = Some(0);
+                            update_tool_row(&store, reply, &row).await;
+                            emit_tool(&page, &request, conversation, reply, &row);
+                            if let Some(slot) = tool_rows.get_mut(&key) { *slot = row; }
+                            answer_confirm(&process, id, false).await;
+                        }
+                        ConfirmWait::Answer(_) => {
+                            row.status = ToolStatus::Denied;
+                            row.result = Some(tools::DENIED.to_string());
+                            row.is_error = true;
+                            row.ms = Some(0);
+                            update_tool_row(&store, reply, &row).await;
+                            emit_tool(&page, &request, conversation, reply, &row);
+                            if let Some(slot) = tool_rows.get_mut(&key) { *slot = row; }
+                            answer_confirm(&process, id, false).await;
+                        }
+                        ConfirmWait::Stop => {
+                            row.status = ToolStatus::Stopped;
+                            row.result = None;
+                            row.is_error = false;
+                            row.ms = None;
+                            update_tool_row(&store, reply, &row).await;
+                            emit_tool(&page, &request, conversation, reply, &row);
+                            if let Some(slot) = tool_rows.get_mut(&key) { *slot = row; }
+                            answer_confirm(&process, id, false).await;
+                        }
+                    }
+                    continue;
+                }
+                let answer = match method {
                     "select" | "input" | "editor" => json!({ "type": "extension_ui_response", "id": id, "cancelled": true }),
                     _ => continue,
                 };
                 let _ = tokio::time::timeout(Duration::from_millis(500), process.send(answer)).await;
+            }
+            "tool_execution_start" if !stopping => {
+                let raw_call = value["toolCallId"].as_str().unwrap_or("").to_string();
+                if raw_call.is_empty() || tool_rows.contains_key(&raw_call) {
+                    continue;
+                }
+                let raw_tool = value["toolName"].as_str().unwrap_or("").to_string();
+                let arguments = serde_json::to_string(&value["args"]).unwrap_or_else(|_| "null".to_string());
+                let Ok(round) = ensure_tool_round(&mut rounds, &mut current_round, &store, reply, at_content).await else { break 'turn; };
+                let seq = seq_next;
+                seq_next += 1;
+                let mut row = make_tool_row(seq, round, at_content, raw_call.clone(), &raw_tool, arguments, reply);
+                // Until the extension asks about this call, the start event is treated as a running call. An outside
+                // call becomes awaiting only when its confirmation request arrives, with its decision slot already in place.
+                row.status = ToolStatus::Running;
+                tool_rows.insert(raw_call, row.clone());
+                if let Err(e) = record_new_tool(&store, reply, &page, &request, conversation, &row).await {
+                    if matches!(e, Error::NotFound | Error::NotGenerating) {
+                        break 'turn;
+                    }
+                    eprintln!("pi tool call could not be saved: {e}");
+                }
+            }
+            "tool_execution_end" => {
+                let raw_call = value["toolCallId"].as_str().unwrap_or("");
+                if let Some(existing) = tool_rows.get(raw_call).cloned() {
+                    if matches!(existing.status, ToolStatus::Denied | ToolStatus::Stopped | ToolStatus::Interrupted) {
+                        continue;
+                    }
+                    let mut row = existing;
+                    let is_error = value["isError"].as_bool().unwrap_or(false);
+                    row.status = if is_error { ToolStatus::Failed } else { ToolStatus::Done };
+                    row.result = tool_result_text(&value["result"]).map(cap_tool_result);
+                    row.is_error = is_error;
+                    row.ms = value["durationMs"].as_u64().map(|n| n.min(i64::MAX as u64) as i64);
+                    update_tool_row(&store, reply, &row).await;
+                    emit_tool(&page, &request, conversation, reply, &row);
+                    if let Some(slot) = tool_rows.get_mut(raw_call) { *slot = row; }
+                }
             }
             "message_start" if value["message"]["role"] == "assistant" && !stopping => {
                 let round = rounds.len() as i64;
@@ -384,6 +594,9 @@ async fn run(
         (Status::Failed, Some(Coded::new(Code::PiFailed)))
     };
 
+    let active_end = if stopped || status == Status::Stopped { ToolStatus::Stopped } else { ToolStatus::Interrupted };
+    settle_tools(&mut tool_rows, active_end, None, &store, reply, &page, &request, conversation).await;
+
     drop(events);
     if status != Status::Done {
         stop_tree(&runtime, &process, generation).await;
@@ -396,7 +609,7 @@ async fn run(
     finish_turn(
         &page,
         &store,
-        held,
+        &mut held,
         reply,
         &target,
         &request,
@@ -432,6 +645,198 @@ async fn stop_tree(runtime: &Arc<PiRuntime>, process: &Arc<PiProcess>, generatio
     runtime.fence(generation);
     let _ = runtime.invalidate_generation(generation);
     process.terminate().await;
+}
+
+async fn ensure_tool_round(
+    rounds: &mut Vec<RoundState>,
+    current_round: &mut Option<i64>,
+    store: &Arc<ChatStore>,
+    reply: MessageId,
+    at_content: i64,
+) -> Result<i64, ()> {
+    if let Some(round) = *current_round {
+        return Ok(round);
+    }
+    let round = rounds.len() as i64;
+    match on(store, move |s| s.begin_round(reply, round, at_content)).await {
+        Ok(()) => {
+            rounds.push(RoundState { round, at: at_content, text: String::new(), thinking: String::new() });
+            *current_round = Some(round);
+            Ok(round)
+        }
+        Err(Error::NotFound | Error::NotGenerating) => Err(()),
+        Err(e) => {
+            eprintln!("pi round could not be saved: {e}");
+            Err(())
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_tool_row(seq: i64, round: i64, at: i64, raw_call_id: String, raw_tool: &str, arguments: String, reply: MessageId) -> ToolCall {
+    let call_id = tools::legal_label(&raw_call_id, &format!("call_{}_{}", reply.0, seq));
+    let (server, tool) = if raw_tool == "read" || raw_tool == "ls" {
+        ("file".to_string(), raw_tool.to_string())
+    } else {
+        ("unknown".to_string(), tools::legal_label(raw_tool, "unknown"))
+    };
+    ToolCall {
+        seq,
+        round,
+        at,
+        call_id,
+        server,
+        tool,
+        function_name: tools::legal_function_name(raw_tool),
+        arguments,
+        status: ToolStatus::Awaiting,
+        result: None,
+        is_error: false,
+        ms: None,
+        extra: None,
+    }
+}
+
+async fn record_new_tool(
+    store: &Arc<ChatStore>,
+    reply: MessageId,
+    page: &Page,
+    request: &str,
+    conversation: ConversationId,
+    row: &ToolCall,
+) -> Result<(), Error> {
+    let stored = row.clone();
+    let saved = on(store, move |s| s.add_tool_call(reply, &stored)).await;
+    if saved.is_ok() {
+        emit_tool(page, request, conversation, reply, row);
+    }
+    saved
+}
+
+async fn update_tool_row(store: &Arc<ChatStore>, reply: MessageId, row: &ToolCall) {
+    let (store, seq, status, result, is_error, ms) = (store.clone(), row.seq, row.status, row.result.clone(), row.is_error, row.ms);
+    match on(&store, move |s| s.update_tool_call(reply, seq, status, result.as_deref(), is_error, ms)).await {
+        Ok(()) | Err(Error::NotFound | Error::NotGenerating) => {}
+        Err(e) => eprintln!("pi tool call could not be saved: {e}"),
+    }
+}
+
+fn emit_tool(page: &Page, request: &str, conversation: ConversationId, reply: MessageId, call: &ToolCall) {
+    (page.emit)("chat://tool", json!({ "id": request, "conversation": conversation, "reply": reply, "call": call }));
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn settle_tools(
+    rows: &mut HashMap<String, ToolCall>,
+    status: ToolStatus,
+    result: Option<&str>,
+    store: &Arc<ChatStore>,
+    reply: MessageId,
+    page: &Page,
+    request: &str,
+    conversation: ConversationId,
+) {
+    let mut changed: Vec<ToolCall> = Vec::new();
+    for row in rows.values_mut() {
+        if matches!(row.status, ToolStatus::Awaiting | ToolStatus::Running) {
+            row.status = status;
+            row.result = result.map(str::to_string);
+            row.is_error = matches!(status, ToolStatus::Failed);
+            row.ms = if matches!(status, ToolStatus::Stopped | ToolStatus::Interrupted) { None } else { Some(0) };
+            changed.push(row.clone());
+        }
+    }
+    for row in changed {
+        update_tool_row(store, reply, &row).await;
+        emit_tool(page, request, conversation, reply, &row);
+    }
+}
+
+fn plinth_notify(value: &Value) -> Option<Value> {
+    let message = value["message"].as_str()?;
+    let parsed: Value = serde_json::from_str(message).ok()?;
+    if parsed["plinth"].as_str() != Some("plinth-pi") {
+        return None;
+    }
+    Some(parsed)
+}
+
+fn plinth_confirm(value: &Value) -> Option<Value> {
+    let payload = plinth_notify(value)?;
+    if payload["kind"].as_str() != Some("tool-confirm") {
+        return None;
+    }
+    payload["toolCallId"].as_str()?;
+    payload["toolName"].as_str()?;
+    Some(payload)
+}
+
+fn sanitize_reason(reason: &str) -> String {
+    let cleaned: String = reason.chars().filter(|c| !c.is_control()).take(1000).collect();
+    if cleaned.trim().is_empty() {
+        "Tool call blocked".to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn sanitize_context_files(value: &Value) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if let Some(list) = value.as_array() {
+        for item in list {
+            let Some(text) = item.as_str() else { continue };
+            let cleaned: String = text.chars().filter(|c| !c.is_control()).take(4096).collect();
+            let trimmed = cleaned.trim();
+            if !trimmed.is_empty() && out.len() < 100 && !out.iter().any(|p| p == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn tool_result_text(result: &Value) -> Option<String> {
+    if let Some(text) = result.as_str() {
+        return Some(text.to_string());
+    }
+    if let Some(text) = result["content"].as_str() {
+        return Some(text.to_string());
+    }
+    if let Some(list) = result["content"].as_array() {
+        let mut parts: Vec<String> = Vec::new();
+        for block in list {
+            match block["type"].as_str().unwrap_or("") {
+                "text" => {
+                    if let Some(text) = block["text"].as_str() {
+                        parts.push(text.to_string());
+                    }
+                }
+                "image" => parts.push("[image output]".to_string()),
+                _ => {}
+            }
+        }
+        if !parts.is_empty() {
+            return Some(parts.join("\n"));
+        }
+    }
+    result["text"].as_str().map(str::to_string)
+}
+
+fn cap_tool_result(text: String) -> String {
+    const MAX_TOOL_RESULT_BYTES: usize = 32 * 1024;
+    if text.len() <= MAX_TOOL_RESULT_BYTES {
+        return text;
+    }
+    let mut end = MAX_TOOL_RESULT_BYTES;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}\n\n[Output truncated: showing {end} of {} bytes. Longer output was not shown.]", &text[..end], text.len())
+}
+
+async fn answer_confirm(process: &Arc<PiProcess>, id: Value, confirmed: bool) {
+    let answer = json!({ "type": "extension_ui_response", "id": id, "confirmed": confirmed });
+    let _ = tokio::time::timeout(Duration::from_millis(500), process.send(answer)).await;
 }
 
 fn emit_delta(
@@ -511,7 +916,7 @@ fn usage_json(usage: &Value) -> Option<Value> {
 async fn finish_turn(
     page: &Page,
     store: &Arc<ChatStore>,
-    held: Turn,
+    held: &mut Turn,
     reply: MessageId,
     target: &Target,
     request: &str,
@@ -543,7 +948,7 @@ async fn finish_turn(
             }
         }
     };
-    drop(held);
+    held.release_running();
     let mut event = json!({
         "id": request,
         "conversation": conversation,

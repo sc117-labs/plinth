@@ -45,6 +45,24 @@ fn free_port() -> u16 {
     std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
 }
 
+/// Whether the process is gone. Windows asks the process object; Linux checks `/proc/<pid>` because
+/// `job::process_alive` is a Windows-only check and answers `true` everywhere else.
+fn process_gone(pid: u32) -> bool {
+    #[cfg(windows)]
+    {
+        !plinth_engines::job::process_alive(pid)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        !std::path::Path::new(&format!("/proc/{pid}")).exists()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
 fn newest_session_file(data_dir: &Path) -> Option<PathBuf> {
     let mut found: Option<(std::time::SystemTime, PathBuf)> = None;
     let Ok(dirs) = std::fs::read_dir(data_dir.join("pi")) else { return None };
@@ -155,6 +173,7 @@ async fn real_pi_v1_12_cpu_model_round_trip_stop_reopen_and_capability() {
         assistant: None,
         mode: ChatMode::Pi,
         workspace: Some(ws.to_string_lossy().into_owned()),
+        pi_tools: Some(false),
     };
     let initial = Own {
         system_prompt: Some("Always answer with exactly the single word ALPHA and nothing else.".into()),
@@ -162,6 +181,7 @@ async fn real_pi_v1_12_cpu_model_round_trip_stop_reopen_and_capability() {
         assistant: None,
         mode: ChatMode::Chat,
         workspace: Some(ws.to_string_lossy().into_owned()),
+        pi_tools: Some(false),
     };
     let c = cmds::create(&rig.app, CreateReq { title: "real".into(), target: Some(Pick::Local {}), temporary: false, settings: Some(initial), tools: None }).await.unwrap();
     let id = ConversationId(c["id"].as_i64().unwrap());
@@ -239,7 +259,7 @@ async fn real_pi_v1_12_cpu_model_round_trip_stop_reopen_and_capability() {
     eprintln!("real pi stop returned in {:?}", stop_elapsed);
     assert!(stop_elapsed < Duration::from_secs(5), "stop returned too slowly: {stop_elapsed:?}");
     assert_eq!((&done3["status"], &done3["cancelled"]), (&json!("stopped"), &json!(true)), "{done3}");
-    assert!(!plinth_engines::job::process_alive(pid3), "the stopped Pi process is gone");
+    assert!(process_gone(pid3), "the stopped Pi process is gone");
     let stopped_reply = rig.thread(id).await.pop().unwrap();
     assert_eq!(stopped_reply["status"], "stopped");
 
@@ -258,6 +278,300 @@ async fn real_pi_v1_12_cpu_model_round_trip_stop_reopen_and_capability() {
     let rebuilt = std::fs::read_to_string(newest_session_file(rig.dir.path()).expect("rebuilt session exists")).unwrap();
     assert!(rebuilt.contains(first_text) && rebuilt.contains(&first_reply), "history was rebuilt from the store after reopen: {rebuilt:?}");
 
+    rig.app.chats.close(Leaving::Quit).await;
+    gw.shutdown().await;
+    cleanup_llama(llama_job, &mut llama_child);
+}
+
+async fn answer_props(server: &Server) {
+    let conn = server.next().await;
+    assert!(conn.head.starts_with("GET /props "), "template capability check first: {}", conn.head);
+    conn.answer("200 OK", &json!({ "chat_template_caps": { "supports_tools": true } }).to_string()).await;
+}
+
+async fn send_real_tool_call(server: &Server, path: &str, call_id: &str) {
+    let mut conn = server.next_local().await;
+    let tools: Vec<String> = conn.body["tools"].as_array().map(|list| {
+        list.iter().filter_map(|t| t["function"]["name"].as_str().map(str::to_string)).collect()
+    }).unwrap_or_default();
+    assert!(tools.iter().any(|n| n == "read") && tools.iter().any(|n| n == "ls"), "Pi offered its enabled tools: {tools:?}");
+    assert!(!tools.iter().any(|n| matches!(n.as_str(), "bash" | "write" | "edit" | "grep" | "find")), "only read and ls are active: {tools:?}");
+    let args = serde_json::to_string(&json!({ "path": path })).unwrap();
+    conn.begin().await;
+    conn.say(json!({ "role": "assistant", "content": "" })).await;
+    conn.say(json!({ "tool_calls": [{ "index": 0, "id": call_id, "type": "function", "function": { "name": "read", "arguments": args } }] })).await;
+    conn.end("tool_calls").await;
+}
+
+async fn send_real_final_after_tool(server: &Server) -> String {
+    let mut conn = server.next_local().await;
+    let messages = conn.body["messages"].as_array().expect("messages");
+    let has_assistant_call = messages.iter().any(|m| {
+        m["role"] == "assistant" && m["tool_calls"].as_array().is_some_and(|calls| calls.iter().any(|c| c["function"]["name"] == "read"))
+    });
+    assert!(has_assistant_call, "the second request carries the assistant tool call: {messages:?}");
+    let result = messages.iter().rev().find(|m| m["role"] == "tool")
+        .and_then(|m| m["content"].as_str()).unwrap_or("").to_string();
+    assert!(!result.is_empty(), "the second request carries the tool result: {messages:?}");
+    conn.begin().await;
+    conn.say(json!({ "content": format!("FINAL:{result}") })).await;
+    conn.end("stop").await;
+    result
+}
+
+async fn point_real_model(rig: &Rig, server: &Server, instance_id: &str) {
+    let port: u16 = server.addr.rsplit(':').next().unwrap().parse().unwrap();
+    *rig.app.gateway_addr.lock().unwrap() = server.addr.clone();
+    *rig.app.instance.lock().unwrap() = crate::real::state::Instance {
+        state: "running",
+        name: "Fake model".into(),
+        repo: "local/pi".into(),
+        file: "model.gguf".into(),
+        alias: "m".into(),
+        engine: "llama_cpp".into(),
+        ctx: 8192,
+        port,
+        instance_id: instance_id.into(),
+        ..crate::real::state::Instance::stopped()
+    };
+}
+
+async fn make_real_pi_conversation(rig: &Rig, ws: &Path) -> (ConversationId, i64) {
+    let settings = Own {
+        system_prompt: Some("You are a test assistant. Use the read tool when asked.".into()),
+        params: Some(Params { max_tokens: NonZeroU32::new(128), thinking: Some(false), ..Params::default() }),
+        assistant: None,
+        mode: ChatMode::Pi,
+        workspace: Some(ws.to_string_lossy().into_owned()),
+        pi_tools: None,
+    };
+    let c = cmds::create(&rig.app, CreateReq { title: "real-tools".into(), target: Some(Pick::Local {}), temporary: false, settings: Some(settings), tools: None }).await.unwrap();
+    (ConversationId(c["id"].as_i64().unwrap()), c["version"].as_i64().unwrap())
+}
+
+async fn wait_real_tool(rig: &mut Rig, status: &str) -> Value {
+    tokio::time::timeout(SOON, async {
+        loop {
+            let (name, v) = rig.event().await;
+            if name == "chat://tool" && v["call"]["status"] == status {
+                return v;
+            }
+        }
+    })
+    .await
+    .expect("the expected tool event arrived")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs official pi.exe (PLINTH_PI_EXE); the model side is a local fixed loopback server"]
+async fn real_pi_v1_12_read_only_tools_with_fixed_model_and_confirm_gate() {
+    let exe = PathBuf::from(std::env::var("PLINTH_PI_EXE").expect("PLINTH_PI_EXE"));
+    assert!(exe.is_file(), "missing real pi.exe at {exe:?}");
+    let rig = rig_with(|app| app.instance.lock().unwrap().ctx = 8192);
+    rig.app.chats.set_pi_executable(exe);
+    let ws = rig.dir.path().join("real-tools-ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("inside.txt"), b"inside-secret-123").unwrap();
+    std::fs::write(ws.join("AGENTS.md"), b"synthetic project instructions for the test").unwrap();
+    let outside = rig.dir.path().join("outside-secret.txt");
+    std::fs::write(&outside, b"outside-secret-456").unwrap();
+    let mut rig = rig;
+
+    // 1. Inside the working folder: read is auto-allowed by the embedded extension, recorded, and Pi reads the real file.
+    let model = Server::new().await;
+    point_real_model(&rig, &model, "real-tools-inside").await;
+    let (id, version) = make_real_pi_conversation(&rig, &ws).await;
+    let task = tokio::spawn(async move {
+        answer_props(&model).await;
+        send_real_tool_call(&model, "inside.txt", "call_real_inside").await;
+        send_real_final_after_tool(&model).await;
+    });
+    let t = rig.send(id, None, version, "Read inside.txt with the read tool.").await;
+    let done = tokio::time::timeout(Duration::from_secs(120), rig.done(&t["request"])).await.expect("inside read turn finishes");
+    task.await.unwrap();
+    assert_eq!((&done["status"], &done["error"]), (&json!("done"), &Value::Null), "{done}");
+    let c = cmds::get(&rig.app, id).await.unwrap();
+    let reply = c["messages"].as_array().unwrap().last().unwrap();
+    assert!(reply["content"].as_str().unwrap().contains("FINAL:inside-secret-123"), "{reply}");
+    let stored = &reply["tools"][0];
+    assert_eq!((stored["server"].as_str(), stored["tool"].as_str(), stored["status"].as_str(), stored["result"].as_str()), (Some("file"), Some("read"), Some("done"), Some("inside-secret-123")));
+    let context = c["pi"]["context_files"].as_array().unwrap();
+    assert!(context.iter().any(|p| p.as_str().unwrap_or("").ends_with("AGENTS.md")), "project notes paths were reported: {context:?}");
+    let export = cmds::exported(&rig.app, id, Format::Json).await.unwrap().1;
+    assert!(export.contains("call_real_inside") && export.contains("inside-secret-123"), "tools are exported");
+    rig.app.chats.close(Leaving::Quit).await;
+    rig.app.chats.reopen().await;
+
+    // 2. Outside the working folder, confirmed and allowed: the confirmation dialog's input is full and the read runs.
+    let model = Server::new().await;
+    point_real_model(&rig, &model, "real-tools-outside-allow").await;
+    let (id, version) = make_real_pi_conversation(&rig, &ws).await;
+    let outside_arg = outside.to_string_lossy().into_owned();
+    let task = tokio::spawn({
+        let outside_arg = outside_arg.clone();
+        async move {
+            answer_props(&model).await;
+            send_real_tool_call(&model, &outside_arg, "call_real_outside_ok").await;
+            send_real_final_after_tool(&model).await;
+        }
+    });
+    let t = rig.send(id, None, version, "Read the outside file with the read tool.").await;
+    let awaiting = wait_real_tool(&mut rig, "awaiting").await;
+    let call = &awaiting["call"];
+    assert_eq!(call["arguments"], serde_json::to_string(&json!({ "path": &outside_arg })).unwrap(), "the confirm payload carries the full input");
+    cmds::decide(&rig.app, cmds::DecideReq { id, request: t["request"].as_str().unwrap().into(), seq: call["seq"].as_i64().unwrap(), allow: true, remember: false }).unwrap();
+    let done = tokio::time::timeout(Duration::from_secs(120), rig.done(&t["request"])).await.expect("allowed outside read finishes");
+    task.await.unwrap();
+    assert_eq!(done["status"], "done", "{done}");
+    let mut thread = rig.thread(id).await;
+    let reply = thread.pop().unwrap();
+    assert!(reply["content"].as_str().unwrap().contains("FINAL:outside-secret-456"), "{reply}");
+    assert_eq!(reply["tools"][0]["status"], "done");
+    rig.app.chats.close(Leaving::Quit).await;
+    rig.app.chats.reopen().await;
+
+    // 3. Outside, refused in the confirmation dialog: denied, never executed, and the turn ends without a fallback.
+    let model = Server::new().await;
+    point_real_model(&rig, &model, "real-tools-outside-deny").await;
+    let (id, version) = make_real_pi_conversation(&rig, &ws).await;
+    let task = tokio::spawn({
+        let outside_arg = outside_arg.clone();
+        async move {
+            answer_props(&model).await;
+            send_real_tool_call(&model, &outside_arg, "call_real_outside_deny").await;
+        }
+    });
+    let t = rig.send(id, None, version, "Read the outside file with the read tool.").await;
+    let awaiting = wait_real_tool(&mut rig, "awaiting").await;
+    let call = &awaiting["call"];
+    let request = t["request"].as_str().unwrap().to_string();
+    cmds::decide(&rig.app, cmds::DecideReq { id, request: request.clone(), seq: call["seq"].as_i64().unwrap(), allow: false, remember: false }).unwrap();
+    let done = tokio::time::timeout(Duration::from_secs(120), rig.done(&t["request"])).await.expect("denied outside read settles");
+    task.await.unwrap();
+    assert_eq!(done["error"], Value::Null, "denial is not an internal failure: {done}");
+    let mut thread = rig.thread(id).await;
+    let reply = thread.pop().unwrap();
+    let stored = &reply["tools"][0];
+    assert_eq!((stored["status"].as_str(), stored["is_error"].as_bool()), (Some("denied"), Some(true)));
+    assert!(!reply["content"].as_str().unwrap_or("").contains("outside-secret-456"), "the denied file was not read: {reply}");
+    rig.app.chats.close(Leaving::Quit).await;
+    rig.app.chats.reopen().await;
+
+    // 4. Stop while waiting for confirmation: the waiting call is finalized as stopped and the process tree is gone.
+    let model = Server::new().await;
+    point_real_model(&rig, &model, "real-tools-stop").await;
+    let (id, version) = make_real_pi_conversation(&rig, &ws).await;
+    let task = tokio::spawn({
+        let outside_arg = outside_arg.clone();
+        async move {
+            answer_props(&model).await;
+            send_real_tool_call(&model, &outside_arg, "call_real_outside_stop").await;
+        }
+    });
+    let t = rig.send(id, None, version, "Read the outside file with the read tool.").await;
+    let awaiting = wait_real_tool(&mut rig, "awaiting").await;
+    assert_eq!(awaiting["call"]["status"], "awaiting");
+    let pid = rig.app.chats.pi.debug_pid(id).expect("real Pi pid");
+    let request = t["request"].as_str().unwrap().to_string();
+    assert!(rig.app.chats.stop(&request));
+    let done = tokio::time::timeout(Duration::from_secs(120), rig.done(&t["request"])).await.expect("stopped awaiting turn settles");
+    task.await.unwrap();
+    assert_eq!((&done["status"], &done["cancelled"]), (&json!("stopped"), &json!(true)), "{done}");
+    let mut thread = rig.thread(id).await;
+    let reply = thread.pop().unwrap();
+    assert_eq!((reply["tools"][0]["status"].as_str(), reply["tools"][0]["result"].as_str()), (Some("stopped"), None));
+    assert!(process_gone(pid), "the stopped Pi process is gone");
+    rig.app.chats.close(Leaving::Quit).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs official pi.exe + a real CPU llama-server + model (PLINTH_PI_EXE, PLINTH_PI_MODEL, PLINTH_LLAMA_SERVER)"]
+async fn real_pi_v1_12_small_cpu_model_reads_one_file_through_the_gate() {
+    let exe = PathBuf::from(std::env::var("PLINTH_PI_EXE").expect("PLINTH_PI_EXE"));
+    let model_path = PathBuf::from(std::env::var("PLINTH_PI_MODEL").expect("PLINTH_PI_MODEL"));
+    let llama = PathBuf::from(std::env::var("PLINTH_LLAMA_SERVER").expect("PLINTH_LLAMA_SERVER"));
+    assert!(exe.is_file() && model_path.is_file() && llama.is_file());
+    let port = free_port();
+    let mut cmd = Command::new(&llama);
+    cmd.args([
+        "-m", model_path.to_string_lossy().as_ref(),
+        "--host", "127.0.0.1",
+        "--port", &port.to_string(),
+        "--alias", "m",
+        "-c", "8192",
+        "-t", "4",
+        "-ngl", "0",
+        "--no-webui",
+        "--chat-template-kwargs", "{\"enable_thinking\":false}",
+    ]);
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    let llama_job = Arc::new(JobObject::new().unwrap());
+    let mut llama_child = llama_job.spawn(&mut cmd, 0x0800_0000).expect("llama-server starts");
+    let cleanup_llama = |job: Arc<JobObject>, child: &mut std::process::Child| {
+        let _ = job.terminate();
+        let _ = child.wait();
+    };
+    let rig = rig_with(|app| app.instance.lock().unwrap().ctx = 8192);
+    let health_client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(2)).build().unwrap();
+    let ready = tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            if let Ok(r) = health_client.get(format!("http://127.0.0.1:{port}/health")).send().await {
+                if r.status().is_success() && r.json::<Value>().await.is_ok_and(|v| v["status"] == "ok") {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    })
+    .await;
+    if ready.is_err() {
+        cleanup_llama(llama_job, &mut llama_child);
+        panic!("llama-server did not become healthy on port {port}");
+    }
+    let token = crate::real::hub::local_token().expect("local token in tests");
+    let gw = Gateway::start(GatewayConfig { listen: "127.0.0.1:0".parse().unwrap(), local_token: Some(token), ..Default::default() }).await.expect("gateway starts");
+    gw.set_backend(Some(ActiveBackend { port, alias: "m".into(), native_messages: false, engine: Some(EngineId::LlamaCpp) }));
+    let mut rig = rig;
+    *rig.app.gateway_addr.lock().unwrap() = gw.addr().to_string();
+    *rig.app.instance.lock().unwrap() = crate::real::state::Instance {
+        state: "running",
+        name: "CPU model".into(),
+        repo: "local/pi".into(),
+        file: "model.gguf".into(),
+        alias: "m".into(),
+        engine: "llama_cpp".into(),
+        ctx: 8192,
+        port,
+        pid: llama_child.id(),
+        instance_id: "real-pi-small-tools".into(),
+        ..crate::real::state::Instance::stopped()
+    };
+    rig.app.chats.set_pi_executable(exe);
+    let ws = rig.dir.path().join("small-tools-ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("note.txt"), b"the synthetic note says TOOLNOTE42").unwrap();
+    std::fs::write(ws.join("AGENTS.md"), b"Synthetic project note for the small model test.").unwrap();
+    let settings = Own {
+        system_prompt: Some("You have a read tool. When asked to read a file, call read with its path first, then answer with the file contents.".into()),
+        params: Some(Params { max_tokens: NonZeroU32::new(512), thinking: Some(false), ..Params::default() }),
+        assistant: None,
+        mode: ChatMode::Pi,
+        workspace: Some(ws.to_string_lossy().into_owned()),
+        pi_tools: None,
+    };
+    let c = cmds::create(&rig.app, CreateReq { title: "small-tools".into(), target: Some(Pick::Local {}), temporary: false, settings: Some(settings), tools: None }).await.unwrap();
+    let id = ConversationId(c["id"].as_i64().unwrap());
+    let version = c["version"].as_i64().unwrap();
+    let t = rig.send(id, None, version, "Use the read tool to read note.txt, then reply with what it contains.").await;
+    let done = tokio::time::timeout(Duration::from_secs(180), rig.done(&t["request"])).await.expect("small model tool turn finishes");
+    let c = cmds::get(&rig.app, id).await.unwrap();
+    let reply = c["messages"].as_array().unwrap().last().unwrap();
+    eprintln!("small model tool status={} reply={:?} tools={}", done["status"], reply["content"], reply["tools"]);
+    assert_eq!(done["error"], Value::Null, "{done}");
+    let calls = reply["tools"].as_array().unwrap();
+    assert_eq!(calls.len(), 1, "the small model called read once: {calls:?} reply content {:?}", reply["content"]);
+    assert_eq!((calls[0]["tool"].as_str(), calls[0]["status"].as_str()), (Some("read"), Some("done")));
+    assert!(calls[0]["result"].as_str().unwrap_or("").contains("TOOLNOTE42"), "the real read tool returned the file: {}", calls[0]["result"]);
     rig.app.chats.close(Leaving::Quit).await;
     gw.shutdown().await;
     cleanup_llama(llama_job, &mut llama_child);
