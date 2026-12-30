@@ -108,8 +108,7 @@ function readCandidates(filePath, cwd) {
   return [...seen.values()];
 }
 
-function chosenCandidate(filePath, cwd) {
-  const candidates = readCandidates(filePath, cwd);
+function chosenCandidate(candidates) {
   for (const candidate of candidates) {
     try {
       fs.lstatSync(candidate.absolutePath);
@@ -119,6 +118,10 @@ function chosenCandidate(filePath, cwd) {
     }
   }
   return candidates[0] ?? null;
+}
+
+function isNetworkOrDevicePath(p) {
+  return p.startsWith("\\\\") || p.startsWith("//");
 }
 
 function realPathOf(candidatePath, depth = 0) {
@@ -141,6 +144,56 @@ function realPathOf(candidatePath, depth = 0) {
   const parent = path.dirname(absolute);
   if (parent === absolute) return absolute;
   return path.join(realPathOf(parent, depth + 1), path.basename(absolute));
+}
+
+/**
+ * Resolves symlinks/junctions one path component at a time using lstat/readlink only, never realpath/open on a link
+ * target. A target outside the root (including a UNC/device path) is returned as outside without probing it; a target
+ * that stays inside the root continues normally.
+ */
+function resolveLinksWithin(start, root) {
+  let abs = path.resolve(start);
+  for (let depth = 0; depth < 80; depth += 1) {
+    if (isNetworkOrDevicePath(abs) && !isInside(root, abs)) {
+      return { path: abs, remote: true };
+    }
+    const base = path.parse(abs).root;
+    const rest = abs.slice(base.length).split(path.sep).filter(Boolean);
+    let current = base;
+    let redirect = null;
+    for (let i = 0; i < rest.length; i += 1) {
+      const next = path.join(current, rest[i]);
+      let st;
+      try {
+        st = fs.lstatSync(next);
+      } catch {
+        return { path: path.resolve(current, ...rest.slice(i)), remote: false };
+      }
+      if (st.isSymbolicLink()) {
+        let link;
+        try {
+          link = fs.readlinkSync(next);
+        } catch {
+          return { path: next, remote: false };
+        }
+        const target = path.isAbsolute(link) ? path.resolve(link) : path.resolve(current, link);
+        const remaining = rest.slice(i + 1);
+        const joined = remaining.length ? path.resolve(target, ...remaining) : target;
+        if (isNetworkOrDevicePath(joined) && !isInside(root, joined)) {
+          return { path: joined, remote: true };
+        }
+        if (!isInside(root, joined)) {
+          return { path: joined, remote: false };
+        }
+        redirect = joined;
+        break;
+      }
+      current = next;
+    }
+    if (redirect === null) return { path: path.resolve(current), remote: false };
+    abs = redirect;
+  }
+  return { path: abs, remote: isNetworkOrDevicePath(abs) && !isInside(root, abs) };
 }
 
 function pathKey(p) {
@@ -204,8 +257,15 @@ export default function plinthPiTools(pi) {
     const cwd = config.workspace || process.cwd();
     let inside = false;
     try {
-      const candidate = chosenCandidate(rawPath, cwd);
-      inside = !!candidate && isInside(root, realPathOf(candidate.absolutePath));
+      const candidates = readCandidates(rawPath, cwd);
+      const first = candidates[0];
+      if (first && !(isNetworkOrDevicePath(first.absolutePath) && !isInside(root, first.absolutePath))) {
+        const candidate = chosenCandidate(candidates);
+        if (candidate) {
+          const resolved = resolveLinksWithin(candidate.absolutePath, root);
+          inside = !resolved.remote && isInside(root, resolved.path);
+        }
+      }
     } catch {
       inside = false;
     }

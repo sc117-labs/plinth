@@ -4,6 +4,7 @@
 // the embedded extension's own gate (inside allow, outside/links/traversal ask, unknown tools blocked, truncation).
 // Run: node --test tools/test-chat-pi-tools.mjs
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -352,6 +353,133 @@ test('the embedded extension allows inside read/ls, asks for outside/link/traver
   assert.match(long.content.at(-1).text, /Output truncated/);
   assert.ok(long.content.map((b) => b.text || '').join('').length < 25000);
   assert.equal(await handlers.tool_result[0]({ content: [{ type: 'text', text: 'short' }] }), undefined, 'a short result is untouched');
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('the embedded extension does not probe UNC or device paths before the user answers', async () => {
+  const dir = mkdtempSync(path.join(tmpRoot, 'unc-'));
+  const ws = path.join(dir, 'ws');
+  mkdirSync(ws);
+  const ext = path.join(dir, 'extension.mjs');
+  copyFileSync(new URL('../src/real/chats/pi/extension.js', import.meta.url), ext);
+  writeFileSync(path.join(dir, 'plinth-pi-gate.json'), JSON.stringify({ enabled: ['read', 'ls'], workspace: ws }));
+  const mod = await import(pathToFileURL(ext).href);
+  const handlers = {};
+  mod.default({ on(name, fn) { (handlers[name] ||= []).push(fn); } });
+
+  const calls = [];
+  const originals = new Map();
+  for (const name of ['lstatSync', 'statSync', 'realpathSync', 'readlinkSync', 'existsSync', 'accessSync']) {
+    if (typeof fs[name] !== 'function') continue;
+    originals.set(name, fs[name]);
+    fs[name] = (...args) => { calls.push([name, ...args.map(String)]); return originals.get(name).apply(fs, args); };
+  }
+  const nativeRealpath = fs.realpathSync.native;
+  fs.realpathSync.native = (...args) => { calls.push(['realpathSync.native', ...args.map(String)]); return nativeRealpath.apply(fs.realpathSync, args); };
+  try {
+    const inputs = [
+      '\\\\server\\share\\file.txt',
+      '//server/share/file.txt',
+      'file://server/share/file.txt',
+      '\\\\.\\pipe\\plinth',
+      '\\\\?\\C:\\Windows\\win.ini',
+    ];
+    for (const input of inputs) {
+      calls.length = 0;
+      let confirmAt = null;
+      let confirms = 0;
+      const ctx = {
+        cwd: ws,
+        ui: {
+          confirm: async (title, message) => {
+            confirmAt = calls.length;
+            confirms += 1;
+            assert.equal(JSON.parse(message).input.path, input, 'the confirm dialog carries the complete original input');
+            return false;
+          },
+          notify: () => {},
+        },
+        getSystemPromptOptions: () => ({}),
+      };
+      const result = await handlers.tool_call[0]({ toolName: 'read', toolCallId: 'unc-call', input: { path: input } }, ctx);
+      assert.equal(confirms, 1, `${input} asks for confirmation`);
+      assert.equal(confirmAt, 0, `${input} touched the filesystem before the user answered: ${JSON.stringify(calls)}`);
+      assert.equal(calls.length, 0, `${input} still touched the filesystem after refusal: ${JSON.stringify(calls)}`);
+      assert.equal(result.block, true);
+      assert.equal(result.terminate, true);
+    }
+  } finally {
+    for (const [name, fn] of originals) fs[name] = fn;
+    fs.realpathSync.native = nativeRealpath;
+  }
+  rmSync(dir, { recursive: true, force: true });
+});
+
+test('a link inside the working folder that points to a UNC path asks before probing the target', async () => {
+  const dir = mkdtempSync(path.join(tmpRoot, 'linkunc-'));
+  const ws = path.join(dir, 'ws');
+  mkdirSync(ws);
+  const ext = path.join(dir, 'extension.mjs');
+  copyFileSync(new URL('../src/real/chats/pi/extension.js', import.meta.url), ext);
+  writeFileSync(path.join(dir, 'plinth-pi-gate.json'), JSON.stringify({ enabled: ['read', 'ls'], workspace: ws }));
+  const mod = await import(pathToFileURL(ext).href);
+  const handlers = {};
+  mod.default({ on(name, fn) { (handlers[name] ||= []).push(fn); } });
+
+  const link = path.join(ws, 'link.txt');
+  const calls = [];
+  const lstat = fs.lstatSync;
+  const readlink = fs.readlinkSync;
+  const realpath = fs.realpathSync;
+  const nativeRealpath = fs.realpathSync.native;
+  const remoteTarget = '\\\\server\\share\\secret.txt';
+  fs.lstatSync = (...args) => {
+    calls.push(['lstatSync', ...args.map(String)]);
+    if (path.resolve(String(args[0])) === path.resolve(link)) return { isSymbolicLink: () => true, isDirectory: () => false };
+    return lstat.apply(fs, args);
+  };
+  fs.readlinkSync = (...args) => {
+    calls.push(['readlinkSync', ...args.map(String)]);
+    if (path.resolve(String(args[0])) === path.resolve(link)) return remoteTarget;
+    return readlink.apply(fs, args);
+  };
+  fs.realpathSync = (...args) => {
+    calls.push(['realpathSync', ...args.map(String)]);
+    return realpath.apply(fs, args);
+  };
+  fs.realpathSync.native = (...args) => {
+    calls.push(['realpathSync.native', ...args.map(String)]);
+    return nativeRealpath.apply(fs.realpathSync, args);
+  };
+  let confirms = 0;
+  let fsAtConfirm = null;
+  const ctx = {
+    cwd: ws,
+    ui: {
+      confirm: async (title, message) => {
+        confirms += 1;
+        fsAtConfirm = calls.length;
+        assert.equal(JSON.parse(message).input.path, 'link.txt');
+        return false;
+      },
+      notify: () => {},
+    },
+    getSystemPromptOptions: () => ({}),
+  };
+  try {
+    const result = await handlers.tool_call[0]({ toolName: 'read', toolCallId: 'link-unc', input: { path: 'link.txt' } }, ctx);
+    assert.equal(confirms, 1, 'the link to UNC asks for confirmation');
+    assert.equal(result.block, true);
+    const remoteCalls = calls.filter(([, ...args]) => args.some((a) => /^[\\/]{2}/.test(a) || /server[\\/]share/i.test(a)));
+    assert.deepEqual(remoteCalls, [], `no fs probe of the UNC target: ${JSON.stringify(calls)}`);
+    assert.equal(fsAtConfirm > 0, true, 'local components inside the workspace were inspected with lstat/readlink only');
+    assert.equal(calls.some(([name]) => name.startsWith('realpathSync')), false, 'realpath is not used to follow the link');
+  } finally {
+    fs.lstatSync = lstat;
+    fs.readlinkSync = readlink;
+    fs.realpathSync = realpath;
+    fs.realpathSync.native = nativeRealpath;
+  }
   rmSync(dir, { recursive: true, force: true });
 });
 
