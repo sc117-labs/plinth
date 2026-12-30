@@ -87,6 +87,11 @@ pub(crate) struct FileChange {
     pub post_hash: Option<String>,
     #[serde(default)]
     pub post_identity: Option<FileIdentity>,
+    /// Final path of the opened file handle after the change (for example the underlying path of a subst or mapped
+    /// network drive, or \\?\UNC\... stripped). Undo compares the handle's final path against this recorded spelling so
+    /// drive aliases still undo while a parent swapped for a junction/symlink is refused.
+    #[serde(default)]
+    pub expected_final: Option<String>,
     #[serde(default)]
     pub state: ChangeState,
     #[serde(default)]
@@ -932,7 +937,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn hash_file_strict(path: &Path) -> Result<Option<(String, u64)>, ()> {
+fn hash_file_strict(path: &Path) -> Result<Option<(String, u64, PathBuf)>, ()> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -942,6 +947,9 @@ fn hash_file_strict(path: &Path) -> Result<Option<(String, u64)>, ()> {
         return Err(());
     }
     let mut file = fs::File::open(path).map_err(|_| ())?;
+    let final_path = final_path_of_handle(&file)
+        .map(|p| normalize_lexical(&strip_verbatim_path(p)))
+        .unwrap_or_else(|| normalize_lexical(path));
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     let mut size = 0u64;
@@ -955,12 +963,12 @@ fn hash_file_strict(path: &Path) -> Result<Option<(String, u64)>, ()> {
     }
     let digest = hasher.finalize();
     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    Ok(Some((hex, size)))
+    Ok(Some((hex, size, final_path)))
 }
 
-fn observe_path(path: &Path) -> Result<Option<String>, ()> {
+fn observe_path(path: &Path) -> Result<Option<(String, PathBuf)>, ()> {
     match hash_file_strict(path)? {
-        Some((hash, _)) => Ok(Some(hash)),
+        Some((hash, _, final_path)) => Ok(Some((hash, final_path))),
         None => Ok(None),
     }
 }
@@ -1288,9 +1296,13 @@ fn canonical_key(path: &Path) -> String {
 /// Verifies that an opened handle still reaches the expected path (not a link target or another file that took the
 /// name). Undo compares this final path instead of the file identity so an atomic replacement with identical bytes is
 /// still undoable; the content hash is checked separately.
-fn verify_handle_at_path(file: &fs::File, target: &Path) -> Result<(), ChangeError> {
+fn verify_handle_at_path(file: &fs::File, target: &Path, expected_final: Option<&str>) -> Result<(), ChangeError> {
     let actual = final_path_of_handle(file).ok_or(ChangeError::Apply)?;
-    if path_key(&actual) != canonical_key(target) {
+    let expected = match expected_final.filter(|p| !p.is_empty()) {
+        Some(recorded) => path_key(&normalize_lexical(Path::new(recorded))),
+        None => canonical_key(target),
+    };
+    if path_key(&actual) != expected {
         return Err(ChangeError::Apply);
     }
     Ok(())
@@ -1371,11 +1383,12 @@ fn restore_file_handle(
     bytes: &[u8],
     mode: Option<u32>,
     expected_post_hash: Option<&str>,
+    expected_final: Option<&str>,
 ) -> Result<(), ChangeError> {
     let Some(mut file) = open_existing_nofollow(target)? else {
         return Err(ChangeError::Apply);
     };
-    verify_handle_at_path(&file, target)?;
+    verify_handle_at_path(&file, target, expected_final)?;
     let mut current = Vec::new();
     file.read_to_end(&mut current).map_err(|_| ChangeError::Apply)?;
     if expected_post_hash.map(|h| sha256_hex(&current) == h) != Some(true) {
@@ -1428,10 +1441,11 @@ fn restore_file_handle(
     drop(file);
     let written = (|| -> Result<(), ChangeError> {
         if let Some(actual) = final_path_of_handle(&tmp_file) {
-            let same_parent = actual
-                .parent()
-                .map(|p| path_key(&normalize_lexical(p)))
-                == Some(canonical_key(parent));
+            let expected_parent = match expected_final.filter(|p| !p.is_empty()) {
+                Some(recorded) => Path::new(recorded).parent().map(|p| path_key(&normalize_lexical(p))),
+                None => Some(canonical_key(parent)),
+            };
+            let same_parent = actual.parent().map(|p| path_key(&normalize_lexical(p))) == expected_parent;
             if !same_parent {
                 return Err(ChangeError::Apply);
             }
@@ -1459,7 +1473,7 @@ fn restore_file_handle(
 }
 
 #[cfg(windows)]
-fn delete_verified_file(target: &Path, expected_post_hash: Option<&str>) -> Result<(), ChangeError> {
+fn delete_verified_file(target: &Path, expected_post_hash: Option<&str>, expected_final: Option<&str>) -> Result<(), ChangeError> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::HANDLE;
@@ -1468,7 +1482,7 @@ fn delete_verified_file(target: &Path, expected_post_hash: Option<&str>) -> Resu
     // GENERIC_READ | GENERIC_WRITE | DELETE
     open.read(true).access_mode(0x0001_0000 | 0x8000_0000 | 0x4000_0000);
     let mut file = open.open(target).map_err(|_| ChangeError::Apply)?;
-    verify_handle_at_path(&file, target)?;
+    verify_handle_at_path(&file, target, expected_final)?;
     let mut current = Vec::new();
     file.read_to_end(&mut current).map_err(|_| ChangeError::Apply)?;
     if expected_post_hash.map(|h| sha256_hex(&current) == h) != Some(true) {
@@ -1491,11 +1505,11 @@ fn delete_verified_file(target: &Path, expected_post_hash: Option<&str>) -> Resu
 }
 
 #[cfg(not(windows))]
-fn delete_verified_file(target: &Path, expected_post_hash: Option<&str>) -> Result<(), ChangeError> {
+fn delete_verified_file(target: &Path, expected_post_hash: Option<&str>, expected_final: Option<&str>) -> Result<(), ChangeError> {
     let Some(mut file) = open_existing_nofollow(target)? else {
         return Err(ChangeError::Apply);
     };
-    verify_handle_at_path(&file, target)?;
+    verify_handle_at_path(&file, target, expected_final)?;
     let mut current = Vec::new();
     file.read_to_end(&mut current).map_err(|_| ChangeError::Apply)?;
     if expected_post_hash.map(|h| sha256_hex(&current) == h) != Some(true) {
@@ -1824,6 +1838,7 @@ impl Changes {
             post_present: None,
             post_hash: None,
             post_identity: None,
+            expected_final: None,
             state: ChangeState::Prepared,
             diff: diff.clone(),
             created_at: now_ms(),
@@ -1874,10 +1889,19 @@ impl Changes {
             }
             let path = PathBuf::from(&change.resolved_path);
             match observe_path(&path) {
-                Ok(hash) => {
-                    change.post_identity = hash.as_ref().and_then(|_| identity_of_path(&path));
-                    change.post_present = Some(hash.is_some());
-                    change.post_hash = hash;
+                Ok(Some((hash, final_path))) => {
+                    change.post_identity = identity_of_path(&path);
+                    change.post_present = Some(true);
+                    change.post_hash = Some(hash);
+                    change.expected_final = Some(final_path.to_string_lossy().into_owned());
+                    change.state = ChangeState::Done;
+                    changed = true;
+                }
+                Ok(None) => {
+                    change.post_identity = None;
+                    change.post_present = Some(false);
+                    change.post_hash = None;
+                    change.expected_final = None;
                     change.state = ChangeState::Done;
                     changed = true;
                 }
@@ -2137,7 +2161,7 @@ impl Changes {
             }
         }
         // Effective files only: a write that left identical bytes needs no undo and no conflict check.
-        let mut work: Vec<(&FileChange, &FileChange, Option<Vec<u8>>, Option<u32>, String)> = Vec::new();
+        let mut work: Vec<(&FileChange, &FileChange, Option<Vec<u8>>, Option<u32>, String, Option<String>)> = Vec::new();
         let mut already: Vec<String> = Vec::new();
         for (key, group) in &groups {
             if group.iter().all(|c| c.state == ChangeState::Undone) {
@@ -2166,7 +2190,7 @@ impl Changes {
             // A previous undo may have restored some files before its index write failed or the app stopped. Those files
             // already equal their original state: treat them as undone instead of reporting a conflict.
             let at_original = match &current {
-                Ok(Some(hash)) => earliest.pre_present && earliest.pre_hash.as_deref() == Some(hash.as_str()),
+                Ok(Some((hash, _))) => earliest.pre_present && earliest.pre_hash.as_deref() == Some(hash.as_str()),
                 Ok(None) => !earliest.pre_present,
                 Err(()) => false,
             };
@@ -2194,7 +2218,7 @@ impl Changes {
                 continue;
             }
             let matches_post = match &current {
-                Ok(Some(hash)) => post_present && Some(hash) == last.post_hash.as_ref(),
+                Ok(Some((hash, _))) => post_present && Some(hash) == last.post_hash.as_ref(),
                 Ok(None) => !post_present,
                 Err(()) => false,
             };
@@ -2202,7 +2226,7 @@ impl Changes {
                 result.conflicts.push(last.path.clone());
                 continue;
             }
-            work.push((earliest, last, pre_bytes, earliest.pre_mode, last.path.clone()));
+            work.push((earliest, last, pre_bytes, earliest.pre_mode, last.path.clone(), last.expected_final.clone()));
         }
         result.unavailable.sort();
         result.unavailable.dedup();
@@ -2251,17 +2275,17 @@ impl Changes {
         }
 
         let mut succeeded: Vec<String> = already.clone();
-        for (earliest, last, pre_bytes, mode, display) in work {
+        for (earliest, last, pre_bytes, mode, display, expected_final) in work {
             let target = PathBuf::from(&last.resolved_path);
             let applied = if earliest.pre_present {
                 match pre_bytes {
-                    Some(bytes) => restore_file_handle(&target, &bytes, mode, last.post_hash.as_deref()).map(|()| {
+                    Some(bytes) => restore_file_handle(&target, &bytes, mode, last.post_hash.as_deref(), expected_final.as_deref()).map(|()| {
                         result.restored.push(display.clone());
                     }),
                     None => Err(ChangeError::Apply),
                 }
             } else {
-                delete_verified_file(&target, last.post_hash.as_deref()).map(|()| {
+                delete_verified_file(&target, last.post_hash.as_deref(), expected_final.as_deref()).map(|()| {
                     result.deleted.push(display.clone());
                 })
             };

@@ -981,6 +981,75 @@ async fn undo_refuses_when_a_parent_folder_is_swapped_for_a_link_to_same_content
     rig.app.chats.close(Leaving::Quit).await;
 }
 
+#[cfg(windows)]
+struct SubstDrive {
+    letter: char,
+}
+
+#[cfg(windows)]
+impl SubstDrive {
+    fn new(target: &Path) -> Self {
+        use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
+        let used = unsafe { GetLogicalDrives() };
+        for letter in ['V', 'W', 'X', 'Y', 'Z'] {
+            let bit = 1u32 << (letter as u8 - b'A');
+            if used & bit != 0 {
+                continue;
+            }
+            let target_text = target.to_string_lossy().into_owned();
+            let status = Command::new("subst")
+                .args([format!("{letter}:"), target_text])
+                .status()
+                .expect("subst runs");
+            if status.success() {
+                return Self { letter };
+            }
+        }
+        panic!("no free drive letter for subst in {target:?}");
+    }
+
+    fn root(&self) -> PathBuf {
+        PathBuf::from(format!("{}:\\", self.letter))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SubstDrive {
+    fn drop(&mut self) {
+        let _ = Command::new("subst")
+            .args([format!("{}:", self.letter), "/D".to_string()])
+            .status();
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn undo_works_on_a_subst_drive_while_the_parent_link_check_stays() {
+    let (mut rig, _default_id, _version, _ws) = setup().await;
+    let real = rig.dir.path().join("subst-real");
+    std::fs::create_dir_all(&real).unwrap();
+    let file = real.join("t.txt");
+    std::fs::write(&file, b"before\n").unwrap();
+    let drive = SubstDrive::new(&real);
+    let ws_sub = drive.root();
+    let (id, version) = create_pi(&rig, &ws_sub, None, None).await;
+    let prompt = script(json!([
+        { "id": "w-subst", "name": "write", "arguments": { "path": "t.txt", "content": "after\n" }, "inside": true }
+    ]));
+    let t = rig.send(id, None, version, &prompt).await;
+    let awaiting = wait_tool(&mut rig, "awaiting").await;
+    decide(&rig, id, t["request"].as_str().unwrap(), awaiting["call"]["seq"].as_i64().unwrap(), true, false).unwrap();
+    let done = rig.done(&t["request"]).await;
+    assert_eq!(done["status"], "done", "{done}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "after\n", "write reached the folder behind the subst drive");
+    let reply = MessageId(t["reply"].as_i64().unwrap());
+    let result = undo(&rig, id, reply).await;
+    assert_eq!(result["ok"], true, "undo succeeds through a subst drive alias: {result}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "before\n", "undo restored the original through the subst drive");
+    rig.app.chats.close(Leaving::Quit).await;
+    drop(drive);
+}
+
 #[test]
 fn extension_always_asks_for_write_edit_blocks_unc_and_links_to_outside_or_remote() {
     let dir = tempfile::tempdir().unwrap();
