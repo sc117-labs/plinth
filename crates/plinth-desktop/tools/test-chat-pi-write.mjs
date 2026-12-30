@@ -111,7 +111,8 @@ test('permission is ask-every-time by default and can be switched to read-only a
   await settle();
   assert.equal(permRadio('ask').disabled, true);
   assert.equal(permRadio('read_only').disabled, true);
-  assert.match(part().textContent, /Off: pure chat/i);
+  assert.match(part().textContent, /Off: file tools and commands are off/i);
+  assert.match(part().textContent, /web search follows its own Tools menu switch/i);
 });
 
 test('write confirmation shows full input, diff and new-file marker, remembers only inside, and the card shows diff and undo', async () => {

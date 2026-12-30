@@ -90,7 +90,8 @@ test('Pi tools can be turned off for one conversation (pure chat) and on again, 
   assert.equal(savedSettings().settings.pi_tools, false);
   assert.equal(fake.conversations.get(c.id).settings.pi_tools, false);
   assert.equal($('#chat-pi-tools').checked, false);
-  assert.match(part().textContent, /Off: pure chat/i);
+  assert.match(part().textContent, /Off: file tools and commands are off/i);
+  assert.match(part().textContent, /web search follows its own Tools menu switch/i);
   assert.match(part().textContent, /Saved tool records stay/i);
 
   await togglePiTools(true);

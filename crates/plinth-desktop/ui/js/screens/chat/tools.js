@@ -62,8 +62,6 @@ export function templateNoTools(c) {
 /** Whether a search the model asks for would really go out for this conversation: the tool is on, a key is saved, the
  *  platform can keep one, and the model's template takes tools. */
 export function searchOn(c) {
-  // Pi Agent does not use the ordinary chat tool loop (and has no tools in this version): web search stays ordinary chat only.
-  if (pi.isPi(c)) return false;
   return onWindows() && !templateNoTools(c) && !!lib.search.configured && !!c?.tools?.search;
 }
 
@@ -82,14 +80,11 @@ const grantLabel = (g) => toolTitle(g.server, g.tool, '');
 /* ---------- the composer button and its menu ---------- */
 
 export function buttonHtml(c) {
-  // Pi Agent in this version has no tools: hide the ordinary web-search switch entirely in Pi mode.
-  if (pi.isPi(c)) return '';
   const count = enabledCount(c);
   return `<button type="button" class="btn btn-ghost sm chat-tools-btn${count ? ' on' : ''}" id="chat-tools-button" data-action="chat-tools-open" aria-haspopup="dialog" aria-expanded="false" aria-label="${ta('chats.tools_hint')}" title="${ta('chats.tools_hint')}">${ico('search', true)}<span>${t('chats.tools')}</span>${count ? `<span class="chat-tools-count">${count}</span>` : ''}</button>`;
 }
 
 export function menuHtml(c) {
-  if (pi.isPi(c)) return `<div class="chat-tools-menu"><p class="chat-tools-title">${t('chats.tools_title')}</p><p class="t-meta chat-tools-note">${t('chats.pi_no_tools')}</p></div>`;
   const win = onWindows();
   const noTemplate = templateNoTools(c);
   const search = lib.search;
@@ -141,7 +136,7 @@ export function destHtml(c) {
   if (pi.isPi(c) && pi.permissionOf(c) === 'full') {
     parts.push(`<button type="button" class="chat-full-badge" data-action="pi-full-exit" aria-label="${ta('chats.pi_full_badge_aria')}" title="${ta('chats.pi_full_badge_title')}">${ico('warning', true)}<span>${esc(t('chats.pi_perm_full'))}</span><span class="chat-full-badge-hint">${esc(t('chats.pi_full_badge_switch'))}</span></button>`);
   }
-  if (!pi.isPi(c) && searchOn(c)) {
+  if (searchOn(c)) {
     const target = targets.targetOf(c);
     const cloud = target?.kind === 'service';
     const text = cloud ? t('chats.search_dest_cloud', { host: hostOf() }) : t('chats.search_dest_local', { host: hostOf() });
@@ -337,7 +332,7 @@ function paintConfirm() {
   const shell = shellInfo(call);
   const boundary = isPi ? `<p class="t-meta chat-tool-boundary">${t('chats.pi_confirm_boundary')}</p>` : '';
   const shellBoundary = shell ? `<p class="notice chat-tool-not-sandbox" role="note">${esc(t('chats.shell_confirm_boundary'))}</p>` : '';
-  const rememberNote = t(isPi ? 'chats.pi_tool_remember_note' : 'chats.tool_remember_note');
+  const rememberNote = t(isPi && call.server === 'search' ? 'chats.pi_search_remember_note' : isPi ? 'chats.pi_tool_remember_note' : 'chats.tool_remember_note');
   const canRemember = call.can_remember !== false && call.server !== 'shell';
   const diff = call.diff ? `<dt>${t('chats.tool_confirm_diff')}</dt><dd>${call.new_file ? `<p class="t-meta chat-tool-new">${t('chats.tool_new_file')}</p>` : ''}<pre class="chat-tool-pre chat-tool-diff" tabindex="0">${diffHtml(call.diff)}</pre></dd>` : '';
   const remember = canRemember ? `<label class="chat-tool-remember"><input type="checkbox" id="chat-tool-remember"${pending.remember ? ' checked' : ''}><span class="grow"><span>${esc(t('chats.tool_remember', { tool: call.tool || call.function_name || '' }))}</span><span class="t-meta">${rememberNote}</span></span></label>` : '';

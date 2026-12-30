@@ -80,8 +80,10 @@ impl ChatMode {
 
 /// How much Pi's file and command tools may do in a conversation. `ask` asks before every write, edit or command;
 /// `read_only` keeps only `read` and `ls`; `full` runs write/edit/commands without a confirmation dialog (the host still
-/// snapshots originals, rejects UNC/device paths and replaced folders, and keeps timeout/process-tree cleanup). This is a
-/// confirmation gate, not a sandbox.
+/// snapshots originals, rejects UNC/device paths and replaced folders, and keeps timeout/process-tree cleanup). Web search
+/// is separate: when the conversation's tools switch enables it and a search service is saved, `ask` and `read_only`
+/// confirm every search (with a remembered grant option) and `full` runs it without asking. This is a confirmation gate,
+/// not a sandbox.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PiPermission {

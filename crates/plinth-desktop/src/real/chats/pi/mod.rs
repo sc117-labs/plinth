@@ -5,6 +5,7 @@
 
 pub(super) mod bridge;
 pub(super) mod changes;
+pub(super) mod search;
 pub(super) mod session;
 pub(super) mod shell;
 pub(super) mod turn;

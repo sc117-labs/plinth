@@ -9,11 +9,13 @@ use super::{
         on,
         own::Own,
         own::PiPermission,
+        search as search_backend,
         tools,
         turn::{checked, route, Ask, Route, Turn},
         Decision, DecisionSlot, Page,
     },
     changes::{self, ChangeError, Preview, TargetInfo},
+    search as pi_search,
     session, shell, PiProcess, PiRuntime,
 };
 use plinth_chatstore::{
@@ -62,7 +64,12 @@ pub(crate) async fn start(
     // conversation's switch is on, and the page explains why.
     let template_tools = super::super::super::chat::template_supports_tools(&inst).await;
     let tools_enabled = own.pi_tools_enabled() && template_tools != Some(false);
-    let tools: Vec<String> = own.pi_permission().tool_names(tools_enabled).into_iter().map(str::to_string).collect();
+    let choice = on(&store, move |s| s.tools(ask.conversation)).await.map_err(super::super::store_error)?;
+    let search = if choice.search && template_tools != Some(false) { app.chats.search_config().await } else { None };
+    let mut tools: Vec<String> = own.pi_permission().tool_names(tools_enabled).into_iter().map(str::to_string).collect();
+    if search.is_some() {
+        tools.push(tools::WEB_SEARCH.to_string());
+    }
 
     let Ask { conversation, parent, version, op } = ask;
     let op = match op {
@@ -90,6 +97,7 @@ pub(crate) async fn start(
         request,
         stop,
         tools,
+        search,
     ));
     Ok(answer)
 }
@@ -122,9 +130,12 @@ async fn run(
     request: String,
     mut stop: watch::Receiver<bool>,
     tools: Vec<String>,
+    search_initial: Option<search_backend::Config>,
 ) {
     let started = Instant::now();
     let full_access = own.pi_permission() == PiPermission::Full;
+    let mut search_snapshot = search_initial;
+    let search_dest = search_snapshot.as_ref().map(|c| pi_search::destination(&inst.alias, &inst.file, c.provider.host())).unwrap_or_default();
 
     let Some(prompt_msg) = path.messages.last().filter(|m| m.role == Role::User).cloned() else {
         finish_turn(&page, &store, &mut held, reply, &target, &request, conversation, started, Status::Failed, Some(Coded::new(Code::PiFailed)), String::new(), String::new(), None, None).await;
@@ -157,6 +168,7 @@ async fn run(
     let shell_registry = app.chats.pi.shells();
     let shell_tool = shell::tool_name();
     let mut approved_shells: HashMap<String, shell::ApprovedShell> = HashMap::new();
+    let mut approved_searches: HashMap<String, pi_search::ApprovedSearch> = HashMap::new();
     let mut events = process.events.lock().await;
 
     if *stop.borrow() {
@@ -219,6 +231,7 @@ async fn run(
             stopping = true;
             stop_deadline = Some(Instant::now() + stop_grace);
             approved_shells.clear();
+            approved_searches.clear();
             shell_registry.cancel_conversation(conversation);
             settle_tools(&mut tool_rows, ToolStatus::Stopped, None, &store, reply, &page, &request, conversation, changes).await;
             let _ = tokio::time::timeout(Duration::from_millis(500), begin_stop(&process, &prompt_id)).await;
@@ -348,6 +361,7 @@ async fn run(
                     }
                     let is_change = tool_name == "write" || tool_name == "edit";
                     let is_shell = tool_name == shell_tool;
+                    let is_search = tool_name == tools::WEB_SEARCH;
                     let host_writes = payload["hostWrites"].as_bool().unwrap_or(false);
                     // Remote (UNC/device) read/ls calls never auto-allow and never offer a remembered grant; the raw
                     // path check is only a lexical fallback and never touches the filesystem before the dialog.
@@ -361,6 +375,24 @@ async fn run(
                     }
                     let mut previewed: Option<(TargetInfo, String, bool, bool)> = None;
                     let mut shell_request: Option<shell::ApprovedShell> = None;
+                    let mut search_request: Option<pi_search::ApprovedSearch> = None;
+                    if is_search {
+                        // Search asks in ask and read-only modes and may be remembered for this conversation; full access
+                        // skips the dialog through auto_allowed below. The host keeps the key and runs the search itself.
+                        remember_allowed = !full_access;
+                        let enabled = tools.iter().any(|t| t == &tool_name);
+                        match pi_search::prepare_request(&input, enabled, search_snapshot.is_some()) {
+                            Ok(query) => {
+                                let via_grant = !full_access && app.chats.granted(conversation, &row.server, &row.tool, &search_dest);
+                                search_request = Some(pi_search::ApprovedSearch { call_id: raw_call.clone(), query, via_grant });
+                            }
+                            Err(reason) => {
+                                fail_tool_preflight(changes, &store, &page, &request, conversation, reply, &mut row, &mut tool_rows, &key, &mut custom_fail, reason).await;
+                                answer_confirm(&process, id, false).await;
+                                continue;
+                            }
+                        }
+                    }
                     if is_shell {
                         // Commands are never remembered; full access skips the dialog through auto_allowed below.
                         remember_allowed = false;
@@ -412,8 +444,21 @@ async fn run(
                             }
                         }
                     }
-                    let auto_allowed = (full_access && !remote) || (!remote && !is_shell && app.chats.granted(conversation, &row.server, &row.tool, &pi_destination) && (!is_change || remember_allowed));
+                    let grant_dest = if is_search { &search_dest } else { &pi_destination };
+                    let auto_allowed = (full_access && !remote) || (!remote && !is_shell && app.chats.granted(conversation, &row.server, &row.tool, grant_dest) && (!is_change || remember_allowed));
                     if auto_allowed {
+                        if is_search {
+                            match search_request.as_ref() {
+                                Some(req) => {
+                                    approved_searches.insert(raw_call.clone(), req.clone());
+                                }
+                                None => {
+                                    fail_tool_preflight(changes, &store, &page, &request, conversation, reply, &mut row, &mut tool_rows, &key, &mut custom_fail, "The search request was lost; nothing was searched.".to_string()).await;
+                                    answer_confirm(&process, id, false).await;
+                                    continue;
+                                }
+                            }
+                        }
                         if is_shell {
                             match shell_request.as_ref() {
                                 Some(req) => match shell::validate_workspace(&workspace, &req.destination) {
@@ -485,6 +530,18 @@ async fn run(
                     app.chats.drop_decision(&request, row.seq);
                     match outcome {
                         ConfirmWait::Answer(Some(Decision { allow: true, remember })) => {
+                            if is_search {
+                                match search_request.as_ref() {
+                                    Some(req) => {
+                                        approved_searches.insert(raw_call.clone(), req.clone());
+                                    }
+                                    None => {
+                                        fail_tool_preflight(changes, &store, &page, &request, conversation, reply, &mut row, &mut tool_rows, &key, &mut custom_fail, "The search request was lost; nothing was searched.".to_string()).await;
+                                        answer_confirm(&process, id, false).await;
+                                        continue;
+                                    }
+                                }
+                            }
                             if is_shell {
                                 match shell_request.as_ref() {
                                     Some(req) => match shell::validate_workspace(&workspace, &req.destination) {
@@ -509,7 +566,7 @@ async fn run(
                                     Ok(evicted) => {
                                         emit_evicted(&page, &evicted);
                                         if remember && remember_allowed {
-                                            app.chats.remember_grant(conversation, &row.server, &row.tool, &pi_destination);
+                                            app.chats.remember_grant(conversation, &row.server, &row.tool, grant_dest);
                                         }
                                     }
                                     Err(e) => {
@@ -520,7 +577,7 @@ async fn run(
                                     }
                                 }
                             } else if remember && remember_allowed && !is_shell {
-                                app.chats.remember_grant(conversation, &row.server, &row.tool, &pi_destination);
+                                app.chats.remember_grant(conversation, &row.server, &row.tool, grant_dest);
                             }
                             row.status = ToolStatus::Running;
                             update_tool_row(&store, reply, &row).await;
@@ -567,6 +624,97 @@ async fn run(
                 }
                 let answer = match method {
                     "select" | "editor" => json!({ "type": "extension_ui_response", "id": id, "cancelled": true }),
+                    "input" if value["title"].as_str() == Some(pi_search::RUN_TITLE) => {
+                        let raw = value["placeholder"].as_str().unwrap_or("");
+                        let parsed: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
+                        let call_id = parsed["toolCallId"].as_str().unwrap_or("").to_string();
+                        let query = parsed["query"].as_str().unwrap_or("").to_string();
+                        let approved = approved_searches.remove(&call_id);
+                        let mut failure: Option<(String, String)> = None;
+                        let mut run: Option<(pi_search::ApprovedSearch, search_backend::Config)> = None;
+                        if stopping || *stop.borrow() {
+                            // Mark the running row stopped and answer cancelled; the outer loop performs the stop on the next pass.
+                            if let Some(row) = tool_rows.get_mut(&call_id) {
+                                row.status = ToolStatus::Stopped;
+                                row.result = None;
+                                row.is_error = false;
+                                row.ms = None;
+                                update_tool_row(&store, reply, row).await;
+                                emit_tool(changes, &page, &request, conversation, reply, row);
+                            }
+                            let response = json!({ "type": "extension_ui_response", "id": id, "cancelled": true });
+                            let _ = tokio::time::timeout(Duration::from_millis(500), process.send(response)).await;
+                            continue;
+                        }
+                        match approved {
+                            None => failure = Some(("这次搜索没有在本对话获得允许，没有发出。".to_string(), "A Pi search was not sent: the call was not approved in this conversation".to_string())),
+                            Some(req) => {
+                                if req.call_id != call_id || req.query != query {
+                                    failure = Some(("搜索词与确认时不一致，这次调用没有发出。".to_string(), "A Pi search was not sent: the query did not match what was approved".to_string()));
+                                } else {
+                                    let still_on = match on(&store, move |s| s.tools(conversation)).await {
+                                        Ok(choice) => Ok(choice.search),
+                                        Err(_) => Err(("无法读取本对话的联网搜索设置，这次调用没有发出。".to_string(), "A Pi search was not sent: the conversation tools setting could not be read".to_string())),
+                                    };
+                                    match still_on {
+                                        Err(e) => failure = Some(e),
+                                        Ok(false) => failure = Some(("联网搜索已在本对话关闭，这次调用没有发出。".to_string(), "A Pi search was not sent: web search was turned off in this conversation while the call waited".to_string())),
+                                        Ok(true) if req.via_grant && !app.chats.granted(conversation, "search", tools::WEB_SEARCH, &search_dest) => {
+                                            failure = Some(("本次对话内允许已被撤销，这次调用没有发出。".to_string(), "A Pi search was not sent: the remembered permission was revoked while the call waited".to_string()));
+                                        }
+                                        Ok(true) => {
+                                            let fresh = app.chats.search_config().await;
+                                            match pi_search::check_config(search_snapshot.as_ref(), fresh) {
+                                                Ok(config) => {
+                                                    search_snapshot = Some(config.clone());
+                                                    run = Some((req, config));
+                                                }
+                                                Err(e) => failure = Some(e),
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some((message, log)) = failure {
+                            (page.log)(log);
+                            let response = json!({ "type": "extension_ui_response", "id": id, "value": pi_search::response(&message, true).to_string() });
+                            let _ = tokio::time::timeout(Duration::from_millis(500), process.send(response)).await;
+                            continue;
+                        }
+                        let Some((req, config)) = run else { continue };
+                        let proxy = app.settings().proxy;
+                        let base = app.chats.search_base_hint();
+                        let timeout = app.chats.search_timeout;
+                        let outcome = tokio::select! {
+                            biased;
+                            _ = wait_stop(&mut stop) => None,
+                            res = search_backend::run(&proxy, &config, &req.query, base.as_deref(), timeout) => Some(res),
+                        };
+                        let Some(outcome) = outcome else {
+                            if let Some(row) = tool_rows.get_mut(&call_id) {
+                                row.status = ToolStatus::Stopped;
+                                row.result = None;
+                                row.is_error = false;
+                                row.ms = None;
+                                update_tool_row(&store, reply, row).await;
+                                emit_tool(changes, &page, &request, conversation, reply, row);
+                            }
+                            let response = json!({ "type": "extension_ui_response", "id": id, "cancelled": true });
+                            let _ = tokio::time::timeout(Duration::from_millis(500), process.send(response)).await;
+                            continue;
+                        };
+                        let payload = match outcome {
+                            Ok(text) => pi_search::response(&text, false),
+                            Err(failure) => {
+                                (page.log)(failure.log);
+                                pi_search::response(&failure.message, true)
+                            }
+                        };
+                        let response = json!({ "type": "extension_ui_response", "id": id, "value": payload.to_string() });
+                        let _ = tokio::time::timeout(Duration::from_millis(500), process.send(response)).await;
+                        continue;
+                    }
                     "input" if value["title"].as_str() == Some(shell::RUN_TITLE) => {
                         let raw = value["placeholder"].as_str().unwrap_or("");
                         let parsed: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
@@ -706,7 +854,7 @@ async fn run(
                     let is_error = value["isError"].as_bool().unwrap_or(false);
                     row.status = if is_error { ToolStatus::Failed } else { ToolStatus::Done };
                     let text = tool_result_text(&value["result"]);
-                    row.result = text.map(|t| cap_tool_result(t, row.server == "shell"));
+                    row.result = text.map(|t| cap_tool_result(t, &row.server));
                     row.is_error = is_error;
                     row.ms = value["durationMs"].as_u64().map(|n| n.min(i64::MAX as u64) as i64);
                     update_tool_row(&store, reply, &row).await;
@@ -868,6 +1016,7 @@ async fn run(
     let active_end = if stopped || status == Status::Stopped { ToolStatus::Stopped } else { ToolStatus::Interrupted };
     shell_registry.cancel_conversation(conversation);
     approved_shells.clear();
+    approved_searches.clear();
     settle_tools(&mut tool_rows, active_end, None, &store, reply, &page, &request, conversation, changes).await;
 
     drop(events);
@@ -951,6 +1100,8 @@ fn make_tool_row(seq: i64, round: i64, at: i64, raw_call_id: String, raw_tool: &
     let call_id = tools::legal_label(&raw_call_id, &format!("call_{}_{}", reply.0, seq));
     let (server, tool) = if matches!(raw_tool, "read" | "ls" | "write" | "edit") {
         ("file".to_string(), raw_tool.to_string())
+    } else if raw_tool == tools::WEB_SEARCH {
+        ("search".to_string(), tools::WEB_SEARCH.to_string())
     } else if raw_tool == shell::tool_name() {
         ("shell".to_string(), raw_tool.to_string())
     } else {
@@ -1325,10 +1476,14 @@ fn tool_result_text(result: &Value) -> Option<String> {
     result["text"].as_str().map(str::to_string)
 }
 
-fn cap_tool_result(text: String, is_shell: bool) -> String {
-    // Shell results are already bounded by the host to the tail 2000 lines / 50 KB with a notice; keep that whole result
-    // on the card (the notice adds a little) instead of cutting it again to the head at 32 KB.
-    let max = if is_shell { 64 * 1024 } else { 32 * 1024 };
+fn cap_tool_result(text: String, server: &str) -> String {
+    // Search keeps the same formatted result as ordinary chat (the backend bounds the HTTP body). Shell results are
+    // already bounded by the host to the tail 2000 lines / 50 KB with a notice; keep that whole result on the card
+    // (the notice adds a little) instead of cutting it again to the head at 32 KB.
+    if server == "search" {
+        return text;
+    }
+    let max = if server == "shell" { 64 * 1024 } else { 32 * 1024 };
     if text.len() <= max {
         return text;
     }

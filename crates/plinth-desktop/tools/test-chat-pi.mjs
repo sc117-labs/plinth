@@ -1,6 +1,7 @@
-// Pi Agent mode in the chat page: per-conversation switch (saved through the existing settings command), beta / no-tools
-// notice, optional component download with size, progress and cancel, always-visible working folder, local-only and
-// context >= 8192 entry checks, hidden web search switch, temporary conversation restriction, and bilingual fixed errors.
+// Pi Agent mode in the chat page: per-conversation switch (saved through the existing settings command), beta note,
+// optional component download with size, progress and cancel, always-visible working folder, local-only and
+// context >= 8192 entry checks, shared web search switch and destination line, temporary conversation restriction,
+// and bilingual fixed errors.
 // Run: node --test tools/test-chat-pi.mjs
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -152,7 +153,7 @@ test('the component says its size, downloads only on click, shows progress, canc
   assert.match(part().textContent, /Pi 1\.12\.0 is installed|is installed/i);
   assert.equal(part().querySelector('[data-action="pi-install"]'), null);
   assert.equal($('#chat-send').getAttribute('aria-disabled'), null, 'sending is enabled once installed');
-  assert.equal(part().querySelector('#chat-tools-button'), null, 'the tools button stays hidden in Pi mode');
+  assert.ok($('#chat-part-tools #chat-tools-button'), 'the tools button is available in Pi mode');
 });
 
 test('working folder is always visible in Pi mode, picker chooses it, and Use default clears it back to the managed folder', async () => {
@@ -227,27 +228,31 @@ test('Pi mode refuses a context below 8192, says where to change it, and accepts
   assert.equal($('#chat-send').getAttribute('aria-disabled'), null);
 });
 
-test('Pi mode hides the web search switch and destination line; Chat mode keeps them', async () => {
+test('Pi mode shows the web search switch and destination line from the shared tools menu; Chat mode keeps them', async () => {
   installed();
   fake.search = { provider: 'brave', key: 'BSA-made-up-key-0123456789' };
   Object.assign(tools.lib, { loaded: false, loading: null, error: null, search: { configured: false, provider: null, host: null }, mcp: [] });
   await targets.readService();
-  await h.open([['q', 'a']], { target: TARGET, settings: { mode: 'pi', params: {} }, tools: { search: true, mcp: [] } });
+  await h.open([['q', 'a']], { target: TARGET, settings: { mode: 'pi', params: {}, workspace: 'C:\\Synthetic\\Project Folder' }, tools: { search: true, mcp: [] } });
   await settle();
-  assert.equal(tools.searchOn(S.chat), false);
-  assert.equal($('#chat-tools-button'), null, 'the ordinary tools button is hidden in Pi mode');
-  assert.equal($('#chat-part-dest').textContent.trim(), '', 'no search destination line is shown for Pi');
+  await tools.ensure();
+  await settle();
+  assert.equal(tools.searchOn(S.chat), true);
+  assert.ok($('#chat-part-tools #chat-tools-button'), 'the tools button is shown in Pi mode');
+  assert.match($('#chat-part-dest').textContent, /api\.search\.brave\.com/, 'Pi mode shows where search words go');
+  await act('chat-tools-open');
+  const box = $('#chat-tools');
+  assert.ok(box.querySelector('#chat-tools-search'), 'the web search checkbox is in the Pi tools menu');
+  assert.match(box.textContent, /api\.search\.brave\.com/);
+  assert.match(box.textContent, /Brave Search/);
 
   await switchTo('chat');
   await settle();
-  assert.ok($('#chat-tools-button'), 'the tools switch returns in ordinary Chat');
+  assert.ok($('#chat-tools-button'), 'the tools switch stays in ordinary Chat');
   await tools.ensure();
   await settle();
   assert.equal(tools.searchOn(S.chat), true);
   assert.match($('#chat-part-dest').textContent, /api\.search\.brave\.com/);
-  await tools.ensure();
-  await act('chat-tools-open');
-  assert.ok($('#chat-tools').querySelector('#chat-tools-search'), 'the web search checkbox is back in Chat');
 });
 
 test('switching modes is blocked while a reply is written; changing settings is not', async () => {

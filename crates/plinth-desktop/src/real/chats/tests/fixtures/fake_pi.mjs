@@ -191,11 +191,13 @@ async function onPrompt(cmd) {
       if (aborted) { busy = false; return; }
       send({ type: "tool_execution_start", toolCallId: c.id, toolName: c.name, args: c.arguments });
       const isShell = c.name === shellToolName || c.shell === true;
-      const needsConfirm = c.confirm === true || c.name === "write" || c.name === "edit" || isShell;
+      const isSearch = c.name === "web_search";
+      const needsConfirm = c.confirm === true || c.name === "write" || c.name === "edit" || isShell || isSearch;
       if (needsConfirm) {
         const payload = {
           plinth: "plinth-pi", kind: "tool-confirm", toolCallId: c.id, toolName: c.name, input: c.arguments,
           ...(isShell ? { canRemember: false, shell: c.name } : {}),
+          ...(isSearch ? { canRemember: true } : {}),
           ...(c.inside !== undefined ? { inside: c.inside } : {}),
           ...(c.remote !== undefined ? { remote: c.remote } : {}),
           ...(c.resolved !== undefined ? { resolved: c.resolved } : {}),
@@ -237,6 +239,28 @@ async function onPrompt(cmd) {
         try { parsed = JSON.parse(runResp?.value ?? ""); } catch { parsed = null; }
         if (runResp?.cancelled || !parsed || typeof parsed.text !== "string") {
           resultText = "The host did not return a command result";
+          resultError = true;
+        } else {
+          resultText = parsed.text;
+          resultError = parsed.is_error === true;
+          resultDetails = parsed.details && typeof parsed.details === "object" ? parsed.details : undefined;
+        }
+      } else if (isSearch) {
+        if (c.beforeRunDelayMs) await sleep(c.beforeRunDelayMs);
+        if (c.cancelBeforeRun) {
+          send({ type: "agent_settled", aborted: true });
+          busy = false;
+          return;
+        }
+        const runId = `ui-search-${c.id}`;
+        const runPayload = { toolCallId: c.id, query: c.arguments?.query ?? "" };
+        send({ type: "extension_ui_request", id: runId, method: "input", title: "plinth:web-search-run", placeholder: JSON.stringify(runPayload) });
+        const runResp = await waitConfirm(runId);
+        if (aborted || runResp?.__aborted) { busy = false; return; }
+        let parsed = null;
+        try { parsed = JSON.parse(runResp?.value ?? ""); } catch { parsed = null; }
+        if (runResp?.cancelled || !parsed || typeof parsed.text !== "string") {
+          resultText = "The host did not return a search result";
           resultError = true;
         } else {
           resultText = parsed.text;

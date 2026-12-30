@@ -407,6 +407,18 @@ impl Chats {
         }
     }
 
+    /// Where tests point the search client; production always uses the provider's own host.
+    pub(super) fn search_base_hint(&self) -> Option<String> {
+        #[cfg(test)]
+        {
+            self.search_base.lock().unwrap_or_else(|p| p.into_inner()).clone()
+        }
+        #[cfg(not(test))]
+        {
+            None
+        }
+    }
+
     /// What `chats_tools_get` shows about search: never the key.
     async fn search_state(&self) -> Result<Value, Coded> {
         let config = self.search_config().await;

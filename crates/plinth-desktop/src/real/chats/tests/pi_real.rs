@@ -1258,3 +1258,156 @@ async fn real_pi_v1_12_small_cpu_model_shell_execute_deny_stop() {
     gw.shutdown().await;
     cleanup_llama(llama_job, &mut llama_child);
 }
+
+async fn make_real_search_pi(rig: &Rig, ws: &Path, title: &str) -> (ConversationId, i64) {
+    let settings = Own {
+        system_prompt: Some("You are a test assistant. Use web_search when asked to search.".into()),
+        params: Some(Params { max_tokens: NonZeroU32::new(128), thinking: Some(false), ..Params::default() }),
+        assistant: None,
+        mode: ChatMode::Pi,
+        workspace: Some(ws.to_string_lossy().into_owned()),
+        pi_tools: None,
+        pi_permission: Default::default(),
+    };
+    let c = cmds::create(
+        &rig.app,
+        CreateReq {
+            title: title.into(),
+            target: Some(Pick::Local {}),
+            temporary: false,
+            settings: Some(own_json(&settings)),
+            tools: Some(plinth_chatstore::ToolsChoice { search: true, mcp: vec![] }),
+        },
+    )
+    .await
+    .unwrap();
+    (ConversationId(c["id"].as_i64().unwrap()), c["version"].as_i64().unwrap())
+}
+
+async fn send_real_search_call(server: &Server, query: &str, call_id: &str) {
+    let mut conn = server.next_local().await;
+    let tools: Vec<&Value> = conn.body["tools"].as_array().map(|l| l.iter().collect()).unwrap_or_default();
+    let search = tools.iter().find(|t| t["function"]["name"].as_str() == Some("web_search")).expect("Pi offered web_search to the model");
+    assert_eq!(search["type"], "function");
+    assert_eq!(search["function"]["parameters"]["required"], json!(["query"]));
+    assert_eq!(search["function"]["parameters"]["additionalProperties"], false);
+    let names: Vec<&str> = tools.iter().filter_map(|t| t["function"]["name"].as_str()).collect();
+    assert!(!names.iter().any(|n| matches!(*n, "grep" | "find")), "search helpers stay off: {names:?}");
+    let arguments = serde_json::to_string(&json!({ "query": query })).unwrap();
+    conn.begin().await;
+    conn.say(json!({ "role": "assistant", "content": "" })).await;
+    conn.say(json!({ "tool_calls": [{ "index": 0, "id": call_id, "type": "function", "function": { "name": "web_search", "arguments": arguments } }] })).await;
+    conn.end("tool_calls").await;
+}
+
+fn collect_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_files(&path, out);
+        } else if path.is_file() {
+            out.push(path);
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs official pi.exe (PLINTH_PI_EXE); the model and search sides are local fixed loopback servers"]
+async fn real_pi_v1_12_web_search_allow_and_deny_with_fixed_model_and_local_search() {
+    let exe = PathBuf::from(std::env::var("PLINTH_PI_EXE").expect("PLINTH_PI_EXE"));
+    assert!(exe.is_file(), "missing real pi.exe at {exe:?}");
+    let rig = rig_with(|app| app.instance.lock().unwrap().ctx = 8192);
+    rig.app.chats.set_pi_executable(exe);
+    let ws = rig.dir.path().join("real-search-ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let key = "BSA-real-fake-search-key-0123456789";
+    cmds::tools_save_search(&rig.app, cmds::SaveSearchReq { provider: Some("brave".into()), key: Some(key.into()), clear: false }).await.unwrap();
+    let search = Server::new().await;
+    *rig.app.chats.search_base.lock().unwrap() = Some(format!("http://{}", search.addr));
+    let mut rig = rig;
+
+    // 1. Allow: the real extension asks with the full query, the host runs the search against the local fake service,
+    // returns the formatted result to the real Pi and model, and saves it on the card.
+    let query = "ranked synthetic query 42";
+    let model = Server::new().await;
+    point_real_model(&rig, &model, "real-search-allow").await;
+    let (id, version) = make_real_search_pi(&rig, &ws, "real-search-allow").await;
+    let task = tokio::spawn(async move {
+        answer_props(&model).await;
+        send_real_search_call(&model, query, "call_real_search_allow").await;
+        send_real_final_after_tool_named(&model, "web_search").await;
+    });
+    let t = rig.send(id, None, version, "Search the web for the synthetic ranking.").await;
+    let awaiting = wait_real_tool(&mut rig, "awaiting").await;
+    let call = &awaiting["call"];
+    assert_eq!(call["server"].as_str(), Some("search"), "{call}");
+    assert_eq!(call["tool"], "web_search", "{call}");
+    assert_eq!(call["arguments"], serde_json::to_string(&json!({ "query": query })).unwrap(), "the confirmation has the full query");
+    assert!(!awaiting.to_string().contains(key), "the key never reaches the page event");
+    assert!(call.get("can_remember").is_none() || call["can_remember"] != json!(false), "remember is offered: {call}");
+    search.nobody_comes().await;
+    let request = t["request"].as_str().unwrap().to_string();
+    cmds::decide(&rig.app, DecideReq { id, request, seq: call["seq"].as_i64().unwrap(), allow: true, remember: false }).unwrap();
+    let sc = search.next().await;
+    assert!(sc.head.starts_with("GET /res/v1/web/search?"), "{}", sc.head);
+    let lower = sc.head.to_ascii_lowercase();
+    assert!(lower.contains(&format!("x-subscription-token: {}", key.to_ascii_lowercase())), "{}", sc.head);
+    assert!(sc.head.contains("ranked+synthetic+query+42"), "the query reached the local fake service: {}", sc.head);
+    let answer = json!({ "web": { "results": [{ "title": "Synthetic result 42", "url": "https://example.com/42", "description": "synthetic summary" }] } }).to_string();
+    sc.answer("200 OK", &answer).await;
+    let done = tokio::time::timeout(Duration::from_secs(120), rig.done(&t["request"])).await.expect("allowed real search turn finishes");
+    task.await.unwrap();
+    assert_eq!((&done["status"], &done["error"]), (&json!("done"), &Value::Null), "{done}");
+    let thread = rig.thread(id).await;
+    let reply = thread.last().unwrap();
+    assert!(reply["content"].as_str().unwrap().contains("FINAL:"), "{reply}");
+    let stored = &reply["tools"][0];
+    assert_eq!((stored["server"].as_str(), stored["tool"].as_str(), stored["status"].as_str()), (Some("search"), Some("web_search"), Some("done")));
+    let result = stored["result"].as_str().unwrap();
+    assert!(result.contains("Synthetic result 42") && result.contains("https://example.com/42") && result.contains("synthetic summary"), "{result}");
+    let export = cmds::exported(&rig.app, id, Format::Json).await.unwrap().1;
+    assert!(!export.contains(key), "the key never reaches the export");
+    assert!(!json!(cmds::get(&rig.app, id).await.unwrap()).to_string().contains(key), "the key never reaches the store view");
+    assert!(!rig.log.lock().unwrap().join("\n").contains(key));
+    let mut files = Vec::new();
+    collect_files(&rig.dir.path().join("pi"), &mut files);
+    for path in files {
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            assert!(!text.contains(key), "the isolated Pi files must never hold the key: {}", path.display());
+        }
+    }
+    rig.app.chats.close(Leaving::Quit).await;
+    rig.app.chats.reopen().await;
+    let reopened = cmds::get(&rig.app, id).await.unwrap();
+    let after = &reopened["messages"].as_array().unwrap().last().unwrap()["tools"][0];
+    assert_eq!((after["status"].as_str(), after["result"].as_str()), (Some("done"), Some(result)), "the result survives reopen");
+
+    // 2. Deny: no search request goes out and the card records the denial.
+    let model2 = Server::new().await;
+    point_real_model(&rig, &model2, "real-search-deny").await;
+    let search2 = Server::new().await;
+    *rig.app.chats.search_base.lock().unwrap() = Some(format!("http://{}", search2.addr));
+    let (id2, version2) = make_real_search_pi(&rig, &ws, "real-search-deny").await;
+    let task2 = tokio::spawn(async move {
+        answer_props(&model2).await;
+        send_real_search_call(&model2, "denied query 99", "call_real_search_deny").await;
+    });
+    let t2 = rig.send(id2, None, version2, "Search but I will deny it.").await;
+    let awaiting2 = wait_real_tool(&mut rig, "awaiting").await;
+    let call2 = &awaiting2["call"];
+    assert_eq!(call2["arguments"], serde_json::to_string(&json!({ "query": "denied query 99" })).unwrap());
+    let request2 = t2["request"].as_str().unwrap().to_string();
+    cmds::decide(&rig.app, DecideReq { id: id2, request: request2, seq: call2["seq"].as_i64().unwrap(), allow: false, remember: false }).unwrap();
+    let done2 = tokio::time::timeout(Duration::from_secs(120), rig.done(&t2["request"])).await.expect("denied real search turn settles");
+    task2.await.unwrap();
+    assert_eq!(done2["error"], Value::Null, "{done2}");
+    search2.nobody_comes().await;
+    let thread2 = rig.thread(id2).await;
+    let reply2 = thread2.last().unwrap();
+    let stored2 = &reply2["tools"][0];
+    assert_eq!((stored2["status"].as_str(), stored2["is_error"].as_bool()), (Some("denied"), Some(true)), "{stored2}");
+    assert!(!reply2["content"].as_str().unwrap_or("").contains("Synthetic result"), "{reply2}");
+    assert_eq!(cmds::get(&rig.app, id2).await.unwrap()["grants"], json!([]));
+    rig.app.chats.close(Leaving::Quit).await;
+}

@@ -24,7 +24,7 @@ function readConfig() {
     const shellRaw = parsed.shell && typeof parsed.shell === "object" && !Array.isArray(parsed.shell) ? parsed.shell : null;
     const shellName = shellRaw && typeof shellRaw.name === "string" && /^(powershell|bash)$/.test(shellRaw.name) ? shellRaw.name : null;
     const enabled = Array.isArray(parsed.enabled)
-      ? parsed.enabled.filter((n) => n === "read" || n === "ls" || n === "write" || n === "edit" || (shellName !== null && n === shellName))
+      ? parsed.enabled.filter((n) => n === "read" || n === "ls" || n === "write" || n === "edit" || n === "web_search" || (shellName !== null && n === shellName))
       : [];
     let shell = null;
     if (shellName !== null && shellRaw) {
@@ -298,7 +298,9 @@ export default function plinthPiTools(pi) {
   const block = (reason, terminate = true) => ({ block: true, reason, terminate });
   let writesOverridden = false;
   let shellRegistered = false;
+  let searchRegistered = false;
   const shellTool = config.shell && enabled.has(config.shell.name) ? config.shell : null;
+  const searchTool = enabled.has("web_search");
 
   pi.on("session_start", async (event, ctx) => reportContext(event, ctx));
   pi.on("before_agent_start", async (event, ctx) => reportContext(event, ctx));
@@ -432,6 +434,56 @@ export default function plinthPiTools(pi) {
     }
   }
 
+  // The host performs every search with the saved search service; this process never receives the key. The tool asks
+  // the host for confirmation (or uses the host's remembered allow / full access), then asks the host through the RPC
+  // input channel to run the approved query and return the same formatted result as ordinary chat. If registration
+  // fails, tool_call blocks web_search below.
+  if (searchTool && typeof pi.registerTool === "function") {
+    const searchSchema = {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "The search words / 搜索词" },
+      },
+      required: ["query"],
+      additionalProperties: false,
+    };
+    try {
+      pi.registerTool({
+        name: "web_search",
+        label: "web_search",
+        description: "Search the web for current information. Returns page titles, links and summaries; cite the sources in the answer. 返回网页搜索摘要，回答时给出来源。",
+        parameters: searchSchema,
+        async execute(toolCallId, params, _signal, _onUpdate, ctx) {
+          const payload = {
+            toolCallId: typeof toolCallId === "string" ? toolCallId : "",
+            query: typeof params?.query === "string" ? params.query : "",
+          };
+          let raw;
+          try {
+            raw = await ctx.ui.input("plinth:web-search-run", JSON.stringify(payload));
+          } catch {
+            raw = undefined;
+          }
+          if (typeof raw !== "string" || !raw) {
+            return { content: [{ type: "text", text: "The host did not return a search result; nothing was sent." }], details: {}, isError: true };
+          }
+          let parsed;
+          try {
+            parsed = JSON.parse(raw);
+          } catch {
+            return { content: [{ type: "text", text: "The host returned an unreadable search result." }], details: {}, isError: true };
+          }
+          const text = typeof parsed?.text === "string" ? parsed.text : "The host returned no search result.";
+          const details = parsed?.details && typeof parsed.details === "object" && !Array.isArray(parsed.details) ? parsed.details : {};
+          return { content: [{ type: "text", text }], details, isError: parsed?.is_error === true };
+        },
+      });
+      searchRegistered = true;
+    } catch {
+      searchRegistered = false;
+    }
+  }
+
   function reportContext(event, ctx) {
     try {
       const options = event?.systemPromptOptions ?? (typeof ctx.getSystemPromptOptions === "function" ? ctx.getSystemPromptOptions() : null);
@@ -491,6 +543,35 @@ export default function plinthPiTools(pi) {
       const reason = `Tool "${name}" is blocked because the host-brokered write/edit tools could not be registered`;
       notifyHost(ctx, { kind: "tool-decision", toolCallId: callId, action: "block", reason });
       return block(reason);
+    }
+    if (name === "web_search") {
+      if (!searchRegistered) {
+        const reason = `Tool "${name}" is blocked because its host-brokered override could not be registered; Pi never searches by itself`;
+        notifyHost(ctx, { kind: "tool-decision", toolCallId: callId, action: "block", reason });
+        return block(reason);
+      }
+      const input = event?.input && typeof event.input === "object" && !Array.isArray(event.input) ? event.input : {};
+      if (typeof input.query !== "string" || !input.query.trim() || input.query.includes("\0")) {
+        const reason = `Invalid query for tool "${name}"`;
+        notifyHost(ctx, { kind: "tool-decision", toolCallId: callId, action: "block", reason });
+        return block(reason);
+      }
+      const payload = {
+        plinth: NOTIFY_KIND,
+        kind: "tool-confirm",
+        toolCallId: callId,
+        toolName: name,
+        input: { query: input.query },
+        canRemember: true,
+      };
+      let confirmed = false;
+      try {
+        confirmed = await ctx.ui.confirm("plinth:tool-confirm", JSON.stringify(payload), { blockedKind: "permission" });
+      } catch {
+        confirmed = false;
+      }
+      if (confirmed === true) return undefined;
+      return block("User did not allow this tool call.");
     }
     if (shellTool && name === shellTool.name) {
       if (!shellRegistered) {
@@ -594,9 +675,10 @@ export default function plinthPiTools(pi) {
   });
 
   pi.on("tool_result", async (event) => {
-    // The host already bounded the command result to the tail 2000 lines / 50 KB with its own notice; do not cut it
-    // again to the 20 KB head used for other tools.
+    // The host already bounded the command result to the tail 2000 lines / 50 KB with its own notice, and search
+    // results keep the same formatted shape as ordinary chat; do not cut them again to the 20 KB head of other tools.
     if (shellTool && event?.toolName === shellTool.name) return undefined;
+    if (searchTool && event?.toolName === "web_search") return undefined;
     const content = Array.isArray(event?.content) ? event.content : [];
     const textBlocks = content.filter((b) => b && b.type === "text");
     if (!textBlocks.length) return undefined;
