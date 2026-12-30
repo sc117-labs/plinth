@@ -481,21 +481,23 @@ async function startFlow(root) {
   const inputMode = videoMode === 'none' ? 'audio' : 'omni';
   live.state = { ...initialState(), inputMode, status: 'starting' };
   live.state.error = null;
-  live.capture = new LiveCapture({
+  const capture = new LiveCapture({
     onUnit: (unit) => { void onAudioUnit(unit, token); },
     onError: (err) => {
-      if (!live || live.token !== token) return;
+      if (!live || live.token !== token || live.capture !== capture) return;
       live.lastError = String(err?.message || err);
       live.state.error = { detail: live.lastError };
       if (err?.code === 'screen_ended') void stopFlow(root);
       refresh(root);
     },
   });
+  live.capture = capture;
   refresh(root);
   try {
-    await live.capture.start({ videoMode });
+    await capture.start({ videoMode });
   } catch (e) {
-    if (live?.token === token) {
+    capture.stop();
+    if (live?.token === token && live.capture === capture) {
       live.starting = false;
       live.state.status = 'error';
       live.lastError = null;
@@ -504,17 +506,17 @@ async function startFlow(root) {
     }
     return;
   }
-  if (!live || live.token !== token) { live?.capture?.stop(); return; }
+  if (!live || live.token !== token || live.capture !== capture) { capture.stop(); return; }
   live.activeRequest = true;
   try { live.playback?.prepare?.(); } catch { /* later play reports */ }
   refresh(root);
   try {
     await api.liveStart(inputMode, collectParams(root));
   } catch (e) {
-    if (!live || live.token !== token) return;
+    if (!live || live.token !== token) { capture.stop(); return; }
     live.starting = false;
     live.activeRequest = false;
-    try { live.capture?.stop(); } catch { /* already stopped */ }
+    try { capture.stop(); } catch { /* already stopped */ }
     live.state.status = 'error';
     live.state.error = { code: e?.code || 'live_start_failed', params: e?.params || { detail: e?.message || String(e) } };
     live.lastError = null;
@@ -532,7 +534,9 @@ async function stopFlow(root) {
   live.token += 1;
   live.starting = false;
   live.activeRequest = false;
-  try { live.capture?.stop(); } catch { /* already stopped */ }
+  const cap = live.capture;
+  live.capture = null;
+  try { cap?.stop(); } catch { /* already stopped */ }
   try { live.playback?.clear(); } catch { /* already gone */ }
   live.state.status = 'stopping';
   live.state.confirms = [];

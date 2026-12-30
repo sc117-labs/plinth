@@ -17,7 +17,7 @@ import {
   rms,
 } from '../ui/js/live/protocol.js';
 import { createLivePlayback } from '../ui/js/live/playback.js';
-import { Pcm16kAccumulator, resampleLinear } from '../ui/js/live/capture.js';
+import { LiveCapture, Pcm16kAccumulator, resampleLinear } from '../ui/js/live/capture.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const desktop = path.join(here, '..');
@@ -109,6 +109,186 @@ test('capture accumulator emits 1 s 16 kHz units and resamples source rates', ()
   assert.equal(down.length, 16000);
   assert.equal(down[100], 0.25);
   assert.equal(rms(new Float32Array([0, 0, 0])), 0);
+});
+
+const deferred = () => {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+};
+
+function fakeStream(label) {
+  const track = { label, stopCalls: 0, ended: false, stop() { this.stopCalls += 1; this.ended = true; } };
+  return { label, tracks: [track], getTracks() { return this.tracks; }, getVideoTracks() { return this.tracks; } };
+}
+
+function fakeMediaContext() {
+  return {
+    sampleRate: 16000, state: 'running', destination: {}, closed: 0,
+    createMediaStreamSource() { return { connect() {}, disconnect() {} }; },
+    createScriptProcessor() { return { connect() {}, disconnect() {}, onaudioprocess: null }; },
+    createGain() { return { gain: { value: 1 }, connect() {}, disconnect() {} }; },
+    resume() { return Promise.resolve(); },
+    close() { return Promise.resolve(); },
+  };
+}
+
+function fakeDom() {
+  return {
+    body: { appendChild() {} },
+    createElement(tag) {
+      if (tag === 'video') {
+        return { muted: false, playsInline: false, srcObject: null, style: {}, videoWidth: 640, videoHeight: 360, play() { return Promise.resolve(); }, remove() {} };
+      }
+      return { width: 0, height: 0, getContext() { return { drawImage() {} }; }, toBlob(cb) { cb(null); } };
+    },
+  };
+}
+
+test('capture cancels pending mic/camera/screen permission and stops late tracks', async () => {
+  {
+    const mic = deferred();
+    const cap = new LiveCapture({ mediaDevices: { getUserMedia: () => mic.promise }, createAudioContext: fakeMediaContext });
+    const p = cap.start({ videoMode: 'none' });
+    cap.stop();
+    const late = fakeStream('mic-late');
+    mic.resolve(late);
+    assert.equal(await p, false);
+    assert.equal(late.tracks[0].stopCalls, 1);
+    assert.equal(cap.active, false);
+    assert.equal(cap.micReady, false);
+    assert.equal(cap.streams.length, 0);
+  }
+  {
+    const cam = deferred();
+    const mic = fakeStream('mic');
+    let calls = 0;
+    const mediaDevices = {
+      getUserMedia(req) { calls += 1; return req.video ? cam.promise : Promise.resolve(mic); },
+    };
+    const cap = new LiveCapture({ mediaDevices, createAudioContext: fakeMediaContext });
+    const p = cap.start({ videoMode: 'camera' });
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    assert.equal(calls, 2);
+    cap.stop();
+    const lateCam = fakeStream('cam-late');
+    cam.resolve(lateCam);
+    assert.equal(await p, false);
+    assert.equal(mic.tracks[0].stopCalls, 1);
+    assert.equal(lateCam.tracks[0].stopCalls, 1);
+    assert.equal(cap.active, false);
+    assert.equal(cap.streams.length, 0);
+  }
+  {
+    const screen = deferred();
+    const mic = fakeStream('mic-screen');
+    let displays = 0;
+    const mediaDevices = {
+      getUserMedia: () => Promise.resolve(mic),
+      getDisplayMedia() { displays += 1; return screen.promise; },
+    };
+    const cap = new LiveCapture({ mediaDevices, createAudioContext: fakeMediaContext });
+    const p = cap.start({ videoMode: 'screen' });
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    assert.equal(displays, 1);
+    cap.stop();
+    const lateScreen = fakeStream('screen-late');
+    screen.resolve(lateScreen);
+    assert.equal(await p, false);
+    assert.equal(mic.tracks[0].stopCalls, 1);
+    assert.equal(lateScreen.tracks[0].stopCalls, 1);
+    assert.equal(cap.active, false);
+    assert.equal(cap.streams.length, 0);
+  }
+});
+
+test('a late old permission never attaches to a newer session and leaves its tracks alone', async () => {
+  {
+    const oldMic = deferred();
+    const newMic = fakeStream('new-mic');
+    const newCam = fakeStream('new-cam');
+    let call = 0;
+    const mediaDevices = {
+      getUserMedia(req) {
+        call += 1;
+        if (call === 1) return oldMic.promise;
+        return Promise.resolve(req.video ? newCam : newMic);
+      },
+    };
+    const cap = new LiveCapture({ mediaDevices, createAudioContext: fakeMediaContext, createElement: fakeDom().createElement });
+    const oldStart = cap.start({ videoMode: 'none' });
+    cap.stop();
+    const newStart = cap.start({ videoMode: 'camera' });
+    assert.equal(await newStart, true);
+    assert.equal(cap.active, true);
+    assert.equal(cap.videoMode, 'camera');
+    const lateOld = fakeStream('old-mic');
+    oldMic.resolve(lateOld);
+    assert.equal(await oldStart, false);
+    assert.equal(lateOld.tracks[0].stopCalls, 1, 'the late old stream is stopped immediately');
+    assert.equal(newMic.tracks[0].stopCalls, 0, 'the new session microphone stays open');
+    assert.equal(newCam.tracks[0].stopCalls, 0, 'the new session camera stays open');
+    assert.equal(cap.streams.length, 2);
+    assert.equal(cap.active, true);
+    cap.stop();
+    assert.equal(newMic.tracks[0].stopCalls, 1);
+    assert.equal(newCam.tracks[0].stopCalls, 1);
+  }
+  {
+    const oldMic = fakeStream('old-mic-screen');
+    const oldScreen = deferred();
+    const newMic2 = fakeStream('new-mic-screen');
+    const newScreen = fakeStream('new-screen');
+    let micCalls = 0;
+    let displayCalls = 0;
+    const mediaDevices = {
+      getUserMedia() { micCalls += 1; return Promise.resolve(micCalls === 1 ? oldMic : newMic2); },
+      getDisplayMedia() { displayCalls += 1; return displayCalls === 1 ? oldScreen.promise : Promise.resolve(newScreen); },
+    };
+    const cap = new LiveCapture({ mediaDevices, createAudioContext: fakeMediaContext, createElement: fakeDom().createElement });
+    const oldStart = cap.start({ videoMode: 'screen' });
+    await new Promise((r) => setImmediate(r));
+    await new Promise((r) => setImmediate(r));
+    assert.equal(displayCalls, 1);
+    cap.stop();
+    assert.equal(oldMic.tracks[0].stopCalls, 1);
+    const newStart = cap.start({ videoMode: 'screen' });
+    assert.equal(await newStart, true);
+    assert.equal(cap.active, true);
+    assert.equal(cap.streams.length, 2);
+    const lateOldScreen = fakeStream('old-screen-late');
+    oldScreen.resolve(lateOldScreen);
+    assert.equal(await oldStart, false);
+    assert.equal(lateOldScreen.tracks[0].stopCalls, 1, 'the late old screen stream is stopped immediately');
+    assert.equal(newScreen.tracks[0].stopCalls, 0);
+    assert.equal(newMic2.tracks[0].stopCalls, 0);
+    assert.equal(cap.active, true);
+    assert.deepEqual(cap.streams, [newMic2, newScreen]);
+    cap.stop();
+    assert.equal(newScreen.tracks[0].stopCalls, 1);
+    assert.equal(newMic2.tracks[0].stopCalls, 1);
+  }
+});
+
+test('playback clear during a pending AudioContext resume never starts the old chunk', async () => {
+  const resume = deferred();
+  let sources = 0;
+  const fakeCtx = {
+    state: 'suspended', sampleRate: 24000, currentTime: 1, destination: {},
+    resume: () => resume.promise,
+    close: () => Promise.resolve(),
+    createBuffer(channels, length, rate) { return { duration: length / rate, copyToChannel() {} }; },
+    createBufferSource() { sources += 1; return { connect() {}, disconnect() {}, stop() {}, start() {} }; },
+  };
+  const playback = createLivePlayback({ createContext: class { constructor() { return fakeCtx; } } });
+  const pending = playback.enqueue(new Float32Array(24000));
+  playback.clear();
+  resume.resolve();
+  assert.equal(await pending, false);
+  assert.equal(sources, 0, 'cleared chunk never creates a source');
+  assert.equal(playback.playing, false);
 });
 
 test('confirm cards are only resolved by a click event and expire on barge-in', () => {
@@ -227,6 +407,10 @@ test('Live wiring keeps WS in Rust, devices closed until Start, and CSP unchange
   assert.match(screen, /data-action="live-start"/);
   assert.match(screen, /data-action="live-stop"/);
   assert.match(screen, /data-action="live-interrupt"/);
+  assert.match(screen, /const capture = new LiveCapture/);
+  assert.match(screen, /live\.capture = capture/);
+  assert.match(screen, /await capture\.start\(\{ videoMode \}\)/);
+  assert.match(screen, /live\.capture !== capture\) \{ capture\.stop\(\)/);
   assert.match(screen, /live\.confirm_voice_not_enough/);
   for (const file of ['js/screens/live.js', 'js/live/protocol.js', 'js/live/playback.js', 'js/live/capture.js']) {
     const src = readFileSync(path.join(ui, file), 'utf8');

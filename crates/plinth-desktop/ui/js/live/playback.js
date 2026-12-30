@@ -1,11 +1,14 @@
 // Queued in-memory Web Audio playback of 24 kHz float32 PCM chunks from the local engine.
 // No media element or blob URL is created; the production CSP needs no media-src exception.
 // `clear()` stops every queued/playing source at once, which is the audio half of a barge-in.
+// Every enqueue also carries an epoch: a clear()/destroy() while resume() or the decoder promise is
+// pending makes that late enqueue return false so old audio can never start after a barge-in.
 
 export function createLivePlayback({ createContext, sampleRate = 24000 } = {}) {
   let context = null;
   let nextTime = 0;
   let destroyed = false;
+  let epoch = 0;
   const sources = new Set();
 
   const ensureContext = () => {
@@ -42,8 +45,15 @@ export function createLivePlayback({ createContext, sampleRate = 24000 } = {}) {
       if (destroyed) throw new Error('The Live player was destroyed');
       if (!samples || !samples.length) return false;
       const ctx = ensureContext();
-      if (ctx.state === 'suspended') await ctx.resume?.();
-      if (destroyed) return false;
+      const mine = epoch;
+      if (ctx.state === 'suspended') {
+        try { await ctx.resume?.(); } catch (error) {
+          if (destroyed || epoch !== mine) return false;
+          throw error;
+        }
+      }
+      // A barge-in (clear) or destroy can happen while resume() is pending; never start the old chunk.
+      if (destroyed || epoch !== mine || context !== ctx) return false;
       const buffer = ctx.createBuffer(1, samples.length, sampleRate);
       buffer.copyToChannel(samples, 0);
       const source = ctx.createBufferSource();
@@ -63,6 +73,7 @@ export function createLivePlayback({ createContext, sampleRate = 24000 } = {}) {
     },
 
     clear() {
+      epoch += 1;
       for (const source of [...sources]) drop(source);
       sources.clear();
       nextTime = 0;
@@ -76,7 +87,10 @@ export function createLivePlayback({ createContext, sampleRate = 24000 } = {}) {
     destroy() {
       if (destroyed) return;
       destroyed = true;
-      this.clear();
+      epoch += 1;
+      for (const source of [...sources]) drop(source);
+      sources.clear();
+      nextTime = 0;
       const ctx = context;
       context = null;
       if (ctx) {
