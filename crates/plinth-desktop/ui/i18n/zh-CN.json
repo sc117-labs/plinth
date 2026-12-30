@@ -581,6 +581,7 @@
   "engines.engine_objects": "引擎列表",
   "engines.eyebrow": "运行引擎",
   "engines.intro": "引擎是运行模型文件的程序。这里管理安装、版本、引擎文件夹和这台电脑找到的现有构建；与当前模型的兼容性会在卡片上标明",
+  "engines.llama_guide": "选好 GGUF 模型后在准备页开始准备：准备页会列出引擎大小，大额下载会先确认；本机有可用构建时直接复用，否则自动下载匹配的 llama.cpp 构建。也可以在下方“引擎文件夹”里扫描已有引擎目录",
   "engines.build_active": "当前活动",
   "engines.build_previous": "上一版",
   "engines.installed_builds_incomplete": "部分构建条目不完整，未在列表中显示；请运行 <code>plinth engine list</code> 查看完整列表",

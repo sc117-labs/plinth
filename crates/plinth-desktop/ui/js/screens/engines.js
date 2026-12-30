@@ -85,9 +85,14 @@ function engineRows() {
     const native = gguf ? msgText(nativePackMessage(e.native_pack)) : '';
     const busy = S.engineTask?.engine === id && installing;
     const canInstall = !e.installed && id !== 'llama_cpp' && id !== 'ninfer' && id !== 'kvmem';
+    // llama.cpp is not direct-installed here: its guide points to Prepare (when the current model runs on it) or to
+    // choosing a model, and to scanning existing engine folders below. Installed llama.cpp shows no guide.
+    const llamaGuide = id === 'llama_cpp' && !e.installed;
+    const llamaOnCurrent = !!cur && cur.engine === 'llama_cpp';
     const plan = installPlanLine(e);
     const detail = [
       e.note ? `<p class="t-meta">${esc(msgText(e.note))}</p>` : '',
+      llamaGuide ? `<p class="t-meta eng-llama-guide-detail">${t('engines.llama_guide')}</p>` : '',
       ramNote || e.ram_note ? `<p class="t-meta">${ramNote}${e.ram_note ? ` · ${esc(msgText(e.ram_note))}` : ''}</p>` : '',
       why ? `<p class="t-meta">${esc(why)}</p>` : '',
       o ? `<p class="t-meta"><b>${esc(t('studio.why_this_engine'))}</b> · ${esc(msgText(o.reason))}</p>` : '',
@@ -113,6 +118,7 @@ function engineRows() {
         </span>
       </span>
       ${busy ? '' : canInstall ? `<span class="eng-install">${plan ? `<span class="eng-plan-line">${plan}</span><span class="t-meta eng-unpacked-note">${esc(t('prepare.engine_install_unpacked_note'))}</span>` : ''}<button class="btn btn-outline sm" type="button" data-action="eng-install" data-eng="${id}" ${installing ? 'aria-disabled="true"' : ''}>${ico('download', true)}${t('studio.install')}</button></span>` : ''}
+      ${llamaGuide ? `<div class="notice eng-llama-guide">${ico('info')}<div class="grow"><p class="t-meta">${t('engines.llama_guide')}</p></div>${llamaOnCurrent ? `<button class="btn btn-outline sm" type="button" data-action="goto" data-to="prepare">${ico('prepare', true)}${t('engines.pointer.open_prepare')}</button>` : `<button class="btn btn-outline sm" type="button" data-action="choose-file">${ico('discover', true)}${t('common.choose_a_model')}</button>`}</div>` : ''}
       ${busy ? installProgress(e) : ''}
       ${warning}
       ${detail ? `<details class="eng-more" data-keep="eng-${id}"${H.open.has(`keep:eng-${id}`) ? ' open' : ''}><summary class="t-meta">${t('hub.details')}</summary><div class="eng-detail">${detail}</div></details>` : ''}

@@ -104,6 +104,14 @@ function setup() {
 
 /** The card markup with the disclosures taken out: what a person sees without opening Details. */
 const visiblePart = (html) => html.replace(/<details[\s\S]*?<\/details>/g, '');
+/** One engine card from the rendered list, so a test never mistakes the current-engine hero's button for the card's. */
+const cardOf = (html, id) => {
+  const at = html.indexOf(`data-eng="${id}"`);
+  if (at < 0) return '';
+  const start = html.lastIndexOf('<div class="row eng-card', at);
+  const next = html.indexOf('<div class="row eng-card', at + 1);
+  return html.slice(start, next < 0 ? html.length : next);
+};
 
 test('one card per engine: the name, state and one summary line; the note and the reason are behind Details', () => {
   setup();
@@ -129,6 +137,104 @@ test('an uninstalled engine has its own install button and one plan line; instal
   const html = viewEl.innerHTML;
   assert.equal((html.match(/data-action="eng-install"/g) || []).length, 1, 'only the uninstalled engine offers Install');
   assert.match(visiblePart(html), /2 个安装包 · 2\.41 GB/, 'the plan is one line: package count and size');
+});
+
+test('llama.cpp not installed shows the bilingual guide on the card and in Details, with the current model next step (#767)', () => {
+  for (const language of ['zh-CN', 'en']) {
+    i18n.setLanguage(language);
+    setup();
+    S.engines = [{ ...ENGINE, installed: false }, STRATA, POLY];
+    S.current = { repo: REPO, file: FILE, engine: 'llama_cpp' };
+    engines.render();
+    const html = viewEl.innerHTML;
+    const card = cardOf(html, 'llama_cpp');
+    const visible = visiblePart(card);
+    const guide = t('engines.llama_guide');
+    assert.match(guide, /GGUF/, `${language}: guide names the model kind`);
+    assert.ok(visible.includes(guide), `${language}: guide is visible on the card without opening Details`);
+    assert.equal(card.split(guide).length - 1, 2, `${language}: guide is also inside the opened Details disclosure`);
+    assert.match(visible, /<button[^>]*data-action="goto" data-to="prepare"/, `${language}: a current llama.cpp model offers Prepare`);
+    assert.ok(visible.includes(t('engines.pointer.open_prepare')), `${language}: the Prepare button is labelled`);
+    assert.doesNotMatch(visible, /data-action="choose-file"/, `${language}: no model-pick entry when the current model already runs on llama.cpp`);
+    assert.doesNotMatch(card, /data-action="eng-install"/, `${language}: the Engines page still offers no direct llama.cpp install`);
+
+    setup();
+    S.engines = [{ ...ENGINE, installed: false }, STRATA, POLY];
+    S.current = null;
+    engines.render();
+    const noModel = visiblePart(cardOf(viewEl.innerHTML, 'llama_cpp'));
+    assert.ok(noModel.includes(guide), `${language}: guide stays on the card with no current model`);
+    assert.match(noModel, /<button[^>]*data-action="choose-file"/, `${language}: no current model goes to choosing one`);
+    assert.ok(noModel.includes(t('common.choose_a_model')), `${language}: the model entry is labelled`);
+    assert.doesNotMatch(noModel, /data-to="prepare"/, `${language}: no Prepare entry without a current llama.cpp model`);
+
+    // The default setup has a current Strata model: llama.cpp is not the engine of this model.
+    setup();
+    S.engines = [{ ...ENGINE, installed: false }, STRATA, POLY];
+    engines.render();
+    const otherModel = visiblePart(cardOf(viewEl.innerHTML, 'llama_cpp'));
+    assert.ok(otherModel.includes(guide), `${language}: guide stays when the current model uses another engine`);
+    assert.match(otherModel, /<button[^>]*data-action="choose-file"/, `${language}: another engine's model goes to choosing one`);
+    assert.doesNotMatch(otherModel, /data-to="prepare"/, `${language}: no Prepare entry for another engine's model`);
+  }
+  i18n.setLanguage('zh-CN');
+});
+
+test('llama.cpp installed hides the guide in both languages and keeps its usual card (#767)', () => {
+  for (const language of ['zh-CN', 'en']) {
+    i18n.setLanguage(language);
+    for (const current of [
+      { repo: REPO, file: FILE, engine: 'llama_cpp' },
+      { repo: REPO, file: FILE, engine: 'strata' },
+      null,
+    ]) {
+      setup();
+      S.current = current;
+      engines.render();
+      const card = cardOf(viewEl.innerHTML, 'llama_cpp');
+      assert.ok(!card.includes(t('engines.llama_guide')), `${language}: installed llama.cpp shows no guide (current=${current?.engine || 'none'})`);
+      assert.doesNotMatch(card, /eng-llama-guide|data-to="prepare"|data-action="choose-file"/, `${language}: installed llama.cpp shows no guide actions`);
+      assert.doesNotMatch(card, /data-action="eng-install"/, `${language}: installed llama.cpp offers no install`);
+    }
+  }
+  i18n.setLanguage('zh-CN');
+});
+
+test('llama.cpp guide leaves other engine install buttons and the installing state unchanged (#767)', () => {
+  setup();
+  S.engines = [{ ...ENGINE, installed: false }, STRATA, POLY];
+  engines.render();
+  let html = viewEl.innerHTML;
+  assert.equal((html.match(/data-action="eng-install"/g) || []).length, 1, 'PolyStrata keeps its install button');
+  assert.match(cardOf(html, 'polystrata'), /data-action="eng-install" data-eng="polystrata"/);
+  assert.doesNotMatch(cardOf(html, 'llama_cpp'), /data-action="eng-install"/);
+
+  S.engineTask = { engine: 'polystrata', state: 'running', pct: 0.42, message: null };
+  engines.render();
+  html = viewEl.innerHTML;
+  assert.equal((html.match(/data-action="eng-install"/g) || []).length, 0, 'the running engine replaces only its own button');
+  const poly = cardOf(html, 'polystrata');
+  assert.match(poly, /class="eng-progress"/);
+  assert.match(poly, /id="eng-bar-polystrata"/, 'installing shows the existing progress bar');
+  assert.ok(poly.includes('42%') || poly.includes('>42<') || /aria-valuenow="42"/.test(poly), 'progress stays at 42%');
+  assert.ok(!poly.includes('data-action="eng-install"'), 'no install button for the busy engine');
+  const llama = cardOf(html, 'llama_cpp');
+  assert.ok(llama.includes(t('engines.llama_guide')), 'the guide is untouched while another engine installs');
+  assert.match(visiblePart(llama), /data-action="choose-file"/, 'the guide action is unchanged while another engine installs');
+  assert.ok(!cardOf(html, 'strata').includes('eng-progress'), 'other engines are not marked as installing');
+});
+
+test('llama.cpp guide copy matches the real Prepare and folder-scan flow in both languages (#767)', () => {
+  for (const [lang, cat] of [['zh-CN', zh], ['en', en]]) {
+    const text = cat['engines.llama_guide'];
+    assert.ok(text && text.includes('GGUF'), `${lang}: names GGUF`);
+    assert.match(text, lang === 'zh-CN' ? /准备页/ : /Prepare page/, `${lang}: points to Prepare`);
+    assert.match(text, lang === 'zh-CN' ? /引擎文件夹|引擎目录/ : /engine folders/, `${lang}: points to the engine folders`);
+    assert.match(text, lang === 'zh-CN' ? /自动下载/ : /downloads .* automatically/, `${lang}: says the build is downloaded automatically`);
+    assert.match(text, lang === 'zh-CN' ? /大额下载会先确认/ : /large downloads ask you to confirm/i, `${lang}: confirmation is conditioned on a large download`);
+    assert.doesNotMatch(text, lang === 'zh-CN' ? /在准备页确认安装|确认安装后/ : /confirm the install on Prepare/i, `${lang}: never promises an engine-only confirmation step`);
+    if (lang === 'zh-CN') assert.ok(!text.endsWith('。'), `${lang}: no sentence-final full stop in Chinese`);
+  }
 });
 
 test('the summaries stay one-liners in both languages; the notes keep the verified facts', () => {
