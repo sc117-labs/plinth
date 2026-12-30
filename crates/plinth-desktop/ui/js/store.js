@@ -169,9 +169,11 @@ export async function refresh(parts = ['instance', 'gateway', 'library', 'engine
         S.current = withPackEngine(saved);
         if (saved && S.current !== saved) {
           S.settings.current_model = S.current;
-          // Until hardware has come back with the backend's reader, keep the correction in memory only:
-          // a settings-first boot must not persist a guess (and must not overwrite an Ada pack selection).
-          if (backendBasaltEngine()) {
+          // Only a .basalt correction needs the backend's card hint and waits for hardware. The fixed
+          // readers (.strata/.ninfer) must still be persisted when settings arrive first; otherwise the
+          // correction would live only in memory and never reach the saved selection.
+          const needsHardware = /\.basalt$/i.test(String(saved.file || ''));
+          if (!needsHardware || backendBasaltEngine()) {
             try { await api.setSettings({ current_model: S.current }); } catch { /* corrected in memory; next selection saves it */ }
           }
         }

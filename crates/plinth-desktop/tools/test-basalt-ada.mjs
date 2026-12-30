@@ -276,6 +276,40 @@ test('settings arriving before hardware neither rewrite nor save a pack selectio
   assert.ok(!apiCalls.some(([c]) => c === 'settings_set'));
 });
 
+test('.strata and .ninfer reader fixes persist in settings-first and hardware-first order', async () => {
+  const hw = {
+    native_basalt_engine: 'basalt',
+    gpus: [{ name: 'RTX 5070 Ti', vendor: 'nvidia', cuda_cc: '12.0', vram_gb: 16, engine_index: 0 }],
+  };
+  for (const [file, reader] of [['Model.strata', 'strata'], ['Model.ninfer', 'ninfer']]) {
+    for (const order of ['settings-first', 'hardware-first']) {
+      apiHardware = JSON.parse(JSON.stringify(hw));
+      apiSettings = {
+        presets: {},
+        current_model: { repo: 'r', file, engine: 'llama_cpp', build: { version: 'old', backend: 'cuda13' } },
+      };
+      S.hw = null; S.settings = null; S.current = null;
+      apiCalls.length = 0;
+      if (order === 'settings-first') {
+        await store.refresh(['settings']);
+        assert.equal(S.current.engine, reader, `${file}/${order}: corrected in memory`);
+        assert.equal(S.current.build, undefined, `${file}/${order}: the previous engine's build is dropped`);
+        assert.equal(apiSettings.current_model.engine, reader, `${file}/${order}: fixed reader saved before hardware arrives`);
+        assert.ok(apiCalls.some(([c, req]) => c === 'settings_set' && req?.patch?.current_model?.engine === reader), `${file}/${order}: settings_set sent while hardware is still unknown`);
+        await store.refresh(['hw']);
+        assert.equal(apiSettings.current_model.engine, reader, `${file}/${order}: stays saved after hardware arrives`);
+      } else {
+        await store.refresh(['hw']);
+        await store.refresh(['settings']);
+        assert.equal(S.current.engine, reader, `${file}/${order}: corrected in memory`);
+        assert.equal(S.current.build, undefined, `${file}/${order}: the previous engine's build is dropped`);
+        assert.equal(apiSettings.current_model.engine, reader, `${file}/${order}: fixed reader saved with hardware already present`);
+        assert.ok(apiCalls.some(([c, req]) => c === 'settings_set' && req?.patch?.current_model?.engine === reader), `${file}/${order}: settings_set sent`);
+      }
+    }
+  }
+});
+
 test('Basalt-Ada is in the shared KV and native-pack engine tables', () => {
   assert.deepEqual(kv.kvAcceptedOptions('basalt_ada'), kv.kvAcceptedOptions('basalt'));
   assert.ok(kv.kvAcceptedOptions('basalt_ada').includes('nvfp4'));
