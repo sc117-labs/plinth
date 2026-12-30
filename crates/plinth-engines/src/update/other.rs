@@ -1875,12 +1875,27 @@ impl Updater {
             derived: derived.clone(),
         };
         let _ = std::fs::write(staging.join(UPDATE_RECORD), serde_json::to_vec_pretty(&record).unwrap_or_default());
+        if cancelled() {
+            cleanup(&staging);
+            return Err(UpdateOtherError::Cancelled);
+        }
         // the components of the new build have to be the ones of its own release (Basalt: its own converter), checked before anything runs
         if engine == EngineId::Basalt {
-            if let Err(why) = self.check_basalt_components(&staged, target) {
+            if let Err(err) = self.check_basalt_components(&staged, target) {
                 cleanup(&staging);
-                return Err(OFail::new("switch", Coded::new(Code::UpdateSwitchFailed).with("detail", why.clone()), format!("The new build does not match its components, so Plinth did not switch to it: {why}")).into());
+                return Err(match err {
+                    BasaltCheckError::Env(env) => {
+                        let coded = env.coded();
+                        let message = coded.english();
+                        OFail::new("switch", coded, message).into()
+                    }
+                    BasaltCheckError::Other(why) => OFail::new("switch", Coded::new(Code::UpdateSwitchFailed).with("detail", why.clone()), format!("The new build does not match its components, so Plinth did not switch to it: {why}")).into(),
+                });
             }
+        }
+        if cancelled() {
+            cleanup(&staging);
+            return Err(UpdateOtherError::Cancelled);
         }
         // what was unpacked and where it came from, recorded before anything in the folder is run
         if let Err(e) = crate::build_manifest::write(&staging, engine, &meta.build.version, target.upstream()) {
@@ -1901,6 +1916,10 @@ impl Updater {
             let why = smoke_report.failure.clone().unwrap_or_else(|| "it did not pass".into());
             cleanup(&staging);
             return Err(OFail { step: "smoke_test", message: format!("The new build {} did not pass the start-up test. {why}", target.version), coded: Coded::new(Code::UpdateSmokeFailed).with("build", target.version.clone()).with("detail", why), smoke: Some(smoke_report) }.into());
+        }
+        if cancelled() {
+            cleanup(&staging);
+            return Err(UpdateOtherError::Cancelled);
         }
         // switch
         step(sink, "switch", format!("making {} the active build", to_ref.dir_name()));
@@ -2460,7 +2479,7 @@ impl Updater {
             }
         }
         if t.engine == EngineId::Basalt {
-            self.check_basalt_components(existing, t)?;
+            self.check_basalt_components(existing, t).map_err(|e| e.to_string())?;
         }
         Ok(())
     }
@@ -2491,36 +2510,29 @@ impl Updater {
     /// The parts of a Basalt build belong together: it is the version the release says, and its converter is its own (inside the
     /// build, made from the converter source pinned for this release, not the older build's). Run before the build is tested or
     /// switched to.
-    fn check_basalt_components(&self, b: &InstalledBuild, t: &EngineTarget) -> std::result::Result<(), String> {
+    fn check_basalt_components(&self, b: &InstalledBuild, t: &EngineTarget) -> std::result::Result<(), BasaltCheckError> {
         if b.build.version != t.version {
-            return Err(format!("the build is {}, not {}.", b.build.version, t.version));
+            return Err(BasaltCheckError::Other(format!("the build is {}, not {}.", b.build.version, t.version)));
         }
         let pin = t.files.get(1).filter(|f| f.trust.is_trusted() && f.sha256.is_some() && f.size > 0)
-            .ok_or_else(|| "Missing verified converter for this release".to_string())?;
+            .ok_or_else(|| BasaltCheckError::Other("Missing verified converter for this release".to_string()))?;
         if !b.components.get("python").is_some_and(|p| p.is_file()) {
-            return Err("The Python interpreter needed to test the converter is missing.".into());
+            return Err(BasaltCheckError::Other("The Python interpreter needed to test the converter is missing.".into()));
         }
-        if let crate::basalt::ServePythonEnv::Problem { detail } = crate::basalt::serve_python_env(b) {
-            let lib = crate::basalt::absolute_path(self.lib.root());
-            let lib_q = crate::types::quote_cmd(&lib.to_string_lossy());
-            let retry = format!("run `plinth engine update basalt --library {lib_q}` again");
-            let detail = basalt_env_fix_sentence(b, &detail, &retry);
-            return Err(format!(
-                "{detail} Plinth stopped the in-app update before switching and removed its staging folder, so there is no build folder here to repair; your current build stays active and your Python environment was not changed. To use Basalt {} now, import an unpacked official release with `plinth engine import --engine basalt --verify-official <folder> --release {} --library {lib_q}`; then run `uv sync --locked` in the build's real project folder named by the import result (the imported build folder when Plinth linked the files into the library, or the source folder for a cross-volume reference import) to make its .venv. The failed update left its verified package in the library downloads folder; if that package is gone, add `--yes` to the import command to fetch it again.",
-                t.release_tag, t.release_tag
-            ));
+        if let crate::basalt::ServePythonEnv::Problem { issue, summary, .. } = crate::basalt::serve_python_env(b) {
+            return Err(BasaltCheckError::Env(BasaltEnvRecovery::from_problem(b, issue, summary)));
         }
         let own = b.root.join("converter");
         if b.components.get("converter_dir").map(|p| p.as_path()) != Some(own.as_path()) {
-            return Err("its converter is not the one inside the build (it would be another build's converter).".into());
+            return Err(BasaltCheckError::Other("its converter is not the one inside the build (it would be another build's converter).".into()));
         }
         if let crate::build_manifest::ManifestState::Present(m) = crate::build_manifest::read(&b.root) {
             if !m.upstream.assets.iter().any(|a| a.name == pin.name && Some(&a.sha256) == pin.sha256.as_ref() && a.size == pin.size) {
-                return Err(format!("its converter was not made from {}.", pin.name));
+                return Err(BasaltCheckError::Other(format!("its converter was not made from {}.", pin.name)));
             }
         }
         // the converter has to be one the new build's packs may be made with (the identity of a pack is made from its files)
-        crate::basalt::BasaltAdapter::new(self.lib.clone()).pack_inputs(b).map(|_| ()).map_err(|e| e.to_string())
+        crate::basalt::BasaltAdapter::new(self.lib.clone()).pack_inputs(b).map(|_| ()).map_err(|e| BasaltCheckError::Other(e.to_string()))
     }
 
     // ---- the start-up test ------------------------------------------------------------------------
@@ -4730,6 +4742,7 @@ mod tests {
             lock_text.push_str(&format!("\n[[package]]\nname = \"{n}\"\nversion = \"{v}\"\n"));
         }
         std::fs::write(root.join("uv.lock"), &lock_text).unwrap();
+        std::fs::write(root.join("pyproject.toml"), b"[project]\nname = \"basalt\"\n").unwrap();
         let b = InstalledBuild {
             build: BuildRef { engine: EngineId::Basalt, version: "v0.8.0".into(), backend: Backend::Cuda13 },
             root: root.clone(),
@@ -4761,11 +4774,17 @@ mod tests {
         };
         let (_tmp_u, u) = strata_updater();
         let err = u.check_basalt_components(&b, &target).expect_err("an environment missing the nine locked packages must not pass");
-        assert!(err.contains("lacks jinja2") && err.contains("pypdf") && err.contains("pillow") && err.contains("tqdm"), "{err}");
-        assert!(
-            err.contains("uv.lock") && err.contains("in-app update") && err.contains("staging folder") && err.contains("verify-official") && err.contains("uv sync --locked") && err.contains("downloads folder") && err.contains("--yes") && err.contains("your Python environment was not changed"),
-            "{err}"
-        );
+        let coded = match &err {
+            BasaltCheckError::Env(env) => env.coded(),
+            BasaltCheckError::Other(why) => panic!("an unready environment must have its own classification, not {why}"),
+        };
+        assert_eq!(coded.code, Code::BasaltUpdateEnvNotReady, "{}", coded.english());
+        let text = coded.english();
+        assert!(text.contains("pypdf") && text.contains("pillow") && text.contains("tqdm"), "{text}");
+        let isolated = t.path().join(".plinth-env-v0.8.0-cuda13");
+        assert!(text.contains("uv sync --locked") && text.contains(&isolated.to_string_lossy().to_string()), "{text}");
+        assert!(!text.contains("verify-official") && !text.contains("staging folder") && !text.contains("downloads folder") && !text.contains("--yes"), "{text}");
+        assert!(isolated.join("uv.lock").is_file() && isolated.join("pyproject.toml").is_file());
         // The same build passes once its environment has all pinned versions (the repair path, done by the user).
         for (n, v) in deps {
             let dir = site.join(format!("{n}-{v}.dist-info"));
@@ -4779,41 +4798,103 @@ mod tests {
     }
 }
 
+/// Where an update stopped because a Basalt build's isolated Python environment is not ready. Kept separate
+/// from download/verify failures (`UpdateDownloadFailed`, `VerifyFailed`): the package was downloaded and verified,
+/// and only the version-specific environment outside the build/manifest still needs `uv sync --locked`.
+#[derive(Debug)]
+struct BasaltEnvRecovery {
+    version: String,
+    issue: &'static str,
+    summary: String,
+    folder: PathBuf,
+    prepare_error: Option<String>,
+}
+
+impl BasaltEnvRecovery {
+    fn from_problem(b: &InstalledBuild, issue: crate::basalt::ServePythonEnvIssue, summary: String) -> Self {
+        let version = b.build.version.clone();
+        let issue = issue.key();
+        match b.mode {
+            InstallMode::Downloaded => match crate::basalt::prepare_isolated_env(b) {
+                Ok(dir) => BasaltEnvRecovery { version, issue, summary, folder: crate::basalt::absolute_path(&dir), prepare_error: None },
+                Err(e) => {
+                    let folder = crate::basalt::absolute_path(&crate::engine_build::isolated_env_dir(b));
+                    BasaltEnvRecovery { version, issue, summary, folder, prepare_error: Some(e.to_string()) }
+                }
+            },
+            InstallMode::Referenced => {
+                let folder = plinth_runtime::library::resolved_display(&crate::basalt::serve_root(b));
+                BasaltEnvRecovery { version, issue, summary, folder, prepare_error: None }
+            }
+            InstallMode::Hardlinked => {
+                let folder = crate::basalt::absolute_path(&crate::basalt::serve_root(b));
+                BasaltEnvRecovery { version, issue, summary, folder, prepare_error: None }
+            }
+        }
+    }
+
+    fn coded(&self) -> Coded {
+        match &self.prepare_error {
+            Some(detail) => Coded::new(Code::BasaltUpdateEnvFolderUnavailable)
+                .with("version", self.version.clone())
+                .path("path", &self.folder)
+                .with("detail", detail.clone()),
+            None => Coded::new(Code::BasaltUpdateEnvNotReady)
+                .with("version", self.version.clone())
+                .path("folder", &self.folder)
+                .with("kind", self.issue)
+                .with("detail", self.summary.clone()),
+        }
+    }
+}
+
+impl std::fmt::Display for BasaltEnvRecovery {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.coded().english())
+    }
+}
+
+#[derive(Debug)]
+enum BasaltCheckError {
+    Env(BasaltEnvRecovery),
+    Other(String),
+}
+
+impl std::fmt::Display for BasaltCheckError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            BasaltCheckError::Env(env) => env.fmt(f),
+            BasaltCheckError::Other(why) => f.write_str(why),
+        }
+    }
+}
+
 /// Where a Basalt build's Python environment may be repaired without touching the files a downloaded build's
 /// install manifest covers: a downloaded build uses an isolated folder outside the build (the build folder stays
 /// exactly as recorded, so manifest verification and rollback keep working); a referenced build's real files are
 /// in its source folder, which Plinth only names and never writes to; an imported hardlinked build has no
 /// manifest and can use its own build folder.
 fn basalt_env_fix_sentence(b: &InstalledBuild, detail: &str, retry: &str) -> String {
-    let fix = match b.mode {
+    match b.mode {
         InstallMode::Downloaded => match crate::basalt::prepare_isolated_env(b) {
             Ok(dir) => {
                 let dir = crate::basalt::absolute_path(&dir);
                 let quoted = crate::types::quote_cmd(&dir.to_string_lossy());
-                format!(
-                    "For this downloaded build, Plinth keeps its build folder exactly as the install manifest records it (a `.venv` there would make rollback refuse it). Run `uv sync --locked` in the isolated environment folder {quoted} (it holds `uv.lock` and `pyproject.toml`; Plinth copied them there where missing and did not overwrite or delete any existing file or environment), then {retry}. Plinth did not change the Python environment."
-                )
+                format!("The isolated Python environment is not ready ({detail}). Run `uv sync --locked` in {quoted}, then {retry}. Plinth did not change the shared Python or the downloaded build folder.")
             }
-            Err(e) => format!(
-                "Plinth could not prepare the isolated environment folder for this downloaded build: {e}. Plinth did not change the build folder or the Python environment, and no `uv sync --locked` repair is offered in that unprepared path; fix or move the blocking entry yourself, then {retry}."
-            ),
+            Err(e) => format!("Plinth could not prepare the isolated environment folder: {e}. Fix the path or files named above, then {retry}. Plinth did not change the build folder or Python environment."),
         },
         InstallMode::Referenced => {
             let root = plinth_runtime::library::resolved_display(&crate::basalt::serve_root(b));
             let quoted = crate::types::quote_cmd(&root.to_string_lossy());
-            format!(
-                "This build is used where it is, in {quoted} (the real build folder where its `uv.lock` and `pyproject.toml` are; the library folder holds only its record). Run `uv sync --locked` in that folder to make its `.venv`, then {retry}. Plinth did not write to that folder or change the Python environment."
-            )
+            format!("The Python environment is not ready ({detail}). Run `uv sync --locked` in {quoted} (the real source folder), then {retry}. Plinth did not write there or change the shared Python.")
         }
         InstallMode::Hardlinked => {
             let root = crate::basalt::absolute_path(&crate::basalt::serve_root(b));
             let quoted = crate::types::quote_cmd(&root.to_string_lossy());
-            format!(
-                "Run `uv sync --locked` in its build folder {quoted} to make its `.venv`, then {retry}. Plinth did not change the Python environment."
-            )
+            format!("The Python environment is not ready ({detail}). Run `uv sync --locked` in {quoted}, then {retry}. Plinth did not change the shared Python.")
         }
-    };
-    format!("{detail}. {fix}")
+    }
 }
 
 /// The start-up test a build of Strata, PolyStrata or Basalt must pass before Plinth uses it: its own version or help
@@ -4954,12 +5035,12 @@ fn start_up_test_for(b: &InstalledBuild, version: &str, log_dir: &Path, on_step:
                 crate::basalt::ServePythonEnv::Ready { python, packages } => {
                     record_step(&mut steps, on_step, SmokeStep { name: "serve_python".into(), ok: true, detail: format!("{} satisfies uv.lock ({} packages)", python.display(), packages) });
                 }
-                crate::basalt::ServePythonEnv::Problem { detail } => {
+                crate::basalt::ServePythonEnv::Problem { summary, .. } => {
                     let retry = match crate::engine_build::library_root_of(b).map(|p| crate::basalt::absolute_path(&p)) {
                         Some(lib) => format!("run the same command again with `--library {}`", crate::types::quote_cmd(&lib.to_string_lossy())),
                         None => "run the same command again".to_string(),
                     };
-                    let detail = basalt_env_fix_sentence(b, &detail, &retry);
+                    let detail = basalt_env_fix_sentence(b, &summary, &retry);
                     if failure.is_none() {
                         failure = Some(format!("serve_python: {detail}"));
                     }

@@ -9,11 +9,12 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use plinth_engines::adapter::NoProgress;
+use plinth_engines::adapter::{NoProgress, Progress, ProgressEvent};
 use plinth_engines::engine_build;
 use plinth_engines::update::github::GithubClient;
 use plinth_engines::update::other::{read_record, CompatStatus};
 use plinth_engines::update::{ChecksumTrust, UpdateOptions, UpdateOutcome, UpdateSupport, Updater};
+use plinth_core::msg::Code;
 use plinth_engines::*;
 use plinth_hub::gguf::builder::{GgufBuilder, V};
 use sha2::{Digest, Sha256};
@@ -129,6 +130,75 @@ fn test_python() -> Option<PathBuf> {
         .into_iter()
         .find(|c| std::process::Command::new(c).arg("--version").output().is_ok_and(|o| o.status.success()))
         .map(PathBuf::from)
+}
+
+const LOCK_DEPS: [(&str, &str); 9] = [
+    ("jinja2", "3.1.6"),
+    ("markupsafe", "3.0.3"),
+    ("numpy", "2.5.3"),
+    ("pillow", "12.3.0"),
+    ("pypdf", "7.0.1"),
+    ("psutil", "7.2.2"),
+    ("pyyaml", "6.0.3"),
+    ("regex", "2026.9.10"),
+    ("tqdm", "4.70.1"),
+];
+
+fn lock_text_for(deps: &[(&str, &str)]) -> String {
+    let names = deps.iter().map(|(n, _)| format!("{{ name = \"{n}\" }}")).collect::<Vec<_>>().join(", ");
+    let mut lock = format!("version = 1\n\n[[package]]\nname = \"basalt\"\nversion = \"0\"\nsource = {{ virtual = \".\" }}\ndependencies = [{names}]\n");
+    for (n, v) in deps {
+        lock.push_str(&format!("\n[[package]]\nname = \"{n}\"\nversion = \"{v}\"\n"));
+    }
+    lock
+}
+
+fn make_venv(py: &Path, dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    plinth_runtime::dialogs::no_system_error_dialogs();
+    let ok = std::process::Command::new(py).args(["-m", "venv", "--without-pip"]).arg(dir).output().is_ok_and(|o| o.status.success());
+    if !ok {
+        return None;
+    }
+    if cfg!(windows) {
+        Some((dir.join("Scripts").join("python.exe"), dir.join("Lib").join("site-packages")))
+    } else {
+        let site = std::fs::read_dir(dir.join("lib")).ok()?.flatten().map(|e| e.path().join("site-packages")).find(|p| p.is_dir())?;
+        Some((dir.join("bin").join("python"), site))
+    }
+}
+
+fn install_dist_info(site: &Path, deps: &[(&str, &str)]) {
+    std::fs::create_dir_all(site).unwrap();
+    for (name, version) in deps {
+        let d = site.join(format!("{name}-{version}.dist-info"));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("METADATA"), format!("Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n")).unwrap();
+    }
+}
+
+/// A snapshot of a folder's files and directories (relative path, kind, size, SHA-256), to show that a failed or
+/// cancelled update left the shared Python, old build and manifest-covered files untouched.
+fn snapshot_tree(dir: &Path) -> Vec<(String, &'static str, u64, String)> {
+    fn walk(base: &Path, dir: &Path, out: &mut Vec<(String, &'static str, u64, String)>) {
+        let mut entries: Vec<_> = std::fs::read_dir(dir).unwrap().flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            let p = e.path();
+            let rel = p.strip_prefix(base).unwrap().to_string_lossy().replace('\\', "/");
+            if p.is_dir() {
+                out.push((rel, "dir", 0, String::new()));
+                walk(base, &p, out);
+            } else if p.is_file() {
+                let bytes = std::fs::read(&p).unwrap();
+                out.push((rel, "file", bytes.len() as u64, sha(&bytes)));
+            }
+        }
+    }
+    let mut out = Vec::new();
+    if dir.is_dir() {
+        walk(dir, dir, &mut out);
+    }
+    out
 }
 
 const CONV_REPO: &str = "stand-in/basalt-converter";
@@ -867,10 +937,11 @@ fn a_basalt_release_without_a_pinned_converter_is_not_offered() {
     assert_eq!(active(&lib, EngineId::Basalt), "v0.6.2");
 }
 
-/// v0.8.0's `basalt serve` checks its interpreter against the release's `uv.lock`. An update that carries the old
-/// Strata-control Python (missing pypdf, Pillow 13 instead of 12.3.0) must fail before switching, keep the old build
-/// active and leave no staging folder; after the user repairs that Python with the nine locked packages, the same update
-/// switches, and rollback still returns to the old build.
+/// Issue #618: v0.8.0's `basalt serve` checks its interpreter against the release's `uv.lock`. A shared Strata-style
+/// Python that has every pinned package except pypdf must stop the update with its own environment-not-ready message
+/// (not a download/verify failure), keep the old build active, the rollback pointer, the shared Python and the
+/// downloaded build untouched, and leave no staging folder. A failed repair attempt changes nothing; once the version's
+/// isolated environment is repaired (simulated `uv sync --locked`), the same update switches safely and rolls back.
 #[test]
 fn a_v080_basalt_update_checks_the_servers_python_against_uv_lock() {
     let Some(py) = test_python() else {
@@ -878,55 +949,237 @@ fn a_v080_basalt_update_checks_the_servers_python_against_uv_lock() {
         return;
     };
     let venv = tempfile::tempdir().unwrap();
-    let venv_dir = venv.path().join("venv");
-    let made = std::process::Command::new(&py).args(["-m", "venv", "--without-pip"]).arg(&venv_dir).output().is_ok_and(|o| o.status.success());
-    if !made {
+    let shared_dir = venv.path().join("strata-control-python");
+    let Some((shared_python, shared_site)) = make_venv(&py, &shared_dir) else {
         eprintln!("python -m venv is not available: the v0.8.0 lock-file update regression is skipped");
         return;
-    }
-    let (python, site) = if cfg!(windows) {
-        (venv_dir.join("Scripts").join("python.exe"), venv_dir.join("Lib").join("site-packages"))
-    } else {
-        let site = std::fs::read_dir(venv_dir.join("lib")).unwrap().flatten().map(|e| e.path().join("site-packages")).find(|p| p.is_dir()).unwrap();
-        (venv_dir.join("bin").join("python"), site)
     };
-    std::fs::create_dir_all(&site).unwrap();
-    let deps = [("jinja2", "3.1.6"), ("markupsafe", "3.0.3"), ("numpy", "2.5.3"), ("pillow", "12.3.0"), ("pypdf", "7.0.1"), ("psutil", "7.2.2"), ("pyyaml", "6.0.3"), ("regex", "2026.9.10"), ("tqdm", "4.70.1")];
-    let dep_names = deps.iter().map(|(n, _)| format!("{{ name = \"{n}\" }}")).collect::<Vec<_>>().join(", ");
-    let mut lock = format!("version = 1\n\n[[package]]\nname = \"basalt\"\nversion = \"0\"\nsource = {{ virtual = \".\" }}\ndependencies = [{dep_names}]\n");
-    for (n, v) in deps {
-        lock.push_str(&format!("\n[[package]]\nname = \"{n}\"\nversion = \"{v}\"\n"));
-    }
+    let shared_deps: Vec<(&str, &str)> = LOCK_DEPS.iter().copied().filter(|(n, _)| *n != "pypdf").collect();
+    install_dist_info(&shared_site, &shared_deps);
     let (_t, lib, fake) = setup();
     let old = lib.build_dir(EngineId::Basalt, "v0.6.2-cuda13");
     write_engine_json(&old, "basalt", "v0.6.2", "src/bin/basalt.exe", "src/bin", serde_json::json!({
-        "runtime_dir": "root:runtime", "converter_dir": "root:converter", "python": python.to_string_lossy()
+        "runtime_dir": "root:runtime", "converter_dir": "root:converter", "python": shared_python.to_string_lossy()
     }));
+    plinth_engines::active::write(&lib, EngineId::Basalt, "v0.6.2-cuda13", Some("v0.5.0-cuda13"), "test").unwrap();
+    let active_path = lib.engines_dir(EngineId::Basalt).join("active.json");
+    let active_before = std::fs::read(&active_path).unwrap();
+    let old_before = snapshot_tree(&old);
+    let shared_before = snapshot_tree(&shared_dir);
+
+    let lock = lock_text_for(&LOCK_DEPS);
     fake.publish(BASALT, "v0.8.0", vec![basalt_lock_zip("v0.8.0", 2, &lock)]);
+    // A damaged download is still a download/verify failure, never an environment recovery instruction.
+    fake.st.lock().unwrap().corrupt = true;
     let u = fake.updater_with_converter_zip(&lib, "v0.8.0", Some(converter_zip_for_python("v0.8.0")));
     let rep = u.update(EngineId::Basalt, &UpdateOptions::default(), &NoProgress).unwrap();
     assert_eq!(rep.outcome, UpdateOutcome::Failed, "{}: {:?}", rep.message, rep.failed_step);
-    assert_eq!(rep.failed_step.as_deref(), Some("switch"), "{:?}", rep.failed_step);
-    assert!(rep.message.contains("still active") && rep.message.contains("lacks jinja2") && rep.message.contains("pypdf") && rep.message.contains("uv.lock"), "{}", rep.message);
+    assert_eq!(rep.result.code, Code::UpdateDownloadDamaged, "{}", rep.message);
+    assert!(!rep.message.contains("uv sync --locked") && !rep.message.contains("isolated Python"), "{}", rep.message);
     assert_eq!(active(&lib, EngineId::Basalt), "v0.6.2");
     assert_eq!(dirs(&lib, EngineId::Basalt), ["v0.6.2-cuda13"], "no half-made build is left behind");
+    assert_eq!(std::fs::read(&active_path).unwrap(), active_before, "a failed download does not change the active/rollback pointer");
+    assert_eq!(snapshot_tree(&old), old_before, "the old build is untouched by a failed download");
+    assert_eq!(snapshot_tree(&shared_dir), shared_before, "the shared Python is untouched by a failed download");
+    fake.st.lock().unwrap().corrupt = false;
 
-    // Repair the Python environment the way a person would (`uv sync --locked` installs the pinned packages); no Plinth
-    // data was moved or changed by the failed update, so the same update now succeeds and rollback still works.
-    for (name, version) in deps {
-        let d = site.join(format!("{name}-{version}.dist-info"));
-        std::fs::create_dir_all(&d).unwrap();
-        std::fs::write(d.join("METADATA"), format!("Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n")).unwrap();
-    }
+    // Missing pypdf in the shared Strata-style Python: distinct environment code and short recovery in the
+    // version-specific isolated folder outside the build and its manifest.
+    let recovery = lib.root().join("venvs").join("basalt").join("v0.8.0-cuda13");
+    let u = fake.updater_with_converter_zip(&lib, "v0.8.0", Some(converter_zip_for_python("v0.8.0")));
+    let rep = u.update(EngineId::Basalt, &UpdateOptions::default(), &NoProgress).unwrap();
+    assert_eq!(rep.outcome, UpdateOutcome::Failed, "{}: {:?}", rep.message, rep.failed_step);
+    assert_eq!(rep.result.code, Code::BasaltUpdateEnvNotReady, "{}", rep.message);
+    assert_eq!(rep.result.params.get("version").and_then(|v| v.as_str()), Some("v0.8.0"), "{:?}", rep.result.params);
+    assert_eq!(rep.result.params.get("kind").and_then(|v| v.as_str()), Some("packages"), "{:?}", rep.result.params);
+    assert_eq!(rep.result.params.get("detail").and_then(|v| v.as_str()), Some("pypdf"), "{:?}", rep.result.params);
+    assert_eq!(rep.result.params.get("folder").and_then(|v| v.as_str()), Some(recovery.to_string_lossy().as_ref()), "{:?}", rep.result.params);
+    assert!(
+        rep.message.contains("uv sync --locked")
+            && rep.message.contains(&recovery.to_string_lossy().to_string())
+            && rep.message.contains("Update again")
+            && rep.message.contains("still active and unchanged"),
+        "{}",
+        rep.message
+    );
+    assert!(rep.message.chars().count() < 700, "the recovery stays short ({} chars): {}", rep.message.chars().count(), rep.message);
+    assert!(
+        !rep.message.contains("verify-official")
+            && !rep.message.contains("staging folder")
+            && !rep.message.contains("downloads folder")
+            && !rep.message.contains("--yes")
+            && !rep.message.contains("manifest"),
+        "the update failure no longer mixes in developer-facing import/staging internals: {}",
+        rep.message
+    );
+    assert_eq!(active(&lib, EngineId::Basalt), "v0.6.2");
+    assert_eq!(dirs(&lib, EngineId::Basalt), ["v0.6.2-cuda13"], "no half-made build is left behind");
+    assert_eq!(std::fs::read(&active_path).unwrap(), active_before, "the active/rollback pointer is unchanged");
+    assert_eq!(snapshot_tree(&old), old_before, "the old build is unchanged");
+    assert_eq!(snapshot_tree(&shared_dir), shared_before, "the shared Python is unchanged by the failed update");
+    assert!(!recovery.join(".venv").exists(), "Plinth does not install or modify an environment itself");
+    assert_eq!(std::fs::read_to_string(recovery.join("uv.lock")).unwrap(), lock);
+    assert_eq!(std::fs::read(recovery.join("pyproject.toml")).unwrap(), b"[project]\nname = \"basalt\"\n");
+    assert!(lib.root().join("downloads").join("basalt-v0.8.0-windows-x64.zip").is_file(), "the verified package stays in downloads");
+
+    // Simulated failed sync: a partially synced .venv exists in the isolated folder (eight packages, still no pypdf).
+    // A retry fails the same way, leaves the half-repaired environment byte-for-byte intact, and still switches nothing.
+    let Some((_rec_python, rec_site)) = make_venv(&py, &recovery.join(".venv")) else {
+        eprintln!("python -m venv is not available: the failed/successful sync simulation is skipped");
+        return;
+    };
+    install_dist_info(&rec_site, &shared_deps);
+    let recovery_before = snapshot_tree(&recovery);
+    let u = fake.updater_with_converter_zip(&lib, "v0.8.0", Some(converter_zip_for_python("v0.8.0")));
+    let rep = u.update(EngineId::Basalt, &UpdateOptions::default(), &NoProgress).unwrap();
+    assert_eq!(rep.outcome, UpdateOutcome::Failed, "{}: {:?}", rep.message, rep.failed_step);
+    assert_eq!(rep.result.code, Code::BasaltUpdateEnvNotReady, "{}", rep.message);
+    assert_eq!(rep.result.params.get("detail").and_then(|v| v.as_str()), Some("pypdf"), "{:?}", rep.result.params);
+    assert_eq!(snapshot_tree(&recovery), recovery_before, "a failed retry does not touch the existing isolated environment");
+    assert_eq!(active(&lib, EngineId::Basalt), "v0.6.2");
+    assert_eq!(dirs(&lib, EngineId::Basalt), ["v0.6.2-cuda13"], "a failed retry leaves no staging folder");
+    assert_eq!(std::fs::read(&active_path).unwrap(), active_before, "a failed retry leaves the active/rollback pointer unchanged");
+    assert_eq!(snapshot_tree(&old), old_before, "a failed retry leaves the old build unchanged");
+    assert_eq!(snapshot_tree(&shared_dir), shared_before, "a failed retry leaves the shared Python unchanged");
+
+    // Simulated successful `uv sync --locked`: the isolated version environment now satisfies uv.lock. The same update
+    // switches without putting anything into the downloaded build folder; rollback still goes back and forward.
+    install_dist_info(&rec_site, &LOCK_DEPS);
     let u = fake.updater_with_converter_zip(&lib, "v0.8.0", Some(converter_zip_for_python("v0.8.0")));
     let rep = u.update(EngineId::Basalt, &UpdateOptions::default(), &NoProgress).unwrap();
     assert_eq!(rep.outcome, UpdateOutcome::Updated, "{}: {:?}", rep.message, rep.failed_step);
     assert_eq!(active(&lib, EngineId::Basalt), "v0.8.0");
     assert_eq!(dirs(&lib, EngineId::Basalt), ["v0.6.2-cuda13", "v0.8.0-cuda13"]);
+    let new_root = lib.build_dir(EngineId::Basalt, "v0.8.0-cuda13");
+    assert!(plinth_engines::build_manifest::verify(&new_root).is_ok(), "the downloaded build still matches its manifest");
+    assert!(!new_root.join(".venv").exists(), "the downloaded build folder has no .venv added");
+    assert_eq!(snapshot_tree(&old), old_before, "the old build is unchanged after the update");
+    assert_eq!(snapshot_tree(&shared_dir), shared_before, "the shared Python is unchanged after the update");
     let smoke = rep.smoke.as_ref().expect("the start-up test ran");
     assert!(smoke.steps.iter().any(|s| s.name == "converter" && s.ok), "{:?}", smoke.steps);
     assert!(smoke.steps.iter().any(|s| s.name == "serve_python" && s.ok && s.detail.contains("9 packages")), "{:?}", smoke.steps);
     assert_eq!(u.rollback(EngineId::Basalt, false).unwrap().to, "v0.6.2");
+    assert_eq!(active(&lib, EngineId::Basalt), "v0.6.2");
+    assert!(plinth_engines::build_manifest::verify(&new_root).is_ok(), "the repaired build still matches its manifest after rollback");
+    assert_eq!(u.rollback(EngineId::Basalt, false).unwrap().to, "v0.8.0");
+    assert_eq!(active(&lib, EngineId::Basalt), "v0.8.0");
+    assert_eq!(snapshot_tree(&shared_dir), shared_before, "the whole chain leaves the shared Python unchanged");
+}
+
+/// Issue #618 focused regression: the reported shared Strata Python missing pypdf must produce a short, distinct
+/// environment-not-ready message with the correct version-specific folder, not the former long import/staging fallback.
+#[test]
+fn issue_618_basalt_update_env_not_ready_is_distinct_and_concise() {
+    let Some(py) = test_python() else {
+        eprintln!("no Python here: the issue #618 regression is skipped");
+        return;
+    };
+    let venv = tempfile::tempdir().unwrap();
+    let shared_dir = venv.path().join("strata-control-0.1.77-python");
+    let Some((shared_python, shared_site)) = make_venv(&py, &shared_dir) else {
+        eprintln!("python -m venv is not available: the issue #618 regression is skipped");
+        return;
+    };
+    let shared_deps: Vec<(&str, &str)> = LOCK_DEPS.iter().copied().filter(|(n, _)| *n != "pypdf").collect();
+    install_dist_info(&shared_site, &shared_deps);
+    let (_t, lib, fake) = setup();
+    let old = lib.build_dir(EngineId::Basalt, "v0.6.2-cuda13");
+    write_engine_json(&old, "basalt", "v0.6.2", "src/bin/basalt.exe", "src/bin", serde_json::json!({
+        "runtime_dir": "root:runtime", "converter_dir": "root:converter", "python": shared_python.to_string_lossy()
+    }));
+    plinth_engines::active::write(&lib, EngineId::Basalt, "v0.6.2-cuda13", Some("v0.5.0-cuda13"), "test").unwrap();
+    let active_path = lib.engines_dir(EngineId::Basalt).join("active.json");
+    let active_before = std::fs::read(&active_path).unwrap();
+    let old_before = snapshot_tree(&old);
+    let shared_before = snapshot_tree(&shared_dir);
+    let lock = lock_text_for(&LOCK_DEPS);
+    fake.publish(BASALT, "v0.8.0", vec![basalt_lock_zip("v0.8.0", 2, &lock)]);
+    let u = fake.updater_with_converter_zip(&lib, "v0.8.0", Some(converter_zip_for_python("v0.8.0")));
+    let rep = u.update(EngineId::Basalt, &UpdateOptions::default(), &NoProgress).unwrap();
+    let recovery = lib.root().join("venvs").join("basalt").join("v0.8.0-cuda13");
+    assert_eq!(rep.outcome, UpdateOutcome::Failed, "{}: {:?}", rep.message, rep.failed_step);
+    assert_eq!(rep.result.code, Code::BasaltUpdateEnvNotReady, "{}", rep.message);
+    assert_eq!(rep.result.params.get("version").and_then(|v| v.as_str()), Some("v0.8.0"), "{:?}", rep.result.params);
+    assert_eq!(rep.result.params.get("kind").and_then(|v| v.as_str()), Some("packages"), "{:?}", rep.result.params);
+    assert_eq!(rep.result.params.get("detail").and_then(|v| v.as_str()), Some("pypdf"), "{:?}", rep.result.params);
+    assert_eq!(rep.result.params.get("folder").and_then(|v| v.as_str()), Some(recovery.to_string_lossy().as_ref()), "{:?}", rep.result.params);
+    assert!(rep.message.contains("uv sync --locked") && rep.message.contains(&recovery.to_string_lossy().to_string()), "{}", rep.message);
+    assert!(rep.message.contains("Update again") && rep.message.contains("still active and unchanged"), "{}", rep.message);
+    assert!(rep.message.chars().count() < 700, "{} chars: {}", rep.message.chars().count(), rep.message);
+    assert!(!rep.message.contains("verify-official") && !rep.message.contains("staging folder") && !rep.message.contains("downloads folder") && !rep.message.contains("--yes"), "{}", rep.message);
+    assert_eq!(active(&lib, EngineId::Basalt), "v0.6.2");
+    assert_eq!(dirs(&lib, EngineId::Basalt), ["v0.6.2-cuda13"], "no half-made build is left behind");
+    assert_eq!(std::fs::read(&active_path).unwrap(), active_before, "the active/rollback pointer is unchanged");
+    assert_eq!(snapshot_tree(&old), old_before, "the old build is unchanged");
+    assert_eq!(snapshot_tree(&shared_dir), shared_before, "the shared Strata-style Python is unchanged");
+    assert_eq!(std::fs::read_to_string(recovery.join("uv.lock")).unwrap(), lock);
+    assert_eq!(std::fs::read(recovery.join("pyproject.toml")).unwrap(), b"[project]\nname = \"basalt\"\n");
+    assert!(!recovery.join(".venv").exists());
+    assert!(lib.root().join("downloads").join("basalt-v0.8.0-windows-x64.zip").is_file());
+}
+
+/// A user can cancel while the start-up test is running. No matter where the cancel lands, the update must not switch:
+/// staging is removed, the old build and active/rollback pointer stay as they were, and the isolated environment is untouched.
+#[test]
+fn a_basalt_update_cancelled_during_the_startup_check_does_not_switch() {
+    struct CancelDuringSmoke {
+        cancelled: std::sync::atomic::AtomicBool,
+    }
+    impl Progress for CancelDuringSmoke {
+        fn event(&self, ev: ProgressEvent) {
+            if ev.task == "update: smoke_test" {
+                self.cancelled.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+        fn cancelled(&self) -> bool {
+            self.cancelled.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+    impl Default for CancelDuringSmoke {
+        fn default() -> Self {
+            Self { cancelled: std::sync::atomic::AtomicBool::new(false) }
+        }
+    }
+    let Some(py) = test_python() else {
+        eprintln!("no Python here: the cancelled Basalt update regression is skipped");
+        return;
+    };
+    let venv = tempfile::tempdir().unwrap();
+    let shared_dir = venv.path().join("shared-strata-python");
+    let Some((shared_python, _shared_site)) = make_venv(&py, &shared_dir) else {
+        eprintln!("python -m venv is not available: the cancelled Basalt update regression is skipped");
+        return;
+    };
+    let (_t, lib, fake) = setup();
+    let old = lib.build_dir(EngineId::Basalt, "v0.6.2-cuda13");
+    write_engine_json(&old, "basalt", "v0.6.2", "src/bin/basalt.exe", "src/bin", serde_json::json!({
+        "runtime_dir": "root:runtime", "converter_dir": "root:converter", "python": shared_python.to_string_lossy()
+    }));
+    plinth_engines::active::write(&lib, EngineId::Basalt, "v0.6.2-cuda13", Some("v0.5.0-cuda13"), "test").unwrap();
+    let active_path = lib.engines_dir(EngineId::Basalt).join("active.json");
+    let active_before = std::fs::read(&active_path).unwrap();
+    let recovery = lib.root().join("venvs").join("basalt").join("v0.8.0-cuda13");
+    let Some((_rec_python, rec_site)) = make_venv(&py, &recovery.join(".venv")) else {
+        eprintln!("python -m venv is not available: the cancelled Basalt update regression is skipped");
+        return;
+    };
+    install_dist_info(&rec_site, &LOCK_DEPS);
+    let old_before = snapshot_tree(&old);
+    let shared_before = snapshot_tree(&shared_dir);
+    let recovery_before = snapshot_tree(&recovery);
+    let lock = lock_text_for(&LOCK_DEPS);
+    fake.publish(BASALT, "v0.8.0", vec![basalt_lock_zip("v0.8.0", 2, &lock)]);
+    let u = fake.updater_with_converter_zip(&lib, "v0.8.0", Some(converter_zip_for_python("v0.8.0")));
+    let progress = CancelDuringSmoke::default();
+    let err = u.update(EngineId::Basalt, &UpdateOptions::default(), &progress).unwrap_err();
+    assert!(matches!(err, Error::Cancelled), "{err}");
+    assert_eq!(active(&lib, EngineId::Basalt), "v0.6.2");
+    assert_eq!(dirs(&lib, EngineId::Basalt), ["v0.6.2-cuda13"], "the cancelled staging folder is removed and nothing was switched");
+    assert_eq!(std::fs::read(&active_path).unwrap(), active_before, "the active/rollback pointer is unchanged");
+    assert_eq!(snapshot_tree(&old), old_before, "the old build is unchanged");
+    assert_eq!(snapshot_tree(&shared_dir), shared_before, "the shared Python is unchanged");
+    assert_eq!(snapshot_tree(&recovery), recovery_before, "the ready isolated environment is unchanged");
+    assert!(!lib.build_dir(EngineId::Basalt, "v0.8.0-cuda13").exists());
 }
 
 // ---- a build in the library is reused only when it is what the trusted install wrote ----------------
