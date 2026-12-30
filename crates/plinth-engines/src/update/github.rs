@@ -94,8 +94,9 @@ struct CacheEntry {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct RateFile {
-    /// `source base|token` or `source base|anonymous` -> unix time when its limit resets. The two
-    /// quotas of api.github.com are kept apart; no token value is ever part of a key.
+    /// `source base|token:<fingerprint>` or `source base|anonymous` -> unix time when its limit resets.
+    /// The anonymous and each token's quota are kept apart; only a short SHA-256 fingerprint of a
+    /// token is ever part of a key, never the token value itself.
     blocked_until: BTreeMap<String, u64>,
 }
 
@@ -295,19 +296,26 @@ impl GithubClient {
         }
     }
 
+    fn rate_key_for(&self, base: &str, authenticated: bool) -> String {
+        match (authenticated, self.token.as_deref()) {
+            (true, Some(token)) => token_rate_key(base, token),
+            _ => anonymous_rate_key(base),
+        }
+    }
+
     /// The official API's limit that is currently in force for this client's token mode, if any.
     pub fn rate_limit_notice(&self) -> Option<RateLimitNotice> {
         let rates = self.read_rates();
         let now = now_secs();
-        let authenticated = self.token.is_some() && !self.token_rejected();
-        let keys = if self.token.is_some() && self.token_rejected() {
-            [rate_key(&self.api, true), rate_key(&self.api, false)]
-        } else {
-            [rate_key(&self.api, authenticated), rate_key(&self.api, authenticated)]
+        let anon_key = anonymous_rate_key(&self.api);
+        let keys: Vec<(String, bool)> = match (self.token.as_deref().map(|t| token_rate_key(&self.api, t)), self.token_rejected()) {
+            (Some(token_key), false) => vec![(token_key, true)],
+            (Some(token_key), true) => vec![(token_key, true), (anon_key, false)],
+            (None, _) => vec![(anon_key, false)],
         };
-        for key in keys {
+        for (key, authenticated) in keys {
             if let Some(until) = rates.blocked_until.get(&key).copied().filter(|t| *t > now) {
-                return Some(RateLimitNotice { reset_at: until, authenticated: key.ends_with("|token") });
+                return Some(RateLimitNotice { reset_at: until, authenticated });
             }
         }
         None
@@ -347,7 +355,7 @@ impl GithubClient {
             let send_token = self.token.is_some() && self.token_allowed_for(&url);
             let modes: &[bool] = if send_token { &[true, false] } else { &[false] };
             for &authenticated in modes {
-                let key = rate_key(base, authenticated);
+                let key = self.rate_key_for(base, authenticated);
                 if rates.blocked_until.get(&key).is_some_and(|t| *t > now_secs()) {
                     let until = rates.blocked_until.get(&key).copied().unwrap_or(0);
                     notes.push(format!("{} is over its request limit ({}); it resets at {} (UTC) and was skipped.", short(base), if authenticated { "with the token" } else { "anonymously" }, iso_utc(until)));
@@ -483,7 +491,7 @@ impl GithubClient {
         let send_token = self.token.is_some() && self.token_allowed_for(&url);
         let modes: &[bool] = if send_token { &[true, false] } else { &[false] };
         for &authenticated in modes {
-            let key = rate_key(&self.api, authenticated);
+            let key = self.rate_key_for(&self.api, authenticated);
             if self.read_rates().blocked_until.get(&key).is_some_and(|t| *t > now_secs()) {
                 continue;
             }
@@ -664,9 +672,24 @@ impl GithubClient {
     }
 }
 
-/// A rate-limit key for one source and one authentication mode. No token value is part of it.
-fn rate_key(base: &str, authenticated: bool) -> String {
-    format!("{base}|{}", if authenticated { "token" } else { "anonymous" })
+/// A short fingerprint of a token for its quota entry in `rate-limits.json`: SHA-256 over a fixed
+/// domain label and the token, truncated to 16 hex characters. A replaced token gets a fresh quota
+/// entry, while the raw token is never written to the cache.
+fn token_fingerprint(token: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(b"plinth-github-token-rate-v1\0");
+    h.update(token.as_bytes());
+    hex::encode(h.finalize())[..16].to_string()
+}
+
+/// The key for the anonymous quota of one source.
+fn anonymous_rate_key(base: &str) -> String {
+    format!("{base}|anonymous")
+}
+
+/// The key for one token's quota on one source: no token value, only its short fingerprint.
+fn token_rate_key(base: &str, token: &str) -> String {
+    format!("{base}|token:{}", token_fingerprint(token))
 }
 
 fn iso_utc(secs: u64) -> String {
@@ -1001,8 +1024,8 @@ mod tests {
         assert_eq!(seen.lock().unwrap().len(), hits + 1, "the token was not skipped by the anonymous block");
         assert_eq!(seen.lock().unwrap().last().unwrap().auth.as_deref(), Some(format!("Bearer {FAKE_TOKEN}").as_str()));
         let rates: RateFile = serde_json::from_slice(&std::fs::read(with_token.rate_file()).unwrap()).unwrap();
-        assert!(rates.blocked_until.contains_key(&rate_key(&base, false)), "the anonymous quota stayed remembered");
-        assert!(!rates.blocked_until.contains_key(&rate_key(&base, true)), "the token quota is separate");
+        assert!(rates.blocked_until.contains_key(&anonymous_rate_key(&base)), "the anonymous quota stayed remembered");
+        assert!(!rates.blocked_until.contains_key(&token_rate_key(&base, FAKE_TOKEN)), "the token quota is separate");
         assert!(rates.blocked_until.keys().all(|k| !k.contains(FAKE_TOKEN)), "no token value in the rate file");
         // The anonymous key still blocks an anonymous retry until reset; the saved answer is used instead.
         let hits = seen.lock().unwrap().len();
@@ -1025,6 +1048,47 @@ mod tests {
         let n = with_limited_token.rate_limit_notice().unwrap();
         assert_eq!(n.reset_at, reset);
         assert!(n.authenticated);
+        let rates: RateFile = serde_json::from_slice(&std::fs::read(with_limited_token.rate_file()).unwrap()).unwrap();
+        assert!(rates.blocked_until.contains_key(&token_rate_key(&base, FAKE_TOKEN)));
+        assert!(!rates.blocked_until.contains_key(&anonymous_rate_key(&base)), "the anonymous quota succeeded and is not blocked");
+    }
+
+    #[test]
+    fn replacing_the_token_is_not_blocked_by_the_old_tokens_quota() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let reset = now_secs() + 3600;
+        let token_a = "github_pat_FAKE_old_account_111111111111";
+        let token_b = "github_pat_FAKE_new_account_222222222222";
+        // Account A's token and the anonymous quota are over the limit; account B's token has quota.
+        let (base, seen) = serve(move |req| {
+            let auth = req.auth.as_deref();
+            if auth == Some("Bearer github_pat_FAKE_new_account_222222222222") {
+                release_reply()
+            } else {
+                Reply { status: 403, headers: vec![("x-ratelimit-remaining".into(), "0".into()), ("x-ratelimit-reset".into(), reset.to_string())], body: br#"{"message":"API rate limit exceeded"}"#.to_vec() }
+            }
+        });
+        // Token A and anonymous are both remembered as blocked.
+        let a = test_client(&lib, &base, Some(token_a), true);
+        assert!(a.get_json("/repos/o/r/releases/latest", true).is_err());
+        assert!(a.get_json("/repos/o/r/releases/latest", true).is_err());
+        let rates: RateFile = serde_json::from_slice(&std::fs::read(a.rate_file()).unwrap()).unwrap();
+        assert!(rates.blocked_until.contains_key(&token_rate_key(&base, token_a)));
+        assert!(rates.blocked_until.contains_key(&anonymous_rate_key(&base)));
+        assert!(rates.blocked_until.keys().all(|k| !k.contains(token_a)));
+        let hits = seen.lock().unwrap().len();
+        // Replacing it with token B must work immediately, although the old account's reset is still in the future.
+        let b = test_client(&lib, &base, Some(token_b), true);
+        let f = b.get_json("/repos/o/r/releases/latest", true).unwrap();
+        assert_eq!(f.origin, FetchOrigin::Network);
+        assert_eq!(seen.lock().unwrap().len(), hits + 1, "the replacement token was skipped by the old account's block");
+        assert_eq!(seen.lock().unwrap().last().unwrap().auth.as_deref(), Some(format!("Bearer {token_b}").as_str()));
+        assert!(b.rate_limit_notice().is_none(), "the old account's block does not follow the new token");
+        let rates: RateFile = serde_json::from_slice(&std::fs::read(b.rate_file()).unwrap()).unwrap();
+        assert!(rates.blocked_until.contains_key(&token_rate_key(&base, token_a)), "the old token's entry is still its own");
+        assert!(!rates.blocked_until.contains_key(&token_rate_key(&base, token_b)));
+        assert!(rates.blocked_until.keys().all(|k| !k.contains(token_a) && !k.contains(token_b)), "only fingerprints are stored");
     }
 
     #[test]
