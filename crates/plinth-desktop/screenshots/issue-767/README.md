@@ -6,6 +6,6 @@ fixture (no backend, no engine, no download, no user data).
 | file | language | state |
 |---|---|---|
 | llama-guide-zh-CN-card.png | zh-CN | the Engines page with llama.cpp not installed: guide and Prepare button on the card |
-| llama-guide-zh-CN-details.png | zh-CN | the same card with Details open: the guide is also inside the disclosure |
+| llama-guide-zh-CN-details.png | zh-CN | the same card with Details open: no second copy of the guide inside the disclosure |
 | llama-guide-en-card.png | en | the Engines page with llama.cpp not installed: guide and Prepare button on the card |
-| llama-guide-en-details.png | en | the same card with Details open: the guide is also inside the disclosure |
+| llama-guide-en-details.png | en | the same card with Details open: no second copy of the guide inside the disclosure |

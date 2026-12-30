@@ -139,7 +139,7 @@ test('an uninstalled engine has its own install button and one plan line; instal
   assert.match(visiblePart(html), /2 个安装包 · 2\.41 GB/, 'the plan is one line: package count and size');
 });
 
-test('llama.cpp not installed shows the bilingual guide on the card and in Details, with the current model next step (#767)', () => {
+test('llama.cpp not installed shows one bilingual guide on the card (not repeated in Details), with the current model next step (#767)', () => {
   for (const language of ['zh-CN', 'en']) {
     i18n.setLanguage(language);
     setup();
@@ -152,7 +152,9 @@ test('llama.cpp not installed shows the bilingual guide on the card and in Detai
     const guide = t('engines.llama_guide');
     assert.match(guide, /GGUF/, `${language}: guide names the model kind`);
     assert.ok(visible.includes(guide), `${language}: guide is visible on the card without opening Details`);
-    assert.equal(card.split(guide).length - 1, 2, `${language}: guide is also inside the opened Details disclosure`);
+    assert.equal(card.split(guide).length - 1, 1, `${language}: the guide appears once on the card, never repeated inside Details`);
+    const detail = card.split('<div class="eng-detail">')[1] || '';
+    assert.ok(!detail.includes(guide), `${language}: the Details disclosure carries no second copy of the guide`);
     assert.match(visible, /<button[^>]*data-action="goto" data-to="prepare"/, `${language}: a current llama.cpp model offers Prepare`);
     assert.ok(visible.includes(t('engines.pointer.open_prepare')), `${language}: the Prepare button is labelled`);
     assert.doesNotMatch(visible, /data-action="choose-file"/, `${language}: no model-pick entry when the current model already runs on llama.cpp`);
@@ -228,11 +230,12 @@ test('llama.cpp guide copy matches the real Prepare and folder-scan flow in both
   for (const [lang, cat] of [['zh-CN', zh], ['en', en]]) {
     const text = cat['engines.llama_guide'];
     assert.ok(text && text.includes('GGUF'), `${lang}: names GGUF`);
-    assert.match(text, lang === 'zh-CN' ? /准备页/ : /Prepare page/, `${lang}: points to Prepare`);
-    assert.match(text, lang === 'zh-CN' ? /引擎文件夹|引擎目录/ : /engine folders/, `${lang}: points to the engine folders`);
-    assert.match(text, lang === 'zh-CN' ? /自动下载/ : /downloads .* automatically/, `${lang}: says the build is downloaded automatically`);
-    assert.match(text, lang === 'zh-CN' ? /大额下载会先确认/ : /large downloads ask you to confirm/i, `${lang}: confirmation is conditioned on a large download`);
+    assert.match(text, lang === 'zh-CN' ? /在准备页安装 llama\.cpp/ : /install llama\.cpp from the Prepare page/, `${lang}: installs from Prepare`);
+    assert.match(text, lang === 'zh-CN' ? /本机有可用构建就直接用/ : /usable build on this PC is reused/, `${lang}: says an existing build is reused`);
+    assert.match(text, lang === 'zh-CN' ? /大文件下载会先确认/ : /large downloads ask first/, `${lang}: confirmation is conditioned on a large download`);
+    assert.match(text, lang === 'zh-CN' ? /已有引擎目录可在下方扫描/ : /scan an existing engine folder below/, `${lang}: points to the engine folders`);
     assert.doesNotMatch(text, lang === 'zh-CN' ? /在准备页确认安装|确认安装后/ : /confirm the install on Prepare/i, `${lang}: never promises an engine-only confirmation step`);
+    if (lang !== 'zh-CN') assert.ok(text.endsWith('.'), `${lang}: ends with a plain period`);
     if (lang === 'zh-CN') assert.ok(!text.endsWith('。'), `${lang}: no sentence-final full stop in Chinese`);
   }
 });

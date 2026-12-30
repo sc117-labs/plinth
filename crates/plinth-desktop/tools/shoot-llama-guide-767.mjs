@@ -120,7 +120,7 @@ class Cdp {
 mkdirSync(OUT, { recursive: true });
 const STATES = [
   ['card', '0', 'the Engines page with llama.cpp not installed: guide and Prepare button on the card'],
-  ['details', '1', 'the same card with Details open: the guide is also inside the disclosure'],
+  ['details', '1', 'the same card with Details open: no second copy of the guide inside the disclosure'],
 ];
 const files = [];
 try {

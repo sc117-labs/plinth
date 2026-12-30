@@ -92,7 +92,6 @@ function engineRows() {
     const plan = installPlanLine(e);
     const detail = [
       e.note ? `<p class="t-meta">${esc(msgText(e.note))}</p>` : '',
-      llamaGuide ? `<p class="t-meta eng-llama-guide-detail">${t('engines.llama_guide')}</p>` : '',
       ramNote || e.ram_note ? `<p class="t-meta">${ramNote}${e.ram_note ? ` · ${esc(msgText(e.ram_note))}` : ''}</p>` : '',
       why ? `<p class="t-meta">${esc(why)}</p>` : '',
       o ? `<p class="t-meta"><b>${esc(t('studio.why_this_engine'))}</b> · ${esc(msgText(o.reason))}</p>` : '',
