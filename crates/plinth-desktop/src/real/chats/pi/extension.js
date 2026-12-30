@@ -675,10 +675,9 @@ export default function plinthPiTools(pi) {
   });
 
   pi.on("tool_result", async (event) => {
-    // The host already bounded the command result to the tail 2000 lines / 50 KB with its own notice, and search
-    // results keep the same formatted shape as ordinary chat; do not cut them again to the 20 KB head of other tools.
+    // The host already bounded the command result to the tail 2000 lines / 50 KB with its own notice; do not cut it
+    // again to the 20 KB head used for other tools, including web search results when a provider returns long summaries.
     if (shellTool && event?.toolName === shellTool.name) return undefined;
-    if (searchTool && event?.toolName === "web_search") return undefined;
     const content = Array.isArray(event?.content) ? event.content : [];
     const textBlocks = content.filter((b) => b && b.type === "text");
     if (!textBlocks.length) return undefined;

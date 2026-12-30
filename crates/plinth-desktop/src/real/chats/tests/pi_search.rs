@@ -178,7 +178,8 @@ const result = await tool.execute("call-search", { query }, undefined, undefined
 answer = false;
 const denied = await handlers.tool_call[0]({ toolName: "web_search", toolCallId: "call-denied", input: { query } }, ctx);
 const bad = await handlers.tool_call[0]({ toolName: "web_search", toolCallId: "call-bad", input: { query: "   " } }, ctx);
-const long = await handlers.tool_result[0]({ toolName: "web_search", toolCallId: "call-search", content: [{ type: "text", text: "x".repeat(60 * 1024) }] });
+const longText = "HEAD-" + "x".repeat(60 * 1024) + "-TAIL";
+const long = await handlers.tool_result[0]({ toolName: "web_search", toolCallId: "call-search", content: [{ type: "text", text: longText }] });
 console.log(JSON.stringify({ registered, call: call ?? null, confirms, inputs, result, denied: denied ?? null, bad: bad ?? null, long: long ?? null, notifies }));
 "#,
     )
@@ -205,7 +206,12 @@ console.log(JSON.stringify({ registered, call: call ?? null, confirms, inputs, r
     assert_eq!(run["query"], query, "the host receives the whole query");
     assert_eq!(got["result"]["content"][0]["text"], "1. 标题一\n   https://example.com/1\n   摘要一");
     assert_eq!(got["result"]["isError"], false);
-    assert!(got["long"].is_null(), "search results keep their formatted shape and are not cut to 20 KB again");
+    let truncated = got["long"]["content"].as_array().expect("long search results get the same head truncation as other Pi tools");
+    let kept = truncated[0]["text"].as_str().unwrap();
+    assert!(kept.starts_with("HEAD-") && !kept.contains("-TAIL"), "the head is kept and the tail is dropped");
+    assert!(kept.len() <= 20 * 1024, "kept bytes stay within 20 KB: {}", kept.len());
+    let notice = truncated.last().unwrap()["text"].as_str().unwrap();
+    assert!(notice.contains("Output truncated: showing 20480 of 61450 bytes. Longer output was not shown."), "{notice}");
 }
 
 #[test]
@@ -594,5 +600,43 @@ async fn timeout_during_pi_search_cancels_the_request_and_fails_only_the_call() 
     assert_eq!((stored["status"].as_str(), stored["is_error"].as_bool()), (Some("failed"), Some(true)));
     assert!(stored["result"].as_str().unwrap().contains("没有及时回应"));
     assert_no_search_key_anywhere(&rig, id, &ws, reply).await;
+    rig.app.chats.close(Leaving::Quit).await;
+}
+
+#[tokio::test]
+async fn a_long_bocha_summary_is_head_truncated_with_a_notice_on_the_pi_card_and_store() {
+    let (mut rig, id, version, ws, search) = pi_search_rig(PiPermission::Ask).await;
+    save_search(&rig, Some("bocha"), Some(NEW_KEY), false).await;
+    let tail = "TAIL-MARKER-LONG-SUMMARY";
+    let summary = format!("{} {} {tail}", "博查超长摘要".repeat(1000), "x".repeat(70_000));
+    let answer = json!({ "data": { "webPages": { "value": [{ "name": "超长摘要", "url": "https://example.cn/long", "summary": summary, "snippet": "短" }] } } }).to_string();
+    let t = rig.send(id, None, version, &script(json!([search_call("call_long", "long summary query")]), "after long")).await;
+    let request = t["request"].as_str().unwrap().to_string();
+    let awaiting = wait_tool(&mut rig, "awaiting").await;
+    assert_eq!(awaiting["call"]["arguments"], "{\"query\":\"long summary query\"}");
+    decide(&rig, id, &request, awaiting["call"]["seq"].as_i64().unwrap(), true, false).unwrap();
+    let sc = search.next().await;
+    assert!(sc.head.starts_with("POST /v1/web-search "), "{}", sc.head);
+    assert_eq!(sc.body, json!({ "query": "long summary query", "count": 10, "summary": true }));
+    sc.answer("200 OK", &answer).await;
+    let done = rig.done(&t["request"]).await;
+    assert_eq!((&done["status"], &done["error"]), (&json!("done"), &Value::Null), "{done}");
+    let thread = rig.thread(id).await;
+    let reply = thread.last().unwrap();
+    let stored = &reply["tools"][0];
+    assert_eq!((stored["status"].as_str(), stored["is_error"].as_bool()), (Some("done"), Some(false)));
+    let result = stored["result"].as_str().unwrap();
+    assert!(result.starts_with("1. 超长摘要\n   https://example.cn/long\n   博查超长摘要"), "the formatted head is kept: {:?}", &result[..120.min(result.len())]);
+    assert!(result.contains("\n\n[Output truncated: showing "), "the head-truncation notice is on the card: {}", &result[result.len().saturating_sub(160)..]);
+    assert!(result.ends_with("bytes. Longer output was not shown.]"), "the notice reports the cut: {}", &result[result.len().saturating_sub(160)..]);
+    assert!(!result.contains(tail), "the long tail is not stored on the card");
+    let kept_end = result.find("\n\n[Output truncated:").unwrap();
+    assert!(kept_end <= 32 * 1024 && kept_end > 30 * 1024, "other Pi tools cap the card at 32 KB head, got {kept_end}");
+    assert_no_search_key_anywhere(&rig, id, &ws, reply).await;
+    rig.app.chats.close(Leaving::Quit).await;
+    rig.app.chats.reopen().await;
+    let reopened = cmds::get(&rig.app, id).await.unwrap();
+    let card = &reopened["messages"].as_array().unwrap().last().unwrap()["tools"][0];
+    assert_eq!(card["result"].as_str().unwrap(), result);
     rig.app.chats.close(Leaving::Quit).await;
 }

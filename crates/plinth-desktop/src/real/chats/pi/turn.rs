@@ -1477,12 +1477,8 @@ fn tool_result_text(result: &Value) -> Option<String> {
 }
 
 fn cap_tool_result(text: String, server: &str) -> String {
-    // Search keeps the same formatted result as ordinary chat (the backend bounds the HTTP body). Shell results are
-    // already bounded by the host to the tail 2000 lines / 50 KB with a notice; keep that whole result on the card
-    // (the notice adds a little) instead of cutting it again to the head at 32 KB.
-    if server == "search" {
-        return text;
-    }
+    // Shell results are already bounded by the host to the tail 2000 lines / 50 KB with a notice; keep that whole
+    // result on the card (the notice adds a little) instead of cutting it again to the head at 32 KB.
     let max = if server == "shell" { 64 * 1024 } else { 32 * 1024 };
     if text.len() <= max {
         return text;
