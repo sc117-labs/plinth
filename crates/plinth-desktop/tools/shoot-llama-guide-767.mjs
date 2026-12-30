@@ -78,8 +78,9 @@ const TYPES = { '.css': 'text/css', '.js': 'text/javascript', '.json': 'applicat
 const server = http.createServer((req, res) => {
   const url = new URL(req.url, 'http://127.0.0.1');
   if (url.pathname === '/harness.html') { res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' }); res.end(HARNESS); return; }
-  const file = path.join(ui, decodeURIComponent(url.pathname.replace(/^\//, '')));
-  if (!file.startsWith(ui) || !existsSync(file)) { res.writeHead(404); res.end('not found'); return; }
+  let file, relative;
+  try { file = path.resolve(ui, decodeURIComponent(url.pathname.replace(/^\//, ''))); relative = path.relative(ui, file); } catch { res.writeHead(400); res.end('bad path'); return; }
+  if (!relative || relative.startsWith('..') || path.isAbsolute(relative) || !existsSync(file)) { res.writeHead(404); res.end('not found'); return; }
   res.writeHead(200, { 'content-type': TYPES[path.extname(file)] || 'application/octet-stream' });
   res.end(readFileSync(file));
 });
