@@ -264,6 +264,80 @@ console.log(JSON.stringify(results));
     assert_eq!(got["linkAllow"]["probes"], json!([]), "{}", got["linkAllow"]);
 }
 
+#[test]
+fn link_directory_keeps_spelling_fallback_while_unc_target_is_not_probed() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    let real = ws.join("real");
+    std::fs::create_dir_all(&real).unwrap();
+    let nfc_name = "caf\u{00e9}.txt";
+    let nfd_name = "cafe\u{0301}.txt";
+    let nfd_path = real.join(nfd_name);
+    std::fs::write(&nfd_path, b"old").unwrap();
+    let dir_link = ws.join("link-dir");
+    make_link(&dir_link, &real);
+    let ext = dir.path().join("ext.js");
+    std::fs::write(&ext, super::super::pi::PI_EXTENSION_JS).unwrap();
+    std::fs::write(dir.path().join("plinth-pi-gate.json"), serde_json::to_string(&json!({"enabled": ["read", "ls", "edit"], "workspace": ws})).unwrap()).unwrap();
+    let harness = dir.path().join("harness-fallback.mjs");
+    std::fs::write(
+        &harness,
+        r#"
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+const [,, extPath, ws, linkDir, nfcName] = process.argv;
+const mod = await import(pathToFileURL(extPath).href);
+const handlers = {};
+mod.default({ on(name, fn) { (handlers[name] ||= []).push(fn); } });
+let answer = false;
+let confirms = [];
+const ctx = { cwd: ws, ui: { confirm: async (_title, message) => { confirms.push(JSON.parse(message)); return answer; }, notify: () => {} }, getSystemPromptOptions: () => ({}) };
+const uncDir = path.resolve(path.join(ws, "unc-target"));
+const calls = [];
+const lstat = fs.lstatSync;
+const readlink = fs.readlinkSync;
+fs.lstatSync = (...args) => {
+  const abs = path.resolve(String(args[0]));
+  calls.push(["lstat", abs]);
+  if (abs === uncDir) return { isSymbolicLink: () => true, isDirectory: () => false };
+  if (abs.startsWith(uncDir + path.sep)) { const e = new Error("synthetic missing"); e.code = "ENOENT"; throw e; }
+  return lstat.apply(fs, args);
+};
+fs.readlinkSync = (...args) => {
+  const abs = path.resolve(String(args[0]));
+  calls.push(["readlink", abs]);
+  if (abs === uncDir) return "\\\\synthetic-server\\share";
+  return readlink.apply(fs, args);
+};
+answer = false;
+confirms = [];
+const edit = await handlers.tool_call[0]({ toolName: "edit", toolCallId: "edit-nfd", input: { path: path.join(linkDir, nfcName), edits: [{ oldText: "old", newText: "new" }] } }, ctx);
+const editConfirm = confirms[0] ?? null;
+calls.length = 0;
+confirms = [];
+const unc = await handlers.tool_call[0]({ toolName: "read", toolCallId: "read-unc", input: { path: path.join(uncDir, "secret.txt") } }, ctx);
+const uncConfirm = confirms[0] ?? null;
+const probes = calls.filter(([, p]) => /^[\\/]{2}/.test(p) || (p !== uncDir && p.startsWith(uncDir + path.sep)));
+console.log(JSON.stringify({ edit: { result: edit ?? null, confirm: editConfirm }, unc: { result: unc ?? null, confirm: uncConfirm, probes } }));
+"#,
+    )
+    .unwrap();
+    let got = node(&harness, &[ext.to_str().unwrap(), ws.to_str().unwrap(), dir_link.to_str().unwrap(), nfc_name]);
+    assert_eq!(got["edit"]["result"]["block"], true, "{}: {}", nfc_name, got["edit"]);
+    let resolved = got["edit"]["confirm"]["resolved"].as_str().expect("the edit confirm carries its resolved path");
+    assert_eq!(
+        std::fs::canonicalize(resolved).unwrap(),
+        std::fs::canonicalize(&nfd_path).unwrap(),
+        "NFC spelling through a local link resolves to the existing NFD file: {}",
+        got["edit"]
+    );
+    assert_eq!(got["edit"]["confirm"]["inside"], true, "{}", got["edit"]);
+    assert_eq!(got["unc"]["result"]["block"], true, "{}", got["unc"]);
+    assert_eq!(got["unc"]["confirm"]["remote"], true, "{}", got["unc"]);
+    assert_eq!(got["unc"]["probes"], json!([]), "the UNC target is not probed before the dialog: {}", got["unc"]);
+}
+
 #[tokio::test]
 async fn inside_reads_are_recorded_exported_and_rebuilt_after_reopen_and_branch_switch() {
     let mut rig = rig_with(|app| app.instance.lock().unwrap().ctx = 8192);

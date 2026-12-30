@@ -112,21 +112,37 @@ function readCandidates(filePath, cwd) {
   return [...seen.values()];
 }
 
-// Checks existence one component at a time with lstat only, stopping at the first link and never following it. A
-// UNC/device path is treated as present without touching it, so the link resolver can classify it as remote first.
-function probeNoFollow(absolutePath) {
-  if (isNetworkOrDevicePath(absolutePath)) return { ok: true };
+// Checks existence one component at a time with lstat only, never following the final component. Local intermediate
+// links are followed by readlink so spelling fallback still finds an existing file; a UNC/device target is treated as
+// present without touching it, so the link resolver can classify it as remote first.
+function probeNoFollow(absolutePath, depth = 0) {
+  if (depth >= 40 || isNetworkOrDevicePath(absolutePath) || isRemoteFileUrl(absolutePath)) return { ok: true };
   const base = path.parse(absolutePath).root;
   const rest = absolutePath.slice(base.length).split(path.sep).filter(Boolean);
   let current = base;
-  for (const part of rest) {
-    const next = path.join(current, part);
-    if (isNetworkOrDevicePath(next)) return { ok: true };
+  for (let i = 0; i < rest.length; i += 1) {
+    const next = path.join(current, rest[i]);
+    if (isNetworkOrDevicePath(next) || isRemoteFileUrl(next)) return { ok: true };
+    let st;
     try {
-      const st = fs.lstatSync(next);
-      if (st.isSymbolicLink()) return { ok: true };
+      st = fs.lstatSync(next);
     } catch (e) {
       return { ok: false, code: e && e.code };
+    }
+    if (st.isSymbolicLink()) {
+      if (i === rest.length - 1) return { ok: true };
+      let link;
+      try {
+        link = fs.readlinkSync(next);
+      } catch {
+        return { ok: true };
+      }
+      if (isNetworkOrDevicePath(link) || isRemoteFileUrl(link)) return { ok: true };
+      const target = path.isAbsolute(link) ? path.resolve(link) : path.resolve(current, link);
+      const remaining = rest.slice(i + 1);
+      const joined = remaining.length ? path.resolve(target, ...remaining) : target;
+      if (isNetworkOrDevicePath(joined) || isRemoteFileUrl(joined)) return { ok: true };
+      return probeNoFollow(joined, depth + 1);
     }
     current = next;
   }
