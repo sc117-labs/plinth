@@ -450,6 +450,31 @@ async fn real_handle(app: &Arc<App>) -> tauri::AppHandle {
         .build(tauri::generate_context!()).expect("isolated Tauri handle").handle().clone()
 }
 
+fn percentile(sorted: &[f64], p: f64) -> Option<f64> {
+    if sorted.is_empty() { return None; }
+    let rank = ((sorted.len() - 1) as f64 * p).round() as usize;
+    Some(sorted[rank.min(sorted.len() - 1)])
+}
+
+fn print_unit_metrics(events: &[Value], label: &str) {
+    let mut walls: Vec<f64> = events.iter()
+        .filter(|e| e["type"] == "response.unit.metrics")
+        .filter_map(|e| e["wall_clock_ms"].as_f64())
+        .collect();
+    walls.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let spoken = events.iter().filter(|e| e["type"] == "response.spoken.end").count();
+    let tool_calls = events.iter().filter(|e| e["type"] == "response.tool_call.done").count();
+    eprintln!(
+        "e2e metrics {label}: units={} wall_ms p50={:.1} p95={:.1} max={:.1} spoken_ends={} tool_calls={}",
+        walls.len(),
+        percentile(&walls, 0.5).unwrap_or(0.0),
+        percentile(&walls, 0.95).unwrap_or(0.0),
+        walls.last().copied().unwrap_or(0.0),
+        spoken,
+        tool_calls,
+    );
+}
+
 async fn wait_events_until(events: &Arc<Mutex<Vec<Value>>>, timeout: std::time::Duration, mut done: impl FnMut(&[Value]) -> bool) -> Vec<Value> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
@@ -507,6 +532,7 @@ async fn live_e2e_real_engine_voice_asks_hardware_tool_and_speaks_answer() {
         tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
     }
     let evs = events.lock().unwrap().clone();
+    print_unit_metrics(&evs, "hybrid-fit-hardware-and-answer");
     eprintln!("event types: {:?}", evs.iter().map(|e| e["type"].clone()).collect::<Vec<_>>());
     let tool_call = evs.iter().find(|e| e["type"] == "response.tool_call.done" && e["call"]["name"] == "get_hardware");
     assert!(tool_call.is_some(), "model did not call get_hardware: {evs:?}");
@@ -545,7 +571,18 @@ async fn live_e2e_real_engine_voice_asks_start_model_confirmation_then_starts() 
     app.ui.lock().unwrap()["notifications"] = json!(false);
     let lib = d.path().join("library");
     let model_dir = std::path::PathBuf::from(std::env::var("PLINTH_LIVE_MODEL_DIR").unwrap());
-    let real_model = model_dir.join("MiniCPM-o-5_5-Q4_K_M.gguf");
+    // The Hybrid FIT model folder only contains FIT-Q4-Min.gguf; the start_engine fixture uses the
+    // official Q4_K_M file from the sibling models folder when needed.
+    let mut real_model = model_dir.join("MiniCPM-o-5_5-Q4_K_M.gguf");
+    if !real_model.is_file() {
+        if let Some(parent) = model_dir.parent() {
+            let sibling = parent.join("models").join("MiniCPM-o-5_5-Q4_K_M.gguf");
+            if sibling.is_file() {
+                real_model = sibling;
+            }
+        }
+    }
+    assert!(real_model.is_file(), "missing real model fixture: {}", real_model.display());
     let dir = lib.join("models/local/本地模型/imported");
     std::fs::create_dir_all(&dir).unwrap();
     let link = dir.join("TestModel-Q4_K_M.gguf");
@@ -623,6 +660,7 @@ async fn live_e2e_real_engine_voice_asks_start_model_confirmation_then_starts() 
     if offline {
         assert!(!super::status(&app).await["engine"]["running"].as_bool().unwrap_or(true), "explicit click stopped Pilot");
     }
+    print_unit_metrics(&events.lock().unwrap().clone(), "hybrid-fit-confirm-then-start-model");
     let after = wait_events_until(&events, std::time::Duration::from_secs(180), |evs| evs.iter().any(|e| e["type"] == "live.tool.status" && e["tool"] == "start_engine" && matches!(e["status"].as_str(), Some("done" | "failed")))).await;
     assert!(after.iter().any(|e| e["type"] == "live.tool.status" && e["tool"] == "start_engine" && e["status"] == "done"), "start did not complete: {:?}", after.iter().rev().take(8).collect::<Vec<_>>());
     let _ = super::super::engine::stop_instance(&app, &handle).await;
@@ -825,6 +863,7 @@ async fn context_full_auto_renews_with_recap_and_expires_old_cards() {
     };
     *app.live.engine.lock().await = Some(LiveEngine {
         child: Some(child), job: None, pid: 0, port, exe: "fake".into(), model: "model.gguf".into(),
+        poly: None, kind: "llama_cpp", poly_pid: None, poly_port: None, poly_log: None, server_log: None,
         temp_dir: temp, params: json!({"max_spoken_tokens": 24}), generation: 1,
     });
 
@@ -916,6 +955,7 @@ async fn hiding_to_tray_stops_live_engine_and_session() {
     };
     *app.live.engine.lock().await = Some(LiveEngine {
         child: Some(child), job: None, pid: 0, port: 1, exe: "fake".into(), model: "m.gguf".into(),
+        poly: None, kind: "llama_cpp", poly_pid: None, poly_port: None, poly_log: None, server_log: None,
         temp_dir: temp, params: json!({}), generation: 3,
     });
     super::stop_for_window_hide(&app, &handle);
@@ -1071,6 +1111,7 @@ async fn kill_owned_stops_only_the_child_this_engine_started() {
     let mut engine = LiveEngine {
         child: Some(owned),
         job: None,
+        poly: None, kind: "llama_cpp", poly_pid: None, poly_port: None, poly_log: None, server_log: None,
         pid: 0,
         port: 1,
         exe: std::path::PathBuf::from("fake"),
@@ -1088,3 +1129,6 @@ async fn kill_owned_stops_only_the_child_this_engine_started() {
     let _ = other.kill();
     let _ = other.wait();
 }
+
+#[path = "hybrid_tests.rs"]
+mod hybrid_tests;

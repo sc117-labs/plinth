@@ -19,6 +19,41 @@ Hugging Face / ModelScope downloader from Plinth's settings. It writes the publi
 `<library>/models/openbmb/MiniCPM-o-5_5-gguf/<revision>/` unchanged, including the fixed
 `token2wav-gguf/` folder name.
 
+## Hybrid engine (PolyStrata + llama-omni-server)
+
+When the configured engine folder contains both `llama-omni-server` and `strata-poly` (flat, under
+`bin/`, or in the development workspace layout `engine/llama.cpp-omni/build_hybrid/bin` +
+`engine/PolyStrata/engine/build_hybrid`), Live starts the hybrid stack directly from Rust with no
+Python dependency. If `strata-poly` is absent from the engine folder, the pure llama.cpp path is
+unchanged (single `llama-omni-server` child, same argv, env and health checks).
+
+- Layout follows `LAUNCH_CONTRACT.md`. Model probing prefers `FIT-Q4-Min.gguf` in the configured
+  model folder, then `<root>/models/FIT-Q4-Min.gguf`, `<root>/models_fit/FIT-Q4-Min.gguf`, and
+  finally the official `MiniCPM-o-5_5-Q4_K_M.gguf`; sibling tower folders must include
+  `token2wav-gguf/`. No FIT download is offered.
+- Both children are created inside one kill-on-close Job Object and always bind `127.0.0.1` only.
+  Before spawning, Rust reads **GPU0 free VRAM** (`nvidia-smi --id=0 ... memory.free`) and computes
+  `max_vram = clamp(free - 5471 - 900 - 512, 2400, cap)` (cap default 16384 MiB). If the raw budget
+  is below 2400 MiB, start is refused with a readable error and no child is spawned. A manual
+  `max_vram_mib` skips reading free VRAM and is recorded as `source=cli`; the budget is logged.
+  Only GPU0 is used (`CUDA_VISIBLE_DEVICES=0`), never GPU1 or other cards.
+- PolyStrata starts first with `--serve --max-vram-mib <budget> --max-context 32768 --threads 8
+  --ram-experts-mib 4096` and `STRATA_HYBRID_PORT`. Readiness waits for `listening on` in its
+  merged log (120 s), never by probing the single-client TCP port. Then llama-omni-server starts
+  with `-ngl 0 -c 32768 -b 2048 -ub 512 -t 8 --seed 123`, `PLINTH_POLY=1`,
+  `PLINTH_POLY_PORT` and the documented OMNI/LLAMA env defaults; health is polled (60 s), then
+  `omni_init` must answer `{"success":true}` (300 s) before `WS /backend` opens. Every wait stage
+  polls both children and cancels/cleans both on exit or on a stop during startup.
+- Child stdout/stderr logs are kept under `<profile>/live-logs/launcher_<stamp>_<gen>_poly.log`
+  and `..._server.log` (failure messages include the log path/tail and these logs survive cleanup).
+  Per-session temp/output stays private and is removed on stop.
+- Supervision polls both children every 250 ms: if either exits, Rust stops the session, expires
+  pending confirmation cards, kills the other child (server first, then PolyStrata, up to 6 s each),
+  closes the Job Object and emits `live.failed` with code `live_engine_exited` and a readable
+  detail. Stop, minimize-to-tray and app exit all take the same stop path and end both processes.
+- The Live status and page show which engine is in use (hybrid or llama.cpp) and which model file is
+  selected (`FIT-Q4-Min.gguf` vs official `Q4_K_M`); `live.started` carries `kind` and `model`.
+
 ## Engine launch
 
 - Argv always fixes `--host 127.0.0.1` and `-c 32768`; the port is an ephemeral loopback port.
@@ -79,11 +114,16 @@ bounded strings, no control characters).
 
 - `cargo test -p plinth-desktop --lib real::live::tests` — fake `/backend` server tests (init
   before WS, session.init, audio events with missing padding, tool_result/standalone_event,
-  strict args, single-card defaults, owned-process stop, barge-in expiry).
+  strict args, single-card defaults, owned-process stop, barge-in expiry) plus hybrid tests with
+  fake PolyStrata/omni processes (compiled from `tools/fake-live-hybrid-engine.rs` by `rustc`) covering
+  budget formula, layout/model choice, startup order, readiness, failures, mutual kill, full
+  start/WS/stop and pure-llama.cpp fallback when `strata-poly` is absent.
 - `node --test crates/plinth-desktop/tools/test-live.mjs` (and the full `tools/test-*.mjs` suite).
-- Real-engine ignored tests (require `PLINTH_LIVE_ENGINE_DIR` and `PLINTH_LIVE_MODEL_DIR`):
+- Real-engine ignored tests (require `PLINTH_LIVE_ENGINE_DIR` and `PLINTH_LIVE_MODEL_DIR`; with the
+  hybrid engine folder set the first runs FIT/PolyStrata end-to-end):
   `live_e2e_real_engine_voice_asks_hardware_tool_and_speaks_answer` and
-  `live_e2e_real_engine_voice_asks_start_model_confirmation_then_starts`.
+  `live_e2e_real_engine_voice_asks_start_model_confirmation_then_starts`. They print per-unit
+  `response.unit.metrics` wall-clock p50/p95 for measurement.
 
 Not verified in this pilot: real microphone / echo / camera hardware, real 16G consumer card
 (sm_120 build), release engine-component packaging, and LAN/remote access (out of scope).

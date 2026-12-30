@@ -3,6 +3,7 @@
 
 pub mod cmds;
 pub mod engine;
+pub mod hybrid;
 pub mod model;
 pub mod tools;
 
@@ -75,28 +76,34 @@ pub fn component_installed(app: &App) -> bool {
 pub async fn status(app: &Arc<App>) -> Value {
     let component = engine::component_status(app);
     let root = app.library_root().await;
-    let (model_dir, model_source) = engine::configured_model_dir(app, &root);
-    let model_status = match model_dir.as_deref() {
-        None => json!({ "installed": false, "source": model_source, "dir": null, "missing": [engine::MODEL_FILE] }),
-        Some(dir) => {
-            let missing = engine::model_layout_problems(dir);
-            let installed = missing.is_empty();
+    let layout = engine::configured_engine_dir(app).0.as_deref().map(engine::resolve_layout).unwrap_or_default();
+    let model_status = match engine::locate_model(app, &root, layout.root.as_deref()) {
+        None => json!({
+            "installed": false, "source": "none", "dir": null, "file": null, "model_file": null, "kind": null,
+            "missing": [engine::FIT_MODEL_FILE, engine::MODEL_FILE],
+        }),
+        Some(loc) => {
+            let missing = engine::model_layout_problems(&loc.dir);
+            let selected = loc.file.clone().or_else(|| engine::model_path_of(&loc.dir));
+            let installed = missing.is_empty() && selected.is_some();
             json!({
                 "installed": installed,
-                "source": model_source,
-                "dir": match engine::model_path_of(dir) { Some(p) => p.parent().unwrap_or(dir).display().to_string(), None => dir.display().to_string() },
-                "model_file": engine::model_path_of(dir).map(|p| p.display().to_string()),
+                "source": loc.source,
+                "dir": loc.dir.display().to_string(),
+                "file": selected.as_ref().and_then(|p| p.file_name()).and_then(|n| n.to_str()),
+                "model_file": selected.as_ref().map(|p| p.display().to_string()),
+                "kind": selected.as_ref().map(|p| engine::model_kind_of(p)),
                 "missing": missing,
             })
         }
     };
     let hw = app.hardware().await;
     let defaults = engine::plan_params(&hw, &json!({})).unwrap_or_else(|e| json!({ "error": e }));
-    let (engine_alive, engine_port, engine_pid, engine_params, engine_model) = {
+    let (engine_alive, engine_port, engine_pid, poly_pid, poly_port, engine_kind, engine_params, engine_model) = {
         let mut e = app.live.engine.lock().await;
         match e.as_mut() {
-            Some(eng) => (eng.alive(), eng.port, eng.pid, eng.params.clone(), eng.model.display().to_string()),
-            None => (false, 0, 0, Value::Null, String::new()),
+            Some(eng) => (eng.alive(), eng.port, eng.pid, eng.poly_pid, eng.poly_port, eng.kind, eng.params.clone(), eng.model.display().to_string()),
+            None => (false, 0, 0, None, None, component["kind"].as_str().unwrap_or("llama_cpp"), Value::Null, String::new()),
         }
     };
     let session_info = {
@@ -112,9 +119,12 @@ pub async fn status(app: &Arc<App>) -> Value {
     json!({
         "engine": {
             "component": component,
+            "kind": engine_kind,
             "running": engine_alive,
             "port": engine_port,
             "pid": engine_pid,
+            "poly_pid": poly_pid,
+            "poly_port": poly_port,
             "params": engine_params,
             "model": engine_model,
         },
@@ -429,114 +439,181 @@ pub async fn start(app: &Arc<App>, handle: &AppHandle, input_mode: &str, overrid
         "audio" | "omni" => input_mode,
         _ => return Err(coded("live_invalid_mode", "input_mode must be audio or omni")),
     };
-    let comp = engine::component_status(app);
-    let exe = comp["exe"].as_str().filter(|s| !s.is_empty()).map(PathBuf::from).ok_or_else(|| coded("live_engine_missing", ""))?;
+    let (engine_dir, _) = engine::configured_engine_dir(app);
+    let engine_dir = engine_dir.ok_or_else(|| coded("live_engine_missing", ""))?;
+    let layout = engine::resolve_layout(&engine_dir);
+    let exe = layout.server_exe.clone().ok_or_else(|| coded("live_engine_missing", ""))?;
+    let hybrid_mode = layout.poly_exe.is_some();
     let root = app.library_root().await;
-    let (model_dir, _) = engine::configured_model_dir(app, &root);
-    let model_dir = model_dir.ok_or_else(|| coded("live_model_missing", ""))?;
-    let model_path = engine::model_path_of(&model_dir).ok_or_else(|| coded("live_model_missing", &model_dir.display().to_string()))?;
+    let model_loc = engine::locate_model(app, &root, layout.root.as_deref()).ok_or_else(|| coded("live_model_missing", ""))?;
+    let model_dir = model_loc.dir.clone();
+    let model_path = model_loc.file.clone().or_else(|| engine::model_path_of(&model_dir)).ok_or_else(|| coded("live_model_missing", &model_dir.display().to_string()))?;
     let missing = engine::model_layout_problems(&model_dir);
     if !missing.is_empty() {
         return Err(coded("live_model_incomplete", &missing.join(", ")));
     }
-    if !Path::new(&model_path).is_file() {
+    if !model_path.is_file() {
         return Err(coded("live_model_missing", &model_path.display().to_string()));
     }
     let hw = app.refresh_hardware().await;
-    let eff = engine::plan_params(&hw, overrides).map_err(|e| coded("live_invalid_params", &e))?;
-    let eff_mode = eff["mode"].as_str().unwrap_or("cpu_moe");
-    if eff_mode == "cpu_moe" {
-        // Keep the report's exact default for low-VRAM machines unless the user changed each field.
-        // plan_params already filled 26/no-mmap when not overridden.
-    }
+    let eff = if hybrid_mode {
+        let manual = overrides.get("max_vram_mib").and_then(Value::as_u64).unwrap_or(0) > 0;
+        let free = if manual {
+            None
+        } else {
+            match tokio::time::timeout(Duration::from_secs(10), tokio::task::spawn_blocking(hybrid::read_gpu0_free_mib)).await {
+                Err(_) => return Err(coded("live_hybrid_vram_too_low", "timed out reading GPU0 free memory")),
+                Ok(Err(e)) => return Err(coded("live_hybrid_vram_too_low", &format!("{e}"))),
+                Ok(Ok(Ok(v))) => Some(v),
+                Ok(Ok(Err(e))) => return Err(coded("live_hybrid_vram_too_low", &e)),
+            }
+        };
+        hybrid::plan_params(free, overrides).map_err(|e| coded(if e.starts_with("GPU free") { "live_hybrid_vram_too_low" } else { "live_invalid_params" }, &e))?
+    } else {
+        engine::plan_params(&hw, overrides).map_err(|e| coded("live_invalid_params", &e))?
+    };
     // Stop only processes this app started; a foreign engine or port is never touched.
     stop_current(app, Some(handle), "session_replaced", false).await;
     let gen = app.live.gen.fetch_add(1, Ordering::SeqCst) + 1;
     let temp_dir = engine::temp_root_for(app, gen);
-    // Remove stale per-session media folders left by an earlier crash; all current media is memory/IPC
-    // plus this engine temp folder, which is deleted on stop and on live.started replacement.
     if let Some(base) = temp_dir.parent() { let _ = std::fs::remove_dir_all(base); }
     std::fs::create_dir_all(temp_dir.join("output")).map_err(|e| coded("live_start_failed", &e.to_string()))?;
-    let (child, port, job) = match engine::spawn_engine(&exe, &model_path, &eff, &temp_dir).await {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = std::fs::remove_dir_all(&temp_dir);
+    let mut port: u16;
+    let pid: u32;
+    if hybrid_mode {
+        emit(handle, json!({
+            "type": "live.status", "state": "starting_engine",
+            "port": eff["http_port"].as_u64().unwrap_or(0),
+            "pid": 0, "params": eff, "started_ms": now_ms(),
+        }));
+        let launched = match hybrid::launch(app, handle, &layout, &model_path, &eff, &temp_dir, gen).await {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&temp_dir);
+                if e == hybrid::CANCELLED || app.live.gen.load(Ordering::SeqCst) != gen {
+                    return Err(coded("live_start_cancelled", ""));
+                }
+                emit(handle, json!({ "type": "live.failed", "code": "live_engine_start_failed", "detail": e }));
+                return Err(coded("live_engine_start_failed", &e));
+            }
+        };
+        port = launched.http_port;
+        pid = launched.server.id();
+        let poly_pid = launched.poly.id();
+        {
+            let mut slot = app.live.engine.lock().await;
+            *slot = Some(engine::LiveEngine {
+                child: Some(launched.server),
+                poly: Some(launched.poly),
+                job: Some(launched.job),
+                kind: "hybrid",
+                pid,
+                poly_pid: Some(poly_pid),
+                port,
+                poly_port: Some(launched.poly_port),
+                exe: exe.clone(),
+                model: model_path.clone(),
+                poly_log: Some(launched.poly_log),
+                server_log: Some(launched.server_log),
+                temp_dir: temp_dir.clone(),
+                params: eff.clone(),
+                generation: gen,
+            });
+        }
+        {
+            let (a, h) = (app.clone(), handle.clone());
+            tokio::spawn(async move { hybrid::supervise(a, h, gen).await; });
+        }
+    } else {
+        let (child, spawned_port, job) = match engine::spawn_engine(&exe, &model_path, &eff, &temp_dir).await {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(&temp_dir);
+                emit(handle, json!({ "type": "live.failed", "code": "live_engine_start_failed", "detail": e }));
+                return Err(coded("live_engine_start_failed", &e));
+            }
+        };
+        port = spawned_port;
+        let pid_value = child.id();
+        {
+            let mut slot = app.live.engine.lock().await;
+            *slot = Some(engine::LiveEngine {
+                child: Some(child),
+                poly: None,
+                job: Some(job),
+                kind: "llama_cpp",
+                pid: pid_value,
+                poly_pid: None,
+                port,
+                poly_port: None,
+                exe: exe.clone(),
+                model: model_path.clone(),
+                poly_log: None,
+                server_log: None,
+                temp_dir: temp_dir.clone(),
+                params: eff.clone(),
+                generation: gen,
+            });
+        }
+        pid = pid_value;
+        emit(handle, json!({
+            "type": "live.status",
+            "state": "starting_engine",
+            "port": port,
+            "pid": pid,
+            "params": eff,
+            "started_ms": now_ms(),
+        }));
+        let cleanup = |app: Arc<App>| async move {
+            let e = app.live.engine.lock().await.take();
+            if let Some(mut e) = e {
+                e.kill_owned().await;
+            }
+        };
+        if let Err(e) = wait_health_owned(app, port, gen, Duration::from_secs(90)).await {
+            if app.live.gen.load(Ordering::SeqCst) == gen {
+                cleanup(app.clone()).await;
+            }
             emit(handle, json!({ "type": "live.failed", "code": "live_engine_start_failed", "detail": e }));
             return Err(coded("live_engine_start_failed", &e));
         }
-    };
-    let pid = child.id();
-    {
-        let mut slot = app.live.engine.lock().await;
-        *slot = Some(engine::LiveEngine {
-            child: Some(child),
-            job: Some(job),
-            pid,
-            port,
-            exe: exe.clone(),
-            model: model_path.clone(),
-            temp_dir: temp_dir.clone(),
-            params: eff.clone(),
-            generation: gen,
-        });
-    }
-    emit(handle, json!({
-        "type": "live.status",
-        "state": "starting_engine",
-        "port": port,
-        "pid": pid,
-        "params": eff,
-        "started_ms": now_ms(),
-    }));
-    let cleanup = |app: Arc<App>| async move {
-        let e = app.live.engine.lock().await.take();
-        if let Some(mut e) = e {
-            e.kill_owned().await;
-        }
-    };
-    if let Err(e) = wait_health_owned(app, port, gen, Duration::from_secs(90)).await {
-        if app.live.gen.load(Ordering::SeqCst) == gen {
-            cleanup(app.clone()).await;
-        }
-        emit(handle, json!({ "type": "live.failed", "code": "live_engine_start_failed", "detail": e }));
-        return Err(coded("live_engine_start_failed", &e));
-    }
-    emit(handle, json!({ "type": "live.status", "state": "initializing", "port": port, "pid": pid, "params": eff }));
-    let init_payload = engine::omni_init_payload(&temp_dir.join("output"));
-    let init = tokio::time::timeout(Duration::from_secs(900), app.http.post(format!("http://127.0.0.1:{port}/v1/stream/omni_init")).json(&init_payload).send()).await;
-    let init_ok = match init {
-        Err(_) => Err("omni_init timed out".to_string()),
-        Ok(Err(e)) => Err(format!("omni_init request failed: {e}")),
-        Ok(Ok(resp)) => {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            if !status.is_success() {
-                Err(format!("omni_init failed (HTTP {status}): {}", body.chars().take(300).collect::<String>()))
-            } else {
-                match serde_json::from_str::<Value>(&body) {
-                    Ok(v) if v["success"] == true => Ok(()),
-                    Ok(_) => Err(format!("omni_init did not succeed: {}", body.chars().take(300).collect::<String>())),
-                    Err(e) => Err(format!("omni_init returned non-JSON: {e}")),
+        emit(handle, json!({ "type": "live.status", "state": "initializing", "port": port, "pid": pid, "params": eff }));
+        let init_payload = engine::omni_init_payload(&temp_dir.join("output"));
+        let init = tokio::time::timeout(Duration::from_secs(900), app.http.post(format!("http://127.0.0.1:{port}/v1/stream/omni_init")).json(&init_payload).send()).await;
+        let init_ok = match init {
+            Err(_) => Err("omni_init timed out".to_string()),
+            Ok(Err(e)) => Err(format!("omni_init request failed: {e}")),
+            Ok(Ok(resp)) => {
+                let status = resp.status();
+                let body = resp.text().await.unwrap_or_default();
+                if !status.is_success() {
+                    Err(format!("omni_init failed (HTTP {status}): {}", body.chars().take(300).collect::<String>()))
+                } else {
+                    match serde_json::from_str::<Value>(&body) {
+                        Ok(v) if v["success"] == true => Ok(()),
+                        Ok(_) => Err(format!("omni_init did not succeed: {}", body.chars().take(300).collect::<String>())),
+                        Err(e) => Err(format!("omni_init returned non-JSON: {e}")),
+                    }
                 }
             }
-        }
-    };
-    if app.live.gen.load(Ordering::SeqCst) != gen {
+        };
         if app.live.gen.load(Ordering::SeqCst) != gen {
-            // A stop raced the init: clean up our own engine only if it is still the one we stored for this gen.
             let mut slot = app.live.engine.lock().await;
             if slot.as_ref().is_some_and(|e| e.generation == gen) {
                 if let Some(mut e) = slot.take() {
                     e.kill_owned().await;
                 }
             }
+            return Err(coded("live_start_cancelled", ""));
         }
-        return Err(coded("live_start_cancelled", ""));
+        if let Err(e) = init_ok {
+            cleanup(app.clone()).await;
+            emit(handle, json!({ "type": "live.failed", "code": "live_engine_init_failed", "detail": e }));
+            return Err(coded("live_engine_init_failed", &e));
+        }
     }
-    if let Err(e) = init_ok {
-        cleanup(app.clone()).await;
-        emit(handle, json!({ "type": "live.failed", "code": "live_engine_init_failed", "detail": e }));
-        return Err(coded("live_engine_init_failed", &e));
+    if app.live.gen.load(Ordering::SeqCst) != gen {
+        return Err(coded("live_start_cancelled", ""));
     }
     emit(handle, json!({ "type": "live.status", "state": "connecting", "port": port, "pid": pid }));
     let max_tokens = eff["max_spoken_tokens"].as_u64().unwrap_or(24) as u32;
@@ -544,7 +621,10 @@ pub async fn start(app: &Arc<App>, handle: &AppHandle, input_mode: &str, overrid
     let client = match engine::connect_backend(port, init_msg).await {
         Ok(c) => c,
         Err(e) => {
-            cleanup(app.clone()).await;
+            let mut slot = app.live.engine.lock().await;
+            if slot.as_ref().is_some_and(|en| en.generation == gen) {
+                if let Some(mut en) = slot.take() { en.kill_owned().await; }
+            }
             emit(handle, json!({ "type": "live.failed", "code": "live_connect_failed", "detail": e }));
             return Err(coded("live_connect_failed", &e));
         }
@@ -584,6 +664,7 @@ pub async fn start(app: &Arc<App>, handle: &AppHandle, input_mode: &str, overrid
     let started_event = json!({
         "type": "live.started",
         "input_mode": input_mode,
+        "kind": if hybrid_mode { "hybrid" } else { "llama_cpp" },
         "port": port,
         "pid": pid,
         "model": model_path.display().to_string(),

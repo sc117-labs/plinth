@@ -89,8 +89,64 @@ export function destroy() {
   el()?.replaceChildren();
 }
 
+function engineKindText(kind) {
+  return kind === 'hybrid' ? t('live.engine_kind_hybrid') : t('live.engine_kind_llama_cpp');
+}
+
+function modelKindText(kind) {
+  if (kind === 'fit') return t('live.model_kind_fit');
+  if (kind === 'official') return t('live.model_kind_official');
+  if (kind === 'custom') return t('live.model_kind_custom');
+  return '';
+}
+
+function modelFileOf(path) {
+  const text = String(path || '');
+  if (!text) return '';
+  const parts = text.split(/[\\/]/).filter(Boolean);
+  return parts.length ? parts[parts.length - 1] : text;
+}
+
+function refreshEngineInUse(root) {
+  if (!root || !live) return;
+  const status = live.statusInfo || {};
+  const session = live.state?.session;
+  const kind = session?.kind || status.engine?.kind || status.engine?.component?.kind || 'llama_cpp';
+  const engineEl = $('#live-engine-in-use', root);
+  if (engineEl) engineEl.textContent = engineKindText(kind);
+  const configuredModel = session?.model || status.engine?.model || status.model?.model_file || '';
+  const fileEl = $('#live-model-in-use', root);
+  if (fileEl) {
+    const file = modelFileOf(configuredModel) || status.model?.file || '';
+    const kindValue = status.model?.kind || (file === 'FIT-Q4-Min.gguf' ? 'fit' : file === 'MiniCPM-o-5_5-Q4_K_M.gguf' ? 'official' : '');
+    fileEl.textContent = file ? `${file}${modelKindText(kindValue) ? ' · ' + modelKindText(kindValue) : ''}` : t('live.model_missing');
+  }
+}
+
 function paramsInputs(status) {
   const d = status.defaults || {};
+  const hybrid = status.engine?.kind === 'hybrid';
+  if (hybrid) {
+    return `
+    <details class="live-advanced card">
+      <summary>${ico('tuning', true)}<span>${esc(t('live.advanced'))}</span></summary>
+      <div class="live-params">
+        <div class="live-param-row">
+          <label for="live-p-max-vram">${esc(t('live.max_vram_mib'))}</label>
+          <input class="input" id="live-p-max-vram" type="number" min="2400" max="131072" step="1" value="" placeholder="${esc(t('live.max_vram_auto'))}" data-live-param="max_vram_mib">
+        </div>
+        <div class="live-param-row">
+          <label for="live-p-ram-experts">${esc(t('live.ram_experts_mib'))}</label>
+          <input class="input" id="live-p-ram-experts" type="number" min="0" max="131072" step="1" value="${esc(String(d.ram_experts_mib ?? 4096))}" data-live-param="ram_experts_mib">
+        </div>
+        <p class="t-meta">${esc(t('live.hybrid_params_note'))}</p>
+        <div class="chips">
+          <button type="button" class="btn btn-ghost sm" data-action="live-params-reset">${ico('reset', true)}<span>${esc(t('live.params_reset'))}</span></button>
+          <span class="t-meta" id="live-params-note">${esc(t('live.defaults_hint'))}</span>
+        </div>
+      </div>
+    </details>`;
+  }
   const cards = Array.isArray(d.cards) ? d.cards : [];
   const gpuSelect = cards.length > 1 ? `<div class="live-param-row">
           <label for="live-p-gpu">${esc(t('live.gpu_choice'))}</label>
@@ -131,11 +187,14 @@ function drawShell(root, status) {
   const defaults = status.defaults || {};
   const engineDir = comp.source === 'settings' ? (comp.dir || '') : '';
   const modelDir = model.source === 'settings' ? (model.dir || '') : '';
-  const modeLabel = defaults.full_gpu ? t('live.mode_full_gpu') : t('live.mode_cpu_moe');
+  const engineKind = status.engine?.kind || comp.kind || 'llama_cpp';
+  const modeLabel = engineKind === 'hybrid' ? t('live.mode_hybrid') : (defaults.full_gpu ? t('live.mode_full_gpu') : t('live.mode_cpu_moe'));
   const gpu = defaults.gpu
     ? t('live.gpu', { name: raw(defaults.gpu.name || ''), free: raw(String(defaults.gpu.free_gib ?? '—')) })
     : '';
   const engineState = comp.installed ? t('live.engine_ready') : t('live.engine_missing');
+  const modelUseFile = modelFileOf(model.model_file || model.file || '');
+  const modelUseKind = modelKindText(model.kind);
   const modelState = model.installed
     ? t('live.model_ready')
     : (model.missing?.length ? t('live.model_incomplete', { missing: (model.missing || []).join(', ') }) : t('live.model_missing'));
@@ -183,6 +242,7 @@ function drawShell(root, status) {
         <section class="card live-setup-card">
           <header><h2 class="t-section">${esc(t('live.engine'))}</h2></header>
           <p class="live-ok" id="live-engine-state">${esc(engineState)}</p>
+          <p class="t-meta live-engine-kind">${esc(t('live.engine_in_use'))} <strong id="live-engine-in-use">${esc(engineKindText(engineKind))}</strong></p>
           <div class="field">
             <label for="live-engine-dir">${esc(t('live.engine_dir'))}</label>
             <input class="input mono" id="live-engine-dir" type="text" spellcheck="false" autocomplete="off" value="${esc(engineDir)}" placeholder="${ta('live.paths_placeholder')}">
@@ -194,6 +254,7 @@ function drawShell(root, status) {
           </div>
           <div class="field">
             <p class="t-meta" id="live-model-state">${esc(modelState)}</p>
+            <p class="t-meta live-model-in-use">${esc(t('live.model_file_in_use'))} <strong id="live-model-in-use">${esc(modelUseFile ? `${modelUseFile}${modelUseKind ? ' · ' + modelUseKind : ''}` : t('live.model_missing'))}</strong></p>
           </div>
           <div class="chips">
             <button type="button" class="btn btn-outline sm" data-action="live-save-paths">${ico('save', true)}<span>${esc(t('live.save_paths'))}</span></button>
@@ -201,7 +262,7 @@ function drawShell(root, status) {
         </section>
         <section class="card live-params-card">
           <header><h2 class="t-section">${esc(t('live.params_title'))}</h2></header>
-          <p class="t-meta">${esc(t('live.params_defaults', { mode: raw(esc(modeLabel)) }))}</p>
+          <p class="t-meta">${esc(t(engineKind === 'hybrid' ? 'live.params_defaults_hybrid' : 'live.params_defaults', { mode: raw(esc(modeLabel)) }))}</p>
           ${gpu ? `<p class="t-meta">${esc(gpu)}</p>` : ''}
           <p class="t-meta">${esc(t('live.params_note'))}</p>
           ${paramsInputs(status)}
@@ -454,6 +515,7 @@ function refreshControls(root) {
 function refresh(root) {
   refreshControls(root);
   refreshDynamic(root);
+  refreshEngineInUse(root);
 }
 
 async function triggerBargeIn(root) {
@@ -467,6 +529,13 @@ async function triggerBargeIn(root) {
 function collectParams(root) {
   if (!live?.paramsDirty) return {};
   const params = {};
+  if (live.statusInfo?.engine?.kind === 'hybrid') {
+    const maxVram = Number($('#live-p-max-vram', root)?.value);
+    if (Number.isFinite(maxVram) && maxVram > 0) params.max_vram_mib = Math.max(2400, Math.trunc(maxVram));
+    const ramExperts = Number($('#live-p-ram-experts', root)?.value);
+    if (Number.isFinite(ramExperts)) params.ram_experts_mib = Math.max(0, Math.trunc(ramExperts));
+    return params;
+  }
   const n = Number($('#live-p-ncmoe', root)?.value);
   if (Number.isFinite(n)) params.n_cpu_moe = Math.max(0, Math.trunc(n));
   const ngl = Number($('#live-p-ngl', root)?.value);
@@ -637,6 +706,8 @@ const ACTIONS = {
     if ($('#live-p-threads', root)) $('#live-p-threads', root).value = String(d.threads ?? 8);
     if ($('#live-p-nommap', root)) $('#live-p-nommap', root).checked = !!d.no_mmap;
     if ($('#live-p-gpu', root) && d.gpu) $('#live-p-gpu', root).value = String(d.gpu.index);
+    if ($('#live-p-max-vram', root)) $('#live-p-max-vram', root).value = '';
+    if ($('#live-p-ram-experts', root)) $('#live-p-ram-experts', root).value = String(d.ram_experts_mib ?? 4096);
     live.paramsDirty = false;
     const note = $('#live-params-note', root);
     if (note) note.textContent = t('live.defaults_hint');

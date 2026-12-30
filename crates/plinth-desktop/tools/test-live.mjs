@@ -479,6 +479,27 @@ test('Live wiring keeps WS in Rust, devices closed until Start, and CSP unchange
   assert.match(screen, /live\.privacy_note/);
 });
 
+test('Live shows which engine and model file are in use and exposes hybrid parameters', () => {
+  const screen = readFileSync(path.join(ui, 'js/screens/live.js'), 'utf8');
+  assert.match(screen, /live-engine-in-use/);
+  assert.match(screen, /live-model-in-use/);
+  assert.match(screen, /live.engine_in_use/);
+  assert.match(screen, /live.model_file_in_use/);
+  assert.match(screen, /live.hybrid_params_note/);
+  assert.match(screen, /max_vram_mib/);
+  assert.match(screen, /ram_experts_mib/);
+  const proto = readFileSync(path.join(ui, 'js/live/protocol.js'), 'utf8');
+  assert.match(proto, /kind: event.kind/);
+  const engine = readFileSync(path.join(desktop, 'src/real/live/engine.rs'), 'utf8');
+  assert.match(engine, /FIT_MODEL_FILE/);
+  assert.match(engine, /poly_exe_name/);
+  assert.doesNotMatch(engine, /0.0.0.0/);
+  for (const lang of ['zh-CN', 'en']) {
+    const copy = JSON.parse(readFileSync(path.join(ui, 'i18n', lang + '.json'), 'utf8'));
+    for (const key of ['live.engine_kind_hybrid', 'live.engine_kind_llama_cpp', 'live.model_kind_fit', 'live.model_kind_official', 'live.model_file_in_use', 'live.hybrid_params_note', 'msg.live_hybrid_vram_too_low', 'msg.live_engine_exited']) assert.ok(copy[key], key);
+  }
+});
+
 test('Live catalogs keep identical keys and the security copy in both languages', () => {
   assert.deepEqual(Object.keys(en).sort(), Object.keys(zh).sort());
   for (const key of ['live.start', 'live.stop', 'live.confirm_voice_not_enough', 'live.confirm_offline_pilot', 'live.privacy_note', 'live.first_audio', 'live.unit_p95', 'msg.live_confirmation_expired']) {

@@ -104,6 +104,7 @@ export function reduceLiveEvent(state, event, meta = {}) {
       input_mode: event.input_mode,
       port: event.port,
       pid: event.pid,
+      kind: event.kind || null,
       model: event.model,
       params: event.params || null,
       generation: event.generation,

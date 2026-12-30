@@ -23,6 +23,7 @@ use tokio::sync::{mpsc, Mutex};
 use tokio_tungstenite::tungstenite::Message;
 
 pub const MODEL_FILE: &str = "MiniCPM-o-5_5-Q4_K_M.gguf";
+pub const FIT_MODEL_FILE: &str = "FIT-Q4-Min.gguf";
 pub const MODEL_REPO: &str = "openbmb/MiniCPM-o-5_5-gguf";
 pub const PINNED_VERSION: &str = "o5.5-93d02467";
 pub const VRAM_FULL_GPU_GIB: f64 = 27.5;
@@ -57,14 +58,13 @@ pub const LIVE_MODEL_FILES: &[&str] = &[
 ];
 
 fn exe_name() -> &'static str {
-    if cfg!(windows) {
-        "llama-omni-server.exe"
-    } else {
-        "llama-omni-server"
-    }
+    if cfg!(windows) { "llama-omni-server.exe" } else { "llama-omni-server" }
+}
+fn poly_exe_name() -> &'static str {
+    if cfg!(windows) { "strata-poly.exe" } else { "strata-poly" }
 }
 
-/// A configured developer engine folder: settings first, then `PLINTH_LIVE_ENGINE_DIR`.
+/// A configured developer engine folder: settings first, then PLINTH_LIVE_ENGINE_DIR.
 pub fn configured_engine_dir(app: &App) -> (Option<PathBuf>, &'static str) {
     let from_ui = app.ui.lock().ok().and_then(|u| u.get("live_engine_dir").and_then(Value::as_str).map(|s| s.trim().to_string())).filter(|s| !s.is_empty());
     if let Some(dir) = from_ui {
@@ -76,23 +76,69 @@ pub fn configured_engine_dir(app: &App) -> (Option<PathBuf>, &'static str) {
     (None, "none")
 }
 
-/// Resolves the executable under an engine folder. The verified build has `build/bin/`; a flat
-/// unpacked release folder is accepted too.
-pub fn resolve_server_exe(dir: &Path) -> Option<PathBuf> {
-    for p in [dir.join("build").join("bin").join(exe_name()), dir.join(exe_name())] {
-        if p.is_file() {
-            return Some(p);
-        }
-    }
-    None
+/// Where the two Live engines and the model live. Supported layouts: a flat bin folder, a
+/// trial-package root with bin/, a single engine build folder with build/bin/, and the
+/// development workspace root with engine/llama.cpp-omni/... and engine/PolyStrata/....
+#[derive(Debug, Clone, Default)]
+pub struct EngineLayout {
+    pub dir: Option<PathBuf>,
+    pub root: Option<PathBuf>,
+    pub server_exe: Option<PathBuf>,
+    pub poly_exe: Option<PathBuf>,
+    pub server_dir: Option<PathBuf>,
+    pub poly_dir: Option<PathBuf>,
 }
 
-/// The component status in the shape the Pi component introduced (`pi_component_status`): a
-/// release download will fill `asset` and `download_bytes` later; this pilot accepts a dev folder.
+pub fn resolve_layout(dir: &Path) -> EngineLayout {
+    let base = if dir.is_file() { dir.parent().unwrap_or(dir) } else { dir };
+    let server_candidates = [
+        base.join(exe_name()),
+        base.join("bin").join(exe_name()),
+        base.join("build").join("bin").join(exe_name()),
+        base.join("engine").join("llama.cpp-omni").join("build_hybrid").join("bin").join(exe_name()),
+        base.join("engine").join("llama.cpp-omni").join("build").join("bin").join(exe_name()),
+    ];
+    let server_exe = server_candidates.iter().find(|p| p.is_file()).cloned();
+    let server_dir = server_exe.as_ref().and_then(|p| p.parent().map(Path::to_path_buf));
+    let mut poly_candidates: Vec<PathBuf> = Vec::new();
+    if let Some(sd) = &server_dir {
+        poly_candidates.push(sd.join(poly_exe_name()));
+        if let Some(parent) = sd.parent() {
+            poly_candidates.push(parent.join(poly_exe_name()));
+        }
+    }
+    poly_candidates.extend([
+        base.join(poly_exe_name()),
+        base.join("bin").join(poly_exe_name()),
+        base.join("engine").join("PolyStrata").join("engine").join("build_hybrid").join(poly_exe_name()),
+        base.join("engine").join("PolyStrata").join("engine").join("build").join(poly_exe_name()),
+        base.join("engine").join("PolyStrata").join("engine").join("build").join("bin").join(poly_exe_name()),
+    ]);
+    let poly_exe = poly_candidates.into_iter().find(|p| p.is_file());
+    let poly_dir = poly_exe.as_ref().and_then(|p| p.parent().map(Path::to_path_buf));
+    let root = if base.join("engine").is_dir() {
+        Some(base.to_path_buf())
+    } else if base.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case("bin")) {
+        base.parent().map(Path::to_path_buf).or_else(|| Some(base.to_path_buf()))
+    } else {
+        Some(base.to_path_buf())
+    };
+    EngineLayout { dir: Some(base.to_path_buf()), root, server_exe, poly_exe, server_dir, poly_dir }
+}
+
+/// Resolves the executable under an engine folder (kept for existing callers).
+pub fn resolve_server_exe(dir: &Path) -> Option<PathBuf> {
+    resolve_layout(dir).server_exe
+}
+
+/// The component status in the shape the Pi component introduced: a release download will fill
+/// asset and download_bytes later; this pilot accepts a dev folder.
 pub fn component_status(app: &App) -> Value {
     let (dir, source) = configured_engine_dir(app);
-    let exe = dir.as_deref().and_then(resolve_server_exe);
+    let layout = dir.as_deref().map(resolve_layout).unwrap_or_default();
+    let exe = layout.server_exe.clone();
     let installed = exe.is_some();
+    let kind = if layout.poly_exe.is_some() { "hybrid" } else { "llama_cpp" };
     let (state, dir_json, exe_json) = match (installed, dir.as_ref()) {
         (true, Some(d)) => ("installed", json!(d.display().to_string()), json!(exe.as_ref().map(|p| p.display().to_string()))),
         (false, Some(d)) => ("incomplete", json!(d.display().to_string()), Value::Null),
@@ -102,6 +148,10 @@ pub fn component_status(app: &App) -> Value {
         "installed": installed,
         "supported": true,
         "state": state,
+        "kind": kind,
+        "hybrid": layout.poly_exe.is_some(),
+        "poly_exe": layout.poly_exe.as_ref().map(|p| p.display().to_string()),
+        "bin_dir": layout.server_dir.as_ref().map(|p| p.display().to_string()),
         "pinned_version": PINNED_VERSION,
         "version": if installed { json!(PINNED_VERSION) } else { Value::Null },
         "exe": exe_json,
@@ -110,46 +160,96 @@ pub fn component_status(app: &App) -> Value {
         "platform": if cfg!(windows) { "windows-x64" } else { "linux-x64" },
         "license": Value::Null,
         "download_bytes": 0,
-        // Release packaging is intentionally out of scope for this pilot: the interface is kept
-        // for the future component archive, like Pi's pinned asset.
         "asset": Value::Null,
         "dev_dir_env": "PLINTH_LIVE_ENGINE_DIR",
     })
 }
 
-/// Configured local model folder: settings, then `PLINTH_LIVE_MODEL_DIR`, then the active library.
-pub fn configured_model_dir(app: &App, library_root: &Path) -> (Option<PathBuf>, &'static str) {
+/// The model file chosen in a folder: FIT-Q4-Min.gguf when present, otherwise the official Q4_K_M.
+pub fn select_model_file(dir: &Path) -> Option<PathBuf> {
+    if dir.is_file() {
+        return Some(dir.to_path_buf());
+    }
+    for name in [FIT_MODEL_FILE, MODEL_FILE] {
+        let p = dir.join(name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+pub fn model_kind_of(path: &Path) -> &'static str {
+    match path.file_name().and_then(|n| n.to_str()) {
+        Some(n) if n.eq_ignore_ascii_case(FIT_MODEL_FILE) => "fit",
+        Some(n) if n.eq_ignore_ascii_case(MODEL_FILE) => "official",
+        _ => "custom",
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ModelLocation {
+    pub dir: PathBuf,
+    pub file: Option<PathBuf>,
+    pub source: &'static str,
+}
+
+fn model_location(raw: &Path, source: &'static str) -> ModelLocation {
+    if raw.is_file() {
+        return ModelLocation { dir: raw.parent().unwrap_or(raw).to_path_buf(), file: Some(raw.to_path_buf()), source };
+    }
+    ModelLocation { dir: raw.to_path_buf(), file: select_model_file(raw), source }
+}
+
+/// Configured local model folder/file, then the active library, then the contract's engine-root
+/// candidates (models/FIT, models_fit/FIT, models/official).
+pub fn locate_model(app: &App, library_root: &Path, engine_root: Option<&Path>) -> Option<ModelLocation> {
     let from_ui = app.ui.lock().ok().and_then(|u| u.get("live_model_dir").and_then(Value::as_str).map(|s| s.trim().to_string())).filter(|s| !s.is_empty());
     if let Some(dir) = from_ui {
-        return (Some(PathBuf::from(dir)), "settings");
+        return Some(model_location(Path::new(&dir), "settings"));
     }
     if let Some(dir) = std::env::var_os("PLINTH_LIVE_MODEL_DIR").map(PathBuf::from).filter(|p| !p.as_os_str().is_empty()) {
-        return (Some(dir), "env");
+        return Some(model_location(&dir, "env"));
     }
     let repo = library_root.join("models").join("openbmb").join("MiniCPM-o-5_5-gguf");
     if let Ok(rd) = std::fs::read_dir(&repo) {
         let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
         dirs.sort();
-        // Prefer a revision that has the main weights; otherwise any revision.
-        if let Some(d) = dirs.iter().find(|d| d.join(MODEL_FILE).is_file()) {
-            return (Some(d.clone()), "library");
-        }
-        if let Some(d) = dirs.into_iter().find(|d| d.join("MiniCPM-o-5_5-Q4_K_M.gguf").is_file()) {
-            return (Some(d), "library");
+        if let Some(d) = dirs.iter().find(|d| select_model_file(d).is_some()) {
+            return Some(model_location(d, "library"));
         }
     }
-    (None, "none")
+    if let Some(root) = engine_root {
+        for cand in [
+            root.join("models").join(FIT_MODEL_FILE),
+            root.join("models_fit").join(FIT_MODEL_FILE),
+            root.join("models").join(MODEL_FILE),
+        ] {
+            if cand.is_file() {
+                return Some(ModelLocation { dir: cand.parent().unwrap_or(root).to_path_buf(), file: Some(cand), source: "engine" });
+            }
+        }
+    }
+    None
+}
+
+/// Configured local model folder (legacy signature without the engine root hint).
+pub fn configured_model_dir(app: &App, library_root: &Path) -> (Option<PathBuf>, &'static str) {
+    match locate_model(app, library_root, None) {
+        Some(l) => (Some(l.dir), l.source),
+        None => (None, "none"),
+    }
 }
 
 pub fn model_path_of(dir: &Path) -> Option<PathBuf> {
-    let p = if dir.is_file() { dir.to_path_buf() } else { dir.join(MODEL_FILE) };
-    p.is_file().then_some(p)
+    select_model_file(dir)
 }
 
 pub fn model_layout_problems(dir: &Path) -> Vec<String> {
     let base = if dir.is_file() { dir.parent().unwrap_or(dir) } else { dir };
     let mut missing = Vec::new();
-    if !dir.join(MODEL_FILE).is_file() && !dir.is_file() {
+    if select_model_file(dir).is_none() {
+        missing.push(FIT_MODEL_FILE.to_string());
         missing.push(MODEL_FILE.to_string());
     }
     for rel in MODEL_COMPONENTS {
@@ -551,51 +651,81 @@ pub async fn connect_backend(port: u16, init: Value) -> Result<BackendClient, St
 
 /// A process Live started itself. Stored in the app so only this owner can stop it.
 pub struct LiveEngine {
+    /// The llama-omni-server process (or the single child of the pure llama.cpp path).
     pub child: Option<std::process::Child>,
-    /// Kill-on-close Job Object holding this child and any descendants; closed with the engine.
+    /// The second engine process in hybrid mode (strata-poly); None for the pure llama.cpp path.
+    pub poly: Option<std::process::Child>,
+    /// Kill-on-close Job Object holding the owned child(ren) and descendants; closed with the engine.
     pub job: Option<Arc<plinth_engines::job::JobObject>>,
+    /// "llama_cpp" or "hybrid".
+    pub kind: &'static str,
     pub pid: u32,
+    pub poly_pid: Option<u32>,
     pub port: u16,
+    pub poly_port: Option<u16>,
     pub exe: PathBuf,
     pub model: PathBuf,
+    pub poly_log: Option<PathBuf>,
+    pub server_log: Option<PathBuf>,
     pub temp_dir: PathBuf,
     pub params: Value,
     pub generation: u64,
 }
 
+pub async fn kill_child(child: &mut Option<std::process::Child>, timeout: Duration) {
+    if let Some(mut c) = child.take() {
+        let _ = c.kill();
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            match c.try_wait() {
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None) if tokio::time::Instant::now() >= deadline => break,
+                Ok(None) => tokio::time::sleep(Duration::from_millis(50)).await,
+            }
+        }
+    }
+}
+
 impl Drop for LiveEngine {
     fn drop(&mut self) {
-        // Unwind/panic/test teardown path: never leave this app's engine or its private temp folder behind.
+        // Unwind/panic/test teardown path: never leave this app's processes or its private temp folder behind.
         if let Some(mut c) = self.child.take() {
             let _ = c.kill();
         }
+        if let Some(mut p) = self.poly.take() {
+            let _ = p.kill();
+        }
         let _ = std::fs::remove_dir_all(&self.temp_dir);
-        // `job` drops next, closing the Windows Job Object and killing anything still in it.
+        // job drops next, closing the Windows Job Object and killing anything still in it.
     }
 }
 
 impl LiveEngine {
     pub async fn kill_owned(&mut self) {
-        if let Some(mut c) = self.child.take() {
-            let _ = c.kill();
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-            loop {
-                match c.try_wait() {
-                    Ok(Some(_)) | Err(_) => break,
-                    Ok(None) if tokio::time::Instant::now() >= deadline => break,
-                    Ok(None) => tokio::time::sleep(Duration::from_millis(50)).await,
-                }
-            }
-        }
+        // Stop omni server first, then PolyStrata, waiting up to 6 s each as in the launch contract.
+        kill_child(&mut self.child, Duration::from_secs(6)).await;
+        kill_child(&mut self.poly, Duration::from_secs(6)).await;
         // Closing the job handle kills anything left in this engine's job tree, then remove its temp media.
         self.job.take();
         let _ = std::fs::remove_dir_all(&self.temp_dir);
     }
-    pub fn alive(&mut self) -> bool {
+    pub fn server_alive(&mut self) -> bool {
         match self.child.as_mut() {
             Some(c) => matches!(c.try_wait(), Ok(None)),
             None => false,
         }
+    }
+    pub fn poly_alive(&mut self) -> bool {
+        match self.poly.as_mut() {
+            Some(c) => matches!(c.try_wait(), Ok(None)),
+            None => false,
+        }
+    }
+    pub fn alive(&mut self) -> bool {
+        if !self.server_alive() {
+            return false;
+        }
+        self.kind != "hybrid" || self.poly_alive()
     }
 }
 
