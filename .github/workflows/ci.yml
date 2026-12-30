@@ -79,6 +79,10 @@ jobs:
       - name: Build fake Strata engine example for issue #742 regression test
         run: cargo build -p plinth-engines --example fake_engine
 
+      # The desktop native-pack start tests run the fake Python engine (serve --config).
+      - name: Build fake Python engine example for desktop native-pack tests
+        run: cargo build -p plinth-engines --example fake_python
+
       - name: Unit tests of plinth-runtime, plinth-engines and plinth-cli
         env:
           PLINTH_TEST_PYTHON: ${{ steps.python.outputs.python-path }}
@@ -234,6 +238,9 @@ jobs:
           })
           const desktopFilters = [
             'ninfer',
+            // Basalt-Ada native `.basalt` pack planning/start on Ada and Blackwell cards
+            'ada_native_basalt_pack_plans_and_starts_with_the_fake_engine',
+            'blackwell_native_basalt_pack_plans_and_starts_with_official_basalt',
             // Saved-instance build-selection regressions in real::prepare::tests
             'saved_instance',
             'strata_default_plan_and_prepare_reuse_the_ready_build_while_pins_stay_exact',
