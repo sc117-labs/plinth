@@ -1652,6 +1652,8 @@
   "msg.basalt_pack_unverified": "未验证的第三方包：{file}，{size, size}，SHA-256 {sha256}。这份字节不是 Plinth 发布的，Plinth 无法确认。它会按原样启动，能否加载由 Basalt 决定",
   "msg.basalt_serve_python_unready.what": "Basalt {version} 当前选用的 Python 环境无法启动服务",
   "msg.basalt_serve_python_unready.why": "{detail}。{mode, select, downloaded {请使用此版本独立的 Basalt 环境，不要改动已经下载的引擎目录。} other {请使用导入版本自己的 .venv 环境。}}不要改动共享的 Python 环境",
+  "msg.basalt_update_env_folder_unavailable": "Basalt {version} 没能准备好它独立的 Python 环境目录 {path}：{detail}。请按上面的提示处理路径或文件，然后回到 Plinth 重新点击更新；当前版本仍在使用",
+  "msg.basalt_update_env_not_ready": "Basalt {version} 还不能升级：{kind, select, packages {它独立的 Python 环境缺少依赖或版本不一致（{detail}）} python {它的 Python 版本不符合要求（{detail}）} lock {它的 uv.lock 无法读取（{detail}）} other {Plinth 无法检查它独立的 Python 环境（{detail}）}}。{kind, select, lock {请重新下载 Basalt 发布包。} other {请在 {folder} 运行 uv sync --locked，完成后回到 Plinth 重新点击更新。}}当前版本和共享的 Python 环境都没有改动",
   "msg.bench_running": "已经有一个测速在进行（{step}）",
   "msg.blob_missing.what": "模型库里缺少一个文件",
   "msg.blob_missing.why": "找不到指纹为 {hash} 的内容。重新下载或导入这个模型",

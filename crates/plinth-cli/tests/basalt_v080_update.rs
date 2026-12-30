@@ -374,10 +374,11 @@ fn engine_folders(lib: &Path) -> Vec<String> {
     v
 }
 
-/// From the public CLI: an in-app update to v0.8.0 with the carried bare Python fails, says the in-app update is blocked
-/// (its staging folder is gone), leaves the old build active and unchanged, and points at official import as the usable
-/// next step; that import succeeds through the public CLI and keeps `uv.lock` + `pyproject.toml` in the imported build
-/// folder, where the user's `uv sync --locked` can create the matching `.venv`.
+/// From the public CLI: an in-app update to v0.8.0 with the carried bare Python fails with its own environment-not-ready
+/// code (not a download/verify failure), leaves the old build active and unchanged, and gives the short recovery: run
+/// `uv sync --locked` in the version-specific isolated folder, then retry. The official import path stays usable through
+/// the public CLI and keeps `uv.lock` + `pyproject.toml` in the imported build folder, where `uv sync --locked` can create
+/// the matching `.venv`.
 #[test]
 fn cli_update_blocks_on_locked_python_and_official_import_keeps_the_repair_files() {
     let Some(py) = python() else {
@@ -429,13 +430,22 @@ fn cli_update_blocks_on_locked_python_and_official_import_keeps_the_repair_files
     assert_eq!(out.code, 6, "a failed update exits 6; stdout={:?} stderr={:?}", out.stdout, out.stderr);
     let rep = out.json();
     assert_eq!(rep["outcome"], "failed", "{rep}");
+    let recovery = lib.join("venvs").join("basalt").join("v0.8.0-cuda13");
+    assert_eq!(rep["result"]["code"], "basalt_update_env_not_ready", "the package was verified; the separate environment failure has its own code: {rep}");
+    assert_eq!(rep["result"]["params"]["version"], "v0.8.0", "{rep}");
+    assert_eq!(rep["result"]["params"]["folder"], recovery.to_string_lossy().as_ref(), "{rep}");
+    let detail = rep["result"]["params"]["detail"].as_str().unwrap_or_default();
+    assert!(detail.contains("pypdf") && detail.contains("jinja2"), "{detail}");
     let msg = rep["message"].as_str().unwrap_or_default();
-    assert!(msg.contains("in-app update") && msg.contains("staging folder") && msg.contains("verify-official") && msg.contains("uv sync --locked"), "{msg}");
-    assert!(msg.contains("downloads folder") && msg.contains("--yes"), "{msg}");
-    assert!(msg.contains("lacks jinja2") && msg.contains("pypdf"), "{msg}");
+    assert!(msg.contains("uv sync --locked") && msg.contains(&recovery.to_string_lossy().to_string()) && msg.contains("Update again"), "{msg}");
     assert!(msg.contains("still active and unchanged"), "{msg}");
-    assert!(msg.contains("real project folder") && msg.contains("source folder"), "the update recovery points at the import result's real folder, including a cross-volume source folder: {msg}");
-    assert!(!msg.contains("in the imported build folder"), "the old unconditional imported-build-folder wording is gone: {msg}");
+    assert!(msg.len() < 700, "the recovery stays short and actionable ({len} chars): {msg}", len = msg.chars().count());
+    assert!(
+        !msg.contains("verify-official") && !msg.contains("staging folder") && !msg.contains("downloads folder") && !msg.contains("--yes") && !msg.contains("manifest"),
+        "the update failure no longer mixes in developer-facing import/staging internals: {msg}"
+    );
+    assert_eq!(std::fs::read_to_string(recovery.join("uv.lock")).unwrap(), lock_text());
+    assert_eq!(std::fs::read(recovery.join("pyproject.toml")).unwrap(), PYPROJECT);
     assert_eq!(engine_folders(&lib), ["v0.6.2-cuda13"], "no staging folder or half-made build remains");
     let cached = lib.join("downloads").join(&engine_name);
     assert!(cached.is_file(), "the failed update keeps its verified package: {}", cached.display());
@@ -565,7 +575,6 @@ fn cli_failed_update_repair_rollback_and_tamper_rejection() {
     cache_release(&lib, &server.base, (&engine_name, &engine_bytes), (&conv_name, &conv_bytes));
     let shared_before = snapshot_tree(&root.join("bare-venv"));
     let lib_s = lib.to_string_lossy().into_owned();
-    let quoted_lib = format!("\"{lib_s}\"");
 
     let out = run(root, &["engine", "update", "basalt", "--library", &lib_s, "--json"]);
     assert_eq!(out.code, 6, "a failed update exits 6; stdout={:?} stderr={:?}", out.stdout, out.stderr);
@@ -573,11 +582,17 @@ fn cli_failed_update_repair_rollback_and_tamper_rejection() {
     assert_eq!(rep["outcome"], "failed", "{rep}");
     let msg = rep["message"].as_str().unwrap_or_default();
     let recovery = lib.join("venvs").join("basalt").join("v0.8.0-cuda13");
-    assert!(msg.contains("in-app update") && msg.contains("staging folder") && msg.contains("verify-official") && msg.contains("uv sync --locked"), "{msg}");
-    assert!(msg.contains("downloads folder") && msg.contains("--yes"), "{msg}");
-    assert!(msg.contains("lacks jinja2") && msg.contains("pypdf"), "{msg}");
+    assert_eq!(rep["result"]["code"], "basalt_update_env_not_ready", "{rep}");
+    assert_eq!(rep["result"]["params"]["folder"], recovery.to_string_lossy().as_ref(), "{rep}");
+    let detail = rep["result"]["params"]["detail"].as_str().unwrap_or_default();
+    assert!(detail.contains("pypdf") && detail.contains("jinja2"), "{detail}");
+    assert!(msg.contains("uv sync --locked") && msg.contains(&recovery.to_string_lossy().to_string()) && msg.contains("Update again"), "{msg}");
     assert!(msg.contains("still active and unchanged"), "{msg}");
-    assert!(msg.contains(&format!("--library {quoted_lib}")), "the recovery command keeps the selected library quoted: {msg}");
+    assert!(msg.len() < 700, "the recovery stays short and actionable ({len} chars): {msg}", len = msg.chars().count());
+    assert!(
+        !msg.contains("verify-official") && !msg.contains("staging folder") && !msg.contains("downloads folder") && !msg.contains("--yes") && !msg.contains("manifest"),
+        "the update failure no longer mixes in developer-facing import/staging internals: {msg}"
+    );
     assert!(msg.contains(&recovery.to_string_lossy().to_string()), "the recovery message names the isolated environment folder: {msg}");
     assert_eq!(engine_folders(&lib), ["v0.6.2-cuda13"], "no staging folder or half-made build remains");
     assert_eq!(snapshot_tree(&root.join("bare-venv")), shared_before, "the shared Python is unchanged by the failure");
@@ -793,6 +808,8 @@ fn cli_blocked_isolated_environment_reports_preparation_failure_not_a_success_in
     assert_eq!(out.code, 6, "a failed update exits 6; stdout={:?} stderr={:?}", out.stdout, out.stderr);
     let rep = out.json();
     assert_eq!(rep["outcome"], "failed", "{rep}");
+    assert_eq!(rep["result"]["code"], "basalt_update_env_folder_unavailable", "{rep}");
+    assert_eq!(rep["result"]["params"]["path"], recovery.to_string_lossy().as_ref(), "{rep}");
     let msg = rep["message"].as_str().unwrap_or_default();
     assert!(msg.contains(&recovery.to_string_lossy().to_string()), "the failure names the blocking path: {msg}");
     assert!(msg.contains("could not prepare") || msg.contains("not a folder"), "the failure reports that preparation failed: {msg}");

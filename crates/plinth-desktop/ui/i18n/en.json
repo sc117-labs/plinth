@@ -1652,6 +1652,8 @@
   "msg.basalt_pack_unverified": "Unverified third-party pack: {file}, {size, size}, SHA-256 {sha256}. Plinth did not publish these bytes, so it cannot confirm them. It is started as it is and Basalt decides at load.",
   "msg.basalt_serve_python_unready.what": "Basalt {version} cannot start with its selected Python environment",
   "msg.basalt_serve_python_unready.why": "{detail}. {mode, select, downloaded {Use this build's isolated Basalt environment; leave the downloaded build folder unchanged.} other {Use this imported release's own .venv.}} Leave the shared Python environment unchanged.",
+  "msg.basalt_update_env_folder_unavailable": "Basalt {version} could not prepare its isolated environment folder {path}: {detail}. Fix the path or files named above, then return to Plinth and click Update again. Your current build stays active.",
+  "msg.basalt_update_env_not_ready": "Basalt {version} still needs its isolated Python environment: {kind, select, packages {packages are missing or have different versions ({detail})} python {the Python version is not supported ({detail})} lock {its uv.lock cannot be read ({detail})} other {Plinth could not check it ({detail})}}. {kind, select, lock {Download the Basalt release again.} other {Run uv sync --locked in {folder}, then return to Plinth and click Update again.}} Your current build and the shared Python environment were not changed.",
   "msg.bench_running": "A speed test is already running ({step}).",
   "msg.blob_missing.what": "A file is missing from the library",
   "msg.blob_missing.why": "No content with fingerprint {hash} was found. Download or import the model again.",

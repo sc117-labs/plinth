@@ -109,6 +109,12 @@ codes! {
     BasaltNativePackSoon = "basalt_native_pack_soon" [] Text;
     BasaltNativePackLink = "basalt_native_pack_link" ["repo", "file", "size", "sha256"] Text;
     BasaltServePythonUnready = "basalt_serve_python_unready" ["version", "detail", "mode"] WhatWhy;
+    // A Basalt update stopped before switching because the version-specific isolated Python environment is not ready.
+    // This is separate from download and checksum failures: the package was downloaded and verified; only its
+    // environment still needs `uv sync --locked` in the folder Plinth prepared outside the build and manifest.
+    BasaltUpdateEnvNotReady = "basalt_update_env_not_ready" ["version", "folder", "kind", "detail"] Text;
+    // The isolated environment folder itself could not be prepared (a file/link blocks it, or writing failed).
+    BasaltUpdateEnvFolderUnavailable = "basalt_update_env_folder_unavailable" ["version", "path", "detail"] Text;
     BasaltPackUnverified = "basalt_pack_unverified" ["file", "size", "sha256"] Text;
     // An official Basalt release folder Plinth has never installed on this machine, checked against the official package
     // through the update chain's own sources and checksums (no engine package is downloaded and nothing is imported
