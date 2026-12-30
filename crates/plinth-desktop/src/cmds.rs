@@ -806,6 +806,14 @@ fn settings_view(s: &Value) -> Value {
     // The plan the download would walk, worked out from the order the screen shows, so a demo reorder reads back the
     // way the real settings file's `source_plan` does (0.1.8 network card).
     out["source_plan"] = source_plan_of(&out);
+    if out.get("github_token").is_none() {
+        out["github_token"] = json!({
+            "saved": false,
+            "source": "anonymous",
+            "can_save": true,
+            "token_page": "https://github.com/settings/personal-access-tokens/new"
+        });
+    }
     out
 }
 
@@ -1212,6 +1220,71 @@ pub fn settings_set(app: AppHandle, m: M<'_>, req: SettingsReq) -> Value {
     }
     out["ui_language_effective"] = json!(crate::i18n::lang());
     out
+}
+
+#[derive(Deserialize)]
+pub struct GithubTokenSaveReq {
+    #[serde(default)]
+    pub token: String,
+}
+
+/// Demo backend: save the GitHub token as a flag only, like the real page never receives the value again.
+#[tauri::command]
+pub fn github_token_save(m: M<'_>, req: GithubTokenSaveReq) -> R<Value> {
+    let token = req.token.trim();
+    if token.is_empty() || token.len() > 512 || !token.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+        return Err(err(Code::GithubTokenInvalid, &[]));
+    }
+    let out = {
+        let mut g = m.inner.lock().unwrap();
+        g.settings["github_token"] = json!({
+            "saved": true,
+            "source": "saved",
+            "can_save": true,
+            "token_page": "https://github.com/settings/personal-access-tokens/new"
+        });
+        g.settings["github_token"].clone()
+    };
+    m.save_settings();
+    Ok(out)
+}
+
+#[tauri::command]
+pub fn github_token_remove(m: M<'_>) -> R<Value> {
+    let out = {
+        let mut g = m.inner.lock().unwrap();
+        g.settings["github_token"] = json!({
+            "saved": false,
+            "source": "anonymous",
+            "can_save": true,
+            "token_page": "https://github.com/settings/personal-access-tokens/new"
+        });
+        g.settings["github_token"].clone()
+    };
+    m.save_settings();
+    Ok(out)
+}
+
+/// Demo answer for the `/rate_limit` test: no request leaves the machine.
+#[tauri::command]
+pub fn github_token_test(m: M<'_>) -> R<Value> {
+    let g = m.inner.lock().unwrap();
+    let gt = &g.settings["github_token"];
+    let source = gt["source"].as_str().unwrap_or("anonymous");
+    let (limit, remaining) = if source == "anonymous" { (60, 59) } else { (5000, 4999) };
+    Ok(json!({
+        "ok": true,
+        "source": gt["source"].clone(),
+        "saved": gt["saved"].clone(),
+        "can_save": gt["can_save"].clone(),
+        "token_page": gt["token_page"].clone(),
+        "status": 200,
+        "token_invalid": false,
+        "anonymous_fallback": false,
+        "limit": limit,
+        "remaining": remaining,
+        "reset_at": now_ms() / 1000 + 3600,
+    }))
 }
 
 /// The settings a patch makes: the stored object with the secret flags, the merged patch, the person's own network

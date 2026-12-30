@@ -964,10 +964,15 @@ impl Updater {
             return Ok(());
         }
         let names: Vec<&str> = t.files.iter().filter(|f| !f.trust.is_trusted()).map(|f| f.name.as_str()).collect();
-        notes.push(if self.gh.has_token() {
+        if let Some(limit) = self.gh.official_limit_note() {
+            notes.push(limit);
+        }
+        notes.push(if self.gh.token_rejected() {
+            "api.github.com rejected the GitHub token (HTTP 401: it is invalid or expired), and the anonymous request did not answer".to_string()
+        } else if self.gh.has_token() {
             "api.github.com did not answer, even with your token".to_string()
         } else {
-            "api.github.com did not answer (it limits requests without a token; setting GITHUB_TOKEN to your own GitHub token raises the limit)".to_string()
+            "api.github.com did not answer (it limits requests without a token; add a GitHub token under Settings -> Network, or set GITHUB_TOKEN, to raise the limit)".to_string()
         });
         let sources = notes.join("; ");
         Err(OFail::new(

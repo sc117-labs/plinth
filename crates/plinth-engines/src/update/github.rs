@@ -7,19 +7,24 @@
 //!   the official address. A source that answered "rate limit exceeded" is not asked again until
 //!   its limit resets (remembered in the cache folder), and the older cached answer is used when
 //!   nothing answers.
-//! * A token (`GITHUB_TOKEN` or `GH_TOKEN` in the environment, the user's own) is sent only to the
-//!   official API address, never to a mirror, and is never logged or cached. It only raises the
-//!   request limit; without one everything still works.
+//! * A token (saved in Windows Credential Manager through `plinth_runtime::github_token`, or
+//!   `GITHUB_TOKEN` / `GH_TOKEN` in the environment) is sent only to `https://api.github.com`, never to
+//!   a mirror, a download address, a redirect to another host or a custom API base, and is never logged
+//!   or cached. The anonymous and authenticated quotas are remembered separately, so adding a token
+//!   after the anonymous limit is used up works at once. A token rejected with 401 is reported and the
+//!   request continues anonymously. A token only raises the request limit; without one everything
+//!   still works.
 //! * A mirror is trusted for bytes and for the news ("a new build exists"), never as the only
 //!   source of a checksum: see [`GithubClient::official_get`] and `Updater::update`.
 
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::mpsc;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use plinth_core::origin::{TokenOrigins, GITHUB_API_ORIGIN};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
@@ -89,8 +94,33 @@ struct CacheEntry {
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct RateFile {
-    /// source base -> unix time when its limit resets
+    /// `source base|token` or `source base|anonymous` -> unix time when its limit resets. The two
+    /// quotas of api.github.com are kept apart; no token value is ever part of a key.
     blocked_until: BTreeMap<String, u64>,
+}
+
+/// A remembered limit of the official GitHub API, for the window to show its reset time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RateLimitNotice {
+    /// Unix seconds when the limit resets.
+    pub reset_at: u64,
+    /// Whether the limited quota was the authenticated one.
+    pub authenticated: bool,
+}
+
+/// The answer of `GET /rate_limit`, without any token value.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RateLimitInfo {
+    /// HTTP status of the answer used (0 when the request failed; 200 or a rate-limit status).
+    pub status: u16,
+    /// The token was rejected with 401; the numbers below came from the anonymous retry when it succeeded.
+    pub token_invalid: bool,
+    /// The request was retried without the token after that 401.
+    pub anonymous_fallback: bool,
+    pub limit: Option<u64>,
+    pub remaining: Option<u64>,
+    /// Unix seconds when the core window resets.
+    pub reset_at: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -105,11 +135,21 @@ pub struct GithubClient {
     pub ttl: Duration,
     /// The user's GitHub token, for the official API address only.
     token: Option<String>,
+    /// Origins that may receive the token. Defaults to `https://api.github.com` only; changing `api`
+    /// does not widen it, and tests add a loopback origin explicitly.
+    token_origins: TokenOrigins,
+    /// Set when the last token the API answered was rejected with 401 (invalid or expired).
+    token_rejected: Arc<AtomicBool>,
 }
 
 impl std::fmt::Debug for GithubClient {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("GithubClient").field("api", &self.api).field("mirrors", &self.mirrors).field("token", &self.token.as_ref().map(|_| "<set>")).finish()
+        f.debug_struct("GithubClient")
+            .field("api", &self.api)
+            .field("mirrors", &self.mirrors)
+            .field("token", &self.token.as_ref().map(|_| "<set>"))
+            .field("token_origins", &self.token_origins)
+            .finish()
     }
 }
 
@@ -123,6 +163,7 @@ impl GithubClient {
             b = b.proxy(reqwest::Proxy::all(p).map_err(|e| Error::Unsupported(format!("the proxy address {} is not valid ({})", plinth_core::redact::url_for_message(p), proxy_error_kind(&e))))?);
         }
         let http = b.build().map_err(|e| Error::Download { url: String::new(), reason: e.to_string() })?;
+        let resolved = plinth_runtime::github_token::resolve();
         Ok(Self {
             http,
             cache_dir: lib.root().join("cache").join("updates"),
@@ -130,7 +171,9 @@ impl GithubClient {
             web: DEFAULT_WEB.into(),
             mirrors: mirrors.iter().map(|m| m.trim_end_matches('/').to_string()).collect(),
             ttl: CACHE_TTL,
-            token: ["GITHUB_TOKEN", "GH_TOKEN"].iter().filter_map(|k| std::env::var(k).ok()).map(|t| t.trim().to_string()).find(|t| !t.is_empty()),
+            token: resolved.token().map(str::to_string),
+            token_origins: TokenOrigins::only(&[GITHUB_API_ORIGIN]),
+            token_rejected: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -149,10 +192,18 @@ impl GithubClient {
         self.with_bases(&base, &base).with_token(None)
     }
 
-    /// Uses this token (or none) instead of the one in the environment. Sent to the official API
-    /// address only.
+    /// Uses this token (or none) instead of the one resolved from the store and environment. Sent to
+    /// `https://api.github.com` only: changing the API base does not make another host trusted.
     pub fn with_token(mut self, token: Option<String>) -> Self {
-        self.token = token.filter(|t| !t.trim().is_empty());
+        self.token = token.map(|t| t.trim().to_string()).filter(|t| !t.is_empty());
+        self.token_rejected.store(false, Ordering::SeqCst);
+        self
+    }
+
+    /// Tests only: add a loopback origin that may receive the token, as the downloader tests do.
+    #[cfg(test)]
+    pub(super) fn trust_origin_for_tests(mut self, origin: &str) -> Self {
+        self.token_origins = TokenOrigins::with_extra(&[origin]);
         self
     }
 
@@ -160,7 +211,23 @@ impl GithubClient {
         self.token.is_some()
     }
 
-    /// Points the client at other servers (tests). Mirrors are not used with a custom base.
+    /// Whether the last token request was rejected with 401 (invalid or expired).
+    pub fn token_rejected(&self) -> bool {
+        self.token_rejected.load(Ordering::SeqCst)
+    }
+
+    fn token_allowed_for(&self, url: &str) -> bool {
+        let Ok(u) = reqwest::Url::parse(url) else { return false };
+        self.token_origins.allows(
+            u.scheme(),
+            u.host_str().unwrap_or(""),
+            u.port_or_known_default(),
+            !u.username().is_empty() || u.password().is_some(),
+        )
+    }
+
+    /// Points the client at other servers (tests). Mirrors are not used with a custom base. The token
+    /// origin stays `https://api.github.com`: a test server never receives the real token by accident.
     pub fn with_bases(mut self, api: &str, web: &str) -> Self {
         self.api = api.trim_end_matches('/').into();
         self.web = web.trim_end_matches('/').into();
@@ -228,8 +295,36 @@ impl GithubClient {
         }
     }
 
+    /// The official API's limit that is currently in force for this client's token mode, if any.
+    pub fn rate_limit_notice(&self) -> Option<RateLimitNotice> {
+        let rates = self.read_rates();
+        let now = now_secs();
+        let authenticated = self.token.is_some() && !self.token_rejected();
+        let keys = if self.token.is_some() && self.token_rejected() {
+            [rate_key(&self.api, true), rate_key(&self.api, false)]
+        } else {
+            [rate_key(&self.api, authenticated), rate_key(&self.api, authenticated)]
+        };
+        for key in keys {
+            if let Some(until) = rates.blocked_until.get(&key).copied().filter(|t| *t > now) {
+                return Some(RateLimitNotice { reset_at: until, authenticated: key.ends_with("|token") });
+            }
+        }
+        None
+    }
+
+    /// A plain English line for error details when the official API is over its limit.
+    pub fn official_limit_note(&self) -> Option<String> {
+        self.rate_limit_notice().map(|n| {
+            let how = if n.authenticated { "with the token" } else { "anonymously" };
+            let extra = if n.authenticated { " Replace or remove the token in Settings -> Network, or wait for the reset." } else { " Add a GitHub token in Settings -> Network to raise the limit." };
+            format!("api.github.com is over its request limit {how}; it resets at {} (UTC).{extra}", iso_utc(n.reset_at))
+        })
+    }
+
     /// GET `<official api>/<path>` (path starts with `/`). `force` skips the 24-hour rule but still
-    /// sends the stored ETag.
+    /// sends the stored ETag. The token is sent to `https://api.github.com` only, and the anonymous and
+    /// authenticated limits are remembered separately.
     pub fn get_json(&self, path: &str, force: bool) -> Result<Fetched> {
         let cached = self.read_cache(path);
         if let Some(c) = &cached {
@@ -246,79 +341,99 @@ impl GithubClient {
         // Explicit refresh asks the origin first. Mirrors can be several releases behind.
         if force { bases.rotate_right(1); }
         for base in &bases {
-            if rates.blocked_until.get(base).is_some_and(|t| *t > now_secs()) {
-                notes.push(format!("{} is over its request limit until it resets; skipped.", short(base)));
-                continue;
-            }
-            asked += 1;
             let url = format!("{base}{path}");
-            let etag = cached.as_ref().filter(|c| &c.via == base).and_then(|c| c.etag.clone());
-            let http = self.http.clone();
-            let (url2, etag2) = (url.clone(), etag.clone());
-            // the token goes to the official address only, never to a mirror
-            let token2 = if base == &self.api { self.token.clone() } else { None };
-            let reply = run(async move {
-                let mut rq = http.get(&url2).header("Accept", "application/vnd.github+json").header("X-GitHub-Api-Version", "2022-11-28");
-                if let Some(tok) = &token2 {
-                    rq = rq.bearer_auth(tok);
-                }
-                if let Some(t) = &etag2 {
-                    rq = rq.header("If-None-Match", t.as_str());
-                }
-                let resp = rq.send().await.map_err(|e| e.to_string())?;
-                let status = resp.status().as_u16();
-                let h = |n: &str| resp.headers().get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
-                let (etag, remaining, reset, retry_after) = (h("etag"), h("x-ratelimit-remaining"), h("x-ratelimit-reset"), h("retry-after"));
-                let body = resp.text().await.map_err(|e| e.to_string())?;
-                Ok::<_, String>((status, etag, remaining, reset, retry_after, body))
-            });
-            let (status, new_etag, remaining, reset, retry_after, body) = match reply {
-                Ok(r) => r,
-                Err(e) => {
-                    notes.push(format!("{} did not answer ({e}).", short(base)));
+            // The token goes to the official https://api.github.com origin only: never to a mirror, a
+            // codeload/github.com address, or an API base that was changed to another host.
+            let send_token = self.token.is_some() && self.token_allowed_for(&url);
+            let modes: &[bool] = if send_token { &[true, false] } else { &[false] };
+            for &authenticated in modes {
+                let key = rate_key(base, authenticated);
+                if rates.blocked_until.get(&key).is_some_and(|t| *t > now_secs()) {
+                    let until = rates.blocked_until.get(&key).copied().unwrap_or(0);
+                    notes.push(format!("{} is over its request limit ({}); it resets at {} (UTC) and was skipped.", short(base), if authenticated { "with the token" } else { "anonymously" }, iso_utc(until)));
                     continue;
                 }
-            };
-            let limited = status == 429
-                || (status == 403 && (remaining.as_deref() == Some("0") || retry_after.is_some() || body.to_ascii_lowercase().contains("rate limit")));
-            if limited {
-                let until = reset
-                    .and_then(|r| r.parse::<u64>().ok())
-                    .or_else(|| retry_after.and_then(|r| r.parse::<u64>().ok()).map(|s| now_secs() + s))
-                    .unwrap_or(now_secs() + 3600);
-                rates.blocked_until.insert(base.clone(), until);
-                self.write_rates(&rates);
-                notes.push(format!("{} is over its request limit; the next try is possible in about {} min.", short(base), until.saturating_sub(now_secs()) / 60 + 1));
-                continue;
-            }
-            match status {
-                200 => {
-                    // Running low: remember to leave this source alone until the limit resets.
-                    if let (Some(rem), Some(res)) = (remaining.as_deref().and_then(|r| r.parse::<u32>().ok()), reset.as_deref().and_then(|r| r.parse::<u64>().ok())) {
-                        if rem <= 2 && base == &self.api {
-                            rates.blocked_until.insert(base.clone(), res);
-                            self.write_rates(&rates);
-                        }
+                asked += 1;
+                let etag = cached.as_ref().filter(|c| &c.via == base).and_then(|c| c.etag.clone());
+                let http = self.http.clone();
+                let (url2, etag2) = (url.clone(), etag.clone());
+                let token2 = if authenticated { self.token.clone() } else { None };
+                let reply = run(async move {
+                    let mut rq = http.get(&url2).header("Accept", "application/vnd.github+json").header("X-GitHub-Api-Version", "2022-11-28");
+                    if let Some(tok) = &token2 {
+                        rq = rq.bearer_auth(tok);
                     }
-                    self.write_cache(&CacheEntry { path: path.to_string(), etag: new_etag, via: base.clone(), fetched_at: now_secs(), body: body.clone() });
-                    return Ok(Fetched { body, origin: FetchOrigin::Network, via: base.clone(), age_secs: 0, note: join_notes(&notes) });
-                }
-                304 => {
-                    if let Some(c) = cached.as_ref().filter(|c| &c.via == base && c.etag.is_some()) {
-                        let mut e = CacheEntry { path: c.path.clone(), etag: c.etag.clone(), via: c.via.clone(), fetched_at: now_secs(), body: c.body.clone() };
-                        if let Some(t) = new_etag {
-                            e.etag = Some(t);
-                        }
-                        self.write_cache(&e);
-                        return Ok(Fetched { body: e.body, origin: FetchOrigin::NotModified, via: base.clone(), age_secs: 0, note: join_notes(&notes) });
+                    if let Some(t) = &etag2 {
+                        rq = rq.header("If-None-Match", t.as_str());
                     }
-                    notes.push(format!("{} answered `not modified` without a cached answer.", short(base)));
+                    let resp = rq.send().await.map_err(|e| e.to_string())?;
+                    let status = resp.status().as_u16();
+                    let h = |n: &str| resp.headers().get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
+                    let (etag, remaining, reset, retry_after) = (h("etag"), h("x-ratelimit-remaining"), h("x-ratelimit-reset"), h("retry-after"));
+                    let body = resp.text().await.map_err(|e| e.to_string())?;
+                    Ok::<_, String>((status, etag, remaining, reset, retry_after, body))
+                });
+                let (status, new_etag, remaining, reset, retry_after, body) = match reply {
+                    Ok(r) => r,
+                    Err(e) => {
+                        notes.push(format!("{} did not answer ({e}).", short(base)));
+                        break;
+                    }
+                };
+                if status == 401 && authenticated {
+                    self.token_rejected.store(true, Ordering::SeqCst);
+                    notes.push(format!("{} rejected the GitHub token (HTTP 401: it is invalid or expired); trying anonymously.", short(base)));
+                    continue;
                 }
-                404 => {
-                    not_found += 1;
-                    notes.push(format!("{} does not know {path}.", short(base)));
+                if authenticated && (status == 200 || status == 304) {
+                    self.token_rejected.store(false, Ordering::SeqCst);
                 }
-                other => notes.push(format!("{} answered HTTP {other}.", short(base))),
+                let limited = status == 429
+                    || (status == 403 && (remaining.as_deref() == Some("0") || retry_after.is_some() || body.to_ascii_lowercase().contains("rate limit")));
+                if limited {
+                    let until = reset
+                        .and_then(|r| r.parse::<u64>().ok())
+                        .or_else(|| retry_after.and_then(|r| r.parse::<u64>().ok()).map(|s| now_secs() + s))
+                        .unwrap_or(now_secs() + 3600);
+                    rates.blocked_until.insert(key.clone(), until);
+                    self.write_rates(&rates);
+                    notes.push(limit_sentence(base, authenticated, until));
+                    continue;
+                }
+                match status {
+                    200 => {
+                        // Running low: remember to leave this source alone until the limit resets.
+                        if let (Some(rem), Some(res)) = (remaining.as_deref().and_then(|r| r.parse::<u32>().ok()), reset.as_deref().and_then(|r| r.parse::<u64>().ok())) {
+                            if rem <= 2 && base == &self.api {
+                                rates.blocked_until.insert(key.clone(), res);
+                                self.write_rates(&rates);
+                            }
+                        }
+                        self.write_cache(&CacheEntry { path: path.to_string(), etag: new_etag, via: base.clone(), fetched_at: now_secs(), body: body.clone() });
+                        return Ok(Fetched { body, origin: FetchOrigin::Network, via: base.clone(), age_secs: 0, note: join_notes(&notes) });
+                    }
+                    304 => {
+                        if let Some(c) = cached.as_ref().filter(|c| &c.via == base && c.etag.is_some()) {
+                            let mut e = CacheEntry { path: c.path.clone(), etag: c.etag.clone(), via: c.via.clone(), fetched_at: now_secs(), body: c.body.clone() };
+                            if let Some(t) = new_etag {
+                                e.etag = Some(t);
+                            }
+                            self.write_cache(&e);
+                            return Ok(Fetched { body: e.body, origin: FetchOrigin::NotModified, via: base.clone(), age_secs: 0, note: join_notes(&notes) });
+                        }
+                        notes.push(format!("{} answered `not modified` without a cached answer.", short(base)));
+                        break;
+                    }
+                    404 => {
+                        not_found += 1;
+                        notes.push(format!("{} does not know {path}.", short(base)));
+                        break;
+                    }
+                    other => {
+                        notes.push(format!("{} answered HTTP {other}.", short(base)));
+                        break;
+                    }
+                }
             }
         }
         if let Some(c) = cached {
@@ -359,27 +474,124 @@ impl GithubClient {
     }
 
     /// One request to the official API only (no mirror, no cache, no ETag), with the user's token
-    /// when there is one. `None` when it does not answer 200 (rate limit, offline). This is where
-    /// the checksum of a download comes from when the pinned data has none: a mirror can serve the
-    /// bytes but must not be the only voice for their checksum.
+    /// when there is one and its origin is allowed. A 401 falls back to an anonymous request.
+    /// `None` when it does not answer 200 (rate limit, offline). This is where the checksum of a
+    /// download comes from when the pinned data has none: a mirror can serve the bytes but must not
+    /// be the only voice for their checksum.
     pub fn official_get(&self, path: &str) -> Option<String> {
-        let rates = self.read_rates();
-        // A saved "over the limit" was probably for requests without a token: a token may still pass.
-        if self.token.is_none() && rates.blocked_until.get(&self.api).is_some_and(|t| *t > now_secs()) {
+        let url = format!("{}{path}", self.api);
+        let send_token = self.token.is_some() && self.token_allowed_for(&url);
+        let modes: &[bool] = if send_token { &[true, false] } else { &[false] };
+        for &authenticated in modes {
+            let key = rate_key(&self.api, authenticated);
+            if self.read_rates().blocked_until.get(&key).is_some_and(|t| *t > now_secs()) {
+                continue;
+            }
+            let (http, url2) = (self.http.clone(), url.clone());
+            let token = if authenticated { self.token.clone() } else { None };
+            let reply = run(async move {
+                let mut rq = http.get(&url2).header("Accept", "application/vnd.github+json").header("X-GitHub-Api-Version", "2022-11-28");
+                if let Some(t) = &token {
+                    rq = rq.bearer_auth(t);
+                }
+                let r = rq.send().await.ok()?;
+                let status = r.status().as_u16();
+                let h = |n: &str| r.headers().get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
+                let (remaining, reset, retry_after) = (h("x-ratelimit-remaining"), h("x-ratelimit-reset"), h("retry-after"));
+                let body = r.text().await.ok()?;
+                Some((status, remaining, reset, retry_after, body))
+            });
+            let Some((status, remaining, reset, retry_after, body)) = reply else { return None };
+            if status == 401 && authenticated {
+                self.token_rejected.store(true, Ordering::SeqCst);
+                continue;
+            }
+            if authenticated && status == 200 {
+                self.token_rejected.store(false, Ordering::SeqCst);
+            }
+            if status == 200 {
+                return Some(body);
+            }
+            let limited = status == 429
+                || (status == 403 && (remaining.as_deref() == Some("0") || retry_after.is_some() || body.to_ascii_lowercase().contains("rate limit")));
+            if limited {
+                let until = reset
+                    .and_then(|r| r.parse::<u64>().ok())
+                    .or_else(|| retry_after.and_then(|r| r.parse::<u64>().ok()).map(|s| now_secs() + s))
+                    .unwrap_or(now_secs() + 3600);
+                let mut rates = self.read_rates();
+                rates.blocked_until.insert(key, until);
+                self.write_rates(&rates);
+                continue;
+            }
             return None;
         }
-        let (http, url, token) = (self.http.clone(), format!("{}{path}", self.api), self.token.clone());
-        run(async move {
-            let mut rq = http.get(&url).header("Accept", "application/vnd.github+json");
-            if let Some(t) = &token {
-                rq = rq.bearer_auth(t);
+        None
+    }
+
+    /// Ask `GET /rate_limit` with the active token (or anonymously when there is none). A token rejected
+    /// with 401 is reported and the answer is taken from an anonymous retry; the token value never
+    /// appears in the answer or an error.
+    pub fn rate_limit(&self) -> Result<RateLimitInfo> {
+        let url = format!("{}/rate_limit", self.api);
+        let send_token = self.token.is_some() && self.token_allowed_for(&url);
+        let modes: &[bool] = if send_token { &[true, false] } else { &[false] };
+        let mut token_invalid = false;
+        let mut anonymous_fallback = false;
+        for &authenticated in modes {
+            let (http, url2) = (self.http.clone(), url.clone());
+            let token = if authenticated { self.token.clone() } else { None };
+            let reply = run(async move {
+                let mut rq = http.get(&url2).header("Accept", "application/vnd.github+json").header("X-GitHub-Api-Version", "2022-11-28");
+                if let Some(tok) = &token {
+                    rq = rq.bearer_auth(tok);
+                }
+                let resp = rq.send().await.map_err(|e| e.to_string())?;
+                let status = resp.status().as_u16();
+                let h = |n: &str| resp.headers().get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
+                let (remaining, reset, retry_after) = (h("x-ratelimit-remaining"), h("x-ratelimit-reset"), h("retry-after"));
+                let body = resp.text().await.map_err(|e| e.to_string())?;
+                Ok::<_, String>((status, remaining, reset, retry_after, body))
+            });
+            let (status, remaining, reset, retry_after, body) = match reply {
+                Ok(r) => r,
+                Err(reason) => return Err(Error::Download { url: format!("{}/rate_limit", self.api), reason }),
+            };
+            if status == 401 && authenticated {
+                self.token_rejected.store(true, Ordering::SeqCst);
+                token_invalid = true;
+                anonymous_fallback = true;
+                continue;
             }
-            let r = rq.send().await.ok()?;
-            if r.status().as_u16() != 200 {
-                return None;
+            if authenticated && status == 200 {
+                self.token_rejected.store(false, Ordering::SeqCst);
             }
-            r.text().await.ok()
-        })
+            if status == 200 {
+                let (limit, remaining, reset_at) = parse_rate_window(&body).ok_or_else(|| Error::Download {
+                    url: format!("{}/rate_limit", self.api),
+                    reason: "GitHub's rate limit answer could not be read".into(),
+                })?;
+                return Ok(RateLimitInfo { status, token_invalid, anonymous_fallback, limit: Some(limit), remaining: Some(remaining), reset_at: Some(reset_at) });
+            }
+            let limited = status == 429 || (status == 403 && (remaining.as_deref() == Some("0") || retry_after.is_some() || body.to_ascii_lowercase().contains("rate limit")));
+            if limited {
+                let reset_at = reset
+                    .and_then(|r| r.parse::<u64>().ok())
+                    .or_else(|| retry_after.and_then(|r| r.parse::<u64>().ok()).map(|s| now_secs() + s));
+                let remaining = remaining.and_then(|r| r.parse::<u64>().ok()).or(Some(0));
+                let parsed = parse_rate_window(&body);
+                return Ok(RateLimitInfo {
+                    status,
+                    token_invalid,
+                    anonymous_fallback,
+                    limit: parsed.map(|(l, _, _)| l),
+                    remaining,
+                    reset_at: reset_at.or_else(|| parsed.map(|(_, _, s)| s)),
+                });
+            }
+            return Err(Error::Download { url: format!("{}/rate_limit", self.api), reason: format!("GitHub answered HTTP {status}") });
+        }
+        Err(Error::Download { url: format!("{}/rate_limit", self.api), reason: "the rate limit check did not answer".into() })
     }
 
     // GitHub generates source archives on request. Never send the API token to codeload.
@@ -450,6 +662,33 @@ impl GithubClient {
         }
         None
     }
+}
+
+/// A rate-limit key for one source and one authentication mode. No token value is part of it.
+fn rate_key(base: &str, authenticated: bool) -> String {
+    format!("{base}|{}", if authenticated { "token" } else { "anonymous" })
+}
+
+fn iso_utc(secs: u64) -> String {
+    crate::library::utc_iso(UNIX_EPOCH + Duration::from_secs(secs))
+}
+
+fn limit_sentence(base: &str, authenticated: bool, until: u64) -> String {
+    let minutes = until.saturating_sub(now_secs()) / 60 + 1;
+    let how = if authenticated { "with the token" } else { "anonymously" };
+    let extra = if authenticated { " Replace or remove the token in Settings -> Network, or wait for the reset." } else { " Add a GitHub token in Settings -> Network to raise the limit." };
+    format!(
+        "{} is over its request limit {how}; the limit resets at {} (UTC), about {minutes} min from now.{extra}",
+        short(base),
+        iso_utc(until)
+    )
+}
+
+/// The core window of GitHub's `/rate_limit` answer: `resources.core`, falling back to `rate`.
+fn parse_rate_window(body: &str) -> Option<(u64, u64, u64)> {
+    let v: serde_json::Value = serde_json::from_str(body).ok()?;
+    let w = v.get("resources").and_then(|r| r.get("core")).or_else(|| v.get("rate"))?;
+    Some((w.get("limit")?.as_u64()?, w.get("remaining")?.as_u64()?, w.get("reset")?.as_u64()?))
 }
 
 /// What is wrong with a proxy address, without repeating it (the error of the HTTP library may carry the address).
@@ -561,5 +800,286 @@ mod tests {
         // another host (a model file) is fetched from itself
         assert_eq!(g.download_urls("https://huggingface.co/a/b/x.gguf").len(), 1);
         assert_eq!(short("https://gh-proxy.com/https://api.github.com"), "gh-proxy.com");
+    }
+
+    // ---- the GitHub token: transport, quota separation and 401 fallback against local fake servers ----
+
+    #[derive(Debug, Clone)]
+    struct Seen {
+        path: String,
+        auth: Option<String>,
+    }
+
+    struct Reply {
+        status: u16,
+        headers: Vec<(String, String)>,
+        body: Vec<u8>,
+    }
+
+    impl Reply {
+        fn json(status: u16, body: &str) -> Self {
+            Reply { status, headers: vec![("content-type".into(), "application/json".into())], body: body.as_bytes().to_vec() }
+        }
+    }
+
+    /// A tiny local HTTP server that records the authorization header of every request and answers with `handler`.
+    fn serve(handler: impl Fn(&Seen) -> Reply + Send + Sync + 'static) -> (String, Arc<std::sync::Mutex<Vec<Seen>>>) {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        let seen: Arc<std::sync::Mutex<Vec<Seen>>> = Default::default();
+        let seen2 = seen.clone();
+        let handler: Arc<dyn Fn(&Seen) -> Reply + Send + Sync> = Arc::new(handler);
+        std::thread::spawn(move || {
+            for s in l.incoming() {
+                let Ok(mut s) = s else { return };
+                let (seen, handler) = (seen2.clone(), handler.clone());
+                std::thread::spawn(move || {
+                    let mut r = BufReader::new(s.try_clone().unwrap());
+                    let mut first = String::new();
+                    if r.read_line(&mut first).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let mut auth = None;
+                    loop {
+                        let mut h = String::new();
+                        if r.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" {
+                            break;
+                        }
+                        if h.to_ascii_lowercase().starts_with("authorization:") {
+                            auth = Some(h.split_once(':').unwrap().1.trim().to_string());
+                        }
+                    }
+                    let path = first.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    let req = Seen { path, auth };
+                    seen.lock().unwrap().push(req.clone());
+                    let reply = handler(&req);
+                    let reason = match reply.status {
+                        200 => "OK",
+                        206 => "Partial Content",
+                        302 => "Found",
+                        401 => "Unauthorized",
+                        403 => "Forbidden",
+                        404 => "Not Found",
+                        429 => "Too Many Requests",
+                        _ => "Reply",
+                    };
+                    let mut head = format!("HTTP/1.1 {} {reason}\r\nContent-Length: {}\r\nConnection: close\r\n", reply.status, reply.body.len());
+                    for (k, v) in &reply.headers {
+                        head.push_str(&format!("{k}: {v}\r\n"));
+                    }
+                    head.push_str("\r\n");
+                    let _ = s.write_all(head.as_bytes());
+                    let _ = s.write_all(&reply.body);
+                });
+            }
+        });
+        (format!("http://{addr}"), seen)
+    }
+
+    const FAKE_TOKEN: &str = "github_pat_FAKE_unit_token_0123456789";
+    const RELEASE_JSON: &str = r#"{"tag_name":"v1.0.0","html_url":"https://github.com/o/r/releases/tag/v1.0.0","assets":[]}"#;
+
+    fn release_reply() -> Reply {
+        Reply::json(200, RELEASE_JSON)
+    }
+
+    fn rate_reply(remaining: u64, reset: u64) -> Reply {
+        Reply::json(200, &format!(r#"{{"resources":{{"core":{{"limit":60,"remaining":{remaining},"reset":{reset}}}}},"rate":{{"limit":60,"remaining":{remaining},"reset":{reset}}}}}"#))
+    }
+
+    fn test_client(lib: &Library, base: &str, token: Option<&str>, allow_test_origin: bool) -> GithubClient {
+        let c = GithubClient::new(lib, &[], None).unwrap().with_bases(base, base).with_token(token.map(str::to_string));
+        if allow_test_origin { c.trust_origin_for_tests(base) } else { c }
+    }
+
+    #[test]
+    fn the_token_goes_only_to_the_official_origin_and_not_when_the_api_base_changes() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let (base, seen) = serve(|req| if req.path == "/rate_limit" { rate_reply(4321, 4102444800) } else { release_reply() });
+        // A test origin explicitly trusted for the token does receive it (how the fake GitHub stands in for api.github.com).
+        let c = test_client(&lib, &base, Some(FAKE_TOKEN), true);
+        let f = c.get_json("/repos/o/r/releases/latest", true).unwrap();
+        assert_eq!(f.via, base);
+        assert_eq!(c.official_get("/repos/o/r/releases/latest").as_deref(), Some(RELEASE_JSON));
+        let r = c.rate_limit().unwrap();
+        assert_eq!((r.status, r.limit, r.remaining, r.reset_at, r.token_invalid), (200, Some(60), Some(4321), Some(4102444800), false));
+        let s = seen.lock().unwrap();
+        assert!(!s.is_empty());
+        assert!(s.iter().all(|x| x.auth.as_deref() == Some(&format!("Bearer {FAKE_TOKEN}"))), "{s:?}");
+        assert!(!format!("{r:?} {r:?}").contains(FAKE_TOKEN));
+        drop(s);
+
+        // The API base changed to another host and no origin was trusted: nothing is sent there, even with a token.
+        let t2 = tempfile::tempdir().unwrap();
+        let lib2 = Library::new(t2.path().join("lib"));
+        let (changed, changed_seen) = serve(|req| if req.path == "/rate_limit" { rate_reply(59, 4102444800) } else { release_reply() });
+        let c2 = test_client(&lib2, &changed, Some(FAKE_TOKEN), false);
+        c2.get_json("/repos/o/r/releases/latest", true).unwrap();
+        assert!(c2.official_get("/repos/o/r/releases/latest").is_some());
+        let r2 = c2.rate_limit().unwrap();
+        assert_eq!(r2.remaining, Some(59));
+        let s2 = changed_seen.lock().unwrap();
+        assert!(s2.len() >= 3, "{s2:?}");
+        assert!(s2.iter().all(|x| x.auth.is_none()), "a token reached a changed API host: {s2:?}");
+    }
+
+    #[test]
+    fn a_mirror_download_addresses_and_a_cross_host_redirect_never_receive_the_token() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        // The official fake (trusted for this test) and a mirror fake: the mirror gets no token.
+        let (official, official_seen) = serve(|_| release_reply());
+        let (mirror, mirror_seen) = serve(|_| release_reply());
+        let c = GithubClient::new(&lib, &[mirror.clone()], None).unwrap().with_bases(&official, &official).with_token(Some(FAKE_TOKEN.into())).trust_origin_for_tests(&official);
+        c.get_json("/repos/o/r/releases/latest", true).unwrap();
+        assert!(mirror_seen.lock().unwrap().iter().all(|x| x.auth.is_none()), "a mirror saw the token");
+        assert!(official_seen.lock().unwrap().iter().all(|x| x.auth.is_some()), "the official fake did not see the token");
+
+        // codeload, github.com download URLs and a range request carry no Authorization header.
+        let (files, files_seen) = serve(|req| {
+            if req.path.starts_with("/codeload") {
+                Reply { status: 206, headers: vec![], body: b"0123456789".to_vec() }
+            } else {
+                Reply::json(200, "archive-bytes")
+            }
+        });
+        let c2 = GithubClient::new(&lib, &[], None).unwrap().with_bases(&files, &files).with_token(Some(FAKE_TOKEN.into())).trust_origin_for_tests(&files);
+        let _ = c2.range(&format!("{files}/codeload/zip"), 0, 9).unwrap();
+        assert_eq!(c2.get_text_exact(&format!("{files}/github.com/release.zip")).unwrap(), "archive-bytes");
+        assert_eq!(c2.get_text(&format!("{files}/github.com/release.zip")).unwrap(), "archive-bytes");
+        let _ = c2.source_zip(format!("{files}/codeload/zip"));
+        assert!(files_seen.lock().unwrap().len() >= 4);
+        assert!(files_seen.lock().unwrap().iter().all(|x| x.auth.is_none()), "a download address saw the token");
+
+        // A redirect from the trusted API origin to another host drops the Authorization header.
+        let (target, target_seen) = serve(|_| release_reply());
+        let redirect_to = target.clone();
+        let (origin, origin_seen) = serve(move |req| {
+            if req.path == "/repos/o/r/releases/latest" {
+                Reply { status: 302, headers: vec![("location".into(), format!("{redirect_to}/elsewhere"))], body: vec![] }
+            } else {
+                release_reply()
+            }
+        });
+        let c3 = test_client(&lib, &origin, Some(FAKE_TOKEN), true);
+        let f = c3.get_json("/repos/o/r/releases/latest", true).unwrap();
+        assert_eq!(f.via, origin);
+        assert!(origin_seen.lock().unwrap().iter().all(|x| x.auth.as_deref() == Some(&format!("Bearer {FAKE_TOKEN}"))), "the trusted origin did not see the token");
+        assert!(target_seen.lock().unwrap().iter().any(|x| x.path == "/elsewhere"));
+        assert!(target_seen.lock().unwrap().iter().all(|x| x.auth.is_none()), "a cross-host redirect carried the token");
+    }
+
+    #[test]
+    fn anonymous_and_token_limits_are_remembered_separately_so_a_token_works_at_once() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let reset = now_secs() + 3600;
+        let anon_limited = Arc::new(AtomicBool::new(true));
+        let token_limited = Arc::new(AtomicBool::new(false));
+        let (a, t2) = (anon_limited.clone(), token_limited.clone());
+        let (base, seen) = serve(move |req| {
+            let auth = req.auth.is_some();
+            let limited = if auth { t2.load(Ordering::SeqCst) } else { a.load(Ordering::SeqCst) };
+            if limited {
+                Reply { status: 403, headers: vec![("x-ratelimit-remaining".into(), "0".into()), ("x-ratelimit-reset".into(), reset.to_string())], body: br#"{"message":"API rate limit exceeded"}"#.to_vec() }
+            } else {
+                release_reply()
+            }
+        });
+        // Anonymous is used up: the request is refused and remembered under the anonymous key.
+        let anon = test_client(&lib, &base, None, false);
+        let err = anon.get_json("/repos/o/r/releases/latest", true).unwrap_err().to_string();
+        assert!(err.contains("request limit") && err.contains("resets at"), "{err}");
+        let hits = seen.lock().unwrap().len();
+        // Adding a token now must work immediately, not be skipped because the anonymous quota is blocked.
+        let with_token = test_client(&lib, &base, Some(FAKE_TOKEN), true);
+        let f = with_token.get_json("/repos/o/r/releases/latest", true).unwrap();
+        assert_eq!(f.origin, FetchOrigin::Network);
+        assert_eq!(seen.lock().unwrap().len(), hits + 1, "the token was not skipped by the anonymous block");
+        assert_eq!(seen.lock().unwrap().last().unwrap().auth.as_deref(), Some(format!("Bearer {FAKE_TOKEN}").as_str()));
+        let rates: RateFile = serde_json::from_slice(&std::fs::read(with_token.rate_file()).unwrap()).unwrap();
+        assert!(rates.blocked_until.contains_key(&rate_key(&base, false)), "the anonymous quota stayed remembered");
+        assert!(!rates.blocked_until.contains_key(&rate_key(&base, true)), "the token quota is separate");
+        assert!(rates.blocked_until.keys().all(|k| !k.contains(FAKE_TOKEN)), "no token value in the rate file");
+        // The anonymous key still blocks an anonymous retry until reset; the saved answer is used instead.
+        let hits = seen.lock().unwrap().len();
+        let again = test_client(&lib, &base, None, false);
+        let stale = again.get_json("/repos/o/r/releases/latest", true).unwrap();
+        assert_eq!(stale.origin, FetchOrigin::StaleCache);
+        assert!(stale.note.as_deref().unwrap_or("").contains("request limit"), "{:?}", stale.note);
+        assert_eq!(seen.lock().unwrap().len(), hits, "the blocked anonymous quota was asked again");
+
+        // The other direction: a limited token falls back to the anonymous quota, and only the token key is blocked.
+        let t3 = tempfile::tempdir().unwrap();
+        let lib3 = Library::new(t3.path().join("lib"));
+        token_limited.store(true, Ordering::SeqCst);
+        anon_limited.store(false, Ordering::SeqCst);
+        let with_limited_token = test_client(&lib3, &base, Some(FAKE_TOKEN), true);
+        let f = with_limited_token.get_json("/repos/o/r/releases/latest", true).unwrap();
+        assert_eq!(f.origin, FetchOrigin::Network);
+        assert!(f.note.as_deref().unwrap_or("").contains("over its request limit"), "{:?}", f.note);
+        assert!(f.note.as_deref().unwrap_or("").contains("Settings -> Network"));
+        let n = with_limited_token.rate_limit_notice().unwrap();
+        assert_eq!(n.reset_at, reset);
+        assert!(n.authenticated);
+    }
+
+    #[test]
+    fn a_rejected_token_reports_401_and_continues_anonymously_without_carrying_the_token() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let reset = now_secs() + 3600;
+        let (base, seen) = serve(move |req| {
+            if req.path == "/rate_limit" {
+                if req.auth.is_some() { Reply::json(401, r#"{"message":"Bad credentials"}"#) } else { rate_reply(59, reset) }
+            } else if req.auth.is_some() {
+                Reply::json(401, r#"{"message":"Bad credentials"}"#)
+            } else {
+                release_reply()
+            }
+        });
+        let c = test_client(&lib, &base, Some(FAKE_TOKEN), true);
+        let f = c.get_json("/repos/o/r/releases/latest", true).unwrap();
+        assert_eq!(f.origin, FetchOrigin::Network);
+        let note = f.note.as_deref().unwrap_or("");
+        assert!(note.contains("rejected the GitHub token") && note.contains("401") && note.contains("invalid or expired"), "{note}");
+        assert!(!note.contains(FAKE_TOKEN));
+        assert!(c.token_rejected());
+        let s = seen.lock().unwrap();
+        assert_eq!(s.iter().filter(|x| x.auth.is_some()).count(), 1, "one token request: {s:?}");
+        assert_eq!(s.iter().filter(|x| x.auth.is_none()).count(), 1, "one anonymous fallback: {s:?}");
+        assert!(s.iter().all(|x| x.auth.as_deref().is_none_or(|a| a == format!("Bearer {FAKE_TOKEN}"))));
+        drop(s);
+
+        // official_get (the checksum lookup) also falls back on 401 instead of failing the verification.
+        let t2 = tempfile::tempdir().unwrap();
+        let lib2 = Library::new(t2.path().join("lib"));
+        let c2 = test_client(&lib2, &base, Some(FAKE_TOKEN), true);
+        assert_eq!(c2.official_get("/repos/o/r/releases/tags/v1.0.0").as_deref(), Some(RELEASE_JSON));
+        assert!(c2.token_rejected());
+
+        // The rate-limit check reports the invalid token and shows the anonymous quota.
+        let c3 = test_client(&lib, &base, Some(FAKE_TOKEN), true);
+        let r = c3.rate_limit().unwrap();
+        assert!(r.token_invalid && r.anonymous_fallback);
+        assert_eq!((r.status, r.limit, r.remaining, r.reset_at), (200, Some(60), Some(59), Some(reset)));
+        let json = serde_json::to_string(&r).unwrap();
+        assert!(!json.contains(FAKE_TOKEN) && !format!("{r:?}").contains(FAKE_TOKEN));
+        let s = seen.lock().unwrap();
+        assert!(s.iter().any(|x| x.auth.as_deref() == Some(&format!("Bearer {FAKE_TOKEN}"))));
+        assert!(s.iter().any(|x| x.auth.is_none()));
+        drop(s);
+
+        // When even the anonymous retry does not answer, the error still names the 401 and never repeats the token.
+        let t4 = tempfile::tempdir().unwrap();
+        let lib4 = Library::new(t4.path().join("lib"));
+        let (bad, _) = serve(|req| if req.auth.is_some() { Reply::json(401, r#"{"message":"Bad credentials"}"#) } else { Reply::json(500, "synthetic failure") });
+        let c4 = test_client(&lib4, &bad, Some(FAKE_TOKEN), true);
+        let err = c4.get_json("/repos/o/r/releases/latest", true).unwrap_err().to_string();
+        assert!(err.contains("rejected the GitHub token") && err.contains("401") && err.contains("invalid or expired"), "{err}");
+        assert!(!err.contains(FAKE_TOKEN));
     }
 }
