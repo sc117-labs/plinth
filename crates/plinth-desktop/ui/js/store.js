@@ -703,7 +703,7 @@ function adoptTask(task_id) {
 
 /** What the chat page does with the events of its conversations (screens/chat/chats.js). They are listened to all the time: a
  *  reply goes on while another page is open. */
-export const chatEvents = { delta() {}, saved() {}, compact() {}, tool() {}, piContext() {} };
+export const chatEvents = { delta() {}, saved() {}, compact() {}, tool() {}, piContext() {}, piEvicted() {} };
 /** Component install progress (`task://progress` with `kind: "pi"`), routed to js/pi-component.js. */
 export const piEvents = { progress() {} };
 
@@ -794,6 +794,7 @@ export async function wire() {
   await listen('chats://compact', (p) => chatEvents.compact(p));
   await listen('chat://tool', (p) => chatEvents.tool(p));
   await listen('chat://pi-context', (p) => chatEvents.piContext(p));
+  await listen('chat://pi-evicted', (p) => chatEvents.piEvicted(p));
 }
 
 export async function init() {

@@ -12,6 +12,7 @@ use super::{
         turn::{checked, route, Ask, Route, Turn},
         Decision, DecisionSlot, Page,
     },
+    changes::{self, ChangeError, Preview, TargetInfo},
     session, PiProcess, PiRuntime,
 };
 use plinth_chatstore::{
@@ -56,6 +57,7 @@ pub(crate) async fn start(
     // conversation's switch is on, and the page explains why.
     let template_tools = super::super::super::chat::template_supports_tools(&inst).await;
     let tools_enabled = own.pi_tools_enabled() && template_tools != Some(false);
+    let tools: Vec<String> = own.pi_permission().tool_names(tools_enabled).into_iter().map(str::to_string).collect();
 
     let Ask { conversation, parent, version, op } = ask;
     let op = match op {
@@ -82,7 +84,7 @@ pub(crate) async fn start(
         saved.reply,
         request,
         stop,
-        tools_enabled,
+        tools,
     ));
     Ok(answer)
 }
@@ -114,7 +116,7 @@ async fn run(
     reply: MessageId,
     request: String,
     mut stop: watch::Receiver<bool>,
-    tools_enabled: bool,
+    tools: Vec<String>,
 ) {
     let started = Instant::now();
 
@@ -132,7 +134,7 @@ async fn run(
         }
     };
 
-    let prepared = match app.chats.pi.prepare(&app, &store, conversation, &target, &inst, &own, &path, &prompt_msg, tools_enabled).await {
+    let prepared = match app.chats.pi.prepare(&app, &store, conversation, &target, &inst, &own, &path, &prompt_msg, &tools).await {
         Ok(p) => p,
         Err(e) => {
             if *stop.borrow() {
@@ -196,13 +198,15 @@ async fn run(
     let stop_grace = app.chats.pi.stop_grace();
     let mut append_failed = false;
     let mut tool_rows: HashMap<String, ToolCall> = HashMap::new();
+    let mut custom_fail: HashMap<String, String> = HashMap::new();
     let mut seq_next: i64 = 0;
+    let changes = &app.chats.changes;
 
     'turn: loop {
         if !stopping && *stop.borrow() {
             stopping = true;
             stop_deadline = Some(Instant::now() + stop_grace);
-            settle_tools(&mut tool_rows, ToolStatus::Stopped, None, &store, reply, &page, &request, conversation).await;
+            settle_tools(&mut tool_rows, ToolStatus::Stopped, None, &store, reply, &page, &request, conversation, changes).await;
             let _ = tokio::time::timeout(Duration::from_millis(500), begin_stop(&process, &prompt_id)).await;
         }
         enum Next {
@@ -228,9 +232,10 @@ async fn run(
             Next::Stop => continue,
             Next::Deadline => {
                 // The abort did not settle inside the grace period: kill the whole tree now.
-                settle_tools(&mut tool_rows, ToolStatus::Stopped, None, &store, reply, &page, &request, conversation).await;
+                settle_tools(&mut tool_rows, ToolStatus::Stopped, None, &store, reply, &page, &request, conversation, changes).await;
                 drop(events);
                 stop_tree(&runtime, &process, generation).await;
+                finalize_changes(changes, &page, conversation, reply, &request, &tool_rows).await;
                 finish_turn(&page, &store, &mut held, reply, &target, &request, conversation, started, Status::Stopped, None, content, thinking, None, None).await;
                 return;
             }
@@ -275,7 +280,7 @@ async fn run(
                                         "allow" if row.status == ToolStatus::Awaiting => {
                                             row.status = ToolStatus::Running;
                                             update_tool_row(&store, reply, &row).await;
-                                            emit_tool(&page, &request, conversation, reply, &row);
+                                            emit_tool(changes, &page, &request, conversation, reply, &row);
                                             if let Some(slot) = tool_rows.get_mut(raw) { *slot = row; }
                                         }
                                         "block" => {
@@ -285,7 +290,7 @@ async fn run(
                                             row.is_error = true;
                                             row.ms = Some(0);
                                             update_tool_row(&store, reply, &row).await;
-                                            emit_tool(&page, &request, conversation, reply, &row);
+                                            emit_tool(changes, &page, &request, conversation, reply, &row);
                                             if let Some(slot) = tool_rows.get_mut(raw) { *slot = row; }
                                         }
                                         _ => {}
@@ -326,10 +331,51 @@ async fn run(
                         answer_confirm(&process, id, false).await;
                         continue;
                     }
-                    if app.chats.granted(conversation, &row.server, &row.tool, &pi_destination) {
+                    let is_change = tool_name == "write" || tool_name == "edit";
+                    let mut remember_allowed = true;
+                    let mut previewed: Option<(TargetInfo, String, bool)> = None;
+                    if is_change {
+                        let allowed = tools.iter().any(|t| t == &tool_name);
+                        let built = if allowed { preview_change(&workspace, &tool_name, &input, &payload) } else { Err(ChangeError::InvalidInput) };
+                        match built {
+                            Ok(p) => {
+                                let preview = Preview {
+                                    seq: row.seq,
+                                    tool: tool_name.clone(),
+                                    path: p.target.path.clone(),
+                                    inside: p.target.inside,
+                                    can_remember: p.target.inside,
+                                    new_file: p.new_file,
+                                    diff: p.diff.clone(),
+                                };
+                                changes.set_preview(conversation, reply, preview);
+                                remember_allowed = p.target.inside;
+                                previewed = Some((p.target, p.diff, p.new_file));
+                            }
+                            Err(e) => {
+                                let reason = e.message().to_string();
+                                fail_change(changes, &store, &page, &request, conversation, reply, &mut row, &mut tool_rows, &key, &mut custom_fail, reason).await;
+                                answer_confirm(&process, id, false).await;
+                                continue;
+                            }
+                        }
+                    }
+                    let auto_allowed = app.chats.granted(conversation, &row.server, &row.tool, &pi_destination) && (!is_change || remember_allowed);
+                    if auto_allowed {
+                        if let Some((target, diff, new_file)) = previewed.clone() {
+                            match changes.prepare(conversation, reply, row.seq, &row.call_id, &tool_name, &target, new_file, &diff) {
+                                Ok(prep) => emit_evicted(&page, &prep.evicted),
+                                Err(e) => {
+                                    let reason = e.message().to_string();
+                                    fail_change(changes, &store, &page, &request, conversation, reply, &mut row, &mut tool_rows, &key, &mut custom_fail, reason).await;
+                                    answer_confirm(&process, id, false).await;
+                                    continue;
+                                }
+                            }
+                        }
                         row.status = ToolStatus::Running;
                         update_tool_row(&store, reply, &row).await;
-                        emit_tool(&page, &request, conversation, reply, &row);
+                        emit_tool(changes, &page, &request, conversation, reply, &row);
                         if let Some(slot) = tool_rows.get_mut(&key) { *slot = row; }
                         answer_confirm(&process, id, true).await;
                         continue;
@@ -341,12 +387,10 @@ async fn run(
                     let (tx, rx) = oneshot::channel::<Decision>();
                     app.chats.wait_decision(request.clone(), row.seq, DecisionSlot {
                         conversation,
-                        server: row.server.clone(),
-                        tool: row.tool.clone(),
-                        destination: pi_destination.clone(),
+                        remember_allowed,
                         tx,
                     });
-                    emit_tool(&page, &request, conversation, reply, &row);
+                    emit_tool(changes, &page, &request, conversation, reply, &row);
                     if let Some(slot) = tool_rows.get_mut(&key) { *slot = row.clone(); }
                     enum ConfirmWait {
                         Answer(Option<Decision>),
@@ -361,41 +405,62 @@ async fn run(
                     };
                     app.chats.drop_decision(&request, row.seq);
                     match outcome {
-                        ConfirmWait::Answer(Some(Decision { allow: true })) => {
+                        ConfirmWait::Answer(Some(Decision { allow: true, remember })) => {
+                            if let Some((target, diff, new_file)) = previewed.clone() {
+                                match changes.prepare(conversation, reply, row.seq, &row.call_id, &tool_name, &target, new_file, &diff) {
+                                    Ok(prep) => {
+                                        emit_evicted(&page, &prep.evicted);
+                                        if remember {
+                                            app.chats.remember_grant(conversation, &row.server, &row.tool, &pi_destination);
+                                        }
+                                    }
+                                    Err(e) => {
+                                        let reason = e.message().to_string();
+                                        fail_change(changes, &store, &page, &request, conversation, reply, &mut row, &mut tool_rows, &key, &mut custom_fail, reason).await;
+                                        answer_confirm(&process, id, false).await;
+                                        continue;
+                                    }
+                                }
+                            } else if remember {
+                                app.chats.remember_grant(conversation, &row.server, &row.tool, &pi_destination);
+                            }
                             row.status = ToolStatus::Running;
                             update_tool_row(&store, reply, &row).await;
-                            emit_tool(&page, &request, conversation, reply, &row);
+                            emit_tool(changes, &page, &request, conversation, reply, &row);
                             if let Some(slot) = tool_rows.get_mut(&key) { *slot = row; }
                             answer_confirm(&process, id, true).await;
                         }
                         ConfirmWait::Timeout => {
-                            (page.log)("A Pi tool call outside the working folder timed out waiting for confirmation and was denied".into());
+                            changes.clear_preview(conversation, reply, row.seq);
+                            (page.log)("A Pi tool call timed out waiting for confirmation and was denied".into());
                             row.status = ToolStatus::Denied;
                             row.result = Some(tools::DENIED.to_string());
                             row.is_error = true;
                             row.ms = Some(0);
                             update_tool_row(&store, reply, &row).await;
-                            emit_tool(&page, &request, conversation, reply, &row);
+                            emit_tool(changes, &page, &request, conversation, reply, &row);
                             if let Some(slot) = tool_rows.get_mut(&key) { *slot = row; }
                             answer_confirm(&process, id, false).await;
                         }
                         ConfirmWait::Answer(_) => {
+                            changes.clear_preview(conversation, reply, row.seq);
                             row.status = ToolStatus::Denied;
                             row.result = Some(tools::DENIED.to_string());
                             row.is_error = true;
                             row.ms = Some(0);
                             update_tool_row(&store, reply, &row).await;
-                            emit_tool(&page, &request, conversation, reply, &row);
+                            emit_tool(changes, &page, &request, conversation, reply, &row);
                             if let Some(slot) = tool_rows.get_mut(&key) { *slot = row; }
                             answer_confirm(&process, id, false).await;
                         }
                         ConfirmWait::Stop => {
+                            changes.clear_preview(conversation, reply, row.seq);
                             row.status = ToolStatus::Stopped;
                             row.result = None;
                             row.is_error = false;
                             row.ms = None;
                             update_tool_row(&store, reply, &row).await;
-                            emit_tool(&page, &request, conversation, reply, &row);
+                            emit_tool(changes, &page, &request, conversation, reply, &row);
                             if let Some(slot) = tool_rows.get_mut(&key) { *slot = row; }
                             answer_confirm(&process, id, false).await;
                         }
@@ -423,7 +488,7 @@ async fn run(
                 // call becomes awaiting only when its confirmation request arrives, with its decision slot already in place.
                 row.status = ToolStatus::Running;
                 tool_rows.insert(raw_call, row.clone());
-                if let Err(e) = record_new_tool(&store, reply, &page, &request, conversation, &row).await {
+                if let Err(e) = record_new_tool(&store, reply, &page, &request, conversation, &row, changes).await {
                     if matches!(e, Error::NotFound | Error::NotGenerating) {
                         break 'turn;
                     }
@@ -433,10 +498,24 @@ async fn run(
             "tool_execution_end" => {
                 let raw_call = value["toolCallId"].as_str().unwrap_or("");
                 if let Some(existing) = tool_rows.remove(raw_call) {
+                    if custom_fail.remove(raw_call).is_some() {
+                        // The host refused this call before execution (for example the snapshot could not be saved);
+                        // its failure row and explanation were already stored and sent.
+                        continue;
+                    }
                     if matches!(existing.status, ToolStatus::Denied | ToolStatus::Stopped | ToolStatus::Interrupted) {
+                        if existing.server == "file" && (existing.tool == "write" || existing.tool == "edit") {
+                            changes.finish(conversation, reply, existing.seq);
+                            if changes.call_fields(conversation, reply, existing.seq).is_some() {
+                                emit_tool(changes, &page, &request, conversation, reply, &existing);
+                            }
+                        }
                         continue;
                     }
                     let mut row = existing;
+                    if row.server == "file" && (row.tool == "write" || row.tool == "edit") {
+                        changes.finish(conversation, reply, row.seq);
+                    }
                     let is_error = value["isError"].as_bool().unwrap_or(false);
                     row.status = if is_error { ToolStatus::Failed } else { ToolStatus::Done };
                     row.result = tool_result_text(&value["result"]).map(cap_tool_result);
@@ -446,7 +525,7 @@ async fn run(
                     if let Some(extra) = tool_result_extra(&value["result"]) {
                         update_tool_extra(&store, reply, row.seq, &extra).await;
                     }
-                    emit_tool(&page, &request, conversation, reply, &row);
+                    emit_tool(changes, &page, &request, conversation, reply, &row);
                 }
             }
             "message_start" if value["message"]["role"] == "assistant" && !stopping => {
@@ -597,7 +676,7 @@ async fn run(
     };
 
     let active_end = if stopped || status == Status::Stopped { ToolStatus::Stopped } else { ToolStatus::Interrupted };
-    settle_tools(&mut tool_rows, active_end, None, &store, reply, &page, &request, conversation).await;
+    settle_tools(&mut tool_rows, active_end, None, &store, reply, &page, &request, conversation, changes).await;
 
     drop(events);
     if status != Status::Done {
@@ -605,6 +684,7 @@ async fn run(
     } else if !process.alive() {
         let _ = runtime.invalidate_generation(generation);
     }
+    finalize_changes(changes, &page, conversation, reply, &request, &tool_rows).await;
 
     let usage = last_assistant.as_ref().and_then(|a| usage_json(&a.usage));
     let finish_reason = last_assistant.as_ref().and_then(|a| a.stop_reason.clone()).map(|r| if r == "toolUse" { "tool_calls".into() } else { r });
@@ -677,7 +757,7 @@ async fn ensure_tool_round(
 #[allow(clippy::too_many_arguments)]
 fn make_tool_row(seq: i64, round: i64, at: i64, raw_call_id: String, raw_tool: &str, arguments: String, reply: MessageId) -> ToolCall {
     let call_id = tools::legal_label(&raw_call_id, &format!("call_{}_{}", reply.0, seq));
-    let (server, tool) = if raw_tool == "read" || raw_tool == "ls" {
+    let (server, tool) = if matches!(raw_tool, "read" | "ls" | "write" | "edit") {
         ("file".to_string(), raw_tool.to_string())
     } else {
         ("unknown".to_string(), tools::legal_label(raw_tool, "unknown"))
@@ -699,6 +779,80 @@ fn make_tool_row(seq: i64, round: i64, at: i64, raw_call_id: String, raw_tool: &
     }
 }
 
+struct ChangePreview {
+    target: TargetInfo,
+    new_file: bool,
+    diff: String,
+}
+
+/// Resolves and previews a write/edit for the confirmation dialog before anything is saved or allowed.
+fn preview_change(workspace: &std::path::Path, tool: &str, input: &Value, payload: &Value) -> Result<ChangePreview, ChangeError> {
+    let raw = input.get("path").and_then(Value::as_str).ok_or(ChangeError::InvalidInput)?;
+    let resolved = payload.get("resolved").and_then(Value::as_str);
+    let inside = payload.get("inside").and_then(Value::as_bool);
+    let target = changes::resolve_target(workspace, raw, resolved, inside)?;
+    let (diff, new_file) = match tool {
+        "write" => {
+            let content = input.get("content").and_then(Value::as_str).ok_or(ChangeError::InvalidInput)?;
+            changes::preview_write(&target.resolved, content)?
+        }
+        "edit" => changes::preview_edit(input)?,
+        _ => return Err(ChangeError::InvalidInput),
+    };
+    Ok(ChangePreview { target, new_file, diff })
+}
+
+fn emit_evicted(page: &Page, notices: &[changes::EvictedNotice]) {
+    for notice in notices {
+        (page.emit)("chat://pi-evicted", json!({
+            "conversation": notice.conversation,
+            "reply": notice.reply,
+            "files": notice.files,
+        }));
+    }
+}
+
+/// Marks a write/edit as failed before it ever ran (invalid input, unsafe path or a snapshot that could not be saved).
+/// The reason stays in the tool card; Pi is answered "not allowed" so the file is left untouched.
+#[allow(clippy::too_many_arguments)]
+async fn fail_change(
+    changes: &changes::Changes,
+    store: &Arc<ChatStore>,
+    page: &Page,
+    request: &str,
+    conversation: ConversationId,
+    reply: MessageId,
+    row: &mut ToolCall,
+    tool_rows: &mut HashMap<String, ToolCall>,
+    key: &str,
+    custom_fail: &mut HashMap<String, String>,
+    reason: String,
+) {
+    changes.clear_preview(conversation, reply, row.seq);
+    custom_fail.insert(key.to_string(), reason.clone());
+    row.status = ToolStatus::Failed;
+    row.result = Some(reason);
+    row.is_error = true;
+    row.ms = Some(0);
+    update_tool_row(store, reply, row).await;
+    emit_tool(changes, page, request, conversation, reply, row);
+    if let Some(slot) = tool_rows.get_mut(key) {
+        *slot = row.clone();
+    }
+}
+
+/// After Pi's tree is gone, observes any prepared change of this reply so a stopped or interrupted write is recorded as
+/// the file really is, and re-sends its card with the diff, applied state and undo info.
+async fn finalize_changes(changes: &changes::Changes, page: &Page, conversation: ConversationId, reply: MessageId, request: &str, rows: &HashMap<String, ToolCall>) {
+    changes.reconcile_reply(conversation, reply);
+    for row in rows.values() {
+        if row.server == "file" && (row.tool == "write" || row.tool == "edit") && changes.call_fields(conversation, reply, row.seq).is_some() {
+            emit_tool(changes, page, request, conversation, reply, row);
+        }
+    }
+    changes.clear_previews_for_reply(conversation, reply);
+}
+
 async fn record_new_tool(
     store: &Arc<ChatStore>,
     reply: MessageId,
@@ -706,11 +860,12 @@ async fn record_new_tool(
     request: &str,
     conversation: ConversationId,
     row: &ToolCall,
+    changes: &changes::Changes,
 ) -> Result<(), Error> {
     let stored = row.clone();
     let saved = on(store, move |s| s.add_tool_call(reply, &stored)).await;
     if saved.is_ok() {
-        emit_tool(page, request, conversation, reply, row);
+        emit_tool(changes, page, request, conversation, reply, row);
     }
     saved
 }
@@ -731,8 +886,14 @@ async fn update_tool_extra(store: &Arc<ChatStore>, reply: MessageId, seq: i64, e
     }
 }
 
-fn emit_tool(page: &Page, request: &str, conversation: ConversationId, reply: MessageId, call: &ToolCall) {
-    (page.emit)("chat://tool", json!({ "id": request, "conversation": conversation, "reply": reply, "call": call }));
+fn emit_tool(changes: &changes::Changes, page: &Page, request: &str, conversation: ConversationId, reply: MessageId, call: &ToolCall) {
+    let mut value = serde_json::to_value(call).unwrap_or_else(|_| json!({}));
+    if let (Some(obj), Some(extra)) = (value.as_object_mut(), changes.call_fields(conversation, reply, call.seq).and_then(|v| v.as_object().cloned())) {
+        for (key, val) in extra {
+            obj.insert(key, val);
+        }
+    }
+    (page.emit)("chat://tool", json!({ "id": request, "conversation": conversation, "reply": reply, "call": value }));
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -745,6 +906,7 @@ async fn settle_tools(
     page: &Page,
     request: &str,
     conversation: ConversationId,
+    changes: &changes::Changes,
 ) {
     let mut changed: Vec<ToolCall> = Vec::new();
     for row in rows.values_mut() {
@@ -758,7 +920,7 @@ async fn settle_tools(
     }
     for row in changed {
         update_tool_row(store, reply, &row).await;
-        emit_tool(page, request, conversation, reply, &row);
+        emit_tool(changes, page, request, conversation, reply, &row);
     }
 }
 

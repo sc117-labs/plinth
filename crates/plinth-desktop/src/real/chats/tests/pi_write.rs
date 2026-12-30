@@ -1,0 +1,649 @@
+//! Pi's write/edit tools: the extension always asks for writes and edits, the host saves originals before allowing,
+//! shows diffs and new-file markers, records post-write hashes, offers per-reply undo with conflict refusal, and keeps
+//! stopped/interrupted writes truthful. Also covers the snapshot size cap, deletion cleanup, read-only mode, and the
+//! extension's UNC/device/link handling for write/edit.
+
+use super::*;
+use super::pi::{create_pi, info, install_fake, workspace};
+use super::super::cmds::{DecideReq, UndoPiReq};
+use super::super::own::{ChatMode, Own, PiPermission};
+use crate::real::chats::Leaving;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+fn node(script: &Path, args: &[&str]) -> Value {
+    let out = Command::new("node").arg(script).args(args).output().expect("node runs");
+    assert!(out.status.success(), "node harness failed: {}", String::from_utf8_lossy(&out.stderr));
+    serde_json::from_slice(&out.stdout).expect("the harness printed JSON")
+}
+
+fn make_link(link: &Path, target: &Path) {
+    #[cfg(windows)]
+    {
+        let status = Command::new("cmd")
+            .args(["/C", "mklink", "/J", &link.to_string_lossy(), &target.to_string_lossy()])
+            .status()
+            .expect("cmd mklink runs");
+        assert!(status.success(), "junction from {link:?} to {target:?} was created");
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).expect("symlink is created");
+    }
+}
+
+fn decide(rig: &Rig, id: ConversationId, request: &str, seq: i64, allow: bool, remember: bool) -> Result<(), Coded> {
+    cmds::decide(&rig.app, DecideReq { id, request: request.to_string(), seq, allow, remember }).map(|_| ())
+}
+
+async fn undo(rig: &Rig, id: ConversationId, reply: MessageId) -> Value {
+    cmds::undo_pi_changes(&rig.app, UndoPiReq { id, reply }).await.unwrap()
+}
+
+async fn wait_tool(rig: &mut Rig, status: &str) -> Value {
+    timeout(SOON, async {
+        loop {
+            let (name, v) = rig.event().await;
+            if name == "chat://tool" && v["call"]["status"] == status {
+                return v;
+            }
+        }
+    })
+    .await
+    .expect("the expected tool event arrived")
+}
+
+async fn setup() -> (Rig, ConversationId, i64, PathBuf) {
+    let rig = rig_with(|app| app.instance.lock().unwrap().ctx = 8192);
+    install_fake(&rig);
+    let server = Server::new().await;
+    rig.run_local(&server, "llama_cpp");
+    let ws = workspace(&rig, "ws-write");
+    let (id, version) = create_pi(&rig, &ws, None, None).await;
+    (rig, id, version, ws)
+}
+
+fn script(calls: Value) -> String {
+    format!("SCRIPT {}", json!({ "calls": calls }))
+}
+
+fn path_str(p: &Path) -> String {
+    p.to_string_lossy().into_owned()
+}
+
+#[tokio::test]
+async fn write_edit_diffs_new_file_and_undo_of_one_reply_including_multiple_edits() {
+    let (mut rig, id, version, ws) = setup().await;
+    let edit_file = ws.join("edit.txt");
+    let other_file = ws.join("other.txt");
+    let new_file = ws.join("new.txt");
+    std::fs::write(&edit_file, b"one\ntwo\nthree\n").unwrap();
+    std::fs::write(&other_file, b"old\n").unwrap();
+    let prompt = script(json!([
+        { "id": "w-new", "name": "write", "arguments": { "path": "new.txt", "content": "hello\nworld\n" }, "inside": true, "resolved": path_str(&new_file) },
+        { "id": "e-1", "name": "edit", "arguments": { "path": "edit.txt", "edits": [{ "oldText": "two", "newText": "TWO" }] }, "inside": true, "resolved": path_str(&edit_file) },
+        { "id": "e-2", "name": "edit", "arguments": { "path": "edit.txt", "edits": [{ "oldText": "three", "newText": "THREE" }] }, "inside": true, "resolved": path_str(&edit_file) },
+        { "id": "w-other", "name": "write", "arguments": { "path": "other.txt", "content": "new\n" }, "inside": true, "resolved": path_str(&other_file) }
+    ]));
+    let t = rig.send(id, None, version, &prompt).await;
+    let request = t["request"].as_str().unwrap().to_string();
+    let reply = MessageId(t["reply"].as_i64().unwrap());
+
+    // New file: asks first, shows the full input, marks the new file and the added lines.
+    let awaiting = wait_tool(&mut rig, "awaiting").await;
+    let call = &awaiting["call"];
+    assert_eq!((call["server"].as_str(), call["tool"].as_str()), (Some("file"), Some("write")));
+    assert_eq!(call["arguments"], json!(json!({ "path": "new.txt", "content": "hello\nworld\n" }).to_string()));
+    assert_eq!(call["new_file"], true);
+    assert!(call["diff"].as_str().unwrap().contains("+hello") && call["diff"].as_str().unwrap().contains("+world"), "{call}");
+    assert_eq!(call["can_remember"], true);
+    decide(&rig, id, &request, call["seq"].as_i64().unwrap(), true, false).unwrap();
+
+    // Edits show old/new text lines; the same file edited twice in the reply keeps the earliest original for undo.
+    let awaiting = wait_tool(&mut rig, "awaiting").await;
+    let call = &awaiting["call"];
+    assert_eq!(call["tool"], "edit");
+    assert_eq!(call["new_file"], false);
+    let diff = call["diff"].as_str().unwrap();
+    assert!(diff.contains("-two") && diff.contains("+TWO"), "{diff}");
+    decide(&rig, id, &request, call["seq"].as_i64().unwrap(), true, false).unwrap();
+
+    let awaiting = wait_tool(&mut rig, "awaiting").await;
+    let call = &awaiting["call"];
+    let diff = call["diff"].as_str().unwrap();
+    assert!(diff.contains("-three") && diff.contains("+THREE"), "{diff}");
+    decide(&rig, id, &request, call["seq"].as_i64().unwrap(), true, false).unwrap();
+
+    let awaiting = wait_tool(&mut rig, "awaiting").await;
+    let call = &awaiting["call"];
+    assert_eq!(call["tool"], "write");
+    let diff = call["diff"].as_str().unwrap();
+    assert!(diff.contains("-old") && diff.contains("+new"), "{diff}");
+    decide(&rig, id, &request, call["seq"].as_i64().unwrap(), true, false).unwrap();
+
+    let done = rig.done(&t["request"]).await;
+    assert_eq!((&done["status"], &done["error"]), (&json!("done"), &Value::Null), "{done}");
+    assert_eq!(std::fs::read_to_string(&new_file).unwrap(), "hello\nworld\n");
+    assert_eq!(std::fs::read_to_string(&edit_file).unwrap(), "one\nTWO\nTHREE\n");
+    assert_eq!(std::fs::read_to_string(&other_file).unwrap(), "new\n");
+
+    // Originals were saved under the app data folder before each write, and after each call the post state was hashed.
+    let snap_dir = rig.dir.path().join("pi-snapshots");
+    assert!(snap_dir.join(id.0.to_string()).is_dir(), "snapshots live under the app data folder: {snap_dir:?}");
+    let index: Value = serde_json::from_slice(&std::fs::read(snap_dir.join("index.json")).unwrap()).unwrap();
+    let changes = &index["conversations"][id.0.to_string()][reply.0.to_string()]["changes"];
+    assert_eq!(changes.as_array().unwrap().len(), 4);
+    for change in changes.as_array().unwrap() {
+        assert_eq!(change["state"], "done");
+        assert!(change["post_present"].is_boolean() && change["post_hash"].is_string(), "{change}");
+    }
+
+    let thread = rig.thread(id).await;
+    let reply_json = thread.last().unwrap();
+    assert_eq!(reply_json["tools"].as_array().unwrap().len(), 4);
+    assert_eq!(reply_json["tools"][0]["new_file"], true);
+    assert!(reply_json["tools"][0]["diff"].as_str().unwrap().contains("+hello"));
+    assert_eq!(reply_json["undo"]["state"], "available");
+    assert_eq!(reply_json["undo"]["files"].as_array().unwrap().len(), 3, "two files edited + other + new: {}", reply_json["undo"]);
+
+    // Export has no snapshot data and no originals.
+    let export = cmds::exported(&rig.app, id, Format::Json).await.unwrap().1;
+    assert!(!export.contains("pi-snapshots"), "export carries no snapshot folder: {export}");
+    assert!(!export.contains("one\\nTWO"), "export has no original snapshot content: {export}");
+
+    // Undo: new file removed, edited file restored to the earliest original, other file restored.
+    let result = undo(&rig, id, reply).await;
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(result["restored"].as_array().unwrap().len(), 2, "{result}");
+    assert_eq!(result["deleted"].as_array().unwrap().len(), 1, "{result}");
+    assert!(!new_file.exists(), "a file created in this reply is deleted");
+    assert_eq!(std::fs::read_to_string(&edit_file).unwrap(), "one\ntwo\nthree\n");
+    assert_eq!(std::fs::read_to_string(&other_file).unwrap(), "old\n");
+    let thread = rig.thread(id).await;
+    assert_eq!(thread.last().unwrap()["undo"]["state"], "undone");
+    assert_eq!(thread.last().unwrap()["tools"][1]["undo_state"], "undone");
+    assert!(thread.last().unwrap()["tools"][1]["diff"].as_str().unwrap().contains("-two"), "the card keeps its diff after undo");
+    let again = undo(&rig, id, reply).await;
+    assert_eq!((&again["ok"], &again["reason"]), (&json!(false), &json!("already_undone")), "{again}");
+    rig.app.chats.close(Leaving::Quit).await;
+}
+
+#[tokio::test]
+async fn undo_refuses_when_another_program_changed_a_file_and_lists_it() {
+    let (mut rig, id, version, ws) = setup().await;
+    let file = ws.join("a.txt");
+    std::fs::write(&file, b"before\n").unwrap();
+    let prompt = script(json!([
+        { "id": "w-1", "name": "write", "arguments": { "path": "a.txt", "content": "after\n" }, "inside": true }
+    ]));
+    let t = rig.send(id, None, version, &prompt).await;
+    let awaiting = wait_tool(&mut rig, "awaiting").await;
+    decide(&rig, id, t["request"].as_str().unwrap(), awaiting["call"]["seq"].as_i64().unwrap(), true, false).unwrap();
+    let done = rig.done(&t["request"]).await;
+    assert_eq!(done["status"], "done", "{done}");
+    let reply = MessageId(t["reply"].as_i64().unwrap());
+
+    // Someone else edits the file after Pi's write: undo must refuse and name the file.
+    std::fs::write(&file, b"changed by another program\n").unwrap();
+    let result = undo(&rig, id, reply).await;
+    assert_eq!((&result["ok"], &result["reason"]), (&json!(false), &json!("conflict")), "{result}");
+    let conflicts = result["conflicts"].as_array().unwrap();
+    assert_eq!(conflicts.len(), 1);
+    assert!(conflicts[0].as_str().unwrap().ends_with("a.txt"), "{result}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "changed by another program\n", "the external content is kept");
+    let thread = rig.thread(id).await;
+    let undo_info = &thread.last().unwrap()["undo"];
+    assert_eq!(undo_info["state"], "conflict");
+    assert!(undo_info["conflicts"].as_array().unwrap().iter().any(|p| p.as_str().unwrap().ends_with("a.txt")));
+    assert_eq!(thread.last().unwrap()["tools"][0]["undo_state"], "conflict");
+    rig.app.chats.close(Leaving::Quit).await;
+}
+
+#[tokio::test]
+async fn a_snapshot_that_cannot_be_saved_refuses_the_write_and_adds_no_grant() {
+    let (mut rig, id, version, ws) = setup().await;
+    // A plain file where the snapshot folder belongs makes the save impossible.
+    std::fs::write(rig.dir.path().join("pi-snapshots"), b"not a directory").unwrap();
+    let file = ws.join("a.txt");
+    std::fs::write(&file, b"before\n").unwrap();
+    let prompt = script(json!([
+        { "id": "w-fail", "name": "write", "arguments": { "path": "a.txt", "content": "after\n" }, "inside": true }
+    ]));
+    let t = rig.send(id, None, version, &prompt).await;
+    let awaiting = wait_tool(&mut rig, "awaiting").await;
+    decide(&rig, id, t["request"].as_str().unwrap(), awaiting["call"]["seq"].as_i64().unwrap(), true, true).unwrap();
+    let done = rig.done(&t["request"]).await;
+    assert_eq!(done["status"], "done", "{done}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "before\n", "nothing was written when the original could not be saved");
+    let thread = rig.thread(id).await;
+    let call = &thread.last().unwrap()["tools"][0];
+    assert_eq!(call["status"], "failed", "{call}");
+    let reason = call["result"].as_str().unwrap_or("");
+    assert!(reason.contains("Could not save the original file snapshot"), "{reason}");
+    let c = cmds::get(&rig.app, id).await.unwrap();
+    assert_eq!(c["grants"], json!([]), "a failed snapshot must not remember the tool");
+    assert!(thread.last().unwrap()["undo"].is_null(), "no change record for a refused write");
+    rig.app.chats.close(Leaving::Quit).await;
+}
+
+#[tokio::test]
+async fn outside_writes_ask_every_time_never_remember_and_can_still_be_undone() {
+    let (mut rig, id, version, _ws) = setup().await;
+    let outside = rig.dir.path().join("outside.txt");
+    std::fs::write(&outside, b"outside-before\n").unwrap();
+    let prompt = script(json!([
+        { "id": "w-out", "name": "write", "arguments": { "path": path_str(&outside), "content": "outside-after\n" }, "inside": false, "resolved": path_str(&outside) }
+    ]));
+    let t = rig.send(id, None, version, &prompt).await;
+    let awaiting = wait_tool(&mut rig, "awaiting").await;
+    let call = &awaiting["call"];
+    assert_eq!(call["inside"], false, "{call}");
+    assert_eq!(call["can_remember"], false, "outside writes do not offer remember: {call}");
+    decide(&rig, id, t["request"].as_str().unwrap(), call["seq"].as_i64().unwrap(), true, true).unwrap();
+    let done = rig.done(&t["request"]).await;
+    assert_eq!(done["status"], "done", "{done}");
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "outside-after\n");
+    let c = cmds::get(&rig.app, id).await.unwrap();
+    assert_eq!(c["grants"], json!([]), "outside writes are never remembered even when remember was asked");
+    let reply = t["reply"].as_i64().unwrap();
+    let reply_id = MessageId(reply);
+    let version = done["version"].as_i64().unwrap();
+
+    // A second outside write asks again.
+    let t2 = rig.send(id, Some(reply), version, &prompt).await;
+    let awaiting2 = wait_tool(&mut rig, "awaiting").await;
+    assert_eq!(awaiting2["call"]["tool"], "write");
+    decide(&rig, id, t2["request"].as_str().unwrap(), awaiting2["call"]["seq"].as_i64().unwrap(), false, false).unwrap();
+    let done2 = rig.done(&t2["request"]).await;
+    assert_eq!(done2["status"], "done", "{done2}");
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "outside-after\n", "denied write did not touch the file");
+
+    let result = undo(&rig, id, reply_id).await;
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "outside-before\n");
+    rig.app.chats.close(Leaving::Quit).await;
+}
+
+#[tokio::test]
+async fn remembered_inside_write_is_auto_allowed_after_saving_its_original() {
+    let (mut rig, id, version, ws) = setup().await;
+    let file = ws.join("a.txt");
+    std::fs::write(&file, b"v0\n").unwrap();
+    let prompt = script(json!([
+        { "id": "w-1", "name": "write", "arguments": { "path": "a.txt", "content": "v1\n" }, "inside": true }
+    ]));
+    let t = rig.send(id, None, version, &prompt).await;
+    let awaiting = wait_tool(&mut rig, "awaiting").await;
+    decide(&rig, id, t["request"].as_str().unwrap(), awaiting["call"]["seq"].as_i64().unwrap(), true, true).unwrap();
+    let done = rig.done(&t["request"]).await;
+    assert_eq!(done["status"], "done", "{done}");
+    let grants = cmds::get(&rig.app, id).await.unwrap()["grants"].clone();
+    assert_eq!(grants, json!([{"server": "file", "tool": "write"}]));
+    let version = done["version"].as_i64().unwrap();
+
+    // Second write in the same conversation runs without a dialog, yet is still snapshotted for undo.
+    let prompt2 = script(json!([
+        { "id": "w-1", "name": "write", "arguments": { "path": "a.txt", "content": "v2\n" }, "inside": true }
+    ]));
+    let t2 = rig.send(id, Some(t["reply"].as_i64().unwrap()), version, &prompt2).await;
+    let done2 = rig.done(&t2["request"]).await;
+    assert_eq!(done2["status"], "done", "{done2}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "v2\n");
+    let reply2 = MessageId(t2["reply"].as_i64().unwrap());
+    let thread = rig.thread(id).await;
+    assert_eq!(thread.last().unwrap()["tools"][0]["status"], "done");
+    assert_eq!(thread.last().unwrap()["undo"]["state"], "available", "auto-allowed write was snapshotted: {}", thread.last().unwrap());
+    let result = undo(&rig, id, reply2).await;
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "v1\n", "undoing the second reply restores what existed before it");
+    rig.app.chats.close(Leaving::Quit).await;
+}
+
+#[tokio::test]
+async fn read_only_permission_launches_with_read_and_ls_and_refuses_write_edit() {
+    let mut rig = rig_with(|app| app.instance.lock().unwrap().ctx = 8192);
+    install_fake(&rig);
+    let server = Server::new().await;
+    rig.run_local(&server, "llama_cpp");
+    let ws = workspace(&rig, "ws-ro");
+    let settings = Own {
+        system_prompt: None,
+        params: None,
+        assistant: None,
+        mode: ChatMode::Pi,
+        workspace: Some(ws.to_string_lossy().into_owned()),
+        pi_tools: None,
+        pi_permission: PiPermission::ReadOnly,
+    };
+    let c = cmds::create(&rig.app, CreateReq { title: "ro".into(), target: Some(Pick::Local {}), temporary: false, settings: Some(settings), tools: None }).await.unwrap();
+    let id = ConversationId(c["id"].as_i64().unwrap());
+    let version = c["version"].as_i64().unwrap();
+    let t = rig.send(id, None, version, "hello").await;
+    let done = rig.done(&t["request"]).await;
+    assert_eq!(done["status"], "done", "{done}");
+    let start = info(&ws);
+    let args: Vec<String> = start["args"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+    let at = args.iter().position(|a| a == "--tools").unwrap();
+    assert_eq!(args[at + 1], "read,ls", "read-only enables only read and ls");
+    let ext_at = args.iter().position(|a| a == "-e").unwrap();
+    let gate: Value = serde_json::from_slice(&std::fs::read(Path::new(&args[ext_at + 1]).parent().unwrap().join("plinth-pi-gate.json")).unwrap()).unwrap();
+    assert_eq!(gate["enabled"], json!(["read", "ls"]));
+
+    // A write call cannot run even if a (synthetic) child asks for it.
+    let version = done["version"].as_i64().unwrap();
+    let file = ws.join("a.txt");
+    let prompt = script(json!([
+        { "id": "w-ro", "name": "write", "arguments": { "path": "a.txt", "content": "nope\n" }, "inside": true }
+    ]));
+    let t2 = rig.send(id, Some(t["reply"].as_i64().unwrap()), version, &prompt).await;
+    let done2 = rig.done(&t2["request"]).await;
+    assert_eq!(done2["status"], "done", "{done2}");
+    assert!(!file.exists(), "read-only mode never writes");
+    let thread = rig.thread(id).await;
+    assert_eq!(thread.last().unwrap()["tools"][0]["status"], "failed");
+    rig.app.chats.close(Leaving::Quit).await;
+
+    // Switching the permission back through settings saves it and keeps the master switch.
+    let version = cmds::set_settings(&rig.app, id, json!({ "mode": "pi", "workspace": ws.to_string_lossy(), "pi_permission": "ask" })).await;
+    let _ = version;
+}
+
+#[tokio::test]
+async fn stop_while_write_runs_and_abrupt_exit_still_record_the_real_file_state() {
+    let (mut rig, id, version, ws) = setup().await;
+    let file = ws.join("a.txt");
+    std::fs::write(&file, b"before\n").unwrap();
+    let prompt = script(json!([
+        { "id": "w-hang", "name": "write", "arguments": { "path": "a.txt", "content": "after\n" }, "inside": true, "hangAfterWrite": true }
+    ]));
+    let t = rig.send(id, None, version, &prompt).await;
+    let awaiting = wait_tool(&mut rig, "awaiting").await;
+    decide(&rig, id, t["request"].as_str().unwrap(), awaiting["call"]["seq"].as_i64().unwrap(), true, false).unwrap();
+    let running = wait_tool(&mut rig, "running").await;
+    assert_eq!(running["call"]["tool"], "write");
+    timeout(SOON, async {
+        while std::fs::read(&file).map(|b| b == b"after\n").unwrap_or(false) == false {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the write reached the file before stop");
+    let request = t["request"].as_str().unwrap().to_string();
+    assert!(rig.app.chats.stop(&request));
+    let done = rig.done(&t["request"]).await;
+    assert_eq!((&done["status"], &done["cancelled"]), (&json!("stopped"), &json!(true)), "{done}");
+    let reply = MessageId(t["reply"].as_i64().unwrap());
+    let thread = rig.thread(id).await;
+    let call = &thread.last().unwrap()["tools"][0];
+    assert_eq!(call["status"], "stopped");
+    assert_eq!(call["applied"], true, "a stopped write that reached the file is recorded as applied: {call}");
+    assert_eq!(call["change_state"], "done", "{call}");
+    let undo_info = &thread.last().unwrap()["undo"];
+    assert_eq!(undo_info["state"], "available", "a stopped write that changed the file stays undoable: {undo_info}");
+    let result = undo(&rig, id, reply).await;
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "before\n");
+
+    // Abrupt process exit after writing but before tool_execution_end: the file change is still observed and undoable.
+    let ws2 = workspace(&rig, "ws-exit");
+    let (id2, version2) = create_pi(&rig, &ws2, None, None).await;
+    let file2 = ws2.join("b.txt");
+    std::fs::write(&file2, b"old\n").unwrap();
+    let prompt2 = script(json!([
+        { "id": "w-exit", "name": "write", "arguments": { "path": "b.txt", "content": "new\n" }, "inside": true, "exitAfterWrite": true }
+    ]));
+    let t2 = rig.send(id2, None, version2, &prompt2).await;
+    let awaiting2 = wait_tool(&mut rig, "awaiting").await;
+    decide(&rig, id2, t2["request"].as_str().unwrap(), awaiting2["call"]["seq"].as_i64().unwrap(), true, false).unwrap();
+    let done2 = rig.done(&t2["request"]).await;
+    assert_eq!(done2["status"], "failed", "the process exited without settling: {done2}");
+    assert_eq!(std::fs::read_to_string(&file2).unwrap(), "new\n");
+    let reply2 = MessageId(t2["reply"].as_i64().unwrap());
+    let thread2 = rig.thread(id2).await;
+    let call2 = &thread2.last().unwrap()["tools"][0];
+    assert_eq!((call2["status"].as_str(), call2["applied"].as_bool()), (Some("interrupted"), Some(true)), "{call2}");
+    assert_eq!(thread2.last().unwrap()["undo"]["state"], "available", "{}", thread2.last().unwrap());
+    let result2 = undo(&rig, id2, reply2).await;
+    assert_eq!(result2["ok"], true, "{result2}");
+    assert_eq!(std::fs::read_to_string(&file2).unwrap(), "old\n");
+    rig.app.chats.close(Leaving::Quit).await;
+}
+
+#[tokio::test]
+async fn stop_while_awaiting_a_write_leaves_the_file_untouched_and_no_undo_record() {
+    let (mut rig, id, version, ws) = setup().await;
+    let file = ws.join("a.txt");
+    std::fs::write(&file, b"before\n").unwrap();
+    let prompt = script(json!([
+        { "id": "w-stop", "name": "write", "arguments": { "path": "a.txt", "content": "after\n" }, "inside": true }
+    ]));
+    let t = rig.send(id, None, version, &prompt).await;
+    let awaiting = wait_tool(&mut rig, "awaiting").await;
+    assert_eq!(awaiting["call"]["tool"], "write");
+    let request = t["request"].as_str().unwrap().to_string();
+    assert!(rig.app.chats.stop(&request));
+    let done = rig.done(&t["request"]).await;
+    assert_eq!((&done["status"], &done["cancelled"]), (&json!("stopped"), &json!(true)), "{done}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "before\n", "nothing was written while waiting for confirmation");
+    let thread = rig.thread(id).await;
+    let call = &thread.last().unwrap()["tools"][0];
+    assert_eq!(call["status"], "stopped");
+    assert!(call.get("diff").is_none(), "the denied/stopped preview is cleared: {call}");
+    assert!(thread.last().unwrap()["undo"].is_null(), "no undo row when nothing changed");
+    rig.app.chats.close(Leaving::Quit).await;
+}
+
+#[tokio::test]
+async fn snapshot_cap_evicts_oldest_reply_and_deletion_removes_snapshots() {
+    let (mut rig, id, version, ws) = setup().await;
+    rig.app.chats.changes.set_max_bytes(20);
+    let a = ws.join("a.txt");
+    let b = ws.join("b.txt");
+    std::fs::write(&a, b"aaaa\n").unwrap();
+    std::fs::write(&b, b"cccc\n").unwrap();
+    let prompt_a = script(json!([
+        { "id": "w-a", "name": "write", "arguments": { "path": "a.txt", "content": "bbbb\n" }, "inside": true }
+    ]));
+    let prompt_b = script(json!([
+        { "id": "w-b", "name": "write", "arguments": { "path": "b.txt", "content": "dddd\n" }, "inside": true }
+    ]));
+    let t = rig.send(id, None, version, &prompt_a).await;
+    let awaiting = wait_tool(&mut rig, "awaiting").await;
+    decide(&rig, id, t["request"].as_str().unwrap(), awaiting["call"]["seq"].as_i64().unwrap(), true, false).unwrap();
+    let done = rig.done(&t["request"]).await;
+    assert_eq!(done["status"], "done", "{done}");
+    let reply1 = MessageId(t["reply"].as_i64().unwrap());
+    let version = done["version"].as_i64().unwrap();
+
+    let t2 = rig.send(id, Some(reply1.0), version, &prompt_b).await;
+    let awaiting2 = wait_tool(&mut rig, "awaiting").await;
+    decide(&rig, id, t2["request"].as_str().unwrap(), awaiting2["call"]["seq"].as_i64().unwrap(), true, false).unwrap();
+    let done2 = rig.done(&t2["request"]).await;
+    assert_eq!(done2["status"], "done", "{done2}");
+    let reply2 = MessageId(t2["reply"].as_i64().unwrap());
+
+    let c = cmds::get(&rig.app, id).await.unwrap();
+    let evicted = c["pi"]["evicted"].as_array().unwrap();
+    assert!(evicted.iter().any(|p| p.as_str().unwrap().ends_with("a.txt")), "old evicted change is named: {}", c["pi"]);
+    let thread = rig.thread(id).await;
+    let first = thread.iter().find(|m| m["id"].as_i64() == Some(reply1.0)).unwrap();
+    assert_eq!(first["undo"]["state"], "evicted", "{first}");
+    assert!(first["undo"]["files"][0]["path"].as_str().unwrap().ends_with("a.txt"));
+    let refused = undo(&rig, id, reply1).await;
+    assert_eq!((&refused["ok"], &refused["reason"]), (&json!(false), &json!("unavailable")), "{refused}");
+    assert!(refused["unavailable"].as_array().unwrap().iter().any(|p| p.as_str().unwrap().ends_with("a.txt")));
+    let last = thread.last().unwrap();
+    assert_eq!(last["undo"]["state"], "available");
+    let result = undo(&rig, id, reply2).await;
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "cccc\n");
+
+    // Deleting the conversation removes its snapshot folder immediately.
+    let snap_conv = rig.dir.path().join("pi-snapshots").join(id.0.to_string());
+    assert!(snap_conv.exists() || rig.dir.path().join("pi-snapshots").exists());
+    assert!(cmds::get(&rig.app, id).await.is_ok());
+    // Make a fresh change so the conversation's snapshot folder exists, then delete.
+    let c = cmds::get(&rig.app, id).await.unwrap();
+    let version = c["conversation"]["version"].as_i64().unwrap();
+    let leaf = c["messages"].as_array().unwrap().last().unwrap()["id"].as_i64().unwrap();
+    let t3 = rig.send(id, Some(leaf), version, &prompt_a).await;
+    let awaiting3 = wait_tool(&mut rig, "awaiting").await;
+    decide(&rig, id, t3["request"].as_str().unwrap(), awaiting3["call"]["seq"].as_i64().unwrap(), true, false).unwrap();
+    let done3 = rig.done(&t3["request"]).await;
+    assert_eq!(done3["status"], "done", "{done3}");
+    assert!(snap_conv.exists(), "snapshot folder exists before delete");
+    cmds::delete(&rig.app, id).await.unwrap();
+    assert!(!snap_conv.exists(), "deleting the conversation removed its original snapshots");
+    rig.app.chats.close(Leaving::Quit).await;
+}
+
+#[test]
+fn extension_always_asks_for_write_edit_blocks_unc_and_links_to_outside_or_remote() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("secret.txt"), b"secret").unwrap();
+    let link = ws.join("link-out");
+    make_link(&link, &outside);
+    let ext = dir.path().join("ext.js");
+    std::fs::write(&ext, super::super::pi::PI_EXTENSION_JS).unwrap();
+
+    // Ask mode: read, ls, write and edit.
+    std::fs::write(dir.path().join("plinth-pi-gate.json"), serde_json::to_string(&json!({"enabled": ["read", "ls", "write", "edit"], "workspace": ws})).unwrap()).unwrap();
+    let harness = dir.path().join("harness.mjs");
+    std::fs::write(
+        &harness,
+        r#"
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+const [,, extPath, ws, outside, link] = process.argv;
+const mod = await import(pathToFileURL(extPath).href);
+const handlers = {};
+mod.default({ on(name, fn) { (handlers[name] ||= []).push(fn); } });
+let answer = true;
+let confirms = [];
+let notifies = [];
+const ctx = {
+  cwd: ws,
+  ui: {
+    confirm: async (title, message) => { confirms.push(JSON.parse(message)); return answer; },
+    notify: (message) => notifies.push(JSON.parse(message)),
+  },
+  getSystemPromptOptions: () => ({}),
+};
+async function call(toolName, input, confirmAnswer = true) {
+  answer = confirmAnswer; confirms = []; notifies = [];
+  const result = await handlers.tool_call[0]({ toolName, toolCallId: "call-w", input }, ctx);
+  return { result: result ?? null, confirms, notifies };
+}
+const results = {};
+results.writeInsideAsk = await call("write", { path: "inside.txt", content: "hi" });
+results.writeInsideAllow = await call("write", { path: "inside.txt", content: "hi" }, true);
+results.editInside = await call("edit", { path: "inside.txt", edits: [{ oldText: "a", newText: "b" }] });
+results.writeOutside = await call("write", { path: path.join(outside, "secret.txt"), content: "x" });
+results.editOutside = await call("edit", { path: path.join(outside, "secret.txt"), edits: [{ oldText: "a", newText: "b" }] });
+results.writeViaLink = await call("write", { path: path.join(link, "x.txt"), content: "x" });
+results.editViaLink = await call("edit", { path: path.join(link, "secret.txt"), edits: [{ oldText: "a", newText: "b" }] });
+// UNC/device paths must be refused without asking and without any fs probe.
+const calls = [];
+const originals = new Map();
+for (const name of ["lstatSync", "statSync", "realpathSync", "readlinkSync", "existsSync", "accessSync"]) {
+  if (typeof fs[name] !== "function") continue;
+  originals.set(name, fs[name]);
+  fs[name] = (...args) => { calls.push([name, ...args.map(String)]); return originals.get(name).apply(fs, args); };
+}
+const nativeRealpath = fs.realpathSync.native;
+fs.realpathSync.native = (...args) => { calls.push(["realpathSync.native", ...args.map(String)]); return nativeRealpath.apply(fs.realpathSync, args); };
+results.unc = [];
+try {
+  for (const input of ["\\\\server\\share\\file.txt", "//server/share/file.txt", "file://server/share/file.txt", "\\\\.\\pipe\\plinth", "\\\\?\\C:\\Windows\\win.ini"]) {
+    for (const tool of ["write", "edit"]) {
+      calls.length = 0;
+      const toolInput = tool === "write" ? { path: input, content: "x" } : { path: input, edits: [{ oldText: "a", newText: "b" }] };
+      const r = await call(tool, toolInput, true);
+      results.unc.push({ tool, input, result: r.result, confirms: r.confirms.length, fsCalls: calls.length });
+    }
+  }
+} finally {
+  for (const [name, fn] of originals) fs[name] = fn;
+  fs.realpathSync.native = nativeRealpath;
+}
+// A link inside the working folder pointing to a UNC target is refused before probing the target.
+const uncLink = path.join(ws, "link-unc.txt");
+const lstat = fs.lstatSync, readlink = fs.readlinkSync;
+fs.lstatSync = (...args) => {
+  calls.push(["lstatSync", ...args.map(String)]);
+  if (path.resolve(String(args[0])) === path.resolve(uncLink)) return { isSymbolicLink: () => true, isDirectory: () => false };
+  return lstat.apply(fs, args);
+};
+fs.readlinkSync = (...args) => {
+  calls.push(["readlinkSync", ...args.map(String)]);
+  if (path.resolve(String(args[0])) === path.resolve(uncLink)) return "\\\\server\\share\\secret.txt";
+  return readlink.apply(fs, args);
+};
+try {
+  calls.length = 0;
+  const r = await call("write", { path: "link-unc.txt", content: "x" }, true);
+  results.linkUnc = { result: r.result, confirms: r.confirms.length, remoteCalls: calls.filter(([, ...a]) => a.some((x) => /^[\\/]{2}/.test(x) || /server[\\/]share/i.test(x))) };
+} finally {
+  fs.lstatSync = lstat; fs.readlinkSync = readlink;
+}
+console.log(JSON.stringify(results));
+"#,
+    )
+    .unwrap();
+    let got = node(&harness, &[ext.to_str().unwrap(), ws.to_str().unwrap(), outside.to_str().unwrap(), link.to_str().unwrap()]);
+    for key in ["writeInsideAsk", "writeInsideAllow", "editInside"] {
+        assert!(got[key]["result"].is_null(), "{key} is allowed after asking: {}", got[key]);
+        assert_eq!(got[key]["confirms"].as_array().unwrap().len(), 1, "{key} always asks the host: {}", got[key]);
+        let payload = &got[key]["confirms"][0];
+        assert_eq!(payload["kind"], "tool-confirm");
+        assert_eq!(payload["inside"], true, "{key}: {payload}");
+        assert!(payload["resolved"].as_str().unwrap().starts_with(ws.to_str().unwrap()), "{key}: {payload}");
+    }
+    assert_eq!(got["writeInsideAsk"]["confirms"][0]["input"], json!({"path": "inside.txt", "content": "hi"}));
+    assert_eq!(got["editInside"]["confirms"][0]["input"], json!({"path": "inside.txt", "edits": [{"oldText": "a", "newText": "b"}]}));
+    for key in ["writeOutside", "editOutside", "writeViaLink", "editViaLink"] {
+        assert!(got[key]["result"].is_null(), "{key} runs once allowed: {}", got[key]);
+        assert_eq!(got[key]["confirms"].as_array().unwrap().len(), 1, "{key} asks first: {}", got[key]);
+        assert_eq!(got[key]["confirms"][0]["inside"], false, "{key} is outside: {}", got[key]);
+    }
+    assert!(got["writeViaLink"]["confirms"][0]["resolved"].as_str().unwrap().starts_with(outside.to_str().unwrap()), "a link resolves to its outside target: {}", got["writeViaLink"]);
+    for entry in got["unc"].as_array().unwrap() {
+        assert_eq!(entry["result"]["block"], true, "UNC/device write/edit is refused: {entry}");
+        assert_eq!(entry["result"]["terminate"], true, "{entry}");
+        assert_eq!(entry["confirms"], 0, "UNC/device write/edit never opens a confirm dialog: {entry}");
+        assert_eq!(entry["fsCalls"], 0, "UNC/device write/edit never touches the filesystem: {entry}");
+    }
+    assert_eq!(got["linkUnc"]["result"]["block"], true, "a link to UNC is refused: {}", got["linkUnc"]);
+    assert_eq!(got["linkUnc"]["confirms"], 0, "a link to UNC is not offered for confirmation: {}", got["linkUnc"]);
+    assert_eq!(got["linkUnc"]["remoteCalls"], json!([]), "the UNC target is never probed: {}", got["linkUnc"]);
+
+    // Read-only mode: write/edit are not enabled and are blocked without a confirmation dialog.
+    std::fs::write(dir.path().join("plinth-pi-gate.json"), serde_json::to_string(&json!({"enabled": ["read", "ls"], "workspace": ws})).unwrap()).unwrap();
+    let ro_harness = dir.path().join("harness-ro.mjs");
+    std::fs::write(
+        &ro_harness,
+        r#"
+import { pathToFileURL } from "node:url";
+const [,, extPath] = process.argv;
+const mod = await import(pathToFileURL(extPath).href);
+const handlers = {};
+mod.default({ on(name, fn) { (handlers[name] ||= []).push(fn); } });
+let confirms = 0;
+const ctx = { cwd: ".", ui: { confirm: async () => { confirms++; return true; }, notify: () => {} }, getSystemPromptOptions: () => ({}) };
+const write = await handlers.tool_call[0]({ toolName: "write", toolCallId: "w", input: { path: "a.txt", content: "x" } }, ctx);
+const edit = await handlers.tool_call[0]({ toolName: "edit", toolCallId: "e", input: { path: "a.txt", edits: [{ oldText: "a", newText: "b" }] } }, ctx);
+console.log(JSON.stringify({ write, edit, confirms }));
+"#,
+    )
+    .unwrap();
+    let ro = node(&ro_harness, &[ext.to_str().unwrap()]);
+    assert_eq!(ro["write"]["block"], true, "{ro}");
+    assert_eq!(ro["edit"]["block"], true, "{ro}");
+    assert_eq!(ro["confirms"], 0, "read-only blocks write/edit without offering confirmation: {ro}");
+}

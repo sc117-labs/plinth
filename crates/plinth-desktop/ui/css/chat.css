@@ -465,4 +465,27 @@ dialog.library { width: min(920px, calc(100vw - var(--space-34))); }
 .chat-pi-context ul { margin: 0; padding-left: var(--space-16); display: grid; gap: var(--space-2); }
 .chat-pi-context code { overflow-wrap: anywhere; }
 .chat-tool-boundary { margin: 0; }
+.chat-tool-diff .diff-add { color: var(--color-success, #1f7a4d); }
+.chat-tool-diff .diff-del { color: var(--color-danger, #a32d2d); }
+.chat-tool-diff .diff-ctx { color: var(--color-secondary); }
+.chat-tool-undo-note { margin: 0; padding: 0 var(--space-10) var(--space-8); }
+.chat-tool-body .chat-tool-undo-note { padding: 0; }
+.chat-tool-new { flex: none; }
+.chat-undo { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-4) var(--space-10); margin: var(--space-4) 0; padding: 0 var(--space-4); }
+.chat-undo-main { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--space-6); }
+.chat-undo-status { margin: 0; }
+.chat-undo-conflict { margin: 0; color: var(--color-ink); font: var(--type-meta); font-weight: 600; }
+.chat-undo-note { flex: 1 1 100%; }
+.chat-undo-files { margin: 0; padding-left: var(--space-16); display: grid; gap: var(--space-2); }
+.chat-undo-files code { overflow-wrap: anywhere; }
+.chat-pi-perm { display: grid; gap: var(--space-4); }
+.chat-pi-perm-opt { display: flex; align-items: flex-start; gap: var(--space-8); padding: var(--space-6) var(--space-8); border: var(--layout-hairline) solid var(--color-outline); border-radius: var(--radius-tile); }
+.chat-pi-perm-opt.on { border-color: var(--color-ink); background: var(--color-chip); }
+.chat-pi-perm-opt input { flex: none; margin-top: var(--space-4); accent-color: var(--color-action); }
+.chat-pi-perm-opt .grow { display: grid; gap: var(--space-2); min-width: 0; font: var(--type-body); }
+.chat-pi-perm-opt .t-meta { overflow-wrap: anywhere; }
+.chat-pi-evicted { display: grid; gap: var(--space-4); padding: var(--space-8) var(--space-10); }
+.chat-pi-evicted p { margin: 0; }
+.chat-pi-evicted ul { margin: 0; padding-left: var(--space-16); display: grid; gap: var(--space-2); }
+.chat-pi-evicted code { overflow-wrap: anywhere; }
 @media (max-width: 700px) { .chat-pi-workspace { flex-wrap: wrap; } .chat-pi-workspace .chips { width: 100%; justify-content: flex-start; } }

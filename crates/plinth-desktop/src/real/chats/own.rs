@@ -78,6 +78,32 @@ impl ChatMode {
     }
 }
 
+/// How much Pi's file tools may do in a conversation. The default asks before every write or edit; read-only keeps
+/// only `read` and `ls`. This is a confirmation gate, not a sandbox.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PiPermission {
+    #[default]
+    Ask,
+    ReadOnly,
+}
+
+impl PiPermission {
+    fn is_ask(p: &PiPermission) -> bool {
+        *p == PiPermission::Ask
+    }
+
+    /// The built-in Pi tools this conversation may call. The master tools switch stays on top of this.
+    pub fn tool_names(self, tools_enabled: bool) -> Vec<&'static str> {
+        if !tools_enabled {
+            return Vec::new();
+        }
+        match self {
+            PiPermission::ReadOnly => vec!["read", "ls"],
+            PiPermission::Ask => vec!["read", "ls", "write", "edit"],
+        }
+    }
+}
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Own {
@@ -94,9 +120,12 @@ pub struct Own {
     /// The folder a Pi turn runs in. Kept here so no new table is needed; only a path, never a secret.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub workspace: Option<String>,
-    /// Whether this conversation's Pi mode may use its read-only tools. Absent means on (the default).
+    /// Whether this conversation's Pi mode may use its file tools. Absent means on (the default).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pi_tools: Option<bool>,
+    /// Read-only or ask before writes. Absent means ask (the default).
+    #[serde(skip_serializing_if = "PiPermission::is_ask")]
+    pub pi_permission: PiPermission,
 }
 
 impl Own {
@@ -110,9 +139,14 @@ impl Own {
         self.workspace.as_deref().map(str::trim).filter(|s| !s.is_empty())
     }
 
-    /// Whether Pi may use its read-only tools in this conversation; absent means enabled.
+    /// Whether Pi may use its file tools in this conversation; absent means enabled.
     pub fn pi_tools_enabled(&self) -> bool {
         self.pi_tools.unwrap_or(true)
+    }
+
+    /// How much writing Pi may do; absent means ask every time.
+    pub fn pi_permission(&self) -> PiPermission {
+        self.pi_permission
     }
 
     /// What the store has. It can be from an import or a newer version, so a field that cannot be read is left out: it must not keep the
@@ -126,6 +160,7 @@ impl Own {
             mode: field(settings, "mode").unwrap_or_default(),
             workspace: field(settings, "workspace").filter(|w: &String| !w.trim().is_empty()),
             pi_tools: field(settings, "pi_tools"),
+            pi_permission: field(settings, "pi_permission").unwrap_or_default(),
         }
     }
 
@@ -138,6 +173,7 @@ impl Own {
             mode: self.mode,
             workspace: self.workspace.filter(|w| !w.trim().is_empty()),
             pi_tools: self.pi_tools,
+            pi_permission: self.pi_permission,
         })
     }
 

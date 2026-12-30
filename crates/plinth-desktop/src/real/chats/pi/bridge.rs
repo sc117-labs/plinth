@@ -82,14 +82,14 @@ pub(super) struct Listener {
 
 /// Starts the bridge on a fresh loopback port. `cap` is the random capability of this Pi process; Pi receives it only
 /// in the isolated `models.json` and must send it as `Authorization: Bearer <cap>`.
-pub(super) async fn start(app: Arc<App>, target: Target, own: Own, cap: String, tools_enabled: bool) -> std::io::Result<Listener> {
+pub(super) async fn start(app: Arc<App>, target: Target, own: Own, cap: String, allowed_tools: Vec<String>) -> std::io::Result<Listener> {
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let port = listener.local_addr()?.port();
     let (cancel, rx) = watch::channel(false);
     let host = format!("127.0.0.1:{port}");
     let cap_for_task = cap.clone();
     let task = tokio::spawn(async move {
-        serve(listener, host, cap_for_task, app, target, own, rx, tools_enabled).await;
+        serve(listener, host, cap_for_task, app, target, own, rx, allowed_tools).await;
     });
     Ok(Listener { bridge: Bridge { port, cap, cancel, task } })
 }
@@ -102,8 +102,9 @@ async fn serve(
     target: Target,
     own: Own,
     mut cancel: watch::Receiver<bool>,
-    tools_enabled: bool,
+    allowed_tools: Vec<String>,
 ) {
+    let allowed_tools = Arc::new(allowed_tools);
     loop {
         let accepted = tokio::select! {
             _ = cancel.changed() => break,
@@ -112,8 +113,9 @@ async fn serve(
         let Ok((stream, _)) = accepted else { break };
         let (host, cap, app, target, own) = (host.clone(), cap.clone(), app.clone(), target.clone(), own.clone());
         let cancel = cancel.clone();
+        let allowed_tools = allowed_tools.clone();
         tokio::spawn(async move {
-            let _ = handle(stream, host, cap, app, target, own, cancel, tools_enabled).await;
+            let _ = handle(stream, host, cap, app, target, own, cancel, allowed_tools).await;
         });
     }
 }
@@ -166,7 +168,7 @@ async fn handle(
     target: Target,
     own: Own,
     mut cancel: watch::Receiver<bool>,
-    tools_enabled: bool,
+    allowed_tools: Arc<Vec<String>>,
 ) -> std::io::Result<()> {
     let mut buf: Vec<u8> = Vec::new();
     let head_end = match tokio::time::timeout(READ_TIMEOUT, async {
@@ -265,13 +267,13 @@ async fn handle(
     let messages = body["messages"].clone();
     let params = own.params(&app);
     let mut forward = chat::chat_body(&inst.alias, messages.as_array().expect("checked above"), &params);
-    // Forward only the read-only tools this version enables, and only when the conversation (and the model template)
+    // Forward only the tools this conversation enables, and only when the conversation (and the model template)
     // allows them. Pi's own tool declarations are not trusted beyond that allowlist.
-    if tools_enabled {
+    if !allowed_tools.is_empty() {
         if let Some(tools) = body["tools"].as_array() {
             let allowed: Vec<Value> = tools
                 .iter()
-                .filter(|tool| matches!(tool["function"]["name"].as_str(), Some("read" | "ls")))
+                .filter(|tool| tool["function"]["name"].as_str().is_some_and(|name| allowed_tools.iter().any(|a| a == name)))
                 .cloned()
                 .collect();
             if !allowed.is_empty() {

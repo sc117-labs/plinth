@@ -9,6 +9,7 @@
 
 use super::*;
 use super::super::own::{ChatMode, Own, Params};
+use super::super::cmds::{DecideReq, UndoPiReq};
 use crate::real::chats::Leaving;
 use std::num::NonZeroU32;
 use plinth_engines::gateway::{ActiveBackend, Gateway, GatewayConfig};
@@ -174,6 +175,7 @@ async fn real_pi_v1_12_cpu_model_round_trip_stop_reopen_and_capability() {
         mode: ChatMode::Pi,
         workspace: Some(ws.to_string_lossy().into_owned()),
         pi_tools: Some(false),
+        pi_permission: Default::default(),
     };
     let initial = Own {
         system_prompt: Some("Always answer with exactly the single word ALPHA and nothing else.".into()),
@@ -182,6 +184,7 @@ async fn real_pi_v1_12_cpu_model_round_trip_stop_reopen_and_capability() {
         mode: ChatMode::Chat,
         workspace: Some(ws.to_string_lossy().into_owned()),
         pi_tools: Some(false),
+        pi_permission: Default::default(),
     };
     let c = cmds::create(&rig.app, CreateReq { title: "real".into(), target: Some(Pick::Local {}), temporary: false, settings: Some(initial), tools: None }).await.unwrap();
     let id = ConversationId(c["id"].as_i64().unwrap());
@@ -295,7 +298,8 @@ async fn send_real_tool_call(server: &Server, path: &str, call_id: &str) {
         list.iter().filter_map(|t| t["function"]["name"].as_str().map(str::to_string)).collect()
     }).unwrap_or_default();
     assert!(tools.iter().any(|n| n == "read") && tools.iter().any(|n| n == "ls"), "Pi offered its enabled tools: {tools:?}");
-    assert!(!tools.iter().any(|n| matches!(n.as_str(), "bash" | "write" | "edit" | "grep" | "find")), "only read and ls are active: {tools:?}");
+    assert!(tools.iter().any(|n| n == "write") && tools.iter().any(|n| n == "edit"), "ask-every-time mode offers write and edit: {tools:?}");
+    assert!(!tools.iter().any(|n| matches!(n.as_str(), "bash" | "grep" | "find")), "commands and search helpers stay off: {tools:?}");
     let args = serde_json::to_string(&json!({ "path": path })).unwrap();
     conn.begin().await;
     conn.say(json!({ "role": "assistant", "content": "" })).await;
@@ -303,13 +307,28 @@ async fn send_real_tool_call(server: &Server, path: &str, call_id: &str) {
     conn.end("tool_calls").await;
 }
 
-async fn send_real_final_after_tool(server: &Server) -> String {
+async fn send_real_tool_call_named(server: &Server, tool: &str, args: &Value, call_id: &str) {
+    let mut conn = server.next_local().await;
+    let tools: Vec<String> = conn.body["tools"].as_array().map(|list| {
+        list.iter().filter_map(|t| t["function"]["name"].as_str().map(str::to_string)).collect()
+    }).unwrap_or_default();
+    assert!(tools.iter().any(|n| n == tool), "Pi offered its enabled tool {tool}: {tools:?}");
+    assert!(tools.iter().any(|n| n == "write") && tools.iter().any(|n| n == "edit"), "ask-every-time mode offers write and edit: {tools:?}");
+    assert!(!tools.iter().any(|n| matches!(n.as_str(), "bash" | "grep" | "find")), "commands and search helpers stay off: {tools:?}");
+    let arguments = serde_json::to_string(args).unwrap();
+    conn.begin().await;
+    conn.say(json!({ "role": "assistant", "content": "" })).await;
+    conn.say(json!({ "tool_calls": [{ "index": 0, "id": call_id, "type": "function", "function": { "name": tool, "arguments": arguments } }] })).await;
+    conn.end("tool_calls").await;
+}
+
+async fn send_real_final_after_tool_named(server: &Server, tool: &str) -> String {
     let mut conn = server.next_local().await;
     let messages = conn.body["messages"].as_array().expect("messages");
     let has_assistant_call = messages.iter().any(|m| {
-        m["role"] == "assistant" && m["tool_calls"].as_array().is_some_and(|calls| calls.iter().any(|c| c["function"]["name"] == "read"))
+        m["role"] == "assistant" && m["tool_calls"].as_array().is_some_and(|calls| calls.iter().any(|c| c["function"]["name"] == tool))
     });
-    assert!(has_assistant_call, "the second request carries the assistant tool call: {messages:?}");
+    assert!(has_assistant_call, "the second request carries the assistant tool call {tool}: {messages:?}");
     let result = messages.iter().rev().find(|m| m["role"] == "tool")
         .and_then(|m| m["content"].as_str()).unwrap_or("").to_string();
     assert!(!result.is_empty(), "the second request carries the tool result: {messages:?}");
@@ -344,6 +363,7 @@ async fn make_real_pi_conversation(rig: &Rig, ws: &Path) -> (ConversationId, i64
         mode: ChatMode::Pi,
         workspace: Some(ws.to_string_lossy().into_owned()),
         pi_tools: None,
+        pi_permission: Default::default(),
     };
     let c = cmds::create(&rig.app, CreateReq { title: "real-tools".into(), target: Some(Pick::Local {}), temporary: false, settings: Some(settings), tools: None }).await.unwrap();
     (ConversationId(c["id"].as_i64().unwrap()), c["version"].as_i64().unwrap())
@@ -384,7 +404,7 @@ async fn real_pi_v1_12_read_only_tools_with_fixed_model_and_confirm_gate() {
     let task = tokio::spawn(async move {
         answer_props(&model).await;
         send_real_tool_call(&model, "inside.txt", "call_real_inside").await;
-        send_real_final_after_tool(&model).await;
+        send_real_final_after_tool_named(&model, "read").await;
     });
     let t = rig.send(id, None, version, "Read inside.txt with the read tool.").await;
     let done = tokio::time::timeout(Duration::from_secs(120), rig.done(&t["request"])).await.expect("inside read turn finishes");
@@ -412,7 +432,7 @@ async fn real_pi_v1_12_read_only_tools_with_fixed_model_and_confirm_gate() {
         async move {
             answer_props(&model).await;
             send_real_tool_call(&model, &outside_arg, "call_real_outside_ok").await;
-            send_real_final_after_tool(&model).await;
+            send_real_final_after_tool_named(&model, "read").await;
         }
     });
     let t = rig.send(id, None, version, "Read the outside file with the read tool.").await;
@@ -481,6 +501,144 @@ async fn real_pi_v1_12_read_only_tools_with_fixed_model_and_confirm_gate() {
     let reply = thread.pop().unwrap();
     assert_eq!((reply["tools"][0]["status"].as_str(), reply["tools"][0]["result"].as_str()), (Some("stopped"), None));
     assert!(process_gone(pid), "the stopped Pi process is gone");
+    rig.app.chats.close(Leaving::Quit).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs official pi.exe (PLINTH_PI_EXE); the model side is a local fixed loopback server"]
+async fn real_pi_v1_12_write_edit_deny_outside_and_undo_with_fixed_model() {
+    let exe = PathBuf::from(std::env::var("PLINTH_PI_EXE").expect("PLINTH_PI_EXE"));
+    assert!(exe.is_file(), "missing real pi.exe at {exe:?}");
+    let rig = rig_with(|app| app.instance.lock().unwrap().ctx = 8192);
+    rig.app.chats.set_pi_executable(exe);
+    let ws = rig.dir.path().join("real-write-ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("edit.txt"), b"line1\nold\nline3\n").unwrap();
+    let outside = rig.dir.path().join("outside-write.txt");
+    std::fs::write(&outside, b"outside-old\n").unwrap();
+    let mut rig = rig;
+
+    // 1. New file: the dialog carries the new-file marker and added diff; allowed -> written; undo deletes it.
+    let model = Server::new().await;
+    point_real_model(&rig, &model, "real-write-new").await;
+    let (id, version) = make_real_pi_conversation(&rig, &ws).await;
+    let args = json!({ "path": "new.txt", "content": "created by real pi\n" });
+    let task = tokio::spawn({
+        let args = args.clone();
+        async move {
+            answer_props(&model).await;
+            send_real_tool_call_named(&model, "write", &args, "call_real_write_new").await;
+            send_real_final_after_tool_named(&model, "write").await;
+        }
+    });
+    let t = rig.send(id, None, version, "Use the write tool to create new.txt with the requested content.").await;
+    let awaiting = wait_real_tool(&mut rig, "awaiting").await;
+    let call = &awaiting["call"];
+    assert_eq!(call["tool"], "write", "{call}");
+    assert_eq!(call["new_file"], true, "{call}");
+    assert_eq!(call["can_remember"], true, "{call}");
+    assert!(call["diff"].as_str().unwrap().contains("+created by real pi"), "{}", call["diff"]);
+    assert!(call["arguments"].as_str().unwrap().contains("created by real pi"), "full input kept: {call}");
+    let request = t["request"].as_str().unwrap().to_string();
+    cmds::decide(&rig.app, DecideReq { id, request, seq: call["seq"].as_i64().unwrap(), allow: true, remember: false }).unwrap();
+    let done = tokio::time::timeout(Duration::from_secs(120), rig.done(&t["request"])).await.expect("write turn finishes");
+    task.await.unwrap();
+    assert_eq!((&done["status"], &done["error"]), (&json!("done"), &Value::Null), "{done}");
+    assert_eq!(std::fs::read_to_string(ws.join("new.txt")).unwrap(), "created by real pi\n");
+    let reply = rig.thread(id).await.pop().unwrap();
+    assert_eq!(reply["tools"][0]["status"], "done");
+    assert_eq!(reply["undo"]["state"], "available", "{reply}");
+    let reply_id = MessageId(reply["id"].as_i64().unwrap());
+    let result = cmds::undo_pi_changes(&rig.app, cmds::UndoPiReq { id, reply: reply_id }).await.unwrap();
+    assert_eq!(result["ok"], true, "{result}");
+    assert!(!ws.join("new.txt").exists(), "undo removed the new file");
+
+    // 2. Edit existing: diff shows old/new; allowed -> edited; undo restores the original.
+    let model = Server::new().await;
+    point_real_model(&rig, &model, "real-write-edit").await;
+    let (id, version) = make_real_pi_conversation(&rig, &ws).await;
+    let args = json!({ "path": "edit.txt", "edits": [{ "oldText": "old", "newText": "NEW" }] });
+    let task = tokio::spawn({
+        let args = args.clone();
+        async move {
+            answer_props(&model).await;
+            send_real_tool_call_named(&model, "edit", &args, "call_real_edit").await;
+            send_real_final_after_tool_named(&model, "edit").await;
+        }
+    });
+    let t = rig.send(id, None, version, "Use the edit tool to replace old with NEW in edit.txt.").await;
+    let awaiting = wait_real_tool(&mut rig, "awaiting").await;
+    let call = &awaiting["call"];
+    assert_eq!(call["tool"], "edit", "{call}");
+    let diff = call["diff"].as_str().unwrap();
+    assert!(diff.contains("-old") && diff.contains("+NEW"), "{diff}");
+    let request = t["request"].as_str().unwrap().to_string();
+    cmds::decide(&rig.app, DecideReq { id, request, seq: call["seq"].as_i64().unwrap(), allow: true, remember: false }).unwrap();
+    let done = tokio::time::timeout(Duration::from_secs(120), rig.done(&t["request"])).await.expect("edit turn finishes");
+    task.await.unwrap();
+    assert_eq!((&done["status"], &done["error"]), (&json!("done"), &Value::Null), "{done}");
+    assert_eq!(std::fs::read_to_string(ws.join("edit.txt")).unwrap(), "line1\nNEW\nline3\n");
+    let reply = rig.thread(id).await.pop().unwrap();
+    let reply_id = MessageId(reply["id"].as_i64().unwrap());
+    let result = cmds::undo_pi_changes(&rig.app, cmds::UndoPiReq { id, reply: reply_id }).await.unwrap();
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(std::fs::read_to_string(ws.join("edit.txt")).unwrap(), "line1\nold\nline3\n");
+
+    // 3. Refused: no file is created and the call is recorded as denied.
+    let model = Server::new().await;
+    point_real_model(&rig, &model, "real-write-deny").await;
+    let (id, version) = make_real_pi_conversation(&rig, &ws).await;
+    let args = json!({ "path": "denied.txt", "content": "must not exist\n" });
+    let task = tokio::spawn({
+        let args = args.clone();
+        async move {
+            answer_props(&model).await;
+            send_real_tool_call_named(&model, "write", &args, "call_real_deny").await;
+        }
+    });
+    let t = rig.send(id, None, version, "Use the write tool to create denied.txt.").await;
+    let awaiting = wait_real_tool(&mut rig, "awaiting").await;
+    let call = &awaiting["call"];
+    let request = t["request"].as_str().unwrap().to_string();
+    cmds::decide(&rig.app, DecideReq { id, request, seq: call["seq"].as_i64().unwrap(), allow: false, remember: false }).unwrap();
+    let done = tokio::time::timeout(Duration::from_secs(120), rig.done(&t["request"])).await.expect("denied write settles");
+    task.await.unwrap();
+    assert_eq!(done["error"], Value::Null, "denial is not an internal failure: {done}");
+    assert!(!ws.join("denied.txt").exists(), "denied write did not create the file");
+    let reply = rig.thread(id).await.pop().unwrap();
+    assert_eq!(reply["tools"][0]["status"], "denied", "{reply}");
+
+    // 4. Outside write: inside=false, no remember offered; allowed once, never remembered; undo restores it.
+    let model = Server::new().await;
+    point_real_model(&rig, &model, "real-write-outside").await;
+    let (id, version) = make_real_pi_conversation(&rig, &ws).await;
+    let args = json!({ "path": outside.to_string_lossy(), "content": "outside-new\n" });
+    let task = tokio::spawn({
+        let args = args.clone();
+        async move {
+            answer_props(&model).await;
+            send_real_tool_call_named(&model, "write", &args, "call_real_outside_write").await;
+            send_real_final_after_tool_named(&model, "write").await;
+        }
+    });
+    let t = rig.send(id, None, version, "Use the write tool to update the outside file.").await;
+    let awaiting = wait_real_tool(&mut rig, "awaiting").await;
+    let call = &awaiting["call"];
+    assert_eq!(call["inside"], false, "{call}");
+    assert_eq!(call["can_remember"], false, "outside writes do not offer remember: {call}");
+    let request = t["request"].as_str().unwrap().to_string();
+    cmds::decide(&rig.app, DecideReq { id, request, seq: call["seq"].as_i64().unwrap(), allow: true, remember: true }).unwrap();
+    let done = tokio::time::timeout(Duration::from_secs(120), rig.done(&t["request"])).await.expect("outside write finishes");
+    task.await.unwrap();
+    assert_eq!((&done["status"], &done["error"]), (&json!("done"), &Value::Null), "{done}");
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "outside-new\n");
+    let c = cmds::get(&rig.app, id).await.unwrap();
+    assert_eq!(c["grants"], json!([]), "outside write was not remembered");
+    let reply = rig.thread(id).await.pop().unwrap();
+    let reply_id = MessageId(reply["id"].as_i64().unwrap());
+    let result = cmds::undo_pi_changes(&rig.app, cmds::UndoPiReq { id, reply: reply_id }).await.unwrap();
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "outside-old\n");
     rig.app.chats.close(Leaving::Quit).await;
 }
 
@@ -558,6 +716,7 @@ async fn real_pi_v1_12_small_cpu_model_reads_one_file_through_the_gate() {
         mode: ChatMode::Pi,
         workspace: Some(ws.to_string_lossy().into_owned()),
         pi_tools: None,
+        pi_permission: Default::default(),
     };
     let c = cmds::create(&rig.app, CreateReq { title: "small-tools".into(), target: Some(Pick::Local {}), temporary: false, settings: Some(settings), tools: None }).await.unwrap();
     let id = ConversationId(c["id"].as_i64().unwrap());
@@ -572,6 +731,161 @@ async fn real_pi_v1_12_small_cpu_model_reads_one_file_through_the_gate() {
     assert_eq!(calls.len(), 1, "the small model called read once: {calls:?} reply content {:?}", reply["content"]);
     assert_eq!((calls[0]["tool"].as_str(), calls[0]["status"].as_str()), (Some("read"), Some("done")));
     assert!(calls[0]["result"].as_str().unwrap_or("").contains("TOOLNOTE42"), "the real read tool returned the file: {}", calls[0]["result"]);
+    rig.app.chats.close(Leaving::Quit).await;
+    gw.shutdown().await;
+    cleanup_llama(llama_job, &mut llama_child);
+}
+
+
+/// One small-model turn that answers any write/edit confirmation through `allow` and returns the finish event plus the
+/// first write/edit call that asked. Read/ls calls inside the workspace are auto-allowed by the extension.
+async fn small_model_file_turn(rig: &mut Rig, id: ConversationId, version: i64, prompt: &str, allow: bool) -> (Value, Option<Value>) {
+    let t = rig.send(id, None, version, prompt).await;
+    let request = t["request"].as_str().unwrap().to_string();
+    let mut asked = None;
+    let done = loop {
+        let (name, v) = rig.event().await;
+        if name == "chat://tool" && v["call"]["status"] == "awaiting" {
+            let tool = v["call"]["tool"].as_str().unwrap_or("");
+            if tool == "write" || tool == "edit" {
+                asked = Some(v["call"].clone());
+                cmds::decide(&rig.app, DecideReq { id, request: request.clone(), seq: v["call"]["seq"].as_i64().unwrap(), allow, remember: false }).unwrap();
+            }
+        }
+        if name == "chat://delta" && v["id"] == t["request"] && v["done"] == true {
+            break v;
+        }
+    };
+    (done, asked)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs official pi.exe + a real CPU llama-server + model (PLINTH_PI_EXE, PLINTH_PI_MODEL, PLINTH_LLAMA_SERVER)"]
+async fn real_pi_v1_12_small_cpu_model_write_deny_outside_and_undo() {
+    let exe = PathBuf::from(std::env::var("PLINTH_PI_EXE").expect("PLINTH_PI_EXE"));
+    let model_path = PathBuf::from(std::env::var("PLINTH_PI_MODEL").expect("PLINTH_PI_MODEL"));
+    let llama = PathBuf::from(std::env::var("PLINTH_LLAMA_SERVER").expect("PLINTH_LLAMA_SERVER"));
+    assert!(exe.is_file() && model_path.is_file() && llama.is_file());
+    let port = free_port();
+    let mut cmd = Command::new(&llama);
+    cmd.args([
+        "-m", model_path.to_string_lossy().as_ref(),
+        "--host", "127.0.0.1",
+        "--port", &port.to_string(),
+        "--alias", "m",
+        "-c", "8192",
+        "-t", "4",
+        "-ngl", "0",
+        "--no-webui",
+        "--chat-template-kwargs", "{\"enable_thinking\":false}",
+    ]);
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    let llama_job = Arc::new(JobObject::new().unwrap());
+    let mut llama_child = llama_job.spawn(&mut cmd, 0x0800_0000).expect("llama-server starts");
+    let cleanup_llama = |job: Arc<JobObject>, child: &mut std::process::Child| {
+        let _ = job.terminate();
+        let _ = child.wait();
+    };
+    let rig = rig_with(|app| app.instance.lock().unwrap().ctx = 8192);
+    let health_client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(2)).build().unwrap();
+    let ready = tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            if let Ok(r) = health_client.get(format!("http://127.0.0.1:{port}/health")).send().await {
+                if r.status().is_success() && r.json::<Value>().await.is_ok_and(|v| v["status"] == "ok") {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    })
+    .await;
+    if ready.is_err() {
+        cleanup_llama(llama_job, &mut llama_child);
+        panic!("llama-server did not become healthy on port {port}");
+    }
+    let token = crate::real::hub::local_token().expect("local token in tests");
+    let gw = Gateway::start(GatewayConfig { listen: "127.0.0.1:0".parse().unwrap(), local_token: Some(token), ..Default::default() }).await.expect("gateway starts");
+    gw.set_backend(Some(ActiveBackend { port, alias: "m".into(), native_messages: false, engine: Some(EngineId::LlamaCpp) }));
+    let mut rig = rig;
+    *rig.app.gateway_addr.lock().unwrap() = gw.addr().to_string();
+    *rig.app.instance.lock().unwrap() = crate::real::state::Instance {
+        state: "running",
+        name: "CPU model".into(),
+        repo: "local/pi".into(),
+        file: "model.gguf".into(),
+        alias: "m".into(),
+        engine: "llama_cpp".into(),
+        ctx: 8192,
+        port,
+        pid: llama_child.id(),
+        instance_id: "real-pi-small-write".into(),
+        ..crate::real::state::Instance::stopped()
+    };
+    rig.app.chats.set_pi_executable(exe);
+    let ws = rig.dir.path().join("small-write-ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("modify.txt"), b"ALPHA\nBETA\n").unwrap();
+    let outside = rig.dir.path().join("small-outside.txt");
+    std::fs::write(&outside, b"OUT_OLD\n").unwrap();
+    let settings = Own {
+        system_prompt: Some("You can read and change files with read, write and edit. When asked to create or overwrite a file, call write with the exact path and content. Reply briefly after the tool returns.".into()),
+        params: Some(Params { max_tokens: NonZeroU32::new(512), thinking: Some(false), temperature: Some(0.0), ..Params::default() }),
+        assistant: None,
+        mode: ChatMode::Pi,
+        workspace: Some(ws.to_string_lossy().into_owned()),
+        pi_tools: None,
+        pi_permission: Default::default(),
+    };
+    let c = cmds::create(&rig.app, CreateReq { title: "small-write".into(), target: Some(Pick::Local {}), temporary: false, settings: Some(settings), tools: None }).await.unwrap();
+    let id = ConversationId(c["id"].as_i64().unwrap());
+    let mut version = c["version"].as_i64().unwrap();
+
+    // 1. Create a new file and undo it.
+    let (done, asked) = small_model_file_turn(&mut rig, id, version, "Use the write tool to create created.txt with the content HELLO123.", true).await;
+    eprintln!("small create: status={} asked={:?} reply={:?}", done["status"], asked.as_ref().map(|c| c["arguments"].clone()), rig.thread(id).await.last().unwrap()["content"]);
+    assert_eq!(done["error"], Value::Null, "{done}");
+    assert!(asked.is_some(), "the small model asked to write created.txt");
+    assert!(std::fs::read_to_string(ws.join("created.txt")).unwrap().contains("HELLO123"));
+    let reply = MessageId(done["reply"].as_i64().unwrap());
+    let result = cmds::undo_pi_changes(&rig.app, UndoPiReq { id, reply }).await.unwrap();
+    assert_eq!(result["ok"], true, "{result}");
+    assert!(!ws.join("created.txt").exists());
+    version = done["version"].as_i64().unwrap();
+
+    // 2. Overwrite an existing file and undo it.
+    let (done, asked) = small_model_file_turn(&mut rig, id, version, "Use the write tool to overwrite modify.txt with the content GAMMA.", true).await;
+    eprintln!("small modify: status={} asked={:?}", done["status"], asked.as_ref().map(|c| c["arguments"].clone()));
+    assert_eq!(done["error"], Value::Null, "{done}");
+    assert!(asked.is_some(), "the small model asked to overwrite modify.txt");
+    assert!(std::fs::read_to_string(ws.join("modify.txt")).unwrap().contains("GAMMA"));
+    let reply = MessageId(done["reply"].as_i64().unwrap());
+    let result = cmds::undo_pi_changes(&rig.app, UndoPiReq { id, reply }).await.unwrap();
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(std::fs::read_to_string(ws.join("modify.txt")).unwrap(), "ALPHA\nBETA\n");
+    version = done["version"].as_i64().unwrap();
+
+    // 3. Refuse a write; the file must not appear.
+    let (done, asked) = small_model_file_turn(&mut rig, id, version, "Use the write tool to create denied.txt with the content NOPE.", false).await;
+    eprintln!("small deny: status={} asked={:?}", done["status"], asked.as_ref().map(|c| c["arguments"].clone()));
+    assert_eq!(done["error"], Value::Null, "{done}");
+    assert!(asked.is_some(), "the small model asked to write denied.txt");
+    assert!(!ws.join("denied.txt").exists(), "the denied write did not create the file");
+    version = done["version"].as_i64().unwrap();
+
+    // 4. Write outside the working folder: asks with inside=false; undo restores it.
+    let prompt = "Use the write tool with path ../small-outside.txt and content OUT_NEW.";
+    let (done, asked) = small_model_file_turn(&mut rig, id, version, prompt, true).await;
+    eprintln!("small outside: status={} asked={:?}", done["status"], asked.as_ref().map(|c| c["arguments"].clone()));
+    assert_eq!(done["error"], Value::Null, "{done}");
+    let call = asked.expect("the small model asked to write the outside file");
+    assert_eq!(call["inside"], false, "{call}");
+    assert_eq!(call["can_remember"], false, "{call}");
+    assert!(std::fs::read_to_string(&outside).unwrap().contains("OUT_NEW"));
+    assert_eq!(cmds::get(&rig.app, id).await.unwrap()["grants"], json!([]));
+    let reply = MessageId(done["reply"].as_i64().unwrap());
+    let result = cmds::undo_pi_changes(&rig.app, UndoPiReq { id, reply }).await.unwrap();
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "OUT_OLD\n");
     rig.app.chats.close(Leaving::Quit).await;
     gw.shutdown().await;
     cleanup_llama(llama_job, &mut llama_child);

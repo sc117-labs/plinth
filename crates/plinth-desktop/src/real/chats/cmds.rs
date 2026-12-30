@@ -226,6 +226,38 @@ pub(super) async fn get(app: &App, id: ConversationId) -> Result<Value, Coded> {
         let running = running.filter(|_| writing).map(|(request, reply)| json!({ "request": request, "reply": reply }));
         let grants = app.chats.grants(id);
         let pi_context_files = app.chats.pi_context_files(id);
+        let pi_evicted = app.chats.changes.conversation_evicted(id);
+        let mut messages = serde_json::to_value(&messages).unwrap_or_else(|_| json!([]));
+        if let Some(list) = messages.as_array_mut() {
+            for m in list {
+                if m["role"].as_str() != Some("assistant") {
+                    continue;
+                }
+                let Some(mid) = m["id"].as_i64() else { continue };
+                let reply = MessageId(mid);
+                let view = app.chats.changes.reply_view(id, reply);
+                if let Some(tools) = m["tools"].as_array_mut() {
+                    for tool in tools {
+                        let Some(seq) = tool["seq"].as_i64() else { continue };
+                        if let Some(extra) = app.chats.changes.call_fields(id, reply, seq).and_then(|v| v.as_object().cloned()) {
+                            let obj = tool.as_object_mut().expect("a tool call is an object");
+                            for (key, value) in extra {
+                                obj.insert(key, value);
+                            }
+                        }
+                    }
+                }
+                if !view.files.is_empty() || view.undo_state != "none" {
+                    m["undo"] = json!({
+                        "state": view.undo_state,
+                        "available": view.undo_state == "available",
+                        "files": view.files,
+                        "conflicts": view.conflicts,
+                        "evicted": view.evicted,
+                    });
+                }
+            }
+        }
         return Ok(json!({
             "conversation": conversation(&c),
             "messages": messages,
@@ -234,7 +266,7 @@ pub(super) async fn get(app: &App, id: ConversationId) -> Result<Value, Coded> {
             "compacting": app.chats.compacting(id),
             "tools": tools,
             "grants": grants,
-            "pi": { "context_files": pi_context_files },
+            "pi": { "context_files": pi_context_files, "evicted": pi_evicted },
         }));
     }
     unreachable!("the second look returns")
@@ -335,7 +367,8 @@ pub(super) async fn set_settings(app: &App, id: ConversationId, settings: Value)
     let mode_changed = own.mode() != current_own.mode();
     let workspace_changed = own.workspace() != current_own.workspace();
     let tools_changed = own.pi_tools_enabled() != current_own.pi_tools_enabled();
-    if mode_changed || workspace_changed || tools_changed {
+    let permission_changed = own.pi_permission() != current_own.pi_permission();
+    if mode_changed || workspace_changed || tools_changed || permission_changed {
         if let Some(compacting) = app.chats.busy_kind(id) {
             return Err(Coded::new(if compacting { Code::ChatCompacting } else { Code::ChatBusy }));
         }
@@ -368,8 +401,13 @@ pub(super) async fn set_settings(app: &App, id: ConversationId, settings: Value)
             out.insert("pi_tools".into(), pi_tools.clone());
         }
     }
+    if !present.contains_key("pi_permission") {
+        if let Some(pi_permission) = current.get("pi_permission") {
+            out.insert("pi_permission".into(), pi_permission.clone());
+        }
+    }
     let version = ask(&store, move |s| s.set_settings(id, &next)).await?;
-    if workspace_changed {
+    if workspace_changed || permission_changed {
         app.chats.forget_all_grants(id);
     }
     Ok(json!({ "version": version }))
@@ -419,6 +457,7 @@ pub(super) async fn delete(app: &App, id: ConversationId) -> Result<Value, Coded
     ask(&store, move |s| s.delete_conversation(id)).await?;
     app.chats.stop_conversation(id);
     app.chats.forget_all_grants(id);
+    app.chats.changes.delete_conversation(id);
     app.chats.purge_later(&store);
     Ok(json!({ "undo_ms": app.chats.undo.as_millis() as u64 }))
 }
@@ -780,6 +819,31 @@ pub(super) fn forget(app: &App, req: ForgetReq) -> Result<Value, Coded> {
         _ => return Err(coded(Code::ChatNotAccepted, &[("detail", json!("server and tool go together"))])),
     }
     Ok(json!({}))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UndoPiReq {
+    pub(super) id: ConversationId,
+    pub(super) reply: MessageId,
+}
+
+/// `chats_undo_pi_changes`: undoes the file changes Pi's write/edit made in one reply when every file still matches
+/// its recorded post-write state; conflicts are refused and listed.
+#[tauri::command]
+pub async fn chats_undo_pi_changes(view: Webview, app: A<'_>, req: UndoPiReq) -> R<Value> {
+    from_page(&view)?;
+    undo_pi_changes(app.inner(), req).await.map_err(plain)
+}
+
+pub(super) async fn undo_pi_changes(app: &App, req: UndoPiReq) -> Result<Value, Coded> {
+    let store = app.chats.of(req.id).await?;
+    let id = req.id;
+    let reply = req.reply;
+    // The conversation must exist; its reply id is the one the page showed.
+    let _ = ask(&store, move |s| s.get(id)).await?;
+    let result = app.chats.changes.undo(id, reply);
+    Ok(json!(result))
 }
 
 #[derive(Deserialize, Clone, Copy, PartialEq)]

@@ -37,6 +37,7 @@ export class FakeChats {
     this.piSupported = true;
     this.pickedFolder = null;
     this.piTask = null;
+    this.undoResult = null;
   }
   static HOSTS = { brave: 'api.search.brave.com', bocha: 'api.bocha.cn' };
   searchState() {
@@ -138,7 +139,7 @@ export class FakeChats {
       conversation: this.meta(c), messages, summary: this.summaryFor(c, c.current_leaf),
       running: run && !run.compacting ? { request: run.request, reply: run.reply } : null, compacting: run?.compacting ? run.request : null,
       tools: structuredClone(c.tools || { search: false, mcp: [] }), grants: structuredClone(c.grants || []),
-      pi: { context_files: structuredClone(c.piContextFiles || []) },
+      pi: { context_files: structuredClone(c.piContextFiles || []), evicted: structuredClone(c.piEvicted || []) },
     });
   }
   add(c, parent, role, content, more = {}) {
@@ -151,7 +152,7 @@ export class FakeChats {
   /** A finished conversation, for a test to begin with: `turns` are [question, answer] pairs. */
   seed({ title = '', turns = [], target = null, updated_at = this.now(), pinned = false, temporary = false, imported_target = null, settings = {}, tools = null } = {}) {
     const id = temporary ? this.next.temporary++ : this.next.conversation++;
-    const c = { id, title, pinned, created_at: updated_at, updated_at, version: 1, current_leaf: null, first: null, target, imported_target, settings, messages: new Map(), summaries: [], deleted: false, tools: structuredClone(tools || { search: false, mcp: [] }), grants: [], piContextFiles: [] };
+    const c = { id, title, pinned, created_at: updated_at, updated_at, version: 1, current_leaf: null, first: null, target, imported_target, settings, messages: new Map(), summaries: [], deleted: false, tools: structuredClone(tools || { search: false, mcp: [] }), grants: [], piContextFiles: [], piEvicted: [] };
     this.conversations.set(id, c);
     for (const [q, a, more] of turns) {
       this.add(c, c.current_leaf, 'user', q);
@@ -361,7 +362,7 @@ export class FakeChats {
     }
     if (remember) {
       c.grants ||= [];
-      if (!c.grants.some((g) => g.server === call.server && g.tool === call.tool)) c.grants.push({ server: call.server, tool: call.tool });
+      if (call.can_remember !== false && !c.grants.some((g) => g.server === call.server && g.tool === call.tool)) c.grants.push({ server: call.server, tool: call.tool });
     }
     call.status = 'running';
     this.emit('chat://tool', { id: request, conversation: id, reply: run.reply, call: structuredClone(call) });
@@ -373,6 +374,31 @@ export class FakeChats {
     if ((server == null) !== (tool == null)) throw this.error('chat_not_accepted', { detail: 'server and tool go together' });
     c.grants = server == null ? [] : (c.grants || []).filter((g) => !(g.server === server && g.tool === tool));
     return {};
+  }
+  chats_undo_pi_changes({ id, reply }) {
+    this.writable(id);
+    const c = this.need(id), m = c.messages.get(reply);
+    if (!m?.undo || !Array.isArray(m.undo.files) || !m.undo.files.length) {
+      return { ok: false, reason: 'nothing', files: [], conflicts: [], unavailable: [], failed: [], restored: [], deleted: [] };
+    }
+    if (m.undo.state === 'undone') return { ok: false, reason: 'already_undone', files: m.undo.files.map((f) => f.path), conflicts: [], unavailable: [], failed: [], restored: [], deleted: [] };
+    const res = this.undoResult ? structuredClone(this.undoResult) : {
+      ok: true, reason: 'ok', files: m.undo.files.map((f) => f.path),
+      restored: m.undo.files.filter((f) => f.status !== 'new').map((f) => f.path),
+      deleted: m.undo.files.filter((f) => f.status === 'new').map((f) => f.path),
+      conflicts: [], unavailable: [], failed: [],
+    };
+    if (res.ok) {
+      m.undo.state = 'undone'; m.undo.available = false; m.undo.conflicts = [];
+      for (const call of m.tools || []) { call.undo_state = 'undone'; if (call.change_state) call.change_state = 'undone'; }
+    } else if (res.reason === 'conflict') {
+      m.undo.state = 'conflict'; m.undo.available = false; m.undo.conflicts = [...(res.conflicts || [])];
+      for (const call of m.tools || []) call.undo_state = 'conflict';
+    } else if (res.reason === 'unavailable') {
+      m.undo.state = 'evicted'; m.undo.available = false; m.undo.evicted = [...(res.unavailable || [])];
+      for (const call of m.tools || []) { call.undo_state = 'evicted'; if (call.change_state) call.change_state = 'evicted'; }
+    }
+    return res;
   }
   ordered() {
     return [...this.conversations.values()].filter((c) => !c.deleted && c.id < FakeChats.TEMPORARY)
@@ -417,6 +443,7 @@ export class FakeChats {
     if (!Object.hasOwn(settings, 'mode') && Object.hasOwn(current, 'mode')) next.mode = structuredClone(current.mode);
     if (!Object.hasOwn(settings, 'workspace') && Object.hasOwn(current, 'workspace')) next.workspace = structuredClone(current.workspace);
     if (!Object.hasOwn(settings, 'pi_tools') && Object.hasOwn(current, 'pi_tools')) next.pi_tools = structuredClone(current.pi_tools);
+    if (!Object.hasOwn(settings, 'pi_permission') && Object.hasOwn(current, 'pi_permission')) next.pi_permission = structuredClone(current.pi_permission);
     return this.change(id, { settings: next });
   }
   chats_assistants() { return { ...structuredClone(this.library), damaged: this.damaged }; }

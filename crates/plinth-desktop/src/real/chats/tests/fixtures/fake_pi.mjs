@@ -175,6 +175,75 @@ async function onPrompt(cmd) {
     appendEntry({ role: "user", content: text, timestamp: Date.now() });
     return;
   }
+  if (text.startsWith("SCRIPT ")) {
+    const spec = JSON.parse(text.slice("SCRIPT ".length));
+    const calls = Array.isArray(spec.calls) ? spec.calls : [];
+    const blocks = calls.map((c) => ({ type: "toolCall", id: c.id, name: c.name, arguments: c.arguments }));
+    const usage = { input: 11, output: 7, cacheRead: 0, cacheWrite: 0, totalTokens: 18, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } };
+    send({ type: "message_start", message: { role: "assistant", content: [], stopReason: "pending", timestamp: Date.now() } });
+    const callMessage = { role: "assistant", content: blocks, api: "openai-completions", provider: "plinth-host", model: modelId, usage, stopReason: "toolUse", timestamp: Date.now() };
+    send({ type: "message_end", message: callMessage });
+    send({ type: "turn_end", message: callMessage, toolResults: [] });
+    appendEntry({ role: "user", content: text, timestamp: Date.now() });
+    appendEntry(callMessage);
+    for (const c of calls) {
+      if (aborted) { busy = false; return; }
+      send({ type: "tool_execution_start", toolCallId: c.id, toolName: c.name, args: c.arguments });
+      const needsConfirm = c.confirm === true || c.name === "write" || c.name === "edit";
+      if (needsConfirm) {
+        const payload = {
+          plinth: "plinth-pi", kind: "tool-confirm", toolCallId: c.id, toolName: c.name, input: c.arguments,
+          ...(c.inside !== undefined ? { inside: c.inside } : {}),
+          ...(c.resolved !== undefined ? { resolved: c.resolved } : {}),
+        };
+        const uiId = `ui-confirm-${c.id}`;
+        send({ type: "extension_ui_request", id: uiId, method: "confirm", title: "plinth:tool-confirm", message: JSON.stringify(payload) });
+        const response = await waitConfirm(uiId);
+        if (aborted || response?.__aborted) { busy = false; return; }
+        if (response?.confirmed !== true) {
+          send({ type: "tool_execution_end", toolCallId: c.id, toolName: c.name, result: { content: [{ type: "text", text: "User did not allow this tool call." }] }, isError: true });
+          emitToolResult(c.id, c.name, "User did not allow this tool call.", true);
+          send({ type: "agent_settled", aborted: false });
+          busy = false;
+          return;
+        }
+      } else {
+        notifyHost({ kind: "tool-decision", toolCallId: c.id, action: "allow" });
+      }
+      const target = path.isAbsolute(c.arguments?.path || "") ? c.arguments.path : path.resolve(cwd, c.arguments?.path || "");
+      if (c.name === "write" && c.perform !== false) {
+        fs.mkdirSync(path.dirname(target), { recursive: true });
+        fs.writeFileSync(target, c.arguments.content);
+      } else if (c.name === "edit" && c.perform !== false) {
+        let content = fs.readFileSync(target, "utf8");
+        for (const edit of (c.arguments.edits || [])) content = content.replace(edit.oldText, edit.newText);
+        fs.writeFileSync(target, content);
+      }
+      if (c.exitAfterWrite) {
+        busy = false;
+        process.exit(0);
+      }
+      if (c.hangAfterWrite) {
+        while (!aborted) await sleep(20);
+        busy = false;
+        return;
+      }
+      const resultText = c.result ?? (c.name === "write" ? `Successfully wrote to ${c.arguments?.path || ""}` : c.name === "edit" ? `Successfully replaced ${(c.arguments?.edits || []).length} block(s) in ${c.arguments?.path || ""}` : "ok");
+      send({ type: "tool_execution_end", toolCallId: c.id, toolName: c.name, result: { content: [{ type: "text", text: resultText }] }, isError: !!c.isError, durationMs: 7 });
+      emitToolResult(c.id, c.name, resultText, !!c.isError);
+    }
+    const finalText = spec.final === undefined ? "script-ok" : spec.final;
+    const finalMessage = { role: "assistant", content: [{ type: "text", text: finalText }], api: "openai-completions", provider: "plinth-host", model: modelId, usage, stopReason: "stop", timestamp: Date.now() };
+    send({ type: "message_start", message: { ...finalMessage, content: [], stopReason: "pending" } });
+    send({ type: "message_update", usage, assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: finalText } });
+    send({ type: "message_end", message: finalMessage });
+    send({ type: "turn_end", message: finalMessage, toolResults: [] });
+    send({ type: "agent_end", messages: [finalMessage], willRetry: false });
+    send({ type: "agent_settled", aborted: false });
+    appendEntry(finalMessage);
+    busy = false;
+    return;
+  }
   if (text.startsWith("TOOLREAD")) {
     const call = { id: "call_read_inside", name: "read", arguments: { path: "inside.txt" } };
     emitToolCallMessage([call], text);

@@ -31,6 +31,7 @@ pub(super) async fn create_pi(rig: &Rig, workspace: &Path, system_prompt: Option
         mode: ChatMode::Pi,
         workspace: Some(workspace.to_string_lossy().into_owned()),
         pi_tools: None,
+        pi_permission: Default::default(),
     };
     let c = cmds::create(&rig.app, CreateReq { title: "pi".into(), target: Some(Pick::Local {}), temporary: false, settings: Some(settings), tools: None }).await.unwrap();
     (ConversationId(c["id"].as_i64().unwrap()), c["version"].as_i64().unwrap())
@@ -527,6 +528,7 @@ async fn changing_the_system_prompt_or_generation_params_takes_effect_on_the_nex
         mode: ChatMode::Pi,
         workspace: Some(ws.to_string_lossy().into_owned()),
         pi_tools: None,
+        pi_permission: Default::default(),
     };
     let version2 = store.set_settings(id, &settings.json()).unwrap();
     let model2 = Server::new().await;

@@ -180,6 +180,7 @@ export const api = {
   chatsSetTools: (req) => call('chats_set_tools', req),
   chatsToolDecide: (req) => call('chats_tool_decide', req),
   chatsToolForget: (req) => call('chats_tool_forget', req),
+  chatsUndoPiChanges: (req) => call('chats_undo_pi_changes', req),
   // The optional Pi Agent component: status, install (task progress on task://progress, cancel via download_cancel) and uninstall.
   piComponentStatus: () => call('pi_component_status'),
   piComponentInstall: () => call('pi_component_install'),

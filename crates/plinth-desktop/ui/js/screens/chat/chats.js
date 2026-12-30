@@ -10,6 +10,7 @@
 // already brought are skipped, none are doubled, and a gap is noticed and loaded again. Words that are missing at the very end leave
 // no gap, so a reply that has ended is read once more: what is saved is right.
 import { api } from '../../api.js';
+import { toast, errParts } from '../../util.js';
 import { ensure as ensurePi } from '../../pi-component.js';
 import { size } from '../../chat-context.js';
 import { S, notify, chatEvents } from '../../store.js';
@@ -30,7 +31,7 @@ export const blank = (temporary = false) => ({
   pick: null, pinned: null, began: null, choices: 0, choosing: null, want: null, launchError: null,
   settings: null, settingsError: null, configuring: null,
   tools: { search: false, mcp: [] }, toolsSaved: { search: false, mcp: [] }, grants: [], toolsSaving: 0,
-  piContextFiles: [],
+  piContextFiles: [], piEvicted: [],
 });
 
 /** A tool choice as the page keeps it and compares it by value. */
@@ -111,6 +112,7 @@ function take(m, r) {
     });
   } else delete m.attachments;
   m.tools = Array.isArray(r.tools) ? r.tools.map((c) => ({ ...c })) : (m.tools || []);
+  if (r.undo) m.undo = r.undo; else delete m.undo;
   return m;
 }
 
@@ -139,6 +141,7 @@ function show(v, answer) {
   if (!v.toolsSaving) v.tools = cloneTools(v.toolsSaved);
   v.grants = Array.isArray(answer.grants) ? answer.grants.map((g) => ({ server: g.server, tool: g.tool })) : [];
   v.piContextFiles = Array.isArray(answer.pi?.context_files) ? answer.pi.context_files.map(String) : [];
+  v.piEvicted = Array.isArray(answer.pi?.evicted) ? answer.pi.evicted.map(String) : [];
   v.id = answer.running?.request ?? v.id;
   v.busy = !!answer.running && !waits;
   if (v.compacting !== answer.compacting) v.compact = null;
@@ -1123,8 +1126,41 @@ function piContextRoute(p) {
   if (v.loading || v.sending) v.early.push([onPiContext, p]);
   else onPiContext(v, p);
 }
+function onPiEvicted(v, p) {
+  if (p.conversation !== v.cid) return;
+  const add = Array.isArray(p.files) ? p.files.map(String) : [];
+  v.piEvicted = [...new Set([...(v.piEvicted || []), ...add])];
+  if (S.chat === v) changed();
+}
+function piEvictedRoute(p) {
+  const v = views.get(p.conversation);
+  if (!v) return;
+  if (v.loading || v.sending) v.early.push([onPiEvicted, p]);
+  else onPiEvicted(v, p);
+}
 chatEvents.delta = route(onDelta);
 chatEvents.saved = route(ended);
 chatEvents.compact = route(onCompact);
 chatEvents.tool = toolRoute;
 chatEvents.piContext = piContextRoute;
+chatEvents.piEvicted = piEvictedRoute;
+
+/** Undoes the file changes Pi made in one reply; the backend refuses conflicts and lists the files. */
+export async function undoPiChanges(v, reply) {
+  if (!v || v.cid == null) return null;
+  let res;
+  try {
+    res = await api.chatsUndoPiChanges({ id: v.cid, reply });
+  } catch (e) {
+    toast(errParts(e).what, 'error');
+    return null;
+  }
+  const count = (res?.restored?.length || 0) + (res?.deleted?.length || 0);
+  if (res?.ok) toast(t('chats.undo_ok', { count }));
+  else if (res?.reason === 'conflict') toast(t('chats.undo_conflict_toast', { files: (res.conflicts || []).join(', ') }), 'error');
+  else if (res?.reason === 'unavailable' || res?.reason === 'evicted') toast(t('chats.undo_unavailable_toast'), 'error');
+  else if (res?.reason === 'already_undone' || res?.reason === 'nothing') toast(t('chats.undo_nothing'));
+  else toast(t('chats.undo_failed'), 'error');
+  await load(v);
+  return res;
+}

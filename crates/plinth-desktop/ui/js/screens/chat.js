@@ -287,10 +287,30 @@ function footHtml(m, i) {
   return m.role === 'user' ? actions + versions : versions + actions;
 }
 
+/** Undo row under a reply that changed files through Pi's write/edit tools. The note stays beside the button because
+ *  commands and other programs are not tracked. */
+function undoHtml(m) {
+  const u = m.undo;
+  if (!u || !Array.isArray(u.files) || !u.files.length) return '';
+  const count = u.files.length;
+  const list = (items) => `<ul class="chat-undo-files">${(items || []).map((p) => `<li><code class="mono" dir="auto">${esc(p)}</code></li>`).join('')}</ul>`;
+  const state = u.state || 'available';
+  let main = '';
+  if (state === 'undone') main = `<p class="t-meta chat-undo-status">${t('chats.undo_done')}</p>`;
+  else if (state === 'conflict') main = `<p class="chat-undo-conflict" role="alert">${esc(t('chats.undo_conflict'))}</p>${list(u.conflicts)}`;
+  else if (state === 'evicted' || (u.evicted && u.evicted.length)) main = `<p class="chat-undo-conflict" role="alert">${esc(t('chats.undo_evicted'))}</p>${list(u.evicted)}`;
+  else if (u.available !== false) main = `<button type="button" class="btn btn-outline sm" data-action="chats-undo-pi" data-id="${esc(m.id)}">${ico('reset', true)}<span>${esc(t('chats.undo_button', { count }))}</span></button>`;
+  else main = `<p class="t-meta chat-undo-status">${t('chats.undo_unavailable')}</p>${list(u.files.map((f) => f.path))}`;
+  return `<div class="chat-undo" data-undo-state="${esc(state)}">
+    <div class="chat-undo-main">${main}</div>
+    <span class="t-meta chat-undo-note">${t('chats.undo_note')}</span>
+  </div>`;
+}
+
 export function replyHtml(m, i, shell = false) {
   const bubble = msgHtml(m, i, shell), last = isLast(S.chat, m) ? ' last' : '';
   if (m.role !== 'assistant') return `<div class="ask-block">${bubble}<div class="msg-foot">${footHtml(m, i)}</div></div>`;
-  return `<div class="reply-block${last}">${bubble}<div class="reply-stats" role="group" aria-live="off" aria-label="${ta('chat.reply_stats')}" title="${ta('chat.stats_note')}">${statsHtml(m)}</div><div class="msg-foot">${footHtml(m, i)}</div></div>`;
+  return `<div class="reply-block${last}">${bubble}<div class="reply-stats" role="group" aria-live="off" aria-label="${ta('chat.reply_stats')}" title="${ta('chat.stats_note')}">${statsHtml(m)}</div>${undoHtml(m)}<div class="msg-foot">${footHtml(m, i)}</div></div>`;
 }
 
 /** One pending or failed attachment row; a failed row renders its own stored refusal reason. */
@@ -1349,6 +1369,7 @@ export const actions = {
   'chat-retry': asks(() => chats.again(S.chat)),
   'chats-reload'() { return chats.load(S.chat); },
   'chat-compact': asks(() => chats.compact(S.chat)),
+  'chats-undo-pi'(b) { return chats.undoPiChanges(S.chat, Number(b.dataset.id)); },
   'chat-tools-off-retry': asks(async () => {
     const c = S.chat;
     if (c.tools?.search) {

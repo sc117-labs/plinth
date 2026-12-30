@@ -1,7 +1,9 @@
 // Plinth's Pi extension: a tool_call confirmation gate, result truncation and project-context reporting.
-// It is embedded in Plinth and written into the isolated agent directory before Pi starts; the only enabled tools of
-// this version are the built-in read and ls. Paths are checked by their resolved real location, so symlinks and
-// junctions that leave the working folder are asked about. This is a confirmation gate, not an OS boundary.
+// It is embedded in Plinth and written into the isolated agent directory before Pi starts; the enabled tools are the
+// built-in read/ls and, in each-ask mode, write/edit. Paths are checked by their resolved real location, so symlinks and
+// junctions that leave the working folder are asked about for writes and edits (and for outside reads). Every write/edit
+// always asks the host, even inside the working folder, so the host can save the original before it runs. UNC/device
+// paths are refused for write/edit without probing anything. This is a confirmation gate, not an OS boundary.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -17,7 +19,7 @@ function readConfig() {
   try {
     const here = path.dirname(fileURLToPath(import.meta.url));
     const parsed = JSON.parse(fs.readFileSync(path.join(here, CONFIG_FILE), "utf8"));
-    const enabled = Array.isArray(parsed.enabled) ? parsed.enabled.filter((n) => n === "read" || n === "ls") : [];
+    const enabled = Array.isArray(parsed.enabled) ? parsed.enabled.filter((n) => n === "read" || n === "ls" || n === "write" || n === "edit") : [];
     return { enabled, workspace: typeof parsed.workspace === "string" ? parsed.workspace : process.cwd() };
   } catch {
     return { enabled: [], workspace: process.cwd() };
@@ -124,6 +126,16 @@ function isNetworkOrDevicePath(p) {
   return p.startsWith("\\\\") || p.startsWith("//");
 }
 
+function isRemoteFileUrl(p) {
+  if (!/^file:\/\//i.test(p)) return false;
+  try {
+    const url = new URL(p);
+    return !!url.host && url.host.toLowerCase() !== "localhost";
+  } catch {
+    return true;
+  }
+}
+
 function realPathOf(candidatePath, depth = 0) {
   const absolute = path.resolve(candidatePath);
   try {
@@ -188,6 +200,7 @@ function resolveLinksWithin(start, roots) {
         if (isNetworkOrDevicePath(link) && !networkInsideAny(roots, link)) {
           return { path: link, remote: true };
         }
+        if (isRemoteFileUrl(link)) return { path: link, remote: true };
         const target = path.isAbsolute(link) ? path.resolve(link) : path.resolve(current, link);
         const remaining = rest.slice(i + 1);
         const joined = remaining.length ? path.resolve(target, ...remaining) : target;
@@ -254,6 +267,39 @@ export default function plinthPiTools(pi) {
     }
   }
 
+  // Mirrors Pi's path resolution for this tool: write uses the path as written; read/ls/edit try the spellings Pi tries.
+  function evaluatePath(name, rawPath, cwd, roots) {
+    if ((isNetworkOrDevicePath(rawPath) && !networkInsideAny(roots, rawPath)) || isRemoteFileUrl(rawPath)) {
+      return { remote: true, inside: false, resolved: rawPath };
+    }
+    let absolutePath;
+    if (name === "write") {
+      try {
+        absolutePath = resolveToCwd(rawPath, cwd);
+      } catch {
+        return { remote: false, inside: false, resolved: rawPath };
+      }
+      if ((isNetworkOrDevicePath(absolutePath) && !insideAny(roots, absolutePath)) || isRemoteFileUrl(absolutePath)) {
+        return { remote: true, inside: false, resolved: absolutePath };
+      }
+    } else {
+      const candidates = readCandidates(rawPath, cwd);
+      const first = candidates[0];
+      if (!first) return { remote: false, inside: false, resolved: rawPath };
+      if (isNetworkOrDevicePath(first.absolutePath) && !insideAny(roots, first.absolutePath)) {
+        return { remote: true, inside: false, resolved: first.absolutePath };
+      }      const candidate = chosenCandidate(candidates);
+      absolutePath = (candidate ?? first).absolutePath;
+    }
+    try {
+      const resolved = resolveLinksWithin(absolutePath, roots);
+      if (resolved.remote) return { remote: true, inside: false, resolved: resolved.path };
+      return { remote: false, inside: insideAny(roots, resolved.path), resolved: resolved.path };
+    } catch {
+      return { remote: false, inside: false, resolved: absolutePath };
+    }
+  }
+
   pi.on("tool_call", async (event, ctx) => {
     const name = typeof event?.toolName === "string" ? event.toolName.slice(0, MAX_TOOL_NAME_CHARS) : "";
     const callId = typeof event?.toolCallId === "string" ? event.toolCallId : "";
@@ -270,24 +316,39 @@ export default function plinthPiTools(pi) {
       return block(reason);
     }
     const cwd = config.workspace || process.cwd();
-    let inside = false;
+    let pathInfo = { remote: false, inside: false, resolved: rawPath };
     try {
-      const rawRemote = isNetworkOrDevicePath(rawPath) && !networkInsideAny(roots, rawPath);
-      if (!rawRemote) {
-        const candidates = readCandidates(rawPath, cwd);
-        const first = candidates[0];
-        if (first && !(isNetworkOrDevicePath(first.absolutePath) && !insideAny(roots, first.absolutePath))) {
-          const candidate = chosenCandidate(candidates);
-          if (candidate) {
-            const resolved = resolveLinksWithin(candidate.absolutePath, roots);
-            inside = !resolved.remote && insideAny(roots, resolved.path);
-          }
-        }
-      }
+      pathInfo = evaluatePath(name, rawPath, cwd, roots);
     } catch {
-      inside = false;
+      pathInfo = { remote: false, inside: false, resolved: rawPath };
     }
-    if (inside) {
+    if (name === "write" || name === "edit") {
+      if (pathInfo.remote) {
+        const reason = `UNC and device paths are not allowed for ${name}`;
+        notifyHost(ctx, { kind: "tool-decision", toolCallId: callId, action: "block", reason });
+        return block(reason);
+      }
+      // Every write and edit asks the host, inside the working folder as well; the host saves the original first and
+      // applies "allowed in this conversation" itself. Outside the folder the host always shows the dialog.
+      const payload = {
+        plinth: NOTIFY_KIND,
+        kind: "tool-confirm",
+        toolCallId: callId,
+        toolName: name,
+        input,
+        inside: pathInfo.inside,
+        resolved: pathInfo.resolved,
+      };
+      let confirmed = false;
+      try {
+        confirmed = await ctx.ui.confirm("plinth:tool-confirm", JSON.stringify(payload), { blockedKind: "permission" });
+      } catch {
+        confirmed = false;
+      }
+      if (confirmed === true) return undefined;
+      return block("User did not allow this tool call.");
+    }
+    if (pathInfo.inside) {
       notifyHost(ctx, { kind: "tool-decision", toolCallId: callId, action: "allow" });
       return undefined;
     }

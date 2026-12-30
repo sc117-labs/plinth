@@ -18,6 +18,8 @@ export const workspaceOf = (v) => {
 };
 /** Whether this conversation's Pi tools are on; absent means on. */
 export const toolsOn = (v) => chats.settingsOf(v)?.pi_tools !== false;
+/** Read-only or ask before writes; absent means ask every time. */
+export const permissionOf = (v) => (chats.settingsOf(v)?.pi_permission === 'read_only' ? 'read_only' : 'ask');
 export const paramsTarget = () => {
   const id = S.instance?.library_id || '';
   return id ? `models/params/${encodeURIComponent(id)}` : 'prepare/config';
@@ -124,17 +126,34 @@ export function barHtml(c) {
   </div>`;
   if (mode !== 'pi') return sw;
   ensureLoaded();
-  return `${sw}<div class="chat-pi-panel">${componentHtml(c)}${workspaceHtml(c)}${toolsHtml(c)}${contextFilesHtml(c)}</div>`;
+  return `${sw}<div class="chat-pi-panel">${componentHtml(c)}${workspaceHtml(c)}${toolsHtml(c)}${evictedHtml(c)}${contextFilesHtml(c)}</div>`;
 }
 
 function toolsHtml(c) {
   const unsupported = templateNoTools(c);
   const on = toolsOn(c) && !unsupported;
   const dis = editing(c) || unsupported ? ' disabled' : '';
-  const desc = unsupported ? t('chats.pi_template_no_tools') : t(on ? 'chats.pi_tools_on_desc' : 'chats.pi_tools_off_desc');
+  const perm = permissionOf(c);
+  const desc = unsupported ? t('chats.pi_template_no_tools') : t(!on ? 'chats.pi_tools_off_desc' : perm === 'read_only' ? 'chats.pi_tools_read_only_desc' : 'chats.pi_tools_on_desc');
+  const pdis = editing(c) || unsupported || !on ? ' disabled' : '';
+  const opt = (value, label, note) => `<label class="chat-pi-perm-opt${perm === value ? ' on' : ''}"><input type="radio" name="chat-pi-permission" data-pi-permission="${value}"${perm === value ? ' checked' : ''}${pdis}><span class="grow"><b>${label}</b><span class="t-meta">${note}</span></span></label>`;
   return `<div class="chat-pi-tools-row" role="group" aria-label="${ta('chats.pi_tools')}">
     <input type="checkbox" id="chat-pi-tools"${on ? ' checked' : ''}${dis}>
     <label for="chat-pi-tools" class="grow"><b>${t('chats.pi_tools')}</b><span class="t-meta">${esc(desc)}</span></label>
+  </div>
+  <div class="chat-pi-perm" role="radiogroup" aria-label="${ta('chats.pi_permission')}">
+    <span class="t-meta">${t('chats.pi_permission')}</span>
+    ${opt('ask', t('chats.pi_perm_ask'), t('chats.pi_perm_ask_desc'))}
+    ${opt('read_only', t('chats.pi_perm_read_only'), t('chats.pi_perm_read_only_desc'))}
+  </div>`;
+}
+
+function evictedHtml(c) {
+  const files = Array.isArray(c.piEvicted) ? c.piEvicted.filter((p) => typeof p === 'string' && p) : [];
+  if (!files.length) return '';
+  return `<div class="notice chat-pi-evicted" role="note">
+    <p class="t-meta">${t('chats.pi_evicted_note')}</p>
+    <ul>${files.map((p) => `<li><code class="mono" dir="auto">${esc(p)}</code></li>`).join('')}</ul>
   </div>`;
 }
 
@@ -218,10 +237,27 @@ export function onChange(e) {
     void saveTools(S.chat, !!tgt.checked);
     return true;
   }
+  if (tgt?.dataset?.piPermission) {
+    if (tgt.checked === false) return true;
+    void savePermission(S.chat, tgt.dataset.piPermission);
+    return true;
+  }
   if (!tgt?.dataset?.piMode) return false;
   if (tgt.checked === false) return true;
   void setMode(S.chat, tgt.dataset.piMode);
   return true;
+}
+
+async function savePermission(v, permission) {
+  if (!v || v.gone) return false;
+  if (editing(v)) {
+    toast(t('chats.pi_switch_idle'), 'info');
+    return false;
+  }
+  const settings = { ...chats.settingsOf(v), pi_permission: permission === 'read_only' ? 'read_only' : 'ask' };
+  const ok = await chats.configure(v, settings);
+  if (!ok) toast(errText(v.settingsError) || t('chats.pi_permission_failed'), 'error');
+  return ok;
 }
 
 async function saveTools(v, on) {

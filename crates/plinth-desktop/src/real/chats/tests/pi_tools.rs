@@ -174,7 +174,7 @@ async fn inside_reads_are_recorded_exported_and_rebuilt_after_reopen_and_branch_
     let start = info(&ws);
     let args: Vec<String> = start["args"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
     let tools_at = args.iter().position(|a| a == "--tools").unwrap();
-    assert_eq!(args[tools_at + 1], "read,ls");
+    assert_eq!(args[tools_at + 1], "read,ls,write,edit");
     let e_at = args.iter().position(|a| a == "-e").unwrap();
     let ext_path = PathBuf::from(&args[e_at + 1]);
     assert!(ext_path.starts_with(ws.parent().unwrap()), "extension was written in the isolated agent dir: {ext_path:?}");
@@ -182,7 +182,7 @@ async fn inside_reads_are_recorded_exported_and_rebuilt_after_reopen_and_branch_
     assert!(ext_path.is_file());
     assert!(std::fs::read_to_string(&ext_path).unwrap().contains("plinthPiTools"));
     let gate: Value = serde_json::from_slice(&std::fs::read(ext_path.parent().unwrap().join("plinth-pi-gate.json")).unwrap()).unwrap();
-    assert_eq!(gate["enabled"], json!(["read", "ls"]));
+    assert_eq!(gate["enabled"], json!(["read", "ls", "write", "edit"]));
     assert_eq!(gate["workspace"], json!(ws.to_string_lossy()));
 
     let reply_id = t["reply"].as_i64().unwrap();
@@ -409,6 +409,7 @@ async fn context_files_long_results_tools_off_and_templates_without_tools_behave
         mode: ChatMode::Pi,
         workspace: Some(ws.to_string_lossy().into_owned()),
         pi_tools: Some(false),
+        pi_permission: Default::default(),
     };
     let c = cmds::create(&rig.app, CreateReq { title: "pure".into(), target: Some(Pick::Local {}), temporary: false, settings: Some(settings), tools: None }).await.unwrap();
     let pure_id = ConversationId(c["id"].as_i64().unwrap());
@@ -486,7 +487,7 @@ async fn context_files_long_results_tools_off_and_templates_without_tools_behave
     assert_eq!(done["status"], "done", "{done}");
     let args: Vec<String> = info(&ws)["args"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
     let at = args.iter().position(|a| a == "--tools").unwrap();
-    assert_eq!(args[at + 1], "read,ls");
+    assert_eq!(args[at + 1], "read,ls,write,edit");
     rig.app.chats.close(Leaving::Quit).await;
 }
 

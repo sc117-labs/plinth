@@ -1228,7 +1228,7 @@ impl Reply {
                 self.app.chats.wait_decision(
                     self.held.request.clone(),
                     seq,
-                    DecisionSlot { conversation: self.conversation, server: row.server.clone(), tool: row.tool.clone(), destination: self.search_dest.clone(), tx },
+                    DecisionSlot { conversation: self.conversation, remember_allowed: true, tx },
                 );
                 Some(rx)
             };
@@ -1256,6 +1256,9 @@ impl Reply {
                     continue;
                 }
                 row.status = ToolStatus::Running;
+                if decision.remember {
+                    self.app.chats.remember_grant(self.conversation, "search", tools::WEB_SEARCH, &self.search_dest);
+                }
                 if let Err(e) = self.update_tool(&row).await {
                     return Some(db_end(e));
                 }

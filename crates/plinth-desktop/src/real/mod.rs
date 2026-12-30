@@ -327,6 +327,7 @@ pub fn run() {
             chats::cmds::chats_set_tools,
             chats::cmds::chats_tool_decide,
             chats::cmds::chats_tool_forget,
+            chats::cmds::chats_undo_pi_changes,
             chats::cmds::chats_export,
             chats::cmds::chats_import,
             chats::cmds::chats_read_office,

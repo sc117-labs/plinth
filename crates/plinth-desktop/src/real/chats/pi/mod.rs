@@ -4,6 +4,7 @@
 //! the whole tree on stop/exit/delete. The conversation store remains the only source of truth.
 
 pub(super) mod bridge;
+pub(super) mod changes;
 pub(super) mod session;
 pub(super) mod turn;
 
@@ -344,7 +345,7 @@ impl PiHost {
         own: &Own,
         path: &RequestPath,
         prompt: &Message,
-        tools_enabled: bool,
+        tools: &[String],
     ) -> Result<Prepared, Coded> {
         let (executable, test_program) = self.ensure_executable()?;
         let workspace = self.resolve_workspace(own, conversation)?;
@@ -354,7 +355,7 @@ impl PiHost {
             "own": own,
             "params": own.params(app),
             "system_prompt": own.system(None),
-            "tools_enabled": tools_enabled,
+            "tools": tools,
         }))
         .unwrap_or_default();
         let config_key = format!("{executable:?}|{test_program:?}|{}|{target:?}|{}|{effective}", inst.instance_id, workspace.to_string_lossy());
@@ -380,7 +381,7 @@ impl PiHost {
         let epoch = rt.epoch.load(Ordering::SeqCst);
         let generation = self.next_generation();
         let process = self
-            .spawn_process(app, store, conversation, target, inst, own, &workspace, &history, &executable, test_program.as_ref().map(|(p, a)| (p.as_str(), a.as_slice())), tools_enabled)
+            .spawn_process(app, store, conversation, target, inst, own, &workspace, &history, &executable, test_program.as_ref().map(|(p, a)| (p.as_str(), a.as_slice())), tools)
             .await?;
         if rt.epoch.load(Ordering::SeqCst) != epoch {
             // Deleted/shut down while the process was starting: it must not survive.
@@ -424,7 +425,7 @@ impl PiHost {
         history: &session::History<'_>,
         executable: &Path,
         test_program: Option<(&str, &[OsString])>,
-        tools_enabled: bool,
+        tools: &[String],
     ) -> Result<Arc<PiProcess>, Coded> {
         let parent = self.data_dir.join("pi");
         std::fs::create_dir_all(&parent).map_err(|_| Coded::new(Code::PiFailed))?;
@@ -454,7 +455,7 @@ impl PiHost {
         let rebuilt = rebuilt.map_err(|_| Coded::new(Code::PiSessionFailed))?;
 
         let cap = plinth_runtime::local_token::LocalToken::generate().map_err(|_| Coded::new(Code::PiFailed))?.expose().to_string();
-        let listener = bridge::start(app.clone(), target.clone(), own.clone(), cap.clone(), tools_enabled).await.map_err(|_| Coded::new(Code::PiFailed))?;
+        let listener = bridge::start(app.clone(), target.clone(), own.clone(), cap.clone(), tools.to_vec()).await.map_err(|_| Coded::new(Code::PiFailed))?;
         let host_header = format!("127.0.0.1:{}", listener.bridge.port);
         let context = if inst.ctx > 0 { inst.ctx } else { 8192 };
         let params = own.params(app);
@@ -490,7 +491,7 @@ impl PiHost {
         }
         let extension_path = agent_dir.join("plinth-pi-extension.js");
         let gate_config = json!({
-            "enabled": if tools_enabled { vec!["read", "ls"] } else { Vec::<&str>::new() },
+            "enabled": tools,
             "workspace": workspace.to_string_lossy(),
         });
         if std::fs::write(&extension_path, PI_EXTENSION_JS).is_err()
@@ -500,7 +501,7 @@ impl PiHost {
             return Err(Coded::new(Code::PiFailed));
         }
 
-        let args = pi_args(&agent_dir, target, &session_path, &extension_path, tools_enabled);
+        let args = pi_args(&agent_dir, target, &session_path, &extension_path, tools);
         let env = isolated_env(&agent_dir, &home, &tmp);
         plinth_runtime::dialogs::no_system_error_dialogs();
         let job = match JobObject::new() {
@@ -836,7 +837,7 @@ fn sweep_runs(data_dir: &Path) {
 /// The fixed arguments of an RPC child. Nothing from the page can add or replace one of these; the executable path and
 /// target are given by the host's configuration, the enrichment extension is written by the host into the isolated agent
 /// directory, and the session file is in that directory too.
-pub(super) fn pi_args(agent_dir: &Path, target: &Target, session: &Path, extension: &Path, tools_enabled: bool) -> Vec<OsString> {
+pub(super) fn pi_args(agent_dir: &Path, target: &Target, session: &Path, extension: &Path, tools: &[String]) -> Vec<OsString> {
     let mut args: Vec<OsString> = vec![
         "--mode", "rpc", "--session",
     ]
@@ -853,7 +854,7 @@ pub(super) fn pi_args(agent_dir: &Path, target: &Target, session: &Path, extensi
     ]
     .into_iter()
     .map(OsString::from));
-    args.push(OsString::from(if tools_enabled { "read,ls" } else { "" }));
+    args.push(OsString::from(tools.join(",")));
     args.extend([
         "--no-extensions", "-e",
     ]
@@ -973,25 +974,36 @@ mod tests {
     #[test]
     fn fixed_arguments_disable_tools_extensions_skills_templates_themes_and_approval() {
         let target = Target { kind: plinth_chatstore::TargetKind::Local, service_id: None, model: "local/m".into(), instance_alias: Some("m".into()), host: None };
+        let ask_tools: Vec<String> = ["read", "ls", "write", "edit"].into_iter().map(str::to_string).collect();
         let args = pi_args(
             std::path::Path::new("/isolated/agent"),
             &target,
             std::path::Path::new("/isolated/agent/sessions/rebuild.jsonl"),
             std::path::Path::new("/isolated/agent/plinth-pi-extension.js"),
-            true,
+            &ask_tools,
         );
         let args: Vec<String> = args.iter().map(|a| a.to_string_lossy().to_string()).collect();
-        for want in ["--mode", "rpc", "--offline", "--provider", "plinth-host", "--model", "local/m", "--thinking", "off", "--no-builtin-tools", "--tools", "read,ls", "--no-extensions", "-e", "/isolated/agent/plinth-pi-extension.js", "--no-skills", "--no-prompt-templates", "--no-themes", "--no-approve", "--no-mcp"] {
+        for want in ["--mode", "rpc", "--offline", "--provider", "plinth-host", "--model", "local/m", "--thinking", "off", "--no-builtin-tools", "--tools", "read,ls,write,edit", "--no-extensions", "-e", "/isolated/agent/plinth-pi-extension.js", "--no-skills", "--no-prompt-templates", "--no-themes", "--no-approve", "--no-mcp"] {
             assert!(args.iter().any(|a| a == want), "missing {want} in {args:?}");
         }
         assert!(!args.iter().any(|a| a == "--no-context-files"), "project notes stay loadable, though untrusted");
         assert!(!args.iter().any(|a| a == "--approve"));
+        let read_only: Vec<String> = ["read", "ls"].into_iter().map(str::to_string).collect();
+        let ro = pi_args(
+            std::path::Path::new("/isolated/agent"),
+            &target,
+            std::path::Path::new("/isolated/agent/sessions/rebuild.jsonl"),
+            std::path::Path::new("/isolated/agent/plinth-pi-extension.js"),
+            &read_only,
+        );
+        let ro: Vec<String> = ro.iter().map(|a| a.to_string_lossy().to_string()).collect();
+        assert_eq!(ro[ro.iter().position(|a| a == "--tools").unwrap() + 1], "read,ls", "read-only keeps only read and ls");
         let off = pi_args(
             std::path::Path::new("/isolated/agent"),
             &target,
             std::path::Path::new("/isolated/agent/sessions/rebuild.jsonl"),
             std::path::Path::new("/isolated/agent/plinth-pi-extension.js"),
-            false,
+            &[],
         );
         let off: Vec<String> = off.iter().map(|a| a.to_string_lossy().to_string()).collect();
         let at = off.iter().position(|a| a == "--tools").unwrap();

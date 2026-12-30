@@ -82,7 +82,7 @@ test('Pi tools can be turned off for one conversation (pure chat) and on again, 
   let box = $('#chat-pi-tools');
   assert.equal(box.checked, true, 'tools are on by default');
   assert.match(part().textContent, /Read and ls inside the working folder/i);
-  assert.match(part().textContent, /Write, edit and commands are not enabled/i);
+  assert.match(part().textContent, /Write and edit ask every time/i);
 
   await togglePiTools(false);
   assert.equal(savedSettings().settings.mode, 'pi');
