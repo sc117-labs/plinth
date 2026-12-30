@@ -504,8 +504,9 @@ async function startFlow(root) {
   });
   live.capture = capture;
   refresh(root);
+  let captureStarted = false;
   try {
-    await capture.start({ videoMode });
+    captureStarted = await capture.start({ videoMode });
   } catch (e) {
     capture.stop();
     if (live?.token === token && live.capture === capture) {
@@ -517,7 +518,7 @@ async function startFlow(root) {
     }
     return;
   }
-  if (!live || live.token !== token || live.capture !== capture) { capture.stop(); return; }
+  if (!live || live.token !== token || live.capture !== capture || captureStarted === false) { capture.stop(); return; }
   live.activeRequest = true;
   try { live.playback?.prepare?.(); } catch { /* later play reports */ }
   refresh(root);
@@ -698,7 +699,11 @@ function onLiveEvent(ev) {
     live.starting = false;
   }
   if (ev.type === 'live.stopped') {
-    try { live.capture?.stop(); } catch { /* already stopped */ }
+    // Invalidate any in-flight start/capture permission belonging to the stopped session.
+    live.token += 1;
+    const cap = live.capture;
+    live.capture = null;
+    try { cap?.stop(); } catch { /* already stopped */ }
     try { live.playback?.clear(); } catch { /* already gone */ }
     live.starting = false;
     live.activeRequest = false;

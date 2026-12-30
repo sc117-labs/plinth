@@ -452,7 +452,9 @@ test('Live wiring keeps WS in Rust, devices closed until Start, and CSP unchange
   assert.match(screen, /const capture = new LiveCapture/);
   assert.match(screen, /live\.capture = capture/);
   assert.match(screen, /await capture\.start\(\{ videoMode \}\)/);
-  assert.match(screen, /live\.capture !== capture\) \{ capture\.stop\(\)/);
+  assert.match(screen, /captureStarted = await capture\.start/);
+  assert.match(screen, /live\.capture !== capture \|\| captureStarted === false\) \{ capture\.stop\(\)/);
+  assert.match(screen, /if \(ev\.type === 'live\.stopped'\)[\s\S]*?live\.token \+= 1[\s\S]*?live\.activeRequest = false/);
   assert.match(screen, /live\.confirm_voice_not_enough/);
   for (const file of ['js/screens/live.js', 'js/live/protocol.js', 'js/live/playback.js', 'js/live/capture.js']) {
     const src = readFileSync(path.join(ui, file), 'utf8');
