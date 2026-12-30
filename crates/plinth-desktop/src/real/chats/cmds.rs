@@ -842,6 +842,18 @@ pub(super) async fn undo_pi_changes(app: &App, req: UndoPiReq) -> Result<Value, 
     let reply = req.reply;
     // The conversation must exist; its reply id is the one the page showed.
     let _ = ask(&store, move |s| s.get(id)).await?;
+    if app.chats.busy_kind(id).is_some() {
+        return Ok(json!({
+            "ok": false,
+            "reason": "busy",
+            "files": [],
+            "conflicts": [],
+            "unavailable": [],
+            "failed": [],
+            "restored": [],
+            "deleted": [],
+        }));
+    }
     let result = app.chats.changes.undo(id, reply);
     Ok(json!(result))
 }

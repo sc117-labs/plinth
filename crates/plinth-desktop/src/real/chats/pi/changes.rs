@@ -15,6 +15,8 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::{Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
@@ -72,6 +74,9 @@ pub(crate) struct FileChange {
     pub pre_size: u64,
     #[serde(default)]
     pub pre_hash: Option<String>,
+    /// Original permission bits on Unix, restored with the bytes so an executable script stays executable.
+    #[serde(default)]
+    pub pre_mode: Option<u32>,
     #[serde(default)]
     pub store_file: Option<String>,
     #[serde(default)]
@@ -259,14 +264,13 @@ fn is_inside_root(root: &Path, target: &Path) -> bool {
 /// containment; the host checks the answer again, refuses UNC/device paths outright and never treats a path as inside
 /// unless its resolved target is inside the configured or canonical working folder.
 pub(crate) fn resolve_target(workspace: &Path, raw: &str, extension_resolved: Option<&str>, extension_inside: Option<bool>) -> Result<TargetInfo, ChangeError> {
-    let raw = raw.trim();
-    if raw.is_empty() || raw.contains('\0') {
+    if raw.trim().is_empty() || raw.contains('\0') {
         return Err(ChangeError::InvalidInput);
     }
     if is_remote_or_device(raw) {
         return Err(ChangeError::Unsafe);
     }
-    let resolved = match extension_resolved.map(str::trim).filter(|s| !s.is_empty() && Path::new(s).is_absolute()) {
+    let resolved = match extension_resolved.filter(|s| !s.is_empty() && Path::new(s).is_absolute()) {
         Some(s) => {
             if is_remote_or_device(s) {
                 return Err(ChangeError::Unsafe);
@@ -343,18 +347,31 @@ fn observe_path(path: &Path) -> Result<Option<String>, ()> {
     }
 }
 
-fn read_original(path: &Path) -> Result<(Option<Vec<u8>>, Option<String>), ChangeError> {
+fn file_mode(meta: &fs::Metadata) -> Option<u32> {
+    #[cfg(unix)]
+    {
+        Some(meta.permissions().mode() & 0o7777)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = meta;
+        None
+    }
+}
+
+fn read_original(path: &Path) -> Result<(Option<Vec<u8>>, Option<String>, Option<u32>), ChangeError> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((None, None)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((None, None, None)),
         Err(_) => return Err(ChangeError::Snapshot),
     };
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(ChangeError::Snapshot);
     }
+    let mode = file_mode(&meta);
     let bytes = fs::read(path).map_err(|_| ChangeError::Snapshot)?;
     let hash = sha256_hex(&bytes);
-    Ok((Some(bytes), Some(hash)))
+    Ok((Some(bytes), Some(hash), mode))
 }
 
 /// The confirmation preview of a `write`. Reads the current file (not a link target; links were resolved already) so the
@@ -467,7 +484,7 @@ pub(crate) fn preview_edit(input: &Value) -> Result<(String, bool), ChangeError>
     Ok((parts.join("\n"), false))
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+fn write_atomic(path: &Path, bytes: &[u8], mode: Option<u32>) -> std::io::Result<()> {
     let parent = path.parent().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no parent"))?;
     let stamp = now_ms();
     let mut tmp = parent.join(format!(".plinth-undo-{}-{stamp}.tmp", std::process::id()));
@@ -478,6 +495,12 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     }
     let made = (|| {
         let mut file = fs::File::create(&tmp)?;
+        #[cfg(unix)]
+        if let Some(mode) = mode {
+            file.set_permissions(fs::Permissions::from_mode(mode))?;
+        }
+        #[cfg(not(unix))]
+        let _ = mode;
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
@@ -589,12 +612,6 @@ impl Changes {
         total
     }
 
-    fn remove_change_file(&self, conversation: i64, change: &FileChange) {
-        if let Some(file) = &change.store_file {
-            let _ = fs::remove_file(self.store_path(ConversationId(conversation), file));
-        }
-    }
-
     /// Saves the original (or its absence) for one allowed write/edit. Nothing in memory or on disk changes when this
     /// returns an error, so the caller can refuse the tool call without having touched the target file.
     pub(crate) fn prepare(
@@ -611,7 +628,7 @@ impl Changes {
         if target.path.is_empty() || target.path.contains('\0') || is_remote_or_device(&target.path) {
             return Err(ChangeError::Unsafe);
         }
-        let (pre_bytes, pre_hash) = read_original(&target.resolved)?;
+        let (pre_bytes, pre_hash, pre_mode) = read_original(&target.resolved)?;
         let pre_present = pre_bytes.is_some();
         let pre_size = pre_bytes.as_ref().map_or(0, |b| b.len() as u64);
         let max = self.max_bytes();
@@ -705,6 +722,7 @@ impl Changes {
             pre_present,
             pre_size,
             pre_hash,
+            pre_mode,
             store_file,
             post_present: None,
             post_hash: None,
@@ -712,14 +730,16 @@ impl Changes {
             diff: diff.to_string(),
             created_at: now_ms(),
         };
-        index
+        let rc = index
             .conversations
             .entry(conversation.0)
             .or_default()
             .entry(reply.0)
-            .or_default()
-            .changes
-            .push(change);
+            .or_default();
+        // A new change in the same reply must not inherit an earlier "undone" or conflict wording.
+        rc.undo_state = None;
+        rc.conflicts.clear();
+        rc.changes.push(change);
         if self.persist(&index).is_err() {
             if let Some(file) = index
                 .conversations
@@ -775,7 +795,6 @@ impl Changes {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if self.finish_locked(&mut state, conversation, reply, Some(seq)) {
             let index = state.index.clone();
-            drop(state);
             if self.persist(&index).is_err() {
                 eprintln!("could not record the post-write state of a Pi file change");
             }
@@ -787,7 +806,6 @@ impl Changes {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if self.finish_locked(&mut state, conversation, reply, None) {
             let index = state.index.clone();
-            drop(state);
             if self.persist(&index).is_err() {
                 eprintln!("could not reconcile Pi file changes");
             }
@@ -812,7 +830,6 @@ impl Changes {
         }
         if changed {
             let index = state.index.clone();
-            drop(state);
             if self.persist(&index).is_err() {
                 eprintln!("could not reconcile Pi file changes at startup");
             }
@@ -838,6 +855,25 @@ impl Changes {
         for (_, group) in &groups {
             let earliest = group.iter().min_by_key(|c| c.id).copied().expect("non-empty");
             let last = group.iter().max_by_key(|c| c.id).copied().expect("non-empty");
+            let group_undone = group.iter().all(|c| c.state == ChangeState::Undone);
+            if group_undone && !undone {
+                // Restored by an earlier partial undo: keep the card state, but do not offer it again.
+                for change in group {
+                    view.calls.insert(
+                        change.seq,
+                        CallView {
+                            diff: change.diff.clone(),
+                            new_file: change.new_file,
+                            path: change.path.clone(),
+                            inside: change.inside,
+                            change_state: change.state.as_str().to_string(),
+                            applied: true,
+                            undo_state: String::new(),
+                        },
+                    );
+                }
+                continue;
+            }
             let Some(post_present) = last.post_present else {
                 for change in group {
                     view.calls.insert(
@@ -1002,8 +1038,11 @@ impl Changes {
             }
         }
         // Effective files only: a write that left identical bytes needs no undo and no conflict check.
-        let mut work: Vec<(&FileChange, &FileChange, Option<Vec<u8>>, String)> = Vec::new();
+        let mut work: Vec<(&FileChange, &FileChange, Option<Vec<u8>>, Option<u32>, String)> = Vec::new();
         for (_, group) in &groups {
+            if group.iter().all(|c| c.state == ChangeState::Undone) {
+                continue;
+            }
             let earliest = group.iter().min_by_key(|c| c.id).copied().expect("non-empty");
             let last = group.iter().max_by_key(|c| c.id).copied().expect("non-empty");
             let Some(post_present) = last.post_present else {
@@ -1060,7 +1099,7 @@ impl Changes {
                     continue;
                 }
             }
-            work.push((earliest, last, pre_bytes, last.path.clone()));
+            work.push((earliest, last, pre_bytes, earliest.pre_mode, last.path.clone()));
         }
         result.unavailable.sort();
         result.unavailable.dedup();
@@ -1083,16 +1122,16 @@ impl Changes {
                 reply_changes.conflicts = result.conflicts.clone();
             }
             let index = state.index.clone();
-            drop(state);
             let _ = self.persist(&index);
             return result;
         }
 
-        for (earliest, last, pre_bytes, display) in work {
+        let mut succeeded: Vec<String> = Vec::new();
+        for (earliest, last, pre_bytes, mode, display) in work {
             let target = PathBuf::from(&last.resolved_path);
             let applied = if earliest.pre_present {
                 match pre_bytes {
-                    Some(bytes) => write_atomic(&target, &bytes).map(|()| {
+                    Some(bytes) => write_atomic(&target, &bytes, mode).map(|()| {
                         result.restored.push(display.clone());
                     }),
                     None => Err(std::io::Error::other("missing snapshot")),
@@ -1107,34 +1146,50 @@ impl Changes {
                     Err(e) => Err(e),
                 }
             };
-            if applied.is_err() {
+            if applied.is_ok() {
+                succeeded.push(path_group_key(&last.resolved_path));
+            } else {
                 result.failed.push(display);
             }
         }
-        if !result.failed.is_empty() {
-            result.reason = "failed".to_string();
-            result.restored.clear();
-            result.deleted.clear();
-            return result;
-        }
 
+        let all_ok = result.failed.is_empty();
+        let mut remove_after: Vec<String> = Vec::new();
         if let Some(reply_changes) = state.index.conversations.get_mut(&conversation.0).and_then(|r| r.get_mut(&reply.0)) {
             for change in &mut reply_changes.changes {
-                self.remove_change_file(conversation.0, change);
-                change.state = ChangeState::Undone;
-                change.store_file = None;
+                if change.state == ChangeState::Undone {
+                    continue;
+                }
+                let touched = all_ok || succeeded.iter().any(|key| *key == path_group_key(&change.resolved_path));
+                if touched {
+                    change.state = ChangeState::Undone;
+                    if let Some(file) = change.store_file.take() {
+                        remove_after.push(file);
+                    }
+                }
             }
-            reply_changes.undo_state = Some("undone".to_string());
+            if all_ok {
+                reply_changes.undo_state = Some("undone".to_string());
+            } else {
+                reply_changes.undo_state = None;
+            }
             reply_changes.conflicts.clear();
+        }
+        let index = state.index.clone();
+        let persisted = self.persist(&index);
+        drop(state);
+        if persisted.is_ok() {
+            for file in remove_after {
+                let _ = fs::remove_file(self.store_path(conversation, &file));
+            }
+        }
+        if !all_ok || persisted.is_err() {
+            result.ok = false;
+            result.reason = "failed".to_string();
+            return result;
         }
         result.ok = true;
         result.reason = "ok".to_string();
-        let index = state.index.clone();
-        drop(state);
-        if self.persist(&index).is_err() {
-            result.ok = false;
-            result.reason = "failed".to_string();
-        }
         result
     }
 
@@ -1143,16 +1198,16 @@ impl Changes {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.previews.retain(|(c, _, _), _| *c != conversation.0);
         let removed = state.index.conversations.remove(&conversation.0);
-        let index = state.index.clone();
+        if removed.is_some() {
+            let index = state.index.clone();
+            let _ = self.persist(&index);
+        }
         drop(state);
         let dir = self.conv_dir(conversation);
         if fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()) {
             let _ = fs::remove_dir_all(&dir);
         } else if fs::symlink_metadata(&dir).is_ok() {
             let _ = fs::remove_file(&dir);
-        }
-        if removed.is_some() {
-            let _ = self.persist(&index);
         }
     }
 }
@@ -1210,5 +1265,36 @@ mod tests {
         let err = changes.prepare(ConversationId(1), MessageId(2), 0, "call", "write", &t, false, "-before\n+after").unwrap_err();
         assert_eq!(err, ChangeError::Snapshot);
         assert_eq!(changes.reply_view(ConversationId(1), MessageId(2)).undo_state, "none");
+    }
+
+    #[test]
+    fn resolve_target_preserves_trailing_whitespace_in_a_resolved_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let ws = dir.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let file = ws.join("notes.txt ");
+        let resolved = file.to_string_lossy().into_owned();
+        let t = resolve_target(&ws, "notes.txt ", Some(&resolved), Some(true)).unwrap();
+        assert!(t.path.ends_with("notes.txt "), "trailing space kept: {:?}", t.path);
+        assert!(t.inside);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn undo_restores_unix_permissions_of_the_original() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("script.sh");
+        fs::write(&file, b"#!/bin/sh\necho old\n").unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o755)).unwrap();
+        let changes = Changes::new(dir.path());
+        let t = target(dir.path(), "script.sh");
+        changes.prepare(ConversationId(1), MessageId(2), 0, "call", "write", &t, false, "-old\n+new").unwrap();
+        fs::write(&file, b"#!/bin/sh\necho new\n").unwrap();
+        changes.finish(ConversationId(1), MessageId(2), 0);
+        let result = changes.undo(ConversationId(1), MessageId(2));
+        assert!(result.ok, "{result:?}");
+        assert_eq!(fs::read(&file).unwrap(), b"#!/bin/sh\necho old\n");
+        assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o755, "executable permission restored");
     }
 }

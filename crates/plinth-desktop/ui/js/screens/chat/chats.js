@@ -1158,6 +1158,7 @@ export async function undoPiChanges(v, reply) {
   const count = (res?.restored?.length || 0) + (res?.deleted?.length || 0);
   if (res?.ok) toast(t('chats.undo_ok', { count }));
   else if (res?.reason === 'conflict') toast(t('chats.undo_conflict_toast', { files: (res.conflicts || []).join(', ') }), 'error');
+  else if (res?.reason === 'busy') toast(t('chats.undo_busy'), 'info');
   else if (res?.reason === 'unavailable' || res?.reason === 'evicted') toast(t('chats.undo_unavailable_toast'), 'error');
   else if (res?.reason === 'already_undone' || res?.reason === 'nothing') toast(t('chats.undo_nothing'));
   else toast(t('chats.undo_failed'), 'error');

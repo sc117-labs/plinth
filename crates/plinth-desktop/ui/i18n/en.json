@@ -4335,6 +4335,7 @@
   "chats.undo_conflict_toast": "Undo refused: changed by another program: {files}",
   "chats.undo_unavailable_toast": "Some old changes can no longer be undone (snapshot limit or missing snapshot).",
   "chats.undo_nothing": "Nothing to undo in this reply.",
+  "chats.undo_busy": "Wait for the current reply to finish before undoing file changes.",
   "chats.undo_failed": "The file changes could not be undone.",
   "chats.pi_confirm_boundary": "This confirmation only decides whether this one call runs. Pi and other programs on this computer can still read other files and use the network.",
   "chats.pi_tool_remember_note": "Applies inside the working folder only; ends when the working folder or model changes, or Plinth quits. Revoke it above the composer.",

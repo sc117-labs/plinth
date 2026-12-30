@@ -4335,6 +4335,7 @@
   "chats.undo_conflict_toast": "撤销被拒绝：这些文件已被其他程序修改：{files}",
   "chats.undo_unavailable_toast": "部分旧改动已不能再撤销（快照总量上限或快照缺失）。",
   "chats.undo_nothing": "本轮没有可撤销的文件改动。",
+  "chats.undo_busy": "请等当前回复结束后再撤销文件改动。",
   "chats.undo_failed": "文件改动没有撤销成功。",
   "chats.pi_confirm_boundary": "这个确认框只决定这一次调用是否执行；Pi 和其他程序仍然可以读取这台电脑上的其他文件并使用网络。",
   "chats.pi_tool_remember_note": "仅对工作目录内生效；换工作目录或模型、退出应用后失效；可在输入框上方撤销。",

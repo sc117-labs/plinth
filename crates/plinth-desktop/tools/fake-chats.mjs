@@ -378,6 +378,7 @@ export class FakeChats {
   chats_undo_pi_changes({ id, reply }) {
     this.writable(id);
     const c = this.need(id), m = c.messages.get(reply);
+    if (this.running.has(id)) return { ok: false, reason: 'busy', files: [], conflicts: [], unavailable: [], failed: [], restored: [], deleted: [] };
     if (!m?.undo || !Array.isArray(m.undo.files) || !m.undo.files.length) {
       return { ok: false, reason: 'nothing', files: [], conflicts: [], unavailable: [], failed: [], restored: [], deleted: [] };
     }

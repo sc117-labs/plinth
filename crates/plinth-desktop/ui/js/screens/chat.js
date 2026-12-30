@@ -295,11 +295,12 @@ function undoHtml(m) {
   const count = u.files.length;
   const list = (items) => `<ul class="chat-undo-files">${(items || []).map((p) => `<li><code class="mono" dir="auto">${esc(p)}</code></li>`).join('')}</ul>`;
   const state = u.state || 'available';
+  const busy = chats.occupied(S.chat) || m.done === false;
   let main = '';
   if (state === 'undone') main = `<p class="t-meta chat-undo-status">${t('chats.undo_done')}</p>`;
   else if (state === 'conflict') main = `<p class="chat-undo-conflict" role="alert">${esc(t('chats.undo_conflict'))}</p>${list(u.conflicts)}`;
   else if (state === 'evicted' || (u.evicted && u.evicted.length)) main = `<p class="chat-undo-conflict" role="alert">${esc(t('chats.undo_evicted'))}</p>${list(u.evicted)}`;
-  else if (u.available !== false) main = `<button type="button" class="btn btn-outline sm" data-action="chats-undo-pi" data-id="${esc(m.id)}">${ico('reset', true)}<span>${esc(t('chats.undo_button', { count }))}</span></button>`;
+  else if (u.available !== false) main = `<button type="button" class="btn btn-outline sm" data-action="chats-undo-pi" data-id="${esc(m.id)}"${busy ? ' disabled' : ''}>${ico('reset', true)}<span>${esc(t('chats.undo_button', { count }))}</span></button>`;
   else main = `<p class="t-meta chat-undo-status">${t('chats.undo_unavailable')}</p>${list(u.files.map((f) => f.path))}`;
   return `<div class="chat-undo" data-undo-state="${esc(state)}">
     <div class="chat-undo-main">${main}</div>
@@ -1369,7 +1370,10 @@ export const actions = {
   'chat-retry': asks(() => chats.again(S.chat)),
   'chats-reload'() { return chats.load(S.chat); },
   'chat-compact': asks(() => chats.compact(S.chat)),
-  'chats-undo-pi'(b) { return chats.undoPiChanges(S.chat, Number(b.dataset.id)); },
+  'chats-undo-pi'(b) {
+    if (chats.occupied(S.chat) || S.chat.messages.find((m) => String(m.id) === String(b.dataset.id))?.done === false) return;
+    return chats.undoPiChanges(S.chat, Number(b.dataset.id));
+  },
   'chat-tools-off-retry': asks(async () => {
     const c = S.chat;
     if (c.tools?.search) {

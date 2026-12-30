@@ -228,6 +228,82 @@ async fn a_snapshot_that_cannot_be_saved_refuses_the_write_and_adds_no_grant() {
 }
 
 #[tokio::test]
+async fn undo_is_rejected_while_the_conversation_is_running() {
+    let (mut rig, id, version, ws) = setup().await;
+    let a = ws.join("a.txt");
+    let b = ws.join("b.txt");
+    std::fs::write(&a, b"a0\n").unwrap();
+    std::fs::write(&b, b"b0\n").unwrap();
+    let prompt = script(json!([
+        { "id": "w-a", "name": "write", "arguments": { "path": "a.txt", "content": "a1\n" }, "inside": true },
+        { "id": "w-b", "name": "write", "arguments": { "path": "b.txt", "content": "b1\n" }, "inside": true }
+    ]));
+    let t = rig.send(id, None, version, &prompt).await;
+    let request = t["request"].as_str().unwrap().to_string();
+    let reply = MessageId(t["reply"].as_i64().unwrap());
+    let awaiting = wait_tool(&mut rig, "awaiting").await;
+    decide(&rig, id, &request, awaiting["call"]["seq"].as_i64().unwrap(), true, false).unwrap();
+    // Wait for the second write to ask while the first write is already recorded; the reply is still running.
+    let _second = wait_tool(&mut rig, "awaiting").await;
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "a1\n");
+    let refused = undo(&rig, id, reply).await;
+    assert_eq!((&refused["ok"], &refused["reason"]), (&json!(false), &json!("busy")), "{refused}");
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "a1\n", "a running turn's write is not undone");
+    let request2 = request.clone();
+    decide(&rig, id, &request2, _second["call"]["seq"].as_i64().unwrap(), true, false).unwrap();
+    let done = rig.done(&t["request"]).await;
+    assert_eq!(done["status"], "done", "{done}");
+    let result = undo(&rig, id, reply).await;
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "a0\n");
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "b0\n");
+    rig.app.chats.close(Leaving::Quit).await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn partial_undo_failure_keeps_progress_and_a_retry_restores_the_rest() {
+    let (mut rig, id, version, ws) = setup().await;
+    let a = ws.join("a.txt");
+    let b = ws.join("b.txt");
+    std::fs::write(&a, b"a0\n").unwrap();
+    std::fs::write(&b, b"b0\n").unwrap();
+    let prompt = script(json!([
+        { "id": "w-a", "name": "write", "arguments": { "path": "a.txt", "content": "a1\n" }, "inside": true },
+        { "id": "w-b", "name": "write", "arguments": { "path": "b.txt", "content": "b1\n" }, "inside": true }
+    ]));
+    let t = rig.send(id, None, version, &prompt).await;
+    let request = t["request"].as_str().unwrap().to_string();
+    for _ in 0..2 {
+        let awaiting = wait_tool(&mut rig, "awaiting").await;
+        decide(&rig, id, &request, awaiting["call"]["seq"].as_i64().unwrap(), true, false).unwrap();
+    }
+    let done = rig.done(&t["request"]).await;
+    assert_eq!(done["status"], "done", "{done}");
+    let reply = MessageId(t["reply"].as_i64().unwrap());
+    // A read-only destination makes replacing b.txt fail on Windows after a.txt has already been restored.
+    let mut perms = std::fs::metadata(&b).unwrap().permissions();
+    perms.set_readonly(true);
+    std::fs::set_permissions(&b, perms).unwrap();
+    let result = undo(&rig, id, reply).await;
+    assert_eq!((&result["ok"], &result["reason"]), (&json!(false), &json!("failed")), "{result}");
+    assert!(result["restored"].as_array().unwrap().iter().any(|p| p.as_str().unwrap().ends_with("a.txt")), "successful restorations are recorded: {result}");
+    assert!(result["failed"].as_array().unwrap().iter().any(|p| p.as_str().unwrap().ends_with("b.txt")), "{result}");
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), "a0\n");
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "b1\n");
+    let thread = rig.thread(id).await;
+    assert_eq!(thread.last().unwrap()["undo"]["state"], "available", "remaining file is still undoable: {}", thread.last().unwrap());
+    assert_eq!(thread.last().unwrap()["undo"]["files"].as_array().unwrap().len(), 1, "already-restored file is not offered again");
+    let mut perms = std::fs::metadata(&b).unwrap().permissions();
+    perms.set_readonly(false);
+    std::fs::set_permissions(&b, perms).unwrap();
+    let retry = undo(&rig, id, reply).await;
+    assert_eq!(retry["ok"], true, "{retry}");
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), "b0\n");
+    rig.app.chats.close(Leaving::Quit).await;
+}
+
+#[tokio::test]
 async fn outside_writes_ask_every_time_never_remember_and_can_still_be_undone() {
     let (mut rig, id, version, _ws) = setup().await;
     let outside = rig.dir.path().join("outside.txt");

@@ -171,6 +171,26 @@ test('write confirmation shows full input, diff and new-file marker, remembers o
   assert.match(card.querySelector('.chat-tool-undo-note')?.textContent || '', /Undone with this reply/i);
 });
 
+test('the undo button is disabled while the conversation is still running', async () => {
+  const c = await readyPi();
+  const { id } = await doneTool();
+  const m = replyOf(id);
+  m.undo = {
+    state: 'available', available: true,
+    files: [{ path: `${WS}\\notes.md`, new_file: true, status: 'new' }],
+    conflicts: [], evicted: [],
+  };
+  await chats.load(S.chat);
+  await settle();
+  const btn = $('.chat-undo [data-action="chats-undo-pi"]');
+  assert.ok(btn, 'a running reply with a recorded write shows the undo row');
+  assert.equal(btn.disabled, true, 'undo is disabled while the reply is still running');
+  chat.actions['chats-undo-pi'](btn);
+  await settle();
+  assert.equal(h.calls('chats_undo_pi_changes').length, 0, 'a disabled undo does not call the backend');
+  assert.equal($('.chat-undo').dataset.undoState, 'available');
+});
+
 test('outside writes do not offer remember, and edit diffs plus conflict/evicted undo results are shown truthfully', async () => {
   const c = await readyPi();
   const id = await beginTurn();
@@ -261,7 +281,7 @@ test('every new bilingual string exists, matches keys, and never claims a sandbo
     'chats.tool_diff_label', 'chats.tool_new_file', 'chats.tool_undo_done', 'chats.tool_undo_conflict', 'chats.tool_undo_evicted',
     'chats.tool_applied_stopped', 'chats.undo_button', 'chats.undo_note', 'chats.undo_done', 'chats.undo_conflict',
     'chats.undo_evicted', 'chats.undo_unavailable', 'chats.undo_ok', 'chats.undo_conflict_toast', 'chats.undo_unavailable_toast',
-    'chats.undo_nothing', 'chats.undo_failed',
+    'chats.undo_nothing', 'chats.undo_busy', 'chats.undo_failed',
   ];
   for (const lang of ['en', 'zh-CN']) {
     i18n.setLanguage(lang);
