@@ -32,6 +32,14 @@ Hugging Face / ModelScope downloader from Plinth's settings. It writes the publi
 - `POST /v1/stream/omni_init` must return `{"success":true}` before Rust opens `WS /backend`.
 - The engine's `TEMP`/`TMP` and `output_dir` are a private per-session folder removed on stop;
   audio chunks and frames are never logged and never written by the desktop bridge.
+- Closing the window to the tray stops Live first (`live::stop`), so the page receives `live.stopped`,
+  closes microphone/camera/screen capture and the owned engine releases its VRAM. A stop during
+  startup cancels the start atomically: a stale start never stores a session or emits `live.started`.
+- A server session close or failed context renewal keeps the engine stoppable: the stop button stays
+  enabled and leaving the page calls `live_stop`.
+- `start_engine` confirmation cards note the model that will be stopped before the target starts;
+  `search_models` is the one network call (model-generated query sent to HF/ModelScope), which the
+  page says explicitly.
 
 ## Session bridge
 

@@ -352,24 +352,23 @@ pub async fn renew_after_context_full(app: &Arc<App>, handle: &AppHandle, gen: u
                 };
                 {
                     let mut slot = app.live.session.lock().await;
-                    if slot.is_some() {
+                    if app.live.gen.load(Ordering::SeqCst) != gen || slot.is_some() {
                         drop(slot);
                         session.stop();
                         app.live.renewing.store(false, Ordering::SeqCst);
                         return;
                     }
                     *slot = Some(session);
+                    // Emit while holding the session lock so a concurrent stop's live.stopped cannot overtake these.
+                    emit(handle, created);
+                    app.live.renewing.store(false, Ordering::SeqCst);
+                    emit(handle, json!({
+                        "type": "live.context_renewed",
+                        "reason": "context_full",
+                        "attempt": attempt + 1,
+                        "summary": summary,
+                    }));
                 }
-                // session.created has no tool side effects: emit it directly so the page switches to listening
-                // before the context-renewed notice (this also keeps the async handler types non-recursive).
-                emit(handle, created);
-                app.live.renewing.store(false, Ordering::SeqCst);
-                emit(handle, json!({
-                    "type": "live.context_renewed",
-                    "reason": "context_full",
-                    "attempt": attempt + 1,
-                    "summary": summary,
-                }));
                 return;
             }
             Err(e) => {
@@ -389,6 +388,40 @@ pub async fn stop(app: &Arc<App>, handle: &AppHandle) -> Value {
 
 pub async fn stop_owned_inner(app: &Arc<App>, handle: &AppHandle) -> bool {
     stop_current(app, Some(handle), "pilot_offline", true).await
+}
+
+/// Window close-to-tray hides the window but keeps the webview alive: stop Live first so the page
+/// receives live.stopped (and closes its capture) and the Pilot engine releases its VRAM.
+pub fn stop_for_window_hide(app: &Arc<App>, handle: &AppHandle) {
+    let (app, handle) = (app.clone(), handle.clone());
+    tauri::async_runtime::spawn(async move {
+        let _ = stop(&app, &handle).await;
+    });
+}
+
+/// Commit a started session atomically with the cancel generation: holding the session lock across
+/// the check, store and live.started emit guarantees a concurrent stop never leaves a stored session
+/// whose live.started arrives after live.stopped, and a late stop cancels this session completely.
+pub(super) async fn install_started_session(
+    app: &Arc<App>, handle: &AppHandle, gen: u64, session: engine::LiveSession, started_event: Value,
+) -> Result<(), ()> {
+    let mut slot = app.live.session.lock().await;
+    if app.live.gen.load(Ordering::SeqCst) != gen || slot.is_some() {
+        drop(slot);
+        session.stop();
+        if app.live.gen.load(Ordering::SeqCst) != gen {
+            let mut e = app.live.engine.lock().await;
+            if e.as_ref().is_some_and(|en| en.generation == gen) {
+                if let Some(mut en) = e.take() {
+                    en.kill_owned().await;
+                }
+            }
+        }
+        return Err(());
+    }
+    *slot = Some(session);
+    emit(handle, started_event);
+    Ok(())
 }
 
 pub async fn start(app: &Arc<App>, handle: &AppHandle, input_mode: &str, overrides: &Value) -> Result<Value, String> {
@@ -548,11 +581,7 @@ pub async fn start(app: &Arc<App>, handle: &AppHandle, input_mode: &str, overrid
         model: model_path.clone(),
         port,
     };
-    {
-        let mut slot = app.live.session.lock().await;
-        *slot = Some(session);
-    }
-    emit(handle, json!({
+    let started_event = json!({
         "type": "live.started",
         "input_mode": input_mode,
         "port": port,
@@ -560,7 +589,10 @@ pub async fn start(app: &Arc<App>, handle: &AppHandle, input_mode: &str, overrid
         "model": model_path.display().to_string(),
         "params": eff,
         "generation": gen,
-    }));
+    });
+    if install_started_session(app, handle, gen, session, started_event).await.is_err() {
+        return Err(coded("live_start_cancelled", ""));
+    }
     Ok(status(app).await)
 }
 

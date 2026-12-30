@@ -388,6 +388,48 @@ test('context_full automatically renews the session with a recap notice and keep
   assert.equal(state.contextNotice.kind, 'failed');
 });
 
+test('server close or renewal failure keeps the stop control and leaving stops the engine; start card warns about the old model', () => {
+  const state = initialState();
+  reduceLiveEvent(state, { type: 'live.started', input_mode: 'audio', port: 1234, model: 'm' }, { now: 1 });
+  reduceLiveEvent(state, { type: 'session.created' }, { now: 2 });
+  reduceLiveEvent(state, { type: 'live.confirm.request', card: { id: 'c1', kind: 'start_engine', model: { name: 'X' }, running_model: { name: 'OldModel', file: 'old.gguf' } } }, { now: 3 });
+  assert.equal(state.confirms[0].running_model.name, 'OldModel');
+  reduceLiveEvent(state, { type: 'live.session_closed', reason: 'backend_error' }, { now: 4 });
+  assert.equal(state.status, 'error');
+  assert.ok(state.session, 'backend session record is kept so the stop button stays available');
+  assert.equal(state.confirms.length, 0);
+  const state2 = initialState();
+  reduceLiveEvent(state2, { type: 'live.started', input_mode: 'audio', port: 1234, model: 'm' }, { now: 1 });
+  reduceLiveEvent(state2, { type: 'session.created' }, { now: 2 });
+  reduceLiveEvent(state2, { type: 'live.context_renewing' }, { now: 3 });
+  reduceLiveEvent(state2, { type: 'live.context_renew_failed', detail: 'closed' }, { now: 4 });
+  assert.equal(state2.status, 'error');
+  assert.ok(state2.session, 'failed renewal also keeps the stop control available');
+  reduceLiveEvent(state2, { type: 'live.stopped', reason: 'stopped' }, { now: 5 });
+  assert.equal(state2.session, null);
+  assert.equal(state2.status, 'idle');
+
+  const screen = readFileSync(path.join(ui, 'js/screens/live.js'), 'utf8');
+  assert.match(screen, /function stopAvailable\(\)/);
+  assert.match(screen, /!!live\.state\.session \|\| !!live\.activeRequest/);
+  assert.match(screen, /stage\.classList\.toggle\('has-stop', canStop\)/);
+  assert.match(screen, /if \(stopBtn\) stopBtn\.disabled = !canStop/);
+  assert.match(screen, /keep activeRequest true and stopAvailable\(\) true/);
+  assert.match(screen, /if \(ev\.type === 'live\.stopped'\)[\s\S]*?live\.activeRequest = false/);
+  assert.match(screen, /live\.confirm_start_stops_current/);
+  assert.match(screen, /live\.network_note/);
+  const css = readFileSync(path.join(ui, 'css/live.css'), 'utf8');
+  assert.match(css, /\.live-stage:not\(\.is-live\):not\(\.has-stop\) \.live-stop-btn/);
+  assert.match(css, /\.live-network-note/);
+  for (const lang of ['zh-CN', 'en']) {
+    const copy = JSON.parse(readFileSync(path.join(ui, 'i18n', lang + '.json'), 'utf8'));
+    for (const key of ['live.network_note', 'live.confirm_start_stops_current']) assert.ok(copy[key], key);
+    assert.match(copy['live.network_note'], /Hugging Face \/ ModelScope/);
+    assert.match(copy['live.network_note'], /search_models|搜索模型/);
+    assert.match(copy['live.confirm_start_stops_current'], /\{name\}/);
+  }
+});
+
 test('Live wiring keeps WS in Rust, devices closed until Start, and CSP unchanged', () => {
   const html = readFileSync(path.join(ui, 'index.html'), 'utf8');
   assert.match(html, /<section class="view" data-view="live" hidden aria-labelledby="h-live"><\/section>/);

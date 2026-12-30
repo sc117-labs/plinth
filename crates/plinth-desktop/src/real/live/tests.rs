@@ -691,10 +691,21 @@ async fn backend_tools_return_results_and_barge_in_expires_old_confirmations() {
     assert!(sent["content"].as_str().unwrap().contains("invalid_arguments"), "{}", sent["content"]);
 
     // A write tool only presents a confirmation card; no tool result is sent until a click.
+    // A model currently running in Plinth will be stopped first and the card says so.
+    {
+        let mut inst = app.instance.lock().unwrap();
+        inst.state = "running";
+        inst.name = "OldModel".into();
+        inst.file = "OldModel-Q4_K_M.gguf".into();
+        inst.engine = "llama_cpp".into();
+        inst.port = 19001;
+    }
     tools::handle_tool_call(app.clone(), handle.clone(), 1, "call-start".into(), "start_engine".into(), Some(json!({"model": "本地模型"}))).await;
     let card = events.lock().unwrap().iter().find(|e| e["type"] == "live.confirm.request").cloned().expect("start card");
     assert_eq!(card["card"]["kind"], "start_engine");
     assert_eq!(card["card"]["can_offline_pilot"], false, "a missing engine build is not a VRAM conflict");
+    assert_eq!(card["card"]["will_stop_current"], true);
+    assert_eq!(card["card"]["running_model"]["file"], "OldModel-Q4_K_M.gguf");
     assert_eq!(card["card"]["requires_click"], true);
     assert_eq!(card["card"]["tool_call_ids"], json!(["call-start"]));
     assert!(rx.try_recv().is_err(), "no tool result before a screen click");
@@ -862,6 +873,181 @@ async fn context_full_auto_renews_with_recap_and_expires_old_cards() {
     tokio::time::sleep(std::time::Duration::from_millis(150)).await;
     // Shutdown through the normal stop path so the dummy child is killed and temp removed.
     server.abort();
+    super::stop(&app, &handle).await;
+}
+
+#[tokio::test]
+async fn hiding_to_tray_stops_live_engine_and_session() {
+    use tauri::Listener;
+    let d = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(d.path()));
+    app.ui.lock().unwrap()["notifications"] = json!(false);
+    app.live.gen.store(3, Ordering::SeqCst);
+    let handle = real_handle(&app).await;
+    let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let sink = events.clone();
+    handle.listen("live://event", move |event| {
+        if let Ok(v) = serde_json::from_str::<Value>(event.payload()) {
+            sink.lock().unwrap().push(v);
+        }
+    });
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    *app.live.session.lock().await = Some(LiveSession {
+        generation: 3,
+        input_mode: "audio".into(),
+        tx,
+        tasks: vec![],
+        input_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        model: std::path::PathBuf::from("m.gguf"),
+        port: 1,
+    });
+    let temp = d.path().join("hide-tmp");
+    std::fs::create_dir_all(&temp).unwrap();
+    let child = {
+        let mut c = {
+            #[cfg(windows)]
+            { let mut c = std::process::Command::new("cmd"); c.args(["/C", "ping", "-n", "30", "127.0.0.1"]); c }
+            #[cfg(not(windows))]
+            { let mut c = std::process::Command::new("sleep"); c.arg("30"); c }
+        };
+        c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        c.spawn().unwrap()
+    };
+    *app.live.engine.lock().await = Some(LiveEngine {
+        child: Some(child), job: None, pid: 0, port: 1, exe: "fake".into(), model: "m.gguf".into(),
+        temp_dir: temp, params: json!({}), generation: 3,
+    });
+    super::stop_for_window_hide(&app, &handle);
+    let evs = wait_events_until(&events, std::time::Duration::from_secs(5), |evs| evs.iter().any(|e| e["type"] == "live.stopped")).await;
+    assert!(evs.iter().any(|e| e["type"] == "live.stopped"), "page is told to close capture: {:?}", evs.iter().map(|e| e["type"].clone()).collect::<Vec<_>>());
+    assert!(app.live.session.lock().await.is_none(), "session is closed");
+    assert!(app.live.engine.lock().await.is_none(), "owned engine is killed and its temp folder removed");
+    while rx.try_recv().is_ok() {}
+    assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)));
+    assert!(!d.path().join("hide-tmp").exists());
+}
+
+#[tokio::test]
+async fn live_model_download_task_finishes_on_failure_and_success() {
+    use tauri::Listener;
+    let d = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(d.path()));
+    app.ui.lock().unwrap()["notifications"] = json!(false);
+    let lib = d.path().join("library");
+    std::fs::create_dir_all(&lib).unwrap();
+    app.settings.lock().unwrap().active_library = Some(lib.clone());
+    let handle = real_handle(&app).await;
+    let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let sink = events.clone();
+    handle.listen("live://event", move |event| {
+        if let Ok(v) = serde_json::from_str::<Value>(event.payload()) {
+            sink.lock().unwrap().push(v);
+        }
+    });
+    let pending = |id: &str, key: &str, rev: &str| tools::PendingConfirm {
+        id: id.into(), generation: 0, kind: "download_model".into(),
+        tool_call_ids: vec![format!("call-{id}")], signature: format!("sig-{id}"),
+        card: json!({"id": id, "kind": "download_model", "model": {"name": "MiniCPM-o 5.5"}}),
+        payload: json!({
+            "key_hint": key,
+            "model_name": "MiniCPM-o 5.5",
+            "plan": {
+                "kind": "live_model", "repo": MODEL_REPO, "file": MODEL_FILE,
+                "display_name": "MiniCPM-o 5.5", "total_bytes": 0,
+                "live_plan": {"repo": MODEL_REPO, "revision": rev, "source": "huggingface", "files": []}
+            }
+        }),
+    };
+    // Failure path: no downloaded files exist, so the plan fails after it has started, and the task still finishes.
+    app.live.confirms.lock().unwrap().pending.insert("c-fail".into(), pending("c-fail", "live-fail", "testrev-fail"));
+    let res = tools::confirm(&app, &handle, "c-fail", true, false).await.unwrap();
+    assert_eq!(res["status"], "started");
+    let fail_task = res["task_id"].as_str().unwrap().to_string();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !app.tasks.lock().unwrap().get(&fail_task).is_some_and(|c| c.done.load(Ordering::SeqCst)) {
+        assert!(tokio::time::Instant::now() < deadline, "failed live download task never marked done");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(app.running_tasks().is_empty(), "library move/cache cleanup are no longer blocked by live-N");
+    assert!(app.begin_move().is_ok());
+    let dl = tools::native_downloads_json(&app);
+    assert!(dl["downloads"].as_array().unwrap().iter().any(|x| x["task_id"] == fail_task.as_str() && x["status"] == "failed"), "{dl}");
+
+    // Success path: a complete model layout already present; zero files to fetch, task finishes done.
+    let rev_dir = live_model_dir_for_test(&lib, "testrev-ok");
+    std::fs::create_dir_all(&rev_dir).unwrap();
+    std::fs::write(rev_dir.join(MODEL_FILE), b"fake").unwrap();
+    for rel in MODEL_COMPONENTS {
+        let p = rev_dir.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, b"fake").unwrap();
+    }
+    app.live.confirms.lock().unwrap().pending.insert("c-ok".into(), pending("c-ok", "live-ok", "testrev-ok"));
+    let res = tools::confirm(&app, &handle, "c-ok", true, false).await.unwrap();
+    let ok_task = res["task_id"].as_str().unwrap().to_string();
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while !app.tasks.lock().unwrap().get(&ok_task).is_some_and(|c| c.done.load(Ordering::SeqCst)) {
+        assert!(tokio::time::Instant::now() < deadline, "successful live download task never marked done");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(app.running_tasks().is_empty());
+    let dl = tools::native_downloads_json(&app);
+    assert!(dl["downloads"].as_array().unwrap().iter().any(|x| x["task_id"] == ok_task.as_str() && x["status"] == "done"), "{dl}");
+    let evs = events.lock().unwrap().clone();
+    assert!(evs.iter().any(|e| e["type"] == "live.tool.status" && e["task_id"] == fail_task.as_str() && e["status"] == "failed"));
+    assert!(evs.iter().any(|e| e["type"] == "live.tool.status" && e["task_id"] == ok_task.as_str() && e["status"] == "done"));
+}
+
+fn live_model_dir_for_test(root: &std::path::Path, revision: &str) -> std::path::PathBuf {
+    root.join("models").join("openbmb").join("MiniCPM-o-5_5-gguf").join(revision)
+}
+
+#[tokio::test]
+async fn stale_start_never_stores_a_session_or_emits_live_started() {
+    use tauri::Listener;
+    let d = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(d.path()));
+    app.ui.lock().unwrap()["notifications"] = json!(false);
+    let handle = real_handle(&app).await;
+    let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let sink = events.clone();
+    handle.listen("live://event", move |event| {
+        if let Ok(v) = serde_json::from_str::<Value>(event.payload()) {
+            sink.lock().unwrap().push(v);
+        }
+    });
+    let make = |gen: u64| {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let session = LiveSession {
+            generation: gen,
+            input_mode: "audio".into(),
+            tx,
+            tasks: vec![],
+            input_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            model: std::path::PathBuf::from("m.gguf"),
+            port: 1,
+        };
+        (session, rx)
+    };
+    // A stop raced the start: live.gen moved past the start's generation.
+    app.live.gen.store(4, Ordering::SeqCst);
+    let (old_session, mut old_rx) = make(3);
+    let stale = super::install_started_session(&app, &handle, 3, old_session, json!({"type":"live.started","generation":3})).await;
+    assert!(stale.is_err());
+    assert!(app.live.session.lock().await.is_none(), "stale start does not leave a session behind");
+    assert!(!events.lock().unwrap().iter().any(|e| e["type"] == "live.started"), "stale start emits no live.started");
+    while old_rx.try_recv().is_ok() {}
+    assert!(matches!(old_rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)));
+    // The current generation still commits and announces itself.
+    let (session, mut rx) = make(4);
+    let ok = super::install_started_session(&app, &handle, 4, session, json!({"type":"live.started","generation":4})).await;
+    assert!(ok.is_ok());
+    assert!(app.live.session.lock().await.as_ref().is_some_and(|s| s.generation == 4));
+    assert!(events.lock().unwrap().iter().any(|e| e["type"] == "live.started" && e["generation"] == 4));
+    assert!(rx.try_recv().is_err(), "current session stays open");
+    let _ = rx;
     super::stop(&app, &handle).await;
 }
 

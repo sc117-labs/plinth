@@ -411,6 +411,9 @@ pub fn run() {
                 // The size the person leaves is the one the next start comes back at, before the window can be hidden.
                 window::remember(w, &window_state);
                 if lifecycle::close_to_tray(&window_state) {
+                    // Hiding to the tray keeps the webview alive: stop Live first so the page receives live.stopped
+                    // (closing microphone/camera/screen capture) and the Pilot engine releases its VRAM.
+                    live::stop_for_window_hide(&window_state, w.app_handle());
                     let _ = w.hide();
                 } else {
                     quit(&window_state, w.app_handle());

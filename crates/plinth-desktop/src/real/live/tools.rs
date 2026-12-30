@@ -5,7 +5,7 @@
 
 use super::super::{
     engine, errors, hw, library, prepare, qeng,
-    state::{now_ms, App},
+    state::{now_ms, App, TaskCtl},
 };
 use super::{engine as live_engine, model as live_model};
 use plinth_engines::{fit, types::LaunchOptions, types::PresetId, EngineId};
@@ -21,6 +21,16 @@ use tauri::{AppHandle, Emitter};
 const MAX_ARG_CHARS: usize = 128;
 const MAX_QUANT_CHARS: usize = 32;
 const MAX_TOOL_RESULT_CHARS: usize = 16_384;
+
+/// Marks a Live background task finished when its future ends, whichever way it ends (success,
+/// failure, cancel, or a panic). Without this, a registered live-N task keeps library moves and
+/// cache cleanup refused until the app restarts.
+struct TaskDone(Arc<TaskCtl>);
+impl Drop for TaskDone {
+    fn drop(&mut self) {
+        self.0.done.store(true, Ordering::SeqCst);
+    }
+}
 
 pub fn tool_schemas() -> Value {
     json!([
@@ -772,6 +782,18 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
             // Only a real VRAM shortfall on the current card offers taking Pilot offline. Structural refusals
             // such as "no usable llama.cpp build" are not a VRAM conflict and must not suggest stopping Pilot.
             let conflict = !fits && pilot && fit_code == Some("not_enough_vram");
+            let current = app.instance.lock().unwrap().clone();
+            let running_model = if matches!(current.state, "starting" | "running") && !current.file.is_empty() {
+                json!({
+                    "name": current.name,
+                    "file": current.file,
+                    "engine": current.engine,
+                    "port": current.port,
+                    "state": current.state,
+                })
+            } else {
+                Value::Null
+            };
             let card_id = format!("confirm-{}", {
                 let mut st = app.live.confirms.lock().unwrap();
                 st.next_id += 1;
@@ -795,6 +817,8 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
                 "pilot_running": pilot,
                 "can_offline_pilot": conflict,
                 "vram_conflict": conflict,
+                "will_stop_current": !running_model.is_null(),
+                "running_model": running_model,
             });
             let signature = format!("start_engine|{repo}|{file_name}");
             let pending = PendingConfirm {
@@ -1035,6 +1059,7 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
                 let t2 = task.clone();
                 let ctl2 = ctl.clone();
                 tokio::spawn(async move {
+                    let _done = TaskDone(ctl.clone());
                     live_model::download_live_model(app2.clone(), h2.clone(), t2.clone(), ctl2, live_plan).await;
                     let root = app2.library_root().await;
                     let dir = live_model::model_dir_for(&root, &rev);

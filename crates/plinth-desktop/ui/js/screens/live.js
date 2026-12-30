@@ -64,6 +64,13 @@ function activeNow() {
   return !!live && ['starting', 'listening', 'stopping'].includes(live.state.status);
 }
 
+/** Stop is available while a session exists or an engine was requested; a server-side close or renewal
+ *  failure keeps the engine alive and rejects nothing automatically, so the person can still stop it or
+ *  leaving the page stops it. */
+function stopAvailable() {
+  return !!live && (activeNow() || !!live.starting || !!live.state.session || !!live.activeRequest);
+}
+
 function cleanup(sendStop = false) {
   generation += 1;
   const old = live;
@@ -141,6 +148,7 @@ function drawShell(root, status) {
       <p class="t-meta" id="live-page-status" role="status"></p>
     </div>
     <p class="t-meta live-intro">${esc(t('live.intro'))}</p>
+    <p class="t-meta live-network-note">${esc(t('live.network_note'))}</p>
     <div class="live-grid">
       <section class="live-stage card" id="live-stage" data-active="false" aria-labelledby="live-stage-t">
         <div class="live-stage-head">
@@ -264,6 +272,7 @@ function confirmCardHtml(card) {
     else if (fit.estimated === false || fit.fits === false) fitNote = t('live.confirm_fit_unknown');
     else fitNote = t('live.confirm_fit_ok', { need: raw(need) });
     rows = `<span>${esc(fitNote)}</span>${card.pilot_running ? `<span>${esc(t('live.confirm_pilot_running'))}</span>` : ''}`;
+    if (card.running_model) rows += `<span>${esc(t('live.confirm_start_stops_current', { name: card.running_model.name || card.running_model.file || '' }))}</span>`;
     if (card.can_offline_pilot) {
       extra = `<p class="t-meta">${esc(t('live.confirm_offline_pilot_note'))}</p>`;
       offlineBtn = `<button type="button" class="btn btn-outline sm" data-action="live-confirm-offline" data-id="${esc(id)}">${ico('stop', true)}<span>${esc(t('live.confirm_offline_pilot'))}</span></button>`;
@@ -401,10 +410,12 @@ function refreshControls(root) {
   if (!root || !live) return;
   const state = live.state;
   const active = activeNow();
+  const canStop = stopAvailable();
   const stage = $('#live-stage', root);
   if (stage) {
     stage.dataset.active = active ? 'true' : 'false';
     stage.classList.toggle('is-live', active);
+    stage.classList.toggle('has-stop', canStop);
   }
   const badge = $('#live-badge', root);
   if (badge) badge.hidden = !active;
@@ -429,7 +440,7 @@ function refreshControls(root) {
   const startBtn = $('#live-start-btn', root);
   if (startBtn) startBtn.disabled = active || !!live.starting;
   const stopBtn = $('#live-stop-btn', root);
-  if (stopBtn) stopBtn.disabled = !active && !live.starting;
+  if (stopBtn) stopBtn.disabled = !canStop || state.status === 'stopping';
   const interruptBtn = $('#live-interrupt-btn', root);
   if (interruptBtn) interruptBtn.disabled = !active;
   const videoSelect = $('#live-video', root);
@@ -672,13 +683,21 @@ function onLiveEvent(ev) {
       if (samples.length) live.playback?.enqueue(samples).catch(() => {});
     } catch { /* malformed/empty audio chunk is ignored, not logged */ }
   }
-  if (ev.type === 'live.failed' || ev.type === 'live.context_renew_failed' || ev.type === 'live.session_closed' || ev.type === 'live.socket_closed' || (ev.type === 'session.closed' && ev.reason !== 'client_closed')) {
+  if (ev.type === 'live.failed') {
+    // The start itself failed (backend already cleaned up any engine it started).
     try { live.capture?.stop(); } catch { /* already stopped */ }
     try { live.playback?.clear(); } catch { /* already gone */ }
     live.starting = false;
     live.activeRequest = false;
+  } else if (ev.type === 'live.context_renew_failed' || ev.type === 'live.session_closed' || ev.type === 'live.socket_closed' || ev.type === 'session.closed') {
+    // The server closed the session or renewal failed, but the engine stays alive with VRAM held:
+    // close capture/playback, keep activeRequest true and stopAvailable() true so the stop button
+    // stays usable and leaving the page calls live_stop.
+    try { live.capture?.stop(); } catch { /* already stopped */ }
+    try { live.playback?.clear(); } catch { /* already gone */ }
+    live.starting = false;
   }
-  if (ev.type === 'live.stopped' || ev.type === 'session.closed') {
+  if (ev.type === 'live.stopped') {
     try { live.capture?.stop(); } catch { /* already stopped */ }
     try { live.playback?.clear(); } catch { /* already gone */ }
     live.starting = false;

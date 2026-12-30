@@ -4434,7 +4434,7 @@
   "live.screen_on": "Screen sharing",
   "live.live_badge": "LIVE",
   "live.indicator_active": "Session active: the microphone is open and video is only open during the session",
-  "live.privacy_note": "Connects only to the loopback engine on 127.0.0.1. Audio and frames travel in memory to the local engine only; nothing is written to disk, logged, or uploaded by default",
+  "live.privacy_note": "Connects only to the loopback engine on 127.0.0.1. Audio and frames travel in memory to the local engine only; nothing is written to disk or logged. Except for model search, nothing leaves this PC",
   "live.engine": "Live engine",
   "live.engine_ready": "Engine folder ready",
   "live.engine_missing": "No Live engine folder configured",
@@ -4564,5 +4564,7 @@
   "live.context_renewed": "The context filled up; a fresh session is active with a short recap, so the conversation can continue",
   "live.context_summary_label": "Recap sent to the new session",
   "live.context_renew_failed": "Automatic session renewal failed after the context filled up",
-  "msg.live_context_renew_failed": "Could not renew the session after the context filled: {detail}"
+  "msg.live_context_renew_failed": "Could not renew the session after the context filled: {detail}",
+  "live.network_note": "Note: searching models (search_models) queries Hugging Face / ModelScope over the network using a query written by the model; all other audio, video, conversation and tools stay on this PC.",
+  "live.confirm_start_stops_current": "This will first stop the currently running model: {name}"
 }

@@ -22,8 +22,9 @@
 .live-stage-sub { font: var(--type-body); color: var(--color-text); margin: 0; max-width: 62ch; }
 .live-stage-head .t-card-title { margin: 0; }
 .live-privacy { font: var(--type-meta); color: var(--color-secondary); margin: 0; max-width: 70ch; }
+.live-network-note { max-width: 86ch; margin: 0 0 var(--space-8); }
 .live-stage-actions { display: flex; gap: var(--space-8); flex-wrap: wrap; align-items: center; }
-.live-stage:not(.is-live) .live-stop-btn, .live-stage:not(.is-live) .live-interrupt-btn { display: none; }
+.live-stage:not(.is-live):not(.has-stop) .live-stop-btn, .live-stage:not(.is-live) .live-interrupt-btn { display: none; }
 .live-stage.is-live #live-start-btn { display: none; }
 .live-setup { display: grid; gap: var(--space-8); }
 .live-setup .field { max-width: 22rem; }
