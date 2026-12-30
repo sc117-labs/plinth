@@ -275,6 +275,7 @@ fn release_of(b: &InstalledBuild) -> Option<String> {
         EngineId::Polystrata if b.build.version.starts_with('v') => Some(b.build.version.clone()),
         EngineId::Polystrata => assets::poly_package(b.build.backend).and_then(|p| release_of_url(p.asset.url)),
         EngineId::Basalt if b.build.version == assets::BASALT_RELEASE_VERSION => Some(assets::BASALT_RELEASE_VERSION.into()),
+        EngineId::BasaltAda if b.build.version == assets::BASALT_ADA_RELEASE_VERSION => Some(assets::BASALT_ADA_RELEASE_VERSION.into()),
         _ => None,
     }
 }
@@ -3278,6 +3279,21 @@ impl From<OFail> for UpdateOtherError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pinned_basalt_ada_build_reports_its_release() {
+        let t = tempfile::tempdir().unwrap();
+        let build = InstalledBuild {
+            build: BuildRef { engine: EngineId::BasaltAda, version: assets::BASALT_ADA_RELEASE_VERSION.into(), backend: Backend::Cuda13 },
+            root: t.path().join("build"),
+            bin_dir: t.path().join("build").join("bin"),
+            server_exe: t.path().join("build").join("bin").join("basalt.exe"),
+            mode: InstallMode::Downloaded,
+            commit: None,
+            components: Default::default(),
+        };
+        assert_eq!(release_of(&build).as_deref(), Some(assets::BASALT_ADA_RELEASE_VERSION));
+    }
 
     /// The start-up probe must never write Python bytecode caches into the Control component: the component
     /// receipt is written before the probe and checked again afterwards (issue #742 real-package acceptance).
