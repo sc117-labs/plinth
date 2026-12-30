@@ -35,10 +35,14 @@ fn run_poly() -> ! {
     if env::var("CUDA_VISIBLE_DEVICES").ok().as_deref() != Some("0") {
         fail("poly CUDA_VISIBLE_DEVICES must be 0");
     }
+    if env::var("CUDA_DEVICE_ORDER").ok().as_deref() != Some("PCI_BUS_ID") {
+        fail("poly CUDA_DEVICE_ORDER must be PCI_BUS_ID");
+    }
     let temp = env::var("TEMP").unwrap_or_else(|_| fail("poly missing TEMP"));
     let temp_dir = Path::new(&temp);
     let _ = fs::create_dir_all(temp_dir);
     let _ = fs::write(temp_dir.join("fake_poly.pid"), process::id().to_string());
+    eprintln!("[fake-poly] started pid={}", process::id());
     let case = temp.replace('\\', "/");
     if case.contains("case-poly-fail") {
         eprintln!("[fake-poly] simulated early failure");
@@ -51,7 +55,11 @@ fn run_poly() -> ! {
             thread::sleep(Duration::from_secs(30));
         }
     }
-    thread::sleep(Duration::from_millis(120));
+    if case.contains("case-slow-ready") {
+        thread::sleep(Duration::from_millis(3000));
+    } else {
+        thread::sleep(Duration::from_millis(120));
+    }
     let _ = fs::write(temp_dir.join("fake_poly_ready"), b"1");
     eprintln!("strata-poly hybrid: listening on 127.0.0.1:{port}");
     loop {
@@ -106,11 +114,15 @@ fn run_server() -> ! {
         if env::var("CUDA_VISIBLE_DEVICES").ok().as_deref() != Some("0") {
             fail("server CUDA_VISIBLE_DEVICES must be 0");
         }
+        if env::var("CUDA_DEVICE_ORDER").ok().as_deref() != Some("PCI_BUS_ID") {
+            fail("server CUDA_DEVICE_ORDER must be PCI_BUS_ID");
+        }
         if !temp_dir.join("fake_poly_ready").is_file() {
             fail("server started before PolyStrata was ready");
         }
     }
     let _ = fs::write(temp_dir.join("fake_server.pid"), process::id().to_string());
+    eprintln!("[fake-server] started pid={}", process::id());
     let case = temp.replace('\\', "/");
     if case.contains("case-server-exit") {
         eprintln!("[fake-server] simulated early exit");

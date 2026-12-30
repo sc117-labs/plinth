@@ -500,6 +500,17 @@ test('Live shows which engine and model file are in use and exposes hybrid param
   }
 });
 
+test('Live stop stays available while an engine may hold VRAM and leaving the page stops it', () => {
+  const screen = readFileSync(path.join(ui, 'js/screens/live.js'), 'utf8');
+  assert.match(screen, /engineHeld: !!status\.engine\?\.running/);
+  assert.match(screen, /function stopAvailable\(\) \{[\s\S]*?live\.engineHeld[\s\S]*?live\.statusInfo\?\.engine\?\.running/);
+  assert.match(screen, /cleanup\(sendStop = false\) \{[\s\S]*?old\.activeRequest \|\| old\.engineHeld \|\| old\.statusInfo\?\.engine\?\.running/);
+  assert.match(screen, /const started = await api\.liveStart[\s\S]*?live\.engineHeld = !!started\.engine\.running/);
+  assert.match(screen, /const st = await api\.liveStatus\(\)[\s\S]*?live\.engineHeld = !!st\?\.engine\?\.running/);
+  assert.match(screen, /ev\.type === 'live\.started'[\s\S]*?live\.engineHeld = true/);
+  assert.match(screen, /ev\.type === 'live\.stopped'[\s\S]*?live\.engineHeld = false/);
+});
+
 test('Live catalogs keep identical keys and the security copy in both languages', () => {
   assert.deepEqual(Object.keys(en).sort(), Object.keys(zh).sort());
   for (const key of ['live.start', 'live.stop', 'live.confirm_voice_not_enough', 'live.confirm_offline_pilot', 'live.privacy_note', 'live.first_audio', 'live.unit_p95', 'msg.live_confirmation_expired']) {

@@ -83,7 +83,7 @@ pub async fn status(app: &Arc<App>) -> Value {
             "missing": [engine::FIT_MODEL_FILE, engine::MODEL_FILE],
         }),
         Some(loc) => {
-            let missing = engine::model_layout_problems(&loc.dir);
+            let missing = engine::model_layout_problems_for(&loc);
             let selected = loc.file.clone().or_else(|| engine::model_path_of(&loc.dir));
             let installed = missing.is_empty() && selected.is_some();
             json!({
@@ -175,19 +175,18 @@ async fn wait_health_owned(app: &Arc<App>, port: u16, gen: u64, timeout: Duratio
 async fn stop_current(app: &Arc<App>, handle: Option<&AppHandle>, reason: &str, notify: bool) -> bool {
     app.live.gen.fetch_add(1, Ordering::SeqCst);
     app.live.renewing.store(false, Ordering::SeqCst);
-    let had = {
+    let had_session = {
         let s = app.live.session.lock().await.take();
-        let had_s = s.is_some();
+        let had = s.is_some();
         if let Some(s) = s {
             s.stop();
         }
-        let e = app.live.engine.lock().await.take();
-        let had_e = e.is_some();
-        if let Some(mut e) = e {
-            e.kill_owned().await;
-        }
-        had_s || had_e
+        had
     };
+    // Keep the engine slot locked while announcing and killing so a concurrent start/exit always
+    // sees the owned processes until kill_owned has finished with them.
+    let mut engine_slot = app.live.engine.lock().await;
+    let had_engine = engine_slot.is_some();
     if let Some(h) = handle {
         let expired = tools::expire_confirmations(app, h, reason);
         for (_, ids) in &expired {
@@ -197,10 +196,31 @@ async fn stop_current(app: &Arc<App>, handle: Option<&AppHandle>, reason: &str, 
             }
         }
         if notify {
+            // Emit as soon as the session is stopped; the page closes microphone/camera/screen now,
+            // before waiting for the two child processes to exit.
             emit(h, json!({ "type": "live.stopped", "reason": reason }));
         }
     }
-    had
+    #[cfg(test)]
+    {
+        app.cross_test_gate("live_after_stopped_before_kill").await;
+    }
+    if let Some(mut e) = engine_slot.take() {
+        e.kill_owned().await;
+    }
+    drop(engine_slot);
+    had_session || had_engine
+}
+
+/// Kills only the engine this generation started if it is still stored; never touches another
+/// generation's engine.
+async fn kill_started_generation(app: &Arc<App>, gen: u64) {
+    let mut slot = app.live.engine.lock().await;
+    if slot.as_ref().is_some_and(|e| e.generation == gen) {
+        if let Some(mut e) = slot.take() {
+            e.kill_owned().await;
+        }
+    }
 }
 
 pub fn note_recent_turn(app: &Arc<App>, text: &str) {
@@ -420,12 +440,7 @@ pub(super) async fn install_started_session(
         drop(slot);
         session.stop();
         if app.live.gen.load(Ordering::SeqCst) != gen {
-            let mut e = app.live.engine.lock().await;
-            if e.as_ref().is_some_and(|en| en.generation == gen) {
-                if let Some(mut en) = e.take() {
-                    en.kill_owned().await;
-                }
-            }
+            kill_started_generation(app, gen).await;
         }
         return Err(());
     }
@@ -448,32 +463,35 @@ pub async fn start(app: &Arc<App>, handle: &AppHandle, input_mode: &str, overrid
     let model_loc = engine::locate_model(app, &root, layout.root.as_deref()).ok_or_else(|| coded("live_model_missing", ""))?;
     let model_dir = model_loc.dir.clone();
     let model_path = model_loc.file.clone().or_else(|| engine::model_path_of(&model_dir)).ok_or_else(|| coded("live_model_missing", &model_dir.display().to_string()))?;
-    let missing = engine::model_layout_problems(&model_dir);
+    let missing = engine::model_layout_problems_for(&model_loc);
     if !missing.is_empty() {
         return Err(coded("live_model_incomplete", &missing.join(", ")));
     }
     if !model_path.is_file() {
         return Err(coded("live_model_missing", &model_path.display().to_string()));
     }
+    // Validate input parameters before stopping an existing engine or reading free VRAM.
+    if hybrid_mode {
+        hybrid::plan_params(Some(1_000_000.0), overrides).map_err(|e| coded("live_invalid_params", &e))?;
+    } else {
+        engine::validate_overrides(overrides).map_err(|e| coded("live_invalid_params", &e))?;
+    }
+    // Stop only processes this app started; a foreign engine or port is never touched. This happens
+    // after input validation and before reading GPU0 free memory so an old engine still holding VRAM
+    // cannot make the new start fail with a false "not enough VRAM" error.
+    stop_current(app, Some(handle), "session_replaced", false).await;
     let hw = app.refresh_hardware().await;
     let eff = if hybrid_mode {
         let manual = overrides.get("max_vram_mib").and_then(Value::as_u64).unwrap_or(0) > 0;
         let free = if manual {
             None
         } else {
-            match tokio::time::timeout(Duration::from_secs(10), tokio::task::spawn_blocking(hybrid::read_gpu0_free_mib)).await {
-                Err(_) => return Err(coded("live_hybrid_vram_too_low", "timed out reading GPU0 free memory")),
-                Ok(Err(e)) => return Err(coded("live_hybrid_vram_too_low", &format!("{e}"))),
-                Ok(Ok(Ok(v))) => Some(v),
-                Ok(Ok(Err(e))) => return Err(coded("live_hybrid_vram_too_low", &e)),
-            }
+            Some(hybrid::gpu0_free_for_start().await.map_err(|e| coded("live_hybrid_vram_too_low", &e))?)
         };
         hybrid::plan_params(free, overrides).map_err(|e| coded(if e.starts_with("GPU free") { "live_hybrid_vram_too_low" } else { "live_invalid_params" }, &e))?
     } else {
         engine::plan_params(&hw, overrides).map_err(|e| coded("live_invalid_params", &e))?
     };
-    // Stop only processes this app started; a foreign engine or port is never touched.
-    stop_current(app, Some(handle), "session_replaced", false).await;
     let gen = app.live.gen.fetch_add(1, Ordering::SeqCst) + 1;
     let temp_dir = engine::temp_root_for(app, gen);
     if let Some(base) = temp_dir.parent() { let _ = std::fs::remove_dir_all(base); }
@@ -498,28 +516,7 @@ pub async fn start(app: &Arc<App>, handle: &AppHandle, input_mode: &str, overrid
             }
         };
         port = launched.http_port;
-        pid = launched.server.id();
-        let poly_pid = launched.poly.id();
-        {
-            let mut slot = app.live.engine.lock().await;
-            *slot = Some(engine::LiveEngine {
-                child: Some(launched.server),
-                poly: Some(launched.poly),
-                job: Some(launched.job),
-                kind: "hybrid",
-                pid,
-                poly_pid: Some(poly_pid),
-                port,
-                poly_port: Some(launched.poly_port),
-                exe: exe.clone(),
-                model: model_path.clone(),
-                poly_log: Some(launched.poly_log),
-                server_log: Some(launched.server_log),
-                temp_dir: temp_dir.clone(),
-                params: eff.clone(),
-                generation: gen,
-            });
-        }
+        pid = launched.server_pid;
         {
             let (a, h) = (app.clone(), handle.clone());
             tokio::spawn(async move { hybrid::supervise(a, h, gen).await; });
@@ -612,7 +609,12 @@ pub async fn start(app: &Arc<App>, handle: &AppHandle, input_mode: &str, overrid
             return Err(coded("live_engine_init_failed", &e));
         }
     }
+    #[cfg(test)]
+    {
+        app.cross_test_gate("live_after_init_before_connect").await;
+    }
     if app.live.gen.load(Ordering::SeqCst) != gen {
+        kill_started_generation(app, gen).await;
         return Err(coded("live_start_cancelled", ""));
     }
     emit(handle, json!({ "type": "live.status", "state": "connecting", "port": port, "pid": pid }));
@@ -621,10 +623,7 @@ pub async fn start(app: &Arc<App>, handle: &AppHandle, input_mode: &str, overrid
     let client = match engine::connect_backend(port, init_msg).await {
         Ok(c) => c,
         Err(e) => {
-            let mut slot = app.live.engine.lock().await;
-            if slot.as_ref().is_some_and(|en| en.generation == gen) {
-                if let Some(mut en) = slot.take() { en.kill_owned().await; }
-            }
+            kill_started_generation(app, gen).await;
             emit(handle, json!({ "type": "live.failed", "code": "live_connect_failed", "detail": e }));
             return Err(coded("live_connect_failed", &e));
         }
@@ -633,12 +632,7 @@ pub async fn start(app: &Arc<App>, handle: &AppHandle, input_mode: &str, overrid
         for t in client.tasks {
             t.abort();
         }
-        let mut slot = app.live.engine.lock().await;
-        if slot.as_ref().is_some_and(|e| e.generation == gen) {
-            if let Some(mut e) = slot.take() {
-                e.kill_owned().await;
-            }
-        }
+        kill_started_generation(app, gen).await;
         return Err(coded("live_start_cancelled", ""));
     }
     let engine::BackendClient { tx, events, mut tasks } = client;

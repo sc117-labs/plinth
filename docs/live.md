@@ -28,29 +28,41 @@ Python dependency. If `strata-poly` is absent from the engine folder, the pure l
 unchanged (single `llama-omni-server` child, same argv, env and health checks).
 
 - Layout follows `LAUNCH_CONTRACT.md`. Model probing prefers `FIT-Q4-Min.gguf` in the configured
-  model folder, then `<root>/models/FIT-Q4-Min.gguf`, `<root>/models_fit/FIT-Q4-Min.gguf`, and
-  finally the official `MiniCPM-o-5_5-Q4_K_M.gguf`; sibling tower folders must include
+  model folder (settings or `PLINTH_LIVE_MODEL_DIR`), then `<root>/models/FIT-Q4-Min.gguf` and
+  `<root>/models_fit/FIT-Q4-Min.gguf` before the active library, and only then library/engine
+  official `MiniCPM-o-5_5-Q4_K_M.gguf`; a library official file never overrides FIT. A model path
+  that points directly at a specific `.gguf` file is authoritative (custom filenames are accepted
+  without the FIT/official main-name check), while sibling tower folders still must include
   `token2wav-gguf/`. No FIT download is offered.
 - Both children are created inside one kill-on-close Job Object and always bind `127.0.0.1` only.
   Before spawning, Rust reads **GPU0 free VRAM** (`nvidia-smi --id=0 ... memory.free`) and computes
   `max_vram = clamp(free - 5471 - 900 - 512, 2400, cap)` (cap default 16384 MiB). If the raw budget
   is below 2400 MiB, start is refused with a readable error and no child is spawned. A manual
   `max_vram_mib` skips reading free VRAM and is recorded as `source=cli`; the budget is logged.
-  Only GPU0 is used (`CUDA_VISIBLE_DEVICES=0`), never GPU1 or other cards.
+  Only GPU0 is used (`CUDA_VISIBLE_DEVICES=0` + `CUDA_DEVICE_ORDER=PCI_BUS_ID`), never GPU1 or
+  other cards, so the card `nvidia-smi --id=0` measured is the card CUDA runs on.
 - PolyStrata starts first with `--serve --max-vram-mib <budget> --max-context 32768 --threads 8
   --ram-experts-mib 4096` and `STRATA_HYBRID_PORT`. Readiness waits for `listening on` in its
   merged log (120 s), never by probing the single-client TCP port. Then llama-omni-server starts
   with `-ngl 0 -c 32768 -b 2048 -ub 512 -t 8 --seed 123`, `PLINTH_POLY=1`,
   `PLINTH_POLY_PORT` and the documented OMNI/LLAMA env defaults; health is polled (60 s), then
-  `omni_init` must answer `{"success":true}` (300 s) before `WS /backend` opens. Every wait stage
-  polls both children and cancels/cleans both on exit or on a stop during startup.
+  `omni_init` must answer `{"success":true}` (300 s) before `WS /backend` opens. When not overridden,
+  both loopback ports are picked as free ephemeral ports at start time (no fixed 19095/19096). Every
+  wait stage polls both children, checks generation under the engine lock after `omni_init`, and
+  cancels/cleans both on exit or on a stop during startup. Both children are placed in the shared
+  engine slot under the engine lock immediately after spawning (PolyStrata before the first
+  readiness wait, server before health/init), so Stop and app exit can find and kill them from the
+  first wait onward on Linux too.
 - Child stdout/stderr logs are kept under `<profile>/live-logs/launcher_<stamp>_<gen>_poly.log`
-  and `..._server.log` (failure messages include the log path/tail and these logs survive cleanup).
-  Per-session temp/output stays private and is removed on stop.
+  and `..._server.log` (failure messages include the log path/tail and these logs survive cleanup);
+  only the most recent 8 launch runs are kept, older pairs are pruned on start. Per-session
+  temp/output stays private and is removed on stop.
 - Supervision polls both children every 250 ms: if either exits, Rust stops the session, expires
   pending confirmation cards, kills the other child (server first, then PolyStrata, up to 6 s each),
   closes the Job Object and emits `live.failed` with code `live_engine_exited` and a readable
   detail. Stop, minimize-to-tray and app exit all take the same stop path and end both processes.
+  Stop first stops the session and emits `live.stopped` immediately (so microphone/camera/screen
+  capture closes at once on tray hide), then waits for both children while holding the engine slot.
 - The Live status and page show which engine is in use (hybrid or llama.cpp) and which model file is
   selected (`FIT-Q4-Min.gguf` vs official `Q4_K_M`); `live.started` carries `kind` and `model`.
 
@@ -67,11 +79,14 @@ unchanged (single `llama-omni-server` child, same argv, env and health checks).
 - `POST /v1/stream/omni_init` must return `{"success":true}` before Rust opens `WS /backend`.
 - The engine's `TEMP`/`TMP` and `output_dir` are a private per-session folder removed on stop;
   audio chunks and frames are never logged and never written by the desktop bridge.
+- Start validates inputs/model first, then stops the old owned engine before reading free VRAM (so a
+  session error that left the engine holding VRAM cannot cause a false "not enough VRAM" start error).
 - Closing the window to the tray stops Live first (`live::stop`), so the page receives `live.stopped`,
   closes microphone/camera/screen capture and the owned engine releases its VRAM. A stop during
   startup cancels the start atomically: a stale start never stores a session or emits `live.started`.
-- A server session close or failed context renewal keeps the engine stoppable: the stop button stays
-  enabled and leaving the page calls `live_stop`.
+- A server session close or failed context renewal keeps the engine stoppable: the page tracks
+  `engineHeld` from status/events, keeps the stop button enabled whenever an owned engine may still
+  hold VRAM, and leaving the page calls `live_stop`.
 - `start_engine` confirmation cards note the model that will be stopped before the target starts;
   `search_models` is the one network call (model-generated query sent to HF/ModelScope), which the
   page says explicitly.

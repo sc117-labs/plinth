@@ -68,7 +68,7 @@ function activeNow() {
  *  failure keeps the engine alive and rejects nothing automatically, so the person can still stop it or
  *  leaving the page stops it. */
 function stopAvailable() {
-  return !!live && (activeNow() || !!live.starting || !!live.state.session || !!live.activeRequest);
+  return !!live && (activeNow() || !!live.starting || !!live.state.session || !!live.activeRequest || !!live.engineHeld || !!live.statusInfo?.engine?.running);
 }
 
 function cleanup(sendStop = false) {
@@ -79,7 +79,7 @@ function cleanup(sendStop = false) {
   for (const off of old.unlisteners) { try { off?.(); } catch { /* detached */ } }
   try { old.capture?.stop(); } catch { /* already stopped */ }
   try { old.playback?.destroy(); } catch { /* already closed */ }
-  if (sendStop && old.activeRequest) {
+  if (sendStop && (old.activeRequest || old.engineHeld || old.statusInfo?.engine?.running)) {
     try { api.liveStop().catch(() => {}); } catch { /* best effort */ }
   }
 }
@@ -592,7 +592,15 @@ async function startFlow(root) {
   try { live.playback?.prepare?.(); } catch { /* later play reports */ }
   refresh(root);
   try {
-    await api.liveStart(inputMode, collectParams(root));
+    const started = await api.liveStart(inputMode, collectParams(root));
+    if (live && live.token === token) {
+      if (started && started.engine) {
+        live.statusInfo = started;
+        live.engineHeld = !!started.engine.running;
+      } else {
+        live.engineHeld = true;
+      }
+    }
   } catch (e) {
     if (!live || live.token !== token) { capture.stop(); return; }
     live.starting = false;
@@ -602,6 +610,16 @@ async function startFlow(root) {
     live.state.error = { code: e?.code || 'live_start_failed', params: e?.params || { detail: e?.message || String(e) } };
     live.lastError = null;
     refresh(root);
+    // A rejected start can be a validation error that happens before the old engine is stopped;
+    // ask the backend whether an owned engine is still holding VRAM so Stop/leave stay available.
+    try {
+      const st = await api.liveStatus();
+      if (live && live.token === token) {
+        live.statusInfo = st;
+        live.engineHeld = !!st?.engine?.running;
+        refresh(root);
+      }
+    } catch { /* keep the conservative engineHeld value */ }
     return;
   }
   if (!live || live.token !== token) return;
@@ -626,7 +644,10 @@ async function stopFlow(root) {
   try { nextStatus = await api.liveStop(); } catch (e) { live.lastError = e?.message || String(e); }
   if (!live) return;
   live.state = initialState();
-  if (nextStatus) live.statusInfo = nextStatus;
+  if (nextStatus) {
+    live.statusInfo = nextStatus;
+    live.engineHeld = !!nextStatus?.engine?.running;
+  }
   refresh(root);
   if (nextStatus) {
     drawShell(root, nextStatus);
@@ -755,12 +776,17 @@ function onLiveEvent(ev) {
       if (samples.length) live.playback?.enqueue(samples).catch(() => {});
     } catch { /* malformed/empty audio chunk is ignored, not logged */ }
   }
+  if (ev.type === 'live.started') {
+    live.engineHeld = true;
+  }
   if (ev.type === 'live.failed') {
-    // The start itself failed (backend already cleaned up any engine it started).
+    // The start itself failed or the engine exited; the backend already cleaned up its owned engine.
     try { live.capture?.stop(); } catch { /* already stopped */ }
     try { live.playback?.clear(); } catch { /* already gone */ }
     live.starting = false;
     live.activeRequest = false;
+    live.engineHeld = false;
+    if (live.statusInfo?.engine) live.statusInfo.engine.running = false;
   } else if (ev.type === 'live.context_renew_failed' || ev.type === 'live.session_closed' || ev.type === 'live.socket_closed' || ev.type === 'session.closed') {
     // The server closed the session or renewal failed, but the engine stays alive with VRAM held:
     // close capture/playback, keep activeRequest true and stopAvailable() true so the stop button
@@ -778,6 +804,8 @@ function onLiveEvent(ev) {
     try { live.playback?.clear(); } catch { /* already gone */ }
     live.starting = false;
     live.activeRequest = false;
+    live.engineHeld = false;
+    if (live.statusInfo?.engine) live.statusInfo.engine.running = false;
   }
   if (ev.type === 'live.barge_in') {
     try { live.playback?.clear(); } catch { /* already gone */ }
@@ -811,6 +839,7 @@ export async function render() {
     token: 0,
     starting: false,
     activeRequest: false,
+    engineHeld: !!status.engine?.running,
     paramsDirty: false,
     lastError: null,
     bargeLatched: false,

@@ -192,17 +192,21 @@ pub struct ModelLocation {
     pub dir: PathBuf,
     pub file: Option<PathBuf>,
     pub source: &'static str,
+    /// True when the user pointed the model path directly at a .gguf file; its filename is then
+    /// authoritative and is not checked against FIT-Q4-Min.gguf / official Q4_K_M names.
+    pub explicit_file: bool,
 }
 
 fn model_location(raw: &Path, source: &'static str) -> ModelLocation {
     if raw.is_file() {
-        return ModelLocation { dir: raw.parent().unwrap_or(raw).to_path_buf(), file: Some(raw.to_path_buf()), source };
+        return ModelLocation { dir: raw.parent().unwrap_or(raw).to_path_buf(), file: Some(raw.to_path_buf()), source, explicit_file: true };
     }
-    ModelLocation { dir: raw.to_path_buf(), file: select_model_file(raw), source }
+    ModelLocation { dir: raw.to_path_buf(), file: select_model_file(raw), source, explicit_file: false }
 }
 
-/// Configured local model folder/file, then the active library, then the contract's engine-root
-/// candidates (models/FIT, models_fit/FIT, models/official).
+/// Configured local model folder/file, then engine-root FIT, then the active library, then the
+/// engine-root official fallback. An explicit settings file always wins; a library official file
+/// never overrides FIT-Q4-Min found in a model folder or under the engine root.
 pub fn locate_model(app: &App, library_root: &Path, engine_root: Option<&Path>) -> Option<ModelLocation> {
     let from_ui = app.ui.lock().ok().and_then(|u| u.get("live_model_dir").and_then(Value::as_str).map(|s| s.trim().to_string())).filter(|s| !s.is_empty());
     if let Some(dir) = from_ui {
@@ -211,23 +215,30 @@ pub fn locate_model(app: &App, library_root: &Path, engine_root: Option<&Path>) 
     if let Some(dir) = std::env::var_os("PLINTH_LIVE_MODEL_DIR").map(PathBuf::from).filter(|p| !p.as_os_str().is_empty()) {
         return Some(model_location(&dir, "env"));
     }
-    let repo = library_root.join("models").join("openbmb").join("MiniCPM-o-5_5-gguf");
-    if let Ok(rd) = std::fs::read_dir(&repo) {
-        let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
-        dirs.sort();
-        if let Some(d) = dirs.iter().find(|d| select_model_file(d).is_some()) {
-            return Some(model_location(d, "library"));
-        }
-    }
     if let Some(root) = engine_root {
         for cand in [
             root.join("models").join(FIT_MODEL_FILE),
             root.join("models_fit").join(FIT_MODEL_FILE),
-            root.join("models").join(MODEL_FILE),
         ] {
             if cand.is_file() {
-                return Some(ModelLocation { dir: cand.parent().unwrap_or(root).to_path_buf(), file: Some(cand), source: "engine" });
+                return Some(ModelLocation { dir: cand.parent().unwrap_or(root).to_path_buf(), file: Some(cand), source: "engine", explicit_file: false });
             }
+        }
+    }
+    let repo = library_root.join("models").join("openbmb").join("MiniCPM-o-5_5-gguf");
+    if let Ok(rd) = std::fs::read_dir(&repo) {
+        let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+        dirs.sort();
+        for wanted in [FIT_MODEL_FILE, MODEL_FILE] {
+            if let Some(d) = dirs.iter().find(|d| d.join(wanted).is_file()) {
+                return Some(ModelLocation { dir: d.clone(), file: Some(d.join(wanted)), source: "library", explicit_file: false });
+            }
+        }
+    }
+    if let Some(root) = engine_root {
+        let cand = root.join("models").join(MODEL_FILE);
+        if cand.is_file() {
+            return Some(ModelLocation { dir: cand.parent().unwrap_or(root).to_path_buf(), file: Some(cand), source: "engine", explicit_file: false });
         }
     }
     None
@@ -260,6 +271,27 @@ pub fn model_layout_problems(dir: &Path) -> Vec<String> {
     missing
 }
 
+/// Checks a resolved model location: an explicitly named .gguf file is accepted as-is (no main
+/// filename check); a directory must contain FIT-Q4-Min.gguf or the official Q4_K_M.gguf.
+pub fn model_layout_problems_for(loc: &ModelLocation) -> Vec<String> {
+    let base = if loc.dir.is_file() { loc.dir.parent().unwrap_or(&loc.dir) } else { &loc.dir };
+    let mut missing = Vec::new();
+    if loc.explicit_file {
+        if !loc.file.as_ref().is_some_and(|p| p.is_file()) {
+            missing.push(loc.file.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "model file".to_string()));
+        }
+    } else if select_model_file(&loc.dir).is_none() {
+        missing.push(FIT_MODEL_FILE.to_string());
+        missing.push(MODEL_FILE.to_string());
+    }
+    for rel in MODEL_COMPONENTS {
+        if !base.join(rel).is_file() {
+            missing.push((*rel).to_string());
+        }
+    }
+    missing
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct GpuChoice {
     pub index: usize,
@@ -269,10 +301,47 @@ pub struct GpuChoice {
     pub total_gib: Option<f64>,
 }
 
+/// Validates the shared Live parameter object before any running engine is stopped or any GPU
+/// memory is read. Types/ranges match the documented tuning fields.
+pub fn validate_overrides(overrides: &Value) -> Result<(), String> {
+    let Some(obj) = overrides.as_object() else {
+        if overrides.is_null() {
+            return Ok(());
+        }
+        return Err("Live parameters must be an object".to_string());
+    };
+    if let Some(k) = obj.keys().find(|k| !matches!(k.as_str(), "n_cpu_moe" | "no_mmap" | "ngl" | "threads" | "gpu_index" | "max_spoken_tokens")) {
+        return Err(format!("unknown Live parameter: {k}"));
+    }
+    let int_range = |key: &str, min: u64, max: u64| -> Result<(), String> {
+        match obj.get(key) {
+            None | Some(Value::Null) => Ok(()),
+            Some(v) => {
+                let n = v.as_u64().ok_or_else(|| format!("{key} must be an integer"))?;
+                if n < min || n > max {
+                    return Err(format!("{key} must be between {min} and {max}"));
+                }
+                Ok(())
+            }
+        }
+    };
+    int_range("n_cpu_moe", 0, 128)?;
+    int_range("ngl", 0, 999)?;
+    int_range("threads", 1, 256)?;
+    int_range("max_spoken_tokens", 1, 512)?;
+    int_range("gpu_index", 0, u32::MAX as u64)?;
+    match obj.get("no_mmap") {
+        None | Some(Value::Null) => Ok(()),
+        Some(Value::Bool(_)) => Ok(()),
+        Some(_) => Err("no_mmap must be a boolean".to_string()),
+    }
+}
+
 /// Default launch parameters from the single card with the most free VRAM. On a multi-GPU
 /// machine only one card is used for the estimate and for the child (`CUDA_VISIBLE_DEVICES`);
 /// the two cards' free VRAM is never summed.
 pub fn plan_params(hw: &HardwareProfile, overrides: &Value) -> Result<Value, String> {
+    validate_overrides(overrides)?;
     let cards: Vec<&plinth_runtime::hardware::GpuInfo> = hw.gpus.iter().filter(|g| !g.virtual_display).collect();
     let nvidia: Vec<&plinth_runtime::hardware::GpuInfo> = cards
         .iter()
@@ -449,6 +518,7 @@ pub fn child_env(selected: &Value, temp_dir: &Path) -> Vec<(String, String)> {
         ("OMNI_O5_REQUIRE_PROMPT_CACHE".into(), "1".into()),
         ("TEMP".into(), temp_dir.display().to_string()),
         ("TMP".into(), temp_dir.display().to_string()),
+        ("CUDA_DEVICE_ORDER".into(), "PCI_BUS_ID".into()),
     ];
     // The product default uses one card only: the selected card's CUDA UUID when the probe gave
     // one, otherwise its index in the card list. An explicit environment choice is kept.
@@ -780,12 +850,16 @@ pub fn _gib_bytes(bytes: u64) -> f64 {
 pub fn shutdown_owned(app: &Arc<App>) -> impl std::future::Future<Output = ()> + Send {
     let app = app.clone();
     async move {
+        // Cancel every in-flight start, close the session, then stop both owned engine processes
+        // while holding the engine slot lock so startup cannot spawn a new child behind us.
+        app.live.gen.fetch_add(1, Ordering::SeqCst);
+        app.live.renewing.store(false, Ordering::SeqCst);
         let session = app.live.session.lock().await.take();
         if let Some(s) = session {
             s.stop();
         }
-        let engine = app.live.engine.lock().await.take();
-        if let Some(mut e) = engine {
+        let mut slot = app.live.engine.lock().await;
+        if let Some(mut e) = slot.take() {
             e.kill_owned().await;
         }
     }

@@ -107,28 +107,6 @@ async fn wait_pid_dead(pid: u32) {
     }
 }
 
-fn engine_from_launch(launched: hybrid::LaunchedHybrid, model: &Path, layout: &EngineLayout, eff: &Value, gen: u64, temp_dir: &Path) -> LiveEngine {
-    let server_pid = launched.server.id();
-    let poly_pid = launched.poly.id();
-    LiveEngine {
-        child: Some(launched.server),
-        poly: Some(launched.poly),
-        job: Some(launched.job),
-        kind: "hybrid",
-        pid: server_pid,
-        poly_pid: Some(poly_pid),
-        port: launched.http_port,
-        poly_port: Some(launched.poly_port),
-        exe: layout.server_exe.clone().unwrap_or_default(),
-        model: model.to_path_buf(),
-        poly_log: Some(launched.poly_log),
-        server_log: Some(launched.server_log),
-        temp_dir: temp_dir.to_path_buf(),
-        params: eff.clone(),
-        generation: gen,
-    }
-}
-
 #[test]
 fn hybrid_budget_formula_manual_override_and_validation_follow_contract() {
     let raw = 10_000.0 - (5471.0 + 900.0 + 512.0);
@@ -230,11 +208,42 @@ fn hybrid_engine_layout_prefers_fit_and_reports_kind() {
     let loc2 = locate_model(&app2, &lib2, Some(&root)).unwrap();
     assert_eq!(loc2.source, "engine");
     assert_eq!(loc2.file.as_ref().and_then(|p| p.file_name()).and_then(|n| n.to_str()), Some(FIT_MODEL_FILE));
+
+    // Library official Q4_K_M must not override FIT-Q4-Min found under the engine root.
+    let official_lib = d.path().join("official-library");
+    let rev = official_lib.join("models").join("openbmb").join("MiniCPM-o-5_5-gguf").join("rev1");
+    std::fs::create_dir_all(&rev).unwrap();
+    std::fs::write(rev.join(MODEL_FILE), b"official").unwrap();
+    let loc3 = locate_model(&app2, &official_lib, Some(&root)).unwrap();
+    assert_eq!(loc3.source, "engine");
+    assert_eq!(loc3.file.as_ref().and_then(|p| p.file_name()).and_then(|n| n.to_str()), Some(FIT_MODEL_FILE));
+
+    // A specifically named file in settings wins even if its filename is custom or official.
+    let custom_dir = d.path().join("custom-model");
+    std::fs::create_dir_all(&custom_dir).unwrap();
+    for rel in MODEL_COMPONENTS {
+        let p = custom_dir.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, b"fake").unwrap();
+    }
+    let custom_file = custom_dir.join("MyCustom-Model.gguf");
+    std::fs::write(&custom_file, b"custom").unwrap();
+    let app3 = Arc::new(App::for_test(&d.path().join("profile3")));
+    app3.ui.lock().unwrap()["live_model_dir"] = json!(custom_file.display().to_string());
+    let lib3 = d.path().join("library3");
+    std::fs::create_dir_all(&lib3).unwrap();
+    let loc4 = locate_model(&app3, &lib3, Some(&root)).unwrap();
+    assert_eq!(loc4.source, "settings");
+    assert!(loc4.explicit_file);
+    assert_eq!(loc4.file, Some(custom_file.clone()));
+    assert!(model_layout_problems_for(&loc4).is_empty(), "{:?}", model_layout_problems_for(&loc4));
 }
 
 #[test]
 fn hybrid_plan_builds_contract_args_env_and_loopback_only() {
-    let eff = hybrid::plan_params(Some(20_000.0), &json!({ "max_spoken_tokens": 30 })).unwrap();
+    let eff = hybrid::plan_params(Some(20_000.0), &json!({
+        "max_spoken_tokens": 30, "http_port": 19095, "poly_port": 19096
+    })).unwrap();
     let plan = hybrid::HybridPlan::from_effective(&eff).unwrap();
     let model = Path::new("C:/models_fit/FIT-Q4-Min.gguf");
     let temp = Path::new("C:/tmp/live-engine");
@@ -258,6 +267,7 @@ fn hybrid_plan_builds_contract_args_env_and_loopback_only() {
 
     let penv: HashMap<String, String> = hybrid::poly_env(temp, &plan).into_iter().collect();
     assert_eq!(penv.get("CUDA_VISIBLE_DEVICES").map(String::as_str), Some("0"));
+    assert_eq!(penv.get("CUDA_DEVICE_ORDER").map(String::as_str), Some("PCI_BUS_ID"));
     assert_eq!(penv.get("STRATA_HYBRID_PORT").map(String::as_str), Some("19096"));
     assert_eq!(penv.get("TEMP").map(String::as_str), Some("C:/tmp/live-engine"));
     assert_eq!(penv.get("TMP").map(String::as_str), Some("C:/tmp/live-engine"));
@@ -266,6 +276,7 @@ fn hybrid_plan_builds_contract_args_env_and_loopback_only() {
     assert!(!penv.contains_key("OMNI_O5_WINDOW_MODE"));
     let senv: HashMap<String, String> = hybrid::server_env(temp, &plan).into_iter().collect();
     assert_eq!(senv.get("CUDA_VISIBLE_DEVICES").map(String::as_str), Some("0"));
+    assert_eq!(senv.get("CUDA_DEVICE_ORDER").map(String::as_str), Some("PCI_BUS_ID"));
     assert_eq!(senv.get("PLINTH_POLY").map(String::as_str), Some("1"));
     assert_eq!(senv.get("PLINTH_POLY_PORT").map(String::as_str), Some("19096"));
     assert!(!senv.contains_key("STRATA_HYBRID_PORT"));
@@ -392,6 +403,7 @@ async fn hybrid_fake_failures_are_readable_and_clean_up_the_other_process() {
         ("case-health-fail", json!({"ready_timeout_ms": 2000, "health_timeout_ms": 400, "init_timeout_ms": 1000}), "omni server health timeout"),
         ("case-init-fail", json!({"ready_timeout_ms": 2000, "health_timeout_ms": 2000, "init_timeout_ms": 1500}), "omni_init failed"),
     ];
+    let log_dir = hybrid::logs_root_for(&app);
     for (case, extra, expected) in cases {
         gen += 1;
         let temp = root.join(case);
@@ -401,31 +413,45 @@ async fn hybrid_fake_failures_are_readable_and_clean_up_the_other_process() {
         ov["poly_port"] = json!(pp);
         let eff = hybrid::plan_params(Some(20_000.0), &ov).unwrap();
         app.live.gen.store(gen, Ordering::SeqCst);
+        let before_logs: Vec<String> = std::fs::read_dir(&log_dir).ok().into_iter().flatten().flatten()
+            .filter_map(|e| e.file_name().to_str().map(str::to_string)).collect();
         let err = match hybrid::launch(&app, &handle, &layout, &model, &eff, &temp, gen).await {
             Ok(_) => panic!("{case} should fail"),
             Err(e) => e,
         };
         assert!(err.contains(expected), "{case}: unexpected error: {err}");
-        if let Ok(pid) = std::fs::read_to_string(temp.join("fake_poly.pid")) {
-            let pid: u32 = pid.trim().parse().unwrap();
-            wait_pid_dead(pid).await;
-            assert!(!pid_alive(pid), "{case}: poly process was cleaned up");
+        assert!(app.live.engine.lock().await.is_none(), "{case}: failed launch leaves no engine in the slot");
+        assert!(!temp.exists(), "{case}: private temp folder removed after cleanup");
+        let new_logs: Vec<std::path::PathBuf> = std::fs::read_dir(&log_dir).ok().into_iter().flatten().flatten()
+            .map(|e| e.path())
+            .filter(|p| !before_logs.contains(&p.file_name().unwrap().to_string_lossy().to_string()))
+            .collect();
+        let mut pids: Vec<u32> = Vec::new();
+        for log in &new_logs {
+            let text = std::fs::read_to_string(log).unwrap_or_default();
+            for part in text.split("started pid=").skip(1) {
+                let digits: String = part.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if let Ok(pid) = digits.parse() { pids.push(pid); }
+            }
         }
-        if let Ok(pid) = std::fs::read_to_string(temp.join("fake_server.pid")) {
-            let pid: u32 = pid.trim().parse().unwrap();
-            wait_pid_dead(pid).await;
-            assert!(!pid_alive(pid), "{case}: server process was cleaned up");
-        }
+        let has_server_log = new_logs.iter().any(|p| p.file_name().unwrap().to_string_lossy().ends_with("_server.log"));
+        let has_poly_log = new_logs.iter().any(|p| p.file_name().unwrap().to_string_lossy().ends_with("_poly.log"));
+        assert!(has_poly_log, "{case}: retained poly log exists");
         if *case == "case-poly-fail" || *case == "case-poly-noready" {
-            assert!(!temp.join("fake_server.pid").exists(), "{case}: omni server was not started after poly failed");
+            assert!(!has_server_log, "{case}: omni server was not started after poly failed");
             assert!(err.contains(".log"), "{case}: error points at a retained log: {err}");
             assert!(hybrid::logs_root_for(&app).is_dir(), "{case}: log folder kept for diagnosis");
+        } else {
+            assert!(has_server_log, "{case}: retained server log exists");
+        }
+        assert!(!pids.is_empty(), "{case}: fake processes logged their pids");
+        for pid in pids {
+            wait_pid_dead(pid).await;
+            assert!(!pid_alive(pid), "{case}: process {pid} was cleaned up");
         }
         if *case == "case-init-fail" {
-            assert!(err.contains("omni_init failed"), "{case}: {err}");
             assert!(err.contains("_server.log"), "{case}: error points at the server log: {err}");
         }
-        let _ = std::fs::remove_dir_all(&temp);
     }
 }
 
@@ -444,11 +470,9 @@ async fn launch_fake_for_supervision(
     })).unwrap();
     app.live.gen.store(gen, Ordering::SeqCst);
     let launched = hybrid::launch(app, handle, layout, model, &eff, temp, gen).await.expect("fake hybrid launch");
-    let poly_pid = read_pid(temp, "fake_poly.pid");
-    let server_pid = read_pid(temp, "fake_server.pid");
-    let mut engine = engine_from_launch(launched, model, layout, &eff, gen, temp);
-    *app.live.engine.lock().await = Some(engine);
-    app.live.gen.store(gen, Ordering::SeqCst);
+    let poly_pid = launched.poly_pid;
+    let server_pid = launched.server_pid;
+    assert!(app.live.engine.lock().await.is_some(), "launch kept the engine in the shared slot");
     {
         let (a, h) = (app.clone(), handle.clone());
         tokio::spawn(async move { hybrid::supervise(a, h, gen).await });
@@ -557,6 +581,10 @@ async fn hiding_to_tray_stops_both_hybrid_processes() {
     stop_for_window_hide(&app, &handle);
     let evs = wait_events_until(&events, Duration::from_secs(5), |evs| evs.iter().any(|e| e["type"] == "live.stopped")).await;
     assert!(evs.iter().any(|e| e["type"] == "live.stopped"));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while app.live.engine.lock().await.is_some() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
     assert!(app.live.engine.lock().await.is_none());
     wait_pid_dead(server_pid).await;
     wait_pid_dead(poly_pid).await;
@@ -565,3 +593,357 @@ async fn hiding_to_tray_stops_both_hybrid_processes() {
     assert!(!temp.exists());
 }
 
+
+struct FreeHook;
+impl FreeHook {
+    fn set(value: f64) -> Self {
+        *hybrid::TEST_GPU0_FREE_MIB.lock().unwrap() = Some(value);
+        FreeHook
+    }
+}
+impl Drop for FreeHook {
+    fn drop(&mut self) {
+        *hybrid::TEST_GPU0_FREE_MIB.lock().unwrap() = None;
+    }
+}
+
+fn spawn_sleeper() -> std::process::Child {
+    let mut c = {
+        #[cfg(windows)]
+        { let mut c = std::process::Command::new("cmd"); c.args(["/C", "ping", "-n", "40", "127.0.0.1"]); c }
+        #[cfg(not(windows))]
+        { let mut c = std::process::Command::new("sleep"); c.arg("40"); c }
+    };
+    c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+    c.spawn().unwrap()
+}
+
+async fn wait_engine_cleared(app: &Arc<App>, timeout: Duration) {
+    let deadline = tokio::time::Instant::now() + timeout;
+    while app.live.engine.lock().await.is_some() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert!(app.live.engine.lock().await.is_none(), "engine slot cleared");
+}
+
+#[test]
+fn hybrid_plan_defaults_pick_distinct_free_loopback_ports() {
+    let p = hybrid::plan_params(Some(20_000.0), &json!({})).unwrap();
+    let h = p["http_port"].as_u64().unwrap() as u16;
+    let pp = p["poly_port"].as_u64().unwrap() as u16;
+    assert_ne!(h, pp);
+    let hold_h = std::net::TcpListener::bind(("127.0.0.1", h)).unwrap();
+    let hold_pp = std::net::TcpListener::bind(("127.0.0.1", pp)).unwrap();
+    drop(hold_h);
+    drop(hold_pp);
+    // With one explicit port, the other still picks a free loopback port distinct from it.
+    let p2 = hybrid::plan_params(Some(20_000.0), &json!({ "poly_port": h })).unwrap();
+    assert_eq!(p2["poly_port"].as_u64().unwrap() as u16, h);
+    let h2 = p2["http_port"].as_u64().unwrap() as u16;
+    assert_ne!(h2, h);
+    let _hold = std::net::TcpListener::bind(("127.0.0.1", h2)).unwrap();
+    assert!(hybrid::plan_params(Some(20_000.0), &json!({ "http_port": h, "poly_port": h })).is_err());
+}
+
+#[test]
+fn hybrid_logs_keep_only_recent_runs() {
+    let d = tempfile::tempdir().unwrap();
+    let dir = d.path();
+    for run in 0..10 {
+        std::fs::write(dir.join(format!("launcher_{:013}_{}_poly.log", run, run)), b"p").unwrap();
+        std::fs::write(dir.join(format!("launcher_{:013}_{}_server.log", run, run)), b"s").unwrap();
+        std::thread::sleep(Duration::from_millis(12));
+    }
+    std::fs::write(dir.join("notes.txt"), b"keep").unwrap();
+    hybrid::prune_logs(dir, 4, &[]);
+    let runs: Vec<u32> = std::fs::read_dir(dir).unwrap().flatten()
+        .filter_map(|e| {
+            let n = e.file_name().to_string_lossy().to_string();
+            if !n.starts_with("launcher_") { return None; }
+            n.split('_').nth(1).and_then(|v| v.parse().ok())
+        }).collect();
+    assert_eq!(runs.len(), 8);
+    assert!(runs.iter().all(|r| *r >= 6), "{runs:?}");
+    // A protected new pair reserves one of the four run slots: only three old runs remain.
+    let protected = [dir.join("launcher_9999999999999_99_poly.log"), dir.join("launcher_9999999999999_99_server.log")];
+    hybrid::prune_logs(dir, 4, &protected);
+    let old_runs: Vec<u32> = std::fs::read_dir(dir).unwrap().flatten()
+        .filter_map(|e| {
+            let n = e.file_name().to_string_lossy().to_string();
+            if !n.starts_with("launcher_") { return None; }
+            n.split('_').nth(1).and_then(|v| v.parse().ok())
+        }).collect();
+    assert_eq!(old_runs.len(), 6, "{old_runs:?}");
+    assert!(old_runs.iter().all(|r| *r >= 7), "{old_runs:?}");
+    assert!(dir.join("notes.txt").exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn custom_named_model_file_is_not_rejected_as_incomplete() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path();
+    let layout = compile_fake_engines(root);
+    let model_dir = root.join("custom_model");
+    std::fs::create_dir_all(&model_dir).unwrap();
+    let custom_file = model_dir.join("MyCustom-Model.gguf");
+    std::fs::write(&custom_file, b"custom").unwrap();
+    for rel in MODEL_COMPONENTS {
+        let p = model_dir.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, b"fake").unwrap();
+    }
+    let app = fake_app(&root.join("profile-custom"), layout.dir.as_ref().unwrap(), &model_dir);
+    app.ui.lock().unwrap()["live_model_dir"] = json!(custom_file.display().to_string());
+    let handle = real_handle(&app).await;
+    let before = status(&app).await;
+    assert_eq!(before["model"]["installed"], true);
+    assert_eq!(before["model"]["file"], "MyCustom-Model.gguf");
+    assert_eq!(before["model"]["kind"], "custom");
+    assert_eq!(before["model"]["missing"].as_array().map(|a| a.len()), Some(0));
+    let (hp, pp) = free_port_pair();
+    let started = start(&app, &handle, "audio", &json!({
+        "max_vram_mib": 4096, "http_port": hp, "poly_port": pp,
+        "ready_timeout_ms": 4000, "health_timeout_ms": 4000, "init_timeout_ms": 4000,
+    })).await.expect("explicit custom .gguf file start succeeds");
+    assert!(started["engine"]["model"].as_str().unwrap_or("").ends_with("MyCustom-Model.gguf"));
+    stop(&app, &handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn start_validates_before_stop_and_stops_old_engine_before_gpu_free_read() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path();
+    let layout = compile_fake_engines(root);
+    let model_dir = write_model_dir(root);
+    let app = fake_app(&root.join("profile-order"), layout.dir.as_ref().unwrap(), &model_dir);
+    let handle = real_handle(&app).await;
+    let model = model_dir.join(FIT_MODEL_FILE);
+    let old = spawn_sleeper();
+    let old_pid = old.id();
+    let old_tmp = root.join("old-temp");
+    std::fs::create_dir_all(&old_tmp).unwrap();
+    *app.live.engine.lock().await = Some(LiveEngine {
+        child: Some(old),
+        poly: None,
+        job: None,
+        kind: "hybrid",
+        pid: old_pid,
+        poly_pid: None,
+        port: 1,
+        poly_port: None,
+        exe: layout.server_exe.clone().unwrap(),
+        model: model.clone(),
+        poly_log: None,
+        server_log: None,
+        temp_dir: old_tmp.clone(),
+        params: json!({}),
+        generation: 1,
+    });
+    app.live.gen.store(1, Ordering::SeqCst);
+
+    // Invalid input is rejected before stopping the old engine.
+    let err = start(&app, &handle, "audio", &json!({ "bogus": 1 })).await.unwrap_err();
+    assert!(err.contains("live_invalid_params"), "{err}");
+    assert!(app.live.engine.lock().await.is_some(), "old engine survives validation failure");
+    assert!(pid_alive(old_pid));
+    assert!(old_tmp.exists());
+
+    // With an old engine holding VRAM, the free-memory read happens only after stopping it.
+    let _low = FreeHook::set(1000.0);
+    let err = start(&app, &handle, "audio", &json!({})).await.unwrap_err();
+    assert!(err.contains("live_hybrid_vram_too_low"), "{err}");
+    assert!(app.live.engine.lock().await.is_none(), "old engine stopped before the GPU0 read failed");
+    wait_pid_dead(old_pid).await;
+    assert!(!pid_alive(old_pid), "old engine child is dead");
+    assert!(!old_tmp.exists());
+    drop(_low);
+
+    // Auto budget and free loopback ports work through the full fake hybrid start.
+    let _ok = FreeHook::set(20_000.0);
+    let started = start(&app, &handle, "audio", &json!({
+        "ready_timeout_ms": 4000, "health_timeout_ms": 4000, "init_timeout_ms": 4000,
+    })).await.expect("auto hybrid start with free ports succeeds");
+    assert_eq!(started["engine"]["params"]["hybrid_budget"]["source"], "auto");
+    assert_eq!(started["engine"]["params"]["hybrid_budget"]["gpu_free_mib"], 20_000.0);
+    assert_eq!(started["engine"]["params"]["max_vram_mib"], 13_117);
+    let hp = started["engine"]["params"]["http_port"].as_u64().unwrap() as u16;
+    let pp = started["engine"]["params"]["poly_port"].as_u64().unwrap() as u16;
+    assert_ne!(hp, pp);
+    stop(&app, &handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hybrid_launch_checks_generation_after_omni_init_and_kills_both() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path();
+    let layout = compile_fake_engines(root);
+    let model_dir = write_model_dir(root);
+    let app = fake_app(&root.join("profile-init-race"), layout.dir.as_ref().unwrap(), &model_dir);
+    let handle = real_handle(&app).await;
+    let model = model_dir.join(FIT_MODEL_FILE);
+    let (hp, pp) = free_port_pair();
+    let eff = hybrid::plan_params(Some(20_000.0), &json!({
+        "http_port": hp, "poly_port": pp, "ready_timeout_ms": 4000,
+        "health_timeout_ms": 4000, "init_timeout_ms": 4000,
+    })).unwrap();
+    app.live.gen.store(1, Ordering::SeqCst);
+    let gate = app.test_gate("live_hybrid_after_omni_init");
+    let temp = root.join("init-race-temp");
+    let task = {
+        let (a, h) = (app.clone(), handle.clone());
+        let (layout_c, model_c, temp_c, eff_c) = (layout.clone(), model.clone(), temp.clone(), eff.clone());
+        tokio::spawn(async move { hybrid::launch(&a, &h, &layout_c, &model_c, &eff_c, &temp_c, 1).await })
+    };
+    tokio::time::timeout(Duration::from_secs(15), gate.reached()).await.expect("reached post-omni_init gate");
+    let poly_pid = read_pid(&temp, "fake_poly.pid");
+    let server_pid = read_pid(&temp, "fake_server.pid");
+    assert!(pid_alive(poly_pid) && pid_alive(server_pid));
+    app.live.gen.fetch_add(1, Ordering::SeqCst);
+    gate.open();
+    let res = tokio::time::timeout(Duration::from_secs(10), task).await.expect("launch finishes").unwrap();
+    let err = match res { Ok(_) => panic!("stale launch after omni_init returned Ok"), Err(e) => e };
+    assert_eq!(err, hybrid::CANCELLED);
+    assert!(app.live.engine.lock().await.is_none(), "stale launch did not store an engine");
+    wait_pid_dead(poly_pid).await;
+    wait_pid_dead(server_pid).await;
+    assert!(!pid_alive(poly_pid) && !pid_alive(server_pid), "both processes killed after stale omni_init");
+    assert!(!temp.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stale_start_after_init_kills_engine_and_returns_cancelled() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path();
+    let layout = compile_fake_engines(root);
+    let model_dir = write_model_dir(root);
+    let app = fake_app(&root.join("profile-stale-start"), layout.dir.as_ref().unwrap(), &model_dir);
+    let handle = real_handle(&app).await;
+    let (hp, pp) = free_port_pair();
+    let gate = app.test_gate("live_after_init_before_connect");
+    let task = {
+        let (a, h) = (app.clone(), handle.clone());
+        tokio::spawn(async move {
+            start(&a, &h, "audio", &json!({
+                "max_vram_mib": 4096, "http_port": hp, "poly_port": pp,
+                "ready_timeout_ms": 4000, "health_timeout_ms": 4000, "init_timeout_ms": 4000,
+            })).await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(15), gate.reached()).await.expect("reached pre-connect gate");
+    let (temp, poly_pid, server_pid) = {
+        let slot = app.live.engine.lock().await;
+        let eng = slot.as_ref().expect("fake hybrid engine stored");
+        (eng.temp_dir.clone(), eng.poly_pid.unwrap(), eng.pid)
+    };
+    assert_eq!(poly_pid, read_pid(&temp, "fake_poly.pid"));
+    assert_eq!(server_pid, read_pid(&temp, "fake_server.pid"));
+    assert!(pid_alive(poly_pid) && pid_alive(server_pid));
+    app.live.gen.fetch_add(1, Ordering::SeqCst);
+    gate.open();
+    let res = tokio::time::timeout(Duration::from_secs(10), task).await.expect("start finishes").unwrap();
+    let err = res.expect_err("stale start returns cancelled");
+    assert!(err.contains("live_start_cancelled"), "{err}");
+    assert!(app.live.engine.lock().await.is_none(), "stale engine removed from the slot");
+    wait_pid_dead(poly_pid).await;
+    wait_pid_dead(server_pid).await;
+    assert!(!pid_alive(poly_pid) && !pid_alive(server_pid), "both processes killed on cancelled start");
+    assert!(!temp.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_and_shutdown_find_hybrid_children_during_early_startup() {
+    for shutdown_mode in [false, true] {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        let layout = compile_fake_engines(root);
+        let model_dir = write_model_dir(root);
+        let profile = root.join(if shutdown_mode { "case-slow-ready-shutdown" } else { "case-slow-ready-stop" });
+        let app = fake_app(&profile, layout.dir.as_ref().unwrap(), &model_dir);
+        let handle = real_handle(&app).await;
+        let (hp, pp) = free_port_pair();
+        let task = {
+            let (a, h) = (app.clone(), handle.clone());
+            tokio::spawn(async move {
+                start(&a, &h, "audio", &json!({
+                    "max_vram_mib": 4096, "http_port": hp, "poly_port": pp,
+                    "ready_timeout_ms": 6000, "health_timeout_ms": 2000, "init_timeout_ms": 2000,
+                })).await
+            })
+        };
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+        let mut poly_pid = 0u32;
+        let mut temp = PathBuf::new();
+        while tokio::time::Instant::now() < deadline {
+            if let Some(eng) = app.live.engine.lock().await.as_ref() {
+                if let Some(pid) = eng.poly_pid {
+                    poly_pid = pid;
+                    temp = eng.temp_dir.clone();
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(poly_pid > 0, "PolyStrata is in the engine slot during the first readiness wait");
+        assert!(pid_alive(poly_pid));
+        if shutdown_mode {
+            super::super::shutdown(&app).await;
+        } else {
+            stop(&app, &handle).await;
+        }
+        let res = tokio::time::timeout(Duration::from_secs(10), task).await.expect("cancelled start ends").unwrap();
+        let err = res.expect_err("stop/shutdown cancels startup");
+        assert!(err.contains("live_start_cancelled"), "{err}");
+        assert!(app.live.engine.lock().await.is_none());
+        wait_pid_dead(poly_pid).await;
+        assert!(!pid_alive(poly_pid), "PolyStrata killed before first read (shutdown={shutdown_mode})");
+        assert!(!temp.exists());
+        let log_dir = hybrid::logs_root_for(&app);
+        let log_names: Vec<String> = std::fs::read_dir(&log_dir).ok().into_iter().flatten().flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string()).collect();
+        assert!(log_names.iter().any(|n| n.ends_with("_poly.log")), "poly log exists: {log_names:?}");
+        assert!(!log_names.iter().any(|n| n.ends_with("_server.log")), "omni server was never spawned: {log_names:?}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tray_hide_emits_live_stopped_before_waiting_for_both_processes() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path();
+    let layout = compile_fake_engines(root);
+    let model_dir = write_model_dir(root);
+    let app = fake_app(&root.join("profile-hide-order"), layout.dir.as_ref().unwrap(), &model_dir);
+    let handle = real_handle(&app).await;
+    let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let sink = events.clone();
+    handle.listen("live://event", move |event| {
+        if let Ok(v) = serde_json::from_str::<Value>(event.payload()) {
+            sink.lock().unwrap().push(v);
+        }
+    });
+    let (hp, pp) = free_port_pair();
+    start(&app, &handle, "audio", &json!({
+        "max_vram_mib": 4096, "http_port": hp, "poly_port": pp,
+        "ready_timeout_ms": 4000, "health_timeout_ms": 4000, "init_timeout_ms": 4000,
+    })).await.expect("fake hybrid start");
+    let seen = wait_events_until(&events, Duration::from_secs(5), |evs| evs.iter().any(|e| e["type"] == "session.created")).await;
+    assert!(seen.iter().any(|e| e["type"] == "session.created"));
+    let (temp, poly_pid, server_pid) = {
+        let slot = app.live.engine.lock().await;
+        let eng = slot.as_ref().expect("engine running");
+        (eng.temp_dir.clone(), eng.poly_pid.unwrap(), eng.pid)
+    };
+    assert!(pid_alive(poly_pid) && pid_alive(server_pid));
+    let gate = app.test_gate("live_after_stopped_before_kill");
+    stop_for_window_hide(&app, &handle);
+    tokio::time::timeout(Duration::from_secs(5), gate.reached()).await.expect("stop paused before process kill");
+    let evs = wait_events_until(&events, Duration::from_secs(3), |evs| evs.iter().any(|e| e["type"] == "live.stopped")).await;
+    assert!(evs.iter().any(|e| e["type"] == "live.stopped"), "live.stopped arrives before processes are waited on");
+    assert!(app.live.session.lock().await.is_none(), "session stopped first");
+    assert!(pid_alive(poly_pid) && pid_alive(server_pid), "both children still alive while stop waits after live.stopped");
+    gate.open();
+    wait_engine_cleared(&app, Duration::from_secs(5)).await;
+    wait_pid_dead(poly_pid).await;
+    wait_pid_dead(server_pid).await;
+    assert!(!pid_alive(poly_pid) && !pid_alive(server_pid));
+    assert!(!temp.exists());
+}

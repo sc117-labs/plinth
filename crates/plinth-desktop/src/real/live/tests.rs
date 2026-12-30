@@ -121,6 +121,7 @@ fn child_environment_sets_one_visible_card_and_loopback_no_proxy() {
     assert_eq!(env.get("OMNI_TTS_RETRY_FIRST").map(String::as_str), Some("1"));
     assert_eq!(env.get("OMNI_O5_WINDOW_MODE").map(String::as_str), Some("capacity"));
     assert_eq!(env.get("TEMP").map(String::as_str), Some(dir.path().display().to_string().as_str()));
+    assert_eq!(env.get("CUDA_DEVICE_ORDER").map(String::as_str), Some("PCI_BUS_ID"));
     if std::env::var_os("CUDA_VISIBLE_DEVICES").filter(|v| !v.is_empty()).is_none() {
         assert_eq!(env.get("CUDA_VISIBLE_DEVICES").map(String::as_str), Some("GPU-a"));
         assert!(!env.get("CUDA_VISIBLE_DEVICES").unwrap().contains(','));
@@ -962,6 +963,10 @@ async fn hiding_to_tray_stops_live_engine_and_session() {
     let evs = wait_events_until(&events, std::time::Duration::from_secs(5), |evs| evs.iter().any(|e| e["type"] == "live.stopped")).await;
     assert!(evs.iter().any(|e| e["type"] == "live.stopped"), "page is told to close capture: {:?}", evs.iter().map(|e| e["type"].clone()).collect::<Vec<_>>());
     assert!(app.live.session.lock().await.is_none(), "session is closed");
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while app.live.engine.lock().await.is_some() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    }
     assert!(app.live.engine.lock().await.is_none(), "owned engine is killed and its temp folder removed");
     while rx.try_recv().is_ok() {}
     assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)));
