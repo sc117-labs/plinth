@@ -1252,13 +1252,19 @@ fn dispose_created_handle(file: fs::File) {
     }
 }
 
+/// Canonical spelling of a path for comparisons: short 8.3 names on Windows and symlinked parents resolve to the
+/// handle's final path spelling, so a temp-folder alias can never make the same file look different.
+fn canonical_key(path: &Path) -> String {
+    let resolved = fs::canonicalize(path).map(strip_verbatim_path).unwrap_or_else(|_| normalize_lexical(path));
+    path_key(&resolved)
+}
+
 /// Verifies that an opened handle still reaches the expected path (not a link target or another file that took the
 /// name). Undo compares this final path instead of the file identity so an atomic replacement with identical bytes is
 /// still undoable; the content hash is checked separately.
 fn verify_handle_at_path(file: &fs::File, target: &Path) -> Result<(), ChangeError> {
     let actual = final_path_of_handle(file).ok_or(ChangeError::Apply)?;
-    let expected = normalize_lexical(target);
-    if path_key(&actual) != path_key(&expected) {
+    if path_key(&actual) != canonical_key(target) {
         return Err(ChangeError::Apply);
     }
     Ok(())
@@ -1315,7 +1321,10 @@ fn restore_file_handle(
     };
     let written = (|| -> Result<(), ChangeError> {
         if let Some(actual) = final_path_of_handle(&tmp_file) {
-            let same_parent = actual.parent().map(normalize_lexical) == Some(normalize_lexical(parent));
+            let same_parent = actual
+                .parent()
+                .map(|p| path_key(&normalize_lexical(p)))
+                == Some(canonical_key(parent));
             if !same_parent {
                 return Err(ChangeError::Apply);
             }
