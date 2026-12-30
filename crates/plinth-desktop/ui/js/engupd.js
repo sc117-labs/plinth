@@ -153,10 +153,16 @@ export function engUpdCard(surface = 'settings') {
   const c = S.engUpd;
   const list = c ? ORDER.map((id) => c.engines.find((e) => e.id === id)).filter(Boolean) : [];
   const checked = c ? `<span class="badge mist">${esc(t('engupd.checked_at', { time: fmtDateTime(c.checked_ms) }))}</span>` : '';
+  const rl = c?.rate_limit;
+  const resetMs = rl ? Number(rl.reset_ms ?? Number(rl.reset_at || 0) * 1000) : 0;
+  const rateLimit = rl && resetMs > Date.now()
+    ? `<div class="notice caution" id="${prefix}engupd-rate-limit" data-reset-at="${esc(String(rl.reset_at ?? ''))}" data-mode="${rl.authenticated ? 'token' : 'anonymous'}">${ico('warning')}<div class="grow"><p class="t-item">${esc(t('engupd.rate_limit.title', { time: fmtDateTime(resetMs) }))}</p><p class="t-meta">${esc(t(rl.authenticated ? 'engupd.rate_limit.token' : 'engupd.rate_limit.anonymous'))}</p><div class="chips"><button class="btn btn-outline sm" type="button" data-action="open-github-token">${ico('external', true)}${t('engupd.rate_limit.action')}</button></div></div></div>`
+    : '';
   return `<section class="card span-all" id="${prefix}sec-engupd" data-update-card="${surface}" aria-labelledby="${prefix}h-engupd">
     <header><h2 class="t-card" id="${prefix}h-engupd">${t('engupd.title')}</h2>${checked}</header>
     <p class="t-meta">${t('engupd.intro')}</p>
     ${L.error ? `<div class="notice caution" id="${prefix}engupd-error" role="alert">${ico('warning')}<p class="t-meta">${esc(L.error)}</p></div>` : ''}
+    ${rateLimit}
     ${c ? `<ul class="items" id="${prefix}engupd-list">${list.map((e) => row(e, prefix)).join('')}</ul>` : `<p class="t-meta" id="${prefix}engupd-none">${t('engupd.not_checked')}</p>`}
     ${list.some((e) => e.id === busyEngine()) ? '' : progress(prefix)}${resultHtml(prefix)}
     <div class="chips"><button class="btn btn-outline sm" data-action="engupd-check" ${L.checking || busy() ? 'aria-disabled="true"' : ''}>${ico('refresh', true)}${L.checking ? t('engupd.checking') : c ? t('engupd.recheck') : t('engupd.check')}</button></div>

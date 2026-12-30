@@ -16,6 +16,7 @@ mod engine;
 mod engupd;
 mod errors;
 mod feedback;
+mod github_token;
 mod guard;
 mod hfupd;
 mod hub;
@@ -77,6 +78,11 @@ fn build_app() -> Arc<App> {
     // A remote-access change whose save failed must not come back as "on" from the old file (see remote::settings_for_start).
     let (loaded, remote_note) = remote::settings_for_start(&store, loaded);
     diag::track_secrets(&loaded);
+    // The optional GitHub token for engine updates is held by the credential store, not settings.json; register its
+    // value with the diagnostics redaction before anything can be logged, and never print it.
+    if let Some(t) = plinth_runtime::github_token::resolve().token() {
+        diag::track_secret(t);
+    }
     // the Windows user's own token for state-changing management calls: created now if this is the first start, and known to the
     // diagnostics redaction before anything can be logged
     let _ = hub::local_token();
@@ -283,6 +289,9 @@ pub fn run() {
             cmds::byok_delete,
             cmds::settings_get,
             cmds::settings_set,
+            github_token::github_token_save,
+            github_token::github_token_remove,
+            github_token::github_token_test,
             storage::library_root_add,
             storage::library_root_forget,
             storage::library_root_keep,

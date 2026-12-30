@@ -1319,19 +1319,17 @@ fn a_pinned_file_that_github_describes_differently_is_refused() {
 }
 
 #[test]
-fn the_github_token_goes_to_github_and_never_to_a_mirror() {
+fn the_github_token_is_not_sent_to_a_mirror_or_a_changed_api_host() {
     let (_t, lib, official, mirror) = mirror_setup();
     official.st.lock().unwrap().limited = true;
     let u = mirror_updater(&lib, &official, &mirror, Some("ghp_secret_token"));
     let _ = u.check(EngineId::LlamaCpp, true);
     let _ = u.update(EngineId::LlamaCpp, &UpdateOptions::default(), &NoProgress).unwrap();
+    // The local fake base is not https://api.github.com: the token is never sent there, and mirror downloads
+    // never see it either.
     assert!(mirror.st.lock().unwrap().auth_seen.is_empty(), "the mirror must not see the token");
-    assert!(
-        official.st.lock().unwrap().auth_seen.iter().all(|a| a == "Bearer ghp_secret_token"),
-        "{:?}",
-        official.st.lock().unwrap().auth_seen
-    );
-    assert!(!official.st.lock().unwrap().auth_seen.is_empty(), "the checksum was asked from github with the token");
+    assert!(official.st.lock().unwrap().auth_seen.is_empty(), "a changed API host must not receive the token");
+    // Debug never prints the token, and neither do the updater's errors.
     assert!(!format!("{:?}", GithubClient::new(&lib, &[], None).unwrap().with_token(Some("ghp_secret_token".into()))).contains("ghp_secret_token"));
 }
 

@@ -12,6 +12,9 @@
 /// The only origin that gets a Hugging Face token by default.
 pub const OFFICIAL_ORIGIN: &str = "https://huggingface.co";
 
+/// The only origin that gets the engine updater's GitHub token: GitHub's official REST API.
+pub const GITHUB_API_ORIGIN: &str = "https://api.github.com";
+
 /// `(scheme, host, port)`, host in lower case, port always set (the scheme's default when the URL has none).
 pub type Origin = (String, String, u16);
 

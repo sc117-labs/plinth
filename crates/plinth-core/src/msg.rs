@@ -725,6 +725,9 @@ codes! {
     SettingsBadGithubUrl = "settings_bad_github_url" [] Text;
     SettingsBadRepo = "settings_bad_repo" [] Text;
     SettingsBadLanguage = "settings_bad_language" [] Text;
+    GithubTokenInvalid = "github_token_invalid" [] Text;
+    GithubTokenSaveUnsupported = "github_token_save_unsupported" [] Text;
+    GithubTokenStorageFailed = "github_token_storage_failed" ["detail"] Text;
 
     // ---- plinth-desktop: model cards, verdicts, the catalog
     VerdictEngineVerified = "verdict_engine_verified" ["tag"] Text;

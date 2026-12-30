@@ -960,8 +960,12 @@ official address; `PLINTH_NO_MIRROR=1` drops the mirrors. A source that answers 
 alone until its reset time (`rate-limits.json`), and the saved answer is shown meanwhile. When no API
 answers and nothing is saved, the latest tag comes from the redirect of `/releases/latest` and the
 sizes from one-byte requests; that path has no checksums, so `update` refuses to install from it. A
-GitHub token from `GITHUB_TOKEN` or `GH_TOKEN` is sent to `api.github.com` only (raising its limit),
-never to a mirror, and is never written to a log, cache or report.
+The GitHub token — saved in Windows Credential Manager by Settings → Network (`plinth_runtime::github_token`, its
+own target `<prefix>/secret/github_token`), else `GITHUB_TOKEN` or `GH_TOKEN` — is sent to
+`https://api.github.com` only (raising its limit), never to a mirror, codeload/github.com download address, a
+cross-host redirect or a changed API base, and is never written to a log, cache or report. Anonymous and
+authenticated limits are remembered separately, so adding a token after the anonymous quota is used works at
+once. A token rejected with 401 is reported and the request continues anonymously.
 
 **Update** (`Updater::update`, CLI `update`; llama.cpp only):
 
@@ -1023,7 +1027,7 @@ with a matching checksum. The expected SHA-256 of each file is taken, in this or
 
 1. `pinned`: a checksum committed in Plinth (the `llama_cpp/catalog.rs` files of `b12971`).
 2. `github_official`: the `digest` of the release asset from `api.github.com` itself, asked directly
-   (with the user's `GITHUB_TOKEN` when there is one) even when the news came through a mirror.
+   (with the saved or environment GitHub token when there is one) even when the news came through a mirror.
 3. `mirror_only`: only a mirror said it. The update is not installed, whatever the caller asks: it fails at
    step `verify` with a "Can't verify" message and downloads nothing, so such a build is never unpacked or
    started. There is no option to confirm it (the old `allow_unverified` and `--allow-unverified` are gone).

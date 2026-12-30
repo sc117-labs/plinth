@@ -283,6 +283,9 @@ pub async fn export(app: &Arc<App>, include_engine_log: bool) -> Result<Value, S
     if let Some(t) = super::feedback::token() {
         track_secret(&t);
     }
+    if let Some(t) = plinth_runtime::github_token::resolve().token() {
+        track_secret(t);
+    }
     track_secrets(&app.settings());
     // Register the credential for value redaction even before Settings has been opened.
     let _ = super::byok::current();
@@ -437,6 +440,20 @@ mod tests {
             assert!(!r.contains(leak), "{leak} leaked: {r}");
         }
         assert!(r.contains("<hf-token>") && r.contains("<github-token>") && r.contains("<api-key>"));
+    }
+
+    #[test]
+    fn the_optional_github_token_is_removed_by_value_whatever_its_shape() {
+        // A fake token with a shape the general patterns do not know: the value list is what removes it, as the
+        // desktop records it when the token is saved or exported.
+        let token = "SYNTH-GITHUB-TOKEN-762-0123456789abcdef";
+        track_secret(token);
+        let r = redact(&format!("calling /rate_limit with Authorization: Bearer {token} failed"));
+        assert!(!r.contains(token) && !r.contains("SYNTH-GITHUB-TOKEN"), "{r}");
+        // The usual GitHub shapes are caught by the patterns as well, even when not tracked.
+        for t in ["github_pat_FAKE_0123456789abcdefghij", "ghp_FAKE0123456789abcdefghij"] {
+            assert!(!redact(&format!("value {t} here")).contains(t));
+        }
     }
 
     #[test]

@@ -150,6 +150,9 @@ pub async fn get(app: &Arc<App>) -> Value {
     out.insert("api".into(), json!(s.api));
     out.insert("downloads".into(), json!(s.downloads));
     out.insert("proxy".into(), json!(s.proxy.clone().unwrap_or_default()));
+    // The GitHub token's status only: whether one is saved, which source is active and whether this system can
+    // save one. The value never leaves the credential store and is never part of this answer.
+    out.insert("github_token".into(), json!(plinth_runtime::github_token::status()));
     out.insert("token_set".into(), json!(s.hf_token.is_some()));
     out.insert("gateway_port".into(), json!(s.gateway_port));
     out.insert("language".into(), json!(s.language));
@@ -406,7 +409,7 @@ pub async fn set(app: &Arc<App>, patch: Value) -> Result<Value, String> {
             }
             "version" | "speed_limit_supported" | "max_new_bytes" => {}
             // Read-only or derived: ignore silently so the UI can send back what it got.
-            "token_set" | "modelscope_token_set" | "source_plan" | "library_root_chosen" | "library_roots" | "library_roots_info"
+            "token_set" | "modelscope_token_set" | "github_token" | "source_plan" | "library_root_chosen" | "library_roots" | "library_roots_info"
             | "library_move" | "telemetry" | "data_dir" | "data_dir_env" | "app_control" => {}
             _ => {
                 ui_patch.insert(k, v);

@@ -119,6 +119,10 @@ export const api = {
   deleteByok: (keyRef) => mutateByok('byok_delete', { keyRef }),
   settings: () => call('settings_get'),
   setSettings: (patch) => call('settings_set', { patch }),
+  // Settings → Network: the optional GitHub token for engine updates (saved only in Windows Credential Manager).
+  githubTokenSave: (token) => call('github_token_save', { token }),
+  githubTokenRemove: () => call('github_token_remove'),
+  githubTokenTest: () => call('github_token_test'),
   // The network check (0.1.8): probes every model/engine/update source and answers the rows and a suggested order.
   // `{ timeout_ms, groups }`: the first-run check asks for a short timeout, Settings for a longer one.
   networkDiagnose: (req = {}) => call('network_diagnose', req),

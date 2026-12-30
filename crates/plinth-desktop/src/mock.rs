@@ -247,6 +247,12 @@ impl Mock {
             "network_source": "default",
             "source_plan": [{"kind": "huggingface", "endpoint": "https://hf-mirror.com"}, {"kind": "huggingface", "endpoint": "https://huggingface.co"}],
             "proxy": "",
+            "github_token": {
+                "saved": false,
+                "source": "anonymous",
+                "can_save": true,
+                "token_page": "https://github.com/settings/personal-access-tokens/new"
+            },
             "token_set": false,
             "modelscope_token_set": false,
             "gateway_port": 17870,
