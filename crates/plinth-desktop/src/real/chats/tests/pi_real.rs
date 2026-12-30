@@ -299,7 +299,9 @@ async fn send_real_tool_call(server: &Server, path: &str, call_id: &str) {
     }).unwrap_or_default();
     assert!(tools.iter().any(|n| n == "read") && tools.iter().any(|n| n == "ls"), "Pi offered its enabled tools: {tools:?}");
     assert!(tools.iter().any(|n| n == "write") && tools.iter().any(|n| n == "edit"), "ask-every-time mode offers write and edit: {tools:?}");
-    assert!(!tools.iter().any(|n| matches!(n.as_str(), "bash" | "grep" | "find")), "commands and search helpers stay off: {tools:?}");
+    let shell_tool = super::super::pi::shell::tool_name();
+    assert!(tools.iter().any(|n| n == shell_tool), "the command tool names the actual shell: {tools:?}");
+    assert!(!tools.iter().any(|n| matches!(n.as_str(), "grep" | "find")), "search helpers stay off: {tools:?}");
     let args = serde_json::to_string(&json!({ "path": path })).unwrap();
     conn.begin().await;
     conn.say(json!({ "role": "assistant", "content": "" })).await;
@@ -314,7 +316,9 @@ async fn send_real_tool_call_named(server: &Server, tool: &str, args: &Value, ca
     }).unwrap_or_default();
     assert!(tools.iter().any(|n| n == tool), "Pi offered its enabled tool {tool}: {tools:?}");
     assert!(tools.iter().any(|n| n == "write") && tools.iter().any(|n| n == "edit"), "ask-every-time mode offers write and edit: {tools:?}");
-    assert!(!tools.iter().any(|n| matches!(n.as_str(), "bash" | "grep" | "find")), "commands and search helpers stay off: {tools:?}");
+    let shell_tool = super::super::pi::shell::tool_name();
+    assert!(tools.iter().any(|n| n == shell_tool), "the command tool names the actual shell: {tools:?}");
+    assert!(!tools.iter().any(|n| matches!(n.as_str(), "grep" | "find")), "search helpers stay off: {tools:?}");
     let arguments = serde_json::to_string(args).unwrap();
     conn.begin().await;
     conn.say(json!({ "role": "assistant", "content": "" })).await;
@@ -772,6 +776,133 @@ async fn real_pi_v1_12_small_cpu_model_reads_one_file_through_the_gate() {
 }
 
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs official pi.exe (PLINTH_PI_EXE); the model side is a local fixed loopback server"]
+async fn real_pi_v1_12_shell_execute_deny_stop_with_fixed_model() {
+    let exe = PathBuf::from(std::env::var("PLINTH_PI_EXE").expect("PLINTH_PI_EXE"));
+    assert!(exe.is_file(), "missing real pi.exe at {exe:?}");
+    let shell_tool = super::super::pi::shell::tool_name();
+    let rig = rig_with(|app| app.instance.lock().unwrap().ctx = 8192);
+    rig.app.chats.set_pi_executable(exe);
+    let ws = rig.dir.path().join("real-shell-ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let mut rig = rig;
+
+    // 1. Execute: full command/cwd in the dialog, no remember, allowed once -> real PowerShell/bash output and exit code.
+    let model = Server::new().await;
+    point_real_model(&rig, &model, "real-shell-exec").await;
+    let (id, version) = make_real_pi_conversation(&rig, &ws).await;
+    #[cfg(windows)]
+    let echo_command = "Write-Output 'REAL_SHELL_OK42'";
+    #[cfg(not(windows))]
+    let echo_command = "echo REAL_SHELL_OK42";
+    let args = json!({ "command": echo_command, "timeout": 30 });
+    let task = tokio::spawn({
+        let args = args.clone();
+        async move {
+            answer_props(&model).await;
+            send_real_tool_call_named(&model, shell_tool, &args, "call_real_shell_exec").await;
+            send_real_final_after_tool_named(&model, shell_tool).await;
+        }
+    });
+    let t = rig.send(id, None, version, "Run the command with the shell tool.").await;
+    let awaiting = wait_real_tool(&mut rig, "awaiting").await;
+    let call = &awaiting["call"];
+    assert_eq!(call["server"].as_str(), Some("shell"), "{call}");
+    assert_eq!(call["tool"], json!(shell_tool), "{call}");
+    assert_eq!(call["can_remember"], false, "commands never offer remember: {call}");
+    assert_eq!(call["shell"]["command"], json!(echo_command), "{call}");
+    assert_eq!(call["shell"]["cwd"], json!(ws.to_string_lossy()), "{call}");
+    assert!(call["arguments"].as_str().unwrap().contains("REAL_SHELL_OK42"));
+    let request = t["request"].as_str().unwrap().to_string();
+    cmds::decide(&rig.app, DecideReq { id, request, seq: call["seq"].as_i64().unwrap(), allow: true, remember: true }).unwrap();
+    let done = tokio::time::timeout(Duration::from_secs(120), rig.done(&t["request"])).await.expect("real shell turn finishes");
+    task.await.unwrap();
+    assert_eq!((&done["status"], &done["error"]), (&json!("done"), &Value::Null), "{done}");
+    let reply = rig.thread(id).await.pop().unwrap();
+    assert!(reply["content"].as_str().unwrap().contains("FINAL:"), "{reply}");
+    assert!(reply["tools"][0]["result"].as_str().unwrap().contains("REAL_SHELL_OK42"), "{reply}");
+    assert!(reply["tools"][0]["result"].as_str().unwrap().contains("exit code: 0"), "{reply}");
+    assert_eq!(reply["tools"][0]["shell"]["exit_code"], 0, "{reply}");
+    assert_eq!(cmds::get(&rig.app, id).await.unwrap()["grants"], json!([]), "even remember=true is ignored for commands");
+
+    // 2. Deny: no file is created.
+    let model = Server::new().await;
+    point_real_model(&rig, &model, "real-shell-deny").await;
+    let (id, version) = make_real_pi_conversation(&rig, &ws).await;
+    #[cfg(windows)]
+    let deny_command = "Set-Content -Path denied-real.txt -Value NOPE";
+    #[cfg(not(windows))]
+    let deny_command = "echo NOPE > denied-real.txt";
+    let args = json!({ "command": deny_command });
+    let task = tokio::spawn({
+        let args = args.clone();
+        async move {
+            answer_props(&model).await;
+            send_real_tool_call_named(&model, shell_tool, &args, "call_real_shell_deny").await;
+        }
+    });
+    let t = rig.send(id, None, version, "Run the denied command.").await;
+    let awaiting = wait_real_tool(&mut rig, "awaiting").await;
+    let call = &awaiting["call"];
+    assert_eq!(call["tool"], json!(shell_tool), "{call}");
+    let request = t["request"].as_str().unwrap().to_string();
+    cmds::decide(&rig.app, DecideReq { id, request, seq: call["seq"].as_i64().unwrap(), allow: false, remember: false }).unwrap();
+    let done = tokio::time::timeout(Duration::from_secs(120), rig.done(&t["request"])).await.expect("denied shell settles");
+    task.await.unwrap();
+    assert_eq!(done["error"], Value::Null, "denial is not an internal failure: {done}");
+    assert!(!ws.join("denied-real.txt").exists(), "the denied command did not run");
+    let reply = rig.thread(id).await.pop().unwrap();
+    assert_eq!(reply["tools"][0]["status"], "denied", "{reply}");
+
+    // 3. Stop: allowed command runs, then stop kills its process tree and records stopped.
+    let model = Server::new().await;
+    point_real_model(&rig, &model, "real-shell-stop").await;
+    let (id, version) = make_real_pi_conversation(&rig, &ws).await;
+    #[cfg(windows)]
+    let sleep_command = "$psi = New-Object System.Diagnostics.ProcessStartInfo; $psi.FileName = 'powershell.exe'; $psi.Arguments = '-NoProfile -Command \"Start-Sleep -Seconds 60\"'; $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $p = [System.Diagnostics.Process]::Start($psi); Set-Content -Path shell-child.pid -Value $p.Id; Set-Content -Path shell-parent.pid -Value $PID; Start-Sleep -Seconds 60";
+    #[cfg(not(windows))]
+    let sleep_command = "bash -c 'sleep 60 & echo $! > shell-child.pid; echo $$ > shell-parent.pid; wait'";
+    let args = json!({ "command": sleep_command });
+    let task = tokio::spawn({
+        let args = args.clone();
+        async move {
+            answer_props(&model).await;
+            send_real_tool_call_named(&model, shell_tool, &args, "call_real_shell_stop").await;
+        }
+    });
+    let t = rig.send(id, None, version, "Run the long command.").await;
+    let awaiting = wait_real_tool(&mut rig, "awaiting").await;
+    let call = &awaiting["call"];
+    assert_eq!(call["tool"], json!(shell_tool), "{call}");
+    let request = t["request"].as_str().unwrap().to_string();
+    cmds::decide(&rig.app, DecideReq { id, request: request.clone(), seq: call["seq"].as_i64().unwrap(), allow: true, remember: false }).unwrap();
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !(ws.join("shell-child.pid").exists() && ws.join("shell-parent.pid").exists()) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the running command wrote its pids");
+    let child_pid: u32 = std::fs::read_to_string(ws.join("shell-child.pid")).unwrap().trim().parse().expect("child pid");
+    let parent_pid: u32 = std::fs::read_to_string(ws.join("shell-parent.pid")).unwrap().trim().parse().expect("parent pid");
+    assert!(rig.app.chats.stop(&request));
+    let done = tokio::time::timeout(Duration::from_secs(20), rig.done(&t["request"])).await.expect("stopped shell settles");
+    task.await.unwrap();
+    assert_eq!((&done["status"], &done["cancelled"]), (&json!("stopped"), &json!(true)), "{done}");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !process_gone(child_pid) || !process_gone(parent_pid) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the stopped command's whole process tree is gone");
+    let reply = rig.thread(id).await.pop().unwrap();
+    assert_eq!(reply["tools"][0]["status"], "stopped", "{reply}");
+    assert_eq!(reply["tools"][0]["shell"]["stopped"], true, "{reply}");
+    rig.app.chats.close(Leaving::Quit).await;
+}
+
 /// One small-model turn that answers any write/edit confirmation through `allow` and returns the finish event plus the
 /// first write/edit call that asked. Read/ls calls inside the workspace are auto-allowed by the extension.
 async fn small_model_file_turn(rig: &mut Rig, id: ConversationId, version: i64, prompt: &str, allow: bool) -> (Value, Option<Value>) {
@@ -921,6 +1052,161 @@ async fn real_pi_v1_12_small_cpu_model_write_deny_outside_and_undo() {
     let result = cmds::undo_pi_changes(&rig.app, UndoPiReq { id, reply }).await.unwrap();
     assert_eq!(result["ok"], true, "{result}");
     assert_eq!(std::fs::read_to_string(&outside).unwrap(), "OUT_OLD\n");
+    rig.app.chats.close(Leaving::Quit).await;
+    gw.shutdown().await;
+    cleanup_llama(llama_job, &mut llama_child);
+}
+
+async fn small_model_shell_turn(rig: &mut Rig, id: ConversationId, version: i64, prompt: &str, allow: bool, stop_when_running: bool) -> (Value, Option<Value>) {
+    let shell_tool = super::super::pi::shell::tool_name();
+    let t = rig.send(id, None, version, prompt).await;
+    let request = t["request"].as_str().unwrap().to_string();
+    let mut asked = None;
+    let mut stopped = false;
+    let done = loop {
+        let (name, v) = rig.event().await;
+        if name == "chat://tool" {
+            let status = v["call"]["status"].as_str().unwrap_or("");
+            if status == "awaiting" {
+                let tool = v["call"]["tool"].as_str().unwrap_or("");
+                if tool == shell_tool {
+                    asked = Some(v["call"].clone());
+                }
+                let _ = cmds::decide(&rig.app, DecideReq { id, request: request.clone(), seq: v["call"]["seq"].as_i64().unwrap(), allow, remember: false });
+            } else if status == "running" && stop_when_running && !stopped {
+                stopped = true;
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                let _ = rig.app.chats.stop(&request);
+            }
+        }
+        if name == "chat://delta" && v["id"] == t["request"] && v["done"] == true {
+            break v;
+        }
+    };
+    (done, asked)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs official pi.exe + a real CPU llama-server + model (PLINTH_PI_EXE, PLINTH_PI_MODEL, PLINTH_LLAMA_SERVER)"]
+async fn real_pi_v1_12_small_cpu_model_shell_execute_deny_stop() {
+    let exe = PathBuf::from(std::env::var("PLINTH_PI_EXE").expect("PLINTH_PI_EXE"));
+    let model_path = PathBuf::from(std::env::var("PLINTH_PI_MODEL").expect("PLINTH_PI_MODEL"));
+    let llama = PathBuf::from(std::env::var("PLINTH_LLAMA_SERVER").expect("PLINTH_LLAMA_SERVER"));
+    assert!(exe.is_file() && model_path.is_file() && llama.is_file());
+    let shell_tool = super::super::pi::shell::tool_name();
+    let port = free_port();
+    let mut cmd = Command::new(&llama);
+    cmd.args([
+        "-m", model_path.to_string_lossy().as_ref(),
+        "--host", "127.0.0.1",
+        "--port", &port.to_string(),
+        "--alias", "m",
+        "-c", "8192",
+        "-t", "4",
+        "-ngl", "0",
+        "--no-webui",
+        "--chat-template-kwargs", "{\"enable_thinking\":false}",
+    ]);
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    let llama_job = Arc::new(JobObject::new().unwrap());
+    let mut llama_child = llama_job.spawn(&mut cmd, 0x0800_0000).expect("llama-server starts");
+    let cleanup_llama = |job: Arc<JobObject>, child: &mut std::process::Child| {
+        let _ = job.terminate();
+        let _ = child.wait();
+    };
+    let rig = rig_with(|app| app.instance.lock().unwrap().ctx = 8192);
+    let health_client = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(2)).build().unwrap();
+    let ready = tokio::time::timeout(Duration::from_secs(120), async {
+        loop {
+            if let Ok(r) = health_client.get(format!("http://127.0.0.1:{port}/health")).send().await {
+                if r.status().is_success() && r.json::<Value>().await.is_ok_and(|v| v["status"] == "ok") {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+    })
+    .await;
+    if ready.is_err() {
+        cleanup_llama(llama_job, &mut llama_child);
+        panic!("llama-server did not become healthy on port {port}");
+    }
+    let token = crate::real::hub::local_token().expect("local token in tests");
+    let gw = Gateway::start(GatewayConfig { listen: "127.0.0.1:0".parse().unwrap(), local_token: Some(token), ..Default::default() }).await.expect("gateway starts");
+    gw.set_backend(Some(ActiveBackend { port, alias: "m".into(), native_messages: false, engine: Some(EngineId::LlamaCpp) }));
+    let mut rig = rig;
+    *rig.app.gateway_addr.lock().unwrap() = gw.addr().to_string();
+    *rig.app.instance.lock().unwrap() = crate::real::state::Instance {
+        state: "running",
+        name: "CPU model".into(),
+        repo: "local/pi".into(),
+        file: "model.gguf".into(),
+        alias: "m".into(),
+        engine: "llama_cpp".into(),
+        ctx: 8192,
+        port,
+        pid: llama_child.id(),
+        instance_id: "real-pi-small-shell".into(),
+        ..crate::real::state::Instance::stopped()
+    };
+    rig.app.chats.set_pi_executable(exe);
+    let ws = rig.dir.path().join("small-shell-ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let settings = Own {
+        system_prompt: Some(format!("You can run shell commands with the {shell_tool} tool. When the user asks to run a command, call {shell_tool} with the exact command. Do not use any other tool. Reply briefly after the tool returns.")),
+        params: Some(Params { max_tokens: NonZeroU32::new(512), thinking: Some(false), temperature: Some(0.0), ..Params::default() }),
+        assistant: None,
+        mode: ChatMode::Pi,
+        workspace: Some(ws.to_string_lossy().into_owned()),
+        pi_tools: None,
+        pi_permission: Default::default(),
+    };
+    let c = cmds::create(&rig.app, CreateReq { title: "small-shell".into(), target: Some(Pick::Local {}), temporary: false, settings: Some(settings), tools: None }).await.unwrap();
+    let id = ConversationId(c["id"].as_i64().unwrap());
+    let mut version = c["version"].as_i64().unwrap();
+
+    // 1. Execute.
+    #[cfg(windows)]
+    let exec_line = "Write-Output SHELL_OK123";
+    #[cfg(not(windows))]
+    let exec_line = "echo SHELL_OK123";
+    let prompt = format!("Use the {shell_tool} tool to run this exact command: {exec_line}");
+    let (done, asked) = small_model_shell_turn(&mut rig, id, version, &prompt, true, false).await;
+    eprintln!("small shell exec: status={} asked={:?} reply={:?}", done["status"], asked.as_ref().map(|c| c["arguments"].clone()), rig.thread(id).await.last().unwrap()["content"]);
+    assert_eq!(done["error"], Value::Null, "{done}");
+    assert!(asked.is_some(), "the small model asked to run a command");
+    assert_eq!(asked.as_ref().unwrap()["tool"], json!(shell_tool), "{asked:?}");
+    let reply = rig.thread(id).await.pop().unwrap();
+    let result = reply["tools"][0]["result"].as_str().unwrap_or("");
+    assert!(result.contains("SHELL_OK123"), "the real shell output reached the model/card: {result:?}");
+    assert!(result.contains("exit code: 0"), "{result:?}");
+    version = done["version"].as_i64().unwrap();
+
+    // 2. Deny: the command must not create the file.
+    #[cfg(windows)]
+    let deny_line = "Set-Content -Path denied-shell.txt -Value NOPE";
+    #[cfg(not(windows))]
+    let deny_line = "echo NOPE > denied-shell.txt";
+    let prompt = format!("Use the {shell_tool} tool to run this exact command: {deny_line}");
+    let (done, asked) = small_model_shell_turn(&mut rig, id, version, &prompt, false, false).await;
+    eprintln!("small shell deny: status={} asked={:?}", done["status"], asked.as_ref().map(|c| c["arguments"].clone()));
+    assert_eq!(done["error"], Value::Null, "{done}");
+    assert!(asked.is_some(), "the small model asked to run the denied command");
+    assert!(!ws.join("denied-shell.txt").exists(), "the denied command did not create the file");
+    version = done["version"].as_i64().unwrap();
+
+    // 3. Stop: run a long command, stop the turn and ensure it ends stopped.
+    #[cfg(windows)]
+    let stop_line = "Start-Sleep -Seconds 60";
+    #[cfg(not(windows))]
+    let stop_line = "sleep 60";
+    let prompt = format!("Use the {shell_tool} tool to run this exact command: {stop_line}");
+    let (done, asked) = small_model_shell_turn(&mut rig, id, version, &prompt, true, true).await;
+    eprintln!("small shell stop: status={} asked={:?}", done["status"], asked.as_ref().map(|c| c["arguments"].clone()));
+    assert!(asked.is_some(), "the small model asked to run the long command");
+    assert_eq!((&done["status"], &done["cancelled"]), (&json!("stopped"), &json!(true)), "{done}");
+    let reply = rig.thread(id).await.pop().unwrap();
+    assert_eq!(reply["tools"][0]["status"], "stopped", "{reply}");
     rig.app.chats.close(Leaving::Quit).await;
     gw.shutdown().await;
     cleanup_llama(llama_job, &mut llama_child);

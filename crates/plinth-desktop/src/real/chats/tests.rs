@@ -9,6 +9,7 @@ mod pi;
 mod pi_real;
 mod pi_tools;
 mod pi_write;
+mod pi_shell;
 mod tls;
 mod tools;
 mod history;

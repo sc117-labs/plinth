@@ -13,17 +13,21 @@ use super::{
         Decision, DecisionSlot, Page,
     },
     changes::{self, ChangeError, Preview, TargetInfo},
-    session, PiProcess, PiRuntime,
+    session, shell, PiProcess, PiRuntime,
 };
 use plinth_chatstore::{
     ChatStore, ConversationId, Error, Finish, MessageId, MessageRound, ReasoningField, RequestPath, Role, Status, Target, TargetKind, ToolCall,
     ToolStatus, TurnOp, TurnRequest,
 };
 use plinth_core::msg::{Code, Coded};
+use plinth_engines::job::JobObject;
 use serde_json::{json, Value};
 use std::{
     collections::HashMap,
-    sync::Arc,
+    sync::{
+        atomic::{AtomicBool, AtomicU32},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 use tokio::sync::{oneshot, watch};
@@ -145,13 +149,17 @@ async fn run(
             return;
         }
     };
-    let (runtime, process, generation, workspace) = (prepared.runtime, prepared.process, prepared.generation, prepared.workspace);
+    let (runtime, process, generation, workspace, shell_spec) = (prepared.runtime, prepared.process, prepared.generation, prepared.workspace, prepared.shell);
     let pi_destination = changes::workspace_destination(&workspace);
     let confirm_timeout = app.chats.pi.confirm_timeout();
+    let shell_registry = app.chats.pi.shells();
+    let shell_tool = shell::tool_name();
+    let mut approved_shells: HashMap<String, shell::ApprovedShell> = HashMap::new();
     let mut events = process.events.lock().await;
 
     if *stop.borrow() {
         drop(events);
+        shell_registry.cancel_conversation(conversation);
         stop_tree(&runtime, &process, generation).await;
         finish_turn(&page, &store, &mut held, reply, &target, &request, conversation, started, Status::Stopped, None, String::new(), String::new(), None, None).await;
         return;
@@ -170,12 +178,14 @@ async fn run(
     match sent {
         None => {
             drop(events);
+            shell_registry.cancel_conversation(conversation);
             stop_tree(&runtime, &process, generation).await;
             finish_turn(&page, &store, &mut held, reply, &target, &request, conversation, started, Status::Stopped, None, String::new(), String::new(), None, None).await;
             return;
         }
         Some(Err(_)) => {
             drop(events);
+            shell_registry.cancel_conversation(conversation);
             stop_tree(&runtime, &process, generation).await;
             finish_turn(&page, &store, &mut held, reply, &target, &request, conversation, started, Status::Failed, Some(Coded::new(Code::PiFailed)), String::new(), String::new(), None, None).await;
             return;
@@ -206,6 +216,8 @@ async fn run(
         if !stopping && *stop.borrow() {
             stopping = true;
             stop_deadline = Some(Instant::now() + stop_grace);
+            approved_shells.clear();
+            shell_registry.cancel_conversation(conversation);
             settle_tools(&mut tool_rows, ToolStatus::Stopped, None, &store, reply, &page, &request, conversation, changes).await;
             let _ = tokio::time::timeout(Duration::from_millis(500), begin_stop(&process, &prompt_id)).await;
         }
@@ -232,6 +244,7 @@ async fn run(
             Next::Stop => continue,
             Next::Deadline => {
                 // The abort did not settle inside the grace period: kill the whole tree now.
+                shell_registry.cancel_conversation(conversation);
                 settle_tools(&mut tool_rows, ToolStatus::Stopped, None, &store, reply, &page, &request, conversation, changes).await;
                 drop(events);
                 stop_tree(&runtime, &process, generation).await;
@@ -332,6 +345,7 @@ async fn run(
                         continue;
                     }
                     let is_change = tool_name == "write" || tool_name == "edit";
+                    let is_shell = tool_name == shell_tool;
                     let host_writes = payload["hostWrites"].as_bool().unwrap_or(false);
                     // Remote (UNC/device) read/ls calls never auto-allow and never offer a remembered grant; the raw
                     // path check is only a lexical fallback and never touches the filesystem before the dialog.
@@ -339,6 +353,28 @@ async fn run(
                         || (!is_change && input.get("path").and_then(Value::as_str).is_some_and(changes::is_remote_or_device));
                     let mut remember_allowed = !remote;
                     let mut previewed: Option<(TargetInfo, String, bool, bool)> = None;
+                    let mut shell_request: Option<shell::ApprovedShell> = None;
+                    if is_shell {
+                        // Commands always ask and can never be remembered, even if another caller asks to remember.
+                        remember_allowed = false;
+                        let built_request = if tools.iter().any(|t| t == &tool_name) {
+                            shell::prepare_request(&input, &workspace, &pi_destination)
+                        } else {
+                            Err("Command tool is not enabled in this conversation; nothing was run.".to_string())
+                        };
+                        match built_request {
+                            Ok(req) => {
+                                let req = shell::ApprovedShell::new(raw_call.clone(), req.command, req.timeout_secs, req.destination);
+                                set_shell_extra(&store, reply, &mut row, &workspace, shell_tool, &req, false).await;
+                                shell_request = Some(req);
+                            }
+                            Err(reason) => {
+                                fail_tool_preflight(changes, &store, &page, &request, conversation, reply, &mut row, &mut tool_rows, &key, &mut custom_fail, reason).await;
+                                answer_confirm(&process, id, false).await;
+                                continue;
+                            }
+                        }
+                    }
                     if is_change {
                         let allowed = tools.iter().any(|t| t == &tool_name);
                         let built = if allowed {
@@ -369,7 +405,7 @@ async fn run(
                             }
                         }
                     }
-                    let auto_allowed = !remote && app.chats.granted(conversation, &row.server, &row.tool, &pi_destination) && (!is_change || remember_allowed);
+                    let auto_allowed = !remote && !is_shell && app.chats.granted(conversation, &row.server, &row.tool, &pi_destination) && (!is_change || remember_allowed);
                     if auto_allowed {
                         if let Some((target, diff, new_file, host_writes)) = previewed.clone() {
                             match allow_change(changes, conversation, reply, &row, &tool_name, &input, &workspace, &target, new_file, &diff, host_writes) {
@@ -423,6 +459,25 @@ async fn run(
                     app.chats.drop_decision(&request, row.seq);
                     match outcome {
                         ConfirmWait::Answer(Some(Decision { allow: true, remember })) => {
+                            if is_shell {
+                                match shell_request.as_ref() {
+                                    Some(req) => match shell::validate_workspace(&workspace, &req.destination) {
+                                        Ok(_) => {
+                                            approved_shells.insert(raw_call.clone(), req.clone());
+                                        }
+                                        Err(reason) => {
+                                            fail_tool_preflight(changes, &store, &page, &request, conversation, reply, &mut row, &mut tool_rows, &key, &mut custom_fail, reason).await;
+                                            answer_confirm(&process, id, false).await;
+                                            continue;
+                                        }
+                                    },
+                                    None => {
+                                        fail_tool_preflight(changes, &store, &page, &request, conversation, reply, &mut row, &mut tool_rows, &key, &mut custom_fail, "The command request was lost; nothing was run.".to_string()).await;
+                                        answer_confirm(&process, id, false).await;
+                                        continue;
+                                    }
+                                }
+                            }
                             if let Some((target, diff, new_file, host_writes)) = previewed.clone() {
                                 match allow_change(changes, conversation, reply, &row, &tool_name, &input, &workspace, &target, new_file, &diff, host_writes) {
                                     Ok(evicted) => {
@@ -438,7 +493,7 @@ async fn run(
                                         continue;
                                     }
                                 }
-                            } else if remember && remember_allowed {
+                            } else if remember && remember_allowed && !is_shell {
                                 app.chats.remember_grant(conversation, &row.server, &row.tool, &pi_destination);
                             }
                             row.status = ToolStatus::Running;
@@ -485,7 +540,89 @@ async fn run(
                     continue;
                 }
                 let answer = match method {
-                    "select" | "input" | "editor" => json!({ "type": "extension_ui_response", "id": id, "cancelled": true }),
+                    "select" | "editor" => json!({ "type": "extension_ui_response", "id": id, "cancelled": true }),
+                    "input" if value["title"].as_str() == Some(shell::RUN_TITLE) => {
+                        let raw = value["placeholder"].as_str().unwrap_or("");
+                        let parsed: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
+                        let call_id = parsed["toolCallId"].as_str().unwrap_or("").to_string();
+                        let command = parsed["command"].as_str().unwrap_or("").to_string();
+                        let timeout_arg = parsed.get("timeout").cloned().unwrap_or(Value::Null);
+                        let approved = approved_shells.remove(&call_id);
+                        let mut failure: Option<String> = None;
+                        let mut run: Option<shell::ApprovedShell> = None;
+                        match approved {
+                            None => failure = Some("This command was not approved in this conversation; nothing was run.".to_string()),
+                            Some(req) => {
+                                if stopping || *stop.borrow() {
+                                    failure = Some("The turn was stopped before the command ran.".to_string());
+                                } else if req.call_id != call_id || req.command != command {
+                                    failure = Some("The command input did not match what was approved; nothing was run.".to_string());
+                                } else {
+                                    match shell::normalize_timeout(&json!({ "timeout": timeout_arg })) {
+                                        Ok(secs) if secs == req.timeout_secs => {
+                                            match shell::validate_workspace(&workspace, &req.destination) {
+                                                Ok(_) => run = Some(req),
+                                                Err(reason) => failure = Some(reason),
+                                            }
+                                        }
+                                        Ok(_) => failure = Some("The timeout did not match what was approved; nothing was run.".to_string()),
+                                        Err(_) => failure = Some("Invalid timeout; nothing was run.".to_string()),
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(reason) = failure {
+                            let result = shell::ShellResult::failure(&shell_spec, &command, &workspace.to_string_lossy(), shell::DEFAULT_TIMEOUT_SECS, reason);
+                            let response = json!({ "type": "extension_ui_response", "id": id, "value": result.to_json_string() });
+                            let _ = tokio::time::timeout(Duration::from_millis(500), process.send(response)).await;
+                            continue;
+                        }
+                        let Some(req) = run else { continue };
+                        let job = match JobObject::new() {
+                            Ok(job) => Arc::new(job),
+                            Err(_) => {
+                                let result = shell::ShellResult::failure(&shell_spec, &command, &workspace.to_string_lossy(), req.timeout_secs, "The command process tree could not be created; nothing was run.".to_string());
+                                let response = json!({ "type": "extension_ui_response", "id": id, "value": result.to_json_string() });
+                                let _ = tokio::time::timeout(Duration::from_millis(500), process.send(response)).await;
+                                continue;
+                            }
+                        };
+                        let cancel = Arc::new(AtomicBool::new(false));
+                        let root_pid = Arc::new(AtomicU32::new(0));
+                        let run_id = shell_registry.register(conversation, job.clone(), cancel.clone(), root_pid.clone());
+                        if let Some(row) = tool_rows.get_mut(&call_id) {
+                            set_shell_started(&store, reply, row, &req, &workspace, shell_tool).await;
+                        }
+                        let spec = shell_spec.clone();
+                        let fallback_spec = shell_spec.clone();
+                        let ws = workspace.clone();
+                        let fallback_cwd = workspace.to_string_lossy().into_owned();
+                        let fallback_command = command.clone();
+                        let proc = process.clone();
+                        let id_for_task = id.clone();
+                        let registry_for_task = shell_registry.clone();
+                        let timeout_secs = req.timeout_secs;
+                        tokio::spawn(async move {
+                            let result = tokio::task::spawn_blocking(move || {
+                                shell::execute(&spec, job, cancel, root_pid, &ws, &req.command, req.timeout_secs)
+                            })
+                            .await
+                            .unwrap_or_else(|_| {
+                                shell::ShellResult::failure(
+                                    &fallback_spec,
+                                    &fallback_command,
+                                    &fallback_cwd,
+                                    timeout_secs,
+                                    "The command task stopped unexpectedly.".to_string(),
+                                )
+                            });
+                            registry_for_task.unregister(run_id);
+                            let response = json!({ "type": "extension_ui_response", "id": id_for_task, "value": result.to_json_string() });
+                            let _ = tokio::time::timeout(Duration::from_millis(500), proc.send(response)).await;
+                        });
+                        continue;
+                    }
+                    "input" => json!({ "type": "extension_ui_response", "id": id, "cancelled": true }),
                     _ => continue,
                 };
                 let _ = tokio::time::timeout(Duration::from_millis(500), process.send(answer)).await;
@@ -533,14 +670,23 @@ async fn run(
                     if row.server == "file" && (row.tool == "write" || row.tool == "edit") {
                         changes.finish(conversation, reply, row.seq);
                     }
+                    if row.server == "shell" {
+                        shell::merge_result_details(&mut row, &value["result"]);
+                        if let Some(extra) = row.extra.clone() {
+                            update_tool_extra(&store, reply, row.seq, &extra).await;
+                        }
+                    }
                     let is_error = value["isError"].as_bool().unwrap_or(false);
                     row.status = if is_error { ToolStatus::Failed } else { ToolStatus::Done };
-                    row.result = tool_result_text(&value["result"]).map(cap_tool_result);
+                    let text = tool_result_text(&value["result"]);
+                    row.result = text.map(|t| cap_tool_result(t, row.server == "shell"));
                     row.is_error = is_error;
                     row.ms = value["durationMs"].as_u64().map(|n| n.min(i64::MAX as u64) as i64);
                     update_tool_row(&store, reply, &row).await;
-                    if let Some(extra) = tool_result_extra(&value["result"]) {
-                        update_tool_extra(&store, reply, row.seq, &extra).await;
+                    if row.server != "shell" {
+                        if let Some(extra) = tool_result_extra(&value["result"]) {
+                            update_tool_extra(&store, reply, row.seq, &extra).await;
+                        }
                     }
                     emit_tool(changes, &page, &request, conversation, reply, &row);
                 }
@@ -693,6 +839,8 @@ async fn run(
     };
 
     let active_end = if stopped || status == Status::Stopped { ToolStatus::Stopped } else { ToolStatus::Interrupted };
+    shell_registry.cancel_conversation(conversation);
+    approved_shells.clear();
     settle_tools(&mut tool_rows, active_end, None, &store, reply, &page, &request, conversation, changes).await;
 
     drop(events);
@@ -776,6 +924,8 @@ fn make_tool_row(seq: i64, round: i64, at: i64, raw_call_id: String, raw_tool: &
     let call_id = tools::legal_label(&raw_call_id, &format!("call_{}_{}", reply.0, seq));
     let (server, tool) = if matches!(raw_tool, "read" | "ls" | "write" | "edit") {
         ("file".to_string(), raw_tool.to_string())
+    } else if raw_tool == shell::tool_name() {
+        ("shell".to_string(), raw_tool.to_string())
     } else {
         ("unknown".to_string(), tools::legal_label(raw_tool, "unknown"))
     };
@@ -865,6 +1015,79 @@ fn emit_evicted(page: &Page, notices: &[changes::EvictedNotice]) {
     }
 }
 
+/// Marks a shell command call as failed before it was executed (invalid input, UNC/changed folder, or a stopped turn).
+#[allow(clippy::too_many_arguments)]
+async fn fail_tool_preflight(
+    changes: &changes::Changes,
+    store: &Arc<ChatStore>,
+    page: &Page,
+    request: &str,
+    conversation: ConversationId,
+    reply: MessageId,
+    row: &mut ToolCall,
+    tool_rows: &mut HashMap<String, ToolCall>,
+    key: &str,
+    custom_fail: &mut HashMap<String, String>,
+    reason: String,
+) {
+    custom_fail.insert(key.to_string(), reason.clone());
+    if row.server == "shell" {
+        let mut extra = row.extra.clone().unwrap_or_else(|| json!({}));
+        if let Some(obj) = extra.as_object_mut() {
+            let entry = obj.entry("plinth_shell").or_insert_with(|| json!({}));
+            if let Some(map) = entry.as_object_mut() {
+                map.insert("error".into(), json!(reason));
+            }
+        }
+        row.extra = Some(extra.clone());
+        update_tool_extra(store, reply, row.seq, &extra).await;
+    }
+    row.status = ToolStatus::Failed;
+    row.result = Some(reason);
+    row.is_error = true;
+    row.ms = Some(0);
+    update_tool_row(store, reply, row).await;
+    emit_tool(changes, page, request, conversation, reply, row);
+    if let Some(slot) = tool_rows.get_mut(key) {
+        *slot = row.clone();
+    }
+}
+
+async fn set_shell_extra(
+    store: &Arc<ChatStore>,
+    reply: MessageId,
+    row: &mut ToolCall,
+    workspace: &std::path::Path,
+    shell_tool: &str,
+    req: &shell::ApprovedShell,
+    started: bool,
+) {
+    let mut extra = row.extra.clone().unwrap_or_else(|| json!({}));
+    let meta = json!({
+        "shell": shell_tool,
+        "command": req.command,
+        "cwd": workspace.to_string_lossy(),
+        "timeout_secs": req.timeout_secs,
+        "started": started,
+    });
+    if let Some(obj) = extra.as_object_mut() {
+        obj.insert("plinth_shell".into(), meta);
+    }
+    row.extra = Some(extra.clone());
+    update_tool_extra(store, reply, row.seq, &extra).await;
+}
+
+async fn set_shell_started(
+    store: &Arc<ChatStore>,
+    reply: MessageId,
+    row: &mut ToolCall,
+    req: &shell::ApprovedShell,
+    workspace: &std::path::Path,
+    shell_tool: &str,
+) {
+    set_shell_extra(store, reply, row, workspace, shell_tool, req, true).await;
+}
+
 /// Marks a write/edit as failed before it ever ran (invalid input, unsafe path or a snapshot that could not be saved).
 /// The reason stays in the tool card; Pi is answered "not allowed" so the file is left untouched.
 #[allow(clippy::too_many_arguments)]
@@ -945,15 +1168,18 @@ fn emit_tool(changes: &changes::Changes, page: &Page, request: &str, conversatio
 
 fn emit_tool_with(changes: &changes::Changes, page: &Page, request: &str, conversation: ConversationId, reply: MessageId, call: &ToolCall, extra: Option<Value>) {
     let mut value = serde_json::to_value(call).unwrap_or_else(|_| json!({}));
-    if let (Some(obj), Some(fields)) = (value.as_object_mut(), changes.call_fields(conversation, reply, call.seq).and_then(|v| v.as_object().cloned())) {
-        for (key, val) in fields {
-            obj.insert(key, val);
+    if let Some(obj) = value.as_object_mut() {
+        if let Some(fields) = changes.call_fields(conversation, reply, call.seq).and_then(|v| v.as_object().cloned()) {
+            for (key, val) in fields {
+                obj.insert(key, val);
+            }
         }
-    }
-    if let (Some(obj), Some(extra)) = (value.as_object_mut(), extra.and_then(|v| v.as_object().cloned())) {
-        for (key, val) in extra {
-            obj.insert(key, val);
+        if let Some(fields) = extra.and_then(|v| v.as_object().cloned()) {
+            for (key, val) in fields {
+                obj.insert(key, val);
+            }
         }
+        shell::merge_page_fields(obj, call);
     }
     (page.emit)("chat://tool", json!({ "id": request, "conversation": conversation, "reply": reply, "call": value }));
 }
@@ -977,11 +1203,27 @@ async fn settle_tools(
             row.result = result.map(str::to_string);
             row.is_error = matches!(status, ToolStatus::Failed);
             row.ms = if matches!(status, ToolStatus::Stopped | ToolStatus::Interrupted) { None } else { Some(0) };
+            if row.server == "shell" {
+                let mut extra = row.extra.clone().unwrap_or_else(|| json!({}));
+                if let Some(obj) = extra.as_object_mut() {
+                    let entry = obj.entry("plinth_shell").or_insert_with(|| json!({}));
+                    if let Some(map) = entry.as_object_mut() {
+                        map.insert("stopped".into(), json!(status == ToolStatus::Stopped));
+                        map.insert("interrupted".into(), json!(status == ToolStatus::Interrupted));
+                    }
+                }
+                row.extra = Some(extra);
+            }
             changed.push(row.clone());
         }
     }
     for row in changed {
         update_tool_row(store, reply, &row).await;
+        if row.server == "shell" {
+            if let Some(extra) = row.extra.clone() {
+                update_tool_extra(store, reply, row.seq, &extra).await;
+            }
+        }
         emit_tool(changes, page, request, conversation, reply, &row);
     }
 }
@@ -1056,12 +1298,14 @@ fn tool_result_text(result: &Value) -> Option<String> {
     result["text"].as_str().map(str::to_string)
 }
 
-fn cap_tool_result(text: String) -> String {
-    const MAX_TOOL_RESULT_BYTES: usize = 32 * 1024;
-    if text.len() <= MAX_TOOL_RESULT_BYTES {
+fn cap_tool_result(text: String, is_shell: bool) -> String {
+    // Shell results are already bounded by the host to the tail 2000 lines / 50 KB with a notice; keep that whole result
+    // on the card (the notice adds a little) instead of cutting it again to the head at 32 KB.
+    let max = if is_shell { 64 * 1024 } else { 32 * 1024 };
+    if text.len() <= max {
         return text;
     }
-    let mut end = MAX_TOOL_RESULT_BYTES;
+    let mut end = max;
     while end > 0 && !text.is_char_boundary(end) {
         end -= 1;
     }

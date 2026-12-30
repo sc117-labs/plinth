@@ -227,6 +227,19 @@ pub(super) async fn get(app: &App, id: ConversationId) -> Result<Value, Coded> {
         let grants = app.chats.grants(id);
         let pi_context_files = app.chats.pi_context_files(id);
         let pi_evicted = app.chats.changes.conversation_evicted(id);
+        let shell_fields: std::collections::HashMap<(i64, i64), Value> = messages
+            .iter()
+            .flat_map(|tm| {
+                let mid = tm.message.id.0;
+                tm.message.tools.iter().filter_map(move |t| {
+                    t.extra
+                        .as_ref()
+                        .and_then(|extra| extra.get("plinth_shell"))
+                        .filter(|v| v.is_object())
+                        .map(|v| ((mid, t.seq), v.clone()))
+                })
+            })
+            .collect();
         let mut messages = serde_json::to_value(&messages).unwrap_or_else(|_| json!([]));
         if let Some(list) = messages.as_array_mut() {
             for m in list {
@@ -243,6 +256,14 @@ pub(super) async fn get(app: &App, id: ConversationId) -> Result<Value, Coded> {
                             let obj = tool.as_object_mut().expect("a tool call is an object");
                             for (key, value) in extra {
                                 obj.insert(key, value);
+                            }
+                        }
+                        if let Some(obj) = tool.as_object_mut() {
+                            if obj.get("server").and_then(Value::as_str) == Some("shell") {
+                                obj.insert("can_remember".into(), json!(false));
+                            }
+                            if let Some(shell) = shell_fields.get(&(reply.0, seq)) {
+                                obj.insert("shell".into(), shell.clone());
                             }
                         }
                     }
@@ -379,7 +400,7 @@ pub(super) async fn set_settings(app: &App, id: ConversationId, settings: Value)
         }
         if let Some(ws) = own.workspace() {
             let path = Path::new(ws);
-            if !path.is_absolute() || !path.is_dir() {
+            if super::pi::shell::is_remote_workspace(ws) || !path.is_absolute() || !path.is_dir() {
                 return Err(Coded::new(Code::PiWorkspaceUnsupported).with("path", ws));
             }
         }

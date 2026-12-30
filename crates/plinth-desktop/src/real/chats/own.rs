@@ -78,8 +78,8 @@ impl ChatMode {
     }
 }
 
-/// How much Pi's file tools may do in a conversation. The default asks before every write or edit; read-only keeps
-/// only `read` and `ls`. This is a confirmation gate, not a sandbox.
+/// How much Pi's file tools may do in a conversation. The default asks before every write, edit or command; read-only
+/// keeps only `read` and `ls` and has no command tool. This is a confirmation gate, not a sandbox.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PiPermission {
@@ -100,7 +100,7 @@ impl PiPermission {
         }
         match self {
             PiPermission::ReadOnly => vec!["read", "ls"],
-            PiPermission::Ask => vec!["read", "ls", "write", "edit"],
+            PiPermission::Ask => vec!["read", "ls", "write", "edit", super::pi::shell::tool_name()],
         }
     }
 }

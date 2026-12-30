@@ -21,10 +21,20 @@ function readConfig() {
   try {
     const here = path.dirname(fileURLToPath(import.meta.url));
     const parsed = JSON.parse(fs.readFileSync(path.join(here, CONFIG_FILE), "utf8"));
-    const enabled = Array.isArray(parsed.enabled) ? parsed.enabled.filter((n) => n === "read" || n === "ls" || n === "write" || n === "edit") : [];
-    return { enabled, workspace: typeof parsed.workspace === "string" ? parsed.workspace : process.cwd() };
+    const shellRaw = parsed.shell && typeof parsed.shell === "object" && !Array.isArray(parsed.shell) ? parsed.shell : null;
+    const shellName = shellRaw && typeof shellRaw.name === "string" && /^(powershell|bash)$/.test(shellRaw.name) ? shellRaw.name : null;
+    const enabled = Array.isArray(parsed.enabled)
+      ? parsed.enabled.filter((n) => n === "read" || n === "ls" || n === "write" || n === "edit" || (shellName !== null && n === shellName))
+      : [];
+    let shell = null;
+    if (shellName !== null && shellRaw) {
+      const display = typeof shellRaw.display === "string" ? shellRaw.display.slice(0, 160) : shellName;
+      const description = typeof shellRaw.description === "string" ? shellRaw.description.slice(0, 4000) : `Run a command with ${shellName} in the conversation's working folder.`;
+      shell = { name: shellName, kind: typeof shellRaw.kind === "string" ? shellRaw.kind.slice(0, 40) : shellName, display, description };
+    }
+    return { enabled, workspace: typeof parsed.workspace === "string" ? parsed.workspace : process.cwd(), shell };
   } catch {
-    return { enabled: [], workspace: process.cwd() };
+    return { enabled: [], workspace: process.cwd(), shell: null };
   }
 }
 
@@ -287,6 +297,8 @@ export default function plinthPiTools(pi) {
 
   const block = (reason, terminate = true) => ({ block: true, reason, terminate });
   let writesOverridden = false;
+  let shellRegistered = false;
+  const shellTool = config.shell && enabled.has(config.shell.name) ? config.shell : null;
 
   pi.on("session_start", async (event, ctx) => reportContext(event, ctx));
   pi.on("before_agent_start", async (event, ctx) => reportContext(event, ctx));
@@ -365,8 +377,59 @@ export default function plinthPiTools(pi) {
       overrodeEdit = false;
     }
     // Only let the host perform the write when both built-in tools were really replaced; otherwise Pi's built-in tool
-    // would also touch the file.
+    // would also touch the file and the tool_call gate below blocks both write and edit.
     writesOverridden = overrodeWrite && overrodeEdit;
+  }
+
+  // The host runs commands, never this Pi process. This tool asks the host for confirmation and then asks the host
+  // through the RPC input channel to execute the approved command and return its bounded result; execute() has no local
+  // fallback. If registration fails, tool_call blocks the shell tool below.
+  if (shellTool && typeof pi.registerTool === "function") {
+    const shellSchema = {
+      type: "object",
+      properties: {
+        command: { type: "string", description: "Complete shell command to run in the conversation working folder" },
+        timeout: { type: "number", description: "Timeout in seconds (optional; default 120, maximum 600)" },
+      },
+      required: ["command"],
+      additionalProperties: false,
+    };
+    try {
+      pi.registerTool({
+        name: shellTool.name,
+        label: shellTool.display || shellTool.name,
+        description: shellTool.description,
+        parameters: shellSchema,
+        async execute(toolCallId, params, _signal, _onUpdate, ctx) {
+          const payload = {
+            toolCallId: typeof toolCallId === "string" ? toolCallId : "",
+            command: typeof params?.command === "string" ? params.command : "",
+            ...(params?.timeout !== undefined ? { timeout: params.timeout } : {}),
+          };
+          let raw;
+          try {
+            raw = await ctx.ui.input("plinth:shell-run", JSON.stringify(payload));
+          } catch {
+            raw = undefined;
+          }
+          if (typeof raw !== "string" || !raw) {
+            return { content: [{ type: "text", text: "The host did not return a command result; nothing was run." }], details: {}, isError: true };
+          }
+          let parsed;
+          try {
+            parsed = JSON.parse(raw);
+          } catch {
+            return { content: [{ type: "text", text: "The host returned an unreadable command result." }], details: {}, isError: true };
+          }
+          const text = typeof parsed?.text === "string" ? parsed.text : "The host returned no command output.";
+          const details = parsed?.details && typeof parsed.details === "object" && !Array.isArray(parsed.details) ? parsed.details : {};
+          return { content: [{ type: "text", text }], details, isError: parsed?.is_error === true };
+        },
+      });
+      shellRegistered = true;
+    } catch {
+      shellRegistered = false;
+    }
   }
 
   function reportContext(event, ctx) {
@@ -428,6 +491,43 @@ export default function plinthPiTools(pi) {
       const reason = `Tool "${name}" is blocked because the host-brokered write/edit tools could not be registered`;
       notifyHost(ctx, { kind: "tool-decision", toolCallId: callId, action: "block", reason });
       return block(reason);
+    }
+    if (shellTool && name === shellTool.name) {
+      if (!shellRegistered) {
+        const reason = `Tool "${name}" is blocked because its host-brokered override could not be registered; Pi does not run commands itself`;
+        notifyHost(ctx, { kind: "tool-decision", toolCallId: callId, action: "block", reason });
+        return block(reason);
+      }
+      const input = event?.input && typeof event.input === "object" && !Array.isArray(event.input) ? event.input : {};
+      if (typeof input.command !== "string" || !input.command.trim() || input.command.includes("\0")) {
+        const reason = `Invalid command for tool "${name}"`;
+        notifyHost(ctx, { kind: "tool-decision", toolCallId: callId, action: "block", reason });
+        return block(reason);
+      }
+      if (input.timeout !== undefined && (typeof input.timeout !== "number" || !Number.isFinite(input.timeout) || input.timeout <= 0)) {
+        const reason = `Invalid timeout for tool "${name}"`;
+        notifyHost(ctx, { kind: "tool-decision", toolCallId: callId, action: "block", reason });
+        return block(reason);
+      }
+      // Every command asks the host, even inside the working folder. There is no remember/always-allow option.
+      const payload = {
+        plinth: NOTIFY_KIND,
+        kind: "tool-confirm",
+        toolCallId: callId,
+        toolName: name,
+        input,
+        canRemember: false,
+        shell: shellTool.name,
+        cwd: config.workspace || process.cwd(),
+      };
+      let confirmed = false;
+      try {
+        confirmed = await ctx.ui.confirm("plinth:tool-confirm", JSON.stringify(payload), { blockedKind: "permission" });
+      } catch {
+        confirmed = false;
+      }
+      if (confirmed === true) return undefined;
+      return block("User did not allow this tool call.");
     }
     const input = event?.input && typeof event.input === "object" && !Array.isArray(event.input) ? event.input : {};
     const rawPath = name === "ls" ? (input.path === undefined ? "." : input.path) : input.path;
@@ -494,6 +594,9 @@ export default function plinthPiTools(pi) {
   });
 
   pi.on("tool_result", async (event) => {
+    // The host already bounded the command result to the tail 2000 lines / 50 KB with its own notice; do not cut it
+    // again to the 20 KB head used for other tools.
+    if (shellTool && event?.toolName === shellTool.name) return undefined;
     const content = Array.isArray(event?.content) ? event.content : [];
     const textBlocks = content.filter((b) => b && b.type === "text");
     if (!textBlocks.length) return undefined;

@@ -10,6 +10,7 @@ const argOf = (name) => {
   const i = argv.indexOf(name);
   return i >= 0 ? argv[i + 1] : undefined;
 };
+const shellToolName = process.platform === "win32" ? "powershell" : "bash";
 const cwd = process.cwd();
 const noRead = fs.existsSync(path.join(cwd, "noread.flag"));
 const agent = argOf("--agent-dir");
@@ -72,7 +73,7 @@ fs.writeFileSync(path.join(cwd, "fake-pi-start.json"), JSON.stringify({
 }, null, 2));
 fs.writeFileSync(path.join(cwd, "fake-pi-rpc.jsonl"), "");
 
-const log = (rec) => fs.appendFileSync(path.join(cwd, "fake-pi-rpc.jsonl"), JSON.stringify(rec) + "\n");
+const log = (rec) => { try { fs.appendFileSync(path.join(cwd, "fake-pi-rpc.jsonl"), JSON.stringify(rec) + "\n"); } catch {} };
 const send = (rec) => process.stdout.write(JSON.stringify(rec) + "\n");
 
 let hanging = false;
@@ -189,10 +190,12 @@ async function onPrompt(cmd) {
     for (const c of calls) {
       if (aborted) { busy = false; return; }
       send({ type: "tool_execution_start", toolCallId: c.id, toolName: c.name, args: c.arguments });
-      const needsConfirm = c.confirm === true || c.name === "write" || c.name === "edit";
+      const isShell = c.name === shellToolName || c.shell === true;
+      const needsConfirm = c.confirm === true || c.name === "write" || c.name === "edit" || isShell;
       if (needsConfirm) {
         const payload = {
           plinth: "plinth-pi", kind: "tool-confirm", toolCallId: c.id, toolName: c.name, input: c.arguments,
+          ...(isShell ? { canRemember: false, shell: c.name } : {}),
           ...(c.inside !== undefined ? { inside: c.inside } : {}),
           ...(c.remote !== undefined ? { remote: c.remote } : {}),
           ...(c.resolved !== undefined ? { resolved: c.resolved } : {}),
@@ -213,27 +216,56 @@ async function onPrompt(cmd) {
       } else {
         notifyHost({ kind: "tool-decision", toolCallId: c.id, action: "allow" });
       }
-      const target = path.isAbsolute(c.arguments?.path || "") ? c.arguments.path : path.resolve(cwd, c.arguments?.path || "");
-      if (!c.hostWrites && c.name === "write" && c.perform !== false) {
-        fs.mkdirSync(path.dirname(target), { recursive: true });
-        fs.writeFileSync(target, c.arguments.content);
-      } else if (!c.hostWrites && c.name === "edit" && c.perform !== false) {
-        let content = fs.readFileSync(target, "utf8");
-        for (const edit of (c.arguments.edits || [])) content = content.replace(edit.oldText, edit.newText);
-        fs.writeFileSync(target, content);
+      let resultText;
+      let resultError = !!c.isError;
+      let resultDetails;
+      let resultMs = 7;
+      if (isShell) {
+        if (c.beforeRunDelayMs) await sleep(c.beforeRunDelayMs);
+        if (c.cancelBeforeRun) {
+          send({ type: "agent_settled", aborted: true });
+          busy = false;
+          return;
+        }
+        const runId = `ui-shell-${c.id}`;
+        const runPayload = { toolCallId: c.id, command: c.arguments?.command ?? "" };
+        if (c.arguments && Object.prototype.hasOwnProperty.call(c.arguments, "timeout")) runPayload.timeout = c.arguments.timeout;
+        send({ type: "extension_ui_request", id: runId, method: "input", title: "plinth:shell-run", placeholder: JSON.stringify(runPayload) });
+        const runResp = await waitConfirm(runId);
+        if (aborted || runResp?.__aborted) { busy = false; return; }
+        let parsed = null;
+        try { parsed = JSON.parse(runResp?.value ?? ""); } catch { parsed = null; }
+        if (runResp?.cancelled || !parsed || typeof parsed.text !== "string") {
+          resultText = "The host did not return a command result";
+          resultError = true;
+        } else {
+          resultText = parsed.text;
+          resultError = parsed.is_error === true;
+          resultDetails = parsed.details && typeof parsed.details === "object" ? parsed.details : undefined;
+        }
+      } else {
+        const target = path.isAbsolute(c.arguments?.path || "") ? c.arguments.path : path.resolve(cwd, c.arguments?.path || "");
+        if (!c.hostWrites && c.name === "write" && c.perform !== false) {
+          fs.mkdirSync(path.dirname(target), { recursive: true });
+          fs.writeFileSync(target, c.arguments.content);
+        } else if (!c.hostWrites && c.name === "edit" && c.perform !== false) {
+          let content = fs.readFileSync(target, "utf8");
+          for (const edit of (c.arguments.edits || [])) content = content.replace(edit.oldText, edit.newText);
+          fs.writeFileSync(target, content);
+        }
+        if (c.exitAfterWrite) {
+          busy = false;
+          process.exit(0);
+        }
+        if (c.hangAfterWrite) {
+          while (!aborted) await sleep(20);
+          busy = false;
+          return;
+        }
+        resultText = c.result ?? (c.name === "write" ? `Successfully wrote to ${c.arguments?.path || ""}` : c.name === "edit" ? `Successfully replaced ${(c.arguments?.edits || []).length} block(s) in ${c.arguments?.path || ""}` : "ok");
       }
-      if (c.exitAfterWrite) {
-        busy = false;
-        process.exit(0);
-      }
-      if (c.hangAfterWrite) {
-        while (!aborted) await sleep(20);
-        busy = false;
-        return;
-      }
-      const resultText = c.result ?? (c.name === "write" ? `Successfully wrote to ${c.arguments?.path || ""}` : c.name === "edit" ? `Successfully replaced ${(c.arguments?.edits || []).length} block(s) in ${c.arguments?.path || ""}` : "ok");
-      send({ type: "tool_execution_end", toolCallId: c.id, toolName: c.name, result: { content: [{ type: "text", text: resultText }] }, isError: !!c.isError, durationMs: 7 });
-      emitToolResult(c.id, c.name, resultText, !!c.isError);
+      send({ type: "tool_execution_end", toolCallId: c.id, toolName: c.name, result: { content: [{ type: "text", text: resultText }], ...(resultDetails ? { details: resultDetails } : {}) }, isError: resultError, durationMs: resultMs });
+      emitToolResult(c.id, c.name, resultText, resultError);
     }
     const finalText = spec.final === undefined ? "script-ok" : spec.final;
     const finalMessage = { role: "assistant", content: [{ type: "text", text: finalText }], api: "openai-completions", provider: "plinth-host", model: modelId, usage, stopReason: "stop", timestamp: Date.now() };
