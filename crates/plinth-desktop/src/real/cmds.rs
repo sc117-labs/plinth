@@ -678,7 +678,15 @@ pub(super) fn parse_start_build(engine: &str, file: &str, build: Option<&str>) -
         None => Ok(None),
         Some(text) => {
             let id = engine.parse::<plinth_engines::EngineId>().ok()
-                .or_else(|| super::native_hub::engine(file))
+                .or_else(|| {
+                    let pack = super::native_hub::engine(file)?;
+                    if pack.is_basalt_family() {
+                        let facts = plinth_engines::hardware::HardwareFacts::probe_without_processes().facts;
+                        Some(super::native_hub::engine_for(file, &facts).unwrap_or(pack))
+                    } else {
+                        Some(pack)
+                    }
+                })
                 .unwrap_or(plinth_engines::EngineId::LlamaCpp);
             plinth_engines::engine_build::parse_build_ref(id, text)
                 .map(Some)

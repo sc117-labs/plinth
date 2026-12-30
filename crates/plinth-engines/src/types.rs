@@ -39,12 +39,33 @@ impl EngineId {
         matches!(self, EngineId::Basalt | EngineId::BasaltAda)
     }
 
+    /// The canonical engine of a native pack format. `.basalt` is shared by official Basalt and
+    /// the optional community Basalt-Ada build; use [`for_native_pack_on`](Self::for_native_pack_on)
+    /// to choose the default reader for the hardware.
     pub fn for_native_pack(path: &Path) -> Option<Self> {
         let ext = path.extension()?.to_str()?;
         if ext.eq_ignore_ascii_case("ninfer") { Some(Self::Ninfer) }
         else if ext.eq_ignore_ascii_case("strata") { Some(Self::Strata) }
         else if ext.eq_ignore_ascii_case("basalt") { Some(Self::Basalt) }
         else { None }
+    }
+
+    /// The default reader for a native pack on this hardware. Both Basalt builds read `.basalt`,
+    /// so Ada cards default to Basalt-Ada and other cards to official Basalt; a user's explicit
+    /// choice between the two is handled by the caller.
+    pub fn for_native_pack_on(path: &Path, hw: &crate::hardware::HardwareFacts) -> Option<Self> {
+        let id = Self::for_native_pack(path)?;
+        if id == Self::Basalt {
+            let ada = hw.primary_gpu().is_some_and(|g| {
+                g.vendor == crate::hardware::GpuVendor::Nvidia
+                    && g.compute_capability
+                        .is_some_and(|(major, minor)| major == 8 && minor == 9)
+            });
+            if ada {
+                return Some(Self::BasaltAda);
+            }
+        }
+        Some(id)
     }
 
     pub fn as_str(self) -> &'static str {
@@ -418,7 +439,7 @@ impl ModelFiles {
         match EngineId::for_native_pack(path) {
             Some(EngineId::Ninfer) => crate::ninfer::model_files(path),
             Some(EngineId::Strata) => crate::strata::native_model(path),
-            Some(EngineId::Basalt) => crate::basalt::native_pack::model_files(path),
+            Some(EngineId::Basalt | EngineId::BasaltAda) => crate::basalt::native_pack::model_files(path),
             _ => Self::from_gguf(path),
         }
     }

@@ -104,8 +104,11 @@ fn preview(app: &App, lib: &EngLibrary, id: &str, engine: EngineId, key: &str) -
         }
     })?;
     use plinth_engines::launchfile::{LaunchFiles, DIR};
-    if EngineId::for_native_pack(std::path::Path::new(id)).is_some_and(|e| e != engine) {
-        return Err("unavailable");
+    if let Some(pack_reader) = EngineId::for_native_pack(std::path::Path::new(id)) {
+        let fits = if pack_reader == EngineId::Basalt { engine.is_basalt_family() } else { engine == pack_reader };
+        if !fits {
+            return Err("unavailable");
+        }
     }
     let params = app.ui_path.with_file_name(DIR);
     let files = LaunchFiles::new(&params);

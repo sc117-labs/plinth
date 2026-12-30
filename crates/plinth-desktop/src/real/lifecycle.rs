@@ -97,7 +97,8 @@ async fn auto_load(app: &Arc<App>, h: &AppHandle) {
     // The exact row the last selection named, when it has one. A row that is gone is skipped: no other folder (and no
     // download) is started in its place.
     let library_id = cur["library_id"].as_str();
-    let (eng, build) = match saved_start_build(&cur, &file) {
+    let facts = super::hw::engine_facts(app.hardware().await.as_ref());
+    let (eng, build) = match saved_start_build_for(&cur, &file, &facts) {
         Ok(Some((engine, build))) => (engine.as_str().to_string(), Some(build)),
         Ok(None) => (eng, None),
         Err(error) => {
@@ -130,6 +131,10 @@ async fn auto_load(app: &Arc<App>, h: &AppHandle) {
 /// The effective engine of a saved last-model selection: an explicit engine must parse; with none
 /// (or a blank one) the native pack file supplies it, as manual Start does, then llama.cpp.
 fn saved_selection_engine(cur: &Value, file: &str) -> Result<plinth_engines::EngineId, String> {
+    saved_selection_engine_for(cur, file, &plinth_engines::hardware::HardwareFacts::default())
+}
+
+fn saved_selection_engine_for(cur: &Value, file: &str, facts: &plinth_engines::hardware::HardwareFacts) -> Result<plinth_engines::EngineId, String> {
     match cur.get("engine") {
         None | Some(Value::Null) => {}
         Some(Value::String(text)) => {
@@ -141,7 +146,7 @@ fn saved_selection_engine(cur: &Value, file: &str) -> Result<plinth_engines::Eng
         }
         Some(other) => return Err(super::errors::err(Code::EngineUnknown, &[("engine", json!(other))])),
     }
-    Ok(super::native_hub::engine(file).unwrap_or(plinth_engines::EngineId::LlamaCpp))
+    Ok(super::native_hub::engine_for(file, facts).unwrap_or(plinth_engines::EngineId::LlamaCpp))
 }
 
 fn invalid_saved_build(engine: plinth_engines::EngineId) -> String {
@@ -153,6 +158,10 @@ fn invalid_saved_build(engine: plinth_engines::EngineId) -> String {
 /// silent fallback to the active build; no saved choice returns `None` so the caller keeps the
 /// original active/default start path unchanged.
 fn saved_start_build(cur: &Value, file: &str) -> Result<Option<(plinth_engines::EngineId, plinth_engines::types::BuildRef)>, String> {
+    saved_start_build_for(cur, file, &plinth_engines::hardware::HardwareFacts::default())
+}
+
+fn saved_start_build_for(cur: &Value, file: &str, facts: &plinth_engines::hardware::HardwareFacts) -> Result<Option<(plinth_engines::EngineId, plinth_engines::types::BuildRef)>, String> {
     let build_value = cur.get("build");
     let present = match build_value {
         None | Some(Value::Null) => false,
@@ -160,7 +169,7 @@ fn saved_start_build(cur: &Value, file: &str) -> Result<Option<(plinth_engines::
         Some(_) => true,
     };
     if !present { return Ok(None); }
-    let engine = saved_selection_engine(cur, file)?;
+    let engine = saved_selection_engine_for(cur, file, facts)?;
     let text = match build_value {
         Some(Value::String(text)) => text.trim().to_string(),
         Some(Value::Object(build)) => {

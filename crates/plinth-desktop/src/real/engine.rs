@@ -585,11 +585,24 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
         Some(shards) => Some(parse_approved_shards(shards).ok_or_else(|| fail(ui(Code::PlanInputChanged, &[("model", json!(repo))], &[errors::REPREPARE_RETRY])))?),
         None => None,
     };
-    let pack_engine = super::native_hub::engine(file);
+    let pack_facts = engine_facts(&*app.hardware().await);
+    let pack_engine = super::native_hub::engine_for_request(file, &pack_facts, Some(engine));
     if let Some(id) = pack_engine.filter(|id| !engine.is_empty() && engine != id.as_str()) {
-        return Err(fail(super::native_hub::wrong_engine(file, id)));
+        let requested = engine.parse::<plinth_engines::EngineId>().ok();
+        let both_basalt = id.is_basalt_family()
+            && requested.is_some_and(|requested| requested.is_basalt_family());
+        if !both_basalt {
+            return Err(fail(super::native_hub::wrong_engine(file, id)));
+        }
     }
-    let engine = pack_engine.map(|id| id.as_str()).unwrap_or(engine);
+    let chosen_pack_engine: String = pack_engine.map_or_else(|| engine.to_string(), |id| {
+        if !engine.is_empty() && engine != id.as_str() {
+            engine.to_string()
+        } else {
+            id.as_str().to_string()
+        }
+    });
+    let engine = chosen_pack_engine.as_str();
     let q4 = qeng::engine_id(engine).filter(|i| qeng::Q4.contains(i));
     if !engine.is_empty() && engine != "llama_cpp" && q4.is_none() {
         return Err(fail(ui(Code::EngineUnknown, &[("engine", json!(engine))], &[GO_WORKSPACE])));

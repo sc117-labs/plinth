@@ -164,7 +164,12 @@ fn check_mode(adapter: &dyn EngineAdapter, model: &ModelFiles, opts: &LaunchOpti
     // question that would send it to llama.cpp (the default when nothing was chosen) says which engine reads it instead of
     // reading the pack as a GGUF. Nothing about the pack's identity is decided here.
     if is_basalt_pack(model) && !engine.is_basalt_family() {
-        return FitReport::refuse(EngineId::Basalt, Code::EngineUnavailable, "This is a native Basalt pack: only Basalt reads a .basalt file, so no GGUF engine can be given it. Start it with Basalt. Nothing is started.");
+        let reader = model
+            .shards
+            .first()
+            .and_then(|path| EngineId::for_native_pack_on(path, hw))
+            .unwrap_or(EngineId::Basalt);
+        return FitReport::refuse(reader, Code::EngineUnavailable, "This is a native Basalt pack: only Basalt reads a .basalt file, so no GGUF engine can be given it. Start it with Basalt. Nothing is started.");
     }
     // The same for a `.ninfer` pack: only NInfer reads it, and no GGUF engine can be given it.
     if is_ninfer_pack(model) && engine != EngineId::Ninfer {
@@ -2039,7 +2044,7 @@ mod tests {
         );
         let r = check(&llama, &m, &LaunchOptions::default(), PresetId::Balanced, &h);
         assert!(!r.fits);
-        assert_eq!(r.engine, EngineId::Basalt);
+        assert_eq!(r.engine, EngineId::BasaltAda, "on an Ada card the refusal names the card's Basalt reader");
         assert!(r.message.contains("only Basalt reads a .basalt file"), "{}", r.message);
         // Basalt itself takes the pack as it is: a pack whose bytes Plinth did not publish is planned (unverified, the
         // engine decides at load). With no build installed the one thing that stops the plan is the missing build, and

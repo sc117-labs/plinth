@@ -1343,7 +1343,7 @@ fn prepare_cmd(lib: LibraryArgs, gguf: PathBuf, engine: String, plan_only: bool,
     let guards_ok = guards.as_ref().is_none_or(|g| g["ok"].as_bool().unwrap_or(true));
     // The native Basalt pack is a model of its own, offered next to this GGUF plan, never used in its place. Its digests are on record
     // after resolve_inputs; a --plan-only preview may not have read them, so the offer says it is not proven, not that it is the same.
-    let native_offer = if id == EngineId::Basalt && model.shards.first().and_then(|p| p.extension()).is_some_and(|e| e.eq_ignore_ascii_case("gguf")) {
+    let native_offer = if id.is_basalt_family() && model.shards.first().and_then(|p| p.extension()).is_some_and(|e| e.eq_ignore_ascii_case("gguf")) {
         let same = plinth_engines::basalt::native_pack::selected_is_sc117(&lib.library()?, &model);
         Some(json!({
             "model_name": plinth_engines::basalt::native_pack::MODEL_NAME,

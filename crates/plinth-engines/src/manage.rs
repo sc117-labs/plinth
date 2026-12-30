@@ -1031,8 +1031,11 @@ impl Management for HostManager {
             if let Some(e) = req.engine.as_deref() {
                 launch.engine = e.parse().map_err(|e: String| ManageError::new(400, Code::InvalidEngine, e))?;
             }
-            if let Some(id) = EngineId::for_native_pack(&launch.model_path).filter(|id| *id != launch.engine) {
-                return Err(ManageError::new(400, Code::InvalidEngine, format!("This native pack requires {}.", id.label())));
+            if let Some(id) = EngineId::for_native_pack(&launch.model_path) {
+                let fits = if id == EngineId::Basalt { launch.engine.is_basalt_family() } else { launch.engine == id };
+                if !fits {
+                    return Err(ManageError::new(400, Code::InvalidEngine, format!("This native pack requires {}.", id.label())));
+                }
             }
             if let Some(build) = &req.build {
                 if build.engine != launch.engine {

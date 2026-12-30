@@ -728,7 +728,18 @@ pub(crate) fn launch_from_selection(
             ple = p.ple_gguf.clone();
             (p.engine, p.preset)
         }
-        None => (EngineId::for_native_pack(&model_path).unwrap_or(EngineId::LlamaCpp), PresetId::Balanced),
+        None => {
+            let engine = match EngineId::for_native_pack(&model_path) {
+                Some(EngineId::Basalt) => EngineId::for_native_pack_on(
+                    &model_path,
+                    &crate::hardware::HardwareFacts::probe_without_processes().facts,
+                )
+                .unwrap_or(EngineId::Basalt),
+                Some(id) => id,
+                None => EngineId::LlamaCpp,
+            };
+            (engine, PresetId::Balanced)
+        }
     };
     if embedding {
         o.embedding = true;

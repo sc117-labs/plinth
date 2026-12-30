@@ -67,6 +67,10 @@ pub fn pack_engine(name: &str) -> Option<&'static str> {
     plinth_engines::EngineId::for_native_pack(Path::new(name)).map(|id| id.as_str())
 }
 
+fn pack_engine_on(name: &str, facts: &plinth_engines::HardwareFacts) -> Option<&'static str> {
+    plinth_engines::EngineId::for_native_pack_on(Path::new(name), facts).map(|id| id.as_str())
+}
+
 /// The model a query names when it is one of this PC's own: `local/<folder>`, the id [`import_folder`] returns for a folder.
 /// The folder part is a real folder name, so it may hold a space ("Qwen3 8B"), unicode or any other character a Hub id never
 /// does: this is read before any Hub parsing, and such a query is never sent to the Hub.
@@ -2492,14 +2496,14 @@ pub async fn local_card(app: &Arc<App>, repo: &str) -> Result<Value, String> {
     // The engine the card offers: the order's first entry ([`plinth_engines::recommend`]), or, for a native pack the adapters
     // here could not judge (this PC has no build for its engine, or the pack is not the published one), the one engine that reads
     // that pack: `.basalt` is Basalt's, `.strata` is Strata's.
-    let engine = fields["engine_default"].as_str().map(str::to_string).or_else(|| packs.first().and_then(|f| pack_engine(&lower(f)).map(str::to_string)));
+    let engine = fields["engine_default"].as_str().map(str::to_string).or_else(|| packs.first().and_then(|f| pack_engine_on(&lower(f), &facts).map(str::to_string)));
     let Some(mut engine) = engine else { return Err(errors::err(Code::LibStrataRefused, &[])) };
     if order.is_empty() {
         fields["engines"] = json!([engine]);
         fields["engine_default"] = json!(engine);
     }
     let first = if native {
-        packs.iter().find(|f| pack_engine(&lower(f)) == Some(engine.as_str())).or_else(|| packs.first()).and_then(|f| f["name"].as_str()).unwrap_or("").to_string()
+        packs.iter().find(|f| pack_engine_on(&lower(f), &facts) == Some(engine.as_str())).or_else(|| packs.first()).and_then(|f| f["name"].as_str()).unwrap_or("").to_string()
     } else {
         ggufs[0]["name"].as_str().unwrap_or("").to_string()
     };

@@ -229,9 +229,11 @@ impl EngineKey {
     pub fn as_engine_id(&self) -> Option<EngineId> {
         match self.0.as_str() {
             "llama_cpp" => Some(EngineId::LlamaCpp),
+            "ninfer" => Some(EngineId::Ninfer),
             "strata" => Some(EngineId::Strata),
             "polystrata" => Some(EngineId::Polystrata),
             "basalt" => Some(EngineId::Basalt),
+            "basalt_ada" => Some(EngineId::BasaltAda),
             "kvmem" => Some(EngineId::Kvmem),
             _ => None,
         }
@@ -1476,10 +1478,13 @@ mod tests {
         let key = EngineKey::new("plinth_audio").unwrap();
         assert_eq!(key.as_str(), "plinth_audio");
         assert_eq!(key.as_engine_id(), None);
-        assert_eq!(
-            EngineKey::from(EngineId::LlamaCpp).as_engine_id(),
-            Some(EngineId::LlamaCpp)
-        );
+        for id in EngineId::ALL {
+            assert_eq!(
+                EngineKey::from(id).as_engine_id(),
+                Some(id),
+                "EngineKey must round-trip every EngineId variant: {id:?}"
+            );
+        }
         for bad in [
             "",
             "Strata",
