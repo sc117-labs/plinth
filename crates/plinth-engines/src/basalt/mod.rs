@@ -708,6 +708,8 @@ pub struct BasaltAdapter {
     ada: bool,
     /// Test-only GitHub client override for the API-backed Ada install path.
     github: Option<crate::update::GithubClient>,
+    /// The person's configured proxy (Settings::proxy), used for Ada's release metadata lookup.
+    proxy: Option<String>,
 }
 
 /// Is `root` (the folder holding `BUILD-RECEIPT.json` and `src/bin/basalt.exe`) the pinned build?
@@ -1412,7 +1414,7 @@ fn find_converter(root: &Path, explicit: Option<&Path>) -> Option<PathBuf> {
 
 impl BasaltAdapter {
     pub fn new(library: Library) -> Self {
-        Self { library, scan_dirs: vec![], python: None, converter: None, downloader: None, mirrors: crate::mirrors::EngineMirrors::defaults(), ada: false, github: None }
+        Self { library, scan_dirs: vec![], python: None, converter: None, downloader: None, mirrors: crate::mirrors::EngineMirrors::defaults(), ada: false, github: None, proxy: None }
     }
 
     /// The optional community Basalt-Ada build (Ada / RTX 40): separate engine id, folder, repository,
@@ -1427,6 +1429,7 @@ impl BasaltAdapter {
             mirrors: crate::mirrors::EngineMirrors::defaults(),
             ada: true,
             github: None,
+            proxy: None,
         }
     }
 
@@ -1446,6 +1449,13 @@ impl BasaltAdapter {
     #[doc(hidden)]
     pub fn with_github(mut self, gh: crate::update::GithubClient) -> Self {
         self.github = Some(gh);
+        self
+    }
+
+    /// The proxy from the person's settings: the Ada install's release metadata lookup goes through it,
+    /// just like the engine update checks and the package download.
+    pub fn with_proxy(mut self, proxy: Option<&str>) -> Self {
+        self.proxy = proxy.map(str::to_string);
         self
     }
 
@@ -1489,7 +1499,7 @@ impl BasaltAdapter {
         if let Some(done) = self.installed().into_iter().next() {
             return Ok(done);
         }
-        let mut updater = crate::update::Updater::new(self.library.clone(), self.mirrors.prefixes(), None)?;
+        let mut updater = crate::update::Updater::new(self.library.clone(), self.mirrors.prefixes(), self.proxy.as_deref())?;
         if let Some(gh) = self.github.clone() {
             updater = updater.with_github(gh);
         }

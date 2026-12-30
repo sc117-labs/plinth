@@ -8932,7 +8932,6 @@ mod tests {
         let blackwell_profile = native_test_profile("RTX 5070 Ti", "12.0");
         let (app, host, handle) = native_test_host(&t, &lib, blackwell_profile.clone()).await;
         let blackwell_facts = engine_facts(&blackwell_profile);
-        let ada_facts = engine_facts(&native_test_profile("RTX 4080", "8.9"));
 
         let model = qeng::model_files(&model_path).unwrap_or_else(|u| panic!("{}", u.plain()));
         qeng::resolve_model_for_approval(&root, &model, &plinth_engines::NoProgress).unwrap_or_else(|u| panic!("{}", u.plain()));

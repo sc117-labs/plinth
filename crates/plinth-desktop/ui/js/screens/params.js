@@ -37,13 +37,13 @@ const copyCommandDisabled = () => T.engine === 'kvmem' || (T.engine === 'ninfer'
 const copyCommandHint = () => T.engine === 'kvmem' ? 'params.kvmem_command_template' : 'params.ninfer_command_shell';
 const isBasalt = (engine) => engine === 'basalt' || engine === 'basalt_ada';
 const PACK_ENGINE = { strata: 'strata', basalt: 'basalt', ninfer: 'ninfer' };
+const backendBasaltEngine = () => {
+  const id = S.hw?.native_basalt_engine;
+  return id === 'basalt' || id === 'basalt_ada' ? id : '';
+};
 const packEngineOf = (file) => {
   const ext = /\.(strata|basalt|ninfer)$/i.exec(String(file || ''))?.[1]?.toLowerCase();
-  if (ext === 'basalt') {
-    const gpus = Array.isArray(S.hw?.gpus) ? S.hw.gpus : null;
-    const primary = gpus ? (gpus.find((g) => !g.virtual_display) || gpus[0]) : null;
-    return gpus && String(primary?.cuda_cc || '') === '8.9' ? 'basalt_ada' : 'basalt';
-  }
+  if (ext === 'basalt') return backendBasaltEngine();
   return PACK_ENGINE[ext] || '';
 };
 const onWindows = () => /windows/i.test(String(S.hw?.os || (typeof navigator !== 'undefined' ? navigator.platform : '') || ''));
@@ -80,6 +80,7 @@ const TUNING_OF = {
   // and its request-slot count from `max-running` in the same config (the `parallel` key on v0.6.2): one instance's
   // concurrency, so the same control the other engines take; Plinth writes it only when the person set it.
   basalt: { kv: true, devices: true, parallel: true },
+  basalt_ada: { kv: true, devices: true, parallel: true },
   ninfer: Object.fromEntries(['parallel', 'prefill', 'drafting', 'devices', ...NINFER_FIELDS].map((k) => [k, true])),
   kvmem: { kv: true, vram_reserve_mib: true, prefill: true, devices: true },
 };
@@ -486,7 +487,10 @@ async function load() {
   T.fingerprint = r?.fingerprint || null;
   T.path = r?.path || T.problem?.path || '';
   const fileEngine = T.file_?.engine;
-  const packEngine = packEngineOf(T.file || idParts[idParts.length - 1] || '');
+  const modelFile = T.file || idParts[idParts.length - 1] || '';
+  // On a `.basalt` pack, an engine saved by the person as basalt/basalt_ada wins over the card default.
+  const savedBasalt = /\.basalt$/i.test(modelFile) && (fileEngine === 'basalt' || fileEngine === 'basalt_ada') ? fileEngine : '';
+  const packEngine = savedBasalt || packEngineOf(modelFile);
   const active = instOf();
   const inst = active?.state === 'running' ? active.engine : '';
   // Only the exact selected library row supplies its engine; another revision of the same

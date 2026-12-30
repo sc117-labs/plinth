@@ -42,8 +42,23 @@ globalThis.document = {
   querySelectorAll: () => [], createElement: () => fakeEl(), body: fakeEl(), getElementById: () => null,
 };
 globalThis.location = { hash: '#/engines' };
+let apiSettings = { presets: {}, current_model: null };
+let apiHardware = { gpus: [], native_basalt_engine: 'basalt' };
+const apiCalls = [];
 globalThis.window.__TAURI__ = {
-  core: { invoke: async (cmd) => (cmd === 'settings_get' ? { presets: {}, current_model: null } : {}) },
+  core: {
+    invoke: async (cmd, args) => {
+      const req = args?.req;
+      apiCalls.push([cmd, req]);
+      if (cmd === 'settings_get') return JSON.parse(JSON.stringify(apiSettings));
+      if (cmd === 'settings_set') {
+        apiSettings = { ...apiSettings, ...(req?.patch || {}) };
+        return JSON.parse(JSON.stringify(apiSettings));
+      }
+      if (cmd === 'hardware_profile') return JSON.parse(JSON.stringify(apiHardware));
+      return {};
+    },
+  },
   event: { listen: async () => {} },
 };
 
@@ -57,6 +72,8 @@ const en = JSON.parse(readFileSync(path.join(ui, 'i18n/en.json'), 'utf8'));
 i18n.setCatalogs({ 'zh-CN': zh, en });
 const { t } = i18n;
 const store = await import(file('store.js'));
+const kv = await import(file('kv.js'));
+const nativepack = await import(file('nativepack.js'));
 const hub = await import(file('hub.js'));
 const engines = await import(file(path.join('screens', 'engines.js')));
 const engupd = await import(file('engupd.js'));
@@ -97,7 +114,7 @@ function setup(cc = '8.9') {
   S.engineTask = null;
   S.engUpd = null;
   S.engUpdRun = { busy: false };
-  S.hw = { gpus: [{ name: cc === '8.9' ? 'NVIDIA GeForce RTX 4090' : 'NVIDIA GeForce RTX 5070 Ti', vendor: 'nvidia', cuda_cc: cc, vram_gb: 24 }], ram: { total_gb: 32 } };
+  S.hw = { native_basalt_engine: cc === '8.9' ? 'basalt_ada' : 'basalt', gpus: [{ name: cc === '8.9' ? 'NVIDIA GeForce RTX 4090' : 'NVIDIA GeForce RTX 5070 Ti', vendor: 'nvidia', cuda_cc: cc, vram_gb: 24 }], ram: { total_gb: 32 } };
   S.savedGb = 0;
   H.ready = true; H.loading = true; H.benchAsked = true; H.error = null;
   viewEl.innerHTML = '';
@@ -184,4 +201,93 @@ test('the catalogs name the community fork, MIT and the unverified RTX 40 status
   assert.match(en['msg.engine_note_basalt'], /Basalt v0\.7\.1 was tested/);
   assert.equal(String(util.ENGINE_NAME.basalt), t('common.basalt_engine'));
   assert.equal(String(util.ENGINE_NAME.basalt_ada), t('common.basalt_ada_engine'));
+});
+
+test('a native .basalt pack follows the backend card choice, not the first GPU in the list', () => {
+  // 4090 24G + 5070 Ti 16G: the UI lists the 4090 first, but the backend anchors on the Blackwell card.
+  S.hw = {
+    native_basalt_engine: 'basalt',
+    gpus: [
+      { name: 'RTX 4090', vendor: 'nvidia', cuda_cc: '8.9', vram_gb: 24, virtual_display: false, engine_index: 0 },
+      { name: 'RTX 5070 Ti', vendor: 'nvidia', cuda_cc: '12.0', vram_gb: 16, virtual_display: false, engine_index: 1 },
+    ],
+  };
+  assert.equal(store.packEngineOfFile('Model.basalt'), 'basalt');
+  const legacy = { repo: 'r', file: 'Model.basalt', engine: 'llama_cpp', build: { version: 'old', backend: 'cuda13' } };
+  const corrected = store.withPackEngine(legacy);
+  assert.equal(corrected.engine, 'basalt');
+  assert.equal(corrected.build, undefined, 'a build of the previous engine is not carried to the pack reader');
+  const chosenAda = { repo: 'r', file: 'Model.basalt', engine: 'basalt_ada', build: { version: 'v0.12.0-ada.2', backend: 'cuda13' } };
+  assert.equal(store.withPackEngine(chosenAda), chosenAda, 'an explicit Basalt-Ada choice is preserved');
+  const chosenOfficial = { repo: 'r', file: 'Model.basalt', engine: 'basalt', build: { version: 'v0.12.0', backend: 'cuda13' } };
+  assert.equal(store.withPackEngine(chosenOfficial), chosenOfficial, 'an explicit official Basalt choice is preserved');
+
+  // 3090 24G + 4070 12G: the 3090 is listed first, but the backend anchors on the Ada 4070.
+  S.hw = {
+    native_basalt_engine: 'basalt_ada',
+    gpus: [
+      { name: 'RTX 3090', vendor: 'nvidia', cuda_cc: '8.6', vram_gb: 24, virtual_display: false, engine_index: 0 },
+      { name: 'RTX 4070', vendor: 'nvidia', cuda_cc: '8.9', vram_gb: 12, virtual_display: false, engine_index: 1 },
+    ],
+  };
+  assert.equal(store.packEngineOfFile('Model.basalt'), 'basalt_ada');
+  assert.equal(store.withPackEngine({ repo: 'r', file: 'Model.basalt', engine: 'llama_cpp' }).engine, 'basalt_ada');
+  const explicitOfficial = { repo: 'r', file: 'Model.basalt', engine: 'basalt', build: { version: 'v0.12.0', backend: 'cuda13' } };
+  assert.equal(store.withPackEngine(explicitOfficial), explicitOfficial, 'explicit official Basalt is kept on the Ada-mixed card too');
+
+  // No backend hint yet (hardware not loaded or older backend): derive nothing from the raw GPU list.
+  S.hw = { gpus: [{ name: 'RTX 4080', cuda_cc: '8.9', vram_gb: 16, engine_index: 0 }] };
+  assert.equal(store.packEngineOfFile('Model.basalt'), '');
+  const before = { repo: 'r', file: 'Model.basalt', engine: 'basalt_ada', build: { version: 'v0.12.0-ada.2', backend: 'cuda13' } };
+  assert.equal(store.withPackEngine(before), before, 'nothing is rewritten before hardware arrives');
+});
+
+test('settings arriving before hardware neither rewrite nor save a pack selection', async () => {
+  const saved = { repo: 'r', file: 'Model.basalt', engine: 'basalt_ada', build: { version: 'v0.12.0-ada.2', backend: 'cuda13' } };
+  S.hw = null; S.settings = null; S.current = null;
+  apiSettings = { presets: {}, current_model: JSON.parse(JSON.stringify(saved)) };
+  apiCalls.length = 0;
+  await store.refresh(['settings']);
+  assert.deepEqual(S.current, saved, 'a saved Basalt-Ada selection is kept when settings arrive first');
+  assert.ok(!apiCalls.some(([c]) => c === 'settings_set'), 'no guessed rewrite is persisted before hardware arrives');
+
+  const legacy = { repo: 'r', file: 'Model.basalt', engine: 'llama_cpp', build: { version: 'old', backend: 'cuda13' } };
+  apiSettings = { presets: {}, current_model: JSON.parse(JSON.stringify(legacy)) };
+  apiCalls.length = 0;
+  await store.refresh(['settings']);
+  assert.deepEqual(S.current, legacy, 'a legacy selection is not rewritten before hardware arrives');
+  assert.ok(!apiCalls.some(([c]) => c === 'settings_set'));
+
+  apiHardware = {
+    native_basalt_engine: 'basalt_ada',
+    gpus: [{ name: 'RTX 4080', vendor: 'nvidia', cuda_cc: '8.9', vram_gb: 16, engine_index: 0 }],
+  };
+  await store.refresh(['hw']);
+  assert.equal(S.current.engine, 'basalt_ada', 'once hardware arrives the legacy pack goes to the backend reader');
+  assert.equal(S.current.build, undefined);
+  assert.ok(apiCalls.some(([c, req]) => c === 'settings_set' && req?.patch?.current_model?.engine === 'basalt_ada'), JSON.stringify(apiCalls));
+
+  // An explicit official Basalt choice on the same Ada card stays, and is never written over.
+  apiSettings = { presets: {}, current_model: { repo: 'r', file: 'Model.basalt', engine: 'basalt', build: { version: 'v0.12.0', backend: 'cuda13' } } };
+  apiCalls.length = 0;
+  await store.refresh(['hw', 'settings']);
+  assert.equal(S.current.engine, 'basalt');
+  assert.deepEqual(S.current.build, { version: 'v0.12.0', backend: 'cuda13' });
+  assert.ok(!apiCalls.some(([c]) => c === 'settings_set'));
+});
+
+test('Basalt-Ada is in the shared KV and native-pack engine tables', () => {
+  assert.deepEqual(kv.kvAcceptedOptions('basalt_ada'), kv.kvAcceptedOptions('basalt'));
+  assert.ok(kv.kvAcceptedOptions('basalt_ada').includes('nvfp4'));
+  assert.ok(kv.kvOptions([], 'basalt_ada').includes('nvfp4'));
+  assert.equal(kv.kvAccepted('basalt_ada', 'nvfp4'), true);
+  const pack = { repo: 'SC117/Qwen4-35B-A3B-abliterated-Basalt', file: 'Qwen4-35B-A3B-abliterated-NVFP4.basalt', size_bytes: 34_384_266_513, known: true };
+  assert.equal(nativepack.publishedPack([{ id: 'basalt_ada', native_pack: pack }]).file, pack.file);
+  const ggufCard = { repo: 'SC117/Qwen4-35B-A3B-abliterated', name: 'Qwen4', recommended: 0, engines: ['basalt_ada'], files: [{ name: 'Qwen4-35B-A3B-abliterated-Q4_K_M.gguf', size_gb: 21.5 }] };
+  const line = nativepack.packLine({ card: ggufCard, engines: [{ id: 'basalt_ada', native_pack: pack }], library: [{ repo: ggufCard.repo, files: ggufCard.files }] });
+  assert.equal(line?.kind, 'hint', 'a Basalt-Ada-capable card still offers the published pack');
+  const root = path.join(here, '..', 'ui', 'js');
+  assert.match(readFileSync(path.join(root, 'screens', 'params.js'), 'utf8'), /basalt_ada:\s*\{\s*kv:\s*true,\s*devices:\s*true,\s*parallel:\s*true\s*\}/);
+  assert.match(readFileSync(path.join(root, 'screens', 'tuning.js'), 'utf8'), /basalt_ada:\s*\{\s*kv:\s*true,\s*devices:\s*true\s*\}/);
+  assert.match(readFileSync(path.join(root, 'screens', 'monitor.js'), 'utf8'), /basalt_ada:\s*t\('common\.basalt_ada_engine'\)/);
 });

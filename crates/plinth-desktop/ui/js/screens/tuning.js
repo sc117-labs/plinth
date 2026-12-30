@@ -54,6 +54,7 @@ const TUNING_OF = {
   // Basalt reads the conversation cache precision from the model entry's `kv` key of the config Plinth generates
   // (issue #279), so it is a control here too — this surface is the one a selection lands on before it has a library id.
   basalt: { kv: true, devices: true },
+  basalt_ada: { kv: true, devices: true },
   kvmem: { kv: true, vram_reserve_mib: true, prefill: true, devices: true },
 };
 

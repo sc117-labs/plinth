@@ -169,7 +169,11 @@ export async function refresh(parts = ['instance', 'gateway', 'library', 'engine
         S.current = withPackEngine(saved);
         if (saved && S.current !== saved) {
           S.settings.current_model = S.current;
-          try { await api.setSettings({ current_model: S.current }); } catch { /* corrected in memory; next selection saves it */ }
+          // Until hardware has come back with the backend's reader, keep the correction in memory only:
+          // a settings-first boot must not persist a guess (and must not overwrite an Ada pack selection).
+          if (backendBasaltEngine()) {
+            try { await api.setSettings({ current_model: S.current }); } catch { /* corrected in memory; next selection saves it */ }
+          }
         }
       },
     instances: () => loadInstances(),
@@ -185,6 +189,18 @@ export async function refresh(parts = ['instance', 'gateway', 'library', 'engine
   const scopeBefore = scopeRootOf();
   if (scopeBefore && oldRoot && !sameLibrary(scopeBefore, oldRoot)) invalidateInstancesScope();
   await Promise.all(known.map((p) => jobs[p]()));
+  // Hardware and settings can arrive in either order. Once both are here, correct a legacy selection
+  // of a native pack from the backend's own card-based reader (explicit basalt/basalt_ada is kept by
+  // withPackEngine, and no hint means no rewrite at all).
+  if (S.settings && S.hw && S.current) {
+    const saved = S.settings.current_model ?? null;
+    const corrected = withPackEngine(saved);
+    if (saved && corrected !== saved) {
+      S.current = corrected;
+      S.settings.current_model = corrected;
+      try { await api.setSettings({ current_model: corrected }); } catch { /* corrected in memory; next selection saves it */ }
+    }
+  }
   const newRoot = S.settings?.library_root;
   const scopeAfter = scopeRootOf();
   if (scopeAfter && newRoot && !sameLibrary(scopeAfter, newRoot)) invalidateInstancesScope();
@@ -298,18 +314,25 @@ export function realFileName(card, f) {
 /** A native pack names its own engine (`.ninfer`, `.basalt`, `.strata`). A selection remembered by an older build can
  *  still say llama.cpp for one of them; correct it before the workspace draws or starts that model. */
 const NATIVE_PACK_ENGINE = { strata: 'strata', basalt: 'basalt', ninfer: 'ninfer' };
-/** `.basalt` packs are read by official Basalt on Blackwell and by the community Basalt-Ada build on Ada. */
+/** The backend's reader for a `.basalt` pack, from the card it will actually use (`best_card`).
+ *  Empty until the hardware profile (and its `native_basalt_engine`) has arrived: before that the UI
+ *  must not guess or rewrite a saved selection. */
+export const backendBasaltEngine = () => {
+  const id = S.hw?.native_basalt_engine;
+  return id === 'basalt' || id === 'basalt_ada' ? id : '';
+};
+/** A native pack's engine: the backend's card-based choice for `.basalt` (once known), the fixed reader
+ *  for `.strata`/`.ninfer`. An explicit basalt/basalt_ada choice is preserved by `withPackEngine`. */
 export const packEngineOfFile = (file) => {
   const ext = /\.(strata|basalt|ninfer)$/i.exec(String(file || ''))?.[1]?.toLowerCase();
-  if (ext === 'basalt') {
-    const gpus = Array.isArray(S.hw?.gpus) ? S.hw.gpus : null;
-    const primary = gpus ? (gpus.find((g) => !g.virtual_display) || gpus[0]) : null;
-    return gpus && String(primary?.cuda_cc || '') === '8.9' ? 'basalt_ada' : 'basalt';
-  }
+  if (ext === 'basalt') return backendBasaltEngine();
   return NATIVE_PACK_ENGINE[ext] || '';
 };
 export const withPackEngine = (sel) => {
   if (!sel || typeof sel !== 'object') return sel;
+  // A person's explicit choice between the two Basalt builds is never replaced by the card default,
+  // even when that build does not match the card (the backend then explains the refusal).
+  if (/\.basalt$/i.test(String(sel.file || '')) && (sel.engine === 'basalt' || sel.engine === 'basalt_ada')) return sel;
   const pack = packEngineOfFile(sel.file);
   if (!pack || sel.engine === pack) return sel;
   // A build chosen for the previous engine does not belong to the native pack's engine.

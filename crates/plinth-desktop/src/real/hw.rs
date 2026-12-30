@@ -38,9 +38,14 @@ pub fn profile_json(p: &HardwareProfile) -> Value {
     // that list and the order is the probe's, which is not this list's order (the primary card comes first here). The Parameters
     // screen names a card by this number, so it is the same number the plan, `--devices` and the engine's own `--device` use.
     let facts: Vec<&GpuInfo> = p.gpus.iter().filter(|g| !g.virtual_display).collect();
+    // The default reader of a native `.basalt` pack follows the card the backend will really anchor
+    // on (`best_card`: Blackwell before Ada before Ampere, then free/total VRAM), not the order this
+    // UI list puts the cards in. The desktop uses this instead of guessing from the first GPU.
+    let native_basalt_engine = if plinth_engines::recommend::is_ada(&engine_facts(p)) { "basalt_ada" } else { "basalt" };
     json!({
         "source": "real",
         "probe_ms": p.probe_ms,
+        "native_basalt_engine": native_basalt_engine,
         "cpu": { "name": cpu.map(|c| c.name.clone()).unwrap_or_default(), "cores": cpu.and_then(|c| c.physical_cores).unwrap_or(0), "threads": cpu.map(|c| c.logical_cores).unwrap_or(0) },
         "ram": { "total_gb": mem.map(|m| r1(gib(m.total_bytes))).unwrap_or(0.0), "free_gb": mem.map(|m| r1(gib(m.free_bytes))).unwrap_or(0.0) },
         "gpus": ordered_gpus(p).into_iter().map(|g| json!({
@@ -231,6 +236,25 @@ mod tests {
     /// With the person's home on another volume, the volume's cached figure was the root disk's free
     /// space while the plan for the same folder used the folder's own. The volume's figure stays as
     /// it was, for the storage cards that describe the disk itself.
+    #[test]
+    fn the_profile_tells_the_ui_which_engine_reads_native_basalt_by_the_best_card() {
+        use plinth_runtime::hardware::{GpuInfo, GpuSource, GpuVendor as RGpuVendor};
+        let gpu = |name: &str, cc: &str, mib: u64| GpuInfo {
+            name: name.into(), vendor: RGpuVendor::Nvidia, integrated: false, virtual_display: false,
+            vram_total_mib: Some(mib), vram_free_mib: Some(mib), driver_version: Some("621.40".into()),
+            compute_capability: Some(cc.into()), pci_bus_id: None, uuid: None, source: GpuSource::NvidiaSmi,
+        };
+        let mut p = profile_with_root(0);
+        p.gpus = vec![gpu("RTX 4090", "8.9", 24_563), gpu("RTX 5070 Ti", "12.0", 16_303)];
+        assert_eq!(profile_json(&p)["native_basalt_engine"], "basalt", "Blackwell outranks Ada 4090 for best_card");
+        p.gpus = vec![gpu("RTX 3090", "8.6", 24_576), gpu("RTX 4070", "8.9", 12_288)];
+        assert_eq!(profile_json(&p)["native_basalt_engine"], "basalt_ada", "Ada 4070 outranks Ampere 3090 for best_card");
+        p.gpus = vec![gpu("RTX 4080", "8.9", 16_303)];
+        assert_eq!(profile_json(&p)["native_basalt_engine"], "basalt_ada");
+        p.gpus = vec![gpu("RTX 5070 Ti", "12.0", 16_303)];
+        assert_eq!(profile_json(&p)["native_basalt_engine"], "basalt");
+    }
+
     #[test]
     fn the_proposed_library_carries_its_own_free_space_and_the_volume_keeps_the_disk_figure() {
         let d = tempfile::tempdir().unwrap();

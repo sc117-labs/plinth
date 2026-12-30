@@ -81,7 +81,8 @@ pub(super) fn make_with_scan(app: &App, root: &Path, id: EngineId, include_saved
     let dl = downloader(app, root);
     let scans = super::engine::scan_dirs(app, include_saved);
     let origin = "a folder you chose";
-    let mirrors = plinth_engines::mirrors::EngineMirrors::of_settings(&app.settings());
+    let settings = app.settings();
+    let mirrors = plinth_engines::mirrors::EngineMirrors::of_settings(&settings);
     Ok(match id {
         EngineId::Strata => {
             let mut a = StrataAdapter::new(lib);
@@ -106,7 +107,7 @@ pub(super) fn make_with_scan(app: &App, root: &Path, id: EngineId, include_saved
             Arc::new(a)
         }
         EngineId::Basalt => {
-            let mut a = BasaltAdapter::new(lib);
+            let mut a = BasaltAdapter::new(lib).with_proxy(settings.proxy.as_deref());
             if let Some(d) = dl {
                 a = a.with_downloader(d);
             }
@@ -117,7 +118,7 @@ pub(super) fn make_with_scan(app: &App, root: &Path, id: EngineId, include_saved
             Arc::new(a)
         }
         EngineId::BasaltAda => {
-            let mut a = BasaltAdapter::new_ada(lib);
+            let mut a = BasaltAdapter::new_ada(lib).with_proxy(settings.proxy.as_deref());
             if let Some(d) = dl {
                 a = a.with_downloader(d);
             }

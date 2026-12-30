@@ -38,6 +38,10 @@ fn engine_mirrors() -> plinth_engines::mirrors::EngineMirrors {
     plinth_engines::mirrors::EngineMirrors::of_settings(&settings)
 }
 
+fn engine_proxy() -> Option<String> {
+    plinth_runtime::settings::SettingsStore::default_location().and_then(|s| s.load()).ok().and_then(|s| s.proxy)
+}
+
 #[derive(Args, Clone)]
 pub struct LibraryArgs {
     /// Library root (engines, runs, downloads live under it). Also read from PLINTH_LIBRARY; default: the library the Plinth app uses.
@@ -161,8 +165,9 @@ impl LibraryArgs {
                 Adapter::Poly(Arc::new(a))
             }
             EngineId::Basalt | EngineId::BasaltAda => {
+                let proxy = engine_proxy();
                 let mut a = if id == EngineId::BasaltAda {
-                    BasaltAdapter::new_ada(lib)
+                    BasaltAdapter::new_ada(lib).with_proxy(proxy.as_deref())
                 } else {
                     BasaltAdapter::new(lib)
                 }.with_mirrors(engine_mirrors());

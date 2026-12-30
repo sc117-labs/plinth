@@ -74,7 +74,8 @@ function engineRows() {
   // filters its engine_list row; this guard keeps a stale row from appearing on another card after a hardware refresh.
   const gpus = Array.isArray(S.hw?.gpus) ? S.hw.gpus : null;
   const primary = gpus ? (gpus.find((g) => !g.virtual_display) || gpus[0]) : null;
-  const adaCard = !gpus || String(primary?.cuda_cc || '') === '8.9';
+  const hint = S.hw?.native_basalt_engine;
+  const adaCard = hint === 'basalt_ada' ? true : hint === 'basalt' ? false : (!gpus || String(primary?.cuda_cc || '') === '8.9');
   return S.engines.filter((e) => e.id !== 'basalt_ada' || adaCard).map((e) => {
     const id = e.id;
     const displayName = id === 'basalt_ada' ? (ENGINE_NAME[id] || e.name) : e.name;

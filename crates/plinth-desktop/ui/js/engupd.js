@@ -10,6 +10,9 @@ const ORDER = ['llama_cpp', 'strata', 'polystrata', 'basalt', 'basalt_ada'];
 
 /** The Ada card rule shared with the Engines page: Basalt-Ada is offered only on compute capability 8.9. */
 function adaCard() {
+  const hint = S.hw?.native_basalt_engine;
+  if (hint === 'basalt_ada') return true;
+  if (hint === 'basalt') return false;
   const gpus = Array.isArray(S.hw?.gpus) ? S.hw.gpus : null;
   if (!gpus) return true;
   const primary = gpus.find((g) => !g.virtual_display) || gpus[0];
