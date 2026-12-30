@@ -211,6 +211,27 @@ test('ticking the new-conversation option opens the warning and unchecking it th
   assert.equal(pi.permissionOf(chats.blank()), 'ask');
 });
 
+test('a new Pi conversation keeps the resolved full-access default and badge during its first running turn', async () => {
+  S.settings = { data_dir: 'C:\\PlinthData', pi_full_default: true, pi_full_ack: true };
+  fake.piInstalled = true;
+  fake.piFullDefault = true;
+  await act('chats-new');
+  await settle();
+  assert.equal(await pi.setMode(S.chat, 'pi'), true);
+  await settle();
+  h.type('hello with full default');
+  await act('chat-send');
+  await settle();
+  const id = S.chat.cid;
+  assert.ok(id != null, 'the new conversation was created');
+  assert.ok(fake.running.size > 0, 'the first turn is still running');
+  assert.equal(fake.conversations.get(id).settings.pi_permission, 'full');
+  assert.equal(pi.permissionOf(S.chat), 'full', 'the page keeps the backend-resolved default permission during the first turn');
+  assert.ok($('#chat-part-dest .chat-full-badge'), 'the full-access badge is visible while the first turn runs');
+  fake.end(id, 'done');
+  await settle();
+});
+
 test('every full-access bilingual string exists, names the risk and never claims full access is a sandbox', () => {
   const keys = [
     'chats.pi_perm_full', 'chats.pi_perm_full_desc', 'chats.pi_tools_full_desc', 'chats.pi_full_default',

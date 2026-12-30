@@ -629,7 +629,7 @@ export async function send(v, text, files = [], typed = true, target = { kind: '
         if (v.settings === settings) v.settings = null;
         if (unmade === v) unmade = blank();
         sent(v);
-        Object.assign(v, { cid: c.id, meta: { ...c, settings }, version: c.version, made: true });
+        Object.assign(v, { cid: c.id, meta: { ...c, settings: c.settings && typeof c.settings === 'object' ? c.settings : settings }, version: c.version, made: true });
         v.toolsSaved = cloneTools(createdWith);
         views.set(c.id, v);
         put(c);
