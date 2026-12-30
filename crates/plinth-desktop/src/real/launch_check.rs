@@ -61,7 +61,7 @@ pub(super) fn specialist(adapter: &dyn EngineAdapter, facts: &HardwareFacts) -> 
 /// Advisory only. Windows may resolve a DLL from outside the build. With several eligible builds
 /// the selected one depends on the model, so report only names missing from all of them.
 pub(super) fn missing_runtime(id: EngineId, builds: &[InstalledBuild]) -> Vec<String> {
-    if !cfg!(windows) || id != EngineId::Basalt {
+    if !cfg!(windows) || !id.is_basalt_family() {
         return vec![];
     }
     let mut sets = builds.iter().map(basalt::missing_cuda_runtime);

@@ -7,10 +7,13 @@
 // offer of a plan the prepare screen has already made. No DOM and no imports, so tools/test-model-card-pack.mjs can test the
 // decisions the way the update card's fields are tested, without a window.
 
-/** The published native Basalt pack Plinth knows of, from the basalt row of the engine list, or null. */
+/** The published native Basalt pack Plinth knows of, from the basalt row of the engine list
+ *  (official Basalt or, when that row is absent, the community Basalt-Ada row), or null. */
 export const publishedPack = (engines) => {
-  const np = engines?.find?.((e) => e.id === 'basalt')?.native_pack;
-  return np && np.known ? np : null;
+  const bs = engines?.find?.((e) => e.id === 'basalt');
+  const ada = engines?.find?.((e) => e.id === 'basalt_ada');
+  const np = (bs?.native_pack?.known ? bs.native_pack : null) || (ada?.native_pack?.known ? ada.native_pack : null);
+  return np || null;
 };
 
 /** The pack as a model of the library, when it is already here: { repo, file, size_gb }, else null. */
@@ -76,7 +79,7 @@ export function packLine({ card, engines, library, offer } = {}) {
   if (!f) return null;
   // the pack itself is not offered next to itself, and a card no engine would convert has nothing to convert
   if (/\.basalt$/i.test(String(f.name || ''))) return null;
-  if (!(card.engines || []).includes('basalt')) return null;
+  if (!(card.engines || []).some((id) => id === 'basalt' || id === 'basalt_ada')) return null;
   const np = publishedPack(engines);
   if (!np) return null;
   // the offer says plainly when the pack holds another model: that is not this card's business

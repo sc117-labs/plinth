@@ -229,9 +229,11 @@ impl EngineKey {
     pub fn as_engine_id(&self) -> Option<EngineId> {
         match self.0.as_str() {
             "llama_cpp" => Some(EngineId::LlamaCpp),
+            "ninfer" => Some(EngineId::Ninfer),
             "strata" => Some(EngineId::Strata),
             "polystrata" => Some(EngineId::Polystrata),
             "basalt" => Some(EngineId::Basalt),
+            "basalt_ada" => Some(EngineId::BasaltAda),
             "kvmem" => Some(EngineId::Kvmem),
             _ => None,
         }
@@ -1118,7 +1120,7 @@ impl LaunchSpec {
             // not inside the engine build folder. Accept only the interpreter `engine.json` itself
             // records for that build (`components.python`), after canonicalizing both paths; every
             // other program outside the verified build folder stays refused.
-            let bundled_python = matches!(self.engine_id.as_str(), "polystrata" | "strata" | "basalt")
+            let bundled_python = matches!(self.engine_id.as_str(), "polystrata" | "strata" | "basalt" | "basalt_ada")
                 && crate::engine_build::installed_from(build_dir)
                     .and_then(|b| b.components.get("python").cloned())
                     .and_then(|p| p.canonicalize().ok())
@@ -1476,10 +1478,13 @@ mod tests {
         let key = EngineKey::new("plinth_audio").unwrap();
         assert_eq!(key.as_str(), "plinth_audio");
         assert_eq!(key.as_engine_id(), None);
-        assert_eq!(
-            EngineKey::from(EngineId::LlamaCpp).as_engine_id(),
-            Some(EngineId::LlamaCpp)
-        );
+        for id in EngineId::ALL {
+            assert_eq!(
+                EngineKey::from(id).as_engine_id(),
+                Some(id),
+                "EngineKey must round-trip every EngineId variant: {id:?}"
+            );
+        }
         for bad in [
             "",
             "Strata",

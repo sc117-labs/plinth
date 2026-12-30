@@ -49,6 +49,8 @@ pub const LLAMA_REPO: &str = "ggml-org/llama.cpp";
 pub const STRATA_REPO: &str = "Niko1221/Strata";
 pub const POLYSTRATA_REPO: &str = "simplexai-labs/PolyStrata";
 pub const BASALT_REPO: &str = "jesdga95/basalt";
+/// The community Ada/RTX 40 fork's own repository; its releases and updates never mix with official Basalt.
+pub const BASALT_ADA_REPO: &str = "KurrynDev13/Basalt-Ada";
 
 /// How an engine is updated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -568,6 +570,17 @@ impl Updater {
         EngineId::ALL.iter().filter(|e| **e != EngineId::Ninfer && **e != EngineId::Kvmem).map(|e| self.check_one(*e, force)).collect()
     }
 
+    /// Like [`check_all`](Self::check_all), but the optional community Basalt-Ada build is checked
+    /// only on Ada (RTX 40) cards: other cards never query its repository.
+    pub fn check_all_for_hardware(&self, hw: &crate::hardware::HardwareFacts, force: bool) -> Vec<EngineUpdateInfo> {
+        if force { self.clear_check_cache(); }
+        let ada = crate::recommend::is_ada(hw);
+        EngineId::ALL.iter()
+            .filter(|e| **e != EngineId::Ninfer && **e != EngineId::Kvmem && (**e != EngineId::BasaltAda || ada))
+            .map(|e| self.check_one(*e, force))
+            .collect()
+    }
+
     pub fn check(&self, engine: EngineId, force: bool) -> EngineUpdateInfo {
         if force { self.clear_check_cache(); }
         self.check_one(engine, force)
@@ -951,8 +964,23 @@ fn engine_asset_matches(engine: EngineId, name: &str) -> bool {
             _ => name.starts_with("strata-poly-windows-x64-") && name.ends_with(".zip") && !name.contains("-hip-"),
         },
         EngineId::Basalt => match HostPlatform::host() {
-            HostPlatform::Linux => name.starts_with("basalt-") && name.ends_with("-linux-x64.tar.gz"),
-            _ => name.starts_with("basalt-") && name.ends_with("-windows-x64.zip"),
+            HostPlatform::Linux => name.starts_with("basalt-") && !name.contains("-ada.")
+                    && name.ends_with("-linux-x64.tar.gz"),
+            _ => { name.starts_with("basalt-") && !name.contains("-ada.")
+                    && name.ends_with("-windows-x64.zip")
+            }
+        },
+        EngineId::BasaltAda => match HostPlatform::host() {
+            HostPlatform::Linux => {
+                name.starts_with("basalt-v")
+                    && name.contains("-ada.")
+                    && name.ends_with("-linux-x64.tar.gz")
+            }
+            _ => {
+                name.starts_with("basalt-v")
+                    && name.contains("-ada.")
+                    && name.ends_with("-windows-x64.zip")
+            }
         },
         EngineId::LlamaCpp => false,
         EngineId::Ninfer => false,

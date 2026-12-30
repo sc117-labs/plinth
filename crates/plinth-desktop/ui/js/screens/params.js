@@ -35,8 +35,17 @@ const nativeStrata = () => T.engine === 'strata' && /\.strata$/i.test(T.file || 
 // placeholder template on every platform because it has no resolved package paths, backend, GPU or run folder.
 const copyCommandDisabled = () => T.engine === 'kvmem' || (T.engine === 'ninfer' && onWindows());
 const copyCommandHint = () => T.engine === 'kvmem' ? 'params.kvmem_command_template' : 'params.ninfer_command_shell';
+const isBasalt = (engine) => engine === 'basalt' || engine === 'basalt_ada';
 const PACK_ENGINE = { strata: 'strata', basalt: 'basalt', ninfer: 'ninfer' };
-const packEngineOf = (file) => PACK_ENGINE[/\.(strata|basalt|ninfer)$/i.exec(String(file || ''))?.[1]?.toLowerCase()] || '';
+const backendBasaltEngine = () => {
+  const id = S.hw?.native_basalt_engine;
+  return id === 'basalt' || id === 'basalt_ada' ? id : '';
+};
+const packEngineOf = (file) => {
+  const ext = /\.(strata|basalt|ninfer)$/i.exec(String(file || ''))?.[1]?.toLowerCase();
+  if (ext === 'basalt') return backendBasaltEngine();
+  return PACK_ENGINE[ext] || '';
+};
 const onWindows = () => /windows/i.test(String(S.hw?.os || (typeof navigator !== 'undefined' ? navigator.platform : '') || ''));
 const tuningSupport = () => TUNING_OF[!nativeStrata() || T.engine !== 'strata' ? T.engine : 'strata_native'] || {};
 
@@ -71,6 +80,7 @@ const TUNING_OF = {
   // and its request-slot count from `max-running` in the same config (the `parallel` key on v0.6.2): one instance's
   // concurrency, so the same control the other engines take; Plinth writes it only when the person set it.
   basalt: { kv: true, devices: true, parallel: true },
+  basalt_ada: { kv: true, devices: true, parallel: true },
   ninfer: Object.fromEntries(['parallel', 'prefill', 'drafting', 'devices', ...NINFER_FIELDS].map((k) => [k, true])),
   kvmem: { kv: true, vram_reserve_mib: true, prefill: true, devices: true },
 };
@@ -255,7 +265,7 @@ function defaultsCtx(preset = T.preset) {
   // and 1024 on Low video memory (`control::context_for`). The card's `verdict.ctx` (4096 for a local/native pack card,
   // 8192 otherwise) is a *recommendation*, not the number a start writes: showing it as the value made the page and the
   // first start disagree, and a save turned the suggestion into a setting nobody made.
-  if (T.engine === 'basalt') return preset === 'low_vram' ? 1024 : 2048;
+  if (isBasalt(T.engine)) return preset === 'low_vram' ? 1024 : 2048;
   // NInfer's generated presets carry their own context length (ninfer::preset_values).
   if (T.engine === 'ninfer') return preset === 'long_context' ? 32768 : preset === 'low_vram' ? 8192 : 16384;
   if (T.engine === 'kvmem') return preset === 'long_context' ? 131072 : preset === 'low_vram' ? 16384 : 65536;
@@ -290,7 +300,7 @@ function toFile() {
     // saving something else (an alias, a tuning field) never turns an explicit value into a slider step. A page that shows
     // Plinth's own default (nothing was touched and the file states none) writes no context at all: the start uses the
     // adapter's default for the preset, which is what the page and the preview show, and no recommendation becomes a setting.
-    context: T.touched.has('ctx') ? (Number(v.ctx) || null) : (T.keep.ctx != null ? Number(T.keep.ctx) : ((T.engine === 'basalt' || T.engine === 'ninfer' || T.engine === 'kvmem') ? null : (Number(v.ctx) || null))),
+    context: T.touched.has('ctx') ? (Number(v.ctx) || null) : (T.keep.ctx != null ? Number(T.keep.ctx) : ((isBasalt(T.engine) || T.engine === 'ninfer' || T.engine === 'kvmem') ? null : (Number(v.ctx) || null))),
     alias: String(v.alias || '').trim() || null,
     embedding: !!v.embedding,
     extra_args: [...(v.extra_args || [])],
@@ -477,7 +487,10 @@ async function load() {
   T.fingerprint = r?.fingerprint || null;
   T.path = r?.path || T.problem?.path || '';
   const fileEngine = T.file_?.engine;
-  const packEngine = packEngineOf(T.file || idParts[idParts.length - 1] || '');
+  const modelFile = T.file || idParts[idParts.length - 1] || '';
+  // On a `.basalt` pack, an engine saved by the person as basalt/basalt_ada wins over the card default.
+  const savedBasalt = /\.basalt$/i.test(modelFile) && (fileEngine === 'basalt' || fileEngine === 'basalt_ada') ? fileEngine : '';
+  const packEngine = savedBasalt || packEngineOf(modelFile);
   const active = instOf();
   const inst = active?.state === 'running' ? active.engine : '';
   // Only the exact selected library row supplies its engine; another revision of the same
@@ -750,9 +763,9 @@ function ctxControl(v, maxCtx, d) {
   const note = f.known ? t('params.ctx_declared', { tokens: f.declared, source: t(`params.ctx_source.${f.source}`) }) : t('params.ctx_unknown');
   // Two numbers, said apart for Basalt: the one a start writes (its own default for the preset, or the person's) and the
   // card's recommendation. The recommendation is never written by a save that did not set it.
-  const rec = T.engine === 'basalt' ? cardRecommendationCtx() : recommendedCtx();
+  const rec = isBasalt(T.engine) ? cardRecommendationCtx() : recommendedCtx();
   const own = defaultsCtx();
-  const basaltNote = T.engine === 'basalt' && rec !== own && Number(v.ctx) === own ? t('params.ctx_basalt_default', { tokens: own, recommended: rec }) : '';
+  const basaltNote = isBasalt(T.engine) && rec !== own && Number(v.ctx) === own ? t('params.ctx_basalt_default', { tokens: own, recommended: rec }) : '';
   return `<div class="ctx-set"><div class="input-row"><input class="input ctx-num" id="ctx-num" type="number" inputmode="numeric" min="${ctxFloor()}" max="${maxCtx}" step="${CTX_STEP}" value="${esc(String(v.ctx))}" data-p="ctx" ${d}><span class="ctx-unit t-meta">${t('params.unit.tokens')}</span></div><input id="p-ctx" type="range" min="${ctxFloor()}" max="${maxCtx}" step="${CTX_STEP}" value="${esc(String(v.ctx))}" data-p="ctx" aria-label="${ta('params.context')}" ${d}><p class="why" id="ctx-note">${esc(note)}</p>${basaltNote ? `<p class="why" id="ctx-default">${esc(basaltNote)}</p>` : ''}</div>`;
 }
 function setCtx(n) {
@@ -896,7 +909,7 @@ for (const k of NINFER_FIELDS) UI_KEY[`tuning.${k}`] = k;
 const GROUP_KEY = { basics: 'params.group_basics', memory: 'params.group_memory', speed: 'params.group_speed', advanced: 'params.group_advanced' };
 const ctxCeiling = () => ctxMax(T.probe, T.vals?.ctx);
 /** The lowest length the two controls can hold: Plinth's own 2,048, or Basalt's 1,024, the value its Low-vram preset writes. */
-const ctxFloor = () => (T.engine === 'basalt' ? 1024 : CTX_MIN);
+const ctxFloor = () => (isBasalt(T.engine) ? 1024 : CTX_MIN);
 /** `--rope-freq-scale` for an extension from `stated` to `target`: the raw ggml knob, 1 / factor (`llama_cpp::rope_freq_scale`). */
 const ropeFreqScale = (stated, target) => (stated / target).toFixed(6).replace(/0+$/, '').replace(/\.$/, '');
 
@@ -1016,7 +1029,7 @@ export function argv() {
   // Basalt is started with a generated config file, not an argument line (`serve --config`), so the preview shows the
   // model entry Plinth writes — the word of the conversation cache precision in the engine's own spelling — and says that
   // it is the requested value. Basalt takes no rope flags, so the YaRN extension above is not part of it.
-  if (T.engine === 'basalt') return basaltPreview(v.kv, catOk('tuning.cache_type'), v.ctx, v.parallel);
+  if (isBasalt(T.engine)) return basaltPreview(v.kv, catOk('tuning.cache_type'), v.ctx, v.parallel);
   if (T.engine === 'ninfer') return ninferPreview(v, name, extra, quote);
   if (T.engine === 'kvmem') return kvmemPreview(name, v, extra, quote);
   const ctx = y.state === 'ok' || y.state === 'raw' ? y.target : v.ctx;
@@ -1738,7 +1751,7 @@ export function onInput(e) {
     T.preset = box.value;
     // With no length of its own, a Basalt page shows (and its config would use) the default of the preset it just picked:
     // its own default follows the preset, so the field follows it here; a length the person set stays theirs.
-    if ((T.engine === 'basalt' || T.engine === 'ninfer') && !T.touched.has('ctx') && T.keep.ctx == null) T.vals.ctx = defaultsCtx();
+    if ((isBasalt(T.engine) || T.engine === 'ninfer') && !T.touched.has('ctx') && T.keep.ctx == null) T.vals.ctx = defaultsCtx();
     return render();
   }
   if (box.id === 'p-devices-mode') {

@@ -41,6 +41,7 @@ use crate::model_digest;
 use crate::native_step;
 use crate::qwen4::{self, Gate, GGUF_SHARDS};
 
+pub mod ada;
 pub mod bridge;
 pub mod mtp;
 pub mod native_pack;
@@ -702,6 +703,13 @@ pub struct BasaltAdapter {
     downloader: Option<std::sync::Arc<dyn Downloader>>,
     /// Mirrors for the assets an install fetches; the shipped default until a caller with settings hands its list over.
     mirrors: crate::mirrors::EngineMirrors,
+    /// Official Basalt or the community Basalt-Ada fork: same protocol and adapter code, own engine id,
+    /// folder, card gate, repository, update chain and derived pack cache.
+    ada: bool,
+    /// Test-only GitHub client override for the API-backed Ada install path.
+    github: Option<crate::update::GithubClient>,
+    /// The person's configured proxy (Settings::proxy), used for Ada's release metadata lookup.
+    proxy: Option<String>,
 }
 
 /// Is `root` (the folder holding `BUILD-RECEIPT.json` and `src/bin/basalt.exe`) the pinned build?
@@ -754,10 +762,14 @@ struct ReleaseFolder {
 
 /// The files an official release folder has beside its executable: the serve tree, the tool the converter imports and the Qwen4
 /// profile the release ships. Every recognition route requires exactly these.
+pub(super)
 fn release_layout_ok(root: &Path) -> bool {
     root.join("serve").join("__init__.py").is_file()
         && root.join("tools").join("model_file.py").is_file()
         && root.join("data").join("profiles").join("qwen4exp-40x256.prof").is_file()
+        // Basalt-Ada packages bundle a converter (tools/convert); official release archives do
+        // not, so a folder with that layout is never mistaken for an official Basalt package.
+        && !root.join("tools").join("convert").join("convert.py").is_file()
 }
 
 /// `v0.7.2`: the shape `basalt --version` answers and the one every version comparison in this crate reads
@@ -805,6 +817,28 @@ fn detect_release_with(root: &Path, exe: &Path, pins: &[(&str, u64, &str)]) -> O
     Some(ReleaseFolder {
         version: version.to_string(),
         recognition: format!("official Basalt {version} release: basalt.exe SHA-256 matches the pinned release exe ({sha})"),
+    })
+}
+
+/// Recognises an unpacked Basalt-Ada release folder (its own pins and layout with the bundled converter).
+fn detect_ada_release_with(
+    root: &Path,
+    exe: &Path,
+    pins: &[(&str, u64, &str)],
+) -> Option<ReleaseFolder> {
+    let (version, _size, sha) = pins
+        .iter()
+        .find(|(_, s, _)| std::fs::metadata(exe).map(|m| m.len()).ok() == Some(*s))?;
+    let (got, _) = sha256_file(exe).ok()?;
+    if got != *sha {
+        return None;
+    }
+    if !ada::layout_ok(root) {
+        return None;
+    }
+    Some(ReleaseFolder {
+        version: version.to_string(),
+        recognition: format!("community Basalt-Ada {version} release: basalt.exe SHA-256 matches the pinned release exe ({sha}); layout carries the bundled converter"),
     })
 }
 
@@ -1204,7 +1238,7 @@ pub(crate) fn serve_python_env(build: &InstalledBuild) -> ServePythonEnv {
 /// differently, and an explicit build in `opts` stays the user's choice); keep the result
 /// pinned only in these launch options, never in the saved profile.
 pub fn checked_switch_options(adapter: &dyn EngineAdapter, model: &ModelFiles, mut opts: LaunchOptions) -> Result<LaunchOptions> {
-    if adapter.id() != EngineId::Basalt {
+    if ! adapter.id().is_basalt_family() {
         return Ok(opts);
     }
     let plan = adapter.plan(model, &opts)?;
@@ -1380,7 +1414,49 @@ fn find_converter(root: &Path, explicit: Option<&Path>) -> Option<PathBuf> {
 
 impl BasaltAdapter {
     pub fn new(library: Library) -> Self {
-        Self { library, scan_dirs: vec![], python: None, converter: None, downloader: None, mirrors: crate::mirrors::EngineMirrors::defaults() }
+        Self { library, scan_dirs: vec![], python: None, converter: None, downloader: None, mirrors: crate::mirrors::EngineMirrors::defaults(), ada: false, github: None, proxy: None }
+    }
+
+    /// The optional community Basalt-Ada build (Ada / RTX 40): separate engine id, folder, repository,
+    /// update chain and derived cache, sharing the Basalt protocol and `.basalt` pack support.
+    pub fn new_ada(library: Library) -> Self {
+        Self {
+            library,
+            scan_dirs: vec![],
+            python: None,
+            converter: None,
+            downloader: None,
+            mirrors: crate::mirrors::EngineMirrors::defaults(),
+            ada: true,
+            github: None,
+            proxy: None,
+        }
+    }
+
+    pub fn is_ada(&self) -> bool {
+        self.ada
+    }
+
+    pub fn engine_id(&self) -> EngineId {
+        if self.ada {
+            EngineId::BasaltAda
+        } else {
+            EngineId::Basalt
+        }
+    }
+
+    /// Tests only: point the API-backed Ada install at a loopback GitHub server.
+    #[doc(hidden)]
+    pub fn with_github(mut self, gh: crate::update::GithubClient) -> Self {
+        self.github = Some(gh);
+        self
+    }
+
+    /// The proxy from the person's settings: the Ada install's release metadata lookup goes through it,
+    /// just like the engine update checks and the package download.
+    pub fn with_proxy(mut self, proxy: Option<&str>) -> Self {
+        self.proxy = proxy.map(str::to_string);
+        self
     }
 
     /// Downloader used by [`install`](EngineAdapter::install); default is the `plinth-runtime` one.
@@ -1414,6 +1490,44 @@ impl BasaltAdapter {
 
     pub fn library(&self) -> &Library {
         &self.library
+    }
+
+    /// Installs the Ada fork from its own GitHub release: the release metadata and the archive digest
+    /// are read from GitHub's official API (never a pinned checksum), the downloaded bytes are checked
+    /// against it before anything is unpacked or recorded.
+    fn install_ada(&self, sink: &dyn Progress) -> Result<InstalledBuild> {
+        if let Some(done) = self.installed().into_iter().next() {
+            return Ok(done);
+        }
+        let mut updater = crate::update::Updater::new(self.library.clone(), self.mirrors.prefixes(), self.proxy.as_deref())?;
+        if let Some(gh) = self.github.clone() {
+            updater = updater.with_github(gh);
+        }
+        if let Some(dl) = self.downloader.clone() {
+            updater = updater.with_downloader(dl);
+        }
+        let target = updater.resolve_target(EngineId::BasaltAda, None, false)?;
+        let file = target
+            .files
+            .first()
+            .ok_or_else(|| Error::Unsupported("The Basalt-Ada release has no package.".into()))?;
+        if target.files.len() != 1
+            || file.trust != crate::update::ChecksumTrust::GithubOfficial
+            || file.sha256.is_none()
+            || file.size == 0
+        {
+            return Err(Error::Unsupported(format!(
+                "The checksum of {} did not come from GitHub's official API, so nothing was downloaded.",
+                file.name
+            )));
+        }
+        install::with_ctx_and_mirrors(
+            &self.library,
+            &self.downloader,
+            &self.mirrors,
+            sink,
+            |ctx| install::install_basalt_ada(ctx, &target),
+        )
     }
 
     fn pick_build(&self, opts: &LaunchOptions) -> Result<InstalledBuild> {
@@ -1740,7 +1854,7 @@ impl BasaltAdapter {
             });
         }
         Ok(Job {
-            engine: EngineId::Basalt,
+            engine: self.engine_id(),
             kind: KIND,
             inputs: self.pack_inputs_for(build, model, projector)?,
             steps,
@@ -1844,7 +1958,7 @@ impl BasaltAdapter {
                 None => SourceInput::new(format!("{}projector", qwen4::UNHASHED), qwen4::file_identity(p)),
             });
         }
-        Ok(Inputs { engine_id: "basalt".into(), engine_version: Self::pack_engine_version(build), format_version: 1, prep_flags: prep_flags_for(&build.build.version, projector.is_some()), sources })
+        Ok(Inputs { engine_id: self.engine_id().as_str().into(), engine_version: Self::pack_engine_version(build), format_version: 1, prep_flags: prep_flags_for(&build.build.version, projector.is_some()), sources })
     }
 
     pub fn pack_status(&self, build: &InstalledBuild) -> Result<(PathBuf, Status)> {
@@ -1853,7 +1967,7 @@ impl BasaltAdapter {
         let mut best: Option<(PathBuf, Status)> = None;
         for shards in qwen4::gguf_source_variants() {
             let inputs = self.pack_inputs_from(build, &CodeDigests::current(), shards, None, None)?;
-            let (dir, st) = derived::lookup(&self.library, EngineId::Basalt, KIND, &inputs)?;
+            let (dir, st) = derived::lookup(&self.library, self.engine_id(), KIND, &inputs)?;
             if st.usable() {
                 return Ok((dir, st));
             }
@@ -1869,13 +1983,14 @@ impl BasaltAdapter {
     /// the pack is offered and the engine decides at start. `projector` is the plan's own projector choice, as for
     /// [`BasaltAdapter::pack_inputs_for`]: the pack with the vision tower and the text-only pack are two different packs.
     pub fn pack_status_for(&self, build: &InstalledBuild, model: &ModelFiles, projector: Option<&Path>) -> Result<(PathBuf, Status)> {
-        derived::lookup(&self.library, EngineId::Basalt, KIND, &self.pack_inputs_for(build, model, projector)?)
+        derived::lookup(&self.library,
+            self.engine_id(), KIND, &self.pack_inputs_for(build, model, projector)?)
     }
 
     /// Every stamped pack in the library and what its stamp says made it (version, settings, converter files). Packs whose
     /// stamp cannot be read are left out.
     pub fn packs_made(&self) -> Vec<PackMaker> {
-        let dir = self.library.root().join("derived").join(EngineId::Basalt.as_str());
+        let dir = self.library.root().join("derived").join(self.engine_id().as_str());
         let mut out: Vec<PackMaker> = std::fs::read_dir(dir)
             .into_iter()
             .flatten()
@@ -1938,13 +2053,13 @@ impl BasaltAdapter {
         let commit = ready.str_at("/identity/engine/source").and_then(|s| s.rsplit(' ').next()).unwrap_or("");
         let flags = ready.get("/identity/flags").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
         let recorded = Inputs {
-            engine_id: "basalt".into(),
+            engine_id: self.engine_id().as_str().into(),
             engine_version: format!("{}+{commit}", ready.str_at("/identity/engine/version").unwrap_or("")),
             format_version: 1,
             prep_flags: flags,
             sources,
         };
-        derived::require_same_identity(EngineId::Basalt, KIND, &ready, &recorded, &expected)?;
+        derived::require_same_identity(self.engine_id(), KIND, &ready, &recorded, &expected)?;
         let mut notes = Vec::new();
         for (i, pin) in GGUF_SHARDS.iter().enumerate() {
             let rec = recorded_sources.get(i).ok_or_else(|| Error::Unsupported(format!("The record names no source for shard {}; identity not confirmed.", i + 1)))?;
@@ -1966,7 +2081,8 @@ impl BasaltAdapter {
             size: ready.get("/size").and_then(Value::as_u64).unwrap_or(0),
             sha256: ready.str_at("/sha256").map(str::to_string),
         }];
-        derived::adopt(&self.library, EngineId::Basalt, KIND, &recorded, &expected, &ready, &outs, verify_output_hash, notes, sink)
+        derived::adopt(&self.library,
+            self.engine_id(), KIND, &recorded, &expected, &ready, &outs, verify_output_hash, notes, sink)
     }
 }
 
@@ -2066,7 +2182,7 @@ pub struct PackMaker {
 fn native_prepared(plan: &PrepPlan, pack: &Path, sha: &str) -> Result<Prepared> {
     let port = free_port().map_err(|e| Error::Io { path: PathBuf::from("127.0.0.1"), source: e })?;
     Ok(Prepared {
-        engine: EngineId::Basalt,
+        engine: plan.engine,
         model: plan.model.clone(),
         options: plan.options.clone(),
         build: plan.build.clone(),
@@ -2425,7 +2541,18 @@ fn kv_plan_warnings(build: &InstalledBuild, model: &ModelFiles, opts: &LaunchOpt
 /// start it and the pack's own metadata, read without running any program of the engine (a catalog request never starts
 /// one, so the build's own flag list stays unknown here and the start reads it).
 pub fn kv_facts_of(lib: &Library, model: &ModelFiles) -> kvsupport::Facts {
-    match BasaltAdapter::new(lib.clone()).installed().into_iter().next() {
+    kv_facts_of_engine(lib, model, EngineId::Basalt)
+}
+
+/// The same for one of the two Basalt engine identities (official or the Ada fork), so the derived
+/// pack and flag evidence follow the engine the caller is asking about.
+pub fn kv_facts_of_engine(lib: &Library, model: &ModelFiles, engine: EngineId) -> kvsupport::Facts {
+    let adapter = if engine == EngineId::BasaltAda {
+        BasaltAdapter::new_ada(lib.clone())
+    } else {
+        BasaltAdapter::new(lib.clone())
+    };
+    match adapter.installed().into_iter().next() {
         Some(build) => kv_facts(&build, model, false),
         None => kvsupport::Facts {
             pack: native_pack::is_basalt_pack(model).then(|| pack_meta::read(model.first()).ok()).flatten(),
@@ -2450,7 +2577,7 @@ fn kv_decision_for(build: &InstalledBuild, model: &ModelFiles, opts: &LaunchOpti
     // its text, so a model path or an alias that happens to hold the word decides nothing.
     let written = config_json_kv(model.first(), "", 2048, 0, None, has_parallel_key(&build.build.version), vision_on(opts), 0, control::thinking_off_by_default(), "fp16");
     let facts = kvsupport::Facts { kv_resident: config_kv_resident(&written), ..kv_facts(build, model, probe) };
-    kvsupport::decide(EngineId::Basalt, opts.tuning.cache_type, &facts)
+    kvsupport::decide(build.build.engine, opts.tuning.cache_type, &facts)
 }
 
 /// Whether a Basalt config carries an **effective** `kv-resident` setting: a real key of the engine block or of a model
@@ -2561,6 +2688,13 @@ impl BasaltAdapter {
     /// (size and SHA-256 of `bin/basalt.exe`), so a fixture can be imported with a test pin instead of a 272 MB stand-in. Nothing
     /// else about the import decision differs, and a release build ships only the real pins.
     fn import_with_pins(&self, found: &FoundBuild, pins: &[(&str, u64, &str)], sink: &dyn Progress) -> Result<InstalledBuild> {
+        if self.ada {
+            // Ada folders are recognised only by the Ada pin table or the Ada install records; the
+            // official prototype receipt and official pins/records are never routes here.
+            let release = detect_ada_release_with(&found.root, &found.server_exe, pins)
+                .or_else(|| self.detect_ada_release_by_record(&found.root, &found.server_exe));
+            return self.import_recognised(found, false, release, pins, sink);
+        }
         // Which route recognised this folder? The pinned receipt route keeps its exact check and layout; an official
         // release folder is recognised by its pinned exe hash (and, on the real scan, its `--version` answer), then by the
         // library's own install records.
@@ -2575,6 +2709,13 @@ impl BasaltAdapter {
     /// differs between the routes: the same links, the same record, the same refusals.
     pub(crate) fn import_recognised(&self, found: &FoundBuild, is_pinned: bool, release: Option<ReleaseFolder>, pins: &[(&str, u64, &str)], sink: &dyn Progress) -> Result<InstalledBuild> {
         if !is_pinned && release.is_none() {
+            if self.ada {
+                return Err(Error::Unsupported(format!(
+                    "{} is not a recognised community Basalt-Ada release (bin/basalt.exe SHA-256 and the bundled converter layout are checked). Recognised releases: {}. Official Basalt folders are never accepted here; install from `plinth engine install --engine basalt_ada` or import a verified Basalt-Ada release folder.",
+                    found.root.display(),
+                    pins.iter().map(|(v, _, _)| *v).collect::<Vec<_>>().join(", ")
+                )));
+            }
             return Err(Error::Unsupported(format!(
                 "{} is neither the pinned Basalt {VERSION} build (BUILD-RECEIPT.json / executable hash) nor an official Basalt release (bin/basalt.exe SHA-256). Recognised releases: {}. A later official release is recognised once Plinth has installed that release itself from a checksum it trusts (`plinth engine update`), which records its executable in this library. A folder of a release Plinth has never installed here can be checked against the official package with `plinth engine import --engine basalt --verify-official <folder> --release <tag>`, which shows the release, where its checksum comes from and what fetching the package would transfer, and downloads no engine package until you confirm (the release and its checksum may be looked up online).",
                 found.root.display(),
@@ -2589,7 +2730,11 @@ impl BasaltAdapter {
         let comp = |k: &str| found.components.get(k).cloned();
         // The converter and runtime may be Plinth's own pinned components: record those by library-relative path so a
         // moved library still finds them, exactly as a downloaded build records them.
-        let lib_converter = comp("converter_dir").and_then(|p| crate::install::basalt_converter_for(&self.library, &found.version).filter(|c| *c == p));
+        let lib_converter = if self.ada {
+            None
+        } else {
+            comp("converter_dir").and_then(|p| crate::install::basalt_converter_for(&self.library, &found.version).filter(|c| *c == p))
+        };
         let lib_runtime = comp("runtime_dir").and_then(|p| crate::install::basalt_runtime_dir(&self.library).filter(|r| *r == p));
         let r = &found.root;
         // The executable and its serve tree are the layout the identity check recognised; a build that lacks one of the folders is
@@ -2605,8 +2750,13 @@ impl BasaltAdapter {
             )
         } else {
             let found_rel = release.expect("checked above");
+            let exe_name = if self.ada {
+                crate::assets::basalt_exe_name()
+            } else {
+                "basalt.exe"
+            };
             (
-                PathBuf::from("bin/basalt.exe"),
+                PathBuf::from("bin").join(exe_name),
                 [("bin/basalt-probe.exe", r.join("bin").join("basalt-probe.exe")), ("LICENSE", r.join("LICENSE")), ("THIRD_PARTY_LICENSES", r.join("THIRD_PARTY_LICENSES"))],
                 found_rel.version,
             )
@@ -2643,6 +2793,25 @@ impl BasaltAdapter {
         let mut library_components: Vec<(String, PathBuf)> = Vec::new();
         let root = self.library.root().to_path_buf();
         if let Some(conv) = comp("converter_dir") {
+            if self.ada && ada::has_bundled_converter(&conv) {
+                // The community archive ships tools/convert + tools/*.py + data/draft-vocab; link each
+                // required converter file into the build's flat converter/ folder (never an official
+                // converter component).
+                for f in CONVERTER_FILES {
+                    let src = ada::converter_source(&conv, f)
+                        .expect("bundled converter checked complete");
+                    items.push(LinkItem {
+                        from: src,
+                        to: Path::new("converter").join(f),
+                    });
+                }
+                let vocab = conv.join("data").join("draft-vocab").join("qwen4-mtp.txt");
+                items.push(LinkItem {
+                    from: vocab,
+                    to: Path::new("converter").join(mtp::DRAFT_VOCAB_TXT),
+                });
+                linked.push(("converter_dir".into(), "converter".into()));
+            } else {
             match &lib_converter {
                 Some(_) => library_components.push(("converter_dir".into(), PathBuf::from(components_rel(&root, &conv)))),
                 None => {
@@ -2650,6 +2819,7 @@ impl BasaltAdapter {
                     linked.push(("converter_dir".into(), "converter".into()));
                 }
             }
+        }
         }
         // The CUDA 13 libraries the scan found, one record per name (issue #124). Each is linked beside the executable it
         // loads from — `<build>/bin` or `<build>/src/bin` — because Windows searches a program's own folder first: the engine
@@ -2695,7 +2865,7 @@ impl BasaltAdapter {
             }
         }
         let external_components: Vec<(String, PathBuf)> = comp("python").map(|py| vec![("python".into(), py)]).unwrap_or_default();
-        let build_ref = BuildRef { engine: EngineId::Basalt, version, backend: Backend::Cuda13 };
+        let build_ref = BuildRef { engine: self.engine_id(), version, backend: Backend::Cuda13 };
         // An existing build of the same version/backend is returned as it is by import_build (it may be the user's own
         // compiled build); only a newly imported official folder is marked as an official release.
         let dest = self.library.build_dir(build_ref.engine, &build_ref.dir_name());
@@ -2710,7 +2880,7 @@ impl BasaltAdapter {
             imported_from: found.root.clone(),
         };
         let build = engine_build::import_build(&self.library, &meta, &items, sink)?;
-        if official_release && !already_installed {
+        if official_release && !self.ada && !already_installed {
             engine_build::mark_official_release(&build.root)?;
         }
         Ok(build)
@@ -2719,10 +2889,28 @@ impl BasaltAdapter {
 
 impl EngineAdapter for BasaltAdapter {
     fn id(&self) -> EngineId {
-        EngineId::Basalt
+        self.engine_id()
     }
 
     fn probe_support(&self, hw: &HardwareFacts) -> Support {
+        if self.ada {
+            let (level, why) = ada::GATE.check(hw);
+            let mut reasons = vec![
+                format!(
+                    "Basalt-Ada is the community-maintained Ada/RTX 40 fork of Basalt from https://github.com/{}. Its package carries its own converter and the same .basalt format (container VERSION 3, LEGACY_VERSION 2).",
+                    ada::REPO
+                ),
+                "Plinth has not verified Basalt-Ada on a real RTX 40 card; only static comparison and --version/--help were checked.".to_string(),
+                "The build was compiled only for Ada cards (compute capability 8.9: RTX 40).".to_string(),
+            ];
+            reasons.extend(why);
+            let level = if level == SupportLevel::Works { SupportLevel::Limited } else { level };
+            let scope = format!(
+                "Basalt-Ada (Community Edition) is a community-maintained fork of Basalt for NVIDIA Ada cards; Plinth has not verified it on real RTX 40 hardware. It is intended for the models Basalt documents ({} and the other families in Basalt's model table); the engine decides at start and Plinth warns first.",
+                crate::qwen4::MODEL
+            );
+            return qwen4::support(level, scope, reasons);
+        }
         let (level, why) = GATE.check(hw);
         let mut reasons = vec![
             format!(
@@ -2738,12 +2926,13 @@ impl EngineAdapter for BasaltAdapter {
 
     fn probe_model(&self, model: &ModelFiles, hw: &HardwareFacts) -> Support {
         let base = self.probe_support(hw);
+        let display = if self.ada { "Basalt-Ada" } else { "Basalt" };
         let qwen35moe = model_is_qwen35moe(model);
         let installed = self.installed();
-        // Official Basalt 0.12.0+ archives leave Qwen3.6-35B-A3B (qwen35moe) out. Only when every installed build is
-        // known to be such an official release is the model unsupported here; a build made with
-        // `-DBASALT_MODELS=qwen35moe` (or an older official build) stays allowed and the engine decides.
-        let qwen35moe_unavailable = qwen35moe && !installed.is_empty() && installed.iter().all(official_release_without_qwen35moe);
+        // Official Basalt 0.12.0+ archives leave Qwen3.6-35B-A3B (qwen35moe) out. The Ada fork's release notes and
+        // README still list it, so this removal applies to official Basalt only.
+        let qwen35moe_unavailable = !self.ada
+            && qwen35moe && !installed.is_empty() && installed.iter().all(official_release_without_qwen35moe);
         let skipped_newest = || {
             installed.first().filter(|b| official_release_without_qwen35moe(b)).and_then(|newest| {
                 installed.iter().find(|b| !official_release_without_qwen35moe(b)).map(|older| qwen35moe_old_build_sentence(&newest.build.version, &older.build.version))
@@ -2771,12 +2960,12 @@ impl EngineAdapter for BasaltAdapter {
             }
             return s;
         }
-        match qwen4::require_gguf("Basalt", model) {
+        match qwen4::require_gguf(display, model) {
             Ok(()) => {
                 if qwen35moe_unavailable {
                     return Support { level: SupportLevel::Unsupported, reasons: vec![qwen35moe_refusal_sentence(installed.first().map_or(VERSION, |b| b.build.version.as_str()))], warnings: Vec::new() };
                 }
-                let mut warnings = qwen4::gguf_warnings("Basalt", model);
+                let mut warnings = qwen4::gguf_warnings(display, model);
                 if qwen35moe {
                     if let Some(w) = skipped_newest() {
                         warnings.push(w);
@@ -2786,7 +2975,7 @@ impl EngineAdapter for BasaltAdapter {
                 if let Some(g) = layer_groups_problem(&version, &model.facts) {
                     warnings.push(format!("{} Plinth converts the file anyway and the engine decides at start.", layer_groups_sentence(&version, g)));
                 }
-                qwen4::gguf_support(&self.library, base, model, "Basalt", warnings)
+                qwen4::gguf_support(&self.library, base, model, display, warnings)
             }
             Err(why) => Support { level: SupportLevel::Unsupported, reasons: vec![why], warnings: Vec::new() },
         }
@@ -2818,23 +3007,41 @@ impl EngineAdapter for BasaltAdapter {
     }
 
     fn recommend_build(&self, hw: &HardwareFacts) -> Option<BuildRef> {
+        if self.ada {
+            return ada::GATE.package(hw).map(|backend| BuildRef {
+                engine: EngineId::BasaltAda,
+                version: crate::assets::BASALT_ADA_RELEASE_VERSION.into(),
+                backend,
+            });
+        }
         GATE.package(hw).map(|backend| BuildRef { engine: EngineId::Basalt, version: crate::assets::BASALT_RELEASE_VERSION.into(), backend })
     }
 
     fn install(&self, version: &BuildRef, sink: &dyn Progress) -> Result<InstalledBuild> {
         if version.backend != Backend::Cuda13 {
-            return Err(Error::Unsupported("Basalt is installed for CUDA 13 only (an NVIDIA RTX 50-series card).".into()));
+            return Err(Error::Unsupported(if self.ada {
+                "Basalt-Ada is installed for CUDA 13 only (an NVIDIA Ada RTX 40-series card).".into()
+            } else {
+                "Basalt is installed for CUDA 13 only (an NVIDIA RTX 50-series card).".into()
+            }));
+        }
+        if self.ada {
+            return self.install_ada(sink);
         }
         install::with_ctx_and_mirrors(&self.library, &self.downloader, &self.mirrors, sink, install::install_basalt)
     }
 
     fn import(&self, found: &FoundBuild, sink: &dyn Progress) -> Result<InstalledBuild> {
         // The release exe pins are the identity rule; `import_with_pins` takes them so a test folder can use a fixture pin.
-        self.import_with_pins(found, RELEASE_EXE_PINS, sink)
+        if self.ada {
+            self.import_with_pins(found, ada::RELEASE_EXE_PINS, sink)
+        } else {
+            self.import_with_pins(found, RELEASE_EXE_PINS, sink)
+        }
     }
 
     fn installed(&self) -> Vec<InstalledBuild> {
-        engine_build::installed_builds(&self.library, EngineId::Basalt)
+        engine_build::installed_builds(&self.library, self.engine_id())
     }
 
     fn presets(&self) -> Vec<Preset> {
@@ -2857,11 +3064,11 @@ impl EngineAdapter for BasaltAdapter {
     fn plan(&self, model: &ModelFiles, opts: &LaunchOptions) -> Result<PrepPlan> {
         // Basalt is started with a generated config file, not an argument line, so it takes no extra arguments: refuse
         // them whole here, so a saved profile (or a CLI flag) says why instead of the arguments being dropped silently
-        check_extra_args_for(EngineId::Basalt, false, &opts.extra_args).map_err(Error::Unsupported)?;
+        check_extra_args_for(self.engine_id(), false, &opts.extra_args).map_err(Error::Unsupported)?;
         // The seven new words are llama.cpp b12971's. A saved profile that asks for one here is refused with a sentence,
         // not written as a word this engine never listed.
         if let Some(c) = opts.tuning.cache_type {
-            c.check_for(EngineId::Basalt).map_err(Error::Unsupported)?;
+            c.check_for(self.engine_id()).map_err(Error::Unsupported)?;
         }
         // A `.basalt` pack is a model of its own and is planned as it is: the published pack (verified), or any
         // other pack the user already has (unverified — named by its file, size and digest, and Basalt decides at
@@ -2914,7 +3121,7 @@ impl EngineAdapter for BasaltAdapter {
             }
             steps.push(format!("Pictures: {why}"));
             return Ok(PrepPlan {
-                engine: EngineId::Basalt,
+                engine: self.engine_id(),
                 model: model.clone(),
                 options: plan_options,
                 build,
@@ -2927,7 +3134,8 @@ impl EngineAdapter for BasaltAdapter {
                 native_pack: Some(pack),
             });
         }
-        qwen4::require_gguf("Basalt", model).map_err(Error::Unsupported)?;
+        let display = if self.ada { "Basalt-Ada" } else { "Basalt" };
+        qwen4::require_gguf(display, model).map_err(Error::Unsupported)?;
         // the one projector pairing of this plan (the same the build is picked with): the sentence below, the pack's identity and
         // the conversion are all built from it, and it is pinned in the plan's options so that a second resolution cannot pick
         // another file
@@ -2950,7 +3158,7 @@ impl EngineAdapter for BasaltAdapter {
         let mut warnings = vec!["The engine's result is recorded as it is, including a failed load.".to_string()];
         warnings.extend(model_warnings);
         warnings.extend(missing_part_warnings(&build));
-        warnings.extend(qwen4::content_warnings(&self.library, "Basalt", model));
+        warnings.extend(qwen4::content_warnings(&self.library, display, model));
         warnings.extend(other_build);
         warnings.extend(kv_plan_warnings(&build, model, opts));
         if let Some(w) = max_running_plan_warning(&build.build.version, opts) {
@@ -3057,7 +3265,7 @@ impl EngineAdapter for BasaltAdapter {
         // disappeared in between is a refusal, not a pack that quietly has no tower
         let mut plan_options = opts.clone();
         plan_options.mmproj = pinned_vision;
-        Ok(PrepPlan { engine: EngineId::Basalt, model: model.clone(), options: plan_options, build, steps, extra_disk_bytes: extra, warnings, derived: derived_plan, write_cap: None, input_identity, native_pack: None })
+        Ok(PrepPlan { engine: self.engine_id(), model: model.clone(), options: plan_options, build, steps, extra_disk_bytes: extra, warnings, derived: derived_plan, write_cap: None, input_identity, native_pack: None })
     }
 
     fn resolve_inputs(&self, plan: PrepPlan, sink: &dyn Progress) -> Result<PrepPlan> {
@@ -3151,7 +3359,7 @@ impl EngineAdapter for BasaltAdapter {
             .ok_or_else(|| Error::Unsupported(format!("No .basalt file in {}.", dir.display())))?;
         let port = free_port().map_err(|e| Error::Io { path: PathBuf::from("127.0.0.1"), source: e })?;
         Ok(Prepared {
-            engine: EngineId::Basalt,
+            engine: plan.engine,
             model: plan.model.clone(),
             options: plan.options.clone(),
             build: plan.build.clone(),
@@ -3247,6 +3455,9 @@ impl BasaltAdapter {
     /// * **It adds no trust source, no pin and no version table.** A release nobody has verified on this machine stays
     ///   unrecognised, and the version is the record's, never a folder's name.
     fn detect_release_by_record(&self, root: &Path, exe: &Path) -> Option<ReleaseFolder> {
+        if self.ada {
+            return self.detect_ada_release_by_record(root, exe);
+        }
         // the shape both recognition routes assume and the import links: the engine's own executable sits in `bin/`
         if !exe.parent()?.file_name()?.to_string_lossy().eq_ignore_ascii_case("bin") {
             return None;
@@ -3298,7 +3509,56 @@ impl BasaltAdapter {
         None
     }
 
+    /// The community Basalt-Ada record route: only manifests of THIS library's Basalt-Ada installs,
+    /// from the fork's repository, whose Ada layout and executable match file for file. Official
+    /// Basalt install records can never vouch for an Ada folder and vice versa.
+    fn detect_ada_release_by_record(&self, root: &Path, exe: &Path) -> Option<ReleaseFolder> {
+        if !exe.parent()?.file_name()?.to_string_lossy().eq_ignore_ascii_case("bin")
+            || !ada::layout_ok(root) {
+            return None;
+        }
+        let rel = format!("bin/{}", exe.file_name()?.to_string_lossy());
+        let size = std::fs::metadata(exe).ok()?.len();
+        let (sha, _) = sha256_file(exe).ok()?;
+        for b in engine_build::installed_builds(&self.library, EngineId::BasaltAda) {
+            if engine_build::install_record(&b.root).and_then(|r| r.manifest) != Some(true) {
+                continue;
+            }
+            let crate::build_manifest::ManifestState::Present(m) = crate::build_manifest::read(&b.root) else { continue };
+            if m.check_build(EngineId::BasaltAda, &b.build.version).is_err() || !ada::valid_tag(&m.version) {
+                continue;
+            }
+            if m.upstream.repo != crate::update::BASALT_ADA_REPO || !m.upstream.trust.is_trusted() {
+                continue;
+            }
+            let Some(recorded_rel) = b.server_exe.strip_prefix(&b.root).ok() else { continue };
+            if recorded_rel.to_string_lossy().replace('\\', "/") != rel {
+                continue;
+            }
+            let Some(f) = m.files.iter().find(|f| f.path == rel) else { continue };
+            if f.size != size || f.sha256 != sha {
+                continue;
+            }
+            if crate::build_manifest::verify(&b.root).is_err() {
+                continue;
+            }
+            return Some(ReleaseFolder {
+                version: m.version.clone(),
+                recognition: format!(
+                    "community Basalt-Ada {} release: basalt.exe SHA-256 matches the executable of the {} build Plinth installed from {} (that build's install record in this library, checked file by file)",
+                    m.version,
+                    m.version,
+                    checksum_source_words(m.upstream.trust)
+                ),
+            });
+        }
+        None
+    }
+
     fn scan_one(&self, root: &Path, exe: &Path, run_version: bool) -> Option<Scanned> {
+        if self.ada {
+            return self.scan_release(root, exe, run_version, ada::RELEASE_EXE_PINS);
+        }
         // Pinned prototype build: <build>/src/bin/basalt.exe with its receipt (unchanged route).
         if let Some(build_root) = exe.parent().and_then(Path::parent).and_then(Path::parent) {
             if detect_build(build_root).is_some() && serve_ok(build_root) {
@@ -3341,7 +3601,14 @@ impl BasaltAdapter {
     /// The official-release route of the scan (its own method so a test can give it a fixture pin, exactly as `import_with_pins`
     /// takes one): `<root>/bin/basalt.exe` whose size and SHA-256 are a pinned release exe, beside the serve tree and the profile.
     fn scan_release(&self, root: &Path, exe: &Path, run_version: bool, pins: &[(&str, u64, &str)]) -> Option<Scanned> {
-        let recognise = |rel_root: &Path, exe: &Path| detect_release_with(rel_root, exe, pins).or_else(|| self.detect_release_by_record(rel_root, exe));
+        let recognise = |rel_root: &Path, exe: &Path| {
+            if self.ada {
+                detect_ada_release_with(rel_root, exe, pins)
+                    .or_else(|| self.detect_ada_release_by_record(rel_root, exe))
+            } else {
+                detect_release_with(rel_root, exe, pins).or_else(|| self.detect_release_by_record(rel_root, exe))
+            }
+        };
         self.scan_release_with(root, exe, run_version, &recognise)
     }
 
@@ -3358,10 +3625,19 @@ impl BasaltAdapter {
             let mut recognition = found.recognition;
             if run_version {
                 let said = basalt_version_of(exe)?;
-                if said != found.version {
-                    return None;
+                if self.ada {
+                    // The fork prints the upstream banner (`v0.12.0 (commit)`) for tag `v0.12.0-ada.2`.
+                    let expected = ada::base_version(&found.version);
+                    if said != expected {
+                        return None;
+                    }
+                    recognition = format!("{recognition}; `basalt --version` answers {said} (the upstream banner of {})", found.version);
+                } else {
+                    if said != found.version {
+                        return None;
+                    }
+                    recognition = format!("{recognition}; `basalt --version` answers {}", found.version);
                 }
-                recognition = format!("{recognition}; `basalt --version` answers {}", found.version);
             }
             let mut components = BTreeMap::new();
             // the build's own `runtime\` folder, then the DLLs beside the executable (the layout the reporter of issue #124 has),
@@ -3387,6 +3663,10 @@ impl BasaltAdapter {
                 if converter_ok(p) {
                     converter = Some(p.to_path_buf());
                 }
+            } else if self.ada {
+                if ada::has_bundled_converter(&rel_root) {
+                    converter = Some(rel_root.clone());
+                }
             } else {
                 converter = find_converter(root, None);
                 if converter.is_none() {
@@ -3397,7 +3677,12 @@ impl BasaltAdapter {
                 components.insert("converter_dir".into(), c);
             }
             let mut missing: Vec<String> = Vec::new();
-            for (k, what) in [("python", "Python interpreter (--python)"), ("converter_dir", "converter folder (--converter; an official release zip carries none)")] {
+            let converter_missing = if self.ada {
+                "converter folder (--converter; a Basalt-Ada archive bundles tools/convert)"
+            } else {
+                "converter folder (--converter; an official release zip carries none)"
+            };
+            for (k, what) in [("python", "Python interpreter (--python)"), ("converter_dir", converter_missing)] {
                 if !components.contains_key(k) {
                     missing.push(what.to_string());
                 }
@@ -3419,15 +3704,20 @@ impl BasaltAdapter {
     fn scan_all(&self, run_version: bool) -> (Vec<FoundBuild>, Vec<RejectedBuild>) {
         let mut out: Vec<FoundBuild> = Vec::new();
         let mut rejected: Vec<RejectedBuild> = Vec::new();
+        let exe_name = if self.ada {
+            crate::assets::basalt_exe_name()
+        } else {
+            "basalt.exe"
+        };
         for (root, origin) in &self.scan_dirs {
-            for exe in engine_build::find_files(root, "basalt.exe", 5) {
+            for exe in engine_build::find_files(root, exe_name, 5) {
                 match self.scan_one(root, &exe, run_version) {
                     Some(s) => {
                         if out.iter().any(|f| f.root == s.root) {
                             continue;
                         }
                         out.push(FoundBuild {
-                            engine: EngineId::Basalt,
+                            engine: self.engine_id(),
                             version: s.version,
                             backend: Backend::Cuda13,
                             root: s.root,
@@ -3445,7 +3735,7 @@ impl BasaltAdapter {
                         if rejected.iter().any(|r| r.root == dir) {
                             continue;
                         }
-                        rejected.push(RejectedBuild { engine: EngineId::Basalt, root: dir, exe: Some(exe.clone()), origin: origin.clone(), reason: Self::rejection_reason(&exe) });
+                        rejected.push(RejectedBuild { engine: self.engine_id(), root: dir, exe: Some(exe.clone()), origin: origin.clone(), reason: self.rejection_reason(&exe) });
                     }
                 }
             }
@@ -3455,10 +3745,29 @@ impl BasaltAdapter {
 
     /// Why a folder that holds a `basalt.exe` is not a build Plinth can use, in one sentence a person can check. It reads
     /// what is on disk only: no program is started, nothing is downloaded, and the folder is not imported.
-    fn rejection_reason(exe: &Path) -> String {
+    fn rejection_reason(&self, exe: &Path) -> String {
         let bin = exe.parent().unwrap_or(exe);
         let root = bin.parent().unwrap_or(bin);
         let in_bin = bin.file_name().is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("bin"));
+        if self.ada {
+            if !in_bin {
+                return format!("{} is not in a bin folder, which is where a Basalt-Ada release keeps its executable (bin/basalt.exe); Plinth does not guess a layout, so this folder is not a build.", exe.display());
+            }
+            let absent: Vec<&str> = [
+                "serve/__init__.py",
+                "tools/model_file.py",
+                "tools/convert/convert.py",
+                "data/profiles/qwen4exp-40x256.prof",
+            ]
+            .into_iter()
+            .filter(|f| !root.join(f).is_file())
+            .collect();
+            if !absent.is_empty() {
+                return format!("{} is not a whole community Basalt-Ada release: {} {} missing beside {}. Nothing in it was started and nothing was imported.", root.display(), absent.join(", "), if absent.len() == 1 { "is" } else { "are" }, exe.display());
+            }
+            let size = std::fs::metadata(exe).map(|m| m.len()).unwrap_or(0);
+            return format!("Plinth cannot tell which community Basalt-Ada release {} is: its executable ({} bytes) matches no Ada release Plinth has pinned and no build this library's own Basalt-Ada install records vouch for; official Basalt packages are not accepted as Basalt-Ada. Nothing in it was started, downloaded or imported.", root.display(), size);
+        }
         if !in_bin {
             return format!(
                 "{} is not in a bin folder, which is where an official Basalt release keeps its executable (bin/basalt.exe); Plinth does not guess a layout, so this folder is not a build.",
@@ -3587,7 +3896,8 @@ impl BasaltAdapter {
         // the decision's own note says what happened (and the plan read the same keys from the same writer).
         if decision.word == Some("nvfp4") && config_kv_resident(&contents) {
             let facts = kvsupport::Facts { kv_resident: true, ..kv_facts(&prepared.build, &prepared.model, false) };
-            decision = kvsupport::decide(EngineId::Basalt, prepared.options.tuning.cache_type, &facts);
+            decision = kvsupport::decide(
+                prepared.build.build.engine, prepared.options.tuning.cache_type, &facts,);
             contents = write(decision.word.unwrap_or("fp16"));
         }
         let mut args = vec!["serve".into(), "--config".into(), format!("{RUN_DIR}{sep}basalt_config.json")];
@@ -3599,7 +3909,7 @@ impl BasaltAdapter {
             args.push(python.to_string_lossy().into_owned());
         }
         LaunchSpec {
-            engine: EngineId::Basalt,
+            engine: prepared.build.build.engine,
             command: prepared.build.server_exe.clone(),
             args,
             env,

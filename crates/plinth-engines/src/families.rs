@@ -48,39 +48,44 @@ pub const FAMILIES: &[Family] = &[
     Family {
         arch: "qwen4exp",
         label: "Qwen4-35B-A3B, Qwen3.8-Flash-Next",
-        engines: &[EngineId::Strata, EngineId::Polystrata, EngineId::Basalt, EngineId::LlamaCpp],
+        engines: &[EngineId::Strata, EngineId::Polystrata, EngineId::Basalt, EngineId::BasaltAda,
+            EngineId::LlamaCpp],
     },
     Family {
         arch: "qwen35moe",
         label: "Qwen3.6-35B-A3B, Ornith 1.5, Tiel Coder, MiniCPM-V 4.7",
         // Official Basalt v0.12.0+ release archives omit Qwen3.6-35B-A3B; a build made with `-DBASALT_MODELS=qwen35moe`
         // is still offered by the adapter (with the unlisted reason), never blocked.
-        engines: &[EngineId::Strata, EngineId::Polystrata, EngineId::LlamaCpp],
+        engines: &[EngineId::Strata, EngineId::Polystrata, EngineId::BasaltAda,
+            EngineId::LlamaCpp,],
     },
     Family {
         arch: "hy_v4_flash",
         label: "Hy4-Flash",
-        engines: &[EngineId::Strata, EngineId::Polystrata, EngineId::Basalt, EngineId::LlamaCpp],
+        engines: &[EngineId::Strata, EngineId::Polystrata, EngineId::Basalt, EngineId::BasaltAda,
+            EngineId::LlamaCpp],
     },
     Family {
         arch: "inkling2",
         label: "Inkling 2 Mini",
-        engines: &[EngineId::Strata, EngineId::Polystrata, EngineId::Basalt, EngineId::LlamaCpp],
+        engines: &[EngineId::Strata, EngineId::Polystrata, EngineId::Basalt, EngineId::BasaltAda,
+            EngineId::LlamaCpp],
     },
     Family {
         arch: "gemma4",
         label: "Gemma 4",
-        engines: &[EngineId::Polystrata, EngineId::Basalt, EngineId::LlamaCpp],
+        engines: &[EngineId::Polystrata, EngineId::Basalt, EngineId::BasaltAda,
+            EngineId::LlamaCpp,],
     },
     Family {
         arch: "glm5-next",
         label: "GLM-5.3-Flash",
-        engines: &[EngineId::Basalt, EngineId::LlamaCpp],
+        engines: &[EngineId::Basalt, EngineId::BasaltAda, EngineId::LlamaCpp],
     },
     Family {
         arch: "deepseek41",
         label: "DeepSeek-V4.1-Flash",
-        engines: &[EngineId::Basalt, EngineId::LlamaCpp],
+        engines: &[EngineId::Basalt, EngineId::BasaltAda, EngineId::LlamaCpp],
     },
     Family {
         arch: "lfm2moe",
@@ -105,12 +110,12 @@ pub const FAMILIES: &[Family] = &[
     Family {
         arch: "qwen35",
         label: "Qwen3.8-27B",
-        engines: &[EngineId::Basalt, EngineId::LlamaCpp],
+        engines: &[EngineId::Basalt, EngineId::BasaltAda, EngineId::LlamaCpp],
     },
     Family {
         arch: "ernie4_5-moe",
         label: "ERNIE-5.5-Flash",
-        engines: &[EngineId::Basalt, EngineId::LlamaCpp],
+        engines: &[EngineId::Basalt, EngineId::BasaltAda, EngineId::LlamaCpp],
     },
 ];
 

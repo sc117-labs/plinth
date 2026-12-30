@@ -19,6 +19,17 @@ pub(super) fn valid_tag(tag: &str) -> bool {
     })
 }
 
+/// `v0.12.0-ada.2`: the fork's release tag shape (`valid_tag` on the base plus `-ada.<number>`).
+pub(super) fn valid_ada_tag(tag: &str) -> bool {
+    let Some((base, ada)) = tag
+        .strip_prefix('v')
+        .and_then(|rest| rest.split_once("-ada."))
+    else {
+        return false;
+    };
+    valid_tag(&format!("v{base}")) && !ada.is_empty() && ada.bytes().all(|b| b.is_ascii_digit())
+}
+
 #[derive(Deserialize)]
 struct Tree {
     truncated: bool,

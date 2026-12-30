@@ -36,6 +36,7 @@ export const KV_OPTIONS = {
   strata: ['f16', 'q8_0', 'q4_0'],
   polystrata: ['f16', 'q8_0', 'q4_0', 'nvfp4'],
   basalt: ['nvfp4'],
+  basalt_ada: ['nvfp4'],
   kvmem: ['f16', 'q8_0'],
 };
 export const DEFAULT_KV_OPTIONS = ['f16', 'q8_0', 'q4_0'];
@@ -51,6 +52,7 @@ export const KV_ACCEPTED = {
   strata: KV_OPTIONS.strata,
   polystrata: KV_OPTIONS.polystrata,
   basalt: ['f16', 'q8_0', 'q4_0', 'nvfp4'],
+  basalt_ada: ['f16', 'q8_0', 'q4_0', 'nvfp4'],
   kvmem: ['f16', 'q8_0'],
 };
 export const kvAcceptedOptions = (engine) => KV_ACCEPTED[engine] || DEFAULT_KV_OPTIONS;

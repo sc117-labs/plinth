@@ -30,6 +30,34 @@ pub(super) fn engine(path: &str) -> Option<EngineId> {
     EngineId::for_native_pack(Path::new(path))
 }
 
+/// The engine that reads a native pack on this hardware: `.basalt` is read by the optional
+/// community Basalt-Ada build on Ada (RTX 40) cards and by official Basalt elsewhere; the
+/// other native pack formats keep their single reader.
+pub(super) fn engine_for(path: &str, facts: &HardwareFacts) -> Option<EngineId> {
+    let id = engine(path)?;
+    if id == EngineId::Basalt && plinth_engines::recommend::is_ada(facts) {
+        Some(EngineId::BasaltAda)
+    } else {
+        Some(id)
+    }
+}
+
+/// The reader for a native pack when a request may name one explicitly: both Basalt builds can
+/// read `.basalt`, so an explicit Basalt-family choice is kept and an empty choice follows the
+/// hardware default; the other formats keep their single reader.
+pub(super) fn engine_for_request(path: &str, facts: &HardwareFacts, requested: Option<&str>) -> Option<EngineId> {
+    let default = engine_for(path, facts)?;
+    if default.is_basalt_family() {
+        if let Some(id) = requested
+            .and_then(|s| s.trim().parse::<EngineId>().ok())
+            .filter(|id| id.is_basalt_family())
+        {
+            return Some(id);
+        }
+    }
+    Some(default)
+}
+
 fn blocked(file: &str, engine: EngineId, detail: impl Into<String>) -> Coded {
     Coded::new(Code::HubPackUnavailable).with("file", file).with("engine", engine.label()).with("detail", detail.into())
 }
@@ -148,7 +176,11 @@ fn ninfer_parts<'a>(files: &'a [RepoFile], file: &'a RepoFile) -> Vec<&'a RepoFi
 }
 
 pub(super) fn candidate<'a>(report: &'a ProbeReport, file: &'a RepoFile) -> Result<Pack<'a>, Coded> {
-    let id = engine(&file.path).ok_or_else(|| not_a_pack(&file.path))?;
+    candidate_for(report, file, &HardwareFacts::default())
+}
+
+pub(super) fn candidate_for<'a>(report: &'a ProbeReport, file: &'a RepoFile, facts: &HardwareFacts) -> Result<Pack<'a>, Coded> {
+    let id = engine_for(&file.path, facts).ok_or_else(|| not_a_pack(&file.path))?;
     let refuse = |detail: String| blocked(&file.path, id, detail);
     if !is_commit(&report.revision) {
         return Err(refuse("Hugging Face did not resolve this revision to a commit.".into()));
@@ -171,7 +203,7 @@ pub(super) fn candidate<'a>(report: &'a ProbeReport, file: &'a RepoFile) -> Resu
             }
             files.push(part);
         }
-    } else if id == EngineId::Basalt {
+    } else if id.is_basalt_family() {
         // Any `.basalt` pack is Basalt's file: Plinth does not decide whether its bytes are the published ones, and a pack it
         // did not publish is imported as it is and shown as unverified (the engine decides at load). Only the Hub's own
         // metadata is required — a resolved commit, a size and a SHA-256 — so the download's integrity check has something
@@ -271,7 +303,7 @@ pub(super) fn ready_path(root: &Path, repo: &str, revision: &str, file: &str) ->
 }
 
 pub(super) fn publish(app: &App, lib: &Library, stage: &Path, repo: &str, revision: &str, file: &str, outcomes: Vec<DownloadOutcome>, facts: &HardwareFacts, ctl: &TaskCtl) -> Result<PathBuf, UiErr> {
-    let id = engine(file).expect("native plan");
+    let id = engine_for(file, facts).expect("native plan");
     let fail = |detail: String| UiErr::of(blocked(file, id, detail));
     let path = stage.join(file);
     let model = qeng::model_files(&path)?;

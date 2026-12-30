@@ -666,7 +666,7 @@ async fn plan_inner(app: &Arc<App>, h: &AppHandle, mut req: PlanReq, selected_bu
     }
     // A downloaded Hub pack can be prepared offline; a pinned selection requires its own commit.
     if let Some(file) = req.file.as_deref() {
-        if let Some(id) = native_hub::engine(file) {
+        if let Some(id) = native_hub::engine_for_request(file, &facts, req.engine.as_deref()) {
             check_pack_engine(&req, id, file)?;
             let existing = match req.revision.as_deref() {
                 Some(revision) => native_hub::ready_path(&root, &req.repo, revision, file),
@@ -780,10 +780,11 @@ async fn plan_inner(app: &Arc<App>, h: &AppHandle, mut req: PlanReq, selected_bu
         }
         let card = hubmap::card_from_probe(app, &root, &rep, &super::hw::hub_hardware(&hw), &facts)?;
         let file = req.file.as_deref().filter(|f| !f.is_empty()).unwrap_or_else(|| card["files"][card["recommended"].as_u64().unwrap_or(0) as usize]["name"].as_str().unwrap_or(""));
-        if let Some(id) = native_hub::engine(file) {
+        if let Some(id) = native_hub::engine_for_request(file, &facts, req.engine.as_deref()) {
             check_pack_engine(&req, id, file)?;
             let candidate = rep.native_packs.iter().find(|p| p.file.path == file).ok_or_else(|| err(Code::FileNotFound, &[("file", json!(file))]))?;
-            let pack = native_hub::candidate(&rep, &candidate.file).map_err(|c| errors::coded_string(&c))?;
+            let mut pack = native_hub::candidate_for(&rep, &candidate.file, &facts).map_err(|c| errors::coded_string(&c))?;
+            pack.engine = id;
             native_hub::support(app, &root, &facts, file, id).map_err(|c| errors::coded_string(&c))?;
             return plan_native_hub(app, &root, &hw, &facts, &rep, file, pack, selected_build).await;
         }
@@ -1050,8 +1051,13 @@ fn with_projector_file(mut files: Vec<(String, u64, Option<String>)>, card: &Val
 }
 
 fn check_pack_engine(req: &PlanReq, id: plinth_engines::EngineId, file: &str) -> Result<(), String> {
-    if req.engine.as_deref().is_some_and(|e| !e.is_empty() && e != id.as_str()) {
-        return Err(native_hub::wrong_engine(file, id).plain());
+    if let Some(requested) = req.engine.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
+        let parsed = requested.parse::<plinth_engines::EngineId>().ok();
+        let allowed = parsed == Some(id)
+            || (id.is_basalt_family() && parsed.is_some_and(|engine| engine.is_basalt_family()));
+        if !allowed {
+            return Err(native_hub::wrong_engine(file, id).plain());
+        }
     }
     Ok(())
 }
@@ -8729,5 +8735,234 @@ mod tests {
         engine::stop_instance_locked_inner(&app, None).await.unwrap();
         assert!(!rv_accept_pid_alive(pid));
         assert!(!lib.root().join("launch-identities").exists());
+    }
+
+    fn ada_native_fake_python() -> PathBuf {
+        let me = std::env::current_exe().unwrap();
+        for a in me.ancestors().skip(1) {
+            for name in ["fake_python.exe", "fake_python"] {
+                let p = a.join("examples").join(name);
+                if p.is_file() { return p; }
+            }
+        }
+        panic!("fake_python example not found above {}; run cargo build -p plinth-engines --example fake_python", me.display());
+    }
+
+    fn install_fake_basalt_build(lib: &plinth_engines::Library, engine: plinth_engines::EngineId, version: &str, fake: &Path) {
+        let build = lib.build_dir(engine, &format!("{version}-cuda13"));
+        std::fs::create_dir_all(build.join("bin")).unwrap();
+        std::fs::copy(fake, build.join("bin").join("basalt.exe")).unwrap();
+        let python = build.join("python.exe");
+        std::fs::copy(fake, &python).unwrap();
+        std::fs::create_dir_all(build.join("tools")).unwrap();
+        std::fs::write(build.join("tools").join("model_file.py"), "VERSION = 3\nLEGACY_VERSION = 2\n").unwrap();
+        let converter = build.join("converter");
+        for name in plinth_engines::basalt::CONVERTER_FILES {
+            let p = converter.join(name);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, format!("# fixture {name}\n")).unwrap();
+        }
+        std::fs::write(
+            build.join("engine.json"),
+            json!({
+                "engine": engine.as_str(), "version": version, "backend": "cuda13", "commit": null,
+                "mode": "downloaded", "server_exe": "bin/basalt.exe", "bin_dir": "bin",
+                "components": { "python": python, "converter_dir": converter },
+                "imported_from": null, "created_at": "2026-01-01T00:00:00.000Z"
+            }).to_string(),
+        ).unwrap();
+    }
+
+    fn write_test_native_pack(path: &Path) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let meta = br#"{"gguf_kv":{}}"#;
+        let table_end = 64u64 + 128;
+        let end = table_end + meta.len() as u64;
+        let mut bytes = vec![0u8; 64];
+        bytes[..8].copy_from_slice(b"BASALTMF");
+        bytes[8..12].copy_from_slice(&2u32.to_le_bytes());
+        bytes[12..16].copy_from_slice(&1u32.to_le_bytes());
+        bytes[16..24].copy_from_slice(&end.to_le_bytes());
+        let mut entry = vec![0u8; 128];
+        entry[..4].copy_from_slice(b"meta");
+        entry[64..72].copy_from_slice(&table_end.to_le_bytes());
+        entry[72..80].copy_from_slice(&(meta.len() as u64).to_le_bytes());
+        bytes.extend(entry);
+        bytes.extend(meta);
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    fn native_test_profile(name: &str, cc: &str) -> plinth_runtime::HardwareProfile {
+        let gpu = plinth_runtime::hardware::GpuInfo {
+            name: name.into(), vendor: plinth_runtime::hardware::GpuVendor::Nvidia,
+            integrated: false, virtual_display: false, vram_total_mib: Some(24_563), vram_free_mib: Some(24_000),
+            driver_version: Some("621.40".into()), compute_capability: Some(cc.into()),
+            pci_bus_id: None, uuid: None, source: plinth_runtime::hardware::GpuSource::NvidiaSmi,
+        };
+        plinth_runtime::HardwareProfile {
+            cpu: None, memory: Some(plinth_runtime::hardware::MemoryInfo { total_bytes: 64 << 30, free_bytes: 32 << 30 }),
+            gpus: vec![gpu], cuda_driver_version: Some("13.1".into()), volumes: vec![], os: None,
+            summary: Default::default(), notes: vec![], probe_ms: 0,
+        }
+    }
+
+    async fn native_test_host(t: &tempfile::TempDir, lib: &plinth_engines::Library, profile: plinth_runtime::HardwareProfile)
+        -> (Arc<App>, Arc<plinth_engines::host::EngineHost>, tauri::AppHandle)
+    {
+        let app = Arc::new(App::for_test(&t.path().join("profile")));
+        app.settings.lock().unwrap().active_library = Some(lib.root().to_path_buf());
+        *app.ui.lock().unwrap() = json!({"notifications": false});
+        *app.hw.lock().unwrap() = Some(Arc::new(profile));
+        let gw = plinth_engines::gateway::Gateway::start(plinth_engines::gateway::GatewayConfig {
+            listen: "127.0.0.1:0".parse().unwrap(), ..Default::default()
+        }).await.unwrap();
+        let host = Arc::new(plinth_engines::host::EngineHost::new(lib.clone(), gw));
+        *app.slot.lock().await = crate::real::state::Slot::Host(host.clone());
+        let handle = exact_llama_handle(&app);
+        (app, host, handle)
+    }
+
+    async fn native_pack_plan(app: &Arc<App>, root: &Path, engine: plinth_engines::EngineId, model_path: &Path, facts: &HardwareFacts)
+        -> Result<qeng::QPlan, String>
+    {
+        match qeng::plan_blocking_for_model_with_build(app, root, engine, model_path, None, None, facts, None, &plinth_engines::NoProgress) {
+            Ok(q) => Ok(q),
+            Err(e) => Err(e.plain()),
+        }
+    }
+
+    /// Peer review finding 1: on an Ada card a native `.basalt` pack is read by Basalt-Ada.
+    /// Both Basalt builds are valid readers of the pack (explicit choice wins, empty follows the
+    /// card), preparation can approve it, and the approved schema-2 start runs the fake engine.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn ada_native_basalt_pack_plans_and_starts_with_the_fake_engine() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("lib");
+        let lib = plinth_engines::Library::new(&root);
+        let fake = ada_native_fake_python();
+        install_fake_basalt_build(&lib, plinth_engines::EngineId::BasaltAda, "v0.12.0-ada.2", &fake);
+        install_fake_basalt_build(&lib, plinth_engines::EngineId::Basalt, "v0.12.0", &fake);
+        let model_path = root.join("models/local/ada/imported/Model.basalt");
+        write_test_native_pack(&model_path);
+        let ada_profile = native_test_profile("RTX 4080", "8.9");
+        let (app, host, handle) = native_test_host(&t, &lib, ada_profile.clone()).await;
+        let ada_facts = engine_facts(&ada_profile);
+        let blackwell_facts = engine_facts(&native_test_profile("RTX 5070 Ti", "12.0"));
+
+        assert_eq!(plinth_engines::EngineId::for_native_pack_on(Path::new("m.basalt"), &ada_facts), Some(plinth_engines::EngineId::BasaltAda));
+        assert_eq!(plinth_engines::EngineId::for_native_pack_on(Path::new("m.basalt"), &blackwell_facts), Some(plinth_engines::EngineId::Basalt));
+        assert_eq!(native_hub::engine_for_request("m.basalt", &ada_facts, None), Some(plinth_engines::EngineId::BasaltAda));
+        assert_eq!(native_hub::engine_for_request("m.basalt", &ada_facts, Some("basalt")), Some(plinth_engines::EngineId::Basalt));
+        let req = PlanReq {
+            repo: "local/ada".into(), file: Some("Model.basalt".into()), engine: Some("basalt_ada".into()),
+            library_root: Some(root.to_string_lossy().into_owned()), revision: None,
+            smart_source_commit: None, source: None, library_id: None, download_projector: false,
+        };
+        check_pack_engine(&req, plinth_engines::EngineId::BasaltAda, "Model.basalt").unwrap();
+        check_pack_engine(&req, plinth_engines::EngineId::Basalt, "Model.basalt").unwrap();
+        let wrong = PlanReq {
+            repo: "local/ada".into(), file: Some("Model.basalt".into()), engine: Some("llama_cpp".into()),
+            library_root: Some(root.to_string_lossy().into_owned()), revision: None,
+            smart_source_commit: None, source: None, library_id: None, download_projector: false,
+        };
+        assert!(check_pack_engine(&wrong, plinth_engines::EngineId::BasaltAda, "Model.basalt").is_err());
+
+        let model = qeng::model_files(&model_path).unwrap_or_else(|u| panic!("{}", u.plain()));
+        qeng::resolve_model_for_approval(&root, &model, &plinth_engines::NoProgress).unwrap_or_else(|u| panic!("{}", u.plain()));
+        let q = native_pack_plan(&app, &root, plinth_engines::EngineId::BasaltAda, &model_path, &ada_facts).await.unwrap_or_else(|e| panic!("Ada native pack plan: {e}"));
+        assert_eq!(q.json["engine"], "basalt_ada", "{}", q.json);
+        assert_eq!(q.json["problems"], json!([]), "{}", q.json);
+        let approved = qeng::approved_inputs(&json!({"q4": q.json.clone()})).expect("an approvable native-pack identity");
+        assert!(approved.approvable());
+
+        // Reverse schema-2 check: an approved identity that does not match the files is still refused,
+        // and nothing starts.
+        let mut mismatched = approved.clone();
+        mismatched.id = "0".repeat(64);
+        let refused = engine::start_instance_approved(
+            &app, &handle, "local/ada", "Model.basalt", "basalt_ada",
+            json!({"preset": "balanced", "devices": "cpu"}), None, Some(mismatched), None, None,
+        ).await.expect_err("a mismatched approved schema-2 identity must be refused");
+        assert_eq!(refused.coded.code, Code::PlanInputChanged, "{}", refused.plain());
+        assert_eq!(app.instance.lock().unwrap().state, "error");
+        assert!(host.running().is_none());
+
+        let opts = plinth_engines::types::LaunchOptions {
+            alias: Some("ada-native".into()),
+            tuning: plinth_engines::types::Tuning { devices: Some(plinth_engines::hardware::Devices::Cpu), ..Default::default() },
+            ..Default::default()
+        };
+        let start_opts = plinth_engines::supervisor::StartOptions { ready_timeout: Duration::from_secs(20), poll_interval: Duration::from_millis(25) };
+        let adapter = qeng::make(&app, &root, plinth_engines::EngineId::BasaltAda).unwrap_or_else(|u| panic!("{}", u.plain()));
+        host.switch_to_approved(adapter, &model, &opts, PresetId::Balanced, &ada_facts, &start_opts, Some(&approved), &plinth_engines::NoProgress)
+            .await.unwrap_or_else(|e| panic!("approved Ada native-pack start: {e}"));
+        let port = host.running().expect("the fake Ada engine is running on the host").port;
+        let health = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap()
+            .get(format!("http://127.0.0.1:{port}/health")).send().await.expect("fake Ada engine health");
+        assert_eq!(health.status().as_u16(), 200);
+        let _ = host.stop().await;
+        assert!(host.running().is_none());
+
+        // Hardware-inapplicable combinations stay rejected even though both builds are installed and
+        // understand `.basalt`: official Basalt cannot prepare or start on an Ada card.
+        let plan_err = match native_pack_plan(&app, &root, plinth_engines::EngineId::Basalt, &model_path, &ada_facts).await { Ok(_) => panic!("official Basalt must not be planned for an Ada card"), Err(e) => e };
+        assert!(plan_err.to_lowercase().contains("rtx 50") || plan_err.contains("Blackwell"), "{plan_err}");
+        let start_err = engine::start_instance_approved(
+            &app, &handle, "local/ada", "Model.basalt", "basalt",
+            json!({"preset": "balanced", "devices": "cpu"}), None, Some(approved.clone()), None, None,
+        ).await.expect_err("official Basalt must not start on an Ada card");
+        assert!(start_err.plain().to_lowercase().contains("rtx 50") || start_err.plain().contains("Blackwell"), "{}", start_err.plain());
+        assert!(host.running().is_none());
+    }
+
+    /// The same native `.basalt` pack on a Blackwell card goes to official Basalt; explicit Basalt-Ada
+    /// is refused there for the card gate, and the approved schema-2 start runs the fake engine.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn blackwell_native_basalt_pack_plans_and_starts_with_official_basalt() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("lib");
+        let lib = plinth_engines::Library::new(&root);
+        let fake = ada_native_fake_python();
+        install_fake_basalt_build(&lib, plinth_engines::EngineId::Basalt, "v0.12.0", &fake);
+        install_fake_basalt_build(&lib, plinth_engines::EngineId::BasaltAda, "v0.12.0-ada.2", &fake);
+        let model_path = root.join("models/local/blackwell/imported/Model.basalt");
+        write_test_native_pack(&model_path);
+        let blackwell_profile = native_test_profile("RTX 5070 Ti", "12.0");
+        let (app, host, handle) = native_test_host(&t, &lib, blackwell_profile.clone()).await;
+        let blackwell_facts = engine_facts(&blackwell_profile);
+
+        let model = qeng::model_files(&model_path).unwrap_or_else(|u| panic!("{}", u.plain()));
+        qeng::resolve_model_for_approval(&root, &model, &plinth_engines::NoProgress).unwrap_or_else(|u| panic!("{}", u.plain()));
+        let q = native_pack_plan(&app, &root, plinth_engines::EngineId::Basalt, &model_path, &blackwell_facts).await.unwrap_or_else(|e| panic!("official native pack plan: {e}"));
+        assert_eq!(q.json["engine"], "basalt", "{}", q.json);
+        assert_eq!(q.json["problems"], json!([]), "{}", q.json);
+        let approved = qeng::approved_inputs(&json!({"q4": q.json.clone()})).expect("an approvable native-pack identity");
+        let opts = plinth_engines::types::LaunchOptions {
+            alias: Some("blackwell-native".into()),
+            tuning: plinth_engines::types::Tuning { devices: Some(plinth_engines::hardware::Devices::Cpu), ..Default::default() },
+            ..Default::default()
+        };
+        let start_opts = plinth_engines::supervisor::StartOptions { ready_timeout: Duration::from_secs(20), poll_interval: Duration::from_millis(25) };
+        let adapter = qeng::make(&app, &root, plinth_engines::EngineId::Basalt).unwrap_or_else(|u| panic!("{}", u.plain()));
+        host.switch_to_approved(adapter, &model, &opts, PresetId::Balanced, &blackwell_facts, &start_opts, Some(&approved), &plinth_engines::NoProgress)
+            .await.unwrap_or_else(|e| panic!("approved official native-pack start: {e}"));
+        let port = host.running().expect("the fake official engine is running on the host").port;
+        let health = reqwest::Client::builder().no_proxy().timeout(Duration::from_secs(5)).build().unwrap()
+            .get(format!("http://127.0.0.1:{port}/health")).send().await.expect("fake official engine health");
+        assert_eq!(health.status().as_u16(), 200);
+        let _ = host.stop().await;
+        assert!(host.running().is_none());
+
+        // Explicit Basalt-Ada stays refused on Blackwell (the card gate), not silently redirected.
+        let plan_err = match native_pack_plan(&app, &root, plinth_engines::EngineId::BasaltAda, &model_path, &blackwell_facts).await { Ok(_) => panic!("Basalt-Ada must not be planned for a Blackwell card"), Err(e) => e };
+        assert!(plan_err.contains("Ada") || plan_err.contains("RTX 40"), "{plan_err}");
+        let start_err = engine::start_instance_approved(
+            &app, &handle, "local/blackwell", "Model.basalt", "basalt_ada",
+            json!({"preset": "balanced", "devices": "cpu"}), None, Some(approved.clone()), None, None,
+        ).await.expect_err("Basalt-Ada must not start on a Blackwell card");
+        assert!(start_err.plain().contains("Ada") || start_err.plain().contains("RTX 40"), "{}", start_err.plain());
+        assert!(host.running().is_none());
     }
 }

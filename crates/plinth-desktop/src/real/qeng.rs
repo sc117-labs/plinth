@@ -36,10 +36,10 @@ use tauri::AppHandle;
 
 mod roles;
 
-pub const Q4: [EngineId; 5] = [EngineId::Strata, EngineId::Polystrata, EngineId::Basalt, EngineId::Ninfer, EngineId::Kvmem];
+pub const Q4: [EngineId; 6] = [EngineId::Strata, EngineId::Polystrata, EngineId::Basalt, EngineId::Ninfer, EngineId::Kvmem, EngineId::BasaltAda];
 
 pub fn is_q4(engine: &str) -> bool {
-    matches!(engine, "strata" | "polystrata" | "basalt" | "ninfer" | "kvmem")
+    matches!(engine, "strata" | "polystrata" | "basalt" | "ninfer" | "kvmem" | "basalt_ada")
 }
 
 /// Whether a launch of `engine` on the file at `path` is the Strata native-pack route (the only route whose engine
@@ -59,6 +59,7 @@ pub fn label(id: EngineId) -> &'static str {
         EngineId::Strata => "Strata",
         EngineId::Polystrata => "PolyStrata",
         EngineId::Basalt => "Basalt",
+        EngineId::BasaltAda => "Basalt-Ada (Community Edition)",
         EngineId::Ninfer => "NInfer",
         EngineId::Kvmem => "KVMem",
     }
@@ -80,7 +81,8 @@ pub(super) fn make_with_scan(app: &App, root: &Path, id: EngineId, include_saved
     let dl = downloader(app, root);
     let scans = super::engine::scan_dirs(app, include_saved);
     let origin = "a folder you chose";
-    let mirrors = plinth_engines::mirrors::EngineMirrors::of_settings(&app.settings());
+    let settings = app.settings();
+    let mirrors = plinth_engines::mirrors::EngineMirrors::of_settings(&settings);
     Ok(match id {
         EngineId::Strata => {
             let mut a = StrataAdapter::new(lib);
@@ -105,7 +107,18 @@ pub(super) fn make_with_scan(app: &App, root: &Path, id: EngineId, include_saved
             Arc::new(a)
         }
         EngineId::Basalt => {
-            let mut a = BasaltAdapter::new(lib);
+            let mut a = BasaltAdapter::new(lib).with_proxy(settings.proxy.as_deref());
+            if let Some(d) = dl {
+                a = a.with_downloader(d);
+            }
+            a = a.with_mirrors(mirrors);
+            for s in scans {
+                a = a.with_scan_dir(s, origin);
+            }
+            Arc::new(a)
+        }
+        EngineId::BasaltAda => {
+            let mut a = BasaltAdapter::new_ada(lib).with_proxy(settings.proxy.as_deref());
             if let Some(d) = dl {
                 a = a.with_downloader(d);
             }
@@ -198,6 +211,7 @@ pub fn info(app: &App, root: &Path, facts: &HardwareFacts, id: EngineId) -> Valu
         EngineId::Polystrata => m(Code::EngineNotePolystrata),
         EngineId::Ninfer => m(Code::EngineNoteNinfer),
         EngineId::Kvmem => m(Code::EngineNoteKvmem),
+        EngineId::BasaltAda => m(Code::EngineNoteBasaltAda),
         _ => m(Code::EngineNoteBasalt),
     };
     json!({
@@ -215,6 +229,8 @@ pub fn info(app: &App, root: &Path, facts: &HardwareFacts, id: EngineId) -> Valu
         "install_parts": plan.as_ref().map(|p| p.items.iter().map(|i| json!({ "name": i.name, "label": i.label, "bytes": i.assets.iter().map(|a| a.size).sum::<u64>(), "present": i.present })).collect::<Vec<_>>()).unwrap_or_default(),
         "install_note": plan.as_ref().and_then(|p| p.note.clone()),
         "native_pack": basalt::notice::NATIVE_PACK.json(),
+        "source_repo": if id == EngineId::BasaltAda { json!(plinth_engines::basalt::ada::REPO) } else { Value::Null },
+        "community": id == EngineId::BasaltAda,
         "found": found,
     })
 }
@@ -287,7 +303,7 @@ fn basalt_conversion(model: &ModelFiles) -> bool {
 fn basalt_vision_choice(
     lib: &EngLibrary, engine: EngineId, model: &ModelFiles, model_id: Option<&str>,
 ) -> Result<Option<plinth_engines::MmprojChoice>, UiErr> {
-    if engine != EngineId::Basalt || !basalt_conversion(model) {
+    if !engine.is_basalt_family() || !basalt_conversion(model) {
         return Ok(None);
     }
     // Commit-pinned plans can arrive without the row id. Resolve the same path
@@ -303,7 +319,7 @@ fn basalt_vision_choice(
 /// GGUF conversion binds the actual resolved vision choice; every other engine keeps the ordinary
 /// model-file identity.
 fn identity_now_for_engine(lib: &EngLibrary, model: &ModelFiles, engine: EngineId, choice: Option<&plinth_engines::MmprojChoice>) -> Result<plinth_engines::types::InputIdentity, UiErr> {
-    if engine == EngineId::Basalt && basalt_conversion(model) {
+    if engine.is_basalt_family() && basalt_conversion(model) {
         Ok(plinth_engines::qwen4::basalt_input_identity(lib, model, choice))
     } else {
         identity_now(lib, model)
@@ -313,7 +329,7 @@ fn identity_now_for_engine(lib: &EngLibrary, model: &ModelFiles, engine: EngineI
 /// Like [`identity_now_for_engine`] for a start/prepare check: reads the selected projector's bytes
 /// in full so a same-size/same-time replacement cannot keep an old approved digest.
 fn identity_now_verified_for_engine(lib: &EngLibrary, model: &ModelFiles, engine: EngineId, choice: Option<&plinth_engines::MmprojChoice>) -> Result<plinth_engines::types::InputIdentity, UiErr> {
-    if engine == EngineId::Basalt && basalt_conversion(model) {
+    if engine.is_basalt_family() && basalt_conversion(model) {
         Ok(plinth_engines::qwen4::basalt_input_identity_now(lib, model, choice))
     } else {
         identity_now(lib, model)
@@ -716,7 +732,7 @@ pub fn plan_blocking_for_model_with_build(app: &App, root: &Path, id: EngineId, 
     let mut ple_opts = ple_options_with_model(&lib, root, model_path, model_id, a.side_inputs())?;
 ple_opts.build = if strata_default { None } else { chosen.as_ref().map(|b| b.build.clone()) };
     let model = model_files_for_launch(model_path, id, ple_opts.ple_gguf.as_deref())?;
-    if id == EngineId::Basalt && basalt_conversion(&model) {
+    if id.is_basalt_family() && basalt_conversion(&model) {
         ple_opts.mmproj = basalt_vision_choice(&lib, id, &model, model_id)?;
         // The vision choice is part of the approval identity: read the projector once before the
         // plan is shown so the identity is of content, never an unapprovable preview.
@@ -734,8 +750,8 @@ ple_opts.build = if strata_default { None } else { chosen.as_ref().map(|b| b.bui
     // The native Basalt pack is a model of its own. Next to a GGUF on Basalt the plan shows an offer for it (with the proof that the
     // selected GGUF is the same weights or the plain statement that it is another model); the plan itself is always the selected
     // model, for a GGUF its own conversion. The offer never changes what is prepared or started.
-    let basalt_native = id == EngineId::Basalt && plinth_engines::basalt::native_pack::is_model(&lib, &model);
-    let offer = if id == EngineId::Basalt && !basalt_native {
+    let basalt_native = id.is_basalt_family() && plinth_engines::basalt::native_pack::is_model(&lib, &model);
+    let offer = if id.is_basalt_family() && !basalt_native {
         plinth_engines::basalt::native_pack::offer(&lib, &model, free, true, sink).map_err(|e| errors::from_engines(&e))?
     } else {
         None
@@ -813,7 +829,9 @@ ple_opts.build = if strata_default { None } else { chosen.as_ref().map(|b| b.bui
     // the approval card, every time, also when the converted pack is already there and reused. A native pack gets no such notice;
     // a native pack whose bytes Plinth did not publish gets the unverified notice instead, worded in both languages. Neither
     // notice blocks anything.
-    let mut notices = if id == EngineId::Basalt { basalt::notice::gguf_notices(&model) } else { Vec::new() };
+    let mut notices = if id == EngineId::BasaltAda {
+        basalt::ada::gguf_notices(&model)
+    } else if id == EngineId::Basalt { basalt::notice::gguf_notices(&model) } else { Vec::new() };
     if basalt_native && !plinth_engines::basalt::native_pack::is_verified(&lib, &model) {
         let pack = model.first();
         let size = std::fs::metadata(pack).map(|m| m.len()).unwrap_or(model.total_bytes);
@@ -1749,6 +1767,62 @@ mod tests {
         assert_eq!(errors::default_next(Code::Unsupported), [errors::CHOOSE_OTHER_MODEL]);
     }
 
+    #[test]
+    fn basalt_ada_row_is_listed_only_on_ada_cards_and_points_at_its_source() {
+        use plinth_engines::{GpuFacts, GpuVendor};
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("lib");
+        std::fs::create_dir_all(&root).unwrap();
+        let app = App::for_test(&t.path().join("app"));
+        let card = |cc| HardwareFacts {
+            gpus: vec![GpuFacts {
+                name: "GPU".into(),
+                vendor: GpuVendor::Nvidia,
+                vram_total_mib: 24_563,
+                vram_free_mib: None,
+                compute_capability: Some(cc),
+                driver_version: Some("621.47".into()),
+                uuid: None,
+            }],
+            ram_total_bytes: 32 << 30,
+            ram_free_bytes: None,
+        };
+        let ada = super::super::engine::engine_list_json(&app, &root, &card((8, 9)));
+        let rows = ada.as_array().unwrap();
+        let row = rows
+            .iter()
+            .find(|r| r["id"] == "basalt_ada")
+            .expect("Basalt-Ada appears on an Ada card");
+        assert_eq!(row["name"], "Basalt-Ada (Community Edition)");
+        assert_eq!(row["note"]["code"], "engine_note_basalt_ada");
+        assert_eq!(row["source_repo"], plinth_engines::basalt::ada::REPO);
+        assert_eq!(row["community"], true);
+        assert_eq!(row["installed"], false);
+        assert!(
+            row["install_parts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["name"] == "engine"),
+            "{row}"
+        );
+        assert!(
+            rows.iter().any(|r| r["id"] == "basalt"),
+            "official Basalt keeps its own row on Ada"
+        );
+        for cc in [(12, 0), (8, 6), (7, 5)] {
+            let list = super::super::engine::engine_list_json(&app, &root, &card(cc));
+            assert!(
+                !list
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r["id"] == "basalt_ada"),
+                "Basalt-Ada is absent on cc {cc:?}: {list}"
+            );
+        }
+    }
+
     fn kvmem_test_package(root: &Path, variant: plinth_engines::kvmem::identity::Variant) -> PathBuf {
         use plinth_engines::kvmem::identity::{PACKAGE_VERSION, REQUIRED_FILES, UPSTREAM};
         let root = root.join(format!("pkg-{}", variant.target()));
@@ -2326,7 +2400,29 @@ fn an_installed_build_needs_no_downloadable_package_307() {
         let refused = match make(&app, t.path(), EngineId::Basalt) { Ok(a) => a.probe_support(&hw_ada), Err(e) => panic!("a Basalt adapter: {}", e.plain()) };
         assert_eq!(refused.level, SupportLevel::Unsupported, "{:?}", refused.reasons);
         assert!(refused.reasons.iter().any(|r| r.contains("compiled only for RTX 50-series cards")), "{:?}", refused.reasons);
-        assert!(pack_order(&hw_ada).is_empty(), "a card the pack cannot run on lists no engine for it");
+        let ada_adapter = match make(&app, t.path(), EngineId::BasaltAda) {
+            Ok(a) => a,
+            Err(e) => panic!("a Basalt-Ada adapter: {}", e.plain()),
+        };
+        let refused_ada = ada_adapter.probe_support(&hw);
+        assert_eq!(
+            refused_ada.level,
+            SupportLevel::Unsupported,
+            "{:?}",
+            refused_ada.reasons
+        );
+        assert!(
+            refused_ada
+                .reasons
+                .iter()
+                .any(|r| r.contains("compiled only for Ada cards")),
+            "{:?}",
+            refused_ada.reasons
+        );
+        assert_eq!(
+            pack_order(&hw_ada),
+            [EngineId::BasaltAda],
+            "an Ada card reads a native .basalt pack with community Basalt-Ada only");
         // a .basalt file that is not the published pack is offered as an unverified pack instead of being refused (the adapter's own
         // warning names the file, its size and its digest): the plan and the start happen, and Basalt decides at load
         std::fs::write(t.path().join("other.basalt"), b"basalt pack").unwrap();

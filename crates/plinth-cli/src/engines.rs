@@ -38,6 +38,10 @@ fn engine_mirrors() -> plinth_engines::mirrors::EngineMirrors {
     plinth_engines::mirrors::EngineMirrors::of_settings(&settings)
 }
 
+fn engine_proxy() -> Option<String> {
+    plinth_runtime::settings::SettingsStore::default_location().and_then(|s| s.load()).ok().and_then(|s| s.proxy)
+}
+
 #[derive(Args, Clone)]
 pub struct LibraryArgs {
     /// Library root (engines, runs, downloads live under it). Also read from PLINTH_LIBRARY; default: the library the Plinth app uses.
@@ -160,8 +164,13 @@ impl LibraryArgs {
                 }
                 Adapter::Poly(Arc::new(a))
             }
-            EngineId::Basalt => {
-                let mut a = BasaltAdapter::new(lib).with_mirrors(engine_mirrors());
+            EngineId::Basalt | EngineId::BasaltAda => {
+                let proxy = engine_proxy();
+                let mut a = if id == EngineId::BasaltAda {
+                    BasaltAdapter::new_ada(lib).with_proxy(proxy.as_deref())
+                } else {
+                    BasaltAdapter::new(lib)
+                }.with_mirrors(engine_mirrors());
                 for d in self.scan_dirs() {
                     a = a.with_scan_dir(d, origin);
                 }
@@ -634,7 +643,7 @@ fn scan_list(mut lib: LibraryArgs) -> Res<u8> {
     let library = lib.library().ok();
     let mut builds = Vec::new();
     let mut rejected = Vec::new();
-    let engines: &[EngineId] = if library.is_some() { &[EngineId::LlamaCpp, EngineId::Ninfer, EngineId::Strata, EngineId::Polystrata, EngineId::Basalt, EngineId::Kvmem] } else { &[] };
+    let engines: &[EngineId] = if library.is_some() { &[EngineId::LlamaCpp, EngineId::Ninfer, EngineId::Strata, EngineId::Polystrata, EngineId::Basalt, EngineId::BasaltAda, EngineId::Kvmem] } else { &[] };
     for &id in engines {
         let a = lib.adapter_for(id)?;
         // one read-only pass: the builds, and the folders that hold something engine-shaped but are not (yet) usable,
@@ -1260,8 +1269,8 @@ fn prepare_cmd(lib: LibraryArgs, gguf: PathBuf, engine: String, plan_only: bool,
             }
         }
     } else if gguf.extension().is_some_and(|e| e.eq_ignore_ascii_case("basalt")) {
-        if id != EngineId::Basalt {
-            return Err(out::usage(format!("{} reads GGUF files; {} is a Basalt pack. Use --engine basalt for it.", id.label(), gguf.display())));
+        if !id.is_basalt_family() {
+            return Err(out::usage(format!("{} reads GGUF files; {} is a Basalt pack. Use --engine basalt (or basalt_ada on RTX 40) for it.", id.label(), gguf.display())));
         }
         plinth_engines::basalt::native_pack::model_files(&gguf)?
     } else if gguf.extension().is_some_and(|e| e.eq_ignore_ascii_case("ninfer")) {
@@ -1303,7 +1312,9 @@ fn prepare_cmd(lib: LibraryArgs, gguf: PathBuf, engine: String, plan_only: bool,
     };
     // A GGUF on Basalt is converted first and runs slower than a native pack: said here, in the plan card of the UI too, as a
     // coded warning (also when the converted pack is already there and reused). It never blocks anything.
-    let notices: Vec<Coded> = if id == EngineId::Basalt { plinth_engines::basalt::notice::gguf_notices(&model) } else { Vec::new() };
+    let notices: Vec<Coded> = if id == EngineId::BasaltAda {
+        plinth_engines::basalt::ada::gguf_notices(&model)
+    } else if id == EngineId::Basalt { plinth_engines::basalt::notice::gguf_notices(&model) } else { Vec::new() };
     for n in &notices {
         out::note(format!("warning: {n}"));
     }
@@ -1337,7 +1348,7 @@ fn prepare_cmd(lib: LibraryArgs, gguf: PathBuf, engine: String, plan_only: bool,
     let guards_ok = guards.as_ref().is_none_or(|g| g["ok"].as_bool().unwrap_or(true));
     // The native Basalt pack is a model of its own, offered next to this GGUF plan, never used in its place. Its digests are on record
     // after resolve_inputs; a --plan-only preview may not have read them, so the offer says it is not proven, not that it is the same.
-    let native_offer = if id == EngineId::Basalt && model.shards.first().and_then(|p| p.extension()).is_some_and(|e| e.eq_ignore_ascii_case("gguf")) {
+    let native_offer = if id.is_basalt_family() && model.shards.first().and_then(|p| p.extension()).is_some_and(|e| e.eq_ignore_ascii_case("gguf")) {
         let same = plinth_engines::basalt::native_pack::selected_is_sc117(&lib.library()?, &model);
         Some(json!({
             "model_name": plinth_engines::basalt::native_pack::MODEL_NAME,
@@ -1694,6 +1705,10 @@ fn list(mut lib: LibraryArgs) -> Res<u8> {
     let library = lib.library()?;
     let mut engines = Vec::new();
     for id in EngineId::ALL {
+        // Basalt-Ada (community RTX 40 fork) is offered only on Ada cards.
+        if id == EngineId::BasaltAda && !plinth_engines::recommend::is_ada(&hw) {
+            continue;
+        }
         let ad = lib.adapter_for(id)?;
         let a = ad.dynamic();
         // A listing runs nothing: a build is shown by the path it is in and what the receipt or the folder name says about its version. Only a
@@ -1812,9 +1827,9 @@ fn prepare_run(args: &RunArgs) -> Res<Prepared> {
     let hw_preview = if args.print_only { Some(HardwareFacts::probe_without_processes()) } else { None };
     let hw = hw_preview.as_ref().map_or_else(HardwareFacts::probe_basic, |p| p.facts.clone());
     let is_basalt_pack = args.gguf.extension().is_some_and(|e| e.eq_ignore_ascii_case("basalt"));
-    if is_basalt_pack && explicit.is_some_and(|id| id != EngineId::Basalt) {
+    if is_basalt_pack && explicit.is_some_and(|id| !id.is_basalt_family()) {
         let id = explicit.expect("checked above");
-        return Err(out::usage(format!("{} reads GGUF files; {} is a Basalt pack. Use --engine basalt for it.", id.label(), args.gguf.display())).into());
+        return Err(out::usage(format!("{} reads GGUF files; {} is a Basalt pack. Use --engine basalt (or basalt_ada on RTX 40) for it.", id.label(), args.gguf.display())).into());
     }
     // Two openings: the model's identities are read first and the headers the choice uses after them, so a file replaced in between
     // is refused by the Host instead of being started on the facts of the file it replaced. The launch's other files (the projector,
@@ -1837,7 +1852,13 @@ fn prepare_run(args: &RunArgs) -> Res<Prepared> {
     let (order, support, strata_cause) = engine_order(&args.lib, &model, &hw, human_dry_run)?;
     let engine = match explicit {
         Some(id) => id,
-        None if is_basalt_pack => EngineId::Basalt,
+        None if is_basalt_pack => {
+            if recommend::is_ada(&hw) {
+                EngineId::BasaltAda
+            } else {
+                EngineId::Basalt
+            }
+        }
         None => match order.first() {
             Some(first) => first.engine,
             None => {
@@ -1890,8 +1911,10 @@ fn prepare_run(args: &RunArgs) -> Res<Prepared> {
     // A GGUF on Basalt is converted first and runs slower than a native pack. The user sees it before anything starts, also when the
     // converted pack is already there and reused; it blocks nothing. A Basalt pack Plinth did not publish gets the unverified notice
     // instead: the pack is run as it is, and Basalt decides at load.
-    let mut notices: Vec<Coded> = if engine == EngineId::Basalt { plinth_engines::basalt::notice::gguf_notices(&model) } else { Vec::new() };
-    if engine == EngineId::Basalt && plinth_engines::basalt::native_pack::is_basalt_pack(&model) {
+    let mut notices: Vec<Coded> = if engine == EngineId::BasaltAda {
+        plinth_engines::basalt::ada::gguf_notices(&model)
+    } else if engine == EngineId::Basalt { plinth_engines::basalt::notice::gguf_notices(&model) } else { Vec::new() };
+    if engine.is_basalt_family() && plinth_engines::basalt::native_pack::is_basalt_pack(&model) {
         let lib = args.lib.library()?;
         if !plinth_engines::basalt::native_pack::is_verified(&lib, &model) {
             let pack = model.first();
@@ -2942,7 +2965,8 @@ mod tests {
         assert!(err.contains("Basalt"), "{err}");
         // the pack's identity is not what stops it: this PC's card is outside Basalt's kernels, or no build is installed, and the
         // engine's own reasons say which. An unverified pack is a warning (printed above), never a refusal for its bytes.
-        assert!(err.contains("Blackwell") || err.to_ascii_lowercase().contains("basalt build"), "{err}");
+        // On Ada the default reader is the optional community Basalt-Ada build; other cards use official Basalt.
+        assert!(err.contains("Basalt-Ada") || err.contains("Blackwell") || err.to_ascii_lowercase().contains("basalt build"), "{err}");
         assert!(!err.contains("another .basalt file") && !err.contains("another `.basalt`"), "identity does not refuse a pack: {err}");
         assert!(!err.contains("llama.cpp"), "a .basalt is not planned as a llama.cpp model: {err}");
     }

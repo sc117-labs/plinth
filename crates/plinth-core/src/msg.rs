@@ -106,6 +106,7 @@ codes! {
     StartPackTooOld = "start_pack_too_old" [] WhatWhy;
     BasaltLayersNotGroups = "basalt_layers_not_groups" ["version", "layers", "group"] WhatWhy;
     BasaltGgufCompat = "basalt_gguf_compat" [] Text;
+    BasaltAdaGgufCompat = "basalt_ada_gguf_compat" [] Text;
     BasaltNativePackSoon = "basalt_native_pack_soon" [] Text;
     BasaltNativePackLink = "basalt_native_pack_link" ["repo", "file", "size", "sha256"] Text;
     BasaltServePythonUnready = "basalt_serve_python_unready" ["version", "detail", "mode"] WhatWhy;
@@ -376,6 +377,7 @@ codes! {
     EngineNoteStrata = "engine_note_strata" [] Text;
     EngineNotePolystrata = "engine_note_polystrata" [] Text;
     EngineNoteBasalt = "engine_note_basalt" [] Text;
+    EngineNoteBasaltAda = "engine_note_basalt_ada" [] Text;
     EngineNoteNinfer = "engine_note_ninfer" [] Text;
     EngineNoteKvmem = "engine_note_kvmem" [] Text;
     EngineScanNotAFolder = "engine_scan_not_a_folder" ["path"] Text;
@@ -396,6 +398,7 @@ codes! {
     // One code per (engine, card class): the row has to say why it is there *on this PC*, not in general.
     EngineChoiceBasalt = "engine_choice_basalt" [] Text;
     EngineChoiceBasaltConverted = "engine_choice_basalt_converted" [] Text;
+    EngineChoiceBasaltAda = "engine_choice_basalt_ada" [] Text;
     EngineChoicePolystrata = "engine_choice_polystrata" [] Text;
     EngineChoicePolystrataAmd = "engine_choice_polystrata_amd" [] Text;
     EngineChoiceStrata = "engine_choice_strata" [] Text;

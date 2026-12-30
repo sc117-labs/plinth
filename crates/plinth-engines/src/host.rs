@@ -1813,12 +1813,12 @@ impl EngineHost {
         }
         // Basalt's approval includes its vision choice; verify the complete input set as it is now
         // before the Python dependency check or any conversion side effect.
-        if plan.engine == EngineId::Basalt {
+        if plan.engine.is_basalt_family() {
             blocking(|| crate::qwen4::check_approved_inputs(&self.library, &plan))?;
         }
         // This is the actual, resolved build. A locked Basalt serving environment must be
         // usable before conversion, before stopping the current engine, and before spawning.
-        let serve_python = if plan.build.build.engine == EngineId::Basalt {
+        let serve_python = if plan.build.build.engine.is_basalt_family() {
             blocking(|| crate::basalt::check_serve_start(&plan.build))?
         } else {
             None

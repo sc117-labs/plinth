@@ -585,11 +585,24 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
         Some(shards) => Some(parse_approved_shards(shards).ok_or_else(|| fail(ui(Code::PlanInputChanged, &[("model", json!(repo))], &[errors::REPREPARE_RETRY])))?),
         None => None,
     };
-    let pack_engine = super::native_hub::engine(file);
+    let pack_facts = engine_facts(&*app.hardware().await);
+    let pack_engine = super::native_hub::engine_for_request(file, &pack_facts, Some(engine));
     if let Some(id) = pack_engine.filter(|id| !engine.is_empty() && engine != id.as_str()) {
-        return Err(fail(super::native_hub::wrong_engine(file, id)));
+        let requested = engine.parse::<plinth_engines::EngineId>().ok();
+        let both_basalt = id.is_basalt_family()
+            && requested.is_some_and(|requested| requested.is_basalt_family());
+        if !both_basalt {
+            return Err(fail(super::native_hub::wrong_engine(file, id)));
+        }
     }
-    let engine = pack_engine.map(|id| id.as_str()).unwrap_or(engine);
+    let chosen_pack_engine: String = pack_engine.map_or_else(|| engine.to_string(), |id| {
+        if !engine.is_empty() && engine != id.as_str() {
+            engine.to_string()
+        } else {
+            id.as_str().to_string()
+        }
+    });
+    let engine = chosen_pack_engine.as_str();
     let q4 = qeng::engine_id(engine).filter(|i| qeng::Q4.contains(i));
     if !engine.is_empty() && engine != "llama_cpp" && q4.is_none() {
         return Err(fail(ui(Code::EngineUnknown, &[("engine", json!(engine))], &[GO_WORKSPACE])));
@@ -653,10 +666,12 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
     // An explicitly approved Basalt page is held to its complete approved inputs (including the
     // resolved vision choice) before readiness or any engine preparation can turn a drifted
     // approval into a different message or side effect.
-    if approved.is_some() && q4 == Some(EngineId::Basalt) {
+    if approved.is_some() && q4.is_some_and(|id| id.is_basalt_family()) {
+        let engine_id = q4.expect("checked as a Basalt family engine");
         let (r2, p2, mid2, a2) = (root.clone(), path.clone(), model_id.clone(), approved.clone());
         tokio::task::spawn_blocking(move || {
-            qeng::hold_to_approved_for_start_with_model(&r2, &p2, EngineId::Basalt, None, mid2.as_deref(), a2.as_ref())
+            qeng::hold_to_approved_for_start_with_model(&r2, &p2,
+                engine_id, None, mid2.as_deref(), a2.as_ref())
         })
         .await
         .map_err(|e| fail(internal_plain(e.to_string())))?
@@ -816,7 +831,7 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
     // The desktop tears down its previous instance (possibly in another library) before the
     // host gets control. Check the build selected by the final profile/launch options before
     // that teardown. Keep the pin local to this start, not in the user's saved preferences.
-    let checked_opts = if switching && q4 == Some(EngineId::Basalt) {
+    let checked_opts = if switching && q4.is_some_and(|id| id.is_basalt_family()) {
         let (ad, m, o) = (adapter_dyn.clone(), model.clone(), opts.clone());
         Some(tokio::task::spawn_blocking(move || plinth_engines::basalt::checked_switch_options(ad.as_ref(), &m, o))
             .await.map_err(|e| fail(internal_plain(e.to_string())))?
@@ -1779,6 +1794,10 @@ pub fn engine_list_json(app: &App, root: &Path, facts: &HardwareFacts) -> Value 
     let llama_warning = have.first().and_then(plinth_engines::llama_cpp::gpu_warning::known_no_device_warning).map(|w| w.to_json());
     let mut v = vec![json!({ "id": "llama_cpp", "name": "llama.cpp", "role": "general", "note": Coded::new(Code::EngineNoteLlama), "build": info.label, "builds": llama_builds_json, "linked": info.found_existing.is_some(), "size_mb": info.size_mb, "needs_convert": false, "installed": installed, "found": found, "warning": llama_warning, "support": { "level": "works", "reasons": [] } })];
     for id in qeng::Q4 {
+        // Basalt-Ada (community RTX 40 fork) is offered only on Ada cards; other cards never see the row.
+        if id == EngineId::BasaltAda && !plinth_engines::recommend::is_ada(facts) {
+            continue;
+        }
         v.push(qeng::info(app, root, facts, id));
     }
     Value::Array(v)

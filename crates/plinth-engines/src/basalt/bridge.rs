@@ -111,9 +111,9 @@ impl BasaltLaunchPlan {
         check_python: &dyn Fn(&InstalledBuild) -> crate::Result<Option<PathBuf>>,
         prepare: impl FnOnce() -> crate::Result<crate::types::Prepared>,
     ) -> crate::Result<Self> {
-        if adapter.id() != EngineId::Basalt
-            || plan.engine != EngineId::Basalt
-            || instance.engine.id != EngineId::Basalt
+        if !adapter.id().is_basalt_family()
+            || plan.engine != adapter.id()
+            || instance.engine.id != adapter.id()
         {
             return Err(invalid(
                 "the Basalt launch-plan adapter cannot prepare another engine",
@@ -138,7 +138,7 @@ impl BasaltLaunchPlan {
 
         let mut prepared = prepare()?;
         crate::qwen4::check_approved_inputs(library, plan)?;
-        if prepared.engine != EngineId::Basalt || prepared.build != plan.build {
+        if prepared.engine != plan.engine || prepared.build != plan.build {
             return Err(invalid(
                 "Basalt preparation changed the selected engine or build",
             ));
@@ -175,7 +175,7 @@ impl BasaltLaunchPlan {
 pub fn bind_prepared(
     mut prepared: crate::types::Prepared,
 ) -> crate::Result<crate::types::Prepared> {
-    if prepared.engine != EngineId::Basalt {
+    if !prepared.engine.is_basalt_family() {
         return Err(invalid(
             "only a Basalt prepared value can be bound by the Basalt bridge",
         ));
@@ -392,7 +392,11 @@ impl BasaltEngine {
             .unwrap_or_else(|| prepared.build.build_dir.clone());
         InstalledBuild {
             build: BuildRef {
-                engine: EngineId::Basalt,
+                engine: prepared
+                    .build
+                    .engine_id
+                    .as_engine_id()
+                    .unwrap_or(EngineId::Basalt),
                 version: prepared.build.version.clone(),
                 backend: prepared.build.backend,
             },
@@ -504,7 +508,7 @@ impl BasaltEngine {
             companions: prepared.model.companions.clone(),
         };
         Ok(crate::types::Prepared {
-            engine: EngineId::Basalt,
+            engine: self.adapter.id(),
             model,
             options: prepared.options.clone(),
             build: Self::types_build(prepared),
@@ -534,7 +538,7 @@ impl Engine for BasaltEngine {
             RunOn::Yes
         };
         Capabilities {
-            side_inputs: SideInputs::for_engine(EngineId::Basalt),
+            side_inputs: SideInputs::for_engine(self.adapter.id()),
             extra_args: ExtraArgs::Refused {
                 why: "Basalt reads a generated config and has no safe extra-argument channel"
                     .into(),
@@ -588,7 +592,7 @@ impl Engine for BasaltEngine {
         // a converter or any other helper. The serving Python was checked during preparation.
         let spec = self.adapter.launch_spec_preview(&prepared, preset, hw).spec;
         Ok(LaunchSpec {
-            engine_id: EngineKey::from(EngineId::Basalt),
+            engine_id: EngineKey::from(spec.engine),
             executable: spec.command,
             args: spec.args,
             env: spec.env,
@@ -662,7 +666,7 @@ pub fn manifest_for(build: &InstalledBuild) -> EngineManifest {
         schema: SCHEMA,
         contract: ContractVersion::V1,
         min_core_version: core_version(),
-        engine_id: EngineKey::from(EngineId::Basalt),
+        engine_id: EngineKey::from(build.build.engine),
         version: if build.build.version.trim().is_empty() {
             "external".into()
         } else {

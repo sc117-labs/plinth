@@ -429,6 +429,7 @@ fn other_gpus_note(engine: EngineId) -> Option<String> {
         EngineId::Strata => Some("An update replaces the package this PC runs: CUDA 13 for Turing and newer, CUDA 12 for Pascal and Volta (and any card on a driver older than 580), HIP for RDNA 2, 3 and 4, and SYCL for Intel Arc. A package for another card family is installed with `plinth engine install`.".into()),
         EngineId::Polystrata => Some("An update replaces the package this PC runs: CUDA 13 for an NVIDIA card, or the HIP package for this Radeon's family (RDNA 1 to 4, or the integrated one).".into()),
         EngineId::Basalt => Some("Basalt needs an NVIDIA Blackwell card (RTX 50 series for Qwen4-35B-A3B); the release has no build for other cards on Windows.".into()),
+        EngineId::BasaltAda => Some("Basalt-Ada (Community Edition) is the community RTX 40 (Ada, sm_89) fork from KurrynDev13/Basalt-Ada; its releases have no Blackwell build. Plinth has not verified it on real RTX 40 hardware.".into()),
         EngineId::LlamaCpp => None,
         EngineId::Ninfer => None,
         EngineId::Kvmem => None,
@@ -449,6 +450,7 @@ impl Updater {
             EngineId::Strata => self.strata_target(force, backend),
             EngineId::Polystrata => self.poly_target(force, backend),
             EngineId::Basalt => self.basalt_target(force),
+            EngineId::BasaltAda => self.basalt_ada_target(force),
             EngineId::LlamaCpp => Err(Error::Unsupported("llama.cpp is resolved by its own lookup.".into())),
             EngineId::Ninfer => Err(Error::Unsupported("NInfer is used in place from your existing folder and is not downloaded or updated by Plinth.".into())),
             EngineId::Kvmem => Err(Error::Unsupported("KVMem v0.20.poly2 is imported in place from the reviewed package and is not downloaded or updated by Plinth.".into())),
@@ -820,6 +822,88 @@ impl Updater {
             min_runtime: None,
             control_version: None,
             repo: BASALT_REPO,
+        })
+    }
+
+    /// The latest Basalt-Ada release (community RTX 40 fork): its asset comes from
+    /// `KurrynDev13/Basalt-Ada` and its size and SHA-256 from GitHub's official API only. No pin,
+    /// signed-manifest entry or mirror-only digest ever authorizes this engine's install or update.
+    fn basalt_ada_target(&self, force: bool) -> Result<EngineTarget> {
+        let (rel, f) = self.gh.release_latest(BASALT_ADA_REPO, force)?;
+        let official = f.via == self.gh.api;
+        let tag = &rel.tag_name;
+        if !super::converter::valid_ada_tag(tag) {
+            return Err(Error::Unsupported(format!("Invalid Basalt-Ada release tag {tag:?}")));
+        }
+        let a = rel
+            .assets
+            .iter()
+            .find(|a| a.name.starts_with(&format!("basalt-{tag}-")) && engine_asset_matches(EngineId::BasaltAda, &a.name))
+            .ok_or_else(|| Error::Unsupported(format!(
+                "The Basalt-Ada release {} has no {} x64 package.",
+                rel.tag_name,
+                crate::platform::HostPlatform::host().word()
+            )))?;
+        let mut file = self.file_from_asset(&rel, a, BASALT_ADA_REPO, official);
+        // The checksum must come from api.github.com itself, not from a mirror or a local pin.
+        if file.trust != ChecksumTrust::GithubOfficial || file.sha256.is_none() || file.size == 0 {
+            let path = format!("/repos/{BASALT_ADA_REPO}/releases/tags/{tag}");
+            let body = self.gh.official_get(&path).ok_or_else(|| {
+                Error::Unsupported(format!("GitHub's official API did not give the checksum of {tag}, so Basalt-Ada was not offered."))
+            })?;
+            let rel_api = github::parse_release(&body, "release").map_err(|_| {
+                Error::Unsupported("GitHub's official API answered an unreadable release".into())
+            })?;
+            if rel_api.tag_name != *tag {
+                return Err(Error::Unsupported(format!(
+                    "GitHub's official API named another tag for Basalt-Ada {tag}."
+                )));
+            }
+            let off = rel_api
+                .assets
+                .iter()
+                .find(|x| x.name == a.name)
+                .ok_or_else(|| Error::Unsupported(format!(
+                    "GitHub's official API does not list {} in Basalt-Ada {tag}.",
+                    a.name
+                )))?;
+            let Some(digest) = off.sha256() else {
+                return Err(Error::Unsupported(format!(
+                    "GitHub's official API publishes no SHA-256 for {}, so nothing was offered.",
+                    a.name
+                )));
+            };
+            if off.size > 0 && a.size > 0 && off.size != a.size {
+                return Err(Error::Unsupported(format!(
+                    "GitHub's official API gives a different size for {} than the release metadata; nothing was offered.",
+                    a.name
+                )));
+            }
+            file.sha256 = Some(digest);
+            file.size = off.size.max(a.size);
+            file.trust = ChecksumTrust::GithubOfficial;
+        }
+        if file.trust != ChecksumTrust::GithubOfficial || file.sha256.is_none() || file.size == 0 {
+            return Err(Error::Unsupported(format!(
+                "Plinth has no trusted GitHub API checksum for Basalt-Ada {tag}, so nothing was offered."
+            )));
+        }
+        Ok(EngineTarget {
+            engine: EngineId::BasaltAda,
+            version: rel.tag_name.clone(),
+            release_tag: rel.tag_name.clone(),
+            notes_url: rel.html_url.clone(),
+            published_at: rel.published_at.clone(),
+            notes: rel.body.clone(),
+            files: vec![file],
+            backend: Backend::Cuda13,
+            other_gpus: other_gpus_note(EngineId::BasaltAda),
+            metadata_via: f.via.clone(),
+            origin: f.origin,
+            note: f.note.clone(),
+            min_runtime: None,
+            control_version: None,
+            repo: BASALT_ADA_REPO,
         })
     }
 
@@ -1232,7 +1316,7 @@ impl Updater {
                     DerivedCompat::new(CompatStatus::NothingPrepared, "tokenizer", "Nothing was converted for the installed PolyStrata build, so nothing can become unusable.")
                 })
             }
-            EngineId::Basalt => Some(self.basalt_preview(current, t)),
+            EngineId::Basalt | EngineId::BasaltAda => Some(self.basalt_preview(current, t)),
             EngineId::LlamaCpp => None,
             EngineId::Ninfer => None,
             EngineId::Kvmem => None,
@@ -1288,7 +1372,11 @@ impl Updater {
         if let Some(g) = crate::basalt::pinned_layer_groups_problem(&t.version) {
             return cannot_run_compat(&t.version, g);
         }
-        let ad = crate::basalt::BasaltAdapter::new(self.lib.clone());
+        let ad = if t.engine == EngineId::BasaltAda {
+            crate::basalt::BasaltAdapter::new_ada(self.lib.clone())
+        } else {
+            crate::basalt::BasaltAdapter::new(self.lib.clone())
+        };
         let Ok((dir, st)) = ad.pack_status(current) else {
             return DerivedCompat::new(CompatStatus::NothingPrepared, "pack", "No converted Basalt pack exists for the installed build, so nothing can become unusable.");
         };
@@ -1820,6 +1908,7 @@ impl Updater {
         let built = match engine {
             EngineId::Strata => self.assemble_strata(current, target, &paths, &staging, budget.as_ref(), sink),
             EngineId::Polystrata => self.assemble_poly(current, target, &paths, &staging, budget.as_ref(), sink),
+            EngineId::BasaltAda => self.assemble_basalt_ada(current, target, &paths, &staging, budget.as_ref(), sink),
             _ => self.assemble_basalt(current, target, &paths, &staging, budget.as_ref(), sink),
         };
         let (meta, mut derived) = match built {
@@ -1880,7 +1969,7 @@ impl Updater {
             return Err(UpdateOtherError::Cancelled);
         }
         // the components of the new build have to be the ones of its own release (Basalt: its own converter), checked before anything runs
-        if engine == EngineId::Basalt {
+        if engine.is_basalt_family() {
             if let Err(err) = self.check_basalt_components(&staged, target) {
                 cleanup(&staging);
                 return Err(match err {
@@ -2397,6 +2486,40 @@ impl Updater {
         Ok((meta, None))
     }
 
+    /// Basalt-Ada keeps the shared CUDA runtime and Python; its converter ships inside its own
+    /// release archive (`tools/convert` + `tools/*.py` + the draft vocabulary), so no separate
+    /// converter download is used or mixed with official Basalt.
+    fn assemble_basalt_ada(&self, current: &InstalledBuild, t: &EngineTarget, paths: &[PathBuf], staging: &Path, budget: Option<&plinth_runtime::budget::Budget>, sink: &dyn Progress) -> std::result::Result<(BuildMeta, Option<DerivedCompat>), OFail> {
+        let name = &t.files[0].name;
+        step(sink, "unpack", name.clone());
+        if name.ends_with(".tar.gz") {
+            extract::extract_tar_gz_flat(&paths[0], staging, "unpack basalt-ada", sink, budget).map_err(|e| Self::unpack_error(name, e))?;
+        } else {
+            let strip = |n: &str| -> Option<PathBuf> { n.split_once('/').map(|(_, rest)| rest).filter(|r| !r.is_empty()).map(PathBuf::from) };
+            extract::extract_zip(&paths[0], staging, &strip, "unpack basalt-ada", sink, budget).map_err(|e| Self::unpack_error(name, e))?;
+        }
+        let exe_name = assets::basalt_exe_name();
+        if !staging.join("bin").join(exe_name).is_file() {
+            return Err(OFail::new("unpack", Coded::new(Code::UpdateNoServer).with("file", format!("bin/{exe_name}").as_str()), format!("The download does not contain bin/{exe_name}.")));
+        }
+        crate::platform::make_executable(&staging.join("bin").join(exe_name));
+        let missing = |what: &str| OFail::new("unpack", Coded::new(Code::UpdateUnpackFailed).with("name", name.clone()).with("detail", format!("the installed Basalt-Ada build has no {what} to reuse")), format!("The installed Basalt-Ada build has no {what} to reuse. Install Basalt-Ada again with `plinth engine install --engine basalt_ada` first."));
+        let runtime = current.components.get("runtime_dir").filter(|p| p.is_dir()).cloned().ok_or_else(|| missing("CUDA runtime folder"))?;
+        let runtime_rel = link_runtime(current, &runtime, staging, Path::new("bin")).map_err(|e| Self::unpack_error("runtime", e))?;
+        crate::install::stage_bundled_converter(staging, staging).map_err(|e| Self::unpack_error(name, e))?;
+        let (library_components, external_components) = self.carry_components(current, &["python"]);
+        let meta = BuildMeta {
+            build: BuildRef { engine: EngineId::BasaltAda, version: t.version.clone(), backend: Backend::Cuda13 },
+            commit: None,
+            server_exe_rel: PathBuf::from("bin").join(exe_name),
+            linked_components: vec![("runtime_dir".into(), runtime_rel), ("converter_dir".into(), "converter".into())],
+            external_components,
+            library_components,
+            imported_from: PathBuf::new(),
+        };
+        Ok((meta, None))
+    }
+
     /// The listed components of `current`, as library-relative or absolute entries for `engine.json`.
     fn carry_components(&self, current: &InstalledBuild, keys: &[&str]) -> (Vec<(String, PathBuf)>, Vec<(String, PathBuf)>) {
         let (mut lib, mut ext) = (Vec::new(), Vec::new());
@@ -2437,14 +2560,18 @@ impl Updater {
                     DerivedCompat::new(CompatStatus::NothingPrepared, "tokenizer", "Nothing was converted for the old PolyStrata build.")
                 })
             }
-            EngineId::Basalt => {
+            EngineId::Basalt | EngineId::BasaltAda => {
                 if t.repo == BASALT_REPO && crate::basalt::version_drops_qwen35moe(&staged.build.version) && crate::basalt::library_has_qwen35moe(&self.lib) {
                     return Some(cannot_run_qwen35moe_compat(&staged.build.version, &current.build.version));
                 }
                 if let Some(g) = crate::basalt::pinned_layer_groups_problem(&staged.build.version) {
                     return Some(cannot_run_compat(&staged.build.version, g));
                 }
-                let ad = crate::basalt::BasaltAdapter::new(self.lib.clone());
+                let ad = if t.engine == EngineId::BasaltAda {
+                    crate::basalt::BasaltAdapter::new_ada(self.lib.clone())
+                } else {
+                    crate::basalt::BasaltAdapter::new(self.lib.clone())
+                };
                 let Ok((dir, st)) = ad.pack_status(current) else { return Some(DerivedCompat::new(CompatStatus::NothingPrepared, "pack", "No converted Basalt pack existed for the old build.")) };
                 let Some(pack) = st.usable().then(|| crate::basalt::find_pack(&dir)).flatten() else { return Some(DerivedCompat::new(CompatStatus::NothingPrepared, "pack", "No converted Basalt pack existed for the old build.")) };
                 if current.build.version != staged.build.version {
@@ -2478,7 +2605,7 @@ impl Updater {
                 return Err("the installed profile helper differs from the release".into());
             }
         }
-        if t.engine == EngineId::Basalt {
+        if t.engine.is_basalt_family() {
             self.check_basalt_components(existing, t).map_err(|e| e.to_string())?;
         }
         Ok(())
@@ -2514,8 +2641,15 @@ impl Updater {
         if b.build.version != t.version {
             return Err(BasaltCheckError::Other(format!("the build is {}, not {}.", b.build.version, t.version)));
         }
-        let pin = t.files.get(1).filter(|f| f.trust.is_trusted() && f.sha256.is_some() && f.size > 0)
-            .ok_or_else(|| BasaltCheckError::Other("Missing verified converter for this release".to_string()))?;
+        let pin = if t.engine == EngineId::BasaltAda {
+            if !t.files.iter().any(|f| f.trust == ChecksumTrust::GithubOfficial && f.sha256.is_some() && f.size > 0) {
+                return Err(BasaltCheckError::Other("The Basalt-Ada package has no trusted GitHub API checksum.".into()));
+            }
+            None
+        } else {
+            Some(t.files.get(1).filter(|f| f.trust.is_trusted() && f.sha256.is_some() && f.size > 0)
+                .ok_or_else(|| BasaltCheckError::Other("Missing verified converter for this release".to_string()))?)
+        };
         if !b.components.get("python").is_some_and(|p| p.is_file()) {
             return Err(BasaltCheckError::Other("The Python interpreter needed to test the converter is missing.".into()));
         }
@@ -2526,6 +2660,22 @@ impl Updater {
         if b.components.get("converter_dir").map(|p| p.as_path()) != Some(own.as_path()) {
             return Err(BasaltCheckError::Other("its converter is not the one inside the build (it would be another build's converter).".into()));
         }
+        if t.engine == EngineId::BasaltAda {
+            crate::install::check_converter_dir(&b.root).map_err(|e| BasaltCheckError::Other(e.to_string()))?;
+            if let crate::build_manifest::ManifestState::Present(m) = crate::build_manifest::read(&b.root) {
+                let Some(f) = t.files.first() else {
+                    return Err(BasaltCheckError::Other("the Basalt-Ada release lists no package".into()));
+                };
+                if !m.upstream.assets.iter().any(|a| a.name == f.name && Some(&a.sha256) == f.sha256.as_ref() && a.size == f.size) {
+                    return Err(BasaltCheckError::Other(format!("its package was not made from {}.", f.name)));
+                }
+            }
+            return crate::basalt::BasaltAdapter::new_ada(self.lib.clone())
+                .pack_inputs(b)
+                .map(|_| ())
+                .map_err(|e| BasaltCheckError::Other(e.to_string()));
+        }
+        let pin = pin.expect("official Basalt checked for a converter pin");
         if let crate::build_manifest::ManifestState::Present(m) = crate::build_manifest::read(&b.root) {
             if !m.upstream.assets.iter().any(|a| a.name == pin.name && Some(&a.sha256) == pin.sha256.as_ref() && a.size == pin.size) {
                 return Err(BasaltCheckError::Other(format!("its converter was not made from {}.", pin.name)));
@@ -3012,7 +3162,7 @@ fn loader_note(engine: EngineId, build: &InstalledBuild, code: i32) -> Option<St
         _ => return None,
     };
     let known: &[&str] = match engine {
-        EngineId::Basalt => &["cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll", "nvblas64_13.dll"],
+        EngineId::Basalt | EngineId::BasaltAda => &["cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll", "nvblas64_13.dll"],
         EngineId::Strata | EngineId::Polystrata => &["cudart64_13.dll", "cudart64_12.dll", "cublas64_13.dll", "cublasLt64_13.dll"],
         EngineId::LlamaCpp => &[],
         EngineId::Ninfer => &["cudart64_13.dll", "cublas64_13.dll", "cublasLt64_13.dll"],
@@ -3022,6 +3172,7 @@ fn loader_note(engine: EngineId, build: &InstalledBuild, code: i32) -> Option<St
     let dirs: Vec<String> = crate::engine_build::dll_search_dirs(build).iter().map(|d| d.display().to_string()).collect();
     let hint = match engine {
         EngineId::Basalt => "Install the pinned CUDA 13 runtime with `plinth engine install --engine basalt --only basalt-cuda`, which provides all four, or put the named file beside basalt.exe.",
+        EngineId::BasaltAda => "Install the shared CUDA 13 runtime with `plinth engine install --engine basalt_ada --only basalt-cuda`, which provides all four, or put the named file beside basalt.exe.",
         EngineId::Strata | EngineId::Polystrata => "These are the CUDA libraries of the engine package: install the engine again so its package is whole, or put the DLLs beside the executable.",
         EngineId::LlamaCpp => "Install the build again, or put the libraries it needs beside the executable.",
         EngineId::Ninfer => "Check that the NInfer engine folder still holds the CUDA DLLs that came with it; Plinth uses that folder in place.",
@@ -5011,7 +5162,7 @@ fn start_up_test_for(b: &InstalledBuild, version: &str, log_dir: &Path, on_step:
                 }
             }
         }
-        EngineId::Basalt => {
+        EngineId::Basalt | EngineId::BasaltAda => {
             run("flags", &b.server_exe, &["--list-flags"], &|code, out| {
                 // Unknown flags on an otherwise running build are not a refusal.
                 if code == 0 && !out.trim().is_empty() { Ok(()) }

@@ -18,6 +18,10 @@ pub enum EngineId {
     Strata,
     Polystrata,
     Basalt,
+    /// The community Basalt-Ada fork (KurrynDev13/Basalt-Ada) for NVIDIA Ada cards (RTX 40,
+    /// compute capability 8.9). A separate engine id, package folder, active pointer, derived
+    /// cache and update chain from the official Basalt build.
+    BasaltAda,
     /// KVMem's own Windows package distribution (kvmem/kvmem v0.20.poly2, a separate build of
     /// PolyStrata v0.2.20-poly.13). Kept apart from ordinary PolyStrata's builds, active pointer,
     /// run folders, caches and update slots.
@@ -25,14 +29,43 @@ pub enum EngineId {
 }
 
 impl EngineId {
-    pub const ALL: [EngineId; 6] = [EngineId::LlamaCpp, EngineId::Ninfer, EngineId::Strata, EngineId::Polystrata, EngineId::Basalt, EngineId::Kvmem];
+    pub const ALL: [EngineId; 7] = [EngineId::LlamaCpp, EngineId::Ninfer, EngineId::Strata, EngineId::Polystrata, EngineId::Basalt, EngineId::BasaltAda,
+        EngineId::Kvmem];
 
+    /// Official Basalt and the community Basalt-Ada fork share the `.basalt` format, the server
+    /// protocol and the generated config, so the adapter code is shared; identity, folders,
+    /// updates and card gates stay separate.
+    pub fn is_basalt_family(self) -> bool {
+        matches!(self, EngineId::Basalt | EngineId::BasaltAda)
+    }
+
+    /// The canonical engine of a native pack format. `.basalt` is shared by official Basalt and
+    /// the optional community Basalt-Ada build; use [`for_native_pack_on`](Self::for_native_pack_on)
+    /// to choose the default reader for the hardware.
     pub fn for_native_pack(path: &Path) -> Option<Self> {
         let ext = path.extension()?.to_str()?;
         if ext.eq_ignore_ascii_case("ninfer") { Some(Self::Ninfer) }
         else if ext.eq_ignore_ascii_case("strata") { Some(Self::Strata) }
         else if ext.eq_ignore_ascii_case("basalt") { Some(Self::Basalt) }
         else { None }
+    }
+
+    /// The default reader for a native pack on this hardware. Both Basalt builds read `.basalt`,
+    /// so Ada cards default to Basalt-Ada and other cards to official Basalt; a user's explicit
+    /// choice between the two is handled by the caller.
+    pub fn for_native_pack_on(path: &Path, hw: &crate::hardware::HardwareFacts) -> Option<Self> {
+        let id = Self::for_native_pack(path)?;
+        if id == Self::Basalt {
+            let ada = hw.primary_gpu().is_some_and(|g| {
+                g.vendor == crate::hardware::GpuVendor::Nvidia
+                    && g.compute_capability
+                        .is_some_and(|(major, minor)| major == 8 && minor == 9)
+            });
+            if ada {
+                return Some(Self::BasaltAda);
+            }
+        }
+        Some(id)
     }
 
     pub fn as_str(self) -> &'static str {
@@ -42,6 +75,7 @@ impl EngineId {
             EngineId::Strata => "strata",
             EngineId::Polystrata => "polystrata",
             EngineId::Basalt => "basalt",
+            EngineId::BasaltAda => "basalt_ada",
             EngineId::Kvmem => "kvmem",
         }
     }
@@ -53,6 +87,7 @@ impl EngineId {
             EngineId::Strata => "Strata",
             EngineId::Polystrata => "PolyStrata",
             EngineId::Basalt => "Basalt",
+            EngineId::BasaltAda => "Basalt-Ada",
             EngineId::Kvmem => "KVMem",
         }
     }
@@ -73,8 +108,9 @@ impl FromStr for EngineId {
             "strata" => Ok(EngineId::Strata),
             "polystrata" => Ok(EngineId::Polystrata),
             "basalt" => Ok(EngineId::Basalt),
+            "basalt_ada" => Ok(EngineId::BasaltAda),
             "kvmem" | "kvmem_polystrata" => Ok(EngineId::Kvmem),
-            other => Err(format!("unknown engine {other:?}; expected llama_cpp, ninfer, strata, polystrata, basalt or kvmem")),
+            other => Err(format!("unknown engine {other:?}; expected llama_cpp, ninfer, strata, polystrata, basalt, basalt_ada or kvmem")),
         }
     }
 }
@@ -403,7 +439,7 @@ impl ModelFiles {
         match EngineId::for_native_pack(path) {
             Some(EngineId::Ninfer) => crate::ninfer::model_files(path),
             Some(EngineId::Strata) => crate::strata::native_model(path),
-            Some(EngineId::Basalt) => crate::basalt::native_pack::model_files(path),
+            Some(EngineId::Basalt | EngineId::BasaltAda) => crate::basalt::native_pack::model_files(path),
             _ => Self::from_gguf(path),
         }
     }
@@ -721,7 +757,7 @@ impl CacheType {
     /// refuses a precision for lack of evidence. `nvfp4` is offered for Basalt (issue #279).
     pub fn check_for(self, engine: EngineId) -> std::result::Result<(), String> {
         match (self, engine) {
-            (CacheType::Nvfp4, EngineId::Polystrata) | (CacheType::Nvfp4, EngineId::Basalt) => Ok(()),
+            (CacheType::Nvfp4, EngineId::Polystrata) | (CacheType::Nvfp4, EngineId::Basalt) | (CacheType::Nvfp4, EngineId::BasaltAda) => Ok(()),
             (CacheType::Nvfp4, _) => Err(format!(
                 "{} has no nvfp4 conversation memory: `nvfp4` is PolyStrata's own cache format (its `--kv nvfp4`, Qwen4 on an NVIDIA CUDA SM80+ GPU, which the engine checks itself). Choose f16, q8_0 or q4_0 for {}.",
                 engine.label(),
@@ -1366,7 +1402,7 @@ impl Tuning {
             // what it may write is judged by `crate::kvsupport` from the build, the pack and the launch. The request-slot
             // count (`max-running`, `parallel` on v0.6.2) is the one instance's concurrency, so it is the same control the
             // other engines take; Plinth writes it only when the person set it.
-            (EngineId::Basalt, _) => &["cache_type", "devices", "parallel"],
+            (EngineId::Basalt | EngineId::BasaltAda, _) => &["cache_type", "devices", "parallel"],
             // NInfer takes its own flag family plus the shared request count, prefill chunk,
             // drafting choice and graphics-card choice. Options that exist only in some builds
             // (disk KV, vision residency, KV ring, ...) are gated by the build's own answers.
@@ -2040,7 +2076,7 @@ pub mod extra_args {
             EngineId::Ninfer => NINFER_OWNED,
             EngineId::Strata => STRATA_OWNED,
             EngineId::Polystrata => POLYSTRATA_OWNED,
-            EngineId::Basalt => &[],
+            EngineId::Basalt | EngineId::BasaltAda => &[],
             EngineId::Kvmem => KVMEM_OWNED,
         }
     }
@@ -2084,7 +2120,7 @@ pub mod extra_args {
             return Ok(());
         }
         let label = engine.label();
-        if engine == EngineId::Basalt {
+        if engine.is_basalt_family() {
             if let Some(message) = removed_basalt_control_vector_message(args) {
                 return Err(message);
             }

@@ -11,6 +11,7 @@ use std::sync::Arc;
 use clap::Args;
 use plinth_engines::download::{DownloadRequest, Downloader, RuntimeDownloader};
 use plinth_engines::update::{ChecksumTrust, EngineUpdateInfo, IssueState, UpdateOptions, UpdateOutcome, UpdateSupport, Updater};
+use plinth_engines::hardware::HardwareFacts;
 use plinth_engines::{Backend, EngineId, Error, Progress};
 use plinth_hub::compat::LlamaCppBuild;
 use plinth_runtime::settings::{Settings, SettingsStore};
@@ -175,7 +176,7 @@ pub fn check_updates(a: CheckArgs) -> Res<u8> {
     let u = updater(&a.lib, &a.settings)?;
     let list = match &a.engine {
         Some(e) => vec![u.check(parse_word::<EngineId>(e)?, a.refresh)],
-        None => u.check_all(a.refresh),
+        None => u.check_all_for_hardware(&HardwareFacts::probe_without_processes().facts, a.refresh),
     };
     let signed = u.signed_manifest();
     if out::json() {

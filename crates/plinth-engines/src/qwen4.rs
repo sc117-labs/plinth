@@ -516,7 +516,7 @@ pub fn check_approved_inputs(lib: &Library, plan: &PrepPlan) -> crate::Result<()
     check_identity(plan, || {
         if plan.engine == crate::types::EngineId::Strata && is_gguf_model(&plan.model) {
             input_identity_with_ple(lib, &plan.model, plan.options.ple_gguf.as_deref())
-        } else if plan.engine == crate::types::EngineId::Basalt && plan.native_pack.is_none() && is_gguf_model(&plan.model) {
+        } else if plan.engine.is_basalt_family() && plan.native_pack.is_none() && is_gguf_model(&plan.model) {
             Ok(basalt_input_identity_now(lib, &plan.model, plan.options.mmproj.as_ref()))
         } else {
             Ok(input_identity(lib, &plan.model))
@@ -1777,7 +1777,7 @@ impl Gate {
         }
         match platform {
             HostPlatform::Linux => match backend {
-                Backend::Cuda12 | Backend::Cuda13 => matches!(self.engine, "PolyStrata" | "Basalt"),
+                Backend::Cuda12 | Backend::Cuda13 => matches!(self.engine, "PolyStrata" | "Basalt" | "Basalt-Ada"),
                 _ => false,
             },
             _ => true,

@@ -37,6 +37,12 @@ Earlier Linux tests ran on Ubuntu 24.04 under WSL2 with an RTX 4080 SUPER — th
 - **Windows and Linux limit the desktop app to one instance per data directory.** That app can manage multiple engine instances.
 - **Estimates are estimates.** Video memory, loading progress and non-live speed are worked out from this PC and the file headers, and the interface marks them as such. Downloads cannot be speed-limited yet.
 
+## Optional community build: Basalt-Ada (RTX 40)
+
+On NVIDIA Ada cards (RTX 40, compute capability 8.9) Plinth can offer **Basalt-Ada (Community Edition)** as an optional, independent build. It is the community-maintained fork [KurrynDev13/Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) of Basalt (MIT), not the official `jesdga95/basalt` release. It uses its own `engines/basalt_ada` folder, package layout, converter, update chain and description; official Basalt's detection, recognition, download and update are unchanged, and the two packages are never accepted as each other.
+
+Basalt-Ada is offered only on Ada cards and is listed after the existing engines, never ahead of them. Nothing is downloaded until you click Install. The release package and its SHA-256 are read from GitHub's official API for that repository (the archive is verified against it), and update checks ask the same repository. The release archive bundles its converter; Plinth still uses the shared Python and CUDA 13 runtime components. **Plinth has not verified Basalt-Ada on real RTX 40 hardware**: static compatibility with the Basalt CLI, generated config and `.basalt` format, `--version` and `--help` were checked, but real installation and model startup on an RTX 40 card are untested.
+
 ## If the engine will not start
 
 **The engine will not start: Windows says "应用程序控制策略已阻止此文件" / "this file has been blocked by your application control policy", with `os error 4551`.**

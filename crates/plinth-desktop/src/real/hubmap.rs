@@ -323,14 +323,14 @@ pub fn card_from_probe(app: &Arc<App>, root: &std::path::Path, rep: &ProbeReport
     for candidate in &rep.native_packs {
         let file = &candidate.file;
         // A tree entry whose name is not a native pack is skipped: a malformed card must not panic the UI.
-        let Some(id) = native_hub::engine(&file.path) else { continue };
+        let Some(id) = native_hub::engine_for(&file.path, facts) else { continue };
         let pack = if rep.source == RepoSource::ModelScope && id == EngineId::Ninfer {
             // ModelScope search is GGUF-only; a direct ModelScope NInfer link still explains the
             // limitation on the card before preparation would refuse the pack.
             Err(Coded::new(Code::HubPackUnavailable).with("file", file.path.as_str()).with("engine", id.label())
                 .with("detail", "NInfer native packs are downloaded from Hugging Face only; open the same model on Hugging Face."))
         } else {
-            native_hub::candidate(rep, file).and_then(|pack| {
+            native_hub::candidate_for(rep, file, facts).and_then(|pack| {
                 native_hub::support(app, root, facts, &file.path, id)?;
                 Ok(pack)
             })
