@@ -190,6 +190,27 @@ test('switching back from full is immediate, the opt-in can be cancelled in the 
   await settle();
 });
 
+test('ticking the new-conversation option opens the warning and unchecking it there keeps the default off', async () => {
+  const c = await readyPi();
+  const box = part().querySelector('#chat-pi-full-default');
+  assert.ok(box);
+  box.checked = true;
+  chat.onChange({ target: box });
+  await settle();
+  const dlg = document.querySelector('#dlg-pi-full');
+  assert.ok(dlg && dlg.innerHTML.includes('pi-full-confirm'), 'explanation opened for the opt-in checkbox');
+  const check = dlg.querySelector('#pi-full-default-check');
+  assert.equal(check.checked, true, 'reflects the checkbox just ticked');
+  check.checked = false;
+  await act('pi-full-confirm');
+  await settle();
+  assert.deepEqual(patches.at(-1), { pi_full_default: false, pi_full_ack: true });
+  assert.equal(S.settings.pi_full_default, false, 'the unchecked value in the dialog is honoured');
+  assert.equal(fake.conversations.get(c.id).settings.pi_permission, undefined, 'current conversation stays on ask');
+  assert.equal(part().querySelector('#chat-pi-full-default').checked, false);
+  assert.equal(pi.permissionOf(chats.blank()), 'ask');
+});
+
 test('every full-access bilingual string exists, names the risk and never claims full access is a sandbox', () => {
   const keys = [
     'chats.pi_perm_full', 'chats.pi_perm_full_desc', 'chats.pi_tools_full_desc', 'chats.pi_full_default',

@@ -23,6 +23,8 @@ use std::sync::Mutex;
 /// Total bytes of saved originals and diffs across all conversations. Old replies are evicted whole when it is exceeded.
 pub(crate) const DEFAULT_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const INDEX: &str = "index.json";
+/// Counter for undo temporary file names, short and independent of the (possibly very long) target file name.
+static UNDO_TMP_NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -1294,6 +1296,11 @@ fn verify_handle_at_path(file: &fs::File, target: &Path) -> Result<(), ChangeErr
     Ok(())
 }
 
+fn next_undo_tmp_path(parent: &Path) -> PathBuf {
+    let n = UNDO_TMP_NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    parent.join(format!(".plinth-undo-{}-{}.tmp", std::process::id(), n))
+}
+
 fn restore_file_handle(
     target: &Path,
     bytes: &[u8],
@@ -1317,11 +1324,10 @@ fn restore_file_handle(
     // sync it and replace the original atomically. A full disk or a failed write leaves the original file untouched instead
     // of half a file. The opened handle's final path was checked above so a swapped parent or link cannot redirect this.
     let parent = target.parent().ok_or(ChangeError::Apply)?;
-    let name = target.file_name().ok_or(ChangeError::Apply)?;
     let mut tmp_path: Option<PathBuf> = None;
     let mut tmp_file: Option<fs::File> = None;
-    for attempt in 0..32u32 {
-        let candidate = parent.join(format!(".{}.plinth-undo-{}-{}.tmp", name.to_string_lossy(), std::process::id(), attempt));
+    for _ in 0..32u32 {
+        let candidate = next_undo_tmp_path(parent);
         let mut open = fs::OpenOptions::new();
         open.write(true).create_new(true);
         #[cfg(unix)]
@@ -2303,6 +2309,20 @@ mod tests {
         record_preview_state(&mut t, u64::MAX).unwrap();
         t.identity = identity_of_path(&t.resolved);
         t
+    }
+
+    #[test]
+    fn undo_temporary_names_are_short_and_independent_of_the_target_name() {
+        let parent = Path::new("/tmp");
+        let a = next_undo_tmp_path(parent);
+        let b = next_undo_tmp_path(parent);
+        assert_ne!(a, b);
+        for p in [&a, &b] {
+            let name = p.file_name().unwrap().to_string_lossy();
+            assert!(name.starts_with(".plinth-undo-") && name.ends_with(".tmp"), "{name}");
+            assert!(name.len() <= 64, "temporary name must stay well below filesystem limits: {name}");
+            assert_eq!(p.parent(), Some(parent));
+        }
     }
 
     #[test]

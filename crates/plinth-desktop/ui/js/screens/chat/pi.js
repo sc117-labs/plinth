@@ -260,10 +260,20 @@ export function onChange(e) {
   return true;
 }
 
+function syncPermissionInputs() {
+  const perm = permissionOf(S.chat);
+  for (const input of document.querySelectorAll?.('[data-pi-permission]') || []) {
+    input.checked = input.dataset?.piPermission === perm;
+  }
+  const box = document.querySelector?.('#chat-pi-full-default');
+  if (box) box.checked = S.settings?.pi_full_default === true;
+}
+
 async function choosePermission(v, permission) {
   if (!v || v.gone) return false;
   if (editing(v)) {
     toast(t('chats.pi_switch_idle'), 'info');
+    syncPermissionInputs();
     chats.changed();
     return false;
   }
@@ -279,6 +289,7 @@ async function savePermission(v, permission) {
   if (!v || v.gone) return false;
   if (editing(v)) {
     toast(t('chats.pi_switch_idle'), 'info');
+    syncPermissionInputs();
     chats.changed();
     return false;
   }
@@ -286,6 +297,7 @@ async function savePermission(v, permission) {
   const settings = { ...chats.settingsOf(v), pi_permission: next };
   const ok = await chats.configure(v, settings);
   if (!ok) toast(errText(v.settingsError) || t('chats.pi_permission_failed'), 'error');
+  syncPermissionInputs();
   return ok;
 }
 
@@ -343,6 +355,7 @@ function cancelFullDialog() {
   if (!fullDialog) return;
   fullDialog = null;
   closeFullDialogEl();
+  syncPermissionInputs();
   chats.changed();
 }
 
@@ -367,10 +380,11 @@ async function confirmFullDialog() {
       const ok = await savePermission(v, 'full');
       if (!ok) return false;
     }
-    const saved = await setUiPrefs({ pi_full_default: intent === 'default' ? true : checked, pi_full_ack: true });
+    const saved = await setUiPrefs({ pi_full_default: checked, pi_full_ack: true });
     if (!saved) return false;
     fullDialog = null;
     closeFullDialogEl();
+    syncPermissionInputs();
     chats.changed();
     return true;
   } finally {
@@ -382,6 +396,7 @@ async function saveFullDefault(v, on) {
   if (!v || v.gone) return false;
   if (editing(v)) {
     toast(t('chats.pi_switch_idle'), 'info');
+    syncPermissionInputs();
     chats.changed();
     return false;
   }
@@ -390,6 +405,7 @@ async function saveFullDefault(v, on) {
     return false;
   }
   const ok = await setUiPrefs({ pi_full_default: !!on });
+  syncPermissionInputs();
   chats.changed();
   return ok;
 }
@@ -398,6 +414,7 @@ if (typeof document !== 'undefined') {
   document.addEventListener('close', (e) => {
     if (e.target?.id === 'dlg-pi-full' && fullDialog) {
       fullDialog = null;
+      syncPermissionInputs();
       chats.changed();
     }
   }, true);
