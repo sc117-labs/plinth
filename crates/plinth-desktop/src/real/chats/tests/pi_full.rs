@@ -245,6 +245,63 @@ async fn switching_away_from_full_access_takes_effect_next_turn_and_busy_switchi
 }
 
 #[tokio::test]
+async fn full_access_refuses_remote_read_and_ls_without_a_dialog_or_contact() {
+    let (mut rig, id, mut version, _ws) = full_setup().await;
+    let mut parent = None;
+    for (tool, path) in [("read", "\\\\server\\share\\secret.txt"), ("ls", "//server/share/secret")] {
+        let prompt = script(json!([
+            { "id": format!("remote-{tool}"), "name": tool, "confirm": true, "remote": true, "arguments": { "path": path } }
+        ]));
+        let t = rig.send(id, parent, version, &prompt).await;
+        let (done, _) = run_without_confirm(&mut rig, &t).await;
+        assert_eq!(done["status"], "done", "{done}");
+        let thread = rig.thread(id).await;
+        let call = &thread.last().unwrap()["tools"][0];
+        assert_eq!(call["status"], "failed", "full access refuses remote {tool}: {call}");
+        assert!(call["result"].as_str().unwrap().contains("UNC and device paths"), "{call}");
+        assert!(!call["result"].as_str().unwrap().contains("secret.txt\n"), "nothing was read: {call}");
+        parent = Some(done["reply"].as_i64().unwrap());
+        version = done["version"].as_i64().unwrap();
+    }
+    rig.app.chats.close(Leaving::Quit).await;
+}
+
+async fn cover_own_for_ask(rig: &Rig, id: ConversationId) -> i64 {
+    let c = cmds::get(&rig.app, id).await.unwrap();
+    let mut settings = c["conversation"]["settings"].clone();
+    if let Some(obj) = settings.as_object_mut() {
+        obj.insert("pi_permission".into(), json!("ask"));
+    }
+    cmds::set_settings(&rig.app, id, settings).await.unwrap()["version"].as_i64().unwrap()
+}
+
+#[tokio::test]
+async fn full_access_remote_read_checks_are_covered_and_remember_does_not_cover_remote_paths() {
+    let (mut rig, id, _version, _ws) = full_setup().await;
+    let version = cover_own_for_ask(&rig, id).await;
+    let prompt = script(json!([
+        { "id": "ask-remote-read", "name": "read", "confirm": true, "remote": true, "arguments": { "path": "\\\\server\\share\\secret.txt" } }
+    ]));
+    let t = rig.send(id, None, version, &prompt).await;
+    let request = t["request"].as_str().unwrap().to_string();
+    let awaiting = wait_tool(&mut rig, "awaiting").await;
+    assert_eq!(awaiting["call"]["tool"], "read");
+    decide(&rig, id, &request, awaiting["call"]["seq"].as_i64().unwrap(), true, true).unwrap();
+    let done = rig.done(&t["request"]).await;
+    assert_eq!(done["status"], "done", "{done}");
+    assert_eq!(cmds::get(&rig.app, id).await.unwrap()["grants"], json!([]), "remote read cannot be remembered");
+    let version = done["version"].as_i64().unwrap();
+    let t2 = rig.send(id, Some(t["reply"].as_i64().unwrap()), version, &prompt).await;
+    let request2 = t2["request"].as_str().unwrap().to_string();
+    let awaiting2 = wait_tool(&mut rig, "awaiting").await;
+    assert_eq!(awaiting2["call"]["tool"], "read", "remote read asks again instead of reusing a grant");
+    decide(&rig, id, &request2, awaiting2["call"]["seq"].as_i64().unwrap(), false, false).unwrap();
+    let done2 = rig.done(&t2["request"]).await;
+    assert_eq!(done2["status"], "done", "{done2}");
+    rig.app.chats.close(Leaving::Quit).await;
+}
+
+#[tokio::test]
 async fn new_conversation_full_default_is_opt_in_and_imports_always_return_to_ask() {
     let rig = rig_with(|app| app.instance.lock().unwrap().ctx = 8192);
     install_fake(&rig);

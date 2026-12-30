@@ -454,9 +454,11 @@ const ctx = {
 const call = await handlers.tool_call[0]({ toolName: registered.find((r) => r.name !== "write" && r.name !== "edit").name, toolCallId: "call-shell", input: { command: "Write-Output 中文", timeout: 30 } }, ctx);
 const shellTool = tools.find((t) => t.name !== "write" && t.name !== "edit");
 const result = await shellTool.execute("call-shell", { command: "Write-Output 中文", timeout: 30 }, undefined, undefined, ctx);
+answer = false;
+const remoteRead = await handlers.tool_call[0]({ toolName: "read", toolCallId: "call-read-remote", input: { path: "//server/share/secret.txt" } }, ctx);
 const long = await handlers.tool_result[0]({ toolName: shellTool.name, toolCallId: "call-shell", content: [{ type: "text", text: "x".repeat(60 * 1024) }] });
 const shortToolResult = await handlers.tool_result[0]({ toolName: "read", toolCallId: "call-read", content: [{ type: "text", text: "x".repeat(60 * 1024) }] });
-console.log(JSON.stringify({ registered, call: call ?? null, confirms, inputs, result, long: long ?? null, shortToolResult: shortToolResult ?? null }));
+console.log(JSON.stringify({ registered, call: call ?? null, confirms, inputs, result, remoteRead: remoteRead ?? null, long: long ?? null, shortToolResult: shortToolResult ?? null }));
 "#,
     )
     .unwrap();
@@ -466,12 +468,14 @@ console.log(JSON.stringify({ registered, call: call ?? null, confirms, inputs, r
     assert!(reg["description"].as_str().unwrap().contains("default 120") && reg["description"].as_str().unwrap().contains("background processes"));
     assert!(reg["parameters"]["required"].as_array().unwrap().iter().any(|v| v == "command"));
     assert!(got["call"].is_null(), "allowed shell call proceeds: {got}");
-    assert_eq!(got["confirms"].as_array().unwrap().len(), 1);
+    assert_eq!(got["confirms"].as_array().unwrap().len(), 2);
     let payload = &got["confirms"][0]["message"];
     assert_eq!(payload["kind"], "tool-confirm");
     assert_eq!(payload["input"], json!({ "command": "Write-Output 中文", "timeout": 30 }));
     assert_eq!(payload["canRemember"], false);
     assert_eq!(payload["cwd"], json!(ws.to_string_lossy()));
+    assert_eq!(got["remoteRead"]["block"], true, "remote read is blocked without probing: {got}");
+    assert_eq!(got["confirms"][1]["message"]["remote"], true, "remote/device read is marked in the confirm payload: {}", got["confirms"][1]);
     assert_eq!(got["inputs"].as_array().unwrap().len(), 1);
     assert_eq!(got["inputs"][0]["title"], "plinth:shell-run");
     let run = serde_json::from_str::<Value>(got["inputs"][0]["placeholder"].as_str().unwrap()).unwrap();

@@ -1252,11 +1252,35 @@ fn dispose_created_handle(file: fs::File) {
     }
 }
 
-/// Canonical spelling of a path for comparisons: short 8.3 names on Windows and symlinked parents resolve to the
-/// handle's final path spelling, so a temp-folder alias can never make the same file look different.
+/// Expand Windows 8.3 short names without following symlinks/junctions: GetLongPathNameW maps each component's long
+/// name in place and leaves reparse points as named, so a parent replaced by a junction to another folder cannot make
+/// two different files look equal.
+#[cfg(windows)]
+fn long_path_no_follow(path: &Path) -> PathBuf {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Storage::FileSystem::GetLongPathNameW;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut buf = vec![0u16; 32768];
+    let n = unsafe { GetLongPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+    if n == 0 || n as usize >= buf.len() {
+        return normalize_lexical(path);
+    }
+    let os = std::ffi::OsString::from_wide(&buf[..n as usize]);
+    normalize_lexical(Path::new(&strip_verbatim(&os.to_string_lossy())))
+}
+
+/// Canonical spelling of a path for comparisons without resolving links: short 8.3 names on Windows expand to the
+/// handle's final long path spelling, while a parent swapped for a junction/symlink keeps its own spelling so the
+/// opened handle's final path (which goes elsewhere) no longer matches.
 fn canonical_key(path: &Path) -> String {
-    let resolved = fs::canonicalize(path).map(strip_verbatim_path).unwrap_or_else(|_| normalize_lexical(path));
-    path_key(&resolved)
+    #[cfg(windows)]
+    {
+        path_key(&long_path_no_follow(path))
+    }
+    #[cfg(not(windows))]
+    {
+        path_key(&normalize_lexical(path))
+    }
 }
 
 /// Verifies that an opened handle still reaches the expected path (not a link target or another file that took the

@@ -879,6 +879,43 @@ async fn delete_then_undo_keeps_snapshots_until_purge_and_startup_cleans_orphans
     rig2.app.chats.close(Leaving::Quit).await;
 }
 
+#[tokio::test]
+async fn undo_refuses_when_a_parent_folder_is_swapped_for_a_link_to_same_content_elsewhere() {
+    let (mut rig, id, version, ws) = setup().await;
+    let sub = ws.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let target = sub.join("t.txt");
+    std::fs::write(&target, b"before\n").unwrap();
+    let outside = rig.dir.path().join("outside-undo");
+    std::fs::create_dir_all(&outside).unwrap();
+    let elsewhere = outside.join("t.txt");
+    std::fs::write(&elsewhere, b"after\n").unwrap();
+    let prompt = script(json!([
+        { "id": "w-link-undo", "name": "write", "arguments": { "path": "sub/t.txt", "content": "after\n" }, "inside": true }
+    ]));
+    let t = rig.send(id, None, version, &prompt).await;
+    let awaiting = wait_tool(&mut rig, "awaiting").await;
+    decide(&rig, id, t["request"].as_str().unwrap(), awaiting["call"]["seq"].as_i64().unwrap(), true, false).unwrap();
+    let done = rig.done(&t["request"]).await;
+    assert_eq!(done["status"], "done", "{done}");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "after\n");
+
+    // Replace the parent folder with a link/junction to another folder holding a same-named file with identical post
+    // content. Undo must not follow the link and overwrite the file elsewhere.
+    std::fs::rename(&sub, ws.join("sub-old")).unwrap();
+    make_link(&sub, &outside);
+    let reply = MessageId(t["reply"].as_i64().unwrap());
+    let result = undo(&rig, id, reply).await;
+    assert_eq!(result["ok"], false, "undo must refuse after the parent link swap: {result}");
+    assert!(result["failed"].as_array().unwrap().iter().any(|p| p.as_str().unwrap().ends_with("t.txt")), "{result}");
+    assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "after\n", "the file elsewhere is untouched");
+    #[cfg(windows)]
+    let _ = std::fs::remove_dir(&sub);
+    #[cfg(unix)]
+    let _ = std::fs::remove_file(&sub);
+    rig.app.chats.close(Leaving::Quit).await;
+}
+
 #[test]
 fn extension_always_asks_for_write_edit_blocks_unc_and_links_to_outside_or_remote() {
     let dir = tempfile::tempdir().unwrap();
