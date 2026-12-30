@@ -105,7 +105,8 @@ pub fn catalog_with(engine: EngineId, strata_native: bool, facts: &Facts) -> Vec
         spec("context", "number", "basics", "params.context", "params.context_why", "none", json!(null), true, &all, &["gguf", "strata", "basalt", "ninfer"], false),
         with_options(
             spec("engine", "enum", "basics", "params.engine", "params.engine_why", "none", json!("llama_cpp"), true, &all, &["gguf", "strata", "basalt", "ninfer"], false),
-            &["llama_cpp", "ninfer", "strata", "polystrata", "basalt", "kvmem"],
+            &["llama_cpp", "ninfer", "strata", "polystrata", "basalt",
+                "basalt_ada", "kvmem"],
         ),
         with_options(
             spec("preset", "enum", "basics", "params.preset", "params.preset_why", "none", json!("balanced"), true, &all, &["gguf", "strata", "basalt", "ninfer"], false),
@@ -118,7 +119,8 @@ pub fn catalog_with(engine: EngineId, strata_native: bool, facts: &Facts) -> Vec
         spec("tuning.vram_reserve_mib", "number", "memory", "params.vram_reserve", "params.vram_reserve_why", "MiB", json!(null), true, &["strata", "polystrata", "llama_cpp", "kvmem"], &["gguf", "strata"], true),
         spec("tuning.ram_keep_gib", "number", "memory", "params.ram_keep", "params.ram_keep_why", "GiB", json!(null), true, &["strata"], strata_formats, true),
         // ---- speed: makes a launch faster or smaller, never changes what it produces ----
-        with_options(spec("tuning.cache_type", "enum", "speed", "params.cache_type", "params.cache_type_why", "none", json!(null), true, &["llama_cpp", "strata", "polystrata", "basalt", "kvmem"], &["gguf", "strata", "basalt"], false), &["f16", "q8_0", "q4_0"]),
+        with_options(spec("tuning.cache_type", "enum", "speed", "params.cache_type", "params.cache_type_why", "none", json!(null), true, &["llama_cpp", "strata", "polystrata", "basalt",
+                    "basalt_ada", "kvmem",], &["gguf", "strata", "basalt"], false), &["f16", "q8_0", "q4_0"]),
         // An explicit, on-demand YaRN extension (issue #279). llama.cpp is the one engine whose flags Plinth has read;
         // the others are not offered here and a saved value for them is a plan warning, never a silent second scaling.
         spec("tuning.yarn_target", "number", "speed", "params.yarn_target", "params.yarn_target_why", "tokens", json!(null), true, &["llama_cpp"], &["gguf"], true),
@@ -127,7 +129,7 @@ pub fn catalog_with(engine: EngineId, strata_native: bool, facts: &Facts) -> Vec
         spec("tuning.threads", "number", "speed", "params.threads", "params.threads_why", "threads", json!(null), true, &["llama_cpp", "strata", "polystrata"], &["gguf", "strata"], false),
         // The request-slot count of one instance: llama.cpp takes `-np`, Basalt takes `max-running` in its generated
         // config (issue #362). The other engines keep their own concurrency settings, so the value is not offered there.
-        spec("tuning.parallel", "number", "speed", "params.parallel", "params.parallel_why", "requests", json!(null), true, &["llama_cpp", "basalt", "ninfer"], &["gguf", "strata", "basalt", "ninfer"], true),
+        spec("tuning.parallel", "number", "speed", "params.parallel", "params.parallel_why", "requests", json!(null), true, &["llama_cpp", "basalt", "basalt_ada", "ninfer"], &["gguf", "strata", "basalt", "ninfer"], true),
         with_options(spec("tuning.drafting", "enum", "speed", "params.drafting", "params.drafting_why", "none", json!(null), true, &["llama_cpp", "polystrata", "ninfer"], &["gguf", "strata", "ninfer"], false), &["auto", "mtp", "off"]),
         spec("tuning.devices", "cards", "speed", "params.devices", "params.devices_why", "none", json!(null), true, &all, &["gguf", "strata", "basalt", "ninfer"], false),
         spec("tuning.projector_on_cpu", "bool", "advanced", "params.projector_on_cpu", "params.projector_on_cpu_why", "none", json!(null), true, llama, &["gguf", "strata", "basalt"], false),
@@ -155,7 +157,7 @@ pub fn catalog_with(engine: EngineId, strata_native: bool, facts: &Facts) -> Vec
     // The request-slot count is one instance's concurrency on every engine, but Basalt takes it in its generated config
     // (`max-running`; `parallel` on v0.6.2) and gives every slot a whole conversation from its KV pool. The llama.cpp
     // sentence ("the context is shared between them") would describe another engine, so Basalt gets its own.
-    if engine == EngineId::Basalt {
+    if engine.is_basalt_family() {
         if let Some(p) = v.iter_mut().find(|p| p.key == "tuning.parallel") {
             p.description = "params.parallel_why_basalt";
         }
@@ -323,7 +325,7 @@ fn annotate(v: &mut [ParamSpec], engine: EngineId, strata_native: bool) {
         let engine_ok = p.engines.contains(&engine.as_str()) && tuning_ok;
         let format_ok = match engine {
             EngineId::Strata => p.formats.contains(&(if strata_native { "strata" } else { "gguf" })),
-            EngineId::Basalt => p.formats.contains(&"basalt"),
+            EngineId::Basalt | EngineId::BasaltAda => p.formats.contains(&"basalt"),
             // `.gguf` is what llama.cpp and PolyStrata launch
             EngineId::LlamaCpp | EngineId::Polystrata | EngineId::Kvmem => p.formats.contains(&"gguf"),
             // NInfer launches native `.ninfer` packs; its catalog and presets live below.
@@ -370,7 +372,7 @@ pub fn facts_for_unresolved(engine: EngineId, model: Option<&crate::types::Model
 
 pub fn facts_for(engine: EngineId, lib: &crate::library::Library, model: Option<&crate::types::ModelFiles>, build: Option<&crate::types::BuildRef>) -> Facts {
     match (engine, model) {
-        (EngineId::Basalt, Some(m)) => crate::basalt::kv_facts_of(lib, m),
+        (EngineId::Basalt | EngineId::BasaltAda, Some(m)) => crate::basalt::kv_facts_of_engine(lib, m, engine),
         (EngineId::Ninfer, m) => {
             // Explicit choices and active.json are followed exactly; a miss is unknown capabilities,
             // never a silent fallback to another installed build.

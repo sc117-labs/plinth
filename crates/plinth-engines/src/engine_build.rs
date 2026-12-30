@@ -534,7 +534,7 @@ pub enum DefaultBuildChoice {
 pub fn default_build_choice(lib: &Library, engine: EngineId) -> DefaultBuildChoice {
     let selection = selected_build_state(lib, engine, None);
     if selection.active_absent {
-        if matches!(engine, EngineId::LlamaCpp | EngineId::Strata | EngineId::Basalt) {
+        if matches!(engine, EngineId::LlamaCpp | EngineId::Strata | EngineId::Basalt | EngineId::BasaltAda) {
             return DefaultBuildChoice::Unpinned;
         }
         return match selection.build {
@@ -543,7 +543,7 @@ pub fn default_build_choice(lib: &Library, engine: EngineId) -> DefaultBuildChoi
         };
     }
     match selection.build {
-        Some(_) if engine == EngineId::Basalt => DefaultBuildChoice::Unpinned,
+        Some(_) if engine.is_basalt_family() => DefaultBuildChoice::Unpinned,
         Some(build) => DefaultBuildChoice::Pinned(build.build),
         None => DefaultBuildChoice::MissingActive,
     }

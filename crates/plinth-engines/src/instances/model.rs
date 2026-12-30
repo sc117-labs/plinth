@@ -116,7 +116,7 @@ pub fn resolve(library: &Library, model: &ModelRef, sink: &dyn Progress) -> Stor
             // physical file. Do not guess a format or use a different file merely
             // because it has the expected name.
             if crate::EngineId::for_native_pack(std::path::Path::new(&model.library_id))
-                == Some(crate::EngineId::Basalt)
+                .is_some_and(|id| id.is_basalt_family())
             {
                 let named = crate::manage::resolve_model(library, &model.library_id)?;
                 let library_models = library.root().join("models");

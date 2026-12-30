@@ -341,7 +341,7 @@ fn check_prepared_fields(
     // A library row can be a hard link to the CAS blob. Require the same
     // physical file, not just a matching digest at a different path.
     let same_path = model.path.canonicalize().map_err(detail)? == first.canonicalize().map_err(detail)?;
-    let same_input = same_path || (build.id == crate::EngineId::Basalt
+    let same_input = same_path || (build.id.is_basalt_family()
         && model.source == crate::instances::model::IdentitySource::ContentStore
         && crate::manage::resolve_model(store.library(), &inst.model.library_id)
             .map_err(|e| e.message)?.canonicalize().map_err(detail)? == first.canonicalize().map_err(detail)?
@@ -352,10 +352,10 @@ fn check_prepared_fields(
     }
     // Basalt converts the selected projector into the pack. It is an input even though
     // the serving command has no separate mmproj artifact.
-    let native_basalt = build.id == crate::EngineId::Basalt
+    let native_basalt = build.id.is_basalt_family()
         && p.model.format == crate::contract::ModelFormat::BasaltPack;
     let basalt_projector = match (build.id, &o.mmproj) {
-        (crate::EngineId::Basalt, Some(MmprojChoice::File(path))) if !native_basalt => Some(path),
+        (id, Some(MmprojChoice::File(path))) if id.is_basalt_family() && !native_basalt => Some(path),
         _ => None,
     };
     let inputs = p
@@ -459,7 +459,7 @@ pub(in crate::instances) fn check_planned_under_lock(
     let inst = planned.instance();
     let id = planned.identity().ok_or("planned launch has no identity")?;
     check_prepared_fields(store, inst, id, manifest_engine, preset_id, prepared, locks, proof)?;
-    if inst.engine.id == crate::types::EngineId::Basalt {
+    if inst.engine.id.is_basalt_family() {
         let approved = planned
             .approved_inputs()
             .ok_or("planned launch has no approved inputs")?;
@@ -823,7 +823,7 @@ impl PublishedLaunch {
         approved: &InputIdentity,
         now: &InputIdentity,
     ) -> Result<Self, ManageError> {
-        if expected.engine.id != crate::EngineId::Basalt {
+        if !expected.engine.id.is_basalt_family() {
             return Err(ManageError::new(409, Code::InstanceInvalid, "expected an approved Basalt session"));
         }
         Self::start_checked(registry, expected, launch, identity, approved, now, Some(registered)).await
@@ -845,8 +845,8 @@ impl PublishedLaunch {
     ) -> Option<crate::host::AdoptedRun> {
         let proof = registry.store().publications.current(alias)?;
         let session = proof.session.as_ref()?;
-        if fresh.build.id != crate::EngineId::Basalt
-            || proof.planned.instance().engine.id != crate::EngineId::Basalt
+        if !fresh.build.id.is_basalt_family()
+            || !proof.planned.instance().engine.id.is_basalt_family()
             || !session.ptr_eq(&host.approved_session(registry)?)
         {
             return None;

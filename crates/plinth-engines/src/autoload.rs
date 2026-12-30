@@ -373,7 +373,7 @@ pub(crate) async fn recommended_start_engine(factory: AdapterFactory, hw: crate:
         let of = |engine: EngineId| factory(engine).ok();
         let order = recommend::engine_order_with(&hw, &model, &of);
         let startable = recommend::startable_now(&order, &model, &opts, &hw, &of);
-        recommend::first_ready(&order, |engine| startable.contains(&engine) && !(is_pack && engine == EngineId::Basalt)).map(|c| c.engine)
+        recommend::first_ready(&order, |engine| startable.contains(&engine) && !(is_pack && engine.is_basalt_family())).map(|c| c.engine)
     })
     .await
     .ok()

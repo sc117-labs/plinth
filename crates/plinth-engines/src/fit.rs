@@ -163,7 +163,7 @@ fn check_mode(adapter: &dyn EngineAdapter, model: &ModelFiles, opts: &LaunchOpti
     // A `.basalt` pack is Basalt's own file, whatever its name, size or digest: no other engine can be given it, so a fit
     // question that would send it to llama.cpp (the default when nothing was chosen) says which engine reads it instead of
     // reading the pack as a GGUF. Nothing about the pack's identity is decided here.
-    if is_basalt_pack(model) && engine != EngineId::Basalt {
+    if is_basalt_pack(model) && !engine.is_basalt_family() {
         return FitReport::refuse(EngineId::Basalt, Code::EngineUnavailable, "This is a native Basalt pack: only Basalt reads a .basalt file, so no GGUF engine can be given it. Start it with Basalt. Nothing is started.");
     }
     // The same for a `.ninfer` pack: only NInfer reads it, and no GGUF engine can be given it.
@@ -177,7 +177,7 @@ fn check_mode(adapter: &dyn EngineAdapter, model: &ModelFiles, opts: &LaunchOpti
     if is_basalt_pack(model) {
         let support = adapter.probe_model(model, hw);
         if support.level == SupportLevel::Unsupported {
-            return FitReport::refuse(EngineId::Basalt, Code::EngineUnavailable, format!("This Basalt pack can only run where Basalt can: {}", support.reasons.join(" "))).with("detail", support.reasons.join(" "));
+            return FitReport::refuse(engine, Code::EngineUnavailable, format!("This Basalt pack can only run where Basalt can: {}", support.reasons.join(" "))).with("detail", support.reasons.join(" "));
         }
     }
     if is_ninfer_pack(model) {

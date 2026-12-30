@@ -140,7 +140,7 @@ export function argv() {
   const cur = S.current, c = cardOf(cur.repo), f = fileOf(c, cur.file), v = T.vals;
   // Basalt is started with a generated config file (`serve --config`), never with an argument line, so the preview shows
   // the model entry Plinth writes — the precision in the engine's own spelling — instead of a command Basalt does not take.
-  if (cur.engine === 'basalt') return basaltPreview(v.kv, !!(TUNING_OF.basalt || {}).kv);
+  if (cur.engine === 'basalt' || cur.engine === 'basalt_ada') return basaltPreview(v.kv, !!((TUNING_OF.basalt_ada || TUNING_OF.basalt) || {}).kv);
   if (cur.engine === 'kvmem') return kvmemPreview(f.name, { ...v, ctx: v.ctx }, v.extra_args || []);
   const llama = cur.engine === 'llama_cpp', sup = TUNING_OF[cur.engine] || {};
   // A raw option the person wrote is the one that runs; the backend drops Plinth's copy of the same canonical option

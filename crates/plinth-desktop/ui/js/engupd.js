@@ -6,7 +6,15 @@ import { api } from './api.js';
 import { t, th, ta, raw, msgText, fmtDateTime } from './i18n.js';
 
 const L = { checking: false, error: null };
-const ORDER = ['llama_cpp', 'strata', 'polystrata', 'basalt'];
+const ORDER = ['llama_cpp', 'strata', 'polystrata', 'basalt', 'basalt_ada'];
+
+/** The Ada card rule shared with the Engines page: Basalt-Ada is offered only on compute capability 8.9. */
+function adaCard() {
+  const gpus = Array.isArray(S.hw?.gpus) ? S.hw.gpus : null;
+  if (!gpus) return true;
+  const primary = gpus.find((g) => !g.virtual_display) || gpus[0];
+  return String(primary?.cuda_cc || '') === '8.9';
+}
 
 const eng = (id) => S.engUpd?.engines?.find((e) => e.id === id) || null;
 const llama = () => eng('llama_cpp');
@@ -151,7 +159,7 @@ function resultHtml(prefix) {
 export function engUpdCard(surface = 'settings') {
   const prefix = surface === 'engines' ? 'engines-' : '';
   const c = S.engUpd;
-  const list = c ? ORDER.map((id) => c.engines.find((e) => e.id === id)).filter(Boolean) : [];
+  const list = c ? ORDER.map((id) => c.engines.find((e) => e.id === id)).filter((e) => e && (e.id !== 'basalt_ada' || adaCard())) : [];
   const checked = c ? `<span class="badge mist">${esc(t('engupd.checked_at', { time: fmtDateTime(c.checked_ms) }))}</span>` : '';
   const rl = c?.rate_limit;
   const resetMs = rl ? Number(rl.reset_ms ?? Number(rl.reset_at || 0) * 1000) : 0;

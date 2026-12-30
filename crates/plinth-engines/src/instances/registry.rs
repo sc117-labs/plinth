@@ -1074,7 +1074,7 @@ impl InstanceRegistry {
         let session = host.approved_session(self)
             .ok_or_else(|| mem_err(409, Code::InstanceInvalid, "approved launch host detached"))?;
         def.validate().map_err(|s| mem_err(400, Code::InstanceInvalid, s))?;
-        if def.engine.id != crate::EngineId::Basalt || !def.engine.has_build_selected()
+        if !def.engine.id.is_basalt_family() || !def.engine.has_build_selected()
             || def.model.sha256.is_none()
             || !def.alias.starts_with("basalt-approved-")
             || def.auto_load != super::AutoLoad::Deny || def.restart != Default::default()
@@ -1514,7 +1514,7 @@ impl InstanceRegistry {
         // prepared inputs, and for Basalt its approved input identity, as they resolve now: a
         // file changed while waiting is refused before any child is spawned or any existing
         // instance is replaced.
-        if let Some(planned) = plan.as_ref().filter(|_| definition.engine.id == crate::EngineId::Basalt) {
+        if let Some(planned) = plan.as_ref().filter(|_| definition.engine.id.is_basalt_family()) {
             let manifest = args.engine.manifest();
             crate::instances::identity::store::check_planned_under_lock(
                 &self.inner.store,

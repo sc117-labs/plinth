@@ -555,6 +555,75 @@ fn dirs(lib: &Library, engine: EngineId) -> Vec<String> {
 const POLY: &str = "simplexai-labs/PolyStrata";
 const BASALT: &str = "jesdga95/basalt";
 
+const BASALT_ADA: &str = "KurrynDev13/Basalt-Ada";
+
+/// A stand-in community Basalt-Ada release zip: the bundled converter, the `.basalt` layout and the
+/// same container declarations as the real archive, with the fake engine as bin/basalt.exe.
+fn ada_zip(tag: &str) -> (String, Vec<u8>) {
+    let top = format!("basalt-{tag}-windows-x64");
+    let f = |n: &str| format!("{top}/{n}");
+    let mut files: Vec<(String, Vec<u8>)> = vec![
+        (f("bin/basalt.exe"), engine_exe()),
+        (f("serve/__init__.py"), b"".to_vec()),
+        (f("tools/model_file.py"), b"MAGIC = b\"BASALTMF\"\nVERSION = 3\nLEGACY_VERSION = 2\n".to_vec()),
+        (f("data/draft-vocab/qwen4-mtp.txt"), b"0\n1\n".to_vec()),
+        (f("data/profiles/qwen4exp-40x256.prof"), b"profile".to_vec()),
+        (f("pyproject.toml"), b"[project]\nname = \"basalt\"\n".to_vec()),
+    ];
+    for file in plinth_engines::basalt::CONVERTER_FILES {
+        let body = format!("# {tag} {file}\n");
+        files.push((f(&format!("tools/convert/{file}")), body.into_bytes()));
+    }
+    for file in ["gguf_reader.py", "ggufq.py", "tokenizer.py"] {
+        files.push((f(&format!("tools/{file}")), format!("# {tag} {file}\n").into_bytes()));
+    }
+    let refs: Vec<(&str, Vec<u8>)> = files.iter().map(|(n, b)| (n.as_str(), b.clone())).collect();
+    (format!("{top}.zip"), zip_of(&refs))
+}
+
+fn install_old_ada(lib: &Library) {
+    let d = lib.build_dir(EngineId::BasaltAda, "v0.11.0-ada.1-cuda13");
+    std::fs::create_dir_all(d.join("bin")).unwrap();
+    std::fs::create_dir_all(d.join("serve")).unwrap();
+    std::fs::create_dir_all(d.join("tools")).unwrap();
+    std::fs::create_dir_all(d.join("runtime")).unwrap();
+    std::fs::create_dir_all(d.join("converter")).unwrap();
+    std::fs::write(d.join("bin").join("basalt.exe"), engine_exe()).unwrap();
+    std::fs::write(d.join("bin").join("version.txt"), "v0.11.0").unwrap();
+    std::fs::write(d.join("serve").join("__init__.py"), "").unwrap();
+    std::fs::write(
+        d.join("tools").join("model_file.py"),
+        "MAGIC = b\"BASALTMF\"\nVERSION = 3\nLEGACY_VERSION = 2\n",
+    )
+    .unwrap();
+    std::fs::write(d.join("runtime").join("cudart64_13.dll"), "cuda").unwrap();
+    for f in plinth_engines::basalt::CONVERTER_FILES {
+        let p = d.join("converter").join(f);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, format!("# v0.11.0-ada.1 {f}\n")).unwrap();
+    }
+    std::fs::write(
+        d.join("converter")
+            .join(plinth_engines::basalt::mtp::DRAFT_VOCAB_TXT),
+        "0\n1\n",
+    )
+    .unwrap();
+    std::fs::write(d.join("pyproject.toml"), "[project]\nname = \"basalt\"\n").unwrap();
+    write_engine_json_mode(
+        &d,
+        "basalt_ada",
+        "v0.11.0-ada.1",
+        "hardlinked",
+        "bin/basalt.exe",
+        "bin",
+        serde_json::json!({
+            "runtime_dir": "root:runtime",
+            "converter_dir": "root:converter",
+            "python": example("fake_engine.exe").to_string_lossy(),
+        }),
+    );
+}
+
 fn publish_poly(fake: &Fake, tag: &str, src: &str) {
     fake.publish(POLY, tag, vec![poly_zip(tag, src)]);
 }
@@ -1578,6 +1647,78 @@ fn consecutive_polystrata_releases_compare_release_not_internal_version() {
         assert_eq!(r.outcome, UpdateOutcome::Updated, "{}", r.message);
         assert!(!u.check(EngineId::Polystrata, false).update_available);
     }
+}
+
+#[test]
+fn basalt_ada_checks_its_own_repository_and_updates_in_its_own_folder() {
+    let (_t, lib, fake) = setup();
+    install_old_ada(&lib);
+    let before_official = dirs(&lib, EngineId::Basalt);
+    fake.publish(BASALT_ADA, "v0.12.0-ada.2", vec![ada_zip("v0.12.0-ada.2")]);
+    let u = fake.updater(&lib);
+    let i = u.check(EngineId::BasaltAda, true);
+    assert!(i.update_available, "{i:?}");
+    assert_eq!(i.latest_version.as_deref(), Some("v0.12.0-ada.2"));
+    assert_eq!(i.installed_version.as_deref(), Some("v0.11.0-ada.1"));
+    assert_eq!(i.checksum_trust, Some(ChecksumTrust::GithubOfficial), "the Ada archive checksum must come from the GitHub API");
+    assert!(i.sha256_published && i.other_gpus.is_some());
+    assert_eq!(fake.dl_hits(), 0, "a check downloads nothing");
+    let official = u.check(EngineId::Basalt, true);
+    assert!(!official.update_available && official.problem.is_some(), "{official:?}");
+
+    let rep = u.update(EngineId::BasaltAda, &UpdateOptions::default(), &NoProgress).unwrap();
+    assert_eq!(rep.outcome, UpdateOutcome::Updated, "{}: {:?}", rep.message, rep.failed_step);
+    assert_eq!(active(&lib, EngineId::BasaltAda), "v0.12.0-ada.2");
+    assert_eq!(dirs(&lib, EngineId::Basalt), before_official, "official Basalt folder is untouched");
+    assert!(!lib.engines_dir(EngineId::Basalt).join("v0.12.0-ada.2-cuda13").exists(), "the Ada package never lands in engines/basalt");
+    assert_eq!(dirs(&lib, EngineId::BasaltAda), ["v0.11.0-ada.1-cuda13", "v0.12.0-ada.2-cuda13"]);
+    let b = engine_build::installed_builds(&lib, EngineId::BasaltAda)[0].clone();
+    assert_eq!(b.build.engine, EngineId::BasaltAda);
+    assert_eq!(b.components["converter_dir"], b.root.join("converter"));
+    assert!(b.root.join("converter").join("convert.py").is_file());
+    assert!(b.root.join("converter").join(plinth_engines::basalt::mtp::DRAFT_VOCAB_TXT).is_file());
+    assert_eq!(std::fs::read_to_string(b.components["runtime_dir"].join("cudart64_13.dll")).unwrap(), "cuda");
+    let manifest = match plinth_engines::build_manifest::read(&b.root) { plinth_engines::build_manifest::ManifestState::Present(m) => m, other => panic!("{other:?}") };
+    assert_eq!(manifest.upstream.repo, BASALT_ADA);
+    assert_eq!(manifest.upstream.trust, ChecksumTrust::GithubOfficial);
+    assert_eq!(read_record(&b.root).unwrap().release_tag, "v0.12.0-ada.2");
+    assert_eq!(u.rollback(EngineId::BasaltAda, false).unwrap().to, "v0.11.0-ada.1");
+    assert_eq!(active(&lib, EngineId::BasaltAda), "v0.11.0-ada.1");
+}
+
+#[test]
+fn a_basalt_ada_package_with_the_wrong_checksum_is_refused_and_nothing_is_switched() {
+    let (_t, lib, fake) = setup();
+    install_old_ada(&lib);
+    let before_official = dirs(&lib, EngineId::Basalt);
+    fake.publish(BASALT_ADA, "v0.12.0-ada.2", vec![ada_zip("v0.12.0-ada.2")]);
+    fake.st.lock().unwrap().corrupt = true;
+    let u = fake.updater(&lib);
+    let rep = u.update(EngineId::BasaltAda, &UpdateOptions::default(), &NoProgress).unwrap();
+    assert_eq!(rep.outcome, UpdateOutcome::Failed, "{}", rep.message);
+    assert_eq!(rep.failed_step.as_deref(), Some("download"));
+    assert!(rep.message.contains("checksum") || rep.message.contains("damaged"), "{}", rep.message);
+    assert_eq!(active(&lib, EngineId::BasaltAda), "v0.11.0-ada.1");
+    assert_eq!(dirs(&lib, EngineId::BasaltAda), ["v0.11.0-ada.1-cuda13"], "no switched build and no staging folder");
+    assert!(!lib.downloads_dir().join("basalt-v0.12.0-ada.2-windows-x64.zip").exists(), "the damaged archive is removed");
+    assert_eq!(dirs(&lib, EngineId::Basalt), before_official, "official Basalt is unchanged");
+}
+
+#[test]
+fn a_basalt_ada_release_without_an_api_checksum_is_not_offered_or_downloaded() {
+    let (_t, lib, fake) = setup();
+    install_old_ada(&lib);
+    fake.publish(BASALT_ADA, "v0.12.0-ada.2", vec![ada_zip("v0.12.0-ada.2")]);
+    fake.st.lock().unwrap().omit_digest = true;
+    let u = fake.updater(&lib);
+    let i = u.check(EngineId::BasaltAda, true);
+    assert!(!i.update_available);
+    assert!(i.problem.as_deref().is_some_and(|p| p.contains("checksum") || p.contains("official API") || p.contains("GitHub")), "{i:?}");
+    let rep = u.update(EngineId::BasaltAda, &UpdateOptions::default(), &NoProgress).unwrap();
+    assert_eq!(rep.outcome, UpdateOutcome::Failed);
+    assert_eq!(rep.failed_step.as_deref(), Some("lookup"));
+    assert_eq!(fake.dl_hits(), 0, "no package is downloaded without the API checksum");
+    assert_eq!(dirs(&lib, EngineId::BasaltAda), ["v0.11.0-ada.1-cuda13"]);
 }
 
 /// Opt-in, isolated live probe. Requires Python with converter dependencies and a working CUDA runtime on PATH.

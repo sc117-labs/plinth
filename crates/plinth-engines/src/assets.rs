@@ -411,6 +411,36 @@ pub fn basalt_exe_name() -> &'static str {
     if HostPlatform::host() == HostPlatform::Linux { "basalt" } else { "basalt.exe" }
 }
 
+// ---- Basalt-Ada (community RTX 40 fork) ----------------------------------------------------
+
+/// The community-maintained Ada/RTX 40 fork of Basalt, from `KurrynDev13/Basalt-Ada` (MIT).
+/// This release is the package catalog metadata used by install plans and offline displays;
+/// the installer and update path resolve the latest release and its checksum from GitHub's
+/// official API at the moment of the operation, and verify the downloaded bytes against it.
+pub const BASALT_ADA_REPO: &str = "KurrynDev13/Basalt-Ada";
+pub const BASALT_ADA_RELEASE_VERSION: &str = "v0.12.0-ada.2";
+pub const BASALT_ADA_RELEASE: Asset = Asset {
+    name: "basalt-v0.12.0-ada.2-windows-x64.zip",
+    url: "https://github.com/KurrynDev13/Basalt-Ada/releases/download/v0.12.0-ada.2/basalt-v0.12.0-ada.2-windows-x64.zip",
+    size: 74_445_012,
+    sha256: "0af804cffd0a08f474d6602ecbe6ec52ffc0f6aaedb6e9e406486077064b4400",
+};
+pub const BASALT_ADA_RELEASE_LINUX: Asset = Asset {
+    name: "basalt-v0.12.0-ada.2-linux-x64.tar.gz",
+    url: "https://github.com/KurrynDev13/Basalt-Ada/releases/download/v0.12.0-ada.2/basalt-v0.12.0-ada.2-linux-x64.tar.gz",
+    size: 79_726_732,
+    sha256: "39d426fdef8236a5df776a2a0f03ede21b3ea07e746180ec62b3c06f1974160b",
+};
+
+/// The catalog metadata of the Basalt-Ada release for this platform.
+pub fn basalt_ada_release_asset() -> Asset {
+    if HostPlatform::host() == HostPlatform::Linux {
+        BASALT_ADA_RELEASE_LINUX
+    } else {
+        BASALT_ADA_RELEASE
+    }
+}
+
 /// Pin of the `basalt.exe` that loads the Qwen4 model (v0.6.2, locally compiled from
 /// [`BASALT_SOURCE_COMMIT`]). No download exists for it; see `BasaltAdapter::install`.
 pub const BASALT_EXE_SIZE: u64 = 207_360_512;

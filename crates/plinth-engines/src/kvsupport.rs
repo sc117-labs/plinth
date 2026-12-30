@@ -153,7 +153,7 @@ pub fn default_word(engine: EngineId) -> Option<&'static str> {
         EngineId::LlamaCpp => None,
         EngineId::Ninfer => None,
         EngineId::Strata => Some(crate::control::default_kv(engine)),
-        EngineId::Polystrata | EngineId::Basalt => Some("fp16"),
+        EngineId::Polystrata | EngineId::Basalt | EngineId::BasaltAda => Some("fp16"),
         EngineId::Kvmem => Some("f16"),
     }
 }
@@ -168,7 +168,7 @@ pub fn options(engine: EngineId, _facts: &Facts) -> Vec<&'static str> {
         EngineId::LlamaCpp => vec!["f32", "f16", "bf16", "f8_e4m3", "q8_0", "q4_0", "q4_1", "iq4_nl", "q5_0", "q5_1"],
         EngineId::Strata => vec!["f16", "q8_0", "q4_0"],
         EngineId::Polystrata => vec!["f16", "q8_0", "q4_0", "nvfp4"],
-        EngineId::Basalt => vec!["nvfp4"],
+        EngineId::Basalt | EngineId::BasaltAda => vec!["nvfp4"],
         // NInfer's KV format is chosen by the adapter (`--kv-dtype k8v4` in the built-in presets).
         EngineId::Ninfer => Vec::new(),
         EngineId::Kvmem => vec!["f16", "q8_0"],
@@ -188,7 +188,7 @@ pub fn decide(engine: EngineId, requested: Option<CacheType>, facts: &Facts) -> 
             // the request's word in the engine's own spelling: Strata's `int8` for `q8_0`, PolyStrata's own `q8_0`
             Decision { word: Some(requested.engine_word(engine)), applied: Some(requested), notes: Vec::new() }
         }
-        EngineId::Basalt => basalt(requested, facts, default.unwrap_or("fp16")),
+        EngineId::Basalt | EngineId::BasaltAda => basalt(requested, facts, default.unwrap_or("fp16")),
         // The built-in NInfer launch line fixes its own KV precision; a parameter-screen request is not written.
         EngineId::Ninfer => Decision { word: None, applied: None, notes: Vec::new() },
     }
@@ -353,7 +353,7 @@ fn build_note(facts: &Facts) -> Note {
 /// The notes the Parameters screen shows beside the control itself, whatever value is chosen. They are about the
 /// engine's precision list, not about one launch's facts.
 pub fn control_notes(engine: EngineId, _facts: &Facts) -> Vec<Note> {
-    if engine != EngineId::Basalt {
+    if !engine.is_basalt_family() {
         return Vec::new();
     }
     vec![

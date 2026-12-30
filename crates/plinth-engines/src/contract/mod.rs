@@ -1118,7 +1118,7 @@ impl LaunchSpec {
             // not inside the engine build folder. Accept only the interpreter `engine.json` itself
             // records for that build (`components.python`), after canonicalizing both paths; every
             // other program outside the verified build folder stays refused.
-            let bundled_python = matches!(self.engine_id.as_str(), "polystrata" | "strata" | "basalt")
+            let bundled_python = matches!(self.engine_id.as_str(), "polystrata" | "strata" | "basalt" | "basalt_ada")
                 && crate::engine_build::installed_from(build_dir)
                     .and_then(|b| b.components.get("python").cloned())
                     .and_then(|p| p.canonicalize().ok())

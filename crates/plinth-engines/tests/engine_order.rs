@@ -30,6 +30,7 @@ fn choices(hw: &HardwareFacts, model: &ModelFiles) -> Vec<EngineChoice> {
             EngineId::Strata => Some(Arc::new(StrataAdapter::new(lib.clone()))),
             EngineId::Polystrata => Some(Arc::new(PolyStrataAdapter::new(lib.clone()))),
             EngineId::Basalt => Some(Arc::new(BasaltAdapter::new(lib.clone()))),
+            EngineId::BasaltAda => Some(Arc::new(BasaltAdapter::new_ada(lib.clone()))),
             EngineId::Ninfer => Some(Arc::new(NinferAdapter::new(lib.clone()))),
             EngineId::Kvmem => None,
         }
@@ -72,8 +73,10 @@ fn an_rtx50_takes_polystrata_strata_basalt_then_llama_cpp_for_a_gguf() {
 fn an_rtx40_takes_polystrata_strata_then_llama_cpp() {
     let hw = facts(gpu("NVIDIA GeForce RTX 4090", GpuVendor::Nvidia, 24_563, Some((8, 9))));
     let (_t, m) = model("m", "qwen4exp");
-    // Basalt has no kernel for an 8.9 card: it is not a choice at all here.
-    assert_eq!(order(&hw, &m), ["polystrata", "strata", "llama_cpp"], "no Basalt on an 8.9 card");
+    // Official Basalt has no kernel for an 8.9 card; the optional community Basalt-Ada build is
+    // listed only after the three existing engines, never ahead of them.
+    assert_eq!(order(&hw, &m), ["polystrata", "strata", "llama_cpp", "basalt_ada"],
+        "official Basalt stays off 8.9; Basalt-Ada is last");
     assert!(!recommend::is_blackwell(&hw));
 }
 
@@ -147,7 +150,7 @@ fn a_generic_gguf_is_offered_to_every_gguf_engine_on_any_card() {
             &["llama_cpp", "polystrata", "strata", "basalt"],
             &["polystrata", "strata", "basalt", "llama_cpp"],
         ),
-        ("RTX 4090", gpu("NVIDIA GeForce RTX 4090", GpuVendor::Nvidia, 24_563, Some((8, 9))), &["llama_cpp", "polystrata", "strata"], &["polystrata", "strata", "llama_cpp"]),
+        ("RTX 4090", gpu("NVIDIA GeForce RTX 4090", GpuVendor::Nvidia, 24_563, Some((8, 9))), &["llama_cpp", "polystrata", "strata", "basalt_ada"], &["polystrata", "strata", "llama_cpp", "basalt_ada"]),
         ("RX 7900 XTX", gpu("AMD Radeon RX 7900 XTX", GpuVendor::Amd, 24_576, None), &["llama_cpp", "strata", "polystrata"], &["strata", "polystrata", "llama_cpp"]),
         ("Arc B580", gpu("Intel(R) Arc(TM) B580 Graphics", GpuVendor::Intel, 12_288, None), &["llama_cpp", "strata"], &["llama_cpp", "strata"]),
     ];
@@ -215,6 +218,7 @@ fn warnings_stay_and_refusals_leave() {
             EngineId::Strata => Some(Arc::new(StrataAdapter::new(lib.clone()))),
             EngineId::Polystrata => Some(Arc::new(PolyStrataAdapter::new(lib.clone()))),
             EngineId::Basalt => Some(Arc::new(BasaltAdapter::new(lib.clone()))),
+            EngineId::BasaltAda => Some(Arc::new(BasaltAdapter::new_ada(lib.clone()))),
             EngineId::Ninfer => Some(Arc::new(NinferAdapter::new(lib.clone()))),
             EngineId::Kvmem => None,
         }

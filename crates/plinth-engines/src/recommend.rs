@@ -122,6 +122,15 @@ pub fn is_rtx50(hw: &HardwareFacts) -> bool {
     is_blackwell(hw)
 }
 
+/// True when the primary NVIDIA card is Ada (compute capability 8.9, RTX 40): the only
+/// cards the optional community Basalt-Ada build is offered on.
+pub fn is_ada(hw: &HardwareFacts) -> bool {
+    hw.primary_gpu()
+        .filter(|g| g.vendor == GpuVendor::Nvidia)
+        .and_then(|g| g.compute_capability)
+        .is_some_and(|(major, minor)| major == 8 && minor == 9)
+}
+
 /// The engines Plinth offers for this model on this PC, best first, llama.cpp last.
 ///
 /// `support` is each engine's [`probe_model`](crate::adapter::EngineAdapter::probe_model) answer for this model and this
@@ -238,8 +247,16 @@ fn seats(hw: &HardwareFacts, shape: &ModelShape) -> Vec<Seat> {
     if shape.ninfer_pack {
         return vec![Seat { engine: EngineId::Ninfer, tier: Tier::Nvidia, reason: Coded::new(Code::EngineChoiceNinfer) }];
     }
-    // A native Basalt pack has one reader, and it is the only thing the order can offer (llama.cpp cannot read it).
+    // A native Basalt pack has one reader on Blackwell (official Basalt) or on Ada (the community
+    // Basalt-Ada build); llama.cpp cannot read it. The two engine identities are never mixed.
     if shape.basalt_pack {
+        if is_ada(hw) {
+            return vec![seat(
+                EngineId::BasaltAda,
+                Tier::Nvidia,
+                Code::EngineChoiceBasaltAda,
+            )];
+        }
         return vec![seat(EngineId::Basalt, Tier::Blackwell, Code::EngineChoiceBasalt)];
     }
     match HwClass::of(hw) {
@@ -252,7 +269,26 @@ fn seats(hw: &HardwareFacts, shape: &ModelShape) -> Vec<Seat> {
             seat(EngineId::Basalt, Tier::Blackwell, Code::EngineChoiceBasaltConverted),
             seat(EngineId::LlamaCpp, Tier::Fallback, Code::EngineChoiceFallback),
         ],
-        HwClass::Nvidia(NvidiaGen::Ada) | HwClass::Nvidia(NvidiaGen::Ampere) => vec![
+        // Ada (RTX 40) keeps the same recommended engines and order; the optional community Basalt-Ada
+        // build is offered only there and only after the existing engines.
+        HwClass::Nvidia(NvidiaGen::Ada) => vec![
+            seat(
+                EngineId::Polystrata,
+                Tier::Nvidia,
+                Code::EngineChoicePolystrata,
+            ),
+            seat(EngineId::Strata, Tier::Nvidia, Code::EngineChoiceStrata),
+            seat(
+                EngineId::LlamaCpp,
+                Tier::Fallback,
+                Code::EngineChoiceFallback,
+            ),
+            seat(
+                EngineId::BasaltAda,
+                Tier::Nvidia,
+                Code::EngineChoiceBasaltAda,
+            ),
+        ], HwClass::Nvidia(NvidiaGen::Ampere) => vec![
             seat(EngineId::Polystrata, Tier::Nvidia, Code::EngineChoicePolystrata),
             seat(EngineId::Strata, Tier::Nvidia, Code::EngineChoiceStrata),
             seat(EngineId::LlamaCpp, Tier::Fallback, Code::EngineChoiceFallback),
@@ -344,8 +380,9 @@ fn reads(engine: EngineId, shape: &ModelShape) -> bool {
         EngineId::Polystrata => !shape.native_pack && !shape.basalt_pack && !shape.ninfer_pack,
         // KVMem reads plain GGUF files; it is opt-in (no recommendation seat) so it never changes the default order.
         EngineId::Kvmem => !shape.native_pack && !shape.basalt_pack && !shape.ninfer_pack,
-        // Basalt reads its own `.basalt` pack, and converts any GGUF it is given once.
-        EngineId::Basalt => !shape.ninfer_pack && (shape.basalt_pack || !shape.native_pack),
+        // Basalt (official on Blackwell, the community fork on Ada) reads its own `.basalt` pack,
+        // and converts any GGUF it is given once.
+        EngineId::Basalt | EngineId::BasaltAda => !shape.ninfer_pack && (shape.basalt_pack || !shape.native_pack),
         // NInfer reads only its own `.ninfer` artifact.
         EngineId::Ninfer => shape.ninfer_pack,
     }
@@ -444,12 +481,13 @@ mod tests {
             ("blackwell + a plain llama GGUF (no specialist lists it, and all are still offered)", rtx5070ti, || gguf("llama"), &["llama_cpp", "polystrata", "strata", "basalt"]),
             ("blackwell + a native Basalt pack", rtx5070ti, basalt_pack, &["basalt"]),
             ("blackwell + a native Strata pack", rtx5070ti, strata_pack, &["strata"]),
-            // --- NVIDIA Ada and Ampere: no Basalt, PolyStrata first ---
-            ("ada + qwen4", || nv("NVIDIA GeForce RTX 4090", Some((8, 9))), || gguf("qwen4exp"), &["polystrata", "strata", "llama_cpp"]),
+            // --- NVIDIA Ada and Ampere: existing recommendation order stays first; basalt_ada is optional and last on Ada only ---
+            ("ada + qwen4", || nv("NVIDIA GeForce RTX 4090", Some((8, 9))), || gguf("qwen4exp"), &["polystrata", "strata", "llama_cpp", "basalt_ada"]),
             ("ampere + qwen4", || nv("NVIDIA GeForce RTX 3080", Some((8, 6))), || gguf("qwen4exp"), &["polystrata", "strata", "llama_cpp"]),
             ("ampere + gemma4", || nv("NVIDIA GeForce RTX 3080", Some((8, 6))), || gguf("gemma4"), &["polystrata", "strata", "llama_cpp"]),
-            ("ada + glm5 (no specialist that reads a GGUF in place documents it, so llama.cpp leads; every seat is still listed)", || nv("NVIDIA GeForce RTX 4090", Some((8, 9))), || gguf("glm5-next"), &["llama_cpp", "polystrata", "strata"]),
-            ("ada + a native Basalt pack (only Basalt reads it)", || nv("NVIDIA GeForce RTX 4090", Some((8, 9))), basalt_pack, &["basalt"]),
+            ("ada + gemma4", || nv("NVIDIA GeForce RTX 4090", Some((8, 9))), || gguf("gemma4"), &["polystrata", "strata", "llama_cpp", "basalt_ada"]),
+            ("ada + glm5 (no specialist that reads a GGUF in place documents it, so llama.cpp leads; every seat is still listed)", || nv("NVIDIA GeForce RTX 4090", Some((8, 9))), || gguf("glm5-next"), &["llama_cpp", "polystrata", "strata", "basalt_ada"]),
+            ("ada + a native Basalt pack (only Basalt-Ada reads it on RTX 40)", || nv("NVIDIA GeForce RTX 4090", Some((8, 9))), basalt_pack, &["basalt_ada"]),
             // --- Turing: Strata is the documented one ---
             ("turing + qwen4", || nv("NVIDIA GeForce RTX 2080 Ti", Some((7, 5))), || gguf("qwen4exp"), &["strata", "polystrata", "llama_cpp"]),
             // --- Pascal and Volta: PolyStrata has no Windows CUDA 12 package, and is still listed ---
@@ -488,6 +526,8 @@ mod tests {
             [Code::EngineChoicePolystrata, Code::EngineChoiceStrata, Code::EngineChoiceBasaltConverted, Code::EngineChoiceFallback]
         );
         assert_eq!(codes(&rtx5070ti(), &basalt_pack()), [Code::EngineChoiceBasalt]);
+        assert_eq!(codes(&nv("NVIDIA GeForce RTX 4090", Some((8, 9))), &gguf("qwen4exp")), [Code::EngineChoicePolystrata, Code::EngineChoiceStrata, Code::EngineChoiceFallback, Code::EngineChoiceBasaltAda]);
+        assert_eq!(codes(&nv("NVIDIA GeForce RTX 4090", Some((8, 9))), &basalt_pack()), [Code::EngineChoiceBasaltAda]);
         assert_eq!(codes(&amd("AMD Radeon RX 9070 XT"), &gguf("qwen4exp")), [Code::EngineChoiceStrataAmd, Code::EngineChoicePolystrataAmd, Code::EngineChoiceFallback]);
         assert_eq!(codes(&intel("Intel Arc Pro B70 Graphics"), &gguf("qwen4exp")), [Code::EngineChoiceStrataIntel, Code::EngineChoiceFallback]);
         // an Arc the SYCL package does not cover lists Strata with its reason instead of hiding it
@@ -503,19 +543,50 @@ mod tests {
     }
 
     #[test]
-    fn a_native_basalt_pack_is_basalt_first_and_only_on_blackwell() {
+    fn a_native_basalt_pack_uses_the_cards_own_build_and_never_mixes_engines() {
         let order = engine_order(&rtx5070ti(), &basalt_pack(), &all_work);
-        assert_eq!(ids(&order), ["basalt"], "only Basalt reads a .basalt pack, and only on Blackwell");
+        assert_eq!(ids(&order), ["basalt"],
+            "only official Basalt reads a .basalt pack on Blackwell");
         assert_eq!(order[0].tier, Tier::Blackwell);
-        // on a card without Blackwell kernels Basalt's own answer removes the entry, and nothing else can read the pack
-        let real = |id: EngineId| -> Support {
-            if id == EngineId::Basalt {
+        let ada = nv("NVIDIA GeForce RTX 4090", Some((8, 9)));
+        let order = engine_order(&ada, &basalt_pack(), &all_work);
+        assert_eq!(
+            ids(&order),
+            ["basalt_ada"],
+            "only community Basalt-Ada reads a .basalt pack on Ada"
+        );
+        assert!(
+            is_ada(&ada)
+                && !is_ada(&rtx5070ti())
+                && !is_ada(&nv("NVIDIA GeForce RTX 3080", Some((8, 6))))
+        );
+        // real adapter answers: official Basalt refuses Ada and Ada refuses Blackwell, so neither card gets the other build.
+        let real = |id: EngineId, hw: &HardwareFacts| -> Support {
+            if id == EngineId::Basalt
+                && hw.primary_gpu().and_then(|g| g.compute_capability) == Some((8, 9)) {
                 Support { level: SupportLevel::Unsupported, reasons: vec!["Blackwell only".into()], warnings: Vec::new() }
+            } else if id == EngineId::BasaltAda
+                && hw.primary_gpu().and_then(|g| g.compute_capability) != Some((8, 9))
+            {
+                Support {
+                    level: SupportLevel::Unsupported,
+                    reasons: vec!["Ada only".into()],
+                    warnings: Vec::new(),
+                }
             } else {
                 all_work(id)
             }
         };
-        assert!(engine_order(&nv("NVIDIA GeForce RTX 4090", Some((8, 9))), &basalt_pack(), &real).is_empty());
+        assert_eq!(
+            ids(&engine_order(&rtx5070ti(), &basalt_pack(), &|id| real(
+                id,
+                &rtx5070ti()))),
+            ["basalt"]
+        );
+        assert_eq!(
+            ids(&engine_order(&ada, &basalt_pack(), &|id|real(id, &ada))),
+            ["basalt_ada"]
+        );
     }
 
     #[test]

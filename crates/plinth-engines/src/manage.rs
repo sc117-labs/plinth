@@ -499,6 +499,10 @@ pub fn library_factory(lib: Library) -> AdapterFactory {
             EngineId::Strata => Arc::new(crate::strata::StrataAdapter::new(lib.clone()).with_downloader(dl)) as Arc<dyn EngineAdapter>,
             EngineId::Polystrata => Arc::new(crate::polystrata::PolyStrataAdapter::new(lib.clone()).with_downloader(dl)) as Arc<dyn EngineAdapter>,
             EngineId::Basalt => Arc::new(crate::basalt::BasaltAdapter::new(lib.clone()).with_downloader(dl)) as Arc<dyn EngineAdapter>,
+            EngineId::BasaltAda => {
+                Arc::new(crate::basalt::BasaltAdapter::new_ada(lib.clone()).with_downloader(dl))
+                    as Arc<dyn EngineAdapter>
+            }
             EngineId::Kvmem => Arc::new(crate::kvmem::KvmemAdapter::new(lib.clone())) as Arc<dyn EngineAdapter>,
         })
     })
@@ -817,7 +821,7 @@ fn review_instance_draft(
 /// launch bridge still start directly from the workbench, but a normal start must not be
 /// adopted by a saved definition that cannot launch.
 pub fn instance_launch_supported(engine: EngineId) -> bool {
-    matches!(engine, EngineId::LlamaCpp | EngineId::Polystrata | EngineId::Basalt)
+    matches!(engine, EngineId::LlamaCpp | EngineId::Polystrata | EngineId::Basalt | EngineId::BasaltAda)
 }
 
 fn unsupported_instance_engine(engine: EngineId) -> ManageError {
@@ -884,7 +888,7 @@ fn prepare_launch(inner: &Inner, def: &crate::instances::Instance) -> Result<cra
     let prepared = adapter.prepare(&plan, &NoProgress).map_err(|e| manage_error(&e, 400, Code::InstanceInvalid))?;
     // Basalt's ordinary adapter already checked this plan's approved inputs. Only its serving
     // Python remains to bind here; a schema-1 instance is not given a synthetic schema-2 approval.
-    let prepared = if engine_id == EngineId::Basalt {
+    let prepared = if engine_id.is_basalt_family() {
         crate::basalt::bridge::bind_prepared(prepared).map_err(|e| manage_error(&e, 400, Code::InstanceInvalid))?
     } else {
         prepared
@@ -903,7 +907,7 @@ fn prepare_launch(inner: &Inner, def: &crate::instances::Instance) -> Result<cra
             adapter.clone(),
             &build,
         )),
-        EngineId::Basalt => Arc::new(crate::basalt::bridge::BasaltEngine::for_build_shared(
+        EngineId::Basalt | EngineId::BasaltAda => Arc::new(crate::basalt::bridge::BasaltEngine::for_build_shared(
             adapter.clone(),
             &build,
         )),
@@ -918,7 +922,7 @@ fn prepare_launch(inner: &Inner, def: &crate::instances::Instance) -> Result<cra
     // port is the launch's argument, never a field of the prepared plan.
     let prepared = crate::contract::Prepared {
         build: crate::contract::EngineBuild::of(&build),
-        model: if engine_id == EngineId::Basalt {
+        model: if engine_id.is_basalt_family() {
             crate::basalt::bridge::model_ref(&prepared.model)
         } else {
             crate::llama_cpp::bridge::model_ref(&prepared.model)

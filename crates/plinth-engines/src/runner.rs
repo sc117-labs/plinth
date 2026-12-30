@@ -596,7 +596,7 @@ impl GateParts {
                 deadline = Some(Instant::now() + timeout);
                 // Basalt's first completion can take much longer than a health
                 // probe. Preserve the supervisor's configured warm-up budget.
-                if spec.engine_id.as_engine_id() == Some(crate::EngineId::Basalt) {
+                if spec.engine_id.as_engine_id().is_some_and(|id| id.is_basalt_family()) {
                     warmup_timeout = Some(timeout);
                 }
             }

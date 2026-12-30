@@ -772,7 +772,11 @@ fn fit_cmd(lib_args: LibraryArgs, model: &str, profile: Option<&str>, context: O
             chosen = if shape.ninfer_pack {
                 EngineId::Ninfer
             } else if shape.basalt_pack {
-                EngineId::Basalt
+                if recommend::is_ada(&hw) {
+                    EngineId::BasaltAda
+                } else {
+                    EngineId::Basalt
+                }
             } else if shape.native_pack {
                 EngineId::Strata
             } else {

@@ -140,7 +140,7 @@ pub fn route_of(engine: Option<EngineId>) -> ThinkingRoute {
         // Basalt sets the level for a request that names none at launch; a client's own reasoning_effort wins per
         // request, and only an explicit off ask spelled somewhere else is carried into the template switch Basalt
         // reads (v0.7.1 ignores `enable_thinking: true`, so think-on asks are left untouched).
-        Some(EngineId::Basalt) => ThinkingRoute::LaunchOnly,
+        Some(EngineId::Basalt) | Some(EngineId::BasaltAda) => ThinkingRoute::LaunchOnly,
     }
 }
 
@@ -214,7 +214,7 @@ fn write_ask(obj: &mut Map<String, Value>, ask: ThinkingAsk, engine: Option<Engi
         None => {}
         // Basalt's serve reads chat_template_kwargs.enable_thinking only as an off switch (v0.7.1
         // serve/frontend.py::openai_to_messages); `apply` reaches this arm for an explicit off ask only.
-        Some(EngineId::Basalt) => {}
+        Some(EngineId::Basalt) | Some(EngineId::BasaltAda) => {}
         Some(EngineId::Strata | EngineId::Polystrata | EngineId::Kvmem) => {
             // These control servers read `reasoning_effort` too; write "none" beside `enable_thinking: false`, and
             // remove a loose off word beside `enable_thinking: true`, so the two fields say one thing.

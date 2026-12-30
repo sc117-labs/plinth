@@ -37,6 +37,12 @@ chmod +x Plinth_VERSION_amd64.AppImage && ./Plinth_VERSION_amd64.AppImage
 - **Windows 和 Linux 都有单实例保护。** 同一数据目录只运行一个 Plinth 桌面应用。该应用可以管理多个引擎实例。
 - **估算就是估算。** 显存、加载进度和非实时速度都是从这台电脑和文件头算出来的，界面上会标明。下载暂不支持限速。
 
+## 可选的社区构建：Basalt-Ada（RTX 40）
+
+在 NVIDIA Ada 显卡（RTX 40，计算能力 8.9）上，Plinth 可以把 **Basalt-Ada（社区版）** 作为独立的可选构建提供。它是社区维护的 [KurrynDev13/Basalt-Ada](https://github.com/KurrynDev13/Basalt-Ada) 分支（MIT），不是官方 `jesdga95/basalt` 发布。它使用自己的 `engines/basalt_ada` 文件夹、包布局、转换器、更新链和说明；官方 Basalt 的检测、识别、下载与更新完全不变，两种包不会被互相认成对方。
+
+Basalt-Ada 只在 Ada 卡上提供，并排在现有引擎之后，不会排到现有引擎前面。只有用户点安装时才会下载。发布包及其 SHA-256 来自该仓库的 GitHub 官方 API（下载后按它校验），更新检查也只查询该仓库。发布包内自带转换器，Plinth 仍复用共享的 Python 与 CUDA 13 运行库组件。**Plinth 没有在 RTX 40 实机上验证过 Basalt-Ada**：只静态核对了它与 Basalt 的命令行、生成的配置及 `.basalt` 格式，并检查了 `--version`/`--help`；在 RTX 40 实机上的真实安装和模型启动均未测试。
+
 ## 引擎起不来
 
 **引擎起不来：Windows 提示“应用程序控制策略已阻止此文件”，并带 `os error 4551`。**

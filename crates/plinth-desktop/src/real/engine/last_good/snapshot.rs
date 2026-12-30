@@ -68,7 +68,7 @@ impl Values {
         let mut v = Self::default();
         let control;
         let (args, ctx): (&[String], _) = match spec.engine {
-            EngineId::Basalt => {
+            EngineId::Basalt | EngineId::BasaltAda => {
                 let c = config("basalt_config.json")?;
                 v.context = Some(c["engine"]["max-context"].as_u64()?.try_into().ok()?);
                 return Some(v);

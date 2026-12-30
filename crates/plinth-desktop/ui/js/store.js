@@ -298,7 +298,16 @@ export function realFileName(card, f) {
 /** A native pack names its own engine (`.ninfer`, `.basalt`, `.strata`). A selection remembered by an older build can
  *  still say llama.cpp for one of them; correct it before the workspace draws or starts that model. */
 const NATIVE_PACK_ENGINE = { strata: 'strata', basalt: 'basalt', ninfer: 'ninfer' };
-export const packEngineOfFile = (file) => NATIVE_PACK_ENGINE[/\.(strata|basalt|ninfer)$/i.exec(String(file || ''))?.[1]?.toLowerCase()] || '';
+/** `.basalt` packs are read by official Basalt on Blackwell and by the community Basalt-Ada build on Ada. */
+export const packEngineOfFile = (file) => {
+  const ext = /\.(strata|basalt|ninfer)$/i.exec(String(file || ''))?.[1]?.toLowerCase();
+  if (ext === 'basalt') {
+    const gpus = Array.isArray(S.hw?.gpus) ? S.hw.gpus : null;
+    const primary = gpus ? (gpus.find((g) => !g.virtual_display) || gpus[0]) : null;
+    return gpus && String(primary?.cuda_cc || '') === '8.9' ? 'basalt_ada' : 'basalt';
+  }
+  return NATIVE_PACK_ENGINE[ext] || '';
+};
 export const withPackEngine = (sel) => {
   if (!sel || typeof sel !== 'object') return sel;
   const pack = packEngineOfFile(sel.file);

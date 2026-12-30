@@ -312,6 +312,10 @@ pub const BASALT_EXE_NOTE: &str = "Basalt itself comes from the official release
     Plinth adds steps of its own to that conversion for the pinned model file: it hides the file's next-token block, it re-encodes the 24 Q6_K down-expert tensors of layers 16 to 39 as Q8_0 into a side file of about 7 GB (the engine has no fast kernel for Q6_K down experts), which is deleted when the pack has passed its checks, and it makes the MTP drafter from the file's own next-token layer. \
     Verified with Qwen4-35B-A3B from SC117 on one NVIDIA PC only.";
 
+/// Said with the optional community Basalt-Ada install: its source, repository, maintenance status
+/// and what was not verified. The archive checksum is read from GitHub's official API at install time.
+pub const BASALT_ADA_EXE_NOTE: &str = "Basalt-Ada (Community Edition) is the community-maintained Ada/RTX 40 fork of Basalt from https://github.com/KurrynDev13/Basalt-Ada (MIT). Plinth has not verified this build on real RTX 40 hardware: installation and model startup are untested. The release package is resolved from that repository's GitHub release API and its size and SHA-256 are checked against the digest api.github.com publishes; its converter is bundled in the package. It is offered only on Ada cards (compute capability 8.9) and is not placed ahead of the existing engines in the recommendation order.";
+
 pub fn plan_install(lib: &Library, engine: EngineId) -> Result<InstallPlan> {
     plan_install_for_platform(lib, engine, HostPlatform::host())
 }
@@ -355,6 +359,11 @@ fn plan_install_for_platform(lib: &Library, engine: EngineId, platform: HostPlat
             vec![comp(strata_control_component()), comp(Component::BasaltConverter071), comp(basalt_cuda_component())],
             Some(BASALT_EXE_NOTE.to_string()),
         ),
+        EngineId::BasaltAda => (
+            // The Ada archive carries its own converter; it still needs the shared Python and CUDA runtime components.
+            vec![comp(strata_control_component()), comp(basalt_cuda_component())],
+            Some(BASALT_ADA_EXE_NOTE.to_string()),
+        ),
         EngineId::LlamaCpp => return Err(Error::Unsupported("llama.cpp is installed by its own adapter (`plinth engine install --engine llama_cpp`).".into())),
         EngineId::Ninfer => return Err(Error::Unsupported("NInfer is not downloaded by Plinth; import your existing ninfer-serve folder in place.".into())),
         EngineId::Kvmem => return Err(Error::Unsupported("KVMem v0.20.poly2 is not downloaded by Plinth; import an unpacked kvmem/kvmem Windows x64 package in place.".into())),
@@ -368,6 +377,11 @@ fn plan_install_for_platform(lib: &Library, engine: EngineId, platform: HostPlat
             v.extend(packages(poly_packages_for(HostPlatform::host())));
             v
         }
+        EngineId::BasaltAda => packages(&[assets::Package {
+            backend: Backend::Cuda13,
+            version: assets::BASALT_ADA_RELEASE_VERSION,
+            asset: assets::basalt_ada_release_asset(),
+        }]),
         _ => packages(&[assets::Package { backend: Backend::Cuda13, version: assets::BASALT_RELEASE_VERSION, asset: assets::basalt_release_asset() }]),
     };
     items.extend(extra);
@@ -387,6 +401,7 @@ pub fn plan_install_for(lib: &Library, engine: EngineId, hw: &HardwareFacts) -> 
         (EngineId::Strata, Some(b)) => assets::strata_package(b).map(|p| p.asset),
         (EngineId::Polystrata, Some(b)) => assets::poly_package(b).map(|p| p.asset),
         (EngineId::Basalt, Some(_)) => Some(assets::basalt_release_asset()),
+        (EngineId::BasaltAda, Some(_)) => Some(assets::basalt_ada_release_asset()),
         _ => None,
     };
     plan.items.retain(|i| match i.name.as_str() {
@@ -402,6 +417,7 @@ fn package_gate(engine: EngineId) -> Option<crate::qwen4::Gate> {
         EngineId::Strata => Some(crate::strata::GATE),
         EngineId::Polystrata => Some(crate::polystrata::GATE),
         EngineId::Basalt => Some(crate::basalt::GATE),
+        EngineId::BasaltAda => Some(crate::basalt::ada::GATE),
         EngineId::LlamaCpp => None,
         EngineId::Ninfer => None,
         EngineId::Kvmem => None,
@@ -441,6 +457,7 @@ pub fn compatible_package(engine: EngineId, hw: &HardwareFacts, backend: Backend
         EngineId::LlamaCpp => matches!(backend, Backend::Cpu | Backend::Vulkan)
             || crate::llama_cpp::catalog::compatible_cuda(backend, hw),
         EngineId::Basalt => package_backend(engine, hw) == Some(backend),
+        EngineId::BasaltAda => package_backend(engine, hw) == Some(backend),
         EngineId::Ninfer => backend == Backend::Cuda13,
         EngineId::Kvmem => backend.gpu_vendor().is_some_and(|v| hw.gpus.iter().any(|g| g.vendor == v)),
     }
@@ -1539,6 +1556,218 @@ pub fn install_basalt_parts(ctx: &Ctx<'_>) -> Result<BasaltParts> {
     let src = install_component(ctx, Component::BasaltConverter071)?;
     let cuda = install_component(ctx, basalt_cuda_component())?;
     Ok(BasaltParts { python: control_python(&ctl), converter_dir: src.join("converter"), source_dir: src, runtime_dir: cuda })
+}
+
+/// Builds the flat `converter/` folder from the converter files bundled in a Basalt-Ada release
+/// (`tools/convert/...`, `tools/*.py` and `data/draft-vocab/qwen4-mtp.txt`). Nothing official is
+/// borrowed: the archive's own files make the pack identity.
+pub(crate) fn stage_bundled_converter(source_root: &Path, build_root: &Path) -> Result<()> {
+    let conv = build_root.join("converter");
+    std::fs::create_dir_all(&conv).at(&conv)?;
+    for f in crate::basalt::CONVERTER_FILES {
+        let src = crate::basalt::ada::converter_source(source_root, f).ok_or_else(|| {
+            Error::Unsupported(format!(
+                "The Basalt-Ada package has no bundled converter file {f}; it was not installed."
+            ))
+        })?;
+        let out = conv.join(f);
+        if let Some(parent) = out.parent() {
+            std::fs::create_dir_all(parent).at(parent)?;
+        }
+        link_or_copy(&src, &out)?;
+    }
+    let vocab = source_root
+        .join("data")
+        .join("draft-vocab")
+        .join("qwen4-mtp.txt");
+    if !vocab.is_file() {
+        return Err(Error::Unsupported("The Basalt-Ada package has no bundled data/draft-vocab/qwen4-mtp.txt; it was not installed.".into()));
+    }
+    link_or_copy(&vocab, &conv.join(crate::basalt::mtp::DRAFT_VOCAB_TXT))?;
+    check_converter_dir(build_root)
+}
+
+/// The flat `converter/` folder of a build holds every file the pack identity hashes.
+pub(crate) fn check_converter_dir(build_root: &Path) -> Result<()> {
+    for f in crate::basalt::CONVERTER_FILES
+        .into_iter()
+        .chain([crate::basalt::mtp::DRAFT_VOCAB_TXT])
+    {
+        if !build_root.join("converter").join(f).is_file() {
+            return Err(Error::Unsupported(format!(
+                "The Basalt-Ada build has no converter file converter/{f}; it was not installed."
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Installs Basalt-Ada (community RTX 40 fork) from a release target whose single archive checksum and
+/// size came from GitHub's official API. Only the archive file named by the target is fetched; the
+/// shared Python and CUDA runtime components are installed through the same pieces official Basalt uses.
+pub fn install_basalt_ada(
+    ctx: &Ctx<'_>,
+    target: &crate::update::other::EngineTarget,
+) -> Result<InstalledBuild> {
+    if target.engine != EngineId::BasaltAda || target.files.len() != 1 {
+        return Err(Error::Unsupported(
+            "The Basalt-Ada install target has the wrong engine or package list.".into(),
+        ));
+    }
+    let file = &target.files[0];
+    let Some(expected_sha) = file
+        .sha256
+        .clone()
+        .filter(|s| plinth_core::hash::is_valid_sha256(&s.to_ascii_lowercase()))
+    else {
+        return Err(Error::Unsupported(format!(
+            "Plinth has no checksum from GitHub's official API for {}, so nothing was downloaded.",
+            file.name
+        )));
+    };
+    if file.trust != crate::update::ChecksumTrust::GithubOfficial || file.size == 0 {
+        return Err(Error::Unsupported(format!("The checksum of {} did not come from GitHub's official API, so nothing was downloaded.", file.name)));
+    }
+    if let Some(done) = engine_build::installed_builds(ctx.lib, EngineId::BasaltAda)
+        .into_iter()
+        .next()
+    {
+        return Ok(done);
+    }
+    if ctx.sink.cancelled() {
+        return Err(Error::Cancelled);
+    }
+    // Shared pieces: python + CUDA runtime. The archive carries its own converter.
+    let ctl = install_component(ctx, strata_control_component())?;
+    let cuda = install_component(ctx, basalt_cuda_component())?;
+    let python = control_python(&ctl);
+    if let Some(b) = &ctx.budget {
+        b.check("install Basalt-Ada", file.size.saturating_mul(3))?;
+    }
+    need_space(
+        ctx.lib,
+        file.size.saturating_mul(3),
+        EngineId::BasaltAda.label(),
+    )?;
+    let parent = ctx.lib.engines_dir(EngineId::BasaltAda);
+    std::fs::create_dir_all(&parent).at(&parent)?;
+    let staging = parent.join(".installing");
+    fresh_dir(&staging)?;
+    let run = || -> Result<InstalledBuild> {
+        if ctx.sink.cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let archive = ctx.lib.downloads_dir().join(&file.name);
+        if let Some(dir) = archive.parent() {
+            std::fs::create_dir_all(dir).at(dir)?;
+        }
+        let urls = ctx.mirrors.candidates(&file.url);
+        ctx.dl.download(
+            &DownloadRequest {
+                urls,
+                dest: archive.clone(),
+                expected_sha256: expected_sha.clone(),
+                expected_size: file.size,
+            },
+            ctx.sink,
+        )?;
+        let size = std::fs::metadata(&archive).map(|m| m.len()).unwrap_or(0);
+        let actual = crate::download::sha256_file(&archive).unwrap_or_default();
+        if size != file.size || actual != expected_sha {
+            let _ = std::fs::remove_file(&archive);
+            return Err(Error::HashMismatch {
+                path: archive,
+                expected: expected_sha,
+                actual,
+            });
+        }
+        check_unpack_space(ctx.lib, &archive, EngineId::BasaltAda.label())?;
+        let platform = HostPlatform::host();
+        let name = &file.name;
+        if name.ends_with(".tar.gz") {
+            extract::extract_tar_gz_flat(
+                &archive,
+                &staging,
+                "unpack basalt-ada",
+                ctx.sink,
+                ctx.budget.as_ref(),
+            )?;
+        } else {
+            let strip = |n: &str| -> Option<PathBuf> {
+                n.split_once('/')
+                    .map(|(_, rest)| rest)
+                    .filter(|r| !r.is_empty())
+                    .map(PathBuf::from)
+            };
+            extract::extract_zip(
+                &archive,
+                &staging,
+                &strip,
+                "unpack basalt-ada",
+                ctx.sink,
+                ctx.budget.as_ref(),
+            )?;
+        }
+        let exe_name = assets::basalt_exe_name();
+        if !staging.join("bin").join(exe_name).is_file() {
+            return Err(Error::Unsupported(format!("The downloaded Basalt-Ada release does not contain bin/{exe_name}; it was not installed.")));
+        }
+        platform::make_executable(&staging.join("bin").join(exe_name));
+        crate::update::other::link_tree(&cuda, &staging.join("runtime")).at(&staging)?;
+        stage_bundled_converter(&staging, &staging)?;
+        let meta = BuildMeta {
+            build: BuildRef {
+                engine: EngineId::BasaltAda,
+                version: target.version.clone(),
+                backend: Backend::Cuda13,
+            },
+            commit: None,
+            server_exe_rel: PathBuf::from("bin").join(exe_name),
+            linked_components: vec![
+                ("runtime_dir".into(), "runtime".into()),
+                ("converter_dir".into(), "converter".into()),
+            ],
+            external_components: vec![],
+            library_components: vec![("python".into(), rel_to_lib(ctx.lib, &python))],
+            imported_from: PathBuf::new(),
+        };
+        let dir_name = meta.build.dir_name();
+        if ctx.sink.cancelled() {
+            return Err(Error::Cancelled);
+        }
+        engine_build::write_engine_json(&staging, &meta, InstallMode::Downloaded, true)?;
+        let upstream = crate::build_manifest::Upstream::new(
+            crate::update::BASALT_ADA_REPO,
+            target.release_tag.clone(),
+            vec![crate::build_manifest::UpstreamAsset {
+                name: file.name.clone(),
+                size: file.size,
+                sha256: expected_sha.clone(),
+            }],
+            crate::update::ChecksumTrust::GithubOfficial,
+        );
+        crate::build_manifest::write(&staging, EngineId::BasaltAda, &meta.build.version, upstream)?;
+        if let Some(staged) = engine_build::installed_from(&staging) {
+            let _ = crate::caps::record_build(ctx.lib, &staged);
+        }
+        let dest = parent.join(&dir_name);
+        replace_into_place_when(
+            "move the engine build into place",
+            &staging,
+            &dest,
+            InstallTarget::Engine(EngineId::BasaltAda),
+            &|| ctx.sink.cancelled(),
+        )?;
+        let _ = std::fs::remove_file(&archive);
+        engine_build::installed_from(&dest).ok_or_else(|| Error::NoBuild {
+            engine: EngineId::BasaltAda.label().into(),
+        })
+    };
+    let r = run();
+    if r.is_err() {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+    r
 }
 
 /// Runs `f` with an installer context. Uses `downloader` when given, else a [`RuntimeDownloader`]

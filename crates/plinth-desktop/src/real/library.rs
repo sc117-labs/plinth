@@ -2531,7 +2531,7 @@ pub async fn local_card(app: &Arc<App>, repo: &str) -> Result<Value, String> {
     // A `.basalt` pack is Basalt's own file, but "verified" is a claim about the bytes: it is made only when the pack's digest is a
     // pack Plinth published ([`plinth_engines::basalt::native_pack::is_verified`]). Any other pack is carded as unverified — the
     // plan carries the `basalt_pack_unverified` warning and Basalt decides at load — never hidden and never refused.
-    let unverified_basalt = engine == "basalt" && first.to_ascii_lowercase().ends_with(".basalt") && {
+    let unverified_basalt = (engine == "basalt" || engine == "basalt_ada") && first.to_ascii_lowercase().ends_with(".basalt") && {
         match find_model_path(&root, repo, &first) {
             Some(path) => {
                 let root = root.clone();
@@ -3888,9 +3888,16 @@ mod tests {
         assert_eq!(card["local"], true, "{card}");
         assert_eq!(card["files"].as_array().map(Vec::len), Some(1), "the pack is the whole model: {card}");
         assert_eq!(card["files"][0]["name"], "qwen4-35b-a3b.basalt", "{card}");
-        assert_eq!(card["engine_default"], "basalt", "the one engine that reads a .basalt pack: {card}");
-        assert_eq!(card["engines"], json!(["basalt"]), "{card}");
-        assert_eq!(card["verdict"]["engine"], "basalt", "{card}");
+        // Official Basalt on non-Ada cards, the optional community Basalt-Ada on Ada cards; never both.
+        let hw = crate::real::hw::engine_facts(app.hardware().await.as_ref());
+        let reader = if plinth_engines::recommend::is_ada(&hw) {
+            "basalt_ada"
+        } else {
+            "basalt"
+        };
+        assert_eq!(card["engine_default"], reader, "the one engine that reads a .basalt pack: {card}");
+        assert_eq!(card["engines"], json!([reader]), "{card}");
+        assert_eq!(card["verdict"]["engine"], reader, "{card}");
         // the pack is Basalt's own format, but these bytes are not one Plinth published: the card says verified only about the
         // digest, so an unrecognised pack is carded as unverified (the plan warns and Basalt decides at load)
         assert_eq!(card["verdict"]["verified"], false, "an unpublished pack is not a verified one: {card}");

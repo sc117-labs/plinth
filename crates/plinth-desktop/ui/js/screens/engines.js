@@ -20,6 +20,7 @@ const ENGINE_SUMMARY = {
   engine_note_strata: 'studio.engine_summary_strata',
   engine_note_polystrata: 'studio.engine_summary_polystrata',
   engine_note_basalt: 'studio.engine_summary_basalt',
+  engine_note_basalt_ada: 'studio.engine_summary_basalt_ada',
   engine_note_kvmem: 'studio.engine_summary_kvmem',
 };
 function engineSummary(e) {
@@ -69,8 +70,14 @@ function engineRows() {
   const installing = S.engineTask?.state === 'running';
   // The card the order put first is the one to try first; its summary is never folded away (it is every card's line).
   const recommended = c ? c.engine_default || c.engines[0] : null;
-  return S.engines.map((e) => {
+  // Ada cards are the only cards Basalt-Ada (community RTX 40 build) is offered on. The backend already
+  // filters its engine_list row; this guard keeps a stale row from appearing on another card after a hardware refresh.
+  const gpus = Array.isArray(S.hw?.gpus) ? S.hw.gpus : null;
+  const primary = gpus ? (gpus.find((g) => !g.virtual_display) || gpus[0]) : null;
+  const adaCard = !gpus || String(primary?.cuda_cc || '') === '8.9';
+  return S.engines.filter((e) => e.id !== 'basalt_ada' || adaCard).map((e) => {
     const id = e.id;
+    const displayName = id === 'basalt_ada' ? (ENGINE_NAME[id] || e.name) : e.name;
     const sel = cur?.engine === id;
     // Why this engine is here, and whether it is the last fallback (the shared order in plinth-engines: the card class and the model
     // family decide, e.g. PolyStrata for a plain GGUF on an RTX 50 and Basalt for its native pack; llama.cpp is last).
@@ -79,10 +86,10 @@ function engineRows() {
     // The free-RAM figure is a label, never a refusal (audit row 22): the row stays usable and the engine decides.
     const why = e.support?.level === 'unsupported' ? (e.support.reasons?.[0] || t('engines.unverified')) : !compatible ? t('engines.not_for_this_model') : '';
     const ramNote = e.ram ? th('studio.needs_about_gb_of_free', { need_gb: raw(e.ram.need_gb.toFixed(0)), GB: raw(e.ram.free_gb == null ? t('common.unknown') : `${e.ram.free_gb.toFixed(1)} GB`) }) : '';
-    // A GGUF on Basalt is converted first and runs slower than a native pack; a native .basalt pack is read as it is, no notice.
-    const gguf = id === 'basalt' && /\.gguf$/i.test(cur?.file || '');
-    const compat = gguf ? msgText({ code: 'basalt_gguf_compat' }) : '';
-    const native = gguf ? msgText(nativePackMessage(e.native_pack)) : '';
+    // A GGUF on Basalt/Basalt-Ada is converted first and runs slower than a native pack; a native .basalt pack is read as it is, no notice.
+    const gguf = (id === 'basalt' || id === 'basalt_ada') && /\.gguf$/i.test(cur?.file || '');
+    const compat = gguf ? msgText({ code: id === 'basalt_ada' ? 'basalt_ada_gguf_compat' : 'basalt_gguf_compat' }) : '';
+    const native = gguf && id === 'basalt' ? msgText(nativePackMessage(e.native_pack)) : '';
     const busy = S.engineTask?.engine === id && installing;
     const canInstall = !e.installed && id !== 'llama_cpp' && id !== 'ninfer' && id !== 'kvmem';
     // llama.cpp is not direct-installed here: its guide points to Prepare (when the current model runs on it) or to
@@ -106,7 +113,7 @@ function engineRows() {
     return `<div class="row eng-card${sel ? ' sel' : ''}" data-eng="${id}">
       <button class="eng-pick" type="button" role="radio" aria-checked="${sel}" data-action="select-engine" data-eng="${id}" ${cannotPick ? 'aria-disabled="true"' : ''}>
         <span class="thumb th-${ENGINE_BADGE[id]}">${ico(ENGINE_ICON[id])}</span>
-        <span class="grow"><span class="t-item">${esc(e.name)}</span><span class="t-meta eng-sum">${esc(engineSummary(e))}</span></span>
+        <span class="grow"><span class="t-item">${esc(displayName)}</span><span class="t-meta eng-sum">${esc(engineSummary(e))}</span>${id === 'basalt_ada' ? `<span class="t-meta eng-source">${esc(e.source_repo || 'KurrynDev13/Basalt-Ada')}</span>` : ''}</span>
       </button>
       <span class="eng-act">
         <span class="eng-badges">

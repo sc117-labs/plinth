@@ -185,10 +185,11 @@ pub async fn engine_updates_check(app: A<'_>, req: CheckReq) -> R<Value> {
 /// page both show it. `refresh` asks GitHub even when the saved answer is younger than a day.
 pub(crate) async fn check_all(app: &Arc<App>, refresh: bool) -> Result<Value, String> {
     let root = app.library_root().await;
+    let facts = super::hw::engine_facts(app.hardware().await.as_ref());
     let a2 = app.clone();
     tokio::task::spawn_blocking(move || -> Result<Value, UiErr> {
         let u = make_updater(&a2, &root)?;
-        let list = u.check_all(refresh);
+        let list = u.check_all_for_hardware(&facts, refresh);
         let engines: Vec<Value> = list.iter().map(|i| engine_json(&u, i)).collect();
         // Where a checksum can come from when api.github.com does not answer: the signed engine list. Its state is part of
         // the answer, so "could not check" is never a silent mystery (see docs/engine-manifest.md).
@@ -641,7 +642,7 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
         return Err(UiErr::new(Coded::new(Code::UpdateUnverified).with("build", info.latest_version.clone().unwrap_or_default()).with("via", via).with("has_token", false), &[]));
     }
     let host = engine::ensure_host(app, handle, &root).await?;
-    let workbench = if model_up && matches!(engine, EngineId::LlamaCpp | EngineId::Polystrata | EngineId::Basalt) {
+    let workbench = if model_up && matches!(engine, EngineId::LlamaCpp | EngineId::Polystrata | EngineId::Basalt | EngineId::BasaltAda) {
         engine::workbench::Restart::capture(app, &host).await?
     } else { None };
     let adopted_restart = if model_up && workbench.is_none() { adopted_restart_match(app, &host) } else { None };

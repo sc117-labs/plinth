@@ -171,7 +171,7 @@ pub(super) fn candidate<'a>(report: &'a ProbeReport, file: &'a RepoFile) -> Resu
             }
             files.push(part);
         }
-    } else if id == EngineId::Basalt {
+    } else if id.is_basalt_family() {
         // Any `.basalt` pack is Basalt's file: Plinth does not decide whether its bytes are the published ones, and a pack it
         // did not publish is imported as it is and shown as unverified (the engine decides at load). Only the Hub's own
         // metadata is required — a resolved commit, a size and a SHA-256 — so the download's integrity check has something
