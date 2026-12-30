@@ -423,6 +423,12 @@ export default function plinthPiTools(pi) {
       notifyHost(ctx, { kind: "tool-decision", toolCallId: callId, action: "block", reason });
       return block(reason);
     }
+    // Pi must never fall back to its own built-in write/edit by pathname: if either override did not register, block both.
+    if ((name === "write" || name === "edit") && !writesOverridden) {
+      const reason = `Tool "${name}" is blocked because the host-brokered write/edit tools could not be registered`;
+      notifyHost(ctx, { kind: "tool-decision", toolCallId: callId, action: "block", reason });
+      return block(reason);
+    }
     const input = event?.input && typeof event.input === "object" && !Array.isArray(event.input) ? event.input : {};
     const rawPath = name === "ls" ? (input.path === undefined ? "." : input.path) : input.path;
     if (typeof rawPath !== "string") {

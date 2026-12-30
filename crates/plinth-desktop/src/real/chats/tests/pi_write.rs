@@ -201,6 +201,43 @@ async fn undo_refuses_when_another_program_changed_a_file_and_lists_it() {
 }
 
 #[tokio::test]
+async fn undo_accepts_an_atomically_replaced_file_with_identical_content() {
+    let (mut rig, id, version, ws) = setup().await;
+    let file = ws.join("a.txt");
+    std::fs::write(&file, b"before\n").unwrap();
+    let new_file = ws.join("new.txt");
+    let prompt = script(json!([
+        { "id": "w-replace", "name": "write", "arguments": { "path": "a.txt", "content": "after\n" }, "inside": true },
+        { "id": "w-new-replace", "name": "write", "arguments": { "path": "new.txt", "content": "created\n" }, "inside": true }
+    ]));
+    let t = rig.send(id, None, version, &prompt).await;
+    let request = t["request"].as_str().unwrap().to_string();
+    for _ in 0..2 {
+        let awaiting = wait_tool(&mut rig, "awaiting").await;
+        decide(&rig, id, &request, awaiting["call"]["seq"].as_i64().unwrap(), true, false).unwrap();
+    }
+    let done = rig.done(&t["request"]).await;
+    assert_eq!(done["status"], "done", "{done}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "after\n");
+    assert_eq!(std::fs::read_to_string(&new_file).unwrap(), "created\n");
+
+    // Another program atomically replaces both files with the same bytes: content still matches the recorded post state,
+    // but file identities differ. Undo must compare contents and the opened handle's final path, not the old identity.
+    let tmp = ws.join("replacement.tmp");
+    std::fs::write(&tmp, b"after\n").unwrap();
+    std::fs::rename(&tmp, &file).unwrap();
+    std::fs::write(&tmp, b"created\n").unwrap();
+    std::fs::rename(&tmp, &new_file).unwrap();
+
+    let reply = MessageId(t["reply"].as_i64().unwrap());
+    let result = undo(&rig, id, reply).await;
+    assert_eq!(result["ok"], true, "atomic replacement with the same content is still undoable: {result}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "before\n");
+    assert!(!new_file.exists(), "the replaced new file is still deleted by undo");
+    rig.app.chats.close(Leaving::Quit).await;
+}
+
+#[tokio::test]
 async fn a_snapshot_that_cannot_be_saved_refuses_the_write_and_adds_no_grant() {
     let (mut rig, id, version, ws) = setup().await;
     // A plain file where the snapshot folder belongs makes the save impossible.
@@ -996,4 +1033,46 @@ console.log(JSON.stringify({ write, edit, confirms }));
     assert_eq!(ro["write"]["block"], true, "{ro}");
     assert_eq!(ro["edit"]["block"], true, "{ro}");
     assert_eq!(ro["confirms"], 0, "read-only blocks write/edit without offering confirmation: {ro}");
+}
+
+#[test]
+fn extension_blocks_write_and_edit_when_either_override_did_not_register() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let ext = dir.path().join("ext.js");
+    std::fs::write(&ext, super::super::pi::PI_EXTENSION_JS).unwrap();
+    std::fs::write(dir.path().join("plinth-pi-gate.json"), serde_json::to_string(&json!({"enabled": ["read", "ls", "write", "edit"], "workspace": ws})).unwrap()).unwrap();
+    let harness = dir.path().join("harness-failed-register.mjs");
+    std::fs::write(
+        &harness,
+        r#"
+import { pathToFileURL } from "node:url";
+const [,, extPath] = process.argv;
+const mod = await import(pathToFileURL(extPath).href);
+const handlers = {};
+const registered = [];
+mod.default({
+  on(name, fn) { (handlers[name] ||= []).push(fn); },
+  registerTool(t) {
+    if (t.name === "edit") throw new Error("synthetic edit registration failure");
+    registered.push(t.name);
+  },
+});
+let confirms = 0;
+const ctx = { cwd: ".", ui: { confirm: async () => { confirms++; return true; }, notify: () => {} }, getSystemPromptOptions: () => ({}) };
+const write = await handlers.tool_call[0]({ toolName: "write", toolCallId: "w", input: { path: "a.txt", content: "x" } }, ctx);
+const edit = await handlers.tool_call[0]({ toolName: "edit", toolCallId: "e", input: { path: "a.txt", edits: [{ oldText: "a", newText: "b" }] } }, ctx);
+console.log(JSON.stringify({ registered, write, edit, confirms }));
+"#,
+    )
+    .unwrap();
+    let got = node(&harness, &[ext.to_str().unwrap()]);
+    for key in ["write", "edit"] {
+        assert_eq!(got[key]["block"], true, "{key} is blocked when an override failed: {got}");
+        assert_eq!(got[key]["terminate"], true, "{key}: {got}");
+        assert!(got[key]["reason"].as_str().unwrap_or("").contains("could not be registered"), "{key}: {got}");
+    }
+    assert_eq!(got["confirms"], 0, "no confirmation is offered for a tool whose override failed: {got}");
+    assert_eq!(got["registered"], json!(["write"]), "only the tool that registered is recorded: {got}");
 }

@@ -1252,49 +1252,111 @@ fn dispose_created_handle(file: fs::File) {
     }
 }
 
+/// Verifies that an opened handle still reaches the expected path (not a link target or another file that took the
+/// name). Undo compares this final path instead of the file identity so an atomic replacement with identical bytes is
+/// still undoable; the content hash is checked separately.
+fn verify_handle_at_path(file: &fs::File, target: &Path) -> Result<(), ChangeError> {
+    let actual = final_path_of_handle(file).ok_or(ChangeError::Apply)?;
+    let expected = normalize_lexical(target);
+    if path_key(&actual) != path_key(&expected) {
+        return Err(ChangeError::Apply);
+    }
+    Ok(())
+}
+
 fn restore_file_handle(
     target: &Path,
     bytes: &[u8],
     mode: Option<u32>,
-    expected_id: Option<FileIdentity>,
     expected_post_hash: Option<&str>,
 ) -> Result<(), ChangeError> {
     let Some(mut file) = open_existing_nofollow(target)? else {
         return Err(ChangeError::Apply);
     };
-    if let Some(id) = expected_id {
-        verify_identity(&file, Some(id))?;
-    }
+    verify_handle_at_path(&file, target)?;
     let mut current = Vec::new();
     file.read_to_end(&mut current).map_err(|_| ChangeError::Apply)?;
     if expected_post_hash.map(|h| sha256_hex(&current) == h) != Some(true) {
         return Err(ChangeError::Apply);
     }
-    file.set_len(0).map_err(|_| ChangeError::Apply)?;
-    file.seek(SeekFrom::Start(0)).map_err(|_| ChangeError::Apply)?;
-    file.write_all(bytes).map_err(|_| ChangeError::Apply)?;
-    #[cfg(unix)]
-    if let Some(mode) = mode {
-        file.set_permissions(fs::Permissions::from_mode(mode)).map_err(|_| ChangeError::Apply)?;
+    let current_mode = file.metadata().ok().and_then(|m| file_mode(&m));
+    drop(file);
+    let write_mode = mode.or(current_mode);
+
+    // Never truncate the file before the new bytes are safely on disk: write a private temporary file in the same folder,
+    // sync it and replace the original atomically. A full disk or a failed write leaves the original file untouched instead
+    // of half a file. The opened handle's final path was checked above so a swapped parent or link cannot redirect this.
+    let parent = target.parent().ok_or(ChangeError::Apply)?;
+    let name = target.file_name().ok_or(ChangeError::Apply)?;
+    let mut tmp_path: Option<PathBuf> = None;
+    let mut tmp_file: Option<fs::File> = None;
+    for attempt in 0..32u32 {
+        let candidate = parent.join(format!(".{}.plinth-undo-{}-{}.tmp", name.to_string_lossy(), std::process::id(), attempt));
+        let mut open = fs::OpenOptions::new();
+        open.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            open.mode(0o600);
+        }
+        match open.open(&candidate) {
+            Ok(file) => {
+                tmp_path = Some(candidate);
+                tmp_file = Some(file);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return Err(ChangeError::Apply),
+        }
     }
-    #[cfg(not(unix))]
-    let _ = mode;
-    file.sync_all().map_err(|_| ChangeError::Apply)?;
+    let (tmp_path, mut tmp_file) = match (tmp_path, tmp_file) {
+        (Some(path), Some(file)) => (path, file),
+        _ => return Err(ChangeError::Apply),
+    };
+    let written = (|| -> Result<(), ChangeError> {
+        if let Some(actual) = final_path_of_handle(&tmp_file) {
+            let same_parent = actual.parent().map(normalize_lexical) == Some(normalize_lexical(parent));
+            if !same_parent {
+                return Err(ChangeError::Apply);
+            }
+        }
+        tmp_file.write_all(bytes).map_err(|_| ChangeError::Apply)?;
+        #[cfg(unix)]
+        if let Some(mode) = write_mode {
+            tmp_file.set_permissions(fs::Permissions::from_mode(mode)).map_err(|_| ChangeError::Apply)?;
+        }
+        #[cfg(not(unix))]
+        let _ = write_mode;
+        tmp_file.sync_all().map_err(|_| ChangeError::Apply)?;
+        Ok(())
+    })();
+    drop(tmp_file);
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(ChangeError::Apply);
+    }
+    if fs::rename(&tmp_path, target).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(ChangeError::Apply);
+    }
     Ok(())
 }
 
 #[cfg(windows)]
-fn delete_verified_file(target: &Path, expected_id: Option<FileIdentity>) -> Result<(), ChangeError> {
+fn delete_verified_file(target: &Path, expected_post_hash: Option<&str>) -> Result<(), ChangeError> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::Storage::FileSystem::{FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO};
     let mut open = fs::OpenOptions::new();
     // GENERIC_READ | GENERIC_WRITE | DELETE
-    open.access_mode(0x0001_0000 | 0x8000_0000 | 0x4000_0000);
-    let file = open.open(target).map_err(|_| ChangeError::Apply)?;
-    if let Some(id) = expected_id {
-        verify_identity(&file, Some(id))?;
+    open.read(true).access_mode(0x0001_0000 | 0x8000_0000 | 0x4000_0000);
+    let mut file = open.open(target).map_err(|_| ChangeError::Apply)?;
+    verify_handle_at_path(&file, target)?;
+    let mut current = Vec::new();
+    file.read_to_end(&mut current).map_err(|_| ChangeError::Apply)?;
+    if expected_post_hash.map(|h| sha256_hex(&current) == h) != Some(true) {
+        return Err(ChangeError::Apply);
     }
     let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
     let ok = unsafe {
@@ -1313,12 +1375,15 @@ fn delete_verified_file(target: &Path, expected_id: Option<FileIdentity>) -> Res
 }
 
 #[cfg(not(windows))]
-fn delete_verified_file(target: &Path, expected_id: Option<FileIdentity>) -> Result<(), ChangeError> {
-    let Some(file) = open_existing_nofollow(target)? else {
+fn delete_verified_file(target: &Path, expected_post_hash: Option<&str>) -> Result<(), ChangeError> {
+    let Some(mut file) = open_existing_nofollow(target)? else {
         return Err(ChangeError::Apply);
     };
-    if let Some(id) = expected_id {
-        verify_identity(&file, Some(id))?;
+    verify_handle_at_path(&file, target)?;
+    let mut current = Vec::new();
+    file.read_to_end(&mut current).map_err(|_| ChangeError::Apply)?;
+    if expected_post_hash.map(|h| sha256_hex(&current) == h) != Some(true) {
+        return Err(ChangeError::Apply);
     }
     drop(file);
     fs::remove_file(target).map_err(|_| ChangeError::Apply)
@@ -2074,13 +2139,13 @@ impl Changes {
             let target = PathBuf::from(&last.resolved_path);
             let applied = if earliest.pre_present {
                 match pre_bytes {
-                    Some(bytes) => restore_file_handle(&target, &bytes, mode, last.post_identity, last.post_hash.as_deref()).map(|()| {
+                    Some(bytes) => restore_file_handle(&target, &bytes, mode, last.post_hash.as_deref()).map(|()| {
                         result.restored.push(display.clone());
                     }),
                     None => Err(ChangeError::Apply),
                 }
             } else {
-                delete_verified_file(&target, last.post_identity).map(|()| {
+                delete_verified_file(&target, last.post_hash.as_deref()).map(|()| {
                     result.deleted.push(display.clone());
                 })
             };
