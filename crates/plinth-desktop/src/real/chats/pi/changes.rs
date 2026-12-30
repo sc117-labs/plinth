@@ -84,6 +84,8 @@ pub(crate) struct FileChange {
     #[serde(default)]
     pub post_hash: Option<String>,
     #[serde(default)]
+    pub post_identity: Option<FileIdentity>,
+    #[serde(default)]
     pub state: ChangeState,
     #[serde(default)]
     pub diff: String,
@@ -180,6 +182,7 @@ pub(crate) enum ChangeError {
     Unsafe,
     Changed,
     Apply,
+    Encoding,
     Snapshot,
     TooLarge,
     InvalidInput,
@@ -193,6 +196,7 @@ impl ChangeError {
             ChangeError::Unsafe => "路径不安全或无法确认，未执行写入 / Unsafe or unverifiable path; nothing was written.",
             ChangeError::Changed => "确认后路径发生了变化，未执行写入 / The path changed after confirmation; nothing was written.",
             ChangeError::Apply => "写入或修改没有成功，文件未按请求改动 / The write or edit could not be applied; the file was not changed as requested.",
+            ChangeError::Encoding => "文件不是 UTF-8 文本，不能安全修改，未执行 / Not a UTF-8 text file; the edit was refused and nothing was written.",
             ChangeError::Snapshot => "无法保存原文件快照，未执行写入 / Could not save the original file snapshot; nothing was written.",
             ChangeError::TooLarge => "原文件超过快照总量上限，未执行写入 / The file exceeds the snapshot limit; nothing was written.",
             ChangeError::InvalidInput => "写入参数无效，未执行 / Invalid write input; nothing was executed.",
@@ -202,7 +206,8 @@ impl ChangeError {
 
 /// Identity of an open file object (not just its pathname): used to verify that the file the host opened for a
 /// brokered write/edit is still the same file it resolved and snapshotted.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(from = "String", into = "String")]
 pub(crate) struct FileIdentity {
     #[cfg(unix)]
     dev: u64,
@@ -212,6 +217,47 @@ pub(crate) struct FileIdentity {
     volume: u32,
     #[cfg(windows)]
     index: u64,
+}
+
+impl From<String> for FileIdentity {
+    fn from(s: String) -> Self {
+        let mut parts = s.split(':');
+        #[cfg(unix)]
+        {
+            let dev = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let ino = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            FileIdentity { dev, ino }
+        }
+        #[cfg(windows)]
+        {
+            let volume = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            let index = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+            FileIdentity { volume, index }
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = parts.next();
+            FileIdentity {}
+        }
+    }
+}
+
+impl From<FileIdentity> for String {
+    fn from(id: FileIdentity) -> Self {
+        #[cfg(unix)]
+        {
+            format!("{}:{}", id.dev, id.ino)
+        }
+        #[cfg(windows)]
+        {
+            format!("{}:{}", id.volume, id.index)
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = id;
+            String::new()
+        }
+    }
 }
 
 fn identity_of_file(file: &fs::File) -> Option<FileIdentity> {
@@ -237,6 +283,41 @@ fn identity_of_file(file: &fs::File) -> Option<FileIdentity> {
     #[cfg(not(any(unix, windows)))]
     {
         let _ = file;
+        None
+    }
+}
+
+/// The destination key remembered grants are bound to: the canonical workspace path plus the directory object identity, so
+/// replacing the workspace folder (even at the same path spelling) invalidates earlier "allow in this conversation".
+pub(crate) fn workspace_destination(workspace: &Path) -> String {
+    let canonical = strip_verbatim_path(fs::canonicalize(workspace).unwrap_or_else(|_| normalize_lexical(workspace)));
+    match identity_of_dir(&canonical) {
+        Some(id) => format!("pi|{}|{:?}", canonical.to_string_lossy(), id),
+        None => format!("pi|{}", canonical.to_string_lossy()),
+    }
+}
+
+fn identity_of_dir(path: &Path) -> Option<FileIdentity> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::metadata(path).ok()?;
+        if !meta.is_dir() {
+            return None;
+        }
+        Some(FileIdentity { dev: meta.dev(), ino: meta.ino() })
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut open = fs::OpenOptions::new();
+        open.access_mode(0x80).custom_flags(0x0200_0000);
+        let file = open.open(path).ok()?;
+        identity_of_file(&file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
         None
     }
 }
@@ -375,7 +456,7 @@ fn inside_workspace(workspace: &Path, resolved: &Path, extension_inside: Option<
     if workspace.to_string_lossy().starts_with("\\\\") || workspace.to_string_lossy().starts_with("//") {
         return Err(ChangeError::Unsafe);
     }
-    let canonical_ws = fs::canonicalize(workspace).unwrap_or_default();
+    let canonical_ws = strip_verbatim_path(fs::canonicalize(workspace).unwrap_or_default());
     let lexical_ws = if workspace.is_absolute() {
         normalize_lexical(workspace)
     } else {
@@ -550,12 +631,35 @@ pub(crate) fn capture_state(resolved: &Path, max_bytes: u64) -> Result<(bool, Op
     Ok((true, Some(hash), parent, Some(bytes)))
 }
 
+#[cfg(windows)]
+fn strip_verbatim(path: &str) -> String {
+    if let Some(rest) = path.strip_prefix("\\\\?\\UNC\\") {
+        format!("\\\\{}", rest)
+    } else if let Some(rest) = path.strip_prefix("\\\\?\\") {
+        rest.to_string()
+    } else {
+        path.to_string()
+    }
+}
+
+fn strip_verbatim_path(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = path.to_string_lossy();
+        return PathBuf::from(strip_verbatim(&s));
+    }
+    #[cfg(not(windows))]
+    {
+        path
+    }
+}
+
 fn canonical_parent_of(path: &Path) -> Option<PathBuf> {
     let mut cur = path.parent()?;
     let mut tail: Vec<std::ffi::OsString> = Vec::new();
     loop {
         if let Ok(canonical) = fs::canonicalize(cur) {
-            let mut out = canonical;
+            let mut out = strip_verbatim_path(canonical);
             for part in tail.iter().rev() {
                 out.push(part);
             }
@@ -616,11 +720,6 @@ fn open_existing_nofollow(path: &Path) -> Result<Option<fs::File>, ChangeError> 
     }
     let mut open = fs::OpenOptions::new();
     open.read(true).write(true);
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        open.custom_flags(0x0020_0000);
-    }
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -638,16 +737,65 @@ fn verify_identity(file: &fs::File, expected: Option<FileIdentity>) -> Result<()
     Ok(())
 }
 
+fn normalize_to_lf(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
+fn line_ending_at(content: &str, offset: usize) -> &'static str {
+    let bytes = content.as_bytes();
+    let offset = offset.min(bytes.len());
+    let after = content[offset..].find('\n').map(|p| offset + p);
+    let nl = after.or_else(|| content[..offset].rfind('\n'));
+    match nl {
+        Some(i) if i > 0 && bytes[i - 1] == b'\r' => "\r\n",
+        _ => "\n",
+    }
+}
+
+fn push_with_cr_seam(out: &mut Vec<u8>, ends_with_cr: &mut bool, part: &[u8]) {
+    if part.is_empty() {
+        return;
+    }
+    if *ends_with_cr && part[0] == b'\n' {
+        out.push(b'\n');
+    }
+    out.extend_from_slice(part);
+    *ends_with_cr = part[part.len() - 1] == b'\r';
+}
+
 fn apply_edit_bytes(raw: &[u8], input: &Value) -> Result<Vec<u8>, ChangeError> {
     let edits = parse_edits(input).ok_or(ChangeError::InvalidInput)?;
-    let original = String::from_utf8_lossy(raw).into_owned();
+    let raw_text = std::str::from_utf8(raw).map_err(|_| ChangeError::Encoding)?;
+    let original = raw_text;
     let (bom, text) = match original.strip_prefix('\u{FEFF}') {
         Some(rest) => ("\u{FEFF}", rest),
-        None => ("", original.as_str()),
+        None => ("", original),
     };
-    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    // Map every boundary of the LF-normalized text back to the original bytes, so untouched ranges keep their exact
+    // line endings (including a lone CR inside a line) while CRLF files stay CRLF.
+    let orig_bytes = text.as_bytes();
+    let mut norm_bytes: Vec<u8> = Vec::with_capacity(orig_bytes.len());
+    let mut map: Vec<usize> = Vec::with_capacity(orig_bytes.len() + 1);
+    let mut i = 0usize;
+    while i < orig_bytes.len() {
+        map.push(i);
+        if orig_bytes[i] == b'\r' && i + 1 < orig_bytes.len() && orig_bytes[i + 1] == b'\n' {
+            norm_bytes.push(b'\n');
+            i += 2;
+        } else if orig_bytes[i] == b'\r' {
+            norm_bytes.push(b'\n');
+            i += 1;
+        } else {
+            norm_bytes.push(orig_bytes[i]);
+            i += 1;
+        }
+    }
+    map.push(orig_bytes.len());
+    let normalized = String::from_utf8(norm_bytes).map_err(|_| ChangeError::Encoding)?;
     let mut replacements: Vec<(usize, usize, String)> = Vec::new();
     for (old, new) in &edits {
+        let old = normalize_to_lf(old);
+        let new = normalize_to_lf(new);
         if old.is_empty() {
             return Err(ChangeError::Apply);
         }
@@ -665,7 +813,7 @@ fn apply_edit_bytes(raw: &[u8], input: &Value) -> Result<Vec<u8>, ChangeError> {
             }
         }
         let start = found.ok_or(ChangeError::Apply)?;
-        replacements.push((start, start + old.len(), new.clone()));
+        replacements.push((start, start + old.len(), new));
     }
     replacements.sort_by_key(|r| r.0);
     for pair in replacements.windows(2) {
@@ -673,26 +821,23 @@ fn apply_edit_bytes(raw: &[u8], input: &Value) -> Result<Vec<u8>, ChangeError> {
             return Err(ChangeError::Apply);
         }
     }
-    let mut new_norm = String::with_capacity(normalized.len());
-    let mut cursor = 0usize;
+    let mut body: Vec<u8> = Vec::with_capacity(orig_bytes.len());
+    let mut ends_with_cr = false;
+    let mut orig_pos = 0usize;
     for (start, end, new) in &replacements {
-        new_norm.push_str(&normalized[cursor..*start]);
-        new_norm.push_str(new);
-        cursor = *end;
+        let o_start = map[*start];
+        let o_end = map[*end];
+        push_with_cr_seam(&mut body, &mut ends_with_cr, &orig_bytes[orig_pos..o_start]);
+        let ending = line_ending_at(text, o_start);
+        let replacement = if ending == "\n" { new.clone() } else { new.replace('\n', ending) };
+        push_with_cr_seam(&mut body, &mut ends_with_cr, replacement.as_bytes());
+        orig_pos = o_end;
     }
-    new_norm.push_str(&normalized[cursor..]);
-    let ending = if text.contains("\r\n") {
-        "\r\n"
-    } else if text.contains('\r') {
-        "\r"
-    } else {
-        "\n"
-    };
-    let body = if ending == "\n" { new_norm } else { new_norm.replace('\n', ending) };
-    let mut out = String::with_capacity(bom.len() + body.len());
-    out.push_str(bom);
-    out.push_str(&body);
-    Ok(out.into_bytes())
+    push_with_cr_seam(&mut body, &mut ends_with_cr, &orig_bytes[orig_pos..]);
+    let mut out = Vec::with_capacity(bom.len() + body.len());
+    out.extend_from_slice(bom.as_bytes());
+    out.extend_from_slice(&body);
+    Ok(out)
 }
 
 /// Applies a confirmed write/edit in the host itself (brokered mutation). The file is opened without following a final
@@ -732,7 +877,8 @@ pub(crate) fn apply_change(target: &TargetInfo, tool: &str, input: &Value) -> Re
                     #[cfg(windows)]
                     {
                         use std::os::windows::fs::OpenOptionsExt;
-                        open.custom_flags(0x0020_0000);
+                        // DELETE access lets a verified mismatch clean up through the created handle.
+                        open.access_mode(0x4000_0000 | 0x0001_0000);
                     }
                     #[cfg(target_os = "linux")]
                     {
@@ -744,6 +890,17 @@ pub(crate) fn apply_change(target: &TargetInfo, tool: &str, input: &Value) -> Re
                         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(ChangeError::Changed),
                         Err(_) => return Err(ChangeError::Apply),
                     };
+                    // Verify the created handle is really at the expected canonical path before writing any content; a
+                    // parent swapped between the check and creation is detected and the empty file is removed by handle.
+                    if let (Some(parent_canonical), Some(actual)) = (&target.parent_canonical, final_path_of_handle(&file)) {
+                        if let Some(name) = target.resolved.file_name() {
+                            let expected = parent_canonical.join(name);
+                            if path_key(&actual) != path_key(&expected) {
+                                dispose_created_handle(file);
+                                return Err(ChangeError::Changed);
+                            }
+                        }
+                    }
                     file.write_all(content.as_bytes()).map_err(|_| ChangeError::Apply)?;
                     file.sync_all().map_err(|_| ChangeError::Apply)?;
                     Ok(())
@@ -804,6 +961,58 @@ fn observe_path(path: &Path) -> Result<Option<String>, ()> {
         Some((hash, _)) => Ok(Some(hash)),
         None => Ok(None),
     }
+}
+
+fn harden_dir(path: &Path) {
+    #[cfg(unix)]
+    {
+        if fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()) {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+fn harden_file(path: &Path) {
+    #[cfg(unix)]
+    {
+        if fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink()) {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+}
+
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)?;
+    harden_dir(path);
+    Ok(())
+}
+
+fn create_private_file(path: &Path) -> std::io::Result<fs::File> {
+    let mut open = fs::OpenOptions::new();
+    open.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.mode(0o600);
+    }
+    let file = open.open(path)?;
+    harden_file(path);
+    Ok(file)
 }
 
 fn file_mode(meta: &fs::Metadata) -> Option<u32> {
@@ -981,37 +1190,144 @@ pub(crate) fn preview_edit(input: &Value) -> Result<(String, bool), ChangeError>
     Ok((cap_diff(parts.join("\n")), false))
 }
 
-fn write_atomic(path: &Path, bytes: &[u8], mode: Option<u32>) -> std::io::Result<()> {
-    let parent = path.parent().ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no parent"))?;
-    let stamp = now_ms();
-    let mut tmp = parent.join(format!(".plinth-undo-{}-{stamp}.tmp", std::process::id()));
-    let mut n = 0;
-    while tmp.exists() {
-        n += 1;
-        tmp = parent.join(format!(".plinth-undo-{}-{stamp}-{n}.tmp", std::process::id()));
-    }
-    let made = (|| {
-        let mut file = fs::File::create(&tmp)?;
-        #[cfg(unix)]
-        if let Some(mode) = mode {
-            file.set_permissions(fs::Permissions::from_mode(mode))?;
+fn final_path_of_handle(file: &fs::File) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::Storage::FileSystem::{GetFinalPathNameByHandleW, VOLUME_NAME_DOS};
+        let mut buf = vec![0u16; 32 * 1024];
+        let n = unsafe {
+            GetFinalPathNameByHandleW(
+                file.as_raw_handle() as HANDLE,
+                buf.as_mut_ptr(),
+                buf.len() as u32,
+                VOLUME_NAME_DOS,
+            )
+        };
+        if n == 0 || n as usize >= buf.len() {
+            return None;
         }
-        #[cfg(not(unix))]
-        let _ = mode;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp, path)
-    })();
-    if made.is_err() {
-        let _ = fs::remove_file(&tmp);
+        let s = String::from_utf16_lossy(&buf[..n as usize]);
+        return Some(normalize_lexical(Path::new(&strip_verbatim(&s))));
     }
-    made
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::io::AsRawFd;
+        let p = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()?;
+        Some(normalize_lexical(&p))
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = file;
+        None
+    }
+}
+
+fn dispose_created_handle(file: fs::File) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::Storage::FileSystem::{FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO};
+        let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+        unsafe {
+            SetFileInformationByHandle(
+                file.as_raw_handle() as HANDLE,
+                FileDispositionInfo,
+                &info as *const FILE_DISPOSITION_INFO as *const std::ffi::c_void,
+                std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+            );
+        }
+        drop(file);
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(actual) = final_path_of_handle(&file) {
+            drop(file);
+            let _ = fs::remove_file(actual);
+        } else {
+            drop(file);
+        }
+    }
+}
+
+fn restore_file_handle(
+    target: &Path,
+    bytes: &[u8],
+    mode: Option<u32>,
+    expected_id: Option<FileIdentity>,
+    expected_post_hash: Option<&str>,
+) -> Result<(), ChangeError> {
+    let Some(mut file) = open_existing_nofollow(target)? else {
+        return Err(ChangeError::Apply);
+    };
+    if let Some(id) = expected_id {
+        verify_identity(&file, Some(id))?;
+    }
+    let mut current = Vec::new();
+    file.read_to_end(&mut current).map_err(|_| ChangeError::Apply)?;
+    if expected_post_hash.map(|h| sha256_hex(&current) == h) != Some(true) {
+        return Err(ChangeError::Apply);
+    }
+    file.set_len(0).map_err(|_| ChangeError::Apply)?;
+    file.seek(SeekFrom::Start(0)).map_err(|_| ChangeError::Apply)?;
+    file.write_all(bytes).map_err(|_| ChangeError::Apply)?;
+    #[cfg(unix)]
+    if let Some(mode) = mode {
+        file.set_permissions(fs::Permissions::from_mode(mode)).map_err(|_| ChangeError::Apply)?;
+    }
+    #[cfg(not(unix))]
+    let _ = mode;
+    file.sync_all().map_err(|_| ChangeError::Apply)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn delete_verified_file(target: &Path, expected_id: Option<FileIdentity>) -> Result<(), ChangeError> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Storage::FileSystem::{FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO};
+    let mut open = fs::OpenOptions::new();
+    // GENERIC_READ | GENERIC_WRITE | DELETE
+    open.access_mode(0x0001_0000 | 0x8000_0000 | 0x4000_0000);
+    let file = open.open(target).map_err(|_| ChangeError::Apply)?;
+    if let Some(id) = expected_id {
+        verify_identity(&file, Some(id))?;
+    }
+    let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    let ok = unsafe {
+        SetFileInformationByHandle(
+            file.as_raw_handle() as HANDLE,
+            FileDispositionInfo,
+            &info as *const FILE_DISPOSITION_INFO as *const std::ffi::c_void,
+            std::mem::size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(ChangeError::Apply);
+    }
+    drop(file);
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn delete_verified_file(target: &Path, expected_id: Option<FileIdentity>) -> Result<(), ChangeError> {
+    let Some(file) = open_existing_nofollow(target)? else {
+        return Err(ChangeError::Apply);
+    };
+    if let Some(id) = expected_id {
+        verify_identity(&file, Some(id))?;
+    }
+    drop(file);
+    fs::remove_file(target).map_err(|_| ChangeError::Apply)
 }
 
 impl Changes {
     pub(crate) fn new(data_dir: &Path) -> Changes {
         let root = data_dir.join("pi-snapshots");
+        Self::harden_existing(&root);
         let mut index = Self::load_index(&root).unwrap_or_default();
         let mut max_id = index.next_id;
         for conv in index.conversations.values() {
@@ -1077,6 +1393,42 @@ impl Changes {
         }
     }
 
+    fn harden_existing(root: &Path) {
+        let Ok(meta) = fs::symlink_metadata(root) else { return };
+        if meta.file_type().is_symlink() {
+            return;
+        }
+        if meta.is_dir() {
+            harden_dir(root);
+        } else if meta.is_file() {
+            harden_file(root);
+            return;
+        } else {
+            return;
+        }
+        let Ok(dirs) = fs::read_dir(root) else { return };
+        for dir in dirs.flatten() {
+            let path = dir.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
+                harden_dir(&path);
+                if let Ok(files) = fs::read_dir(&path) {
+                    for file in files.flatten() {
+                        let p = file.path();
+                        if fs::symlink_metadata(&p).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink()) {
+                            harden_file(&p);
+                        }
+                    }
+                }
+            } else if meta.is_file() {
+                harden_file(&path);
+            }
+        }
+    }
+
     fn quarantine_index(root: &Path) {
         let path = root.join(INDEX);
         if fs::symlink_metadata(&path).is_err() {
@@ -1089,7 +1441,9 @@ impl Changes {
             n += 1;
             dest = root.join(format!("{INDEX}.bad-{stamp}-{n}"));
         }
-        let _ = fs::rename(&path, &dest);
+        if fs::rename(&path, &dest).is_ok() {
+            harden_file(&dest);
+        }
     }
 
     fn max_snapshot_file_id(root: &Path) -> u64 {
@@ -1118,11 +1472,11 @@ impl Changes {
         if self.fail_persist.swap(false, std::sync::atomic::Ordering::SeqCst) {
             return Err(());
         }
-        fs::create_dir_all(&self.root).map_err(|_| ())?;
+        create_private_dir(&self.root).map_err(|_| ())?;
         let text = serde_json::to_vec(index).map_err(|_| ())?;
         let tmp = self.root.join(format!("{INDEX}.tmp"));
         {
-            let mut file = fs::File::create(&tmp).map_err(|_| ())?;
+            let mut file = create_private_file(&tmp).map_err(|_| ())?;
             file.write_all(&text).map_err(|_| ())?;
             file.sync_all().map_err(|_| ())?;
         }
@@ -1130,6 +1484,7 @@ impl Changes {
             let _ = fs::remove_file(&tmp);
             return Err(());
         }
+        harden_file(&self.root.join(INDEX));
         Ok(())
     }
 
@@ -1253,13 +1608,13 @@ impl Changes {
         let store_file = if pre_present { Some(format!("{id}.bin")) } else { None };
         if let (Some(file), Some(bytes)) = (&store_file, &pre_bytes) {
             let dir = self.conv_dir(conversation);
-            if fs::create_dir_all(&dir).is_err() {
+            if create_private_dir(&dir).is_err() {
                 return Err(ChangeError::Snapshot);
             }
             let path = dir.join(file);
             let tmp = dir.join(format!("{file}.tmp"));
             let saved = (|| {
-                let mut f = fs::File::create(&tmp)?;
+                let mut f = create_private_file(&tmp)?;
                 f.write_all(bytes)?;
                 f.sync_all()?;
                 drop(f);
@@ -1269,6 +1624,7 @@ impl Changes {
                 let _ = fs::remove_file(&tmp);
                 return Err(ChangeError::Snapshot);
             }
+            harden_file(&path);
         }
         let change = FileChange {
             id,
@@ -1286,6 +1642,7 @@ impl Changes {
             store_file,
             post_present: None,
             post_hash: None,
+            post_identity: None,
             state: ChangeState::Prepared,
             diff: diff.clone(),
             created_at: now_ms(),
@@ -1337,6 +1694,7 @@ impl Changes {
             let path = PathBuf::from(&change.resolved_path);
             match observe_path(&path) {
                 Ok(hash) => {
+                    change.post_identity = hash.as_ref().and_then(|_| identity_of_path(&path));
                     change.post_present = Some(hash.is_some());
                     change.post_hash = hash;
                     change.state = ChangeState::Done;
@@ -1716,20 +2074,15 @@ impl Changes {
             let target = PathBuf::from(&last.resolved_path);
             let applied = if earliest.pre_present {
                 match pre_bytes {
-                    Some(bytes) => write_atomic(&target, &bytes, mode).map(|()| {
+                    Some(bytes) => restore_file_handle(&target, &bytes, mode, last.post_identity, last.post_hash.as_deref()).map(|()| {
                         result.restored.push(display.clone());
                     }),
-                    None => Err(std::io::Error::other("missing snapshot")),
+                    None => Err(ChangeError::Apply),
                 }
             } else {
-                match fs::remove_file(&target) {
-                    Ok(()) => {
-                        result.deleted.push(display.clone());
-                        Ok(())
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(e),
-                    Err(e) => Err(e),
-                }
+                delete_verified_file(&target, last.post_identity).map(|()| {
+                    result.deleted.push(display.clone());
+                })
             };
             if applied.is_ok() {
                 succeeded.push(path_group_key(&last.resolved_path));
@@ -2038,5 +2391,70 @@ mod tests {
         let entries: Vec<_> = fs::read_dir(root.join("3")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         assert_eq!(entries.len(), 1, "a new snapshot file was created for the new change");
         assert_ne!(entries[0], "1.bin");
+    }
+
+    #[test]
+    fn edit_refuses_non_utf8_files_and_keeps_every_byte() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("gbk.txt");
+        let gbk = b"old \xd6\xd0\xce\xc4\r\n".to_vec();
+        fs::write(&file, &gbk).unwrap();
+        let changes = Changes::new(dir.path());
+        let t = target(dir.path(), "gbk.txt");
+        let err = apply_change(&t, "edit", &json!({ "path": "gbk.txt", "edits": [{ "oldText": "old", "newText": "new" }] })).unwrap_err();
+        assert_eq!(err, ChangeError::Encoding);
+        assert_eq!(fs::read(&file).unwrap(), gbk, "GBK bytes are untouched when the edit is refused");
+        assert_eq!(changes.reply_view(ConversationId(1), MessageId(2)).undo_state, "none");
+    }
+
+    #[test]
+    fn edit_keeps_lone_cr_inside_an_lf_file_and_normalizes_crlf_inputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let lf_file = dir.path().join("lf.txt");
+        let lone = b"first\nkeep \r here\nlast\n".to_vec();
+        fs::write(&lf_file, &lone).unwrap();
+        let t_lf = target(dir.path(), "lf.txt");
+        apply_change(&t_lf, "edit", &json!({ "path": "lf.txt", "edits": [{ "oldText": "here", "newText": "HERE" }] })).unwrap();
+        assert_eq!(fs::read(&lf_file).unwrap(), b"first\nkeep \r HERE\nlast\n", "a lone CR is not a line ending and LF stays LF");
+        let crlf_file = dir.path().join("crlf.txt");
+        fs::write(&crlf_file, b"alpha\r\nold\r\nomega\r\n").unwrap();
+        let t_crlf = target(dir.path(), "crlf.txt");
+        apply_change(&t_crlf, "edit", &json!({ "path": "crlf.txt", "edits": [{ "oldText": "old\r\n", "newText": "new\r\nline\r\n" }] })).unwrap();
+        let after = fs::read(&crlf_file).unwrap();
+        assert_eq!(after, b"alpha\r\nnew\r\nline\r\nomega\r\n", "CRLF inputs are normalized once");
+        assert!(!after.windows(3).any(|w| w == b"\r\r\n"), "no doubled carriage returns");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_storage_is_private_and_repairs_existing_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        fs::write(&file, b"secret").unwrap();
+        let changes = Changes::new(dir.path());
+        let t = target(dir.path(), "a.txt");
+        changes.prepare(ConversationId(1), MessageId(2), 0, "call", "write", &t, false, "-secret\n+x").unwrap();
+        let root = dir.path().join("pi-snapshots");
+        let conv = root.join("1");
+        let bin = conv.join("1.bin");
+        let index = root.join("index.json");
+        for (path, want) in [(&root, 0o700), (&conv, 0o700)] {
+            assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o777, want, "private dir {path:?}");
+        }
+        for path in [&bin, &index] {
+            assert_eq!(fs::metadata(path).unwrap().permissions().mode() & 0o777, 0o600, "private file {path:?}");
+        }
+        // Simulate files created by the earlier version and reopen: permissions are repaired.
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&conv, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::set_permissions(&index, fs::Permissions::from_mode(0o644)).unwrap();
+        drop(changes);
+        let _ = Changes::new(dir.path());
+        assert_eq!(fs::metadata(&root).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(fs::metadata(&conv).unwrap().permissions().mode() & 0o777, 0o700);
+        assert_eq!(fs::metadata(&bin).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(fs::metadata(&index).unwrap().permissions().mode() & 0o777, 0o600);
     }
 }

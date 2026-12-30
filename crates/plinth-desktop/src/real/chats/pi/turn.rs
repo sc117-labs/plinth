@@ -146,7 +146,7 @@ async fn run(
         }
     };
     let (runtime, process, generation, workspace) = (prepared.runtime, prepared.process, prepared.generation, prepared.workspace);
-    let pi_destination = format!("pi|{}", workspace.to_string_lossy());
+    let pi_destination = changes::workspace_destination(&workspace);
     let confirm_timeout = app.chats.pi.confirm_timeout();
     let mut events = process.events.lock().await;
 
@@ -797,13 +797,20 @@ fn preview_change(workspace: &std::path::Path, tool: &str, input: &Value, payloa
     let inside = payload.get("inside").and_then(Value::as_bool);
     let lexical = payload.get("lexical").and_then(Value::as_str);
     let mut target = changes::resolve_target(workspace, raw, resolved, inside, lexical)?;
-    changes::record_preview_state(&mut target, max_bytes)?;
+    let original = changes::record_preview_state(&mut target, max_bytes)?;
     let (diff, new_file) = match tool {
         "write" => {
             let content = input.get("content").and_then(Value::as_str).ok_or(ChangeError::InvalidInput)?;
             changes::preview_write(&target.resolved, content, max_bytes)?
         }
-        "edit" => changes::preview_edit(input)?,
+        "edit" => {
+            if let Some(bytes) = original.as_deref() {
+                if std::str::from_utf8(bytes).is_err() {
+                    return Err(ChangeError::Encoding);
+                }
+            }
+            changes::preview_edit(input)?
+        }
         _ => return Err(ChangeError::InvalidInput),
     };
     Ok(ChangePreview { target, new_file, diff })

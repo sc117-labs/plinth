@@ -579,6 +579,9 @@ async fn real_pi_v1_12_write_edit_deny_outside_and_undo_with_fixed_model() {
     assert_eq!((&done["status"], &done["error"]), (&json!("done"), &Value::Null), "{done}");
     assert_eq!(std::fs::read_to_string(ws.join("edit.txt")).unwrap(), "line1\nNEW\nline3\n");
     let reply = rig.thread(id).await.pop().unwrap();
+    let edit_tool = &reply["tools"][0];
+    assert_eq!((edit_tool["tool"].as_str(), edit_tool["status"].as_str()), (Some("edit"), Some("done")), "the overridden edit tool ran and succeeded: {edit_tool}");
+    assert!(edit_tool["result"].as_str().unwrap_or("").contains("Successfully replaced"), "{edit_tool}");
     let reply_id = MessageId(reply["id"].as_i64().unwrap());
     let result = cmds::undo_pi_changes(&rig.app, cmds::UndoPiReq { id, reply: reply_id }).await.unwrap();
     assert_eq!(result["ok"], true, "{result}");

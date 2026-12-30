@@ -251,6 +251,7 @@ export default function plinthPiTools(pi) {
   const roots = [root, workspacePath];
 
   const block = (reason, terminate = true) => ({ block: true, reason, terminate });
+  let writesOverridden = false;
 
   pi.on("session_start", async (event, ctx) => reportContext(event, ctx));
   pi.on("before_agent_start", async (event, ctx) => reportContext(event, ctx));
@@ -259,6 +260,8 @@ export default function plinthPiTools(pi) {
   // confirm payload), after re-resolving the path and checking the opened file identity. These overrides keep Pi's
   // built-in tools from touching the file by pathname; their execute() only reports the result text.
   if (typeof pi.registerTool === "function") {
+    let overrodeWrite = false;
+    let overrodeEdit = false;
     const writeSchema = {
       type: "object",
       properties: {
@@ -288,34 +291,47 @@ export default function plinthPiTools(pi) {
       required: ["path", "edits"],
       additionalProperties: false,
     };
-    pi.registerTool({
-      name: "write",
-      label: "write",
-      description: "Write content to a file. Creates the file if it doesn't exist, overwrites if it does. Automatically creates parent directories.",
-      parameters: writeSchema,
-      async execute(_toolCallId, params) {
-        return { content: [{ type: "text", text: `Successfully wrote to ${params?.path ?? ""}` }] };
-      },
-    });
-    pi.registerTool({
-      name: "edit",
-      label: "edit",
-      description: "Edit a single file using exact text replacement. Every edits[].oldText must match a unique, non-overlapping region of the original file.",
-      parameters: editSchema,
-      async execute(_toolCallId, params) {
-        let count = 0;
-        if (Array.isArray(params?.edits)) count = params.edits.length;
-        else if (typeof params?.edits === "string") {
-          try {
-            const parsed = JSON.parse(params.edits);
-            count = Array.isArray(parsed) ? parsed.length : parsed ? 1 : 0;
-          } catch {
-            count = 0;
+    try {
+      pi.registerTool({
+        name: "write",
+        label: "write",
+        description: "Write content to a file. Creates the file if it doesn't exist, overwrites if it does. Automatically creates parent directories.",
+        parameters: writeSchema,
+        async execute(_toolCallId, params) {
+          return { content: [{ type: "text", text: `Successfully wrote to ${params?.path ?? ""}` }] };
+        },
+      });
+      overrodeWrite = true;
+    } catch {
+      overrodeWrite = false;
+    }
+    try {
+      pi.registerTool({
+        name: "edit",
+        label: "edit",
+        description: "Edit a single file using exact text replacement. Every edits[].oldText must match a unique, non-overlapping region of the original file.",
+        parameters: editSchema,
+        async execute(_toolCallId, params) {
+          let count = 0;
+          if (Array.isArray(params?.edits)) count = params.edits.length;
+          else if (typeof params?.edits === "string") {
+            try {
+              const parsed = JSON.parse(params.edits);
+              count = Array.isArray(parsed) ? parsed.length : parsed ? 1 : 0;
+            } catch {
+              count = 0;
+            }
           }
-        }
-        return { content: [{ type: "text", text: `Successfully replaced ${count} block(s) in ${params?.path ?? ""}` }] };
-      },
-    });
+          return { content: [{ type: "text", text: `Successfully replaced ${count} block(s) in ${params?.path ?? ""}` }] };
+        },
+      });
+      overrodeEdit = true;
+    } catch {
+      overrodeEdit = false;
+    }
+    // Only let the host perform the write when both built-in tools were really replaced; otherwise Pi's built-in tool
+    // would also touch the file.
+    writesOverridden = overrodeWrite && overrodeEdit;
   }
 
   function reportContext(event, ctx) {
@@ -403,7 +419,7 @@ export default function plinthPiTools(pi) {
         inside: pathInfo.inside,
         resolved: pathInfo.resolved,
         lexical: pathInfo.lexical,
-        hostWrites: true,
+        hostWrites: writesOverridden,
       };
       let confirmed = false;
       try {

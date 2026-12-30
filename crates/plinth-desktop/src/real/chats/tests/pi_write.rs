@@ -673,6 +673,91 @@ async fn host_brokered_write_and_edit_apply_and_undo_through_the_host() {
 }
 
 #[tokio::test]
+async fn edit_on_a_non_utf8_file_is_refused_before_the_dialog_and_keeps_the_bytes() {
+    let (mut rig, id, version, ws) = setup().await;
+    let file = ws.join("gbk.txt");
+    let gbk = b"old \xd6\xd0\xce\xc4\r\n".to_vec();
+    std::fs::write(&file, &gbk).unwrap();
+    let prompt = script(json!([
+        { "id": "e-gbk", "name": "edit", "arguments": { "path": "gbk.txt", "edits": [{ "oldText": "old", "newText": "new" }] }, "inside": true }
+    ]));
+    let t = rig.send(id, None, version, &prompt).await;
+    let request = t["request"].as_str().unwrap().to_string();
+    let mut saw_awaiting = false;
+    let done = loop {
+        let (name, v) = rig.event().await;
+        if name == "chat://tool" && v["id"] == request && v["call"]["status"] == "awaiting" {
+            saw_awaiting = true;
+        }
+        if name == "chat://delta" && v["id"] == request && v["done"] == true {
+            break v;
+        }
+    };
+    assert_eq!(done["status"], "done", "{done}");
+    assert!(!saw_awaiting, "a non-UTF-8 edit is refused without opening a confirm dialog");
+    assert_eq!(std::fs::read(&file).unwrap(), gbk, "the GBK bytes are untouched");
+    let thread = rig.thread(id).await;
+    let call = &thread.last().unwrap()["tools"][0];
+    assert_eq!(call["status"], "failed", "{call}");
+    assert!(call["result"].as_str().unwrap_or("").contains("UTF-8"), "{}", call["result"]);
+    rig.app.chats.close(Leaving::Quit).await;
+}
+
+#[tokio::test]
+async fn remembered_grant_is_invalidated_when_the_workspace_directory_is_replaced() {
+    let (mut rig, id, version, ws) = setup().await;
+    let file = ws.join("a.txt");
+    std::fs::write(&file, b"v0\n").unwrap();
+    let prompt = script(json!([
+        { "id": "w-grant", "name": "write", "arguments": { "path": "a.txt", "content": "v1\n" }, "inside": true }
+    ]));
+    let t = rig.send(id, None, version, &prompt).await;
+    let awaiting = wait_tool(&mut rig, "awaiting").await;
+    decide(&rig, id, t["request"].as_str().unwrap(), awaiting["call"]["seq"].as_i64().unwrap(), true, true).unwrap();
+    let done = rig.done(&t["request"]).await;
+    assert_eq!(done["status"], "done", "{done}");
+    assert_eq!(cmds::get(&rig.app, id).await.unwrap()["grants"], json!([{"server": "file", "tool": "write"}]));
+    let version = done["version"].as_i64().unwrap();
+
+    // Replace the workspace directory at the same path with a new directory (different directory identity).
+    // Stop the idle Pi child so Windows releases its cwd handle on the old folder first.
+    rig.app.chats.pi.stop_conversation_now(id);
+    let old_ws = ws.with_file_name("ws-write-old");
+    timeout(SOON, async {
+        loop {
+            if std::fs::rename(&ws, &old_ws).is_ok() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("the old workspace folder can be renamed once the idle Pi process is gone");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("a.txt"), b"v0\n").unwrap();
+    let t2 = rig.send(id, Some(t["reply"].as_i64().unwrap()), version, &prompt).await;
+    let request2 = t2["request"].as_str().unwrap().to_string();
+    let awaiting2 = timeout(Duration::from_secs(10), async {
+        loop {
+            let (name, v) = rig.event().await;
+            if name == "chat://tool" && v["id"] == request2 && v["call"]["status"] == "awaiting" {
+                return v;
+            }
+            if name == "chat://delta" && v["id"] == request2 && v["done"] == true {
+                panic!("the old workspace grant was reused after the workspace was replaced: {v}");
+            }
+        }
+    })
+    .await
+    .expect("a replaced workspace must ask again instead of reusing the remembered grant");
+    decide(&rig, id, t2["request"].as_str().unwrap(), awaiting2["call"]["seq"].as_i64().unwrap(), false, false).unwrap();
+    let done2 = rig.done(&t2["request"]).await;
+    assert_eq!(done2["status"], "done", "{done2}");
+    assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(), "v0\n");
+    rig.app.chats.close(Leaving::Quit).await;
+}
+
+#[tokio::test]
 async fn delete_then_undo_keeps_snapshots_until_purge_and_startup_cleans_orphans() {
     let mut rig = rig_with(|app| {
         app.instance.lock().unwrap().ctx = 8192;
