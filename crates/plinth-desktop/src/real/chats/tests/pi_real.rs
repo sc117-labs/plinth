@@ -639,6 +639,38 @@ async fn real_pi_v1_12_write_edit_deny_outside_and_undo_with_fixed_model() {
     let result = cmds::undo_pi_changes(&rig.app, cmds::UndoPiReq { id, reply: reply_id }).await.unwrap();
     assert_eq!(result["ok"], true, "{result}");
     assert_eq!(std::fs::read_to_string(&outside).unwrap(), "outside-old\n");
+
+    // 5. Confirm dialog stays open while the user (or another program) edits the target file: allowing must refuse and
+    // keep the external content, reporting why on the tool card.
+    let external = ws.join("external.txt");
+    std::fs::write(&external, b"before-external\n").unwrap();
+    let model = Server::new().await;
+    point_real_model(&rig, &model, "real-write-external").await;
+    let (id, version) = make_real_pi_conversation(&rig, &ws).await;
+    let args = json!({ "path": "external.txt", "content": "from pi\n" });
+    let task = tokio::spawn({
+        let args = args.clone();
+        async move {
+            answer_props(&model).await;
+            send_real_tool_call_named(&model, "write", &args, "call_real_external_change").await;
+        }
+    });
+    let t = rig.send(id, None, version, "Use the write tool to update external.txt.").await;
+    let awaiting = wait_real_tool(&mut rig, "awaiting").await;
+    let call = &awaiting["call"];
+    assert!(call["diff"].as_str().unwrap().contains("-before-external"), "{}", call["diff"]);
+    std::fs::write(&external, b"manual-external\n").unwrap();
+    let request = t["request"].as_str().unwrap().to_string();
+    cmds::decide(&rig.app, DecideReq { id, request, seq: call["seq"].as_i64().unwrap(), allow: true, remember: false }).unwrap();
+    let done = tokio::time::timeout(Duration::from_secs(120), rig.done(&t["request"])).await.expect("externally changed write settles");
+    task.await.unwrap();
+    assert_eq!(done["error"], Value::Null, "{done}");
+    assert_eq!(std::fs::read_to_string(&external).unwrap(), "manual-external\n", "the external content is kept, never overwritten");
+    let reply = rig.thread(id).await.pop().unwrap();
+    let tool = &reply["tools"][0];
+    assert_eq!(tool["status"], "failed", "{tool}");
+    assert!(tool["result"].as_str().unwrap_or("").contains("changed after confirmation"), "{}", tool["result"]);
+    assert!(reply["undo"].is_null(), "no undo record for the refused write: {reply}");
     rig.app.chats.close(Leaving::Quit).await;
 }
 

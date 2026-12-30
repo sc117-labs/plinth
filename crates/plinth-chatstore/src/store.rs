@@ -500,14 +500,14 @@ impl Inner {
         Ok(version)
     }
 
-    pub fn purge(&mut self, until: i64) -> Result<Purged> {
-        let mut done = self.write(|tx, _| {
+    pub fn purge(&mut self, until: i64) -> Result<(Purged, Vec<ConversationId>)> {
+        let (mut done, conversation_ids) = self.write(|tx, _| {
             let count = || tx.query_row("SELECT count(*) FROM messages", [], |r| r.get::<_, i64>(0));
             let ids = |sql: &str| -> rusqlite::Result<Vec<i64>> { tx.prepare(sql)?.query_map([until], |r| r.get(0))?.collect() };
             let messages = ids("SELECT top FROM deletions WHERE created_at <= ?1")?;
-            let conversations = ids("SELECT id FROM conversations WHERE deleted_at <= ?1")?;
-            if messages.is_empty() && conversations.is_empty() {
-                return Ok(Purged::default());
+            let conversation_ids = ids("SELECT id FROM conversations WHERE deleted_at <= ?1")?;
+            if messages.is_empty() && conversation_ids.is_empty() {
+                return Ok((Purged::default(), Vec::new()));
             }
             let before = count()?;
             for top in messages {
@@ -515,10 +515,10 @@ impl Inner {
                 tx.execute(&format!("{DOWN} DELETE FROM deletions WHERE top IN (SELECT id FROM down)"), [top])?;
                 tx.execute(&format!("{DOWN} DELETE FROM messages WHERE id IN (SELECT id FROM down)"), [top])?;
             }
-            for id in &conversations {
+            for id in &conversation_ids {
                 tx.execute("DELETE FROM conversations WHERE id = ?1", [id])?;
             }
-            Ok(Purged { conversations: conversations.len(), messages: (before - count()?) as usize, ..Default::default() })
+            Ok((Purged { conversations: conversation_ids.len(), messages: (before - count()?) as usize, ..Default::default() }, conversation_ids))
         })?;
         let purged = done.messages + done.conversations > 0;
         self.log_owed |= purged;
@@ -549,7 +549,7 @@ impl Inner {
                 self.log_owed
             );
         }
-        Ok(done)
+        Ok((done, conversation_ids.into_iter().map(ConversationId).collect()))
     }
 
     /// Copies the write-ahead log into the database and empties it, which takes the purged text out of it. Another program that

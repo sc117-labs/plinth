@@ -12,9 +12,9 @@ use plinth_chatstore::{now_ms, ConversationId, MessageId};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
@@ -178,6 +178,8 @@ pub(crate) struct Prepared {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ChangeError {
     Unsafe,
+    Changed,
+    Apply,
     Snapshot,
     TooLarge,
     InvalidInput,
@@ -189,6 +191,8 @@ impl ChangeError {
     pub fn message(self) -> &'static str {
         match self {
             ChangeError::Unsafe => "路径不安全或无法确认，未执行写入 / Unsafe or unverifiable path; nothing was written.",
+            ChangeError::Changed => "确认后路径发生了变化，未执行写入 / The path changed after confirmation; nothing was written.",
+            ChangeError::Apply => "写入或修改没有成功，文件未按请求改动 / The write or edit could not be applied; the file was not changed as requested.",
             ChangeError::Snapshot => "无法保存原文件快照，未执行写入 / Could not save the original file snapshot; nothing was written.",
             ChangeError::TooLarge => "原文件超过快照总量上限，未执行写入 / The file exceeds the snapshot limit; nothing was written.",
             ChangeError::InvalidInput => "写入参数无效，未执行 / Invalid write input; nothing was executed.",
@@ -196,11 +200,67 @@ impl ChangeError {
     }
 }
 
+/// Identity of an open file object (not just its pathname): used to verify that the file the host opened for a
+/// brokered write/edit is still the same file it resolved and snapshotted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FileIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(windows)]
+    volume: u32,
+    #[cfg(windows)]
+    index: u64,
+}
+
+fn identity_of_file(file: &fs::File) -> Option<FileIdentity> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let meta = file.metadata().ok()?;
+        Some(FileIdentity { dev: meta.dev(), ino: meta.ino() })
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Foundation::HANDLE;
+        use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) };
+        if ok == 0 {
+            return None;
+        }
+        let index = ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64;
+        Some(FileIdentity { volume: info.dwVolumeSerialNumber, index })
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        None
+    }
+}
+
+fn identity_of_path(path: &Path) -> Option<FileIdentity> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return None;
+    }
+    let file = fs::File::open(path).ok()?;
+    identity_of_file(&file)
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct TargetInfo {
     pub path: String,
     pub resolved: PathBuf,
     pub inside: bool,
+    pub lexical: PathBuf,
+    pub identity: Option<FileIdentity>,
+    /// State observed when the confirmation preview was made (existence, content hash, canonical parent directory).
+    pub pre_present: bool,
+    pub pre_hash: Option<String>,
+    pub parent_canonical: Option<PathBuf>,
 }
 
 struct State {
@@ -213,6 +273,8 @@ pub(crate) struct Changes {
     state: Mutex<State>,
     #[cfg(test)]
     max_bytes: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    fail_persist: std::sync::atomic::AtomicBool,
 }
 
 /// A path that is a UNC share or a device path is refused before anything on disk is touched.
@@ -263,7 +325,7 @@ fn is_inside_root(root: &Path, target: &Path) -> bool {
 /// Resolves the path of a write/edit for the host's snapshot step. The extension already resolved links and decided
 /// containment; the host checks the answer again, refuses UNC/device paths outright and never treats a path as inside
 /// unless its resolved target is inside the configured or canonical working folder.
-pub(crate) fn resolve_target(workspace: &Path, raw: &str, extension_resolved: Option<&str>, extension_inside: Option<bool>) -> Result<TargetInfo, ChangeError> {
+pub(crate) fn resolve_target(workspace: &Path, raw: &str, extension_resolved: Option<&str>, extension_inside: Option<bool>, extension_lexical: Option<&str>) -> Result<TargetInfo, ChangeError> {
     if raw.trim().is_empty() || raw.contains('\0') {
         return Err(ChangeError::InvalidInput);
     }
@@ -294,6 +356,22 @@ pub(crate) fn resolve_target(workspace: &Path, raw: &str, extension_resolved: Op
             resolved
         }
     };
+    let lexical = match extension_lexical.filter(|s| !s.is_empty() && Path::new(s).is_absolute()) {
+        Some(s) => {
+            if is_remote_or_device(s) {
+                return Err(ChangeError::Unsafe);
+            }
+            normalize_lexical(Path::new(s))
+        }
+        None => resolved.clone(),
+    };
+    let inside = inside_workspace(workspace, &resolved, extension_inside)?;
+    let path = resolved.to_string_lossy().into_owned();
+    let identity = identity_of_path(&resolved);
+    Ok(TargetInfo { path, resolved, inside, lexical, identity, pre_present: false, pre_hash: None, parent_canonical: None })
+}
+
+fn inside_workspace(workspace: &Path, resolved: &Path, extension_inside: Option<bool>) -> Result<bool, ChangeError> {
     if workspace.to_string_lossy().starts_with("\\\\") || workspace.to_string_lossy().starts_with("//") {
         return Err(ChangeError::Unsafe);
     }
@@ -303,10 +381,391 @@ pub(crate) fn resolve_target(workspace: &Path, raw: &str, extension_resolved: Op
     } else {
         std::env::current_dir().map(|c| normalize_lexical(&c.join(workspace))).unwrap_or_else(|_| workspace.to_path_buf())
     };
-    let inside = (is_inside_root(&lexical_ws, &resolved) || (!canonical_ws.as_os_str().is_empty() && is_inside_root(&canonical_ws, &resolved)))
+    let inside = (is_inside_root(&lexical_ws, resolved) || (!canonical_ws.as_os_str().is_empty() && is_inside_root(&canonical_ws, resolved)))
         && extension_inside != Some(false);
-    let path = resolved.to_string_lossy().into_owned();
-    Ok(TargetInfo { path, resolved, inside })
+    Ok(inside)
+}
+
+#[cfg(windows)]
+fn is_reparse_link(path: &Path, meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Storage::FileSystem::{FileAttributeTagInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_TAG_INFO};
+    let attrs = meta.file_attributes();
+    if attrs & 0x400 == 0 {
+        return false;
+    }
+    let mut open = fs::OpenOptions::new();
+    open.access_mode(0x80).custom_flags(0x0200_0000 | 0x0020_0000);
+    let Ok(file) = open.open(path) else { return true };
+    let mut info: FILE_ATTRIBUTE_TAG_INFO = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle() as HANDLE,
+            FileAttributeTagInfo,
+            &mut info as *mut FILE_ATTRIBUTE_TAG_INFO as *mut std::ffi::c_void,
+            std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return true;
+    }
+    let tag = info.ReparseTag;
+    let cloud = tag == 0x8000_0021 || (tag & 0xFFFF_0FFF) == 0x9000_001A;
+    !(tag & 0x2000_0000 == 0 && cloud)
+}
+
+fn is_link_meta(path: &Path, meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        return is_reparse_link(path, meta);
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        false
+    }
+}
+
+/// Resolves symlinks/junctions one component at a time without following a UNC/device target, mirroring the extension's
+/// gate. Used to re-check the path after confirmation and to verify handle identity before a host-brokered write.
+fn resolve_links_fresh(start: &Path) -> Result<PathBuf, ChangeError> {
+    let mut abs = normalize_lexical(start);
+    if is_remote_or_device(&abs.to_string_lossy()) {
+        return Err(ChangeError::Unsafe);
+    }
+    for _ in 0..80 {
+        let comps: Vec<Component> = abs.components().collect();
+        let mut i = 0;
+        let mut prefix = PathBuf::new();
+        while i < comps.len() && matches!(comps[i], Component::Prefix(_) | Component::RootDir) {
+            prefix.push(comps[i].as_os_str());
+            i += 1;
+        }
+        if prefix.as_os_str().is_empty() {
+            return Err(ChangeError::Unsafe);
+        }
+        let mut current = prefix;
+        let mut redirected: Option<PathBuf> = None;
+        for (j, comp) in comps[i..].iter().enumerate() {
+            match comp {
+                Component::CurDir => continue,
+                Component::ParentDir => {
+                    current.pop();
+                    continue;
+                }
+                Component::Prefix(_) | Component::RootDir => return Err(ChangeError::Unsafe),
+                Component::Normal(name) => {
+                    let next = current.join(name);
+                    if is_remote_or_device(&next.to_string_lossy()) {
+                        return Err(ChangeError::Unsafe);
+                    }
+                    let meta = match fs::symlink_metadata(&next) {
+                        Ok(m) => m,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            let mut tail = next;
+                            for rest in &comps[i + j + 1..] {
+                                match rest {
+                                    Component::CurDir => {}
+                                    Component::ParentDir => {
+                                        tail.pop();
+                                    }
+                                    other => tail.push(other.as_os_str()),
+                                }
+                            }
+                            let tail = normalize_lexical(&tail);
+                            if is_remote_or_device(&tail.to_string_lossy()) {
+                                return Err(ChangeError::Unsafe);
+                            }
+                            return Ok(tail);
+                        }
+                        Err(_) => return Err(ChangeError::Unsafe),
+                    };
+                    if is_link_meta(&next, &meta) {
+                        let link = fs::read_link(&next).map_err(|_| ChangeError::Unsafe)?;
+                        if is_remote_or_device(&link.to_string_lossy()) {
+                            return Err(ChangeError::Unsafe);
+                        }
+                        let mut joined = if link.is_absolute() { link } else { current.join(link) };
+                        for rest in &comps[i + j + 1..] {
+                            match rest {
+                                Component::CurDir => {}
+                                Component::ParentDir => {
+                                    joined.pop();
+                                }
+                                other => joined.push(other.as_os_str()),
+                            }
+                        }
+                        let joined = normalize_lexical(&joined);
+                        if is_remote_or_device(&joined.to_string_lossy()) {
+                            return Err(ChangeError::Unsafe);
+                        }
+                        redirected = Some(joined);
+                        break;
+                    }
+                    current = next;
+                }
+            }
+        }
+        match redirected {
+            Some(next) => {
+                if next == abs {
+                    return Ok(abs);
+                }
+                abs = next;
+            }
+            None => return Ok(normalize_lexical(&current)),
+        }
+    }
+    Err(ChangeError::Unsafe)
+}
+
+/// Re-resolves the path from its lexical spelling and checks it still points to the same resolved target and identity
+/// after the confirmation dialog. A parent directory swapped for a junction/symlink is refused here.
+/// Captures the preview-time state of a target: whether it exists, the hash of its bytes, and the canonical path of its
+/// parent directory (or nearest existing ancestor plus the missing tail). Rejects a file over the snapshot limit before
+/// reading its bytes.
+pub(crate) fn capture_state(resolved: &Path, max_bytes: u64) -> Result<(bool, Option<String>, Option<PathBuf>, Option<Vec<u8>>), ChangeError> {
+    let parent = canonical_parent_of(resolved);
+    let meta = match fs::symlink_metadata(resolved) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((false, None, parent, None)),
+        Err(_) => return Err(ChangeError::Snapshot),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(ChangeError::Unsafe);
+    }
+    if meta.len() > max_bytes {
+        return Err(ChangeError::TooLarge);
+    }
+    let bytes = fs::read(resolved).map_err(|_| ChangeError::Snapshot)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(ChangeError::TooLarge);
+    }
+    let hash = sha256_hex(&bytes);
+    Ok((true, Some(hash), parent, Some(bytes)))
+}
+
+fn canonical_parent_of(path: &Path) -> Option<PathBuf> {
+    let mut cur = path.parent()?;
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(canonical) = fs::canonicalize(cur) {
+            let mut out = canonical;
+            for part in tail.iter().rev() {
+                out.push(part);
+            }
+            return Some(normalize_lexical(&out));
+        }
+        tail.push(cur.file_name()?.to_os_string());
+        cur = cur.parent()?;
+    }
+}
+
+/// Sets the preview state on a freshly resolved target, rejecting an oversized file before any full read.
+pub(crate) fn record_preview_state(target: &mut TargetInfo, max_bytes: u64) -> Result<Option<Vec<u8>>, ChangeError> {
+    let (present, hash, parent, bytes) = capture_state(&target.resolved, max_bytes)?;
+    target.pre_present = present;
+    target.pre_hash = hash;
+    target.parent_canonical = parent;
+    Ok(bytes)
+}
+
+pub(crate) fn revalidate_target(workspace: &Path, target: &TargetInfo, max_bytes: u64) -> Result<TargetInfo, ChangeError> {
+    let lexical_str = target.lexical.to_string_lossy();
+    if lexical_str.contains('\0') || is_remote_or_device(&lexical_str) || !target.lexical.is_absolute() {
+        return Err(ChangeError::Unsafe);
+    }
+    let fresh = resolve_links_fresh(&target.lexical)?;
+    if path_key(&fresh) != path_key(&target.resolved) {
+        return Err(ChangeError::Changed);
+    }
+    let inside = inside_workspace(workspace, &fresh, None)?;
+    if inside != target.inside {
+        return Err(ChangeError::Changed);
+    }
+    let (pre_present, pre_hash, parent, _) = capture_state(&fresh, max_bytes)?;
+    if pre_present != target.pre_present || pre_hash != target.pre_hash || parent != target.parent_canonical {
+        return Err(ChangeError::Changed);
+    }
+    let identity = identity_of_path(&fresh);
+    Ok(TargetInfo {
+        path: target.path.clone(),
+        resolved: fresh,
+        inside,
+        lexical: target.lexical.clone(),
+        identity,
+        pre_present,
+        pre_hash,
+        parent_canonical: parent,
+    })
+}
+
+fn open_existing_nofollow(path: &Path) -> Result<Option<fs::File>, ChangeError> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(ChangeError::Apply),
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(ChangeError::Unsafe);
+    }
+    let mut open = fs::OpenOptions::new();
+    open.read(true).write(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        open.custom_flags(0x0020_0000);
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = open.open(path).map_err(|_| ChangeError::Apply)?;
+    Ok(Some(file))
+}
+
+fn verify_identity(file: &fs::File, expected: Option<FileIdentity>) -> Result<(), ChangeError> {
+    let actual = identity_of_file(file);
+    if expected.is_none() || actual != expected {
+        return Err(ChangeError::Changed);
+    }
+    Ok(())
+}
+
+fn apply_edit_bytes(raw: &[u8], input: &Value) -> Result<Vec<u8>, ChangeError> {
+    let edits = parse_edits(input).ok_or(ChangeError::InvalidInput)?;
+    let original = String::from_utf8_lossy(raw).into_owned();
+    let (bom, text) = match original.strip_prefix('\u{FEFF}') {
+        Some(rest) => ("\u{FEFF}", rest),
+        None => ("", original.as_str()),
+    };
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
+    for (old, new) in &edits {
+        if old.is_empty() {
+            return Err(ChangeError::Apply);
+        }
+        let mut found: Option<usize> = None;
+        let mut from = 0usize;
+        while let Some(pos) = normalized[from..].find(old.as_str()) {
+            let abs = from + pos;
+            if found.is_some() {
+                return Err(ChangeError::Apply);
+            }
+            found = Some(abs);
+            from = abs + old.len();
+            if from > normalized.len() {
+                break;
+            }
+        }
+        let start = found.ok_or(ChangeError::Apply)?;
+        replacements.push((start, start + old.len(), new.clone()));
+    }
+    replacements.sort_by_key(|r| r.0);
+    for pair in replacements.windows(2) {
+        if pair[0].1 > pair[1].0 {
+            return Err(ChangeError::Apply);
+        }
+    }
+    let mut new_norm = String::with_capacity(normalized.len());
+    let mut cursor = 0usize;
+    for (start, end, new) in &replacements {
+        new_norm.push_str(&normalized[cursor..*start]);
+        new_norm.push_str(new);
+        cursor = *end;
+    }
+    new_norm.push_str(&normalized[cursor..]);
+    let ending = if text.contains("\r\n") {
+        "\r\n"
+    } else if text.contains('\r') {
+        "\r"
+    } else {
+        "\n"
+    };
+    let body = if ending == "\n" { new_norm } else { new_norm.replace('\n', ending) };
+    let mut out = String::with_capacity(bom.len() + body.len());
+    out.push_str(bom);
+    out.push_str(&body);
+    Ok(out.into_bytes())
+}
+
+/// Applies a confirmed write/edit in the host itself (brokered mutation). The file is opened without following a final
+/// symlink and its open handle's identity is checked against the identity captured when the path was revalidated, so a
+/// parent directory swapped after confirmation cannot redirect the write to another file.
+pub(crate) fn apply_change(target: &TargetInfo, tool: &str, input: &Value) -> Result<(), ChangeError> {
+    let resolved_str = target.resolved.to_string_lossy();
+    if resolved_str.contains('\0') || is_remote_or_device(&resolved_str) || !target.resolved.is_absolute() {
+        return Err(ChangeError::Unsafe);
+    }
+    match tool {
+        "write" => {
+            let content = input.get("content").and_then(Value::as_str).ok_or(ChangeError::InvalidInput)?;
+            match open_existing_nofollow(&target.resolved)? {
+                Some(mut file) => {
+                    verify_identity(&file, target.identity)?;
+                    file.set_len(0).map_err(|_| ChangeError::Apply)?;
+                    file.seek(SeekFrom::Start(0)).map_err(|_| ChangeError::Apply)?;
+                    file.write_all(content.as_bytes()).map_err(|_| ChangeError::Apply)?;
+                    file.sync_all().map_err(|_| ChangeError::Apply)?;
+                    Ok(())
+                }
+                None => {
+                    if target.identity.is_some() {
+                        return Err(ChangeError::Changed);
+                    }
+                    let parent = target.resolved.parent().ok_or(ChangeError::Apply)?;
+                    if !parent.exists() {
+                        fs::create_dir_all(parent).map_err(|_| ChangeError::Apply)?;
+                    }
+                    let fresh_parent = resolve_links_fresh(parent)?;
+                    if path_key(&fresh_parent) != path_key(parent) {
+                        return Err(ChangeError::Changed);
+                    }
+                    let mut open = fs::OpenOptions::new();
+                    open.write(true).create_new(true);
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::fs::OpenOptionsExt;
+                        open.custom_flags(0x0020_0000);
+                    }
+                    #[cfg(target_os = "linux")]
+                    {
+                        use std::os::unix::fs::OpenOptionsExt;
+                        open.custom_flags(libc::O_NOFOLLOW);
+                    }
+                    let mut file = match open.open(&target.resolved) {
+                        Ok(f) => f,
+                        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(ChangeError::Changed),
+                        Err(_) => return Err(ChangeError::Apply),
+                    };
+                    file.write_all(content.as_bytes()).map_err(|_| ChangeError::Apply)?;
+                    file.sync_all().map_err(|_| ChangeError::Apply)?;
+                    Ok(())
+                }
+            }
+        }
+        "edit" => {
+            let Some(mut file) = open_existing_nofollow(&target.resolved)? else {
+                return Err(ChangeError::Apply);
+            };
+            verify_identity(&file, target.identity)?;
+            let mut raw = Vec::new();
+            file.read_to_end(&mut raw).map_err(|_| ChangeError::Apply)?;
+            let updated = apply_edit_bytes(&raw, input)?;
+            file.set_len(0).map_err(|_| ChangeError::Apply)?;
+            file.seek(SeekFrom::Start(0)).map_err(|_| ChangeError::Apply)?;
+            file.write_all(&updated).map_err(|_| ChangeError::Apply)?;
+            file.sync_all().map_err(|_| ChangeError::Apply)?;
+            Ok(())
+        }
+        _ => Err(ChangeError::InvalidInput),
+    }
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -359,39 +818,77 @@ fn file_mode(meta: &fs::Metadata) -> Option<u32> {
     }
 }
 
-fn read_original(path: &Path) -> Result<(Option<Vec<u8>>, Option<String>, Option<u32>), ChangeError> {
+const MAX_DIFF_BYTES: usize = 256 * 1024;
+
+fn cap_diff(text: String) -> String {
+    if text.len() <= MAX_DIFF_BYTES {
+        return text;
+    }
+    let mut end = MAX_DIFF_BYTES;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!(
+        "{}\n… [diff truncated: showing {end} of {} bytes; the full input is shown above / 差异过长已截断，完整输入见上方]",
+        &text[..end],
+        text.len()
+    )
+}
+
+fn read_original(path: &Path, max_bytes: u64, target: &TargetInfo) -> Result<(Option<Vec<u8>>, Option<String>, Option<u32>), ChangeError> {
+    let parent = canonical_parent_of(path);
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((None, None, None)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if target.pre_present || target.pre_hash.is_some() || parent != target.parent_canonical {
+                return Err(ChangeError::Changed);
+            }
+            return Ok((None, None, None));
+        }
         Err(_) => return Err(ChangeError::Snapshot),
     };
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(ChangeError::Snapshot);
     }
+    if meta.len() > max_bytes {
+        return Err(ChangeError::TooLarge);
+    }
     let mode = file_mode(&meta);
     let bytes = fs::read(path).map_err(|_| ChangeError::Snapshot)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(ChangeError::TooLarge);
+    }
     let hash = sha256_hex(&bytes);
+    if !target.pre_present || target.pre_hash.as_deref() != Some(hash.as_str()) || parent != target.parent_canonical {
+        return Err(ChangeError::Changed);
+    }
     Ok((Some(bytes), Some(hash), mode))
 }
 
 /// The confirmation preview of a `write`. Reads the current file (not a link target; links were resolved already) so the
-/// dialog can show the before/after lines and whether the file is new.
-pub(crate) fn preview_write(path: &Path, content: &str) -> Result<(String, bool), ChangeError> {
+/// dialog can show the before/after lines and whether the file is new. Oversized files are refused before reading.
+pub(crate) fn preview_write(path: &Path, content: &str, max_bytes: u64) -> Result<(String, bool), ChangeError> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((added_only(content), true)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((cap_diff(added_only(content)), true)),
         Err(_) => return Err(ChangeError::Snapshot),
     };
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(ChangeError::Unsafe);
     }
+    if meta.len() > max_bytes {
+        return Err(ChangeError::TooLarge);
+    }
     let bytes = fs::read(path).map_err(|_| ChangeError::Snapshot)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(ChangeError::TooLarge);
+    }
     match std::str::from_utf8(&bytes) {
-        Ok(text) => Ok((line_diff(text, content), false)),
+        Ok(text) => Ok((cap_diff(line_diff(text, content)), false)),
         Err(_) => {
             let mut diff = String::from("- [binary file]\n");
             diff.push_str(&added_only(content));
-            Ok((diff, false))
+            Ok((cap_diff(diff), false))
         }
     }
 }
@@ -481,7 +978,7 @@ pub(crate) fn preview_edit(input: &Value) -> Result<(String, bool), ChangeError>
             parts.push(" (empty change)".to_string());
         }
     }
-    Ok((parts.join("\n"), false))
+    Ok((cap_diff(parts.join("\n")), false))
 }
 
 fn write_atomic(path: &Path, bytes: &[u8], mode: Option<u32>) -> std::io::Result<()> {
@@ -520,18 +1017,20 @@ impl Changes {
         for conv in index.conversations.values() {
             for reply in conv.values() {
                 for change in &reply.changes {
-                    if change.id >= max_id {
-                        max_id = change.id.saturating_add(1);
-                    }
+                    max_id = max_id.max(change.id.saturating_add(1));
                 }
             }
         }
+        // Never hand out an id whose {id}.bin already exists (for example after a quarantined bad index).
+        max_id = max_id.max(Self::max_snapshot_file_id(&root).saturating_add(1)).max(1);
         index.next_id = max_id;
         let changes = Changes {
             root,
             state: Mutex::new(State { index, previews: HashMap::new() }),
             #[cfg(test)]
             max_bytes: std::sync::atomic::AtomicU64::new(DEFAULT_MAX_BYTES),
+            #[cfg(test)]
+            fail_persist: std::sync::atomic::AtomicBool::new(false),
         };
         changes.reconcile_all();
         changes
@@ -542,7 +1041,12 @@ impl Changes {
         self.max_bytes.store(bytes, std::sync::atomic::Ordering::SeqCst);
     }
 
-    fn max_bytes(&self) -> u64 {
+    #[cfg(test)]
+    pub(crate) fn fail_next_persist(&self) {
+        self.fail_persist.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub(crate) fn max_bytes(&self) -> u64 {
         #[cfg(test)]
         {
             self.max_bytes.load(std::sync::atomic::Ordering::SeqCst)
@@ -554,11 +1058,66 @@ impl Changes {
     }
 
     fn load_index(root: &Path) -> Option<Index> {
-        let bytes = fs::read(root.join(INDEX)).ok()?;
-        serde_json::from_slice::<Index>(&bytes).ok()
+        let path = root.join(INDEX);
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            Err(_) => {
+                Self::quarantine_index(root);
+                return None;
+            }
+        };
+        match serde_json::from_slice::<Index>(&bytes) {
+            Ok(index) => Some(index),
+            Err(_) => {
+                // Keep the unreadable index for diagnosis instead of overwriting it with a fresh one.
+                Self::quarantine_index(root);
+                None
+            }
+        }
+    }
+
+    fn quarantine_index(root: &Path) {
+        let path = root.join(INDEX);
+        if fs::symlink_metadata(&path).is_err() {
+            return;
+        }
+        let stamp = now_ms();
+        let mut dest = root.join(format!("{INDEX}.bad-{stamp}"));
+        let mut n = 0u32;
+        while dest.exists() {
+            n += 1;
+            dest = root.join(format!("{INDEX}.bad-{stamp}-{n}"));
+        }
+        let _ = fs::rename(&path, &dest);
+    }
+
+    fn max_snapshot_file_id(root: &Path) -> u64 {
+        let mut max = 0u64;
+        let Ok(dirs) = fs::read_dir(root) else { return 0 };
+        for dir in dirs.flatten() {
+            if !dir.file_type().is_ok_and(|t| t.is_dir()) {
+                continue;
+            }
+            let Ok(files) = fs::read_dir(dir.path()) else { continue };
+            for file in files.flatten() {
+                let name = file.file_name();
+                let Some(stem) = name.to_string_lossy().strip_suffix(".bin").map(str::to_string) else { continue };
+                if let Ok(id) = stem.parse::<u64>() {
+                    if id >= max {
+                        max = id.saturating_add(1);
+                    }
+                }
+            }
+        }
+        max
     }
 
     fn persist(&self, index: &Index) -> Result<(), ()> {
+        #[cfg(test)]
+        if self.fail_persist.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            return Err(());
+        }
         fs::create_dir_all(&self.root).map_err(|_| ())?;
         let text = serde_json::to_vec(index).map_err(|_| ())?;
         let tmp = self.root.join(format!("{INDEX}.tmp"));
@@ -628,10 +1187,11 @@ impl Changes {
         if target.path.is_empty() || target.path.contains('\0') || is_remote_or_device(&target.path) {
             return Err(ChangeError::Unsafe);
         }
-        let (pre_bytes, pre_hash, pre_mode) = read_original(&target.resolved)?;
+        let max = self.max_bytes();
+        let (pre_bytes, pre_hash, pre_mode) = read_original(&target.resolved, max, target)?;
         let pre_present = pre_bytes.is_some();
         let pre_size = pre_bytes.as_ref().map_or(0, |b| b.len() as u64);
-        let max = self.max_bytes();
+        let diff = cap_diff(diff.to_string());
         let own_size = pre_size.saturating_add(diff.len() as u64);
         if own_size > max {
             return Err(ChangeError::TooLarge);
@@ -727,7 +1287,7 @@ impl Changes {
             post_present: None,
             post_hash: None,
             state: ChangeState::Prepared,
-            diff: diff.to_string(),
+            diff: diff.clone(),
             created_at: now_ms(),
         };
         let rc = index
@@ -1039,7 +1599,8 @@ impl Changes {
         }
         // Effective files only: a write that left identical bytes needs no undo and no conflict check.
         let mut work: Vec<(&FileChange, &FileChange, Option<Vec<u8>>, Option<u32>, String)> = Vec::new();
-        for (_, group) in &groups {
+        let mut already: Vec<String> = Vec::new();
+        for (key, group) in &groups {
             if group.iter().all(|c| c.state == ChangeState::Undone) {
                 continue;
             }
@@ -1054,6 +1615,24 @@ impl Changes {
             }
             if group.iter().any(|c| c.state == ChangeState::Evicted) {
                 result.unavailable.push(earliest.path.clone());
+                continue;
+            }
+            // Check the target path itself (never a link, never a UNC/device path).
+            let target = PathBuf::from(&last.resolved_path);
+            if is_remote_or_device(&last.resolved_path) || !target.is_absolute() {
+                result.conflicts.push(last.path.clone());
+                continue;
+            }
+            let current = observe_path(&target);
+            // A previous undo may have restored some files before its index write failed or the app stopped. Those files
+            // already equal their original state: treat them as undone instead of reporting a conflict.
+            let at_original = match &current {
+                Ok(Some(hash)) => earliest.pre_present && earliest.pre_hash.as_deref() == Some(hash.as_str()),
+                Ok(None) => !earliest.pre_present,
+                Err(()) => false,
+            };
+            if at_original {
+                already.push(key.clone());
                 continue;
             }
             let pre_bytes = if earliest.pre_present {
@@ -1075,29 +1654,14 @@ impl Changes {
                 result.unavailable.push(earliest.path.clone());
                 continue;
             }
-            // Check the target path itself (never a link, never a UNC/device path) and its current hash.
-            let target = PathBuf::from(&last.resolved_path);
-            if is_remote_or_device(&last.resolved_path) || !target.is_absolute() {
+            let matches_post = match &current {
+                Ok(Some(hash)) => post_present && Some(hash) == last.post_hash.as_ref(),
+                Ok(None) => !post_present,
+                Err(()) => false,
+            };
+            if !matches_post {
                 result.conflicts.push(last.path.clone());
                 continue;
-            }
-            match observe_path(&target) {
-                Ok(Some(hash)) => {
-                    if post_present == false || Some(&hash) != last.post_hash.as_ref() {
-                        result.conflicts.push(last.path.clone());
-                        continue;
-                    }
-                }
-                Ok(None) => {
-                    if post_present {
-                        result.conflicts.push(last.path.clone());
-                        continue;
-                    }
-                }
-                Err(()) => {
-                    result.conflicts.push(last.path.clone());
-                    continue;
-                }
             }
             work.push((earliest, last, pre_bytes, earliest.pre_mode, last.path.clone()));
         }
@@ -1105,8 +1669,26 @@ impl Changes {
         result.unavailable.dedup();
         result.conflicts.sort();
         result.conflicts.dedup();
+        let persist_progress = |state: &mut State, keys: &[String], all: bool, reply_changes_undo: Option<String>| -> (bool, Vec<String>) {
+            let mut remove_after = Vec::new();
+            if let Some(reply_changes) = state.index.conversations.get_mut(&conversation.0).and_then(|r| r.get_mut(&reply.0)) {
+                remove_after = mark_undone(reply_changes, keys, all);
+                if let Some(undo_state) = reply_changes_undo {
+                    reply_changes.undo_state = Some(undo_state);
+                }
+                reply_changes.conflicts.clear();
+            }
+            let index = state.index.clone();
+            (self.persist(&index).is_ok(), remove_after)
+        };
         if !result.unavailable.is_empty() {
             result.reason = "unavailable".to_string();
+            if !already.is_empty() {
+                let (_, remove_after) = persist_progress(&mut state, &already, false, None);
+                for file in remove_after {
+                    let _ = fs::remove_file(self.store_path(conversation, &file));
+                }
+            }
             if let Some(reply_changes) = state.index.conversations.get_mut(&conversation.0).and_then(|r| r.get_mut(&reply.0)) {
                 if reply_changes.changes.iter().any(|c| c.state == ChangeState::Evicted) {
                     reply_changes.undo_state = None;
@@ -1117,16 +1699,19 @@ impl Changes {
         }
         if !result.conflicts.is_empty() {
             result.reason = "conflict".to_string();
+            let (_, remove_after) = persist_progress(&mut state, &already, false, Some("conflict".to_string()));
             if let Some(reply_changes) = state.index.conversations.get_mut(&conversation.0).and_then(|r| r.get_mut(&reply.0)) {
-                reply_changes.undo_state = Some("conflict".to_string());
                 reply_changes.conflicts = result.conflicts.clone();
             }
             let index = state.index.clone();
             let _ = self.persist(&index);
+            for file in remove_after {
+                let _ = fs::remove_file(self.store_path(conversation, &file));
+            }
             return result;
         }
 
-        let mut succeeded: Vec<String> = Vec::new();
+        let mut succeeded: Vec<String> = already.clone();
         for (earliest, last, pre_bytes, mode, display) in work {
             let target = PathBuf::from(&last.resolved_path);
             let applied = if earliest.pre_present {
@@ -1154,36 +1739,14 @@ impl Changes {
         }
 
         let all_ok = result.failed.is_empty();
-        let mut remove_after: Vec<String> = Vec::new();
-        if let Some(reply_changes) = state.index.conversations.get_mut(&conversation.0).and_then(|r| r.get_mut(&reply.0)) {
-            for change in &mut reply_changes.changes {
-                if change.state == ChangeState::Undone {
-                    continue;
-                }
-                let touched = all_ok || succeeded.iter().any(|key| *key == path_group_key(&change.resolved_path));
-                if touched {
-                    change.state = ChangeState::Undone;
-                    if let Some(file) = change.store_file.take() {
-                        remove_after.push(file);
-                    }
-                }
-            }
-            if all_ok {
-                reply_changes.undo_state = Some("undone".to_string());
-            } else {
-                reply_changes.undo_state = None;
-            }
-            reply_changes.conflicts.clear();
-        }
-        let index = state.index.clone();
-        let persisted = self.persist(&index);
+        let (persisted, remove_after) = persist_progress(&mut state, &succeeded, all_ok, if all_ok { Some("undone".to_string()) } else { None });
         drop(state);
-        if persisted.is_ok() {
+        if persisted {
             for file in remove_after {
                 let _ = fs::remove_file(self.store_path(conversation, &file));
             }
         }
-        if !all_ok || persisted.is_err() {
+        if !all_ok || !persisted {
             result.ok = false;
             result.reason = "failed".to_string();
             return result;
@@ -1191,6 +1754,36 @@ impl Changes {
         result.ok = true;
         result.reason = "ok".to_string();
         result
+    }
+
+    /// Removes snapshots of conversations that are no longer in the chat database at all (purged or gone). Called after
+    /// the store opens so a deleted conversation's originals do not linger past its undo window or across restarts.
+    pub(crate) fn retain_conversations(&self, keep: &[ConversationId]) {
+        let keep_ids: HashSet<i64> = keep.iter().map(|c| c.0).collect();
+        {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            let before = state.index.conversations.len();
+            state.index.conversations.retain(|cid, _| keep_ids.contains(cid));
+            state.previews.retain(|(cid, _, _), _| keep_ids.contains(cid));
+            if state.index.conversations.len() != before {
+                let index = state.index.clone();
+                let _ = self.persist(&index);
+            }
+        }
+        let Ok(entries) = fs::read_dir(&self.root) else { return };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Ok(cid) = name.to_string_lossy().parse::<i64>() else { continue };
+            if keep_ids.contains(&cid) {
+                continue;
+            }
+            let path = entry.path();
+            if fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()) {
+                let _ = fs::remove_dir_all(&path);
+            } else if fs::symlink_metadata(&path).is_ok() {
+                let _ = fs::remove_file(&path);
+            }
+        }
     }
 
     /// Deleting a conversation removes every original snapshot it holds.
@@ -1212,6 +1805,23 @@ impl Changes {
     }
 }
 
+fn mark_undone(reply_changes: &mut ReplyChanges, keys: &[String], all: bool) -> Vec<String> {
+    let mut remove_after = Vec::new();
+    for change in &mut reply_changes.changes {
+        if change.state == ChangeState::Undone {
+            continue;
+        }
+        let touched = all || keys.iter().any(|key| *key == path_group_key(&change.resolved_path));
+        if touched {
+            change.state = ChangeState::Undone;
+            if let Some(file) = change.store_file.take() {
+                remove_after.push(file);
+            }
+        }
+    }
+    remove_after
+}
+
 fn path_group_key(p: &str) -> String {
     #[cfg(windows)]
     {
@@ -1228,7 +1838,20 @@ mod tests {
     use super::*;
 
     fn target(dir: &Path, name: &str) -> TargetInfo {
-        TargetInfo { path: dir.join(name).to_string_lossy().into_owned(), resolved: dir.join(name), inside: true }
+        let resolved = dir.join(name);
+        let mut t = TargetInfo {
+            path: resolved.to_string_lossy().into_owned(),
+            resolved,
+            inside: true,
+            lexical: dir.join(name),
+            identity: None,
+            pre_present: false,
+            pre_hash: None,
+            parent_canonical: None,
+        };
+        record_preview_state(&mut t, u64::MAX).unwrap();
+        t.identity = identity_of_path(&t.resolved);
+        t
     }
 
     #[test]
@@ -1274,7 +1897,7 @@ mod tests {
         fs::create_dir_all(&ws).unwrap();
         let file = ws.join("notes.txt ");
         let resolved = file.to_string_lossy().into_owned();
-        let t = resolve_target(&ws, "notes.txt ", Some(&resolved), Some(true)).unwrap();
+        let t = resolve_target(&ws, "notes.txt ", Some(&resolved), Some(true), None).unwrap();
         assert!(t.path.ends_with("notes.txt "), "trailing space kept: {:?}", t.path);
         assert!(t.inside);
     }
@@ -1296,5 +1919,124 @@ mod tests {
         assert!(result.ok, "{result:?}");
         assert_eq!(fs::read(&file).unwrap(), b"#!/bin/sh\necho old\n");
         assert_eq!(fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o755, "executable permission restored");
+    }
+
+    #[test]
+    fn oversized_file_is_refused_before_reading_and_long_diffs_are_capped() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("big.txt");
+        fs::write(&file, vec![b'x'; 40]).unwrap();
+        assert_eq!(preview_write(&file, "y", 10).unwrap_err(), ChangeError::TooLarge);
+        let changes = Changes::new(dir.path());
+        changes.set_max_bytes(10);
+        let t = target(dir.path(), "big.txt");
+        let err = changes.prepare(ConversationId(1), MessageId(2), 0, "call", "write", &t, false, "-x").unwrap_err();
+        assert_eq!(err, ChangeError::TooLarge);
+        assert_eq!(fs::read(&file).unwrap().len(), 40, "the oversized file was not modified");
+        // A long diff is cut and says so instead of blocking the page with megabytes of text.
+        let new_file = dir.path().join("new.txt");
+        let huge = "line\n".repeat(80_000);
+        let (diff, is_new) = preview_write(&new_file, &huge, u64::MAX).unwrap();
+        assert!(is_new);
+        assert!(diff.len() < huge.len());
+        assert!(diff.contains("diff truncated"), "capped diff says it was truncated");
+    }
+
+    #[test]
+    fn undo_recovers_after_index_persist_failure_and_still_refuses_external_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        fs::write(&a, b"a0").unwrap();
+        fs::write(&b, b"b0").unwrap();
+        let changes = Changes::new(data);
+        let ta = target(dir.path(), "a.txt");
+        let tb = target(dir.path(), "b.txt");
+        changes.prepare(ConversationId(1), MessageId(2), 0, "ca", "write", &ta, false, "-a0\n+a1").unwrap();
+        changes.prepare(ConversationId(1), MessageId(2), 1, "cb", "write", &tb, false, "-b0\n+b1").unwrap();
+        fs::write(&a, b"a1").unwrap();
+        fs::write(&b, b"b1").unwrap();
+        changes.finish(ConversationId(1), MessageId(2), 0);
+        changes.finish(ConversationId(1), MessageId(2), 1);
+        changes.fail_next_persist();
+        let failed = changes.undo(ConversationId(1), MessageId(2));
+        assert!(!failed.ok, "index failure reports failed: {failed:?}");
+        assert_eq!(fs::read(&a).unwrap(), b"a0");
+        assert_eq!(fs::read(&b).unwrap(), b"b0");
+        assert_eq!(failed.restored.len(), 2, "successful restorations are still listed");
+        drop(changes);
+        // Reopening sees the files already restored; retry marks them undone instead of reporting conflicts.
+        let reopened = Changes::new(data);
+        let done = reopened.undo(ConversationId(1), MessageId(2));
+        assert!(done.ok, "retry after restart finishes: {done:?}");
+        assert_eq!(fs::read(&a).unwrap(), b"a0");
+        assert_eq!(fs::read(&b).unwrap(), b"b0");
+        assert_eq!(reopened.reply_view(ConversationId(1), MessageId(2)).undo_state, "undone");
+        drop(reopened);
+
+        // Same crash, then someone else changes one file before the retry: that file is refused as a conflict and not
+        // overwritten, while the already-restored file is recorded as undone.
+        let dir2 = tempfile::tempdir().unwrap();
+        let data2 = dir2.path();
+        let a = dir2.path().join("a.txt");
+        let b = dir2.path().join("b.txt");
+        fs::write(&a, b"a0").unwrap();
+        fs::write(&b, b"b0").unwrap();
+        let changes = Changes::new(data2);
+        let ta = target(dir2.path(), "a.txt");
+        let tb = target(dir2.path(), "b.txt");
+        changes.prepare(ConversationId(1), MessageId(2), 0, "ca", "write", &ta, false, "-a0\n+a1").unwrap();
+        changes.prepare(ConversationId(1), MessageId(2), 1, "cb", "write", &tb, false, "-b0\n+b1").unwrap();
+        fs::write(&a, b"a1").unwrap();
+        fs::write(&b, b"b1").unwrap();
+        changes.finish(ConversationId(1), MessageId(2), 0);
+        changes.finish(ConversationId(1), MessageId(2), 1);
+        changes.fail_next_persist();
+        assert!(!changes.undo(ConversationId(1), MessageId(2)).ok);
+        fs::write(&b, b"external").unwrap();
+        drop(changes);
+        let reopened = Changes::new(data2);
+        let conflict = reopened.undo(ConversationId(1), MessageId(2));
+        assert_eq!((conflict.ok, conflict.reason.as_str()), (false, "conflict"), "{conflict:?}");
+        assert!(conflict.conflicts.iter().any(|p| p.ends_with("b.txt")));
+        assert_eq!(fs::read(&a).unwrap(), b"a0", "already restored file stays restored");
+        assert_eq!(fs::read(&b).unwrap(), b"external", "externally changed file is never overwritten");
+        let view = reopened.reply_view(ConversationId(1), MessageId(2));
+        assert_eq!(view.undo_state, "conflict");
+        assert_eq!(view.files.len(), 1, "already-restored file is skipped: {view:?}");
+    }
+
+    #[test]
+    fn corrupt_index_is_quarantined_and_old_snapshot_files_are_kept_and_never_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        let a = dir.path().join("a.txt");
+        fs::write(&a, b"original-a").unwrap();
+        let changes = Changes::new(data);
+        let ta = target(dir.path(), "a.txt");
+        changes.prepare(ConversationId(1), MessageId(2), 0, "ca", "write", &ta, false, "-original-a\n+changed-a").unwrap();
+        fs::write(&a, b"changed-a").unwrap();
+        changes.finish(ConversationId(1), MessageId(2), 0);
+        drop(changes);
+        let root = data.join("pi-snapshots");
+        let old_bin = root.join("1").join("1.bin");
+        let old_bytes = fs::read(&old_bin).unwrap();
+        assert_eq!(old_bytes, b"original-a");
+        fs::write(root.join("index.json"), b"{ not json").unwrap();
+        let reopened = Changes::new(data);
+        let mut bad: Vec<_> = fs::read_dir(&root).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).filter(|n| n.starts_with("index.json.bad-")).collect();
+        bad.sort();
+        assert_eq!(bad.len(), 1, "the corrupt index is kept aside: {bad:?}");
+        assert_eq!(fs::read(root.join(&bad[0])).unwrap(), b"{ not json");
+        assert_eq!(fs::read(&old_bin).unwrap(), old_bytes, "old snapshot bytes stay untouched");
+        let b = dir.path().join("b.txt");
+        fs::write(&b, b"original-b").unwrap();
+        let tb = target(dir.path(), "b.txt");
+        reopened.prepare(ConversationId(3), MessageId(4), 0, "cb", "write", &tb, false, "-original-b\n+changed-b").unwrap();
+        assert_eq!(fs::read(&old_bin).unwrap(), old_bytes, "new snapshot does not overwrite the old {old_bin:?}");
+        let entries: Vec<_> = fs::read_dir(root.join("3")).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(entries.len(), 1, "a new snapshot file was created for the new change");
+        assert_ne!(entries[0], "1.bin");
     }
 }

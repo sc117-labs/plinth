@@ -195,6 +195,8 @@ async function onPrompt(cmd) {
           plinth: "plinth-pi", kind: "tool-confirm", toolCallId: c.id, toolName: c.name, input: c.arguments,
           ...(c.inside !== undefined ? { inside: c.inside } : {}),
           ...(c.resolved !== undefined ? { resolved: c.resolved } : {}),
+          ...(c.lexical !== undefined ? { lexical: c.lexical } : {}),
+          ...(c.hostWrites !== undefined ? { hostWrites: c.hostWrites } : {}),
         };
         const uiId = `ui-confirm-${c.id}`;
         send({ type: "extension_ui_request", id: uiId, method: "confirm", title: "plinth:tool-confirm", message: JSON.stringify(payload) });
@@ -211,10 +213,10 @@ async function onPrompt(cmd) {
         notifyHost({ kind: "tool-decision", toolCallId: c.id, action: "allow" });
       }
       const target = path.isAbsolute(c.arguments?.path || "") ? c.arguments.path : path.resolve(cwd, c.arguments?.path || "");
-      if (c.name === "write" && c.perform !== false) {
+      if (!c.hostWrites && c.name === "write" && c.perform !== false) {
         fs.mkdirSync(path.dirname(target), { recursive: true });
         fs.writeFileSync(target, c.arguments.content);
-      } else if (c.name === "edit" && c.perform !== false) {
+      } else if (!c.hostWrites && c.name === "edit" && c.perform !== false) {
         let content = fs.readFileSync(target, "utf8");
         for (const edit of (c.arguments.edits || [])) content = content.replace(edit.oldText, edit.newText);
         fs.writeFileSync(target, content);

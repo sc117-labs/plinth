@@ -422,7 +422,20 @@ impl ChatStore {
     /// uses any more. For an undo time of ten seconds, call it with `now_ms() - 10_000`. Right after an upgrade the copy from
     /// before still holds the text, until the next start removes that copy.
     pub fn purge_deleted(&self, until: i64) -> Result<Purged> {
+        self.lock().purge(until).map(|(purged, _)| purged)
+    }
+
+    /// The same, also returning the conversations that were really removed so a caller can clean their sidecar files.
+    pub fn purge_deleted_collect(&self, until: i64) -> Result<(Purged, Vec<ConversationId>)> {
         self.lock().purge(until)
+    }
+
+    /// Every conversation that still exists in the database, including deleted ones waiting for their undo window to end.
+    pub fn conversation_ids(&self) -> Result<Vec<ConversationId>> {
+        let inner = self.lock();
+        let mut st = inner.conn.prepare("SELECT id FROM conversations ORDER BY id")?;
+        let list = st.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<Vec<ConversationId>>>()?;
+        Ok(list)
     }
 }
 

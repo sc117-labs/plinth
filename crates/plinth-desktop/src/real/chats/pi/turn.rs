@@ -332,11 +332,16 @@ async fn run(
                         continue;
                     }
                     let is_change = tool_name == "write" || tool_name == "edit";
+                    let host_writes = payload["hostWrites"].as_bool().unwrap_or(false);
                     let mut remember_allowed = true;
-                    let mut previewed: Option<(TargetInfo, String, bool)> = None;
+                    let mut previewed: Option<(TargetInfo, String, bool, bool)> = None;
                     if is_change {
                         let allowed = tools.iter().any(|t| t == &tool_name);
-                        let built = if allowed { preview_change(&workspace, &tool_name, &input, &payload) } else { Err(ChangeError::InvalidInput) };
+                        let built = if allowed {
+                            preview_change(&workspace, &tool_name, &input, &payload, changes.max_bytes())
+                        } else {
+                            Err(ChangeError::InvalidInput)
+                        };
                         match built {
                             Ok(p) => {
                                 let preview = Preview {
@@ -350,7 +355,7 @@ async fn run(
                                 };
                                 changes.set_preview(conversation, reply, preview);
                                 remember_allowed = p.target.inside;
-                                previewed = Some((p.target, p.diff, p.new_file));
+                                previewed = Some((p.target, p.diff, p.new_file, host_writes));
                             }
                             Err(e) => {
                                 let reason = e.message().to_string();
@@ -362,9 +367,9 @@ async fn run(
                     }
                     let auto_allowed = app.chats.granted(conversation, &row.server, &row.tool, &pi_destination) && (!is_change || remember_allowed);
                     if auto_allowed {
-                        if let Some((target, diff, new_file)) = previewed.clone() {
-                            match changes.prepare(conversation, reply, row.seq, &row.call_id, &tool_name, &target, new_file, &diff) {
-                                Ok(prep) => emit_evicted(&page, &prep.evicted),
+                        if let Some((target, diff, new_file, host_writes)) = previewed.clone() {
+                            match allow_change(changes, conversation, reply, &row, &tool_name, &input, &workspace, &target, new_file, &diff, host_writes) {
+                                Ok(evicted) => emit_evicted(&page, &evicted),
                                 Err(e) => {
                                     let reason = e.message().to_string();
                                     fail_change(changes, &store, &page, &request, conversation, reply, &mut row, &mut tool_rows, &key, &mut custom_fail, reason).await;
@@ -406,10 +411,10 @@ async fn run(
                     app.chats.drop_decision(&request, row.seq);
                     match outcome {
                         ConfirmWait::Answer(Some(Decision { allow: true, remember })) => {
-                            if let Some((target, diff, new_file)) = previewed.clone() {
-                                match changes.prepare(conversation, reply, row.seq, &row.call_id, &tool_name, &target, new_file, &diff) {
-                                    Ok(prep) => {
-                                        emit_evicted(&page, &prep.evicted);
+                            if let Some((target, diff, new_file, host_writes)) = previewed.clone() {
+                                match allow_change(changes, conversation, reply, &row, &tool_name, &input, &workspace, &target, new_file, &diff, host_writes) {
+                                    Ok(evicted) => {
+                                        emit_evicted(&page, &evicted);
                                         if remember {
                                             app.chats.remember_grant(conversation, &row.server, &row.tool, &pi_destination);
                                         }
@@ -786,20 +791,49 @@ struct ChangePreview {
 }
 
 /// Resolves and previews a write/edit for the confirmation dialog before anything is saved or allowed.
-fn preview_change(workspace: &std::path::Path, tool: &str, input: &Value, payload: &Value) -> Result<ChangePreview, ChangeError> {
+fn preview_change(workspace: &std::path::Path, tool: &str, input: &Value, payload: &Value, max_bytes: u64) -> Result<ChangePreview, ChangeError> {
     let raw = input.get("path").and_then(Value::as_str).ok_or(ChangeError::InvalidInput)?;
     let resolved = payload.get("resolved").and_then(Value::as_str);
     let inside = payload.get("inside").and_then(Value::as_bool);
-    let target = changes::resolve_target(workspace, raw, resolved, inside)?;
+    let lexical = payload.get("lexical").and_then(Value::as_str);
+    let mut target = changes::resolve_target(workspace, raw, resolved, inside, lexical)?;
+    changes::record_preview_state(&mut target, max_bytes)?;
     let (diff, new_file) = match tool {
         "write" => {
             let content = input.get("content").and_then(Value::as_str).ok_or(ChangeError::InvalidInput)?;
-            changes::preview_write(&target.resolved, content)?
+            changes::preview_write(&target.resolved, content, max_bytes)?
         }
         "edit" => changes::preview_edit(input)?,
         _ => return Err(ChangeError::InvalidInput),
     };
     Ok(ChangePreview { target, new_file, diff })
+}
+
+/// Re-checks the previewed target against the filesystem right before a write/edit is allowed, then saves the original
+/// snapshot and (for the overridden write/edit tools) performs the mutation in the host itself.
+#[allow(clippy::too_many_arguments)]
+fn allow_change(
+    changes: &changes::Changes,
+    conversation: ConversationId,
+    reply: MessageId,
+    row: &ToolCall,
+    tool: &str,
+    input: &Value,
+    workspace: &std::path::Path,
+    target: &TargetInfo,
+    new_file: bool,
+    diff: &str,
+    host_writes: bool,
+) -> Result<Vec<changes::EvictedNotice>, ChangeError> {
+    let fresh = changes::revalidate_target(workspace, target, changes.max_bytes())?;
+    let prep = changes.prepare(conversation, reply, row.seq, &row.call_id, tool, &fresh, new_file, diff)?;
+    if host_writes {
+        if let Err(e) = changes::apply_change(&fresh, tool, input) {
+            changes.finish(conversation, reply, row.seq);
+            return Err(e);
+        }
+    }
+    Ok(prep.evicted)
 }
 
 fn emit_evicted(page: &Page, notices: &[changes::EvictedNotice]) {

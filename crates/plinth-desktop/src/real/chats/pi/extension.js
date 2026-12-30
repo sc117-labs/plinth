@@ -255,6 +255,69 @@ export default function plinthPiTools(pi) {
   pi.on("session_start", async (event, ctx) => reportContext(event, ctx));
   pi.on("before_agent_start", async (event, ctx) => reportContext(event, ctx));
 
+  // The host snapshots and then performs the actual write/edit itself when the gate allows the call (hostWrites in the
+  // confirm payload), after re-resolving the path and checking the opened file identity. These overrides keep Pi's
+  // built-in tools from touching the file by pathname; their execute() only reports the result text.
+  if (typeof pi.registerTool === "function") {
+    const writeSchema = {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "Path to the file to write (relative or absolute)" },
+        content: { type: "string", description: "Content to write to the file" },
+      },
+      required: ["path", "content"],
+      additionalProperties: false,
+    };
+    const editSchema = {
+      type: "object",
+      properties: {
+        path: { type: "string", description: "Path to the file to edit (relative or absolute)" },
+        edits: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              oldText: { type: "string", description: "Exact text for one targeted replacement" },
+              newText: { type: "string", description: "Replacement text for this targeted edit" },
+            },
+            required: ["oldText", "newText"],
+            additionalProperties: false,
+          },
+        },
+      },
+      required: ["path", "edits"],
+      additionalProperties: false,
+    };
+    pi.registerTool({
+      name: "write",
+      label: "write",
+      description: "Write content to a file. Creates the file if it doesn't exist, overwrites if it does. Automatically creates parent directories.",
+      parameters: writeSchema,
+      async execute(_toolCallId, params) {
+        return { content: [{ type: "text", text: `Successfully wrote to ${params?.path ?? ""}` }] };
+      },
+    });
+    pi.registerTool({
+      name: "edit",
+      label: "edit",
+      description: "Edit a single file using exact text replacement. Every edits[].oldText must match a unique, non-overlapping region of the original file.",
+      parameters: editSchema,
+      async execute(_toolCallId, params) {
+        let count = 0;
+        if (Array.isArray(params?.edits)) count = params.edits.length;
+        else if (typeof params?.edits === "string") {
+          try {
+            const parsed = JSON.parse(params.edits);
+            count = Array.isArray(parsed) ? parsed.length : parsed ? 1 : 0;
+          } catch {
+            count = 0;
+          }
+        }
+        return { content: [{ type: "text", text: `Successfully replaced ${count} block(s) in ${params?.path ?? ""}` }] };
+      },
+    });
+  }
+
   function reportContext(event, ctx) {
     try {
       const options = event?.systemPromptOptions ?? (typeof ctx.getSystemPromptOptions === "function" ? ctx.getSystemPromptOptions() : null);
@@ -270,33 +333,34 @@ export default function plinthPiTools(pi) {
   // Mirrors Pi's path resolution for this tool: write uses the path as written; read/ls/edit try the spellings Pi tries.
   function evaluatePath(name, rawPath, cwd, roots) {
     if ((isNetworkOrDevicePath(rawPath) && !networkInsideAny(roots, rawPath)) || isRemoteFileUrl(rawPath)) {
-      return { remote: true, inside: false, resolved: rawPath };
+      return { remote: true, inside: false, resolved: rawPath, lexical: rawPath };
     }
     let absolutePath;
     if (name === "write") {
       try {
         absolutePath = resolveToCwd(rawPath, cwd);
       } catch {
-        return { remote: false, inside: false, resolved: rawPath };
+        return { remote: false, inside: false, resolved: rawPath, lexical: rawPath };
       }
       if ((isNetworkOrDevicePath(absolutePath) && !insideAny(roots, absolutePath)) || isRemoteFileUrl(absolutePath)) {
-        return { remote: true, inside: false, resolved: absolutePath };
+        return { remote: true, inside: false, resolved: absolutePath, lexical: absolutePath };
       }
     } else {
       const candidates = readCandidates(rawPath, cwd);
       const first = candidates[0];
-      if (!first) return { remote: false, inside: false, resolved: rawPath };
+      if (!first) return { remote: false, inside: false, resolved: rawPath, lexical: rawPath };
       if (isNetworkOrDevicePath(first.absolutePath) && !insideAny(roots, first.absolutePath)) {
-        return { remote: true, inside: false, resolved: first.absolutePath };
-      }      const candidate = chosenCandidate(candidates);
+        return { remote: true, inside: false, resolved: first.absolutePath, lexical: first.absolutePath };
+      }
+      const candidate = chosenCandidate(candidates);
       absolutePath = (candidate ?? first).absolutePath;
     }
     try {
       const resolved = resolveLinksWithin(absolutePath, roots);
-      if (resolved.remote) return { remote: true, inside: false, resolved: resolved.path };
-      return { remote: false, inside: insideAny(roots, resolved.path), resolved: resolved.path };
+      if (resolved.remote) return { remote: true, inside: false, resolved: resolved.path, lexical: absolutePath };
+      return { remote: false, inside: insideAny(roots, resolved.path), resolved: resolved.path, lexical: absolutePath };
     } catch {
-      return { remote: false, inside: false, resolved: absolutePath };
+      return { remote: false, inside: false, resolved: absolutePath, lexical: absolutePath };
     }
   }
 
@@ -316,11 +380,11 @@ export default function plinthPiTools(pi) {
       return block(reason);
     }
     const cwd = config.workspace || process.cwd();
-    let pathInfo = { remote: false, inside: false, resolved: rawPath };
+    let pathInfo = { remote: false, inside: false, resolved: rawPath, lexical: rawPath };
     try {
       pathInfo = evaluatePath(name, rawPath, cwd, roots);
     } catch {
-      pathInfo = { remote: false, inside: false, resolved: rawPath };
+      pathInfo = { remote: false, inside: false, resolved: rawPath, lexical: rawPath };
     }
     if (name === "write" || name === "edit") {
       if (pathInfo.remote) {
@@ -338,6 +402,8 @@ export default function plinthPiTools(pi) {
         input,
         inside: pathInfo.inside,
         resolved: pathInfo.resolved,
+        lexical: pathInfo.lexical,
+        hostWrites: true,
       };
       let confirmed = false;
       try {

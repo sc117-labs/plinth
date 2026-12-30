@@ -457,7 +457,6 @@ pub(super) async fn delete(app: &App, id: ConversationId) -> Result<Value, Coded
     ask(&store, move |s| s.delete_conversation(id)).await?;
     app.chats.stop_conversation(id);
     app.chats.forget_all_grants(id);
-    app.chats.changes.delete_conversation(id);
     app.chats.purge_later(&store);
     Ok(json!({ "undo_ms": app.chats.undo.as_millis() as u64 }))
 }
