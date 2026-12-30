@@ -194,6 +194,7 @@ async function onPrompt(cmd) {
         const payload = {
           plinth: "plinth-pi", kind: "tool-confirm", toolCallId: c.id, toolName: c.name, input: c.arguments,
           ...(c.inside !== undefined ? { inside: c.inside } : {}),
+          ...(c.remote !== undefined ? { remote: c.remote } : {}),
           ...(c.resolved !== undefined ? { resolved: c.resolved } : {}),
           ...(c.lexical !== undefined ? { lexical: c.lexical } : {}),
           ...(c.hostWrites !== undefined ? { hostWrites: c.hostWrites } : {}),

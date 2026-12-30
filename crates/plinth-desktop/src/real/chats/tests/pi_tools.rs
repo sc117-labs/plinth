@@ -53,6 +53,23 @@ fn decide(rig: &Rig, id: ConversationId, request: &str, seq: i64, allow: bool, r
     cmds::decide(&rig.app, DecideReq { id, request: request.to_string(), seq, allow, remember }).map(|_| ())
 }
 
+fn read_confirm_script(id: &str, path: &str, remote: bool) -> String {
+    format!(
+        "SCRIPT {}",
+        json!({
+            "calls": [{
+                "id": id,
+                "name": "read",
+                "arguments": { "path": path },
+                "confirm": true,
+                "remote": remote,
+                "result": "read-ok"
+            }],
+            "final": "script-done"
+        })
+    )
+}
+
 #[test]
 fn the_embedded_extension_allows_inside_reads_and_asks_for_outside_paths_and_links() {
     let dir = tempfile::tempdir().unwrap();
@@ -131,6 +148,7 @@ console.log(JSON.stringify(results));
     let outside_payload = &got["outsideDeny"]["confirms"][0];
     assert_eq!(outside_payload["kind"], "tool-confirm");
     assert_eq!(outside_payload["toolName"], "read");
+    assert_eq!(outside_payload["remote"], false);
     assert_eq!(outside_payload["input"], json!({"path": outside.join("secret.txt")}));
     assert!(outside_payload["input"]["path"].as_str().unwrap().contains("secret.txt"));
     assert!(got["outsideAllow"]["result"].is_null(), "an allowed outside read runs: {}", got["outsideAllow"]);
@@ -156,6 +174,94 @@ console.log(JSON.stringify(results));
     assert!(got["longResult"]["notice"].as_str().unwrap().contains("Output truncated"), "{}", got["longResult"]);
     assert!(got["longResult"]["text"].as_str().unwrap().len() < 25000);
     assert!(got["shortResult"].is_null(), "short results are untouched");
+}
+
+#[test]
+fn read_ls_remote_paths_ask_without_probing_and_mark_remote() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    let outside = dir.path().join("outside");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let link = ws.join("link-out");
+    make_link(&link, &outside);
+    let ext = dir.path().join("ext.js");
+    std::fs::write(&ext, super::super::pi::PI_EXTENSION_JS).unwrap();
+    std::fs::write(dir.path().join("plinth-pi-gate.json"), serde_json::to_string(&json!({"enabled": ["read", "ls"], "workspace": ws})).unwrap()).unwrap();
+    let harness = dir.path().join("harness-unc.mjs");
+    std::fs::write(
+        &harness,
+        r#"
+import fs from "node:fs";
+import path from "node:path";
+import { pathToFileURL } from "node:url";
+const [,, extPath, ws, outside, link] = process.argv;
+const mod = await import(pathToFileURL(extPath).href);
+const handlers = {};
+mod.default({ on(name, fn) { (handlers[name] ||= []).push(fn); } });
+let answer = false;
+let confirms = [];
+const ctx = { cwd: ws, ui: { confirm: async (_title, message) => { confirms.push(JSON.parse(message)); return answer; }, notify: () => {} }, getSystemPromptOptions: () => ({}) };
+const uncDir = path.resolve(path.join(ws, "unc-dir"));
+const uncFile = path.resolve(path.join(ws, "unc-file"));
+const outsideUnc = path.resolve(path.join(outside, "outside-unc"));
+const fakeLinks = new Map([
+  [uncDir, "\\\\synthetic-server\\share"],
+  [uncFile, "\\\\synthetic-server\\share\\secret.txt"],
+  [outsideUnc, "\\\\synthetic-server\\share"],
+]);
+const calls = [];
+const lstat = fs.lstatSync;
+const readlink = fs.readlinkSync;
+const under = (p, root) => p === root || p.startsWith(root + path.sep);
+fs.lstatSync = (...args) => {
+  const abs = path.resolve(String(args[0]));
+  calls.push(["lstat", abs]);
+  for (const root of fakeLinks.keys()) {
+    if (abs === root) return { isSymbolicLink: () => true, isDirectory: () => false };
+    if (under(abs, root)) { const e = new Error("synthetic missing"); e.code = "ENOENT"; throw e; }
+  }
+  return lstat.apply(fs, args);
+};
+fs.readlinkSync = (...args) => {
+  const abs = path.resolve(String(args[0]));
+  calls.push(["readlink", abs]);
+  if (fakeLinks.has(abs)) return fakeLinks.get(abs);
+  return readlink.apply(fs, args);
+};
+const probes = () => calls.filter(([, p]) => /^[\\/]{2}/.test(p) || [...fakeLinks.keys()].some((root) => p !== root && under(p, root)));
+const results = {};
+async function run(name, tool, input, confirmAnswer = false) {
+  calls.length = 0;
+  confirms = [];
+  answer = confirmAnswer;
+  const r = await handlers.tool_call[0]({ toolName: tool, toolCallId: "call-unc", input }, ctx);
+  const payload = confirms[0] ?? null;
+  results[name] = { blocked: !!(r && r.block), confirms: confirms.length, remote: payload?.remote ?? null, probes: probes() };
+}
+await run("uncRead", "read", { path: "\\\\synthetic-server\\share\\secret.txt" });
+await run("uncLs", "ls", { path: "//synthetic-server/share" });
+await run("deviceRead", "read", { path: "\\\\.\\pipe\\plinth" });
+await run("fileUrlRead", "read", { path: "file://synthetic-server/share/secret.txt" });
+await run("linkDirRead", "read", { path: path.join(uncDir, "secret.txt") });
+await run("linkDirLs", "ls", { path: uncDir });
+await run("linkFileRead", "read", { path: uncFile });
+await run("linkViaOutside", "read", { path: path.join(link, "outside-unc", "secret.txt") });
+await run("linkAllow", "read", { path: path.join(uncDir, "secret.txt") }, true);
+console.log(JSON.stringify(results));
+"#,
+    )
+    .unwrap();
+    let got = node(&harness, &[ext.to_str().unwrap(), ws.to_str().unwrap(), outside.to_str().unwrap(), link.to_str().unwrap()]);
+    for key in ["uncRead", "uncLs", "deviceRead", "fileUrlRead", "linkDirRead", "linkDirLs", "linkFileRead", "linkViaOutside"] {
+        assert_eq!(got[key]["blocked"], true, "{key} waits for confirmation: {}", got[key]);
+        assert_eq!(got[key]["confirms"], 1, "{key} opens the confirmation dialog: {}", got[key]);
+        assert_eq!(got[key]["remote"], true, "{key} is marked remote: {}", got[key]);
+        assert_eq!(got[key]["probes"], json!([]), "{key} never touches the UNC target before the dialog: {}", got[key]);
+    }
+    assert_eq!(got["linkAllow"]["blocked"], false, "a person may still allow it in the dialog: {}", got["linkAllow"]);
+    assert_eq!(got["linkAllow"]["remote"], true, "{}", got["linkAllow"]);
+    assert_eq!(got["linkAllow"]["probes"], json!([]), "{}", got["linkAllow"]);
 }
 
 #[tokio::test]
@@ -352,6 +458,66 @@ async fn outside_read_confirmation_allow_deny_timeout_remember_and_stop_finalize
     assert_eq!((&done["status"], &done["cancelled"]), (&json!("stopped"), &json!(true)), "{done}");
     let reply = rig.thread(id5).await.pop().unwrap();
     assert_eq!(reply["tools"][0]["status"], "stopped");
+    rig.app.chats.close(Leaving::Quit).await;
+}
+
+#[tokio::test]
+async fn remembered_read_grant_never_auto_allows_or_remembers_remote_unc_or_link_paths() {
+    let mut rig = rig_with(|app| app.instance.lock().unwrap().ctx = 8192);
+    install_fake(&rig);
+    let server = Server::new().await;
+    rig.run_local(&server, "llama_cpp");
+    let ws = workspace(&rig, "ws-unc-read");
+    let (id, initial_version) = create_pi(&rig, &ws, None, None).await;
+    let unc = r"\\synthetic-server\share\secret.txt";
+    let link = r"C:\synthetic-ws\link-to-unc\secret.txt";
+    let mut parent: Option<i64> = None;
+    let mut version = initial_version;
+
+    // A remote call is never remembered, even when the person checks Remember in its dialog.
+    for (call_id, path, label) in [("unc-first", unc, "UNC path"), ("link-first", link, "link to UNC")] {
+        let t = rig.send(id, parent, version, &read_confirm_script(call_id, path, true)).await;
+        let awaiting = wait_tool(&mut rig, Some("awaiting")).await;
+        let call = tool_event(&awaiting);
+        assert_eq!(call["tool"], "read", "{label}: {call}");
+        assert_eq!(call["can_remember"], false, "{label} does not offer remember: {call}");
+        decide(&rig, id, t["request"].as_str().unwrap(), call["seq"].as_i64().unwrap(), true, true).unwrap();
+        let done = rig.done(&t["request"]).await;
+        assert_eq!(done["status"], "done", "{label}: {done}");
+        let grants = cmds::get(&rig.app, id).await.unwrap()["grants"].clone();
+        assert_eq!(grants, json!([]), "{label} never stores a remembered read grant: {grants}");
+        parent = Some(t["reply"].as_i64().unwrap());
+        version = done["version"].as_i64().unwrap();
+    }
+
+    // An ordinary outside read keeps the existing remember behavior.
+    let t = rig.send(id, parent, version, &read_confirm_script("outside-normal", "C:/synthetic-outside/secret.txt", false)).await;
+    let awaiting = wait_tool(&mut rig, Some("awaiting")).await;
+    let call = tool_event(&awaiting);
+    assert_ne!(call["can_remember"], false, "an ordinary outside read still offers remember: {call}");
+    decide(&rig, id, t["request"].as_str().unwrap(), call["seq"].as_i64().unwrap(), true, true).unwrap();
+    let done = rig.done(&t["request"]).await;
+    assert_eq!(done["status"], "done", "{done}");
+    let grants = cmds::get(&rig.app, id).await.unwrap()["grants"].clone();
+    assert_eq!(grants, json!([{"server": "file", "tool": "read"}]), "ordinary outside read is remembered: {grants}");
+    parent = Some(t["reply"].as_i64().unwrap());
+    version = done["version"].as_i64().unwrap();
+
+    // After that grant, UNC and link-to-UNC reads still stop at the confirmation dialog and never auto-allow.
+    for (call_id, path, label) in [("unc-after-grant", unc, "UNC path"), ("link-after-grant", link, "link to UNC")] {
+        let t = rig.send(id, parent, version, &read_confirm_script(call_id, path, true)).await;
+        let awaiting = wait_tool(&mut rig, Some("awaiting")).await;
+        let call = tool_event(&awaiting);
+        assert_eq!(call["tool"], "read", "{label} waits for a decision: {call}");
+        assert_eq!(call["can_remember"], false, "{label} hides remember after a grant too: {call}");
+        decide(&rig, id, t["request"].as_str().unwrap(), call["seq"].as_i64().unwrap(), true, true).unwrap();
+        let done = rig.done(&t["request"]).await;
+        assert_eq!(done["status"], "done", "{label}: {done}");
+        let grants = cmds::get(&rig.app, id).await.unwrap()["grants"].clone();
+        assert_eq!(grants, json!([{"server": "file", "tool": "read"}]), "{label} leaves the ordinary grant untouched: {grants}");
+        parent = Some(t["reply"].as_i64().unwrap());
+        version = done["version"].as_i64().unwrap();
+    }
     rig.app.chats.close(Leaving::Quit).await;
 }
 

@@ -333,7 +333,11 @@ async fn run(
                     }
                     let is_change = tool_name == "write" || tool_name == "edit";
                     let host_writes = payload["hostWrites"].as_bool().unwrap_or(false);
-                    let mut remember_allowed = true;
+                    // Remote (UNC/device) read/ls calls never auto-allow and never offer a remembered grant; the raw
+                    // path check is only a lexical fallback and never touches the filesystem before the dialog.
+                    let remote = payload["remote"].as_bool().unwrap_or(false)
+                        || (!is_change && input.get("path").and_then(Value::as_str).is_some_and(changes::is_remote_or_device));
+                    let mut remember_allowed = !remote;
                     let mut previewed: Option<(TargetInfo, String, bool, bool)> = None;
                     if is_change {
                         let allowed = tools.iter().any(|t| t == &tool_name);
@@ -349,12 +353,12 @@ async fn run(
                                     tool: tool_name.clone(),
                                     path: p.target.path.clone(),
                                     inside: p.target.inside,
-                                    can_remember: p.target.inside,
+                                    can_remember: p.target.inside && !remote,
                                     new_file: p.new_file,
                                     diff: p.diff.clone(),
                                 };
                                 changes.set_preview(conversation, reply, preview);
-                                remember_allowed = p.target.inside;
+                                remember_allowed = p.target.inside && !remote;
                                 previewed = Some((p.target, p.diff, p.new_file, host_writes));
                             }
                             Err(e) => {
@@ -365,7 +369,7 @@ async fn run(
                             }
                         }
                     }
-                    let auto_allowed = app.chats.granted(conversation, &row.server, &row.tool, &pi_destination) && (!is_change || remember_allowed);
+                    let auto_allowed = !remote && app.chats.granted(conversation, &row.server, &row.tool, &pi_destination) && (!is_change || remember_allowed);
                     if auto_allowed {
                         if let Some((target, diff, new_file, host_writes)) = previewed.clone() {
                             match allow_change(changes, conversation, reply, &row, &tool_name, &input, &workspace, &target, new_file, &diff, host_writes) {
@@ -395,7 +399,15 @@ async fn run(
                         remember_allowed,
                         tx,
                     });
-                    emit_tool(changes, &page, &request, conversation, reply, &row);
+                    emit_tool_with(
+                        changes,
+                        &page,
+                        &request,
+                        conversation,
+                        reply,
+                        &row,
+                        remote.then(|| json!({ "can_remember": false })),
+                    );
                     if let Some(slot) = tool_rows.get_mut(&key) { *slot = row.clone(); }
                     enum ConfirmWait {
                         Answer(Option<Decision>),
@@ -415,7 +427,7 @@ async fn run(
                                 match allow_change(changes, conversation, reply, &row, &tool_name, &input, &workspace, &target, new_file, &diff, host_writes) {
                                     Ok(evicted) => {
                                         emit_evicted(&page, &evicted);
-                                        if remember {
+                                        if remember && remember_allowed {
                                             app.chats.remember_grant(conversation, &row.server, &row.tool, &pi_destination);
                                         }
                                     }
@@ -426,7 +438,7 @@ async fn run(
                                         continue;
                                     }
                                 }
-                            } else if remember {
+                            } else if remember && remember_allowed {
                                 app.chats.remember_grant(conversation, &row.server, &row.tool, &pi_destination);
                             }
                             row.status = ToolStatus::Running;
@@ -928,8 +940,17 @@ async fn update_tool_extra(store: &Arc<ChatStore>, reply: MessageId, seq: i64, e
 }
 
 fn emit_tool(changes: &changes::Changes, page: &Page, request: &str, conversation: ConversationId, reply: MessageId, call: &ToolCall) {
+    emit_tool_with(changes, page, request, conversation, reply, call, None);
+}
+
+fn emit_tool_with(changes: &changes::Changes, page: &Page, request: &str, conversation: ConversationId, reply: MessageId, call: &ToolCall, extra: Option<Value>) {
     let mut value = serde_json::to_value(call).unwrap_or_else(|_| json!({}));
-    if let (Some(obj), Some(extra)) = (value.as_object_mut(), changes.call_fields(conversation, reply, call.seq).and_then(|v| v.as_object().cloned())) {
+    if let (Some(obj), Some(fields)) = (value.as_object_mut(), changes.call_fields(conversation, reply, call.seq).and_then(|v| v.as_object().cloned())) {
+        for (key, val) in fields {
+            obj.insert(key, val);
+        }
+    }
+    if let (Some(obj), Some(extra)) = (value.as_object_mut(), extra.and_then(|v| v.as_object().cloned())) {
         for (key, val) in extra {
             obj.insert(key, val);
         }

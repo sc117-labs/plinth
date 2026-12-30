@@ -3,7 +3,9 @@
 // built-in read/ls and, in each-ask mode, write/edit. Paths are checked by their resolved real location, so symlinks and
 // junctions that leave the working folder are asked about for writes and edits (and for outside reads). Every write/edit
 // always asks the host, even inside the working folder, so the host can save the original before it runs. UNC/device
-// paths are refused for write/edit without probing anything. This is a confirmation gate, not an OS boundary.
+// paths are refused for write/edit without probing anything; for read/ls they are always confirmed with `remote: true`
+// and never remembered by the host. Path resolution never probes a UNC/device target before the dialog. This is a
+// confirmation gate, not an OS boundary.
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -110,14 +112,32 @@ function readCandidates(filePath, cwd) {
   return [...seen.values()];
 }
 
+// Checks existence one component at a time with lstat only, stopping at the first link and never following it. A
+// UNC/device path is treated as present without touching it, so the link resolver can classify it as remote first.
+function probeNoFollow(absolutePath) {
+  if (isNetworkOrDevicePath(absolutePath)) return { ok: true };
+  const base = path.parse(absolutePath).root;
+  const rest = absolutePath.slice(base.length).split(path.sep).filter(Boolean);
+  let current = base;
+  for (const part of rest) {
+    const next = path.join(current, part);
+    if (isNetworkOrDevicePath(next)) return { ok: true };
+    try {
+      const st = fs.lstatSync(next);
+      if (st.isSymbolicLink()) return { ok: true };
+    } catch (e) {
+      return { ok: false, code: e && e.code };
+    }
+    current = next;
+  }
+  return { ok: true };
+}
+
 function chosenCandidate(candidates) {
   for (const candidate of candidates) {
-    try {
-      fs.lstatSync(candidate.absolutePath);
-      return candidate;
-    } catch (e) {
-      if (e && e.code !== "ENOENT" && e.code !== "ENOTDIR") return candidate;
-    }
+    const probe = probeNoFollow(candidate.absolutePath);
+    if (probe.ok) return candidate;
+    if (probe.code !== "ENOENT" && probe.code !== "ENOTDIR") return candidate;
   }
   return candidates[0] ?? null;
 }
@@ -169,13 +189,13 @@ function networkInsideAny(roots, p) {
 
 /**
  * Resolves symlinks/junctions one path component at a time using lstat/readlink only, never realpath/open on a link
- * target. A target outside the roots (including a UNC/device path) is returned as outside without probing it; a target
- * that stays inside continues normally.
+ * target. A UNC/device target is returned as remote without probing it; local links are followed component by
+ * component (also outside the roots) so a later link to a UNC target is still found before anything opens it.
  */
 function resolveLinksWithin(start, roots) {
   let abs = path.resolve(start);
   for (let depth = 0; depth < 80; depth += 1) {
-    if (isNetworkOrDevicePath(abs) && !networkInsideAny(roots, abs)) {
+    if (isRemoteFileUrl(abs) || (isNetworkOrDevicePath(abs) && !networkInsideAny(roots, abs))) {
       return { path: abs, remote: true };
     }
     const base = path.parse(abs).root;
@@ -184,6 +204,9 @@ function resolveLinksWithin(start, roots) {
     let redirect = null;
     for (let i = 0; i < rest.length; i += 1) {
       const next = path.join(current, rest[i]);
+      if (isRemoteFileUrl(next) || (isNetworkOrDevicePath(next) && !networkInsideAny(roots, next))) {
+        return { path: next, remote: true };
+      }
       let st;
       try {
         st = fs.lstatSync(next);
@@ -197,18 +220,14 @@ function resolveLinksWithin(start, roots) {
         } catch {
           return { path: next, remote: false };
         }
-        if (isNetworkOrDevicePath(link) && !networkInsideAny(roots, link)) {
+        if (isRemoteFileUrl(link) || (isNetworkOrDevicePath(link) && !networkInsideAny(roots, link))) {
           return { path: link, remote: true };
         }
-        if (isRemoteFileUrl(link)) return { path: link, remote: true };
         const target = path.isAbsolute(link) ? path.resolve(link) : path.resolve(current, link);
         const remaining = rest.slice(i + 1);
         const joined = remaining.length ? path.resolve(target, ...remaining) : target;
-        if (isNetworkOrDevicePath(joined) && !networkInsideAny(roots, joined)) {
+        if (isRemoteFileUrl(joined) || (isNetworkOrDevicePath(joined) && !networkInsideAny(roots, joined))) {
           return { path: joined, remote: true };
-        }
-        if (!insideAny(roots, joined)) {
-          return { path: joined, remote: false };
         }
         redirect = joined;
         break;
@@ -218,7 +237,7 @@ function resolveLinksWithin(start, roots) {
     if (redirect === null) return { path: path.resolve(current), remote: false };
     abs = redirect;
   }
-  return { path: abs, remote: isNetworkOrDevicePath(abs) && !networkInsideAny(roots, abs) };
+  return { path: abs, remote: isRemoteFileUrl(abs) || (isNetworkOrDevicePath(abs) && !networkInsideAny(roots, abs)) };
 }
 
 function pathKey(p) {
@@ -440,6 +459,7 @@ export default function plinthPiTools(pi) {
       toolCallId: callId,
       toolName: name,
       input,
+      remote: pathInfo.remote,
     };
     let confirmed = false;
     try {
