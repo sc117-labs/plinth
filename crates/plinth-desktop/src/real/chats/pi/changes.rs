@@ -1296,6 +1296,71 @@ fn verify_handle_at_path(file: &fs::File, target: &Path) -> Result<(), ChangeErr
     Ok(())
 }
 
+/// Copies the original file's DACL (and protection flag) to the temporary file before any bytes are written, so an
+/// owner-only or otherwise restricted Windows ACL is never widened to the parent directory's inherited ACL. On other
+/// platforms the Unix mode is applied separately.
+#[cfg(windows)]
+fn copy_file_dacl(from: &fs::File, to: &fs::File) -> Result<(), ChangeError> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{LocalFree, HANDLE};
+    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SetSecurityInfo, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{
+        GetSecurityDescriptorControl, ACL, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED,
+    };
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: valid handles from live File objects; the returned descriptor and DACL pointer stay valid until LocalFree.
+    let err = unsafe {
+        GetSecurityInfo(
+            from.as_raw_handle() as HANDLE,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    if err != 0 || sd.is_null() {
+        return Err(ChangeError::Apply);
+    }
+    let mut control: u16 = 0;
+    let mut revision: u32 = 0;
+    let got_control = unsafe { GetSecurityDescriptorControl(sd, &mut control, &mut revision) };
+    let info = if got_control != 0 && (control & SE_DACL_PROTECTED) != 0 {
+        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
+    } else {
+        DACL_SECURITY_INFORMATION
+    };
+    // SAFETY: `to` is our live temporary file handle opened with WRITE_DAC; `dacl` points into the descriptor block.
+    let set = unsafe {
+        SetSecurityInfo(
+            to.as_raw_handle() as HANDLE,
+            SE_FILE_OBJECT,
+            info,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            dacl,
+            std::ptr::null_mut(),
+        )
+    };
+    // SAFETY: the descriptor was allocated by GetSecurityInfo and is freed once here.
+    unsafe {
+        LocalFree(sd as _);
+    }
+    if set != 0 {
+        return Err(ChangeError::Apply);
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn copy_file_dacl(_from: &fs::File, _to: &fs::File) -> Result<(), ChangeError> {
+    Ok(())
+}
+
 fn next_undo_tmp_path(parent: &Path) -> PathBuf {
     let n = UNDO_TMP_NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     parent.join(format!(".plinth-undo-{}-{}.tmp", std::process::id(), n))
@@ -1317,7 +1382,6 @@ fn restore_file_handle(
         return Err(ChangeError::Apply);
     }
     let current_mode = file.metadata().ok().and_then(|m| file_mode(&m));
-    drop(file);
     let write_mode = mode.or(current_mode);
 
     // Never truncate the file before the new bytes are safely on disk: write a private temporary file in the same folder,
@@ -1335,6 +1399,12 @@ fn restore_file_handle(
             use std::os::unix::fs::OpenOptionsExt;
             open.mode(0o600);
         }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // GENERIC_WRITE | WRITE_DAC | READ_CONTROL: the original DACL is applied before any bytes are written.
+            open.access_mode(0x4000_0000 | 0x0004_0000 | 0x0002_0000);
+        }
         match open.open(&candidate) {
             Ok(file) => {
                 tmp_path = Some(candidate);
@@ -1349,6 +1419,13 @@ fn restore_file_handle(
         (Some(path), Some(file)) => (path, file),
         _ => return Err(ChangeError::Apply),
     };
+    if let Err(e) = copy_file_dacl(&file, &tmp_file) {
+        drop(tmp_file);
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    drop(file);
     let written = (|| -> Result<(), ChangeError> {
         if let Some(actual) = final_path_of_handle(&tmp_file) {
             let same_parent = actual

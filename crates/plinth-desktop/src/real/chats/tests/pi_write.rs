@@ -200,6 +200,71 @@ async fn undo_refuses_when_another_program_changed_a_file_and_lists_it() {
     rig.app.chats.close(Leaving::Quit).await;
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn undo_preserves_the_original_windows_acl_before_writing() {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+    };
+    use windows_sys::Win32::Security::{GetFileSecurityW, SetFileSecurityW, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+
+    fn wide(path: &std::path::Path) -> Vec<u16> {
+        path.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+    }
+    fn sddl_of(path: &std::path::Path) -> String {
+        let mut needed = 0u32;
+        unsafe { GetFileSecurityW(wide(path).as_ptr(), DACL_SECURITY_INFORMATION, std::ptr::null_mut(), 0, &mut needed) };
+        assert!(needed > 0, "security descriptor size");
+        let mut buf = vec![0u8; needed as usize];
+        let ok = unsafe { GetFileSecurityW(wide(path).as_ptr(), DACL_SECURITY_INFORMATION, buf.as_mut_ptr() as PSECURITY_DESCRIPTOR, needed, &mut needed) };
+        assert!(ok != 0, "read original ACL");
+        let mut out: *mut u16 = std::ptr::null_mut();
+        let mut len = 0u32;
+        let ok = unsafe {
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(buf.as_ptr() as PSECURITY_DESCRIPTOR, 1, DACL_SECURITY_INFORMATION, &mut out, &mut len)
+        };
+        assert!(ok != 0 && !out.is_null(), "format ACL as SDDL");
+        let slice = unsafe { std::slice::from_raw_parts(out, len as usize) };
+        let s = String::from_utf16_lossy(&slice.iter().copied().take_while(|c| *c != 0).collect::<Vec<_>>());
+        unsafe { LocalFree(out as _) };
+        s
+    }
+
+    let (mut rig, id, version, ws) = setup().await;
+    let file = ws.join("acl.txt");
+    std::fs::write(&file, b"before\n").unwrap();
+    // Set a protected DACL that is not the parent directory's inherited one (system + owner full control only).
+    let sddl: Vec<u16> = "D:P(A;;FA;;;SY)(A;;FA;;;OW)".encode_utf16().chain(std::iter::once(0)).collect();
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let ok = unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut sd, std::ptr::null_mut()) };
+    assert!(ok != 0 && !sd.is_null(), "make test descriptor");
+    let ok = unsafe { SetFileSecurityW(wide(&file).as_ptr(), DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, sd) };
+    unsafe { LocalFree(sd as _) };
+    assert!(ok != 0, "apply test DACL");
+    let before = sddl_of(&file);
+    assert!(before.starts_with("D:P"), "test DACL is protected: {before}");
+
+    let prompt = script(json!([
+        { "id": "w-acl", "name": "write", "arguments": { "path": "acl.txt", "content": "after\n" }, "inside": true }
+    ]));
+    let t = rig.send(id, None, version, &prompt).await;
+    let awaiting = wait_tool(&mut rig, "awaiting").await;
+    decide(&rig, id, t["request"].as_str().unwrap(), awaiting["call"]["seq"].as_i64().unwrap(), true, false).unwrap();
+    let done = rig.done(&t["request"]).await;
+    assert_eq!(done["status"], "done", "{done}");
+    let reply = MessageId(t["reply"].as_i64().unwrap());
+    let result = undo(&rig, id, reply).await;
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "before\n");
+    let after = sddl_of(&file);
+    // SetSecurityInfo may add the AUTO_INHERITED control bit (AI) while keeping the protected DACL and its ACEs intact.
+    let normalized = |s: &str| s.replace("D:PAI(", "D:P(");
+    assert_eq!(normalized(&after), normalized(&before), "undo must restore the original protected DACL, not the parent's inherited ACL: {before} vs {after}");
+    rig.app.chats.close(Leaving::Quit).await;
+}
+
 #[tokio::test]
 async fn undo_accepts_an_atomically_replaced_file_with_identical_content() {
     let (mut rig, id, version, ws) = setup().await;
