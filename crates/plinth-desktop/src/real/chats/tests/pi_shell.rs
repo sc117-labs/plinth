@@ -278,11 +278,11 @@ async fn stop_kills_the_running_command_and_its_child_process_tree() {
 #[tokio::test]
 async fn timeout_kills_the_command_and_its_child_process_tree_and_reports_timeout() {
     let (mut rig, id, version, ws) = shell_setup().await;
-    let prompt = script(json!([shell_call("sh-timeout", &shell_sleep_command(), Some(1), json!({}))]));
+    let prompt = script(json!([shell_call("sh-timeout", &shell_sleep_command(), Some(3), json!({}))]));
     let t = rig.send(id, None, version, &prompt).await;
     let request = t["request"].as_str().unwrap().to_string();
     let awaiting = wait_tool(&mut rig, "awaiting").await;
-    assert_eq!(awaiting["call"]["shell"]["timeout_secs"], 1);
+    assert_eq!(awaiting["call"]["shell"]["timeout_secs"], 3);
     decide(&rig, id, &request, awaiting["call"]["seq"].as_i64().unwrap(), true, false).unwrap();
     wait_file(&ws.join("child.pid")).await;
     wait_file(&ws.join("shell.pid")).await;
@@ -295,7 +295,7 @@ async fn timeout_kills_the_command_and_its_child_process_tree_and_reports_timeou
     let call = &thread.last().unwrap()["tools"][0];
     assert_eq!(call["status"], "failed", "{call}");
     let result = call["result"].as_str().unwrap();
-    assert!(result.contains("timed out after 1 seconds"), "{result}");
+    assert!(result.contains("timed out after 3 seconds"), "{result}");
     assert!(result.contains("process tree was killed"), "{result}");
     assert_eq!(call["shell"]["timed_out"], true, "{call}");
     assert!(call["shell"]["exit_code"].is_null(), "{call}");
