@@ -23,6 +23,8 @@ use std::sync::Mutex;
 /// Total bytes of saved originals and diffs across all conversations. Old replies are evicted whole when it is exceeded.
 pub(crate) const DEFAULT_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const INDEX: &str = "index.json";
+/// Counter for undo temporary file names, short and independent of the (possibly very long) target file name.
+static UNDO_TMP_NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -85,6 +87,11 @@ pub(crate) struct FileChange {
     pub post_hash: Option<String>,
     #[serde(default)]
     pub post_identity: Option<FileIdentity>,
+    /// Final path of the opened file handle after the change (for example the underlying path of a subst or mapped
+    /// network drive, or \\?\UNC\... stripped). Undo compares the handle's final path against this recorded spelling so
+    /// drive aliases still undo while a parent swapped for a junction/symlink is refused.
+    #[serde(default)]
+    pub expected_final: Option<String>,
     #[serde(default)]
     pub state: ChangeState,
     #[serde(default)]
@@ -930,7 +937,7 @@ fn sha256_hex(bytes: &[u8]) -> String {
     digest.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-fn hash_file_strict(path: &Path) -> Result<Option<(String, u64)>, ()> {
+fn hash_file_strict(path: &Path) -> Result<Option<(String, u64, PathBuf)>, ()> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -940,6 +947,9 @@ fn hash_file_strict(path: &Path) -> Result<Option<(String, u64)>, ()> {
         return Err(());
     }
     let mut file = fs::File::open(path).map_err(|_| ())?;
+    let final_path = final_path_of_handle(&file)
+        .map(|p| normalize_lexical(&strip_verbatim_path(p)))
+        .unwrap_or_else(|| normalize_lexical(path));
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     let mut size = 0u64;
@@ -953,12 +963,12 @@ fn hash_file_strict(path: &Path) -> Result<Option<(String, u64)>, ()> {
     }
     let digest = hasher.finalize();
     let hex: String = digest.iter().map(|b| format!("{b:02x}")).collect();
-    Ok(Some((hex, size)))
+    Ok(Some((hex, size, final_path)))
 }
 
-fn observe_path(path: &Path) -> Result<Option<String>, ()> {
+fn observe_path(path: &Path) -> Result<Option<(String, PathBuf)>, ()> {
     match hash_file_strict(path)? {
-        Some((hash, _)) => Ok(Some(hash)),
+        Some((hash, _, final_path)) => Ok(Some((hash, final_path))),
         None => Ok(None),
     }
 }
@@ -1252,49 +1262,231 @@ fn dispose_created_handle(file: fs::File) {
     }
 }
 
+/// Expand Windows 8.3 short names without following symlinks/junctions: GetLongPathNameW maps each component's long
+/// name in place and leaves reparse points as named, so a parent replaced by a junction to another folder cannot make
+/// two different files look equal.
+#[cfg(windows)]
+fn long_path_no_follow(path: &Path) -> PathBuf {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use windows_sys::Win32::Storage::FileSystem::GetLongPathNameW;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let mut buf = vec![0u16; 32768];
+    let n = unsafe { GetLongPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) };
+    if n == 0 || n as usize >= buf.len() {
+        return normalize_lexical(path);
+    }
+    let os = std::ffi::OsString::from_wide(&buf[..n as usize]);
+    normalize_lexical(Path::new(&strip_verbatim(&os.to_string_lossy())))
+}
+
+/// Canonical spelling of a path for comparisons without resolving links: short 8.3 names on Windows expand to the
+/// handle's final long path spelling, while a parent swapped for a junction/symlink keeps its own spelling so the
+/// opened handle's final path (which goes elsewhere) no longer matches.
+fn canonical_key(path: &Path) -> String {
+    #[cfg(windows)]
+    {
+        path_key(&long_path_no_follow(path))
+    }
+    #[cfg(not(windows))]
+    {
+        path_key(&normalize_lexical(path))
+    }
+}
+
+/// Verifies that an opened handle still reaches the expected path (not a link target or another file that took the
+/// name). Undo compares this final path instead of the file identity so an atomic replacement with identical bytes is
+/// still undoable; the content hash is checked separately.
+fn verify_handle_at_path(file: &fs::File, target: &Path, expected_final: Option<&str>) -> Result<(), ChangeError> {
+    let actual = final_path_of_handle(file).ok_or(ChangeError::Apply)?;
+    let expected = match expected_final.filter(|p| !p.is_empty()) {
+        Some(recorded) => path_key(&normalize_lexical(Path::new(recorded))),
+        None => canonical_key(target),
+    };
+    if path_key(&actual) != expected {
+        return Err(ChangeError::Apply);
+    }
+    Ok(())
+}
+
+/// Copies the original file's DACL (and protection flag) to the temporary file before any bytes are written, so an
+/// owner-only or otherwise restricted Windows ACL is never widened to the parent directory's inherited ACL. On other
+/// platforms the Unix mode is applied separately.
+#[cfg(windows)]
+fn copy_file_dacl(from: &fs::File, to: &fs::File) -> Result<(), ChangeError> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{LocalFree, HANDLE};
+    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SetSecurityInfo, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{
+        GetSecurityDescriptorControl, ACL, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+        PSECURITY_DESCRIPTOR, SE_DACL_PROTECTED,
+    };
+    let mut dacl: *mut ACL = std::ptr::null_mut();
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    // SAFETY: valid handles from live File objects; the returned descriptor and DACL pointer stay valid until LocalFree.
+    let err = unsafe {
+        GetSecurityInfo(
+            from.as_raw_handle() as HANDLE,
+            SE_FILE_OBJECT,
+            DACL_SECURITY_INFORMATION,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut dacl,
+            std::ptr::null_mut(),
+            &mut sd,
+        )
+    };
+    if err != 0 || sd.is_null() {
+        return Err(ChangeError::Apply);
+    }
+    let mut control: u16 = 0;
+    let mut revision: u32 = 0;
+    let got_control = unsafe { GetSecurityDescriptorControl(sd, &mut control, &mut revision) };
+    let info = if got_control != 0 && (control & SE_DACL_PROTECTED) != 0 {
+        DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION
+    } else {
+        DACL_SECURITY_INFORMATION
+    };
+    // SAFETY: `to` is our live temporary file handle opened with WRITE_DAC; `dacl` points into the descriptor block.
+    let set = unsafe {
+        SetSecurityInfo(
+            to.as_raw_handle() as HANDLE,
+            SE_FILE_OBJECT,
+            info,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            dacl,
+            std::ptr::null_mut(),
+        )
+    };
+    // SAFETY: the descriptor was allocated by GetSecurityInfo and is freed once here.
+    unsafe {
+        LocalFree(sd as _);
+    }
+    if set != 0 {
+        return Err(ChangeError::Apply);
+    }
+    Ok(())
+}
+
+#[cfg(not(windows))]
+fn copy_file_dacl(_from: &fs::File, _to: &fs::File) -> Result<(), ChangeError> {
+    Ok(())
+}
+
+fn next_undo_tmp_path(parent: &Path) -> PathBuf {
+    let n = UNDO_TMP_NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    parent.join(format!(".plinth-undo-{}-{}.tmp", std::process::id(), n))
+}
+
 fn restore_file_handle(
     target: &Path,
     bytes: &[u8],
     mode: Option<u32>,
-    expected_id: Option<FileIdentity>,
     expected_post_hash: Option<&str>,
+    expected_final: Option<&str>,
 ) -> Result<(), ChangeError> {
     let Some(mut file) = open_existing_nofollow(target)? else {
         return Err(ChangeError::Apply);
     };
-    if let Some(id) = expected_id {
-        verify_identity(&file, Some(id))?;
-    }
+    verify_handle_at_path(&file, target, expected_final)?;
     let mut current = Vec::new();
     file.read_to_end(&mut current).map_err(|_| ChangeError::Apply)?;
     if expected_post_hash.map(|h| sha256_hex(&current) == h) != Some(true) {
         return Err(ChangeError::Apply);
     }
-    file.set_len(0).map_err(|_| ChangeError::Apply)?;
-    file.seek(SeekFrom::Start(0)).map_err(|_| ChangeError::Apply)?;
-    file.write_all(bytes).map_err(|_| ChangeError::Apply)?;
-    #[cfg(unix)]
-    if let Some(mode) = mode {
-        file.set_permissions(fs::Permissions::from_mode(mode)).map_err(|_| ChangeError::Apply)?;
+    let current_mode = file.metadata().ok().and_then(|m| file_mode(&m));
+    let write_mode = mode.or(current_mode);
+
+    // Never truncate the file before the new bytes are safely on disk: write a private temporary file in the same folder,
+    // sync it and replace the original atomically. A full disk or a failed write leaves the original file untouched instead
+    // of half a file. The opened handle's final path was checked above so a swapped parent or link cannot redirect this.
+    let parent = target.parent().ok_or(ChangeError::Apply)?;
+    let mut tmp_path: Option<PathBuf> = None;
+    let mut tmp_file: Option<fs::File> = None;
+    for _ in 0..32u32 {
+        let candidate = next_undo_tmp_path(parent);
+        let mut open = fs::OpenOptions::new();
+        open.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            open.mode(0o600);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // GENERIC_WRITE | WRITE_DAC | READ_CONTROL: the original DACL is applied before any bytes are written.
+            open.access_mode(0x4000_0000 | 0x0004_0000 | 0x0002_0000);
+        }
+        match open.open(&candidate) {
+            Ok(file) => {
+                tmp_path = Some(candidate);
+                tmp_file = Some(file);
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return Err(ChangeError::Apply),
+        }
     }
-    #[cfg(not(unix))]
-    let _ = mode;
-    file.sync_all().map_err(|_| ChangeError::Apply)?;
+    let (tmp_path, mut tmp_file) = match (tmp_path, tmp_file) {
+        (Some(path), Some(file)) => (path, file),
+        _ => return Err(ChangeError::Apply),
+    };
+    if let Err(e) = copy_file_dacl(&file, &tmp_file) {
+        drop(tmp_file);
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    drop(file);
+    let written = (|| -> Result<(), ChangeError> {
+        if let Some(actual) = final_path_of_handle(&tmp_file) {
+            let expected_parent = match expected_final.filter(|p| !p.is_empty()) {
+                Some(recorded) => Path::new(recorded).parent().map(|p| path_key(&normalize_lexical(p))),
+                None => Some(canonical_key(parent)),
+            };
+            let same_parent = actual.parent().map(|p| path_key(&normalize_lexical(p))) == expected_parent;
+            if !same_parent {
+                return Err(ChangeError::Apply);
+            }
+        }
+        tmp_file.write_all(bytes).map_err(|_| ChangeError::Apply)?;
+        #[cfg(unix)]
+        if let Some(mode) = write_mode {
+            tmp_file.set_permissions(fs::Permissions::from_mode(mode)).map_err(|_| ChangeError::Apply)?;
+        }
+        #[cfg(not(unix))]
+        let _ = write_mode;
+        tmp_file.sync_all().map_err(|_| ChangeError::Apply)?;
+        Ok(())
+    })();
+    drop(tmp_file);
+    if written.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(ChangeError::Apply);
+    }
+    if fs::rename(&tmp_path, target).is_err() {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(ChangeError::Apply);
+    }
     Ok(())
 }
 
 #[cfg(windows)]
-fn delete_verified_file(target: &Path, expected_id: Option<FileIdentity>) -> Result<(), ChangeError> {
+fn delete_verified_file(target: &Path, expected_post_hash: Option<&str>, expected_final: Option<&str>) -> Result<(), ChangeError> {
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::Storage::FileSystem::{FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO};
     let mut open = fs::OpenOptions::new();
     // GENERIC_READ | GENERIC_WRITE | DELETE
-    open.access_mode(0x0001_0000 | 0x8000_0000 | 0x4000_0000);
-    let file = open.open(target).map_err(|_| ChangeError::Apply)?;
-    if let Some(id) = expected_id {
-        verify_identity(&file, Some(id))?;
+    open.read(true).access_mode(0x0001_0000 | 0x8000_0000 | 0x4000_0000);
+    let mut file = open.open(target).map_err(|_| ChangeError::Apply)?;
+    verify_handle_at_path(&file, target, expected_final)?;
+    let mut current = Vec::new();
+    file.read_to_end(&mut current).map_err(|_| ChangeError::Apply)?;
+    if expected_post_hash.map(|h| sha256_hex(&current) == h) != Some(true) {
+        return Err(ChangeError::Apply);
     }
     let info = FILE_DISPOSITION_INFO { DeleteFile: 1 };
     let ok = unsafe {
@@ -1313,12 +1505,15 @@ fn delete_verified_file(target: &Path, expected_id: Option<FileIdentity>) -> Res
 }
 
 #[cfg(not(windows))]
-fn delete_verified_file(target: &Path, expected_id: Option<FileIdentity>) -> Result<(), ChangeError> {
-    let Some(file) = open_existing_nofollow(target)? else {
+fn delete_verified_file(target: &Path, expected_post_hash: Option<&str>, expected_final: Option<&str>) -> Result<(), ChangeError> {
+    let Some(mut file) = open_existing_nofollow(target)? else {
         return Err(ChangeError::Apply);
     };
-    if let Some(id) = expected_id {
-        verify_identity(&file, Some(id))?;
+    verify_handle_at_path(&file, target, expected_final)?;
+    let mut current = Vec::new();
+    file.read_to_end(&mut current).map_err(|_| ChangeError::Apply)?;
+    if expected_post_hash.map(|h| sha256_hex(&current) == h) != Some(true) {
+        return Err(ChangeError::Apply);
     }
     drop(file);
     fs::remove_file(target).map_err(|_| ChangeError::Apply)
@@ -1643,6 +1838,7 @@ impl Changes {
             post_present: None,
             post_hash: None,
             post_identity: None,
+            expected_final: None,
             state: ChangeState::Prepared,
             diff: diff.clone(),
             created_at: now_ms(),
@@ -1693,10 +1889,19 @@ impl Changes {
             }
             let path = PathBuf::from(&change.resolved_path);
             match observe_path(&path) {
-                Ok(hash) => {
-                    change.post_identity = hash.as_ref().and_then(|_| identity_of_path(&path));
-                    change.post_present = Some(hash.is_some());
-                    change.post_hash = hash;
+                Ok(Some((hash, final_path))) => {
+                    change.post_identity = identity_of_path(&path);
+                    change.post_present = Some(true);
+                    change.post_hash = Some(hash);
+                    change.expected_final = Some(final_path.to_string_lossy().into_owned());
+                    change.state = ChangeState::Done;
+                    changed = true;
+                }
+                Ok(None) => {
+                    change.post_identity = None;
+                    change.post_present = Some(false);
+                    change.post_hash = None;
+                    change.expected_final = None;
                     change.state = ChangeState::Done;
                     changed = true;
                 }
@@ -1956,7 +2161,7 @@ impl Changes {
             }
         }
         // Effective files only: a write that left identical bytes needs no undo and no conflict check.
-        let mut work: Vec<(&FileChange, &FileChange, Option<Vec<u8>>, Option<u32>, String)> = Vec::new();
+        let mut work: Vec<(&FileChange, &FileChange, Option<Vec<u8>>, Option<u32>, String, Option<String>)> = Vec::new();
         let mut already: Vec<String> = Vec::new();
         for (key, group) in &groups {
             if group.iter().all(|c| c.state == ChangeState::Undone) {
@@ -1985,7 +2190,7 @@ impl Changes {
             // A previous undo may have restored some files before its index write failed or the app stopped. Those files
             // already equal their original state: treat them as undone instead of reporting a conflict.
             let at_original = match &current {
-                Ok(Some(hash)) => earliest.pre_present && earliest.pre_hash.as_deref() == Some(hash.as_str()),
+                Ok(Some((hash, _))) => earliest.pre_present && earliest.pre_hash.as_deref() == Some(hash.as_str()),
                 Ok(None) => !earliest.pre_present,
                 Err(()) => false,
             };
@@ -2013,7 +2218,7 @@ impl Changes {
                 continue;
             }
             let matches_post = match &current {
-                Ok(Some(hash)) => post_present && Some(hash) == last.post_hash.as_ref(),
+                Ok(Some((hash, _))) => post_present && Some(hash) == last.post_hash.as_ref(),
                 Ok(None) => !post_present,
                 Err(()) => false,
             };
@@ -2021,7 +2226,7 @@ impl Changes {
                 result.conflicts.push(last.path.clone());
                 continue;
             }
-            work.push((earliest, last, pre_bytes, earliest.pre_mode, last.path.clone()));
+            work.push((earliest, last, pre_bytes, earliest.pre_mode, last.path.clone(), last.expected_final.clone()));
         }
         result.unavailable.sort();
         result.unavailable.dedup();
@@ -2070,17 +2275,17 @@ impl Changes {
         }
 
         let mut succeeded: Vec<String> = already.clone();
-        for (earliest, last, pre_bytes, mode, display) in work {
+        for (earliest, last, pre_bytes, mode, display, expected_final) in work {
             let target = PathBuf::from(&last.resolved_path);
             let applied = if earliest.pre_present {
                 match pre_bytes {
-                    Some(bytes) => restore_file_handle(&target, &bytes, mode, last.post_identity, last.post_hash.as_deref()).map(|()| {
+                    Some(bytes) => restore_file_handle(&target, &bytes, mode, last.post_hash.as_deref(), expected_final.as_deref()).map(|()| {
                         result.restored.push(display.clone());
                     }),
                     None => Err(ChangeError::Apply),
                 }
             } else {
-                delete_verified_file(&target, last.post_identity).map(|()| {
+                delete_verified_file(&target, last.post_hash.as_deref(), expected_final.as_deref()).map(|()| {
                     result.deleted.push(display.clone());
                 })
             };
@@ -2205,6 +2410,20 @@ mod tests {
         record_preview_state(&mut t, u64::MAX).unwrap();
         t.identity = identity_of_path(&t.resolved);
         t
+    }
+
+    #[test]
+    fn undo_temporary_names_are_short_and_independent_of_the_target_name() {
+        let parent = Path::new("/tmp");
+        let a = next_undo_tmp_path(parent);
+        let b = next_undo_tmp_path(parent);
+        assert_ne!(a, b);
+        for p in [&a, &b] {
+            let name = p.file_name().unwrap().to_string_lossy();
+            assert!(name.starts_with(".plinth-undo-") && name.ends_with(".tmp"), "{name}");
+            assert!(name.len() <= 64, "temporary name must stay well below filesystem limits: {name}");
+            assert_eq!(p.parent(), Some(parent));
+        }
     }
 
     #[test]

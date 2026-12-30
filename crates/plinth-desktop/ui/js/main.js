@@ -312,6 +312,14 @@ export const ACTIONS = {
   'open-onboarding'() { onboarding.open(0, true); },
   'resume-onboarding'() { onboarding.open(S.settings?.onboarding?.step || 0, false); },
   'open-settings'() { go('settings'); },
+  'open-github-token'() {
+    const open = (tries = 0) => {
+      if (settings.openGithubToken()) return;
+      if (tries < 25) later(() => open(tries + 1), 100);
+    };
+    if (location.hash === '#/settings') open();
+    else { go('settings'); later(() => open(), 100); }
+  },
   'big-ok'() { closeDlg($('#dlg-big'), 'ok'); },
   'open-logs'() { go('monitor/logs'); },
   'choose-location'() { go('prepare'); },

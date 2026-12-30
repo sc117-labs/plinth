@@ -200,6 +200,108 @@ async fn undo_refuses_when_another_program_changed_a_file_and_lists_it() {
     rig.app.chats.close(Leaving::Quit).await;
 }
 
+#[cfg(windows)]
+#[tokio::test]
+async fn undo_preserves_the_original_windows_acl_before_writing() {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertSecurityDescriptorToStringSecurityDescriptorW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+    };
+    use windows_sys::Win32::Security::{GetFileSecurityW, SetFileSecurityW, DACL_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+
+    fn wide(path: &std::path::Path) -> Vec<u16> {
+        path.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+    }
+    fn sddl_of(path: &std::path::Path) -> String {
+        let mut needed = 0u32;
+        unsafe { GetFileSecurityW(wide(path).as_ptr(), DACL_SECURITY_INFORMATION, std::ptr::null_mut(), 0, &mut needed) };
+        assert!(needed > 0, "security descriptor size");
+        let mut buf = vec![0u8; needed as usize];
+        let ok = unsafe { GetFileSecurityW(wide(path).as_ptr(), DACL_SECURITY_INFORMATION, buf.as_mut_ptr() as PSECURITY_DESCRIPTOR, needed, &mut needed) };
+        assert!(ok != 0, "read original ACL");
+        let mut out: *mut u16 = std::ptr::null_mut();
+        let mut len = 0u32;
+        let ok = unsafe {
+            ConvertSecurityDescriptorToStringSecurityDescriptorW(buf.as_ptr() as PSECURITY_DESCRIPTOR, 1, DACL_SECURITY_INFORMATION, &mut out, &mut len)
+        };
+        assert!(ok != 0 && !out.is_null(), "format ACL as SDDL");
+        let slice = unsafe { std::slice::from_raw_parts(out, len as usize) };
+        let s = String::from_utf16_lossy(&slice.iter().copied().take_while(|c| *c != 0).collect::<Vec<_>>());
+        unsafe { LocalFree(out as _) };
+        s
+    }
+
+    let (mut rig, id, version, ws) = setup().await;
+    let file = ws.join("acl.txt");
+    std::fs::write(&file, b"before\n").unwrap();
+    // Set a protected DACL that is not the parent directory's inherited one (system + owner full control only).
+    let sddl: Vec<u16> = "D:P(A;;FA;;;SY)(A;;FA;;;OW)".encode_utf16().chain(std::iter::once(0)).collect();
+    let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+    let ok = unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), 1, &mut sd, std::ptr::null_mut()) };
+    assert!(ok != 0 && !sd.is_null(), "make test descriptor");
+    let ok = unsafe { SetFileSecurityW(wide(&file).as_ptr(), DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, sd) };
+    unsafe { LocalFree(sd as _) };
+    assert!(ok != 0, "apply test DACL");
+    let before = sddl_of(&file);
+    assert!(before.starts_with("D:P"), "test DACL is protected: {before}");
+
+    let prompt = script(json!([
+        { "id": "w-acl", "name": "write", "arguments": { "path": "acl.txt", "content": "after\n" }, "inside": true }
+    ]));
+    let t = rig.send(id, None, version, &prompt).await;
+    let awaiting = wait_tool(&mut rig, "awaiting").await;
+    decide(&rig, id, t["request"].as_str().unwrap(), awaiting["call"]["seq"].as_i64().unwrap(), true, false).unwrap();
+    let done = rig.done(&t["request"]).await;
+    assert_eq!(done["status"], "done", "{done}");
+    let reply = MessageId(t["reply"].as_i64().unwrap());
+    let result = undo(&rig, id, reply).await;
+    assert_eq!(result["ok"], true, "{result}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "before\n");
+    let after = sddl_of(&file);
+    // SetSecurityInfo may add the AUTO_INHERITED control bit (AI) while keeping the protected DACL and its ACEs intact.
+    let normalized = |s: &str| s.replace("D:PAI(", "D:P(");
+    assert_eq!(normalized(&after), normalized(&before), "undo must restore the original protected DACL, not the parent's inherited ACL: {before} vs {after}");
+    rig.app.chats.close(Leaving::Quit).await;
+}
+
+#[tokio::test]
+async fn undo_accepts_an_atomically_replaced_file_with_identical_content() {
+    let (mut rig, id, version, ws) = setup().await;
+    let file = ws.join("a.txt");
+    std::fs::write(&file, b"before\n").unwrap();
+    let new_file = ws.join("new.txt");
+    let prompt = script(json!([
+        { "id": "w-replace", "name": "write", "arguments": { "path": "a.txt", "content": "after\n" }, "inside": true },
+        { "id": "w-new-replace", "name": "write", "arguments": { "path": "new.txt", "content": "created\n" }, "inside": true }
+    ]));
+    let t = rig.send(id, None, version, &prompt).await;
+    let request = t["request"].as_str().unwrap().to_string();
+    for _ in 0..2 {
+        let awaiting = wait_tool(&mut rig, "awaiting").await;
+        decide(&rig, id, &request, awaiting["call"]["seq"].as_i64().unwrap(), true, false).unwrap();
+    }
+    let done = rig.done(&t["request"]).await;
+    assert_eq!(done["status"], "done", "{done}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "after\n");
+    assert_eq!(std::fs::read_to_string(&new_file).unwrap(), "created\n");
+
+    // Another program atomically replaces both files with the same bytes: content still matches the recorded post state,
+    // but file identities differ. Undo must compare contents and the opened handle's final path, not the old identity.
+    let tmp = ws.join("replacement.tmp");
+    std::fs::write(&tmp, b"after\n").unwrap();
+    std::fs::rename(&tmp, &file).unwrap();
+    std::fs::write(&tmp, b"created\n").unwrap();
+    std::fs::rename(&tmp, &new_file).unwrap();
+
+    let reply = MessageId(t["reply"].as_i64().unwrap());
+    let result = undo(&rig, id, reply).await;
+    assert_eq!(result["ok"], true, "atomic replacement with the same content is still undoable: {result}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "before\n");
+    assert!(!new_file.exists(), "the replaced new file is still deleted by undo");
+    rig.app.chats.close(Leaving::Quit).await;
+}
+
 #[tokio::test]
 async fn a_snapshot_that_cannot_be_saved_refuses_the_write_and_adds_no_grant() {
     let (mut rig, id, version, ws) = setup().await;
@@ -392,7 +494,7 @@ async fn read_only_permission_launches_with_read_and_ls_and_refuses_write_edit()
         pi_tools: None,
         pi_permission: PiPermission::ReadOnly,
     };
-    let c = cmds::create(&rig.app, CreateReq { title: "ro".into(), target: Some(Pick::Local {}), temporary: false, settings: Some(settings), tools: None }).await.unwrap();
+    let c = cmds::create(&rig.app, CreateReq { title: "ro".into(), target: Some(Pick::Local {}), temporary: false, settings: Some(own_json(&settings)), tools: None }).await.unwrap();
     let id = ConversationId(c["id"].as_i64().unwrap());
     let version = c["version"].as_i64().unwrap();
     let t = rig.send(id, None, version, "hello").await;
@@ -842,6 +944,112 @@ async fn delete_then_undo_keeps_snapshots_until_purge_and_startup_cleans_orphans
     rig2.app.chats.close(Leaving::Quit).await;
 }
 
+#[tokio::test]
+async fn undo_refuses_when_a_parent_folder_is_swapped_for_a_link_to_same_content_elsewhere() {
+    let (mut rig, id, version, ws) = setup().await;
+    let sub = ws.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    let target = sub.join("t.txt");
+    std::fs::write(&target, b"before\n").unwrap();
+    let outside = rig.dir.path().join("outside-undo");
+    std::fs::create_dir_all(&outside).unwrap();
+    let elsewhere = outside.join("t.txt");
+    std::fs::write(&elsewhere, b"after\n").unwrap();
+    let prompt = script(json!([
+        { "id": "w-link-undo", "name": "write", "arguments": { "path": "sub/t.txt", "content": "after\n" }, "inside": true }
+    ]));
+    let t = rig.send(id, None, version, &prompt).await;
+    let awaiting = wait_tool(&mut rig, "awaiting").await;
+    decide(&rig, id, t["request"].as_str().unwrap(), awaiting["call"]["seq"].as_i64().unwrap(), true, false).unwrap();
+    let done = rig.done(&t["request"]).await;
+    assert_eq!(done["status"], "done", "{done}");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "after\n");
+
+    // Replace the parent folder with a link/junction to another folder holding a same-named file with identical post
+    // content. Undo must not follow the link and overwrite the file elsewhere.
+    std::fs::rename(&sub, ws.join("sub-old")).unwrap();
+    make_link(&sub, &outside);
+    let reply = MessageId(t["reply"].as_i64().unwrap());
+    let result = undo(&rig, id, reply).await;
+    assert_eq!(result["ok"], false, "undo must refuse after the parent link swap: {result}");
+    assert!(result["failed"].as_array().unwrap().iter().any(|p| p.as_str().unwrap().ends_with("t.txt")), "{result}");
+    assert_eq!(std::fs::read_to_string(&elsewhere).unwrap(), "after\n", "the file elsewhere is untouched");
+    #[cfg(windows)]
+    let _ = std::fs::remove_dir(&sub);
+    #[cfg(unix)]
+    let _ = std::fs::remove_file(&sub);
+    rig.app.chats.close(Leaving::Quit).await;
+}
+
+#[cfg(windows)]
+struct SubstDrive {
+    letter: char,
+}
+
+#[cfg(windows)]
+impl SubstDrive {
+    fn new(target: &Path) -> Self {
+        use windows_sys::Win32::Storage::FileSystem::GetLogicalDrives;
+        let used = unsafe { GetLogicalDrives() };
+        for letter in ['V', 'W', 'X', 'Y', 'Z'] {
+            let bit = 1u32 << (letter as u8 - b'A');
+            if used & bit != 0 {
+                continue;
+            }
+            let target_text = target.to_string_lossy().into_owned();
+            let status = Command::new("subst")
+                .args([format!("{letter}:"), target_text])
+                .status()
+                .expect("subst runs");
+            if status.success() {
+                return Self { letter };
+            }
+        }
+        panic!("no free drive letter for subst in {target:?}");
+    }
+
+    fn root(&self) -> PathBuf {
+        PathBuf::from(format!("{}:\\", self.letter))
+    }
+}
+
+#[cfg(windows)]
+impl Drop for SubstDrive {
+    fn drop(&mut self) {
+        let _ = Command::new("subst")
+            .args([format!("{}:", self.letter), "/D".to_string()])
+            .status();
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn undo_works_on_a_subst_drive_while_the_parent_link_check_stays() {
+    let (mut rig, _default_id, _version, _ws) = setup().await;
+    let real = rig.dir.path().join("subst-real");
+    std::fs::create_dir_all(&real).unwrap();
+    let file = real.join("t.txt");
+    std::fs::write(&file, b"before\n").unwrap();
+    let drive = SubstDrive::new(&real);
+    let ws_sub = drive.root();
+    let (id, version) = create_pi(&rig, &ws_sub, None, None).await;
+    let prompt = script(json!([
+        { "id": "w-subst", "name": "write", "arguments": { "path": "t.txt", "content": "after\n" }, "inside": true }
+    ]));
+    let t = rig.send(id, None, version, &prompt).await;
+    let awaiting = wait_tool(&mut rig, "awaiting").await;
+    decide(&rig, id, t["request"].as_str().unwrap(), awaiting["call"]["seq"].as_i64().unwrap(), true, false).unwrap();
+    let done = rig.done(&t["request"]).await;
+    assert_eq!(done["status"], "done", "{done}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "after\n", "write reached the folder behind the subst drive");
+    let reply = MessageId(t["reply"].as_i64().unwrap());
+    let result = undo(&rig, id, reply).await;
+    assert_eq!(result["ok"], true, "undo succeeds through a subst drive alias: {result}");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "before\n", "undo restored the original through the subst drive");
+    rig.app.chats.close(Leaving::Quit).await;
+    drop(drive);
+}
+
 #[test]
 fn extension_always_asks_for_write_edit_blocks_unc_and_links_to_outside_or_remote() {
     let dir = tempfile::tempdir().unwrap();
@@ -996,4 +1204,46 @@ console.log(JSON.stringify({ write, edit, confirms }));
     assert_eq!(ro["write"]["block"], true, "{ro}");
     assert_eq!(ro["edit"]["block"], true, "{ro}");
     assert_eq!(ro["confirms"], 0, "read-only blocks write/edit without offering confirmation: {ro}");
+}
+
+#[test]
+fn extension_blocks_write_and_edit_when_either_override_did_not_register() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("ws");
+    std::fs::create_dir_all(&ws).unwrap();
+    let ext = dir.path().join("ext.js");
+    std::fs::write(&ext, super::super::pi::PI_EXTENSION_JS).unwrap();
+    std::fs::write(dir.path().join("plinth-pi-gate.json"), serde_json::to_string(&json!({"enabled": ["read", "ls", "write", "edit"], "workspace": ws})).unwrap()).unwrap();
+    let harness = dir.path().join("harness-failed-register.mjs");
+    std::fs::write(
+        &harness,
+        r#"
+import { pathToFileURL } from "node:url";
+const [,, extPath] = process.argv;
+const mod = await import(pathToFileURL(extPath).href);
+const handlers = {};
+const registered = [];
+mod.default({
+  on(name, fn) { (handlers[name] ||= []).push(fn); },
+  registerTool(t) {
+    if (t.name === "edit") throw new Error("synthetic edit registration failure");
+    registered.push(t.name);
+  },
+});
+let confirms = 0;
+const ctx = { cwd: ".", ui: { confirm: async () => { confirms++; return true; }, notify: () => {} }, getSystemPromptOptions: () => ({}) };
+const write = await handlers.tool_call[0]({ toolName: "write", toolCallId: "w", input: { path: "a.txt", content: "x" } }, ctx);
+const edit = await handlers.tool_call[0]({ toolName: "edit", toolCallId: "e", input: { path: "a.txt", edits: [{ oldText: "a", newText: "b" }] } }, ctx);
+console.log(JSON.stringify({ registered, write, edit, confirms }));
+"#,
+    )
+    .unwrap();
+    let got = node(&harness, &[ext.to_str().unwrap()]);
+    for key in ["write", "edit"] {
+        assert_eq!(got[key]["block"], true, "{key} is blocked when an override failed: {got}");
+        assert_eq!(got[key]["terminate"], true, "{key}: {got}");
+        assert!(got[key]["reason"].as_str().unwrap_or("").contains("could not be registered"), "{key}: {got}");
+    }
+    assert_eq!(got["confirms"], 0, "no confirmation is offered for a tool whose override failed: {got}");
+    assert_eq!(got["registered"], json!(["write"]), "only the tool that registered is recorded: {got}");
 }

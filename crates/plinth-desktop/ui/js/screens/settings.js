@@ -20,7 +20,7 @@ import { applyUiFont, composeFontStacks, fontInputState, normalizeUiFont } from 
 import { piComponent, ensure as ensurePi, uninstall as uninstallPi, cancel as cancelPi } from '../pi-component.js';
 
 const el = () => $('[data-view=settings]');
-const T = { guide: 'cherry', scan: null, scanning: false, cleaning: false, cleaned: null, diag: null, busyDiag: false, checking: false, legacyBusy: false, fw: undefined, show: { access: false, management: false }, busy: null, extBusy: false, extDraft: null, remoteErr: null, tokShow: false, tokEdit: false, tokDraft: '', msTokShow: false, msTokEdit: false, msTokDraft: '', customRole: null, customShow: false, customDraft: '', notesOpen: false, audioHosts: undefined, audioHostsLoading: false, audioHostOps: new Map(), audioStopErrors: new Map(), audioHostError: null, fontDraft: null, fontBusy: false, fontError: null };
+const T = { guide: 'cherry', scan: null, scanning: false, cleaning: false, cleaned: null, diag: null, busyDiag: false, checking: false, legacyBusy: false, fw: undefined, show: { access: false, management: false }, busy: null, extBusy: false, extDraft: null, remoteErr: null, tokShow: false, tokEdit: false, tokDraft: '', msTokShow: false, msTokEdit: false, msTokDraft: '', ghTokShow: false, ghTokEdit: false, ghTokDraft: '', ghTokTest: null, ghTokBusy: false, customRole: null, customShow: false, customDraft: '', notesOpen: false, audioHosts: undefined, audioHostsLoading: false, audioHostOps: new Map(), audioStopErrors: new Map(), audioHostError: null, fontDraft: null, fontBusy: false, fontError: null };
 // Settings → Storage (issue #125): the two choices for a new root, the plan of a move, and the move running now.
 const MOVE = { target: null, plan: null, busy: false, err: null, errCode: null, run: null, adding: false };
 // The folder a "remove from the list" dialog is about (issue #292). Taking a folder out of the list never touches it.
@@ -372,6 +372,7 @@ function networkCard() {
       </div>
       <p class="t-meta" id="s-dl-note">${t('settings.a_mirror_first_then_import')}</p>
       <div class="field"><label for="s-proxy">${t('settings.network_proxy')} <span class="hint">${t('settings.optional_downloads_and_update_checks')}</span></label><input class="input mono" id="s-proxy" data-s="proxy" value="${esc(s.proxy || '')}" placeholder="http://127.0.0.1:7890" autocomplete="off"><span class="hint">${t('settings.proxy_format_hint')} <code>http://127.0.0.1:7890</code></span></div>
+      ${githubTokenField()}
       ${tokenField()}
       ${msTokenField()}
       <div class="field"><label for="s-limit">${t('settings.download_speed_limit')}</label><input class="input" id="s-limit" disabled value="${ta('settings.not_supported_yet')}"><span class="hint">${t('settings.the_download_engine_has_no')}</span></div>
@@ -421,6 +422,79 @@ function msTokenField() {
     <div class="chips"><button class="btn btn-primary sm" data-action="mstok-save">${ico('save', true)}${t('settings.save_token')}</button>
       ${set ? `<button class="btn btn-ghost sm" data-action="mstok-cancel">${t('settings.cancel')}</button>` : `<button class="btn btn-ghost sm" data-action="mstok-open">${ico('external', true)}${t('settings.open_the_token_page')}</button>`}</div><span class="hint">${t('settings.modelscope_token_hint')}</span></div>`;
 }
+/* ---------- GitHub token for engine updates (issue #762) ----------
+   Saved only in Windows Credential Manager (`plinth_runtime::secrets`, its own target), never in settings, logs or the
+   page: `settings.github_token` only carries whether one is saved, the active source and whether this system can save.
+   The test calls `/rate_limit`; a rejected token (401) is reported and the anonymous quota is shown. On Linux saving is
+   not offered and the card says why; the environment variables keep working. */
+const GH_TOKEN_URL = 'https://github.com/settings/personal-access-tokens/new';
+function githubTokenTestBlock() {
+  const r = T.ghTokTest;
+  if (!r) return '';
+  const source = t(`settings.github_token_source.${r.source || 'anonymous'}`);
+  const time = r.reset_at ? fmtDateTime(Number(r.reset_at) * 1000) : '';
+  if (!r.ok) {
+    return `<div class="notice caution" id="gh-token-test" data-ok="false" role="status">${ico('warning')}<div class="grow"><p class="t-item">${t('settings.github_token_test_unreachable')}</p></div></div>`;
+  }
+  const invalid = r.token_invalid === true;
+  const hasQuota = r.remaining != null && r.limit != null;
+  const line = invalid
+    ? (hasQuota ? t('settings.github_token_fallback', { remaining: r.remaining, limit: r.limit, time }) : t('settings.github_token_result_reset_only', { source: t('settings.github_token_source.anonymous'), time }))
+    : (hasQuota ? t('settings.github_token_result', { source, remaining: r.remaining, limit: r.limit, time }) : t('settings.github_token_result_reset_only', { source, time }));
+  return `<div class="notice ${invalid ? 'caution' : 'ok-note'}" id="gh-token-test" data-ok="true" data-source="${esc(r.source || 'anonymous')}" data-token-invalid="${invalid}" role="status">${ico(invalid ? 'warning' : 'check')}<div class="grow">${invalid ? `<p class="t-item">${t('settings.github_token_invalid')}</p>` : ''}<p class="t-meta">${esc(line)}</p></div></div>`;
+}
+function githubTokenField() {
+  const gt = S.settings?.github_token || { saved: false, source: 'anonymous', can_save: false, token_page: GH_TOKEN_URL };
+  const canSave = gt.can_save === true;
+  const saved = gt.saved === true;
+  const source = gt.source || 'anonymous';
+  const sourceLine = `<p class="t-meta" id="gh-token-source" data-github-token-source="${esc(source)}">${esc(t('settings.github_token_source', { source: t(`settings.github_token_source.${source}`) }))}</p>`;
+  const page = gt.token_page || GH_TOKEN_URL;
+  const openBtn = `<button class="btn btn-ghost sm" data-action="ghtok-open-page" data-url="${esc(page)}">${ico('external', true)}${t('settings.github_token_create')}</button>`;
+  const testBtn = `<button class="btn btn-outline sm" data-action="ghtok-test"${T.ghTokBusy ? ' aria-disabled="true"' : ''}>${ico('refresh', true)}${t(T.ghTokBusy ? 'settings.github_token_testing' : 'settings.github_token_test')}</button>`;
+  const head = `<span class="lbl">${t('settings.github_token')} <span class="hint">${t('settings.github_token_optional_hint')}</span></span>`;
+  if (!canSave) {
+    return `<div class="field key-field" id="f-gh-token" data-github-token-can-save="false">${head}
+      <span class="hint" id="gh-token-linux">${t('settings.github_token_linux')}</span>
+      ${sourceLine}
+      <div class="chips">${testBtn}${openBtn}</div>${githubTokenTestBlock()}</div>`;
+  }
+  const editing = T.ghTokEdit || !saved;
+  if (!editing) {
+    return `<div class="field key-field" id="f-gh-token" data-github-token-can-save="true" data-github-token-saved="true">${head}
+      <div class="key-row"><code class="keybox mono" id="s-gh-token-box">${MASK}</code><span class="badge sage plain">${ico('success', true)}${t('common.saved')}</span>
+      <button class="btn btn-outline sm" data-action="ghtok-edit"${T.ghTokBusy ? ' aria-disabled="true"' : ''}>${ico('refresh', true)}${t('settings.replace')}</button>
+      <button class="btn btn-outline sm" data-action="ghtok-remove"${T.ghTokBusy ? ' aria-disabled="true"' : ''}>${ico('close', true)}${t('settings.github_token_remove')}</button></div>
+      <div class="chips">${testBtn}${openBtn}</div>
+      <span class="hint">${t('settings.github_token_hint')}</span>${sourceLine}${githubTokenTestBlock()}</div>`;
+  }
+  return `<div class="field key-field" id="f-gh-token" data-github-token-can-save="true" data-github-token-saved="${saved}">
+    <label for="s-gh-token">${head}</label>
+    <div class="input-row"><input class="input mono" id="s-gh-token" type="${T.ghTokShow ? 'text' : 'password'}" value="${esc(T.ghTokDraft)}" placeholder="github_pat_…" autocomplete="off" spellcheck="false" autocapitalize="off">
+      <button class="icon-btn" data-action="ghtok-toggle" aria-pressed="${T.ghTokShow}" aria-label="${ta('settings.token', { tokShow: T.ghTokShow ? t('settings.hide') : t('settings.show') })}">${ico(T.ghTokShow ? 'eye-off' : 'eye')}</button></div>
+    <div class="chips"><button class="btn btn-primary sm" data-action="ghtok-save"${T.ghTokBusy ? ' aria-disabled="true"' : ''}>${ico('save', true)}${t('settings.save_token')}</button>
+      ${saved ? `<button class="btn btn-ghost sm" data-action="ghtok-cancel">${t('settings.cancel')}</button>` : ''}${testBtn}${openBtn}</div>
+    <span class="hint">${t('settings.github_token_hint')}</span>${sourceLine}${githubTokenTestBlock()}</div>`;
+}
+/** Switch to Settings → Network, open its card and focus the GitHub token field (the engine update notice's entry). */
+export function openGithubToken() {
+  const view = el();
+  if (!view) return false;
+  const net = document.getElementById('settings-network');
+  if (net) net.open = true;
+  for (const item of view.querySelectorAll('.preferences-nav button')) {
+    if (item.dataset.group === 'network') item.setAttribute('aria-current', 'location');
+    else item.removeAttribute('aria-current');
+  }
+  const field = document.getElementById('f-gh-token');
+  if (!field) return false;
+  field.scrollIntoView({ block: 'center' });
+  const input = document.getElementById('s-gh-token');
+  if (input) input.focus();
+  else field.querySelector('button[data-action="ghtok-edit"], button[data-action="ghtok-test"]')?.focus();
+  return true;
+}
+
 /* ---------- remote access (local network access) ---------- */
 const MASK = '••••••••••••••••••••••••';
 const rpill = (c, t, i) => `<span class="badge ${c} plain">${i ? ico(i, true) : ''}${esc(t)}</span>`;
@@ -1271,6 +1345,59 @@ export const actions = {
     T.tokDraft = ''; T.tokShow = false; T.tokEdit = false;
     await patch({ hf_token: v }, t('settings.token_saved'));
   },
+  'ghtok-toggle'(b) {
+    T.ghTokShow = !T.ghTokShow;
+    const inp = document.getElementById('s-gh-token');
+    if (inp) inp.type = T.ghTokShow ? 'text' : 'password';
+    b.setAttribute('aria-pressed', String(T.ghTokShow));
+    b.setAttribute('aria-label', `${T.ghTokShow ? t('settings.hide') : t('settings.show')}${t('settings.token_2')}`);
+    b.innerHTML = ico(T.ghTokShow ? 'eye-off' : 'eye');
+  },
+  async 'ghtok-save'(b) {
+    if (T.ghTokBusy) return;
+    const v = (document.getElementById('s-gh-token')?.value || '').trim();
+    if (!v) return bad(b, t('settings.github_token_empty'));
+    if (/\s/.test(v)) return bad(b, t('settings.github_token_bad_format'));
+    T.ghTokBusy = true; render();
+    try {
+      const gt = await api.githubTokenSave(v);
+      S.settings = { ...S.settings, github_token: gt };
+      T.ghTokDraft = ''; T.ghTokShow = false; T.ghTokEdit = false; T.ghTokTest = null;
+      toast(t('settings.github_token_saved_toast'));
+    } catch (e) {
+      T.ghTokBusy = false; render();
+      toast(e.message || String(e), 'error');
+      return;
+    }
+    T.ghTokBusy = false; render();
+  },
+  'ghtok-edit'() { if (T.ghTokBusy) return; T.ghTokEdit = true; T.ghTokDraft = ''; T.ghTokTest = null; render(); document.getElementById('s-gh-token')?.focus(); },
+  'ghtok-cancel'() { T.ghTokEdit = false; T.ghTokDraft = ''; T.ghTokShow = false; render(); },
+  async 'ghtok-remove'(b) {
+    if (T.ghTokBusy) return;
+    if (!(await confirmDialog({ title: t('settings.github_token_confirm_title'), body: t('settings.github_token_confirm_body'), ok: t('settings.github_token_remove'), cancel: t('settings.keep_it'), danger: true }))) return;
+    T.ghTokBusy = true; render();
+    try {
+      const gt = await api.githubTokenRemove();
+      S.settings = { ...S.settings, github_token: gt };
+      T.ghTokDraft = ''; T.ghTokShow = false; T.ghTokEdit = false; T.ghTokTest = null;
+      toast(t('settings.github_token_removed_toast'));
+    } catch (e) { T.ghTokBusy = false; render(); toast(e.message || String(e), 'error'); return; }
+    T.ghTokBusy = false; render();
+  },
+  async 'ghtok-test'() {
+    if (T.ghTokBusy) return;
+    T.ghTokBusy = true; T.ghTokTest = null; render();
+    try {
+      const r = await api.githubTokenTest();
+      T.ghTokTest = r;
+      if (r && typeof r === 'object') S.settings = { ...S.settings, github_token: { saved: r.saved, source: r.source, can_save: r.can_save, token_page: r.token_page } };
+    } catch {
+      T.ghTokTest = { ok: false, source: S.settings?.github_token?.source || 'anonymous', status: 0 };
+    }
+    T.ghTokBusy = false; render();
+  },
+  async 'ghtok-open-page'(b) { try { await api.openUrl(b?.dataset?.url || S.settings?.github_token?.token_page || GH_TOKEN_URL); } catch (e) { toast(e.message || String(e), 'error'); } },
   'tok-edit'() { T.tokEdit = true; T.tokDraft = ''; render(); document.getElementById('s-hf-token')?.focus(); },
   'tok-cancel'() { T.tokEdit = false; T.tokDraft = ''; T.tokShow = false; render(); },
   async 'tok-clear'(b) {
@@ -1487,6 +1614,7 @@ export function onInput(e) {
   if (e.target?.id === 's-ui-font') { rememberFontDraft(e.target.value); return; }
   if (e.target?.id === 's-hf-token') T.tokDraft = e.target.value;
   if (e.target?.id === 's-ms-token') T.msTokDraft = e.target.value;
+  if (e.target?.id === 's-gh-token') T.ghTokDraft = e.target.value;
   if (e.target?.id === customInputId()) T.customDraft = e.target.value;
   if (e.target?.id === 's-ext-url') T.extDraft = { ...(T.extDraft || { protocol: document.getElementById('s-ext-protocol')?.value || 'openai' }), url: e.target.value };
 }
@@ -1501,6 +1629,7 @@ export function onKey(e) {
   }
   if (e.key === 'Enter' && e.target?.id === 's-hf-token') { e.preventDefault(); actions['tok-save'](document.querySelector('[data-action="tok-save"]')); }
   if (e.key === 'Enter' && e.target?.id === 's-ms-token') { e.preventDefault(); actions['mstok-save'](document.querySelector('[data-action="mstok-save"]')); }
+  if (e.key === 'Enter' && e.target?.id === 's-gh-token') { e.preventDefault(); actions['ghtok-save'](document.querySelector('[data-action="ghtok-save"]')); }
   if (e.key === 'Enter' && e.target?.id === customInputId()) { e.preventDefault(); actions['rk-custom-save'](document.querySelector('[data-action="rk-custom-save"]')); }
 }
 export async function onChange(e) {

@@ -6,6 +6,7 @@
 pub(super) mod bridge;
 pub(super) mod changes;
 pub(super) mod session;
+pub(super) mod shell;
 pub(super) mod turn;
 
 use super::{super::state::App, own::Own};
@@ -53,6 +54,7 @@ pub(super) struct PiHost {
     executable: RwLock<Option<PathBuf>>,
     runtimes: Mutex<HashMap<ConversationId, Arc<PiRuntime>>>,
     generations: AtomicU64,
+    shells: shell::ShellRegistry,
     #[cfg(test)]
     test_program: Mutex<Option<(String, Vec<OsString>)>>,
     #[cfg(test)]
@@ -93,6 +95,7 @@ pub(super) struct Prepared {
     pub process: Arc<PiProcess>,
     pub generation: u64,
     pub workspace: PathBuf,
+    pub shell: shell::ShellSpec,
 }
 
 pub(super) struct PiProcess {
@@ -112,6 +115,7 @@ impl PiHost {
             executable: RwLock::new(None),
             runtimes: Mutex::new(HashMap::new()),
             generations: AtomicU64::new(1),
+            shells: shell::ShellRegistry::new(),
             #[cfg(test)]
             test_program: Mutex::new(None),
             #[cfg(test)]
@@ -213,8 +217,14 @@ impl PiHost {
         self.generations.fetch_add(1, Ordering::SeqCst)
     }
 
+    /// The tracked command trees this host started for Pi turns.
+    pub(super) fn shells(&self) -> shell::ShellRegistry {
+        self.shells.clone()
+    }
+
     /// Kills everything this conversation's runtime currently owns, synchronously, when the conversation is deleted.
     pub(super) fn stop_conversation_now(&self, id: ConversationId) {
+        self.shells.cancel_conversation(id);
         let rt = self.runtimes.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
         if let Some(rt) = rt {
             rt.epoch.fetch_add(1, Ordering::SeqCst);
@@ -232,6 +242,7 @@ impl PiHost {
 
     /// Forced stop for all conversations (Plinth quit/close). Active turn runners also finish as stopped.
     pub(super) async fn shutdown(&self) {
+        self.shells.cancel_all();
         let runtimes: Vec<Arc<PiRuntime>> = self.runtimes.lock().unwrap_or_else(|p| p.into_inner()).drain().map(|(_, r)| r).collect();
         let mut processes = Vec::new();
         for rt in runtimes {
@@ -349,6 +360,7 @@ impl PiHost {
     ) -> Result<Prepared, Coded> {
         let (executable, test_program) = self.ensure_executable()?;
         let workspace = self.resolve_workspace(own, conversation)?;
+        let shell = shell::resolve_shell();
         let history = session::history_without_prompt(path, Some(prompt));
         let history_key = session::history_key(&history, target, &workspace);
         let effective = serde_json::to_string(&json!({
@@ -356,6 +368,7 @@ impl PiHost {
             "params": own.params(app),
             "system_prompt": own.system(None),
             "tools": tools,
+            "shell": shell.gate_json(),
         }))
         .unwrap_or_default();
         let config_key = format!("{executable:?}|{test_program:?}|{}|{target:?}|{}|{effective}", inst.instance_id, workspace.to_string_lossy());
@@ -369,7 +382,7 @@ impl PiHost {
                     && st.config_key == config_key
                     && st.history_key.as_deref() == Some(history_key.as_str())
                 {
-                    return Ok(Prepared { runtime: rt.clone(), process, generation: st.generation, workspace });
+                    return Ok(Prepared { runtime: rt.clone(), process, generation: st.generation, workspace, shell });
                 }
             }
         }
@@ -381,7 +394,7 @@ impl PiHost {
         let epoch = rt.epoch.load(Ordering::SeqCst);
         let generation = self.next_generation();
         let process = self
-            .spawn_process(app, store, conversation, target, inst, own, &workspace, &history, &executable, test_program.as_ref().map(|(p, a)| (p.as_str(), a.as_slice())), tools)
+            .spawn_process(app, store, conversation, target, inst, own, &workspace, &history, &executable, test_program.as_ref().map(|(p, a)| (p.as_str(), a.as_slice())), tools, &shell)
             .await?;
         if rt.epoch.load(Ordering::SeqCst) != epoch {
             // Deleted/shut down while the process was starting: it must not survive.
@@ -396,13 +409,13 @@ impl PiHost {
             st.history_key = None;
             st.context_files.clear();
         }
-        Ok(Prepared { runtime: rt, process, generation, workspace })
+        Ok(Prepared { runtime: rt, process, generation, workspace, shell })
     }
 
     pub(super) fn resolve_workspace(&self, own: &Own, conversation: ConversationId) -> Result<PathBuf, Coded> {
         if let Some(ws) = own.workspace() {
             let path = PathBuf::from(ws);
-            if !path.is_absolute() || !path.is_dir() {
+            if changes::is_remote_or_device(ws) || !path.is_absolute() || !path.is_dir() {
                 return Err(Coded::new(Code::PiWorkspaceUnsupported).with("path", ws));
             }
             return Ok(path);
@@ -426,6 +439,7 @@ impl PiHost {
         executable: &Path,
         test_program: Option<(&str, &[OsString])>,
         tools: &[String],
+        shell: &shell::ShellSpec,
     ) -> Result<Arc<PiProcess>, Coded> {
         let parent = self.data_dir.join("pi");
         std::fs::create_dir_all(&parent).map_err(|_| Coded::new(Code::PiFailed))?;
@@ -493,6 +507,7 @@ impl PiHost {
         let gate_config = json!({
             "enabled": tools,
             "workspace": workspace.to_string_lossy(),
+            "shell": shell.gate_json(),
         });
         if std::fs::write(&extension_path, PI_EXTENSION_JS).is_err()
             || std::fs::write(agent_dir.join("plinth-pi-gate.json"), gate_config.to_string()).is_err()

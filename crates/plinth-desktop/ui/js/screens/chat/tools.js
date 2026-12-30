@@ -74,6 +74,7 @@ const toolTitle = (server, tool, fn) => {
   if (server === 'file' && tool === 'ls') return t('chats.tool_ls_name');
   if (server === 'file' && tool === 'write') return t('chats.tool_write_name');
   if (server === 'file' && tool === 'edit') return t('chats.tool_edit_name');
+  if (server === 'shell') return t('chats.tool_shell_name', { shell: tool || fn || '' });
   return t('chats.tool_unknown_name', { name: tool || fn || '' });
 };
 const grantLabel = (g) => toolTitle(g.server, g.tool, '');
@@ -137,6 +138,9 @@ export function drawMenu() {
 
 export function destHtml(c) {
   const parts = [];
+  if (pi.isPi(c) && pi.permissionOf(c) === 'full') {
+    parts.push(`<button type="button" class="chat-full-badge" data-action="pi-full-exit" aria-label="${ta('chats.pi_full_badge_aria')}" title="${ta('chats.pi_full_badge_title')}">${ico('warning', true)}<span>${esc(t('chats.pi_perm_full'))}</span><span class="chat-full-badge-hint">${esc(t('chats.pi_full_badge_switch'))}</span></button>`);
+  }
   if (!pi.isPi(c) && searchOn(c)) {
     const target = targets.targetOf(c);
     const cloud = target?.kind === 'service';
@@ -190,6 +194,28 @@ function resultHtml(text) {
 
 const callName = (call) => toolTitle(call.server, call.tool, call.function_name);
 
+/** The command, working folder and timeout of a shell call: from the host's merged shell extra when present, otherwise
+ *  from the model's JSON arguments. */
+function shellInfo(call) {
+  if (!call || call.server !== 'shell') return null;
+  const meta = call.shell && typeof call.shell === 'object' && !Array.isArray(call.shell) ? call.shell : {};
+  let args = null;
+  try {
+    const parsed = JSON.parse(String(call.arguments ?? ''));
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) args = parsed;
+  } catch { /* not JSON */ }
+  const command = typeof meta.command === 'string' ? meta.command : (typeof args?.command === 'string' ? args.command : '');
+  const cwd = typeof meta.cwd === 'string' ? meta.cwd : '';
+  const rawTimeout = Number.isFinite(Number(meta.timeout_secs)) ? Number(meta.timeout_secs) : Number.isFinite(Number(args?.timeout)) ? Number(args.timeout) : 120;
+  return { meta, command, cwd, timeout: rawTimeout };
+}
+
+const shellExitText = (shell) => {
+  const code = shell.meta.exit_code;
+  if (code !== null && code !== undefined && code !== '' && Number.isFinite(Number(code))) return t('chats.tool_shell_exit', { code: Number(code) });
+  return '';
+};
+
 /** Diff lines from the host (`-` removed, `+` added, space context) with no HTML from file contents. */
 function diffHtml(text) {
   return String(text ?? '').split('\n').map((line) => {
@@ -211,33 +237,43 @@ export function cardHtml(m, call) {
   const key = cardKey(m, call.seq);
   const open = openCards.has(key);
   const summary = summaryOf(call);
+  const shell = shellInfo(call);
+  const timedOut = shell?.meta.timed_out === true;
   const spin = state === 'running' ? '<span class="chat-tool-spin" aria-hidden="true"></span>' : '';
-  const pill = `<span class="badge plain ${BADGE[state] || 'mist'}">${spin}${t(`chats.tool_status_${state}`)}</span>`;
+  const statusLabel = timedOut && state === 'failed' ? t('chats.tool_status_timed_out') : t(`chats.tool_status_${state}`);
+  const pill = `<span class="badge plain ${BADGE[state] || 'mist'}">${spin}${esc(statusLabel)}</span>`;
   const newBadge = call.new_file ? `<span class="badge plain sage chat-tool-new">${t('chats.tool_new_file')}</span>` : '';
   const stop = state === 'running' ? `<button type="button" class="btn btn-ghost sm" data-action="chat-tool-stop">${t('common.stop')}</button>` : '';
   const toggle = `<button type="button" class="btn btn-ghost sm" data-action="chat-tool-toggle" data-seq="${call.seq}" aria-expanded="${open}">${ico(open ? 'chevron-down' : 'chevron-right', true)}<span>${t(open ? 'chats.tool_collapse' : 'chats.tool_expand')}</span></button>`;
   let note = '';
   if (state === 'denied') note = t('chats.tool_denied_note');
+  else if (shell && timedOut) note = t('chats.tool_shell_timed_out_note', { seconds: shell.timeout });
+  else if (shell && (state === 'stopped' || state === 'interrupted')) note = t(shell.meta.started === false ? 'chats.tool_shell_not_run_note' : 'chats.tool_shell_stopped_note');
   else if (state === 'stopped') note = t('chats.tool_stopped_note');
   else if (state === 'interrupted') note = t('chats.tool_interrupted_note');
   else if (state === 'failed' && call.result) note = String(call.result);
   const undoNote = undoNoteOf(call, state);
+  const shellCommand = shell ? `<pre class="chat-tool-pre chat-tool-command" tabindex="0">${esc(shell.command)}</pre>
+      <p class="t-meta chat-tool-shell-info">${shell.cwd ? `<span class="chat-tool-cwd">${esc(t('chats.tool_shell_cwd'))}: <code class="mono" dir="auto">${esc(shell.cwd)}</code></span> · ` : ''}${esc(t('chats.tool_shell_timeout_value', { seconds: shell.timeout }))}</p>
+      ${shellExitText(shell) ? `<p class="t-meta chat-tool-exit">${esc(shellExitText(shell))}</p>` : ''}
+      <p class="t-meta chat-tool-undo-note chat-tool-shell-undo">${esc(t('chats.tool_shell_undo_note'))}</p>` : '';
   const result = call.result != null ? `<p class="t-meta">${t('chats.tool_result_label')}</p><pre class="chat-tool-pre chat-tool-result" tabindex="0">${resultHtml(call.result)}</pre>` : '';
   const diff = call.diff ? `<p class="t-meta">${t('chats.tool_diff_label')}</p><pre class="chat-tool-pre chat-tool-diff" tabindex="0">${diffHtml(call.diff)}</pre>` : '';
+  const input = shell ? '' : `<p class="t-meta">${t('chats.tool_input_label')}</p>
+      <pre class="chat-tool-pre" tabindex="0">${esc(prettyInput(call.arguments))}</pre>`;
   const body = open ? `<div class="chat-tool-body">
-      <p class="t-meta">${t('chats.tool_input_label')}</p>
-      <pre class="chat-tool-pre" tabindex="0">${esc(prettyInput(call.arguments))}</pre>
+      ${input}
       ${diff}
       ${result}
       ${undoNote ? `<p class="t-meta chat-tool-undo-note">${esc(undoNote)}</p>` : ''}
       ${state === 'done' || state === 'failed' ? `<p class="t-meta chat-tool-untrusted">${t('chats.tool_from_tool')}</p>` : ''}
     </div>` : '';
-  return `<div class="chat-tool" data-state="${esc(state)}" data-seq="${call.seq}" data-msg-id="${esc(m.id ?? '')}">
+  return `<div class="chat-tool" data-state="${esc(state)}" data-seq="${call.seq}" data-msg-id="${esc(m.id ?? '')}"${timedOut ? ' data-timed-out="1"' : ''}>
     <div class="chat-tool-head">
-      <span class="chat-tool-ic">${ico(call.server === 'search' ? 'search' : call.server === 'file' ? (call.tool === 'ls' ? 'folder' : 'file') : 'info', true)}</span>
-      <span class="chat-tool-title"><b>${esc(callName(call))}</b>${summary ? `<span class="chat-tool-sub">${esc(summary)}</span>` : ''}</span>
+      <span class="chat-tool-ic">${ico(call.server === 'search' ? 'search' : call.server === 'file' ? (call.tool === 'ls' ? 'folder' : 'file') : call.server === 'shell' ? 'terminal' : 'info', true)}</span>
+      <span class="chat-tool-title"><b>${esc(callName(call))}</b>${summary && !shell ? `<span class="chat-tool-sub">${esc(summary)}</span>` : ''}</span>
       ${newBadge}<span class="chat-tool-state">${pill}</span>${stop}${toggle}
-    </div>${note ? `<p class="chat-tool-note">${esc(note)}</p>` : ''}${undoNote ? `<p class="t-meta chat-tool-undo-note">${esc(undoNote)}</p>` : ''}${body}</div>`;
+    </div>${shellCommand}${note ? `<p class="chat-tool-note">${esc(note)}</p>` : ''}${undoNote && !shell ? `<p class="t-meta chat-tool-undo-note">${esc(undoNote)}</p>` : ''}${body}</div>`;
 }
 
 /* ---------- the confirmation dialog ---------- */
@@ -268,6 +304,10 @@ const confirmTarget = (c, call) => {
     const host = hostOf();
     return host ? t('chats.tool_target_search', { host }) : t('chats.tool_target_search_unknown');
   }
+  if (call.server === 'shell') {
+    const shell = shellInfo(call);
+    return t('chats.tool_target_shell', { cwd: shell?.cwd || pi.workspaceOf(c) || '' });
+  }
   if (call.server === 'file') {
     const tool = call.tool || call.function_name || '';
     if ((tool === 'write' || tool === 'edit') && call.inside === true) return t('chats.tool_target_file_inside', { tool });
@@ -294,11 +334,18 @@ function paintConfirm() {
   if (!dlg || !pending) return;
   const { c, call } = pending;
   const isPi = pi.isPi(c);
+  const shell = shellInfo(call);
   const boundary = isPi ? `<p class="t-meta chat-tool-boundary">${t('chats.pi_confirm_boundary')}</p>` : '';
+  const shellBoundary = shell ? `<p class="notice chat-tool-not-sandbox" role="note">${esc(t('chats.shell_confirm_boundary'))}</p>` : '';
   const rememberNote = t(isPi ? 'chats.pi_tool_remember_note' : 'chats.tool_remember_note');
-  const canRemember = call.can_remember !== false;
+  const canRemember = call.can_remember !== false && call.server !== 'shell';
   const diff = call.diff ? `<dt>${t('chats.tool_confirm_diff')}</dt><dd>${call.new_file ? `<p class="t-meta chat-tool-new">${t('chats.tool_new_file')}</p>` : ''}<pre class="chat-tool-pre chat-tool-diff" tabindex="0">${diffHtml(call.diff)}</pre></dd>` : '';
   const remember = canRemember ? `<label class="chat-tool-remember"><input type="checkbox" id="chat-tool-remember"${pending.remember ? ' checked' : ''}><span class="grow"><span>${esc(t('chats.tool_remember', { tool: call.tool || call.function_name || '' }))}</span><span class="t-meta">${rememberNote}</span></span></label>` : '';
+  const input = shell
+    ? `<dt>${t('chats.tool_confirm_input')}</dt><dd><pre class="chat-tool-pre chat-tool-command" tabindex="0">${esc(shell.command)}</pre></dd>
+      <dt>${t('chats.tool_shell_cwd')}</dt><dd><code class="mono chat-tool-cwd" dir="auto">${esc(shell.cwd || pi.workspaceOf(c) || '')}</code></dd>
+      <dt>${t('chats.tool_shell_timeout')}</dt><dd>${esc(t('chats.tool_shell_timeout_value', { seconds: shell.timeout }))}</dd>`
+    : `<dt>${t('chats.tool_confirm_input')}</dt><dd><pre class="chat-tool-pre" tabindex="0">${esc(prettyInput(call.arguments))}</pre></dd>`;
   dlg.setAttribute('aria-labelledby', 'chat-tool-confirm-title');
   const allowLabel = t(pending.remember && canRemember ? 'chats.tool_allow' : 'chats.tool_allow_once');
   dlg.innerHTML = `<div class="in chat-tool-confirm">
@@ -306,11 +353,12 @@ function paintConfirm() {
     <dl class="kv">
       <dt>${t('chats.tool_confirm_tool')}</dt><dd><b>${esc(callName(call))}</b></dd>
       <dt>${t('chats.tool_confirm_target')}</dt><dd>${esc(confirmTarget(c, call))}</dd>
-      <dt>${t('chats.tool_confirm_input')}</dt><dd><pre class="chat-tool-pre" tabindex="0">${esc(prettyInput(call.arguments))}</pre></dd>
+      ${input}
       ${diff}
       <dt>${t('chats.tool_confirm_dest')}</dt><dd>${esc(confirmDestination(c, call))}</dd>
     </dl>
     ${boundary}
+    ${shellBoundary}
     <p class="t-meta chat-tool-untrusted">${t('chats.tool_untrusted_note')}</p>
     ${remember}
     <p class="chat-tool-error t-meta" id="chat-tool-error" role="alert"></p>
@@ -356,7 +404,7 @@ export function sync() {
 async function decide(allow, remember = false) {
   if (!pending || pending.busy) return;
   const p = pending;
-  const canRemember = p.call.can_remember !== false;
+  const canRemember = p.call.can_remember !== false && p.call.server !== 'shell';
   p.busy = true;
   try {
     await api.chatsToolDecide({ id: p.cid, request: p.request, seq: p.seq, allow, remember: allow && remember && canRemember });

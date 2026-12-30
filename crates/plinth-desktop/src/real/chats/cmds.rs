@@ -107,8 +107,9 @@ pub struct CreateReq {
     /// Kept in memory only, and gone when Plinth quits.
     #[serde(default)]
     pub(super) temporary: bool,
+    /// JSON settings as sent by the page; kept raw so creation can tell an explicit permission from the default.
     #[serde(default)]
-    pub(super) settings: Option<Own>,
+    pub(super) settings: Option<Value>,
     /// 工具选择，不传就是工具全关。
     #[serde(default)]
     pub(super) tools: Option<ToolsChoice>,
@@ -132,7 +133,22 @@ pub(super) async fn create(app: &App, req: CreateReq) -> Result<Value, Coded> {
     if let Some(tools) = &req.tools {
         checked_tools(tools)?;
     }
-    if req.temporary && req.settings.as_ref().is_some_and(|own| own.mode() == super::own::ChatMode::Pi) {
+    let permission_given = req.settings.as_ref().and_then(|v| v.get("pi_permission")).is_some();
+    let mut own = match req.settings {
+        Some(value) => Some(serde_json::from_value::<Own>(value).map_err(|_| coded(Code::ChatNotAccepted, &[("detail", json!("the chat settings could not be read"))]))?),
+        None => None,
+    };
+    if let Some(own) = own.as_mut() {
+        // Full access is never imported or inherited: a new Pi conversation uses full only when this PC's setting says
+        // so and the caller did not explicitly choose another permission.
+        if own.mode() == super::own::ChatMode::Pi && !permission_given {
+            let full = app.ui.lock().unwrap_or_else(|p| p.into_inner()).get("pi_full_default").and_then(Value::as_bool).unwrap_or(false);
+            if full {
+                own.pi_permission = super::own::PiPermission::Full;
+            }
+        }
+    }
+    if req.temporary && own.as_ref().is_some_and(|own| own.mode() == super::own::ChatMode::Pi) {
         return Err(Coded::new(Code::PiTemporaryUnsupported));
     }
     let target = match req.target {
@@ -140,7 +156,7 @@ pub(super) async fn create(app: &App, req: CreateReq) -> Result<Value, Coded> {
         None => None,
     };
     let store = if req.temporary { app.chats.temporary()? } else { app.chats.saved().await? };
-    let new = NewConversation { title: req.title, target, settings: req.settings.map_or(Value::Null, Own::json) };
+    let new = NewConversation { title: req.title, target, settings: own.map_or(Value::Null, Own::json) };
     let mut c = ask(&store, move |s| s.create(new)).await?;
     if let Some(tools) = req.tools {
         if tools != ToolsChoice::default() {
@@ -227,6 +243,19 @@ pub(super) async fn get(app: &App, id: ConversationId) -> Result<Value, Coded> {
         let grants = app.chats.grants(id);
         let pi_context_files = app.chats.pi_context_files(id);
         let pi_evicted = app.chats.changes.conversation_evicted(id);
+        let shell_fields: std::collections::HashMap<(i64, i64), Value> = messages
+            .iter()
+            .flat_map(|tm| {
+                let mid = tm.message.id.0;
+                tm.message.tools.iter().filter_map(move |t| {
+                    t.extra
+                        .as_ref()
+                        .and_then(|extra| extra.get("plinth_shell"))
+                        .filter(|v| v.is_object())
+                        .map(|v| ((mid, t.seq), v.clone()))
+                })
+            })
+            .collect();
         let mut messages = serde_json::to_value(&messages).unwrap_or_else(|_| json!([]));
         if let Some(list) = messages.as_array_mut() {
             for m in list {
@@ -243,6 +272,14 @@ pub(super) async fn get(app: &App, id: ConversationId) -> Result<Value, Coded> {
                             let obj = tool.as_object_mut().expect("a tool call is an object");
                             for (key, value) in extra {
                                 obj.insert(key, value);
+                            }
+                        }
+                        if let Some(obj) = tool.as_object_mut() {
+                            if obj.get("server").and_then(Value::as_str) == Some("shell") {
+                                obj.insert("can_remember".into(), json!(false));
+                            }
+                            if let Some(shell) = shell_fields.get(&(reply.0, seq)) {
+                                obj.insert("shell".into(), shell.clone());
                             }
                         }
                     }
@@ -379,7 +416,7 @@ pub(super) async fn set_settings(app: &App, id: ConversationId, settings: Value)
         }
         if let Some(ws) = own.workspace() {
             let path = Path::new(ws);
-            if !path.is_absolute() || !path.is_dir() {
+            if super::pi::shell::is_remote_workspace(ws) || !path.is_absolute() || !path.is_dir() {
                 return Err(Coded::new(Code::PiWorkspaceUnsupported).with("path", ws));
             }
         }

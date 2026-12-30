@@ -193,9 +193,16 @@ pub(crate) async fn check_all(app: &Arc<App>, refresh: bool) -> Result<Value, St
         // Where a checksum can come from when api.github.com does not answer: the signed engine list. Its state is part of
         // the answer, so "could not check" is never a silent mystery (see docs/engine-manifest.md).
         let signed = u.signed_manifest();
+        // The official API limit remembered by this check, with its reset time, so the card can offer the token field.
+        let rate_limit = u.rate_limit_notice().map(|n| json!({
+            "reset_at": n.reset_at,
+            "reset_ms": n.reset_at.saturating_mul(1000),
+            "authenticated": n.authenticated,
+        }));
         Ok(json!({
             "checked_ms": now_ms(),
             "engines": engines,
+            "rate_limit": rate_limit,
             "signed_manifest": {
                 "via": signed.via,
                 "sequence": signed.doc.as_ref().map(|d| d.sequence),

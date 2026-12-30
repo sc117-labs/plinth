@@ -198,6 +198,12 @@ become ready). `0` in any of them is Plinth's own default (half the installed RA
 save, unknown fields ignored, `Debug` hides the token. `SettingsStore::at(path)` for tests; only
 `default_location()` looks at `%APPDATA%`.
 
+The optional GitHub token for engine updates is not a `Settings` field: `plinth_runtime::github_token` keeps it in
+the Windows Credential Manager under `<prefix>/secret/github_token` (separate from the Star sign-in's
+`Plinth/github`), prefers it over `GITHUB_TOKEN`/`GH_TOKEN`, and never writes it to `settings.json`, the chat
+database or a log. On Linux this version does not save it (there is no secure credential store) and the
+environment variables keep working.
+
 ## Tests
 
 `cargo test -p plinth-runtime` (130 tests: 86 in the library, 44 in `tests/`). Downloader tests run against a local HTTP server with

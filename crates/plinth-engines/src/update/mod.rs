@@ -41,7 +41,7 @@ use crate::library::{utc_iso, Library};
 use crate::llama_cpp::{builds, catalog};
 use crate::types::*;
 
-pub use github::{FetchOrigin, GithubClient};
+pub use github::{FetchOrigin, GithubClient, RateLimitInfo, RateLimitNotice};
 pub use issues::{IssueState, IssueStatus};
 pub use smoke::{SmokeKind, SmokeReport, SmokeStep};
 
@@ -465,6 +465,11 @@ impl Updater {
     pub fn with_github(mut self, gh: GithubClient) -> Self {
         self.gh = gh;
         self
+    }
+
+    /// The official GitHub API limit currently remembered from this client's quota (token or anonymous).
+    pub fn rate_limit_notice(&self) -> Option<RateLimitNotice> {
+        self.gh.rate_limit_notice()
     }
 
     /// Uses this document instead of loading one in the legacy [`Self::signed_manifest`] DTO. This is a test-only /

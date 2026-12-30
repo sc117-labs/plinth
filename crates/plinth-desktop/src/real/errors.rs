@@ -37,6 +37,8 @@ pub const CHOOSE_PLE: Next = ("act.choose_ple", "choose_ple");
 pub const OPEN_MODEL_FOLDER: Next = ("act.open_model_folder", "open_model_folder");
 pub const CHOOSE_SMALLER_FILE: Next = ("act.choose_smaller_file", "choose_file");
 pub const REPREPARE_RETRY: Next = ("act.reprepare", "retry");
+/// Open the GitHub token field in Settings → Network (engine updates rate limit, token errors).
+pub const OPEN_GITHUB_TOKEN: Next = ("act.open_github_token", "open_github_token");
 
 const RETRY_NET: &[Next] = &[RETRY, OPEN_NETWORK];
 const SPACE: &[Next] = &[CHOOSE_LOCATION, CHOOSE_SMALLER];
@@ -53,6 +55,7 @@ pub fn default_next(code: Code) -> Vec<Next> {
         // A refused manifest: retry once the source is fixed, or point the update card at another source.
         C::AppUpdateSignature | C::AppUpdateSignatureMissing => &[RETRY, OPEN_SETTINGS],
         C::AppUpdateStale | C::AppUpdateDowngrade => &[RETRY, OPEN_LOGS],
+        C::UpdateNoSource | C::UpdateUnverified | C::UpdateNoChecksum | C::UpdateLookupFailed | C::GithubTokenInvalid | C::GithubTokenStorageFailed => &[OPEN_GITHUB_TOKEN, OPEN_LOGS],
         C::IoError => &[CHOOSE_LOCATION, OPEN_LOGS],
         C::SettingsInvalid => &[OPEN_SETTINGS],
         C::DownloadCancelled | C::StepCancelled | C::NotRunning => &[],
@@ -270,6 +273,23 @@ error: --resident-budget-gib 3.1 too high: 9.0 GiB free, 7.6 GiB reserve, file c
         assert_eq!(u.coded.params["path"].as_str(), Some(r"D:\Plinth\engines\llama_cpp\b12971-cuda13\llama-server.exe"));
         assert!(u.coded.missing().is_empty(), "missing {:?}", u.coded.missing());
         assert!(u.json()["next"].as_array().unwrap().iter().any(|n| n["action"] == "open_logs"), "{}", u.json());
+    }
+
+    #[test]
+    fn update_rate_limit_and_token_failures_offer_the_github_token_entry() {
+        for code in [Code::UpdateNoSource, Code::UpdateUnverified, Code::UpdateNoChecksum, Code::UpdateLookupFailed, Code::GithubTokenInvalid, Code::GithubTokenStorageFailed] {
+            let next = default_next(code);
+            assert!(next.contains(&OPEN_GITHUB_TOKEN), "{code:?}: {next:?}");
+            assert_eq!(next[0], OPEN_GITHUB_TOKEN, "the token entry is the first button for {code:?}");
+        }
+        // The new codes have every parameter their templates use (the catalog check covers the sentences themselves).
+        for code in [Code::GithubTokenInvalid, Code::GithubTokenSaveUnsupported, Code::GithubTokenStorageFailed] {
+            let mut c = Coded::new(code);
+            if code.params().contains(&"detail") {
+                c = c.with("detail", "x");
+            }
+            assert!(c.missing().is_empty(), "{code:?}: {:?}", c.missing());
+        }
     }
 
     #[test]

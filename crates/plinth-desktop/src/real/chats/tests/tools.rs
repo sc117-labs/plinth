@@ -1058,7 +1058,7 @@ async fn real_llama_cpp_tool_round() {
     };
     let c = cmds::create(
         &rig.app,
-        CreateReq { title: "real".into(), target: pick(None), temporary: false, settings: Some(settings), tools: Some(ToolsChoice { search: true, mcp: vec![] }) },
+        CreateReq { title: "real".into(), target: pick(None), temporary: false, settings: Some(own_json(&settings)), tools: Some(ToolsChoice { search: true, mcp: vec![] }) },
     )
     .await
     .unwrap();
