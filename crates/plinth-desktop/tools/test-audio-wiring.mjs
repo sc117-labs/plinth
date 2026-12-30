@@ -35,7 +35,7 @@ test('public wiring exposes an explicit audio entry, fixed IPC only, and keeps C
   assert.match(apiSource, /audioHostStop: \(req\) => call\('audio_host_stop', req\)/);
   const main = readFileSync(path.join(desktop, 'ui/js/main.js'), 'utf8');
   assert.match(main, /import \* as audio from '\.\/screens\/audio\.js'/);
-  assert.match(main, /const SCREENS = \{ workspace, instances, models, engines, prepare, downloads, chat, tuning, params, assets, monitor, audio, settings, feedback, help \}/);
+  assert.match(main, /const SCREENS = \{ workspace, instances, models, engines, prepare, downloads, chat, tuning, params, assets, monitor, audio, settings, feedback, help, live \}/);
   const conf = JSON.parse(readFileSync(path.join(desktop, 'tauri.conf.json'), 'utf8'));
   assert.equal(conf.app.security.csp, "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self' ipc: http://ipc.localhost; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
   const caps = JSON.parse(readFileSync(path.join(desktop, 'capabilities/default.json'), 'utf8'));
@@ -53,7 +53,7 @@ test('public wiring exposes an explicit audio entry, fixed IPC only, and keeps C
   assert.equal(parse('#/audio').panel, 'audio');
   const rail = readFileSync(path.join(desktop, 'ui/js/rail.js'), 'utf8');
   // The existing rail order and its tests stay untouched; the explicit entry lives in Settings and #/audio.
-  assert.deepEqual([...rail.matchAll(/\{ id: '(\w+)'/g)].map((m) => m[1]), ['workspace', 'instances', 'models', 'engines', 'chat', 'monitor', 'settings', 'help']);
+  assert.deepEqual([...rail.matchAll(/\{ id: '(\w+)'/g)].map((m) => m[1]), ['workspace', 'instances', 'models', 'engines', 'chat', 'live', 'monitor', 'settings', 'help']);
   const workspace = readFileSync(path.join(tree, 'Cargo.toml'), 'utf8');
   assert.match(workspace, /^\[workspace\]\s*$/m);
   assert.equal(path.relative(tree, desktop), path.join('crates', 'plinth-desktop'));

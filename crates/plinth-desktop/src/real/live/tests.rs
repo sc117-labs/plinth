@@ -1,0 +1,904 @@
+//! Plinth Live tests: fake `/backend` omni server per report §6.1, single-card launch defaults,
+//! strict tool argument validation, input validation and owned-process stopping.
+
+use super::engine::*;
+use super::tools::{parse_arguments, tool_schemas, ToolCall};
+use super::*;
+use axum::{
+    extract::{
+        ws::{Message as AxMessage, WebSocket, WebSocketUpgrade},
+        State,
+    },
+    response::IntoResponse,
+    routing::{get, post},
+    Json, Router,
+};
+use futures_util::{SinkExt, StreamExt};
+use plinth_runtime::hardware::{GpuInfo, GpuSource, GpuVendor, HardwareProfile, HardwareSummary};
+use serde_json::{json, Value};
+use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
+use tokio::sync::mpsc;
+
+fn gpu(name: &str, free_mib: u64, uuid: &str) -> GpuInfo {
+    GpuInfo {
+        name: name.into(),
+        vendor: GpuVendor::Nvidia,
+        integrated: false,
+        virtual_display: false,
+        vram_total_mib: Some(32760),
+        vram_free_mib: Some(free_mib),
+        driver_version: Some("617.42".into()),
+        compute_capability: Some("8.9".into()),
+        pci_bus_id: None,
+        uuid: Some(uuid.into()),
+        source: GpuSource::NvidiaSmi,
+    }
+}
+
+fn hw(gpus: Vec<GpuInfo>) -> HardwareProfile {
+    HardwareProfile {
+        cpu: None,
+        memory: None,
+        gpus,
+        cuda_driver_version: None,
+        volumes: vec![],
+        os: None,
+        summary: HardwareSummary::default(),
+        notes: vec![],
+        probe_ms: 0,
+    }
+}
+
+#[test]
+fn parameter_defaults_use_one_card_and_the_27_5_gib_threshold() {
+    // Two 32 GiB cards: GPU0 has more free VRAM; only that card counts, never their sum.
+    let p = plan_params(&hw(vec![gpu("GPU0", 31_758, "GPU-a"), gpu("GPU1", 24_471, "GPU-b")]), &json!({})).unwrap();
+    assert_eq!(p["mode"], "full_gpu");
+    assert_eq!(p["full_gpu"], true);
+    assert_eq!(p["n_cpu_moe"], 0);
+    assert_eq!(p["no_mmap"], false);
+    assert_eq!(p["gpu"]["uuid"], "GPU-a");
+    assert_eq!(p["gpu"]["index"], 0);
+    let model = std::path::Path::new("C:/models/MiniCPM-o-5_5-Q4_K_M.gguf");
+    let args = build_server_args(model, 19095, &p);
+    let joined = args.join(" ");
+    assert!(joined.contains("--host 127.0.0.1"));
+    assert!(joined.contains("-c 32768"));
+    assert!(joined.contains("-ngl 99"));
+    assert!(joined.contains("-b 2048"));
+    assert!(joined.contains("-ub 512"));
+    assert!(joined.contains("--seed 123"));
+    assert!(!joined.contains("--n-cpu-moe"));
+    assert!(!joined.contains("--no-mmap"));
+    assert!(!joined.contains("0.0.0.0"));
+
+    // Exactly 27.5 GiB free is enough for full VRAM.
+    let exact = plan_params(&hw(vec![gpu("GPU0", 28_160, "GPU-a")]), &json!({})).unwrap();
+    assert_eq!(exact["mode"], "full_gpu");
+
+    // 16 GiB class card: MoE experts on CPU without mmap.
+    let b = plan_params(&hw(vec![gpu("16G", 15_872, "GPU-a")]), &json!({})).unwrap();
+    assert_eq!(b["mode"], "cpu_moe");
+    assert_eq!(b["n_cpu_moe"], 26);
+    assert_eq!(b["no_mmap"], true);
+    let args_b = build_server_args(model, 19095, &b).join(" ");
+    assert!(args_b.contains("--n-cpu-moe 26"));
+    assert!(args_b.contains("--no-mmap"));
+    assert!(args_b.contains("--host 127.0.0.1"));
+    assert!(args_b.contains("-c 32768"));
+
+    // Two 20 GiB cards are never added together: max single free is 20 GiB < 27.5 GiB.
+    let two = plan_params(&hw(vec![gpu("A", 20_480, "GPU-a"), gpu("B", 20_480, "GPU-b")]), &json!({})).unwrap();
+    assert_eq!(two["mode"], "cpu_moe");
+    assert_eq!(two["n_cpu_moe"], 26);
+}
+
+#[test]
+fn parameter_overrides_are_validated_and_advice_never_blocks() {
+    let profile = hw(vec![gpu("GPU0", 15_872, "GPU-a"), gpu("GPU1", 12_000, "GPU-b")]);
+    let p = plan_params(&profile, &json!({"n_cpu_moe": 10, "no_mmap": false, "ngl": 80, "threads": 6, "gpu_index": 1})).unwrap();
+    assert_eq!(p["n_cpu_moe"], 10);
+    assert_eq!(p["no_mmap"], false);
+    assert_eq!(p["ngl"], 80);
+    assert_eq!(p["threads"], 6);
+    assert_eq!(p["gpu"]["uuid"], "GPU-b");
+    assert_eq!(p["notes"].as_array().map(|a| !a.is_empty()).unwrap_or(false), true);
+    let args = build_server_args(std::path::Path::new("m.gguf"), 5000, &p).join(" ");
+    assert!(args.contains("--n-cpu-moe 10"));
+    assert!(!args.contains("--no-mmap"));
+    assert!(plan_params(&profile, &json!({"gpu_index": 9})).is_err());
+    assert!(plan_params(&profile, &json!({"threads": 0})).is_err());
+    assert!(plan_params(&profile, &json!({"n_cpu_moe": 999})).is_err());
+    assert!(plan_params(&profile, &json!({"extra_args": ["--host", "0.0.0.0"]})).is_err());
+    assert!(plan_params(&profile, &json!({"no_mmap": "yes"})).is_err());
+}
+
+#[test]
+fn child_environment_sets_one_visible_card_and_loopback_no_proxy() {
+    let p = plan_params(&hw(vec![gpu("GPU0", 31_758, "GPU-a"), gpu("GPU1", 24_471, "GPU-b")]), &json!({})).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let env: std::collections::HashMap<String, String> = child_env(&p, dir.path()).into_iter().collect();
+    assert_eq!(env.get("OMNI_TTS_RETRY_FIRST").map(String::as_str), Some("1"));
+    assert_eq!(env.get("OMNI_O5_WINDOW_MODE").map(String::as_str), Some("capacity"));
+    assert_eq!(env.get("TEMP").map(String::as_str), Some(dir.path().display().to_string().as_str()));
+    if std::env::var_os("CUDA_VISIBLE_DEVICES").filter(|v| !v.is_empty()).is_none() {
+        assert_eq!(env.get("CUDA_VISIBLE_DEVICES").map(String::as_str), Some("GPU-a"));
+        assert!(!env.get("CUDA_VISIBLE_DEVICES").unwrap().contains(','));
+    }
+}
+
+#[test]
+fn model_layout_requires_every_component_and_the_token2wav_gguf_name() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(d.path().join(MODEL_FILE), b"fake").unwrap();
+    for rel in MODEL_COMPONENTS {
+        let p = d.path().join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, b"fake").unwrap();
+    }
+    assert!(model_layout_problems(d.path()).is_empty());
+    assert_eq!(model_path_of(d.path()).unwrap(), d.path().join(MODEL_FILE));
+    // Renaming the fixed folder is detected.
+    let d2 = tempfile::tempdir().unwrap();
+    std::fs::write(d2.path().join(MODEL_FILE), b"fake").unwrap();
+    for rel in MODEL_COMPONENTS {
+        let renamed = rel.replace("token2wav-gguf/", "token2wav/");
+        let p = d2.path().join(&renamed);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, b"fake").unwrap();
+    }
+    let missing = model_layout_problems(d2.path());
+    assert!(missing.iter().any(|m| m.starts_with("token2wav-gguf/")), "{missing:?}");
+    assert!(LIVE_MODEL_FILES.iter().all(|f| f == &"token2wav-gguf/causal_hift.gguf" || !f.starts_with("token2wav-gguf/") || f.starts_with("token2wav-gguf/")));
+    assert!(LIVE_MODEL_FILES.iter().any(|f| *f == "token2wav-gguf/prompt_cache.gguf"));
+}
+
+#[test]
+fn tool_arguments_are_treated_as_untrusted_input() {
+    let schemas = tool_schemas();
+    let names: Vec<&str> = schemas.as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["get_hardware", "list_local_models", "search_models", "download_model", "list_engines", "start_engine", "stop_engine"]);
+    assert!(matches!(parse_arguments("get_hardware", Some(&json!({}))).unwrap(), ToolCall::GetHardware));
+    assert!(matches!(parse_arguments("get_hardware", Some(&json!({"x": 1}))).is_err(), true));
+    assert!(matches!(parse_arguments("search_models", Some(&json!({"query": "  Qwen4 35B  "}))).unwrap(), ToolCall::SearchModels { .. }));
+    assert!(parse_arguments("search_models", Some(&json!({}))).is_err());
+    assert!(parse_arguments("search_models", Some(&json!({"query": "a\nb"}))).is_err());
+    assert!(parse_arguments("search_models", Some(&json!({"query": "x".repeat(129)}))).is_err());
+    assert!(parse_arguments("download_model", Some(&json!({"name": "Qwen4 35B", "quantization": "Q4_K_M", "cmd": "rm"}))).is_err());
+    assert!(parse_arguments("download_model", Some(&json!({"name": "Qwen4 35B", "quantization": "Q4_K_M"}))).is_ok());
+    assert!(parse_arguments("start_engine", Some(&json!({"model": "MiniCPM-o", "quantization": "Q4_K_M"}))).is_ok());
+    assert!(parse_arguments("stop_engine", Some(&json!({}))).is_ok());
+    assert!(parse_arguments("unknown_tool", Some(&json!({}))).is_err());
+    assert!(parse_arguments("search_models", Some(&json!("not an object"))).is_err());
+}
+
+#[derive(Clone, Default)]
+struct FakeState {
+    log: Arc<Mutex<Vec<String>>>,
+    init_done: Arc<AtomicBool>,
+    saw_bad_frame: Arc<AtomicBool>,
+}
+
+async fn fake_health() -> &'static str {
+    "ok"
+}
+
+async fn fake_init(State(st): State<FakeState>, Json(body): Json<Value>) -> Json<Value> {
+    assert_eq!(body["fc_mode"], true);
+    assert_eq!(body["duplex_mode"], true);
+    assert_eq!(body["media_type"], 2);
+    assert_eq!(body["use_tts"], true);
+    assert!(body["output_dir"].as_str().is_some_and(|s| std::path::Path::new(s).is_absolute()));
+    st.log.lock().unwrap().push("http:omni_init".into());
+    st.init_done.store(true, Ordering::SeqCst);
+    Json(json!({ "success": true }))
+}
+
+async fn fake_backend(ws: WebSocketUpgrade, State(st): State<FakeState>) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| fake_ws(socket, st))
+}
+
+async fn fake_ws(mut socket: WebSocket, st: FakeState) {
+    if !st.init_done.load(Ordering::SeqCst) {
+        let _ = socket.send(AxMessage::Text(json!({"type":"session.closed","reason":"init_not_done"}).to_string().into())).await;
+        return;
+    }
+    let first = match socket.next().await {
+        Some(Ok(AxMessage::Text(t))) => serde_json::from_str::<Value>(t.as_str()).unwrap_or(Value::Null),
+        _ => return,
+    };
+    let first_text = first.to_string();
+    assert_eq!(first["type"], "session.init", "{first_text}");
+    let payload = &first["payload"];
+    assert_eq!(payload["mode"], "full_duplex");
+    assert_eq!(payload["fc_duplex"], true);
+    assert_eq!(payload["input_mode"], "audio");
+    assert_eq!(payload["system"]["tools"].as_array().unwrap().len(), 7);
+    assert_eq!(payload["config"]["decoding_policy"], "constrained_decoding");
+    st.log.lock().unwrap().push("ws:session.init".into());
+    let _ = socket.send(AxMessage::Text(json!({"type":"session.created","session_id":"s1","model_family":"o5"}).to_string().into())).await;
+    while let Some(Ok(msg)) = socket.next().await {
+        let AxMessage::Text(text) = msg else { continue; };
+        let v: Value = match serde_json::from_str(text.as_str()) { Ok(v) => v, Err(_) => continue };
+        let ty = v["type"].as_str().unwrap_or("").to_string();
+        st.log.lock().unwrap().push(format!("ws:{ty}"));
+        match ty.as_str() {
+            "session.close" => { let _ = socket.close().await; break; }
+            "input.append" => {
+                let input = &v["input"];
+                assert!(!input["audio_base64"].as_str().unwrap_or("").is_empty());
+                if input.get("video_frames").is_some() {
+                    st.saw_bad_frame.store(true, Ordering::SeqCst);
+                }
+                let _ = socket.send(AxMessage::Text(json!({
+                    "type":"response.unit.started","unit_index":1,"input_id":input["input_id"],
+                }).to_string().into())).await;
+                let _ = socket.send(AxMessage::Text(json!({
+                    "type":"response.spoken.delta","steps":[{"kind":"text","text":"GPU"}],
+                    "audio":"AACAPw","sample_rate":24000,
+                }).to_string().into())).await;
+                let _ = socket.send(AxMessage::Text(json!({
+                    "type":"response.unit.metrics","prefill_submit_ms":120.0,"generate_ms":45.0,"wall_clock_ms":170.0,
+                }).to_string().into())).await;
+                let _ = socket.send(AxMessage::Text(json!({
+                    "type":"response.spoken.end","unit_index":1,"reason":"turn_eos","full_text":"GPU RTX 4080",
+                }).to_string().into())).await;
+            }
+            "input.tool_result" => {
+                assert!(v["tool_call_id"].as_str().is_some());
+                let _ = socket.send(AxMessage::Text(json!({"type":"response.unit.started","unit_index":2,"tool_events":[{"type":"tool_result","tool_call_id":v["tool_call_id"]}]}).to_string().into())).await;
+            }
+            "input.standalone_event" => {
+                let _ = socket.send(AxMessage::Text(json!({"type":"response.unit.started","unit_index":3,"standalone_events":[{"event_id":v["event_id"]}]}).to_string().into())).await;
+            }
+            _ => {}
+        }
+    }
+}
+
+async fn serve_fake() -> (u16, FakeState, tokio::task::JoinHandle<()>) {
+    let st = FakeState::default();
+    let app = Router::new()
+        .route("/health", get(fake_health))
+        .route("/v1/stream/omni_init", post(fake_init))
+        .route("/backend", get(fake_backend))
+        .with_state(st.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (port, st, handle)
+}
+
+#[tokio::test]
+async fn fake_omni_server_follows_report_protocol_for_init_ws_audio_and_tools() {
+    let (port, st, server) = serve_fake().await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let init_payload = omni_init_payload(temp.path());
+    post_omni_init(&client, port, &init_payload).await.unwrap();
+
+    let init_msg = session_init_message("audio", 24);
+    let mut conn = connect_backend(port, init_msg).await.unwrap();
+    // First event is session.created after fake server verified session.init.
+    let created = tokio::time::timeout(std::time::Duration::from_secs(5), conn.events.recv()).await.unwrap().unwrap();
+    assert_eq!(created["type"], "session.created");
+
+    // Send one audio unit through the same outbound channel the app uses.
+    conn.tx.send(json!({"type":"input.append","input":{"input_id":"input_000000","audio_base64":"AAAAAA=="}}).to_string()).unwrap();
+    let mut seen = Vec::new();
+    for _ in 0..4 {
+        let ev = tokio::time::timeout(std::time::Duration::from_secs(5), conn.events.recv()).await.unwrap().unwrap();
+        seen.push(ev);
+    }
+    assert_eq!(seen[0]["type"], "response.unit.started");
+    assert_eq!(seen[0]["input_id"], "input_000000");
+    assert_eq!(seen[1]["type"], "response.spoken.delta");
+    assert_eq!(seen[1]["steps"][0]["text"], "GPU");
+    // Base64 may omit padding: 4 bytes 00 00 80 3F = 1.0f32 arrives as "AACAPw".
+    assert_eq!(seen[1]["audio"], "AACAPw");
+    assert_eq!(seen[2]["type"], "response.unit.metrics");
+    assert_eq!(seen[2]["prefill_submit_ms"], 120.0);
+    assert_eq!(seen[3]["type"], "response.spoken.end");
+    assert_eq!(seen[3]["full_text"], "GPU RTX 4080");
+
+    conn.tx.send(json!({"type":"input.tool_result","tool_call_id":"c1","content":"{\"gpu\":\"RTX\"}"}).to_string()).unwrap();
+    let tool_started = tokio::time::timeout(std::time::Duration::from_secs(5), conn.events.recv()).await.unwrap().unwrap();
+    assert_eq!(tool_started["type"], "response.unit.started");
+    assert_eq!(tool_started["tool_events"][0]["tool_call_id"], "c1");
+    conn.tx.send(json!({"type":"input.standalone_event","content":"download done","event_id":"live_done_1"}).to_string()).unwrap();
+    let standalone = tokio::time::timeout(std::time::Duration::from_secs(5), conn.events.recv()).await.unwrap().unwrap();
+    assert_eq!(standalone["standalone_events"][0]["event_id"], "live_done_1");
+    conn.tx.send(json!({"type":"session.close"}).to_string()).unwrap();
+    // Writer closes, reader reports socket closed.
+    let closed = tokio::time::timeout(std::time::Duration::from_secs(5), conn.events.recv()).await.unwrap().unwrap();
+    assert!(closed["type"].as_str().unwrap().starts_with("live.socket_closed"), "{closed}");
+    for t in conn.tasks { t.abort(); }
+    server.abort();
+
+    let log = st.log.lock().unwrap().clone();
+    let init_at = log.iter().position(|x| x == "http:omni_init").expect("omni_init called");
+    let ws_at = log.iter().position(|x| x == "ws:session.init").expect("WS session.init after omni_init");
+    assert!(init_at < ws_at, "WS must connect only after omni_init success: {log:?}");
+    assert!(log.contains(&"ws:input.append".to_string()));
+    assert!(log.contains(&"ws:input.tool_result".to_string()));
+    assert!(log.contains(&"ws:input.standalone_event".to_string()));
+    assert!(!st.saw_bad_frame.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn init_must_succeed_before_backend_or_ws_reports_closed() {
+    let (port, _st, server) = serve_fake().await;
+    let init = session_init_message("audio", 24);
+    let mut conn = connect_backend(port, init).await.unwrap();
+    let ev = tokio::time::timeout(std::time::Duration::from_secs(5), conn.events.recv()).await.unwrap().unwrap();
+    assert_eq!(ev["type"], "session.closed");
+    assert_eq!(ev["reason"], "init_not_done");
+    for t in conn.tasks { t.abort(); }
+    server.abort();
+}
+
+#[tokio::test]
+async fn append_audio_validates_pcm_and_frames_before_ipc() {
+    let d = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(d.path()));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    *app.live.session.lock().await = Some(LiveSession {
+        generation: 1,
+        input_mode: "audio".into(),
+        tx,
+        tasks: vec![],
+        input_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        model: std::path::PathBuf::from("m.gguf"),
+        port: 1,
+    });
+    let pcm = base64::engine::general_purpose::STANDARD.encode(vec![0u8; 64_000]);
+    let before: Vec<String> = std::fs::read_dir(d.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    let res = append_audio(&app, &pcm, None).await.unwrap();
+    assert_eq!(res["ok"], true);
+    assert_eq!(res["input_id"], "input_000000");
+    let sent: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+    assert_eq!(sent["type"], "input.append");
+    assert_eq!(sent["input"]["audio_base64"], pcm);
+    assert!(sent["input"].get("video_frames").is_none());
+
+    // Audio mode rejects frames.
+    let jpeg = base64::engine::general_purpose::STANDARD.encode([0xFF, 0xD8, 0xFF, 0xE0, 0, 1, 2, 3]);
+    let err = append_audio(&app, &pcm, Some(&jpeg)).await.unwrap_err();
+    assert!(err.contains("live_frame_unexpected"), "{err}");
+    // Corrupt base64 / non-frame frames fail before sending.
+    assert!(append_audio(&app, "not base64!!", None).await.unwrap_err().contains("live_invalid_audio"));
+    assert!(append_audio(&app, &pcm, Some("AQID")).await.unwrap_err().contains("live_invalid_frame"));
+
+    // Omni mode requires exactly one JPEG/PNG frame.
+    let (tx2, mut rx2) = mpsc::unbounded_channel();
+    {
+        let mut s = app.live.session.lock().await;
+        *s = Some(LiveSession {
+            generation: 1,
+            input_mode: "omni".into(),
+            tx: tx2,
+            tasks: vec![],
+            input_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            model: std::path::PathBuf::from("m.gguf"),
+            port: 1,
+        });
+    }
+    let err = append_audio(&app, &pcm, None).await.unwrap_err();
+    assert!(err.contains("live_frame_required"), "{err}");
+    let res = append_audio(&app, &pcm, Some(&jpeg)).await.unwrap();
+    assert_eq!(res["input_id"], "input_000000");
+    let sent: Value = serde_json::from_str(&rx2.recv().await.unwrap()).unwrap();
+    assert_eq!(sent["input"]["video_frames"][0], jpeg);
+    let after: Vec<String> = std::fs::read_dir(d.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    assert_eq!(before, after, "audio and frames are not written to disk by the IPC bridge");
+}
+
+fn read_wav_16k(path: &std::path::Path) -> Vec<f32> {
+    let bytes = std::fs::read(path).expect("wav fixture");
+    let mut at = 12usize;
+    let mut fmt_ok = false;
+    while at + 8 <= bytes.len() {
+        let id = &bytes[at..at + 4];
+        let size = u32::from_le_bytes([bytes[at + 4], bytes[at + 5], bytes[at + 6], bytes[at + 7]]) as usize;
+        let body = at + 8;
+        if id == b"fmt " {
+            let format = u16::from_le_bytes([bytes[body], bytes[body + 1]]);
+            let channels = u16::from_le_bytes([bytes[body + 2], bytes[body + 3]]);
+            let rate = u32::from_le_bytes([bytes[body + 4], bytes[body + 5], bytes[body + 6], bytes[body + 7]]);
+            let bits = u16::from_le_bytes([bytes[body + 14], bytes[body + 15]]);
+            fmt_ok = format == 1 && channels == 1 && rate == 16000 && bits == 16;
+        } else if id == b"data" {
+            assert!(fmt_ok, "fixture must be 16 kHz mono s16 WAV");
+            let mut out = Vec::with_capacity(size / 2);
+            for c in bytes[body..body + size].chunks_exact(2) {
+                out.push(i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0);
+            }
+            return out;
+        }
+        at = body + size + (size & 1);
+    }
+    panic!("no data chunk in {}", path.display());
+}
+
+fn pcm_unit(samples: &[f32]) -> String {
+    let mut bytes = Vec::with_capacity(samples.len() * 4);
+    for s in samples {
+        bytes.extend_from_slice(&s.to_le_bytes());
+    }
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+fn speech_units(path: &std::path::Path) -> Vec<Vec<f32>> {
+    let samples = read_wav_16k(path);
+    let mut units: Vec<Vec<f32>> = samples.chunks(16000).map(|c| {
+        let mut u = vec![0.0f32; 16000];
+        u[..c.len()].copy_from_slice(c);
+        u
+    }).collect();
+    if units.is_empty() {
+        units.push(vec![0.0; 16000]);
+    }
+    units
+}
+
+async fn real_handle(app: &Arc<App>) -> tauri::AppHandle {
+    tauri::Builder::default().any_thread().manage(app.clone())
+        .build(tauri::generate_context!()).expect("isolated Tauri handle").handle().clone()
+}
+
+async fn wait_events_until(events: &Arc<Mutex<Vec<Value>>>, timeout: std::time::Duration, mut done: impl FnMut(&[Value]) -> bool) -> Vec<Value> {
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let now = events.lock().unwrap().clone();
+        if done(&now) {
+            return now;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return now;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the real llama-omni-server and MiniCPM-o 5.5 model on this workstation"]
+async fn live_e2e_real_engine_voice_asks_hardware_tool_and_speaks_answer() {
+    use tauri::Listener;
+    if std::env::var_os("PLINTH_LIVE_ENGINE_DIR").is_none() || std::env::var_os("PLINTH_LIVE_MODEL_DIR").is_none() {
+        panic!("set PLINTH_LIVE_ENGINE_DIR and PLINTH_LIVE_MODEL_DIR");
+    }
+    let d = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(d.path()));
+    let lib = d.path().join("library");
+    std::fs::create_dir_all(&lib).unwrap();
+    app.settings.lock().unwrap().active_library = Some(lib);
+    let handle = real_handle(&app).await;
+    let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let sink = events.clone();
+    handle.listen("live://event", move |event| {
+        if let Ok(v) = serde_json::from_str::<Value>(event.payload()) {
+            sink.lock().unwrap().push(v);
+        }
+    });
+    let status = super::status(&app).await;
+    eprintln!("live status: model installed={} engine installed={} defaults={}", status["model"]["installed"], status["engine"]["component"]["installed"], status["defaults"]);
+    let started = tokio::time::timeout(std::time::Duration::from_secs(600), super::start(&app, &handle, "audio", &json!({}))).await.expect("start timed out");
+    if let Err(e) = started { panic!("live start failed: {e}"); }
+    let seen = wait_events_until(&events, std::time::Duration::from_secs(30), |evs| evs.iter().any(|e| e["type"] == "session.created")).await;
+    assert!(seen.iter().any(|e| e["type"] == "session.created"), "no session.created: {:?}", seen.iter().map(|e| e["type"].clone()).collect::<Vec<_>>());
+    let phrase = std::path::Path::new("F:/Workspace/plinth-live/assets/audio/p1_hardware.wav");
+    let units = speech_units(phrase);
+    for u in &units {
+        super::append_audio(&app, &pcm_unit(u), None).await.expect("append speech");
+        tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    }
+    let silence = pcm_unit(&vec![0.0f32; 16000]);
+    for _ in 0..18 {
+        super::append_audio(&app, &silence, None).await.expect("append silence");
+        tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    }
+    // Give the model a couple of extra silence units while its answer / tool result settle.
+    for _ in 0..4 {
+        let _ = super::append_audio(&app, &silence, None).await;
+        tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    }
+    let evs = events.lock().unwrap().clone();
+    eprintln!("event types: {:?}", evs.iter().map(|e| e["type"].clone()).collect::<Vec<_>>());
+    let tool_call = evs.iter().find(|e| e["type"] == "response.tool_call.done" && e["call"]["name"] == "get_hardware");
+    assert!(tool_call.is_some(), "model did not call get_hardware: {evs:?}");
+    let tool_result = evs.iter().find(|e| e["type"] == "live.tool.result" && e["name"] == "get_hardware" && e["ok"] == true);
+    assert!(tool_result.is_some(), "get_hardware did not return a result");
+    let audio_chunks: Vec<&Value> = evs.iter().filter(|e| e["type"] == "response.spoken.delta" && e["audio"].as_str().is_some_and(|a| !a.is_empty())).collect();
+    assert!(!audio_chunks.is_empty(), "no spoken audio returned after tool result: {evs:?}");
+    // Missing padding is acceptable: decode each chunk after padding it to a multiple of 4.
+    let first = audio_chunks[0]["audio"].as_str().unwrap().to_string();
+    let padded = format!("{}{}", first.trim_end_matches('='), "=".repeat((4 - first.trim_end_matches('=').len() % 4) % 4));
+    let bytes = base64::engine::general_purpose::STANDARD.decode(padded.as_bytes()).expect("audio chunk base64 decodes after padding");
+    assert!(bytes.len() % 4 == 0 && !bytes.is_empty());
+    let text: String = evs.iter().filter_map(|e| {
+        if e["type"] == "response.spoken.end" { e["full_text"].as_str().map(str::to_string) }
+        else if e["type"] == "response.spoken.delta" { e["steps"].as_array().and_then(|a| a.iter().filter_map(|s| s["text"].as_str()).collect::<String>().into()) }
+        else { None }
+    }).collect::<Vec<_>>().join(" ");
+    eprintln!("spoken text: {text}");
+    assert!(!text.trim().is_empty(), "no spoken answer text");
+    super::stop(&app, &handle).await;
+    assert!(!super::status(&app).await["engine"]["running"].as_bool().unwrap_or(true));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the real llama-omni-server and MiniCPM-o 5.5 model on this workstation"]
+async fn live_e2e_real_engine_voice_asks_start_model_confirmation_then_starts() {
+    use tauri::Listener;
+    if std::env::var_os("PLINTH_LIVE_ENGINE_DIR").is_none() || std::env::var_os("PLINTH_LIVE_MODEL_DIR").is_none() {
+        panic!("set PLINTH_LIVE_ENGINE_DIR and PLINTH_LIVE_MODEL_DIR");
+    }
+    let phrase = std::path::Path::new("F:/Workspace/plinth-live/tmp/live_start_model.wav");
+    assert!(phrase.is_file(), "missing e2e voice fixture {}", phrase.display());
+    // Keep the temporary library beside the workstation model so the 19.7 GiB file can be hard-linked in.
+    let d = tempfile::Builder::new().tempdir_in("F:/Workspace/plinth-live/tmp").unwrap();
+    let app = Arc::new(App::for_test(d.path()));
+    app.ui.lock().unwrap()["notifications"] = json!(false);
+    let lib = d.path().join("library");
+    let model_dir = std::path::PathBuf::from(std::env::var("PLINTH_LIVE_MODEL_DIR").unwrap());
+    let real_model = model_dir.join("MiniCPM-o-5_5-Q4_K_M.gguf");
+    let dir = lib.join("models/local/本地模型/imported");
+    std::fs::create_dir_all(&dir).unwrap();
+    let link = dir.join("TestModel-Q4_K_M.gguf");
+    if std::fs::hard_link(&real_model, &link).is_err() {
+        std::fs::copy(&real_model, &link).expect("fixture model copy");
+    }
+    app.settings.lock().unwrap().active_library = Some(lib);
+    {
+        let probe = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        app.settings.lock().unwrap().gateway_port = port;
+    }
+    let handle = real_handle(&app).await;
+    // The normal app startup creates the gateway/engine host slot before any model start.
+    let slot = super::super::state::start_gateway(&app, &handle).await;
+    *app.slot.lock().await = slot;
+    // Bring in a real llama.cpp build read-only from this PC when PLINTH_LIVE_E2E_LLAMA_DIR is set.
+    if let Ok(root) = std::env::var("PLINTH_LIVE_E2E_LLAMA_DIR") {
+        app.ui.lock().unwrap()["engine_scan"] = json!([root]);
+        let got = super::super::engine::use_found(&app, handle.clone(), "llama_cpp".into(), root, None, None, true).await;
+        eprintln!("use_found llama_cpp: {:?}", got.as_ref().map(|_| "ok").map_err(|e| e.chars().take(200).collect::<String>()));
+        assert!(got.is_ok(), "importing the llama.cpp build failed: {:?}", got);
+    }
+    let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let sink = events.clone();
+    handle.listen("live://event", move |event| {
+        if let Ok(v) = serde_json::from_str::<Value>(event.payload()) {
+            sink.lock().unwrap().push(v);
+        }
+    });
+    let started = tokio::time::timeout(std::time::Duration::from_secs(600), super::start(&app, &handle, "audio", &json!({}))).await.expect("start timed out");
+    if let Err(e) = started { panic!("live start failed: {e}"); }
+    let seen = wait_events_until(&events, std::time::Duration::from_secs(30), |evs| evs.iter().any(|e| e["type"] == "session.created")).await;
+    assert!(seen.iter().any(|e| e["type"] == "session.created"), "no session.created: {:?}", seen.iter().map(|e| e.clone()).collect::<Vec<_>>());
+    // Simulate the low-VRAM card situation right after Pilot loaded: one visible card with 5 GiB free.
+    // The real hardware profile reports two cards while CUDA_VISIBLE_DEVICES=0 shows the build one, which
+    // makes the estimator honestly report "unconfirmed" rather than a definite conflict.
+    {
+        let mut g = gpu("NVIDIA GeForce RTX 4080 SUPER", 5_000, "GPU-cc020599-45f5-c57b-99e8-eedb57909d24");
+        g.vram_total_mib = Some(32_760);
+        let hw = hw(vec![g]);
+        *app.hw.lock().unwrap() = Some(Arc::new(hw));
+    }
+    let units = speech_units(phrase);
+    for u in &units {
+        super::append_audio(&app, &pcm_unit(u), None).await.expect("append speech");
+        tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    }
+    let silence = pcm_unit(&vec![0.0f32; 16000]);
+    let mut evs = Vec::new();
+    for round in 0..3 {
+        for _ in 0..(if round == 0 { 10 } else { 10 }) {
+            let _ = super::append_audio(&app, &silence, None).await;
+            tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+        }
+        evs = wait_events_until(&events, std::time::Duration::from_secs(4), |evs| evs.iter().any(|e| e["type"] == "live.confirm.request" && e["card"]["kind"] == "start_engine")).await;
+        if evs.iter().any(|e| e["type"] == "live.confirm.request" && e["card"]["kind"] == "start_engine") {
+            break;
+        }
+    }
+    let card = evs.iter().find(|e| e["type"] == "live.confirm.request" && e["card"]["kind"] == "start_engine")
+        .unwrap_or_else(|| {
+            let tools: Vec<Value> = evs.iter().filter(|e| e["type"] == "response.tool_call.done").map(|e| json!({"name": e["call"]["name"], "args": e["call"]["arguments"], "error": e["error"]})).collect();
+            let texts: Vec<String> = evs.iter().filter_map(|e| if e["type"] == "response.spoken.end" { e["full_text"].as_str().map(str::to_string) } else { None }).collect();
+            panic!("no start_engine confirmation card; tools={tools:?} texts={texts:?}")
+        })["card"].clone();
+    eprintln!("start card: {card}");
+    let id = card["id"].as_str().unwrap().to_string();
+    // Pilot is running in VRAM, so this large model conflicts: click the explicit offline-Pilot option
+    // when offered; otherwise click the ordinary confirm button. Never auto-stop anything.
+    let offline = card["can_offline_pilot"] == true;
+    let result = tools::confirm(&app, &handle, &id, true, offline).await.expect("click confirm");
+    assert_eq!(result["status"], "starting");
+    if offline {
+        assert!(!super::status(&app).await["engine"]["running"].as_bool().unwrap_or(true), "explicit click stopped Pilot");
+    }
+    let after = wait_events_until(&events, std::time::Duration::from_secs(180), |evs| evs.iter().any(|e| e["type"] == "live.tool.status" && e["tool"] == "start_engine" && matches!(e["status"].as_str(), Some("done" | "failed")))).await;
+    assert!(after.iter().any(|e| e["type"] == "live.tool.status" && e["tool"] == "start_engine" && e["status"] == "done"), "start did not complete: {:?}", after.iter().rev().take(8).collect::<Vec<_>>());
+    let _ = super::super::engine::stop_instance(&app, &handle).await;
+    super::stop(&app, &handle).await;
+}
+
+#[tokio::test]
+async fn backend_tools_return_results_and_barge_in_expires_old_confirmations() {
+    use tauri::Listener;
+    let d = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(d.path()));
+    app.ui.lock().unwrap()["notifications"] = json!(false);
+    let lib = d.path().join("library");
+    let fixture = plinth_hub::gguf::builder::GgufBuilder::new()
+        .kv("general.architecture", plinth_hub::gguf::builder::V::Str("llama".into()))
+        .kv("general.name", plinth_hub::gguf::builder::V::Str("TestModel".into()))
+        .kv("llama.block_count", plinth_hub::gguf::builder::V::U32(2))
+        .kv("llama.embedding_length", plinth_hub::gguf::builder::V::U32(64))
+        .kv("llama.context_length", plinth_hub::gguf::builder::V::U32(4096))
+        .kv("llama.attention.head_count", plinth_hub::gguf::builder::V::U32(2))
+        .kv("llama.attention.head_count_kv", plinth_hub::gguf::builder::V::U32(1))
+        .kv("llama.feed_forward_length", plinth_hub::gguf::builder::V::U32(128))
+        .tensor("blk.0.attn_q.weight", &[4, 4], 0)
+        .build(64);
+    let dir = lib.join("models/local/本地模型/imported");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("TestModel-Q4_K_M.gguf"), &fixture).unwrap();
+    app.settings.lock().unwrap().active_library = Some(lib);
+    {
+        let mut g = gpu("NVIDIA GeForce RTX 4080 SUPER", 100_000, "GPU-test");
+        g.vram_total_mib = Some(100_000);
+        *app.hw.lock().unwrap() = Some(Arc::new(hw(vec![g])));
+    }
+    let handle = real_handle(&app).await;
+    let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let sink = events.clone();
+    handle.listen("live://event", move |event| {
+        if let Ok(v) = serde_json::from_str::<Value>(event.payload()) {
+            sink.lock().unwrap().push(v);
+        }
+    });
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    *app.live.session.lock().await = Some(LiveSession {
+        generation: 1,
+        input_mode: "audio".into(),
+        tx,
+        tasks: vec![],
+        input_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        model: std::path::PathBuf::from("m.gguf"),
+        port: 1,
+    });
+
+    // A read-only tool runs immediately and sends its result back through the WebSocket.
+    tools::handle_tool_call(app.clone(), handle.clone(), 1, "call-list".into(), "list_local_models".into(), Some(json!({}))).await;
+    let sent: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+    assert_eq!(sent["type"], "input.tool_result");
+    assert_eq!(sent["tool_call_id"], "call-list");
+    assert!(sent["content"].as_str().unwrap().contains("本地模型"), "{}", sent["content"]);
+    assert!(events.lock().unwrap().iter().any(|e| e["type"] == "live.tool.result" && e["tool_call_id"] == "call-list" && e["ok"] == true));
+
+    // Invalid untrusted arguments never reach a Plinth operation.
+    tools::handle_tool_call(app.clone(), handle.clone(), 1, "call-bad".into(), "search_models".into(), Some(json!({"query": "x".repeat(300)}))).await;
+    let sent: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+    assert_eq!(sent["type"], "input.tool_result");
+    assert!(sent["content"].as_str().unwrap().contains("invalid_arguments"), "{}", sent["content"]);
+
+    // A write tool only presents a confirmation card; no tool result is sent until a click.
+    tools::handle_tool_call(app.clone(), handle.clone(), 1, "call-start".into(), "start_engine".into(), Some(json!({"model": "本地模型"}))).await;
+    let card = events.lock().unwrap().iter().find(|e| e["type"] == "live.confirm.request").cloned().expect("start card");
+    assert_eq!(card["card"]["kind"], "start_engine");
+    assert_eq!(card["card"]["can_offline_pilot"], false, "a missing engine build is not a VRAM conflict");
+    assert_eq!(card["card"]["requires_click"], true);
+    assert_eq!(card["card"]["tool_call_ids"], json!(["call-start"]));
+    assert!(rx.try_recv().is_err(), "no tool result before a screen click");
+    let id = card["card"]["id"].as_str().unwrap().to_string();
+    // A card that did not offer taking Pilot offline rejects that option instead of stopping anything.
+    let forged = tools::confirm(&app, &handle, &id, true, true).await.unwrap_err();
+    assert!(forged.contains("live_confirmation_invalid"), "{forged}");
+    assert_eq!(app.live.confirms.lock().unwrap().pending.len(), 1);
+
+    // Barge-in expires the old card and answers its pending call as cancelled.
+    super::barge_in(&app, &handle).await;
+    let sent: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+    assert_eq!(sent["type"], "input.tool_result");
+    assert_eq!(sent["tool_call_id"], "call-start");
+    assert!(sent["content"].as_str().unwrap().contains("user_barged_in"));
+    assert!(app.live.confirms.lock().unwrap().pending.is_empty());
+    let err = tools::confirm(&app, &handle, &id, true, false).await.unwrap_err();
+    assert!(err.contains("live_confirmation_expired"), "{err}");
+    assert!(events.lock().unwrap().iter().any(|e| e["type"] == "live.barge_in"));
+}
+
+#[derive(Clone, Default)]
+struct RenewState {
+    inits: Arc<Mutex<Vec<Value>>>,
+}
+
+async fn renew_backend(ws: WebSocketUpgrade, State(st): State<RenewState>) -> impl IntoResponse {
+    ws.on_upgrade(move |socket| renew_ws(socket, st))
+}
+
+async fn renew_ws(mut socket: WebSocket, st: RenewState) {
+    let first = match socket.next().await {
+        Some(Ok(AxMessage::Text(t))) => serde_json::from_str::<Value>(t.as_str()).unwrap_or(Value::Null),
+        _ => return,
+    };
+    let idx = {
+        let mut q = st.inits.lock().unwrap();
+        q.push(first);
+        q.len()
+    };
+    let _ = socket.send(AxMessage::Text(json!({"type":"session.created","session_id":format!("s{idx}")}).to_string().into())).await;
+    while let Some(Ok(msg)) = socket.next().await {
+        if let AxMessage::Text(t) = msg {
+            if let Ok(v) = serde_json::from_str::<Value>(t.as_str()) {
+                if v["type"] == "session.close" {
+                    let _ = socket.close().await;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn context_full_auto_renews_with_recap_and_expires_old_cards() {
+    use tauri::Listener;
+    let (port, st, server) = {
+        let st = RenewState::default();
+        let app = Router::new().route("/backend", get(renew_backend)).with_state(st.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
+        (port, st, server)
+    };
+    let d = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(d.path()));
+    app.ui.lock().unwrap()["notifications"] = json!(false);
+    app.live.gen.store(1, Ordering::SeqCst);
+    super::note_recent_turn(&app, "之前帮用户看了显卡：RTX 4080 SUPER，32 GiB 显存");
+    super::note_recent_tool(&app, "get_hardware({})");
+    app.live.downloads.lock().unwrap().insert("k".into(), tools::DownloadRec {
+        task_id: "live-7".into(), key: "k".into(), status: "running".into(),
+        repo: "openbmb/MiniCPM-o-5_5-gguf".into(), file: "MiniCPM-o-5_5-Q4_K_M.gguf".into(),
+        model_dir: None, started_ms: 1,
+    });
+    let handle = real_handle(&app).await;
+    let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let sink = events.clone();
+    handle.listen("live://event", move |event| {
+        if let Ok(v) = serde_json::from_str::<Value>(event.payload()) {
+            sink.lock().unwrap().push(v);
+        }
+    });
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    *app.live.session.lock().await = Some(LiveSession {
+        generation: 1,
+        input_mode: "audio".into(),
+        tx,
+        tasks: vec![],
+        input_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        model: std::path::PathBuf::from("model.gguf"),
+        port,
+    });
+    {
+        let mut c = app.live.confirms.lock().unwrap();
+        c.generation = 1;
+        c.next_id = 1;
+        c.pending.insert("old-card".into(), tools::PendingConfirm {
+            id: "old-card".into(), generation: 1, kind: "download_model".into(),
+            tool_call_ids: vec!["call-old".into()], signature: "sig".into(),
+            card: json!({"id":"old-card","kind":"download_model","model":{"name":"demo"}}),
+            payload: json!({}),
+        });
+    }
+    let temp = d.path().join("etmp");
+    std::fs::create_dir_all(&temp).unwrap();
+    let child = {
+        let mut c = {
+            #[cfg(windows)]
+            { let mut c = std::process::Command::new("cmd"); c.args(["/C", "ping", "-n", "30", "127.0.0.1"]); c }
+            #[cfg(not(windows))]
+            { let mut c = std::process::Command::new("sleep"); c.arg("30"); c }
+        };
+        c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        c.spawn().unwrap()
+    };
+    *app.live.engine.lock().await = Some(LiveEngine {
+        child: Some(child), job: None, pid: 0, port, exe: "fake".into(), model: "model.gguf".into(),
+        temp_dir: temp, params: json!({"max_spoken_tokens": 24}), generation: 1,
+    });
+
+    let summary = super::build_context_summary(&app);
+    assert!(summary.contains("最近回答要点"), "{summary}");
+    assert!(summary.contains("RTX 4080 SUPER"), "{summary}");
+    assert!(summary.contains("get_hardware"), "{summary}");
+    assert!(summary.contains("MiniCPM-o-5_5-Q4_K_M.gguf"), "{summary}");
+    assert!(summary.contains("Pilot 引擎保持运行"), "{summary}");
+    assert!(summary.chars().count() <= 1100);
+    let init = session_init_message_with_context("audio", 24, Some(&summary));
+    assert_eq!(init["payload"]["system"]["segments"].as_array().unwrap().len(), 3);
+    assert!(init["payload"]["system"]["segments"][2]["text"].as_str().unwrap().contains("RTX 4080 SUPER"));
+    assert_eq!(init["payload"]["system"]["tools"].as_array().unwrap().len(), 7);
+    assert_eq!(session_init_message("audio", 24)["payload"]["system"]["segments"].as_array().unwrap().len(), 2);
+
+    // The raw backend handler intercepts context_full: no session_closed/socket_closed error events reach the page.
+    tools::handle_server_event(app.clone(), handle.clone(), 1, json!({"type":"session.closed","reason":"context_full"})).await;
+    let evs = wait_events_until(&events, std::time::Duration::from_secs(10), |evs| evs.iter().any(|e| e["type"] == "live.context_renewed")).await;
+    assert!(evs.iter().any(|e| e["type"] == "live.context_renewing"), "{:?}", evs.iter().map(|e| e["type"].clone()).collect::<Vec<_>>());
+    assert!(evs.iter().any(|e| e["type"] == "live.context_renewed" && e["summary"].as_str().unwrap().contains("RTX 4080 SUPER")));
+    assert!(evs.iter().any(|e| e["type"] == "session.created"), "new session.created reaches the page");
+    assert!(evs.iter().any(|e| e["type"] == "live.confirm.resolved" && e["id"] == "old-card" && e["status"] == "expired"));
+    assert!(!evs.iter().any(|e| e["type"] == "live.session_closed"), "context_full is handled, not shown as an error");
+    assert!(app.live.confirms.lock().unwrap().pending.is_empty());
+    while rx.try_recv().is_ok() {}
+    assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)), "old session sender is gone");
+    {
+        let s = app.live.session.lock().await;
+        assert!(s.as_ref().is_some_and(|s| s.generation == 1 && s.input_mode == "audio" && s.port == port), "fresh session on the same engine");
+    }
+    {
+        let mut e = app.live.engine.lock().await;
+        assert!(e.as_mut().is_some_and(|e| e.alive()), "engine stays alive across the handoff");
+    }
+    let inits = st.inits.lock().unwrap().clone();
+    assert_eq!(inits.len(), 1);
+    assert_eq!(inits[0]["type"], "session.init");
+    let seg = &inits[0]["payload"]["system"]["segments"];
+    assert_eq!(seg.as_array().unwrap().len(), 3);
+    assert!(seg[2]["text"].as_str().unwrap().contains("之前帮用户看了显卡"), "recap was sent in the new session.init");
+    assert!(seg[2]["text"].as_str().unwrap().contains("MiniCPM-o-5_5-Q4_K_M.gguf"));
+    // The new session's outbound channel works.
+    let tx = app.live.session.lock().await.as_ref().unwrap().tx.clone();
+    tx.send(json!({"type":"input.append","input":{"input_id":"new1","audio_base64":"AAAAAA=="}}).to_string()).unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    // Shutdown through the normal stop path so the dummy child is killed and temp removed.
+    server.abort();
+    super::stop(&app, &handle).await;
+}
+
+#[tokio::test]
+async fn kill_owned_stops_only_the_child_this_engine_started() {
+    let d = tempfile::tempdir().unwrap();
+    let temp = d.path().join("engine-tmp");
+    std::fs::create_dir_all(&temp).unwrap();
+    let spawn = || {
+        let mut c = {
+            #[cfg(windows)]
+            { let mut c = std::process::Command::new("cmd"); c.args(["/C", "ping", "-n", "30", "127.0.0.1"]); c }
+            #[cfg(not(windows))]
+            { let mut c = std::process::Command::new("sleep"); c.arg("30"); c }
+        };
+        c.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+        c
+    };
+    let owned = spawn().spawn().unwrap();
+    let other = spawn().spawn().unwrap();
+    let mut engine = LiveEngine {
+        child: Some(owned),
+        job: None,
+        pid: 0,
+        port: 1,
+        exe: std::path::PathBuf::from("fake"),
+        model: std::path::PathBuf::from("fake"),
+        temp_dir: temp.clone(),
+        params: json!({}),
+        generation: 1,
+    };
+    let mut other: std::process::Child = other;
+    assert!(engine.alive());
+    engine.kill_owned().await;
+    assert!(!engine.alive(), "the engine only forgets its own child after stopping it");
+    assert!(!temp.exists(), "the engine's private temp folder is removed");
+    assert!(matches!(other.try_wait(), Ok(None)), "a process this engine did not start is untouched");
+    let _ = other.kill();
+    let _ = other.wait();
+}

@@ -30,6 +30,7 @@ mod migrate;
 mod library;
 mod lifecycle;
 mod linuxupd;
+mod live;
 mod monitor;
 mod mtp;
 mod netdiag;
@@ -131,6 +132,7 @@ fn build_app() -> Arc<App> {
         library_writer_gate: Mutex::new(()),
         eng_update: Mutex::new(engupd::Status::default()),
         instances: Mutex::new(None),
+        live: live::Live::new(),
         #[cfg(test)]
         test_gates: Mutex::new(HashMap::new()),
         #[cfg(test)]
@@ -268,6 +270,15 @@ pub fn run() {
             mtp::mtp_cancel,
             mtp::mtp_not_now,
             cmds::instance_start,
+            live::cmds::live_status,
+            live::cmds::live_start,
+            live::cmds::live_stop,
+            live::cmds::live_append_audio,
+            live::cmds::live_barge_in,
+            live::cmds::live_confirm,
+            live::cmds::live_component_status,
+            live::cmds::live_component_install,
+            live::cmds::live_set_paths,
             engine::last_good::last_good_config,
             cmds::instance_switch,
             cmds::instance_stop,

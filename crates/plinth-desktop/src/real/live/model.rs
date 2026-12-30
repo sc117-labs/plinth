@@ -1,0 +1,203 @@
+//! Downloading MiniCPM-o 5.5 through Plinth's existing HF / ModelScope downloader into the
+//! library layout `models/openbmb/MiniCPM-o-5_5-gguf/<revision>/...` with every component folder
+//! kept as published (`audio/`, `vision/`, `tts/`, `token2wav-gguf/`).
+
+use super::super::state::{now_ms, App, TaskCtl};
+use super::engine::{LIVE_MODEL_FILES, MODEL_FILE, MODEL_REPO};
+use plinth_runtime::progress::FnSink;
+use plinth_runtime::{
+    DownloadPlacement, DownloadRequest, Downloader, DownloaderConfig, Library, TaskProgress, TaskState,
+};
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{atomic::Ordering, Arc, Mutex},
+    time::Duration,
+};
+use tauri::{AppHandle, Emitter};
+
+#[derive(Clone)]
+pub struct LiveModelPlan {
+    pub repo: String,
+    pub revision: String,
+    pub source: String,
+    pub files: Vec<(String, u64, Option<String>)>,
+    pub total_bytes: u64,
+}
+
+fn emit(h: &AppHandle, task: &str, state: &str, pct: f64, extra: Value) {
+    let mut p = json!({
+        "task_id": task, "kind": "live_model", "step": "download", "state": state,
+        "pct": pct, "ts_ms": now_ms(),
+    });
+    if let (Some(o), Some(e)) = (p.as_object_mut(), extra.as_object()) {
+        for (k, v) in e {
+            o.insert(k.clone(), v.clone());
+        }
+    }
+    let _ = h.emit("task://progress", p);
+}
+
+/// Reads the repository listing once for the confirmation card and returns the exact files to fetch.
+pub async fn plan_live_model(app: &Arc<App>) -> Result<LiveModelPlan, String> {
+    let (rep, _) = super::super::hubmap::probe_cached_source(app, MODEL_REPO, "main", None).await?;
+    let revision = if rep.revision.is_empty() { "main".to_string() } else { rep.revision.clone() };
+    let mut files = Vec::new();
+    for wanted in LIVE_MODEL_FILES {
+        let Some(f) = rep.repo_files.iter().find(|f| f.path == *wanted) else {
+            return Err(format!("{MODEL_REPO} is missing required file {wanted}"));
+        };
+        files.push((f.path.clone(), f.size, f.sha256.clone()));
+    }
+    let total_bytes: u64 = files.iter().map(|f| f.1).sum();
+    Ok(LiveModelPlan { repo: MODEL_REPO.to_string(), revision, source: rep.source.as_str().to_string(), files, total_bytes })
+}
+
+/// The local folder the plan installs into.
+pub fn model_dir_for(root: &std::path::Path, revision: &str) -> PathBuf {
+    root.join("models").join("openbmb").join("MiniCPM-o-5_5-gguf").join(revision)
+}
+
+pub fn model_present(dir: &std::path::Path) -> bool {
+    dir.join(MODEL_FILE).is_file() && super::engine::MODEL_COMPONENTS.iter().all(|rel| dir.join(rel).is_file())
+}
+
+/// Runs the existing resumable downloader for all files of the plan, with pause/cancel controls and
+/// `task://progress` events, and leaves the model folder on success.
+pub async fn download_live_model(app: Arc<App>, h: AppHandle, task: String, ctl: Arc<TaskCtl>, plan: LiveModelPlan) {
+    let root = app.library_root().await;
+    let dir = model_dir_for(&root, &plan.revision);
+    emit(&h, &task, "running", 0.0, json!({ "message": "Starting Live model download", "bytes_done": 0, "bytes_total": plan.total_bytes }));
+    app.log(&h, "info", "live", format!("Downloading MiniCPM-o 5.5 ({} files, {:.2} GB) into {}", plan.files.len(), plan.total_bytes as f64 / 1e9, dir.display()));
+    let lib = match Library::open(&root) {
+        Ok(l) => l,
+        Err(e) => {
+            let msg = format!("cannot open the library: {e}");
+            emit(&h, &task, "error", 0.0, json!({ "message": msg, "error": msg }));
+            return;
+        }
+    };
+    let settings = app.settings();
+    let cfg = DownloaderConfig::from_settings(&settings);
+    let per: Arc<Mutex<HashMap<String, TaskProgress>>> = Arc::new(Mutex::new(HashMap::new()));
+    let total = plan.total_bytes.max(1);
+    let sink = {
+        let (h2, t2, info, per) = (h.clone(), task.clone(), plan.clone(), per.clone());
+        FnSink(move |p: &TaskProgress| {
+            if !info.files.iter().any(|(name, _, _)| p.label == format!("{}/{}", info.repo, name)) && p.label != info.repo {
+                // Downloader labels a file as repo/file; accept both forms for robustness.
+                if !info.files.iter().any(|(name, _, _)| p.label.ends_with(name)) {
+                    return;
+                }
+            }
+            let mut g = per.lock().unwrap();
+            g.insert(p.task_id.clone(), p.clone());
+            let done: u64 = g.values().map(|x| x.bytes_done.min(x.bytes_total.max(x.bytes_done))).sum();
+            let rate: u64 = g.values().map(|x| x.rate_bps).sum();
+            let pct = (done as f64 / total as f64).min(1.0);
+            let state = match p.state {
+                TaskState::Paused => "paused",
+                TaskState::Failed | TaskState::Cancelled => return,
+                _ => "running",
+            };
+            let _ = h2.emit(
+                "task://progress",
+                json!({
+                    "task_id": t2, "kind": "live_model", "step": "download", "state": state,
+                    "pct": pct, "bytes_done": done, "bytes_total": info.total_bytes,
+                    "rate_bps": rate, "file": p.label, "endpoint": p.endpoint,
+                    "ts_ms": now_ms(),
+                }),
+            );
+        })
+    };
+    let dl = match Downloader::new(lib, cfg, Arc::new(sink)) {
+        Ok(d) => d,
+        Err(e) => {
+            let msg = format!("download could not start: {e}");
+            emit(&h, &task, "error", 0.0, json!({ "message": msg, "error": msg }));
+            return;
+        }
+    };
+    let mut handles = Vec::new();
+    for (path, size, sha) in &plan.files {
+        let req = DownloadRequest {
+            repo: plan.repo.clone(),
+            revision: plan.revision.clone(),
+            file: path.clone(),
+            expected_sha256: sha.clone(),
+            expected_size: Some(*size),
+            preferred_source: None,
+        };
+        match dl.start(req) {
+            Ok(hd) => handles.push((path.clone(), hd)),
+            Err(e) => {
+                for (_, hd) in &handles {
+                    hd.cancel_keep_partial();
+                }
+                for (_, hd) in handles {
+                    let _ = hd.wait().await;
+                }
+                let msg = format!("cannot start {path}: {e}");
+                emit(&h, &task, "error", 0.0, json!({ "message": msg, "error": msg }));
+                return;
+            }
+        }
+    }
+    let mut was_paused = false;
+    loop {
+        if handles.iter().all(|(_, hd)| hd.is_finished()) {
+            break;
+        }
+        let (p, c) = (ctl.paused.load(Ordering::SeqCst), ctl.cancelled.load(Ordering::SeqCst));
+        if c {
+            for (_, hd) in &handles {
+                hd.cancel_keep_partial();
+            }
+        } else if p != was_paused {
+            was_paused = p;
+            for (_, hd) in &handles {
+                if p {
+                    hd.pause();
+                } else {
+                    hd.resume();
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let mut first_err: Option<String> = None;
+    let mut cancelled = false;
+    let mut reused: u64 = 0;
+    for (path, hd) in handles {
+        match hd.wait().await {
+            Ok(o) => {
+                if o.placement == DownloadPlacement::AlreadyInStore {
+                    reused += o.size;
+                }
+                app.log(&h, "info", "live", format!("Live model file ready: {path} ({:.2} GB)", o.size as f64 / 1e9));
+            }
+            Err(plinth_runtime::Error::Cancelled) => cancelled = true,
+            Err(e) => {
+                first_err.get_or_insert(format!("{path}: {e}"));
+            }
+        }
+    }
+    if ctl.cancelled.load(Ordering::SeqCst) || cancelled {
+        emit(&h, &task, "cancelled", 0.0, json!({ "message": "Live model download cancelled" }));
+        return;
+    }
+    if let Some(err) = first_err {
+        app.log(&h, "error", "live", format!("Live model download failed: {err}"));
+        emit(&h, &task, "error", 0.0, json!({ "message": err, "error": err }));
+        return;
+    }
+    if !model_present(&dir) {
+        let msg = format!("model folder is incomplete after download: {}", dir.display());
+        emit(&h, &task, "error", 0.0, json!({ "message": msg, "error": msg }));
+        return;
+    }
+    let _ = reused;
+    emit(&h, &task, "done", 1.0, json!({ "message": "Live model ready", "model_dir": dir.display().to_string(), "finished": true }));
+}

@@ -1,0 +1,263 @@
+// Plinth Live UI checks: base64 padding, 24 kHz queue clearing on barge-in, confirm-card expiry,
+// first-audio / unit metrics, capture unit sizing, and the wiring/security boundaries.
+// Run: node --test tools/test-live.mjs
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import {
+  decodeBase64Loose,
+  float32FromBase64,
+  float32ToBase64,
+  liveStats,
+  initialState,
+  noteAudioUnitSent,
+  reduceLiveEvent,
+  rms,
+} from '../ui/js/live/protocol.js';
+import { createLivePlayback } from '../ui/js/live/playback.js';
+import { Pcm16kAccumulator, resampleLinear } from '../ui/js/live/capture.js';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const desktop = path.join(here, '..');
+const ui = path.join(desktop, 'ui');
+const zh = JSON.parse(readFileSync(path.join(ui, 'i18n/zh-CN.json'), 'utf8'));
+const en = JSON.parse(readFileSync(path.join(ui, 'i18n/en.json'), 'utf8'));
+
+test('base64 decoding accepts missing padding and URL-safe characters, and float32 round-trips', () => {
+  const samples = new Float32Array([0, 0.25, -0.5, 1, -1, 0.125]);
+  const b64 = float32ToBase64(samples);
+  for (const variant of [b64, b64.replace(/=+$/, ''), b64.replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/, '')]) {
+    const out = float32FromBase64(variant);
+    assert.equal(out.length, samples.length);
+    for (let i = 0; i < samples.length; i += 1) assert.equal(out[i], samples[i]);
+  }
+  assert.deepEqual(decodeBase64Loose('AA'), new Uint8Array([0]));
+  assert.throws(() => decodeBase64Loose('A'), /invalid base64/);
+  assert.throws(() => decodeBase64Loose('A'.repeat(100), 4), /too large/);
+});
+
+test('24 kHz playback schedules queued PCM and clearing drops every old source', async () => {
+  let clock = 10;
+  const made = [];
+  const buffers = [];
+  const fakeCtx = {
+    state: 'running',
+    sampleRate: 24000,
+    get currentTime() { return clock; },
+    destination: {},
+    resume: async () => {},
+    close: async () => {},
+    createBuffer(channels, length, rate) {
+      const b = {
+        channels, length, sampleRate: rate, duration: length / rate,
+        copied: null,
+        copyToChannel(samples) { this.copied = Array.from(samples); },
+      };
+      buffers.push(b);
+      return b;
+    },
+    createBufferSource() {
+      const src = {
+        buffer: null, connected: false, stopped: 0, startedAt: null,
+        connect() { this.connected = true; },
+        disconnect() {},
+        stop() { this.stopped += 1; },
+        start(at) { this.startedAt = at; },
+      };
+      made.push(src);
+      return src;
+    },
+  };
+  const playback = createLivePlayback({ createContext: class { constructor() { return fakeCtx; } } });
+  const a = new Float32Array(24000).fill(0.1);
+  const b = new Float32Array(12000).fill(-0.2);
+  await playback.enqueue(a);
+  await playback.enqueue(b);
+  assert.equal(made.length, 2);
+  assert.equal(made[0].connected, true);
+  assert.equal(made[0].startedAt, 10.01);
+  assert.ok(Math.abs(made[1].startedAt - 11.01) < 1e-9, `queued chunk starts after the first ends: ${made[1].startedAt}`);
+  assert.equal(playback.playing, true);
+  assert.equal(playback.queued, 2);
+  playback.clear();
+  assert.equal(made[0].stopped, 1);
+  assert.equal(made[1].stopped, 1);
+  assert.equal(playback.playing, false);
+  assert.equal(playback.queued, 0);
+  clock = 20;
+  await playback.enqueue(a);
+  assert.equal(made[2].startedAt, 20.01, 'a new reply starts now, not after the cleared reply');
+  playback.destroy();
+});
+
+test('capture accumulator emits 1 s 16 kHz units and resamples source rates', () => {
+  const units = [];
+  const acc = new Pcm16kAccumulator((u) => units.push(u), 16000);
+  acc.push(new Float32Array(16000).fill(0.5), 16000);
+  assert.equal(units.length, 1);
+  assert.equal(units[0].length, 16000);
+  assert.equal(units[0][0], 0.5);
+  acc.push(new Float32Array(8000).fill(0.1), 16000);
+  assert.equal(units.length, 1);
+  acc.flush();
+  assert.equal(units.length, 2);
+  assert.ok(Math.abs(units[1][0] - 0.1) < 1e-6);
+  assert.equal(units[1][15999], 0);
+  const down = resampleLinear(new Float32Array(32000).fill(0.25), 32000, 16000);
+  assert.equal(down.length, 16000);
+  assert.equal(down[100], 0.25);
+  assert.equal(rms(new Float32Array([0, 0, 0])), 0);
+});
+
+test('confirm cards are only resolved by a click event and expire on barge-in', () => {
+  const state = initialState();
+  reduceLiveEvent(state, { type: 'live.started', input_mode: 'audio', port: 1234, model: 'm' }, { now: 1 });
+  reduceLiveEvent(state, { type: 'session.created' }, { now: 2 });
+  assert.equal(state.status, 'listening');
+  reduceLiveEvent(state, { type: 'response.tool_call.done', tool_call_id: 'c1', call: { name: 'download_model', arguments: { name: 'Qwen4 35B' } } }, { now: 3 });
+  reduceLiveEvent(state, { type: 'live.confirm.request', card: { id: 'confirm-1', tool_call_ids: ['c1'], kind: 'download_model', model: { name: 'Qwen4 35B' } } }, { now: 4 });
+  assert.equal(state.confirms.length, 1);
+  assert.equal(state.tools[0].status, 'awaiting_confirm');
+  // Voice/text events never resolve a confirmation: only live.confirm.resolved (the backend's click command) can.
+  reduceLiveEvent(state, { type: 'response.spoken.delta', steps: [{ kind: 'text', text: '好的' }] }, { now: 5 });
+  assert.equal(state.confirms.length, 1);
+  assert.equal(state.tools[0].status, 'awaiting_confirm');
+  reduceLiveEvent(state, { type: 'live.barge_in' }, { now: 6 });
+  assert.equal(state.confirms.length, 0, 'old confirmation cards are removed immediately after barge-in');
+  assert.equal(state.tools[0].status, 'expired');
+  assert.equal(state.currentText, '', 'interrupted speech is cleared');
+  assert.equal(state.transcript.at(-1).interrupted, true);
+});
+
+test('start conflict card offers taking Pilot offline but never auto-stops anything', () => {
+  const state = initialState();
+  reduceLiveEvent(state, { type: 'live.confirm.request', card: { id: 's1', tool_call_ids: ['t1'], kind: 'start_engine', can_offline_pilot: true, vram_conflict: true, model: { name: 'Qwen4', file: 'q4.gguf' } } }, { now: 1 });
+  assert.equal(state.confirms[0].can_offline_pilot, true);
+  assert.equal(state.confirms[0].vram_conflict, true);
+  reduceLiveEvent(state, { type: 'live.confirm.resolved', id: 's1', status: 'confirmed' }, { now: 2 });
+  assert.equal(state.confirms.length, 0);
+  const screen = readFileSync(path.join(ui, 'js/screens/live.js'), 'utf8');
+  assert.match(screen, /data-action="live-confirm-offline"/);
+  assert.match(screen, /data-action="live-confirm-yes"/);
+  assert.match(screen, /confirmCard\(b\.dataset\.id, true, true\)/);
+  assert.match(screen, /api\.liveConfirm\(id, allow, offlinePilot\)/);
+  assert.doesNotMatch(screen, /liveConfirm\([^)]*offline_pilot[^)]*auto/i);
+  const tools = readFileSync(path.join(desktop, 'src/real/live/tools.rs'), 'utf8');
+  assert.match(tools, /if offline_pilot \{\s*let stopped = super::stop_owned_inner/);
+  assert.match(tools, /can_offline_pilot/);
+});
+
+test('first-audio latency and per-unit processing figures are measured like chat stats', () => {
+  const state = initialState();
+  noteAudioUnitSent(state, 1000, true);
+  reduceLiveEvent(state, { type: 'response.spoken.delta', steps: [{ kind: 'text', text: '显卡是' }], audio: 'AAAA' }, { now: 1380 });
+  assert.equal(state.firstAudioMs, 380);
+  reduceLiveEvent(state, { type: 'response.unit.metrics', prefill_submit_ms: 120, generate_ms: 45 }, { now: 1400 });
+  reduceLiveEvent(state, { type: 'response.unit.metrics', prefill_submit_ms: 160, generate_ms: 50 }, { now: 1500 });
+  reduceLiveEvent(state, { type: 'response.unit.metrics', prefill_submit_ms: 90, generate_ms: 30 }, { now: 1600 });
+  assert.equal(state.lastUnitMs, 120);
+  const s = liveStats(state);
+  assert.equal(s.firstAudioMs, 380);
+  assert.equal(s.unitLastMs, 120);
+  assert.equal(s.unitP50Ms, 165);
+  assert.equal(s.unitP95Ms, 210);
+  assert.equal(s.unitCount, 3);
+  reduceLiveEvent(state, { type: 'response.spoken.end', full_text: '显卡是 RTX 4080 SUPER' }, { now: 1700 });
+  assert.equal(state.transcript.at(-1).text, '显卡是 RTX 4080 SUPER');
+  assert.equal(state.currentText, '');
+});
+
+test('context_full automatically renews the session with a recap notice and keeps the transcript', () => {
+  const state = initialState();
+  reduceLiveEvent(state, { type: 'live.started', input_mode: 'audio', port: 1234, model: 'm' }, { now: 1 });
+  reduceLiveEvent(state, { type: 'session.created' }, { now: 2 });
+  reduceLiveEvent(state, { type: 'response.spoken.end', full_text: '之前已经帮你看过显卡' }, { now: 3 });
+  reduceLiveEvent(state, { type: 'live.confirm.request', card: { id: 'c-old', kind: 'download_model', tool_call_ids: ['t-old'] } }, { now: 4 });
+  reduceLiveEvent(state, { type: 'live.context_renewing' }, { now: 5 });
+  assert.equal(state.renewing, true);
+  assert.equal(state.contextNotice.kind, 'renewing');
+  assert.equal(state.status, 'listening', 'capture stays active while the session renews');
+  reduceLiveEvent(state, { type: 'session.created' }, { now: 6 });
+  reduceLiveEvent(state, { type: 'live.context_renewed', reason: 'context_full', summary: '之前已经帮你看过显卡；下载任务进行中' }, { now: 7 });
+  assert.equal(state.renewing, false);
+  assert.equal(state.status, 'listening');
+  assert.equal(state.error, null);
+  assert.equal(state.contextNotice.kind, 'renewed');
+  assert.match(state.contextNotice.summary, /下载任务/);
+  assert.equal(state.confirms.length, 0, 'old cards do not survive the new session');
+  assert.equal(state.transcript.at(-1).text, '之前已经帮你看过显卡', 'the page keeps its transcript');
+  const screen = readFileSync(path.join(ui, 'js/screens/live.js'), 'utf8');
+  assert.match(screen, /live.context_renewing/);
+  assert.match(screen, /live.context_renewed/);
+  assert.match(screen, /live-notice/);
+  const tools = readFileSync(path.join(desktop, 'src/real/live/tools.rs'), 'utf8');
+  assert.match(tools, /"context_full"/);
+  assert.match(tools, /renew_after_context_full/);
+  const mod = readFileSync(path.join(desktop, 'src/real/live/mod.rs'), 'utf8');
+  assert.match(mod, /pub async fn renew_after_context_full/);
+  assert.match(mod, /session_init_message_with_context/);
+  assert.match(mod, /build_context_summary/);
+  for (const lang of ['zh-CN', 'en']) {
+    const copy = JSON.parse(readFileSync(path.join(ui, 'i18n', lang + '.json'), 'utf8'));
+    for (const key of ['live.status_renewing', 'live.context_renewing', 'live.context_renewed', 'live.context_renew_failed']) assert.ok(copy[key], key);
+  }
+  reduceLiveEvent(state, { type: 'live.context_renew_failed', detail: 'socket closed' }, { now: 8 });
+  assert.equal(state.status, 'error');
+  assert.equal(state.contextNotice.kind, 'failed');
+});
+
+test('Live wiring keeps WS in Rust, devices closed until Start, and CSP unchanged', () => {
+  const html = readFileSync(path.join(ui, 'index.html'), 'utf8');
+  assert.match(html, /<section class="view" data-view="live" hidden aria-labelledby="h-live"><\/section>/);
+  assert.match(html, /<link rel="stylesheet" href="css\/live.css">/);
+  const rail = readFileSync(path.join(ui, 'js/rail.js'), 'utf8');
+  assert.match(rail, /\{ id: 'live', icon: 'bolt', label: lz\('nav\.live'\) \}/);
+  const main = readFileSync(path.join(ui, 'js/main.js'), 'utf8');
+  assert.match(main, /import \* as live from '\.\/screens\/live\.js'/);
+  assert.match(main, /SCREENS = \{[\s\S]*help, live \}/);
+  const api = readFileSync(path.join(ui, 'js/api.js'), 'utf8');
+  for (const cmd of ['live_status', 'live_start', 'live_stop', 'live_append_audio', 'live_barge_in', 'live_confirm', 'live_set_paths', 'live_component_status', 'live_component_install']) {
+    assert.ok(api.includes(`'${cmd}'`), cmd);
+  }
+  const screen = readFileSync(path.join(ui, 'js/screens/live.js'), 'utf8');
+  assert.match(screen, /LiveCapture/);
+  assert.match(screen, /createLivePlayback/);
+  assert.match(screen, /data-action="live-start"/);
+  assert.match(screen, /data-action="live-stop"/);
+  assert.match(screen, /data-action="live-interrupt"/);
+  assert.match(screen, /live\.confirm_voice_not_enough/);
+  for (const file of ['js/screens/live.js', 'js/live/protocol.js', 'js/live/playback.js', 'js/live/capture.js']) {
+    const src = readFileSync(path.join(ui, file), 'utf8');
+    assert.doesNotMatch(src, /new WebSocket\s*\(/, `${file} must not open a WebSocket in the webview`);
+    assert.doesNotMatch(src, /\bfetch\s*\(/, `${file} must not fetch a URL`);
+    assert.doesNotMatch(src, /http:\/\/|https:\/\//, `${file} must not build an engine URL`);
+  }
+  const conf = JSON.parse(readFileSync(path.join(desktop, 'tauri.conf.json'), 'utf8'));
+  assert.equal(conf.app.security.csp, "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'self' ipc: http://ipc.localhost; base-uri 'none'; form-action 'none'; frame-ancestors 'none'");
+  const caps = JSON.parse(readFileSync(path.join(desktop, 'capabilities/default.json'), 'utf8'));
+  assert.deepEqual(caps.permissions, ['core:default', 'dialog:allow-open']);
+  const engine = readFileSync(path.join(desktop, 'src/real/live/engine.rs'), 'utf8');
+  assert.match(engine, /"--host"\.to_string\(\),\s*"127\.0\.0\.1"/);
+  assert.match(engine, /CONTEXT_SIZE: u32 = 32768/);
+  assert.doesNotMatch(engine, /0\.0\.0\.0/);
+  assert.match(engine, /VRAM_FULL_GPU_GIB: f64 = 27\.5/);
+  assert.match(engine, /"CUDA_VISIBLE_DEVICES"/);
+  const mod = readFileSync(path.join(desktop, 'src/real/live/mod.rs'), 'utf8');
+  assert.match(mod, /"audio_saved": false/);
+  assert.match(mod, /"frames_saved": false/);
+  assert.match(mod, /"logs_media": false/);
+  assert.match(screen, /live\.privacy_note/);
+});
+
+test('Live catalogs keep identical keys and the security copy in both languages', () => {
+  assert.deepEqual(Object.keys(en).sort(), Object.keys(zh).sort());
+  for (const key of ['live.start', 'live.stop', 'live.confirm_voice_not_enough', 'live.confirm_offline_pilot', 'live.privacy_note', 'live.first_audio', 'live.unit_p95', 'msg.live_confirmation_expired']) {
+    assert.ok(zh[key] && en[key], key);
+  }
+  assert.match(zh['live.confirm_voice_not_enough'], /点击/);
+  assert.match(en['live.confirm_voice_not_enough'], /click/);
+  assert.match(zh['live.privacy_note'], /不写盘/);
+  assert.match(en['live.privacy_note'], /logged/);
+});

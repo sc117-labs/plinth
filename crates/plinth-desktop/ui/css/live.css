@@ -1,0 +1,93 @@
+/* Plinth Live: Basalt Period tokens only. One dark slab becomes the active session stage. */
+[data-view=live] { display: grid; gap: var(--layout-card-gap); min-width: 0; }
+[data-view=live][hidden] { display: none; }
+.live-head { padding-bottom: var(--space-4); }
+.live-intro { max-width: 78ch; margin-bottom: var(--space-8); }
+
+.live-grid { display: grid; grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr); gap: var(--layout-card-gap); align-items: start; }
+.live-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--layout-card-gap); align-items: start; }
+.live-side { display: grid; gap: var(--layout-card-gap); min-width: 0; }
+
+.live-stage { position: relative; display: grid; gap: var(--space-14); min-width: 0; transition: background-color var(--t-select), color var(--t-select), border-color var(--t-select); }
+.live-stage.is-live { background: linear-gradient(160deg, var(--color-slab-top), var(--color-slab-mid) 52%, var(--color-slab-low)); color: var(--color-on-slab); border: var(--layout-outline-w) solid var(--color-slab-edge); }
+.live-stage.is-live .t-card-title, .live-stage.is-live .live-stage-status { color: var(--color-on-slab); }
+.live-stage.is-live .t-meta, .live-stage.is-live .live-stage-sub, .live-stage.is-live .live-privacy { color: var(--color-on-slab-meta); }
+.live-stage.is-live .btn-pebble { background: var(--color-slab-button); color: var(--color-slab-button-ink); }
+.live-stage.is-live .chip { background: var(--color-on-slab-hover); color: var(--color-on-slab); border-color: var(--color-on-slab-hair); }
+.live-stage.is-live .field label { color: var(--color-on-slab-meta); }
+.live-stage.is-live select.input { background: var(--color-on-slab-hover); color: var(--color-on-slab); border-color: var(--color-on-slab-hair); }
+
+.live-stage-head { display: flex; align-items: center; gap: var(--space-12); flex-wrap: wrap; }
+.live-stage-status { font: var(--type-section-head); letter-spacing: var(--type-section-head-ls); color: var(--color-ink); margin: 0; }
+.live-stage-sub { font: var(--type-body); color: var(--color-text); margin: 0; max-width: 62ch; }
+.live-stage-head .t-card-title { margin: 0; }
+.live-privacy { font: var(--type-meta); color: var(--color-secondary); margin: 0; max-width: 70ch; }
+.live-stage-actions { display: flex; gap: var(--space-8); flex-wrap: wrap; align-items: center; }
+.live-stage:not(.is-live) .live-stop-btn, .live-stage:not(.is-live) .live-interrupt-btn { display: none; }
+.live-stage.is-live #live-start-btn { display: none; }
+.live-setup { display: grid; gap: var(--space-8); }
+.live-setup .field { max-width: 22rem; }
+.live-devices { display: flex; gap: var(--space-8); flex-wrap: wrap; }
+.live-indicator { display: flex; gap: var(--space-8); align-items: center; padding: var(--space-10) var(--space-14); border-radius: var(--radius-day-box); border: var(--layout-outline-w) solid var(--color-on-slab-hair); background: var(--color-on-slab-hover); color: var(--color-on-slab); font: var(--type-meta); }
+.live-stage:not(.is-live) .live-indicator { background: var(--color-chip); color: var(--color-text); border-color: var(--color-hairline); }
+.live-indicator[hidden] { display: none; }
+.live-live-badge { display: inline-flex; align-items: center; gap: var(--space-6); padding: var(--space-4) var(--space-10); border-radius: var(--radius-full); background: var(--color-badge-sand); color: var(--color-badge-ink); font: var(--type-badge); letter-spacing: var(--type-badge-ls); }
+.live-dot { width: 8px; height: 8px; border-radius: var(--radius-full); background: var(--color-badge-ink); animation: live-pulse 1.4s var(--motion-ease-standard) infinite; }
+@keyframes live-pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.35; transform: scale(0.72); } }
+
+.live-setup-card .live-ok { color: var(--color-ink); font: var(--type-item-title); margin: 0; }
+.live-setup-card .input { min-width: 0; max-width: 100%; }
+.live-advanced summary { cursor: pointer; display: flex; align-items: center; gap: var(--space-8); color: var(--color-ink); font: var(--type-item-title); min-height: var(--layout-control-h-sm); }
+.live-params { display: grid; gap: var(--space-10); margin-top: var(--space-10); }
+.live-param-row { display: grid; grid-template-columns: minmax(0, 1fr) 8rem; align-items: center; gap: var(--space-12); }
+.live-param-row label { font: var(--type-meta); color: var(--color-text); }
+.live-param-row .input { min-width: 0; }
+.live-check { display: flex; align-items: center; gap: var(--space-8); font: var(--type-meta); color: var(--color-text); min-height: var(--layout-control-h-sm); }
+
+#live-error:empty { display: none; }
+.live-subtitle-card { min-width: 0; }
+.live-subtitle-text { margin: 0; font: var(--type-card-title); letter-spacing: 0; line-height: 1.55; color: var(--color-ink); white-space: pre-wrap; overflow-wrap: anywhere; }
+.live-subtitle-placeholder { margin: 0; }
+.live-stats { display: flex; flex-wrap: wrap; gap: var(--space-6) var(--space-16); padding-top: var(--space-10); border-top: var(--layout-hairline) solid var(--color-hairline); font: var(--type-meta); color: var(--color-secondary); align-items: center; }
+.live-stats strong { color: var(--color-ink); font-weight: 600; font-variant-numeric: tabular-nums; }
+
+.live-confirms { display: grid; gap: var(--layout-card-gap); min-width: 0; }
+.live-confirm-card { border: var(--layout-outline-w) solid var(--color-ink); gap: var(--space-10); }
+.live-confirm-card header { justify-content: flex-start; flex-wrap: wrap; }
+.live-confirm-card .t-card-title { margin: 0; }
+.live-confirm-card .t-item { margin: 0; color: var(--color-text); }
+.live-confirm-meta { display: flex; flex-wrap: wrap; gap: var(--space-6) var(--space-16); font: var(--type-meta); color: var(--color-secondary); }
+.live-confirm-meta strong { color: var(--color-ink); font-weight: 600; }
+.live-confirm-actions { display: flex; gap: var(--space-8); flex-wrap: wrap; align-items: center; }
+.live-confirm-card .t-meta { margin: 0; }
+
+.live-tools-card, .live-history-card { min-width: 0; }
+#live-tools, #live-history { display: grid; gap: var(--space-8); min-width: 0; }
+.live-tool-card { display: grid; gap: var(--space-4); padding: var(--space-10) var(--space-12); border-radius: var(--radius-day-box); background: var(--color-chip); min-width: 0; }
+.live-tool-card header { display: flex; align-items: center; justify-content: space-between; gap: var(--space-8); flex-wrap: wrap; }
+.live-tool-card[data-status="awaiting_confirm"] { outline: var(--layout-outline-w) solid var(--color-ink); }
+.live-tool-card[data-status="error"] { background: var(--color-danger-wash); }
+.live-tool-card code, .live-history-row { overflow-wrap: anywhere; }
+.live-tool-card .t-meta { margin: 0; }
+.live-history-row { margin: 0; padding: var(--space-8) var(--space-10); border-radius: var(--radius-day-box); background: var(--color-chip); color: var(--color-text); font: var(--type-body); }
+.live-history-row.interrupted { color: var(--color-secondary); }
+
+.live-download-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--space-8) var(--space-12); align-items: center; }
+.live-download-row .bar { grid-column: 1 / -1; }
+
+@media (max-width: 980px) {
+  .live-grid, .live-grid-2 { grid-template-columns: minmax(0, 1fr); }
+}
+@media (max-width: 520px) {
+  .live-param-row { grid-template-columns: minmax(0, 1fr); }
+  .live-confirm-actions .btn { flex: 1 1 auto; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .live-dot { animation: none; }
+}
+.live-notice { display: flex; gap: var(--space-8); align-items: flex-start; padding: var(--space-12) var(--space-16); border-radius: var(--radius-day-box); border: var(--layout-hairline) solid var(--color-hairline); background: var(--color-pebble); color: var(--color-text); font: var(--type-meta); }
+.live-notice[hidden] { display: none; }
+.live-notice .grow { display: grid; gap: var(--space-4); min-width: 0; }
+.live-notice .t-item { margin: 0; }
+.live-notice .t-meta { margin: 0; overflow-wrap: anywhere; }
+.live-notice summary { cursor: pointer; color: var(--color-secondary); min-height: var(--layout-control-h-sm); }

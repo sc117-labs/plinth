@@ -11,6 +11,7 @@ import * as engines from './screens/engines.js';
 import * as prepare from './screens/prepare.js';
 import * as downloads from './screens/downloads.js';
 import * as chat from './screens/chat.js';
+import * as live from './screens/live.js';
 import * as tuning from './screens/tuning.js';
 import * as params from './screens/params.js';
 import * as assets from './screens/assets.js';
@@ -31,7 +32,7 @@ import { badgeView } from './updatebadge.js';
 import { downloadEntryView } from './downloadbadge.js';
 
 // Panels, by name. Which view and tab shows which panel is in js/routes.js.
-const SCREENS = { workspace, instances, models, engines, prepare, downloads, chat, tuning, params, assets, monitor, audio, settings, feedback, help };
+const SCREENS = { workspace, instances, models, engines, prepare, downloads, chat, tuning, params, assets, monitor, audio, settings, feedback, help, live };
 const q = new URLSearchParams(location.search);
 export const STILL = q.has('still');
 let current = null; // the panel on screen (see js/routes.js): a screen module's name

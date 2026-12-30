@@ -1,0 +1,81 @@
+# Plinth Live (MiniCPM-o 5.5 local pilot)
+
+Live is a loopback-only, fully local voice/vision session built on `llama-omni-server` and
+MiniCPM-o 5.5. It needs no cloud service or API key.
+
+## Development engine and model
+
+The release component download is intentionally left for the follow-up; the component status /
+install command pair mirrors the Pi component interface. During development point Plinth at a local
+build and model in either of two ways:
+
+- Environment: `PLINTH_LIVE_ENGINE_DIR` (folder containing `build/bin/llama-omni-server.exe`, or a
+  flat folder with the executable) and `PLINTH_LIVE_MODEL_DIR` (folder containing
+  `MiniCPM-o-5_5-Q4_K_M.gguf` plus `audio/`, `vision/`, `tts/` and `token2wav-gguf/`).
+- The Live page's engine/model path fields (saved in the desktop preferences; `live_set_paths`).
+
+The model downloader (`download_model` tool / Live model download plan) uses the existing
+Hugging Face / ModelScope downloader from Plinth's settings. It writes the published layout into
+`<library>/models/openbmb/MiniCPM-o-5_5-gguf/<revision>/` unchanged, including the fixed
+`token2wav-gguf/` folder name.
+
+## Engine launch
+
+- Argv always fixes `--host 127.0.0.1` and `-c 32768`; the port is an ephemeral loopback port.
+- The default parameters consider **one** card only: the single NVIDIA card with the most free
+  VRAM. If it has at least 27.5 GiB free, all layers go to the GPU (`-ngl 99`); otherwise the
+  default is `--n-cpu-moe 26 --no-mmap`. The estimate and notes are advice only and never block a
+  start. The page can change `n_cpu_moe`, `no_mmap`, `ngl`, `threads` and the card (`gpu_index`).
+- The engine child runs inside a kill-on-close Windows Job Object (and is also killed on Drop) so
+  app quit, a test failure, a panic or the parent process dying cannot leave it behind. Stop only
+  stops the child this app started.
+- `POST /v1/stream/omni_init` must return `{"success":true}` before Rust opens `WS /backend`.
+- The engine's `TEMP`/`TMP` and `output_dir` are a private per-session folder removed on stop;
+  audio chunks and frames are never logged and never written by the desktop bridge.
+
+## Session bridge
+
+CSP keeps the webview away from the engine socket. Rust owns the WebSocket and exposes only
+loopback IPC commands: `live_status`, `live_start`, `live_stop`, `live_append_audio`,
+`live_barge_in`, `live_confirm`, `live_set_paths`, `live_component_status` and
+`live_component_install`.
+
+- Audio sent by the page is 16 kHz mono little-endian float32, one base64 unit per second
+  (`live_append_audio`, optional JPEG/PNG frame in `omni` mode).
+- Server events arrive on `live://event`; 24 kHz float32 audio chunks are decoded in memory after
+  padding missing base64 `=` (URL-safe characters accepted) and scheduled in a Web Audio queue.
+- A barge-in clears the playback queue immediately, expires every pending confirmation card and
+  answers their pending tool calls as cancelled.
+- o5.5 FC has no sliding window: `session.closed reason=context_full` (roughly every 10–15 minutes)
+  closes the old `/backend` session on the same engine. The backend automatically opens a fresh
+  session with a short recap segment (recent answers + recent tool calls + ongoing downloads / running
+  model / Pilot state), expires old confirmation cards, keeps capture and the engine alive, and emits
+  `live.context_renewing` / `live.context_renewed` so the page shows a notice instead of an error.
+
+## Tools and confirmations
+
+`get_hardware`, `list_local_models`, `search_models`, `list_engines`, `download_model`,
+`start_engine`, `stop_engine`. Argument objects are validated as untrusted input (known keys only,
+bounded strings, no control characters).
+
+- Read-only tools run immediately.
+- `download_model`, `start_engine` and `stop_engine` only present an on-screen card; voice "okay"
+  never confirms. Duplicate download calls reuse the active task/pending card. Long work returns a
+  short tool result and reports completion with `input.standalone_event`.
+- The start confirmation card shows the VRAM fit estimate. When the target does not fit while
+  Pilot is running, it offers "Take Pilot offline and start". Only that explicit click stops the
+  Pilot process this app started; nothing (Pilot, the current instance, or any other engine) is
+  ever unloaded automatically.
+
+## Verification
+
+- `cargo test -p plinth-desktop --lib real::live::tests` — fake `/backend` server tests (init
+  before WS, session.init, audio events with missing padding, tool_result/standalone_event,
+  strict args, single-card defaults, owned-process stop, barge-in expiry).
+- `node --test crates/plinth-desktop/tools/test-live.mjs` (and the full `tools/test-*.mjs` suite).
+- Real-engine ignored tests (require `PLINTH_LIVE_ENGINE_DIR` and `PLINTH_LIVE_MODEL_DIR`):
+  `live_e2e_real_engine_voice_asks_hardware_tool_and_speaks_answer` and
+  `live_e2e_real_engine_voice_asks_start_model_confirmation_then_starts`.
+
+Not verified in this pilot: real microphone / echo / camera hardware, real 16G consumer card
+(sm_120 build), release engine-component packaging, and LAN/remote access (out of scope).

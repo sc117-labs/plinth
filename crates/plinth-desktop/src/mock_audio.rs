@@ -155,3 +155,65 @@ pub async fn audio_host_start(_req: Value) -> R<Value> {
 pub async fn audio_host_stop(_req: Value) -> R<Value> {
     Ok(json!({ "ok": true }))
 }
+
+// ---- Plinth Live (demo backend: synthetic status only; no engine, device or network) ----
+
+fn mock_live_status() -> Value {
+    json!({
+        "engine": {
+            "component": { "installed": false, "supported": true, "state": "not_installed", "pinned_version": "o5.5-93d02467", "version": null, "exe": null, "dir": null, "source": "none", "platform": "windows-x64", "download_bytes": 0, "asset": null },
+            "running": false, "port": 0, "pid": 0, "params": null, "model": ""
+        },
+        "model": { "installed": false, "source": "none", "dir": null, "missing": ["MiniCPM-o-5_5-Q4_K_M.gguf"] },
+        "session": null,
+        "defaults": { "mode": "full_gpu", "full_gpu": true, "n_cpu_moe": 0, "no_mmap": false, "ngl": 99, "threads": 8, "context": 32768, "max_spoken_tokens": 24, "threshold_gib": 27.5, "vram_free_gb": 24.0, "gpu": { "index": 0, "name": "NVIDIA GeForce RTX 5070 Ti", "uuid": null, "free_gib": 24.0 }, "notes": [] },
+        "confirm_generation": 0,
+        "downloads": [],
+        "privacy": { "loopback_only": true, "audio_saved": false, "frames_saved": false, "logs_media": false }
+    })
+}
+
+#[tauri::command]
+pub async fn live_status() -> R<Value> {
+    Ok(mock_live_status())
+}
+
+#[tauri::command]
+pub async fn live_start(_req: Value) -> R<Value> {
+    Err("The demo backend has no Live engine; use the real app with a local engine folder and model.".into())
+}
+
+#[tauri::command]
+pub async fn live_stop() -> R<Value> {
+    Ok(mock_live_status())
+}
+
+#[tauri::command]
+pub async fn live_append_audio(_req: Value) -> R<Value> {
+    Err(json!({ "code": "live_no_session", "params": {} }).to_string())
+}
+
+#[tauri::command]
+pub async fn live_barge_in() -> R<Value> {
+    Ok(json!({ "ok": true, "expired": [] }))
+}
+
+#[tauri::command]
+pub async fn live_confirm(_req: Value) -> R<Value> {
+    Err(json!({ "code": "live_confirmation_expired", "params": {} }).to_string())
+}
+
+#[tauri::command]
+pub async fn live_component_status() -> R<Value> {
+    Ok(mock_live_status()["engine"]["component"].clone())
+}
+
+#[tauri::command]
+pub async fn live_component_install() -> R<Value> {
+    Err(json!({ "code": "live_component_not_available", "params": {} }).to_string())
+}
+
+#[tauri::command]
+pub async fn live_set_paths(_req: Value) -> R<Value> {
+    Ok(mock_live_status())
+}

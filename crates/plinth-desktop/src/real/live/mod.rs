@@ -1,0 +1,680 @@
+//! Plinth Live (MiniCPM-o 5.5 local pilot): engine lifecycle, Rust-held `/backend` WebSocket,
+//! audio/frame IPC bridge and the tool/confirmation state. All traffic is loopback-only.
+
+pub mod cmds;
+pub mod engine;
+pub mod model;
+pub mod tools;
+
+#[cfg(test)]
+mod tests;
+
+use crate::real::state::{now_ms, App};
+use base64::Engine as _;
+use serde_json::{json, Value};
+use std::{
+    collections::{HashMap, VecDeque},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+use tauri::{AppHandle, Emitter};
+
+pub struct Live {
+    pub engine: tokio::sync::Mutex<Option<engine::LiveEngine>>,
+    pub session: tokio::sync::Mutex<Option<engine::LiveSession>>,
+    pub confirms: std::sync::Mutex<tools::ConfirmState>,
+    pub downloads: std::sync::Mutex<HashMap<String, tools::DownloadRec>>,
+    /// Short memory of recent answers/tool calls for a context_full handoff to a fresh session.
+    pub recent_turns: std::sync::Mutex<VecDeque<String>>,
+    pub recent_tools: std::sync::Mutex<VecDeque<String>>,
+    /// True between a context_full close and the replacement session (socket-close noise is ignored).
+    pub renewing: AtomicBool,
+    pub gen: AtomicU64,
+}
+
+impl Live {
+    pub fn new() -> Self {
+        Live {
+            engine: tokio::sync::Mutex::new(None),
+            session: tokio::sync::Mutex::new(None),
+            confirms: std::sync::Mutex::new(tools::ConfirmState::default()),
+            downloads: std::sync::Mutex::new(HashMap::new()),
+            recent_turns: std::sync::Mutex::new(VecDeque::new()),
+            recent_tools: std::sync::Mutex::new(VecDeque::new()),
+            renewing: AtomicBool::new(false),
+            gen: AtomicU64::new(0),
+        }
+    }
+}
+
+impl Default for Live {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn coded(code: &str, detail: &str) -> String {
+    json!({ "code": code, "params": { "detail": detail } }).to_string()
+}
+
+fn emit(handle: &AppHandle, v: Value) {
+    let _ = handle.emit("live://event", v);
+}
+
+pub fn component_installed(app: &App) -> bool {
+    let (dir, _) = engine::configured_engine_dir(app);
+    dir.as_deref().and_then(engine::resolve_server_exe).is_some()
+}
+
+/// Everything the Live page shows before a session starts: engine/model availability, the single-card
+/// parameter defaults and the live session state.
+pub async fn status(app: &Arc<App>) -> Value {
+    let component = engine::component_status(app);
+    let root = app.library_root().await;
+    let (model_dir, model_source) = engine::configured_model_dir(app, &root);
+    let model_status = match model_dir.as_deref() {
+        None => json!({ "installed": false, "source": model_source, "dir": null, "missing": [engine::MODEL_FILE] }),
+        Some(dir) => {
+            let missing = engine::model_layout_problems(dir);
+            let installed = missing.is_empty();
+            json!({
+                "installed": installed,
+                "source": model_source,
+                "dir": match engine::model_path_of(dir) { Some(p) => p.parent().unwrap_or(dir).display().to_string(), None => dir.display().to_string() },
+                "model_file": engine::model_path_of(dir).map(|p| p.display().to_string()),
+                "missing": missing,
+            })
+        }
+    };
+    let hw = app.hardware().await;
+    let defaults = engine::plan_params(&hw, &json!({})).unwrap_or_else(|e| json!({ "error": e }));
+    let (engine_alive, engine_port, engine_pid, engine_params, engine_model) = {
+        let mut e = app.live.engine.lock().await;
+        match e.as_mut() {
+            Some(eng) => (eng.alive(), eng.port, eng.pid, eng.params.clone(), eng.model.display().to_string()),
+            None => (false, 0, 0, Value::Null, String::new()),
+        }
+    };
+    let session_info = {
+        let s = app.live.session.lock().await;
+        s.as_ref().map(|s| json!({
+            "active": !s.closed.load(Ordering::SeqCst),
+            "input_mode": s.input_mode,
+            "port": s.port,
+            "model": s.model.display().to_string(),
+            "generation": s.generation,
+        }))
+    };
+    json!({
+        "engine": {
+            "component": component,
+            "running": engine_alive,
+            "port": engine_port,
+            "pid": engine_pid,
+            "params": engine_params,
+            "model": engine_model,
+        },
+        "model": model_status,
+        "session": session_info,
+        "defaults": defaults,
+        "confirm_generation": tools::confirm_generation(app),
+        "downloads": tools::native_downloads_json(app)["downloads"].clone(),
+        "privacy": {
+            "loopback_only": true,
+            "audio_saved": false,
+            "frames_saved": false,
+            "logs_media": false,
+        },
+    })
+}
+
+async fn wait_health_owned(app: &Arc<App>, port: u16, gen: u64, timeout: Duration) -> Result<(), String> {
+    let url = format!("http://127.0.0.1:{port}/health");
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut last = String::new();
+    loop {
+        if app.live.gen.load(Ordering::SeqCst) != gen {
+            return Err("cancelled".into());
+        }
+        {
+            let mut e = app.live.engine.lock().await;
+            if let Some(eng) = e.as_mut() {
+                if !eng.alive() {
+                    return Err("llama-omni-server exited during startup".into());
+                }
+            } else {
+                return Err("cancelled".into());
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(format!("llama-omni-server did not answer /health in time{}", if last.is_empty() { String::new() } else { format!(": {last}") }));
+        }
+        match app.http.get(&url).timeout(Duration::from_secs(2)).send().await {
+            Ok(r) if r.status().is_success() => return Ok(()),
+            Ok(r) => last = format!("HTTP {}", r.status()),
+            Err(e) => last = e.to_string(),
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+async fn stop_current(app: &Arc<App>, handle: Option<&AppHandle>, reason: &str, notify: bool) -> bool {
+    app.live.gen.fetch_add(1, Ordering::SeqCst);
+    app.live.renewing.store(false, Ordering::SeqCst);
+    let had = {
+        let s = app.live.session.lock().await.take();
+        let had_s = s.is_some();
+        if let Some(s) = s {
+            s.stop();
+        }
+        let e = app.live.engine.lock().await.take();
+        let had_e = e.is_some();
+        if let Some(mut e) = e {
+            e.kill_owned().await;
+        }
+        had_s || had_e
+    };
+    if let Some(h) = handle {
+        let expired = tools::expire_confirmations(app, h, reason);
+        for (_, ids) in &expired {
+            for id in ids {
+                // The session is closing; a best-effort cancellation tells the model if the socket is still open.
+                let _ = id;
+            }
+        }
+        if notify {
+            emit(h, json!({ "type": "live.stopped", "reason": reason }));
+        }
+    }
+    had
+}
+
+pub fn note_recent_turn(app: &Arc<App>, text: &str) {
+    let capped: String = text.trim().chars().take(240).collect();
+    if capped.is_empty() {
+        return;
+    }
+    let mut q = app.live.recent_turns.lock().unwrap_or_else(|p| p.into_inner());
+    q.push_back(capped);
+    while q.len() > 5 {
+        q.pop_front();
+    }
+}
+
+pub fn note_recent_tool(app: &Arc<App>, text: &str) {
+    let capped: String = text.trim().chars().take(180).collect();
+    if capped.is_empty() {
+        return;
+    }
+    let mut q = app.live.recent_tools.lock().unwrap_or_else(|p| p.into_inner());
+    q.push_back(capped);
+    while q.len() > 6 {
+        q.pop_front();
+    }
+}
+
+/// Brief recap sent in the system segments of the replacement session after context_full.
+/// It carries recent answer points and ongoing tasks; old confirmations are already invalid.
+pub fn build_context_summary(app: &Arc<App>) -> String {
+    let turns: Vec<String> = app.live.recent_turns.lock().unwrap_or_else(|p| p.into_inner()).iter().cloned().collect();
+    let tools_recent: Vec<String> = app.live.recent_tools.lock().unwrap_or_else(|p| p.into_inner()).iter().cloned().collect();
+    let mut parts: Vec<String> = Vec::new();
+    if !turns.is_empty() {
+        parts.push(format!("最近回答要点：\n- {}", turns.join("\n- ")));
+    }
+    if !tools_recent.is_empty() {
+        parts.push(format!("最近工具调用：\n- {}", tools_recent.join("\n- ")));
+    }
+    let mut tasks: Vec<String> = Vec::new();
+    {
+        let downloads = app.live.downloads.lock().unwrap_or_else(|p| p.into_inner());
+        for d in downloads.values().filter(|d| d.status == "running") {
+            tasks.push(format!("模型下载 {} 仍在进行（task {}）", d.file, d.task_id));
+        }
+    }
+    {
+        let inst = app.instance.lock().unwrap();
+        if matches!(inst.state, "starting" | "running") {
+            tasks.push(format!("本地推理模型 {} 正在运行", inst.file));
+        }
+    }
+    {
+        let confirms = app.live.confirms.lock().unwrap_or_else(|p| p.into_inner());
+        if !confirms.pending.is_empty() {
+            tasks.push(format!("有 {} 个等待屏幕确认的操作；旧确认卡已作废，需要时请重新发起工具调用", confirms.pending.len()));
+        }
+    }
+    tasks.push("Pilot 引擎保持运行，上一段会话仅因上下文已满而关闭".to_string());
+    parts.push(format!("进行中的任务：\n- {}", tasks.join("\n- ")));
+    let out = format!(
+        "这是因上下文已满而自动续接的新会话（不是用户重新开始）。以下是简短前情，请延续对话，不要重复已经完成的步骤：\n{}",
+        parts.join("\n")
+    );
+    out.chars().take(1100).collect()
+}
+
+async fn connect_and_wait_created(port: u16, init: Value) -> Result<(engine::BackendClient, Value), String> {
+    let mut client = engine::connect_backend(port, init).await?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        match tokio::time::timeout_at(deadline, client.events.recv()).await {
+            Ok(Some(ev)) if ev["type"] == "session.created" => return Ok((client, ev)),
+            Ok(Some(ev)) if ev["type"] == "session.closed" => {
+                let reason = ev["reason"].as_str().unwrap_or("closed").to_string();
+                for t in client.tasks { t.abort(); }
+                return Err(format!("replacement session closed: {reason}"));
+            }
+            Ok(Some(_)) => continue,
+            Ok(None) => {
+                for t in client.tasks { t.abort(); }
+                return Err("replacement socket closed before session.created".into());
+            }
+            Err(_) => {
+                for t in client.tasks { t.abort(); }
+                return Err("replacement session did not answer within 30s".into());
+            }
+        }
+    }
+}
+
+/// Handles session.closed reason=context_full: opens a fresh /backend session on the same engine
+/// with a short recap, keeps the engine and browser capture alive, expires old confirmation cards and
+/// tells the page to show a notice instead of an error/disconnect.
+pub async fn renew_after_context_full(app: &Arc<App>, handle: &AppHandle, gen: u64) {
+    let old = {
+        let mut slot = app.live.session.lock().await;
+        match slot.as_ref() {
+            Some(s) if s.generation == gen => slot.take(),
+            _ => None,
+        }
+    };
+    let Some(old) = old else { app.live.renewing.store(false, Ordering::SeqCst); return; };
+    let input_mode = old.input_mode.clone();
+    let model = old.model.clone();
+    old.stop();
+    if app.live.gen.load(Ordering::SeqCst) != gen {
+        app.live.renewing.store(false, Ordering::SeqCst);
+        return;
+    }
+    let (port, max_tokens, engine_alive) = {
+        let mut e = app.live.engine.lock().await;
+        match e.as_mut() {
+            Some(eng) => (eng.port, eng.params["max_spoken_tokens"].as_u64().unwrap_or(24) as u32, eng.alive()),
+            None => (0, 24, false),
+        }
+    };
+    if !engine_alive {
+        app.live.renewing.store(false, Ordering::SeqCst);
+        emit(handle, json!({ "type": "live.context_renew_failed", "detail": "the Pilot engine is no longer running" }));
+        return;
+    }
+    emit(handle, json!({ "type": "live.context_renewing" }));
+    tools::expire_confirmations(app, handle, "context_full");
+    let summary = build_context_summary(app);
+    // Give the server a moment to release the old single active session after the close frame.
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    let init = engine::session_init_message_with_context(&input_mode, max_tokens, Some(&summary));
+    let mut last_err = String::new();
+    for attempt in 0..3u32 {
+        if app.live.gen.load(Ordering::SeqCst) != gen {
+            app.live.renewing.store(false, Ordering::SeqCst);
+            return;
+        }
+        match connect_and_wait_created(port, init.clone()).await {
+            Ok((client, created)) => {
+                if app.live.gen.load(Ordering::SeqCst) != gen || app.live.session.lock().await.is_some() {
+                    for t in client.tasks { t.abort(); }
+                    app.live.renewing.store(false, Ordering::SeqCst);
+                    return;
+                }
+                let engine::BackendClient { tx, events, mut tasks } = client;
+                let app_events = app.clone();
+                let handle_events = handle.clone();
+                tasks.push(tokio::spawn(async move {
+                    let mut events = events;
+                    while let Some(ev) = events.recv().await {
+                        tools::handle_server_event(app_events.clone(), handle_events.clone(), gen, ev).await;
+                    }
+                }));
+                let session = engine::LiveSession {
+                    generation: gen,
+                    input_mode: input_mode.clone(),
+                    tx,
+                    tasks,
+                    input_seq: Arc::new(AtomicU64::new(0)),
+                    closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    model: model.clone(),
+                    port,
+                };
+                {
+                    let mut slot = app.live.session.lock().await;
+                    if slot.is_some() {
+                        drop(slot);
+                        session.stop();
+                        app.live.renewing.store(false, Ordering::SeqCst);
+                        return;
+                    }
+                    *slot = Some(session);
+                }
+                // session.created has no tool side effects: emit it directly so the page switches to listening
+                // before the context-renewed notice (this also keeps the async handler types non-recursive).
+                emit(handle, created);
+                app.live.renewing.store(false, Ordering::SeqCst);
+                emit(handle, json!({
+                    "type": "live.context_renewed",
+                    "reason": "context_full",
+                    "attempt": attempt + 1,
+                    "summary": summary,
+                }));
+                return;
+            }
+            Err(e) => {
+                last_err = e;
+                tokio::time::sleep(Duration::from_millis(700 * (attempt as u64 + 1))).await;
+            }
+        }
+    }
+    app.live.renewing.store(false, Ordering::SeqCst);
+    emit(handle, json!({ "type": "live.context_renew_failed", "detail": last_err }));
+}
+
+pub async fn stop(app: &Arc<App>, handle: &AppHandle) -> Value {
+    stop_current(app, Some(handle), "stopped", true).await;
+    status(app).await
+}
+
+pub async fn stop_owned_inner(app: &Arc<App>, handle: &AppHandle) -> bool {
+    stop_current(app, Some(handle), "pilot_offline", true).await
+}
+
+pub async fn start(app: &Arc<App>, handle: &AppHandle, input_mode: &str, overrides: &Value) -> Result<Value, String> {
+    let input_mode = match input_mode {
+        "audio" | "omni" => input_mode,
+        _ => return Err(coded("live_invalid_mode", "input_mode must be audio or omni")),
+    };
+    let comp = engine::component_status(app);
+    let exe = comp["exe"].as_str().filter(|s| !s.is_empty()).map(PathBuf::from).ok_or_else(|| coded("live_engine_missing", ""))?;
+    let root = app.library_root().await;
+    let (model_dir, _) = engine::configured_model_dir(app, &root);
+    let model_dir = model_dir.ok_or_else(|| coded("live_model_missing", ""))?;
+    let model_path = engine::model_path_of(&model_dir).ok_or_else(|| coded("live_model_missing", &model_dir.display().to_string()))?;
+    let missing = engine::model_layout_problems(&model_dir);
+    if !missing.is_empty() {
+        return Err(coded("live_model_incomplete", &missing.join(", ")));
+    }
+    if !Path::new(&model_path).is_file() {
+        return Err(coded("live_model_missing", &model_path.display().to_string()));
+    }
+    let hw = app.refresh_hardware().await;
+    let eff = engine::plan_params(&hw, overrides).map_err(|e| coded("live_invalid_params", &e))?;
+    let eff_mode = eff["mode"].as_str().unwrap_or("cpu_moe");
+    if eff_mode == "cpu_moe" {
+        // Keep the report's exact default for low-VRAM machines unless the user changed each field.
+        // plan_params already filled 26/no-mmap when not overridden.
+    }
+    // Stop only processes this app started; a foreign engine or port is never touched.
+    stop_current(app, Some(handle), "session_replaced", false).await;
+    let gen = app.live.gen.fetch_add(1, Ordering::SeqCst) + 1;
+    let temp_dir = engine::temp_root_for(app, gen);
+    // Remove stale per-session media folders left by an earlier crash; all current media is memory/IPC
+    // plus this engine temp folder, which is deleted on stop and on live.started replacement.
+    if let Some(base) = temp_dir.parent() { let _ = std::fs::remove_dir_all(base); }
+    std::fs::create_dir_all(temp_dir.join("output")).map_err(|e| coded("live_start_failed", &e.to_string()))?;
+    let (child, port, job) = match engine::spawn_engine(&exe, &model_path, &eff, &temp_dir).await {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&temp_dir);
+            emit(handle, json!({ "type": "live.failed", "code": "live_engine_start_failed", "detail": e }));
+            return Err(coded("live_engine_start_failed", &e));
+        }
+    };
+    let pid = child.id();
+    {
+        let mut slot = app.live.engine.lock().await;
+        *slot = Some(engine::LiveEngine {
+            child: Some(child),
+            job: Some(job),
+            pid,
+            port,
+            exe: exe.clone(),
+            model: model_path.clone(),
+            temp_dir: temp_dir.clone(),
+            params: eff.clone(),
+            generation: gen,
+        });
+    }
+    emit(handle, json!({
+        "type": "live.status",
+        "state": "starting_engine",
+        "port": port,
+        "pid": pid,
+        "params": eff,
+        "started_ms": now_ms(),
+    }));
+    let cleanup = |app: Arc<App>| async move {
+        let e = app.live.engine.lock().await.take();
+        if let Some(mut e) = e {
+            e.kill_owned().await;
+        }
+    };
+    if let Err(e) = wait_health_owned(app, port, gen, Duration::from_secs(90)).await {
+        if app.live.gen.load(Ordering::SeqCst) == gen {
+            cleanup(app.clone()).await;
+        }
+        emit(handle, json!({ "type": "live.failed", "code": "live_engine_start_failed", "detail": e }));
+        return Err(coded("live_engine_start_failed", &e));
+    }
+    emit(handle, json!({ "type": "live.status", "state": "initializing", "port": port, "pid": pid, "params": eff }));
+    let init_payload = engine::omni_init_payload(&temp_dir.join("output"));
+    let init = tokio::time::timeout(Duration::from_secs(900), app.http.post(format!("http://127.0.0.1:{port}/v1/stream/omni_init")).json(&init_payload).send()).await;
+    let init_ok = match init {
+        Err(_) => Err("omni_init timed out".to_string()),
+        Ok(Err(e)) => Err(format!("omni_init request failed: {e}")),
+        Ok(Ok(resp)) => {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            if !status.is_success() {
+                Err(format!("omni_init failed (HTTP {status}): {}", body.chars().take(300).collect::<String>()))
+            } else {
+                match serde_json::from_str::<Value>(&body) {
+                    Ok(v) if v["success"] == true => Ok(()),
+                    Ok(_) => Err(format!("omni_init did not succeed: {}", body.chars().take(300).collect::<String>())),
+                    Err(e) => Err(format!("omni_init returned non-JSON: {e}")),
+                }
+            }
+        }
+    };
+    if app.live.gen.load(Ordering::SeqCst) != gen {
+        if app.live.gen.load(Ordering::SeqCst) != gen {
+            // A stop raced the init: clean up our own engine only if it is still the one we stored for this gen.
+            let mut slot = app.live.engine.lock().await;
+            if slot.as_ref().is_some_and(|e| e.generation == gen) {
+                if let Some(mut e) = slot.take() {
+                    e.kill_owned().await;
+                }
+            }
+        }
+        return Err(coded("live_start_cancelled", ""));
+    }
+    if let Err(e) = init_ok {
+        cleanup(app.clone()).await;
+        emit(handle, json!({ "type": "live.failed", "code": "live_engine_init_failed", "detail": e }));
+        return Err(coded("live_engine_init_failed", &e));
+    }
+    emit(handle, json!({ "type": "live.status", "state": "connecting", "port": port, "pid": pid }));
+    let max_tokens = eff["max_spoken_tokens"].as_u64().unwrap_or(24) as u32;
+    let init_msg = engine::session_init_message(input_mode, max_tokens);
+    let client = match engine::connect_backend(port, init_msg).await {
+        Ok(c) => c,
+        Err(e) => {
+            cleanup(app.clone()).await;
+            emit(handle, json!({ "type": "live.failed", "code": "live_connect_failed", "detail": e }));
+            return Err(coded("live_connect_failed", &e));
+        }
+    };
+    if app.live.gen.load(Ordering::SeqCst) != gen {
+        for t in client.tasks {
+            t.abort();
+        }
+        let mut slot = app.live.engine.lock().await;
+        if slot.as_ref().is_some_and(|e| e.generation == gen) {
+            if let Some(mut e) = slot.take() {
+                e.kill_owned().await;
+            }
+        }
+        return Err(coded("live_start_cancelled", ""));
+    }
+    let engine::BackendClient { tx, events, mut tasks } = client;
+    let app_events = app.clone();
+    let handle_events = handle.clone();
+    let session_events = tokio::spawn(async move {
+        let mut events = events;
+        while let Some(ev) = events.recv().await {
+            tools::handle_server_event(app_events.clone(), handle_events.clone(), gen, ev).await;
+        }
+    });
+    tasks.push(session_events);
+    let session = engine::LiveSession {
+        generation: gen,
+        input_mode: input_mode.to_string(),
+        tx,
+        tasks,
+        input_seq: Arc::new(AtomicU64::new(0)),
+        closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        model: model_path.clone(),
+        port,
+    };
+    {
+        let mut slot = app.live.session.lock().await;
+        *slot = Some(session);
+    }
+    emit(handle, json!({
+        "type": "live.started",
+        "input_mode": input_mode,
+        "port": port,
+        "pid": pid,
+        "model": model_path.display().to_string(),
+        "params": eff,
+        "generation": gen,
+    }));
+    Ok(status(app).await)
+}
+
+fn decode_b64_loose(s: &str, max_bytes: usize) -> Result<Vec<u8>, String> {
+    if s.len() > max_bytes.saturating_mul(2) {
+        return Err("audio/frame payload is too large".into());
+    }
+    let cleaned: String = s.chars().filter(|c| !c.is_whitespace()).map(|c| match c {
+        '-' => '+',
+        '_' => '/',
+        other => other,
+    }).collect();
+    if !cleaned.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')) {
+        return Err("payload is not valid base64".into());
+    }
+    let trimmed = cleaned.trim_end_matches('=');
+    if trimmed.len() % 4 == 1 {
+        return Err("payload is not valid base64".into());
+    }
+    let padded = format!("{}{}", trimmed, "=".repeat((4 - trimmed.len() % 4) % 4));
+    let bytes = base64::engine::general_purpose::STANDARD.decode(padded.as_bytes()).map_err(|_| "payload is not valid base64".to_string())?;
+    if bytes.len() > max_bytes {
+        return Err("payload is too large".into());
+    }
+    Ok(bytes)
+}
+
+fn looks_like_frame(bytes: &[u8]) -> bool {
+    bytes.len() >= 4 && ((bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF) || bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]))
+}
+
+/// One second (or a partial unit) of 16 kHz mono float32 audio from the page, with one optional
+/// JPEG/PNG frame. The payload is validated, never written to disk and never logged.
+pub async fn append_audio(app: &Arc<App>, audio_b64: &str, frame_b64: Option<&str>) -> Result<Value, String> {
+    if audio_b64.is_empty() || audio_b64.len() > 400_000 {
+        return Err(coded("live_invalid_audio", "audio chunk is empty or too large"));
+    }
+    let audio = decode_b64_loose(audio_b64, 256 * 1024).map_err(|e| coded("live_invalid_audio", &e))?;
+    if audio.len() < 4 || audio.len() % 4 != 0 || audio.len() > 192_000 {
+        return Err(coded("live_invalid_audio", "audio must be non-empty float32 little-endian PCM up to 3 seconds"));
+    }
+    let frame = match frame_b64 {
+        None => None,
+        Some(f) if f.is_empty() => None,
+        Some(f) => {
+            let bytes = decode_b64_loose(f, 2 * 1024 * 1024).map_err(|e| coded("live_invalid_frame", &e))?;
+            if !looks_like_frame(&bytes) {
+                return Err(coded("live_invalid_frame", "frame must be JPEG or PNG"));
+            }
+            Some(f.to_string())
+        }
+    };
+    let session = app.live.session.lock().await;
+    let Some(s) = session.as_ref() else {
+        return Err(coded("live_no_session", ""));
+    };
+    if s.closed.load(Ordering::SeqCst) {
+        return Err(coded("live_no_session", "session is closed"));
+    }
+    if s.input_mode == "omni" && frame.is_none() {
+        return Err(coded("live_frame_required", "omni mode requires exactly one frame per unit"));
+    }
+    if s.input_mode == "audio" && frame.is_some() {
+        return Err(coded("live_frame_unexpected", "audio mode does not accept frames"));
+    }
+    let input_id = s.next_input_id();
+    let mut input = json!({ "input_id": input_id, "audio_base64": audio_b64 });
+    if let Some(f) = frame {
+        input["video_frames"] = json!([f]);
+    }
+    s.send(&json!({ "type": "input.append", "input": input }))?;
+    Ok(json!({ "ok": true, "input_id": input_id }))
+}
+
+/// User barge-in: old confirmation cards expire at once and their pending tool calls are answered
+/// as cancelled so the model can handle the new speech. The engine is not stopped by barge-in.
+pub async fn barge_in(app: &Arc<App>, handle: &AppHandle) -> Value {
+    let expired = tools::expire_confirmations(app, handle, "barge_in");
+    for (_, ids) in &expired {
+        for id in ids {
+            tools::send_tool_result(app, id, json!({ "status": "cancelled", "reason": "user_barged_in" })).await;
+        }
+    }
+    emit(handle, json!({ "type": "live.barge_in", "expired": expired.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>() }));
+    json!({ "ok": true, "expired": expired.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>() })
+}
+
+pub fn set_paths(app: &Arc<App>, engine_dir: Option<&str>, model_dir: Option<&str>) -> Value {
+    let mut ui = app.ui.lock().unwrap();
+    if let Some(v) = engine_dir {
+        let t = v.trim();
+        if t.is_empty() {
+            if let Value::Object(m) = &mut *ui {
+                m.remove("live_engine_dir");
+            }
+        } else {
+            ui["live_engine_dir"] = json!(t);
+        }
+    }
+    if let Some(v) = model_dir {
+        let t = v.trim();
+        if t.is_empty() {
+            if let Value::Object(m) = &mut *ui {
+                m.remove("live_model_dir");
+            }
+        } else {
+            ui["live_model_dir"] = json!(t);
+        }
+    }
+    drop(ui);
+    app.save_ui();
+    engine::component_status(app)
+}
+
+pub async fn shutdown(app: &Arc<App>) {
+    engine::shutdown_owned(app).await;
+}

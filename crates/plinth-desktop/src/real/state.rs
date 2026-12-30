@@ -416,6 +416,9 @@ pub struct App {
     /// engine host of a library and dropped when that library changes; never a `static`, so two libraries' definitions
     /// can never be served by one app.
     pub instances: Mutex<Option<Arc<super::instances::Instances>>>,
+    /// Plinth Live: the engine process this app started, the Rust-held WebSocket session, pending
+    /// confirmations and long download tasks. Nothing here is shared with another process.
+    pub live: super::live::Live,
     /// Named pause points used only by deterministic unit tests.
     #[cfg(test)]
     pub(crate) test_gates: Mutex<HashMap<&'static str, Arc<TestGate>>>,
@@ -958,6 +961,7 @@ impl App {
             library_writer_gate: Mutex::new(()),
             eng_update: Mutex::new(super::engupd::Status::default()),
             instances: Mutex::new(None),
+            live: super::live::Live::new(),
             test_gates: Mutex::new(HashMap::new()),
             sync_gates: Mutex::new(HashMap::new()),
         }

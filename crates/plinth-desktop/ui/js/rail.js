@@ -9,6 +9,7 @@ export const RAIL = [
   { id: 'models', icon: 'discover', label: lz('common.models') },
   { id: 'engines', icon: 'cpu', label: lz('common.engines') },
   { id: 'chat', icon: 'chat', label: lz('common.chat') },
+  { id: 'live', icon: 'bolt', label: lz('nav.live') },
   { id: 'monitor', icon: 'pulse', label: lz('common.monitor') },
   { id: 'settings', icon: 'settings', label: lz('common.settings'), foot: true },
   { id: 'help', icon: 'help', label: lz('common.help'), foot: true },
