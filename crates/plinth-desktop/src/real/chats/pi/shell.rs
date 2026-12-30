@@ -10,6 +10,8 @@ use super::changes;
 use plinth_chatstore::{ConversationId, ToolCall};
 use plinth_engines::job::JobObject;
 use serde_json::{json, Map, Value};
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle;
 use std::{
     collections::VecDeque,
     ffi::OsString,
@@ -17,7 +19,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::{Duration, Instant},
@@ -252,20 +254,77 @@ pub(crate) fn shell_env() -> Vec<(OsString, OsString)> {
     shell_env_from(std::env::vars_os())
 }
 
-/// Kills the process tree below a root PID (and the root when `include_root`). Windows Job Objects already contain the
-/// shell and its ordinary children; this snapshot pass also ends descendants that break away from the job (for example
-/// when an outer runner's job allows silent breakaway, or a launcher starts a detached child). Only the exact PID tree
-/// this host spawned is touched.
+/// Kills the process tree below a root PID (and the root when `include_root`). A Windows Job Object plus the Toolhelp
+/// snapshot pass are both used: the Job ends ordinary children, while the snapshot pass also cleans up descendants that
+/// escaped the job (observed with PowerShell/.NET child processes in a host that allows silent breakaway). Every
+/// candidate is opened as a handle and its creation time is verified against its still-open parent handle; a candidate
+/// created before its parent, or whose creation time cannot be read, is never terminated. Holding the root handle (or
+/// passing the live `Child` handle) also prevents its PID from being reused during cleanup.
 #[cfg(windows)]
-fn kill_process_tree(root: u32, include_root: bool) {
-    use std::collections::{HashMap, HashSet};
-    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+fn process_creation_time(handle: windows_sys::Win32::Foundation::HANDLE) -> Option<u64> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::GetProcessTimes;
+    let mut created = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut exited = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut kernel = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let mut user = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+    let ok = unsafe { GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) };
+    if ok == 0 {
+        return None;
+    }
+    Some(((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64)
+}
+
+#[cfg(windows)]
+fn creation_not_before_parent(candidate_created: u64, parent_created: u64) -> bool {
+    candidate_created >= parent_created
+}
+
+#[cfg(windows)]
+fn kill_process_tree(root: u32, root_created: u64, include_root: bool, root_handle: Option<*mut std::ffi::c_void>) {
+    use std::collections::{HashMap, HashSet, VecDeque};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
     };
-    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    };
+    if root_created == 0 {
+        // The root creation time could not be captured; without it no PID-based fallback is safe.
+        return;
+    }
+    let mut owned_root: Option<HANDLE> = None;
+    let root_h: HANDLE = match root_handle {
+        Some(handle) => handle as HANDLE,
+        None => {
+            let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, 0, root) };
+            if handle.is_null() {
+                return;
+            }
+            owned_root = Some(handle);
+            handle
+        }
+    };
+    let close_owned_root = || {
+        if let Some(handle) = owned_root {
+            unsafe {
+                CloseHandle(handle);
+            }
+        }
+    };
+    let Some(actual_root_created) = process_creation_time(root_h) else {
+        close_owned_root();
+        return;
+    };
+    if actual_root_created != root_created {
+        // The PID no longer names the process this host spawned.
+        close_owned_root();
+        return;
+    }
     let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
     if snapshot == INVALID_HANDLE_VALUE {
+        close_owned_root();
         return;
     }
     let mut pe: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
@@ -286,28 +345,54 @@ fn kill_process_tree(root: u32, include_root: bool) {
     for (pid, ppid) in list {
         children.entry(ppid).or_default().push(pid);
     }
-    let mut victims = Vec::new();
-    let mut stack = vec![root];
-    let mut seen = HashSet::new();
+    // Every handle opened during validation stays open until the tree has been terminated, so no parent PID can be
+    // reused while its children are being matched. The borrowed root handle is owned by the caller's `Child`.
+    let mut open_handles: Vec<(HANDLE, bool)> = vec![(root_h, owned_root.is_some())];
+    let mut victims: Vec<(HANDLE, usize)> = Vec::new();
+    let mut seen: HashSet<u32> = HashSet::new();
     seen.insert(root);
-    while let Some(parent) = stack.pop() {
-        if let Some(kids) = children.get(&parent) {
-            for &kid in kids {
-                if kid != parent && seen.insert(kid) {
-                    victims.push(kid);
-                    stack.push(kid);
-                }
+    let mut queue = VecDeque::from([(root, actual_root_created, 0usize)]);
+    while let Some((parent, parent_created, depth)) = queue.pop_front() {
+        let Some(kids) = children.get(&parent) else { continue };
+        for &kid in kids {
+            if kid == parent || !seen.insert(kid) {
+                continue;
             }
+            let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE, 0, kid) };
+            if handle.is_null() {
+                continue;
+            }
+            let Some(created) = process_creation_time(handle) else {
+                unsafe {
+                    CloseHandle(handle);
+                }
+                continue;
+            };
+            if !creation_not_before_parent(created, parent_created) {
+                unsafe {
+                    CloseHandle(handle);
+                }
+                continue;
+            }
+            open_handles.push((handle, true));
+            victims.push((handle, depth + 1));
+            queue.push_back((kid, created, depth + 1));
+        }
+    }
+    victims.sort_by_key(|(_, depth)| *depth);
+    for (handle, _) in victims.into_iter().rev() {
+        unsafe {
+            TerminateProcess(handle, 1);
         }
     }
     if include_root {
-        victims.push(root);
-    }
-    for pid in victims.into_iter().rev() {
         unsafe {
-            let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
-            if !handle.is_null() {
-                let _ = TerminateProcess(handle, 1);
+            TerminateProcess(root_h, 1);
+        }
+    }
+    for (handle, owned) in open_handles {
+        if owned {
+            unsafe {
                 CloseHandle(handle);
             }
         }
@@ -315,7 +400,7 @@ fn kill_process_tree(root: u32, include_root: bool) {
 }
 
 #[cfg(not(windows))]
-fn kill_process_tree(_root: u32, _include_root: bool) {}
+fn kill_process_tree(_root: u32, _root_created: u64, _include_root: bool, _root_handle: Option<*mut std::ffi::c_void>) {}
 
 /// Tracks the command trees Plinth started for Pi turns, so stop/delete/app exit can end them before or independent of
 /// the Pi child. Every entry is one command this host spawned.
@@ -334,6 +419,7 @@ struct ActiveShell {
     conversation: ConversationId,
     cancel: Arc<AtomicBool>,
     root: Arc<AtomicU32>,
+    root_created: Arc<AtomicU64>,
     job: Arc<JobObject>,
 }
 
@@ -348,11 +434,12 @@ impl ShellRegistry {
         job: Arc<JobObject>,
         cancel: Arc<AtomicBool>,
         root: Arc<AtomicU32>,
+        root_created: Arc<AtomicU64>,
     ) -> u64 {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         inner.next = inner.next.wrapping_add(1).max(1);
         let id = inner.next;
-        inner.active.insert(id, ActiveShell { conversation, cancel, root, job });
+        inner.active.insert(id, ActiveShell { conversation, cancel, root, root_created, job });
         id
     }
 
@@ -361,39 +448,39 @@ impl ShellRegistry {
     }
 
     pub(crate) fn cancel_conversation(&self, conversation: ConversationId) {
-        let jobs: Vec<(Arc<AtomicBool>, Arc<AtomicU32>, Arc<JobObject>)> = {
+        let jobs: Vec<(Arc<AtomicBool>, Arc<AtomicU32>, Arc<AtomicU64>, Arc<JobObject>)> = {
             let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             inner
                 .active
                 .values()
                 .filter(|a| a.conversation == conversation)
-                .map(|a| (a.cancel.clone(), a.root.clone(), a.job.clone()))
+                .map(|a| (a.cancel.clone(), a.root.clone(), a.root_created.clone(), a.job.clone()))
                 .collect()
         };
-        for (cancel, root, job) in jobs {
+        for (cancel, root, root_created, job) in jobs {
             cancel.store(true, Ordering::SeqCst);
             let pid = root.load(Ordering::SeqCst);
             if pid != 0 {
-                kill_process_tree(pid, true);
+                kill_process_tree(pid, root_created.load(Ordering::SeqCst), true, None);
             }
             let _ = job.terminate();
         }
     }
 
     pub(crate) fn cancel_all(&self) {
-        let jobs: Vec<(Arc<AtomicBool>, Arc<AtomicU32>, Arc<JobObject>)> = {
+        let jobs: Vec<(Arc<AtomicBool>, Arc<AtomicU32>, Arc<AtomicU64>, Arc<JobObject>)> = {
             let inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
             inner
                 .active
                 .values()
-                .map(|a| (a.cancel.clone(), a.root.clone(), a.job.clone()))
+                .map(|a| (a.cancel.clone(), a.root.clone(), a.root_created.clone(), a.job.clone()))
                 .collect()
         };
-        for (cancel, root, job) in jobs {
+        for (cancel, root, root_created, job) in jobs {
             cancel.store(true, Ordering::SeqCst);
             let pid = root.load(Ordering::SeqCst);
             if pid != 0 {
-                kill_process_tree(pid, true);
+                kill_process_tree(pid, root_created.load(Ordering::SeqCst), true, None);
             }
             let _ = job.terminate();
         }
@@ -646,6 +733,7 @@ pub(crate) fn execute(
     job: Arc<JobObject>,
     cancel: Arc<AtomicBool>,
     root_pid: Arc<AtomicU32>,
+    root_created: Arc<AtomicU64>,
     workspace: &Path,
     command: &str,
     timeout_secs: u64,
@@ -690,6 +778,21 @@ pub(crate) fn execute(
     };
     let root_id = child.id();
     root_pid.store(root_id, Ordering::SeqCst);
+    #[cfg(windows)]
+    let root_created_at = {
+        let created = process_creation_time(child.as_raw_handle() as *mut std::ffi::c_void).unwrap_or(0);
+        root_created.store(created, Ordering::SeqCst);
+        created
+    };
+    #[cfg(not(windows))]
+    let root_created_at = {
+        let _ = &root_created;
+        0u64
+    };
+    #[cfg(windows)]
+    let child_handle = Some(child.as_raw_handle() as *mut std::ffi::c_void);
+    #[cfg(not(windows))]
+    let child_handle: Option<*mut std::ffi::c_void> = None;
     let tail = Arc::new(Mutex::new(TailBuffer::new()));
     let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
     let mut readers: Vec<std::thread::JoinHandle<()>> = Vec::new();
@@ -710,13 +813,13 @@ pub(crate) fn execute(
     loop {
         if cancel.load(Ordering::SeqCst) {
             result.stopped = true;
-            kill_process_tree(root_id, true);
+            kill_process_tree(root_id, root_created_at, true, child_handle);
             let _ = job.terminate();
             break;
         }
         if Instant::now() >= deadline {
             result.timed_out = true;
-            kill_process_tree(root_id, true);
+            kill_process_tree(root_id, root_created_at, true, child_handle);
             let _ = job.terminate();
             break;
         }
@@ -728,14 +831,14 @@ pub(crate) fn execute(
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
             Err(_) => {
                 spawn_failed = true;
-                kill_process_tree(root_id, true);
+                kill_process_tree(root_id, root_created_at, true, child_handle);
                 let _ = job.terminate();
                 break;
             }
         }
     }
     // Kill any background descendants still in the job/group even when the root shell exited normally or timed out.
-    kill_process_tree(root_id, status.is_none());
+    kill_process_tree(root_id, root_created_at, status.is_none(), child_handle);
     let _ = job.terminate();
     // Reap the root process; terminate should make this immediate.
     if status.is_none() {
@@ -881,6 +984,35 @@ mod tests {
         small.push(b"hello\nworld\n");
         let (text, truncated, _, _, _, _) = small.finish();
         assert!(!truncated && text == "hello\nworld\n");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn creation_time_earlier_than_parent_is_not_killed_as_a_child() {
+        // kill_process_tree only terminates a snapshot candidate when this check accepts it.
+        assert!(!creation_not_before_parent(100, 200), "an older record cannot be a child of the parent");
+        assert!(creation_not_before_parent(200, 200));
+        assert!(creation_not_before_parent(300, 200));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn kill_process_tree_refuses_a_root_with_a_different_creation_time() {
+        use std::os::windows::io::AsRawHandle;
+        let mut child = Command::new("powershell.exe")
+            .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("a synthetic child starts");
+        let created = process_creation_time(child.as_raw_handle() as *mut std::ffi::c_void).expect("creation time");
+        // Simulate PID reuse: the stored creation time no longer matches the process now holding the PID.
+        kill_process_tree(child.id(), created.wrapping_add(1), true, None);
+        std::thread::sleep(Duration::from_millis(150));
+        let alive = child.try_wait().expect("try_wait").is_none();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(alive, "a PID whose creation time differs from the recorded root must not be terminated");
     }
 
     #[test]

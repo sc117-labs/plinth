@@ -180,7 +180,7 @@ async fn full_access_still_refuses_unc_non_utf8_and_failed_snapshots_and_kills_t
         "bash -c 'sleep 60 & echo $! > full-child.pid; echo $$ > full-shell.pid; wait'".to_string()
     };
     let prompt = script(json!([
-        { "id": "f-timeout", "name": shell::tool_name(), "arguments": { "command": cmd, "timeout": 3 } }
+        { "id": "f-timeout", "name": shell::tool_name(), "arguments": { "command": cmd, "timeout": 10 } }
     ]));
     let t = rig.send(id, Some(t["reply"].as_i64().unwrap()), version, &prompt).await;
     let (done, _) = run_without_confirm(&mut rig, &t).await;

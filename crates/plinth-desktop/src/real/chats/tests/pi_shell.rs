@@ -68,15 +68,52 @@ fn shell_call(id: &str, command: &str, timeout: Option<u64>, extra: Value) -> Va
     call
 }
 
-fn shell_sleep_command() -> String {
+/// Starts a three-level tree: host shell (root) -> child shell -> grandchild sleep. `root_waits` keeps the root and
+/// child waiting (for stop/timeout); otherwise the root exits normally while the child and grandchild stay behind.
+fn shell_chain_command(ws: &Path, root_waits: bool) -> String {
     #[cfg(windows)]
     {
-        "$psi = New-Object System.Diagnostics.ProcessStartInfo; $psi.FileName = 'powershell.exe'; $psi.Arguments = '-NoProfile -Command \"Start-Sleep -Seconds 60\"'; $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $p = [System.Diagnostics.Process]::Start($psi); Set-Content -Path \"child.pid\" -Value $p.Id; Set-Content -Path \"shell.pid\" -Value $PID; Start-Sleep -Seconds 60".into()
+        std::fs::write(ws.join("tree-grandchild.ps1"), "Start-Sleep -Seconds 60\r\n").unwrap();
+        std::fs::write(
+            ws.join("tree-child.ps1"),
+            r#"Set-Content -Path "child.pid" -Value $PID
+$psi = New-Object System.Diagnostics.ProcessStartInfo
+$psi.FileName = 'powershell.exe'
+$psi.Arguments = '-NoProfile -ExecutionPolicy Bypass -File .\tree-grandchild.ps1'
+$psi.UseShellExecute = $false
+$psi.CreateNoWindow = $true
+$g = [System.Diagnostics.Process]::Start($psi)
+Set-Content -Path "grandchild.pid" -Value $g.Id
+Start-Sleep -Seconds 60
+"#,
+        )
+        .unwrap();
+        let root = r#"Set-Content -Path "shell.pid" -Value $PID
+$psi = New-Object System.Diagnostics.ProcessStartInfo
+$psi.FileName = 'powershell.exe'
+$psi.Arguments = '-NoProfile -ExecutionPolicy Bypass -File .\tree-child.ps1'
+$psi.UseShellExecute = $false
+$psi.CreateNoWindow = $true
+$p = [System.Diagnostics.Process]::Start($psi)
+"#;
+        let root_script = if root_waits {
+            format!("{root}Start-Sleep -Seconds 60\r\n")
+        } else {
+            format!("{root}$deadline = (Get-Date).AddSeconds(10)\r\nwhile (!(Test-Path 'child.pid') -or !(Test-Path 'grandchild.pid')) {{\r\n  if ((Get-Date) -gt $deadline) {{ break }}\r\n  Start-Sleep -Milliseconds 20\r\n}}\r\n")
+        };
+        std::fs::write(ws.join("tree-root.ps1"), root_script).unwrap();
+        "& './tree-root.ps1'".to_string()
     }
     #[cfg(not(windows))]
     {
-        "bash -c 'sleep 60 & echo $! > child.pid; echo $$ > shell.pid; wait'".into()
+        let _ = ws;
+        let wait = if root_waits { "; wait" } else { "" };
+        format!("echo $$ > shell.pid; bash -c 'sleep 60 & echo $! > grandchild.pid; echo $$ > child.pid{wait}'")
     }
+}
+
+fn read_pid(ws: &Path, name: &str) -> u32 {
+    std::fs::read_to_string(ws.join(name)).unwrap().trim().parse().unwrap_or_else(|_| panic!("valid pid in {name}"))
 }
 
 fn shell_write_command(name: &str, content: &str) -> String {
@@ -252,7 +289,7 @@ async fn chinese_output_is_utf8_for_powershell_and_native_programs() {
 #[tokio::test]
 async fn stop_kills_the_running_command_and_its_child_process_tree() {
     let (mut rig, id, version, ws) = shell_setup().await;
-    let prompt = script(json!([shell_call("sh-stop", &shell_sleep_command(), None, json!({}))]));
+    let prompt = script(json!([shell_call("sh-stop", &shell_chain_command(&ws, true), None, json!({}))]));
     let t = rig.send(id, None, version, &prompt).await;
     let request = t["request"].as_str().unwrap().to_string();
     let awaiting = wait_tool(&mut rig, "awaiting").await;
@@ -260,13 +297,15 @@ async fn stop_kills_the_running_command_and_its_child_process_tree() {
     let running = wait_tool(&mut rig, "running").await;
     assert_eq!(running["call"]["tool"], json!(shell_tool()));
     wait_file(&ws.join("child.pid")).await;
+    wait_file(&ws.join("grandchild.pid")).await;
     wait_file(&ws.join("shell.pid")).await;
-    let child_pid: u32 = std::fs::read_to_string(ws.join("child.pid")).unwrap().trim().parse().expect("child pid");
-    let shell_pid: u32 = std::fs::read_to_string(ws.join("shell.pid")).unwrap().trim().parse().expect("shell pid");
+    let child_pid = read_pid(&ws, "child.pid");
+    let grandchild_pid = read_pid(&ws, "grandchild.pid");
+    let shell_pid = read_pid(&ws, "shell.pid");
     assert!(rig.app.chats.stop(&request));
     let done = timeout(Duration::from_secs(10), rig.done(&t["request"])).await.expect("stop returns");
     assert_eq!((&done["status"], &done["cancelled"]), (&json!("stopped"), &json!(true)), "{done}");
-    wait_pids_gone(&[child_pid, shell_pid]).await;
+    wait_pids_gone(&[grandchild_pid, child_pid, shell_pid]).await;
     let thread = rig.thread(id).await;
     let call = &thread.last().unwrap()["tools"][0];
     assert_eq!(call["status"], "stopped", "{call}");
@@ -276,26 +315,52 @@ async fn stop_kills_the_running_command_and_its_child_process_tree() {
 }
 
 #[tokio::test]
-async fn timeout_kills_the_command_and_its_child_process_tree_and_reports_timeout() {
+async fn background_child_is_killed_after_the_command_finishes_normally() {
     let (mut rig, id, version, ws) = shell_setup().await;
-    let prompt = script(json!([shell_call("sh-timeout", &shell_sleep_command(), Some(3), json!({}))]));
+    let prompt = script(json!([shell_call("sh-bg", &shell_chain_command(&ws, false), None, json!({}))]));
     let t = rig.send(id, None, version, &prompt).await;
     let request = t["request"].as_str().unwrap().to_string();
     let awaiting = wait_tool(&mut rig, "awaiting").await;
-    assert_eq!(awaiting["call"]["shell"]["timeout_secs"], 3);
+    decide(&rig, id, &request, awaiting["call"]["seq"].as_i64().unwrap(), true, false).unwrap();
+    let done = timeout(Duration::from_secs(10), rig.done(&t["request"])).await.expect("a finished command returns promptly");
+    assert_eq!((&done["status"], &done["error"]), (&json!("done"), &Value::Null), "{done}");
+    wait_file(&ws.join("child.pid")).await;
+    wait_file(&ws.join("grandchild.pid")).await;
+    wait_file(&ws.join("shell.pid")).await;
+    let child_pid = read_pid(&ws, "child.pid");
+    let grandchild_pid = read_pid(&ws, "grandchild.pid");
+    let shell_pid = read_pid(&ws, "shell.pid");
+    wait_pids_gone(&[grandchild_pid, child_pid, shell_pid]).await;
+    let thread = rig.thread(id).await;
+    let call = &thread.last().unwrap()["tools"][0];
+    assert_eq!(call["status"], "done", "{call}");
+    assert_eq!(call["shell"]["exit_code"], 0, "{call}");
+    rig.app.chats.close(Leaving::Quit).await;
+}
+
+#[tokio::test]
+async fn timeout_kills_the_command_and_its_child_process_tree_and_reports_timeout() {
+    let (mut rig, id, version, ws) = shell_setup().await;
+    let prompt = script(json!([shell_call("sh-timeout", &shell_chain_command(&ws, true), Some(10), json!({}))]));
+    let t = rig.send(id, None, version, &prompt).await;
+    let request = t["request"].as_str().unwrap().to_string();
+    let awaiting = wait_tool(&mut rig, "awaiting").await;
+    assert_eq!(awaiting["call"]["shell"]["timeout_secs"], 10);
     decide(&rig, id, &request, awaiting["call"]["seq"].as_i64().unwrap(), true, false).unwrap();
     wait_file(&ws.join("child.pid")).await;
+    wait_file(&ws.join("grandchild.pid")).await;
     wait_file(&ws.join("shell.pid")).await;
-    let child_pid: u32 = std::fs::read_to_string(ws.join("child.pid")).unwrap().trim().parse().expect("child pid");
-    let shell_pid: u32 = std::fs::read_to_string(ws.join("shell.pid")).unwrap().trim().parse().expect("shell pid");
+    let child_pid = read_pid(&ws, "child.pid");
+    let grandchild_pid = read_pid(&ws, "grandchild.pid");
+    let shell_pid = read_pid(&ws, "shell.pid");
     let done = timeout(Duration::from_secs(10), rig.done(&t["request"])).await.expect("timeout turn returns");
     assert_eq!((&done["status"], &done["error"]), (&json!("done"), &Value::Null), "{done}");
-    wait_pids_gone(&[child_pid, shell_pid]).await;
+    wait_pids_gone(&[grandchild_pid, child_pid, shell_pid]).await;
     let thread = rig.thread(id).await;
     let call = &thread.last().unwrap()["tools"][0];
     assert_eq!(call["status"], "failed", "{call}");
     let result = call["result"].as_str().unwrap();
-    assert!(result.contains("timed out after 3 seconds"), "{result}");
+    assert!(result.contains("timed out after 10 seconds"), "{result}");
     assert!(result.contains("process tree was killed"), "{result}");
     assert_eq!(call["shell"]["timed_out"], true, "{call}");
     assert!(call["shell"]["exit_code"].is_null(), "{call}");

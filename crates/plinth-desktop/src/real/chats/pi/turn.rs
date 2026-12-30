@@ -26,7 +26,7 @@ use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     sync::{
-        atomic::{AtomicBool, AtomicU32},
+        atomic::{AtomicBool, AtomicU32, AtomicU64},
         Arc,
     },
     time::{Duration, Instant},
@@ -615,7 +615,8 @@ async fn run(
                         };
                         let cancel = Arc::new(AtomicBool::new(false));
                         let root_pid = Arc::new(AtomicU32::new(0));
-                        let run_id = shell_registry.register(conversation, job.clone(), cancel.clone(), root_pid.clone());
+                        let root_created = Arc::new(AtomicU64::new(0));
+                        let run_id = shell_registry.register(conversation, job.clone(), cancel.clone(), root_pid.clone(), root_created.clone());
                         if let Some(row) = tool_rows.get_mut(&call_id) {
                             set_shell_started(&store, reply, row, &req, &workspace, shell_tool).await;
                         }
@@ -630,7 +631,7 @@ async fn run(
                         let timeout_secs = req.timeout_secs;
                         tokio::spawn(async move {
                             let result = tokio::task::spawn_blocking(move || {
-                                shell::execute(&spec, job, cancel, root_pid, &ws, &req.command, req.timeout_secs)
+                                shell::execute(&spec, job, cancel, root_pid, root_created, &ws, &req.command, req.timeout_secs)
                             })
                             .await
                             .unwrap_or_else(|_| {
