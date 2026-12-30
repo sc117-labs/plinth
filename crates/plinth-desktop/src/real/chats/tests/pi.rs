@@ -33,7 +33,7 @@ pub(super) async fn create_pi(rig: &Rig, workspace: &Path, system_prompt: Option
         pi_tools: None,
         pi_permission: Default::default(),
     };
-    let c = cmds::create(&rig.app, CreateReq { title: "pi".into(), target: Some(Pick::Local {}), temporary: false, settings: Some(settings), tools: None }).await.unwrap();
+    let c = cmds::create(&rig.app, CreateReq { title: "pi".into(), target: Some(Pick::Local {}), temporary: false, settings: Some(own_json(&settings)), tools: None }).await.unwrap();
     (ConversationId(c["id"].as_i64().unwrap()), c["version"].as_i64().unwrap())
 }
 
@@ -348,7 +348,7 @@ async fn missing_or_broken_pi_is_a_fixed_error_and_never_falls_back_to_ordinary_
     // A cloud target is refused in Pi mode instead of falling back.
     rig.use_service(format!("http://{}", server.addr));
     let cloud = Own { mode: ChatMode::Pi, workspace: Some(ws.to_string_lossy().into_owned()), ..Own::default() };
-    let c = cmds::create(&rig.app, CreateReq { title: "pi-cloud".into(), target: pick(None), temporary: false, settings: Some(cloud), tools: None }).await.unwrap();
+    let c = cmds::create(&rig.app, CreateReq { title: "pi-cloud".into(), target: pick(None), temporary: false, settings: Some(own_json(&cloud)), tools: None }).await.unwrap();
     let err = rig.start(ConversationId(c["id"].as_i64().unwrap()), None, c["version"].as_i64().unwrap(), say("hi")).await.err().expect("cloud Pi refused");
     assert_eq!(err.code, Code::PiTargetUnsupported);
     assert!(rig.thread(ConversationId(c["id"].as_i64().unwrap())).await.is_empty());
@@ -741,7 +741,7 @@ async fn temporary_conversations_cannot_enable_pi_mode_and_fixed_errors_are_read
     let server = Server::new().await;
     rig.run_local(&server, "llama_cpp");
     let pi = Own { mode: ChatMode::Pi, ..Own::default() };
-    let err = cmds::create(&rig.app, CreateReq { title: "temp-pi".into(), target: Some(Pick::Local {}), temporary: true, settings: Some(pi), tools: None })
+    let err = cmds::create(&rig.app, CreateReq { title: "temp-pi".into(), target: Some(Pick::Local {}), temporary: true, settings: Some(own_json(&pi)), tools: None })
         .await
         .err()
         .expect("temporary conversations cannot be created in Pi mode");
@@ -781,7 +781,7 @@ async fn pi_refuses_cloud_targets_small_context_and_a_missing_workspace_with_fix
     // A cloud target in Pi mode is refused instead of falling back to ordinary chat.
     rig.use_service(format!("http://{}", server.addr));
     let cloud = Own { mode: ChatMode::Pi, workspace: Some(ws.to_string_lossy().into_owned()), ..Own::default() };
-    let c = cmds::create(&rig.app, CreateReq { title: "pi-cloud-2".into(), target: pick(None), temporary: false, settings: Some(cloud), tools: None }).await.unwrap();
+    let c = cmds::create(&rig.app, CreateReq { title: "pi-cloud-2".into(), target: pick(None), temporary: false, settings: Some(own_json(&cloud)), tools: None }).await.unwrap();
     let err = rig.start(ConversationId(c["id"].as_i64().unwrap()), None, c["version"].as_i64().unwrap(), say("hi")).await.err().expect("cloud Pi refused");
     assert_eq!(err.code, Code::PiTargetUnsupported);
     rig.app.chats.close(Leaving::Quit).await;

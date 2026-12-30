@@ -10,6 +10,7 @@ mod pi_real;
 mod pi_tools;
 mod pi_write;
 mod pi_shell;
+mod pi_full;
 mod tls;
 mod tools;
 mod history;
@@ -29,6 +30,11 @@ use tokio::{
     sync::mpsc::{unbounded_channel, UnboundedReceiver},
     time::timeout,
 };
+
+/// Test helper: one conversation settings object as the page sends it (JSON), never consuming the value.
+fn own_json(o: &super::own::Own) -> Value {
+    serde_json::to_value(o).expect("own settings serialize")
+}
 
 /// The one certificate a client trusts instead of the system's, by the port of its server.
 pub(super) static TRUSTED: std::sync::LazyLock<Mutex<HashMap<u16, reqwest::Certificate>>> = std::sync::LazyLock::new(Mutex::default);

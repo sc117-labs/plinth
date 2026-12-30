@@ -8,6 +8,7 @@ use super::{
         super::{errors::UiErr, state::App},
         on,
         own::Own,
+        own::PiPermission,
         tools,
         turn::{checked, route, Ask, Route, Turn},
         Decision, DecisionSlot, Page,
@@ -123,6 +124,7 @@ async fn run(
     tools: Vec<String>,
 ) {
     let started = Instant::now();
+    let full_access = own.pi_permission() == PiPermission::Full;
 
     let Some(prompt_msg) = path.messages.last().filter(|m| m.role == Role::User).cloned() else {
         finish_turn(&page, &store, &mut held, reply, &target, &request, conversation, started, Status::Failed, Some(Coded::new(Code::PiFailed)), String::new(), String::new(), None, None).await;
@@ -351,11 +353,16 @@ async fn run(
                     // path check is only a lexical fallback and never touches the filesystem before the dialog.
                     let remote = payload["remote"].as_bool().unwrap_or(false)
                         || (!is_change && input.get("path").and_then(Value::as_str).is_some_and(changes::is_remote_or_device));
-                    let mut remember_allowed = !remote;
+                    let mut remember_allowed = !full_access && !remote;
+                    if remote && full_access {
+                        fail_tool_preflight(changes, &store, &page, &request, conversation, reply, &mut row, &mut tool_rows, &key, &mut custom_fail, "UNC and device paths are not allowed for read/ls; nothing was read.".to_string()).await;
+                        answer_confirm(&process, id, false).await;
+                        continue;
+                    }
                     let mut previewed: Option<(TargetInfo, String, bool, bool)> = None;
                     let mut shell_request: Option<shell::ApprovedShell> = None;
                     if is_shell {
-                        // Commands always ask and can never be remembered, even if another caller asks to remember.
+                        // Commands are never remembered; full access skips the dialog through auto_allowed below.
                         remember_allowed = false;
                         let built_request = if tools.iter().any(|t| t == &tool_name) {
                             shell::prepare_request(&input, &workspace, &pi_destination)
@@ -394,7 +401,7 @@ async fn run(
                                     diff: p.diff.clone(),
                                 };
                                 changes.set_preview(conversation, reply, preview);
-                                remember_allowed = p.target.inside && !remote;
+                                remember_allowed = !full_access && p.target.inside && !remote;
                                 previewed = Some((p.target, p.diff, p.new_file, host_writes));
                             }
                             Err(e) => {
@@ -405,8 +412,27 @@ async fn run(
                             }
                         }
                     }
-                    let auto_allowed = !remote && !is_shell && app.chats.granted(conversation, &row.server, &row.tool, &pi_destination) && (!is_change || remember_allowed);
+                    let auto_allowed = (full_access && !remote) || (!remote && !is_shell && app.chats.granted(conversation, &row.server, &row.tool, &pi_destination) && (!is_change || remember_allowed));
                     if auto_allowed {
+                        if is_shell {
+                            match shell_request.as_ref() {
+                                Some(req) => match shell::validate_workspace(&workspace, &req.destination) {
+                                    Ok(_) => {
+                                        approved_shells.insert(raw_call.clone(), req.clone());
+                                    }
+                                    Err(reason) => {
+                                        fail_tool_preflight(changes, &store, &page, &request, conversation, reply, &mut row, &mut tool_rows, &key, &mut custom_fail, reason).await;
+                                        answer_confirm(&process, id, false).await;
+                                        continue;
+                                    }
+                                },
+                                None => {
+                                    fail_tool_preflight(changes, &store, &page, &request, conversation, reply, &mut row, &mut tool_rows, &key, &mut custom_fail, "The command request was lost; nothing was run.".to_string()).await;
+                                    answer_confirm(&process, id, false).await;
+                                    continue;
+                                }
+                            }
+                        }
                         if let Some((target, diff, new_file, host_writes)) = previewed.clone() {
                             match allow_change(changes, conversation, reply, &row, &tool_name, &input, &workspace, &target, new_file, &diff, host_writes) {
                                 Ok(evicted) => emit_evicted(&page, &evicted),

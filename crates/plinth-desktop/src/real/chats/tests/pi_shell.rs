@@ -165,7 +165,7 @@ async fn read_only_has_no_command_tool_and_a_synthetic_call_is_refused() {
         pi_tools: None,
         pi_permission: PiPermission::ReadOnly,
     };
-    let c = cmds::create(&rig.app, CreateReq { title: "ro-shell".into(), target: Some(Pick::Local {}), temporary: false, settings: Some(settings), tools: None }).await.unwrap();
+    let c = cmds::create(&rig.app, CreateReq { title: "ro-shell".into(), target: Some(Pick::Local {}), temporary: false, settings: Some(own_json(&settings)), tools: None }).await.unwrap();
     let id = ConversationId(c["id"].as_i64().unwrap());
     let version = c["version"].as_i64().unwrap();
     let t = rig.send(id, None, version, "hello").await;
@@ -376,7 +376,7 @@ async fn unc_working_folder_is_rejected_before_any_command_or_probe() {
         pi_tools: None,
         pi_permission: Default::default(),
     };
-    let c = cmds::create(&rig.app, CreateReq { title: "unc".into(), target: Some(Pick::Local {}), temporary: false, settings: Some(unc.clone()), tools: None }).await.unwrap();
+    let c = cmds::create(&rig.app, CreateReq { title: "unc".into(), target: Some(Pick::Local {}), temporary: false, settings: Some(own_json(&unc)), tools: None }).await.unwrap();
     let id = ConversationId(c["id"].as_i64().unwrap());
     let version = c["version"].as_i64().unwrap();
     let err = rig.start(id, None, version, say("hi")).await.err().expect("UNC workspace refused");

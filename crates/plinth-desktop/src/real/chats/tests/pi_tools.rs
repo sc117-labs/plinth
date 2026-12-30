@@ -656,7 +656,7 @@ async fn context_files_long_results_tools_off_and_templates_without_tools_behave
         pi_tools: Some(false),
         pi_permission: Default::default(),
     };
-    let c = cmds::create(&rig.app, CreateReq { title: "pure".into(), target: Some(Pick::Local {}), temporary: false, settings: Some(settings), tools: None }).await.unwrap();
+    let c = cmds::create(&rig.app, CreateReq { title: "pure".into(), target: Some(Pick::Local {}), temporary: false, settings: Some(own_json(&settings)), tools: None }).await.unwrap();
     let pure_id = ConversationId(c["id"].as_i64().unwrap());
     let pure_version = c["version"].as_i64().unwrap();
     let server_task = tokio::spawn(async move {

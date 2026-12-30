@@ -29,6 +29,9 @@ pub fn ui_defaults() -> Value {
         "github_client_id": "", "github_api_base": "https://api.github.com", "github_login_base": "https://github.com",
         // everyday behaviour
         "close_to_tray": true, "auto_load_last": false, "notifications": true, "hf_update_check": true,
+        // Pi Agent: full access is never the default for a new conversation unless the person opted in; the warning
+        // acknowledgement remembers that the one-time explanation was already confirmed.
+        "pi_full_default": false, "pi_full_ack": false,
     })
 }
 
@@ -296,6 +299,10 @@ pub async fn set(app: &Arc<App>, patch: Value) -> Result<Value, String> {
             // The chat's own settings: a reply length (empty = no limit from Plinth) and the thinking switch (empty = the model decides).
             "chat" => {
                 s.chat = serde_json::from_value(v).map_err(|_| err(Code::SettingsBadFormat, &[]))?;
+            }
+            "pi_full_default" | "pi_full_ack" => {
+                let on = v.as_bool().ok_or_else(|| err(Code::SettingsBadFormat, &[]))?;
+                ui_patch.insert(k, json!(on));
             }
             // The unified API for outside clients: "an unasked request gets no thinking" (off by default).
             "api" => {

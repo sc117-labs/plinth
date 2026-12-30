@@ -35,6 +35,8 @@ export class FakeChats {
     /** The optional Pi component (off until an explicit install) and the folder `pick_folder` answers. */
     this.piInstalled = false;
     this.piSupported = true;
+    /** The PC-local new-conversation default for Pi full access (off by default; tests set it). */
+    this.piFullDefault = false;
     this.pickedFolder = null;
     this.piTask = null;
     this.undoResult = null;
@@ -285,7 +287,10 @@ export class FakeChats {
   chats_create({ title = '', target = null, temporary = false, settings = {}, tools = null }) {
     if (!temporary) this.writable(0);
     if (temporary && settings?.mode === 'pi') throw this.error('pi_temporary_unsupported');
-    return this.meta(this.seed({ title, target: target ? this.picked(target) : null, temporary, settings, tools: this.checkedTools(tools) }));
+    const next = structuredClone(settings);
+    // New Pi conversations take this PC's default permission only when the page did not choose one explicitly.
+    if (next?.mode === 'pi' && !Object.hasOwn(next, 'pi_permission') && this.piFullDefault) next.pi_permission = 'full';
+    return this.meta(this.seed({ title, target: target ? this.picked(target) : null, temporary, settings: next, tools: this.checkedTools(tools) }));
   }
   checkedTools(tools) {
     const out = { search: !!tools?.search, mcp: Array.isArray(tools?.mcp) ? [...tools.mcp] : [] };

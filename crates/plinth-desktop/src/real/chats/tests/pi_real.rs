@@ -186,7 +186,7 @@ async fn real_pi_v1_12_cpu_model_round_trip_stop_reopen_and_capability() {
         pi_tools: Some(false),
         pi_permission: Default::default(),
     };
-    let c = cmds::create(&rig.app, CreateReq { title: "real".into(), target: Some(Pick::Local {}), temporary: false, settings: Some(initial), tools: None }).await.unwrap();
+    let c = cmds::create(&rig.app, CreateReq { title: "real".into(), target: Some(Pick::Local {}), temporary: false, settings: Some(own_json(&initial)), tools: None }).await.unwrap();
     let id = ConversationId(c["id"].as_i64().unwrap());
     // Switch the conversation to Pi through the existing conversation settings command, as the chat page does.
     let version = cmds::set_settings(&rig.app, id, base_own().json()).await.unwrap()["version"].as_i64().unwrap();
@@ -369,7 +369,7 @@ async fn make_real_pi_conversation(rig: &Rig, ws: &Path) -> (ConversationId, i64
         pi_tools: None,
         pi_permission: Default::default(),
     };
-    let c = cmds::create(&rig.app, CreateReq { title: "real-tools".into(), target: Some(Pick::Local {}), temporary: false, settings: Some(settings), tools: None }).await.unwrap();
+    let c = cmds::create(&rig.app, CreateReq { title: "real-tools".into(), target: Some(Pick::Local {}), temporary: false, settings: Some(own_json(&settings)), tools: None }).await.unwrap();
     (ConversationId(c["id"].as_i64().unwrap()), c["version"].as_i64().unwrap())
 }
 
@@ -757,7 +757,7 @@ async fn real_pi_v1_12_small_cpu_model_reads_one_file_through_the_gate() {
         pi_tools: None,
         pi_permission: Default::default(),
     };
-    let c = cmds::create(&rig.app, CreateReq { title: "small-tools".into(), target: Some(Pick::Local {}), temporary: false, settings: Some(settings), tools: None }).await.unwrap();
+    let c = cmds::create(&rig.app, CreateReq { title: "small-tools".into(), target: Some(Pick::Local {}), temporary: false, settings: Some(own_json(&settings)), tools: None }).await.unwrap();
     let id = ConversationId(c["id"].as_i64().unwrap());
     let version = c["version"].as_i64().unwrap();
     let t = rig.send(id, None, version, "Use the read tool to read note.txt, then reply with what it contains.").await;
@@ -855,7 +855,54 @@ async fn real_pi_v1_12_shell_execute_deny_stop_with_fixed_model() {
     let reply = rig.thread(id).await.pop().unwrap();
     assert_eq!(reply["tools"][0]["status"], "denied", "{reply}");
 
-    // 3. Stop: allowed command runs, then stop kills its process tree and records stopped.
+    // 3. Timeout: the whole Linux process group / Windows process tree is killed and the card records timed out.
+    let model = Server::new().await;
+    point_real_model(&rig, &model, "real-shell-timeout").await;
+    let (id, version) = make_real_pi_conversation(&rig, &ws).await;
+    #[cfg(windows)]
+    let timeout_command = "$psi = New-Object System.Diagnostics.ProcessStartInfo; $psi.FileName = 'powershell.exe'; $psi.Arguments = '-NoProfile -Command \"Start-Sleep -Seconds 60\"'; $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true; $p = [System.Diagnostics.Process]::Start($psi); Set-Content -Path shell-timeout-child.pid -Value $p.Id; Set-Content -Path shell-timeout-parent.pid -Value $PID; Start-Sleep -Seconds 60";
+    #[cfg(not(windows))]
+    let timeout_command = "bash -c 'sleep 60 & echo $! > shell-timeout-child.pid; echo $$ > shell-timeout-parent.pid; wait'";
+    let args = json!({ "command": timeout_command, "timeout": 1 });
+    let task = tokio::spawn({
+        let args = args.clone();
+        async move {
+            answer_props(&model).await;
+            send_real_tool_call_named(&model, shell_tool, &args, "call_real_shell_timeout").await;
+            send_real_final_after_tool_named(&model, shell_tool).await;
+        }
+    });
+    let t = rig.send(id, None, version, "Run the command that times out.").await;
+    let awaiting = wait_real_tool(&mut rig, "awaiting").await;
+    let call = &awaiting["call"];
+    assert_eq!(call["tool"], json!(shell_tool), "{call}");
+    let request = t["request"].as_str().unwrap().to_string();
+    cmds::decide(&rig.app, DecideReq { id, request, seq: call["seq"].as_i64().unwrap(), allow: true, remember: false }).unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !(ws.join("shell-timeout-child.pid").exists() && ws.join("shell-timeout-parent.pid").exists()) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the timed-out command wrote its pids");
+    let timeout_child: u32 = std::fs::read_to_string(ws.join("shell-timeout-child.pid")).unwrap().trim().parse().expect("timeout child pid");
+    let timeout_parent: u32 = std::fs::read_to_string(ws.join("shell-timeout-parent.pid")).unwrap().trim().parse().expect("timeout parent pid");
+    let done = tokio::time::timeout(Duration::from_secs(30), rig.done(&t["request"])).await.expect("timed-out shell settles");
+    task.await.unwrap();
+    assert_eq!((&done["status"], &done["error"]), (&json!("done"), &Value::Null), "{done}");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !process_gone(timeout_child) || !process_gone(timeout_parent) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the timed-out command's whole process tree/group is gone");
+    let reply = rig.thread(id).await.pop().unwrap();
+    assert_eq!(reply["tools"][0]["status"], "failed", "{reply}");
+    assert!(reply["tools"][0]["result"].as_str().unwrap().contains("timed out after 1 seconds"), "{reply}");
+    assert_eq!(reply["tools"][0]["shell"]["timed_out"], true, "{reply}");
+
+    // 4. Stop: allowed command runs, then stop kills its process tree and records stopped.
     let model = Server::new().await;
     point_real_model(&rig, &model, "real-shell-stop").await;
     let (id, version) = make_real_pi_conversation(&rig, &ws).await;
@@ -1002,7 +1049,7 @@ async fn real_pi_v1_12_small_cpu_model_write_deny_outside_and_undo() {
         pi_tools: None,
         pi_permission: Default::default(),
     };
-    let c = cmds::create(&rig.app, CreateReq { title: "small-write".into(), target: Some(Pick::Local {}), temporary: false, settings: Some(settings), tools: None }).await.unwrap();
+    let c = cmds::create(&rig.app, CreateReq { title: "small-write".into(), target: Some(Pick::Local {}), temporary: false, settings: Some(own_json(&settings)), tools: None }).await.unwrap();
     let id = ConversationId(c["id"].as_i64().unwrap());
     let mut version = c["version"].as_i64().unwrap();
 
@@ -1161,7 +1208,7 @@ async fn real_pi_v1_12_small_cpu_model_shell_execute_deny_stop() {
         pi_tools: None,
         pi_permission: Default::default(),
     };
-    let c = cmds::create(&rig.app, CreateReq { title: "small-shell".into(), target: Some(Pick::Local {}), temporary: false, settings: Some(settings), tools: None }).await.unwrap();
+    let c = cmds::create(&rig.app, CreateReq { title: "small-shell".into(), target: Some(Pick::Local {}), temporary: false, settings: Some(own_json(&settings)), tools: None }).await.unwrap();
     let id = ConversationId(c["id"].as_i64().unwrap());
     let mut version = c["version"].as_i64().unwrap();
 

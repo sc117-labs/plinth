@@ -491,6 +491,16 @@ dialog.library { width: min(920px, calc(100vw - var(--space-34))); }
 .chat-pi-perm-opt input { flex: none; margin-top: var(--space-4); accent-color: var(--color-action); }
 .chat-pi-perm-opt .grow { display: grid; gap: var(--space-2); min-width: 0; font: var(--type-body); }
 .chat-pi-perm-opt .t-meta { overflow-wrap: anywhere; }
+.chat-pi-full-default { display: flex; align-items: flex-start; gap: var(--space-8); padding: var(--space-6) var(--space-8); border: var(--layout-hairline) solid var(--color-outline); border-radius: var(--radius-tile); }
+.chat-pi-full-default input { flex: none; margin-top: var(--space-4); accent-color: var(--color-action); }
+.chat-pi-full-default .grow { display: grid; gap: var(--space-2); min-width: 0; font: var(--type-body); }
+.chat-full-badge { display: flex; align-items: center; gap: var(--space-6); width: 100%; margin: 0 0 var(--space-4); padding: var(--space-8) var(--space-10); border: 2px solid var(--color-danger, #a32d2d); border-radius: var(--radius-tile); background: var(--color-danger-wash, #f8e3e3); color: var(--color-ink); font: var(--type-body); font-weight: 700; text-align: left; cursor: pointer; }
+.chat-full-badge:hover { filter: brightness(0.98); }
+.chat-full-badge .chat-full-badge-hint { margin-left: auto; font: var(--type-meta); font-weight: 400; color: var(--color-secondary); }
+.chat-pi-full-dialog { width: min(560px, calc(100vw - var(--space-34))); }
+.chat-pi-full-confirm .chat-pi-full-points { margin: 0; padding-left: var(--space-18); display: grid; gap: var(--space-4); font: var(--type-body); }
+.chat-pi-full-default-opt { display: flex; align-items: flex-start; gap: var(--space-8); font: var(--type-body); }
+.chat-pi-full-default-opt input { flex: none; margin-top: var(--space-3); accent-color: var(--color-action); }
 .chat-pi-evicted { display: grid; gap: var(--space-4); padding: var(--space-8) var(--space-10); }
 .chat-pi-evicted p { margin: 0; }
 .chat-pi-evicted ul { margin: 0; padding-left: var(--space-16); display: grid; gap: var(--space-2); }

@@ -138,6 +138,9 @@ export function drawMenu() {
 
 export function destHtml(c) {
   const parts = [];
+  if (pi.isPi(c) && pi.permissionOf(c) === 'full') {
+    parts.push(`<button type="button" class="chat-full-badge" data-action="pi-full-exit" aria-label="${ta('chats.pi_full_badge_aria')}" title="${ta('chats.pi_full_badge_title')}">${ico('warning', true)}<span>${esc(t('chats.pi_perm_full'))}</span><span class="chat-full-badge-hint">${esc(t('chats.pi_full_badge_switch'))}</span></button>`);
+  }
   if (!pi.isPi(c) && searchOn(c)) {
     const target = targets.targetOf(c);
     const cloud = target?.kind === 'service';

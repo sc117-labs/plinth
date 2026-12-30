@@ -78,14 +78,17 @@ impl ChatMode {
     }
 }
 
-/// How much Pi's file tools may do in a conversation. The default asks before every write, edit or command; read-only
-/// keeps only `read` and `ls` and has no command tool. This is a confirmation gate, not a sandbox.
+/// How much Pi's file and command tools may do in a conversation. `ask` asks before every write, edit or command;
+/// `read_only` keeps only `read` and `ls`; `full` runs write/edit/commands without a confirmation dialog (the host still
+/// snapshots originals, rejects UNC/device paths and replaced folders, and keeps timeout/process-tree cleanup). This is a
+/// confirmation gate, not a sandbox.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PiPermission {
     #[default]
     Ask,
     ReadOnly,
+    Full,
 }
 
 impl PiPermission {
@@ -100,7 +103,7 @@ impl PiPermission {
         }
         match self {
             PiPermission::ReadOnly => vec!["read", "ls"],
-            PiPermission::Ask => vec!["read", "ls", "write", "edit", super::pi::shell::tool_name()],
+            PiPermission::Ask | PiPermission::Full => vec!["read", "ls", "write", "edit", super::pi::shell::tool_name()],
         }
     }
 }
@@ -123,7 +126,7 @@ pub struct Own {
     /// Whether this conversation's Pi mode may use its file tools. Absent means on (the default).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pi_tools: Option<bool>,
-    /// Read-only or ask before writes. Absent means ask (the default).
+    /// Read-only, ask every time, or full access. Absent means ask (the default).
     #[serde(skip_serializing_if = "PiPermission::is_ask")]
     pub pi_permission: PiPermission,
 }
@@ -144,7 +147,7 @@ impl Own {
         self.pi_tools.unwrap_or(true)
     }
 
-    /// How much writing Pi may do; absent means ask every time.
+    /// How much Pi may do; absent means ask every time.
     pub fn pi_permission(&self) -> PiPermission {
         self.pi_permission
     }

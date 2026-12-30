@@ -429,7 +429,7 @@ async fn read_only_permission_launches_with_read_and_ls_and_refuses_write_edit()
         pi_tools: None,
         pi_permission: PiPermission::ReadOnly,
     };
-    let c = cmds::create(&rig.app, CreateReq { title: "ro".into(), target: Some(Pick::Local {}), temporary: false, settings: Some(settings), tools: None }).await.unwrap();
+    let c = cmds::create(&rig.app, CreateReq { title: "ro".into(), target: Some(Pick::Local {}), temporary: false, settings: Some(own_json(&settings)), tools: None }).await.unwrap();
     let id = ConversationId(c["id"].as_i64().unwrap());
     let version = c["version"].as_i64().unwrap();
     let t = rig.send(id, None, version, "hello").await;

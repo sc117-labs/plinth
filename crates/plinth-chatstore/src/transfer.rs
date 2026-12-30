@@ -553,11 +553,16 @@ struct CheckedMessage {
 }
 
 fn check(import: ImportFile, file_limit: usize) -> Result<Checked> {
-    let ImportFile { title: raw_title, created_at, current_leaf, selected_root, target: raw_target, settings: raw_settings, tool_settings, v2, messages: raw_messages, summaries, files: raw_files } = import;
+    let ImportFile { title: raw_title, created_at, current_leaf, selected_root, target: raw_target, settings: mut raw_settings, tool_settings, v2, messages: raw_messages, summaries, files: raw_files } = import;
     let order = parents_first(&raw_messages)?;
     check_pointers(&raw_messages, &summaries, selected_root, current_leaf)?;
     let files = check_files(&raw_messages, &raw_files, file_limit)?;
     let title = title_label(&raw_title)?;
+    // An imported conversation never brings full access with it: it always starts at the ask-every-time level, whatever
+    // the export file or this PC's new-conversation default says.
+    if let Value::Object(map) = &mut raw_settings {
+        map.remove("pi_permission");
+    }
     let (target, settings) = (target_json(raw_target)?, settings_json(&raw_settings)?);
     for s in &summaries {
         text(&s.content)?;

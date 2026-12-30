@@ -107,8 +107,9 @@ pub struct CreateReq {
     /// Kept in memory only, and gone when Plinth quits.
     #[serde(default)]
     pub(super) temporary: bool,
+    /// JSON settings as sent by the page; kept raw so creation can tell an explicit permission from the default.
     #[serde(default)]
-    pub(super) settings: Option<Own>,
+    pub(super) settings: Option<Value>,
     /// 工具选择，不传就是工具全关。
     #[serde(default)]
     pub(super) tools: Option<ToolsChoice>,
@@ -132,7 +133,22 @@ pub(super) async fn create(app: &App, req: CreateReq) -> Result<Value, Coded> {
     if let Some(tools) = &req.tools {
         checked_tools(tools)?;
     }
-    if req.temporary && req.settings.as_ref().is_some_and(|own| own.mode() == super::own::ChatMode::Pi) {
+    let permission_given = req.settings.as_ref().and_then(|v| v.get("pi_permission")).is_some();
+    let mut own = match req.settings {
+        Some(value) => Some(serde_json::from_value::<Own>(value).map_err(|_| coded(Code::ChatNotAccepted, &[("detail", json!("the chat settings could not be read"))]))?),
+        None => None,
+    };
+    if let Some(own) = own.as_mut() {
+        // Full access is never imported or inherited: a new Pi conversation uses full only when this PC's setting says
+        // so and the caller did not explicitly choose another permission.
+        if own.mode() == super::own::ChatMode::Pi && !permission_given {
+            let full = app.ui.lock().unwrap_or_else(|p| p.into_inner()).get("pi_full_default").and_then(Value::as_bool).unwrap_or(false);
+            if full {
+                own.pi_permission = super::own::PiPermission::Full;
+            }
+        }
+    }
+    if req.temporary && own.as_ref().is_some_and(|own| own.mode() == super::own::ChatMode::Pi) {
         return Err(Coded::new(Code::PiTemporaryUnsupported));
     }
     let target = match req.target {
@@ -140,7 +156,7 @@ pub(super) async fn create(app: &App, req: CreateReq) -> Result<Value, Coded> {
         None => None,
     };
     let store = if req.temporary { app.chats.temporary()? } else { app.chats.saved().await? };
-    let new = NewConversation { title: req.title, target, settings: req.settings.map_or(Value::Null, Own::json) };
+    let new = NewConversation { title: req.title, target, settings: own.map_or(Value::Null, Own::json) };
     let mut c = ask(&store, move |s| s.create(new)).await?;
     if let Some(tools) = req.tools {
         if tools != ToolsChoice::default() {

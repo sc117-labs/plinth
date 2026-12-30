@@ -1,7 +1,7 @@
 // Pi Agent mode of a chat: the per-conversation Chat | Pi Agent switch, the beta / no-tools note, the optional
 // component (size, explicit download, progress, cancel) and the always-visible working folder. Only local models are
 // supported by this version; cloud targets and contexts below 8192 are explained before anything is sent.
-import { esc, ico, toast, errParts } from '../../util.js';
+import { esc, ico, toast, errParts, openDlg, closeDlg } from '../../util.js';
 import { S } from '../../store.js';
 import { t, th, ta } from '../../i18n.js';
 import { api } from '../../api.js';
@@ -18,8 +18,13 @@ export const workspaceOf = (v) => {
 };
 /** Whether this conversation's Pi tools are on; absent means on. */
 export const toolsOn = (v) => chats.settingsOf(v)?.pi_tools !== false;
-/** Read-only or ask before writes; absent means ask every time. */
-export const permissionOf = (v) => (chats.settingsOf(v)?.pi_permission === 'read_only' ? 'read_only' : 'ask');
+/** Read-only, ask every time (default), or full access. A brand-new conversation uses this PC's default setting when
+ *  the conversation has no explicit permission yet. */
+export const permissionOf = (v) => {
+  const p = chats.settingsOf(v)?.pi_permission;
+  if (p === 'read_only' || p === 'full' || p === 'ask') return p;
+  return v?.cid == null && S.settings?.pi_full_default === true ? 'full' : 'ask';
+};
 export const paramsTarget = () => {
   const id = S.instance?.library_id || '';
   return id ? `models/params/${encodeURIComponent(id)}` : 'prepare/config';
@@ -134,9 +139,10 @@ function toolsHtml(c) {
   const on = toolsOn(c) && !unsupported;
   const dis = editing(c) || unsupported ? ' disabled' : '';
   const perm = permissionOf(c);
-  const desc = unsupported ? t('chats.pi_template_no_tools') : t(!on ? 'chats.pi_tools_off_desc' : perm === 'read_only' ? 'chats.pi_tools_read_only_desc' : 'chats.pi_tools_on_desc');
+  const desc = unsupported ? t('chats.pi_template_no_tools') : t(!on ? 'chats.pi_tools_off_desc' : perm === 'read_only' ? 'chats.pi_tools_read_only_desc' : perm === 'full' ? 'chats.pi_tools_full_desc' : 'chats.pi_tools_on_desc');
   const pdis = editing(c) || unsupported || !on ? ' disabled' : '';
   const opt = (value, label, note) => `<label class="chat-pi-perm-opt${perm === value ? ' on' : ''}"><input type="radio" name="chat-pi-permission" data-pi-permission="${value}"${perm === value ? ' checked' : ''}${pdis}><span class="grow"><b>${label}</b><span class="t-meta">${note}</span></span></label>`;
+  const fullDefault = S.settings?.pi_full_default === true;
   return `<div class="chat-pi-tools-row" role="group" aria-label="${ta('chats.pi_tools')}">
     <input type="checkbox" id="chat-pi-tools"${on ? ' checked' : ''}${dis}>
     <label for="chat-pi-tools" class="grow"><b>${t('chats.pi_tools')}</b><span class="t-meta">${esc(desc)}</span></label>
@@ -145,6 +151,8 @@ function toolsHtml(c) {
     <span class="t-meta">${t('chats.pi_permission')}</span>
     ${opt('ask', t('chats.pi_perm_ask'), t('chats.pi_perm_ask_desc'))}
     ${opt('read_only', t('chats.pi_perm_read_only'), t('chats.pi_perm_read_only_desc'))}
+    ${opt('full', t('chats.pi_perm_full'), t('chats.pi_perm_full_desc'))}
+    <label class="chat-pi-full-default"><input type="checkbox" id="chat-pi-full-default" data-pi-full-default${fullDefault ? ' checked' : ''}${pdis}><span class="grow"><b>${t('chats.pi_full_default')}</b><span class="t-meta">${t('chats.pi_full_default_note')}</span></span></label>
   </div>`;
 }
 
@@ -239,7 +247,11 @@ export function onChange(e) {
   }
   if (tgt?.dataset?.piPermission) {
     if (tgt.checked === false) return true;
-    void savePermission(S.chat, tgt.dataset.piPermission);
+    void choosePermission(S.chat, tgt.dataset.piPermission);
+    return true;
+  }
+  if (tgt?.dataset?.piFullDefault !== undefined) {
+    void saveFullDefault(S.chat, !!tgt.checked);
     return true;
   }
   if (!tgt?.dataset?.piMode) return false;
@@ -248,16 +260,147 @@ export function onChange(e) {
   return true;
 }
 
+async function choosePermission(v, permission) {
+  if (!v || v.gone) return false;
+  if (editing(v)) {
+    toast(t('chats.pi_switch_idle'), 'info');
+    chats.changed();
+    return false;
+  }
+  if (permission === permissionOf(v)) return true;
+  if (permission === 'full' && S.settings?.pi_full_ack !== true) {
+    openFullDialog(v, 'permission');
+    return false;
+  }
+  return savePermission(v, permission);
+}
+
 async function savePermission(v, permission) {
   if (!v || v.gone) return false;
   if (editing(v)) {
     toast(t('chats.pi_switch_idle'), 'info');
+    chats.changed();
     return false;
   }
-  const settings = { ...chats.settingsOf(v), pi_permission: permission === 'read_only' ? 'read_only' : 'ask' };
+  const next = permission === 'read_only' || permission === 'full' ? permission : 'ask';
+  const settings = { ...chats.settingsOf(v), pi_permission: next };
   const ok = await chats.configure(v, settings);
   if (!ok) toast(errText(v.settingsError) || t('chats.pi_permission_failed'), 'error');
   return ok;
+}
+
+/* ---------- full access warning dialog and new-conversation default ---------- */
+
+let fullDialog = null;
+
+function fullDialogEl() {
+  let dlg = document.getElementById?.('dlg-pi-full') ?? document.querySelector?.('#dlg-pi-full');
+  if (!dlg) {
+    dlg = document.createElement('dialog');
+    dlg.setAttribute('id', 'dlg-pi-full');
+    dlg.setAttribute('class', 'chat-tool-dialog chat-pi-full-dialog');
+    document.body.append(dlg);
+  }
+  return dlg;
+}
+
+function closeFullDialogEl() {
+  const dlg = document.querySelector?.('#dlg-pi-full');
+  if (!dlg) return;
+  if (typeof dlg.close === 'function') { try { if (dlg.open) closeDlg(dlg); } catch { /* already closed */ } }
+  dlg.removeAttribute?.('open');
+}
+
+function paintFullDialog(v, intent, defaultChecked) {
+  const dlg = fullDialogEl();
+  dlg.setAttribute('aria-labelledby', 'pi-full-title');
+  dlg.innerHTML = `<div class="in chat-pi-full-confirm">
+    <h2 class="t-section" id="pi-full-title">${t('chats.pi_full_dialog_title')}</h2>
+    <p class="t-meta">${t('chats.pi_full_dialog_intro')}</p>
+    <ul class="chat-pi-full-points">
+      <li>${t('chats.pi_full_point_files')}</li>
+      <li>${t('chats.pi_full_point_commands')}</li>
+      <li><b>${t('chats.pi_full_point_not_sandbox')}</b></li>
+      <li>${t('chats.pi_full_point_undo')}</li>
+      <li>${t('chats.pi_full_point_injection')}</li>
+    </ul>
+    <label class="chat-pi-full-default-opt"><input type="checkbox" id="pi-full-default-check"${defaultChecked ? ' checked' : ''}><span class="grow">${t('chats.pi_full_default')}</span></label>
+    <div class="foot chat-tool-foot"><span class="t-meta chat-tool-esc">${t('chats.tool_enter_cancels')}</span><button type="button" class="btn btn-ghost" id="pi-full-cancel" data-action="pi-full-cancel">${t('common.cancel')}</button><button type="button" class="btn btn-primary" id="pi-full-confirm" data-action="pi-full-confirm">${esc(t(intent === 'default' ? 'chats.pi_full_default_confirm' : 'chats.pi_full_confirm'))}</button></div>
+  </div>`;
+}
+
+function openFullDialog(v, intent) {
+  if (!v || v.gone) return;
+  fullDialog = { v, intent, busy: false };
+  paintFullDialog(v, intent, intent === 'default' ? true : S.settings?.pi_full_default === true);
+  const dlg = fullDialogEl();
+  try { openDlg(dlg); } catch { /* test DOM */ }
+  if (!dlg.open) dlg.setAttribute('open', '');
+  dlg.querySelector('#pi-full-cancel')?.focus();
+}
+
+function cancelFullDialog() {
+  if (!fullDialog) return;
+  fullDialog = null;
+  closeFullDialogEl();
+  chats.changed();
+}
+
+async function setUiPrefs(patch) {
+  try {
+    const res = await api.setSettings(patch);
+    S.settings = res && typeof res === 'object' && Object.hasOwn(res, 'pi_full_default') ? res : { ...(S.settings || {}), ...patch };
+    return true;
+  } catch (e) {
+    toast(errText(e) || t('chats.pi_full_default_failed'), 'error');
+    return false;
+  }
+}
+
+async function confirmFullDialog() {
+  if (!fullDialog || fullDialog.busy) return false;
+  const { v, intent } = fullDialog;
+  const checked = document.querySelector?.('#pi-full-default-check')?.checked === true;
+  fullDialog.busy = true;
+  try {
+    if (intent === 'permission') {
+      const ok = await savePermission(v, 'full');
+      if (!ok) return false;
+    }
+    const saved = await setUiPrefs({ pi_full_default: intent === 'default' ? true : checked, pi_full_ack: true });
+    if (!saved) return false;
+    fullDialog = null;
+    closeFullDialogEl();
+    chats.changed();
+    return true;
+  } finally {
+    if (fullDialog) fullDialog.busy = false;
+  }
+}
+
+async function saveFullDefault(v, on) {
+  if (!v || v.gone) return false;
+  if (editing(v)) {
+    toast(t('chats.pi_switch_idle'), 'info');
+    chats.changed();
+    return false;
+  }
+  if (on && S.settings?.pi_full_ack !== true) {
+    openFullDialog(v, 'default');
+    return false;
+  }
+  const ok = await setUiPrefs({ pi_full_default: !!on });
+  chats.changed();
+  return ok;
+}
+
+if (typeof document !== 'undefined') {
+  document.addEventListener('close', (e) => {
+    if (e.target?.id === 'dlg-pi-full' && fullDialog) {
+      fullDialog = null;
+      chats.changed();
+    }
+  }, true);
 }
 
 async function saveTools(v, on) {
@@ -279,6 +422,12 @@ export const actions = {
   'pi-status-retry'() { piComponent.error = null; return ensurePi(true); },
   'pi-workspace-pick'() { return pickWorkspace(S.chat); },
   'pi-workspace-default'() { return saveWorkspace(S.chat, null); },
+  'pi-full-confirm'() { return confirmFullDialog(); },
+  'pi-full-cancel'() { cancelFullDialog(); return false; },
+  async 'pi-full-exit'() {
+    if (editing(S.chat)) { toast(t('chats.pi_switch_idle'), 'info'); return false; }
+    return savePermission(S.chat, 'ask');
+  },
 };
 
 async function piComponentInstall() {
