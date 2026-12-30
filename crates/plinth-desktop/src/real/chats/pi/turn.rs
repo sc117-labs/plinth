@@ -432,7 +432,7 @@ async fn run(
             }
             "tool_execution_end" => {
                 let raw_call = value["toolCallId"].as_str().unwrap_or("");
-                if let Some(existing) = tool_rows.get(raw_call).cloned() {
+                if let Some(existing) = tool_rows.remove(raw_call) {
                     if matches!(existing.status, ToolStatus::Denied | ToolStatus::Stopped | ToolStatus::Interrupted) {
                         continue;
                     }
@@ -443,8 +443,10 @@ async fn run(
                     row.is_error = is_error;
                     row.ms = value["durationMs"].as_u64().map(|n| n.min(i64::MAX as u64) as i64);
                     update_tool_row(&store, reply, &row).await;
+                    if let Some(extra) = tool_result_extra(&value["result"]) {
+                        update_tool_extra(&store, reply, row.seq, &extra).await;
+                    }
                     emit_tool(&page, &request, conversation, reply, &row);
-                    if let Some(slot) = tool_rows.get_mut(raw_call) { *slot = row; }
                 }
             }
             "message_start" if value["message"]["role"] == "assistant" && !stopping => {
@@ -721,6 +723,14 @@ async fn update_tool_row(store: &Arc<ChatStore>, reply: MessageId, row: &ToolCal
     }
 }
 
+async fn update_tool_extra(store: &Arc<ChatStore>, reply: MessageId, seq: i64, extra: &Value) {
+    let (store, extra) = (store.clone(), extra.clone());
+    match on(&store, move |s| s.update_tool_call_extra(reply, seq, &extra)).await {
+        Ok(()) | Err(Error::NotFound | Error::NotGenerating) => {}
+        Err(e) => eprintln!("pi tool call extra could not be saved: {e}"),
+    }
+}
+
 fn emit_tool(page: &Page, request: &str, conversation: ConversationId, reply: MessageId, call: &ToolCall) {
     (page.emit)("chat://tool", json!({ "id": request, "conversation": conversation, "reply": reply, "call": call }));
 }
@@ -832,6 +842,21 @@ fn cap_tool_result(text: String) -> String {
         end -= 1;
     }
     format!("{}\n\n[Output truncated: showing {end} of {} bytes. Longer output was not shown.]", &text[..end], text.len())
+}
+
+/// Keeps non-text blocks (images from `read`) in the stored opaque extra so a rebuilt Pi session still has them; the
+/// card's plain result text only shows `[image output]` as its placeholder.
+fn tool_result_extra(result: &Value) -> Option<Value> {
+    let content = result["content"].as_array()?;
+    if !content.iter().any(|block| block["type"].as_str().is_some_and(|kind| kind != "text")) {
+        return None;
+    }
+    let extra = json!({ "plinth_tool_content": content.clone() });
+    if extra.to_string().len() > 24 * 1024 * 1024 {
+        eprintln!("pi image tool result was too large to keep in the conversation store");
+        return None;
+    }
+    Some(extra)
 }
 
 async fn answer_confirm(process: &Arc<PiProcess>, id: Value, confirmed: bool) {

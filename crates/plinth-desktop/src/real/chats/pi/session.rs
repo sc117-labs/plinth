@@ -104,7 +104,7 @@ fn message_key(m: &Message) -> Value {
         "thinking": m.thinking,
         "model": m.model,
         "files": m.files.iter().map(|f| json!([f.hash, f.name, f.mime, f.size])).collect::<Vec<_>>(),
-        "tools": m.tools.iter().map(|t| json!([t.seq, t.round, t.at, t.call_id, t.tool, t.function_name, t.arguments, t.status, t.result, t.is_error])).collect::<Vec<_>>(),
+        "tools": m.tools.iter().map(|t| json!([t.seq, t.round, t.at, t.call_id, t.tool, t.function_name, t.arguments, t.status, t.result, t.is_error, t.extra])).collect::<Vec<_>>(),
     })
 }
 
@@ -319,11 +319,18 @@ fn assistant_parts(m: &Message, rounds: &[MessageRound], target: &Target) -> Vec
             let name = if call.tool.is_empty() { &call.function_name } else { &call.tool };
             let failed = call.is_error || matches!(call.status, ToolStatus::Failed | ToolStatus::Denied | ToolStatus::Interrupted | ToolStatus::Stopped);
             let result = call.result.clone().unwrap_or_default();
+            let content = call
+                .extra
+                .as_ref()
+                .and_then(|extra| extra.get("plinth_tool_content"))
+                .and_then(Value::as_array)
+                .map(|blocks| Value::Array(blocks.clone()))
+                .unwrap_or_else(|| json!([{ "type": "text", "text": result }]));
             entries.push(json!({
                 "role": "toolResult",
                 "toolCallId": call.call_id,
                 "toolName": name,
-                "content": [{ "type": "text", "text": result }],
+                "content": content,
                 "isError": failed,
                 "timestamp": m.created_at.max(0),
             }));

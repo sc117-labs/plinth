@@ -40,7 +40,7 @@ const historyText = () => sessionEntries
     const m = e.message;
     if (m.role === "user") return typeof m.content === "string" ? m.content : (m.content || []).map((b) => b.text || "").join("");
     if (m.role === "toolResult") {
-      const body = (m.content || []).map((b) => b.text || "").join("");
+      const body = (m.content || []).map((b) => (b.type === "image" ? `image:${b.mimeType}:${b.data}` : (b.text || ""))).join("+");
       return `toolResult:${m.toolCallId || ""}:${body}`;
     }
     const said = (m.content || []).filter((b) => b.type === "text").map((b) => b.text).join("");
@@ -96,8 +96,8 @@ function emitToolCallMessage(toolCalls, userPrompt) {
   return message;
 }
 
-function emitToolResult(callId, toolName, text, isError) {
-  const message = { role: "toolResult", toolCallId: callId, toolName, content: [{ type: "text", text }], isError, timestamp: Date.now() };
+function emitToolResult(callId, toolName, text, isError, content = null) {
+  const message = { role: "toolResult", toolCallId: callId, toolName, content: content ?? [{ type: "text", text }], isError, timestamp: Date.now() };
   appendEntry(message);
   return message;
 }
@@ -231,6 +231,55 @@ async function onPrompt(cmd) {
     send({ type: "tool_execution_end", toolCallId: call.id, toolName: "read", result: { content: [{ type: "text", text: huge }] }, isError: false, durationMs: 9 });
     emitToolResult(call.id, "read", huge, false);
     emitAssistant("big-ok", "", "");
+    busy = false;
+    return;
+  }
+  if (text.startsWith("TOOLREUSE")) {
+    const first = { id: "call_same", name: "read", arguments: { path: "inside.txt" } };
+    emitToolCallMessage([first], text);
+    send({ type: "tool_execution_start", toolCallId: first.id, toolName: "read", args: first.arguments });
+    notifyHost({ kind: "tool-decision", toolCallId: first.id, action: "allow" });
+    send({ type: "tool_execution_end", toolCallId: first.id, toolName: "read", result: { content: [{ type: "text", text: "first-result" }] }, isError: false, durationMs: 3 });
+    emitToolResult(first.id, "read", "first-result", false);
+    const second = { id: "call_same", name: "read", arguments: { path: "C:/synthetic-outside/other.txt" } };
+    emitToolCallMessage([second]);
+    send({ type: "tool_execution_start", toolCallId: second.id, toolName: "read", args: second.arguments });
+    send({
+      type: "extension_ui_request",
+      id: "ui-confirm-reuse",
+      method: "confirm",
+      title: "plinth:tool-confirm",
+      message: JSON.stringify({ plinth: "plinth-pi", kind: "tool-confirm", toolCallId: second.id, toolName: "read", input: second.arguments }),
+    });
+    const response = await waitConfirm("ui-confirm-reuse");
+    if (aborted || response?.__aborted) {
+      busy = false;
+      return;
+    }
+    if (response?.confirmed === true) {
+      send({ type: "tool_execution_end", toolCallId: second.id, toolName: "read", result: { content: [{ type: "text", text: "second-result" }] }, isError: false, durationMs: 4 });
+      emitToolResult(second.id, "read", "second-result", false);
+      emitAssistant("reuse-ok", "", "");
+    } else {
+      send({ type: "tool_execution_end", toolCallId: second.id, toolName: "read", result: { content: [{ type: "text", text: "User did not allow this tool call." }] }, isError: true });
+      emitToolResult(second.id, "read", "User did not allow this tool call.", true);
+      send({ type: "agent_settled", aborted: false });
+    }
+    busy = false;
+    return;
+  }
+  if (text.startsWith("TOOLIMAGE")) {
+    const call = { id: "call_read_image", name: "read", arguments: { path: "picture.png" } };
+    emitToolCallMessage([call], text);
+    send({ type: "tool_execution_start", toolCallId: call.id, toolName: "read", args: call.arguments });
+    notifyHost({ kind: "tool-decision", toolCallId: call.id, action: "allow" });
+    const content = [
+      { type: "text", text: "Read image file picture.png [image/png]" },
+      { type: "image", data: "iVBORw0KGgo=", mimeType: "image/png" },
+    ];
+    send({ type: "tool_execution_end", toolCallId: call.id, toolName: "read", result: { content }, isError: false, durationMs: 6 });
+    emitToolResult(call.id, "read", "", false, content);
+    emitAssistant("image-ok", "", "");
     busy = false;
     return;
   }

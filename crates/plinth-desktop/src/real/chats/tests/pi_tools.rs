@@ -489,3 +489,53 @@ async fn context_files_long_results_tools_off_and_templates_without_tools_behave
     assert_eq!(args[at + 1], "read,ls");
     rig.app.chats.close(Leaving::Quit).await;
 }
+
+#[tokio::test]
+async fn reused_call_ids_across_rounds_and_image_results_survive_rebuild() {
+    let mut rig = rig_with(|app| app.instance.lock().unwrap().ctx = 8192);
+    install_fake(&rig);
+    let server = Server::new().await;
+    rig.run_local(&server, "llama_cpp");
+    let ws = workspace(&rig, "ws-reuse-rounds");
+
+    // The same call id in a later assistant round is a new execution, not a duplicate of the completed earlier call.
+    let (id, version) = create_pi(&rig, &ws, None, None).await;
+    let t = rig.send(id, None, version, "TOOLREUSE").await;
+    let awaiting = wait_tool(&mut rig, Some("awaiting")).await;
+    assert_eq!(tool_event(&awaiting)["round"], json!(1));
+    assert_eq!(tool_event(&awaiting)["seq"], json!(1));
+    assert_eq!(tool_event(&awaiting)["call_id"], "call_same");
+    decide(&rig, id, t["request"].as_str().unwrap(), 1, true, false).unwrap();
+    let done = rig.done(&t["request"]).await;
+    assert_eq!(done["status"], "done", "{done}");
+    let reply = rig.thread(id).await.pop().unwrap();
+    assert_eq!(reply["content"], "reuse-ok");
+    let calls = reply["tools"].as_array().unwrap();
+    assert_eq!(calls.len(), 2, "both executions are stored: {calls:?}");
+    assert_eq!((&calls[0]["seq"], &calls[0]["round"], &calls[0]["result"]), (&json!(0), &json!(0), &json!("first-result")));
+    assert_eq!((&calls[1]["seq"], &calls[1]["round"], &calls[1]["result"]), (&json!(1), &json!(1), &json!("second-result")));
+
+    // Image blocks from read stay in the stored extra for session rebuild/export; the card result keeps the text placeholder.
+    let (image_id, image_version) = create_pi(&rig, &ws, None, None).await;
+    let t = rig.send(image_id, None, image_version, "TOOLIMAGE").await;
+    let done = rig.done(&t["request"]).await;
+    assert_eq!(done["status"], "done", "{done}");
+    let reply = rig.thread(image_id).await.pop().unwrap();
+    let stored = &reply["tools"][0];
+    assert_eq!(stored["status"], "done");
+    let shown = stored["result"].as_str().unwrap();
+    assert!(shown.contains("[image output]"), "the card keeps a text placeholder: {shown:?}");
+    let export = cmds::exported(&rig.app, image_id, Format::Json).await.unwrap().1;
+    assert!(export.contains("plinth_tool_content") && export.contains("iVBORw0KGgo="), "images are in the stored tool extra/export: {export}");
+    rig.app.chats.close(Leaving::Quit).await;
+    rig.app.chats.reopen().await;
+    let c = cmds::get(&rig.app, image_id).await.unwrap();
+    let reply_id = c["messages"][1]["id"].as_i64().unwrap();
+    let version = c["conversation"]["version"].as_i64().unwrap();
+    let t = rig.send(image_id, Some(reply_id), version, "history:").await;
+    let done = rig.done(&t["request"]).await;
+    assert_eq!(done["status"], "done", "{done}");
+    let built = rig.thread(image_id).await.pop().unwrap()["content"].as_str().unwrap().to_string();
+    assert!(built.contains("image:image/png:iVBORw0KGgo="), "the rebuilt tool result still has its image block: {built}");
+    rig.app.chats.close(Leaving::Quit).await;
+}

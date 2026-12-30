@@ -221,6 +221,28 @@ impl ChatStore {
         })
     }
 
+    /// Saves the opaque extra content of a tool call (for Pi: image blocks kept for rebuilding the session, while the
+    /// card's result stays plain text). It does not touch status, result, is_error or ms.
+    pub fn update_tool_call_extra(&self, reply: MessageId, seq: i64, extra: &serde_json::Value) -> Result<()> {
+        if seq < 0 {
+            return Err(Error::Invalid("a tool call field is negative"));
+        }
+        let extra = opaque_json(extra)?;
+        self.lock().write(|tx, _| {
+            if message_role(tx, reply)? != Role::Assistant {
+                return Err(Error::Invalid("tool calls belong to replies"));
+            }
+            let changed = tx.execute(
+                "UPDATE tool_calls SET extra = ?3 WHERE message_id = ?1 AND seq = ?2",
+                params![reply, seq, extra],
+            )?;
+            if changed == 0 {
+                return Err(Error::NotFound);
+            }
+            Ok(())
+        })
+    }
+
     /// Shows another version: `message` becomes the selected one among its siblings, and the conversation continues below it
     /// where the user last was. The choice is remembered.
     pub fn select_branch(&self, conversation: ConversationId, message: MessageId) -> Result<Conversation> {
