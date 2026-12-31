@@ -49,8 +49,8 @@
           <span class="chip line" id="mock-chip" hidden data-i18n="shell.demo_backend"></span>
         </div>
         <button class="btn btn-ghost sm" id="guide-open" data-action="guide-page"><svg class="icon sm" aria-hidden="true"><use href="vendor/sprite.svg#i-help"/></svg><span data-i18n="guide.label"></span></button>
-        <button class="icon-btn" id="btn-theme" data-action="theme" data-i18n-aria-label="shell.switch_theme"></button>
-        <button class="icon-btn" data-action="refresh-all" data-i18n-aria-label="shell.refresh"><svg class="icon" aria-hidden="true"><use href="vendor/sprite.svg#i-refresh"/></svg></button>
+        <button class="icon-btn" id="btn-theme" data-action="theme" data-i18n-aria-label="shell.switch_theme" data-i18n-title="shell.switch_theme"></button>
+        <button class="icon-btn" data-action="refresh-all" data-i18n-aria-label="shell.refresh" data-i18n-title="shell.refresh"><svg class="icon" aria-hidden="true"><use href="vendor/sprite.svg#i-refresh"/></svg></button>
       </div>
     </header>
     <aside id="guide" hidden aria-labelledby="guide-title"></aside>
@@ -75,16 +75,6 @@
     </main>
   </div>
 </div>
-
-<dialog id="dlg-term" aria-labelledby="term-t">
-  <div class="in">
-    <p class="t-eyebrow" data-i18n="shell.what_is_this"></p>
-    <h2 class="t-section" id="term-t"></h2>
-    <p class="t-item" id="term-short"></p>
-    <p class="t-meta" id="term-long"></p>
-    <div class="foot"><button class="btn btn-ghost" data-action="goto-help" data-i18n="shell.see_all_in_help"></button><button class="btn btn-primary" data-action="dlg-close" data-dlg="dlg-term" data-i18n="shell.got_it"></button></div>
-  </div>
-</dialog>
 
 <dialog id="dlg-update" aria-labelledby="du-t"></dialog>
 
@@ -124,6 +114,8 @@
     <div class="foot"><button class="btn btn-ghost" data-action="dlg-close" data-dlg="dlg-confirm" id="dc-cancel" data-i18n="common.cancel"></button><button class="btn btn-primary" id="dc-ok"></button></div>
   </div>
 </dialog>
+
+<dialog id="dlg-setup" aria-labelledby="h-setup"></dialog>
 
 <dialog id="dlg-big" aria-labelledby="db-t">
   <div class="in">

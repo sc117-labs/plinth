@@ -845,6 +845,39 @@ mod budget {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_same_size_corrupt_blob_is_not_reused_and_is_repaired_by_download() {
+        let srv = TestServer::start().await;
+        let good = data(3 * MIB, 46);
+        srv.put("o/r", "model.bin", good.clone());
+        let d = tempfile::tempdir().unwrap();
+        let lib = library(&d);
+        // Put the correct blob in the store first, then damage its bytes in place without changing its length.
+        let seed = d.path().join("seed.bin");
+        std::fs::write(&seed, &good).unwrap();
+        let hash = sha256_hex(&good);
+        {
+            let mut cas = lib.open_cas().unwrap();
+            let out = cas
+                .import(&seed, &plinth_core::cas::ImportOptions { copy: plinth_core::cas::CopyPolicy::forbid(), expect_sha256: None, manifest: None })
+                .unwrap();
+            assert_eq!(out.hash, hash);
+        }
+        let blob = lib.root().join("store").join("sha256").join(&hash[..2]).join(&hash);
+        let mut damaged = good.clone();
+        damaged[good.len() / 2] ^= 0xff;
+        std::fs::write(&blob, &damaged).unwrap();
+        assert_eq!(std::fs::metadata(&blob).unwrap().len(), good.len() as u64);
+
+        let dl = Downloader::new(lib.clone(), cfg(&[&srv.url]), Arc::new(NullSink)).unwrap();
+        let out = dl.download(request("o/r", "model.bin", &good)).await.unwrap();
+        assert_ne!(out.placement, DownloadPlacement::AlreadyInStore, "a corrupt same-size blob was treated as a verified hit");
+        assert_eq!(out.size, good.len() as u64);
+        assert_eq!(std::fs::read(&out.materialized).unwrap(), good);
+        assert!(lib.open_cas().unwrap().verify_blob(&hash).is_ok(), "the damaged blob was not repaired");
+        assert_eq!(std::fs::read(&blob).unwrap(), good);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn writing_past_the_budget_aborts_and_deletes_the_partial_file() {
         let srv = TestServer::start().await;
         let bytes = data(8 * MIB, 45);

@@ -8,8 +8,8 @@ the source rules, and the gaps that remain.
 ## Endpoints used
 
 All are public for public repositories; no token is needed. A saved ModelScope token is sent as
-`Authorization: Bearer` to the ModelScope origin only, never to Hugging Face, a mirror, or the CDN a
-redirect points at.
+`Authorization: Bearer` to the official ModelScope origin (`https://modelscope.cn`) only, never to Hugging Face, a
+configured mirror or custom base, or the CDN a redirect points at.
 
 | Purpose | Request | Answer shape |
 |---|---|---|

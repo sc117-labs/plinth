@@ -17,9 +17,13 @@ static TLS_PROVIDER: Once = Once::new();
 /// cross-origin redirect target get requests without credentials.
 pub const TOKEN_ORIGINS: [&str; 1] = [plinth_core::origin::OFFICIAL_ORIGIN];
 
-/// The only origin that may receive a ModelScope token by default (issue #80). A custom ModelScope base
-/// (a loopback fake server in tests) replaces it in [`HttpConfig::modelscope_token_origins`].
+/// The only origin that may receive a ModelScope token (issue #80). A configured ModelScope base or
+/// mirror never replaces it; only tests that stand in a loopback server opt in through
+/// [`HttpConfig::modelscope_token_origins`].
 pub const MODELSCOPE_TOKEN_ORIGINS: [&str; 1] = ["https://modelscope.cn"];
+
+/// How large one `paths-info` metadata answer may be before it is refused instead of read whole.
+const MAX_PATHS_INFO_BYTES: usize = 1 << 20;
 
 /// Network settings for one client.
 #[derive(Debug, Clone)]
@@ -31,11 +35,12 @@ pub struct HttpConfig {
     /// Plain `http` is accepted for loopback hosts only (tests).
     pub token_origins: Vec<String>,
     /// The ModelScope token (issue #80), kept apart from the Hugging Face one: each goes only to its own
-    /// registry's origin, so a download that falls back from one source to the other never offers the
-    /// wrong registry's credentials. `None` is the usual case — public ModelScope files need no token.
+    /// registry's official origin, so a download that falls back from one source to the other never offers
+    /// the wrong registry's credentials, and a configured mirror or custom base never sees either. `None`
+    /// is the usual case — public ModelScope files need no token.
     pub modelscope_token: Option<String>,
-    /// Origins that may receive the ModelScope token. Defaults to [`MODELSCOPE_TOKEN_ORIGINS`]; a
-    /// configured ModelScope base replaces it (the downloader derives it from the bases it was given).
+    /// Origins that may receive the ModelScope token. Defaults to [`MODELSCOPE_TOKEN_ORIGINS`]; production
+    /// code leaves it there. Only a test that stands in a loopback server adds its own origin.
     pub modelscope_token_origins: Vec<String>,
     pub connect_timeout: Duration,
     /// A transfer that receives no byte for this long counts as failed (the `hf_xet` stall case).
@@ -240,14 +245,31 @@ pub async fn lookup_file_one(cfg: &HttpConfig, ep: &str, repo: &str, revision: &
     lookup_one(&auth, &client, &no_redirect, ep, repo, revision, file).await
 }
 
+/// Read a response body in bounded chunks, refusing it as soon as it grows past `cap`. Metadata
+/// answers from a mirror are not trusted to stay small just because their Content-Length says so
+/// (or is absent).
+pub(crate) async fn read_body_capped(mut resp: reqwest::Response, cap: usize) -> std::result::Result<Vec<u8>, String> {
+    if resp.content_length().is_some_and(|n| n > cap as u64) {
+        return Err(format!("answer is larger than {cap} bytes"));
+    }
+    let mut bytes = Vec::with_capacity(resp.content_length().unwrap_or(0).min(1 << 20) as usize);
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if bytes.len().saturating_add(chunk.len()) > cap {
+            return Err(format!("answer is larger than {cap} bytes"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
 async fn lookup_one(auth: &Authorizer, client: &Client, no_redirect: &Client, ep: &str, repo: &str, revision: &str, file: &str) -> std::result::Result<RemoteFile, String> {
     // 1. paths-info
     let mut url = url_with(ep, &["api", "models", repo, "paths-info"], "").map_err(|e| e.to_string())?;
     url.path_segments_mut().expect("checked").push(revision);
     let body = serde_json::json!({ "paths": [file] });
     let first = match auth.apply(client.post(url.clone()), &url).json(&body).timeout(Duration::from_secs(15)).send().await {
-        Ok(r) if r.status().is_success() => match r.json::<Vec<PathInfo>>().await {
-            Ok(list) => list.into_iter().find(|p| p.path == file),
+        Ok(r) if r.status().is_success() => match read_body_capped(r, MAX_PATHS_INFO_BYTES).await {
+            Ok(body) => serde_json::from_slice::<Vec<PathInfo>>(&body).ok().and_then(|list| list.into_iter().find(|p| p.path == file)),
             Err(_) => None,
         },
         _ => None,

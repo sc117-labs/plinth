@@ -159,6 +159,7 @@ export const api = {
   // the run folder's log, and one alias' lifecycle. The plural prefix belongs to the definitions — `start`/`stop` above
   // are still the 0.1.7 workspace's single instance, whose command names this release must not move.
   instancesList: () => call('instances_list'),
+  instanceNew: (req) => call('instance_new', req),
   instanceLogs: (alias, lines = 0) => call('instance_logs', { alias, lines }),
   instancesStart: (alias) => call('instances_start', { alias }),
   instancesStop: (alias) => call('instances_stop', { alias }),
@@ -204,6 +205,13 @@ export const api = {
   chatsToolDecide: (req) => call('chats_tool_decide', req),
   chatsToolForget: (req) => call('chats_tool_forget', req),
   chatsUndoPiChanges: (req) => call('chats_undo_pi_changes', req),
+  // Local speech recognition for the chat composer: start waits for the pinned models on first use; audio chunks
+  // are 16 kHz mono float32; partial text arrives on asr://partial; stop returns the final second-pass text.
+  asrDictationStart: (lang) => call('asr_dictation_start', { lang }),
+  asrDictationAudio: (id, data) => call('asr_dictation_audio', { id, data }),
+  asrDictationStop: (id) => call('asr_dictation_stop', { id }),
+  asrDictationCancel: (id) => call('asr_dictation_cancel', { id }),
+  asrStatus: () => call('asr_status'),
   // The optional Pi Agent component: status, install (task progress on task://progress, cancel via download_cancel) and uninstall.
   piComponentStatus: () => call('pi_component_status'),
   piComponentInstall: () => call('pi_component_install'),

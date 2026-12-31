@@ -251,6 +251,9 @@ async fn the_modelscope_token_goes_only_to_the_modelscope_origin_and_hf_token_ne
     c.source_order = SourceOrder::ModelScopeFirst;
     c.http.modelscope_token = Some(MS_TOKEN.to_string());
     c.http.token = Some(HF_TOKEN.to_string());
+    // The loopback server stands in for the official ModelScope origin in this test; production
+    // configs never add a custom base to the token origins.
+    c.http.modelscope_token_origins = vec![ms.url.clone()];
 
     // Listing + download against ModelScope carry the ModelScope token, never the Hugging Face one.
     let plan = vec![SourceEndpoint { kind: SourceKind::ModelScope, endpoint: ms.url.clone() }];
@@ -378,4 +381,55 @@ async fn a_plan_selected_source_is_tried_first_even_when_the_settings_point_the_
     let out2 = dl2.download(r2).await.unwrap();
     assert_eq!(out2.endpoint.as_deref(), Some(hf.url.as_str()));
     assert_eq!(out2.source.as_deref(), Some("huggingface"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_configured_modelscope_base_or_mirror_never_gets_the_modelscope_token() {
+    let bytes = data(2 * MIB + 23, 61);
+    let ms = ms_server("o/r", "m.gguf", bytes.clone()).await;
+    let mut settings = plinth_runtime::Settings::default();
+    settings.source_order = SourceOrder::ModelScopeFirst;
+    settings.modelscope_endpoints = vec![ms.url.clone()];
+    settings.modelscope_token = Some(MS_TOKEN.to_string());
+    let cfg = DownloaderConfig::from_settings(&settings);
+    assert_eq!(cfg.http.modelscope_token_origins, vec!["https://modelscope.cn".to_string()]);
+    // The configured base is still used for listing and download, but without the credential.
+    let plan = cfg.source_plan();
+    let _ = lookup_file_in_sources(&cfg.http, &plan, "o/r", "main", "m.gguf").await.unwrap();
+    let d = tempfile::tempdir().unwrap();
+    let dl = Downloader::new(library(&d), cfg, Arc::new(NullSink)).unwrap();
+    let out = dl.download(request("o/r", "m.gguf", &bytes)).await.unwrap();
+    assert_eq!(out.source.as_deref(), Some("modelscope"));
+    assert!(!ms.auth_headers().is_empty(), "the base was asked");
+    assert!(ms.auth_headers().iter().all(Option::is_none), "a custom ModelScope base received the token: {:?}", ms.auth_headers());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mirror_metadata_answer_larger_than_the_cap_is_refused() {
+    // paths-info: a valid list padded past the cap must not be read whole (the HEAD fallback is then
+    // asked, because the fake server holds no such file).
+    let hf = TestServer::start().await;
+    let huge_paths = serde_json::json!(vec![serde_json::json!({
+        "path": "m.gguf",
+        "size": 5,
+        "lfs": {"oid": sha256_hex(b"hello"), "size": 5},
+        "pad": "x".repeat(2 << 20),
+    })]);
+    hf.state.metadata.lock().unwrap().insert("/api/models/o/r/paths-info/main".into(), huge_paths);
+    let http = cfg().http;
+    let err = lookup_file_in_sources(&http, &[SourceEndpoint { kind: SourceKind::HuggingFace, endpoint: hf.url.clone() }], "o/r", "main", "m.gguf").await.unwrap_err();
+    assert!(err.to_string().contains("HTTP 404"), "{err}");
+    assert!(hf.state.log.lock().unwrap().iter().any(|(p, _)| p == "/o/r/resolve/main/m.gguf"), "the oversized metadata answer was not used; HEAD fallback was asked");
+
+    // ModelScope listing: a valid envelope padded past the cap is refused as a whole instead of parsed.
+    let ms = TestServer::start().await;
+    let huge_listing = serde_json::json!({
+        "Code": 200,
+        "Success": true,
+        "Data": {"Files": [{"Path": "m.gguf", "Type": "blob", "Size": 5, "Sha256": sha256_hex(b"hello")}]},
+        "Pad": "x".repeat(9 << 20),
+    });
+    ms.state.metadata.lock().unwrap().insert("/api/v1/models/o/r/repo/files?Revision=master&Recursive=true".into(), huge_listing);
+    let err = modelscope_list_files(&http, &ms.url, "o/r", "main").await.unwrap_err();
+    assert!(err.contains("larger than"), "{err}");
 }

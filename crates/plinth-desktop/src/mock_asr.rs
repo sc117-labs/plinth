@@ -17,10 +17,16 @@ fn active() -> &'static Mutex<std::collections::HashMap<String, u64>> {
 }
 
 #[tauri::command]
-pub async fn asr_dictation_start() -> R<Value> {
+pub async fn asr_dictation_start(req: Value) -> R<Value> {
+    let raw = req["lang"].as_str().unwrap_or("zh");
+    let lang = if raw.starts_with("en") { "en" } else { "zh" };
     let id = format!("asr-mock-{}", seq());
     active().lock().unwrap_or_else(|p| p.into_inner()).insert(id.clone(), 0);
-    Ok(json!({ "id": id }))
+    let total = plinth_asr::packs::REQUIRED_TOTAL_BYTES;
+    Ok(json!({
+        "id": id, "ready": true, "lang": lang, "total_bytes": total,
+        "prep": { "state": "ready", "done_bytes": total, "total_bytes": total }
+    }))
 }
 
 #[tauri::command]
@@ -57,5 +63,8 @@ pub async fn asr_dictation_cancel(req: Value) -> R<Value> {
 
 #[tauri::command]
 pub fn asr_status() -> Value {
-    json!({ "ready": true, "languages": ["zh", "en"], "packs": ["mock"] })
+    json!({
+        "ready": true, "languages": ["zh", "en"], "packs": ["mock"],
+        "total_bytes": plinth_asr::packs::REQUIRED_TOTAL_BYTES
+    })
 }

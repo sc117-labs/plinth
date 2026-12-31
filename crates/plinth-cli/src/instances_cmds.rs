@@ -34,11 +34,11 @@ use clap::{Args, Subcommand};
 use plinth_core::msg::{Code, Coded};
 use plinth_engines::instances::gateway_lock::{self, GatewayHolder, Probe};
 use plinth_engines::instances::{
-    choose_installed_build, migrate_default, validate_alias, AutoLoad, EngineRef, Instance, InstanceStore, KeepWarm, LaunchParams, ModelRef, MigrationOutcome,
+    choose_installed_build, from_model, migrate_default, validate_alias, AutoLoad, EngineRef, FromModel, FromModelError, Instance, InstanceStore, KeepWarm, LaunchParams, MigrationOutcome,
 };
 use plinth_engines::library::Library;
-use plinth_engines::manage::{self, ManageError};
-use plinth_engines::{engine_build, model_digest, supervisor, EngineId};
+use plinth_engines::manage::ManageError;
+use plinth_engines::{engine_build, supervisor, EngineId};
 use plinth_runtime::local_peer::PeerError;
 use serde_json::{json, Value};
 
@@ -982,48 +982,9 @@ fn create(a: CreateArgs) -> Res<u8> {
 /// parameters keep the record's own defaults where a flag says nothing.
 fn definition_from_model(lib: &Library, a: &CreateArgs) -> Res<Instance> {
     let wanted = a.model.clone().unwrap_or_default();
-    let wanted = wanted.trim().replace('\\', "/");
-    let row = manage::list_library_models(lib).into_iter().find(|m| m.id == wanted);
-    let Some(row) = row else {
-        let message = format!("no model {wanted:?} in the library {}: `plinth models list` names the ones it holds", lib.root().join("models").display());
-        return Err(refusal(Coded::new(Code::ModelNotFound).with("id", wanted.clone()).with("known", json!([])), message, exit::MISSING));
-    };
-    let path = manage::resolve_model(lib, &row.id).map_err(manage_err)?;
     let engine_id: EngineId = match &a.engine {
         Some(e) => e.parse().map_err(out::usage)?,
         None => EngineId::LlamaCpp,
-    };
-    // Section 7: `create` validates that a build is present. A record that names no build could
-    // never start (section 9), and section 1.2's all-null triple is what the *migration* writes when
-    // it finds none — not something a person asked for here. Without `--build` the **active** build
-    // is pinned (installed_builds puts it first): a new instance follows the person's current choice
-    // instead of the newest folder. With `--follow-active` the record keeps following it instead.
-    let installed = engine_build::installed_builds(lib, engine_id);
-    let Some(active_or_first) = installed.first().cloned() else {
-        let message = format!(
-            "this library has no {} build installed, so nothing could start the instance: install one with `plinth engine install` (or pass --engine with an engine that is installed)",
-            engine_id.label()
-        );
-        return Err(refusal(Coded::new(Code::NoBuild).with("engine", engine_id.label()), message, exit::CHECK_FAILED));
-    };
-    let engine_ref = if a.follow_active {
-        EngineRef::follow_active(engine_id)
-    } else {
-        match &a.build {
-            Some(word) => {
-                let build = choose_installed_build(lib, engine_id, word).map_err(|detail| {
-                    refusal(
-                        Coded::new(Code::InstanceInvalid).with("detail", detail.clone()),
-                        detail,
-                        exit::CHECK_FAILED,
-                    )
-                })?;
-                EngineRef::from_build(&build, lib)
-            }
-            // `installed_builds` puts the active build first: an implicit choice is the person's
-            // current active build, not whichever folder is newest.
-            None => EngineRef::from_build(&active_or_first, lib),
-        }
     };
     let mut launch = LaunchParams::default();
     if let Some(p) = &a.preset {
@@ -1053,16 +1014,33 @@ fn definition_from_model(lib: &Library, a: &CreateArgs) -> Res<Instance> {
     if !tuning.is_empty() {
         launch.tuning = Some(serde_json::to_value(&tuning).map_err(|e| out::usage(format!("the tuning of this instance cannot be written: {e}")))?);
     }
-    let model = ModelRef {
-        // The digest record when it already knows the file; else none, and the first start hashes it
-        // (section 1.3: `null` means "not hashed yet", never a guessed hash).
-        sha256: model_digest::known(lib, &path),
-        library_id: row.id,
-        name: row.name,
-        size_bytes: row.size_bytes,
-        shards: row.shards,
+    let spec = FromModel {
+        alias: &a.alias,
+        model_alias: a.model_alias.clone(),
+        model_id: &wanted,
+        engine: engine_id,
+        build: a.build.as_deref(),
+        follow_active: a.follow_active,
+        launch,
     };
-    let mut def = Instance::new(a.alias.trim(), a.model_alias.clone(), engine_ref, model, launch);
+    // The record itself is built by the rules the app's new model setup shares (`instances::from_model`).
+    let mut def = from_model(lib, spec).map_err(|e| -> Box<dyn std::error::Error> {
+        match e {
+            FromModelError::UnknownModel(id) => {
+                let message = format!("no model {id:?} in the library {}: `plinth models list` names the ones it holds", lib.root().join("models").display());
+                refusal(Coded::new(Code::ModelNotFound).with("id", id).with("known", json!([])), message, exit::MISSING)
+            }
+            FromModelError::Model(e) => manage_err(e),
+            FromModelError::NoBuild(engine) => {
+                let message = format!(
+                    "this library has no {} build installed, so nothing could start the instance: install one with `plinth engine install` (or pass --engine with an engine that is installed)",
+                    engine.label()
+                );
+                refusal(Coded::new(Code::NoBuild).with("engine", engine.label()), message, exit::CHECK_FAILED)
+            }
+            FromModelError::Build(detail) => refusal(Coded::new(Code::InstanceInvalid).with("detail", detail.clone()), detail, exit::CHECK_FAILED),
+        }
+    })?;
     def.auto_load = match a.autoload.as_deref() {
         None => AutoLoad::Deny,
         Some("allow") => AutoLoad::Allow,

@@ -25,8 +25,9 @@
 //!   `X-Linked-Etag: <sha256>` (and no content length), which is the fallback digest source when the
 //!   listing could not be read.
 //! * Token: public files need none. A token, when the person saved one, is sent as
-//!   `Authorization: Bearer <token>` to the ModelScope origin only (like the Hugging Face token, never
-//!   to a redirect target or the CDN), for the listing and the resolve request.
+//!   `Authorization: Bearer <token>` to the official ModelScope origin only (like the Hugging Face token,
+//!   never to a configured mirror or custom base, a redirect target or the CDN), for the listing and the
+//!   resolve request.
 //!
 //! This module is the one place that knows those shapes. [`Source`]'s `lookup` lists one file (size and
 //! digest) and `url_for` builds its download address; `remote.rs` keeps the Hugging Face `paths-info`
@@ -40,12 +41,15 @@ use std::time::Duration;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 
-use crate::download::remote::{build_client, no_redirect_client, redact_url_shape, url_with, Authorizer, HttpConfig, RemoteFile};
+use crate::download::remote::{build_client, no_redirect_client, read_body_capped, redact_url_shape, url_with, Authorizer, HttpConfig, RemoteFile};
 use crate::error::{Error, Result};
 
-/// The official ModelScope origin: the only one that may receive a ModelScope token, and the base a
+/// The official ModelScope origin: the only origin that may receive a ModelScope token, and the base a
 /// `modelscope` source uses unless the person configured another.
 pub const MODELSCOPE_ORIGIN: &str = "https://modelscope.cn";
+
+/// How large one ModelScope `repo/files` answer may be before it is refused instead of read whole.
+const MAX_LISTING_BYTES: usize = 8 << 20;
 /// Where ModelScope sources point by default (`models`/`modelscope` endpoint list in settings).
 pub const DEFAULT_MODELSCOPE_ENDPOINTS: [&str; 1] = [MODELSCOPE_ORIGIN];
 
@@ -263,19 +267,6 @@ pub struct SourceFile {
     pub sha256: Option<String>,
 }
 
-/// An `HttpConfig` whose ModelScope-token origins include `endpoint` itself. The downloader derives
-/// this from its configured bases; a standalone listing/lookup caller (the CLI, a test) gets it here,
-/// so a token set beside a custom base — a loopback fake server — is allowed there and nowhere else.
-/// The official origin stays allowed too: the default base is allowed either way.
-fn cfg_for_ms_endpoint(cfg: &HttpConfig, endpoint: &str) -> HttpConfig {
-    let mut out = cfg.clone();
-    let base = endpoint.trim_end_matches('/').to_string();
-    if !out.modelscope_token_origins.iter().any(|o| o == &base) {
-        out.modelscope_token_origins.push(base);
-    }
-    out
-}
-
 /// The files of one ModelScope repository at one revision: size and SHA-256 per file. This is the real
 /// listing endpoint (`repo/files`); the digest it carries is the content SHA-256 for every blob.
 pub async fn modelscope_list_files(
@@ -284,7 +275,6 @@ pub async fn modelscope_list_files(
     repo: &str,
     revision: &str,
 ) -> std::result::Result<Vec<SourceFile>, String> {
-    let cfg = &cfg_for_ms_endpoint(cfg, endpoint);
     let client = build_client(cfg).map_err(|e| e.to_string())?;
     let auth = Authorizer::new_ms(cfg).map_err(|e| e.to_string())?;
     let rev = modelscope_list_revision(revision);
@@ -297,8 +287,8 @@ pub async fn modelscope_list_files(
         .await
         .map_err(|e| e.to_string())?;
     let status = resp.status().as_u16();
-    let text = resp.text().await.map_err(|e| e.to_string())?;
-    let env: MsEnvelope = serde_json::from_str(&text).map_err(|_| format!("HTTP {status} from {}", redact_url_shape(endpoint)))?;
+    let body = read_body_capped(resp, MAX_LISTING_BYTES).await?;
+    let env: MsEnvelope = serde_json::from_slice(&body).map_err(|_| format!("HTTP {status} from {}", redact_url_shape(endpoint)))?;
     if status != 200 || !env.success || env.code != 200 {
         let detail = env.message.trim();
         let shown = if detail.is_empty() { String::new() } else { format!(": {detail}") };
@@ -337,7 +327,6 @@ pub async fn modelscope_lookup_file(
     // Fallback: HEAD on the resolve address, without following the redirect. The 302 itself carries
     // X-Linked-Etag (the SHA-256) but no length; a 200 answer (a small, non-LFS-linked file) carries
     // Content-Length. Either way nothing is downloaded.
-    let cfg = &cfg_for_ms_endpoint(cfg, endpoint);
     let no_redirect = no_redirect_client(cfg).map_err(|e| e.to_string())?;
     let auth = Authorizer::new_ms(cfg).map_err(|e| e.to_string())?;
     let url = modelscope_resolve_url(endpoint, repo, revision, file).map_err(|e| e.to_string())?;

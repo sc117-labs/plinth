@@ -198,15 +198,15 @@ test('the new Pi search copy exists in both languages and the old no-search word
   const en = JSON.parse(readFileSync(new URL('../ui/i18n/en.json', import.meta.url), 'utf8'));
   const zh = JSON.parse(readFileSync(new URL('../ui/i18n/zh-CN.json', import.meta.url), 'utf8'));
   assert.deepEqual(Object.keys(en).sort(), Object.keys(zh).sort());
-  for (const key of ['chats.pi_search_remember_note', 'chats.pi_tools_read_only_desc', 'chats.pi_tools_full_desc', 'chats.pi_tools_off_desc']) {
-    for (const cat of [en, zh]) assert.ok(typeof cat[key] === 'string' && cat[key].length > 10, key);
+  for (const key of ['chats.pi_search_remember_note', 'chats.pi_rule_search', 'chats.pi_rule_full', 'chats.pi_rule_off', 'chats.pi_tools_off_desc']) {
+    for (const cat of [en, zh]) assert.ok(typeof cat[key] === 'string' && cat[key].length > 6, key);
   }
   assert.equal(en['chats.pi_no_tools'], undefined);
-  assert.match(en['chats.pi_tools_read_only_desc'], /web search/i);
-  assert.match(zh['chats.pi_tools_read_only_desc'], /联网搜索/);
+  assert.match(en['chats.pi_rule_search'], /web search/i);
+  assert.match(zh['chats.pi_rule_search'], /联网搜索/);
   assert.match(en['chats.pi_search_remember_note'], /search service/);
   assert.match(zh['chats.pi_search_remember_note'], /搜索服务/);
-  assert.match(en['chats.pi_tools_full_desc'], /without asking/i);
-  assert.match(zh['chats.pi_tools_full_desc'], /不弹确认框/);
+  assert.match(en['chats.pi_perm_full_desc'], /without asking/i);
+  assert.match(zh['chats.pi_perm_full_desc'], /不再问你/);
   assert.equal(en['chats.pi_search_remember_note'].includes('。'), false);
 });

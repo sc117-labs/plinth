@@ -423,7 +423,7 @@ test('routing off: the unified address is not drawn as a route to the aliases, a
   const banner = out.match(/<div class="ins-routing"[^>]*>([\s\S]*?)<\/div>/)?.[1] || '';
   assert.ok(banner.includes(esc(t('instances.routing_off'))), 'the sentence is in the one banner');
   assert.ok(banner.includes(esc(t('instances.routing_off_hint', { alias: '<alias>' }))), 'with its hint');
-  assert.doesNotMatch(banner, /<button|<a |data-action/, 'link-free: nothing to click asks the person to act');
+  assert.doesNotMatch(banner.replace(/<button[^>]*popovertarget="info-card"[\s\S]*?<\/button>/g, ''), /<button|<a |data-action/, 'link-free: nothing to click asks the person to act');
   // the address says what it does not route, and no alias chip sits beside it
   assert.ok(out.includes(esc(t('instances.api_note_off')), out), 'the unified address serves the workspace model');
   assert.doesNotMatch(out, /ins-alias-chip mono/, 'the aliases are not drawn as answering on that address');

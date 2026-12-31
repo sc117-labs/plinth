@@ -43,6 +43,7 @@ beforeEach(async () => {
   await settle();
 });
 
+const panel = () => $('#chat-part-pi-panel');
 const part = () => $('#chat-part-pi');
 const savedSettings = () => h.calls('chats_set_settings').at(-1);
 const readyPi = async (settings = {}) => {
@@ -52,7 +53,7 @@ const readyPi = async (settings = {}) => {
   await settle();
   return c;
 };
-const radio = (value) => part().querySelector(`[data-pi-permission="${value}"]`);
+const radio = (value) => panel().querySelector(`[data-pi-permission="${value}"]`);
 const choose = async (value) => {
   const input = radio(value);
   assert.ok(input, `permission radio ${value}`);
@@ -76,7 +77,7 @@ test('default is ask, selecting full access first shows the warning dialog with 
   assert.ok(dlg && dlg.innerHTML.includes('pi-full-confirm'), 'the full-access explanation dialog opened');
   const text = dlg.textContent;
   assert.match(text, /Turn on full access/i);
-  assert.match(text, /Modify or delete any file/i);
+  assert.match(text, /Change or delete any file/i);
   assert.match(text, /Run any command/i);
   assert.match(text, /network/i);
   assert.match(text, /not a sandbox/i);
@@ -99,7 +100,7 @@ test('default is ask, selecting full access first shows the warning dialog with 
   await choose('full');
   const zhDlg = document.querySelector('#dlg-pi-full');
   assert.ok(zhDlg && zhDlg.textContent.includes('启用完全访问'));
-  assert.match(zhDlg.textContent, /修改或删除/);
+  assert.match(zhDlg.textContent, /改、删任何文件/);
   assert.match(zhDlg.textContent, /运行任何命令/);
   assert.match(zhDlg.textContent, /访问网络|联网/);
   assert.match(zhDlg.textContent, /这不是沙箱/);
@@ -126,7 +127,7 @@ test('default is ask, selecting full access first shows the warning dialog with 
   assert.deepEqual(patches.at(-1), { pi_full_default: true, pi_full_ack: true });
   assert.equal(S.settings.pi_full_default, true);
   assert.equal(radio('full').checked, true);
-  assert.equal(part().querySelector('#chat-pi-full-default').checked, true, 'the same permission settings show the opt-in can be cancelled');
+  assert.equal(panel().querySelector('#chat-pi-full-default').checked, true, 'the same permission settings show the opt-in can be cancelled');
   const badge = $('#chat-part-dest .chat-full-badge');
   assert.ok(badge, 'the persistent full-access badge is near the composer');
   assert.match(badge.textContent, /Full access/i);
@@ -140,7 +141,7 @@ test('switching back from full is immediate, the opt-in can be cancelled in the 
   chats.changed();
   await settle();
   assert.ok($('#chat-part-dest .chat-full-badge'), 'full access badge shown near the composer');
-  assert.equal(part().querySelector('#chat-pi-full-default').checked, true);
+  assert.equal(panel().querySelector('#chat-pi-full-default').checked, true);
 
   // Badge click returns to ask immediately and removes the badge.
   await act('pi-full-exit');
@@ -151,7 +152,7 @@ test('switching back from full is immediate, the opt-in can be cancelled in the 
   assert.equal(radio('ask').checked, true);
 
   // Opt-in can be cancelled in the same permission settings; new blank conversations then default to ask.
-  const box = part().querySelector('#chat-pi-full-default');
+  const box = panel().querySelector('#chat-pi-full-default');
   assert.ok(box, 'the permission settings carry the new-conversation checkbox');
   box.checked = false;
   chat.onChange({ target: box });
@@ -159,10 +160,10 @@ test('switching back from full is immediate, the opt-in can be cancelled in the 
   await settle();
   assert.deepEqual(patches.at(-1), { pi_full_default: false });
   assert.equal(S.settings.pi_full_default, false);
-  assert.equal(part().querySelector('#chat-pi-full-default').checked, false);
+  assert.equal(panel().querySelector('#chat-pi-full-default').checked, false);
   assert.equal(pi.permissionOf(chats.blank()), 'ask');
   // Turning it on again without a warning (already acknowledged) is visible on blank conversations.
-  const box2 = part().querySelector('#chat-pi-full-default');
+  const box2 = panel().querySelector('#chat-pi-full-default');
   box2.checked = true;
   chat.onChange({ target: box2 });
   await settle();
@@ -192,7 +193,7 @@ test('switching back from full is immediate, the opt-in can be cancelled in the 
 
 test('ticking the new-conversation option opens the warning and unchecking it there keeps the default off', async () => {
   const c = await readyPi();
-  const box = part().querySelector('#chat-pi-full-default');
+  const box = panel().querySelector('#chat-pi-full-default');
   assert.ok(box);
   box.checked = true;
   chat.onChange({ target: box });
@@ -207,7 +208,7 @@ test('ticking the new-conversation option opens the warning and unchecking it th
   assert.deepEqual(patches.at(-1), { pi_full_default: false, pi_full_ack: true });
   assert.equal(S.settings.pi_full_default, false, 'the unchecked value in the dialog is honoured');
   assert.equal(fake.conversations.get(c.id).settings.pi_permission, undefined, 'current conversation stays on ask');
-  assert.equal(part().querySelector('#chat-pi-full-default').checked, false);
+  assert.equal(panel().querySelector('#chat-pi-full-default').checked, false);
   assert.equal(pi.permissionOf(chats.blank()), 'ask');
 });
 
@@ -234,8 +235,8 @@ test('a new Pi conversation keeps the resolved full-access default and badge dur
 
 test('every full-access bilingual string exists, names the risk and never claims full access is a sandbox', () => {
   const keys = [
-    'chats.pi_perm_full', 'chats.pi_perm_full_desc', 'chats.pi_tools_full_desc', 'chats.pi_full_default',
-    'chats.pi_full_default_note', 'chats.pi_full_dialog_title', 'chats.pi_full_dialog_intro',
+    'chats.pi_perm_full', 'chats.pi_perm_full_desc', 'chats.pi_rule_full', 'chats.pi_full_default',
+    'chats.pi_full_risk', 'chats.pi_rule_sandbox', 'chats.pi_full_dialog_title', 'chats.pi_full_dialog_intro',
     'chats.pi_full_point_files', 'chats.pi_full_point_commands', 'chats.pi_full_point_not_sandbox',
     'chats.pi_full_point_undo', 'chats.pi_full_point_injection', 'chats.pi_full_confirm',
     'chats.pi_full_default_confirm', 'chats.pi_full_badge_title', 'chats.pi_full_badge_switch',
@@ -250,8 +251,9 @@ test('every full-access bilingual string exists, names the risk and never claims
   }
   i18n.setLanguage('en');
   assert.match(i18n.t('chats.pi_perm_full'), /Full access/);
-  assert.match(i18n.t('chats.pi_perm_full_desc'), /not a sandbox/i);
-  assert.match(i18n.t('chats.pi_tools_full_desc'), /without asking/i);
+  assert.match(i18n.t('chats.pi_rule_sandbox'), /not a sandbox/i);
+  assert.match(i18n.t('chats.pi_full_risk'), /cannot be undone/i);
+  assert.match(i18n.t('chats.pi_perm_full_desc'), /without asking/i);
   assert.match(i18n.t('chats.pi_full_point_files'), /outside the working folder/i);
   assert.match(i18n.t('chats.pi_full_point_commands'), /network/i);
   assert.match(i18n.t('chats.pi_full_point_not_sandbox'), /not a sandbox/i);
@@ -259,7 +261,7 @@ test('every full-access bilingual string exists, names the risk and never claims
   assert.match(i18n.t('chats.pi_full_point_injection'), /repository/i);
   i18n.setLanguage('zh-CN');
   assert.match(i18n.t('chats.pi_perm_full'), /完全访问/);
-  assert.match(i18n.t('chats.pi_perm_full_desc'), /这不是沙箱/);
+  assert.match(i18n.t('chats.pi_rule_sandbox'), /这不是沙箱/);
   assert.match(i18n.t('chats.pi_full_point_files'), /工作目录以外/);
   assert.match(i18n.t('chats.pi_full_point_commands'), /访问网络|联网/);
   assert.match(i18n.t('chats.pi_full_point_not_sandbox'), /这不是沙箱/);

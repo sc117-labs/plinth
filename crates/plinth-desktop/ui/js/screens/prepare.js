@@ -1,5 +1,5 @@
 // Prepare: check, download or reuse, convert, launch. Also exports the run view the tutorial reuses.
-import { $, esc, ico, toast, bad, go, fmtGb, fmtRate, fmtEta, gb, verdictBadge, hint, errorBlock, applyVars, patchBar, patchText, confirmBig, confirmDialog, copyText, ENGINE_NAME, quantLabel, mediaLabel, driveLetter, appControlNotice } from '../util.js';
+import { $, esc, ico, toast, bad, go, fmtGb, fmtRate, fmtEta, gb, verdictBadge, hint, errorBlock, applyVars, patchBar, patchText, confirmBig, confirmDialog, copyText, ENGINE_NAME, quantLabel, mediaLabel, driveLetter, appControlNotice, msgHtml } from '../util.js';
 import { spacePanel, spaceRows } from '../prepare-space.js';
 import { phaseOf, transferView, fmtBps, fmtBytes } from '../downloadphase.js';
 import { downloadLinks, huggingFaceLinks, linksText, planFileSource, planFirstSource, planSource } from '../links.js';
@@ -244,7 +244,7 @@ export function multimodalHtml(plan, withOffer = false) {
 /** Coded notices of the plan (a GGUF on Basalt is a compatibility route): shown with the engine choice and on the approval card. */
 export function noticesHtml(plan) {
   const list = plan?.q4?.notices || [];
-  return list.map((n) => `<div class="notice">${ico('warning')}<span>${esc(msgText(n))}</span></div>`).join('');
+  return list.map((n) => `<div class="notice">${ico('warning')}<span>${msgHtml(n)}</span></div>`).join('');
 }
 
 /** The SC117 native Basalt pack, offered as its own model next to a GGUF (never in its place): its relation to the selected file,
@@ -271,7 +271,7 @@ function nativePackBlock(plan) {
     <p class="t-meta">${speed}</p>
     <p class="t-meta">${status}</p>
     <p class="t-meta">${th('prepare.basalt_native_requires', { requires: np.requires || '' })}</p>
-    ${refused ? `<p class="t-meta">${esc(msgText(refused))}</p>` : action}</div></div>`;
+    ${refused ? `<p class="t-meta">${msgHtml(refused)}</p>` : action}</div></div>`;
 }
 
 /** The explicit PLE table choice of a Strata GGUF launch (item 429): choosing is explicit, cancelling changes
@@ -360,9 +360,9 @@ export function planHtml(plan) {
   ${plan.q4?.steps_detail?.length ? `<ul class="items">${plan.q4.steps_detail.map((s) => `<li>${ico('info', true)}<span class="t-meta">${esc(s)}</span></li>`).join('')}</ul>` : ''}
   ${multimodalHtml(plan)}
   ${noticesHtml(plan)}
-  ${plan.q4?.warnings?.length ? `<div class="notice">${ico('warning')}<span>${esc(msgText(plan.q4.warnings[0]))}</span></div>` : ''}
+  ${plan.q4?.warnings?.length ? `<div class="notice">${ico('warning')}<span>${msgHtml(plan.q4.warnings[0])}</span></div>` : ''}
   ${plan.confirm?.required ? `<div class="notice">${ico('lock')}<span>${t('prepare.this_step_is_large_youll')}</span></div>` : ''}
-  ${shownProblems.length ? `<div class="notice">${ico('warning')}<div class="grow"><p class="t-item">${esc(msgText(shownProblems[0]))}</p><div class="chips">${['qeng_ninfer_missing', 'qeng_kvmem_missing'].includes(shownProblems[0]?.code) ? `<button class="btn btn-primary sm" data-action="choose-engine">${ico('cpu', true)}${t('act.go_engines')}</button>` : `<button class="btn btn-primary sm" data-action="prep-focus-loc">${t('prepare.change_location')}</button><button class="btn btn-outline sm" data-action="goto" data-to="models/find">${t('prepare.choose_smaller_file')}</button>`}</div></div></div>` : ''}`;
+  ${shownProblems.length ? `<div class="notice">${ico('warning')}<div class="grow"><p class="t-item">${msgHtml(shownProblems[0])}</p><div class="chips">${['qeng_ninfer_missing', 'qeng_kvmem_missing'].includes(shownProblems[0]?.code) ? `<button class="btn btn-primary sm" data-action="choose-engine">${ico('cpu', true)}${t('act.go_engines')}</button>` : `<button class="btn btn-primary sm" data-action="prep-focus-loc">${t('prepare.change_location')}</button><button class="btn btn-outline sm" data-action="goto" data-to="models/find">${t('prepare.choose_smaller_file')}</button>`}</div></div></div>` : ''}`;
 }
 
 export function volumeOptions(sel) {

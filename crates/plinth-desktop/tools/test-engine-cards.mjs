@@ -103,7 +103,7 @@ function setup() {
 }
 
 /** The card markup with the disclosures taken out: what a person sees without opening Details. */
-const visiblePart = (html) => html.replace(/<details[\s\S]*?<\/details>/g, '');
+const visiblePart = (html) => html.replace(/<template>[\s\S]*?<\/template>/g, '');
 /** One engine card from the rendered list, so a test never mistakes the current-engine hero's button for the card's. */
 const cardOf = (html, id) => {
   const at = html.indexOf(`data-eng="${id}"`);
@@ -127,7 +127,7 @@ test('one card per engine: the name, state and one summary line; the note and th
   assert.ok(html.includes(t('msg.engine_note_strata')), 'the note is in the disclosure');
   assert.ok(html.includes(t('msg.engine_choice_unlisted', { engine: 'PolyStrata' })), 'the reason is in the disclosure');
   assert.ok(html.includes('NVIDIA runtime libraries'), 'the packages are in the disclosure');
-  assert.ok(html.includes(`<summary class="t-meta">${t('hub.details')}</summary>`), 'the disclosure says Details in the current language');
+  assert.ok(html.includes(`title="Strata · ${t('hub.details')}"`), 'the info button is named Details in the current language');
   assert.ok(visiblePart(html).includes(t('studio.engine_recommended')), 'the first engine is marked recommended');
 });
 
@@ -153,7 +153,7 @@ test('llama.cpp not installed shows one bilingual guide on the card (not repeate
     assert.match(guide, /GGUF/, `${language}: guide names the model kind`);
     assert.ok(visible.includes(guide), `${language}: guide is visible on the card without opening Details`);
     assert.equal(card.split(guide).length - 1, 1, `${language}: the guide appears once on the card, never repeated inside Details`);
-    const detail = card.split('<div class="eng-detail">')[1] || '';
+    const detail = card.match(/<template>[\s\S]*?<\/template>/)?.[0] || '';
     assert.ok(!detail.includes(guide), `${language}: the Details disclosure carries no second copy of the guide`);
     assert.match(visible, /<button[^>]*data-action="goto" data-to="prepare"/, `${language}: a current llama.cpp model offers Prepare`);
     assert.ok(visible.includes(t('engines.pointer.open_prepare')), `${language}: the Prepare button is labelled`);
@@ -262,12 +262,12 @@ test('the summaries stay one-liners in both languages; the notes keep the verifi
     }
   }
   // Conversion space separates the final pack from the temporary peak; the SC117 UD-Q4_K_XL + MTP numbers stay conditioned.
-  assert.match(zh['msg.engine_note_basalt'], /SC117 UD-Q4_K_XL 文件集（含 MTP，默认 down 专家设置）/);
-  assert.match(zh['msg.engine_note_basalt'], /最终包约 38\.7 GB/);
-  assert.match(zh['msg.engine_note_basalt'], /写入峰值约 47\.3 GB（含约 8\.6 GB 临时文件/);
-  assert.match(en['msg.engine_note_basalt'], /SC117 UD-Q4_K_XL file set with MTP and the default down-expert setting/);
-  assert.match(en['msg.engine_note_basalt'], /final pack is about 38\.7 GB/);
-  assert.match(en['msg.engine_note_basalt'], /writes peak at about 47\.3 GB including about 8\.6 GB of temporary files/);
+  assert.match(zh['msg.engine_note_basalt'], /SC117 UD-Q4_K_XL（含 MTP）/);
+  assert.match(zh['msg.engine_note_basalt'], /包约 38\.7 GB/);
+  assert.match(zh['msg.engine_note_basalt'], /写入峰值约 47\.3 GB（临时 8\.6 GB）/);
+  assert.match(en['msg.engine_note_basalt'], /SC117 UD-Q4_K_XL with MTP/);
+  assert.match(en['msg.engine_note_basalt'], /about 38\.7 GB/);
+  assert.match(en['msg.engine_note_basalt'], /47\.3 GB at peak \(8\.6 GB temporary\)/);
   assert.doesNotMatch(zh['msg.engine_note_basalt'] + en['msg.engine_note_basalt'], /about 37 GB|37 GB/, 'the old single 37 GB conversion size is gone');
   // The stale-pack message points at checking the plan and estimated write amount before confirming; it must not
   // promise a separate final/temporary breakdown on Prepare, imply automatic conversion or fallback, or call the total

@@ -300,6 +300,7 @@ pub fn run() {
             // owns `instance_start` and `instance_stop`, and a Tauri command name is one global string.
             cmds::instances_list,
             cmds::instance_create,
+            cmds::instance_new,
             cmds::instance_remove,
             cmds::instances_start,
             cmds::instances_stop,

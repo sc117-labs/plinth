@@ -1,13 +1,13 @@
 // Engines: the programs that run model files — install state, the engine chosen for the current model,
 // update notes, extra engine folders and found builds. Studio keeps only the running state; this page owns engine management.
-import { $, esc, ico, toast, bad, fmtGb, hint, ENGINE_NAME, ENGINE_BADGE, ENGINE_ICON, errorBlock, applyVars, patchBar, patchText, confirmBig, appControlNotice } from '../util.js';
+import { $, esc, ico, toast, bad, fmtGb, hint, ENGINE_NAME, ENGINE_BADGE, ENGINE_ICON, errorBlock, applyVars, patchBar, patchText, confirmBig, appControlNotice, infoButton, infoLine } from '../util.js';
 import { S, selectedCard, setCurrent, instanceBusy, notify, refresh, parseBuilds, buildRoles } from '../store.js';
 import { engUpdActions, engUpdCard, paintEngUpd, smokeHtml } from '../engupd.js';
 import { foundTestView } from '../foundtest.js';
 import * as official from '../official.js';
 import * as customPreview from '../custom-engine-preview.js';
 import { api } from '../api.js';
-import { H, buildText, foldMore } from '../hub.js';
+import { H, buildText } from '../hub.js';
 import { flip } from '../motion.js';
 import { t, th, ta, raw, msgText, hasKey, sentences } from '../i18n.js';
 
@@ -122,13 +122,13 @@ function engineRows() {
           ${o?.fallback ? `<span class="badge mist">${t('studio.engine_fallback')}</span>` : ''}
           ${!compatible ? `<span class="badge mist">${t('engines.not_for_this_model_short')}</span>` : ''}
           <span class="badge ${e.support?.level === 'unsupported' ? 'rose' : e.installed ? 'sage' : 'mist'}">${ico(e.support?.level === 'unsupported' ? 'warning' : e.installed ? 'check' : 'download', true)}${e.support?.level === 'unsupported' ? t('engines.unverified') : e.installed ? t('studio.installed') : t('studio.not_installed')}</span>
+          ${detail ? infoButton(`${displayName} · ${t('hub.details')}`, `<div class="eng-detail">${detail}</div>`) : ''}
         </span>
       </span>
       ${busy ? '' : canInstall ? `<span class="eng-install">${plan ? `<span class="eng-plan-line">${plan}</span><span class="t-meta eng-unpacked-note">${esc(t('prepare.engine_install_unpacked_note'))}</span>` : ''}<button class="btn btn-outline sm" type="button" data-action="eng-install" data-eng="${id}" ${installing ? 'aria-disabled="true"' : ''}>${ico('download', true)}${t('studio.install')}</button></span>` : ''}
       ${llamaGuide ? `<div class="notice eng-llama-guide">${ico('info')}<div class="grow"><p class="t-meta">${t('engines.llama_guide')}</p></div>${llamaOnCurrent ? `<button class="btn btn-outline sm" type="button" data-action="goto" data-to="prepare">${ico('prepare', true)}${t('engines.pointer.open_prepare')}</button>` : `<button class="btn btn-outline sm" type="button" data-action="choose-file">${ico('discover', true)}${t('common.choose_a_model')}</button>`}</div>` : ''}
       ${busy ? installProgress(e) : ''}
       ${warning}
-      ${detail ? `<details class="eng-more" data-keep="eng-${id}"${H.open.has(`keep:eng-${id}`) ? ' open' : ''}><summary class="t-meta">${t('hub.details')}</summary><div class="eng-detail">${detail}</div></details>` : ''}
     </div>`;
   }).join('') + engineInstallError();
 }
@@ -263,13 +263,8 @@ function installedBuildsCard() {
     </div>`;
   }).join('');
   return `<section class="card span-all" id="sec-enginstalled" aria-labelledby="h-enginstalled">
-    <header><h2 class="t-card" id="h-enginstalled">${t('engines.installed_builds_title')}</h2><span class="t-meta">${t('engines.installed_builds_readonly')}</span></header>
+    <header><div class="title-info"><h2 class="t-card" id="h-enginstalled">${t('engines.installed_builds_title')}</h2>${infoButton(`${t('engines.installed_builds_title')} · ${t('hub.details')}`, `<div class="eng-installed-guidance">${infoLine('terminal', th('engines.installed_builds_help'))}${infoLine('warning', th('engines.installed_builds_manual'))}${infoLine('refresh', th('engines.installed_builds_recover'))}</div>`)}</div><span class="t-meta">${t('engines.installed_builds_readonly')}</span></header>
     <div class="eng-installed">${body || `<p class="t-meta">${t('engines.installed_builds_none')}</p>`}</div>
-    ${foldMore('engines-installed', `<div class="eng-installed-guidance">
-      <p class="t-meta">${th('engines.installed_builds_help')}</p>
-      <p class="t-meta">${th('engines.installed_builds_manual')}</p>
-      <p class="t-meta">${th('engines.installed_builds_recover')}</p>
-    </div>`)}
   </section>`;
 }
 

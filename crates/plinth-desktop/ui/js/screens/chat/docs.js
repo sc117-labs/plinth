@@ -138,7 +138,7 @@ const flaws = (d) => [d.incomplete ? t('chats.doc_incomplete') : '', d.no_result
 
 const glyph = (d) => `<span class="doc-kind" aria-hidden="true">${esc((/\.([^.]{1,4})$/.exec(d.name)?.[1] || 'txt').toUpperCase())}</span>`;
 const button = (action, i, label, cls = 'btn-ghost') => `<button type="button" class="btn ${cls} sm" data-action="${action}" data-i="${i}">${label}</button>`;
-const away = (x) => `<button type="button" class="icon-btn" data-action="chat-unattach" data-i="${x.i}" aria-label="${ta('chat.attach_remove_named', { name: x.d.name })}">${ico('close', true)}</button>`;
+const away = (x) => `<button type="button" class="icon-btn" data-action="chat-unattach" data-i="${x.i}" aria-label="${ta('chat.attach_remove_named', { name: x.d.name })}" title="${ta('chat.attach_remove_named', { name: x.d.name })}">${ico('close', true)}</button>`;
 /** From about 30,000 tokens on, what a service charges for all of it is worth a choice. */
 const LONG = 90_000;
 /** A text file that fits is only a name, as it has always been. */
