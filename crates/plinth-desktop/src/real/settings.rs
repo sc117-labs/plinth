@@ -443,22 +443,18 @@ pub async fn set(app: &Arc<App>, patch: Value) -> Result<Value, String> {
             let g = app.ui.lock().unwrap();
             let mut next = g.clone();
             apply_ui_patch(&mut next, &ui_patch);
-            let before = match std::fs::read(&app.ui_path) {
-                Ok(bytes) => Some(bytes),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            let write = match app.write_ui_commit(&next) {
+                Ok(write) => write,
                 Err(e) => return Err(err(Code::SettingsNotSaved, &[("detail", json!(e.to_string()))])),
             };
-            next = match app.write_ui(&next) {
-                Ok(merged) => merged,
-                Err(e) => return Err(err(Code::SettingsNotSaved, &[("detail", json!(e.to_string()))])),
-            };
-            Some((g, next, before))
+            Some((g, write))
         };
         if let Err(e) = app.store.save(&s) {
-            // The runtime half did not commit. Undo the desktop file only when there is one to undo; if
-            // the undo fails too, say both things instead of reporting a clean refusal.
-            if let Some((_, _, before)) = &ui_commit {
-                if let Err(restore) = app.restore_ui(before) {
+            // The runtime half did not commit. Undo the desktop file only when there is one to undo; the
+            // rollback checks the written identity under the file lock and merges with a concurrent CLI
+            // write instead of blindly restoring stale bytes. If the undo fails too, say both things.
+            if let Some((_, write)) = &ui_commit {
+                if let Err(restore) = app.restore_ui_if_unchanged(&write.before, Some(&write.written)) {
                     return Err(err(
                         Code::SettingsNotSaved,
                         &[("detail", json!(format!("the settings were not saved ({e}); the previous desktop-ui.json could not be restored: {restore}")))],
@@ -471,8 +467,8 @@ pub async fn set(app: &Arc<App>, patch: Value) -> Result<Value, String> {
         if net_changed {
             app.drop_hub_client();
         }
-        if let Some((mut g, next, _)) = ui_commit {
-            *g = next;
+        if let Some((mut g, write)) = ui_commit {
+            *g = write.merged;
         }
         Ok(())
     };
@@ -1067,4 +1063,133 @@ mod tests {
         assert!(stored.get("current_model").is_none(), "{stored}");
         assert_eq!(stored["engine_scan"], json!([scan.display().to_string()]));
     }
+    /// Regression for issue #804: the desktop started on a fresh profile before desktop-ui.json
+    /// existed (no baseline). A CLI writes `engine_scan` and another field not yet in memory; the
+    /// desktop's first save must merge with the file on disk instead of overwriting it whole.
+    #[tokio::test]
+    async fn a_fresh_profile_first_save_keeps_cli_written_desktop_fields() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        // The app starts before desktop-ui.json exists: its baseline is None and memory holds defaults.
+        let app = Arc::new(App::for_test(d.path()));
+        app.settings.lock().unwrap().active_library = Some(d.path().join("lib"));
+        let scan = d.path().join("engines-added-by-cli");
+        std::fs::create_dir_all(&scan).unwrap();
+        std::fs::write(d.path().join("desktop-ui.json"), br#"{"disk_only":{"kept":true},"theme":"light"}"#).unwrap();
+        let (dirs, added) = plinth_runtime::settings::add_engine_scan_dir(d.path(), &scan).unwrap();
+        assert!(added && dirs == vec![scan.clone()]);
+
+        let saved = set(&app, json!({ "theme": "dark" })).await.expect("the desktop's first save succeeds");
+        assert_eq!(saved["theme"], "dark");
+        assert_eq!(saved["engine_scan"], json!([scan.display().to_string()]), "the CLI's engine folder survives the first save: {saved}");
+        assert_eq!(saved["disk_only"]["kept"], true, "a disk field not in memory survives too: {saved}");
+        let stored = stored_ui(&app);
+        assert_eq!(stored["theme"], "dark");
+        assert_eq!(stored["engine_scan"], json!([scan.display().to_string()]), "{stored}");
+        assert_eq!(stored["disk_only"]["kept"], true, "{stored}");
+    }
+
+    /// Regression for issue #804: after the desktop wrote desktop-ui.json, a CLI adds `engine_scan`.
+    /// When the failed save's rollback runs, it must not blindly restore stale bytes and erase the
+    /// CLI's write: current disk content is checked against what this save wrote and the local
+    /// change is backed out of the current file while keeping the concurrent CLI change.
+    #[tokio::test]
+    async fn a_failed_save_rollback_keeps_a_concurrent_cli_desktop_ui_write() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("desktop-ui.json"), OLD_UI).unwrap();
+        let app = Arc::new(App::for_test(d.path()));
+        app.settings.lock().unwrap().active_library = Some(d.path().join("lib"));
+        let before = std::fs::read(d.path().join("desktop-ui.json")).ok();
+        let mut next = app.ui.lock().unwrap().clone();
+        next["theme"] = json!("dark");
+        let _written = app.write_ui(&next).expect("the desktop preference write succeeds");
+
+        // A CLI process legally writes another field after the desktop write, before the runtime
+        // save fails and its rollback runs.
+        let scan = d.path().join("engines-added-by-cli");
+        std::fs::create_dir_all(&scan).unwrap();
+        let (dirs, added) = plinth_runtime::settings::add_engine_scan_dir(d.path(), &scan).unwrap();
+        assert!(added && dirs == vec![scan.clone()]);
+
+        app.restore_ui(&before).expect("the failed save's rollback succeeds");
+        let stored = stored_ui(&app);
+        assert_eq!(stored["theme"], "light", "the failed local theme change is backed out: {stored}");
+        assert_eq!(stored["engine_scan"], json!([scan.display().to_string()]), "the concurrent CLI write is preserved: {stored}");
+        assert_eq!(stored["update_mode"], "remind", "the other desktop fields stay as they were: {stored}");
+        assert_eq!(stored["current_model"]["repo"], "acme/twin", "{stored}");
+    }
+
+    /// End-to-end regression for issue #804: the runtime save fails after the desktop file was
+    /// written, and a CLI writes `engine_scan` while the desktop is between the desktop commit and
+    /// the runtime failure. The rollback must keep the CLI write and revert only the failed local
+    /// preference, and memory must still hold the old preference.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_save_end_to_end_keeps_a_cli_write_during_rollback() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(d.path().join("desktop-ui.json"), OLD_UI).unwrap();
+        let app = Arc::new(App::for_test(d.path()));
+        app.settings.lock().unwrap().active_library = Some(d.path().join("lib"));
+        // Another process changes settings.json after this app loaded it, so the runtime save will fail.
+        std::fs::write(d.path().join("settings.json"), br#"{"gateway_port":17871}"#).unwrap();
+        // Hold the runtime profile lock so the spawned save pauses after writing desktop-ui.json,
+        // giving the CLI its legal interleaving before the runtime half fails and rollback runs.
+        let lock_path = d.path().join("settings.json.lock");
+        let lock_file = std::fs::OpenOptions::new().create(true).read(true).write(true).open(&lock_path).unwrap();
+        lock_file.try_lock().expect("hold the runtime profile lock");
+        let app2 = app.clone();
+        let task = tokio::spawn(async move { set(&app2, json!({ "update_mode": "auto" })).await });
+        let ui_path = d.path().join("desktop-ui.json");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let wrote = std::fs::read(&ui_path)
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .is_some_and(|v| v["update_mode"] == "auto");
+            if wrote {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "the desktop half did not write while the runtime lock was held");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let scan = d.path().join("engines-added-by-cli");
+        std::fs::create_dir_all(&scan).unwrap();
+        let (dirs, added) = plinth_runtime::settings::add_engine_scan_dir(d.path(), &scan).unwrap();
+        assert!(added && dirs == vec![scan.clone()]);
+        drop(lock_file);
+
+        let refused = task.await.expect("the save task does not panic").expect_err("the runtime save fails");
+        assert!(!refused.contains("settings_not_saved"), "the conditional rollback succeeded: {refused}");
+        let stored = stored_ui(&app);
+        assert_eq!(stored["update_mode"], "remind", "the failed local preference is rolled back: {stored}");
+        assert_eq!(stored["engine_scan"], json!([scan.display().to_string()]), "the CLI write survives the rollback: {stored}");
+        assert_eq!(app.ui.lock().unwrap()["update_mode"], "remind", "the failed value is not published in memory");
+    }
+
+    /// Fresh profile, both a CLI and the desktop add `engine_scan` before the first desktop save:
+    /// the two added lists are unioned instead of one overwriting the other.
+    #[tokio::test]
+    async fn a_fresh_profile_first_save_unites_both_engine_scan_lists() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let app = Arc::new(App::for_test(d.path()));
+        app.settings.lock().unwrap().active_library = Some(d.path().join("lib"));
+        let cli_scan = d.path().join("engines-added-by-cli");
+        let desktop_scan = d.path().join("engines-added-by-desktop");
+        std::fs::create_dir_all(&cli_scan).unwrap();
+        std::fs::create_dir_all(&desktop_scan).unwrap();
+        std::fs::write(d.path().join("desktop-ui.json"), br#"{"theme":"light"}"#).unwrap();
+        plinth_runtime::settings::add_engine_scan_dir(d.path(), &cli_scan).unwrap();
+        app.ui.lock().unwrap()["engine_scan"] = json!([desktop_scan.display().to_string()]);
+
+        let saved = set(&app, json!({ "theme": "dark" })).await.expect("the desktop's first save succeeds");
+        let scan = saved["engine_scan"].as_array().expect("engine_scan array");
+        assert!(scan.contains(&json!(cli_scan.display().to_string())), "CLI folder kept: {saved}");
+        assert!(scan.contains(&json!(desktop_scan.display().to_string())), "desktop folder kept: {saved}");
+        let stored = stored_ui(&app);
+        assert!(stored["engine_scan"].as_array().unwrap().contains(&json!(cli_scan.display().to_string())), "{stored}");
+        assert!(stored["engine_scan"].as_array().unwrap().contains(&json!(desktop_scan.display().to_string())), "{stored}");
+    }
+
 }
