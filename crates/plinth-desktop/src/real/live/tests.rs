@@ -348,6 +348,7 @@ async fn append_audio_validates_pcm_and_frames_before_ipc() {
     *app.live.session.lock().await = Some(LiveSession {
         generation: 1,
         input_mode: "audio".into(),
+        conversation_id: "conv-test".into(),
         tx,
         tasks: vec![],
         input_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -692,6 +693,7 @@ async fn backend_tools_return_results_and_barge_in_expires_old_confirmations() {
     *app.live.session.lock().await = Some(LiveSession {
         generation: 1,
         input_mode: "audio".into(),
+        conversation_id: "conv-test".into(),
         tx,
         tasks: vec![],
         input_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -817,6 +819,7 @@ async fn context_full_auto_renews_with_recap_and_expires_old_cards() {
     *app.live.session.lock().await = Some(LiveSession {
         generation: 1,
         input_mode: "omni".into(),
+        conversation_id: "conv-test".into(),
         tx,
         tasks: vec![],
         input_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -920,6 +923,7 @@ async fn hiding_to_tray_stops_live_engine_and_session() {
     *app.live.session.lock().await = Some(LiveSession {
         generation: 3,
         input_mode: "audio".into(),
+        conversation_id: "conv-test".into(),
         tx,
         tasks: vec![],
         input_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -1052,6 +1056,7 @@ async fn stale_start_never_stores_a_session_or_emits_live_started() {
         let session = LiveSession {
             generation: gen,
             input_mode: "audio".into(),
+            conversation_id: "conv-test".into(),
             tx,
             tasks: vec![],
             input_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
