@@ -1184,7 +1184,7 @@ mod tests {
 
     #[test]
     fn cancel_keeps_the_partial_file_and_retry_resumes_it() {
-        let (f, gz) = fake_file("resume", &varied_bytes(9, 1_300_000));
+        let (f, gz) = fake_file("resume", &varied_bytes(9, 2_500_000));
         let mirror = TestMirror::start_multi(vec![(f.repo_path, gz)], Duration::from_millis(1), 200);
         assert!(f.compressed_size > 1_048_576, "more than one write buffer so progress is flushed before EOF: {}", f.compressed_size);
         let (_dir, ctx) = test_ctx(&[f]);
@@ -1199,7 +1199,7 @@ mod tests {
             let _ = tx.send(res);
         });
         let deadline = Instant::now() + Duration::from_secs(5);
-        while control.files[0].done.load(Ordering::Relaxed) == 0 && Instant::now() < deadline {
+        while control.files[0].done.load(Ordering::Relaxed) < 1_000_000 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
         }
         control.cancel.store(true, Ordering::SeqCst);
