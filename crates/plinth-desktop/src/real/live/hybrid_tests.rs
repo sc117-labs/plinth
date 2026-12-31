@@ -149,6 +149,46 @@ fn hybrid_budget_formula_manual_override_and_validation_follow_contract() {
 }
 
 #[test]
+fn model_selection_accepts_public_fit_and_legacy_fit_names() {
+    assert_eq!(FIT_MODEL_FILE, "MiniCPM-o-5_5-FIT-Q4_K_S.gguf");
+    assert_eq!(LEGACY_FIT_MODEL_FILE, "FIT-Q4-Min.gguf");
+    assert_eq!(FIT_MODEL_FILES, &[FIT_MODEL_FILE, LEGACY_FIT_MODEL_FILE]);
+    let d = tempfile::tempdir().unwrap();
+    let legacy_dir = d.path().join("legacy");
+    std::fs::create_dir_all(&legacy_dir).unwrap();
+    std::fs::write(legacy_dir.join(LEGACY_FIT_MODEL_FILE), b"legacy fit").unwrap();
+    for rel in MODEL_COMPONENTS {
+        let p = legacy_dir.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, b"fake").unwrap();
+    }
+    assert!(model_layout_problems(&legacy_dir).is_empty());
+    let app = Arc::new(App::for_test(&d.path().join("profile")));
+    app.ui.lock().unwrap()["live_model_dir"] = json!(legacy_dir.display().to_string());
+    let empty_lib = d.path().join("library");
+    std::fs::create_dir_all(&empty_lib).unwrap();
+    let loc = locate_model(&app, &empty_lib, None).unwrap();
+    assert_eq!(loc.file.as_deref().and_then(|p| p.file_name()).and_then(|n| n.to_str()), Some(LEGACY_FIT_MODEL_FILE));
+    assert_eq!(model_kind_of(loc.file.as_ref().unwrap()), "fit");
+    // Both names in one folder: the public name wins; legacy is still accepted when alone.
+    std::fs::write(legacy_dir.join(FIT_MODEL_FILE), b"public fit").unwrap();
+    let loc_both = locate_model(&app, &empty_lib, None).unwrap();
+    assert_eq!(loc_both.file.as_deref().and_then(|p| p.file_name()).and_then(|n| n.to_str()), Some(FIT_MODEL_FILE));
+    assert_eq!(model_kind_of(Path::new(LEGACY_FIT_MODEL_FILE)), "fit");
+    assert_eq!(model_kind_of(Path::new(FIT_MODEL_FILE)), "fit");
+    // Engine-root probing accepts the legacy name under models_fit/ too.
+    let root = d.path().join("root");
+    std::fs::create_dir_all(root.join("models_fit")).unwrap();
+    std::fs::write(root.join("models_fit").join(LEGACY_FIT_MODEL_FILE), b"legacy").unwrap();
+    let app2 = Arc::new(App::for_test(&d.path().join("profile2")));
+    let lib2 = d.path().join("library2");
+    std::fs::create_dir_all(&lib2).unwrap();
+    let loc2 = locate_model(&app2, &lib2, Some(&root)).unwrap();
+    assert_eq!(loc2.source, "engine");
+    assert_eq!(loc2.file.as_ref().and_then(|p| p.file_name()).and_then(|n| n.to_str()), Some(LEGACY_FIT_MODEL_FILE));
+}
+
+#[test]
 fn hybrid_engine_layout_prefers_fit_and_reports_kind() {
     let d = tempfile::tempdir().unwrap();
     let engine = d.path().join("bin");

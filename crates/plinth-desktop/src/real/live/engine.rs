@@ -23,7 +23,9 @@ use tokio::sync::{mpsc, Mutex};
 use tokio_tungstenite::tungstenite::Message;
 
 pub const MODEL_FILE: &str = "MiniCPM-o-5_5-Q4_K_M.gguf";
-pub const FIT_MODEL_FILE: &str = "FIT-Q4-Min.gguf";
+pub const FIT_MODEL_FILE: &str = "MiniCPM-o-5_5-FIT-Q4_K_S.gguf";
+pub const LEGACY_FIT_MODEL_FILE: &str = "FIT-Q4-Min.gguf";
+pub const FIT_MODEL_FILES: &[&str] = &[FIT_MODEL_FILE, LEGACY_FIT_MODEL_FILE];
 pub const MODEL_REPO: &str = "openbmb/MiniCPM-o-5_5-gguf";
 pub const PINNED_VERSION: &str = "o5.5-93d02467";
 pub const VRAM_FULL_GPU_GIB: f64 = 27.5;
@@ -165,12 +167,13 @@ pub fn component_status(app: &App) -> Value {
     })
 }
 
-/// The model file chosen in a folder: FIT-Q4-Min.gguf when present, otherwise the official Q4_K_M.
+/// The model file chosen in a folder: the public FIT name or its legacy name when present,
+/// otherwise the official Q4_K_M.
 pub fn select_model_file(dir: &Path) -> Option<PathBuf> {
     if dir.is_file() {
         return Some(dir.to_path_buf());
     }
-    for name in [FIT_MODEL_FILE, MODEL_FILE] {
+    for name in [FIT_MODEL_FILE, LEGACY_FIT_MODEL_FILE, MODEL_FILE] {
         let p = dir.join(name);
         if p.is_file() {
             return Some(p);
@@ -181,7 +184,7 @@ pub fn select_model_file(dir: &Path) -> Option<PathBuf> {
 
 pub fn model_kind_of(path: &Path) -> &'static str {
     match path.file_name().and_then(|n| n.to_str()) {
-        Some(n) if n.eq_ignore_ascii_case(FIT_MODEL_FILE) => "fit",
+        Some(n) if n.eq_ignore_ascii_case(FIT_MODEL_FILE) || n.eq_ignore_ascii_case(LEGACY_FIT_MODEL_FILE) => "fit",
         Some(n) if n.eq_ignore_ascii_case(MODEL_FILE) => "official",
         _ => "custom",
     }
@@ -193,7 +196,7 @@ pub struct ModelLocation {
     pub file: Option<PathBuf>,
     pub source: &'static str,
     /// True when the user pointed the model path directly at a .gguf file; its filename is then
-    /// authoritative and is not checked against FIT-Q4-Min.gguf / official Q4_K_M names.
+    /// authoritative and is not checked against the FIT / official Q4_K_M names.
     pub explicit_file: bool,
 }
 
@@ -206,7 +209,7 @@ fn model_location(raw: &Path, source: &'static str) -> ModelLocation {
 
 /// Configured local model folder/file, then engine-root FIT, then the active library, then the
 /// engine-root official fallback. An explicit settings file always wins; a library official file
-/// never overrides FIT-Q4-Min found in a model folder or under the engine root.
+/// never overrides a FIT file found in a model folder or under the engine root.
 pub fn locate_model(app: &App, library_root: &Path, engine_root: Option<&Path>) -> Option<ModelLocation> {
     let from_ui = app.ui.lock().ok().and_then(|u| u.get("live_model_dir").and_then(Value::as_str).map(|s| s.trim().to_string())).filter(|s| !s.is_empty());
     if let Some(dir) = from_ui {
@@ -216,12 +219,12 @@ pub fn locate_model(app: &App, library_root: &Path, engine_root: Option<&Path>) 
         return Some(model_location(&dir, "env"));
     }
     if let Some(root) = engine_root {
-        for cand in [
-            root.join("models").join(FIT_MODEL_FILE),
-            root.join("models_fit").join(FIT_MODEL_FILE),
-        ] {
-            if cand.is_file() {
-                return Some(ModelLocation { dir: cand.parent().unwrap_or(root).to_path_buf(), file: Some(cand), source: "engine", explicit_file: false });
+        for folder in ["models", "models_fit"] {
+            for name in FIT_MODEL_FILES {
+                let cand = root.join(folder).join(name);
+                if cand.is_file() {
+                    return Some(ModelLocation { dir: cand.parent().unwrap_or(root).to_path_buf(), file: Some(cand), source: "engine", explicit_file: false });
+                }
             }
         }
     }
@@ -229,7 +232,7 @@ pub fn locate_model(app: &App, library_root: &Path, engine_root: Option<&Path>) 
     if let Ok(rd) = std::fs::read_dir(&repo) {
         let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
         dirs.sort();
-        for wanted in [FIT_MODEL_FILE, MODEL_FILE] {
+        for wanted in [FIT_MODEL_FILE, LEGACY_FIT_MODEL_FILE, MODEL_FILE] {
             if let Some(d) = dirs.iter().find(|d| d.join(wanted).is_file()) {
                 return Some(ModelLocation { dir: d.clone(), file: Some(d.join(wanted)), source: "library", explicit_file: false });
             }
@@ -261,6 +264,7 @@ pub fn model_layout_problems(dir: &Path) -> Vec<String> {
     let mut missing = Vec::new();
     if select_model_file(dir).is_none() {
         missing.push(FIT_MODEL_FILE.to_string());
+        missing.push(LEGACY_FIT_MODEL_FILE.to_string());
         missing.push(MODEL_FILE.to_string());
     }
     for rel in MODEL_COMPONENTS {
@@ -272,7 +276,7 @@ pub fn model_layout_problems(dir: &Path) -> Vec<String> {
 }
 
 /// Checks a resolved model location: an explicitly named .gguf file is accepted as-is (no main
-/// filename check); a directory must contain FIT-Q4-Min.gguf or the official Q4_K_M.gguf.
+/// filename check); a directory must contain a FIT file (public or legacy name) or the official Q4_K_M.gguf.
 pub fn model_layout_problems_for(loc: &ModelLocation) -> Vec<String> {
     let base = if loc.dir.is_file() { loc.dir.parent().unwrap_or(&loc.dir) } else { &loc.dir };
     let mut missing = Vec::new();
@@ -282,6 +286,7 @@ pub fn model_layout_problems_for(loc: &ModelLocation) -> Vec<String> {
         }
     } else if select_model_file(&loc.dir).is_none() {
         missing.push(FIT_MODEL_FILE.to_string());
+        missing.push(LEGACY_FIT_MODEL_FILE.to_string());
         missing.push(MODEL_FILE.to_string());
     }
     for rel in MODEL_COMPONENTS {

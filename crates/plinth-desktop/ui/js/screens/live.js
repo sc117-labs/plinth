@@ -103,7 +103,7 @@ function refreshEngineInUse(root) {
   const fileEl = $('#live-model-in-use', root);
   if (fileEl) {
     const file = modelFileOf(configuredModel) || status.model?.file || '';
-    const kindValue = status.model?.kind || (file === 'FIT-Q4-Min.gguf' ? 'fit' : file === 'MiniCPM-o-5_5-Q4_K_M.gguf' ? 'official' : '');
+    const kindValue = status.model?.kind || (file === 'MiniCPM-o-5_5-FIT-Q4_K_S.gguf' || file === 'FIT-Q4-Min.gguf' ? 'fit' : file === 'MiniCPM-o-5_5-Q4_K_M.gguf' ? 'official' : '');
     fileEl.textContent = file ? `${file}${modelKindText(kindValue) ? ' · ' + modelKindText(kindValue) : ''}` : t('live.model_missing');
   }
 }

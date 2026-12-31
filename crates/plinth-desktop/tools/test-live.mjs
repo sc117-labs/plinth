@@ -494,6 +494,10 @@ test('Live shows which engine and model file are in use and exposes hybrid param
   assert.match(proto, /kind: event.kind/);
   const engine = readFileSync(path.join(desktop, 'src/real/live/engine.rs'), 'utf8');
   assert.match(engine, /FIT_MODEL_FILE/);
+  assert.match(engine, /MiniCPM-o-5_5-FIT-Q4_K_S\.gguf/);
+  assert.match(engine, /LEGACY_FIT_MODEL_FILE/);
+  assert.match(screen, /MiniCPM-o-5_5-FIT-Q4_K_S\.gguf/);
+  assert.match(screen, /FIT-Q4-Min\.gguf/);
   assert.match(engine, /poly_exe_name/);
   assert.doesNotMatch(engine, /0.0.0.0/);
   for (const lang of ['zh-CN', 'en']) {

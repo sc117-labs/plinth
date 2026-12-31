@@ -27,13 +27,15 @@ When the configured engine folder contains both `llama-omni-server` and `strata-
 Python dependency. If `strata-poly` is absent from the engine folder, the pure llama.cpp path is
 unchanged (single `llama-omni-server` child, same argv, env and health checks).
 
-- Layout follows `LAUNCH_CONTRACT.md`. Model probing prefers `FIT-Q4-Min.gguf` in the configured
-  model folder (settings or `PLINTH_LIVE_MODEL_DIR`), then `<root>/models/FIT-Q4-Min.gguf` and
-  `<root>/models_fit/FIT-Q4-Min.gguf` before the active library, and only then library/engine
-  official `MiniCPM-o-5_5-Q4_K_M.gguf`; a library official file never overrides FIT. A model path
-  that points directly at a specific `.gguf` file is authoritative (custom filenames are accepted
-  without the FIT/official main-name check), while sibling tower folders still must include
-  `token2wav-gguf/`. No FIT download is offered.
+- Layout follows `LAUNCH_CONTRACT.md`. Model probing prefers the public FIT file
+  `MiniCPM-o-5_5-FIT-Q4_K_S.gguf` (from `SC117/MiniCPM-o-5_5-FIT-GGUF`) or its legacy name
+  `FIT-Q4-Min.gguf` in the configured model folder (settings or `PLINTH_LIVE_MODEL_DIR`), then
+  `<root>/models/` and `<root>/models_fit/` (either FIT name) before the active library, and only
+  then library/engine official `MiniCPM-o-5_5-Q4_K_M.gguf`; a library official file never
+  overrides FIT. Both FIT names are accepted anywhere a FIT file is probed or selected. A model
+  path that points directly at a specific `.gguf` file is authoritative (custom filenames are
+  accepted without the FIT/official main-name check), while sibling tower folders still must
+  include `token2wav-gguf/`. No FIT download is offered.
 - Each child gets its own Job Object / process group (Windows kill-on-close Job Objects; Unix process
   groups explicitly terminated with `terminate()` on stop and Drop, including descendants), and
   both always bind `127.0.0.1` only. A start reserves its generation before stopping the old engine
@@ -68,7 +70,7 @@ unchanged (single `llama-omni-server` child, same argv, env and health checks).
   Stop first stops the session and emits `live.stopped` immediately (so microphone/camera/screen
   capture closes at once on tray hide), then waits for both children while holding the engine slot.
 - The Live status and page show which engine is in use (hybrid or llama.cpp) and which model file is
-  selected (`FIT-Q4-Min.gguf` vs official `Q4_K_M`); `live.started` carries `kind` and `model`.
+  selected (`MiniCPM-o-5_5-FIT-Q4_K_S.gguf` / legacy `FIT-Q4-Min.gguf` vs official `Q4_K_M`); `live.started` carries `kind` and `model`.
 
 ## Engine launch
 

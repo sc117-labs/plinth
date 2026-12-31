@@ -84,7 +84,7 @@ pub async fn status(app: &Arc<App>) -> Value {
     let model_status = match engine::locate_model(app, &root, layout.root.as_deref()) {
         None => json!({
             "installed": false, "source": "none", "dir": null, "file": null, "model_file": null, "kind": null,
-            "missing": [engine::FIT_MODEL_FILE, engine::MODEL_FILE],
+            "missing": [engine::FIT_MODEL_FILE, engine::LEGACY_FIT_MODEL_FILE, engine::MODEL_FILE],
         }),
         Some(loc) => {
             let missing = engine::model_layout_problems_for(&loc);
