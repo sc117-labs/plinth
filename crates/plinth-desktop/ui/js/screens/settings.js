@@ -406,7 +406,7 @@ function tokenField() {
 }
 /* ---------- ModelScope token (issue #80; public files need none) ----------
    Same shape as the Hugging Face token field above, kept apart: the backend never sends it back
-   (`modelscope_token_set` only). It is sent only to ModelScope origins — never to Hugging Face. */
+   (`modelscope_token_set` only). It is sent only to modelscope.cn — never to Hugging Face or a mirror. */
 const MS_TOKEN_URL = 'https://modelscope.cn/my/myProfile/accessToken';
 function msTokenField() {
   const set = !!S.settings?.modelscope_token_set, editing = T.msTokEdit || !set;

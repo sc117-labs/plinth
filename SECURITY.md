@@ -41,12 +41,13 @@ remote access key and the management key are for **other devices**; the token do
 
 The **Hugging Face token** and the **ModelScope token** (issue #80) are stored the same way — Windows Credential Manager on
 Windows, the user-only file store on Unix — and never in `settings.json`, logs or diagnostics bundles (a diagnostics bundle
-shows only `<redacted>`). Each goes only to its own registry's origin (`https://huggingface.co`, resp.
-`https://modelscope.cn`, or a configured base of that registry), decided per request URL and per redirect hop: a download
-that falls back from one source to the other never offers the wrong registry's credentials, a mirror never sees either
-token, and a redirect from a token origin down to plain HTTP is refused. Choosing ModelScope as a download source sends
-the ModelScope token (when one is saved) to modelscope.cn for the file listing and the resolve request; the signed CDN
-address it redirects to carries no credentials. The Hugging Face token is never sent to ModelScope.
+shows only `<redacted>`). Each goes only to its own registry's official HTTPS origin (`https://huggingface.co`, resp.
+`https://modelscope.cn`), decided per request URL and per redirect hop: a download that falls back from one source to the
+other never offers the wrong registry's credentials, a configured mirror or custom base (including a custom Hugging Face or
+ModelScope endpoint) never sees either token, and a redirect from a token origin down to plain HTTP is refused. Choosing
+ModelScope as a download source sends the ModelScope token (when one is saved) to modelscope.cn for the file listing and
+the resolve request; the signed CDN address it redirects to carries no credentials. The Hugging Face token is never sent
+to ModelScope.
 
 How the proof works, and why: a long-lived secret sent as a header goes to whoever listens on the port. While Plinth is not
 running, another Windows user can bind `127.0.0.1:17870` and wait for `plinth stop`. So both sides prove it, in a challenge

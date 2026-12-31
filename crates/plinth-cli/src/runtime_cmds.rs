@@ -197,7 +197,7 @@ async fn download_async(args: DownloadArgs) -> CliResult {
     }
     if !args.modelscope_endpoints.is_empty() {
         cfg.modelscope_endpoints = args.modelscope_endpoints.iter().map(|e| e.trim_end_matches('/').to_string()).collect();
-        cfg.http.modelscope_token_origins = cfg.modelscope_endpoints.clone();
+        // The ModelScope token stays limited to the official origin; a custom base/mirror gets no credential.
     }
     if let Some(m) = args.chunk_mib {
         cfg.chunk_size = m << 20;

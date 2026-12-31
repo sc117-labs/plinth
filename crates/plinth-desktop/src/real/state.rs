@@ -742,11 +742,9 @@ impl App {
         if endpoints.is_empty() {
             endpoints = plinth_runtime::download::source::DEFAULT_MODELSCOPE_ENDPOINTS.iter().map(|e| e.to_string()).collect();
         }
-        // A saved token may only reach the bases this app talks to (and loopback bases in tests).
-        let mut token_origins = vec![plinth_runtime::download::source::MODELSCOPE_ORIGIN.to_string()];
-        token_origins.extend(endpoints.iter().cloned());
-        token_origins.sort();
-        token_origins.dedup();
+        // The ModelScope token goes only to modelscope.cn; a configured custom base/mirror gets no
+        // credential, just as a configured Hugging Face mirror gets none.
+        let token_origins = vec![plinth_runtime::download::source::MODELSCOPE_ORIGIN.to_string()];
         let cfg = MsConfig {
             endpoints,
             token: s.modelscope_token.clone().map(Secret::new),
@@ -1493,5 +1491,24 @@ mod gateway_status_tests {
         if let Slot::Pending(gw) = slot {
             gw.shutdown().await;
         }
+    }
+}
+
+#[cfg(test)]
+mod token_origin_tests {
+    use super::*;
+
+    #[test]
+    fn a_custom_modelscope_source_is_not_added_to_the_saved_tokens_origins() {
+        let d = tempfile::tempdir().unwrap();
+        let app = Arc::new(App::for_test(d.path()));
+        {
+            let mut s = app.settings.lock().unwrap();
+            s.modelscope_endpoints = vec!["https://ms-mirror.example".into()];
+            s.modelscope_token = Some("ms_FAKE".into());
+        }
+        let c = app.ms_client().unwrap();
+        assert_eq!(c.config().token_origins, vec!["https://modelscope.cn".to_string()]);
+        assert_eq!(c.config().endpoints, vec!["https://ms-mirror.example".to_string()]);
     }
 }
