@@ -764,9 +764,16 @@ fn cli_referenced_build_guidance_points_to_the_real_source_folder_without_touchi
     let out = run(root, &["engine", "rollback", "basalt", "--library", &lib_s]);
     assert_ne!(out.code, 0, "rollback refuses the build whose Python environment fails; stdout={:?} stderr={:?}", out.stdout, out.stderr);
     let text = format!("{}\n{}", out.stdout, out.stderr);
-    let source_s = source.to_string_lossy().into_owned();
+    // A CI runner's TEMP can be the 8.3 short form of the real folder (`RUNNER~1`), while the
+    // guidance canonicalizes it (`runneradmin`); compare both sides by their real path.
+    let real_path = |p: &Path| -> String {
+        let s = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()).to_string_lossy().into_owned();
+        s.strip_prefix("\\\\?\\").map(str::to_string).unwrap_or(s)
+    };
+    let source_s = real_path(&source);
     assert!(text.contains("uv sync --locked") && text.contains(&source_s), "the guidance names the real source folder: {text}");
-    assert!(!text.contains(&record.to_string_lossy().to_string()), "the guidance does not point at the library record folder: {text}");
+    let record_s = real_path(&record);
+    assert!(!text.contains(&record_s) && !text.contains(&record.to_string_lossy().to_string()), "the guidance does not point at the library record folder: {text}");
     assert_eq!(snapshot_tree(&source), source_before, "the source folder is not modified");
     assert!(!source.join(".venv").exists(), "Plinth did not create an environment in the source folder");
     assert_eq!(active_name(&lib), "v0.6.2-cuda13");
