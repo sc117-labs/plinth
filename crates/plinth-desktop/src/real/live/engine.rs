@@ -51,15 +51,30 @@ pub const FIT_TIERS: &[FitTier] = &[
     FitTier { id: "Q4_K_S", file: FIT_MODEL_FILE, bytes: 18_391_250_208, exact: true, low_memory: false, min_vram_gb: 8, recommended_vram_gb: 16, small_card_ram_gb: Some(16) },
     FitTier { id: "Q3_K_M", file: "MiniCPM-o-5_5-FIT-Q3_K_M.gguf", bytes: 15_503_491_360, exact: true, low_memory: true, min_vram_gb: 8, recommended_vram_gb: 12, small_card_ram_gb: Some(16) },
     FitTier { id: "Q4_K_M", file: "MiniCPM-o-5_5-FIT-Q4_K_M.gguf", bytes: 21_134_325_024, exact: true, low_memory: false, min_vram_gb: 10, recommended_vram_gb: 16, small_card_ram_gb: Some(16) },
-    FitTier { id: "Q5_K_M", file: "MiniCPM-o-5_5-FIT-Q5_K_M.gguf", bytes: 24_567_000_000, exact: false, low_memory: false, min_vram_gb: 10, recommended_vram_gb: 24, small_card_ram_gb: None },
-    FitTier { id: "Q6_K", file: "MiniCPM-o-5_5-FIT-Q6_K.gguf", bytes: 28_355_000_000, exact: false, low_memory: false, min_vram_gb: 12, recommended_vram_gb: 24, small_card_ram_gb: None },
+    FitTier { id: "Q5_K_M", file: "MiniCPM-o-5_5-FIT-Q5_K_M.gguf", bytes: 24_563_168_576, exact: true, low_memory: false, min_vram_gb: 10, recommended_vram_gb: 24, small_card_ram_gb: None },
+    FitTier { id: "Q6_K", file: "MiniCPM-o-5_5-FIT-Q6_K.gguf", bytes: 28_358_161_088, exact: true, low_memory: false, min_vram_gb: 12, recommended_vram_gb: 24, small_card_ram_gb: None },
 ];
+
+/// The tier chosen from the card's total VRAM: a 16 GB card gets Q4_K_S, a 12 GB (or smaller) card
+/// gets the low-memory Q3_K_M so it can spill fewer experts, and a 24 GB+ card gets Q5_K_M. Unknown
+/// hardware keeps the historical default Q4_K_S. The person can still pick any tier.
+pub fn recommended_tier(hw: &HardwareProfile) -> &'static FitTier {
+    let card_mib = hw.gpus.iter().find(|g| !g.virtual_display).and_then(|g| g.vram_total_mib);
+    let id = match card_mib {
+        None => "Q4_K_S",
+        Some(m) if m < 16 * 1024 => "Q3_K_M",
+        Some(m) if m < 24 * 1024 => "Q4_K_S",
+        Some(_) => "Q5_K_M",
+    };
+    fit_tier(id).unwrap_or(&FIT_TIERS[0])
+}
 
 /// The picker of the one-click download: every tier with its size and, when the hardware is known, measured
 /// minimum/recommended VRAM hints plus the small-card RAM hint for low tiers. Hints only: nothing is refused.
 pub fn tiers_json(hw: &HardwareProfile) -> Value {
     let card_mib = hw.gpus.iter().find(|g| !g.virtual_display).and_then(|g| g.vram_total_mib);
     let ram_free = hw.memory.as_ref().map(|m| m.free_bytes);
+    let recommended = recommended_tier(hw).id;
     json!(FIT_TIERS.iter().map(|t| {
         let vram_hint = match card_mib {
             None => "unknown",
@@ -74,7 +89,7 @@ pub fn tiers_json(hw: &HardwareProfile) -> Value {
             _ => None,
         };
         json!({
-            "id": t.id, "file": t.file, "bytes": t.bytes, "exact": t.exact, "default": t.file == FIT_MODEL_FILE,
+            "id": t.id, "file": t.file, "bytes": t.bytes, "exact": t.exact, "default": t.id == recommended,
             "low_memory": t.low_memory, "fits": fits,
             "min_vram_gb": t.min_vram_gb, "recommended_vram_gb": t.recommended_vram_gb, "vram_hint": vram_hint,
             "small_card_ram_gb": small_card_ram_gb, "ram_hint_ok": ram_hint_ok,
@@ -110,6 +125,10 @@ pub fn find_fit_file(dir: &Path) -> Option<PathBuf> {
 pub const MODEL_REPO: &str = "openbmb/MiniCPM-o-5_5-gguf";
 /// The repository of the one-click download: the FIT model with the audio, vision, TTS and token2wav files the pilot needs.
 pub const FIT_MODEL_REPO: &str = "SC117/MiniCPM-o-5_5-FIT-GGUF";
+/// The commit the one-click model download is pinned to. Every file is requested at this commit
+/// and checked against the SHA-256 the repository listing publishes for it; a moving branch can
+/// never change what a fresh profile downloads.
+pub const FIT_MODEL_REVISION: &str = "f0e75ebe7854ab8b4bb1455212127e2c04110512";
 pub const PINNED_VERSION: &str = "o5.5-93d02467";
 pub const VRAM_FULL_GPU_GIB: f64 = 27.5;
 pub const CONTEXT_SIZE: u32 = 32768;
@@ -275,14 +294,45 @@ fn poly_exe_name() -> &'static str {
     if cfg!(windows) { "strata-poly.exe" } else { "strata-poly" }
 }
 
-/// A configured developer engine folder: settings first, then PLINTH_LIVE_ENGINE_DIR.
-pub fn configured_engine_dir(app: &App) -> (Option<PathBuf>, &'static str) {
+/// The active library root without going async (component status is a synchronous snapshot).
+pub fn active_library_root_sync(app: &App) -> PathBuf {
+    if let Some(p) = app.settings().active_library {
+        return p;
+    }
+    let hw = app.hardware_blocking();
+    plinth_runtime::Library::default_root(&hw).unwrap_or_else(|| {
+        #[cfg(windows)]
+        {
+            PathBuf::from("D:\\Plinth")
+        }
+        #[cfg(not(windows))]
+        {
+            PathBuf::new()
+        }
+    })
+}
+
+/// An explicitly configured engine folder: settings first, then PLINTH_LIVE_ENGINE_DIR.
+pub fn configured_dir_override(app: &App) -> (Option<PathBuf>, &'static str) {
     let from_ui = app.ui.lock().ok().and_then(|u| u.get("live_engine_dir").and_then(Value::as_str).map(|s| s.trim().to_string())).filter(|s| !s.is_empty());
     if let Some(dir) = from_ui {
         return (Some(PathBuf::from(dir)), "settings");
     }
     if let Some(dir) = std::env::var_os("PLINTH_LIVE_ENGINE_DIR").map(PathBuf::from).filter(|p| !p.as_os_str().is_empty()) {
         return (Some(dir), "env");
+    }
+    (None, "none")
+}
+
+/// A configured engine folder, else the managed component installed in the active library.
+pub fn configured_engine_dir(app: &App) -> (Option<PathBuf>, &'static str) {
+    let (dir, source) = configured_dir_override(app);
+    if dir.is_some() {
+        return (dir, source);
+    }
+    let root = active_library_root_sync(app);
+    if let Some(dir) = plinth_engines::live_engine::installed_dir(&plinth_engines::Library::new(root)) {
+        return (Some(dir), "component");
     }
     (None, "none")
 }
@@ -342,36 +392,67 @@ pub fn resolve_server_exe(dir: &Path) -> Option<PathBuf> {
     resolve_layout(dir).server_exe
 }
 
-/// The component status in the shape the Pi component introduced: a release download will fill
-/// asset and download_bytes later; this pilot accepts a dev folder.
+/// The engine component status in the shape Pi uses, now with the pinned v0.1.0 release asset
+/// and one short reason when the PC's hardware or OS cannot run it. A dev folder chosen in the
+/// settings or PLINTH_LIVE_ENGINE_DIR still wins over the managed component.
 pub fn component_status(app: &App) -> Value {
-    let (dir, source) = configured_engine_dir(app);
-    let layout = dir.as_deref().map(resolve_layout).unwrap_or_default();
-    let exe = layout.server_exe.clone();
-    let installed = exe.is_some();
-    let kind = if layout.poly_exe.is_some() { "hybrid" } else { "llama_cpp" };
-    let (state, dir_json, exe_json) = match (installed, dir.as_ref()) {
-        (true, Some(d)) => ("installed", json!(d.display().to_string()), json!(exe.as_ref().map(|p| p.display().to_string()))),
-        (false, Some(d)) => ("incomplete", json!(d.display().to_string()), Value::Null),
-        _ => ("not_installed", Value::Null, Value::Null),
+    let hw = app.hardware_blocking();
+    let support = plinth_engines::live_engine::support(&hw);
+    let root = active_library_root_sync(app);
+    let lib = plinth_engines::Library::new(&root);
+    let managed = plinth_engines::live_engine::status(&lib, &hw);
+    let (override_dir, override_source) = configured_dir_override(app);
+    let (dir, source, layout, installed) = if let Some(d) = override_dir {
+        let layout = resolve_layout(&d);
+        let installed = layout.server_exe.is_some();
+        (Some(d), override_source, layout, installed)
+    } else if managed.installed {
+        let layout = resolve_layout(&managed.dir);
+        (Some(managed.dir.clone()), "component", layout, true)
+    } else {
+        (None, "none", EngineLayout::default(), false)
     };
+    let exe = layout.server_exe.clone();
+    let kind = if layout.poly_exe.is_some() || (support.supported && source != "settings" && source != "env") { "hybrid" } else { "llama_cpp" };
+    let state = if installed {
+        "installed"
+    } else if !support.supported {
+        "unsupported"
+    } else if dir.is_some() {
+        "incomplete"
+    } else {
+        managed.state.as_str()
+    };
+    let dir_json = match (installed, dir.as_ref()) {
+        (true, Some(d)) => json!(d.display().to_string()),
+        (_, _) => Value::Null,
+    };
+    let exe_json = if installed { json!(exe.as_ref().map(|p| p.display().to_string())) } else { Value::Null };
+    let version_json = if installed { json!(managed.pinned_version) } else { Value::Null };
+    let license_json = if installed {
+        dir.as_ref().map(|d| json!(d.join("licenses").join("Plinth-Live-Engine-LICENSE.txt").display().to_string())).unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
+    let download_bytes = if support.supported { managed.download_bytes } else { 0 };
     json!({
         "installed": installed,
-        "supported": true,
+        "supported": support.supported,
+        "reason": support.reason,
         "state": state,
         "kind": kind,
-        "hybrid": layout.poly_exe.is_some(),
+        "hybrid": layout.poly_exe.is_some() || (kind == "hybrid" && installed),
         "poly_exe": layout.poly_exe.as_ref().map(|p| p.display().to_string()),
         "bin_dir": layout.server_dir.as_ref().map(|p| p.display().to_string()),
-        "pinned_version": PINNED_VERSION,
-        "version": if installed { json!(PINNED_VERSION) } else { Value::Null },
+        "pinned_version": managed.pinned_version,
+        "version": version_json,
         "exe": exe_json,
         "dir": dir_json,
         "source": source,
         "platform": if cfg!(windows) { "windows-x64" } else { "linux-x64" },
-        "license": Value::Null,
-        "download_bytes": 0,
-        "asset": Value::Null,
+        "license": license_json,
+        "download_bytes": download_bytes,
+        "asset": serde_json::to_value(&managed.asset).unwrap_or(Value::Null),
         "dev_dir_env": "PLINTH_LIVE_ENGINE_DIR",
     })
 }

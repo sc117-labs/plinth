@@ -325,6 +325,38 @@ fn hybrid_plan_builds_contract_args_env_and_loopback_only() {
     assert_eq!(senv.get("LLAMA_MOE_LOOKAHEAD_PREFETCH_DEPTH").map(String::as_str), Some("8"));
 }
 
+#[test]
+fn q8_companions_size_the_tower_reserve_so_an_8gb_card_can_start() {
+    let d = tempfile::tempdir().unwrap();
+    let f16 = d.path().join("f16");
+    let q8 = d.path().join("q8");
+    for (dir, suffix) in [(&f16, "F16"), (&q8, "Q8_0")] {
+        for rel in [format!("vision/vision-{suffix}.gguf"), format!("audio/audio-{suffix}.gguf"), format!("tts/tts-{suffix}.gguf")] {
+            let p = dir.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b"fake").unwrap();
+        }
+    }
+    let model = d.path().join("model-Q4_K_S.gguf");
+    let f16_model = f16.join("model-Q4_K_S.gguf");
+    let q8_model = q8.join("model-Q4_K_S.gguf");
+    for p in [&model, &f16_model, &q8_model] {
+        std::fs::write(p, b"fake").unwrap();
+    }
+    assert_eq!(hybrid::tower_reserve_for_model(&f16_model), hybrid::TOWER_RESERVE_MIB);
+    assert_eq!(hybrid::tower_reserve_for_model(&q8_model), hybrid::TOWER_RESERVE_Q8_MIB);
+    assert_eq!(hybrid::tower_reserve_for_model(&model), hybrid::TOWER_RESERVE_MIB, "no companions -> conservative F16 reserve");
+    // A completely free 8 GB card is rejected with the F16 reserve but accepted with the 8 GB advertised Q8 set.
+    assert!(hybrid::plan_params(Some(8192.0), &json!({})).is_err());
+    let eff = hybrid::plan_params_with_tower(Some(8192.0), &json!({}), hybrid::tower_reserve_for_model(&q8_model)).unwrap();
+    assert_eq!(eff["max_vram_mib"], 8192 - 3942 - 900 - 512);
+    assert_eq!(eff["hybrid_budget"]["tower_reserve_mib"], 3942);
+    // A folder with both F16 and Q8 keeps F16 (the engine selects F16), so the higher reserve stays.
+    let pp = q8.join("vision/mixed-F16.gguf");
+    std::fs::write(pp, b"fake").unwrap();
+    assert_eq!(hybrid::tower_reserve_for_model(&q8_model), hybrid::TOWER_RESERVE_MIB);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn hybrid_fake_start_runs_poly_then_server_init_ws_and_stop_kills_both() {
     let d = tempfile::tempdir().unwrap();
@@ -1198,12 +1230,22 @@ fn every_fit_tier_and_any_other_model_file_is_recognised() {
     let big = super::hw(vec![card(32)]);
     let j = tiers_json(&big);
     let tier = |id: &str| j.as_array().unwrap().iter().find(|x| x["id"] == id).unwrap().clone();
+    assert_eq!(super::engine::recommended_tier(&big).id, "Q5_K_M");
     assert_eq!(tier("Q4_K_S")["vram_hint"], "recommended");
     assert_eq!(tier("Q4_K_S")["small_card_ram_gb"], Value::Null, "a recommended card needs no RAM-spill hint");
+    assert_eq!(tier("Q5_K_M")["default"], true, "24 GB and more picks Q5_K_M");
+    assert_eq!(tier("Q4_K_S")["default"], false);
+    let mid = super::hw(vec![card(16)]);
+    assert_eq!(super::engine::recommended_tier(&mid).id, "Q4_K_S");
+    let mid_j = tiers_json(&mid);
+    assert_eq!(mid_j.as_array().unwrap().iter().find(|x| x["id"] == "Q4_K_S").unwrap()["default"], true);
+    assert_eq!(mid_j.as_array().unwrap().iter().find(|x| x["id"] == "Q3_K_M").unwrap()["default"], false);
     let mut small_hw = super::hw(vec![card(8)]);
     small_hw.memory = Some(plinth_runtime::hardware::MemoryInfo { total_bytes: 32 << 30, free_bytes: 8 << 30 });
     let small = tiers_json(&small_hw);
     let small_tier = |id: &str| small.as_array().unwrap().iter().find(|x| x["id"] == id).unwrap().clone();
+    assert_eq!(super::engine::recommended_tier(&small_hw).id, "Q3_K_M");
+    assert_eq!(small_tier("Q3_K_M")["default"], true, "a small card picks the low-memory tier");
     assert_eq!(small_tier("Q3_K_M")["vram_hint"], "minimum");
     assert_eq!(small_tier("Q3_K_M")["fits"], true);
     assert_eq!(small_tier("Q3_K_M")["small_card_ram_gb"], 16);
@@ -1213,8 +1255,10 @@ fn every_fit_tier_and_any_other_model_file_is_recognised() {
     assert_eq!(small_tier("Q5_K_M")["fits"], false);
     assert_eq!(small_tier("Q6_K")["small_card_ram_gb"], Value::Null);
     let unknown = tiers_json(&super::hw(vec![]));
+    assert_eq!(super::engine::recommended_tier(&super::hw(vec![])).id, "Q4_K_S");
     assert_eq!(unknown[0]["vram_hint"], "unknown");
     assert_eq!(unknown[0]["fits"], Value::Null);
+    assert_eq!(unknown[0]["default"], true);
     // a folder with a Q6_K file: that is the model, and it is a FIT one
     let q6 = d.path().join("q6");
     let file = put(&q6, "MiniCPM-o-5_5-FIT-Q6_K.gguf", 8);
@@ -1414,4 +1458,67 @@ fn q8_companions_are_put_beside_the_model_without_touching_f16_files() {
     // the list: the Q8 files are the ones the report names
     assert_eq!(COMPANIONS_Q8.iter().filter(|p| p.ends_with(".gguf")).count(), 9);
     assert!(COMPANIONS_Q8.iter().all(|p| p.starts_with(Q8_PREFIX)));
+}
+#[test]
+fn component_status_reports_the_pinned_release_and_hides_unsupported_hardware() {
+    let d = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(&d.path().join("profile")));
+    *app.hw.lock().unwrap() = Some(Arc::new(super::hw(vec![super::gpu("RTX 4080 SUPER", 30_000, "GPU-0")])));
+    let lib = d.path().join("library");
+    std::fs::create_dir_all(&lib).unwrap();
+    app.settings.lock().unwrap().active_library = Some(lib);
+    let st = component_status(&app);
+    if cfg!(all(windows, target_arch = "x86_64")) {
+        assert_eq!(st["supported"], true);
+        assert_eq!(st["reason"], Value::Null);
+        assert_eq!(st["state"], "not_installed");
+        assert_eq!(st["installed"], false);
+        assert_eq!(st["kind"], "hybrid");
+        assert_eq!(st["download_bytes"], 649_420_099u64);
+        assert_eq!(st["asset"]["sha256"], "4089ee18cfc71053ffa7f5aa37e75d339a68976ed9f0be9aef34637d6f09a363");
+        assert_eq!(st["asset"]["name"], "plinth-live-engine-windows-x64-cuda13.4-sm89-sm120.zip");
+        assert!(st["asset"]["url"].as_str().unwrap().contains("/releases/download/v0.1.0/"));
+    }
+    let old = Arc::new(App::for_test(&d.path().join("profile-old")));
+    let mut old_gpu = super::gpu("RTX 3090", 20_000, "GPU-old");
+    old_gpu.compute_capability = Some("8.6".into());
+    *old.hw.lock().unwrap() = Some(Arc::new(super::hw(vec![old_gpu])));
+    old.settings.lock().unwrap().active_library = Some(d.path().join("library-old"));
+    let st = component_status(&old);
+    assert_eq!(st["supported"], false);
+    if cfg!(all(windows, target_arch = "x86_64")) {
+        assert_eq!(st["reason"], "unsupported_gpu");
+    }
+    assert_eq!(st["download_bytes"], 0);
+}
+
+#[test]
+fn model_plan_disk_check_counts_resume_bytes_and_refuses_short_space() {
+    use super::super::model::{check_plan_space, remaining_bytes_for_plan, LiveModelPlan};
+    let d = tempfile::tempdir().unwrap();
+    let downloads = d.path().join("downloads");
+    std::fs::create_dir_all(&downloads).unwrap();
+    let plan = LiveModelPlan {
+        repo: "SC117/MiniCPM-o-5_5-FIT-GGUF".into(),
+        revision: "f0e75ebe7854ab8b4bb1455212127e2c04110512".into(),
+        source: "huggingface".into(),
+        files: vec![("MiniCPM-o-5_5-FIT-Q4_K_S.gguf".into(), 1000, Some("ab".repeat(32))), ("Q8_0/LICENSE".into(), 100, Some("cd".repeat(32)))],
+        total_bytes: 1100,
+        main_file: "MiniCPM-o-5_5-FIT-Q4_K_S.gguf".into(),
+        record_key: None,
+        stage_prefix: None,
+    };
+    let model_dir = d.path().join("models");
+    assert_eq!(remaining_bytes_for_plan(&plan, &model_dir, &downloads), 1100);
+    let (_, state_path) = plinth_runtime::download::state::part_paths(&downloads, &plan.repo, &plan.revision, &plan.files[0].0);
+    let mut part = plinth_runtime::download::state::PartState::new(&plan.repo, &plan.revision, &plan.files[0].0, 1000, 100, plan.files[0].2.clone());
+    part.chunks[0] = 100;
+    part.chunks[1] = 100;
+    part.chunks[2] = 100;
+    part.save(&state_path).unwrap();
+    assert_eq!(remaining_bytes_for_plan(&plan, &model_dir, &downloads), 800);
+    assert!(check_plan_space(10_000, 1_000, 512).is_ok());
+    let err = check_plan_space(100, 1_000, 512).unwrap_err();
+    assert!(err.contains("not enough free disk space"), "{err}");
+    assert!(err.contains("GB"), "{err}");
 }

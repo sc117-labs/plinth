@@ -100,7 +100,7 @@ function sheet(id, titleKey, body) {
 }
 
 function settingsSheet(status) {
-  return sheet('dlg-live-settings', 'live.settings_title', settingsBody(status, call.modelDl));
+  return sheet('dlg-live-settings', 'live.settings_title', settingsBody(status, call.modelDl, call.componentDl));
 }
 
 function logSheet() {
@@ -650,7 +650,7 @@ function refreshDynamic(root) {
       else setHtml(noticeEl, `${ico('error', true)}<span>${esc(t('live.context_renew_failed'))}</span>`);
     }
   }
-  setHtml($('#live-status', root), statusHtml(call.statusInfo || {}, call.modelDl));
+  setHtml($('#live-status', root), statusHtml(call.statusInfo || {}, call.modelDl, call.componentDl));
   setHtml($('#live-in-use', root), inUseHtml(call.statusInfo || {}, call.state.session));
   setHtml($('#live-resume', root), resumeHtml());
   setHtml($('#live-deploy', root), deployHtml());
@@ -1151,6 +1151,8 @@ const ACTIONS = {
   },
   'live-model-download': () => { void agentAction(() => session.downloadModel($('#live-model-tier', el())?.value || '')); },
   'live-model-cancel': (b) => { void agentAction(() => session.cancelModelDownload(b.dataset.id)); },
+  'live-component-download': () => { void agentAction(() => session.downloadComponent()); },
+  'live-component-cancel': (b) => { void agentAction(() => session.cancelComponentDownload(b.dataset.id)); },
   'live-pick-engine': () => { void pickPath('engine'); },
   'live-pick-model': () => { void pickPath('model'); },
   'live-confirm-yes': (b) => { void confirmCard(b.dataset.id, true, false); },

@@ -1087,6 +1087,45 @@ pub(super) fn download_key_hint(model_name: &str, quantization: Option<&str>) ->
 
 const LIVE_DOWNLOAD_KEY: &str = "live:openbmb/minicpm-o-5_5-gguf";
 
+/// Quantization labels cross speech and tool results as `Q3 K M` while file metadata spells
+/// `Q3_K_M`; compare only ASCII letters/digits so both mean `q3km`.
+pub(super) fn normalize_quant_label(s: &str) -> String {
+    s.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_lowercase()).collect()
+}
+
+/// Chooses the requested file, or the recommended file only when no version was requested.
+/// An explicit quantization that cannot be matched is an error, never a silent fallback to
+/// another quantization.
+pub(super) fn pick_model_file(repo: &str, files: &[Value], quantization: Option<&str>) -> Result<(String, Option<String>), String> {
+    let pick = |f: &Value| -> Option<(String, Option<String>)> {
+        let name = f["name"].as_str().filter(|n| !n.is_empty())?.to_string();
+        Some((name, f["quant"].as_str().map(str::to_string)))
+    };
+    match quantization.map(str::trim).filter(|q| !q.is_empty()) {
+        Some(q) => {
+            let want = normalize_quant_label(q);
+            if want.is_empty() {
+                return Err(format!("{repo} was asked for an invalid quantization {q:?}"));
+            }
+            files
+                .iter()
+                .find(|f| {
+                    let quant = f["quant"].as_str().map(normalize_quant_label).unwrap_or_default();
+                    let name = f["name"].as_str().map(normalize_quant_label).unwrap_or_default();
+                    quant == want || (!want.is_empty() && name.contains(&want))
+                })
+                .and_then(pick)
+                .ok_or_else(|| format!("{repo} has no {q} version; refusing to download a different quantization"))
+        }
+        None => files
+            .iter()
+            .find(|f| f["recommended"] == true)
+            .or_else(|| files.first())
+            .and_then(pick)
+            .ok_or_else(|| format!("{repo} has no downloadable file")),
+    }
+}
+
 async fn plan_download_target(app: &Arc<App>, handle: &AppHandle, name: &str, quantization: Option<&str>) -> Result<Value, String> {
     let lower = name.to_ascii_lowercase();
     let explicit_repo = name.contains('/') && !name.contains("://") && !name.starts_with("local/");
@@ -1102,6 +1141,11 @@ async fn plan_download_target(app: &Arc<App>, handle: &AppHandle, name: &str, qu
         card["repo"].as_str().unwrap_or_default().to_string()
     };
     if repo.eq_ignore_ascii_case(live_engine::MODEL_REPO) && explicit_repo || repo.eq_ignore_ascii_case(live_engine::MODEL_REPO) {
+        if let Some(q) = quantization.as_deref().map(str::trim).filter(|q| !q.is_empty()) {
+            if normalize_quant_label(q) != normalize_quant_label("Q4_K_M") {
+                return Err(live_error("live_model_not_found", &format!("{} here offers Q4_K_M, not {q}; refusing to download a different quantization", live_engine::MODEL_REPO)));
+            }
+        }
         let plan = live_model::plan_live_model(app).await.map_err(|e| live_error("live_model_plan_failed", &e))?;
         let already = {
             let root = app.library_root().await;
@@ -1128,20 +1172,12 @@ async fn plan_download_target(app: &Arc<App>, handle: &AppHandle, name: &str, qu
     // Generic model: use the existing prepare plan to resolve the exact file and approval size.
     let card_rows = super::super::hubmap::search(app, if explicit_repo { &repo } else { name }, "").await.unwrap_or_default();
     let card = card_rows.iter().find(|c| c["repo"].as_str().is_some_and(|r| r.eq_ignore_ascii_case(&repo)));
-    let (chosen_file, source) = if let Some(card) = card {
+    let (chosen_file, chosen_quant, source) = if let Some(card) = card {
         let files = card["files"].as_array().cloned().unwrap_or_default();
-        let file = quantization
-            .and_then(|q| {
-                let ql = q.to_ascii_lowercase();
-                files.iter().find(|f| f["quant"].as_str().is_some_and(|x| x.to_ascii_lowercase().contains(&ql)) || f["name"].as_str().is_some_and(|x| x.to_ascii_lowercase().contains(&ql)))
-            })
-            .or_else(|| files.iter().find(|f| f["recommended"] == true))
-            .or_else(|| files.first())
-            .and_then(|f| f["name"].as_str())
-            .map(str::to_string);
-        (file, card["source"].as_str().map(str::to_string))
+        let (file, quant) = pick_model_file(&repo, &files, quantization.as_deref()).map_err(|e| live_error("live_model_not_found", &e))?;
+        (Some(file), quant, card["source"].as_str().map(str::to_string))
     } else {
-        (None, None)
+        (None, None, None)
     };
     let chosen = chosen_file.ok_or_else(|| live_error("live_model_not_found", &repo))?;
     let plan_req = prepare::PlanReq {
@@ -1170,7 +1206,7 @@ async fn plan_download_target(app: &Arc<App>, handle: &AppHandle, name: &str, qu
         "files": plan["files"],
         "total_bytes": bytes,
         "display_name": display,
-        "quantization": quantization,
+        "quantization": chosen_quant.or_else(|| quantization.map(str::to_string)),
         "target_path": plan["confirm"]["target_path"],
         "free_bytes": plan["confirm"]["free_bytes"],
         "already_present": bytes == 0 && plan["reuse_gb"].as_f64().unwrap_or(0.0) > 0.0,

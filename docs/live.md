@@ -3,19 +3,31 @@
 Live is a loopback-only, fully local voice/vision session built on `llama-omni-server` and
 MiniCPM-o 5.5. It needs no cloud service or API key.
 
-## Development engine and model
+## Engine and model download
 
-The release component download is intentionally left for the follow-up; the component status /
-install command pair mirrors the Pi component interface. During development point Plinth at a local
-build and model in either of two ways:
+The Live page downloads the engine release `v0.1.0` of `sc117-labs/plinth-live-engine` into
+`<library>/components/live-engine/0.1.0/windows-x64/` and the model from
+`SC117/MiniCPM-o-5_5-FIT-GGUF` at the pinned commit `f0e75ebe7854ab8b4bb1455212127e2c04110512`.
+The engine asset is pinned by exact URL, size and SHA-256
+(`4089ee18cfc71053ffa7f5aa37e75d339a68976ed9f0be9aef34637d6f09a363`); every model file is checked
+against the SHA-256 published at that pinned commit (no unverified download). Both downloads use
+the existing mirror settings (GitHub mirrors for the engine; Hugging Face / hf-mirror / ModelScope
+endpoints and source order for the model), show progress, support cancel while keeping the partial
+download for a later resume, and check free disk space (with the downloader reserve) before
+starting. The model tier is chosen from GPU VRAM when the person has not picked one (small cards:
+`Q3_K_M`, 16 GB: `Q4_K_S`, 24 GB+: `Q5_K_M`). Unsupported OS/hardware (anything other than Windows
+x64 or an NVIDIA RTX 40/50 series card) shows one short reason instead of a download.
+
+During development a local build/model can still be used in either of two ways (the dev folder wins
+over the managed component/model):
 
 - Environment: `PLINTH_LIVE_ENGINE_DIR` (folder containing `build/bin/llama-omni-server.exe`, or a
-  flat folder with the executable) and `PLINTH_LIVE_MODEL_DIR` (folder containing
-  `MiniCPM-o-5_5-Q4_K_M.gguf` plus `audio/`, `vision/`, `tts/` and `token2wav-gguf/`).
+  flat folder with the executable) and `PLINTH_LIVE_MODEL_DIR` (folder containing the FIT/official
+  model plus `audio/`, `vision/`, `tts/` and `token2wav-gguf/`).
 - The Live page's engine/model path fields (saved in the desktop preferences; `live_set_paths`).
 
-The model downloader (`download_model` tool / Live model download plan) uses the existing
-Hugging Face / ModelScope downloader from Plinth's settings. It writes the published layout into
+The official-model downloader (`download_model` tool) still uses the existing Hugging Face /
+ModelScope downloader from Plinth's settings and writes
 `<library>/models/openbmb/MiniCPM-o-5_5-gguf/<revision>/` unchanged, including the fixed
 `token2wav-gguf/` folder name.
 
@@ -35,7 +47,7 @@ unchanged (single `llama-omni-server` child, same argv, env and health checks).
   overrides FIT. Both FIT names are accepted anywhere a FIT file is probed or selected. A model
   path that points directly at a specific `.gguf` file is authoritative (custom filenames are
   accepted without the FIT/official main-name check), while sibling tower folders still must
-  include `token2wav-gguf/`. No FIT download is offered.
+  include `token2wav-gguf/`. The Live settings page offers the pinned FIT model download.
 - Each child gets its own Job Object / process group (Windows kill-on-close Job Objects; Unix process
   groups explicitly terminated with `terminate()` on stop and Drop, including descendants), and
   both always bind `127.0.0.1` only. A start reserves its generation before stopping the old engine
@@ -79,8 +91,12 @@ unchanged (single `llama-omni-server` child, same argv, env and health checks).
   capped by the measured q8_0 ceilings: 8 GB→32K, 12 GB→64K, 16 GB→128K, 24 GB and more→256K. Manual lengths stay
   free: they only show a warning, never a refusal.
 - Model-tier hints come from the simulated five-tier benchmark (minimum / recommended VRAM): Q3_K_M 8/12 GB,
-  Q4_K_S 8/16 GB, Q4_K_M 10/16 GB, Q5_K_M 10/24 GB, Q6_K 12/24 GB. Low tiers on a small card also show that they
-  need about 16 GB of free system RAM. Hints only: every tier can still be downloaded.
+  Q4_K_S 8/16 GB, Q4_K_M 10/16 GB, Q5_K_M 10/24 GB, Q6_K 12/24 GB. The default tier follows VRAM (Q3_K_M under
+  16 GB, Q4_K_S for 16–23 GB, Q5_K_M for 24 GB and more); low tiers on a small card also show that they need
+  about 16 GB of free system RAM. Hints only: every tier can still be downloaded.
+- The auto VRAM budget's tower reserve is sized for the companions actually present: 5471 MiB for
+  F16, 3942 MiB for the Q8_0 set with the lazy TTS patch (measured saving 1529 MiB), so an 8 GB card
+  can pass the minimum budget with the Q8 companions.
 
 ## Engine launch
 

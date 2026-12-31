@@ -48,30 +48,45 @@ fn emit(h: &AppHandle, task: &str, state: &str, pct: f64, extra: Value) {
 
 /// Reads the repository listing once for the confirmation card and returns the exact files to fetch.
 pub async fn plan_live_model(app: &Arc<App>) -> Result<LiveModelPlan, String> {
-    plan_repo(app, MODEL_REPO, LIVE_MODEL_FILES, MODEL_FILE).await
+    plan_repo_at(app, MODEL_REPO, "main", LIVE_MODEL_FILES, MODEL_FILE).await
 }
 
-/// The one-click download: the FIT model file and every component file from the FIT repository. The source (Hugging Face or its
-/// mirror / ModelScope) is chosen by the same probe as every other download, so it works where Hugging Face is not reachable.
+/// The one-click download: the FIT model file and every component file from the FIT repository, pinned to
+/// [`super::engine::FIT_MODEL_REVISION`]. The source (Hugging Face or its mirror / ModelScope) is chosen by the same
+/// probe as every other download, so it works where Hugging Face is not reachable; the pinned commit and every file's
+/// SHA-256 are checked on every source.
 pub async fn plan_fit_model(app: &Arc<App>, tier: Option<&str>) -> Result<LiveModelPlan, String> {
-    // the default tier (Q4_K_S) unless one of the published tiers is named
-    let file = match tier.map(str::trim).filter(|t| !t.is_empty()) {
-        None => FIT_MODEL_FILE,
+    // the tier chosen from the card's VRAM unless one of the published tiers is named ("auto" uses the VRAM choice)
+    let hw = app.hardware().await;
+    let file = match tier.map(str::trim).filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("auto")) {
+        None => super::engine::recommended_tier(&hw).file,
         Some(id) => super::engine::fit_tier(id).map(|t| t.file).ok_or_else(|| format!("unknown model tier {id}"))?,
     };
-    let (rep, _) = super::super::hubmap::probe_cached_source(app, FIT_MODEL_REPO, "main", None).await?;
+    let (rep, _) = super::super::hubmap::probe_cached_source(app, FIT_MODEL_REPO, super::engine::FIT_MODEL_REVISION, None).await?;
     let listed: Vec<String> = rep.repo_files.iter().map(|f| f.path.clone()).collect();
     if !listed.iter().any(|p| p == file) {
-        return Err(format!("{file} is not published in {FIT_MODEL_REPO} yet"));
+        return Err(format!("{file} is not published in {FIT_MODEL_REPO} at {} yet", super::engine::FIT_MODEL_REVISION));
     }
     let mut wanted: Vec<&str> = vec![file];
     let companions = companion_set(&listed, super::engine::COMPANIONS_Q8, MODEL_COMPONENTS);
     let q8 = companions.first().is_some_and(|f| f.starts_with(super::engine::Q8_PREFIX));
     wanted.extend(companions);
-    let mut plan = plan_repo(app, FIT_MODEL_REPO, &wanted, file).await?;
+    let mut plan = plan_repo_at(app, FIT_MODEL_REPO, super::engine::FIT_MODEL_REVISION, &wanted, file).await?;
     plan.record_key = Some("live-model-fit".to_string());
     plan.stage_prefix = q8.then(|| super::engine::Q8_PREFIX.to_string());
     Ok(plan)
+}
+
+/// SHA-256 and size of the two non-GGUF companion files in the pinned FIT repository. The tree API publishes only a
+/// git blob id for these plain files (not a content digest), so they are pinned here; a model GGUF without a published
+/// SHA-256 is refused instead of being downloaded unverified.
+const PINNED_EXTRA_FILES: &[(&str, u64, &str)] = &[
+    ("Q8_0/LICENSE", 11_358, "0d6b045151396f6a72d5ed236f55df7680c527c2788e3152788a7f4f731ff0f5"),
+    ("Q8_0/ATTRIBUTION.txt", 1_282, "43c07274db128a9b8c042fbda4544b136d9f8d0e77221ada7da952292844d3e2"),
+];
+
+fn pinned_extra(path: &str, size: u64) -> Option<&'static str> {
+    PINNED_EXTRA_FILES.iter().find(|(p, s, _)| *p == path && *s == size).map(|(_, _, sha)| *sha)
 }
 
 /// The companion files to download: the Q8_0 set when it is filled in and every model file of it is in the repository (the licence and
@@ -85,15 +100,20 @@ pub fn companion_set<'a>(listed: &[String], q8: &'a [&'a str], f16: &'a [&'a str
     }
 }
 
-async fn plan_repo(app: &Arc<App>, repo: &str, wanted_files: &[&str], main_file: &str) -> Result<LiveModelPlan, String> {
-    let (rep, _) = super::super::hubmap::probe_cached_source(app, repo, "main", None).await?;
-    let revision = if rep.revision.is_empty() { "main".to_string() } else { rep.revision.clone() };
+async fn plan_repo_at(app: &Arc<App>, repo: &str, revision: &str, wanted_files: &[&str], main_file: &str) -> Result<LiveModelPlan, String> {
+    let (rep, _) = super::super::hubmap::probe_cached_source(app, repo, revision, None).await?;
+    let pinned = revision.len() == 40 && revision.bytes().all(|b| b.is_ascii_hexdigit());
+    let revision = if pinned { revision.to_string() } else if rep.revision.is_empty() { "main".to_string() } else { rep.revision.clone() };
     let mut files = Vec::new();
     for wanted in wanted_files {
         let Some(f) = rep.repo_files.iter().find(|f| f.path == *wanted) else {
             return Err(format!("{repo} is missing required file {wanted}"));
         };
-        files.push((f.path.clone(), f.size, f.sha256.clone()));
+        let sha = f.sha256.clone().or_else(|| pinned_extra(&f.path, f.size).map(str::to_string));
+        let Some(sha) = sha else {
+            return Err(format!("{repo} listing at {revision} has no SHA-256 for required file {wanted}; refusing an unverified download"));
+        };
+        files.push((f.path.clone(), f.size, Some(sha)));
     }
     let total_bytes: u64 = files.iter().map(|f| f.1).sum();
     Ok(LiveModelPlan { repo: repo.to_string(), revision, source: rep.source.as_str().to_string(), files, total_bytes, main_file: main_file.to_string(), record_key: None, stage_prefix: None })
@@ -117,6 +137,39 @@ pub fn model_present_with(dir: &std::path::Path, main_file: &str) -> bool {
     dir.join(main_file).is_file() && super::engine::missing_components(dir).is_empty()
 }
 
+/// Bytes still to fetch for a plan: files already complete in the model folder are skipped, and resumable `.part`
+/// state in the library's downloads folder is subtracted so a resumed download is not counted twice.
+pub fn remaining_bytes_for_plan(plan: &LiveModelPlan, dir: &std::path::Path, downloads_dir: &std::path::Path) -> u64 {
+    let mut needed = 0u64;
+    for (path, size, sha) in &plan.files {
+        if std::fs::metadata(dir.join(path)).is_ok_and(|m| m.is_file() && m.len() == *size) {
+            continue;
+        }
+        let (_, state_path) = plinth_runtime::download::state::part_paths(downloads_dir, &plan.repo, &plan.revision, path);
+        let done = plinth_runtime::download::state::PartState::load(&state_path)
+            .filter(|s| s.belongs_to(&plan.repo, &plan.revision, path, Some(*size), sha.as_deref()))
+            .map(|s| s.done_total().min(*size))
+            .unwrap_or(0);
+        needed = needed.saturating_add(size.saturating_sub(done));
+    }
+    needed
+}
+
+/// Refuses a download that cannot fit on the library drive before it starts, keeping the same reserve the
+/// downloader keeps for every file.
+pub fn check_plan_space(free_bytes: u64, needed: u64, reserve: u64) -> Result<(), String> {
+    let required = needed.saturating_add(reserve);
+    if free_bytes < required {
+        return Err(format!(
+            "not enough free disk space for the model: need {:.1} GB (including {:.1} GB reserve), only {:.1} GB free",
+            required as f64 / 1e9,
+            reserve as f64 / 1e9,
+            free_bytes as f64 / 1e9
+        ));
+    }
+    Ok(())
+}
+
 /// Runs the existing resumable downloader for all files of the plan, with pause/cancel controls and
 /// `task://progress` events, and leaves the model folder on success.
 pub async fn download_live_model(app: Arc<App>, h: AppHandle, task: String, ctl: Arc<TaskCtl>, plan: LiveModelPlan) -> Result<PathBuf, String> {
@@ -132,6 +185,26 @@ pub async fn download_live_model(app: Arc<App>, h: AppHandle, task: String, ctl:
             return Err(msg);
         }
     };
+    let downloads_dir = lib.downloads_dir();
+    if let Err(e) = std::fs::create_dir_all(&downloads_dir) {
+        let msg = format!("cannot create the downloads folder: {e}");
+        emit(&h, &task, "error", 0.0, json!({ "message": msg, "error": msg }));
+        return Err(msg);
+    }
+    let needed = remaining_bytes_for_plan(&plan, &dir, &downloads_dir);
+    let free = match fs4::available_space(&downloads_dir) {
+        Ok(n) => n,
+        Err(e) => {
+            let msg = format!("cannot read free disk space: {e}");
+            emit(&h, &task, "error", 0.0, json!({ "message": msg, "error": msg }));
+            return Err(msg);
+        }
+    };
+    if let Err(msg) = check_plan_space(free, needed, plinth_runtime::download::DEFAULT_SPACE_RESERVE_BYTES) {
+        app.log(&h, "error", "live", format!("Live model download refused: {msg}"));
+        emit(&h, &task, "error", 0.0, json!({ "message": msg, "error": msg }));
+        return Err(msg);
+    }
     let settings = app.settings();
     let cfg = DownloaderConfig::from_settings(&settings);
     let per: Arc<Mutex<HashMap<String, TaskProgress>>> = Arc::new(Mutex::new(HashMap::new()));

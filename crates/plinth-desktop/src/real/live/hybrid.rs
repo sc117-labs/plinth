@@ -19,7 +19,12 @@ use std::{
 };
 use tauri::{AppHandle, Emitter};
 
+/// Tower VRAM reserve for the F16 companions (measured ~5533 MiB, minus the fixed margin).
 pub const TOWER_RESERVE_MIB: u32 = 5471;
+/// Tower VRAM reserve for the Q8_0 companions with the lazy TTS `emb_text` patch: the measured
+/// F16->Q8 lazy tower delta is 1529 MiB (5533 -> 4004 MiB), so 5471 - 1529 = 3942 MiB.
+/// This lets an advertised 8 GB card (8192 MiB free) pass the auto budget: 8192 - 3942 - 900 - 512 = 2838 MiB >= 2400.
+pub const TOWER_RESERVE_Q8_MIB: u32 = 3942;
 pub const POLY_EXTRA_MIB: u32 = 900;
 pub const SAFETY_MIB: u32 = 512;
 pub const MIN_VRAM_MIB: u32 = 2400;
@@ -61,17 +66,41 @@ pub fn pick_free_loopback_port(exclude: &[u16]) -> Result<u16, String> {
     Err("cannot pick two distinct free loopback ports".into())
 }
 
-/// Budget formula from the launch contract: max_vram = clamp(free - 5471 - 900 - 512, 2400, cap).
-/// Below 2400 MiB raw the hybrid stack must refuse to start before spawning anything.
-pub fn compute_budget(free_mib: f64, cap_mib: u32) -> Result<HybridBudget, String> {
+/// The tower reserve the selected model folder actually needs: the Q8_0 companion set
+/// (`vision/`, `audio/`, `tts/` `*-Q8_0.gguf`, as the one-click download stages them) frees about
+/// 1.5 GiB versus the F16 set, so a small card's auto budget can run. A folder with F16 files
+/// (the engine prefers them when both exist) keeps the F16 reserve.
+pub fn tower_reserve_for_model(model: &Path) -> u32 {
+    let dir = if model.is_file() { model.parent().unwrap_or(model) } else { model };
+    let has = |needle: &str| {
+        ["vision", "audio", "tts"].iter().any(|folder| {
+            fs::read_dir(dir.join(folder)).ok().is_some_and(|rd| {
+                rd.flatten().any(|e| {
+                    let name = e.file_name().to_string_lossy().to_ascii_uppercase();
+                    name.ends_with(".GGUF") && name.contains(needle)
+                })
+            })
+        })
+    };
+    if has("Q8_0") && !has("-F16") {
+        TOWER_RESERVE_Q8_MIB
+    } else {
+        TOWER_RESERVE_MIB
+    }
+}
+
+/// Budget formula from the launch contract: max_vram = clamp(free - tower_reserve - 900 - 512, 2400, cap).
+/// `tower_reserve_mib` is 5471 for F16 companions or 3942 for the Q8_0 set (see
+/// [`tower_reserve_for_model`]). Below 2400 MiB raw the hybrid stack refuses to start before spawning anything.
+pub fn compute_budget_with_tower(free_mib: f64, cap_mib: u32, tower_reserve_mib: u32) -> Result<HybridBudget, String> {
     if !free_mib.is_finite() || free_mib <= 0.0 {
         return Err("GPU free memory could not be read for the hybrid stack".to_string());
     }
     let cap = if cap_mib < MIN_VRAM_MIB { MIN_VRAM_MIB } else { cap_mib };
-    let raw = free_mib - (TOWER_RESERVE_MIB + POLY_EXTRA_MIB + SAFETY_MIB) as f64;
+    let raw = free_mib - (tower_reserve_mib + POLY_EXTRA_MIB + SAFETY_MIB) as f64;
     if raw < MIN_VRAM_MIB as f64 {
         return Err(format!(
-            "GPU free {free_mib:.0} MiB too low for hybrid stack: raw budget {raw:.0} MiB < min {MIN_VRAM_MIB} MiB (tower reserve {TOWER_RESERVE_MIB} + poly extra {POLY_EXTRA_MIB} + safety {SAFETY_MIB})"
+            "GPU free {free_mib:.0} MiB too low for hybrid stack: raw budget {raw:.0} MiB < min {MIN_VRAM_MIB} MiB (tower reserve {tower_reserve_mib} + poly extra {POLY_EXTRA_MIB} + safety {SAFETY_MIB})"
         ));
     }
     let capped = raw.min(cap as f64).floor() as u32;
@@ -79,13 +108,18 @@ pub fn compute_budget(free_mib: f64, cap_mib: u32) -> Result<HybridBudget, Strin
     Ok(HybridBudget {
         max_vram_mib,
         gpu_free_mib: Some((free_mib * 10.0).round() / 10.0),
-        tower_reserve_mib: TOWER_RESERVE_MIB,
+        tower_reserve_mib,
         poly_extra_mib: POLY_EXTRA_MIB,
         safety_mib: SAFETY_MIB,
         raw_budget_mib: Some((raw * 10.0).round() / 10.0),
         cap_mib: cap,
         source: "auto".into(),
     })
+}
+
+/// Budget formula with the default F16 tower reserve; kept for callers that have no model folder.
+pub fn compute_budget(free_mib: f64, cap_mib: u32) -> Result<HybridBudget, String> {
+    compute_budget_with_tower(free_mib, cap_mib, TOWER_RESERVE_MIB)
 }
 
 /// Reads GPU0 free memory exactly as the contract allows: nvidia-smi fallback (no NVML dependency
@@ -155,6 +189,11 @@ fn get_u64(ov: &serde_json::Map<String, Value>, key: &str, default: u64, min: u6
 /// (ignored when max_vram_mib is manually overridden). Pure-llama tuning keys from the shared form are
 /// accepted and ignored because the hybrid contract fixes them.
 pub fn plan_params(free_mib: Option<f64>, overrides: &Value) -> Result<Value, String> {
+    plan_params_with_tower(free_mib, overrides, TOWER_RESERVE_MIB)
+}
+
+/// Effective hybrid launch parameters with the tower reserve sized for the selected model's companions.
+pub fn plan_params_with_tower(free_mib: Option<f64>, overrides: &Value, tower_reserve_mib: u32) -> Result<Value, String> {
     let ov = match overrides.as_object() {
         Some(m) => m.clone(),
         None if overrides.is_null() => serde_json::Map::new(),
@@ -174,7 +213,7 @@ pub fn plan_params(free_mib: Option<f64>, overrides: &Value) -> Result<Value, St
         HybridBudget {
             max_vram_mib: manual,
             gpu_free_mib: None,
-            tower_reserve_mib: TOWER_RESERVE_MIB,
+            tower_reserve_mib,
             poly_extra_mib: POLY_EXTRA_MIB,
             safety_mib: SAFETY_MIB,
             raw_budget_mib: None,
@@ -183,7 +222,7 @@ pub fn plan_params(free_mib: Option<f64>, overrides: &Value) -> Result<Value, St
         }
     } else {
         let free = free_mib.ok_or_else(|| "GPU0 free memory is required for the hybrid VRAM budget".to_string())?;
-        compute_budget(free, cap)?
+        compute_budget_with_tower(free, cap, tower_reserve_mib)?
     };
     let ram_experts_mib = get_u64(&ov, "ram_experts_mib", DEFAULT_RAM_EXPERTS_MIB as u64, 0, 131_072)? as u32;
     let explicit_port = |key: &str| -> Result<Option<u16>, String> {
