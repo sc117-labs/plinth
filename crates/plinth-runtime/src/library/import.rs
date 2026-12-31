@@ -314,6 +314,8 @@ impl Library {
         sink: &dyn ProgressSink,
     ) -> Result<ImportReport> {
         self.validate_model_folder_path(model_dir)?;
+        binding_recovery::refuse_delete(model_dir)?;
+        binding_recovery::test_hooks::run_after_recovery_check(model_dir);
         // Plan the old model before adding the staged temporary CAS references: this is the exact
         // old record/blob set, and a running/loading old model is refused before anything is staged.
         let old_plan = self.removal_plan_for(model_dir, false)?;
