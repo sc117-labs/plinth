@@ -5191,7 +5191,13 @@ mod tests {
                   "browser_download_url": "https://github.com/Niko1221/Strata/releases/download/v0.2.47/strata-control-0.1.99-windows-x86_64.zip" },
                 { "name": "strata-q4-lite-0.1.99-windows-x86_64-cuda-cuda13.tar.gz", "size": 702076075,
                   "digest": "sha256:c7b14c4fbbfd1319755ce16846e116e2941f21943a934fef8908943e8ced5795",
-                  "browser_download_url": "https://github.com/Niko1221/Strata/releases/download/v0.2.47/strata-q4-lite-0.1.99-windows-x86_64-cuda-cuda13.tar.gz" }
+                  "browser_download_url": "https://github.com/Niko1221/Strata/releases/download/v0.2.47/strata-q4-lite-0.1.99-windows-x86_64-cuda-cuda13.tar.gz" },
+                { "name": "strata-control-0.1.99-linux-x86_64.tar.gz", "size": 97434847,
+                  "digest": "sha256:504921c9c8ca5d14fdffc2a4e6e9547a57ae09312ceca32c1c6e05c40e5c2fd5",
+                  "browser_download_url": "https://github.com/Niko1221/Strata/releases/download/v0.2.47/strata-control-0.1.99-linux-x86_64.tar.gz" },
+                { "name": "strata-q4-lite-0.1.99-linux-x86_64-cuda-cuda13.tar.gz", "size": 844527965,
+                  "digest": "sha256:b7141c8439532224cd0f1c1dbe1dd41a70b18a5da0decda66354841aa716f656",
+                  "browser_download_url": "https://github.com/Niko1221/Strata/releases/download/v0.2.47/strata-q4-lite-0.1.99-linux-x86_64-cuda-cuda13.tar.gz" }
             ]
         });
         let release_body = serde_json::to_string(&release).unwrap();
@@ -5307,7 +5313,13 @@ mod tests {
                   "browser_download_url": "https://github.com/Niko1221/Strata/releases/download/v0.2.47/strata-control-0.1.99-windows-x86_64.zip" },
                 { "name": "strata-q4-lite-0.1.99-windows-x86_64-cuda-cuda13.tar.gz", "size": 702076075,
                   "digest": "sha256:c7b14c4fbbfd1319755ce16846e116e2941f21943a934fef8908943e8ced5795",
-                  "browser_download_url": "https://github.com/Niko1221/Strata/releases/download/v0.2.47/strata-q4-lite-0.1.99-windows-x86_64-cuda-cuda13.tar.gz" }
+                  "browser_download_url": "https://github.com/Niko1221/Strata/releases/download/v0.2.47/strata-q4-lite-0.1.99-windows-x86_64-cuda-cuda13.tar.gz" },
+                { "name": "strata-control-0.1.99-linux-x86_64.tar.gz", "size": 97434847,
+                  "digest": "sha256:504921c9c8ca5d14fdffc2a4e6e9547a57ae09312ceca32c1c6e05c40e5c2fd5",
+                  "browser_download_url": "https://github.com/Niko1221/Strata/releases/download/v0.2.47/strata-control-0.1.99-linux-x86_64.tar.gz" },
+                { "name": "strata-q4-lite-0.1.99-linux-x86_64-cuda-cuda13.tar.gz", "size": 844527965,
+                  "digest": "sha256:b7141c8439532224cd0f1c1dbe1dd41a70b18a5da0decda66354841aa716f656",
+                  "browser_download_url": "https://github.com/Niko1221/Strata/releases/download/v0.2.47/strata-q4-lite-0.1.99-linux-x86_64-cuda-cuda13.tar.gz" }
             ]
         });
         let release_body = serde_json::to_string(&release).unwrap();
