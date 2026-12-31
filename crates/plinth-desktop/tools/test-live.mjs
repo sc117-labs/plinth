@@ -705,6 +705,8 @@ test('full access: one switch in the coding-assistant settings, saved through li
   assert.match(api, /liveAgentAccess: \(mode\) => call\('live_agent_access', \{ mode \}\)/);
   assert.match(call, /api\.liveAgentAccess\(mode\)/);
   assert.match(view, /id="live-agent-access"[^>]*data-live-agent-access/);
+  assert.match(view, /<div class="live-agent-access-row"><label class="switch">/);
+  assert.match(readFileSync(path.join(ui, 'css/live.css'), 'utf8'), /\.live-agent-access-row \{ display: flex; align-items: center; \}/);
   assert.match(view, /live\.agent_access_note/);
   assert.match(screen, /session\.setAgentAccess\(box\.checked \? 'full' : 'ask'\)/);
   assert.match(view, /snapshot\.access === 'full'/);
@@ -900,9 +902,9 @@ test('typing mode: call without a microphone, keep camera, typed turns enter the
   const css = read('css/live.css');
   assert.match(screen, /id="live-type-input"[^>]*type="text"/);
   assert.match(screen, /id="live-type-send"[^>]*data-action="live-type-send"/);
-  assert.match(screen, /id="live-mic-off"/);
+  assert.doesNotMatch(screen, /id="live-mic-off"/);
+  assert.match(screen, /if \(mode === 'listening' && call\.typing\) return t\(call\.micOffKey \|\| 'live\.hint_type'\)/);
   assert.match(screen, /export function onKey\(e\) \{[\s\S]*?composing\(e\)[\s\S]*?void sendTyped\(\)/);
-  assert.match(screen, /\$\('#live-mic-off', root\)/);
   assert.match(screen, /const typeRow = \$\('#live-type-row', root\);\s*if \(typeRow\) typeRow\.hidden = state\.status !== 'listening';/);
   assert.match(controller, /call\.typing = !capture\.micReady/);
   assert.match(controller, /if \(call\.typing\) extra\.typing = true/);
@@ -911,7 +913,7 @@ test('typing mode: call without a microphone, keep camera, typed turns enter the
   assert.match(api, /liveSetTyping: \(typing\) => call\('live_set_typing'/);
   assert.match(css, /\.live-type \{[^}]*display: flex/);
   assert.match(css, /\.live-room \.live-type-send\.btn \{[^}]*border:/);
-  assert.match(css, /\.live-mic-off\[hidden\]/);
+  assert.doesNotMatch(css, /\.live-mic-off/);
   const backend = readFileSync(path.join(desktop, 'src/real/live/mod.rs'), 'utf8');
   assert.match(backend, /pub async fn send_text\(app: &Arc<App>, text: &str/);
   assert.match(backend, /\"type\": \"input\.standalone_event\"/);
@@ -921,6 +923,25 @@ test('typing mode: call without a microphone, keep camera, typed turns enter the
   for (const key of ['live.status_typing', 'live.hint_type', 'live.type_label', 'live.type_placeholder', 'live.type_send', 'live.type_failed', 'live.mic_off_missing', 'live.mic_off_denied', 'live.mic_off_busy', 'live.mic_off_unavailable', 'msg.live_invalid_text']) {
     assert.ok(zh[key] && en[key], key);
   }
+  // One short reason line in typing mode, no duplicate pill; the card hint follows typing vs voice.
+  assert.match(screen, /typing \? 'live\.confirm_type_or_click' : 'live\.confirm_speak_or_click'/);
+  assert.match(screen, /ico\(typing \? 'send' : 'mic', true\)/);
+  for (const key of ['live.confirm_type_or_click', 'live.agent_type_send_or_click', 'live.agent_perm_type']) {
+    assert.ok(zh[key] && en[key], key);
+  }
+  assert.match(en['live.confirm_type_or_click'], /Type "yes".*"no"/);
+  assert.match(zh['live.confirm_type_or_click'], /输入“yes”.*“no”/);
+  assert.match(en['live.mic_off_missing'], /No microphone/);
+  assert.match(zh['live.mic_off_missing'], /没有找到麦克风/);
+  for (const key of ['live.mic_off_missing', 'live.mic_off_denied', 'live.mic_off_busy', 'live.mic_off_unavailable', 'live.hint_type']) {
+    assert.ok(String(en[key]).length <= 40 && String(zh[key]).length <= 18, key);
+  }
+  // The card is focused for screen readers; no second clipped focus ring around its border.
+  assert.match(css, /\.live-confirm-card:focus, \.live-confirm-card:focus-visible \{ outline: none; \}/);
+  assert.match(en['live.convs_note'], /typed messages|messages/);
+  assert.match(zh['live.convs_note'], /输入的文字/);
+  assert.doesNotMatch(en['live.convs_note'], /gives no text/);
+  assert.doesNotMatch(zh['live.convs_note'], /不提供你说话的文字/);
 });
 
 test('coding assistant cards read Installed with version, name what Connect installs and never show 0 MB', () => {
@@ -932,8 +953,12 @@ test('coding assistant cards read Installed with version, name what Connect inst
   assert.match(view, /if \(agent\.found\) return t\('live\.agent_installed'\)/);
   assert.match(view, /function agentDownloadSize\(bytes\) \{[\s\S]*?n >= 1e6[\s\S]*?MB[\s\S]*?n >= 1e3[\s\S]*?KB/);
   assert.match(view, /function connectLine\(agent\) \{[\s\S]*?live\.agent_connect_installs[\s\S]*?live\.agent_connect_checks/);
-  assert.match(view, /const size = bytes > 0 \? t\('live\.agent_download_size'/);
-  assert.match(view, /size \? `<p class="t-meta live-agent-download-size">/);
+  assert.match(view, /const size = bytes > 0 \? agentDownloadSize\(bytes\) : ''/);
+  assert.match(view, /const connectLabel = size \? t\('live\.agent_connect_size', \{ size \}\) : t\('live\.agent_connect'\)/);
+  assert.doesNotMatch(view, /live-agent-download-size/);
+  assert.ok(zh['live.agent_connect_size'] && en['live.agent_connect_size']);
+  assert.match(en['live.agent_connect_size'], /Connect \{size\}/);
+  assert.match(zh['live.agent_connect_size'], /连接 \{size\}/);
   for (const key of ['live.agent_installed', 'live.agent_connect_installs', 'live.agent_connect_checks', 'live.agent_what_claude', 'live.agent_what_codex', 'live.agent_what_pi', 'live.agent_what_bridge', 'live.agent_note_cli_too_old']) {
     assert.ok(zh[key] && en[key], key);
   }
