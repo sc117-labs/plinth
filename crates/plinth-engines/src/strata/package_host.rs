@@ -28,6 +28,7 @@ use crate::{
     download::sha256_file,
     engine_manifest::{self, Doc, TrustedManifest},
     extract,
+    strata::publisher_feed::TrustedPublisherFeed,
     types::EngineId,
     update::{other::TargetFile, ChecksumTrust, Updater},
 };
@@ -466,7 +467,10 @@ struct VerificationRecord {
 pub struct VerifiedPackageHost {
     library: PathBuf,
     manifest: Option<ManifestState>,
+    publisher_feed: Option<TrustedPublisherFeed>,
     budget: Option<Budget>,
+    #[cfg(test)]
+    publisher_feed_keys: Option<Vec<(&'static str, &'static str)>>,
 }
 
 impl VerifiedPackageHost {
@@ -484,7 +488,39 @@ impl VerifiedPackageHost {
         Ok(Self {
             library: library.to_path_buf(),
             manifest: Some(ManifestState::from_trusted(manifest, accepted_sequence)?),
+            publisher_feed: None,
             budget,
+            #[cfg(test)]
+            publisher_feed_keys: None,
+        })
+    }
+
+    /// Create a host from a verified manifest, a verified publisher feed, or both. For Strata the
+    /// Plinth manifest is optional: an exact entry in a verified publisher feed authorizes the
+    /// package just as an exact manifest entry does.
+    pub fn new_with_sources(
+        library: &Path,
+        manifest: Option<&TrustedManifest>,
+        accepted_sequence: Option<u64>,
+        publisher_feed: Option<&TrustedPublisherFeed>,
+    ) -> Result<Self> {
+        plain_path(library)?;
+        require(
+            library.is_dir(),
+            "library root must be an existing directory",
+        )?;
+        let budget = crate::Library::new(library.to_path_buf())
+            .budget()
+            .map_err(crate_error)?;
+        Ok(Self {
+            library: library.to_path_buf(),
+            manifest: manifest
+                .map(|m| ManifestState::from_trusted(m, accepted_sequence.unwrap_or(0)))
+                .transpose()?,
+            publisher_feed: publisher_feed.cloned(),
+            budget,
+            #[cfg(test)]
+            publisher_feed_keys: None,
         })
     }
 
@@ -517,8 +553,17 @@ impl VerifiedPackageHost {
         Ok(Self {
             library: library.to_path_buf(),
             manifest: None,
+            publisher_feed: None,
             budget,
+            #[cfg(test)]
+            publisher_feed_keys: None,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_publisher_keys(mut self, keys: &[(&'static str, &'static str)]) -> Self {
+        self.publisher_feed_keys = Some(keys.to_vec());
+        self
     }
 
     pub(crate) fn with_budget(mut self, budget: Option<Budget>) -> Self {
@@ -553,6 +598,95 @@ impl VerifiedPackageHost {
             .join(archive_name)
     }
 
+    /// Where the exact publisher feed bytes that vouched for a package are kept.
+    pub fn publisher_feed_path(&self, key: &Key) -> PathBuf {
+        self.library
+            .join(RECORD_DIR)
+            .join(format!("{}.feed.json", key.directory()))
+    }
+
+    /// Where the detached signature of that stored publisher feed is kept.
+    pub fn publisher_feed_signature_path(&self, key: &Key) -> PathBuf {
+        self.library
+            .join(RECORD_DIR)
+            .join(format!("{}.feed.sig", key.directory()))
+    }
+
+    fn read_stored_feed(&self, key: &Key) -> Result<Option<TrustedPublisherFeed>> {
+        let feed_path = self.publisher_feed_path(key);
+        let sig_path = self.publisher_feed_signature_path(key);
+        if !exists(&feed_path)? {
+            return Ok(None);
+        }
+        plain_path(&feed_path)?;
+        plain_path(&sig_path)?;
+        let bytes = read_small(&feed_path, 16 * 1024 * 1024)?;
+        if !exists(&sig_path)? {
+            return Err(invalid("stored Strata publisher feed signature is missing"));
+        }
+        let sig_bytes = read_small(&sig_path, 64 * 1024)?;
+        let signature = String::from_utf8(sig_bytes)
+            .map_err(|_| invalid("stored Strata publisher feed signature is not UTF-8"))?;
+        #[cfg(test)]
+        let verified = match &self.publisher_feed_keys {
+            Some(keys) => TrustedPublisherFeed::verify_stored_with_keys(&bytes, &signature, keys),
+            None => TrustedPublisherFeed::verify_stored(&bytes, &signature),
+        };
+        #[cfg(not(test))]
+        let verified = TrustedPublisherFeed::verify_stored(&bytes, &signature);
+        verified.map(Some).map_err(|problem| {
+            invalid(format!(
+                "stored Strata publisher feed is not valid: {}",
+                problem.sentence()
+            ))
+        })
+    }
+
+    /// Accept an exact entry in the current verified Plinth manifest OR in a verified
+    /// publisher feed. Manifest freshness only constrains the manifest path; a stored feed
+    /// keeps launch working offline, after expiry, or after a newer feed drops the version.
+    fn authorize_entry(&self, asset: &Asset) -> Result<EntrySource> {
+        let manifest_err = match &self.manifest {
+            Some(_) => match self.current_manifest() {
+                Ok(current) => match current.signed_entry(asset) {
+                    Ok(()) => return Ok(EntrySource::Manifest),
+                    Err(e) => Some(e),
+                },
+                Err(e) => Some(e),
+            },
+            None => None,
+        };
+        if self
+            .publisher_feed
+            .as_ref()
+            .is_some_and(|feed| feed.matches_asset(asset))
+        {
+            return Ok(EntrySource::PublisherFeed);
+        }
+        let stored = self.read_stored_feed(&asset.key)?;
+        if let Some(feed) = stored {
+            if feed.matches_asset(asset) {
+                return Ok(EntrySource::PublisherFeed);
+            }
+            if manifest_err.is_none() {
+                return Err(invalid(
+                    "package is not an exact Strata version/release entry in the verified publisher feed",
+                ));
+            }
+        }
+        if let Some(e) = manifest_err {
+            return Err(e);
+        }
+        if self.publisher_feed.is_some() {
+            return Err(invalid(
+                "package is not an exact Strata version/release entry in the verified publisher feed",
+            ));
+        }
+        Err(unavailable(
+            "no current verified signed engine manifest or stored publisher feed is loaded",
+        ))
+    }
+
     fn current_manifest(&self) -> Result<&ManifestState> {
         let manifest = self
             .manifest
@@ -579,7 +713,7 @@ impl VerifiedPackageHost {
 
     fn check_record_header(
         &self,
-        current: &ManifestState,
+        manifest_sequence: Option<u64>,
         package: &Installed,
         asset: &Asset,
         record: &VerificationRecord,
@@ -592,10 +726,12 @@ impl VerifiedPackageHost {
             record.key == package.key && record.asset == *asset,
             "verification record does not match the installed release",
         )?;
-        require(
-            record.manifest_sequence <= current.sequence,
-            "current signed manifest is older than the persisted verification record",
-        )?;
+        if let Some(sequence) = manifest_sequence {
+            require(
+                record.manifest_sequence <= sequence,
+                "current signed manifest is older than the persisted verification record",
+            )?;
+        }
         require(
             record.archive_name == asset.source.name
                 && record.archive_size == asset.source.size
@@ -628,10 +764,18 @@ impl VerifiedPackageHost {
     }
 }
 
+enum EntrySource {
+    Manifest,
+    PublisherFeed,
+}
+
 impl PackageHost for VerifiedPackageHost {
+    fn authorize_source(&self, asset: &Asset) -> Result<()> {
+        self.authorize_entry(asset).map(|_| ())
+    }
+
     fn authorize_release(&self, asset: &Asset, staged: &Candidate) -> Result<()> {
-        let current = self.current_manifest()?;
-        current.signed_entry(asset)?;
+        self.authorize_entry(asset)?;
         require(asset.key == *staged.key(), "release and candidate differ")?;
         plain_path(staged.root())?;
         verify_files(staged.root(), staged.files())?;
@@ -645,7 +789,6 @@ impl PackageHost for VerifiedPackageHost {
     }
 
     fn recheck(&self, package: &Installed) -> Result<()> {
-        let current = self.current_manifest()?;
         require(
             !package.legacy,
             "legacy packages have no verified release record",
@@ -658,7 +801,11 @@ impl PackageHost for VerifiedPackageHost {
             asset.key == package.key,
             "installed package key differs from its release",
         )?;
-        current.signed_entry(asset)?;
+        let source = self.authorize_entry(asset)?;
+        let manifest_sequence = match source {
+            EntrySource::Manifest => Some(self.current_manifest()?.sequence),
+            EntrySource::PublisherFeed => None,
+        };
         plain_path(&package.root)?;
         let expected_parent = self.library.join("engines").join("strata");
         require(
@@ -728,7 +875,7 @@ impl PackageHost for VerifiedPackageHost {
                 contents.files
             }
         };
-        self.check_record_header(current, package, asset, &record)?;
+        self.check_record_header(manifest_sequence, package, asset, &record)?;
         require(
             canonical_files(&record.files)? == expected,
             "verification record file table differs from the verified archive",
@@ -812,10 +959,13 @@ fn persist_record(host: &VerifiedPackageHost, record: &VerificationRecord) -> Re
 }
 
 fn restore_record(host: &VerifiedPackageHost, key: &Key, previous: Option<Vec<u8>>) -> Result<()> {
-    let path = host.verification_record_path(key);
+    restore_file(&host.verification_record_path(key), previous)
+}
+
+fn restore_file(path: &Path, previous: Option<Vec<u8>>) -> Result<()> {
     match previous {
-        Some(bytes) => write_atomic(&path, &bytes),
-        None => match fs::remove_file(&path) {
+        Some(bytes) => write_atomic(path, &bytes),
+        None => match fs::remove_file(path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error),
@@ -1352,7 +1502,10 @@ struct InstallRollback<'a> {
     retained: Option<RetainedArchive>,
     charge_claim: Option<ChargeClaim>,
     previous_record: Option<Vec<u8>>,
+    previous_feed: Option<Vec<u8>>,
+    previous_feed_sig: Option<Vec<u8>>,
     record_touched: bool,
+    feed_touched: bool,
     committed: bool,
 }
 
@@ -1456,6 +1609,21 @@ impl InstallRollback<'_> {
                     failures.push(format!("could not restore verification record: {error}"));
                 }
             }
+            if self.feed_touched {
+                self.feed_touched = false;
+                if let Err(error) = restore_file(
+                    &self.host.publisher_feed_path(&self.asset.key),
+                    self.previous_feed.take(),
+                ) {
+                    failures.push(format!("could not restore stored publisher feed: {error}"));
+                }
+                if let Err(error) = restore_file(
+                    &self.host.publisher_feed_signature_path(&self.asset.key),
+                    self.previous_feed_sig.take(),
+                ) {
+                    failures.push(format!("could not restore stored publisher feed signature: {error}"));
+                }
+            }
             if let Some(stage) = self.stage.take() {
                 if let Err(error) = cleanup_stage(stage, self.budget.as_ref()) {
                     failures.push(format!("could not clean staging: {error}"));
@@ -1509,7 +1677,7 @@ fn same_verified_release(existing: &Asset, incoming: &Asset) -> bool {
         && existing.archs == incoming.archs
 }
 
-fn check_target(current: &ManifestState, asset: &Asset, target: &TargetFile) -> Result<()> {
+fn check_target(host: &VerifiedPackageHost, asset: &Asset, target: &TargetFile) -> Result<()> {
     require(
         target.trust.is_trusted()
             && target.trust != ChecksumTrust::MirrorOnly
@@ -1532,7 +1700,7 @@ fn check_target(current: &ManifestState, asset: &Asset, target: &TargetFile) -> 
             == Some(asset.source.tag.as_str()),
         "download URL differs from the Strata producer",
     )?;
-    current.signed_entry(asset)
+    host.authorize_entry(asset).map(|_| ())
 }
 
 fn verify_archive_file(asset: &Asset, archive: &Path) -> Result<()> {
@@ -1693,6 +1861,53 @@ pub(crate) fn current_sequence(lib: &crate::Library, manifest: &TrustedManifest)
     manifest_freshness_at(lib, manifest.doc(), manifest.sequence(), now)
 }
 
+/// Whether a verified publisher feed lists both files of a pair offer.
+fn feed_covers_pair(
+    feed: Option<&TrustedPublisherFeed>,
+    offer: &crate::update::other::StrataPairOffer,
+) -> bool {
+    feed.is_some_and(|feed| {
+        feed.matches(
+            &offer.control_target.name,
+            offer.control_target.size,
+            offer.control_target.sha256.as_deref().unwrap_or_default(),
+        ) && feed.matches(
+            &offer.engine_target.name,
+            offer.engine_target.size,
+            offer.engine_target.sha256.as_deref().unwrap_or_default(),
+        )
+    })
+}
+
+/// Resolve the manifest snapshot to use for an install/plan. For Strata the manifest is optional:
+/// when the verified publisher feed covers the package(s), a missing, expired or watermark-lagging
+/// manifest does not limit which version can be installed. Without feed coverage the existing
+/// manifest requirement and error messages are kept.
+fn install_manifest_sources(
+    updater: &Updater,
+    feed_covers: bool,
+) -> Result<Option<(TrustedManifest, u64)>> {
+    // For Strata the manifest is optional and never limits which versions the verified publisher
+    // feed authorizes: when the feed covers the package(s), do not even depend on fetching it.
+    if feed_covers {
+        return Ok(None);
+    }
+    match updater.trusted_manifest() {
+        Ok(manifest) => match current_sequence(updater.library(), &manifest) {
+            Ok(sequence) => Ok(Some((manifest, sequence))),
+            Err(_) if feed_covers => Ok(None),
+            Err(error) => Err(error),
+        },
+        Err(problem) => {
+            if feed_covers {
+                Ok(None)
+            } else {
+                Err(unavailable(&problem.sentence()))
+            }
+        }
+    }
+}
+
 /// Explicitly install one signed package without changing the selection.
 /// Build the host, policy and store together. In particular, an existing
 /// destination must be reopened by this updater's verified policy.
@@ -1702,17 +1917,44 @@ pub fn install_verified_package(
     target: &TargetFile,
     sink: &dyn Progress,
 ) -> Result<Installed> {
+    let feed = updater.verified_publisher_feed(crate::strata::publisher_feed::MAIN_FEED);
+    install_verified_package_with_feed(updater, asset, target, feed.as_ref(), sink)
+}
+
+pub(crate) fn install_verified_package_with_feed(
+    updater: &Updater,
+    asset: &Asset,
+    target: &TargetFile,
+    explicit_feed: Option<&TrustedPublisherFeed>,
+    sink: &dyn Progress,
+) -> Result<Installed> {
+    let feed = explicit_feed
+        .cloned()
+        .or_else(|| updater.verified_publisher_feed(crate::strata::publisher_feed::MAIN_FEED));
+    let feed_covers = feed.as_ref().is_some_and(|feed| feed.matches_asset(asset));
+    let sources = install_manifest_sources(updater, feed_covers)?;
     let lib = updater.library();
-    let manifest = updater
-        .trusted_manifest()
-        .map_err(|e| unavailable(&e.sentence()))?;
-    let sequence = current_sequence(lib, &manifest)?;
     let budget = updater.budget().map_err(crate_error)?;
-    let host = &VerifiedPackageHost::new(lib.root(), &manifest, sequence)?
-        .with_budget(budget.clone());
-    let policy = &SignedPackagePolicy::new(&manifest, sequence, host)?;
-    let store = &Store::new(lib.root(), policy)?;
-    install_verified_prepared(updater, host, policy, store, asset, target, sink, budget)
+    let host = VerifiedPackageHost::new_with_sources(
+        lib.root(),
+        sources.as_ref().map(|(manifest, _)| manifest),
+        sources.as_ref().map(|(_, sequence)| *sequence),
+        feed.as_ref(),
+    )?
+    .with_budget(budget.clone());
+    #[cfg(test)]
+    let host = match updater.test_publisher_feed_keys.as_deref() {
+        Some(keys) => host.with_test_publisher_keys(keys),
+        None => host,
+    };
+    let policy = SignedPackagePolicy::new_optional(
+        sources.as_ref().map(|(manifest, _)| manifest),
+        feed.as_ref(),
+        sources.as_ref().map(|(_, sequence)| *sequence),
+        &host,
+    )?;
+    let store = &Store::new(lib.root(), &policy)?;
+    install_verified_prepared(updater, &host, &policy, store, asset, target, sink, budget)
 }
 
 /// What an explicit verified Engine + Control package install still needs to
@@ -1734,7 +1976,7 @@ fn existing_verified_package(
     asset: &Asset,
     target: &TargetFile,
 ) -> Result<Option<Installed>> {
-    check_target(host.current_manifest()?, asset, target)?;
+    check_target(host, asset, target)?;
     let destination = store.destination(&asset.key);
     if !exists(&destination)? {
         return Ok(None);
@@ -1755,7 +1997,7 @@ fn existing_verified_package(
             .is_some_and(|old| same_verified_release(old, asset)),
         "another release already occupies this package destination; refusing to replace it",
     )?;
-    host.current_manifest()?;
+    host.authorize_entry(asset)?;
     Ok(Some(existing))
 }
 
@@ -1766,14 +2008,30 @@ pub fn plan_verified_strata_pair(
     offer: &crate::update::other::StrataPairOffer,
 ) -> Result<StrataPairPlan> {
     let lib = updater.library();
-    let manifest = updater
-        .trusted_manifest()
-        .map_err(|e| unavailable(&e.sentence()))?;
-    let sequence = current_sequence(lib, &manifest)?;
+    let feed = offer
+        .publisher_feed
+        .clone()
+        .or_else(|| updater.verified_publisher_feed(crate::strata::publisher_feed::MAIN_FEED));
+    let sources = install_manifest_sources(updater, feed_covers_pair(feed.as_ref(), offer))?;
     let budget = updater.budget().map_err(crate_error)?;
-    let host = VerifiedPackageHost::new(lib.root(), &manifest, sequence)?
-        .with_budget(budget.clone());
-    let policy = SignedPackagePolicy::new(&manifest, sequence, &host)?;
+    let host = VerifiedPackageHost::new_with_sources(
+        lib.root(),
+        sources.as_ref().map(|(manifest, _)| manifest),
+        sources.as_ref().map(|(_, sequence)| *sequence),
+        feed.as_ref(),
+    )?
+    .with_budget(budget.clone());
+    #[cfg(test)]
+    let host = match updater.test_publisher_feed_keys.as_deref() {
+        Some(keys) => host.with_test_publisher_keys(keys),
+        None => host,
+    };
+    let policy = SignedPackagePolicy::new_optional(
+        sources.as_ref().map(|(manifest, _)| manifest),
+        feed.as_ref(),
+        sources.as_ref().map(|(_, sequence)| *sequence),
+        &host,
+    )?;
     let store = Store::new(lib.root(), &policy)?;
     let control_present =
         existing_verified_package(&host, &store, &offer.control, &offer.control_target)?
@@ -1820,8 +2078,20 @@ pub fn install_verified_strata_pair(
     offer: &crate::update::other::StrataPairOffer,
     sink: &dyn Progress,
 ) -> Result<InstalledStrataPair> {
-    let control = install_verified_package(updater, &offer.control, &offer.control_target, sink)?;
-    let engine = install_verified_package(updater, &offer.engine, &offer.engine_target, sink)?;
+    let control = install_verified_package_with_feed(
+        updater,
+        &offer.control,
+        &offer.control_target,
+        offer.publisher_feed.as_ref(),
+        sink,
+    )?;
+    let engine = install_verified_package_with_feed(
+        updater,
+        &offer.engine,
+        &offer.engine_target,
+        offer.publisher_feed.as_ref(),
+        sink,
+    )?;
     let activation = Activation {
         package: engine.clone(),
         control: Some(control.clone()),
@@ -1851,13 +2121,13 @@ fn install_verified_prepared(
     sink: &dyn Progress,
     budget: Option<Budget>,
 ) -> Result<Installed> {
-    check_target(host.current_manifest()?, asset, target)?;
+    check_target(host, asset, target)?;
 
     // Serialize the record-and-publish step for this exact package key. The
     // existing store also locks its destination, so other writers are covered
     // even when they do not use this installer.
     let _install_lock = install_lock(host.library(), &asset.key)?;
-    host.current_manifest()?;
+    host.authorize_entry(asset)?;
 
     if let Some(existing) = existing_verified_package(host, store, asset, target)? {
         return Ok(existing);
@@ -1879,7 +2149,10 @@ fn install_verified_prepared(
         retained: None,
         charge_claim: None,
         previous_record: None,
+        previous_feed: None,
+        previous_feed_sig: None,
         record_touched: false,
+        feed_touched: false,
         committed: false,
     };
     let result = (|| -> Result<Installed> {
@@ -1939,7 +2212,7 @@ fn install_verified_prepared(
         if sink.cancelled() {
             return Err(crate_error(crate::Error::Cancelled));
         }
-        let sequence = host.current_manifest()?.sequence;
+        let sequence = host.manifest.as_ref().map(|m| m.sequence).unwrap_or(0);
         let record = VerificationRecord {
             schema: RECORD_SCHEMA,
             key: asset.key.clone(),
@@ -1974,6 +2247,29 @@ fn install_verified_prepared(
         } else {
             archive.clone()
         };
+        if let Some(feed) = host.publisher_feed.as_ref().filter(|feed| feed.matches_asset(asset)) {
+            let feed_path = host.publisher_feed_path(&asset.key);
+            let sig_path = host.publisher_feed_signature_path(&asset.key);
+            if exists(&feed_path)? {
+                plain_path(&feed_path)?;
+            }
+            if exists(&sig_path)? {
+                plain_path(&sig_path)?;
+            }
+            guard.previous_feed = match fs::read(&feed_path) {
+                Ok(bytes) => Some(bytes),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error),
+            };
+            guard.previous_feed_sig = match fs::read(&sig_path) {
+                Ok(bytes) => Some(bytes),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error),
+            };
+            guard.feed_touched = true;
+            write_atomic(&feed_path, feed.raw())?;
+            write_atomic(&sig_path, feed.signature().as_bytes())?;
+        }
         persist_record(host, &record)?;
         guard.record_touched = true;
         if sink.cancelled() {

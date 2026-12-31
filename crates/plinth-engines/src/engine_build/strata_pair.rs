@@ -535,35 +535,153 @@ fn commit(staged: &Path, dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn verified<T>(
+#[derive(Clone)]
+struct PairSources {
+    manifest: Option<TrustedManifest>,
+    accepted_sequence: Option<u64>,
+    feed: Option<crate::strata::publisher_feed::TrustedPublisherFeed>,
+    #[cfg(test)]
+    test_keys: Option<Vec<(&'static str, &'static str)>>,
+}
+
+impl PairSources {
+    #[cfg(test)]
+    fn manifest_sources(manifest: &TrustedManifest, accepted_sequence: u64) -> Self {
+        Self {
+            manifest: Some(manifest.clone()),
+            accepted_sequence: Some(accepted_sequence),
+            feed: None,
+            test_keys: None,
+        }
+    }
+
+    fn check_current(&self, lib: &Library) -> Result<()> {
+        if let Some(manifest) = &self.manifest {
+            current(lib, manifest)?;
+        }
+        Ok(())
+    }
+
+    fn host(&self, lib: &Library) -> Result<VerifiedPackageHost> {
+        let host = VerifiedPackageHost::new_with_sources(
+            lib.root(),
+            self.manifest.as_ref(),
+            self.accepted_sequence,
+            self.feed.as_ref(),
+        )?;
+        #[cfg(test)]
+        if let Some(keys) = self.test_keys.as_deref() {
+            return Ok(host.with_test_publisher_keys(keys));
+        }
+        Ok(host)
+    }
+
+    fn policy<'a>(&self, host: &'a VerifiedPackageHost) -> Result<SignedPackagePolicy<'a>> {
+        SignedPackagePolicy::new_optional(
+            self.manifest.as_ref(),
+            self.feed.as_ref(),
+            self.accepted_sequence,
+            host,
+        )
+    }
+}
+
+fn verified_with_sources<T>(
     lib: &Library,
-    manifest: &TrustedManifest,
+    sources: &PairSources,
     op: impl FnOnce(&Store<'_>) -> Result<T>,
 ) -> Result<T> {
-    let sequence = current(lib, manifest)?;
-    let host = VerifiedPackageHost::new(lib.root(), manifest, sequence)?;
-    let policy = SignedPackagePolicy::new(manifest, sequence, &host)?;
+    sources.check_current(lib)?;
+    let host = sources.host(lib)?;
+    let policy = sources.policy(&host)?;
     op(&Store::new(lib.root(), &policy)?)
 }
 
-fn snapshot(updater: &Updater) -> Result<TrustedManifest> {
-    updater.trusted_manifest().map_err(|e| invalid(&e.sentence()))
+fn stored_pair_feed(host: &VerifiedPackageHost, selected: &Activation) -> bool {
+    let engine_ok = host.publisher_feed_path(&selected.package.key).is_file()
+        && host
+            .publisher_feed_signature_path(&selected.package.key)
+            .is_file();
+    let control_ok = selected.control.as_ref().is_none_or(|control| {
+        host.publisher_feed_path(&control.key).is_file()
+            && host.publisher_feed_signature_path(&control.key).is_file()
+    });
+    engine_ok && control_ok
+}
+
+fn resolve_sources(updater: &Updater, selected: &Activation) -> Result<PairSources> {
+    let lib = updater.library();
+    let feed = updater.verified_publisher_feed(crate::strata::publisher_feed::MAIN_FEED);
+    let feed_covered = feed.as_ref().is_some_and(|feed| {
+        selected
+            .package
+            .source
+            .as_ref()
+            .is_some_and(|asset| feed.matches_asset(asset))
+            && selected.control.as_ref().is_none_or(|control| {
+                control
+                    .source
+                    .as_ref()
+                    .is_some_and(|asset| feed.matches_asset(asset))
+            })
+    });
+    let stored_feed = VerifiedPackageHost::without_current_manifest(lib.root())
+        .is_ok_and(|host| stored_pair_feed(&host, selected));
+    // A verified publisher feed (or the feed stored with the installed pair) is a complete
+    // release authority for Strata: skip the optional Plinth manifest entirely so register and
+    // reopen work offline and do not depend on a manifest fetch or watermark.
+    if feed_covered || stored_feed {
+        return Ok(PairSources {
+            manifest: None,
+            accepted_sequence: None,
+            feed,
+            #[cfg(test)]
+            test_keys: updater.test_publisher_feed_keys.clone(),
+        });
+    }
+    match updater.trusted_manifest() {
+        Ok(manifest) => match current(lib, &manifest) {
+            Ok(sequence) => Ok(PairSources {
+                manifest: Some(manifest),
+                accepted_sequence: Some(sequence),
+                feed,
+                #[cfg(test)]
+                test_keys: updater.test_publisher_feed_keys.clone(),
+            }),
+            Err(error) => Err(error),
+        },
+        Err(problem) => Err(invalid(&problem.sentence())),
+    }
 }
 
 /// Explicitly register already installed packages. May load the signed index
 /// before locking. Returns any compatibility advisory without activating either package.
 pub fn register(updater: &Updater, selected: &Activation, backend: Backend) -> Result<Option<String>> {
-    let manifest = snapshot(updater)?;
+    let sources = resolve_sources(updater, selected)?;
     let lib = updater.library();
-    verified(lib, &manifest, |store| register_in(store, selected, backend, &manifest))
+    verified_with_sources(lib, &sources, |store| {
+        register_in_optional(store, selected, backend, sources.manifest.as_ref())
+    })
 }
 
-fn register_in(store: &Store<'_>, selected: &Activation, backend: Backend, manifest: &TrustedManifest) -> Result<Option<String>> {
+fn register_in_optional(
+    store: &Store<'_>,
+    selected: &Activation,
+    backend: Backend,
+    manifest: Option<&TrustedManifest>,
+) -> Result<Option<String>> {
     let (_locks, dir) = acquire(store, selected, backend)?;
     let warning = store.assess(selected)?;
-    current(&Library::new(store.library_root()), manifest)?;
+    if let Some(manifest) = manifest {
+        current(&Library::new(store.library_root()), manifest)?;
+    }
     publish(store, &dir, selected, backend)?;
     Ok(warning)
+}
+
+#[cfg(test)]
+fn register_in(store: &Store<'_>, selected: &Activation, backend: Backend, manifest: &TrustedManifest) -> Result<Option<String>> {
+    register_in_optional(store, selected, backend, Some(manifest))
 }
 
 /// Keep this guard until handoff. Drop it before awaiting user confirmation.
@@ -572,7 +690,7 @@ fn register_in(store: &Store<'_>, selected: &Activation, backend: Backend, manif
 pub struct LockedPair {
     _locks: Locks,
     lib: Library,
-    manifest: TrustedManifest,
+    sources: PairSources,
     selected: Activation,
     build: InstalledBuild,
     record_id: String,
@@ -589,7 +707,7 @@ impl LockedPair {
     }
 
     pub fn recheck(&self) -> Result<()> {
-        verified(&self.lib, &self.manifest, |store| self.recheck_in(store))
+        verified_with_sources(&self.lib, &self.sources, |store| self.recheck_in(store))
     }
 
     fn recheck_in(&self, store: &Store<'_>) -> Result<()> {
@@ -598,19 +716,26 @@ impl LockedPair {
         if build != self.build || id != self.record_id {
             return Err(invalid("paired installation changed before handoff"));
         }
-        current(&self.lib, &self.manifest)?;
+        self.sources.check_current(&self.lib)?;
         Ok(())
     }
 }
 
 /// Reopen exactly the independently selected packages, never a legacy alias or active pointer.
 pub fn reopen(updater: &Updater, selected: &Activation, backend: Backend) -> Result<LockedPair> {
-    let manifest = snapshot(updater)?;
+    let sources = resolve_sources(updater, selected)?;
     let lib = updater.library();
-    verified(lib, &manifest, |store| reopen_in(store, selected, backend, &manifest))
+    verified_with_sources(lib, &sources, |store| {
+        reopen_in_optional(store, selected, backend, &sources)
+    })
 }
 
-fn reopen_in(store: &Store<'_>, selected: &Activation, backend: Backend, manifest: &TrustedManifest) -> Result<LockedPair> {
+fn reopen_in_optional(
+    store: &Store<'_>,
+    selected: &Activation,
+    backend: Backend,
+    sources: &PairSources,
+) -> Result<LockedPair> {
     let lib = Library::new(store.library_root());
     let (locks, dir) = acquire(store, selected, backend)?;
     let before = identity(&dir.join(ENGINE_JSON))?;
@@ -619,16 +744,24 @@ fn reopen_in(store: &Store<'_>, selected: &Activation, backend: Backend, manifes
     if before != identity(&dir.join(ENGINE_JSON))? {
         return Err(invalid("registration replaced during package verification"));
     }
-    current(&lib, manifest)?;
+    sources.check_current(&lib)?;
     Ok(LockedPair {
         _locks: locks,
         lib,
-        manifest: manifest.clone(),
+        sources: sources.clone(),
         selected: selected.clone(),
         build,
         record_id,
         warning,
     })
+}
+
+#[cfg(test)]
+fn reopen_in(store: &Store<'_>, selected: &Activation, backend: Backend, manifest: &TrustedManifest) -> Result<LockedPair> {
+    let lib = Library::new(store.library_root());
+    let sequence = current(&lib, manifest)?;
+    let sources = PairSources::manifest_sources(manifest, sequence);
+    reopen_in_optional(store, selected, backend, &sources)
 }
 
 #[cfg(test)]

@@ -791,6 +791,7 @@ fn checksum_source_words(trust: crate::update::ChecksumTrust) -> &'static str {
     match trust {
         crate::update::ChecksumTrust::Pinned => "a checksum pinned in Plinth",
         crate::update::ChecksumTrust::SignedManifest => "the signed engine list",
+        crate::update::ChecksumTrust::PublisherFeed => "the Strata publisher feed",
         crate::update::ChecksumTrust::GithubOfficial => "the checksum api.github.com publishes",
         _ => "a checksum Plinth does not trust",
     }

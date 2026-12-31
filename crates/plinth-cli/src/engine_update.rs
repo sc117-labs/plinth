@@ -128,6 +128,7 @@ fn print_info(i: &EngineUpdateInfo) {
         let src = match i.checksum_trust {
             Some(ChecksumTrust::Pinned) => "; SHA-256 pinned in Plinth",
             Some(ChecksumTrust::SignedManifest) => "; SHA-256 from Plinth's signed engine list",
+            Some(ChecksumTrust::PublisherFeed) => "; SHA-256 from Strata's publisher-signed update feed",
             Some(ChecksumTrust::GithubOfficial) => "; SHA-256 from github.com",
             Some(ChecksumTrust::MirrorOnly) => "; SHA-256 seen via a mirror only, the update asks the signed list and github.com itself and refuses without an answer",
             _ => "",
@@ -297,6 +298,7 @@ pub fn update(a: UpdateArgs) -> Res<u8> {
             println!("  checksum source: {}", match t {
                 ChecksumTrust::Pinned => "pinned in Plinth",
                 ChecksumTrust::SignedManifest => "Plinth's signed engine list",
+                ChecksumTrust::PublisherFeed => "Strata's publisher-signed update feed",
                 ChecksumTrust::GithubOfficial => "github.com (official API)",
                 ChecksumTrust::MirrorOnly => "a download mirror only (NOT verified against GitHub)",
                 ChecksumTrust::Missing => "none",
