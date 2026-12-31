@@ -63,7 +63,7 @@ fn speech_names_quants_and_sizes_are_speakable() {
 #[test]
 fn system_prompt_requires_natural_speech_and_no_symbols() {
     let p = engine::system_task_prompt();
-    for needle in ["语音", "字幕", "say", "quant", "三个", "绝不朗读", "下划线", "连字符", "user_confirmed_on_screen", "不要再要求"] {
+    for needle in ["语音", "字幕", "say", "quant", "三个", "绝不朗读", "下划线", "连字符", "user_confirmed_on_screen", "不要再要求", "只有用户打开摄像头或屏幕共享", "没有画面时绝对不要说"] {
         assert!(p.contains(needle), "prompt missing {needle}: {p}");
     }
 }
@@ -308,4 +308,11 @@ fn audio_pcm(samples: &[f32]) -> String {
     let mut bytes = Vec::with_capacity(samples.len() * 4);
     for s in samples { bytes.extend_from_slice(&s.to_le_bytes()); }
     base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+
+#[test]
+fn omni_session_accepts_units_without_or_with_frames() {
+    assert_eq!(engine::session_init_message("audio", 24)["payload"]["input_mode"], "omni");
+    assert!(engine::session_init_message("audio", 24)["payload"]["system"]["segments"][0]["text"].as_str().unwrap().contains("user_video_slot"));
 }

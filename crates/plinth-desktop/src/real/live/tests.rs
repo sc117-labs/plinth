@@ -213,7 +213,7 @@ async fn fake_ws(mut socket: WebSocket, st: FakeState) {
     let payload = &first["payload"];
     assert_eq!(payload["mode"], "full_duplex");
     assert_eq!(payload["fc_duplex"], true);
-    assert_eq!(payload["input_mode"], "audio");
+    assert_eq!(payload["input_mode"], "omni");
     assert_eq!(payload["system"]["tools"].as_array().unwrap().len(), 7);
     assert_eq!(payload["config"]["decoding_policy"], "constrained_decoding");
     st.log.lock().unwrap().push("ws:session.init".into());
@@ -365,35 +365,20 @@ async fn append_audio_validates_pcm_and_frames_before_ipc() {
     assert_eq!(sent["input"]["audio_base64"], pcm);
     assert!(sent["input"].get("video_frames").is_none());
 
-    // Audio mode rejects frames.
+    // Frames are optional in the always-omni session; invalid frames still fail before sending.
     let jpeg = base64::engine::general_purpose::STANDARD.encode([0xFF, 0xD8, 0xFF, 0xE0, 0, 1, 2, 3]);
-    let err = append_audio(&app, &pcm, Some(&jpeg)).await.unwrap_err();
-    assert!(err.contains("live_frame_unexpected"), "{err}");
-    // Corrupt base64 / non-frame frames fail before sending.
+    let frame_res = append_audio(&app, &pcm, Some(&jpeg)).await.unwrap();
+    assert_eq!(frame_res["ok"], true);
+    let sent_frame: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+    assert_eq!(sent_frame["input"]["video_frames"][0], jpeg);
     assert!(append_audio(&app, "not base64!!", None).await.unwrap_err().contains("live_invalid_audio"));
     assert!(append_audio(&app, &pcm, Some("AQID")).await.unwrap_err().contains("live_invalid_frame"));
 
-    // Omni mode requires exactly one JPEG/PNG frame.
-    let (tx2, mut rx2) = mpsc::unbounded_channel();
-    {
-        let mut s = app.live.session.lock().await;
-        *s = Some(LiveSession {
-            generation: 1,
-            input_mode: "omni".into(),
-            tx: tx2,
-            tasks: vec![],
-            input_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            model: std::path::PathBuf::from("m.gguf"),
-            port: 1,
-        });
-    }
-    let err = append_audio(&app, &pcm, None).await.unwrap_err();
-    assert!(err.contains("live_frame_required"), "{err}");
-    let res = append_audio(&app, &pcm, Some(&jpeg)).await.unwrap();
-    assert_eq!(res["input_id"], "input_000000");
-    let sent: Value = serde_json::from_str(&rx2.recv().await.unwrap()).unwrap();
-    assert_eq!(sent["input"]["video_frames"][0], jpeg);
+    // A unit without a frame is accepted in omni mode as well (zero frames).
+    let no_frame = append_audio(&app, &pcm, None).await.unwrap();
+    assert_eq!(no_frame["ok"], true);
+    let sent_no_frame: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+    assert!(sent_no_frame["input"].get("video_frames").is_none());
     let after: Vec<String> = std::fs::read_dir(d.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
     assert_eq!(before, after, "audio and frames are not written to disk by the IPC bridge");
 }
@@ -894,7 +879,7 @@ async fn context_full_auto_renews_with_recap_and_expires_old_cards() {
     assert!(matches!(rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Disconnected)), "old session sender is gone");
     {
         let s = app.live.session.lock().await;
-        assert!(s.as_ref().is_some_and(|s| s.generation == 1 && s.input_mode == "audio" && s.port == port), "fresh session on the same engine");
+        assert!(s.as_ref().is_some_and(|s| s.generation == 1 && s.input_mode == "omni" && s.port == port), "fresh session on the same engine");
     }
     {
         let mut e = app.live.engine.lock().await;

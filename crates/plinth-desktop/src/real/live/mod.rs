@@ -454,10 +454,10 @@ pub(super) async fn install_started_session(
 }
 
 pub async fn start(app: &Arc<App>, handle: &AppHandle, input_mode: &str, overrides: &Value) -> Result<Value, String> {
-    let input_mode = match input_mode {
-        "audio" | "omni" => input_mode,
-        _ => return Err(coded("live_invalid_mode", "input_mode must be audio or omni")),
-    };
+    // The caller may still pass audio or omni; sessions always open in omni so camera and screen
+    // can be switched mid-call and units may carry zero or one frame.
+    let _ = input_mode;
+    let input_mode = "omni";
     let (engine_dir, _) = engine::configured_engine_dir(app);
     let engine_dir = engine_dir.ok_or_else(|| coded("live_engine_missing", ""))?;
     let layout = engine::resolve_layout(&engine_dir);
@@ -781,12 +781,6 @@ pub async fn append_audio(app: &Arc<App>, audio_b64: &str, frame_b64: Option<&st
     };
     if s.closed.load(Ordering::SeqCst) {
         return Err(coded("live_no_session", "session is closed"));
-    }
-    if s.input_mode == "omni" && frame.is_none() {
-        return Err(coded("live_frame_required", "omni mode requires exactly one frame per unit"));
-    }
-    if s.input_mode == "audio" && frame.is_some() {
-        return Err(coded("live_frame_unexpected", "audio mode does not accept frames"));
     }
     let input_id = s.next_input_id();
     let mut input = json!({ "input_id": input_id, "audio_base64": audio_b64 });
