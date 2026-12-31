@@ -1575,7 +1575,22 @@ fn fill_replacement_journal(
         } else if rel_string == IMPORT_SIDECAR {
             old_sidecar_sha.clone()
         } else {
-            old_sha_map.get(&normalize_rel(&rel_string)).cloned()
+            match digests::recorded(lib.root(), &f.path) {
+                Some(hash) => Some(hash),
+                None => match sha256_file(&f.path) {
+                    Ok((hash, _)) => Some(hash),
+                    // The held settings lock sidecar named like a manifest file can be unreadable on
+                    // Windows; fall back to its manifest digest when identity will still be checked.
+                    Err(CoreError::Io { source, .. })
+                        if cfg!(windows)
+                            && matches!(source.raw_os_error(), Some(32) | Some(33))
+                            && rel_string == "plinth.model.json.lock" =>
+                    {
+                        old_sha_map.get(&normalize_rel(&rel_string)).cloned()
+                    }
+                    Err(e) => return Err(e.into()),
+                },
+            }
         };
         old_files.push(ReplacementFile { path: rel_string, size: meta.len(), identity, sha256 });
     }
@@ -1705,6 +1720,100 @@ fn replacement_new_identity_ok(cas: &Cas, journal: &ReplacementJournal, model_di
     Ok(())
 }
 
+fn replacement_sidecar_referenced_files_ok(sidecar: &ImportSidecar, manifest: &Variant) -> Result<()> {
+    if sidecar.schema != 1 {
+        return Err(Error::Internal(format!("replacement sidecar has unsupported schema {}", sidecar.schema)));
+    }
+    let manifest_files: BTreeMap<String, &ManifestFile> = manifest
+        .files
+        .iter()
+        .map(|file| (normalize_rel(&file.path), file))
+        .collect();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for referenced in &sidecar.referenced {
+        let norm = normalize_rel(&referenced.path);
+        if !seen.insert(norm.clone()) {
+            return Err(Error::Internal(format!("replacement sidecar references {:?} twice", referenced.path)));
+        }
+        let Some(manifest_file) = manifest_files.get(&norm) else {
+            return Err(Error::Internal(format!(
+                "replacement referenced file {:?} is not listed by the new manifest",
+                referenced.path
+            )));
+        };
+        if manifest_file.size != referenced.size || manifest_file.sha256 != referenced.sha256 {
+            return Err(Error::Internal(format!(
+                "replacement referenced file {:?} does not match the new manifest identity",
+                referenced.path
+            )));
+        }
+        let expected_path = inside(&sidecar.source_folder, &referenced.path).ok_or_else(|| {
+            Error::Internal(format!("unsafe replacement referenced path {:?}", referenced.path))
+        })?;
+        if expected_path != referenced.absolute {
+            return Err(Error::Internal(format!(
+                "replacement referenced path {} is not the recorded source-relative path {}",
+                referenced.absolute.display(),
+                expected_path.display()
+            )));
+        }
+        let source_root = fs::canonicalize(&sidecar.source_folder).map_err(|_| {
+            Error::Internal(format!(
+                "replacement referenced source folder {} is missing or unreadable; cannot verify new model identity",
+                sidecar.source_folder.display()
+            ))
+        })?;
+        let meta = fs::metadata(&referenced.absolute).map_err(|_| {
+            Error::Internal(format!(
+                "replacement referenced file {} is missing; cannot verify new model identity",
+                referenced.absolute.display()
+            ))
+        })?;
+        if !meta.is_file() {
+            return Err(Error::Internal(format!(
+                "replacement referenced path {} is not a plain file",
+                referenced.absolute.display()
+            )));
+        }
+        if meta.len() != referenced.size {
+            return Err(Error::Internal(format!(
+                "replacement referenced file {} size changed (expected {}, got {})",
+                referenced.absolute.display(),
+                referenced.size,
+                meta.len()
+            )));
+        }
+        let real = fs::canonicalize(&referenced.absolute).map_err(|_| {
+            Error::Internal(format!(
+                "replacement referenced file {} cannot be resolved; cannot verify source containment",
+                referenced.absolute.display()
+            ))
+        })?;
+        if !real.starts_with(&source_root) {
+            return Err(Error::Internal(format!(
+                "replacement referenced file {} resolves outside its source folder {}",
+                referenced.absolute.display(),
+                sidecar.source_folder.display()
+            )));
+        }
+        let (actual, size) = sha256_file(&referenced.absolute).map_err(|e| {
+            Error::Internal(format!(
+                "cannot hash replacement referenced file {} during recovery: {e}",
+                referenced.absolute.display()
+            ))
+        })?;
+        if size != referenced.size || actual != referenced.sha256 {
+            return Err(Error::Internal(format!(
+                "replacement referenced file {} content changed (expected sha256 {}, got {})",
+                referenced.absolute.display(),
+                referenced.sha256,
+                actual
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn replacement_referenced_identity_ok(journal: &ReplacementJournal, model_dir: &Path) -> Result<()> {
     let sidecar_path = replacement_safe_path(model_dir, IMPORT_SIDECAR, false)?;
     if !crate::path_safe::is_plain_file(&sidecar_path) {
@@ -1784,84 +1893,7 @@ fn replacement_referenced_identity_ok(journal: &ReplacementJournal, model_dir: &
             )));
         }
     }
-    for entry in &journal.new_referenced {
-        let Some(manifest_file) = manifest_files.get(&normalize_rel(&entry.path)) else {
-            return Err(Error::Internal(format!(
-                "replacement referenced file {:?} is not listed by the new manifest",
-                entry.path
-            )));
-        };
-        if manifest_file.size != entry.size || manifest_file.sha256 != entry.sha256 {
-            return Err(Error::Internal(format!(
-                "replacement referenced file {:?} does not match the new manifest identity",
-                entry.path
-            )));
-        }
-        let expected_path = inside(&entry.source_folder, &entry.path).ok_or_else(|| {
-            Error::Internal(format!("unsafe replacement referenced path {:?}", entry.path))
-        })?;
-        if expected_path != entry.absolute {
-            return Err(Error::Internal(format!(
-                "replacement referenced path {} is not the recorded source-relative path {}",
-                entry.absolute.display(),
-                expected_path.display()
-            )));
-        }
-        let source_root = fs::canonicalize(&entry.source_folder).map_err(|_| {
-            Error::Internal(format!(
-                "replacement referenced source folder {} is missing or unreadable; cannot verify new model identity",
-                entry.source_folder.display()
-            ))
-        })?;
-        let meta = fs::metadata(&entry.absolute).map_err(|_| {
-            Error::Internal(format!(
-                "replacement referenced file {} is missing; cannot verify new model identity",
-                entry.absolute.display()
-            ))
-        })?;
-        if !meta.is_file() {
-            return Err(Error::Internal(format!(
-                "replacement referenced path {} is not a plain file",
-                entry.absolute.display()
-            )));
-        }
-        if meta.len() != entry.size {
-            return Err(Error::Internal(format!(
-                "replacement referenced file {} size changed (expected {}, got {})",
-                entry.absolute.display(),
-                entry.size,
-                meta.len()
-            )));
-        }
-        let real = fs::canonicalize(&entry.absolute).map_err(|_| {
-            Error::Internal(format!(
-                "replacement referenced file {} cannot be resolved; cannot verify source containment",
-                entry.absolute.display()
-            ))
-        })?;
-        if !real.starts_with(&source_root) {
-            return Err(Error::Internal(format!(
-                "replacement referenced file {} resolves outside its source folder {}",
-                entry.absolute.display(),
-                entry.source_folder.display()
-            )));
-        }
-        let (actual, size) = sha256_file(&entry.absolute).map_err(|e| {
-            Error::Internal(format!(
-                "cannot hash replacement referenced file {} during recovery: {e}",
-                entry.absolute.display()
-            ))
-        })?;
-        if size != entry.size || actual != entry.sha256 {
-            return Err(Error::Internal(format!(
-                "replacement referenced file {} content changed (expected sha256 {}, got {})",
-                entry.absolute.display(),
-                entry.sha256,
-                actual
-            )));
-        }
-    }
-    Ok(())
+    replacement_sidecar_referenced_files_ok(&sidecar, &manifest)
 }
 
 fn replacement_rollback_files(journal: &ReplacementJournal, tx_dir: &Path, model_dir: &Path) -> Result<()> {
@@ -2613,14 +2645,16 @@ fn recover_legacy_backup(lib: &Library, root: &Path, repo_dir: &Path, backup: &P
     let new_manifest: Option<Variant> = new_manifest_bytes
         .as_ref()
         .and_then(|bytes| serde_json::from_slice::<Variant>(bytes).ok());
-    let new_referenced: BTreeSet<String> = if crate::path_safe::is_plain_directory(&staging) {
+    let new_sidecar: Option<ImportSidecar> = if crate::path_safe::is_plain_directory(&staging) {
         import_sidecar(&staging)
     } else {
         None
     }
-    .or_else(|| import_sidecar(&model_dir))
-    .map(|side| side.referenced.iter().map(|r| normalize_rel(&r.path)).collect())
-    .unwrap_or_default();
+    .or_else(|| import_sidecar(&model_dir));
+    let new_referenced: BTreeSet<String> = new_sidecar
+        .as_ref()
+        .map(|side| side.referenced.iter().map(|r| normalize_rel(&r.path)).collect())
+        .unwrap_or_default();
 
     let old_hashes: BTreeSet<String> = old_manifest
         .as_ref()
@@ -2670,7 +2704,11 @@ fn recover_legacy_backup(lib: &Library, root: &Path, repo_dir: &Path, backup: &P
             .iter()
             .all(|hash| cas.entry(hash).is_none_or(|entry| !entry.manifests.iter().any(|id| old_ref_ids.contains(id))))
     });
-    let committed = model_complete && new_ref_present && old_refs_absent;
+    let referenced_ok = match (new_manifest.as_ref(), new_sidecar.as_ref()) {
+        (Some(manifest), Some(sidecar)) => replacement_sidecar_referenced_files_ok(sidecar, manifest).is_ok(),
+        _ => false,
+    };
+    let committed = model_complete && new_ref_present && old_refs_absent && referenced_ok;
     let temp_manifest = format!("__plinth_importing__{}", token);
 
     if committed {
@@ -8531,6 +8569,107 @@ mod replacement_recovery_tests {
             let cas = reopened.open_cas().unwrap();
             let old_hash = sha256_bytes(b"old linked model bytes");
             assert!(cas.entry(&old_hash).is_some_and(|entry| entry.manifests.contains("local/Model")), "{case}: old CAS ref restored");
+        }
+    }
+
+    #[test]
+    fn recovery_rolls_back_an_old_file_customized_after_import() {
+        crate::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("library");
+        let lib = Library::open(&root).unwrap();
+        let old_src = d.path().join("old/Model");
+        write_file(&old_src.join("old-Q4_K_M.gguf"), b"old weights");
+        write_file(&old_src.join("config.json"), br#"{"value":1}"#);
+        let first = lib.import_folder(&old_src, &NullSink).unwrap();
+        // A person customizes a manifest-listed config file in place after import; the manifest
+        // digest no longer describes the current old file bytes.
+        write_file(&first.model_dir.join("config.json"), br#"{"value":2}"#);
+        write_file(&first.model_dir.join("notes.txt"), b"my notes");
+        let before = snapshot(&first.model_dir);
+        let repo = first.model_dir.parent().unwrap().to_path_buf();
+        let new_src = d.path().join("new/Model");
+        write_file(&new_src.join("new-Q8_0.gguf"), b"new model bytes");
+
+        simulate_replacement_crash_at(ReplacementCrashPoint::BackedUp);
+        crash(|| lib.import_folder_replacing(&new_src, &NullSink));
+        drop(lib);
+
+        let recovered = Library::open(&root).unwrap_or_else(|error| panic!("recovery failed: {error}"));
+        assert_eq!(snapshot(&first.model_dir), before, "customized old config and user files are restored");
+        assert!(hidden_leftovers(&repo).is_empty(), "leftovers {:?}", hidden_leftovers(&repo));
+        let plan = recovered.model_removal("local/Model@imported", false).unwrap();
+        assert!(plan.library_files.iter().any(|file| file.path.ends_with("config.json")));
+    }
+
+    #[test]
+    fn legacy_committed_referenced_replacement_rolls_back_when_source_missing_or_changed() {
+        for case in ["missing", "changed"] {
+            crate::filelock::test_hooks::use_throwaway_lock_dir();
+            let d = tempfile::tempdir().unwrap();
+            let root = d.path().join("library");
+            let lib = Library::open(&root).unwrap();
+            let old_src = d.path().join("old/Model");
+            write_file(&old_src.join("old-Q4_K_M.gguf"), b"old linked model bytes");
+            let first = lib.import_folder(&old_src, &NullSink).unwrap();
+            write_file(&first.model_dir.join("notes.txt"), b"my notes");
+            let old_snapshot = snapshot(&first.model_dir);
+            let old_manifest = fs::read(first.model_dir.join(MANIFEST_FILE)).unwrap();
+            let repo = first.model_dir.parent().unwrap().to_path_buf();
+            let old_ref_ids = lib.removal_ref_ids(&first.model_dir, Some("local/Model"));
+
+            let new_src = d.path().join("new/Model");
+            let new_weight = new_src.join("new.gguf");
+            write_file(&new_weight, b"new referenced bytes");
+            let template_root = d.path().join("library-template-new");
+            let template_lib = Library::open(&template_root).unwrap();
+            let cas = Cas::open_with_linker(template_lib.store_dir(), Box::new(FixtureNoLinks)).unwrap();
+            let template = template_lib.import_folder_with(cas, &new_src, &NullSink).unwrap();
+            assert!(template.files.iter().all(|f| f.placement == ImportPlacement::ReferencedInPlace));
+            let new_manifest = fs::read(template.model_dir.join(MANIFEST_FILE)).unwrap();
+            let new_sidecar = fs::read(template.model_dir.join(IMPORT_SIDECAR)).unwrap();
+            drop(template_lib);
+
+            let plan = lib.model_removal("local/Model@imported", false).unwrap();
+            let backup = repo.join(".plinth-import-backup-legacyref");
+            for file in &plan.library_files {
+                if !crate::path_safe::is_plain_file(&file.path) {
+                    continue;
+                }
+                let rel = file.path.strip_prefix(&first.model_dir).unwrap();
+                let dest = backup.join(rel);
+                fs::create_dir_all(dest.parent().unwrap()).unwrap();
+                fs::rename(&file.path, dest).unwrap();
+            }
+            write_file(&first.model_dir.join(MANIFEST_FILE), &new_manifest);
+            write_file(&first.model_dir.join(IMPORT_SIDECAR), &new_sidecar);
+            {
+                let mut cas = lib.open_cas().unwrap();
+                for id in &old_ref_ids {
+                    cas.remove_manifest(id).unwrap();
+                }
+            }
+            drop(lib);
+            match case {
+                "missing" => fs::remove_file(&new_weight).unwrap(),
+                "changed" => {
+                    let mut changed = b"new referenced bytes".to_vec();
+                    changed[0] = b'X';
+                    write_file(&new_weight, &changed);
+                }
+                _ => unreachable!(),
+            }
+
+            let reopened = Library::open(&root).unwrap_or_else(|error| panic!("{case}: recovery failed: {error}"));
+            assert_eq!(snapshot(&first.model_dir), old_snapshot, "{case}: old model and user files restored");
+            assert_eq!(fs::read(first.model_dir.join(MANIFEST_FILE)).unwrap(), old_manifest, "{case}");
+            assert!(hidden_leftovers(&repo).is_empty(), "{case}: leftovers {:?}", hidden_leftovers(&repo));
+            let cas = reopened.open_cas().unwrap();
+            let old_hash = sha256_bytes(b"old linked model bytes");
+            assert!(
+                cas.entry(&old_hash).is_some_and(|entry| entry.manifests.contains("local/Model")),
+                "{case}: old CAS reference restored"
+            );
         }
     }
 
