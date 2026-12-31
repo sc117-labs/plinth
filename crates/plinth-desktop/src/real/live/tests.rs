@@ -513,6 +513,64 @@ async fn typing_pending_gets_bounded_silent_nudges_until_the_model_answers() {
     assert!(rx.try_recv().is_err());
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn model_playback_and_tts_tail_never_arm_the_voice_confirmation_guard() {
+    let d = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(d.path()));
+    let (tx, _rx) = mpsc::unbounded_channel();
+    *app.live.session.lock().await = Some(LiveSession {
+        generation: 1,
+        input_mode: "omni".into(),
+        conversation_id: String::new(),
+        tx,
+        tasks: vec![],
+        input_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        model: std::path::PathBuf::from("m.gguf"),
+        port: 1,
+    });
+    let loud = pcm_unit(&vec![0.3f32; 16000]);
+    app.live.voice.card_shown("card-echo");
+    assert_eq!(app.live.voice.newest_open(|_| true), Some(("card-echo".into(), false)));
+    // Loud TTS echo while the page reports playback: not user speech, card stays unarmed.
+    append_audio_with_speaking(&app, &loud, None, true).await.unwrap();
+    assert_eq!(app.live.voice.newest_open(|_| true), Some(("card-echo".into(), false)));
+    // Server audio chunk estimate also blocks units after the page flag goes quiet (short tail).
+    app.live.speech.on_server_event(&json!({"type":"response.spoken.delta","audio":"A".repeat(400_000)}));
+    append_audio_with_speaking(&app, &loud, None, false).await.unwrap();
+    assert_eq!(app.live.voice.newest_open(|_| true), Some(("card-echo".into(), false)));
+    // After a barge-in the model is no longer audible; a real user unit arms the card again.
+    app.live.speech.on_barge_in();
+    append_audio_with_speaking(&app, &loud, None, false).await.unwrap();
+    assert_eq!(app.live.voice.newest_open(|_| true), Some(("card-echo".into(), true)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn terminal_session_close_clears_the_active_session_for_status_and_reloads() {
+    let d = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(d.path()));
+    let handle = real_handle(&app).await;
+    for (ty, gen) in [("session.closed", 7u64), ("live.socket_closed", 8u64)] {
+        let (tx, rx) = mpsc::unbounded_channel();
+        *app.live.session.lock().await = Some(LiveSession {
+            generation: gen,
+            input_mode: "omni".into(),
+            conversation_id: String::new(),
+            tx,
+            tasks: vec![],
+            input_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            model: std::path::PathBuf::from("m.gguf"),
+            port: 1,
+        });
+        assert!(super::status(&app).await["session"]["active"].as_bool() == Some(true));
+        handle_server_event(app.clone(), handle.clone(), gen, json!({ "type": ty, "reason": "unexpected" })).await;
+        assert!(app.live.session.lock().await.is_none(), "{ty} clears the dead session");
+        assert!(rx.is_closed(), "{ty} closes the held backend channel");
+        assert!(super::status(&app).await["session"].is_null(), "{ty} no longer reports an attachable session");
+    }
+}
+
 #[test]
 fn typed_text_counts_as_the_open_cards_answer_once_like_speech() {
     let voice = vconfirm::VoiceState::default();
@@ -527,6 +585,23 @@ fn typed_text_counts_as_the_open_cards_answer_once_like_speech() {
     assert_eq!(voice.newest_open(|_| true), Some(("card-2".into(), false)));
     voice.note_text();
     assert_eq!(voice.newest_open(|_| true), Some(("card-2".into(), true)));
+
+    // Two cards are open at once: one spoken yes answers the newest and cannot answer the older
+    // card even after a quiet unit clears the disarmed state until the user speaks again.
+    let two = vconfirm::VoiceState::default();
+    two.card_shown("older");
+    two.note_level(0.3);
+    two.card_shown("newer");
+    assert_eq!(two.newest_open(|_| true), Some(("newer".into(), false)));
+    two.note_level(0.0);
+    two.note_level(0.3);
+    assert_eq!(two.newest_open(|_| true), Some(("newer".into(), true)));
+    two.answered_by_voice();
+    assert_eq!(two.newest_open(|id| id == "older"), Some(("older".into(), false)));
+    two.note_level(0.0);
+    assert_eq!(two.newest_open(|id| id == "older"), Some(("older".into(), false)));
+    two.note_level(0.3);
+    assert_eq!(two.newest_open(|id| id == "older"), Some(("older".into(), true)));
 }
 
 fn read_wav_16k(path: &std::path::Path) -> Vec<f32> {

@@ -261,7 +261,30 @@ async fn stop_owned_session_engine(app: &Arc<App>, handle: Option<&AppHandle>, r
     {
         app.cross_test_gate("live_after_stopped_before_kill").await;
     }
-    if let Some(mut e) = engine_slot.take() {
+    // A running Pi task may be using the Live engine's chat endpoint. Ending the voice call keeps
+    // that engine until Pi finishes, then releases it if no new call has taken over the slot.
+    let keep_for_pi = reason == "stopped" && app.live.agent.has_live_model_run();
+    if keep_for_pi {
+        let engine_gen = engine_slot.as_ref().map(|e| e.generation);
+        let app2 = app.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                if !app2.live.agent.has_live_model_run() {
+                    break;
+                }
+            }
+            if app2.live.session.lock().await.is_some() {
+                return;
+            }
+            let mut slot = app2.live.engine.lock().await;
+            if slot.as_ref().map(|e| e.generation) == engine_gen {
+                if let Some(mut e) = slot.take() {
+                    e.kill_owned().await;
+                }
+            }
+        });
+    } else if let Some(mut e) = engine_slot.take() {
         e.kill_owned().await;
     }
     drop(engine_slot);
@@ -1007,8 +1030,14 @@ pub async fn append_audio_with_speaking(app: &Arc<App>, audio_b64: &str, frame_b
         if s.closed.load(Ordering::SeqCst) {
             return Err(coded("live_no_session", "session is closed"));
         }
-        // user speech for the voice confirmation guard (nothing of the audio is kept)
-        app.live.voice.note_unit(&audio);
+        // User speech for the voice confirmation guard (nothing of the audio is kept). When the page
+        // says the model's playback is active, or the server-side playback estimate still has a short
+        // tail, TTS echo is never counted as the user; a quiet sample clears any disarmed state.
+        if model_speaking || app.live.speech.is_audible() {
+            app.live.voice.note_level(0.0);
+        } else {
+            app.live.voice.note_unit(&audio);
+        }
         input_id = s.next_input_id();
         let mut input = json!({ "input_id": input_id, "audio_base64": audio_b64 });
         if let Some(f) = frame {
