@@ -49,8 +49,11 @@ fn strip_inline(line: &str) -> String {
     while i < chars.len() {
         let c = chars[i];
         if c == '`' {
-            // `code` span: dropped with its content
+            // `code` span: a short span keeps its words (without the backticks), a long one is dropped
             if let Some(end) = chars[i + 1..].iter().position(|x| *x == '`') {
+                if end <= 60 {
+                    s.extend(&chars[i + 1..i + 1 + end]);
+                }
                 i += end + 2;
                 continue;
             }
@@ -150,12 +153,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn code_blocks_inline_code_links_and_urls_never_reach_the_model() {
-        let raw = "# Result\nI fixed it.\n```rust\nlet secret = run(\"rm -rf /\");\n```\nSee [the docs](https://evil.example/x) or https://evil.example/y and `rm -rf` done.\n> quoted";
+    fn code_blocks_links_and_urls_never_reach_the_model_and_short_inline_code_keeps_its_words() {
+        let raw = "# Result\nI fixed it.\n```rust\nlet secret = run(\"rm -rf /\");\n```\nSee [the docs](https://evil.example/x) or https://evil.example/y and `note.txt` done.\n> quoted";
         let c = clean_report(raw, 600);
         assert!(!c.contains("rm -rf"), "{c}");
         assert!(!c.contains("secret") && !c.contains("evil.example") && !c.contains('`') && !c.contains("http"), "{c}");
-        assert!(c.contains("I fixed it") && c.contains("the docs") && c.contains("done") && c.contains("quoted"), "{c}");
+        assert!(c.contains("I fixed it") && c.contains("the docs") && c.contains("note.txt done") && c.contains("quoted"), "{c}");
+        let long_inline = format!("ran `{}` ok", "x".repeat(80));
+        assert_eq!(clean_report(&long_inline, 600), "ran ok", "a long inline span is dropped");
     }
 
     #[test]

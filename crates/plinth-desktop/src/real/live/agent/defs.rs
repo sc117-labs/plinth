@@ -319,11 +319,12 @@ pub fn snapshot(library_root: &Path, connected_native: &[String]) -> Vec<AgentIn
                     }
                 }
             }
-            let mut ready = connected && d.ask.is_some();
-            if connected && d.ask.is_none() {
-                ready = false;
+            // no way to force and read back its ask-first mode: found, but never connected or offered
+            if d.ask.is_none() && found {
+                connected = false;
                 note = Some(("ask_mode_unverified", format!("{} is found, but a way to force its ask-first mode is not verified, so Live does not use it.", d.name)));
             }
+            let ready = connected && d.ask.is_some();
             AgentInfo { id: d.id, name: d.name, found, connected, version, note: note.as_ref().map(|n| n.1.clone()), note_code: note.map(|n| n.0), ready }
         })
         .collect()

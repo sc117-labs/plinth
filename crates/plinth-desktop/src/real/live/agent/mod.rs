@@ -160,6 +160,7 @@ pub async fn snapshot_json(app: &Arc<App>) -> Value {
             "version": i.version, "note": i.note, "note_code": i.note_code, "ready": i.ready,
         })).collect::<Vec<_>>(),
         "pending": app.live.agent.pending_cards(),
+        "run": app.live.agent.current_status(),
     })
 }
 

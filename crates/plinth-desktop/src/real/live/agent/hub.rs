@@ -285,9 +285,31 @@ fn plan_entries(entries: &Value) -> Vec<PlanItem> {
         .collect()
 }
 
+/// Kiro puts what it wants to do in `_meta.kiro.consent` and leaves `kind` out of the tool call.
+fn kiro_consent(params: &Value) -> (&str, &str) {
+    let c = &params["_meta"]["kiro"]["consent"];
+    (c["capability"].as_str().unwrap_or(""), c["resource"].as_str().unwrap_or(""))
+}
+
+/// The ACP tool kind of a permission request, from the standard field or, for Kiro, its consent record.
+pub fn effective_kind(params: &Value) -> &str {
+    if let Some(k) = params["toolCall"]["kind"].as_str() {
+        return k;
+    }
+    let (cap, _) = kiro_consent(params);
+    match cap {
+        "fs_write" => "edit",
+        "fs_read" => "read",
+        c if c.contains("bash") || c.contains("shell") || c.contains("exec") => "execute",
+        c if c.contains("web") || c.contains("fetch") => "fetch",
+        _ => "other",
+    }
+}
+
 /// A diff or command for the card, as plain text, at most [`report::DETAIL_MAX`] characters.
-pub fn permission_detail(tool_call: &Value) -> String {
-    let kind = tool_call["kind"].as_str().unwrap_or("other");
+pub fn permission_detail(params: &Value) -> String {
+    let tool_call = &params["toolCall"];
+    let kind = effective_kind(params);
     let raw = &tool_call["rawInput"];
     let mut out = String::new();
     for c in tool_call["content"].as_array().into_iter().flatten() {
@@ -322,6 +344,9 @@ pub fn permission_detail(tool_call: &Value) -> String {
             _ => None,
         };
         out = text.unwrap_or_else(|| if raw.is_null() { String::new() } else { raw.to_string() });
+        if out.trim().is_empty() {
+            out = kiro_consent(params).1.to_string();
+        }
         if out.trim().is_empty() {
             let locs: Vec<String> = tool_call["locations"].as_array().into_iter().flatten().filter_map(|l| l["path"].as_str().map(str::to_string)).collect();
             out = locs.join("\n");
@@ -374,6 +399,14 @@ impl Hub {
 
     pub fn current_run(&self) -> Option<Arc<Run>> {
         self.inner.st.lock().unwrap_or_else(|p| p.into_inner()).runs.back().cloned()
+    }
+
+    /// The latest run as a `live.agent.status` event (what the page shows when it opens), or `null`.
+    pub fn current_status(&self) -> Value {
+        match self.current_run() {
+            Some(r) => self.status_json(&r, true),
+            None => Value::Null,
+        }
     }
 
     pub fn active_run(&self) -> Option<Arc<Run>> {
@@ -956,8 +989,7 @@ impl Hub {
             return;
         };
         let tc = &params["toolCall"];
-        let kind = tc["kind"].as_str().unwrap_or("other");
-        let action = action_of(kind);
+        let action = action_of(effective_kind(params));
         let mut allow_option = None;
         let mut reject_option = None;
         for o in params["options"].as_array().into_iter().flatten() {
@@ -976,7 +1008,7 @@ impl Hub {
             "agent": { "id": run.agent.id, "name": run.agent.name },
             "title": title,
             "action": action,
-            "detail": permission_detail(tc),
+            "detail": permission_detail(params),
             "run_id": run.id,
             "can_allow": allow_option.is_some(),
         });

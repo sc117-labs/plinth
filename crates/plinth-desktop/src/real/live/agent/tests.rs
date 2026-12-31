@@ -914,10 +914,14 @@ async fn status_for_the_model_is_short_and_marks_agent_text_untrusted() {
 
 #[test]
 fn permission_detail_is_capped_and_shows_diffs() {
-    let diff = json!({ "kind": "edit", "content": [{ "type": "diff", "path": "a.rs", "oldText": "old line", "newText": "new line" }] });
+    let diff = json!({ "toolCall": { "kind": "edit", "content": [{ "type": "diff", "path": "a.rs", "oldText": "old line", "newText": "new line" }] } });
     let d = super::hub::permission_detail(&diff);
     assert!(d.contains("a.rs") && d.contains("- old line") && d.contains("+ new line"), "{d}");
-    let huge = json!({ "kind": "execute", "rawInput": { "command": "x".repeat(10_000) } });
+    let huge = json!({ "toolCall": { "kind": "execute", "rawInput": { "command": "x".repeat(10_000) } } });
+    // Kiro sends no kind and no input, only its consent record
+    let kiro = json!({ "toolCall": { "title": "Write File" }, "_meta": { "kiro": { "consent": { "capability": "fs_write", "resource": "note.txt" } } } });
+    assert_eq!(super::hub::effective_kind(&kiro), "edit");
+    assert_eq!(super::hub::permission_detail(&kiro), "note.txt");
     assert_eq!(super::hub::permission_detail(&huge).chars().count(), 4000);
     assert_eq!(super::hub::action_of("delete"), "edit");
     assert_eq!(super::hub::action_of("search"), "read");
@@ -1032,4 +1036,165 @@ async fn live_confirm_for_an_agent_card_goes_to_the_bridge_and_barge_in_leaves_i
     let res = super::try_confirm(&app, &handle, &id, false, None).await.unwrap().unwrap();
     assert_eq!(res["status"], "declined");
     app.live.agent.shutdown().await;
+}
+
+// ======================================================================================================
+// real agents (ignored: they use the owner's quota). Run with
+//   PLINTH_REAL_AGENT=claude|codex cargo test -p plinth-desktop --lib real::live::agent::tests::real_agent -- --ignored --nocapture
+// ======================================================================================================
+
+#[tokio::test]
+#[ignore = "runs a real agent and uses the owner's quota"]
+async fn real_agent_read_and_explain() {
+    use super::defs;
+    use plinth_engines::{acp_component, pi_component::InstallOptions, Library};
+    let which = std::env::var("PLINTH_REAL_AGENT").expect("set PLINTH_REAL_AGENT=claude|codex|kiro");
+    let def = defs::def(&which).expect("known agent");
+    let lib_root = std::env::var_os("PLINTH_REAL_LIB").map(PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("plinth-live-agent-real-lib"));
+    std::fs::create_dir_all(&lib_root).unwrap();
+    let work = tempfile::tempdir().unwrap();
+    std::fs::write(work.path().join("hello.txt"), "The sky is blue and the grass is green.\n").unwrap();
+    println!("REAL agent={} library={} folder={}", def.id, lib_root.display(), work.path().display());
+
+    // the pinned adapter, installed the way the connect button does
+    if let defs::Source::AdapterExe(id) | defs::Source::AdapterNode(id) = def.source {
+        let lr = lib_root.clone();
+        let t0 = std::time::Instant::now();
+        let st = tokio::task::spawn_blocking(move || acp_component::install(&Library::new(lr), id, &plinth_engines::NoProgress, &InstallOptions::default())).await.unwrap().expect("install the pinned adapter");
+        println!("REAL adapter {} {} installed={} entry={:?} in {:.1}s", st.id, st.pinned_version, st.installed, st.entry, t0.elapsed().as_secs_f32());
+    }
+
+    let f = fx_with(Cfg::default());
+    let spec = super::tool::spec_of(def).expect("ask-first plan");
+    let root = lib_root.clone();
+    let launch: Launcher = Arc::new(move || defs::launch_for(&root, def));
+
+    // connect check (no prompt): mode set and read back
+    let t0 = std::time::Instant::now();
+    let version = f.hub.probe(&spec, &launch, work.path()).await.expect("connect check");
+    println!("REAL connect-check ok adapter_version={version:?} in {:.1}s", t0.elapsed().as_secs_f32());
+    if std::env::var("PLINTH_REAL_PROMPT").as_deref() == Ok("0") {
+        return;
+    }
+
+    // PLINTH_REAL_TASK=write asks for a new file inside the temporary folder and allows every approval once
+    let write = std::env::var("PLINTH_REAL_TASK").as_deref() == Ok("write");
+    let task = if write {
+        "Create a new file named note.txt in the current folder containing exactly the text: hello from plinth. Do nothing else and touch nothing else."
+    } else {
+        "Read the file hello.txt in the current folder and explain in one short sentence what it says. Do not create, change or delete anything."
+    };
+    let id = f.hub.propose_task(TaskRequest { agent: spec, task: task.into(), folder: work.path().to_path_buf(), launch });
+    println!("REAL card: {}", f.rec.cards("agent_task")[0]);
+    let t0 = std::time::Instant::now();
+    f.hub.click_task(&id, true, None).await.unwrap();
+    let mut rejected = 0;
+    let deadline = std::time::Instant::now() + Duration::from_secs(300);
+    loop {
+        if let Some(c) = f.rec.cards("agent_permission").get(rejected).cloned() {
+            println!("REAL permission card: {c}");
+            let allow = write; // the task only writes inside the temporary folder
+            println!("REAL clicking {}", if allow { "allow once" } else { "reject once" });
+            f.hub.click_permission(&card_id(&c), allow).unwrap();
+            rejected += 1;
+        }
+        if f.hub.current_run().is_some_and(|r| !r.active()) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "the real agent did not finish in 5 minutes");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let last = f.rec.last_status().unwrap();
+    println!("REAL finished in {:.1}s: {last}", t0.elapsed().as_secs_f32());
+    println!("REAL sent to the model:\n{}", f.rec.said_all());
+    println!("REAL permission cards rejected: {rejected}");
+    let hello = std::fs::read_to_string(work.path().join("hello.txt")).unwrap();
+    assert_eq!(hello, "The sky is blue and the grass is green.\n", "the file is unchanged");
+    let files: Vec<_> = std::fs::read_dir(work.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+    println!("REAL files in the folder afterwards: {files:?}");
+    if write {
+        println!("REAL note.txt = {:?}", std::fs::read_to_string(work.path().join("note.txt")).ok());
+        assert!(rejected >= 1, "writing a file must have asked first");
+    }
+    assert_eq!(last["state"], "done", "{last}");
+    assert!(!last["reply"].as_str().unwrap_or("").trim().is_empty(), "the agent left a reply");
+    f.hub.shutdown().await;
+}
+
+#[tokio::test]
+async fn barge_in_never_answers_or_cancels_an_agent_and_the_call_hooks_reach_the_hub() {
+    let d = tempfile::tempdir().unwrap();
+    let app = app_in(d.path());
+    let handle = tauri::Builder::default().any_thread().manage(app.clone()).build(tauri::generate_context!()).expect("isolated Tauri handle").handle().clone();
+    super::bind(&app, &handle);
+    let f = Fx { hub: app.live.agent.clone(), rec: Arc::new(Rec::default()), dir: tempfile::tempdir().unwrap(), log: d.path().join("fake.log") };
+    let id = app.live.agent.propose_task(request(&f, spec(), "PERM please", &[]));
+    app.live.agent.click_task(&id, true, None).await.unwrap();
+    wait_until("permission card", || !app.live.agent.pending_cards().is_empty()).await;
+    let run = app.live.agent.current_run().unwrap();
+    let pid = app.live.agent.pids()[0];
+
+    // the user talks over the model: Live expires its own cards; the agent's request stays open
+    crate::real::live::barge_in(&app, &handle).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(run.active() && run.state_name() == "waiting", "a barge-in does not cancel the run");
+    assert_eq!(app.live.agent.pending_cards().len(), 1, "the approval card is still there");
+    assert!(!log_lines(&f).iter().any(|l| l.get("response_to").is_some()), "the agent got no answer, so nothing was allowed");
+
+    // the call ends through the real stop path: the run, its approval and the process all survive
+    let card_before = app.live.agent.pending_cards()[0].clone();
+    crate::real::live::stop(&app, &handle).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(run.active() && pid_alive(pid), "ending the call does not stop the agent");
+    assert_eq!(app.live.agent.pending_cards(), vec![card_before]);
+    assert!(!log_lines(&f).iter().any(|l| l.get("response_to").is_some()), "call end answered nothing");
+
+    // app quit through the real shutdown path kills the agent
+    crate::real::live::shutdown(&app).await;
+    wait_dead(pid).await;
+}
+
+// ======================================================================================================
+// real connect command (ignored: it starts the real agent once and sends no prompt)
+//   PLINTH_REAL_AGENT=claude|codex|kiro cargo test ... real_connect_command -- --ignored --nocapture
+// ======================================================================================================
+
+#[tokio::test]
+#[ignore = "starts the real agent once (no prompt)"]
+async fn real_connect_command() {
+    use tauri::{Listener, Manager};
+    let which = std::env::var("PLINTH_REAL_AGENT").expect("set PLINTH_REAL_AGENT");
+    let lib = std::env::var_os("PLINTH_REAL_LIB").map(PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("plinth-live-agent-real-lib"));
+    let d = tempfile::tempdir().unwrap();
+    let app = app_in(d.path());
+    app.settings.lock().unwrap().active_library = Some(lib);
+    let handle = tauri::Builder::default().any_thread().manage(app.clone()).build(tauri::generate_context!()).expect("isolated Tauri handle").handle().clone();
+    let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let sink = events.clone();
+    handle.listen("task://progress", move |e| {
+        if let Ok(v) = serde_json::from_str::<Value>(e.payload()) {
+            sink.lock().unwrap().push(v);
+        }
+    });
+    let before = super::snapshot_json(&app).await;
+    println!("REAL live_agents() before: {before}");
+    let res = super::cmds::live_agent_connect(handle.clone(), handle.state(), serde_json::from_value(json!({ "id": which })).unwrap()).await.unwrap();
+    println!("REAL live_agent_connect -> {res}");
+    wait_until("connect finished", || events.lock().unwrap().iter().any(|e| matches!(e["state"].as_str(), Some("done" | "error" | "cancelled")))).await;
+    println!("REAL {} progress events in total", events.lock().unwrap().len());
+    for (i, e) in events.lock().unwrap().iter().enumerate().filter(|(i, e)| e["state"] != "running" || i % 40 == 0 || *i < 2) {
+        let _ = i;
+        let mut e = e.clone();
+        if e["state"] == "done" {
+            e["status"] = json!("<live_agents snapshot>");
+        }
+        println!("REAL task://progress {e}");
+    }
+    let last = events.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(last["state"], "done", "{last}");
+    assert_eq!(last["kind"], "live_agent");
+    println!("REAL live_agents() after: {}", last["status"]);
+    let me = last["status"]["agents"].as_array().unwrap().iter().find(|a| a["id"] == which.as_str()).unwrap().clone();
+    assert_eq!(me["connected"], true);
+    assert_eq!(me["ready"], true);
 }
