@@ -453,8 +453,8 @@ pub async fn set(app: &Arc<App>, patch: Value) -> Result<Value, String> {
             // The runtime half did not commit. Undo the desktop file only when there is one to undo; the
             // rollback checks the written identity under the file lock and merges with a concurrent CLI
             // write instead of blindly restoring stale bytes. If the undo fails too, say both things.
-            if let Some((_, write)) = &ui_commit {
-                if let Err(restore) = app.restore_ui_if_unchanged(&write.before, Some(&write.written)) {
+            if let Some((g, write)) = &ui_commit {
+                if let Err(restore) = app.restore_ui_if_unchanged_with_memory(&write.before, Some(&write.written), &**g) {
                     return Err(err(
                         Code::SettingsNotSaved,
                         &[("detail", json!(format!("the settings were not saved ({e}); the previous desktop-ui.json could not be restored: {restore}")))],
@@ -1165,6 +1165,14 @@ mod tests {
         assert_eq!(stored["update_mode"], "remind", "the failed local preference is rolled back: {stored}");
         assert_eq!(stored["engine_scan"], json!([scan.display().to_string()]), "the CLI write survives the rollback: {stored}");
         assert_eq!(app.ui.lock().unwrap()["update_mode"], "remind", "the failed value is not published in memory");
+        // A following best-effort save from memory must still merge with the disk file and keep
+        // the concurrent CLI field instead of treating the stale in-memory snapshot as the baseline.
+        app.ui.lock().unwrap()["theme"] = json!("dark");
+        app.save_ui();
+        let next = stored_ui(&app);
+        assert_eq!(next["theme"], "dark", "the following save writes its local change: {next}");
+        assert_eq!(next["engine_scan"], json!([scan.display().to_string()]), "the following save keeps the CLI folder: {next}");
+        assert_eq!(next["update_mode"], "remind", "the failed value is still not published: {next}");
     }
 
     /// Fresh profile, both a CLI and the desktop add `engine_scan` before the first desktop save:

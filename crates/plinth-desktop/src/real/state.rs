@@ -918,8 +918,26 @@ impl App {
     /// changed the file since, the exact previous bytes are restored (or the file removed when it
     /// did not exist). If a concurrent writer (for example the CLI adding engine_scan) changed the
     /// file after this write, the failed local change is backed out of the current document by an
-    /// inverse three-way merge, keeping the concurrent write.
+    /// inverse three-way merge, keeping the concurrent write. The merge baseline is kept aligned
+    /// with the unpublished in-memory preferences passed by the caller, so a following save_ui
+    /// still merges with (and keeps) the concurrent disk fields instead of overwriting them.
     pub fn restore_ui_if_unchanged(&self, before: &Option<Vec<u8>>, expected_written: Option<&[u8]>) -> std::io::Result<()> {
+        let memory = self.ui.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        self.restore_ui_inner(before, expected_written, Some(&memory))
+    }
+
+    /// The same rollback for a caller that already holds the ui mutex and can hand over the
+    /// unpublished in-memory preferences without taking the lock again.
+    pub(crate) fn restore_ui_if_unchanged_with_memory(
+        &self,
+        before: &Option<Vec<u8>>,
+        expected_written: Option<&[u8]>,
+        unpublished_memory: &Value,
+    ) -> std::io::Result<()> {
+        self.restore_ui_inner(before, expected_written, Some(unpublished_memory))
+    }
+
+    fn restore_ui_inner(&self, before: &Option<Vec<u8>>, expected_written: Option<&[u8]>, unpublished_memory: Option<&Value>) -> std::io::Result<()> {
         #[cfg(test)]
         if RESTORE_UI_FAILS.with(|f| f.replace(false)) {
             return Err(std::io::Error::other("test: the desktop file cannot be restored"));
@@ -932,10 +950,10 @@ impl App {
         };
         if let Some(expected) = expected_written {
             if current.as_deref() == Some(expected) {
-                return self.restore_ui_exact(before);
+                return self.restore_ui_exact(before, unpublished_memory);
             }
         } else if current.is_none() {
-            return self.restore_ui_exact(before);
+            return self.restore_ui_exact(before, unpublished_memory);
         }
         match current {
             None => {
@@ -945,7 +963,7 @@ impl App {
             }
             Some(cur_bytes) => {
                 let Some(expected) = expected_written else {
-                    return self.restore_ui_exact(before);
+                    return self.restore_ui_exact(before, unpublished_memory);
                 };
                 match serde_json::from_slice::<Value>(&cur_bytes) {
                     Ok(Value::Object(_)) => {}
@@ -965,7 +983,11 @@ impl App {
                 let merged = merge_ui(&base, &external, &local);
                 let bytes = serde_json::to_vec_pretty(&merged).map_err(std::io::Error::other)?;
                 plinth_runtime::settings::atomic_write_bytes(&self.ui_path, &bytes)?;
-                *self.ui_baseline.lock().unwrap() = Some(bytes);
+                let baseline = match unpublished_memory {
+                    Some(memory) => serde_json::to_vec_pretty(memory).map_err(std::io::Error::other)?,
+                    None => bytes,
+                };
+                *self.ui_baseline.lock().unwrap() = Some(baseline);
                 Ok(())
             }
         }
@@ -978,11 +1000,15 @@ impl App {
         self.restore_ui_if_unchanged(before, expected.as_deref())
     }
 
-    fn restore_ui_exact(&self, before: &Option<Vec<u8>>) -> std::io::Result<()> {
+    fn restore_ui_exact(&self, before: &Option<Vec<u8>>, unpublished_memory: Option<&Value>) -> std::io::Result<()> {
         match before {
             Some(bytes) => {
                 plinth_runtime::settings::atomic_write_bytes(&self.ui_path, bytes)?;
-                *self.ui_baseline.lock().unwrap() = Some(bytes.clone());
+                let baseline = match unpublished_memory {
+                    Some(memory) => serde_json::to_vec_pretty(memory).map_err(std::io::Error::other)?,
+                    None => bytes.clone(),
+                };
+                *self.ui_baseline.lock().unwrap() = Some(baseline);
                 Ok(())
             }
             None => {
