@@ -7,6 +7,7 @@
 
 pub mod packs;
 mod tiny;
+mod vad;
 
 use std::fmt;
 use std::sync::Arc;
@@ -110,6 +111,7 @@ pub fn tiny_recognizer(paths: tiny::ModelPaths, threads: usize) -> Arc<dyn Speec
 }
 
 pub use tiny::{join_words, ModelPaths, TinyAsrRecognizer};
+pub use vad::{SpeechDetector, VAD_CHUNK, VAD_OFF, VAD_ON};
 
 #[cfg(test)]
 mod tests {
