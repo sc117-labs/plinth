@@ -352,7 +352,7 @@ export const actions = {
   'ins-save'(b) { return saveSetup(b); },
   'ins-setup-go'(b) {
     closeDlg(document.getElementById('dlg-setup'));
-    go(b.dataset.to === 'choose-engine' ? 'engines' : S.library.length ? 'models/downloaded' : 'models/find');
+    go(b.dataset.to === 'choose-engine' ? 'engines' : modelFiles().length ? 'models/downloaded' : 'models/find');
   },
   // The page is its own reader: nothing else refreshes the definitions, so every operation ends by reading them again.
   async 'ins-reload'() { S.instances.opError = null; await loadInstances(); render(); },

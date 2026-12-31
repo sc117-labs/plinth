@@ -567,6 +567,8 @@ test('a companion-only library shows the no-model guidance instead of a setup pi
   assert.ok(!out.includes('id="setup-model"'), 'there is no model picker with only companions');
   assert.ok(!out.includes('Vision.strata') && !out.includes('Model-MTP.gguf') && !out.includes('Model-PLE.gguf'));
   assert.match(out, /data-action="ins-setup-go" data-to="choose-file"/);
+  screen.actions['ins-setup-go']({ dataset: { to: 'choose-file' } });
+  assert.equal(globalThis.location.hash, '#/models/find', 'choosing a model goes to Find, not the companion-only library');
 });
 
 test('running instances show their own launch pid, invalid or non-running pids hide, and refresh follows new rows', async () => {
