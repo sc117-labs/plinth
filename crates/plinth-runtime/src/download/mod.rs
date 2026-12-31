@@ -1472,6 +1472,8 @@ impl Job {
             can_resume: self.req.can_resume(),
             retries: self.inner.cfg.retries_per_endpoint,
             backoff: self.inner.cfg.retry_backoff,
+            sink: self.inner.sink.clone(),
+            task_id: self.task_id.clone(),
         });
         for _ in 0..workers {
             set.spawn(chunk_worker(ctx.clone(), queue.clone(), tx.clone()));
@@ -1565,6 +1567,8 @@ struct WorkerCtx {
     can_resume: bool,
     retries: u32,
     backoff: Duration,
+    sink: Arc<dyn ProgressSink>,
+    task_id: String,
 }
 
 async fn chunk_worker(ctx: Arc<WorkerCtx>, queue: Arc<Mutex<VecDeque<ChunkJob>>>, tx: mpsc::Sender<Msg>) -> std::result::Result<(), String> {
@@ -1685,6 +1689,9 @@ async fn one_request(ctx: &WorkerCtx, idx: usize, pos: &mut u64, end: u64, tx: &
                     return Err(fatal("response exceeded the requested range"));
                 }
                 buf.extend_from_slice(&bytes);
+                if !bytes.is_empty() {
+                    ctx.sink.bytes_received(&ctx.task_id, bytes.len() as u64);
+                }
                 // Hold the last buffer until EOF, including on responses without Content-Length.
                 if buf.len() >= WRITE_BUF && (bytes.len() as u64) < room {
                     flush(ctx, idx, pos, &mut buf, tx).await?;

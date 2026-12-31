@@ -20,7 +20,7 @@ use base64::Engine as _;
 use plinth_asr::packs::{self, ModelFile};
 use plinth_asr::{sanitize_hotwords, AsrError, ModelPaths, SessionOptions, SpeechRecognizer, TinyAsrRecognizer};
 use plinth_core::msg::Code;
-use plinth_runtime::progress::{FnSink, TaskProgress};
+use plinth_runtime::progress::{ProgressSink, TaskProgress};
 use plinth_runtime::settings::Settings;
 use plinth_runtime::DownloaderConfig;
 use serde::Deserialize;
@@ -342,6 +342,33 @@ fn snapshot(control: &PrepControl) -> PrepSnapshot {
     PrepSnapshot { done, total, state: if done >= total { "unpacking" } else { "downloading" } }
 }
 
+/// Download progress wired to one file's slot: written bytes move the progress counter, while every incoming
+/// network chunk refreshes the stall clock even before the downloader's write buffer flushes.
+struct PackSink {
+    control: Arc<PrepControl>,
+    index: usize,
+    total: u64,
+    last_done: Arc<AtomicU64>,
+}
+
+impl ProgressSink for PackSink {
+    fn emit(&self, p: &TaskProgress) {
+        let cur = p.bytes_done.min(self.total);
+        let prev = self.last_done.load(Ordering::Relaxed);
+        if cur > prev {
+            self.last_done.store(cur, Ordering::Relaxed);
+            self.control.files[self.index].done.store(cur, Ordering::Relaxed);
+            *self.control.files[self.index].last.lock().unwrap_or_else(|p| p.into_inner()) = Instant::now();
+        }
+    }
+
+    fn bytes_received(&self, _task_id: &str, bytes: u64) {
+        if bytes > 0 {
+            *self.control.files[self.index].last.lock().unwrap_or_else(|p| p.into_inner()) = Instant::now();
+        }
+    }
+}
+
 /// Download (resuming `.part` when present) and unpack one pinned file. Runs on its own thread so files download
 /// in parallel; a cancelled or stalled transfer keeps its partial file for a later retry.
 fn prepare_file(ctx: &PackCtx, file: ModelFile, index: usize, settings: &Settings, control: &Arc<PrepControl>) -> Result<(), PrepError> {
@@ -374,18 +401,12 @@ fn prepare_file(ctx: &PackCtx, file: ModelFile, index: usize, settings: &Setting
         let urls: Vec<String> = endpoints.iter().map(|ep| file.url(ep)).collect();
         plinth_runtime::download::remote::init_tls();
         let library = plinth_runtime::Library::open(ctx.download_root()).map_err(|e| PrepError::Failed(format!("{}: {e}", file.compressed_name)))?;
-        let last_sink = Arc::new(AtomicU64::new(initial));
-        let (sink_control, sink_last) = (control.clone(), last_sink);
-        let (sink_index, sink_total) = (index, file.compressed_size);
-        let sink = Arc::new(FnSink(move |p: &TaskProgress| {
-            let cur = p.bytes_done.min(sink_total);
-            let prev = sink_last.load(Ordering::Relaxed);
-            if cur > prev {
-                sink_last.store(cur, Ordering::Relaxed);
-                sink_control.files[sink_index].done.store(cur, Ordering::Relaxed);
-                *sink_control.files[sink_index].last.lock().unwrap_or_else(|p| p.into_inner()) = Instant::now();
-            }
-        }));
+        let sink = Arc::new(PackSink {
+            control: control.clone(),
+            index,
+            total: file.compressed_size,
+            last_done: Arc::new(AtomicU64::new(initial)),
+        });
         let dl = plinth_runtime::Downloader::new(library, cfg, sink).map_err(|e| PrepError::Failed(format!("{}: {e}", file.compressed_name)))?;
         let asset = plinth_runtime::AssetRequest {
             name: file.compressed_name.to_string(),
@@ -1221,6 +1242,24 @@ mod tests {
         assert!(ctx.file_ready(0, &f));
         let ranges = mirror.ranges.lock().unwrap().clone();
         assert!(ranges.iter().any(|&r| r > 0), "retry resumed from a Range offset: {ranges:?}");
+    }
+
+    #[test]
+    fn slow_live_transfer_does_not_stall_before_the_first_write_flush() {
+        let (f, gz) = fake_file("slow-live", &varied_bytes(6, 60_000));
+        assert!(gz.len() > 20_000, "archive should take longer than the stall window to trickle in: {}", gz.len());
+        // Smaller than the downloader's 1 MiB write buffer, so no write progress is reported until EOF;
+        // the 25 ms gap between network chunks is well inside the 300 ms stall timeout.
+        let mirror = TestMirror::start_multi(vec![(f.repo_path, gz)], Duration::from_millis(25), 200);
+        let (_dir, ctx) = test_ctx(&[f]);
+        let settings = test_settings(&mirror);
+        let control = Arc::new(PrepControl::new([0, 0, 0, 0], Duration::from_millis(300)));
+        let started = Instant::now();
+        prepare_file(&ctx, f, 0, &settings, &control).expect("incoming bytes keep a slow transfer alive");
+        let elapsed = started.elapsed();
+        assert!(elapsed > Duration::from_millis(300), "transfer outlasted the stall window: {elapsed:?}");
+        assert!(!control.stalled.load(Ordering::SeqCst), "a working slow mirror is not marked stalled");
+        assert!(ctx.file_ready(0, &f), "the slow download still unpacks");
     }
 
     #[test]

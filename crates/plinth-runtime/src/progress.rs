@@ -59,6 +59,10 @@ pub struct TaskProgress {
 /// Receives progress. Must be cheap and must not block: it is called from download tasks.
 pub trait ProgressSink: Send + Sync {
     fn emit(&self, progress: &TaskProgress);
+
+    /// Called as bytes arrive from the network, before the downloader's write buffer flushes them to disk.
+    /// Stall-sensitive callers use this to distinguish a working slow connection from a dead one.
+    fn bytes_received(&self, _task_id: &str, _bytes: u64) {}
 }
 
 /// Ignores everything.
