@@ -817,6 +817,79 @@ async fn pilot_call_back_conflicts_with_running_model_unless_stop_instance_is_tr
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn stop_card_expires_when_a_different_instance_replaced_the_shown_one() {
+    use tauri::Listener;
+    let d = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(d.path()));
+    app.ui.lock().unwrap()["notifications"] = json!(false);
+    conversation::ensure_doc(&app, "conv-stop").unwrap();
+    let handle = real_handle(&app).await;
+    let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let sink = events.clone();
+    handle.listen("live://event", move |event| {
+        if let Ok(v) = serde_json::from_str::<Value>(event.payload()) { sink.lock().unwrap().push(v); }
+    });
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    *app.live.session.lock().await = Some(LiveSession {
+        generation: 1, input_mode: "omni".into(), conversation_id: "conv-stop".into(), tx, tasks: vec![],
+        input_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        model: std::path::PathBuf::from("m.gguf"), port: 1,
+    });
+    {
+        let mut inst = app.instance.lock().unwrap();
+        inst.state = "running";
+        inst.name = "Model A".into();
+        inst.file = "Model-A-Q4_K_M.gguf".into();
+        inst.repo = "owner/Model-A".into();
+        inst.engine = "llama_cpp".into();
+        inst.port = 19001;
+        inst.pid = 111;
+        inst.started_ms = 1000;
+        inst.instance_id = "run-a".into();
+    }
+    tools::handle_tool_call(app.clone(), handle.clone(), 1, "call-stop".into(), "stop_engine".into(), None).await;
+    let evs = wait_events_until(&events, Duration::from_secs(3), |evs| evs.iter().any(|e| e["type"] == "live.confirm.request")).await;
+    let card = evs.iter().find(|e| e["type"] == "live.confirm.request").unwrap()["card"].clone();
+    let id = card["id"].as_str().unwrap().to_string();
+    assert_eq!(card["kind"], "stop_engine");
+    assert_eq!(card["target"], "instance");
+    assert_eq!(card["instance"]["name"], "Model A");
+    assert_eq!(card["instance"]["port"], 19001);
+    {
+        let mut inst = app.instance.lock().unwrap();
+        inst.name = "Model B".into();
+        inst.file = "Model-B-Q4_K_M.gguf".into();
+        inst.repo = "owner/Model-B".into();
+        inst.port = 19002;
+        inst.pid = 222;
+        inst.started_ms = 2000;
+        inst.instance_id = "run-b".into();
+    }
+    let err = tools::confirm(&app, &handle, &id, true, false).await.unwrap_err();
+    assert!(err.contains("live_confirmation_expired"), "{err}");
+    {
+        let inst = app.instance.lock().unwrap();
+        assert_eq!(inst.state, "running");
+        assert_eq!(inst.name, "Model B");
+    }
+    assert!(app.live.confirms.lock().unwrap().pending.is_empty());
+    let evs = wait_events_until(&events, Duration::from_secs(3), |evs| {
+        evs.iter().any(|e| e["type"] == "live.confirm.resolved" && e["id"] == id.as_str() && e["status"] == "expired")
+    }).await;
+    assert!(evs.iter().any(|e| e["type"] == "live.confirm.resolved" && e["id"] == id.as_str() && e["status"] == "expired" && e["reason"] == "instance_changed"));
+    let msg: Value = serde_json::from_str(&tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap()).unwrap();
+    assert_eq!(msg["type"], "input.tool_result");
+    assert_eq!(msg["tool_call_id"], "call-stop");
+    let content: Value = serde_json::from_str(msg["content"].as_str().unwrap()).unwrap();
+    assert_eq!(content["status"], "expired");
+    assert_eq!(content["reason"], "instance_changed");
+    let doc = conversation::get(&app, "conv-stop").unwrap();
+    let entries = doc["entries"].as_array().unwrap();
+    assert!(entries.iter().any(|e| e["kind"] == "confirm" && e["card_id"] == id.as_str() && e["status"] == "expired"), "{entries:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn shutdown_flushes_partial_reply_and_emits_live_stopped() {
     use tauri::Listener;
     let d = tempfile::tempdir().unwrap();
@@ -890,6 +963,65 @@ async fn start_with_options_flushes_partial_reply_before_replacing_the_session()
     let doc = conversation::get(&app, "conv-flush-start").unwrap();
     assert!(doc["entries"].as_array().unwrap().iter().any(|e| e["kind"] == "assistant" && e["text"] == "旧会话半句"), "{doc}");
     stop(&app, &handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ended_session_tool_results_do_not_enter_the_replacement_session() {
+    use tauri::Listener;
+    let d = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(d.path()));
+    app.ui.lock().unwrap()["notifications"] = json!(false);
+    conversation::ensure_doc(&app, "conv-old").unwrap();
+    let handle = real_handle(&app).await;
+    let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let sink = events.clone();
+    handle.listen("live://event", move |event| {
+        if let Ok(v) = serde_json::from_str::<Value>(event.payload()) { sink.lock().unwrap().push(v); }
+    });
+    // Old session captures a call and a stop card.
+    let (tx_old, mut rx_old) = tokio::sync::mpsc::unbounded_channel::<String>();
+    *app.live.session.lock().await = Some(LiveSession {
+        generation: 1, input_mode: "omni".into(), conversation_id: "conv-old".into(), tx: tx_old, tasks: vec![],
+        input_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        model: std::path::PathBuf::from("m.gguf"), port: 1,
+    });
+    {
+        let mut inst = app.instance.lock().unwrap();
+        inst.state = "running";
+        inst.name = "Model A".into();
+        inst.file = "Model-A.gguf".into();
+        inst.repo = "owner/A".into();
+        inst.engine = "llama_cpp".into();
+        inst.port = 19001;
+        inst.pid = 111;
+        inst.started_ms = 1000;
+        inst.instance_id = "run-a".into();
+    }
+    tools::handle_tool_call(app.clone(), handle.clone(), 1, "call-old-stop".into(), "stop_engine".into(), None).await;
+    let evs = wait_events_until(&events, Duration::from_secs(3), |evs| evs.iter().any(|e| e["type"] == "live.confirm.request")).await;
+    let old_card = evs.iter().find(|e| e["type"] == "live.confirm.request").unwrap()["card"].clone();
+    let old_card_id = old_card["id"].as_str().unwrap().to_string();
+    // Replace the session with a new generation/conversation while the old tool call is still "slow".
+    let (tx_new, mut rx_new) = tokio::sync::mpsc::unbounded_channel::<String>();
+    *app.live.session.lock().await = Some(LiveSession {
+        generation: 2, input_mode: "omni".into(), conversation_id: "conv-new".into(), tx: tx_new, tasks: vec![],
+        input_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        model: std::path::PathBuf::from("m.gguf"), port: 1,
+    });
+    // A slow old-generation read tool finishes now: its result must not enter the new session.
+    tools::handle_tool_call(app.clone(), handle.clone(), 1, "call-old-list".into(), "list_local_models".into(), Some(json!({}))).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(rx_new.try_recv().is_err(), "old tool result must not enter the replacement session");
+    // Declining the old card answers the old tool call, not the new session.
+    let declined = tools::confirm(&app, &handle, &old_card_id, false, false).await.expect("decline old card");
+    assert_eq!(declined["status"], "declined");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(rx_new.try_recv().is_err(), "old card result must not enter the replacement session");
+    // The old session is gone, so its closed channel receives nothing either.
+    assert!(rx_old.try_recv().is_err());
+    assert!(rx_old.is_closed());
 }
 
 #[test]

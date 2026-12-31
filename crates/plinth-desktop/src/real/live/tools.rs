@@ -1519,8 +1519,9 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
         }
         ToolCall::StopEngine { model } => {
             let inst = app.instance.lock().unwrap().clone();
-            let inst_active = matches!(inst.state, "starting" | "running" | "stopping");
+            let inst_active = active_instance(&inst);
             let pilot = pilot_running(&app).await;
+            let pilot_identity_value = pilot_identity_now(&app).await;
             let wants_pilot = model.as_deref().is_some_and(|m| {
                 let l = m.to_ascii_lowercase();
                 l.contains("minicpm") || l.contains("pilot") || l.contains("plinth_live")
@@ -1567,6 +1568,7 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
                     "name": inst.name, "file": inst.file, "repo": inst.repo, "engine": inst.engine,
                     "port": inst.port, "pid": inst.pid,
                 })},
+                "instance": if target == "instance" { public_instance_identity(&inst) } else { Value::Null },
                 "pilot_running": pilot,
                 "can_offline_pilot": false,
             });
@@ -1578,7 +1580,12 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
                 tool_call_ids: vec![call_id.clone()],
                 signature,
                 card,
-                payload: json!({ "target": target, "model": model, "conversation_id": conversation_id }),
+                payload: json!({
+                    "target": target, "model": model, "conversation_id": conversation_id,
+                    "instance_identity": if target == "instance" { instance_identity(&inst) } else { Value::Null },
+                    "pilot_identity": if target == "pilot" { pilot_identity_value } else { Value::Null },
+                }),
+                session: session_target.clone(),
             };
             if let Some(cid) = &conversation_id {
                 super::conversation::append_confirm(&app, cid, &card_id, &format!("确认停止 {}", target), "stop_engine");
@@ -1695,6 +1702,17 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
         }
         Decision::Proceed(p) => p,
     };
+    let pending_session = pending.session.clone();
+    if let Some(reason) = pending_identity_error(app, &pending).await {
+        if let Some(cid) = pending.payload["conversation_id"].as_str() {
+            super::conversation::resolve_confirm(app, cid, &pending.id, "expired");
+        }
+        emit_live(handle, json!({ "type": "live.confirm.resolved", "id": id, "status": "expired", "reason": reason }));
+        for call_id in &pending.tool_call_ids {
+            send_result_best_effort(app, pending_session.as_ref(), call_id, json!({ "status": "expired", "reason": reason, "tool": pending.kind })).await;
+        }
+        return Err(coded_err("live_confirmation_expired", reason));
+    }
     let pending_conversation = pending.payload["conversation_id"].as_str().map(str::to_string);
     if let Some(cid) = pending_conversation.as_deref() {
         super::conversation::resolve_confirm(app, cid, &pending.id, "confirmed");
@@ -1976,6 +1994,8 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
         }
         "stop_engine" => {
             let target = pending.payload["target"].as_str().unwrap_or("instance").to_string();
+            let stop_instance_identity = pending.payload["instance_identity"].clone();
+            let stop_pilot_identity = pending.payload["pilot_identity"].clone();
             let result = json!({
                 "status": "stopping",
                 "tool": "stop_engine",
@@ -1992,6 +2012,21 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
             emit_live(handle, json!({ "type": "live.tool.status", "id": id, "status": "running", "tool": "stop_engine", "target": target }));
             let (app2, h2, task_key, card_id, conv2, session_target) = (app.clone(), handle.clone(), format!("live_stop_{}", now_ms()), id_owned.clone(), pending_conversation.clone(), pending_session.clone());
             tokio::spawn(async move {
+                let recheck = if target == "pilot" {
+                    let current = pilot_identity_now(&app2).await;
+                    if !pilot_identity_matches(&stop_pilot_identity, &current) { Some("instance_changed") } else { None }
+                } else if !stop_instance_identity.is_object() || !current_instance_matches(&app2, &stop_instance_identity) {
+                    Some("instance_changed")
+                } else {
+                    None
+                };
+                if let Some(reason) = recheck {
+                    if let Some(cid) = conv2.as_deref() {
+                        super::conversation::append_entry(&app2, cid, "tool", "运行中的模型已变化，确认卡已作废，没有停止任何模型", Some("stop_engine"), Some("expired"));
+                    }
+                    emit_live(&h2, json!({ "type": "live.tool.status", "id": card_id, "status": "failed", "tool": "stop_engine", "target": target, "error": reason }));
+                    return;
+                }
                 let res = if target == "pilot" {
                     let stopped = super::stop_owned_inner(&app2, &h2).await;
                     if stopped { Ok(()) } else { Err(errors::err(plinth_core::msg::Code::NotRunning, &[])) }
