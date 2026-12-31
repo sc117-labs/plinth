@@ -1101,8 +1101,7 @@ impl ReplacementTx {
             // The published files have already left the stage; only empty nested folders remain.
             // Remove those without deleting unexpected non-empty user content.
             let _ = cleanup_empty_tree(&self.stage);
-            let _ = fs::remove_file(&self.journal_path);
-            let _ = cleanup_empty_tree(&self.dir);
+            let _ = retire_replacement_tx_leftovers(&self.dir);
         }
         self.lock.take();
         if backup_clean {
@@ -1321,6 +1320,50 @@ fn remove_replacement_tree_safe(root: &Path) -> Result<bool> {
     } else {
         Ok(false)
     }
+}
+
+/// Move any non-empty leftover transaction folder out of the transaction prefix so it is only
+/// preserved user content, never retried as a pending recovery on the next mutation or open.
+fn retire_replacement_tx_leftovers(tx_dir: &Path) -> Result<()> {
+    let _ = fs::remove_file(tx_dir.join(REPLACE_JOURNAL_FILE));
+    if cleanup_empty_tree(tx_dir) {
+        return Ok(());
+    }
+    if !replacement_plain_dir(tx_dir) {
+        return Ok(());
+    }
+    let Some(parent) = tx_dir.parent() else { return Ok(()) };
+    let Some(name) = tx_dir.file_name().and_then(|n| n.to_str()) else { return Ok(()) };
+    let token = name.strip_prefix(REPLACE_TX_PREFIX).unwrap_or(name);
+    for attempt in 0..1024u32 {
+        let candidate = if attempt == 0 {
+            parent.join(format!(".plinth-import-kept-{}", token))
+        } else {
+            parent.join(format!(".plinth-import-kept-{}-{}", token, attempt))
+        };
+        match fs::symlink_metadata(&candidate) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::rename(tx_dir, &candidate).at(&candidate)?;
+                cleanup_empty_tree(&candidate);
+                replacement_sync_dir(parent)?;
+                return Ok(());
+            }
+            Ok(_) => continue,
+            Err(e) => return Err(Error::io(&candidate, e)),
+        }
+    }
+    Err(Error::Internal(format!("cannot choose a preservation name for replacement leftovers {}", tx_dir.display())))
+}
+
+fn sync_replacement_rollback_durability(cas: &Cas, model_dir: &Path, tx_dir: &Path) -> Result<()> {
+    replacement_sync_tree(model_dir, true)?;
+    let backup = tx_dir.join(REPLACE_BACKUP_NAME);
+    if replacement_plain_dir(&backup) {
+        replacement_sync_tree(&backup, false)?;
+    }
+    replacement_sync_dir(&cas.root())?;
+    replacement_sync_dir(tx_dir)?;
+    Ok(())
 }
 
 /// After a committed replacement, remove only old model backup files whose identity matches the
@@ -1787,8 +1830,7 @@ fn replacement_cleanup_committed(cas: &mut Cas, journal: &ReplacementJournal, tx
         // Normally only empty nested folders are left; preserve any unexpected non-empty content.
         let _ = cleanup_empty_tree(&stage);
     }
-    let _ = fs::remove_file(tx_dir.join(REPLACE_JOURNAL_FILE));
-    cleanup_empty_tree(tx_dir);
+    retire_replacement_tx_leftovers(tx_dir)?;
     Ok(())
 }
 
@@ -1834,6 +1876,9 @@ fn recover_replacement_tx_without_journal(tx_dir: &Path) -> Result<bool> {
         }
     }
     if cleanup_empty_tree(tx_dir) {
+        changed = true;
+    } else if replacement_plain_dir(tx_dir) {
+        retire_replacement_tx_leftovers(tx_dir)?;
         changed = true;
     }
     Ok(changed)
@@ -1918,6 +1963,7 @@ fn recover_replacement_tx_locked(root: &Path, tx_dir: &Path, cas: &mut Cas, sett
             if backup_has_files && !journal.old_files.is_empty() {
                 replacement_rollback_files(&journal, tx_dir, &model_dir)?;
                 replacement_rollback_cas(cas, &journal)?;
+                sync_replacement_rollback_durability(cas, &model_dir, tx_dir)?;
                 replacement_cleanup_rolled_back(tx_dir)?;
             } else if backup_has_files {
                 return Err(Error::Internal(format!(
@@ -1939,6 +1985,7 @@ fn recover_replacement_tx_locked(root: &Path, tx_dir: &Path, cas: &mut Cas, sett
         ReplacementState::BackingUp | ReplacementState::Publishing => {
             replacement_rollback_files(&journal, tx_dir, &model_dir)?;
             replacement_rollback_cas(cas, &journal)?;
+            sync_replacement_rollback_durability(cas, &model_dir, tx_dir)?;
             replacement_cleanup_rolled_back(tx_dir)?;
         }
         ReplacementState::Committing | ReplacementState::Committed => match replacement_new_identity_ok(cas, &journal, &model_dir) {
@@ -1951,6 +1998,7 @@ fn recover_replacement_tx_locked(root: &Path, tx_dir: &Path, cas: &mut Cas, sett
             Err(new_error) => {
                 let rollback = replacement_rollback_files(&journal, tx_dir, &model_dir)
                     .and_then(|()| replacement_rollback_cas(cas, &journal))
+                    .and_then(|()| sync_replacement_rollback_durability(cas, &model_dir, tx_dir))
                     .and_then(|()| replacement_cleanup_rolled_back(tx_dir));
                 if let Err(old_error) = rollback {
                     return Err(Error::Internal(format!(
@@ -7687,12 +7735,24 @@ mod replacement_recovery_tests {
         write_file(&backup_note, b"my backup note");
 
         let reopened = Library::open(&root).unwrap();
-        assert_eq!(fs::read(&backup_note).unwrap(), b"my backup note", "unknown backup content is preserved");
         assert!(model.join("new-Q8_0.gguf").is_file());
-        assert!(!tx_dir.join(REPLACE_BACKUP_NAME).join("old-Q4_K_M.gguf").exists(), "recognized old backup files are removed");
+        assert!(!repo.read_dir().unwrap().flatten().any(|entry| {
+            let path = entry.path();
+            path.is_dir() && entry.file_name().to_string_lossy().starts_with(".plinth-import-tx-")
+        }), "the non-empty transaction folder is retired out of the recovery prefix");
+        let kept = fs::read_dir(&repo)
+            .unwrap()
+            .flatten()
+            .map(|entry| entry.path())
+            .find(|path| path.is_dir() && path.file_name().is_some_and(|name| name.to_string_lossy().starts_with(".plinth-import-kept-")))
+            .expect("preserved leftovers under the kept prefix");
+        let kept_note = kept.join(REPLACE_BACKUP_NAME).join("user-note.txt");
+        assert_eq!(fs::read(&kept_note).unwrap(), b"my backup note", "unknown backup content is preserved");
+        assert!(!kept.join(REPLACE_BACKUP_NAME).join("old-Q4_K_M.gguf").exists(), "recognized old backup files are removed");
         drop(reopened);
-        let _again = Library::open(&root).unwrap();
-        assert_eq!(fs::read(&backup_note).unwrap(), b"my backup note", "later opens keep the preserved content without error");
+        let again = Library::open(&root).unwrap();
+        assert_eq!(fs::read(&kept_note).unwrap(), b"my backup note", "later opens keep the preserved content without error");
+        again.import_folder_replacing(&new_src, &NullSink).expect("retired leftovers do not block later mutations");
     }
 
     #[cfg(unix)]
