@@ -202,6 +202,8 @@ function syncSeg(seg) {
   const travel = !fresh && seg.dataset.segOn != null && seg.dataset.segOn !== key;
   pill.style.width = `${full}px`;
   pill.style.transform = transform;
+  // The pill is stretched to the label, which would squash its round ends: the radius is widened by the same factor.
+  pill.style.borderRadius = `${lb.height / 2 / (lb.width / full)}px / ${seg.clientHeight / 2}px`;
   if (travel) pill.dataset.on = 'true';
   else {
     // No travel: commit the position and the presence with transitions off, so nothing fades or slides in.

@@ -53,8 +53,8 @@ const navButtons = [
   { dataset: { group: 'updates' }, attrs: new Map(), setAttribute(k, v) { this.attrs.set(k, v); }, removeAttribute(k) { this.attrs.delete(k); } },
   { dataset: { group: 'network' }, attrs: new Map(), setAttribute(k, v) { this.attrs.set(k, v); }, removeAttribute(k) { this.attrs.delete(k); } },
 ];
-settingsView.querySelectorAll = (s) => (s === '.preferences-nav button' ? navButtons : []);
-const netDetails = fakeEl({ id: 'settings-network', open: false });
+settingsView.querySelectorAll = (s) => (s === '.preferences-nav button' ? navButtons : s === '.preferences-group' ? [netDetails] : []);
+const netDetails = fakeEl({ id: 'settings-network', hidden: true });
 const tokenInput = { value: '' };
 let tokenField = fakeEl({ id: 'f-gh-token' });
 tokenField.scrollIntoView = (opts) => { tokenField.scrolled = opts; };
@@ -294,7 +294,7 @@ test('Linux: saving is not offered; the card explains why, keeps the environment
   getById.set('settings-network', netDetails);
   focused.length = 0;
   settings.openGithubToken();
-  assert.equal(netDetails.open, true, 'the Network group is opened');
+  assert.equal(netDetails.hidden, false, 'the Network section is shown');
   assert.equal(navButtons.find((b) => b.dataset.group === 'network').attrs.get('aria-current'), 'location');
   assert.ok(focused.includes('input'), 'the token input is focused');
   getById.clear();

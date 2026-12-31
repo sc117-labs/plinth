@@ -1,9 +1,9 @@
 // Shell: routing, top bar, global actions. Screens live in js/screens/*.js.
 import { $, $$, esc, ico, toast, later, openDlg, closeDlg, copyButton, go, bad, autoPlainBadges, applyVars, fmtTps, joined } from './util.js';
+import { closeInfo } from './info.js';
 import { pillStart, settlePill, followControl, swapView, viewPosition, slideView, glideRail, syncSegs } from './motion.js';
 import { S, liveDownloads, init, refresh, subscribe, running, saveFailureDetail } from './store.js';
 import { inTauri, api } from './api.js';
-import { TERMS } from './glossary.js';
 import * as workspace from './screens/workspace.js';
 import * as instances from './screens/instances.js';
 import * as models from './screens/models.js';
@@ -252,7 +252,7 @@ function updatePanelHtml() {
   const rel = releaseUrl(u);
   const status = v.statusKey ? (Object.keys(v.statusParams || {}).length ? th(v.statusKey, v.statusParams) : t(v.statusKey)) : '';
   return `<div class="in">
-    <header class="dm-head"><div class="grow"><p class="t-eyebrow">${esc(t('settings.updates'))}</p><h2 class="t-section" id="du-t">${esc(t(v.labelKey || 'settings.updates'))}</h2></div><button class="icon-btn" data-action="dlg-close" data-dlg="dlg-update" aria-label="${ta('common.close')}">${ico('close')}</button></header>
+    <header class="dm-head"><div class="grow"><p class="t-eyebrow">${esc(t('settings.updates'))}</p><h2 class="t-section" id="du-t">${esc(t(v.labelKey || 'settings.updates'))}</h2></div><button class="icon-btn" data-action="dlg-close" data-dlg="dlg-update" aria-label="${ta('common.close')}" title="${ta('common.close')}">${ico('close')}</button></header>
     ${status ? `<div class="notice" data-state="${esc(v.state)}">${ico(v.state === 'error' ? 'warning' : v.installNow || v.state === 'available' ? 'download' : 'info')}<div class="grow"><p class="t-item">${status}</p>${u.message ? `<p class="t-meta">${esc(msgText(u.message))}</p>` : ''}</div></div>` : ''}
     ${v.state === 'downloading' ? `<div class="bar" id="upd-dl-bar2" data-p="${Math.min(1, u.pct || 0).toFixed(3)}" role="progressbar" aria-valuenow="${Math.round(Math.min(1, u.pct || 0) * 100)}" aria-valuemin="0" aria-valuemax="100" aria-label="${ta('settings.update_download_progress')}"><i></i></div>` : ''}
     ${nv.text ? `<div class="upd-notes" id="upd-notes2"><p class="lbl">${t('settings.whats_new')}</p><p class="t-meta">${notesHtml(nv.text)}</p>${nv.total > UPD_NOTES_MAX ? `<button class="btn btn-ghost sm" data-action="upd2-notes-more" aria-expanded="${nv.open}">${ico('chevron-down', true)}${nv.open ? t('settings.show_less_notes') : t('settings.show_more_notes')}</button>` : ''}</div>` : ''}
@@ -305,13 +305,13 @@ export const ACTIONS = {
   async 'upd2-later'(b) { try { await api.updateDownload(false); S.update = await api.updateStatus(); drawUpdatePanel(); } catch (e) { bad(b, e.message); } },
   async 'upd2-install-pending'(b) { try { await api.updateCheck(true); await api.updateDownload(true); } catch (e) { bad(b, e.message); } },
   'dlg-close'(el) { closeDlg(document.getElementById(el.dataset.dlg)); },
-  term(el) { showTerm(el.dataset.term); },
-  'goto-help'() { closeDlg($('#dlg-term')); go('help'); },
+  'goto-help'() { closeInfo(); closeDlg($('#dlg-model')); go('help'); },
   copy(el) { copyButton(el, el.dataset.copy, el.dataset.done || t('common.copied')); },
   goto(el) { go(el.dataset.to); },
   'open-onboarding'() { onboarding.open(0, true); },
   'resume-onboarding'() { onboarding.open(S.settings?.onboarding?.step || 0, false); },
   'open-settings'() { go('settings'); },
+  'open-port'() { go('settings/network'); },
   'open-github-token'() {
     const open = (tries = 0) => {
       if (settings.openGithubToken()) return;
@@ -329,15 +329,6 @@ export const ACTIONS = {
   'open-params'() { const id = params.currentId(); go(id ? 'models/params/' + encodeURIComponent(id) : 'prepare/config'); },
   'open-workspace'() { go('workspace'); },
 };
-
-function showTerm(id) {
-  const term = TERMS.find((x) => x.id === id);
-  if (!term) return;
-  $('#term-t').textContent = term.name;
-  $('#term-short').textContent = term.short;
-  $('#term-long').textContent = term.long;
-  openDlg($('#dlg-term'));
-}
 
 const registry = [ACTIONS];
 for (const s of Object.values(SCREENS)) if (s.actions) registry.push(s.actions);

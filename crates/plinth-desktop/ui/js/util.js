@@ -1,7 +1,7 @@
 import { TABS, TITLES, parse } from './routes.js';
 import { cancelClose, closeDlg, clearDialogMotion, rememberDialogFocus, redrawKeepFocus, reduceMotion, ms, px, curve, frames, travel } from './motion.js';
 export { closeDlg, redrawKeepFocus };
-import { t, th, ta, lz, raw, msgText, msgParts, parseCoded, isEn, fmtNum as groupNum, fmtTime as fmtClock } from './i18n.js';
+import { t, th, ta, lz, raw, msgText, msgParts, parseCoded, isEn, fmtNum as groupNum, fmtTime as fmtClock, msgBrief } from './i18n.js';
 // Small DOM helpers and formatters shared by every screen.
 export const $ = (s, r = document) => r.querySelector(s);
 export const $$ = (s, r = document) => [...r.querySelectorAll(s)];
@@ -74,8 +74,11 @@ export function patchText(el, text) {
   if (el && el.textContent !== text) el.textContent = text;
 }
 
-/** "What is this?" link for a glossary term. */
-export const hint = (id, text = lz('common.what_is_this')) => `<button type="button" class="hint" data-action="term" data-term="${id}">${esc(text)}</button>`;
+/** A round info button beside the thing it explains; `html` (short lines, one icon each) opens in the card of info.js. */
+export const infoButton = (label, html) => `<button type="button" class="icon-btn info-btn" popovertarget="info-card" aria-label="${esc(label)}" title="${esc(label)}">${ico('info', true)}</button><template>${html}</template>`;
+export const infoLine = (icon, html) => `<p class="info-line">${ico(icon, true)}<span>${html}</span></p>`;
+/** The same button for a glossary term. `text` names it for a tooltip and a screen reader. */
+export const hint = (id, text = lz('common.what_is_this')) => `<button type="button" class="icon-btn info-btn" popovertarget="info-card" data-term="${id}" aria-label="${esc(text)}" title="${esc(text)}">${ico('info', true)}</button>`;
 
 const timers = new Set();
 export const later = (fn, ms) => { const id = setTimeout(() => { timers.delete(id); fn(); }, ms); timers.add(id); return id; };
@@ -171,6 +174,11 @@ export function appControlNotice(settings) {
  * What an error says, as two lines. `e` is a coded error ({ code, params, cause? }, from the backend or an Error made by api.js)
  * or a block the UI made itself ({ what, why }). A cause comes first: it is what went wrong underneath.
  */
+/** A backend message as HTML: the short line with the whole text behind an info button, or the text itself. */
+export function msgHtml(m) {
+  const brief = msgBrief(m);
+  return brief ? `${esc(brief)} ${infoButton(t('common.full_message'), infoLine('info', esc(msgText(m))))}` : esc(msgText(m));
+}
 export function errParts(e) {
   if (!e) return { what: '', why: '' };
   const c = e.code ? e : parseCoded(e.message);
@@ -185,6 +193,7 @@ export function errParts(e) {
 /** Plain-words error block: what happened, why, and the button for the next step. */
 export function errorBlock(e, actions = {}) {
   const { what, why } = errParts(e);
+  const brief = msgBrief(e.code ? e : parseCoded(e.message));
   const next = (e.next || []).map((n, i) => {
     const canonical = String(n.action || '').replaceAll('_', '-');
     const action = actions[n.action] || actions[canonical] || canonical;
@@ -195,7 +204,7 @@ export function errorBlock(e, actions = {}) {
   const { said, ...params } = e.params || {};
   const code = e.code ? JSON.stringify({ code: e.code, params: said == null ? params : { ...params, said: '…' } }) : '';
   const report = e.noReport ? '' : `<button class="btn btn-ghost sm" data-action="report-issue" data-what="${esc(what)}" data-why="${esc(said == null ? why : '')}" data-code="${esc(code)}" data-step="${esc(e.step || '')}">${ico('feedback', true)}${t('common.report_this_problem')}</button>`;
-  return `<div class="err-block" role="alert">${ico('error')}<div class="grow"><p class="t-item">${esc(what)}</p>${why ? `<p class="t-meta">${esc(why)}</p>` : ''}${next || report ? `<div class="chips">${next}${report}</div>` : ''}</div></div>`;
+  return `<div class="err-block" role="alert">${ico('error')}<div class="grow"><p class="t-item">${esc(what)}</p>${why ? `<p class="t-meta">${brief ? `${esc(brief)} ${infoButton(t('common.full_message'), infoLine('info', esc(why)))}` : esc(why)}</p>` : ''}${next || report ? `<div class="chips">${next}${report}</div>` : ''}</div></div>`;
 }
 
 /** Opens a modal dialog. The content comes first (the caller fills the element), and a failure to show it is a close,
@@ -231,6 +240,14 @@ export function openDlg(el) {
 export const go = (name) => { location.hash = `#/${name}`; };
 
 /** The tab shown now in a view with tabs (the first tab when the address is for another view). */
+/** Settings shows one section at a time: this one, marked in the side list. The others stay in the page, with their unsaved input. */
+export function showSection(view, id) {
+  for (const group of view.querySelectorAll('.preferences-group')) group.hidden = group.id !== `settings-${id}`;
+  for (const item of view.querySelectorAll('.preferences-nav button')) {
+    if (item.dataset.group === id) item.setAttribute('aria-current', 'location');
+    else item.removeAttribute('aria-current');
+  }
+}
 export const tabOf = (view) => { const r = parse(location.hash); return r.view === view ? r.tab : TABS[view][0][0]; };
 /** The tab strip every panel of a view draws under its page head. A tab is a link to #/<view>/<tab>. */
 export const tabBar = (view) => {
@@ -299,7 +316,7 @@ export function confirmBig(c, { diskRows, title = lz('common.this_is_a_big_actio
   }
   if (c.hard_limit) rows.push([t('common.safety_limit'), t('common.stops_automatically_if_exceeded', { hard_limit: bytesExact(c.hard_limit) })]);
   $('#db-kv').innerHTML = rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('');
-  $('#db-reasons').innerHTML = (c.reasons || []).map((r) => `<li>${ico('warning', true)}<span>${esc(msgText(r))}</span></li>`).join('');
+  $('#db-reasons').innerHTML = (c.reasons || []).map((r) => `<li>${ico('warning', true)}<span>${msgHtml(r)}</span></li>`).join('');
   $('#db-ok').textContent = ok;
   return new Promise((resolve) => {
     dlg.returnValue = '';
@@ -364,12 +381,13 @@ export const fmtTps = (v) => (v == null ? '—' : v >= 100 ? v.toFixed(0) : v.to
  *  `warningText(candidate, warning)` lets a call site word a warning in its own context; by default every warning
  *  keeps `msgText(warning)` so shared/future callers retain the existing wording. `readOnly` renders the ticks as
  *  disabled checkboxes for a successful receipt, while the default keeps the ordinary selectable preview rows. */
-export function candidateRows(cands, selected, warningText = (_candidate, warning) => msgText(warning), { readOnly = false } = {}) {
+const plainWarning = (_candidate, warning) => msgText(warning);
+export function candidateRows(cands, selected, warningText = plainWarning, { readOnly = false } = {}) {
   return cands.map((c) => {
     const kind = c.companion_only ? t('models.shared_role_vision') : c.family ? `${t(`models.kind_${c.format}`)} · ${c.family}` : t(`models.kind_${c.format}`);
     // What a native Strata package still lacks (issues #75 and #94): the import is allowed, and the warning names the files
     // and the folder they belong in, so it is shown on the candidate itself unless the call site words it differently.
-    const warns = (c.warnings || []).map((w) => `<span class="t-meta">${ico('warning', true)}${esc(warningText(c, w))}</span>`).join('');
+    const warns = (c.warnings || []).map((w) => `<span class="t-meta">${ico('warning', true)}${warningText === plainWarning ? msgHtml(w) : esc(warningText(c, w))}</span>`).join('');
     const checked = selected.includes(c.id) ? ' checked' : '';
     const locked = readOnly ? ' disabled' : '';
     return `<li class="imp-cand"><label class="check"><input type="checkbox" data-imp="${esc(c.id)}"${checked}${locked}>

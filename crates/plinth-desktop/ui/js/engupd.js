@@ -1,6 +1,6 @@
 // Engine updates (Settings card and the note in the workspace engine list).
 // The backend sends codes and fields only (engupd.rs); every sentence is worded here from the catalogs.
-import { esc, ico, toast, bad, fmtGb, confirmDialog, patchBar, ENGINE_NAME, ENGINE_BADGE, ENGINE_ICON } from './util.js';
+import { esc, ico, toast, bad, fmtGb, confirmDialog, patchBar, ENGINE_NAME, ENGINE_BADGE, ENGINE_ICON, msgHtml } from './util.js';
 import { S } from './store.js';
 import { api } from './api.js';
 import { t, th, ta, raw, msgText, fmtDateTime, sentences } from './i18n.js';
@@ -105,7 +105,7 @@ export function smokeHtml(s, prefix = '') {
   const kind = s.kind === 'model' ? th('engupd.smoke.kind.model', { model: s.model || '' }) : t('engupd.smoke.kind.version_and_health');
   return `<div id="${prefix}engupd-smoke" data-passed="${!!s.passed}" data-kind="${esc(s.kind)}"><p class="t-item">${t('engupd.smoke.title')}: ${s.passed ? t('engupd.smoke.passed') : t('engupd.smoke.failed')}</p>
     <p class="t-meta">${kind}${s.version_line ? ` · <span class="mono">${esc(s.version_line)}</span>` : ''}</p>
-    <div class="chips">${steps}</div>${sampleFailed ? `<p class="t-meta">${t('engupd.sample_failed')}</p>` : ''}${s.failure ? `<p class="t-meta">${esc(msgText(s.failure))}</p>` : ''}</div>`;
+    <div class="chips">${steps}</div>${sampleFailed ? `<p class="t-meta">${t('engupd.sample_failed')}</p>` : ''}${s.failure ? `<p class="t-meta">${msgHtml(s.failure)}</p>` : ''}</div>`;
 }
 
 /** Report process continuity independently from restoring the active build. */
@@ -150,7 +150,7 @@ function resultHtml(prefix) {
   else if (r.outcome === 'already_latest') head = t('engupd.result.already_latest', { engine: name, to: r.to || r.active_version || '' });
   else if (r.outcome === 'failed') { head = t('engupd.result.failed', { engine: name, from: r.active_version || r.from || '' }); ok = false; }
   else { head = t('engupd.result.error'); ok = false; }
-  const detail = r.result && !(ok && last.kind !== 'rollback') ? `<p class="t-meta" id="${prefix}engupd-detail">${esc(msgText(r.result))}</p>` : '';
+  const detail = r.result && !(ok && last.kind !== 'rollback') ? `<p class="t-meta" id="${prefix}engupd-detail">${msgHtml(r.result)}</p>` : '';
   const facts = r.downloaded_bytes > 0 ? `<p class="t-meta">${esc(t('engupd.facts', { size: size(r.downloaded_bytes), secs: Math.max(1, Math.round((r.elapsed_ms || 0) / 1000)) }))}</p>` : '';
   // the prepared files against the new build; with a conversion needed, the model keeps the old build until the person converts
   const derived = r.derived && !last.kind.startsWith('rollback') && ['updated', 'switched'].includes(r.outcome) ? `<p class="t-meta" id="${prefix}engupd-derived" data-derived="${esc(r.derived.status)}"${r.derived.reason ? ` data-derived-reason="${esc(r.derived.reason)}"` : ''}>${esc(sentences(t(derivedKey(r.derived), { size: size(r.derived.conversion_bytes), minutes: r.derived.conversion_minutes || '' }), ['needs_conversion', 'needs_conversion_requant'].includes(r.derived.status) ? t('engupd.derived.kept_old', { version: r.from || '' }) : ''))}</p>` : '';

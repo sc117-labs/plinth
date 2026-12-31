@@ -266,6 +266,27 @@ Large empty paper above display titles and around the slab is intentional; it gi
 ### Motion
 - Tab switches crossfade 0.2s. Mood face selection: ring fades in 0.15s with a 0.96→1 scale. Slab button press: opacity 0.7. Week pill chevrons slide content horizontally with a spring (response 0.35, damping 0.85).
 
+### Copy: short, never a wall of text
+These rules apply to every page, dialog, settings group and onboarding step, in Chinese and English.
+
+- No paragraphs in the interface. A description is one short line (about 20 Chinese characters or 60 English characters). If the label or control already says it, write nothing.
+- A choice is an icon, a short name and at most one short line. Use the app's switches and option rows, not stacked bordered boxes with native checkboxes and radios.
+- Keep a real risk next to the control as a few words ("Command changes cannot be undone"). The complete rules go behind one "Details" entry or in Help. Folding a long note away does not excuse it: shorten the note too.
+- Cutting words must not cut a fact the person acts on: what gets downloaded, deleted or sent, what is unverified or untested, and the next step after an error. The engine's own message is still shown.
+- Chinese interface text has no full stops.
+- Messages from the backend (`msg.*`, parameter notes) are shared with the command line and pinned by tests; keep them to what is needed to act.
+- A long backend message shows as one short line with the next step (`short.msg.<code>`), and the full text, engine's words included, sits behind the info button.
+
+### Clickable things
+These rules apply to the desktop app. `tools/ui-geometry.mjs` measures them on every page and dialog.
+
+- Everything clickable looks clickable at rest: a button frame or a chip, never a bare icon or word. Navigation, menu items, list rows and links inside a sentence are the exceptions.
+- Targets are at least 32px. Controls in one row share one height: 36px (`--layout-control-h-sm`) for small buttons, segmented controls and info buttons, 44px beside a full-height field or button.
+- Every control has hover, pressed, focus and disabled states. An icon-only control has a tooltip and an accessible name.
+- An explanation is a round info button right beside the thing it explains, never a line of its own or a browser triangle. Its card has one short line per point, each with an icon, and closes with Esc or a click outside (`infoButton`, `infoLine`).
+- A fold that holds working content (logs, files, advanced settings) is a chip with a chevron.
+- Cards stacked above each other use the same columns, so their edges line up.
+
 ## 7. Do's and Don'ts
 
 ### Do

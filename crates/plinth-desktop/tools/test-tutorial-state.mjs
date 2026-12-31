@@ -45,7 +45,7 @@ test('every route and replay topic resolves to a translated guide and a real rou
   for (const [id, [path]] of Object.entries(steps)) if (path) {
     const r = parse('#/' + path);
     assert.equal(r.view, path.split('/')[0], id);
-    assert.equal(r.tab, path.split('/')[1], id);
+    assert.equal(r.tab, path.split('/')[1] ?? (r.view === 'workspace' ? 'overview' : undefined), id);
   }
   for (const lang of ['zh-CN', 'en']) {
     const copy = JSON.parse(readFileSync(new URL('../ui/i18n/' + lang + '.json', import.meta.url)));

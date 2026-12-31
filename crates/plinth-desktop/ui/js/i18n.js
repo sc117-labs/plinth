@@ -249,6 +249,12 @@ export function msgText(m) {
   if (!why) return what;
   return what.replace(/[。.]$/, '') + t('sep.sentence') + why;
 }
+/** A short line for a long backend message (`short.msg.<code>`): what is wrong and the next step. '' when the message is short enough to show as it is. */
+export function msgBrief(m) {
+  if (!m?.code) return '';
+  const k = [`short.msg.${m.code}.why`, `short.msg.${m.code}`].find((key) => lookup(key)[0] !== null);
+  return k ? t(k, m.params) : '';
+}
 /** The two parts of a what-and-why message, for a block with a title and a second line. */
 export function msgParts(m) {
   if (m == null) return { what: '', why: '' };

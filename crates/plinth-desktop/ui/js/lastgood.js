@@ -40,7 +40,7 @@ export function openLastGood(row, files, preferred, current, root) {
   const initial = targetEngineFor(row, preferred?.name || files[0].name, current);
   dlg.innerHTML = `<div class="in">
     <header class="dm-head"><div class="grow"><p class="t-meta mono">${esc(row.id)}</p><h2 class="t-section" id="last-good-title">${t('lastGood.title')}</h2></div>
-    <button class="icon-btn" aria-label="${ta('common.close')}" data-dismiss>${ico('close')}</button></header>
+    <button class="icon-btn" aria-label="${ta('common.close')}" title="${ta('common.close')}" data-dismiss>${ico('close')}</button></header>
     <p class="t-meta mono">${esc(root || row.path || '')}</p>
     <div class="choices">
       <label class="field"><span class="t-meta">${t('lastGood.file')}</span><select class="input" name="file">${files.map((f, i) =>
