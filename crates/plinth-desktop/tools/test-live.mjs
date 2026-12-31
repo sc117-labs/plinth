@@ -521,3 +521,19 @@ test('Live catalogs keep identical keys and the security copy in both languages'
   assert.match(zh['live.privacy_note'], /不写盘/);
   assert.match(en['live.privacy_note'], /logged/);
 });
+
+test('the Live page subscribes to backend events through an export that really exists', () => {
+  // api.listen was never a member of `api`: the call threw, the catch swallowed it, and the page
+  // waited in "connecting" for a session.created it could not receive.
+  const apiSrc = readFileSync(path.join(ui, 'js/api.js'), 'utf8');
+  const screen = readFileSync(path.join(ui, 'js/screens/live.js'), 'utf8');
+  const start = apiSrc.indexOf('export const api = {');
+  const body = apiSrc.slice(start, apiSrc.indexOf('\n};', start));
+  const members = new Set([...body.matchAll(/^ {2}(\w+)\s*[:(]/gm)].map((m) => m[1]));
+  for (const [, name] of screen.matchAll(/(?<![/.])\bapi\.(\w+)/g)) {
+    assert.ok(members.has(name), `api.${name} is used by the Live page but is not in ui/js/api.js`);
+  }
+  assert.match(apiSrc, /export const listen =/);
+  assert.match(screen, /import \{ api, listen \} from '\.\.\/api\.js';/);
+  assert.match(screen, /await listen\('live:\/\/event', onLiveEvent\)/);
+});

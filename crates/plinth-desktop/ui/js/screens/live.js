@@ -2,7 +2,7 @@
 // one 16 kHz float32 unit (and optional JPEG frame) per IPC call, receives `live://event`, plays the
 // returned 24 kHz PCM in memory, and asks for an explicit screen click before any write tool runs.
 import { $, esc, ico, toast, bad } from '../util.js';
-import { api } from '../api.js';
+import { api, listen } from '../api.js';
 import { S } from '../store.js';
 import { t, ta, raw, msgText } from '../i18n.js';
 import {
@@ -847,9 +847,15 @@ export async function render() {
   drawShell(root, status);
   refresh(root);
   try {
-    const off1 = await api.listen('live://event', onLiveEvent);
-    const off2 = await api.listen('task://progress', onTaskProgress);
+    const off1 = await listen('live://event', onLiveEvent);
+    const off2 = await listen('task://progress', onTaskProgress);
     if (!live || mine !== generation) { off1?.(); off2?.(); return; }
     live.unlisteners.push(off1, off2);
-  } catch { /* tests without Tauri event listeners */ }
+  } catch (e) {
+    // Without these events the page can never leave "connecting": say so instead of hiding it.
+    if (!live || mine !== generation) return;
+    live.state.status = 'error';
+    live.state.error = { detail: String(e?.message || e) };
+    refresh(root);
+  }
 }
