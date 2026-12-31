@@ -916,10 +916,13 @@ function detailFocus(dlg) {
   return {
     id: at.id || '', tag: at.tagName || '', cls: typeof at.className === 'string' ? at.className : '',
     action: at.dataset?.action || '', file: at.dataset?.file || '', dlg: at.dataset?.dlg || '',
+    hub: at.dataset?.hub || '', modelId: at.dataset?.id || '',
     term: at.dataset?.term || '', target: at.getAttribute?.('popovertarget') || '', label: at.getAttribute?.('aria-label') || '',
   };
 }
 function sameDetailFocus(n, f) {
+  // model settings use generated ids (`mm-…`), so their stable data-hub/data-id names them across redraws.
+  if (f.hub) return n.dataset?.hub === f.hub && n.dataset?.id === f.modelId;
   if (f.id) return n.id === f.id;
   if (f.action) return n.dataset?.action === f.action && (!f.file || n.dataset?.file === f.file) && (!f.dlg || n.dataset?.dlg === f.dlg);
   if (f.term) return n.dataset?.term === f.term;
@@ -928,7 +931,7 @@ function sameDetailFocus(n, f) {
 }
 function restoreDetailFocus(dlg, f) {
   if (!f) return;
-  let next = f.id ? dlg.querySelector(`#${f.id}`) : null;
+  let next = f.id && !f.hub ? dlg.querySelector(`#${f.id}`) : null;
   if (!next) next = [...(dlg.querySelectorAll?.('*') || [])].find((n) => sameDetailFocus(n, f));
   next ||= dlg.querySelector('[data-action="dlg-close"]');
   next?.focus?.({ preventScroll: true });
