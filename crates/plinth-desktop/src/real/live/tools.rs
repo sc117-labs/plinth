@@ -5,7 +5,7 @@
 
 use super::super::{
     engine, errors, hw, library, prepare, qeng,
-    state::{now_ms, App, TaskCtl},
+    state::{now_ms, App, Instance, TaskCtl},
 };
 use super::{engine as live_engine, model as live_model};
 use plinth_engines::{fit, types::LaunchOptions, types::PresetId, EngineId};
@@ -381,11 +381,15 @@ fn truncate_result(v: Value) -> String {
     s
 }
 
-pub async fn send_tool_result(app: &Arc<App>, tool_call_id: &str, content: Value) {
-    let content = match content {
+fn normalize_tool_result_content(content: Value) -> String {
+    match content {
         Value::String(s) if !s.trim().is_empty() => s,
         other => truncate_result(strip_task_ids(other)),
-    };
+    }
+}
+
+pub async fn send_tool_result(app: &Arc<App>, tool_call_id: &str, content: Value) {
+    let content = normalize_tool_result_content(content);
     let session = app.live.session.lock().await;
     if let Some(s) = session.as_ref() {
         let _ = s.send(&json!({
@@ -393,6 +397,62 @@ pub async fn send_tool_result(app: &Arc<App>, tool_call_id: &str, content: Value
             "tool_call_id": tool_call_id,
             "content": content,
         }));
+    }
+}
+
+/// The session that issued a tool call / confirmation card. `closed` is a fresh identity per
+/// LiveSession, so even a context_full renewal with the same generation and conversation is a
+/// different session: slow results from an ended call must never land in the replacement.
+#[derive(Clone)]
+pub(super) struct SessionTarget {
+    generation: u64,
+    conversation_id: String,
+    closed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl SessionTarget {
+    async fn capture(app: &Arc<App>, generation: u64) -> Option<Self> {
+        let session = app.live.session.lock().await;
+        let s = session.as_ref().filter(|s| s.generation == generation && !s.closed.load(Ordering::SeqCst))?;
+        Some(Self {
+            generation,
+            conversation_id: s.conversation_id.clone(),
+            closed: s.closed.clone(),
+        })
+    }
+
+    fn matches(&self, s: &live_engine::LiveSession) -> bool {
+        s.generation == self.generation
+            && s.conversation_id == self.conversation_id
+            && !self.closed.load(Ordering::SeqCst)
+            && Arc::ptr_eq(&s.closed, &self.closed)
+    }
+}
+
+pub(super) async fn send_tool_result_checked(app: &Arc<App>, target: &SessionTarget, tool_call_id: &str, content: Value) {
+    let content = normalize_tool_result_content(content);
+    let session = app.live.session.lock().await;
+    let Some(s) = session.as_ref().filter(|s| target.matches(s)) else { return; };
+    let _ = s.send(&json!({
+        "type": "input.tool_result",
+        "tool_call_id": tool_call_id,
+        "content": content,
+    }));
+}
+
+/// Like `send_tool_result_checked`, but a legacy/manual pending card with no captured session
+/// fallback keeps the old current-session delivery behavior.
+async fn send_result_best_effort(app: &Arc<App>, target: Option<&SessionTarget>, tool_call_id: &str, content: Value) {
+    if let Some(t) = target {
+        send_tool_result_checked(app, t, tool_call_id, content).await;
+    } else {
+        send_tool_result(app, tool_call_id, content).await;
+    }
+}
+
+async fn send_result_to_session(app: &Arc<App>, target: Option<&SessionTarget>, tool_call_id: &str, content: Value) {
+    if let Some(t) = target {
+        send_tool_result_checked(app, t, tool_call_id, content).await;
     }
 }
 
@@ -407,8 +467,22 @@ pub async fn send_standalone_event(app: &Arc<App>, content: String, event_id: St
     }
 }
 
-async fn send_tool_result_to(app: &Arc<App>, tool_call_id: &str, content: Value) {
-    send_tool_result(app, tool_call_id, content).await;
+pub(super) async fn send_standalone_event_checked(app: &Arc<App>, target: &SessionTarget, content: String, event_id: String) {
+    let session = app.live.session.lock().await;
+    let Some(s) = session.as_ref().filter(|s| target.matches(s)) else { return; };
+    let _ = s.send(&json!({
+        "type": "input.standalone_event",
+        "content": content,
+        "event_id": event_id,
+    }));
+}
+
+async fn send_standalone_event_best_effort(app: &Arc<App>, target: Option<&SessionTarget>, content: String, event_id: String) {
+    if let Some(t) = target {
+        send_standalone_event_checked(app, t, content, event_id).await;
+    } else {
+        send_standalone_event(app, content, event_id).await;
+    }
 }
 
 fn model_rows(root: &std::path::Path) -> Vec<Value> {
@@ -652,6 +726,126 @@ pub struct PendingConfirm {
     pub signature: String,
     pub card: Value,
     pub payload: Value,
+    pub session: Option<SessionTarget>,
+}
+
+fn active_instance(inst: &Instance) -> bool {
+    matches!(inst.state, "starting" | "running" | "stopping")
+}
+
+/// Identity carried by a card (public fields only; the internal run id stays out of the UI card).
+fn public_instance_identity(inst: &Instance) -> Value {
+    json!({
+        "name": inst.name,
+        "file": inst.file,
+        "repo": inst.repo,
+        "engine": inst.engine,
+        "port": inst.port,
+        "pid": inst.pid,
+        "started_ms": inst.started_ms,
+    })
+}
+
+/// Full server-side identity stored in the pending payload for click-time revalidation.
+fn instance_identity(inst: &Instance) -> Value {
+    let mut v = public_instance_identity(inst);
+    if let Some(m) = v.as_object_mut() {
+        m.insert("instance_id".into(), json!(inst.instance_id));
+    }
+    v
+}
+
+fn instance_identity_matches(inst: &Instance, expected: &Value) -> bool {
+    if !active_instance(inst) {
+        return false;
+    }
+    let expected_id = expected["instance_id"].as_str().unwrap_or("");
+    if !expected_id.is_empty() && inst.instance_id != expected_id {
+        return false;
+    }
+    expected["name"].as_str().unwrap_or("") == inst.name
+        && expected["file"].as_str().unwrap_or("") == inst.file
+        && expected["repo"].as_str().unwrap_or("") == inst.repo
+        && expected["engine"].as_str().unwrap_or("") == inst.engine
+        && expected["port"].as_u64().unwrap_or(0) == inst.port as u64
+        && expected["pid"].as_u64().unwrap_or(0) == inst.pid as u64
+        && expected["started_ms"].as_u64().unwrap_or(0) == inst.started_ms
+}
+
+fn current_instance_matches(app: &Arc<App>, expected: &Value) -> bool {
+    let inst = app.instance.lock().unwrap().clone();
+    instance_identity_matches(&inst, expected)
+}
+
+/// For a deploy card, `expected == null` means no resident model was running when the card was shown.
+fn current_resident_matches(app: &Arc<App>, expected: &Value) -> bool {
+    let inst = app.instance.lock().unwrap().clone();
+    if expected.is_null() {
+        !active_instance(&inst)
+    } else {
+        instance_identity_matches(&inst, expected)
+    }
+}
+
+async fn pilot_identity_now(app: &Arc<App>) -> Value {
+    let (running, session_generation) = {
+        let session = app.live.session.lock().await;
+        match session.as_ref() {
+            Some(s) if !s.closed.load(Ordering::SeqCst) => (true, Some(s.generation)),
+            _ => (false, None),
+        }
+    };
+    json!({
+        "running": running,
+        "live_generation": app.live.gen.load(Ordering::SeqCst),
+        "session_generation": session_generation,
+    })
+}
+
+fn pilot_identity_matches(expected: &Value, current: &Value) -> bool {
+    if expected.is_object() {
+        expected.get("running") == current.get("running")
+            && expected.get("live_generation") == current.get("live_generation")
+            && expected.get("session_generation") == current.get("session_generation")
+    } else {
+        current["running"] == true
+    }
+}
+
+/// Recheck at click time that the card still describes the live state it promises to stop.
+async fn pending_identity_error(app: &Arc<App>, pending: &PendingConfirm) -> Option<&'static str> {
+    match pending.kind.as_str() {
+        "stop_engine" => {
+            if pending.payload["target"] == "pilot" {
+                let current = pilot_identity_now(app).await;
+                let expected = pending.payload.get("pilot_identity").cloned().unwrap_or(Value::Null);
+                if !pilot_identity_matches(&expected, &current) {
+                    return Some("instance_changed");
+                }
+            } else {
+                let expected = &pending.payload["instance_identity"];
+                if !expected.is_object() || !current_instance_matches(app, expected) {
+                    return Some("instance_changed");
+                }
+            }
+            None
+        }
+        "deploy" => {
+            if let Some(expected) = pending.payload.get("pilot_identity") {
+                let current = pilot_identity_now(app).await;
+                if !pilot_identity_matches(expected, &current) {
+                    return Some("instance_changed");
+                }
+            }
+            if let Some(expected) = pending.payload.get("running_instance_identity") {
+                if !current_resident_matches(app, expected) {
+                    return Some("instance_changed");
+                }
+            }
+            None
+        }
+        _ => None,
+    }
 }
 
 #[derive(Clone)]
@@ -701,7 +895,7 @@ fn coded_detail_text(v: &Value, depth: usize) -> Option<String> {
 /// the page and the model. Runs even when the Live session has already ended.
 pub(super) async fn finish_download_record(
     app: &Arc<App>, handle: &AppHandle, key: &str, say: &str, task: &str, card_id: &str, ctl: Option<&Arc<TaskCtl>>,
-    conversation_id: Option<&str>,
+    conversation_id: Option<&str>, session: Option<&SessionTarget>,
 ) -> String {
     let cancelled = ctl.is_some_and(|c| c.cancelled.load(Ordering::SeqCst));
     let guard_hit = ctl.is_some_and(|c| c.guard_hit.load(Ordering::SeqCst));
@@ -768,7 +962,7 @@ pub(super) async fn finish_download_record(
     if let Some(cid) = conversation_id {
         super::conversation::append_entry(app, cid, "tool", &msg, Some("download_model"), Some(status));
     }
-    send_standalone_event(app, msg, standalone_event_id(app)).await;
+    send_standalone_event_best_effort(app, session, msg, standalone_event_id(app)).await;
     status.to_string()
 }
 
@@ -811,8 +1005,7 @@ pub fn expire_confirmations(app: &Arc<App>, handle: &AppHandle, reason: &str) ->
     let mut out = Vec::new();
     for p in old {
         if let Some(cid) = p.payload["conversation_id"].as_str() {
-            let tool = p.card["tool"].as_str().unwrap_or(&p.kind);
-            super::conversation::resolve_confirm(app, cid, tool, "expired");
+            super::conversation::resolve_confirm(app, cid, &p.id, "expired");
         }
         emit_live(handle, json!({ "type": "live.confirm.resolved", "id": p.id, "status": "expired", "reason": reason }));
         out.push((p.id, p.tool_call_ids));
@@ -823,6 +1016,23 @@ pub fn expire_confirmations(app: &Arc<App>, handle: &AppHandle, reason: &str) ->
 pub fn confirm_generation(app: &Arc<App>) -> u64 {
     app.live.confirms.lock().unwrap_or_else(|p| p.into_inner()).generation
 }
+
+/// Download key for the "already running / already downloaded" check. Only the Live model's
+/// own name or repository maps to the Live key; another MiniCPM-o version must not reuse it.
+pub(super) fn download_key_hint(model_name: &str, quantization: Option<&str>) -> String {
+    let lower = model_name.trim().to_ascii_lowercase();
+    let repo_lower = live_engine::MODEL_REPO.to_ascii_lowercase();
+    let normalized: String = lower.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+    let live_name = lower == repo_lower
+        || (!lower.contains('/') && !lower.contains('\\') && matches!(normalized.as_str(), "minicpmo" | "minicpmo55" | "minicpmo55gguf"));
+    if live_name {
+        "live:openbmb/minicpm-o-5_5-gguf".to_string()
+    } else {
+        format!("{}|{}", lower, quantization.unwrap_or("").trim().to_ascii_lowercase())
+    }
+}
+
+const LIVE_DOWNLOAD_KEY: &str = "live:openbmb/minicpm-o-5_5-gguf";
 
 async fn plan_download_target(app: &Arc<App>, handle: &AppHandle, name: &str, quantization: Option<&str>) -> Result<Value, String> {
     let lower = name.to_ascii_lowercase();
@@ -916,9 +1126,19 @@ async fn plan_download_target(app: &Arc<App>, handle: &AppHandle, name: &str, qu
 
 pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_id: String, name: String, arguments: Option<Value>) {
     let tool_confirm_gen = confirm_generation(&app);
-    let conversation_id = {
+    let (conversation_id, session_target) = {
         let sess = app.live.session.lock().await;
-        sess.as_ref().filter(|s| s.generation == gen).map(|s| s.conversation_id.clone())
+        match sess.as_ref().filter(|s| s.generation == gen && !s.closed.load(Ordering::SeqCst)) {
+            Some(s) => (
+                Some(s.conversation_id.clone()),
+                Some(SessionTarget {
+                    generation: gen,
+                    conversation_id: s.conversation_id.clone(),
+                    closed: s.closed.clone(),
+                }),
+            ),
+            None => (None, None),
+        }
     };
     let emit_result = |payload: Value| {
         let p = payload.clone();
@@ -931,7 +1151,7 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
             if let Some(cid) = &conversation_id {
                 super::conversation::append_entry(&app, cid, "tool", &format!("invalid arguments: {e}"), Some(&name), Some("error"));
             }
-            send_tool_result(&app, &call_id, result.clone()).await;
+            send_result_to_session(&app, session_target.as_ref(), &call_id, result.clone()).await;
             emit_result(json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": name, "ok": false, "summary": result }));
             return;
         }
@@ -944,7 +1164,7 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
                         let text: String = serde_json::to_string(&result).unwrap_or_default().chars().take(1600).collect();
                         super::conversation::append_entry(&app, cid, "tool", &text, Some(&name), Some("ok"));
                     }
-                    send_tool_result_to(&app, &call_id, result.clone()).await;
+                    send_result_to_session(&app, session_target.as_ref(), &call_id, result.clone()).await;
                     emit_result(json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": name, "ok": true, "summary": result }));
                 }
                 Err(e) => {
@@ -952,21 +1172,14 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
                         super::conversation::append_entry(&app, cid, "tool", &e.chars().take(1000).collect::<String>(), Some(&name), Some("error"));
                     }
                     let result = json!({ "status": "error", "detail": e });
-                    send_tool_result_to(&app, &call_id, result.clone()).await;
+                    send_result_to_session(&app, session_target.as_ref(), &call_id, result.clone()).await;
                     emit_result(json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": name, "ok": false, "summary": result }));
                 }
             }
         }
         ToolCall::DownloadModel { name: model_name, quantization } => {
             // An identical download already running is reused instead of creating another task.
-            let key_hint = {
-                let sig_name = model_name.trim().to_ascii_lowercase();
-                if sig_name.contains("minicpm-o") || sig_name == live_engine::MODEL_REPO.to_ascii_lowercase() {
-                    "live:openbmb/minicpm-o-5_5-gguf".to_string()
-                } else {
-                    format!("{}|{}", sig_name, quantization.as_deref().unwrap_or("").to_ascii_lowercase())
-                }
-            };
+            let mut key_hint = download_key_hint(&model_name, quantization.as_deref());
             let existing = {
                 let guard = app.live.downloads.lock().unwrap();
                 guard.get(&key_hint).map(|r| (r.task_id.clone(), r.status.clone(), r.repo.clone(), r.file.clone(), r.model_dir.clone()))
@@ -974,13 +1187,13 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
             if let Some(rec) = existing {
                 if rec.1 == "running" {
                     let result = json!({ "status": "already_running", "task_id": rec.0, "model": say_name(&model_name), "say": say_name(&model_name), "message": "这个模型已经在下载中，不需要再次确认。" });
-                    send_tool_result_to(&app, &call_id, result.clone()).await;
+                    send_result_to_session(&app, session_target.as_ref(), &call_id, result.clone()).await;
                     emit_result(json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": name, "ok": true, "summary": result }));
                     return;
                 }
                 if rec.1 == "done" {
                     let result = json!({ "status": "already_downloaded", "task_id": rec.0, "model": say_name(&model_name), "say": say_name(&model_name), "message": "这个模型已经下载好了，不需要再次下载。" });
-                    send_tool_result_to(&app, &call_id, result.clone()).await;
+                    send_result_to_session(&app, session_target.as_ref(), &call_id, result.clone()).await;
                     emit_result(json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": name, "ok": true, "summary": result }));
                     return;
                 }
@@ -992,7 +1205,7 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
             };
             if let Some(task_id) = active_existing {
                 let result = json!({ "status": "already_running", "task_id": task_id, "model": say_name(&model_name), "say": say_name(&model_name), "message": "这个模型已经在下载中，不需要再次确认。" });
-                send_tool_result_to(&app, &call_id, result.clone()).await;
+                send_result_to_session(&app, session_target.as_ref(), &call_id, result.clone()).await;
                 emit_result(json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": name, "ok": true, "summary": result }));
                 return;
             }
@@ -1000,14 +1213,36 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
                 Err(e) => {
                     // plan_download_target returns a coded JSON error string; pass it through as the tool result.
                     let result: Value = serde_json::from_str(&e).unwrap_or_else(|_| json!({ "status": "error", "detail": e }));
-                    send_tool_result_to(&app, &call_id, result.clone()).await;
+                    send_result_to_session(&app, session_target.as_ref(), &call_id, result.clone()).await;
                     emit_result(json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": name, "ok": false, "summary": result }));
                 }
                 Ok(plan) => {
+                    let resolved_key = if plan["kind"] == "live_model" { LIVE_DOWNLOAD_KEY.to_string() } else { key_hint.clone() };
+                    if resolved_key != key_hint {
+                        let existing_resolved = {
+                            let guard = app.live.downloads.lock().unwrap();
+                            guard.get(&resolved_key).cloned()
+                        };
+                        if let Some(rec) = existing_resolved {
+                            if rec.status == "running" {
+                                let result = json!({ "status": "already_running", "task_id": rec.task_id, "model": say_name(&model_name), "say": say_name(&model_name), "message": "这个模型已经在下载中，不需要再次确认。" });
+                                send_result_to_session(&app, session_target.as_ref(), &call_id, result.clone()).await;
+                                emit_result(json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": name, "ok": true, "summary": result }));
+                                return;
+                            }
+                            if rec.status == "done" {
+                                let result = json!({ "status": "already_downloaded", "task_id": rec.task_id, "model": say_name(&model_name), "say": say_name(&model_name), "message": "这个模型已经下载好了，不需要再次下载。" });
+                                send_result_to_session(&app, session_target.as_ref(), &call_id, result.clone()).await;
+                                emit_result(json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": name, "ok": true, "summary": result }));
+                                return;
+                            }
+                        }
+                        key_hint = resolved_key;
+                    }
                     let say = say_name(plan["display_name"].as_str().filter(|s| !s.trim().is_empty()).or_else(|| plan["repo"].as_str()).unwrap_or(&model_name));
                     if plan["already_present"] == true {
                         let result = json!({ "status": "already_downloaded", "model": say, "say": say, "message": "这个模型已经下载好了，不需要再次下载。" });
-                        send_tool_result_to(&app, &call_id, result.clone()).await;
+                        send_result_to_session(&app, session_target.as_ref(), &call_id, result.clone()).await;
                         emit_result(json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": name, "ok": true, "summary": result }));
                         return;
                     }
@@ -1058,13 +1293,14 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
                             "plan": plan,
                             "conversation_id": conversation_id,
                         }),
+                        session: session_target.clone(),
                     };
                     if let Some(cid) = &conversation_id {
-                        super::conversation::append_entry(&app, cid, "confirm", &format!("确认下载 {}，约 {:.1} GB", say, total as f64 / 1_000_000_000.0), Some("download_model"), Some("pending"));
+                        super::conversation::append_confirm(&app, cid, &card_id, &format!("确认下载 {}，约 {:.1} GB", say, total as f64 / 1_000_000_000.0), "download_model");
                     }
                     if let Err(ids) = register_pending(&app, &handle, pending) {
                         for id in ids {
-                            send_tool_result(&app, &id, json!({"status":"cancelled","reason":"user_barged_in"})).await;
+                            send_result_to_session(&app, session_target.as_ref(), &id, json!({"status":"cancelled","reason":"user_barged_in"})).await;
                         }
                         return;
                     }
@@ -1080,7 +1316,7 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
                         "breakdown": breakdown,
                         "message": format!("下载总大小约 {:.1} GB。请把总大小告诉用户；必须由用户在屏幕上点击确认按钮才会开始下载，语音里的“好的”不算确认。", total as f64 / 1_000_000_000.0),
                     });
-                    send_tool_result_to(&app, &call_id, initial).await;
+                    send_result_to_session(&app, session_target.as_ref(), &call_id, initial).await;
                     let _ = gen;
                     return;
                 }
@@ -1133,7 +1369,7 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
                 if let Some(cid) = &conversation_id {
                     super::conversation::append_entry(&app, cid, "tool", &format!("没有找到匹配的本地模型：{model}"), Some("deploy_model"), Some("error"));
                 }
-                send_tool_result_to(&app, &call_id, result.clone()).await;
+                send_result_to_session(&app, session_target.as_ref(), &call_id, result.clone()).await;
                 emit_result(json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": name, "ok": false, "summary": result }));
                 return;
             };
@@ -1192,7 +1428,7 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
                         super::conversation::append_entry(&app, cid, "tool", &format!("部署规划失败：{e}"), Some("deploy_model"), Some("error"));
                     }
                     let result = json!({ "status": "error", "code": "deploy_plan_failed", "detail": e });
-                    send_tool_result_to(&app, &call_id, result.clone()).await;
+                    send_result_to_session(&app, session_target.as_ref(), &call_id, result.clone()).await;
                     emit_result(json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": name, "ok": false, "summary": result }));
                     return;
                 }
@@ -1213,10 +1449,10 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
             };
             for old in old_cards {
                 if let Some(cid) = old.payload["conversation_id"].as_str() {
-                    super::conversation::resolve_confirm(&app, cid, "deploy_model", "expired");
+                    super::conversation::resolve_confirm(&app, cid, &old.id, "expired");
                 }
                 for old_call in &old.tool_call_ids {
-                    send_tool_result_to(&app, old_call, json!({
+                    send_result_to_session(&app, session_target.as_ref(), old_call, json!({
                         "status": "superseded",
                         "requires_click": true,
                         "message": "部署设置已更新，之前的确认卡已作废；请等待用户在新卡片上点击 Deploy。",
@@ -1253,13 +1489,14 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
                     "model": model_obj, "params": params, "fit": fit_json,
                     "start_preset": start_preset, "conversation_id": conversation_id,
                 }),
+                session: session_target.clone(),
             };
             if let Some(cid) = &conversation_id {
-                super::conversation::append_entry(&app, cid, "confirm", &format!("确认部署 {}（预设 {}，上下文 {}）", say, preset_req, context_len), Some("deploy_model"), Some("pending"));
+                super::conversation::append_confirm(&app, cid, &card_id, &format!("确认部署 {}（预设 {}，上下文 {}）", say, preset_req, context_len), "deploy_model");
             }
             if let Err(ids) = register_pending(&app, &handle, pending) {
                 for id in ids {
-                    send_tool_result(&app, &id, json!({"status":"cancelled","reason":"user_barged_in"})).await;
+                    send_result_to_session(&app, session_target.as_ref(), &id, json!({"status":"cancelled","reason":"user_barged_in"})).await;
                 }
                 return;
             }
@@ -1276,7 +1513,7 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
                     say, context_len, preset_req, fit_figures
                 ),
             });
-            send_tool_result_to(&app, &call_id, result).await;
+            send_result_to_session(&app, session_target.as_ref(), &call_id, result).await;
             let _ = gen;
             return;
         }
@@ -1311,7 +1548,7 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
             };
             let Some(target) = target else {
                 let result = json!({ "status": "not_running", "model": model });
-                send_tool_result_to(&app, &call_id, result.clone()).await;
+                send_result_to_session(&app, session_target.as_ref(), &call_id, result.clone()).await;
                 emit_result(json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": name, "ok": true, "summary": result }));
                 return;
             };
@@ -1335,7 +1572,7 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
             });
             let signature = format!("stop_engine|{target}");
             let pending = PendingConfirm {
-                id: card_id,
+                id: card_id.clone(),
                 generation: tool_confirm_gen,
                 kind: "stop_engine".into(),
                 tool_call_ids: vec![call_id.clone()],
@@ -1344,11 +1581,11 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
                 payload: json!({ "target": target, "model": model, "conversation_id": conversation_id }),
             };
             if let Some(cid) = &conversation_id {
-                super::conversation::append_entry(&app, cid, "confirm", &format!("确认停止 {}", target), Some("stop_engine"), Some("pending"));
+                super::conversation::append_confirm(&app, cid, &card_id, &format!("确认停止 {}", target), "stop_engine");
             }
             if let Err(ids) = register_pending(&app, &handle, pending) {
                 for id in ids {
-                    send_tool_result(&app, &id, json!({"status":"cancelled","reason":"user_barged_in"})).await;
+                    send_result_to_session(&app, session_target.as_ref(), &id, json!({"status":"cancelled","reason":"user_barged_in"})).await;
                 }
                 return;
             }
@@ -1446,11 +1683,12 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
     };
     let pending = match decision {
         Decision::Decline(p) => {
+            let p_session = p.session.clone();
             if let Some(cid) = p.payload["conversation_id"].as_str() {
-                super::conversation::resolve_confirm(app, cid, &p.card["tool"].as_str().unwrap_or(&p.kind), "declined");
+                super::conversation::resolve_confirm(app, cid, &p.id, "declined");
             }
             for cid in &p.tool_call_ids {
-                send_tool_result(app, cid, json!({ "status": "user_declined", "tool": p.kind })).await;
+                send_result_best_effort(app, p_session.as_ref(), cid, json!({ "status": "user_declined", "tool": p.kind })).await;
             }
             emit_live(handle, json!({ "type": "live.confirm.resolved", "id": id, "status": "declined" }));
             return Ok(json!({ "status": "declined", "id": id }));
@@ -1459,7 +1697,7 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
     };
     let pending_conversation = pending.payload["conversation_id"].as_str().map(str::to_string);
     if let Some(cid) = pending_conversation.as_deref() {
-        super::conversation::resolve_confirm(app, cid, &pending.card["tool"].as_str().unwrap_or(&pending.kind), "confirmed");
+        super::conversation::resolve_confirm(app, cid, &pending.id, "confirmed");
     }
     emit_live(handle, json!({ "type": "live.confirm.resolved", "id": id, "status": if allow { "confirmed" } else { "declined" }, "offline_pilot": offline_pilot }));
     match pending.kind.as_str() {
@@ -1516,13 +1754,13 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
                     "message": format!("用户已在屏幕上点击确认，下载已开始，总大小约 {:.1} GB，不要再向用户确认。", total as f64 / 1_000_000_000.0),
                 });
                 for cid in &pending.tool_call_ids {
-                    send_tool_result(app, cid, result.clone()).await;
+                    send_result_best_effort(app, pending_session.as_ref(), cid, result.clone()).await;
                 }
                 if let Some(cid) = pending_conversation.as_deref() {
                     super::conversation::append_entry(app, cid, "tool", &format!("下载已开始：{}，约 {:.1} GB", say, total as f64 / 1_000_000_000.0), Some("download_model"), Some("running"));
                 }
                 emit_live(handle, json!({ "type": "live.tool.status", "id": id, "status": "running", "task_id": task, "tool": "download_model" }));
-                let (app2, h2, key2, rev, card_id, say2, conv2) = (app.clone(), handle.clone(), key_hint.clone(), live_plan.revision.clone(), id_owned.clone(), say.clone(), pending_conversation.clone());
+                let (app2, h2, key2, rev, card_id, say2, conv2, session_target) = (app.clone(), handle.clone(), key_hint.clone(), live_plan.revision.clone(), id_owned.clone(), say.clone(), pending_conversation.clone(), pending_session.clone());
                 let t2 = task.clone();
                 let ctl2 = ctl.clone();
                 tokio::spawn(async move {
@@ -1565,7 +1803,7 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
                         super::conversation::append_entry(&app2, cid, "tool", &msg, Some("download_model"), Some(status));
                     }
                     emit_live(&h2, json!({ "type": "live.tool.status", "id": card_id, "status": status, "task_id": t2, "tool": "download_model", "model": say2, "error": reason }));
-                    send_standalone_event(&app2, msg, standalone_event_id(&app2)).await;
+                    send_standalone_event_best_effort(&app2, session_target.as_ref(), msg, standalone_event_id(&app2)).await;
                 });
                 return Ok(result);
             }
@@ -1577,7 +1815,7 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
                 Ok(t) => t,
                 Err(e) => {
                     for cid in &pending.tool_call_ids {
-                        send_tool_result(app, cid, json!({ "status": "error", "detail": e })).await;
+                        send_result_best_effort(app, pending_session.as_ref(), cid, json!({ "status": "error", "detail": e })).await;
                     }
                     return Err(e);
                 }
@@ -1611,13 +1849,13 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
                 "message": format!("用户已在屏幕上点击确认，下载已开始，总大小约 {:.1} GB，不要再向用户确认。", total as f64 / 1_000_000_000.0),
             });
             for cid in &pending.tool_call_ids {
-                send_tool_result(app, cid, result.clone()).await;
+                send_result_best_effort(app, pending_session.as_ref(), cid, result.clone()).await;
             }
             if let Some(cid) = pending_conversation.as_deref() {
                 super::conversation::append_entry(app, cid, "tool", &format!("下载已开始：{}，约 {:.1} GB", say, total as f64 / 1_000_000_000.0), Some("download_model"), Some("running"));
             }
             emit_live(handle, json!({ "type": "live.tool.status", "id": id, "status": "running", "task_id": task, "tool": "download_model" }));
-            let (app2, h2, key2, say2, task2, card_id, conv2) = (app.clone(), handle.clone(), key_hint, say.clone(), task.clone(), id_owned.clone(), pending_conversation.clone());
+            let (app2, h2, key2, say2, task2, card_id, conv2, session_target) = (app.clone(), handle.clone(), key_hint, say.clone(), task.clone(), id_owned.clone(), pending_conversation.clone(), pending_session.clone());
             tokio::spawn(async move {
                 let ctl = app2.tasks.lock().unwrap().get(&task2).cloned();
                 let mut last_pct = -1i64;
@@ -1650,7 +1888,7 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
                 }
                 // The Live call may have ended while this download kept going: record and announce
                 // the outcome anyway so a failure is never silent.
-                finish_download_record(&app2, &h2, &key2, &say2, &task2, &card_id, ctl.as_ref(), conv2.as_deref()).await;
+                finish_download_record(&app2, &h2, &key2, &say2, &task2, &card_id, ctl.as_ref(), conv2.as_deref(), session_target.as_ref()).await;
             });
             return Ok(result);
         }
@@ -1671,7 +1909,7 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
                 "message": "用户已在屏幕上点击确认 Deploy。现在会先停止 Pilot 释放显存，再按这些设置启动模型；不要再向用户确认。",
             });
             for cid in &pending.tool_call_ids {
-                send_tool_result(app, cid, result.clone()).await;
+                send_result_best_effort(app, pending_session.as_ref(), cid, result.clone()).await;
             }
             let ctx = params["context_length"].as_u64().unwrap_or(4096);
             let text_stop = format!("正在停止 Pilot，准备部署 {}（预设 {}，上下文长度 {}）", say, params["preset"], ctx);
@@ -1746,13 +1984,13 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
                 "message": "用户已在屏幕上点击确认，正在停止，不要再向用户确认。",
             });
             for cid in &pending.tool_call_ids {
-                send_tool_result(app, cid, result.clone()).await;
+                send_result_best_effort(app, pending_session.as_ref(), cid, result.clone()).await;
             }
             if let Some(cid) = pending_conversation.as_deref() {
                 super::conversation::append_entry(app, cid, "tool", &format!("正在停止：{}", target), Some("stop_engine"), Some("running"));
             }
             emit_live(handle, json!({ "type": "live.tool.status", "id": id, "status": "running", "tool": "stop_engine", "target": target }));
-            let (app2, h2, task_key, card_id, conv2) = (app.clone(), handle.clone(), format!("live_stop_{}", now_ms()), id_owned.clone(), pending_conversation.clone());
+            let (app2, h2, task_key, card_id, conv2, session_target) = (app.clone(), handle.clone(), format!("live_stop_{}", now_ms()), id_owned.clone(), pending_conversation.clone(), pending_session.clone());
             tokio::spawn(async move {
                 let res = if target == "pilot" {
                     let stopped = super::stop_owned_inner(&app2, &h2).await;
@@ -1767,7 +2005,7 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
                         }
                         emit_live(&h2, json!({ "type": "live.tool.status", "id": card_id, "status": "done", "tool": "stop_engine", "target": target }));
                         let _ = task_key;
-                        send_standalone_event(&app2, "已经停止。".to_string(), standalone_event_id(&app2)).await;
+                        send_standalone_event_best_effort(&app2, session_target.as_ref(), "已经停止。".to_string(), standalone_event_id(&app2)).await;
                     }
                     Err(e) => {
                         if let Some(cid) = conv2.as_deref() {
@@ -1775,7 +2013,7 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
                         }
                         emit_live(&h2, json!({ "type": "live.tool.status", "id": card_id, "status": "failed", "tool": "stop_engine", "target": target, "error": e }));
                         let _ = (&task_key, &e);
-                        send_standalone_event(&app2, "没有停止成功，可以在 Live 页面看到错误。".to_string(), standalone_event_id(&app2)).await;
+                        send_standalone_event_best_effort(&app2, session_target.as_ref(), "没有停止成功，可以在 Live 页面看到错误。".to_string(), standalone_event_id(&app2)).await;
                     }
                 }
             });

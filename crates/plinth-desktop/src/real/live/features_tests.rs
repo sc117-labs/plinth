@@ -167,6 +167,7 @@ async fn download_confirm_result_has_confirmation_total_breakdown_and_no_task_id
                     "live_plan": {"repo": MODEL_REPO, "revision": "rev-test", "source": "huggingface", "files": []}
                 }
             }),
+            session: None,
         });
     }
     let result = tools::confirm(&app, &handle, "confirm-1", true, false).await.expect("confirm click");
@@ -374,7 +375,7 @@ async fn ending_a_live_call_keeps_prepare_download_running_and_failures_are_visi
         "download".into(), json!({"state": "error", "bytes_done": 20_971_520u64, "bytes_total": 100_000_000u64, "error": {"message": "connection reset by peer"}}),
     );
     ctl.done.store(true, Ordering::SeqCst);
-    let status = tools::finish_download_record(&app, &handle, "k", "Demo Model", "task-9", "confirm-1", Some(&ctl), None).await;
+    let status = tools::finish_download_record(&app, &handle, "k", "Demo Model", "task-9", "confirm-1", Some(&ctl), None, None).await;
     assert_eq!(status, "failed");
     let rec = app.live.downloads.lock().unwrap().get("k").cloned().unwrap();
     assert_eq!(rec.status, "failed");
@@ -405,8 +406,8 @@ fn conversations_save_list_get_delete_and_reject_traversal() {
     let entry = conversation::append_entry(&app, "conv-a", "assistant", "你好，这是第一段回答", None, None).unwrap();
     assert_eq!(entry["kind"], "assistant");
     assert!(conversation::append_entry(&app, "conv-a", "tool", "硬件结果", Some("get_hardware"), Some("ok")).is_some());
-    conversation::append_entry(&app, "conv-a", "confirm", "确认下载模型", Some("download_model"), Some("pending"));
-    assert!(conversation::resolve_confirm(&app, "conv-a", "download_model", "confirmed"));
+    conversation::append_confirm(&app, "conv-a", "card-1", "确认下载模型", "download_model");
+    assert!(conversation::resolve_confirm(&app, "conv-a", "card-1", "confirmed"));
     conversation::record_deploy(&app, "conv-a", "running", "已部署模型；端口 19095；设置 context_length 8192", Some(&json!({"context_length": 8192, "preset": "balanced"})));
     let doc = conversation::get(&app, "conv-a").unwrap();
     assert_eq!(doc["id"], "conv-a");
@@ -440,6 +441,61 @@ fn conversations_save_list_get_delete_and_reject_traversal() {
     conversation::delete(&app, "conv-a").unwrap();
     assert!(conversation::get(&app, "conv-a").unwrap_err().contains("live_history_not_found"));
     assert!(!file.exists());
+}
+
+#[test]
+fn resolve_confirm_matches_the_card_id_even_with_two_cards_of_the_same_tool() {
+    let d = tempfile::tempdir().unwrap();
+    let app = App::for_test(d.path());
+    conversation::ensure_doc(&app, "conv-cards").unwrap();
+    assert!(conversation::append_confirm(&app, "conv-cards", "confirm-1", "确认第一次", "download_model").is_some());
+    assert!(conversation::append_confirm(&app, "conv-cards", "confirm-2", "确认第二次", "download_model").is_some());
+    assert!(conversation::resolve_confirm(&app, "conv-cards", "confirm-1", "confirmed"));
+    let entries = conversation::get(&app, "conv-cards").unwrap()["entries"].as_array().unwrap().clone();
+    assert_eq!(entries[0]["card_id"], "confirm-1");
+    assert_eq!(entries[0]["status"], "confirmed");
+    assert_eq!(entries[1]["card_id"], "confirm-2");
+    assert_eq!(entries[1]["status"], "pending");
+    // A tool name is not a card id and must not resolve either pending entry.
+    assert!(!conversation::resolve_confirm(&app, "conv-cards", "download_model", "confirmed"));
+    assert!(!conversation::resolve_confirm(&app, "conv-cards", "missing-card", "confirmed"));
+    assert!(conversation::resolve_confirm(&app, "conv-cards", "confirm-2", "declined"));
+    let entries = conversation::get(&app, "conv-cards").unwrap()["entries"].as_array().unwrap().clone();
+    assert_eq!(entries[1]["status"], "declined");
+}
+
+#[test]
+fn concurrent_appends_are_all_kept_and_leave_no_temporary_files() {
+    let d = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(d.path()));
+    let _ = conversation::ensure_doc(&app, "conv-concurrent").unwrap();
+    let mut threads = Vec::new();
+    for t in 0..8 {
+        let app = app.clone();
+        threads.push(std::thread::spawn(move || {
+            for i in 0..20 {
+                let text = format!("thread-{t}-entry-{i}");
+                assert!(conversation::append_entry(&app, "conv-concurrent", "tool", &text, Some("get_hardware"), Some("ok")).is_some(), "{text}");
+            }
+        }));
+    }
+    for t in threads {
+        t.join().unwrap();
+    }
+    let doc = conversation::get(&app, "conv-concurrent").unwrap();
+    let entries = doc["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 160);
+    let mut texts: Vec<String> = entries.iter().filter_map(|e| e["text"].as_str().map(str::to_string)).collect();
+    texts.sort();
+    texts.dedup();
+    assert_eq!(texts.len(), 160, "no entry was lost or duplicated");
+    assert!(entries.iter().all(|e| e["kind"] == "tool" && e["tool"] == "get_hardware"));
+    let dir = conversation::conversations_dir(&app);
+    let leftovers: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten()
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.contains(".tmp-") || n.contains(".bak-"))
+        .collect();
+    assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -758,4 +814,94 @@ async fn pilot_call_back_conflicts_with_running_model_unless_stop_instance_is_tr
     let recap = ws_init["payload"]["system"]["segments"][2]["text"].as_str().unwrap();
     assert!(recap.contains("Gemma 4 E2B it") && recap.contains("8192") && recap.contains("balanced"), "{recap}");
     stop(&app, &handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn shutdown_flushes_partial_reply_and_emits_live_stopped() {
+    use tauri::Listener;
+    let d = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(d.path()));
+    app.ui.lock().unwrap()["notifications"] = json!(false);
+    let handle = real_handle(&app).await;
+    let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let sink = events.clone();
+    handle.listen("live://event", move |event| {
+        if let Ok(v) = serde_json::from_str::<Value>(event.payload()) { sink.lock().unwrap().push(v); }
+    });
+    let delta = json!({"type":"response.spoken.delta","steps":[{"kind":"text","text":"说到一半"}]});
+    conversation::ensure_doc(&app, "conv-shutdown").unwrap();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    *app.live.session.lock().await = Some(LiveSession {
+        generation: 1, input_mode: "omni".into(), conversation_id: "conv-shutdown".into(), tx, tasks: vec![],
+        input_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        model: std::path::PathBuf::from("m.gguf"), port: 1,
+    });
+    assert_eq!(collect_reply(&app, 1, &delta), None);
+    super::super::shutdown_with_handle(&app, &handle).await;
+    let doc = conversation::get(&app, "conv-shutdown").unwrap();
+    assert!(doc["entries"].as_array().unwrap().iter().any(|e| e["kind"] == "assistant" && e["text"] == "说到一半"), "{doc}");
+    let evs = wait_events_until(&events, Duration::from_secs(3), |evs| evs.iter().any(|e| e["type"] == "live.stopped")).await;
+    assert!(evs.iter().any(|e| e["type"] == "live.stopped" && e["reason"] == "shutdown"), "{evs:?}");
+    assert!(app.live.session.lock().await.is_none());
+
+    conversation::ensure_doc(&app, "conv-shutdown-owned").unwrap();
+    let (tx2, _rx2) = tokio::sync::mpsc::unbounded_channel::<String>();
+    *app.live.session.lock().await = Some(LiveSession {
+        generation: 2, input_mode: "omni".into(), conversation_id: "conv-shutdown-owned".into(), tx: tx2, tasks: vec![],
+        input_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        model: std::path::PathBuf::from("m.gguf"), port: 1,
+    });
+    assert_eq!(collect_reply(&app, 2, &delta), None);
+    super::super::engine::shutdown_owned(&app).await;
+    let doc2 = conversation::get(&app, "conv-shutdown-owned").unwrap();
+    assert!(doc2["entries"].as_array().unwrap().iter().any(|e| e["kind"] == "assistant" && e["text"] == "说到一半"), "{doc2}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn start_with_options_flushes_partial_reply_before_replacing_the_session() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path();
+    let layout = super::hybrid_tests::compile_fake_engines(root);
+    let model_dir = super::hybrid_tests::write_model_dir(root);
+    let app = Arc::new(App::for_test(&root.join("profile-flush-start")));
+    {
+        let mut ui = app.ui.lock().unwrap();
+        ui["notifications"] = json!(false);
+        ui["live_engine_dir"] = json!(layout.dir.as_ref().unwrap().display().to_string());
+        ui["live_model_dir"] = json!(model_dir.display().to_string());
+    }
+    let handle = real_handle(&app).await;
+    conversation::ensure_doc(&app, "conv-flush-start").unwrap();
+    let (tx, _rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    *app.live.session.lock().await = Some(LiveSession {
+        generation: 1, input_mode: "omni".into(), conversation_id: "conv-flush-start".into(), tx, tasks: vec![],
+        input_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        model: std::path::PathBuf::from("m.gguf"), port: 1,
+    });
+    assert_eq!(collect_reply(&app, 1, &json!({"type":"response.spoken.delta","steps":[{"kind":"text","text":"旧会话半句"}]})), None);
+    let (hp, pp) = super::hybrid_tests::free_port_pair();
+    let _started = super::super::start_with_options(&app, &handle, "audio", &json!({
+        "max_vram_mib": 4096, "http_port": hp, "poly_port": pp,
+        "ready_timeout_ms": 4000, "health_timeout_ms": 4000, "init_timeout_ms": 4000,
+    }), Some("conv-flush-start"), false).await.expect("start replacement session");
+    let doc = conversation::get(&app, "conv-flush-start").unwrap();
+    assert!(doc["entries"].as_array().unwrap().iter().any(|e| e["kind"] == "assistant" && e["text"] == "旧会话半句"), "{doc}");
+    stop(&app, &handle).await;
+}
+
+#[test]
+fn download_key_only_maps_the_live_model_name_or_repo() {
+    let live = "live:openbmb/minicpm-o-5_5-gguf";
+    assert_eq!(tools::download_key_hint("MiniCPM-o 5.5", None), live);
+    assert_eq!(tools::download_key_hint("MiniCPM-o", None), live);
+    assert_eq!(tools::download_key_hint("MiniCPM-o-5_5-gguf", None), live);
+    assert_eq!(tools::download_key_hint("openbmb/MiniCPM-o-5_5-gguf", None), live);
+    for other in ["MiniCPM-o 4.5", "MiniCPM-o-4_5-gguf", "someone/MiniCPM-o-5_5-gguf", "MiniCPM-o 5.5 other"] {
+        let key = tools::download_key_hint(other, Some("Q4_K_M"));
+        assert_ne!(key, live, "{other} must not reuse the Live download key");
+        assert!(key.ends_with("|q4_k_m"), "{other}: {key}");
+    }
 }

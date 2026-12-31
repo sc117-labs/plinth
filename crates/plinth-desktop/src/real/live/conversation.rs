@@ -1,17 +1,42 @@
 //! Saving and continuing Live conversations under `<profile>/live/conversations/<id>.json`.
 //! Only text entries are stored (no audio, no frames; the engine provides no user transcript).
 
-use super::super::state::{now_ms, App};
+use super::super::state::{now_ms, App, LogLine};
 use serde_json::{json, Value};
 use std::{
-    fs,
+    collections::HashMap,
+    fs::{self, OpenOptions},
     io::Write,
     path::{Path, PathBuf},
-    sync::atomic::Ordering,
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, OnceLock, Weak,
+    },
 };
 
 fn coded(code: &str, detail: &str) -> String {
     json!({ "code": code, "params": { "detail": detail } }).to_string()
+}
+
+static NEXT_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_write_seq() -> u64 {
+    NEXT_WRITE_SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Serializes every read-modify-write of one conversation document in this process.
+fn conversation_lock(app: &App, id: &str) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<String, Weak<Mutex<()>>>>> = OnceLock::new();
+    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut map = map.lock().unwrap_or_else(|p| p.into_inner());
+    map.retain(|_, weak| weak.strong_count() > 0);
+    let key = format!("{}|{id}", conversations_dir(app).display());
+    if let Some(existing) = map.get(&key).and_then(Weak::upgrade) {
+        return existing;
+    }
+    let lock = Arc::new(Mutex::new(()));
+    map.insert(key, Arc::downgrade(&lock));
+    lock
 }
 
 pub fn conversations_dir(app: &App) -> PathBuf {
@@ -36,27 +61,79 @@ fn path_of(app: &App, id: &str) -> Result<PathBuf, String> {
 fn atomic_write(dir: &Path, id: &str, doc: &Value) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| coded("live_history_save_failed", &e.to_string()))?;
     let path = dir.join(format!("{id}.json"));
-    let tmp = dir.join(format!(".{id}.json.tmp-{}", std::process::id()));
     let bytes = serde_json::to_vec_pretty(doc).map_err(|e| coded("live_history_save_failed", &e.to_string()))?;
-    {
-        let mut f = fs::File::create(&tmp).map_err(|e| coded("live_history_save_failed", &e.to_string()))?;
+    let mut created = None;
+    for _ in 0..8 {
+        let tmp = dir.join(format!(".{id}.json.tmp-{}-{}", std::process::id(), next_write_seq()));
+        match OpenOptions::new().write(true).create_new(true).open(&tmp) {
+            Ok(f) => {
+                created = Some((tmp, f));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(coded("live_history_save_failed", &e.to_string())),
+        }
+    }
+    let (tmp, mut f) = created.ok_or_else(|| coded("live_history_save_failed", "could not create a unique temporary file"))?;
+    let written = (|| -> Result<(), String> {
         f.write_all(&bytes).map_err(|e| coded("live_history_save_failed", &e.to_string()))?;
         f.sync_all().ok();
-    }
-    if let Err(first) = fs::rename(&tmp, &path) {
-        // Some filesystems refuse replacing an existing file with rename; fall back only then.
-        if path.exists() {
-            let _ = fs::remove_file(&path);
-            fs::rename(&tmp, &path).map_err(|_| {
-                let _ = fs::remove_file(&tmp);
-                coded("live_history_save_failed", &first.to_string())
-            })
-        } else {
-            let _ = fs::remove_file(&tmp);
-            Err(coded("live_history_save_failed", &first.to_string()))
-        }
-    } else {
         Ok(())
+    })();
+    drop(f);
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    replace_file(dir, id, &tmp, &path)
+}
+
+/// Replaces the document without ever deleting the previous copy before the new one is in place.
+fn replace_file(dir: &Path, id: &str, tmp: &Path, path: &Path) -> Result<(), String> {
+    match fs::rename(tmp, path) {
+        Ok(()) => return Ok(()),
+        Err(first) => {
+            if !path.exists() {
+                let _ = fs::remove_file(tmp);
+                return Err(coded("live_history_save_failed", &first.to_string()));
+            }
+            // Some filesystems refuse replacing an existing file with rename. Move the old
+            // document aside, install the replacement, then remove the backup only on success.
+            let backup = dir.join(format!(".{id}.json.bak-{}-{}", std::process::id(), next_write_seq()));
+            if let Err(move_err) = fs::rename(path, &backup) {
+                let _ = fs::remove_file(tmp);
+                return Err(coded("live_history_save_failed", &format!("{first}; {move_err}")));
+            }
+            match fs::rename(tmp, path) {
+                Ok(()) => {
+                    let _ = fs::remove_file(&backup);
+                    Ok(())
+                }
+                Err(second) => {
+                    let _ = fs::rename(&backup, path);
+                    let _ = fs::remove_file(tmp);
+                    Err(coded("live_history_save_failed", &second.to_string()))
+                }
+            }
+        }
+    }
+}
+
+fn log_save_failure(app: &App, id: &str, err: &str) {
+    let detail = serde_json::from_str::<Value>(err)
+        .ok()
+        .and_then(|v| v["params"]["detail"].as_str().map(str::to_string))
+        .unwrap_or_else(|| err.to_string());
+    let line = LogLine {
+        ts_ms: now_ms(),
+        level: "error",
+        source: "live",
+        text: format!("Live conversation save failed for {id}: {detail}"),
+    };
+    let mut logs = app.logs.lock().unwrap_or_else(|p| p.into_inner());
+    logs.push_back(line);
+    while logs.len() > 800 {
+        logs.pop_front();
     }
 }
 
@@ -77,13 +154,23 @@ pub fn create_doc(id: &str) -> Value {
 
 /// Creates an empty conversation file if it does not exist yet; returns the document.
 pub fn ensure_doc(app: &App, id: &str) -> Result<Value, String> {
+    path_of(app, id)?;
+    let lock = conversation_lock(app, id);
+    let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+    ensure_doc_unlocked(app, id)
+}
+
+fn ensure_doc_unlocked(app: &App, id: &str) -> Result<Value, String> {
     match read_doc(app, id) {
         Ok(doc) => Ok(doc),
         Err(e) if e.contains("live_history_not_found") => {
             let doc = create_doc(id);
             let path = path_of(app, id)?;
             let dir = path.parent().unwrap_or_else(|| Path::new("."));
-            atomic_write(dir, id, &doc)?;
+            if let Err(err) = atomic_write(dir, id, &doc) {
+                log_save_failure(app, id, &err);
+                return Err(err);
+            }
             Ok(doc)
         }
         Err(e) => Err(e),
@@ -138,6 +225,8 @@ pub fn get(app: &App, id: &str) -> Result<Value, String> {
 
 pub fn delete(app: &App, id: &str) -> Result<Value, String> {
     let path = path_of(app, id)?;
+    let lock = conversation_lock(app, id);
+    let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
     fs::remove_file(&path).map_err(|_| coded("live_history_not_found", id))?;
     Ok(json!({ "ok": true, "id": id }))
 }
@@ -149,6 +238,20 @@ fn title_from(text: &str) -> String {
 }
 
 pub fn append_entry(app: &App, id: &str, kind: &str, text: &str, tool: Option<&str>, status: Option<&str>) -> Option<Value> {
+    append_entry_inner(app, id, kind, text, tool, status, None)
+}
+
+/// Adds a pending confirmation entry carrying the card id it belongs to.
+pub fn append_confirm(app: &App, id: &str, card_id: &str, text: &str, tool: &str) -> Option<Value> {
+    append_entry_inner(app, id, "confirm", text, Some(tool), Some("pending"), Some(card_id))
+}
+
+fn append_entry_inner(
+    app: &App, id: &str, kind: &str, text: &str, tool: Option<&str>, status: Option<&str>, card_id: Option<&str>,
+) -> Option<Value> {
+    path_of(app, id).ok()?;
+    let lock = conversation_lock(app, id);
+    let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
     let mut doc = read_doc(app, id).ok()?;
     let now = now_ms();
     let mut entry = serde_json::Map::new();
@@ -161,6 +264,9 @@ pub fn append_entry(app: &App, id: &str, kind: &str, text: &str, tool: Option<&s
     if let Some(s) = status.filter(|s| !s.is_empty()) {
         entry.insert("status".into(), json!(s));
     }
+    if let Some(card_id) = card_id.filter(|c| !c.is_empty()) {
+        entry.insert("card_id".into(), json!(card_id));
+    }
     let entry = Value::Object(entry);
     if let Some(entries) = doc["entries"].as_array_mut() {
         entries.push(entry.clone());
@@ -172,27 +278,46 @@ pub fn append_entry(app: &App, id: &str, kind: &str, text: &str, tool: Option<&s
             doc["title"] = json!(title_from(text));
         }
     }
-    save_doc(app, id, &doc);
-    Some(entry)
-}
-
-fn save_doc(app: &App, id: &str, doc: &Value) {
-    if let Ok(path) = path_of(app, id) {
-        let dir = path.parent().unwrap_or_else(|| Path::new("."));
-        let _ = fs::create_dir_all(dir);
-        let _ = atomic_write(dir, id, doc);
+    match save_doc(app, id, &doc) {
+        Ok(()) => Some(entry),
+        Err(_) => None,
     }
 }
 
-/// Updates the latest pending confirmation entry of the given kind to confirmed/declined/expired.
-pub fn resolve_confirm(app: &App, id: &str, tool: &str, status: &str) -> bool {
+fn save_doc(app: &App, id: &str, doc: &Value) -> Result<(), String> {
+    let path = path_of(app, id)?;
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    if let Err(err) = fs::create_dir_all(dir) {
+        let err = coded("live_history_save_failed", &err.to_string());
+        log_save_failure(app, id, &err);
+        return Err(err);
+    }
+    match atomic_write(dir, id, doc) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            log_save_failure(app, id, &err);
+            Err(err)
+        }
+    }
+}
+
+/// Updates the pending confirmation entry belonging to this card id to confirmed/declined/expired.
+pub fn resolve_confirm(app: &App, id: &str, card_id: &str, status: &str) -> bool {
+    if card_id.is_empty() {
+        return false;
+    }
+    if path_of(app, id).is_err() {
+        return false;
+    }
+    let lock = conversation_lock(app, id);
+    let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
     let Ok(mut doc) = read_doc(app, id) else { return false; };
     let now = now_ms();
     let mut changed = false;
     if let Some(entries) = doc["entries"].as_array_mut() {
         for entry in entries.iter_mut().rev() {
             if entry["kind"] == "confirm" && entry["status"] == "pending"
-                && (tool.is_empty() || entry["tool"].as_str() == Some(tool))
+                && entry["card_id"].as_str() == Some(card_id)
             {
                 entry["status"] = json!(status);
                 entry["at_ms"] = json!(now);
@@ -203,15 +328,21 @@ pub fn resolve_confirm(app: &App, id: &str, tool: &str, status: &str) -> bool {
     }
     if changed {
         doc["updated_ms"] = json!(now);
-        save_doc(app, id, &doc);
+        save_doc(app, id, &doc).is_ok()
+    } else {
+        false
     }
-    changed
 }
 
 /// Adds or updates the latest deploy entry so the conversation keeps the final deploy state,
 /// settings, port/load time or error for the recap and for the history view.
 pub fn record_deploy(app: &App, id: &str, status: &str, text: &str, tool_params: Option<&Value>) {
-    let Ok(mut doc) = ensure_doc(app, id) else { return; };
+    if path_of(app, id).is_err() {
+        return;
+    }
+    let lock = conversation_lock(app, id);
+    let _guard = lock.lock().unwrap_or_else(|p| p.into_inner());
+    let Ok(mut doc) = ensure_doc_unlocked(app, id) else { return; };
     let now = now_ms();
     let mut updated = false;
     if let Some(entries) = doc["entries"].as_array_mut() {
@@ -239,7 +370,7 @@ pub fn record_deploy(app: &App, id: &str, status: &str, text: &str, tool_params:
         }
     }
     doc["updated_ms"] = json!(now);
-    save_doc(app, id, &doc);
+    let _ = save_doc(app, id, &doc);
 }
 
 /// Short recap (about 2500 characters): deploy state first, then recent tool results and assistant
