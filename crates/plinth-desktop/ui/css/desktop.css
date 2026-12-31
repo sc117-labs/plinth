@@ -1,6 +1,14 @@
 /* Plinth desktop: only what the app needs on top of design/mockups/app.css (staged as vendor/mockup.css).
    Tokens only: no colour, font size, radius, duration or easing is written out here. */
 
+/* One shared scrollbar style for the whole app, vertical and horizontal. WebKit pseudo-elements only:
+   Chromium 121+ (WebView2) ignores them on any element that also sets scrollbar-width or scrollbar-color. */
+::-webkit-scrollbar { width: 12px; height: 12px; }
+::-webkit-scrollbar-track, ::-webkit-scrollbar-corner { background: transparent; }
+::-webkit-scrollbar-thumb { background-color: color-mix(in srgb, var(--color-text) 26%, transparent); background-clip: padding-box; border: 3px solid transparent; border-radius: var(--radius-full); min-height: 40px; min-width: 40px; }
+::-webkit-scrollbar-thumb:hover { background-color: color-mix(in srgb, var(--color-text) 44%, transparent); border-width: 2px; }
+::-webkit-scrollbar-thumb:active { background-color: color-mix(in srgb, var(--color-text) 60%, transparent); border-width: 2px; }
+
 /* brand mark gradient: SVG <stop> colours come from classes because a strict CSP blocks style attributes */
 .emblem-sm .g0 { stop-color: var(--color-slab-top); }
 .emblem-sm .g1 { stop-color: var(--color-slab-mid); }

@@ -909,11 +909,43 @@ function detailHtml() {
     <div class="foot"><button class="btn btn-ghost" data-action="dlg-close" data-dlg="dlg-model">${t('models.not_now')}</button><button class="btn btn-primary" data-action="model-pick">${ico('start', true)}${t('models.choose_this_and_prepare')}</button></div>
   </div>`;
 }
+/** Which control inside the dialog had focus before its markup was replaced, and the way to find its replacement. */
+function detailFocus(dlg) {
+  const at = document.activeElement;
+  if (!at || at === document.body || !dlg.contains?.(at)) return null;
+  return {
+    id: at.id || '', tag: at.tagName || '', cls: typeof at.className === 'string' ? at.className : '',
+    action: at.dataset?.action || '', file: at.dataset?.file || '', dlg: at.dataset?.dlg || '',
+    term: at.dataset?.term || '', target: at.getAttribute?.('popovertarget') || '', label: at.getAttribute?.('aria-label') || '',
+  };
+}
+function sameDetailFocus(n, f) {
+  if (f.id) return n.id === f.id;
+  if (f.action) return n.dataset?.action === f.action && (!f.file || n.dataset?.file === f.file) && (!f.dlg || n.dataset?.dlg === f.dlg);
+  if (f.term) return n.dataset?.term === f.term;
+  if (f.target) return n.getAttribute?.('popovertarget') === f.target && (!f.label || n.getAttribute?.('aria-label') === f.label);
+  return n.tagName === f.tag && n.className === f.cls && (!f.label || n.getAttribute?.('aria-label') === f.label);
+}
+function restoreDetailFocus(dlg, f) {
+  if (!f) return;
+  let next = f.id ? dlg.querySelector(`#${f.id}`) : null;
+  if (!next) next = [...(dlg.querySelectorAll?.('*') || [])].find((n) => sameDetailFocus(n, f));
+  next ||= dlg.querySelector('[data-action="dlg-close"]');
+  next?.focus?.({ preventScroll: true });
+}
+/** A redraw while open must not drop focus on the page behind the dialog. */
+function focusDetailIfOutside(dlg) {
+  if (!dlg?.open || (document.activeElement && dlg.contains?.(document.activeElement))) return;
+  dlg.querySelector?.('[data-action="dlg-close"]')?.focus?.({ preventScroll: true });
+}
 function drawDetail() {
   const dlg = $('#dlg-model'); if (!dlg) return;
+  const focus = detailFocus(dlg);
   try { dlg.innerHTML = detailHtml(); }
   catch (e) { console.error('model detail failed to draw', e); dlg.innerHTML = detailMissingHtml('draw'); }
   applyVars(dlg);
+  if (focus) restoreDetailFocus(dlg, focus);
+  focusDetailIfOutside(dlg);
 }
 const closeModelDlg = () => { const d = $('#dlg-model'); if (d.open) closeDlg(d); };
 
@@ -1000,12 +1032,12 @@ export const actions = {
     M.detail = b.dataset.repo; const c = S.cards.get(M.detail);
     // A card without usable files has no detail to show: say so in place (issue #104) instead of throwing
     // outside the dialog on `.name` and leaving whatever backdrop was up with nothing in it.
-    if (!c) { drawDetail(); openDlg($('#dlg-model')); return; }
+    if (!c) { drawDetail(); openDlg($('#dlg-model')); focusDetailIfOutside($('#dlg-model')); return; }
     const files = Array.isArray(c.files) ? c.files : [];
     const rec = files[c.recommended] || files[0];
     M.sel = c.selected_file || (S.current?.repo === M.detail ? S.current.file : null) || rec?.name || '';
     M.probe = null;
-    drawDetail(); openDlg($('#dlg-model'));
+    drawDetail(); openDlg($('#dlg-model')); focusDetailIfOutside($('#dlg-model'));
     api.probe(M.detail, c.revision, c.source).then((p) => { if (M.detail === b.dataset.repo && S.cards.get(M.detail) === c) { M.probe = p; const d = $('#dlg-model details'); const open = d?.open; drawDetail(); if (open) $('#dlg-model details').open = true; } }).catch(() => {});
   },
   // The entry of the native pack: choose the pack that is already in the library, or take this model to the prepare screen with

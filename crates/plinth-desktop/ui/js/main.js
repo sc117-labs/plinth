@@ -367,17 +367,29 @@ const busyDialog = (d) => d instanceof HTMLDialogElement && d.dataset?.busy === 
 document.addEventListener('click', (e) => { if (dismissible(e.target)) closeDlg(e.target); });
 // The native `cancel` (Escape on a modal dialog) is cancelled for a busy dialog too: without `preventDefault` the
 // browser's own default closes the dialog, whatever this page says about it.
+/** An open light-dismiss popover (an info card, for one) sits above the dialog that holds its button. */
+const openPopover = () => {
+  for (const box of document.querySelectorAll('[popover]')) {
+    if (box.getAttribute('popover') === 'manual') continue;
+    try { if (box.matches(':popover-open')) return box; } catch { /* an engine without popover support */ }
+  }
+  return null;
+};
 document.addEventListener('cancel', (e) => {
+  const popover = openPopover();
+  if (popover) { e.preventDefault(); popover.hidePopover(); return; }
   if (dismissible(e.target)) { e.preventDefault(); closeDlg(e.target); }
   else if (busyDialog(e.target)) e.preventDefault();
 }, true);
 // Escape always closes what is open (issue #78): the native `cancel` above is the first line, but a synthetic or
 // swallowed one must not leave a modal dialog — and its dim backdrop — up with nothing to close it. The onboarding
 // dialog is excluded here too: its own step handling owns Escape (it saves where you stopped). A busy dialog on top
-// closes nothing: neither itself nor anything under it.
+// closes nothing: neither itself nor anything under it. A popover inside the dialog closes first, leaving the dialog up.
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;
   const open = [...document.querySelectorAll('dialog[open]')];
+  const popover = open.length ? openPopover() : null;
+  if (popover) { e.preventDefault(); popover.hidePopover(); return; }
   if (busyDialog(open[open.length - 1])) { e.preventDefault(); return; }
   const d = open.find((x) => dismissible(x));
   if (d) { e.preventDefault(); closeDlg(d); }

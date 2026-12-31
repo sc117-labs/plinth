@@ -298,9 +298,10 @@ async function operate(btn, kind) {
 }
 
 /* ---------- new model setup ---------- */
-/** Model files a setup can name: one per model (the first part of a split one), no vision projectors. */
-const modelFiles = () => S.library.flatMap((l) => l.files
-  .filter((f) => !/mmproj/i.test(f.name) && !/-(?!00001-)\d{5}-of-\d{5}\./.test(f.name))
+/** Model files a setup can name: one per model (the first part of a split one), never a companion. The library's
+ *  own role (`file_kind` in real/library.rs) tells a model from a projector, draft layer or PLE table. */
+const modelFiles = () => S.library.flatMap((l) => (l.files || [])
+  .filter((f) => (f.kind || 'model') === 'model' && !/-(?!00001-)\d{5}-of-\d{5}\./.test(f.name))
   .map((f) => ({ id: f.id, label: `${l.name} · ${f.name}`, engine: l.engine })));
 
 function setupDialog() {
