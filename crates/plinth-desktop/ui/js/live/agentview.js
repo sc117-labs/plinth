@@ -12,6 +12,10 @@ const LINES = [
   ['\u6b63\u5728\u67e5\u770b\u6587\u4ef6', 'live.agent_line_read'],
   ['\u6b63\u5728\u67e5\u7f51\u7edc\u8d44\u6599', 'live.agent_line_fetch'],
   ['\u4efb\u52a1\u5df2\u53d1\u9001\uff0c\u5b83\u6b63\u5728\u5904\u7406', 'live.agent_line_sent'],
+  ['\u4efb\u52a1\u5df2\u53d1\u9001\uff0cPi \u6b63\u5728\u5904\u7406', 'live.agent_line_sent'],
+  ['\u6b63\u5728\u5904\u7406', 'live.agent_line_working'],
+  ['\u7ee7\u7eed\u5904\u7406', 'live.agent_line_working'],
+  ['\u5b83\u7684\u6743\u9650\u6a21\u5f0f\u88ab\u6539\u52a8', 'live.agent_line_mode_reset'],
   ['\u6b63\u5728\u8054\u7cfb ', 'live.agent_line_connecting'],
   ['\u6b63\u5728\u505c\u6b62', 'live.agent_line_stopping'],
 ];
@@ -48,7 +52,9 @@ function cardHtml(card, draft) {
   if (card.kind === 'agent_task') {
     return `<header>${badge}<h2 class="t-card-title">${esc(t('live.agent_task_title', { name }))}</h2></header>
       <p class="t-meta live-agent-path">${esc(t('live.agent_folder_in', { folder: card.folder || '' }))}</p>
-      ${card.cloud ? `<p class="live-agent-cloud">${esc(t('live.agent_cloud', { name }))}</p>` : ''}
+      ${card.cloud
+        ? `<p class="live-agent-cloud">${esc(t('live.agent_cloud', { name }))}</p>`
+        : `<p class="live-agent-cloud">${esc(t('live.agent_local', { name }))}</p>`}
       <div class="field">
         <label for="live-task-${id}">${esc(t('live.agent_task_label'))}</label>
         <textarea class="input live-agent-task" id="live-task-${id}" rows="3" maxlength="2000" data-agent-draft="${id}">${esc(draft ?? card.task ?? '')}</textarea>
@@ -62,7 +68,7 @@ function cardHtml(card, draft) {
   return `<header>${badge}<h2 class="t-card-title">${esc(t('live.agent_perm_title', { name, action: actionText(card.action) }))}</h2></header>
     <p class="t-item live-agent-plain">${esc(card.title || '')}</p>
     <pre class="live-agent-detail mono" tabindex="0" aria-label="${esc(t('live.agent_detail'))}">${esc(String(card.detail || '').slice(0, 4000))}</pre>
-    <p class="t-meta">${esc(t(card.can_allow ? 'live.agent_perm_note' : 'live.agent_perm_only_reject'))}</p>
+    <p class="t-meta">${esc(t(!card.can_allow ? 'live.agent_perm_only_reject' : card.agent?.id === 'pi' ? 'live.agent_perm_note_pi' : 'live.agent_perm_note'))}</p>
     <div class="live-confirm-actions">
       <button type="button" class="btn ${card.can_allow ? 'btn-ghost' : 'btn-primary'} sm" data-action="live-confirm-decline" data-id="${id}">${esc(t('live.agent_reject'))}</button>
       ${card.can_allow ? `<button type="button" class="btn btn-primary sm" data-action="live-confirm-yes" data-id="${id}">${esc(t('live.agent_allow_once'))}</button>` : ''}
@@ -138,17 +144,22 @@ function noteText(agent) {
     case 'node_too_old': return t('live.agent_note_node_too_old');
     case 'unsupported_platform': return t('live.agent_note_unsupported_platform');
     case 'ask_mode_unverified': return t('live.agent_note_ask_mode_unverified');
+    case 'pi_no_model': return t('live.agent_note_pi_no_model');
+    case 'pi_endpoint_missing': return t('live.agent_note_pi_endpoint_missing');
+    case 'pi_context_small': return t('live.agent_note_pi_context_small');
+    case 'pi_tools_unsupported': return t('live.agent_note_pi_tools_unsupported');
     default: return '';
   }
 }
 
 function canConnect(agent) {
-  return agent.found && !agent.ready && (!agent.note_code || agent.note_code === 'not_connected');
+  return agent.found && !agent.ready && (!agent.note_code || ['not_connected', 'pi_not_installed'].includes(agent.note_code));
 }
 
 function agentRowHtml(agent, progress) {
   const busy = progress?.state === 'running';
-  const status = agent.ready ? t('live.agent_connected') : agent.found ? t('live.agent_not_connected') : t('live.agent_not_found');
+  // Installed but unable to run now (Pi without a model): the note says what is missing.
+  const status = agent.ready ? t('live.agent_connected') : agent.found && agent.connected ? t('live.agent_not_ready') : agent.found ? t('live.agent_not_connected') : t('live.agent_not_found');
   const note = noteText(agent);
   let action = '';
   if (busy) {
@@ -157,7 +168,8 @@ function agentRowHtml(agent, progress) {
       <div class="bar" data-p="0" role="progressbar" aria-label="${esc(step)}" aria-valuemin="0" aria-valuemax="100"><i></i></div></div>
       ${progress.step !== 'verify' && progress.task_id ? `<div class="chips"><button type="button" class="btn btn-ghost sm" data-action="live-agent-cancel" data-id="${esc(agent.id)}">${esc(t('common.cancel'))}</button></div>` : ''}`;
   } else if (canConnect(agent)) {
-    action = `${agent.id === 'claude' ? `<p class="t-meta">${esc(t('live.agent_claude_size'))}</p>` : ''}
+    const size = agent.id === 'claude' ? t('live.agent_claude_size') : agent.id === 'pi' ? t('live.agent_pi_size') : '';
+    action = `${size ? `<p class="t-meta">${esc(size)}</p>` : ''}
       <div class="chips"><button type="button" class="btn btn-outline sm" data-action="live-agent-connect" data-id="${esc(agent.id)}">${esc(t('live.agent_connect'))}</button></div>`;
   }
   const failed = progress?.state === 'error' ? `<p class="t-meta live-agent-failed" role="alert">${esc(msgText(parseCoded(progress.error) || progress.error) || t('live.agent_connect_failed_plain'))}</p>` : '';

@@ -131,8 +131,11 @@ export async function stopAgent() {
 
 function onAgentEvent(ev) {
   if (ev.type === 'live.confirm.request' && isAgentCard(ev.card)) addAgentCard(ev.card);
-  else if (ev.type === 'live.confirm.resolved' && String(ev.id).startsWith('agent-')) dropAgentCard(ev.id);
-  else if (ev.type === 'live.agent.status') {
+  else if (ev.type === 'live.confirm.resolved' && String(ev.id).startsWith('agent-')) {
+    // Who asked decides what is said when the request ran out.
+    ev = { ...ev, agent_id: call.agentCards.find((c) => c.id === ev.id)?.agent?.id };
+    dropAgentCard(ev.id);
+  } else if (ev.type === 'live.agent.status') {
     agentRunEvents += 1;
     call.agentRun = ev;
   } else return false;
@@ -449,7 +452,8 @@ function onTaskProgress(payload) {
   if (payload.kind === 'live_agent') {
     const prev = call.agentConnect[payload.agent] || {};
     call.agentConnect[payload.agent] = { ...prev, ...payload, error: payload.error || null };
-    if (payload.step === 'verify' && payload.state === 'done') {
+    // Pi ends at its download step, the others at the check; both carry the new list.
+    if (payload.state === 'done') {
       delete call.agentConnect[payload.agent];
       applyAgents(payload.status);
     } else if (payload.state === 'cancelled') delete call.agentConnect[payload.agent];

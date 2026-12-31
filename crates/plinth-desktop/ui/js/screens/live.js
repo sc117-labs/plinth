@@ -1174,7 +1174,7 @@ export async function render() {
   view.off = session.subscribe((what, detail) => {
     refresh(el());
     // A card that ran out is said once; the other endings are visible on screen.
-    if (what === 'live.confirm.resolved' && detail?.reason === 'no_answer') toast(t('live.agent_no_answer'), 'error');
+    if (what === 'live.confirm.resolved' && detail?.reason === 'no_answer') toast(t(detail.agent_id === 'pi' ? 'live.agent_no_answer_pi' : 'live.agent_no_answer'), 'error');
     if (what === 'stopped' || what === 'live.stopped' || what === 'live.started') void loadHistory();
   });
   refresh(root);

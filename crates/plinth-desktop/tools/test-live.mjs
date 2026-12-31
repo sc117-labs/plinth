@@ -673,8 +673,8 @@ test('agent bridge: agent text is escaped, cards survive barge-in and call end, 
   assert.match(screen, /confirmCard\(b\.dataset\.id, true, false, text\)/);
   // The Chinese activity sentences translated for other languages are the ones the hub writes.
   const hub = readFileSync(path.join(desktop, 'src/real/live/agent/hub.rs'), 'utf8');
-  const lines = [...view.slice(view.indexOf('const LINES'), view.indexOf('function lineText')).matchAll(/\['((?:\\u[0-9a-f]{4}| )+)'/g)]
+  const lines = [...view.slice(view.indexOf('const LINES'), view.indexOf('function lineText')).matchAll(/\['((?:\\u[0-9a-f]{4}|[A-Za-z ])+)'/g)]
     .map((m) => JSON.parse(`"${m[1]}"`));
-  assert.equal(lines.length, 7);
+  assert.equal(lines.length, 11);
   for (const line of lines) assert.ok(hub.includes(line.trim()), line);
 });

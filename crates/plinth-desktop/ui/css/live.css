@@ -128,6 +128,8 @@
 .live-room:has(.live-agent-task) .live-orb { display: none; }
 .live-room:has(.live-agent-task) .live-confirms { max-height: 62vh; }
 @media (max-height: 760px) { .live-room:has(.live-agent-task) .live-center { visibility: hidden; } }
+/* With the run and a card both on a short window, half a status line would show between them. */
+@media (max-height: 760px) { .live-room:has(.live-agent-run):has(.live-confirm-card) .live-stage-status { display: none; } }
 .live-agents { display: grid; gap: var(--space-8); list-style: none; margin: 0; padding: 0; }
 .live-agent-row { display: grid; gap: var(--space-4); padding: var(--space-10) var(--space-12); border-radius: var(--radius-day-box); border: var(--layout-hairline) solid var(--color-hairline); min-width: 0; }
 .live-agent-failed { overflow-wrap: anywhere; }
