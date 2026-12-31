@@ -141,6 +141,125 @@ test('preparing shows progress, leaves preparing to record when ready, and keeps
   await c.stop();
 });
 
+test('MicCapture flushes the buffered tail before marking capture inactive', async () => {
+  const stopped = [];
+  let closed = false;
+  let processor = null;
+  const stream = { getTracks: () => [{ stop() { stopped.push('track'); } }] };
+  const ctx = {
+    sampleRate: 16000,
+    state: 'running',
+    destination: {},
+    createMediaStreamSource() { return { connect() {}, disconnect() {} }; },
+    createScriptProcessor() {
+      processor = { connect() {}, disconnect() {}, onaudioprocess: null };
+      return processor;
+    },
+    createGain() { return { gain: { value: 1 }, connect() {} }; },
+    resume() { return Promise.resolve(); },
+    close() { closed = true; return Promise.resolve(); },
+  };
+  const cap = new dict.MicCapture({
+    mediaDevices: { async getUserMedia() { return stream; } },
+    createAudioContext: () => ctx,
+  });
+  const chunks = [];
+  assert.equal(await cap.start((chunk) => chunks.push(Float32Array.from(chunk))), true);
+  assert.ok(processor.onaudioprocess);
+  processor.onaudioprocess({ inputBuffer: { getChannelData: () => Float32Array.from({ length: 4096 }, (_, i) => (i + 1) / 4096) } });
+  assert.equal(chunks.length, 1);
+  assert.equal(chunks[0].length, 4000);
+  cap.stop();
+  assert.equal(chunks.length, 2, 'the buffered tail is flushed while the callback is still enabled');
+  assert.equal(chunks[1].length, 96);
+  assert.equal(chunks.reduce((n, c) => n + c.length, 0), 4096);
+  assert.ok(Math.abs(chunks[1][95] - 1) < 1e-6, 'tail keeps the final samples');
+  assert.deepEqual(stopped, ['track']);
+  assert.equal(closed, true);
+});
+
+test('a stale microphone start does not cancel the replacement session', async () => {
+  const pending = [];
+  const cap = {
+    stopped: 0,
+    start() { return new Promise((resolve) => pending.push(resolve)); },
+    stop() { cap.stopped += 1; },
+  };
+  const ids = ['asr-old', 'asr-new'];
+  const cancels = [];
+  const api = {
+    async asrDictationStart() { return readyResult(ids.shift(), 'zh'); },
+    async asrDictationAudio() { return { ok: true }; },
+    async asrDictationStop(id) { return { id, text: '' }; },
+    async asrDictationCancel(id) { cancels.push(id); return { ok: true }; },
+  };
+  const errors = [];
+  const c = new dict.DictationController({ api, capture: cap, onError: (e) => errors.push(e) });
+  const oldStart = c.start({ conversation: {}, lang: 'zh' });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(pending.length, 1);
+  assert.equal(c.id, 'asr-old');
+  c.cancel();
+  const newStart = c.start({ conversation: {}, lang: 'zh' });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(pending.length, 2);
+  assert.equal(c.id, 'asr-new');
+  pending[0](false); // old microphone start settles after the replacement began
+  assert.equal(await oldStart, false);
+  assert.deepEqual(cancels, ['asr-old'], 'stale completion must not cancel asr-new');
+  assert.equal(c.id, 'asr-new');
+  assert.equal(c.phase, 'preparing');
+  pending[1](true);
+  assert.equal(await newStart, true);
+  assert.equal(c.phase, 'recording');
+  assert.equal(c.id, 'asr-new');
+  assert.deepEqual(errors, []);
+  await c.stop();
+  assert.deepEqual(cancels, ['asr-old']);
+});
+
+test('Web Audio setup failure stops the microphone tracks and closes the context', async () => {
+  const tracks = [];
+  let closed = 0;
+  let created = 0;
+  const stream = { getTracks: () => [{ stop() { tracks.push('stopped'); } }] };
+  const ctx = {
+    sampleRate: 16000,
+    state: 'running',
+    destination: {},
+    createMediaStreamSource() { return { connect() {}, disconnect() {} }; },
+    createScriptProcessor() { throw new Error('Web Audio setup failed'); },
+    createGain() { return { gain: { value: 1 }, connect() {} }; },
+    close() { closed += 1; return Promise.resolve(); },
+  };
+  const cap = new dict.MicCapture({
+    mediaDevices: { async getUserMedia() { created += 1; return stream; } },
+    createAudioContext: () => ctx,
+  });
+  const api = fakeApi({ id: 'asr-setup' });
+  const errors = [], phases = [];
+  const c = new dict.DictationController({ api, capture: cap, onPhase: (p) => phases.push(p), onError: (e) => errors.push(e) });
+  assert.equal(await c.start({ conversation: {}, lang: 'zh' }), false);
+  assert.equal(created, 1);
+  assert.deepEqual(tracks, ['stopped'], 'granted stream tracks are stopped');
+  assert.equal(closed, 1, 'audio context is closed');
+  assert.equal(errors.length, 1);
+  assert.match(errors[0].message, /Web Audio setup failed/);
+  assert.deepEqual(phases, ['preparing', 'idle']);
+  assert.deepEqual(api.calls.filter(([k]) => k === 'cancel'), [['cancel', 'asr-setup']]);
+  assert.equal(c.active(), false);
+  assert.equal(c.id, null);
+
+  // Failing before a context exists must still release the granted stream.
+  const tracks2 = [];
+  const cap2 = new dict.MicCapture({
+    mediaDevices: { async getUserMedia() { return { getTracks: () => [{ stop() { tracks2.push('stopped'); } }] }; } },
+    createAudioContext() { throw new Error('no audio context'); },
+  });
+  await assert.rejects(cap2.start(() => {}), /no audio context/);
+  assert.deepEqual(tracks2, ['stopped']);
+});
+
 test('cancelling while the start call is pending drops the session the backend creates', async () => {
   const g = gate();
   const calls = [];

@@ -133,44 +133,51 @@ export class MicCapture {
       return false;
     }
     this.stream = stream;
-    const factory = this.createAudioContext || ((opts) => {
-      const Ctx = globalThis.AudioContext || globalThis.webkitAudioContext;
-      if (!Ctx) throw new Error('Web Audio is unavailable');
-      return new Ctx(opts);
-    });
-    let ctx;
-    try { ctx = factory({ sampleRate: SAMPLE_RATE }); } catch { ctx = factory(); }
-    this.ctx = ctx;
-    const source = ctx.createMediaStreamSource(stream);
-    const processor = ctx.createScriptProcessor(4096, 1, 1);
-    this.source = source;
-    this.processor = processor;
-    this.chunker = new PcmChunker((chunk) => {
-      if (!this.active || this.processor !== processor) return;
-      this.onChunk?.(chunk);
-    });
-    processor.onaudioprocess = (ev) => {
-      if (!this.active) return;
-      this.chunker?.push(ev.inputBuffer.getChannelData(0), ctx.sampleRate || SAMPLE_RATE);
-    };
-    source.connect(processor);
-    const mute = ctx.createGain();
-    mute.gain.value = 0;
-    processor.connect(mute);
-    mute.connect(ctx.destination);
-    if (ctx.state === 'suspended') Promise.resolve(ctx.resume?.()).catch(() => {});
-    this.active = true;
-    return true;
+    try {
+      const factory = this.createAudioContext || ((opts) => {
+        const Ctx = globalThis.AudioContext || globalThis.webkitAudioContext;
+        if (!Ctx) throw new Error('Web Audio is unavailable');
+        return new Ctx(opts);
+      });
+      let ctx;
+      try { ctx = factory({ sampleRate: SAMPLE_RATE }); } catch { ctx = factory(); }
+      this.ctx = ctx;
+      const source = ctx.createMediaStreamSource(stream);
+      const processor = ctx.createScriptProcessor(4096, 1, 1);
+      this.source = source;
+      this.processor = processor;
+      this.chunker = new PcmChunker((chunk) => {
+        if (!this.active || this.processor !== processor) return;
+        this.onChunk?.(chunk);
+      });
+      processor.onaudioprocess = (ev) => {
+        if (!this.active) return;
+        this.chunker?.push(ev.inputBuffer.getChannelData(0), ctx.sampleRate || SAMPLE_RATE);
+      };
+      source.connect(processor);
+      const mute = ctx.createGain();
+      mute.gain.value = 0;
+      processor.connect(mute);
+      mute.connect(ctx.destination);
+      if (ctx.state === 'suspended') Promise.resolve(ctx.resume?.()).catch(() => {});
+      this.active = true;
+      return true;
+    } catch (e) {
+      // Setup failed after permission was granted: never leave the microphone open.
+      this.stop();
+      throw e;
+    }
   }
 
   /** Stops the tracks and flushes the buffered tail as one last chunk. */
   stop() {
     this.generation += 1;
     const wasActive = this.active;
-    this.active = false;
     if (wasActive) {
+      // Flush while the chunk callback still accepts samples; deactivate after the tail is emitted.
       try { this.chunker?.flush(); } catch { /* already gone */ }
     }
+    this.active = false;
     this.onChunk = null;
     if (this.stream) stopTracks(this.stream);
     this.stream = null;
@@ -280,32 +287,40 @@ export class DictationController {
   async beginCapture(token) {
     if (this.captureStarting) return false;
     this.captureStarting = true;
+    // Keep the session id local: a later attempt is allowed to replace this one while microphone startup awaits.
+    const id = this.id;
+    const isCurrent = () => token === this.token && id !== null && id === this.id;
     this.sending = Promise.resolve();
     try {
       const started = await this.capture.start((chunk) => this.send(chunk, token));
-      if (!started || token !== this.token) {
-        const id = this.id;
-        if (id) { try { await this.api.asrDictationCancel(id); } catch { /* already gone */ } }
-        if (token === this.token) { this.id = null; this.base = null; this.prep = null; this.captureStarting = false; this.setPhase('idle'); }
+      if (!started || !isCurrent()) {
+        if (started && !isCurrent()) this.capture.stop();
+        if (isCurrent()) {
+          try { await this.api.asrDictationCancel(id); } catch { /* already gone */ }
+          this.id = null;
+          this.base = null;
+          this.prep = null;
+          this.captureStarting = false;
+          this.setPhase('idle');
+        }
         return false;
       }
     } catch (e) {
-      if (token === this.token) {
-        const id = this.id;
+      if (isCurrent()) {
+        // A failed capture setup may have opened the microphone before throwing; always release it.
+        this.capture.stop();
+        try { await this.api.asrDictationCancel(id); } catch { /* already gone */ }
         this.id = null;
         this.base = null;
         this.prep = null;
         this.captureStarting = false;
-        try { await this.api.asrDictationCancel(id); } catch { /* already gone */ }
         this.setPhase('idle');
         this.onError(e);
       }
       return false;
     }
-    if (token !== this.token) {
+    if (!isCurrent()) {
       this.capture.stop();
-      const id = this.id;
-      if (id) { try { await this.api.asrDictationCancel(id); } catch { /* already gone */ } }
       return false;
     }
     this.captureStarting = false;
