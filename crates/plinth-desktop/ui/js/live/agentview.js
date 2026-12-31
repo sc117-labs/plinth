@@ -141,7 +141,7 @@ function noteText(agent) {
   const name = agent.name;
   switch (agent.note_code) {
     case 'cli_not_found': return t('live.agent_note_cli_not_found', { name });
-    case 'cli_too_old': return t('live.agent_note_cli_too_old', { name });
+    case 'cli_too_old': return agent.id === 'pi' ? t('live.agent_note_pi_too_old') : t('live.agent_note_cli_too_old', { name });
     case 'not_connected': return '';
     case 'node_missing': return t('live.agent_note_node_missing');
     case 'node_too_old': return t('live.agent_note_node_too_old');

@@ -4805,6 +4805,7 @@
   "live.agent_connect_failed_plain": "连接没有成功，可以再试一次",
   "live.agent_note_cli_not_found": "先安装 {name} 并登录，再回来连接",
   "live.agent_note_cli_too_old": "{name} 版本太旧，请更新后再连接",
+  "live.agent_note_pi_too_old": "当前 Pi 版本太旧，连接会安装可用的 Pi 组件",
   "live.agent_note_node_missing": "需要先安装 Node.js 22 或更新版本",
   "live.agent_note_node_too_old": "Node.js 版本太旧，需要 22 或更新版本",
   "live.agent_note_unsupported_platform": "这个系统还不支持它",

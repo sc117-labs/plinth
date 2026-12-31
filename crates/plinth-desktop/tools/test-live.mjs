@@ -959,9 +959,13 @@ test('coding assistant cards read Installed with version, name what Connect inst
   assert.ok(zh['live.agent_connect_size'] && en['live.agent_connect_size']);
   assert.match(en['live.agent_connect_size'], /Connect \{size\}/);
   assert.match(zh['live.agent_connect_size'], /连接 \{size\}/);
-  for (const key of ['live.agent_installed', 'live.agent_connect_installs', 'live.agent_connect_checks', 'live.agent_what_claude', 'live.agent_what_codex', 'live.agent_what_pi', 'live.agent_what_bridge', 'live.agent_note_cli_too_old']) {
+  for (const key of ['live.agent_installed', 'live.agent_connect_installs', 'live.agent_connect_checks', 'live.agent_what_claude', 'live.agent_what_codex', 'live.agent_what_pi', 'live.agent_what_bridge', 'live.agent_note_cli_too_old', 'live.agent_note_pi_too_old']) {
     assert.ok(zh[key] && en[key], key);
   }
+  assert.match(view, /agent\.id === 'pi' \? t\('live\.agent_note_pi_too_old'\)/);
+  assert.doesNotMatch(en['live.agent_note_pi_too_old'], /Update it/i);
+  assert.match(en['live.agent_note_pi_too_old'], /Connect installs/i);
+  assert.match(zh['live.agent_note_pi_too_old'], /连接会安装/);
   assert.match(en['live.agent_connect_installs'], /Installs/);
   assert.match(zh['live.agent_connect_installs'], /需要安装/);
   assert.match(en['live.agent_connect_checks'], /nothing is downloaded/i);
