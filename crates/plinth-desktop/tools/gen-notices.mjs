@@ -103,6 +103,10 @@ lines.push('Mermaid 13.0.0 (draws the mermaid diagrams of a chat reply as SVG pi
 lines.push('    license: MIT; bundled third-party notices (d3-sankey and others) below');
 lines.push('    source:  https://github.com/mermaid-js/mermaid');
 lines.push('');
+lines.push('TinyASR (local speech recognition on CPU for chat dictation and Live captions; vendored under crates/tinyasr at commit c2e03f2)');
+lines.push('    license: Apache-2.0 (text below); model packs are downloaded on first use, not bundled');
+lines.push('    source:  https://github.com/dkaraush/tinyasr');
+lines.push('');
 lines.push('The rest of the user interface itself (HTML, CSS, JavaScript, icons) is written for Plinth and has no other third-party JavaScript.');
 lines.push('');
 const ofl = norm(readFileSync(join(here, '..', 'ui', 'fonts', 'OFL.txt'), 'utf8'));
@@ -123,6 +127,10 @@ for (const [name, file] of [['markdown-it', 'markdown-it/LICENSE'], ['the packag
   lines.push(norm(readFileSync(join(chatLibs, file), 'utf8')));
   lines.push('');
 }
+lines.push(`--- Apache License 2.0, as shipped with TinyASR (local speech recognition, crates/tinyasr) ---
+`);
+lines.push(norm(readFileSync(join(root, 'crates/tinyasr/LICENSE'), 'utf8')));
+lines.push('');
 const sorted = [...texts.values()].sort((a, b) => [...a.users][0].localeCompare([...b.users][0]) || a.text.localeCompare(b.text));
 sorted.forEach((e, i) => {
   const users = [...e.users].sort();

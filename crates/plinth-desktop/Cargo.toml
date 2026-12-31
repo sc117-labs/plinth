@@ -39,6 +39,7 @@ plinth-core = { workspace = true }
 plinth-runtime = { workspace = true }
 plinth-hub = { workspace = true }
 plinth-chatstore = { workspace = true }
+plinth-asr = { workspace = true }
 plinth-engines = { workspace = true }
 reqwest = { workspace = true }
 rustls = { workspace = true }

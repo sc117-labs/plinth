@@ -1738,6 +1738,8 @@
   "msg.chat_model_changed.why": "对话选的是 {model}；启动它，或为这个对话换一个模型；这次没有发送",
   "msg.chat_no_local_token.what": "对话没有发送",
   "msg.chat_no_local_token.why": "这位 Windows 用户还没有 Plinth 的本机令牌，Plinth 无法确认对话端口上的程序真的是 Plinth，所以没有把你的对话发给它；请用当前这个 Windows 账户启动一次 Plinth，然后再试一次",
+  "msg.asr_failed.what": "语音识别暂时不可用",
+  "msg.asr_failed.why": "{detail}",
   "msg.chat_no_model.what": "没有正在运行的模型",
   "msg.chat_no_model.why": "对话需要先启动一个模型",
   "msg.chat_no_target.what": "还没有选择模型",

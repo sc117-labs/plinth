@@ -2,6 +2,7 @@
 //! catalog) and plinth-engines (llama.cpp, supervisor, gateway). The command contract is the one the mock follows.
 
 mod appdata;
+mod asr;
 mod audio;
 mod audio_hosts;
 mod basalt_pack;
@@ -118,6 +119,7 @@ fn build_app() -> Arc<App> {
         history_errors: Mutex::default(),
         runs: Mutex::new(HashMap::new()),
         chats: chats::Chats::new(dir.clone()),
+        asr: asr::AsrService::new(dir.join("speech")),
         seq: AtomicU64::new(0),
         probes: Mutex::new(HashMap::new()),
         searches: Mutex::new(VecDeque::new()),
@@ -361,6 +363,11 @@ pub fn run() {
             chats::cmds::chats_import,
             chats::cmds::chats_read_office,
             chats::cmds::chats_stop_reading,
+            asr::asr_dictation_start,
+            asr::asr_dictation_audio,
+            asr::asr_dictation_stop,
+            asr::asr_dictation_cancel,
+            asr::asr_status,
             audio::audio_transcribe,
             audio::audio_speech,
             audio::audio_cancel,

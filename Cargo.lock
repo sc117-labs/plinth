@@ -3200,6 +3200,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
+name = "plinth-asr"
+version = "0.1.11"
+dependencies = [
+ "flate2",
+ "hex",
+ "sha2",
+ "tinyasr",
+]
+
+[[package]]
 name = "plinth-audio-host"
 version = "0.1.11"
 dependencies = [
@@ -3276,6 +3286,7 @@ dependencies = [
  "libc",
  "office_oxide",
  "percent-encoding",
+ "plinth-asr",
  "plinth-chatstore",
  "plinth-core",
  "plinth-engines",
@@ -4952,6 +4963,10 @@ dependencies = [
  "num-conv",
  "time-core",
 ]
+
+[[package]]
+name = "tinyasr"
+version = "0.1.0"
 
 [[package]]
 name = "tinystr"

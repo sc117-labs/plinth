@@ -21,6 +21,8 @@ mod catalog;
 #[cfg(feature = "mock-backend")]
 mod cmds;
 #[cfg(feature = "mock-backend")]
+mod mock_asr;
+#[cfg(feature = "mock-backend")]
 mod mock_audio;
 #[cfg(feature = "mock-backend")]
 mod gateway;
@@ -188,6 +190,11 @@ pub fn run() {
             cmds::hub_call,
             cmds::logs_tail,
             cmds::chat_capabilities,
+            mock_asr::asr_dictation_start,
+            mock_asr::asr_dictation_audio,
+            mock_asr::asr_dictation_stop,
+            mock_asr::asr_dictation_cancel,
+            mock_asr::asr_status,
             mock_audio::audio_transcribe,
             mock_audio::audio_speech,
             mock_audio::audio_cancel,
