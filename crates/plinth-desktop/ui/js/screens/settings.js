@@ -996,7 +996,7 @@ export function render() {
   <div class="page-head">
     <div><h1 class="t-display" id="h-settings" tabindex="-1">${t('common.settings')}</h1>
     <p class="t-meta">${t('settings.updates_startup_network_disk_cleanup')}</p></div>
-    <button class="btn btn-pebble sm" data-action="settings-jump" data-group="general">${t('lang.' + getLang())}</button>
+    <button class="btn btn-ghost sm" data-action="settings-jump" data-group="general">${t('lang.' + getLang())}</button>
   </div>
   ${legacyBanner()}
   <div class="preferences">
