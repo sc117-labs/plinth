@@ -1,7 +1,20 @@
-# Plinth Live (MiniCPM-o 5.5 local pilot)
+# Plinth Live (MiniCPM-o 5.5 local voice beta)
 
 Live is a loopback-only, fully local voice/vision session built on `llama-omni-server` and
-MiniCPM-o 5.5. It needs no cloud service or API key.
+MiniCPM-o 5.5, shipping as a beta (the Live rail entry carries a small Beta / 测试版 badge). It needs
+no cloud service or API key. Chat composer dictation uses the same shared local speech recognizer.
+
+## Requirements
+
+- **Windows x64 or Linux x64** (`platform` is `windows-x64` / `linux-x64`; there is no macOS build).
+- **One NVIDIA GPU (GPU0)**: the hybrid stack binds CUDA to GPU0 only (`CUDA_VISIBLE_DEVICES=0`) and
+  reads its free memory with `nvidia-smi`. The pure llama.cpp path still picks one card only.
+- **Video memory and RAM**: the FIT tier benchmarks start at **8 GB VRAM** (Q3_K_M, Q4_K_S) and
+  recommend **16 GB** (Q4_K_S); low tiers on a small card also expect about **16 GB of free system
+  RAM**. The hybrid launcher subtracts 5471 MiB towers + 900 MiB PolyStrata + 512 MiB safety from
+  GPU0 free memory and requires a raw budget of at least 2400 MiB, so GPU0 needs at least ~9.1 GiB
+  free at start (a 16 GB card is the practical target). System RAM is never counted for the
+  context KV cache.
 
 ## Development engine and model
 
@@ -35,7 +48,9 @@ unchanged (single `llama-omni-server` child, same argv, env and health checks).
   overrides FIT. Both FIT names are accepted anywhere a FIT file is probed or selected. A model
   path that points directly at a specific `.gguf` file is authoritative (custom filenames are
   accepted without the FIT/official main-name check), while sibling tower folders still must
-  include `token2wav-gguf/`. No FIT download is offered.
+  include `token2wav-gguf/`. The Live settings sheet offers a one-click FIT download for every tier
+  in the picker (default Q4_K_S, sizes shown, Q8_0 companions preferred when the repository
+  publishes the full set); the engine component download itself is still development-only.
 - Each child gets its own Job Object / process group (Windows kill-on-close Job Objects; Unix process
   groups explicitly terminated with `terminate()` on stop and Drop, including descendants), and
   both always bind `127.0.0.1` only. A start reserves its generation before stopping the old engine
@@ -105,8 +120,9 @@ unchanged (single `llama-omni-server` child, same argv, env and health checks).
   startup cancels the start atomically: a stale start never stores a session or emits `live.started`.
 - A server session close or failed context renewal keeps the engine stoppable: the page tracks
   `engineHeld` from status/events, keeps the stop button enabled whenever an owned engine may still
-  hold VRAM, and leaving the page calls `live_stop`.
-- `start_engine` confirmation cards note the model that will be stopped before the target starts;
+  hold VRAM. Leaving the Live page keeps the call running in the top-bar pill; only End, hiding the
+  window to the tray, or closing the app calls `live_stop`.
+- `deploy_model` confirmation cards note the model that will be stopped before the target starts;
   `search_models` is the one network call (model-generated query sent to HF/ModelScope), which the
   page says explicitly.
 
@@ -154,18 +170,27 @@ loopback IPC commands: `live_status`, `live_start`, `live_stop`, `live_append_au
 
 ## Tools and confirmations
 
-`get_hardware`, `list_local_models`, `search_models`, `list_engines`, `download_model`,
-`start_engine`, `stop_engine`. Argument objects are validated as untrusted input (known keys only,
-bounded strings, no control characters).
+The model tools are `get_hardware`, `list_local_models`, `search_models`, `list_engines`,
+`download_model`, `deploy_model`, `stop_engine` and `answer_confirm` (for spoken answers); when the
+coding-agent bridge is ready, `agent_task`, `agent_status`, `agent_stop` and the agent permission
+tools are added. Argument objects are validated as untrusted input (known keys only, bounded
+strings, no control characters).
 
 - Read-only tools run immediately.
-- `download_model`, `start_engine` and `stop_engine` only present an on-screen card; voice "okay"
-  never confirms. Duplicate download calls reuse the active task/pending card. Long work returns a
-  short tool result and reports completion with `input.standalone_event`.
-- The start confirmation card shows the VRAM fit estimate. When the target does not fit while
-  Pilot is running, it offers "Take Pilot offline and start". Only that explicit click stops the
-  Pilot process this app started; nothing (Pilot, the current instance, or any other engine) is
-  ever unloaded automatically.
+- `download_model`, `deploy_model` and `stop_engine` only present an on-screen card. A card is
+  answered by a click or by voice: the model calls `answer_confirm{allow}` only after user speech
+  arrived after that card appeared, and the answer is accepted only for the newest open card (one
+  answer cannot approve a later card; barge-in does not remove a card). Typed "yes"/"好的" counts
+  as the newest card's answer too. Duplicate download calls reuse the active task/pending card.
+  Long work returns a short tool result and reports completion with `input.standalone_event`.
+- A confirmed `deploy_model` card stops the Pilot and ends the current call, then starts the chosen
+  local model with the planned preset and context (`pilot_stops: true`); a spoken yes is accepted
+  as that confirmation. Calling `deploy_model` again replaces an earlier deploy card. The old
+  `start_engine` flow was removed; `deploy_model` is the only model-start path, and nothing else
+  (other running instances or engines) is ever unloaded automatically. The deploy card shows the
+  VRAM fit estimate and notes when it will replace the currently running model.
+- A confirmed `stop_engine` card stops the named model or Pilot; if the running model's identity no
+  longer matches the shown card, the card expires without stopping anything.
 
 ## Verification
 
@@ -177,6 +202,9 @@ bounded strings, no control characters).
   budget formula, layout/model choice, startup order, readiness, failures, mutual kill, full
   start/WS/stop and pure-llama.cpp fallback when `strata-poly` is absent.
 - `node --test crates/plinth-desktop/tools/test-live.mjs` (and the full `tools/test-*.mjs` suite).
+- `node tools/proof-live-beta.mjs <outDir>` (from `crates/plinth-desktop`, with the demo backend and
+  `tools/ui-in-edge.mjs`) renders the Live page, cards, conversation record and chat voice input in
+  Edge for layout/text/state screenshots and checks.
 - Real-engine ignored tests (require `PLINTH_LIVE_ENGINE_DIR` and `PLINTH_LIVE_MODEL_DIR`; with the
   hybrid engine folder set the first runs FIT/PolyStrata end-to-end):
   `live_e2e_real_engine_voice_asks_hardware_tool_and_speaks_answer` and
