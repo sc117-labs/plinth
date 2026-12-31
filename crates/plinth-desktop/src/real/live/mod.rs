@@ -674,6 +674,11 @@ pub async fn start_with_options(
     // Stop only processes this app started; a foreign engine or port is never touched. This happens
     // after input validation and before reading GPU0 free memory so an old engine still holding VRAM
     // cannot make the new start fail with a false "not enough VRAM" error.
+    // A running Pi task may be using the retained Live engine for its model requests. Starting a
+    // new call would replace/kill that engine and break the still-running task, so wait for it.
+    if app.live.agent.has_live_model_run() {
+        return Err(coded("live_agent_pi_busy", "Pi is still using the Live engine for its task; wait for it to finish or stop Pi first"));
+    }
     // Validate/load the conversation before stopping the old engine, and remember a deployed model
     // that may block calling the Pilot back.
     let (conversation_id, existing_conversation) = conversation::load_or_new(app, requested_conversation)?;

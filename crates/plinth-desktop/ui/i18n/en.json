@@ -4828,6 +4828,7 @@
   "msg.live_agent_connect_failed": "Connecting did not work. Check that it is signed in and try again ({detail})",
   "msg.live_agent_busy": "A task is already running. Wait for it or stop it first",
   "msg.live_agent_task_invalid": "The task is empty or too long (2000 characters at most)",
+  "msg.live_agent_pi_busy": "Pi is still using the Live engine for its task. Wait for it to finish, or stop Pi first",
   "live.no_tools": "No tool calls yet",
   "live.audio_failed": "Could not play the reply audio: {detail}",
   "live.tool_name_get_hardware": "Check hardware",
