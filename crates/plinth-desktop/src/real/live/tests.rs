@@ -816,7 +816,7 @@ async fn context_full_auto_renews_with_recap_and_expires_old_cards() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     *app.live.session.lock().await = Some(LiveSession {
         generation: 1,
-        input_mode: "audio".into(),
+        input_mode: "omni".into(),
         tx,
         tasks: vec![],
         input_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
