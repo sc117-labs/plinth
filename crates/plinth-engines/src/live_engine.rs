@@ -80,12 +80,16 @@ pub fn support(hw: &HardwareProfile) -> Support {
     if !cfg!(all(windows, target_arch = "x86_64")) {
         return Support { supported: false, reason: Some("unsupported_os") };
     }
-    let supported_card = hw.gpus.iter().filter(|g| !g.virtual_display && g.vendor == GpuVendor::Nvidia).any(|g| match g.compute_capability.as_deref().map(str::trim) {
-        Some(cc) => cc == "8.9" || cc == "12.0",
-        None => {
-            let name = g.name.to_ascii_uppercase();
-            name.contains("RTX 40") || name.contains("RTX 50")
-        }
+    // The managed hybrid stack always runs on GPU0 (the first real card), so only that card decides support.
+    let supported_card = hw.gpus.iter().find(|g| !g.virtual_display).is_some_and(|g| {
+        g.vendor == GpuVendor::Nvidia
+            && match g.compute_capability.as_deref().map(str::trim) {
+                Some(cc) => cc == "8.9" || cc == "12.0",
+                None => {
+                    let name = g.name.to_ascii_uppercase();
+                    name.contains("RTX 40") || name.contains("RTX 50")
+                }
+            }
     });
     if supported_card {
         Support { supported: true, reason: None }
@@ -759,20 +763,38 @@ mod tests {
 
     #[test]
     fn support_requires_windows_x64_and_rtx_40_or_50_sm89_sm120() {
+        let windows = cfg!(all(windows, target_arch = "x86_64"));
         let rtx4080 = hw(vec![gpu("NVIDIA GeForce RTX 4080 SUPER", GpuVendor::Nvidia, Some("8.9"))]);
-        assert_eq!(support(&rtx4080), Support { supported: true, reason: None });
+        if windows {
+            assert_eq!(support(&rtx4080), Support { supported: true, reason: None });
+        } else {
+            assert_eq!(support(&rtx4080), Support { supported: false, reason: Some("unsupported_os") });
+        }
         let rtx5070 = hw(vec![gpu("NVIDIA GeForce RTX 5070 Ti", GpuVendor::Nvidia, Some("12.0"))]);
-        assert!(support(&rtx5070).supported);
+        assert_eq!(support(&rtx5070).supported, windows, "RTX 50 is supported only on Windows x64");
         let rtx3090 = hw(vec![gpu("NVIDIA GeForce RTX 3090", GpuVendor::Nvidia, Some("8.6"))]);
         let old = support(&rtx3090);
         assert!(!old.supported);
-        if cfg!(all(windows, target_arch = "x86_64")) {
+        if windows {
             assert_eq!(old.reason, Some("unsupported_gpu"));
+        } else {
+            assert_eq!(old.reason, Some("unsupported_os"));
         }
+        let mixed = hw(vec![gpu("RTX 3090", GpuVendor::Nvidia, Some("8.6")), gpu("RTX 4080", GpuVendor::Nvidia, Some("8.9"))]);
+        assert!(!support(&mixed).supported, "the hybrid engine runs on GPU0, so a supported GPU1 does not count");
         let amd = hw(vec![gpu("AMD Radeon RX 7900 XTX", GpuVendor::Amd, None)]);
         assert!(!support(&amd).supported);
         let none = hw(vec![]);
         assert!(!support(&none).supported);
+    }
+
+    #[test]
+    fn non_windows_hosts_report_unsupported_os_for_good_hardware() {
+        if cfg!(all(windows, target_arch = "x86_64")) {
+            return;
+        }
+        let st = support(&hw(vec![gpu("RTX 4080", GpuVendor::Nvidia, Some("8.9"))]));
+        assert_eq!(st, Support { supported: false, reason: Some("unsupported_os") });
     }
 
     #[test]
@@ -781,9 +803,15 @@ mod tests {
         let lib = Library::new(t.path().join("lib"));
         let st = status(&lib, &hw(vec![gpu("RTX 4080", GpuVendor::Nvidia, Some("8.9"))]));
         assert!(!st.installed);
-        assert_eq!(st.state, "not_installed");
+        if cfg!(all(windows, target_arch = "x86_64")) {
+            assert_eq!(st.state, "not_installed");
+            assert_eq!(st.download_bytes, ASSET_SIZE);
+        } else {
+            assert_eq!(st.state, "unsupported");
+            assert_eq!(st.reason, Some("unsupported_os"));
+            assert_eq!(st.download_bytes, 0);
+        }
         assert_eq!(st.pinned_version, "0.1.0");
-        assert_eq!(st.download_bytes, ASSET_SIZE);
         assert_eq!(st.asset.sha256, ASSET_SHA256);
         assert_eq!(st.component_dir, lib.root().join("components").join(COMPONENT_ID));
         assert_eq!(st.dir, st.component_dir.join(VERSION).join(WINDOWS_X64_PLATFORM));

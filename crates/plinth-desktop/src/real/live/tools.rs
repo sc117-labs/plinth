@@ -1110,9 +1110,31 @@ pub(super) fn pick_model_file(repo: &str, files: &[Value], quantization: Option<
             files
                 .iter()
                 .find(|f| {
-                    let quant = f["quant"].as_str().map(normalize_quant_label).unwrap_or_default();
-                    let name = f["name"].as_str().map(normalize_quant_label).unwrap_or_default();
-                    quant == want || (!want.is_empty() && name.contains(&want))
+                    match f["quant"].as_str().map(str::trim).filter(|q| !q.is_empty()) {
+                        Some(quant) => normalize_quant_label(quant) == want,
+                        None => {
+                            let name = f["name"].as_str().unwrap_or("");
+                            let tokens: Vec<String> = name
+                                .split(|c: char| !c.is_ascii_alphanumeric())
+                                .filter(|t| !t.is_empty())
+                                .map(|t| t.to_ascii_lowercase())
+                                .collect();
+                            // Only a token-boundary match counts: F16 must not match BF16.
+                            (0..tokens.len()).any(|i| {
+                                let mut acc = String::new();
+                                for token in &tokens[i..] {
+                                    acc.push_str(token);
+                                    if acc == want {
+                                        return true;
+                                    }
+                                    if acc.len() >= want.len() {
+                                        break;
+                                    }
+                                }
+                                false
+                            })
+                        }
+                    }
                 })
                 .and_then(pick)
                 .ok_or_else(|| format!("{repo} has no {q} version; refusing to download a different quantization"))

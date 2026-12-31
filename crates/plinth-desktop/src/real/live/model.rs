@@ -140,10 +140,26 @@ pub fn model_present_with(dir: &std::path::Path, main_file: &str) -> bool {
 /// Bytes still to fetch for a plan: files already complete in the model folder are skipped, and resumable `.part`
 /// state in the library's downloads folder is subtracted so a resumed download is not counted twice.
 pub fn remaining_bytes_for_plan(plan: &LiveModelPlan, dir: &std::path::Path, downloads_dir: &std::path::Path) -> u64 {
+    remaining_bytes_for_plan_with_store(plan, dir, downloads_dir, None)
+}
+
+/// The same estimate, but files already verified in the library's CAS (an earlier revision or a
+/// matching import) are reused by the downloader through links, so they need no new disk space.
+pub fn remaining_bytes_for_plan_with_store(
+    plan: &LiveModelPlan,
+    dir: &std::path::Path,
+    downloads_dir: &std::path::Path,
+    store: Option<&plinth_core::cas::Cas>,
+) -> u64 {
     let mut needed = 0u64;
     for (path, size, sha) in &plan.files {
         if std::fs::metadata(dir.join(path)).is_ok_and(|m| m.is_file() && m.len() == *size) {
             continue;
+        }
+        if let (Some(cas), Some(hash)) = (store, sha.as_deref()) {
+            if cas.has_blob(hash, *size) {
+                continue;
+            }
         }
         let (_, state_path) = plinth_runtime::download::state::part_paths(downloads_dir, &plan.repo, &plan.revision, path);
         let done = plinth_runtime::download::state::PartState::load(&state_path)
@@ -191,7 +207,8 @@ pub async fn download_live_model(app: Arc<App>, h: AppHandle, task: String, ctl:
         emit(&h, &task, "error", 0.0, json!({ "message": msg, "error": msg }));
         return Err(msg);
     }
-    let needed = remaining_bytes_for_plan(&plan, &dir, &downloads_dir);
+    let store = lib.open_cas().ok();
+    let needed = remaining_bytes_for_plan_with_store(&plan, &dir, &downloads_dir, store.as_ref());
     let free = match fs4::available_space(&downloads_dir) {
         Ok(n) => n,
         Err(e) => {
