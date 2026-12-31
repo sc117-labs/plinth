@@ -160,6 +160,10 @@ Resolution order at start (no guessing, no silent re-pointing):
 1. `Cas::open(<library>/store)` (`plinth-runtime/src/library.rs:222` `open_cas`, `plinth-core/src/cas/mod.rs:175`) —
    `has_blob(sha256, size_bytes)` and `blob_path(sha256)`. The store layout is
    `<library>/store/sha256/<first 2 hex>/<64 hex>` + `index.json` (`plinth-core/src/cas/mod.rs:1-12`).
+   `has_blob` is a size/index pre-check only: every CAS start reads the blob's **exact bytes** and hashes them
+   (`model_digest::verify_exact`, with progress events and cancellation) and requires the result to equal `sha256`.
+   A digest record is never accepted as proof for this step (see the paragraph below); a wrong-content blob,
+   including same-length corruption, is a structural mismatch, not a content-store hit.
 2. Otherwise the file at `<library>/models/<library_id>`, checked against the digest record
    (`<library>/derived/.model-digests.json`, `crates/plinth-engines/src/model_digest.rs:1-25`): a matching record, or
    one hashing pass (`model_digest::ensure`) must yield exactly `sha256`. A model imported from another volume is
@@ -168,6 +172,12 @@ Resolution order at start (no guessing, no silent re-pointing):
 3. If neither gives a file whose content is `sha256`: **structural block** `instance_model_mismatch` (§9), shown with
    the expected and the found digest. The instance is not started, nothing is rewritten, and the record is not
    "repaired" to the new file.
+
+The digest record is a cache for conversions/plans and the library-file path, not proof for the CAS step: a legacy
+entry can lack a file id and byte witness and match only path + size + mtime, and a modern witness samples only the
+first, middle and last 64 KiB, so a same-size edit in the unsampled middle of a large file with its mtime restored can
+still fit it. Therefore a CAS start always reads the whole blob (`ModelIdentity::hashed_now` is `true` for
+`ContentStore`), and the library-file path still answers from a matching record and hashes once when none fits.
 
 The one exception is a record with `model.sha256: null` (§6.2, `instance migrate --no-hash`): there is nothing to compare
 yet, so the first start hashes the file it resolves and writes that hash into the record. After that write the rule above
@@ -1317,7 +1327,7 @@ recommendation. None of them blocks writing the code for the parts that do not d
 in §0, the supervisor's states and cleanup protocol, `free_port` (including its own doc comment, "the port is only
 reserved until the caller binds it"), the gateway's routing/streaming/error paths and its
 management routes, `autoload`'s refusals and retry hint, `fit`'s warn-vs-refuse split, the per-model and per-library
-settings formats and their atomic-write patterns, the CAS layout and its `has_blob`/`blob_path` API, the digest record,
+settings formats and their atomic-write patterns, the CAS layout, its `has_blob`/`blob_path` pre-check and exact-bytes start verification, the digest record,
 the Job Object's kill-on-close, the CLI's exit-code table and JSON conventions, the existing `model_not_found` code
 (`msg.rs:195`, params `["id"]`, so adding `known` is a catalog change like any other), and the i18n catalog test that
 constrains new message codes.

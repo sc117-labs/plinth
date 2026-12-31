@@ -4,7 +4,7 @@
 mod tests;
 
 use std::{
-    fs, io::{self, Read}, path::{Path, PathBuf}, sync::atomic::{AtomicU64, Ordering},
+    collections::HashMap, fs, io::{self, Read}, path::{Path, PathBuf}, sync::atomic::{AtomicU64, Ordering},
 };
 
 use plinth_core::{
@@ -15,6 +15,7 @@ use plinth_core::{
 };
 use plinth_engines::{ninfer, qwen4, EngineId, HardwareFacts, SupportLevel};
 use plinth_hub::{probe::{is_commit, ProbeReport}, repo::RepoFile};
+use plinth_runtime::filelock::{FileIdentity, FileLock};
 use plinth_runtime::{digests, download::DownloadOutcome, library::{native_hub_manifest, MANIFEST_FILE}, Error, Library};
 use serde_json::{json, Value};
 
@@ -406,15 +407,21 @@ fn commit_set(lib: &Library, stage: &Path, dest: &Path, variant: &Variant, ctl: 
     check_cancelled(ctl)?;
     if !added.is_empty() { cas.add_refs(&variant.id, added.iter().copied())?; }
     let result = check_cancelled(ctl).and_then(|()| {
-        if repair { repair_set(&cas, dest, variant, ctl) } else { io_at(dest, fs::rename(stage, dest)) }
+        if repair {
+            repair_set(lib, &cas, dest, variant, &stamps, ctl)
+        } else {
+            io_at(dest, fs::rename(stage, dest))
+        }
     });
     if let Err(e) = result {
         if !added.is_empty() { cas.remove_refs(&variant.id, added)?; }
         return Err(e);
     }
-    for (f, stamp) in variant.files.iter().zip(stamps) {
-        if let Some(stamp) = stamp {
-            let _ = digests::record_at(lib.root(), &dest.join(&f.path), &f.sha256, digests::Origin::Download, stamp);
+    if !repair {
+        for (f, stamp) in variant.files.iter().zip(stamps) {
+            if let Some(stamp) = stamp {
+                let _ = digests::record_at(lib.root(), &dest.join(&f.path), &f.sha256, digests::Origin::Download, stamp);
+            }
         }
     }
     Ok(())
@@ -448,6 +455,33 @@ fn is_link(meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 
+#[cfg(test)]
+mod test_hooks {
+    use std::collections::HashMap;
+    use std::path::{Path, PathBuf};
+    use std::sync::Mutex;
+
+    type Hook = Box<dyn FnOnce() + Send + 'static>;
+    static BEFORE_DIGEST: Mutex<Option<HashMap<PathBuf, Hook>>> = Mutex::new(None);
+
+    /// Test-only pause point right after all replacements are in place and before digest records are written,
+    /// while the transaction still holds every member's maintenance lock.
+    pub(super) fn before_digest(dir: &Path, hook: impl FnOnce() + Send + 'static) {
+        let mut slot = BEFORE_DIGEST.lock().unwrap_or_else(|p| p.into_inner());
+        slot.get_or_insert_with(HashMap::new).insert(dir.to_path_buf(), Box::new(hook));
+    }
+
+    pub(super) fn run_before_digest(dir: &Path) {
+        let hook = {
+            let mut slot = BEFORE_DIGEST.lock().unwrap_or_else(|p| p.into_inner());
+            slot.as_mut().and_then(|hooks| hooks.remove(dir))
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+}
+
 static REPAIR_SEQ: AtomicU64 = AtomicU64::new(0);
 
 fn repair_side_path(dest: &Path, kind: &str) -> PathBuf {
@@ -461,62 +495,68 @@ fn repair_side_path(dest: &Path, kind: &str) -> PathBuf {
     }
 }
 
-/// A regular file that was put back by `repair_set`, kept until the whole repair succeeds so a failure
-/// can restore the exact previous file and inode instead of deleting or silently moving it.
+/// Every file identity the repair transaction holds exclusive (maintenance) across all replacements,
+/// created members and digest records. A start's shared lock is refused for these identities until
+/// the whole set and its records are finished (success) or rolled back (failure).
+#[derive(Default)]
+struct HeldLocks {
+    locks: HashMap<FileIdentity, FileLock>,
+}
+
+impl HeldLocks {
+    fn identity(path: &Path) -> plinth_runtime::Result<FileIdentity> {
+        plinth_runtime::filelock::identity_of(path)
+            .map_err(|e| Error::InvalidRequest(format!("{} could not be locked safely: {e}", path.display())))
+    }
+
+    fn hold(&mut self, path: &Path) -> plinth_runtime::Result<FileIdentity> {
+        let before = Self::identity(path)?;
+        if let Some(_held) = self.locks.get(&before) {
+            // Already exclusively locked by this transaction (two members sharing an inode/blob).
+        } else {
+            let lock = plinth_runtime::filelock::maintenance_lock(path).map_err(|e| {
+                Error::InvalidRequest(format!("{} could not be locked for repair: {e}", path.display()))
+            })?;
+            if lock.identity() != before {
+                return Err(Error::InvalidRequest(format!("{} changed while it was being locked", path.display())));
+            }
+            self.locks.insert(before, lock);
+        }
+        if Self::identity(path)? != before {
+            return Err(Error::InvalidRequest(format!("{} changed while its repair was being prepared", path.display())));
+        }
+        Ok(before)
+    }
+}
+
+/// A regular file that was put back by `repair_set`, kept until the whole repair (including digest records)
+/// succeeds so a failure can restore the exact previous file and inode instead of deleting or moving user data.
 struct Replaced {
     dest: PathBuf,
     backup: PathBuf,
+    old_identity: FileIdentity,
+    new_identity: FileIdentity,
 }
 
-/// Replace an existing, wrong-content (or stale-inode) alias with a hardlink to the verified CAS blob.
-/// The new link is prepared beside the entry and moved into place under the model-file lock protocol;
-/// the old file is kept as a same-directory hardlink backup until the caller commits or rolls back.
-fn replace_alias(cas: &Cas, dest_file: &Path, sha256: &str, ctl: &TaskCtl) -> plinth_runtime::Result<Replaced> {
-    check_cancelled(ctl)?;
-    let old = match plinth_runtime::filelock::maintenance_lock(dest_file) {
-        Ok(lock) => lock,
-        Err(e) => return Err(Error::InvalidRequest(format!("{} could not be replaced safely: {e}", dest_file.display()))),
-    };
-    let tmp = repair_side_path(dest_file, "new");
-    let linked = match cas.materialize(sha256, &tmp, CopyPolicy::forbid()) {
-        Ok(linked) => linked,
-        Err(e) => {
-            drop(old);
-            let _ = fs::remove_file(&tmp);
-            return Err(e.into());
-        }
-    };
-    if linked.placement != Placement::Hardlinked {
-        drop(old);
-        let _ = fs::remove_file(&tmp);
-        return Err(Error::InvalidRequest(format!("{} could not be prepared for replacement", dest_file.display())));
-    }
-    let backup = repair_side_path(dest_file, "old");
-    if let Err(source) = fs::hard_link(dest_file, &backup) {
-        drop(old);
-        let _ = fs::remove_file(&tmp);
-        return Err(Error::Io { path: backup, source });
-    }
-    match plinth_runtime::filelock::replace_locked(dest_file, &tmp, &old) {
-        Ok(new_lock) => {
-            drop(new_lock);
-            drop(old);
-            Ok(Replaced { dest: dest_file.to_path_buf(), backup })
-        }
-        Err(e) => {
-            drop(old);
-            let _ = fs::remove_file(&tmp);
-            let _ = fs::remove_file(&backup);
-            Err(Error::InvalidRequest(format!("{} could not be replaced safely: {e}", dest_file.display())))
-        }
-    }
+struct Created {
+    path: PathBuf,
+    identity: FileIdentity,
 }
 
-fn repair_set(cas: &Cas, dest: &Path, variant: &Variant, ctl: &TaskCtl) -> plinth_runtime::Result<()> {
-    let mut links = Vec::new();
+fn repair_set(
+    lib: &Library,
+    cas: &Cas,
+    dest: &Path,
+    variant: &Variant,
+    stamps: &[Option<(u64, i64)>],
+    ctl: &TaskCtl,
+) -> plinth_runtime::Result<()> {
+    let mut held = HeldLocks::default();
+    let mut created: Vec<Created> = Vec::new();
     let mut replacements: Vec<Replaced> = Vec::new();
-    let mut dirs = Vec::new();
-    let result = (|| {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut locked_paths: HashMap<PathBuf, FileIdentity> = HashMap::new();
+    let result = (|| -> plinth_runtime::Result<()> {
         for f in &variant.files {
             check_cancelled(ctl)?;
             let path = Path::new(&f.path);
@@ -526,53 +566,185 @@ fn repair_set(cas: &Cas, dest: &Path, variant: &Variant, ctl: &TaskCtl) -> plint
                 if ensure_directory(&parent)? { dirs.push(parent.clone()); }
             }
             let dest_file = dest.join(path);
-            match fs::symlink_metadata(&dest_file) {
-                Ok(meta) if meta.is_file() && !is_link(&meta) && meta.len() == f.size => {}
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            let existing = match fs::symlink_metadata(&dest_file) {
+                Ok(meta) if meta.is_file() && !is_link(&meta) && meta.len() == f.size => true,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => false,
                 _ => return Err(Error::InvalidRequest(format!("{} is not a regular model file of the expected size", dest_file.display()))),
-            }
-            match cas.materialize(&f.sha256, &dest_file, CopyPolicy::forbid()) {
-                Ok(linked) if linked.placement == Placement::Hardlinked => links.push(dest_file),
-                Ok(_) => {}
-                Err(plinth_core::Error::DestinationExists { .. }) => {
-                    // A regular file of the right length with other content (or no longer the CAS blob's inode)
-                    // is a corrupt/stale alias: replace it with the verified blob, preserving the old file until
-                    // every member of the set has been repaired.
-                    let regular = fs::symlink_metadata(&dest_file).is_ok_and(|m| m.is_file() && !is_link(&m) && m.len() == f.size);
-                    if !regular {
-                        return Err(Error::InvalidRequest(format!("{} is not a regular model file of the expected size", dest_file.display())));
-                    }
-                    replacements.push(replace_alias(cas, &dest_file, &f.sha256, ctl)?);
+            };
+            if existing {
+                let old_identity = held.hold(&dest_file)?;
+                // A replacement before our lock was taken is noticed here, before anything is changed.
+                if !fs::symlink_metadata(&dest_file).is_ok_and(|m| m.is_file() && !is_link(&m) && m.len() == f.size) {
+                    return Err(Error::InvalidRequest(format!("{} is not a regular model file of the expected size", dest_file.display())));
                 }
-                Err(e) => return Err(e.into()),
+                let blob = cas.blob_path(&f.sha256)?;
+                // Verify the blob's exact bytes once for this member while the whole set is locked.
+                cas.verify_blob(&f.sha256)?;
+                let blob_identity = HeldLocks::identity(&blob)?;
+                if old_identity == blob_identity {
+                    // The installed hardlink already is the verified blob.
+                    locked_paths.insert(dest_file, old_identity);
+                } else {
+                    // A regular file of the right length with other content or another inode (or a stale alias):
+                    // replace it with the verified blob, preserving the old file until every member and its
+                    // digest record are done.
+                    let tmp = repair_side_path(&dest_file, "new");
+                    if let Err(source) = fs::hard_link(&blob, &tmp) {
+                        let _ = fs::remove_file(&tmp);
+                        return Err(Error::Io { path: tmp, source });
+                    }
+                    let new_identity = match held.hold(&tmp) {
+                        Ok(identity) => identity,
+                        Err(e) => {
+                            let _ = fs::remove_file(&tmp);
+                            return Err(e);
+                        }
+                    };
+                    let backup = repair_side_path(&dest_file, "old");
+                    if let Err(source) = fs::hard_link(&dest_file, &backup) {
+                        let _ = fs::remove_file(&tmp);
+                        return Err(Error::Io { path: backup, source });
+                    }
+                    // Check the exact identities immediately before the atomic swap. If any entry changed,
+                    // remove only our side links and replace nothing.
+                    if HeldLocks::identity(&dest_file)? != old_identity
+                        || HeldLocks::identity(&backup)? != old_identity
+                        || HeldLocks::identity(&tmp)? != new_identity
+                    {
+                        let _ = fs::remove_file(&tmp);
+                        let _ = fs::remove_file(&backup);
+                        return Err(Error::InvalidRequest(format!("{} changed while its repair was being prepared; nothing was replaced", dest_file.display())));
+                    }
+                    if let Err(e) = plinth_runtime::filelock::replace_file(&tmp, &dest_file) {
+                        let _ = fs::remove_file(&tmp);
+                        let _ = fs::remove_file(&backup);
+                        return Err(Error::InvalidRequest(format!("{} could not be replaced safely: {e}", dest_file.display())));
+                    }
+                    let replaced = Replaced {
+                        dest: dest_file.clone(),
+                        backup,
+                        old_identity,
+                        new_identity,
+                    };
+                    let after = HeldLocks::identity(&dest_file)?;
+                    replacements.push(replaced);
+                    if after != new_identity {
+                        return Err(Error::InvalidRequest(format!("{} changed while it was being replaced", dest_file.display())));
+                    }
+                    locked_paths.insert(dest_file, new_identity);
+                }
+            } else {
+                // Missing member: prepare a hardlink beside the entry, lock its new identity before it becomes
+                // visible, then publish it without replacing anything.
+                let blob = cas.blob_path(&f.sha256)?;
+                cas.verify_blob(&f.sha256)?;
+                let tmp = repair_side_path(&dest_file, "new");
+                if let Err(source) = fs::hard_link(&blob, &tmp) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(Error::Io { path: tmp, source });
+                }
+                let new_identity = match held.hold(&tmp) {
+                    Ok(identity) => identity,
+                    Err(e) => {
+                        let _ = fs::remove_file(&tmp);
+                        return Err(e);
+                    }
+                };
+                if fs::symlink_metadata(&dest_file).is_ok() {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(Error::InvalidRequest(format!("{} appeared while repair was preparing it", dest_file.display())));
+                }
+                if let Err(source) = fs::hard_link(&tmp, &dest_file) {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(Error::Io { path: dest_file, source });
+                }
+                let _ = fs::remove_file(&tmp);
+                if HeldLocks::identity(&dest_file)? != new_identity {
+                    return Err(Error::InvalidRequest(format!("{} changed while it was being repaired", dest_file.display())));
+                }
+                created.push(Created { path: dest_file.clone(), identity: new_identity });
+                locked_paths.insert(dest_file, new_identity);
+            }
+        }
+        #[cfg(test)]
+        test_hooks::run_before_digest(dest);
+        // Keep every member (old and new identities) exclusively locked while the verified digest records are
+        // written. A start trying to take a shared lock on any member is refused until this transaction ends.
+        for (f, stamp) in variant.files.iter().zip(stamps) {
+            let Some(stamp) = stamp else { continue };
+            let path = dest.join(&f.path);
+            if HeldLocks::identity(&path).ok() != locked_paths.get(&path).copied() {
+                return Err(Error::InvalidRequest(format!("{} changed before its digest could be recorded", path.display())));
+            }
+            digests::record_at(lib.root(), &path, &f.sha256, digests::Origin::Download, *stamp).map_err(|e| {
+                Error::InvalidRequest(format!("{} could not record its verified digest: {e}", path.display()))
+            })?;
+        }
+        // Nothing may swap a member after its digest record and before commit; otherwise a backup could be
+        // deleted while a foreign file sits at the member path. Still under the maintenance locks here.
+        for (path, expected) in &locked_paths {
+            if HeldLocks::identity(path).ok() != Some(*expected) {
+                return Err(Error::InvalidRequest(format!("{} changed before the repair was committed", path.display())));
             }
         }
         Ok(())
     })();
     if let Err(e) = result {
         // Try every rollback step even if Windows holds one of the new entries open. Restore replaced
-        // members first under the same lock protocol (the old hardlink backup is moved back, not deleted).
+        // members first, but only when the paths still name exactly the identities this transaction
+        // installed/stored; never overwrite a foreign replacement, and keep the old file at its backup path.
         let mut rollback_error: Option<plinth_runtime::Error> = None;
         for r in replacements.into_iter().rev() {
-            if let Err(err) = plinth_runtime::filelock::replace_entry(&r.dest, &r.backup).map(|lock| drop(lock)) {
-                if rollback_error.is_none() {
+            let dest_id = HeldLocks::identity(&r.dest).ok();
+            let backup_id = HeldLocks::identity(&r.backup).ok();
+            if dest_id == Some(r.new_identity) && backup_id == Some(r.old_identity) {
+                if let Err(err) = plinth_runtime::filelock::replace_file(&r.backup, &r.dest) {
+                    if rollback_error.is_none() {
+                        rollback_error = Some(Error::InvalidRequest(format!(
+                            "{} could not be restored after a failed native-pack repair; the previous file is kept at {}: {err}",
+                            r.dest.display(), r.backup.display()
+                        )));
+                    }
+                } else if HeldLocks::identity(&r.dest).ok() != Some(r.old_identity) && rollback_error.is_none() {
                     rollback_error = Some(Error::InvalidRequest(format!(
-                        "{} could not be restored after a failed native-pack repair; the previous file is kept at {}: {err}",
+                        "{} changed during rollback; the previous file is kept at {}",
                         r.dest.display(), r.backup.display()
                     )));
                 }
+            } else if rollback_error.is_none() {
+                rollback_error = Some(Error::InvalidRequest(format!(
+                    "{} was replaced again before rollback; it was left in place and the previous file is kept at {}",
+                    r.dest.display(), r.backup.display()
+                )));
             }
         }
-        for path in links.iter().rev() {
-            if let Err(err) = io_at(path, fs::remove_file(path)) { rollback_error.get_or_insert(err); }
+        for c in created.into_iter().rev() {
+            match HeldLocks::identity(&c.path).ok() {
+                Some(identity) if identity == c.identity => {
+                    if let Err(err) = io_at(&c.path, fs::remove_file(&c.path)) {
+                        rollback_error.get_or_insert(err);
+                    }
+                }
+                None => {}
+                Some(_) if rollback_error.is_none() => {
+                    rollback_error = Some(Error::InvalidRequest(format!("{} changed before rollback; it was left in place", c.path.display())));
+                }
+                Some(_) => {}
+            }
         }
         for path in dirs.iter().rev() {
             if let Err(err) = io_at(path, fs::remove_dir(path)) { rollback_error.get_or_insert(err); }
         }
+        drop(held);
         return Err(rollback_error.unwrap_or(e));
     }
+    // Success: remove only backups that still name the old identity; a foreign replacement at the backup
+    // path is left untouched. Locks drop after both cleanup and digest records are done.
     for r in replacements {
-        let _ = fs::remove_file(&r.backup);
+        if HeldLocks::identity(&r.backup).ok() == Some(r.old_identity) {
+            let _ = fs::remove_file(&r.backup);
+        }
     }
+    drop(held);
     Ok(())
 }

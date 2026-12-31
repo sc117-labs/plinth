@@ -23,6 +23,10 @@
 //! Who writes it: the importer and the downloader of this crate (they hash every file they bring in), and the engines'
 //! `model_digest` when it streams a file itself. A `plinth.manifest.json` that sits next to a file is not a record: it says
 //! what a folder was meant to contain, not which version of the file was hashed, so it never stands in for hashing.
+//!
+//! The instance CAS start never uses this record as proof of content (`docs/instances-v1.md` §1.3): it reads and
+//! hashes every byte on each start. The cache can match a legacy entry without a file id/witness by path, size and
+//! time alone, and the witness samples only three 64 KiB regions of a large file.
 
 use std::collections::BTreeMap;
 use std::fs::File;
