@@ -1072,12 +1072,16 @@ export async function render() {
   };
   drawShell(root, status);
   refresh(root);
+  // A listener left behind would handle the next visit's events too and play each reply twice.
+  const offs = [];
+  const release = () => { for (const off of offs.splice(0)) { try { off?.(); } catch { /* detached */ } } };
   try {
-    const off1 = await listen('live://event', onLiveEvent);
-    const off2 = await listen('task://progress', onTaskProgress);
-    if (!live || mine !== generation) { off1?.(); off2?.(); return; }
-    live.unlisteners.push(off1, off2);
+    offs.push(await listen('live://event', onLiveEvent));
+    offs.push(await listen('task://progress', onTaskProgress));
+    if (!live || mine !== generation) { release(); return; }
+    live.unlisteners.push(...offs);
   } catch (e) {
+    release();
     // Without these events the page can never leave "connecting": say so instead of hiding it.
     if (!live || mine !== generation) return;
     live.state.status = 'error';
