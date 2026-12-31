@@ -92,12 +92,16 @@ export class LiveCapture {
   constructor({
     onUnit,
     onError = () => {},
+    onVideoEnded = () => {},
     mediaDevices = null,
     createAudioContext = null,
     createElement = null,
   } = {}) {
     this.onUnit = onUnit;
     this.onError = onError;
+    this.onVideoEnded = onVideoEnded;
+    /** Bumped by every video switch so a slow permission answer cannot override a newer choice. */
+    this.videoTicket = 0;
     this.mediaDevices = mediaDevices;
     this.createAudioContext = createAudioContext;
     this.createElement = createElement;
@@ -144,32 +148,13 @@ export class LiveCapture {
       this.micStream = mic;
       this.deviceLabel = mic.getAudioTracks?.()[0]?.label || '';
       this.micReady = true;
-      this.videoMode = mode;
       let videoStream = null;
-      if (mode === 'camera') {
-        const cam = await md.getUserMedia({ audio: false, video: { width: { ideal: 640 }, height: { ideal: 360 } } });
+      if (mode !== 'none') {
+        videoStream = await this.openVideo(md, mode);
         if (stale()) {
-          stopTracks(cam);
+          stopTracks(videoStream);
           return false;
         }
-        videoStream = cam;
-        this.streams.push(cam);
-      } else if (mode === 'screen') {
-        if (!md.getDisplayMedia) throw new Error('screen capture unavailable');
-        const screen = await md.getDisplayMedia({ audio: false, video: true });
-        if (stale()) {
-          stopTracks(screen);
-          return false;
-        }
-        videoStream = screen;
-        this.streams.push(screen);
-        // The browser's own "Stop sharing" button ends a screen track: end the whole Live session,
-        // but only while this capture generation is still the current one.
-        screen.getVideoTracks?.()[0]?.addEventListener?.('ended', () => {
-          if (this.generation === gen && this.active) {
-            this.onError(Object.assign(new Error('screen share ended'), { code: 'screen_ended' }));
-          }
-        });
       }
       if (stale()) {
         stopTracks(mic);
@@ -177,7 +162,7 @@ export class LiveCapture {
         return false;
       }
       this.setupAudio(mic);
-      if (videoStream) this.setupVideo(videoStream);
+      if (videoStream) this.attachVideo(mode, videoStream);
       this.active = true;
       this.starting = false;
       return true;
@@ -192,6 +177,60 @@ export class LiveCapture {
       this.stop();
       throw error;
     }
+  }
+
+  openVideo(md, mode) {
+    if (mode === 'camera') return md.getUserMedia({ audio: false, video: { width: { ideal: 640 }, height: { ideal: 360 } } });
+    if (!md.getDisplayMedia) throw new Error('screen capture unavailable');
+    return md.getDisplayMedia({ audio: false, video: true });
+  }
+
+  attachVideo(mode, stream) {
+    this.streams.push(stream);
+    this.videoMode = mode;
+    this.setupVideo(stream);
+    // The system's own "Stop sharing" (or an unplugged camera) turns the picture off; the call goes on.
+    stream.getVideoTracks?.()[0]?.addEventListener?.('ended', () => {
+      if (this.videoStream !== stream) return;
+      this.releaseVideo();
+      this.onVideoEnded();
+    });
+  }
+
+  /** Switches the picture during a call. The microphone and its one-second timeline are not touched. */
+  async setVideo(mode) {
+    if (!this.active) return false;
+    const next = ['camera', 'screen'].includes(mode) ? mode : 'none';
+    const ticket = ++this.videoTicket;
+    if (next === 'none') {
+      this.releaseVideo();
+      return true;
+    }
+    const gen = this.generation;
+    const md = this.mediaDevices || globalThis.navigator?.mediaDevices;
+    const stream = await this.openVideo(md, next);
+    if (gen !== this.generation || ticket !== this.videoTicket) {
+      stopTracks(stream);
+      return false;
+    }
+    this.releaseVideo();
+    this.attachVideo(next, stream);
+    return true;
+  }
+
+  releaseVideo() {
+    const stream = this.videoStream;
+    if (stream) {
+      stopTracks(stream);
+      this.streams = this.streams.filter((s) => s !== stream);
+    }
+    if (this.videoEl) {
+      try { this.videoEl.srcObject = null; this.videoEl.remove?.(); } catch { /* detached */ }
+    }
+    this.videoEl = null;
+    this.videoStream = null;
+    this.canvas = null;
+    this.videoMode = 'none';
   }
 
   setupAudio(stream) {
@@ -284,6 +323,8 @@ export class LiveCapture {
     this.active = false;
     this.starting = false;
     this.micReady = false;
+    this.videoTicket += 1;
+    this.releaseVideo();
     const streams = this.streams;
     this.streams = [];
     for (const stream of streams) stopTracks(stream);
@@ -296,13 +337,6 @@ export class LiveCapture {
       try { const p = this.audioContext.close?.(); p?.catch?.(() => {}); } catch { /* already closed */ }
     }
     this.audioContext = null;
-    if (this.videoEl) {
-      try { this.videoEl.srcObject = null; this.videoEl.remove?.(); } catch { /* detached */ }
-    }
-    this.videoEl = null;
-    this.videoStream = null;
-    this.canvas = null;
-    this.videoMode = 'none';
     this.micStream = null;
     this.analyser = null;
     this.muted = false;

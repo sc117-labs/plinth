@@ -1,35 +1,23 @@
 // Plinth Live (MiniCPM-o 5.5 local pilot) screen, laid out as a voice call: one room, a voice orb that
 // follows the microphone or the reply, live captions and a dock of round controls. Engine paths, start
-// parameters, the transcript and tool results sit in side sheets. The page never opens a WebSocket itself:
-// it sends one 16 kHz float32 unit (and optional JPEG frame) per IPC call, receives `live://event`, plays
-// the returned 24 kHz PCM in memory, and asks for an explicit screen click before any write tool runs.
+// parameters, the transcript and tool results sit in side sheets. The call itself lives in ../live/call.js,
+// so leaving this page keeps it going; the top-bar pill shows it elsewhere. Write tools need a click.
 import { $, esc, ico, toast, openDlg, closeDlg, applyVars } from '../util.js';
-import { api, listen } from '../api.js';
+import { api } from '../api.js';
 import { t, ta, raw, msgText } from '../i18n.js';
-import {
-  initialState,
-  reduceLiveEvent,
-  noteAudioUnitSent,
-  liveStats,
-  formatFigure,
-  float32FromBase64,
-  float32ToBase64,
-  rms,
-} from '../live/protocol.js';
-import { createLivePlayback } from '../live/playback.js';
-import { LiveCapture } from '../live/capture.js';
+import { liveStats, formatFigure, captionText } from '../live/protocol.js';
+import * as session from '../live/call.js';
 
+const { call } = session;
 const el = () => $('[data-view=live]');
-const SPEECH_RMS = 0.018;
-const BARGE_RMS = 0.045;
 /** The orb calls it speech above this analyser level; quieter is room noise. */
 const HEARING_RMS = 0.02;
 /** Silence this long after listening starts, with nothing heard at all, points at the microphone. */
 const SILENT_HINT_MS = 8000;
-const MIC_PREF = 'plinth.live.mic';
 
 let generation = 0;
-let live = null;
+/** What only the page on screen needs; null while another page is shown. */
+let view = null;
 
 function toolName(name) {
   switch (name) {
@@ -57,17 +45,6 @@ function giB(bytes) {
   return Number.isFinite(n) && n > 0 ? (n / 1073741824).toFixed(1) : '—';
 }
 
-function readMicPref() {
-  try { return globalThis.localStorage?.getItem(MIC_PREF) || ''; } catch { return ''; }
-}
-
-function writeMicPref(id) {
-  try {
-    if (id) globalThis.localStorage?.setItem(MIC_PREF, id);
-    else globalThis.localStorage?.removeItem(MIC_PREF);
-  } catch { /* private storage */ }
-}
-
 function statusKey(state) {
   if (state.renewing) return 'live.status_renewing';
   if (state.status === 'idle') return 'live.orb_idle';
@@ -80,34 +57,20 @@ function statusKey(state) {
   return 'live.orb_idle';
 }
 
-function activeNow() {
-  return !!live && ['starting', 'listening', 'stopping'].includes(live.state.status);
-}
-
-/** Stop is available while a session exists or an engine was requested; a server-side close or renewal
- *  failure keeps the engine alive and rejects nothing automatically, so the person can still stop it or
- *  leaving the page stops it. */
-function stopAvailable() {
-  return !!live && (activeNow() || !!live.starting || !!live.state.session || !!live.activeRequest || !!live.engineHeld || !!live.statusInfo?.engine?.running);
-}
-
-function cleanup(sendStop = false) {
+function leaveView() {
   generation += 1;
-  const old = live;
-  live = null;
+  const old = view;
+  view = null;
   if (!old) return;
   if (old.raf) globalThis.cancelAnimationFrame?.(old.raf);
-  for (const off of old.unlisteners) { try { off?.(); } catch { /* detached */ } }
-  try { old.capture?.stop(); } catch { /* already stopped */ }
-  try { old.playback?.destroy(); } catch { /* already closed */ }
-  if (sendStop && (old.activeRequest || old.engineHeld || old.statusInfo?.engine?.running)) {
-    try { api.liveStop().catch(() => {}); } catch { /* best effort */ }
-  }
+  old.off?.();
 }
 
+/** Leaving the page does not end the call: only End, or hiding the window, does. */
 export function destroy() {
-  cleanup(true);
+  leaveView();
   el()?.replaceChildren();
+  paintPill();
 }
 
 function engineKindText(kind) {
@@ -129,13 +92,13 @@ function modelFileOf(path) {
 }
 
 function refreshEngineInUse(root) {
-  if (!root || !live) return;
-  const status = live.statusInfo || {};
-  const session = live.state?.session;
-  const kind = session?.kind || status.engine?.kind || status.engine?.component?.kind || 'llama_cpp';
+  if (!root || !view) return;
+  const status = call.statusInfo || {};
+  const running = call.state.session;
+  const kind = running?.kind || status.engine?.kind || status.engine?.component?.kind || 'llama_cpp';
   const engineEl = $('#live-engine-in-use', root);
   if (engineEl) engineEl.textContent = engineKindText(kind);
-  const configuredModel = session?.model || status.engine?.model || status.model?.model_file || '';
+  const configuredModel = running?.model || status.engine?.model || status.model?.model_file || '';
   const fileEl = $('#live-model-in-use', root);
   if (fileEl) {
     const file = modelFileOf(configuredModel) || status.model?.file || '';
@@ -344,7 +307,7 @@ function errorText(state) {
   let detail = '';
   if (state.error?.code && state.error.params) detail = msgText(state.error);
   else if (state.error?.detail) detail = String(state.error.detail);
-  if (live?.lastError) detail = live.lastError;
+  if (call.lastError) detail = call.lastError;
   return detail;
 }
 
@@ -352,6 +315,15 @@ function errorBlockHtml(state) {
   const detail = errorText(state);
   if (!detail) return '';
   return `<div class="err-block" role="alert">${ico('error')}<div class="grow"><p class="t-meta">${esc(t('live.error', { detail }))}</p></div></div>`;
+}
+
+function breakdownHtml(b) {
+  if (!b) return '';
+  const parts = [['live.size_model', b.model_bytes], ['live.size_projector', b.projector_bytes], ['live.size_engine', b.engine_bytes]]
+    .filter(([, bytes]) => Number(bytes) > 0)
+    .map(([key, bytes]) => `<span>${esc(t(key))} <strong>${esc(sizeText(bytes))}</strong></span>`)
+    .join('');
+  return parts ? `<div class="live-confirm-parts"><span>${esc(t('live.size_parts'))}</span>${parts}</div>` : '';
 }
 
 function confirmCardHtml(card) {
@@ -369,7 +341,8 @@ function confirmCardHtml(card) {
     body = t('live.confirm_download_body', { repo: model.repo || '', file: model.file || '', size: raw(sizeText(model.bytes)) });
     rows = `<span>${esc(t('live.confirm_size'))} <strong>${esc(sizeText(model.bytes))}</strong></span>`
       + (card.free_bytes != null ? `<span>${esc(t('live.confirm_free'))} <strong>${esc(sizeText(card.free_bytes))}</strong></span>` : '')
-      + (card.target_path ? `<span>${esc(t('live.confirm_target'))} <strong>${esc(String(card.target_path))}</strong></span>` : '');
+      + (card.target_path ? `<span>${esc(t('live.confirm_target'))} <strong>${esc(String(card.target_path))}</strong></span>` : '')
+      + breakdownHtml(card.breakdown);
     okLabel = t('live.confirm_download_ok');
   } else if (kind === 'start_engine') {
     const fit = card.fit || {};
@@ -448,16 +421,16 @@ function setText(node, text) {
 }
 
 function captionHtml(state) {
-  const current = state.currentText.trim();
+  const current = captionText(state.currentText.trim());
   if (current) return `<p class="live-subtitle-text">${esc(current)}<span class="caret" aria-hidden="true"></span></p>`;
   const last = state.transcript.at(-1);
-  if (last && last.text && !last.confirmExpired) return `<p class="live-subtitle-text is-past">${esc(last.text)}</p>`;
+  if (last && last.text && !last.confirmExpired) return `<p class="live-subtitle-text is-past">${esc(captionText(last.text))}</p>`;
   return '';
 }
 
 function refreshDynamic(root) {
-  if (!root || !live) return;
-  const state = live.state;
+  if (!root || !view) return;
+  const state = call.state;
   setHtml($('#live-error', root), errorBlockHtml(state));
   const noticeEl = $('#live-notice', root);
   if (noticeEl) {
@@ -508,7 +481,7 @@ function refreshDynamic(root) {
     setHtml(history, rows.length
       ? rows.slice(-12).map((x) => x.confirmExpired
         ? `<p class="live-history-row t-meta">${esc(t('live.confirm_expired_status'))}</p>`
-        : `<p class="live-history-row${x.interrupted ? ' interrupted' : ''}">${esc(x.text)}${x.interrupted ? ` <span class="t-meta">${esc(t('live.interrupted'))}</span>` : ''}</p>`).join('')
+        : `<p class="live-history-row${x.interrupted ? ' interrupted' : ''}">${esc(captionText(x.text))}${x.interrupted ? ` <span class="t-meta">${esc(t('live.interrupted'))}</span>` : ''}</p>`).join('')
       : `<p class="t-meta">${esc(t('live.no_transcript'))}</p>`);
   }
   const dl = Object.entries(state.downloadProgress || {});
@@ -534,18 +507,18 @@ function ready(status) {
 }
 
 function runningTool() {
-  return [...live.state.tools].reverse().find((tool) => tool.status === 'running' || tool.status === 'pending_result') || null;
+  return [...call.state.tools].reverse().find((tool) => tool.status === 'running' || tool.status === 'pending_result') || null;
 }
 
 /** What the orb shows: one of idle, connecting, listening, hearing, thinking, tool, speaking, muted, error. */
 function orbMode(now) {
-  const state = live.state;
+  const state = call.state;
   if (state.status === 'error') return 'error';
   if (state.renewing || state.status === 'starting' || state.status === 'stopping') return 'connecting';
   if (state.status !== 'listening') return 'idle';
-  if (live.playback?.playing) return 'speaking';
-  if (live.muted) return 'muted';
-  if (now - live.lastVoiceAt < 600) return 'hearing';
+  if (call.playback?.playing) return 'speaking';
+  if (call.muted) return 'muted';
+  if (now - view.lastVoiceAt < 600) return 'hearing';
   if (runningTool()) return 'tool';
   if (state.awaitingFirstAudio && state.lastSpeechSentAt != null && now - state.lastSpeechSentAt < 8000) return 'thinking';
   return 'listening';
@@ -557,39 +530,39 @@ function orbStatusText(mode) {
   if (mode === 'speaking') return t('live.status_speaking');
   if (mode === 'muted') return t('live.status_muted');
   if (mode === 'tool') return t('live.status_tool', { name: toolName(runningTool()?.name) });
-  return t(statusKey(live.state));
+  return t(statusKey(call.state));
 }
 
 function orbSubText(mode, now) {
-  const state = live.state;
+  const state = call.state;
   // The error block under the orb carries the reason; here only the way back.
   if (state.error) return t('live.hint_retry');
-  if (mode === 'idle') return ready(live.statusInfo) ? t('live.idle_ready') : t('live.idle_not_ready');
+  if (mode === 'idle') return ready(call.statusInfo) ? t('live.idle_ready') : t('live.idle_not_ready');
   if (mode === 'connecting') return state.status === 'stopping' ? '' : t('live.loading_hint');
   if (mode === 'muted') return t('live.hint_muted');
   if (mode === 'speaking') return t('live.hint_interrupt');
-  if (mode === 'listening' && !live.heardSound && live.listenSince && now - live.listenSince > SILENT_HINT_MS) {
-    return t('live.hint_silent', { name: live.capture?.deviceLabel || t('live.mic_default') });
+  if (mode === 'listening' && !call.heardSound && call.listenSince && now - call.listenSince > SILENT_HINT_MS) {
+    return t('live.hint_silent', { name: call.capture?.deviceLabel || t('live.mic_default') });
   }
   return mode === 'listening' ? t('live.hint_talk') : '';
 }
 
-/** The orb, its level and the two lines under it. Runs on every event and on every animation frame. */
+/** The orb, its level and the two lines under it. Runs on every change and on every animation frame. */
 function paintOrb(root) {
-  if (!root || !live) return;
+  if (!root || !view) return;
   const now = performance.now();
-  const speaking = !!live.playback?.playing;
-  const micLevel = live.capture?.level?.() || 0;
-  if (!speaking && micLevel > HEARING_RMS) live.lastVoiceAt = now;
-  if (micLevel > HEARING_RMS) live.heardSound = true;
+  const speaking = !!call.playback?.playing;
+  const micLevel = call.capture?.level?.() || 0;
+  if (!speaking && micLevel > HEARING_RMS) view.lastVoiceAt = now;
+  if (micLevel > HEARING_RMS) call.heardSound = true;
   const mode = orbMode(now);
-  const source = mode === 'speaking' ? (live.playback?.level?.() || 0) : (mode === 'muted' || mode === 'idle' || mode === 'error' ? 0 : micLevel);
-  live.lvl = Math.max(Math.min(1, source * 6), live.lvl * 0.86);
+  const source = mode === 'speaking' ? (call.playback?.level?.() || 0) : (mode === 'muted' || mode === 'idle' || mode === 'error' ? 0 : micLevel);
+  view.lvl = Math.max(Math.min(1, source * 6), view.lvl * 0.86);
   const stage = $('#live-stage', root);
   if (stage && stage.dataset.orb !== mode) stage.dataset.orb = mode;
   const orb = $('#live-orb', root);
   if (orb) {
-    orb.style.setProperty('--lvl', live.lvl < 0.005 ? '0' : live.lvl.toFixed(3));
+    orb.style.setProperty('--lvl', view.lvl < 0.005 ? '0' : view.lvl.toFixed(3));
     const label = mode === 'speaking' ? t('live.interrupt') : mode === 'idle' || mode === 'error' ? t('live.start') : orbStatusText(mode);
     if (orb.getAttribute('aria-label') !== label) orb.setAttribute('aria-label', label);
   }
@@ -599,14 +572,13 @@ function paintOrb(root) {
 }
 
 function ensureLoop() {
-  if (!live || live.raf || !activeNow() || typeof globalThis.requestAnimationFrame !== 'function') return;
-  const mine = live;
+  if (!view || view.raf || !session.isActive() || typeof globalThis.requestAnimationFrame !== 'function') return;
+  const mine = view;
   const tick = () => {
-    if (live !== mine) return;
+    if (view !== mine) return;
     mine.raf = 0;
-    const root = el();
-    paintOrb(root);
-    if (activeNow()) mine.raf = requestAnimationFrame(tick);
+    paintOrb(el());
+    if (session.isActive()) mine.raf = requestAnimationFrame(tick);
   };
   mine.raf = requestAnimationFrame(tick);
 }
@@ -614,9 +586,9 @@ function ensureLoop() {
 function refreshPreview(root) {
   const preview = $('#live-preview', root);
   const stage = $('#live-stage', root);
-  if (!preview || !live) return;
-  const stream = live.capture?.active ? live.capture.videoStream : null;
-  const mode = stream ? live.capture.videoMode : 'none';
+  if (!preview) return;
+  const stream = call.capture?.active ? call.capture.videoStream : null;
+  const mode = stream ? call.capture.videoMode : 'none';
   if (stage) stage.dataset.video = mode;
   if (preview.srcObject !== (stream || null)) {
     preview.srcObject = stream || null;
@@ -626,10 +598,10 @@ function refreshPreview(root) {
 }
 
 function refreshControls(root) {
-  if (!root || !live) return;
-  const state = live.state;
-  const active = activeNow();
-  const canStop = stopAvailable();
+  if (!root || !view) return;
+  const state = call.state;
+  const active = session.isActive();
+  const canStop = session.canStop();
   const stage = $('#live-stage', root);
   if (stage) {
     stage.dataset.active = active ? 'true' : 'false';
@@ -639,24 +611,21 @@ function refreshControls(root) {
   const badge = $('#live-badge', root);
   if (badge) badge.hidden = !active;
   const startBtn = $('#live-start-btn', root);
-  if (startBtn) startBtn.disabled = active || !!live.starting;
+  if (startBtn) startBtn.disabled = active || !!call.starting;
   const stopBtn = $('#live-stop-btn', root);
   if (stopBtn) stopBtn.disabled = !canStop || state.status === 'stopping';
   const interruptBtn = $('#live-interrupt-btn', root);
   if (interruptBtn) interruptBtn.disabled = !active;
   const micBtn = $('#live-mic-btn', root);
   if (micBtn) {
-    micBtn.setAttribute('aria-pressed', live.muted ? 'true' : 'false');
-    setHtml($('.live-dock-icon', micBtn), ico(live.muted ? 'mic-off' : 'mic'));
-    setText($('.live-dock-label', micBtn), t(live.muted ? 'live.unmute' : 'live.mute'));
+    micBtn.setAttribute('aria-pressed', call.muted ? 'true' : 'false');
+    setHtml($('.live-dock-icon', micBtn), ico(call.muted ? 'mic-off' : 'mic'));
+    setText($('.live-dock-label', micBtn), t(call.muted ? 'live.unmute' : 'live.mute'));
   }
-  const chosen = active || live.starting ? (live.capture?.videoMode || live.videoChoice) : live.videoChoice;
+  const chosen = session.videoMode();
   for (const id of ['#live-cam-btn', '#live-screen-btn']) {
     const btn = $(id, root);
-    if (!btn) continue;
-    btn.setAttribute('aria-pressed', chosen === btn.dataset.mode ? 'true' : 'false');
-    btn.disabled = active || !!live.starting;
-    btn.title = active ? t('live.video_locked') : '';
+    if (btn) btn.setAttribute('aria-pressed', chosen === btn.dataset.mode ? 'true' : 'false');
   }
   refreshPreview(root);
 }
@@ -669,6 +638,32 @@ function refresh(root) {
   ensureLoop();
 }
 
+/** The call shown in the top bar while another page is open. */
+function paintPill() {
+  const pill = $('#live-pill');
+  if (!pill) return;
+  const here = String(globalThis.location?.hash || '').startsWith('#/live');
+  const show = !here && session.canStop();
+  pill.hidden = !show;
+  if (!show) return;
+  const active = session.isActive();
+  const waiting = call.state.confirms.length > 0;
+  pill.dataset.state = waiting ? 'confirm' : call.muted ? 'muted' : active ? 'live' : 'held';
+  const key = waiting ? 'live.pill_confirm' : !active ? 'live.pill_held' : call.muted ? 'live.status_muted'
+    : call.playback?.playing ? 'live.status_speaking' : statusKey(call.state);
+  setText($('#live-pill-text'), t(key));
+  const mute = $('#live-pill-mute');
+  if (mute) {
+    mute.hidden = !active;
+    mute.setAttribute('aria-pressed', call.muted ? 'true' : 'false');
+    mute.setAttribute('aria-label', t(call.muted ? 'live.unmute' : 'live.mute'));
+    setHtml(mute, ico(call.muted ? 'mic-off' : 'mic', true));
+  }
+}
+
+session.subscribe(paintPill);
+globalThis.addEventListener?.('hashchange', paintPill);
+
 async function refreshDevices(root) {
   const select = $('#live-mic', root);
   const md = globalThis.navigator?.mediaDevices;
@@ -680,21 +675,13 @@ async function refreshDevices(root) {
     if (d.deviceId) options.push(`<option value="${esc(d.deviceId)}">${esc(d.label || t('live.mic_device_n', { n: raw(String(i + 1)) }))}</option>`);
   });
   select.innerHTML = options.join('');
-  select.value = devices.some((d) => d.deviceId === live?.micId) ? live.micId : '';
-}
-
-async function triggerBargeIn(root) {
-  if (!live) return;
-  try { live.playback?.clear(); } catch { /* already gone */ }
-  reduceLiveEvent(live.state, { type: 'live.barge_in' }, { now: performance.now() });
-  try { await api.liveBargeIn(); } catch { /* the next audio unit still reaches the engine */ }
-  refresh(root);
+  select.value = devices.some((d) => d.deviceId === call.micId) ? call.micId : '';
 }
 
 function collectParams(root) {
-  if (!live?.paramsDirty) return {};
+  if (!view?.paramsDirty) return {};
   const params = {};
-  if (live.statusInfo?.engine?.kind === 'hybrid') {
+  if (call.statusInfo?.engine?.kind === 'hybrid') {
     const maxVram = Number($('#live-p-max-vram', root)?.value);
     if (Number.isFinite(maxVram) && maxVram > 0) params.max_vram_mib = Math.max(2400, Math.trunc(maxVram));
     const ramExperts = Number($('#live-p-ram-experts', root)?.value);
@@ -718,175 +705,39 @@ function collectParams(root) {
 }
 
 async function startFlow(root) {
-  if (!live || live.starting || activeNow()) return;
-  live.starting = true;
-  live.lastError = null;
-  const token = ++live.token;
-  const videoMode = ['camera', 'screen'].includes(live.videoChoice) ? live.videoChoice : 'none';
-  const inputMode = videoMode === 'none' ? 'audio' : 'omni';
-  live.state = { ...initialState(), inputMode, status: 'starting' };
-  live.state.error = null;
-  live.muted = false;
-  live.heardSound = false;
-  live.listenSince = 0;
-  live.lastVoiceAt = -Infinity;
-  // Create and resume the output context inside the click, before any await can lose the gesture.
-  try { void live.playback?.prepare?.(); } catch { /* later play reports */ }
-  const capture = new LiveCapture({
-    onUnit: (unit) => { void onAudioUnit(unit, token); },
-    onError: (err) => {
-      if (!live || live.token !== token || live.capture !== capture) return;
-      live.lastError = String(err?.message || err);
-      live.state.error = { detail: live.lastError };
-      if (err?.code === 'screen_ended') void stopFlow(root);
-      refresh(root);
-    },
-  });
-  capture.deviceId = live.micId || null;
-  live.capture = capture;
-  refresh(root);
-  let captureStarted = false;
-  try {
-    captureStarted = await capture.start({ videoMode });
-  } catch (e) {
-    capture.stop();
-    if (live?.token === token && live.capture === capture) {
-      live.starting = false;
-      live.state.status = 'error';
-      live.lastError = null;
-      live.state.error = { code: videoMode === 'none' ? 'live_mic_failed' : 'live_video_failed', params: { detail: String(e?.message || e) } };
-      refresh(root);
-    }
-    return;
-  }
-  if (!live || live.token !== token || live.capture !== capture || captureStarted === false) { capture.stop(); return; }
-  live.activeRequest = true;
-  refresh(root);
-  try {
-    const started = await api.liveStart(inputMode, collectParams(root));
-    if (live && live.token === token) {
-      if (started && started.engine) {
-        live.statusInfo = started;
-        live.engineHeld = !!started.engine.running;
-      } else {
-        live.engineHeld = true;
-      }
-    }
-  } catch (e) {
-    if (!live || live.token !== token) { capture.stop(); return; }
-    live.starting = false;
-    live.activeRequest = false;
-    try { capture.stop(); } catch { /* already stopped */ }
-    live.state.status = 'error';
-    live.state.error = { code: e?.code || 'live_start_failed', params: e?.params || { detail: e?.message || String(e) } };
-    live.lastError = null;
-    refresh(root);
-    // A rejected start can be a validation error that happens before the old engine is stopped;
-    // ask the backend whether an owned engine is still holding VRAM so Stop/leave stay available.
-    try {
-      const st = await api.liveStatus();
-      if (live && live.token === token) {
-        live.statusInfo = st;
-        live.engineHeld = !!st?.engine?.running;
-        refresh(root);
-      }
-    } catch { /* keep the conservative engineHeld value */ }
-    return;
-  }
-  if (!live || live.token !== token) return;
-  live.starting = false;
-  if (live.state.status === 'starting' || live.state.status === 'idle') live.state.status = 'starting';
-  refresh(root);
+  await session.start({ params: collectParams(root) });
 }
 
-async function stopFlow(root) {
-  if (!live) return;
-  live.token += 1;
-  live.starting = false;
-  live.activeRequest = false;
-  const cap = live.capture;
-  live.capture = null;
-  try { cap?.stop(); } catch { /* already stopped */ }
-  try { live.playback?.clear(); } catch { /* already gone */ }
-  live.state.status = 'stopping';
-  live.state.confirms = [];
-  refresh(root);
-  let nextStatus = null;
-  try { nextStatus = await api.liveStop(); } catch (e) { live.lastError = e?.message || String(e); }
-  if (!live) return;
-  live.state = initialState();
-  live.muted = false;
-  if (nextStatus) {
-    live.statusInfo = nextStatus;
-    live.engineHeld = !!nextStatus?.engine?.running;
-  }
-  refresh(root);
-  if (nextStatus) {
-    drawShell(root, nextStatus);
+async function stopFlow() {
+  await session.stop();
+  const root = el();
+  if (view && root && call.statusInfo) {
+    drawShell(root, call.statusInfo);
     refresh(root);
   }
-}
-
-async function onAudioUnit(unit, token) {
-  if (!live || live.token !== token || !live.capture?.active) return;
-  const state = live.state;
-  if (state.status !== 'listening') return;
-  const level = rms(unit);
-  const hasSpeech = level > SPEECH_RMS;
-  if (hasSpeech && live.playback?.playing && level > BARGE_RMS && !live.bargeLatched) {
-    live.bargeLatched = true;
-    if (el()) await triggerBargeIn(el());
-    else { live.playback?.clear(); try { await api.liveBargeIn(); } catch { /* noop */ } }
-  } else if (level < SPEECH_RMS * 0.5) {
-    live.bargeLatched = false;
-  }
-  let frame = null;
-  if (state.inputMode === 'omni') {
-    try { frame = await live.capture.graspFrame(); } catch { frame = null; }
-  }
-  if (!live || live.token !== token) return;
-  const audio = float32ToBase64(unit);
-  noteAudioUnitSent(state, performance.now(), hasSpeech);
-  try {
-    await api.liveAppendAudio(audio, frame);
-  } catch (e) {
-    if (!live || live.token !== token) return;
-    if (e?.code === 'live_no_session') return;
-    live.lastError = null;
-    live.state.error = { code: e?.code || 'live_start_failed', params: e?.params || { detail: e?.message || String(e) } };
-  }
-  if (el()) refreshDynamic(el());
 }
 
 async function confirmCard(id, allow, offlinePilot = false) {
   try {
-    await api.liveConfirm(id, allow, offlinePilot);
+    await session.confirm(id, allow, offlinePilot);
   } catch (e) {
     toast(e?.message || String(e), 'error');
   }
-  if (el()) refreshDynamic(el());
 }
 
 const ACTIONS = {
   'live-start': () => { if (el()) void startFlow(el()); },
-  'live-stop': () => { if (el()) void stopFlow(el()); },
-  'live-interrupt': () => { if (el()) void triggerBargeIn(el()); },
+  // End, interrupt and mute also work from the top-bar pill, with the page not drawn.
+  'live-stop': () => { void stopFlow(); },
+  'live-interrupt': () => { void session.bargeIn(); },
   'live-orb': () => {
-    if (!el() || !live) return;
-    if (live.playback?.playing) void triggerBargeIn(el());
-    else if (!activeNow()) void startFlow(el());
+    if (!el() || !view) return;
+    if (call.playback?.playing) void session.bargeIn();
+    else if (!session.isActive()) void startFlow(el());
   },
-  'live-mute': () => {
-    if (!el() || !live) return;
-    live.muted = !live.muted;
-    live.capture?.setMuted?.(live.muted);
-    refresh(el());
-  },
-  'live-video': (b) => {
-    if (!el() || !live || activeNow() || live.starting) return;
-    live.videoChoice = live.videoChoice === b.dataset.mode ? 'none' : b.dataset.mode;
-    refresh(el());
-  },
+  'live-mute': () => { session.setMuted(!call.muted); },
+  // Screen capture needs the click itself: nothing may be awaited before setVideo.
+  'live-video': (b) => { void session.setVideo(session.videoMode() === b.dataset.mode ? 'none' : b.dataset.mode); },
   'live-open-log': () => { openDlg($('#dlg-live-log', el())); },
   'live-open-settings': () => {
     const root = el();
@@ -899,13 +750,13 @@ const ACTIONS = {
   'live-confirm-decline': (b) => { void confirmCard(b.dataset.id, false, false); },
   async 'live-save-paths'() {
     const root = el();
-    if (!root || !live) return;
+    if (!root || !view) return;
     const engineDir = $('#live-engine-dir', root)?.value ?? '';
     const modelDir = $('#live-model-dir', root)?.value ?? '';
     try {
       const status = await api.liveSetPaths(engineDir, modelDir);
-      if (!live) return;
-      live.statusInfo = status;
+      if (!view) return;
+      session.setStatusInfo(status);
       drawShell(root, status);
       refresh(root);
       openDlg($('#dlg-live-settings', root));
@@ -917,8 +768,8 @@ const ACTIONS = {
   },
   'live-params-reset'() {
     const root = el();
-    if (!root || !live) return;
-    const d = live.statusInfo?.defaults || {};
+    if (!root || !view) return;
+    const d = call.statusInfo?.defaults || {};
     if ($('#live-p-ncmoe', root)) $('#live-p-ncmoe', root).value = String(d.n_cpu_moe ?? 26);
     if ($('#live-p-ngl', root)) $('#live-p-ngl', root).value = String(d.ngl ?? 99);
     if ($('#live-p-threads', root)) $('#live-p-threads', root).value = String(d.threads ?? 8);
@@ -926,7 +777,7 @@ const ACTIONS = {
     if ($('#live-p-gpu', root) && d.gpu) $('#live-p-gpu', root).value = String(d.gpu.index);
     if ($('#live-p-max-vram', root)) $('#live-p-max-vram', root).value = '';
     if ($('#live-p-ram-experts', root)) $('#live-p-ram-experts', root).value = String(d.ram_experts_mib ?? 4096);
-    live.paramsDirty = false;
+    view.paramsDirty = false;
     const note = $('#live-params-note', root);
     if (note) note.textContent = t('live.defaults_hint');
   },
@@ -936,9 +787,9 @@ export const actions = ACTIONS;
 
 export function onInput(e) {
   const root = el();
-  if (!root || !live || !root.contains(e.target)) return;
+  if (!root || !view || !root.contains(e.target)) return;
   if (e.target.matches('[data-live-param]')) {
-    live.paramsDirty = true;
+    view.paramsDirty = true;
     const note = $('#live-params-note', root);
     if (note) note.textContent = t('live.params_overridden');
   }
@@ -946,100 +797,17 @@ export function onInput(e) {
 
 export function onChange(e) {
   const root = el();
-  if (root && live && root.contains(e.target) && e.target.id === 'live-mic') {
-    live.micId = e.target.value;
-    writeMicPref(live.micId);
-  }
+  if (root && view && root.contains(e.target) && e.target.id === 'live-mic') session.setMic(e.target.value);
   onInput(e);
-}
-
-function onTaskProgress(payload) {
-  if (!live || !payload || payload.kind !== 'live_model') return;
-  const state = live.state;
-  const prev = state.downloadProgress[payload.task_id] || {};
-  state.downloadProgress[payload.task_id] = {
-    ...prev,
-    status: payload.state === 'done' ? 'done' : payload.state === 'error' ? 'failed' : payload.state === 'cancelled' ? 'cancelled' : 'running',
-    model: prev.model || prev.file || String(payload.file || payload.task_id || ''),
-    file: payload.file || prev.file || '',
-    pct: Number(payload.pct) || prev.pct || 0,
-  };
-  if (el()) refreshDynamic(el());
-}
-
-/** A reply chunk that cannot be decoded or played is shown on screen: silence must never be silent. */
-function playReply(audio) {
-  const fail = (error) => {
-    if (!live) return;
-    live.lastError = t('live.audio_failed', { detail: String(error?.message || error) });
-    if (el()) refreshDynamic(el());
-  };
-  try {
-    const samples = float32FromBase64(audio);
-    if (samples.length) live.playback?.enqueue(samples)?.catch(fail);
-  } catch (error) {
-    fail(error);
-  }
-}
-
-function onLiveEvent(ev) {
-  if (!live) return;
-  const root = el();
-  const wasStatus = live.state.status;
-  reduceLiveEvent(live.state, ev, { now: performance.now() });
-  if (ev.type === 'response.spoken.delta' && typeof ev.audio === 'string' && ev.audio.length > 0) {
-    playReply(ev.audio);
-  }
-  if (ev.type === 'session.created') {
-    live.listenSince = performance.now();
-    live.heardSound = false;
-  }
-  if (ev.type === 'live.started') {
-    live.engineHeld = true;
-  }
-  if (ev.type === 'live.failed') {
-    // The start itself failed or the engine exited; the backend already cleaned up its owned engine.
-    try { live.capture?.stop(); } catch { /* already stopped */ }
-    try { live.playback?.clear(); } catch { /* already gone */ }
-    live.starting = false;
-    live.activeRequest = false;
-    live.engineHeld = false;
-    if (live.statusInfo?.engine) live.statusInfo.engine.running = false;
-  } else if (ev.type === 'live.context_renew_failed' || ev.type === 'live.session_closed' || ev.type === 'live.socket_closed' || ev.type === 'session.closed') {
-    // The server closed the session or renewal failed, but the engine stays alive with VRAM held:
-    // close capture/playback, keep activeRequest true and stopAvailable() true so the stop button
-    // stays usable and leaving the page calls live_stop.
-    try { live.capture?.stop(); } catch { /* already stopped */ }
-    try { live.playback?.clear(); } catch { /* already gone */ }
-    live.starting = false;
-  }
-  if (ev.type === 'live.stopped') {
-    // Invalidate any in-flight start/capture permission belonging to the stopped session.
-    live.token += 1;
-    const cap = live.capture;
-    live.capture = null;
-    try { cap?.stop(); } catch { /* already stopped */ }
-    try { live.playback?.clear(); } catch { /* already gone */ }
-    live.starting = false;
-    live.activeRequest = false;
-    live.engineHeld = false;
-    if (live.statusInfo?.engine) live.statusInfo.engine.running = false;
-  }
-  if (ev.type === 'live.barge_in') {
-    try { live.playback?.clear(); } catch { /* already gone */ }
-  }
-  if (root) refresh(root);
-  if (ev.type === 'live.session_closed' || ev.type === 'session.closed') {
-    if (wasStatus === 'listening' && live.state.status === 'idle') live.state.status = 'idle';
-  }
 }
 
 export async function render() {
   const root = el();
   if (!root) return;
-  cleanup(false);
+  leaveView();
   const mine = ++generation;
   let status;
+  let listenError = null;
   try {
     status = await api.liveStatus();
   } catch (e) {
@@ -1047,45 +815,17 @@ export async function render() {
     root.innerHTML = `<div class="page-head"><div><h1 class="t-display" id="h-live" tabindex="-1">${esc(t('common.live'))}</h1></div></div><div class="err-block" role="alert">${ico('error')}<div class="grow"><p class="t-meta">${esc(e?.message || String(e))}</p></div></div>`;
     return;
   }
+  // Without these events the page can never leave "connecting": say so instead of hiding it.
+  try { await session.connect(); } catch (e) { listenError = String(e?.message || e); }
   if (mine !== generation || !root.isConnected) return;
-  live = {
-    state: initialState(),
-    statusInfo: status,
-    playback: createLivePlayback(),
-    capture: null,
-    unlisteners: [],
-    token: 0,
-    starting: false,
-    activeRequest: false,
-    engineHeld: !!status.engine?.running,
-    paramsDirty: false,
-    lastError: null,
-    bargeLatched: false,
-    videoChoice: 'none',
-    micId: readMicPref(),
-    muted: false,
-    heardSound: false,
-    listenSince: 0,
-    lastVoiceAt: -Infinity,
-    lvl: 0,
-    raf: 0,
-  };
-  drawShell(root, status);
-  refresh(root);
-  // A listener left behind would handle the next visit's events too and play each reply twice.
-  const offs = [];
-  const release = () => { for (const off of offs.splice(0)) { try { off?.(); } catch { /* detached */ } } };
-  try {
-    offs.push(await listen('live://event', onLiveEvent));
-    offs.push(await listen('task://progress', onTaskProgress));
-    if (!live || mine !== generation) { release(); return; }
-    live.unlisteners.push(...offs);
-  } catch (e) {
-    release();
-    // Without these events the page can never leave "connecting": say so instead of hiding it.
-    if (!live || mine !== generation) return;
-    live.state.status = 'error';
-    live.state.error = { detail: String(e?.message || e) };
-    refresh(root);
+  session.setStatusInfo(status);
+  if (listenError) {
+    call.state.status = 'error';
+    call.state.error = { detail: listenError };
   }
+  view = { paramsDirty: false, lvl: 0, raf: 0, lastVoiceAt: -Infinity, off: null };
+  drawShell(root, status);
+  view.off = session.subscribe(() => refresh(el()));
+  refresh(root);
+  paintPill();
 }

@@ -10,6 +10,7 @@ import {
   decodeBase64Loose,
   float32FromBase64,
   float32ToBase64,
+  captionText,
   liveStats,
   initialState,
   noteAudioUnitSent,
@@ -322,7 +323,7 @@ test('start conflict card offers taking Pilot offline but never auto-stops anyth
   assert.match(screen, /data-action="live-confirm-offline"/);
   assert.match(screen, /data-action="live-confirm-yes"/);
   assert.match(screen, /confirmCard\(b\.dataset\.id, true, true\)/);
-  assert.match(screen, /api\.liveConfirm\(id, allow, offlinePilot\)/);
+  assert.match(readFileSync(path.join(ui, 'js/live/call.js'), 'utf8'), /api\.liveConfirm\(id, allow, offlinePilot\)/);
   assert.doesNotMatch(screen, /liveConfirm\([^)]*offline_pilot[^)]*auto/i);
   const tools = readFileSync(path.join(desktop, 'src/real/live/tools.rs'), 'utf8');
   assert.match(tools, /if offline_pilot \{\s*let stopped = super::stop_owned_inner/);
@@ -410,12 +411,13 @@ test('server close or renewal failure keeps the stop control and leaving stops t
   assert.equal(state2.status, 'idle');
 
   const screen = readFileSync(path.join(ui, 'js/screens/live.js'), 'utf8');
-  assert.match(screen, /function stopAvailable\(\)/);
-  assert.match(screen, /!!live\.state\.session \|\| !!live\.activeRequest/);
+  const controller = readFileSync(path.join(ui, 'js/live/call.js'), 'utf8');
+  assert.match(controller, /export function canStop\(\)/);
+  assert.match(controller, /!!call\.state\.session \|\| call\.activeRequest/);
   assert.match(screen, /stage\.classList\.toggle\('has-stop', canStop\)/);
   assert.match(screen, /if \(stopBtn\) stopBtn\.disabled = !canStop/);
-  assert.match(screen, /keep activeRequest true and stopAvailable\(\) true/);
-  assert.match(screen, /if \(ev\.type === 'live\.stopped'\)[\s\S]*?live\.activeRequest = false/);
+  assert.match(controller, /keep End usable/);
+  assert.match(controller, /if \(ev\.type === 'live\.stopped'\)[\s\S]*?call\.activeRequest = false/);
   assert.match(screen, /live\.confirm_start_stops_current/);
   assert.match(screen, /live\.network_note/);
   const css = readFileSync(path.join(ui, 'css/live.css'), 'utf8');
@@ -444,19 +446,19 @@ test('Live wiring keeps WS in Rust, devices closed until Start, and CSP unchange
     assert.ok(api.includes(`'${cmd}'`), cmd);
   }
   const screen = readFileSync(path.join(ui, 'js/screens/live.js'), 'utf8');
-  assert.match(screen, /LiveCapture/);
-  assert.match(screen, /createLivePlayback/);
+  const controller = readFileSync(path.join(ui, 'js/live/call.js'), 'utf8');
+  assert.match(controller, /LiveCapture/);
+  assert.match(controller, /createLivePlayback/);
   assert.match(screen, /data-action="live-start"/);
   assert.match(screen, /data-action="live-stop"/);
   assert.match(screen, /data-action="live-interrupt"/);
-  assert.match(screen, /const capture = new LiveCapture/);
-  assert.match(screen, /live\.capture = capture/);
-  assert.match(screen, /await capture\.start\(\{ videoMode \}\)/);
-  assert.match(screen, /captureStarted = await capture\.start/);
-  assert.match(screen, /live\.capture !== capture \|\| captureStarted === false\) \{ capture\.stop\(\)/);
-  assert.match(screen, /if \(ev\.type === 'live\.stopped'\)[\s\S]*?live\.token \+= 1[\s\S]*?live\.activeRequest = false/);
+  assert.match(controller, /const capture = new LiveCapture/);
+  assert.match(controller, /call\.capture = capture/);
+  assert.match(controller, /captureStarted = await capture\.start\(\{ videoMode: video \}\)/);
+  assert.match(controller, /call\.capture !== capture \|\| captureStarted === false\) \{ capture\.stop\(\)/);
+  assert.match(controller, /if \(ev\.type === 'live\.stopped'\)[\s\S]*?call\.token \+= 1[\s\S]*?call\.activeRequest = false/);
   assert.match(screen, /live\.confirm_voice_not_enough/);
-  for (const file of ['js/screens/live.js', 'js/live/protocol.js', 'js/live/playback.js', 'js/live/capture.js']) {
+  for (const file of ['js/screens/live.js', 'js/live/call.js', 'js/live/protocol.js', 'js/live/playback.js', 'js/live/capture.js']) {
     const src = readFileSync(path.join(ui, file), 'utf8');
     assert.doesNotMatch(src, /new WebSocket\s*\(/, `${file} must not open a WebSocket in the webview`);
     assert.doesNotMatch(src, /\bfetch\s*\(/, `${file} must not fetch a URL`);
@@ -500,15 +502,19 @@ test('Live shows which engine and model file are in use and exposes hybrid param
   }
 });
 
-test('Live stop stays available while an engine may hold VRAM and leaving the page stops it', () => {
+test('leaving the Live page keeps the call; End stays available while an engine may hold VRAM', () => {
   const screen = readFileSync(path.join(ui, 'js/screens/live.js'), 'utf8');
-  assert.match(screen, /engineHeld: !!status\.engine\?\.running/);
-  assert.match(screen, /function stopAvailable\(\) \{[\s\S]*?live\.engineHeld[\s\S]*?live\.statusInfo\?\.engine\?\.running/);
-  assert.match(screen, /cleanup\(sendStop = false\) \{[\s\S]*?old\.activeRequest \|\| old\.engineHeld \|\| old\.statusInfo\?\.engine\?\.running/);
-  assert.match(screen, /const started = await api\.liveStart[\s\S]*?live\.engineHeld = !!started\.engine\.running/);
-  assert.match(screen, /const st = await api\.liveStatus\(\)[\s\S]*?live\.engineHeld = !!st\?\.engine\?\.running/);
-  assert.match(screen, /ev\.type === 'live\.started'[\s\S]*?live\.engineHeld = true/);
-  assert.match(screen, /ev\.type === 'live\.stopped'[\s\S]*?live\.engineHeld = false/);
+  const controller = readFileSync(path.join(ui, 'js/live/call.js'), 'utf8');
+  const destroy = screen.slice(screen.indexOf('export function destroy()'), screen.indexOf('function engineKindText'));
+  assert.doesNotMatch(destroy, /liveStop|session\.stop|releaseCapture/);
+  const html = readFileSync(path.join(ui, 'index.html'), 'utf8');
+  assert.match(html, /id="live-pill"[\s\S]*?data-action="live-stop"/);
+  assert.match(controller, /function canStop\(\) \{[\s\S]*?call\.engineHeld[\s\S]*?call\.statusInfo\?\.engine\?\.running/);
+  assert.match(controller, /const started = await api\.liveStart[\s\S]*?call\.engineHeld = !!started\.engine\.running/);
+  assert.match(controller, /const st = await api\.liveStatus\(\)[\s\S]*?setStatusInfo\(st\)/);
+  assert.match(controller, /function setStatusInfo\(status\) \{[\s\S]*?call\.engineHeld = !!status\?\.engine\?\.running/);
+  assert.match(controller, /ev\.type === 'live\.started'[\s\S]*?call\.engineHeld = true/);
+  assert.match(controller, /ev\.type === 'live\.stopped'[\s\S]*?call\.engineHeld = false/);
 });
 
 test('Live catalogs keep identical keys and the security copy in both languages', () => {
@@ -527,15 +533,16 @@ test('the Live page subscribes to backend events through an export that really e
   // waited in "connecting" for a session.created it could not receive.
   const apiSrc = readFileSync(path.join(ui, 'js/api.js'), 'utf8');
   const screen = readFileSync(path.join(ui, 'js/screens/live.js'), 'utf8');
+  const controller = readFileSync(path.join(ui, 'js/live/call.js'), 'utf8');
   const start = apiSrc.indexOf('export const api = {');
   const body = apiSrc.slice(start, apiSrc.indexOf('\n};', start));
   const members = new Set([...body.matchAll(/^ {2}(\w+)\s*[:(]/gm)].map((m) => m[1]));
-  for (const [, name] of screen.matchAll(/(?<![/.])\bapi\.(\w+)/g)) {
+  for (const [, name] of (screen + controller).matchAll(/(?<![/.])\bapi\.(\w+)/g)) {
     assert.ok(members.has(name), `api.${name} is used by the Live page but is not in ui/js/api.js`);
   }
   assert.match(apiSrc, /export const listen =/);
-  assert.match(screen, /import \{ api, listen \} from '\.\.\/api\.js';/);
-  assert.match(screen, /await listen\('live:\/\/event', onLiveEvent\)/);
+  assert.match(controller, /import \{ api, listen \} from '\.\.\/api\.js';/);
+  assert.match(controller, /await listen\('live:\/\/event', onLiveEvent\)/);
 });
 
 test('a full one-second reply chunk decodes: the engine sends about 24000 samples per unit', () => {
@@ -571,4 +578,37 @@ test('muting keeps the one-second timeline and silences the microphone tracks', 
   assert.equal(mic.tracks[0].enabled, true);
   cap.stop();
   assert.equal(cap.muted, false);
+});
+
+test('camera and screen switch during a call without touching the microphone', async () => {
+  const mic = fakeStream('mic');
+  const cam = fakeStream('cam');
+  const screenStream = deferred();
+  const mediaDevices = {
+    getUserMedia: (req) => Promise.resolve(req.video ? cam : mic),
+    getDisplayMedia: () => screenStream.promise,
+  };
+  const cap = new LiveCapture({ mediaDevices, createAudioContext: fakeMediaContext, createElement: fakeDom().createElement });
+  assert.equal(await cap.start({ videoMode: 'none' }), true);
+  assert.equal(await cap.setVideo('camera'), true);
+  assert.equal(cap.videoMode, 'camera');
+  assert.equal(await cap.setVideo('none'), true);
+  assert.equal(cap.videoMode, 'none');
+  assert.equal(cam.tracks[0].stopCalls, 1);
+  assert.equal(mic.tracks[0].stopCalls, 0);
+  // A permission answer that arrives after the call ended is stopped, not attached.
+  const pending = cap.setVideo('screen');
+  cap.stop();
+  const late = fakeStream('screen-late');
+  screenStream.resolve(late);
+  assert.equal(await pending, false);
+  assert.equal(late.tracks[0].stopCalls, 1);
+  assert.equal(cap.videoStream, null);
+});
+
+test('captions write model names and sizes back the way they are read, and leave Chinese alone', () => {
+  assert.equal(captionText('gemma杠四杠 E二B杠 it杠 Artemis，Q三下划线 K下划线 M量化，约二点二 GB'), 'gemma-4-E2B-it-Artemis，Q3_K_M量化，约2.2 GB');
+  assert.equal(captionText('任务 ID是 task杠三。几个两B左右的模型'), '任务 ID是 task-3。几个2B左右的模型');
+  const plain = '这是一个很好的问题，我有三个建议，杠杆原理。';
+  assert.equal(captionText(plain), plain);
 });

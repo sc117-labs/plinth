@@ -368,3 +368,28 @@ export function liveStats(state) {
 export function formatFigure(ms, digits = 0) {
   return Number.isFinite(ms) ? `${ms.toFixed(digits)} ms` : '—';
 }
+
+const HAN_DIGITS = { '\u96f6': '0', '\u3007': '0', '\u4e00': '1', '\u4e8c': '2', '\u4e24': '2', '\u4e09': '3', '\u56db': '4', '\u4e94': '5', '\u516d': '6', '\u4e03': '7', '\u516b': '8', '\u4e5d': '9' };
+const D = '\u96f6\u3007\u4e00\u4e8c\u4e24\u4e09\u56db\u4e94\u516d\u4e03\u516b\u4e5d';
+const toDigits = (s) => [...s].map((c) => HAN_DIGITS[c] ?? c).join('');
+
+/**
+ * Captions only: the model writes what it speaks, so "E2B-it" can arrive as "E二B杠 it" and "2.2 GB" as
+ * "二点二 GB". Restores the written form only next to Latin letters, digits or size units; ordinary
+ * Chinese ("一个", "三个模型") is left alone.
+ */
+export function captionText(text) {
+  let out = String(text ?? '');
+  // 二点二 GB -> 2.2 GB
+  out = out.replace(new RegExp(`([${D}]+)\u70b9([${D}]+)(?=\\s*(?:GB|MB|TB|G\\b|B\\b|GiB))`, 'g'), (_, a, b) => `${toDigits(a)}.${toDigits(b)}`);
+  // 两B, 八 GB -> 2B, 8 GB
+  out = out.replace(new RegExp(`(?<![${D}\u5341\u767e\u5343])([${D}])(?=\\s*(?:GB|MB|TB|GiB)|B(?![A-Za-z]))`, 'g'), (_, a) => toDigits(a));
+  // E二B, Q三, IQ三 -> E2B, Q3, IQ3
+  out = out.replace(new RegExp(`(?<=[A-Za-z])([${D}]+)`, 'g'), (_, a) => toDigits(a));
+  // task杠三, gemma杠四杠 E2B -> task-3, gemma-4-E2B
+  out = out.replace(new RegExp(`(?<=[A-Za-z0-9])\\s*\u6760\\s*([${D}]+)`, 'g'), (_, a) => `-${toDigits(a)}`);
+  out = out.replace(/(?<=[A-Za-z0-9])\s*\u6760\s*(?=[A-Za-z0-9])/g, '-');
+  out = out.replace(new RegExp(`(?<=[A-Za-z0-9])\\s*\u4e0b\u5212\u7ebf\\s*([${D}]+)`, 'g'), (_, a) => `_${toDigits(a)}`);
+  out = out.replace(/(?<=[A-Za-z0-9])\s*\u4e0b\u5212\u7ebf\s*(?=[A-Za-z0-9])/g, '_');
+  return out;
+}
