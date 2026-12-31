@@ -135,6 +135,21 @@ fn merge_ui_rollback(base: &Value, external: &Value, local: &Value) -> Value {
                     }
                 } else if let (Some(bv), Some(ev), Some(lv)) = (bv, ev, lv) {
                     out.insert(k.clone(), merge_ui_rollback(bv, ev, lv));
+                } else if let (Some(Value::Array(b)), Some(Value::Array(e)), None) = (bv, ev, lv) {
+                    // The pre-save document had no such key: treat the absent local list as empty
+                    // so this save's additions are removed while a concurrent writer's additions
+                    // are kept (for example a fresh profile engine_scan).
+                    if b.iter().chain(e).all(Value::is_string) {
+                        let mut remaining: Vec<Value> = Vec::new();
+                        for value in e {
+                            if !b.contains(value) && !remaining.contains(value) {
+                                remaining.push(value.clone());
+                            }
+                        }
+                        if !remaining.is_empty() {
+                            out.insert(k, Value::Array(remaining));
+                        }
+                    }
                 } else if let Some(v) = lv {
                     out.insert(k, v.clone());
                 }
