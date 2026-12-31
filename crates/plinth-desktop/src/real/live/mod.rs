@@ -174,6 +174,10 @@ async fn wait_health_owned(app: &Arc<App>, port: u16, gen: u64, timeout: Duratio
 
 async fn stop_current(app: &Arc<App>, handle: Option<&AppHandle>, reason: &str, notify: bool) -> bool {
     app.live.gen.fetch_add(1, Ordering::SeqCst);
+    stop_owned_session_engine(app, handle, reason, notify).await
+}
+
+async fn stop_owned_session_engine(app: &Arc<App>, handle: Option<&AppHandle>, reason: &str, notify: bool) -> bool {
     app.live.renewing.store(false, Ordering::SeqCst);
     let had_session = {
         let s = app.live.session.lock().await.take();
@@ -479,24 +483,47 @@ pub async fn start(app: &Arc<App>, handle: &AppHandle, input_mode: &str, overrid
     // Stop only processes this app started; a foreign engine or port is never touched. This happens
     // after input validation and before reading GPU0 free memory so an old engine still holding VRAM
     // cannot make the new start fail with a false "not enough VRAM" error.
-    stop_current(app, Some(handle), "session_replaced", false).await;
+    // Reserve this start's generation before stopping the old engine or any async probe. A stop
+    // after this point increments live.gen, so every later stage sees it and exits without starting.
+    let gen = app.live.gen.fetch_add(1, Ordering::SeqCst) + 1;
+    stop_owned_session_engine(app, Some(handle), "session_replaced", false).await;
+    if app.live.gen.load(Ordering::SeqCst) != gen {
+        return Err(coded("live_start_cancelled", ""));
+    }
     let hw = app.refresh_hardware().await;
+    #[cfg(test)]
+    {
+        app.cross_test_gate("live_start_after_hardware").await;
+    }
+    if app.live.gen.load(Ordering::SeqCst) != gen {
+        return Err(coded("live_start_cancelled", ""));
+    }
     let eff = if hybrid_mode {
         let manual = overrides.get("max_vram_mib").and_then(Value::as_u64).unwrap_or(0) > 0;
         let free = if manual {
             None
         } else {
-            Some(hybrid::gpu0_free_for_start().await.map_err(|e| coded("live_hybrid_vram_too_low", &e))?)
+            let value = hybrid::gpu0_free_for_start().await.map_err(|e| coded("live_hybrid_vram_too_low", &e))?;
+            #[cfg(test)]
+            {
+                app.cross_test_gate("live_start_after_gpu_free_read").await;
+            }
+            if app.live.gen.load(Ordering::SeqCst) != gen {
+                return Err(coded("live_start_cancelled", ""));
+            }
+            Some(value)
         };
         hybrid::plan_params(free, overrides).map_err(|e| coded(if e.starts_with("GPU free") { "live_hybrid_vram_too_low" } else { "live_invalid_params" }, &e))?
     } else {
         engine::plan_params(&hw, overrides).map_err(|e| coded("live_invalid_params", &e))?
     };
-    let gen = app.live.gen.fetch_add(1, Ordering::SeqCst) + 1;
+    if app.live.gen.load(Ordering::SeqCst) != gen {
+        return Err(coded("live_start_cancelled", ""));
+    }
     let temp_dir = engine::temp_root_for(app, gen);
     if let Some(base) = temp_dir.parent() { let _ = std::fs::remove_dir_all(base); }
     std::fs::create_dir_all(temp_dir.join("output")).map_err(|e| coded("live_start_failed", &e.to_string()))?;
-    let mut port: u16;
+    let port: u16;
     let pid: u32;
     if hybrid_mode {
         emit(handle, json!({
@@ -522,55 +549,79 @@ pub async fn start(app: &Arc<App>, handle: &AppHandle, input_mode: &str, overrid
             tokio::spawn(async move { hybrid::supervise(a, h, gen).await; });
         }
     } else {
-        let (child, spawned_port, job) = match engine::spawn_engine(&exe, &model_path, &eff, &temp_dir).await {
-            Ok(v) => v,
-            Err(e) => {
+        #[cfg(test)]
+        {
+            app.cross_test_gate("live_pure_before_register").await;
+        }
+        let (spawned_port, pid_value) = {
+            let mut slot = app.live.engine.lock().await;
+            if app.live.gen.load(Ordering::SeqCst) != gen || slot.is_some() {
+                drop(slot);
                 let _ = std::fs::remove_dir_all(&temp_dir);
-                emit(handle, json!({ "type": "live.failed", "code": "live_engine_start_failed", "detail": e }));
-                return Err(coded("live_engine_start_failed", &e));
+                return Err(coded("live_start_cancelled", ""));
+            }
+            match engine::spawn_engine(&exe, &model_path, &eff, &temp_dir).await {
+                Ok((mut child, spawned_port, job)) => {
+                    if app.live.gen.load(Ordering::SeqCst) != gen || slot.is_some() {
+                        drop(slot);
+                        let _ = job.terminate();
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        let _ = std::fs::remove_dir_all(&temp_dir);
+                        return Err(coded("live_start_cancelled", ""));
+                    }
+                    let pid_value = child.id();
+                    *slot = Some(engine::LiveEngine {
+                        child: Some(child),
+                        poly: None,
+                        job: Some(job),
+                        poly_job: None,
+                        kind: "llama_cpp",
+                        pid: pid_value,
+                        poly_pid: None,
+                        port: spawned_port,
+                        poly_port: None,
+                        exe: exe.clone(),
+                        model: model_path.clone(),
+                        poly_log: None,
+                        server_log: None,
+                        temp_dir: temp_dir.clone(),
+                        params: eff.clone(),
+                        generation: gen,
+                    });
+                    emit(handle, json!({
+                        "type": "live.status",
+                        "state": "starting_engine",
+                        "port": spawned_port,
+                        "pid": pid_value,
+                        "params": eff,
+                        "started_ms": now_ms(),
+                    }));
+                    (spawned_port, pid_value)
+                }
+                Err(e) => {
+                    drop(slot);
+                    let _ = std::fs::remove_dir_all(&temp_dir);
+                    emit(handle, json!({ "type": "live.failed", "code": "live_engine_start_failed", "detail": e }));
+                    return Err(coded("live_engine_start_failed", &e));
+                }
             }
         };
         port = spawned_port;
-        let pid_value = child.id();
-        {
-            let mut slot = app.live.engine.lock().await;
-            *slot = Some(engine::LiveEngine {
-                child: Some(child),
-                poly: None,
-                job: Some(job),
-                kind: "llama_cpp",
-                pid: pid_value,
-                poly_pid: None,
-                port,
-                poly_port: None,
-                exe: exe.clone(),
-                model: model_path.clone(),
-                poly_log: None,
-                server_log: None,
-                temp_dir: temp_dir.clone(),
-                params: eff.clone(),
-                generation: gen,
-            });
-        }
         pid = pid_value;
-        emit(handle, json!({
-            "type": "live.status",
-            "state": "starting_engine",
-            "port": port,
-            "pid": pid,
-            "params": eff,
-            "started_ms": now_ms(),
-        }));
-        let cleanup = |app: Arc<App>| async move {
-            let e = app.live.engine.lock().await.take();
-            if let Some(mut e) = e {
-                e.kill_owned().await;
-            }
-        };
+        if app.live.gen.load(Ordering::SeqCst) != gen {
+            kill_started_generation(app, gen).await;
+            let _ = std::fs::remove_dir_all(&temp_dir);
+            return Err(coded("live_start_cancelled", ""));
+        }
         if let Err(e) = wait_health_owned(app, port, gen, Duration::from_secs(90)).await {
-            if app.live.gen.load(Ordering::SeqCst) == gen {
-                cleanup(app.clone()).await;
+            if e == "cancelled" || app.live.gen.load(Ordering::SeqCst) != gen {
+                kill_started_generation(app, gen).await;
+                let _ = std::fs::remove_dir_all(&temp_dir);
+                return Err(coded("live_start_cancelled", ""));
             }
+            kill_started_generation(app, gen).await;
+            let _ = std::fs::remove_dir_all(&temp_dir);
             emit(handle, json!({ "type": "live.failed", "code": "live_engine_start_failed", "detail": e }));
             return Err(coded("live_engine_start_failed", &e));
         }
@@ -595,16 +646,12 @@ pub async fn start(app: &Arc<App>, handle: &AppHandle, input_mode: &str, overrid
             }
         };
         if app.live.gen.load(Ordering::SeqCst) != gen {
-            let mut slot = app.live.engine.lock().await;
-            if slot.as_ref().is_some_and(|e| e.generation == gen) {
-                if let Some(mut e) = slot.take() {
-                    e.kill_owned().await;
-                }
-            }
+            kill_started_generation(app, gen).await;
             return Err(coded("live_start_cancelled", ""));
         }
         if let Err(e) = init_ok {
-            cleanup(app.clone()).await;
+            kill_started_generation(app, gen).await;
+            let _ = std::fs::remove_dir_all(&temp_dir);
             emit(handle, json!({ "type": "live.failed", "code": "live_engine_init_failed", "detail": e }));
             return Err(coded("live_engine_init_failed", &e));
         }
@@ -638,7 +685,14 @@ pub async fn start(app: &Arc<App>, handle: &AppHandle, input_mode: &str, overrid
     let engine::BackendClient { tx, events, mut tasks } = client;
     let app_events = app.clone();
     let handle_events = handle.clone();
+    // Fast backends can send session.created immediately. Keep the event consumer behind a one-shot
+    // gate until install_started_session has emitted live.started, so session.created can never be
+    // forwarded before live.started and reset the page back to "connecting".
+    let (events_ready_tx, events_ready_rx) = tokio::sync::oneshot::channel::<()>();
     let session_events = tokio::spawn(async move {
+        if events_ready_rx.await.is_err() {
+            return;
+        }
         let mut events = events;
         while let Some(ev) = events.recv().await {
             tools::handle_server_event(app_events.clone(), handle_events.clone(), gen, ev).await;
@@ -668,6 +722,7 @@ pub async fn start(app: &Arc<App>, handle: &AppHandle, input_mode: &str, overrid
     if install_started_session(app, handle, gen, session, started_event).await.is_err() {
         return Err(coded("live_start_cancelled", ""));
     }
+    let _ = events_ready_tx.send(());
     Ok(status(app).await)
 }
 

@@ -34,7 +34,11 @@ unchanged (single `llama-omni-server` child, same argv, env and health checks).
   that points directly at a specific `.gguf` file is authoritative (custom filenames are accepted
   without the FIT/official main-name check), while sibling tower folders still must include
   `token2wav-gguf/`. No FIT download is offered.
-- Both children are created inside one kill-on-close Job Object and always bind `127.0.0.1` only.
+- Each child gets its own Job Object / process group (Windows kill-on-close Job Objects; Unix process
+  groups explicitly terminated with `terminate()` on stop and Drop, including descendants), and
+  both always bind `127.0.0.1` only. A start reserves its generation before stopping the old engine
+  and any async hardware/free-memory probe; every later stage checks that generation and exits
+  cancelled instead of creating an engine or session after Stop/tray-hide/leave.
   Before spawning, Rust reads **GPU0 free VRAM** (`nvidia-smi --id=0 ... memory.free`) and computes
   `max_vram = clamp(free - 5471 - 900 - 512, 2400, cap)` (cap default 16384 MiB). If the raw budget
   is below 2400 MiB, start is refused with a readable error and no child is spawned. A manual
@@ -79,8 +83,11 @@ unchanged (single `llama-omni-server` child, same argv, env and health checks).
 - `POST /v1/stream/omni_init` must return `{"success":true}` before Rust opens `WS /backend`.
 - The engine's `TEMP`/`TMP` and `output_dir` are a private per-session folder removed on stop;
   audio chunks and frames are never logged and never written by the desktop bridge.
-- Start validates inputs/model first, then stops the old owned engine before reading free VRAM (so a
-  session error that left the engine holding VRAM cannot cause a false "not enough VRAM" start error).
+- Start validates inputs/model first, reserves its cancel generation, then stops the old owned engine
+  before reading free VRAM (so a session error that left the engine holding VRAM cannot cause a false
+  "not enough VRAM" start error); a stop during the probe cancels the start without spawning anything.
+- The pure llama.cpp path checks the generation and spawns/registers its child under the same engine
+  lock, killing a child that turns stale while spawning; an expired start never leaves a child behind.
 - Closing the window to the tray stops Live first (`live::stop`), so the page receives `live.stopped`,
   closes microphone/camera/screen capture and the owned engine releases its VRAM. A stop during
   startup cancels the start atomically: a stale start never stores a session or emits `live.started`.
@@ -102,6 +109,8 @@ loopback IPC commands: `live_status`, `live_start`, `live_stop`, `live_append_au
   (`live_append_audio`, optional JPEG/PNG frame in `omni` mode).
 - Server events arrive on `live://event`; 24 kHz float32 audio chunks are decoded in memory after
   padding missing base64 `=` (URL-safe characters accepted) and scheduled in a Web Audio queue.
+  Backend events stay buffered until `live.started` has been emitted and the session installed, so a
+  fast `session.created` can never overtake `live.started` and reset the page to "connecting".
 - A barge-in clears the playback queue immediately, expires every pending confirmation card and
   answers their pending tool calls as cancelled.
 - o5.5 FC has no sliding window: `session.closed reason=context_full` (roughly every 10–15 minutes)

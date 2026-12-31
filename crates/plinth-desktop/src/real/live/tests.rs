@@ -863,7 +863,7 @@ async fn context_full_auto_renews_with_recap_and_expires_old_cards() {
         c.spawn().unwrap()
     };
     *app.live.engine.lock().await = Some(LiveEngine {
-        child: Some(child), job: None, pid: 0, port, exe: "fake".into(), model: "model.gguf".into(),
+        child: Some(child), job: None, poly_job: None, pid: 0, port, exe: "fake".into(), model: "model.gguf".into(),
         poly: None, kind: "llama_cpp", poly_pid: None, poly_port: None, poly_log: None, server_log: None,
         temp_dir: temp, params: json!({"max_spoken_tokens": 24}), generation: 1,
     });
@@ -955,7 +955,7 @@ async fn hiding_to_tray_stops_live_engine_and_session() {
         c.spawn().unwrap()
     };
     *app.live.engine.lock().await = Some(LiveEngine {
-        child: Some(child), job: None, pid: 0, port: 1, exe: "fake".into(), model: "m.gguf".into(),
+        child: Some(child), job: None, poly_job: None, pid: 0, port: 1, exe: "fake".into(), model: "m.gguf".into(),
         poly: None, kind: "llama_cpp", poly_pid: None, poly_port: None, poly_log: None, server_log: None,
         temp_dir: temp, params: json!({}), generation: 3,
     });
@@ -1116,6 +1116,7 @@ async fn kill_owned_stops_only_the_child_this_engine_started() {
     let mut engine = LiveEngine {
         child: Some(owned),
         job: None,
+        poly_job: None,
         poly: None, kind: "llama_cpp", poly_pid: None, poly_port: None, poly_log: None, server_log: None,
         pid: 0,
         port: 1,

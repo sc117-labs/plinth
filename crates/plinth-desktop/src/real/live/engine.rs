@@ -725,8 +725,12 @@ pub struct LiveEngine {
     pub child: Option<std::process::Child>,
     /// The second engine process in hybrid mode (strata-poly); None for the pure llama.cpp path.
     pub poly: Option<std::process::Child>,
-    /// Kill-on-close Job Object holding the owned child(ren) and descendants; closed with the engine.
+    /// Job Object (Windows) / process group (Unix) for the llama-omni-server child and its
+    /// descendants. Closed with the engine.
     pub job: Option<Arc<plinth_engines::job::JobObject>>,
+    /// Job Object / process group for the hybrid PolyStrata child and its descendants. A Unix
+    /// JobObject tracks one process group per spawn, so the two hybrid processes each get their own.
+    pub poly_job: Option<Arc<plinth_engines::job::JobObject>>,
     /// "llama_cpp" or "hybrid".
     pub kind: &'static str,
     pub pid: u32,
@@ -758,25 +762,44 @@ pub async fn kill_child(child: &mut Option<std::process::Child>, timeout: Durati
 
 impl Drop for LiveEngine {
     fn drop(&mut self) {
-        // Unwind/panic/test teardown path: never leave this app's processes or its private temp folder behind.
+        // Unwind/panic/test teardown path: never leave this app's processes, their descendants or
+        // its private temp folder behind. On Unix a JobObject only kills its process group when
+        // terminate() is called (dropping it is a no-op), so terminate both managed groups first.
+        if let Some(job) = self.job.as_ref() {
+            let _ = job.terminate();
+        }
+        if let Some(job) = self.poly_job.as_ref() {
+            let _ = job.terminate();
+        }
         if let Some(mut c) = self.child.take() {
             let _ = c.kill();
         }
         if let Some(mut p) = self.poly.take() {
             let _ = p.kill();
         }
+        self.job.take();
+        self.poly_job.take();
         let _ = std::fs::remove_dir_all(&self.temp_dir);
-        // job drops next, closing the Windows Job Object and killing anything still in it.
+        // On Windows the job drops next, closing the handle and killing anything still in it.
     }
 }
 
 impl LiveEngine {
     pub async fn kill_owned(&mut self) {
         // Stop omni server first, then PolyStrata, waiting up to 6 s each as in the launch contract.
+        // terminate() kills the whole process group on Unix (descendants included) and the whole job
+        // tree on Windows; each hybrid process owns a separate JobObject so both groups are covered.
+        if let Some(job) = self.job.as_ref() {
+            let _ = job.terminate();
+        }
         kill_child(&mut self.child, Duration::from_secs(6)).await;
+        if let Some(job) = self.poly_job.as_ref() {
+            let _ = job.terminate();
+        }
         kill_child(&mut self.poly, Duration::from_secs(6)).await;
-        // Closing the job handle kills anything left in this engine's job tree, then remove its temp media.
+        // Closing the job handles kills anything left in the trees, then remove this engine's temp media.
         self.job.take();
+        self.poly_job.take();
         let _ = std::fs::remove_dir_all(&self.temp_dir);
     }
     pub fn server_alive(&mut self) -> bool {

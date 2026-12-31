@@ -494,7 +494,8 @@ pub async fn launch(
     app.log(handle, "info", "live", format!("Hybrid engine budget: {}", plan.budget));
     app.log(handle, "info", "live", format!("PolyStrata: {} {}", poly_exe.display(), build_poly_args(model, &plan).join(" ")));
     app.log(handle, "info", "live", format!("Omni server: {} {}", server_exe.display(), build_server_args(model, &plan).join(" ")));
-    let job = Arc::new(JobObject::new().map_err(|e| format!("cannot create the Live hybrid Job Object: {e}"))?);
+    let server_job = Arc::new(JobObject::new().map_err(|e| format!("cannot create the Live omni server Job Object: {e}"))?);
+    let poly_job = Arc::new(JobObject::new().map_err(|e| format!("cannot create the Live PolyStrata Job Object: {e}"))?);
     let poly_cwd = layout.poly_dir.as_deref().or_else(|| poly_exe.parent()).unwrap_or(Path::new("."));
     let server_cwd = layout.server_dir.as_deref().or_else(|| server_exe.parent()).unwrap_or(Path::new("."));
 
@@ -504,7 +505,7 @@ pub async fn launch(
             return Err(CANCELLED.into());
         }
         let p = spawn_child(
-            &job,
+            &poly_job,
             &poly_exe,
             &build_poly_args(model, &plan),
             poly_cwd,
@@ -516,7 +517,8 @@ pub async fn launch(
         *slot = Some(engine::LiveEngine {
             child: None,
             poly: Some(p),
-            job: Some(job.clone()),
+            job: Some(server_job.clone()),
+            poly_job: Some(poly_job.clone()),
             kind: "hybrid",
             pid: 0,
             poly_pid: Some(poly_pid),
@@ -563,7 +565,7 @@ pub async fn launch(
                 return Err(CANCELLED.into());
             }
             let s = spawn_child(
-                &job,
+                &server_job,
                 &server_exe,
                 &build_server_args(model, &plan),
                 server_cwd,

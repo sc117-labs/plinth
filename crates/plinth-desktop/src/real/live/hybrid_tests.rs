@@ -565,6 +565,7 @@ async fn hiding_to_tray_stops_both_hybrid_processes() {
         child: Some(server),
         poly: Some(poly),
         job: None,
+        poly_job: None,
         kind: "hybrid",
         pid: server_pid,
         poly_pid: Some(poly_pid),
@@ -726,6 +727,7 @@ async fn start_validates_before_stop_and_stops_old_engine_before_gpu_free_read()
         child: Some(old),
         poly: None,
         job: None,
+        poly_job: None,
         kind: "hybrid",
         pid: old_pid,
         poly_pid: None,
@@ -946,4 +948,130 @@ async fn tray_hide_emits_live_stopped_before_waiting_for_both_processes() {
     wait_pid_dead(server_pid).await;
     assert!(!pid_alive(poly_pid) && !pid_alive(server_pid));
     assert!(!temp.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn start_reserves_generation_before_probes_and_cancels_if_stopped() {
+    for gate_name in ["live_start_after_hardware", "live_start_after_gpu_free_read"] {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path();
+        let layout = compile_fake_engines(root);
+        let model_dir = write_model_dir(root);
+        let app = fake_app(&root.join(format!("profile-{gate_name}")), layout.dir.as_ref().unwrap(), &model_dir);
+        let handle = real_handle(&app).await;
+        let _hook = FreeHook::set(20_000.0);
+        let gate = app.test_gate(gate_name);
+        let task = {
+            let (a, h) = (app.clone(), handle.clone());
+            tokio::spawn(async move {
+                start(&a, &h, "audio", &json!({
+                    "ready_timeout_ms": 4000, "health_timeout_ms": 4000, "init_timeout_ms": 4000,
+                })).await
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(15), gate.reached()).await
+            .unwrap_or_else(|_| panic!("{gate_name}: start reached the probe gate"));
+        // A stop/leave/tray action during the async probe increments live.gen.
+        app.live.gen.fetch_add(1, Ordering::SeqCst);
+        gate.open();
+        let joined = tokio::time::timeout(Duration::from_secs(10), task).await.expect("start ends");
+        let res = joined.expect("start task joined");
+        let err = res.expect_err("cancelled probe never starts an engine");
+        assert!(err.contains("live_start_cancelled"), "{gate_name}: {err}");
+        assert!(app.live.engine.lock().await.is_none(), "{gate_name}: no engine created after cancellation");
+        assert!(app.live.session.lock().await.is_none(), "{gate_name}: no session created after cancellation");
+        assert!(!hybrid::logs_root_for(&app).exists(), "{gate_name}: launch never ran (no launch logs)");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pure_start_checks_generation_under_engine_lock_and_kills_stale_child() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path();
+    let layout = compile_fake_engines(root);
+    if let Some(poly) = layout.poly_exe.as_ref() {
+        std::fs::remove_file(poly).unwrap();
+    }
+    let model_dir = write_model_dir(root);
+    let app = fake_app(&root.join("case-pure-order"), layout.dir.as_ref().unwrap(), &model_dir);
+    let handle = real_handle(&app).await;
+    let gate = app.test_gate("live_pure_before_register");
+    let task = {
+        let (a, h) = (app.clone(), handle.clone());
+        tokio::spawn(async move { start(&a, &h, "audio", &json!({})).await })
+    };
+    tokio::time::timeout(Duration::from_secs(15), gate.reached()).await.expect("pure start reached pre-register gate");
+    app.live.gen.fetch_add(1, Ordering::SeqCst);
+    gate.open();
+    let joined = tokio::time::timeout(Duration::from_secs(10), task).await.expect("pure start ends");
+    let res = joined.expect("pure start task joined");
+    let err = res.expect_err("stale pure start returns cancelled");
+    assert!(err.contains("live_start_cancelled"), "{err}");
+    let slot_present = app.live.engine.lock().await.is_some();
+    if slot_present {
+        // Clean up the stale child before failing the assertion so a reverted fix cannot orphan it.
+        let _ = stop(&app, &handle).await;
+    }
+    assert!(!slot_present, "stale pure llama.cpp start never registers a child");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn live_started_reaches_page_before_any_buffered_backend_event() {
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path();
+    let layout = compile_fake_engines(root);
+    let model_dir = write_model_dir(root);
+    let app = fake_app(&root.join("profile-event-order"), layout.dir.as_ref().unwrap(), &model_dir);
+    let handle = real_handle(&app).await;
+    let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let sink = events.clone();
+    handle.listen("live://event", move |event| {
+        if let Ok(v) = serde_json::from_str::<Value>(event.payload()) {
+            sink.lock().unwrap().push(v);
+        }
+    });
+    let (hp, pp) = free_port_pair();
+    let gate = app.test_gate("live_after_init_before_connect");
+    let task = {
+        let (a, h) = (app.clone(), handle.clone());
+        tokio::spawn(async move {
+            start(&a, &h, "audio", &json!({
+                "max_vram_mib": 4096, "http_port": hp, "poly_port": pp,
+                "ready_timeout_ms": 4000, "health_timeout_ms": 4000, "init_timeout_ms": 4000,
+            })).await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(15), gate.reached()).await.expect("start reached pre-connect gate");
+    // Hold the session lock so install_started_session cannot publish live.started yet. A fast
+    // backend sends session.created as soon as session.init arrives; it must stay buffered.
+    let session_guard = app.live.session.lock().await;
+    gate.open();
+    let temp = {
+        let mut temp = PathBuf::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while tokio::time::Instant::now() < deadline {
+            if let Some(eng) = app.live.engine.lock().await.as_ref() {
+                temp = eng.temp_dir.clone();
+                if temp.join("fake_ws_ready").is_file() {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(temp.join("fake_ws_ready").is_file(), "fast backend sent session.created");
+        temp
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let before = events.lock().unwrap().clone();
+    assert!(!before.iter().any(|e| e["type"] == "session.created"), "session.created forwarded before live.started: {:?}", before.iter().map(|e| e["type"].clone()).collect::<Vec<_>>());
+    drop(session_guard);
+    let joined = tokio::time::timeout(Duration::from_secs(10), task).await.expect("start ends").expect("start task joined");
+    let started = joined.expect("start succeeds");
+    assert_eq!(started["session"]["active"], true);
+    let evs = wait_events_until(&events, Duration::from_secs(5), |evs| evs.iter().any(|e| e["type"] == "session.created")).await;
+    let started_idx = evs.iter().position(|e| e["type"] == "live.started").expect("live.started emitted");
+    let created_idx = evs.iter().position(|e| e["type"] == "session.created").expect("session.created emitted");
+    assert!(started_idx < created_idx, "live.started must precede session.created: {:?}", evs.iter().map(|e| e["type"].clone()).collect::<Vec<_>>());
+    stop(&app, &handle).await;
+    assert!(!temp.exists(), "temp removed after stop");
 }
