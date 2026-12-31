@@ -61,7 +61,7 @@ fn chat_url(port: u16) -> String {
 }
 
 fn direct_client() -> reqwest::Result<reqwest::Client> {
-    reqwest::Client::builder().no_proxy().connect_timeout(Duration::from_secs(5)).build()
+    reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none()).connect_timeout(Duration::from_secs(5)).build()
 }
 
 /// One request to the Live engine, only while it still is the engine `inst` was when the turn began. The conversation goes

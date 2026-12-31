@@ -46,6 +46,8 @@ struct Prompt {
     ticks: u32,
 }
 
+static DRIFTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn fake_agent_main() {
     let (tx, rx) = std::sync::mpsc::channel::<Value>();
     std::thread::spawn(move || {
@@ -72,6 +74,13 @@ fn fake_agent_main() {
             let params = &m["params"];
             match (method, id) {
                 ("initialize", Some(id)) => {
+                    // a slow start: the pid is written first so a test can watch the process
+                    if let Some(ms) = std::env::var("FAKE_INIT_MS").ok().and_then(|s| s.parse::<u64>().ok()) {
+                        if let Some(file) = std::env::var_os("FAKE_PID_FILE") {
+                            let _ = std::fs::write(file, std::process::id().to_string());
+                        }
+                        std::thread::sleep(Duration::from_millis(ms));
+                    }
                     let proto = std::env::var("FAKE_PROTO").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(1);
                     send(json!({ "jsonrpc": "2.0", "id": id, "result": { "protocolVersion": proto, "agentInfo": { "name": "fake", "version": "9.9.9" }, "agentCapabilities": {}, "authMethods": [] } }));
                 }
@@ -94,6 +103,10 @@ fn fake_agent_main() {
                 }
                 ("session/set_mode", Some(id)) => {
                     fake_log(json!({ "method": "session/set_mode", "modeId": params["modeId"] }));
+                    if env_flag("FAKE_STICKY") && DRIFTED.load(std::sync::atomic::Ordering::SeqCst) {
+                        send(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32602, "message": "mode is locked" } }));
+                        continue;
+                    }
                     if env_flag("FAKE_REFUSE_FULL") && params["modeId"] == "bypass" {
                         send(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32602, "message": "bypass is not available" } }));
                         continue;
@@ -119,7 +132,7 @@ fn fake_agent_main() {
                 ("session/prompt", Some(id)) => {
                     let text = params["prompt"][0]["text"].as_str().unwrap_or("").to_string();
                     fake_log(json!({ "method": "session/prompt", "text": text, "mode": mode, "autopilot": autopilot, "session": params["sessionId"] }));
-                    let scenario = ["PERM", "SLOW", "TICKS", "LONG", "CHILD", "FAIL", "DIE", "FS", "FOREIGN"].iter().find(|s| text.contains(**s)).map(|s| s.to_string()).unwrap_or_else(|| "PLAIN".into());
+                    let scenario = ["PERM", "SLOW", "TICKS", "LONG", "CHILD", "FAIL", "DIE", "FS", "FOREIGN", "DRIFT"].iter().find(|s| text.contains(**s)).map(|s| s.to_string()).unwrap_or_else(|| "PLAIN".into());
                     prompt = Some(Prompt { rpc_id: id, scenario, started: std::time::Instant::now(), perm_sent: false, child_started: false, ticks: 0 });
                     let sid = params["sessionId"].clone();
                     send(json!({ "jsonrpc": "2.0", "method": "session/update", "params": { "sessionId": sid, "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": format!("Working on it in mode={mode}. ") } } } }));
@@ -231,6 +244,16 @@ fn fake_agent_main() {
                     prompt = None;
                 }
                 "DIE" => std::process::exit(3),
+                // the agent moves itself to another mode while it works; with FAKE_STICKY it then refuses to go back
+                "DRIFT" if !p.perm_sent => {
+                    p.perm_sent = true;
+                    mode = "auto".to_string();
+                    if let Some(file) = std::env::var_os("FAKE_PID_FILE") {
+                        let _ = std::fs::write(file, std::process::id().to_string());
+                    }
+                    DRIFTED.store(true, std::sync::atomic::Ordering::SeqCst);
+                    send(json!({ "jsonrpc": "2.0", "method": "session/update", "params": { "sessionId": sid, "update": { "sessionUpdate": "current_mode_update", "currentModeId": "auto" } } }));
+                }
                 "FS" if !p.perm_sent => {
                     p.perm_sent = true;
                     send(json!({ "jsonrpc": "2.0", "id": 901, "method": "fs/read_text_file", "params": { "sessionId": sid, "path": "C:/secret.txt" } }));
@@ -1528,6 +1551,75 @@ fn access_is_a_setting_that_defaults_to_ask() {
     super::set_access(&app, "ask").unwrap();
     assert_eq!(super::access(&app), Access::Ask);
 }
+#[tokio::test]
+async fn a_mode_the_agent_changed_by_itself_is_put_back_and_only_then_the_screen_says_so() {
+    let f = fx();
+    let id = f.hub.propose_task(request(&f, spec(), "DRIFT now", &[]));
+    f.hub.click_task(&id, true, None).await.unwrap();
+    wait_until("put back", || f.rec.events_of("live.agent.status").iter().any(|e| e["line"].as_str().unwrap_or("").contains("已改回"))).await;
+    let sets: Vec<_> = log_lines(&f).into_iter().filter(|l| l["method"] == "session/set_mode").map(|l| l["modeId"].as_str().unwrap_or("").to_string()).collect();
+    assert_eq!(sets, vec!["ask", "ask"], "once before the prompt, once after the agent moved itself");
+    assert!(f.hub.active_run().is_some(), "the run goes on");
+    f.hub.stop().await;
+    finished(&f).await;
+}
+
+#[tokio::test]
+async fn when_the_safe_mode_cannot_be_put_back_the_run_is_cancelled_the_tree_killed_and_the_screen_says_failed() {
+    let f = fx();
+    let pid_file = f.dir.path().join("agent.pid");
+    let id = f.hub.propose_task(request(&f, spec(), "DRIFT now", &[("FAKE_STICKY", "1"), ("FAKE_PID_FILE", &pid_file.display().to_string())]));
+    f.hub.click_task(&id, true, None).await.unwrap();
+    wait_until("the agent wrote its pid", || pid_file.exists()).await;
+    let pid: u32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+    let last = finished(&f).await;
+    assert_eq!(last["state"], "failed", "{last}");
+    assert!(last["line"].as_str().unwrap().contains("没能改回"), "{last}");
+    assert!(!f.rec.events_of("live.agent.status").iter().any(|e| e["line"].as_str().unwrap_or("").contains("已改回")), "no claim that it was restored");
+    wait_until("the agent process is gone", || proc_start(pid).is_none()).await;
+    assert_eq!(f.hub.conn_count(), 0);
+}
+
+#[tokio::test]
+async fn in_full_access_a_mode_change_by_the_agent_is_left_alone() {
+    let f = fx();
+    f.hub.start_now(full_request(&f, "DRIFT now", &[("FAKE_STICKY", "1")])).unwrap();
+    wait_until("moved itself", || log_lines(&f).iter().any(|l| l["method"] == "session/prompt")).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let sets = log_lines(&f).into_iter().filter(|l| l["method"] == "session/set_mode").count();
+    assert_eq!(sets, 1, "nothing was forced back");
+    assert!(f.hub.active_run().is_some_and(|r| r.state_name() != "failed"));
+    f.hub.stop().await;
+    finished(&f).await;
+}
+
+#[tokio::test]
+async fn stop_while_the_agent_is_still_connecting_leaves_no_process_behind() {
+    let f = fx_with(Cfg { stop_grace: Duration::from_millis(200), ..fast_cfg() });
+    let pid_file = f.dir.path().join("agent.pid");
+    f.hub.start_now(full_request(&f, "SLOW x", &[("FAKE_INIT_MS", "1500"), ("FAKE_PID_FILE", &pid_file.display().to_string())])).unwrap();
+    wait_until("the agent process started", || pid_file.exists()).await;
+    let pid: u32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+    assert!(proc_start(pid).is_some());
+    f.hub.stop().await;
+    let last = finished(&f).await;
+    assert_eq!(last["state"], "stopped", "{last}");
+    // the connection that comes up after the stop is closed, not kept
+    wait_until("the process is gone", || proc_start(pid).is_none()).await;
+    assert_eq!(f.hub.conn_count(), 0);
+    assert!(!log_lines(&f).iter().any(|l| l["method"] == "session/prompt"), "nothing was sent");
+}
+
+#[tokio::test]
+async fn two_quick_sends_cannot_both_start_a_run() {
+    let f = fx();
+    let a = f.hub.start_now(full_request(&f, "SLOW a", &[("FAKE_SLOW_MS", "800")]));
+    let b = f.hub.start_now(full_request(&f, "SLOW b", &[("FAKE_SLOW_MS", "800")]));
+    assert!(a.is_ok() && b.as_ref().err().map(String::as_str) == Some("busy"), "{a:?} {b:?}");
+    assert_eq!(f.hub.runs().len(), 1);
+    finished(&f).await;
+}
+
 // ======================================================================================================
 // real agents (ignored: they use the owner's quota). Run with
 //   PLINTH_REAL_AGENT=claude|codex cargo test -p plinth-desktop --lib real::live::agent::tests::real_agent -- --ignored --nocapture

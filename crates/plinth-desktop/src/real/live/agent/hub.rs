@@ -678,10 +678,18 @@ impl Hub {
             self.live_event(json!({ "type": "live.confirm.resolved", "id": id, "status": "expired", "reason": "busy" }));
             return Err("busy".into());
         }
+        let sent = format!("任务已发送给 {}：{}", req.agent.name, report::cap(&req.task.replace('\n', " "), 200));
+        let run = match self.launch_run(req, conversation.clone()) {
+            Ok(r) => r,
+            Err(e) => {
+                self.rec_resolve(&conversation, "agent_task", "expired");
+                self.live_event(json!({ "type": "live.confirm.resolved", "id": id, "status": "expired", "reason": "busy" }));
+                return Err(e);
+            }
+        };
         self.rec_resolve(&conversation, "agent_task", "confirmed");
-        self.rec(&conversation, "tool", &format!("任务已发送给 {}：{}", req.agent.name, report::cap(&req.task.replace('\n', " "), 200)), "agent_task", "running");
+        self.rec(&conversation, "tool", &sent, "agent_task", "running");
         self.live_event(json!({ "type": "live.confirm.resolved", "id": id, "status": "confirmed" }));
-        let run = self.launch_run(req, conversation);
         Ok(json!({ "status": "sent", "id": id, "run_id": run.id }))
     }
 
@@ -691,13 +699,15 @@ impl Hub {
             return Err("busy".into());
         }
         let conversation = self.inner.sink.get().and_then(|s| s.conversation_id());
-        self.rec(&conversation, "tool", &format!("任务已直接发送给 {}（完全访问）：{}", req.agent.name, report::cap(&req.task.replace('\n', " "), 200)), "agent_task", "running");
-        let run = self.launch_run(req, conversation);
+        let sent = format!("任务已直接发送给 {}（完全访问）：{}", req.agent.name, report::cap(&req.task.replace('\n', " "), 200));
+        let run = self.launch_run(req, conversation.clone())?;
+        self.rec(&conversation, "tool", &sent, "agent_task", "running");
         Ok(json!({ "status": "sent", "run_id": run.id, "access": "full" }))
     }
 
     /// Makes the run, announces it and drives it in the background. The only place a message can start toward an agent.
-    fn launch_run(&self, req: TaskRequest, conversation: Option<String>) -> Arc<Run> {
+    /// Checking that nothing runs and adding the run happen under one lock, so two quick sends cannot both start.
+    fn launch_run(&self, req: TaskRequest, conversation: Option<String>) -> Result<Arc<Run>, String> {
         let run = Arc::new(Run {
             id: self.next("run"),
             conversation,
@@ -727,6 +737,9 @@ impl Hub {
         });
         {
             let mut st = self.inner.st.lock().unwrap_or_else(|p| p.into_inner());
+            if st.runs.iter().any(|r| r.active()) {
+                return Err("busy".into());
+            }
             st.runs.push_back(run.clone());
             while st.runs.len() > MAX_RUNS {
                 if st.runs.front().is_some_and(|r| !r.active()) {
@@ -740,7 +753,7 @@ impl Hub {
         let hub = self.clone();
         let run2 = run.clone();
         tokio::spawn(async move { hub.drive(run2, req).await });
-        run
+        Ok(run)
     }
     /// A run on the Pi backend: one Pi turn in the conversation of the folder. Its events (`chat://delta`, `chat://tool`) arrive
     /// on a channel; a call that waits for a decision becomes an approval card, the words become the reply.
@@ -879,7 +892,9 @@ impl Hub {
             Ok(c) => c,
             Err(e) => return self.finish(&run, "failed", "没能连上智能体", Some(e)),
         };
+        // Stop pressed while it was connecting: the process that came up afterwards does not stay
         if run.inner.lock().unwrap_or_else(|p| p.into_inner()).stop_requested {
+            self.forget_conn(&conn);
             return self.finish(&run, "stopped", "已停止", None);
         }
         let sid = match self.ensure_session(&conn, &req.folder, &cfg).await {
@@ -895,6 +910,7 @@ impl Hub {
             return self.finish(&run, "failed", "没能确认它的权限模式，所以没有发送", Some(e));
         }
         if run.inner.lock().unwrap_or_else(|p| p.into_inner()).stop_requested {
+            self.forget_conn(&conn);
             return self.finish(&run, "stopped", "已停止", None);
         }
         self.set_line(&run, "running", "任务已发送，它正在处理");
@@ -1183,15 +1199,26 @@ impl Hub {
     /// The agent changed its own mode away from ask-first: set it back at once.
     fn check_drift(&self, conn: &Arc<Conn>, sid: &str) {
         let Some(run) = self.run_for_session(conn, sid) else { return };
-        let plan = run.inner.lock().unwrap_or_else(|p| p.into_inner()).plan;
-        if conn.with_observed(sid, |o| o.satisfied(&plan)) {
+        let (plan, access) = {
+            let g = run.inner.lock().unwrap_or_else(|p| p.into_inner());
+            (g.plan, g.access)
+        };
+        // Full access is the user's choice: whatever mode the agent moves to, nothing is forced back (a stricter mode only asks
+        // more, and every request is allowed once anyway).
+        if access == Access::Full || conn.with_observed(sid, |o| o.satisfied(&plan)) {
             return;
         }
         let (hub, conn, sid, cfg) = (self.clone(), conn.clone(), sid.to_string(), self.cfg());
         let run2 = run.clone();
         tokio::spawn(async move {
-            hub.set_line(&run2, "running", "它的权限模式被改动，已改回先问再做");
-            let _ = hub.enforce_ask(&conn, &sid, &plan, &cfg).await;
+            // the line is told only after the mode really is back; if it cannot be put back the run does not go on
+            match hub.enforce_ask(&conn, &sid, &plan, &cfg).await {
+                Ok(()) => hub.set_line(&run2, "running", "它的权限模式被改动，已改回先问再做"),
+                Err(e) => {
+                    hub.stop_now(&run2, &conn);
+                    hub.finish(&run2, "failed", "它的权限模式被改动，没能改回，所以已停止", Some(report::redact(&e)));
+                }
+            }
         });
     }
 
@@ -1414,6 +1441,27 @@ impl Hub {
             }
         });
         true
+    }
+
+    /// Ends the agent's work at once: cancel, then kill the whole tree. Used when the safe mode cannot be restored.
+    fn stop_now(&self, run: &Arc<Run>, conn: &Arc<Conn>) {
+        run.inner.lock().unwrap_or_else(|p| p.into_inner()).stop_requested = true;
+        if let Some(sid) = run.inner.lock().unwrap_or_else(|p| p.into_inner()).session.clone() {
+            conn.client.notify("session/cancel", json!({ "sessionId": sid }));
+        }
+        self.drop_run_perms(run, "stopped");
+        self.forget_conn(conn);
+    }
+
+    /// Takes a connection out of the list and kills its process tree.
+    fn forget_conn(&self, conn: &Arc<Conn>) {
+        {
+            let mut st = self.inner.st.lock().unwrap_or_else(|p| p.into_inner());
+            if st.conns.get(&conn.agent_id).is_some_and(|c| Arc::ptr_eq(c, conn)) {
+                st.conns.remove(&conn.agent_id);
+            }
+        }
+        conn.proc.kill();
     }
 
     /// The Live call ended. A card waiting for a click is withdrawn (its voice context is gone);

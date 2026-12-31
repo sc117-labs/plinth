@@ -312,7 +312,10 @@ impl AgentProcess {
 
     /// Kills the whole tree (the agent and everything it started) and reaps the child.
     pub fn kill(&self) {
-        let _ = self.job.terminate();
+        // if the job cannot be ended, the direct child is still killed below and the reason is kept for the diagnostics
+        if let Err(e) = self.job.terminate() {
+            self.stderr_tail.lock().unwrap_or_else(|p| p.into_inner()).push_str(&format!("\n[plinth] could not end the process group: {e}"));
+        }
         if let Some(mut c) = self.child.lock().unwrap_or_else(|p| p.into_inner()).take() {
             let _ = c.kill();
             let _ = c.wait();
