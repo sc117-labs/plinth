@@ -2255,3 +2255,13 @@ async fn status_lines_and_approval_cards_carry_codes_and_the_wait_time() {
     finished(&g).await;
     assert!(g.rec.records.lock().unwrap().iter().any(|r| r.2 == "agent_permission"));
 }
+#[tokio::test]
+async fn reopening_after_a_failed_update_lifts_the_closing_gate_without_reviving_runs() {
+    let hub = super::hub::Hub::new();
+    assert!(!hub.stopping_for_test());
+    hub.shutdown().await;
+    assert!(hub.stopping_for_test(), "shutdown closes agents for an update/quit");
+    hub.reopen();
+    assert!(!hub.stopping_for_test(), "an install that did not happen lets new agent connections open again");
+    assert!(hub.runs().iter().all(|r| !r.active()), "cancelled work is not revived by reopening");
+}

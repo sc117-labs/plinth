@@ -590,11 +590,13 @@ async fn terminal_session_close_clears_the_active_session_for_status_and_reloads
     let app = Arc::new(App::for_test(d.path()));
     let handle = real_handle(&app).await;
     for (ty, gen) in [("session.closed", 7u64), ("live.socket_closed", 8u64)] {
+        let cid = super::conversation::new_id(&app);
+        super::conversation::ensure_doc(&app, &cid).unwrap();
         let (tx, rx) = mpsc::unbounded_channel();
         *app.live.session.lock().await = Some(LiveSession {
             generation: gen,
             input_mode: "omni".into(),
-            conversation_id: String::new(),
+            conversation_id: cid.clone(),
             tx,
             tasks: vec![],
             input_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -602,11 +604,14 @@ async fn terminal_session_close_clears_the_active_session_for_status_and_reloads
             model: std::path::PathBuf::from("m.gguf"),
             port: 1,
         });
+        *app.live.spoken.lock().unwrap() = (gen, format!("partial reply before {ty}"));
         assert!(super::status(&app).await["session"]["active"].as_bool() == Some(true));
         handle_server_event(app.clone(), handle.clone(), gen, json!({ "type": ty, "reason": "unexpected" })).await;
         assert!(app.live.session.lock().await.is_none(), "{ty} clears the dead session");
         assert!(rx.is_closed(), "{ty} closes the held backend channel");
         assert!(super::status(&app).await["session"].is_null(), "{ty} no longer reports an attachable session");
+        let doc = super::conversation::get(&app, &cid).unwrap().to_string();
+        assert!(doc.contains(&format!("partial reply before {ty}")), "{ty} still saves the reply already received: {doc}");
     }
 }
 

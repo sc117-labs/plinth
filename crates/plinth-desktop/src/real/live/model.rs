@@ -137,14 +137,16 @@ pub fn model_present_with(dir: &std::path::Path, main_file: &str) -> bool {
     dir.join(main_file).is_file() && super::engine::missing_components(dir).is_empty()
 }
 
-/// Bytes still to fetch for a plan: files already complete in the model folder are skipped, and resumable `.part`
-/// state in the library's downloads folder is subtracted so a resumed download is not counted twice.
+/// Additional disk space a plan still needs: files already complete in the model folder are skipped, and a
+/// preallocated `.part` file in the library's downloads folder is subtracted by its allocated size (the
+/// shared downloader preallocates the full size before transferring; free space already reflects that).
 pub fn remaining_bytes_for_plan(plan: &LiveModelPlan, dir: &std::path::Path, downloads_dir: &std::path::Path) -> u64 {
     remaining_bytes_for_plan_with_store(plan, dir, downloads_dir, None)
 }
 
 /// The same estimate, but files already verified in the library's CAS (an earlier revision or a
 /// matching import) are reused by the downloader through links, so they need no new disk space.
+/// For each missing file only bytes beyond the already allocated `.part` count as additional space.
 pub fn remaining_bytes_for_plan_with_store(
     plan: &LiveModelPlan,
     dir: &std::path::Path,
@@ -161,12 +163,9 @@ pub fn remaining_bytes_for_plan_with_store(
                 continue;
             }
         }
-        let (_, state_path) = plinth_runtime::download::state::part_paths(downloads_dir, &plan.repo, &plan.revision, path);
-        let done = plinth_runtime::download::state::PartState::load(&state_path)
-            .filter(|s| s.belongs_to(&plan.repo, &plan.revision, path, Some(*size), sha.as_deref()))
-            .map(|s| s.done_total().min(*size))
-            .unwrap_or(0);
-        needed = needed.saturating_add(size.saturating_sub(done));
+        let (part_path, _) = plinth_runtime::download::state::part_paths(downloads_dir, &plan.repo, &plan.revision, path);
+        let allocated = std::fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0).min(*size);
+        needed = needed.saturating_add(size.saturating_sub(allocated));
     }
     needed
 }

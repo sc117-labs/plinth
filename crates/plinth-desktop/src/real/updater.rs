@@ -320,6 +320,7 @@ async fn install(app: &Arc<App>, h: &AppHandle, u: &Update, bytes: &[u8]) -> Res
     let r = tokio::task::spawn_blocking(move || u.install(b)).await;
     // Plinth is still here, so it goes on (a successful install never gets this far on Windows)
     app.chats.reopen().await;
+    super::live::reopen_after_update(app);
     let r = r.map_err(|e| e.to_string())?;
     r.map_err(|e| {
         let m = plain_err(&e);

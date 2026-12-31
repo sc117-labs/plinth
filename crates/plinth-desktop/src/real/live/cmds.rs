@@ -17,6 +17,78 @@ use tauri::{AppHandle, Emitter, State};
 type A<'a> = State<'a, Arc<App>>;
 type R<T> = Result<T, String>;
 
+/// A reserved download record for one engine/model install. It is inserted as `starting` before
+/// the slow hardware/library waits, so two quick clicks cannot both start and overwrite the same
+/// record (Cancel would then miss one task). Dropping an uncommitted guard removes the placeholder.
+struct DownloadSlotGuard {
+    app: Arc<App>,
+    key: String,
+    armed: bool,
+}
+
+impl Drop for DownloadSlotGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut rec = self.app.live.downloads.lock().unwrap_or_else(|p| p.into_inner());
+            if rec.get(&self.key).is_some_and(|r| r.status == "starting") {
+                rec.remove(&self.key);
+            }
+        }
+    }
+}
+
+impl DownloadSlotGuard {
+    fn commit(mut self, rec: tools::DownloadRec) {
+        self.app.live.downloads.lock().unwrap_or_else(|p| p.into_inner()).insert(self.key.clone(), rec);
+        self.armed = false;
+    }
+}
+
+/// Reserves the slot for `key` atomically or waits for a concurrent reservation to become a real task.
+async fn reserve_download_slot(app: &Arc<App>, key: &str, repo: &str, file: &str, bytes_total: u64) -> Result<std::result::Result<DownloadSlotGuard, Value>, String> {
+    loop {
+        enum Step { Starting, Running(Value), Take }
+        let step = {
+            let rec = app.live.downloads.lock().unwrap_or_else(|p| p.into_inner());
+            match rec.get(key) {
+                Some(r) if r.status == "starting" => Step::Starting,
+                Some(r) if r.status == "running" && app.tasks.lock().unwrap_or_else(|p| p.into_inner()).contains_key(&r.task_id) => Step::Running(json!({ "status": "running", "task_id": r.task_id, "bytes_total": r.bytes_total })),
+                _ => Step::Take,
+            }
+        };
+        match step {
+            Step::Starting => {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                continue;
+            }
+            Step::Running(v) => return Ok(Err(v)),
+            Step::Take => {}
+        }
+        enum Insert { Starting, Running(Value), Reserved(DownloadSlotGuard) }
+        let inserted = {
+            let mut rec = app.live.downloads.lock().unwrap_or_else(|p| p.into_inner());
+            match rec.get(key) {
+                Some(r) if r.status == "starting" => Insert::Starting,
+                Some(r) if r.status == "running" && app.tasks.lock().unwrap_or_else(|p| p.into_inner()).contains_key(&r.task_id) => Insert::Running(json!({ "status": "running", "task_id": r.task_id, "bytes_total": r.bytes_total })),
+                _ => {
+                    let started = now_ms();
+                    rec.insert(key.to_string(), tools::DownloadRec {
+                        task_id: String::new(), key: key.to_string(), status: "starting".into(),
+                        repo: repo.to_string(), file: file.to_string(), model_dir: None,
+                        started_ms: started, bytes_done: 0, bytes_total, error: None, updated_ms: started,
+                    });
+                    Insert::Reserved(DownloadSlotGuard { app: app.clone(), key: key.to_string(), armed: true })
+                }
+            }
+        };
+        match inserted {
+            Insert::Starting => { tokio::time::sleep(std::time::Duration::from_millis(25)).await; continue; }
+            Insert::Running(v) => return Ok(Err(v)),
+            Insert::Reserved(guard) => return Ok(Ok(guard)),
+        }
+    }
+}
+
 fn err(code: &str, detail: &str) -> String {
     json!({ "code": code, "params": { "detail": detail } }).to_string()
 }
@@ -227,12 +299,10 @@ impl Drop for EngineDoneOnDrop {
 #[tauri::command]
 pub async fn live_component_install(handle: AppHandle, app: A<'_>) -> R<Value> {
     let app = app.inner().clone();
-    {
-        let rec = app.live.downloads.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(r) = rec.get("live-engine").filter(|r| r.status == "running" && app.tasks.lock().unwrap_or_else(|p| p.into_inner()).contains_key(&r.task_id)) {
-            return Ok(json!({ "status": "running", "task_id": r.task_id, "bytes_total": r.bytes_total }));
-        }
-    }
+    let guard = match reserve_download_slot(&app, "live-engine", live_engine::REPO, live_engine::ASSET_NAME, live_engine::ASSET_SIZE).await? {
+        Ok(guard) => guard,
+        Err(running) => return Ok(running),
+    };
     let hw = app.hardware().await;
     let support = live_engine::support(&hw);
     if !support.supported {
@@ -246,22 +316,19 @@ pub async fn live_component_install(handle: AppHandle, app: A<'_>) -> R<Value> {
     let (task, ctl) = app.register_task("live-engine")?;
     let key = "live-engine".to_string();
     let started = now_ms();
-    app.live.downloads.lock().unwrap_or_else(|p| p.into_inner()).insert(
-        key.clone(),
-        tools::DownloadRec {
-            task_id: task.clone(),
-            key: key.clone(),
-            status: "running".into(),
-            repo: live_engine::REPO.into(),
-            file: live_engine::ASSET_NAME.into(),
-            model_dir: None,
-            started_ms: started,
-            bytes_done: 0,
-            bytes_total: live_engine::ASSET_SIZE,
-            error: None,
-            updated_ms: started,
-        },
-    );
+    guard.commit(tools::DownloadRec {
+        task_id: task.clone(),
+        key: key.clone(),
+        status: "running".into(),
+        repo: live_engine::REPO.into(),
+        file: live_engine::ASSET_NAME.into(),
+        model_dir: None,
+        started_ms: started,
+        bytes_done: 0,
+        bytes_total: live_engine::ASSET_SIZE,
+        error: None,
+        updated_ms: started,
+    });
     let out = json!({
         "status": "started", "task_id": task, "repo": live_engine::REPO,
         "bytes_total": live_engine::ASSET_SIZE, "file": live_engine::ASSET_NAME,
@@ -351,12 +418,10 @@ pub struct ModelDownloadReq {
 #[tauri::command]
 pub async fn live_model_download(handle: AppHandle, app: A<'_>, req: Option<ModelDownloadReq>) -> R<Value> {
     let app = app.inner().clone();
-    {
-        let rec = app.live.downloads.lock().unwrap_or_else(|p| p.into_inner());
-        if let Some(r) = rec.get("live-model-fit").filter(|r| r.status == "running" && app.tasks.lock().unwrap_or_else(|p| p.into_inner()).contains_key(&r.task_id)) {
-            return Ok(json!({ "status": "running", "task_id": r.task_id, "bytes_total": r.bytes_total }));
-        }
-    }
+    let guard = match reserve_download_slot(&app, "live-model-fit", super::engine::FIT_MODEL_REPO, "", 0).await? {
+        Ok(guard) => guard,
+        Err(running) => return Ok(running),
+    };
     let tier = req.and_then(|r| r.tier);
     let plan = super::model::plan_fit_model(&app, tier.as_deref()).await.map_err(|e| err("live_model_plan_failed", &e))?;
     let root = app.library_root().await;
@@ -366,23 +431,21 @@ pub async fn live_model_download(handle: AppHandle, app: A<'_>, req: Option<Mode
         return Ok(json!({ "status": "present", "model_dir": done.display().to_string() }));
     }
     let (task, ctl) = app.register_task("live")?;
-    let key = plan.record_key.clone().unwrap_or_default();
-    app.live.downloads.lock().unwrap_or_else(|p| p.into_inner()).insert(
-        key.clone(),
-        tools::DownloadRec {
-            task_id: task.clone(),
-            key: key.clone(),
-            status: "running".into(),
-            repo: plan.repo.clone(),
-            file: plan.main_file.clone(),
-            model_dir: None,
-            started_ms: super::super::state::now_ms(),
-            bytes_done: 0,
-            bytes_total: plan.total_bytes,
-            error: None,
-            updated_ms: super::super::state::now_ms(),
-        },
-    );
+    let key = plan.record_key.clone().unwrap_or_else(|| "live-model-fit".to_string());
+    let started = super::super::state::now_ms();
+    guard.commit(tools::DownloadRec {
+        task_id: task.clone(),
+        key: key.clone(),
+        status: "running".into(),
+        repo: plan.repo.clone(),
+        file: plan.main_file.clone(),
+        model_dir: None,
+        started_ms: started,
+        bytes_done: 0,
+        bytes_total: plan.total_bytes,
+        error: None,
+        updated_ms: started,
+    });
     let out = json!({ "status": "started", "task_id": task, "repo": plan.repo, "source": plan.source, "bytes_total": plan.total_bytes, "files": plan.files.len() });
     let (t2, ctl2, dir2, main_file) = (task.clone(), ctl.clone(), dir.clone(), plan.main_file.clone());
     tauri::async_runtime::spawn(async move {

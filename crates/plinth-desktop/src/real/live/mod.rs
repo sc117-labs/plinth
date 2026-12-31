@@ -348,6 +348,25 @@ pub async fn record_reply(app: &Arc<App>, gen: u64, text: &str) {
     }
 }
 
+/// Saves the part of a reply already spoken when its session has just closed (a dropped socket
+/// removes the session from the slot before the page can end the call).
+pub(super) async fn flush_reply_for_conversation(app: &Arc<App>, gen: u64, conversation_id: &str) {
+    if conversation_id.is_empty() {
+        return;
+    }
+    let text = {
+        let mut spoken = app.live.spoken.lock().unwrap_or_else(|p| p.into_inner());
+        if spoken.0 != gen {
+            return;
+        }
+        std::mem::take(&mut spoken.1)
+    };
+    if !text.trim().is_empty() {
+        note_recent_turn(app, &text);
+        conversation::append_entry(app, conversation_id, "assistant", &text, None, None);
+    }
+}
+
 /// Keeps the part already spoken when the user cuts a reply off or ends the call.
 async fn flush_reply(app: &Arc<App>) {
     let (gen, text) = {
@@ -1205,6 +1224,11 @@ pub async fn shutdown(app: &Arc<App>) {
 /// update/exit fails after this point.
 pub async fn shutdown_with_handle(app: &Arc<App>, handle: &AppHandle) {
     shutdown_inner(app, Some(handle)).await;
+}
+
+/// The update did not install and the app continues: reopen the agent gate closed by shutdown.
+pub fn reopen_after_update(app: &Arc<App>) {
+    agent::reopen(app);
 }
 
 pub(super) async fn shutdown_inner(app: &Arc<App>, handle: Option<&AppHandle>) {

@@ -62,8 +62,10 @@ pub fn recommended_tier(hw: &HardwareProfile) -> &'static FitTier {
     let card_mib = hw.gpus.iter().find(|g| !g.virtual_display).and_then(|g| g.vram_total_mib);
     let id = match card_mib {
         None => "Q4_K_S",
-        Some(m) if m < 16 * 1024 => "Q3_K_M",
-        Some(m) if m < 24 * 1024 => "Q4_K_S",
+        // Driver-reported capacities sit a little below the nominal size (e.g. 16,303 MiB for a
+        // 16 GB card, 24,564 MiB for 24 GB): use tolerant bands so the default matches the label.
+        Some(m) if m < 15 * 1024 => "Q3_K_M",
+        Some(m) if m < 23 * 1024 => "Q4_K_S",
         Some(_) => "Q5_K_M",
     };
     fit_tier(id).unwrap_or(&FIT_TIERS[0])

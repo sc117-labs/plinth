@@ -1602,6 +1602,17 @@ impl Hub {
         }
     }
 
+    /// The update did not install after all: allow new agent connections again. Cancelled runs
+    /// stay stopped and pending approvals stay expired; only the closing gate is lifted.
+    pub fn reopen(&self) {
+        self.inner.stopping.store(false, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(super) fn stopping_for_test(&self) -> bool {
+        self.inner.stopping.load(Ordering::SeqCst)
+    }
+
     /// App quit: every agent tree dies. Pending approvals are answered as cancelled first.
     pub async fn shutdown(&self) {
         self.inner.stopping.store(true, Ordering::SeqCst);

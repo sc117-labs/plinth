@@ -1516,7 +1516,13 @@ fn model_plan_disk_check_counts_resume_bytes_and_refuses_short_space() {
     part.chunks[1] = 100;
     part.chunks[2] = 100;
     part.save(&state_path).unwrap();
-    assert_eq!(remaining_bytes_for_plan(&plan, &model_dir, &downloads), 800);
+    // A `.part` file is preallocated at its full size, so its 1000 bytes are already off the free
+    // space figure; only the second 100-byte file still needs additional space.
+    let (part_path, _) = plinth_runtime::download::state::part_paths(&downloads, &plan.repo, &plan.revision, &plan.files[0].0);
+    std::fs::File::create(&part_path).unwrap().set_len(1000).unwrap();
+    assert_eq!(remaining_bytes_for_plan(&plan, &model_dir, &downloads), 100);
+    std::fs::remove_file(&part_path).unwrap();
+    assert_eq!(remaining_bytes_for_plan(&plan, &model_dir, &downloads), 1100, "no allocated part means full additional space");
     assert!(check_plan_space(10_000, 1_000, 512).is_ok());
     let err = check_plan_space(100, 1_000, 512).unwrap_err();
     assert!(err.contains("not enough free disk space"), "{err}");

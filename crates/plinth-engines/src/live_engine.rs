@@ -401,9 +401,14 @@ fn clean_partial(partial: &Path) -> Result<()> {
 }
 
 /// How many bytes the install still needs on the library volume: the archive (when it is not
-/// already complete) plus the unpacked files. `reserve` keeps the downloader's free-space reserve.
+/// already complete or preallocated) plus the unpacked files. `reserve` keeps the downloader's
+/// free-space reserve.
+pub fn bytes_needed_for_install_with_archive(archive_present: bool, archive_allocated: u64) -> u64 {
+    UNPACKED_BYTES + if archive_present { 0 } else { ASSET_SIZE.saturating_sub(archive_allocated.min(ASSET_SIZE)) }
+}
+
 pub fn bytes_needed_for_install(archive_present: bool) -> u64 {
-    UNPACKED_BYTES + if archive_present { 0 } else { ASSET_SIZE }
+    bytes_needed_for_install_with_archive(archive_present, 0)
 }
 
 /// Checks free space before a byte is written, with a readable refusal instead of a failure in
@@ -439,8 +444,11 @@ fn fetch_archive(lib: &Library, options: &InstallOptions, sink: &dyn Progress) -
         return Err(Error::Cancelled);
     }
     let archive_ready = fs::metadata(&dest).is_ok_and(|m| m.is_file() && m.len() == ASSET_SIZE);
+    let downloads = lib.downloads_dir();
+    let (part_path, _) = plinth_runtime::download::state::part_paths(&downloads, "asset", &ASSET_SHA256[..16], ASSET_NAME);
+    let archive_allocated = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
     let reserve = plinth_runtime::download::DEFAULT_SPACE_RESERVE_BYTES;
-    check_free_space(&lib.downloads_dir(), bytes_needed_for_install(archive_ready), reserve)?;
+    check_free_space(&downloads, bytes_needed_for_install_with_archive(archive_ready, archive_allocated), reserve)?;
     let request = DownloadRequest {
         urls: options.mirrors.candidates(ASSET_URL),
         dest: dest.clone(),
@@ -759,6 +767,8 @@ mod tests {
         assert!(ASSET_SIZE > 600_000_000);
         assert_eq!(bytes_needed_for_install(false), ASSET_SIZE + UNPACKED_BYTES);
         assert_eq!(bytes_needed_for_install(true), UNPACKED_BYTES);
+        assert_eq!(bytes_needed_for_install_with_archive(false, ASSET_SIZE), UNPACKED_BYTES, "a preallocated archive needs no extra space");
+        assert_eq!(bytes_needed_for_install_with_archive(false, ASSET_SIZE / 2), UNPACKED_BYTES + ASSET_SIZE - ASSET_SIZE / 2, "only the unallocated archive tail counts");
     }
 
     #[test]

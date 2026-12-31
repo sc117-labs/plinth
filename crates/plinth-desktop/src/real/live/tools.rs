@@ -709,7 +709,11 @@ pub async fn pilot_release_mib(app: &Arc<App>) -> u64 {
         return 0;
     }
     match eng.params["max_vram_mib"].as_u64() {
-        Some(max) if eng.kind == "hybrid" || eng.params.get("hybrid_budget").is_some() => max + (super::hybrid::TOWER_RESERVE_MIB + super::hybrid::POLY_EXTRA_MIB) as u64,
+        Some(max) if eng.kind == "hybrid" || eng.params.get("hybrid_budget").is_some() => {
+            let tower = eng.params.get("hybrid_budget").and_then(|b| b["tower_reserve_mib"].as_u64())
+                .unwrap_or(super::hybrid::TOWER_RESERVE_MIB as u64);
+            max + tower + super::hybrid::POLY_EXTRA_MIB as u64
+        }
         _ => 0,
     }
 }
@@ -1853,6 +1857,7 @@ async fn handle_server_event_inner(app: Arc<App>, handle: AppHandle, gen: u64, e
             }
         };
         if let Some(s) = dead {
+            super::flush_reply_for_conversation(&app, gen, &s.conversation_id).await;
             s.stop();
         }
     }

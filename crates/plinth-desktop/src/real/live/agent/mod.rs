@@ -222,6 +222,11 @@ pub async fn shutdown(app: &Arc<App>) {
     app.live.agent.shutdown().await;
 }
 
+/// The update did not install and the app continues: new agent connections are allowed again.
+pub fn reopen(app: &Arc<App>) {
+    app.live.agent.reopen();
+}
+
 /// `live_confirm` for a card the bridge owns. `None` means the id is not an agent card.
 pub async fn try_confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, text: Option<&str>) -> Option<Result<Value, String>> {
     if !id.starts_with("agent-") {
