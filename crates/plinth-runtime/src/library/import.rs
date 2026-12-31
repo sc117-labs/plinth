@@ -409,9 +409,9 @@ impl Library {
         }
         let _ = fs::remove_dir(&staging);
 
-        // Commit CAS references: drop old refs, keep new blobs referenced, swap temp id for the real id,
-        // then delete only old blobs that have no manifest reference left. If any step fails, restore the
-        // old tree and best-effort restore old CAS references before reporting the error.
+        // Commit CAS references: drop old refs, keep new blobs referenced, swap temp id for the real id.
+        // If any step fails, restore the old tree and best-effort restore the complete old CAS reference
+        // mapping before reporting the error. Old blobs are collected only after this commit succeeds.
         let old_hashes: Vec<String> = old_plan
             .blobs
             .iter()
@@ -449,7 +449,6 @@ impl Library {
                 commit_step += 1;
                 replacement_commit_test_point(commit_step)?;
             }
-            cas.delete_unreferenced(old_hashes.iter().map(String::as_str))?;
             Ok(())
         })();
         if let Err(e) = committed {
@@ -474,6 +473,9 @@ impl Library {
             return Err(e);
         }
         let _ = fs::remove_dir_all(&backup_dir);
+        // Old blobs are deleted only after the reference swap has committed. A failure here leaves
+        // safe unreferenced blobs for the next GC; it must never roll back an already-committed model.
+        let _ = cas.delete_unreferenced(old_hashes.iter().map(String::as_str));
         drop(old_locks);
         // Final paths in the report point at the published folder, and linked files record their digest there.
         for f in &mut files {
@@ -950,10 +952,20 @@ impl OldBackup {
 
 fn backup_old_model(plan: &super::RemovalPlan, model_dir: &Path, backup: &mut OldBackup) -> Result<()> {
     let mut originals = Vec::new();
+    let manifest_files: BTreeSet<String> = Variant::load(&model_dir.join(MANIFEST_FILE))
+        .ok()
+        .map(|m| m.files.iter().map(|f| normalize_rel(&f.path)).collect())
+        .unwrap_or_default();
     for f in &plan.library_files {
-        // The live settings-lock sidecar is held by the caller's FolderSettingsLock; keep it in place
-        // (it is an empty reusable lock file, not a model record).
-        if f.path.file_name().is_some_and(|n| n == "plinth.model.json.lock") {
+        let rel = f.path.strip_prefix(model_dir).map_err(|_| {
+            Error::InvalidRequest(format!("{} is outside the model folder; the old model was left untouched", f.path.display()))
+        })?;
+        // A live reusable settings-lock sidecar (not listed by the old manifest) is held by the caller's
+        // FolderSettingsLock and stays in place. A file a person actually imported under that same name
+        // is manifest-owned model data: it must be backed up/replaced like any other old model file.
+        if f.path.file_name().is_some_and(|n| n == "plinth.model.json.lock")
+            && !manifest_files.contains(&normalize_rel(&rel.to_string_lossy()))
+        {
             continue;
         }
         match fs::symlink_metadata(&f.path) {
@@ -967,9 +979,6 @@ fn backup_old_model(plan: &super::RemovalPlan, model_dir: &Path, backup: &mut Ol
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => return Err(Error::io(&f.path, e)),
         }
-        let rel = f.path.strip_prefix(model_dir).map_err(|_| {
-            Error::InvalidRequest(format!("{} is outside the model folder; the old model was left untouched", f.path.display()))
-        })?;
         let bak = backup.dir.join(rel);
         if let Some(parent) = bak.parent() {
             fs::create_dir_all(parent).at(parent)?;
@@ -3846,6 +3855,31 @@ mod tests {
         let rep = lib.import_folder_replacing(&new_src, &sink).unwrap();
         assert_eq!(rep.manifest_id, old_id);
         assert!(rep.model_dir.join("weights.gguf").is_file());
+    }
+
+    /// A manifest-owned file named like the live settings lock is real model data, not the reusable
+    /// lock sidecar: replacement must back it up and publish the new model's version of that file.
+    #[test]
+    fn a_replacement_can_replace_a_manifest_owned_file_named_like_the_settings_lock() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let sink = crate::progress::NullSink;
+        let old_src = d.path().join("old/LockNamed");
+        write(&old_src.join("weights.gguf"), b"old weights");
+        write(&old_src.join("plinth.model.json.lock"), b"old user lock-named bytes");
+        let first = lib.import_folder(&old_src, &sink).unwrap();
+        assert_eq!(fs::read(first.model_dir.join("plinth.model.json.lock")).unwrap(), b"old user lock-named bytes");
+        let new_src = d.path().join("new/LockNamed");
+        write(&new_src.join("weights.gguf"), b"new weights");
+        write(&new_src.join("plinth.model.json.lock"), b"new lock-named model bytes");
+        let rep = lib.import_folder_replacing(&new_src, &sink).unwrap();
+        assert_eq!(fs::read(rep.model_dir.join("weights.gguf")).unwrap(), b"new weights");
+        assert_eq!(fs::read(rep.model_dir.join("plinth.model.json.lock")).unwrap(), b"new lock-named model bytes");
+        let repo = rep.model_dir.parent().unwrap();
+        assert!(!fs::read_dir(repo).unwrap().any(|e| e.ok().is_some_and(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            n.starts_with(".plinth-import-") || n.starts_with(".plinth-import-backup-")
+        })));
     }
 
     fn tree_snapshot(root: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
