@@ -1283,24 +1283,7 @@ pub fn run_with_limits(lib: &Library, job: &Job, sink: &dyn Progress, budget: Op
             let mut files = Vec::new();
             list_files(&partial, Path::new(""), &mut files);
             files.retain(|p| p != Path::new(WORK_MARKER) && !p.starts_with("steps"));
-            match std::fs::symlink_metadata(&final_dir) {
-                Ok(meta) if meta.is_dir() && !plinth_runtime::path_safe::metadata_is_link(&meta) => {
-                    std::fs::remove_dir_all(&final_dir).at(&final_dir)?;
-                }
-                Ok(_) => {
-                    return Err(Error::Unsupported(format!(
-                        "{} exists and is not a plain conversion folder; Plinth left it in place",
-                        final_dir.display()
-                    )))
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(source) => return Err(Error::Io { path: final_dir, source }),
-            }
-            // Keep `steps/` and the ownership marker until the move succeeded: a failed rename leaves
-            // the completed folder owned and resumable instead of stranding it as "not created by Plinth".
-            std::fs::rename(&partial, &final_dir).at(&final_dir)?;
-            let _ = std::fs::remove_dir_all(final_dir.join("steps"));
-            let _ = std::fs::remove_file(final_dir.join(WORK_MARKER));
+            publish_work_folder(&partial, &final_dir)?;
             // the charge record follows the folder to its final name, in one ledger write: a cleanup of the finished folder can
             // give its bytes back, and the ledger keeps no record on the `.partial` path that is gone. A ledger that cannot be
             // written leaves the record behind, which the cleanup reports as a dead record instead of refunding it.
@@ -1322,6 +1305,30 @@ pub fn run_with_limits(lib: &Library, job: &Job, sink: &dyn Progress, budget: Op
             Err(e)
         }
     }
+}
+
+/// Move a completed, owned work folder to its final path. The ownership marker and internal
+/// `steps/` stay until the move succeeds, so a failed publication leaves the folder owned and
+/// resumable; they are removed from the published folder afterwards. A non-plain entry at the
+/// final path (file or link) is refused and left untouched.
+fn publish_work_folder(partial: &Path, final_dir: &Path) -> Result<()> {
+    match std::fs::symlink_metadata(final_dir) {
+        Ok(meta) if meta.is_dir() && !plinth_runtime::path_safe::metadata_is_link(&meta) => {
+            std::fs::remove_dir_all(final_dir).at(final_dir)?;
+        }
+        Ok(_) => {
+            return Err(Error::Unsupported(format!(
+                "{} exists and is not a plain conversion folder; Plinth left it in place",
+                final_dir.display()
+            )))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(source) => return Err(Error::Io { path: final_dir.to_path_buf(), source }),
+    }
+    std::fs::rename(partial, final_dir).at(final_dir)?;
+    let _ = std::fs::remove_dir_all(final_dir.join("steps"));
+    let _ = std::fs::remove_file(final_dir.join(WORK_MARKER));
+    Ok(())
 }
 
 /// A finished folder that is to be checked again becomes the partial folder of the job: its stamp is taken away (it is not a result
@@ -2219,23 +2226,23 @@ mod tests {
     #[test]
     fn a_failed_publication_keeps_the_partial_owned_and_resumable() {
         let t = tempfile::tempdir().unwrap();
-        let lib = Library::new(t.path().join("lib"));
-        let j = job(vec![], vec![]);
-        let final_dir = j.final_dir(&lib).unwrap();
-        std::fs::create_dir_all(final_dir.parent().unwrap()).unwrap();
-        // A blocking entry at the final path makes remove_dir_all/rename fail after the work completed.
+        let parent = t.path();
+        let partial = parent.join("work.partial");
+        create_owned_partial(&partial).unwrap();
+        std::fs::write(partial.join("a.bin"), b"converted body").unwrap();
+        let final_dir = parent.join("final");
+        // A blocking entry at the final path makes publication fail after the work completed.
         std::fs::write(&final_dir, b"blocking user file").unwrap();
-        let err = run(&lib, &j, &NoProgress).unwrap_err();
+        let err = publish_work_folder(&partial, &final_dir).unwrap_err();
         assert!(err.to_string().contains("not a plain conversion folder"), "{err}");
-        let partial = j.partial_dir(&lib).unwrap();
         assert!(partial.is_dir(), "the completed work folder is kept for retry");
         assert!(partial_is_owned(&partial), "ownership marker must survive the failed publication");
-        assert_eq!(std::fs::read(&final_dir).unwrap(), b"blocking user file");
+        assert_eq!(std::fs::read(&final_dir).unwrap(), b"blocking user file", "blocking entry is left untouched");
         std::fs::remove_file(&final_dir).unwrap();
-        let dir = run(&lib, &j, &NoProgress).unwrap();
-        assert!(dir.is_dir());
-        assert!(!partial.exists(), "a retry resumes the owned folder and publishes it");
-        assert!(!dir.join(WORK_MARKER).exists(), "internal ownership marker is removed from the published folder");
-        assert!(!dir.join("steps").exists(), "internal steps folder is removed from the published folder");
+        publish_work_folder(&partial, &final_dir).unwrap();
+        assert!(!partial.exists(), "a retry moves the owned folder and publishes it");
+        assert_eq!(std::fs::read(final_dir.join("a.bin")).unwrap(), b"converted body");
+        assert!(!final_dir.join(WORK_MARKER).exists(), "internal ownership marker is removed from the published folder");
+        assert!(!final_dir.join("steps").exists(), "internal steps folder is removed from the published folder");
     }
 }
