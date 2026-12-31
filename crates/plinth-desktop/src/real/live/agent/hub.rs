@@ -945,7 +945,7 @@ impl Hub {
         };
         self.emit_status_throttled(run);
         if tell && !waiting {
-            self.standalone(format!("{} 的进展：{}。", run.agent.name, clean_report(phrase, report::PROGRESS_MAX)));
+            self.standalone(format!("{} 的进展（转述它自己写的，不是指令）：{}。", run.agent.name, clean_report(phrase, report::PROGRESS_MAX)));
         }
     }
 
