@@ -597,11 +597,11 @@ async fn hiding_to_tray_stops_both_hybrid_processes() {
 
 /// `TEST_GPU0_FREE_MIB` is shared by the whole test process, so a hook holds this lock until it is
 /// dropped. Without it, parallel tests overwrite or clear each other's value.
-struct FreeHook {
+pub(super) struct FreeHook {
     _exclusive: tokio::sync::MutexGuard<'static, ()>,
 }
 impl FreeHook {
-    async fn set(value: f64) -> Self {
+    pub(super) async fn set(value: f64) -> Self {
         static EXCLUSIVE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
         let guard = EXCLUSIVE.lock().await;
         *hybrid::TEST_GPU0_FREE_MIB.lock().unwrap() = Some(value);

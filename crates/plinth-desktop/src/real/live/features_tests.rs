@@ -512,3 +512,233 @@ async fn conversation_start_recap_append_renew_and_live_started_id() {
     assert!(conversation::conversations_dir(&app).join(format!("{new_id}.json")).is_file());
     stop(&app, &handle).await;
 }
+
+fn deploy_model_fixture() -> Vec<u8> {
+    plinth_hub::gguf::builder::GgufBuilder::new()
+        .kv("general.architecture", plinth_hub::gguf::builder::V::Str("llama".into()))
+        .kv("general.name", plinth_hub::gguf::builder::V::Str("GemmaTest".into()))
+        .kv("llama.block_count", plinth_hub::gguf::builder::V::U32(2))
+        .kv("llama.embedding_length", plinth_hub::gguf::builder::V::U32(64))
+        .kv("llama.context_length", plinth_hub::gguf::builder::V::U32(4096))
+        .kv("llama.attention.head_count", plinth_hub::gguf::builder::V::U32(2))
+        .kv("llama.attention.head_count_kv", plinth_hub::gguf::builder::V::U32(1))
+        .kv("llama.feed_forward_length", plinth_hub::gguf::builder::V::U32(128))
+        .tensor("blk.0.attn_q.weight", &[4, 4], 0)
+        .build(64)
+}
+
+async fn deploy_test_app(d: &std::path::Path) -> (Arc<App>, tauri::AppHandle) {
+    let app = Arc::new(App::for_test(&d.join("profile")));
+    app.ui.lock().unwrap()["notifications"] = json!(false);
+    let lib = d.join("library");
+    let dir = lib.join("models/local/Gemma-4-E2B-it-GGUF/imported");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("Gemma-4-E2B-it-Q4_K_M.gguf"), deploy_model_fixture()).unwrap();
+    app.settings.lock().unwrap().active_library = Some(lib);
+    let mut g = super::gpu("NVIDIA GeForce RTX 4080 SUPER", 100_000, "GPU-test");
+    g.vram_total_mib = Some(100_000);
+    *app.hw.lock().unwrap() = Some(Arc::new(super::hw(vec![g])));
+    let handle = real_handle(&app).await;
+    (app, handle)
+}
+
+async fn set_deploy_session(app: &Arc<App>, conversation_id: &str) -> tokio::sync::mpsc::UnboundedReceiver<String> {
+    conversation::ensure_doc(app, conversation_id).unwrap();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    *app.live.session.lock().await = Some(LiveSession {
+        generation: 1,
+        input_mode: "omni".into(),
+        conversation_id: conversation_id.into(),
+        tx,
+        tasks: vec![],
+        input_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        model: std::path::PathBuf::from("m.gguf"),
+        port: 1,
+    });
+    rx
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deploy_card_uses_planner_fit_and_replaces_previous_deploy_card() {
+    let d = tempfile::tempdir().unwrap();
+    let (app, handle) = deploy_test_app(d.path()).await;
+    let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let sink = events.clone();
+    handle.listen("live://event", move |event| {
+        if let Ok(v) = serde_json::from_str::<Value>(event.payload()) { sink.lock().unwrap().push(v); }
+    });
+    let mut rx = set_deploy_session(&app, "conv-deploy").await;
+    tools::handle_tool_call(app.clone(), handle.clone(), 1, "call-d1".into(), "deploy_model".into(), Some(json!({
+        "model": "Gemma", "preset": "balanced", "context_length": 8192
+    }))).await;
+    let evs = wait_events_until(&events, Duration::from_secs(5), |evs| evs.iter().any(|e| e["type"] == "live.confirm.request")).await;
+    let first_card = evs.iter().find(|e| e["type"] == "live.confirm.request").expect("deploy card")["card"].clone();
+    assert_eq!(first_card["kind"], "deploy");
+    assert_eq!(first_card["model"]["name"], "Gemma 4 E2B it");
+    assert_eq!(first_card["model"]["file"], "Gemma-4-E2B-it-Q4_K_M.gguf");
+    assert_eq!(first_card["model"]["engine"], "llama_cpp");
+    assert_eq!(first_card["params"]["context_length"], 8192);
+    assert_eq!(first_card["params"]["preset"], "balanced");
+    assert!(first_card["params"].get("offload").is_some());
+    assert!(first_card["fit"].get("fits").is_some());
+    assert!(first_card["fit"].get("need_vram_bytes").is_some());
+    assert!(first_card["fit"].get("free_vram_bytes").is_some());
+    assert_eq!(first_card["pilot_stops"], true);
+    let first_id = first_card["id"].as_str().unwrap().to_string();
+    let initial: Value = serde_json::from_str(&tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap()).unwrap();
+    assert_eq!(initial["type"], "input.tool_result");
+    assert_eq!(initial["tool_call_id"], "call-d1");
+    let content: Value = serde_json::from_str(initial["content"].as_str().unwrap()).unwrap();
+    assert_eq!(content["status"], "awaiting_confirmation");
+    assert_eq!(content["requires_click"], true);
+    assert_eq!(content["pilot_stops"], true);
+    assert_eq!(content["params"]["context_length"], 8192);
+    assert!(content["fit"].get("need_vram_bytes").is_some() && content["fit"].get("free_vram_bytes").is_some());
+    assert!(content["message"].as_str().unwrap().contains("Deploy"));
+    assert!(content["message"].as_str().unwrap().contains("还没有启动"));
+    // Adjusting settings calls deploy_model again and replaces the earlier card.
+    tools::handle_tool_call(app.clone(), handle.clone(), 1, "call-d2".into(), "deploy_model".into(), Some(json!({
+        "model": "Gemma", "preset": "speed"
+    }))).await;
+    let evs = wait_events_until(&events, Duration::from_secs(5), |evs| {
+        evs.iter().filter(|e| e["type"] == "live.confirm.request" && e["card"]["kind"] == "deploy").count() >= 2
+    }).await;
+    let cards: Vec<&Value> = evs.iter().filter(|e| e["type"] == "live.confirm.request" && e["card"]["kind"] == "deploy").collect();
+    assert_eq!(cards.len(), 2);
+    let second_card = cards[1]["card"].clone();
+    assert_ne!(second_card["id"], first_id);
+    assert_eq!(second_card["params"]["preset"], "speed");
+    assert!(second_card["params"]["context_length"].as_u64().is_some_and(|v| v >= 256));
+    assert!(evs.iter().any(|e| e["type"] == "live.confirm.resolved" && e["id"] == first_id.as_str() && e["status"] == "expired" && e["reason"] == "replaced"), "{:?}", evs.iter().filter(|e| e["type"] == "live.confirm.resolved").collect::<Vec<_>>());
+    let mut superseded = false;
+    let mut second_initial = false;
+    for _ in 0..4 {
+        let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(400), rx.recv()).await else { break; };
+        let v: Value = serde_json::from_str(&msg).unwrap();
+        if v["type"] == "input.tool_result" {
+            let c: Value = serde_json::from_str(v["content"].as_str().unwrap()).unwrap();
+            if v["tool_call_id"] == "call-d1" && c["status"] == "superseded" { superseded = true; }
+            if v["tool_call_id"] == "call-d2" && c["status"] == "awaiting_confirmation" { second_initial = true; }
+        }
+    }
+    assert!(superseded, "old deploy card call is superseded");
+    assert!(second_initial, "new deploy call receives figures and waits for click");
+    let pending_id = {
+        let st = app.live.confirms.lock().unwrap();
+        assert_eq!(st.pending.len(), 1);
+        st.pending.values().next().unwrap().id.clone()
+    };
+    assert_eq!(pending_id, second_card["id"].as_str().unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn deploy_confirm_failure_is_emitted_recorded_and_call_back_gets_recap() {
+    let d = tempfile::tempdir().unwrap();
+    let (app, handle) = deploy_test_app(d.path()).await;
+    let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let sink = events.clone();
+    handle.listen("live://event", move |event| {
+        if let Ok(v) = serde_json::from_str::<Value>(event.payload()) { sink.lock().unwrap().push(v); }
+    });
+    let mut rx = set_deploy_session(&app, "conv-deploy").await;
+    tools::handle_tool_call(app.clone(), handle.clone(), 1, "call-dep".into(), "deploy_model".into(), Some(json!({
+        "model": "Gemma", "preset": "balanced", "context_length": 8192
+    }))).await;
+    let evs = wait_events_until(&events, Duration::from_secs(5), |evs| evs.iter().any(|e| e["type"] == "live.confirm.request")).await;
+    let card = evs.iter().find(|e| e["type"] == "live.confirm.request").unwrap()["card"].clone();
+    let id = card["id"].as_str().unwrap().to_string();
+    let _ = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await;
+    let confirm_result = tools::confirm(&app, &handle, &id, true, false).await.expect("click deploy");
+    assert_eq!(confirm_result["status"], "starting");
+    let confirm_msg: Value = serde_json::from_str(&tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap()).unwrap();
+    let confirm_content: Value = serde_json::from_str(confirm_msg["content"].as_str().unwrap()).unwrap();
+    assert_eq!(confirm_content["user_confirmed_on_screen"], true);
+    assert_eq!(confirm_content["tool"], "deploy_model");
+    assert_eq!(confirm_content["params"]["preset"], "balanced");
+    assert!(confirm_content["message"].as_str().unwrap().contains("已在屏幕上点击确认"));
+    let evs = wait_events_until(&events, Duration::from_secs(15), |evs| evs.iter().any(|e| e["type"] == "live.deploy.status" && e["state"] == "failed")).await;
+    let deploy_evs: Vec<Value> = evs.iter().filter(|e| e["type"] == "live.deploy.status").cloned().collect();
+    let states: Vec<&str> = deploy_evs.iter().filter_map(|e| e["state"].as_str()).collect();
+    let stop_i = states.iter().position(|s| *s == "stopping_pilot").expect("stopping_pilot emitted");
+    let start_i = states.iter().position(|s| *s == "starting").expect("starting emitted");
+    let fail_i = states.iter().position(|s| *s == "failed").expect("failed emitted");
+    assert!(stop_i < start_i && start_i < fail_i, "{states:?}");
+    let failed = &deploy_evs[fail_i];
+    assert_eq!(failed["model"], "Gemma 4 E2B it");
+    assert_eq!(failed["params"]["preset"], "balanced");
+    assert_eq!(failed["params"]["context_length"], 8192);
+    assert!(failed["error"].as_str().is_some_and(|e| !e.is_empty()));
+    assert!(failed.get("port").is_none(), "failed deploy has no port");
+    let doc = conversation::get(&app, "conv-deploy").unwrap();
+    let entries = doc["entries"].as_array().unwrap();
+    assert!(entries.iter().any(|e| e["kind"] == "confirm" && e["status"] == "confirmed"), "{entries:?}");
+    let deploy_entry = entries.iter().rev().find(|e| e["kind"] == "deploy").expect("deploy entry recorded");
+    assert_eq!(deploy_entry["status"], "failed");
+    let dtext = deploy_entry["text"].as_str().unwrap();
+    assert!(dtext.contains("Gemma 4 E2B it") && dtext.contains("失败") && dtext.contains("balanced") && dtext.contains("8192"), "{dtext}");
+    // Call the Pilot back in the same conversation: the recap carries the deploy settings and failure.
+    let layout = super::hybrid_tests::compile_fake_engines(&d.path().join("fake-engine"));
+    let model_dir = super::hybrid_tests::write_model_dir(&d.path().join("fake-model"));
+    app.ui.lock().unwrap()["live_engine_dir"] = json!(layout.dir.as_ref().unwrap().display().to_string());
+    app.ui.lock().unwrap()["live_model_dir"] = json!(model_dir.display().to_string());
+    let (hp, pp) = super::hybrid_tests::free_port_pair();
+    let started = super::super::start_with_options(&app, &handle, "audio", &json!({
+        "max_vram_mib": 4096, "http_port": hp, "poly_port": pp,
+        "ready_timeout_ms": 4000, "health_timeout_ms": 4000, "init_timeout_ms": 4000,
+    }), Some("conv-deploy"), false).await.expect("call back after failed deploy");
+    assert_eq!(started["session"]["conversation_id"], "conv-deploy");
+    let temp = { app.live.engine.lock().await.as_ref().unwrap().temp_dir.clone() };
+    let ws_init: Value = serde_json::from_str(&std::fs::read_to_string(temp.join("fake_ws_init")).unwrap()).unwrap();
+    let recap = ws_init["payload"]["system"]["segments"][2]["text"].as_str().unwrap();
+    assert!(recap.contains("部署情况"), "{recap}");
+    assert!(recap.contains("Gemma 4 E2B it") && recap.contains("失败") && recap.contains("8192") && recap.contains("balanced"), "{recap}");
+    stop(&app, &handle).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pilot_call_back_conflicts_with_running_model_unless_stop_instance_is_true() {
+    let d = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(&d.path().join("profile")));
+    app.ui.lock().unwrap()["notifications"] = json!(false);
+    let layout = super::hybrid_tests::compile_fake_engines(&d.path().join("fake-engine"));
+    let model_dir = super::hybrid_tests::write_model_dir(&d.path().join("fake-model"));
+    app.ui.lock().unwrap()["live_engine_dir"] = json!(layout.dir.as_ref().unwrap().display().to_string());
+    app.ui.lock().unwrap()["live_model_dir"] = json!(model_dir.display().to_string());
+    conversation::ensure_doc(&app, "conv-call-back").unwrap();
+    conversation::record_deploy(&app, "conv-call-back", "running", "已部署 Gemma 4 E2B it；端口 12345；加载 6.2 秒；context_length 8192；preset balanced", Some(&json!({"context_length": 8192, "preset": "balanced"})));
+    {
+        let mut inst = app.instance.lock().unwrap();
+        inst.state = "running";
+        inst.name = "Gemma 4 E2B it".into();
+        inst.file = "Gemma-4-E2B-it-Q4_K_M.gguf".into();
+        inst.engine = "llama_cpp".into();
+        inst.port = 12345;
+        inst.ctx = 8192;
+    }
+    let handle = real_handle(&app).await;
+    let _low = super::hybrid_tests::FreeHook::set(1000.0).await;
+    let err = super::super::start_with_options(&app, &handle, "audio", &json!({
+        "ready_timeout_ms": 4000, "health_timeout_ms": 4000, "init_timeout_ms": 4000,
+    }), Some("conv-call-back"), false).await.expect_err("deployed model and Pilot do not fit");
+    let coded: Value = serde_json::from_str(&err).expect("coded error json");
+    assert_eq!(coded["code"], "live_vram_conflict", "{err}");
+    assert!(coded["params"]["model"].as_str().unwrap().contains("Gemma 4 E2B it"), "{err}");
+    assert_eq!(app.instance.lock().unwrap().state, "running", "never stops the deployed model without stop_instance");
+    assert!(app.live.engine.lock().await.is_none());
+    drop(_low);
+    let _high = super::hybrid_tests::FreeHook::set(20_000.0).await;
+    let (hp, pp) = super::hybrid_tests::free_port_pair();
+    let started = super::super::start_with_options(&app, &handle, "audio", &json!({
+        "http_port": hp, "poly_port": pp,
+        "ready_timeout_ms": 4000, "health_timeout_ms": 4000, "init_timeout_ms": 4000,
+    }), Some("conv-call-back"), true).await.expect("stop_instance stops the deployed model and starts Pilot");
+    assert_eq!(started["engine"]["running"], true);
+    assert_eq!(started["session"]["conversation_id"], "conv-call-back");
+    assert_eq!(app.instance.lock().unwrap().state, "stopped", "explicit stop_instance stopped the deployed model");
+    let temp = { app.live.engine.lock().await.as_ref().unwrap().temp_dir.clone() };
+    let ws_init: Value = serde_json::from_str(&std::fs::read_to_string(temp.join("fake_ws_init")).unwrap()).unwrap();
+    let recap = ws_init["payload"]["system"]["segments"][2]["text"].as_str().unwrap();
+    assert!(recap.contains("Gemma 4 E2B it") && recap.contains("8192") && recap.contains("balanced"), "{recap}");
+    stop(&app, &handle).await;
+}

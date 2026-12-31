@@ -158,7 +158,7 @@ fn model_layout_requires_every_component_and_the_token2wav_gguf_name() {
 fn tool_arguments_are_treated_as_untrusted_input() {
     let schemas = tool_schemas();
     let names: Vec<&str> = schemas.as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["get_hardware", "list_local_models", "search_models", "download_model", "list_engines", "start_engine", "stop_engine"]);
+    assert_eq!(names, ["get_hardware", "list_local_models", "search_models", "download_model", "list_engines", "deploy_model", "stop_engine"]);
     assert!(matches!(parse_arguments("get_hardware", Some(&json!({}))).unwrap(), ToolCall::GetHardware));
     assert!(matches!(parse_arguments("get_hardware", Some(&json!({"x": 1}))).is_err(), true));
     assert!(matches!(parse_arguments("search_models", Some(&json!({"query": "  Qwen4 35B  "}))).unwrap(), ToolCall::SearchModels { .. }));
@@ -167,7 +167,11 @@ fn tool_arguments_are_treated_as_untrusted_input() {
     assert!(parse_arguments("search_models", Some(&json!({"query": "x".repeat(129)}))).is_err());
     assert!(parse_arguments("download_model", Some(&json!({"name": "Qwen4 35B", "quantization": "Q4_K_M", "cmd": "rm"}))).is_err());
     assert!(parse_arguments("download_model", Some(&json!({"name": "Qwen4 35B", "quantization": "Q4_K_M"}))).is_ok());
-    assert!(parse_arguments("start_engine", Some(&json!({"model": "MiniCPM-o", "quantization": "Q4_K_M"}))).is_ok());
+    assert!(parse_arguments("deploy_model", Some(&json!({"model": "MiniCPM-o", "quantization": "Q4_K_M", "context_length": 8192, "preset": "balanced"}))).is_ok());
+    assert!(parse_arguments("deploy_model", Some(&json!({"model": "MiniCPM-o", "preset": "speed"}))).is_ok());
+    assert!(parse_arguments("deploy_model", Some(&json!({"model": "MiniCPM-o", "preset": "fast"}))).is_err());
+    assert!(parse_arguments("deploy_model", Some(&json!({"model": "MiniCPM-o", "context_length": 128}))).is_err());
+    assert!(parse_arguments("start_engine", Some(&json!({"model": "MiniCPM-o"}))).is_err());
     assert!(parse_arguments("stop_engine", Some(&json!({}))).is_ok());
     assert!(parse_arguments("unknown_tool", Some(&json!({}))).is_err());
     assert!(parse_arguments("search_models", Some(&json!("not an object"))).is_err());
@@ -622,36 +626,40 @@ async fn live_e2e_real_engine_voice_asks_start_model_confirmation_then_starts() 
     let silence = pcm_unit(&vec![0.0f32; 16000]);
     let mut evs = Vec::new();
     for round in 0..3 {
-        for _ in 0..(if round == 0 { 10 } else { 10 }) {
+        for _ in 0..10 {
             let _ = super::append_audio(&app, &silence, None).await;
             tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
         }
-        evs = wait_events_until(&events, std::time::Duration::from_secs(4), |evs| evs.iter().any(|e| e["type"] == "live.confirm.request" && e["card"]["kind"] == "start_engine")).await;
-        if evs.iter().any(|e| e["type"] == "live.confirm.request" && e["card"]["kind"] == "start_engine") {
+        evs = wait_events_until(&events, std::time::Duration::from_secs(4), |evs| evs.iter().any(|e| e["type"] == "live.confirm.request" && e["card"]["kind"] == "deploy")).await;
+        if evs.iter().any(|e| e["type"] == "live.confirm.request" && e["card"]["kind"] == "deploy") {
             break;
         }
     }
-    let card = evs.iter().find(|e| e["type"] == "live.confirm.request" && e["card"]["kind"] == "start_engine")
+    let card = evs.iter().find(|e| e["type"] == "live.confirm.request" && e["card"]["kind"] == "deploy")
         .unwrap_or_else(|| {
             let tools: Vec<Value> = evs.iter().filter(|e| e["type"] == "response.tool_call.done").map(|e| json!({"name": e["call"]["name"], "args": e["call"]["arguments"], "error": e["error"]})).collect();
             let texts: Vec<String> = evs.iter().filter_map(|e| if e["type"] == "response.spoken.end" { e["full_text"].as_str().map(str::to_string) } else { None }).collect();
-            panic!("no start_engine confirmation card; tools={tools:?} texts={texts:?}")
+            panic!("no deploy confirmation card; tools={tools:?} texts={texts:?}")
         })["card"].clone();
-    eprintln!("start card: {card}");
+    eprintln!("deploy card: {card}");
+    assert_eq!(card["pilot_stops"], true);
+    assert!(card["params"].get("context_length").is_some() && card["params"].get("preset").is_some());
     let id = card["id"].as_str().unwrap().to_string();
-    // Pilot is running in VRAM, so this large model conflicts: click the explicit offline-Pilot option
-    // when offered; otherwise click the ordinary confirm button. Never auto-stop anything.
-    let offline = card["can_offline_pilot"] == true;
-    let result = tools::confirm(&app, &handle, &id, true, offline).await.expect("click confirm");
+    let result = tools::confirm(&app, &handle, &id, true, false).await.expect("click Deploy");
     assert_eq!(result["status"], "starting");
-    if offline {
-        assert!(!super::status(&app).await["engine"]["running"].as_bool().unwrap_or(true), "explicit click stopped Pilot");
-    }
-    print_unit_metrics(&events.lock().unwrap().clone(), "hybrid-fit-confirm-then-start-model");
-    let after = wait_events_until(&events, std::time::Duration::from_secs(180), |evs| evs.iter().any(|e| e["type"] == "live.tool.status" && e["tool"] == "start_engine" && matches!(e["status"].as_str(), Some("done" | "failed")))).await;
-    assert!(after.iter().any(|e| e["type"] == "live.tool.status" && e["tool"] == "start_engine" && e["status"] == "done"), "start did not complete: {:?}", after.iter().rev().take(8).collect::<Vec<_>>());
+    let after = wait_events_until(&events, std::time::Duration::from_secs(180), |evs| evs.iter().any(|e| e["type"] == "live.tool.status" && e["tool"] == "deploy_model" && matches!(e["status"].as_str(), Some("done" | "failed")))).await;
+    assert!(after.iter().any(|e| e["type"] == "live.tool.status" && e["tool"] == "deploy_model" && e["status"] == "done"), "deploy did not complete: {:?}", after.iter().rev().take(8).collect::<Vec<_>>());
+    let running = after.iter().find(|e| e["type"] == "live.deploy.status" && e["state"] == "running").expect("deploy running status");
+    assert!(running["port"].as_u64().is_some_and(|p| p > 0), "{running}");
+    assert!(running["load_seconds"].as_f64().is_some_and(|s| s >= 0.0), "{running}");
+    assert!(after.iter().any(|e| e["type"] == "live.deploy.status" && e["state"] == "stopping_pilot"));
+    assert!(after.iter().any(|e| e["type"] == "live.deploy.status" && e["state"] == "starting"));
+    let conv = conversation::get(&app, started.as_ref().unwrap()["session"]["conversation_id"].as_str().unwrap()).unwrap();
+    let deploy_entry = conv["entries"].as_array().unwrap().iter().rev().find(|e| e["kind"] == "deploy").expect("deploy entry recorded");
+    assert_eq!(deploy_entry["status"], "running");
     let _ = super::super::engine::stop_instance(&app, &handle).await;
     super::stop(&app, &handle).await;
+
 }
 
 #[tokio::test]
@@ -726,15 +734,26 @@ async fn backend_tools_return_results_and_barge_in_expires_old_confirmations() {
         inst.engine = "llama_cpp".into();
         inst.port = 19001;
     }
-    tools::handle_tool_call(app.clone(), handle.clone(), 1, "call-start".into(), "start_engine".into(), Some(json!({"model": "本地模型"}))).await;
-    let card = events.lock().unwrap().iter().find(|e| e["type"] == "live.confirm.request").cloned().expect("start card");
-    assert_eq!(card["card"]["kind"], "start_engine");
-    assert_eq!(card["card"]["can_offline_pilot"], false, "a missing engine build is not a VRAM conflict");
-    assert_eq!(card["card"]["will_stop_current"], true);
-    assert_eq!(card["card"]["running_model"]["file"], "OldModel-Q4_K_M.gguf");
+    tools::handle_tool_call(app.clone(), handle.clone(), 1, "call-start".into(), "deploy_model".into(), Some(json!({"model": "本地模型", "preset": "balanced", "context_length": 8192}))).await;
+    let card = events.lock().unwrap().iter().find(|e| e["type"] == "live.confirm.request").cloned().expect("deploy card");
+    assert_eq!(card["card"]["kind"], "deploy");
+    assert_eq!(card["card"]["model"]["engine"], "llama_cpp");
+    assert_eq!(card["card"]["model"]["file"], "TestModel-Q4_K_M.gguf");
+    assert_eq!(card["card"]["params"]["context_length"], 8192);
+    assert_eq!(card["card"]["params"]["preset"], "balanced");
+    assert_eq!(card["card"]["pilot_stops"], true);
+    assert!(card["card"]["fit"].get("fits").is_some() && card["card"]["fit"].get("need_vram_bytes").is_some() && card["card"]["fit"].get("free_vram_bytes").is_some());
     assert_eq!(card["card"]["requires_click"], true);
     assert_eq!(card["card"]["tool_call_ids"], json!(["call-start"]));
-    assert!(rx.try_recv().is_err(), "no tool result before a screen click");
+    let initial: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+    assert_eq!(initial["type"], "input.tool_result");
+    assert_eq!(initial["tool_call_id"], "call-start");
+    let init_content: Value = serde_json::from_str(initial["content"].as_str().unwrap()).unwrap();
+    assert_eq!(init_content["status"], "awaiting_confirmation");
+    assert_eq!(init_content["requires_click"], true);
+    assert_eq!(init_content["pilot_stops"], true);
+    assert!(init_content["message"].as_str().unwrap().contains("Deploy"));
+    assert!(rx.try_recv().is_err(), "no further tool result before a screen click");
     let id = card["card"]["id"].as_str().unwrap().to_string();
     // A card that did not offer taking Pilot offline rejects that option instead of stopping anything.
     let forged = tools::confirm(&app, &handle, &id, true, true).await.unwrap_err();

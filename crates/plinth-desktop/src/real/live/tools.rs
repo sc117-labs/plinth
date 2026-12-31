@@ -65,11 +65,13 @@ pub fn tool_schemas() -> Value {
             "parameters": { "type": "object", "properties": {}, "required": [] }
         }},
         { "type": "function", "function": {
-            "name": "start_engine",
-            "description": "启动一个已下载的模型推理引擎（需要用户在屏幕上点击确认）",
+            "name": "deploy_model",
+            "description": "选择本地模型并调整启动设置（上下文长度、预设），生成部署确认卡；只有用户在屏幕上点击 Deploy 才会停掉 Pilot 并启动模型。再次调用会替换之前的部署卡。",
             "parameters": { "type": "object", "properties": {
-                "model": { "type": "string", "description": "要启动的模型名称，必须来自 list_local_models 的 name/repo 或用户明确说出的名字" },
-                "quantization": { "type": "string", "description": "量化版本，可选" }
+                "model": { "type": "string", "description": "模型名称，使用 list_local_models 的 say/name 或用户明确说出的名字" },
+                "quantization": { "type": "string", "description": "量化版本，可选，例如 Q4 K M" },
+                "context_length": { "type": "integer", "minimum": 256, "maximum": 1048576, "description": "启动上下文长度，可选；不填由规划器决定" },
+                "preset": { "type": "string", "enum": ["balanced", "long_context", "speed"], "description": "启动预设：balanced、long_context 或 speed" }
             }, "required": ["model"] }
         }},
         { "type": "function", "function": {
@@ -84,6 +86,25 @@ pub fn tool_schemas() -> Value {
 
 fn coded_err(c: &str, detail: &str) -> String {
     json!({ "code": c, "params": { "detail": detail } }).to_string()
+}
+
+fn deploy_status_event(state: &str, model: &str, params: &Value, port: Option<u16>, load_seconds: Option<f64>, error: Option<&str>) -> Value {
+    let mut v = json!({
+        "type": "live.deploy.status",
+        "state": state,
+        "model": model,
+        "params": params,
+    });
+    if let Some(port) = port {
+        v["port"] = json!(port);
+    }
+    if let Some(secs) = load_seconds {
+        v["load_seconds"] = json!(secs);
+    }
+    if let Some(error) = error {
+        v["error"] = json!(error);
+    }
+    v
 }
 
 fn emit_live(handle: &AppHandle, v: Value) {
@@ -130,7 +151,7 @@ pub enum ToolCall {
     SearchModels { query: String },
     DownloadModel { name: String, quantization: Option<String> },
     ListEngines,
-    StartEngine { model: String, quantization: Option<String> },
+    DeployModel { model: String, quantization: Option<String>, context_length: Option<u32>, preset: Option<String> },
     StopEngine { model: Option<String> },
 }
 
@@ -168,11 +189,27 @@ pub fn parse_arguments(name: &str, args_value: Option<&Value>) -> Result<ToolCal
             let quantization = text_arg(&args, "quantization", false, MAX_QUANT_CHARS)?;
             Ok(ToolCall::DownloadModel { name, quantization })
         }
-        "start_engine" => {
-            no_extra(&args, &["model", "quantization"])?;
+        "deploy_model" => {
+            no_extra(&args, &["model", "quantization", "context_length", "preset"])?;
             let model = text_arg(&args, "model", true, MAX_ARG_CHARS)?.unwrap();
             let quantization = text_arg(&args, "quantization", false, MAX_QUANT_CHARS)?;
-            Ok(ToolCall::StartEngine { model, quantization })
+            let context_length = match args.get("context_length") {
+                None | Some(Value::Null) => None,
+                Some(v) => {
+                    let n = v.as_u64().ok_or_else(|| "context_length must be a non-negative integer".to_string())?;
+                    if !(256..=1_048_576).contains(&n) {
+                        return Err("context_length must be between 256 and 1048576".to_string());
+                    }
+                    Some(n as u32)
+                }
+            };
+            let preset = text_arg(&args, "preset", false, 32)?;
+            if let Some(p) = preset.as_deref() {
+                if !matches!(p, "balanced" | "long_context" | "speed") {
+                    return Err("preset must be balanced, long_context or speed".to_string());
+                }
+            }
+            Ok(ToolCall::DeployModel { model, quantization, context_length, preset })
         }
         "stop_engine" => {
             no_extra(&args, &["model"])?;
@@ -575,6 +612,18 @@ async fn execute_read(app: &Arc<App>, call: &ToolCall) -> Result<Value, String> 
             }))
         }
         _ => Err("not a read-only tool".into()),
+    }
+}
+
+/// Takes the Pilot offline before a confirmed deploy. Kept as a small shared helper for the
+/// legacy offline-Pilot click and the current deploy confirmation.
+async fn stop_pilot_on_screen_confirm(app: &Arc<App>, handle: &AppHandle, offline_pilot: bool) -> bool {
+    if offline_pilot {
+        let stopped = super::stop_owned_inner(app, handle).await;
+        emit_live(handle, json!({ "type": "live.pilot.stopped", "stopped": stopped }));
+        stopped
+    } else {
+        false
     }
 }
 
@@ -1037,7 +1086,7 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
                 }
             }
         }
-        ToolCall::StartEngine { model, quantization } => {
+        ToolCall::DeployModel { model, quantization, context_length, preset } => {
             let root = app.library_root().await;
             let r2 = root.clone();
             let rows = tokio::task::spawn_blocking(move || model_rows(&r2)).await.unwrap_or_default();
@@ -1055,15 +1104,16 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
                         "{} {} {} {} {}",
                         r["repo"].as_str().unwrap_or(""),
                         r["name"].as_str().unwrap_or(""),
-                        r["id"].as_str().unwrap_or(""),
+                        say_name(r["name"].as_str().unwrap_or("")),
                         f["name"].as_str().unwrap_or(""),
-                        f["id"].as_str().unwrap_or("")
+                        say_name(f["name"].as_str().unwrap_or("")),
                     ));
                     if !hay.contains(&needle) {
                         continue;
                     }
                     if let Some(q) = qneedle.as_deref() {
-                        if !hay.contains(q) {
+                        let qplain = compact(&plain_quant(f["quant"].as_str().unwrap_or("")));
+                        if !hay.contains(q) && !qplain.contains(q) {
                             continue;
                         }
                     }
@@ -1076,10 +1126,13 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
             }
             let Some((row, file)) = found_row else {
                 let available: Vec<Value> = rows.iter().filter_map(|r| {
-                    let name = r["name"].as_str()?;
-                    Some(json!({ "name": name, "repo": r["repo"], "id": r["id"] }))
-                }).take(12).collect();
-                let result = json!({ "status": "error", "code": "model_not_found", "detail": format!("no downloaded model matches {model}; use one of the available names"), "available": available });
+                    let raw = r["name"].as_str().or_else(|| r["repo"].as_str())?;
+                    Some(json!({ "say": say_name(raw), "quant": plain_quant(r["quant"].as_str().unwrap_or("")) }))
+                }).filter(|v| v["say"].as_str().is_some_and(|x| !x.is_empty())).take(12).collect();
+                let result = json!({ "status": "error", "code": "model_not_found", "detail": format!("没有找到匹配的本地模型 {model}；请从可用列表选择一个"), "available": available });
+                if let Some(cid) = &conversation_id {
+                    super::conversation::append_entry(&app, cid, "tool", &format!("没有找到匹配的本地模型：{model}"), Some("deploy_model"), Some("error"));
+                }
                 send_tool_result_to(&app, &call_id, result.clone()).await;
                 emit_result(json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": name, "ok": false, "summary": result }));
                 return;
@@ -1089,52 +1142,88 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
             let file_name = file["name"].as_str().unwrap_or_default().to_string();
             let library_id = file["id"].as_str().map(str::to_string);
             let revision = row["revision"].as_str().map(str::to_string);
-            let display = format!("{} · {}", row["name"].as_str().unwrap_or(&repo), file_name);
+            let say = say_name(row["name"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or(&repo));
+            let quant = plain_quant(file["quant"].as_str().filter(|s| !s.trim().is_empty()).unwrap_or(""));
+            let quant = if quant.is_empty() { plain_quant(&quant_from_file(&file_name)) } else { quant };
+            let preset_req = preset.as_deref().unwrap_or("balanced").to_string();
+            let (preset_id, start_preset, fallback_ctx) = match preset_req.as_str() {
+                "long_context" => (PresetId::LongContext, "long_context", 32768u32),
+                "speed" => (PresetId::LowVram, "low_vram", 2048u32),
+                _ => (PresetId::Balanced, "balanced", 4096u32),
+            };
+            let opts = LaunchOptions { context: context_length, ..Default::default() };
             let facts = hw::engine_facts(&*app.hardware().await);
             let a_fit = app.clone();
             let r_fit = root.clone();
             let p_fit = path.clone();
-            let fit_report = tokio::task::spawn_blocking(move || -> Result<Value, String> {
+            let preset_req_fit = preset_req.clone();
+            let fit_report = tokio::task::spawn_blocking(move || -> Result<(Value, Value), String> {
                 let model_files = qeng::model_files(&p_fit).map_err(|u| u.plain())?;
                 let adapter = super::super::engine::adapter(&a_fit, &r_fit);
-                let opts = LaunchOptions::default();
-                let r = fit::check(&adapter, &model_files, &opts, PresetId::Balanced, &facts);
-                Ok(json!({
-                    "fits": r.fits,
-                    "code": r.code,
-                    "message": r.message,
-                    "need_vram_bytes": r.need_vram_bytes,
-                    "free_vram_bytes": r.free_vram_bytes,
-                    "need_ram_bytes": r.need_ram_bytes,
-                    "free_ram_bytes": r.free_ram_bytes,
-                    "offload": r.offload,
-                    "estimated": r.estimated,
-                }))
+                let report = fit::check(&adapter, &model_files, &opts, preset_id, &facts);
+                let ctx = report.context.or(context_length).unwrap_or(fallback_ctx);
+                let params = json!({
+                    "context_length": ctx,
+                    "preset": preset_req_fit,
+                    "offload": report.offload,
+                    "need_vram_bytes": report.need_vram_bytes,
+                    "need_ram_bytes": report.need_ram_bytes,
+                    "estimated": report.estimated,
+                });
+                let fit_json = json!({
+                    "fits": report.fits,
+                    "code": report.code,
+                    "message": report.message,
+                    "need_vram_bytes": report.need_vram_bytes,
+                    "free_vram_bytes": report.free_vram_bytes,
+                    "need_ram_bytes": report.need_ram_bytes,
+                    "free_ram_bytes": report.free_ram_bytes,
+                    "offload": report.offload,
+                    "estimated": report.estimated,
+                });
+                Ok((params, fit_json))
             })
             .await
             .unwrap_or_else(|e| Err(e.to_string()));
-            let fit_json = match fit_report {
+            let (params, fit_json) = match fit_report {
                 Ok(v) => v,
-                Err(e) => json!({ "fits": true, "estimated": false, "message": e, "need_vram_bytes": 0, "free_vram_bytes": null }),
+                Err(e) => {
+                    if let Some(cid) = &conversation_id {
+                        super::conversation::append_entry(&app, cid, "tool", &format!("部署规划失败：{e}"), Some("deploy_model"), Some("error"));
+                    }
+                    let result = json!({ "status": "error", "code": "deploy_plan_failed", "detail": e });
+                    send_tool_result_to(&app, &call_id, result.clone()).await;
+                    emit_result(json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": name, "ok": false, "summary": result }));
+                    return;
+                }
             };
-            let fits = fit_json["fits"].as_bool().unwrap_or(true);
-            let fit_code = fit_json["code"].as_str();
-            let pilot = pilot_running(&app).await;
-            // Only a real VRAM shortfall on the current card offers taking Pilot offline. Structural refusals
-            // such as "no usable llama.cpp build" are not a VRAM conflict and must not suggest stopping Pilot.
-            let conflict = !fits && pilot && fit_code == Some("not_enough_vram");
-            let current = app.instance.lock().unwrap().clone();
-            let running_model = if matches!(current.state, "starting" | "running") && !current.file.is_empty() {
-                json!({
-                    "name": current.name,
-                    "file": current.file,
-                    "engine": current.engine,
-                    "port": current.port,
-                    "state": current.state,
-                })
-            } else {
-                Value::Null
+            let context_len = params["context_length"].as_u64().unwrap_or(fallback_ctx as u64);
+            let need_vram = fit_json["need_vram_bytes"].as_u64().unwrap_or(0) as f64 / (1024.0 * 1024.0 * 1024.0);
+            let free_vram = fit_json["free_vram_bytes"].as_u64().map(|v| v as f64 / (1024.0 * 1024.0 * 1024.0));
+            let fit_figures = match free_vram {
+                Some(free) => format!("预计需要约 {:.1} GiB 显存，当前可用约 {:.1} GiB", need_vram, free),
+                None => format!("预计需要约 {:.1} GiB 显存，当前可用显存尚不确定", need_vram),
             };
+            let model_obj = json!({ "name": say, "file": file_name, "engine": "llama_cpp" });
+            // Calling deploy_model again replaces any earlier deploy confirmation card.
+            let old_cards: Vec<PendingConfirm> = {
+                let mut st = app.live.confirms.lock().unwrap_or_else(|p| p.into_inner());
+                let keys: Vec<String> = st.pending.iter().filter(|(_, p)| p.kind == "deploy").map(|(k, _)| k.clone()).collect();
+                keys.into_iter().filter_map(|k| st.pending.remove(&k)).collect()
+            };
+            for old in old_cards {
+                if let Some(cid) = old.payload["conversation_id"].as_str() {
+                    super::conversation::resolve_confirm(&app, cid, "deploy_model", "expired");
+                }
+                for old_call in &old.tool_call_ids {
+                    send_tool_result_to(&app, old_call, json!({
+                        "status": "superseded",
+                        "requires_click": true,
+                        "message": "部署设置已更新，之前的确认卡已作废；请等待用户在新卡片上点击 Deploy。",
+                    })).await;
+                }
+                emit_live(&handle, json!({ "type": "live.confirm.resolved", "id": old.id, "status": "expired", "reason": "replaced" }));
+            }
             let card_id = format!("confirm-{}", {
                 let mut st = app.live.confirms.lock().unwrap();
                 st.next_id += 1;
@@ -1142,41 +1231,31 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
             });
             let card = json!({
                 "id": card_id,
-                "tool": name,
-                "kind": "start_engine",
+                "tool": "deploy_model",
+                "kind": "deploy",
                 "requires_click": true,
-                "model": {
-                    "name": row["name"],
-                    "repo": repo,
-                    "file": file_name,
-                    "display": display,
-                    "library_id": library_id,
-                    "revision": revision,
-                    "engine": "llama_cpp",
-                },
+                "model": model_obj,
+                "params": params,
                 "fit": fit_json,
-                "pilot_running": pilot,
-                "can_offline_pilot": conflict,
-                "vram_conflict": conflict,
-                "will_stop_current": !running_model.is_null(),
-                "running_model": running_model,
+                "pilot_stops": true,
             });
-            let signature = format!("start_engine|{repo}|{file_name}");
+            let signature = format!("deploy_model|{repo}|{file_name}|{preset_req}|{context_len}");
             let pending = PendingConfirm {
-                id: card_id,
+                id: card_id.clone(),
                 generation: tool_confirm_gen,
-                kind: "start_engine".into(),
+                kind: "deploy".into(),
                 tool_call_ids: vec![call_id.clone()],
                 signature,
                 card,
                 payload: json!({
                     "repo": repo, "file": file_name, "library_id": library_id,
-                    "revision": revision, "display": display,
-                    "conversation_id": conversation_id,
+                    "revision": revision, "say": say, "quant": quant,
+                    "model": model_obj, "params": params, "fit": fit_json,
+                    "start_preset": start_preset, "conversation_id": conversation_id,
                 }),
             };
             if let Some(cid) = &conversation_id {
-                super::conversation::append_entry(&app, cid, "confirm", &format!("确认启动 {}", display), Some("start_engine"), Some("pending"));
+                super::conversation::append_entry(&app, cid, "confirm", &format!("确认部署 {}（预设 {}，上下文 {}）", say, preset_req, context_len), Some("deploy_model"), Some("pending"));
             }
             if let Err(ids) = register_pending(&app, &handle, pending) {
                 for id in ids {
@@ -1184,6 +1263,20 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
                 }
                 return;
             }
+            let result = json!({
+                "status": "awaiting_confirmation",
+                "requires_click": true,
+                "tool": "deploy_model",
+                "model": say,
+                "params": params,
+                "fit": fit_json,
+                "pilot_stops": true,
+                "message": format!(
+                    "请把设置告诉用户：模型 {}，上下文长度 {}，预设 {}；{}。必须等用户在屏幕上点击 Deploy 按钮才会停止 Pilot 并启动模型；现在还没有启动。",
+                    say, context_len, preset_req, fit_figures
+                ),
+            });
+            send_tool_result_to(&app, &call_id, result).await;
             let _ = gen;
             return;
         }
@@ -1570,39 +1663,49 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
             });
             return Ok(result);
         }
-        "start_engine" => {
-            if offline_pilot {
-                let stopped = super::stop_owned_inner(app, handle).await;
-                emit_live(handle, json!({ "type": "live.pilot.stopped", "stopped": stopped }));
-            }
+        "deploy" => {
             let repo = pending.payload["repo"].as_str().unwrap_or("").to_string();
             let file = pending.payload["file"].as_str().unwrap_or("").to_string();
             let library_id = pending.payload["library_id"].as_str().map(str::to_string);
             let revision = pending.payload["revision"].as_str().map(str::to_string);
-            let display = pending.payload["display"].as_str().unwrap_or(&file).to_string();
+            let say = pending.payload["say"].as_str().unwrap_or(&file).to_string();
+            let params = pending.payload["params"].clone();
+            let start_preset = pending.payload["start_preset"].as_str().unwrap_or("balanced").to_string();
             let result = json!({
                 "status": "starting",
-                "tool": "start_engine",
-                "model": display,
+                "tool": "deploy_model",
+                "model": say,
+                "params": params,
                 "user_confirmed_on_screen": true,
-                "message": "用户已在屏幕上点击确认，模型正在启动，不要再向用户确认。",
+                "message": "用户已在屏幕上点击确认 Deploy。现在会先停止 Pilot 释放显存，再按这些设置启动模型；不要再向用户确认。",
             });
             for cid in &pending.tool_call_ids {
                 send_tool_result(app, cid, result.clone()).await;
             }
+            let ctx = params["context_length"].as_u64().unwrap_or(4096);
+            let text_stop = format!("正在停止 Pilot，准备部署 {}（预设 {}，上下文长度 {}）", say, params["preset"], ctx);
             if let Some(cid) = pending_conversation.as_deref() {
-                super::conversation::append_entry(app, cid, "tool", &format!("模型正在启动：{}", display), Some("start_engine"), Some("running"));
+                super::conversation::record_deploy(app, cid, "stopping_pilot", &text_stop, Some(&params));
             }
-            emit_live(handle, json!({ "type": "live.tool.status", "id": id, "status": "running", "tool": "start_engine", "model": display }));
-            let (app2, h2, task_key, card_id, conv2) = (app.clone(), handle.clone(), format!("live_start_{}", now_ms()), id_owned.clone(), pending_conversation.clone());
+            emit_live(handle, deploy_status_event("stopping_pilot", &say, &params, None, None, None));
+            let (app2, h2, card_id, conv2, start_preset2) = (app.clone(), handle.clone(), id_owned.clone(), pending_conversation.clone(), start_preset);
             tokio::spawn(async move {
+                let pilot = pilot_running(&app2).await;
+                stop_pilot_on_screen_confirm(&app2, &h2, pilot).await;
+                let text_start = format!("Pilot 已下线，正在启动 {}（预设 {}，上下文长度 {}）", say, params["preset"], ctx);
+                if let Some(cid) = conv2.as_deref() {
+                    super::conversation::record_deploy(&app2, cid, "starting", &text_start, Some(&params));
+                }
+                emit_live(&h2, deploy_status_event("starting", &say, &params, None, None, None));
+                let t0 = now_ms();
+                let preset_json = json!({ "preset": start_preset2, "ctx": ctx });
                 let res = super::super::engine::start_instance_approved_with_build(
                     &app2,
                     &h2,
                     &repo,
                     &file,
                     "llama_cpp",
-                    json!({}),
+                    preset_json,
                     None,
                     None,
                     revision.as_deref(),
@@ -1612,21 +1715,31 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
                 .await;
                 match res {
                     Ok(()) => {
+                        let inst = app2.instance.lock().unwrap().clone();
+                        let port = (inst.port > 0).then_some(inst.port);
+                        let load_seconds = ((now_ms().saturating_sub(t0) as f64) / 1000.0 * 10.0).round() / 10.0;
+                        let text = format!(
+                            "已部署 {}（预设 {}，上下文长度 {}），端口 {}，加载 {} 秒",
+                            say, params["preset"], ctx,
+                            port.map(|p| p.to_string()).unwrap_or_else(|| "未知".to_string()),
+                            load_seconds,
+                        );
                         if let Some(cid) = conv2.as_deref() {
-                            super::conversation::append_entry(&app2, cid, "tool", &format!("模型已启动：{} 正在运行", display), Some("start_engine"), Some("done"));
+                            super::conversation::record_deploy(&app2, cid, "running", &text, Some(&params));
+                            super::conversation::append_entry(&app2, cid, "tool", &text, Some("deploy_model"), Some("done"));
                         }
-                        emit_live(&h2, json!({ "type": "live.tool.status", "id": card_id, "status": "done", "tool": "start_engine", "model": display }));
-                        send_standalone_event(&app2, format!("模型已启动：{} 正在运行。", display), standalone_event_id(&app2)).await;
+                        emit_live(&h2, deploy_status_event("running", &say, &params, port, Some(load_seconds), None));
+                        emit_live(&h2, json!({ "type": "live.tool.status", "id": card_id, "status": "done", "tool": "deploy_model", "model": say }));
                     }
                     Err(u) => {
-                        let why = u.coded.to_json();
                         let err_text = u.plain();
+                        let text = format!("部署 {} 失败：{}（预设 {}，上下文长度 {}）", say, err_text, params["preset"], ctx);
                         if let Some(cid) = conv2.as_deref() {
-                            super::conversation::append_entry(&app2, cid, "tool", &format!("模型没有启动成功：{}：{}", display, err_text), Some("start_engine"), Some("failed"));
+                            super::conversation::record_deploy(&app2, cid, "failed", &text, Some(&params));
+                            super::conversation::append_entry(&app2, cid, "tool", &text, Some("deploy_model"), Some("failed"));
                         }
-                        emit_live(&h2, json!({ "type": "live.tool.status", "id": card_id, "status": "failed", "tool": "start_engine", "model": display, "error": why }));
-                        let _ = task_key;
-                        send_standalone_event(&app2, format!("模型没有启动成功：{}。", display), standalone_event_id(&app2)).await;
+                        emit_live(&h2, deploy_status_event("failed", &say, &params, None, None, Some(&err_text)));
+                        emit_live(&h2, json!({ "type": "live.tool.status", "id": card_id, "status": "failed", "tool": "deploy_model", "model": say, "error": err_text }));
                     }
                 }
             });
