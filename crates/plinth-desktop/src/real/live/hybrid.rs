@@ -122,11 +122,21 @@ pub fn compute_budget(free_mib: f64, cap_mib: u32) -> Result<HybridBudget, Strin
     compute_budget_with_tower(free_mib, cap_mib, TOWER_RESERVE_MIB)
 }
 
-/// Reads GPU0 free memory exactly as the contract allows: nvidia-smi fallback (no NVML dependency
-/// added here; on Windows the driver installs nvidia-smi into PATH).
+/// The card the hybrid children select: GPU0 by default, or an explicit `CUDA_VISIBLE_DEVICES`
+/// override (first entry when a list is given). The product default stays GPU0 only.
+pub fn selected_cuda_device() -> String {
+    std::env::var("CUDA_VISIBLE_DEVICES")
+        .ok()
+        .and_then(|s| s.split(',').next().map(str::trim).filter(|v| !v.is_empty()).map(str::to_string))
+        .unwrap_or_else(|| "0".into())
+}
+
+/// Reads the selected card's free memory exactly as the contract allows: nvidia-smi fallback (no
+/// NVML dependency added here; on Windows the driver installs nvidia-smi into PATH).
 pub fn read_gpu0_free_mib() -> Result<f64, String> {
+    let device = selected_cuda_device();
     let mut cmd = Command::new("nvidia-smi");
-    cmd.args(["--id=0", "--query-gpu=memory.free", "--format=csv,noheader,nounits"]);
+    cmd.args([&format!("--id={device}"), "--query-gpu=memory.free", "--format=csv,noheader,nounits"]);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -329,8 +339,9 @@ pub fn build_server_args(model: &Path, plan: &HybridPlan) -> Vec<String> {
 }
 
 fn base_env(temp_dir: &Path) -> Vec<(String, String)> {
+    let visible = std::env::var("CUDA_VISIBLE_DEVICES").ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| "0".into());
     vec![
-        ("CUDA_VISIBLE_DEVICES".into(), "0".into()),
+        ("CUDA_VISIBLE_DEVICES".into(), visible),
         ("CUDA_DEVICE_ORDER".into(), "PCI_BUS_ID".into()),
         ("TEMP".into(), temp_dir.display().to_string()),
         ("TMP".into(), temp_dir.display().to_string()),

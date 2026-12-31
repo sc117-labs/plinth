@@ -81,8 +81,8 @@ pub async fn plan_fit_model(app: &Arc<App>, tier: Option<&str>) -> Result<LiveMo
 /// git blob id for these plain files (not a content digest), so they are pinned here; a model GGUF without a published
 /// SHA-256 is refused instead of being downloaded unverified.
 const PINNED_EXTRA_FILES: &[(&str, u64, &str)] = &[
-    ("Q8_0/LICENSE", 11_358, "0d6b045151396f6a72d5ed236f55df7680c527c2788e3152788a7f4f731ff0f5"),
-    ("Q8_0/ATTRIBUTION.txt", 1_282, "43c07274db128a9b8c042fbda4544b136d9f8d0e77221ada7da952292844d3e2"),
+    ("Q8_0/LICENSE", 11_358, "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"),
+    ("Q8_0/ATTRIBUTION.txt", 1_282, "54ec8e84ba328a53fefb67c830e96f17447fa09ec845f3340ba2a2a9f941a44f"),
 ];
 
 fn pinned_extra(path: &str, size: u64) -> Option<&'static str> {
