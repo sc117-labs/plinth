@@ -1283,8 +1283,18 @@ pub fn run_with_limits(lib: &Library, job: &Job, sink: &dyn Progress, budget: Op
             let mut files = Vec::new();
             list_files(&partial, Path::new(""), &mut files);
             files.retain(|p| p != Path::new(WORK_MARKER) && !p.starts_with("steps"));
-            if final_dir.exists() {
-                std::fs::remove_dir_all(&final_dir).at(&final_dir)?;
+            match std::fs::symlink_metadata(&final_dir) {
+                Ok(meta) if meta.is_dir() && !plinth_runtime::path_safe::metadata_is_link(&meta) => {
+                    std::fs::remove_dir_all(&final_dir).at(&final_dir)?;
+                }
+                Ok(_) => {
+                    return Err(Error::Unsupported(format!(
+                        "{} exists and is not a plain conversion folder; Plinth left it in place",
+                        final_dir.display()
+                    )))
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(source) => return Err(Error::Io { path: final_dir, source }),
             }
             // Keep `steps/` and the ownership marker until the move succeeded: a failed rename leaves
             // the completed folder owned and resumable instead of stranding it as "not created by Plinth".
@@ -2216,7 +2226,7 @@ mod tests {
         // A blocking entry at the final path makes remove_dir_all/rename fail after the work completed.
         std::fs::write(&final_dir, b"blocking user file").unwrap();
         let err = run(&lib, &j, &NoProgress).unwrap_err();
-        assert!(err.to_string().contains("i/o error") || err.to_string().contains("directory"), "{err}");
+        assert!(err.to_string().contains("not a plain conversion folder"), "{err}");
         let partial = j.partial_dir(&lib).unwrap();
         assert!(partial.is_dir(), "the completed work folder is kept for retry");
         assert!(partial_is_owned(&partial), "ownership marker must survive the failed publication");
