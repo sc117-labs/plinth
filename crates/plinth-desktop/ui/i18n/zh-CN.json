@@ -4828,6 +4828,7 @@
   "msg.live_agent_connect_failed": "连接没有成功，确认它已经登录后再试（{detail}）",
   "msg.live_agent_busy": "已经有一个任务在进行，等它做完或先停止",
   "msg.live_agent_task_invalid": "任务内容是空的或太长（最多 2000 字）",
+  "msg.live_agent_pi_busy": "Pi 仍在用实时对话的引擎执行任务，请等它完成或先停止 Pi",
   "live.no_tools": "还没有调用工具",
   "live.audio_failed": "声音播放失败：{detail}",
   "live.tool_name_get_hardware": "查看电脑硬件",

@@ -1522,3 +1522,26 @@ fn model_plan_disk_check_counts_resume_bytes_and_refuses_short_space() {
     assert!(err.contains("not enough free disk space"), "{err}");
     assert!(err.contains("GB"), "{err}");
 }
+
+#[test]
+fn selected_model_tier_from_settings_wins_over_newest_mtime() {
+    let d = tempfile::tempdir().unwrap();
+    let app = App::for_test(d.path());
+    let dir = d.path().join("models_fit");
+    std::fs::create_dir_all(&dir).unwrap();
+    let old = dir.join("MiniCPM-o-5_5-FIT-Q3_K_M.gguf");
+    let newer = dir.join(FIT_MODEL_FILE);
+    std::fs::write(&old, b"old").unwrap();
+    std::fs::write(&newer, b"newer").unwrap();
+    // Make the Q4_K_S file the newest by mtime; the old selection would otherwise lose.
+    let _ = std::fs::File::options().write(true).open(&old).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(3600));
+    app.ui.lock().unwrap()["live_model_dir"] = json!(dir.display().to_string());
+    let loc = locate_model(&app, d.path(), None).unwrap();
+    assert_eq!(loc.file, Some(newer.clone()), "without a pick the newest file is used");
+    remember_selected_model(&app, "MiniCPM-o-5_5-FIT-Q3_K_M.gguf");
+    let loc = locate_model(&app, d.path(), None).unwrap();
+    assert_eq!(loc.file, Some(old.clone()), "the user's chosen downloaded tier is used again");
+    remember_selected_model(&app, "missing.gguf");
+    let loc = locate_model(&app, d.path(), None).unwrap();
+    assert_eq!(loc.file, Some(newer), "a missing selection falls back to the normal scan");
+}

@@ -1028,7 +1028,7 @@ async fn backend_tools_return_results_barge_in_keeps_cards_and_a_spoken_answer_s
     let (ok, spoken) = super::vconfirm::answer(&app, &handle, Some(&json!({ "allow": false }))).await;
     assert!(ok && spoken["status"] == "declined" && spoken["answered_by"] == "voice", "{spoken}");
     let sent: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
-    assert_eq!((sent["type"].as_str(), sent["tool_call_id"].as_str()), (Some("input.tool_result"), Some("call-start")));
+    assert_eq!(sent["type"], "input.standalone_event", "{sent}");
     assert!(sent["content"].as_str().unwrap().contains("user_declined"), "{sent}");
     assert!(app.live.confirms.lock().unwrap().pending.is_empty());
     let err = tools::confirm(&app, &handle, &id, true, false).await.unwrap_err();

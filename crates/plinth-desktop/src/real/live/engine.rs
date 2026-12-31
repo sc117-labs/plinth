@@ -480,6 +480,30 @@ pub fn select_model_file(dir: &Path) -> Option<PathBuf> {
     others.into_iter().next().map(|f| f.1)
 }
 
+/// The FIT file the user last chose in the Live settings picker; selection must survive the
+/// newest-file heuristic when several tiers are installed.
+pub const SELECTED_MODEL_KEY: &str = "live_model_selected";
+
+pub fn remember_selected_model(app: &App, file_name: &str) {
+    let name = Path::new(file_name).file_name().and_then(|n| n.to_str()).unwrap_or("").trim();
+    if name.is_empty() {
+        return;
+    }
+    if let Ok(mut ui) = app.ui.lock() {
+        ui[SELECTED_MODEL_KEY] = json!(name);
+    }
+    app.save_ui();
+}
+
+fn selected_model_file(app: &App, dir: &Path) -> Option<PathBuf> {
+    let name = app.ui.lock().ok()?.get(SELECTED_MODEL_KEY)?.as_str()?.trim().to_string();
+    if name.is_empty() || name.contains(['/', '\\']) {
+        return None;
+    }
+    let p = dir.join(&name);
+    (p.is_file() && is_fit_file_name(&name)).then_some(p)
+}
+
 pub fn model_kind_of(path: &Path) -> &'static str {
     match path.file_name().and_then(|n| n.to_str()) {
         Some(n) if is_fit_file_name(n) => "fit",
@@ -498,11 +522,12 @@ pub struct ModelLocation {
     pub explicit_file: bool,
 }
 
-fn model_location(raw: &Path, source: &'static str) -> ModelLocation {
+fn model_location(app: &App, raw: &Path, source: &'static str) -> ModelLocation {
     if raw.is_file() {
         return ModelLocation { dir: raw.parent().unwrap_or(raw).to_path_buf(), file: Some(raw.to_path_buf()), source, explicit_file: true };
     }
-    ModelLocation { dir: raw.to_path_buf(), file: select_model_file(raw), source, explicit_file: false }
+    let file = selected_model_file(app, raw).or_else(|| select_model_file(raw));
+    ModelLocation { dir: raw.to_path_buf(), file, source, explicit_file: false }
 }
 
 /// Configured local model folder/file, then engine-root FIT, then the active library, then the
@@ -511,15 +536,15 @@ fn model_location(raw: &Path, source: &'static str) -> ModelLocation {
 pub fn locate_model(app: &App, library_root: &Path, engine_root: Option<&Path>) -> Option<ModelLocation> {
     let from_ui = app.ui.lock().ok().and_then(|u| u.get("live_model_dir").and_then(Value::as_str).map(|s| s.trim().to_string())).filter(|s| !s.is_empty());
     if let Some(dir) = from_ui {
-        return Some(model_location(Path::new(&dir), "settings"));
+        return Some(model_location(app, Path::new(&dir), "settings"));
     }
     if let Some(dir) = std::env::var_os("PLINTH_LIVE_MODEL_DIR").map(PathBuf::from).filter(|p| !p.as_os_str().is_empty()) {
-        return Some(model_location(&dir, "env"));
+        return Some(model_location(app, &dir, "env"));
     }
     if let Some(root) = engine_root {
         for folder in ["models", "models_fit"] {
             let dir = root.join(folder);
-            if let Some(cand) = find_fit_file(&dir) {
+            if let Some(cand) = selected_model_file(app, &dir).or_else(|| find_fit_file(&dir)) {
                 return Some(ModelLocation { dir, file: Some(cand), source: "engine", explicit_file: false });
             }
         }
@@ -530,8 +555,11 @@ pub fn locate_model(app: &App, library_root: &Path, engine_root: Option<&Path>) 
         if let Ok(rd) = std::fs::read_dir(&repo) {
             let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
             dirs.sort();
-            // a FIT file of any tier first, then the official file
-            // (a folder that has all its companion files comes before one that has only the model, e.g. the `-q8` sibling)
+            // The tier the user last downloaded/chose wins when it is complete, then a FIT file of any tier,
+            // then the official file (a folder with all companions comes before a model-only sibling).
+            if let Some(d) = dirs.iter().find(|d| selected_model_file(app, d).is_some() && missing_components(d).is_empty()) {
+                return Some(ModelLocation { dir: d.clone(), file: selected_model_file(app, d), source: "library", explicit_file: false });
+            }
             let fit: Vec<(&PathBuf, PathBuf)> = dirs.iter().filter_map(|d| find_fit_file(d).map(|f| (d, f))).collect();
             if let Some((d, f)) = fit.iter().find(|(d, _)| missing_components(d).is_empty()).or_else(|| fit.first()) {
                 return Some(ModelLocation { dir: (*d).clone(), file: Some(f.clone()), source: "library", explicit_file: false });

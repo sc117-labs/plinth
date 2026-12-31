@@ -362,6 +362,7 @@ pub async fn live_model_download(handle: AppHandle, app: A<'_>, req: Option<Mode
     let root = app.library_root().await;
     let dir = super::model::model_dir_for_repo(&root, &plan.repo, &plan.revision);
     if let Some(done) = super::model::finished_dir(&dir, &plan.main_file) {
+        super::engine::remember_selected_model(&app, &plan.main_file);
         return Ok(json!({ "status": "present", "model_dir": done.display().to_string() }));
     }
     let (task, ctl) = app.register_task("live")?;
@@ -399,6 +400,9 @@ pub async fn live_model_download(handle: AppHandle, app: A<'_>, req: Option<Mode
             } else {
                 r.error = result.err().filter(|_| !cancelled);
             }
+        }
+        if ok {
+            super::engine::remember_selected_model(&app, &main_file);
         }
         ctl2.done.store(true, std::sync::atomic::Ordering::SeqCst);
     });
