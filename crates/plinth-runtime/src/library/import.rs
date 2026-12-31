@@ -53,7 +53,7 @@ impl Library {
     /// that holds several models is imported one candidate at a time, after [`scan_import`] listed them and the
     /// person (or `--only`/`--all`) picked some: [`Library::import_selected`].
     pub fn import_folder(&self, src: &Path, sink: &dyn ProgressSink) -> Result<ImportReport> {
-        let _guard = self.lock_store();
+        let _guard = self.lock_store()?;
         let cas = self.open_cas()?;
         self.import_inner(cas, src, OnConflict::Refuse, sink)
     }
@@ -62,7 +62,7 @@ impl Library {
     /// it (issue #145). A folder with the same content is never replaced: its record is refreshed instead, so the same
     /// call is safe to make twice.
     pub fn import_folder_replacing(&self, src: &Path, sink: &dyn ProgressSink) -> Result<ImportReport> {
-        let _guard = self.lock_store();
+        let _guard = self.lock_store()?;
         let cas = self.open_cas()?;
         self.import_inner(cas, src, OnConflict::Replace, sink)
     }
@@ -70,7 +70,7 @@ impl Library {
     /// Like [`Library::import_folder`] with a caller-supplied store handle (tests use it to force the cross-volume
     /// path).
     pub fn import_folder_with(&self, cas: Cas, src: &Path, sink: &dyn ProgressSink) -> Result<ImportReport> {
-        let _guard = self.lock_store();
+        let _guard = self.lock_store()?;
         self.import_inner(cas, src, OnConflict::Refuse, sink)
     }
 
@@ -88,7 +88,7 @@ impl Library {
     /// `keys` are candidate ids, folder names or relative paths, as [`ImportScan::candidates`] lists them. A key
     /// that names no candidate refuses the whole import, so a typo never imports something else.
     pub fn import_selected(&self, src: &Path, keys: &[String], sink: &dyn ProgressSink) -> Result<Vec<ImportReport>> {
-        let _guard = self.lock_store();
+        let _guard = self.lock_store()?;
         let cas = self.open_cas()?;
         self.import_selected_inner(cas, src, keys, OnConflict::Refuse, sink, false)
     }
@@ -96,21 +96,21 @@ impl Library {
     /// [`Library::import_selected`] for a person who chose to replace a model that is already in the library with other
     /// files (issue #145). Same content is never replaced: its record is refreshed instead.
     pub fn import_selected_replacing(&self, src: &Path, keys: &[String], sink: &dyn ProgressSink) -> Result<Vec<ImportReport>> {
-        let _guard = self.lock_store();
+        let _guard = self.lock_store()?;
         let cas = self.open_cas()?;
         self.import_selected_inner(cas, src, keys, OnConflict::Replace, sink, false)
     }
 
     /// [`Library::import_selected`] with a caller-supplied store handle (tests).
     pub fn import_selected_with(&self, cas: Cas, src: &Path, keys: &[String], sink: &dyn ProgressSink) -> Result<Vec<ImportReport>> {
-        let _guard = self.lock_store();
+        let _guard = self.lock_store()?;
         self.import_selected_inner(cas, src, keys, OnConflict::Refuse, sink, false)
     }
 
     /// Desktop import with explicitly selected parent projectors. The fresh scan
     /// uses the same bounded walk and model IDs as the preview.
     pub fn import_with_projectors(&self, src: &Path, keys: &[String], replace: bool, sink: &dyn ProgressSink) -> Result<Vec<ImportReport>> {
-        let _guard = self.lock_store();
+        let _guard = self.lock_store()?;
         let on = if replace { OnConflict::Replace } else { OnConflict::Refuse };
         self.import_selected_inner(self.open_cas()?, src, keys, on, sink, true)
     }
@@ -238,11 +238,10 @@ impl Library {
                 if on == OnConflict::Refuse {
                     return Err(conflict.into_error(target));
                 }
-                // Replacing is the person's explicit choice: the model that is there goes through the library's own
-                // removal, so its links and its unreferenced blobs go with it (nothing in the user's folders is touched).
-                self.remove_folder_locked(&model_dir, false, None, &crate::recycle::RecycleBin)?;
+                return self.import_replacing_staged(cas, target, &model_dir, &started, sink);
             }
         }
+
         fs::create_dir_all(&model_dir).at(&model_dir)?;
         let total_bytes: u64 = target
             .files
@@ -250,88 +249,8 @@ impl Library {
             .map(|r| fs::metadata(target.dir.join(r)).map(|m| m.len()).unwrap_or(0))
             .sum();
         let task_id = format!("import:{}", target.id);
-        let mut done_bytes = 0u64;
         let mut files = Vec::new();
-
-        for (i, rel) in target.files.iter().enumerate() {
-            let abs = target.dir.join(rel);
-            let rel_str = rel.clone();
-            let size = fs::metadata(&abs).at(&abs)?.len();
-            let emit = |state: TaskState, done: u64, msg: Option<Coded>| {
-                sink.emit(&TaskProgress {
-                    task_id: task_id.clone(),
-                    kind: TaskKind::Import,
-                    state,
-                    label: format!("{rel_str} ({}/{})", i + 1, target.files.len()),
-                    bytes_done: done,
-                    bytes_total: total_bytes,
-                    rate_bps: 0,
-                    eta_secs: None,
-                    endpoint: None,
-                    message: msg,
-                });
-            };
-            emit(TaskState::Verifying, done_bytes, Some(Coded::new(Code::ImportHashing).with("file", rel_str.clone())));
-
-            let opts = ImportOptions {
-                copy: CopyPolicy::forbid(),
-                expect_sha256: None,
-                manifest: Some(target.id.clone()),
-            };
-            // the version of the file that is hashed: its size and modification time before the bytes are read
-            let hashed_version = digests::stat(&abs);
-            let file = match cas.import(&abs, &opts) {
-                Ok(o) => {
-                    let dest = model_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
-                    let mat = cas.materialize(&o.hash, &dest, CopyPolicy::forbid())?;
-                    // Plinth has just hashed this file: the digest is recorded for that version of it (and for the link under
-                    // `models/`, which is the same file when it was hardlinked). A file that changed meanwhile records nothing.
-                    if let Some(at) = hashed_version {
-                        let _ = digests::record_at(&self.root, &abs, &o.hash, digests::Origin::Import, at);
-                        if o.placement == Placement::Hardlinked {
-                            let _ = digests::record_at(&self.root, &dest, &o.hash, digests::Origin::Import, at);
-                        }
-                    }
-                    ImportedFile {
-                        path: rel_str.clone(),
-                        size: o.size,
-                        sha256: o.hash,
-                        role: guess_role(&rel_str),
-                        placement: match o.placement {
-                            Placement::AlreadyPresent => ImportPlacement::AlreadyInStore,
-                            _ => ImportPlacement::Hardlinked,
-                        },
-                        source_link_count: link_count(&abs),
-                        store_blob: Some(o.blob),
-                        materialized: Some(mat.dest),
-                        note: None,
-                    }
-                }
-                Err(CoreError::LinkFailed { reason, .. }) => {
-                    let (hash, n) = sha256_file(&abs)?;
-                    if let Some(at) = hashed_version {
-                        let _ = digests::record_at(&self.root, &abs, &hash, digests::Origin::Import, at);
-                    }
-                    ImportedFile {
-                        path: rel_str.clone(),
-                        size: n,
-                        sha256: hash,
-                        role: guess_role(&rel_str),
-                        placement: ImportPlacement::ReferencedInPlace,
-                        source_link_count: link_count(&abs),
-                        store_blob: None,
-                        materialized: None,
-                        note: Some(Coded::new(Code::ImportNoHardlink).with("reason", reason)),
-                    }
-                }
-                Err(e) => return Err(e.into()),
-            };
-            done_bytes += size;
-            // The screen says what happened to this file: a file of another volume is not linked, and saying so is the
-            // difference between "still importing" and "nothing happens any more".
-            emit(TaskState::Verifying, done_bytes, file.note.clone());
-            files.push(file);
-        }
+        self.import_files_into(cas, target, &model_dir, Some(target.id.clone()), sink, &task_id, total_bytes, &mut files)?;
 
         let rels: Vec<PathBuf> = target.files.iter().map(PathBuf::from).collect();
         let variant = Variant {
@@ -379,6 +298,240 @@ impl Library {
             refreshed: false,
             files,
         })
+    }
+
+    /// A replacement import stages the complete new model in a private sibling folder before the old
+    /// model is touched. If a source file disappears after the preview (or anything else fails while
+    /// hashing/linking), the old model is still complete and usable; only after the staged model has
+    /// its manifest and sidecar is the old record removed and the stage published.
+    fn import_replacing_staged(
+        &self,
+        cas: &mut Cas,
+        target: &ImportTarget,
+        model_dir: &Path,
+        started: &Instant,
+        sink: &dyn ProgressSink,
+    ) -> Result<ImportReport> {
+        self.validate_model_folder_path(model_dir)?;
+        self.check_replacement_extras(target, model_dir)?;
+        let parent = model_dir.parent().ok_or_else(|| Error::InvalidRequest("the model folder has no parent".into()))?;
+        let token = replacement_token();
+        let staging = parent.join(format!(".plinth-import-{}", token));
+        let temp_manifest = format!("__plinth_importing__{}", token);
+        fs::create_dir_all(parent).at(parent)?;
+        fs::create_dir(&staging).at(&staging)?;
+        let total_bytes: u64 = target
+            .files
+            .iter()
+            .map(|r| fs::metadata(target.dir.join(r)).map(|m| m.len()).unwrap_or(0))
+            .sum();
+        let task_id = format!("import:{}", target.id);
+        let mut files = Vec::new();
+        let staged = (|| -> Result<()> {
+            self.import_files_into(cas, target, &staging, Some(temp_manifest.clone()), sink, &task_id, total_bytes, &mut files)?;
+            let rels: Vec<PathBuf> = target.files.iter().map(PathBuf::from).collect();
+            let variant = Variant {
+                schema: MANIFEST_SCHEMA,
+                id: target.id.clone(),
+                family: target.folder.to_lowercase(),
+                variant: VariantTag::Custom,
+                name: guess_quant(&target.folder, &rels).unwrap_or_else(|| target.folder.clone()),
+                engines: vec![],
+                files: files
+                    .iter()
+                    .map(|f| ManifestFile { path: f.path.clone(), role: f.role, size: f.size, sha256: f.sha256.clone(), shared: false })
+                    .collect(),
+            };
+            variant.save(&staging.join(MANIFEST_FILE))?;
+            write_sidecar(&staging, target, &files)?;
+            Ok(())
+        })();
+        if let Err(e) = staged {
+            let _ = fs::remove_dir_all(&staging);
+            let hashes = blob_hashes(&files);
+            let _ = cas.remove_manifest(&temp_manifest);
+            let _ = cas.delete_unreferenced(hashes.iter().map(String::as_str));
+            return Err(e);
+        }
+
+        // Every new file is now safely in the store/links and recorded in the staged manifest. Only
+        // now does the old model's record go; user files added inside the old folder are preserved
+        // (remove_folder_locked removes only Plinth's own files) and never overwritten by the stage.
+        if let Err(e) = self.remove_folder_locked(model_dir, false, None, &crate::recycle::RecycleBin) {
+            let _ = fs::remove_dir_all(&staging);
+            let hashes = blob_hashes(&files);
+            let _ = cas.remove_manifest(&temp_manifest);
+            let _ = cas.delete_unreferenced(hashes.iter().map(String::as_str));
+            return Err(e);
+        }
+        if let Err(e) = publish_stage(&staging, model_dir) {
+            // The old record is gone; keep the complete staged model and its blob references so the
+            // bytes are not lost.
+            return Err(e);
+        }
+        let hashes = blob_hashes(&files);
+        cas.add_refs(&target.id, hashes.iter().map(String::as_str))?;
+        if !hashes.is_empty() {
+            cas.remove_manifest(&temp_manifest)?;
+        }
+        // Final paths in the report point at the published folder, and linked files record their digest there.
+        for f in &mut files {
+            if let Some(dest) = f.materialized.take() {
+                let rel = dest.strip_prefix(&staging).unwrap_or(&dest).to_path_buf();
+                let final_dest = model_dir.join(rel);
+                if f.placement == ImportPlacement::Hardlinked {
+                    if let Some(at) = digests::stat(&final_dest) {
+                        let _ = digests::record_at(&self.root, &final_dest, &f.sha256, digests::Origin::Import, at);
+                    }
+                }
+                f.materialized = Some(final_dest);
+            }
+        }
+        forget_folder(&self.root, model_dir);
+        sink.emit(&TaskProgress {
+            task_id,
+            kind: TaskKind::Import,
+            state: TaskState::Done,
+            label: target.id.clone(),
+            bytes_done: total_bytes,
+            bytes_total: total_bytes,
+            rate_bps: 0,
+            eta_secs: None,
+            endpoint: None,
+            message: Some(Coded::new(Code::ImportDone).with("count", files.len())),
+        });
+        let bytes_linked = files.iter().filter(|f| f.placement != ImportPlacement::ReferencedInPlace).map(|f| f.size).sum();
+        let bytes_referenced = files.iter().filter(|f| f.placement == ImportPlacement::ReferencedInPlace).map(|f| f.size).sum();
+        Ok(ImportReport {
+            source: target.dir.clone(),
+            model_dir: model_dir.to_path_buf(),
+            manifest_path: model_dir.join(MANIFEST_FILE),
+            manifest_id: target.id.clone(),
+            bytes_total: total_bytes,
+            bytes_linked,
+            bytes_referenced,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            refreshed: false,
+            files,
+        })
+    }
+
+    /// Refuse a replacement that would overwrite a file a person placed in the old model folder.
+    /// Old manifest-listed files belong to the old model and are removed; anything else is theirs.
+    fn check_replacement_extras(&self, target: &ImportTarget, model_dir: &Path) -> Result<()> {
+        let old = Variant::load(&model_dir.join(MANIFEST_FILE)).ok();
+        let old_paths: BTreeSet<String> = old
+            .as_ref()
+            .map(|m| m.files.iter().map(|f| normalize_rel(&f.path)).collect())
+            .unwrap_or_default();
+        for rel in &target.files {
+            let dest = model_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+            if fs::symlink_metadata(&dest).is_err() {
+                continue;
+            }
+            if !old_paths.contains(&normalize_rel(rel)) {
+                return Err(Error::InvalidRequest(format!(
+                    "{} holds a file that is not part of the old model and would be overwritten by the replacement; nothing was changed. Move that file out of the model folder first.",
+                    dest.display()
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn import_files_into(
+        &self,
+        cas: &mut Cas,
+        target: &ImportTarget,
+        dest_dir: &Path,
+        manifest_ref: Option<String>,
+        sink: &dyn ProgressSink,
+        task_id: &str,
+        total_bytes: u64,
+        files: &mut Vec<ImportedFile>,
+    ) -> Result<()> {
+        let mut done_bytes = 0u64;
+        for (i, rel) in target.files.iter().enumerate() {
+            let abs = target.dir.join(rel);
+            let rel_str = rel.clone();
+            let size = fs::metadata(&abs).at(&abs)?.len();
+            let emit = |state: TaskState, done: u64, msg: Option<Coded>| {
+                sink.emit(&TaskProgress {
+                    task_id: task_id.to_string(),
+                    kind: TaskKind::Import,
+                    state,
+                    label: format!("{rel_str} ({}/{})", i + 1, target.files.len()),
+                    bytes_done: done,
+                    bytes_total: total_bytes,
+                    rate_bps: 0,
+                    eta_secs: None,
+                    endpoint: None,
+                    message: msg,
+                });
+            };
+            emit(TaskState::Verifying, done_bytes, Some(Coded::new(Code::ImportHashing).with("file", rel_str.clone())));
+
+            let opts = ImportOptions {
+                copy: CopyPolicy::forbid(),
+                expect_sha256: None,
+                manifest: manifest_ref.clone(),
+            };
+            // the version of the file that is hashed: its size and modification time before the bytes are read
+            let hashed_version = digests::stat(&abs);
+            let file = match cas.import(&abs, &opts) {
+                Ok(o) => {
+                    let dest = dest_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+                    let mat = cas.materialize(&o.hash, &dest, CopyPolicy::forbid())?;
+                    // Plinth has just hashed this file: the digest is recorded for that version of it (and for the link under
+                    // `models/`, which is the same file when it was hardlinked). A file that changed meanwhile records nothing.
+                    if let Some(at) = hashed_version {
+                        let _ = digests::record_at(&self.root, &abs, &o.hash, digests::Origin::Import, at);
+                        if manifest_ref.as_deref() == Some(target.id.as_str()) && o.placement == Placement::Hardlinked {
+                            let _ = digests::record_at(&self.root, &dest, &o.hash, digests::Origin::Import, at);
+                        }
+                    }
+                    ImportedFile {
+                        path: rel_str.clone(),
+                        size: o.size,
+                        sha256: o.hash,
+                        role: guess_role(&rel_str),
+                        placement: match o.placement {
+                            Placement::AlreadyPresent => ImportPlacement::AlreadyInStore,
+                            _ => ImportPlacement::Hardlinked,
+                        },
+                        source_link_count: link_count(&abs),
+                        store_blob: Some(o.blob),
+                        materialized: Some(mat.dest),
+                        note: None,
+                    }
+                }
+                Err(CoreError::LinkFailed { reason, .. }) => {
+                    let (hash, n) = sha256_file(&abs)?;
+                    if let Some(at) = hashed_version {
+                        let _ = digests::record_at(&self.root, &abs, &hash, digests::Origin::Import, at);
+                    }
+                    ImportedFile {
+                        path: rel_str.clone(),
+                        size: n,
+                        sha256: hash,
+                        role: guess_role(&rel_str),
+                        placement: ImportPlacement::ReferencedInPlace,
+                        source_link_count: link_count(&abs),
+                        store_blob: None,
+                        materialized: None,
+                        note: Some(Coded::new(Code::ImportNoHardlink).with("reason", reason)),
+                    }
+                }
+                Err(e) => return Err(e.into()),
+            };
+            done_bytes += size;
+            // The screen says what happened to this file: a file of another volume is not linked, and saying so is the
+            // difference between "still importing" and "nothing happens any more".
+            emit(TaskState::Verifying, done_bytes, file.note.clone());
+            files.push(file);
+        }
+        Ok(())
     }
 
     /// The same model, picked again (issue #145): the picked folder holds exactly the files the manifest records, so
@@ -472,6 +625,82 @@ impl Library {
             files,
         })
     }
+}
+
+/// A private token for one staged replacement and its temporary CAS manifest reference.
+fn replacement_token() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    format!("{}-{:x}-{:x}", std::process::id(), nanos, NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+fn normalize_rel(rel: &str) -> String {
+    let s = rel.replace('\\', "/");
+    #[cfg(windows)]
+    {
+        s.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        s
+    }
+}
+
+fn blob_hashes(files: &[ImportedFile]) -> Vec<String> {
+    let mut out: Vec<String> = files
+        .iter()
+        .filter_map(|f| f.store_blob.as_ref())
+        .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Move the completed staging folder to its final model folder, merging into an existing folder
+/// when a person's own files kept that folder alive. Never overwrites an existing entry.
+fn publish_stage(staging: &Path, model_dir: &Path) -> Result<()> {
+    if fs::symlink_metadata(model_dir).is_err() {
+        match fs::rename(staging, model_dir) {
+            Ok(()) => return Ok(()),
+            Err(e) if fs::symlink_metadata(model_dir).is_ok() => {
+                let _ = e;
+            }
+            Err(e) => return Err(Error::io(model_dir, e)),
+        }
+    }
+    if !matches!(fs::symlink_metadata(model_dir).map(|m| m.is_dir() && !m.file_type().is_symlink()), Ok(true)) {
+        return Err(Error::InvalidRequest(format!("{} is not a plain folder for the imported model", model_dir.display())));
+    }
+    move_stage_entries(staging, model_dir)?;
+    let _ = fs::remove_dir(staging);
+    Ok(())
+}
+
+fn move_stage_entries(from: &Path, to: &Path) -> Result<()> {
+    for e in fs::read_dir(from).at(from)? {
+        let e = e.at(from)?;
+        let src = e.path();
+        let dest = to.join(e.file_name());
+        let ft = e.file_type().at(&src)?;
+        if ft.is_symlink() || (!ft.is_file() && !ft.is_dir()) {
+            return Err(Error::InvalidRequest(format!("{} is a link or special file and cannot be published", src.display())));
+        }
+        if ft.is_dir() {
+            if fs::symlink_metadata(&dest).is_ok() && !fs::symlink_metadata(&dest).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()) {
+                return Err(Error::InvalidRequest(format!("{} already exists and is not a folder", dest.display())));
+            }
+            fs::create_dir_all(&dest).at(&dest)?;
+            move_stage_entries(&src, &dest)?;
+        } else {
+            if fs::symlink_metadata(&dest).is_ok() {
+                return Err(Error::InvalidRequest(format!("{} already exists; nothing was overwritten", dest.display())));
+            }
+            fs::rename(&src, &dest).at(&dest)?;
+        }
+    }
+    Ok(())
 }
 
 /// How one file of a refreshed import is held: the link the earlier import made (its bytes are the blob of the hash the
@@ -2987,6 +3216,84 @@ mod tests {
         // and the new model's own bytes are in the store, referenced by it
         let new_hash = &rep.files[0].sha256;
         assert!(lib.store_dir().join("sha256").join(&new_hash[..2]).join(new_hash).is_file());
+    }
+
+    /// A replacement that fails after the preview (here a source file disappears while the new folder
+    /// is being imported) must leave the old model complete and usable. The old code removed the old
+    /// model before reading the new files, so the disappearance left nothing in the library.
+    #[test]
+    fn a_replacement_whose_source_disappears_keeps_the_old_model_complete() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let old_src = d.path().join("old/Model");
+        write(&old_src.join("old-Q4_K_M.gguf"), b"old model bytes");
+        let first = lib.import_folder(&old_src, &crate::progress::NullSink).unwrap();
+        let old_manifest = fs::read(first.model_dir.join(MANIFEST_FILE)).unwrap();
+        let old_sidecar = fs::read(first.model_dir.join(IMPORT_SIDECAR)).unwrap();
+        let old_link = first.model_dir.join("old-Q4_K_M.gguf");
+        assert!(old_link.is_file());
+        let old_blob = first.files[0].store_blob.clone().unwrap();
+        assert!(old_blob.is_file());
+
+        let new_src = d.path().join("new/Model");
+        write(&new_src.join("new1-Q4_K_M.gguf"), b"new one");
+        let second = new_src.join("new2-Q4_K_M.gguf");
+        write(&second, b"new two");
+        let sink = crate::progress::FnSink(move |p: &crate::progress::TaskProgress| {
+            if p.state == crate::progress::TaskState::Verifying && p.label.contains("new2") {
+                let _ = fs::remove_file(&second);
+            }
+        });
+        let err = lib.import_folder_replacing(&new_src, &sink).unwrap_err();
+        assert!(err.to_string().contains("new2"), "the failure names the missing source: {err}");
+        assert_eq!(fs::read(first.model_dir.join(MANIFEST_FILE)).unwrap(), old_manifest, "the old manifest is untouched");
+        assert_eq!(fs::read(first.model_dir.join(IMPORT_SIDECAR)).unwrap(), old_sidecar, "the old sidecar is untouched");
+        assert!(old_link.is_file(), "the old model links are still there");
+        assert!(old_blob.is_file(), "the old model's blob is still there");
+        assert_eq!(fs::read(&old_link).unwrap(), b"old model bytes");
+        let rows = lib.import_scan(&old_src).unwrap();
+        assert_eq!(rows.candidates.len(), 1);
+        // No half-made staging folder survives the failed attempt.
+        let repo = first.model_dir.parent().unwrap();
+        assert!(!fs::read_dir(repo).unwrap().any(|e| e.ok().is_some_and(|e| e.file_name().to_string_lossy().starts_with(".plinth-import-"))));
+    }
+
+    /// A replacement keeps a file the person placed in the old model folder, and never overwrites it.
+    #[test]
+    fn a_replacement_keeps_a_user_file_in_the_old_folder() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let sink = crate::progress::NullSink;
+        let old_src = d.path().join("old/Model");
+        write(&old_src.join("old-Q4_K_M.gguf"), b"old model bytes");
+        let first = lib.import_folder(&old_src, &sink).unwrap();
+        fs::write(first.model_dir.join("notes.txt"), b"my notes").unwrap();
+        let new_src = d.path().join("new/Model");
+        write(&new_src.join("new-Q8_0.gguf"), b"new model bytes");
+        let rep = lib.import_folder_replacing(&new_src, &sink).unwrap();
+        assert!(rep.model_dir.join("new-Q8_0.gguf").is_file());
+        assert!(!rep.model_dir.join("old-Q4_K_M.gguf").exists());
+        assert_eq!(fs::read(rep.model_dir.join("notes.txt")).unwrap(), b"my notes", "the user's file in the folder is never deleted");
+    }
+
+    /// A replacement refuses to overwrite a user file whose name the new model also uses; the old
+    /// model stays intact and nothing is changed.
+    #[test]
+    fn a_replacement_refuses_to_overwrite_a_user_file_with_a_new_model_file_name() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let sink = crate::progress::NullSink;
+        let old_src = d.path().join("old/Model");
+        write(&old_src.join("old-Q4_K_M.gguf"), b"old model bytes");
+        let first = lib.import_folder(&old_src, &sink).unwrap();
+        fs::write(first.model_dir.join("new-Q8_0.gguf"), b"the person's own file").unwrap();
+        let new_src = d.path().join("new/Model");
+        write(&new_src.join("new-Q8_0.gguf"), b"new model bytes");
+        let err = lib.import_folder_replacing(&new_src, &sink).unwrap_err();
+        assert!(matches!(err, Error::InvalidRequest(_)), "{err}");
+        assert_eq!(fs::read(first.model_dir.join("new-Q8_0.gguf")).unwrap(), b"the person's own file");
+        assert!(first.model_dir.join("old-Q4_K_M.gguf").is_file(), "the old model was not removed");
+        assert!(first.model_dir.join(MANIFEST_FILE).is_file());
     }
 
     /// The same conflict for a model imported by an older Plinth: its message says the source folder was not recorded,

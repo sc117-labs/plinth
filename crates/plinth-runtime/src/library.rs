@@ -115,6 +115,7 @@ fn check_segment(what: &str, s: &str) -> Result<()> {
 }
 
 pub mod folder_index;
+pub mod gate;
 pub use folder_index::{forget_folder, FolderIndex, INDEX_FILE};
 
 mod remove;
@@ -206,9 +207,13 @@ impl Library {
         self.downloads_dir().join("quarantine")
     }
 
-    /// Hold this while mutating the store (import, gc). The library's handles share it within the process.
-    pub fn lock_store(&self) -> MutexGuard<'_, ()> {
-        self.activity.store.lock().unwrap_or_else(|p| p.into_inner())
+    /// Hold this while mutating the store (import, gc). The library's handles share the process mutex
+    /// within the process, and a cross-process store gate serializes other Plinth processes using the
+    /// same library (for example the CLI and the desktop app) so one cannot overwrite another's CAS index.
+    pub fn lock_store(&self) -> Result<StoreLock<'_>> {
+        let mutex = self.activity.store.lock().unwrap_or_else(|p| p.into_inner());
+        let cross = gate::LibraryGate::store(&self.root)?;
+        Ok(StoreLock { _mutex: mutex, _cross: cross })
     }
 
     /// Hold this for the length of a library move: the store cannot be written while the files move, and no download can
@@ -521,6 +526,12 @@ pub fn pack_companions(dir: &Path) -> Vec<String> {
 
 /// A folder as a person reads it: the absolute path when the folder is there (a relative path, a `.` or a link is
 /// resolved), and Windows' `\\?\` prefix dropped. A path that does not resolve is returned as it was given.
+/// The held store mutation lock: the process-local mutex plus the cross-process store gate.
+pub struct StoreLock<'a> {
+    _mutex: MutexGuard<'a, ()>,
+    _cross: gate::LibraryGate,
+}
+
 /// The library handed to a move: what it holds, and the downloads that are running while it is held.
 pub struct MoveLock<'a> {
     _store: MutexGuard<'a, ()>,
@@ -1076,4 +1087,25 @@ mod tests {
         }
     }
 
+
+    /// A second Plinth process holding the library's store gate blocks a mutation instead of letting two
+    /// processes read-modify-write the CAS index and model folders concurrently.
+    #[test]
+    fn a_store_gate_held_by_another_writer_refuses_an_import_until_released() {
+        crate::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("lib");
+        let lib = Library::open(&root).unwrap();
+        let src = d.path().join("src").join("Model");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("M-Q4_K_M.gguf"), b"weights").unwrap();
+        let held = gate::LibraryGate::store(&root).unwrap();
+        let err = lib.import_folder(&src, &crate::progress::NullSink).unwrap_err();
+        assert!(matches!(err, Error::Unsupported(_)), "{err}");
+        assert!(err.to_string().contains("another Plinth process"), "{err}");
+        assert!(!lib.model_dir("local", "Model", "imported").unwrap().exists(), "nothing was written while refused");
+        drop(held);
+        let rep = lib.import_folder(&src, &crate::progress::NullSink).unwrap();
+        assert!(rep.model_dir.join("M-Q4_K_M.gguf").is_file());
+    }
 }

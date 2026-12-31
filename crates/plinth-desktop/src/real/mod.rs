@@ -87,6 +87,7 @@ fn build_app() -> Arc<App> {
     // diagnostics redaction before anything can be logged
     let _ = hub::local_token();
     let ui_path = dir.join("desktop-ui.json");
+    let ui_baseline = std::fs::read(&ui_path).ok();
     let mut ui = settings::load_ui(&ui_path);
     if let Some(rec) = &migration {
         ui["migration"] = rec.clone();
@@ -99,6 +100,7 @@ fn build_app() -> Arc<App> {
         settings_gate: tokio::sync::Mutex::new(()),
         library_switch: tokio::sync::Mutex::new(()),
         ui: Mutex::new(ui),
+        ui_baseline: Mutex::new(ui_baseline),
         hw: Mutex::new(None),
         slot: tokio::sync::Mutex::new(Slot::Empty),
         audio_library: Default::default(),

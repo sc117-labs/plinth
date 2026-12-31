@@ -21,6 +21,69 @@ use std::{
 };
 use tauri::{AppHandle, Emitter};
 
+/// Three-way merge of JSON preferences: a key the local side did not change takes the external value
+/// (including a deletion), a key the external side did not change takes the local value, and when both
+/// changed the same object/different leaf the recursion keeps every non-conflicting field. Lists that
+/// both sides appended to, such as engine_scan, are merged as a union so two added folders are not lost.
+/// A genuine scalar conflict keeps the local value.
+fn merge_ui(base: &Value, external: &Value, local: &Value) -> Value {
+    if local == base {
+        return external.clone();
+    }
+    if external == base {
+        return local.clone();
+    }
+    match (base, external, local) {
+        (Value::Object(b), Value::Object(e), Value::Object(l)) => {
+            let mut keys: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+            keys.extend(b.keys().cloned());
+            keys.extend(e.keys().cloned());
+            keys.extend(l.keys().cloned());
+            let mut out = serde_json::Map::new();
+            for k in keys {
+                let bv = b.get(&k);
+                let ev = e.get(&k);
+                let lv = l.get(&k);
+                if lv == bv {
+                    if let Some(v) = ev {
+                        out.insert(k, v.clone());
+                    }
+                } else if ev == bv {
+                    if let Some(v) = lv {
+                        out.insert(k, v.clone());
+                    }
+                } else if let (Some(bv), Some(ev), Some(lv)) = (bv, ev, lv) {
+                    out.insert(k.clone(), merge_ui(bv, ev, lv));
+                } else if let Some(v) = lv {
+                    out.insert(k, v.clone());
+                }
+            }
+            Value::Object(out)
+        }
+        (Value::Array(b), Value::Array(e), Value::Array(l)) => {
+            let all_strings = b.iter().chain(e).chain(l).all(Value::is_string);
+            // engine_scan is an additive list in both processes; a plain union avoids dropping either writer's entry.
+            // For other lists a conflict keeps the local list (a changed preference, not a concurrent append).
+            if all_strings {
+                // Only union when both sides added to the same old list; otherwise local wins as a scalar change.
+                let added_local: Vec<&Value> = l.iter().filter(|v| !b.contains(v)).collect();
+                let added_external: Vec<&Value> = e.iter().filter(|v| !b.contains(v)).collect();
+                if !added_local.is_empty() && !added_external.is_empty() && l.starts_with(b.as_slice()) && e.starts_with(b.as_slice()) {
+                    let mut out: Vec<Value> = e.clone();
+                    for v in &l[b.len()..] {
+                        if !out.iter().any(|x| x == v) {
+                            out.push(v.clone());
+                        }
+                    }
+                    return Value::Array(out);
+                }
+            }
+            local.clone()
+        }
+        _ => local.clone(),
+    }
+}
+
 pub fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
@@ -355,6 +418,9 @@ pub struct App {
     pub library_switch: tokio::sync::Mutex<()>,
     /// Desktop-only preferences: theme, tutorial progress, current model, saved parameter sets.
     pub ui: Mutex<Value>,
+    /// The bytes of the last desktop-ui.json this process read or wrote. Used under the cross-process file lock
+    /// for a three-way merge when the command line changed another field in between.
+    pub ui_baseline: Mutex<Option<Vec<u8>>>,
     pub hw: Mutex<Option<Arc<HardwareProfile>>>,
     pub slot: tokio::sync::Mutex<Slot>,
     /// Shared by launches from selection through publication. Root changes
@@ -769,20 +835,37 @@ impl App {
     pub fn save_ui(&self) {
         // Hold the same lock a caller that must not publish an unsaved change holds, so a concurrent
         // `save_ui` cannot write a snapshot taken before that caller's commit and undo it.
-        let v = self.ui.lock().unwrap();
-        let _ = self.write_ui(&v);
+        let mut v = self.ui.lock().unwrap();
+        if let Ok(merged) = self.write_ui(&v) {
+            *v = merged;
+        }
     }
 
-    /// Write the desktop preferences with a temp file and a rename. Best-effort callers use [`save_ui`];
-    /// a caller that must not publish an unsaved change gets the error instead of a silent write.
-    pub fn write_ui(&self, v: &Value) -> std::io::Result<()> {
-        if let Some(dir) = self.ui_path.parent() {
-            std::fs::create_dir_all(dir)?;
+    /// Write the desktop preferences under the shared cross-process lock, atomically and with fsync. If the
+    /// command line changed another field since the baseline this process read or wrote, a three-way merge
+    /// keeps those external changes instead of overwriting them with the stale in-memory snapshot. Returns
+    /// the value actually saved so the caller can publish the merged value. Best-effort callers use
+    /// [`save_ui`]; a caller that must not publish an unsaved change gets the error instead of a silent write.
+    pub fn write_ui(&self, v: &Value) -> std::io::Result<Value> {
+        let _lock = plinth_runtime::settings::lock_json_file(&self.ui_path)?;
+        let disk = match std::fs::read(&self.ui_path) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        let baseline = self.ui_baseline.lock().unwrap().clone();
+        let mut out = v.clone();
+        if let (Some(disk_bytes), Some(base_bytes)) = (&disk, &baseline) {
+            if disk_bytes != base_bytes {
+                let base = super::settings::load_ui_from_bytes(base_bytes);
+                let current = super::settings::load_ui_from_bytes(disk_bytes);
+                out = merge_ui(&base, &current, &out);
+            }
         }
-        let tmp = self.ui_path.with_extension("json.tmp");
-        let bytes = serde_json::to_vec_pretty(v).map_err(std::io::Error::other)?;
-        std::fs::write(&tmp, bytes)?;
-        std::fs::rename(&tmp, &self.ui_path)
+        let bytes = serde_json::to_vec_pretty(&out).map_err(std::io::Error::other)?;
+        plinth_runtime::settings::atomic_write_bytes(&self.ui_path, &bytes)?;
+        *self.ui_baseline.lock().unwrap() = Some(bytes);
+        Ok(out)
     }
 
     /// Put the desktop file back exactly as the previous save found it: its bytes when it existed,
@@ -793,20 +876,24 @@ impl App {
         if RESTORE_UI_FAILS.with(|f| f.replace(false)) {
             return Err(std::io::Error::other("test: the desktop file cannot be restored"));
         }
+        let _lock = plinth_runtime::settings::lock_json_file(&self.ui_path)?;
         match before {
             Some(bytes) => {
-                if let Some(dir) = self.ui_path.parent() {
-                    std::fs::create_dir_all(dir)?;
-                }
-                let tmp = self.ui_path.with_extension("json.tmp");
-                std::fs::write(&tmp, bytes)?;
-                std::fs::rename(&tmp, &self.ui_path)
+                plinth_runtime::settings::atomic_write_bytes(&self.ui_path, bytes)?;
+                *self.ui_baseline.lock().unwrap() = Some(bytes.clone());
+                Ok(())
             }
-            None => match std::fs::remove_file(&self.ui_path) {
-                Ok(()) => Ok(()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                Err(e) => Err(e),
-            },
+            None => {
+                let r = match std::fs::remove_file(&self.ui_path) {
+                    Ok(()) => Ok(()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                    Err(e) => Err(e),
+                };
+                if r.is_ok() {
+                    *self.ui_baseline.lock().unwrap() = None;
+                }
+                r
+            }
         }
     }
 
@@ -920,13 +1007,16 @@ impl App {
     pub(crate) fn for_test(dir: &std::path::Path) -> App {
         let store = SettingsStore::at(dir.join("settings.json"));
         let settings = store.load().unwrap_or_default();
+        let ui_path = dir.join("desktop-ui.json");
+        let ui_baseline = std::fs::read(&ui_path).ok();
         App {
             store,
-            ui_path: dir.join("desktop-ui.json"),
+            ui_path: ui_path.clone(),
             settings: Mutex::new(settings),
             settings_gate: tokio::sync::Mutex::new(()),
             library_switch: tokio::sync::Mutex::new(()),
-            ui: Mutex::new(super::settings::load_ui(&dir.join("desktop-ui.json"))),
+            ui: Mutex::new(super::settings::load_ui(&ui_path)),
+            ui_baseline: Mutex::new(ui_baseline),
             hw: Mutex::new(None),
             slot: tokio::sync::Mutex::new(Slot::Empty),
             audio_library: Default::default(),

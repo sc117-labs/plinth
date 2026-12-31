@@ -722,7 +722,7 @@ impl Job {
             let req2 = req.clone();
             let staged = match &target { Target::Staged { stage, dest } => Some((stage.clone(), dest.clone())), _ => None };
             let hit = tokio::task::spawn_blocking(move || -> Result<Option<DownloadOutcome>> {
-                let _g = lib2.lock_store();
+                let _g = lib2.lock_store()?;
                 let mut cas = lib2.open_cas()?;
                 match cas.stored_size(&hash) {
                     Some(size) if req2.expected_size.is_none_or(|s| s == size) => {
@@ -1297,7 +1297,7 @@ impl Job {
             });
         }
         let (blob, dest, placement) = tokio::task::spawn_blocking(move || -> Result<(PathBuf, PathBuf, Placement)> {
-            let _g = lib2.lock_store();
+            let _g = lib2.lock_store()?;
             let mut cas = lib2.open_cas()?;
             // the version of the file that was hashed while it came in: its size and modification time now, before it is linked
             let hashed_version = crate::digests::stat(&part2);

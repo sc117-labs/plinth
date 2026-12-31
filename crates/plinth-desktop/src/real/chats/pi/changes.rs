@@ -9,6 +9,7 @@
 //! tools, not an OS sandbox and not a replacement for version control.
 
 use plinth_chatstore::{now_ms, ConversationId, MessageId};
+use plinth_runtime::path_safe::{is_plain_directory, metadata_is_link};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -1000,21 +1001,47 @@ fn harden_file(path: &Path) {
 }
 
 fn create_private_dir(path: &Path) -> std::io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if metadata_is_link(&meta) || !meta.is_dir() {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a plain directory"));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e),
+            }
+            let meta = fs::symlink_metadata(path)?;
+            if metadata_is_link(&meta) || !meta.is_dir() {
+                return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "not a plain directory"));
+            }
+        }
+        Err(e) => return Err(e),
     }
-    builder.create(path)?;
     harden_dir(path);
     Ok(())
 }
 
 fn create_private_file(path: &Path) -> std::io::Result<fs::File> {
+    // Temporary files are opened without following an existing link/hardlink in their place.
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if metadata_is_link(&meta) || !meta.is_file() {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "temporary path is not a plain file"));
+        }
+        if fs::remove_file(path).is_err() {
+            return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "stale temporary file is still there"));
+        }
+    }
     let mut open = fs::OpenOptions::new();
-    open.write(true).create(true).truncate(true);
+    open.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -1569,6 +1596,10 @@ impl Changes {
     }
 
     fn load_index(root: &Path) -> Option<Index> {
+        // Never read through a symlinked/junction root: it could belong to another directory outside the data folder.
+        if fs::symlink_metadata(root).is_ok_and(|m| metadata_is_link(&m) || !m.is_dir()) {
+            return None;
+        }
         let path = root.join(INDEX);
         let bytes = match fs::read(&path) {
             Ok(bytes) => bytes,
@@ -1590,7 +1621,7 @@ impl Changes {
 
     fn harden_existing(root: &Path) {
         let Ok(meta) = fs::symlink_metadata(root) else { return };
-        if meta.file_type().is_symlink() {
+        if metadata_is_link(&meta) {
             return;
         }
         if meta.is_dir() {
@@ -1605,7 +1636,7 @@ impl Changes {
         for dir in dirs.flatten() {
             let path = dir.path();
             let Ok(meta) = fs::symlink_metadata(&path) else { continue };
-            if meta.file_type().is_symlink() {
+            if metadata_is_link(&meta) {
                 continue;
             }
             if meta.is_dir() {
@@ -1613,7 +1644,7 @@ impl Changes {
                 if let Ok(files) = fs::read_dir(&path) {
                     for file in files.flatten() {
                         let p = file.path();
-                        if fs::symlink_metadata(&p).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink()) {
+                        if fs::symlink_metadata(&p).is_ok_and(|m| m.is_file() && !metadata_is_link(&m)) {
                             harden_file(&p);
                         }
                     }
@@ -1625,6 +1656,9 @@ impl Changes {
     }
 
     fn quarantine_index(root: &Path) {
+        if fs::symlink_metadata(root).is_ok_and(|m| metadata_is_link(&m) || !m.is_dir()) {
+            return;
+        }
         let path = root.join(INDEX);
         if fs::symlink_metadata(&path).is_err() {
             return;
@@ -1642,10 +1676,13 @@ impl Changes {
     }
 
     fn max_snapshot_file_id(root: &Path) -> u64 {
+        if !is_plain_directory(root) {
+            return 0;
+        }
         let mut max = 0u64;
         let Ok(dirs) = fs::read_dir(root) else { return 0 };
         for dir in dirs.flatten() {
-            if !dir.file_type().is_ok_and(|t| t.is_dir()) {
+            if !is_plain_directory(&dir.path()) {
                 continue;
             }
             let Ok(files) = fs::read_dir(dir.path()) else { continue };
@@ -1687,8 +1724,23 @@ impl Changes {
         self.root.join(conversation.0.to_string())
     }
 
-    fn store_path(&self, conversation: ConversationId, file: &str) -> PathBuf {
-        self.conv_dir(conversation).join(file)
+    /// A snapshot file path only when the snapshot root and this conversation folder are plain directories
+    /// (not links/junctions) and the stored file name is a plain file name. `None` otherwise, so reads,
+    /// removals and evictions never follow a redirected folder outside `pi-snapshots`.
+    fn safe_store_path(&self, conversation: ConversationId, file: &str) -> Option<PathBuf> {
+        if !is_plain_directory(&self.root) {
+            return None;
+        }
+        let dir = self.conv_dir(conversation);
+        if !is_plain_directory(&dir) {
+            return None;
+        }
+        let mut p = dir;
+        for part in Path::new(file).components() {
+            let Component::Normal(name) = part else { return None };
+            p.push(name);
+        }
+        Some(p)
     }
 
     pub(crate) fn set_preview(&self, conversation: ConversationId, reply: MessageId, preview: Preview) {
@@ -1803,7 +1855,7 @@ impl Changes {
         let store_file = if pre_present { Some(format!("{id}.bin")) } else { None };
         if let (Some(file), Some(bytes)) = (&store_file, &pre_bytes) {
             let dir = self.conv_dir(conversation);
-            if create_private_dir(&dir).is_err() {
+            if create_private_dir(&self.root).is_err() || create_private_dir(&dir).is_err() {
                 return Err(ChangeError::Snapshot);
             }
             let path = dir.join(file);
@@ -1861,7 +1913,9 @@ impl Changes {
                 .and_then(|r| r.changes.last())
                 .and_then(|c| c.store_file.clone())
             {
-                let _ = fs::remove_file(self.store_path(conversation, &file));
+                if let Some(p) = self.safe_store_path(conversation, &file) {
+                    let _ = fs::remove_file(p);
+                }
             }
             return Err(ChangeError::Snapshot);
         }
@@ -1869,7 +1923,9 @@ impl Changes {
         state.previews.remove(&(conversation.0, reply.0, seq));
         drop(state);
         for (cid, file) in evicted_files {
-            let _ = fs::remove_file(self.store_path(ConversationId(cid), &file));
+            if let Some(p) = self.safe_store_path(ConversationId(cid), &file) {
+                let _ = fs::remove_file(p);
+            }
         }
         Ok(Prepared { evicted: notices })
     }
@@ -2203,8 +2259,9 @@ impl Changes {
                     result.unavailable.push(earliest.path.clone());
                     continue;
                 };
-                match fs::read(self.store_path(conversation, file)) {
-                    Ok(bytes) if Some(sha256_hex(&bytes)) == earliest.pre_hash => Some(bytes),
+                let snapshot = self.safe_store_path(conversation, file);
+                match snapshot.and_then(|p| fs::read(p).ok()) {
+                    Some(bytes) if Some(sha256_hex(&bytes)) == earliest.pre_hash => Some(bytes),
                     _ => {
                         result.unavailable.push(earliest.path.clone());
                         continue;
@@ -2249,7 +2306,7 @@ impl Changes {
             if !already.is_empty() {
                 let (_, remove_after) = persist_progress(&mut state, &already, false, None);
                 for file in remove_after {
-                    let _ = fs::remove_file(self.store_path(conversation, &file));
+                    if let Some(p) = self.safe_store_path(conversation, &file) { let _ = fs::remove_file(p); }
                 }
             }
             if let Some(reply_changes) = state.index.conversations.get_mut(&conversation.0).and_then(|r| r.get_mut(&reply.0)) {
@@ -2269,7 +2326,7 @@ impl Changes {
             let index = state.index.clone();
             let _ = self.persist(&index);
             for file in remove_after {
-                let _ = fs::remove_file(self.store_path(conversation, &file));
+                if let Some(p) = self.safe_store_path(conversation, &file) { let _ = fs::remove_file(p); }
             }
             return result;
         }
@@ -2301,7 +2358,7 @@ impl Changes {
         drop(state);
         if persisted {
             for file in remove_after {
-                let _ = fs::remove_file(self.store_path(conversation, &file));
+                if let Some(p) = self.safe_store_path(conversation, &file) { let _ = fs::remove_file(p); }
             }
         }
         if !all_ok || !persisted {
@@ -2328,6 +2385,9 @@ impl Changes {
                 let _ = self.persist(&index);
             }
         }
+        if !is_plain_directory(&self.root) {
+            return;
+        }
         let Ok(entries) = fs::read_dir(&self.root) else { return };
         for entry in entries.flatten() {
             let name = entry.file_name();
@@ -2336,10 +2396,8 @@ impl Changes {
                 continue;
             }
             let path = entry.path();
-            if fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()) {
+            if is_plain_directory(&path) {
                 let _ = fs::remove_dir_all(&path);
-            } else if fs::symlink_metadata(&path).is_ok() {
-                let _ = fs::remove_file(&path);
             }
         }
     }
@@ -2354,11 +2412,12 @@ impl Changes {
             let _ = self.persist(&index);
         }
         drop(state);
+        if !is_plain_directory(&self.root) {
+            return;
+        }
         let dir = self.conv_dir(conversation);
-        if fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()) {
+        if is_plain_directory(&dir) {
             let _ = fs::remove_dir_all(&dir);
-        } else if fs::symlink_metadata(&dir).is_ok() {
-            let _ = fs::remove_file(&dir);
         }
     }
 }
@@ -2675,5 +2734,78 @@ mod tests {
         assert_eq!(fs::metadata(&conv).unwrap().permissions().mode() & 0o777, 0o700);
         assert_eq!(fs::metadata(&bin).unwrap().permissions().mode() & 0o777, 0o600);
         assert_eq!(fs::metadata(&index).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    #[cfg(any(windows, unix))]
+    fn make_private_dir_link(link: &Path, target: &Path) -> bool {
+        if let Some(parent) = link.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        #[cfg(windows)]
+        {
+            assert!(target.is_dir(), "junction target must exist before creating a junction");
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link.to_string_lossy().replace('/', "\\"))
+                .arg(target.to_string_lossy().replace('/', "\\"))
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+    }
+
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn a_linked_snapshot_root_is_never_written_retained_or_deleted_outside_the_data_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(data.join("work")).unwrap();
+        std::fs::create_dir_all(outside.join("1")).unwrap();
+        let keep = outside.join("1/keep.bin");
+        fs::write(&keep, b"outside snapshot bytes").unwrap();
+        if !make_private_dir_link(&data.join("pi-snapshots"), &outside) {
+            return;
+        }
+        let changes = Changes::new(&data);
+        changes.retain_conversations(&[]);
+        assert_eq!(fs::read(&keep).unwrap(), b"outside snapshot bytes", "a linked snapshot root is not traversed for cleanup");
+        let file = data.join("work/a.txt");
+        fs::write(&file, b"original").unwrap();
+        let t = target(&data.join("work"), "a.txt");
+        let err = changes.prepare(ConversationId(1), MessageId(2), 0, "call", "write", &t, false, "-original\n+changed").unwrap_err();
+        assert_eq!(err, ChangeError::Snapshot, "writing through a linked snapshot root is refused");
+        assert_eq!(fs::read(&keep).unwrap(), b"outside snapshot bytes");
+        assert_eq!(fs::read(&file).unwrap(), b"original");
+    }
+
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn a_linked_conversation_folder_is_never_written_cleaned_or_deleted_outside_the_snapshot_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let outside = dir.path().join("outside-conv");
+        std::fs::create_dir_all(data.join("work")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let keep = outside.join("victim.bin");
+        fs::write(&keep, b"outside victim").unwrap();
+        if !make_private_dir_link(&data.join("pi-snapshots/1"), &outside) {
+            return;
+        }
+        let changes = Changes::new(&data);
+        changes.retain_conversations(&[]);
+        changes.delete_conversation(ConversationId(1));
+        assert_eq!(fs::read(&keep).unwrap(), b"outside victim", "cleanup leaves a linked conversation folder and its target alone");
+        let file = data.join("work/a.txt");
+        fs::write(&file, b"original").unwrap();
+        let t = target(&data.join("work"), "a.txt");
+        let err = changes.prepare(ConversationId(1), MessageId(2), 0, "call", "write", &t, false, "-original\n+changed").unwrap_err();
+        assert_eq!(err, ChangeError::Snapshot);
+        assert_eq!(fs::read(&keep).unwrap(), b"outside victim");
     }
 }

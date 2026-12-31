@@ -361,7 +361,7 @@ fn commit_set(lib: &Library, stage: &Path, dest: &Path, variant: &Variant, ctl: 
     variant.save(&stage.join(MANIFEST_FILE))?;
     check_cancelled(ctl)?;
     let parent = dest.parent().expect("model has a library parent");
-    let _g = lib.lock_store();
+    let _g = lib.lock_store()?;
     check_cancelled(ctl)?;
     let models = lib.models_dir();
     let mut dir = models.clone();
