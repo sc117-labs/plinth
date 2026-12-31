@@ -422,10 +422,11 @@ pub fn apply(src: &Path, patch: &Path, dst: &Path, expected_dst: &str, expected_
             })
         }
         Err(e) => {
-            // The unfinished output goes back only when it is really gone: a partial whose delete failed still holds its bytes (and
-            // its record), so nothing is given back for it - a later run or the cache page can then give them back once.
-            drop(owner_file);
+            // Keep the sidecar lock held through deletion and tally/refund finalization so a
+            // concurrent apply's abandoned-stage cleanup cannot delete this stage and refund
+            // flushed charges while the tally still has bytes to settle.
             delete_unfinished(limits, &partial, tally.as_ref(), "a failed Basalt patch output was deleted");
+            drop(owner_file);
             if !partial.exists() {
                 let _ = std::fs::remove_file(&owner_path);
             }
