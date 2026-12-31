@@ -563,7 +563,7 @@ function confirmCardHtml(card) {
     <p class="t-item">${esc(body)}</p>
     <div class="live-confirm-meta">${rows}</div>
     ${extra}
-    <p class="t-meta">${esc(t('live.confirm_voice_not_enough'))}</p>
+    <p class="t-meta">${esc(t('live.confirm_speak_or_click'))}</p>
     <div class="live-confirm-actions">
       <button type="button" class="btn btn-ghost sm" data-action="live-confirm-decline" data-id="${esc(id)}">${esc(t('live.confirm_decline'))}</button>
       ${offlineBtn}
@@ -1133,6 +1133,13 @@ export async function restore() {
 export function onInput(e) {
   const root = el();
   if (!root || !view || !root.contains(e.target)) return;
+  if (e.target.matches('[data-live-agent-access]')) {
+    const box = e.target;
+    void session.setAgentAccess(box.checked ? 'full' : 'ask').catch((err) => {
+      box.checked = !box.checked;
+      toast(t('live.agent_access_failed', { detail: err?.message || String(err) }), 'error');
+    });
+  }
   if (e.target.matches('[data-agent-draft]')) call.agentDrafts.set(e.target.dataset.agentDraft, e.target.value);
   if (e.target.matches('[data-live-param]')) {
     view.paramsDirty = true;

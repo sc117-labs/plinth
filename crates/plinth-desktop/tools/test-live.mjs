@@ -292,7 +292,7 @@ test('playback clear during a pending AudioContext resume never starts the old c
   assert.equal(playback.playing, false);
 });
 
-test('confirm cards are only resolved by a click event and expire on barge-in', () => {
+test('confirm cards are resolved only by the backend (click or voice answer) and survive barge-in', () => {
   const state = initialState();
   reduceLiveEvent(state, { type: 'live.started', input_mode: 'audio', port: 1234, model: 'm' }, { now: 1 });
   reduceLiveEvent(state, { type: 'session.created' }, { now: 2 });
@@ -301,15 +301,19 @@ test('confirm cards are only resolved by a click event and expire on barge-in', 
   reduceLiveEvent(state, { type: 'live.confirm.request', card: { id: 'confirm-1', tool_call_ids: ['c1'], kind: 'download_model', model: { name: 'Qwen4 35B' } } }, { now: 4 });
   assert.equal(state.confirms.length, 1);
   assert.equal(state.tools[0].status, 'awaiting_confirm');
-  // Voice/text events never resolve a confirmation: only live.confirm.resolved (the backend's click command) can.
+  // Transcript text never resolves a confirmation: only live.confirm.resolved (the backend, after a click or a voice answer) can.
   reduceLiveEvent(state, { type: 'response.spoken.delta', steps: [{ kind: 'text', text: '好的' }] }, { now: 5 });
   assert.equal(state.confirms.length, 1);
   assert.equal(state.tools[0].status, 'awaiting_confirm');
-  reduceLiveEvent(state, { type: 'live.barge_in' }, { now: 6 });
-  assert.equal(state.confirms.length, 0, 'old confirmation cards are removed immediately after barge-in');
-  assert.equal(state.tools[0].status, 'expired');
+  reduceLiveEvent(state, { type: 'live.barge_in', expired: [] }, { now: 6 });
+  assert.equal(state.confirms.length, 1, 'speaking over the model does not take the card away');
+  assert.equal(state.tools[0].status, 'awaiting_confirm');
   assert.equal(state.currentText, '', 'interrupted speech is cleared');
   assert.equal(state.transcript.at(-1).interrupted, true);
+  // a spoken answer arrives as the backend's resolved event, the same as a click
+  reduceLiveEvent(state, { type: 'live.confirm.resolved', id: 'confirm-1', status: 'confirmed' }, { now: 7 });
+  assert.equal(state.confirms.length, 0);
+  assert.equal(state.tools[0].status, 'pending_result');
 });
 
 test('start conflict card offers taking Pilot offline but never auto-stops anything', () => {
@@ -457,7 +461,7 @@ test('Live wiring keeps WS in Rust, devices closed until Start, and CSP unchange
   assert.match(controller, /captureStarted = await capture\.start\(\{ videoMode: video \}\)/);
   assert.match(controller, /call\.capture !== capture \|\| captureStarted === false\) \{ capture\.stop\(\)/);
   assert.match(controller, /if \(ev\.type === 'live\.stopped'\)[\s\S]*?call\.token \+= 1[\s\S]*?call\.activeRequest = false/);
-  assert.match(screen, /live\.confirm_voice_not_enough/);
+  assert.match(screen, /live\.confirm_speak_or_click/);
   for (const file of ['js/screens/live.js', 'js/live/call.js', 'js/live/protocol.js', 'js/live/playback.js', 'js/live/capture.js']) {
     const src = readFileSync(path.join(ui, file), 'utf8');
     assert.doesNotMatch(src, /new WebSocket\s*\(/, `${file} must not open a WebSocket in the webview`);
@@ -523,11 +527,17 @@ test('leaving the Live page keeps the call; End stays available while an engine 
 
 test('Live catalogs keep identical keys and the security copy in both languages', () => {
   assert.deepEqual(Object.keys(en).sort(), Object.keys(zh).sort());
-  for (const key of ['live.start', 'live.stop', 'live.confirm_voice_not_enough', 'live.confirm_offline_pilot', 'live.privacy_note', 'live.first_audio', 'live.unit_p95', 'msg.live_confirmation_expired']) {
+  for (const key of ['live.start', 'live.stop', 'live.confirm_speak_or_click', 'live.agent_access', 'live.agent_access_note', 'live.confirm_offline_pilot', 'live.privacy_note', 'live.first_audio', 'live.unit_p95', 'msg.live_confirmation_expired']) {
     assert.ok(zh[key] && en[key], key);
   }
-  assert.match(zh['live.confirm_voice_not_enough'], /点击/);
-  assert.match(en['live.confirm_voice_not_enough'], /click/);
+  assert.match(zh['live.confirm_speak_or_click'], /说“好的”.*说“不用了”/);
+  assert.match(en['live.confirm_speak_or_click'], /Say "okay"/);
+  assert.match(zh['live.agent_access_note'], /不再逐步问你；说“停”可以随时停下/);
+  // the old click-only rules are gone from both languages
+  for (const key of Object.keys(en).filter((k) => k.startsWith('live.'))) {
+    assert.doesNotMatch(zh[key], /需要你点击确认|只说“好的”不会发送|每次发送和每个操作批准都要你点击|不算确认/, key);
+    assert.doesNotMatch(en[key], /does not count|Needs your click|Every send and every approval needs your click|does not send it/, key);
+  }
   assert.match(zh['live.privacy_note'], /不写盘/);
   assert.match(en['live.privacy_note'], /logged/);
 });
@@ -656,7 +666,7 @@ test('deploy card shows no raw planner keys, and prepare downloads move the prog
   assert.match(call, /payload\.kind === 'prepare' && payload\.step === 'download'/);
 });
 
-test('agent bridge: agent text is escaped, cards survive barge-in and call end, and sends need the click', () => {
+test('agent bridge: agent text is escaped, cards survive barge-in and call end, and a send is answered by voice or click', () => {
   const view = readFileSync(path.join(ui, 'js/live/agentview.js'), 'utf8');
   for (const field of ['card.task', 'card.title', 'card.detail', 'card.folder', 'run.reply', 'run.error', 'item.text', 'run.folder']) {
     const uses = [...view.matchAll(/\$\{([^{}]*)\}/g)].map((m) => m[1]).filter((x) => x.includes(field));
@@ -677,4 +687,23 @@ test('agent bridge: agent text is escaped, cards survive barge-in and call end, 
     .map((m) => JSON.parse(`"${m[1]}"`));
   assert.equal(lines.length, 11);
   for (const line of lines) assert.ok(hub.includes(line.trim()), line);
+});
+
+test('full access: one switch in the coding-assistant settings, saved through live_agent_access, shown on the run', () => {
+  const view = readFileSync(path.join(ui, 'js/live/agentview.js'), 'utf8');
+  const screen = readFileSync(path.join(ui, 'js/screens/live.js'), 'utf8');
+  const call = readFileSync(path.join(ui, 'js/live/call.js'), 'utf8');
+  const api = readFileSync(path.join(ui, 'js/api.js'), 'utf8');
+  assert.match(api, /liveAgentAccess: \(mode\) => call\('live_agent_access', \{ mode \}\)/);
+  assert.match(call, /api\.liveAgentAccess\(mode\)/);
+  assert.match(view, /id="live-agent-access"[^>]*data-live-agent-access/);
+  assert.match(view, /live\.agent_access_note/);
+  assert.match(screen, /session\.setAgentAccess\(box\.checked \? 'full' : 'ask'\)/);
+  assert.match(view, /snapshot\.access === 'full'/);
+  assert.match(view, /run\.access === 'full'/);
+  assert.match(view, /run\.access_fallback/);
+  // the run panel keeps its Stop button while a task runs
+  assert.match(view, /data-action="live-agent-stop"/);
+  assert.match(readFileSync(path.join(desktop, 'src/real/mod.rs'), 'utf8'), /live_agent_access/);
+  assert.match(readFileSync(path.join(desktop, 'src/lib.rs'), 'utf8'), /live_agent_access/);
 });

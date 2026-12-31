@@ -14,7 +14,32 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// How the agent is told to ask before it acts.
+/// What the user lets the agents do: ask before every step (default), or full access (no cards; the agent is put into its full
+/// mode and that is read back).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Access {
+    #[default]
+    Ask,
+    Full,
+}
+
+impl Access {
+    pub fn parse(s: &str) -> Option<Access> {
+        match s {
+            "ask" => Some(Access::Ask),
+            "full" => Some(Access::Full),
+            _ => None,
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Access::Ask => "ask",
+            Access::Full => "full",
+        }
+    }
+}
+
+/// How the agent is told to ask before it acts (or, for the full plans, not to).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AskPlan {
     /// `session/set_mode` to this mode id.
@@ -23,6 +48,8 @@ pub enum AskPlan {
     Option { id: &'static str, value: &'static str },
     /// Plinth's own Pi agent: the conversation is created with `pi_permission: ask` and that is read back before every turn.
     Pi,
+    /// Pi with `pi_permission: full`.
+    PiFull,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,16 +83,18 @@ pub struct AgentDef {
     pub args: &'static [&'static str],
     /// `None`: no way to force and verify ask-first mode was found, so the agent is never offered.
     pub ask: Option<AskPlan>,
+    /// The agent's full-access mode, tried when the user chose full access; `None`: the agent has none.
+    pub full: Option<AskPlan>,
     pub min_version: Option<&'static str>,
 }
 
 pub const AGENTS: &[AgentDef] = &[
-    AgentDef { id: "claude", name: "Claude Code", cli: Cli::Claude, source: Source::AdapterExe(acp_component::CLAUDE_ID), args: &[], ask: Some(AskPlan::Mode("default")), min_version: None },
-    AgentDef { id: "codex", name: "Codex", cli: Cli::Codex, source: Source::AdapterNode(acp_component::CODEX_ID), args: &[], ask: Some(AskPlan::Mode("read-only")), min_version: Some("0.166.0") },
-    AgentDef { id: "kiro", name: "Kiro", cli: Cli::Plain("kiro-cli"), source: Source::Native, args: &["acp"], ask: Some(AskPlan::Option { id: "autopilot", value: "off" }), min_version: None },
-    AgentDef { id: "pi", name: "Pi", cli: Cli::Builtin, source: Source::Pi, args: &[], ask: Some(AskPlan::Pi), min_version: None },
-    AgentDef { id: "gemini", name: "Gemini CLI", cli: Cli::Plain("gemini"), source: Source::Native, args: &["--acp"], ask: None, min_version: None },
-    AgentDef { id: "opencode", name: "OpenCode", cli: Cli::Plain("opencode"), source: Source::Native, args: &["acp"], ask: None, min_version: None },
+    AgentDef { id: "claude", name: "Claude Code", cli: Cli::Claude, source: Source::AdapterExe(acp_component::CLAUDE_ID), args: &[], ask: Some(AskPlan::Mode("default")), full: Some(AskPlan::Mode("bypassPermissions")), min_version: None },
+    AgentDef { id: "codex", name: "Codex", cli: Cli::Codex, source: Source::AdapterNode(acp_component::CODEX_ID), args: &[], ask: Some(AskPlan::Mode("read-only")), full: Some(AskPlan::Mode("agent-full-access")), min_version: Some("0.166.0") },
+    AgentDef { id: "kiro", name: "Kiro", cli: Cli::Plain("kiro-cli"), source: Source::Native, args: &["acp"], ask: Some(AskPlan::Option { id: "autopilot", value: "off" }), full: Some(AskPlan::Option { id: "autopilot", value: "on" }), min_version: None },
+    AgentDef { id: "pi", name: "Pi", cli: Cli::Builtin, source: Source::Pi, args: &[], ask: Some(AskPlan::Pi), full: Some(AskPlan::PiFull), min_version: None },
+    AgentDef { id: "gemini", name: "Gemini CLI", cli: Cli::Plain("gemini"), source: Source::Native, args: &["--acp"], ask: None, full: None, min_version: None },
+    AgentDef { id: "opencode", name: "OpenCode", cli: Cli::Plain("opencode"), source: Source::Native, args: &["acp"], ask: None, full: None, min_version: None },
 ];
 
 pub fn def(id: &str) -> Option<&'static AgentDef> {

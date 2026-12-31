@@ -124,6 +124,7 @@ export const api = {
   liveAgentConnect: (id) => call('live_agent_connect', { id }),
   liveAgentFolder: (path) => call('live_agent_folder', { path }),
   liveAgentStop: () => call('live_agent_stop'),
+  liveAgentAccess: (mode) => call('live_agent_access', { mode }),
   liveSetPaths: (engine_dir, model_dir) => call('live_set_paths', { engine_dir, model_dir }),
   liveComponentStatus: () => call('live_component_status'),
   liveComponentInstall: () => call('live_component_install'),

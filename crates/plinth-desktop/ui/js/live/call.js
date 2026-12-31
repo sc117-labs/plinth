@@ -125,6 +125,11 @@ export async function setAgentFolder(folder) {
   applyAgents(await api.liveAgentFolder(folder));
 }
 
+/** "ask" or "full": whether tasks go out at once and the agent may act without asking. A run keeps the mode it started with. */
+export async function setAgentAccess(mode) {
+  applyAgents(await api.liveAgentAccess(mode));
+}
+
 export async function stopAgent() {
   await api.liveAgentStop();
 }

@@ -225,14 +225,9 @@ export function reduceLiveEvent(state, event, meta = {}) {
     return state;
   }
   if (type === 'live.barge_in') {
+    // Speaking over the model only cuts its voice. A card waits for an answer (spoken or clicked) and goes only when it is
+    // answered, replaced by a newer one, or times out.
     state.bargeCount += 1;
-    for (const card of state.confirms) {
-      state.transcript.push({ id: ++state.currentId, text: '', interrupted: true, confirmExpired: card.id, at: now });
-    }
-    state.confirms = [];
-    state.tools.forEach((t) => {
-      if (t.status === 'awaiting_confirm' || t.status === 'pending_result') t.status = 'expired';
-    });
     if (state.currentText.trim()) pushTranscript(state, state.currentText, true, state.firstAudioMs);
     state.currentText = '';
     state.awaitingFirstAudio = false;

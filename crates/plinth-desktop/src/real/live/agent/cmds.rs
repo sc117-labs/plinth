@@ -47,6 +47,20 @@ pub async fn live_agent_folder(app: A<'_>, req: AgentFolderReq) -> R<Value> {
     Ok(super::snapshot_json(app.inner()).await)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentAccessReq {
+    mode: String,
+}
+
+/// `ask` (default) or `full`: with full access a task is sent at once and the agent is put into its full mode. A running task keeps
+/// the mode it started with. Answers like `live_agents`.
+#[tauri::command]
+pub async fn live_agent_access(app: A<'_>, req: AgentAccessReq) -> R<Value> {
+    super::set_access(app.inner(), &req.mode)?;
+    Ok(super::snapshot_json(app.inner()).await)
+}
+
 #[tauri::command]
 pub async fn live_agent_stop(handle: AppHandle, app: A<'_>) -> R<Value> {
     super::bind(app.inner(), &handle);

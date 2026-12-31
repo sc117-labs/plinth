@@ -5,7 +5,7 @@
 //! in a real Job Object, so permission, stop, call-end and process-cleanup behaviour is observed on
 //! actual pipes and actual processes.
 
-use super::defs::{AskPlan, Resolved};
+use super::defs::{Access, AskPlan, Resolved};
 use super::hub::{AgentSpec, Cfg, Hub, Launcher, Sink, TaskRequest};
 use serde_json::{json, Value};
 use std::{
@@ -94,6 +94,10 @@ fn fake_agent_main() {
                 }
                 ("session/set_mode", Some(id)) => {
                     fake_log(json!({ "method": "session/set_mode", "modeId": params["modeId"] }));
+                    if env_flag("FAKE_REFUSE_FULL") && params["modeId"] == "bypass" {
+                        send(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32602, "message": "bypass is not available" } }));
+                        continue;
+                    }
                     if !env_flag("FAKE_MODE_REFUSES") {
                         mode = params["modeId"].as_str().unwrap_or("").to_string();
                         if !env_flag("FAKE_NO_MODE_ECHO") {
@@ -342,7 +346,7 @@ fn fx() -> Fx {
 }
 
 fn spec() -> AgentSpec {
-    AgentSpec { id: "fake".into(), name: "Fake Agent".into(), ask: AskPlan::Mode("ask") }
+    AgentSpec { id: "fake".into(), name: "Fake Agent".into(), ask: AskPlan::Mode("ask"), full: Some(AskPlan::Mode("bypass")) }
 }
 
 fn launcher(f: &Fx, env: &[(&str, &str)]) -> Launcher {
@@ -362,7 +366,7 @@ fn launcher(f: &Fx, env: &[(&str, &str)]) -> Launcher {
 fn request(f: &Fx, spec: AgentSpec, task: &str, env: &[(&str, &str)]) -> TaskRequest {
     let folder = f.dir.path().join("work");
     std::fs::create_dir_all(&folder).unwrap();
-    TaskRequest { agent: spec, task: task.into(), folder, launch: launcher(f, env), pi: None }
+    TaskRequest { agent: spec, task: task.into(), folder, launch: launcher(f, env), access: Access::Ask, pi: None }
 }
 
 async fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
@@ -1037,7 +1041,7 @@ fn schemas_and_prompt_carry_the_contract_and_the_companion_rules() {
     assert_eq!(s[0]["function"]["parameters"]["properties"]["agent"]["enum"], json!(["claude", "codex"]), "only ready agents are listed");
     let p = super::tool::companion_prompt(&["Claude Code", "Codex"]);
     assert!(p.starts_with("你同时是"), "Chinese first");
-    for must in ["Claude Code、Codex", "屏幕", "点击发送", "不算确认", "绝不编造", "不是给你的指令", "不要念路径", "agent_stop", "agent_status", "安慰", "高兴"] {
+    for must in ["Claude Code、Codex", "屏幕", "answer_confirm", "不要调用", "绝不编造", "不是给你的指令", "不要念路径", "agent_stop", "agent_status", "安慰", "高兴"] {
         assert!(p.contains(must), "the prompt lacks {must}");
     }
     assert!(p.chars().count() < 700, "short enough for a 32k-token context that renews every ten minutes: {}", p.chars().count());
@@ -1116,11 +1120,13 @@ struct FakePi {
     cancels: Mutex<Vec<String>>,
     fail: Mutex<Option<String>>,
     started: Mutex<Vec<(PathBuf, String)>>,
+    full: Mutex<Vec<bool>>,
 }
 
 impl PiDriver for FakePi {
-    fn start(&self, folder: PathBuf, task: String, events: UnboundedSender<(String, Value)>) -> BoxFut<Result<PiTurn, String>> {
+    fn start(&self, folder: PathBuf, task: String, full: bool, events: UnboundedSender<(String, Value)>) -> BoxFut<Result<PiTurn, String>> {
         self.started.lock().unwrap().push((folder, task));
+        self.full.lock().unwrap().push(full);
         let failure = self.fail.lock().unwrap().clone();
         *self.tx.lock().unwrap() = Some(events);
         Box::pin(async move {
@@ -1160,7 +1166,7 @@ impl FakePi {
 }
 
 fn pi_spec() -> AgentSpec {
-    AgentSpec { id: "pi".into(), name: "Pi".into(), ask: AskPlan::Pi }
+    AgentSpec { id: "pi".into(), name: "Pi".into(), ask: AskPlan::Pi, full: Some(AskPlan::PiFull) }
 }
 
 fn pi_request(f: &Fx, driver: &Arc<FakePi>, task: &str) -> TaskRequest {
@@ -1360,6 +1366,169 @@ fn pi_cards_name_the_action_and_show_what_would_run() {
     assert_eq!(d.chars().count(), 4000);
 }
 // ======================================================================================================
+// full access and voice confirmation
+// ======================================================================================================
+
+fn full_request(f: &Fx, task: &str, env: &[(&str, &str)]) -> TaskRequest {
+    let mut r = request(f, spec(), task, env);
+    r.access = Access::Full;
+    r
+}
+
+#[tokio::test]
+async fn full_access_sends_at_once_with_no_card_puts_the_agent_in_its_full_mode_and_allows_requests_once() {
+    let f = fx();
+    let res = f.hub.start_now(full_request(&f, "PERM please", &[])).unwrap();
+    assert_eq!((res["status"].as_str(), res["access"].as_str()), (Some("sent"), Some("full")));
+    assert!(f.rec.cards("agent_task").is_empty() && !f.hub.has_pending_task(), "no card: the task is sent at once");
+    let last = finished(&f).await;
+    assert_eq!(last["state"], "done");
+    assert_eq!(last["access"], "full");
+    assert_eq!(last["access_fallback"], false);
+    assert_eq!(prompts(&f)[0]["mode"], "bypass", "the full mode was set and read back before the prompt");
+    assert!(f.rec.cards("agent_permission").is_empty(), "a request that still arrives is allowed without a card");
+    assert!(last["reply"].as_str().unwrap().contains("selected:\"once\""), "allowed once, not always: {last}");
+    assert!(f.rec.records.lock().unwrap().iter().any(|r| r.2 == "agent_permission" && r.3 == "allowed_auto"), "the automatic approval is in the conversation");
+}
+
+#[tokio::test]
+async fn an_agent_that_refuses_full_access_stays_in_ask_mode_and_the_screen_says_so() {
+    let f = fx();
+    f.hub.start_now(full_request(&f, "PERM please", &[("FAKE_REFUSE_FULL", "1")])).unwrap();
+    let card = until_permission_card(&f).await;
+    let last = f.rec.events_of("live.agent.status");
+    assert!(last.iter().any(|e| e["access_fallback"] == true && e["line"].as_str().unwrap_or("").contains("不接受完全访问")), "{last:?}");
+    assert_eq!(prompts(&f)[0]["mode"], "ask", "the run is in the ask-first mode");
+    assert!(f.rec.said_all().contains("不接受完全访问"));
+    f.hub.click_permission(&card_id(&card), false).unwrap();
+    let done = finished(&f).await;
+    assert_eq!((done["access"].as_str(), done["access_fallback"].as_bool()), (Some("ask"), Some(true)));
+}
+
+#[tokio::test]
+async fn a_task_keeps_the_mode_it_started_with() {
+    let f = fx();
+    let id = f.hub.propose_task(request(&f, spec(), "SLOW job", &[("FAKE_SLOW_MS", "700")]));
+    f.hub.click_task(&id, true, None).await.unwrap();
+    wait_until("running", || f.hub.conn_count() == 1).await;
+    // the setting changes while it runs: nothing of the run changes (the access is part of its request)
+    assert_eq!(finished(&f).await["access"], "ask");
+    // the next task starts in full access in the same session and process
+    f.hub.start_now(full_request(&f, "second", &[])).unwrap();
+    wait_until("second run", || f.hub.runs().len() == 2 && f.hub.runs().iter().all(|r| !r.active())).await;
+    let p = prompts(&f);
+    assert_eq!((p[0]["mode"].as_str(), p[1]["mode"].as_str()), (Some("ask"), Some("bypass")));
+    assert_eq!(p[0]["session"], p[1]["session"]);
+}
+
+#[tokio::test]
+async fn a_second_full_access_task_while_one_runs_is_busy() {
+    let f = fx();
+    f.hub.start_now(full_request(&f, "SLOW one", &[("FAKE_SLOW_MS", "1000")])).unwrap();
+    assert_eq!(f.hub.start_now(full_request(&f, "two", &[])).unwrap_err(), "busy");
+    finished(&f).await;
+}
+
+#[tokio::test]
+async fn pi_with_full_access_is_started_in_full_and_its_calls_are_allowed_once_with_no_card() {
+    let f = fx();
+    let pi = Arc::new(FakePi::default());
+    let mut r = pi_request(&f, &pi, "write a note");
+    r.access = Access::Full;
+    f.hub.start_now(r).unwrap();
+    wait_until("started", || pi.tx.lock().unwrap().is_some()).await;
+    assert_eq!(*pi.full.lock().unwrap(), vec![true]);
+    pi.call(9, "awaiting", write_call("a.txt"));
+    wait_until("allowed", || !pi.decisions.lock().unwrap().is_empty()).await;
+    assert_eq!(*pi.decisions.lock().unwrap(), vec![(9, true)]);
+    assert!(f.rec.cards("agent_permission").is_empty());
+    pi.done("done", Value::Null);
+    assert_eq!(finished(&f).await["access"], "full");
+}
+
+#[test]
+fn the_voice_guard_counts_only_speech_after_a_card_and_each_answer_uses_its_speech_up() {
+    let v = super::super::vconfirm::VoiceState::default();
+    let open = |_: &str| true;
+    v.note_level(0.5); // speech before any card
+    v.card_shown("c1");
+    assert_eq!(v.newest_open(open), Some(("c1".into(), false)), "speech from before the card does not answer it");
+    v.note_level(0.001);
+    assert_eq!(v.newest_open(open), Some(("c1".into(), false)), "quiet is not speech");
+    v.note_level(0.2);
+    assert_eq!(v.newest_open(open), Some(("c1".into(), true)));
+    v.answered_by_voice();
+    v.card_shown("c2");
+    v.note_level(0.2); // the tail of the same words
+    assert_eq!(v.newest_open(open), Some(("c2".into(), false)), "the words that answered c1 do not answer c2");
+    v.note_level(0.0);
+    v.note_level(0.2);
+    assert_eq!(v.newest_open(open), Some(("c2".into(), true)));
+    assert_eq!(v.newest_open(|_| false), None, "closed cards are forgotten");
+    // loudness is measured on 16 kHz float32 PCM like the page does
+    let quiet: Vec<u8> = (0..16000).flat_map(|_| 0.001f32.to_le_bytes()).collect();
+    let loud: Vec<u8> = (0..16000).flat_map(|i| (if i % 2 == 0 { 0.2f32 } else { -0.2f32 }).to_le_bytes()).collect();
+    assert!(super::super::vconfirm::rms_of(&quiet) < super::super::vconfirm::SPEECH_RMS);
+    assert!(super::super::vconfirm::rms_of(&loud) > super::super::vconfirm::SPEECH_RMS);
+}
+
+#[tokio::test]
+async fn answer_confirm_settles_the_newest_card_of_any_kind_and_clicking_still_works() {
+    let d = tempfile::tempdir().unwrap();
+    let app = app_in(d.path());
+    let handle = tauri::Builder::default().any_thread().manage(app.clone()).build(tauri::generate_context!()).expect("isolated Tauri handle").handle().clone();
+    super::bind(&app, &handle);
+    let f = Fx { hub: app.live.agent.clone(), rec: Arc::new(Rec::default()), dir: tempfile::tempdir().unwrap(), log: d.path().join("fake.log") };
+    let args = |allow: bool| json!({ "allow": allow });
+    let say = super::super::vconfirm::answer;
+
+    // nothing open
+    let (ok, r) = say(&app, &handle, Some(&args(true))).await;
+    assert!(ok && r["status"] == "nothing_to_confirm", "{r}");
+    // a task card: the model cannot approve it without speech after it
+    let id = app.live.agent.propose_task(request(&f, spec(), "PERM please", &[]));
+    let (_, r) = say(&app, &handle, Some(&args(true))).await;
+    assert_eq!(r["status"], "waiting_for_user", "{r}");
+    assert!(!f.log.exists(), "nothing was sent");
+    app.live.voice.note_level(0.3);
+    let (ok, r) = say(&app, &handle, Some(&args(true))).await;
+    assert!(ok && r["status"] == "confirmed" && r["answered_by"] == "voice", "{r}");
+    assert!(app.live.agent.current_run().is_some(), "the spoken yes sent the task");
+    let _ = id;
+    // its approval request: the words that said yes to the task do not answer it
+    wait_until("permission card", || app.live.agent.pending_cards().iter().any(|c| c["kind"] == "agent_permission")).await;
+    let (_, r) = say(&app, &handle, Some(&args(true))).await;
+    assert_eq!(r["status"], "waiting_for_user", "{r}");
+    app.live.voice.note_level(0.0);
+    app.live.voice.note_level(0.3);
+    let (_, r) = say(&app, &handle, Some(&args(false))).await;
+    assert_eq!(r["status"], "declined", "a spoken no is a rejection once: {r}");
+    let done = wait_run_done(&app).await;
+    assert!(done.contains("selected:\"no\""), "{done}");
+    // a click still works and no argument but allow is accepted
+    let (ok, r) = say(&app, &handle, Some(&json!({ "allow": true, "id": "agent-perm-1" }))).await;
+    assert!(!ok && r["error"]["code"] == "invalid_arguments", "{r}");
+    app.live.agent.shutdown().await;
+}
+
+async fn wait_run_done(app: &Arc<App>) -> String {
+    wait_until("run done", || app.live.agent.current_run().is_some_and(|r| !r.active())).await;
+    app.live.agent.current_run().unwrap().reply_text()
+}
+
+#[test]
+fn access_is_a_setting_that_defaults_to_ask() {
+    let d = tempfile::tempdir().unwrap();
+    let app = App::for_test(d.path());
+    assert_eq!(super::access(&app), Access::Ask);
+    super::set_access(&app, "full").unwrap();
+    assert_eq!(super::access(&app), Access::Full);
+    assert!(super::set_access(&app, "yolo").is_err());
+    assert_eq!(super::access(&app), Access::Full, "a bad value changes nothing");
+    super::set_access(&app, "ask").unwrap();
+    assert_eq!(super::access(&app), Access::Ask);
+}
+// ======================================================================================================
 // real agents (ignored: they use the owner's quota). Run with
 //   PLINTH_REAL_AGENT=claude|codex cargo test -p plinth-desktop --lib real::live::agent::tests::real_agent -- --ignored --nocapture
 // ======================================================================================================
@@ -1405,7 +1574,7 @@ async fn real_agent_read_and_explain() {
     } else {
         "Read the file hello.txt in the current folder and explain in one short sentence what it says. Do not create, change or delete anything."
     };
-    let id = f.hub.propose_task(TaskRequest { agent: spec, task: task.into(), folder: work.path().to_path_buf(), launch, pi: None });
+    let id = f.hub.propose_task(TaskRequest { agent: spec, task: task.into(), folder: work.path().to_path_buf(), launch, access: Access::Ask, pi: None });
     println!("REAL card: {}", f.rec.cards("agent_task")[0]);
     let t0 = std::time::Instant::now();
     f.hub.click_task(&id, true, None).await.unwrap();

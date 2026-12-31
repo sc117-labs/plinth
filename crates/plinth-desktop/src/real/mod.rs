@@ -285,6 +285,7 @@ pub fn run() {
             live::agent::cmds::live_agents,
             live::agent::cmds::live_agent_connect,
             live::agent::cmds::live_agent_folder,
+            live::agent::cmds::live_agent_access,
             live::agent::cmds::live_agent_stop,
             engine::last_good::last_good_config,
             cmds::instance_switch,

@@ -59,7 +59,7 @@ function cardHtml(card, draft) {
         <label for="live-task-${id}">${esc(t('live.agent_task_label'))}</label>
         <textarea class="input live-agent-task" id="live-task-${id}" rows="3" maxlength="2000" data-agent-draft="${id}">${esc(draft ?? card.task ?? '')}</textarea>
       </div>
-      <p class="t-meta">${esc(t('live.agent_voice_not_enough'))}</p>
+      <p class="t-meta">${esc(t('live.agent_speak_or_click'))}</p>
       <div class="live-confirm-actions">
         <button type="button" class="btn btn-ghost sm" data-action="live-confirm-decline" data-id="${id}">${esc(t('common.cancel'))}</button>
         <button type="button" class="btn btn-primary sm" data-action="live-agent-send" data-id="${id}">${esc(t('live.agent_send'))}</button>
@@ -69,6 +69,7 @@ function cardHtml(card, draft) {
     <p class="t-item live-agent-plain">${esc(card.title || '')}</p>
     <pre class="live-agent-detail mono" tabindex="0" aria-label="${esc(t('live.agent_detail'))}">${esc(String(card.detail || '').slice(0, 4000))}</pre>
     <p class="t-meta">${esc(t(!card.can_allow ? 'live.agent_perm_only_reject' : card.agent?.id === 'pi' ? 'live.agent_perm_note_pi' : 'live.agent_perm_note'))}</p>
+    ${card.can_allow ? `<p class="t-meta">${esc(t('live.agent_perm_speak'))}</p>` : ''}
     <div class="live-confirm-actions">
       <button type="button" class="btn ${card.can_allow ? 'btn-ghost' : 'btn-primary'} sm" data-action="live-confirm-decline" data-id="${id}">${esc(t('live.agent_reject'))}</button>
       ${card.can_allow ? `<button type="button" class="btn btn-primary sm" data-action="live-confirm-yes" data-id="${id}">${esc(t('live.agent_allow_once'))}</button>` : ''}
@@ -125,9 +126,9 @@ export function runHtml(run) {
   const error = run.state === 'failed'
     ? `<p class="t-meta">${esc(t('live.agent_failed_next'))}</p>${run.error ? `<details><summary>${esc(t('live.agent_error_detail'))}</summary><p class="t-meta live-agent-plain">${esc(run.error)}</p></details>` : ''}` : '';
   return `<article class="card live-agent-run" data-state="${esc(run.state)}" data-run="${esc(run.run_id)}">
-    <header><span class="t-item">${esc(name)}</span><span class="chip sm">${esc(stateText(run.state))}</span><span class="t-meta" data-agent-elapsed></span></header>
+    <header><span class="t-item">${esc(name)}</span><span class="chip sm">${esc(stateText(run.state))}</span>${run.access === 'full' ? `<span class="chip sm">${esc(t('live.agent_run_full'))}</span>` : ''}<span class="t-meta" data-agent-elapsed></span></header>
     <p class="t-meta live-agent-path">${esc(t('live.agent_folder_in', { folder: run.folder || '' }))}</p>
-    ${line ? `<p class="live-agent-line">${esc(line)}</p>` : ''}${plan}${reply}${error}
+    ${run.access_fallback ? `<p class="t-meta">${esc(t('live.agent_line_no_full'))}</p>` : ''}${line ? `<p class="live-agent-line">${esc(line)}</p>` : ''}${plan}${reply}${error}
     <div class="live-confirm-actions">${live
     ? `<button type="button" class="btn btn-outline sm" data-action="live-agent-stop">${ico('stop', true)}<span>${esc(t('live.agent_stop'))}</span></button>`
     : `<button type="button" class="btn btn-ghost sm" data-action="live-agent-dismiss">${esc(t('common.close'))}</button>`}</div>
@@ -182,6 +183,10 @@ export function agentSettingsHtml() {
     <h3 class="t-item" id="live-agents-t">${esc(t('live.agent_section'))}</h3>
     <p class="t-meta">${esc(t('live.agent_section_note'))}</p>
     <div class="field">
+      <label class="switch"><input type="checkbox" id="live-agent-access" data-live-agent-access aria-describedby="live-agent-access-note"><span class="track"></span><span>${esc(t('live.agent_access'))}</span></label>
+      <p class="t-meta" id="live-agent-access-note">${esc(t('live.agent_access_note'))}</p>
+    </div>
+    <div class="field">
       <span class="t-meta">${esc(t('live.agent_folder'))}</span>
       <p class="live-agent-path" id="live-agent-folder"></p>
       <div class="chips">
@@ -200,6 +205,8 @@ export function paintAgentSettings(root, snapshot, connecting) {
   // A backend without the bridge answers nothing: the section stays away.
   section.hidden = !snapshot;
   if (!snapshot) return;
+  const access = $('#live-agent-access', section);
+  if (access && access !== document.activeElement?.closest?.('#live-agent-access')) access.checked = snapshot.access === 'full';
   const folder = $('#live-agent-folder', section);
   const folderText = snapshot.folder || t('live.agent_folder_none');
   if (folder.textContent !== folderText) folder.textContent = folderText;

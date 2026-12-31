@@ -8,6 +8,7 @@ pub mod engine;
 pub mod hybrid;
 pub mod model;
 pub mod tools;
+pub mod vconfirm;
 
 #[cfg(test)]
 mod tests;
@@ -41,6 +42,8 @@ pub struct Live {
     pub gen: AtomicU64,
     /// The agent bridge (ACP connections to the user's coding agents). Outlives a call.
     pub agent: agent::Hub,
+    /// Spoken answers to confirmation cards: speech heard, cards open (confirm).
+    pub voice: vconfirm::VoiceState,
 }
 
 impl Live {
@@ -56,6 +59,7 @@ impl Live {
             renewing: AtomicBool::new(false),
             gen: AtomicU64::new(0),
             agent: agent::Hub::new(),
+            voice: vconfirm::VoiceState::default(),
         }
     }
 }
@@ -914,6 +918,8 @@ pub async fn append_audio(app: &Arc<App>, audio_b64: &str, frame_b64: Option<&st
     if s.closed.load(Ordering::SeqCst) {
         return Err(coded("live_no_session", "session is closed"));
     }
+    // user speech for the voice confirmation guard (nothing of the audio is kept)
+    app.live.voice.note_unit(&audio);
     let input_id = s.next_input_id();
     let mut input = json!({ "input_id": input_id, "audio_base64": audio_b64 });
     if let Some(f) = frame {
@@ -923,18 +929,14 @@ pub async fn append_audio(app: &Arc<App>, audio_b64: &str, frame_b64: Option<&st
     Ok(json!({ "ok": true, "input_id": input_id }))
 }
 
-/// User barge-in: old confirmation cards expire at once and their pending tool calls are answered
-/// as cancelled so the model can handle the new speech. The engine is not stopped by barge-in.
+/// User barge-in: the model's speech is cut off on the page. Confirmation cards stay: the user may be answering the very
+/// question the card belongs to ("好的" over it), and a card ends only when it is answered (click or voice), replaced by a
+/// newer card of its kind, at call end, or at its own timeout. The engine is not stopped by barge-in.
 pub async fn barge_in(app: &Arc<App>, handle: &AppHandle) -> Value {
     flush_reply(app).await;
-    let expired = tools::expire_confirmations(app, handle, "barge_in");
-    for (_, ids) in &expired {
-        for id in ids {
-            tools::send_tool_result(app, id, json!({ "status": "cancelled", "reason": "user_barged_in" })).await;
-        }
-    }
-    emit(handle, json!({ "type": "live.barge_in", "expired": expired.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>() }));
-    json!({ "ok": true, "expired": expired.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>() })
+    emit(handle, json!({ "type": "live.barge_in", "expired": [] }));
+    let _ = app;
+    json!({ "ok": true, "expired": [] })
 }
 
 pub fn set_paths(app: &Arc<App>, engine_dir: Option<&str>, model_dir: Option<&str>) -> Value {

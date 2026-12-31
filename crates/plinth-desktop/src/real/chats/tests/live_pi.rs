@@ -86,7 +86,7 @@ async fn a_pi_turn_on_the_live_engine_goes_straight_to_it_with_tools_and_asks_be
     register_live_engine(&rig, port_of(&live)).await;
     let ws = workspace(&rig, "ws-live");
     let target = live_target(&rig).await;
-    let conversation = live_pi::conversation(&rig.app, &ws, target.clone(), "Live: look", None).await.unwrap();
+    let conversation = live_pi::conversation(&rig.app, &ws, target.clone(), "Live: look", None, false).await.unwrap();
 
     // the conversation is Pi mode in the agent folder; the machine's full-access default did not reach it
     let c = cmds::get(&rig.app, ConversationId(conversation)).await.unwrap();
@@ -110,7 +110,7 @@ async fn a_pi_turn_on_the_live_engine_goes_straight_to_it_with_tools_and_asks_be
         conn.end("stop").await;
     });
     let (emit, mut events) = emitter();
-    let started = live_pi::send(&rig.app, conversation, "model-tools:look".into(), emit, quiet()).await.unwrap();
+    let started = live_pi::send(&rig.app, conversation, "model-tools:look".into(), false, emit, quiet()).await.unwrap();
     let done = events.done(&started.request).await;
     model_task.await.unwrap();
     assert_eq!(done["status"], "done", "{done}");
@@ -126,10 +126,10 @@ async fn a_changed_conversation_is_not_reused_and_a_pi_turn_refuses_to_run_with_
     register_live_engine(&rig, port_of(&live)).await;
     let ws = workspace(&rig, "ws-reuse");
     let target = live_target(&rig).await;
-    let first = live_pi::conversation(&rig.app, &ws, target.clone(), "a", None).await.unwrap();
-    assert_eq!(live_pi::conversation(&rig.app, &ws, target.clone(), "a", Some(first)).await.unwrap(), first, "same folder, same target, still ask: reused");
+    let first = live_pi::conversation(&rig.app, &ws, target.clone(), "a", None, false).await.unwrap();
+    assert_eq!(live_pi::conversation(&rig.app, &ws, target.clone(), "a", Some(first), false).await.unwrap(), first, "same folder, same target, still ask: reused");
     let other = workspace(&rig, "ws-other");
-    assert_ne!(live_pi::conversation(&rig.app, &other, target.clone(), "a", Some(first)).await.unwrap(), first, "another folder is another conversation");
+    assert_ne!(live_pi::conversation(&rig.app, &other, target.clone(), "a", Some(first), false).await.unwrap(), first, "another folder is another conversation");
 
     // the user switched the conversation to full access in the chat page
     let store = rig.store().await;
@@ -138,9 +138,9 @@ async fn a_changed_conversation_is_not_reused_and_a_pi_turn_refuses_to_run_with_
     own.pi_permission = super::super::own::PiPermission::Full;
     store.set_settings(id, &own.json()).expect("settings can be changed");
     let (emit, _events) = emitter();
-    let refused = live_pi::send(&rig.app, first, "hello".into(), emit, quiet()).await.err().expect("refused");
+    let refused = live_pi::send(&rig.app, first, "hello".into(), false, emit, quiet()).await.err().expect("refused");
     assert_eq!(refused.code, Code::PiFailed, "the bridge never runs a conversation that is not on ask");
-    assert_ne!(live_pi::conversation(&rig.app, &ws, target, "a", Some(first)).await.unwrap(), first, "and does not reuse it either");
+    assert_ne!(live_pi::conversation(&rig.app, &ws, target, "a", Some(first), false).await.unwrap(), first, "and does not reuse it either");
 }
 
 #[tokio::test]
@@ -175,7 +175,7 @@ async fn pi_on_the_live_engine_without_tools_fails_instead_of_chatting() {
     let store = rig.store().await;
     let created = store.create(NewConversation { title: "t".into(), target: Some(target), settings: own.json() }).unwrap();
     let (emit, _events) = emitter();
-    let refused = live_pi::send(&rig.app, created.id.0, "hello".into(), emit, quiet()).await.err().expect("refused");
+    let refused = live_pi::send(&rig.app, created.id.0, "hello".into(), false, emit, quiet()).await.err().expect("refused");
     assert_eq!(refused.code, Code::PiTargetUnsupported, "Pi on the Live engine never runs as plain chat");
     live.nobody_comes().await;
 }
@@ -188,9 +188,9 @@ async fn a_call_that_waits_is_answered_through_the_facade_and_a_stop_denies_it()
     register_live_engine(&rig, port_of(&live)).await;
     let ws = workspace(&rig, "ws-decide");
     let target = live_target(&rig).await;
-    let conversation = live_pi::conversation(&rig.app, &ws, target, "Live: decide", None).await.unwrap();
+    let conversation = live_pi::conversation(&rig.app, &ws, target, "Live: decide", None, false).await.unwrap();
     let (emit, mut events) = emitter();
-    let started = live_pi::send(&rig.app, conversation, "TOOLCONFIRM".into(), emit, quiet()).await.unwrap();
+    let started = live_pi::send(&rig.app, conversation, "TOOLCONFIRM".into(), false, emit, quiet()).await.unwrap();
     let call = events.tool(&started.request, "awaiting").await;
     assert_eq!(call["server"], "file");
     let seq = call["seq"].as_i64().unwrap();
@@ -203,7 +203,7 @@ async fn a_call_that_waits_is_answered_through_the_facade_and_a_stop_denies_it()
 
     // the second turn: stopped while the call waits
     let (emit, mut events) = emitter();
-    let again = live_pi::send(&rig.app, conversation, "TOOLCONFIRM".into(), emit, quiet()).await.unwrap();
+    let again = live_pi::send(&rig.app, conversation, "TOOLCONFIRM".into(), false, emit, quiet()).await.unwrap();
     let waiting = events.tool(&again.request, "awaiting").await;
     assert!(waiting["seq"].is_i64());
     assert!(live_pi::cancel(&rig.app, &again.request));

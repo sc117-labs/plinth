@@ -158,7 +158,7 @@ fn model_layout_requires_every_component_and_the_token2wav_gguf_name() {
 fn tool_arguments_are_treated_as_untrusted_input() {
     let schemas = tool_schemas();
     let names: Vec<&str> = schemas.as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["get_hardware", "list_local_models", "search_models", "download_model", "list_engines", "deploy_model", "stop_engine"]);
+    assert_eq!(names, ["get_hardware", "list_local_models", "search_models", "download_model", "list_engines", "deploy_model", "stop_engine", "answer_confirm"]);
     assert!(matches!(parse_arguments("get_hardware", Some(&json!({}))).unwrap(), ToolCall::GetHardware));
     assert!(matches!(parse_arguments("get_hardware", Some(&json!({"x": 1}))).is_err(), true));
     assert!(matches!(parse_arguments("search_models", Some(&json!({"query": "  Qwen4 35B  "}))).unwrap(), ToolCall::SearchModels { .. }));
@@ -218,7 +218,7 @@ async fn fake_ws(mut socket: WebSocket, st: FakeState) {
     assert_eq!(payload["mode"], "full_duplex");
     assert_eq!(payload["fc_duplex"], true);
     assert_eq!(payload["input_mode"], "omni");
-    assert_eq!(payload["system"]["tools"].as_array().unwrap().len(), 7);
+    assert_eq!(payload["system"]["tools"].as_array().unwrap().len(), 8);
     assert_eq!(payload["config"]["decoding_policy"], "constrained_decoding");
     st.log.lock().unwrap().push("ws:session.init".into());
     let _ = socket.send(AxMessage::Text(json!({"type":"session.created","session_id":"s1","model_family":"o5"}).to_string().into())).await;
@@ -663,7 +663,7 @@ async fn live_e2e_real_engine_voice_asks_start_model_confirmation_then_starts() 
 }
 
 #[tokio::test]
-async fn backend_tools_return_results_and_barge_in_expires_old_confirmations() {
+async fn backend_tools_return_results_barge_in_keeps_cards_and_a_spoken_answer_settles_them() {
     use tauri::Listener;
     let d = tempfile::tempdir().unwrap();
     let app = Arc::new(App::for_test(d.path()));
@@ -760,16 +760,24 @@ async fn backend_tools_return_results_and_barge_in_expires_old_confirmations() {
     assert!(forged.contains("live_confirmation_invalid"), "{forged}");
     assert_eq!(app.live.confirms.lock().unwrap().pending.len(), 1);
 
-    // Barge-in expires the old card and answers its pending call as cancelled.
+    // Barge-in keeps the card: the user may be answering the very question it belongs to.
     super::barge_in(&app, &handle).await;
+    assert_eq!(app.live.confirms.lock().unwrap().pending.len(), 1, "a card ends when it is answered, replaced, at call end or at its timeout");
+    assert!(rx.try_recv().is_err(), "barge-in answers nothing");
+    assert!(events.lock().unwrap().iter().any(|e| e["type"] == "live.barge_in"));
+    // A spoken answer needs user speech that arrived after the card appeared: the model cannot approve its own request.
+    let (ok, early) = super::vconfirm::answer(&app, &handle, Some(&json!({ "allow": true }))).await;
+    assert!(ok && early["status"] == "waiting_for_user", "{early}");
+    assert_eq!(app.live.confirms.lock().unwrap().pending.len(), 1);
+    app.live.voice.note_level(0.2); // the user speaks
+    let (ok, spoken) = super::vconfirm::answer(&app, &handle, Some(&json!({ "allow": false }))).await;
+    assert!(ok && spoken["status"] == "declined" && spoken["answered_by"] == "voice", "{spoken}");
     let sent: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
-    assert_eq!(sent["type"], "input.tool_result");
-    assert_eq!(sent["tool_call_id"], "call-start");
-    assert!(sent["content"].as_str().unwrap().contains("user_barged_in"));
+    assert_eq!((sent["type"].as_str(), sent["tool_call_id"].as_str()), (Some("input.tool_result"), Some("call-start")));
+    assert!(sent["content"].as_str().unwrap().contains("user_declined"), "{sent}");
     assert!(app.live.confirms.lock().unwrap().pending.is_empty());
     let err = tools::confirm(&app, &handle, &id, true, false).await.unwrap_err();
     assert!(err.contains("live_confirmation_expired"), "{err}");
-    assert!(events.lock().unwrap().iter().any(|e| e["type"] == "live.barge_in"));
 }
 
 #[derive(Clone, Default)]
@@ -885,7 +893,7 @@ async fn context_full_auto_renews_with_recap_and_expires_old_cards() {
     let init = session_init_message_with_context("audio", 24, Some(&summary));
     assert_eq!(init["payload"]["system"]["segments"].as_array().unwrap().len(), 3);
     assert!(init["payload"]["system"]["segments"][2]["text"].as_str().unwrap().contains("RTX 4080 SUPER"));
-    assert_eq!(init["payload"]["system"]["tools"].as_array().unwrap().len(), 7);
+    assert_eq!(init["payload"]["system"]["tools"].as_array().unwrap().len(), 8);
     assert_eq!(session_init_message("audio", 24)["payload"]["system"]["segments"].as_array().unwrap().len(), 2);
 
     // The raw backend handler intercepts context_full: no session_closed/socket_closed error events reach the page.

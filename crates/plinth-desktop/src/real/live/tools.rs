@@ -53,7 +53,7 @@ pub fn tool_schemas() -> Value {
         }},
         { "type": "function", "function": {
             "name": "download_model",
-            "description": "下载指定模型和量化版本（需要用户在屏幕上点击确认）",
+            "description": "下载指定模型和量化版本（屏幕上会出现确认卡，用户点击或说话同意后才会开始）",
             "parameters": { "type": "object", "properties": {
                 "name": { "type": "string", "description": "模型名称或 owner/repo" },
                 "quantization": { "type": "string", "description": "量化版本，例如 Q4_K_M、Q3_K_M、Q2_K" }
@@ -66,7 +66,7 @@ pub fn tool_schemas() -> Value {
         }},
         { "type": "function", "function": {
             "name": "deploy_model",
-            "description": "选择本地模型并调整启动设置（上下文长度、预设），生成部署确认卡；只有用户在屏幕上点击 Deploy 才会停掉 Pilot 并启动模型。再次调用会替换之前的部署卡。",
+            "description": "选择本地模型并调整启动设置（上下文长度、预设），生成部署确认卡；用户点击 Deploy 或说话同意后才会停掉 Pilot 并启动模型。再次调用会替换之前的部署卡。",
             "parameters": { "type": "object", "properties": {
                 "model": { "type": "string", "description": "模型名称，使用 list_local_models 的 say/name 或用户明确说出的名字" },
                 "quantization": { "type": "string", "description": "量化版本，可选，例如 Q4 K M" },
@@ -76,11 +76,12 @@ pub fn tool_schemas() -> Value {
         }},
         { "type": "function", "function": {
             "name": "stop_engine",
-            "description": "停止当前正在运行或指定的推理引擎/模型（需要用户在屏幕上点击确认）",
+            "description": "停止当前正在运行或指定的推理引擎/模型（屏幕上会出现确认卡，用户点击或说话同意后才会停止）",
             "parameters": { "type": "object", "properties": {
                 "model": { "type": "string", "description": "要停止的模型或引擎，可选" }
             }, "required": [] }
-        }}
+        }},
+        super::vconfirm::schema()
     ])
 }
 
@@ -792,6 +793,14 @@ fn register_pending(app: &Arc<App>, handle: &AppHandle, pending: PendingConfirm)
         emit_live(handle, json!({ "type": "live.confirm.request", "card": card }));
         return Ok(id);
     }
+    // A newer card of the same kind replaces the older one (its pending tool calls are answered as replaced).
+    let older: Vec<String> = st.pending.values().filter(|p| p.kind == pending.kind && p.generation == pending.generation).map(|p| p.id.clone()).collect();
+    let mut replaced: Vec<PendingConfirm> = Vec::new();
+    for old in older {
+        if let Some(p) = st.pending.remove(&old) {
+            replaced.push(p);
+        }
+    }
     let id = pending.id.clone();
     let tool_call_ids = pending.tool_call_ids.clone();
     let mut card = pending.card.clone();
@@ -799,8 +808,18 @@ fn register_pending(app: &Arc<App>, handle: &AppHandle, pending: PendingConfirm)
     let mut stored = pending;
     stored.card = card.clone();
     st.pending.insert(id.clone(), stored);
+    drop(st);
+    for p in replaced {
+        emit_live(handle, json!({ "type": "live.confirm.resolved", "id": p.id, "status": "expired", "reason": "replaced" }));
+        let app2 = app.clone();
+        tokio::spawn(async move {
+            for cid in &p.tool_call_ids {
+                send_tool_result(&app2, cid, json!({ "status": "cancelled", "reason": "replaced_by_newer_card" })).await;
+            }
+        });
+    }
+    app.live.voice.card_shown(&id);
     emit_live(handle, json!({ "type": "live.confirm.request", "card": card }));
-    let _ = tool_call_ids;
     Ok(id)
 }
 
@@ -915,6 +934,10 @@ async fn plan_download_target(app: &Arc<App>, handle: &AppHandle, name: &str, qu
 }
 
 pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_id: String, name: String, arguments: Option<Value>) {
+    // A spoken yes or no to the newest confirmation card (live/vconfirm.rs).
+    if name == super::vconfirm::TOOL_NAME {
+        return super::vconfirm::handle_tool(app, handle, call_id, arguments).await;
+    }
     // The agent bridge's own tools (agent_task, agent_status, agent_stop) live in live/agent.
     if super::agent::tool::is_agent_tool(&name) {
         return super::agent::tool::handle_tool(app, handle, call_id, name, arguments).await;
@@ -1082,7 +1105,7 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
                         "total_bytes": total,
                         "total_gb": round_one(total as f64 / 1_000_000_000.0),
                         "breakdown": breakdown,
-                        "message": format!("下载总大小约 {:.1} GB。请把总大小告诉用户；必须由用户在屏幕上点击确认按钮才会开始下载，语音里的“好的”不算确认。", total as f64 / 1_000_000_000.0),
+                        "message": format!("下载总大小约 {:.1} GB。请用一句话把模型名和总大小告诉用户并问可不可以；用户点击确认或说话同意（你调用 answer_confirm）后才会开始下载，现在还没有开始。", total as f64 / 1_000_000_000.0),
                     });
                     send_tool_result_to(&app, &call_id, initial).await;
                     let _ = gen;
@@ -1223,7 +1246,7 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
                     send_tool_result_to(&app, old_call, json!({
                         "status": "superseded",
                         "requires_click": true,
-                        "message": "部署设置已更新，之前的确认卡已作废；请等待用户在新卡片上点击 Deploy。",
+                        "message": "部署设置已更新，之前的确认卡已作废；请告诉用户新的设置并问可不可以，等用户点击 Deploy 或说话同意。",
                     })).await;
                 }
                 emit_live(&handle, json!({ "type": "live.confirm.resolved", "id": old.id, "status": "expired", "reason": "replaced" }));
@@ -1276,7 +1299,7 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
                 "fit": fit_json,
                 "pilot_stops": true,
                 "message": format!(
-                    "请把设置告诉用户：模型 {}，上下文长度 {}，预设 {}；{}。必须等用户在屏幕上点击 Deploy 按钮才会停止 Pilot 并启动模型；现在还没有启动。",
+                    "请把设置告诉用户：模型 {}，上下文长度 {}，预设 {}；{}。请用一句话告诉用户并问可不可以；用户点击 Deploy 或说话同意（你调用 answer_confirm）后才会停止 Pilot 并启动模型，现在还没有启动。",
                     say, context_len, preset_req, fit_figures
                 ),
             });
@@ -1517,7 +1540,7 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
                     "total_gb": round_one(total as f64 / 1_000_000_000.0),
                     "breakdown": breakdown,
                     "user_confirmed_on_screen": true,
-                    "message": format!("用户已在屏幕上点击确认，下载已开始，总大小约 {:.1} GB，不要再向用户确认。", total as f64 / 1_000_000_000.0),
+                    "message": format!("用户已确认（点击或语音），下载已开始，总大小约 {:.1} GB，不要再向用户确认。", total as f64 / 1_000_000_000.0),
                 });
                 for cid in &pending.tool_call_ids {
                     send_tool_result(app, cid, result.clone()).await;
@@ -1612,7 +1635,7 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
                 "total_gb": round_one(total as f64 / 1_000_000_000.0),
                 "breakdown": breakdown,
                 "user_confirmed_on_screen": true,
-                "message": format!("用户已在屏幕上点击确认，下载已开始，总大小约 {:.1} GB，不要再向用户确认。", total as f64 / 1_000_000_000.0),
+                "message": format!("用户已确认（点击或语音），下载已开始，总大小约 {:.1} GB，不要再向用户确认。", total as f64 / 1_000_000_000.0),
             });
             for cid in &pending.tool_call_ids {
                 send_tool_result(app, cid, result.clone()).await;
@@ -1672,7 +1695,7 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
                 "model": say,
                 "params": params,
                 "user_confirmed_on_screen": true,
-                "message": "用户已在屏幕上点击确认 Deploy。现在会先停止 Pilot 释放显存，再按这些设置启动模型；不要再向用户确认。",
+                "message": "用户已确认（点击或语音） Deploy。现在会先停止 Pilot 释放显存，再按这些设置启动模型；不要再向用户确认。",
             });
             for cid in &pending.tool_call_ids {
                 send_tool_result(app, cid, result.clone()).await;
@@ -1747,7 +1770,7 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
                 "tool": "stop_engine",
                 "target": target,
                 "user_confirmed_on_screen": true,
-                "message": "用户已在屏幕上点击确认，正在停止，不要再向用户确认。",
+                "message": "用户已确认（点击或语音），正在停止，不要再向用户确认。",
             });
             for cid in &pending.tool_call_ids {
                 send_tool_result(app, cid, result.clone()).await;

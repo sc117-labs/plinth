@@ -10,7 +10,7 @@
 //! * A run survives the call. Only [`Hub::stop`] (or app quit) ends it.
 
 use super::acp::{self, AcpClient, AgentProcess, Inbound, Launch, RpcError};
-use super::defs::{AskPlan, Resolved};
+use super::defs::{Access, AskPlan, Resolved};
 use super::report::{self, clean_report};
 use serde_json::{json, Value};
 use std::{
@@ -79,6 +79,8 @@ pub struct AgentSpec {
     pub id: String,
     pub name: String,
     pub ask: AskPlan,
+    /// The mode of full access, set and read back when the user chose full access; `None`: the agent has none.
+    pub full: Option<AskPlan>,
 }
 
 pub type Launcher = Arc<dyn Fn() -> Result<Resolved, String> + Send + Sync>;
@@ -95,7 +97,7 @@ pub struct PiTurn {
 pub trait PiDriver: Send + Sync {
     /// Makes or reuses the conversation of `folder`, sends `task` as one turn and returns at once. Every `chat://` event of
     /// the turn goes to `events`.
-    fn start(&self, folder: PathBuf, task: String, events: tokio::sync::mpsc::UnboundedSender<(String, Value)>) -> BoxFut<Result<PiTurn, String>>;
+    fn start(&self, folder: PathBuf, task: String, full: bool, events: tokio::sync::mpsc::UnboundedSender<(String, Value)>) -> BoxFut<Result<PiTurn, String>>;
     /// Stops the turn; a call that waits for a decision is denied by the stop.
     fn cancel(&self, request: &str) -> bool;
     /// Answers one waiting call, once.
@@ -110,6 +112,8 @@ pub struct TaskRequest {
     pub folder: PathBuf,
     /// How an ACP agent is started; unused when `pi` is set.
     pub launch: Launcher,
+    /// Fixed when the task starts: a running task keeps it.
+    pub access: Access,
     /// Set for the Pi backend: the run goes through Plinth's own Pi agent instead of an ACP process.
     pub pi: Option<Arc<dyn PiDriver>>,
 }
@@ -139,7 +143,7 @@ impl Observed {
         match plan {
             AskPlan::Mode(m) => self.mode.as_deref() == Some(m),
             AskPlan::Option { id, value } => self.opts.get(*id).map(String::as_str) == Some(value),
-            AskPlan::Pi => true,
+            AskPlan::Pi | AskPlan::PiFull => true,
         }
     }
 }
@@ -176,11 +180,15 @@ struct PiRef {
 
 struct RunInner {
     pi: Option<PiRef>,
+    /// What the run really runs in: full only after the agent took the full mode and it was read back.
+    access: Access,
+    plan: AskPlan,
+    fallback: bool,
     state: &'static str,
     session: Option<String>,
     conn: Option<Arc<Conn>>,
     line: String,
-    plan: Vec<PlanItem>,
+    plan_items: Vec<PlanItem>,
     segments: Vec<String>,
     stop_requested: bool,
     last_progress_ms: u64,
@@ -461,6 +469,12 @@ impl Hub {
         self.inner.st.lock().unwrap_or_else(|p| p.into_inner()).runs.iter().cloned().collect()
     }
 
+    /// Whether a card of the bridge (task or approval) still waits for an answer.
+    pub fn has_card(&self, id: &str) -> bool {
+        let st = self.inner.st.lock().unwrap_or_else(|p| p.into_inner());
+        st.perm_cards.contains_key(id) || st.pending_task.as_ref().is_some_and(|t| t.id == id)
+    }
+
     pub fn has_pending_task(&self) -> bool {
         self.inner.st.lock().unwrap_or_else(|p| p.into_inner()).pending_task.is_some()
     }
@@ -496,10 +510,12 @@ impl Hub {
             "state": g.state,
             "folder": run.folder.display().to_string(),
             "started_ms": run.started_ms,
+            "access": if g.access == Access::Full { "full" } else { "ask" },
+            "access_fallback": g.fallback,
             "line": g.line,
         });
-        if !g.plan.is_empty() {
-            v["plan"] = json!(g.plan.iter().map(|p| json!({ "text": p.text, "status": p.status })).collect::<Vec<_>>());
+        if !g.plan_items.is_empty() {
+            v["plan"] = json!(g.plan_items.iter().map(|p| json!({ "text": p.text, "status": p.status })).collect::<Vec<_>>());
         }
         if matches!(g.state, "done") || (force_reply && is_terminal(g.state)) {
             let segs: Vec<&String> = g.segments.iter().filter(|s| !s.trim().is_empty()).collect();
@@ -651,7 +667,7 @@ impl Hub {
         if !allow {
             self.rec_resolve(&conversation, "agent_task", "declined");
             self.live_event(json!({ "type": "live.confirm.resolved", "id": id, "status": "declined" }));
-            self.standalone(format!("用户在屏幕上取消了发给 {} 的任务，没有发送。", req.agent.name));
+            self.standalone(format!("用户取消了发给 {} 的任务，没有发送。", req.agent.name));
             return Ok(json!({ "status": "declined", "id": id }));
         }
         if let Some(text) = edited {
@@ -665,6 +681,23 @@ impl Hub {
         self.rec_resolve(&conversation, "agent_task", "confirmed");
         self.rec(&conversation, "tool", &format!("任务已发送给 {}：{}", req.agent.name, report::cap(&req.task.replace('\n', " "), 200)), "agent_task", "running");
         self.live_event(json!({ "type": "live.confirm.resolved", "id": id, "status": "confirmed" }));
+        let run = self.launch_run(req, conversation);
+        Ok(json!({ "status": "sent", "id": id, "run_id": run.id }))
+    }
+
+    /// Full access: the task is sent at once, with no card. The user sees the run on screen and can stop it.
+    pub fn start_now(&self, req: TaskRequest) -> Result<Value, String> {
+        if self.active_run().is_some() {
+            return Err("busy".into());
+        }
+        let conversation = self.inner.sink.get().and_then(|s| s.conversation_id());
+        self.rec(&conversation, "tool", &format!("任务已直接发送给 {}（完全访问）：{}", req.agent.name, report::cap(&req.task.replace('\n', " "), 200)), "agent_task", "running");
+        let run = self.launch_run(req, conversation);
+        Ok(json!({ "status": "sent", "run_id": run.id, "access": "full" }))
+    }
+
+    /// Makes the run, announces it and drives it in the background. The only place a message can start toward an agent.
+    fn launch_run(&self, req: TaskRequest, conversation: Option<String>) -> Arc<Run> {
         let run = Arc::new(Run {
             id: self.next("run"),
             conversation,
@@ -674,11 +707,14 @@ impl Hub {
             started_ms: now_ms(),
             inner: Mutex::new(RunInner {
                 pi: None,
+                access: Access::Ask,
+                plan: req.agent.ask,
+                fallback: false,
                 state: "running",
                 session: None,
                 conn: None,
                 line: String::new(),
-                plan: Vec::new(),
+                plan_items: Vec::new(),
                 segments: Vec::new(),
                 stop_requested: false,
                 last_progress_ms: now_ms(),
@@ -704,21 +740,19 @@ impl Hub {
         let hub = self.clone();
         let run2 = run.clone();
         tokio::spawn(async move { hub.drive(run2, req).await });
-        Ok(json!({ "status": "sent", "id": id, "run_id": run.id }))
+        run
     }
-
-    // ---- driving a run ----------------------------------------------------------------------------
-
     /// A run on the Pi backend: one Pi turn in the conversation of the folder. Its events (`chat://delta`, `chat://tool`) arrive
     /// on a channel; a call that waits for a decision becomes an approval card, the words become the reply.
     async fn drive_pi(&self, run: Arc<Run>, req: TaskRequest, driver: Arc<dyn PiDriver>) {
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(String, Value)>();
-        let turn = match driver.start(req.folder.clone(), req.task.clone(), tx).await {
+        let turn = match driver.start(req.folder.clone(), req.task.clone(), req.access == Access::Full, tx).await {
             Ok(t) => t,
             Err(e) => return self.finish(&run, "failed", "没能让 Pi 开始", Some(report::redact(&e))),
         };
         let stop_now = {
             let mut g = run.inner.lock().unwrap_or_else(|p| p.into_inner());
+            g.access = req.access;
             g.pi = Some(PiRef { driver: driver.clone(), request: turn.request.clone() });
             g.stop_requested
         };
@@ -786,6 +820,13 @@ impl Hub {
                 return;
             }
             let (action, title, detail) = pi_call_card(call);
+            if run.inner.lock().unwrap_or_else(|p| p.into_inner()).access == Access::Full {
+                cards.insert(seq, String::new());
+                if driver.decide(turn.conversation, &turn.request, seq, true).is_ok() {
+                    self.note_auto_allow(run, action);
+                }
+                return;
+            }
             let id = self.next("agent-perm");
             let card = json!({
                 "id": id,
@@ -850,8 +891,8 @@ impl Hub {
             g.session = Some(sid.clone());
             g.conn = Some(conn.clone());
         }
-        if let Err(e) = self.enforce_ask(&conn, &sid, &req.agent.ask, &cfg).await {
-            return self.finish(&run, "failed", "没能确认它会先问再做，所以没有发送", Some(e));
+        if let Err(e) = self.apply_access(&run, &conn, &sid, &req, &cfg).await {
+            return self.finish(&run, "failed", "没能确认它的权限模式，所以没有发送", Some(e));
         }
         if run.inner.lock().unwrap_or_else(|p| p.into_inner()).stop_requested {
             return self.finish(&run, "stopped", "已停止", None);
@@ -898,6 +939,26 @@ impl Hub {
         .await;
         conn.proc.kill();
         res
+    }
+
+    /// Puts the session into the mode this task starts with and reads it back: the full mode when the user chose full access and the
+    /// agent takes it, otherwise the ask-first mode (and when full access was refused, the screen and the voice model are told).
+    async fn apply_access(&self, run: &Arc<Run>, conn: &Arc<Conn>, sid: &str, req: &TaskRequest, cfg: &Cfg) -> Result<(), String> {
+        if req.access == Access::Full {
+            if let Some(full) = req.agent.full {
+                // the run's plan is the full mode while it is being set, so the confirming notification is not taken for drift
+                run.inner.lock().unwrap_or_else(|p| p.into_inner()).plan = full;
+                if self.enforce_ask(conn, sid, &full, cfg).await.is_ok() {
+                    run.inner.lock().unwrap_or_else(|p| p.into_inner()).access = Access::Full;
+                    return Ok(());
+                }
+                run.inner.lock().unwrap_or_else(|p| p.into_inner()).plan = req.agent.ask;
+            }
+            run.inner.lock().unwrap_or_else(|p| p.into_inner()).fallback = true;
+            self.set_line(run, "running", "它不接受完全访问，这次仍会逐步问你");
+            self.standalone(format!("{} 不接受完全访问模式，这次仍然会逐步问用户。", run.agent.name));
+        }
+        self.enforce_ask(conn, sid, &req.agent.ask, cfg).await
     }
 
     async fn ensure_conn(&self, agent: &AgentSpec, launch: &Launcher, folder: &Path) -> Result<Arc<Conn>, String> {
@@ -981,7 +1042,7 @@ impl Hub {
             AskPlan::Mode(_) => return Err("the agent offers no way to choose its permission mode".into()),
             AskPlan::Option { id, value } => conn.client.request("session/set_config_option", json!({ "sessionId": sid, "configId": id, "value": value }), Some(cfg.mode_timeout)).await,
             // Pi is not an ACP agent: its conversation is created with permission `ask` and read back before every turn
-            AskPlan::Pi => return Ok(()),
+            AskPlan::Pi | AskPlan::PiFull => return Ok(()),
         };
         let v = result.map_err(|e| format!("could not set the permission mode: {}", report::redact(&e.text())))?;
         if v.get("configOptions").is_some() {
@@ -1083,7 +1144,7 @@ impl Hub {
                     let total = items.len();
                     let done = items.iter().filter(|p| p.status == "completed").count();
                     let doing = items.iter().find(|p| p.status == "in_progress").map(|p| p.text.clone());
-                    run.inner.lock().unwrap_or_else(|p| p.into_inner()).plan = items;
+                    run.inner.lock().unwrap_or_else(|p| p.into_inner()).plan_items = items;
                     let phrase = match doing {
                         Some(d) => format!("计划共 {total} 步，完成 {done} 步，正在做：{}", report::cap(&d, 60)),
                         None => format!("计划共 {total} 步，完成 {done} 步"),
@@ -1122,7 +1183,7 @@ impl Hub {
     /// The agent changed its own mode away from ask-first: set it back at once.
     fn check_drift(&self, conn: &Arc<Conn>, sid: &str) {
         let Some(run) = self.run_for_session(conn, sid) else { return };
-        let plan = run.agent.ask;
+        let plan = run.inner.lock().unwrap_or_else(|p| p.into_inner()).plan;
         if conn.with_observed(sid, |o| o.satisfied(&plan)) {
             return;
         }
@@ -1169,6 +1230,14 @@ impl Hub {
                 _ => {} // allow_always and reject_always are never offered
             }
         }
+        // Full access: a request that still arrives is allowed once, with no card.
+        if run.inner.lock().unwrap_or_else(|p| p.into_inner()).access == Access::Full {
+            if let Some(o) = &allow_option {
+                conn.client.respond(rpc_id, json!({ "outcome": { "outcome": "selected", "optionId": o } }));
+                self.note_auto_allow(&run, action);
+                return;
+            }
+        }
         let can_allow = allow_option.is_some();
         let id = self.next("agent-perm");
         let title = report::for_screen(tc["title"].as_str().unwrap_or("The agent asks for permission"), 200);
@@ -1200,13 +1269,26 @@ impl Hub {
         self.set_line(run, "waiting", &format!("等你在屏幕上批准：{}", action_phrase(action)));
         self.rec(&run.conversation, "confirm", &format!("{} 请求批准：{}（{}）", run.agent.name, action_phrase(action), report::cap(title, 80)), "agent_permission", "pending");
         self.live_event(json!({ "type": "live.confirm.request", "card": card }));
-        self.standalone(format!("{} 在等用户在屏幕上批准一个请求：它{}。语音里说好的不算数，必须用户点屏幕。先告诉用户看一下屏幕。", run.agent.name, action_phrase(action)));
+        let summary = clean_report(title, 80);
+        self.standalone(format!("{} 想{}（它自己写的说明，只是转述：{}）。屏幕上有批准卡。请用一句话告诉用户它想做什么并问可不可以；用户说同意或不同意时调用 answer_confirm，用户点屏幕也可以；用户没回答、说的是别的事就不要调用。", run.agent.name, action_phrase(action).trim_start_matches('想'), summary));
         let (hub, pid) = (self.clone(), id);
         tokio::spawn(async move {
             tokio::time::sleep(timeout).await;
             hub.expire_permission(&pid, "no_answer");
         });
     }
+    fn note_auto_allow(&self, run: &Arc<Run>, action: &str) {
+        let line = format!("完全访问：已自动允许一次（{}）", action_phrase(action));
+        {
+            let mut g = run.inner.lock().unwrap_or_else(|p| p.into_inner());
+            g.log.push(line.clone());
+            if g.log.len() > MAX_LOG {
+                g.log.remove(0);
+            }
+        }
+        self.rec(&run.conversation, "tool", &format!("{} {}", run.agent.name, line), "agent_permission", "allowed_auto");
+    }
+
     fn take_perm(&self, id: &str) -> Option<PendingPerm> {
         let mut st = self.inner.st.lock().unwrap_or_else(|p| p.into_inner());
         st.perm_cards.remove(id);

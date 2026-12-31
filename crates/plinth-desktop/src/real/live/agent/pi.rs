@@ -229,7 +229,7 @@ fn plain(c: Coded) -> String {
 }
 
 impl PiDriver for LivePi {
-    fn start(&self, folder: PathBuf, task: String, events: tokio::sync::mpsc::UnboundedSender<(String, Value)>) -> BoxFut<Result<PiTurn, String>> {
+    fn start(&self, folder: PathBuf, task: String, full: bool, events: tokio::sync::mpsc::UnboundedSender<(String, Value)>) -> BoxFut<Result<PiTurn, String>> {
         let (app, handle) = (self.app.upgrade(), self.handle.clone());
         let known = self.conversations.lock().unwrap_or_else(|p| p.into_inner()).get(&folder).copied();
         let conversations = self.conversations.clone();
@@ -237,7 +237,7 @@ impl PiDriver for LivePi {
             let app = app.ok_or("Plinth is closing")?;
             let model = choose_model(&app).await.map_err(|(_, why)| why)?;
             let title = format!("Live: {}", task.replace('\n', " "));
-            let conversation = live_pi::conversation(&app, &folder, model.target.clone(), &title, known).await.map_err(plain)?;
+            let conversation = live_pi::conversation(&app, &folder, model.target.clone(), &title, known, full).await.map_err(plain)?;
             conversations.lock().unwrap_or_else(|p| p.into_inner()).insert(folder, conversation);
             // the page of the chat screen sees every event too: the run is an ordinary conversation there
             let emit: live_pi::Emit = Arc::new(move |event, v| {
@@ -245,7 +245,7 @@ impl PiDriver for LivePi {
                 let _ = events.send((event.to_string(), v));
             });
             let log: live_pi::Log = Arc::new(|line| eprintln!("pi (live agent): {line}"));
-            let started = live_pi::send(&app, conversation, task, emit, log).await.map_err(plain)?;
+            let started = live_pi::send(&app, conversation, task, full, emit, log).await.map_err(plain)?;
             Ok(PiTurn { conversation, request: started.request })
         })
     }

@@ -209,6 +209,7 @@ pub fn run() {
             mock_audio::live_agents,
             mock_audio::live_agent_connect,
             mock_audio::live_agent_folder,
+            mock_audio::live_agent_access,
             mock_audio::live_agent_stop,
             cmds::mtp_status,
             cmds::mtp_check,

@@ -180,7 +180,7 @@ async fn download_confirm_result_has_confirmation_total_breakdown_and_no_task_id
     assert_eq!(content["total_gb"], 3.8);
     assert_eq!(content["breakdown"], breakdown);
     assert!(content.get("task_id").is_none(), "no task id for the model: {content}");
-    assert!(content["message"].as_str().unwrap().contains("已在屏幕上点击确认"));
+    assert!(content["message"].as_str().unwrap().contains("用户已确认"));
     let standalone = wait_events_until(&events, Duration::from_secs(5), |evs| evs.iter().any(|e| e["type"] == "live.tool.status" && e["status"] == "done")).await;
     assert!(standalone.iter().any(|e| e["type"] == "live.tool.status" && e["status"] == "done"));
     let mut standalone_msg = None;
@@ -673,7 +673,7 @@ async fn deploy_confirm_failure_is_emitted_recorded_and_call_back_gets_recap() {
     assert_eq!(confirm_content["user_confirmed_on_screen"], true);
     assert_eq!(confirm_content["tool"], "deploy_model");
     assert_eq!(confirm_content["params"]["preset"], "balanced");
-    assert!(confirm_content["message"].as_str().unwrap().contains("已在屏幕上点击确认"));
+    assert!(confirm_content["message"].as_str().unwrap().contains("用户已确认"));
     let evs = wait_events_until(&events, Duration::from_secs(15), |evs| evs.iter().any(|e| e["type"] == "live.deploy.status" && e["state"] == "failed")).await;
     let deploy_evs: Vec<Value> = evs.iter().filter(|e| e["type"] == "live.deploy.status").cloned().collect();
     let states: Vec<&str> = deploy_evs.iter().filter_map(|e| e["state"].as_str()).collect();

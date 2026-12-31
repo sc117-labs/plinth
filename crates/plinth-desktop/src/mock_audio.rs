@@ -265,6 +265,11 @@ pub fn live_agent_folder(_req: Value) -> R<Value> {
 }
 
 #[tauri::command]
+pub fn live_agent_access(_req: Value) -> R<Value> {
+    Ok(mock_live_agents())
+}
+
+#[tauri::command]
 pub fn live_agent_stop() -> R<Value> {
     Ok(json!({ "ok": true, "stopped": false }))
 }

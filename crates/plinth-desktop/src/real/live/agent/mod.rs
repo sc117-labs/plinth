@@ -46,6 +46,12 @@ struct TauriSink {
 
 impl Sink for TauriSink {
     fn live_event(&self, v: Value) {
+        // a card that appears is marked for the voice guard: only speech after it can answer it
+        if v["type"] == "live.confirm.request" {
+            if let (Some(app), Some(id)) = (self.app.upgrade(), v["card"]["id"].as_str()) {
+                app.live.voice.card_shown(id);
+            }
+        }
         let _ = self.handle.emit("live://event", v);
     }
     fn standalone(&self, content: String) {
@@ -132,6 +138,18 @@ pub fn set_folder(app: &App, path: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
+/// What the user lets the agents do (`live_agent_access`): ask before every step, or full access. Default: ask.
+pub fn access(app: &App) -> defs::Access {
+    app.ui.lock().unwrap_or_else(|p| p.into_inner()).get("live_agent_access").and_then(Value::as_str).and_then(defs::Access::parse).unwrap_or_default()
+}
+
+pub fn set_access(app: &App, mode: &str) -> Result<(), String> {
+    let Some(a) = defs::Access::parse(mode) else { return Err(coded("live_agent_access_invalid", mode)) };
+    app.ui.lock().unwrap_or_else(|p| p.into_inner())["live_agent_access"] = json!(a.name());
+    app.save_ui();
+    Ok(())
+}
+
 fn connected_ids(app: &App) -> Vec<String> {
     app.ui.lock().unwrap_or_else(|p| p.into_inner()).get("live_agents_connected").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default()
 }
@@ -159,6 +177,7 @@ pub async fn snapshot_json(app: &Arc<App>) -> Value {
     let infos = infos(app).await;
     json!({
         "folder": folder(app).map(|p| p.display().to_string()),
+        "access": access(app).name(),
         "agents": infos.iter().map(|i| json!({
             "id": i.id, "name": i.name, "found": i.found, "connected": i.connected,
             "version": i.version, "note": i.note, "note_code": i.note_code, "ready": i.ready,
