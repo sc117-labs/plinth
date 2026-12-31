@@ -121,8 +121,8 @@ function engineRows() {
           ${id === recommended && compatible ? `<span class="badge sand">${t('studio.engine_recommended')}</span>` : ''}
           ${o?.fallback ? `<span class="badge mist">${t('studio.engine_fallback')}</span>` : ''}
           ${!compatible ? `<span class="badge mist">${t('engines.not_for_this_model_short')}</span>` : ''}
-          ${detail ? infoButton(`${displayName} · ${t('hub.details')}`, `<div class="eng-detail">${detail}</div>`) : ''}
           <span class="badge ${e.support?.level === 'unsupported' ? 'rose' : e.installed ? 'sage' : 'mist'}">${ico(e.support?.level === 'unsupported' ? 'warning' : e.installed ? 'check' : 'download', true)}${e.support?.level === 'unsupported' ? t('engines.unverified') : e.installed ? t('studio.installed') : t('studio.not_installed')}</span>
+          ${detail ? infoButton(`${displayName} · ${t('hub.details')}`, `<div class="eng-detail">${detail}</div>`) : ''}
         </span>
       </span>
       ${busy ? '' : canInstall ? `<span class="eng-install">${plan ? `<span class="eng-plan-line">${plan}</span><span class="t-meta eng-unpacked-note">${esc(t('prepare.engine_install_unpacked_note'))}</span>` : ''}<button class="btn btn-outline sm" type="button" data-action="eng-install" data-eng="${id}" ${installing ? 'aria-disabled="true"' : ''}>${ico('download', true)}${t('studio.install')}</button></span>` : ''}
