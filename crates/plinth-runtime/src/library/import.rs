@@ -132,6 +132,7 @@ impl Library {
         let model_dir = self.model_dir("local", &target.repo, "imported")?;
         let _settings_lock = settings_lock::FolderSettingsLock::acquire_existing(&model_dir)
             .map_err(settings_lock::SettingsLockError::into_error)?;
+        self.recover_pending_replacement_locked(&model_dir, &mut cas)?;
         self.import_one(&mut cas, &target, on, sink)
     }
 
@@ -162,6 +163,9 @@ impl Library {
             .collect::<Result<Vec<_>>>()?;
         let _settings_locks = settings_lock::FolderSettingsLock::acquire_many_existing(&model_dirs)
             .map_err(settings_lock::SettingsLockError::into_error)?;
+        for model_dir in &model_dirs {
+            self.recover_pending_replacement_locked(model_dir, &mut cas)?;
+        }
         for target in &targets {
             self.check_import_target(target, on)?;
         }
@@ -598,6 +602,58 @@ impl Library {
             refreshed: false,
             files,
         })
+    }
+
+    /// Before a mutation replaces or removes one model folder, finish any pending crash-recovery
+    /// transaction for that folder under the caller's store gate and folder settings lock. Refuses
+    /// when the files are still in use, so a pending publication is never overwritten by a second
+    /// replacement or a removal.
+    pub(crate) fn recover_pending_replacement_locked(&self, model_dir: &Path, cas: &mut Cas) -> Result<()> {
+        let Some(parent) = model_dir.parent() else { return Ok(()) };
+        let entries = match fs::read_dir(parent) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(Error::io(parent, e)),
+        };
+        let mut tx_dirs = Vec::new();
+        let mut legacy_backup = false;
+        for entry in entries {
+            let entry = entry.map_err(|e| Error::io(parent, e))?;
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if !name.starts_with(REPLACE_LEGACY_PREFIX) {
+                continue;
+            }
+            let path = entry.path();
+            if name.starts_with(REPLACE_TX_PREFIX) && !name.ends_with(REPLACE_TX_LOCK_SUFFIX) && replacement_plain_dir(&path) {
+                tx_dirs.push(path);
+            } else if name.starts_with(".plinth-import-backup-") && replacement_plain_dir(&path) {
+                legacy_backup = true;
+            }
+        }
+        tx_dirs.sort();
+        for tx_dir in tx_dirs {
+            let Some(name) = tx_dir.file_name().and_then(|n| n.to_str()) else { continue };
+            let lock_path = parent.join(format!("{}{}", name, REPLACE_TX_LOCK_SUFFIX));
+            let Some(lock) = try_lock_replacement_file(&lock_path)? else {
+                return Err(Error::ModelInUse(model_dir.to_string_lossy().into_owned()));
+            };
+            let result = recover_replacement_tx_locked(self.root(), &tx_dir, cas, true);
+            drop(lock);
+            match result {
+                Ok(true) => {
+                    let _ = fs::remove_file(&lock_path);
+                }
+                Ok(false) => return Err(Error::ModelInUse(model_dir.to_string_lossy().into_owned())),
+                Err(e) => return Err(e),
+            }
+        }
+        if legacy_backup {
+            return Err(Error::InvalidRequest(format!(
+                "{} has a legacy replacement backup awaiting recovery; stop any model using it and reopen the library before changing this model",
+                model_dir.display()
+            )));
+        }
+        Ok(())
     }
 
     /// Refuse a replacement whose target path would collide with anything in the old model folder that is not
@@ -1783,7 +1839,7 @@ fn recover_replacement_tx_without_journal(tx_dir: &Path) -> Result<bool> {
     Ok(changed)
 }
 
-fn recover_replacement_tx_locked(root: &Path, tx_dir: &Path, cas: &mut Cas) -> Result<bool> {
+fn recover_replacement_tx_locked(root: &Path, tx_dir: &Path, cas: &mut Cas, settings_locked: bool) -> Result<bool> {
     let journal_path = tx_dir.join(REPLACE_JOURNAL_FILE);
     let bytes = match fs::read(&journal_path) {
         Ok(bytes) => bytes,
@@ -1828,10 +1884,14 @@ fn recover_replacement_tx_locked(root: &Path, tx_dir: &Path, cas: &mut Cas) -> R
             model_rel.display()
         )));
     }
-    let _settings_lock = match settings_lock::FolderSettingsLock::acquire_existing(&model_dir) {
-        Ok(lock) => lock,
-        Err(settings_lock::SettingsLockError::Busy(_)) | Err(settings_lock::SettingsLockError::Nested(_)) => return Ok(false),
-        Err(e) => return Err(e.into_error()),
+    let _settings_lock = if settings_locked {
+        None
+    } else {
+        Some(match settings_lock::FolderSettingsLock::acquire_existing(&model_dir) {
+            Ok(lock) => lock,
+            Err(settings_lock::SettingsLockError::Busy(_)) | Err(settings_lock::SettingsLockError::Nested(_)) => return Ok(false),
+            Err(e) => return Err(e.into_error()),
+        })
     };
     if !replacement_plain_dir(&model_dir) && fs::symlink_metadata(&model_dir).is_ok() {
         return Err(Error::InvalidRequest(format!("replacement target {} is not a plain folder", model_dir.display())));
@@ -1949,7 +2009,7 @@ fn recover_replacement_tx_dir(lib: &Library, tx_dir: &Path) -> Result<bool> {
             return Err(e);
         }
     };
-    let result = recover_replacement_tx_locked(lib.root(), tx_dir, &mut cas);
+    let result = recover_replacement_tx_locked(lib.root(), tx_dir, &mut cas, false);
     drop(cas);
     drop(store);
     drop(lock);
@@ -7720,6 +7780,75 @@ mod replacement_recovery_tests {
         drop(reopened);
         let _again = Library::open(&root).unwrap();
         assert_eq!(fs::read(kept.join("user-note.txt")).unwrap(), b"my legacy backup note", "later opens keep the note");
+    }
+
+    #[test]
+    fn pending_recovery_runs_before_the_next_replacement_or_refuses_while_in_use() {
+        crate::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let (lib, root, new_src, first) = old_new_fixture(d.path(), true);
+        let repo = first.model_dir.parent().unwrap().to_path_buf();
+        let model = first.model_dir.clone();
+        simulate_replacement_crash_at(ReplacementCrashPoint::Publishing(1));
+        crash(|| lib.import_folder_replacing(&new_src, &NullSink));
+        drop(lib);
+        let tx_dir = fs::read_dir(&repo)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.is_dir() && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(".plinth-import-tx-")))
+            .expect("transaction directory");
+        let journal: ReplacementJournal = serde_json::from_slice(&fs::read(tx_dir.join(REPLACE_JOURNAL_FILE)).unwrap()).unwrap();
+        let published = journal
+            .new_files
+            .iter()
+            .filter_map(|file| inside(&model, &file.path))
+            .find(|path| crate::path_safe::is_plain_file(path))
+            .expect("one published new file exists");
+        let running = crate::filelock::start_lock(&published).unwrap();
+        let pending = Library::open(&root).unwrap();
+        let refused = pending.import_folder_replacing(&new_src, &NullSink).unwrap_err();
+        assert!(matches!(refused, Error::ModelInUse(_)), "the next replacement is refused while recovery is blocked: {refused}");
+        assert!(replacement_plain_dir(&tx_dir), "the pending transaction stays intact");
+        drop(running);
+
+        let rep = pending.import_folder_replacing(&new_src, &NullSink).unwrap();
+        assert!(rep.model_dir.join("new-Q8_0.gguf").is_file());
+        assert!(rep.model_dir.join("nested/deeper/tokenizer.json").is_file());
+        assert_eq!(fs::read(rep.model_dir.join("notes.txt")).unwrap(), b"my notes");
+        assert_eq!(fs::read(rep.model_dir.join("sub").join("keep.bin")).unwrap(), b"my subdir file");
+        assert!(hidden_leftovers(&repo).is_empty(), "leftovers {:?}", hidden_leftovers(&repo));
+    }
+
+    #[test]
+    fn pending_recovery_runs_before_removal_or_refuses_while_in_use() {
+        crate::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let (lib, root, new_src, first) = old_new_fixture(d.path(), true);
+        let repo = first.model_dir.parent().unwrap().to_path_buf();
+        let model = first.model_dir.clone();
+        simulate_replacement_crash_at(ReplacementCrashPoint::BackedUp);
+        crash(|| lib.import_folder_replacing(&new_src, &NullSink));
+        drop(lib);
+        let tx_dir = fs::read_dir(&repo)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.is_dir() && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(".plinth-import-tx-")))
+            .expect("transaction directory");
+        let old_weight = tx_dir.join(REPLACE_BACKUP_NAME).join("old-Q4_K_M.gguf");
+        let running = crate::filelock::start_lock(&old_weight).unwrap();
+        let pending = Library::open(&root).unwrap();
+        let refused = pending.remove_model("local/Model@imported", false).unwrap_err();
+        assert!(matches!(refused, Error::ModelInUse(_)), "removal is refused while pending recovery is blocked: {refused}");
+        assert!(replacement_plain_dir(&tx_dir));
+        drop(running);
+
+        pending.remove_model("local/Model@imported", false).unwrap();
+        assert!(!model.join(MANIFEST_FILE).exists());
+        assert_eq!(fs::read(model.join("notes.txt")).unwrap(), b"my notes");
+        assert_eq!(fs::read(model.join("sub").join("keep.bin")).unwrap(), b"my subdir file");
+        assert!(hidden_leftovers(&repo).is_empty(), "leftovers {:?}", hidden_leftovers(&repo));
     }
 
 }
