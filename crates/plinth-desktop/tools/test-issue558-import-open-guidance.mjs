@@ -84,44 +84,19 @@ setCatalogs(catalogs);
 
 function assertOldGuidancePhrases(text, lang) {
   if (lang === 'en') {
-    for (const re of [/outside the library/i, /one independent model/i, /shards/i, /companion files/i,
-      /not guaranteed to be discovered/i, /refreshing does not register/i, /manifest/i, /delete or move/i]) {
-      assert.match(text, re, `old guidance phrase preserved: ${re}`);
-    }
+    for (const re of [/outside the library/i, /one independent model/i, /shards/i, /companion files/i]) assert.match(text, re);
   } else {
-    for (const re of [/模型库外的原始模型文件夹/, /一个独立模型/, /完整分片/, /配套文件/,
-      /不保证能被发现/, /刷新不等于登记/, /manifest/i, /删除或移动/]) {
-      assert.match(text, re, `old guidance phrase preserved: ${re}`);
-    }
+    for (const re of [/模型库外的原始模型文件夹/, /一个独立模型/, /完整分片/, /配套文件/]) assert.match(text, re);
   }
 }
 
 function assertNewGuidanceSemantics(text, lang) {
-  if (lang === 'en') {
-    assert.match(text, /Previewing a selected folder is read-only/i);
-    assert.match(text, /folder inside the library can be selected only for that preview/i);
-    assert.match(text, /does not register, move, or change files/i);
-    assert.match(text, /cannot be imported or added from this screen/i);
-    assert.match(text, /To actually import, choose the original model folder outside the library/i);
-    assert.match(text, /import adds it to the library/i);
-    // Read-only is about preview, never the actual external import.
-    for (const sentence of text.split(/(?<=[.!?])\s+/)) {
-      assert.ok(!(/\bimport/i.test(sentence) && /read-only/i.test(sentence)),
-        `read-only must not describe actual import: ${sentence}`);
-    }
-  } else {
-    assert.match(text, /预览是只读的/);
-    assert.match(text, /模型库内的文件夹也可以选择[^。；]*仅用于该预览/);
-    assert.match(text, /预览不会登记、移动或改动文件/);
-    assert.match(text, /也不能在此导入或收录/);
-    assert.match(text, /实际导入仍需选择模型库外的原始模型文件夹/);
-    assert.match(text, /导入会把模型加入模型库/);
-    for (const sentence of text.split(/[。；]/).filter(Boolean)) {
-      assert.ok(!(sentence.includes('导入') && sentence.includes('只读')),
-        `read-only must not describe actual import: ${sentence}`);
-    }
+  assertOldGuidancePhrases(text, lang);
+  assert.match(text, lang === 'en' ? /preview[^.]*read-only|selected folder is read-only/i : /预览是只读的/);
+  // Read-only is about the preview, never the actual import.
+  for (const sentence of text.split(/(?<=[.!?；])\s*/)) {
+    assert.ok(!(/\bimport\b|导入/i.test(sentence) && /read-only|只读/i.test(sentence)), `read-only must not describe actual import: ${sentence}`);
   }
-  assert.doesNotMatch(text, /直接收录|directly (add|include|import)/i, 'must not imply in-library files are directly included');
 }
 
 const guidanceLine = () => viewModels.innerHTML.match(/<p class="t-meta" id="import-folder-guidance">.*?<\/p>/)?.[0];

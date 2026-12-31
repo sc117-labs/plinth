@@ -266,6 +266,16 @@ Large empty paper above display titles and around the slab is intentional; it gi
 ### Motion
 - Tab switches crossfade 0.2s. Mood face selection: ring fades in 0.15s with a 0.96→1 scale. Slab button press: opacity 0.7. Week pill chevrons slide content horizontally with a spring (response 0.35, damping 0.85).
 
+### Copy: short, never a wall of text
+These rules apply to every page, dialog, settings group and onboarding step, in Chinese and English.
+
+- No paragraphs in the interface. A description is one short line (about 20 Chinese characters or 60 English characters). If the label or control already says it, write nothing.
+- A choice is an icon, a short name and at most one short line. Use the app's switches and option rows, not stacked bordered boxes with native checkboxes and radios.
+- Keep a real risk next to the control as a few words ("Command changes cannot be undone"). The complete rules go behind one "Details" entry or in Help. Folding a long note away does not excuse it: shorten the note too.
+- Cutting words must not cut a fact the person acts on: what gets downloaded, deleted or sent, what is unverified or untested, and the next step after an error. The engine's own message is still shown.
+- Chinese interface text has no full stops.
+- Messages from the backend (`msg.*`, parameter notes) are shared with the command line and pinned by tests; keep them to what is needed to act.
+
 ## 7. Do's and Don'ts
 
 ### Do
