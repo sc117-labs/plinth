@@ -7,7 +7,7 @@ use super::defs::{self, AgentDef};
 use super::hub::{AgentSpec, TaskRequest};
 use super::report;
 use serde_json::{json, Map, Value};
-use std::sync::Arc;
+use std::sync::{atomic::Ordering, Arc};
 use tauri::{AppHandle, Emitter};
 
 pub const TOOL_NAMES: [&str; 3] = ["agent_task", "agent_status", "agent_stop"];
@@ -105,8 +105,26 @@ fn err_result(code: &str, detail: &str) -> Value {
     json!({ "status": "error", "error": { "code": code, "detail": detail } })
 }
 
+async fn session_alive(app: &Arc<App>, gen: u64) -> bool {
+    let s = app.live.session.lock().await;
+    s.as_ref().is_some_and(|s| s.generation == gen && !s.closed.load(Ordering::SeqCst))
+}
+
+fn session_closed() -> (bool, Value) {
+    (false, err_result("session_closed", "the Live session that asked ended"))
+}
+
 /// Runs one `agent_*` tool call and returns the tool result.
 pub async fn run_tool(app: &Arc<App>, name: &str, arguments: Option<&Value>) -> (bool, Value) {
+    run_tool_for(app, None, name, arguments).await
+}
+
+async fn run_tool_for(app: &Arc<App>, session_gen: Option<u64>, name: &str, arguments: Option<&Value>) -> (bool, Value) {
+    if let Some(gen) = session_gen {
+        if !session_alive(app, gen).await {
+            return session_closed();
+        }
+    }
     let args = match args_object(arguments) {
         Ok(a) => a,
         Err(e) => return (false, err_result("invalid_arguments", &e)),
@@ -137,6 +155,11 @@ pub async fn run_tool(app: &Arc<App>, name: &str, arguments: Option<&Value>) -> 
                 return (false, err_result("unknown_agent", "no agent with that name; use one of the listed agents"));
             };
             let infos = super::infos(app).await;
+            if let Some(gen) = session_gen {
+                if !session_alive(app, gen).await {
+                    return session_closed();
+                }
+            }
             let Some(info) = infos.iter().find(|i| i.id == def.id) else { return (false, err_result("unknown_agent", "no agent with that name")) };
             if !info.ready {
                 return (false, json!({ "status": "not_ready", "agent": def.name, "message": "这个智能体还没连接好，请用户在 Live 设置里点连接。" }));
@@ -149,6 +172,11 @@ pub async fn run_tool(app: &Arc<App>, name: &str, arguments: Option<&Value>) -> 
             }
             let Some(spec) = spec_of(def) else { return (false, err_result("unknown_agent", "no agent with that name")) };
             let root = app.library_root().await;
+            if let Some(gen) = session_gen {
+                if !session_alive(app, gen).await {
+                    return session_closed();
+                }
+            }
             let launch: super::hub::Launcher = Arc::new(move || defs::launch_for(&root, def));
             let pi = if def.source == defs::Source::Pi {
                 match hub.pi_driver() {
@@ -184,10 +212,17 @@ pub async fn run_tool(app: &Arc<App>, name: &str, arguments: Option<&Value>) -> 
 }
 
 /// Dispatch target of `handle_tool_call` for the `agent_*` names: runs the tool, answers the model
-/// and tells the page.
-pub async fn handle_tool(app: Arc<App>, handle: AppHandle, call_id: String, name: String, arguments: Option<Value>) {
+/// and tells the page. Calls from an ended/replaced Live session are dropped, including after any
+/// awaited checks before a card or a full-access launch.
+pub async fn handle_tool(app: Arc<App>, handle: AppHandle, gen: u64, call_id: String, name: String, arguments: Option<Value>) {
     super::bind(&app, &handle);
-    let (ok, result) = run_tool(&app, &name, arguments.as_ref()).await;
+    if !session_alive(&app, gen).await {
+        return;
+    }
+    let (ok, result) = run_tool_for(&app, Some(gen), &name, arguments.as_ref()).await;
+    if !session_alive(&app, gen).await {
+        return;
+    }
     super::super::tools::send_tool_result(&app, &call_id, result.clone()).await;
     let _ = handle.emit("live://event", json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": name, "ok": ok, "summary": result }));
 }

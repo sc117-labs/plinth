@@ -703,8 +703,12 @@ test('full access: one switch in the coding-assistant settings, saved through li
   const call = readFileSync(path.join(ui, 'js/live/call.js'), 'utf8');
   const api = readFileSync(path.join(ui, 'js/api.js'), 'utf8');
   assert.match(api, /liveAgentAccess: \(mode\) => call\('live_agent_access', \{ mode \}\)/);
+  assert.match(api, /liveAgentDraft: \(id, text\) => call\('live_agent_draft', \{ id, text \}\)/);
+  assert.match(screen, /api\.liveAgentDraft\(id, e\.target\.value\)/);
+  assert.match(readFileSync(path.join(desktop, 'src/real/live/agent/cmds.rs'), 'utf8'), /pub async fn live_agent_draft/);
   assert.match(call, /api\.liveAgentAccess\(mode\)/);
   assert.match(view, /id="live-agent-access"[^>]*data-live-agent-access/);
+  assert.match(readFileSync(path.join(desktop, 'src/real/live/agent/hub.rs'), 'utf8'), /pub fn update_task_draft/);
   assert.match(view, /<div class="live-agent-access-row"><label class="switch">/);
   assert.match(readFileSync(path.join(ui, 'css/live.css'), 'utf8'), /\.live-agent-access-row \{ display: flex; align-items: center; \}/);
   assert.match(view, /live\.agent_access_note/);

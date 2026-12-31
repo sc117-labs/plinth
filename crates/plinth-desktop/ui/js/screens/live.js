@@ -1271,7 +1271,11 @@ export function onInput(e) {
       toast(t('live.agent_access_failed', { detail: err?.message || String(err) }), 'error');
     });
   }
-  if (e.target.matches('[data-agent-draft]')) call.agentDrafts.set(e.target.dataset.agentDraft, e.target.value);
+  if (e.target.matches('[data-agent-draft]')) {
+    const id = e.target.dataset.agentDraft;
+    call.agentDrafts.set(id, e.target.value);
+    void api.liveAgentDraft(id, e.target.value).catch(() => {});
+  }
   if (e.target.matches('[data-live-param]')) {
     view.paramsDirty = true;
     const note = $('#live-params-note', root);

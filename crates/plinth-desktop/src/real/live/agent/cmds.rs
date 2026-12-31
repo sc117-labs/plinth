@@ -61,6 +61,21 @@ pub async fn live_agent_access(app: A<'_>, req: AgentAccessReq) -> R<Value> {
     Ok(super::snapshot_json(app.inner()).await)
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentDraftReq {
+    id: String,
+    text: String,
+}
+
+/// Keeps the pending agent task card's backend text in sync with the edited textarea so voice/typed
+/// answers and clicks send what the user sees.
+#[tauri::command]
+pub async fn live_agent_draft(app: A<'_>, req: AgentDraftReq) -> R<Value> {
+    app.live.agent.update_task_draft(&req.id, &req.text).map_err(|e| super::coded("live_agent_task_invalid", &e))?;
+    Ok(json!({ "ok": true }))
+}
+
 #[tauri::command]
 pub async fn live_agent_stop(handle: AppHandle, app: A<'_>) -> R<Value> {
     super::bind(app.inner(), &handle);

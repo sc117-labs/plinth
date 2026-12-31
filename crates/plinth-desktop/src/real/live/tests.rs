@@ -514,6 +514,45 @@ async fn typing_pending_gets_bounded_silent_nudges_until_the_model_answers() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn barge_in_discards_remaining_spoken_chunks_and_typing_continuation_until_next_turn() {
+    use tauri::Listener;
+    let d = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(d.path()));
+    let handle = real_handle(&app).await;
+    let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let sink = events.clone();
+    handle.listen("live://event", move |event| {
+        if let Ok(v) = serde_json::from_str::<Value>(event.payload()) { sink.lock().unwrap().push(v); }
+    });
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    *app.live.session.lock().await = Some(LiveSession {
+        generation: 7,
+        input_mode: "omni".into(),
+        conversation_id: String::new(),
+        tx,
+        tasks: vec![],
+        input_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        model: std::path::PathBuf::from("m.gguf"),
+        port: 1,
+    });
+    app.live.typing.store(true, Ordering::SeqCst);
+    super::barge_in(&app, &handle).await;
+    let deltas_before = events.lock().unwrap().iter().filter(|e| e["type"] == "response.spoken.delta").count();
+    handle_server_event(app.clone(), handle.clone(), 7, json!({ "type": "response.spoken.delta", "steps": [{ "kind": "text", "text": "late chunk" }], "audio": "AACAPw" })).await;
+    handle_server_event(app.clone(), handle.clone(), 7, json!({ "type": "response.spoken.end", "reason": "slot_eos" })).await;
+    assert!(rx.try_recv().is_err(), "typing continuation does not restart after Interrupt");
+    assert_eq!(events.lock().unwrap().iter().filter(|e| e["type"] == "response.spoken.delta").count(), deltas_before);
+    assert!(events.lock().unwrap().iter().all(|e| e["type"] != "response.spoken.end"), "suppressed spoken.end is not forwarded");
+    // A new typed turn clears the suppression and its reply is delivered normally.
+    send_text(&app, "新的问题", None, true).await.unwrap();
+    let _ = rx.recv().await.unwrap();
+    let _ = rx.recv().await.unwrap();
+    handle_server_event(app.clone(), handle.clone(), 7, json!({ "type": "response.spoken.delta", "steps": [{ "kind": "text", "text": "new answer" }] })).await;
+    assert!(events.lock().unwrap().iter().any(|e| e["type"] == "response.spoken.delta" && e["steps"][0]["text"] == "new answer"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn model_playback_and_tts_tail_never_arm_the_voice_confirmation_guard() {
     let d = tempfile::tempdir().unwrap();
     let app = Arc::new(App::for_test(d.path()));

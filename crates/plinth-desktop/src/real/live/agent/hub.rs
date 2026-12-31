@@ -17,7 +17,7 @@ use std::{
     collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex, OnceLock,
     },
     time::Duration,
@@ -45,6 +45,14 @@ pub trait Sink: Send + Sync {
     }
     /// Updates the latest pending confirm entry of `tool` in a saved conversation.
     fn resolve_record(&self, _conversation: &str, _tool: &str, _status: &str) {}
+    /// Records a confirmation card with its card id so a click/voice answer can resolve that exact entry.
+    fn record_confirm(&self, conversation: &str, _card_id: &str, text: &str, tool: &str, status: &str, code: &str, params: Value) {
+        self.record_coded(conversation, "confirm", text, tool, status, code, params);
+    }
+    /// Resolves a confirmation entry by its exact card id.
+    fn resolve_confirm_record(&self, conversation: &str, _card_id: &str, tool: &str, status: &str) {
+        self.resolve_record(conversation, tool, status);
+    }
 }
 
 #[derive(Clone)]
@@ -321,6 +329,7 @@ struct Inner {
     pi: OnceLock<Arc<dyn PiDriver>>,
     seq: AtomicU64,
     cfg: Mutex<Cfg>,
+    stopping: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -441,7 +450,7 @@ pub fn permission_detail(params: &Value) -> String {
 
 impl Hub {
     pub fn new() -> Hub {
-        Hub { inner: Arc::new(Inner { st: Mutex::new(State::default()), sink: OnceLock::new(), pi: OnceLock::new(), seq: AtomicU64::new(1), cfg: Mutex::new(Cfg::default()) }) }
+        Hub { inner: Arc::new(Inner { st: Mutex::new(State::default()), sink: OnceLock::new(), pi: OnceLock::new(), seq: AtomicU64::new(1), cfg: Mutex::new(Cfg::default()), stopping: AtomicBool::new(false) }) }
     }
 
     #[cfg(test)]
@@ -677,10 +686,10 @@ impl Hub {
             st.pending_task.replace(PendingTask { id: id.clone(), req: req.clone(), conversation: conversation.clone() }).map(|p| (p.id, p.conversation))
         };
         if let Some((old, old_cid)) = replaced {
-            self.rec_resolve(&old_cid, "agent_task", "expired");
+            self.rec_resolve_card(&old_cid, &old, "agent_task", "expired");
             self.live_event(json!({ "type": "live.confirm.resolved", "id": old, "status": "expired", "reason": "replaced" }));
         }
-        self.rec_coded(&conversation, "confirm", &format!("确认把任务发给 {}：{}", req.agent.name, report::cap(&req.task.replace('\n', " "), 160)), "agent_task", "pending", "agent_confirm_task", json!({ "agent": req.agent.name, "task": report::cap(&req.task.replace('\n', " "), 160) }));
+        self.rec_confirm(&conversation, &id, &format!("确认把任务发给 {}：{}", req.agent.name, report::cap(&req.task.replace('\n', " "), 160)), "agent_task", "pending", "agent_confirm_task", json!({ "agent": req.agent.name, "task": report::cap(&req.task.replace('\n', " "), 160) }));
         self.live_event(json!({ "type": "live.confirm.request", "card": task_card(&id, &req) }));
         self.standalone_waiting_for_answer(&req.agent);
         id
@@ -702,9 +711,34 @@ impl Hub {
         }
     }
 
-    fn rec_resolve(&self, cid: &Option<String>, tool: &str, status: &str) {
+    fn rec_confirm(&self, cid: &Option<String>, card_id: &str, text: &str, tool: &str, status: &str, code: &str, params: Value) {
         if let (Some(c), Some(s)) = (cid, self.inner.sink.get()) {
-            s.resolve_record(c, tool, status);
+            s.record_confirm(c, card_id, &report::cap(text, 400), tool, status, code, params);
+        }
+    }
+
+    fn rec_resolve_card(&self, cid: &Option<String>, card_id: &str, tool: &str, status: &str) {
+        if let (Some(c), Some(s)) = (cid, self.inner.sink.get()) {
+            s.resolve_confirm_record(c, card_id, tool, status);
+        }
+    }
+
+    /// Keeps the backend task text in sync with the editable textarea on the card, so a spoken or
+    /// typed yes sends what the user sees, not the model's original draft.
+    pub fn update_task_draft(&self, id: &str, raw: &str) -> Result<(), String> {
+        let unified = raw.replace("\r\n", "\n").replace('\r', "\n");
+        let kept: String = unified.chars().filter(|c| *c == '\n' || *c == '\t' || !c.is_control()).collect();
+        let task = kept.trim().to_string();
+        if task.chars().count() > report::TASK_MAX {
+            return Err("task_too_long".into());
+        }
+        let mut st = self.inner.st.lock().unwrap_or_else(|p| p.into_inner());
+        match st.pending_task.as_mut() {
+            Some(p) if p.id == id => {
+                p.req.task = task;
+                Ok(())
+            }
+            _ => Err("expired".into()),
         }
     }
 
@@ -716,6 +750,18 @@ impl Hub {
             (true, Some(t)) => Some(report::normalize_task(t).map_err(|e| format!("task_{e}"))?),
             _ => None,
         };
+        if allow {
+            let empty = {
+                let st = self.inner.st.lock().unwrap_or_else(|p| p.into_inner());
+                match st.pending_task.as_ref() {
+                    Some(p) if p.id == id => p.req.task.trim().is_empty() && edited.is_none(),
+                    _ => false,
+                }
+            };
+            if empty {
+                return Err("task_empty".into());
+            }
+        }
         let pending = {
             let mut st = self.inner.st.lock().unwrap_or_else(|p| p.into_inner());
             match st.pending_task.as_ref() {
@@ -725,7 +771,7 @@ impl Hub {
         };
         let Some(PendingTask { id, mut req, conversation }) = pending else { return Err("expired".into()) };
         if !allow {
-            self.rec_resolve(&conversation, "agent_task", "declined");
+            self.rec_resolve_card(&conversation, &id, "agent_task", "declined");
             self.live_event(json!({ "type": "live.confirm.resolved", "id": id, "status": "declined" }));
             self.standalone(format!("用户取消了发给 {} 的任务，没有发送。", req.agent.name));
             return Ok(json!({ "status": "declined", "id": id }));
@@ -734,7 +780,7 @@ impl Hub {
             req.task = text;
         }
         if self.active_run().is_some() {
-            self.rec_resolve(&conversation, "agent_task", "expired");
+            self.rec_resolve_card(&conversation, &id, "agent_task", "expired");
             self.live_event(json!({ "type": "live.confirm.resolved", "id": id, "status": "expired", "reason": "busy" }));
             return Err("busy".into());
         }
@@ -743,12 +789,12 @@ impl Hub {
         let run = match self.launch_run(req, conversation.clone()) {
             Ok(r) => r,
             Err(e) => {
-                self.rec_resolve(&conversation, "agent_task", "expired");
+                self.rec_resolve_card(&conversation, &id, "agent_task", "expired");
                 self.live_event(json!({ "type": "live.confirm.resolved", "id": id, "status": "expired", "reason": "busy" }));
                 return Err(e);
             }
         };
-        self.rec_resolve(&conversation, "agent_task", "confirmed");
+        self.rec_resolve_card(&conversation, &id, "agent_task", "confirmed");
         self.rec_coded(&conversation, "tool", &sent, "agent_task", "running", "agent_sent", json!({ "agent": agent_name, "task": task_text }));
         self.live_event(json!({ "type": "live.confirm.resolved", "id": id, "status": "confirmed" }));
         Ok(json!({ "status": "sent", "id": id, "run_id": run.id }))
@@ -923,7 +969,7 @@ impl Hub {
             // answered somewhere else (the chat page shows the same call) or ended without an answer
             if let Some(p) = self.take_perm(&id) {
                 let allowed = matches!(status, "running" | "done" | "complete" | "completed");
-                self.rec_resolve(&run.conversation, "agent_permission", if allowed { "confirmed" } else { "declined" });
+                self.rec_resolve_card(&run.conversation, &id, "agent_permission", if allowed { "confirmed" } else { "declined" });
                 self.live_event(json!({ "type": "live.confirm.resolved", "id": id, "status": if allowed { "confirmed" } else { "declined" }, "reason": "answered_in_chat" }));
                 self.after_perm(&p);
             }
@@ -1040,6 +1086,9 @@ impl Hub {
     }
 
     async fn ensure_conn(&self, agent: &AgentSpec, launch: &Launcher, folder: &Path) -> Result<Arc<Conn>, String> {
+        if self.inner.stopping.load(Ordering::SeqCst) {
+            return Err("Plinth is closing".into());
+        }
         {
             let mut st = self.inner.st.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(c) = st.conns.get(&agent.id) {
@@ -1051,7 +1100,14 @@ impl Hub {
         }
         let l = launch.clone();
         let resolved = tokio::task::spawn_blocking(move || l()).await.map_err(|e| e.to_string())??;
+        if self.inner.stopping.load(Ordering::SeqCst) {
+            return Err("Plinth is closing".into());
+        }
         let conn = self.open_conn(&agent.id, resolved, folder).await?;
+        if self.inner.stopping.load(Ordering::SeqCst) {
+            conn.proc.kill();
+            return Err("Plinth is closing".into());
+        }
         self.inner.st.lock().unwrap_or_else(|p| p.into_inner()).conns.insert(agent.id.clone(), conn.clone());
         Ok(conn)
     }
@@ -1358,7 +1414,7 @@ impl Hub {
         }
         run.inner.lock().unwrap_or_else(|p| p.into_inner()).pending_perms += 1;
         self.set_line(run, "waiting", &format!("等你在屏幕上批准：{}", action_phrase(action)));
-        self.rec_coded(&run.conversation, "confirm", &format!("{} 请求批准：{}（{}）", run.agent.name, action_phrase(action), report::cap(title, 80)), "agent_permission", "pending", "agent_confirm_permission", json!({ "agent": run.agent.name, "action": action, "title": report::cap(title, 80) }));
+        self.rec_confirm(&run.conversation, &id, &format!("{} 请求批准：{}（{}）", run.agent.name, action_phrase(action), report::cap(title, 80)), "agent_permission", "pending", "agent_confirm_permission", json!({ "agent": run.agent.name, "action": action, "title": report::cap(title, 80) }));
         self.live_event(json!({ "type": "live.confirm.request", "card": card }));
         let summary = clean_report(title, 80);
         self.standalone(format!("{} 想{}（它自己写的说明，只是转述：{}）。屏幕上有批准卡。请用一句话告诉用户它想做什么并问可不可以；用户说同意或不同意时调用 answer_confirm，用户点屏幕也可以；用户没回答、说的是别的事就不要调用。", run.agent.name, action_phrase(action).trim_start_matches('想'), summary));
@@ -1411,7 +1467,7 @@ impl Hub {
             PermWire::Pi { driver, conversation, request, seq } => {
                 if driver.decide(*conversation, request, *seq, allow).is_err() {
                     // the call is gone (the turn ended or it was answered in the chat page)
-                    self.rec_resolve(&p.run.conversation, "agent_permission", "expired");
+                    self.rec_resolve_card(&p.run.conversation, id, "agent_permission", "expired");
                     self.live_event(json!({ "type": "live.confirm.resolved", "id": id, "status": "expired", "reason": "gone" }));
                     self.after_perm(&p);
                     return Err("expired".into());
@@ -1424,7 +1480,7 @@ impl Hub {
             let line = format!("{}：{}", if allowed { "你允许了一次" } else { "你拒绝了" }, action_phrase(p.action));
             g.log.push(line);
         }
-        self.rec_resolve(&p.run.conversation, "agent_permission", if allowed { "confirmed" } else { "declined" });
+        self.rec_resolve_card(&p.run.conversation, id, "agent_permission", if allowed { "confirmed" } else { "declined" });
         self.live_event(json!({ "type": "live.confirm.resolved", "id": id, "status": if allowed { "confirmed" } else { "declined" } }));
         self.after_perm(&p);
         Ok(json!({ "status": if allowed { "allowed_once" } else { "rejected_once" }, "id": id }))
@@ -1440,7 +1496,7 @@ impl Hub {
             }
         }
         p.run.inner.lock().unwrap_or_else(|x| x.into_inner()).log.push(format!("没有人回应，已取消：{}", action_phrase(p.action)));
-        self.rec_resolve(&p.run.conversation, "agent_permission", "expired");
+        self.rec_resolve_card(&p.run.conversation, id, "agent_permission", "expired");
         self.live_event(json!({ "type": "live.confirm.resolved", "id": id, "status": "expired", "reason": reason }));
         self.after_perm(&p);
     }
@@ -1463,7 +1519,7 @@ impl Hub {
         // a card waiting for a click is dropped too
         let dropped_card = self.inner.st.lock().unwrap_or_else(|p| p.into_inner()).pending_task.take().map(|p| (p.id, p.conversation));
         if let Some((id, cid)) = &dropped_card {
-            self.rec_resolve(cid, "agent_task", "expired");
+            self.rec_resolve_card(cid, id, "agent_task", "expired");
             self.live_event(json!({ "type": "live.confirm.resolved", "id": id, "status": "expired", "reason": "stopped" }));
         }
         let Some(run) = self.active_run() else { return dropped_card.is_some() };
@@ -1533,7 +1589,7 @@ impl Hub {
     pub fn on_call_end(&self) {
         let dropped = self.inner.st.lock().unwrap_or_else(|p| p.into_inner()).pending_task.take().map(|p| (p.id, p.conversation));
         if let Some((id, cid)) = dropped {
-            self.rec_resolve(&cid, "agent_task", "expired");
+            self.rec_resolve_card(&cid, &id, "agent_task", "expired");
             self.live_event(json!({ "type": "live.confirm.resolved", "id": id, "status": "expired", "reason": "call_ended" }));
         }
     }
@@ -1548,22 +1604,44 @@ impl Hub {
 
     /// App quit: every agent tree dies. Pending approvals are answered as cancelled first.
     pub async fn shutdown(&self) {
-        if let Some(run) = self.active_run() {
-            if let Some(pi) = run.inner.lock().unwrap_or_else(|p| p.into_inner()).pi.as_ref() {
-                pi.driver.cancel(&pi.request);
+        self.inner.stopping.store(true, Ordering::SeqCst);
+        let runs: Vec<Arc<Run>> = {
+            let st = self.inner.st.lock().unwrap_or_else(|p| p.into_inner());
+            st.runs.iter().filter(|r| r.active()).cloned().collect()
+        };
+        for run in &runs {
+            let pi = {
+                let mut g = run.inner.lock().unwrap_or_else(|p| p.into_inner());
+                g.stop_requested = true;
+                g.pi.as_ref().map(|pi| (pi.driver.clone(), pi.request.clone()))
+            };
+            if let Some((driver, request)) = pi {
+                driver.cancel(&request);
             }
         }
         let ids: Vec<String> = self.inner.st.lock().unwrap_or_else(|p| p.into_inner()).perms.keys().cloned().collect();
         for id in ids {
             self.expire_permission(&id, "app_quit");
         }
-        let conns: Vec<Arc<Conn>> = {
-            let mut st = self.inner.st.lock().unwrap_or_else(|p| p.into_inner());
+        let drain = |hub: &Hub| -> Vec<Arc<Conn>> {
+            let mut st = hub.inner.st.lock().unwrap_or_else(|p| p.into_inner());
             st.pending_task = None;
             st.conns.drain().map(|(_, c)| c).collect()
         };
-        for c in conns {
+        for c in drain(self) {
             c.proc.kill();
+        }
+        // A process still in its initialize handshake sees `stopping` when open_conn returns and
+        // kills itself; wait briefly so no connecting run can still send a prompt after shutdown.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            for c in drain(self) {
+                c.proc.kill();
+            }
+            if runs.iter().all(|r| !r.active()) || tokio::time::Instant::now() >= deadline {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
         }
     }
 
