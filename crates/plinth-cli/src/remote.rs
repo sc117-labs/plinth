@@ -99,7 +99,23 @@ pub fn resolve(args: &RemoteArgs, listen: SocketAddr) -> Res<SecurityConfig> {
         || args.require_key
         || args.management_remote;
     if !remote {
-        return Ok(SecurityConfig::default());
+        // Plain read first: unless one exact extension origin is configured, the ordinary local
+        // gateway keeps its previous no-key/no-store path. Only for that explicit selection load
+        // the saved inference access key (`remote.access_key`) for the extension gate, without
+        // switching on LAN mode or copying remote/listen/exemption/management settings.
+        let extension_origin = match &args.settings {
+            Some(p) => plinth_runtime::settings::configured_api_extension_origin_in(p),
+            None => plinth_runtime::settings::configured_api_extension_origin(),
+        };
+        if extension_origin.is_none() {
+            return Ok(SecurityConfig::default());
+        }
+        let store = match &args.settings {
+            Some(p) => SettingsStore::at(p),
+            None => SettingsStore::default_location()?,
+        };
+        let loaded = store.load()?;
+        return Ok(SecurityConfig::local_from_settings(&loaded)?);
     }
     let store = match &args.settings {
         Some(p) => SettingsStore::at(p),
@@ -495,6 +511,106 @@ mod tests {
         assert!(restarted.remote.access_key.is_some() && restarted.remote.management_key.is_some());
     }
 
+
+    #[test]
+    fn local_resolve_reads_the_api_extension_origin_and_old_settings_stay_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(
+            &path,
+            r#"{"schema":1,"api":{"extension_origin":"chrome-extension://abcdefghijklmnopabcdefghijklmnop"}}"#,
+        )
+        .unwrap();
+        let args = RemoteArgs { settings: Some(path.clone()), ..Default::default() };
+        let local: SocketAddr = "127.0.0.1:17870".parse().unwrap();
+        let sec = resolve(&args, local).unwrap();
+        assert_eq!(sec.extension_origin.as_deref(), Some("chrome-extension://abcdefghijklmnopabcdefghijklmnop"));
+        assert!(!sec.remote && sec.access_key.is_none(), "local CLI stays loopback no-key except the extension gate");
+
+        // An old settings file without the api field defaults to denying every extension origin.
+        std::fs::write(&path, r#"{"schema":1}"#).unwrap();
+        let sec = resolve(&args, local).unwrap();
+        assert_eq!(sec.extension_origin, None);
+
+        // A non-canonical value is not loaded as an extension grant.
+        std::fs::write(&path, r#"{"schema":1,"api":{"extension_origin":"chrome-extension://bad"}}"#).unwrap();
+        let sec = resolve(&args, local).unwrap();
+        assert_eq!(sec.extension_origin, None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cli_local_extension_configuration_reaches_gateway_and_revokes_after_restart() {
+        const ORIGIN: &str = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
+        const KEY: &str = "test-access-key-0123456789abcdef";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let write = |v: serde_json::Value| std::fs::write(&path, v.to_string()).unwrap();
+        let local: SocketAddr = "127.0.0.1:17870".parse().unwrap();
+        let args = RemoteArgs { settings: Some(path.clone()), ..Default::default() };
+
+        write(serde_json::json!({"schema": 1, "remote": {"access_key": KEY}, "api": {"extension_origin": ORIGIN}}));
+        let sec = resolve(&args, local).unwrap();
+        assert!(!sec.remote && sec.access_key.is_none() && !sec.loopback_exempt && sec.management_key.is_none(), "local semantics unchanged");
+        assert_eq!(sec.extension_origin.as_deref(), Some(ORIGIN));
+        assert_eq!(sec.extension_inference_key.as_deref(), Some(KEY), "CLI loads the saved inference key only for the explicit extension");
+
+        // Actual CLI security config -> in-process gateway: preflight credential-free, real requests need the key.
+        let gw = plinth_engines::gateway::Gateway::start(plinth_engines::gateway::GatewayConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            security: sec,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let base = format!("http://{}", gw.addr());
+        let c = reqwest::Client::builder().no_proxy().build().unwrap();
+        let r = c.get(format!("{base}/v1/models")).header("origin", ORIGIN).send().await.unwrap();
+        assert_eq!(r.status(), 401);
+        assert_eq!(r.headers()["access-control-allow-origin"], ORIGIN);
+        assert_eq!(r.headers()["cache-control"], "no-store");
+        let r = c.get(format!("{base}/v1/models")).header("origin", ORIGIN).bearer_auth(KEY).send().await.unwrap();
+        assert_eq!(r.status(), 200);
+        assert_eq!(r.headers()["access-control-allow-origin"], ORIGIN);
+        let r = c
+            .request(reqwest::Method::OPTIONS, format!("{base}/v1/models"))
+            .header("origin", ORIGIN)
+            .header("access-control-request-method", "GET")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 204);
+        assert_eq!(c.get(format!("{base}/v1/models")).send().await.unwrap().status(), 200, "ordinary local clients stay no-key");
+        gw.shutdown().await;
+
+        // Revoke by clearing the setting: the current CLI process keeps what it loaded until restart;
+        // a fresh resolve (a restarted CLI process) sees no extension and denies the old origin.
+        write(serde_json::json!({"schema": 1, "remote": {"access_key": KEY}}));
+        let sec2 = resolve(&args, local).unwrap();
+        assert_eq!(sec2.extension_origin, None);
+        assert_eq!(sec2.extension_inference_key, None);
+        assert_eq!(sec2.access_key, None);
+        let gw2 = plinth_engines::gateway::Gateway::start(plinth_engines::gateway::GatewayConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            security: sec2,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let base2 = format!("http://{}", gw2.addr());
+        assert_eq!(c.get(format!("{base2}/v1/models")).header("origin", ORIGIN).bearer_auth(KEY).send().await.unwrap().status(), 403);
+        gw2.shutdown().await;
+
+        // Old remote settings with LAN saved off/on flags do not leak into local CLI security;
+        // only the explicit extension key is loaded.
+        write(serde_json::json!({
+            "schema": 1,
+            "remote": {"enabled": true, "access_key": KEY, "loopback_exempt": true, "management_remote": true, "management_key": "test-management-key-0123456789abcdef"},
+            "api": {"extension_origin": ORIGIN}
+        }));
+        let old = resolve(&args, local).unwrap();
+        assert!(!old.remote && !old.loopback_exempt && old.access_key.is_none() && old.management_key.is_none() && !old.management_remote);
+        assert_eq!(old.extension_inference_key.as_deref(), Some(KEY));
+    }
 
     fn rule_for(program: &Path, port: u16) -> net::FirewallRule {
         net::FirewallRule {

@@ -975,6 +975,11 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
   .studio-grid .slab .emblem.bump .e1, .slab-status .dot { animation: none; }
 }
 
+/* ---------- browser extension info button and short access card (#651) ---------- */
+.ext-info { display: inline-grid; place-items: center; width: var(--layout-control-h-sm); height: var(--layout-control-h-sm); padding: 0; border: var(--layout-outline-w) solid var(--color-outline); border-radius: var(--radius-full); color: var(--color-text); background: transparent; cursor: pointer; transition: background-color var(--t-fast), border-color var(--t-fast), color var(--t-fast), transform var(--t-release); }
+.ext-info:hover { background: var(--color-hover); border-color: var(--color-ink); color: var(--color-ink); }
+.ext-info:active { transform: scale(var(--motion-press-scale)); transition-duration: var(--motion-instant); transition-timing-function: var(--motion-ease-exit); }
+
 /* ---------- long explanations behind "Details" ---------- */
 .fold-more > summary, .download-about > summary { width: fit-content; cursor: pointer; }
 .fold-more > summary ~ * { display: block; margin-top: var(--space-4); }

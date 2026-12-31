@@ -384,6 +384,28 @@ function networkCard() {
   </section>`;
 }
 
+/* Browser extension bridge: one exact origin and a write-only inference key, reusing the existing
+   settings patch and access-key command. LAN stays off; /admin is never given this configuration. */
+function extensionCard() {
+  const s = S.settings || {};
+  const origin = s.api?.extension_origin || '';
+  const keySet = !!S.remote?.has_access_key;
+  const infoLabel = ta('settings.browser_extension_info_title');
+  return `<section class="card" id="sec-extension" aria-labelledby="h-extension">
+    <header><h2 class="t-card" id="h-extension">${t('settings.browser_extension_title')}</h2><button type="button" class="ext-info" data-action="ext-info" aria-label="${infoLabel}" title="${infoLabel}">${ico('info', true)}</button></header>
+    <div class="stack-sm">
+      <div class="field"><label for="s-ext-origin">${t('settings.browser_extension_origin')}</label>
+        <input class="input mono" id="s-ext-origin" type="text" value="${esc(origin)}" placeholder="chrome-extension://…" autocomplete="off" spellcheck="false">
+        <div class="chips"><button class="btn btn-primary sm" data-action="ext-origin-save">${ico('save', true)}${t('settings.browser_extension_save')}</button><button class="btn btn-outline sm" data-action="ext-origin-revoke">${ico('close', true)}${t('settings.browser_extension_revoke')}</button></div>
+      </div>
+      <div class="field"><label for="s-ext-key">${t('settings.browser_extension_key')} <span class="hint">${keySet ? t('settings.browser_extension_key_set') : t('settings.browser_extension_key_not_set')}</span></label>
+        <input class="input mono" id="s-ext-key" type="password" autocomplete="new-password" spellcheck="false" autocapitalize="off" placeholder="${esc(t('settings.browser_extension_key_placeholder'))}">
+        <div class="chips"><button class="btn btn-primary sm" data-action="ext-key-save">${ico('save', true)}${t('settings.browser_extension_save_key')}</button></div>
+      </div>
+    </div>
+  </section>`;
+}
+
 /* ---------- Hugging Face access token (for gated or private models) ----------
    The backend never sends the token back: settings_get only says whether one is saved (`token_set`). So a saved token is shown
    as dots with Replace and Clear; the eye shows and hides what is being typed before it is saved. */
@@ -946,7 +968,7 @@ function externalServicesCard() {
 // Keep controls mounted while navigating between groups, including unsaved input.
 const groups = [
   ['updates', 'download', () => updateCard() + engUpdCard()],
-  ['network', 'globe', () => networkCard() + netCheckCard() + `
+  ['network', 'globe', () => networkCard() + extensionCard() + netCheckCard() + `
     <section class="card" aria-labelledby="h-byok">
       <header><h2 class="t-card" id="h-byok">${t('byok.title')}</h2></header>
       <p class="t-meta">${t('byok.intro')}</p>
@@ -1459,6 +1481,34 @@ export const actions = {
     b.innerHTML = ico(T.customShow ? 'eye-off' : 'eye');
   },
   'rk-custom-cancel'() { T.customRole = null; T.customShow = false; T.customDraft = ''; render(); },
+  'ext-info'() {
+    infoDialog({ title: t('settings.browser_extension_info_title'), body: `<p>${t('settings.browser_extension_info_body')}</p><p class="t-meta">${t('settings.browser_extension_info_scope')}</p>` });
+  },
+  async 'ext-origin-save'() {
+    const v = (document.getElementById('s-ext-origin')?.value || '').trim();
+    await patch({ api: { extension_origin: v || null } }, v ? t('settings.browser_extension_saved') : t('settings.browser_extension_revoked'));
+  },
+  async 'ext-origin-revoke'() {
+    if (!(await confirmDialog({ title: t('settings.browser_extension_revoke_title'), body: `<p>${t('settings.browser_extension_revoke_body')}</p>`, ok: t('settings.browser_extension_revoke'), cancel: t('settings.cancel'), danger: true }))) return;
+    await patch({ api: { extension_origin: null } }, t('settings.browser_extension_revoked'));
+  },
+  async 'ext-key-save'(b) {
+    const input = document.getElementById('s-ext-key');
+    const v = (input?.value || '').trim();
+    if (v.length < 16 || v.length > 128 || !/^[\x21-\x7e]+$/u.test(v)) return bad(b, t('settings.an_access_key_needs'));
+    b.setAttribute('aria-disabled', 'true');
+    try {
+      await api.remoteSetAccessKey(v, true);
+      if (input) input.value = '';
+      await refreshRemote();
+      toast(t('settings.browser_extension_key_saved'), 'success');
+    } catch (e) {
+      toast(e?.message || String(e), 'error');
+    } finally {
+      b.removeAttribute('aria-disabled');
+    }
+    render();
+  },
   async 'rk-custom-save'(b) {
     const v = (document.getElementById(customInputId())?.value || '').trim();
     const role = T.customRole;
@@ -1631,6 +1681,8 @@ export function onKey(e) {
   if (e.key === 'Enter' && e.target?.id === 's-ms-token') { e.preventDefault(); actions['mstok-save'](document.querySelector('[data-action="mstok-save"]')); }
   if (e.key === 'Enter' && e.target?.id === 's-gh-token') { e.preventDefault(); actions['ghtok-save'](document.querySelector('[data-action="ghtok-save"]')); }
   if (e.key === 'Enter' && e.target?.id === customInputId()) { e.preventDefault(); actions['rk-custom-save'](document.querySelector('[data-action="rk-custom-save"]')); }
+  if (e.key === 'Enter' && e.target?.id === 's-ext-origin') { e.preventDefault(); return actions['ext-origin-save'](); }
+  if (e.key === 'Enter' && e.target?.id === 's-ext-key') { e.preventDefault(); return actions['ext-key-save'](document.querySelector('[data-action="ext-key-save"]')); }
 }
 export async function onChange(e) {
   const box = e.target;

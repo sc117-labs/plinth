@@ -49,11 +49,19 @@ pub struct SecurityConfig {
     pub management_key: Option<String>,
     pub max_body_bytes: usize,
     pub auth_failures_per_minute: u32,
+    /// One exact browser-extension origin (canonical `chrome-extension://<32 a-p>` or
+    /// `moz-extension://<UUID>`) allowed only on the loopback inference model-list and chat routes.
+    /// `None` (the default) denies every browser-extension origin.
+    pub extension_origin: Option<String>,
+    /// Inference access key loaded only for the configured browser-extension origin. It is kept
+    /// separate from `access_key` and from management credentials so local `/admin`/management
+    /// authentication, loopback exemption and listen semantics stay exactly as they were.
+    pub extension_inference_key: Option<String>,
 }
 
 impl Default for SecurityConfig {
     fn default() -> Self {
-        Self { remote: false, lan_require_key: true, access_key: None, loopback_exempt: false, management_remote: false, management_key: None, max_body_bytes: LOCAL_MAX_BODY, auth_failures_per_minute: 10 }
+        Self { remote: false, lan_require_key: true, access_key: None, loopback_exempt: false, management_remote: false, management_key: None, max_body_bytes: LOCAL_MAX_BODY, auth_failures_per_minute: 10, extension_origin: None, extension_inference_key: None }
     }
 }
 
@@ -68,6 +76,8 @@ impl std::fmt::Debug for SecurityConfig {
             .field("management_key", &self.management_key.as_ref().map(|_| "<hidden>"))
             .field("max_body_bytes", &self.max_body_bytes)
             .field("auth_failures_per_minute", &self.auth_failures_per_minute)
+            .field("extension_origin", &self.extension_origin)
+            .field("extension_inference_key", &self.extension_inference_key.as_ref().map(|_| "<hidden>"))
             .finish()
     }
 }
@@ -86,16 +96,46 @@ impl SecurityConfig {
     /// fails for a missing one: that is the point of the mode.
     pub fn from_settings(s: &Settings) -> Result<Self> {
         let r = &s.remote;
+        if !r.enabled {
+            return Self::local_from_settings(s);
+        }
+        let extension_origin = match s.api.extension_origin.as_deref().map(str::trim).filter(|o| !o.is_empty()) {
+            Some(o) => Some(plinth_runtime::settings::canonical_extension_origin(o).map_err(|e| Error::Gateway(e.to_string()))?),
+            None => None,
+        };
+        let has_extension = extension_origin.is_some();
         let c = Self {
-            remote: r.enabled,
-            lan_require_key: !r.enabled || s.lan.require_key,
+            remote: true,
+            lan_require_key: s.lan.require_key,
             access_key: r.access_key.clone(),
             loopback_exempt: r.loopback_exempt,
             management_remote: r.management_remote,
             management_key: r.management_key.clone(),
-            max_body_bytes: if r.enabled { r.max_body_mib as usize * (1 << 20) } else { LOCAL_MAX_BODY },
+            max_body_bytes: r.max_body_mib as usize * (1 << 20),
             auth_failures_per_minute: r.auth_failures_per_minute,
+            extension_origin,
+            extension_inference_key: if has_extension { r.access_key.clone().filter(|k| !k.is_empty()) } else { None },
         };
+        c.validate()?;
+        Ok(c)
+    }
+
+    /// Local-only gateway security from the saved settings. Remote/LAN mode, loopback exemption
+    /// and management credentials are deliberately ignored here, so turning LAN off keeps the
+    /// ordinary local and `/admin` rules unchanged. Only the explicit extension origin and, when
+    /// one is configured, the saved inference key (`remote.access_key`) are loaded for the
+    /// extension gate; the key is never exposed through ordinary local/management auth.
+    pub fn local_from_settings(s: &Settings) -> Result<Self> {
+        let extension_origin = match s.api.extension_origin.as_deref().map(str::trim).filter(|o| !o.is_empty()) {
+            Some(o) => Some(plinth_runtime::settings::canonical_extension_origin(o).map_err(|e| Error::Gateway(e.to_string()))?),
+            None => None,
+        };
+        let extension_inference_key = if extension_origin.is_some() {
+            s.remote.access_key.as_deref().map(str::trim).filter(|k| !k.is_empty()).map(str::to_string)
+        } else {
+            None
+        };
+        let c = Self { extension_origin, extension_inference_key, ..Self::default() };
         c.validate()?;
         Ok(c)
     }
@@ -145,6 +185,16 @@ impl SecurityConfig {
         if self.max_body_bytes == 0 || self.auth_failures_per_minute == 0 {
             return Err(Error::Gateway("body limit and failure limit must be above 0".into()));
         }
+        if let Some(origin) = &self.extension_origin {
+            if plinth_runtime::settings::canonical_extension_origin(origin).ok().as_deref() != Some(origin.as_str()) {
+                return Err(Error::Gateway(
+                    "extension origin must be one exact canonical browser extension origin: chrome-extension://<32 a-p characters> (Chrome/Edge) or moz-extension://<lowercase UUID> (Firefox)".into(),
+                ));
+            }
+        }
+        if self.extension_inference_key.as_deref().is_some_and(str::is_empty) {
+            return Err(Error::Gateway("the browser-extension inference access key must not be empty".into()));
+        }
         Ok(())
     }
 }
@@ -162,6 +212,13 @@ pub fn classify(path: &str) -> RouteClass {
     } else {
         RouteClass::Inference
     }
+}
+
+/// True for either browser-extension origin scheme, whether or not it is the configured one.
+/// Used by the gateway to route every extension origin through the narrow extension gate (and
+/// never through normal web-page CORS or management paths).
+pub fn is_extension_origin(origin: &str) -> bool {
+    origin.starts_with("chrome-extension://") || origin.starts_with("moz-extension://")
 }
 
 /// How the request was admitted, for the access log.
@@ -394,6 +451,46 @@ pub fn decide(cfg: &SecurityConfig, limiter: &FailureLimiter, peer: IpAddr, clas
     };
     if let Some(auth) = ok {
         Decision::Allow(auth)
+    } else {
+        limiter.record_failure(peer, now);
+        Decision::Unauthorized
+    }
+}
+
+/// Access decision for an already validated configured browser-extension origin.
+///
+/// * Only this PC's loopback connection, and only inference routes (the caller also enforces the
+///   exact two-path allowlist). Never management routes.
+/// * Real extension requests always need the independent inference `access_key`. This does not
+///   inherit the no-key LAN mode, the loopback exemption, or the default loopback no-key mode;
+///   management keys, admin sessions and local-proof headers are never accepted.
+/// * A live `/admin` session (`admin_session`), when present, is intentionally ignored.
+#[allow(clippy::too_many_arguments)]
+pub fn decide_extension(
+    cfg: &SecurityConfig,
+    limiter: &FailureLimiter,
+    peer: IpAddr,
+    class: RouteClass,
+    headers: &HeaderMap,
+    now: Instant,
+    admin_session: bool,
+) -> Decision {
+    let _ = admin_session;
+    let peer = peer.to_canonical();
+    if !peer.is_loopback() {
+        return Decision::Forbidden("extension_loopback_only");
+    }
+    if class != RouteClass::Inference {
+        return Decision::Forbidden("extension_route_not_allowed");
+    }
+    if let Some(wait) = limiter.blocked(peer, cfg.auth_failures_per_minute, now) {
+        return Decision::RateLimited(wait);
+    }
+    let ok = presented_key(headers)
+        .and_then(|k| cfg.extension_inference_key.as_deref().filter(|a| !a.is_empty() && keys_equal(k, a)).map(|_| ()))
+        .is_some();
+    if ok {
+        Decision::Allow(Auth::Key)
     } else {
         limiter.record_failure(peer, now);
         Decision::Unauthorized
