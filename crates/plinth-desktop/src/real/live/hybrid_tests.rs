@@ -595,11 +595,17 @@ async fn hiding_to_tray_stops_both_hybrid_processes() {
 }
 
 
-struct FreeHook;
+/// `TEST_GPU0_FREE_MIB` is shared by the whole test process, so a hook holds this lock until it is
+/// dropped. Without it, parallel tests overwrite or clear each other's value.
+struct FreeHook {
+    _exclusive: tokio::sync::MutexGuard<'static, ()>,
+}
 impl FreeHook {
-    fn set(value: f64) -> Self {
+    async fn set(value: f64) -> Self {
+        static EXCLUSIVE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+        let guard = EXCLUSIVE.lock().await;
         *hybrid::TEST_GPU0_FREE_MIB.lock().unwrap() = Some(value);
-        FreeHook
+        FreeHook { _exclusive: guard }
     }
 }
 impl Drop for FreeHook {
@@ -751,7 +757,7 @@ async fn start_validates_before_stop_and_stops_old_engine_before_gpu_free_read()
     assert!(old_tmp.exists());
 
     // With an old engine holding VRAM, the free-memory read happens only after stopping it.
-    let _low = FreeHook::set(1000.0);
+    let _low = FreeHook::set(1000.0).await;
     let err = start(&app, &handle, "audio", &json!({})).await.unwrap_err();
     assert!(err.contains("live_hybrid_vram_too_low"), "{err}");
     assert!(app.live.engine.lock().await.is_none(), "old engine stopped before the GPU0 read failed");
@@ -761,7 +767,7 @@ async fn start_validates_before_stop_and_stops_old_engine_before_gpu_free_read()
     drop(_low);
 
     // Auto budget and free loopback ports work through the full fake hybrid start.
-    let _ok = FreeHook::set(20_000.0);
+    let _ok = FreeHook::set(20_000.0).await;
     let started = start(&app, &handle, "audio", &json!({
         "ready_timeout_ms": 4000, "health_timeout_ms": 4000, "init_timeout_ms": 4000,
     })).await.expect("auto hybrid start with free ports succeeds");
@@ -959,7 +965,7 @@ async fn start_reserves_generation_before_probes_and_cancels_if_stopped() {
         let model_dir = write_model_dir(root);
         let app = fake_app(&root.join(format!("profile-{gate_name}")), layout.dir.as_ref().unwrap(), &model_dir);
         let handle = real_handle(&app).await;
-        let _hook = FreeHook::set(20_000.0);
+        let _hook = FreeHook::set(20_000.0).await;
         let gate = app.test_gate(gate_name);
         let task = {
             let (a, h) = (app.clone(), handle.clone());
