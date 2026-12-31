@@ -739,3 +739,58 @@ fn materialize_copy_fallback_does_not_touch_a_preexisting_partial_file() {
     assert_eq!(fs::read(&user_partial).unwrap(), b"user notes left here", "pre-existing partial file untouched");
     assert_eq!(fs::read_dir(dest.parent().unwrap()).unwrap().count(), 2, "only dest and the user's file remain");
 }
+
+#[cfg(unix)]
+#[test]
+fn cas_open_refuses_a_linked_store_root_spelled_with_a_trailing_slash_or_dot() {
+    for suffix in ["/", "/."] {
+        let s = Scratch::new();
+        let outside = s.src("outside-spelling");
+        fs::create_dir_all(&outside).unwrap();
+        let link = s.store();
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let spelling = PathBuf::from(format!("{}{suffix}", link.display()));
+        let err = match Cas::open(&spelling) {
+            Ok(_) => panic!("a linked store root with suffix {suffix:?} must be refused"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, Error::OutsideRoot { .. }), "{suffix}: {err:?}");
+        assert!(!outside.join("sha256").exists() && !outside.join("tmp").exists(), "{suffix}: nothing created outside");
+        fs::remove_file(&link).unwrap();
+    }
+}
+
+#[test]
+fn saving_the_index_does_not_touch_a_preexisting_sibling_temp_entry() {
+    for as_dir in [false, true] {
+        let s = Scratch::new();
+        let mut cas = Cas::open(s.store()).unwrap();
+        let user_tmp = s.store().join("index.json.tmp");
+        if as_dir {
+            fs::create_dir(&user_tmp).unwrap();
+            fs::write(user_tmp.join("note.txt"), b"user notes").unwrap();
+        } else {
+            fs::write(&user_tmp, b"user temp file").unwrap();
+        }
+        let src = s.write_src("a.bin", b"index save");
+        cas.import(&src, &opts()).unwrap();
+        if as_dir {
+            assert_eq!(fs::read(user_tmp.join("note.txt")).unwrap(), b"user notes", "sibling temp directory untouched");
+        } else {
+            assert_eq!(fs::read(&user_tmp).unwrap(), b"user temp file", "sibling temp file untouched");
+        }
+        assert!(s.store().join("index.json").is_file());
+    }
+}
+
+#[test]
+fn gc_removes_an_abandoned_hidden_index_temp_left_in_tmp() {
+    let s = Scratch::new();
+    let mut cas = Cas::open(s.store()).unwrap();
+    let stale = s.store().join("tmp").join(".index.json.tmp-1-abc-0");
+    fs::write(&stale, b"interrupted index").unwrap();
+    let report = cas.gc(false).unwrap();
+    assert!(report.items.iter().any(|i| i.kind == GcKind::TmpLeftover && i.path == stale), "{:?}", report.items);
+    cas.gc(true).unwrap();
+    assert!(!stale.exists(), "GC cleans an interrupted index temp staged under tmp");
+}

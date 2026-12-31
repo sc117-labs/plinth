@@ -116,12 +116,18 @@ impl Index {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
         let file_name = path.file_name().unwrap_or_else(|| std::ffi::OsStr::new("index.json"));
+        // Stage the temp index inside the store's existing `tmp/` directory when it is a plain
+        // directory, so an interrupted save leaves a GC-visible TmpLeftover instead of an
+        // unbounded pile of hidden siblings. Fall back beside the index only when there is no
+        // plain tmp directory (direct callers outside the CAS layout).
+        let tmp_dir = parent.join("tmp");
+        let staging = if super::plain_dir(&tmp_dir) { tmp_dir } else { parent.to_path_buf() };
         for attempt in 0..64u64 {
             let n = NEXT.fetch_add(1, Ordering::Relaxed);
             let mut name = OsString::from(".");
             name.push(file_name);
             name.push(format!(".tmp-{}-{nanos:x}-{n}-{attempt}", std::process::id()));
-            let tmp = parent.join(name);
+            let tmp = staging.join(name);
             let file = match OpenOptions::new().write(true).create_new(true).open(&tmp) {
                 Ok(f) => f,
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,

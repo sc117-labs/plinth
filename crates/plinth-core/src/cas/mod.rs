@@ -190,7 +190,7 @@ impl Cas {
     }
 
     pub fn open_with_linker(root: impl Into<PathBuf>, linker: Box<dyn Linker>) -> Result<Cas> {
-        let root = root.into();
+        let root = normalize_root_path(&root.into());
         let mut cas = Cas { root, linker, index: Index::default() };
         cas.ensure_skeleton()?;
         cas.index = Index::load(&cas.root.join("index.json"))?;
@@ -231,6 +231,10 @@ impl Cas {
     }
 
     fn save(&self) -> Result<()> {
+        // The index lives directly under the root; its temp is staged under plain `tmp/` only when
+        // that directory is a plain directory, otherwise beside the index, so a linked `tmp` can
+        // never redirect the write outside the store. (GC may run with a linked shard/tmp that it
+        // skips, and still saves its index update safely.)
         self.require_root_plain()?;
         let path = self.root.join("index.json");
         match fs::symlink_metadata(&path) {
@@ -902,10 +906,47 @@ fn unique_partial_beside(dest: &Path) -> PathBuf {
     let n = NEXT.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
     let parent = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let mut name = std::ffi::OsString::from(".");
-    name.push(dest.file_name().unwrap_or_else(|| std::ffi::OsStr::new("blob")));
-    name.push(format!(".{}-{nanos:x}-{n}.plinth-partial", std::process::id()));
-    parent.join(name)
+    // Short fixed-length hidden name, independent of the destination basename so a valid long
+    // destination never fails with a too-long temporary component.
+    parent.join(format!(".plinth-partial-{}-{nanos:x}-{n}", std::process::id()))
+}
+
+/// Normalize a store root lexically (drop `.` and trailing separators, collapse `..` where
+/// possible) without resolving links. `symlink_metadata("link/.")` on Unix would otherwise report
+/// the target directory and let a linked root pass the plain-directory check.
+fn normalize_root_path(path: &Path) -> PathBuf {
+    let mut prefix: Option<std::ffi::OsString> = None;
+    let mut rooted = false;
+    let mut parts: Vec<std::ffi::OsString> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => prefix = Some(p.as_os_str().to_owned()),
+            Component::RootDir => rooted = true,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if parts.last().is_some_and(|p| p.as_os_str() != std::ffi::OsStr::new("..")) {
+                    parts.pop();
+                } else if !rooted {
+                    parts.push(std::ffi::OsString::from(".."));
+                }
+            }
+            Component::Normal(name) => parts.push(name.to_owned()),
+        }
+    }
+    let mut out = PathBuf::new();
+    if let Some(prefix) = prefix {
+        out.push(prefix);
+    }
+    if rooted {
+        out.push(if cfg!(windows) { "\\" } else { "/" });
+    }
+    for part in parts {
+        out.push(part);
+    }
+    if out.as_os_str().is_empty() {
+        out.push(".");
+    }
+    out
 }
 
 fn read_dir_sorted(dir: &Path) -> Result<Vec<PathBuf>> {
@@ -1002,5 +1043,50 @@ mod tests {
         fs::write(&inside, b"x").unwrap();
         cas.remove_inside_root(&inside).unwrap();
         assert!(!inside.exists());
+    }
+
+    #[test]
+    fn materialize_copy_temp_name_is_short_even_for_a_long_destination_name() {
+        let name = format!("{}.bin", "a".repeat(248));
+        let dest = PathBuf::from("dir").join(&name);
+        let tmp = unique_partial_beside(&dest);
+        let tmp_name = tmp.file_name().unwrap().to_string_lossy();
+        assert!(tmp_name.len() <= 255, "temp component must fit the common filename limit: {} bytes", tmp_name.len());
+        assert!(tmp_name.starts_with(".plinth-partial-"), "{tmp_name}");
+        assert_eq!(tmp.parent(), dest.parent());
+    }
+
+    #[test]
+    fn root_spelling_drops_dot_and_trailing_separator_without_resolving_links() {
+        #[cfg(unix)]
+        {
+            assert_eq!(normalize_root_path(Path::new("/a/b/.")), PathBuf::from("/a/b"));
+            assert_eq!(normalize_root_path(Path::new("/a/b/")), PathBuf::from("/a/b"));
+            assert_eq!(normalize_root_path(Path::new("./a/./b")), PathBuf::from("a/b"));
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(normalize_root_path(Path::new(r"C:\a\b\.")), PathBuf::from(r"C:\a\b"));
+            assert_eq!(normalize_root_path(Path::new(r"C:\a\b\")), PathBuf::from(r"C:\a\b"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_root_spelled_with_a_trailing_dot_or_slash_is_refused() {
+        for suffix in ["/", "/."] {
+            let dir = tempfile::tempdir().unwrap();
+            let outside = dir.path().join("outside");
+            fs::create_dir_all(&outside).unwrap();
+            let link = dir.path().join("store-link");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            let spelling = PathBuf::from(format!("{}{suffix}", link.display()));
+            let err = match Cas::open(&spelling) {
+                Ok(_) => panic!("linked root with {suffix:?} must be refused"),
+                Err(e) => e,
+            };
+            assert!(matches!(err, Error::OutsideRoot { .. }), "{suffix}: {err:?}");
+            assert!(!outside.join("sha256").exists() && !outside.join("tmp").exists());
+        }
     }
 }
