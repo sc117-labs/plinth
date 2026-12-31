@@ -1,0 +1,311 @@
+//! Live feature tests: speech-safe names (Part A), conversation store (Part D), deploy handoff (Part E).
+use super::super::engine::{LiveSession, MODEL_COMPONENTS, MODEL_FILE, MODEL_REPO};
+use super::super::tools;
+use super::super::*;
+use super::{real_handle, wait_events_until};
+use crate::real::state::App;
+use serde_json::{json, Value};
+use std::sync::{atomic::Ordering, Arc, Mutex};
+use std::time::Duration;
+use tauri::Listener;
+
+#[test]
+fn speech_names_quants_and_sizes_are_speakable() {
+    assert_eq!(tools::say_name("unsloth/Qwen4-35B-GGUF"), "Qwen4 35B");
+    assert_eq!(tools::say_name("Qwen4-35B-Q4_K_M.gguf"), "Qwen4 35B");
+    assert_eq!(tools::say_name("gemma-4-E2B-it-GGUF"), "gemma 4 E2B it");
+    assert_eq!(tools::say_name("MiniCPM-o-5_5-Q4_K_M.gguf"), "MiniCPM o 5 5");
+    assert_eq!(tools::say_name(r"F:\Workspace\plinth-live\models_fit\FIT-Q4-Min.gguf"), "FIT");
+    assert_eq!(tools::plain_quant("Q4_K_M"), "Q4 K M");
+    assert_eq!(tools::plain_quant("iq4_xs"), "IQ4 XS");
+    for raw in ["unsloth/Qwen4-35B-GGUF", "gemma-4-E2B-it-Q3_K_M.gguf"] {
+        let say = tools::say_name(raw);
+        assert!(!say.contains('/') && !say.contains('_') && !say.contains('-') && !say.to_ascii_lowercase().contains("gguf"), "{say}");
+    }
+    let rows = vec![json!({
+        "id": "local/x/y", "repo": "local/x/y", "name": "unsloth/Qwen4-35B-GGUF",
+        "source": "local", "size_gb": 2.26,
+        "files": [{"name": "Qwen4-35B-Q4_K_M.gguf", "size_gb": 2.234, "id": "local/x/y/file"}],
+    })];
+    let out = tools::summarize_models(&rows, 5);
+    assert_eq!(out["models"][0]["say"], "Qwen4 35B");
+    assert_eq!(out["models"][0]["quant"], "Q4 K M");
+    assert_eq!(out["models"][0]["size_gb"], 2.3);
+    assert_eq!(out["models"][0]["files"][0]["say"], "Qwen4 35B");
+    assert_eq!(out["models"][0]["files"][0]["quant"], "Q4 K M");
+    assert_eq!(out["models"][0]["files"][0]["size_gb"], 2.2);
+    assert!(!out["models"][0]["say"].as_str().unwrap().contains("Qwen4-35B"));
+    assert!(!out["models"][0]["files"][0]["say"].as_str().unwrap().contains("Qwen4-35B"));
+    let cards = vec![json!({
+        "repo": "google/gemma-4-E2B-it-GGUF", "name": "gemma-4-E2B-it-GGUF", "params_b": 2.0, "size_gb": 1.72,
+        "files": [
+            {"name": "gemma-4-E2B-it-Q4_K_M.gguf", "quant": "Q4_K_M", "size_gb": 1.723, "recommended": true},
+            {"name": "gemma-4-E2B-it-Q3_K_M.gguf", "quant": "Q3_K_M", "size_gb": 1.234, "recommended": false},
+        ],
+    })];
+    let sr = tools::summarize_search_cards(&cards);
+    assert_eq!(sr[0]["say"], "gemma 4 E2B it");
+    assert_eq!(sr[0]["quant"], "Q4 K M");
+    assert_eq!(sr[0]["size_gb"], 1.7);
+    assert_eq!(sr[0]["files"][0]["say"], "gemma 4 E2B it");
+    assert_eq!(sr[0]["files"][0]["quant"], "Q4 K M");
+    assert_eq!(sr[0]["files"][0]["size_gb"], 1.7);
+    assert_eq!(sr[0]["files"][1]["quant"], "Q3 K M");
+    assert_eq!(sr[0]["files"][1]["size_gb"], 1.2);
+    assert!(!sr[0]["say"].as_str().unwrap().contains("google"));
+    assert!(!sr[0]["quant"].as_str().unwrap().contains('_'));
+    for f in sr[0]["files"].as_array().unwrap() {
+        assert!(!f["say"].as_str().unwrap().contains('_') && !f["say"].as_str().unwrap().contains('-'));
+        assert!(!f["quant"].as_str().unwrap().contains('_'));
+    }
+}
+
+#[test]
+fn system_prompt_requires_natural_speech_and_no_symbols() {
+    let p = engine::system_task_prompt();
+    for needle in ["语音", "字幕", "say", "quant", "三个", "绝不朗读", "下划线", "连字符", "user_confirmed_on_screen", "不要再要求"] {
+        assert!(p.contains(needle), "prompt missing {needle}: {p}");
+    }
+}
+
+#[tokio::test]
+async fn tool_results_strip_task_ids_and_download_breakdown_matches_card_total() {
+    let d = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(d.path()));
+    app.ui.lock().unwrap()["notifications"] = json!(false);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    *app.live.session.lock().await = Some(LiveSession {
+        generation: 1,
+        input_mode: "omni".into(),
+        tx,
+        tasks: vec![],
+        input_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        model: std::path::PathBuf::from("m.gguf"),
+        port: 1,
+    });
+    tools::send_tool_result(&app, "call-1", json!({"status": "started", "task_id": "live-7", "nested": {"task_id": "x", "ok": true}})).await;
+    let sent: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+    assert!(sent["content"].as_str().unwrap().contains("\"ok\":true"));
+    assert!(!sent["content"].as_str().unwrap().contains("task_id"), "{}", sent["content"]);
+
+    // Generic plan breakdown: model 2.2 GB + projector 0.4 GB + engine 1.24 GB = 3.84 GB.
+    let plan_id = "plan-breakdown";
+    app.plans.lock().unwrap().insert(plan_id.into(), crate::real::state::PlanRec {
+        id: plan_id.into(), repo: "owner/TestModel".into(), revision: "main".into(),
+        file_label: "model-Q4_K_M.gguf".into(), engine: "llama_cpp".into(),
+        library_root: d.path().join("library"),
+        files: vec![("model-Q4_K_M.gguf".into(), 2_200_000_000, None), ("mmproj-F16.gguf".into(), 400_000_000, None)],
+        json: json!({
+            "downloads": [{"name": "model-Q4_K_M.gguf", "reuse": false}, {"name": "mmproj-F16.gguf", "reuse": false}],
+            "engine_install": {"needed": true, "size_mb": 1240},
+        }),
+    });
+    let plan = json!({"kind": "prepare_plan", "plan_id": plan_id, "total_bytes": 3_840_000_000u64});
+    let (total, model, projector, engine) = tools::download_breakdown(&app, &plan);
+    assert_eq!((total, model, projector, engine), (3_840_000_000, 2_200_000_000, 400_000_000, 1_240_000_000));
+    assert_eq!(model + projector + engine, total);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn download_confirm_result_has_confirmation_total_breakdown_and_no_task_id() {
+    use tauri::Listener;
+    let d = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(d.path()));
+    app.ui.lock().unwrap()["notifications"] = json!(false);
+    let lib = d.path().join("library");
+    let rev = lib.join("models/openbmb/MiniCPM-o-5_5-gguf/rev-test");
+    std::fs::create_dir_all(&rev).unwrap();
+    std::fs::write(rev.join(MODEL_FILE), b"fake").unwrap();
+    for rel in MODEL_COMPONENTS {
+        let p = rev.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, b"fake").unwrap();
+    }
+    app.settings.lock().unwrap().active_library = Some(lib);
+    let handle = real_handle(&app).await;
+    let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let sink = events.clone();
+    handle.listen("live://event", move |event| {
+        if let Ok(v) = serde_json::from_str::<Value>(event.payload()) {
+            sink.lock().unwrap().push(v);
+        }
+    });
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    *app.live.session.lock().await = Some(LiveSession {
+        generation: 1,
+        input_mode: "omni".into(),
+        tx,
+        tasks: vec![],
+        input_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        model: std::path::PathBuf::from("m.gguf"),
+        port: 1,
+    });
+    let breakdown = json!({"model_bytes": 2_500_000_000u64, "projector_bytes": 900_000_000u64, "engine_bytes": 440_000_000u64});
+    let total = 3_840_000_000u64;
+    {
+        let mut c = app.live.confirms.lock().unwrap();
+        c.next_id = 1;
+        c.pending.insert("confirm-1".into(), tools::PendingConfirm {
+            id: "confirm-1".into(), generation: 0, kind: "download_model".into(),
+            tool_call_ids: vec!["call-dl".into()], signature: "dl".into(),
+            card: json!({"id":"confirm-1","kind":"download_model","bytes":total,"breakdown":breakdown}),
+            payload: json!({
+                "key_hint": "k",
+                "model_name": "MiniCPM-o 5.5",
+                "say": "MiniCPM o 5 5",
+                "total_bytes": total,
+                "breakdown": breakdown,
+                "plan": {
+                    "kind": "live_model", "display_name": "MiniCPM-o 5.5",
+                    "total_bytes": total, "files": [],
+                    "live_plan": {"repo": MODEL_REPO, "revision": "rev-test", "source": "huggingface", "files": []}
+                }
+            }),
+        });
+    }
+    let result = tools::confirm(&app, &handle, "confirm-1", true, false).await.expect("confirm click");
+    assert_eq!(result["status"], "started");
+    let first: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+    assert_eq!(first["type"], "input.tool_result");
+    assert_eq!(first["tool_call_id"], "call-dl");
+    let content: Value = serde_json::from_str(first["content"].as_str().unwrap()).unwrap();
+    assert_eq!(content["user_confirmed_on_screen"], true);
+    assert_eq!(content["total_bytes"], total);
+    assert_eq!(content["total_gb"], 3.8);
+    assert_eq!(content["breakdown"], breakdown);
+    assert!(content.get("task_id").is_none(), "no task id for the model: {content}");
+    assert!(content["message"].as_str().unwrap().contains("已在屏幕上点击确认"));
+    let standalone = wait_events_until(&events, Duration::from_secs(5), |evs| evs.iter().any(|e| e["type"] == "live.tool.status" && e["status"] == "done")).await;
+    assert!(standalone.iter().any(|e| e["type"] == "live.tool.status" && e["status"] == "done"));
+    let mut standalone_msg = None;
+    for _ in 0..8 {
+        let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await else { break; };
+        let v: Value = serde_json::from_str(&msg).unwrap_or(Value::Null);
+        if v["type"] == "input.standalone_event" {
+            standalone_msg = Some(v);
+            break;
+        }
+    }
+    let s = standalone_msg.expect("standalone event sent to model");
+    let text = s["content"].as_str().unwrap();
+    assert!(!text.contains("task") && !text.contains("live-"), "{text}");
+    assert!(!s["event_id"].as_str().unwrap().contains("task"), "{}", s);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the real llama-omni-server and MiniCPM-o 5.5 model on this workstation"]
+async fn live_e2e_real_engine_chinese_requests_speak_without_symbols() {
+    if std::env::var_os("PLINTH_LIVE_ENGINE_DIR").is_none() || std::env::var_os("PLINTH_LIVE_MODEL_DIR").is_none() {
+        panic!("set PLINTH_LIVE_ENGINE_DIR and PLINTH_LIVE_MODEL_DIR");
+    }
+    let d = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(d.path()));
+    app.ui.lock().unwrap()["notifications"] = json!(false);
+    let lib = d.path().join("library");
+    let fixture = plinth_hub::gguf::builder::GgufBuilder::new()
+        .kv("general.architecture", plinth_hub::gguf::builder::V::Str("llama".into()))
+        .kv("general.name", plinth_hub::gguf::builder::V::Str("GemmaTest".into()))
+        .kv("llama.block_count", plinth_hub::gguf::builder::V::U32(2))
+        .kv("llama.embedding_length", plinth_hub::gguf::builder::V::U32(64))
+        .kv("llama.context_length", plinth_hub::gguf::builder::V::U32(4096))
+        .kv("llama.attention.head_count", plinth_hub::gguf::builder::V::U32(2))
+        .kv("llama.attention.head_count_kv", plinth_hub::gguf::builder::V::U32(1))
+        .kv("llama.feed_forward_length", plinth_hub::gguf::builder::V::U32(128))
+        .tensor("blk.0.attn_q.weight", &[4, 4], 0)
+        .build(64);
+    let dir = lib.join("models/local/Gemma-4-E2B-it-GGUF/imported");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("Gemma-4-E2B-it-Q4_K_M.gguf"), &fixture).unwrap();
+    app.settings.lock().unwrap().active_library = Some(lib);
+    let handle = real_handle(&app).await;
+    let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let sink = events.clone();
+    handle.listen("live://event", move |event| {
+        if let Ok(v) = serde_json::from_str::<Value>(event.payload()) {
+            sink.lock().unwrap().push(v);
+        }
+    });
+    let started = tokio::time::timeout(Duration::from_secs(600), super::super::start(&app, &handle, "audio", &json!({"max_vram_mib": 3300}))).await.expect("start timed out");
+    if let Err(e) = started { panic!("live start failed: {e}"); }
+    let seen = wait_events_until(&events, Duration::from_secs(30), |evs| evs.iter().any(|e| e["type"] == "session.created")).await;
+    assert!(seen.iter().any(|e| e["type"] == "session.created"));
+    let silence = audio_pcm(&vec![0.0f32; 16000]);
+    for (phrase, label) in [
+        ("F:/Workspace/plinth-live/assets/audio/p6_list_local.wav", "list local models"),
+        ("F:/Workspace/plinth-live/assets/audio/p8_list_engines.wav", "list engines"),
+        ("F:/Workspace/plinth-live/assets/audio/p1_hardware.wav", "hardware"),
+    ] {
+        let samples = read_wav(&std::path::Path::new(phrase));
+        for chunk in samples.chunks(16000) {
+            let mut unit = vec![0.0f32; 16000];
+            unit[..chunk.len()].copy_from_slice(chunk);
+            super::super::append_audio(&app, &audio_pcm(&unit), None).await.expect("append speech");
+            tokio::time::sleep(Duration::from_millis(1000)).await;
+        }
+        for _ in 0..16 {
+            let _ = super::super::append_audio(&app, &silence, None).await;
+            tokio::time::sleep(Duration::from_millis(1000)).await;
+        }
+        eprintln!("finished phrase {label}");
+    }
+    let evs = events.lock().unwrap().clone();
+    let tool_calls: Vec<String> = evs.iter().filter(|e| e["type"] == "response.tool_call.done")
+        .filter_map(|e| e["call"]["name"].as_str().map(str::to_string)).collect();
+    eprintln!("tool calls: {tool_calls:?}");
+    assert!(tool_calls.iter().any(|n| n == "list_local_models"), "{tool_calls:?}");
+    assert!(tool_calls.iter().any(|n| n == "list_engines"), "{tool_calls:?}");
+    let mut spoken = String::new();
+    for e in &evs {
+        if e["type"] == "response.spoken.end" {
+            if let Some(t) = e["full_text"].as_str() { spoken.push_str(t); spoken.push('\n'); }
+        }
+        if e["type"] == "response.spoken.delta" {
+            if let Some(steps) = e["steps"].as_array() {
+                for s in steps { if let Some(t) = s["text"].as_str() { spoken.push_str(t); } }
+            }
+        }
+    }
+    eprintln!("spoken text:\n{spoken}");
+    assert!(!spoken.trim().is_empty());
+    for bad in ["杠", "下划线", "task-", "live-", "task_id", "F:\\", "models_fit"] {
+        assert!(!spoken.contains(bad), "spoken text contains {bad:?}: {spoken}");
+    }
+    let joined_evs = serde_json::to_string(&evs.iter().filter(|e| e["type"] == "live.tool.result").collect::<Vec<_>>()).unwrap();
+    assert!(!joined_evs.contains("task_id"), "tool results carry a task id: {joined_evs}");
+    super::super::stop(&app, &handle).await;
+}
+
+fn read_wav(path: &std::path::Path) -> Vec<f32> {
+    let bytes = std::fs::read(path).expect("wav fixture");
+    let mut at = 12usize;
+    let mut fmt_ok = false;
+    while at + 8 <= bytes.len() {
+        let id = &bytes[at..at + 4];
+        let size = u32::from_le_bytes([bytes[at + 4], bytes[at + 5], bytes[at + 6], bytes[at + 7]]) as usize;
+        let body = at + 8;
+        if id == b"fmt " {
+            let format = u16::from_le_bytes([bytes[body], bytes[body + 1]]);
+            let channels = u16::from_le_bytes([bytes[body + 2], bytes[body + 3]]);
+            let rate = u32::from_le_bytes([bytes[body + 4], bytes[body + 5], bytes[body + 6], bytes[body + 7]]);
+            let bits = u16::from_le_bytes([bytes[body + 14], bytes[body + 15]]);
+            fmt_ok = format == 1 && channels == 1 && rate == 16000 && bits == 16;
+        } else if id == b"data" {
+            assert!(fmt_ok, "fixture must be 16 kHz mono s16 WAV");
+            let mut out = Vec::with_capacity(size / 2);
+            for c in bytes[body..body + size].chunks_exact(2) {
+                out.push(i16::from_le_bytes([c[0], c[1]]) as f32 / 32768.0);
+            }
+            return out;
+        }
+        at = body + size + (size & 1);
+    }
+    panic!("no data chunk in {}", path.display());
+}
+
+fn audio_pcm(samples: &[f32]) -> String {
+    let mut bytes = Vec::with_capacity(samples.len() * 4);
+    for s in samples { bytes.extend_from_slice(&s.to_le_bytes()); }
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}

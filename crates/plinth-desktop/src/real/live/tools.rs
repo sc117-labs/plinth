@@ -183,6 +183,159 @@ pub fn parse_arguments(name: &str, args_value: Option<&Value>) -> Result<ToolCal
     }
 }
 
+fn round_one(v: f64) -> f64 {
+    (v * 10.0).round() / 10.0
+}
+
+fn collapse_spaces(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn is_quant_token(token: &str) -> bool {
+    let l = token.to_ascii_lowercase();
+    let mut chars = l.chars();
+    if chars.next() != Some('q') {
+        if l.starts_with("iq") {
+            return l.chars().nth(2).is_some_and(|c| c.is_ascii_digit());
+        }
+        return matches!(l.as_str(), "f16" | "f32" | "bf16" | "fp16" | "fp32" | "fp8" | "mxfp4");
+    }
+    chars.next().is_some_and(|c| c.is_ascii_digit())
+}
+
+/// Short speakable model name: no owner, no -GGUF, no quant suffix, spaces instead of - and _.
+pub(super) fn say_name(raw: &str) -> String {
+    let mut name = raw.trim();
+    if let Some(last) = name.rsplit(['/', '\\']).next() {
+        name = last;
+    }
+    if name.to_ascii_lowercase().ends_with(".gguf") {
+        name = &name[..name.len() - 5];
+    }
+    let spaced = name.replace(['-', '_'], " ");
+    let mut tokens: Vec<&str> = spaced.split_whitespace().collect();
+    tokens.retain(|t| !t.eq_ignore_ascii_case("gguf"));
+    if let Some(pos) = tokens.iter().position(|t| is_quant_token(t)) {
+        tokens.truncate(pos);
+    }
+    let out = collapse_spaces(&tokens.join(" "));
+    if out.is_empty() {
+        collapse_spaces(&name.replace(['-', '_'], " "))
+    } else {
+        out
+    }
+}
+
+/// Quantization spoken plainly: spaces instead of underscores and hyphens, no symbols.
+pub(super) fn plain_quant(q: &str) -> String {
+    let cleaned = q.trim().replace(['-', '_'], " ");
+    collapse_spaces(&cleaned).to_ascii_uppercase()
+}
+
+fn quant_from_file(name: &str) -> String {
+    let mut base = name.trim();
+    if let Some(last) = base.rsplit(['/', '\\']).next() {
+        base = last;
+    }
+    if base.to_ascii_lowercase().ends_with(".gguf") {
+        base = &base[..base.len() - 5];
+    }
+    let spaced = base.replace(['-', '_'], " ");
+    let tokens: Vec<&str> = spaced.split_whitespace().collect();
+    for idx in 0..tokens.len() {
+        if !is_quant_token(tokens[idx]) {
+            continue;
+        }
+        let mut end = idx + 1;
+        while end < tokens.len() {
+            let t = tokens[end];
+            if t.len() <= 2 && t.chars().all(|c| c.is_ascii_alphanumeric()) {
+                end += 1;
+            } else {
+                break;
+            }
+        }
+        return plain_quant(&tokens[idx..end].join(" "));
+    }
+    String::new()
+}
+
+/// Removes task ids from any JSON value sent to the model.
+fn strip_task_ids(v: Value) -> Value {
+    match v {
+        Value::Object(map) => {
+            let mut out = Map::new();
+            for (k, val) in map {
+                if k == "task_id" || k == "task_ids" || k.ends_with("_task_id") {
+                    continue;
+                }
+                out.insert(k, strip_task_ids(val));
+            }
+            Value::Object(out)
+        }
+        Value::Array(items) => Value::Array(items.into_iter().map(strip_task_ids).collect()),
+        other => other,
+    }
+}
+
+fn standalone_event_id(app: &Arc<App>) -> String {
+    format!("live_event_{}", app.seq.fetch_add(1, Ordering::SeqCst))
+}
+
+fn is_projector_name(name: &str) -> bool {
+    let l = name.to_ascii_lowercase();
+    plinth_engines::vision::is_mmproj_file(name) || l.contains("projector") || l.contains("mmproj")
+}
+
+fn breakdown_json(total: u64, model: u64, projector: u64, engine: u64) -> Value {
+    debug_assert_eq!(model.saturating_add(projector).saturating_add(engine), total);
+    json!({ "model_bytes": model, "projector_bytes": projector, "engine_bytes": engine })
+}
+
+/// Splits the card total into model weights, projector and engine download. The three parts always
+/// add up to the same total_bytes shown on the card and sent to the model.
+pub(super) fn download_breakdown(app: &Arc<App>, plan: &Value) -> (u64, u64, u64, u64) {
+    let kind = plan["kind"].as_str().unwrap_or("");
+    let total = plan["total_bytes"].as_u64().unwrap_or(0);
+    if kind == "live_model" {
+        let mut projector = 0u64;
+        for f in plan["files"].as_array().into_iter().flatten() {
+            let name = f["name"].as_str().unwrap_or("");
+            if is_projector_name(name) {
+                projector = projector.saturating_add(f["size_bytes"].as_u64().unwrap_or(0));
+            }
+        }
+        let projector = projector.min(total);
+        return (total, total.saturating_sub(projector), projector, 0);
+    }
+    let plan_id = plan["plan_id"].as_str().unwrap_or("");
+    let rec = app.plans.lock().unwrap().get(plan_id).cloned();
+    let Some(rec) = rec else { return (total, total, 0, 0); };
+    let downloads = rec.json["downloads"].as_array().cloned().unwrap_or_default();
+    let mut fetched_files = 0u64;
+    let mut projector = 0u64;
+    for (i, (name, size, _)) in rec.files.iter().enumerate() {
+        let reused = downloads.get(i).and_then(|d| d["reuse"].as_bool()).unwrap_or(false);
+        if reused {
+            continue;
+        }
+        fetched_files = fetched_files.saturating_add(*size);
+        if is_projector_name(name) {
+            projector = projector.saturating_add(*size);
+        }
+    }
+    let needed = rec.json["engine_install"]["needed"].as_bool().unwrap_or(false);
+    let engine_planned = rec.json["engine_install"]["size_mb"].as_u64().unwrap_or(0).saturating_mul(1_000_000);
+    let engine = if needed {
+        total.saturating_sub(fetched_files).min(total).max(if total < fetched_files { engine_planned.min(total) } else { 0 })
+    } else {
+        0
+    };
+    let files_total = total.saturating_sub(engine);
+    let projector = projector.min(files_total);
+    (total, files_total.saturating_sub(projector), projector, engine)
+}
+
 fn truncate_result(v: Value) -> String {
     let mut s = serde_json::to_string(&v).unwrap_or_else(|_| "{}".into());
     if s.chars().count() > MAX_TOOL_RESULT_CHARS {
@@ -194,7 +347,7 @@ fn truncate_result(v: Value) -> String {
 pub async fn send_tool_result(app: &Arc<App>, tool_call_id: &str, content: Value) {
     let content = match content {
         Value::String(s) if !s.trim().is_empty() => s,
-        other => truncate_result(other),
+        other => truncate_result(strip_task_ids(other)),
     };
     let session = app.live.session.lock().await;
     if let Some(s) = session.as_ref() {
@@ -225,38 +378,90 @@ fn model_rows(root: &std::path::Path) -> Vec<Value> {
     library::list_with_warnings(root).0
 }
 
-fn summarize_models(rows: &[Value], limit: usize) -> Value {
+pub(super) fn summarize_models(rows: &[Value], limit: usize) -> Value {
     let models: Vec<Value> = rows
         .iter()
         .take(limit)
         .map(|r| {
-            let files: Vec<Value> = r["files"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter(|f| f["kind"].as_str().unwrap_or("model") == "model")
-                        .take(8)
-                        .map(|f| {
-                            json!({
-                                "name": f["name"],
-                                "size_gb": f["size_gb"],
-                                "id": f["id"],
-                            })
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
+            let raw_name = r["name"].as_str().filter(|s| !s.trim().is_empty())
+                .or_else(|| r["repo"].as_str())
+                .unwrap_or("model");
+            let model_say = say_name(raw_name);
+            let mut files: Vec<Value> = Vec::new();
+            for f in r["files"].as_array().into_iter().flatten().filter(|f| f["kind"].as_str().unwrap_or("model") == "model").take(8) {
+                let fname = f["name"].as_str().unwrap_or("");
+                let q = f["quant"].as_str().filter(|q| !q.trim().is_empty())
+                    .map(plain_quant)
+                    .unwrap_or_else(|| quant_from_file(fname));
+                files.push(json!({
+                    "name": fname,
+                    "say": model_say,
+                    "quant": q,
+                    "size_gb": round_one(f["size_gb"].as_f64().unwrap_or(0.0)),
+                    "id": f["id"],
+                }));
+            }
+            let quant = files.iter().find_map(|f| f["quant"].as_str().filter(|q| !q.is_empty()).map(str::to_string))
+                .unwrap_or_else(|| {
+                    if let Some(fname) = files.first().and_then(|f| f["name"].as_str()) {
+                        quant_from_file(fname)
+                    } else {
+                        quant_from_file(raw_name)
+                    }
+                });
             json!({
                 "id": r["id"],
                 "repo": r["repo"],
                 "name": r["name"],
+                "say": model_say,
+                "quant": quant,
                 "source": r["source"],
-                "size_gb": r["size_gb"],
+                "size_gb": r["size_gb"].as_f64().map(round_one),
                 "files": files,
             })
         })
         .collect();
     json!({ "models": models, "count": rows.len() })
+}
+
+pub(super) fn summarize_search_cards(cards: &[Value]) -> Vec<Value> {
+    cards
+        .iter()
+        .take(6)
+        .map(|c| {
+            let raw_name = c["name"].as_str().filter(|s| !s.trim().is_empty())
+                .or_else(|| c["repo"].as_str())
+                .unwrap_or("model");
+            let model_say = say_name(raw_name);
+            let mut files: Vec<Value> = Vec::new();
+            for f in c["files"].as_array().into_iter().flatten().filter(|f| f["native_engine"].is_null()).take(8) {
+                let fname = f["name"].as_str().unwrap_or("");
+                let q = f["quant"].as_str().filter(|q| !q.trim().is_empty())
+                    .map(plain_quant)
+                    .unwrap_or_else(|| quant_from_file(fname));
+                files.push(json!({
+                    "name": fname,
+                    "say": model_say,
+                    "quant": q,
+                    "size_gb": round_one(f["size_gb"].as_f64().unwrap_or(0.0)),
+                    "recommended": f["recommended"],
+                }));
+            }
+            let rec = files.iter().find(|f| f["recommended"] == true).or_else(|| files.first());
+            let quant = rec.and_then(|f| f["quant"].as_str()).unwrap_or("").to_string();
+            let size_gb = c["size_gb"].as_f64().map(round_one)
+                .or_else(|| rec.and_then(|f| f["size_gb"].as_f64()));
+            json!({
+                "repo": c["repo"],
+                "name": c["name"],
+                "say": model_say,
+                "quant": quant,
+                "params_b": c["params_b"],
+                "size_gb": size_gb,
+                "files": files,
+            })
+        })
+        .collect()
 }
 
 async fn execute_read(app: &Arc<App>, call: &ToolCall) -> Result<Value, String> {
@@ -303,33 +508,7 @@ async fn execute_read(app: &Arc<App>, call: &ToolCall) -> Result<Value, String> 
         }
         ToolCall::SearchModels { query } => {
             let cards = super::super::hubmap::search(app, query, "").await?;
-            let results: Vec<Value> = cards
-                .iter()
-                .take(6)
-                .map(|c| {
-                    let files: Vec<Value> = c["files"]
-                        .as_array()
-                        .map(|a| {
-                            a.iter()
-                                .filter(|f| f["native_engine"].is_null())
-                                .take(8)
-                                .map(|f| json!({
-                                    "name": f["name"],
-                                    "quant": f["quant"],
-                                    "size_gb": f["size_gb"],
-                                    "recommended": f["recommended"],
-                                }))
-                                .collect()
-                        })
-                        .unwrap_or_default();
-                    json!({
-                        "repo": c["repo"],
-                        "name": c["name"],
-                        "params_b": c["params_b"],
-                        "files": files,
-                    })
-                })
-                .collect();
+            let results = summarize_search_cards(&cards);
             Ok(json!({ "query": query, "results": results }))
         }
         ToolCall::ListEngines => {
@@ -339,19 +518,31 @@ async fn execute_read(app: &Arc<App>, call: &ToolCall) -> Result<Value, String> 
             let cards = tokio::task::spawn_blocking(move || engine::engine_list_json(&a, &root, &facts)).await.map_err(|e| e.to_string())?;
             let inst = app.instance.lock().unwrap().clone();
             let inst_running = matches!(inst.state, "starting" | "running" | "stopping");
+            let engine_say = |id: &str, label: &str| -> String {
+                match id {
+                    "llama_cpp" => "llama c p p".to_string(),
+                    "plinth_live" => "Plinth Live".to_string(),
+                    "strata" => "Strata".to_string(),
+                    "polystrata" => "PolyStrata".to_string(),
+                    "basalt" => "Basalt".to_string(),
+                    "basalt_ada" => "Basalt Ada".to_string(),
+                    "ninfer" => "N Infer".to_string(),
+                    "kvmem" => "K V Mem".to_string(),
+                    _ => say_name(label).replace('.', " "),
+                }
+            };
             let mut list: Vec<Value> = cards
                 .as_array()
                 .map(|a| {
                     a.iter()
                         .map(|c| {
                             let id = c["id"].as_str().unwrap_or("");
+                            let running = inst_running && inst.engine == id;
                             json!({
-                                "id": id,
-                                "name": c["name"],
+                                "say": engine_say(id, c["name"].as_str().unwrap_or(id)),
                                 "installed": c["installed"],
-                                "build": c["build"],
-                                "running": inst_running && inst.engine == id,
-                                "model": if inst_running && inst.engine == id { inst.file.clone() } else { String::new() },
+                                "running": running,
+                                "model": if running { say_name(&inst.file) } else { String::new() },
                             })
                         })
                         .collect()
@@ -366,20 +557,19 @@ async fn execute_read(app: &Arc<App>, call: &ToolCall) -> Result<Value, String> 
             };
             let live_running = live_alive && live_starting;
             list.push(json!({
-                "id": "plinth_live",
-                "name": "MiniCPM-o 5.5 (Pilot)",
+                "say": "Plinth Live",
                 "installed": super::component_installed(app),
-                "build": live_engine::PINNED_VERSION,
                 "running": live_running,
-                "model": live_model,
-                "port": live_port,
-                "engine": "plinth_live",
+                "model": if live_running { say_name(&live_model) } else { String::new() },
             }));
             Ok(json!({
                 "engines": list,
                 "running_instance": if inst_running { json!({
-                    "state": inst.state, "name": inst.name, "file": inst.file,
-                    "engine": inst.engine, "port": inst.port, "pid": inst.pid,
+                    "state": inst.state,
+                    "say": say_name(if inst.name.is_empty() { &inst.file } else { &inst.name }),
+                    "model": say_name(&inst.file),
+                    "engine": engine_say(&inst.engine, &inst.engine),
+                    "port": inst.port,
                 }) } else { Value::Null },
                 "pilot_running": live_running,
             }))
@@ -608,13 +798,13 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
             };
             if let Some(rec) = existing {
                 if rec.1 == "running" {
-                    let result = json!({ "status": "already_running", "task_id": rec.0, "model": model_name, "repo": rec.2 });
+                    let result = json!({ "status": "already_running", "task_id": rec.0, "model": say_name(&model_name), "say": say_name(&model_name), "message": "这个模型已经在下载中，不需要再次确认。" });
                     send_tool_result_to(&app, &call_id, result.clone()).await;
                     emit_result(json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": name, "ok": true, "summary": result }));
                     return;
                 }
                 if rec.1 == "done" {
-                    let result = json!({ "status": "already_downloaded", "task_id": rec.0, "model": model_name, "repo": rec.2 });
+                    let result = json!({ "status": "already_downloaded", "task_id": rec.0, "model": say_name(&model_name), "say": say_name(&model_name), "message": "这个模型已经下载好了，不需要再次下载。" });
                     send_tool_result_to(&app, &call_id, result.clone()).await;
                     emit_result(json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": name, "ok": true, "summary": result }));
                     return;
@@ -626,7 +816,7 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
                 runs.values().find(|r| !r.ctl.done.load(Ordering::SeqCst) && r.repo.eq_ignore_ascii_case(&model_name)).map(|r| r.task_id.clone())
             };
             if let Some(task_id) = active_existing {
-                let result = json!({ "status": "already_running", "task_id": task_id, "model": model_name });
+                let result = json!({ "status": "already_running", "task_id": task_id, "model": say_name(&model_name), "say": say_name(&model_name), "message": "这个模型已经在下载中，不需要再次确认。" });
                 send_tool_result_to(&app, &call_id, result.clone()).await;
                 emit_result(json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": name, "ok": true, "summary": result }));
                 return;
@@ -639,12 +829,15 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
                     emit_result(json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": name, "ok": false, "summary": result }));
                 }
                 Ok(plan) => {
+                    let say = say_name(plan["display_name"].as_str().filter(|s| !s.trim().is_empty()).or_else(|| plan["repo"].as_str()).unwrap_or(&model_name));
                     if plan["already_present"] == true {
-                        let result = json!({ "status": "already_downloaded", "model": plan["display_name"], "repo": plan["repo"] });
+                        let result = json!({ "status": "already_downloaded", "model": say, "say": say, "message": "这个模型已经下载好了，不需要再次下载。" });
                         send_tool_result_to(&app, &call_id, result.clone()).await;
                         emit_result(json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": name, "ok": true, "summary": result }));
                         return;
                     }
+                    let (total, model_bytes, projector_bytes, engine_bytes) = download_breakdown(&app, &plan);
+                    let breakdown = breakdown_json(total, model_bytes, projector_bytes, engine_bytes);
                     let card_id = format!("confirm-{}", {
                         let mut st = app.live.confirms.lock().unwrap();
                         st.next_id += 1;
@@ -657,14 +850,17 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
                         "requires_click": true,
                         "model": {
                             "name": plan["display_name"],
+                            "say": say,
                             "repo": plan["repo"],
                             "revision": plan["revision"],
                             "file": plan["file"],
                             "quantization": plan["quantization"],
-                            "bytes": plan["total_bytes"],
+                            "bytes": total,
                             "source": plan["source"],
                             "live_model": plan["kind"] == "live_model",
                         },
+                        "bytes": total,
+                        "breakdown": breakdown,
                         "files": plan["files"],
                         "target_path": plan["target_path"],
                         "free_bytes": plan["free_bytes"],
@@ -681,6 +877,9 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
                         payload: json!({
                             "key_hint": key_hint,
                             "model_name": model_name,
+                            "say": say,
+                            "total_bytes": total,
+                            "breakdown": breakdown,
                             "plan": plan,
                         }),
                     };
@@ -690,7 +889,19 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
                         }
                         return;
                     }
-                    // Confirmation happens only through the on-screen card's button (`live_confirm`).
+                    // Tell the model the exact total and that only the on-screen button starts it.
+                    let initial = json!({
+                        "status": "awaiting_confirmation",
+                        "requires_click": true,
+                        "tool": "download_model",
+                        "model": say,
+                        "say": say,
+                        "total_bytes": total,
+                        "total_gb": round_one(total as f64 / 1_000_000_000.0),
+                        "breakdown": breakdown,
+                        "message": format!("下载总大小约 {:.1} GB。请把总大小告诉用户；必须由用户在屏幕上点击确认按钮才会开始下载，语音里的“好的”不算确认。", total as f64 / 1_000_000_000.0),
+                    });
+                    send_tool_result_to(&app, &call_id, initial).await;
                     let _ = gen;
                     return;
                 }
@@ -1022,6 +1233,9 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
             let key_hint = pending.payload["key_hint"].as_str().unwrap_or("").to_string();
             let model_name = pending.payload["model_name"].as_str().unwrap_or("").to_string();
             let kind = plan["kind"].as_str().unwrap_or("");
+            let say = pending.payload["say"].as_str().map(str::to_string).unwrap_or_else(|| say_name(&model_name));
+            let total = pending.payload["total_bytes"].as_u64().or_else(|| plan["total_bytes"].as_u64()).unwrap_or(0);
+            let breakdown = pending.payload["breakdown"].clone();
             if kind == "live_model" {
                 let live_plan = live_model::LiveModelPlan {
                     repo: plan["live_plan"]["repo"].as_str().unwrap_or(live_engine::MODEL_REPO).to_string(),
@@ -1050,12 +1264,23 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
                         started_ms: now_ms(),
                     },
                 );
-                let result = json!({ "status": "started", "task_id": task, "model": model_name, "tool": "download_model" });
+                let result = json!({
+                    "status": "started",
+                    "task_id": task,
+                    "tool": "download_model",
+                    "model": say,
+                    "say": say,
+                    "total_bytes": total,
+                    "total_gb": round_one(total as f64 / 1_000_000_000.0),
+                    "breakdown": breakdown,
+                    "user_confirmed_on_screen": true,
+                    "message": format!("用户已在屏幕上点击确认，下载已开始，总大小约 {:.1} GB，不要再向用户确认。", total as f64 / 1_000_000_000.0),
+                });
                 for cid in &pending.tool_call_ids {
                     send_tool_result(app, cid, result.clone()).await;
                 }
                 emit_live(handle, json!({ "type": "live.tool.status", "id": id, "status": "running", "task_id": task, "tool": "download_model" }));
-                let (app2, h2, key2, rev, card_id) = (app.clone(), handle.clone(), key_hint.clone(), live_plan.revision.clone(), id_owned.clone());
+                let (app2, h2, key2, rev, card_id, say2) = (app.clone(), handle.clone(), key_hint.clone(), live_plan.revision.clone(), id_owned.clone(), say.clone());
                 let t2 = task.clone();
                 let ctl2 = ctl.clone();
                 tokio::spawn(async move {
@@ -1073,14 +1298,14 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
                         }
                     }
                     let msg = if ok {
-                        format!("download_model 完成：{} 已下载到 {}（task {}）。", model_name, dir.display(), t2)
+                        format!("下载完成：{} 已经下载好了，可以使用了。", say2)
                     } else if cancelled {
-                        format!("download_model 已取消：{}（task {}）。", model_name, t2)
+                        format!("下载已取消：{}。", say2)
                     } else {
-                        format!("download_model 失败：{}（task {}）。", model_name, t2)
+                        format!("下载失败：{}。可以在 Live 页面看到状态。", say2)
                     };
-                    emit_live(&h2, json!({ "type": "live.tool.status", "id": card_id, "status": status, "task_id": t2, "tool": "download_model", "model": model_name }));
-                    send_standalone_event(&app2, msg, format!("live_done_{t2}")).await;
+                    emit_live(&h2, json!({ "type": "live.tool.status", "id": card_id, "status": status, "task_id": t2, "tool": "download_model", "model": say2 }));
+                    send_standalone_event(&app2, msg, standalone_event_id(&app2)).await;
                 });
                 return Ok(result);
             }
@@ -1109,12 +1334,23 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
                     started_ms: now_ms(),
                 },
             );
-            let result = json!({ "status": "started", "task_id": task, "model": model_name, "tool": "download_model" });
+            let result = json!({
+                "status": "started",
+                "task_id": task,
+                "tool": "download_model",
+                "model": say,
+                "say": say,
+                "total_bytes": total,
+                "total_gb": round_one(total as f64 / 1_000_000_000.0),
+                "breakdown": breakdown,
+                "user_confirmed_on_screen": true,
+                "message": format!("用户已在屏幕上点击确认，下载已开始，总大小约 {:.1} GB，不要再向用户确认。", total as f64 / 1_000_000_000.0),
+            });
             for cid in &pending.tool_call_ids {
                 send_tool_result(app, cid, result.clone()).await;
             }
             emit_live(handle, json!({ "type": "live.tool.status", "id": id, "status": "running", "task_id": task, "tool": "download_model" }));
-            let (app2, h2, key2, model2, task2, card_id) = (app.clone(), handle.clone(), key_hint, model_name.clone(), task.clone(), id_owned.clone());
+            let (app2, h2, key2, say2, task2, card_id) = (app.clone(), handle.clone(), key_hint, say.clone(), task.clone(), id_owned.clone());
             tokio::spawn(async move {
                 let ctl = app2.tasks.lock().unwrap().get(&task2).cloned();
                 if let Some(ref ctl) = ctl {
@@ -1137,14 +1373,14 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
                     r.status = status.to_string();
                 }
                 let msg = if present {
-                    format!("download_model 完成：{} 已下载完成（task {}）。", model2, task2)
+                    format!("下载完成：{} 已经下载好了，可以使用了。", say2)
                 } else if cancelled {
-                    format!("download_model 已取消：{}（task {}）。", model2, task2)
+                    format!("下载已取消：{}。", say2)
                 } else {
-                    format!("download_model 失败：{}（task {}）。", model2, task2)
+                    format!("下载失败：{}。可以在 Live 页面看到状态。", say2)
                 };
-                emit_live(&h2, json!({ "type": "live.tool.status", "id": card_id, "status": status, "task_id": task2, "tool": "download_model", "model": model2 }));
-                send_standalone_event(&app2, msg, format!("live_done_{task2}")).await;
+                emit_live(&h2, json!({ "type": "live.tool.status", "id": card_id, "status": status, "task_id": task2, "tool": "download_model", "model": say2 }));
+                send_standalone_event(&app2, msg, standalone_event_id(&app2)).await;
             });
             return Ok(result);
         }
@@ -1158,7 +1394,13 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
             let library_id = pending.payload["library_id"].as_str().map(str::to_string);
             let revision = pending.payload["revision"].as_str().map(str::to_string);
             let display = pending.payload["display"].as_str().unwrap_or(&file).to_string();
-            let result = json!({ "status": "starting", "tool": "start_engine", "model": display });
+            let result = json!({
+                "status": "starting",
+                "tool": "start_engine",
+                "model": display,
+                "user_confirmed_on_screen": true,
+                "message": "用户已在屏幕上点击确认，模型正在启动，不要再向用户确认。",
+            });
             for cid in &pending.tool_call_ids {
                 send_tool_result(app, cid, result.clone()).await;
             }
@@ -1182,12 +1424,13 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
                 match res {
                     Ok(()) => {
                         emit_live(&h2, json!({ "type": "live.tool.status", "id": card_id, "status": "done", "tool": "start_engine", "model": display }));
-                        send_standalone_event(&app2, format!("start_engine 完成：{} 已启动并在运行。", display), format!("live_done_{task_key}")).await;
+                        send_standalone_event(&app2, format!("模型已启动：{} 正在运行。", display), standalone_event_id(&app2)).await;
                     }
                     Err(u) => {
                         let why = u.coded.to_json();
                         emit_live(&h2, json!({ "type": "live.tool.status", "id": card_id, "status": "failed", "tool": "start_engine", "model": display, "error": why }));
-                        send_standalone_event(&app2, format!("start_engine 失败：{} 没有启动（{}）。", display, u.coded.code), format!("live_done_{task_key}")).await;
+                        let _ = task_key;
+                        send_standalone_event(&app2, format!("模型没有启动成功：{}。", display), standalone_event_id(&app2)).await;
                     }
                 }
             });
@@ -1195,7 +1438,13 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
         }
         "stop_engine" => {
             let target = pending.payload["target"].as_str().unwrap_or("instance").to_string();
-            let result = json!({ "status": "stopping", "tool": "stop_engine", "target": target });
+            let result = json!({
+                "status": "stopping",
+                "tool": "stop_engine",
+                "target": target,
+                "user_confirmed_on_screen": true,
+                "message": "用户已在屏幕上点击确认，正在停止，不要再向用户确认。",
+            });
             for cid in &pending.tool_call_ids {
                 send_tool_result(app, cid, result.clone()).await;
             }
@@ -1211,11 +1460,13 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
                 match res {
                     Ok(()) => {
                         emit_live(&h2, json!({ "type": "live.tool.status", "id": card_id, "status": "done", "tool": "stop_engine", "target": target }));
-                        send_standalone_event(&app2, format!("stop_engine 完成：{target} 已停止。"), format!("live_done_{task_key}")).await;
+                        let _ = task_key;
+                        send_standalone_event(&app2, "已经停止。".to_string(), standalone_event_id(&app2)).await;
                     }
                     Err(e) => {
                         emit_live(&h2, json!({ "type": "live.tool.status", "id": card_id, "status": "failed", "tool": "stop_engine", "target": target, "error": e }));
-                        send_standalone_event(&app2, format!("stop_engine 失败：{target} 没有停止（{e}）。"), format!("live_done_{task_key}")).await;
+                        let _ = (&task_key, &e);
+                        send_standalone_event(&app2, "没有停止成功，可以在 Live 页面看到错误。".to_string(), standalone_event_id(&app2)).await;
                     }
                 }
             });

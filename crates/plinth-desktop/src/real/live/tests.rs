@@ -1138,3 +1138,6 @@ async fn kill_owned_stops_only_the_child_this_engine_started() {
 
 #[path = "hybrid_tests.rs"]
 mod hybrid_tests;
+
+#[path = "features_tests.rs"]
+mod features_tests;
