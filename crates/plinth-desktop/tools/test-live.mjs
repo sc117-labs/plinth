@@ -758,7 +758,13 @@ test('Live page fixes: simple settings, one-click model download, stages, histor
   assert.match(call, /status\.downloads/);
   assert.match(call, /status\.session/);
   assert.match(screen, /session\.restoreFromStatus\(status\)/);
-  assert.match(settings, /live\.engine_no_download/, 'the engine row says plainly that there is nothing to download yet');
+  assert.match(settings, /data-action="live-component-download"/);
+  assert.match(settings, /data-action="live-component-cancel"/);
+  assert.match(settings, /live\.engine_unsupported_gpu/);
+  assert.match(settings, /live\.engine_unsupported_os/);
+  assert.match(call, /export async function downloadComponent/);
+  assert.match(call, /api\.liveComponentInstall\(\)/);
+  assert.match(call, /payload\.kind === 'live_engine'/);
   // 3: a failed deploy is told from its code, the raw text is one press away
   assert.match(screen, /d\.error_info\?\.code \? msgText\(d\.error_info\)/);
   // 5: stages

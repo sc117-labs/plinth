@@ -2,12 +2,17 @@
 //! credentials: it starts/stops a session, sends one audio unit (and optional frame) per call, receives
 //! `live://event`, and clicks confirmation cards.
 
-use super::super::state::App;
+use super::super::state::{now_ms, App, TaskCtl};
 use super::{engine, tools};
+use plinth_engines::{
+    adapter::{Progress, ProgressEvent},
+    live_engine,
+    Library as EngLibrary,
+};
 use serde::Deserialize;
 use serde_json::{json, Value};
-use std::sync::Arc;
-use tauri::{AppHandle, State};
+use std::sync::{atomic::Ordering, Arc};
+use tauri::{AppHandle, Emitter, State};
 
 type A<'a> = State<'a, Arc<App>>;
 type R<T> = Result<T, String>;
@@ -170,10 +175,165 @@ pub async fn live_component_status(app: A<'_>) -> R<Value> {
     Ok(engine::component_status(app.inner()))
 }
 
-/// The engine component has no release to download yet (`sc117-labs/plinth-live-engine`); the page says so and points at the folder field.
+struct LiveEngineProgress {
+    ctl: Arc<TaskCtl>,
+    handle: AppHandle,
+    task: String,
+    app: Arc<App>,
+    key: String,
+}
+
+impl Progress for LiveEngineProgress {
+    fn event(&self, ev: ProgressEvent) {
+        let unpacking = ev.task.starts_with("unpack");
+        let total = ev.total_bytes.unwrap_or(if unpacking { live_engine::UNPACKED_BYTES } else { live_engine::ASSET_SIZE }).max(1);
+        let step = if unpacking { "unpack" } else { "download" };
+        let pct = if unpacking {
+            0.85 + 0.15 * (ev.done_bytes as f64 / total as f64).min(1.0)
+        } else {
+            0.85 * (ev.done_bytes as f64 / live_engine::ASSET_SIZE.max(1) as f64).min(1.0)
+        };
+        if let Some(r) = self.app.live.downloads.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&self.key) {
+            if !unpacking {
+                r.bytes_done = ev.done_bytes.min(live_engine::ASSET_SIZE);
+            }
+            r.updated_ms = now_ms();
+        }
+        let _ = self.handle.emit(
+            "task://progress",
+            json!({
+                "task_id": self.task, "kind": "live_engine", "step": step, "state": "running",
+                "pct": pct, "bytes_done": ev.done_bytes, "bytes_total": total,
+                "rate_bps": 0, "message": ev.message, "ts_ms": now_ms(),
+            }),
+        );
+    }
+
+    fn cancelled(&self) -> bool {
+        self.ctl.cancelled.load(Ordering::SeqCst)
+    }
+}
+
+struct EngineDoneOnDrop(Arc<TaskCtl>);
+impl Drop for EngineDoneOnDrop {
+    fn drop(&mut self) {
+        self.0.done.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Downloads and installs the pinned Plinth Live engine release (`v0.1.0`) into the active library's component folder.
+/// Returns `{status:"started", task_id, bytes_total}`; progress arrives on `task://progress` with `kind: "live_engine"`,
+/// and `download_cancel` with the task id cancels while keeping the partial archive for the next click to resume.
 #[tauri::command]
-pub async fn live_component_install() -> R<Value> {
-    Err(err("live_component_not_available", "Live engine component download is not included in this pilot; use PLINTH_LIVE_ENGINE_DIR or Settings → Live engine folder"))
+pub async fn live_component_install(handle: AppHandle, app: A<'_>) -> R<Value> {
+    let app = app.inner().clone();
+    {
+        let rec = app.live.downloads.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(r) = rec.get("live-engine").filter(|r| r.status == "running" && app.tasks.lock().unwrap_or_else(|p| p.into_inner()).contains_key(&r.task_id)) {
+            return Ok(json!({ "status": "running", "task_id": r.task_id, "bytes_total": r.bytes_total }));
+        }
+    }
+    let hw = app.hardware().await;
+    let support = live_engine::support(&hw);
+    if !support.supported {
+        return Err(err("live_component_unsupported", support.reason.unwrap_or("unsupported")));
+    }
+    let root = app.library_root().await;
+    let lib = EngLibrary::new(root.clone());
+    if live_engine::status(&lib, &hw).installed {
+        return Ok(json!({ "status": "present", "component": engine::component_status(&app) }));
+    }
+    let (task, ctl) = app.register_task("live-engine")?;
+    let key = "live-engine".to_string();
+    let started = now_ms();
+    app.live.downloads.lock().unwrap_or_else(|p| p.into_inner()).insert(
+        key.clone(),
+        tools::DownloadRec {
+            task_id: task.clone(),
+            key: key.clone(),
+            status: "running".into(),
+            repo: live_engine::REPO.into(),
+            file: live_engine::ASSET_NAME.into(),
+            model_dir: None,
+            started_ms: started,
+            bytes_done: 0,
+            bytes_total: live_engine::ASSET_SIZE,
+            error: None,
+            updated_ms: started,
+        },
+    );
+    let out = json!({
+        "status": "started", "task_id": task, "repo": live_engine::REPO,
+        "bytes_total": live_engine::ASSET_SIZE, "file": live_engine::ASSET_NAME,
+        "asset": { "name": live_engine::ASSET_NAME, "url": live_engine::ASSET_URL, "size": live_engine::ASSET_SIZE, "sha256": live_engine::ASSET_SHA256 },
+    });
+    let options = live_engine::InstallOptions::with_settings(&app.settings());
+    let (t2, key2) = (task.clone(), key.clone());
+    tauri::async_runtime::spawn(async move {
+        let _done = EngineDoneOnDrop(ctl.clone());
+        let emit = |h: &AppHandle, state: &str, pct: f64, message: &str, error: Option<String>, component: Option<Value>| {
+            let mut p = json!({ "task_id": t2, "kind": "live_engine", "step": if state == "done" { "done" } else { "download" }, "state": state, "pct": pct, "message": message, "ts_ms": now_ms() });
+            if let Some(e) = error {
+                p["error"] = json!(e);
+            }
+            if let Some(c) = component {
+                p["component"] = c;
+            }
+            let _ = h.emit("task://progress", p);
+        };
+        emit(&handle, "running", 0.0, "Starting Live engine download", None, None);
+        let (h2, t3, a2, key3, opt) = (handle.clone(), t2.clone(), app.clone(), key2.clone(), options);
+        let result = tokio::task::spawn_blocking(move || {
+            let lib = EngLibrary::new(root);
+            let sink = LiveEngineProgress { ctl: ctl.clone(), handle: h2, task: t3, app: a2, key: key3 };
+            live_engine::install(&lib, &sink, &opt)
+        })
+        .await;
+        match result {
+            Ok(Ok(st)) => {
+                if let Some(r) = app.live.downloads.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&key2) {
+                    r.status = "done".into();
+                    r.bytes_done = r.bytes_total;
+                    r.model_dir = Some(st.dir.clone());
+                    r.error = None;
+                    r.updated_ms = now_ms();
+                }
+                app.log(&handle, "info", "live", format!("Live engine {} installed at {}", st.pinned_version, st.dir.display()));
+                let component = engine::component_status(&app);
+                emit(&handle, "done", 1.0, "Live engine ready", None, Some(component));
+            }
+            Ok(Err(plinth_engines::Error::Cancelled)) => {
+                if let Some(r) = app.live.downloads.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&key2) {
+                    r.status = "cancelled".into();
+                    r.error = None;
+                    r.updated_ms = now_ms();
+                }
+                app.log(&handle, "warn", "live", "Live engine download cancelled; partial archive kept for resume");
+                emit(&handle, "cancelled", 0.0, "Live engine download cancelled", None, None);
+            }
+            Ok(Err(e)) => {
+                let msg = e.to_string();
+                if let Some(r) = app.live.downloads.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&key2) {
+                    r.status = "failed".into();
+                    r.error = Some(msg.clone());
+                    r.updated_ms = now_ms();
+                }
+                app.log(&handle, "error", "live", format!("Installing Live engine failed: {msg}"));
+                emit(&handle, "error", 0.0, &msg, Some(msg.clone()), None);
+            }
+            Err(e) => {
+                let msg = format!("Live engine install task failed: {e}");
+                if let Some(r) = app.live.downloads.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&key2) {
+                    r.status = "failed".into();
+                    r.error = Some(msg.clone());
+                    r.updated_ms = now_ms();
+                }
+                app.log(&handle, "error", "live", format!("Installing Live engine failed: {msg}"));
+                emit(&handle, "error", 0.0, &msg, Some(msg.clone()), None);
+            }
+        }
+    });
+    Ok(out)
 }
 
 #[derive(Deserialize)]
