@@ -1484,7 +1484,9 @@ fn replacement_file_matches(path: &Path, file: &ReplacementFile) -> bool {
         return false;
     }
     if let Some(expected) = &file.identity {
-        return filelock::identity_of(path).ok().is_some_and(|id| id.token() == *expected);
+        if !filelock::identity_of(path).ok().is_some_and(|id| id.token() == *expected) {
+            return false;
+        }
     }
     if let Some(expected) = &file.sha256 {
         return sha256_file(path).ok().is_some_and(|(hash, size)| hash == *expected && size == file.size);
@@ -7694,27 +7696,57 @@ mod replacement_recovery_tests {
 
     #[test]
     fn crash_during_commit_rolls_back_when_the_new_model_identity_is_incomplete() {
-        crate::filelock::test_hooks::use_throwaway_lock_dir();
-        let d = tempfile::tempdir().unwrap();
-        let (lib, root, new_src, first) = old_new_fixture(d.path(), true);
-        let before = snapshot(&first.model_dir);
-        let repo = first.model_dir.parent().unwrap().to_path_buf();
-        let model = first.model_dir.clone();
-        simulate_replacement_crash_at(ReplacementCrashPoint::Committing(1));
-        crash(|| lib.import_folder_replacing(&new_src, &NullSink));
-        drop(lib);
-        // A crash-damaged or missing new file makes the new model identity unverifiable; recovery
-        // must not commit it and must roll the old model back.
-        fs::remove_file(model.join("new-Q8_0.gguf")).unwrap();
+        for case in ["removed", "modified_same_size"] {
+            crate::filelock::test_hooks::use_throwaway_lock_dir();
+            let d = tempfile::tempdir().unwrap();
+            let (lib, root, new_src, first) = old_new_fixture(d.path(), true);
+            let before = snapshot(&first.model_dir);
+            let repo = first.model_dir.parent().unwrap().to_path_buf();
+            let model = first.model_dir.clone();
+            simulate_replacement_crash_at(ReplacementCrashPoint::Committing(0));
+            crash(|| lib.import_folder_replacing(&new_src, &NullSink));
+            drop(lib);
+            // A crash-damaged or missing new file makes the new model identity unverifiable; recovery
+            // must not commit it. The same-size in-place change keeps the file identity but must still
+            // fail the recorded SHA-256 check.
+            let weight = model.join("new-Q8_0.gguf");
+            match case {
+                "removed" => fs::remove_file(&weight).unwrap(),
+                "modified_same_size" => {
+                    let mut changed = b"new model bytes".to_vec();
+                    changed[8] = b'X';
+                    fs::write(&weight, changed).unwrap();
+                }
+                _ => unreachable!(),
+            }
 
-        let reopened = Library::open(&root).unwrap();
-        assert_eq!(snapshot(&model), before, "old model and user files restored after failed new identity check");
-        assert!(hidden_leftovers(&repo).is_empty(), "leftovers {:?}", hidden_leftovers(&repo));
-        let cas = reopened.open_cas().unwrap();
-        let old_hash = sha256_bytes(b"old model bytes");
-        assert!(cas.entry(&old_hash).is_some_and(|entry| entry.manifests.contains("local/Model")), "old refs restored");
-        for hash in new_source_hashes() {
-            assert!(cas.entry(&hash).is_none(), "unreferenced new blob {hash} cleaned");
+            match case {
+                "removed" => {
+                    let reopened = Library::open(&root).unwrap();
+                    assert_eq!(snapshot(&model), before, "{case}: old model and user files restored after failed new identity check");
+                    assert!(hidden_leftovers(&repo).is_empty(), "{case}: leftovers {:?}", hidden_leftovers(&repo));
+                    let cas = reopened.open_cas().unwrap();
+                    let old_hash = sha256_bytes(b"old model bytes");
+                    assert!(cas.entry(&old_hash).is_some_and(|entry| entry.manifests.contains("local/Model")), "{case}: old refs restored");
+                    for hash in new_source_hashes() {
+                        assert!(cas.entry(&hash).is_none(), "{case}: unreferenced new blob {hash} cleaned");
+                    }
+                }
+                "modified_same_size" => {
+                    let error = Library::open(&root).expect_err("a damaged new materialized file must not commit");
+                    assert!(error.to_string().contains("keeping"), "{error}");
+                    let tx = repo
+                        .read_dir()
+                        .unwrap()
+                        .flatten()
+                        .map(|entry| entry.path())
+                        .find(|path| path.is_dir() && path.file_name().is_some_and(|name| name.to_string_lossy().starts_with(".plinth-import-tx-")))
+                        .expect("transaction kept for inspection");
+                    assert!(tx.join(REPLACE_BACKUP_NAME).join("old-Q4_K_M.gguf").is_file(), "old model backup preserved");
+                    assert_eq!(fs::read(model.join("notes.txt")).unwrap(), b"my notes");
+                }
+                _ => unreachable!(),
+            }
         }
     }
 
