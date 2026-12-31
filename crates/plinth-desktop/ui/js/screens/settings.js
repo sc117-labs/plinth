@@ -1,5 +1,6 @@
 // Settings: updates, start-up behaviour, network, disk and cache cleanup, diagnostics, chat-app snippets, experiments.
-import { $, esc, ico, toast, bad, fmtGb, hint, copyButton, infoDialog, closeDlg, importBar, applyVars, patchBar, patchText, bytesExact, later, confirmDialog, driveLetter, gatewayBase, go, errParts, infoButton, infoLine } from '../util.js';
+import { $, esc, ico, toast, bad, fmtGb, hint, copyButton, infoDialog, closeDlg, importBar, applyVars, patchBar, patchText, bytesExact, later, confirmDialog, driveLetter, gatewayBase, go, errParts, infoButton, infoLine, showSection } from '../util.js';
+import { parse } from '../routes.js';
 import { S, refresh, notify, refreshRemote, invalidateInstancesScope } from '../store.js';
 import { api, listen } from '../api.js';
 import { H, loadAuto, setAuto, AUTO_NOTE } from '../hub.js';
@@ -479,12 +480,7 @@ function githubTokenField() {
 export function openGithubToken() {
   const view = el();
   if (!view) return false;
-  const net = document.getElementById('settings-network');
-  if (net) net.open = true;
-  for (const item of view.querySelectorAll('.preferences-nav button')) {
-    if (item.dataset.group === 'network') item.setAttribute('aria-current', 'location');
-    else item.removeAttribute('aria-current');
-  }
+  showSection(view, 'network');
   const field = document.getElementById('f-gh-token');
   if (!field) return false;
   field.scrollIntoView({ block: 'center' });
@@ -988,10 +984,10 @@ export function render() {
   const speechFields = ['audio-host-engine-speech', 'audio-host-model-speech', 'audio-host-voice', 'audio-host-sid'];
   const draftValues = speechFields.map(id => document.getElementById(id)?.value);
   const open = new Map([...el().querySelectorAll('details[id]')].map(d => [d.id, d.open]));
-  const active = el().querySelector('[aria-current="location"]')?.dataset.group || 'updates';
+  // `#/settings/<section>` opens that section; otherwise the one on screen stays.
+  const asked = parse(location.hash);
+  const active = (asked.view === 'settings' && groups.some(([id]) => id === asked.tab) && asked.tab) || el().querySelector('[aria-current="location"]')?.dataset.group || 'updates';
   const existing = $('#project-body');
-  const focusGroup = document.activeElement?.closest('.preferences-group')?.id;
-  const onSummary = document.activeElement?.tagName === 'SUMMARY';
   if (existing && !projectCacheMatches(existing, S.settings, getLang())) {
     delete existing.dataset.loaded;
     existing.replaceChildren();
@@ -1005,9 +1001,9 @@ export function render() {
   ${legacyBanner()}
   <div class="preferences">
     <nav class="preferences-nav" aria-label="${ta('common.settings')}">${groups.map(([id, icon]) => `<button type="button" class="btn btn-ghost sm" data-action="settings-jump" data-group="${id}" aria-controls="settings-${id}" ${active === id ? 'aria-current="location"' : ''}>${ico(icon, true)}${t('settings.group_' + id)}</button>`).join('')}</nav>
-    <div class="preferences-list">${groups.map(([id, , body]) => `<details class="preferences-group" id="settings-${id}" ${(open.get('settings-' + id) ?? (id !== 'project')) ? 'open' : ''}>
-      <summary><span><strong class="t-card">${t('settings.group_' + id)}</strong><span class="t-meta">${t('settings.note_' + id)}</span></span>${ico('chevron-down', true)}</summary>
-      ${body()}</details>`).join('')}</div>
+    <div class="preferences-list">${groups.map(([id, , body]) => `<section class="preferences-group" id="settings-${id}" aria-labelledby="h-settings-${id}"${active === id ? '' : ' hidden'}>
+      <header class="preferences-head" tabindex="-1"><h2 class="t-card" id="h-settings-${id}">${t('settings.group_' + id)}</h2><span class="t-meta">${t('settings.note_' + id)}</span></header>
+      ${body()}</section>`).join('')}</div>
   </div>`;
   const fields = speechFields.map(id => document.getElementById(id));
   if (fields.every(Boolean) && draftValues.every(v => v !== undefined)
@@ -1022,11 +1018,8 @@ export function render() {
   const extProtocol = document.getElementById('s-ext-protocol');
   if (extProtocol && T.extDraft) extProtocol.value = T.extDraft.protocol;
   if (existing) $('#project-body').replaceWith(existing);
-  for (const d of el().querySelectorAll('details[id]:not(.preferences-group)')) if (open.has(d.id)) d.open = open.get(d.id);
-  const project = $('#settings-project');
-  project.ontoggle = () => { if (project.open) loadProject(); };
-  if (project.open) loadProject();
-  if (onSummary && focusGroup) document.getElementById(focusGroup)?.querySelector('summary')?.focus({ preventScroll: true });
+  for (const d of el().querySelectorAll('details[id]')) if (open.has(d.id)) d.open = open.get(d.id);
+  if (active === 'project') loadProject();
   applyVars(el());
   paintFontField();
   if (!H.auto && !H.autoAsked) { H.autoAsked = true; loadAuto(); }
@@ -1234,16 +1227,15 @@ export const actions = {
   },
   'settings-jump'(b) {
     const d = document.getElementById('settings-' + b.dataset.group);
-    d.open = true;
-    for (const item of el().querySelectorAll('.preferences-nav button')) {
-      if (item.dataset.group === b.dataset.group) item.setAttribute('aria-current', 'location');
-      else item.removeAttribute('aria-current');
-    }
+    showSection(el(), b.dataset.group);
+    // An address that named another section would otherwise win the next redraw.
+    if (parse(location.hash).tab) history.replaceState(null, '', '#/settings');
+    if (b.dataset.group === 'project') loadProject();
     if (b.matches('.page-head button')) {
       const language = d.querySelector('[name=ui_language]:checked');
       if (language) { language.focus(); language.closest('.field').scrollIntoView({ block: 'center' }); return; }
     }
-    d.querySelector('summary').focus({ preventScroll: true });
+    d.querySelector('.preferences-head').focus({ preventScroll: true });
     d.scrollIntoView({ block: 'start' });
   },
   ...engUpdActions,

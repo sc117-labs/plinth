@@ -240,6 +240,14 @@ export function openDlg(el) {
 export const go = (name) => { location.hash = `#/${name}`; };
 
 /** The tab shown now in a view with tabs (the first tab when the address is for another view). */
+/** Settings shows one section at a time: this one, marked in the side list. The others stay in the page, with their unsaved input. */
+export function showSection(view, id) {
+  for (const group of view.querySelectorAll('.preferences-group')) group.hidden = group.id !== `settings-${id}`;
+  for (const item of view.querySelectorAll('.preferences-nav button')) {
+    if (item.dataset.group === id) item.setAttribute('aria-current', 'location');
+    else item.removeAttribute('aria-current');
+  }
+}
 export const tabOf = (view) => { const r = parse(location.hash); return r.view === view ? r.tab : TABS[view][0][0]; };
 /** The tab strip every panel of a view draws under its page head. A tab is a link to #/<view>/<tab>. */
 export const tabBar = (view) => {

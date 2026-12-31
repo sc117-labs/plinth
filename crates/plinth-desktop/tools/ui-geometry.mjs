@@ -19,7 +19,7 @@ const VARIANTS = {
   'zh-narrow': ['zh-CN', 'dark', [640, 760]], 'en-narrow': ['en', 'light', [480, 760]],
   'en-short': ['en', 'light', [1100, 560]], 'zh-short': ['zh-CN', 'dark', [1100, 560]],
 };
-const PAGES = ['workspace', 'workspace/instances', 'models/downloaded', 'models/find', 'engines', 'prepare', 'prepare/config', 'downloads', 'chat', 'monitor/api', 'monitor/bench', 'monitor/logs', 'settings', 'help/help', 'help/feedback'];
+const PAGES = ['workspace', 'workspace/instances', 'models/downloaded', 'models/find', 'engines', 'prepare', 'prepare/config', 'downloads', 'chat', 'monitor/api', 'monitor/bench', 'monitor/logs', 'settings', 'settings/network', 'settings/remote', 'settings/storage', 'settings/general', 'settings/project', 'help/help', 'help/feedback'];
 
 const hash = async (p, h) => { await p.evaluate((h) => { location.hash = h; }, h); await p.waitForTimeout(700); };
 const click = async (p, sel) => { await p.locator(sel).filter({ visible: true }).first().click({ timeout: 3000 }); await p.waitForTimeout(600); };
@@ -44,7 +44,7 @@ const DIALOGS = {
   guide: async (p) => { await hash(p, '#/engines'); await click(p, '#guide-open'); },
   'custom-engine': async (p) => { await hash(p, '#/engines'); await click(p, 'details.eng-dev > summary'); await click(p, '[data-action=custom-engine-open]'); },
   'engine-install': async (p) => { await hash(p, '#/engines'); await click(p, '[data-action=eng-install]'); },
-  byok: async (p) => { await hash(p, '#/settings'); await click(p, '[data-action=byok-open]'); },
+  byok: async (p) => { await hash(p, '#/settings'); await click(p, '[data-group=network]'); await click(p, '[data-action=byok-open]'); },
   onboarding: async (p) => { await p.evaluate(() => window.__plinth.onboarding.open(0, true)); await p.waitForTimeout(900); },
   'instance-log': async (p) => { await hash(p, '#/instances'); await click(p, '[data-action=ins-logs]'); },
   'download-detail': async (p) => { await hash(p, '#/downloads'); await click(p, '[data-view=downloads] summary, [data-view=downloads] [data-action*=detail]'); },
@@ -92,7 +92,7 @@ function measure() {
   };
   // Not buttons by design: form fields, navigation (rail and tabs show where you are), rows of a list or a menu that are
   // picked as a whole, and links inside a sentence.
-  const EXEMPT = 'input, select, textarea, .rail-item, .view-tabs .tab, .chat-menu-item, .chat-row-main, .doc-row, .assistant-open, .assistant-pick, .cover-choice, .chat-model, .seg label, .check, label.switch, .switch, .md-link, .preferences-group > summary, .settings-nav button, .acc-head, .chat-pi-full-default-opt, #status-pill, .chat-tools-row label';
+  const EXEMPT = 'input, select, textarea, .rail-item, .view-tabs .tab, .chat-menu-item, .chat-row-main, .doc-row, .assistant-open, .assistant-pick, .cover-choice, .chat-model, .seg label, .check, label.switch, .switch, .md-link, .settings-nav button, .acc-head, .chat-pi-full-default-opt, #status-pill, .chat-tools-row label';
   for (const el of clickables) {
     if (el.matches(EXEMPT) || inText(el) || el.closest('.chat-menu-item, .seg')) continue;
     // a row or card that is one big button may carry its frame on the box around it

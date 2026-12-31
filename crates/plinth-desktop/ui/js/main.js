@@ -311,6 +311,7 @@ export const ACTIONS = {
   'open-onboarding'() { onboarding.open(0, true); },
   'resume-onboarding'() { onboarding.open(S.settings?.onboarding?.step || 0, false); },
   'open-settings'() { go('settings'); },
+  'open-port'() { go('settings/network'); },
   'open-github-token'() {
     const open = (tries = 0) => {
       if (settings.openGithubToken()) return;
