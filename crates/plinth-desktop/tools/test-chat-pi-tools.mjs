@@ -48,6 +48,7 @@ beforeEach(async () => {
   await settle();
 });
 
+const panel = () => $('#chat-part-pi-panel');
 const part = () => $('#chat-part-pi');
 const savedSettings = () => h.calls('chats_set_settings').at(-1);
 const installed = () => { fake.piInstalled = true; };
@@ -81,8 +82,8 @@ test('Pi tools can be turned off for one conversation (pure chat) and on again, 
   const c = await readyPi();
   let box = $('#chat-pi-tools');
   assert.equal(box.checked, true, 'tools are on by default');
-  assert.match(part().textContent, /Read and ls inside the working folder/i);
-  assert.match(part().textContent, /Write and edit ask every time/i);
+  assert.match(panel().textContent, /Files and commands/i);
+  assert.match(panel().textContent, /each write and command asks/i);
 
   await togglePiTools(false);
   assert.equal(savedSettings().settings.mode, 'pi');
@@ -90,14 +91,13 @@ test('Pi tools can be turned off for one conversation (pure chat) and on again, 
   assert.equal(savedSettings().settings.pi_tools, false);
   assert.equal(fake.conversations.get(c.id).settings.pi_tools, false);
   assert.equal($('#chat-pi-tools').checked, false);
-  assert.match(part().textContent, /Off: file tools and commands are off/i);
-  assert.match(part().textContent, /web search follows its own Tools menu switch/i);
-  assert.match(part().textContent, /Saved tool records stay/i);
+  assert.match(panel().textContent, /Files and commands are off/i);
+  assert.match(panel().textContent, /web search still follows the Tools menu/i);
 
   await togglePiTools(true);
   assert.equal(savedSettings().settings.pi_tools, true);
   assert.equal($('#chat-pi-tools').checked, true);
-  assert.match(part().textContent, /Read and ls inside the working folder/i);
+  assert.match(panel().textContent, /Files and commands/i);
 
   await beginTurn();
   assert.equal($('#chat-pi-tools').disabled, true, 'the switch is disabled while the conversation is busy');
@@ -114,8 +114,7 @@ test('a template without tool call support explains why Pi runs without tools an
   const box = $('#chat-pi-tools');
   assert.equal(box.disabled, true);
   assert.equal(box.checked, false);
-  assert.match(part().textContent, /chat template does not support tool calls/i);
-  assert.match(part().textContent, /runs without tools/i);
+  assert.match(panel().textContent, /can't use tools/i);
   assert.equal($('#chat-send').getAttribute('aria-disabled'), null, 'sending still works as plain chat');
   tools.setCaps({ model: 'm', tools: { supported: true, why: 'chat_template' } });
   chats.changed();
@@ -143,7 +142,7 @@ test('the existing confirmation dialog asks for an outside read with the full in
     i18n.setLanguage(lang);
     for (const key of ['chats.pi_confirm_boundary', 'chats.pi_tools_on_desc', 'chats.pi_template_no_tools', 'chats.pi_project_files_untrusted', 'chats.pi_tool_remember_note']) {
       const text = i18n.t(key);
-      assert.ok(text && text.length > 10, `${lang} ${key}`);
+      assert.ok(text && text.length > 5, `${lang} ${key}`);
       assert.doesNotMatch(text, /沙箱|安全隔离|sandbox/i, `${lang} ${key} must not claim a sandbox: ${text}`);
     }
   }
@@ -224,20 +223,18 @@ test('a remembered outside read can be revoked from the composer, and a running 
 
 test('loaded project instruction files show paths only and are marked as untrusted, and an event updates them', async () => {
   const c = await readyPi();
-  assert.equal($('#chat-part-pi .chat-pi-context'), null, 'nothing is listed before any files are loaded');
+  assert.equal($('#chat-part-pi-panel .chat-pi-context'), null, 'nothing is listed before any files are loaded');
   fake.conversations.get(c.id).piContextFiles = [`${WS}\\AGENTS.md`, `${WS}\\CLAUDE.md`];
   await chats.load(S.chat);
   await settle();
-  const box = $('#chat-part-pi .chat-pi-context');
+  const box = $('#chat-part-pi-panel .chat-pi-context');
   assert.ok(box, 'context files are listed in the Pi panel');
-  assert.match(box.textContent, /paths only/i);
-  assert.match(box.textContent, /contents may contain instructions/i);
   assert.match(box.textContent, /untrusted/i);
   assert.ok(box.textContent.includes(`${WS}\\AGENTS.md`));
   assert.ok(box.textContent.includes(`${WS}\\CLAUDE.md`));
   fake.emit('chat://pi-context', { conversation: c.id, files: [`${WS}\\AGENTS.override.md`] });
   await settle();
-  const next = $('#chat-part-pi .chat-pi-context');
+  const next = $('#chat-part-pi-panel .chat-pi-context');
   assert.ok(next.textContent.includes(`${WS}\\AGENTS.override.md`));
   assert.equal(next.textContent.includes(`${WS}\\CLAUDE.md`), false, 'the reported list replaces the old one');
 });
@@ -246,7 +243,7 @@ test('pi_unavailable rechecks the component status so the download entry appears
   const c = await readyPi();
   const before = h.calls('pi_component_status').length;
   assert.ok(before >= 1);
-  assert.match(part().textContent, /is installed/i);
+  assert.match(panel().textContent, /is installed/i);
   fake.piInstalled = false;
   fake.fail.chats_send = { code: 'pi_unavailable', params: {} };
   await h.say('hello');

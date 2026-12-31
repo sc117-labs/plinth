@@ -750,6 +750,7 @@ const parts = (c) => ({
   'chat-part-head': headHtml(c),
   'chat-part-temporary': temporaryHtml(c),
   'chat-part-pi': pi.barHtml(c),
+  'chat-part-pi-panel': pi.panelHtml(c),
   'chat-part-notes': notesHtml(c),
   'chat-part-cloud': cloudHtml(c),
   'chat-part-dest': tools.destHtml(c),
@@ -797,6 +798,7 @@ export function render() {
     <div class="chat-menu chat-assistants" id="chat-assistants" popover role="dialog" tabindex="-1" aria-label="${ta('chats.assistants')}"></div>
     <div class="chat-menu chat-snippets" id="chat-snippets" popover></div>
     <div class="chat-menu chat-tools" id="chat-tools" popover role="dialog" aria-label="${ta('chats.tools_title')}"></div>
+    <div class="chat-menu chat-pi-drawer" id="chat-pi-drawer" popover role="dialog" tabindex="-1" aria-label="${ta('chats.pi_settings')}">${part('pi-panel')}</div>
     <p class="sr" role="status" id="chat-said"></p>`;
   });
   const l = $('#chat-list');

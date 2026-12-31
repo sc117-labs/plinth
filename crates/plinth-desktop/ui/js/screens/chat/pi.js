@@ -94,22 +94,24 @@ function workspaceHtml(c) {
   const defaultPath = !ws && base && c.cid != null ? joinPath(base, 'agent-workspaces', String(c.cid)) : '';
   const name = ws ? (ws.split(/[\\/]/).filter(Boolean).at(-1) || ws) : t('chats.pi_workspace_default_name');
   const shown = ws || defaultPath || t('chats.pi_workspace_default_hint');
-  const title = shown;
   return `<div class="chat-pi-workspace" role="group" aria-label="${ta('chats.pi_workspace')}">
-    <span class="chat-pi-ws-icon" aria-hidden="true">${ico('folder')}</span>
-    <div class="grow">
-      <span class="t-meta">${t('chats.pi_workspace')}</span>
-      <span class="chat-pi-ws-name" title="${esc(title)}">${esc(name)}</span>
-      <code class="mono chat-pi-ws-path" title="${esc(title)}" dir="auto">${esc(shown)}</code>
-    </div>
-    <div class="chips">
-      <button type="button" class="btn btn-outline sm" data-action="pi-workspace-pick"${dis}>${ico('folder', true)}<span>${t('chats.pi_workspace_choose')}</span></button>
-      <button type="button" class="btn btn-ghost sm" data-action="pi-workspace-default"${dis || !ws ? ' disabled' : ''}>${t('chats.pi_workspace_use_default')}</button>
+    <span class="chat-pi-ico" aria-hidden="true">${ico('folder')}</span>
+    <div class="chat-pi-text">
+      <b>${t('chats.pi_workspace')}</b>
+      <span class="chat-pi-ws-name">${esc(name)}</span>
+      <code class="mono chat-pi-ws-path" title="${esc(shown)}" dir="auto">${esc(shown)}</code>
+      <div class="chips">
+        <button type="button" class="btn btn-outline sm" data-action="pi-workspace-pick"${dis}>${t('chats.pi_workspace_choose')}</button>
+        <button type="button" class="btn btn-ghost sm" data-action="pi-workspace-default"${dis || !ws ? ' disabled' : ''}>${t('chats.pi_workspace_use_default')}</button>
+      </div>
     </div>
   </div>`;
 }
 
-/** The mode switch and, in Pi mode, the component panel, working folder, tools switch and loaded project notes. */
+const PERM_ICON = { ask: 'chat', read_only: 'eye', full: 'bolt' };
+
+/** The mode switch and, in Pi mode, the button of the Pi drawer. Only what has to be seen while chatting stays here: a missing
+ *  component with its download, and the notice that old changes can no longer be undone. */
 export function barHtml(c) {
   const mode = modeOf(c);
   const temp = c.temporary;
@@ -118,6 +120,13 @@ export function barHtml(c) {
     const on = mode === value, off = !canEdit || (value === 'pi' && temp);
     return `<label class="chat-mode-opt"><input type="radio" name="chat-mode" data-pi-mode="${value}"${on ? ' checked' : ''}${off ? ' disabled' : ''}><span>${inner}</span></label>`;
   };
+  let state = '';
+  if (mode === 'pi') {
+    const off = !toolsOn(c) || templateNoTools(c);
+    const perm = permissionOf(c);
+    const label = off ? t('chats.pi_tools_off_short') : t(`chats.pi_perm_${perm}`);
+    state = `<button type="button" class="btn btn-pebble sm" id="chat-pi-open" popovertarget="chat-pi-drawer" aria-haspopup="dialog" title="${ta('chats.pi_settings')}">${ico(off ? 'tuning' : PERM_ICON[perm], true)}<span>${esc(label)}</span>${ico('chevron-right', true)}</button>`;
+  }
   const sw = `<div class="chat-pi-bar">
     <div class="chat-pi-mode">
       <span class="lbl">${t('chats.pi_mode_label')}</span>
@@ -125,13 +134,24 @@ export function barHtml(c) {
         ${opt('chat', esc(t('chats.pi_mode_chat')))}
         ${opt('pi', `${esc(t('chats.pi_mode_pi'))}<span class="badge plain sand chat-beta">${esc(t('chats.pi_beta'))}</span>`)}
       </div>
+      ${state}
     </div>
-    <details class="fold-more chat-pi-about"${mode === 'pi' ? ' open' : ''}><summary class="t-meta">${t('chats.pi_about')}</summary><p class="t-meta chat-pi-beta-note">${t('chats.pi_beta_note')}</p></details>
     ${temp ? `<p class="t-meta chat-pi-temp-note" role="note">${t('chats.pi_temporary_reason')}</p>` : ''}
   </div>`;
   if (mode !== 'pi') return sw;
   ensureLoaded();
-  return `${sw}<div class="chat-pi-panel">${componentHtml(c)}${workspaceHtml(c)}${toolsHtml(c)}${evictedHtml(c)}${contextFilesHtml(c)}</div>`;
+  const install = piComponent.status?.installed ? '' : componentHtml(c);
+  return `${sw}${install}${evictedHtml(c)}`;
+}
+
+/** What the drawer holds; empty outside Pi mode. */
+export function panelHtml(c) {
+  if (modeOf(c) !== 'pi') return '';
+  return `<div class="chat-pi-panel">
+    <header class="chat-pi-head"><h2 class="t-card">${t('chats.pi_settings')}</h2>
+      <button type="button" class="icon-btn" popovertarget="chat-pi-drawer" popovertargetaction="hide" aria-label="${ta('common.close')}">${ico('close', true)}</button></header>
+    ${workspaceHtml(c)}${toolsHtml(c)}${contextFilesHtml(c)}${rulesHtml()}${piComponent.status?.installed ? componentHtml(c) : ''}
+  </div>`;
 }
 
 function toolsHtml(c) {
@@ -139,21 +159,23 @@ function toolsHtml(c) {
   const on = toolsOn(c) && !unsupported;
   const dis = editing(c) || unsupported ? ' disabled' : '';
   const perm = permissionOf(c);
-  const desc = unsupported ? t('chats.pi_template_no_tools') : t(!on ? 'chats.pi_tools_off_desc' : perm === 'read_only' ? 'chats.pi_tools_read_only_desc' : perm === 'full' ? 'chats.pi_tools_full_desc' : 'chats.pi_tools_on_desc');
+  const desc = t(unsupported ? 'chats.pi_template_no_tools' : on ? 'chats.pi_tools_on_desc' : 'chats.pi_tools_off_desc');
   const pdis = editing(c) || unsupported || !on ? ' disabled' : '';
-  const opt = (value, label, note) => `<label class="chat-pi-perm-opt${perm === value ? ' on' : ''}"><input type="radio" name="chat-pi-permission" data-pi-permission="${value}"${perm === value ? ' checked' : ''}${pdis}><span class="grow"><b>${label}</b><span class="t-meta">${note}</span></span></label>`;
+  const text = (name, line) => `<span class="chat-pi-text"><b>${name}</b><span class="t-meta">${line}</span></span>`;
+  const tile = (icon) => `<span class="chat-pi-ico" aria-hidden="true">${ico(icon)}</span>`;
+  const opt = (value) => `<label class="chat-pi-perm-opt${perm === value ? ' on' : ''}"><input type="radio" name="chat-pi-permission" data-pi-permission="${value}"${perm === value ? ' checked' : ''}${pdis}>${tile(PERM_ICON[value])}${text(t(`chats.pi_perm_${value}`), `${t(`chats.pi_perm_${value}_desc`)}${value === 'full' ? `<span class="chat-pi-risk">${ico('warning', true)}${t('chats.pi_full_risk')}</span>` : ''}`)}<span class="chat-pi-mark" aria-hidden="true">${ico('check', true)}</span></label>`;
   const fullDefault = S.settings?.pi_full_default === true;
-  return `<div class="chat-pi-tools-row" role="group" aria-label="${ta('chats.pi_tools')}">
-    <input type="checkbox" id="chat-pi-tools"${on ? ' checked' : ''}${dis}>
-    <label for="chat-pi-tools" class="grow"><b>${t('chats.pi_tools')}</b><span class="t-meta">${esc(desc)}</span></label>
-  </div>
+  return `<label class="switch chat-pi-row chat-pi-tools-row"><input type="checkbox" id="chat-pi-tools" aria-label="${ta('chats.pi_tools')}"${on ? ' checked' : ''}${dis}>${tile('terminal')}${text(t('chats.pi_tools'), esc(desc))}<span class="track"></span></label>
   <div class="chat-pi-perm" role="radiogroup" aria-label="${ta('chats.pi_permission')}">
     <span class="t-meta">${t('chats.pi_permission')}</span>
-    ${opt('ask', t('chats.pi_perm_ask'), t('chats.pi_perm_ask_desc'))}
-    ${opt('read_only', t('chats.pi_perm_read_only'), t('chats.pi_perm_read_only_desc'))}
-    ${opt('full', t('chats.pi_perm_full'), t('chats.pi_perm_full_desc'))}
-    <label class="chat-pi-full-default"><input type="checkbox" id="chat-pi-full-default" data-pi-full-default${fullDefault ? ' checked' : ''}${pdis}><span class="grow"><b>${t('chats.pi_full_default')}</b><span class="t-meta">${t('chats.pi_full_default_note')}</span></span></label>
-  </div>`;
+    ${opt('ask')}${opt('read_only')}${opt('full')}
+  </div>
+  <label class="switch chat-pi-row chat-pi-full-default"><input type="checkbox" id="chat-pi-full-default" data-pi-full-default${fullDefault ? ' checked' : ''}${pdis}><span class="chat-pi-text"><b>${t('chats.pi_full_default')}</b></span><span class="track"></span></label>`;
+}
+
+/** The complete rules, behind one entry. */
+function rulesHtml() {
+  return `<details class="fold-more chat-pi-rules"><summary class="t-meta">${t('hub.details')}</summary><ul class="t-meta">${['read', 'ask', 'search', 'full', 'off', 'sandbox'].map((k) => `<li>${t(`chats.pi_rule_${k}`)}</li>`).join('')}</ul></details>`;
 }
 
 function evictedHtml(c) {
@@ -304,6 +326,13 @@ async function savePermission(v, permission) {
 /* ---------- full access warning dialog and new-conversation default ---------- */
 
 let fullDialog = null;
+let drawerWasOpen = false;
+const drawer = () => document.querySelector?.('#chat-pi-drawer');
+function reopenDrawer() {
+  if (!drawerWasOpen) return;
+  drawerWasOpen = false;
+  try { drawer()?.showPopover?.(); } catch { /* already open, or the page is gone */ }
+}
 
 function fullDialogEl() {
   let dlg = document.getElementById?.('dlg-pi-full') ?? document.querySelector?.('#dlg-pi-full');
@@ -344,6 +373,7 @@ function paintFullDialog(v, intent, defaultChecked) {
 function openFullDialog(v, intent) {
   if (!v || v.gone) return;
   fullDialog = { v, intent, busy: false };
+  try { drawerWasOpen = drawer()?.matches?.(':popover-open') === true; } catch { drawerWasOpen = false; }
   paintFullDialog(v, intent, intent === 'default' ? true : S.settings?.pi_full_default === true);
   const dlg = fullDialogEl();
   try { openDlg(dlg); } catch { /* test DOM */ }
@@ -357,6 +387,7 @@ function cancelFullDialog() {
   closeFullDialogEl();
   syncPermissionInputs();
   chats.changed();
+  reopenDrawer();
 }
 
 async function setUiPrefs(patch) {
@@ -386,6 +417,7 @@ async function confirmFullDialog() {
     closeFullDialogEl();
     syncPermissionInputs();
     chats.changed();
+    reopenDrawer();
     return true;
   } finally {
     if (fullDialog) fullDialog.busy = false;
