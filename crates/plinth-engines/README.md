@@ -736,8 +736,10 @@ lock file only after taking its exclusive lock itself, so a held lock is never d
 open (a running engine keeps it open; the desktop also refuses while its own instance runs it), downloads the patch through the
 library's resumable downloader (charged to `PLINTH_MAX_NEW_BYTES`), checks the patch's SHA-256 and the `BPDELTA1` header
 against the pinned old/new hashes, and then applies it in one of two ways. **Safe** (default): the patched file is written
-beside the original, verified, and the original is replaced in one `MoveFileExW` with replace-existing, so a failure leaves the
-original untouched. **In place** (only when a second copy does not fit, the file is not shared, and only when asked for): the
+into a fresh private owned staging folder beside the original, verified, and the original is replaced in one `MoveFileExW` with
+replace-existing, so a failure leaves the original untouched; the legacy predictable `<file>.mtp-new` path is never written,
+deleted or overwritten, and owned abandoned staging folders from an interrupted run are reclaimed with their charges returned by
+the next safe upgrade. **In place** (only when a second copy does not fit, the file is not shared, and only when asked for): the
 whole transaction holds the file with a handle that on Windows shares nothing, so no engine can open it while it runs - the
 in-use check is the handle, not a window before a later open. The link count is read from that held handle (not from the path)
 right before the journal is written and again just before the first byte goes into the model, so a file that became a hard link
