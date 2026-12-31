@@ -45,6 +45,10 @@ pub const SCHEMA_VERSION: u32 = 1;
 pub const MAIN_FEED: &str = "strata-feed.json";
 pub const LINUX_ARM64_FEED: &str = "strata-feed-linux-aarch64.json";
 
+/// Compiled-in floor from the verified v0.2.47 feed (sequence 173). A fresh or corrupt watermark
+/// cannot make Plinth accept an older feed.
+pub const MIN_SEQUENCE: u64 = 173;
+
 /// The cache file in `<library>/cache/engines/` holding the accepted sequence per feed file.
 const TRUST_FILE: &str = "strata-feed-trust.json";
 
@@ -142,6 +146,7 @@ pub struct TrustedPublisherFeed {
     sequence: u64,
     generated_at: Option<String>,
     expires_at: Option<String>,
+    expires_secs: Option<i64>,
     raw: Vec<u8>,
     signature: String,
     via: Option<String>,
@@ -211,10 +216,53 @@ impl TrustedPublisherFeed {
         self.matches(&asset.source.name, asset.source.size, &asset.source.sha256)
     }
 
+    /// Freshness check for a feed authorizing a *new* installation (not a reopen).
+    ///
+    /// Re-reads the persisted per-feed watermark under a library-wide lock, applies the compiled-in
+    /// minimum sequence, and checks `expires_at` against the current clock. Reopening an installed
+    /// package deliberately does not call this.
+    pub fn check_new_install(
+        &self,
+        feed_file: &str,
+        library: &Library,
+    ) -> Result<(), Problem> {
+        self.check_new_install_at(feed_file, library, now_secs())
+    }
+
+    /// [`Self::check_new_install`] with an injected clock for tests.
+    pub fn check_new_install_at(
+        &self,
+        feed_file: &str,
+        library: &Library,
+        now: i64,
+    ) -> Result<(), Problem> {
+        let cache = library.root().join("cache").join("engines").join(TRUST_FILE);
+        let _lock = open_cache_lock(&cache)?;
+        let state = read_state_file(&cache);
+        let accepted = state
+            .feeds
+            .get(feed_file)
+            .copied()
+            .unwrap_or(0)
+            .max(MIN_SEQUENCE);
+        if self.sequence < accepted {
+            return Err(Problem::Replay {
+                offered: self.sequence,
+                accepted,
+            });
+        }
+        if let (Some(at), Some(secs)) = (&self.expires_at, self.expires_secs) {
+            if secs < now {
+                return Err(Problem::Expired { at: at.clone() });
+            }
+        }
+        Ok(())
+    }
+
     /// Re-verify a stored feed and its signature with the keys embedded in Plinth.
     ///
-    /// This is the launch/register/reopen path. Expiry and the live anti-replay watermark are
-    /// deliberately not applied here: a validly signed feed kept with an installed pair still proves
+    /// This is the register/reopen/recheck path. Expiry and the live anti-replay watermark are
+    /// deliberately not applied here: a validly signed feed kept with an installed package still proves
     /// what the package is when Plinth is offline, when the feed has expired, or when a newer feed no
     /// longer lists that version. The signature itself is always checked again.
     pub fn verify_stored(bytes: &[u8], signature: &str) -> Result<Self, Problem> {
@@ -237,6 +285,7 @@ impl TrustedPublisherFeed {
             sequence: parsed.sequence,
             generated_at: parsed.generated_at,
             expires_at: parsed.expires_at,
+            expires_secs: parsed.expires_secs,
             raw: bytes.to_vec(),
             signature: signature.to_string(),
             via: None,
@@ -245,7 +294,7 @@ impl TrustedPublisherFeed {
     }
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct State {
     /// Highest accepted sequence per feed file name (`strata-feed.json`, `strata-feed-linux-aarch64.json`, ...).
     #[serde(default)]
@@ -305,9 +354,7 @@ impl Trust {
 
     fn load(&mut self) {
         let Some(path) = &self.cache else { return };
-        let Ok(bytes) = std::fs::read(path) else { return };
-        let Ok(state) = serde_json::from_slice::<State>(&bytes) else { return };
-        self.state = state;
+        self.state = read_state_file(path);
     }
 
     fn save(&self) {
@@ -346,7 +393,22 @@ impl Trust {
         now: i64,
     ) -> Result<TrustedPublisherFeed, Problem> {
         let parsed = verify_and_parse(bytes, signature, &self.keys)?;
-        let accepted = self.highest(feed_file);
+        // Re-read the persisted state under a library-wide lock so two updater instances sharing a
+        // library cannot regress the watermark; the lock is held through the monotonic update+save.
+        let _lock = match &self.cache {
+            Some(cache) => Some(open_cache_lock(cache)?),
+            None => None,
+        };
+        let mut state = match &self.cache {
+            Some(cache) => read_state_file(cache),
+            None => self.state.clone(),
+        };
+        let accepted = state
+            .feeds
+            .get(feed_file)
+            .copied()
+            .unwrap_or(0)
+            .max(MIN_SEQUENCE);
         if parsed.sequence < accepted {
             return Err(Problem::Replay {
                 offered: parsed.sequence,
@@ -358,13 +420,42 @@ impl Trust {
                 return Err(Problem::Expired { at: at.clone() });
             }
         }
-        let previous = self.state.feeds.insert(feed_file.to_string(), parsed.sequence);
+        let previous = state.feeds.insert(feed_file.to_string(), parsed.sequence);
         if previous != Some(parsed.sequence) {
-            self.state.accepted_at = Some(crate::library::utc_iso(std::time::SystemTime::now()));
+            state.accepted_at = Some(crate::library::utc_iso(std::time::SystemTime::now()));
+        }
+        self.state = state;
+        if previous != Some(parsed.sequence) {
             self.save();
         }
         Ok(TrustedPublisherFeed::from_parsed(bytes, signature, parsed))
     }
+}
+
+fn read_state_file(path: &Path) -> State {
+    std::fs::read(path)
+        .ok()
+        .and_then(|bytes| serde_json::from_slice::<State>(&bytes).ok())
+        .unwrap_or_default()
+}
+
+fn open_cache_lock(cache_file: &Path) -> Result<std::fs::File, Problem> {
+    let lock_path = cache_file.with_extension("lock");
+    if let Some(dir) = lock_path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| {
+            Problem::Malformed(format!("the feed trust lock folder cannot be created: {e}"))
+        })?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .map_err(|e| Problem::Malformed(format!("the feed trust lock cannot be opened: {e}")))?;
+    fs4::FileExt::lock(&file)
+        .map_err(|e| Problem::Malformed(format!("the feed trust lock cannot be taken: {e}")))?;
+    Ok(file)
 }
 
 fn now_secs() -> i64 {
@@ -674,10 +765,93 @@ mod tests {
             .unwrap();
         // Another feed file has its own watermark.
         let other = t
-            .accept("strata-feed-linux-aarch64.json", &fixture("test-feed-seq-171.json"), &fixture_text("test-feed-seq-171.json.sig"))
+            .accept("strata-feed-linux-aarch64.json", &fixture("test-feed-seq-174.json"), &fixture_text("test-feed-seq-174.json.sig"))
             .unwrap();
-        assert_eq!(other.sequence(), 171);
+        assert_eq!(other.sequence(), 174);
         assert_eq!(t.highest("strata-feed.json"), 174);
+    }
+
+    #[test]
+    fn the_compiled_minimum_sequence_refuses_older_feeds_even_with_fresh_or_corrupt_watermarks() {
+        let mut fresh = test_trust();
+        let e = fresh
+            .accept("strata-feed.json", &fixture("test-feed-seq-171.json"), &fixture_text("test-feed-seq-171.json.sig"))
+            .unwrap_err();
+        assert_eq!(e, Problem::Replay { offered: 171, accepted: MIN_SEQUENCE });
+        assert_eq!(MIN_SEQUENCE, 173, "the v0.2.47 feed sequence");
+
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache").join("engines");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join(TRUST_FILE), b"{ this is not json").unwrap();
+        let mut t = Trust::with_pinned(&cache);
+        t.keys = test_trust().keys;
+        let e = t
+            .accept("strata-feed.json", &fixture("test-feed-seq-171.json"), &fixture_text("test-feed-seq-171.json.sig"))
+            .unwrap_err();
+        assert_eq!(e, Problem::Replay { offered: 171, accepted: MIN_SEQUENCE });
+        t.accept("strata-feed.json", &fixture("test-feed-seq-174.json"), &fixture_text("test-feed-seq-174.json.sig"))
+            .unwrap();
+        assert_eq!(t.highest("strata-feed.json"), 174);
+    }
+
+    #[test]
+    fn two_trust_instances_sharing_a_library_cannot_lower_the_persisted_watermark() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache").join("engines");
+        let mut older = Trust::with_pinned(&cache);
+        older.keys = test_trust().keys;
+        let mut newer = Trust::with_pinned(&cache);
+        newer.keys = test_trust().keys;
+        // Both start with the same (fresh) watermark. The newer instance advances first...
+        newer
+            .accept("strata-feed.json", &fixture("test-feed-seq-174.json"), &fixture_text("test-feed-seq-174.json.sig"))
+            .unwrap();
+        // ...then the older instance must re-read the persisted value under the lock and refuse 171.
+        let e = older
+            .accept("strata-feed.json", &fixture("test-feed-seq-171.json"), &fixture_text("test-feed-seq-171.json.sig"))
+            .unwrap_err();
+        assert_eq!(e, Problem::Replay { offered: 171, accepted: 174 });
+        let state: serde_json::Value = serde_json::from_slice(&std::fs::read(cache.join(TRUST_FILE)).unwrap()).unwrap();
+        assert_eq!(state["feeds"]["strata-feed.json"], 174);
+    }
+
+    #[test]
+    fn install_freshness_checks_expiry_and_the_persisted_watermark() {
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::new(dir.path());
+        let expired = TrustedPublisherFeed::verify_stored_with_keys(
+            &fixture("test-feed-expired.json"),
+            &fixture_text("test-feed-expired.json.sig"),
+            &[(TEST_KEY_ID, TEST_KEY)],
+        )
+        .unwrap();
+        assert!(matches!(
+            expired.check_new_install("strata-feed.json", &lib),
+            Err(Problem::Expired { .. })
+        ));
+
+        let mut t = Trust::with_pinned(&dir.path().join("cache").join("engines"));
+        t.keys = test_trust().keys;
+        t.accept("strata-feed.json", &fixture("test-feed-seq-174.json"), &fixture_text("test-feed-seq-174.json.sig"))
+            .unwrap();
+        let old = TrustedPublisherFeed::verify_stored_with_keys(
+            &fixture("test-feed-seq-174.json"),
+            &fixture_text("test-feed-seq-174.json.sig"),
+            &[(TEST_KEY_ID, TEST_KEY)],
+        )
+        .unwrap();
+        assert!(old.check_new_install("strata-feed.json", &lib).is_ok());
+        let rejected = TrustedPublisherFeed::verify_stored_with_keys(
+            &fixture("test-feed-seq-171.json"),
+            &fixture_text("test-feed-seq-171.json.sig"),
+            &[(TEST_KEY_ID, TEST_KEY)],
+        )
+        .unwrap();
+        assert_eq!(
+            rejected.check_new_install("strata-feed.json", &lib),
+            Err(Problem::Replay { offered: 171, accepted: 174 })
+        );
     }
 
     #[test]

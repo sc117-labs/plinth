@@ -645,7 +645,11 @@ impl VerifiedPackageHost {
     /// Accept an exact entry in the current verified Plinth manifest OR in a verified
     /// publisher feed. Manifest freshness only constrains the manifest path; a stored feed
     /// keeps launch working offline, after expiry, or after a newer feed drops the version.
-    fn authorize_entry(&self, asset: &Asset) -> Result<EntrySource> {
+    ///
+    /// `require_fresh_feed` is true for new installations: the feed must still be inside its
+    /// expiry window and at or above the library watermark (re-read under its lock) plus the
+    /// compiled-in minimum. Reopening/rechecking an installed package passes false.
+    fn authorize_entry(&self, asset: &Asset, require_fresh_feed: bool) -> Result<EntrySource> {
         let manifest_err = match &self.manifest {
             Some(_) => match self.current_manifest() {
                 Ok(current) => match current.signed_entry(asset) {
@@ -656,16 +660,36 @@ impl VerifiedPackageHost {
             },
             None => None,
         };
-        if self
-            .publisher_feed
-            .as_ref()
-            .is_some_and(|feed| feed.matches_asset(asset))
-        {
-            return Ok(EntrySource::PublisherFeed);
+        let check_feed_fresh = |feed: &TrustedPublisherFeed| -> Result<()> {
+            if require_fresh_feed {
+                feed.check_new_install(
+                    crate::strata::publisher_feed::MAIN_FEED,
+                    &crate::Library::new(self.library.clone()),
+                )
+                .map_err(|problem| {
+                    invalid(format!(
+                        "the Strata publisher feed cannot authorize a new install: {}",
+                        problem.sentence()
+                    ))
+                })?;
+            }
+            Ok(())
+        };
+        if let Some(feed) = &self.publisher_feed {
+            if feed.matches_asset(asset) {
+                check_feed_fresh(feed)?;
+                return Ok(EntrySource::PublisherFeed);
+            }
+            if require_fresh_feed {
+                check_feed_fresh(feed)?;
+            }
         }
         let stored = self.read_stored_feed(&asset.key)?;
         if let Some(feed) = stored {
             if feed.matches_asset(asset) {
+                if require_fresh_feed {
+                    check_feed_fresh(&feed)?;
+                }
                 return Ok(EntrySource::PublisherFeed);
             }
             if manifest_err.is_none() {
@@ -771,11 +795,11 @@ enum EntrySource {
 
 impl PackageHost for VerifiedPackageHost {
     fn authorize_source(&self, asset: &Asset) -> Result<()> {
-        self.authorize_entry(asset).map(|_| ())
+        self.authorize_entry(asset, true).map(|_| ())
     }
 
     fn authorize_release(&self, asset: &Asset, staged: &Candidate) -> Result<()> {
-        self.authorize_entry(asset)?;
+        self.authorize_entry(asset, true)?;
         require(asset.key == *staged.key(), "release and candidate differ")?;
         plain_path(staged.root())?;
         verify_files(staged.root(), staged.files())?;
@@ -801,7 +825,7 @@ impl PackageHost for VerifiedPackageHost {
             asset.key == package.key,
             "installed package key differs from its release",
         )?;
-        let source = self.authorize_entry(asset)?;
+        let source = self.authorize_entry(asset, false)?;
         let manifest_sequence = match source {
             EntrySource::Manifest => Some(self.current_manifest()?.sequence),
             EntrySource::PublisherFeed => None,
@@ -1677,7 +1701,12 @@ fn same_verified_release(existing: &Asset, incoming: &Asset) -> bool {
         && existing.archs == incoming.archs
 }
 
-fn check_target(host: &VerifiedPackageHost, asset: &Asset, target: &TargetFile) -> Result<()> {
+fn check_target(
+    host: &VerifiedPackageHost,
+    asset: &Asset,
+    target: &TargetFile,
+    require_fresh_feed: bool,
+) -> Result<()> {
     require(
         target.trust.is_trusted()
             && target.trust != ChecksumTrust::MirrorOnly
@@ -1700,7 +1729,7 @@ fn check_target(host: &VerifiedPackageHost, asset: &Asset, target: &TargetFile) 
             == Some(asset.source.tag.as_str()),
         "download URL differs from the Strata producer",
     )?;
-    host.authorize_entry(asset).map(|_| ())
+    host.authorize_entry(asset, require_fresh_feed).map(|_| ())
 }
 
 fn verify_archive_file(asset: &Asset, archive: &Path) -> Result<()> {
@@ -1976,9 +2005,10 @@ fn existing_verified_package(
     asset: &Asset,
     target: &TargetFile,
 ) -> Result<Option<Installed>> {
-    check_target(host, asset, target)?;
     let destination = store.destination(&asset.key);
-    if !exists(&destination)? {
+    let present = exists(&destination)?;
+    check_target(host, asset, target, !present)?;
+    if !present {
         return Ok(None);
     }
     let existing = store.open(&destination).map_err(|error| {
@@ -1997,7 +2027,7 @@ fn existing_verified_package(
             .is_some_and(|old| same_verified_release(old, asset)),
         "another release already occupies this package destination; refusing to replace it",
     )?;
-    host.authorize_entry(asset)?;
+    host.authorize_entry(asset, false)?;
     Ok(Some(existing))
 }
 
@@ -2121,13 +2151,13 @@ fn install_verified_prepared(
     sink: &dyn Progress,
     budget: Option<Budget>,
 ) -> Result<Installed> {
-    check_target(host, asset, target)?;
+    check_target(host, asset, target, true)?;
 
     // Serialize the record-and-publish step for this exact package key. The
     // existing store also locks its destination, so other writers are covered
     // even when they do not use this installer.
     let _install_lock = install_lock(host.library(), &asset.key)?;
-    host.authorize_entry(asset)?;
+    host.authorize_entry(asset, true)?;
 
     if let Some(existing) = existing_verified_package(host, store, asset, target)? {
         return Ok(existing);

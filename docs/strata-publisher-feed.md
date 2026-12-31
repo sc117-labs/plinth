@@ -53,8 +53,9 @@ verified publisher feed. For Strata the manifest is optional: a verified feed co
 even if the manifest cannot be fetched, is expired, lags the watermark, or does not list the version.
 
 The exact feed bytes and `.sig` are kept beside the package verification record in
-`<library>/.strata-verifications/<key>.feed.json` and `<key>.feed.sig`. Register, reopen and launch recheck read and
-re-verify them with the embedded key, so the pair works offline and after a newer feed drops that version. The
+`<library>/.strata-verifications/<key>.feed.json` and `<key>.feed.sig`. Register, reopen and the locked handoff's recheck
+read and re-verify them with the embedded key, so the pair can be reopened offline and after a newer feed drops that
+version. Ordinary version discovery and launch read the registered pair record and do not re-verify the feed. The
 `VerificationRecord` JSON itself is unchanged (same fields, no unknown fields), so the released v0.2.6's
 `#[serde(deny_unknown_fields)]` record parser still reads a record written by this build; v0.2.6 simply ignores the
 extra `.feed.json` / `.feed.sig` sidecar files and does not crash or delete anything. If an older build ever reads a

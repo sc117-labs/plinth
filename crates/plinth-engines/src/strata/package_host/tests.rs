@@ -3779,12 +3779,12 @@ impl TestFeedSigner {
     }
 }
 
-fn install_from_publisher_feed(
+fn install_from_publisher_feed_result(
     library: &Path,
     package: &SyntheticArchivePackage,
     feed: &TrustedPublisherFeed,
     keys: &'static [(&'static str, &'static str)],
-) -> Installed {
+) -> (Result<Installed>, Arc<ArchiveDownloader>) {
     let downloader = Arc::new(ArchiveDownloader {
         bytes: package.archive.clone(),
         budget: None,
@@ -3793,18 +3793,29 @@ fn install_from_publisher_feed(
     });
     let updater = Updater::new(Library::new(library.to_path_buf()), &[], None)
         .unwrap()
-        .with_downloader(downloader)
+        .with_downloader(downloader.clone())
         .with_test_publisher_feed_keys(keys);
     let mut target = package.target.clone();
     target.trust = ChecksumTrust::PublisherFeed;
-    install_verified_package_with_feed(
+    let result = install_verified_package_with_feed(
         &updater,
         &package.asset,
         &target,
         Some(feed),
         &NoProgress,
-    )
-    .unwrap()
+    );
+    (result, downloader)
+}
+
+fn install_from_publisher_feed(
+    library: &Path,
+    package: &SyntheticArchivePackage,
+    feed: &TrustedPublisherFeed,
+    keys: &'static [(&'static str, &'static str)],
+) -> Installed {
+    install_from_publisher_feed_result(library, package, feed, keys)
+        .0
+        .unwrap()
 }
 
 #[test]
@@ -3815,7 +3826,7 @@ fn verified_feed_installs_packages_and_reopens_offline_without_a_manifest() {
     let library = lib.path();
     let engine = synthetic_archive_package(b"feed engine payload", "0.1.77", "feed-build", "v0.2.30");
     let control = synthetic_control_archive_package(b"feed control payload", "0.1.77", "v0.2.30");
-    let feed = signer.feed(&[&engine.asset, &control.asset], None, 10);
+    let feed = signer.feed(&[&engine.asset, &control.asset], None, 173);
 
     let installed_engine = install_from_publisher_feed(library, &engine, &feed, keys);
     let installed_control = install_from_publisher_feed(library, &control, &feed, keys);
@@ -3864,7 +3875,7 @@ fn verified_feed_installs_packages_and_reopens_offline_without_a_manifest() {
     );
 
     // A newer feed that drops these versions does not invalidate the stored proof.
-    let newer = signer.feed(&[], None, 11);
+    let newer = signer.feed(&[], None, 174);
     let newer_host = VerifiedPackageHost::new_with_sources(library, None, None, Some(&newer))
         .unwrap()
         .with_test_publisher_keys(keys);
@@ -3892,23 +3903,56 @@ fn expired_publisher_feed_blocks_new_acceptance_but_not_reopen_of_installed_pack
     let lib = tempdir().unwrap();
     let library = lib.path();
     let engine = synthetic_archive_package(b"expired feed engine", "0.1.77", "expired-build", "v0.2.30");
-    let expired_feed = signer.feed(&[&engine.asset], Some("2020-01-01T00:00:00Z"), 10);
+    let valid_feed = signer.feed(&[&engine.asset], None, 173);
+    let expired_feed = signer.feed(&[&engine.asset], Some("2020-01-01T00:00:00Z"), 173);
 
-    // The same signed bytes are refused for a new install/acceptance.
+    // The same signed bytes are refused for a new install/acceptance and for a new package install.
     let mut trust = crate::strata::publisher_feed::Trust::with_keys(&[(signer.id, signer.public)]);
     let err = trust
         .accept("strata-feed.json", expired_feed.raw(), expired_feed.signature())
         .unwrap_err();
     assert!(matches!(err, crate::strata::publisher_feed::Problem::Expired { .. }), "{err:?}");
     assert_eq!(trust.highest("strata-feed.json"), 0);
+    let (result, _downloader) = install_from_publisher_feed_result(library, &engine, &expired_feed, keys);
+    assert!(result.unwrap_err().to_string().contains("expired"));
 
-    // A package that was installed from this feed before it expired still reopens offline:
-    // the stored feed is re-verified for its signature and exact entry without applying expiry.
-    let installed = install_from_publisher_feed(library, &engine, &expired_feed, keys);
+    // Install while valid, then replace the stored proof with the now-expired feed: reopening stays
+    // exempt from expiry and still re-verifies the signature and exact entry.
+    let installed = install_from_publisher_feed(library, &engine, &valid_feed, keys);
     let host = VerifiedPackageHost::new_with_sources(library, None, None, None)
         .unwrap()
         .with_test_publisher_keys(keys);
+    fs::write(host.publisher_feed_path(&installed.key), expired_feed.raw()).unwrap();
+    fs::write(host.publisher_feed_signature_path(&installed.key), expired_feed.signature()).unwrap();
     let policy = SignedPackagePolicy::new_optional(None, None, None, &host).unwrap();
     let store = Store::new(library, &policy).unwrap();
     assert_eq!(store.open(&installed.root).unwrap().key, installed.key);
+}
+
+#[test]
+fn install_time_rechecks_expired_feed_and_persisted_watermark() {
+    let signer = TestFeedSigner::new();
+    let keys = signer.keys();
+    let lib = tempdir().unwrap();
+    let library = lib.path();
+    let engine = synthetic_archive_package(b"recheck feed engine", "0.1.77", "recheck-build", "v0.2.30");
+
+    let expired = signer.feed(&[&engine.asset], Some("2020-01-01T00:00:00Z"), 173);
+    let (result, downloader) = install_from_publisher_feed_result(library, &engine, &expired, keys);
+    let err = result.expect_err("expired feed must be refused at install time").to_string();
+    assert!(err.contains("expired"), "{err}");
+    assert_eq!(downloader.calls.load(Ordering::SeqCst), 0, "nothing downloaded for an expired feed");
+
+    let replayed = signer.feed(&[&engine.asset], None, 173);
+    let cache = library.join("cache").join("engines");
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(
+        cache.join("strata-feed-trust.json"),
+        br#"{"feeds":{"strata-feed.json":174}}"#,
+    )
+    .unwrap();
+    let (result, downloader) = install_from_publisher_feed_result(library, &engine, &replayed, keys);
+    let err = result.expect_err("replayed feed must be refused at install time").to_string();
+    assert!(err.contains("already accepted") || err.contains("older feed"), "{err}");
+    assert_eq!(downloader.calls.load(Ordering::SeqCst), 0, "nothing downloaded for a replayed feed");
 }
