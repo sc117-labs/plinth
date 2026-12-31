@@ -1181,6 +1181,7 @@ async fn a_pi_run_asks_through_a_card_and_the_answer_goes_to_pi_once() {
     f.hub.click_task(&id, true, None).await.unwrap();
     wait_until("pi started", || pi.tx.lock().unwrap().is_some() && !f.rec.said.lock().unwrap().is_empty()).await;
     assert_eq!(pi.started.lock().unwrap()[0].1, "write a note");
+    assert_eq!(f.rec.cards("agent_task")[0]["cloud"], false, "Pi runs on a model of this PC: nothing leaves it");
     assert!(f.rec.said_all().contains("发给 Pi"), "the model hears that it was sent");
     pi.delta("Let me write it. ");
     pi.call(3, "awaiting", write_call("note.txt"));
@@ -1517,4 +1518,100 @@ async fn real_connect_command() {
     let me = last["status"]["agents"].as_array().unwrap().iter().find(|a| a["id"] == which.as_str()).unwrap().clone();
     assert_eq!(me["connected"], true);
     assert_eq!(me["ready"], true);
+}
+
+/// Pi on the real Live engine of this workstation: starts the engine (and a voice session) through `live::start`, installs Pi's
+/// pinned component, then runs one task through the bridge (tool call, card, click) and prints everything.
+///   PLINTH_LIVE_ENGINE_DIR=...\trial-v2\engine PLINTH_LIVE_MODEL_DIR=...\models_fit PLINTH_REAL_LIB=... \
+///   cargo test -p plinth-desktop --lib real::live::agent::tests::real_pi_on_the_live_engine -- --ignored --nocapture
+/// `PLINTH_REAL_TASK=write` asks for a new file and allows its approval once.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "starts the real Live engine (GPU) and runs Pi on it"]
+async fn real_pi_on_the_live_engine() {
+    use plinth_engines::{pi_component, Library};
+    if std::env::var_os("PLINTH_LIVE_ENGINE_DIR").is_none() || std::env::var_os("PLINTH_LIVE_MODEL_DIR").is_none() {
+        panic!("set PLINTH_LIVE_ENGINE_DIR and PLINTH_LIVE_MODEL_DIR");
+    }
+    let lib = std::env::var_os("PLINTH_REAL_LIB").map(PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("plinth-live-agent-real-lib"));
+    std::fs::create_dir_all(&lib).unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(data.path()));
+    app.settings.lock().unwrap().active_library = Some(lib.clone());
+    let handle = tauri::Builder::default().any_thread().manage(app.clone()).build(tauri::generate_context!()).expect("isolated Tauri handle").handle().clone();
+    let work = tempfile::tempdir().unwrap();
+    std::fs::write(work.path().join("hello.txt"), "The sky is blue and the grass is green.\n").unwrap();
+    super::set_folder(&app, Some(&work.path().display().to_string())).unwrap();
+    println!("REAL folder {}", work.path().display());
+
+    let l2 = lib.clone();
+    let st = tokio::task::spawn_blocking(move || pi_component::install(&Library::new(l2), &plinth_engines::NoProgress, &plinth_engines::pi_component::InstallOptions::default())).await.unwrap().expect("install Pi");
+    println!("REAL pi component {} installed={}", st.pinned_version, st.installed);
+
+    let t0 = std::time::Instant::now();
+    crate::real::live::start(&app, &handle, "audio", &json!({})).await.expect("the real Live engine starts");
+    println!("REAL live engine started in {:.1}s", t0.elapsed().as_secs_f32());
+    super::bind(&app, &handle);
+
+    let infos = super::infos(&app).await;
+    let pi = infos.iter().find(|i| i.id == "pi").unwrap();
+    println!("REAL pi readiness: ready={} connected={} version={:?} note={:?} code={:?}", pi.ready, pi.connected, pi.version, pi.note, pi.note_code);
+    let model = super::pi::choose_model(&app).await.expect("a model for Pi");
+    println!("REAL pi model: live={} name={} target={:?}", model.live, model.name, model.target);
+    assert!(model.live, "Pi runs on the Live engine's own model");
+    assert!(pi.ready);
+
+    let write = std::env::var("PLINTH_REAL_TASK").as_deref() == Ok("write");
+    let task = if write {
+        "Create a new file named note.txt in the current folder containing exactly the text: hello from plinth. Do nothing else."
+    } else {
+        "Read the file hello.txt in the current folder and tell me in one short sentence what it says. Do not change anything."
+    };
+    let (ok, res) = super::tool::run_tool(&app, "agent_task", Some(&json!({ "agent": "pi", "task": task }))).await;
+    println!("REAL agent_task -> ok={ok} {res}");
+    assert_eq!(res["status"], "waiting_for_click");
+    let card = app.live.agent.pending_cards().pop().expect("the task card");
+    println!("REAL card: {card}");
+    assert_eq!(card["kind"], "agent_task");
+    let t0 = std::time::Instant::now();
+    let clicked = super::try_confirm(&app, &handle, card["id"].as_str().unwrap(), true, None).await.unwrap().unwrap();
+    println!("REAL click -> {clicked}");
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(420);
+    let mut answered = std::collections::HashSet::new();
+    loop {
+        for c in app.live.agent.pending_cards() {
+            let id = c["id"].as_str().unwrap().to_string();
+            if c["kind"] == "agent_permission" && answered.insert(id.clone()) {
+                println!("REAL permission card: {c}");
+                println!("REAL clicking {}", if write { "allow once" } else { "reject once" });
+                super::try_confirm(&app, &handle, &id, write, None).await.unwrap().unwrap();
+            }
+        }
+        if app.live.agent.current_run().is_some_and(|r| !r.active()) {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "Pi did not finish in 7 minutes");
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    let status = app.live.agent.current_status();
+    println!("REAL finished in {:.1}s: {status}", t0.elapsed().as_secs_f32());
+    println!("REAL recap: {:?}", app.live.agent.recap());
+
+    // the run is an ordinary conversation of the chat page
+    for c in crate::real::chats::live_pi::describe_recent(&app, 5).await {
+        let msgs = c["messages"].as_array().cloned().unwrap_or_default();
+        println!("REAL chat page conversation: {} | settings {} | target {}", c["conversation"]["title"], c["conversation"]["settings"], c["conversation"]["target"]);
+        for m in msgs {
+            println!("REAL   {}: {} | tools {}", m["role"], m["content"], m["tools"]);
+        }
+    }
+    let files: Vec<_> = std::fs::read_dir(work.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().to_string()).collect();
+    println!("REAL files afterwards: {files:?}");
+    assert_eq!(std::fs::read_to_string(work.path().join("hello.txt")).unwrap(), "The sky is blue and the grass is green.\n");
+    if write {
+        println!("REAL note.txt = {:?}", std::fs::read_to_string(work.path().join("note.txt")).ok());
+    }
+    crate::real::live::stop(&app, &handle).await;
+    app.chats.close(crate::real::chats::Leaving::Quit).await;
+    assert_eq!(status["state"], "done", "{status}");
 }

@@ -663,6 +663,20 @@ pub(crate) mod live_pi {
         app.chats.decide(ConversationId(conversation), request, seq, allow, false)
     }
 
+    /// The saved conversations as the chat page opens them (newest first), for evidence of what a run left there.
+    #[cfg(test)]
+    pub async fn describe_recent(app: &Arc<App>, limit: usize) -> Vec<Value> {
+        let Ok(store) = app.chats.saved().await else { return Vec::new() };
+        let rows = on(&store, move |s| s.list(None, limit)).await.unwrap_or_default();
+        let mut out = Vec::new();
+        for c in rows {
+            if let Ok(v) = cmds::get(app, c.id).await {
+                out.push(v);
+            }
+        }
+        out
+    }
+
     /// The target of a model that runs (the Live engine as an instance included) as a conversation remembers it.
     pub fn local_target(inst: &super::super::state::Instance) -> Target {
         turn::local_target(inst)

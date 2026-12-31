@@ -1461,7 +1461,8 @@ pub fn task_card(id: &str, req: &TaskRequest) -> Value {
         "agent": { "id": req.agent.id, "name": req.agent.name },
         "task": req.task,
         "folder": req.folder.display().to_string(),
-        "cloud": true,
+        // the agents are cloud services; Pi runs on a model on this PC, so nothing leaves it
+        "cloud": req.pi.is_none(),
     })
 }
 

@@ -96,7 +96,9 @@ pub(crate) async fn open_live(app: &Arc<App>, inst: &Instance, body: &Value, han
 pub struct Model {
     pub target: Target,
     /// The Live engine's own o5.5 (otherwise a local model of Plinth).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub live: bool,
+    #[cfg_attr(not(test), allow(dead_code))]
     pub name: String,
 }
 

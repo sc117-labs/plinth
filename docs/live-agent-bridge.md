@@ -59,6 +59,17 @@ Every pin is an exact URL, size and SHA-256 for the archive and for the launcher
 again before unpacking, and again (launcher hash) right before every launch. The version is part of the pin;
 nothing resolves "latest" and `npx` is never run.
 
+## Pi (the second backend)
+
+`pi` is Plinth's own Pi agent (the Chat page's Pi mode), driven through the same tools, cards, events and rules.
+
+* **Model:** the Live engine's own loaded o5.5 through `POST /v1/chat/completions` on the port Live already uses (the engine build that serves it; probed once per engine process with a one-token request that carries a tool, so a build without the endpoint or without tool support is not used); otherwise the running local model (context at least 8192 and a template with tools); otherwise Pi is listed as not ready with the reason (`note_code`: `pi_not_installed`, `pi_no_model`, `pi_endpoint_missing`, `pi_context_small`, `pi_tools_unsupported`). Pi never runs as plain chat: on the Live engine its tools are never switched off, and a conversation without tools is refused.
+* **Route:** `chats::turn::route_pi` and `chat::open_live` add the Live engine as a loopback target for Pi turns only (the same-process check is the engine's pid and port; the request carries no Plinth capability and no proxy). Ordinary chat keeps `route` and never reaches the Live engine.
+* **Facade:** `chats::live_pi` (`conversation`, `send`, `cancel`, `decide`) makes or reuses one Pi conversation per agent folder (Pi mode, the folder as workspace, tools on), starts the turn through the same `turn::start` as the chat page, so the run is an ordinary saved conversation there. The conversation is created with `pi_permission: ask` explicitly (`pi_full_default` is not consulted) and read back before every turn; one that was changed to anything else is neither reused nor run.
+* **Approvals:** a call that waits (`chat://tool`, status `awaiting`) becomes an `agent_permission` card (action `edit` / `execute` / `read` / `fetch`, the diff or the command as detail); the click goes through `Chats::decide` once, never with "remember". Silence for 120 s denies the call. A stop, a call that was answered in the chat page, or the end of the turn closes the card. Call end and barge-in leave it open, as for the ACP agents.
+* **Install:** `live_agent_connect({id: "pi"})` installs Pi's pinned component (the Chat page's own, 62 MB).
+* **Cards:** `agent_task` cards of Pi carry `cloud: false`: the model runs on this PC.
+
 ## What an agent still runs without asking
 
 Observed on the development PC (Claude Code 2.1.353, Codex 0.179.0, Kiro 3.7.1):
@@ -73,6 +84,8 @@ Observed on the development PC (Claude Code 2.1.353, Codex 0.179.0, Kiro 3.7.1):
   of `config.toml` (here `node_repl` and the bundled plugins start with the session).
 * **Kiro**, `autopilot = off`: writing a file asked twice ("Write File", then "Review changes"). Kiro's own trusted-tool
   list and any "always allow" the user saved in Kiro earlier still apply (not exercised here).
+
+* **Pi** `ask`: `read` and `ls` inside the agent folder run without a card (observed: reading a file asked nothing); a read outside the folder, every write, edit and command, and a web search ask. This is a confirmation gate, not a sandbox: Pi runs with its own isolated home and no user configuration, but a file inside the folder is read without asking, and the project's context files it finds there go into its prompt.
 
 OpenCode's `build` mode allows edits and shell by default, and ACP has no way to read back an inline permission config, so it is
 not offered. Gemini CLI 0.74.1 starts with `--acp` but needs a sign-in before `session/new`, so its modes could not be verified here.
