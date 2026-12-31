@@ -112,15 +112,15 @@ pub async fn status(app: &Arc<App>) -> Value {
     let hw = app.hardware().await;
     // The hybrid engine runs on GPU0 only, so the page names GPU0 (not the card that happens to have the most free memory).
     let hybrid = component["kind"].as_str() == Some("hybrid");
-    let model_bytes = model_status["model_file"].as_str().and_then(|p| std::fs::metadata(p).ok()).map(|m| m.len()).unwrap_or(0);
     let mut defaults = hybrid
         .then(|| engine::plan_params(&hw, &json!({ "gpu_index": 0 })).ok())
         .flatten()
         .unwrap_or_else(|| engine::plan_params(&hw, &json!({})).unwrap_or_else(|e| json!({ "error": e })));
     // the context Auto would pick now, and the choices of the picker
-    let headroom = engine::context_headroom_mib(&hw, model_bytes);
+    let headroom = engine::context_headroom_mib(&hw);
+    let card_total = engine::context_card_total_mib(&hw);
     if defaults.is_object() {
-        defaults["context"] = json!(engine::auto_context(headroom));
+        defaults["context"] = json!(engine::auto_context(headroom, card_total));
         defaults["context_auto"] = json!(true);
         defaults["context_choices"] = json!(engine::CONTEXT_CHOICES);
         defaults["context_headroom_mib"] = json!(headroom);
@@ -637,10 +637,10 @@ pub async fn start_with_options(
     if app.live.gen.load(Ordering::SeqCst) != gen {
         return Err(coded("live_start_cancelled", ""));
     }
-    // Auto context: the longest length that fits the memory free now (a table of estimates in engine.rs); a chosen length is used as it is
-    let model_bytes = std::fs::metadata(&model_path).map(|m| m.len()).unwrap_or(0);
-    let headroom = engine::context_headroom_mib(&hw, model_bytes);
-    let auto_context = engine::context_is_auto(overrides).then(|| engine::auto_context(headroom));
+    // Auto context: the longest length that fits the VRAM free now (a table of estimates in engine.rs); a chosen length is used as it is
+    let headroom = engine::context_headroom_mib(&hw);
+    let card_total = engine::context_card_total_mib(&hw);
+    let auto_context = engine::context_is_auto(overrides).then(|| engine::auto_context(headroom, card_total));
     let mut with_context = checked.clone();
     if let Some(c) = auto_context {
         if !with_context.is_object() {

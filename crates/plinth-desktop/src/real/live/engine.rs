@@ -105,35 +105,67 @@ pub const CONTEXT_HEAVY: u64 = 98_304;
 
 /// The context lengths of the picker (Auto and these). 262144 is what the model was trained for.
 pub const CONTEXT_CHOICES: &[u32] = &[16_384, 32_768, 65_536, 131_072, 262_144];
-/// What a context length costs, as estimates from the engine report: about 20 KB of KV rows per token and 63 MiB of fixed state. This
-/// is the one place to put measured figures. A length is shown as fitting while its memory is at most `AUTO_SHARE_PERCENT` of what is free.
+/// What a context length costs in VRAM, from the engine source and measured on the hybrid stack: PolyStrata keeps its attention
+/// state in video memory — 10 full-attention layers x 2(K,V) x 2 kv_heads x 256 head_dim x 2 B = 20 KiB per token — plus the
+/// fixed GDN recurrent state (65,863,680 B ≈ 63 MiB). A 32K to 256K start differed by 4,474 MiB of VRAM. llama-omni-server
+/// loads only the vocabulary in hybrid mode (`vocab_only` in `omni.cpp`), so `-c` allocates no KV cache there. This is the one
+/// place to put measured figures.
 pub const CONTEXT_FIXED_MIB: u64 = 63;
 pub const CONTEXT_BYTES_PER_TOKEN: u64 = 20 * 1024;
+/// The share of the card's free VRAM room the context may take; the rest stays for the towers, the dense weights and the expert
+/// cache that every 1 s unit reads (1.5 GiB more expert VRAM measured 437 → 368 ms p50 on the 15.5 GiB tier).
 pub const CONTEXT_AUTO_SHARE_PERCENT: u64 = 25;
-/// Memory kept free for the system and the engine's own buffers when the room for the context is worked out.
-pub const CONTEXT_RESERVE_MIB: u64 = 2048;
+/// VRAM kept outside the context when the room is worked out: the towers, the PolyStrata runtime buffers and the safety reserve,
+/// the same figures the hybrid launch budget subtracts (`hybrid.rs`). System RAM is never added: the cache lives in video memory.
+pub const CONTEXT_VRAM_RESERVE_MIB: u64 =
+    super::hybrid::TOWER_RESERVE_MIB as u64 + super::hybrid::POLY_EXTRA_MIB as u64 + super::hybrid::SAFETY_MIB as u64;
+/// Until measured latency numbers say how much VRAM the context may take from the expert cache on each card, Auto never chooses
+/// above these ceilings: (largest card total VRAM in MiB, longest choice). Every row is data, not a special case.
+pub const CONTEXT_AUTO_CEILINGS: &[(u64, u32)] = &[
+    (8 * 1024, 16_384),
+    (12 * 1024, 32_768),
+    (16 * 1024, 65_536),
+    (24 * 1024, 131_072),
+    (u64::MAX, 262_144),
+];
 
 /// The memory (MiB) a context length takes.
 pub fn context_cost_mib(tokens: u64) -> u64 {
     CONTEXT_FIXED_MIB + (tokens * CONTEXT_BYTES_PER_TOKEN).div_ceil(1024 * 1024)
 }
 
-/// What is left for the context: free video memory of the first card plus free RAM, less the model and a reserve. `None` when neither
-/// is known.
-pub fn context_headroom_mib(hw: &HardwareProfile, model_bytes: u64) -> Option<u64> {
-    let gpu = hw.gpus.iter().find(|g| !g.virtual_display).and_then(|g| g.vram_free_mib);
-    let ram = hw.memory.as_ref().map(|m| m.free_bytes / (1024 * 1024));
-    if gpu.is_none() && ram.is_none() {
-        return None;
-    }
-    Some((gpu.unwrap_or(0) + ram.unwrap_or(0)).saturating_sub(model_bytes / (1024 * 1024) + CONTEXT_RESERVE_MIB))
+/// The first real card: the one Live runs on (GPU0 for the hybrid stack).
+fn live_card(hw: &HardwareProfile) -> Option<&plinth_runtime::hardware::GpuInfo> {
+    hw.gpus.iter().find(|g| !g.virtual_display)
 }
 
-/// Auto: the longest choice whose memory is within the share of the room; the shortest choice when there is little room (a start is never
-/// refused for it); the default when the room is not known.
-pub fn auto_context(headroom_mib: Option<u64>) -> u32 {
-    let Some(room) = headroom_mib else { return CONTEXT_SIZE };
-    CONTEXT_CHOICES.iter().rev().copied().find(|c| context_cost_mib(*c as u64) <= room * CONTEXT_AUTO_SHARE_PERCENT / 100).unwrap_or(CONTEXT_CHOICES[0])
+/// The card's total VRAM (MiB), when the probe read it.
+pub fn context_card_total_mib(hw: &HardwareProfile) -> Option<u64> {
+    live_card(hw).and_then(|g| g.vram_total_mib)
+}
+
+/// The memory (MiB) Auto lets a context use: `CONTEXT_AUTO_SHARE_PERCENT` of the first card's free VRAM less the stack's VRAM
+/// reserve. `None` when the card's free VRAM is unknown; system RAM is never counted because the context cache lives in video memory.
+pub fn context_headroom_mib(hw: &HardwareProfile) -> Option<u64> {
+    let free = live_card(hw).and_then(|g| g.vram_free_mib)?;
+    let room = free.saturating_sub(CONTEXT_VRAM_RESERVE_MIB);
+    Some(room * CONTEXT_AUTO_SHARE_PERCENT / 100)
+}
+
+/// The longest choice Auto allows on a card of this total VRAM (MiB); the trained length when the card is unknown.
+pub fn auto_context_ceiling(card_total_mib: Option<u64>) -> u32 {
+    let Some(total) = card_total_mib else { return CONTEXT_TRAINED as u32 };
+    CONTEXT_AUTO_CEILINGS.iter().find(|(limit, _)| total <= *limit).map(|(_, cap)| *cap).unwrap_or(CONTEXT_TRAINED as u32)
+}
+
+/// Auto: the longest choice whose memory is within the headroom, never above the card's temporary ceiling and never below the
+/// shortest choice; the default when the room is not known (a start is never refused for it).
+pub fn auto_context(headroom_mib: Option<u64>, card_total_mib: Option<u64>) -> u32 {
+    let choice = match headroom_mib {
+        Some(room) => CONTEXT_CHOICES.iter().rev().copied().find(|c| context_cost_mib(*c as u64) <= room).unwrap_or(CONTEXT_CHOICES[0]),
+        None => CONTEXT_SIZE,
+    };
+    choice.min(auto_context_ceiling(card_total_mib))
 }
 
 /// Whether the chosen context asks for Auto: nothing chosen, `"auto"` or 0.
@@ -150,8 +182,8 @@ pub fn context_from(params: &Value) -> u32 {
     params.get("context").and_then(Value::as_u64).filter(|n| (CONTEXT_MIN..=CONTEXT_MAX).contains(n)).map(|n| n as u32).unwrap_or(CONTEXT_SIZE)
 }
 
-/// A warning for a context length that may not fit or may not help; never a refusal. With the room known, "more_memory" means the length
-/// takes more than the room there is; without it, a long length (from `CONTEXT_HEAVY`) is called heavy.
+/// A warning for a context length that may not fit or may not help; never a refusal. With the headroom known, "more_memory" means
+/// the length takes more than the VRAM room kept for the context; without it, a long length (from `CONTEXT_HEAVY`) is called heavy.
 pub fn context_warning(ctx: u64) -> Option<&'static str> {
     context_warning_for(ctx, None)
 }

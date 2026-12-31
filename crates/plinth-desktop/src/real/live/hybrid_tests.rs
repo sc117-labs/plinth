@@ -1269,28 +1269,58 @@ fn the_context_length_is_chosen_and_reaches_both_engines_with_a_warning_never_a_
     assert!(plan_params(&super::hw(vec![]), &json!({ "context": 99_999_999_999u64 })).is_err());
 }
 #[test]
-fn auto_context_follows_the_memory_that_is_free_and_never_refuses() {
-    // the table: 20 KB per token and 63 MiB fixed
+fn auto_context_sizes_from_vram_only_with_a_card_ceiling_and_never_refuses() {
+    // the table: 20 KiB per token and 63 MiB fixed
     assert_eq!(context_cost_mib(32_768), 63 + 640);
     assert_eq!(context_cost_mib(262_144), 63 + 5_120);
     assert!(CONTEXT_CHOICES.windows(2).all(|w| w[0] < w[1]) && CONTEXT_CHOICES.last() == Some(&(CONTEXT_TRAINED as u32)));
-    // no figures: the default; little room: the shortest; a lot of room: the longest
-    assert_eq!(auto_context(None), CONTEXT_SIZE);
-    assert_eq!(auto_context(Some(0)), 16_384);
-    assert_eq!(auto_context(Some(2_000)), 16_384);
-    assert_eq!(auto_context(Some(4_000)), 32_768, "a quarter of 4000 MiB holds 703 MiB");
-    assert_eq!(auto_context(Some(7_000)), 65_536);
-    assert_eq!(auto_context(Some(12_000)), 131_072);
-    assert_eq!(auto_context(Some(30_000)), 262_144);
-    // the room: free video memory of the first card plus free RAM, less the model and the reserve
-    let hw = super::hw(vec![super::gpu("GPU", 20_000, "GPU-0")]);
-    let room = context_headroom_mib(&hw, 18 * 1024 * 1024 * 1024);
-    assert_eq!(room, Some(20_000u64.saturating_sub(18 * 1024 + CONTEXT_RESERVE_MIB)), "no RAM figure in this fixture");
-    assert_eq!(context_headroom_mib(&super::hw(vec![]), 0), None);
+    assert_eq!(CONTEXT_VRAM_RESERVE_MIB, 5471 + 900 + 512);
+    let card = |total_mib: u64, free_mib: u64| {
+        let mut g = super::gpu("GPU", free_mib, "GPU-0");
+        g.vram_total_mib = Some(total_mib);
+        g
+    };
+    // headroom is the Auto share of the first card's free VRAM after the tower/runtime reserve; RAM never enters it
+    let mut hw16 = super::hw(vec![card(16 * 1024, 15 * 1024)]);
+    let expected = (15 * 1024u64 - CONTEXT_VRAM_RESERVE_MIB) * CONTEXT_AUTO_SHARE_PERCENT / 100;
+    assert_eq!(context_headroom_mib(&hw16), Some(expected));
+    hw16.memory = Some(plinth_runtime::hardware::MemoryInfo { total_bytes: 64 << 30, free_bytes: 60 << 30 });
+    assert_eq!(context_headroom_mib(&hw16), Some(expected), "free system RAM is not counted");
+    let mut no_gpu = super::hw(vec![]);
+    no_gpu.memory = Some(plinth_runtime::hardware::MemoryInfo { total_bytes: 64 << 30, free_bytes: 60 << 30 });
+    assert_eq!(context_headroom_mib(&no_gpu), None, "RAM alone is not a context cache");
+    // Auto choices without a card ceiling: longest choice whose cost fits the headroom
+    assert_eq!(auto_context(None, None), CONTEXT_SIZE);
+    assert_eq!(auto_context(Some(0), None), 16_384);
+    assert_eq!(auto_context(Some(383), None), 16_384);
+    assert_eq!(auto_context(Some(703), None), 32_768);
+    assert_eq!(auto_context(Some(2_623), None), 131_072);
+    assert_eq!(auto_context(Some(5_183), None), 262_144);
+    // card ceilings are data: a 16 GB card never goes above 64K even with a huge headroom
+    assert_eq!(auto_context(Some(30_000), Some(8 * 1024)), 16_384);
+    assert_eq!(auto_context(Some(30_000), Some(12 * 1024)), 32_768);
+    assert_eq!(auto_context(Some(30_000), Some(16 * 1024)), 65_536);
+    assert_eq!(auto_context(Some(30_000), Some(24 * 1024)), 131_072);
+    assert_eq!(auto_context(Some(30_000), Some(32 * 1024)), 262_144);
+    assert_eq!(auto_context(Some(30_000), Some(16_384)), 65_536, "a 16 GB card with all VRAM free still caps at 64K");
+    // card sizes with a 1 GiB desktop: 8→16K, 12→32K, 16→64K, 20→128K, 24→128K, 32→256K
+    let picked = |gb: u64| {
+        let total = gb * 1024;
+        let hw = super::hw(vec![card(total, total - 1024)]);
+        auto_context(context_headroom_mib(&hw), context_card_total_mib(&hw))
+    };
+    assert_eq!([8, 12, 16, 20, 24, 32].map(picked), [16_384, 32_768, 65_536, 131_072, 131_072, 262_144]);
+    // the 16 GB card + 32 GB RAM case: Auto is 64K, not 256K; a manual longer length is only warned, never refused
+    let mut hw16_32ram = super::hw(vec![card(16 * 1024, 15 * 1024)]);
+    hw16_32ram.memory = Some(plinth_runtime::hardware::MemoryInfo { total_bytes: 32 << 30, free_bytes: 30 << 30 });
+    assert_eq!(auto_context(context_headroom_mib(&hw16_32ram), context_card_total_mib(&hw16_32ram)), 65_536);
+    assert_eq!(context_warning_for(262_144, context_headroom_mib(&hw16_32ram)), Some("more_memory"));
+    assert_eq!(context_warning_for(65_536, context_headroom_mib(&hw16_32ram)), None);
+    assert!((CONTEXT_MIN..=CONTEXT_MAX).contains(&262_144) && context_from(&json!({ "context": 262_144 })) == 262_144);
     // Auto is asked for by nothing, "auto" or 0; a number is a choice
     assert!(context_is_auto(&json!({})) && context_is_auto(&json!({ "context": "auto" })) && context_is_auto(&json!({ "context": 0 })) && context_is_auto(&Value::Null));
     assert!(!context_is_auto(&json!({ "context": 65536 })));
-    // warnings: only words. Room known: more than the room; unknown: from the heavy length; beyond the trained length either way
+    // warnings: only words. Headroom known: more than the room kept for the context; unknown: from the heavy length; beyond trained either way
     assert_eq!(context_warning_for(131_072, Some(1_000)), Some("more_memory"));
     assert_eq!(context_warning_for(32_768, Some(10_000)), None);
     assert_eq!(context_warning_for(131_072, None), Some("more_memory"));
