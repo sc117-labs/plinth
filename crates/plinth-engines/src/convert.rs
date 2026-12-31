@@ -1334,10 +1334,12 @@ fn publish_work_folder(partial: &Path, final_dir: &Path) -> Result<()> {
 /// A finished folder that is to be checked again becomes the partial folder of the job: its stamp is taken away (it is not a result
 /// until the checks pass again) and the steps of the kept body are marked done. Nothing is converted again.
 fn reopen_as_partial(job: &Job, final_dir: &Path, partial: &Path) -> Result<()> {
-    // Never replace an entry that appeared at the partial name in the meantime.
-    crate::fsretry::rename_no_replace(final_dir, partial).map_err(|e| Error::Io { path: partial.to_path_buf(), source: e.error })?;
+    // Capture what the finished folder originally held before moving it, so a failed setup can
+    // restore exactly the original entries and never delete pre-existing ones.
     let had_steps = std::fs::symlink_metadata(final_dir.join("steps")).is_ok();
     let had_marker = std::fs::symlink_metadata(final_dir.join(WORK_MARKER)).is_ok();
+    // Never replace an entry that appeared at the partial name in the meantime.
+    crate::fsretry::rename_no_replace(final_dir, partial).map_err(|e| Error::Io { path: partial.to_path_buf(), source: e.error })?;
     let restore = |remove_created: bool| {
         if remove_created {
             if !had_steps {
@@ -2244,5 +2246,31 @@ mod tests {
         assert_eq!(std::fs::read(final_dir.join("a.bin")).unwrap(), b"converted body");
         assert!(!final_dir.join(WORK_MARKER).exists(), "internal ownership marker is removed from the published folder");
         assert!(!final_dir.join("steps").exists(), "internal steps folder is removed from the published folder");
+    }
+
+    #[test]
+    fn a_failed_reopen_restores_preexisting_final_entries() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let j = Job {
+            verify: Some(VerifyRule { id: "r2".into(), body: vec![] }),
+            ..job(vec![], vec![])
+        };
+        let final_dir = j.final_dir(&lib).unwrap();
+        std::fs::create_dir_all(&final_dir).unwrap();
+        std::fs::write(final_dir.join("a.bin"), b"pack").unwrap();
+        fingerprint::write_stamp(&final_dir, &j.inputs, &[PathBuf::from("a.bin")]).unwrap();
+        // Entries already in the finished folder that rollback must preserve.
+        let marker = final_dir.join(WORK_MARKER);
+        std::fs::write(&marker, b"not our marker").unwrap();
+        let steps = final_dir.join("steps");
+        std::fs::create_dir(&steps).unwrap();
+        std::fs::write(steps.join("note.txt"), b"user note").unwrap();
+        let err = run(&lib, &j, &NoProgress).unwrap_err();
+        assert!(err.to_string().contains("i/o error") || err.to_string().contains("File exists"), "{err}");
+        assert!(final_dir.is_dir(), "the finished folder is restored");
+        assert_eq!(std::fs::read(&marker).unwrap(), b"not our marker", "pre-existing marker preserved");
+        assert_eq!(std::fs::read(steps.join("note.txt")).unwrap(), b"user note", "pre-existing steps preserved");
+        assert!(!j.partial_dir(&lib).unwrap().exists(), "no partial folder is left after rollback");
     }
 }

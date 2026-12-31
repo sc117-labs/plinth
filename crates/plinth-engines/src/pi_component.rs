@@ -58,6 +58,10 @@ pub const LINUX_X64_EXE_SHA256: &str = "2d007aff676b071f630ec3e4f9aa8a2cff265a28
 
 const LOCK_FILE: &str = "pi-component.lock";
 const LOCK_DIR: &str = ".locks";
+const STAGE_PREFIX: &str = ".plinth-staging-pi-component-";
+const STAGE_OWNER_SUFFIX: &str = ".owner";
+const STAGE_OWNER_TEXT: &[u8] = b"plinth-pi-staging-v1
+";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ArchiveKind {
@@ -473,6 +477,72 @@ fn lock_component(lib: &Library) -> Result<File> {
     Ok(file)
 }
 
+fn stage_owner_path(stage: &Path) -> PathBuf {
+    let mut name = stage.file_name().unwrap_or_default().to_os_string();
+    name.push(STAGE_OWNER_SUFFIX);
+    stage.with_file_name(name)
+}
+
+fn plain_stage_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && !reparse::metadata_is_link(path, &m))
+}
+
+fn stage_owner_is_valid(path: &Path) -> bool {
+    plain_stage_file(path)
+        && fs::symlink_metadata(path).is_ok_and(|m| m.len() == STAGE_OWNER_TEXT.len() as u64)
+        && fs::read(path).is_ok_and(|bytes| bytes == STAGE_OWNER_TEXT)
+}
+
+fn create_stage_owner(stage: &Path) -> Result<PathBuf> {
+    let path = stage_owner_path(stage);
+    let mut file = OpenOptions::new().write(true).create_new(true).open(&path).at(&path)?;
+    let wrote = (|| -> std::io::Result<()> {
+        file.write_all(STAGE_OWNER_TEXT)?;
+        file.sync_all()
+    })();
+    if let Err(source) = wrote {
+        drop(file);
+        let _ = fs::remove_file(&path);
+        return Err(Error::Io { path, source });
+    }
+    Ok(path)
+}
+
+/// Reclaim private Pi staging directories left by an interrupted install. Called under the
+/// component lock, so no other Pi install can be using them. Only plain hidden directories with
+/// our exact prefix and a valid ownership sidecar are removed; user `<target>.partial` entries
+/// and unowned directories with similar names are left untouched.
+fn recover_abandoned_pi_stages(version_dir: &Path) {
+    let Ok(entries) = fs::read_dir(version_dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        if let Some(stage_name) = name.strip_suffix(STAGE_OWNER_SUFFIX) {
+            if !stage_name.starts_with(STAGE_PREFIX) || version_dir.join(stage_name).exists() {
+                continue;
+            }
+            if stage_owner_is_valid(&path) {
+                let _ = fs::remove_file(&path);
+            }
+            continue;
+        }
+        if !name.starts_with(STAGE_PREFIX) {
+            continue;
+        }
+        let is_plain_dir = fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir() && !reparse::metadata_is_link(&path, &m));
+        if !is_plain_dir {
+            continue;
+        }
+        let owner = stage_owner_path(&path);
+        if !stage_owner_is_valid(&owner) {
+            continue;
+        }
+        if refuse_links_in_tree(&path).is_ok() && fs::remove_dir_all(&path).is_ok() {
+            let _ = fs::remove_file(&owner);
+        }
+    }
+}
+
 fn fetch_archive(lib: &Library, pkg: &Package, options: &InstallOptions, sink: &dyn Progress) -> Result<PathBuf> {
     let dest = lib.downloads_dir().join(&pkg.asset_name);
     if reparse::cache_file_kind(&dest) == reparse::CacheFileKind::Protected {
@@ -689,7 +759,11 @@ fn install_package(lib: &Library, pkg: &Package, sink: &dyn Progress, options: &
     // Refuse linked/junction ancestors before reading status, creating anything, downloading or moving.
     check_real_dir_if_exists(&components)?;
     check_real_dir_if_exists(&root)?;
-    check_real_dir_if_exists(&version_dir)?;
+    if check_real_dir_if_exists(&version_dir)? {
+        // Recover only Plinth-owned private stages left by an interrupted install; never touch
+        // user `.partial` paths or unowned entries.
+        recover_abandoned_pi_stages(&version_dir);
+    }
     let target = version_dir.join(pkg.platform);
 
     if healthy(&target, pkg)? {
@@ -713,6 +787,13 @@ fn install_package(lib: &Library, pkg: &Package, sink: &dyn Progress, options: &
     // `<target>.partial` (file or directory) is never reused, overwritten or deleted.
     let stage = StagingDir::new(&version_dir, "pi-component")?;
     let stage_path = stage.path().to_path_buf();
+    let owner_path = match create_stage_owner(&stage_path) {
+        Ok(path) => path,
+        Err(e) => {
+            drop(stage);
+            return Err(e);
+        }
+    };
 
     let result = (|| -> Result<()> {
         let archive = fetch_archive(lib, pkg, options, sink)?;
@@ -742,9 +823,17 @@ fn install_package(lib: &Library, pkg: &Package, sink: &dyn Progress, options: &
     })();
 
     // `stage` stays armed until publication succeeds; on error its drop removes only the private
-    // folder this attempt created.
-    result?;
+    // folder this attempt created. Keep the ownership sidecar if the folder could not be removed,
+    // so a later install can recover it.
+    if let Err(e) = result {
+        drop(stage);
+        if !stage_path.exists() {
+            let _ = fs::remove_file(&owner_path);
+        }
+        return Err(e);
+    }
     stage.disarm();
+    let _ = fs::remove_file(&owner_path);
 
     // A completed install removes its verified archive; a cancelled/failed one keeps it so the next
     // attempt can reuse or resume it.
@@ -1375,6 +1464,45 @@ mod tests {
             .filter(|n| n.contains(".plinth-staging-"))
             .collect();
         assert!(leftovers.is_empty(), "this run's private staging folder must be removed: {leftovers:?}");
+    }
+
+    #[test]
+    fn abandoned_owned_pi_stage_is_reclaimed_on_retry_while_user_paths_stay() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let (_f, pkg) = valid_fixture();
+        let bytes = fs::read(&_f.path).unwrap();
+        let target = target_dir(&lib, &pkg);
+        let version_dir = target.parent().unwrap().to_path_buf();
+        fs::create_dir_all(&version_dir).unwrap();
+        let partial = partial_dir_for(&target);
+        fs::create_dir_all(&partial).unwrap();
+        fs::write(partial.join("user-notes.txt"), b"keep my notes").unwrap();
+        let abandoned = version_dir.join(format!("{STAGE_PREFIX}1-abc-0"));
+        fs::create_dir_all(&abandoned).unwrap();
+        fs::write(abandoned.join("half-extracted.bin"), b"junk").unwrap();
+        let abandoned_owner = stage_owner_path(&abandoned);
+        fs::write(&abandoned_owner, STAGE_OWNER_TEXT).unwrap();
+        let unowned = version_dir.join(format!("{STAGE_PREFIX}unowned"));
+        fs::create_dir_all(&unowned).unwrap();
+        fs::write(unowned.join("note.txt"), b"not ours").unwrap();
+
+        let st = install_package(&lib, &pkg, &crate::NoProgress, &opts(downloader(bytes))).unwrap();
+        assert!(st.installed && st.state == "installed");
+        assert!(!abandoned.exists() && !abandoned_owner.exists(), "owned abandoned stage reclaimed");
+        assert_eq!(fs::read(partial.join("user-notes.txt")).unwrap(), b"keep my notes", "user partial preserved");
+        assert_eq!(fs::read(unowned.join("note.txt")).unwrap(), b"not ours", "unowned similar name preserved");
+
+        // A healthy reinstall also reclaims an owned abandoned stage left after interruption.
+        let abandoned2 = version_dir.join(format!("{STAGE_PREFIX}2-abc-0"));
+        fs::create_dir_all(&abandoned2).unwrap();
+        fs::write(abandoned2.join("junk.bin"), b"junk").unwrap();
+        let owner2 = stage_owner_path(&abandoned2);
+        fs::write(&owner2, STAGE_OWNER_TEXT).unwrap();
+        let st = install_package(&lib, &pkg, &crate::NoProgress, &opts(downloader(Vec::new()))).unwrap();
+        assert!(st.installed);
+        assert!(!abandoned2.exists() && !owner2.exists(), "healthy install reclaims owned abandoned stage");
+        assert_eq!(fs::read(partial.join("user-notes.txt")).unwrap(), b"keep my notes", "user partial still preserved");
     }
 
     #[test]
