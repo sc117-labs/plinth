@@ -5,10 +5,13 @@
 //! file in this order, and no other order:
 //!
 //! 1. the content store (`<library>/store/sha256/…`, [`plinth_core::cas::Cas`]) —
-//!    `has_blob(sha256, size_bytes)` and its blob path. An imported or downloaded file has a blob
-//!    when it lives on this volume; that copy is the identity already, so nothing is read;
-//!    a native Basalt pack uses its registered library hardlink instead of the unnamed blob,
-//!    provided both paths refer to the same physical file;
+//!    `has_blob(sha256, size_bytes)` finds a blob of the recorded size, then its content must be
+//!    verified as this hash: a digest record for the library hardlink (the path download/import/native
+//!    publish recorded) or the blob path answers cheaply when the exact file version is unchanged;
+//!    otherwise the blob is read once and its verified version recorded. A same-size corrupted blob is
+//!    a structural `instance_model_mismatch`, never a content-store hit; a native Basalt pack uses its
+//!    registered library hardlink instead of the unnamed blob, provided both paths refer to the same
+//!    physical file;
 //! 2. otherwise the file `model.library_id` names (`<library>/models/<id>`, or the file an import
 //!    referenced in place), checked against the digest record `<library>/derived/.model-digests.json`
 //!    ([`crate::model_digest`]): a record that fits the file as it is now (same size, same
@@ -42,7 +45,7 @@ use crate::manage::{plain, ManageError};
 /// Where the model's bytes were found for this start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IdentitySource {
-    /// The content store: `has_blob` answered for this hash and size (step 1).
+    /// The content store: its blob of this hash and size was verified as the recorded content (step 1).
     ContentStore,
     /// The library file `model.library_id` locates (steps 2 and 3), checked against the digest
     /// record or the one hashing pass.
@@ -79,16 +82,76 @@ fn mismatch(path: &std::path::Path, expected: &str, found: &str) -> ManageError 
     .with("found", found.to_string())
 }
 
-/// The store's blob for this hash, when it has one of exactly `size_bytes` (step 1). A store whose
-/// index cannot be read is not a reason to refuse a start: step 2 still resolves the library file,
-/// so a broken store only loses its shortcut.
-fn store_blob(library: &Library, sha256: &str, size_bytes: u64) -> Option<PathBuf> {
-    let cas = plinth_core::cas::Cas::open(library.root().join("store")).ok()?;
+/// The store's blob for this hash, when it has one of exactly `size_bytes` (step 1) and its content is
+/// really this hash. A store whose index cannot be read is not a reason to refuse a start: step 2 still
+/// resolves the library file, so a broken store only loses its shortcut. A blob of the right size
+/// whose bytes are different is a structural mismatch, not a content-store hit.
+fn store_blob(library: &Library, model: &ModelRef, sha256: &str, size_bytes: u64) -> StoreResult<Option<PathBuf>> {
+    let Ok(cas) = plinth_core::cas::Cas::open(library.root().join("store")) else { return Ok(None) };
     if !cas.has_blob(sha256, size_bytes) {
-        return None;
+        return Ok(None);
     }
-    let path = cas.blob_path(sha256).ok()?;
-    path.is_file().then_some(path)
+    let Ok(path) = cas.blob_path(sha256) else { return Ok(None) };
+    if !path.is_file() {
+        return Ok(None);
+    }
+    verify_store_blob(library, model, &path, sha256, size_bytes)?;
+    Ok(Some(path))
+}
+
+/// A CAS blob answers without another full read only when a digest record that fits this exact version
+/// (size, modification time, file identity and byte witness) vouches for the content. The record lives
+/// at the library path the download/import/native-pack wrote when that path is a hardlink to the blob
+/// (the normal cache/record contract), or at the blob path for a blob with no such alias. Without a
+/// record (an older blob or one made outside Plinth), or after the file changes, read it once to verify
+/// the recorded hash and remember that verified version. A same-length corruption is a 422
+/// `instance_model_mismatch` with the actual digest, never a hit.
+fn verify_store_blob(library: &Library, model: &ModelRef, path: &std::path::Path, expected: &str, size_bytes: u64) -> StoreResult<()> {
+    let named = crate::manage::resolve_model(library, &model.library_id).ok();
+    let same_named = named.filter(|named| {
+        plinth_runtime::filelock::identity_of(named).ok()
+            .zip(plinth_runtime::filelock::identity_of(path).ok())
+            .is_some_and(|(named, blob)| named == blob)
+    });
+    if let Some(found) = crate::model_digest::known(library, path) {
+        if !found.eq_ignore_ascii_case(expected) {
+            return Err(mismatch(path, expected, &found));
+        }
+        return Ok(());
+    }
+    if let Some(named) = &same_named {
+        if let Some(found) = crate::model_digest::known(library, named) {
+            if !found.eq_ignore_ascii_case(expected) {
+                return Err(mismatch(named, expected, &found));
+            }
+            return Ok(());
+        }
+    }
+    let before = plinth_runtime::digests::stat(path);
+    let (actual, len) = plinth_core::hash::sha256_file(path).map_err(|e| {
+        ManageError::new(
+            500,
+            Code::ModelUnreadable,
+            format!("{} could not be read to compute its SHA-256: {}", path.display(), e),
+        )
+        .with("detail", e.to_string())
+    })?;
+    let after = plinth_runtime::digests::stat(path);
+    if before != after || len != size_bytes {
+        return Err(ManageError::new(
+            500,
+            Code::ModelUnreadable,
+            format!("{} changed while it was being read, so its SHA-256 could not be verified", path.display()),
+        ));
+    }
+    if !actual.eq_ignore_ascii_case(expected) {
+        return Err(mismatch(path, expected, &actual));
+    }
+    if let Some(at) = before {
+        let record_at = same_named.as_deref().unwrap_or(path);
+        let _ = crate::model_digest::record_at(library, record_at, &actual, crate::model_digest::Origin::Local, at);
+    }
+    Ok(())
 }
 
 /// One hashing pass, remembered by path, size and modification time (`model_digest::ensure`).
@@ -109,7 +172,7 @@ fn hash_once(library: &Library, path: &std::path::Path, sink: &dyn Progress) -> 
 /// `sink` receives the progress of the one hashing pass (done once per file, never per start).
 pub fn resolve(library: &Library, model: &ModelRef, sink: &dyn Progress) -> StoreResult<ModelIdentity> {
     if let Some(expected) = model.sha256.as_deref() {
-        if let Some(mut path) = store_blob(library, expected, model.size_bytes) {
+        if let Some(mut path) = store_blob(library, model, expected, model.size_bytes)? {
             // Basalt needs the registered file name, not just the bytes: its native
             // dispatch and adapter both use the .basalt extension. Keep the CAS
             // identity, but use the named library hardlink when it is the very same
@@ -270,6 +333,103 @@ mod tests {
         assert_eq!(e.params["found"], serde_json::json!(sha_of(b"GGUF")), "{e:?}");
         assert!(e.message.contains(&wrong), "the expected digest is shown: {}", e.message);
         assert!(e.message.contains("rev/model.gguf"), "the file is named: {}", e.message);
+    }
+
+    #[test]
+    fn a_same_size_corrupt_store_blob_is_a_structural_block() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let sha = sha_of(b"GGUF");
+        let cas = plinth_core::cas::Cas::open(lib.root().join("store")).unwrap();
+        let blob = cas.blob_path(&sha).unwrap();
+        std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+        // Same length as the recorded model, different bytes: old code treated the length alone as identity.
+        std::fs::write(&blob, b"BAAD").unwrap();
+        let mut index = plinth_core::cas::Index::default();
+        index.blobs.insert(
+            sha.clone(),
+            plinth_core::cas::BlobEntry { size: 4, storage: plinth_core::cas::Storage::Copy, added_unix: 0, manifests: Default::default() },
+        );
+        index.save_atomic(&lib.root().join("store/index.json")).unwrap();
+        let model = definition(Some(sha.clone()));
+        let sink = CountingSink { events: Arc::new(AtomicUsize::new(0)), allow: false };
+        let e = resolve(&lib, &model, &sink).unwrap_err();
+        assert_eq!(e.status, 422, "{e:?}");
+        assert_eq!(e.code, "instance_model_mismatch");
+        assert_eq!(e.params["expected"], serde_json::json!(sha), "{e:?}");
+        assert_eq!(e.params["found"], serde_json::json!(sha_of(b"BAAD")), "{e:?}");
+        assert!(e.message.contains(&sha), "the expected digest is shown: {}", e.message);
+    }
+
+    #[test]
+    fn a_verified_store_blob_still_notices_same_size_corruption_later() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let sha = sha_of(b"GGUF");
+        let cas = plinth_core::cas::Cas::open(lib.root().join("store")).unwrap();
+        let blob = cas.blob_path(&sha).unwrap();
+        std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+        std::fs::write(&blob, b"GGUF").unwrap();
+        let mut index = plinth_core::cas::Index::default();
+        index.blobs.insert(
+            sha.clone(),
+            plinth_core::cas::BlobEntry { size: 4, storage: plinth_core::cas::Storage::Copy, added_unix: 0, manifests: Default::default() },
+        );
+        index.save_atomic(&lib.root().join("store/index.json")).unwrap();
+        let model = definition(Some(sha.clone()));
+        // The first resolution verifies the unrecorded blob once and records its exact version.
+        let first = resolve(&lib, &model, &crate::adapter::NoProgress).expect("the good blob is the identity");
+        assert_eq!(first.source, IdentitySource::ContentStore);
+        assert_eq!(first.path, blob);
+        // A later same-length in-place corruption no longer matches the recorded version; it must be hashed
+        // again and refused, not answered from the old record or from the blob's length.
+        std::fs::write(&blob, b"BAAD").unwrap();
+        let e = resolve(&lib, &model, &crate::adapter::NoProgress).unwrap_err();
+        assert_eq!(e.status, 422, "{e:?}");
+        assert_eq!(e.code, "instance_model_mismatch");
+        assert_eq!(e.params["expected"], serde_json::json!(sha), "{e:?}");
+        assert_eq!(e.params["found"], serde_json::json!(sha_of(b"BAAD")), "{e:?}");
+    }
+
+    #[test]
+    fn a_store_blob_with_a_verified_library_record_answers_without_hashing_and_catches_corruption() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let sha = sha_of(b"GGUF");
+        let cas = plinth_core::cas::Cas::open(lib.root().join("store")).unwrap();
+        let blob = cas.blob_path(&sha).unwrap();
+        std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+        std::fs::write(&blob, b"GGUF").unwrap();
+        let mut index = plinth_core::cas::Index::default();
+        index.blobs.insert(
+            sha.clone(),
+            plinth_core::cas::BlobEntry { size: 4, storage: plinth_core::cas::Storage::Copy, added_unix: 0, manifests: Default::default() },
+        );
+        index.save_atomic(&lib.root().join("store/index.json")).unwrap();
+        // The normal download/import contract: the record is on the library path, and that path is a hardlink to the blob.
+        let named = lib.root().join("models/owner/repo/rev/model.gguf");
+        std::fs::create_dir_all(named.parent().unwrap()).unwrap();
+        std::fs::hard_link(&blob, &named).unwrap();
+        let at = plinth_runtime::digests::stat(&named).unwrap();
+        plinth_runtime::digests::record_at(lib.root(), &named, &sha, plinth_runtime::digests::Origin::Download, at).unwrap();
+        let model = definition(Some(sha.clone()));
+        plinth_core::hash::test_hooks::reset_file_hashes(&blob);
+        let sink = CountingSink { events: Arc::new(AtomicUsize::new(0)), allow: false };
+        let got = resolve(&lib, &model, &sink).expect("the verified library record answers for the blob hardlink");
+        assert_eq!(got.source, IdentitySource::ContentStore);
+        assert_eq!(got.path, blob);
+        assert!(!got.hashed_now);
+        assert_eq!(sink.events.load(Ordering::SeqCst), 0);
+        assert_eq!(plinth_core::hash::test_hooks::file_hashes(&blob), 0, "a recorded model version must not be read again");
+
+        // Same-length corruption invalidates that record; the blob is read once and refused as a mismatch.
+        std::fs::write(&named, b"BAAD").unwrap();
+        plinth_core::hash::test_hooks::reset_file_hashes(&blob);
+        let e = resolve(&lib, &model, &crate::adapter::NoProgress).unwrap_err();
+        assert_eq!(e.code, "instance_model_mismatch");
+        assert_eq!(e.params["expected"], serde_json::json!(sha), "{e:?}");
+        assert_eq!(e.params["found"], serde_json::json!(sha_of(b"BAAD")), "{e:?}");
+        assert_eq!(plinth_core::hash::test_hooks::file_hashes(&blob), 1, "the corrupted version is read and rejected");
     }
 
     #[test]

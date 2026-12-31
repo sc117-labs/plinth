@@ -879,3 +879,123 @@ async fn a_pinned_gguf_download_answers_its_row_and_never_main_or_another_librar
     }
     assert!(library::library_probe(&app, "acme/../twin", Some(SC_C3), Some(SC_MAIN_FILE)).await.is_err());
 }
+
+#[test]
+fn a_same_size_corrupt_native_alias_is_rolled_back_then_repaired_and_reopens_basalt() {
+    plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+    use plinth_core::manifest::{ManifestFile, Role, Variant, VariantTag, MANIFEST_SCHEMA};
+
+    let t = tempfile::tempdir().unwrap();
+    let lib = Library::open(t.path()).unwrap();
+    let ctl = TaskCtl::default();
+    let weights = b"BASALT\0\x02 tiny weights payload".to_vec();
+    let token = b"{\"tokenizer\":\"tiny\"}".to_vec();
+    let sha_w = sha256_bytes(&weights);
+    let sha_t = sha256_bytes(&token);
+    let file = "small.basalt";
+    let dir = model_dir(&lib, "test/basalt", REV, file).unwrap();
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut cas = lib.open_cas().unwrap();
+    let seed_w = t.path().join("weights.good");
+    let seed_t = t.path().join("token.good");
+    std::fs::write(&seed_w, &weights).unwrap();
+    std::fs::write(&seed_t, &token).unwrap();
+    let blob_w = cas
+        .import(&seed_w, &plinth_core::cas::ImportOptions { copy: plinth_core::cas::CopyPolicy::forbid(), expect_sha256: Some(sha_w.clone()), manifest: None })
+        .unwrap()
+        .blob;
+    let blob_t = cas
+        .import(&seed_t, &plinth_core::cas::ImportOptions { copy: plinth_core::cas::CopyPolicy::forbid(), expect_sha256: Some(sha_t.clone()), manifest: None })
+        .unwrap()
+        .blob;
+    let dest_w = dir.join(file);
+    let dest_t = dir.join("token.json");
+    cas.materialize(&sha_w, &dest_w, CopyPolicy::forbid()).unwrap();
+    cas.materialize(&sha_t, &dest_t, CopyPolicy::forbid()).unwrap();
+    let variant = Variant {
+        schema: MANIFEST_SCHEMA,
+        id: format!("test/basalt@{REV}:{file}"),
+        family: "basalt".into(),
+        variant: VariantTag::Custom,
+        name: file.into(),
+        engines: vec!["basalt".into()],
+        files: vec![
+            ManifestFile { path: file.into(), role: Role::Weights, size: weights.len() as u64, sha256: sha_w.clone(), shared: false },
+            ManifestFile { path: "token.json".into(), role: Role::Tokenizer, size: token.len() as u64, sha256: sha_t.clone(), shared: false },
+        ],
+    };
+    variant.save(&dir.join(MANIFEST_FILE)).unwrap();
+    // Record the verified versions as the downloader/commit path does, then corrupt both hardlinked members in place
+    // (same length; the hardlink shares the corrupt inode with the CAS blob).
+    for (path, sha) in [(&dest_w, &sha_w), (&dest_t, &sha_t), (&blob_w, &sha_w), (&blob_t, &sha_t)] {
+        let at = digests::stat(path).unwrap();
+        digests::record_at(t.path(), path, sha, digests::Origin::Download, at).unwrap();
+    }
+    assert!(native_hub_manifest(&dir).is_some());
+    assert_eq!(ready_path(t.path(), "test/basalt", REV, file), Some(dest_w.clone()));
+
+    let mut bad_w = weights.clone();
+    let mut bad_t = token.clone();
+    *bad_w.last_mut().unwrap() ^= 0xff;
+    *bad_t.last_mut().unwrap() ^= 0xff;
+    std::fs::write(&dest_w, &bad_w).unwrap();
+    std::fs::write(&dest_t, &bad_t).unwrap();
+    assert_eq!(std::fs::read(&blob_w).unwrap(), bad_w, "the hardlink shares the corrupted inode");
+    assert_eq!(std::fs::read(&blob_t).unwrap(), bad_t);
+    assert!(native_hub_manifest(&dir).is_none(), "a same-length corrupt pack must not be ready: {dir:?}");
+    assert!(ready_path(t.path(), "test/basalt", REV, file).is_none());
+
+    // Re-download repairs both CAS blobs with new inodes; the old install aliases still point at the corrupt inode.
+    let fresh_w = t.path().join("weights.redownload");
+    let fresh_t = t.path().join("token.redownload");
+    std::fs::write(&fresh_w, &weights).unwrap();
+    std::fs::write(&fresh_t, &token).unwrap();
+    let mut cas = lib.open_cas().unwrap();
+    let opt = || plinth_core::cas::ImportOptions { copy: CopyPolicy::forbid(), expect_sha256: None, manifest: None };
+    let repaired_w = cas.import(&fresh_w, &plinth_core::cas::ImportOptions { expect_sha256: Some(sha_w.clone()), ..opt() }).unwrap();
+    let repaired_t = cas.import(&fresh_t, &plinth_core::cas::ImportOptions { expect_sha256: Some(sha_t.clone()), ..opt() }).unwrap();
+    assert_eq!(repaired_w.placement, Placement::Hardlinked);
+    assert_eq!(repaired_t.placement, Placement::Hardlinked);
+    let old_alias_identity = plinth_runtime::filelock::identity_of(&dest_w).unwrap();
+    assert_ne!(old_alias_identity, plinth_runtime::filelock::identity_of(&repaired_w.blob).unwrap(), "the old alias still points at the old inode");
+    assert_eq!(std::fs::read(&dest_w).unwrap(), bad_w);
+
+    // A failure after the first alias has been replaced must roll that replacement back, keep the obstructing
+    // directory, and leave no repair temp/backup files.
+    std::fs::remove_file(&dest_t).unwrap();
+    std::fs::create_dir(&dest_t).unwrap();
+    let err = repair_set(&cas, &dir, &variant, &ctl).unwrap_err();
+    assert!(err.to_string().contains("is not a regular model file"), "{err}");
+    assert_eq!(plinth_runtime::filelock::identity_of(&dest_w).unwrap(), old_alias_identity, "the previous alias and inode were restored");
+    assert_eq!(std::fs::read(&dest_w).unwrap(), bad_w);
+    assert!(std::fs::symlink_metadata(&dest_t).unwrap().is_dir());
+    let names: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    assert!(names.iter().all(|name| !name.contains("plinth-repair")), "repair left side files behind: {names:?}");
+
+    // Complete the repair: both members become hardlinks to the verified CAS blobs again.
+    std::fs::remove_dir(&dest_t).unwrap();
+    repair_set(&cas, &dir, &variant, &ctl).unwrap();
+    assert_eq!(std::fs::read(&dest_w).unwrap(), weights);
+    assert_eq!(std::fs::read(&dest_t).unwrap(), token);
+    assert_eq!(plinth_runtime::filelock::identity_of(&dest_w).unwrap(), plinth_runtime::filelock::identity_of(&repaired_w.blob).unwrap());
+    assert_eq!(plinth_runtime::filelock::identity_of(&dest_t).unwrap(), plinth_runtime::filelock::identity_of(&repaired_t.blob).unwrap());
+    assert!(native_hub_manifest(&dir).is_some());
+    assert_eq!(ready_path(t.path(), "test/basalt", REV, file), Some(dest_w.clone()));
+
+    // The startup registration contract: a native Basalt asset resolves to its named hardlink, and that file is
+    // still the verified CAS blob's physical file (not a stale alias and not a substitute copy).
+    let engine_lib = plinth_engines::Library::new(t.path());
+    let model = plinth_engines::instances::ModelRef {
+        sha256: Some(sha_w.clone()),
+        library_id: format!("test/basalt/{}/{}", dir.file_name().unwrap().to_string_lossy(), file),
+        name: file.into(),
+        size_bytes: weights.len() as u64,
+        shards: 1,
+    };
+    let got = plinth_engines::instances::resolve_model_identity(&engine_lib, &model, &plinth_engines::NoProgress).unwrap();
+    assert_eq!(got.source, plinth_engines::instances::IdentitySource::ContentStore);
+    assert_eq!(got.path, dest_w);
+    assert_eq!(got.sha256, sha_w);
+    assert_eq!(digests::recorded(t.path(), &dest_w).as_deref(), Some(sha_w.as_str()), "the verified library hardlink is recorded for the next start");
+    assert_eq!(digests::recorded(t.path(), &repaired_w.blob), None, "the downloader/import record contract stays on the library path, not a second blob key");
+}

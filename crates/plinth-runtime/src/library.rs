@@ -47,7 +47,69 @@ pub fn native_hub_manifest(dir: &Path) -> Option<Variant> {
     if weights.next().is_some() || !source_repo.eq_ignore_ascii_case(&format!("{owner}/{repo}")) || source_file != format!("{revision}:{}", file.path) || !dir.file_name()?.to_str()?.ends_with(&digest[..16]) {
         return None;
     }
-    variant.files.iter().all(|f| fs::metadata(dir.join(&f.path)).is_ok_and(|m| m.is_file() && m.len() == f.size)).then_some(variant)
+    let root = native_hub_library_root(dir);
+    let cas = root.as_deref().and_then(native_hub_cas);
+    variant
+        .files
+        .iter()
+        .all(|f| native_hub_member_ok(root.as_deref(), cas.as_ref(), &dir.join(&f.path), f.size, &f.sha256))
+        .then_some(variant)
+}
+
+/// `<root>/models/<owner>/<repo>/<rev>`, so the pack's library root is four levels up.
+fn native_hub_library_root(dir: &Path) -> Option<PathBuf> {
+    let models = dir.parent()?.parent()?.parent()?;
+    if models.file_name() != Some(std::ffi::OsStr::new("models")) {
+        return None;
+    }
+    models.parent().map(Path::to_path_buf)
+}
+
+/// Open the store only when it already exists: inspecting a pack must not create a store.
+fn native_hub_cas(root: &Path) -> Option<Cas> {
+    let store = root.join("store");
+    (store.join("index.json").is_file() || store.join("sha256").is_dir())
+        .then(|| Cas::open(&store).ok())
+        .flatten()
+}
+
+/// A packed member is ready only when it is a regular file of the manifest's size *and* its content is
+/// the manifest's SHA-256. The digest record answers from the version Plinth verified (size, time,
+/// file identity and sample witness); a missing or stale record reads the file once and records it.
+/// When the store has a blob for this hash, the packed member must also be the same physical file
+/// (the hardlink the publisher made); a stale alias after CAS repair is repaired, not reported ready.
+fn native_hub_member_ok(root: Option<&Path>, cas: Option<&Cas>, path: &Path, size: u64, sha256: &str) -> bool {
+    let Ok(meta) = fs::symlink_metadata(path) else { return false };
+    if !meta.is_file() || meta.len() != size {
+        return false;
+    }
+    let recorded = root.and_then(|root| crate::digests::recorded(root, path));
+    match recorded {
+        Some(actual) if !actual.eq_ignore_ascii_case(sha256) => return false,
+        Some(_) => {}
+        None => {
+            let before = crate::digests::stat(path);
+            let Ok((actual, len)) = plinth_core::hash::sha256_file(path) else { return false };
+            if before.is_none() || before != crate::digests::stat(path) || len != size || !actual.eq_ignore_ascii_case(sha256) {
+                return false;
+            }
+            if let (Some(root), Some(at)) = (root, before) {
+                let _ = crate::digests::record_at(root, path, &actual, crate::digests::Origin::Local, at);
+            }
+        }
+    }
+    if let Some(cas) = cas {
+        if cas.entry(sha256).is_some() && cas.has_blob(sha256, size) {
+            let Ok(blob) = cas.blob_path(sha256) else { return false };
+            if blob.is_file()
+                && crate::filelock::identity_of(&blob).ok().zip(crate::filelock::identity_of(path).ok())
+                    .is_none_or(|(blob, packed)| blob != packed)
+            {
+                return false;
+            }
+        }
+    }
+    true
 }
 /// Sidecar next to the manifest for files that were referenced in place (not hardlinked).
 pub const IMPORT_SIDECAR: &str = "plinth.import.json";

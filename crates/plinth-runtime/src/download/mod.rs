@@ -712,7 +712,13 @@ impl Job {
                         if req2.expected_size.is_none_or(|s| s == size) && cas.verify_blob(&hash).is_ok() =>
                     {
                         let dest = if let Some((stage, dest)) = staged {
-                            stage.materialize(&cas, &hash, &dest)?
+                            let dest = stage.materialize(&cas, &hash, &dest)?;
+                            // The staged link is the library path the download would have written; record its
+                            // verified version so a native-pack publish does not hash the blob again.
+                            if let Some(at) = crate::digests::stat(&dest) {
+                                let _ = crate::digests::record_at(lib2.root(), &dest, &hash, crate::digests::Origin::Download, at);
+                            }
+                            dest
                         } else {
                             cas.add_refs(&req2.manifest_id(), [hash.as_str()])?;
                             materialize_into_models(&lib2, &cas, &req2, &hash)?

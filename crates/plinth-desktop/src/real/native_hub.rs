@@ -4,7 +4,7 @@
 mod tests;
 
 use std::{
-    fs, io::{self, Read}, path::{Path, PathBuf}, sync::atomic::Ordering,
+    fs, io::{self, Read}, path::{Path, PathBuf}, sync::atomic::{AtomicU64, Ordering},
 };
 
 use plinth_core::{
@@ -389,7 +389,13 @@ fn commit_set(lib: &Library, stage: &Path, dest: &Path, variant: &Variant, ctl: 
     let mut stamps = Vec::new();
     for f in &variant.files {
         let p = stage.join(&f.path);
-        if !cas.has_blob(&f.sha256, f.size) {
+        let blob = cas.blob_path(&f.sha256)?;
+        let same = plinth_runtime::filelock::identity_of(&blob).ok()
+            .zip(plinth_runtime::filelock::identity_of(&p).ok())
+            .is_some_and(|(blob, stage)| blob == stage);
+        let stage_recorded = digests::recorded(lib.root(), &p).is_some_and(|h| h.eq_ignore_ascii_case(&f.sha256));
+        let blob_ok = cas.has_blob(&f.sha256, f.size) && same && (stage_recorded || cas.verify_blob(&f.sha256).is_ok());
+        if !blob_ok {
             cas.import(&p, &ImportOptions { copy: CopyPolicy::forbid(), expect_sha256: Some(f.sha256.clone()), manifest: None })?;
         }
         stamps.push(digests::stat(&p));
@@ -442,8 +448,73 @@ fn is_link(meta: &fs::Metadata) -> bool {
     meta.file_type().is_symlink()
 }
 
+static REPAIR_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn repair_side_path(dest: &Path, kind: &str) -> PathBuf {
+    let name = dest.file_name().and_then(|n| n.to_str()).unwrap_or("model");
+    loop {
+        let n = REPAIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = dest.with_file_name(format!(".{name}.plinth-repair-{kind}-{}-{n}", std::process::id()));
+        if fs::symlink_metadata(&path).is_err() {
+            return path;
+        }
+    }
+}
+
+/// A regular file that was put back by `repair_set`, kept until the whole repair succeeds so a failure
+/// can restore the exact previous file and inode instead of deleting or silently moving it.
+struct Replaced {
+    dest: PathBuf,
+    backup: PathBuf,
+}
+
+/// Replace an existing, wrong-content (or stale-inode) alias with a hardlink to the verified CAS blob.
+/// The new link is prepared beside the entry and moved into place under the model-file lock protocol;
+/// the old file is kept as a same-directory hardlink backup until the caller commits or rolls back.
+fn replace_alias(cas: &Cas, dest_file: &Path, sha256: &str, ctl: &TaskCtl) -> plinth_runtime::Result<Replaced> {
+    check_cancelled(ctl)?;
+    let old = match plinth_runtime::filelock::maintenance_lock(dest_file) {
+        Ok(lock) => lock,
+        Err(e) => return Err(Error::InvalidRequest(format!("{} could not be replaced safely: {e}", dest_file.display()))),
+    };
+    let tmp = repair_side_path(dest_file, "new");
+    let linked = match cas.materialize(sha256, &tmp, CopyPolicy::forbid()) {
+        Ok(linked) => linked,
+        Err(e) => {
+            drop(old);
+            let _ = fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+    };
+    if linked.placement != Placement::Hardlinked {
+        drop(old);
+        let _ = fs::remove_file(&tmp);
+        return Err(Error::InvalidRequest(format!("{} could not be prepared for replacement", dest_file.display())));
+    }
+    let backup = repair_side_path(dest_file, "old");
+    if let Err(source) = fs::hard_link(dest_file, &backup) {
+        drop(old);
+        let _ = fs::remove_file(&tmp);
+        return Err(Error::Io { path: backup, source });
+    }
+    match plinth_runtime::filelock::replace_locked(dest_file, &tmp, &old) {
+        Ok(new_lock) => {
+            drop(new_lock);
+            drop(old);
+            Ok(Replaced { dest: dest_file.to_path_buf(), backup })
+        }
+        Err(e) => {
+            drop(old);
+            let _ = fs::remove_file(&tmp);
+            let _ = fs::remove_file(&backup);
+            Err(Error::InvalidRequest(format!("{} could not be replaced safely: {e}", dest_file.display())))
+        }
+    }
+}
+
 fn repair_set(cas: &Cas, dest: &Path, variant: &Variant, ctl: &TaskCtl) -> plinth_runtime::Result<()> {
     let mut links = Vec::new();
+    let mut replacements: Vec<Replaced> = Vec::new();
     let mut dirs = Vec::new();
     let result = (|| {
         for f in &variant.files {
@@ -463,15 +534,35 @@ fn repair_set(cas: &Cas, dest: &Path, variant: &Variant, ctl: &TaskCtl) -> plint
             match cas.materialize(&f.sha256, &dest_file, CopyPolicy::forbid()) {
                 Ok(linked) if linked.placement == Placement::Hardlinked => links.push(dest_file),
                 Ok(_) => {}
-                Err(plinth_core::Error::DestinationExists { .. }) if plinth_core::hash::sha256_file(&dest_file)? == (f.sha256.clone(), f.size) => {}
+                Err(plinth_core::Error::DestinationExists { .. }) => {
+                    // A regular file of the right length with other content (or no longer the CAS blob's inode)
+                    // is a corrupt/stale alias: replace it with the verified blob, preserving the old file until
+                    // every member of the set has been repaired.
+                    let regular = fs::symlink_metadata(&dest_file).is_ok_and(|m| m.is_file() && !is_link(&m) && m.len() == f.size);
+                    if !regular {
+                        return Err(Error::InvalidRequest(format!("{} is not a regular model file of the expected size", dest_file.display())));
+                    }
+                    replacements.push(replace_alias(cas, &dest_file, &f.sha256, ctl)?);
+                }
                 Err(e) => return Err(e.into()),
             }
         }
         Ok(())
     })();
     if let Err(e) = result {
-        // Try every rollback step even if Windows holds one of the new entries open.
-        let mut rollback_error = None;
+        // Try every rollback step even if Windows holds one of the new entries open. Restore replaced
+        // members first under the same lock protocol (the old hardlink backup is moved back, not deleted).
+        let mut rollback_error: Option<plinth_runtime::Error> = None;
+        for r in replacements.into_iter().rev() {
+            if let Err(err) = plinth_runtime::filelock::replace_entry(&r.dest, &r.backup).map(|lock| drop(lock)) {
+                if rollback_error.is_none() {
+                    rollback_error = Some(Error::InvalidRequest(format!(
+                        "{} could not be restored after a failed native-pack repair; the previous file is kept at {}: {err}",
+                        r.dest.display(), r.backup.display()
+                    )));
+                }
+            }
+        }
         for path in links.iter().rev() {
             if let Err(err) = io_at(path, fs::remove_file(path)) { rollback_error.get_or_insert(err); }
         }
@@ -479,6 +570,9 @@ fn repair_set(cas: &Cas, dest: &Path, variant: &Variant, ctl: &TaskCtl) -> plint
             if let Err(err) = io_at(path, fs::remove_dir(path)) { rollback_error.get_or_insert(err); }
         }
         return Err(rollback_error.unwrap_or(e));
+    }
+    for r in replacements {
+        let _ = fs::remove_file(&r.backup);
     }
     Ok(())
 }
