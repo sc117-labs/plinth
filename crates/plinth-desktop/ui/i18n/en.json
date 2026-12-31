@@ -4963,7 +4963,7 @@
   "live.context_auto": "Auto",
   "live.context_auto_line": "Auto picked {size}",
   "live.beta_badge": "Beta",
-  "live.requirements": "Windows x64 · NVIDIA RTX 40/50 · 8 GB VRAM min, 16 GB recommended · 16 GB RAM",
+  "live.requirements": "Windows x64 · NVIDIA RTX 40/50 · 8 GB VRAM (16 GB recommended) · 8 GB cards: 16 GB free RAM, 32 GB installed",
   "live.model_other_version": "Another version",
   "live.convs_loading": "Loading conversations…",
   "live.convs_empty": "No earlier conversations yet",

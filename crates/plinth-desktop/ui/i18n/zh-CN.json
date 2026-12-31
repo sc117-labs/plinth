@@ -4963,7 +4963,7 @@
   "live.context_auto": "自动",
   "live.context_auto_line": "自动选了 {size}",
   "live.beta_badge": "测试版",
-  "live.requirements": "Windows x64 · NVIDIA RTX 40/50 · 显存最低 8 GB，建议 16 GB · 内存 16 GB",
+  "live.requirements": "Windows x64 · NVIDIA RTX 40/50 · 显存最低 8 GB（建议 16 GB）· 8 GB 显卡需 16 GB 空闲内存，建议 32 GB",
   "live.model_other_version": "其他版本",
   "live.convs_loading": "正在加载以前的对话…",
   "live.convs_empty": "还没有以前的对话",

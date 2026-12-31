@@ -13,8 +13,9 @@ no cloud service or API key. Chat composer dictation uses the same shared local 
   hybrid stack binds CUDA to GPU0 only (`CUDA_VISIBLE_DEVICES=0`) and reads its free memory with
   `nvidia-smi`; the pure llama.cpp path still picks one card only.
 - **Video memory and RAM**: the FIT tier benchmarks start at **8 GB VRAM** (Q3_K_M, Q4_K_S) and
-  recommend **16 GB** (Q4_K_S); low tiers on a small card also expect about **16 GB of free system
-  RAM**. The hybrid launcher subtracts the tower reserve (3942 MiB for Q8_0 companions, 5471 MiB
+  recommend **16 GB** (Q4_K_S). An 8 GB card runs the low tiers (Q3_K_M, Q4_K_S) with about **16 GB
+  of free system RAM**, so a 16 GB machine is not enough; **32 GB installed** is recommended for
+  8 GB cards. The hybrid launcher subtracts the tower reserve (3942 MiB for Q8_0 companions, 5471 MiB
   for F16) + 900 MiB PolyStrata + 512 MiB safety and requires at least 2400 MiB raw budget, so GPU0
   needs about 7.6 GiB free with Q8 companions (a 16 GB card is the practical target). System RAM is
   never counted for the context KV cache.
@@ -70,7 +71,8 @@ unchanged (single `llama-omni-server` child, same argv, env and health checks).
   and any async hardware/free-memory probe; every later stage checks that generation and exits
   cancelled instead of creating an engine or session after Stop/tray-hide/leave.
   Before spawning, Rust reads **GPU0 free VRAM** (`nvidia-smi --id=0 ... memory.free`) and computes
-  `max_vram = clamp(free - 5471 - 900 - 512, 2400, cap)` (cap default 16384 MiB). If the raw budget
+  `max_vram = clamp(free - tower_reserve - 900 - 512, 2400, cap)` where the tower reserve is
+  3942 MiB for Q8_0 companions or 5471 MiB for F16 (cap default 16384 MiB). If the raw budget
   is below 2400 MiB, start is refused with a readable error and no child is spawned. A manual
   `max_vram_mib` skips reading free VRAM and is recorded as `source=cli`; the budget is logged.
   Only GPU0 is used (`CUDA_VISIBLE_DEVICES=0` + `CUDA_DEVICE_ORDER=PCI_BUS_ID`), never GPU1 or
@@ -109,7 +111,7 @@ unchanged (single `llama-omni-server` child, same argv, env and health checks).
 - Model-tier hints come from the simulated five-tier benchmark (minimum / recommended VRAM): Q3_K_M 8/12 GB,
   Q4_K_S 8/16 GB, Q4_K_M 10/16 GB, Q5_K_M 10/24 GB, Q6_K 12/24 GB. The default tier follows VRAM (Q3_K_M under
   16 GB, Q4_K_S for 16–23 GB, Q5_K_M for 24 GB and more); low tiers on a small card also show that they need
-  about 16 GB of free system RAM. Hints only: every tier can still be downloaded.
+  about 16 GB of free system RAM on a small card (32 GB installed recommended). Hints only: every tier can still be downloaded.
 - The auto VRAM budget's tower reserve is sized for the companions actually present: 5471 MiB for
   F16, 3942 MiB for the Q8_0 set with the lazy TTS patch (measured saving 1529 MiB), so an 8 GB card
   can pass the minimum budget with the Q8 companions.
