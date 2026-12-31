@@ -4,8 +4,8 @@
 //! * Output goes to `<library>/derived/<engine>/<kind>-<fingerprint[..16]>/`, the same folder
 //!   [`crate::derived`] adopts into, with a `plinth-core` stamp written last. Nothing is ever written
 //!   next to the source files.
-//! * Work happens in `<final>.partial`, a resumable folder Plinth marks with an ownership file
-//!   inside `steps/`. Because the final name contains the fingerprint, the same inputs find the
+//! * Work happens in `<final>.partial`, a resumable folder Plinth marks with an ownership file.
+//!   Because the final name contains the fingerprint, the same inputs find the
 //!   same work folder and skip its finished `steps/<name>.done` markers; a pre-existing path
 //!   without Plinth's marker (a user file or directory) is refused and left untouched. Resuming is
 //!   by step, not by byte.
@@ -63,11 +63,11 @@ pub const SPACE_MARGIN: u64 = 1_500_000_000;
 /// A caller that approved `n` bytes of output hands `n + CAP_SLACK` to [`WriteLimits::capped`].
 pub const CAP_SLACK: u64 = 128 << 20;
 const WORK_TOKEN: &str = "{work}";
-/// Ownership marker inside a Plinth-created resumable work folder (`<final>.partial`). A folder
-/// without this exact marker is never reused, renamed or deleted as a conversion work folder.
+/// Ownership marker at the root of a Plinth-created resumable work folder (`<final>.partial`). A
+/// folder without this exact marker is never reused, renamed or deleted as a conversion work folder.
+/// It stays until publication succeeds, so a failed rename leaves a resumable, still-owned folder.
 const WORK_MARKER: &str = ".plinth-work-owner";
-const WORK_MARKER_TEXT: &[u8] = b"plinth-convert-workdir-v1
-";
+const WORK_MARKER_TEXT: &[u8] = b"plinth-convert-workdir-v1\n";
 /// How often the work folder is measured while a step runs (the limits of a program of another process are polled, see the module doc).
 pub const POLL_INTERVAL: Duration = Duration::from_millis(250);
 
@@ -436,7 +436,7 @@ fn steps_done(partial: &Path, job: &Job) -> Vec<&'static str> {
 }
 
 fn work_marker_path(partial: &Path) -> PathBuf {
-    partial.join("steps").join(WORK_MARKER)
+    partial.join(WORK_MARKER)
 }
 
 /// Whether `partial` is a plain folder carrying Plinth's exact work-folder ownership marker.
@@ -453,11 +453,25 @@ fn partial_is_owned(partial: &Path) -> bool {
 }
 
 fn write_work_marker(partial: &Path) -> Result<()> {
+    if partial_is_owned(partial) {
+        return Ok(());
+    }
     let path = work_marker_path(partial);
     let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).at(&path)?;
     std::io::Write::write_all(&mut file, WORK_MARKER_TEXT).at(&path)?;
     file.sync_all().at(&path)?;
     Ok(())
+}
+
+/// Ensure the internal `steps/` directory is a plain directory (creating it only when absent).
+fn ensure_work_steps(partial: &Path) -> Result<()> {
+    let steps = partial.join("steps");
+    match std::fs::symlink_metadata(&steps) {
+        Ok(meta) if meta.is_dir() && !plinth_runtime::path_safe::metadata_is_link(&meta) => Ok(()),
+        Ok(_) => Err(Error::Unsupported(format!("{} is a link or file, not a conversion work folder", steps.display()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir(&steps).at(&steps),
+        Err(source) => Err(Error::Io { path: steps, source }),
+    }
 }
 
 /// Check the deterministic partial path before touching it. Returns `Ok(true)` for a marked
@@ -490,8 +504,7 @@ fn check_partial_owner(partial: &Path) -> Result<bool> {
 fn create_owned_partial(partial: &Path) -> Result<()> {
     std::fs::create_dir(partial).at(partial)?;
     let result = (|| -> Result<()> {
-        let steps = partial.join("steps");
-        std::fs::create_dir(&steps).at(&steps)?;
+        ensure_work_steps(partial)?;
         write_work_marker(partial)
     })();
     if result.is_err() {
@@ -1213,7 +1226,9 @@ pub fn run_with_limits(lib: &Library, job: &Job, sink: &dyn Progress, budget: Op
         if let Some(b) = budget {
             let _ = b.rename_charged(&final_dir, &partial);
         }
-    } else if !partial_owned {
+    } else if partial_owned {
+        ensure_work_steps(&partial)?;
+    } else {
         create_owned_partial(&partial)?;
     }
     let lock_path = partial.join(".lock");
@@ -1265,13 +1280,17 @@ pub fn run_with_limits(lib: &Library, job: &Job, sink: &dyn Progress, budget: Op
         Ok(()) => {
             drop(lock);
             let _ = std::fs::remove_file(&lock_path);
-            let _ = std::fs::remove_dir_all(partial.join("steps"));
             let mut files = Vec::new();
             list_files(&partial, Path::new(""), &mut files);
+            files.retain(|p| p != Path::new(WORK_MARKER) && !p.starts_with("steps"));
             if final_dir.exists() {
                 std::fs::remove_dir_all(&final_dir).at(&final_dir)?;
             }
+            // Keep `steps/` and the ownership marker until the move succeeded: a failed rename leaves
+            // the completed folder owned and resumable instead of stranding it as "not created by Plinth".
             std::fs::rename(&partial, &final_dir).at(&final_dir)?;
+            let _ = std::fs::remove_dir_all(final_dir.join("steps"));
+            let _ = std::fs::remove_file(final_dir.join(WORK_MARKER));
             // the charge record follows the folder to its final name, in one ledger write: a cleanup of the finished folder can
             // give its bytes back, and the ledger keeps no record on the `.partial` path that is gone. A ledger that cannot be
             // written leaves the record behind, which the cleanup reports as a dead record instead of refunding it.
@@ -1300,13 +1319,35 @@ pub fn run_with_limits(lib: &Library, job: &Job, sink: &dyn Progress, budget: Op
 fn reopen_as_partial(job: &Job, final_dir: &Path, partial: &Path) -> Result<()> {
     // Never replace an entry that appeared at the partial name in the meantime.
     crate::fsretry::rename_no_replace(final_dir, partial).map_err(|e| Error::Io { path: partial.to_path_buf(), source: e.error })?;
-    let steps = partial.join("steps");
-    std::fs::create_dir_all(&steps).at(&steps)?;
-    write_work_marker(partial)?;
+    let had_steps = std::fs::symlink_metadata(final_dir.join("steps")).is_ok();
+    let had_marker = std::fs::symlink_metadata(final_dir.join(WORK_MARKER)).is_ok();
+    let restore = |remove_created: bool| {
+        if remove_created {
+            if !had_steps {
+                let _ = std::fs::remove_dir_all(partial.join("steps"));
+            }
+            if !had_marker {
+                let _ = std::fs::remove_file(partial.join(WORK_MARKER));
+            }
+        }
+        let _ = crate::fsretry::rename_no_replace(partial, final_dir);
+    };
+    let setup = (|| -> Result<()> {
+        ensure_work_steps(partial)?;
+        write_work_marker(partial)?;
+        for name in job.verify.as_ref().map(|r| r.body.clone()).unwrap_or_default() {
+            std::fs::write(marker(partial, name), b"done").at(marker(partial, name))?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = setup {
+        restore(true);
+        return Err(e);
+    }
     let stamp = partial.join(fingerprint::STAMP_FILE);
-    std::fs::remove_file(&stamp).at(&stamp)?;
-    for name in job.verify.as_ref().map(|r| r.body.clone()).unwrap_or_default() {
-        std::fs::write(marker(partial, name), b"done").at(marker(partial, name))?;
+    if let Err(e) = std::fs::remove_file(&stamp).at(&stamp) {
+        restore(true);
+        return Err(e);
     }
     Ok(())
 }
@@ -2163,5 +2204,28 @@ mod tests {
             }
             assert!(!j.final_dir(&lib).unwrap().exists(), "nothing was published over the user's path");
         }
+    }
+
+    #[test]
+    fn a_failed_publication_keeps_the_partial_owned_and_resumable() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let j = job(vec![], vec![]);
+        let final_dir = j.final_dir(&lib).unwrap();
+        std::fs::create_dir_all(final_dir.parent().unwrap()).unwrap();
+        // A blocking entry at the final path makes remove_dir_all/rename fail after the work completed.
+        std::fs::write(&final_dir, b"blocking user file").unwrap();
+        let err = run(&lib, &j, &NoProgress).unwrap_err();
+        assert!(err.to_string().contains("i/o error") || err.to_string().contains("directory"), "{err}");
+        let partial = j.partial_dir(&lib).unwrap();
+        assert!(partial.is_dir(), "the completed work folder is kept for retry");
+        assert!(partial_is_owned(&partial), "ownership marker must survive the failed publication");
+        assert_eq!(std::fs::read(&final_dir).unwrap(), b"blocking user file");
+        std::fs::remove_file(&final_dir).unwrap();
+        let dir = run(&lib, &j, &NoProgress).unwrap();
+        assert!(dir.is_dir());
+        assert!(!partial.exists(), "a retry resumes the owned folder and publishes it");
+        assert!(!dir.join(WORK_MARKER).exists(), "internal ownership marker is removed from the published folder");
+        assert!(!dir.join("steps").exists(), "internal steps folder is removed from the published folder");
     }
 }

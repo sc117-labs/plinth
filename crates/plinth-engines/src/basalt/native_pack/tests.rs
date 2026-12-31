@@ -765,3 +765,25 @@ fn a_failed_apply_cleans_only_its_own_hidden_stage_and_keeps_a_preexisting_parti
         assert_eq!(sorted, vec!["base.basalt", "delta.bin", "out.basalt.partial"], "only source, patch and user entry remain: {names:?}");
     }
 }
+
+#[test]
+fn apply_reclaims_owned_abandoned_stages_and_keeps_user_and_foreign_files() {
+    let src = b"0123456789abcdef";
+    let dst = b"ABCDEFGHIJKLMNOP";
+    let patch = patch_for(src, dst, &[(0, 16)]);
+    let (t, s, p, d) = files(src, &patch);
+    let abandoned = t.path().join(".plinth-bpdelta-1-abc-0-0.partial");
+    std::fs::write(&abandoned, vec![0u8; 64]).unwrap();
+    let owner = t.path().join(".plinth-bpdelta-1-abc-0-0.partial.owner");
+    std::fs::write(&owner, b"plinth-bpdelta-staging-v1\n").unwrap();
+    let user = partial_path(&d);
+    std::fs::write(&user, b"user partial file").unwrap();
+    let foreign = t.path().join(".plinth-bpdelta-not-a-stage.partial");
+    std::fs::write(&foreign, b"foreign hidden file").unwrap();
+
+    apply(&s, &p, &d, &sha(dst), Some(&sha(src)), &roomy(), &NoProgress).unwrap();
+    assert_eq!(std::fs::read(&d).unwrap(), dst);
+    assert!(!abandoned.exists() && !owner.exists(), "owned abandoned staging pair reclaimed");
+    assert_eq!(std::fs::read(&user).unwrap(), b"user partial file", "user .partial untouched");
+    assert_eq!(std::fs::read(&foreign).unwrap(), b"foreign hidden file", "foreign file untouched");
+}

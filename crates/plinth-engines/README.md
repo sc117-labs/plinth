@@ -683,8 +683,9 @@ SHA-256 `09bc931b…07c0`) the offer's plan uses the 4.17 GB `BPDELTA1` patch in
 applier is pure Rust and streaming, reads the source read-only, checks the header, the source length, the source and output
 hashes, the record order and bounds (each record names a span of the base and carries the bytes that replace it) and that
 no byte follows the last record, writes a fresh hidden staging file beside `<name>` while hashing both sides, and renames
-it only when the output is the pinned SHA-256 (a pre-existing `<name>.partial` file or directory is never touched); the base
-stays as it was and the downloaded patch is deleted after. Under `PLINTH_MAX_NEW_BYTES` both
+it only when the output is the pinned SHA-256 (a pre-existing `<name>.partial` file or directory is never touched, and an
+abandoned owned hidden staging file left by an interrupted apply is reclaimed by the next apply); the base stays as it was and
+the downloaded patch is deleted after. Under `PLINTH_MAX_NEW_BYTES` both
 routes count against the library's ledger: the download is charged as it is written and recorded on the file it lands on,
 the patch is given back as soon as Plinth deletes it, and the applier's output is charged on its hidden staging file with the
 record moved to the final name by the rename, so deleting the pack gives its bytes back once. Both routes are approved plans
@@ -857,8 +858,9 @@ the folder. A conversion (`convert.rs`) is a list of steps run by the installed 
 * Output goes to `<library>/derived/<engine>/<kind>-<fingerprint[..16]>/` with the `plinth-core`
   stamp written last. This is the layout adoption already uses, so adopted and converted files land
   in the same place; it is not `derived/<fingerprint>/`. Nothing is written next to the GGUF files.
-* Work happens in `<final>.partial` under a `.lock` file, marked with an ownership file in `steps/`
-  so a pre-existing user path at that fixed name is refused and left untouched. A finished step
+* Work happens in `<final>.partial` under a `.lock` file, carrying an ownership marker file so a
+  pre-existing user path at that fixed name is refused and left untouched. The marker stays until
+  publication succeeds, so a failed move leaves the completed folder resumable. A finished step
   leaves `steps/<name>.done`. Resume is by step: a restart skips finished steps, deletes whatever
   the interrupted step left (including the converter's hidden `.<name>.<id>.partial` file) and runs
   it again. Inside a step nothing resumes.
