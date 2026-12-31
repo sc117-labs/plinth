@@ -151,6 +151,28 @@ jobs:
       - name: Library gateway lock test (no engine, no GPU or model)
         run: cargo test -p plinth-engines --test instances_gateway_lock
 
+      # Basalt update regressions from #772: the `basalt_update` filter runs the six synthetic
+      # update cases (converter hand-off, #618 environment-not-ready wording, the uv.lock repair
+      # matrix and cancellation during start-up). `basalt_v080_update` is the Windows-only CLI
+      # suite. Both use the fake engine example built above, a local fake GitHub and the setup
+      # Python; no real download, model, GPU or network. The grep guards refuse an empty pass.
+      - name: Basalt update integration tests (synthetic releases and local Python, no GPU or network)
+        shell: bash
+        env:
+          PLINTH_TEST_PYTHON: ${{ steps.python.outputs.python-path }}
+        run: |
+          cargo test -p plinth-engines --test engine_update basalt_update 2>&1 | tee "$RUNNER_TEMP/engine_update_basalt.log"
+          grep -E 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/engine_update_basalt.log"
+          for name in \
+            a_v080_basalt_update_checks_the_servers_python_against_uv_lock \
+            issue_618_basalt_update_env_not_ready_is_distinct_and_concise \
+            a_basalt_update_cancelled_during_the_startup_check_does_not_switch; do
+            grep -F "test $name ... ok" "$RUNNER_TEMP/engine_update_basalt.log"
+          done
+          cargo test -p plinth-cli --test basalt_v080_update 2>&1 | tee "$RUNNER_TEMP/basalt_v080_update.log"
+          grep -E 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/basalt_v080_update.log"
+          grep -F 'test cli_update_blocks_on_locked_python_and_official_import_keeps_the_repair_files ... ok' "$RUNNER_TEMP/basalt_v080_update.log"
+
       # A check, not a build: it makes sure the desktop crate still compiles against the library
       # crates (a dependency bump or an API change in them can break it without breaking their tests).
       - name: Check that plinth-desktop compiles

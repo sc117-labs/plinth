@@ -18,6 +18,12 @@
 #     temp library, the card passed in as `HardwareFacts`, no model bytes, no port and no engine
 #     binary. `--lib` above does not select it; the rest of `tests/` still starts engines,
 #     downloads models or binds ports and is run by hand (see CONTRIBUTING.md).
+#   - No Basalt update integration step here: `engine_update`'s fixture looks for the compiled
+#     `fake_engine.exe` example (Linux Cargo builds `fake_engine` without the suffix), packages
+#     Windows zip layouts with `bin/basalt.exe`, and `engine_asset_matches` refuses those archive
+#     names on Linux; `basalt_v080_update` is also `#![cfg(windows)]`. Point-running them here
+#     would fail on the fixture or run zero tests, so they stay in `ci.yml` (Windows) and only
+#     `--lib` runs on Linux.
 #   - No `cargo fmt --check`, no clippy: the tree is not clean today, and a formatting/clippy
 #     gate belongs in its own pull request (see ci.yml).
 #   - The desktop UI's node tests, which ci.yml runs on Windows. Everything in that suite is
