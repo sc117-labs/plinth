@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/plinth-core", "crates/plinth-hub", "crates/plinth-runtime", "crates/plinth-engines", "crates/plinth-audio-host", "crates/plinth-cli", "crates/plinth-chatstore", "crates/plinth-desktop"]
+members = ["crates/plinth-core", "crates/plinth-hub", "crates/plinth-runtime", "crates/plinth-engines", "crates/plinth-audio-host", "crates/plinth-cli", "crates/plinth-chatstore", "crates/plinth-asr", "crates/tinyasr", "crates/plinth-desktop"]
 
 [workspace.package]
 version = "0.1.11"
@@ -16,6 +16,8 @@ plinth-runtime = { path = "crates/plinth-runtime" }
 plinth-engines = { path = "crates/plinth-engines" }
 plinth-hub = { path = "crates/plinth-hub" }
 plinth-chatstore = { path = "crates/plinth-chatstore" }
+plinth-asr = { path = "crates/plinth-asr" }
+tinyasr = { path = "crates/tinyasr" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 # Version precedence for the release gate (0.1.7-rc.1 < 0.1.7); already in the tree through Tauri.

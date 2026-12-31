@@ -387,6 +387,8 @@ pub struct App {
     pub history_errors: Mutex<HashSet<PathBuf>>,
     /// The saved conversations and the turns that run in them.
     pub chats: super::chats::Chats,
+    /// Local speech recognition: pinned model packs on first use and chat dictation workers.
+    pub asr: super::asr::AsrService,
     pub seq: AtomicU64,
     pub probes: Mutex<HashMap<String, (Instant, Arc<ProbeReport>, u64)>>,
     /// The recent free-text model searches, kept so "Load more" continues through the same
@@ -943,6 +945,7 @@ impl App {
             history_errors: Mutex::default(),
             runs: Mutex::new(HashMap::new()),
             chats: super::chats::Chats::new(dir.to_path_buf()),
+            asr: super::asr::AsrService::new(dir.join("speech")),
             seq: AtomicU64::new(0),
             probes: Mutex::new(HashMap::new()),
             searches: Mutex::new(VecDeque::new()),

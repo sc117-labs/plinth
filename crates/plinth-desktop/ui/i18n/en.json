@@ -1738,6 +1738,8 @@
   "msg.chat_model_changed.why": "The conversation uses {model}. Start it, or choose another model for this conversation. Nothing was sent.",
   "msg.chat_no_local_token.what": "The chat was not sent",
   "msg.chat_no_local_token.why": "This Windows user has no local Plinth token yet, so Plinth cannot tell whether the program on the chat port is really Plinth, and your conversation was not sent to it. Start Plinth once as this user (open the Plinth app from this Windows account), then try again.",
+  "msg.asr_failed.what": "Speech recognition is not available",
+  "msg.asr_failed.why": "{detail}",
   "msg.chat_no_model.what": "No model is running",
   "msg.chat_no_model.why": "Start a model before you chat.",
   "msg.chat_no_target.what": "No model is chosen",
