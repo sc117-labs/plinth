@@ -457,13 +457,18 @@ fn create_staging_file(dst: &Path) -> Result<(PathBuf, File, PathBuf, File)> {
         match OpenOptions::new().write(true).create_new(true).open(&owner_path) {
             Ok(mut owner) => {
                 let setup = (|| -> std::io::Result<()> {
-                    owner.write_all(STAGING_OWNER_TEXT)?;
-                    owner.sync_all()?;
+                    // Take the sidecar lock before the ownership text exists: cleanup only deletes
+                    // a stage whose sidecar carries the text and is unlocked, so it can never
+                    // mistake a live stage for an abandoned one between write and lock.
                     match owner.try_lock() {
-                        Ok(()) => Ok(()),
-                        Err(std::fs::TryLockError::WouldBlock) => Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "staging owner lock is busy")),
-                        Err(std::fs::TryLockError::Error(e)) => Err(e),
+                        Ok(()) => {}
+                        Err(std::fs::TryLockError::WouldBlock) => {
+                            return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "staging owner lock is busy"))
+                        }
+                        Err(std::fs::TryLockError::Error(e)) => return Err(e),
                     }
+                    owner.write_all(STAGING_OWNER_TEXT)?;
+                    owner.sync_all()
                 })();
                 if let Err(source) = setup {
                     drop(owner);
