@@ -147,12 +147,13 @@ export function statusHtml(status, dl, compDl) {
     { icon: 'resume', text: t('live.model_info_resume') },
     { icon: 'globe', text: t('live.model_info_mirror') },
   ])}</div>`;
-  const modelBody = model.installed
-    ? (modelFile ? `<p class="live-row-line mono">${esc(modelFile)}</p>` : '')
-    : `${modelDownloadHtml(dl)}${running ? '' : `${tierPicker.picker}<div class="live-row-actions">
+  // Installed models keep the version picker and download controls so another tier (for example a
+  // smaller one after starting with the default) can still be fetched without removing the current file.
+  const modelDownloads = `${modelDownloadHtml(dl)}${running ? '' : `${tierPicker.picker}<div class="live-row-actions">
         <button type="button" class="btn btn-primary sm" data-action="live-model-download">${ico('download', true)}<span>${esc(tierPicker.chosen ? t('live.model_download_size', { size: sizeLabel(tierPicker.chosen) }) : t('live.model_download'))}</span></button>
         <button type="button" class="btn btn-outline sm" data-action="live-pick-model">${ico('folder', true)}<span>${esc(t('live.choose_folder'))}</span></button>
       </div>`}`;
+  const modelBody = `${model.installed && modelFile ? `<p class="live-row-line mono">${esc(modelFile)}</p>` : ''}${modelDownloads}`;
   return `<ul class="live-status-list">${engineRow}<li class="live-status-row" data-row="model">${modelHead}${modelBody}</li></ul>`;
 }
 

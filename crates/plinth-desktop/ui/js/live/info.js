@@ -3,14 +3,24 @@
 import { esc, ico } from '../util.js';
 import { ta } from '../i18n.js';
 
-let counter = 0;
+/** Stable id from the button's content, so identical status renders produce identical HTML and
+ *  an open explanation is not replaced/closed by every audio or progress update. */
+function infoId(label, points) {
+  const raw = `${label}|${points.map((p) => `${p?.icon || ''}:${p?.text || ''}`).join('|')}`;
+  let hash = 2166136261;
+  for (let i = 0; i < raw.length; i += 1) {
+    hash ^= raw.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `live-info-${(hash >>> 0).toString(36)}`;
+}
 
 /**
  * @param {Array<{icon?: string, text: string}>} points texts already translated; the caller keeps each to one short line
  * @param {string} [label] translation key of the button's tooltip and name
  */
 export function infoButton(points, label = 'live.info') {
-  const id = `live-info-${++counter}`;
+  const id = infoId(label, points.filter((p) => p && p.text));
   const rows = points.filter((p) => p && p.text).map((p) => `<li>${ico(p.icon || 'info', true)}<span>${esc(p.text)}</span></li>`).join('');
   return `<span class="live-info">
     <button type="button" class="live-info-btn" data-action="live-info" aria-expanded="false" aria-controls="${id}" aria-label="${ta(label)}" title="${ta(label)}">${ico('info', true)}</button>

@@ -171,17 +171,22 @@ loopback IPC commands: `live_status`, `live_start`, `live_stop`, `live_append_au
 ## Tools and confirmations
 
 `get_hardware`, `list_local_models`, `search_models`, `list_engines`, `download_model`,
-`start_engine`, `stop_engine`. Argument objects are validated as untrusted input (known keys only,
-bounded strings, no control characters).
+`deploy_model`, `stop_engine`, `answer_confirm`, plus the coding-agent tools when an agent is
+connected. Argument objects are validated as untrusted input (known keys only, bounded strings,
+no control characters).
 
-- Read-only tools run immediately.
-- `download_model`, `start_engine` and `stop_engine` only present an on-screen card; voice "okay"
-  never confirms. Duplicate download calls reuse the active task/pending card. Long work returns a
-  short tool result and reports completion with `input.standalone_event`.
-- The start confirmation card shows the VRAM fit estimate. When the target does not fit while
-  Pilot is running, it offers "Take Pilot offline and start". Only that explicit click stops the
-  Pilot process this app started; nothing (Pilot, the current instance, or any other engine) is
-  ever unloaded automatically.
+- Read-only tools run immediately. The engine/model download also has a one-click button in Live
+  settings; the pinned engine release and model files are checked against their SHA-256 pins.
+- `download_model`, `deploy_model`, `stop_engine`, agent tasks and agent approvals present an
+  on-screen card. A card is answered by a click, by speech (the model calls `answer_confirm` only
+  after speech that arrived after the card appeared and is not the model's own TTS echo), or by a
+  typed yes/no in typing mode. Duplicate download calls reuse the active task/pending card. Long
+  work returns a short tool result and reports completion with `input.standalone_event`.
+- The deploy/start confirmation card shows the VRAM fit estimate and notes the model that will be
+  stopped. Deploying a model ends the current voice call and can take the Pilot's engine offline;
+  stopping the Pilot is either confirmed on the card or explicitly requested, and nothing else on
+  the PC is unloaded automatically. The engine stays available for an active Pi task after the call
+  ends until that task finishes.
 
 ## Verification
 

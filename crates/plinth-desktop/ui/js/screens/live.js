@@ -1051,10 +1051,14 @@ async function pickPath(which) {
   const modelDir = which === 'model' ? folder : (modelField?.value ?? (model.source === 'settings' ? model.dir || '' : ''));
   try {
     const next = await api.liveSetPaths(engineDir, modelDir);
+    if (!view) return;
     session.setStatusInfo(next);
-    if (engineField) engineField.value = engineDir;
-    if (modelField) modelField.value = modelDir;
+    // The engine kind (hybrid vs llama.cpp) decides which launch fields the sheet shows, so rebuild
+    // the shell from the fresh status instead of leaving the old form in place.
+    drawShell(root, next);
     refresh(root);
+    openDlg($('#dlg-live-settings', root));
+    void refreshDevices(root);
     toast(t('live.paths_saved'), 'save');
   } catch (e) {
     toast(t('live.save_failed', { detail: e?.message || String(e) }), 'error');

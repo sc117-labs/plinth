@@ -758,6 +758,13 @@ test('Live page fixes: simple settings, one-click model download, stages, histor
   assert.match(call, /status\.downloads/);
   assert.match(call, /status\.session/);
   assert.match(screen, /session\.restoreFromStatus\(status\)/);
+  assert.match(settings, /const modelDownloads = [\s\S]*?tierPicker\.picker[\s\S]*?live-model-download/);
+  assert.match(settings, /const modelBody = [^\n]*modelDownloads/);
+  assert.match(screen, /const next = await api\.liveSetPaths\(engineDir, modelDir\);[\s\S]*?drawShell\(root, next\);[\s\S]*?openDlg\(\$\('#dlg-live-settings', root\)\)/);
+  assert.match(info, /function infoId\(label, points\)[\s\S]*?Math\.imul/);
+  assert.doesNotMatch(info, /\+\+counter/);
+  assert.match(read('../../../docs/live.md'), /answer_confirm[\s\S]*?TTS echo[\s\S]*?Deploying a model ends the current voice call/);
+  assert.doesNotMatch(read('../../../docs/live.md'), /voice "okay"\s*\n?\s*never confirms/);
   assert.match(settings, /data-action="live-component-download"/);
   assert.match(settings, /data-action="live-component-cancel"/);
   assert.match(settings, /live\.engine_unsupported_gpu/);
