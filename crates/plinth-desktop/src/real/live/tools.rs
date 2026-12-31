@@ -445,16 +445,6 @@ pub(super) async fn send_tool_result_checked(app: &Arc<App>, target: &SessionTar
     super::pump_typing_unit(app, s);
 }
 
-/// Like `send_tool_result_checked`, but a legacy/manual pending card with no captured session
-/// fallback keeps the old current-session delivery behavior.
-async fn send_result_best_effort(app: &Arc<App>, target: Option<&SessionTarget>, tool_call_id: &str, content: Value) {
-    if let Some(t) = target {
-        send_tool_result_checked(app, t, tool_call_id, content).await;
-    } else {
-        send_tool_result(app, tool_call_id, content).await;
-    }
-}
-
 async fn send_result_to_session(app: &Arc<App>, target: Option<&SessionTarget>, tool_call_id: &str, content: Value) {
     if let Some(t) = target {
         send_tool_result_checked(app, t, tool_call_id, content).await;
@@ -1039,11 +1029,12 @@ fn register_pending(app: &Arc<App>, handle: &AppHandle, pending: PendingConfirm)
     drop(st);
     for p in replaced {
         emit_live(handle, json!({ "type": "live.confirm.resolved", "id": p.id, "status": "expired", "reason": "replaced" }));
+        if p.tool_call_ids.is_empty() {
+            continue;
+        }
         let app2 = app.clone();
         tokio::spawn(async move {
-            for cid in &p.tool_call_ids {
-                send_tool_result(&app2, cid, json!({ "status": "cancelled", "reason": "replaced_by_newer_card" })).await;
-            }
+            send_standalone_event(&app2, "之前的确认请求已被新的请求取代（replaced_by_newer_card），没有执行。请只按新的确认卡询问用户。".to_string(), standalone_event_id(&app2)).await;
         });
     }
     app.live.voice.card_shown(&id);
@@ -1583,12 +1574,8 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
                 if let Some(cid) = old.payload["conversation_id"].as_str() {
                     super::conversation::resolve_confirm(&app, cid, &old.id, "expired");
                 }
-                for old_call in &old.tool_call_ids {
-                    send_result_to_session(&app, session_target.as_ref(), old_call, json!({
-                        "status": "superseded",
-                        "requires_click": true,
-                        "message": "部署设置已更新，之前的确认卡已作废；请告诉用户新的设置并问可不可以，等用户点击 Deploy 或说话同意。",
-                    })).await;
+                if !old.tool_call_ids.is_empty() {
+                    send_standalone_event_best_effort(&app, session_target.as_ref(), "部署设置已更新，之前的确认卡已作废（superseded）；请只按新的设置告诉用户并询问，还没有启动。".to_string(), standalone_event_id(&app)).await;
                 }
                 emit_live(&handle, json!({ "type": "live.confirm.resolved", "id": old.id, "status": "expired", "reason": "replaced" }));
             }
@@ -1904,8 +1891,14 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
             if let Some(cid) = p.payload["conversation_id"].as_str() {
                 super::conversation::resolve_confirm(app, cid, &p.id, "declined");
             }
-            for cid in &p.tool_call_ids {
-                send_result_best_effort(app, p_session.as_ref(), cid, json!({ "status": "user_declined", "tool": p.kind })).await;
+            if !p.tool_call_ids.is_empty() {
+                let label = match p.kind.as_str() {
+                    "download_model" => "下载",
+                    "deploy" => "部署",
+                    "stop_engine" => "停止",
+                    other => other,
+                };
+                send_standalone_event_best_effort(app, p_session.as_ref(), format!("用户拒绝了这个操作（user_declined，{label}），没有执行。不要执行它，请简短回应用户。"), standalone_event_id(app)).await;
             }
             emit_live(handle, json!({ "type": "live.confirm.resolved", "id": id, "status": "declined" }));
             return Ok(json!({ "status": "declined", "id": id }));
@@ -1918,8 +1911,8 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
             super::conversation::resolve_confirm(app, cid, &pending.id, "expired");
         }
         emit_live(handle, json!({ "type": "live.confirm.resolved", "id": id, "status": "expired", "reason": reason }));
-        for call_id in &pending.tool_call_ids {
-            send_result_best_effort(app, pending_session.as_ref(), call_id, json!({ "status": "expired", "reason": reason, "tool": pending.kind })).await;
+        if !pending.tool_call_ids.is_empty() {
+            send_standalone_event_best_effort(app, pending_session.as_ref(), format!("确认卡已作废（expired，{}）：{reason}。没有执行，请不要执行并告诉用户需要重新发起。", pending.kind), standalone_event_id(app)).await;
         }
         return Err(coded_err("live_confirmation_expired", reason));
     }
@@ -1984,8 +1977,8 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
                     "user_confirmed_on_screen": true,
                     "message": format!("用户已确认（点击或语音），下载已开始，总大小约 {:.1} GB，不要再向用户确认。", total as f64 / 1_000_000_000.0),
                 });
-                for cid in &pending.tool_call_ids {
-                    send_result_best_effort(app, pending_session.as_ref(), cid, result.clone()).await;
+                if !pending.tool_call_ids.is_empty() {
+                    send_standalone_event_best_effort(app, pending_session.as_ref(), format!("{}（download_started）", result["message"].as_str().unwrap_or("用户已确认，下载已开始。")), standalone_event_id(app)).await;
                 }
                 if let Some(cid) = pending_conversation.as_deref() {
                     super::conversation::append_coded(app, cid, "tool", &format!("下载已开始：{}，约 {:.1} GB", say, total as f64 / 1_000_000_000.0), Some("download_model"), Some("running"), "download_started", json!({ "name": say, "gb": round_one(total as f64 / 1_000_000_000.0) }));
@@ -2045,8 +2038,8 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
             let task = match prepare::spawn_run(app, handle.clone(), &plan_id, "download_only", true) {
                 Ok(t) => t,
                 Err(e) => {
-                    for cid in &pending.tool_call_ids {
-                        send_result_best_effort(app, pending_session.as_ref(), cid, json!({ "status": "error", "detail": e })).await;
+                    if !pending.tool_call_ids.is_empty() {
+                        send_standalone_event_best_effort(app, pending_session.as_ref(), format!("下载没有开始（download_error）：{e}"), standalone_event_id(app)).await;
                     }
                     return Err(e);
                 }
@@ -2079,8 +2072,8 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
                 "user_confirmed_on_screen": true,
                 "message": format!("用户已确认（点击或语音），下载已开始，总大小约 {:.1} GB，不要再向用户确认。", total as f64 / 1_000_000_000.0),
             });
-            for cid in &pending.tool_call_ids {
-                send_result_best_effort(app, pending_session.as_ref(), cid, result.clone()).await;
+            if !pending.tool_call_ids.is_empty() {
+                send_standalone_event_best_effort(app, pending_session.as_ref(), format!("{}（download_started）", result["message"].as_str().unwrap_or("用户已确认，下载已开始。")), standalone_event_id(app)).await;
             }
             if let Some(cid) = pending_conversation.as_deref() {
                 super::conversation::append_coded(app, cid, "tool", &format!("下载已开始：{}，约 {:.1} GB", say, total as f64 / 1_000_000_000.0), Some("download_model"), Some("running"), "download_started", json!({ "name": say, "gb": round_one(total as f64 / 1_000_000_000.0) }));
@@ -2141,8 +2134,8 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
                 "user_confirmed_on_screen": true,
                 "message": "用户已确认（点击或语音） Deploy。现在会先停止 Pilot 释放显存，再按这些设置启动模型；不要再向用户确认。",
             });
-            for cid in &pending.tool_call_ids {
-                send_result_best_effort(app, pending_session.as_ref(), cid, result.clone()).await;
+            if !pending.tool_call_ids.is_empty() {
+                send_standalone_event_best_effort(app, pending_session.as_ref(), format!("{}（deploy_starting）", result["message"].as_str().unwrap_or("用户已确认部署，正在开始。")), standalone_event_id(app)).await;
             }
             let ctx = params["context_length"].as_u64().unwrap_or(4096);
             let text_stop = format!("正在停止 Pilot，准备部署 {}（预设 {}，上下文长度 {}）", say, params["preset"], ctx);
@@ -2150,7 +2143,7 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
                 super::conversation::record_deploy_coded(app, cid, "stopping_pilot", &text_stop, Some(&params), "deploy_stopping", json!({ "name": say, "preset": params["preset"], "ctx": ctx }));
             }
             emit_live(handle, deploy_status_event("stopping_pilot", &say, &params, None, None, None));
-            let (app2, h2, card_id, conv2, start_preset2) = (app.clone(), handle.clone(), id_owned.clone(), pending_conversation.clone(), start_preset);
+            let (app2, h2, card_id, conv2, start_preset2, session_target) = (app.clone(), handle.clone(), id_owned.clone(), pending_conversation.clone(), start_preset, pending_session.clone());
             tokio::spawn(async move {
                 let current_pilot = pilot_identity_now(&app2).await;
                 if !current_resident_matches(&app2, &deploy_resident_identity) || !pilot_identity_matches(&deploy_pilot_identity, &current_pilot) {
@@ -2161,6 +2154,7 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
                     }
                     emit_live(&h2, deploy_status_event("failed", &say, &params, None, None, Some(&err_text)));
                     emit_live(&h2, json!({ "type": "live.tool.status", "id": card_id, "status": "failed", "tool": "deploy_model", "model": say, "error": err_text }));
+                    send_standalone_event_best_effort(&app2, session_target.as_ref(), format!("{err_text}（deploy_expired）"), standalone_event_id(&app2)).await;
                     return;
                 }
                 let pilot = pilot_running(&app2).await;
@@ -2204,6 +2198,7 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
                         }
                         emit_live(&h2, deploy_status_event("running", &say, &params, port, Some(load_seconds), None));
                         emit_live(&h2, json!({ "type": "live.tool.status", "id": card_id, "status": "done", "tool": "deploy_model", "model": say }));
+                        send_standalone_event_best_effort(&app2, session_target.as_ref(), format!("{text}（deploy_running）"), standalone_event_id(&app2)).await;
                     }
                     Err(u) => {
                         let err_text = u.plain();
@@ -2215,6 +2210,7 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
                         }
                         emit_live(&h2, { let mut ev = deploy_status_event("failed", &say, &params, None, None, Some(&u.english())); ev["error_info"] = u.json(); ev });
                         emit_live(&h2, json!({ "type": "live.tool.status", "id": card_id, "status": "failed", "tool": "deploy_model", "model": say, "error": u.english(), "error_info": u.json() }));
+                        send_standalone_event_best_effort(&app2, session_target.as_ref(), format!("{text}（deploy_failed）"), standalone_event_id(&app2)).await;
                     }
                 }
             });
@@ -2231,8 +2227,8 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
                 "user_confirmed_on_screen": true,
                 "message": "用户已确认（点击或语音），正在停止，不要再向用户确认。",
             });
-            for cid in &pending.tool_call_ids {
-                send_result_best_effort(app, pending_session.as_ref(), cid, result.clone()).await;
+            if !pending.tool_call_ids.is_empty() {
+                send_standalone_event_best_effort(app, pending_session.as_ref(), "用户已确认停止（stopping），正在停止，不要再向用户确认。".to_string(), standalone_event_id(app)).await;
             }
             if let Some(cid) = pending_conversation.as_deref() {
                 super::conversation::append_coded(app, cid, "tool", &format!("正在停止：{}", target), Some("stop_engine"), Some("running"), "stop_running", json!({ "target": target }));

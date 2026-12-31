@@ -200,15 +200,10 @@ async fn download_confirm_result_has_confirmation_total_breakdown_and_no_task_id
     let result = tools::confirm(&app, &handle, "confirm-1", true, false).await.expect("confirm click");
     assert_eq!(result["status"], "started");
     let first: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
-    assert_eq!(first["type"], "input.tool_result");
-    assert_eq!(first["tool_call_id"], "call-dl");
-    let content: Value = serde_json::from_str(first["content"].as_str().unwrap()).unwrap();
-    assert_eq!(content["user_confirmed_on_screen"], true);
-    assert_eq!(content["total_bytes"], total);
-    assert_eq!(content["total_gb"], 3.8);
-    assert_eq!(content["breakdown"], breakdown);
-    assert!(content.get("task_id").is_none(), "no task id for the model: {content}");
-    assert!(content["message"].as_str().unwrap().contains("用户已确认"));
+    assert_eq!(first["type"], "input.standalone_event");
+    let text: &str = first["content"].as_str().unwrap();
+    assert!(text.contains("用户已确认") && text.contains("download_started"), "{text}");
+    assert!(!text.contains("task") && !text.contains("live-"));
     let standalone = wait_events_until(&events, Duration::from_secs(5), |evs| evs.iter().any(|e| e["type"] == "live.tool.status" && e["status"] == "done")).await;
     assert!(standalone.iter().any(|e| e["type"] == "live.tool.status" && e["status"] == "done"));
     let mut standalone_msg = None;
@@ -733,9 +728,11 @@ async fn deploy_card_uses_planner_fit_and_replaces_previous_deploy_card() {
     for _ in 0..4 {
         let Ok(Some(msg)) = tokio::time::timeout(Duration::from_millis(400), rx.recv()).await else { break; };
         let v: Value = serde_json::from_str(&msg).unwrap();
+        if v["type"] == "input.standalone_event" && v["content"].as_str().is_some_and(|s| s.contains("superseded")) {
+            superseded = true;
+        }
         if v["type"] == "input.tool_result" {
             let c: Value = serde_json::from_str(v["content"].as_str().unwrap()).unwrap();
-            if v["tool_call_id"] == "call-d1" && c["status"] == "superseded" { superseded = true; }
             if v["tool_call_id"] == "call-d2" && c["status"] == "awaiting_confirmation" { second_initial = true; }
         }
     }
@@ -769,11 +766,9 @@ async fn deploy_confirm_failure_is_emitted_recorded_and_call_back_gets_recap() {
     let confirm_result = tools::confirm(&app, &handle, &id, true, false).await.expect("click deploy");
     assert_eq!(confirm_result["status"], "starting");
     let confirm_msg: Value = serde_json::from_str(&tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap()).unwrap();
-    let confirm_content: Value = serde_json::from_str(confirm_msg["content"].as_str().unwrap()).unwrap();
-    assert_eq!(confirm_content["user_confirmed_on_screen"], true);
-    assert_eq!(confirm_content["tool"], "deploy_model");
-    assert_eq!(confirm_content["params"]["preset"], "balanced");
-    assert!(confirm_content["message"].as_str().unwrap().contains("用户已确认"));
+    assert_eq!(confirm_msg["type"], "input.standalone_event");
+    let confirm_text = confirm_msg["content"].as_str().unwrap();
+    assert!(confirm_text.contains("用户已确认") && confirm_text.contains("deploy_starting"), "{confirm_text}");
     let evs = wait_events_until(&events, Duration::from_secs(15), |evs| evs.iter().any(|e| e["type"] == "live.deploy.status" && e["state"] == "failed")).await;
     let deploy_evs: Vec<Value> = evs.iter().filter(|e| e["type"] == "live.deploy.status").cloned().collect();
     let states: Vec<&str> = deploy_evs.iter().filter_map(|e| e["state"].as_str()).collect();
@@ -970,11 +965,9 @@ async fn stop_card_expires_when_a_different_instance_replaced_the_shown_one() {
     }).await;
     assert!(evs.iter().any(|e| e["type"] == "live.confirm.resolved" && e["id"] == id.as_str() && e["status"] == "expired" && e["reason"] == "instance_changed"));
     let msg: Value = serde_json::from_str(&tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap()).unwrap();
-    assert_eq!(msg["type"], "input.tool_result");
-    assert_eq!(msg["tool_call_id"], "call-stop");
-    let content: Value = serde_json::from_str(msg["content"].as_str().unwrap()).unwrap();
-    assert_eq!(content["status"], "expired");
-    assert_eq!(content["reason"], "instance_changed");
+    assert_eq!(msg["type"], "input.standalone_event");
+    let content = msg["content"].as_str().unwrap();
+    assert!(content.contains("expired") && content.contains("instance_changed"), "{content}");
     let doc = conversation::get(&app, "conv-stop").unwrap();
     let entries = doc["entries"].as_array().unwrap();
     assert!(entries.iter().any(|e| e["kind"] == "confirm" && e["card_id"] == id.as_str() && e["status"] == "expired"), "{entries:?}");
@@ -1033,10 +1026,9 @@ async fn stop_card_is_answered_by_a_spoken_yes_through_answer_confirm() {
     }).await;
     assert!(evs.iter().any(|e| e["type"] == "live.confirm.resolved" && e["id"] == id.as_str() && e["status"] == "confirmed"));
     assert!(app.live.confirms.lock().unwrap().pending.is_empty());
-    let content: Value = serde_json::from_str(&tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap()).unwrap();
-    let content: Value = serde_json::from_str(content["content"].as_str().unwrap()).unwrap();
-    assert_eq!(content["status"], "stopping");
-    assert_eq!(content["user_confirmed_on_screen"], true);
+    let msg: Value = serde_json::from_str(&tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap()).unwrap();
+    assert_eq!(msg["type"], "input.standalone_event");
+    assert!(msg["content"].as_str().unwrap().contains("stopping"), "{msg}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1096,8 +1088,8 @@ async fn deploy_card_names_the_resident_model_and_expires_if_it_changed() {
     }).await;
     assert!(evs.iter().any(|e| e["type"] == "live.confirm.resolved" && e["id"] == id.as_str() && e["status"] == "expired" && e["reason"] == "instance_changed"));
     let next: Value = serde_json::from_str(&tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap()).unwrap();
-    let c: Value = serde_json::from_str(next["content"].as_str().unwrap()).unwrap();
-    assert_eq!(c["status"], "expired");
+    assert_eq!(next["type"], "input.standalone_event");
+    assert!(next["content"].as_str().unwrap().contains("expired"), "{next}");
     let doc = conversation::get(&app, "conv-deploy-replaced").unwrap();
     let entries = doc["entries"].as_array().unwrap();
     assert!(entries.iter().any(|e| e["kind"] == "confirm" && e["card_id"] == id.as_str() && e["status"] == "expired"), "{entries:?}");
