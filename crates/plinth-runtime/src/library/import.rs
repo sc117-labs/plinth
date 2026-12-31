@@ -418,14 +418,36 @@ impl Library {
             .filter_map(|b| b.path.file_name().and_then(|n| n.to_str()).map(str::to_string))
             .collect();
         let old_ref_ids = self.removal_ref_ids(model_dir, old_plan.manifest_id.as_deref());
+        // Snapshot every old reference mapping (including blobs shared with other models, which the
+        // removal plan's `blobs` list deliberately excludes because it only deletes exclusive blobs).
+        let old_refs: Vec<(String, Vec<String>)> = old_ref_ids
+            .iter()
+            .map(|id| {
+                let hashes = cas
+                    .index()
+                    .blobs
+                    .iter()
+                    .filter(|(_, e)| e.manifests.contains(id))
+                    .map(|(h, _)| h.clone())
+                    .collect();
+                (id.clone(), hashes)
+            })
+            .collect();
         let new_hashes = blob_hashes(&files);
+        let mut commit_step = 0usize;
         let committed = (|| -> Result<()> {
             for id in &old_ref_ids {
                 cas.remove_manifest(id)?;
+                commit_step += 1;
+                replacement_commit_test_point(commit_step)?;
             }
             cas.add_refs(&target.id, new_hashes.iter().map(String::as_str))?;
+            commit_step += 1;
+            replacement_commit_test_point(commit_step)?;
             if !new_hashes.is_empty() {
                 cas.remove_manifest(&temp_manifest)?;
+                commit_step += 1;
+                replacement_commit_test_point(commit_step)?;
             }
             cas.delete_unreferenced(old_hashes.iter().map(String::as_str))?;
             Ok(())
@@ -433,14 +455,16 @@ impl Library {
         if let Err(e) = committed {
             let rb = published.rollback(model_dir)
                 .and_then(|()| backup.restore(model_dir));
-            // Best effort: put the old references back and drop the staged new references.
+            // Best effort: put the complete old reference mapping back and drop the staged new references.
             for h in &new_hashes {
                 let _ = cas.remove_refs(&target.id, [h.as_str()]);
             }
             let _ = cas.remove_manifest(&temp_manifest);
-            let surviving_old: Vec<&str> = old_hashes.iter().map(String::as_str).filter(|h| cas.entry(h).is_some()).collect();
-            for id in &old_ref_ids {
-                let _ = cas.add_refs(id, surviving_old.iter().copied());
+            for (id, hashes) in &old_refs {
+                let surviving_old: Vec<&str> = hashes.iter().map(String::as_str).filter(|h| cas.entry(h).is_some()).collect();
+                if !surviving_old.is_empty() {
+                    let _ = cas.add_refs(id, surviving_old);
+                }
             }
             let _ = cas.delete_unreferenced(new_hashes.iter().map(String::as_str));
             if let Err(rb) = rb {
@@ -733,6 +757,8 @@ fn blob_hashes(files: &[ImportedFile]) -> Vec<String> {
 thread_local! {
     /// Test-only one-shot failure point inside the replacement publication after N moved files.
     static REPLACEMENT_PUBLISH_FAIL_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// Test-only one-shot failure after N replacement CAS commit steps.
+    static REPLACEMENT_COMMIT_FAIL_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
 #[cfg(test)]
@@ -755,6 +781,33 @@ fn take_replacement_publish_failure(moved: usize) -> bool {
 #[cfg(not(test))]
 fn take_replacement_publish_failure(_moved: usize) -> bool {
     false
+}
+
+#[cfg(test)]
+fn fail_replacement_commit_after(steps: usize) {
+    REPLACEMENT_COMMIT_FAIL_AFTER.with(|f| f.set(Some(steps)));
+}
+
+#[cfg(test)]
+fn replacement_commit_test_point(step: usize) -> Result<()> {
+    let fail = REPLACEMENT_COMMIT_FAIL_AFTER.with(|f| {
+        if f.get() == Some(step) {
+            f.set(None);
+            true
+        } else {
+            false
+        }
+    });
+    if fail {
+        Err(Error::Internal("injected replacement CAS commit failure".into()))
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(test))]
+fn replacement_commit_test_point(_step: usize) -> Result<()> {
+    Ok(())
 }
 
 /// Verify every existing component of a new model path before touching the old model. A missing component
@@ -3743,6 +3796,56 @@ mod tests {
         let rep = lib.import_folder_replacing(&new_src, &sink).unwrap();
         assert!(rep.model_dir.join("new-Q4_K_M.gguf").is_file());
         assert!(!rep.model_dir.join("old-Q4_K_M.gguf").exists());
+    }
+
+    /// A CAS commit failure after old manifest refs were removed must restore the complete old
+    /// manifest-to-blob mapping, including blobs shared with another model (which removal_plan's
+    /// exclusive blob list omits), so a later deletion of the other model cannot collect them.
+    #[test]
+    fn a_replacement_commit_failure_restores_references_to_shared_blobs() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let sink = crate::progress::NullSink;
+        let shared = b"same weights shared by two models";
+        let old_src = d.path().join("old/Shared");
+        write(&old_src.join("weights.gguf"), shared);
+        let first = lib.import_folder(&old_src, &sink).unwrap();
+        let other_src = d.path().join("other/Other");
+        write(&other_src.join("weights.gguf"), shared);
+        let other = lib.import_folder(&other_src, &sink).unwrap();
+        let shared_hash = sha256_bytes(shared);
+        {
+            let cas = lib.open_cas().unwrap();
+            let entry = cas.entry(&shared_hash).expect("shared blob is indexed");
+            assert!(entry.manifests.contains(&first.manifest_id), "{:?}", entry.manifests);
+            assert!(entry.manifests.contains(&other.manifest_id), "{:?}", entry.manifests);
+        }
+        let old_manifest = Variant::load(&first.model_dir.join(MANIFEST_FILE)).unwrap();
+        let old_id = old_manifest.id.clone();
+        let before = tree_snapshot(&first.model_dir);
+        // Fail after all old removes and add_refs but before delete_unreferenced, so every old ref
+        // must be restored (including the shared blob's reference).
+        let old_ref_ids = lib.removal_ref_ids(&first.model_dir, Some(&old_id));
+        super::fail_replacement_commit_after(old_ref_ids.len() + 2);
+        let new_src = d.path().join("new/Shared");
+        write(&new_src.join("weights.gguf"), b"replacement bytes");
+        let err = lib.import_folder_replacing(&new_src, &sink).unwrap_err();
+        assert!(err.to_string().contains("injected replacement CAS commit failure"), "{err}");
+        assert_eq!(tree_snapshot(&first.model_dir), before, "old model files and manifest are restored");
+        {
+            let cas = lib.open_cas().unwrap();
+            let entry = cas.entry(&shared_hash).expect("shared blob stays indexed");
+            assert!(entry.manifests.contains(&old_id), "old model's shared-blob reference is restored: {:?}", entry.manifests);
+            assert!(entry.manifests.contains(&other.manifest_id), "{:?}", entry.manifests);
+        }
+        let repo = first.model_dir.parent().unwrap();
+        assert!(!fs::read_dir(repo).unwrap().any(|e| e.ok().is_some_and(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            n.starts_with(".plinth-import-") || n.starts_with(".plinth-import-backup-")
+        })));
+        let rep = lib.import_folder_replacing(&new_src, &sink).unwrap();
+        assert_eq!(rep.manifest_id, old_id);
+        assert!(rep.model_dir.join("weights.gguf").is_file());
     }
 
     fn tree_snapshot(root: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
