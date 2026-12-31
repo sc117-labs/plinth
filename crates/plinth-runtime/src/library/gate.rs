@@ -128,13 +128,7 @@ fn clean_lexically(path: &Path) -> PathBuf {
             Component::Prefix(p) => prefix = Some(p.as_os_str().to_owned()),
             Component::RootDir => rooted = true,
             Component::CurDir => {}
-            Component::ParentDir => {
-                if parts.last().is_some_and(|p| p.as_os_str() != std::ffi::OsStr::new("..")) {
-                    parts.pop();
-                } else if !rooted {
-                    parts.push(std::ffi::OsString::from(".."));
-                }
-            }
+            Component::ParentDir => parts.push(std::ffi::OsString::from("..")),
             Component::Normal(name) => parts.push(name.to_owned()),
         }
     }
@@ -224,5 +218,6 @@ mod tests {
         assert_eq!(gate_key(&absolute), after, "absolute and relative spellings name the same store");
         let dotted = PathBuf::from(format!("{name}/."));
         assert_eq!(gate_key(&dotted), after, "trailing dot or separator does not change the store gate");
+        assert_eq!(clean_lexically(Path::new("/a/link/../store")), PathBuf::from("/a/link/../store"), "parent components are not collapsed across unchecked ancestors");
     }
 }

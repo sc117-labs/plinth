@@ -911,9 +911,9 @@ fn unique_partial_beside(dest: &Path) -> PathBuf {
     parent.join(format!(".plinth-partial-{}-{nanos:x}-{n}", std::process::id()))
 }
 
-/// Normalize a store root lexically (drop `.` and trailing separators, collapse `..` where
-/// possible) without resolving links. `symlink_metadata("link/.")` on Unix would otherwise report
-/// the target directory and let a linked root pass the plain-directory check.
+/// Normalize a store root lexically (drop `.` and trailing separators) without resolving links or
+/// collapsing `..` across unchecked ancestors. `symlink_metadata("link/.")` on Unix would otherwise
+/// report the target directory and let a linked root pass the plain-directory check.
 fn normalize_root_path(path: &Path) -> PathBuf {
     let mut prefix: Option<std::ffi::OsString> = None;
     let mut rooted = false;
@@ -923,13 +923,7 @@ fn normalize_root_path(path: &Path) -> PathBuf {
             Component::Prefix(p) => prefix = Some(p.as_os_str().to_owned()),
             Component::RootDir => rooted = true,
             Component::CurDir => {}
-            Component::ParentDir => {
-                if parts.last().is_some_and(|p| p.as_os_str() != std::ffi::OsStr::new("..")) {
-                    parts.pop();
-                } else if !rooted {
-                    parts.push(std::ffi::OsString::from(".."));
-                }
-            }
+            Component::ParentDir => parts.push(std::ffi::OsString::from("..")),
             Component::Normal(name) => parts.push(name.to_owned()),
         }
     }
@@ -1058,11 +1052,13 @@ mod tests {
 
     #[test]
     fn root_spelling_drops_dot_and_trailing_separator_without_resolving_links() {
+        assert_eq!(normalize_root_path(Path::new("a/link/../store")), PathBuf::from("a/link/../store"));
         #[cfg(unix)]
         {
             assert_eq!(normalize_root_path(Path::new("/a/b/.")), PathBuf::from("/a/b"));
             assert_eq!(normalize_root_path(Path::new("/a/b/")), PathBuf::from("/a/b"));
             assert_eq!(normalize_root_path(Path::new("./a/./b")), PathBuf::from("a/b"));
+            assert_eq!(normalize_root_path(Path::new("/a/link/../store")), PathBuf::from("/a/link/../store"));
         }
         #[cfg(windows)]
         {
@@ -1088,5 +1084,26 @@ mod tests {
             assert!(matches!(err, Error::OutsideRoot { .. }), "{suffix}: {err:?}");
             assert!(!outside.join("sha256").exists() && !outside.join("tmp").exists());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn root_with_a_symlinked_ancestor_and_parent_dir_keeps_os_meaning() {
+        let dir = tempfile::tempdir().unwrap();
+        let models = dir.path().join("models");
+        let library = dir.path().join("disks").join("library");
+        let subdir = library.join("subdir");
+        fs::create_dir_all(&models).unwrap();
+        fs::create_dir_all(&subdir).unwrap();
+        std::os::unix::fs::symlink(&subdir, models.join("link")).unwrap();
+        let spelled = models.join("link/../store");
+        let cas = Cas::open(&spelled).unwrap();
+        assert_eq!(cas.root(), spelled.as_path());
+        let src = dir.path().join("src.bin");
+        fs::write(&src, b"semantic store").unwrap();
+        let mut cas = cas;
+        let out = cas.import(&src, &ImportOptions::default()).unwrap();
+        assert!(library.join("store").join("sha256").join(&out.hash[..2]).join(&out.hash).is_file());
+        assert!(!models.join("store").exists(), "must not lexically collapse `..` into a different store");
     }
 }
