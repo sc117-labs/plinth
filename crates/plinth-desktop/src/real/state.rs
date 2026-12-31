@@ -103,6 +103,67 @@ fn merge_ui(base: &Value, external: &Value, local: &Value) -> Value {
     }
 }
 
+/// Inverse three-way merge for rolling back a failed save: base is what this save wrote,
+/// external is the current disk document, and local is the state before this save. For additive
+/// string lists it removes this save's additions, restores this save's removals and keeps any
+/// elements a concurrent writer added after this save (and applies concurrent base removals).
+fn merge_ui_rollback(base: &Value, external: &Value, local: &Value) -> Value {
+    if local == base {
+        return external.clone();
+    }
+    if external == base {
+        return local.clone();
+    }
+    match (base, external, local) {
+        (Value::Object(b), Value::Object(e), Value::Object(l)) => {
+            let mut keys: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+            keys.extend(b.keys().cloned());
+            keys.extend(e.keys().cloned());
+            keys.extend(l.keys().cloned());
+            let mut out = serde_json::Map::new();
+            for k in keys {
+                let bv = b.get(&k);
+                let ev = e.get(&k);
+                let lv = l.get(&k);
+                if lv == bv {
+                    if let Some(v) = ev {
+                        out.insert(k, v.clone());
+                    }
+                } else if ev == bv {
+                    if let Some(v) = lv {
+                        out.insert(k, v.clone());
+                    }
+                } else if let (Some(bv), Some(ev), Some(lv)) = (bv, ev, lv) {
+                    out.insert(k.clone(), merge_ui_rollback(bv, ev, lv));
+                } else if let Some(v) = lv {
+                    out.insert(k, v.clone());
+                }
+            }
+            Value::Object(out)
+        }
+        (Value::Array(b), Value::Array(e), Value::Array(l)) => {
+            let all_strings = b.iter().chain(e).chain(l).all(Value::is_string);
+            if all_strings {
+                // Keep the local (pre-save) list, except elements that were already in the base
+                // and a concurrent writer removed, then append the concurrent writer's additions.
+                let mut out: Vec<Value> = l
+                    .iter()
+                    .filter(|v| !(b.contains(v) && !e.contains(v)))
+                    .cloned()
+                    .collect();
+                for v in e {
+                    if !b.contains(v) && !out.contains(v) {
+                        out.push(v.clone());
+                    }
+                }
+                return Value::Array(out);
+            }
+            local.clone()
+        }
+        _ => local.clone(),
+    }
+}
+
 pub fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
@@ -980,7 +1041,7 @@ impl App {
                     Some(bytes) => super::settings::load_ui_from_bytes(bytes),
                     None => super::settings::load_ui_from_bytes(&[]),
                 };
-                let merged = merge_ui(&base, &external, &local);
+                let merged = merge_ui_rollback(&base, &external, &local);
                 let bytes = serde_json::to_vec_pretty(&merged).map_err(std::io::Error::other)?;
                 plinth_runtime::settings::atomic_write_bytes(&self.ui_path, &bytes)?;
                 let baseline = match unpublished_memory {

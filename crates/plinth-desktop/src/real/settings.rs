@@ -1175,6 +1175,60 @@ mod tests {
         assert_eq!(next["update_mode"], "remind", "the failed value is still not published: {next}");
     }
 
+    /// End-to-end rollback for the same additive list edited by this save and extended by a
+    /// concurrent CLI write: rollback removes this save's addition and keeps the CLI's later one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_failed_save_rollback_removes_local_list_additions_but_keeps_later_cli_ones() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let a = d.path().join("A");
+        let b = d.path().join("B");
+        let c = d.path().join("C");
+        for path in [&a, &b, &c] {
+            std::fs::create_dir_all(path).unwrap();
+        }
+        std::fs::write(
+            d.path().join("desktop-ui.json"),
+            json!({ "theme": "light", "engine_scan": [a.display().to_string()] }).to_string(),
+        )
+        .unwrap();
+        let app = Arc::new(App::for_test(d.path()));
+        app.settings.lock().unwrap().active_library = Some(d.path().join("lib"));
+        std::fs::write(d.path().join("settings.json"), br#"{"gateway_port":17871}"#).unwrap();
+        let lock_path = d.path().join("settings.json.lock");
+        let lock_file = std::fs::OpenOptions::new().create(true).read(true).write(true).open(&lock_path).unwrap();
+        lock_file.try_lock().expect("hold the runtime profile lock");
+        let app2 = app.clone();
+        let patch = json!({ "engine_scan": [a.display().to_string(), b.display().to_string()] });
+        let task = tokio::spawn(async move { set(&app2, patch).await });
+        let ui_path = d.path().join("desktop-ui.json");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let wrote = std::fs::read(&ui_path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+                .is_some_and(|v| v["engine_scan"].as_array().is_some_and(|list| list.len() == 2));
+            if wrote {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "the desktop list edit did not reach disk");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        let (dirs, added) = plinth_runtime::settings::add_engine_scan_dir(d.path(), &c).unwrap();
+        assert!(added && dirs.len() == 3);
+        drop(lock_file);
+
+        let refused = task.await.expect("the save task does not panic").expect_err("the runtime save fails");
+        assert!(!refused.contains("settings_not_saved"), "the rollback succeeded: {refused}");
+        let stored = stored_ui(&app);
+        let expected = json!([a.display().to_string(), c.display().to_string()]);
+        assert_eq!(stored["engine_scan"], expected, "the save's added folder is removed and the later CLI folder kept: {stored}");
+        assert_eq!(stored["theme"], "light");
+        assert_eq!(stored["update_mode"], "auto", "the default update mode stays in memory/file");
+        app.save_ui();
+        assert_eq!(stored_ui(&app)["engine_scan"], expected, "a following save still keeps the CLI folder");
+    }
+
     /// Fresh profile, both a CLI and the desktop add `engine_scan` before the first desktop save:
     /// the two added lists are unioned instead of one overwriting the other.
     #[tokio::test]
