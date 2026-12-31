@@ -703,3 +703,65 @@ fn the_hash_of_a_file_is_the_same_read_only_and_recorded() {
     assert_eq!(digest(&lib, &f, true, &NoProgress).unwrap(), sha(b"abc"));
     assert_eq!(model_digest::known(&lib, &f), Some(sha(b"abc")));
 }
+
+#[test]
+fn apply_leaves_a_preexisting_partial_file_or_directory_untouched() {
+    let src = b"0123456789abcdef";
+    let dst = b"ABCDEFGHIJKLMNOP";
+    let patch = patch_for(src, dst, &[(0, 16)]);
+    for as_dir in [false, true] {
+        let (_t, s, p, d) = files(src, &patch);
+        let user = partial_path(&d);
+        if as_dir {
+            std::fs::create_dir(&user).unwrap();
+            std::fs::write(user.join("keep.txt"), b"user notes").unwrap();
+        } else {
+            std::fs::write(&user, b"user partial file").unwrap();
+        }
+        apply(&s, &p, &d, &sha(dst), Some(&sha(src)), &roomy(), &NoProgress).unwrap();
+        assert_eq!(std::fs::read(&d).unwrap(), dst);
+        if as_dir {
+            assert_eq!(std::fs::read(user.join("keep.txt")).unwrap(), b"user notes", "preexisting partial directory untouched");
+        } else {
+            assert_eq!(std::fs::read(&user).unwrap(), b"user partial file", "preexisting partial file untouched");
+        }
+    }
+}
+
+#[test]
+fn a_failed_apply_cleans_only_its_own_hidden_stage_and_keeps_a_preexisting_partial() {
+    struct CancelNow;
+    impl Progress for CancelNow {
+        fn event(&self, _: ProgressEvent) {}
+        fn cancelled(&self) -> bool {
+            true
+        }
+    }
+    let src = b"0123456789abcdef";
+    let dst = b"ABCDEFGHIJKLMNOP";
+    let patch = patch_for(src, dst, &[(0, 16)]);
+    for as_dir in [false, true] {
+        let (t, s, p, d) = files(src, &patch);
+        let user = partial_path(&d);
+        if as_dir {
+            std::fs::create_dir(&user).unwrap();
+            std::fs::write(user.join("keep.txt"), b"user notes").unwrap();
+        } else {
+            std::fs::write(&user, b"user partial file").unwrap();
+        }
+        let err = apply(&s, &p, &d, &sha(dst), Some(&sha(src)), &roomy(), &CancelNow).unwrap_err();
+        assert!(matches!(err, Error::Cancelled), "{err:?}");
+        assert!(!d.exists());
+        if as_dir {
+            assert_eq!(std::fs::read(user.join("keep.txt")).unwrap(), b"user notes", "failed apply did not delete the user's partial directory");
+        } else {
+            assert_eq!(std::fs::read(&user).unwrap(), b"user partial file", "failed apply did not delete the user's partial file");
+        }
+        let names: Vec<String> = std::fs::read_dir(t.path()).unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        let mut sorted = names.clone();
+        sorted.sort();
+        assert_eq!(sorted, vec!["base.basalt", "delta.bin", "out.basalt.partial"], "only source, patch and user entry remain: {names:?}");
+    }
+}

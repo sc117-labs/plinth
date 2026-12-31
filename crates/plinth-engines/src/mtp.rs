@@ -1142,7 +1142,8 @@ fn apply_safe(
     let limits = Limits::capped(tier.size).with_budget(budget.cloned());
     let r = bpd::apply(path, patch, &tmp, tier.new_sha256, Some(tier.old_sha256), &limits, sink);
     if let Err(e) = r {
-        delete_and_give_back(budget, &bpd::partial_path(&tmp), "an unfinished MTP output was deleted");
+        // `apply` cleans only its own private hidden staging file and gives its charge back; do not
+        // touch the legacy predictable `<tmp>.partial` name, which may be a user file.
         delete_and_give_back(budget, &tmp, "an unfinished MTP output was deleted");
         return Err(e);
     }

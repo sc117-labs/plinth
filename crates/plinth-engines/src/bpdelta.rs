@@ -7,10 +7,11 @@
 //! the file instead of a new upload.
 //!
 //! What this module holds: the header and record parsing (strict, nothing is written for a malformed patch), and the streaming
-//! applier: the source is only read, the output is hashed while it is written to `<name>.partial` and renamed only when its
-//! SHA-256 is the expected one, so an interrupted or wrong run leaves no file that looks finished. The write cap, the free-space
-//! reserve and `PLINTH_MAX_NEW_BYTES` apply, and the bytes are charged on the partial file with the record moved to the final name
-//! by the rename.
+//! applier: the source is only read, the output is hashed while it is written to a fresh hidden staging file beside the target
+//! and renamed only when its SHA-256 is the expected one, so an interrupted or wrong run leaves no file that looks finished and
+//! any pre-existing `<name>.partial` file or directory the person had is never deleted or overwritten. The write cap, the
+//! free-space reserve and `PLINTH_MAX_NEW_BYTES` apply, and the bytes are charged on the staging file with the record moved to the
+//! final name by the rename.
 //!
 //! Two callers use it: the native Basalt pack (a 4.17 GB patch from the official base, or the 34.4 GB pack) and the MTP upgrade of
 //! an SF117 GGUF shard (`crate::mtp`). The reference applier this was written from is the Python `apply_basalt_delta.py` Gemini酱
@@ -241,7 +242,7 @@ fn reserve_refusal(written: u64, free: u64, reserve: u64) -> Error {
 struct Stream<'a> {
     src: &'a Path,
     dst: &'a Path,
-    /// The file being written (`dst` with `.partial`): the charge is recorded on it and moves to `dst` with the rename.
+    /// The private staging file being written beside `dst`: the charge is recorded on it and moves to `dst` with the rename.
     partial: &'a Path,
     limits: &'a Limits,
     tally: Option<&'a plinth_runtime::budget::Tally>,
@@ -330,10 +331,11 @@ pub struct ApplyReport {
     pub seconds: f64,
 }
 
-/// Applies `patch` to `src`, writing `dst` (through `dst.partial` and one rename), and checks every hash first. `expected_dst` is
-/// the published SHA-256 of the output (the pack's known value): the patch's header must name it too. `expected_src` is the
-/// published hash of the base pack when the caller knows it; the header must name it. Nothing is written when the patch is
-/// malformed, and `dst` is never created unless the output hashes to `expected_dst`.
+/// Applies `patch` to `src`, writing `dst` through a fresh hidden staging file beside it and one rename, and checks every hash
+/// first. `expected_dst` is the published SHA-256 of the output (the pack's known value): the patch's header must name it too.
+/// `expected_src` is the published hash of the base pack when the caller knows it; the header must name it. Nothing is written
+/// when the patch is malformed, and `dst` is never created unless the output hashes to `expected_dst`. Any pre-existing
+/// `<dst>.partial` entry (file or directory) belongs to the caller/person and is never deleted or overwritten.
 pub fn apply(src: &Path, patch: &Path, dst: &Path, expected_dst: &str, expected_src: Option<&str>, limits: &Limits, sink: &dyn Progress) -> Result<ApplyReport> {
     let started = Instant::now();
     let mut hf = File::open(patch).at(patch)?;
@@ -371,9 +373,6 @@ pub fn apply(src: &Path, patch: &Path, dst: &Path, expected_dst: &str, expected_
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent).at(parent)?;
     }
-    let partial = partial_path(dst);
-    // An earlier interrupted run leaves a partial file, never a final one; it is not trusted for a resume, so it starts over.
-    delete_unfinished(limits, &partial, None, "an unfinished Basalt patch output was deleted");
     let space_dir = dst.parent().unwrap_or(Path::new("."));
     let free = free_space(limits, space_dir)?;
     if free < limits.reserve {
@@ -388,7 +387,16 @@ pub fn apply(src: &Path, patch: &Path, dst: &Path, expected_dst: &str, expected_
         Some(b) => Some(b.begin("basalt native pack", header.file_size)?),
         None => None,
     };
-    let inner = apply_inner(src, patch, dst, &partial, &header, &records, limits, tally.as_ref(), sink);
+    let (partial, out) = match create_staging_file(dst) {
+        Ok(v) => v,
+        Err(e) => {
+            if let Some(t) = &tally {
+                let _ = t.finish();
+            }
+            return Err(e);
+        }
+    };
+    let inner = apply_inner(src, patch, dst, &partial, out, &header, &records, limits, tally.as_ref(), sink);
     match inner {
         Ok((src_sha, dst_sha)) => Ok(ApplyReport {
             output: dst.to_path_buf(),
@@ -405,6 +413,33 @@ pub fn apply(src: &Path, patch: &Path, dst: &Path, expected_dst: &str, expected_
             Err(e)
         }
     }
+}
+
+/// Create a fresh hidden staging file next to `dst` with `create_new`; an existing entry is never
+/// overwritten, and the caller owns (and cleans) exactly the file this returns.
+fn create_staging_file(dst: &Path) -> Result<(PathBuf, File)> {
+    use std::ffi::OsString;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let parent = dst.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let name = dst.file_name().unwrap_or_else(|| std::ffi::OsStr::new("pack.basalt"));
+    for attempt in 0..64u64 {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let mut hidden = OsString::from(".");
+        hidden.push(name);
+        hidden.push(format!(".{}-{nanos:x}-{n}-{attempt}.partial", std::process::id()));
+        let path = parent.join(hidden);
+        match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(source) => return Err(Error::Io { path, source }),
+        }
+    }
+    Err(Error::Io {
+        path: parent.to_path_buf(),
+        source: std::io::Error::other("could not create a private Basalt staging file"),
+    })
 }
 
 /// Deletes the unfinished output of a run (`dst.partial`) and gives back what the ledger charged for it - but only when it is
@@ -438,13 +473,13 @@ fn apply_inner(
     patch: &Path,
     dst: &Path,
     partial: &Path,
+    out: File,
     header: &PatchHeader,
     records: &[Record],
     limits: &Limits,
     tally: Option<&plinth_runtime::budget::Tally>,
     sink: &dyn Progress,
 ) -> Result<(String, String)> {
-    let out = OpenOptions::new().write(true).create_new(true).open(partial).at(partial)?;
     let task = "apply basalt delta".to_string();
     let what = format!("Applying {} to {} ({:.1} GB)", patch.display(), src.display(), header.file_size as f64 / 1e9);
     let mut s = Stream {
@@ -523,7 +558,9 @@ fn apply_inner(
     Ok((hex::encode(header.src_sha256), dst_sha))
 }
 
-/// The unfinished output of `dst`: `<name>.partial` (the final name is only used after the hashes match).
+/// The old predictable partial name `<name>.partial` for `dst`. `apply` no longer writes to or
+/// deletes this path; it is kept for callers/tests that inspect or clean that legacy name, which
+/// may belong to the person.
 pub fn partial_path(dst: &Path) -> PathBuf {
     let mut name = dst.file_name().map(|n| n.to_os_string()).unwrap_or_else(|| "pack.basalt".into());
     name.push(".partial");
