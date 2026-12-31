@@ -123,6 +123,10 @@ impl Library {
         // legacy sidecar only when that file already exists.
         let _settings_lock = settings_lock::FolderSettingsLock::acquire_existing(&folder)
             .map_err(settings_lock::SettingsLockError::into_error)?;
+        {
+            let mut cas = self.open_cas()?;
+            self.recover_pending_replacement_locked(&folder, &mut cas)?;
+        }
         self.remove_folder_locked(&folder, delete_sources, expected, recycler)
     }
 

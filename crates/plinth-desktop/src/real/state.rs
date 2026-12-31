@@ -52,6 +52,25 @@ fn merge_ui(base: &Value, external: &Value, local: &Value) -> Value {
                     if let Some(v) = lv {
                         out.insert(k, v.clone());
                     }
+                } else if bv.is_none() {
+                    // Both sides added this key where the base had none (a fresh profile's first
+                    // save, for example): additive string lists such as engine_scan are unioned
+                    // so neither writer's folders are dropped; other values keep the local side.
+                    match (ev, lv) {
+                        (Some(Value::Array(e)), Some(Value::Array(l))) if e.iter().chain(l).all(Value::is_string) => {
+                            let mut merged = e.clone();
+                            for value in l {
+                                if !merged.contains(value) {
+                                    merged.push(value.clone());
+                                }
+                            }
+                            out.insert(k, Value::Array(merged));
+                        }
+                        (_, Some(v)) => {
+                            out.insert(k, v.clone());
+                        }
+                        _ => {}
+                    }
                 } else if let (Some(bv), Some(ev), Some(lv)) = (bv, ev, lv) {
                     out.insert(k.clone(), merge_ui(bv, ev, lv));
                 } else if let Some(v) = lv {
@@ -77,6 +96,82 @@ fn merge_ui(base: &Value, external: &Value, local: &Value) -> Value {
                     }
                     return Value::Array(out);
                 }
+            }
+            local.clone()
+        }
+        _ => local.clone(),
+    }
+}
+
+/// Inverse three-way merge for rolling back a failed save: base is what this save wrote,
+/// external is the current disk document, and local is the state before this save. For additive
+/// string lists it removes this save's additions, restores this save's removals and keeps any
+/// elements a concurrent writer added after this save (and applies concurrent base removals).
+fn merge_ui_rollback(base: &Value, external: &Value, local: &Value) -> Value {
+    if local == base {
+        return external.clone();
+    }
+    if external == base {
+        return local.clone();
+    }
+    match (base, external, local) {
+        (Value::Object(b), Value::Object(e), Value::Object(l)) => {
+            let mut keys: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+            keys.extend(b.keys().cloned());
+            keys.extend(e.keys().cloned());
+            keys.extend(l.keys().cloned());
+            let mut out = serde_json::Map::new();
+            for k in keys {
+                let bv = b.get(&k);
+                let ev = e.get(&k);
+                let lv = l.get(&k);
+                if lv == bv {
+                    if let Some(v) = ev {
+                        out.insert(k, v.clone());
+                    }
+                } else if ev == bv {
+                    if let Some(v) = lv {
+                        out.insert(k, v.clone());
+                    }
+                } else if let (Some(bv), Some(ev), Some(lv)) = (bv, ev, lv) {
+                    out.insert(k.clone(), merge_ui_rollback(bv, ev, lv));
+                } else if let (Some(Value::Array(b)), Some(Value::Array(e)), None) = (bv, ev, lv) {
+                    // The pre-save document had no such key: treat the absent local list as empty
+                    // so this save's additions are removed while a concurrent writer's additions
+                    // are kept (for example a fresh profile engine_scan).
+                    if b.iter().chain(e).all(Value::is_string) {
+                        let mut remaining: Vec<Value> = Vec::new();
+                        for value in e {
+                            if !b.contains(value) && !remaining.contains(value) {
+                                remaining.push(value.clone());
+                            }
+                        }
+                        if !remaining.is_empty() {
+                            out.insert(k, Value::Array(remaining));
+                        }
+                    }
+                } else if let Some(v) = lv {
+                    out.insert(k, v.clone());
+                }
+            }
+            Value::Object(out)
+        }
+        (Value::Array(b), Value::Array(e), Value::Array(l)) => {
+            let all_strings = b.iter().chain(e).chain(l).all(Value::is_string);
+            if all_strings {
+                // Keep the local (pre-save) list, except elements that were already in the base
+                // and a concurrent writer removed, then append the concurrent writer's additions.
+                let mut out: Vec<Value> = l
+                    .iter()
+                    .filter(|v| !(b.contains(v) && !e.contains(v)))
+                    .cloned()
+                    .collect();
+                for v in e {
+                    if !b.contains(v) && !out.contains(v) {
+                        out.push(v.clone());
+                    }
+                }
+                return Value::Array(out);
             }
             local.clone()
         }
@@ -400,6 +495,16 @@ pub enum Slot {
     Failed,
     /// Only while the slot is being swapped.
     Empty,
+}
+
+/// What one successful desktop-preferences write wrote and what it found before writing.
+pub struct UiWrite {
+    /// The merged value that was actually written and is safe to publish in memory.
+    pub merged: Value,
+    /// The exact bytes written to desktop-ui.json (the identity used by a conditional rollback).
+    pub written: Vec<u8>,
+    /// The exact bytes on disk before this write, read under the same file lock.
+    pub before: Option<Vec<u8>>,
 }
 
 pub struct App {
@@ -846,10 +951,17 @@ impl App {
 
     /// Write the desktop preferences under the shared cross-process lock, atomically and with fsync. If the
     /// command line changed another field since the baseline this process read or wrote, a three-way merge
-    /// keeps those external changes instead of overwriting them with the stale in-memory snapshot. Returns
-    /// the value actually saved so the caller can publish the merged value. Best-effort callers use
-    /// [`save_ui`]; a caller that must not publish an unsaved change gets the error instead of a silent write.
+    /// keeps those external changes instead of overwriting them with the stale in-memory snapshot. A fresh
+    /// profile that has no desktop-ui.json yet (no baseline) still merges with the current disk document so
+    /// CLI-written fields such as engine_scan and disk-only fields survive the desktop's first save.
+    /// Returns the value actually saved so the caller can publish the merged value.
     pub fn write_ui(&self, v: &Value) -> std::io::Result<Value> {
+        self.write_ui_commit(v).map(|write| write.merged)
+    }
+
+    /// The write half used by a caller that may need a conditional rollback: it also returns the exact
+    /// bytes written and the previous disk bytes, both captured under the same cross-process lock.
+    pub fn write_ui_commit(&self, v: &Value) -> std::io::Result<UiWrite> {
         let _lock = plinth_runtime::settings::lock_json_file(&self.ui_path)?;
         let disk = match std::fs::read(&self.ui_path) {
             Ok(bytes) => Some(bytes),
@@ -858,32 +970,126 @@ impl App {
         };
         let baseline = self.ui_baseline.lock().unwrap().clone();
         let mut out = v.clone();
-        if let (Some(disk_bytes), Some(base_bytes)) = (&disk, &baseline) {
-            if disk_bytes != base_bytes {
-                let base = super::settings::load_ui_from_bytes(base_bytes);
+        match (&disk, &baseline) {
+            (Some(disk_bytes), Some(base_bytes)) => {
+                if disk_bytes != base_bytes {
+                    let base = super::settings::load_ui_from_bytes(base_bytes);
+                    let current = super::settings::load_ui_from_bytes(disk_bytes);
+                    out = merge_ui(&base, &current, &out);
+                }
+            }
+            (Some(disk_bytes), None) => {
+                // This process started before desktop-ui.json existed. Treat the defaults it loaded as
+                // the base so disk-only fields (CLI engine_scan, fields from another writer) are kept
+                // while this local write still takes effect.
+                let base = super::settings::load_ui_from_bytes(&[]);
                 let current = super::settings::load_ui_from_bytes(disk_bytes);
                 out = merge_ui(&base, &current, &out);
             }
+            _ => {}
         }
         let bytes = serde_json::to_vec_pretty(&out).map_err(std::io::Error::other)?;
         plinth_runtime::settings::atomic_write_bytes(&self.ui_path, &bytes)?;
-        *self.ui_baseline.lock().unwrap() = Some(bytes);
-        Ok(out)
+        *self.ui_baseline.lock().unwrap() = Some(bytes.clone());
+        Ok(UiWrite { merged: out, written: bytes, before: disk })
     }
 
-    /// Put the desktop file back exactly as the previous save found it: its bytes when it existed,
-    /// or no file when it did not. Used when the matching runtime save fails after the desktop file
-    /// was written, so a restart cannot see a preference this save did not complete.
-    pub fn restore_ui(&self, before: &Option<Vec<u8>>) -> std::io::Result<()> {
+    /// Roll back a desktop write after the runtime half of the same save failed. The file lock is
+    /// taken and the current bytes are compared with the bytes this save wrote. If no other writer
+    /// changed the file since, the exact previous bytes are restored (or the file removed when it
+    /// did not exist). If a concurrent writer (for example the CLI adding engine_scan) changed the
+    /// file after this write, the failed local change is backed out of the current document by an
+    /// inverse three-way merge, keeping the concurrent write. The merge baseline is kept aligned
+    /// with the unpublished in-memory preferences passed by the caller, so a following save_ui
+    /// still merges with (and keeps) the concurrent disk fields instead of overwriting them.
+    pub fn restore_ui_if_unchanged(&self, before: &Option<Vec<u8>>, expected_written: Option<&[u8]>) -> std::io::Result<()> {
+        let memory = self.ui.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        self.restore_ui_inner(before, expected_written, Some(&memory))
+    }
+
+    /// The same rollback for a caller that already holds the ui mutex and can hand over the
+    /// unpublished in-memory preferences without taking the lock again.
+    pub(crate) fn restore_ui_if_unchanged_with_memory(
+        &self,
+        before: &Option<Vec<u8>>,
+        expected_written: Option<&[u8]>,
+        unpublished_memory: &Value,
+    ) -> std::io::Result<()> {
+        self.restore_ui_inner(before, expected_written, Some(unpublished_memory))
+    }
+
+    fn restore_ui_inner(&self, before: &Option<Vec<u8>>, expected_written: Option<&[u8]>, unpublished_memory: Option<&Value>) -> std::io::Result<()> {
         #[cfg(test)]
         if RESTORE_UI_FAILS.with(|f| f.replace(false)) {
             return Err(std::io::Error::other("test: the desktop file cannot be restored"));
         }
         let _lock = plinth_runtime::settings::lock_json_file(&self.ui_path)?;
+        let current = match std::fs::read(&self.ui_path) {
+            Ok(bytes) => Some(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        if let Some(expected) = expected_written {
+            if current.as_deref() == Some(expected) {
+                return self.restore_ui_exact(before, unpublished_memory);
+            }
+        } else if current.is_none() {
+            return self.restore_ui_exact(before, unpublished_memory);
+        }
+        match current {
+            None => {
+                // Another writer deleted the file after this save wrote it: keep that deletion.
+                *self.ui_baseline.lock().unwrap() = None;
+                Ok(())
+            }
+            Some(cur_bytes) => {
+                let Some(expected) = expected_written else {
+                    return self.restore_ui_exact(before, unpublished_memory);
+                };
+                match serde_json::from_slice::<Value>(&cur_bytes) {
+                    Ok(Value::Object(_)) => {}
+                    _ => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("{} changed to a document that is not a JSON object during rollback; leaving it as it is", self.ui_path.display()),
+                        ))
+                    }
+                }
+                let base = super::settings::load_ui_from_bytes(expected);
+                let external = super::settings::load_ui_from_bytes(&cur_bytes);
+                let local = match before {
+                    Some(bytes) => super::settings::load_ui_from_bytes(bytes),
+                    None => super::settings::load_ui_from_bytes(&[]),
+                };
+                let merged = merge_ui_rollback(&base, &external, &local);
+                let bytes = serde_json::to_vec_pretty(&merged).map_err(std::io::Error::other)?;
+                plinth_runtime::settings::atomic_write_bytes(&self.ui_path, &bytes)?;
+                let baseline = match unpublished_memory {
+                    Some(memory) => serde_json::to_vec_pretty(memory).map_err(std::io::Error::other)?,
+                    None => bytes,
+                };
+                *self.ui_baseline.lock().unwrap() = Some(baseline);
+                Ok(())
+            }
+        }
+    }
+
+    /// Compatibility entry point: the expected written bytes are the last bytes this process wrote.
+    #[allow(dead_code)]
+    pub fn restore_ui(&self, before: &Option<Vec<u8>>) -> std::io::Result<()> {
+        let expected = self.ui_baseline.lock().unwrap().clone();
+        self.restore_ui_if_unchanged(before, expected.as_deref())
+    }
+
+    fn restore_ui_exact(&self, before: &Option<Vec<u8>>, unpublished_memory: Option<&Value>) -> std::io::Result<()> {
         match before {
             Some(bytes) => {
                 plinth_runtime::settings::atomic_write_bytes(&self.ui_path, bytes)?;
-                *self.ui_baseline.lock().unwrap() = Some(bytes.clone());
+                let baseline = match unpublished_memory {
+                    Some(memory) => serde_json::to_vec_pretty(memory).map_err(std::io::Error::other)?,
+                    None => bytes.clone(),
+                };
+                *self.ui_baseline.lock().unwrap() = Some(baseline);
                 Ok(())
             }
             None => {

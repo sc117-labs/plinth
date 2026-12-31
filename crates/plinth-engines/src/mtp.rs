@@ -42,8 +42,10 @@
 //! journal and the free-space reading all belong to the file's own volume.
 //!
 //! **The upgrade never touches a file it cannot verify.** The patch is downloaded with the library's own resumable downloader and
-//! charged to `PLINTH_MAX_NEW_BYTES` like any other write. The safe route (default) writes the patched file to a temp file next to
-//! the original, checks the output hash and replaces the original in one atomic rename, so a failure leaves the original untouched.
+//! charged to `PLINTH_MAX_NEW_BYTES` like any other write. The safe route (default) writes the patched file into a fresh private
+//! owned staging folder next to the original, checks the output hash and replaces the original in one atomic rename, so a failure
+//! leaves the original untouched. The legacy predictable `<file>.mtp-new` path is never written, deleted or overwritten; owned
+//! abandoned staging folders from an interrupted run are reclaimed by the next safe upgrade, with their ledger charges returned.
 //! The in-place route (only when there is no room for a second copy) first saves the original bytes of every patched range to a
 //! journal next to the file, fsyncs it, then patches in place and verifies; a failure, a cancel or a crash is undone from the
 //! journal by [`recover`], which restores the old bytes and checks them.
@@ -65,6 +67,7 @@ use crate::download::{DownloadRequest, Downloader};
 use crate::error::{Error, IoContext, Result};
 use crate::library::Library;
 use crate::model_digest;
+use crate::staging::StagingDir;
 use plinth_runtime::budget::{Budget, Deleted, Tally};
 use plinth_runtime::filelock::{file_identity, identity_of};
 use plinth_runtime::library::{folder_files, import_sidecar, MANIFEST_FILE};
@@ -1121,8 +1124,108 @@ fn retire_journal(budget: Option<&Budget>, journal: &Path, path: &Path) -> bool 
     true
 }
 
-/// The safe route: patch into a temp file next to the original, verify it, then replace the original in one atomic rename. A failure
-/// leaves the original as it was and gives back what it charged for the temp files it deletes.
+const MTP_STAGE_PREFIX: &str = ".plinth-staging-mtp-safe-";
+const MTP_STAGE_OWNER_SUFFIX: &str = ".owner";
+const MTP_STAGE_OWNER_TEXT: &[u8] = b"plinth-mtp-safe-staging-v1\n";
+const MTP_TEMP_FILE: &str = "new-model.bin";
+
+fn mtp_stage_owner_path(stage: &Path) -> PathBuf {
+    let mut name = stage.file_name().unwrap_or_default().to_os_string();
+    name.push(MTP_STAGE_OWNER_SUFFIX);
+    stage.with_file_name(name)
+}
+
+fn plain_regular_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && !plinth_runtime::path_safe::metadata_is_link(&meta))
+}
+
+fn mtp_stage_owner_valid(path: &Path) -> bool {
+    plain_regular_file(path)
+        && std::fs::symlink_metadata(path).is_ok_and(|m| m.len() == MTP_STAGE_OWNER_TEXT.len() as u64)
+        && std::fs::read(path).is_ok_and(|bytes| bytes == MTP_STAGE_OWNER_TEXT)
+}
+
+fn collect_plain_stage_files(path: &Path, out: &mut Vec<(PathBuf, u64)>) -> bool {
+    let Ok(meta) = std::fs::symlink_metadata(path) else { return false };
+    if plinth_runtime::path_safe::metadata_is_link(&meta) {
+        return false;
+    }
+    if meta.is_file() {
+        out.push((path.to_path_buf(), meta.len()));
+        return true;
+    }
+    if meta.is_dir() {
+        let Ok(entries) = std::fs::read_dir(path) else { return false };
+        for entry in entries {
+            let Ok(entry) = entry else { return false };
+            if !collect_plain_stage_files(&entry.path(), out) {
+                return false;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+/// Reclaim private MTP safe staging folders left by an interrupted upgrade. Only plain folders
+/// with our reserved prefix, a valid ownership sidecar and no live sidecar lock are removed (plus
+/// orphaned valid sidecars); legacy `<file>.mtp-new` paths and foreign entries are never touched.
+/// Any bytes charged for files inside the removed folder are returned to the ledger.
+fn cleanup_abandoned_mtp_stages(parent: &Path, budget: Option<&Budget>) {
+    let Ok(entries) = std::fs::read_dir(parent) else { return };
+    let mut refunds: Vec<Deleted> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        if let Some(stage_name) = name.strip_suffix(MTP_STAGE_OWNER_SUFFIX) {
+            if !stage_name.starts_with(MTP_STAGE_PREFIX) || parent.join(stage_name).exists() || !mtp_stage_owner_valid(&path) {
+                continue;
+            }
+            let Ok(owner_file) = OpenOptions::new().read(true).write(true).open(&path) else { continue };
+            if owner_file.try_lock().is_ok() {
+                drop(owner_file);
+                let _ = std::fs::remove_file(&path);
+            }
+            continue;
+        }
+        if !name.starts_with(MTP_STAGE_PREFIX) {
+            continue;
+        }
+        let is_plain_dir = std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir() && !plinth_runtime::path_safe::metadata_is_link(&m));
+        if !is_plain_dir {
+            continue;
+        }
+        let owner_path = mtp_stage_owner_path(&path);
+        if !mtp_stage_owner_valid(&owner_path) {
+            continue;
+        }
+        let Ok(owner_file) = OpenOptions::new().read(true).write(true).open(&owner_path) else { continue };
+        if owner_file.try_lock().is_err() {
+            continue;
+        }
+        let mut files = Vec::new();
+        if !collect_plain_stage_files(&path, &mut files) {
+            continue;
+        }
+        if std::fs::remove_dir_all(&path).is_ok() {
+            drop(owner_file);
+            let _ = std::fs::remove_file(&owner_path);
+            for (p, freed) in files {
+                refunds.push(Deleted { path: p, freed });
+            }
+        }
+    }
+    if let Some(b) = budget {
+        if !refunds.is_empty() {
+            let _ = b.give_back_deleted(&refunds, "an abandoned MTP staging folder was deleted");
+        }
+    }
+}
+
+/// The safe route: patch into a fresh private owned staging folder beside the original, verify it,
+/// then replace the original in one atomic rename. The legacy predictable `<file>.mtp-new` path is
+/// never written, deleted or overwritten; a failure leaves the original and any foreign entry as
+/// they were and gives back what it charged for files it deletes inside its private folder.
 fn apply_safe(
     path: &Path,
     patch: &Path,
@@ -1138,32 +1241,81 @@ fn apply_safe(
             path.display()
         )));
     }
-    let tmp = temp_path(path);
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    cleanup_abandoned_mtp_stages(parent, budget);
+    let stage = StagingDir::new(parent, "mtp-safe")?;
+    let stage_dir = stage.path().to_path_buf();
+    let owner_path = mtp_stage_owner_path(&stage_dir);
+    let mut owner_file = match OpenOptions::new().write(true).create_new(true).open(&owner_path) {
+        Ok(f) => f,
+        Err(source) => {
+            drop(stage);
+            return Err(Error::Io { path: owner_path, source });
+        }
+    };
+    let setup = (|| -> std::io::Result<()> {
+        // Lock the sidecar before writing the ownership text, so cleanup never sees an owned
+        // sidecar it can lock while this attempt is still active.
+        match owner_file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "MTP staging owner lock is busy"))
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(e),
+        }
+        owner_file.write_all(MTP_STAGE_OWNER_TEXT)?;
+        owner_file.sync_all()
+    })();
+    if let Err(source) = setup {
+        drop(owner_file);
+        drop(stage);
+        let _ = std::fs::remove_file(&owner_path);
+        return Err(Error::Io { path: owner_path, source });
+    }
+    let tmp = stage_dir.join(MTP_TEMP_FILE);
     let limits = Limits::capped(tier.size).with_budget(budget.cloned());
     let r = bpd::apply(path, patch, &tmp, tier.new_sha256, Some(tier.old_sha256), &limits, sink);
     if let Err(e) = r {
-        delete_and_give_back(budget, &bpd::partial_path(&tmp), "an unfinished MTP output was deleted");
-        delete_and_give_back(budget, &tmp, "an unfinished MTP output was deleted");
+        // `apply` cleans only its own private hidden staging file and gives its charge back; never
+        // touch the legacy predictable `<file>.mtp-new`, which may be a user file.
+        drop(stage);
+        drop(owner_file);
+        if !stage_dir.exists() {
+            let _ = std::fs::remove_file(&owner_path);
+        }
         return Err(e);
     }
-    // The temporary file is a new identity, and the replace makes it the model file: the protocol locks it before that happens and
-    // checks that the entry still names the locked file, so the new identity is protected from the moment it is created as the
-    // replacement and a replace by something else is not overwritten by ours.
+    // The temporary file is a new identity inside this attempt's fresh private folder, and the
+    // replace makes it the model file: the protocol locks it before that happens and checks that the
+    // entry still names the locked file, so the new identity is protected from the moment it is
+    // created as the replacement and a replace by something else is not overwritten by ours.
     let tmp_lock = match plinth_runtime::filelock::replace_locked(path, &tmp, lock) {
         Ok(l) => l,
         Err(e) => {
             delete_and_give_back(budget, &tmp, "an MTP output was deleted because the model changed under the upgrade");
+            drop(stage);
+            drop(owner_file);
+            if !stage_dir.exists() {
+                let _ = std::fs::remove_file(&owner_path);
+            }
             return Err(Error::from(e));
         }
     };
-    // The bytes the applier charged on the temp file are now the model file, so the record follows it (the old copy is gone).
+    // The bytes the applier charged on the temp file are now the model file, so the record follows the rename (the old copy is gone).
     if let Some(b) = budget {
         let _ = b.rename_charged(&tmp, path);
+    }
+    drop(stage);
+    drop(owner_file);
+    if !stage_dir.exists() {
+        let _ = std::fs::remove_file(&owner_path);
     }
     Ok(Some(tmp_lock))
 }
 
-/// The temp file the safe route writes: `<file>.mtp-new` beside the original (same volume, so the replace is one rename).
+/// The legacy predictable temp name `<file>.mtp-new` beside the source. The safe route no longer
+/// writes to, deletes or overwrites this path (it uses a private owned staging folder); it is kept
+/// for callers/tests that inspect the old name, which may belong to a person or an older build.
 pub fn temp_path(path: &Path) -> PathBuf {
     with_suffix(path, ".mtp-new")
 }

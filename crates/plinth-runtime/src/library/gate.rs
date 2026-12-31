@@ -1,14 +1,16 @@
 //! Cross-process gates for one model library.
 //!
-//! Two kinds of exclusion live here, both in the shared per-user lock directory keyed by the
-//! canonical library root (never inside the library, which may be moving):
+//! Two kinds of exclusion live here, both in the shared per-user lock directory (never inside the
+//! library, which may be moving), keyed by the canonical root they protect:
 //!
-//! * **move gate**: an exclusive lock held by a library move for the whole plan/copy/settings
-//!   switch; ordinary CLI writers/readers take it shared, so a move cannot overlap a CLI
-//!   import/removal/download/engine write, and those commands refuse cleanly while a move runs.
-//! * **store gate**: an exclusive lock around every content-store/model-folder mutation
-//!   (`Library::lock_store`), so two Plinth processes (or the CLI and the desktop app) cannot
-//!   read-modify-write the CAS index or the same model folder at once.
+//! * **move gate**: keyed by the library root; an exclusive lock held by a library move for the
+//!   whole plan/copy/settings switch; ordinary CLI writers/readers take it shared, so a move
+//!   cannot overlap a CLI import/removal/download/engine write, and those commands refuse cleanly
+//!   while a move runs.
+//! * **store gate**: keyed by the CAS store root; an exclusive lock around every content-store
+//!   mutation (`Library::lock_store` and the low-level `cas` / `manifest register` CLI commands),
+//!   so two Plinth processes (or the CLI and the desktop app) cannot read-modify-write the CAS
+//!   index, blobs or staging files at once.
 
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -35,7 +37,7 @@ impl LibraryGate {
         Self::acquire(&[source, target], "move", true, "using")
     }
 
-    /// Exclusive content-store mutation for one library root.
+    /// Exclusive content-store mutation for one CAS store root (`<library>/store` in a library).
     pub fn store(root: &Path) -> Result<Self> {
         Self::acquire(&[root], "store", true, "writing")
     }
@@ -86,11 +88,15 @@ impl LibraryGate {
 }
 
 fn canonical_with_missing(path: &Path) -> PathBuf {
-    if let Ok(canonical) = std::fs::canonicalize(path) {
-        return canonical;
+    // One spelling for a root before and after it exists: lexical cleanup first, then strip the
+    // Windows `\?\` prefix from canonical paths so a missing relative root (falling back to
+    // `std::path::absolute`) and the same root after creation hash to the same gate file.
+    let cleaned = clean_lexically(path);
+    if let Ok(canonical) = std::fs::canonicalize(&cleaned) {
+        return super::strip_verbatim(canonical);
     }
     let mut suffix = Vec::new();
-    let mut current = path.to_path_buf();
+    let mut current = cleaned.clone();
     loop {
         if let Some(name) = current.file_name() {
             suffix.push(name.to_os_string());
@@ -99,6 +105,7 @@ fn canonical_with_missing(path: &Path) -> PathBuf {
             break;
         }
         if let Ok(mut base) = std::fs::canonicalize(&current) {
+            base = super::strip_verbatim(base);
             for name in suffix.iter().rev() {
                 base.push(name);
             }
@@ -108,7 +115,37 @@ fn canonical_with_missing(path: &Path) -> PathBuf {
             break;
         }
     }
-    std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+    super::strip_verbatim(std::path::absolute(&cleaned).unwrap_or(cleaned))
+}
+
+fn clean_lexically(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut prefix: Option<std::ffi::OsString> = None;
+    let mut rooted = false;
+    let mut parts: Vec<std::ffi::OsString> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => prefix = Some(p.as_os_str().to_owned()),
+            Component::RootDir => rooted = true,
+            Component::CurDir => {}
+            Component::ParentDir => parts.push(std::ffi::OsString::from("..")),
+            Component::Normal(name) => parts.push(name.to_owned()),
+        }
+    }
+    let mut out = PathBuf::new();
+    if let Some(prefix) = prefix {
+        out.push(prefix);
+    }
+    if rooted {
+        out.push(if cfg!(windows) { "\\" } else { "/" });
+    }
+    for part in parts {
+        out.push(part);
+    }
+    if out.as_os_str().is_empty() {
+        out.push(".");
+    }
+    out
 }
 
 fn gate_key(path: &Path) -> String {
@@ -157,5 +194,30 @@ mod tests {
     fn move_probe_guard(file: File) -> File {
         // Dropping the probe releases the lock it just took.
         file
+    }
+
+    #[test]
+    fn gate_key_is_identical_before_and_after_a_missing_relative_root_is_created() {
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let cwd = std::env::current_dir().unwrap();
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let name = format!(".plinth-gate-key-test-{}-{nanos:x}", std::process::id());
+        let relative = PathBuf::from(&name);
+        let absolute = cwd.join(&name);
+        assert!(!absolute.exists());
+        let before = gate_key(&relative);
+        std::fs::create_dir(&absolute).unwrap();
+        let _cleanup = Cleanup(absolute.clone());
+        let after = gate_key(&relative);
+        assert_eq!(before, after, "the gate key of a missing relative root must match the one after creation");
+        assert_eq!(gate_key(&absolute), after, "absolute and relative spellings name the same store");
+        let dotted = PathBuf::from(format!("{name}/."));
+        assert_eq!(gate_key(&dotted), after, "trailing dot or separator does not change the store gate");
+        assert_eq!(clean_lexically(Path::new("/a/link/../store")), PathBuf::from("/a/link/../store"), "parent components are not collapsed across unchecked ancestors");
     }
 }

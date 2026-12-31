@@ -7,10 +7,13 @@
 //! the file instead of a new upload.
 //!
 //! What this module holds: the header and record parsing (strict, nothing is written for a malformed patch), and the streaming
-//! applier: the source is only read, the output is hashed while it is written to `<name>.partial` and renamed only when its
-//! SHA-256 is the expected one, so an interrupted or wrong run leaves no file that looks finished. The write cap, the free-space
-//! reserve and `PLINTH_MAX_NEW_BYTES` apply, and the bytes are charged on the partial file with the record moved to the final name
-//! by the rename.
+//! applier: the source is only read, the output is hashed while it is written to a fresh hidden staging file beside the target
+//! and renamed only when its SHA-256 is the expected one, so an interrupted or wrong run leaves no file that looks finished and
+//! any pre-existing `<name>.partial` file or directory the person had is never deleted or overwritten. Staging files carry a
+//! private ownership sidecar; the next apply reclaims abandoned owned staging files from an interrupted run (only plain files
+//! with that sidecar and no active owner lock), without touching user or foreign paths. The write cap, the free-space reserve and
+//! `PLINTH_MAX_NEW_BYTES` apply, and the bytes are charged on the staging file with the record moved to the final name by the
+//! rename.
 //!
 //! Two callers use it: the native Basalt pack (a 4.17 GB patch from the official base, or the 34.4 GB pack) and the MTP upgrade of
 //! an SF117 GGUF shard (`crate::mtp`). The reference applier this was written from is the Python `apply_basalt_delta.py` Gemini酱
@@ -40,6 +43,12 @@ pub const RECORD_BYTES: u64 = 16;
 pub(crate) const BUF: usize = 8 << 20;
 /// How often the free space and the cap are checked while the output is written.
 const CHECK_EVERY: u64 = 256 << 20;
+/// Reserved prefix/suffix for private hidden staging files beside the target. Only plain files
+/// with this pattern and a matching ownership sidecar are ever cleaned up as abandoned outputs.
+const STAGING_PREFIX: &str = ".plinth-bpdelta-";
+const STAGING_SUFFIX: &str = ".partial";
+const STAGING_OWNER_SUFFIX: &str = ".owner";
+const STAGING_OWNER_TEXT: &[u8] = b"plinth-bpdelta-staging-v1\n";
 
 /// A parsed `BPDELTA1` header.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -241,7 +250,7 @@ fn reserve_refusal(written: u64, free: u64, reserve: u64) -> Error {
 struct Stream<'a> {
     src: &'a Path,
     dst: &'a Path,
-    /// The file being written (`dst` with `.partial`): the charge is recorded on it and moves to `dst` with the rename.
+    /// The private staging file being written beside `dst`: the charge is recorded on it and moves to `dst` with the rename.
     partial: &'a Path,
     limits: &'a Limits,
     tally: Option<&'a plinth_runtime::budget::Tally>,
@@ -330,10 +339,11 @@ pub struct ApplyReport {
     pub seconds: f64,
 }
 
-/// Applies `patch` to `src`, writing `dst` (through `dst.partial` and one rename), and checks every hash first. `expected_dst` is
-/// the published SHA-256 of the output (the pack's known value): the patch's header must name it too. `expected_src` is the
-/// published hash of the base pack when the caller knows it; the header must name it. Nothing is written when the patch is
-/// malformed, and `dst` is never created unless the output hashes to `expected_dst`.
+/// Applies `patch` to `src`, writing `dst` through a fresh hidden staging file beside it and one rename, and checks every hash
+/// first. `expected_dst` is the published SHA-256 of the output (the pack's known value): the patch's header must name it too.
+/// `expected_src` is the published hash of the base pack when the caller knows it; the header must name it. Nothing is written
+/// when the patch is malformed, and `dst` is never created unless the output hashes to `expected_dst`. Any pre-existing
+/// `<dst>.partial` entry (file or directory) belongs to the caller/person and is never deleted or overwritten.
 pub fn apply(src: &Path, patch: &Path, dst: &Path, expected_dst: &str, expected_src: Option<&str>, limits: &Limits, sink: &dyn Progress) -> Result<ApplyReport> {
     let started = Instant::now();
     let mut hf = File::open(patch).at(patch)?;
@@ -371,10 +381,10 @@ pub fn apply(src: &Path, patch: &Path, dst: &Path, expected_dst: &str, expected_
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent).at(parent)?;
     }
-    let partial = partial_path(dst);
-    // An earlier interrupted run leaves a partial file, never a final one; it is not trusted for a resume, so it starts over.
-    delete_unfinished(limits, &partial, None, "an unfinished Basalt patch output was deleted");
     let space_dir = dst.parent().unwrap_or(Path::new("."));
+    // Reclaim large hidden staging files left by an interrupted earlier run before checking free
+    // space; only files carrying our sidecar marker and no active owner lock are removed.
+    cleanup_abandoned_staging(limits, space_dir);
     let free = free_space(limits, space_dir)?;
     if free < limits.reserve {
         return Err(reserve_refusal(0, free, limits.reserve));
@@ -388,21 +398,181 @@ pub fn apply(src: &Path, patch: &Path, dst: &Path, expected_dst: &str, expected_
         Some(b) => Some(b.begin("basalt native pack", header.file_size)?),
         None => None,
     };
-    let inner = apply_inner(src, patch, dst, &partial, &header, &records, limits, tally.as_ref(), sink);
-    match inner {
-        Ok((src_sha, dst_sha)) => Ok(ApplyReport {
-            output: dst.to_path_buf(),
-            bytes: header.file_size,
-            chunks: header.num_chunks,
-            src_sha256: src_sha,
-            dst_sha256: dst_sha,
-            seconds: started.elapsed().as_secs_f64(),
-        }),
+    let (partial, out, owner_path, owner_file) = match create_staging_file(dst) {
+        Ok(v) => v,
         Err(e) => {
-            // The unfinished output goes back only when it is really gone: a partial whose delete failed still holds its bytes (and
-            // its record), so nothing is given back for it - a later run or the cache page can then give them back once.
+            if let Some(t) = &tally {
+                let _ = t.finish();
+            }
+            return Err(e);
+        }
+    };
+    let inner = apply_inner(src, patch, dst, &partial, out, &header, &records, limits, tally.as_ref(), sink);
+    match inner {
+        Ok((src_sha, dst_sha)) => {
+            drop(owner_file);
+            let _ = std::fs::remove_file(&owner_path);
+            Ok(ApplyReport {
+                output: dst.to_path_buf(),
+                bytes: header.file_size,
+                chunks: header.num_chunks,
+                src_sha256: src_sha,
+                dst_sha256: dst_sha,
+                seconds: started.elapsed().as_secs_f64(),
+            })
+        }
+        Err(e) => {
+            // Keep the sidecar lock held through deletion and tally/refund finalization so a
+            // concurrent apply's abandoned-stage cleanup cannot delete this stage and refund
+            // flushed charges while the tally still has bytes to settle.
             delete_unfinished(limits, &partial, tally.as_ref(), "a failed Basalt patch output was deleted");
+            drop(owner_file);
+            if !partial.exists() {
+                let _ = std::fs::remove_file(&owner_path);
+            }
             Err(e)
+        }
+    }
+}
+
+/// Create a fresh hidden staging file next to `dst` with `create_new`, plus a tiny ownership
+/// sidecar kept locked while this attempt owns the staging file. Neither an existing entry nor a
+/// user path is ever overwritten, and the caller owns exactly these two new files.
+fn create_staging_file(dst: &Path) -> Result<(PathBuf, File, PathBuf, File)> {
+    use std::ffi::OsString;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let parent = dst.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    for attempt in 0..64u64 {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let mut hidden = OsString::from(STAGING_PREFIX);
+        hidden.push(format!("{}-{nanos:x}-{n}-{attempt}{STAGING_SUFFIX}", std::process::id()));
+        let path = parent.join(hidden);
+        let file = match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(source) => return Err(Error::Io { path, source }),
+        };
+        let owner_path = owner_marker_path(&path);
+        match OpenOptions::new().write(true).create_new(true).open(&owner_path) {
+            Ok(mut owner) => {
+                let setup = (|| -> std::io::Result<()> {
+                    // Take the sidecar lock before the ownership text exists: cleanup only deletes
+                    // a stage whose sidecar carries the text and is unlocked, so it can never
+                    // mistake a live stage for an abandoned one between write and lock.
+                    match owner.try_lock() {
+                        Ok(()) => {}
+                        Err(std::fs::TryLockError::WouldBlock) => {
+                            return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "staging owner lock is busy"))
+                        }
+                        Err(std::fs::TryLockError::Error(e)) => return Err(e),
+                    }
+                    owner.write_all(STAGING_OWNER_TEXT)?;
+                    owner.sync_all()
+                })();
+                if let Err(source) = setup {
+                    drop(owner);
+                    drop(file);
+                    let _ = std::fs::remove_file(&path);
+                    let _ = std::fs::remove_file(&owner_path);
+                    return Err(Error::Io { path: owner_path, source });
+                }
+                return Ok((path, file, owner_path, owner));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                drop(file);
+                let _ = std::fs::remove_file(&path);
+                continue;
+            }
+            Err(source) => {
+                drop(file);
+                let _ = std::fs::remove_file(&path);
+                return Err(Error::Io { path: owner_path, source });
+            }
+        }
+    }
+    Err(Error::Io {
+        path: parent.to_path_buf(),
+        source: std::io::Error::other("could not create a private Basalt staging file"),
+    })
+}
+
+fn owner_marker_path(staging: &Path) -> PathBuf {
+    let mut name = staging.file_name().unwrap_or_default().to_os_string();
+    name.push(STAGING_OWNER_SUFFIX);
+    staging.with_file_name(name)
+}
+
+fn is_staging_name(name: &str) -> bool {
+    let Some(mid) = name.strip_prefix(STAGING_PREFIX).and_then(|n| n.strip_suffix(STAGING_SUFFIX)) else { return false };
+    let mut parts = mid.split('-');
+    let (Some(pid), Some(nanos), Some(n), Some(attempt), None) = (parts.next(), parts.next(), parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    !pid.is_empty()
+        && pid.bytes().all(|b| b.is_ascii_digit())
+        && !nanos.is_empty()
+        && nanos.bytes().all(|b| b.is_ascii_hexdigit())
+        && !n.is_empty()
+        && n.bytes().all(|b| b.is_ascii_digit())
+        && !attempt.is_empty()
+        && attempt.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn plain_regular_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file() && !crate::reparse::metadata_is_link(path, &meta))
+}
+
+fn is_owned_owner_marker(path: &Path) -> bool {
+    plain_regular_file(path)
+        && std::fs::symlink_metadata(path).is_ok_and(|m| m.len() == STAGING_OWNER_TEXT.len() as u64)
+        && std::fs::read(path).is_ok_and(|bytes| bytes == STAGING_OWNER_TEXT)
+}
+
+/// Remove abandoned hidden staging files from earlier interrupted runs in `parent`. A file is
+/// only removed when its name is our reserved staging pattern, it is a plain regular file (no
+/// link/reparse), its sidecar marker has the exact ownership text, and the marker is not locked by
+/// a live attempt. User files (including `<dst>.partial`) and foreign files are never touched.
+fn cleanup_abandoned_staging(limits: &Limits, parent: &Path) {
+    let Ok(entries) = std::fs::read_dir(parent) else { return };
+    let mut refunds: Vec<Deleted> = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        if is_staging_name(&name) {
+            if !plain_regular_file(&path) {
+                continue;
+            }
+            let owner_path = owner_marker_path(&path);
+            if !is_owned_owner_marker(&owner_path) {
+                continue;
+            }
+            let Ok(owner_file) = OpenOptions::new().read(true).write(true).open(&owner_path) else { continue };
+            if owner_file.try_lock().is_err() {
+                continue;
+            }
+            let freed = std::fs::symlink_metadata(&path).map(|m| m.len()).unwrap_or(0);
+            if std::fs::remove_file(&path).is_ok() {
+                drop(owner_file);
+                let _ = std::fs::remove_file(&owner_path);
+                refunds.push(Deleted { path, freed });
+            }
+        } else if let Some(stage_name) = name.strip_suffix(STAGING_OWNER_SUFFIX) {
+            // Orphan sidecar from a success/failure whose stage is already gone.
+            if !is_staging_name(stage_name) || parent.join(stage_name).exists() || !is_owned_owner_marker(&path) {
+                continue;
+            }
+            let Ok(owner_file) = OpenOptions::new().read(true).write(true).open(&path) else { continue };
+            if owner_file.try_lock().is_ok() {
+                drop(owner_file);
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+    if let Some(b) = &limits.budget {
+        if !refunds.is_empty() {
+            let _ = b.give_back_deleted(&refunds, "abandoned Basalt staging file was deleted");
         }
     }
 }
@@ -438,13 +608,13 @@ fn apply_inner(
     patch: &Path,
     dst: &Path,
     partial: &Path,
+    out: File,
     header: &PatchHeader,
     records: &[Record],
     limits: &Limits,
     tally: Option<&plinth_runtime::budget::Tally>,
     sink: &dyn Progress,
 ) -> Result<(String, String)> {
-    let out = OpenOptions::new().write(true).create_new(true).open(partial).at(partial)?;
     let task = "apply basalt delta".to_string();
     let what = format!("Applying {} to {} ({:.1} GB)", patch.display(), src.display(), header.file_size as f64 / 1e9);
     let mut s = Stream {
@@ -523,9 +693,67 @@ fn apply_inner(
     Ok((hex::encode(header.src_sha256), dst_sha))
 }
 
-/// The unfinished output of `dst`: `<name>.partial` (the final name is only used after the hashes match).
+/// The old predictable partial name `<name>.partial` for `dst`. `apply` no longer writes to or
+/// deletes this path; it is kept for callers/tests that inspect or clean that legacy name, which
+/// may belong to the person.
 pub fn partial_path(dst: &Path) -> PathBuf {
     let mut name = dst.file_name().map(|n| n.to_os_string()).unwrap_or_else(|| "pack.basalt".into());
     name.push(".partial");
     dst.with_file_name(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn abandoned_staging_cleanup_only_removes_owned_plain_stages() {
+        let t = tempfile::tempdir().unwrap();
+        let parent = t.path();
+        let owned = parent.join(".plinth-bpdelta-1-abc-0-0.partial");
+        std::fs::write(&owned, vec![7u8; 32]).unwrap();
+        std::fs::write(owner_marker_path(&owned), STAGING_OWNER_TEXT).unwrap();
+        let orphan_marker = parent.join(".plinth-bpdelta-2-abc-0-0.partial.owner");
+        std::fs::write(&orphan_marker, STAGING_OWNER_TEXT).unwrap();
+        let user_fixed = parent.join("out.basalt.partial");
+        std::fs::write(&user_fixed, b"user fixed partial").unwrap();
+        let foreign = parent.join(".plinth-bpdelta-not-a-stage.partial");
+        std::fs::write(&foreign, b"foreign hidden file").unwrap();
+        let no_owner = parent.join(".plinth-bpdelta-3-abc-0-0.partial");
+        std::fs::write(&no_owner, b"no ownership sidecar").unwrap();
+        let active = parent.join(".plinth-bpdelta-4-abc-0-0.partial");
+        std::fs::write(&active, vec![9u8; 32]).unwrap();
+        let active_owner = owner_marker_path(&active);
+        std::fs::write(&active_owner, STAGING_OWNER_TEXT).unwrap();
+        let held = OpenOptions::new().read(true).write(true).open(&active_owner).unwrap();
+        held.try_lock().unwrap();
+
+        let limits = Limits::default();
+        cleanup_abandoned_staging(&limits, parent);
+        assert!(!owned.exists() && !owner_marker_path(&owned).exists(), "abandoned owned stage reclaimed");
+        assert!(!orphan_marker.exists(), "orphan owner marker reclaimed");
+        assert_eq!(std::fs::read(&user_fixed).unwrap(), b"user fixed partial", "user .partial untouched");
+        assert_eq!(std::fs::read(&foreign).unwrap(), b"foreign hidden file", "foreign hidden file untouched");
+        assert_eq!(std::fs::read(&no_owner).unwrap(), b"no ownership sidecar", "unowned matching name untouched");
+        assert!(active.exists(), "an actively locked stage is left alone");
+
+        drop(held);
+        cleanup_abandoned_staging(&limits, parent);
+        assert!(!active.exists() && !active_owner.exists(), "released stage can be reclaimed on the next pass");
+    }
+
+    #[test]
+    fn staging_file_names_stay_short_for_long_destination_names() {
+        let t = tempfile::tempdir().unwrap();
+        let dst = t.path().join(format!("{}.basalt", "a".repeat(248)));
+        let (path, file, owner_path, owner_file) = create_staging_file(&dst).unwrap();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(name.len() <= 255, "staging component must fit the common filename limit: {} bytes", name.len());
+        assert!(is_staging_name(&name), "{name}");
+        drop(owner_file);
+        drop(file);
+        assert!(is_owned_owner_marker(&owner_path), "sidecar carries the ownership text");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&owner_path);
+    }
 }

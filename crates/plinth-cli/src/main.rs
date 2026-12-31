@@ -329,6 +329,15 @@ fn placement_word(p: Placement) -> &'static str {
 }
 
 fn cas(args: CasArgs) -> Res<u8> {
+    // Mutating low-level CAS commands take the same cross-process store gate as
+    // `Library::lock_store`, keyed by the CAS root they received. Keep the guard alive for the
+    // whole command; `Cas::open` itself creates the store skeleton, so it runs inside the gate.
+    let _store_gate = match &args.command {
+        CasCommand::Import { .. } | CasCommand::Gc { .. } => {
+            Some(plinth_runtime::library::gate::LibraryGate::store(&args.root)?)
+        }
+        _ => None,
+    };
     let mut cas = Cas::open(&args.root)?;
     match args.command {
         CasCommand::Import { files, allow_copy, copy_reserve, expect_sha256, manifest } => {
@@ -521,6 +530,9 @@ fn manifest(cmd: ManifestCommand) -> Res<u8> {
         }
         ManifestCommand::Register { manifest, root } => {
             let v = Variant::load(&manifest)?;
+            // Index registration mutates the store; hold the same cross-process store gate as
+            // `Library::lock_store` before opening (and creating) the store skeleton.
+            let _store_gate = plinth_runtime::library::gate::LibraryGate::store(&root)?;
             let mut cas = Cas::open(&root)?;
             v.register(&mut cas)?;
             if out::json() {

@@ -54,11 +54,30 @@ function row(e, prefix) {
     : partial && e.installed ? ['mist', t('engupd.badge.compatible')]
     : e.installed ? ['sage', t('engupd.badge.latest')] : ['mist', t('engupd.not_installed')];
   const name = ENGINE_NAME[e.id] || e.label;
-  const inst = e.installed ? th('engupd.installed_version', { version: raw(ver(e.installed_version, e.installed_backend)) }) : t('engupd.not_installed');
+  const release = e.installed && e.installed_release_recorded !== false ? e.installed_release || null : null;
+  const distinct = !!release && !!e.installed_version && release !== e.installed_version;
+  const splitVersion = e.id === 'strata' || e.id === 'polystrata';
+  let inst;
+  let releaseAttr = '';
+  let buildAttr = '';
+  if (!e.installed) inst = esc(t('engupd.not_installed'));
+  else if (distinct) {
+    inst = th('engupd.installed_version', { version: release });
+    releaseAttr = ` data-installed-release="${esc(release)}"`;
+  } else if (splitVersion && !release) {
+    // The release tag is not known for this build: show the base engine build honestly instead of inventing a tag.
+    inst = th('engupd.base_build', { version: raw(ver(e.installed_version, e.installed_backend)) });
+    buildAttr = ` data-installed-build="${esc(e.installed_version)}"`;
+  } else {
+    inst = th('engupd.installed_version', { version: raw(ver(e.installed_version, e.installed_backend)) });
+    if (release) releaseAttr = ` data-installed-release="${esc(release)}"`;
+  }
   const upstream = e.upstream_version || e.latest_release || e.latest_version;
   const candidate = e.verified_version || (e.can_update ? e.latest_version : null);
   const latest = [[blocked === 'offline' ? 'cached' : 'upstream', blocked === 'manifest_only' ? null : upstream], ['verified', candidate]]
     .filter(([, v]) => v).map(([k, version]) => ' · ' + th('engupd.' + k, { version })).join('');
+  const instLine = `<span class="t-meta"${releaseAttr}${buildAttr}>${inst}${latest}</span>`;
+  const baseLine = distinct ? `<span class="t-meta" data-installed-build="${esc(e.installed_version)}">${th('engupd.base_build', { version: raw(ver(e.installed_version, e.installed_backend)) })}</span>` : '';
   const trust = e.trust && blocked !== 'conflict' && (candidate || e.update_available) ? `<span class="t-meta" data-trust="${esc(e.trust)}">${esc(t(`engupd.trust.${e.trust}`))}</span>` : '';
   const note = blocked ? esc(t(`engupd.blocked.${blocked}`)) : e.problem ? esc(t('engupd.problem')) : partial ? esc(t('engupd.incomplete')) : '';
   const noteHtml = note ? `<span class="t-meta" data-why="${esc(e.blocked || 'problem')}">${note}</span>` : '';
@@ -67,7 +86,7 @@ function row(e, prefix) {
   const btns = buttons(e);
   return `<li data-engine="${esc(e.id)}" data-update-available="${upd}" data-can-update="${!!e.can_update}" data-control-repair="${repair}">
     <span class="thumb th-${ENGINE_BADGE[e.id] || 'mist'}">${ico(ENGINE_ICON[e.id] || 'cpu')}</span>
-    <span class="grow"><span class="t-item">${esc(name)}</span><span class="t-meta">${inst}${latest}</span>${trust}${derived}${gpus}${noteHtml}${btns}${e.can_update && !repair && e.download_bytes ? `<span class="t-meta eng-unpacked-note">${esc(t('engupd.confirm.unpacked_note'))}</span>` : ''}${busyEngine() === e.id ? progress(prefix) : ''}</span>
+    <span class="grow"><span class="t-item">${esc(name)}</span>${instLine}${baseLine}${trust}${derived}${gpus}${noteHtml}${btns}${e.can_update && !repair && e.download_bytes ? `<span class="t-meta eng-unpacked-note">${esc(t('engupd.confirm.unpacked_note'))}</span>` : ''}${busyEngine() === e.id ? progress(prefix) : ''}</span>
     <span class="badge ${badge[0]}">${esc(badge[1])}</span></li>`;
 }
 

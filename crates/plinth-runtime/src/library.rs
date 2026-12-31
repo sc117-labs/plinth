@@ -213,6 +213,7 @@ impl Library {
         ] {
             fs::create_dir_all(&d).at(&d)?;
         }
+        import::recover_replacement_imports(&lib)?;
         Ok(lib)
     }
 
@@ -270,11 +271,13 @@ impl Library {
     }
 
     /// Hold this while mutating the store (import, gc). The library's handles share the process mutex
-    /// within the process, and a cross-process store gate serializes other Plinth processes using the
-    /// same library (for example the CLI and the desktop app) so one cannot overwrite another's CAS index.
+    /// within the process, and a cross-process store gate keyed by the CAS store root serializes other
+    /// Plinth processes using the same store (the desktop app, the library CLI and the low-level `cas`
+    /// / `manifest register` commands with `--root <library>/store`) so one cannot overwrite another's
+    /// CAS index or staging files.
     pub fn lock_store(&self) -> Result<StoreLock<'_>> {
         let mutex = self.activity.store.lock().unwrap_or_else(|p| p.into_inner());
-        let cross = gate::LibraryGate::store(&self.root)?;
+        let cross = gate::LibraryGate::store(&self.store_dir())?;
         Ok(StoreLock { _mutex: mutex, _cross: cross })
     }
 
@@ -1161,7 +1164,7 @@ mod tests {
         let src = d.path().join("src").join("Model");
         fs::create_dir_all(&src).unwrap();
         fs::write(src.join("M-Q4_K_M.gguf"), b"weights").unwrap();
-        let held = gate::LibraryGate::store(&root).unwrap();
+        let held = gate::LibraryGate::store(&lib.store_dir()).unwrap();
         let err = lib.import_folder(&src, &crate::progress::NullSink).unwrap_err();
         assert!(matches!(err, Error::Unsupported(_)), "{err}");
         assert!(err.to_string().contains("another Plinth process"), "{err}");

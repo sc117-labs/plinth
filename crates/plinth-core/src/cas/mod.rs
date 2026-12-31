@@ -14,10 +14,11 @@
 
 mod index;
 
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
@@ -150,23 +151,35 @@ pub struct Cas {
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-/// Removes a staging file on drop unless it was handed over.
-struct TmpGuard(Option<PathBuf>);
+/// Removes a staging file on drop unless it was handed over. When `root` is set, the file is
+/// only removed while every directory between the store root and it is still a plain directory,
+/// so a redirected store folder cannot turn cleanup into an outside delete.
+struct TmpGuard {
+    path: Option<PathBuf>,
+    root: Option<PathBuf>,
+}
 
 impl TmpGuard {
+    fn new(path: PathBuf, root: Option<PathBuf>) -> Self {
+        TmpGuard { path: Some(path), root }
+    }
     fn path(&self) -> &Path {
-        self.0.as_deref().expect("guard already disarmed")
+        self.path.as_deref().expect("guard already disarmed")
     }
     fn disarm(&mut self) {
-        self.0 = None;
+        self.path = None;
     }
 }
 
 impl Drop for TmpGuard {
     fn drop(&mut self) {
-        if let Some(p) = &self.0 {
-            let _ = fs::remove_file(p);
+        let Some(p) = &self.path else { return };
+        if let Some(root) = &self.root {
+            if !path_under_plain_dirs(root, p) {
+                return;
+            }
         }
+        let _ = fs::remove_file(p);
     }
 }
 
@@ -177,11 +190,11 @@ impl Cas {
     }
 
     pub fn open_with_linker(root: impl Into<PathBuf>, linker: Box<dyn Linker>) -> Result<Cas> {
-        let root = root.into();
-        fs::create_dir_all(root.join("sha256")).at(&root)?;
-        fs::create_dir_all(root.join("tmp")).at(&root)?;
-        let index = Index::load(&root.join("index.json"))?;
-        Ok(Cas { root, linker, index })
+        let root = normalize_root_path(&root.into());
+        let mut cas = Cas { root, linker, index: Index::default() };
+        cas.ensure_skeleton()?;
+        cas.index = Index::load(&cas.root.join("index.json"))?;
+        Ok(cas)
     }
 
     pub fn root(&self) -> &Path {
@@ -207,22 +220,48 @@ impl Cas {
         matches!(self.stored_size(hash), Some(s) if s == size)
     }
 
-    /// Size of the blob file on disk, if it exists and the index knows it.
+    /// Size of the blob file on disk, if it exists as a plain file reached through plain folders
+    /// and the index knows it. Links and junctions are never followed.
     pub fn stored_size(&self, hash: &str) -> Option<u64> {
         let entry = self.index.blobs.get(hash)?;
-        let len = fs::metadata(self.blob_path(hash).ok()?).ok()?.len();
+        let path = self.existing_plain_blob(hash).ok().flatten()?;
+        let meta = fs::symlink_metadata(&path).ok()?;
+        let len = meta.len();
         (len == entry.size).then_some(len)
     }
 
     fn save(&self) -> Result<()> {
-        self.index.save_atomic(&self.root.join("index.json"))
+        // The index lives directly under the root; its temp is staged under plain `tmp/` only when
+        // that directory is a plain directory, otherwise beside the index, so a linked `tmp` can
+        // never redirect the write outside the store. (GC may run with a linked shard/tmp that it
+        // skips, and still saves its index update safely.)
+        self.require_root_plain()?;
+        let path = self.root.join("index.json");
+        match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.is_file() && !is_link_meta(&meta) => {}
+            Ok(_) => return Err(Error::OutsideRoot { path, root: self.root.clone() }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(Error::Io { path, source: e }),
+        }
+        self.index.save_atomic(&path)
     }
 
-    fn new_tmp(&self) -> PathBuf {
+    fn new_tmp(&self) -> Result<PathBuf> {
+        self.ensure_skeleton()?;
         let n = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        self.root
-            .join("tmp")
-            .join(format!("import-{}-{n}", std::process::id()))
+        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        for attempt in 0..64u64 {
+            let path = self.root.join("tmp").join(format!("import-{}-{nanos:x}-{n}-{attempt}", std::process::id()));
+            match fs::symlink_metadata(&path) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(path),
+                Ok(_) => continue,
+                Err(e) => return Err(Error::Io { path, source: e }),
+            }
+        }
+        Err(Error::Io {
+            path: self.root.join("tmp"),
+            source: std::io::Error::other("could not choose a private import staging name"),
+        })
     }
 
     // ---------------------------------------------------------------- import
@@ -235,6 +274,7 @@ impl Cas {
         if let Some(h) = &opts.expect_sha256 {
             check_sha256(h)?;
         }
+        self.ensure_skeleton()?;
         // A symbolic link is resolved to the regular file it names before it is hashed and linked.
         // Hard-linking the link itself would put a link in the store: deleting the source link, or
         // its target, would then break the blob even though its bytes were verified.
@@ -254,36 +294,37 @@ impl Cas {
             return Err(Error::NotAFile { path: src.into() });
         }
 
-        let mut tmp = TmpGuard(Some(self.new_tmp()));
+        let tmp_path = self.new_tmp()?;
         let mut warnings = Vec::new();
 
-        let (hash, size, mut placement) = match self.linker.hard_link(&source, tmp.path()) {
+        let (hash, size, mut placement, mut tmp) = match self.linker.hard_link(&source, &tmp_path) {
             Ok(()) => {
-                let linked = fs::symlink_metadata(tmp.path()).at(src)?;
+                let guard = TmpGuard::new(tmp_path.clone(), Some(self.root.clone()));
+                let linked = fs::symlink_metadata(guard.path()).at(src)?;
                 if linked.file_type().is_symlink() || !linked.file_type().is_file() {
                     return Err(Error::NotAFile { path: src.into() });
                 }
-                let (h, n) = sha256_file(tmp.path())?;
-                (h, n, Placement::Hardlinked)
+                let (h, n) = sha256_file(guard.path())?;
+                (h, n, Placement::Hardlinked, guard)
             }
             Err(e) => {
                 let reason = describe_link_error(&e);
                 if !opts.copy.allow {
                     return Err(Error::LinkFailed {
                         src: src.into(),
-                        dst: tmp.path().into(),
+                        dst: tmp_path.into(),
                         reason,
                         cross_volume: is_cross_volume(&e),
                         size: before.len(),
                     });
                 }
                 ensure_space(&self.root, before.len(), opts.copy.reserve_bytes)?;
-                let (h, n) = copy_hashing(&source, tmp.path()).at(src)?;
+                let (h, n) = copy_hashing(&source, &tmp_path).at(src)?;
+                let guard = TmpGuard::new(tmp_path.clone(), Some(self.root.clone()));
                 warnings.push(format!(
-                    "hardlink failed ({reason}); copied {n} bytes into the store, \
-                     this uses extra disk space"
+                    "hardlink failed ({reason}); copied {n} bytes into the store,                      this uses extra disk space"
                 ));
-                (h, n, Placement::Copied)
+                (h, n, Placement::Copied, guard)
             }
         };
 
@@ -303,39 +344,38 @@ impl Cas {
         }
 
         let blob = self.blob_path(&hash)?;
-        if blob.exists() {
-            let have = fs::metadata(&blob).at(&blob)?.len();
-            if have != size {
-                return Err(Error::CorruptBlob {
-                    hash,
-                    problem: format!(
-                        "stored blob has {have} bytes but the imported file has {size}; \
-                         run verify and gc before importing again"
-                    ),
-                });
+        let parent = self.ensure_shard_dir(&hash)?;
+        self.assert_canonical_beneath_root(&parent)?;
+        match fs::symlink_metadata(&blob) {
+            Ok(meta) if meta.is_file() && !is_link_meta(&meta) => {
+                let have = meta.len();
+                if have != size {
+                    return Err(Error::CorruptBlob {
+                        hash,
+                        problem: format!(
+                            "stored blob has {have} bytes but the imported file has {size};                              run verify and gc before importing again"
+                        ),
+                    });
+                }
+                // Same size is not the same content: a damaged blob under this name must not be reused.
+                // The incoming file was just hashed as `hash`, so replacing the corrupt stored copy with
+                // it repairs the entry instead of silently accepting damaged bytes.
+                let (stored_hash, _) = sha256_file(&blob)?;
+                if stored_hash == hash {
+                    placement = Placement::AlreadyPresent;
+                    warnings.clear();
+                } else {
+                    self.move_staged_blob(&mut tmp, &blob)?;
+                    warnings.push(format!(
+                        "the stored blob for {hash} was corrupt (its content hashed to {stored_hash});                          replaced it with the verified import"
+                    ));
+                }
             }
-            // Same size is not the same content: a damaged blob under this name must not be reused.
-            // The incoming file was just hashed as `hash`, so replacing the corrupt stored copy with
-            // it repairs the entry instead of silently accepting damaged bytes.
-            let (stored_hash, _) = sha256_file(&blob)?;
-            if stored_hash == hash {
-                placement = Placement::AlreadyPresent;
-                warnings.clear();
-            } else {
-                let parent = blob.parent().expect("blob has a parent");
-                fs::create_dir_all(parent).at(parent)?;
-                fs::rename(tmp.path(), &blob).at(&blob)?;
-                tmp.disarm();
-                warnings.push(format!(
-                    "the stored blob for {hash} was corrupt (its content hashed to {stored_hash}); \
-                     replaced it with the verified import"
-                ));
+            Ok(_) => return Err(Error::OutsideRoot { path: blob, root: self.root.clone() }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.move_staged_blob(&mut tmp, &blob)?;
             }
-        } else {
-            let parent = blob.parent().expect("blob has a parent");
-            fs::create_dir_all(parent).at(parent)?;
-            fs::rename(tmp.path(), &blob).at(&blob)?;
-            tmp.disarm();
+            Err(e) => return Err(Error::Io { path: blob, source: e }),
         }
 
         let storage = match placement {
@@ -358,6 +398,22 @@ impl Cas {
         Ok(ImportOutcome { hash, size, blob, placement, warnings })
     }
 
+    /// Move one verified staging file to a blob path, rechecking that both ends still live through
+    /// plain folders inside the root and that the staged entry is a regular file.
+    fn move_staged_blob(&self, tmp: &mut TmpGuard, blob: &Path) -> Result<()> {
+        let parent = blob.parent().ok_or_else(|| Error::OutsideRoot { path: blob.into(), root: self.root.clone() })?;
+        if !path_under_plain_dirs(&self.root, blob)
+            || !path_under_plain_dirs(&self.root, tmp.path())
+            || !plain_file(tmp.path())
+        {
+            return Err(Error::OutsideRoot { path: tmp.path().into(), root: self.root.clone() });
+        }
+        self.assert_canonical_beneath_root(parent)?;
+        fs::rename(tmp.path(), blob).at(blob)?;
+        tmp.disarm();
+        Ok(())
+    }
+
     // ----------------------------------------------------------- materialize
 
     /// Make blob `hash` appear at `dest`, by hardlink if possible.
@@ -369,11 +425,15 @@ impl Cas {
         dest: &Path,
         copy: CopyPolicy,
     ) -> Result<MaterializeOutcome> {
-        let blob = self.blob_path(hash)?;
+        self.existing_plain_blob(hash)?.ok_or(Error::BlobMissing { hash: hash.into() })?;
         // Verify the stored bytes before linking them anywhere. Size alone cannot tell a same-size
         // corrupted blob from the content its name promises.
         self.verify_blob(hash)?;
-        let meta = fs::metadata(&blob).map_err(|_| Error::BlobMissing { hash: hash.into() })?;
+        // Recheck after the read: the blob must still be a plain file reached through plain folders.
+        let blob = self.existing_plain_blob(hash)?.ok_or(Error::BlobMissing { hash: hash.into() })?;
+        let parent_of_blob = blob.parent().ok_or_else(|| Error::OutsideRoot { path: blob.clone(), root: self.root.clone() })?;
+        self.assert_canonical_beneath_root(parent_of_blob)?;
+        let meta = fs::symlink_metadata(&blob).at(&blob)?;
 
         if dest.exists() {
             if same_file::is_same_file(&blob, dest).unwrap_or(false) {
@@ -406,10 +466,11 @@ impl Cas {
                     });
                 }
                 ensure_space(parent, meta.len(), copy.reserve_bytes)?;
-                let mut partial_name = dest.file_name().unwrap_or_default().to_os_string();
-                partial_name.push(".plinth-partial");
-                let mut partial = TmpGuard(Some(dest.with_file_name(partial_name)));
-                let (actual, n) = copy_hashing(&blob, partial.path()).at(&blob)?;
+                // Copy into a fresh hidden sibling instead of a predictable `<dest>.plinth-partial`:
+                // a pre-existing file with that name may be the person's and is never touched.
+                let partial_path = unique_partial_beside(dest);
+                let (actual, n) = copy_hashing(&blob, &partial_path).at(&blob)?;
+                let mut partial = TmpGuard::new(partial_path, None);
                 if actual != hash {
                     return Err(Error::CorruptBlob {
                         hash: hash.into(),
@@ -422,8 +483,7 @@ impl Cas {
                     dest: dest.into(),
                     placement: Placement::Copied,
                     warnings: vec![format!(
-                        "hardlink failed ({reason}); copied {n} bytes to {}, \
-                         this uses extra disk space",
+                        "hardlink failed ({reason}); copied {n} bytes to {},                          this uses extra disk space",
                         dest.display()
                     )],
                 })
@@ -470,12 +530,125 @@ impl Cas {
         Ok(n)
     }
 
+    // ----------------------------------------------------------- path checks
+
+    fn require_root_plain(&self) -> Result<()> {
+        if !plain_dir(&self.root) {
+            return Err(Error::OutsideRoot { path: self.root.clone(), root: self.root.clone() });
+        }
+        Ok(())
+    }
+
+    fn ensure_root_dir(&self) -> Result<()> {
+        match fs::symlink_metadata(&self.root) {
+            Ok(meta) if meta.is_dir() && !is_link_meta(&meta) => Ok(()),
+            Ok(_) => Err(Error::OutsideRoot { path: self.root.clone(), root: self.root.clone() }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir_all(&self.root).at(&self.root)?;
+                self.require_root_plain()
+            }
+            Err(e) => Err(Error::Io { path: self.root.clone(), source: e }),
+        }
+    }
+
+    /// Ensure a direct child directory is a plain directory, creating the entry atomically with
+    /// `create_dir` if missing. Anything already at the path that is not a plain directory is refused.
+    fn ensure_child_plain_dir(&self, path: &Path) -> Result<()> {
+        for _ in 0..8 {
+            match fs::symlink_metadata(path) {
+                Ok(meta) if meta.is_dir() && !is_link_meta(&meta) => return Ok(()),
+                Ok(_) => return Err(Error::OutsideRoot { path: path.into(), root: self.root.clone() }),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => match fs::create_dir(path) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(Error::Io { path: path.into(), source: e }),
+                },
+                Err(e) => return Err(Error::Io { path: path.into(), source: e }),
+            }
+        }
+        if plain_dir(path) {
+            Ok(())
+        } else {
+            Err(Error::OutsideRoot { path: path.into(), root: self.root.clone() })
+        }
+    }
+
+    fn ensure_skeleton(&self) -> Result<()> {
+        self.ensure_root_dir()?;
+        self.ensure_child_plain_dir(&self.root.join("sha256"))?;
+        self.ensure_child_plain_dir(&self.root.join("tmp"))?;
+        Ok(())
+    }
+
+    fn assert_canonical_beneath_root(&self, path: &Path) -> Result<()> {
+        let root_canon = fs::canonicalize(&self.root).at(&self.root)?;
+        let canon = fs::canonicalize(path).at(path)?;
+        if !canon.starts_with(&root_canon) {
+            return Err(Error::OutsideRoot { path: path.into(), root: self.root.clone() });
+        }
+        Ok(())
+    }
+
+    fn ensure_shard_dir(&self, hash: &str) -> Result<PathBuf> {
+        check_sha256(hash)?;
+        self.ensure_skeleton()?;
+        let shard = self.root.join("sha256").join(&hash[..2]);
+        self.ensure_child_plain_dir(&shard)?;
+        Ok(shard)
+    }
+
+    /// Every existing ancestor between root and `path` must be a plain directory. A missing
+    /// ancestor means the leaf is missing too and is left for the caller to report as not found.
+    fn check_existing_parents_plain(&self, path: &Path) -> Result<()> {
+        if !plain_dir(&self.root) {
+            return Err(Error::OutsideRoot { path: self.root.clone(), root: self.root.clone() });
+        }
+        let rel = path.strip_prefix(&self.root).map_err(|_| Error::OutsideRoot { path: path.into(), root: self.root.clone() })?;
+        let comps: Vec<Component> = rel.components().collect();
+        let Some((_, dirs)) = comps.split_last() else {
+            return Err(Error::OutsideRoot { path: path.into(), root: self.root.clone() });
+        };
+        let mut cur = self.root.clone();
+        for part in dirs {
+            let Component::Normal(name) = part else {
+                return Err(Error::OutsideRoot { path: path.into(), root: self.root.clone() });
+            };
+            cur.push(name);
+            match fs::symlink_metadata(&cur) {
+                Ok(meta) if meta.is_dir() && !is_link_meta(&meta) => {}
+                Ok(_) => return Err(Error::OutsideRoot { path: cur, root: self.root.clone() }),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(Error::Io { path: cur, source: e }),
+            }
+        }
+        Ok(())
+    }
+
+    /// The blob path when it exists as a plain regular file through plain folders; a missing blob
+    /// is `None`; a link/junction/reparse point or redirected ancestor is an error.
+    fn existing_plain_blob(&self, hash: &str) -> Result<Option<PathBuf>> {
+        let blob = self.blob_path(hash)?;
+        self.check_existing_parents_plain(&blob)?;
+        match fs::symlink_metadata(&blob) {
+            Ok(meta) if meta.is_file() && !is_link_meta(&meta) => {
+                if let Some(parent) = blob.parent() {
+                    self.assert_canonical_beneath_root(parent)?;
+                }
+                Ok(Some(blob))
+            }
+            Ok(_) => Err(Error::OutsideRoot { path: blob, root: self.root.clone() }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(Error::Io { path: blob, source: e }),
+        }
+    }
+
     // ---------------------------------------------------------------- verify
 
-    /// Re-hash one blob. `Ok` means the bytes still match their name.
+    /// Re-hash one blob. `Ok` means the bytes still match their name. The blob and every folder
+    /// between it and the root must be plain (no symlink, junction or reparse point).
     pub fn verify_blob(&self, hash: &str) -> Result<()> {
-        let blob = self.blob_path(hash)?;
-        let meta = fs::metadata(&blob).map_err(|_| Error::BlobMissing { hash: hash.into() })?;
+        let blob = self.existing_plain_blob(hash)?.ok_or(Error::BlobMissing { hash: hash.into() })?;
+        let meta = fs::symlink_metadata(&blob).at(&blob)?;
         if let Some(entry) = self.index.blobs.get(hash) {
             if entry.size != meta.len() {
                 return Err(Error::CorruptBlob {
@@ -633,21 +806,7 @@ impl Cas {
     /// The path is lexically below the root and every ancestor directory between them is a plain
     /// directory (no symlink/junction), so listing or deleting it can never follow a redirected folder.
     fn under_plain_dirs(&self, path: &Path) -> bool {
-        if !plain_dir(&self.root) {
-            return false;
-        }
-        let Ok(rel) = path.strip_prefix(&self.root) else { return false };
-        let mut cur = self.root.clone();
-        let comps: Vec<Component> = rel.components().collect();
-        let Some((_, dirs)) = comps.split_last() else { return false };
-        for part in dirs {
-            let Component::Normal(name) = part else { return false };
-            cur.push(name);
-            if !plain_dir(&cur) {
-                return false;
-            }
-        }
-        true
+        path_under_plain_dirs(&self.root, path)
     }
 
     /// The only delete in this crate. Refuses anything that is not lexically inside the root,
@@ -697,7 +856,7 @@ impl Cas {
     }
 }
 
-fn is_link_meta(meta: &fs::Metadata) -> bool {
+pub(super) fn is_link_meta(meta: &fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
         return true;
     }
@@ -712,12 +871,76 @@ fn is_link_meta(meta: &fs::Metadata) -> bool {
     }
 }
 
-fn plain_dir(path: &Path) -> bool {
+pub(super) fn plain_dir(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !is_link_meta(&m))
 }
 
-fn plain_file(path: &Path) -> bool {
+pub(super) fn plain_file(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && !is_link_meta(&m))
+}
+
+/// Whether `path` is lexically below `root` and every directory between them is still a plain
+/// directory (no symlink, junction or reparse point).
+fn path_under_plain_dirs(root: &Path, path: &Path) -> bool {
+    if !plain_dir(root) {
+        return false;
+    }
+    let Ok(rel) = path.strip_prefix(root) else { return false };
+    let comps: Vec<Component> = rel.components().collect();
+    let Some((_, dirs)) = comps.split_last() else { return false };
+    let mut cur = root.to_path_buf();
+    for part in dirs {
+        let Component::Normal(name) = part else { return false };
+        cur.push(name);
+        if !plain_dir(&cur) {
+            return false;
+        }
+    }
+    true
+}
+
+/// A fresh hidden partial file next to `dest` for materialize's copy fallback. The file is never
+/// created here; the copy uses `create_new`, so an existing entry is never overwritten or removed.
+fn unique_partial_beside(dest: &Path) -> PathBuf {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    let parent = dest.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    // Short fixed-length hidden name, independent of the destination basename so a valid long
+    // destination never fails with a too-long temporary component.
+    parent.join(format!(".plinth-partial-{}-{nanos:x}-{n}", std::process::id()))
+}
+
+/// Normalize a store root lexically (drop `.` and trailing separators) without resolving links or
+/// collapsing `..` across unchecked ancestors. `symlink_metadata("link/.")` on Unix would otherwise
+/// report the target directory and let a linked root pass the plain-directory check.
+fn normalize_root_path(path: &Path) -> PathBuf {
+    let mut prefix: Option<std::ffi::OsString> = None;
+    let mut rooted = false;
+    let mut parts: Vec<std::ffi::OsString> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => prefix = Some(p.as_os_str().to_owned()),
+            Component::RootDir => rooted = true,
+            Component::CurDir => {}
+            Component::ParentDir => parts.push(std::ffi::OsString::from("..")),
+            Component::Normal(name) => parts.push(name.to_owned()),
+        }
+    }
+    let mut out = PathBuf::new();
+    if let Some(prefix) = prefix {
+        out.push(prefix);
+    }
+    if rooted {
+        out.push(if cfg!(windows) { "\\" } else { "/" });
+    }
+    for part in parts {
+        out.push(part);
+    }
+    if out.as_os_str().is_empty() {
+        out.push(".");
+    }
+    out
 }
 
 fn read_dir_sorted(dir: &Path) -> Result<Vec<PathBuf>> {
@@ -766,9 +989,11 @@ fn ensure_space(dir: &Path, needed: u64, reserve: u64) -> Result<()> {
 /// Copy `src` to a new file `dst`, hashing the bytes as they pass. Returns `(sha256, length)`.
 /// On error the partial `dst` is removed.
 fn copy_hashing(src: &Path, dst: &Path) -> std::io::Result<(String, u64)> {
+    let mut created = false;
     let result = (|| {
         let mut input = File::open(src)?;
-        let mut output = fs::OpenOptions::new().write(true).create_new(true).open(dst)?;
+        let mut output = OpenOptions::new().write(true).create_new(true).open(dst)?;
+        created = true;
         let mut hasher = Sha256::new();
         let mut buf = vec![0u8; BUF_SIZE];
         let mut total = 0u64;
@@ -784,7 +1009,7 @@ fn copy_hashing(src: &Path, dst: &Path) -> std::io::Result<(String, u64)> {
         output.sync_all()?;
         Ok((hex::encode(hasher.finalize()), total))
     })();
-    if result.is_err() {
+    if result.is_err() && created {
         let _ = fs::remove_file(dst);
     }
     result
@@ -812,5 +1037,73 @@ mod tests {
         fs::write(&inside, b"x").unwrap();
         cas.remove_inside_root(&inside).unwrap();
         assert!(!inside.exists());
+    }
+
+    #[test]
+    fn materialize_copy_temp_name_is_short_even_for_a_long_destination_name() {
+        let name = format!("{}.bin", "a".repeat(248));
+        let dest = PathBuf::from("dir").join(&name);
+        let tmp = unique_partial_beside(&dest);
+        let tmp_name = tmp.file_name().unwrap().to_string_lossy();
+        assert!(tmp_name.len() <= 255, "temp component must fit the common filename limit: {} bytes", tmp_name.len());
+        assert!(tmp_name.starts_with(".plinth-partial-"), "{tmp_name}");
+        assert_eq!(tmp.parent(), dest.parent());
+    }
+
+    #[test]
+    fn root_spelling_drops_dot_and_trailing_separator_without_resolving_links() {
+        assert_eq!(normalize_root_path(Path::new("a/link/../store")), PathBuf::from("a/link/../store"));
+        #[cfg(unix)]
+        {
+            assert_eq!(normalize_root_path(Path::new("/a/b/.")), PathBuf::from("/a/b"));
+            assert_eq!(normalize_root_path(Path::new("/a/b/")), PathBuf::from("/a/b"));
+            assert_eq!(normalize_root_path(Path::new("./a/./b")), PathBuf::from("a/b"));
+            assert_eq!(normalize_root_path(Path::new("/a/link/../store")), PathBuf::from("/a/link/../store"));
+        }
+        #[cfg(windows)]
+        {
+            assert_eq!(normalize_root_path(Path::new(r"C:\a\b\.")), PathBuf::from(r"C:\a\b"));
+            assert_eq!(normalize_root_path(Path::new(r"C:\a\b\")), PathBuf::from(r"C:\a\b"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_root_spelled_with_a_trailing_dot_or_slash_is_refused() {
+        for suffix in ["/", "/."] {
+            let dir = tempfile::tempdir().unwrap();
+            let outside = dir.path().join("outside");
+            fs::create_dir_all(&outside).unwrap();
+            let link = dir.path().join("store-link");
+            std::os::unix::fs::symlink(&outside, &link).unwrap();
+            let spelling = PathBuf::from(format!("{}{suffix}", link.display()));
+            let err = match Cas::open(&spelling) {
+                Ok(_) => panic!("linked root with {suffix:?} must be refused"),
+                Err(e) => e,
+            };
+            assert!(matches!(err, Error::OutsideRoot { .. }), "{suffix}: {err:?}");
+            assert!(!outside.join("sha256").exists() && !outside.join("tmp").exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn root_with_a_symlinked_ancestor_and_parent_dir_keeps_os_meaning() {
+        let dir = tempfile::tempdir().unwrap();
+        let models = dir.path().join("models");
+        let library = dir.path().join("disks").join("library");
+        let subdir = library.join("subdir");
+        fs::create_dir_all(&models).unwrap();
+        fs::create_dir_all(&subdir).unwrap();
+        std::os::unix::fs::symlink(&subdir, models.join("link")).unwrap();
+        let spelled = models.join("link/../store");
+        let cas = Cas::open(&spelled).unwrap();
+        assert_eq!(cas.root(), spelled.as_path());
+        let src = dir.path().join("src.bin");
+        fs::write(&src, b"semantic store").unwrap();
+        let mut cas = cas;
+        let out = cas.import(&src, &ImportOptions::default()).unwrap();
+        assert!(library.join("store").join("sha256").join(&out.hash[..2]).join(&out.hash).is_file());
+        assert!(!models.join("store").exists(), "must not lexically collapse `..` into a different store");
     }
 }

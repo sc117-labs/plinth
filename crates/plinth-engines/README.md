@@ -682,10 +682,12 @@ When the library holds the official base pack (`jesdga/Qwen4-35B-A3B-Basalt` / `
 SHA-256 `09bc931b…07c0`) the offer's plan uses the 4.17 GB `BPDELTA1` patch instead of the 34.4 GB download: the
 applier is pure Rust and streaming, reads the source read-only, checks the header, the source length, the source and output
 hashes, the record order and bounds (each record names a span of the base and carries the bytes that replace it) and that
-no byte follows the last record, writes `<name>.partial` while hashing both sides, and renames it only when the output is
-the pinned SHA-256; the base stays as it was and the downloaded patch is deleted after. Under `PLINTH_MAX_NEW_BYTES` both
+no byte follows the last record, writes a fresh hidden staging file beside `<name>` while hashing both sides, and renames
+it only when the output is the pinned SHA-256 (a pre-existing `<name>.partial` file or directory is never touched, and an
+abandoned owned hidden staging file left by an interrupted apply is reclaimed by the next apply); the base stays as it was and
+the downloaded patch is deleted after. Under `PLINTH_MAX_NEW_BYTES` both
 routes count against the library's ledger: the download is charged as it is written and recorded on the file it lands on,
-the patch is given back as soon as Plinth deletes it, and the applier's output is charged on `<name>.partial` with the
+the patch is given back as soon as Plinth deletes it, and the applier's output is charged on its hidden staging file with the
 record moved to the final name by the rename, so deleting the pack gives its bytes back once. Both routes are approved plans
 with exact download and write bytes, the target disk and its free space; the offer shows the measured line
 (235.7 / 337.8 / 200.7 tok/s decode, 9,603 tok/s prefill, 16.9 GiB experts, RTX 50 / sm_120) and the CLI is
@@ -696,7 +698,8 @@ compatibility route, and its notice says so.
 **The `BPDELTA1` applier is shared.** The header and record parsing and the streaming applier live in `bpdelta.rs`; the native
 pack and the MTP upgrade of a GGUF shard (`mtp.rs`, next paragraph) both use it, and the native pack re-exports the names it
 always had, so its behaviour and tests are unchanged. Nothing is written for a malformed patch, the output is written to
-`<name>.partial` and hashed while it is written, and it is renamed only when the output is the expected SHA-256.
+a fresh hidden staging file beside the target and hashed while it is written, and it is renamed only when the output is the
+expected SHA-256; pre-existing `<name>.partial` paths are left untouched.
 
 **An old GGUF shard gets its new MTP weights from a small patch (item 112).** Official `Qwen/Qwen4-35B-A3B` changed its MTP
 weights on 2026-12-07 (commit `e45bb952`): only `mtp.*` / `blk.40.*` changed, the L0-L39 weights and the file size are
@@ -733,8 +736,10 @@ lock file only after taking its exclusive lock itself, so a held lock is never d
 open (a running engine keeps it open; the desktop also refuses while its own instance runs it), downloads the patch through the
 library's resumable downloader (charged to `PLINTH_MAX_NEW_BYTES`), checks the patch's SHA-256 and the `BPDELTA1` header
 against the pinned old/new hashes, and then applies it in one of two ways. **Safe** (default): the patched file is written
-beside the original, verified, and the original is replaced in one `MoveFileExW` with replace-existing, so a failure leaves the
-original untouched. **In place** (only when a second copy does not fit, the file is not shared, and only when asked for): the
+into a fresh private owned staging folder beside the original, verified, and the original is replaced in one `MoveFileExW` with
+replace-existing, so a failure leaves the original untouched; the legacy predictable `<file>.mtp-new` path is never written,
+deleted or overwritten, and owned abandoned staging folders from an interrupted run are reclaimed with their charges returned by
+the next safe upgrade. **In place** (only when a second copy does not fit, the file is not shared, and only when asked for): the
 whole transaction holds the file with a handle that on Windows shares nothing, so no engine can open it while it runs - the
 in-use check is the handle, not a window before a later open. The link count is read from that held handle (not from the path)
 right before the journal is written and again just before the first byte goes into the model, so a file that became a hard link
@@ -855,10 +860,12 @@ the folder. A conversion (`convert.rs`) is a list of steps run by the installed 
 * Output goes to `<library>/derived/<engine>/<kind>-<fingerprint[..16]>/` with the `plinth-core`
   stamp written last. This is the layout adoption already uses, so adopted and converted files land
   in the same place; it is not `derived/<fingerprint>/`. Nothing is written next to the GGUF files.
-* Work happens in `<final>.partial` under a `.lock` file. A finished step leaves `steps/<name>.done`.
-  Resume is by step: a restart skips finished steps, deletes whatever the interrupted step left
-  (including the converter's hidden `.<name>.<id>.partial` file) and runs it again. Inside a step
-  nothing resumes.
+* Work happens in `<final>.partial` under a `.lock` file, carrying an ownership marker file so a
+  pre-existing user path at that fixed name is refused and left untouched. The marker stays until
+  publication succeeds, so a failed move leaves the completed folder resumable. A finished step
+  leaves `steps/<name>.done`. Resume is by step: a restart skips finished steps, deletes whatever
+  the interrupted step left (including the converter's hidden `.<name>.<id>.partial` file) and runs
+  it again. Inside a step nothing resumes.
 * Cancel (Ctrl+C, `--cancel-after`) ends the Python process tree (Job Object), removes the unfinished
   step and, if no step had finished, the whole partial folder. A killed `plinth` leaves the partial
   folder; the next run cleans it up.
@@ -1081,7 +1088,7 @@ digits is an error, never "no limit". The implementation is `plinth_runtime::bud
   those really deleted: a partial that could not be deleted keeps its bytes counted and its record with them.
 * Hardlinks (library imports, derived-folder adoption) write nothing and are not counted.
 * The native pack counts like any other write: the 34.4 GB download (or the 4.17 GB patch), the pack the applier rebuilds
-  (charged on its `.partial` file, moved to the final name by the rename), and the patch is given back as soon as it is
+  (charged on its hidden staging file, moved to the final name by the rename), and the patch is given back as soon as it is
   deleted, for what it was charged.
 * Errors reuse existing variants so the desktop's exhaustive matches keep compiling:
   `plinth_runtime::Error::InvalidRequest` and `plinth_engines::Error::Unsupported`, both with

@@ -695,6 +695,7 @@
   "engupd.gpus.polystrata": "Matches your card: CUDA 13 on NVIDIA, HIP on Radeon",
   "engupd.gpus.strata": "Matches your card: NVIDIA, Radeon or Intel Arc G31",
   "engupd.installed_version": "Installed {version}",
+  "engupd.base_build": "Base engine {version}",
   "engupd.badge.compatible": "Current for this device",
   "engupd.incomplete": "The newest build lacks a complete package for this platform and backend.",
   "engupd.intro": "Checks all engines; updates are verified first",
