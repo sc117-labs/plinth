@@ -146,7 +146,6 @@ function drawShell(root, status) {
         </button>
         <p class="live-stage-status" id="live-stage-status" role="status">${esc(t('live.orb_idle'))}</p>
         <p class="live-stage-sub" id="live-stage-sub"></p>
-        <p class="live-mic-off" id="live-mic-off" role="status" hidden></p>
         <div class="live-resume" id="live-resume"></div>
         <div class="live-caption" id="live-subtitle" role="region" aria-live="polite" aria-label="${ta('live.subtitles')}"></div>
         <ul class="live-tool-strip" id="live-tool-strip"></ul>
@@ -564,6 +563,8 @@ function confirmCardHtml(card) {
     body = card.target === 'pilot' ? t('live.confirm_stop_pilot_body') : t('live.confirm_stop_body', { target: targetName });
     okLabel = t('live.confirm_stop_ok');
   }
+  const typing = !!call.typing;
+  const hintKey = typing ? 'live.confirm_type_or_click' : 'live.confirm_speak_or_click';
   return `<article class="card live-confirm-card" data-confirm-id="${esc(id)}" tabindex="-1">
     <header>
       <span class="badge sand plain">${esc(t('live.confirm_needed'))}</span>
@@ -571,7 +572,7 @@ function confirmCardHtml(card) {
     </header>
     <p class="t-item">${esc(body)}</p>
     <div class="live-confirm-meta">${rows}</div>
-    <p class="t-meta live-hint">${ico('mic', true)}<span>${esc(t('live.confirm_speak_or_click'))}</span></p>
+    <p class="t-meta live-hint">${ico(typing ? 'send' : 'mic', true)}<span>${esc(t(hintKey))}</span></p>
     <div class="live-confirm-actions">
       <button type="button" class="btn btn-ghost sm" data-action="live-confirm-decline" data-id="${esc(id)}">${esc(t('live.confirm_decline'))}</button>
       ${offlineBtn}
@@ -779,7 +780,7 @@ function orbSubText(mode, now) {
     return [t('live.stage_step', { n, total: 3, name }), waited(view.connectingSince, now)].filter(Boolean).join(' \u00b7 ');
   }
   if (mode === 'muted') return t('live.hint_muted');
-  if (mode === 'listening' && call.typing) return t('live.hint_type');
+  if (mode === 'listening' && call.typing) return t(call.micOffKey || 'live.hint_type');
   if (mode === 'speaking') return t('live.hint_interrupt');
   if (mode === 'listening' && !call.heardSound && call.listenSince && now - call.listenSince > SILENT_HINT_MS) {
     return t('live.hint_silent', { name: call.capture?.deviceLabel || t('live.mic_default') });
@@ -873,12 +874,6 @@ function refreshControls(root) {
     setHtml($('.live-dock-icon', micBtn), ico(call.muted ? 'mic-off' : 'mic'));
     setText($('.live-dock-label', micBtn), t(call.muted ? 'live.unmute' : 'live.mute'));
     micBtn.title = t(call.muted ? 'live.unmute_tip' : 'live.mute_tip');
-  }
-  const micOff = $('#live-mic-off', root);
-  if (micOff) {
-    const show = call.typing && session.isActive() && state.status !== 'stopping';
-    micOff.hidden = !show;
-    if (show) setText(micOff, t(call.micOffKey || 'live.mic_off_unavailable'));
   }
   const typeRow = $('#live-type-row', root);
   if (typeRow) typeRow.hidden = state.status !== 'listening';
