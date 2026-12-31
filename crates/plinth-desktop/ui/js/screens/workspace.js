@@ -1,5 +1,5 @@
 // Studio: the current model and engine, start/stop, API address, memory, savings, things that need attention.
-import { $, esc, ico, toast, bad, go, fmtGb, gb, redrawKeepFocus, hint, isPlainSlow, ENGINE_NAME, errorBlock, applyVars, fmtTps, setVar, msgHtml } from '../util.js';
+import { $, esc, ico, toast, bad, go, fmtGb, gb, redrawKeepFocus, hint, isPlainSlow, ENGINE_NAME, errorBlock, applyVars, fmtTps, setVar, msgHtml, tabBar } from '../util.js';
 import { S, selectedCard, librarySelection, fileOf, setCurrent, notify, currentSavePending, currentSavingMessage, sameSelection, buildKeyOf } from '../store.js';
 import { legacyBanner } from './settings.js';
 import { api } from '../api.js';
@@ -230,8 +230,8 @@ export function render() {
     <div><div class="page-title-row"><h1 class="t-display" id="h-workspace" tabindex="-1">${t('common.studio')}</h1>
       ${on ? `<span class="badge sage plain">${t('downloads.server_running')}</span>` : ''}</div>
       <p class="t-meta">${t('studio.intro')}</p></div>
-    <button id="ws-manage" class="btn btn-ghost sm" data-action="goto" data-to="instances">${ico('tuning', true)}${t('common.instances')}</button>
   </div>
+  ${tabBar('workspace')}
   <div class="studio-grid">
     <section class="slab" id="slab" data-state="${h.state}" aria-label="${ta('studio.current_model_and_engine')}">
       <svg class="emblem" viewBox="88 88 336 336" aria-hidden="true"><path class="e1" fill-rule="evenodd" d="M158 96H254A100 100 0 0 1 254 296H222V352H158Z M222 156H254A40 40 0 0 1 254 236H222Z"/><rect class="e2" x="112" y="360" width="288" height="56" rx="16"/></svg>

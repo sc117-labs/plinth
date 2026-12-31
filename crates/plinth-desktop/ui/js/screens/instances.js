@@ -3,7 +3,7 @@
 // the run folder's own log. The list is read when the page opens and again after every operation: the answer is the
 // state after the operation, never a promise. Creating and removing definitions is the next slice (the CLI writes them
 // today, `plinth instance create`), so this page never fakes a form for it.
-import { $, esc, ico, toast, bad, applyVars, hint, gatewayBase, ENGINE_NAME, ENGINE_BADGE, ENGINE_ICON, infoButton, infoLine } from '../util.js';
+import { $, esc, ico, toast, bad, applyVars, hint, gatewayBase, ENGINE_NAME, ENGINE_BADGE, ENGINE_ICON, infoButton, infoLine, tabBar } from '../util.js';
 import { S, loadInstances, loadInstanceLogs, instancesScopeToken } from '../store.js';
 import { api } from '../api.js';
 import { t, raw, th, msgText } from '../i18n.js';
@@ -226,9 +226,10 @@ function logsCard() {
 export function render() {
   el().innerHTML = `
     <div class="page-head">
-      <div><p class="t-eyebrow">${t('instances.eyebrow')}</p><h1 class="t-display" id="h-instances" tabindex="-1">${t('common.instances')}</h1></div>
-      <p class="t-meta">${t('instances.intro')}</p>
+      <div><h1 class="t-display" id="h-instances" tabindex="-1">${t('common.studio')}</h1>
+        <p class="t-meta">${t('instances.intro')}</p></div>
     </div>
+    ${tabBar('workspace')}
     <div class="stack instances-page">
       ${apiCard()}
       <section class="card" aria-labelledby="h-inslist">

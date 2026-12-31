@@ -19,7 +19,7 @@ const VARIANTS = {
   'zh-narrow': ['zh-CN', 'dark', [640, 760]], 'en-narrow': ['en', 'light', [480, 760]],
   'en-short': ['en', 'light', [1100, 560]], 'zh-short': ['zh-CN', 'dark', [1100, 560]],
 };
-const PAGES = ['workspace', 'instances', 'models/downloaded', 'models/find', 'engines', 'prepare', 'prepare/config', 'downloads', 'chat', 'monitor/api', 'monitor/bench', 'monitor/logs', 'settings', 'help/help', 'help/feedback'];
+const PAGES = ['workspace', 'workspace/instances', 'models/downloaded', 'models/find', 'engines', 'prepare', 'prepare/config', 'downloads', 'chat', 'monitor/api', 'monitor/bench', 'monitor/logs', 'settings', 'help/help', 'help/feedback'];
 
 const hash = async (p, h) => { await p.evaluate((h) => { location.hash = h; }, h); await p.waitForTimeout(700); };
 const click = async (p, sel) => { await p.locator(sel).filter({ visible: true }).first().click({ timeout: 3000 }); await p.waitForTimeout(600); };
