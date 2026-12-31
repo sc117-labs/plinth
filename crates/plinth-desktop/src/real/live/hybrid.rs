@@ -267,6 +267,7 @@ pub fn build_poly_args(model: &Path, plan: &HybridPlan) -> Vec<String> {
     vec![
         "--model".into(), model.display().to_string(),
         "--serve".into(),
+        "--kv".into(), "q8_0".into(),
         "--max-vram-mib".into(), plan.max_vram_mib.to_string(),
         "--max-context".into(), plan.context.to_string(),
         "--threads".into(), "8".into(),

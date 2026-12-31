@@ -139,6 +139,16 @@
 .live-room .live-deploy-card :focus-visible { outline-color: var(--color-ink); }
 
 .live-dock { display: grid; gap: var(--space-8); justify-items: center; }
+.live-mic-off { margin: 0; max-width: 46ch; padding: var(--space-4) var(--space-12); border: var(--layout-hairline) solid var(--color-on-slab-hair); border-radius: var(--radius-full); background: var(--color-on-slab-hover); color: var(--color-on-slab-meta); font: var(--type-meta); text-align: center; text-wrap: balance; }
+.live-mic-off[hidden] { display: none; }
+.live-type { display: flex; align-items: center; gap: var(--space-8); width: min(100%, 40rem); }
+.live-type[hidden] { display: none; }
+.live-type-input { flex: 1 1 auto; min-width: 0; height: var(--layout-control-h-sm); padding: 0 var(--space-14); border: var(--layout-hairline) solid var(--color-on-slab-hair); border-radius: var(--radius-full); background: var(--color-on-slab-hover); color: var(--color-on-slab); font: var(--type-body); }
+.live-type-input::placeholder { color: var(--color-on-slab-meta); opacity: 0.85; }
+.live-type-input:focus-visible { outline: var(--layout-focus-w) solid var(--color-on-slab); outline-offset: var(--layout-focus-offset); }
+.live-room .live-type-send.btn { flex: none; gap: var(--space-4); border: var(--layout-outline-w) solid var(--color-on-slab-hair); color: var(--color-on-slab); background: transparent; }
+.live-room .live-type-send.btn:hover:not(:disabled) { border-color: var(--color-on-slab); background: var(--color-on-slab-hover); }
+.live-room .live-dock-btn[hidden] { display: none; }
 .live-stage-actions { display: flex; gap: var(--space-16); flex-wrap: wrap; align-items: flex-start; justify-content: center; }
 .live-dock-btn { display: grid; justify-items: center; gap: var(--space-4); min-width: 4.5rem; padding: 0; border: 0; background: transparent; color: var(--color-on-slab); font: var(--type-meta); cursor: pointer; }
 .live-dock-icon { display: grid; place-items: center; width: 56px; height: 56px; border-radius: var(--radius-full); border: var(--layout-hairline) solid var(--color-on-slab-hair); background: var(--color-on-slab-hover); transition: background-color var(--t-select), color var(--t-select); }
@@ -190,7 +200,21 @@ dialog.live-sheet { margin: 0 0 0 auto; height: 100vh; max-height: 100vh; width:
 .live-tool-card[data-status="error"] { background: var(--color-danger-wash); }
 .live-tool-card code, .live-history-row { overflow-wrap: anywhere; }
 .live-history-row { padding: var(--space-8) var(--space-10); border-radius: var(--radius-day-box); background: var(--color-chip); color: var(--color-text); font: var(--type-body); }
+.live-history-row.is-user { border: var(--layout-hairline) solid var(--color-hairline); background: transparent; }
 .live-history-row.interrupted { color: var(--color-secondary); }
+.live-history-tool { display: grid; gap: var(--space-4); }
+.live-tool-result { display: grid; gap: var(--space-4); min-width: 0; }
+.live-tool-summary { margin: 0; overflow-wrap: anywhere; }
+.live-tool-list { display: grid; gap: var(--space-4); margin: 0; padding: 0; list-style: none; }
+.live-tool-list li { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-12); min-width: 0; padding: var(--space-4) var(--space-10); border: var(--layout-hairline) solid var(--color-hairline); border-radius: var(--radius-day-box); }
+.live-tool-item-name { min-width: 0; overflow-wrap: anywhere; color: var(--color-text); font: var(--type-meta); font-weight: 600; }
+.live-tool-item-meta { flex: none; white-space: nowrap; }
+.live-raw-btn { justify-self: start; }
+.live-raw-btn .icon { transition: transform var(--t-fast); }
+.live-raw-btn[aria-expanded="true"] .icon { transform: rotate(180deg); }
+.live-raw-body { margin: 0; max-height: 12rem; overflow: auto; padding: var(--space-8) var(--space-10); border: var(--layout-hairline) solid var(--color-hairline); border-radius: var(--radius-day-box); background: var(--color-pebble); color: var(--color-text); font-size: 0.75rem; line-height: 1.4; white-space: pre-wrap; overflow-wrap: anywhere; }
+.live-raw-body[hidden] { display: none; }
+.live-tool-card .live-tool-result { margin-top: var(--space-4); }
 .live-download-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--space-8) var(--space-12); align-items: center; }
 .live-download-row .bar { grid-column: 1 / -1; }
 .live-room .live-download-row :is(.t-item, .t-meta) { color: var(--color-on-slab); overflow-wrap: anywhere; }

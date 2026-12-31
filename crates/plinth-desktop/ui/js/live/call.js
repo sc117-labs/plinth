@@ -7,6 +7,7 @@ import {
   initialState,
   reduceLiveEvent,
   noteAudioUnitSent,
+  noteTypedInput,
   float32FromBase64,
   float32ToBase64,
   rms,
@@ -37,6 +38,9 @@ export const call = {
   videoChoice: 'none',
   micId: readMicPref(),
   muted: false,
+  /** No microphone (missing or denied): the call runs in typing mode. */
+  typing: false,
+  micOffKey: null,
   heardSound: false,
   listenSince: 0,
   /** Names shown for downloads, keyed by confirm card id and then by task id. */
@@ -242,6 +246,13 @@ function fail(code, detail) {
   call.state.error = { code, params: { detail: String(detail) } };
 }
 
+function micOffKey(error) {
+  if (error?.name === 'NotAllowedError' || error?.name === 'SecurityError') return 'live.mic_off_denied';
+  if (error?.name === 'NotFoundError' || error?.name === 'OverconstrainedError') return 'live.mic_off_missing';
+  if (error?.name === 'NotReadableError') return 'live.mic_off_busy';
+  return 'live.mic_off_unavailable';
+}
+
 /** Turns camera or screen on or off. Before a call this only records the choice. */
 export async function setVideo(mode) {
   const next = ['camera', 'screen'].includes(mode) ? mode : 'none';
@@ -292,6 +303,8 @@ export async function start({ params = {}, conversationId = null, stopInstance =
   const video = ['camera', 'screen'].includes(call.videoChoice) ? call.videoChoice : 'none';
   call.state = { ...initialState(), status: 'starting' };
   call.muted = false;
+  call.typing = false;
+  call.micOffKey = null;
   call.heardSound = false;
   call.listenSince = 0;
   if (!call.playback) call.playback = createLivePlayback();
@@ -329,6 +342,8 @@ export async function start({ params = {}, conversationId = null, stopInstance =
     return;
   }
   if (call.token !== token || call.capture !== capture || captureStarted === false) { capture.stop(); return; }
+  call.typing = !capture.micReady;
+  call.micOffKey = call.typing ? micOffKey(capture.micError) : null;
   call.activeRequest = true;
   if (attach && call.detached) {
     // The backend call outlived a page reload: only the microphone is opened again, nothing is restarted.
@@ -339,6 +354,7 @@ export async function start({ params = {}, conversationId = null, stopInstance =
     call.state.status = 'listening';
     call.state.session = { ...(call.state.session || {}), session_created: true, input_mode: 'omni' };
     call.listenSince = performance.now();
+    try { await api.liveSetTyping?.(!!call.typing); } catch { /* the next typed turn carries the flag again */ }
     changed('attached');
     return;
   }
@@ -348,6 +364,7 @@ export async function start({ params = {}, conversationId = null, stopInstance =
     const extra = {};
     if (conversationId) extra.conversation_id = conversationId;
     if (stopInstance) extra.stop_instance = true;
+    if (call.typing) extra.typing = true;
     const started = await api.liveStart('omni', params, extra);
     if (call.token === token) {
       if (started && started.engine) {
@@ -403,6 +420,8 @@ export async function stop() {
   const transcript = call.state.transcript;
   call.state = { ...initialState(), downloadProgress: downloads, transcript };
   call.muted = false;
+  call.typing = false;
+  call.micOffKey = null;
   call.lastError = failure;
   if (failure) call.state.error = { detail: failure };
   if (next) {
@@ -423,6 +442,39 @@ export async function confirm(id, allow, offlinePilot = false, text = null) {
     throw e;
   }
   changed();
+}
+
+/** Sends a typed user turn. Works with the microphone off (typing mode) and with it on; sending while the model is speaking
+ *  barges in first, like speaking over it. In typing mode the backend sends one on-demand unit so the model answers now. */
+export async function sendText(text) {
+  const value = String(text ?? '').trim();
+  if (!value) return false;
+  if (!isActive() || call.state.status !== 'listening') {
+    const e = new Error('Live is not listening');
+    e.code = 'live_no_session';
+    throw e;
+  }
+  if (call.playback?.playing || call.state.currentText.trim()) {
+    await bargeIn();
+  }
+  let frame = null;
+  const capture = call.capture;
+  if (capture?.active && capture.videoMode !== 'none') {
+    try { frame = await capture.graspFrame(); } catch { frame = null; }
+  }
+  noteTypedInput(call.state, value, performance.now());
+  const typedId = call.state.currentId;
+  try {
+    await api.liveSendText(value, frame, !!call.typing);
+    changed('typed');
+    return true;
+  } catch (e) {
+    // The turn never reached the session: drop the optimistic User row and leave the record honest.
+    call.state.transcript = call.state.transcript.filter((x) => x.id !== typedId);
+    if (!call.state.currentText.trim()) call.state.awaitingFirstAudio = false;
+    changed();
+    throw e;
+  }
 }
 
 async function onAudioUnit(unit, token) {
@@ -608,6 +660,8 @@ function onLiveEvent(ev) {
   if (ev.type === 'live.stopped') {
     // Invalidate any in-flight start or capture permission belonging to the stopped session.
     call.token += 1;
+    call.typing = false;
+    call.micOffKey = null;
     releaseCapture();
     clearPlayback();
     call.starting = false;

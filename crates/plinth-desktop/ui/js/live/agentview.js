@@ -1,7 +1,7 @@
 // What the agent bridge puts on the Live screen: the two click cards, the run panel and the settings list.
 // Everything an agent writes (title, detail, plan, reply, error) is untrusted and only ever escaped text.
 import { $, esc, ico, applyVars } from '../util.js';
-import { t, raw, hasKey, msgText, parseCoded, fmtBytes } from '../i18n.js';
+import { t, raw, hasKey, msgText, parseCoded } from '../i18n.js';
 import { infoButton } from './info.js';
 
 export const TERMINAL = ['done', 'failed', 'stopped'];
@@ -155,13 +155,43 @@ function noteText(agent) {
 }
 
 function canConnect(agent) {
-  return agent.found && !agent.ready && (!agent.note_code || ['not_connected', 'pi_not_installed'].includes(agent.note_code));
+  if (!agent.found || agent.ready) return false;
+  if (agent.id === 'pi') return ['not_connected', 'pi_not_installed', 'cli_too_old'].includes(agent.note_code || '') && Number(agent.download_bytes) > 0;
+  return !agent.note_code || ['not_connected', 'pi_not_installed'].includes(agent.note_code);
+}
+
+/** A version-sized download label: MB for the Claude bridge, KB for Codex's npm bundle, no fabricated 0 MB. */
+function agentDownloadSize(bytes) {
+  const n = Number(bytes);
+  if (!Number.isFinite(n) || n <= 0) return '';
+  if (n >= 1e9) return `${Math.round(n / 1e9 * 10) / 10} GB`;
+  if (n >= 1e6) return `${Math.round(n / 1e6)} MB`;
+  if (n >= 1e3) return `${Math.round(n / 1e3)} KB`;
+  return `${n} B`;
+}
+
+/** The short line saying what Connect does: install one named bridge or component, or check a native CLI. */
+function connectLine(agent) {
+  if (Number(agent.download_bytes) > 0) {
+    const whatKey = `live.agent_what_${agent.id}`;
+    const what = hasKey(whatKey) ? t(whatKey) : t('live.agent_what_bridge', { name: agent.name });
+    return t('live.agent_connect_installs', { what });
+  }
+  return t('live.agent_connect_checks', { name: agent.name });
+}
+
+/** Status word and version: a found CLI is Installed with its version, not 'Not connected'. */
+export function agentStatusText(agent) {
+  if (agent.ready) return t('live.agent_connected');
+  if (agent.found && agent.connected) return t('live.agent_not_ready');
+  if (agent.found) return t('live.agent_installed');
+  return t('live.agent_not_found');
 }
 
 function agentRowHtml(agent, progress) {
   const busy = progress?.state === 'running';
   // Installed but unable to run now (Pi without a model): the note says what is missing.
-  const status = agent.ready ? t('live.agent_connected') : agent.found && agent.connected ? t('live.agent_not_ready') : agent.found ? t('live.agent_not_connected') : t('live.agent_not_found');
+  const status = agentStatusText(agent);
   const note = noteText(agent);
   let action = '';
   if (busy) {
@@ -170,8 +200,9 @@ function agentRowHtml(agent, progress) {
       <div class="bar" data-p="0" role="progressbar" aria-label="${esc(step)}" aria-valuemin="0" aria-valuemax="100"><i></i></div></div>
       ${progress.step !== 'verify' && progress.task_id ? `<div class="chips"><button type="button" class="btn btn-ghost sm" data-action="live-agent-cancel" data-id="${esc(agent.id)}">${esc(t('common.cancel'))}</button></div>` : ''}`;
   } else if (canConnect(agent)) {
-    const size = agent.download_bytes ? t('live.agent_download_size', { size: fmtBytes(agent.download_bytes) }) : '';
-    action = `${size ? `<p class="t-meta">${esc(size)}</p>` : ''}
+    const bytes = Number(agent.download_bytes) || 0;
+    const size = bytes > 0 ? t('live.agent_download_size', { size: agentDownloadSize(bytes) }) : '';
+    action = `<p class="t-meta live-agent-connect-note">${esc(connectLine(agent))}</p>${size ? `<p class="t-meta live-agent-download-size">${esc(size)}</p>` : ''}
       <div class="chips"><button type="button" class="btn btn-outline sm" data-action="live-agent-connect" data-id="${esc(agent.id)}">${esc(t('live.agent_connect'))}</button></div>`;
   }
   const failed = progress?.state === 'error' ? `<p class="t-meta live-agent-failed" role="alert">${esc(msgText(parseCoded(progress.error) || progress.error) || t('live.agent_connect_failed_plain'))}</p>` : '';

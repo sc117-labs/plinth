@@ -128,7 +128,23 @@ pub async fn live_agent_connect(handle: AppHandle, app: A<'_>, req: AgentIdReq) 
         emit("running", "download", 0.0, json!(format!("Preparing {}", def.name)), None);
         let root = app.library_root().await;
         if def.source == defs::Source::Pi {
-            // Pi is built into Plinth: connecting is installing its pinned component (the Chat page's own).
+            // Pi is built into Plinth. A compatible Pi already on this PC is used instead of downloading the pinned
+            // component; otherwise connect installs the component (the Chat page's own).
+            let probe_root = root.clone();
+            let probe = tokio::task::spawn_blocking(move || {
+                let st = plinth_engines::pi_component::status(&Library::new(probe_root));
+                let local = if st.installed { None } else { plinth_engines::pi_component::local_pi().filter(|l| l.compatible) };
+                (st, local)
+            })
+            .await;
+            if let Ok((st, local)) = probe {
+                if st.installed || local.is_some() {
+                    app.chats.sync_pi_status(&st);
+                    let snap = super::snapshot_json(&app).await;
+                    let message = if local.is_some() { "Pi on this PC is used" } else { "Pi is installed" };
+                    return emit("done", "download", 1.0, json!(message), Some(("status", snap)));
+                }
+            }
             let options = InstallOptions::with_settings(&app.settings());
             let sink = ConnectProgress { ctl: ctl.clone(), handle: handle.clone(), task: t.clone(), agent: def.id };
             let r2 = root.clone();

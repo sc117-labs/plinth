@@ -87,7 +87,7 @@ export function initialState() {
   };
 }
 
-function pushTranscript(state, text, interrupted, firstAudioMs) {
+function pushTranscript(state, text, interrupted, firstAudioMs, extra = {}) {
   const value = String(text || '').trim();
   if (!value) return;
   state.transcript.push({
@@ -96,8 +96,21 @@ function pushTranscript(state, text, interrupted, firstAudioMs) {
     interrupted: !!interrupted,
     firstAudioMs: firstAudioMs ?? null,
     at: state.lastEventAt,
+    user: extra.user === true,
   });
   if (state.transcript.length > 12) state.transcript.splice(0, state.transcript.length - 12);
+}
+
+/** A typed user turn is shown in the record as the user and is the reference point for send-to-first-audio. */
+export function noteTypedInput(state, text, atMs) {
+  const value = String(text ?? '').trim();
+  if (!value) return state;
+  state.lastEventAt = atMs;
+  pushTranscript(state, value, false, null, { user: true });
+  state.lastSpeechSentAt = atMs;
+  state.awaitingFirstAudio = true;
+  state.firstAudioMs = null;
+  return state;
 }
 
 function findTool(state, id) {

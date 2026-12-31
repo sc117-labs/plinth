@@ -15,11 +15,14 @@
 //! corrupt folder is replaced by a fresh build; concurrent installs and uninstall are serialised
 //! across processes by one library lock file.
 
+use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::SystemTime;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use plinth_runtime::filelock::FileIdentity;
 use serde::{Deserialize, Serialize};
@@ -56,6 +59,262 @@ pub const LINUX_X64_EXE_SHA256: &str = "2d007aff676b071f630ec3e4f9aa8a2cff265a28
 
 const LOCK_FILE: &str = "pi-component.lock";
 const LOCK_DIR: &str = ".locks";
+
+/// The oldest Pi CLI found on this PC that Plinth drives with its fixed RPC arguments, extension hooks and models.json.
+/// 1.10.0 is the laptop build; 1.11 and 1.12 add model types and fixes without changing that surface. Older copies
+/// still show their version, but are not launched (the pinned component can be installed on connect).
+pub const LOCAL_MIN_VERSION: &str = "1.10.0";
+
+/// A Pi program already installed on this PC (an npm global shim or a standalone executable).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalPi {
+    /// The launcher found on PATH or in a usual npm global folder (`pi.cmd`, `pi.exe` or `pi`).
+    pub path: PathBuf,
+    /// The program spawned: the launcher itself, or Node.js with the package's JavaScript entry.
+    pub program: PathBuf,
+    /// Arguments before Pi's own fixed arguments (the package entry for an npm shim).
+    pub prefix: Vec<OsString>,
+    /// The version the launcher reported; `None` when it could not be read.
+    pub version: Option<String>,
+    /// True when the version is at least [`LOCAL_MIN_VERSION`] and the launcher can be spawned.
+    pub compatible: bool,
+    /// Why an existing launcher cannot be used: `too_old`, `version_unreadable`, `node_missing` or `entry_missing`.
+    pub reason: Option<&'static str>,
+}
+
+fn local_version_tuple(v: &str) -> Vec<u64> {
+    v.split('.').map(|p| p.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap_or(0)).collect()
+}
+
+fn local_version_at_least(a: &str, b: &str) -> bool {
+    let (x, y) = (local_version_tuple(a), local_version_tuple(b));
+    for i in 0..x.len().max(y.len()) {
+        let (p, q) = (x.get(i).copied().unwrap_or(0), y.get(i).copied().unwrap_or(0));
+        if p != q {
+            return p > q;
+        }
+    }
+    true
+}
+
+/// First `1.2.3`-looking token of a `--version` line.
+pub fn parse_local_version(line: &str) -> Option<String> {
+    line.split(|c: char| c.is_whitespace() || c == '(' || c == ')' || c == ',')
+        .map(|t| t.trim_start_matches('v'))
+        .find(|t| {
+            t.split('.').count() >= 2
+                && t.split('.').all(|p| !p.is_empty() && p.chars().take_while(|c| c.is_ascii_digit()).count() > 0)
+                && t.chars().next().is_some_and(|c| c.is_ascii_digit())
+        })
+        .map(str::to_string)
+}
+
+fn local_command_env(cmd: &mut Command) {
+    cmd.env_clear();
+    #[cfg(windows)]
+    let keep = ["PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "SYSTEMDRIVE"];
+    #[cfg(not(windows))]
+    let keep = ["PATH", "LANG", "LC_ALL", "LC_CTYPE"];
+    for (key, value) in std::env::vars_os() {
+        let name = key.to_string_lossy();
+        if keep.iter().any(|k| name.eq_ignore_ascii_case(k)) {
+            cmd.env(key, value);
+        }
+    }
+}
+
+fn find_on_path(name: &str) -> Option<PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    let exts: &[&str] = if cfg!(windows) { &["exe", "cmd", "bat"] } else { &[""] };
+    for dir in std::env::split_paths(&paths) {
+        for ext in exts {
+            let cand = if ext.is_empty() { dir.join(name) } else { dir.join(format!("{name}.{ext}")) };
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+fn find_local_launcher() -> Option<PathBuf> {
+    if let Some(p) = find_on_path("pi") {
+        return Some(p);
+    }
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            let npm = PathBuf::from(appdata).join("npm");
+            for name in ["pi.exe", "pi.cmd", "pi.bat"] {
+                let cand = npm.join(name);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let cand = PathBuf::from(local).join("pnpm").join("pi.cmd");
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+        if let Some(home) = std::env::var_os("USERPROFILE") {
+            let cand = PathBuf::from(home).join(".pi").join("agent").join("bin").join("pi.cmd");
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            let home = PathBuf::from(home);
+            for rel in [".local/bin/pi", ".npm-global/bin/pi", ".pi/agent/bin/pi"] {
+                let cand = home.join(rel);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The npm package beside a shim: its declared `pi` entry and package.json version.
+fn npm_package_beside(launcher: &Path) -> Option<(PathBuf, Option<String>)> {
+    let dir = launcher.parent()?;
+    let pkg = dir.join("node_modules").join("@earendil-works").join("pi-coding-agent");
+    let json: serde_json::Value = serde_json::from_slice(&fs::read(pkg.join("package.json")).ok()?).ok()?;
+    let version = json.get("version").and_then(|v| v.as_str()).map(str::to_string);
+    let bin = json.get("bin")?;
+    let rel = bin.as_str().or_else(|| bin.get("pi").and_then(|v| v.as_str()))?;
+    let script = pkg.join(rel);
+    script.is_file().then_some((script, version))
+}
+
+/// Resolves how to spawn a discovered Pi launcher. An npm `.cmd` shim is run as Node.js with the package's bin
+/// script; a standalone executable is run directly. Returns the program, its leading arguments and a package.json
+/// version when it can be read without starting anything.
+fn resolve_local_launcher(path: &Path) -> std::result::Result<(PathBuf, Vec<OsString>, Option<String>), &'static str> {
+    let script_shim = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
+    if !script_shim {
+        return Ok((path.to_path_buf(), Vec::new(), None));
+    }
+    #[cfg(windows)]
+    {
+        let dir = path.parent().ok_or("entry_missing")?;
+        let (script, version) = match npm_package_beside(path) {
+            Some(found) => found,
+            None => {
+                let launcher = dir.join("pi-launcher.js");
+                if launcher.is_file() {
+                    (launcher, None)
+                } else {
+                    return Err("entry_missing");
+                }
+            }
+        };
+        let node = find_on_path("node").ok_or("node_missing")?;
+        Ok((node, vec![script.into_os_string()], version))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = script_shim;
+        Ok((path.to_path_buf(), Vec::new(), None))
+    }
+}
+
+fn run_local_version(program: &Path, prefix: &[OsString]) -> Option<String> {
+    let mut cmd = Command::new(program);
+    cmd.args(prefix).arg("--version").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    local_command_env(&mut cmd);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let value = (|| {
+        let mut child = cmd.spawn().ok()?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                Err(_) => return None,
+            }
+        }
+        let mut out = String::new();
+        use std::io::Read;
+        child.stdout.take()?.read_to_string(&mut out).ok()?;
+        parse_local_version(out.lines().next().unwrap_or(""))
+    })();
+    value
+}
+
+/// Inspects one discovered Pi launcher (without PATH lookup or caching). Always returns a record when a file exists;
+/// `compatible` says whether Plinth may launch it, and `reason` why not when it may not.
+pub fn inspect_local_pi(path: &Path) -> LocalPi {
+    let mut out = LocalPi {
+        path: path.to_path_buf(),
+        program: path.to_path_buf(),
+        prefix: Vec::new(),
+        version: None,
+        compatible: false,
+        reason: None,
+    };
+    match resolve_local_launcher(path) {
+        Ok((program, prefix, package_version)) => {
+            out.program = program;
+            out.prefix = prefix;
+            out.version = run_local_version(&out.program, &out.prefix).or(package_version);
+            match out.version.as_deref() {
+                None => {
+                    out.reason = Some("version_unreadable");
+                    return out;
+                }
+                Some(v) if !local_version_at_least(v, LOCAL_MIN_VERSION) => {
+                    out.reason = Some("too_old");
+                    return out;
+                }
+                Some(_) => out.compatible = true,
+            }
+        }
+        Err(reason) => {
+            out.reason = Some(reason);
+            out.version = npm_package_beside(path).and_then(|(_, v)| v);
+        }
+    }
+    if !out.program.is_file() && out.compatible {
+        out.compatible = false;
+        out.reason = Some("entry_missing");
+    }
+    out
+}
+
+/// A Pi CLI on this PC that Plinth can run instead of installing its pinned component. `None` when no `pi` is found.
+/// The quick one-run PC installed 1.10.0 under the npm global folder; 1.7.0 on another PC is returned with
+/// `compatible: false, reason: Some("too_old")` so the card can show its version and why it is not used.
+pub fn local_pi() -> Option<LocalPi> {
+    type Cache = Mutex<HashMap<(String, PathBuf, u64, u64), LocalPi>>;
+    static CACHE: OnceLock<Cache> = OnceLock::new();
+    let path = find_local_launcher()?;
+    let meta = fs::metadata(&path).ok()?;
+    let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis()).unwrap_or(0) as u64;
+    let path_env = std::env::var("PATH").unwrap_or_default();
+    let key = (path_env, path.clone(), meta.len(), mtime);
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(found) = cache.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
+        return Some(found.clone());
+    }
+    let found = inspect_local_pi(&path);
+    cache.lock().unwrap_or_else(|p| p.into_inner()).insert(key, found.clone());
+    Some(found)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ArchiveKind {
@@ -1364,6 +1623,90 @@ mod tests {
                 assert!(out.status.success(), "{} --version failed", exe.display());
                 assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), assets::PI_VERSION);
             }
+        }
+    }
+
+    #[test]
+    fn local_pi_version_lines_are_parsed_and_compared_to_the_minimum() {
+        assert_eq!(parse_local_version("1.10.0"), Some("1.10.0".into()));
+        assert_eq!(parse_local_version("pi v1.12.3"), Some("1.12.3".into()));
+        assert_eq!(parse_local_version("0.66.1 (linux)"), Some("0.66.1".into()));
+        assert_eq!(parse_local_version("unknown"), None);
+        assert_eq!(parse_local_version(""), None);
+        assert!(local_version_at_least("1.10.0", LOCAL_MIN_VERSION));
+        assert!(local_version_at_least("1.12.0", LOCAL_MIN_VERSION));
+        assert!(local_version_at_least("1.10", "1.10.0"));
+        assert!(!local_version_at_least("1.9.9", LOCAL_MIN_VERSION));
+        assert!(!local_version_at_least("1.7.0", LOCAL_MIN_VERSION));
+        assert!(!local_version_at_least("2.0.0", "10.0.0"));
+    }
+
+    #[test]
+    fn a_local_pi_shim_resolves_the_package_entry_and_reads_the_version() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        let pkg = root.join("node_modules").join("@earendil-works").join("pi-coding-agent");
+        let dist = pkg.join("dist");
+        fs::create_dir_all(&dist).unwrap();
+        fs::write(pkg.join("package.json"), r#"{"name":"@earendil-works/pi-coding-agent","version":"1.10.0","bin":{"pi":"dist/cli.js"}}"#).unwrap();
+        fs::write(dist.join("cli.js"), "console.log('1.10.0')\n").unwrap();
+
+        #[cfg(windows)]
+        {
+            if find_on_path("node").is_none() {
+                eprintln!("skipping local pi shim test: node is not on PATH");
+                return;
+            }
+            let shim = root.join("pi.cmd");
+            fs::write(&shim, "@echo off\r\n").unwrap();
+            let local = inspect_local_pi(&shim);
+            assert_eq!(local.path, shim);
+            assert_eq!(local.version.as_deref(), Some("1.10.0"));
+            assert!(local.compatible, "{local:?}");
+            assert_eq!(local.reason, None);
+            assert_eq!(local.prefix.len(), 1);
+            assert_eq!(Path::new(&local.prefix[0]), dist.join("cli.js"));
+
+            // An older npm package is reported with its version and not launched.
+            let old = tempfile::tempdir().unwrap();
+            let old_pkg = old.path().join("node_modules").join("@earendil-works").join("pi-coding-agent");
+            fs::create_dir_all(old_pkg.join("dist")).unwrap();
+            fs::write(old_pkg.join("package.json"), r#"{"name":"@earendil-works/pi-coding-agent","version":"1.7.0","bin":"dist/cli.js"}"#).unwrap();
+            fs::write(old_pkg.join("dist/cli.js"), "console.log('1.7.0')\n").unwrap();
+            let old_shim = old.path().join("pi.cmd");
+            fs::write(&old_shim, "@echo off\r\n").unwrap();
+            let old_local = inspect_local_pi(&old_shim);
+            assert_eq!(old_local.version.as_deref(), Some("1.7.0"));
+            assert!(!old_local.compatible);
+            assert_eq!(old_local.reason, Some("too_old"));
+
+            // A shim with no package or launcher beside it is not runnable.
+            let empty = tempfile::tempdir().unwrap();
+            let empty_shim = empty.path().join("pi.cmd");
+            fs::write(&empty_shim, "@echo off\r\n").unwrap();
+            let missing = inspect_local_pi(&empty_shim);
+            assert!(!missing.compatible);
+            assert_eq!(missing.reason, Some("entry_missing"));
+            assert_eq!(missing.version, None);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let bin = root.join("pi");
+            fs::write(&bin, "#!/bin/sh\necho 1.10.0\n").unwrap();
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+            let local = inspect_local_pi(&bin);
+            assert_eq!(local.version.as_deref(), Some("1.10.0"));
+            assert!(local.compatible, "{local:?}");
+            assert_eq!(local.program, bin);
+            assert!(local.prefix.is_empty());
+            let old = root.join("pi-old");
+            fs::write(&old, "#!/bin/sh\necho 1.7.0\n").unwrap();
+            fs::set_permissions(&old, fs::Permissions::from_mode(0o755)).unwrap();
+            let old_local = inspect_local_pi(&old);
+            assert_eq!(old_local.version.as_deref(), Some("1.7.0"));
+            assert!(!old_local.compatible);
+            assert_eq!(old_local.reason, Some("too_old"));
         }
     }
 

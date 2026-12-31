@@ -169,11 +169,9 @@ pub(super) async fn uninstall_inner(app: Arc<App>) -> R<Value> {
     .await
     .map_err(|e| e.to_string())??;
     let current = app.library_root().await;
-    if current == uninstall_root {
-        app.chats.clear_pi_executable();
-    } else {
-        refresh_pi_executable_for_library(&app, &current).await;
-    }
+    // Keep a compatible Pi already on this PC wired after the pinned component is removed.
+    refresh_pi_executable_for_library(&app, &current).await;
+    let _ = uninstall_root;
     Ok(result)
 }
 

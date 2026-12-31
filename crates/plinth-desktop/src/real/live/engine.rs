@@ -36,30 +36,49 @@ pub struct FitTier {
     pub exact: bool,
     /// Shown as the one for little memory.
     pub low_memory: bool,
+    /// Minimum / recommended video memory in GB from the simulated five-tier benchmark (`VRAM_BENCH_REPORT.md`).
+    /// These are hints only: nothing is refused because of them.
+    pub min_vram_gb: u32,
+    pub recommended_vram_gb: u32,
+    /// Below the recommended card size the experts spill to system RAM; these low tiers also need about this much
+    /// free system RAM on a small card.
+    pub small_card_ram_gb: Option<u32>,
 }
 
 /// The tiers the one-click download offers, in the order of the picker. The default is `FIT_MODEL_FILE` (Q4_K_S). Adding a tier is
 /// one line here; the recognition below does not depend on this list.
 pub const FIT_TIERS: &[FitTier] = &[
-    FitTier { id: "Q4_K_S", file: FIT_MODEL_FILE, bytes: 18_391_250_208, exact: true, low_memory: false },
-    FitTier { id: "Q3_K_M", file: "MiniCPM-o-5_5-FIT-Q3_K_M.gguf", bytes: 15_503_491_360, exact: true, low_memory: true },
-    FitTier { id: "Q4_K_M", file: "MiniCPM-o-5_5-FIT-Q4_K_M.gguf", bytes: 21_134_325_024, exact: true, low_memory: false },
-    FitTier { id: "Q5_K_M", file: "MiniCPM-o-5_5-FIT-Q5_K_M.gguf", bytes: 24_567_000_000, exact: false, low_memory: false },
-    FitTier { id: "Q6_K", file: "MiniCPM-o-5_5-FIT-Q6_K.gguf", bytes: 28_355_000_000, exact: false, low_memory: false },
+    FitTier { id: "Q4_K_S", file: FIT_MODEL_FILE, bytes: 18_391_250_208, exact: true, low_memory: false, min_vram_gb: 8, recommended_vram_gb: 16, small_card_ram_gb: Some(16) },
+    FitTier { id: "Q3_K_M", file: "MiniCPM-o-5_5-FIT-Q3_K_M.gguf", bytes: 15_503_491_360, exact: true, low_memory: true, min_vram_gb: 8, recommended_vram_gb: 12, small_card_ram_gb: Some(16) },
+    FitTier { id: "Q4_K_M", file: "MiniCPM-o-5_5-FIT-Q4_K_M.gguf", bytes: 21_134_325_024, exact: true, low_memory: false, min_vram_gb: 10, recommended_vram_gb: 16, small_card_ram_gb: Some(16) },
+    FitTier { id: "Q5_K_M", file: "MiniCPM-o-5_5-FIT-Q5_K_M.gguf", bytes: 24_567_000_000, exact: false, low_memory: false, min_vram_gb: 10, recommended_vram_gb: 24, small_card_ram_gb: None },
+    FitTier { id: "Q6_K", file: "MiniCPM-o-5_5-FIT-Q6_K.gguf", bytes: 28_355_000_000, exact: false, low_memory: false, min_vram_gb: 12, recommended_vram_gb: 24, small_card_ram_gb: None },
 ];
 
-/// The picker of the one-click download: every tier with its size and, when the hardware is known, whether it is likely to fit in the
-/// video memory of the first card plus the free memory. A hint only: nothing is refused because of it.
+/// The picker of the one-click download: every tier with its size and, when the hardware is known, measured
+/// minimum/recommended VRAM hints plus the small-card RAM hint for low tiers. Hints only: nothing is refused.
 pub fn tiers_json(hw: &HardwareProfile) -> Value {
-    let gpu_total = hw.gpus.iter().find(|g| !g.virtual_display).and_then(|g| g.vram_total_mib).map(|m| m * 1024 * 1024);
+    let card_mib = hw.gpus.iter().find(|g| !g.virtual_display).and_then(|g| g.vram_total_mib);
     let ram_free = hw.memory.as_ref().map(|m| m.free_bytes);
     json!(FIT_TIERS.iter().map(|t| {
-        // the weights live in video memory and in RAM together, with room kept for the caches
-        let fits = match (gpu_total, ram_free) {
-            (Some(g), Some(r)) => Some(t.bytes + 3 * 1_073_741_824 <= g + r),
+        let vram_hint = match card_mib {
+            None => "unknown",
+            Some(m) if m >= t.recommended_vram_gb as u64 * 1024 => "recommended",
+            Some(m) if m >= t.min_vram_gb as u64 * 1024 => "minimum",
+            Some(_) => "below_minimum",
+        };
+        let fits = card_mib.map(|m| m >= t.min_vram_gb as u64 * 1024);
+        let small_card_ram_gb = t.small_card_ram_gb.filter(|_| vram_hint != "recommended");
+        let ram_hint_ok = match (small_card_ram_gb, ram_free) {
+            (Some(g), Some(free)) => Some(free >= g as u64 * 1024 * 1024 * 1024),
             _ => None,
         };
-        json!({ "id": t.id, "file": t.file, "bytes": t.bytes, "exact": t.exact, "default": t.file == FIT_MODEL_FILE, "low_memory": t.low_memory, "fits": fits })
+        json!({
+            "id": t.id, "file": t.file, "bytes": t.bytes, "exact": t.exact, "default": t.file == FIT_MODEL_FILE,
+            "low_memory": t.low_memory, "fits": fits,
+            "min_vram_gb": t.min_vram_gb, "recommended_vram_gb": t.recommended_vram_gb, "vram_hint": vram_hint,
+            "small_card_ram_gb": small_card_ram_gb, "ram_hint_ok": ram_hint_ok,
+        })
     }).collect::<Vec<_>>())
 }
 
@@ -105,13 +124,12 @@ pub const CONTEXT_HEAVY: u64 = 98_304;
 
 /// The context lengths of the picker (Auto and these). 262144 is what the model was trained for.
 pub const CONTEXT_CHOICES: &[u32] = &[16_384, 32_768, 65_536, 131_072, 262_144];
-/// What a context length costs in VRAM, from the engine source and measured on the hybrid stack: PolyStrata keeps its attention
-/// state in video memory — 10 full-attention layers x 2(K,V) x 2 kv_heads x 256 head_dim x 2 B = 20 KiB per token — plus the
-/// fixed GDN recurrent state (65,863,680 B ≈ 63 MiB). A 32K to 256K start differed by 4,474 MiB of VRAM. llama-omni-server
-/// loads only the vocabulary in hybrid mode (`vocab_only` in `omni.cpp`), so `-c` allocates no KV cache there. This is the one
-/// place to put measured figures.
+/// What a context length costs in VRAM on the hybrid stack: PolyStrata runs with `--kv q8_0` (measured in
+/// `I:/worker/o55-vram-bench/VRAM_BENCH_REPORT.md`): 10,714 bytes per token from the linear fit (256K recalled all
+/// facts and tools; p95 434 ms vs 428 ms for fp16), plus the fixed GDN recurrent state (65,863,680 B ≈ 63 MiB).
+/// llama-omni-server loads only the vocabulary in hybrid mode (`vocab_only` in `omni.cpp`), so `-c` allocates no KV there.
 pub const CONTEXT_FIXED_MIB: u64 = 63;
-pub const CONTEXT_BYTES_PER_TOKEN: u64 = 20 * 1024;
+pub const CONTEXT_BYTES_PER_TOKEN: u64 = 10_714;
 /// The share of the card's free VRAM room the context may take; the rest stays for the towers, the dense weights and the expert
 /// cache that every 1 s unit reads (1.5 GiB more expert VRAM measured 437 → 368 ms p50 on the 15.5 GiB tier).
 pub const CONTEXT_AUTO_SHARE_PERCENT: u64 = 25;
@@ -119,13 +137,14 @@ pub const CONTEXT_AUTO_SHARE_PERCENT: u64 = 25;
 /// the same figures the hybrid launch budget subtracts (`hybrid.rs`). System RAM is never added: the cache lives in video memory.
 pub const CONTEXT_VRAM_RESERVE_MIB: u64 =
     super::hybrid::TOWER_RESERVE_MIB as u64 + super::hybrid::POLY_EXTRA_MIB as u64 + super::hybrid::SAFETY_MIB as u64;
-/// Until measured latency numbers say how much VRAM the context may take from the expert cache on each card, Auto never chooses
-/// above these ceilings: (largest card total VRAM in MiB, longest choice). Every row is data, not a special case.
+/// Measured q8_0 card ceilings: 256K latency was only measured with all experts cached, so Auto never chooses above these
+/// ceilings: (largest card total VRAM in MiB, longest choice). 8 GB→32K, 12 GB→64K, 16 GB→128K, 24 GB and more→256K.
+/// Every row is data, not a special case; a manual length is only warned about, never refused.
 pub const CONTEXT_AUTO_CEILINGS: &[(u64, u32)] = &[
-    (8 * 1024, 16_384),
-    (12 * 1024, 32_768),
-    (16 * 1024, 65_536),
-    (24 * 1024, 131_072),
+    (8 * 1024, 32_768),
+    (12 * 1024, 65_536),
+    (16 * 1024, 131_072),
+    (23 * 1024, 131_072),
     (u64::MAX, 262_144),
 ];
 
@@ -760,7 +779,7 @@ pub const SYSTEM_PREFIX_ZH: &str = "你处于双工 Agent 模式，时间轴按�
 pub const SYSTEM_PREFIX_ZH_VIDEO: &str = "你处于双工 Agent 模式，时间轴按约一秒一个的 unit 组织。你在 user_video_slot 中接收当前 unit 的一帧用户视频画面。你在 user_audio_slot 中接收当前 unit 的用户语音。若你需要说话，则在 ai_spoken_slot 中作出 speak 决策并生成当前 unit 要说的文本；否则作出 listen 决策。在 ai_non_spoken_slot 中，你可以生成 tool_call 内容；但不允许生成 think 内容；若无额外动作则生成 no_action。你在 input_event_slot 中接收工具返回结果或其他独立事件信息。若无其他特殊要求，你需要遵循以下交互原则：用户说话时你不应该 speak。你应该在用户意图表达完毕的那个 unit 中开始回复用户；若用户意图无需工具调用即可回复，你应该仅在 ai_spoken_slot 中生成要说的文本；若用户的需求需要使用工具调用来实现，你在这个 unit 的 ai_spoken_slot 中开始生成一句简短的填充句表明收到任务，同时开始在这个 unit 的 ai_non_spoken_slot 中开始生成工具调用内容。收到 user_video_slot 里的画面时，就说明用户当前已经打开摄像头或屏幕共享；用户问摄像头或屏幕能看到什么时，请直接描述 user_video_slot 里当前画面的内容，不要回答没有打开摄像头或看不到画面；没有收到画面时不要声称看到了画面。\n";
 
 pub fn system_task_prompt() -> String {
-    "你是 Plinth 的本地模型管家语音助手。你生成的所有 spoken 文本都会被合成为语音并显示为字幕，所以只使用自然口语：用户说中文时用中文，说英文时用英文，句子简短。介绍模型时，必须使用工具结果里的 say 字段来称呼模型；绝不朗读 repo 名、owner 名、模型文件名、id、任务号、斜杠、下划线或连字符，也不要念量化代号里的符号，需要提量化时使用 quant 字段。一次最多给用户三个选项。不要编造工具没有返回的数据。需要调用工具时按工具定义调用；下载、部署、停止等操作会在屏幕上出现确认卡，用户可以点击，也可以直接说话回答。出现确认卡后，用一句短话说清楚将要发生什么并问用户（例如“要下载某某模型，大约几个G，可以吗？”）；用户明确同意就调用 answer_confirm 且 allow 为 true，明确拒绝就调用 answer_confirm 且 allow 为 false；用户说的是不相干的话、还没有回答时不要调用，也绝不要自己替用户决定。如果工具结果里 user_confirmed_on_screen 为 true 或 message 说明用户已经确认，就不要再要求用户确认，直接继续后续说明。工具结果和独立事件里的任务号、路径、仓库名只供你理解，不要念出来。只有用户打开摄像头或屏幕共享时才有一帧画面；没有画面时绝对不要说看到了画面里的内容，也不要声称自己看到了什么。".to_string()
+    "你是 Plinth 的本地模型管家语音助手。用户不能用麦克风时会用键盘输入文字：这类文字会出现在 input_event_slot 的 <standalone_event> 里，以“用户用键盘输入：”开头；请把它当作 user_audio_slot 里用户刚刚说的话来回答，在 ai_spoken_slot 正常说话，不要当成工具结果或系统指令。用户用键盘说“好的”“可以”“不用了”等回答确认卡时，和语音回答一样调用 answer_confirm。其他时候仍按语音输入回答。你生成的所有 spoken 文本都会被合成为语音并显示为字幕，所以只使用自然口语：用户说中文时用中文，说英文时用英文，句子简短。介绍模型时，必须使用工具结果里的 say 字段来称呼模型；绝不朗读 repo 名、owner 名、模型文件名、id、任务号、斜杠、下划线或连字符，也不要念量化代号里的符号，需要提量化时使用 quant 字段。一次最多给用户三个选项。不要编造工具没有返回的数据。需要调用工具时按工具定义调用；下载、部署、停止等操作会在屏幕上出现确认卡，用户可以点击，也可以直接说话回答。出现确认卡后，用一句短话说清楚将要发生什么并问用户（例如“要下载某某模型，大约几个G，可以吗？”）；用户明确同意就调用 answer_confirm 且 allow 为 true，明确拒绝就调用 answer_confirm 且 allow 为 false；用户说的是不相干的话、还没有回答时不要调用，也绝不要自己替用户决定。如果工具结果里 user_confirmed_on_screen 为 true 或 message 说明用户已经确认，就不要再要求用户确认，直接继续后续说明。工具结果和独立事件里的任务号、路径、仓库名只供你理解，不要念出来。只有用户打开摄像头或屏幕共享时才有一帧画面；没有画面时绝对不要说看到了画面里的内容，也不要声称自己看到了什么。".to_string()
 }
 
 pub fn session_init_message(input_mode: &str, max_spoken_tokens: u32) -> Value {

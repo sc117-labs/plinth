@@ -318,6 +318,8 @@ pub fn snapshot(library_root: &Path, connected_ids: &[String]) -> Vec<AgentInfo>
             let version = cli.as_deref().and_then(version_of);
             let mut note: Option<(&'static str, String)> = None;
             let mut connected = false;
+            // What Connect would download now: nothing once the adapter is installed, nothing for a native CLI or Pi.
+            let mut download_bytes: Option<u64> = None;
             if !found {
                 note = Some(("cli_not_found", format!("{} was not found on this PC; Live uses the copy you already installed.", d.name)));
             } else if let (Some(min), Some(v)) = (d.min_version, version.as_deref()) {
@@ -331,6 +333,7 @@ pub fn snapshot(library_root: &Path, connected_ids: &[String]) -> Vec<AgentInfo>
                     if !st.supported {
                         note.get_or_insert(("unsupported_platform", format!("The {} bridge has no package for this platform.", d.name)));
                     } else if !st.installed {
+                        download_bytes = acp_component::spec_for(id).map(|s| s.size);
                         let mb = st.download_bytes / 1_000_000;
                         note.get_or_insert(("not_connected", format!("Click connect to install the {} bridge ({mb} MB, checked against a pinned SHA-256).", d.name)));
                     }
@@ -368,10 +371,6 @@ pub fn snapshot(library_root: &Path, connected_ids: &[String]) -> Vec<AgentInfo>
                 note = Some(("ask_mode_unverified", format!("{} is found, but a way to force its ask-first mode is not verified, so Live does not use it.", d.name)));
             }
             let ready = connected && d.ask.is_some();
-            let download_bytes = match d.source {
-                Source::AdapterExe(id) | Source::AdapterNode(id) => plinth_engines::acp_component::spec_for(id).map(|s| s.size),
-                _ => None,
-            };
             AgentInfo { id: d.id, name: d.name, found, connected, version, note: note.as_ref().map(|n| n.1.clone()), note_code: note.map(|n| n.0), ready, download_bytes }
         })
         .collect()

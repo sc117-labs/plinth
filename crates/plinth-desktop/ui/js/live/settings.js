@@ -59,8 +59,14 @@ function tierPickerHtml(status) {
     const tag = x.default ? t('live.tier_default') : x.low_memory ? t('live.tier_low_memory') : '';
     return `<option value="${esc(x.id)}"${x.id === chosen.id ? ' selected' : ''}>${esc(`${x.id} · ${sizeLabel(x)}${tag ? ` (${tag})` : ''}`)}</option>`;
   }).join('');
-  const warn = chosen.fits === false ? `<p class="live-row-line" role="status">${ico('warning', true)}<span>${esc(t('live.tier_may_not_fit', { size: sizeLabel(chosen) }))}</span></p>` : '';
-  return { picker: `<select class="input live-tier" id="live-model-tier" aria-label="${ta('live.model_tier')}">${options}</select>${warn}`, chosen };
+  const hints = [];
+  if (Number(chosen.min_vram_gb) > 0 && Number(chosen.recommended_vram_gb) > 0) {
+    hints.push(t('live.tier_vram_hint', { min: String(chosen.min_vram_gb), recommended: String(chosen.recommended_vram_gb) }));
+  }
+  if (chosen.small_card_ram_gb) hints.push(t('live.tier_ram_hint', { ram: String(chosen.small_card_ram_gb) }));
+  const hint = hints.length ? `<p class="live-row-line" id="live-tier-hint">${ico('gauge', true)}<span>${esc(hints.join(' \u00b7 '))}</span></p>` : '';
+  const warn = chosen.fits === false ? `<p class="live-row-line" role="status">${ico('warning', true)}<span>${esc(t('live.tier_may_not_fit', { min: String(chosen.min_vram_gb) }))}</span></p>` : '';
+  return { picker: `<select class="input live-tier" id="live-model-tier" aria-label="${ta('live.model_tier')}">${options}</select>${hint}${warn}`, chosen };
 }
 
 function chip(kind, text) {

@@ -1014,7 +1014,13 @@ async fn tool_arguments_are_validated_and_a_not_ready_agent_creates_no_card() {
     // Pi is listed like the others; without its component it is not ready, and says how to fix that
     let snap = super::snapshot_json(&app).await;
     let pi = snap["agents"].as_array().unwrap().iter().find(|a| a["id"] == "pi").expect("pi is in the list").clone();
-    assert_eq!((pi["name"].as_str(), pi["ready"].as_bool(), pi["connected"].as_bool(), pi["note_code"].as_str()), (Some("Pi"), Some(false), Some(false), Some("pi_not_installed")), "{pi}");
+    assert_eq!((pi["name"].as_str(), pi["ready"].as_bool(), pi["connected"].as_bool()), (Some("Pi"), Some(false), Some(false)), "{pi}");
+    // A PC without Pi says pi_not_installed; one with an older local Pi shows its version and says cli_too_old.
+    assert!(matches!(pi["note_code"].as_str(), Some("pi_not_installed") | Some("cli_too_old")), "{pi}");
+    if pi["note_code"] == "cli_too_old" {
+        assert!(pi["version"].is_string(), "an old local Pi still shows its version: {pi}");
+        assert!(pi["download_bytes"].as_u64().is_some_and(|n| n > 0), "connect can install the pinned Pi: {pi}");
+    }
     let (ok, res) = super::tool::run_tool(&app, "agent_task", Some(&json!({ "agent": "Pi", "task": "list the files" }))).await;
     assert!(!ok && res["status"] == "not_ready", "{res}");
     assert!(!app.live.agent.has_pending_task());

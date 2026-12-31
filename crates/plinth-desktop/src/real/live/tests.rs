@@ -2,7 +2,7 @@
 //! strict tool argument validation, input validation and owned-process stopping.
 
 use super::engine::*;
-use super::tools::{parse_arguments, tool_schemas, ToolCall};
+use super::tools::{handle_server_event, parse_arguments, send_standalone_event, send_tool_result, tool_schemas, ToolCall};
 use super::*;
 use axum::{
     extract::{
@@ -386,6 +386,147 @@ async fn append_audio_validates_pcm_and_frames_before_ipc() {
     assert!(sent_no_frame["input"].get("video_frames").is_none());
     let after: Vec<String> = std::fs::read_dir(d.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
     assert_eq!(before, after, "audio and frames are not written to disk by the IPC bridge");
+}
+
+#[tokio::test]
+async fn typing_mode_sends_a_typed_turn_as_event_plus_one_silent_unit() {
+    let d = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(d.path()));
+    conversation::ensure_doc(&app, "conv-typed").unwrap();
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    *app.live.session.lock().await = Some(LiveSession {
+        generation: 1,
+        input_mode: "omni".into(),
+        conversation_id: "conv-typed".into(),
+        tx,
+        tasks: vec![],
+        input_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        model: std::path::PathBuf::from("m.gguf"),
+        port: 1,
+    });
+    let jpeg = base64::engine::general_purpose::STANDARD.encode([0xFF, 0xD8, 0xFF, 0xE0, 0, 1, 2, 3]);
+    let res = send_text(&app, "  你好，介绍一下显卡  ", Some(&jpeg), true).await.unwrap();
+    assert_eq!(res["ok"], true);
+    assert!(app.live.typing.load(Ordering::SeqCst));
+    let event: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+    assert_eq!(event["type"], "input.standalone_event");
+    assert_eq!(event["content"], "用户用键盘输入：你好，介绍一下显卡");
+    assert!(event["event_id"].as_str().unwrap().starts_with("live_typed_"));
+    let unit: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+    assert_eq!(unit["type"], "input.append");
+    assert_eq!(unit["input"]["video_frames"][0], jpeg);
+    let pcm = base64::engine::general_purpose::STANDARD.decode(unit["input"]["audio_base64"].as_str().unwrap()).unwrap();
+    assert_eq!(pcm.len(), 16_000 * 4);
+    assert!(pcm.iter().all(|b| *b == 0));
+    let doc = conversation::get(&app, "conv-typed").unwrap();
+    let entries = doc["entries"].as_array().unwrap();
+    assert_eq!(entries.last().unwrap()["kind"], "user");
+    assert_eq!(entries.last().unwrap()["text"], "你好，介绍一下显卡");
+
+    // With a microphone the next 1 s capture unit carries the event: no extra unit is sent here.
+    let res = send_text(&app, "第二条", None, false).await.unwrap();
+    assert_eq!(res["ok"], true);
+    assert!(!app.live.typing.load(Ordering::SeqCst));
+    let event: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+    assert_eq!(event["type"], "input.standalone_event");
+    assert!(rx.try_recv().is_err(), "no on-demand unit when the mic drives the timeline");
+    let doc = conversation::get(&app, "conv-typed").unwrap();
+    assert_eq!(doc["entries"].as_array().unwrap().iter().filter(|e| e["kind"] == "user").count(), 2);
+
+    // Empty, oversized and control-character input are rejected before making an entry.
+    assert!(send_text(&app, "   ", None, true).await.unwrap_err().contains("live_invalid_text"));
+    assert!(send_text(&app, &"字".repeat(2001), None, true).await.unwrap_err().contains("live_invalid_text"));
+    assert!(send_text(&app, "a\u{0007}b", None, true).await.unwrap_err().contains("live_invalid_text"));
+    assert!(rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn typing_mode_pumps_one_silent_unit_after_an_upstream_event() {
+    let d = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(d.path()));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    *app.live.session.lock().await = Some(LiveSession {
+        generation: 1,
+        input_mode: "omni".into(),
+        conversation_id: String::new(),
+        tx,
+        tasks: vec![],
+        input_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        model: std::path::PathBuf::from("m.gguf"),
+        port: 1,
+    });
+    app.live.typing.store(true, Ordering::SeqCst);
+    send_tool_result(&app, "call-1", json!({ "ok": true })).await;
+    let first: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+    assert_eq!(first["type"], "input.tool_result");
+    let second: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+    assert_eq!(second["type"], "input.append");
+    assert_eq!(second["input"]["audio_base64"], silent_audio_b64());
+    app.live.typing.store(false, Ordering::SeqCst);
+    send_standalone_event(&app, "done".into(), "evt-1".into()).await;
+    let only: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+    assert_eq!(only["type"], "input.standalone_event");
+    assert!(rx.try_recv().is_err());
+    assert!(system_task_prompt().contains("用户用键盘输入"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn typing_pending_gets_bounded_silent_nudges_until_the_model_answers() {
+    let d = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(d.path()));
+    let handle = real_handle(&app).await;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    *app.live.session.lock().await = Some(LiveSession {
+        generation: 7,
+        input_mode: "omni".into(),
+        conversation_id: String::new(),
+        tx,
+        tasks: vec![],
+        input_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        model: std::path::PathBuf::from("m.gguf"),
+        port: 1,
+    });
+    app.live.typing.store(true, Ordering::SeqCst);
+    app.live.typing_pending.store(true, Ordering::SeqCst);
+    app.live.typing_nudges.store(0, Ordering::SeqCst);
+    // A unit that commits while the typed turn is still unanswered gets at most two silent nudges, then stops.
+    for _ in 0..3 {
+        handle_server_event(app.clone(), handle.clone(), 7, json!({ "type": "response.unit.committed", "unit_index": 1 })).await;
+    }
+    for _ in 0..2 {
+        let msg: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+        assert_eq!(msg["type"], "input.append");
+        assert_eq!(msg["input"]["audio_base64"], silent_audio_b64());
+    }
+    assert!(rx.try_recv().is_err(), "no endless GPU loop on silence when nothing is expected");
+    assert!(!app.live.typing_pending.load(Ordering::SeqCst));
+
+    // Once the model spoke (turn_eos), a later committed unit does not nudge.
+    app.live.typing_pending.store(true, Ordering::SeqCst);
+    app.live.typing_nudges.store(0, Ordering::SeqCst);
+    handle_server_event(app.clone(), handle.clone(), 7, json!({ "type": "response.spoken.end", "reason": "turn_eos", "full_text": "好的" })).await;
+    assert!(!app.live.typing_pending.load(Ordering::SeqCst));
+    handle_server_event(app.clone(), handle.clone(), 7, json!({ "type": "response.unit.committed", "unit_index": 2 })).await;
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn typed_text_counts_as_the_open_cards_answer_once_like_speech() {
+    let voice = vconfirm::VoiceState::default();
+    voice.card_shown("card-1");
+    assert_eq!(voice.newest_open(|_| true), Some(("card-1".into(), false)));
+    voice.note_text();
+    assert_eq!(voice.newest_open(|_| true), Some(("card-1".into(), true)));
+    // The typed yes answered the card; the words that did it are used up, so a second card shown
+    // now still needs its own answer.
+    voice.answered_by_voice();
+    voice.card_shown("card-2");
+    assert_eq!(voice.newest_open(|_| true), Some(("card-2".into(), false)));
+    voice.note_text();
+    assert_eq!(voice.newest_open(|_| true), Some(("card-2".into(), true)));
 }
 
 fn read_wav_16k(path: &std::path::Path) -> Vec<f32> {
