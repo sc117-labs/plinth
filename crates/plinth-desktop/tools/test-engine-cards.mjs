@@ -103,7 +103,7 @@ function setup() {
 }
 
 /** The card markup with the disclosures taken out: what a person sees without opening Details. */
-const visiblePart = (html) => html.replace(/<details[\s\S]*?<\/details>/g, '');
+const visiblePart = (html) => html.replace(/<template>[\s\S]*?<\/template>/g, '');
 /** One engine card from the rendered list, so a test never mistakes the current-engine hero's button for the card's. */
 const cardOf = (html, id) => {
   const at = html.indexOf(`data-eng="${id}"`);
@@ -127,7 +127,7 @@ test('one card per engine: the name, state and one summary line; the note and th
   assert.ok(html.includes(t('msg.engine_note_strata')), 'the note is in the disclosure');
   assert.ok(html.includes(t('msg.engine_choice_unlisted', { engine: 'PolyStrata' })), 'the reason is in the disclosure');
   assert.ok(html.includes('NVIDIA runtime libraries'), 'the packages are in the disclosure');
-  assert.ok(html.includes(`<summary class="t-meta">${t('hub.details')}</summary>`), 'the disclosure says Details in the current language');
+  assert.ok(html.includes(`title="Strata · ${t('hub.details')}"`), 'the info button is named Details in the current language');
   assert.ok(visiblePart(html).includes(t('studio.engine_recommended')), 'the first engine is marked recommended');
 });
 
@@ -153,7 +153,7 @@ test('llama.cpp not installed shows one bilingual guide on the card (not repeate
     assert.match(guide, /GGUF/, `${language}: guide names the model kind`);
     assert.ok(visible.includes(guide), `${language}: guide is visible on the card without opening Details`);
     assert.equal(card.split(guide).length - 1, 1, `${language}: the guide appears once on the card, never repeated inside Details`);
-    const detail = card.split('<div class="eng-detail">')[1] || '';
+    const detail = card.match(/<template>[\s\S]*?<\/template>/)?.[0] || '';
     assert.ok(!detail.includes(guide), `${language}: the Details disclosure carries no second copy of the guide`);
     assert.match(visible, /<button[^>]*data-action="goto" data-to="prepare"/, `${language}: a current llama.cpp model offers Prepare`);
     assert.ok(visible.includes(t('engines.pointer.open_prepare')), `${language}: the Prepare button is labelled`);

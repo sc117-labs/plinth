@@ -42,7 +42,7 @@ export const renameHtml = () => `<input class="input chat-rename" id="chat-renam
 export const headHtml = () => `<div class="chat-side-head">
     <button type="button" class="btn btn-primary sm" data-action="chats-new">${ico('plus', true)}<span>${t('chats.new')}</span></button>
     <button type="button" class="btn btn-outline sm" data-action="chats-new-temporary" title="${ta('chats.temporary_note')}">${ico('clock', true)}<span>${t('chats.temporary')}</span></button>
-    <button type="button" class="icon-btn chat-drawer-close" data-action="chats-drawer" aria-label="${ta('chats.close_list')}">${ico('close', true)}</button>
+    <button type="button" class="icon-btn chat-drawer-close" data-action="chats-drawer" aria-label="${ta('chats.close_list')}" title="${ta('chats.close_list')}">${ico('close', true)}</button>
   </div>
   <div class="chat-search"><span class="si">${ico('search', true)}</span><input class="input" type="search" id="chat-search" autocomplete="off" spellcheck="false" placeholder="${ta('chats.search')}" aria-label="${ta('chats.search')}" value="${esc(chats.search.query)}"></div>`;
 
@@ -67,7 +67,7 @@ function rowHtml(c, { key, sub, message = null }) {
   return `<li class="chat-row${on ? ' on' : ''}" data-key="${key}">`
     + `<button type="button" class="chat-row-main" data-action="chats-open" data-id="${c.id}"${message == null ? '' : ` data-message="${message}"`} tabindex="${tab}"${on ? ' aria-current="true"' : ''}>`
     + `<span class="chat-row-title" title="${esc(name)}">${esc(name)}</span><span class="chat-row-sub">${busy}${busy && sub ? ' · ' : ''}${sub}</span></button>`
-    + `<button type="button" class="icon-btn" data-action="chats-menu" data-id="${c.id}" tabindex="${tab}" aria-haspopup="menu" aria-label="${ta('chats.more_for', { name })}">${ico('more', true)}</button></li>`;
+    + `<button type="button" class="icon-btn" data-action="chats-menu" data-id="${c.id}" tabindex="${tab}" aria-haspopup="menu" aria-label="${ta('chats.more_for', { name })}" title="${ta('chats.more_for', { name })}">${ico('more', true)}</button></li>`;
 }
 /** A new conversation whose first message was not sent, with the reason. */
 function unsentHtml(v, key) {
@@ -126,10 +126,10 @@ function importHtml() {
   const { what, why } = errParts(e);
   const text = e.code?.startsWith('chat_import_') ? `<b>${esc(what)}</b>${t('sep.sentence')}${esc(why)}`
     : `<b>${t('chats.import_failed')}</b> ${esc(what)}${t('sep.sentence')}${esc(why)} ${t('chats.import_nothing')}`;
-  return `<div class="notice" role="alert">${ico('warning', true)}<span>${text}</span><button type="button" class="icon-btn" data-action="chats-dismiss" data-note="import" aria-label="${ta('chats.dismiss')}">${ico('close', true)}</button></div>`;
+  return `<div class="notice" role="alert">${ico('warning', true)}<span>${text}</span><button type="button" class="icon-btn" data-action="chats-dismiss" data-note="import" aria-label="${ta('chats.dismiss')}" title="${ta('chats.dismiss')}">${ico('close', true)}</button></div>`;
 }
 function statusHtml(s) {
-  const note = (id, text, icon = 'info') => (chats.store.seen.has(id) ? '' : `<div class="notice" role="status">${ico(icon, true)}<span>${text}</span><button type="button" class="icon-btn" data-action="chats-dismiss" data-note="${id}" aria-label="${ta('chats.dismiss')}">${ico('close', true)}</button></div>`);
+  const note = (id, text, icon = 'info') => (chats.store.seen.has(id) ? '' : `<div class="notice" role="status">${ico(icon, true)}<span>${text}</span><button type="button" class="icon-btn" data-action="chats-dismiss" data-note="${id}" aria-label="${ta('chats.dismiss')}" title="${ta('chats.dismiss')}">${ico('close', true)}</button></div>`);
   if (s.state !== 'ready') {
     return `${errorBlock({ ...s.error, noReport: true })}<p class="t-meta">${t('chats.failed_note')}</p><button type="button" class="btn btn-outline sm" data-action="chats-retry">${t('chats.try_again')}</button>`;
   }

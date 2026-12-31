@@ -59,7 +59,7 @@ const scan = async (lang, folder_hint, ...candidates) => {
 };
 const hintLine = () => view.innerHTML.match(/<p class="t-meta" id="import-folder-hint" role="status">.*?<\/p>/)?.[0];
 const missingHintLine = () => view.innerHTML.match(/<p class="t-meta" id="import-missing-shards-hint" role="status">.*?<\/p>/)?.[0];
-const guidanceLine = () => view.innerHTML.match(/<p class="t-meta" id="import-folder-guidance">.*?<\/p>/)?.[0];
+const guidanceLine = () => view.innerHTML.match(/<p class="t-meta info-line" id="import-folder-guidance">.*?<\/p>/)?.[0];
 const requireGuidance = (text, lang) => {
   if (lang === 'en') {
     for (const re of [/outside the library/i, /one independent model/i, /shards/i, /companion files/i]) assert.match(text, re);

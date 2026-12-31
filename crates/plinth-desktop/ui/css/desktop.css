@@ -104,7 +104,6 @@ dialog .in .items > li, dialog .in .row { min-width: 0; }
 .file-list { display: grid; gap: var(--space-8); }
 .file-list .row { background: var(--color-chip); }
 .file-list .row .tail { display: grid; justify-items: end; gap: var(--space-4); flex: none; }
-.how summary { cursor: pointer; padding: var(--space-8) 0; }
 
 /* prepare */
 .prepare-grid { grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr)); }
@@ -621,12 +620,6 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
 .download-meter > i { display: block; width: 100%; height: 100%; border-radius: inherit; background: currentColor; transform-origin: left; transform: scaleX(var(--progress, 0)); transition: transform var(--t-base); }
 
 /* ---- Downloads page (0.1.9, screens/downloads.js): 进行中 and 最近记录 as object rows, every action scoped to its row ---- */
-.download-facts { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--layout-card-gap); margin-top: var(--space-12); }
-.download-fact { display: flex; align-items: flex-start; gap: var(--space-10); min-width: 0; padding: var(--space-12) var(--space-14); border-radius: var(--radius-card); background: var(--color-pebble); }
-.download-fact .icon { width: var(--size-icon-sm); height: var(--size-icon-sm); flex: none; margin-top: 1px; }
-.download-fact > div { display: grid; gap: 3px; min-width: 0; }
-.download-fact strong { color: var(--color-ink); }
-.download-fact span { color: var(--color-secondary); font: var(--type-meta); line-height: 1.5; }
 .duplicate-note { display: flex; align-items: flex-start; gap: var(--space-10); margin-top: var(--space-12); padding: var(--space-10) var(--space-12); border-radius: var(--radius-row); background: var(--color-badge-mist); color: var(--color-badge-ink); font: var(--type-meta); line-height: 1.5; }
 .duplicate-note .icon { width: var(--size-icon-sm); height: var(--size-icon-sm); flex: none; }
 .duplicate-note > span { flex: 1; min-width: 0; }
@@ -660,7 +653,6 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
 .row-scope { flex: none; display: inline-flex; align-items: center; min-height: 24px; padding: 0 var(--space-8); border-radius: var(--radius-full); background: var(--color-chip); color: var(--color-secondary); font: var(--type-tab-label); }
 .row-action-buttons { display: flex; align-items: center; justify-content: flex-end; gap: var(--space-8); flex-wrap: wrap; }
 @media (max-width: 1100px) {
-  .download-facts { grid-template-columns: minmax(0, 1fr); }
   .download-progress-block { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 860px) {
@@ -956,18 +948,10 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
 .studio-grid .slab-live { position: relative; max-width: 100%; border-color: transparent; }
 .strip-plate { position: absolute; inset: 0; border-radius: inherit; border: var(--layout-hairline) solid var(--color-on-slab-hair); pointer-events: none; }
 
-/* Reserve every hit target even at rest. Only pointer users see the
-   secondary actions tuck in. Keyboard and touch retain full contrast. */
+/* Row actions move a little when a row is picked up; they are fully drawn at rest. */
 @media (hover: hover) and (pointer: fine) and (prefers-reduced-motion: no-preference) {
   :where(.mcard .acts-row .chips, .library-row .object-actions, .row-action-buttons) > .btn {
     transition: background-color var(--t-fast), color var(--t-fast), border-color var(--t-fast), transform var(--t-release), translate var(--t-select) var(--reveal-delay, 0s), opacity var(--t-fast) var(--reveal-delay, 0s);
-  }
-  :is(.mcard, .library-row, .download-row):not(:hover, :focus-within) :is(.acts-row .chips, .object-actions, .row-action-buttons) > button:not(.btn-primary, .btn-pebble, :disabled, [aria-disabled=true]) {
-    opacity: var(--motion-press-opacity);
-    translate: var(--motion-shift-sm) 0;
-  }
-  :is(.mcard, .library-row, .download-row):hover :is(.acts-row .chips, .object-actions, .row-action-buttons) > button:nth-child(3) {
-    --reveal-delay: var(--motion-stagger-tight);
   }
 }
 @media (prefers-reduced-motion: reduce) {
@@ -976,9 +960,8 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
 }
 
 /* ---------- long explanations behind "Details" ---------- */
-.fold-more > summary, .download-about > summary { width: fit-content; cursor: pointer; }
+.fold-more > summary { width: fit-content; cursor: pointer; }
 .fold-more > summary ~ * { display: block; margin-top: var(--space-4); }
-.download-about[open] > summary { margin-bottom: var(--space-10); }
 .eng-dev { display: block; }
 .eng-dev > summary { cursor: pointer; }
 .eng-dev > :not(summary) { margin-top: var(--space-12); }
@@ -1031,3 +1014,51 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
   .rail .brand { display: none; }
   .rail-item { min-height: 44px; gap: 0; }
 }
+
+/* ---------- everything clickable has a frame (DESIGN.md "Clickable things") ---------- */
+/* One style for what would otherwise be a bare icon or word on the surface: a hairline pill, the same height as its row. */
+.btn-ghost, .icon-btn, .chip.upd-badge { border: var(--layout-hairline) solid var(--color-outline); }
+.btn-ghost:hover:not(:disabled), .icon-btn:hover:not(:disabled) { background: var(--color-hover); border-color: var(--color-ink); color: var(--color-ink); }
+.icon-btn:disabled, .icon-btn[aria-disabled="true"] { opacity: 0.4; cursor: not-allowed; }
+button.chip, .chip.upd-badge { min-height: 32px; }
+/* A fold that holds working content (logs, files, advanced settings) is a chip with a chevron, not a browser triangle. */
+summary:not(.preferences-group > summary, .think > summary) { display: inline-flex; align-items: center; gap: var(--space-8); width: fit-content; max-width: 100%; min-height: 32px; padding: 0 var(--space-12); border: var(--layout-hairline) solid var(--color-outline); border-radius: var(--radius-full); list-style: none; cursor: pointer; user-select: none; }
+summary:not(.preferences-group > summary, .think > summary)::-webkit-details-marker { display: none; }
+summary:not(.preferences-group > summary, .think > summary):hover { background: var(--color-hover); border-color: var(--color-ink); }
+summary:not(.preferences-group > summary, .think > summary, .chat-cloud > summary, .chat-cut > summary)::after { content: ""; flex: none; width: var(--space-8); height: var(--space-8); margin-left: var(--space-2); border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: translateY(-2px) rotate(45deg); transition: transform var(--motion-short) var(--motion-spring-soft); }
+details[open] > summary:not(.preferences-group > summary, .think > summary, .chat-cloud > summary, .chat-cut > summary)::after { transform: translateY(2px) rotate(225deg); }
+.think > summary { min-height: 32px; display: inline-flex; align-items: center; padding: 0 var(--space-12); border: var(--layout-hairline) solid var(--color-outline); border-radius: var(--radius-full); cursor: pointer; }
+.fold-more > summary ~ * { margin-top: var(--space-8); }
+
+/* ---------- one height per row ---------- */
+/* The segmented control is as tall as a small button (2 + 32 + 2 = --layout-control-h-sm). */
+.seg { padding: var(--space-2); }
+/* Beside a full-height field or button, the small ones grow to match. */
+:is(.chips, .input-row, .foot):has(> .btn:not(.sm), > .input) > .btn.sm { min-height: var(--layout-control-h); }
+.input-row:has(> .input) > .icon-btn { width: var(--layout-control-h); height: var(--layout-control-h); }
+.mon-ctl .input, .library-tools .input { min-height: var(--layout-control-h-sm); }
+.chat-pi-full-default-opt { min-height: 32px; align-items: center; }
+#chat-send { min-height: var(--layout-control-h-sm); height: var(--layout-control-h-sm); }
+
+/* ---------- info button and its card ---------- */
+.info-btn { width: var(--layout-control-h-sm); height: var(--layout-control-h-sm); flex: none; vertical-align: middle; }
+.title-info { display: flex; align-items: center; gap: var(--space-8); min-width: 0; flex-wrap: wrap; }
+.field > .lbl > .info-btn, .lbl > .info-btn { margin-left: var(--space-8); }
+.info-card { position: fixed; inset: auto; margin: 0; box-sizing: border-box; width: min(360px, calc(100vw - 16px)); max-height: min(420px, calc(100vh - 16px)); overflow-y: auto; padding: var(--space-14); border: var(--layout-hairline) solid var(--color-outline); border-radius: var(--radius-day-box); background: var(--color-pebble); color: var(--color-text); box-shadow: 0 6px 14px rgba(0, 0, 0, 0.1); text-align: start; overflow-wrap: anywhere; }
+.info-card:popover-open { display: grid; gap: var(--space-10); justify-items: start; animation: info-in var(--motion-base) var(--motion-spring-soft); }
+.info-card h3 { color: var(--color-ink); }
+.info-card div { display: grid; gap: var(--space-10); }
+.info-line { display: flex; align-items: flex-start; gap: var(--space-10); margin: 0; font: var(--type-meta); }
+.info-line > .icon { flex: none; margin-top: var(--space-2); color: var(--color-ink); }
+.info-card ul { display: grid; gap: var(--space-8); margin: 0; padding: 0; list-style: none; }
+@keyframes info-in { from { opacity: 0; transform: translateY(calc(var(--space-8) * -1)) scale(0.97); } }
+@media (prefers-reduced-motion: reduce) { .info-card:popover-open { animation: none; } summary::after { transition: none; } }
+
+/* The logs page stacks a three-card row over a 2:1 row: the 2:1 split uses the same three columns, so the edges line up. */
+@media (min-width: 1101px) {
+  #m-logs .g-8-4 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  #m-logs .g-8-4 > :first-child { grid-column: span 2; }
+}
+
+/* Inside a line of text the button keeps its 36px target without making that line taller than its neighbours. */
+:is(span, p, h2, h3, h4, label, .lbl, .k, .t-meta, .t-item, .t-card) > .info-btn { margin-block: calc(-1 * var(--space-8)); }

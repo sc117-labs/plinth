@@ -3,7 +3,7 @@
 // the run folder's own log. The list is read when the page opens and again after every operation: the answer is the
 // state after the operation, never a promise. Creating and removing definitions is the next slice (the CLI writes them
 // today, `plinth instance create`), so this page never fakes a form for it.
-import { $, esc, ico, toast, bad, applyVars, hint, gatewayBase, ENGINE_NAME, ENGINE_BADGE, ENGINE_ICON } from '../util.js';
+import { $, esc, ico, toast, bad, applyVars, hint, gatewayBase, ENGINE_NAME, ENGINE_BADGE, ENGINE_ICON, infoButton, infoLine } from '../util.js';
 import { S, loadInstances, loadInstanceLogs, instancesScopeToken } from '../store.js';
 import { api } from '../api.js';
 import { t, raw, th, msgText } from '../i18n.js';
@@ -187,8 +187,7 @@ function apiCard() {
     <p class="t-meta">${t('instances.api_note')}</p>`
     : `<div class="ins-routing" data-routing="off" data-routing-source="${esc(i.routingSource || 'desktop')}">
       ${base ? `<p class="t-meta ins-api-note">${esc(t('instances.api_note_off'))}</p>` : ''}
-      <p class="t-item">${esc(t('instances.routing_off'))}</p>
-      ${foldMore('ins-routing', `<p class="t-meta">${esc(t('instances.routing_off_hint', { alias: ALIAS_PATH }))}</p>`)}
+      <div class="title-info"><p class="t-item">${esc(t('instances.routing_off'))}</p>${infoButton(t('instances.routing_off'), infoLine('info', esc(t('instances.routing_off_hint', { alias: ALIAS_PATH }))))}</div>
     </div>`;
   return `<section class="card ins-api" aria-labelledby="h-insapi">
     <header><h2 class="t-card" id="h-insapi">${t('instances.api_title')}</h2>${hint('api')}</header>

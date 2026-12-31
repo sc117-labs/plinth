@@ -95,7 +95,7 @@ export function chipHtml(a, index, h) {
   const face = a.kind === 'image' && a.url
     ? `<img class="attach-thumb" src="${h.esc(a.url)}" alt="">`
     : `<span class="attach-glyph">${h.ico('file', true)}</span>`;
-  return `<li class="attach-chip">${face}<span class="attach-text"><span class="attach-name" title="${h.esc(a.name)}">${h.esc(a.name)}</span><span class="t-meta">${h.esc(h.size(a.size))}</span></span><button type="button" class="icon-btn attach-remove" data-action="chat-unattach" data-i="${index}" aria-label="${h.esc(h.t('chat.attach_remove_named', { name: a.name }))}">${h.ico('close', true)}</button></li>`;
+  return `<li class="attach-chip">${face}<span class="attach-text"><span class="attach-name" title="${h.esc(a.name)}">${h.esc(a.name)}</span><span class="t-meta">${h.esc(h.size(a.size))}</span></span><button type="button" class="icon-btn attach-remove" data-action="chat-unattach" data-i="${index}" aria-label="${h.esc(h.t('chat.attach_remove_named', { name: a.name }))}" title="${h.esc(h.t('chat.attach_remove_named', { name: a.name }))}">${h.ico('close', true)}</button></li>`;
 }
 
 /** The chip a finished message keeps for one attachment: the picture itself once, or the file's name and size. */

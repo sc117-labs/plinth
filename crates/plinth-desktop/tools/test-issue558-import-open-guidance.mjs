@@ -99,7 +99,7 @@ function assertNewGuidanceSemantics(text, lang) {
   }
 }
 
-const guidanceLine = () => viewModels.innerHTML.match(/<p class="t-meta" id="import-folder-guidance">.*?<\/p>/)?.[0];
+const guidanceLine = () => viewModels.innerHTML.match(/<p class="t-meta info-line" id="import-folder-guidance">.*?<\/p>/)?.[0];
 const insideLine = () => viewModels.innerHTML.match(/<p class="t-meta" id="import-inside-library-hint" role="status">.*?<\/p>/)?.[0];
 const errorBlock = () => viewModels.innerHTML.match(/<div class="err-block"[^>]*role="alert"[^>]*>.*?<\/div>/)?.[0];
 const hasImportOpen = (html) => (html.match(/data-action="import-open"/g) || []).length;

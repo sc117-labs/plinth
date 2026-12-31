@@ -275,6 +275,17 @@ These rules apply to every page, dialog, settings group and onboarding step, in 
 - Cutting words must not cut a fact the person acts on: what gets downloaded, deleted or sent, what is unverified or untested, and the next step after an error. The engine's own message is still shown.
 - Chinese interface text has no full stops.
 - Messages from the backend (`msg.*`, parameter notes) are shared with the command line and pinned by tests; keep them to what is needed to act.
+- A long backend message shows as one short line with the next step (`short.msg.<code>`), and the full text, engine's words included, sits behind the info button.
+
+### Clickable things
+These rules apply to the desktop app. `tools/ui-geometry.mjs` measures them on every page and dialog.
+
+- Everything clickable looks clickable at rest: a button frame or a chip, never a bare icon or word. Navigation, menu items, list rows and links inside a sentence are the exceptions.
+- Targets are at least 32px. Controls in one row share one height: 36px (`--layout-control-h-sm`) for small buttons, segmented controls and info buttons, 44px beside a full-height field or button.
+- Every control has hover, pressed, focus and disabled states. An icon-only control has a tooltip and an accessible name.
+- An explanation is a round info button right beside the thing it explains, never a line of its own or a browser triangle. Its card has one short line per point, each with an icon, and closes with Esc or a click outside (`infoButton`, `infoLine`).
+- A fold that holds working content (logs, files, advanced settings) is a chip with a chevron.
+- Cards stacked above each other use the same columns, so their edges line up.
 
 ## 7. Do's and Don'ts
 

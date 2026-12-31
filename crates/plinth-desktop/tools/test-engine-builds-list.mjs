@@ -93,7 +93,8 @@ function setup(buildEngines) {
 }
 
 const installedSection = () => {
-  const m = viewEl.innerHTML.match(/<section class="card span-all" id="sec-enginstalled"[\s\S]*?<\/section>/);
+  // The info button and the card it opens only explain; they are not actions on a build.
+  const m = viewEl.innerHTML.replace(/<button[^>]*popovertarget="info-card"[\s\S]*?<\/button>/g, '').match(/<section class="card span-all" id="sec-enginstalled"[\s\S]*?<\/section>/);
   assert.ok(m, 'the Engines page has the installed builds section');
   return m[0];
 };

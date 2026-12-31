@@ -1,7 +1,7 @@
 // Pi Agent mode of a chat: the per-conversation Chat | Pi Agent switch, the beta / no-tools note, the optional
 // component (size, explicit download, progress, cancel) and the always-visible working folder. Only local models are
 // supported by this version; cloud targets and contexts below 8192 are explained before anything is sent.
-import { esc, ico, toast, errParts, openDlg, closeDlg } from '../../util.js';
+import { esc, ico, infoButton, infoLine, toast, errParts, openDlg, closeDlg } from '../../util.js';
 import { S } from '../../store.js';
 import { t, th, ta } from '../../i18n.js';
 import { api } from '../../api.js';
@@ -135,6 +135,7 @@ export function barHtml(c) {
         ${opt('chat', esc(t('chats.pi_mode_chat')))}
         ${opt('pi', `${esc(t('chats.pi_mode_pi'))}<span class="badge plain sand chat-beta">${esc(t('chats.pi_beta'))}</span>`)}
       </div>
+      ${infoButton(t('chats.pi_about'), infoLine('eye', t('chats.pi_about_read')) + infoLine('chat', t('chats.pi_about_ask')) + infoLine('flask', t('chats.pi_about_beta')))}
       ${state}
     </div>
     ${temp ? `<p class="t-meta chat-pi-temp-note" role="note">${t('chats.pi_temporary_reason')}</p>` : ''}
@@ -150,8 +151,8 @@ export function panelHtml(c) {
   if (modeOf(c) !== 'pi') return '';
   return `<div class="chat-pi-panel">
     <header class="chat-pi-head"><h2 class="t-card">${t('chats.pi_settings')}</h2>
-      <button type="button" class="icon-btn" popovertarget="chat-pi-drawer" popovertargetaction="hide" aria-label="${ta('common.close')}">${ico('close', true)}</button></header>
-    ${workspaceHtml(c)}${toolsHtml(c)}${contextFilesHtml(c)}${rulesHtml()}${piComponent.status?.installed ? componentHtml(c) : ''}
+      <button type="button" class="icon-btn" popovertarget="chat-pi-drawer" popovertargetaction="hide" aria-label="${ta('common.close')}" title="${ta('common.close')}">${ico('close', true)}</button></header>
+    ${workspaceHtml(c)}${toolsHtml(c)}${contextFilesHtml(c)}${piComponent.status?.installed ? componentHtml(c) : ''}
   </div>`;
 }
 
@@ -168,7 +169,7 @@ function toolsHtml(c) {
   const fullDefault = S.settings?.pi_full_default === true;
   return `<label class="switch chat-pi-row chat-pi-tools-row"><input type="checkbox" id="chat-pi-tools" aria-label="${ta('chats.pi_tools')}"${on ? ' checked' : ''}${dis}>${tile('terminal')}${text(t('chats.pi_tools'), esc(desc))}<span class="track"></span></label>
   <div class="chat-pi-perm" role="radiogroup" aria-label="${ta('chats.pi_permission')}">
-    <span class="t-meta">${t('chats.pi_permission')}</span>
+    <span class="title-info"><span class="t-meta">${t('chats.pi_permission')}</span>${rulesHtml()}</span>
     ${opt('ask')}${opt('read_only')}${opt('full')}
   </div>
   <label class="switch chat-pi-row chat-pi-full-default"><input type="checkbox" id="chat-pi-full-default" data-pi-full-default${fullDefault ? ' checked' : ''}${pdis}><span class="chat-pi-text"><b>${t('chats.pi_full_default')}</b></span><span class="track"></span></label>`;
@@ -176,7 +177,8 @@ function toolsHtml(c) {
 
 /** The complete rules, behind one entry. */
 function rulesHtml() {
-  return `<details class="fold-more chat-pi-rules"><summary class="t-meta">${t('hub.details')}</summary><ul class="t-meta">${['read', 'ask', 'search', 'full', 'off', 'sandbox'].map((k) => `<li>${t(`chats.pi_rule_${k}`)}</li>`).join('')}</ul></details>`;
+  const icons = { read: 'eye', ask: 'chat', search: 'search', full: 'bolt', off: 'tuning', sandbox: 'warning' };
+  return infoButton(`${t('chats.pi_permission')} · ${t('hub.details')}`, `<div class="chat-pi-rules">${Object.entries(icons).map(([k, icon]) => infoLine(icon, t(`chats.pi_rule_${k}`))).join('')}</div>`);
 }
 
 function evictedHtml(c) {

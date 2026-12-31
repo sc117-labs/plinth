@@ -1,5 +1,5 @@
 // Studio: the current model and engine, start/stop, API address, memory, savings, things that need attention.
-import { $, esc, ico, toast, bad, go, fmtGb, gb, redrawKeepFocus, hint, isPlainSlow, ENGINE_NAME, errorBlock, applyVars, fmtTps, setVar } from '../util.js';
+import { $, esc, ico, toast, bad, go, fmtGb, gb, redrawKeepFocus, hint, isPlainSlow, ENGINE_NAME, errorBlock, applyVars, fmtTps, setVar, msgHtml } from '../util.js';
 import { S, selectedCard, librarySelection, fileOf, setCurrent, notify, currentSavePending, currentSavingMessage, sameSelection, buildKeyOf } from '../store.js';
 import { legacyBanner } from './settings.js';
 import { api } from '../api.js';
@@ -197,7 +197,7 @@ export function render() {
   const attention = [];
   const local = haveFiles(cur);
   const runtimeWarning = on && i.runtime_warning
-    ? `<div class="notice caution studio-runtime-warning" role="status">${ico('warning')}<div class="grow"><p class="t-item">${esc(t('studio.runtime_notice'))}</p><p class="t-meta">${esc(msgText(i.runtime_warning))}</p></div></div>`
+    ? `<div class="notice caution studio-runtime-warning" role="status">${ico('warning')}<div class="grow"><p class="t-item">${esc(t('studio.runtime_notice'))}</p><p class="t-meta">${msgHtml(i.runtime_warning)}</p></div></div>`
     : '';
   const check = h.err ? i.message || { code: 'start_failed' } : h.state === 'stopped' && local
     ? beforeLaunch(S.gateway, S.engines.find((e) => e.id === cur.engine), verdict) : null;
