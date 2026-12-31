@@ -3,7 +3,7 @@
 //! kept as published (`audio/`, `vision/`, `tts/`, `token2wav-gguf/`).
 
 use super::super::state::{now_ms, App, TaskCtl};
-use super::engine::{LIVE_MODEL_FILES, MODEL_FILE, MODEL_REPO};
+use super::engine::{FIT_MODEL_FILE, FIT_MODEL_REPO, LIVE_MODEL_FILES, MODEL_COMPONENTS, MODEL_FILE, MODEL_REPO};
 use plinth_runtime::progress::FnSink;
 use plinth_runtime::{
     DownloadPlacement, DownloadRequest, Downloader, DownloaderConfig, Library, TaskProgress, TaskState,
@@ -24,6 +24,10 @@ pub struct LiveModelPlan {
     pub source: String,
     pub files: Vec<(String, u64, Option<String>)>,
     pub total_bytes: u64,
+    /// The model file whose presence (with the component files) means the folder is complete.
+    pub main_file: String,
+    /// When set, progress is also kept in `app.live.downloads` under this key, so a reloaded page finds the run again.
+    pub record_key: Option<String>,
 }
 
 fn emit(h: &AppHandle, task: &str, state: &str, pct: f64, extra: Value) {
@@ -41,33 +45,56 @@ fn emit(h: &AppHandle, task: &str, state: &str, pct: f64, extra: Value) {
 
 /// Reads the repository listing once for the confirmation card and returns the exact files to fetch.
 pub async fn plan_live_model(app: &Arc<App>) -> Result<LiveModelPlan, String> {
-    let (rep, _) = super::super::hubmap::probe_cached_source(app, MODEL_REPO, "main", None).await?;
+    plan_repo(app, MODEL_REPO, LIVE_MODEL_FILES, MODEL_FILE).await
+}
+
+/// The one-click download: the FIT model file and every component file from the FIT repository. The source (Hugging Face or its
+/// mirror / ModelScope) is chosen by the same probe as every other download, so it works where Hugging Face is not reachable.
+pub async fn plan_fit_model(app: &Arc<App>) -> Result<LiveModelPlan, String> {
+    let mut wanted: Vec<&str> = vec![FIT_MODEL_FILE];
+    wanted.extend(MODEL_COMPONENTS.iter().copied());
+    let mut plan = plan_repo(app, FIT_MODEL_REPO, &wanted, FIT_MODEL_FILE).await?;
+    plan.record_key = Some("live-model-fit".to_string());
+    Ok(plan)
+}
+
+async fn plan_repo(app: &Arc<App>, repo: &str, wanted_files: &[&str], main_file: &str) -> Result<LiveModelPlan, String> {
+    let (rep, _) = super::super::hubmap::probe_cached_source(app, repo, "main", None).await?;
     let revision = if rep.revision.is_empty() { "main".to_string() } else { rep.revision.clone() };
     let mut files = Vec::new();
-    for wanted in LIVE_MODEL_FILES {
+    for wanted in wanted_files {
         let Some(f) = rep.repo_files.iter().find(|f| f.path == *wanted) else {
-            return Err(format!("{MODEL_REPO} is missing required file {wanted}"));
+            return Err(format!("{repo} is missing required file {wanted}"));
         };
         files.push((f.path.clone(), f.size, f.sha256.clone()));
     }
     let total_bytes: u64 = files.iter().map(|f| f.1).sum();
-    Ok(LiveModelPlan { repo: MODEL_REPO.to_string(), revision, source: rep.source.as_str().to_string(), files, total_bytes })
+    Ok(LiveModelPlan { repo: repo.to_string(), revision, source: rep.source.as_str().to_string(), files, total_bytes, main_file: main_file.to_string(), record_key: None })
 }
 
 /// The local folder the plan installs into.
 pub fn model_dir_for(root: &std::path::Path, revision: &str) -> PathBuf {
-    root.join("models").join("openbmb").join("MiniCPM-o-5_5-gguf").join(revision)
+    model_dir_for_repo(root, MODEL_REPO, revision)
+}
+
+/// `models/<owner>/<name>/<revision>` of a repository.
+pub fn model_dir_for_repo(root: &std::path::Path, repo: &str, revision: &str) -> PathBuf {
+    repo.split('/').fold(root.join("models"), |p, part| p.join(part)).join(revision)
 }
 
 pub fn model_present(dir: &std::path::Path) -> bool {
-    dir.join(MODEL_FILE).is_file() && super::engine::MODEL_COMPONENTS.iter().all(|rel| dir.join(rel).is_file())
+    model_present_with(dir, MODEL_FILE)
+}
+
+pub fn model_present_with(dir: &std::path::Path, main_file: &str) -> bool {
+    dir.join(main_file).is_file() && super::engine::MODEL_COMPONENTS.iter().all(|rel| dir.join(rel).is_file())
 }
 
 /// Runs the existing resumable downloader for all files of the plan, with pause/cancel controls and
 /// `task://progress` events, and leaves the model folder on success.
 pub async fn download_live_model(app: Arc<App>, h: AppHandle, task: String, ctl: Arc<TaskCtl>, plan: LiveModelPlan) -> Result<(), String> {
     let root = app.library_root().await;
-    let dir = model_dir_for(&root, &plan.revision);
+    let dir = model_dir_for_repo(&root, &plan.repo, &plan.revision);
     emit(&h, &task, "running", 0.0, json!({ "message": "Starting Live model download", "bytes_done": 0, "bytes_total": plan.total_bytes }));
     app.log(&h, "info", "live", format!("Downloading MiniCPM-o 5.5 ({} files, {:.2} GB) into {}", plan.files.len(), plan.total_bytes as f64 / 1e9, dir.display()));
     let lib = match Library::open(&root) {
@@ -83,7 +110,7 @@ pub async fn download_live_model(app: Arc<App>, h: AppHandle, task: String, ctl:
     let per: Arc<Mutex<HashMap<String, TaskProgress>>> = Arc::new(Mutex::new(HashMap::new()));
     let total = plan.total_bytes.max(1);
     let sink = {
-        let (h2, t2, info, per) = (h.clone(), task.clone(), plan.clone(), per.clone());
+        let (h2, t2, info, per, app2) = (h.clone(), task.clone(), plan.clone(), per.clone(), app.clone());
         FnSink(move |p: &TaskProgress| {
             if !info.files.iter().any(|(name, _, _)| p.label == format!("{}/{}", info.repo, name)) && p.label != info.repo {
                 // Downloader labels a file as repo/file; accept both forms for robustness.
@@ -96,6 +123,12 @@ pub async fn download_live_model(app: Arc<App>, h: AppHandle, task: String, ctl:
             let done: u64 = g.values().map(|x| x.bytes_done.min(x.bytes_total.max(x.bytes_done))).sum();
             let rate: u64 = g.values().map(|x| x.rate_bps).sum();
             let pct = (done as f64 / total as f64).min(1.0);
+            if let Some(key) = info.record_key.as_deref() {
+                if let Some(r) = app2.live.downloads.lock().unwrap_or_else(|p| p.into_inner()).get_mut(key) {
+                    r.bytes_done = done.min(info.total_bytes);
+                    r.updated_ms = now_ms();
+                }
+            }
             let state = match p.state {
                 TaskState::Paused => "paused",
                 TaskState::Failed | TaskState::Cancelled => return,
@@ -193,7 +226,7 @@ pub async fn download_live_model(app: Arc<App>, h: AppHandle, task: String, ctl:
         emit(&h, &task, "error", 0.0, json!({ "message": err, "error": err }));
         return Err(err);
     }
-    if !model_present(&dir) {
+    if !model_present_with(&dir, &plan.main_file) {
         let msg = format!("model folder is incomplete after download: {}", dir.display());
         emit(&h, &task, "error", 0.0, json!({ "message": msg, "error": msg }));
         return Err(msg);

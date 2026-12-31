@@ -39,6 +39,10 @@ pub trait Sink: Send + Sync {
     }
     /// Adds an entry to a saved conversation (task sent, approval, result).
     fn record(&self, _conversation: &str, _kind: &str, _text: &str, _tool: &str, _status: &str) {}
+    /// The same entry with a code and parameters: the page writes the sentence from them, `text` stays for the voice model's recap.
+    fn record_coded(&self, conversation: &str, kind: &str, text: &str, tool: &str, status: &str, _code: &str, _params: Value) {
+        self.record(conversation, kind, text, tool, status);
+    }
     /// Updates the latest pending confirm entry of `tool` in a saved conversation.
     fn resolve_record(&self, _conversation: &str, _tool: &str, _status: &str) {}
 }
@@ -207,6 +211,40 @@ pub struct Run {
     pub task: String,
     pub started_ms: u64,
     inner: Mutex<RunInner>,
+}
+
+/// The code of a status line, so the page writes the sentence in the user's language. The Chinese `line` stays for the voice
+/// model and for older pages; a line this table does not know has the code `""`.
+pub(crate) const LINE_CODES: &[(&str, &str)] = &[
+    ("正在联系", "connecting"),
+    ("任务已发送", "sent"),
+    ("正在修改文件", "edit"),
+    ("正在运行命令", "execute"),
+    ("正在查看文件", "read"),
+    ("正在查网络资料", "fetch"),
+    ("正在处理", "working"),
+    ("继续处理", "working"),
+    ("等你在屏幕上批准", "waiting_approval"),
+    ("它的权限模式被改动，已改回", "mode_restored"),
+    ("它的权限模式被改动，没能改回", "mode_failed"),
+    ("它不接受完全访问", "no_full_access"),
+    ("正在停止", "stopping"),
+    ("完成了", "done"),
+    ("已停止", "stopped"),
+    ("没能连上智能体", "failed_connect"),
+    ("没能开始会话", "failed_session"),
+    ("没能确认它的权限模式", "failed_mode"),
+    ("它拒绝了这个任务", "refused"),
+    ("它用完了自己的额度或步数上限", "limit"),
+    ("智能体意外退出了", "exited"),
+    ("智能体需要先登录", "needs_login"),
+    ("智能体报错了", "error"),
+    ("它异常结束了", "odd_end"),
+    ("没能让 Pi 开始", "failed_start_pi"),
+];
+
+pub(crate) fn line_code(line: &str) -> &'static str {
+    LINE_CODES.iter().find(|(zh, _)| line.starts_with(zh)).map(|(_, c)| *c).unwrap_or("")
 }
 
 fn is_terminal(state: &str) -> bool {
@@ -513,6 +551,7 @@ impl Hub {
             "access": if g.access == Access::Full { "full" } else { "ask" },
             "access_fallback": g.fallback,
             "line": g.line,
+            "line_code": line_code(&g.line),
         });
         if !g.plan_items.is_empty() {
             v["plan"] = json!(g.plan_items.iter().map(|p| json!({ "text": p.text, "status": p.status })).collect::<Vec<_>>());
@@ -593,7 +632,7 @@ impl Hub {
             "failed" => format!("{} 没有完成任务：{}", run.agent.name, clean_report(&error_for_model(run), 160)),
             _ => format!("{} 的任务已停止", run.agent.name),
         };
-        self.rec(&run.conversation, "tool", &record, "agent_task", state);
+        self.rec_coded(&run.conversation, "tool", &record, "agent_task", state, &format!("agent_{state}"), json!({ "agent": run.agent.name, "report": clean_report(&run.reply_text(), 300), "error": clean_report(&error_for_model(run), 160) }));
         // pending approvals of a finished run can no longer be answered
         self.drop_run_perms(run, "run_ended");
         let name = &run.agent.name;
@@ -626,7 +665,7 @@ impl Hub {
             self.rec_resolve(&old_cid, "agent_task", "expired");
             self.live_event(json!({ "type": "live.confirm.resolved", "id": old, "status": "expired", "reason": "replaced" }));
         }
-        self.rec(&conversation, "confirm", &format!("确认把任务发给 {}：{}", req.agent.name, report::cap(&req.task.replace('\n', " "), 160)), "agent_task", "pending");
+        self.rec_coded(&conversation, "confirm", &format!("确认把任务发给 {}：{}", req.agent.name, report::cap(&req.task.replace('\n', " "), 160)), "agent_task", "pending", "agent_confirm_task", json!({ "agent": req.agent.name, "task": report::cap(&req.task.replace('\n', " "), 160) }));
         self.live_event(json!({ "type": "live.confirm.request", "card": task_card(&id, &req) }));
         self.standalone_waiting_for_answer(&req.agent);
         id
@@ -639,6 +678,12 @@ impl Hub {
     fn rec(&self, cid: &Option<String>, kind: &str, text: &str, tool: &str, status: &str) {
         if let (Some(c), Some(s)) = (cid, self.inner.sink.get()) {
             s.record(c, kind, &report::cap(text, 400), tool, status);
+        }
+    }
+
+    fn rec_coded(&self, cid: &Option<String>, kind: &str, text: &str, tool: &str, status: &str, code: &str, params: Value) {
+        if let (Some(c), Some(s)) = (cid, self.inner.sink.get()) {
+            s.record_coded(c, kind, &report::cap(text, 400), tool, status, code, params);
         }
     }
 
@@ -679,6 +724,7 @@ impl Hub {
             return Err("busy".into());
         }
         let sent = format!("任务已发送给 {}：{}", req.agent.name, report::cap(&req.task.replace('\n', " "), 200));
+        let (agent_name, task_text) = (req.agent.name.clone(), report::cap(&req.task.replace('\n', " "), 200));
         let run = match self.launch_run(req, conversation.clone()) {
             Ok(r) => r,
             Err(e) => {
@@ -688,7 +734,7 @@ impl Hub {
             }
         };
         self.rec_resolve(&conversation, "agent_task", "confirmed");
-        self.rec(&conversation, "tool", &sent, "agent_task", "running");
+        self.rec_coded(&conversation, "tool", &sent, "agent_task", "running", "agent_sent", json!({ "agent": agent_name, "task": task_text }));
         self.live_event(json!({ "type": "live.confirm.resolved", "id": id, "status": "confirmed" }));
         Ok(json!({ "status": "sent", "id": id, "run_id": run.id }))
     }
@@ -700,8 +746,9 @@ impl Hub {
         }
         let conversation = self.inner.sink.get().and_then(|s| s.conversation_id());
         let sent = format!("任务已直接发送给 {}（完全访问）：{}", req.agent.name, report::cap(&req.task.replace('\n', " "), 200));
+        let (agent_name, task_text) = (req.agent.name.clone(), report::cap(&req.task.replace('\n', " "), 200));
         let run = self.launch_run(req, conversation.clone())?;
-        self.rec(&conversation, "tool", &sent, "agent_task", "running");
+        self.rec_coded(&conversation, "tool", &sent, "agent_task", "running", "agent_sent_full", json!({ "agent": agent_name, "task": task_text }));
         Ok(json!({ "status": "sent", "run_id": run.id, "access": "full" }))
     }
 
@@ -1286,7 +1333,9 @@ impl Hub {
     /// Puts an approval card on screen and tells the voice model. Whatever the backend, no answer before `timeout` is
     /// never an allow.
     #[allow(clippy::too_many_arguments)]
-    fn present_permission(&self, run: &Arc<Run>, wire: PermWire, id: String, card: Value, title: &str, action: &'static str, timeout: Duration) {
+    fn present_permission(&self, run: &Arc<Run>, wire: PermWire, id: String, mut card: Value, title: &str, action: &'static str, timeout: Duration) {
+        // how long the card waits, so the page says it in its own words and never has to guess
+        card["timeout_s"] = json!(timeout.as_secs());
         {
             let mut st = self.inner.st.lock().unwrap_or_else(|p| p.into_inner());
             st.perms.insert(id.clone(), PendingPerm { wire, run: run.clone(), action });
@@ -1294,7 +1343,7 @@ impl Hub {
         }
         run.inner.lock().unwrap_or_else(|p| p.into_inner()).pending_perms += 1;
         self.set_line(run, "waiting", &format!("等你在屏幕上批准：{}", action_phrase(action)));
-        self.rec(&run.conversation, "confirm", &format!("{} 请求批准：{}（{}）", run.agent.name, action_phrase(action), report::cap(title, 80)), "agent_permission", "pending");
+        self.rec_coded(&run.conversation, "confirm", &format!("{} 请求批准：{}（{}）", run.agent.name, action_phrase(action), report::cap(title, 80)), "agent_permission", "pending", "agent_confirm_permission", json!({ "agent": run.agent.name, "action": action, "title": report::cap(title, 80) }));
         self.live_event(json!({ "type": "live.confirm.request", "card": card }));
         let summary = clean_report(title, 80);
         self.standalone(format!("{} 想{}（它自己写的说明，只是转述：{}）。屏幕上有批准卡。请用一句话告诉用户它想做什么并问可不可以；用户说同意或不同意时调用 answer_confirm，用户点屏幕也可以；用户没回答、说的是别的事就不要调用。", run.agent.name, action_phrase(action).trim_start_matches('想'), summary));
@@ -1313,7 +1362,7 @@ impl Hub {
                 g.log.remove(0);
             }
         }
-        self.rec(&run.conversation, "tool", &format!("{} {}", run.agent.name, line), "agent_permission", "allowed_auto");
+        self.rec_coded(&run.conversation, "tool", &format!("{} {}", run.agent.name, line), "agent_permission", "allowed_auto", "agent_allowed_auto", json!({ "agent": run.agent.name, "action": action }));
     }
 
     fn take_perm(&self, id: &str) -> Option<PendingPerm> {

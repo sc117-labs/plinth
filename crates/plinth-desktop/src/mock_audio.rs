@@ -214,6 +214,11 @@ pub async fn live_component_install() -> R<Value> {
 }
 
 #[tauri::command]
+pub async fn live_model_download() -> R<Value> {
+    Ok(json!({ "status": "started", "task_id": "live-mock", "repo": "SC117/MiniCPM-o-5_5-FIT-GGUF", "bytes_total": 21_000_000_000u64, "files": 10 }))
+}
+
+#[tauri::command]
 pub async fn live_set_paths(_req: Value) -> R<Value> {
     Ok(mock_live_status())
 }

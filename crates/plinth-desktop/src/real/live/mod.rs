@@ -110,7 +110,12 @@ pub async fn status(app: &Arc<App>) -> Value {
         }
     };
     let hw = app.hardware().await;
-    let defaults = engine::plan_params(&hw, &json!({})).unwrap_or_else(|e| json!({ "error": e }));
+    // The hybrid engine runs on GPU0 only, so the page names GPU0 (not the card that happens to have the most free memory).
+    let hybrid = component["kind"].as_str() == Some("hybrid");
+    let defaults = hybrid
+        .then(|| engine::plan_params(&hw, &json!({ "gpu_index": 0 })).ok())
+        .flatten()
+        .unwrap_or_else(|| engine::plan_params(&hw, &json!({})).unwrap_or_else(|e| json!({ "error": e })));
     let (engine_alive, engine_port, engine_pid, poly_pid, poly_port, engine_kind, engine_params, engine_model) = {
         let mut e = app.live.engine.lock().await;
         match e.as_mut() {

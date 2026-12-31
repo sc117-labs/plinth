@@ -2188,3 +2188,25 @@ async fn real_agent_full_access_write_task() {
     assert_eq!(st["state"], "done", "{st}");
     assert!(note.as_deref().is_some_and(|n| n.contains("hello from plinth")), "{note:?}");
 }
+#[tokio::test]
+async fn status_lines_and_approval_cards_carry_codes_and_the_wait_time() {
+    let f = fx();
+    f.hub.start_now(full_request(&f, "SLOW codes", &[("FAKE_SLOW_MS", "600")])).unwrap();
+    finished(&f).await;
+    let codes: Vec<String> = f.rec.events_of("live.agent.status").iter().map(|e| e["line_code"].as_str().unwrap_or("?").to_string()).collect();
+    assert!(codes.iter().all(|c| c != "?"), "every status event has a line_code: {codes:?}");
+    assert!(codes.contains(&"connecting".to_string()) && codes.contains(&"sent".to_string()) && codes.last().map(String::as_str) == Some("done"), "{codes:?}");
+    // the code table is the one the page translates
+    for (zh, code) in super::hub::LINE_CODES {
+        assert_eq!(super::hub::line_code(zh), *code);
+    }
+    assert_eq!(super::hub::line_code("something nobody wrote"), "");
+    let g = fx();
+    let id = g.hub.propose_task(request(&g, spec(), "PERM please", &[]));
+    g.hub.click_task(&id, true, None).await.unwrap();
+    let card = until_permission_card(&g).await;
+    assert_eq!(card["timeout_s"], 60, "the card says how long it waits (this fixture's setting)");
+    g.hub.click_permission(&card_id(&card), false).unwrap();
+    finished(&g).await;
+    assert!(g.rec.records.lock().unwrap().iter().any(|r| r.2 == "agent_permission"));
+}

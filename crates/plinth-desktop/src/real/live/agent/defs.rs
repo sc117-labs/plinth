@@ -121,6 +121,8 @@ pub struct AgentInfo {
     pub note_code: Option<&'static str>,
     /// Connected, found and its ask-first mode can be enforced: the voice model may use it.
     pub ready: bool,
+    /// What connecting downloads (the pinned adapter archive); `None` when nothing is downloaded.
+    pub download_bytes: Option<u64>,
 }
 
 // ---- finding programs ------------------------------------------------------------------------------
@@ -366,7 +368,11 @@ pub fn snapshot(library_root: &Path, connected_ids: &[String]) -> Vec<AgentInfo>
                 note = Some(("ask_mode_unverified", format!("{} is found, but a way to force its ask-first mode is not verified, so Live does not use it.", d.name)));
             }
             let ready = connected && d.ask.is_some();
-            AgentInfo { id: d.id, name: d.name, found, connected, version, note: note.as_ref().map(|n| n.1.clone()), note_code: note.map(|n| n.0), ready }
+            let download_bytes = match d.source {
+                Source::AdapterExe(id) | Source::AdapterNode(id) => plinth_engines::acp_component::spec_for(id).map(|s| s.size),
+                _ => None,
+            };
+            AgentInfo { id: d.id, name: d.name, found, connected, version, note: note.as_ref().map(|n| n.1.clone()), note_code: note.map(|n| n.0), ready, download_bytes }
         })
         .collect()
 }

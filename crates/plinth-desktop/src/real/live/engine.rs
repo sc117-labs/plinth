@@ -27,6 +27,8 @@ pub const FIT_MODEL_FILE: &str = "MiniCPM-o-5_5-FIT-Q4_K_S.gguf";
 pub const LEGACY_FIT_MODEL_FILE: &str = "FIT-Q4-Min.gguf";
 pub const FIT_MODEL_FILES: &[&str] = &[FIT_MODEL_FILE, LEGACY_FIT_MODEL_FILE];
 pub const MODEL_REPO: &str = "openbmb/MiniCPM-o-5_5-gguf";
+/// The repository of the one-click download: the FIT model with the audio, vision, TTS and token2wav files the pilot needs.
+pub const FIT_MODEL_REPO: &str = "SC117/MiniCPM-o-5_5-FIT-GGUF";
 pub const PINNED_VERSION: &str = "o5.5-93d02467";
 pub const VRAM_FULL_GPU_GIB: f64 = 27.5;
 pub const CONTEXT_SIZE: u32 = 32768;
@@ -228,13 +230,16 @@ pub fn locate_model(app: &App, library_root: &Path, engine_root: Option<&Path>) 
             }
         }
     }
-    let repo = library_root.join("models").join("openbmb").join("MiniCPM-o-5_5-gguf");
-    if let Ok(rd) = std::fs::read_dir(&repo) {
-        let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
-        dirs.sort();
-        for wanted in [FIT_MODEL_FILE, LEGACY_FIT_MODEL_FILE, MODEL_FILE] {
-            if let Some(d) = dirs.iter().find(|d| d.join(wanted).is_file()) {
-                return Some(ModelLocation { dir: d.clone(), file: Some(d.join(wanted)), source: "library", explicit_file: false });
+    // the one-click download first (FIT), then the official repository
+    for repo_id in [FIT_MODEL_REPO, MODEL_REPO] {
+        let repo = repo_id.split('/').fold(library_root.join("models"), |p, part| p.join(part));
+        if let Ok(rd) = std::fs::read_dir(&repo) {
+            let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+            dirs.sort();
+            for wanted in [FIT_MODEL_FILE, LEGACY_FIT_MODEL_FILE, MODEL_FILE] {
+                if let Some(d) = dirs.iter().find(|d| d.join(wanted).is_file()) {
+                    return Some(ModelLocation { dir: d.clone(), file: Some(d.join(wanted)), source: "library", explicit_file: false });
+                }
             }
         }
     }

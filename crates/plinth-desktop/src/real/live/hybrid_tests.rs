@@ -1121,3 +1121,29 @@ async fn live_started_reaches_page_before_any_buffered_backend_event() {
     stop(&app, &handle).await;
     assert!(!temp.exists(), "temp removed after stop");
 }
+#[test]
+fn the_one_click_download_folder_is_found_in_the_library_before_the_official_one() {
+    let d = tempfile::tempdir().unwrap();
+    let lib = d.path().join("library");
+    let fit = lib.join("models").join("SC117").join("MiniCPM-o-5_5-FIT-GGUF").join("rev1");
+    let official = lib.join("models").join("openbmb").join("MiniCPM-o-5_5-gguf").join("rev2");
+    for dir in [&fit, &official] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(official.join(MODEL_FILE), b"official").unwrap();
+    let app = Arc::new(App::for_test(&d.path().join("profile")));
+    let loc = locate_model(&app, &lib, None).unwrap();
+    assert_eq!(loc.dir, official, "only the official file exists");
+    std::fs::write(fit.join(FIT_MODEL_FILE), b"fit").unwrap();
+    for rel in MODEL_COMPONENTS {
+        let p = fit.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, b"fake").unwrap();
+    }
+    let loc = locate_model(&app, &lib, None).unwrap();
+    assert_eq!((loc.dir.as_path(), loc.source), (fit.as_path(), "library"));
+    assert!(model_layout_problems_for(&loc).is_empty());
+    assert!(super::model::model_present_with(&fit, FIT_MODEL_FILE));
+    assert!(!super::model::model_present_with(&official, FIT_MODEL_FILE));
+    assert_eq!(super::model::model_dir_for_repo(&lib, super::engine::FIT_MODEL_REPO, "rev1"), fit);
+}

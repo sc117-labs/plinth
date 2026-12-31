@@ -759,3 +759,39 @@ async fn pilot_call_back_conflicts_with_running_model_unless_stop_instance_is_tr
     assert!(recap.contains("Gemma 4 E2B it") && recap.contains("8192") && recap.contains("balanced"), "{recap}");
     stop(&app, &handle).await;
 }
+#[test]
+fn a_deploy_estimate_counts_the_video_memory_the_pilot_gives_back() {
+    use plinth_engines::{GpuFacts, GpuVendor, HardwareFacts};
+    let gpu = |free: Option<u64>| GpuFacts { name: "RTX".into(), vendor: GpuVendor::Nvidia, vram_total_mib: 32_760, vram_free_mib: free, compute_capability: None, driver_version: None, uuid: None };
+    let mut facts = HardwareFacts { gpus: vec![gpu(Some(5_000)), gpu(Some(30_000))], ram_total_bytes: 0, ram_free_bytes: None };
+    // the hybrid stack held 8000 MiB tower budget + 5471 + 900 on the first card
+    super::tools::add_released_vram(&mut facts, 8_000 + 5_471 + 900);
+    assert_eq!(facts.gpus[0].vram_free_mib, Some(19_371), "the first card gets the released memory");
+    assert_eq!(facts.gpus[1].vram_free_mib, Some(30_000), "the second card is untouched");
+    super::tools::add_released_vram(&mut facts, 100_000);
+    assert_eq!(facts.gpus[0].vram_free_mib, Some(32_760), "never more than the card has");
+    let mut unknown = HardwareFacts { gpus: vec![gpu(None)], ram_total_bytes: 0, ram_free_bytes: None };
+    super::tools::add_released_vram(&mut unknown, 5_000);
+    assert_eq!(unknown.gpus[0].vram_free_mib, None, "an unknown free figure stays unknown");
+    super::tools::add_released_vram(&mut facts, 0);
+    assert_eq!(facts.gpus[0].vram_free_mib, Some(32_760));
+}
+#[test]
+fn history_entries_keep_a_code_and_parameters_and_an_unnamed_conversation_has_no_title() {
+    let d = tempfile::tempdir().unwrap();
+    let app = App::for_test(d.path());
+    let doc = conversation::ensure_doc(&app, "conv-c").unwrap();
+    assert_eq!(doc["title"], "", "the page names an unnamed conversation in its own language");
+    assert_eq!(conversation::list(&app)[0]["title"], "");
+    let e = conversation::append_coded(&app, "conv-c", "confirm", "确认部署 Qwen（预设 balanced，上下文 4096）", Some("deploy_model"), Some("pending"), "confirm_deploy", json!({ "name": "Qwen", "preset": "balanced", "ctx": 4096 })).unwrap();
+    assert_eq!((e["code"].as_str(), e["params"]["ctx"].as_u64()), (Some("confirm_deploy"), Some(4096)));
+    assert!(e["text"].as_str().unwrap().contains("确认部署"), "the Chinese text stays for the voice model's recap");
+    conversation::record_deploy_coded(&app, "conv-c", "failed", "部署失败", None, "deploy_failed", json!({ "name": "Qwen", "error": { "code": "start_failed" } }));
+    let doc = conversation::get(&app, "conv-c").unwrap();
+    let deploy = doc["entries"].as_array().unwrap().iter().find(|e| e["kind"] == "deploy").unwrap();
+    assert_eq!((deploy["code"].as_str(), deploy["params"]["error"]["code"].as_str()), (Some("deploy_failed"), Some("start_failed")));
+    let plain = conversation::append_entry(&app, "conv-c", "tool", "x", None, None).unwrap();
+    assert!(plain.get("code").is_none(), "an entry without a code stays as it was");
+    conversation::append_entry(&app, "conv-c", "assistant", "你好，今天想聊什么", None, None);
+    assert!(conversation::get(&app, "conv-c").unwrap()["title"].as_str().unwrap().contains("你好"));
+}

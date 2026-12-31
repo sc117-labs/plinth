@@ -67,6 +67,11 @@ impl Sink for TauriSink {
             super::conversation::append_entry(&app, conversation, kind, text, Some(tool), Some(status));
         }
     }
+    fn record_coded(&self, conversation: &str, kind: &str, text: &str, tool: &str, status: &str, code: &str, params: Value) {
+        if let Some(app) = self.app.upgrade() {
+            super::conversation::append_coded(&app, conversation, kind, text, Some(tool), Some(status), code, params);
+        }
+    }
     fn resolve_record(&self, conversation: &str, tool: &str, status: &str) {
         if let Some(app) = self.app.upgrade() {
             super::conversation::resolve_confirm(&app, conversation, tool, status);
@@ -180,7 +185,7 @@ pub async fn snapshot_json(app: &Arc<App>) -> Value {
         "access": access(app).name(),
         "agents": infos.iter().map(|i| json!({
             "id": i.id, "name": i.name, "found": i.found, "connected": i.connected,
-            "version": i.version, "note": i.note, "note_code": i.note_code, "ready": i.ready,
+            "version": i.version, "note": i.note, "note_code": i.note_code, "ready": i.ready, "download_bytes": i.download_bytes,
         })).collect::<Vec<_>>(),
         "pending": app.live.agent.pending_cards(),
         "run": app.live.agent.current_status(),

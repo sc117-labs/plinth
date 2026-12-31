@@ -72,7 +72,8 @@ pub fn read_doc(app: &App, id: &str) -> Result<Value, String> {
 
 pub fn create_doc(id: &str) -> Value {
     let now = now_ms();
-    json!({ "id": id, "created_ms": now, "updated_ms": now, "title": "新的对话", "entries": [] })
+    // an empty title is a conversation nothing has named yet: the page writes its own words for it
+    json!({ "id": id, "created_ms": now, "updated_ms": now, "title": "", "entries": [] })
 }
 
 /// Creates an empty conversation file if it does not exist yet; returns the document.
@@ -119,7 +120,7 @@ pub fn list(app: &App) -> Value {
             }
             rows.push(json!({
                 "id": id,
-                "title": v["title"].as_str().unwrap_or("新的对话"),
+                "title": v["title"].as_str().filter(|t| *t != LEGACY_UNNAMED).unwrap_or(""),
                 "updated_ms": v["updated_ms"].as_u64().unwrap_or(0),
                 "count": v["entries"].as_array().map(|a| a.len()).unwrap_or(0),
             }));
@@ -142,19 +143,35 @@ pub fn delete(app: &App, id: &str) -> Result<Value, String> {
     Ok(json!({ "ok": true, "id": id }))
 }
 
+/// What files written before titles became empty carry.
+const LEGACY_UNNAMED: &str = "新的对话";
+
 fn title_from(text: &str) -> String {
     let one: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let t: String = one.chars().take(28).collect();
-    if t.trim().is_empty() { "新的对话".to_string() } else { t }
+    if t.trim().is_empty() { String::new() } else { t }
 }
 
 pub fn append_entry(app: &App, id: &str, kind: &str, text: &str, tool: Option<&str>, status: Option<&str>) -> Option<Value> {
+    append_coded(app, id, kind, text, tool, status, "", Value::Null)
+}
+
+/// An entry with a `code` and `params` next to its Chinese `text`: the page writes the sentence in the user's language from them,
+/// while `text` stays what the voice model's recap reads (and what older pages show).
+#[allow(clippy::too_many_arguments)]
+pub fn append_coded(app: &App, id: &str, kind: &str, text: &str, tool: Option<&str>, status: Option<&str>, code: &str, params: Value) -> Option<Value> {
     let mut doc = read_doc(app, id).ok()?;
     let now = now_ms();
     let mut entry = serde_json::Map::new();
     entry.insert("kind".into(), json!(kind));
     entry.insert("text".into(), json!(text));
     entry.insert("at_ms".into(), json!(now));
+    if !code.is_empty() {
+        entry.insert("code".into(), json!(code));
+        if !params.is_null() {
+            entry.insert("params".into(), params);
+        }
+    }
     if let Some(t) = tool.filter(|t| !t.is_empty()) {
         entry.insert("tool".into(), json!(t));
     }
@@ -168,7 +185,7 @@ pub fn append_entry(app: &App, id: &str, kind: &str, text: &str, tool: Option<&s
     doc["updated_ms"] = json!(now);
     if kind == "assistant" {
         let title = doc["title"].as_str().unwrap_or("");
-        if title.is_empty() || title == "新的对话" {
+        if title.is_empty() || title == LEGACY_UNNAMED {
             doc["title"] = json!(title_from(text));
         }
     }
@@ -211,6 +228,10 @@ pub fn resolve_confirm(app: &App, id: &str, tool: &str, status: &str) -> bool {
 /// Adds or updates the latest deploy entry so the conversation keeps the final deploy state,
 /// settings, port/load time or error for the recap and for the history view.
 pub fn record_deploy(app: &App, id: &str, status: &str, text: &str, tool_params: Option<&Value>) {
+    record_deploy_coded(app, id, status, text, tool_params, "", Value::Null);
+}
+
+pub fn record_deploy_coded(app: &App, id: &str, status: &str, text: &str, tool_params: Option<&Value>, code: &str, params: Value) {
     let Ok(mut doc) = ensure_doc(app, id) else { return; };
     let now = now_ms();
     let mut updated = false;
@@ -219,6 +240,10 @@ pub fn record_deploy(app: &App, id: &str, status: &str, text: &str, tool_params:
             entry["status"] = json!(status);
             entry["text"] = json!(text);
             entry["at_ms"] = json!(now);
+            if !code.is_empty() {
+                entry["code"] = json!(code);
+                entry["params"] = params.clone();
+            }
             if let Some(p) = tool_params.filter(|p| !p.is_null()) {
                 entry["tool"] = json!(p);
             }
@@ -232,6 +257,10 @@ pub fn record_deploy(app: &App, id: &str, status: &str, text: &str, tool_params:
             e.insert("text".into(), json!(text));
             e.insert("at_ms".into(), json!(now));
             e.insert("status".into(), json!(status));
+            if !code.is_empty() {
+                e.insert("code".into(), json!(code));
+                e.insert("params".into(), params.clone());
+            }
             if let Some(p) = tool_params.filter(|p| !p.is_null()) {
                 e.insert("tool".into(), json!(p));
             }

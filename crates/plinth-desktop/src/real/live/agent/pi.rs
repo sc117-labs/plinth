@@ -179,7 +179,7 @@ pub async fn choose_model(app: &Arc<App>) -> Result<Model, Reason> {
 pub async fn info(app: &Arc<App>) -> AgentInfo {
     let root = app.library_root().await;
     let st = tokio::task::spawn_blocking(move || pi_component::status(&Library::new(root))).await.ok();
-    let mut out = AgentInfo { id: "pi", name: "Pi", found: true, connected: false, version: None, note: None, note_code: None, ready: false };
+    let mut out = AgentInfo { id: "pi", name: "Pi", found: true, connected: false, version: None, note: None, note_code: None, ready: false, download_bytes: None };
     let Some(st) = st else {
         out.note = Some("Pi's state could not be read.".into());
         return out;
@@ -193,6 +193,7 @@ pub async fn info(app: &Arc<App>) -> AgentInfo {
         return out;
     }
     if !st.installed {
+        out.download_bytes = Some(st.download_bytes);
         out.note = Some(format!("Click connect to install Pi ({} MB, checked against a pinned SHA-256).", st.download_bytes / 1_000_000));
         out.note_code = Some("pi_not_installed");
         return out;

@@ -125,11 +125,71 @@ pub async fn live_component_status(app: A<'_>) -> R<Value> {
     Ok(engine::component_status(app.inner()))
 }
 
-/// Release component download is reserved for the follow-up; the pilot uses a local dev folder.
+/// The engine component has no release to download yet (`sc117-labs/plinth-live-engine`); the page says so and points at the folder field.
 #[tauri::command]
 pub async fn live_component_install() -> R<Value> {
     Err(err("live_component_not_available", "Live engine component download is not included in this pilot; use PLINTH_LIVE_ENGINE_DIR or Settings → Live engine folder"))
 }
+
+/// One-click download of the Live model: the FIT file and the audio, vision, TTS and token2wav files from
+/// `SC117/MiniCPM-o-5_5-FIT-GGUF`, through the shared downloader (source probe with mirror fallback, resume, SHA-256 check per file).
+/// Progress comes on `task://progress` with `kind: "live_model"`; `download_cancel` with the task id stops it. A second call while one
+/// runs answers the running task.
+#[tauri::command]
+pub async fn live_model_download(handle: AppHandle, app: A<'_>) -> R<Value> {
+    let app = app.inner().clone();
+    {
+        let rec = app.live.downloads.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(r) = rec.get("live-model-fit").filter(|r| r.status == "running" && app.tasks.lock().unwrap_or_else(|p| p.into_inner()).contains_key(&r.task_id)) {
+            return Ok(json!({ "status": "running", "task_id": r.task_id, "bytes_total": r.bytes_total }));
+        }
+    }
+    let plan = super::model::plan_fit_model(&app).await.map_err(|e| err("live_model_plan_failed", &e))?;
+    let root = app.library_root().await;
+    let dir = super::model::model_dir_for_repo(&root, &plan.repo, &plan.revision);
+    if super::model::model_present_with(&dir, &plan.main_file) {
+        return Ok(json!({ "status": "present", "model_dir": dir.display().to_string() }));
+    }
+    let (task, ctl) = app.register_task("live")?;
+    let key = plan.record_key.clone().unwrap_or_default();
+    app.live.downloads.lock().unwrap_or_else(|p| p.into_inner()).insert(
+        key.clone(),
+        tools::DownloadRec {
+            task_id: task.clone(),
+            key: key.clone(),
+            status: "running".into(),
+            repo: plan.repo.clone(),
+            file: plan.main_file.clone(),
+            model_dir: None,
+            started_ms: super::super::state::now_ms(),
+            bytes_done: 0,
+            bytes_total: plan.total_bytes,
+            error: None,
+            updated_ms: super::super::state::now_ms(),
+        },
+    );
+    let out = json!({ "status": "started", "task_id": task, "repo": plan.repo, "source": plan.source, "bytes_total": plan.total_bytes, "files": plan.files.len() });
+    let (t2, ctl2, dir2, main_file) = (task.clone(), ctl.clone(), dir.clone(), plan.main_file.clone());
+    tauri::async_runtime::spawn(async move {
+        let result = super::model::download_live_model(app.clone(), handle.clone(), t2.clone(), ctl2.clone(), plan).await;
+        let ok = super::model::model_present_with(&dir2, &main_file);
+        let cancelled = ctl2.cancelled.load(std::sync::atomic::Ordering::SeqCst);
+        if let Some(r) = app.live.downloads.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&key) {
+            r.status = if ok { "done" } else if cancelled { "cancelled" } else { "failed" }.to_string();
+            r.updated_ms = super::super::state::now_ms();
+            if ok {
+                r.bytes_done = r.bytes_total;
+                r.model_dir = Some(dir2.clone());
+                r.error = None;
+            } else {
+                r.error = result.err().filter(|_| !cancelled);
+            }
+        }
+        ctl2.done.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    Ok(out)
+}
+
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
