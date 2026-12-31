@@ -213,6 +213,7 @@ impl Library {
         ] {
             fs::create_dir_all(&d).at(&d)?;
         }
+        import::recover_replacement_imports(&lib)?;
         Ok(lib)
     }
 
