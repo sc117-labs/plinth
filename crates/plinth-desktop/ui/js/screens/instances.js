@@ -7,6 +7,7 @@ import { $, esc, ico, toast, bad, applyVars, hint, gatewayBase, ENGINE_NAME, ENG
 import { S, loadInstances, loadInstanceLogs, instancesScopeToken } from '../store.js';
 import { api } from '../api.js';
 import { t, raw, th, msgText } from '../i18n.js';
+import { foldMore } from '../hub.js';
 import { gatewayErrorHtml } from './logs.js';
 
 const el = () => $('[data-view=instances]');
@@ -127,13 +128,11 @@ function rowHtml(row) {
     <span class="grow">
       <span class="t-item ins-title"><span class="ins-alias">${esc(row.alias)}</span>${badge(colour, icon, t(key))}${row.port && serving(row) ? badge('mist', 'api', t('instances.port', { port: row.port })) : ''}</span>
       ${engine || model ? `<span class="t-meta ins-what">${esc([engine, model].filter(Boolean).join(' · '))}</span>` : ''}
-      ${modelAlias}
-      ${device ? `<span class="t-meta ins-what">${esc(t('instances.saved_device', { device }))}</span>` : ''}
       ${stoppedHint}
       ${url ? `<span class="t-meta mono ins-serves">${esc(t('instances.serves', { url }))}</span>` : exit}
       ${noBuild(row) ? noBuildBlock() : ''}
       ${row.error ? refusalBlock({ code: 'instance_unreadable', params: { detail: row.error } }) : ''}
-      ${processId}
+      ${modelAlias || device || processId ? foldMore(`ins-${row.alias}`, `${modelAlias}${device ? `<span class="t-meta ins-what">${esc(t('instances.saved_device', { device }))}</span>` : ''}${processId}`) : ''}
     </span>
     <span class="ins-act"><span class="chips">
       <button class="btn btn-outline sm" type="button" data-action="ins-start" data-alias="${esc(row.alias)}" data-scope="${instancesScopeToken()}"${off(canStart(row))}>${ico('start', true)}${esc(t('common.start'))}</button>
@@ -189,7 +188,7 @@ function apiCard() {
     : `<div class="ins-routing" data-routing="off" data-routing-source="${esc(i.routingSource || 'desktop')}">
       ${base ? `<p class="t-meta ins-api-note">${esc(t('instances.api_note_off'))}</p>` : ''}
       <p class="t-item">${esc(t('instances.routing_off'))}</p>
-      <p class="t-meta">${esc(t('instances.routing_off_hint', { alias: ALIAS_PATH }))}</p>
+      ${foldMore('ins-routing', `<p class="t-meta">${esc(t('instances.routing_off_hint', { alias: ALIAS_PATH }))}</p>`)}
     </div>`;
   return `<section class="card ins-api" aria-labelledby="h-insapi">
     <header><h2 class="t-card" id="h-insapi">${t('instances.api_title')}</h2>${hint('api')}</header>
@@ -316,6 +315,8 @@ export const actions = {
     if (scope !== instancesScopeToken()) return;
     render();
     document.getElementById('h-inslogs')?.focus({ preventScroll: true });
+    // the log card sits below the list; without this a click on Logs shows nothing in a short window
+    document.getElementById('ins-logs')?.scrollIntoView?.({ block: 'nearest' });
   },
   'ins-logs-close'(b) {
     const scope = instancesScopeToken();

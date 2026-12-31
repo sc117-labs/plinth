@@ -1258,7 +1258,7 @@ export async function render() {
     const selected = ENGINE_NAME[k.selected] || k.selected;
     el().innerHTML = `
   <div class="page-head">
-    <div><p class="t-eyebrow">${esc(elName())} · ${esc(T.entry?.quant || '')} · ${esc(original)} → ${esc(selected)}</p>
+    <div><p class="t-eyebrow">${[elName(), T.entry?.quant, `${original} → ${selected}`].filter(Boolean).map(esc).join(' · ')}</p>
       <h1 class="t-display" id="h-params" tabindex="-1">${t('params.title')}</h1></div>
     <div class="chips">${link ? `<button class="btn btn-ghost sm" data-action="goto" data-to="models/downloaded">${t('params.back_models')}</button>` : `<button class="btn btn-ghost sm" data-action="goto" data-to="prepare">${t('prepare.back_to_confirmation')}</button>`}<span class="badge sand" id="params-dirty">${t('params.badge_conflict')}</span></div>
   </div>
@@ -1323,7 +1323,7 @@ export async function render() {
   const instBtn = live || busy ? `<button class="btn btn-ghost" data-action="goto" data-to="workspace">${ico('terminal', true)}${t('params.go_to_studio')}</button>` : '';
   el().innerHTML = `
   <div class="page-head">
-    <div><p class="t-eyebrow">${esc(elName())} · ${esc(T.entry?.quant || '')} · ${esc(ENGINE_NAME[T.engine] || T.engine)}</p>
+    <div><p class="t-eyebrow">${[elName(), T.entry?.quant, ENGINE_NAME[T.engine] || T.engine].filter(Boolean).map(esc).join(' · ')}</p>
       <h1 class="t-display" id="h-params" tabindex="-1">${t('params.title')}</h1></div>
     <div class="chips">${link ? `<button class="btn btn-ghost sm" data-action="goto" data-to="models/downloaded">${t('params.back_models')}</button>` : `<button class="btn btn-ghost sm" data-action="goto" data-to="prepare">${t('prepare.back_to_confirmation')}</button>`}${fileOpen ? '' : `<button class="btn btn-ghost sm" id="params-advanced-jump" data-action="params-open-file">${ico('folder', true)}${t('params.advanced_file_short')}</button>`}${resolveBtn}${stateBadge}</div>
   </div>

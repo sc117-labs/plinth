@@ -126,7 +126,7 @@ export function barHtml(c) {
         ${opt('pi', `${esc(t('chats.pi_mode_pi'))}<span class="badge plain sand chat-beta">${esc(t('chats.pi_beta'))}</span>`)}
       </div>
     </div>
-    <p class="t-meta chat-pi-beta-note">${t('chats.pi_beta_note')}</p>
+    <details class="fold-more chat-pi-about"${mode === 'pi' ? ' open' : ''}><summary class="t-meta">${t('chats.pi_about')}</summary><p class="t-meta chat-pi-beta-note">${t('chats.pi_beta_note')}</p></details>
     ${temp ? `<p class="t-meta chat-pi-temp-note" role="note">${t('chats.pi_temporary_reason')}</p>` : ''}
   </div>`;
   if (mode !== 'pi') return sw;

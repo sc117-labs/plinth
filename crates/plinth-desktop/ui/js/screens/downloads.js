@@ -11,6 +11,7 @@ import { launchNotice } from '../launchcheck.js';
 import { clearRecords, loadRecords, saveRecords, upgradeRecords, RECENT_MAX } from '../downloadreg.js';
 import { sameLibrary } from '../libroot.js';
 import { t, th, ta, raw, msgText } from '../i18n.js';
+import { H } from '../hub.js';
 
 const el = () => $('[data-view=downloads]');
 
@@ -224,9 +225,9 @@ export function render() {
       <p class="t-meta">${t('downloads.intro')}${hint('mirror', '?')}</p>
     </div>
   </div>
-  <div class="download-facts" aria-label="${ta('downloads.facts_label')}">
+  <details class="download-about" data-keep="downloads-about"${H.open.has('keep:downloads-about') ? ' open' : ''}><summary class="t-meta">${t('downloads.facts_label')}</summary><div class="download-facts">
     ${[['refresh', 'recover'], ['clock', 'recent'], ['resume', 'resume']].map(([icon, name]) => `<div class="download-fact">${ico(icon)}<div><strong>${t('downloads.fact_' + name + '_title')}</strong><span>${t('downloads.fact_' + name)}</span></div></div>`).join('')}
-  </div>
+  </div></details>
   ${dup ? `<div class="duplicate-note" id="dl-dup-note" role="status">${ico('info')}<span>${th('downloads.duplicate_note', { name: raw(esc(dup.name || '')) })}</span><button class="btn btn-ghost sm" data-action="dl-dup-close">${t('downloads.duplicate_dismiss')}</button></div>` : ''}
   <section class="download-section" aria-labelledby="h-download-active">
     <div class="download-section-head">
@@ -346,7 +347,7 @@ function detailHtml(row) {
   const error = live ? x.error : x.error;
   return `<div class="in">
     <header class="dm-head"><div class="grow"><h2 class="t-section" id="dd-t">${t('downloads.detail_title')}</h2></div><button class="icon-btn" data-action="dlg-close" data-dlg="dlg-download" aria-label="${ta('common.close')}">${ico('close')}</button></header>
-    <div class="kv">${rows.map(([k, v]) => `<div><span class="kv-k">${t(k)}</span><span class="kv-v mono">${esc(v)}</span></div>`).join('')}</div>
+    <dl class="kv">${rows.map(([k, v]) => `<dt>${t(k)}</dt><dd class="mono">${esc(v)}</dd>`).join('')}</dl>
     ${error?.step === 'launch' ? launchNotice(error, { downloaded: true, button: false }) : error ? errorBlock(error, {}) : ''}
     <p class="t-meta">${t('downloads.detail_note')}</p>
     <div class="foot"><button class="btn btn-ghost" data-action="dlg-close" data-dlg="dlg-download">${t('common.close')}</button></div>
