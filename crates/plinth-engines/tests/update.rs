@@ -276,6 +276,34 @@ fn install_fake(lib: &Library, build: u32) {
     .unwrap();
 }
 
+/// Add the install provenance a downloaded build written by an update carries: every file in the
+/// folder with its size and SHA-256. Old hand-written fixtures with no source record intentionally
+/// stay source-less unless a pruning test asks for a recorded build.
+fn record_downloaded_source(lib: &Library, build: u32) {
+    let dest = lib.build_dir(EngineId::LlamaCpp, &format!("b{build}-cpu"));
+    let mut files = Vec::new();
+    let mut entries: Vec<_> = std::fs::read_dir(&dest).unwrap().flatten().map(|e| e.path()).collect();
+    entries.sort();
+    for p in entries {
+        let name = p.file_name().unwrap().to_string_lossy().into_owned();
+        if name == "engine.json" {
+            continue;
+        }
+        let meta = std::fs::metadata(&p).unwrap();
+        let (sha, _) = plinth_core::hash::sha256_file(&p).unwrap();
+        files.push(serde_json::json!({"path": name, "size": meta.len(), "sha256": sha}));
+    }
+    let path = dest.join("engine.json");
+    let mut j: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    j["source"] = serde_json::json!({"release": "test", "assets": [], "metadata_via": "test", "files": files});
+    std::fs::write(&path, j.to_string()).unwrap();
+}
+
+fn install_fake_recorded(lib: &Library, build: u32) {
+    install_fake(lib, build);
+    record_downloaded_source(lib, build);
+}
+
 fn setup(old: u32) -> (tempfile::TempDir, Library, Fake) {
     let t = tempfile::tempdir().unwrap();
     let lib = Library::new(t.path().join("lib"));
@@ -1060,7 +1088,7 @@ async fn old_builds_are_deleted_after_the_model_runs_on_the_new_one_and_not_when
     let setup_host = |t: &tempfile::TempDir| {
         let lib = Library::new(t.path().join("lib"));
         for b in [100, 110, 120] {
-            install_fake(&lib, b);
+            install_fake_recorded(&lib, b);
         }
         plinth_engines::active::write(&lib, EngineId::LlamaCpp, "b120-cpu", Some("b110-cpu"), "test").unwrap();
         lib
@@ -1353,8 +1381,8 @@ fn install_imported(lib: &Library, build: u32, mode: &str, external: Option<&std
 #[test]
 fn after_an_update_older_builds_are_deleted_and_imported_ones_are_left() {
     let (t, lib, fake) = setup(120);
-    install_fake(&lib, 100);
-    install_fake(&lib, 110);
+    install_fake_recorded(&lib, 100);
+    install_fake_recorded(&lib, 110);
     // a build imported by reference from outside the library, older than all of them
     let outside = t.path().join("my-llama");
     std::fs::create_dir_all(&outside).unwrap();
@@ -1380,10 +1408,40 @@ fn after_an_update_older_builds_are_deleted_and_imported_ones_are_left() {
 }
 
 #[test]
+fn an_old_downloaded_build_with_a_user_file_or_link_is_not_pruned() {
+    let (_t, lib, fake) = setup(120);
+    install_fake_recorded(&lib, 100);
+    install_fake_recorded(&lib, 110);
+    std::fs::write(lib.build_dir(EngineId::LlamaCpp, "b100-cpu").join("my-notes.txt"), b"my notes").unwrap();
+    plinth_engines::active::write(&lib, EngineId::LlamaCpp, "b120-cpu", None, "test").unwrap();
+    fake.publish(200, "ok");
+    let rep = fake.updater(&lib).update(EngineId::LlamaCpp, &UpdateOptions::default(), &NoProgress).unwrap();
+    assert_eq!(rep.outcome, UpdateOutcome::Updated, "{}", rep.message);
+    let removed: Vec<_> = rep.pruned.iter().map(|p| p.folder.as_str()).collect();
+    assert_eq!(removed, vec!["b110-cpu"], "only the unmodified old build is pruned: {}", rep.message);
+    assert_eq!(std::fs::read(lib.build_dir(EngineId::LlamaCpp, "b100-cpu").join("my-notes.txt")).unwrap(), b"my notes");
+    assert!(lib.build_dir(EngineId::LlamaCpp, "b100-cpu").join("llama-server.exe").is_file(), "the whole old build with the user's file stays");
+}
+
+#[test]
+fn an_update_never_deletes_a_user_directory_at_the_old_predictable_staging_name() {
+    let (_t, lib, fake) = setup(120);
+    fake.publish(200, "ok");
+    let dest = lib.build_dir(EngineId::LlamaCpp, "b200-cpu");
+    let user_dir = dest.with_extension("installing");
+    std::fs::create_dir_all(&user_dir).unwrap();
+    std::fs::write(user_dir.join("my-notes.txt"), b"my notes").unwrap();
+    let rep = fake.updater(&lib).update(EngineId::LlamaCpp, &UpdateOptions::default(), &NoProgress).unwrap();
+    assert_eq!(rep.outcome, UpdateOutcome::Updated, "{}", rep.message);
+    assert!(dest.join("llama-server.exe").is_file());
+    assert_eq!(std::fs::read(user_dir.join("my-notes.txt")).unwrap(), b"my notes", "the user directory at the old <dest>.installing name is untouched");
+}
+
+#[test]
 fn pruning_can_be_switched_off_and_a_failed_update_prunes_nothing() {
     let (_t, lib, fake) = setup(120);
-    install_fake(&lib, 100);
-    install_fake(&lib, 110);
+    install_fake_recorded(&lib, 100);
+    install_fake_recorded(&lib, 110);
     plinth_engines::active::write(&lib, EngineId::LlamaCpp, "b120-cpu", None, "test").unwrap();
     fake.publish(200, "ok");
     fake.st.lock().unwrap().corrupt = true;
@@ -1409,8 +1467,8 @@ fn pruning_can_be_switched_off_and_a_failed_update_prunes_nothing() {
 #[test]
 fn a_running_old_build_is_not_deleted() {
     let (_t, lib, fake) = setup(120);
-    install_fake(&lib, 100);
-    install_fake(&lib, 110);
+    install_fake_recorded(&lib, 100);
+    install_fake_recorded(&lib, 110);
     plinth_engines::active::write(&lib, EngineId::LlamaCpp, "b120-cpu", None, "test").unwrap();
     fake.publish(200, "ok");
     // b110 is older than the active build and is running right now

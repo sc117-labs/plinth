@@ -221,7 +221,7 @@ impl AsrService {
     }
 
     /// Download/unpack all pinned packs (parallel) and return the ready recognizer. Blocking: call from a
-    /// blocking thread or a worker, never directly on an async runtime thread. Used by Live's worker and tests.
+    /// blocking thread or a worker, never directly on an async runtime thread. Used by tests.
     pub fn ensure_ready(&self, settings: &Settings) -> Result<Arc<dyn SpeechRecognizer>, AsrError> {
         if self.all_ready() {
             return Ok(self.install_engine());
@@ -235,6 +235,54 @@ impl AsrService {
         let files: Vec<(usize, ModelFile)> = packs::REQUIRED.iter().copied().enumerate().collect();
         prepare_files(&self.inner.ctx, &files, settings, control, None).map_err(PrepError::asr)?;
         Ok(self.install_engine())
+    }
+
+    /// Live captions' first-use preparation, on the shared progress/cancel/retry path: progress goes out as
+    /// `asr://prep` under `id`, the job is listed in `prep_jobs` (so the cancel command can reach it), and
+    /// cancelling keeps partial files for the next start. Blocking; called from Live's speech worker.
+    pub fn prepare_live(&self, handle: &AppHandle, id: &str, settings: &Settings) -> Result<Arc<dyn SpeechRecognizer>, AsrError> {
+        if self.all_ready() {
+            return Ok(self.install_engine());
+        }
+        let _guard = self.inner.preparing.lock().unwrap_or_else(|p| p.into_inner());
+        if self.all_ready() {
+            return Ok(self.install_engine());
+        }
+        let initial = self.inner.ctx.initial_done();
+        let control = Arc::new(PrepControl::new(initial, STALL_TIMEOUT));
+        self.inner.prep_jobs.lock().unwrap_or_else(|p| p.into_inner()).insert(id.to_string(), control.clone());
+        let files: Vec<(usize, ModelFile)> = packs::REQUIRED.iter().copied().enumerate().collect();
+        let lang = preferred_lang(None);
+        emit_prep(handle, id, lang, snapshot(&control).state, Some(snapshot(&control)), None);
+        let res = prepare_files(&self.inner.ctx, &files, settings, control.clone(), Some(&|snap| {
+            emit_prep(handle, id, lang, snap.state, Some(snap), None);
+        }));
+        self.inner.prep_jobs.lock().unwrap_or_else(|p| p.into_inner()).remove(id);
+        match res {
+            Ok(()) => {
+                let total = packs::REQUIRED_TOTAL_BYTES;
+                emit_prep(handle, id, lang, "ready", Some(PrepSnapshot { done: total, total, state: "ready" }), None);
+                Ok(self.install_engine())
+            }
+            Err(e) => {
+                let error = match &e {
+                    PrepError::Cancelled => None,
+                    PrepError::Stalled => Some(download_stalled_coded(STALL_TIMEOUT.as_secs())),
+                    PrepError::Failed(detail) => Some(download_failed_coded(detail)),
+                };
+                if let Some(error) = error {
+                    emit_prep(handle, id, lang, "error", Some(snapshot(&control)), Some(error));
+                }
+                Err(e.asr())
+            }
+        }
+    }
+
+    /// Cancels a Live preparation job by id, keeping partial files for retry.
+    pub fn cancel_live_prep(&self, id: &str) {
+        if let Some(control) = self.inner.prep_jobs.lock().unwrap_or_else(|p| p.into_inner()).remove(id) {
+            control.cancel.store(true, Ordering::SeqCst);
+        }
     }
 
     fn spawn_background(&self, app: Arc<App>, handle: AppHandle, settings: Settings, lang: &'static str) {
@@ -686,6 +734,7 @@ pub fn hotwords_for_root(root: &Path) -> Vec<String> {
 pub async fn collect_hotwords(app: &Arc<App>) -> Vec<String> {
     let root = app.library_root().await;
     tokio::task::spawn_blocking(move || hotwords_for_root(&root)).await.unwrap_or_default()
+
 }
 
 fn coded_detail(e: impl std::fmt::Display) -> String {

@@ -12,7 +12,7 @@
 use std::collections::VecDeque;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use plinth_asr::packs;
@@ -44,6 +44,8 @@ enum Msg {
 pub struct SpeechBridge {
     tx: Mutex<Option<mpsc::Sender<Msg>>>,
     playback_until: Mutex<Option<Instant>>,
+    app: Mutex<Option<Weak<App>>>,
+    prep_id: Mutex<Option<String>>,
 }
 
 impl Default for SpeechBridge {
@@ -54,7 +56,7 @@ impl Default for SpeechBridge {
 
 impl SpeechBridge {
     pub fn new() -> Self {
-        SpeechBridge { tx: Mutex::new(None), playback_until: Mutex::new(None) }
+        SpeechBridge { tx: Mutex::new(None), playback_until: Mutex::new(None), app: Mutex::new(None), prep_id: Mutex::new(None) }
     }
 
     /// Start the speech worker for one Live call. It prepares/downloads the pinned packs on first use; if that
@@ -66,17 +68,26 @@ impl SpeechBridge {
             let _ = (app, handle, gen, conversation_id, root);
             return;
         }
+        let prep_id = format!("live-speech-{gen}");
+        *self.prep_id.lock().unwrap_or_else(|p| p.into_inner()) = Some(prep_id.clone());
+        *self.app.lock().unwrap_or_else(|p| p.into_inner()) = Some(Arc::downgrade(app));
         let (tx, rx) = mpsc::channel();
         *self.tx.lock().unwrap_or_else(|p| p.into_inner()) = Some(tx);
         let (app, handle, cid) = (app.clone(), handle.clone(), conversation_id.to_string());
         let _ = std::thread::Builder::new().name("plinth-live-speech".into()).spawn(move || {
-            worker_main(app, handle, gen, cid, root, rx);
+            worker_main(app, handle, gen, cid, root, prep_id, rx);
         });
     }
 
-    /// Stop the worker and forget any playback estimate.
+    /// Stop the worker, cancel an in-flight first-use pack preparation (partial files stay for retry),
+    /// and forget any playback estimate.
     pub fn stop(&self) {
         *self.playback_until.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        if let Some(id) = self.prep_id.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            if let Some(app) = self.app.lock().unwrap_or_else(|p| p.into_inner()).take().and_then(|w| w.upgrade()) {
+                app.asr.cancel_live_prep(&id);
+            }
+        }
         if let Some(tx) = self.tx.lock().unwrap_or_else(|p| p.into_inner()).take() {
             let _ = tx.send(Msg::Stop);
         }
@@ -164,10 +175,11 @@ impl SpeechBridge {
     }
 }
 
-fn worker_main(app: Arc<App>, handle: AppHandle, gen: u64, conversation_id: String, root: PathBuf, rx: mpsc::Receiver<Msg>) {
+fn worker_main(app: Arc<App>, handle: AppHandle, gen: u64, conversation_id: String, root: PathBuf, prep_id: String, rx: mpsc::Receiver<Msg>) {
     let settings = app.settings();
-    let engine = match app.asr.ensure_ready(&settings) {
+    let engine = match app.asr.prepare_live(&handle, &prep_id, &settings) {
         Ok(e) => e,
+        Err(plinth_asr::AsrError::Cancelled) => return,
         Err(e) => {
             app.log(&handle, "warn", "live", format!("Live user captions are unavailable: {e}"));
             return;

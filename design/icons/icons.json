@@ -110,6 +110,11 @@
   "fillable": false
  },
  {
+  "name": "mic",
+  "group": "action",
+  "fillable": true
+ },
+ {
   "name": "file",
   "group": "action",
   "fillable": true
@@ -371,11 +376,6 @@
  },
  {
   "name": "trash",
-  "group": "action",
-  "fillable": true
- },
- {
-  "name": "mic",
   "group": "action",
   "fillable": true
  },

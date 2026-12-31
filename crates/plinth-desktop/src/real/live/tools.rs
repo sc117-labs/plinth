@@ -1184,7 +1184,7 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
     }
     // The agent bridge's own tools (agent_task, agent_status, agent_stop) live in live/agent.
     if super::agent::tool::is_agent_tool(&name) {
-        return super::agent::tool::handle_tool(app, handle, call_id, name, arguments).await;
+        return super::agent::tool::handle_tool(app, handle, gen, call_id, name, arguments).await;
     }
     let tool_confirm_gen = confirm_generation(&app);
     let (conversation_id, session_target) = {
@@ -1714,7 +1714,6 @@ pub fn handle_server_event(
 
 async fn handle_server_event_inner(app: Arc<App>, handle: AppHandle, gen: u64, event: Value) {
     let ty = event["type"].as_str().unwrap_or("").to_string();
-    app.live.speech.on_server_event(&event);
     if ty == "session.closed" && event["reason"] == "context_full" {
         // o5.5 FC has no sliding window: after roughly 10-15 minutes the 32768 context fills and the
         // server closes the session. Renew on the same engine with a short recap instead of dropping.
@@ -1729,6 +1728,13 @@ async fn handle_server_event_inner(app: Arc<App>, handle: AppHandle, gen: u64, e
     if app.live.renewing.load(Ordering::SeqCst) && matches!(ty.as_str(), "live.socket_closed" | "live.protocol_error") {
         return;
     }
+    // Interrupt stops the current reply: drop the remaining spoken chunks until the next user turn and never
+    // let them re-arm the speech/echo window or drive a typing-mode continuation.
+    if app.live.barge_suppress.load(Ordering::SeqCst) && matches!(ty.as_str(), "response.spoken.delta" | "response.spoken.end") {
+        app.live.typing_pending.store(false, Ordering::SeqCst);
+        return;
+    }
+    app.live.speech.on_server_event(&event);
     emit_live(&handle, event.clone());
     if let Some(text) = super::collect_reply(&app, gen, &event) {
         super::record_reply(&app, gen, &text).await;
@@ -1789,6 +1795,21 @@ async fn handle_server_event_inner(app: Arc<App>, handle: AppHandle, gen: u64, e
     }
     if ty == "session.closed" {
         emit_live(&handle, json!({ "type": "live.session_closed", "reason": event["reason"], "diagnostic": event["diagnostic"] }));
+    }
+    if matches!(ty.as_str(), "session.closed" | "live.socket_closed") {
+        // The backend session is gone for good: clear it so live_status cannot report it active and
+        // a page reload never offers to attach to a dead session. The engine stays separately stoppable.
+        let dead = {
+            let mut slot = app.live.session.lock().await;
+            if slot.as_ref().is_some_and(|s| s.generation == gen) {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        if let Some(s) = dead {
+            s.stop();
+        }
     }
 }
 

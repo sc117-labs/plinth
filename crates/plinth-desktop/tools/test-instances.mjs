@@ -37,11 +37,17 @@ const fakeEl = () => ({
   focus() {}, select() {}, matches: () => false, showPopover() {}, hidePopover() {},
 });
 const viewEl = { innerHTML: '', textContent: '', querySelector: () => null, querySelectorAll: () => [], contains: () => false, closest: () => null, focus() {} };
+const setupDlg = fakeEl();
+setupDlg.open = false;
+setupDlg.innerHTML = '';
+Object.defineProperty(setupDlg, 'textContent', { get: () => String(setupDlg.innerHTML).replace(/<[^>]*>/g, ' ').trim() });
+setupDlg.showModal = () => { setupDlg.open = true; };
+setupDlg.close = () => { setupDlg.open = false; };
 globalThis.document = {
   documentElement: { lang: 'en', style: { setProperty() {} } }, hidden: false, activeElement: null,
   addEventListener() {},
   querySelector: (s) => (s.startsWith('[data-view=') ? viewEl : fakeEl()),
-  querySelectorAll: () => [], createElement: () => fakeEl(), body: fakeEl(), getElementById: () => null,
+  querySelectorAll: () => [], createElement: () => fakeEl(), body: fakeEl(), getElementById: (id) => (id === 'dlg-setup' ? setupDlg : null),
 };
 globalThis.location = { hash: '#/instances' };
 globalThis.window.__TAURI__ = {
@@ -516,6 +522,53 @@ test('the migration note explains where a `default` instance came from', () => {
   setup({ migration: { created: true, alias: 'default', backup_dir: 'C:/lib/instances/backup-20261211', notes: [], reason: null, error: null } });
   const out = html();
   assert.ok(out.includes('C:/lib/instances/backup-20261211'), 'the folder the 0.1.x files were copied to');
+});
+
+test('new model setup offers a normal main file and the first shard of a split model, never companions', () => {
+  setup();
+  const engine = { id: 'llama_cpp', name: 'llama.cpp', installed: true };
+  S.engines = [engine];
+  S.library = [
+    { id: 'local/main@main', name: 'Main', engine: 'llama_cpp', files: [
+      { id: 'main/Q4', name: 'Model-Q4.gguf', kind: 'model' },
+      { id: 'main/mmproj', name: 'Vision.strata', kind: 'mmproj' },
+      { id: 'main/draft', name: 'Model-MTP.gguf', kind: 'draft' },
+      { id: 'main/ple', name: 'Model-PLE.gguf', kind: 'ple' },
+    ] },
+    { id: 'local/split@main', name: 'Split', engine: 'polystrata', files: [
+      { id: 'split/1', name: 'Split-00001-of-00002.gguf', kind: 'model' },
+      { id: 'split/2', name: 'Split-00002-of-00002.gguf', kind: 'model' },
+    ] },
+  ];
+  screen.actions['ins-new']();
+  const out = setupDlg.innerHTML;
+  assert.equal(setupDlg.open, true);
+  assert.match(out, /<select class="input" id="setup-model">/);
+  assert.ok(out.includes('Main · Model-Q4.gguf'), 'a normal main model file is offered');
+  assert.ok(out.includes('Split · Split-00001-of-00002.gguf'), 'the first shard represents its split model');
+  assert.ok(!out.includes('Split-00002-of-00002.gguf'), 'a later shard is never offered as its own model');
+  assert.ok(!out.includes('Vision.strata'), 'a vision companion is not a model');
+  assert.ok(!out.includes('Model-MTP.gguf'), 'a draft layer is not a model');
+  assert.ok(!out.includes('Model-PLE.gguf'), 'a PLE table is not a model');
+});
+
+test('a companion-only library shows the no-model guidance instead of a setup picker', () => {
+  setup();
+  S.engines = [{ id: 'llama_cpp', name: 'llama.cpp', installed: true }];
+  S.library = [{ id: 'local/companions@main', name: 'Companions', files: [
+    { id: 'c/mmproj', name: 'Vision.strata', kind: 'mmproj' },
+    { id: 'c/draft', name: 'Model-MTP.gguf', kind: 'draft' },
+    { id: 'c/ple', name: 'Model-PLE.gguf', kind: 'ple' },
+  ] }];
+  screen.actions['ins-new']();
+  const out = setupDlg.innerHTML;
+  assert.equal(setupDlg.open, true);
+  assert.ok(out.includes(t('instances.setup_no_model')), 'the empty-model guidance is shown');
+  assert.ok(!out.includes('id="setup-model"'), 'there is no model picker with only companions');
+  assert.ok(!out.includes('Vision.strata') && !out.includes('Model-MTP.gguf') && !out.includes('Model-PLE.gguf'));
+  assert.match(out, /data-action="ins-setup-go" data-to="choose-file"/);
+  screen.actions['ins-setup-go']({ dataset: { to: 'choose-file' } });
+  assert.equal(globalThis.location.hash, '#/models/find', 'choosing a model goes to Find, not the companion-only library');
 });
 
 test('running instances show their own launch pid, invalid or non-running pids hide, and refresh follows new rows', async () => {

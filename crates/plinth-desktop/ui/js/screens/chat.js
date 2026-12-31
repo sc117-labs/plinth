@@ -1626,6 +1626,7 @@ function overlayOpen() {
   return false;
 }
 export function onKey(e) {
+  if (pi.onKey(e)) return;
   if (tools.onKey(e)) return;
   if (snippets.onKey(e)) return;
   if (side.onKey(e)) return;

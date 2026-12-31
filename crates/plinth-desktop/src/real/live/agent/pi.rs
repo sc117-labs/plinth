@@ -276,7 +276,7 @@ impl PiDriver for LivePi {
             });
             let log: live_pi::Log = Arc::new(|line| eprintln!("pi (live agent): {line}"));
             let started = live_pi::send(&app, conversation, task, full, emit, log).await.map_err(plain)?;
-            Ok(PiTurn { conversation, request: started.request })
+            Ok(PiTurn { conversation, request: started.request, live_model: model.live })
         })
     }
 

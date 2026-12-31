@@ -689,6 +689,7 @@ pub fn quickstart(a: QuickstartArgs) -> Result<u8, Box<dyn std::error::Error>> {
     }
 
     step(2, format!("Downloading into {} (resumable, SHA-256 checked) ...", library.display()));
+    let _use_gate = plinth_runtime::library::gate::LibraryGate::shared(&library)?;
     let last_pct = std::sync::Mutex::new((String::new(), 101u64));
     let sink = Arc::new(FnSink(move |p: &TaskProgress| {
         let pct = if p.bytes_total > 0 { p.bytes_done * 100 / p.bytes_total } else { 0 };

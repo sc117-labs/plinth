@@ -42,6 +42,8 @@ pub struct Live {
     pub recent_user: std::sync::Mutex<VecDeque<String>>,
     /// True between a context_full close and the replacement session (socket-close noise is ignored).
     pub renewing: AtomicBool,
+    /// True after the user interrupted the current spoken reply; remaining spoken chunks are dropped until the next user turn.
+    pub barge_suppress: AtomicBool,
     /// The call started without a microphone (typing mode): units are sent only when a text or an upstream event needs the model.
     pub typing: AtomicBool,
     /// A typed turn was sent and the model has not answered yet; if a unit commits without speech or a tool call, a bounded
@@ -69,6 +71,7 @@ impl Live {
             recent_tools: std::sync::Mutex::new(VecDeque::new()),
             recent_user: std::sync::Mutex::new(VecDeque::new()),
             renewing: AtomicBool::new(false),
+            barge_suppress: AtomicBool::new(false),
             typing: AtomicBool::new(false),
             typing_pending: AtomicBool::new(false),
             typing_nudges: AtomicU8::new(0),
@@ -226,6 +229,7 @@ async fn stop_current(app: &Arc<App>, handle: Option<&AppHandle>, reason: &str, 
 
 async fn stop_owned_session_engine(app: &Arc<App>, handle: Option<&AppHandle>, reason: &str, notify: bool) -> bool {
     app.live.renewing.store(false, Ordering::SeqCst);
+    app.live.barge_suppress.store(false, Ordering::SeqCst);
     app.live.speech.stop();
     app.live.typing.store(false, Ordering::SeqCst);
     app.live.typing_pending.store(false, Ordering::SeqCst);
@@ -261,7 +265,30 @@ async fn stop_owned_session_engine(app: &Arc<App>, handle: Option<&AppHandle>, r
     {
         app.cross_test_gate("live_after_stopped_before_kill").await;
     }
-    if let Some(mut e) = engine_slot.take() {
+    // A running Pi task may be using the Live engine's chat endpoint. Ending the voice call keeps
+    // that engine until Pi finishes, then releases it if no new call has taken over the slot.
+    let keep_for_pi = reason == "stopped" && app.live.agent.has_live_model_run();
+    if keep_for_pi {
+        let engine_gen = engine_slot.as_ref().map(|e| e.generation);
+        let app2 = app.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                if !app2.live.agent.has_live_model_run() {
+                    break;
+                }
+            }
+            if app2.live.session.lock().await.is_some() {
+                return;
+            }
+            let mut slot = app2.live.engine.lock().await;
+            if slot.as_ref().map(|e| e.generation) == engine_gen {
+                if let Some(mut e) = slot.take() {
+                    e.kill_owned().await;
+                }
+            }
+        });
+    } else if let Some(mut e) = engine_slot.take() {
         e.kill_owned().await;
     }
     drop(engine_slot);
@@ -658,6 +685,7 @@ pub async fn start_with_options(
     // after this point increments live.gen, so every later stage sees it and exits without starting.
     app.live.speech.stop_and_wait(Duration::from_millis(900)).await;
     let gen = app.live.gen.fetch_add(1, Ordering::SeqCst) + 1;
+    app.live.barge_suppress.store(false, Ordering::SeqCst);
     flush_reply(app).await;
     stop_owned_session_engine(app, Some(handle), "session_replaced", false).await;
     if app.live.gen.load(Ordering::SeqCst) != gen {
@@ -1006,8 +1034,19 @@ pub async fn append_audio_with_speaking(app: &Arc<App>, audio_b64: &str, frame_b
         if s.closed.load(Ordering::SeqCst) {
             return Err(coded("live_no_session", "session is closed"));
         }
-        // user speech for the voice confirmation guard (nothing of the audio is kept)
-        app.live.voice.note_unit(&audio);
+        // User speech for the voice confirmation guard (nothing of the audio is kept). When the page
+        // says the model's playback is active, or the server-side playback estimate still has a short
+        // tail, TTS echo is never counted as the user; a quiet sample clears any disarmed state.
+        let gated = model_speaking || app.live.speech.is_audible();
+        if gated {
+            app.live.voice.note_level(0.0);
+        } else {
+            let level = vconfirm::rms_of(&audio);
+            if level > vconfirm::SPEECH_RMS {
+                app.live.barge_suppress.store(false, Ordering::SeqCst);
+            }
+            app.live.voice.note_unit(&audio);
+        }
         input_id = s.next_input_id();
         let mut input = json!({ "input_id": input_id, "audio_base64": audio_b64 });
         if let Some(f) = frame {
@@ -1078,6 +1117,7 @@ pub async fn send_text(app: &Arc<App>, text: &str, frame_b64: Option<&str>, typi
     app.live.typing.store(typing, Ordering::SeqCst);
     app.live.typing_pending.store(typing, Ordering::SeqCst);
     app.live.typing_nudges.store(0, Ordering::SeqCst);
+    app.live.barge_suppress.store(false, Ordering::SeqCst);
     // The user's typed yes/no answers the newest open card exactly like speech (the card still must have appeared first).
     app.live.voice.note_text();
     let session = app.live.session.lock().await;
@@ -1115,9 +1155,11 @@ pub async fn send_text(app: &Arc<App>, text: &str, frame_b64: Option<&str>, typi
 /// newer card of its kind, at call end, or at its own timeout. The engine is not stopped by barge-in.
 pub async fn barge_in(app: &Arc<App>, handle: &AppHandle) -> Value {
     app.live.speech.on_barge_in();
+    app.live.barge_suppress.store(true, Ordering::SeqCst);
+    app.live.typing_pending.store(false, Ordering::SeqCst);
+    app.live.typing_nudges.store(0, Ordering::SeqCst);
     flush_reply(app).await;
     emit(handle, json!({ "type": "live.barge_in", "expired": [] }));
-    let _ = app;
     json!({ "ok": true, "expired": [] })
 }
 

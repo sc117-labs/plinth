@@ -65,6 +65,7 @@ pub fn run(cmd: CacheCommand) -> Res<u8> {
 
 fn scan(args: PlanArgs) -> Res<u8> {
     let library = crate::defaults::library(&args.library)?;
+    let _use_gate = plinth_runtime::library::gate::LibraryGate::shared(&library)?;
     let plan = cache::scan(&library, args.keep as usize);
     if out::json() {
         out::print_json(plan_json(&plan))?;
@@ -76,6 +77,7 @@ fn scan(args: PlanArgs) -> Res<u8> {
 
 fn clean(args: CleanArgs) -> Res<u8> {
     let library = crate::defaults::library(&args.plan.library)?;
+    let _use_gate = plinth_runtime::library::gate::LibraryGate::shared(&library)?;
     let outcome = match cache::clean(&library, args.plan.keep as usize, args.confirm) {
         Ok(o) => o,
         Err(Refusal::NeedsConfirm) => {

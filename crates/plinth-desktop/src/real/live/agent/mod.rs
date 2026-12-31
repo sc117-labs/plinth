@@ -77,6 +77,17 @@ impl Sink for TauriSink {
             super::conversation::resolve_confirm(&app, conversation, tool, status);
         }
     }
+    fn record_confirm(&self, conversation: &str, card_id: &str, text: &str, tool: &str, status: &str, code: &str, params: Value) {
+        if let Some(app) = self.app.upgrade() {
+            super::conversation::append_confirm_coded(&app, conversation, card_id, text, tool, code, params);
+        }
+    }
+    fn resolve_confirm_record(&self, conversation: &str, card_id: &str, tool: &str, status: &str) {
+        let _ = tool;
+        if let Some(app) = self.app.upgrade() {
+            super::conversation::resolve_confirm(&app, conversation, card_id, status);
+        }
+    }
 }
 
 /// Connects the hub to Tauri and the Live session on first use. Idempotent.

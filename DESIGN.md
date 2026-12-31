@@ -239,6 +239,9 @@ The code block is the one exception to every rule here that keeps colour for the
 - Home: outline streak pill (left) · centred greeting · 40pt basalt avatar circle with lowercase initials (right).
 - List/stats: a single pebble pill at top-right (search or range picker); the display title sits below it, never inside a bar.
 
+### Scrollbars
+- One shared scrollbar style in both directions and themes: transparent track, rounded pill thumb tinted from the text colour at 26% (44% hover, 60% active), 12pt wide with a 3pt inset.
+
 ## 5. Layout Principles
 
 ### Spacing System

@@ -68,7 +68,6 @@ fn concurrent_rotation_and_rollback() {
         let writer = editor(&dir);
         let mut settings = writer.load().unwrap();
         assert_eq!(settings.remote.management_key.as_deref(), Some(ORIGINAL));
-        fs::remove_dir(dir.join("settings.json.tmp")).unwrap();
         settings.remote.set_management_key(WINNER).unwrap();
         writer.save(&settings).unwrap();
         return;
@@ -83,7 +82,6 @@ fn concurrent_rotation_and_rollback() {
     let mut snapshot = stale.load().unwrap();
     let mut failed = initial.clone();
     failed.remote.set_management_key(FAILED).unwrap();
-    fs::create_dir(dir.path().join("settings.json.tmp")).unwrap();
     // Start the child only once the parent has written the tentative credential.
     let root = dir.path().to_owned();
     let child = std::thread::spawn(move || {
@@ -103,6 +101,7 @@ fn concurrent_rotation_and_rollback() {
             .status()
             .unwrap()
     });
+    fail_next_settings_write();
     assert!(writer.save(&failed).is_err());
     assert!(child.join().unwrap().success());
     snapshot.language = "en".into();

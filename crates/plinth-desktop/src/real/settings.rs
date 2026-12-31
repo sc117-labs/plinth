@@ -36,9 +36,17 @@ pub fn ui_defaults() -> Value {
 }
 
 pub fn load_ui(path: &std::path::Path) -> Value {
+    match std::fs::read(path) {
+        Ok(bytes) => load_ui_from_bytes(&bytes),
+        Err(_) => load_ui_from_bytes(&[]),
+    }
+}
+
+/// The preference object for bytes read from disk (defaults overlaid with the saved object).
+pub(crate) fn load_ui_from_bytes(bytes: &[u8]) -> Value {
     let mut base = ui_defaults();
-    if let Ok(s) = std::fs::read_to_string(path) {
-        if let Ok(Value::Object(saved)) = serde_json::from_str::<Value>(&s) {
+    if !bytes.is_empty() {
+        if let Ok(Value::Object(saved)) = serde_json::from_slice::<Value>(bytes) {
             for (k, v) in saved {
                 base[k] = v;
             }
@@ -440,9 +448,10 @@ pub async fn set(app: &Arc<App>, patch: Value) -> Result<Value, String> {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
                 Err(e) => return Err(err(Code::SettingsNotSaved, &[("detail", json!(e.to_string()))])),
             };
-            if let Err(e) = app.write_ui(&next) {
-                return Err(err(Code::SettingsNotSaved, &[("detail", json!(e.to_string()))]));
-            }
+            next = match app.write_ui(&next) {
+                Ok(merged) => merged,
+                Err(e) => return Err(err(Code::SettingsNotSaved, &[("detail", json!(e.to_string()))])),
+            };
             Some((g, next, before))
         };
         if let Err(e) = app.store.save(&s) {
@@ -1026,5 +1035,36 @@ mod tests {
             assert!(!refused.contains(synthetic), "a key-like field's value is never echoed: {refused}");
             assert_eq!(get(&app).await["external_services"], saved["external_services"], "a refused patch keeps the earlier registrations");
         }
+    }
+
+    /// A CLI write to desktop-ui.json (engine scan list or clearing a removed model) happens while
+    /// the desktop app is open. The desktop's next preference save must keep that external change
+    /// instead of overwriting the file with its older in-memory snapshot.
+    #[tokio::test]
+    async fn a_cli_desktop_ui_change_survives_a_desktop_save() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let app = Arc::new(App::for_test(d.path()));
+        app.settings.lock().unwrap().active_library = Some(d.path().join("lib"));
+        let model = json!({ "repo": "local/A", "file": "a.gguf", "engine": "llama_cpp" });
+        set(&app, json!({ "current_model": model })).await.expect("selection saves");
+        let scan = d.path().join("engines-added-by-cli");
+        std::fs::create_dir_all(&scan).unwrap();
+        let (dirs, added) = plinth_runtime::settings::add_engine_scan_dir(d.path(), &scan).unwrap();
+        assert!(added && dirs == vec![scan.clone()]);
+
+        let saved = set(&app, json!({ "theme": "dark" })).await.expect("theme saves");
+        assert_eq!(saved["theme"], "dark");
+        assert_eq!(saved["engine_scan"], json!([scan.display().to_string()]), "the CLI's engine folder survives: {saved}");
+        assert_eq!(saved["current_model"], model);
+
+        let cleared = plinth_runtime::settings::clear_model_references(d.path(), "local/A").unwrap();
+        assert!(!cleared.is_empty());
+        let saved = set(&app, json!({ "update_mode": "remind" })).await.expect("update mode saves");
+        assert!(saved.get("current_model").is_none(), "the CLI removal clearing survives: {saved}");
+        assert_eq!(saved["engine_scan"], json!([scan.display().to_string()]));
+        let stored = stored_ui(&app);
+        assert!(stored.get("current_model").is_none(), "{stored}");
+        assert_eq!(stored["engine_scan"], json!([scan.display().to_string()]));
     }
 }

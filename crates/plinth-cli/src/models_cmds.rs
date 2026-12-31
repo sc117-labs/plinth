@@ -79,6 +79,7 @@ pub struct ServeArgs {
 /// `allow` starts it.
 pub fn serve(args: ServeArgs) -> Res<u8> {
     let lib = args.lib.library()?;
+    let _use_gate = plinth_runtime::library::gate::LibraryGate::shared(lib.root())?;
     let listen = crate::defaults::listen(args.listen);
     let security = crate::remote::resolve(&args.remote, listen)?;
     crate::remote::print_exemption_warning(security.remote, security.lan_require_key, security.loopback_exempt);
@@ -420,6 +421,7 @@ pub fn models(cmd: ModelsCommand) -> Res<u8> {
             Ok(exit::OK)
         }
         ModelsCommand::AutoLoad { lib, model, policy } => {
+            let _use_gate = lib.shared_gate()?;
             let lib = lib.library()?;
             let p = match policy.as_str() {
                 "allow" => AutoLoadPolicy::Allow,
@@ -435,6 +437,7 @@ pub fn models(cmd: ModelsCommand) -> Res<u8> {
             Ok(exit::OK)
         }
         ModelsCommand::Vision { lib, model, choice } => {
+            let _use_gate = lib.shared_gate()?;
             let lib = lib.library()?;
             let s = match choice.as_str() {
                 "auto" => MmprojSetting::Auto,
@@ -469,7 +472,10 @@ pub fn models(cmd: ModelsCommand) -> Res<u8> {
         ModelsCommand::Profile { command } => profile(command),
         ModelsCommand::Fit { lib, model, profile, context, engine } => fit_cmd(lib, &model, profile.as_deref(), context, engine.as_deref()),
         ModelsCommand::MtpCheck { lib, model, hash } => mtp_check(lib, model.as_deref(), hash),
-        ModelsCommand::MtpUpgrade { lib, model, in_place, yes } => mtp_upgrade(lib, &model, in_place, yes),
+        ModelsCommand::MtpUpgrade { lib, model, in_place, yes } => {
+            let _use_gate = lib.shared_gate()?;
+            mtp_upgrade(lib, &model, in_place, yes)
+        }
     }
 }
 
@@ -630,6 +636,7 @@ fn profile(cmd: ProfileCommand) -> Res<u8> {
             default,
             merge,
         } => {
+            let _use_gate = lib.shared_gate()?;
             let lib = lib.library()?;
             let store = ModelStore::new(&lib);
             let engine_choice: Option<EngineId> = engine.as_deref().map(parse_word).transpose()?;
@@ -719,6 +726,7 @@ fn profile(cmd: ProfileCommand) -> Res<u8> {
             Ok(exit::OK)
         }
         ProfileCommand::Delete { lib, model, name } => {
+            let _use_gate = lib.shared_gate()?;
             ModelStore::new(&lib.library()?).delete_profile(&model, &name).map_err(err)?;
             if out::json() {
                 out::print_json(json!({ "model": model, "deleted": name }))?;
@@ -728,6 +736,7 @@ fn profile(cmd: ProfileCommand) -> Res<u8> {
             Ok(exit::OK)
         }
         ProfileCommand::Default { lib, model, name } => {
+            let _use_gate = lib.shared_gate()?;
             let n = if name == "none" { None } else { Some(name.as_str()) };
             ModelStore::new(&lib.library()?).set_default_profile(&model, n).map_err(err)?;
             if out::json() {

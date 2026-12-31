@@ -88,6 +88,8 @@
 .live-confirms > div { display: contents; }
 .live-confirms:not(:has(.card)) { display: none; }
 .live-confirm-card { border: var(--layout-outline-w) solid var(--color-ink); gap: var(--space-10); color: var(--color-text); }
+/* The card is focused for screen readers and already has a dark frame; its buttons keep their own focus rings. */
+.live-confirm-card:focus, .live-confirm-card:focus-visible { outline: none; }
 .live-confirm-card header { justify-content: flex-start; flex-wrap: nowrap; align-items: center; }
 .live-confirm-card header > .badge { flex: none; }
 .live-confirm-card header .t-card-title { flex: 0 1 auto; min-width: 0; overflow-wrap: anywhere; }
@@ -138,6 +140,7 @@
 @media (max-height: 760px) { .live-room:has(.live-agent-task) .live-center { visibility: hidden; } }
 /* With the run and a card both on a short window, half a status line would show between them. */
 @media (max-height: 760px) { .live-room:has(.live-agent-run):has(.live-confirm-card) .live-stage-status { display: none; } }
+.live-agent-access-row { display: flex; align-items: center; }
 .live-agents { display: grid; gap: var(--space-8); list-style: none; margin: 0; padding: 0; }
 .live-agent-row { display: grid; gap: var(--space-4); padding: var(--space-10) var(--space-12); border-radius: var(--radius-day-box); border: var(--layout-hairline) solid var(--color-hairline); min-width: 0; }
 .live-agent-failed { overflow-wrap: anywhere; }
@@ -147,8 +150,6 @@
 .live-room .live-deploy-card :focus-visible { outline-color: var(--color-ink); }
 
 .live-dock { display: grid; gap: var(--space-8); justify-items: center; flex: none; }
-.live-mic-off { margin: 0; max-width: 46ch; padding: var(--space-4) var(--space-12); border: var(--layout-hairline) solid var(--color-on-slab-hair); border-radius: var(--radius-full); background: var(--color-on-slab-hover); color: var(--color-on-slab-meta); font: var(--type-meta); text-align: center; text-wrap: balance; }
-.live-mic-off[hidden] { display: none; }
 .live-type { display: flex; align-items: center; gap: var(--space-8); width: min(100%, 40rem); }
 .live-type[hidden] { display: none; }
 .live-type-input { flex: 1 1 auto; min-width: 0; height: var(--layout-control-h-sm); padding: 0 var(--space-14); border: var(--layout-hairline) solid var(--color-on-slab-hair); border-radius: var(--radius-full); background: var(--color-on-slab-hover); color: var(--color-on-slab); font: var(--type-body); }

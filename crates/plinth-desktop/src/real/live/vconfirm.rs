@@ -103,10 +103,17 @@ impl VoiceState {
         g.cards.last().map(|(id, base)| (id.clone(), seq > *base))
     }
 
-    /// A card was answered by voice: the speech that did it is used up.
+    /// A card was answered by voice: the speech that did it is used up for every card already on
+    /// screen, including older ones still waiting behind the newest card.
     pub fn answered_by_voice(&self) {
         let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         g.disarmed = true;
+        let seq = g.seq;
+        for (_, base) in &mut g.cards {
+            if *base < seq {
+                *base = seq;
+            }
+        }
     }
 }
 
