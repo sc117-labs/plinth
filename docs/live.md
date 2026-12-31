@@ -75,8 +75,9 @@ unchanged (single `llama-omni-server` child, same argv, env and health checks).
   3942 MiB for Q8_0 companions or 5471 MiB for F16 (cap default 16384 MiB). If the raw budget
   is below 2400 MiB, start is refused with a readable error and no child is spawned. A manual
   `max_vram_mib` skips reading free VRAM and is recorded as `source=cli`; the budget is logged.
-  Only GPU0 is used (`CUDA_VISIBLE_DEVICES=0` + `CUDA_DEVICE_ORDER=PCI_BUS_ID`), never GPU1 or
-  other cards, so the card `nvidia-smi --id=0` measured is the card CUDA runs on.
+  Only one card is used (`CUDA_VISIBLE_DEVICES=0` by default, or an explicit non-empty process
+  `CUDA_VISIBLE_DEVICES` override, plus `CUDA_DEVICE_ORDER=PCI_BUS_ID`), never a second card; the
+  free-memory probe reads the same selected card.
 - PolyStrata starts first with `--serve --kv q8_0 --max-vram-mib <budget> --max-context 32768 --threads 8
   --ram-experts-mib 4096` and `STRATA_HYBRID_PORT`. `q8_0` KV was measured at 10,714 B/token (256K context
   kept recall and tool calls; p95 434 ms vs 428 ms for fp16). Readiness waits for `listening on` in its
