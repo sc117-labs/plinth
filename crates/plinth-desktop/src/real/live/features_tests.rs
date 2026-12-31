@@ -478,7 +478,7 @@ async fn conversation_start_recap_append_renew_and_live_started_id() {
     let started_ev = seen.iter().find(|e| e["type"] == "live.started").expect("live.started");
     assert_eq!(started_ev["conversation_id"], "conv-old");
     let temp = { app.live.engine.lock().await.as_ref().unwrap().temp_dir.clone() };
-    let ws_init: Value = serde_json::from_str(&std::fs::read_to_string(temp.join("fake_ws_init")).unwrap()).unwrap();
+    let ws_init = read_fake_ws_init(&temp).await;
     let segs = ws_init["payload"]["system"]["segments"].as_array().unwrap();
     assert_eq!(segs.len(), 3, "recap segment is seeded into session.init");
     let seeded = segs[2]["text"].as_str().unwrap();
@@ -496,7 +496,7 @@ async fn conversation_start_recap_append_renew_and_live_started_id() {
     let renewed = wait_events_until(&events, Duration::from_secs(10), |evs| evs.iter().any(|e| e["type"] == "live.context_renewed")).await;
     let cre = renewed.iter().find(|e| e["type"] == "live.context_renewed").expect("context renewed");
     assert!(cre["summary"].as_str().unwrap().contains("已部署 Gemma 四 E二 B it"), "{cre}");
-    let ws_init2: Value = serde_json::from_str(&std::fs::read_to_string(temp.join("fake_ws_init")).unwrap()).unwrap();
+    let ws_init2 = read_fake_ws_init(&temp).await;
     let seeded2 = ws_init2["payload"]["system"]["segments"][2]["text"].as_str().unwrap();
     assert!(seeded2.contains("已部署 Gemma 四 E二 B it"));
     assert!(seeded2.chars().count() <= 2500);
@@ -511,6 +511,18 @@ async fn conversation_start_recap_append_renew_and_live_started_id() {
     assert_ne!(new_id, "conv-old");
     assert!(conversation::conversations_dir(&app).join(format!("{new_id}.json")).is_file());
     stop(&app, &handle).await;
+}
+
+async fn read_fake_ws_init(temp: &std::path::Path) -> Value {
+    let path = temp.join("fake_ws_init");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            if let Ok(v) = serde_json::from_str::<Value>(&text) { return v; }
+        }
+        assert!(tokio::time::Instant::now() < deadline, "fake websocket session.init was not written");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
 }
 
 fn deploy_model_fixture() -> Vec<u8> {
@@ -689,7 +701,7 @@ async fn deploy_confirm_failure_is_emitted_recorded_and_call_back_gets_recap() {
     }), Some("conv-deploy"), false).await.expect("call back after failed deploy");
     assert_eq!(started["session"]["conversation_id"], "conv-deploy");
     let temp = { app.live.engine.lock().await.as_ref().unwrap().temp_dir.clone() };
-    let ws_init: Value = serde_json::from_str(&std::fs::read_to_string(temp.join("fake_ws_init")).unwrap()).unwrap();
+    let ws_init = read_fake_ws_init(&temp).await;
     let recap = ws_init["payload"]["system"]["segments"][2]["text"].as_str().unwrap();
     assert!(recap.contains("部署情况"), "{recap}");
     assert!(recap.contains("Gemma 4 E2B it") && recap.contains("失败") && recap.contains("8192") && recap.contains("balanced"), "{recap}");
@@ -737,7 +749,7 @@ async fn pilot_call_back_conflicts_with_running_model_unless_stop_instance_is_tr
     assert_eq!(started["session"]["conversation_id"], "conv-call-back");
     assert_eq!(app.instance.lock().unwrap().state, "stopped", "explicit stop_instance stopped the deployed model");
     let temp = { app.live.engine.lock().await.as_ref().unwrap().temp_dir.clone() };
-    let ws_init: Value = serde_json::from_str(&std::fs::read_to_string(temp.join("fake_ws_init")).unwrap()).unwrap();
+    let ws_init = read_fake_ws_init(&temp).await;
     let recap = ws_init["payload"]["system"]["segments"][2]["text"].as_str().unwrap();
     assert!(recap.contains("Gemma 4 E2B it") && recap.contains("8192") && recap.contains("balanced"), "{recap}");
     stop(&app, &handle).await;
