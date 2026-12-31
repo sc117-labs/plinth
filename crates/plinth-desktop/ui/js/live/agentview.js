@@ -1,31 +1,31 @@
 // What the agent bridge puts on the Live screen: the two click cards, the run panel and the settings list.
 // Everything an agent writes (title, detail, plan, reply, error) is untrusted and only ever escaped text.
 import { $, esc, ico, applyVars } from '../util.js';
-import { t, raw, msgText, parseCoded, getLang } from '../i18n.js';
+import { t, raw, hasKey, msgText, parseCoded, fmtBytes } from '../i18n.js';
+import { infoButton } from './info.js';
 
 export const TERMINAL = ['done', 'failed', 'stopped'];
 
-/** The fixed activity sentences of the bridge (Chinese only), so other languages can say the same. */
-const LINES = [
-  ['\u6b63\u5728\u4fee\u6539\u6587\u4ef6', 'live.agent_line_edit'],
-  ['\u6b63\u5728\u8fd0\u884c\u547d\u4ee4', 'live.agent_line_execute'],
-  ['\u6b63\u5728\u67e5\u770b\u6587\u4ef6', 'live.agent_line_read'],
-  ['\u6b63\u5728\u67e5\u7f51\u7edc\u8d44\u6599', 'live.agent_line_fetch'],
-  ['\u4efb\u52a1\u5df2\u53d1\u9001\uff0c\u5b83\u6b63\u5728\u5904\u7406', 'live.agent_line_sent'],
-  ['\u4efb\u52a1\u5df2\u53d1\u9001\uff0cPi \u6b63\u5728\u5904\u7406', 'live.agent_line_sent'],
-  ['\u6b63\u5728\u5904\u7406', 'live.agent_line_working'],
-  ['\u7ee7\u7eed\u5904\u7406', 'live.agent_line_working'],
-  ['\u5b83\u7684\u6743\u9650\u6a21\u5f0f\u88ab\u6539\u52a8', 'live.agent_line_mode_reset'],
-  ['\u6b63\u5728\u8054\u7cfb ', 'live.agent_line_connecting'],
-  ['\u6b63\u5728\u505c\u6b62', 'live.agent_line_stopping'],
-];
+/** The status line in the user's language, from the code the backend sends next to its Chinese line. */
+const LINE_KEYS = {
+  connecting: 'live.agent_line_connecting',
+  sent: 'live.agent_line_sent',
+  edit: 'live.agent_line_edit',
+  execute: 'live.agent_line_execute',
+  read: 'live.agent_line_read',
+  fetch: 'live.agent_line_fetch',
+  working: 'live.agent_line_working',
+  waiting_approval: 'live.agent_line_waiting',
+  mode_restored: 'live.agent_line_mode_reset',
+  mode_failed: 'live.agent_line_mode_failed',
+  no_full_access: 'live.agent_line_no_full',
+  stopping: 'live.agent_line_stopping',
+};
 
 function lineText(run) {
-  const line = String(run.line || '');
-  if (!line || TERMINAL.includes(run.state)) return '';
-  if (getLang() === 'zh-CN') return line;
-  const found = LINES.find(([zh]) => line.startsWith(zh));
-  return found ? t(found[1]) : '';
+  if (TERMINAL.includes(run.state)) return '';
+  const key = LINE_KEYS[run.line_code];
+  return key && hasKey(key) ? t(key, { name: run.agent?.name || '' }) : '';
 }
 
 export function stateText(state) {
@@ -37,7 +37,7 @@ export function stateText(state) {
   return String(state || '');
 }
 
-function actionText(action) {
+export function actionText(action) {
   if (action === 'edit') return t('live.agent_action_edit');
   if (action === 'execute') return t('live.agent_action_execute');
   if (action === 'read') return t('live.agent_action_read');
@@ -49,17 +49,19 @@ function cardHtml(card, draft) {
   const id = esc(card.id);
   const name = card.agent?.name || card.agent?.id || '';
   const badge = `<span class="badge sand plain">${esc(t('live.confirm_needed'))}</span>`;
+  const minutes = Math.max(1, Math.round((Number(card.timeout_s) || 600) / 60));
   if (card.kind === 'agent_task') {
-    return `<header>${badge}<h2 class="t-card-title">${esc(t('live.agent_task_title', { name }))}</h2></header>
+    const where = card.cloud
+      ? [{ icon: 'globe', text: t('live.agent_cloud_info_sent', { name }) }, { icon: 'eye', text: t('live.agent_cloud_info_read') }]
+      : [{ icon: 'lock', text: t('live.agent_local_info_here', { name }) }, { icon: 'check', text: t('live.agent_local_info_ask') }];
+    return `<header>${badge}<h2 class="t-card-title">${esc(t('live.agent_task_title', { name }))}</h2>${infoButton(where)}</header>
       <p class="t-meta live-agent-path">${esc(t('live.agent_folder_in', { folder: card.folder || '' }))}</p>
-      ${card.cloud
-        ? `<p class="live-agent-cloud">${esc(t('live.agent_cloud', { name }))}</p>`
-        : `<p class="live-agent-cloud">${esc(t('live.agent_local', { name }))}</p>`}
+      <p class="live-agent-cloud">${ico(card.cloud ? 'globe' : 'lock', true)}<span>${esc(t(card.cloud ? 'live.agent_cloud_short' : 'live.agent_local_short', { name }))}</span></p>
       <div class="field">
         <label for="live-task-${id}">${esc(t('live.agent_task_label'))}</label>
         <textarea class="input live-agent-task" id="live-task-${id}" rows="3" maxlength="2000" data-agent-draft="${id}">${esc(draft ?? card.task ?? '')}</textarea>
       </div>
-      <p class="t-meta">${esc(t('live.agent_speak_or_click'))}</p>
+      <p class="t-meta live-hint">${ico('mic', true)}<span>${esc(t('live.agent_speak_or_click'))}</span></p>
       <div class="live-confirm-actions">
         <button type="button" class="btn btn-ghost sm" data-action="live-confirm-decline" data-id="${id}">${esc(t('common.cancel'))}</button>
         <button type="button" class="btn btn-primary sm" data-action="live-agent-send" data-id="${id}">${esc(t('live.agent_send'))}</button>
@@ -68,8 +70,7 @@ function cardHtml(card, draft) {
   return `<header>${badge}<h2 class="t-card-title">${esc(t('live.agent_perm_title', { name, action: actionText(card.action) }))}</h2></header>
     <p class="t-item live-agent-plain">${esc(card.title || '')}</p>
     <pre class="live-agent-detail mono" tabindex="0" aria-label="${esc(t('live.agent_detail'))}">${esc(String(card.detail || '').slice(0, 4000))}</pre>
-    <p class="t-meta">${esc(t(!card.can_allow ? 'live.agent_perm_only_reject' : card.agent?.id === 'pi' ? 'live.agent_perm_note_pi' : 'live.agent_perm_note'))}</p>
-    ${card.can_allow ? `<p class="t-meta">${esc(t('live.agent_perm_speak'))}</p>` : ''}
+    <p class="t-meta live-hint">${ico('mic', true)}<span>${esc(t(card.can_allow ? 'live.agent_perm_speak' : 'live.agent_perm_only_reject'))}</span>${infoButton([{ icon: 'check', text: t('live.agent_perm_once') }, { icon: 'clock', text: t('live.agent_perm_wait', { minutes }) }])}</p>
     <div class="live-confirm-actions">
       <button type="button" class="btn ${card.can_allow ? 'btn-ghost' : 'btn-primary'} sm" data-action="live-confirm-decline" data-id="${id}">${esc(t('live.agent_reject'))}</button>
       ${card.can_allow ? `<button type="button" class="btn btn-primary sm" data-action="live-confirm-yes" data-id="${id}">${esc(t('live.agent_allow_once'))}</button>` : ''}
@@ -124,7 +125,7 @@ export function runHtml(run) {
   const reply = !live && run.reply
     ? `<div class="live-agent-reply-box"><p class="t-meta">${esc(t('live.agent_reply', { name }))}</p><div class="live-agent-reply" tabindex="0">${esc(run.reply)}</div></div>` : '';
   const error = run.state === 'failed'
-    ? `<p class="t-meta">${esc(t('live.agent_failed_next'))}</p>${run.error ? `<details><summary>${esc(t('live.agent_error_detail'))}</summary><p class="t-meta live-agent-plain">${esc(run.error)}</p></details>` : ''}` : '';
+    ? `<p class="t-meta">${esc(t('live.agent_failed_next'))}</p>${run.error ? infoButton([{ icon: 'terminal', text: String(run.error).slice(0, 400) }], 'live.agent_error_detail') : ''}` : '';
   return `<article class="card live-agent-run" data-state="${esc(run.state)}" data-run="${esc(run.run_id)}">
     <header><span class="t-item">${esc(name)}</span><span class="chip sm">${esc(stateText(run.state))}</span>${run.access === 'full' ? `<span class="chip sm">${esc(t('live.agent_run_full'))}</span>` : ''}<span class="t-meta" data-agent-elapsed></span></header>
     <p class="t-meta live-agent-path">${esc(t('live.agent_folder_in', { folder: run.folder || '' }))}</p>
@@ -169,7 +170,7 @@ function agentRowHtml(agent, progress) {
       <div class="bar" data-p="0" role="progressbar" aria-label="${esc(step)}" aria-valuemin="0" aria-valuemax="100"><i></i></div></div>
       ${progress.step !== 'verify' && progress.task_id ? `<div class="chips"><button type="button" class="btn btn-ghost sm" data-action="live-agent-cancel" data-id="${esc(agent.id)}">${esc(t('common.cancel'))}</button></div>` : ''}`;
   } else if (canConnect(agent)) {
-    const size = agent.id === 'claude' ? t('live.agent_claude_size') : agent.id === 'pi' ? t('live.agent_pi_size') : '';
+    const size = agent.download_bytes ? t('live.agent_download_size', { size: fmtBytes(agent.download_bytes) }) : '';
     action = `${size ? `<p class="t-meta">${esc(size)}</p>` : ''}
       <div class="chips"><button type="button" class="btn btn-outline sm" data-action="live-agent-connect" data-id="${esc(agent.id)}">${esc(t('live.agent_connect'))}</button></div>`;
   }
@@ -180,8 +181,10 @@ function agentRowHtml(agent, progress) {
 
 export function agentSettingsHtml() {
   return `<section class="live-sheet-section" id="live-agents-section" aria-labelledby="live-agents-t">
-    <h3 class="t-item" id="live-agents-t">${esc(t('live.agent_section'))}</h3>
-    <p class="t-meta">${esc(t('live.agent_section_note'))}</p>
+    <div class="live-label-row"><h3 class="t-item" id="live-agents-t">${esc(t('live.agent_section'))}</h3>${infoButton([
+      { icon: 'send', text: t('live.agent_info_hand') },
+      { icon: 'mic', text: t('live.agent_info_voice') },
+    ])}</div>
     <div class="field">
       <label class="switch"><input type="checkbox" id="live-agent-access" data-live-agent-access aria-describedby="live-agent-access-note"><span class="track"></span><span>${esc(t('live.agent_access'))}</span></label>
       <p class="t-meta" id="live-agent-access-note">${esc(t('live.agent_access_note'))}</p>

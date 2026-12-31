@@ -1,0 +1,56 @@
+// A round info button next to the thing it explains. It opens a small card with one short line per point, each with its
+// own icon. Never a fold, never a bare link. The card closes on a second press, on Esc and on a press anywhere else.
+import { esc, ico } from '../util.js';
+import { ta } from '../i18n.js';
+
+let counter = 0;
+
+/**
+ * @param {Array<{icon?: string, text: string}>} points texts already translated; the caller keeps each to one short line
+ * @param {string} [label] translation key of the button's tooltip and name
+ */
+export function infoButton(points, label = 'live.info') {
+  const id = `live-info-${++counter}`;
+  const rows = points.filter((p) => p && p.text).map((p) => `<li>${ico(p.icon || 'info', true)}<span>${esc(p.text)}</span></li>`).join('');
+  return `<span class="live-info">
+    <button type="button" class="live-info-btn" data-action="live-info" aria-expanded="false" aria-controls="${id}" aria-label="${ta(label)}" title="${ta(label)}">${ico('info', true)}</button>
+    <ul class="live-info-card" id="${id}" role="group" hidden>${rows}</ul>
+  </span>`;
+}
+
+/** Opens or closes the card of this button; every other card closes. */
+export function toggleInfo(btn) {
+  const card = btn.closest('.live-info')?.querySelector('.live-info-card');
+  if (!card) return;
+  const open = card.hidden;
+  closeInfos(btn.closest('[data-view=live]') || document, open ? card : null);
+  card.hidden = !open;
+  btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+}
+
+export function closeInfos(root = document, except = null) {
+  for (const card of root.querySelectorAll('.live-info-card')) {
+    if (card === except || card.hidden) continue;
+    card.hidden = true;
+    card.closest('.live-info')?.querySelector('.live-info-btn')?.setAttribute('aria-expanded', 'false');
+  }
+}
+
+/** One document-level pair of listeners for the Live page; returns the function that removes them. */
+export function watchInfos(root) {
+  const onClick = (e) => { if (!e.target.closest?.('.live-info')) closeInfos(root); };
+  const onKey = (e) => {
+    if (e.key !== 'Escape') return;
+    const open = [...root.querySelectorAll('.live-info-card')].find((c) => !c.hidden);
+    if (!open) return;
+    e.preventDefault();
+    e.stopPropagation();
+    closeInfos(root);
+  };
+  document.addEventListener('click', onClick);
+  document.addEventListener('keydown', onKey, true);
+  return () => {
+    document.removeEventListener('click', onClick);
+    document.removeEventListener('keydown', onKey, true);
+  };
+}

@@ -1147,3 +1147,23 @@ fn the_one_click_download_folder_is_found_in_the_library_before_the_official_one
     assert!(!super::model::model_present_with(&official, FIT_MODEL_FILE));
     assert_eq!(super::model::model_dir_for_repo(&lib, super::engine::FIT_MODEL_REPO, "rev1"), fit);
 }
+#[tokio::test]
+async fn settings_name_gpu0_for_the_hybrid_engine_and_the_roomiest_card_for_llama_cpp() {
+    let d = tempfile::tempdir().unwrap();
+    let engine = d.path().join("bin");
+    std::fs::create_dir_all(&engine).unwrap();
+    let (server, poly) = if cfg!(windows) { ("llama-omni-server.exe", "strata-poly.exe") } else { ("llama-omni-server", "strata-poly") };
+    std::fs::write(engine.join(server), b"fake server").unwrap();
+    let app = Arc::new(App::for_test(&d.path().join("profile")));
+    app.ui.lock().unwrap()["live_engine_dir"] = json!(engine.display().to_string());
+    // GPU0 has little free memory, the second card a lot: llama.cpp may use the roomy one, the hybrid engine only runs on GPU0
+    let cards = vec![super::gpu("GPU zero", 5_000, "GPU-0"), super::gpu("GPU one", 30_000, "GPU-1")];
+    *app.hw.lock().unwrap() = Some(Arc::new(super::hw(cards)));
+    let plain = status(&app).await;
+    assert_eq!(plain["defaults"]["gpu"]["index"], 1, "llama.cpp: the card with the most free memory");
+    std::fs::write(engine.join(poly), b"fake poly").unwrap();
+    let hybrid = status(&app).await;
+    assert_eq!(hybrid["engine"]["component"]["kind"], "hybrid");
+    assert_eq!(hybrid["defaults"]["gpu"]["index"], 0, "the hybrid engine runs on GPU0 only, so Settings names GPU0");
+    assert_eq!(hybrid["defaults"]["gpu"]["name"], "GPU zero");
+}

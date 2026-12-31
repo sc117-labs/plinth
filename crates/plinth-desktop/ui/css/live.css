@@ -246,3 +246,58 @@ dialog.live-sheet { margin: 0 0 0 auto; height: 100vh; max-height: 100vh; width:
   .live-orb-ring { transform: scale(1.16); opacity: calc(0.35 + var(--lvl) * 0.65); }
   .live-orb-ring.outer { transform: scale(1.32); }
 }
+
+/* Every clickable thing on the Live page has a frame that shows before hover and is at least 32px high; the buttons of one row
+   are equally tall. Icon-only ones carry a tooltip (title / aria-label) from the markup. */
+.live-sheet-head .icon-btn, .live-info-btn, .live-pill-btn { border: var(--layout-hairline) solid var(--color-hairline); background: var(--color-pebble); }
+.live-sheet-head .icon-btn:hover, .live-info-btn:hover, .live-pill-btn:hover { background: var(--color-hover); }
+.live-pill-btn { border-color: currentcolor; }
+.live-pill-btn.end { border-color: var(--color-badge-rose); }
+.live-pill-btn[aria-pressed="true"] { border-color: var(--color-ink); }
+.live-room .btn.sm, .live-sheet .btn.sm, .live-room .live-top-btn { min-height: var(--layout-control-h-sm); }
+.live-room .live-confirm-actions .btn, .live-room .live-row-actions .btn { min-width: 4.5rem; justify-content: center; }
+.live-sheet .btn.sm { gap: var(--space-8); }
+
+/* The round info button and its small card: one short line per point, each with its own icon. */
+.live-info { position: relative; display: inline-flex; align-items: center; flex: none; }
+.live-info-btn { display: inline-grid; place-items: center; width: var(--layout-control-h-sm); height: var(--layout-control-h-sm); padding: 0; border-radius: var(--radius-full); color: var(--color-ink); cursor: pointer; }
+.live-info-btn[aria-expanded="true"] { background: var(--color-ink); color: var(--color-pebble); border-color: var(--color-ink); }
+.live-info-card { position: absolute; z-index: 5; inset-block-start: calc(100% + var(--space-4)); inset-inline-end: 0; display: grid; gap: var(--space-8); width: max-content; max-width: min(20rem, 80vw); margin: 0; padding: var(--space-12) var(--space-14); list-style: none; border-radius: var(--radius-day-box); border: var(--layout-outline-w) solid var(--color-ink); background: var(--color-pebble); color: var(--color-text); font: var(--type-meta); box-shadow: 0 6px 24px rgb(0 0 0 / 0.18); }
+.live-info-card[hidden] { display: none; }
+.live-info-card li { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: var(--space-8); align-items: start; overflow-wrap: anywhere; }
+.live-info-card li .icon { margin-top: 2px; }
+.live-confirm-card header .live-info, .live-agent-card header .live-info { margin-inline-start: auto; }
+
+/* Settings: status rows, folder fields, the Advanced switch. */
+.live-label-row { display: flex; align-items: center; justify-content: space-between; gap: var(--space-8); }
+.live-label-row label, .live-label-row h3 { margin: 0; }
+.live-status-list { display: grid; gap: var(--space-8); list-style: none; margin: 0; padding: 0; }
+.live-status-row { display: grid; gap: var(--space-8); padding: var(--space-10) var(--space-12); border-radius: var(--radius-day-box); border: var(--layout-hairline) solid var(--color-hairline); min-width: 0; }
+.live-row-head { display: flex; align-items: center; gap: var(--space-8); min-width: 0; }
+.live-row-head .live-info { margin-inline-start: auto; }
+.live-row-line { display: flex; align-items: center; gap: var(--space-8); margin: 0; font: var(--type-meta); color: var(--color-secondary); overflow-wrap: anywhere; }
+.live-row-line .live-info { margin-inline-start: auto; }
+.live-row-actions { display: flex; flex-wrap: wrap; gap: var(--space-8); }
+.live-chip[data-kind="ok"] { background: var(--color-badge-mist); color: var(--color-badge-ink); }
+.live-chip[data-kind="warn"] { background: var(--color-badge-sand); color: var(--color-badge-ink); }
+.live-path-row { display: flex; gap: var(--space-8); align-items: center; }
+.live-path-row .input { flex: 1; min-width: 0; }
+.live-advanced-btn { justify-self: start; }
+.live-advanced-btn.is-open .icon:last-child { rotate: 180deg; }
+.live-advanced-body { display: grid; gap: var(--space-12); padding-top: var(--space-8); }
+.live-advanced-body[hidden] { display: none; }
+.live-hint { display: flex; align-items: center; gap: var(--space-8); color: var(--color-secondary); }
+.live-hint .live-info { margin-inline-start: auto; }
+.live-agent-cloud { display: flex; align-items: center; gap: var(--space-8); }
+
+/* Where it is in starting: three steps with the current one marked. */
+.live-steps { display: flex; flex-wrap: wrap; gap: var(--space-8); list-style: none; margin: 0; padding: 0; font: var(--type-meta); counter-reset: step; }
+.live-steps li { counter-increment: step; display: inline-flex; align-items: center; gap: var(--space-4); padding: var(--space-4) var(--space-10); border-radius: var(--radius-full); border: var(--layout-hairline) solid var(--color-hairline); color: var(--color-secondary); }
+.live-steps li::before { content: counter(step); font-variant-numeric: tabular-nums; }
+.live-steps li[data-state="now"] { background: var(--color-ink); border-color: var(--color-ink); color: var(--color-pebble); }
+.live-steps li[data-state="done"] { background: var(--color-badge-mist); border-color: transparent; color: var(--color-badge-ink); }
+
+/* The interrupt control is lit only while the model is answering. */
+.live-dock-btn.is-answering .live-dock-icon { background: var(--color-slab-button); color: var(--color-slab-button-ink); border-color: var(--color-slab-button); }
+.live-room .btn-ghost, .live-sheet .btn-ghost { border: var(--layout-hairline) solid var(--color-hairline); }
+.live-room .live-confirm-card .btn-ghost, .live-room .live-deploy-card .btn-ghost { border-color: var(--color-ink); }

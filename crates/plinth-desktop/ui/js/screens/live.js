@@ -4,10 +4,12 @@
 // so leaving this page keeps it going; the top-bar pill shows it elsewhere. Write tools need a click.
 import { $, esc, ico, toast, openDlg, closeDlg, applyVars, confirmDialog } from '../util.js';
 import { api } from '../api.js';
-import { t, ta, raw, msgText, fmtDateTime } from '../i18n.js';
+import { t, ta, raw, msgText, fmtDateTime, hasKey } from '../i18n.js';
 import { liveStats, formatFigure, captionText } from '../live/protocol.js';
 import * as session from '../live/call.js';
-import { syncAgentCards, runHtml, elapsedText, agentSettingsHtml, paintAgentSettings, stateText, TERMINAL } from '../live/agentview.js';
+import { syncAgentCards, runHtml, elapsedText, paintAgentSettings, stateText, actionText as agentActionText, TERMINAL } from '../live/agentview.js';
+import { settingsBody, statusHtml, inUseHtml } from '../live/settings.js';
+import { infoButton, toggleInfo, watchInfos } from '../live/info.js';
 
 const { call } = session;
 const el = () => $('[data-view=live]');
@@ -79,100 +81,11 @@ export function destroy() {
   paintPill();
 }
 
-function engineKindText(kind) {
-  return kind === 'hybrid' ? t('live.engine_kind_hybrid') : t('live.engine_kind_llama_cpp');
-}
-
-function modelKindText(kind) {
-  if (kind === 'fit') return t('live.model_kind_fit');
-  if (kind === 'official') return t('live.model_kind_official');
-  if (kind === 'custom') return t('live.model_kind_custom');
-  return '';
-}
-
-function modelFileOf(path) {
-  const text = String(path || '');
-  if (!text) return '';
-  const parts = text.split(/[\\/]/).filter(Boolean);
-  return parts.length ? parts[parts.length - 1] : text;
-}
-
-function refreshEngineInUse(root) {
-  if (!root || !view) return;
-  const status = call.statusInfo || {};
-  const running = call.state.session;
-  const kind = running?.kind || status.engine?.kind || status.engine?.component?.kind || 'llama_cpp';
-  const engineEl = $('#live-engine-in-use', root);
-  if (engineEl) engineEl.textContent = engineKindText(kind);
-  const configuredModel = running?.model || status.engine?.model || status.model?.model_file || '';
-  const fileEl = $('#live-model-in-use', root);
-  if (fileEl) {
-    const file = modelFileOf(configuredModel) || status.model?.file || '';
-    const kindValue = status.model?.kind || (file === 'MiniCPM-o-5_5-FIT-Q4_K_S.gguf' || file === 'FIT-Q4-Min.gguf' ? 'fit' : file === 'MiniCPM-o-5_5-Q4_K_M.gguf' ? 'official' : '');
-    fileEl.textContent = file ? `${file}${modelKindText(kindValue) ? ' · ' + modelKindText(kindValue) : ''}` : t('live.model_missing');
-  }
-}
-
-function paramsInputs(status) {
-  const d = status.defaults || {};
-  const hybrid = status.engine?.kind === 'hybrid';
-  if (hybrid) {
-    return `
-    <details class="live-advanced">
-      <summary>${ico('tuning', true)}<span>${esc(t('live.advanced'))}</span></summary>
-      <div class="live-params">
-        <div class="live-param-row">
-          <label for="live-p-max-vram">${esc(t('live.max_vram_mib'))}</label>
-          <input class="input" id="live-p-max-vram" type="number" min="2400" max="131072" step="1" value="" placeholder="${esc(t('live.max_vram_auto'))}" data-live-param="max_vram_mib">
-        </div>
-        <div class="live-param-row">
-          <label for="live-p-ram-experts">${esc(t('live.ram_experts_mib'))}</label>
-          <input class="input" id="live-p-ram-experts" type="number" min="0" max="131072" step="1" value="${esc(String(d.ram_experts_mib ?? 4096))}" data-live-param="ram_experts_mib">
-        </div>
-        <p class="t-meta">${esc(t('live.hybrid_params_note'))}</p>
-        <div class="chips">
-          <button type="button" class="btn btn-ghost sm" data-action="live-params-reset">${ico('reset', true)}<span>${esc(t('live.params_reset'))}</span></button>
-          <span class="t-meta" id="live-params-note">${esc(t('live.defaults_hint'))}</span>
-        </div>
-      </div>
-    </details>`;
-  }
-  const cards = Array.isArray(d.cards) ? d.cards : [];
-  const gpuSelect = cards.length > 1 ? `<div class="live-param-row">
-          <label for="live-p-gpu">${esc(t('live.gpu_choice'))}</label>
-          <select class="input" id="live-p-gpu" data-live-param="gpu_index">${cards.map((c) => `<option value="${esc(String(c.index))}"${Number(d.gpu?.index) === Number(c.index) ? ' selected' : ''}>${esc(`${c.name} · ${c.free_gib ?? '—'} GiB`)}</option>`).join('')}</select>
-        </div>` : '';
-  return `
-    <details class="live-advanced">
-      <summary>${ico('tuning', true)}<span>${esc(t('live.advanced'))}</span></summary>
-      <div class="live-params">
-        ${gpuSelect}
-        <div class="live-param-row">
-          <label for="live-p-ncmoe">${esc(t('live.n_cpu_moe'))}</label>
-          <input class="input" id="live-p-ncmoe" type="number" min="0" max="128" step="1" value="${esc(String(d.n_cpu_moe ?? 26))}" data-live-param="n_cpu_moe">
-        </div>
-        <div class="live-param-row">
-          <label for="live-p-ngl">${esc(t('live.ngl'))}</label>
-          <input class="input" id="live-p-ngl" type="number" min="0" max="999" step="1" value="${esc(String(d.ngl ?? 99))}" data-live-param="ngl">
-        </div>
-        <div class="live-param-row">
-          <label for="live-p-threads">${esc(t('live.threads'))}</label>
-          <input class="input" id="live-p-threads" type="number" min="1" max="256" step="1" value="${esc(String(d.threads ?? 8))}" data-live-param="threads">
-        </div>
-        <label class="live-check" for="live-p-nommap">
-          <input id="live-p-nommap" type="checkbox" data-live-param="no_mmap"${d.no_mmap ? ' checked' : ''}>
-          <span>${esc(t('live.no_mmap'))}</span>
-        </label>
-        <div class="chips">
-          <button type="button" class="btn btn-ghost sm" data-action="live-params-reset">${ico('reset', true)}<span>${esc(t('live.params_reset'))}</span></button>
-          <span class="t-meta" id="live-params-note">${esc(t('live.defaults_hint'))}</span>
-        </div>
-      </div>
-    </details>`;
-}
+/** A speaker with a stop square: "stop talking". Drawn here because the shared icon set has no such symbol. */
+const ICON_SPEAK_STOP = '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24"><path d="M3.5 9.8h3l4.2-3.6v11.6l-4.2-3.6h-3Z"/><rect x="14.5" y="9.5" width="5.5" height="5.5" rx="1.4"/></svg>';
 
 function dockButton(id, attrs, icon, labelKey, cls = '') {
-  return `<button type="button" class="live-dock-btn${cls ? ' ' + cls : ''}" id="${id}" ${attrs}><span class="live-dock-icon">${ico(icon)}</span><span class="live-dock-label">${esc(t(labelKey))}</span></button>`;
+  return `<button type="button" class="live-dock-btn${cls ? ' ' + cls : ''}" id="${id}" ${attrs}><span class="live-dock-icon">${icon === 'speak-stop' ? ICON_SPEAK_STOP : ico(icon)}</span><span class="live-dock-label">${esc(t(labelKey))}</span></button>`;
 }
 
 function sheet(id, titleKey, body) {
@@ -186,66 +99,7 @@ function sheet(id, titleKey, body) {
 }
 
 function settingsSheet(status) {
-  const comp = status.engine?.component || {};
-  const model = status.model || {};
-  const defaults = status.defaults || {};
-  const engineDir = comp.source === 'settings' ? (comp.dir || '') : '';
-  const modelDir = model.source === 'settings' ? (model.dir || '') : '';
-  const engineKind = status.engine?.kind || comp.kind || 'llama_cpp';
-  const modeLabel = engineKind === 'hybrid' ? t('live.mode_hybrid') : (defaults.full_gpu ? t('live.mode_full_gpu') : t('live.mode_cpu_moe'));
-  const gpu = defaults.gpu
-    ? t('live.gpu', { name: raw(defaults.gpu.name || ''), free: raw(String(defaults.gpu.free_gib ?? '—')) })
-    : '';
-  const engineState = comp.installed ? t('live.engine_ready') : t('live.engine_missing');
-  const modelUseFile = modelFileOf(model.model_file || model.file || '');
-  const modelUseKind = modelKindText(model.kind);
-  const modelState = model.installed
-    ? t('live.model_ready')
-    : (model.missing?.length ? t('live.model_incomplete', { missing: (model.missing || []).join(', ') }) : t('live.model_missing'));
-  return sheet('dlg-live-settings', 'live.settings_title', `
-    <section class="live-sheet-section">
-      <div class="field">
-        <label for="live-mic">${esc(t('live.mic_device'))}</label>
-        <select class="input" id="live-mic"><option value="">${esc(t('live.mic_default'))}</option></select>
-        <p class="t-meta">${esc(t('live.mic_device_hint'))}</p>
-      </div>
-    </section>
-    ${agentSettingsHtml()}
-    <section class="live-sheet-section">
-      <h3 class="t-item">${esc(t('live.engine'))}</h3>
-      <p class="live-ok" id="live-engine-state">${esc(engineState)}</p>
-      <p class="t-meta">${esc(t('live.engine_in_use'))} <strong id="live-engine-in-use">${esc(engineKindText(engineKind))}</strong></p>
-      <p class="t-meta" id="live-model-state">${esc(modelState)}</p>
-      <p class="t-meta">${esc(t('live.model_file_in_use'))} <strong id="live-model-in-use">${esc(modelUseFile ? `${modelUseFile}${modelUseKind ? ' · ' + modelUseKind : ''}` : t('live.model_missing'))}</strong></p>
-      <div class="field">
-        <label for="live-engine-dir">${esc(t('live.engine_dir'))}</label>
-        <input class="input mono" id="live-engine-dir" type="text" spellcheck="false" autocomplete="off" value="${esc(engineDir)}" placeholder="${ta('live.paths_placeholder')}">
-        <p class="t-meta">${esc(t('live.engine_dir_hint'))}</p>
-      </div>
-      <div class="field">
-        <label for="live-model-dir">${esc(t('live.model_dir'))}</label>
-        <input class="input mono" id="live-model-dir" type="text" spellcheck="false" autocomplete="off" value="${esc(modelDir)}" placeholder="${ta('live.paths_placeholder')}">
-      </div>
-      <div class="chips">
-        <button type="button" class="btn btn-outline sm" data-action="live-save-paths">${ico('save', true)}<span>${esc(t('live.save_paths'))}</span></button>
-      </div>
-    </section>
-    <section class="live-sheet-section">
-      <h3 class="t-item">${esc(t('live.params_title'))}</h3>
-      <p class="t-meta">${esc(t(engineKind === 'hybrid' ? 'live.params_defaults_hybrid' : 'live.params_defaults', { mode: raw(esc(modeLabel)) }))}</p>
-      ${gpu ? `<p class="t-meta">${esc(gpu)}</p>` : ''}
-      <p class="t-meta">${esc(t('live.params_note'))}</p>
-      ${paramsInputs(status)}
-    </section>
-    <section class="live-sheet-section">
-      <h3 class="t-item">${esc(t('live.stats_title'))}</h3>
-      <p class="t-meta" id="live-playback-state">${esc(t('live.audio_idle'))}</p>
-      <div id="live-stats" class="live-stats" role="group" aria-label="${ta('live.stats_title')}" title="${ta('live.stats_note')}"></div>
-    </section>
-    <section class="live-sheet-section">
-      <p class="t-meta">${esc(t('live.privacy_note'))}</p>
-      <p class="t-meta live-network-note">${esc(t('live.network_note'))}</p>
-    </section>`);
+  return sheet('dlg-live-settings', 'live.settings_title', settingsBody(status, call.modelDl));
 }
 
 function logSheet() {
@@ -255,11 +109,11 @@ function logSheet() {
       <p class="t-meta">${esc(t('live.convs_note'))}</p>
       <div id="live-convs"></div>
     </section>
-    <section class="live-sheet-section" aria-labelledby="live-history-t">
+    <section class="live-sheet-section" id="live-transcript-card" hidden aria-labelledby="live-history-t">
       <h3 class="t-item" id="live-history-t">${esc(t('live.transcript'))}</h3>
       <div id="live-history"></div>
     </section>
-    <section class="live-sheet-section" aria-labelledby="live-tools-t">
+    <section class="live-sheet-section" id="live-tools-card" hidden aria-labelledby="live-tools-t">
       <h3 class="t-item" id="live-tools-t">${esc(t('live.tools_title'))}</h3>
       <div id="live-tools"></div>
     </section>
@@ -304,11 +158,11 @@ function drawShell(root, status) {
       </div>
       <footer class="live-dock">
         <div class="live-stage-actions">
-          ${dockButton('live-mic-btn', 'data-action="live-mute" aria-pressed="false"', 'mic', 'live.mute')}
+          ${dockButton('live-mic-btn', `data-action="live-mute" aria-pressed="false" aria-keyshortcuts="Control+D" title="${ta('live.mute_tip')}"`, 'mic', 'live.mute')}
           ${dockButton('live-cam-btn', 'data-action="live-video" data-mode="camera" aria-pressed="false"', 'video', 'live.camera')}
           ${dockButton('live-screen-btn', 'data-action="live-video" data-mode="screen" aria-pressed="false"', 'monitor', 'live.screen')}
           <button type="button" class="live-start" id="live-start-btn" data-action="live-start">${ico('mic', true)}<span>${esc(t('live.start'))}</span></button>
-          ${dockButton('live-interrupt-btn', 'data-action="live-interrupt"', 'pause', 'live.interrupt_short', 'live-interrupt-btn')}
+          ${dockButton('live-interrupt-btn', `data-action="live-interrupt" title="${ta('live.interrupt_tip')}"`, 'speak-stop', 'live.interrupt_short', 'live-interrupt-btn')}
           ${dockButton('live-stop-btn', 'data-action="live-stop"', 'close', 'live.end', 'live-stop-btn')}
         </div>
         <p class="live-privacy">${esc(t('live.privacy_short'))}</p>
@@ -380,6 +234,11 @@ function waited(since, now) {
   return since && s >= 3 ? t('live.waited', { n: raw(String(s)) }) : '';
 }
 
+/** "1 2 3" with the current step marked and named: the stage the backend reports, not only the seconds waited. */
+function stepsHtml(keys, current) {
+  return `<ol class="live-steps" aria-label="${ta('live.stage_label')}">${keys.map((key, i) => `<li data-state="${i + 1 < current ? 'done' : i + 1 === current ? 'now' : 'todo'}"${i + 1 === current ? ' aria-current="step"' : ''}>${esc(t(key))}</li>`).join('')}</ol>`;
+}
+
 function deployButton(action, labelKey, cls = 'btn-primary') {
   return `<button type="button" class="btn ${cls} sm" data-action="${action}">${esc(t(labelKey))}</button>`;
 }
@@ -399,6 +258,8 @@ function deployHtml() {
   let title;
   let body = '';
   let actions = '';
+  const step = { stopping_pilot: 1, starting: 2, running: 3 }[d.state];
+  const steps = step ? stepsHtml(['live.stage_pilot_exit', 'live.stage_load_model', 'live.stage_ready'], step) : '';
   if (d.state === 'stopping_pilot') title = t('live.deploy_stopping');
   else if (d.state === 'starting') {
     title = t('live.deploy_starting', { model });
@@ -412,18 +273,19 @@ function deployHtml() {
     actions = `${deployButton('live-deploy-dismiss', 'common.close', 'btn-ghost')}<a class="btn btn-ghost sm" href="#/instances">${esc(t('live.deploy_view'))}</a>${deployButton('live-call-back', 'live.call_back')}`;
   } else if (d.state === 'failed') {
     title = t('live.deploy_failed', { model });
-    body = `${d.error ? `<p class="t-meta">${esc(d.error)}</p>` : ''}<p class="t-meta">${esc(t('live.deploy_failed_next'))}</p>`;
+    const said = d.error_info?.code ? msgText(d.error_info) : '';
+    body = `<p class="live-row-line" role="alert">${ico('warning', true)}<span>${esc(said || t('live.deploy_failed_plain'))}</span>${d.error ? infoButton([{ icon: 'terminal', text: String(d.error).slice(0, 400) }], 'live.model_dl_raw') : ''}</p><p class="t-meta">${esc(t('live.deploy_failed_next'))}</p>`;
     actions = `${deployButton('live-deploy-dismiss', 'common.close', 'btn-ghost')}${deployButton('live-call-back', 'live.call_back')}`;
   } else return '';
   return `<article class="card live-deploy-card" data-state="${esc(d.state)}">
-    <p class="t-item">${esc(title)}</p>${body}
+    <p class="t-item">${esc(title)}</p>${steps}${body}
     ${actions ? `<div class="live-confirm-actions">${actions}</div>` : ''}
   </article>`;
 }
 
 function convTitle(conv) {
   const title = String(conv?.title || '').trim();
-  // The backend stores this Chinese placeholder until a reply names the conversation.
+  // An empty title (or the Chinese placeholder older files carry) is a conversation nothing has named yet.
   return title && title !== '\u65b0\u7684\u5bf9\u8bdd' ? captionText(title) : t('live.conv_untitled');
 }
 
@@ -434,6 +296,45 @@ function confirmLabel(status) {
   return t('live.entry_pending');
 }
 
+/** The entry code -> the sentence's key. Entries written before codes existed (or with an unknown code) show their stored text. */
+const ENTRY_KEYS = {
+  confirm_download: 'live.entry_text.confirm_download',
+  confirm_deploy: 'live.entry_text.confirm_deploy',
+  confirm_stop: 'live.entry_text.confirm_stop',
+  download_started: 'live.entry_text.download_started',
+  download_done: 'live.entry_text.download_done',
+  download_cancelled: 'live.entry_text.download_cancelled',
+  download_failed: 'live.entry_text.download_failed',
+  deploy_stopping: 'live.entry_text.deploy_stopping',
+  deploy_starting: 'live.entry_text.deploy_starting',
+  deploy_running: 'live.entry_text.deploy_running',
+  deploy_failed: 'live.entry_text.deploy_failed',
+  deploy_plan_failed: 'live.entry_text.deploy_plan_failed',
+  model_not_found: 'live.entry_text.model_not_found',
+  stop_running: 'live.entry_text.stop_running',
+  stop_done: 'live.entry_text.stop_done',
+  stop_failed: 'live.entry_text.stop_failed',
+  agent_confirm_task: 'live.entry_text.agent_confirm_task',
+  agent_confirm_permission: 'live.entry_text.agent_confirm_permission',
+  agent_allowed_auto: 'live.entry_text.agent_allowed_auto',
+  agent_sent: 'live.entry_text.agent_sent',
+  agent_sent_full: 'live.entry_text.agent_sent_full',
+  agent_done: 'live.entry_text.agent_done',
+  agent_failed: 'live.entry_text.agent_failed',
+  agent_stopped: 'live.entry_text.agent_stopped',
+};
+
+function entryText(x) {
+  const key = ENTRY_KEYS[x.code];
+  if (!key || !hasKey(key)) return captionText(x.text || '');
+  const p = { ...(x.params || {}) };
+  if (p.error && typeof p.error === 'object') p.error = msgText(p.error);
+  if (p.target) p.target = p.target === 'pilot' ? 'o5.5' : String(p.target);
+  if (p.action) p.action = agentActionText(p.action);
+  if (p.preset) p.preset = presetName(p.preset);
+  return t(key, p);
+}
+
 function entryHtml(x) {
   let label = '';
   if (x.kind === 'tool') label = toolName(x.tool);
@@ -441,7 +342,7 @@ function entryHtml(x) {
   else if (x.kind === 'deploy') label = t('live.entry_deploy');
   // Read tools store their raw JSON for the model's recap; the label alone says what happened.
   const raw = x.kind === 'tool' && /^\s*[[{]/.test(x.text || '');
-  return `<p class="live-history-row">${label ? `<span class="chip sm">${esc(label)}</span> ` : ''}${raw ? '' : esc(captionText(x.text || ''))}</p>`;
+  return `<p class="live-history-row">${label ? `<span class="chip sm">${esc(label)}</span> ` : ''}${raw ? '' : esc(entryText(x))}</p>`;
 }
 
 function convsHtml() {
@@ -469,6 +370,9 @@ function convsHtml() {
 
 /** Under the orb when idle: pick up the latest saved conversation without opening the sheet. */
 function resumeHtml() {
+  if (call.detached && !session.isActive() && !call.starting) {
+    return `<button type="button" class="live-top-btn live-resume-btn" data-action="live-attach">${ico('mic', true)}<span>${esc(t('live.attach'))}</span></button>`;
+  }
   const last = view.history?.[0];
   if (!last || !ready(call.statusInfo) || session.isActive() || call.starting || call.deploy || call.vramConflict) return '';
   return `<button type="button" class="live-top-btn live-resume-btn" data-action="live-continue" data-id="${esc(String(last.id))}">${ico('reset', true)}<span>${esc(t('live.resume_last', { title: convTitle(last) }))}</span></button>`;
@@ -507,7 +411,7 @@ function confirmCardHtml(card) {
   let title = '';
   let body = '';
   let rows = '';
-  let extra = '';
+  let info = [];
   let okLabel = t('common.confirm');
   let offlineBtn = '';
   if (kind === 'download_model') {
@@ -531,7 +435,7 @@ function confirmCardHtml(card) {
     rows = `<span>${esc(fitNote)}</span>${card.pilot_running ? `<span>${esc(t('live.confirm_pilot_running'))}</span>` : ''}`;
     if (card.running_model) rows += `<span>${esc(t('live.confirm_start_stops_current', { name: card.running_model.name || card.running_model.file || '' }))}</span>`;
     if (card.can_offline_pilot) {
-      extra = `<p class="t-meta">${esc(t('live.confirm_offline_pilot_note'))}</p>`;
+      info.push({ icon: 'stop', text: t('live.confirm_offline_pilot_note') });
       offlineBtn = `<button type="button" class="btn btn-outline sm" data-action="live-confirm-offline" data-id="${esc(id)}">${ico('stop', true)}<span>${esc(t('live.confirm_offline_pilot'))}</span></button>`;
     }
     okLabel = t('live.confirm_start_ok');
@@ -547,7 +451,7 @@ function confirmCardHtml(card) {
     else if (fit.fits === false) fitNote = t('live.confirm_vram_conflict', { need: raw(need), free: raw(freeV) });
     else fitNote = t('live.confirm_fit_ok', { need: raw(need) });
     rows = paramRows(card.params) + `<div class="live-confirm-parts"><span>${esc(fitNote)}</span></div>`;
-    if (card.pilot_stops) extra = `<p class="t-meta">${esc(t('live.confirm_deploy_pilot'))}</p>`;
+    if (card.pilot_stops) info.push({ icon: 'engine-llama', text: t('live.confirm_deploy_pilot') });
     okLabel = t('live.confirm_deploy_ok');
   } else if (kind === 'stop_engine') {
     const targetName = card.target === 'pilot' ? 'o5.5' : (model.name || model.file || card.target || '');
@@ -558,12 +462,11 @@ function confirmCardHtml(card) {
   return `<article class="card live-confirm-card" data-confirm-id="${esc(id)}" tabindex="-1">
     <header>
       <span class="badge sand plain">${esc(t('live.confirm_needed'))}</span>
-      <h2 class="t-card-title">${esc(title)}</h2>
+      <h2 class="t-card-title">${esc(title)}</h2>${info.length ? infoButton(info) : ''}
     </header>
     <p class="t-item">${esc(body)}</p>
     <div class="live-confirm-meta">${rows}</div>
-    ${extra}
-    <p class="t-meta">${esc(t('live.confirm_speak_or_click'))}</p>
+    <p class="t-meta live-hint">${ico('mic', true)}<span>${esc(t('live.confirm_speak_or_click'))}</span></p>
     <div class="live-confirm-actions">
       <button type="button" class="btn btn-ghost sm" data-action="live-confirm-decline" data-id="${esc(id)}">${esc(t('live.confirm_decline'))}</button>
       ${offlineBtn}
@@ -629,10 +532,12 @@ function refreshDynamic(root) {
     } else {
       noticeEl.hidden = false;
       if (n.kind === 'renewing') setHtml(noticeEl, `${ico('refresh', true)}<span>${esc(t('live.context_renewing'))}</span>`);
-      else if (n.kind === 'renewed') setHtml(noticeEl, `<div class="grow"><p class="t-item">${esc(t('live.context_renewed'))}</p>${n.summary ? `<details><summary>${esc(t('live.context_summary_label'))}</summary><p class="t-meta">${esc(n.summary)}</p></details>` : ''}</div>`);
+      else if (n.kind === 'renewed') setHtml(noticeEl, `<div class="grow"><p class="t-item">${esc(t('live.context_renewed'))}</p>${n.summary ? infoButton([{ icon: 'chat', text: String(n.summary).slice(0, 400) }], 'live.context_summary_label') : ''}</div>`);
       else setHtml(noticeEl, `${ico('error', true)}<span>${esc(t('live.context_renew_failed'))}</span>`);
     }
   }
+  setHtml($('#live-status', root), statusHtml(call.statusInfo || {}, call.modelDl));
+  setHtml($('#live-in-use', root), inUseHtml(call.statusInfo || {}, call.state.session));
   setHtml($('#live-resume', root), resumeHtml());
   setHtml($('#live-deploy', root), deployHtml());
   const convs = $('#live-convs-card', root);
@@ -674,17 +579,15 @@ function refreshDynamic(root) {
   if (run && TERMINAL.includes(run.state)) call.agentSeen = run.run_id;
   paintAgentSettings(root, call.agents, call.agentConnect);
   const tools = $('#live-tools', root);
-  setHtml(tools, state.tools.length
-    ? state.tools.slice(-12).map(toolCardHtml).join('')
-    : `<p class="t-meta">${esc(t('live.no_tools'))}</p>`);
+  const toolsCard = $('#live-tools-card', root);
+  if (toolsCard) toolsCard.hidden = !state.tools.length;
+  setHtml(tools, state.tools.slice(-12).map(toolCardHtml).join(''));
   const history = $('#live-history', root);
   if (history) {
-    const rows = state.transcript.filter((x) => x.text || x.confirmExpired);
-    setHtml(history, rows.length
-      ? rows.slice(-12).map((x) => x.confirmExpired
-        ? `<p class="live-history-row t-meta">${esc(t('live.confirm_expired_status'))}</p>`
-        : `<p class="live-history-row${x.interrupted ? ' interrupted' : ''}">${esc(captionText(x.text))}${x.interrupted ? ` <span class="t-meta">${esc(t('live.interrupted'))}</span>` : ''}</p>`).join('')
-      : `<p class="t-meta">${esc(t('live.no_transcript'))}</p>`);
+    const rows = state.transcript.filter((x) => x.text);
+    const card = $('#live-transcript-card', root);
+    if (card) card.hidden = !rows.length;
+    setHtml(history, rows.slice(-12).map((x) => `<p class="live-history-row${x.interrupted ? ' interrupted' : ''}">${esc(captionText(x.text))}${x.interrupted ? ` <span class="t-meta">${esc(t('live.interrupted'))}</span>` : ''}</p>`).join(''));
   }
   const dl = Object.entries(state.downloadProgress || {});
   const dlRows = dl.map(downloadRowHtml).join('');
@@ -757,7 +660,12 @@ function orbSubText(mode, now) {
     const model = !!call.statusInfo?.model?.installed;
     return t(!engine && !model ? 'live.idle_not_ready' : engine ? 'live.idle_no_model' : 'live.idle_no_engine');
   }
-  if (mode === 'connecting') return state.status === 'stopping' ? '' : [t('live.loading_hint'), waited(view.connectingSince, now)].filter(Boolean).join(' \u00b7 ');
+  if (mode === 'connecting') {
+    if (state.status === 'stopping') return '';
+    const n = { connecting: 1, starting_engine: 2, initializing: 3 }[state.stage] || 1;
+    const name = t(['live.stage_connect', 'live.stage_start_engine', 'live.stage_load_model'][n - 1]);
+    return [t('live.stage_step', { n, total: 3, name }), waited(view.connectingSince, now)].filter(Boolean).join(' \u00b7 ');
+  }
   if (mode === 'muted') return t('live.hint_muted');
   if (mode === 'speaking') return t('live.hint_interrupt');
   if (mode === 'listening' && !call.heardSound && call.listenSince && now - call.listenSince > SILENT_HINT_MS) {
@@ -789,6 +697,8 @@ function paintOrb(root) {
   setText($('#live-stage-status', root), orbStatusText(mode));
   setText($('#live-stage-sub', root), orbSubText(mode, now));
   setText($('#live-playback-state', root), speaking ? t('live.playing') : t('live.audio_idle'));
+  const interrupt = $('#live-interrupt-btn', root);
+  if (interrupt) interrupt.classList.toggle('is-answering', mode === 'speaking');
 }
 
 function ensureLoop() {
@@ -842,12 +752,13 @@ function refreshControls(root) {
   const stopBtn = $('#live-stop-btn', root);
   if (stopBtn) stopBtn.disabled = !canStop || state.status === 'stopping';
   const interruptBtn = $('#live-interrupt-btn', root);
-  if (interruptBtn) interruptBtn.disabled = state.status !== 'listening';
+  if (interruptBtn) interruptBtn.disabled = state.status !== 'listening' || !!call.muted;
   const micBtn = $('#live-mic-btn', root);
   if (micBtn) {
     micBtn.setAttribute('aria-pressed', call.muted ? 'true' : 'false');
     setHtml($('.live-dock-icon', micBtn), ico(call.muted ? 'mic-off' : 'mic'));
     setText($('.live-dock-label', micBtn), t(call.muted ? 'live.unmute' : 'live.mute'));
+    micBtn.title = t(call.muted ? 'live.unmute_tip' : 'live.mute_tip');
   }
   const chosen = session.videoMode();
   for (const id of ['#live-cam-btn', '#live-screen-btn']) {
@@ -867,7 +778,6 @@ function refresh(root) {
   const focused = root?.contains(document.activeElement) ? document.activeElement : null;
   refreshControls(root);
   refreshDynamic(root);
-  refreshEngineInUse(root);
   paintOrb(root);
   ensureLoop();
   if (focused && (!focused.isConnected || !focused.getClientRects().length)) focusMain(root);
@@ -1000,6 +910,30 @@ async function confirmCard(id, allow, offlinePilot = false, text = null) {
 }
 
 /** An agent action from a button: the failure is told, nothing else changes. */
+/** A folder chosen in the system dialog becomes the engine or model folder at once; the other one is kept as it is. */
+async function pickPath(which) {
+  const root = el();
+  if (!root || !view) return;
+  const folder = await api.pickFolder().catch((e) => { toast(e?.message || String(e), 'error'); return null; });
+  if (!folder) return;
+  const engineField = $('#live-engine-dir', root);
+  const modelField = $('#live-model-dir', root);
+  const comp = call.statusInfo?.engine?.component || {};
+  const model = call.statusInfo?.model || {};
+  const engineDir = which === 'engine' ? folder : (engineField?.value ?? (comp.source === 'settings' ? comp.dir || '' : ''));
+  const modelDir = which === 'model' ? folder : (modelField?.value ?? (model.source === 'settings' ? model.dir || '' : ''));
+  try {
+    const next = await api.liveSetPaths(engineDir, modelDir);
+    session.setStatusInfo(next);
+    if (engineField) engineField.value = engineDir;
+    if (modelField) modelField.value = modelDir;
+    refresh(root);
+    toast(t('live.paths_saved'), 'save');
+  } catch (e) {
+    toast(t('live.save_failed', { detail: e?.message || String(e) }), 'error');
+  }
+}
+
 async function agentAction(run) {
   try { await run(); } catch (e) { toast(e?.message || String(e), 'error'); }
 }
@@ -1064,6 +998,19 @@ const ACTIONS = {
     // What is on this PC may have changed since the page opened.
     void session.restoreAgents().catch(() => {});
   },
+  'live-info': (b) => { toggleInfo(b); },
+  'live-attach': () => { void session.start({ attach: true }); },
+  'live-advanced': (b) => {
+    const body = $('#live-advanced-body', el());
+    if (!body) return;
+    body.hidden = !body.hidden;
+    b.setAttribute('aria-expanded', body.hidden ? 'false' : 'true');
+    b.classList.toggle('is-open', !body.hidden);
+  },
+  'live-model-download': () => { void agentAction(() => session.downloadModel()); },
+  'live-model-cancel': (b) => { void agentAction(() => session.cancelModelDownload(b.dataset.id)); },
+  'live-pick-engine': () => { void pickPath('engine'); },
+  'live-pick-model': () => { void pickPath('model'); },
   'live-confirm-yes': (b) => { void confirmCard(b.dataset.id, true, false); },
   'live-confirm-offline': (b) => { void confirmCard(b.dataset.id, true, true); },
   'live-confirm-decline': (b) => { void confirmCard(b.dataset.id, false, false); },
@@ -1128,6 +1075,12 @@ export const actions = ACTIONS;
 /** Called once at start-up, whatever page is open. */
 export async function restore() {
   try { await session.restoreAgents(); } catch { /* a build without the agent bridge */ }
+  globalThis.document?.addEventListener('keydown', (e) => {
+    if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey || String(e.key).toLowerCase() !== 'd' || !session.isActive()) return;
+    e.preventDefault();
+    session.setMuted(!call.muted);
+    toast(t(call.muted ? 'live.status_muted' : 'live.unmuted_toast'), call.muted ? 'mic-off' : 'mic');
+  });
 }
 
 export function onInput(e) {
@@ -1177,15 +1130,19 @@ export async function render() {
     call.state.error = { detail: listenError };
   }
   view = { paramsDirty: false, lvl: 0, raf: 0, lastVoiceAt: -Infinity, off: null, history: null, openConv: null, convEntries: null };
+  session.restoreFromStatus(status);
   drawShell(root, status);
+  const offInfos = watchInfos(root);
   view.off = session.subscribe((what, detail) => {
     refresh(el());
     // A card that ran out is said once; the other endings are visible on screen.
-    if (what === 'live.confirm.resolved' && detail?.reason === 'no_answer') toast(t(detail.agent_id === 'pi' ? 'live.agent_no_answer_pi' : 'live.agent_no_answer'), 'error');
+    if (what === 'live.confirm.resolved' && detail?.reason === 'no_answer') toast(t('live.agent_no_answer', { minutes: Math.max(1, Math.round((Number(detail.timeout_s) || 600) / 60)) }), 'error');
     if (what === 'stopped' || what === 'live.stopped' || what === 'live.started') void loadHistory();
   });
   refresh(root);
   paintPill();
   void loadHistory();
   void session.restoreAgents().catch(() => {});
+  const offSubscribe = view.off;
+  view.off = () => { offSubscribe?.(); offInfos(); };
 }

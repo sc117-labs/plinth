@@ -423,15 +423,13 @@ test('server close or renewal failure keeps the stop control and leaving stops t
   assert.match(controller, /keep End usable/);
   assert.match(controller, /if \(ev\.type === 'live\.stopped'\)[\s\S]*?call\.activeRequest = false/);
   assert.match(screen, /live\.confirm_start_stops_current/);
-  assert.match(screen, /live\.network_note/);
+  assert.match(readFileSync(path.join(ui, 'js/live/settings.js'), 'utf8'), /live\.privacy_search/);
   const css = readFileSync(path.join(ui, 'css/live.css'), 'utf8');
   assert.match(css, /\.live-stage:not\(\.is-live\):not\(\.has-stop\) \.live-stop-btn/);
-  assert.match(css, /\.live-network-note/);
   for (const lang of ['zh-CN', 'en']) {
     const copy = JSON.parse(readFileSync(path.join(ui, 'i18n', lang + '.json'), 'utf8'));
-    for (const key of ['live.network_note', 'live.confirm_start_stops_current']) assert.ok(copy[key], key);
-    assert.match(copy['live.network_note'], /Hugging Face \/ ModelScope/);
-    assert.match(copy['live.network_note'], /search_models|搜索模型/);
+    for (const key of ['live.privacy_search', 'live.confirm_start_stops_current']) assert.ok(copy[key], key);
+    assert.match(copy['live.privacy_search'], /Hugging Face \/ ModelScope/);
     assert.match(copy['live.confirm_start_stops_current'], /\{name\}/);
   }
 });
@@ -482,16 +480,16 @@ test('Live wiring keeps WS in Rust, devices closed until Start, and CSP unchange
   assert.match(mod, /"audio_saved": false/);
   assert.match(mod, /"frames_saved": false/);
   assert.match(mod, /"logs_media": false/);
-  assert.match(screen, /live\.privacy_note/);
+  assert.match(screen, /live\.privacy_short/);
 });
 
 test('Live shows which engine and model file are in use and exposes hybrid parameters', () => {
-  const screen = readFileSync(path.join(ui, 'js/screens/live.js'), 'utf8');
+  const screen = readFileSync(path.join(ui, 'js/live/settings.js'), 'utf8');
   assert.match(screen, /live-engine-in-use/);
   assert.match(screen, /live-model-in-use/);
   assert.match(screen, /live.engine_in_use/);
   assert.match(screen, /live.model_file_in_use/);
-  assert.match(screen, /live.hybrid_params_note/);
+  assert.match(screen, /live.params_info_hybrid/);
   assert.match(screen, /max_vram_mib/);
   assert.match(screen, /ram_experts_mib/);
   const proto = readFileSync(path.join(ui, 'js/live/protocol.js'), 'utf8');
@@ -506,14 +504,14 @@ test('Live shows which engine and model file are in use and exposes hybrid param
   assert.doesNotMatch(engine, /0.0.0.0/);
   for (const lang of ['zh-CN', 'en']) {
     const copy = JSON.parse(readFileSync(path.join(ui, 'i18n', lang + '.json'), 'utf8'));
-    for (const key of ['live.engine_kind_hybrid', 'live.engine_kind_llama_cpp', 'live.model_kind_fit', 'live.model_kind_official', 'live.model_file_in_use', 'live.hybrid_params_note', 'msg.live_hybrid_vram_too_low', 'msg.live_engine_exited']) assert.ok(copy[key], key);
+    for (const key of ['live.engine_kind_hybrid', 'live.engine_kind_llama_cpp', 'live.model_kind_fit', 'live.model_kind_official', 'live.model_file_in_use', 'live.params_info_hybrid', 'msg.live_hybrid_vram_too_low', 'msg.live_engine_exited']) assert.ok(copy[key], key);
   }
 });
 
 test('leaving the Live page keeps the call; End stays available while an engine may hold VRAM', () => {
   const screen = readFileSync(path.join(ui, 'js/screens/live.js'), 'utf8');
   const controller = readFileSync(path.join(ui, 'js/live/call.js'), 'utf8');
-  const destroy = screen.slice(screen.indexOf('export function destroy()'), screen.indexOf('function engineKindText'));
+  const destroy = screen.slice(screen.indexOf('export function destroy()'), screen.indexOf('function dockButton'));
   assert.doesNotMatch(destroy, /liveStop|session\.stop|releaseCapture/);
   const html = readFileSync(path.join(ui, 'index.html'), 'utf8');
   assert.match(html, /id="live-pill"[\s\S]*?data-action="live-stop"/);
@@ -527,7 +525,7 @@ test('leaving the Live page keeps the call; End stays available while an engine 
 
 test('Live catalogs keep identical keys and the security copy in both languages', () => {
   assert.deepEqual(Object.keys(en).sort(), Object.keys(zh).sort());
-  for (const key of ['live.start', 'live.stop', 'live.confirm_speak_or_click', 'live.agent_access', 'live.agent_access_note', 'live.confirm_offline_pilot', 'live.privacy_note', 'live.first_audio', 'live.unit_p95', 'msg.live_confirmation_expired']) {
+  for (const key of ['live.start', 'live.stop', 'live.confirm_speak_or_click', 'live.agent_access', 'live.agent_access_note', 'live.confirm_offline_pilot', 'live.privacy_nothing_saved', 'live.first_audio', 'live.unit_p95', 'msg.live_confirmation_expired']) {
     assert.ok(zh[key] && en[key], key);
   }
   assert.match(zh['live.confirm_speak_or_click'], /说“好的”.*说“不用了”/);
@@ -538,8 +536,8 @@ test('Live catalogs keep identical keys and the security copy in both languages'
     assert.doesNotMatch(zh[key], /需要你点击确认|只说“好的”不会发送|每次发送和每个操作批准都要你点击|不算确认/, key);
     assert.doesNotMatch(en[key], /does not count|Needs your click|Every send and every approval needs your click|does not send it/, key);
   }
-  assert.match(zh['live.privacy_note'], /不写盘/);
-  assert.match(en['live.privacy_note'], /logged/);
+  assert.match(zh['live.privacy_nothing_saved'], /不写盘/);
+  assert.match(en['live.privacy_nothing_saved'], /saved or logged/);
 });
 
 test('the Live page subscribes to backend events through an export that really exists', () => {
@@ -683,10 +681,16 @@ test('agent bridge: agent text is escaped, cards survive barge-in and call end, 
   assert.match(screen, /confirmCard\(b\.dataset\.id, true, false, text\)/);
   // The Chinese activity sentences translated for other languages are the ones the hub writes.
   const hub = readFileSync(path.join(desktop, 'src/real/live/agent/hub.rs'), 'utf8');
-  const lines = [...view.slice(view.indexOf('const LINES'), view.indexOf('function lineText')).matchAll(/\['((?:\\u[0-9a-f]{4}|[A-Za-z ])+)'/g)]
-    .map((m) => JSON.parse(`"${m[1]}"`));
-  assert.equal(lines.length, 11);
-  for (const line of lines) assert.ok(hub.includes(line.trim()), line);
+  const codes = [...hub.slice(hub.indexOf('pub(crate) const LINE_CODES'), hub.indexOf('pub(crate) fn line_code')).matchAll(/"([a-z_]+)"\),/g)].map((m) => m[1]);
+  assert.ok(codes.length >= 20, 'the backend lists its status line codes');
+  const keys = Object.fromEntries([...view.slice(view.indexOf('const LINE_KEYS'), view.indexOf('function lineText')).matchAll(/(\w+): '(live\.[a-z_]+)'/g)].map((m) => [m[1], m[2]]));
+  const copy = { zh: JSON.parse(readFileSync(path.join(ui, 'i18n/zh-CN.json'), 'utf8')), en: JSON.parse(readFileSync(path.join(ui, 'i18n/en.json'), 'utf8')) };
+  // terminal lines are not shown (the state chip says it); every other code has a sentence in both languages
+  const terminal = new Set(['done', 'stopped', 'failed_connect', 'failed_session', 'failed_mode', 'refused', 'limit', 'exited', 'needs_login', 'error', 'odd_end', 'failed_start_pi']);
+  for (const code of codes.filter((c) => !terminal.has(c))) {
+    assert.ok(keys[code], `the page knows the status line code ${code}`);
+    assert.ok(copy.zh[keys[code]] && copy.en[keys[code]], keys[code]);
+  }
 });
 
 test('full access: one switch in the coding-assistant settings, saved through live_agent_access, shown on the run', () => {
@@ -706,4 +710,70 @@ test('full access: one switch in the coding-assistant settings, saved through li
   assert.match(view, /data-action="live-agent-stop"/);
   assert.match(readFileSync(path.join(desktop, 'src/real/mod.rs'), 'utf8'), /live_agent_access/);
   assert.match(readFileSync(path.join(desktop, 'src/lib.rs'), 'utf8'), /live_agent_access/);
+});
+
+test('Live page fixes: simple settings, one-click model download, stages, history and the mute shortcut', () => {
+  const read = (f) => readFileSync(path.join(ui, f), 'utf8');
+  const screen = read('js/screens/live.js');
+  const settings = read('js/live/settings.js');
+  const call = read('js/live/call.js');
+  const info = read('js/live/info.js');
+  const css = read('css/live.css');
+  const view = read('js/live/agentview.js');
+  const zh = JSON.parse(read('i18n/zh-CN.json'));
+  const en = JSON.parse(read('i18n/en.json'));
+  // 2: the sheet shows the microphone and the status; folders, parameters and figures sit behind Advanced
+  const body = settings.slice(settings.indexOf('export function settingsBody'));
+  assert.ok(body.indexOf('live-mic') < body.indexOf('live-status') && body.indexOf('live-status') < body.indexOf('live-advanced-body'));
+  const advanced = settings.slice(settings.indexOf('function advancedBody'), settings.indexOf('export function settingsBody'));
+  for (const marker of ['live-engine-dir', 'live-model-dir', 'paramsInputs', 'live-stats', 'live.privacy_title']) assert.ok(advanced.includes(marker), marker);
+  const visible = body.slice(0, body.indexOf('<div id="live-advanced-body"'));
+  assert.doesNotMatch(visible, /live-engine-dir|live-model-dir|live-stats|PLINTH_LIVE/);
+  // 1: choose-folder buttons and a one-click model download that survives a reload
+  assert.match(settings, /data-action="live-pick-engine"/);
+  assert.match(settings, /data-action="live-pick-model"/);
+  assert.match(settings, /data-action="live-model-download"/);
+  assert.match(screen, /'live-model-download': \(\) => \{ void agentAction\(\(\) => session\.downloadModel\(\)\); \}/);
+  assert.match(call, /api\.liveModelDownload\(\)/);
+  assert.match(call, /export function restoreFromStatus/);
+  assert.match(call, /status\.downloads/);
+  assert.match(call, /status\.session/);
+  assert.match(screen, /session\.restoreFromStatus\(status\)/);
+  assert.match(settings, /live\.engine_no_download/, 'the engine row says plainly that there is nothing to download yet');
+  // 3: a failed deploy is told from its code, the raw text is one press away
+  assert.match(screen, /d\.error_info\?\.code \? msgText\(d\.error_info\)/);
+  // 5: stages
+  assert.match(screen, /live\.stage_step/);
+  assert.match(screen, /stepsHtml\(\['live\.stage_pilot_exit', 'live\.stage_load_model', 'live\.stage_ready'\]/);
+  // 6: empty history blocks stay away
+  assert.match(screen, /id="live-transcript-card" hidden/);
+  assert.match(screen, /id="live-tools-card" hidden/);
+  assert.match(screen, /toolsCard\.hidden = !state\.tools\.length/);
+  // 7: the interrupt control and the shortcut
+  assert.match(screen, /'speak-stop'/);
+  assert.match(screen, /classList\.toggle\('is-answering', mode === 'speaking'\)/);
+  assert.match(screen, /String\(e\.key\)\.toLowerCase\(\) !== 'd'/);
+  assert.match(screen, /aria-keyshortcuts="Control\+D"/);
+  assert.match(en['live.mute_tip'], /Ctrl\+D/);
+  assert.match(zh['live.unmute_tip'], /Ctrl\+D/);
+  // 8: sentences are written from codes; sizes and waits come from the payload
+  assert.match(screen, /const ENTRY_KEYS = \{/);
+  assert.match(view, /const LINE_KEYS = \{/);
+  assert.match(view, /card\.timeout_s/);
+  assert.match(view, /agent\.download_bytes/);
+  assert.doesNotMatch(view, /254 MB|62 MB|10 \u5206\u949f/);
+  for (const code of Object.keys(JSON.parse(JSON.stringify({ confirm_download: 1 })))) assert.ok(zh['live.entry_text.' + code] && en['live.entry_text.' + code], code);
+  const entryKeys = [...screen.slice(screen.indexOf('const ENTRY_KEYS'), screen.indexOf('function entryText')).matchAll(/'(live\.entry_text\.[a-z_]+)'/g)].map((m) => m[1]);
+  assert.ok(entryKeys.length >= 20);
+  for (const key of entryKeys) assert.ok(zh[key] && en[key], key);
+  // the design rules: info buttons (not folds) with an icon per point, framed clickable things
+  assert.match(info, /class="live-info-btn"/);
+  assert.match(info, /aria-expanded="false"/);
+  assert.doesNotMatch(settings + view, /<details/);
+  assert.match(css, /\.live-info-btn[^{]*\{[^}]*border/);
+  assert.match(css, /\.live-pill-btn \{ border-color: currentcolor; \}/);
+  // no full stops in the Chinese Live text
+  for (const [key, value] of Object.entries(zh)) {
+    if (key.startsWith('live.') || key.startsWith('msg.live_')) assert.doesNotMatch(String(value), /\u3002/, key);
+  }
 });

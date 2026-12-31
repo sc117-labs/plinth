@@ -62,6 +62,10 @@ export const call = {
   agentSeen: null,
   /** Connect progress by agent id. */
   agentConnect: {},
+  /** A call the backend still holds after this page was reloaded (see restoreFromStatus). */
+  detached: null,
+  /** The one-click model download: task id, state, percentage and bytes. It survives a page reload (live_status lists it). */
+  modelDl: null,
 };
 
 /** Cards already answered: a slow snapshot must not bring one back. */
@@ -138,7 +142,8 @@ function onAgentEvent(ev) {
   if (ev.type === 'live.confirm.request' && isAgentCard(ev.card)) addAgentCard(ev.card);
   else if (ev.type === 'live.confirm.resolved' && String(ev.id).startsWith('agent-')) {
     // Who asked decides what is said when the request ran out.
-    ev = { ...ev, agent_id: call.agentCards.find((c) => c.id === ev.id)?.agent?.id };
+    const card = call.agentCards.find((c) => c.id === ev.id);
+    ev = { ...ev, agent_id: card?.agent?.id, timeout_s: card?.timeout_s };
     dropAgentCard(ev.id);
   } else if (ev.type === 'live.agent.status') {
     agentRunEvents += 1;
@@ -278,7 +283,7 @@ function clearPlayback() {
  * Starts a call. Must run inside a click so the webview allows sound and screen capture. A
  * conversation id continues that saved conversation; stopInstance also stops the running model.
  */
-export async function start({ params = {}, conversationId = null, stopInstance = false } = {}) {
+export async function start({ params = {}, conversationId = null, stopInstance = false, attach = false } = {}) {
   if (call.starting || isActive()) return;
   call.starting = true;
   call.lastError = null;
@@ -325,6 +330,18 @@ export async function start({ params = {}, conversationId = null, stopInstance =
   }
   if (call.token !== token || call.capture !== capture || captureStarted === false) { capture.stop(); return; }
   call.activeRequest = true;
+  if (attach && call.detached) {
+    // The backend call outlived a page reload: only the microphone is opened again, nothing is restarted.
+    call.starting = false;
+    call.engineHeld = true;
+    call.conversationId = call.detached.conversation_id;
+    call.detached = null;
+    call.state.status = 'listening';
+    call.state.session = { ...(call.state.session || {}), session_created: true, input_mode: 'omni' };
+    call.listenSince = performance.now();
+    changed('attached');
+    return;
+  }
   changed();
   try {
     // Always a picture-capable session, so camera and screen can be switched during the call.
@@ -452,8 +469,62 @@ function playReply(audio) {
   }
 }
 
+/** The one-click model download shown in the settings; `live_status.downloads` brings it back after a reload. */
+export async function downloadModel() {
+  const started = await api.liveModelDownload();
+  if (started?.status === 'present') {
+    call.modelDl = { state: 'done', task_id: '', pct: 1 };
+    setStatusInfo(await api.liveStatus());
+    return;
+  }
+  call.modelDl = { state: 'running', task_id: started?.task_id || '', pct: 0, bytes_done: 0, bytes_total: Number(started?.bytes_total) || 0 };
+  changed('model-download');
+}
+
+export async function cancelModelDownload(taskId) {
+  if (taskId) await api.downloadCancel(taskId);
+}
+
+const FIT_REPO = 'SC117/MiniCPM-o-5_5-FIT-GGUF';
+
+/**
+ * What a reload loses and the backend still has: the running model download and a call that is still going. The download shows
+ * its figures again; the call is offered as "reconnect" because the microphone has to be opened again by this page.
+ */
+export function restoreFromStatus(status) {
+  if (!status) return;
+  for (const d of status.downloads || []) {
+    if (d.repo === FIT_REPO) {
+      const state = d.status === 'running' ? 'running' : d.status === 'done' ? 'done' : d.status === 'failed' ? 'error' : 'cancelled';
+      if (!call.modelDl || call.modelDl.task_id === d.task_id || call.modelDl.state !== 'running') {
+        call.modelDl = { task_id: d.task_id, state, pct: d.bytes_total ? d.bytes_done / d.bytes_total : 0, bytes_done: d.bytes_done, bytes_total: d.bytes_total, error: d.error };
+      }
+    } else if (d.status === 'running' && !call.state.downloadProgress[d.task_id]) {
+      call.state.downloadProgress[d.task_id] = { status: 'running', model: String(d.file || d.repo || d.task_id), file: String(d.file || ''), pct: d.bytes_total ? d.bytes_done / d.bytes_total : 0 };
+    }
+  }
+  const s = status.session;
+  call.detached = s?.active && !isActive() && !call.starting ? { input_mode: s.input_mode, conversation_id: s.conversation_id || null } : null;
+  changed('restore');
+}
+
 function onTaskProgress(payload) {
   if (!payload) return;
+  if (payload.kind === 'live_model' && call.modelDl && payload.task_id === call.modelDl.task_id) {
+    const state = payload.state === 'done' ? 'done' : payload.state === 'error' ? 'error' : payload.state === 'cancelled' ? 'cancelled' : 'running';
+    call.modelDl = {
+      ...call.modelDl,
+      state,
+      pct: state === 'done' ? 1 : Number(payload.pct) || call.modelDl.pct || 0,
+      bytes_done: payload.bytes_done ?? call.modelDl.bytes_done,
+      bytes_total: payload.bytes_total ?? call.modelDl.bytes_total,
+      rate_bps: payload.rate_bps ?? call.modelDl.rate_bps,
+      error: state === 'error' ? (payload.error || payload.message || '') : null,
+    };
+    if (state === 'done') void api.liveStatus().then(setStatusInfo).catch(() => {});
+    changed('model-download');
+    return;
+  }
   if (payload.kind === 'live_agent') {
     const prev = call.agentConnect[payload.agent] || {};
     call.agentConnect[payload.agent] = { ...prev, ...payload, error: payload.error || null };
@@ -516,6 +587,7 @@ function onLiveEvent(ev) {
       port: ev.port ?? null,
       load_seconds: ev.load_seconds ?? null,
       error: ev.error ? String(ev.error?.detail || ev.error?.message || ev.error) : '',
+      error_info: ev.error_info || null,
     };
   }
   if (ev.type === 'live.failed') {
