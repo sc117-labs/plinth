@@ -75,6 +75,14 @@ impl Library {
         self.import_inner(cas, src, OnConflict::Refuse, sink)
     }
 
+    /// Test helper: replacement import with a caller-supplied store handle to exercise the
+    /// cross-volume (referenced-in-place) crash recovery path.
+    #[cfg(test)]
+    pub(crate) fn import_folder_replacing_with(&self, cas: Cas, src: &Path, sink: &dyn ProgressSink) -> Result<ImportReport> {
+        let _guard = self.lock_store()?;
+        self.import_inner(cas, src, OnConflict::Replace, sink)
+    }
+
     /// The models a folder holds, without importing anything: one candidate per nearest folder that holds weights.
     /// Read-only; nothing in the folder is touched.
     pub fn import_scan(&self, src: &Path) -> Result<ImportScan> {
@@ -900,6 +908,15 @@ struct ReplacementFile {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct ReplacementReferencedFile {
+    path: String,
+    source_folder: PathBuf,
+    absolute: PathBuf,
+    size: u64,
+    sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct ReplacementJournal {
     schema: u32,
     token: String,
@@ -927,6 +944,10 @@ struct ReplacementJournal {
     old_hashes: Vec<String>,
     #[serde(default)]
     new_hashes: Vec<String>,
+    #[serde(default)]
+    old_referenced: Vec<ReplacementReferencedFile>,
+    #[serde(default)]
+    new_referenced: Vec<ReplacementReferencedFile>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1037,6 +1058,8 @@ impl ReplacementTx {
             old_refs: Vec::new(),
             old_hashes: Vec::new(),
             new_hashes: Vec::new(),
+            old_referenced: Vec::new(),
+            new_referenced: Vec::new(),
         };
         let tx = Self {
             stage: dir.join(REPLACE_STAGE_NAME),
@@ -1473,10 +1496,6 @@ fn replacement_manifest_bytes_match(path: &Path, expected: &str) -> bool {
     crate::path_safe::is_plain_file(path) && fs::read(path).ok().is_some_and(|bytes| sha256_bytes(&bytes) == expected)
 }
 
-fn replacement_sidecar_sha(path: &Path) -> Option<String> {
-    crate::path_safe::is_plain_file(path).then(|| fs::read(path).ok().map(|bytes| sha256_bytes(&bytes))).flatten()
-}
-
 fn fill_replacement_journal(
     journal: &mut ReplacementJournal,
     lib: &Library,
@@ -1496,7 +1515,31 @@ fn fill_replacement_journal(
         .as_ref()
         .map(|m| m.files.iter().map(|f| (normalize_rel(&f.path), f.sha256.clone())).collect())
         .unwrap_or_default();
-    let old_sidecar_sha = replacement_sidecar_sha(&model_dir.join(IMPORT_SIDECAR));
+    let old_sidecar_path = model_dir.join(IMPORT_SIDECAR);
+    let old_sidecar_bytes = crate::path_safe::is_plain_file(&old_sidecar_path)
+        .then(|| fs::read(&old_sidecar_path).ok())
+        .flatten();
+    let old_sidecar_sha = old_sidecar_bytes.as_ref().map(|bytes| sha256_bytes(bytes));
+    let mut old_referenced: Vec<ReplacementReferencedFile> = match old_sidecar_bytes
+        .as_ref()
+        .and_then(|bytes| serde_json::from_slice::<ImportSidecar>(bytes).ok())
+    {
+        Some(side) => {
+            let source_folder = side.source_folder;
+            side.referenced
+                .into_iter()
+                .map(|r| ReplacementReferencedFile {
+                    path: r.path,
+                    source_folder: source_folder.clone(),
+                    absolute: r.absolute,
+                    size: r.size,
+                    sha256: r.sha256,
+                })
+                .collect()
+        }
+        None => Vec::new(),
+    };
+    old_referenced.sort_by(|a, b| normalize_rel(&a.path).cmp(&normalize_rel(&b.path)));
 
     let mut old_files = Vec::new();
     for f in &old_plan.library_files {
@@ -1527,7 +1570,32 @@ fn fill_replacement_journal(
         path: new_manifest_path.clone(),
         source,
     })?;
-    let new_sidecar_sha = replacement_sidecar_sha(&staging.join(IMPORT_SIDECAR));
+    let new_sidecar_path = staging.join(IMPORT_SIDECAR);
+    let new_sidecar_bytes = crate::path_safe::is_plain_file(&new_sidecar_path)
+        .then(|| fs::read(&new_sidecar_path).ok())
+        .flatten();
+    let new_sidecar_sha = new_sidecar_bytes.as_ref().map(|bytes| sha256_bytes(bytes));
+    let mut new_referenced: Vec<ReplacementReferencedFile> = match new_sidecar_bytes.as_ref() {
+        Some(bytes) => {
+            let side: ImportSidecar = serde_json::from_slice(bytes).map_err(|source| Error::Json {
+                path: new_sidecar_path.clone(),
+                source,
+            })?;
+            let source_folder = side.source_folder;
+            side.referenced
+                .into_iter()
+                .map(|r| ReplacementReferencedFile {
+                    path: r.path,
+                    source_folder: source_folder.clone(),
+                    absolute: r.absolute,
+                    size: r.size,
+                    sha256: r.sha256,
+                })
+                .collect()
+        }
+        None => Vec::new(),
+    };
+    new_referenced.sort_by(|a, b| normalize_rel(&a.path).cmp(&normalize_rel(&b.path)));
     let new_sha_map: BTreeMap<String, String> = files.iter().map(|f| (normalize_rel(&f.path), f.sha256.clone())).collect();
     let mut staged_paths = Vec::new();
     replacement_walk_files(staging, staging, &mut staged_paths)?;
@@ -1581,6 +1649,8 @@ fn fill_replacement_journal(
     journal.old_refs = old_refs;
     journal.old_hashes = old_hashes;
     journal.new_hashes = blob_hashes(files);
+    journal.old_referenced = old_referenced;
+    journal.new_referenced = new_referenced;
     let _ = new_manifest;
     Ok(())
 }
@@ -1599,6 +1669,7 @@ fn replacement_new_identity_ok(cas: &Cas, journal: &ReplacementJournal, model_di
             return Err(Error::Internal(format!("{} does not match the replacement's new sidecar identity", sidecar_path.display())));
         }
     }
+    replacement_referenced_identity_ok(journal, model_dir)?;
     for file in &journal.new_files {
         let path = replacement_safe_path(model_dir, &file.path, false)?;
         if !replacement_file_matches(&path, file) {
@@ -1611,6 +1682,165 @@ fn replacement_new_identity_ok(cas: &Cas, journal: &ReplacementJournal, model_di
         };
         if !cas.has_blob(hash, entry.size) {
             return Err(Error::Internal(format!("replacement new blob {hash} is missing from the store")));
+        }
+    }
+    Ok(())
+}
+
+fn replacement_referenced_identity_ok(journal: &ReplacementJournal, model_dir: &Path) -> Result<()> {
+    let sidecar_path = replacement_safe_path(model_dir, IMPORT_SIDECAR, false)?;
+    if !crate::path_safe::is_plain_file(&sidecar_path) {
+        return Err(Error::Internal(format!(
+            "replacement recovery cannot find the new import sidecar {}; refusing to trust referenced-in-place files",
+            sidecar_path.display()
+        )));
+    }
+    let sidecar_bytes = fs::read(&sidecar_path).at(&sidecar_path)?;
+    let sidecar: ImportSidecar = serde_json::from_slice(&sidecar_bytes).map_err(|source| Error::Json {
+        path: sidecar_path.clone(),
+        source,
+    })?;
+    if sidecar.schema != 1 {
+        return Err(Error::Internal(format!(
+            "replacement sidecar {} has unsupported schema {}",
+            sidecar_path.display(),
+            sidecar.schema
+        )));
+    }
+    if sidecar.referenced.len() != journal.new_referenced.len() {
+        return Err(Error::Internal(format!(
+            "replacement journal records {} referenced-in-place files but its sidecar records {}",
+            journal.new_referenced.len(),
+            sidecar.referenced.len()
+        )));
+    }
+    let mut journal_refs: BTreeMap<String, &ReplacementReferencedFile> = BTreeMap::new();
+    for entry in &journal.new_referenced {
+        let norm = normalize_rel(&entry.path);
+        if journal_refs.insert(norm, entry).is_some() {
+            return Err(Error::Internal(format!("replacement journal lists referenced file {:?} twice", entry.path)));
+        }
+    }
+    for referenced in &sidecar.referenced {
+        let norm = normalize_rel(&referenced.path);
+        let Some(entry) = journal_refs.remove(&norm) else {
+            return Err(Error::Internal(format!(
+                "replacement sidecar references {:?} but the journal has no matching identity",
+                referenced.path
+            )));
+        };
+        if entry.path != referenced.path
+            || entry.absolute != referenced.absolute
+            || entry.source_folder != sidecar.source_folder
+            || entry.size != referenced.size
+            || entry.sha256 != referenced.sha256
+        {
+            return Err(Error::Internal(format!(
+                "replacement journal identity for referenced file {:?} does not match its sidecar",
+                referenced.path
+            )));
+        }
+    }
+    if !journal_refs.is_empty() {
+        return Err(Error::Internal("replacement journal lists referenced files missing from its sidecar".into()));
+    }
+
+    let manifest_path = replacement_safe_path(model_dir, MANIFEST_FILE, false)?;
+    let manifest = Variant::load(&manifest_path)?;
+    let manifest_files: BTreeMap<String, &ManifestFile> = manifest
+        .files
+        .iter()
+        .map(|file| (normalize_rel(&file.path), file))
+        .collect();
+    let materialized: BTreeSet<String> = journal
+        .new_files
+        .iter()
+        .map(|file| normalize_rel(&file.path))
+        .filter(|path| path != &normalize_rel(MANIFEST_FILE) && path != &normalize_rel(IMPORT_SIDECAR))
+        .collect();
+    let referenced_paths: BTreeSet<String> = journal.new_referenced.iter().map(|entry| normalize_rel(&entry.path)).collect();
+    for (path, _) in &manifest_files {
+        if !materialized.contains(path) && !referenced_paths.contains(path) {
+            return Err(Error::Internal(format!(
+                "replacement manifest file {path:?} is neither materialized nor recorded as referenced-in-place"
+            )));
+        }
+    }
+    for entry in &journal.new_referenced {
+        let Some(manifest_file) = manifest_files.get(&normalize_rel(&entry.path)) else {
+            return Err(Error::Internal(format!(
+                "replacement referenced file {:?} is not listed by the new manifest",
+                entry.path
+            )));
+        };
+        if manifest_file.size != entry.size || manifest_file.sha256 != entry.sha256 {
+            return Err(Error::Internal(format!(
+                "replacement referenced file {:?} does not match the new manifest identity",
+                entry.path
+            )));
+        }
+        let expected_path = inside(&entry.source_folder, &entry.path).ok_or_else(|| {
+            Error::Internal(format!("unsafe replacement referenced path {:?}", entry.path))
+        })?;
+        if expected_path != entry.absolute {
+            return Err(Error::Internal(format!(
+                "replacement referenced path {} is not the recorded source-relative path {}",
+                entry.absolute.display(),
+                expected_path.display()
+            )));
+        }
+        let source_root = fs::canonicalize(&entry.source_folder).map_err(|_| {
+            Error::Internal(format!(
+                "replacement referenced source folder {} is missing or unreadable; cannot verify new model identity",
+                entry.source_folder.display()
+            ))
+        })?;
+        let meta = fs::metadata(&entry.absolute).map_err(|_| {
+            Error::Internal(format!(
+                "replacement referenced file {} is missing; cannot verify new model identity",
+                entry.absolute.display()
+            ))
+        })?;
+        if !meta.is_file() {
+            return Err(Error::Internal(format!(
+                "replacement referenced path {} is not a plain file",
+                entry.absolute.display()
+            )));
+        }
+        if meta.len() != entry.size {
+            return Err(Error::Internal(format!(
+                "replacement referenced file {} size changed (expected {}, got {})",
+                entry.absolute.display(),
+                entry.size,
+                meta.len()
+            )));
+        }
+        let real = fs::canonicalize(&entry.absolute).map_err(|_| {
+            Error::Internal(format!(
+                "replacement referenced file {} cannot be resolved; cannot verify source containment",
+                entry.absolute.display()
+            ))
+        })?;
+        if !real.starts_with(&source_root) {
+            return Err(Error::Internal(format!(
+                "replacement referenced file {} resolves outside its source folder {}",
+                entry.absolute.display(),
+                entry.source_folder.display()
+            )));
+        }
+        let (actual, size) = sha256_file(&entry.absolute).map_err(|e| {
+            Error::Internal(format!(
+                "cannot hash replacement referenced file {} during recovery: {e}",
+                entry.absolute.display()
+            ))
+        })?;
+        if size != entry.size || actual != entry.sha256 {
+            return Err(Error::Internal(format!(
+                "replacement referenced file {} content changed (expected sha256 {}, got {})",
+                entry.absolute.display(),
+                entry.sha256,
+                actual
+            )));
         }
     }
     Ok(())
@@ -2104,6 +2334,11 @@ fn replacement_journal_lock_paths(
             }
         }
     }
+    for entry in journal.old_referenced.iter().chain(journal.new_referenced.iter()) {
+        if inside(&entry.source_folder, &entry.path).is_some_and(|expected| expected == entry.absolute) {
+            paths.push(entry.absolute.clone());
+        }
+    }
     for hash in journal.old_hashes.iter().chain(journal.new_hashes.iter()) {
         if let Ok(path) = cas.blob_path(hash) {
             paths.push(path);
@@ -2161,6 +2396,11 @@ fn acquire_replacement_recovery_locks(paths: Vec<PathBuf>) -> Result<Option<Vec<
     let mut locks = Vec::new();
     let mut locked: HashSet<FileIdentity> = HashSet::new();
     for path in paths {
+        match fs::metadata(&path) {
+            Ok(meta) if meta.is_dir() => continue,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            _ => {}
+        }
         let id = match filelock::identity_of(&path) {
             Ok(id) => id,
             Err(LockError::Refused(_)) => return Ok(None),
@@ -7909,6 +8149,338 @@ mod replacement_recovery_tests {
         assert_eq!(fs::read(model.join("notes.txt")).unwrap(), b"my notes");
         assert_eq!(fs::read(model.join("sub").join("keep.bin")).unwrap(), b"my subdir file");
         assert!(hidden_leftovers(&repo).is_empty(), "leftovers {:?}", hidden_leftovers(&repo));
+    }
+
+    struct FixtureNoLinks;
+    impl plinth_core::cas::Linker for FixtureNoLinks {
+        fn hard_link(&self, _: &Path, _: &Path) -> std::io::Result<()> {
+            Err(std::io::Error::from(std::io::ErrorKind::CrossesDevices))
+        }
+    }
+
+    struct CrossVolumeFixture {
+        root: PathBuf,
+        model_dir: PathBuf,
+        tx_dir: PathBuf,
+        old_snapshot: BTreeMap<String, Vec<u8>>,
+        old_manifest: Vec<u8>,
+        new_src: PathBuf,
+        new_weight_path: PathBuf,
+        new_manifest: Vec<u8>,
+        new_sidecar: Vec<u8>,
+    }
+
+    fn build_cross_volume_committing_fixture(d: &Path, new_bytes: &[u8]) -> CrossVolumeFixture {
+        let root = d.join("library");
+        let lib = Library::open(&root).unwrap();
+        let old_src = d.join("old/Model");
+        write_file(&old_src.join("old-Q4_K_M.gguf"), b"old linked model bytes");
+        let first = lib.import_folder(&old_src, &NullSink).unwrap();
+        write_file(&first.model_dir.join("notes.txt"), b"my notes");
+        write_file(&first.model_dir.join("sub").join("keep.bin"), b"my subdir file");
+        let old_snapshot = snapshot(&first.model_dir);
+        let old_manifest = fs::read(first.model_dir.join(MANIFEST_FILE)).unwrap();
+        let old_sidecar = fs::read(first.model_dir.join(IMPORT_SIDECAR)).unwrap();
+        let old_ref_ids = lib.removal_ref_ids(&first.model_dir, Some("local/Model"));
+        let old_refs: Vec<(String, Vec<String>)> = {
+            let cas = lib.open_cas().unwrap();
+            old_ref_ids
+                .iter()
+                .map(|id| {
+                    let mut hashes: Vec<String> = cas
+                        .index()
+                        .blobs
+                        .iter()
+                        .filter(|(_, entry)| entry.manifests.contains(id))
+                        .map(|(hash, _)| hash.clone())
+                        .collect();
+                    hashes.sort();
+                    (id.clone(), hashes)
+                })
+                .collect()
+        };
+        let old_hashes: Vec<String> = {
+            let manifest = Variant::load(&first.model_dir.join(MANIFEST_FILE)).unwrap();
+            let mut hashes: Vec<String> = manifest.files.iter().map(|f| f.sha256.clone()).collect();
+            hashes.sort();
+            hashes.dedup();
+            hashes
+        };
+
+        let new_src = d.join("new/Model");
+        let new_weight_path = new_src.join("new.gguf");
+        write_file(&new_weight_path, new_bytes);
+        let template_root = d.join("library-template-new");
+        let template_lib = Library::open(&template_root).unwrap();
+        let cas = Cas::open_with_linker(template_lib.store_dir(), Box::new(FixtureNoLinks)).unwrap();
+        let template = template_lib.import_folder_with(cas, &new_src, &NullSink).unwrap();
+        assert!(template.files.iter().all(|f| f.placement == ImportPlacement::ReferencedInPlace));
+        let new_manifest = fs::read(template.model_dir.join(MANIFEST_FILE)).unwrap();
+        let new_sidecar = fs::read(template.model_dir.join(IMPORT_SIDECAR)).unwrap();
+        let new_sidecar_parsed: ImportSidecar = serde_json::from_slice(&new_sidecar).unwrap();
+        drop(template_lib);
+
+        let plan = lib.model_removal("local/Model@imported", false).unwrap();
+        let repo = first.model_dir.parent().unwrap().to_path_buf();
+        let token = "crossvol";
+        let tx_dir = repo.join(format!(".plinth-import-tx-{}", token));
+        let backup = tx_dir.join("backup");
+        fs::create_dir_all(&backup).unwrap();
+        let mut old_files_json = Vec::new();
+        for file in &plan.library_files {
+            if !crate::path_safe::is_plain_file(&file.path) {
+                continue;
+            }
+            let rel = file.path.strip_prefix(&first.model_dir).unwrap();
+            let rel_string = rel_to_string(rel);
+            let meta = fs::metadata(&file.path).unwrap();
+            let identity = filelock::identity_of(&file.path).ok().map(|id| id.token());
+            let sha256 = sha256_file(&file.path).unwrap().0;
+            let dest = backup.join(rel);
+            fs::create_dir_all(dest.parent().unwrap()).unwrap();
+            fs::rename(&file.path, dest).unwrap();
+            old_files_json.push(serde_json::json!({
+                "path": rel_string, "size": meta.len(), "identity": identity, "sha256": sha256
+            }));
+        }
+        write_file(&first.model_dir.join(MANIFEST_FILE), &new_manifest);
+        write_file(&first.model_dir.join(IMPORT_SIDECAR), &new_sidecar);
+        let mut new_files_json = Vec::new();
+        for rel in [MANIFEST_FILE, IMPORT_SIDECAR] {
+            let path = first.model_dir.join(rel);
+            let meta = fs::metadata(&path).unwrap();
+            let identity = filelock::identity_of(&path).ok().map(|id| id.token());
+            let sha256 = sha256_file(&path).unwrap().0;
+            new_files_json.push(serde_json::json!({
+                "path": rel, "size": meta.len(), "identity": identity, "sha256": sha256
+            }));
+        }
+        let new_referenced_json: Vec<_> = new_sidecar_parsed
+            .referenced
+            .iter()
+            .map(|r| {
+                serde_json::json!({
+                    "path": r.path,
+                    "source_folder": new_sidecar_parsed.source_folder,
+                    "absolute": r.absolute,
+                    "size": r.size,
+                    "sha256": r.sha256
+                })
+            })
+            .collect();
+        let journal = serde_json::json!({
+            "schema": 1,
+            "token": token,
+            "model_rel": "models/local/Model/imported",
+            "manifest_id": "local/Model",
+            "temp_manifest": format!("__plinth_importing__{}", token),
+            "state": "committing",
+            "old_manifest_sha256": sha256_bytes(&old_manifest),
+            "old_sidecar_sha256": sha256_bytes(&old_sidecar),
+            "new_manifest_sha256": sha256_bytes(&new_manifest),
+            "new_sidecar_sha256": sha256_bytes(&new_sidecar),
+            "old_files": old_files_json,
+            "new_files": new_files_json,
+            "old_ref_ids": old_ref_ids,
+            "old_refs": old_refs,
+            "old_hashes": old_hashes,
+            "new_hashes": [],
+            "old_referenced": [],
+            "new_referenced": new_referenced_json
+        });
+        write_file(&tx_dir.join(REPLACE_JOURNAL_FILE), &serde_json::to_vec_pretty(&journal).unwrap());
+        drop(lib);
+        CrossVolumeFixture {
+            root,
+            model_dir: first.model_dir,
+            tx_dir,
+            old_snapshot,
+            old_manifest,
+            new_src,
+            new_weight_path,
+            new_manifest,
+            new_sidecar,
+        }
+    }
+
+    #[test]
+    fn cross_volume_referenced_replacement_recovery_locks_and_recovers_successfully() {
+        crate::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let fixture = build_cross_volume_committing_fixture(d.path(), b"new referenced bytes");
+        let running = crate::filelock::start_lock(&fixture.new_weight_path).unwrap();
+        let deferred = Library::open(&fixture.root).unwrap();
+        assert!(fixture.tx_dir.is_dir(), "referenced-in-place source is in the recovery lock set; recovery must defer");
+        assert!(fixture.tx_dir.join(REPLACE_BACKUP_NAME).join("old-Q4_K_M.gguf").is_file());
+        drop(deferred);
+        drop(running);
+
+        let recovered = Library::open(&fixture.root).unwrap();
+        assert_eq!(fs::read(fixture.model_dir.join(MANIFEST_FILE)).unwrap(), fixture.new_manifest);
+        assert_eq!(fs::read(fixture.model_dir.join(IMPORT_SIDECAR)).unwrap(), fixture.new_sidecar);
+        assert!(!fixture.model_dir.join("old-Q4_K_M.gguf").exists());
+        assert_eq!(fs::read(fixture.model_dir.join("notes.txt")).unwrap(), b"my notes");
+        assert_eq!(fs::read(fixture.model_dir.join("sub").join("keep.bin")).unwrap(), b"my subdir file");
+        assert_eq!(fs::read(&fixture.new_weight_path).unwrap(), b"new referenced bytes");
+        assert!(!fixture.tx_dir.exists());
+        assert!(hidden_leftovers(fixture.model_dir.parent().unwrap()).is_empty());
+        let resolved = folder_files(&fixture.model_dir);
+        assert!(resolved.iter().any(|file| {
+            file.path == "new.gguf"
+                && fs::canonicalize(&file.absolute).ok() == fs::canonicalize(&fixture.new_weight_path).ok()
+        }), "the recovered model resolves the referenced source in place: {resolved:?}");
+        let _ = recovered;
+    }
+
+    #[test]
+    fn cross_volume_referenced_replacement_recovery_rolls_back_on_missing_or_changed_source() {
+        let cases = ["missing", "changed", "directory"];
+        for case in cases {
+            crate::filelock::test_hooks::use_throwaway_lock_dir();
+            let d = tempfile::tempdir().unwrap();
+            let new_bytes = b"new referenced bytes";
+            let fixture = build_cross_volume_committing_fixture(d.path(), new_bytes);
+            match case {
+                "missing" => fs::remove_file(&fixture.new_weight_path).unwrap(),
+                "changed" => {
+                    let mut changed = new_bytes.to_vec();
+                    changed[0] = b'X';
+                    write_file(&fixture.new_weight_path, &changed);
+                }
+                "directory" => {
+                    fs::remove_file(&fixture.new_weight_path).unwrap();
+                    fs::create_dir(&fixture.new_weight_path).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            let reopened = Library::open(&fixture.root).unwrap_or_else(|error| panic!("{case}: recovery failed: {error}"));
+            assert_eq!(snapshot(&fixture.model_dir), fixture.old_snapshot, "{case}: old model and user files restored");
+            assert_eq!(fs::read(fixture.model_dir.join(MANIFEST_FILE)).unwrap(), fixture.old_manifest, "{case}");
+            assert!(!fixture.tx_dir.exists(), "{case}: transaction cleaned after rollback");
+            assert!(hidden_leftovers(fixture.model_dir.parent().unwrap()).is_empty(), "{case}");
+            let cas = reopened.open_cas().unwrap();
+            let old_weight_hash = sha256_bytes(b"old linked model bytes");
+            assert!(
+                cas.entry(&old_weight_hash).is_some_and(|entry| entry.manifests.contains("local/Model")),
+                "{case}: old CAS reference restored"
+            );
+            assert!(fixture.new_src.is_dir(), "{case}: source folder itself is untouched");
+        }
+    }
+
+    #[test]
+    fn actual_cross_volume_referenced_replacement_crash_records_and_recovers_new_model() {
+        crate::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("library");
+        let lib = Library::open(&root).unwrap();
+        let old_src = d.path().join("old/Model");
+        write_file(&old_src.join("old-Q4_K_M.gguf"), b"old linked model bytes");
+        let first = lib.import_folder(&old_src, &NullSink).unwrap();
+        write_file(&first.model_dir.join("notes.txt"), b"my notes");
+        write_file(&first.model_dir.join("sub").join("keep.bin"), b"my subdir file");
+        let repo = first.model_dir.parent().unwrap().to_path_buf();
+        let new_src = d.path().join("new/Model");
+        let new_weight = new_src.join("new.gguf");
+        write_file(&new_weight, b"new referenced bytes");
+
+        let cas = Cas::open_with_linker(lib.store_dir(), Box::new(FixtureNoLinks)).unwrap();
+        simulate_replacement_crash_at(ReplacementCrashPoint::Committing(0));
+        crash(|| lib.import_folder_replacing_with(cas, &new_src, &NullSink));
+        drop(lib);
+
+        let tx_dir = fs::read_dir(&repo)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.is_dir() && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(".plinth-import-tx-")))
+            .expect("transaction directory");
+        let journal: ReplacementJournal = serde_json::from_slice(&fs::read(tx_dir.join(REPLACE_JOURNAL_FILE)).unwrap()).unwrap();
+        assert_eq!(journal.new_referenced.len(), 1, "fill_replacement_journal records referenced-in-place files: {journal:?}");
+        assert_eq!(journal.new_referenced[0].path, "new.gguf");
+        assert_eq!(journal.new_referenced[0].size, 20);
+        assert_eq!(journal.new_referenced[0].sha256, sha256_bytes(b"new referenced bytes"));
+        assert!(journal.new_hashes.is_empty(), "referenced-only replacement has no CAS blob refs to add");
+        assert!(
+            journal.new_files.iter().all(|file| file.path == MANIFEST_FILE || file.path == IMPORT_SIDECAR),
+            "referenced weight is not materialized in the stage/model folder: {:?}",
+            journal.new_files
+        );
+
+        let recovered = Library::open(&root).unwrap();
+        assert_eq!(fs::read(first.model_dir.join("new.gguf")).is_err(), true);
+        let manifest = Variant::load(&first.model_dir.join(MANIFEST_FILE)).unwrap();
+        assert_eq!(manifest.id, "local/Model");
+        assert_eq!(manifest.files.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), ["new.gguf"]);
+        let side = import_sidecar(&first.model_dir).unwrap();
+        assert_eq!(side.referenced.len(), 1);
+        assert_eq!(fs::read(&side.referenced[0].absolute).unwrap(), b"new referenced bytes");
+        assert_eq!(fs::read(first.model_dir.join("notes.txt")).unwrap(), b"my notes");
+        assert_eq!(fs::read(first.model_dir.join("sub").join("keep.bin")).unwrap(), b"my subdir file");
+        assert!(!first.model_dir.join("old-Q4_K_M.gguf").exists());
+        assert!(hidden_leftovers(&repo).is_empty(), "leftovers {:?}", hidden_leftovers(&repo));
+        let resolved = folder_files(&first.model_dir);
+        assert!(resolved.iter().any(|file| file.path == "new.gguf"
+            && fs::canonicalize(&file.absolute).ok() == fs::canonicalize(&new_weight).ok()));
+        let _ = recovered;
+    }
+
+    #[test]
+    fn actual_cross_volume_referenced_replacement_crash_rolls_back_when_source_missing_or_changed() {
+        let cases: &[&str] = if cfg!(unix) {
+            &["missing", "changed", "directory", "symlink_outside"]
+        } else {
+            &["missing", "changed", "directory"]
+        };
+        for case in cases {
+            crate::filelock::test_hooks::use_throwaway_lock_dir();
+            let d = tempfile::tempdir().unwrap();
+            let root = d.path().join("library");
+            let lib = Library::open(&root).unwrap();
+            let old_src = d.path().join("old/Model");
+            write_file(&old_src.join("old-Q4_K_M.gguf"), b"old linked model bytes");
+            let first = lib.import_folder(&old_src, &NullSink).unwrap();
+            write_file(&first.model_dir.join("notes.txt"), b"my notes");
+            write_file(&first.model_dir.join("sub").join("keep.bin"), b"my subdir file");
+            let old_snapshot = snapshot(&first.model_dir);
+            let repo = first.model_dir.parent().unwrap().to_path_buf();
+            let new_src = d.path().join("new/Model");
+            let new_weight = new_src.join("new.gguf");
+            write_file(&new_weight, b"new referenced bytes");
+
+            let cas = Cas::open_with_linker(lib.store_dir(), Box::new(FixtureNoLinks)).unwrap();
+            simulate_replacement_crash_at(ReplacementCrashPoint::Committing(0));
+            crash(|| lib.import_folder_replacing_with(cas, &new_src, &NullSink));
+            drop(lib);
+            match *case {
+                "missing" => fs::remove_file(&new_weight).unwrap(),
+                "changed" => {
+                    let mut changed = b"new referenced bytes".to_vec();
+                    changed[0] = b'X';
+                    write_file(&new_weight, &changed);
+                }
+                "directory" => {
+                    fs::remove_file(&new_weight).unwrap();
+                    fs::create_dir(&new_weight).unwrap();
+                }
+                #[cfg(unix)]
+                "symlink_outside" => {
+                    let outside = d.path().join("outside.gguf");
+                    write_file(&outside, b"new referenced bytes");
+                    fs::remove_file(&new_weight).unwrap();
+                    std::os::unix::fs::symlink(&outside, &new_weight).unwrap();
+                }
+                _ => unreachable!(),
+            }
+
+            let reopened = Library::open(&root).unwrap_or_else(|error| panic!("{case}: recovery failed: {error}"));
+            assert_eq!(snapshot(&first.model_dir), old_snapshot, "{case}: old model and user files restored");
+            assert!(!first.model_dir.join("new.gguf").exists());
+            assert!(hidden_leftovers(&repo).is_empty(), "{case}: leftovers {:?}", hidden_leftovers(&repo));
+            let cas = reopened.open_cas().unwrap();
+            let old_hash = sha256_bytes(b"old linked model bytes");
+            assert!(cas.entry(&old_hash).is_some_and(|entry| entry.manifests.contains("local/Model")), "{case}: old CAS ref restored");
+        }
     }
 
 }
