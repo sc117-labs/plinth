@@ -333,7 +333,7 @@ impl Library {
 
     /// The manifest ids a folder's files can be referenced under: the manifest's own id, and the downloader's
     /// `owner/repo@revision`.
-    fn removal_ref_ids(&self, folder: &Path, manifest_id: Option<&str>) -> Vec<String> {
+    pub(crate) fn removal_ref_ids(&self, folder: &Path, manifest_id: Option<&str>) -> Vec<String> {
         let mut ids: Vec<String> = Vec::new();
         if let Some(m) = manifest_id {
             ids.push(m.to_string());
@@ -350,7 +350,7 @@ impl Library {
         ids
     }
 
-    fn removal_plan_for(&self, folder: &Path, delete_sources: bool) -> Result<RemovalPlan> {
+    pub(crate) fn removal_plan_for(&self, folder: &Path, delete_sources: bool) -> Result<RemovalPlan> {
         let manifest_path = folder.join(MANIFEST_FILE);
         let manifest = Variant::load(&manifest_path).ok();
         let reference_ids = self.removal_ref_ids(folder, manifest.as_ref().map(|v| v.id.as_str()));
