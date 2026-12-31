@@ -317,8 +317,13 @@ fn audio_pcm(samples: &[f32]) -> String {
 
 #[test]
 fn omni_session_accepts_units_without_or_with_frames() {
-    assert_eq!(engine::session_init_message("audio", 24)["payload"]["input_mode"], "omni");
-    assert!(engine::session_init_message("audio", 24)["payload"]["system"]["segments"][0]["text"].as_str().unwrap().contains("user_video_slot"));
+    let init = engine::session_init_message("audio", 24);
+    assert_eq!(init["payload"]["input_mode"], "omni");
+    let prefix = init["payload"]["system"]["segments"][0]["text"].as_str().unwrap();
+    assert!(prefix.contains("user_video_slot"));
+    assert!(prefix.contains("收到 user_video_slot 里的画面时，就说明用户当前已经打开摄像头或屏幕共享"));
+    assert!(prefix.contains("直接描述 user_video_slot 里当前画面的内容"));
+    assert!(prefix.contains("没有收到画面时不要声称看到了画面"));
 }
 
 
