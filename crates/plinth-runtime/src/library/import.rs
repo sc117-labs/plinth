@@ -1483,13 +1483,29 @@ fn replacement_file_matches(path: &Path, file: &ReplacementFile) -> bool {
     if !meta.is_file() || crate::path_safe::metadata_is_link(&meta) || meta.len() != file.size {
         return false;
     }
+    let mut identity_verified = false;
     if let Some(expected) = &file.identity {
         if !filelock::identity_of(path).ok().is_some_and(|id| id.token() == *expected) {
             return false;
         }
+        identity_verified = true;
     }
     if let Some(expected) = &file.sha256 {
-        return sha256_file(path).ok().is_some_and(|(hash, size)| hash == *expected && size == file.size);
+        return match sha256_file(path) {
+            Ok((hash, size)) => hash == *expected && size == file.size,
+            // On Windows our own held FolderSettingsLock sidecar (a manifest-owned file named
+            // plinth.model.json.lock) cannot be read back while its byte lock is held; the
+            // identity and size checks already passed and the lock prevents concurrent writes.
+            Err(CoreError::Io { source, .. })
+                if cfg!(windows)
+                    && identity_verified
+                    && matches!(source.raw_os_error(), Some(32) | Some(33))
+                    && path.file_name().is_some_and(|name| name == "plinth.model.json.lock") =>
+            {
+                true
+            }
+            Err(_) => false,
+        };
     }
     true
 }
@@ -6194,10 +6210,13 @@ mod tests {
         assert_eq!(fs::read(rep.model_dir.join("weights.gguf")).unwrap(), b"new weights");
         assert_eq!(fs::read(rep.model_dir.join("plinth.model.json.lock")).unwrap(), b"new lock-named model bytes");
         let repo = rep.model_dir.parent().unwrap();
-        assert!(!fs::read_dir(repo).unwrap().any(|e| e.ok().is_some_and(|e| {
-            let n = e.file_name().to_string_lossy().into_owned();
-            n.starts_with(".plinth-import-") || n.starts_with(".plinth-import-backup-")
-        })));
+        let leftovers: Vec<String> = fs::read_dir(repo)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".plinth-import-") || n.starts_with(".plinth-import-backup-"))
+            .collect();
+        assert!(leftovers.is_empty(), "replacement leftovers: {leftovers:?}");
     }
 
     fn tree_snapshot(root: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
