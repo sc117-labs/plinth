@@ -556,7 +556,7 @@ pub fn session_init_message_with_context(_input_mode: &str, max_spoken_tokens: u
         json!({ "kind": "text", "text": system_task_prompt() + "\n" }),
     ];
     if let Some(ctx) = context.map(str::trim).filter(|s| !s.is_empty()) {
-        let capped: String = ctx.chars().take(1200).collect();
+        let capped: String = ctx.chars().take(2500).collect();
         segments.push(json!({ "kind": "text", "text": capped }));
     }
     json!({
@@ -828,6 +828,8 @@ impl LiveEngine {
 pub struct LiveSession {
     pub generation: u64,
     pub input_mode: String,
+    /// The saved conversation this session appends to; /backend events record text entries under it.
+    pub conversation_id: String,
     pub tx: mpsc::UnboundedSender<String>,
     pub tasks: Vec<tokio::task::JoinHandle<()>>,
     pub input_seq: Arc<AtomicU64>,

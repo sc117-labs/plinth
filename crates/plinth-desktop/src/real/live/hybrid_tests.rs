@@ -16,7 +16,7 @@ use tauri::Listener;
 
 const FAKE_HYBRID_SRC: &str = include_str!("../../../tools/fake-live-hybrid-engine.rs");
 
-fn compile_fake_engines(root: &Path) -> EngineLayout {
+pub(super) fn compile_fake_engines(root: &Path) -> EngineLayout {
     std::fs::create_dir_all(root).unwrap();
     let src = root.join("fake-live-hybrid-engine.rs");
     std::fs::write(&src, FAKE_HYBRID_SRC).unwrap();
@@ -39,7 +39,7 @@ fn compile_fake_engines(root: &Path) -> EngineLayout {
     resolve_layout(&bin)
 }
 
-fn write_model_dir(root: &Path) -> PathBuf {
+pub(super) fn write_model_dir(root: &Path) -> PathBuf {
     let dir = root.join("models_fit");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join(FIT_MODEL_FILE), b"fake fit").unwrap();
@@ -63,7 +63,7 @@ fn fake_app(profile: &Path, engine_dir: &Path, model_dir: &Path) -> Arc<App> {
     app
 }
 
-fn free_port_pair() -> (u16, u16) {
+pub(super) fn free_port_pair() -> (u16, u16) {
     let a = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let b = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
     let pa = a.local_addr().unwrap().port();

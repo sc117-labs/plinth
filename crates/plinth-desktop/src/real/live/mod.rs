@@ -2,6 +2,7 @@
 //! audio/frame IPC bridge and the tool/confirmation state. All traffic is loopback-only.
 
 pub mod cmds;
+pub mod conversation;
 pub mod engine;
 pub mod hybrid;
 pub mod model;
@@ -113,6 +114,7 @@ pub async fn status(app: &Arc<App>) -> Value {
             "input_mode": s.input_mode,
             "port": s.port,
             "model": s.model.display().to_string(),
+            "conversation_id": s.conversation_id,
             "generation": s.generation,
         }))
     };
@@ -267,7 +269,7 @@ pub fn build_context_summary(app: &Arc<App>) -> String {
     {
         let downloads = app.live.downloads.lock().unwrap_or_else(|p| p.into_inner());
         for d in downloads.values().filter(|d| d.status == "running") {
-            tasks.push(format!("模型下载 {} 仍在进行（task {}）", d.file, d.task_id));
+            tasks.push(format!("模型下载 {} 仍在进行", d.file));
         }
     }
     {
@@ -328,6 +330,7 @@ pub async fn renew_after_context_full(app: &Arc<App>, handle: &AppHandle, gen: u
     };
     let Some(old) = old else { app.live.renewing.store(false, Ordering::SeqCst); return; };
     let input_mode = old.input_mode.clone();
+    let conversation_id = old.conversation_id.clone();
     let model = old.model.clone();
     old.stop();
     if app.live.gen.load(Ordering::SeqCst) != gen {
@@ -348,7 +351,7 @@ pub async fn renew_after_context_full(app: &Arc<App>, handle: &AppHandle, gen: u
     }
     emit(handle, json!({ "type": "live.context_renewing" }));
     tools::expire_confirmations(app, handle, "context_full");
-    let summary = build_context_summary(app);
+    let summary = conversation::recap_for(app, &conversation_id).unwrap_or_else(|| build_context_summary(app));
     // Give the server a moment to release the old single active session after the close frame.
     tokio::time::sleep(Duration::from_millis(350)).await;
     let init = engine::session_init_message_with_context(&input_mode, max_tokens, Some(&summary));
@@ -377,6 +380,7 @@ pub async fn renew_after_context_full(app: &Arc<App>, handle: &AppHandle, gen: u
                 let session = engine::LiveSession {
                     generation: gen,
                     input_mode: input_mode.clone(),
+                    conversation_id: conversation_id.clone(),
                     tx,
                     tasks,
                     input_seq: Arc::new(AtomicU64::new(0)),
@@ -453,7 +457,36 @@ pub(super) async fn install_started_session(
     Ok(())
 }
 
+fn vram_conflict_error(inst: &crate::real::state::Instance) -> String {
+    let model = if inst.name.trim().is_empty() { inst.file.clone() } else { inst.name.clone() };
+    json!({
+        "code": "live_vram_conflict",
+        "params": {
+            "model": model,
+            "detail": format!("the running model {model} and the Pilot cannot fit together; stop it first or pass stop_instance=true"),
+        }
+    }).to_string()
+}
+
+fn pilot_fit_conflict(app: &Arc<App>, root: &Path, model_path: &Path, hw: &plinth_runtime::HardwareProfile) -> Option<String> {
+    let files = super::qeng::model_files(model_path).ok()?;
+    let adapter = super::engine::adapter(app, root);
+    let facts = super::hw::engine_facts(hw);
+    let report = plinth_engines::fit::check(
+        &adapter, &files, &plinth_engines::types::LaunchOptions::default(),
+        plinth_engines::types::PresetId::Balanced, &facts,
+    );
+    (!report.fits && report.code.as_deref() == Some("not_enough_vram")).then_some(report.message)
+}
+
 pub async fn start(app: &Arc<App>, handle: &AppHandle, input_mode: &str, overrides: &Value) -> Result<Value, String> {
+    start_with_options(app, handle, input_mode, overrides, None, false).await
+}
+
+pub async fn start_with_options(
+    app: &Arc<App>, handle: &AppHandle, input_mode: &str, overrides: &Value,
+    requested_conversation: Option<&str>, stop_instance: bool,
+) -> Result<Value, String> {
     // The caller may still pass audio or omni; sessions always open in omni so camera and screen
     // can be switched mid-call and units may carry zero or one frame.
     let _ = input_mode;
@@ -483,12 +516,26 @@ pub async fn start(app: &Arc<App>, handle: &AppHandle, input_mode: &str, overrid
     // Stop only processes this app started; a foreign engine or port is never touched. This happens
     // after input validation and before reading GPU0 free memory so an old engine still holding VRAM
     // cannot make the new start fail with a false "not enough VRAM" error.
+    // Validate/load the conversation before stopping the old engine, and remember a deployed model
+    // that may block calling the Pilot back.
+    let (conversation_id, existing_conversation) = conversation::load_or_new(app, requested_conversation)?;
+    let recap = existing_conversation.as_ref().map(conversation::build_recap).filter(|r| !r.trim().is_empty());
+    let mut running_instance = {
+        let inst = app.instance.lock().unwrap();
+        matches!(inst.state, "starting" | "running").then(|| inst.clone())
+    };
     // Reserve this start's generation before stopping the old engine or any async probe. A stop
     // after this point increments live.gen, so every later stage sees it and exits without starting.
     let gen = app.live.gen.fetch_add(1, Ordering::SeqCst) + 1;
     stop_owned_session_engine(app, Some(handle), "session_replaced", false).await;
     if app.live.gen.load(Ordering::SeqCst) != gen {
         return Err(coded("live_start_cancelled", ""));
+    }
+    if stop_instance && running_instance.is_some() {
+        if let Err(u) = super::engine::stop_instance(app, handle).await {
+            return Err(coded("live_deploy_stop_failed", &u.plain()));
+        }
+        running_instance = None;
     }
     let hw = app.refresh_hardware().await;
     #[cfg(test)]
@@ -500,8 +547,8 @@ pub async fn start(app: &Arc<App>, handle: &AppHandle, input_mode: &str, overrid
     }
     let eff = if hybrid_mode {
         let manual = overrides.get("max_vram_mib").and_then(Value::as_u64).unwrap_or(0) > 0;
-        let free = if manual {
-            None
+        if manual {
+            hybrid::plan_params(None, overrides).map_err(|e| coded(if e.starts_with("GPU free") { "live_hybrid_vram_too_low" } else { "live_invalid_params" }, &e))?
         } else {
             let value = hybrid::gpu0_free_for_start().await.map_err(|e| coded("live_hybrid_vram_too_low", &e))?;
             #[cfg(test)]
@@ -511,11 +558,25 @@ pub async fn start(app: &Arc<App>, handle: &AppHandle, input_mode: &str, overrid
             if app.live.gen.load(Ordering::SeqCst) != gen {
                 return Err(coded("live_start_cancelled", ""));
             }
-            Some(value)
-        };
-        hybrid::plan_params(free, overrides).map_err(|e| coded(if e.starts_with("GPU free") { "live_hybrid_vram_too_low" } else { "live_invalid_params" }, &e))?
+            match hybrid::plan_params(Some(value), overrides) {
+                Ok(v) => v,
+                Err(e) if e.starts_with("GPU free") => {
+                    if let Some(inst) = running_instance.as_ref() {
+                        return Err(vram_conflict_error(inst));
+                    }
+                    return Err(coded("live_hybrid_vram_too_low", &e));
+                }
+                Err(e) => return Err(coded("live_invalid_params", &e)),
+            }
+        }
     } else {
-        engine::plan_params(&hw, overrides).map_err(|e| coded("live_invalid_params", &e))?
+        let eff = engine::plan_params(&hw, overrides).map_err(|e| coded("live_invalid_params", &e))?;
+        if let Some(inst) = running_instance.as_ref() {
+            if pilot_fit_conflict(app, &root, &model_path, &hw).is_some() {
+                return Err(vram_conflict_error(inst));
+            }
+        }
+        eff
     };
     if app.live.gen.load(Ordering::SeqCst) != gen {
         return Err(coded("live_start_cancelled", ""));
@@ -666,7 +727,7 @@ pub async fn start(app: &Arc<App>, handle: &AppHandle, input_mode: &str, overrid
     }
     emit(handle, json!({ "type": "live.status", "state": "connecting", "port": port, "pid": pid }));
     let max_tokens = eff["max_spoken_tokens"].as_u64().unwrap_or(24) as u32;
-    let init_msg = engine::session_init_message(input_mode, max_tokens);
+    let init_msg = engine::session_init_message_with_context(input_mode, max_tokens, recap.as_deref());
     let client = match engine::connect_backend(port, init_msg).await {
         Ok(c) => c,
         Err(e) => {
@@ -681,6 +742,10 @@ pub async fn start(app: &Arc<App>, handle: &AppHandle, input_mode: &str, overrid
         }
         kill_started_generation(app, gen).await;
         return Err(coded("live_start_cancelled", ""));
+    }
+    if let Err(e) = conversation::ensure_doc(app, &conversation_id) {
+        kill_started_generation(app, gen).await;
+        return Err(e);
     }
     let engine::BackendClient { tx, events, mut tasks } = client;
     let app_events = app.clone();
@@ -702,6 +767,7 @@ pub async fn start(app: &Arc<App>, handle: &AppHandle, input_mode: &str, overrid
     let session = engine::LiveSession {
         generation: gen,
         input_mode: input_mode.to_string(),
+        conversation_id: conversation_id.clone(),
         tx,
         tasks,
         input_seq: Arc::new(AtomicU64::new(0)),
@@ -717,6 +783,7 @@ pub async fn start(app: &Arc<App>, handle: &AppHandle, input_mode: &str, overrid
         "pid": pid,
         "model": model_path.display().to_string(),
         "params": eff,
+        "conversation_id": conversation_id,
         "generation": gen,
     });
     if install_started_session(app, handle, gen, session, started_event).await.is_err() {

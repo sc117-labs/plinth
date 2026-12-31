@@ -28,6 +28,10 @@ pub struct LiveStartReq {
     input_mode: String,
     #[serde(default)]
     params: Value,
+    #[serde(default)]
+    conversation_id: Option<String>,
+    #[serde(default)]
+    stop_instance: Option<bool>,
 }
 
 fn default_mode() -> String {
@@ -36,8 +40,34 @@ fn default_mode() -> String {
 
 #[tauri::command]
 pub async fn live_start(handle: AppHandle, app: A<'_>, req: LiveStartReq) -> R<Value> {
-    let params = if req.params.is_null() { json!({}) } else { req.params };
-    super::start(app.inner(), &handle, &req.input_mode, &params).await
+    let mut params = if req.params.is_null() { json!({}) } else { req.params };
+    let stop_instance = req.stop_instance.or_else(|| params.get("stop_instance").and_then(Value::as_bool)).unwrap_or(false);
+    if let Some(m) = params.as_object_mut() {
+        m.remove("conversation_id");
+        m.remove("stop_instance");
+    }
+    super::start_with_options(app.inner(), &handle, &req.input_mode, &params, req.conversation_id.as_deref(), stop_instance).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiveHistoryReq {
+    id: String,
+}
+
+#[tauri::command]
+pub fn live_history_list(app: A<'_>) -> R<Value> {
+    Ok(super::conversation::list(app.inner()))
+}
+
+#[tauri::command]
+pub fn live_history_get(app: A<'_>, req: LiveHistoryReq) -> R<Value> {
+    super::conversation::get(app.inner(), &req.id)
+}
+
+#[tauri::command]
+pub fn live_history_delete(app: A<'_>, req: LiveHistoryReq) -> R<Value> {
+    super::conversation::delete(app.inner(), &req.id)
 }
 
 #[tauri::command]

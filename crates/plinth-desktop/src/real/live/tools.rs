@@ -652,6 +652,7 @@ fn coded_detail_text(v: &Value, depth: usize) -> Option<String> {
 /// the page and the model. Runs even when the Live session has already ended.
 pub(super) async fn finish_download_record(
     app: &Arc<App>, handle: &AppHandle, key: &str, say: &str, task: &str, card_id: &str, ctl: Option<&Arc<TaskCtl>>,
+    conversation_id: Option<&str>,
 ) -> String {
     let cancelled = ctl.is_some_and(|c| c.cancelled.load(Ordering::SeqCst));
     let guard_hit = ctl.is_some_and(|c| c.guard_hit.load(Ordering::SeqCst));
@@ -715,6 +716,9 @@ pub(super) async fn finish_download_record(
         "model": say,
         "error": reason,
     }));
+    if let Some(cid) = conversation_id {
+        super::conversation::append_entry(app, cid, "tool", &msg, Some("download_model"), Some(status));
+    }
     send_standalone_event(app, msg, standalone_event_id(app)).await;
     status.to_string()
 }
@@ -757,6 +761,10 @@ pub fn expire_confirmations(app: &Arc<App>, handle: &AppHandle, reason: &str) ->
     let old: Vec<PendingConfirm> = st.pending.drain().map(|(_, v)| v).collect();
     let mut out = Vec::new();
     for p in old {
+        if let Some(cid) = p.payload["conversation_id"].as_str() {
+            let tool = p.card["tool"].as_str().unwrap_or(&p.kind);
+            super::conversation::resolve_confirm(app, cid, tool, "expired");
+        }
         emit_live(handle, json!({ "type": "live.confirm.resolved", "id": p.id, "status": "expired", "reason": reason }));
         out.push((p.id, p.tool_call_ids));
     }
@@ -859,6 +867,10 @@ async fn plan_download_target(app: &Arc<App>, handle: &AppHandle, name: &str, qu
 
 pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_id: String, name: String, arguments: Option<Value>) {
     let tool_confirm_gen = confirm_generation(&app);
+    let conversation_id = {
+        let sess = app.live.session.lock().await;
+        sess.as_ref().filter(|s| s.generation == gen).map(|s| s.conversation_id.clone())
+    };
     let emit_result = |payload: Value| {
         let p = payload.clone();
         emit_live(&handle, p);
@@ -867,6 +879,9 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
         Ok(c) => c,
         Err(e) => {
             let result = json!({ "status": "error", "error": { "code": "invalid_arguments", "detail": e } });
+            if let Some(cid) = &conversation_id {
+                super::conversation::append_entry(&app, cid, "tool", &format!("invalid arguments: {e}"), Some(&name), Some("error"));
+            }
             send_tool_result(&app, &call_id, result.clone()).await;
             emit_result(json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": name, "ok": false, "summary": result }));
             return;
@@ -876,10 +891,17 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
         ToolCall::GetHardware | ToolCall::ListLocalModels | ToolCall::SearchModels { .. } | ToolCall::ListEngines => {
             match execute_read(&app, &parsed).await {
                 Ok(result) => {
+                    if let Some(cid) = &conversation_id {
+                        let text: String = serde_json::to_string(&result).unwrap_or_default().chars().take(1600).collect();
+                        super::conversation::append_entry(&app, cid, "tool", &text, Some(&name), Some("ok"));
+                    }
                     send_tool_result_to(&app, &call_id, result.clone()).await;
                     emit_result(json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": name, "ok": true, "summary": result }));
                 }
                 Err(e) => {
+                    if let Some(cid) = &conversation_id {
+                        super::conversation::append_entry(&app, cid, "tool", &e.chars().take(1000).collect::<String>(), Some(&name), Some("error"));
+                    }
                     let result = json!({ "status": "error", "detail": e });
                     send_tool_result_to(&app, &call_id, result.clone()).await;
                     emit_result(json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": name, "ok": false, "summary": result }));
@@ -985,8 +1007,12 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
                             "total_bytes": total,
                             "breakdown": breakdown,
                             "plan": plan,
+                            "conversation_id": conversation_id,
                         }),
                     };
+                    if let Some(cid) = &conversation_id {
+                        super::conversation::append_entry(&app, cid, "confirm", &format!("确认下载 {}，约 {:.1} GB", say, total as f64 / 1_000_000_000.0), Some("download_model"), Some("pending"));
+                    }
                     if let Err(ids) = register_pending(&app, &handle, pending) {
                         for id in ids {
                             send_tool_result(&app, &id, json!({"status":"cancelled","reason":"user_barged_in"})).await;
@@ -1146,8 +1172,12 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
                 payload: json!({
                     "repo": repo, "file": file_name, "library_id": library_id,
                     "revision": revision, "display": display,
+                    "conversation_id": conversation_id,
                 }),
             };
+            if let Some(cid) = &conversation_id {
+                super::conversation::append_entry(&app, cid, "confirm", &format!("确认启动 {}", display), Some("start_engine"), Some("pending"));
+            }
             if let Err(ids) = register_pending(&app, &handle, pending) {
                 for id in ids {
                     send_tool_result(&app, &id, json!({"status":"cancelled","reason":"user_barged_in"})).await;
@@ -1218,8 +1248,11 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
                 tool_call_ids: vec![call_id.clone()],
                 signature,
                 card,
-                payload: json!({ "target": target, "model": model }),
+                payload: json!({ "target": target, "model": model, "conversation_id": conversation_id }),
             };
+            if let Some(cid) = &conversation_id {
+                super::conversation::append_entry(&app, cid, "confirm", &format!("确认停止 {}", target), Some("stop_engine"), Some("pending"));
+            }
             if let Err(ids) = register_pending(&app, &handle, pending) {
                 for id in ids {
                     send_tool_result(&app, &id, json!({"status":"cancelled","reason":"user_barged_in"})).await;
@@ -1261,6 +1294,13 @@ async fn handle_server_event_inner(app: Arc<App>, handle: AppHandle, gen: u64, e
     if ty == "response.spoken.end" {
         if let Some(text) = event["full_text"].as_str().filter(|s| !s.trim().is_empty()) {
             super::note_recent_turn(&app, text);
+            let cid = {
+                let sess = app.live.session.lock().await;
+                sess.as_ref().filter(|s| s.generation == gen).map(|s| s.conversation_id.clone())
+            };
+            if let Some(cid) = cid {
+                super::conversation::append_entry(&app, &cid, "assistant", text, None, None);
+            }
         }
     }
     if ty == "response.tool_call.done" {
@@ -1322,6 +1362,9 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
     };
     let pending = match decision {
         Decision::Decline(p) => {
+            if let Some(cid) = p.payload["conversation_id"].as_str() {
+                super::conversation::resolve_confirm(app, cid, &p.card["tool"].as_str().unwrap_or(&p.kind), "declined");
+            }
             for cid in &p.tool_call_ids {
                 send_tool_result(app, cid, json!({ "status": "user_declined", "tool": p.kind })).await;
             }
@@ -1330,6 +1373,10 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
         }
         Decision::Proceed(p) => p,
     };
+    let pending_conversation = pending.payload["conversation_id"].as_str().map(str::to_string);
+    if let Some(cid) = pending_conversation.as_deref() {
+        super::conversation::resolve_confirm(app, cid, &pending.card["tool"].as_str().unwrap_or(&pending.kind), "confirmed");
+    }
     emit_live(handle, json!({ "type": "live.confirm.resolved", "id": id, "status": if allow { "confirmed" } else { "declined" }, "offline_pilot": offline_pilot }));
     match pending.kind.as_str() {
         "download_model" => {
@@ -1387,8 +1434,11 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
                 for cid in &pending.tool_call_ids {
                     send_tool_result(app, cid, result.clone()).await;
                 }
+                if let Some(cid) = pending_conversation.as_deref() {
+                    super::conversation::append_entry(app, cid, "tool", &format!("下载已开始：{}，约 {:.1} GB", say, total as f64 / 1_000_000_000.0), Some("download_model"), Some("running"));
+                }
                 emit_live(handle, json!({ "type": "live.tool.status", "id": id, "status": "running", "task_id": task, "tool": "download_model" }));
-                let (app2, h2, key2, rev, card_id, say2) = (app.clone(), handle.clone(), key_hint.clone(), live_plan.revision.clone(), id_owned.clone(), say.clone());
+                let (app2, h2, key2, rev, card_id, say2, conv2) = (app.clone(), handle.clone(), key_hint.clone(), live_plan.revision.clone(), id_owned.clone(), say.clone(), pending_conversation.clone());
                 let t2 = task.clone();
                 let ctl2 = ctl.clone();
                 tokio::spawn(async move {
@@ -1427,6 +1477,9 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
                     } else {
                         format!("下载失败：{}。原因：{}。", say2, reason.as_deref().unwrap_or("下载中断"))
                     };
+                    if let Some(cid) = conv2.as_deref() {
+                        super::conversation::append_entry(&app2, cid, "tool", &msg, Some("download_model"), Some(status));
+                    }
                     emit_live(&h2, json!({ "type": "live.tool.status", "id": card_id, "status": status, "task_id": t2, "tool": "download_model", "model": say2, "error": reason }));
                     send_standalone_event(&app2, msg, standalone_event_id(&app2)).await;
                 });
@@ -1476,8 +1529,11 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
             for cid in &pending.tool_call_ids {
                 send_tool_result(app, cid, result.clone()).await;
             }
+            if let Some(cid) = pending_conversation.as_deref() {
+                super::conversation::append_entry(app, cid, "tool", &format!("下载已开始：{}，约 {:.1} GB", say, total as f64 / 1_000_000_000.0), Some("download_model"), Some("running"));
+            }
             emit_live(handle, json!({ "type": "live.tool.status", "id": id, "status": "running", "task_id": task, "tool": "download_model" }));
-            let (app2, h2, key2, say2, task2, card_id) = (app.clone(), handle.clone(), key_hint, say.clone(), task.clone(), id_owned.clone());
+            let (app2, h2, key2, say2, task2, card_id, conv2) = (app.clone(), handle.clone(), key_hint, say.clone(), task.clone(), id_owned.clone(), pending_conversation.clone());
             tokio::spawn(async move {
                 let ctl = app2.tasks.lock().unwrap().get(&task2).cloned();
                 let mut last_pct = -1i64;
@@ -1510,7 +1566,7 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
                 }
                 // The Live call may have ended while this download kept going: record and announce
                 // the outcome anyway so a failure is never silent.
-                finish_download_record(&app2, &h2, &key2, &say2, &task2, &card_id, ctl.as_ref()).await;
+                finish_download_record(&app2, &h2, &key2, &say2, &task2, &card_id, ctl.as_ref(), conv2.as_deref()).await;
             });
             return Ok(result);
         }
@@ -1534,8 +1590,11 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
             for cid in &pending.tool_call_ids {
                 send_tool_result(app, cid, result.clone()).await;
             }
+            if let Some(cid) = pending_conversation.as_deref() {
+                super::conversation::append_entry(app, cid, "tool", &format!("模型正在启动：{}", display), Some("start_engine"), Some("running"));
+            }
             emit_live(handle, json!({ "type": "live.tool.status", "id": id, "status": "running", "tool": "start_engine", "model": display }));
-            let (app2, h2, task_key, card_id) = (app.clone(), handle.clone(), format!("live_start_{}", now_ms()), id_owned.clone());
+            let (app2, h2, task_key, card_id, conv2) = (app.clone(), handle.clone(), format!("live_start_{}", now_ms()), id_owned.clone(), pending_conversation.clone());
             tokio::spawn(async move {
                 let res = super::super::engine::start_instance_approved_with_build(
                     &app2,
@@ -1553,11 +1612,18 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
                 .await;
                 match res {
                     Ok(()) => {
+                        if let Some(cid) = conv2.as_deref() {
+                            super::conversation::append_entry(&app2, cid, "tool", &format!("模型已启动：{} 正在运行", display), Some("start_engine"), Some("done"));
+                        }
                         emit_live(&h2, json!({ "type": "live.tool.status", "id": card_id, "status": "done", "tool": "start_engine", "model": display }));
                         send_standalone_event(&app2, format!("模型已启动：{} 正在运行。", display), standalone_event_id(&app2)).await;
                     }
                     Err(u) => {
                         let why = u.coded.to_json();
+                        let err_text = u.plain();
+                        if let Some(cid) = conv2.as_deref() {
+                            super::conversation::append_entry(&app2, cid, "tool", &format!("模型没有启动成功：{}：{}", display, err_text), Some("start_engine"), Some("failed"));
+                        }
                         emit_live(&h2, json!({ "type": "live.tool.status", "id": card_id, "status": "failed", "tool": "start_engine", "model": display, "error": why }));
                         let _ = task_key;
                         send_standalone_event(&app2, format!("模型没有启动成功：{}。", display), standalone_event_id(&app2)).await;
@@ -1578,8 +1644,11 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
             for cid in &pending.tool_call_ids {
                 send_tool_result(app, cid, result.clone()).await;
             }
+            if let Some(cid) = pending_conversation.as_deref() {
+                super::conversation::append_entry(app, cid, "tool", &format!("正在停止：{}", target), Some("stop_engine"), Some("running"));
+            }
             emit_live(handle, json!({ "type": "live.tool.status", "id": id, "status": "running", "tool": "stop_engine", "target": target }));
-            let (app2, h2, task_key, card_id) = (app.clone(), handle.clone(), format!("live_stop_{}", now_ms()), id_owned.clone());
+            let (app2, h2, task_key, card_id, conv2) = (app.clone(), handle.clone(), format!("live_stop_{}", now_ms()), id_owned.clone(), pending_conversation.clone());
             tokio::spawn(async move {
                 let res = if target == "pilot" {
                     let stopped = super::stop_owned_inner(&app2, &h2).await;
@@ -1589,11 +1658,17 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
                 };
                 match res {
                     Ok(()) => {
+                        if let Some(cid) = conv2.as_deref() {
+                            super::conversation::append_entry(&app2, cid, "tool", "已停止", Some("stop_engine"), Some("done"));
+                        }
                         emit_live(&h2, json!({ "type": "live.tool.status", "id": card_id, "status": "done", "tool": "stop_engine", "target": target }));
                         let _ = task_key;
                         send_standalone_event(&app2, "已经停止。".to_string(), standalone_event_id(&app2)).await;
                     }
                     Err(e) => {
+                        if let Some(cid) = conv2.as_deref() {
+                            super::conversation::append_entry(&app2, cid, "tool", &format!("没有停止成功：{e}"), Some("stop_engine"), Some("failed"));
+                        }
                         emit_live(&h2, json!({ "type": "live.tool.status", "id": card_id, "status": "failed", "tool": "stop_engine", "target": target, "error": e }));
                         let _ = (&task_key, &e);
                         send_standalone_event(&app2, "没有停止成功，可以在 Live 页面看到错误。".to_string(), standalone_event_id(&app2)).await;

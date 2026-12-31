@@ -217,3 +217,18 @@ pub async fn live_component_install() -> R<Value> {
 pub async fn live_set_paths(_req: Value) -> R<Value> {
     Ok(mock_live_status())
 }
+
+#[tauri::command]
+pub fn live_history_list() -> R<Value> {
+    Ok(json!([]))
+}
+
+#[tauri::command]
+pub fn live_history_get(_req: Value) -> R<Value> {
+    Err(json!({ "code": "live_history_not_found", "params": {} }).to_string())
+}
+
+#[tauri::command]
+pub fn live_history_delete(_req: Value) -> R<Value> {
+    Err(json!({ "code": "live_history_not_found", "params": {} }).to_string())
+}

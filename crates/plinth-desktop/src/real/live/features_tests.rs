@@ -1,5 +1,6 @@
 //! Live feature tests: speech-safe names (Part A), conversation store (Part D), deploy handoff (Part E).
 use super::super::engine::{LiveSession, MODEL_COMPONENTS, MODEL_FILE, MODEL_REPO};
+use super::super::conversation;
 use super::super::tools;
 use super::super::*;
 use super::{real_handle, wait_events_until};
@@ -78,6 +79,7 @@ async fn tool_results_strip_task_ids_and_download_breakdown_matches_card_total()
     *app.live.session.lock().await = Some(LiveSession {
         generation: 1,
         input_mode: "omni".into(),
+        conversation_id: "conv-test".into(),
         tx,
         tasks: vec![],
         input_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -136,6 +138,7 @@ async fn download_confirm_result_has_confirmation_total_breakdown_and_no_task_id
     *app.live.session.lock().await = Some(LiveSession {
         generation: 1,
         input_mode: "omni".into(),
+        conversation_id: "conv-test".into(),
         tx,
         tasks: vec![],
         input_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -336,7 +339,7 @@ async fn ending_a_live_call_keeps_prepare_download_running_and_failures_are_visi
     });
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     *app.live.session.lock().await = Some(LiveSession {
-        generation: 1, input_mode: "omni".into(), tx, tasks: vec![],
+        generation: 1, input_mode: "omni".into(), conversation_id: "conv-test".into(), tx, tasks: vec![],
         input_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         model: std::path::PathBuf::from("m.gguf"), port: 1,
@@ -366,7 +369,7 @@ async fn ending_a_live_call_keeps_prepare_download_running_and_failures_are_visi
         "download".into(), json!({"state": "error", "bytes_done": 20_971_520u64, "bytes_total": 100_000_000u64, "error": {"message": "connection reset by peer"}}),
     );
     ctl.done.store(true, Ordering::SeqCst);
-    let status = tools::finish_download_record(&app, &handle, "k", "Demo Model", "task-9", "confirm-1", Some(&ctl)).await;
+    let status = tools::finish_download_record(&app, &handle, "k", "Demo Model", "task-9", "confirm-1", Some(&ctl), None).await;
     assert_eq!(status, "failed");
     let rec = app.live.downloads.lock().unwrap().get("k").cloned().unwrap();
     assert_eq!(rec.status, "failed");
@@ -385,4 +388,127 @@ async fn ending_a_live_call_keeps_prepare_download_running_and_failures_are_visi
     let dl = st["downloads"].as_array().unwrap();
     assert!(dl.iter().any(|d| d["status"] == "failed" && d["error"].as_str().is_some_and(|e| e.contains("connection reset"))), "{st}");
 
+}
+
+#[test]
+fn conversations_save_list_get_delete_and_reject_traversal() {
+    let d = tempfile::tempdir().unwrap();
+    let app = App::for_test(d.path());
+    let dir = conversation::conversations_dir(&app);
+    assert_eq!(dir, d.path().join("live/conversations"));
+    let _ = conversation::ensure_doc(&app, "conv-a").unwrap();
+    let entry = conversation::append_entry(&app, "conv-a", "assistant", "你好，这是第一段回答", None, None).unwrap();
+    assert_eq!(entry["kind"], "assistant");
+    assert!(conversation::append_entry(&app, "conv-a", "tool", "硬件结果", Some("get_hardware"), Some("ok")).is_some());
+    conversation::append_entry(&app, "conv-a", "confirm", "确认下载模型", Some("download_model"), Some("pending"));
+    assert!(conversation::resolve_confirm(&app, "conv-a", "download_model", "confirmed"));
+    conversation::record_deploy(&app, "conv-a", "running", "已部署模型；端口 19095；设置 context_length 8192", Some(&json!({"context_length": 8192, "preset": "balanced"})));
+    let doc = conversation::get(&app, "conv-a").unwrap();
+    assert_eq!(doc["id"], "conv-a");
+    assert!(doc["created_ms"].as_u64().unwrap() > 0);
+    assert!(doc["updated_ms"].as_u64().unwrap() >= doc["created_ms"].as_u64().unwrap());
+    assert!(doc["title"].as_str().unwrap().contains("你好"));
+    let entries = doc["entries"].as_array().unwrap();
+    assert_eq!(entries.len(), 4);
+    assert_eq!(entries[0]["kind"], "assistant");
+    assert_eq!(entries[1]["kind"], "tool");
+    assert_eq!(entries[1]["tool"], "get_hardware");
+    assert_eq!(entries[1]["status"], "ok");
+    assert_eq!(entries[2]["kind"], "confirm");
+    assert_eq!(entries[2]["status"], "confirmed");
+    assert_eq!(entries[3]["kind"], "deploy");
+    assert_eq!(entries[3]["status"], "running");
+    assert!(!doc.to_string().contains("audio_base64") && !doc.to_string().contains("video_frames"));
+    let file = dir.join("conv-a.json");
+    assert!(file.is_file());
+    let raw: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+    assert_eq!(raw, doc);
+    conversation::ensure_doc(&app, "conv-b").unwrap();
+    let list = conversation::list(&app);
+    assert_eq!(list.as_array().unwrap().len(), 2);
+    assert_eq!(list[0]["id"], "conv-b");
+    assert_eq!(list[1]["count"], 4);
+    for bad in ["../conv-a", "a/b", "..", "a\\b", "a.b", ""] {
+        assert!(conversation::get(&app, bad).unwrap_err().contains("live_history_invalid_id"), "{bad}");
+        assert!(conversation::delete(&app, bad).unwrap_err().contains("live_history_invalid_id"), "{bad}");
+    }
+    conversation::delete(&app, "conv-a").unwrap();
+    assert!(conversation::get(&app, "conv-a").unwrap_err().contains("live_history_not_found"));
+    assert!(!file.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn conversation_start_recap_append_renew_and_live_started_id() {
+    use tauri::Listener;
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path();
+    let layout = super::hybrid_tests::compile_fake_engines(root);
+    let model_dir = super::hybrid_tests::write_model_dir(root);
+    let app = Arc::new(App::for_test(&root.join("profile-conv")));
+    {
+        let mut ui = app.ui.lock().unwrap();
+        ui["notifications"] = json!(false);
+        ui["live_engine_dir"] = json!(layout.dir.as_ref().unwrap().display().to_string());
+        ui["live_model_dir"] = json!(model_dir.display().to_string());
+    }
+    let handle = real_handle(&app).await;
+    let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let sink = events.clone();
+    handle.listen("live://event", move |event| {
+        if let Ok(v) = serde_json::from_str::<Value>(event.payload()) { sink.lock().unwrap().push(v); }
+    });
+    conversation::ensure_doc(&app, "conv-old").unwrap();
+    conversation::append_entry(&app, "conv-old", "assistant", "之前商量好要部署 Gemma 四 E二 B it", None, None);
+    conversation::append_entry(&app, "conv-old", "tool", "内存够用，显存也充足", Some("get_hardware"), Some("ok"));
+    conversation::record_deploy(&app, "conv-old", "running", "已部署 Gemma 四 E二 B it；端口 19123；加载 7.5 秒；context_length 8192；preset balanced", Some(&json!({"context_length": 8192, "preset": "balanced"})));
+    let doc = conversation::get(&app, "conv-old").unwrap();
+    let recap = conversation::build_recap(&doc);
+    assert!(recap.chars().count() <= 2500, "{}", recap.chars().count());
+    let dpos = recap.find("已部署").unwrap();
+    let tpos = recap.find("最近工具结果").unwrap();
+    let apos = recap.find("最近回答").unwrap();
+    assert!(dpos < tpos && tpos < apos, "deploy must come first: {recap}");
+    let (hp, pp) = super::hybrid_tests::free_port_pair();
+    let started = super::super::start_with_options(&app, &handle, "audio", &json!({
+        "max_vram_mib": 4096, "http_port": hp, "poly_port": pp,
+        "ready_timeout_ms": 4000, "health_timeout_ms": 4000, "init_timeout_ms": 4000,
+    }), Some("conv-old"), false).await.expect("start continuing conversation");
+    assert_eq!(started["session"]["conversation_id"], "conv-old");
+    let seen = wait_events_until(&events, Duration::from_secs(5), |evs| evs.iter().any(|e| e["type"] == "session.created")).await;
+    let started_ev = seen.iter().find(|e| e["type"] == "live.started").expect("live.started");
+    assert_eq!(started_ev["conversation_id"], "conv-old");
+    let temp = { app.live.engine.lock().await.as_ref().unwrap().temp_dir.clone() };
+    let ws_init: Value = serde_json::from_str(&std::fs::read_to_string(temp.join("fake_ws_init")).unwrap()).unwrap();
+    let segs = ws_init["payload"]["system"]["segments"].as_array().unwrap();
+    assert_eq!(segs.len(), 3, "recap segment is seeded into session.init");
+    let seeded = segs[2]["text"].as_str().unwrap();
+    assert!(seeded.contains("已部署 Gemma 四 E二 B it") && seeded.contains("端口 19123"));
+    assert!(seeded.find("已部署").unwrap() < seeded.find("最近工具结果").unwrap());
+    let gen = started_ev["generation"].as_u64().unwrap();
+    tools::handle_server_event(app.clone(), handle.clone(), gen, json!({"type":"response.spoken.end","full_text":"好的，已经记下了"})).await;
+    tools::handle_tool_call(app.clone(), handle.clone(), gen, "call-list".into(), "list_local_models".into(), Some(json!({}))).await;
+    let after = conversation::get(&app, "conv-old").unwrap();
+    let entries = after["entries"].as_array().unwrap();
+    assert!(entries.iter().any(|e| e["kind"] == "assistant" && e["text"].as_str().unwrap().contains("已经记下了")));
+    assert!(entries.iter().any(|e| e["kind"] == "tool" && e["tool"] == "list_local_models"));
+    let _ = std::fs::remove_file(temp.join("fake_ws_init"));
+    tools::handle_server_event(app.clone(), handle.clone(), gen, json!({"type":"session.closed","reason":"context_full"})).await;
+    let renewed = wait_events_until(&events, Duration::from_secs(10), |evs| evs.iter().any(|e| e["type"] == "live.context_renewed")).await;
+    let cre = renewed.iter().find(|e| e["type"] == "live.context_renewed").expect("context renewed");
+    assert!(cre["summary"].as_str().unwrap().contains("已部署 Gemma 四 E二 B it"), "{cre}");
+    let ws_init2: Value = serde_json::from_str(&std::fs::read_to_string(temp.join("fake_ws_init")).unwrap()).unwrap();
+    let seeded2 = ws_init2["payload"]["system"]["segments"][2]["text"].as_str().unwrap();
+    assert!(seeded2.contains("已部署 Gemma 四 E二 B it"));
+    assert!(seeded2.chars().count() <= 2500);
+    assert_eq!(app.live.session.lock().await.as_ref().unwrap().conversation_id, "conv-old");
+    stop(&app, &handle).await;
+    let (hp, pp) = super::hybrid_tests::free_port_pair();
+    let fresh = super::super::start(&app, &handle, "audio", &json!({
+        "max_vram_mib": 4096, "http_port": hp, "poly_port": pp,
+        "ready_timeout_ms": 4000, "health_timeout_ms": 4000, "init_timeout_ms": 4000,
+    })).await.expect("new conversation start");
+    let new_id = fresh["session"]["conversation_id"].as_str().expect("new conversation id").to_string();
+    assert_ne!(new_id, "conv-old");
+    assert!(conversation::conversations_dir(&app).join(format!("{new_id}.json")).is_file());
+    stop(&app, &handle).await;
 }
