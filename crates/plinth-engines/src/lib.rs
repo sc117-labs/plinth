@@ -59,6 +59,7 @@ pub mod kvmem;
 pub mod kvsupport;
 pub mod launchfile;
 pub mod library;
+pub mod live_engine;
 pub mod llama_cpp;
 pub mod manage;
 pub mod metrics;

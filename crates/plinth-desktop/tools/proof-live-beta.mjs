@@ -326,7 +326,7 @@ for (const { lang, theme } of L) {
         title: document.querySelector('.live-title')?.innerText || '',
       }));
       assert.ok(facts.badge, 'Live rail entry has a beta badge');
-      assert.ok(/Windows\/Linux x64.*NVIDIA GPU.*(VRAM|显存).*(RAM|内存)/.test(facts.req), 'requirements line names OS, GPU, VRAM and RAM');
+      assert.ok(/Windows x64.*NVIDIA RTX 40\/50.*(VRAM|显存).*(RAM|内存)/.test(facts.req), 'requirements line names OS, GPU, VRAM and RAM');
       console.log('idle facts', lang, JSON.stringify(facts));
     }
     await shot(u, `01-idle-${sizeName}-${lang}-${theme}`);
@@ -700,6 +700,8 @@ for (const mode of ['empty', 'error']) {
   await shot(u, '49-settings-plain-engine-before-pick-en-light');
   await u.page.evaluate(() => { window.__mockLive.nextFolder = 'F:\\Plinth\\hybrid-engine'; });
   await u.page.click('[data-action="live-pick-engine"]');
+  await u.page.waitForSelector('#dlg-live-settings[open]');
+  await u.page.click('[data-action="live-advanced"]');
   await u.page.waitForSelector('#live-p-max-vram');
   assert.equal(await u.page.locator('#live-p-ncmoe').count(), 0, 'hybrid form replaces the llama.cpp fields after the engine kind changes');
   await u.page.fill('#live-p-max-vram', '6144');

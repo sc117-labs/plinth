@@ -758,7 +758,20 @@ test('Live page fixes: simple settings, one-click model download, stages, histor
   assert.match(call, /status\.downloads/);
   assert.match(call, /status\.session/);
   assert.match(screen, /session\.restoreFromStatus\(status\)/);
-  assert.match(settings, /live\.engine_no_download/, 'the engine row says plainly that there is nothing to download yet');
+  assert.match(settings, /const modelDownloads = [\s\S]*?tierPicker\.picker[\s\S]*?live-model-download/);
+  assert.match(settings, /const modelBody = [^\n]*modelDownloads/);
+  assert.match(screen, /const next = await api\.liveSetPaths\(engineDir, modelDir\);[\s\S]*?drawShell\(root, next\);[\s\S]*?openDlg\(\$\('#dlg-live-settings', root\)\)/);
+  assert.match(info, /function infoId\(label, points\)[\s\S]*?Math\.imul/);
+  assert.doesNotMatch(info, /\+\+counter/);
+  assert.match(read('../../../docs/live.md'), /answer_confirm[\s\S]*?TTS echo[\s\S]*?Deploying a model ends the current voice call/);
+  assert.doesNotMatch(read('../../../docs/live.md'), /voice "okay"\s*\n?\s*never confirms/);
+  assert.match(settings, /data-action="live-component-download"/);
+  assert.match(settings, /data-action="live-component-cancel"/);
+  assert.match(settings, /live\.engine_unsupported_gpu/);
+  assert.match(settings, /live\.engine_unsupported_os/);
+  assert.match(call, /export async function downloadComponent/);
+  assert.match(call, /api\.liveComponentInstall\(\)/);
+  assert.match(call, /payload\.kind === 'live_engine'/);
   // 3: a failed deploy is told from its code, the raw text is one press away
   assert.match(screen, /d\.error_info\?\.code \? msgText\(d\.error_info\)/);
   // 5: stages

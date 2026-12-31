@@ -3,15 +3,16 @@
 import { esc, ico } from '../util.js';
 import { ta } from '../i18n.js';
 
-/** A stable, content-based id: an unchanged explanation keeps its DOM and stays open while a status refreshes. */
-function infoId(label, key, rows) {
-  const text = `${label}|${key}|${rows}`;
-  let h = 2166136261;
-  for (let i = 0; i < text.length; i += 1) {
-    h ^= text.charCodeAt(i);
-    h = Math.imul(h, 16777619);
+/** Stable id from the button's content, so identical status renders produce identical HTML and
+ *  an open explanation is not replaced/closed by every audio or progress update. */
+function infoId(label, points) {
+  const raw = `${label}|${points.map((p) => `${p?.icon || ''}:${p?.text || ''}`).join('|')}`;
+  let hash = 2166136261;
+  for (let i = 0; i < raw.length; i += 1) {
+    hash ^= raw.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
   }
-  return `live-info-${(h >>> 0).toString(36)}`;
+  return `live-info-${(hash >>> 0).toString(36)}`;
 }
 
 /**
@@ -20,8 +21,9 @@ function infoId(label, key, rows) {
  * @param {string} [key] stable owner id when two controls can carry the same points (a card or run id)
  */
 export function infoButton(points, label = 'live.info', key = '') {
-  const rows = points.filter((p) => p && p.text).map((p) => `<li>${ico(p.icon || 'info', true)}<span>${esc(p.text)}</span></li>`).join('');
-  const id = infoId(label, key, rows);
+  const shown = points.filter((p) => p && p.text);
+  const id = infoId(key ? `${label}|${key}` : label, shown);
+  const rows = shown.map((p) => `<li>${ico(p.icon || 'info', true)}<span>${esc(p.text)}</span></li>`).join('');
   return `<span class="live-info">
     <button type="button" class="live-info-btn" data-action="live-info" aria-expanded="false" aria-controls="${id}" aria-label="${ta(label)}" title="${ta(label)}">${ico('info', true)}</button>
     <ul class="live-info-card" id="${id}" role="group" hidden>${rows}</ul>

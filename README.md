@@ -54,7 +54,7 @@ The model runs on your hardware, so your conversations stay there too. No accoun
 - **Models you already have.** Import a folder without copying it when it is on the same drive.
 - **Your own settings.** Context length, GPU layers and cache are adjustable, and each model can keep several named profiles.
 - **Numbers.** A live monitor, and a benchmark to compare engines on this PC.
-- **Live voice (Beta).** Talk, show a camera or screen to a local MiniCPM-o 5.5, and dictate into chat. Needs Windows/Linux x64, NVIDIA GPU (GPU0), 8 GB VRAM (16 GB recommended) and 16 GB RAM. [Live notes](docs/live.md)
+- **Live voice (Beta).** Talk, show a camera or screen to a local MiniCPM-o 5.5, and dictate into chat. Needs Windows x64, NVIDIA RTX 40/50, 8 GB VRAM (16 GB recommended) and 16 GB RAM. [Live notes](docs/live.md)
 
 <a id="screenshots"></a>
 

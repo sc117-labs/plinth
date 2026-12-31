@@ -70,6 +70,8 @@ export const call = {
   detached: null,
   /** The one-click model download: task id, state, percentage and bytes. It survives a page reload (live_status lists it). */
   modelDl: null,
+  /** The one-click engine component download, likewise restored from live_status.downloads after a reload. */
+  componentDl: null,
 };
 
 /** Cards already answered: a slow snapshot must not bring one back. */
@@ -537,7 +539,24 @@ export async function cancelModelDownload(taskId) {
   if (taskId) await api.downloadCancel(taskId);
 }
 
+/** The one-click engine download; a healthy install answers `present` and just refreshes status. */
+export async function downloadComponent() {
+  const started = await api.liveComponentInstall();
+  if (started?.status === 'present') {
+    call.componentDl = { state: 'done', task_id: '', pct: 1 };
+    setStatusInfo(await api.liveStatus());
+    return;
+  }
+  call.componentDl = { state: 'running', task_id: started?.task_id || '', pct: 0, bytes_done: 0, bytes_total: Number(started?.bytes_total) || 0, step: 'download' };
+  changed('component-download');
+}
+
+export async function cancelComponentDownload(taskId) {
+  if (taskId) await api.downloadCancel(taskId);
+}
+
 const FIT_REPO = 'SC117/MiniCPM-o-5_5-FIT-GGUF';
+const LIVE_ENGINE_REPO = 'sc117-labs/plinth-live-engine';
 
 /**
  * What a reload loses and the backend still has: the running model download and a call that is still going. The download shows
@@ -546,7 +565,12 @@ const FIT_REPO = 'SC117/MiniCPM-o-5_5-FIT-GGUF';
 export function restoreFromStatus(status) {
   if (!status) return;
   for (const d of status.downloads || []) {
-    if (d.repo === FIT_REPO) {
+    if (d.repo === LIVE_ENGINE_REPO) {
+      const state = d.status === 'running' ? 'running' : d.status === 'done' ? 'done' : d.status === 'failed' ? 'error' : 'cancelled';
+      if (!call.componentDl || call.componentDl.task_id === d.task_id || call.componentDl.state !== 'running') {
+        call.componentDl = { task_id: d.task_id, state, pct: d.bytes_total ? d.bytes_done / d.bytes_total : 0, bytes_done: d.bytes_done, bytes_total: d.bytes_total, error: d.error, step: 'download' };
+      }
+    } else if (d.repo === FIT_REPO) {
       const state = d.status === 'running' ? 'running' : d.status === 'done' ? 'done' : d.status === 'failed' ? 'error' : 'cancelled';
       if (!call.modelDl || call.modelDl.task_id === d.task_id || call.modelDl.state !== 'running') {
         call.modelDl = { task_id: d.task_id, state, pct: d.bytes_total ? d.bytes_done / d.bytes_total : 0, bytes_done: d.bytes_done, bytes_total: d.bytes_total, error: d.error };
@@ -562,6 +586,26 @@ export function restoreFromStatus(status) {
 
 function onTaskProgress(payload) {
   if (!payload) return;
+  if (payload.kind === 'live_engine' && (!call.componentDl || payload.task_id === call.componentDl.task_id)) {
+    const state = payload.state === 'done' ? 'done' : payload.state === 'error' ? 'error' : payload.state === 'cancelled' ? 'cancelled' : 'running';
+    const prev = call.componentDl || {};
+    call.componentDl = {
+      ...prev,
+      task_id: payload.task_id || prev.task_id || '',
+      state,
+      step: payload.step || prev.step || 'download',
+      pct: state === 'done' ? 1 : Number(payload.pct) || prev.pct || 0,
+      bytes_done: payload.bytes_done ?? prev.bytes_done,
+      bytes_total: payload.bytes_total ?? prev.bytes_total,
+      error: state === 'error' ? (payload.error || payload.message || '') : null,
+    };
+    if (state === 'done') {
+      if (payload.component && call.statusInfo) call.statusInfo = { ...call.statusInfo, engine: { ...call.statusInfo.engine, component: payload.component } };
+      void api.liveStatus().then(setStatusInfo).catch(() => {});
+    }
+    changed('component-download');
+    return;
+  }
   if (payload.kind === 'live_model' && call.modelDl && payload.task_id === call.modelDl.task_id) {
     const state = payload.state === 'done' ? 'done' : payload.state === 'error' ? 'error' : payload.state === 'cancelled' ? 'cancelled' : 'running';
     call.modelDl = {

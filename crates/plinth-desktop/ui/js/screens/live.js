@@ -100,7 +100,7 @@ function sheet(id, titleKey, body) {
 }
 
 function settingsSheet(status) {
-  return sheet('dlg-live-settings', 'live.settings_title', settingsBody(status, call.modelDl));
+  return sheet('dlg-live-settings', 'live.settings_title', settingsBody(status, call.modelDl, call.componentDl));
 }
 
 function logSheet() {
@@ -701,7 +701,7 @@ function refreshDynamic(root) {
       else setHtml(noticeEl, `${ico('error', true)}<span>${esc(t('live.context_renew_failed'))}</span>`);
     }
   }
-  setHtml($('#live-status', root), statusHtml(call.statusInfo || {}, call.modelDl));
+  setHtml($('#live-status', root), statusHtml(call.statusInfo || {}, call.modelDl, call.componentDl));
   setHtml($('#live-in-use', root), inUseHtml(call.statusInfo || {}, call.state.session));
   setHtml($('#live-resume', root), resumeHtml());
   setHtml($('#live-deploy', root), deployHtml());
@@ -1105,21 +1105,15 @@ async function pickPath(which) {
   const engineDir = which === 'engine' ? folder : (engineField?.value ?? (comp.source === 'settings' ? comp.dir || '' : ''));
   const modelDir = which === 'model' ? folder : (modelField?.value ?? (model.source === 'settings' ? model.dir || '' : ''));
   try {
-    const prevKind = call.statusInfo?.engine?.kind || 'llama_cpp';
-    const activeAction = document.activeElement?.dataset?.action || '';
     const next = await api.liveSetPaths(engineDir, modelDir);
+    if (!view) return;
     session.setStatusInfo(next);
-    if (prevKind !== (next?.engine?.kind || 'llama_cpp')) {
-      const advanced = $('#live-advanced-body', root);
-      if (advanced) advanced.innerHTML = advancedBody(next);
-      if (view) view.paramsDirty = false;
-    }
-    const ef = $('#live-engine-dir', root);
-    if (ef) ef.value = engineDir;
-    const mf = $('#live-model-dir', root);
-    if (mf) mf.value = modelDir;
+    // The engine kind (hybrid vs llama.cpp) decides which launch fields the sheet shows, so rebuild
+    // the shell from the fresh status instead of leaving the old form in place.
+    drawShell(root, next);
     refresh(root);
-    if (activeAction) root.querySelector(`[data-action="${CSS.escape(activeAction)}"]`)?.focus();
+    openDlg($('#dlg-live-settings', root));
+    void refreshDevices(root);
     toast(t('live.paths_saved'), 'save');
   } catch (e) {
     toast(t('live.save_failed', { detail: e?.message || String(e) }), 'error');
@@ -1220,6 +1214,8 @@ const ACTIONS = {
   },
   'live-model-download': () => { void agentAction(() => session.downloadModel($('#live-model-tier', el())?.value || '')); },
   'live-model-cancel': (b) => { void agentAction(() => session.cancelModelDownload(b.dataset.id)); },
+  'live-component-download': () => { void agentAction(() => session.downloadComponent()); },
+  'live-component-cancel': (b) => { void agentAction(() => session.cancelComponentDownload(b.dataset.id)); },
   'live-pick-engine': () => { void pickPath('engine'); },
   'live-pick-model': () => { void pickPath('model'); },
   'live-confirm-yes': (b) => { void confirmCard(b.dataset.id, true, false); },

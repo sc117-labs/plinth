@@ -6,29 +6,44 @@ no cloud service or API key. Chat composer dictation uses the same shared local 
 
 ## Requirements
 
-- **Windows x64 or Linux x64** (`platform` is `windows-x64` / `linux-x64`; there is no macOS build).
-- **One NVIDIA GPU (GPU0)**: the hybrid stack binds CUDA to GPU0 only (`CUDA_VISIBLE_DEVICES=0`) and
-  reads its free memory with `nvidia-smi`. The pure llama.cpp path still picks one card only.
+- **Windows x64** for the managed engine download; Linux x64 builds can still be developed against
+  a local engine folder (`PLINTH_LIVE_ENGINE_DIR`) and model (`PLINTH_LIVE_MODEL_DIR`). There is no
+  macOS build.
+- **One NVIDIA RTX 40 or 50 series GPU (GPU0)** for the managed engine (CUDA sm_89 / sm_120). The
+  hybrid stack binds CUDA to GPU0 only (`CUDA_VISIBLE_DEVICES=0`) and reads its free memory with
+  `nvidia-smi`; the pure llama.cpp path still picks one card only.
 - **Video memory and RAM**: the FIT tier benchmarks start at **8 GB VRAM** (Q3_K_M, Q4_K_S) and
   recommend **16 GB** (Q4_K_S); low tiers on a small card also expect about **16 GB of free system
-  RAM**. The hybrid launcher subtracts 5471 MiB towers + 900 MiB PolyStrata + 512 MiB safety from
-  GPU0 free memory and requires a raw budget of at least 2400 MiB, so GPU0 needs at least ~9.1 GiB
-  free at start (a 16 GB card is the practical target). System RAM is never counted for the
-  context KV cache.
+  RAM**. The hybrid launcher subtracts the tower reserve (3942 MiB for Q8_0 companions, 5471 MiB
+  for F16) + 900 MiB PolyStrata + 512 MiB safety and requires at least 2400 MiB raw budget, so GPU0
+  needs about 7.6 GiB free with Q8 companions (a 16 GB card is the practical target). System RAM is
+  never counted for the context KV cache.
 
-## Development engine and model
+## Engine and model download
 
-The release component download is intentionally left for the follow-up; the component status /
-install command pair mirrors the Pi component interface. During development point Plinth at a local
-build and model in either of two ways:
+The Live page downloads the engine release `v0.1.0` of `sc117-labs/plinth-live-engine` into
+`<library>/components/live-engine/0.1.0/windows-x64/` and the model from
+`SC117/MiniCPM-o-5_5-FIT-GGUF` at the pinned commit `f0e75ebe7854ab8b4bb1455212127e2c04110512`.
+The engine asset is pinned by exact URL, size and SHA-256
+(`4089ee18cfc71053ffa7f5aa37e75d339a68976ed9f0be9aef34637d6f09a363`); every model file is checked
+against the SHA-256 published at that pinned commit (no unverified download). Both downloads use
+the existing mirror settings (GitHub mirrors for the engine; Hugging Face / hf-mirror / ModelScope
+endpoints and source order for the model), show progress, support cancel while keeping the partial
+download for a later resume, and check free disk space (with the downloader reserve) before
+starting. The model tier is chosen from GPU VRAM when the person has not picked one (small cards:
+`Q3_K_M`, 16 GB: `Q4_K_S`, 24 GB+: `Q5_K_M`). Unsupported OS/hardware (anything other than Windows
+x64 or an NVIDIA RTX 40/50 series card) shows one short reason instead of a download.
+
+During development a local build/model can still be used in either of two ways (the dev folder wins
+over the managed component/model):
 
 - Environment: `PLINTH_LIVE_ENGINE_DIR` (folder containing `build/bin/llama-omni-server.exe`, or a
-  flat folder with the executable) and `PLINTH_LIVE_MODEL_DIR` (folder containing
-  `MiniCPM-o-5_5-Q4_K_M.gguf` plus `audio/`, `vision/`, `tts/` and `token2wav-gguf/`).
+  flat folder with the executable) and `PLINTH_LIVE_MODEL_DIR` (folder containing the FIT/official
+  model plus `audio/`, `vision/`, `tts/` and `token2wav-gguf/`).
 - The Live page's engine/model path fields (saved in the desktop preferences; `live_set_paths`).
 
-The model downloader (`download_model` tool / Live model download plan) uses the existing
-Hugging Face / ModelScope downloader from Plinth's settings. It writes the published layout into
+The official-model downloader (`download_model` tool) still uses the existing Hugging Face /
+ModelScope downloader from Plinth's settings and writes
 `<library>/models/openbmb/MiniCPM-o-5_5-gguf/<revision>/` unchanged, including the fixed
 `token2wav-gguf/` folder name.
 
@@ -48,9 +63,7 @@ unchanged (single `llama-omni-server` child, same argv, env and health checks).
   overrides FIT. Both FIT names are accepted anywhere a FIT file is probed or selected. A model
   path that points directly at a specific `.gguf` file is authoritative (custom filenames are
   accepted without the FIT/official main-name check), while sibling tower folders still must
-  include `token2wav-gguf/`. The Live settings sheet offers a one-click FIT download for every tier
-  in the picker (default Q4_K_S, sizes shown, Q8_0 companions preferred when the repository
-  publishes the full set); the engine component download itself is still development-only.
+  include `token2wav-gguf/`. The Live settings page offers the pinned FIT model download.
 - Each child gets its own Job Object / process group (Windows kill-on-close Job Objects; Unix process
   groups explicitly terminated with `terminate()` on stop and Drop, including descendants), and
   both always bind `127.0.0.1` only. A start reserves its generation before stopping the old engine
@@ -94,8 +107,12 @@ unchanged (single `llama-omni-server` child, same argv, env and health checks).
   capped by the measured q8_0 ceilings: 8 GB→32K, 12 GB→64K, 16 GB→128K, 24 GB and more→256K. Manual lengths stay
   free: they only show a warning, never a refusal.
 - Model-tier hints come from the simulated five-tier benchmark (minimum / recommended VRAM): Q3_K_M 8/12 GB,
-  Q4_K_S 8/16 GB, Q4_K_M 10/16 GB, Q5_K_M 10/24 GB, Q6_K 12/24 GB. Low tiers on a small card also show that they
-  need about 16 GB of free system RAM. Hints only: every tier can still be downloaded.
+  Q4_K_S 8/16 GB, Q4_K_M 10/16 GB, Q5_K_M 10/24 GB, Q6_K 12/24 GB. The default tier follows VRAM (Q3_K_M under
+  16 GB, Q4_K_S for 16–23 GB, Q5_K_M for 24 GB and more); low tiers on a small card also show that they need
+  about 16 GB of free system RAM. Hints only: every tier can still be downloaded.
+- The auto VRAM budget's tower reserve is sized for the companions actually present: 5471 MiB for
+  F16, 3942 MiB for the Q8_0 set with the lazy TTS patch (measured saving 1529 MiB), so an 8 GB card
+  can pass the minimum budget with the Q8 companions.
 
 ## Engine launch
 
@@ -170,27 +187,23 @@ loopback IPC commands: `live_status`, `live_start`, `live_stop`, `live_append_au
 
 ## Tools and confirmations
 
-The model tools are `get_hardware`, `list_local_models`, `search_models`, `list_engines`,
-`download_model`, `deploy_model`, `stop_engine` and `answer_confirm` (for spoken answers); when the
-coding-agent bridge is ready, `agent_task`, `agent_status`, `agent_stop` and the agent permission
-tools are added. Argument objects are validated as untrusted input (known keys only, bounded
-strings, no control characters).
+`get_hardware`, `list_local_models`, `search_models`, `list_engines`, `download_model`,
+`deploy_model`, `stop_engine`, `answer_confirm`, plus the coding-agent tools when an agent is
+connected. Argument objects are validated as untrusted input (known keys only, bounded strings,
+no control characters).
 
-- Read-only tools run immediately.
-- `download_model`, `deploy_model` and `stop_engine` only present an on-screen card. A card is
-  answered by a click or by voice: the model calls `answer_confirm{allow}` only after user speech
-  arrived after that card appeared, and the answer is accepted only for the newest open card (one
-  answer cannot approve a later card; barge-in does not remove a card). Typed "yes"/"好的" counts
-  as the newest card's answer too. Duplicate download calls reuse the active task/pending card.
-  Long work returns a short tool result and reports completion with `input.standalone_event`.
-- A confirmed `deploy_model` card stops the Pilot and ends the current call, then starts the chosen
-  local model with the planned preset and context (`pilot_stops: true`); a spoken yes is accepted
-  as that confirmation. Calling `deploy_model` again replaces an earlier deploy card. The old
-  `start_engine` flow was removed; `deploy_model` is the only model-start path, and nothing else
-  (other running instances or engines) is ever unloaded automatically. The deploy card shows the
-  VRAM fit estimate and notes when it will replace the currently running model.
-- A confirmed `stop_engine` card stops the named model or Pilot; if the running model's identity no
-  longer matches the shown card, the card expires without stopping anything.
+- Read-only tools run immediately. The engine/model download also has a one-click button in Live
+  settings; the pinned engine release and model files are checked against their SHA-256 pins.
+- `download_model`, `deploy_model`, `stop_engine`, agent tasks and agent approvals present an
+  on-screen card. A card is answered by a click, by speech (the model calls `answer_confirm` only
+  after speech that arrived after the card appeared and is not the model's own TTS echo), or by a
+  typed yes/no in typing mode. Duplicate download calls reuse the active task/pending card. Long
+  work returns a short tool result and reports completion with `input.standalone_event`.
+- The deploy/start confirmation card shows the VRAM fit estimate and notes the model that will be
+  stopped. Deploying a model ends the current voice call and can take the Pilot's engine offline;
+  stopping the Pilot is either confirmed on the card or explicitly requested, and nothing else on
+  the PC is unloaded automatically. The engine stays available for an active Pi task after the call
+  ends until that task finishes.
 
 ## Verification
 

@@ -665,8 +665,9 @@ pub async fn start_with_options(
             m.remove("context");
         }
     }
+    let tower_reserve_mib = if hybrid_mode { hybrid::tower_reserve_for_model(&model_path) } else { hybrid::TOWER_RESERVE_MIB };
     if hybrid_mode {
-        hybrid::plan_params(Some(1_000_000.0), &checked).map_err(|e| coded("live_invalid_params", &e))?;
+        hybrid::plan_params_with_tower(Some(1_000_000.0), &checked, tower_reserve_mib).map_err(|e| coded("live_invalid_params", &e))?;
     } else {
         engine::validate_overrides(&checked).map_err(|e| coded("live_invalid_params", &e))?;
     }
@@ -720,7 +721,7 @@ pub async fn start_with_options(
     let mut eff = if hybrid_mode {
         let manual = overrides.get("max_vram_mib").and_then(Value::as_u64).unwrap_or(0) > 0;
         if manual {
-            hybrid::plan_params(None, overrides).map_err(|e| coded(if e.starts_with("GPU free") { "live_hybrid_vram_too_low" } else { "live_invalid_params" }, &e))?
+            hybrid::plan_params_with_tower(None, overrides, tower_reserve_mib).map_err(|e| coded(if e.starts_with("GPU free") { "live_hybrid_vram_too_low" } else { "live_invalid_params" }, &e))?
         } else {
             let value = hybrid::gpu0_free_for_start().await.map_err(|e| coded("live_hybrid_vram_too_low", &e))?;
             #[cfg(test)]
@@ -730,7 +731,7 @@ pub async fn start_with_options(
             if app.live.gen.load(Ordering::SeqCst) != gen {
                 return Err(coded("live_start_cancelled", ""));
             }
-            match hybrid::plan_params(Some(value), overrides) {
+            match hybrid::plan_params_with_tower(Some(value), overrides, tower_reserve_mib) {
                 Ok(v) => v,
                 Err(e) if e.starts_with("GPU free") => {
                     if let Some(inst) = running_instance.as_ref() {

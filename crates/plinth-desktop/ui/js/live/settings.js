@@ -73,13 +73,13 @@ function chip(kind, text) {
   return `<span class="chip sm live-chip" data-kind="${esc(kind)}">${esc(text)}</span>`;
 }
 
-/** What went wrong with the model download, in the user's words; the raw text stays behind the info button. */
-function failureHtml(dl) {
+/** What went wrong with a component/model download, in the user's words; the raw text stays behind the info button. */
+function failureHtml(dl, fallbackKey = 'live.model_dl_failed', rawKey = 'live.model_dl_raw') {
   const err = dl.error;
   const coded = typeof err === 'string' ? parseCoded(err) : err;
   const said = coded?.code ? msgText(coded) : '';
   const rawText = typeof err === 'string' && !coded?.code ? err : String(coded?.params?.detail || '');
-  return `<p class="live-row-line" role="alert">${ico('warning', true)}<span>${esc(said || t('live.model_dl_failed'))}</span>${rawText ? infoButton([{ icon: 'terminal', text: rawText.slice(0, 300) }], 'live.model_dl_raw') : ''}</p>`;
+  return `<p class="live-row-line" role="alert">${ico('warning', true)}<span>${esc(said || t(fallbackKey))}</span>${rawText ? infoButton([{ icon: 'terminal', text: rawText.slice(0, 300) }], rawKey) : ''}</p>`;
 }
 
 function modelDownloadHtml(dl) {
@@ -99,34 +99,63 @@ function modelDownloadHtml(dl) {
   <div class="live-row-actions"><button type="button" class="btn btn-outline sm" data-action="live-model-cancel" data-id="${esc(dl.task_id || '')}">${ico('close', true)}<span>${esc(t('common.cancel'))}</span></button></div>`;
 }
 
-/** The two status rows. `dl` is the one-click model download, if one ever ran on this page. */
-export function statusHtml(status, dl) {
+/** The engine component download row: progress and cancel while running, failure text and a resume hint otherwise. */
+function engineDownloadHtml(dl) {
+  if (!dl) return '';
+  if (dl.state === 'error') return failureHtml(dl, 'live.engine_dl_failed', 'live.engine_dl_raw');
+  if (dl.state === 'cancelled') return '';
+  if (dl.state === 'done') return `<p class="live-row-line">${ico('success', true)}<span>${esc(t('live.engine_dl_done'))}</span></p>`;
+  const pct = Math.max(0, Math.min(100, Math.round((Number(dl.pct) || 0) * 100)));
+  const step = dl.step === 'unpack' ? t('live.engine_dl_unpacking') : t('live.engine_dl_downloading');
+  const done = Number(dl.bytes_done), total = Number(dl.bytes_total);
+  const bytes = total > 0 ? ` · ${t('live.model_dl_progress', { done: raw(bytesText(done)), total: raw(bytesText(total)) })}` : '';
+  return `<div class="live-download-row" data-task-id="${esc(dl.task_id || '')}">
+    <span class="t-meta">${esc(step + bytes)}</span>
+    <span class="t-meta">${pct}%</span>
+    <div class="bar" data-p="${(pct / 100).toFixed(3)}" role="progressbar" aria-label="${ta('live.engine_dl_title')}" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100"><i></i></div>
+  </div>
+  <div class="live-row-actions"><button type="button" class="btn btn-outline sm" data-action="live-component-cancel" data-id="${esc(dl.task_id || '')}">${ico('close', true)}<span>${esc(t('common.cancel'))}</span></button></div>`;
+}
+
+/** The two status rows. `dl` is the one-click model download and `compDl` the engine download, if either ran on this page. */
+export function statusHtml(status, dl, compDl) {
   const comp = status?.engine?.component || {};
   const model = status?.model || {};
   const running = dl?.state === 'running';
+  const compRunning = compDl?.state === 'running';
   const modelFile = modelFileOf(model.model_file || model.file);
   const tierPicker = tierPickerHtml(status);
+  const supported = comp.supported !== false;
+  const reasonKey = comp.reason === 'unsupported_os' ? 'live.engine_unsupported_os' : comp.reason === 'unsupported_gpu' ? 'live.engine_unsupported_gpu' : 'live.engine_unsupported';
+  const engineReason = supported ? '' : `<p class="live-row-line" role="status" data-reason="${esc(comp.reason || '')}">${ico('warning', true)}<span>${esc(t(reasonKey))}</span></p>`;
+  const engineSize = Number(comp.download_bytes) > 0 ? bytesText(comp.download_bytes) : '';
+  const engineAction = compDl?.state === 'error' ? t('live.engine_dl_retry') : engineSize ? t('live.engine_download_size', { size: engineSize }) : t('live.engine_download');
   const engineRow = comp.installed
     ? `<li class="live-status-row" data-row="engine"><div class="live-row-head">${ico('engine-llama', true)}<span class="t-item">${esc(t('live.row_engine'))}</span>${chip('ok', t('live.row_ready'))}</div></li>`
     : `<li class="live-status-row" data-row="engine">
         <div class="live-row-head">${ico('engine-llama', true)}<span class="t-item">${esc(t('live.row_engine'))}</span>${chip('warn', t('live.row_missing'))}${infoButton([
-          { icon: 'clock', text: t('live.engine_info_soon') },
+          { icon: 'download', text: t('live.engine_info_soon') },
           { icon: 'folder', text: t('live.engine_info_folder') },
         ])}</div>
-        <p class="live-row-line">${esc(t('live.engine_no_download'))}</p>
-        <div class="live-row-actions"><button type="button" class="btn btn-outline sm" data-action="live-pick-engine">${ico('folder', true)}<span>${esc(t('live.choose_folder'))}</span></button></div>
+        ${engineReason}${supported ? `${engineDownloadHtml(compDl)}${compRunning ? '' : `<div class="live-row-actions">
+          <button type="button" class="btn btn-primary sm" data-action="live-component-download">${ico('download', true)}<span>${esc(engineAction)}</span></button>
+          <button type="button" class="btn btn-outline sm" data-action="live-pick-engine">${ico('folder', true)}<span>${esc(t('live.choose_folder'))}</span></button>
+        </div>`}` : ''}
       </li>`;
   const modelHead = `<div class="live-row-head">${ico('download', true)}<span class="t-item">${esc(t('live.row_model'))}</span>${model.installed ? chip('ok', t('live.row_ready')) : chip('warn', t('live.row_missing'))}${infoButton([
     { icon: 'download', text: t('live.model_info_all') },
     { icon: 'resume', text: t('live.model_info_resume') },
     { icon: 'globe', text: t('live.model_info_mirror') },
   ])}</div>`;
+  // Installed models keep the version picker and download controls so another tier (for example a
+  // smaller one after starting with the default) can still be fetched without removing the current file.
   const installed = model.installed && modelFile ? `<p class="live-row-line mono">${esc(modelFile)}</p>` : '';
   const other = model.installed && !running ? `<p class="live-row-line">${ico('download', true)}<span>${esc(t('live.model_other_version'))}</span></p>` : '';
-  const modelBody = `${installed}${modelDownloadHtml(dl)}${running ? '' : `${other}${tierPicker.picker}<div class="live-row-actions">
+  const modelDownloads = `${modelDownloadHtml(dl)}${running ? '' : `${other}${tierPicker.picker}<div class="live-row-actions">
         <button type="button" class="btn ${model.installed ? 'btn-outline' : 'btn-primary'} sm" data-action="live-model-download">${ico('download', true)}<span>${esc(tierPicker.chosen ? t('live.model_download_size', { size: sizeLabel(tierPicker.chosen) }) : t('live.model_download'))}</span></button>
         <button type="button" class="btn btn-outline sm" data-action="live-pick-model">${ico('folder', true)}<span>${esc(t('live.choose_folder'))}</span></button>
       </div>`}`;
+  const modelBody = `${installed}${modelDownloads}`;
   return `<ul class="live-status-list">${engineRow}<li class="live-status-row" data-row="model">${modelHead}${modelBody}</li></ul>`;
 }
 
@@ -246,7 +275,7 @@ export function advancedBody(status) {
 }
 
 /** The sheet's whole body. */
-export function settingsBody(status, dl) {
+export function settingsBody(status, dl, compDl) {
   return `
     <section class="live-sheet-section">
       <div class="field">
@@ -259,7 +288,7 @@ export function settingsBody(status, dl) {
     </section>
     <section class="live-sheet-section" aria-labelledby="live-status-t">
       <h3 class="t-item" id="live-status-t">${esc(t('live.status_title'))}</h3>
-      <div id="live-status">${statusHtml(status, dl)}</div>
+      <div id="live-status">${statusHtml(status, dl, compDl)}</div>
     </section>
     ${agentSettingsHtml()}
     <section class="live-sheet-section">

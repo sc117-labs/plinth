@@ -63,6 +63,33 @@ fn speech_names_quants_and_sizes_are_speakable() {
 }
 
 #[test]
+fn requested_quantization_matches_spoken_labels_and_never_falls_back() {
+    let files = vec![
+        json!({"name": "gemma-4-E2B-it-Q4_K_M.gguf", "quant": "Q4_K_M", "recommended": true}),
+        json!({"name": "gemma-4-E2B-it-Q3_K_M.gguf", "quant": "Q3_K_M", "recommended": false}),
+    ];
+    // Speech-safe labels use spaces (`Q3 K M`) while metadata uses underscores; both select Q3_K_M.
+    for spoken in ["Q3 K M", "Q3_K_M", "q3 k m", "Q3-K-M"] {
+        assert_eq!(tools::normalize_quant_label(spoken), "q3km");
+        let (file, quant) = tools::pick_model_file("owner/model", &files, Some(spoken)).unwrap();
+        assert_eq!(file, "gemma-4-E2B-it-Q3_K_M.gguf");
+        assert_eq!(quant.as_deref(), Some("Q3_K_M"));
+    }
+    // A requested version that is not offered is a mismatch, never the recommended Q4_K_M.
+    let err = tools::pick_model_file("owner/model", &files, Some("Q6 K")).unwrap_err();
+    assert!(err.contains("owner/model has no Q6 K version"), "{err}");
+    assert!(err.contains("refusing"), "{err}");
+    // F16 must not match BF16 when only a filename is available; an exact F16 still wins.
+    let only_bf16 = vec![json!({"name": "model-BF16.gguf"})];
+    assert!(tools::pick_model_file("owner/model", &only_bf16, Some("F16")).is_err());
+    let both = vec![json!({"name": "model-BF16.gguf"}), json!({"name": "model-F16.gguf"})];
+    assert_eq!(tools::pick_model_file("owner/model", &both, Some("F16")).unwrap().0, "model-F16.gguf");
+    // With no request the recommended file is used; empty whitespace is no request.
+    assert_eq!(tools::pick_model_file("owner/model", &files, None).unwrap().0, "gemma-4-E2B-it-Q4_K_M.gguf");
+    assert_eq!(tools::pick_model_file("owner/model", &files, Some("  ")).unwrap().0, "gemma-4-E2B-it-Q4_K_M.gguf");
+}
+
+#[test]
 fn system_prompt_requires_natural_speech_and_no_symbols() {
     let p = engine::system_task_prompt();
     for needle in ["语音", "字幕", "say", "quant", "三个", "绝不朗读", "下划线", "连字符", "user_confirmed_on_screen", "不要再要求", "只有用户打开摄像头或屏幕共享", "没有画面时绝对不要说"] {
