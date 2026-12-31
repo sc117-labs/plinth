@@ -115,6 +115,7 @@ export class LiveCapture {
     this.videoStream = null;
     this.micReady = false;
     this.micStream = null;
+    this.micError = null;
     this.analyser = null;
     this.muted = false;
     /** Chosen input device; empty means the system default. */
@@ -130,13 +131,14 @@ export class LiveCapture {
   async start({ videoMode = 'none' } = {}) {
     if (this.active || this.starting) return false;
     const md = this.mediaDevices || globalThis.navigator?.mediaDevices;
-    if (!md?.getUserMedia) throw new Error('mediaDevices unavailable');
     const gen = ++this.generation;
     this.starting = true;
+    this.micError = null;
     const stale = () => gen !== this.generation;
     const mode = ['camera', 'screen'].includes(videoMode) ? videoMode : 'none';
     let mic = null;
     try {
+      if (!md?.getUserMedia) throw Object.assign(new Error('mediaDevices unavailable'), { name: 'NotFoundError' });
       const audio = { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true };
       if (this.deviceId) audio.deviceId = { ideal: this.deviceId };
       mic = await md.getUserMedia({ audio, video: false });
@@ -148,35 +150,43 @@ export class LiveCapture {
       this.micStream = mic;
       this.deviceLabel = mic.getAudioTracks?.()[0]?.label || '';
       this.micReady = true;
-      let videoStream = null;
-      if (mode !== 'none') {
-        videoStream = await this.openVideo(md, mode);
-        if (stale()) {
-          stopTracks(videoStream);
-          return false;
-        }
-      }
-      if (stale()) {
-        stopTracks(mic);
-        if (videoStream) stopTracks(videoStream);
-        return false;
-      }
-      this.setupAudio(mic);
-      if (videoStream) this.attachVideo(mode, videoStream);
-      this.active = true;
-      this.starting = false;
-      return true;
     } catch (error) {
       if (stale()) {
-        // A stop happened while the permission request was pending or failed: clean only the local
-        // stream if one somehow arrived, never the state of a newer start.
         if (mic) stopTracks(mic);
         return false;
       }
-      // Current start failed (permission denied, no camera, ...): clean what this attempt acquired.
-      this.stop();
-      throw error;
+      // No microphone (missing, permission denied, busy): the call continues in typing mode; this is not an error.
+      mic = null;
+      this.micReady = false;
+      this.micStream = null;
+      this.micError = { name: String(error?.name || ''), message: String(error?.message || error) };
     }
+    let videoStream = null;
+    if (mode !== 'none') {
+      try {
+        if (!md || (mode === 'screen' && !md.getDisplayMedia)) {
+          throw Object.assign(new Error('capture unavailable'), { name: 'NotFoundError' });
+        }
+        videoStream = await this.openVideo(md, mode);
+      } catch (error) {
+        if (stale()) return false;
+        this.stop();
+        throw error;
+      }
+      if (stale()) {
+        stopTracks(videoStream);
+        return false;
+      }
+    }
+    if (stale()) {
+      if (videoStream) stopTracks(videoStream);
+      return false;
+    }
+    if (this.micReady && mic) this.setupAudio(mic);
+    if (videoStream) this.attachVideo(mode, videoStream);
+    this.active = true;
+    this.starting = false;
+    return true;
   }
 
   openVideo(md, mode) {
@@ -323,6 +333,7 @@ export class LiveCapture {
     this.active = false;
     this.starting = false;
     this.micReady = false;
+    this.micError = null;
     this.videoTicket += 1;
     this.releaseVideo();
     const streams = this.streams;

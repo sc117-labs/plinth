@@ -398,6 +398,8 @@ pub async fn send_tool_result(app: &Arc<App>, tool_call_id: &str, content: Value
             "tool_call_id": tool_call_id,
             "content": content,
         }));
+        super::expect_typing_reply(app);
+        super::pump_typing_unit(app, s);
     }
 }
 
@@ -439,6 +441,8 @@ pub(super) async fn send_tool_result_checked(app: &Arc<App>, target: &SessionTar
         "tool_call_id": tool_call_id,
         "content": content,
     }));
+    super::expect_typing_reply(app);
+    super::pump_typing_unit(app, s);
 }
 
 /// Like `send_tool_result_checked`, but a legacy/manual pending card with no captured session
@@ -465,6 +469,8 @@ pub async fn send_standalone_event(app: &Arc<App>, content: String, event_id: St
             "content": content,
             "event_id": event_id,
         }));
+        super::expect_typing_reply(app);
+        super::pump_typing_unit(app, s);
     }
 }
 
@@ -476,6 +482,8 @@ pub(super) async fn send_standalone_event_checked(app: &Arc<App>, target: &Sessi
         "content": content,
         "event_id": event_id,
     }));
+    super::expect_typing_reply(app);
+    super::pump_typing_unit(app, s);
 }
 
 async fn send_standalone_event_best_effort(app: &Arc<App>, target: Option<&SessionTarget>, content: String, event_id: String) {
@@ -1214,7 +1222,8 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
             match execute_read(&app, &parsed).await {
                 Ok(result) => {
                     if let Some(cid) = &conversation_id {
-                        let text: String = serde_json::to_string(&result).unwrap_or_default().chars().take(1600).collect();
+                        // Keep enough of the JSON result for the conversation record to rebuild its readable list and raw view; the recap still trims it.
+                        let text: String = serde_json::to_string(&result).unwrap_or_default().chars().take(64_000).collect();
                         super::conversation::append_entry(&app, cid, "tool", &text, Some(&name), Some("ok"));
                     }
                     send_result_to_session(&app, session_target.as_ref(), &call_id, result.clone()).await;
@@ -1724,7 +1733,36 @@ async fn handle_server_event_inner(app: Arc<App>, handle: AppHandle, gen: u64, e
     if let Some(text) = super::collect_reply(&app, gen, &event) {
         super::record_reply(&app, gen, &text).await;
     }
+    // Typing mode has no 1 s microphone units: when a spoke unit ended only because it hit max_spoken_tokens, send the
+    // next silent unit on demand so the rest of the answer is spoken; turn_eos / listen stop the pump.
+    if ty == "response.spoken.end" {
+        let reason = event["reason"].as_str().unwrap_or("");
+        if reason != "listen" {
+            app.live.typing_pending.store(false, Ordering::SeqCst);
+        }
+        if matches!(reason, "slot_eos" | "tts_pad") && app.live.typing.load(Ordering::SeqCst) {
+            let session = app.live.session.lock().await;
+            if let Some(s) = session.as_ref().filter(|s| s.generation == gen && !s.closed.load(Ordering::SeqCst)) {
+                super::expect_typing_reply(&app);
+                super::pump_typing_unit(&app, s);
+            }
+        }
+    }
+    // A unit that committed while a typed turn was pending without speech (no spoken.end other than listen) and without
+    // a tool call means the model only listened: nudge it at most twice with a silent unit, then stop (no idle GPU loop).
+    if ty == "response.unit.committed" && app.live.typing.load(Ordering::SeqCst) && app.live.typing_pending.load(Ordering::SeqCst) {
+        let nudges = app.live.typing_nudges.fetch_add(1, Ordering::SeqCst);
+        if nudges < 2 {
+            let session = app.live.session.lock().await;
+            if let Some(s) = session.as_ref().filter(|s| s.generation == gen && !s.closed.load(Ordering::SeqCst)) {
+                super::pump_typing_unit(&app, s);
+            }
+        } else {
+            app.live.typing_pending.store(false, Ordering::SeqCst);
+        }
+    }
     if ty == "response.tool_call.done" {
+        app.live.typing_pending.store(false, Ordering::SeqCst);
         let call_id = event["tool_call_id"].as_str().or_else(|| event["call"]["id"].as_str()).unwrap_or("").to_string();
         if call_id.is_empty() {
             return;

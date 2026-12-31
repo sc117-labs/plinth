@@ -88,9 +88,10 @@ export function initialState() {
   };
 }
 
-function pushTranscript(state, text, interrupted, firstAudioMs, kind = 'assistant') {
+function pushTranscript(state, text, interrupted, firstAudioMs, extra = {}) {
   const value = String(text || '').trim();
   if (!value) return;
+  const kind = extra.kind || (extra.user ? 'user' : 'assistant');
   state.transcript.push({
     id: ++state.currentId,
     kind,
@@ -98,8 +99,21 @@ function pushTranscript(state, text, interrupted, firstAudioMs, kind = 'assistan
     interrupted: !!interrupted,
     firstAudioMs: firstAudioMs ?? null,
     at: state.lastEventAt,
+    user: extra.user === true || kind === 'user',
   });
   if (state.transcript.length > 12) state.transcript.splice(0, state.transcript.length - 12);
+}
+
+/** A typed user turn is shown in the record as the user and is the reference point for send-to-first-audio. */
+export function noteTypedInput(state, text, atMs) {
+  const value = String(text ?? '').trim();
+  if (!value) return state;
+  state.lastEventAt = atMs;
+  pushTranscript(state, value, false, null, { user: true });
+  state.lastSpeechSentAt = atMs;
+  state.awaitingFirstAudio = true;
+  state.firstAudioMs = null;
+  return state;
 }
 
 function findTool(state, id) {
@@ -294,7 +308,7 @@ export function reduceLiveEvent(state, event, meta = {}) {
     if (event.role === 'user' || !event.role) {
       if (event.final) {
         state.userPartial = '';
-        if (text) pushTranscript(state, text, false, null, 'user');
+        if (text) pushTranscript(state, text, false, null, { kind: 'user', user: true });
       } else {
         state.userPartial = text;
       }

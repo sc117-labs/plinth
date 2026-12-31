@@ -32,6 +32,9 @@ pub struct LiveStartReq {
     conversation_id: Option<String>,
     #[serde(default)]
     stop_instance: Option<bool>,
+    /// The call starts without a microphone (typing mode): no periodic audio units, only on-demand silent units when text or an event needs the model.
+    #[serde(default)]
+    typing: Option<bool>,
 }
 
 fn default_mode() -> String {
@@ -46,7 +49,11 @@ pub async fn live_start(handle: AppHandle, app: A<'_>, req: LiveStartReq) -> R<V
         m.remove("conversation_id");
         m.remove("stop_instance");
     }
-    super::start_with_options(app.inner(), &handle, &req.input_mode, &params, req.conversation_id.as_deref(), stop_instance).await
+    let result = super::start_with_options(app.inner(), &handle, &req.input_mode, &params, req.conversation_id.as_deref(), stop_instance).await;
+    app.inner().live.typing.store(result.is_ok() && req.typing.unwrap_or(false), std::sync::atomic::Ordering::SeqCst);
+    app.inner().live.typing_pending.store(false, std::sync::atomic::Ordering::SeqCst);
+    app.inner().live.typing_nudges.store(0, std::sync::atomic::Ordering::SeqCst);
+    result
 }
 
 #[derive(Deserialize)]
@@ -89,6 +96,41 @@ pub struct LiveAudioReq {
 #[tauri::command]
 pub async fn live_append_audio(app: A<'_>, req: LiveAudioReq) -> R<Value> {
     super::append_audio_with_speaking(app.inner(), &req.audio_base64, req.video_frame.as_deref(), req.model_speaking).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiveTextReq {
+    text: String,
+    #[serde(default)]
+    video_frame: Option<String>,
+    /// False when the microphone is on (the next mic unit drives the turn); true in typing mode (send one silent unit now).
+    #[serde(default)]
+    typing: bool,
+}
+
+/// A typed user turn: recorded as the user, sent into the session's input_event_slot as a standalone event, and in typing
+/// mode followed by one on-demand silent unit. It counts as a spoken answer for the newest confirmation card.
+#[tauri::command]
+pub async fn live_send_text(app: A<'_>, req: LiveTextReq) -> R<Value> {
+    super::send_text(app.inner(), &req.text, req.video_frame.as_deref(), req.typing).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiveSetTypingReq {
+    typing: bool,
+}
+
+/// Tells the backend the attached call is in typing mode (no periodic microphone units).
+#[tauri::command]
+pub async fn live_set_typing(app: A<'_>, req: LiveSetTypingReq) -> R<Value> {
+    app.inner().live.typing.store(req.typing, std::sync::atomic::Ordering::SeqCst);
+    if !req.typing {
+        app.inner().live.typing_pending.store(false, std::sync::atomic::Ordering::SeqCst);
+        app.inner().live.typing_nudges.store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+    Ok(json!({ "ok": true }))
 }
 
 #[tauri::command]

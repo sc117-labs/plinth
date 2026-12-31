@@ -118,6 +118,8 @@ export const api = {
   liveHistoryDelete: (id) => call('live_history_delete', { id }),
   liveStop: () => call('live_stop'),
   liveAppendAudio: (audio_base64, video_frame = null, model_speaking = false) => call('live_append_audio', { audio_base64, ...(video_frame ? { video_frame } : {}), ...(model_speaking ? { model_speaking: true } : {}) }),
+  liveSendText: (text, video_frame = null, typing = false) => call('live_send_text', { text, typing, ...(video_frame ? { video_frame } : {}) }),
+  liveSetTyping: (typing) => call('live_set_typing', { typing }),
   liveBargeIn: () => call('live_barge_in'),
   liveConfirm: (id, allow, offline_pilot = false, text = null) => call('live_confirm', { id, allow, offline_pilot, ...(text == null ? {} : { text }) }),
   liveAgents: () => call('live_agents'),

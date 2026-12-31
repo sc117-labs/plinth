@@ -290,6 +290,7 @@ fn hybrid_plan_builds_contract_args_env_and_loopback_only() {
     let poly = hybrid::build_poly_args(model, &plan).join(" ");
     assert!(poly.contains("--model C:/models_fit/FIT-Q4-Min.gguf"));
     assert!(poly.contains("--serve"));
+    assert!(poly.contains("--kv q8_0"));
     assert!(poly.contains("--max-vram-mib 13117"));
     assert!(poly.contains("--max-context 32768"));
     assert!(poly.contains("--threads 8"));
@@ -1183,6 +1184,37 @@ fn every_fit_tier_and_any_other_model_file_is_recognised() {
     assert!(!is_fit_file_name("MiniCPM-o-5_5-Q4_K_M.gguf") && !is_fit_file_name("notes.txt"));
     assert_eq!(FIT_TIERS[0].file, FIT_MODEL_FILE, "the picker starts with the default");
     assert!(fit_tier("q3_k_m").is_some_and(|t| t.low_memory));
+    // measured hints: tier → min / recommended VRAM (GB), and the small-card RAM note for low tiers
+    let hints: Vec<(&str, u32, u32, Option<u32>)> = FIT_TIERS.iter().map(|t| (t.id, t.min_vram_gb, t.recommended_vram_gb, t.small_card_ram_gb)).collect();
+    assert_eq!(hints, vec![
+        ("Q4_K_S", 8, 16, Some(16)), ("Q3_K_M", 8, 12, Some(16)), ("Q4_K_M", 10, 16, Some(16)),
+        ("Q5_K_M", 10, 24, None), ("Q6_K", 12, 24, None),
+    ]);
+    let card = |total_gb: u64| {
+        let mut g = super::gpu("GPU", total_gb * 1024, "GPU-0");
+        g.vram_total_mib = Some(total_gb * 1024);
+        g
+    };
+    let big = super::hw(vec![card(32)]);
+    let j = tiers_json(&big);
+    let tier = |id: &str| j.as_array().unwrap().iter().find(|x| x["id"] == id).unwrap().clone();
+    assert_eq!(tier("Q4_K_S")["vram_hint"], "recommended");
+    assert_eq!(tier("Q4_K_S")["small_card_ram_gb"], Value::Null, "a recommended card needs no RAM-spill hint");
+    let mut small_hw = super::hw(vec![card(8)]);
+    small_hw.memory = Some(plinth_runtime::hardware::MemoryInfo { total_bytes: 32 << 30, free_bytes: 8 << 30 });
+    let small = tiers_json(&small_hw);
+    let small_tier = |id: &str| small.as_array().unwrap().iter().find(|x| x["id"] == id).unwrap().clone();
+    assert_eq!(small_tier("Q3_K_M")["vram_hint"], "minimum");
+    assert_eq!(small_tier("Q3_K_M")["fits"], true);
+    assert_eq!(small_tier("Q3_K_M")["small_card_ram_gb"], 16);
+    assert_eq!(small_tier("Q3_K_M")["ram_hint_ok"], false, "8 GB free RAM is below the small-card hint");
+    assert_eq!(small_tier("Q4_K_M")["vram_hint"], "below_minimum");
+    assert_eq!(small_tier("Q4_K_M")["fits"], false);
+    assert_eq!(small_tier("Q5_K_M")["fits"], false);
+    assert_eq!(small_tier("Q6_K")["small_card_ram_gb"], Value::Null);
+    let unknown = tiers_json(&super::hw(vec![]));
+    assert_eq!(unknown[0]["vram_hint"], "unknown");
+    assert_eq!(unknown[0]["fits"], Value::Null);
     // a folder with a Q6_K file: that is the model, and it is a FIT one
     let q6 = d.path().join("q6");
     let file = put(&q6, "MiniCPM-o-5_5-FIT-Q6_K.gguf", 8);
@@ -1270,9 +1302,10 @@ fn the_context_length_is_chosen_and_reaches_both_engines_with_a_warning_never_a_
 }
 #[test]
 fn auto_context_sizes_from_vram_only_with_a_card_ceiling_and_never_refuses() {
-    // the table: 20 KiB per token and 63 MiB fixed
-    assert_eq!(context_cost_mib(32_768), 63 + 640);
-    assert_eq!(context_cost_mib(262_144), 63 + 5_120);
+    // the measured q8_0 table: 10,714 B per token and 63 MiB fixed
+    assert_eq!(CONTEXT_BYTES_PER_TOKEN, 10_714);
+    assert_eq!(context_cost_mib(32_768), 398);
+    assert_eq!(context_cost_mib(262_144), 2_742);
     assert!(CONTEXT_CHOICES.windows(2).all(|w| w[0] < w[1]) && CONTEXT_CHOICES.last() == Some(&(CONTEXT_TRAINED as u32)));
     assert_eq!(CONTEXT_VRAM_RESERVE_MIB, 5471 + 900 + 512);
     let card = |total_mib: u64, free_mib: u64| {
@@ -1296,26 +1329,27 @@ fn auto_context_sizes_from_vram_only_with_a_card_ceiling_and_never_refuses() {
     assert_eq!(auto_context(Some(703), None), 32_768);
     assert_eq!(auto_context(Some(2_623), None), 131_072);
     assert_eq!(auto_context(Some(5_183), None), 262_144);
-    // card ceilings are data: a 16 GB card never goes above 64K even with a huge headroom
-    assert_eq!(auto_context(Some(30_000), Some(8 * 1024)), 16_384);
-    assert_eq!(auto_context(Some(30_000), Some(12 * 1024)), 32_768);
-    assert_eq!(auto_context(Some(30_000), Some(16 * 1024)), 65_536);
-    assert_eq!(auto_context(Some(30_000), Some(24 * 1024)), 131_072);
+    // measured q8_0 card ceilings: 8→32K, 12→64K, 16→128K, 24 and more→256K, even with a huge headroom
+    assert_eq!(auto_context(Some(30_000), Some(8 * 1024)), 32_768);
+    assert_eq!(auto_context(Some(30_000), Some(12 * 1024)), 65_536);
+    assert_eq!(auto_context(Some(30_000), Some(16 * 1024)), 131_072);
+    assert_eq!(auto_context(Some(30_000), Some(24 * 1024)), 262_144);
     assert_eq!(auto_context(Some(30_000), Some(32 * 1024)), 262_144);
-    assert_eq!(auto_context(Some(30_000), Some(16_384)), 65_536, "a 16 GB card with all VRAM free still caps at 64K");
-    // card sizes with a 1 GiB desktop: 8→16K, 12→32K, 16→64K, 20→128K, 24→128K, 32→256K
+    assert_eq!(auto_context(Some(30_000), Some(16_384)), 131_072, "a 16 GB card with all VRAM free still caps at 128K");
+    // card sizes with a 1 GiB desktop: 8→16K (the 25% share after reserve is below 32K), 12→64K, 16→128K, 20→128K,
+    // 24→256K, 32→256K
     let picked = |gb: u64| {
         let total = gb * 1024;
         let hw = super::hw(vec![card(total, total - 1024)]);
         auto_context(context_headroom_mib(&hw), context_card_total_mib(&hw))
     };
-    assert_eq!([8, 12, 16, 20, 24, 32].map(picked), [16_384, 32_768, 65_536, 131_072, 131_072, 262_144]);
-    // the 16 GB card + 32 GB RAM case: Auto is 64K, not 256K; a manual longer length is only warned, never refused
+    assert_eq!([8, 12, 16, 20, 24, 32].map(picked), [16_384, 65_536, 131_072, 131_072, 262_144, 262_144]);
+    // the 16 GB card + 32 GB RAM case: Auto is 128K, not 256K; a manual longer length is only warned, never refused
     let mut hw16_32ram = super::hw(vec![card(16 * 1024, 15 * 1024)]);
     hw16_32ram.memory = Some(plinth_runtime::hardware::MemoryInfo { total_bytes: 32 << 30, free_bytes: 30 << 30 });
-    assert_eq!(auto_context(context_headroom_mib(&hw16_32ram), context_card_total_mib(&hw16_32ram)), 65_536);
+    assert_eq!(auto_context(context_headroom_mib(&hw16_32ram), context_card_total_mib(&hw16_32ram)), 131_072);
     assert_eq!(context_warning_for(262_144, context_headroom_mib(&hw16_32ram)), Some("more_memory"));
-    assert_eq!(context_warning_for(65_536, context_headroom_mib(&hw16_32ram)), None);
+    assert_eq!(context_warning_for(131_072, context_headroom_mib(&hw16_32ram)), None);
     assert!((CONTEXT_MIN..=CONTEXT_MAX).contains(&262_144) && context_from(&json!({ "context": 262_144 })) == 262_144);
     // Auto is asked for by nothing, "auto" or 0; a number is a choice
     assert!(context_is_auto(&json!({})) && context_is_auto(&json!({ "context": "auto" })) && context_is_auto(&json!({ "context": 0 })) && context_is_auto(&Value::Null));

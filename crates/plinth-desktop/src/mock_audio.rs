@@ -194,6 +194,16 @@ pub async fn live_append_audio(_req: Value) -> R<Value> {
 }
 
 #[tauri::command]
+pub async fn live_send_text(_req: Value) -> R<Value> {
+    Err(json!({ "code": "live_no_session", "params": {} }).to_string())
+}
+
+#[tauri::command]
+pub async fn live_set_typing(_req: Value) -> R<Value> {
+    Ok(json!({ "ok": true }))
+}
+
+#[tauri::command]
 pub async fn live_barge_in() -> R<Value> {
     Ok(json!({ "ok": true, "expired": [] }))
 }

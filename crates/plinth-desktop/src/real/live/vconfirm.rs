@@ -78,6 +78,14 @@ impl VoiceState {
         }
     }
 
+    /// The user answered with typed text instead of speech: it counts as the newest open card's answer once, exactly
+    /// like a speech unit after the card appeared, and clears any previous voice answer's disarmed state.
+    pub fn note_text(&self) {
+        let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        g.disarmed = false;
+        g.seq += 1;
+    }
+
     /// A card is on screen now. Showing it again (a call that starts, a repeated tool call) keeps its first mark.
     pub fn card_shown(&self, id: &str) {
         let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());

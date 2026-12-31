@@ -13,7 +13,7 @@ pub(super) mod turn;
 use super::{super::state::App, own::Own};
 use plinth_chatstore::{ChatStore, ConversationId, Message, RequestPath, Target};
 use plinth_core::msg::{Code, Coded};
-use plinth_engines::job::JobObject;
+use plinth_engines::{job::JobObject, pi_component::LocalPi};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
@@ -50,9 +50,17 @@ pub(super) const PI_EXTENSION_JS: &str = include_str!("extension.js");
 const SEND_LIMIT: Duration = Duration::from_secs(15);
 const LONGEST_LINE: usize = 8 * 1024 * 1024;
 
+#[derive(Debug, Clone)]
+enum PiExec {
+    /// The pinned component binary, verified by size and SHA-256 before every launch.
+    Pinned(PathBuf),
+    /// A Pi CLI already installed on this PC, checked by version when it is wired in.
+    Local(LocalPi),
+}
+
 pub(super) struct PiHost {
     data_dir: PathBuf,
-    executable: RwLock<Option<PathBuf>>,
+    executable: RwLock<Option<PiExec>>,
     runtimes: Mutex<HashMap<ConversationId, Arc<PiRuntime>>>,
     generations: AtomicU64,
     shells: shell::ShellRegistry,
@@ -128,13 +136,21 @@ impl PiHost {
         }
     }
 
-    /// The executable path is given by the caller (the Pi component backend); this PR never downloads or guesses one.
+    /// The pinned executable path is given by the caller (the Pi component backend); this PR never downloads or guesses one.
     pub fn set_executable(&self, path: Option<PathBuf>) {
-        *self.executable.write().unwrap_or_else(|p| p.into_inner()) = path;
+        *self.executable.write().unwrap_or_else(|p| p.into_inner()) = path.map(PiExec::Pinned);
+    }
+
+    /// A compatible Pi CLI found on this PC runs instead of downloading the pinned component.
+    pub fn set_local_executable(&self, local: Option<LocalPi>) {
+        *self.executable.write().unwrap_or_else(|p| p.into_inner()) = local.map(PiExec::Local);
     }
 
     pub(super) fn executable(&self) -> Option<PathBuf> {
-        self.executable.read().unwrap_or_else(|p| p.into_inner()).clone()
+        self.executable.read().unwrap_or_else(|p| p.into_inner()).clone().map(|e| match e {
+            PiExec::Pinned(path) => path,
+            PiExec::Local(local) => local.path,
+        })
     }
 
     pub(super) fn stop_grace(&self) -> Duration {
@@ -264,19 +280,29 @@ impl PiHost {
         }
     }
 
-    pub(super) fn ensure_executable(&self) -> Result<(PathBuf, Option<(String, Vec<OsString>)>), Coded> {
+    pub(super) fn ensure_executable(&self) -> Result<(PathBuf, Vec<OsString>), Coded> {
         #[cfg(test)]
         let test_program = self.test_program.lock().unwrap_or_else(|p| p.into_inner()).clone();
         #[cfg(not(test))]
         let test_program: Option<(String, Vec<OsString>)> = None;
         if let Some((program, prefix)) = test_program {
-            return Ok((PathBuf::from(&program), Some((program, prefix))));
+            return Ok((PathBuf::from(&program), prefix));
         }
-        let path = self.executable().ok_or_else(|| unavailable())?;
-        if !path.is_file() {
-            return Err(unavailable());
+        let exec = self.executable.read().unwrap_or_else(|p| p.into_inner()).clone().ok_or_else(|| unavailable())?;
+        match exec {
+            PiExec::Pinned(path) => {
+                if !path.is_file() {
+                    return Err(unavailable());
+                }
+                Ok((path, Vec::new()))
+            }
+            PiExec::Local(local) => {
+                if !local.program.is_file() || !local.path.is_file() {
+                    return Err(unavailable());
+                }
+                Ok((local.program, local.prefix))
+            }
         }
-        Ok((path, None))
     }
 
     fn has_test_program(&self) -> bool {
@@ -300,7 +326,11 @@ impl PiHost {
 
     fn clear_executable_if(&self, failed: &Path) {
         let mut current = self.executable.write().unwrap_or_else(|p| p.into_inner());
-        if current.as_deref() == Some(failed) {
+        let matches = current.as_ref().is_some_and(|exec| match exec {
+            PiExec::Pinned(path) => path == failed,
+            PiExec::Local(local) => local.path == failed,
+        });
+        if matches {
             *current = None;
         }
     }
@@ -319,19 +349,34 @@ impl PiHost {
         if self.has_test_program() {
             return Ok(None);
         }
-        let path = self.executable().ok_or_else(unavailable)?;
-        if !path.is_file() {
-            self.clear_executable_if(&path);
-            return Err(unavailable());
-        }
-        let Some((size, sha256)) = self.expected_exe_pin() else { return Err(unavailable()) };
-        let candidate = path.clone();
-        let checked = tokio::task::spawn_blocking(move || verify_pinned_exe(&candidate, size, &sha256)).await.unwrap_or(Err(()));
-        match checked {
-            Ok(verified) => Ok(Some(verified)),
-            Err(()) => {
-                self.clear_executable_if(&path);
-                Err(unavailable())
+        let exec = self.executable.read().unwrap_or_else(|p| p.into_inner()).clone().ok_or_else(unavailable)?;
+        match exec {
+            PiExec::Local(local) => {
+                let prefix_ok = local.prefix.first().is_none_or(|arg| {
+                    let p = Path::new(arg);
+                    !p.is_absolute() || p.is_file()
+                });
+                if !local.compatible || !local.program.is_file() || !local.path.is_file() || !prefix_ok {
+                    self.clear_executable_if(&local.path);
+                    return Err(unavailable());
+                }
+                Ok(None)
+            }
+            PiExec::Pinned(path) => {
+                if !path.is_file() {
+                    self.clear_executable_if(&path);
+                    return Err(unavailable());
+                }
+                let Some((size, sha256)) = self.expected_exe_pin() else { return Err(unavailable()) };
+                let candidate = path.clone();
+                let checked = tokio::task::spawn_blocking(move || verify_pinned_exe(&candidate, size, &sha256)).await.unwrap_or(Err(()));
+                match checked {
+                    Ok(verified) => Ok(Some(verified)),
+                    Err(()) => {
+                        self.clear_executable_if(&path);
+                        Err(unavailable())
+                    }
+                }
             }
         }
     }
@@ -359,7 +404,7 @@ impl PiHost {
         prompt: &Message,
         tools: &[String],
     ) -> Result<Prepared, Coded> {
-        let (executable, test_program) = self.ensure_executable()?;
+        let (program, prefix) = self.ensure_executable()?;
         let workspace = self.resolve_workspace(own, conversation)?;
         let shell = shell::resolve_shell();
         let history = session::history_without_prompt(path, Some(prompt));
@@ -372,7 +417,7 @@ impl PiHost {
             "shell": shell.gate_json(),
         }))
         .unwrap_or_default();
-        let config_key = format!("{executable:?}|{test_program:?}|{}|{target:?}|{}|{effective}", inst.instance_id, workspace.to_string_lossy());
+        let config_key = format!("{program:?}|{prefix:?}|{}|{target:?}|{}|{effective}", inst.instance_id, workspace.to_string_lossy());
         let rt = self.runtime(conversation);
 
         {
@@ -395,7 +440,7 @@ impl PiHost {
         let epoch = rt.epoch.load(Ordering::SeqCst);
         let generation = self.next_generation();
         let process = self
-            .spawn_process(app, store, conversation, target, inst, own, &workspace, &history, &executable, test_program.as_ref().map(|(p, a)| (p.as_str(), a.as_slice())), tools, &shell)
+            .spawn_process(app, store, conversation, target, inst, own, &workspace, &history, &program, &prefix, tools, &shell)
             .await?;
         if rt.epoch.load(Ordering::SeqCst) != epoch {
             // Deleted/shut down while the process was starting: it must not survive.
@@ -437,8 +482,8 @@ impl PiHost {
         own: &Own,
         workspace: &Path,
         history: &session::History<'_>,
-        executable: &Path,
-        test_program: Option<(&str, &[OsString])>,
+        program: &Path,
+        prefix: &[OsString],
         tools: &[String],
         shell: &shell::ShellSpec,
     ) -> Result<Arc<PiProcess>, Coded> {
@@ -527,13 +572,8 @@ impl PiHost {
                 return Err(Coded::new(Code::PiFailed));
             }
         };
-        let mut cmd = Command::new(executable);
-        if let Some((program, prefix)) = test_program {
-            cmd = Command::new(program);
-            for a in prefix {
-                cmd.arg(a);
-            }
-        }
+        let mut cmd = Command::new(program);
+        cmd.args(prefix);
         cmd.args(&args);
         cmd.current_dir(workspace);
         cmd.env_clear();

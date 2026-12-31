@@ -178,26 +178,55 @@ pub async fn choose_model(app: &Arc<App>) -> Result<Model, Reason> {
 /// The readiness of Pi for the agent list.
 pub async fn info(app: &Arc<App>) -> AgentInfo {
     let root = app.library_root().await;
-    let st = tokio::task::spawn_blocking(move || pi_component::status(&Library::new(root))).await.ok();
+    let probe = tokio::task::spawn_blocking(move || {
+        let st = pi_component::status(&Library::new(root));
+        let local = if st.installed { None } else { pi_component::local_pi() };
+        (st, local)
+    })
+    .await
+    .ok();
     let mut out = AgentInfo { id: "pi", name: "Pi", found: true, connected: false, version: None, note: None, note_code: None, ready: false, download_bytes: None };
-    let Some(st) = st else {
+    let Some((st, local)) = probe else {
         out.note = Some("Pi's state could not be read.".into());
         return out;
     };
     app.chats.sync_pi_status(&st);
-    out.version = st.version.clone();
-    if !st.supported {
+    if !st.supported && !local.as_ref().is_some_and(|l| l.compatible) {
         out.found = false;
         out.note = Some("Pi has no package for this platform.".into());
         out.note_code = Some("unsupported_platform");
         return out;
     }
     if !st.installed {
-        out.download_bytes = Some(st.download_bytes);
+        if let Some(local) = local {
+            out.version = local.version.clone();
+            out.found = true;
+            if local.compatible {
+                out.connected = true;
+                out.download_bytes = None;
+                match choose_model(app).await {
+                    Ok(_) => out.ready = true,
+                    Err((code, why)) => {
+                        out.note = Some(why);
+                        out.note_code = Some(code);
+                    }
+                }
+                return out;
+            }
+            out.download_bytes = st.supported.then_some(st.download_bytes);
+            out.note = Some(match local.reason {
+                Some("too_old") => format!("The Pi {} on this PC is older than {}; update it, or connect to install Pi {}.", out.version.as_deref().unwrap_or("?"), pi_component::LOCAL_MIN_VERSION, st.pinned_version),
+                _ => "The Pi on this PC could not be started; connect to install Pi.".to_string(),
+            });
+            out.note_code = Some(if local.reason == Some("too_old") { "cli_too_old" } else { "pi_not_installed" });
+            return out;
+        }
+        out.download_bytes = st.supported.then_some(st.download_bytes);
         out.note = Some(format!("Click connect to install Pi ({} MB, checked against a pinned SHA-256).", st.download_bytes / 1_000_000));
         out.note_code = Some("pi_not_installed");
         return out;
     }
+    out.version = st.version.clone();
     out.connected = true;
     match choose_model(app).await {
         Ok(_) => out.ready = true,

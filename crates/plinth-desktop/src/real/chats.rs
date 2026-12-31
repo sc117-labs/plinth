@@ -168,8 +168,9 @@ impl Chats {
         self.pi.set_executable(None);
     }
 
-    /// What the Pi component status says the host should use: a healthy installed executable, or nothing. Keeps the
-    /// host in step after install, uninstall and startup without touching the component itself.
+    /// What the Pi component status says the host should use: a healthy installed component first, else a compatible
+    /// Pi already installed on this PC, else nothing. Keeps the host in step after install, uninstall and startup
+    /// without touching the component itself.
     pub fn sync_pi_status(&self, status: &plinth_engines::pi_component::PiStatus) {
         if status.installed {
             if let Some(exe) = status.exe.clone() {
@@ -177,15 +178,21 @@ impl Chats {
                 return;
             }
         }
-        self.clear_pi_executable();
+        let local = plinth_engines::pi_component::local_pi().filter(|l| l.compatible);
+        self.pi.set_local_executable(local);
     }
 
     /// Finds the pinned, healthy Pi executable under a library root at application start (or after the active library
-    /// changes), wiring it into the host when installed and clearing the old path otherwise.
+    /// changes), else a compatible Pi already on this PC, wiring it into the host or clearing the old path.
     pub fn refresh_pi_executable(&self, root: &Path) -> bool {
         let exe = plinth_engines::pi_component::installed_exe(&plinth_engines::Library::new(root.to_path_buf()));
-        let found = exe.is_some();
-        self.pi.set_executable(exe);
+        if exe.is_some() {
+            self.pi.set_executable(exe);
+            return true;
+        }
+        let local = plinth_engines::pi_component::local_pi().filter(|l| l.compatible);
+        let found = local.is_some();
+        self.pi.set_local_executable(local);
         found
     }
 

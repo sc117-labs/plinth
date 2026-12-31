@@ -4,7 +4,8 @@
 // so leaving this page keeps it going; the top-bar pill shows it elsewhere. Write tools need a click.
 import { $, esc, ico, toast, openDlg, closeDlg, applyVars, confirmDialog } from '../util.js';
 import { api } from '../api.js';
-import { t, ta, raw, msgText, fmtDateTime, hasKey } from '../i18n.js';
+import { t, ta, raw, msgText, parseCoded, fmtDateTime, hasKey } from '../i18n.js';
+import { composing } from '../compose.js';
 import { liveStats, formatFigure, captionText } from '../live/protocol.js';
 import * as session from '../live/call.js';
 import { syncAgentCards, runHtml, elapsedText, paintAgentSettings, stateText, actionText as agentActionText, TERMINAL } from '../live/agentview.js';
@@ -145,6 +146,7 @@ function drawShell(root, status) {
         </button>
         <p class="live-stage-status" id="live-stage-status" role="status">${esc(t('live.orb_idle'))}</p>
         <p class="live-stage-sub" id="live-stage-sub"></p>
+        <p class="live-mic-off" id="live-mic-off" role="status" hidden></p>
         <div class="live-resume" id="live-resume"></div>
         <div class="live-caption" id="live-subtitle" role="region" aria-live="polite" aria-label="${ta('live.subtitles')}"></div>
         <ul class="live-tool-strip" id="live-tool-strip"></ul>
@@ -157,6 +159,10 @@ function drawShell(root, status) {
         <section id="live-confirms" class="live-confirms" aria-live="polite"><div id="live-cards"></div><div id="live-agent-cards"></div></section>
       </div>
       <footer class="live-dock">
+        <div class="live-type" id="live-type-row" hidden>
+          <input class="live-type-input" id="live-type-input" type="text" maxlength="2000" autocomplete="off" spellcheck="false" placeholder="${ta('live.type_placeholder')}" aria-label="${ta('live.type_label')}">
+          <button type="button" class="btn btn-outline sm live-type-send" id="live-type-send" data-action="live-type-send">${ico('send', true)}<span>${esc(t('live.type_send'))}</span></button>
+        </div>
         <div class="live-stage-actions">
           ${dockButton('live-mic-btn', `data-action="live-mute" aria-pressed="false" aria-keyshortcuts="Control+D" title="${ta('live.mute_tip')}"`, 'mic', 'live.mute')}
           ${dockButton('live-cam-btn', 'data-action="live-video" data-mode="camera" aria-pressed="false"', 'video', 'live.camera')}
@@ -335,15 +341,111 @@ function entryText(x) {
   return t(key, p);
 }
 
+let toolRawSeq = 0;
+
+/** Parses a tool result whether it came as an event object or as the stored conversation text. */
+function parseToolResult(value) {
+  if (value == null) return { data: null, raw: '', structured: false };
+  if (typeof value === 'string') {
+    const text = value.trim();
+    if (!text) return { data: null, raw: '', structured: false };
+    try {
+      const data = JSON.parse(text);
+      return { data, raw: JSON.stringify(data, null, 2), structured: true };
+    } catch {
+      return { data: null, raw: text, structured: false };
+    }
+  }
+  try {
+    return { data: value, raw: JSON.stringify(value, null, 2), structured: true };
+  } catch {
+    return { data: null, raw: String(value), structured: false };
+  }
+}
+
+function modelSize(m) {
+  const fileSize = Array.isArray(m?.files) ? m.files.find((f) => Number(f?.size_gb) > 0)?.size_gb : null;
+  const gb = Number(m?.size_gb ?? fileSize);
+  if (Number.isFinite(gb) && gb > 0) return `${Math.round(gb * 10) / 10} GB`;
+  const bytes = Number(m?.bytes);
+  if (Number.isFinite(bytes) && bytes > 0) return sizeText(bytes);
+  return '';
+}
+
+/** A compact list of models: name and size, capped so a search result never turns into a wall of text. */
+function modelListHtml(items) {
+  const list = (items || []).filter(Boolean);
+  if (!list.length) return `<p class="t-meta">${esc(t('live.tool_list_empty'))}</p>`;
+  const shown = list.slice(0, 5);
+  const rows = shown.map((m) => {
+    const name = String(m.say || m.name || m.repo || m.id || '').trim();
+    const size = modelSize(m);
+    return `<li><span class="live-tool-item-name">${esc(name)}</span>${size ? `<span class="t-meta live-tool-item-meta">${esc(size)}</span>` : ''}</li>`;
+  }).join('');
+  const more = list.length - shown.length;
+  return `<ul class="live-tool-list">${rows}</ul>${more > 0 ? `<p class="t-meta">${esc(t('live.tool_more', { n: raw(String(more)) }))}</p>` : ''}`;
+}
+
+function genericToolSummary(data) {
+  const parts = [];
+  for (const key of ['say', 'model', 'name', 'status', 'reason', 'detail', 'error', 'message']) {
+    const value = data[key];
+    if (key === 'status' && typeof value === 'string' && value.trim()) {
+      parts.push(toolStatusLabel(value) || value);
+    } else if (typeof value === 'string' && value.trim()) {
+      parts.push(value.trim());
+    } else if (typeof value === 'number' && Number.isFinite(value)) {
+      parts.push(String(value));
+    } else if (key === 'error' && value && typeof value === 'object' && typeof value.message === 'string' && value.message.trim()) {
+      parts.push(value.message.trim());
+    }
+    if (parts.length >= 2) break;
+  }
+  if (!parts.length) return `<p class="t-meta">${esc(t('live.tool_done'))}</p>`;
+  const text = parts.join(' · ');
+  return `<p class="live-tool-summary">${esc(text.length > 220 ? text.slice(0, 220) + '…' : text)}</p>`;
+}
+
+/** Readable summary plus the raw JSON behind its own framed expand button, for every tool result. */
+function toolResultHtml(name, value, key = '') {
+  const parsed = parseToolResult(value);
+  if (!parsed.raw && !parsed.structured) return '';
+  const data = parsed.data;
+  let summary;
+  if (data && typeof data === 'object' && !Array.isArray(data)) {
+    if (Array.isArray(data.results)) summary = modelListHtml(data.results);
+    else if (Array.isArray(data.models)) summary = modelListHtml(data.models);
+    else if (Array.isArray(data.engines)) summary = modelListHtml(data.engines.map((e) => ({ name: e?.say || e?.name || e?.id || '' })));
+    else if (typeof data.summary === 'string' && data.summary.trim()) summary = `<p class="live-tool-summary">${esc(data.summary.trim().slice(0, 240))}</p>`;
+    else summary = genericToolSummary(data);
+  } else if (Array.isArray(data)) {
+    summary = modelListHtml(data);
+  } else {
+    summary = `<p class="live-tool-summary">${esc(String(data ?? parsed.raw).slice(0, 240))}</p>`;
+  }
+  const id = key
+    ? `live-raw-${String(key).replace(/[^A-Za-z0-9_-]/g, '-')}`
+    : `live-raw-${++toolRawSeq}`;
+  const expanded = !!view?.rawOpen?.has(id);
+  const rawButton = parsed.raw ? `<button type="button" class="btn btn-outline sm live-raw-btn" data-action="live-raw" aria-expanded="${expanded ? 'true' : 'false'}" aria-controls="${esc(id)}">${ico('chevron-down', true)}<span>${esc(t(expanded ? 'live.tool_raw_hide' : 'live.tool_raw'))}</span></button><pre id="${esc(id)}" class="live-raw-body mono"${expanded ? '' : ' hidden'}>${esc(parsed.raw)}</pre>` : '';
+  return `<div class="live-tool-result" data-tool="${esc(name || '')}">${summary}${rawButton}</div>`;
+}
+
 function entryHtml(x) {
   let label = '';
   if (x.kind === 'tool') label = toolName(x.tool);
   else if (x.kind === 'confirm') label = confirmLabel(x.status);
   else if (x.kind === 'deploy') label = t('live.entry_deploy');
-  else if (x.kind === 'user') label = t('live.entry_user');
-  // Read tools store their raw JSON for the model's recap; the label alone says what happened.
-  const raw = x.kind === 'tool' && /^\s*[[{]/.test(x.text || '');
-  return `<p class="live-history-row">${label ? `<span class="chip sm">${esc(label)}</span> ` : ''}${raw ? '' : esc(entryText(x))}</p>`;
+  else if (x.kind === 'user') label = t('live.you');
+  const chip = label ? `<span class="chip sm">${esc(label)}</span> ` : '';
+  if (x.kind === 'tool') {
+    const parsed = parseToolResult(x.text);
+    if (parsed.structured || /^\s*[[{]/.test(x.text || '')) {
+      const key = `entry-${view?.openConv || ''}-${x.at_ms || 0}-${x.tool || ''}-${x.kind}`;
+      return `<div class="live-history-row live-history-tool">${chip}${toolResultHtml(x.tool, x.text, key)}</div>`;
+    }
+  }
+  return `<p class="live-history-row${x.kind === 'user' ? ' is-user' : ''}">${chip}${esc(entryText(x))}</p>`;
 }
 
 function convsHtml() {
@@ -489,16 +591,22 @@ function toolStatusLabel(status) {
     declined: t('live.tool_cancelled'),
     expired: t('live.tool_cancelled'),
     cancelled: t('live.tool_cancelled'),
+    awaiting_confirmation: t('live.tool_awaiting_confirm'),
+    confirmed: t('live.tool_confirmed'),
+    not_running: t('live.tool_not_running'),
+    stopping: t('live.tool_stopping'),
+    already_running: t('live.tool_already_running'),
+    already_downloaded: t('live.tool_already_downloaded'),
   }[status] || status || '';
 }
 
 function toolCardHtml(tool) {
   const args = tool.args == null ? '' : (typeof tool.args === 'string' ? tool.args : JSON.stringify(tool.args));
-  const result = tool.result == null ? '' : (typeof tool.result === 'string' ? tool.result : JSON.stringify(tool.result));
+  const result = tool.result == null ? '' : toolResultHtml(tool.name, tool.result, `card-${tool.id}`);
   return `<article class="live-tool-card" data-tool-id="${esc(tool.id)}" data-status="${esc(tool.status)}">
     <header><span class="t-item">${esc(toolName(tool.name))}</span><span class="chip sm">${esc(toolStatusLabel(tool.status))}</span></header>
     ${args && args !== '{}' ? `<p class="t-meta">${esc(t('live.tool_args'))} <code class="mono">${esc(args.length > 400 ? args.slice(0, 400) + '…' : args)}</code></p>` : ''}
-    ${result ? `<p class="t-meta">${esc(t('live.tool_result'))} <code class="mono">${esc(result.length > 500 ? result.slice(0, 500) + '…' : result)}</code></p>` : ''}
+    ${result ? `<p class="t-meta">${esc(t('live.tool_result'))}</p>${result}` : ''}
   </article>`;
 }
 
@@ -592,7 +700,7 @@ function refreshDynamic(root) {
     const rows = state.transcript.filter((x) => x.text);
     const card = $('#live-transcript-card', root);
     if (card) card.hidden = !rows.length;
-    setHtml(history, rows.slice(-12).map((x) => `<p class="live-history-row${x.interrupted ? ' interrupted' : ''}${x.kind === 'user' ? ' is-user' : ''}">${x.kind === 'user' ? `<span class="chip sm">${esc(t('live.entry_user'))}</span> ` : ''}${esc(captionText(x.text))}${x.interrupted ? ` <span class="t-meta">${esc(t('live.interrupted'))}</span>` : ''}</p>`).join(''));
+    setHtml(history, rows.slice(-12).map((x) => `<p class="live-history-row${x.user ? ' is-user' : ''}${x.interrupted ? ' interrupted' : ''}">${x.user ? `<span class="chip sm">${esc(t('live.you'))}</span> ` : ''}${esc(captionText(x.text))}${x.interrupted ? ` <span class="t-meta">${esc(t('live.interrupted'))}</span>` : ''}</p>`).join(''));
   }
   const dl = Object.entries(state.downloadProgress || {});
   const dlRows = dl.map(downloadRowHtml).join('');
@@ -645,6 +753,7 @@ function orbStatusText(mode) {
   if (mode === 'idle' && call.vramConflict) return t('live.orb_pilot_waiting');
   if (mode === 'idle' && call.deploy) return t('live.orb_pilot_left');
   if (mode === 'idle' && !ready(call.statusInfo)) return t('live.orb_not_ready');
+  if (mode === 'listening' && call.typing) return t('live.status_typing');
   if (mode === 'hearing') return t('live.status_hearing');
   if (mode === 'thinking') return t('live.status_thinking');
   if (mode === 'speaking') return t('live.status_speaking');
@@ -672,6 +781,7 @@ function orbSubText(mode, now) {
     return [t('live.stage_step', { n, total: 3, name }), waited(view.connectingSince, now)].filter(Boolean).join(' \u00b7 ');
   }
   if (mode === 'muted') return t('live.hint_muted');
+  if (mode === 'listening' && call.typing) return t('live.hint_type');
   if (mode === 'speaking') return t('live.hint_interrupt');
   if (mode === 'listening' && !call.heardSound && call.listenSince && now - call.listenSince > SILENT_HINT_MS) {
     return t('live.hint_silent', { name: call.capture?.deviceLabel || t('live.mic_default') });
@@ -760,11 +870,20 @@ function refreshControls(root) {
   if (interruptBtn) interruptBtn.disabled = state.status !== 'listening' || !!call.muted;
   const micBtn = $('#live-mic-btn', root);
   if (micBtn) {
+    micBtn.hidden = !!call.typing;
     micBtn.setAttribute('aria-pressed', call.muted ? 'true' : 'false');
     setHtml($('.live-dock-icon', micBtn), ico(call.muted ? 'mic-off' : 'mic'));
     setText($('.live-dock-label', micBtn), t(call.muted ? 'live.unmute' : 'live.mute'));
     micBtn.title = t(call.muted ? 'live.unmute_tip' : 'live.mute_tip');
   }
+  const micOff = $('#live-mic-off', root);
+  if (micOff) {
+    const show = call.typing && session.isActive() && state.status !== 'stopping';
+    micOff.hidden = !show;
+    if (show) setText(micOff, t(call.micOffKey || 'live.mic_off_unavailable'));
+  }
+  const typeRow = $('#live-type-row', root);
+  if (typeRow) typeRow.hidden = state.status !== 'listening';
   const chosen = session.videoMode();
   for (const id of ['#live-cam-btn', '#live-screen-btn']) {
     const btn = $(id, root);
@@ -775,7 +894,9 @@ function refreshControls(root) {
 
 /** A keyboard user keeps a place: when the focused control goes away, focus moves to the call's main one. */
 function focusMain(root) {
-  const target = session.isActive() ? $('#live-mic-btn', root) : $('#live-start-btn', root)?.getClientRects().length ? $('#live-start-btn', root) : $('#live-orb', root);
+  const target = session.isActive()
+    ? (call.typing ? $('#live-type-input', root) : $('#live-mic-btn', root))
+    : ($('#live-start-btn', root)?.getClientRects().length ? $('#live-start-btn', root) : $('#live-orb', root));
   target?.focus();
 }
 
@@ -963,6 +1084,7 @@ const ACTIONS = {
     else void startFlow(el());
   },
   'live-mute': () => { session.setMuted(!call.muted); },
+  'live-type-send': () => { void sendTyped(); },
   // Screen capture needs the click itself: nothing may be awaited before setVideo.
   'live-video': (b) => { void session.setVideo(session.videoMode() === b.dataset.mode ? 'none' : b.dataset.mode); },
   'live-open-log': () => { openDlg($('#dlg-live-log', el())); void loadHistory(); },
@@ -1017,6 +1139,20 @@ const ACTIONS = {
     body.hidden = !body.hidden;
     b.setAttribute('aria-expanded', body.hidden ? 'false' : 'true');
     b.classList.toggle('is-open', !body.hidden);
+  },
+  'live-raw': (b) => {
+    const body = b.closest('.live-tool-result')?.querySelector('.live-raw-body');
+    if (!body) return;
+    const open = body.hidden;
+    body.hidden = !open;
+    b.setAttribute('aria-expanded', open ? 'true' : 'false');
+    const label = b.querySelector('span');
+    if (label) label.textContent = t(open ? 'live.tool_raw_hide' : 'live.tool_raw');
+    if (view) {
+      view.rawOpen ||= new Set();
+      if (open) view.rawOpen.add(body.id);
+      else view.rawOpen.delete(body.id);
+    }
   },
   'live-model-download': () => { void agentAction(() => session.downloadModel($('#live-model-tier', el())?.value || '')); },
   'live-model-cancel': (b) => { void agentAction(() => session.cancelModelDownload(b.dataset.id)); },
@@ -1094,6 +1230,31 @@ export async function restore() {
   });
 }
 
+async function sendTyped() {
+  const root = el();
+  if (!root || !view) return;
+  const input = $('#live-type-input', root);
+  const text = input?.value.trim() || '';
+  if (!text) { input?.focus(); return; }
+  input.value = '';
+  try {
+    await session.sendText(text);
+  } catch (e) {
+    if (input && !input.value) input.value = text;
+    const coded = parseCoded(e);
+    toast(t('live.type_failed', { detail: coded ? msgText(coded) : (e?.message || String(e)) }), 'error');
+  }
+  if (view && el() === root) $('#live-type-input', root)?.focus();
+}
+
+export function onKey(e) {
+  if (e.target?.id !== 'live-type-input' || composing(e)) return;
+  if (e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault();
+    void sendTyped();
+  }
+}
+
 export function onInput(e) {
   const root = el();
   if (!root || !view || !root.contains(e.target)) return;
@@ -1156,7 +1317,7 @@ export async function render() {
     call.state.status = 'error';
     call.state.error = { detail: listenError };
   }
-  view = { paramsDirty: false, lvl: 0, raf: 0, lastVoiceAt: -Infinity, off: null, history: null, openConv: null, convEntries: null };
+  view = { paramsDirty: false, lvl: 0, raf: 0, lastVoiceAt: -Infinity, off: null, history: null, openConv: null, convEntries: null, rawOpen: new Set() };
   session.restoreFromStatus(status);
   drawShell(root, status);
   const offInfos = watchInfos(root);

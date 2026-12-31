@@ -276,6 +276,8 @@ pub fn run() {
             live::cmds::live_start,
             live::cmds::live_stop,
             live::cmds::live_append_audio,
+            live::cmds::live_send_text,
+            live::cmds::live_set_typing,
             live::cmds::live_barge_in,
             live::cmds::live_confirm,
             live::cmds::live_component_status,

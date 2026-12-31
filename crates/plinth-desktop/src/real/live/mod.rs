@@ -21,7 +21,7 @@ use std::{
     collections::{HashMap, VecDeque},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering},
         Arc,
     },
     time::Duration,
@@ -42,6 +42,12 @@ pub struct Live {
     pub recent_user: std::sync::Mutex<VecDeque<String>>,
     /// True between a context_full close and the replacement session (socket-close noise is ignored).
     pub renewing: AtomicBool,
+    /// The call started without a microphone (typing mode): units are sent only when a text or an upstream event needs the model.
+    pub typing: AtomicBool,
+    /// A typed turn was sent and the model has not answered yet; if a unit commits without speech or a tool call, a bounded
+    /// silent nudge lets it answer instead of leaving the typed text unanswered.
+    pub typing_pending: AtomicBool,
+    pub typing_nudges: AtomicU8,
     pub gen: AtomicU64,
     /// The agent bridge (ACP connections to the user's coding agents). Outlives a call.
     pub agent: agent::Hub,
@@ -63,6 +69,9 @@ impl Live {
             recent_tools: std::sync::Mutex::new(VecDeque::new()),
             recent_user: std::sync::Mutex::new(VecDeque::new()),
             renewing: AtomicBool::new(false),
+            typing: AtomicBool::new(false),
+            typing_pending: AtomicBool::new(false),
+            typing_nudges: AtomicU8::new(0),
             gen: AtomicU64::new(0),
             agent: agent::Hub::new(),
             voice: vconfirm::VoiceState::default(),
@@ -218,6 +227,9 @@ async fn stop_current(app: &Arc<App>, handle: Option<&AppHandle>, reason: &str, 
 async fn stop_owned_session_engine(app: &Arc<App>, handle: Option<&AppHandle>, reason: &str, notify: bool) -> bool {
     app.live.renewing.store(false, Ordering::SeqCst);
     app.live.speech.stop();
+    app.live.typing.store(false, Ordering::SeqCst);
+    app.live.typing_pending.store(false, Ordering::SeqCst);
+    app.live.typing_nudges.store(0, Ordering::SeqCst);
     let had_session = {
         let s = app.live.session.lock().await.take();
         let had = s.is_some();
@@ -1003,9 +1015,98 @@ pub async fn append_audio_with_speaking(app: &Arc<App>, audio_b64: &str, frame_b
         }
         s.send(&json!({ "type": "input.append", "input": input }))?;
     }
+    // A real microphone unit means the call is driven by capture again, not by typing-mode on-demand units.
+    app.live.typing.store(false, Ordering::SeqCst);
+    app.live.typing_pending.store(false, Ordering::SeqCst);
+    app.live.typing_nudges.store(0, Ordering::SeqCst);
     // In-memory copy for local captions; the bridge drops it while the model is audible.
     let pcm: Vec<f32> = audio.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
     app.live.speech.audio(pcm, model_speaking);
+    Ok(json!({ "ok": true, "input_id": input_id }))
+}
+
+/// One second of 16 kHz mono float32 silence, base64 PCM. In typing mode this is the audio half of an on-demand unit;
+/// the engine's full-duplex unit still requires audio, while the typed text rides in input_event_slot as a standalone event.
+pub fn silent_audio_b64() -> &'static str {
+    static SILENCE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SILENCE.get_or_init(|| base64::engine::general_purpose::STANDARD.encode(vec![0u8; 16000 * 4]))
+}
+
+/// Sends one silent audio unit to the current session, with the optional latest camera/screen frame.
+pub fn send_silent_unit(section: &engine::LiveSession, frame_b64: Option<&str>) -> Result<String, String> {
+    let input_id = section.next_input_id();
+    let mut input = json!({ "input_id": input_id, "audio_base64": silent_audio_b64() });
+    if let Some(frame) = frame_b64.filter(|f| !f.is_empty()) {
+        input["video_frames"] = json!([frame]);
+    }
+    section.send(&json!({ "type": "input.append", "input": input }))?;
+    Ok(input_id)
+}
+
+/// A new unit is about to be sent in typing mode for a reply we expect (a tool result, an event, or the next chunk of a
+/// long spoken answer): mark the typed turn pending and give the model its two bounded nudges if it only listens.
+pub fn expect_typing_reply(app: &Arc<App>) {
+    if app.live.typing.load(Ordering::SeqCst) {
+        app.live.typing_pending.store(true, Ordering::SeqCst);
+        app.live.typing_nudges.store(0, Ordering::SeqCst);
+    }
+}
+
+/// In typing mode, an upstream event (tool result or standalone event) has been queued in the session; one on-demand
+/// unit lets the model read it. When the microphone is on, the 1 s capture units already drive the session, so nothing extra is sent.
+pub fn pump_typing_unit(app: &Arc<App>, section: &engine::LiveSession) {
+    if !app.live.typing.load(Ordering::SeqCst) || section.closed.load(Ordering::SeqCst) {
+        return;
+    }
+    let _ = send_silent_unit(section, None);
+}
+
+/// A typed user turn in a running session: queue the text as a standalone event in input_event_slot (the slot numeric
+/// tool results already enter through), count it as user speech for confirmation cards, record it as a user entry, and
+/// send one silent unit so the model answers now. When the microphone works, no extra unit is sent: the next 1 s mic unit carries it.
+pub async fn send_text(app: &Arc<App>, text: &str, frame_b64: Option<&str>, typing: bool) -> Result<Value, String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(coded("live_invalid_text", "typed input is empty"));
+    }
+    if text.chars().count() > 2000 {
+        return Err(coded("live_invalid_text", "typed input is longer than 2000 characters"));
+    }
+    if text.chars().any(|c| c == '\0' || (c.is_control() && c != '\n' && c != '\t')) {
+        return Err(coded("live_invalid_text", "typed input contains a control character"));
+    }
+    app.live.typing.store(typing, Ordering::SeqCst);
+    app.live.typing_pending.store(typing, Ordering::SeqCst);
+    app.live.typing_nudges.store(0, Ordering::SeqCst);
+    // The user's typed yes/no answers the newest open card exactly like speech (the card still must have appeared first).
+    app.live.voice.note_text();
+    let session = app.live.session.lock().await;
+    let Some(s) = session.as_ref() else {
+        return Err(coded("live_no_session", ""));
+    };
+    if s.closed.load(Ordering::SeqCst) {
+        return Err(coded("live_no_session", "session is closed"));
+    }
+    if !s.conversation_id.is_empty() {
+        let _ = conversation::append_entry(app, &s.conversation_id, "user", text, None, None);
+    }
+    let input_id = s.next_input_id();
+    let event_id = format!("live_typed_{}", app.seq.fetch_add(1, Ordering::SeqCst));
+    // The engine's standalone_event content is wrapped in <standalone_event> inside input_event_slot; the system prompt
+    // tells the model this prefix is the user's typed turn, to answer in ai_spoken_slot like spoken user audio.
+    let content = format!("用户用键盘输入：{}", text);
+    if let Err(e) = s.send(&json!({ "type": "input.standalone_event", "content": content, "event_id": event_id })) {
+        app.live.typing_pending.store(false, Ordering::SeqCst);
+        return Err(e);
+    }
+    if typing {
+        if let Err(e) = send_silent_unit(s, frame_b64) {
+            app.live.typing_pending.store(false, Ordering::SeqCst);
+            return Err(e);
+        }
+    } else {
+        // With the mic on the next 1 s unit drives the session; the frame, if any, is not attached separately.
+    }
     Ok(json!({ "ok": true, "input_id": input_id }))
 }
 

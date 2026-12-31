@@ -205,6 +205,8 @@ pub fn run() {
             mock_audio::live_start,
             mock_audio::live_stop,
             mock_audio::live_append_audio,
+            mock_audio::live_send_text,
+            mock_audio::live_set_typing,
             mock_audio::live_barge_in,
             mock_audio::live_confirm,
             mock_audio::live_component_status,
