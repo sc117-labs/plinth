@@ -282,10 +282,10 @@ export function render() {
   ${hfNotices()}
   <div class="model-space">
     <div class="model-index" aria-label="${ta('assets.object_list')}">
-      <section class="model-index-section" aria-labelledby="h-model-servers">
+      ${S.library.length || live ? `<section class="model-index-section" aria-labelledby="h-model-servers">
         <div class="section-rule"><strong id="h-model-servers">${t('assets.model_servers')}</strong><span class="t-meta">${S.instance?.state === 'running' ? th('assets.server_count_note', { n: raw(1) }) : ''}</span></div>
         ${live ? serverCardHtml(server, !!server && sel?.id === server.id) : `<div class="empty"><p class="t-meta">${t('assets.no_server')}</p></div>`}
-      </section>
+      </section>` : ''}
       <section class="model-index-section" aria-labelledby="h-model-library">
         <div class="section-rule"><strong id="h-model-library">${t('assets.model_library')}</strong><span class="t-meta">${S.libraryIndexing ? t('assets.indexing_the_library') : th('assets.library_rule_note', { total: raw(fmtGb(total)) })}</span><button class="btn btn-ghost sm" data-action="hf-check">${ico('refresh', true)}${t('assets.check_for_new_model_versions')}</button></div>
         ${S.library.length ? `<ul class="items lib-list">${S.library.map((l) => libraryRow(l, l.id === sel?.id)).join('')}</ul>`
@@ -293,7 +293,7 @@ export function render() {
       : `<div class="empty"><p class="t-item">${t('assets.the_library_is_empty')}</p><p class="t-meta">${t('assets.download_one_on_the_models')}</p><div class="chips"><button class="btn btn-primary sm" data-action="goto" data-to="models/find">${ico('discover', true)}${t('common.choose_a_model')}</button><button class="btn btn-outline sm" data-action="import-open">${ico('folder', true)}${t('common.i_already_have_model_files')}</button></div></div>`}
       </section>
     </div>
-    <div class="stack"><div class="model-space-side">${detailHtml(sel)}</div>${storageCards()}</div>
+    <div class="stack">${S.library.length ? `<div class="model-space-side">${detailHtml(sel)}</div>` : ''}${storageCards()}</div>
   </div>`;
   applyVars(el());
 }

@@ -622,7 +622,7 @@ test('local_model_top_level shows only top-level ordinary file count and unconfi
       assert.match(line, /Top-level regular files: 3\. Registration status: unconfirmed\./);
       assert.doesNotMatch(line, /model count|registered model|models registered/i);
     } else {
-      assert.match(line, /顶层普通文件：3 个。登记状态：未确认。/);
+      assert.match(line, /顶层普通文件：3 个；登记状态：未确认/);
       assert.doesNotMatch(line, /模型数|模型数量/);
     }
     assert.ok(!line.includes('secret-dir') && !line.includes('private-file') && !line.includes('config.json') && !line.includes('mmproj'), 'no file names in signal hint');
@@ -718,9 +718,9 @@ test('standard_split_parts adds a bilingual generic filename hint with unverifie
       assert.match(line, /Registration status: unconfirmed\./);
       assert.doesNotMatch(line, /main model|complete standard split|model count|models registered/i);
     } else {
-      assert.match(line, /文件名编号连续，显示一组标准 GGUF 分片（2 片）。/);
-      assert.match(line, /文件内容和模型角色未验证。/);
-      assert.match(line, /登记状态：未确认。/);
+      assert.match(line, /文件名编号连续，显示一组标准 GGUF 分片（2 片）/);
+      assert.match(line, /文件内容和模型角色未验证/);
+      assert.match(line, /登记状态：未确认/);
       assert.doesNotMatch(line, /主模型|完整的标准|模型数|模型数量/);
     }
     const visible = line.replace(/<[^>]+>/g, '');
@@ -822,9 +822,9 @@ test('standard_split_numbering_hint_is_continuity_only_bilingual_and_no_name_gat
       assert.match(line, /Registration status: unconfirmed\./);
       assert.doesNotMatch(line, /main model|complete standard split|model count|models registered/i);
     } else {
-      assert.match(line, /文件名编号连续，显示一组标准 GGUF 分片（2 片）。/);
-      assert.match(line, /文件内容和模型角色未验证。/);
-      assert.match(line, /登记状态：未确认。/);
+      assert.match(line, /文件名编号连续，显示一组标准 GGUF 分片（2 片）/);
+      assert.match(line, /文件内容和模型角色未验证/);
+      assert.match(line, /登记状态：未确认/);
       assert.doesNotMatch(line, /主模型|完整的标准|模型数|模型数量/);
     }
     const visible = line.replace(/<[^>]+>/g, '');

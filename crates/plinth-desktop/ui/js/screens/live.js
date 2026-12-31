@@ -452,6 +452,8 @@ function confirmCardHtml(card) {
     else fitNote = t('live.confirm_fit_ok', { need: raw(need) });
     rows = paramRows(card.params) + `<div class="live-confirm-parts"><span>${esc(fitNote)}</span></div>`;
     if (card.pilot_stops) info.push({ icon: 'engine-llama', text: t('live.confirm_deploy_pilot') });
+    // the resident model that this deploy replaces is named on the card, never hidden
+    if (card.running_model) rows += `<div class="live-confirm-parts"><span>${esc(t('live.confirm_deploy_stops_current', { name: card.running_model.name || card.running_model.file || '' }))}</span></div>`;
     okLabel = t('live.confirm_deploy_ok');
   } else if (kind === 'stop_engine') {
     const targetName = card.target === 'pilot' ? 'o5.5' : (model.name || model.file || card.target || '');

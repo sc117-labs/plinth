@@ -2,7 +2,7 @@
 import { $, esc, ico, toast, bad, fmtGb, hint, copyButton, infoDialog, closeDlg, importBar, applyVars, patchBar, patchText, bytesExact, later, confirmDialog, driveLetter, gatewayBase, go, errParts } from '../util.js';
 import { S, refresh, notify, refreshRemote, invalidateInstancesScope } from '../store.js';
 import { api, listen } from '../api.js';
-import { H, loadAuto, setAuto, AUTO_NOTE } from '../hub.js';
+import { H, loadAuto, setAuto, AUTO_NOTE, foldMore } from '../hub.js';
 import { t, th, ta, lz, raw, msgText, getLang, fmtDateTime, fmtBytes } from '../i18n.js';
 import { engUpdCard, engUpdActions, paintEngUpd } from '../engupd.js';
 import { updateAddressField } from '../updatesrc.js';
@@ -361,11 +361,11 @@ function networkCard() {
     <header><h2 class="t-card" id="h-net">${t('settings.network')}</h2></header>
     <div class="stack-sm">
       <div class="stack-sm" id="net-manual">
-      <div class="field"><span class="lbl">${t('settings.download_source_order')}</span><div class="seg" role="radiogroup" aria-label="${ta('settings.download_source_order')}">${[['huggingface_only', t('settings.source_hf_only')], ['huggingface_first', t('settings.source_hf_first')], ['modelscope_first', t('settings.source_ms_first')], ['modelscope_only', t('settings.source_ms_only')]].map(([k, l]) => `<label><input type="radio" name="source_order" value="${k}" ${order === k ? 'checked' : ''}><span>${l}</span></label>`).join('')}</div><span class="hint">${t('settings.source_order_hint')}</span></div>
+      <div class="field"><span class="lbl">${t('settings.download_source_order')}</span><div class="seg" role="radiogroup" aria-label="${ta('settings.download_source_order')}">${[['huggingface_only', t('settings.source_hf_only')], ['huggingface_first', t('settings.source_hf_first')], ['modelscope_first', t('settings.source_ms_first')], ['modelscope_only', t('settings.source_ms_only')]].map(([k, l]) => `<label><input type="radio" name="source_order" value="${k}" ${order === k ? 'checked' : ''}><span>${l}</span></label>`).join('')}</div>${foldMore('set-order', `<span class="hint">${t('settings.source_order_hint')}</span>`)}</div>
       <p class="t-meta">${th('settings.current_source_order_line', { source: raw(esc(firstLabel)), endpoint: raw(esc(plan[0]?.endpoint || '')) })}</p>
       ${sourceLine()}
       <label class="switch"><input type="checkbox" id="s-smart-source" data-s="smart_source" ${s.smart_source ? 'checked' : ''} aria-describedby="smart-source-hint"><span class="track"></span><span>${t('smart_source.enable')}</span></label>
-      <p class="t-meta" id="smart-source-hint">${t('smart_source.hint')}</p>
+      ${foldMore('set-smart', `<p class="t-meta" id="smart-source-hint">${t('smart_source.hint')}</p>`)}
       <div class="field"><label for="s-ep">${t('settings.download_sources_tried_in_order')}${hint('mirror', '?')}</label><textarea class="input mono" id="s-ep" rows="2" data-s="endpoints" spellcheck="false">${esc((s.endpoints || []).join('\n'))}</textarea><span class="hint">${t('settings.one_per_line_if_the')}</span></div>
       <div class="field"><label for="s-msep">${t('settings.modelscope_sources')}${hint('mirror', '?')}</label><textarea class="input mono" id="s-msep" rows="1" data-s="modelscope_endpoints" spellcheck="false" placeholder="https://modelscope.cn">${esc((s.modelscope_endpoints || []).join('\n'))}</textarea><span class="hint">${t('settings.modelscope_sources_hint')}</span></div>
       <div class="field"><label for="s-mirrors">${t('settings.github_mirrors')}${hint('mirror', '?')}</label><textarea class="input mono" id="s-mirrors" rows="2" data-s="github_mirrors" spellcheck="false" placeholder="https://gh-proxy.com">${esc((s.github_mirrors || []).join('\n'))}</textarea><span class="hint">${t('settings.github_mirrors_hint')}</span></div>
@@ -935,7 +935,7 @@ function externalServicesCard() {
   </div>`).join('');
   return `<section class="card" id="sec-external-services" aria-labelledby="h-ext">
     <header><h2 class="t-card" id="h-ext">${esc(t('external_services.title'))}</h2><span class="badge mist">${esc(t('external_services.kind'))}</span></header>
-    <p class="t-meta">${esc(t('external_services.note'))}</p>
+    ${foldMore('set-ext', `<p class="t-meta">${esc(t('external_services.note'))}</p>`)}
     ${rows ? `<div class="stack-sm ext-list">${rows}</div>` : `<p class="t-meta" id="ext-empty">${esc(t('external_services.empty'))}</p>`}
     <div class="field"><label for="s-ext-protocol">${esc(t('external_services.protocol'))}</label><select class="input" id="s-ext-protocol" autocomplete="off"><option value="openai">${esc(t('external_services.protocol_openai'))}</option><option value="ollama">${esc(t('external_services.protocol_ollama'))}</option></select></div>
     <div class="field"><label for="s-ext-url">${esc(t('external_services.base'))}</label><input class="input mono" id="s-ext-url" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://example.invalid/v1"></div>

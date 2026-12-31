@@ -151,6 +151,56 @@ jobs:
       - name: Library gateway lock test (no engine, no GPU or model)
         run: cargo test -p plinth-engines --test instances_gateway_lock
 
+      # The Basalt update fixtures skip themselves if Python or `python -m venv` is missing and
+      # still report `ok`. Prove the setup Python 3.12 interpreter exists and can make a venv
+      # before running them, so a skipped fixture fails the job instead of passing green.
+      - name: Check setup Python and venv for Basalt update tests
+        shell: bash
+        env:
+          PLINTH_TEST_PYTHON: ${{ steps.python.outputs.python-path }}
+        run: |
+          test -f "$PLINTH_TEST_PYTHON"
+          "$PLINTH_TEST_PYTHON" --version
+          probe="$RUNNER_TEMP/plinth-basalt-venv-probe"
+          trap 'rm -rf "$probe"' EXIT
+          rm -rf "$probe"
+          "$PLINTH_TEST_PYTHON" -m venv --without-pip "$probe"
+          "$probe/Scripts/python.exe" -c "import sys, tomllib; assert sys.version_info[:2] == (3, 12), sys.version; print('Python 3.12 venv OK', sys.version)"
+
+      # Basalt update regressions from #772: the `basalt_update` filter runs the six synthetic
+      # update cases (converter hand-off, #618 environment-not-ready wording, the uv.lock repair
+      # matrix and cancellation during start-up). `basalt_v080_update` is the Windows-only CLI
+      # suite. Both use the fake engine example built above, a local fake GitHub and the setup
+      # Python; no real download, model, GPU or network. `--nocapture` exposes fixture-skip
+      # messages, which fail the step; the grep guards also refuse an empty pass and check that
+      # the named cases really ran.
+      - name: Basalt update integration tests (synthetic releases and local Python, no GPU or network)
+        shell: bash
+        env:
+          PLINTH_TEST_PYTHON: ${{ steps.python.outputs.python-path }}
+        run: |
+          cargo test -p plinth-engines --test engine_update basalt_update -- --nocapture 2>&1 | tee "$RUNNER_TEMP/engine_update_basalt.log"
+          grep -E 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/engine_update_basalt.log"
+          if grep -F 'is skipped' "$RUNNER_TEMP/engine_update_basalt.log"; then
+            echo "::error::an engine_update Basalt fixture was skipped"
+            exit 1
+          fi
+          for name in \
+            a_v080_basalt_update_checks_the_servers_python_against_uv_lock \
+            issue_618_basalt_update_env_not_ready_is_distinct_and_concise \
+            a_basalt_update_cancelled_during_the_startup_check_does_not_switch; do
+            grep -F "test $name ... ok" "$RUNNER_TEMP/engine_update_basalt.log"
+          done
+          cargo test -p plinth-cli --test basalt_v080_update -- --nocapture 2>&1 | tee "$RUNNER_TEMP/basalt_v080_update.log"
+          grep -E 'test result: ok\. [1-9][0-9]* passed' "$RUNNER_TEMP/basalt_v080_update.log"
+          if grep -F 'is skipped' "$RUNNER_TEMP/basalt_v080_update.log"; then
+            echo "::error::a basalt_v080_update CLI fixture was skipped"
+            exit 1
+          fi
+          grep -F 'test cli_update_blocks_on_locked_python_and_official_import_keeps_the_repair_files ... ok' "$RUNNER_TEMP/basalt_v080_update.log"
+          grep -F 'test cli_failed_update_repair_rollback_and_tamper_rejection ... ok' "$RUNNER_TEMP/basalt_v080_update.log"
+          grep -F 'test cli_referenced_build_guidance_points_to_the_real_source_folder_without_touching_it ... ok' "$RUNNER_TEMP/basalt_v080_update.log"
+
       # A check, not a build: it makes sure the desktop crate still compiles against the library
       # crates (a dependency bump or an API change in them can break it without breaking their tests).
       - name: Check that plinth-desktop compiles

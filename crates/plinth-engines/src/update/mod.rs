@@ -87,6 +87,10 @@ pub enum ChecksumTrust {
     /// it is the source that works where `api.github.com` does not, and it is as trusted as a pin: the same project
     /// signs it.
     SignedManifest,
+    /// The Strata publisher's signed update feed ([`crate::strata::publisher_feed`]): files listed there by
+    /// exact name, size and SHA-256, covered by Strata's Ed25519 signature with a key embedded in Plinth.
+    /// Same rank as the signed engine list.
+    PublisherFeed,
     /// The digest GitHub's official API (api.github.com, directly or with the user's own token)
     /// publishes for the release file.
     GithubOfficial,
@@ -100,14 +104,14 @@ pub enum ChecksumTrust {
 impl ChecksumTrust {
     /// Safe to install without asking.
     pub fn is_trusted(self) -> bool {
-        matches!(self, ChecksumTrust::Pinned | ChecksumTrust::SignedManifest | ChecksumTrust::GithubOfficial)
+        matches!(self, ChecksumTrust::Pinned | ChecksumTrust::SignedManifest | ChecksumTrust::PublisherFeed | ChecksumTrust::GithubOfficial)
     }
 
     /// How strong the source is, for the "weakest source of these files" answer: a pin and the signed list are as
     /// strong as each other, `api.github.com` a step below (it is one HTTPS lookup, not a signature Plinth holds).
     fn rank(self) -> u8 {
         match self {
-            ChecksumTrust::Pinned | ChecksumTrust::SignedManifest => 3,
+            ChecksumTrust::Pinned | ChecksumTrust::SignedManifest | ChecksumTrust::PublisherFeed => 3,
             ChecksumTrust::GithubOfficial => 2,
             ChecksumTrust::MirrorOnly => 1,
             ChecksumTrust::Missing => 0,
@@ -388,6 +392,13 @@ pub struct Updater {
     pub(crate) manifest_trust: std::sync::Mutex<Option<crate::engine_manifest::Trust>>,
     /// A document a test hands in, instead of loading one.
     pub(crate) manifest_override: Option<crate::engine_manifest::Verified>,
+    /// Per-feed-file sequence watermark and embedded-key trust for Strata's publisher feed.
+    pub(crate) publisher_feed_trust: std::sync::Mutex<Option<crate::strata::publisher_feed::Trust>>,
+    /// The last verified Strata publisher feed of this updater (used by the verified package installers).
+    pub(crate) publisher_feeds: std::sync::Mutex<std::collections::BTreeMap<String, crate::strata::publisher_feed::TrustedPublisherFeed>>,
+    /// Test-only embedded-key override for signed publisher-feed fixtures.
+    #[cfg(test)]
+    pub(crate) test_publisher_feed_keys: Option<Vec<(&'static str, &'static str)>>,
     pub(crate) compat_tag: Option<String>,
     /// Disk budget given by the caller; `None` = read `PLINTH_MAX_NEW_BYTES` when needed.
     pub(crate) budget: Option<Option<plinth_runtime::budget::Budget>>,
@@ -426,6 +437,10 @@ impl Updater {
             manifest: crate::engine_manifest::TrustedCache::default(),
             manifest_trust: std::sync::Mutex::new(None),
             manifest_override: None,
+            publisher_feed_trust: std::sync::Mutex::new(None),
+            publisher_feeds: std::sync::Mutex::new(std::collections::BTreeMap::new()),
+            #[cfg(test)]
+            test_publisher_feed_keys: None,
         })
     }
 
@@ -537,6 +552,24 @@ impl Updater {
                 ids
             }
         }
+    }
+
+    pub(crate) fn remember_publisher_feed(&self, feed_file: &str, feed: &crate::strata::publisher_feed::TrustedPublisherFeed) {
+        self.publisher_feeds.lock().unwrap_or_else(|p| p.into_inner()).insert(feed_file.to_string(), feed.clone());
+    }
+
+    /// The last verified publisher feed for a feed file.
+    pub fn verified_publisher_feed(&self, feed_file: &str) -> Option<crate::strata::publisher_feed::TrustedPublisherFeed> {
+        self.publisher_feeds.lock().unwrap_or_else(|p| p.into_inner()).get(feed_file).cloned()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_publisher_feed_keys(
+        mut self,
+        keys: &[(&'static str, &'static str)],
+    ) -> Self {
+        self.test_publisher_feed_keys = Some(keys.to_vec());
+        self
     }
 
     pub fn library(&self) -> &Library {

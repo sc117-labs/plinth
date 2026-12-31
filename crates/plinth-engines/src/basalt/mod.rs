@@ -791,6 +791,7 @@ fn checksum_source_words(trust: crate::update::ChecksumTrust) -> &'static str {
     match trust {
         crate::update::ChecksumTrust::Pinned => "a checksum pinned in Plinth",
         crate::update::ChecksumTrust::SignedManifest => "the signed engine list",
+        crate::update::ChecksumTrust::PublisherFeed => "the Strata publisher feed",
         crate::update::ChecksumTrust::GithubOfficial => "the checksum api.github.com publishes",
         _ => "a checksum Plinth does not trust",
     }
@@ -890,11 +891,7 @@ fn basalt_version_of(exe: &Path) -> Option<String> {
     parse_version_line(&text)
 }
 
-/// What checking a Basalt build's Python environment against the build's own `uv.lock` found.
-///
-/// Older releases (v0.7.x and earlier) ship `requirements.txt` and no `uv.lock`: nothing is checked for them, exactly as before.
-/// From v0.8.0 on, `basalt serve` checks the interpreter it chooses against the project dependencies in `uv.lock` before it
-/// starts; this runs the same lock-file package check for the interpreter Plinth's launch would give it.
+/// Which part of the lock-file environment check failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ServePythonEnvIssue {
     Packages,
@@ -914,6 +911,11 @@ impl ServePythonEnvIssue {
     }
 }
 
+/// What checking a Basalt build's Python environment against the build's own `uv.lock` found.
+///
+/// Older releases (v0.7.x and earlier) ship `requirements.txt` and no `uv.lock`: nothing is checked for them, exactly as before.
+/// From v0.8.0 on, `basalt serve` checks the interpreter it chooses against the project dependencies in `uv.lock` before it
+/// starts; this runs the same lock-file package check for the interpreter Plinth's launch would give it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ServePythonEnv {
     /// The build has no `uv.lock` (an older release), so there is no locked environment to check.

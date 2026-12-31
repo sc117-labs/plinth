@@ -171,7 +171,7 @@ test('Engines card shows the unpacked-space note next to a pending install estim
   }
   setLanguage('en');
   const engineSource = readFileSync(path.join(ui, 'js/screens/engines.js'), 'utf8');
-  assert.match(engineSource, /intro: `\$\{t\('studio\.this_step_has_a_lot'\)\} \$\{t\('prepare\.engine_install_unpacked_note'\)\}`/, 'engine install confirmation intro carries the unpacked-space note');
+  assert.match(engineSource, /intro: sentences\(t\('studio\.this_step_has_a_lot'\), t\('prepare\.engine_install_unpacked_note'\)\)/, 'engine install confirmation intro carries the unpacked-space note');
 });
 
 test('Engine update card and confirmation show the unpacked-space note for package updates, while Control repair stays unchanged', () => {

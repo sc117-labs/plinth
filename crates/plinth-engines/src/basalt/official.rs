@@ -40,6 +40,7 @@ pub fn source_words(trust: ChecksumTrust) -> &'static str {
     match trust {
         ChecksumTrust::Pinned => "a checksum pinned in Plinth",
         ChecksumTrust::SignedManifest => "Plinth's signed engine list",
+        ChecksumTrust::PublisherFeed => "the Strata publisher feed",
         ChecksumTrust::GithubOfficial => "the checksum api.github.com publishes",
         _ => "a checksum Plinth does not trust",
     }

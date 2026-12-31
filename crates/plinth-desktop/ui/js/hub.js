@@ -399,6 +399,8 @@ export function fitText(r) {
   return { fits: !!r.fits, confirmed: !!r.fits && !unconfirmed.length && r.estimated !== false, text, raw: detail, estimated: r.estimated !== false, unconfirmed };
 }
 /** A Details toggle with the engine's own English text; stays open across redraws. */
+/** A long explanation behind "Details": closed until asked for, and still open after the page redraws. */
+export const foldMore = (key, html) => `<details class="fold-more" data-keep="${esc(key)}"${H.open.has(`keep:${key}`) ? ' open' : ''}><summary class="t-meta">${t('hub.details')}</summary>${html}</details>`;
 export const rawDetails = (key, raw) => (raw ? `<details class="est-raw" data-keep="${esc(key)}"${H.open.has(`keep:${key}`) ? ' open' : ''}><summary class="t-meta">${t('hub.details')}</summary><p class="t-meta mono">${esc(raw).replace(/\n/g, '<br>')}</p></details>` : '');
 
 /** Legend rows ([class, label, "x.xx"]) for what the projector, draft model and MTP blocks add to video memory. */

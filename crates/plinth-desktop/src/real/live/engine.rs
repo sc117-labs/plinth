@@ -887,18 +887,7 @@ pub fn _gib_bytes(bytes: u64) -> f64 {
 pub fn shutdown_owned(app: &Arc<App>) -> impl std::future::Future<Output = ()> + Send {
     let app = app.clone();
     async move {
-        // Cancel every in-flight start, close the session, then stop both owned engine processes
-        // while holding the engine slot lock so startup cannot spawn a new child behind us.
-        app.live.gen.fetch_add(1, Ordering::SeqCst);
-        app.live.renewing.store(false, Ordering::SeqCst);
-        let session = app.live.session.lock().await.take();
-        if let Some(s) = session {
-            s.stop();
-        }
-        let mut slot = app.live.engine.lock().await;
-        if let Some(mut e) = slot.take() {
-            e.kill_owned().await;
-        }
+        super::shutdown_inner(&app, None).await;
     }
 }
 

@@ -22,6 +22,7 @@ pub mod inkling_preview;
 pub mod package_host;
 pub mod package_policy;
 pub mod packages;
+pub mod publisher_feed;
 
 use crate::adapter::{EngineAdapter, Progress};
 use crate::control::{self, ControlConfig, PyEnv};

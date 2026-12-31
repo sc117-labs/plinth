@@ -142,9 +142,9 @@ test('binding note states the required boundaries without inferring binding, sou
     'unbinding is not uninstalling',
   ]) assert.ok(en[BODY].includes(phrase), `English note missing: ${phrase}`);
   assert.equal(zh[BODY],
-    '本次预览无法确认已有绑定的来源，也无法判断该包是否已绑定、是否通过验证。'
-    + '解除绑定只会清除当前配置中该包的本地引用，保留公开包、原文件和其他绑定。'
-    + '启动需要单独授权。解除绑定不会卸载引擎。');
+    '本次预览无法确认已有绑定的来源，也无法判断该包是否已绑定、是否通过验证；'
+    + '解除绑定只会清除当前配置中该包的本地引用，保留公开包、原文件和其他绑定；'
+    + '启动需要单独授权；解除绑定不会卸载引擎');
   for (const phrase of [
     '无法确认已有绑定的来源',
     '是否已绑定、是否通过验证',

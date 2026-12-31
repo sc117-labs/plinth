@@ -392,6 +392,7 @@ async fn connect_and_wait_created(port: u16, init: Value) -> Result<(engine::Bac
 /// with a short recap, keeps the engine and browser capture alive, expires old confirmation cards and
 /// tells the page to show a notice instead of an error/disconnect.
 pub async fn renew_after_context_full(app: &Arc<App>, handle: &AppHandle, gen: u64) {
+    flush_reply(app).await;
     let old = {
         let mut slot = app.live.session.lock().await;
         match slot.as_ref() {
@@ -599,6 +600,7 @@ pub async fn start_with_options(
     // Reserve this start's generation before stopping the old engine or any async probe. A stop
     // after this point increments live.gen, so every later stage sees it and exits without starting.
     let gen = app.live.gen.fetch_add(1, Ordering::SeqCst) + 1;
+    flush_reply(app).await;
     stop_owned_session_engine(app, Some(handle), "session_replaced", false).await;
     if app.live.gen.load(Ordering::SeqCst) != gen {
         return Err(coded("live_start_cancelled", ""));
@@ -972,7 +974,33 @@ pub fn set_paths(app: &Arc<App>, engine_dir: Option<&str>, model_dir: Option<&st
 }
 
 pub async fn shutdown(app: &Arc<App>) {
+    shutdown_inner(app, None).await;
+}
+
+/// Shutdown with a page handle: flush any half-spoken reply and emit `live.stopped` before
+/// tearing down the engine, so the page stops capturing microphone/camera/screen even when an
+/// update/exit fails after this point.
+pub async fn shutdown_with_handle(app: &Arc<App>, handle: &AppHandle) {
+    shutdown_inner(app, Some(handle)).await;
+}
+
+pub(super) async fn shutdown_inner(app: &Arc<App>, handle: Option<&AppHandle>) {
     // every agent tree dies with the app (the Job Objects also kill them if this never runs)
     agent::shutdown(app).await;
-    engine::shutdown_owned(app).await;
+    flush_reply(app).await;
+    app.live.gen.fetch_add(1, Ordering::SeqCst);
+    app.live.renewing.store(false, Ordering::SeqCst);
+    let session = app.live.session.lock().await.take();
+    if let Some(s) = session {
+        s.stop();
+    }
+    let mut engine_slot = app.live.engine.lock().await;
+    if let Some(h) = handle {
+        let _ = tools::expire_confirmations(app, h, "shutdown");
+        emit(h, json!({ "type": "live.stopped", "reason": "shutdown" }));
+    }
+    if let Some(mut e) = engine_slot.take() {
+        e.kill_owned().await;
+    }
+    drop(engine_slot);
 }

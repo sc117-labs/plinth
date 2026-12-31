@@ -116,6 +116,7 @@ fn trust_word(t: ChecksumTrust) -> &'static str {
     match t {
         ChecksumTrust::Pinned => "pinned",
         ChecksumTrust::SignedManifest => "signed_manifest",
+        ChecksumTrust::PublisherFeed => "publisher_feed",
         ChecksumTrust::GithubOfficial => "github_official",
         ChecksumTrust::MirrorOnly => "mirror_only",
         ChecksumTrust::Missing => "missing",

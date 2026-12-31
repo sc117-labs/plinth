@@ -3308,6 +3308,7 @@ name = "plinth-engines"
 version = "0.1.11"
 dependencies = [
  "axum",
+ "base64 0.23.1",
  "bytes",
  "flate2",
  "fs4",
@@ -3320,6 +3321,7 @@ dependencies = [
  "plinth-hub",
  "plinth-runtime",
  "reqwest",
+ "ring",
  "semver",
  "serde",
  "serde_json",

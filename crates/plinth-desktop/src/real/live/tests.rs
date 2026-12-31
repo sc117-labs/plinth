@@ -863,6 +863,7 @@ async fn context_full_auto_renews_with_recap_and_expires_old_cards() {
             tool_call_ids: vec!["call-old".into()], signature: "sig".into(),
             card: json!({"id":"old-card","kind":"download_model","model":{"name":"demo"}}),
             payload: json!({}),
+            session: None,
         });
     }
     let temp = d.path().join("etmp");
@@ -896,11 +897,19 @@ async fn context_full_auto_renews_with_recap_and_expires_old_cards() {
     assert_eq!(init["payload"]["system"]["tools"].as_array().unwrap().len(), 8);
     assert_eq!(session_init_message("audio", 24)["payload"]["system"]["segments"].as_array().unwrap().len(), 2);
 
+    // A half-spoken reply is flushed and recorded before the replacement session takes over,
+    // and the new session starts with an empty `spoken` buffer instead of gluing onto the old half.
+    conversation::ensure_doc(&app, "conv-test").unwrap();
+    conversation::append_entry(&app, "conv-test", "assistant", "之前帮用户看了显卡：RTX 4080 SUPER，32 GiB 显存；正在下载 MiniCPM-o-5_5-Q4_K_M.gguf", None, None);
+    assert_eq!(super::collect_reply(&app, 1, &json!({"type":"response.spoken.delta","steps":[{"kind":"text","text":"半句回答"}]})), None);
     // The raw backend handler intercepts context_full: no session_closed/socket_closed error events reach the page.
     tools::handle_server_event(app.clone(), handle.clone(), 1, json!({"type":"session.closed","reason":"context_full"})).await;
     let evs = wait_events_until(&events, std::time::Duration::from_secs(10), |evs| evs.iter().any(|e| e["type"] == "live.context_renewed")).await;
     assert!(evs.iter().any(|e| e["type"] == "live.context_renewing"), "{:?}", evs.iter().map(|e| e["type"].clone()).collect::<Vec<_>>());
     assert!(evs.iter().any(|e| e["type"] == "live.context_renewed" && e["summary"].as_str().unwrap().contains("RTX 4080 SUPER")));
+    let saved = conversation::get(&app, "conv-test").unwrap();
+    assert!(saved["entries"].as_array().unwrap().iter().any(|e| e["kind"] == "assistant" && e["text"] == "半句回答"), "{saved}");
+    assert_eq!(super::collect_reply(&app, 1, &json!({"type":"response.spoken.end","reason":"turn_eos","full_text":"新的回答"})).as_deref(), Some("新的回答"));
     assert!(evs.iter().any(|e| e["type"] == "session.created"), "new session.created reaches the page");
     assert!(evs.iter().any(|e| e["type"] == "live.confirm.resolved" && e["id"] == "old-card" && e["status"] == "expired"));
     assert!(!evs.iter().any(|e| e["type"] == "live.session_closed"), "context_full is handled, not shown as an error");
@@ -1019,6 +1028,7 @@ async fn live_model_download_task_finishes_on_failure_and_success() {
                 "live_plan": {"repo": MODEL_REPO, "revision": rev, "source": "huggingface", "files": []}
             }
         }),
+        session: None,
     };
     // Failure path: no downloaded files exist, so the plan fails after it has started, and the task still finishes.
     app.live.confirms.lock().unwrap().pending.insert("c-fail".into(), pending("c-fail", "live-fail", "testrev-fail"));

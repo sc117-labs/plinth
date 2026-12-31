@@ -1751,7 +1751,7 @@ pub async fn switch_instance_with_build(
 /// Quit, or make way for the installer of an update: stop the engine and close the gateway before the process goes.
 pub async fn shutdown(app: &Arc<App>, handle: &AppHandle, leaving: super::chats::Leaving) {
     // Plinth Live owns only its own llama-omni-server child: close its WS and stop that child, never a foreign process.
-    super::live::shutdown(app).await;
+    super::live::shutdown_with_handle(app, handle).await;
     // First the conversations: their last words are saved while the engines still run.
     app.chats.close(leaving).await;
     // Every instance this process started is stopped first, each with its own wait for its tree to empty

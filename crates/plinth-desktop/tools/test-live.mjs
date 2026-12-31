@@ -424,13 +424,16 @@ test('server close or renewal failure keeps the stop control and leaving stops t
   assert.match(controller, /if \(ev\.type === 'live\.stopped'\)[\s\S]*?call\.activeRequest = false/);
   assert.match(screen, /live\.confirm_start_stops_current/);
   assert.match(readFileSync(path.join(ui, 'js/live/settings.js'), 'utf8'), /live\.privacy_search/);
+  assert.match(screen, /live\.confirm_deploy_stops_current/);
+  assert.match(screen, /card\.running_model/);
   const css = readFileSync(path.join(ui, 'css/live.css'), 'utf8');
   assert.match(css, /\.live-stage:not\(\.is-live\):not\(\.has-stop\) \.live-stop-btn/);
   for (const lang of ['zh-CN', 'en']) {
     const copy = JSON.parse(readFileSync(path.join(ui, 'i18n', lang + '.json'), 'utf8'));
-    for (const key of ['live.privacy_search', 'live.confirm_start_stops_current']) assert.ok(copy[key], key);
+    for (const key of ['live.privacy_search', 'live.confirm_start_stops_current', 'live.confirm_deploy_stops_current']) assert.ok(copy[key], key);
     assert.match(copy['live.privacy_search'], /Hugging Face \/ ModelScope/);
     assert.match(copy['live.confirm_start_stops_current'], /\{name\}/);
+    assert.match(copy['live.confirm_deploy_stops_current'], /\{name\}/);
   }
 });
 

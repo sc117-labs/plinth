@@ -144,6 +144,13 @@ pub struct EngineTarget {
     repo: &'static str,
 }
 
+/// A Strata feed fetched for one release, plus its verified publisher signature when the release
+/// carries `strata-feed.json.sig`.
+struct FetchedStrataFeed {
+    text: String,
+    verified: Option<crate::strata::publisher_feed::TrustedPublisherFeed>,
+}
+
 /// The explicit Engine + Control package selection from the trusted Strata
 /// feed, with targets verified through the existing release/feed/manifest
 /// trust path. Neither package is installed or activated here.
@@ -154,6 +161,9 @@ pub struct StrataPairOffer {
     pub engine_target: TargetFile,
     pub control: crate::strata::packages::Asset,
     pub control_target: TargetFile,
+    /// The verified publisher feed that vouched for these packages, kept with the installed
+    /// pair so register/reopen can verify them offline even after a newer feed drops the version.
+    pub publisher_feed: Option<crate::strata::publisher_feed::TrustedPublisherFeed>,
 }
 
 impl EngineTarget {
@@ -165,7 +175,7 @@ impl EngineTarget {
     }
     pub fn checksum_trust(&self) -> ChecksumTrust {
         let rank = |t: ChecksumTrust| match t {
-            ChecksumTrust::Pinned | ChecksumTrust::SignedManifest => 3,
+            ChecksumTrust::Pinned | ChecksumTrust::SignedManifest | ChecksumTrust::PublisherFeed => 3,
             ChecksumTrust::GithubOfficial => 2,
             ChecksumTrust::MirrorOnly => 1,
             ChecksumTrust::Missing => 0,
@@ -275,6 +285,7 @@ fn release_of(b: &InstalledBuild) -> Option<String> {
         EngineId::Polystrata if b.build.version.starts_with('v') => Some(b.build.version.clone()),
         EngineId::Polystrata => assets::poly_package(b.build.backend).and_then(|p| release_of_url(p.asset.url)),
         EngineId::Basalt if b.build.version == assets::BASALT_RELEASE_VERSION => Some(assets::BASALT_RELEASE_VERSION.into()),
+        EngineId::BasaltAda if b.build.version == assets::BASALT_ADA_RELEASE_VERSION => Some(assets::BASALT_ADA_RELEASE_VERSION.into()),
         _ => None,
     }
 }
@@ -485,13 +496,14 @@ impl Updater {
         TargetFile { name: a.name.clone(), url, size: a.size, sha256, trust }
     }
 
-    /// The feed text of a release, read once per digest. It is only used when it matches the digest GitHub publishes for it.
-    fn strata_feed(&self, a: &github::GhAsset) -> Result<String> {
+    /// The old digest-checked feed path (releases without a usable `.sig`, or the official API
+    /// metadata fallback when its digests already cover the release).
+    fn strata_feed_unsigned(&self, a: &github::GhAsset) -> Result<FetchedStrataFeed> {
         let digest = a.sha256().ok_or_else(|| Error::Unsupported("GitHub gives no checksum for the Strata feed of this release, so Plinth cannot rely on what it says.".into()))?;
         let cache = self.lib.root().join("cache").join("updates").join(format!("strata-feed-{}.json", &digest[..20]));
         if let Ok(t) = std::fs::read_to_string(&cache) {
             if sha256_hex(t.as_bytes()) == digest {
-                return Ok(t);
+                return Ok(FetchedStrataFeed { text: t, verified: None });
             }
         }
         let url = if a.browser_download_url.starts_with(&format!("{}/", self.gh.web)) {
@@ -506,7 +518,100 @@ impl Updater {
             let _ = std::fs::create_dir_all(dir);
         }
         let _ = std::fs::write(&cache, &text);
-        Ok(text)
+        Ok(FetchedStrataFeed { text, verified: None })
+    }
+
+    /// The feed text of a release. When the release carries `<feed>.sig`, both are fetched as raw bytes
+    /// from the same origin and the signature over the exact bytes is checked with the publisher key
+    /// embedded in Plinth before decoding/parsing; releases without a `.sig` keep the previous
+    /// digest-checked behaviour. With official `api.github.com` metadata that already carries digests,
+    /// a missing/unfetchable `.sig`, replay or expiry falls back to that existing source; a bad signature
+    /// still stops the walk.
+    fn strata_feed(
+        &self,
+        rel: &github::GhRelease,
+        a: &github::GhAsset,
+        official: bool,
+    ) -> Result<FetchedStrataFeed> {
+        let sig_name = format!("{}.sig", a.name);
+        let signed = rel.assets.iter().any(|asset| asset.name == sig_name);
+        if !signed {
+            return self.strata_feed_unsigned(a);
+        }
+        let url = if a.browser_download_url.starts_with(&format!("{}/", self.gh.web)) {
+            a.browser_download_url.clone()
+        } else {
+            format!("{}/{STRATA_REPO}/releases/latest/download/{}", self.gh.web, a.name)
+        };
+        let digest = a.sha256();
+        let mut notes: Vec<String> = Vec::new();
+        {
+            let mut guard = self.publisher_feed_trust.lock().unwrap_or_else(|p| p.into_inner());
+            let trust = guard.get_or_insert_with(|| crate::strata::publisher_feed::Trust::in_library(&self.lib));
+            for candidate in self.gh.download_urls(&url) {
+                let label = crate::mirrors::source_label(&candidate);
+                let body = match self.gh.get_bytes_exact(&candidate) {
+                    Ok(body) => body,
+                    Err(e) => {
+                        notes.push(format!("{label} did not answer ({e})"));
+                        continue;
+                    }
+                };
+                if let Some(want) = &digest {
+                    if sha256_hex(&body) != *want {
+                        notes.push(format!("{label} answered with a Strata feed that disagrees with the release metadata digest"));
+                        continue;
+                    }
+                }
+                if a.size != 0 && body.len() as u64 != a.size {
+                    notes.push(format!("{label} answered with a Strata feed whose size disagrees with the release metadata"));
+                    continue;
+                }
+                let sig_url = format!("{candidate}.sig");
+                let sig_bytes = match self.gh.get_bytes_exact(&sig_url) {
+                    Ok(sig) => sig,
+                    Err(e) => {
+                        notes.push(format!(
+                            "{label} answered but its signature {} could not be fetched ({e})",
+                            crate::mirrors::source_label(&sig_url)
+                        ));
+                        continue;
+                    }
+                };
+                let signature = match String::from_utf8(sig_bytes) {
+                    Ok(sig) => sig,
+                    Err(_) => {
+                        notes.push(format!("{label} answered with a signature that is not UTF-8"));
+                        continue;
+                    }
+                };
+                match trust.accept(&a.name, &body, &signature) {
+                    Ok(feed) => {
+                        let feed = feed.with_source(label, notes.clone());
+                        self.remember_publisher_feed(&a.name, &feed);
+                        let text = String::from_utf8(body).map_err(|_| {
+                            Error::Unsupported("The verified Strata publisher feed is not UTF-8 JSON.".into())
+                        })?;
+                        return Ok(FetchedStrataFeed { text, verified: Some(feed) });
+                    }
+                    Err(problem) if problem.stops_the_walk() => return Err(Error::Unsupported(problem.sentence())),
+                    Err(problem) => {
+                        notes.push(format!("{label}: {}", problem.sentence()));
+                        // Official metadata with digests is already sufficient; do not walk the remaining
+                        // sources for a publisher feed it does not need.
+                        if official && a.sha256().is_some() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        // Official api.github.com metadata with digests stays sufficient on its own, as before this
+        // feature; the publisher feed is extra trust when official digests are absent.
+        if official && a.sha256().is_some() {
+            return self.strata_feed_unsigned(a);
+        }
+        Err(Error::Unsupported(crate::strata::publisher_feed::Problem::Unreachable(notes).sentence()))
     }
 
     fn strata_target(&self, force: bool, backend: Backend) -> Result<EngineTarget> {
@@ -516,8 +621,8 @@ impl Updater {
             .iter()
             .find(|a| a.name == "strata-feed.json")
             .ok_or_else(|| Error::Unsupported(format!("The Strata release {} has no update feed, so Plinth cannot tell which engine it carries.", rel.tag_name)))?;
-        let feed_text = self.strata_feed(feed_asset)?;
-        self.strata_from(&rel, &f, &feed_text, backend)
+        let fetched = self.strata_feed(&rel, feed_asset, f.via == self.gh.api)?;
+        self.strata_from_with_verified(&rel, &f, &fetched.text, fetched.verified.as_ref(), backend)
     }
 
     /// Resolve the explicit Engine and Control packages for one host backend
@@ -544,8 +649,9 @@ impl Updater {
             .iter()
             .find(|a| a.name == "strata-feed.json")
             .ok_or_else(|| Error::Unsupported(format!("The Strata release {} has no update feed, so Plinth cannot tell which engine it carries.", rel.tag_name)))?;
-        let feed_text = self.strata_feed(feed_asset)?;
-        let mut target = self.strata_from_with_platform(&rel, &f, &feed_text, backend, platform, |tag| self.strata_previous_release(tag))?;
+        let fetched = self.strata_feed(&rel, feed_asset, f.via == self.gh.api)?;
+        let feed_text = fetched.text;
+        let mut target = self.strata_from_with_platform_feed(&rel, &f, &feed_text, fetched.verified.as_ref(), backend, platform, |tag| self.strata_previous_release(tag))?;
         if target.files.iter().any(|f| !f.trust.is_trusted()) {
             let signed = self.signed_manifest();
             if signed.stops_the_walk() {
@@ -616,6 +722,7 @@ impl Updater {
             engine_target,
             control,
             control_target,
+            publisher_feed: fetched.verified,
         })
     }
 
@@ -626,12 +733,15 @@ impl Updater {
         github::parse_release(&response, "Strata engine release").ok()
     }
 
-    /// The Strata engine package a release carries, read from its feed. The feed text has already been matched to the digest
-    /// GitHub publishes for it. `backend` picks the platform entry the installed build uses (see [`Self::resolve_target`]).
+    /// The Strata engine package a release carries, read from its feed. When the feed carries a verified
+    /// publisher signature, its listed files are trusted even through mirror-only metadata.
+    /// `backend` picks the platform entry the installed build uses (see [`Self::resolve_target`]).
+    #[cfg(test)]
     fn strata_from(&self, rel: &github::GhRelease, f: &github::Fetched, feed_text: &str, backend: Backend) -> Result<EngineTarget> {
         self.strata_from_with(rel, f, feed_text, backend, |tag| self.strata_previous_release(tag))
     }
 
+    #[cfg(test)]
     fn strata_from_with(
         &self, rel: &github::GhRelease, f: &github::Fetched, feed_text: &str, backend: Backend,
         previous: impl Fn(&str) -> Option<github::GhRelease>,
@@ -639,8 +749,28 @@ impl Updater {
         self.strata_from_with_platform(rel, f, feed_text, backend, crate::platform::HostPlatform::host(), previous)
     }
 
+    fn strata_from_with_verified(
+        &self, rel: &github::GhRelease, f: &github::Fetched, feed_text: &str,
+        feed: Option<&crate::strata::publisher_feed::TrustedPublisherFeed>, backend: Backend,
+    ) -> Result<EngineTarget> {
+        self.strata_from_with_platform_feed(
+            rel, f, feed_text, feed, backend, crate::platform::HostPlatform::host(),
+            |tag| self.strata_previous_release(tag),
+        )
+    }
+
+    #[cfg(test)]
     fn strata_from_with_platform(
         &self, rel: &github::GhRelease, f: &github::Fetched, feed_text: &str, backend: Backend,
+        platform: crate::platform::HostPlatform,
+        previous: impl Fn(&str) -> Option<github::GhRelease>,
+    ) -> Result<EngineTarget> {
+        self.strata_from_with_platform_feed(rel, f, feed_text, None, backend, platform, previous)
+    }
+
+    fn strata_from_with_platform_feed(
+        &self, rel: &github::GhRelease, f: &github::Fetched, feed_text: &str,
+        publisher: Option<&crate::strata::publisher_feed::TrustedPublisherFeed>, backend: Backend,
         platform: crate::platform::HostPlatform,
         previous: impl Fn(&str) -> Option<github::GhRelease>,
     ) -> Result<EngineTarget> {
@@ -677,24 +807,57 @@ impl Updater {
             )
             .map_err(|why| Error::Unsupported(format!("The Strata release {} cannot be installed with its paired Control bundle: {why}.", rel.tag_name)))?;
         }
-        // The feed is covered by the digest the API gives it, so its checksums are as good as the API's.
+        // A verified publisher feed vouches for the exact files it lists; without one, the previous rule
+        // applies (the feed is only as good as the release metadata digest).
         let mut files = Vec::new();
         for (is_engine, pkg) in [(true, &engine_pkg), (false, &control_pkg)] {
-            let name = name_of(&s(pkg, "url"));
+            let row_url = s(pkg, "url");
+            let name = name_of(&row_url);
             let size = pkg.get("size").and_then(Value::as_u64).unwrap_or(0);
             let sha = s(pkg, "sha256").to_ascii_lowercase();
             if !plinth_core::hash::is_valid_sha256(&sha) || size == 0 || name.is_empty() {
                 return Err(Error::Unsupported(format!("The Strata feed has an incomplete entry for {name:?}.")));
             }
+            if let Some(verified) = publisher {
+                let entry = verified.asset(&name).ok_or_else(|| Error::Unsupported(format!("The verified Strata publisher feed does not list {name}.")))?;
+                if entry.size != size || !entry.sha256.eq_ignore_ascii_case(&sha) {
+                    return Err(Error::Unsupported(format!("The Strata publisher feed entry for {name} disagrees with the package row (checksum or size), so nothing was offered.")));
+                }
+            }
+            // Canonical producer URL (what the catalog records): the feed's full URL when it points at a
+            // producer release, otherwise this release's download URL for the named file.
+            let canonical_url = if row_url.starts_with("https://github.com/Niko1221/Strata/releases/download/") {
+                row_url.clone()
+            } else {
+                format!("https://github.com/{STRATA_REPO}/releases/download/{}/{name}", rel.tag_name)
+            };
             let Some(asset) = rel.assets.iter().find(|a| a.name == name) else {
                 // The Windows SYCL entry in the new feed is still the previously published, pinned archive.
                 let pin = assets::STRATA_ENGINE_SYCL;
-                if backend == Backend::Sycl && name == pin.name && size == pin.size && sha == pin.sha256 && s(pkg, "url") == pin.url {
+                if backend == Backend::Sycl && name == pin.name && size == pin.size && sha == pin.sha256 && row_url == pin.url {
                     files.push(TargetFile { name, url: pin.url.into(), size, sha256: Some(sha), trust: ChecksumTrust::Pinned });
                     continue;
                 }
+                if publisher.is_some() {
+                    if strata_producer_tag(&canonical_url, &name).is_none() || !strata_stable_tag(&rel.tag_name) {
+                        return Err(Error::Unsupported(format!("The Strata publisher feed names {name} with a URL outside a stable Strata release.")));
+                    }
+                    if is_engine && official {
+                        if let Some(tag) = strata_producer_tag(&canonical_url, &name).filter(|tag| {
+                            issues::compare_versions(tag, &rel.tag_name) == Some(Ordering::Less)
+                        }) {
+                            if let Some(release) = previous(tag) {
+                                verify_strata_producer(&release, tag, &name, &canonical_url, size, &sha)?;
+                                files.push(TargetFile { name, url: canonical_url, size, sha256: Some(sha), trust: ChecksumTrust::GithubOfficial });
+                                continue;
+                            }
+                        }
+                    }
+                    files.push(TargetFile { name, url: canonical_url, size, sha256: Some(sha), trust: ChecksumTrust::PublisherFeed });
+                    continue;
+                }
                 if is_engine {
-                    let url = s(pkg, "url");
+                    let url = row_url;
                     if let Some(tag) = strata_producer_tag(&url, &name).filter(|tag| {
                         issues::compare_versions(tag, &rel.tag_name) == Some(Ordering::Less)
                     }) {
@@ -726,6 +889,18 @@ impl Updater {
             if asset.sha256().is_some_and(|d| d != sha) || (asset.size != 0 && asset.size != size) {
                 return Err(Error::Unsupported(format!("The Strata feed and GitHub disagree about {name} (checksum or size), so nothing was offered.")));
             }
+            if publisher.is_some() {
+                // When the official API's own digest also covers this file, keep the old trust value
+                // (released clients understand it in build/update records); PublisherFeed is only
+                // recorded when the publisher feed is the sole source of the checksum.
+                let trust = if official && asset.sha256().is_some() {
+                    ChecksumTrust::GithubOfficial
+                } else {
+                    ChecksumTrust::PublisherFeed
+                };
+                files.push(TargetFile { name, url: canonical_url, size, sha256: Some(sha), trust });
+                continue;
+            }
             let mut tf = self.file_from_asset(rel, asset, STRATA_REPO, official);
             tf.sha256 = Some(sha);
             tf.size = size;
@@ -734,7 +909,36 @@ impl Updater {
         }
         let mp = assets::STRATA_MAKE_PROFILE;
         if let Some(tool) = rel.assets.iter().find(|a| a.name == mp.name) {
-            files.push(self.file_from_asset(rel, tool, STRATA_REPO, official));
+            if let Some(verified) = publisher {
+                if let Some(entry) = verified.asset(mp.name) {
+                    if tool.sha256().is_some_and(|d| d != entry.sha256) || (tool.size != 0 && tool.size != entry.size) {
+                        return Err(Error::Unsupported(format!("The Strata publisher feed and GitHub disagree about {} (checksum or size), so nothing was offered.", mp.name)));
+                    }
+                    let mut tf = self.file_from_asset(rel, tool, STRATA_REPO, official);
+                    tf.sha256 = Some(entry.sha256.clone());
+                    tf.size = entry.size;
+                    tf.trust = if official && tool.sha256().is_some() {
+                        ChecksumTrust::GithubOfficial
+                    } else {
+                        ChecksumTrust::PublisherFeed
+                    };
+                    files.push(tf);
+                } else if tool.sha256().as_deref() == Some(mp.sha256) && (tool.size == 0 || tool.size == mp.size) {
+                    // Not listed by the feed, but it is byte-for-byte Plinth's own compiled pin, so the
+                    // existing trusted source still covers it: trust it as pinned even through a mirror.
+                    let mut tf = self.file_from_asset(rel, tool, STRATA_REPO, official);
+                    tf.sha256 = Some(mp.sha256.into());
+                    tf.size = mp.size;
+                    tf.trust = ChecksumTrust::Pinned;
+                    files.push(tf);
+                } else {
+                    // The feed does not list this helper and it differs from the pinned one: only the
+                    // official API digest or the signed Plinth manifest can vouch for it.
+                    files.push(self.file_from_asset(rel, tool, STRATA_REPO, official));
+                }
+            } else {
+                files.push(self.file_from_asset(rel, tool, STRATA_REPO, official));
+            }
         } else {
             files.push(TargetFile { name: mp.name.into(), url: mp.url.into(), size: mp.size, sha256: Some(mp.sha256.into()), trust: ChecksumTrust::Pinned });
         }
@@ -3279,6 +3483,21 @@ impl From<OFail> for UpdateOtherError {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_pinned_basalt_ada_build_reports_its_release() {
+        let t = tempfile::tempdir().unwrap();
+        let build = InstalledBuild {
+            build: BuildRef { engine: EngineId::BasaltAda, version: assets::BASALT_ADA_RELEASE_VERSION.into(), backend: Backend::Cuda13 },
+            root: t.path().join("build"),
+            bin_dir: t.path().join("build").join("bin"),
+            server_exe: t.path().join("build").join("bin").join("basalt.exe"),
+            mode: InstallMode::Downloaded,
+            commit: None,
+            components: Default::default(),
+        };
+        assert_eq!(release_of(&build).as_deref(), Some(assets::BASALT_ADA_RELEASE_VERSION));
+    }
+
     /// The start-up probe must never write Python bytecode caches into the Control component: the component
     /// receipt is written before the probe and checked again afterwards (issue #742 real-package acceptance).
     #[test]
@@ -4946,6 +5165,386 @@ mod tests {
         // An older build without uv.lock keeps its old compatibility: no lock file, no refusal.
         std::fs::remove_file(root.join("uv.lock")).unwrap();
         u.check_basalt_components(&b, &target).expect("a release without uv.lock is not subject to the v0.8 check");
+    }
+
+    /// #779 reproduction: release metadata came from a mirror (MirrorOnly), no signed
+    /// manifest entry exists for this version, and the publisher feed has a valid .sig. The pair
+    /// offer and plan must use the verified feed instead of ending in "has no trusted checksum".
+    #[test]
+    fn real_v047_feed_with_mirror_metadata_and_no_manifest_entry_plans_pair() {
+        use crate::platform::HostPlatform;
+        const FEED: &[u8] = include_bytes!("../../tests/fixtures/strata-publisher-feed/strata-feed.json");
+        const SIG: &[u8] = include_bytes!("../../tests/fixtures/strata-publisher-feed/strata-feed.json.sig");
+        let feed_sha = sha256_hex(FEED);
+        let sig_sha = sha256_hex(SIG);
+        let release = serde_json::json!({
+            "tag_name": "v0.2.47", "name": "Strata v0.2.47",
+            "html_url": "https://github.com/Niko1221/Strata/releases/tag/v0.2.47",
+            "published_at": "2026-12-30T13:40:46Z", "body": "", "prerelease": false,
+            "assets": [
+                { "name": "strata-feed.json", "size": FEED.len(), "digest": format!("sha256:{feed_sha}"),
+                  "browser_download_url": "https://github.com/Niko1221/Strata/releases/download/v0.2.47/strata-feed.json" },
+                { "name": "strata-feed.json.sig", "size": SIG.len(), "digest": format!("sha256:{sig_sha}"),
+                  "browser_download_url": "https://github.com/Niko1221/Strata/releases/download/v0.2.47/strata-feed.json.sig" },
+                { "name": "strata-control-0.1.99-windows-x86_64.zip", "size": 64452145,
+                  "digest": "sha256:0be0d8b392bb18b8820d10653b5b49cdcf0bc151e351bbe18a0c18911bb6f79d",
+                  "browser_download_url": "https://github.com/Niko1221/Strata/releases/download/v0.2.47/strata-control-0.1.99-windows-x86_64.zip" },
+                { "name": "strata-q4-lite-0.1.99-windows-x86_64-cuda-cuda13.tar.gz", "size": 702076075,
+                  "digest": "sha256:c7b14c4fbbfd1319755ce16846e116e2941f21943a934fef8908943e8ced5795",
+                  "browser_download_url": "https://github.com/Niko1221/Strata/releases/download/v0.2.47/strata-q4-lite-0.1.99-windows-x86_64-cuda-cuda13.tar.gz" },
+                { "name": "strata-control-0.1.99-linux-x86_64.tar.gz", "size": 97434847,
+                  "digest": "sha256:504921c9c8ca5d14fdffc2a4e6e9547a57ae09312ceca32c1c6e05c40e5c2fd5",
+                  "browser_download_url": "https://github.com/Niko1221/Strata/releases/download/v0.2.47/strata-control-0.1.99-linux-x86_64.tar.gz" },
+                { "name": "strata-q4-lite-0.1.99-linux-x86_64-cuda-cuda13.tar.gz", "size": 844527965,
+                  "digest": "sha256:b7141c8439532224cd0f1c1dbe1dd41a70b18a5da0decda66354841aa716f656",
+                  "browser_download_url": "https://github.com/Niko1221/Strata/releases/download/v0.2.47/strata-q4-lite-0.1.99-linux-x86_64-cuda-cuda13.tar.gz" }
+            ]
+        });
+        let release_body = serde_json::to_string(&release).unwrap();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            use std::io::{BufRead, BufReader, Write};
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut first = String::new();
+                if reader.read_line(&mut first).unwrap_or(0) == 0 { continue; }
+                loop { let mut l = String::new(); if reader.read_line(&mut l).unwrap_or(0) == 0 || l == "\r\n" { break; } }
+                let path = first.split_whitespace().nth(1).unwrap_or("");
+                let (status, body): (&str, Vec<u8>) = if path.contains("strata-feed.json.sig") {
+                    ("200 OK", SIG.to_vec())
+                } else if path.contains("strata-feed.json") {
+                    ("200 OK", FEED.to_vec())
+                } else if path.contains("/releases/latest") {
+                    ("200 OK", release_body.as_bytes().to_vec())
+                } else {
+                    ("404 Not Found", Vec::new())
+                };
+                let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = stream.write_all(&body);
+            }
+        });
+        // The mirror is also the web base and there is no reachable api.github.com or engine-manifest
+        // server: metadata is MirrorOnly and no signed Plinth manifest entry can be loaded.
+        let _tmp = tempfile::tempdir().unwrap();
+        let lib = Library::new(_tmp.path());
+        let mirror = format!("http://{addr}");
+        let gh = GithubClient::new(&lib, std::slice::from_ref(&mirror), None)
+            .unwrap()
+            .for_manifest_test(addr)
+            .with_bases(&mirror, &mirror)
+            .with_token(None);
+        let u = Updater::new(lib, &[mirror], None).unwrap().with_github(gh);
+        let result = u.trusted_strata_pair_offer_for_platform(Backend::Cuda13, false, HostPlatform::Windows);
+        match &result {
+            Ok(offer) => {
+                assert_eq!(offer.engine.source.name, "strata-q4-lite-0.1.99-windows-x86_64-cuda-cuda13.tar.gz");
+                assert_eq!(offer.control.source.name, "strata-control-0.1.99-windows-x86_64.zip");
+                assert!(offer.engine_target.trust.is_trusted());
+                assert!(offer.control_target.trust.is_trusted());
+            }
+            Err(e) => panic!("expected a pair offer, got #779-style failure: {e}"),
+        }
+        let offer = result.unwrap();
+        assert_eq!(offer.engine_target.trust, ChecksumTrust::PublisherFeed);
+        assert_eq!(offer.control_target.trust, ChecksumTrust::PublisherFeed);
+        let plan = crate::strata::package_host::plan_verified_strata_pair(&u, &offer);
+        assert!(plan.is_ok(), "plan failed: {:?}", plan.err().map(|e| e.to_string()));
+        // The update/check path also builds a complete trusted target from the same feed; the
+        // helper script v0.2.47 does not carry as a release asset stays covered by Plinth's pin.
+        let target = u.strata_target(false, Backend::Cuda13).unwrap();
+        assert_eq!(target.checksum_trust(), ChecksumTrust::PublisherFeed);
+        assert!(target.files.iter().all(|f| f.trust.is_trusted()));
+        let helper = target.files.iter().find(|f| f.name == "make_profile.py").expect("pinned profile helper");
+        assert_eq!(helper.trust, ChecksumTrust::Pinned);
+        let info = u.check(EngineId::Strata, false);
+        assert!(info.problem.is_none(), "{:?}", info.problem);
+        assert_eq!(info.latest_version.as_deref(), Some("0.1.99"));
+        assert_eq!(info.checksum_trust, Some(ChecksumTrust::PublisherFeed));
+    }
+
+    fn real_v047_mirror_updater(
+        feed: Vec<u8>,
+        sig: Vec<u8>,
+        control_sha: &str,
+        feed_digest_override: Option<String>,
+    ) -> (tempfile::TempDir, Updater, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let (tmp, u, seen, _) = real_v047_updater_custom(
+            feed,
+            sig,
+            control_sha,
+            feed_digest_override,
+            false,
+            true,
+            false,
+        );
+        (tmp, u, seen)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn real_v047_updater_custom(
+        feed: Vec<u8>,
+        sig: Vec<u8>,
+        control_sha: &str,
+        feed_digest_override: Option<String>,
+        official: bool,
+        serve_sig: bool,
+        two_mirrors: bool,
+    ) -> (
+        tempfile::TempDir,
+        Updater,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+        std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    ) {
+        let feed_sha = feed_digest_override.unwrap_or_else(|| sha256_hex(&feed));
+        let sig_sha = sha256_hex(&sig);
+        let release = serde_json::json!({
+            "tag_name": "v0.2.47", "name": "Strata v0.2.47",
+            "html_url": "https://github.com/Niko1221/Strata/releases/tag/v0.2.47",
+            "published_at": "2026-12-30T13:40:46Z", "body": "", "prerelease": false,
+            "assets": [
+                { "name": "strata-feed.json", "size": feed.len(), "digest": format!("sha256:{feed_sha}"),
+                  "browser_download_url": "https://github.com/Niko1221/Strata/releases/download/v0.2.47/strata-feed.json" },
+                { "name": "strata-feed.json.sig", "size": sig.len(), "digest": format!("sha256:{sig_sha}"),
+                  "browser_download_url": "https://github.com/Niko1221/Strata/releases/download/v0.2.47/strata-feed.json.sig" },
+                { "name": "strata-control-0.1.99-windows-x86_64.zip", "size": 64452145,
+                  "digest": format!("sha256:{control_sha}"),
+                  "browser_download_url": "https://github.com/Niko1221/Strata/releases/download/v0.2.47/strata-control-0.1.99-windows-x86_64.zip" },
+                { "name": "strata-q4-lite-0.1.99-windows-x86_64-cuda-cuda13.tar.gz", "size": 702076075,
+                  "digest": "sha256:c7b14c4fbbfd1319755ce16846e116e2941f21943a934fef8908943e8ced5795",
+                  "browser_download_url": "https://github.com/Niko1221/Strata/releases/download/v0.2.47/strata-q4-lite-0.1.99-windows-x86_64-cuda-cuda13.tar.gz" },
+                { "name": "strata-control-0.1.99-linux-x86_64.tar.gz", "size": 97434847,
+                  "digest": "sha256:504921c9c8ca5d14fdffc2a4e6e9547a57ae09312ceca32c1c6e05c40e5c2fd5",
+                  "browser_download_url": "https://github.com/Niko1221/Strata/releases/download/v0.2.47/strata-control-0.1.99-linux-x86_64.tar.gz" },
+                { "name": "strata-q4-lite-0.1.99-linux-x86_64-cuda-cuda13.tar.gz", "size": 844527965,
+                  "digest": "sha256:b7141c8439532224cd0f1c1dbe1dd41a70b18a5da0decda66354841aa716f656",
+                  "browser_download_url": "https://github.com/Niko1221/Strata/releases/download/v0.2.47/strata-q4-lite-0.1.99-linux-x86_64-cuda-cuda13.tar.gz" }
+            ]
+        });
+        let release_body = serde_json::to_string(&release).unwrap();
+        let reject_mirror_metadata = official;
+        let serve = |listener: std::net::TcpListener,
+                     seen: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+                     feed: Vec<u8>,
+                     sig: Vec<u8>,
+                     release_body: String| {
+            std::thread::spawn(move || {
+                use std::io::{BufRead, BufReader, Write};
+                for stream in listener.incoming() {
+                    let Ok(mut stream) = stream else { break };
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut first = String::new();
+                    if reader.read_line(&mut first).unwrap_or(0) == 0 { continue; }
+                    loop { let mut l = String::new(); if reader.read_line(&mut l).unwrap_or(0) == 0 || l == "\r\n" { break; } }
+                    let path = first.split_whitespace().nth(1).unwrap_or("").to_string();
+                    seen.lock().unwrap().push(path.clone());
+                    let (status, body): (&str, Vec<u8>) = if path.contains("strata-feed.json.sig") {
+                        if serve_sig { ("200 OK", sig.clone()) } else { ("404 Not Found", Vec::new()) }
+                    } else if path.contains("strata-feed.json") {
+                        ("200 OK", feed.clone())
+                    } else if path.contains("/releases/latest") {
+                        if reject_mirror_metadata && path.starts_with("/http://") {
+                            ("404 Not Found", Vec::new())
+                        } else {
+                            ("200 OK", release_body.as_bytes().to_vec())
+                        }
+                    } else {
+                        ("404 Not Found", Vec::new())
+                    };
+                    let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                    let _ = stream.write_all(&body);
+                }
+            });
+        };
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        serve(listener, seen.clone(), feed.clone(), sig.clone(), release_body.clone());
+        let seen2 = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let second = if two_mirrors {
+            let listener2 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr2 = listener2.local_addr().unwrap();
+            serve(listener2, seen2.clone(), feed.clone(), sig.clone(), release_body.clone());
+            Some(addr2)
+        } else {
+            None
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let lib = Library::new(tmp.path());
+        let (gh, mirrors) = if official {
+            let base = format!("http://{addr}");
+            if serve_sig {
+                // Official metadata via the local official base, feed bytes via the local mirror.
+                let mirrors = vec![base.clone()];
+                let gh = GithubClient::new(&lib, &mirrors, None)
+                    .unwrap()
+                    .for_manifest_test(addr)
+                    .with_bases(&base, "https://github.com")
+                    .with_token(None);
+                (gh, mirrors)
+            } else {
+                // Only the local official base answers (including the feed fallback); no mirror.
+                let gh = GithubClient::new(&lib, &[], None)
+                    .unwrap()
+                    .for_manifest_test(addr)
+                    .with_bases(&base, &base)
+                    .with_token(None);
+                (gh, Vec::new())
+            }
+        } else {
+            let mut mirrors = vec![format!("http://{addr}")];
+            if let Some(addr2) = second {
+                mirrors.push(format!("http://{addr2}"));
+            }
+            let gh = GithubClient::new(&lib, &mirrors, None)
+                .unwrap()
+                .for_manifest_test(addr)
+                .with_bases(&mirrors[0], "https://github.com")
+                .with_token(None);
+            (gh, mirrors)
+        };
+        let u = Updater::new(lib, &mirrors, None).unwrap().with_github(gh);
+        (tmp, u, seen, seen2)
+    }
+
+    #[test]
+    fn a_bad_publisher_feed_signature_is_refused_and_the_feed_sig_share_one_origin() {
+        use crate::platform::HostPlatform;
+        const FEED: &[u8] = include_bytes!("../../tests/fixtures/strata-publisher-feed/strata-feed.json");
+        const SIG: &[u8] = include_bytes!("../../tests/fixtures/strata-publisher-feed/strata-feed.json.sig");
+        let mut tampered = FEED.to_vec();
+        let i = tampered.len() / 2;
+        tampered[i] ^= 1;
+        // Metadata digest matches the tampered bytes, so only the publisher signature rejects them.
+        // A second mirror serves the valid feed and signature: the bad signature must stop the walk
+        // before that source is asked.
+        let (_tmp, u, seen, second_seen) = real_v047_updater_custom(
+            tampered,
+            SIG.to_vec(),
+            "0be0d8b392bb18b8820d10653b5b49cdcf0bc151e351bbe18a0c18911bb6f79d",
+            None,
+            false,
+            true,
+            true,
+        );
+        let err = u
+            .trusted_strata_pair_offer_for_platform(Backend::Cuda13, false, HostPlatform::Windows)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("signature does not match these bytes"), "{err}");
+        assert!(!err.contains("could not be used"), "{err}");
+        assert!(second_seen.lock().unwrap().is_empty(), "the walk must stop at the bad signature and never ask the second mirror");
+        let requests = seen.lock().unwrap().clone();
+        let feed_request = requests.iter().find(|p| p.contains("strata-feed.json") && !p.contains(".sig")).expect("feed request");
+        let sig_request = requests.iter().find(|p| p.contains("strata-feed.json.sig")).expect("sig request");
+        assert_eq!(*sig_request, format!("{feed_request}.sig"), "the feed and its signature stay on the same origin");
+    }
+
+    #[test]
+    fn official_metadata_with_digests_survives_missing_sig_and_replayed_feed() {
+        use crate::platform::HostPlatform;
+        const FEED: &[u8] = include_bytes!("../../tests/fixtures/strata-publisher-feed/strata-feed.json");
+        const SIG: &[u8] = include_bytes!("../../tests/fixtures/strata-publisher-feed/strata-feed.json.sig");
+        let control_sha = "0be0d8b392bb18b8820d10653b5b49cdcf0bc151e351bbe18a0c18911bb6f79d";
+
+        // Official API metadata with digests still succeeds when the .sig asset cannot be fetched.
+        let (_tmp, u, _seen, _second) = real_v047_updater_custom(
+            FEED.to_vec(),
+            SIG.to_vec(),
+            control_sha,
+            None,
+            true,
+            false,
+            false,
+        );
+        let target = u
+            .strata_target(false, Backend::Cuda13)
+            .expect("official metadata digests must remain sufficient without a fetchable .sig");
+        assert_eq!(target.checksum_trust(), ChecksumTrust::GithubOfficial);
+        assert!(target.files.iter().all(|f| f.trust != ChecksumTrust::PublisherFeed));
+        let info = u.check(EngineId::Strata, false);
+        assert!(info.problem.is_none(), "{:?}", info.problem);
+        assert_eq!(info.checksum_trust, Some(ChecksumTrust::GithubOfficial));
+
+        // A replayed (lower than the persisted watermark) feed also falls back to official digests.
+        let (tmp, u, _seen, _second) = real_v047_updater_custom(
+            FEED.to_vec(),
+            SIG.to_vec(),
+            control_sha,
+            None,
+            true,
+            true,
+            false,
+        );
+        let cache = tmp.path().join("cache").join("engines");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(
+            cache.join("strata-feed-trust.json"),
+            br#"{"feeds":{"strata-feed.json":999}}"#,
+        )
+        .unwrap();
+        let offer = u
+            .trusted_strata_pair_offer_for_platform(Backend::Cuda13, false, HostPlatform::Windows)
+            .expect("official metadata digests must remain sufficient when the feed is replayed");
+        assert_eq!(offer.engine_target.trust, ChecksumTrust::GithubOfficial);
+        assert_eq!(offer.control_target.trust, ChecksumTrust::GithubOfficial);
+        let target = u.strata_target(false, Backend::Cuda13).unwrap();
+        assert_eq!(target.checksum_trust(), ChecksumTrust::GithubOfficial);
+        assert!(target.files.iter().all(|f| f.trust != ChecksumTrust::PublisherFeed), "official digests keep the v0.2.6-readable trust value");
+    }
+
+    #[test]
+    fn official_metadata_with_verified_feed_keeps_v026_readable_trust_values() {
+        use crate::platform::HostPlatform;
+        const FEED: &[u8] = include_bytes!("../../tests/fixtures/strata-publisher-feed/strata-feed.json");
+        const SIG: &[u8] = include_bytes!("../../tests/fixtures/strata-publisher-feed/strata-feed.json.sig");
+        let (_tmp, u, _seen, _second) = real_v047_updater_custom(
+            FEED.to_vec(),
+            SIG.to_vec(),
+            "0be0d8b392bb18b8820d10653b5b49cdcf0bc151e351bbe18a0c18911bb6f79d",
+            None,
+            true,
+            true,
+            false,
+        );
+        let offer = u
+            .trusted_strata_pair_offer_for_platform(Backend::Cuda13, false, HostPlatform::Windows)
+            .unwrap();
+        assert_eq!(offer.engine_target.trust, ChecksumTrust::GithubOfficial);
+        assert_eq!(offer.control_target.trust, ChecksumTrust::GithubOfficial);
+        let target = u.strata_target(false, Backend::Cuda13).unwrap();
+        assert_eq!(target.checksum_trust(), ChecksumTrust::GithubOfficial);
+        assert!(target.files.iter().all(|f| f.trust != ChecksumTrust::PublisherFeed));
+        let upstream = target.upstream();
+        assert_eq!(upstream.trust, ChecksumTrust::GithubOfficial);
+    }
+
+    #[test]
+    fn digest_disagreement_between_release_metadata_and_publisher_feed_is_refused() {
+        use crate::platform::HostPlatform;
+        const FEED: &[u8] = include_bytes!("../../tests/fixtures/strata-publisher-feed/strata-feed.json");
+        const SIG: &[u8] = include_bytes!("../../tests/fixtures/strata-publisher-feed/strata-feed.json.sig");
+        let wrong = "aa".repeat(32);
+        let (_tmp, u, _) = real_v047_mirror_updater(FEED.to_vec(), SIG.to_vec(), &wrong, None);
+        let err = u
+            .trusted_strata_pair_offer_for_platform(Backend::Cuda13, false, HostPlatform::Windows)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("disagree"), "{err}");
+
+        // A release metadata digest for the feed itself that disagrees with the signed bytes is refused too.
+        let (_tmp, u, _) = real_v047_mirror_updater(
+            FEED.to_vec(),
+            SIG.to_vec(),
+            "0be0d8b392bb18b8820d10653b5b49cdcf0bc151e351bbe18a0c18911bb6f79d",
+            Some("bb".repeat(32)),
+        );
+        let err = u
+            .trusted_strata_pair_offer_for_platform(Backend::Cuda13, false, HostPlatform::Windows)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("disagrees"), "{err}");
     }
 }
 

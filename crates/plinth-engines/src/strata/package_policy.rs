@@ -63,6 +63,16 @@ pub trait PackageHost {
     fn control_support(&self, package: &Installed, control: &Installed) -> Result<Option<String>>;
     fn smoke(&self, selection: &Activation) -> Result<()>;
 
+    /// Whether this host accepts `asset` as an exact entry in its verified release source(s).
+    /// A host with no release authority refuses; installation hosts override this to accept either
+    /// the verified Plinth manifest or a verified publisher feed (including a stored one).
+    fn authorize_source(&self, asset: &Asset) -> Result<()> {
+        Err(invalid(format!(
+            "package host has no verified release source for {}",
+            asset.source.name
+        )))
+    }
+
     /// Library root for scratch proof extractions; hosts without one keep the
     /// platform temporary directory. Only the library root can be charged and
     /// refunded against the library's disk budget by path.
@@ -131,8 +141,9 @@ impl StagedPackage {
 /// proofs. Official installation and explicit local import are separate
 /// serialized operations; a proof never becomes a blanket authorization.
 pub struct SignedPackagePolicy<'a> {
-    doc: Doc,
+    doc: Option<Doc>,
     sequence: u64,
+    feed: Option<crate::strata::publisher_feed::TrustedPublisherFeed>,
     host: &'a dyn PackageHost,
     official: Mutex<HashMap<Key, VerifiedArchive>>,
     local: Mutex<HashSet<Key>>,
@@ -152,18 +163,38 @@ impl<'a> SignedPackagePolicy<'a> {
         accepted_sequence: u64,
         host: &'a dyn PackageHost,
     ) -> Result<Self> {
-        let doc = manifest.doc().clone();
-        require(
-            doc.schema == engine_manifest::SCHEMA,
-            "unsupported signed engine manifest schema",
-        )?;
-        require(
-            doc.sequence >= accepted_sequence,
-            "signed engine manifest is older than the accepted sequence",
-        )?;
+        Self::new_optional(Some(manifest), None, Some(accepted_sequence), host)
+    }
+
+    /// Construct a policy from a verified Plinth manifest, a verified publisher feed, or both.
+    /// For Strata the manifest is optional: an exact entry in the verified publisher feed is enough.
+    /// When neither is passed, the host may still accept a package from the feed stored beside it.
+    pub fn new_optional(
+        manifest: Option<&TrustedManifest>,
+        feed: Option<&crate::strata::publisher_feed::TrustedPublisherFeed>,
+        accepted_sequence: Option<u64>,
+        host: &'a dyn PackageHost,
+    ) -> Result<Self> {
+        let doc = match manifest {
+            Some(manifest) => {
+                let doc = manifest.doc().clone();
+                require(
+                    doc.schema == engine_manifest::SCHEMA,
+                    "unsupported signed engine manifest schema",
+                )?;
+                require(
+                    doc.sequence >= accepted_sequence.unwrap_or(0),
+                    "signed engine manifest is older than the accepted sequence",
+                )?;
+                Some(doc)
+            }
+            None => None,
+        };
+        let sequence = doc.as_ref().map(|doc| doc.sequence).unwrap_or(0);
         Ok(Self {
-            sequence: doc.sequence,
+            sequence,
             doc,
+            feed: feed.cloned(),
             host,
             official: Mutex::new(HashMap::new()),
             local: Mutex::new(HashSet::new()),
@@ -190,7 +221,8 @@ impl<'a> SignedPackagePolicy<'a> {
         )?;
         Ok(Self {
             sequence: doc.sequence,
-            doc,
+            doc: Some(doc),
+            feed: None,
             host,
             official: Mutex::new(HashMap::new()),
             local: Mutex::new(HashSet::new()),
@@ -204,24 +236,41 @@ impl<'a> SignedPackagePolicy<'a> {
     }
 
     fn signed_entry(&self, asset: &Asset) -> Result<()> {
-        let versions = self.doc.versions(EngineId::Strata);
-        let matching: Vec<_> = versions
-            .iter()
-            .filter(|version| {
-                version.release.as_deref() == Some(asset.source.tag.as_str())
-                    && (asset.key.track.kind == Kind::Control
-                        || matches!(&asset.key.track.kind, Kind::Drafter { .. })
-                        || version.version == asset.key.version)
-            })
-            .flat_map(|version| version.assets.iter())
-            .filter(|entry| entry.name == asset.source.name)
-            .collect();
-        require(
-            matching.len() == 1
+        if self
+            .feed
+            .as_ref()
+            .is_some_and(|feed| feed.matches_asset(asset))
+        {
+            return Ok(());
+        }
+        if let Some(doc) = &self.doc {
+            let versions = doc.versions(EngineId::Strata);
+            let matching: Vec<_> = versions
+                .iter()
+                .filter(|version| {
+                    version.release.as_deref() == Some(asset.source.tag.as_str())
+                        && (asset.key.track.kind == Kind::Control
+                            || matches!(&asset.key.track.kind, Kind::Drafter { .. })
+                            || version.version == asset.key.version)
+                })
+                .flat_map(|version| version.assets.iter())
+                .filter(|entry| entry.name == asset.source.name)
+                .collect();
+            if matching.len() == 1
                 && matching[0].size == asset.source.size
-                && matching[0].sha256() == asset.source.sha256,
-            "package is not an exact Strata version/release entry in the verified manifest",
-        )
+                && matching[0].sha256() == asset.source.sha256
+            {
+                return Ok(());
+            }
+        }
+        // A package installed from the publisher feed (or with a manifest that is optional for
+        // Strata) is authorized by the host's stored feed entry too.
+        if self.host.authorize_source(asset).is_ok() {
+            return Ok(());
+        }
+        Err(invalid(
+            "package is not an exact Strata version/release entry in the verified manifest or publisher feed",
+        ))
     }
 
     fn plain_path(path: &Path) -> Result<()> {
