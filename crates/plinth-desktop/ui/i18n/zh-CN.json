@@ -695,6 +695,7 @@
   "engupd.gpus.polystrata": "按显卡下载：NVIDIA 用 CUDA 13，Radeon 用 HIP",
   "engupd.gpus.strata": "按显卡下载：NVIDIA、Radeon 或 Intel Arc G31",
   "engupd.installed_version": "已安装 {version}",
+  "engupd.base_build": "基础引擎 {version}",
   "engupd.badge.compatible": "已是本机适配版",
   "engupd.incomplete": "上游最新构建尚未提供本机所需的完整文件",
   "engupd.intro": "检查全部引擎；更新前会校验和试启动",

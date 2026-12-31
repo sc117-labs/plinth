@@ -347,6 +347,55 @@ test('Engines and Settings share four model-independent update rows, retry, prog
   }
 });
 
+test('engine update rows show the installed release tag beside upstream and label the base engine build (#814)', async () => {
+  setup();
+  const { engUpdCard } = await import(file('engupd.js'));
+  const base = { installed: true, installed_backend: 'cuda13', trust: 'github_official', problem: null, blocked: null, previous: null };
+  for (const language of ['zh-CN', 'en']) {
+    i18n.setLanguage(language);
+    S.engUpdRun = { busy: false };
+    S.engUpd = { checked_ms: Date.now(), engines: [
+      { ...base, id: 'polystrata', installed_version: '0.1.66+3232ad0b', installed_release: 'v0.2.20-poly.19', latest_version: 'v0.2.20-poly.19', upstream_version: 'v0.2.20-poly.19', verified_version: 'v0.2.20-poly.19', update_available: false, can_update: false, previous: { version: '0.1.66+7519242a' } },
+      { ...base, id: 'strata', installed_backend: 'hip_rdna4', installed_version: '0.1.85', installed_release: 'v0.2.34', latest_version: '0.1.85', upstream_version: 'v0.2.35', verified_version: '0.1.85', update_available: true, can_update: true, download_bytes: 10_000_000 },
+      { ...base, id: 'basalt', installed_version: 'v0.7.1', installed_release: 'v0.7.1', latest_version: 'v0.7.1', upstream_version: 'v0.7.1', verified_version: 'v0.7.1', update_available: false, can_update: false },
+      { ...base, id: 'llama_cpp', installed_backend: 'cpu', installed_version: 'b12971', installed_release: null, latest_version: 'b13040', upstream_version: 'b13040', verified_version: 'b13040', update_available: true, can_update: true, download_bytes: 420_000_000 },
+    ] };
+    const card = engUpdCard('engines');
+    const rowOf = (id) => card.split(`<li data-engine="${id}"`)[1]?.split('</li>')[0] || '';
+
+    const poly = rowOf('polystrata');
+    assert.ok(poly.includes('data-installed-release="v0.2.20-poly.19"'), `${language}: installed release is marked: ${poly}`);
+    assert.ok(poly.includes(t('engupd.installed_version', { version: 'v0.2.20-poly.19' })), `${language}: installed release tag is shown: ${poly}`);
+    assert.ok(poly.includes(t('engupd.upstream', { version: 'v0.2.20-poly.19' })), `${language}: upstream tag stays beside it for comparison: ${poly}`);
+    assert.ok(poly.includes(t('engupd.base_build', { version: '0.1.66+3232ad0b' })), `${language}: base build is labelled: ${poly}`);
+    assert.ok(poly.includes('data-installed-build="0.1.66+3232ad0b"') && poly.includes('(cuda13)'), `${language}: base build keeps its backend: ${poly}`);
+    assert.ok(!poly.includes(t('engupd.installed_version', { version: '0.1.66+3232ad0b' })), `${language}: base build is not worded as the installed release: ${poly}`);
+    assert.match(poly, /<button class="btn btn-outline sm" data-action="engupd-back" data-engine="polystrata"[^>]*>[^]*0\.1\.66\+7519242a/, `${language}: previous build keeps its framed rollback button`);
+
+    const strata = rowOf('strata');
+    assert.ok(strata.includes(t('engupd.installed_version', { version: 'v0.2.34' })) && strata.includes(t('engupd.base_build', { version: '0.1.85' })), `${language}: Strata shows its release tag and base build: ${strata}`);
+    assert.ok(strata.includes(t('engupd.upstream', { version: 'v0.2.35' })), `${language}: Strata compares release tags: ${strata}`);
+    assert.ok(strata.includes('(hip_rdna4)'), `${language}: Strata base build keeps its backend: ${strata}`);
+
+    const basalt = rowOf('basalt');
+    assert.ok(basalt.includes(t('engupd.installed_version', { version: 'v0.7.1' })) && !basalt.includes(t('engupd.base_build', { version: 'v0.7.1' })), `${language}: Basalt's version is already its release tag: ${basalt}`);
+    const llama = rowOf('llama_cpp');
+    assert.ok(llama.includes(t('engupd.installed_version', { version: 'b12971' })) && !llama.includes(t('engupd.base_build', { version: 'b12971' })), `${language}: llama.cpp keeps its build line: ${llama}`);
+
+    // A build with no recorded release tag shows the base build honestly instead of claiming a tag.
+    S.engUpd.engines = [{ ...base, id: 'polystrata', installed_version: '0.1.66+3232ad0b', installed_release: null, latest_version: 'v0.2.20-poly.19', upstream_version: 'v0.2.20-poly.19', verified_version: 'v0.2.20-poly.19', update_available: true, can_update: true, download_bytes: 10_000_000 }];
+    const missing = engUpdCard('engines').split('<li data-engine="polystrata"')[1]?.split('</li>')[0] || '';
+    assert.ok(missing.includes(t('engupd.base_build', { version: '0.1.66+3232ad0b' })), `${language}: missing release shows the labelled base build: ${missing}`);
+    assert.ok(!missing.includes(t('engupd.installed_version', { version: '0.1.66+3232ad0b' })) && !missing.includes('data-installed-release='), `${language}: missing release claims no installed tag: ${missing}`);
+
+    // A pin-derived tag the backend could not find recorded with the build is not shown as an installed release either.
+    S.engUpd.engines = [{ ...base, id: 'polystrata', installed_version: '0.1.66', installed_release: 'v0.2.20-poly.12', installed_release_recorded: false, latest_version: 'v0.2.20-poly.19', upstream_version: 'v0.2.20-poly.19', verified_version: 'v0.2.20-poly.19', update_available: true, can_update: true, download_bytes: 10_000_000 }];
+    const derived = engUpdCard('engines').split('<li data-engine="polystrata"')[1]?.split('</li>')[0] || '';
+    assert.ok(derived.includes(t('engupd.base_build', { version: '0.1.66' })) && !derived.includes(t('engupd.installed_version', { version: 'v0.2.20-poly.12' })) && !derived.includes('data-installed-release='), `${language}: unrecorded derived tag stays a labelled base build: ${derived}`);
+  }
+  i18n.setLanguage('zh-CN');
+});
+
 test('Strata 0.1.85 Control repair is not worded as an engine version update (#423)', async () => {
   setup();
   const { engUpdCard } = await import(file('engupd.js'));
