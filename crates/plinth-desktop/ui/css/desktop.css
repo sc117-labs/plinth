@@ -1041,9 +1041,34 @@ details[open] > summary:not(.preferences-group > summary, .think > summary, .cha
 #chat-send { min-height: var(--layout-control-h-sm); height: var(--layout-control-h-sm); }
 
 /* ---------- info button and its card ---------- */
-.info-btn { width: var(--layout-control-h-sm); height: var(--layout-control-h-sm); flex: none; vertical-align: middle; }
+/* A 36px hit area (one row height) draws a 28px circle, the height of a chip. */
+.info-btn {
+  position: relative;
+  width: var(--layout-control-h-sm);
+  height: var(--layout-control-h-sm);
+  padding: var(--space-4);
+  border: 0;
+  border-radius: var(--radius-full);
+  background-color: var(--color-pebble);
+  background-clip: content-box;
+  flex: none;
+  vertical-align: middle;
+}
+.info-btn::before {
+  content: "";
+  position: absolute;
+  inset: var(--space-4);
+  border: var(--layout-hairline) solid var(--color-outline);
+  border-radius: var(--radius-full);
+  pointer-events: none;
+  transition: border-color var(--t-fast);
+}
+.info-btn:hover:not(:disabled) { background-color: var(--color-hover); background-clip: content-box; color: var(--color-ink); }
+.info-btn:hover:not(:disabled)::before { border-color: var(--color-ink); }
+.info-btn:focus-visible { outline: none; animation: none; }
+.info-btn:focus-visible::before { outline: var(--layout-focus-w) solid var(--color-focus); outline-offset: var(--layout-focus-offset); }
 .title-info { display: flex; align-items: center; gap: var(--space-8); min-width: 0; flex-wrap: wrap; }
-.field > .lbl:has(> .info-btn), .param .lbl:has(> .info-btn) { justify-content: flex-start; }
+.field > :is(label, .lbl):has(> .info-btn), .param .lbl:has(> .info-btn) { justify-content: flex-start; }
 .info-card { position: fixed; inset: auto; margin: 0; box-sizing: border-box; width: min(360px, calc(100vw - 16px)); max-height: min(420px, calc(100vh - 16px)); overflow-y: auto; padding: var(--space-14); border: var(--layout-hairline) solid var(--color-outline); border-radius: var(--radius-day-box); background: var(--color-pebble); color: var(--color-text); box-shadow: 0 6px 14px rgba(0, 0, 0, 0.1); text-align: start; overflow-wrap: anywhere; }
 .info-card:popover-open { display: grid; gap: var(--space-10); justify-items: start; animation: info-in var(--motion-base) var(--motion-spring-soft); }
 .info-card h3 { color: var(--color-ink); }
@@ -1052,7 +1077,7 @@ details[open] > summary:not(.preferences-group > summary, .think > summary, .cha
 .info-line > .icon { flex: none; margin-top: var(--space-2); color: var(--color-ink); }
 .info-card ul { display: grid; gap: var(--space-8); margin: 0; padding: 0; list-style: none; }
 @keyframes info-in { from { opacity: 0; transform: translateY(calc(var(--space-8) * -1)) scale(0.97); } }
-@media (prefers-reduced-motion: reduce) { .info-card:popover-open { animation: none; } summary::after { transition: none; } }
+@media (prefers-reduced-motion: reduce) { .info-card:popover-open { animation: none; } summary::after, .info-btn::before { transition: none; } }
 
 /* The logs page stacks a three-card row over a 2:1 row: the 2:1 split uses the same three columns, so the edges line up. */
 @media (min-width: 1101px) {
