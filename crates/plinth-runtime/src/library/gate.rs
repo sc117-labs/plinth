@@ -1,14 +1,16 @@
 //! Cross-process gates for one model library.
 //!
-//! Two kinds of exclusion live here, both in the shared per-user lock directory keyed by the
-//! canonical library root (never inside the library, which may be moving):
+//! Two kinds of exclusion live here, both in the shared per-user lock directory (never inside the
+//! library, which may be moving), keyed by the canonical root they protect:
 //!
-//! * **move gate**: an exclusive lock held by a library move for the whole plan/copy/settings
-//!   switch; ordinary CLI writers/readers take it shared, so a move cannot overlap a CLI
-//!   import/removal/download/engine write, and those commands refuse cleanly while a move runs.
-//! * **store gate**: an exclusive lock around every content-store/model-folder mutation
-//!   (`Library::lock_store`), so two Plinth processes (or the CLI and the desktop app) cannot
-//!   read-modify-write the CAS index or the same model folder at once.
+//! * **move gate**: keyed by the library root; an exclusive lock held by a library move for the
+//!   whole plan/copy/settings switch; ordinary CLI writers/readers take it shared, so a move
+//!   cannot overlap a CLI import/removal/download/engine write, and those commands refuse cleanly
+//!   while a move runs.
+//! * **store gate**: keyed by the CAS store root; an exclusive lock around every content-store
+//!   mutation (`Library::lock_store` and the low-level `cas` / `manifest register` CLI commands),
+//!   so two Plinth processes (or the CLI and the desktop app) cannot read-modify-write the CAS
+//!   index, blobs or staging files at once.
 
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
@@ -35,7 +37,7 @@ impl LibraryGate {
         Self::acquire(&[source, target], "move", true, "using")
     }
 
-    /// Exclusive content-store mutation for one library root.
+    /// Exclusive content-store mutation for one CAS store root (`<library>/store` in a library).
     pub fn store(root: &Path) -> Result<Self> {
         Self::acquire(&[root], "store", true, "writing")
     }
