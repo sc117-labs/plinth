@@ -112,10 +112,20 @@ pub async fn status(app: &Arc<App>) -> Value {
     let hw = app.hardware().await;
     // The hybrid engine runs on GPU0 only, so the page names GPU0 (not the card that happens to have the most free memory).
     let hybrid = component["kind"].as_str() == Some("hybrid");
-    let defaults = hybrid
+    let model_bytes = model_status["model_file"].as_str().and_then(|p| std::fs::metadata(p).ok()).map(|m| m.len()).unwrap_or(0);
+    let mut defaults = hybrid
         .then(|| engine::plan_params(&hw, &json!({ "gpu_index": 0 })).ok())
         .flatten()
         .unwrap_or_else(|| engine::plan_params(&hw, &json!({})).unwrap_or_else(|e| json!({ "error": e })));
+    // the context Auto would pick now, and the choices of the picker
+    let headroom = engine::context_headroom_mib(&hw, model_bytes);
+    if defaults.is_object() {
+        defaults["context"] = json!(engine::auto_context(headroom));
+        defaults["context_auto"] = json!(true);
+        defaults["context_choices"] = json!(engine::CONTEXT_CHOICES);
+        defaults["context_headroom_mib"] = json!(headroom);
+        defaults["context_cost"] = json!({ "fixed_mib": engine::CONTEXT_FIXED_MIB, "bytes_per_token": engine::CONTEXT_BYTES_PER_TOKEN });
+    }
     let (engine_alive, engine_port, engine_pid, poly_pid, poly_port, engine_kind, engine_params, engine_model) = {
         let mut e = app.live.engine.lock().await;
         match e.as_mut() {
@@ -582,10 +592,17 @@ pub async fn start_with_options(
         return Err(coded("live_model_missing", &model_path.display().to_string()));
     }
     // Validate input parameters before stopping an existing engine or reading free VRAM.
+    // "auto" (or nothing) for the context is worked out below from the memory that is free then; the rest is checked now
+    let mut checked = overrides.clone();
+    if engine::context_is_auto(overrides) {
+        if let Some(m) = checked.as_object_mut() {
+            m.remove("context");
+        }
+    }
     if hybrid_mode {
-        hybrid::plan_params(Some(1_000_000.0), overrides).map_err(|e| coded("live_invalid_params", &e))?;
+        hybrid::plan_params(Some(1_000_000.0), &checked).map_err(|e| coded("live_invalid_params", &e))?;
     } else {
-        engine::validate_overrides(overrides).map_err(|e| coded("live_invalid_params", &e))?;
+        engine::validate_overrides(&checked).map_err(|e| coded("live_invalid_params", &e))?;
     }
     // Stop only processes this app started; a foreign engine or port is never touched. This happens
     // after input validation and before reading GPU0 free memory so an old engine still holding VRAM
@@ -620,7 +637,19 @@ pub async fn start_with_options(
     if app.live.gen.load(Ordering::SeqCst) != gen {
         return Err(coded("live_start_cancelled", ""));
     }
-    let eff = if hybrid_mode {
+    // Auto context: the longest length that fits the memory free now (a table of estimates in engine.rs); a chosen length is used as it is
+    let model_bytes = std::fs::metadata(&model_path).map(|m| m.len()).unwrap_or(0);
+    let headroom = engine::context_headroom_mib(&hw, model_bytes);
+    let auto_context = engine::context_is_auto(overrides).then(|| engine::auto_context(headroom));
+    let mut with_context = checked.clone();
+    if let Some(c) = auto_context {
+        if !with_context.is_object() {
+            with_context = json!({});
+        }
+        with_context["context"] = json!(c);
+    }
+    let overrides = &with_context;
+    let mut eff = if hybrid_mode {
         let manual = overrides.get("max_vram_mib").and_then(Value::as_u64).unwrap_or(0) > 0;
         if manual {
             hybrid::plan_params(None, overrides).map_err(|e| coded(if e.starts_with("GPU free") { "live_hybrid_vram_too_low" } else { "live_invalid_params" }, &e))?
@@ -653,6 +682,8 @@ pub async fn start_with_options(
         }
         eff
     };
+    eff["context_auto"] = json!(auto_context.is_some());
+    eff["context_warning"] = json!(engine::context_warning_for(eff["context"].as_u64().unwrap_or(0), headroom));
     if app.live.gen.load(Ordering::SeqCst) != gen {
         return Err(coded("live_start_cancelled", ""));
     }

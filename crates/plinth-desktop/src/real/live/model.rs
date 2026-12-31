@@ -28,6 +28,9 @@ pub struct LiveModelPlan {
     pub main_file: String,
     /// When set, progress is also kept in `app.live.downloads` under this key, so a reloaded page finds the run again.
     pub record_key: Option<String>,
+    /// Set when the companion files come from a sub-folder of the repository (`Q8_0/`): after the download they are put beside the model
+    /// without that prefix, where the engine looks for them.
+    pub stage_prefix: Option<String>,
 }
 
 fn emit(h: &AppHandle, task: &str, state: &str, pct: f64, extra: Value) {
@@ -62,16 +65,21 @@ pub async fn plan_fit_model(app: &Arc<App>, tier: Option<&str>) -> Result<LiveMo
         return Err(format!("{file} is not published in {FIT_MODEL_REPO} yet"));
     }
     let mut wanted: Vec<&str> = vec![file];
-    wanted.extend(companion_set(&listed, super::engine::COMPANIONS_Q8, MODEL_COMPONENTS));
+    let companions = companion_set(&listed, super::engine::COMPANIONS_Q8, MODEL_COMPONENTS);
+    let q8 = companions.first().is_some_and(|f| f.starts_with(super::engine::Q8_PREFIX));
+    wanted.extend(companions);
     let mut plan = plan_repo(app, FIT_MODEL_REPO, &wanted, file).await?;
     plan.record_key = Some("live-model-fit".to_string());
+    plan.stage_prefix = q8.then(|| super::engine::Q8_PREFIX.to_string());
     Ok(plan)
 }
 
-/// The companion files to download: the Q8_0 set when it is filled in and all of it is in the repository, otherwise the F16 set.
+/// The companion files to download: the Q8_0 set when it is filled in and every model file of it is in the repository (the licence and
+/// attribution texts come along when listed), otherwise the F16 set.
 pub fn companion_set<'a>(listed: &[String], q8: &'a [&'a str], f16: &'a [&'a str]) -> Vec<&'a str> {
-    if !q8.is_empty() && q8.iter().all(|f| listed.iter().any(|l| l == f)) {
-        q8.to_vec()
+    let there = |f: &str| listed.iter().any(|l| l == f);
+    if !q8.is_empty() && q8.iter().filter(|f| f.ends_with(".gguf")).all(|f| there(f)) {
+        q8.iter().copied().filter(|f| f.ends_with(".gguf") || there(f)).collect()
     } else {
         f16.to_vec()
     }
@@ -88,7 +96,7 @@ async fn plan_repo(app: &Arc<App>, repo: &str, wanted_files: &[&str], main_file:
         files.push((f.path.clone(), f.size, f.sha256.clone()));
     }
     let total_bytes: u64 = files.iter().map(|f| f.1).sum();
-    Ok(LiveModelPlan { repo: repo.to_string(), revision, source: rep.source.as_str().to_string(), files, total_bytes, main_file: main_file.to_string(), record_key: None })
+    Ok(LiveModelPlan { repo: repo.to_string(), revision, source: rep.source.as_str().to_string(), files, total_bytes, main_file: main_file.to_string(), record_key: None, stage_prefix: None })
 }
 
 /// The local folder the plan installs into.
@@ -111,7 +119,7 @@ pub fn model_present_with(dir: &std::path::Path, main_file: &str) -> bool {
 
 /// Runs the existing resumable downloader for all files of the plan, with pause/cancel controls and
 /// `task://progress` events, and leaves the model folder on success.
-pub async fn download_live_model(app: Arc<App>, h: AppHandle, task: String, ctl: Arc<TaskCtl>, plan: LiveModelPlan) -> Result<(), String> {
+pub async fn download_live_model(app: Arc<App>, h: AppHandle, task: String, ctl: Arc<TaskCtl>, plan: LiveModelPlan) -> Result<PathBuf, String> {
     let root = app.library_root().await;
     let dir = model_dir_for_repo(&root, &plan.repo, &plan.revision);
     emit(&h, &task, "running", 0.0, json!({ "message": "Starting Live model download", "bytes_done": 0, "bytes_total": plan.total_bytes }));
@@ -245,6 +253,18 @@ pub async fn download_live_model(app: Arc<App>, h: AppHandle, task: String, ctl:
         emit(&h, &task, "error", 0.0, json!({ "message": err, "error": err }));
         return Err(err);
     }
+    // the Q8_0 companions are put beside the model under the names the engine looks for (nothing existing is overwritten or removed)
+    let dir = match plan.stage_prefix.as_deref() {
+        Some(prefix) => match stage_companions(&dir, prefix, &plan.files, &plan.main_file) {
+            Ok(staged) => staged,
+            Err(e) => {
+                let msg = format!("could not place the companion files: {e}");
+                emit(&h, &task, "error", 0.0, json!({ "message": msg, "error": msg }));
+                return Err(msg);
+            }
+        },
+        None => dir,
+    };
     if !model_present_with(&dir, &plan.main_file) {
         let msg = format!("model folder is incomplete after download: {}", dir.display());
         emit(&h, &task, "error", 0.0, json!({ "message": msg, "error": msg }));
@@ -252,5 +272,48 @@ pub async fn download_live_model(app: Arc<App>, h: AppHandle, task: String, ctl:
     }
     let _ = reused;
     emit(&h, &task, "done", 1.0, json!({ "message": "Live model ready", "model_dir": dir.display().to_string(), "finished": true }));
-    Ok(())
+    Ok(dir)
+}
+
+fn link_or_copy(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    if to.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    std::fs::hard_link(from, to).or_else(|_| std::fs::copy(from, to).map(|_| ()))
+}
+
+/// Puts the files of `<prefix>vision/...` etc. beside the model as `vision/...`, where the engine looks for them. When the model folder
+/// already holds the F16 companions (a user's own or an earlier download) they stay untouched: the Q8 set and a link to the model go
+/// into a sibling folder `<name>-q8` instead. A file that is already there is never replaced. Returns the folder to use.
+pub fn stage_companions(dir: &std::path::Path, prefix: &str, files: &[(String, u64, Option<String>)], main_file: &str) -> Result<PathBuf, String> {
+    let has_f16 = ["vision", "audio", "tts"].iter().any(|folder| {
+        std::fs::read_dir(dir.join(folder)).ok().is_some_and(|rd| rd.flatten().any(|e| e.file_name().to_string_lossy().to_ascii_uppercase().contains("F16")))
+    });
+    let target = if has_f16 {
+        let name = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        dir.with_file_name(format!("{name}-q8"))
+    } else {
+        dir.to_path_buf()
+    };
+    std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+    if target != dir {
+        link_or_copy(&dir.join(main_file), &target.join(main_file)).map_err(|e| format!("{main_file}: {e}"))?;
+    }
+    for (path, _, _) in files {
+        let Some(rel) = path.strip_prefix(prefix) else { continue };
+        if !rel.to_ascii_lowercase().ends_with(".gguf") {
+            continue;
+        }
+        link_or_copy(&dir.join(path), &target.join(rel)).map_err(|e| format!("{rel}: {e}"))?;
+    }
+    Ok(target)
+}
+
+/// Where a finished one-click download can be: the repository folder, or its `-q8` sibling.
+pub fn finished_dir(dir: &std::path::Path, main_file: &str) -> Option<PathBuf> {
+    let name = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    [dir.to_path_buf(), dir.with_file_name(format!("{name}-q8"))].into_iter().find(|d| model_present_with(d, main_file))
 }

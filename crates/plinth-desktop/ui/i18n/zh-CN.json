@@ -4842,8 +4842,10 @@
   "live.tier_may_not_fit": "约 {size}，这台电脑的内存可能不够，仍可以下载",
   "live.model_download_size": "下载 {size}",
   "live.context_length": "上下文长度",
-  "live.context_info": "默认 32768，想改大或改小都可以",
+  "live.context_info": "默认自动，按空闲内存选；也可以自己选一个",
   "live.context_info_never": "只提醒，不会拦着你",
   "live.context_warn_more_memory": "更长的上下文会多占内存，放不下时调小一点",
-  "live.context_warn_beyond": "超过了模型训练时的长度（262144），效果可能变差"
+  "live.context_warn_beyond": "超过了模型训练时的长度（262144），效果可能变差",
+  "live.context_auto": "自动",
+  "live.context_auto_line": "自动选了 {size}"
 }

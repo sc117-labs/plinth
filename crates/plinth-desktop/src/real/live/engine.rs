@@ -103,16 +103,63 @@ pub const CONTEXT_TRAINED: u64 = 262_144;
 /// From this length on the KV cache alone takes noticeably more memory than the default.
 pub const CONTEXT_HEAVY: u64 = 98_304;
 
+/// The context lengths of the picker (Auto and these). 262144 is what the model was trained for.
+pub const CONTEXT_CHOICES: &[u32] = &[16_384, 32_768, 65_536, 131_072, 262_144];
+/// What a context length costs, as estimates from the engine report: about 20 KB of KV rows per token and 63 MiB of fixed state. This
+/// is the one place to put measured figures. A length is shown as fitting while its memory is at most `AUTO_SHARE_PERCENT` of what is free.
+pub const CONTEXT_FIXED_MIB: u64 = 63;
+pub const CONTEXT_BYTES_PER_TOKEN: u64 = 20 * 1024;
+pub const CONTEXT_AUTO_SHARE_PERCENT: u64 = 25;
+/// Memory kept free for the system and the engine's own buffers when the room for the context is worked out.
+pub const CONTEXT_RESERVE_MIB: u64 = 2048;
+
+/// The memory (MiB) a context length takes.
+pub fn context_cost_mib(tokens: u64) -> u64 {
+    CONTEXT_FIXED_MIB + (tokens * CONTEXT_BYTES_PER_TOKEN).div_ceil(1024 * 1024)
+}
+
+/// What is left for the context: free video memory of the first card plus free RAM, less the model and a reserve. `None` when neither
+/// is known.
+pub fn context_headroom_mib(hw: &HardwareProfile, model_bytes: u64) -> Option<u64> {
+    let gpu = hw.gpus.iter().find(|g| !g.virtual_display).and_then(|g| g.vram_free_mib);
+    let ram = hw.memory.as_ref().map(|m| m.free_bytes / (1024 * 1024));
+    if gpu.is_none() && ram.is_none() {
+        return None;
+    }
+    Some((gpu.unwrap_or(0) + ram.unwrap_or(0)).saturating_sub(model_bytes / (1024 * 1024) + CONTEXT_RESERVE_MIB))
+}
+
+/// Auto: the longest choice whose memory is within the share of the room; the shortest choice when there is little room (a start is never
+/// refused for it); the default when the room is not known.
+pub fn auto_context(headroom_mib: Option<u64>) -> u32 {
+    let Some(room) = headroom_mib else { return CONTEXT_SIZE };
+    CONTEXT_CHOICES.iter().rev().copied().find(|c| context_cost_mib(*c as u64) <= room * CONTEXT_AUTO_SHARE_PERCENT / 100).unwrap_or(CONTEXT_CHOICES[0])
+}
+
+/// Whether the chosen context asks for Auto: nothing chosen, `"auto"` or 0.
+pub fn context_is_auto(params: &Value) -> bool {
+    match params.get("context") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) => s.eq_ignore_ascii_case("auto") || s.is_empty(),
+        Some(v) => v.as_u64() == Some(0),
+    }
+}
+
 /// The context length a launch uses: the chosen one, else the default.
 pub fn context_from(params: &Value) -> u32 {
     params.get("context").and_then(Value::as_u64).filter(|n| (CONTEXT_MIN..=CONTEXT_MAX).contains(n)).map(|n| n as u32).unwrap_or(CONTEXT_SIZE)
 }
 
-/// A warning for a context length that may not fit or may not help; never a refusal.
+/// A warning for a context length that may not fit or may not help; never a refusal. With the room known, "more_memory" means the length
+/// takes more than the room there is; without it, a long length (from `CONTEXT_HEAVY`) is called heavy.
 pub fn context_warning(ctx: u64) -> Option<&'static str> {
+    context_warning_for(ctx, None)
+}
+
+pub fn context_warning_for(ctx: u64, headroom_mib: Option<u64>) -> Option<&'static str> {
     if ctx > CONTEXT_TRAINED {
         Some("beyond_trained")
-    } else if ctx >= CONTEXT_HEAVY {
+    } else if headroom_mib.map(|room| context_cost_mib(ctx) > room).unwrap_or(ctx >= CONTEXT_HEAVY) {
         Some("more_memory")
     } else {
         None
@@ -136,7 +183,24 @@ pub const MODEL_COMPONENTS: &[&str] = &[
 /// less to download and 1.2 GiB less video memory. This is the only place to fill in when they are published: write the paths as the
 /// repository lists them. While it is empty (or a listed file is missing in the repository) the one-click download takes
 /// `MODEL_COMPONENTS` (F16), and a folder with either set is accepted (see `component_present`).
-pub const COMPANIONS_Q8: &[&str] = &[];
+/// They sit under `Q8_0/` in the repository; the engine wants them as `vision/`, `audio/`, `tts/` and `token2wav-gguf/` beside the model,
+/// so the download puts them there without the prefix (see `model::stage_companions`). Sizes and SHA-256 come from the repository listing
+/// (the upload report: F:\Workspace\plinth-live\results\quant\HF_Q8_UPLOAD_REPORT.md).
+pub const COMPANIONS_Q8: &[&str] = &[
+    "Q8_0/vision/MiniCPM-o-5_5-vision-Q8_0.gguf",
+    "Q8_0/audio/MiniCPM-o-5_5-audio-Q8_0.gguf",
+    "Q8_0/tts/MiniCPM-o-5_5-tts-Q8_0.gguf",
+    "Q8_0/tts/MiniCPM-o-5_5-projector-Q8_0.gguf",
+    "Q8_0/token2wav-gguf/flow_matching.gguf",
+    "Q8_0/token2wav-gguf/encoder.gguf",
+    "Q8_0/token2wav-gguf/flow_extra.gguf",
+    "Q8_0/token2wav-gguf/causal_hift.gguf",
+    "Q8_0/token2wav-gguf/prompt_cache.gguf",
+    "Q8_0/LICENSE",
+    "Q8_0/ATTRIBUTION.txt",
+];
+/// The folder of the Q8 set in the repository.
+pub const Q8_PREFIX: &str = "Q8_0/";
 
 /// Every file of the pinned Live model repository, downloaded with the existing HF/ModelScope
 /// downloader into `models/openbmb/MiniCPM-o-5_5-gguf/<revision>/...` without renaming folders.
@@ -335,8 +399,10 @@ pub fn locate_model(app: &App, library_root: &Path, engine_root: Option<&Path>) 
             let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
             dirs.sort();
             // a FIT file of any tier first, then the official file
-            if let Some((d, f)) = dirs.iter().find_map(|d| find_fit_file(d).map(|f| (d, f))) {
-                return Some(ModelLocation { dir: d.clone(), file: Some(f), source: "library", explicit_file: false });
+            // (a folder that has all its companion files comes before one that has only the model, e.g. the `-q8` sibling)
+            let fit: Vec<(&PathBuf, PathBuf)> = dirs.iter().filter_map(|d| find_fit_file(d).map(|f| (d, f))).collect();
+            if let Some((d, f)) = fit.iter().find(|(d, _)| missing_components(d).is_empty()).or_else(|| fit.first()) {
+                return Some(ModelLocation { dir: (*d).clone(), file: Some(f.clone()), source: "library", explicit_file: false });
             }
             if let Some(d) = dirs.iter().find(|d| d.join(MODEL_FILE).is_file()) {
                 return Some(ModelLocation { dir: d.clone(), file: Some(d.join(MODEL_FILE)), source: "library", explicit_file: false });

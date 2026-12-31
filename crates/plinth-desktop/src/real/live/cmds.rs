@@ -156,8 +156,8 @@ pub async fn live_model_download(handle: AppHandle, app: A<'_>, req: Option<Mode
     let plan = super::model::plan_fit_model(&app, tier.as_deref()).await.map_err(|e| err("live_model_plan_failed", &e))?;
     let root = app.library_root().await;
     let dir = super::model::model_dir_for_repo(&root, &plan.repo, &plan.revision);
-    if super::model::model_present_with(&dir, &plan.main_file) {
-        return Ok(json!({ "status": "present", "model_dir": dir.display().to_string() }));
+    if let Some(done) = super::model::finished_dir(&dir, &plan.main_file) {
+        return Ok(json!({ "status": "present", "model_dir": done.display().to_string() }));
     }
     let (task, ctl) = app.register_task("live")?;
     let key = plan.record_key.clone().unwrap_or_default();
@@ -181,14 +181,15 @@ pub async fn live_model_download(handle: AppHandle, app: A<'_>, req: Option<Mode
     let (t2, ctl2, dir2, main_file) = (task.clone(), ctl.clone(), dir.clone(), plan.main_file.clone());
     tauri::async_runtime::spawn(async move {
         let result = super::model::download_live_model(app.clone(), handle.clone(), t2.clone(), ctl2.clone(), plan).await;
-        let ok = super::model::model_present_with(&dir2, &main_file);
+        let done = result.as_ref().ok().cloned().or_else(|| super::model::finished_dir(&dir2, &main_file));
+        let ok = done.as_ref().is_some_and(|d| super::model::model_present_with(d, &main_file));
         let cancelled = ctl2.cancelled.load(std::sync::atomic::Ordering::SeqCst);
         if let Some(r) = app.live.downloads.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&key) {
             r.status = if ok { "done" } else if cancelled { "cancelled" } else { "failed" }.to_string();
             r.updated_ms = super::super::state::now_ms();
             if ok {
                 r.bytes_done = r.bytes_total;
-                r.model_dir = Some(dir2.clone());
+                r.model_dir = done.clone();
                 r.error = None;
             } else {
                 r.error = result.err().filter(|_| !cancelled);

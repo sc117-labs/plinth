@@ -1236,7 +1236,7 @@ fn companion_files_in_q8_or_f16_are_both_accepted() {
     assert_eq!(super::super::model::companion_set(&listed, &[], MODEL_COMPONENTS), MODEL_COMPONENTS.to_vec(), "no Q8 list yet");
     assert_eq!(super::super::model::companion_set(&listed, q8_set, MODEL_COMPONENTS), q8_set.to_vec(), "all of the Q8 list is published");
     assert_eq!(super::super::model::companion_set(&listed[..listed.len() - 1], q8_set, MODEL_COMPONENTS), MODEL_COMPONENTS.to_vec(), "one is still missing: F16");
-    assert!(COMPANIONS_Q8.is_empty() || COMPANIONS_Q8.iter().all(|p| p.ends_with(".gguf")));
+    assert!(COMPANIONS_Q8.iter().all(|p| p.starts_with(Q8_PREFIX)));
 }
 
 #[test]
@@ -1267,4 +1267,87 @@ fn the_context_length_is_chosen_and_reaches_both_engines_with_a_warning_never_a_
     assert!(hybrid::plan_params(Some(20_000.0), &json!({ "context": 10 })).is_err());
     assert!(plan_params(&super::hw(vec![]), &json!({ "context": "big" })).is_err());
     assert!(plan_params(&super::hw(vec![]), &json!({ "context": 99_999_999_999u64 })).is_err());
+}
+#[test]
+fn auto_context_follows_the_memory_that_is_free_and_never_refuses() {
+    // the table: 20 KB per token and 63 MiB fixed
+    assert_eq!(context_cost_mib(32_768), 63 + 640);
+    assert_eq!(context_cost_mib(262_144), 63 + 5_120);
+    assert!(CONTEXT_CHOICES.windows(2).all(|w| w[0] < w[1]) && CONTEXT_CHOICES.last() == Some(&(CONTEXT_TRAINED as u32)));
+    // no figures: the default; little room: the shortest; a lot of room: the longest
+    assert_eq!(auto_context(None), CONTEXT_SIZE);
+    assert_eq!(auto_context(Some(0)), 16_384);
+    assert_eq!(auto_context(Some(2_000)), 16_384);
+    assert_eq!(auto_context(Some(4_000)), 32_768, "a quarter of 4000 MiB holds 703 MiB");
+    assert_eq!(auto_context(Some(7_000)), 65_536);
+    assert_eq!(auto_context(Some(12_000)), 131_072);
+    assert_eq!(auto_context(Some(30_000)), 262_144);
+    // the room: free video memory of the first card plus free RAM, less the model and the reserve
+    let hw = super::hw(vec![super::gpu("GPU", 20_000, "GPU-0")]);
+    let room = context_headroom_mib(&hw, 18 * 1024 * 1024 * 1024);
+    assert_eq!(room, Some(20_000u64.saturating_sub(18 * 1024 + CONTEXT_RESERVE_MIB)), "no RAM figure in this fixture");
+    assert_eq!(context_headroom_mib(&super::hw(vec![]), 0), None);
+    // Auto is asked for by nothing, "auto" or 0; a number is a choice
+    assert!(context_is_auto(&json!({})) && context_is_auto(&json!({ "context": "auto" })) && context_is_auto(&json!({ "context": 0 })) && context_is_auto(&Value::Null));
+    assert!(!context_is_auto(&json!({ "context": 65536 })));
+    // warnings: only words. Room known: more than the room; unknown: from the heavy length; beyond the trained length either way
+    assert_eq!(context_warning_for(131_072, Some(1_000)), Some("more_memory"));
+    assert_eq!(context_warning_for(32_768, Some(10_000)), None);
+    assert_eq!(context_warning_for(131_072, None), Some("more_memory"));
+    assert_eq!(context_warning_for(300_000, Some(100_000)), Some("beyond_trained"));
+}
+
+#[test]
+fn q8_companions_are_put_beside_the_model_without_touching_f16_files() {
+    let d = tempfile::tempdir().unwrap();
+    let files: Vec<(String, u64, Option<String>)> = COMPANIONS_Q8.iter().map(|p| (p.to_string(), 1, None)).collect();
+    let fake = |dir: &Path| {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join(FIT_MODEL_FILE), b"llm").unwrap();
+        for (p, _, _) in &files {
+            let at = dir.join(p);
+            std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+            std::fs::write(at, b"q8").unwrap();
+        }
+    };
+    // 1. nothing else there: the folders appear beside the model, the Q8_0 copies stay where they were downloaded
+    let a = d.path().join("rev-a");
+    fake(&a);
+    let staged = super::super::model::stage_companions(&a, Q8_PREFIX, &files, FIT_MODEL_FILE).unwrap();
+    assert_eq!(staged, a);
+    assert!(a.join("vision/MiniCPM-o-5_5-vision-Q8_0.gguf").is_file() && a.join("token2wav-gguf/encoder.gguf").is_file() && a.join("tts/MiniCPM-o-5_5-projector-Q8_0.gguf").is_file());
+    assert!(a.join("Q8_0/vision/MiniCPM-o-5_5-vision-Q8_0.gguf").is_file());
+    assert!(!a.join("LICENSE").exists(), "only the model files are placed");
+    assert!(missing_components(&a).is_empty());
+    // staging again changes nothing and fails nothing
+    assert_eq!(super::super::model::stage_companions(&a, Q8_PREFIX, &files, FIT_MODEL_FILE).unwrap(), a);
+    // 2. the F16 files of the user are there: they stay byte for byte, the Q8 set goes to a sibling folder with a link to the model
+    let b = d.path().join("rev-b");
+    fake(&b);
+    std::fs::create_dir_all(b.join("vision")).unwrap();
+    std::fs::write(b.join("vision/MiniCPM-o-5_5-vision-F16.gguf"), b"mine").unwrap();
+    let staged = super::super::model::stage_companions(&b, Q8_PREFIX, &files, FIT_MODEL_FILE).unwrap();
+    assert_eq!(staged, d.path().join("rev-b-q8"));
+    assert_eq!(std::fs::read(b.join("vision/MiniCPM-o-5_5-vision-F16.gguf")).unwrap(), b"mine");
+    assert!(!b.join("vision/MiniCPM-o-5_5-vision-Q8_0.gguf").exists(), "nothing is mixed into the F16 folder");
+    assert!(staged.join(FIT_MODEL_FILE).is_file() && missing_components(&staged).is_empty());
+    assert_eq!(super::super::model::finished_dir(&b, FIT_MODEL_FILE), Some(staged.clone()), "the finished one is the sibling");
+    // 3. the library search takes the folder that is complete, not the first one by name
+    let lib = d.path().join("library");
+    let repo = lib.join("models/SC117/MiniCPM-o-5_5-FIT-GGUF");
+    std::fs::create_dir_all(repo.join("rev")).unwrap();
+    std::fs::write(repo.join("rev").join(FIT_MODEL_FILE), b"llm").unwrap();
+    std::fs::create_dir_all(repo.join("rev-q8")).unwrap();
+    std::fs::write(repo.join("rev-q8").join(FIT_MODEL_FILE), b"llm").unwrap();
+    for rel in MODEL_COMPONENTS {
+        let p = repo.join("rev-q8").join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, b"x").unwrap();
+    }
+    let app = Arc::new(App::for_test(&d.path().join("profile")));
+    let loc = locate_model(&app, &lib, None).unwrap();
+    assert_eq!(loc.dir, repo.join("rev-q8"), "rev has only the model, so the complete sibling is taken");
+    // the list: the Q8 files are the ones the report names
+    assert_eq!(COMPANIONS_Q8.iter().filter(|p| p.ends_with(".gguf")).count(), 9);
+    assert!(COMPANIONS_Q8.iter().all(|p| p.starts_with(Q8_PREFIX)));
 }

@@ -742,7 +742,9 @@ test('Live page fixes: simple settings, one-click model download, stages, histor
   assert.match(settings, /id="live-model-tier"/);
   assert.match(settings, /tiers\.find\(\(x\) => x\.default\)/);
   assert.match(settings, /live\.tier_may_not_fit/);
-  assert.match(settings, /data-live-param="context"|'context', 'live\.context_length'/);
+  assert.match(settings, /data-live-param="context"/);
+  assert.match(settings, /<option value="auto" selected>/, 'the context defaults to Auto');
+  assert.match(settings, /live\.context_auto_line/);
   assert.match(screen, /params\.context = Math\.min\(4194304/);
   assert.match(read('js/api.js'), /live_model_download', tier \? \{ tier \} : undefined/);
   assert.match(call, /export function restoreFromStatus/);

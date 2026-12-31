@@ -862,7 +862,7 @@ function collectParams(root) {
   const params = {};
   // a length typed in is passed as it is (a warning, never a limit); empty keeps the default
   const ctxField = $('#live-p-context', root);
-  if (ctxField && ctxField.value !== '') {
+  if (ctxField && ctxField.value !== '' && ctxField.value !== 'auto') {
     const c = Number(ctxField.value);
     if (Number.isFinite(c)) params.context = Math.min(4194304, Math.max(1024, Math.trunc(c)));
   }
@@ -1096,7 +1096,10 @@ export function onInput(e) {
   if (!root || !view || !root.contains(e.target)) return;
   if (e.target.id === 'live-p-context') {
     const warn = $('#live-context-warn', root);
-    const key = contextWarnKey(Number(e.target.value));
+    const auto = e.target.value === 'auto';
+    const line = $('#live-context-line', root);
+    if (line) line.hidden = !auto;
+    const key = auto ? '' : contextWarnKey(Number(e.target.value), e.target);
     if (warn) {
       warn.hidden = !key;
       warn.innerHTML = key ? `${ico('warning', true)}<span>${esc(t(key))}</span>` : '';

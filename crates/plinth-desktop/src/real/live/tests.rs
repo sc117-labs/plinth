@@ -1187,3 +1187,48 @@ fn a_reply_is_saved_whole_not_just_its_last_unit() {
     super::collect_reply(&app, 1, &delta("旧的"));
     assert_eq!(super::collect_reply(&app, 2, &end("turn_eos", "新的")).as_deref(), Some("新的"));
 }
+/// The context length is chosen and the real engines are started with it (not only given the number): PolyStrata and the omni server
+/// with 262144, and with Auto. The command lines of the running processes are read back.
+///   PLINTH_LIVE_ENGINE_DIR=...\trial-v2\engine PLINTH_LIVE_MODEL_DIR=...\models_fit PLINTH_CONTEXT=262144 (or auto) \
+///   cargo test -p plinth-desktop --lib real::live::tests::real_engine_starts_with_the_chosen_context -- --ignored --nocapture
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the real llama-omni-server, PolyStrata and the MiniCPM-o 5.5 model on this workstation"]
+async fn real_engine_starts_with_the_chosen_context() {
+    if std::env::var_os("PLINTH_LIVE_ENGINE_DIR").is_none() || std::env::var_os("PLINTH_LIVE_MODEL_DIR").is_none() {
+        panic!("set PLINTH_LIVE_ENGINE_DIR and PLINTH_LIVE_MODEL_DIR");
+    }
+    let wanted = std::env::var("PLINTH_CONTEXT").unwrap_or_else(|_| "262144".into());
+    let d = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(d.path()));
+    let lib = d.path().join("library");
+    std::fs::create_dir_all(&lib).unwrap();
+    app.settings.lock().unwrap().active_library = Some(lib);
+    let handle = real_handle(&app).await;
+    let params = if wanted == "auto" { json!({}) } else { json!({ "context": wanted.parse::<u64>().unwrap() }) };
+    let t0 = std::time::Instant::now();
+    let started = tokio::time::timeout(std::time::Duration::from_secs(600), super::start(&app, &handle, "audio", &params)).await.expect("start timed out");
+    let started = started.unwrap_or_else(|e| panic!("start failed: {e}"));
+    eprintln!("REAL started in {:.1}s with context request {wanted}", t0.elapsed().as_secs_f32());
+    let status = super::status(&app).await;
+    let eng = &status["engine"];
+    eprintln!("REAL engine params: context={} context_auto={} context_warning={} kind={}", eng["params"]["context"], eng["params"]["context_auto"], eng["params"]["context_warning"], eng["kind"]);
+    eprintln!("REAL defaults: context={} headroom={}", status["defaults"]["context"], status["defaults"]["context_headroom_mib"]);
+    let _ = started;
+    for (label, pid) in [("omni server", eng["pid"].as_u64()), ("PolyStrata", eng["poly_pid"].as_u64())] {
+        let Some(pid) = pid else { continue };
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-Command", &format!("(Get-CimInstance Win32_Process -Filter 'ProcessId={pid}').CommandLine")])
+            .output()
+            .expect("powershell");
+        eprintln!("REAL {label} pid {pid} command line: {}", String::from_utf8_lossy(&out.stdout).trim());
+    }
+    // a unit of silence goes through the running session: the engine answers with its context at that length
+    let silence = pcm_unit(&vec![0.0f32; 16000]);
+    for _ in 0..3 {
+        super::append_audio(&app, &silence, None).await.expect("append silence");
+        tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
+    }
+    eprintln!("REAL session alive after 3 units: {}", super::status(&app).await["session"]["active"]);
+    super::stop(&app, &handle).await;
+    assert!(!super::status(&app).await["engine"]["running"].as_bool().unwrap_or(true));
+}

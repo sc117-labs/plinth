@@ -134,12 +134,25 @@ function pathField(id, labelKey, value, pickAction, infoPoints) {
   </div>`;
 }
 
-/** The warning key for a context length (the same thresholds as the backend); a warning only, nothing is refused. */
-export function contextWarnKey(n) {
+/** 32768 -> "32K". */
+export function contextLabel(n) {
+  return `${Math.round(Number(n) / 1024)}K`;
+}
+
+/**
+ * The warning key for a context length: beyond what the model was trained for, or more memory than is free (the cost figures and the
+ * room come from the backend's table, `select.dataset`). A warning only, nothing is refused.
+ */
+export function contextWarnKey(n, select) {
   if (!Number.isFinite(n) || n <= 0) return '';
   if (n > 262144) return 'live.context_warn_beyond';
-  if (n >= 98304) return 'live.context_warn_more_memory';
-  return '';
+  const room = Number(select?.dataset.roomMib);
+  const fixed = Number(select?.dataset.fixedMib);
+  const perToken = Number(select?.dataset.bytesPerToken);
+  if (select?.dataset.roomMib !== '' && Number.isFinite(room) && Number.isFinite(fixed) && Number.isFinite(perToken)) {
+    return fixed + Math.ceil((n * perToken) / 1048576) > room ? 'live.context_warn_more_memory' : '';
+  }
+  return n >= 98304 ? 'live.context_warn_more_memory' : '';
 }
 
 export function paramsInputs(status) {
@@ -153,7 +166,18 @@ export function paramsInputs(status) {
           <button type="button" class="btn btn-outline sm" data-action="live-params-reset">${ico('reset', true)}<span>${esc(t('live.params_reset'))}</span></button>
           <span class="t-meta" id="live-params-note">${esc(t('live.defaults_hint'))}</span>
         </div>`;
-  const context = `${num('live-p-context', 'context', 'live.context_length', d.context ?? 32768, 1024, 4194304)}<p class="live-row-line" id="live-context-warn" role="status" hidden></p>`;
+  // Auto by default (the backend picks from the free memory); the lengths of its table can be chosen by hand
+  const choices = Array.isArray(d.context_choices) && d.context_choices.length ? d.context_choices : [16384, 32768, 65536, 131072, 262144];
+  const room = d.context_headroom_mib ?? '';
+  const cost = d.context_cost ? ` data-fixed-mib="${esc(String(d.context_cost.fixed_mib))}" data-bytes-per-token="${esc(String(d.context_cost.bytes_per_token))}"` : '';
+  const context = `<div class="live-param-row">
+          <label for="live-p-context">${esc(t('live.context_length'))}</label>
+          <select class="input" id="live-p-context" data-live-param="context" data-room-mib="${esc(String(room))}"${cost}>
+            <option value="auto" selected>${esc(t('live.context_auto'))}</option>${choices.map((c) => `<option value="${c}">${esc(contextLabel(c))}</option>`).join('')}
+          </select>
+        </div>
+        <p class="live-row-line" id="live-context-line">${ico('gauge', true)}<span>${esc(t('live.context_auto_line', { size: contextLabel(d.context ?? 32768) }))}</span></p>
+        <p class="live-row-line" id="live-context-warn" role="status" hidden></p>`;
   if (hybrid) {
     return `<div class="live-params">
         ${num('live-p-max-vram', 'max_vram_mib', 'live.max_vram_mib', '', 2400, 131072, ` placeholder="${ta('live.max_vram_auto')}"`)}
