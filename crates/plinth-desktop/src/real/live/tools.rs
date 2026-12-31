@@ -915,6 +915,10 @@ async fn plan_download_target(app: &Arc<App>, handle: &AppHandle, name: &str, qu
 }
 
 pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_id: String, name: String, arguments: Option<Value>) {
+    // The agent bridge's own tools (agent_task, agent_status, agent_stop) live in live/agent.
+    if super::agent::tool::is_agent_tool(&name) {
+        return super::agent::tool::handle_tool(app, handle, call_id, name, arguments).await;
+    }
     let tool_confirm_gen = confirm_generation(&app);
     let conversation_id = {
         let sess = app.live.session.lock().await;

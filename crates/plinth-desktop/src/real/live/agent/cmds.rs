@@ -1,0 +1,158 @@
+//! Tauri commands of the agent bridge. The page never sees an executable path, a command line, an
+//! environment variable or an agent credential: it lists the agents, connects one (a click), chooses
+//! the working folder (the existing folder picker) and stops a run.
+
+use super::super::super::{
+    errors,
+    state::{now_ms, App, TaskCtl},
+};
+use super::{coded, defs, hub::Launcher, tool};
+use plinth_engines::{
+    acp_component,
+    adapter::{Progress, ProgressEvent},
+    pi_component::InstallOptions,
+    Library,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::sync::{atomic::Ordering, Arc};
+use tauri::{AppHandle, Emitter, State};
+
+type A<'a> = State<'a, Arc<App>>;
+type R<T> = Result<T, String>;
+
+#[tauri::command]
+pub async fn live_agents(app: A<'_>) -> R<Value> {
+    Ok(super::snapshot_json(app.inner()).await)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentIdReq {
+    id: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AgentFolderReq {
+    #[serde(default)]
+    path: Option<String>,
+}
+
+/// Sets (or, with `null`, clears) the working folder. The path comes from the folder picker, never
+/// from the model.
+#[tauri::command]
+pub async fn live_agent_folder(app: A<'_>, req: AgentFolderReq) -> R<Value> {
+    super::set_folder(app.inner(), req.path.as_deref())?;
+    Ok(super::snapshot_json(app.inner()).await)
+}
+
+#[tauri::command]
+pub async fn live_agent_stop(handle: AppHandle, app: A<'_>) -> R<Value> {
+    super::bind(app.inner(), &handle);
+    let stopped = app.live.agent.stop().await;
+    Ok(json!({ "ok": true, "stopped": stopped }))
+}
+
+struct DoneOnDrop(Arc<TaskCtl>);
+impl Drop for DoneOnDrop {
+    fn drop(&mut self) {
+        self.0.done.store(true, Ordering::SeqCst);
+    }
+}
+
+struct ConnectProgress {
+    ctl: Arc<TaskCtl>,
+    handle: AppHandle,
+    task: String,
+    agent: &'static str,
+}
+
+fn progress_event(task: &str, agent: &str, step: &str, state: &str, pct: f64, message: Value) -> Value {
+    json!({ "task_id": task, "kind": "live_agent", "agent": agent, "step": step, "state": state, "pct": pct, "message": message, "ts_ms": now_ms() })
+}
+
+impl Progress for ConnectProgress {
+    fn event(&self, ev: ProgressEvent) {
+        let pct = ev.total_bytes.filter(|t| *t > 0).map(|t| (ev.done_bytes as f64 / t as f64).clamp(0.0, 1.0)).unwrap_or(0.0);
+        let step = if ev.task.starts_with("unpack") { "unpack" } else { "download" };
+        let message = ev.message.unwrap_or(ev.task);
+        let mut p = progress_event(&self.task, self.agent, step, "running", pct, json!(message));
+        p["bytes_done"] = json!(ev.done_bytes);
+        p["bytes_total"] = json!(ev.total_bytes.unwrap_or(0));
+        let _ = self.handle.emit("task://progress", p);
+    }
+    fn cancelled(&self) -> bool {
+        self.ctl.cancelled.load(Ordering::SeqCst)
+    }
+}
+
+/// Connects one agent: installs its pinned adapter (Claude Code, Codex) or just checks the program
+/// that is already there (Kiro, ...), then starts it once, opens a session, puts it in ask-first mode
+/// and reads that back. Nothing is sent to the agent's model. Progress goes to `task://progress` with
+/// `kind: "live_agent"`; `download_cancel` with the task id stops the download.
+#[tauri::command]
+pub async fn live_agent_connect(handle: AppHandle, app: A<'_>, req: AgentIdReq) -> R<Value> {
+    let app = app.inner().clone();
+    let Some(def) = defs::def(&req.id) else { return Err(coded("live_agent_unknown", &req.id)) };
+    if defs::resolve_cli(def).is_none() {
+        return Err(coded("live_agent_not_found", def.name));
+    }
+    let Some(spec) = tool::spec_of(def) else { return Err(coded("live_agent_not_supported", "no way to force this agent's ask-first mode was verified")) };
+    super::bind(&app, &handle);
+    let (task, ctl) = app.register_task("agent")?;
+    let t = task.clone();
+    tauri::async_runtime::spawn(async move {
+        let _done = DoneOnDrop(ctl.clone());
+        let emit = |state: &str, step: &str, pct: f64, message: Value, extra: Option<(&str, Value)>| {
+            let mut p = progress_event(&t, def.id, step, state, pct, message);
+            if let Some((k, v)) = extra {
+                p[k] = v;
+            }
+            let _ = handle.emit("task://progress", p);
+        };
+        emit("running", "download", 0.0, json!(format!("Preparing {}", def.name)), None);
+        let root = app.library_root().await;
+        if let defs::Source::AdapterExe(id) | defs::Source::AdapterNode(id) = def.source {
+            let options = InstallOptions::with_settings(&app.settings());
+            let sink = ConnectProgress { ctl: ctl.clone(), handle: handle.clone(), task: t.clone(), agent: def.id };
+            let r2 = root.clone();
+            let installed = tokio::task::spawn_blocking(move || acp_component::install(&Library::new(r2), id, &sink, &options)).await;
+            match installed {
+                Ok(Ok(st)) => app.log(&handle, "info", "live", format!("{} bridge {} installed", def.name, st.pinned_version)),
+                Ok(Err(plinth_engines::Error::Cancelled)) => return emit("cancelled", "download", 0.0, json!("Connecting was cancelled"), None),
+                Ok(Err(e)) => {
+                    app.log(&handle, "error", "live", format!("Installing the {} bridge failed: {e}", def.name));
+                    let u = errors::from_engines(&e);
+                    return emit("error", "download", 0.0, u.coded.to_json(), Some(("error", u.json())));
+                }
+                Err(e) => return emit("error", "download", 0.0, json!(e.to_string()), Some(("error", json!(coded("live_agent_connect_failed", &e.to_string()))))),
+            }
+        }
+        emit("running", "verify", 0.9, json!(format!("Checking that {} asks before it acts", def.name)), None);
+        let launch: Launcher = {
+            let root = root.clone();
+            Arc::new(move || defs::launch_for(&root, def))
+        };
+        let cwd = super::folder(&app).unwrap_or_else(|| {
+            let p = app.ui_path.parent().unwrap_or_else(|| std::path::Path::new(".")).join("live-agent-probe");
+            let _ = std::fs::create_dir_all(&p);
+            p
+        });
+        match app.live.agent.probe(&spec, &launch, &cwd).await {
+            Ok(version) => {
+                if matches!(def.source, defs::Source::Native) {
+                    super::mark_connected(&app, def.id);
+                }
+                app.log(&handle, "info", "live", format!("{} connected{}", def.name, version.map(|v| format!(" (adapter {v})")).unwrap_or_default()));
+                let snap = super::snapshot_json(&app).await;
+                emit("done", "verify", 1.0, json!(format!("{} is connected", def.name)), Some(("status", snap)));
+            }
+            Err(e) => {
+                app.log(&handle, "warn", "live", format!("Connecting {} failed: {e}", def.name));
+                emit("error", "verify", 0.9, json!(e.clone()), Some(("error", json!(coded("live_agent_connect_failed", &e)))));
+            }
+        }
+    });
+    Ok(json!({ "task_id": task }))
+}

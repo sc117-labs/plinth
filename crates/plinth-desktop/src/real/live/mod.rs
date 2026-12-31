@@ -1,6 +1,7 @@
 //! Plinth Live (MiniCPM-o 5.5 local pilot): engine lifecycle, Rust-held `/backend` WebSocket,
 //! audio/frame IPC bridge and the tool/confirmation state. All traffic is loopback-only.
 
+pub mod agent;
 pub mod cmds;
 pub mod conversation;
 pub mod engine;
@@ -38,6 +39,8 @@ pub struct Live {
     /// True between a context_full close and the replacement session (socket-close noise is ignored).
     pub renewing: AtomicBool,
     pub gen: AtomicU64,
+    /// The agent bridge (ACP connections to the user's coding agents). Outlives a call.
+    pub agent: agent::Hub,
 }
 
 impl Live {
@@ -52,6 +55,7 @@ impl Live {
             recent_tools: std::sync::Mutex::new(VecDeque::new()),
             renewing: AtomicBool::new(false),
             gen: AtomicU64::new(0),
+            agent: agent::Hub::new(),
         }
     }
 }
@@ -198,6 +202,7 @@ async fn stop_owned_session_engine(app: &Arc<App>, handle: Option<&AppHandle>, r
     let mut engine_slot = app.live.engine.lock().await;
     let had_engine = engine_slot.is_some();
     if let Some(h) = handle {
+        agent::on_call_end(app, h);
         let expired = tools::expire_confirmations(app, h, reason);
         for (_, ids) in &expired {
             for id in ids {
@@ -411,7 +416,8 @@ pub async fn renew_after_context_full(app: &Arc<App>, handle: &AppHandle, gen: u
     let summary = conversation::recap_for(app, &conversation_id).unwrap_or_else(|| build_context_summary(app));
     // Give the server a moment to release the old single active session after the close frame.
     tokio::time::sleep(Duration::from_millis(350)).await;
-    let init = engine::session_init_message_with_context(&input_mode, max_tokens, Some(&summary));
+    let mut init = engine::session_init_message_with_context(&input_mode, max_tokens, Some(&summary));
+    agent::augment_session_init(app, &mut init).await;
     let mut last_err = String::new();
     for attempt in 0..3u32 {
         if app.live.gen.load(Ordering::SeqCst) != gen {
@@ -784,7 +790,8 @@ pub async fn start_with_options(
     }
     emit(handle, json!({ "type": "live.status", "state": "connecting", "port": port, "pid": pid }));
     let max_tokens = eff["max_spoken_tokens"].as_u64().unwrap_or(24) as u32;
-    let init_msg = engine::session_init_message_with_context(input_mode, max_tokens, recap.as_deref());
+    let mut init_msg = engine::session_init_message_with_context(input_mode, max_tokens, recap.as_deref());
+    agent::augment_session_init(app, &mut init_msg).await;
     let client = match engine::connect_backend(port, init_msg).await {
         Ok(c) => c,
         Err(e) => {
@@ -847,6 +854,7 @@ pub async fn start_with_options(
         return Err(coded("live_start_cancelled", ""));
     }
     let _ = events_ready_tx.send(());
+    agent::on_call_start(app, handle);
     Ok(status(app).await)
 }
 
@@ -957,5 +965,7 @@ pub fn set_paths(app: &Arc<App>, engine_dir: Option<&str>, model_dir: Option<&st
 }
 
 pub async fn shutdown(app: &Arc<App>) {
+    // every agent tree dies with the app (the Job Objects also kill them if this never runs)
+    agent::shutdown(app).await;
     engine::shutdown_owned(app).await;
 }

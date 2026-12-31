@@ -767,7 +767,7 @@ mod tests {
         assert!(dir.join("agent.exe").is_file());
         assert!(!dir.join("bundled-claude.exe").exists(), "entries outside the pin are skipped");
         assert!(dir.join(RECEIPT).is_file() && dir.join(NOTICE_FILE).is_file());
-        assert_eq!(spec_status(&lib, &spec).0, true);
+        assert!(spec_status(&lib, &spec).0);
         assert!(spec_status(&lib, &spec).1.is_some(), "hash check passes");
         let again = install_with_spec(&lib, &spec, &Cancel(AtomicBool::new(false)), &opts(Vec::new())).unwrap();
         assert!(again.installed, "healthy copy is not downloaded again");

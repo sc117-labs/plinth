@@ -232,3 +232,39 @@ pub fn live_history_get(_req: Value) -> R<Value> {
 pub fn live_history_delete(_req: Value) -> R<Value> {
     Err(json!({ "code": "live_history_not_found", "params": {} }).to_string())
 }
+
+// ---- Live agent bridge (demo backend: a fixed list, nothing is installed or started) ----
+
+fn mock_live_agents() -> Value {
+    json!({
+        "folder": null,
+        "agents": [
+            { "id": "claude", "name": "Claude Code", "found": false, "connected": false, "version": null, "note": "Claude Code was not found on this PC; Live uses the copy you already installed.", "note_code": "cli_not_found", "ready": false },
+            { "id": "codex", "name": "Codex", "found": false, "connected": false, "version": null, "note": "Codex was not found on this PC; Live uses the copy you already installed.", "note_code": "cli_not_found", "ready": false },
+            { "id": "kiro", "name": "Kiro", "found": false, "connected": false, "version": null, "note": "Kiro was not found on this PC; Live uses the copy you already installed.", "note_code": "cli_not_found", "ready": false },
+            { "id": "gemini", "name": "Gemini CLI", "found": false, "connected": false, "version": null, "note": "Gemini CLI was not found on this PC; Live uses the copy you already installed.", "note_code": "cli_not_found", "ready": false },
+            { "id": "opencode", "name": "OpenCode", "found": false, "connected": false, "version": null, "note": "OpenCode was not found on this PC; Live uses the copy you already installed.", "note_code": "cli_not_found", "ready": false }
+        ],
+        "pending": []
+    })
+}
+
+#[tauri::command]
+pub fn live_agents() -> R<Value> {
+    Ok(mock_live_agents())
+}
+
+#[tauri::command]
+pub fn live_agent_connect(_req: Value) -> R<Value> {
+    Err(json!({ "code": "live_agent_not_found", "params": { "detail": "The demo backend has no agents." } }).to_string())
+}
+
+#[tauri::command]
+pub fn live_agent_folder(_req: Value) -> R<Value> {
+    Ok(mock_live_agents())
+}
+
+#[tauri::command]
+pub fn live_agent_stop() -> R<Value> {
+    Ok(json!({ "ok": true, "stopped": false }))
+}

@@ -101,12 +101,21 @@ pub struct LiveConfirmReq {
     allow: bool,
     #[serde(default)]
     offline_pilot: bool,
+    /// The edited task text of an agent_task card.
+    #[serde(default)]
+    text: Option<String>,
 }
 
 #[tauri::command]
 pub async fn live_confirm(handle: AppHandle, app: A<'_>, req: LiveConfirmReq) -> R<Value> {
     if req.id.is_empty() || req.id.len() > 80 || req.id.chars().any(|c| !c.is_ascii_alphanumeric() && c != '-') {
         return Err(err("live_invalid_confirmation", "bad confirmation id"));
+    }
+    if req.text.as_ref().is_some_and(|t| t.chars().count() > super::agent::report::TASK_MAX * 2) {
+        return Err(err("live_agent_task_invalid", "task text too long"));
+    }
+    if let Some(res) = super::agent::try_confirm(app.inner(), &handle, &req.id, req.allow, req.text.as_deref()).await {
+        return res;
     }
     tools::confirm(app.inner(), &handle, &req.id, req.allow, req.offline_pilot).await
 }
