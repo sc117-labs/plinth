@@ -892,6 +892,17 @@ async fn stop_card_expires_when_a_different_instance_replaced_the_shown_one() {
     assert_eq!(card["target"], "instance");
     assert_eq!(card["instance"]["name"], "Model A");
     assert_eq!(card["instance"]["port"], 19001);
+    // the model is told the card is waiting and that only a click or answer_confirm stops it
+    let initial: Value = serde_json::from_str(&tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap()).unwrap();
+    assert_eq!((initial["type"].as_str(), initial["tool_call_id"].as_str()), (Some("input.tool_result"), Some("call-stop")));
+    let initial: Value = serde_json::from_str(initial["content"].as_str().unwrap()).unwrap();
+    assert_eq!(initial["status"], "awaiting_confirmation");
+    assert_eq!(initial["requires_click"], true);
+    assert_eq!(initial["tool"], "stop_engine");
+    assert_eq!(initial["target"], "instance");
+    assert_eq!(initial["model"], "Model A");
+    assert!(initial["message"].as_str().unwrap().contains("answer_confirm"));
+    assert!(initial["message"].as_str().unwrap().contains("现在还没有停止"));
     {
         let mut inst = app.instance.lock().unwrap();
         inst.name = "Model B".into();
@@ -923,6 +934,65 @@ async fn stop_card_expires_when_a_different_instance_replaced_the_shown_one() {
     let doc = conversation::get(&app, "conv-stop").unwrap();
     let entries = doc["entries"].as_array().unwrap();
     assert!(entries.iter().any(|e| e["kind"] == "confirm" && e["card_id"] == id.as_str() && e["status"] == "expired"), "{entries:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stop_card_is_answered_by_a_spoken_yes_through_answer_confirm() {
+    use tauri::Listener;
+    let d = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(d.path()));
+    app.ui.lock().unwrap()["notifications"] = json!(false);
+    conversation::ensure_doc(&app, "conv-stop-voice").unwrap();
+    let handle = real_handle(&app).await;
+    let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let sink = events.clone();
+    handle.listen("live://event", move |event| {
+        if let Ok(v) = serde_json::from_str::<Value>(event.payload()) { sink.lock().unwrap().push(v); }
+    });
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    *app.live.session.lock().await = Some(LiveSession {
+        generation: 1, input_mode: "omni".into(), conversation_id: "conv-stop-voice".into(), tx, tasks: vec![],
+        input_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        model: std::path::PathBuf::from("m.gguf"), port: 1,
+    });
+    {
+        let mut inst = app.instance.lock().unwrap();
+        inst.state = "running";
+        inst.name = "Model A".into();
+        inst.file = "Model-A-Q4_K_M.gguf".into();
+        inst.repo = "owner/Model-A".into();
+        inst.engine = "llama_cpp".into();
+        inst.port = 19001;
+        inst.pid = 111;
+        inst.started_ms = 1000;
+        inst.instance_id = "run-a".into();
+    }
+    tools::handle_tool_call(app.clone(), handle.clone(), 1, "call-stop-voice".into(), "stop_engine".into(), None).await;
+    let evs = wait_events_until(&events, Duration::from_secs(3), |evs| evs.iter().any(|e| e["type"] == "live.confirm.request")).await;
+    let card = evs.iter().find(|e| e["type"] == "live.confirm.request").unwrap()["card"].clone();
+    let id = card["id"].as_str().unwrap().to_string();
+    let initial: Value = serde_json::from_str(&tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap()).unwrap();
+    let initial: Value = serde_json::from_str(initial["content"].as_str().unwrap()).unwrap();
+    assert_eq!(initial["status"], "awaiting_confirmation");
+    // the user says yes after the card appeared; the model answers it with answer_confirm
+    app.live.voice.note_level(0.0);
+    app.live.voice.note_level(0.3);
+    tools::handle_tool_call(app.clone(), handle.clone(), 1, "call-answer".into(), "answer_confirm".into(), Some(json!({ "allow": true }))).await;
+    let evs = wait_events_until(&events, Duration::from_secs(3), |evs| evs.iter().any(|e| e["type"] == "live.tool.result" && e["name"] == "answer_confirm")).await;
+    let answer = evs.iter().find(|e| e["type"] == "live.tool.result" && e["name"] == "answer_confirm").unwrap();
+    assert_eq!(answer["ok"], true);
+    assert_eq!(answer["summary"]["status"], "confirmed");
+    assert_eq!(answer["summary"]["answered_by"], "voice");
+    let evs = wait_events_until(&events, Duration::from_secs(3), |evs| {
+        evs.iter().any(|e| e["type"] == "live.confirm.resolved" && e["id"] == id.as_str() && e["status"] == "confirmed")
+    }).await;
+    assert!(evs.iter().any(|e| e["type"] == "live.confirm.resolved" && e["id"] == id.as_str() && e["status"] == "confirmed"));
+    assert!(app.live.confirms.lock().unwrap().pending.is_empty());
+    let content: Value = serde_json::from_str(&tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap()).unwrap();
+    let content: Value = serde_json::from_str(content["content"].as_str().unwrap()).unwrap();
+    assert_eq!(content["status"], "stopping");
+    assert_eq!(content["user_confirmed_on_screen"], true);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1102,6 +1172,10 @@ async fn ended_session_tool_results_do_not_enter_the_replacement_session() {
     let evs = wait_events_until(&events, Duration::from_secs(3), |evs| evs.iter().any(|e| e["type"] == "live.confirm.request")).await;
     let old_card = evs.iter().find(|e| e["type"] == "live.confirm.request").unwrap()["card"].clone();
     let old_card_id = old_card["id"].as_str().unwrap().to_string();
+    // the old session already got its awaiting_confirmation result for the stop card
+    let initial: Value = serde_json::from_str(&tokio::time::timeout(Duration::from_secs(2), rx_old.recv()).await.unwrap().unwrap()).unwrap();
+    let initial: Value = serde_json::from_str(initial["content"].as_str().unwrap()).unwrap();
+    assert_eq!(initial["status"], "awaiting_confirmation");
     // Replace the session with a new generation/conversation while the old tool call is still "slow".
     let (tx_new, mut rx_new) = tokio::sync::mpsc::unbounded_channel::<String>();
     *app.live.session.lock().await = Some(LiveSession {

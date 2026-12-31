@@ -1671,6 +1671,23 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
                 }
                 return;
             }
+            // Tell the model the card is waiting: only a click or a spoken yes (answer_confirm) stops it.
+            let stop_name = if target == "pilot" {
+                "MiniCPM-o 5.5 (Pilot)"
+            } else if inst.name.trim().is_empty() {
+                "当前运行的模型"
+            } else {
+                inst.name.as_str()
+            };
+            let initial = json!({
+                "status": "awaiting_confirmation",
+                "requires_click": true,
+                "tool": "stop_engine",
+                "target": target,
+                "model": stop_name,
+                "message": format!("屏幕上出现了停止 {} 的确认卡。请用一句短话告诉用户将要停止它并问可不可以；用户点击确认或说话同意（你调用 answer_confirm）后才会停止，现在还没有停止。", stop_name),
+            });
+            send_result_to_session(&app, session_target.as_ref(), &call_id, initial).await;
             let _ = gen;
             return;
         }
