@@ -126,6 +126,7 @@ export function barHtml(c) {
     const perm = permissionOf(c);
     const label = off ? t('chats.pi_tools_off_short') : t(`chats.pi_perm_${perm}`);
     state = `<button type="button" class="btn btn-pebble sm" id="chat-pi-open" popovertarget="chat-pi-drawer" aria-haspopup="dialog" title="${ta('chats.pi_settings')}">${ico(off ? 'tuning' : PERM_ICON[perm], true)}<span>${esc(label)}</span>${ico('chevron-right', true)}</button>`;
+    if (!off && perm === 'full') state += `<span class="t-meta chat-pi-risk">${ico('warning', true)}${t('chats.pi_full_risk')}</span>`;
   }
   const sw = `<div class="chat-pi-bar">
     <div class="chat-pi-mode">

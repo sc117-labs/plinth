@@ -1299,7 +1299,7 @@
   "models.how_was_this_decided": "怎么判断的？",
   "models.hugging_face_will_it_run": "Hugging Face · 本机可运行判断",
   "models.import_entries": "{n} 个导入项",
-  "models.import_folder_guidance": "所选文件夹的预览是只读的；请导入模型库外的原始模型文件夹，一个独立模型放一个文件夹，完整分片和配套文件放在一起",
+  "models.import_folder_guidance": "所选文件夹的预览是只读的；请导入模型库外的原始模型文件夹，一个独立模型放一个文件夹，完整分片和配套文件放在一起；手动拷进库的文件不算登记，不要手写 plinth.manifest.json",
   "models.import_local_model_top_level": "顶层普通文件：{files} 个；登记状态：未确认",
   "models.import_local_model_top_level_standard_split": "文件名编号连续，显示一组标准 GGUF 分片（{parts} 片）；文件内容和模型角色未验证；登记状态：未确认",
   "models.import_local_registration_clue": "这只是本地导入元数据的线索：尚未核验，未检查文件内容；无法据此判断模型是否已登记、能否运行或是否允许导入",
