@@ -1,6 +1,7 @@
 mod common;
 
 use std::fs;
+use std::path::Path;
 
 use common::*;
 use plinth_core::cas::{Cas, CopyPolicy, GcKind, ImportOptions, Placement, Storage};
@@ -450,3 +451,87 @@ fn blob_path_cannot_escape_the_store() {
     }
 }
 
+
+#[test]
+fn importing_a_symlink_stores_a_regular_blob_that_survives_source_removal() {
+    let s = Scratch::new();
+    let target = s.write_src("target.bin", b"linked bytes");
+    let link = s.src("link.bin");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    #[cfg(windows)]
+    {
+        if std::os::windows::fs::symlink_file(&target, &link).is_err() {
+            eprintln!("skipped: this machine did not let the test make a file symlink");
+            return;
+        }
+    }
+    let mut cas = Cas::open(s.store()).unwrap();
+    let out = cas.import(&link, &opts()).unwrap();
+    assert_eq!(out.hash, hash_of(b"linked bytes"));
+    assert_eq!(out.placement, Placement::Hardlinked);
+    let meta = fs::symlink_metadata(&out.blob).unwrap();
+    assert!(meta.file_type().is_file() && !meta.file_type().is_symlink(), "the blob is a regular file, not a link");
+    assert_eq!(fs::read(&out.blob).unwrap(), b"linked bytes");
+    fs::remove_file(&link).unwrap();
+    fs::remove_file(&target).unwrap();
+    assert_eq!(fs::read(&out.blob).unwrap(), b"linked bytes", "deleting the source link and target must not break the blob");
+    assert!(cas.verify_blob(&out.hash).is_ok());
+}
+
+#[cfg(any(windows, unix))]
+fn make_dir_link(link: &Path, target: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link.to_string_lossy().replace('/', "\\"))
+            .arg(target.to_string_lossy().replace('/', "\\"))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+}
+
+#[cfg(any(windows, unix))]
+#[test]
+fn gc_does_not_follow_a_linked_sha256_or_tmp_directory_outside_the_store() {
+    let s = Scratch::new();
+    let mut cas = Cas::open(s.store()).unwrap();
+    let src = s.write_src("tracked.bin", b"tracked");
+    let tracked = cas.import(&src, &ImportOptions { manifest: Some("m".into()), ..opts() }).unwrap();
+
+    let outside = s.src("outside-store");
+    fs::create_dir_all(&outside).unwrap();
+
+    // Redirect store/sha256 to an outside shard tree and store/tmp to an outside folder. A naive
+    // GC would list and delete these outside files as untracked blobs/tmp leftovers.
+    fs::rename(s.store().join("sha256"), outside.join("sha256")).unwrap();
+    let h = "ab".repeat(32);
+    let outside_blob = outside.join("sha256").join("ab").join(&h);
+    fs::create_dir_all(outside_blob.parent().unwrap()).unwrap();
+    fs::write(&outside_blob, b"outside blob").unwrap();
+    fs::remove_dir_all(s.store().join("tmp")).unwrap();
+    fs::create_dir_all(outside.join("tmp")).unwrap();
+    let outside_tmp = outside.join("tmp").join("victim");
+    fs::write(&outside_tmp, b"outside tmp").unwrap();
+    let ok1 = make_dir_link(&s.store().join("sha256"), &outside.join("sha256"));
+    let ok2 = make_dir_link(&s.store().join("tmp"), &outside.join("tmp"));
+    #[cfg(windows)]
+    if !ok1 || !ok2 { return; }
+    #[cfg(unix)]
+    assert!(ok1 && ok2);
+    let initial_blob = tracked.blob.clone();
+
+    let dry = cas.gc(false).unwrap();
+    assert!(dry.items.is_empty(), "linked directories must not be scanned: {:?}", dry.items);
+    cas.gc(true).unwrap();
+    assert_eq!(fs::read(&outside_blob).unwrap(), b"outside blob", "outside blob must survive GC");
+    assert_eq!(fs::read(&outside_tmp).unwrap(), b"outside tmp", "outside tmp file must survive GC");
+    assert!(initial_blob.exists(), "the tracked store blob is untouched");
+}

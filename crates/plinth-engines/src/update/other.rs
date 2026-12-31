@@ -30,6 +30,7 @@ use crate::control::{self, PyEnv};
 use crate::download::{sha256_file, DownloadRequest};
 use crate::engine_build::{self, BuildMeta};
 use crate::error::IoContext;
+use crate::staging::StagingDir;
 use crate::extract;
 
 /// The record an update writes into the build folder it made.
@@ -2101,14 +2102,9 @@ impl Updater {
             return Err(UpdateOtherError::Cancelled);
         }
         // unpack beside the old build
-        let staging = parent.join(format!(".installing-{}", crate::library::utc_compact(SystemTime::now())));
-        if staging.exists() {
-            let _ = std::fs::remove_dir_all(&staging);
-        }
-        std::fs::create_dir_all(&staging).map_err(|e| OFail::new("unpack", Coded::new(Code::UpdateStagingFailed).path("path", &staging).with("detail", e.to_string()), format!("Could not create {}: {e}.", staging.display())))?;
-        let cleanup = |staging: &Path| {
-            let _ = std::fs::remove_dir_all(staging);
-        };
+        let mut stage = StagingDir::new(&parent, "engine-update").map_err(|e| OFail::new("unpack", Coded::new(Code::UpdateStagingFailed).with("detail", e.to_string()), format!("Could not create a staging folder: {e}.")))?;
+        let staging = stage.path().to_path_buf();
+        let cleanup = |_staging: &Path| {};
         let built = match engine {
             EngineId::Strata => self.assemble_strata(current, target, &paths, &staging, budget.as_ref(), sink),
             EngineId::Polystrata => self.assemble_poly(current, target, &paths, &staging, budget.as_ref(), sink),
@@ -2229,6 +2225,7 @@ impl Updater {
             }
             return Err(OFail::new("switch", Coded::new(Code::UpdateSwitchFailed).with("detail", e.to_string()), format!("The new build could not be put in place: {e}.")).into());
         }
+        stage.disarm();
         let new_dir = to_ref.dir_name();
         let note = format!("update {from} -> {}", target.version);
         if let Err(e) = self.select_update_build(engine, &new_dir, &old_dir, &note, switch) {

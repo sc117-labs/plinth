@@ -5,10 +5,14 @@
 //! file in this order, and no other order:
 //!
 //! 1. the content store (`<library>/store/sha256/…`, [`plinth_core::cas::Cas`]) —
-//!    `has_blob(sha256, size_bytes)` and its blob path. An imported or downloaded file has a blob
-//!    when it lives on this volume; that copy is the identity already, so nothing is read;
-//!    a native Basalt pack uses its registered library hardlink instead of the unnamed blob,
-//!    provided both paths refer to the same physical file;
+//!    `has_blob(sha256, size_bytes)` finds a blob of the recorded size, then its **exact bytes** are
+//!    read and hashed on this start (`model_digest::verify_exact`, with progress and cancellation).
+//!    A digest record is never accepted as proof for this step: a legacy record without a file id or
+//!    byte witness, or an edit in the unsampled middle of a large file with its modification time
+//!    restored, can otherwise name the wrong content for the same path and size. A mismatch is the
+//!    structural `instance_model_mismatch`, never a content-store hit; a native Basalt pack uses its
+//!    registered library hardlink instead of the unnamed blob, provided both paths refer to the same
+//!    physical file;
 //! 2. otherwise the file `model.library_id` names (`<library>/models/<id>`, or the file an import
 //!    referenced in place), checked against the digest record `<library>/derived/.model-digests.json`
 //!    ([`crate::model_digest`]): a record that fits the file as it is now (same size, same
@@ -42,7 +46,7 @@ use crate::manage::{plain, ManageError};
 /// Where the model's bytes were found for this start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IdentitySource {
-    /// The content store: `has_blob` answered for this hash and size (step 1).
+    /// The content store: its blob of this hash and size was verified as the recorded content (step 1).
     ContentStore,
     /// The library file `model.library_id` locates (steps 2 and 3), checked against the digest
     /// record or the one hashing pass.
@@ -60,8 +64,9 @@ pub struct ModelIdentity {
     /// The record carried no hash (`model.sha256: null`): the caller writes `sha256` into it, and
     /// the identity is enforced from then on (section 1.3's one exception).
     pub needs_record: bool,
-    /// This resolution read the file once because no digest record answered for it. `false` when
-    /// the store, the record or the record written by an earlier start answered.
+    /// This resolution read the whole file once to verify or compute its SHA-256. The CAS path
+    /// always verifies the exact bytes, so it is `true` there; the library-file path is `true` only
+    /// when no matching digest record answered.
     pub hashed_now: bool,
 }
 
@@ -79,37 +84,65 @@ fn mismatch(path: &std::path::Path, expected: &str, found: &str) -> ManageError 
     .with("found", found.to_string())
 }
 
-/// The store's blob for this hash, when it has one of exactly `size_bytes` (step 1). A store whose
-/// index cannot be read is not a reason to refuse a start: step 2 still resolves the library file,
-/// so a broken store only loses its shortcut.
-fn store_blob(library: &Library, sha256: &str, size_bytes: u64) -> Option<PathBuf> {
-    let cas = plinth_core::cas::Cas::open(library.root().join("store")).ok()?;
+/// The store's blob for this hash, when it has one of exactly `size_bytes` (step 1) and its exact
+/// content hashes to this hash. A store whose index cannot be read is not a reason to refuse a start:
+/// step 2 still resolves the library file, so a broken store only loses its shortcut. A blob of the
+/// right size whose bytes are different is a structural mismatch, not a content-store hit.
+fn store_blob(library: &Library, sha256: &str, size_bytes: u64, sink: &dyn Progress) -> StoreResult<Option<PathBuf>> {
+    let Ok(cas) = plinth_core::cas::Cas::open(library.root().join("store")) else { return Ok(None) };
     if !cas.has_blob(sha256, size_bytes) {
-        return None;
+        return Ok(None);
     }
-    let path = cas.blob_path(sha256).ok()?;
-    path.is_file().then_some(path)
+    let Ok(path) = cas.blob_path(sha256) else { return Ok(None) };
+    if !path.is_file() {
+        return Ok(None);
+    }
+    verify_store_blob(&path, sha256, sink)?;
+    Ok(Some(path))
+}
+
+/// Verify the CAS blob's exact bytes on this start. The digest record is not consulted: it is a
+/// cache for planning/conversion, not proof of content for an instance start (legacy entries can
+/// lack a file id/witness, and the witness samples only three 64 KiB regions of a large file). The
+/// proven path reads every byte with progress and cancellation, and a same-length corruption is a
+/// 422 `instance_model_mismatch` with the actual digest, never a hit.
+fn verify_store_blob(path: &std::path::Path, expected: &str, sink: &dyn Progress) -> StoreResult<()> {
+    let actual = crate::model_digest::verify_exact("model", path, sink).map_err(|e| digest_read_error(path, e))?;
+    if !actual.eq_ignore_ascii_case(expected) {
+        return Err(mismatch(path, expected, &actual));
+    }
+    Ok(())
+}
+
+fn digest_read_error(path: &std::path::Path, e: crate::error::Error) -> ManageError {
+    match e {
+        crate::error::Error::Cancelled => ManageError::new(
+            499,
+            Code::StepCancelled,
+            format!("{} was cancelled while its SHA-256 was being verified", path.display()),
+        ),
+        other => ManageError::new(
+            500,
+            Code::ModelUnreadable,
+            format!("{} could not be read to compute its SHA-256: {}", path.display(), plain(&other)),
+        )
+        .with("detail", plain(&other)),
+    }
 }
 
 /// One hashing pass, remembered by path, size and modification time (`model_digest::ensure`).
 fn hash_once(library: &Library, path: &std::path::Path, sink: &dyn Progress) -> StoreResult<String> {
-    crate::model_digest::ensure(library, "model", path, sink).map_err(|e| {
-        ManageError::new(
-            500,
-            Code::ModelUnreadable,
-            format!("{} could not be read to compute its SHA-256: {}", path.display(), plain(&e)),
-        )
-        .with("detail", plain(&e))
-    })
+    crate::model_digest::ensure(library, "model", path, sink).map_err(|e| digest_read_error(path, e))
 }
 
 /// Resolves one definition's `model` to the file a start may run, in section 1.3's order, and
 /// enforces the recorded hash. A missing file is `404 model_not_found` (the id that could not be
 /// resolved); a file whose content is not the recorded hash is `422 instance_model_mismatch`.
-/// `sink` receives the progress of the one hashing pass (done once per file, never per start).
+/// The CAS path streams the whole blob on every start and reports its progress/cancellation through
+/// `sink`; the library-file path reports only the hashing pass it actually performs.
 pub fn resolve(library: &Library, model: &ModelRef, sink: &dyn Progress) -> StoreResult<ModelIdentity> {
     if let Some(expected) = model.sha256.as_deref() {
-        if let Some(mut path) = store_blob(library, expected, model.size_bytes) {
+        if let Some(mut path) = store_blob(library, expected, model.size_bytes, sink)? {
             // Basalt needs the registered file name, not just the bytes: its native
             // dispatch and adapter both use the .basalt extension. Keep the CAS
             // identity, but use the named library hardlink when it is the very same
@@ -139,7 +172,7 @@ pub fn resolve(library: &Library, model: &ModelRef, sink: &dyn Progress) -> Stor
                 path,
                 source: IdentitySource::ContentStore,
                 needs_record: false,
-                hashed_now: false,
+                hashed_now: true,
             });
         }
     }
@@ -188,8 +221,8 @@ pub fn resolve(library: &Library, model: &ModelRef, sink: &dyn Progress) -> Stor
 mod tests {
     use super::*;
     use crate::adapter::ProgressEvent;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
 
     fn model_ref(sha256: Option<String>, size: u64) -> ModelRef {
         ModelRef {
@@ -209,6 +242,55 @@ mod tests {
         std::fs::create_dir_all(f.parent().unwrap()).unwrap();
         std::fs::write(&f, bytes).unwrap();
         (t, lib)
+    }
+
+    /// A CAS store holding one blob under its hash, with a matching index entry and no digest record.
+    fn store_fixture(bytes: &[u8]) -> (tempfile::TempDir, Library, PathBuf, String) {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let sha = sha_of(bytes);
+        let cas = plinth_core::cas::Cas::open(lib.root().join("store")).unwrap();
+        let blob = cas.blob_path(&sha).unwrap();
+        std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+        std::fs::write(&blob, bytes).unwrap();
+        let mut index = plinth_core::cas::Index::default();
+        index.blobs.insert(
+            sha.clone(),
+            plinth_core::cas::BlobEntry {
+                size: bytes.len() as u64,
+                storage: plinth_core::cas::Storage::Copy,
+                added_unix: 0,
+                manifests: Default::default(),
+            },
+        );
+        index.save_atomic(&lib.root().join("store/index.json")).unwrap();
+        (t, lib, blob, sha)
+    }
+
+    struct RecordingSink {
+        events: Mutex<Vec<ProgressEvent>>,
+        cancelled: AtomicBool,
+    }
+
+    impl RecordingSink {
+        fn new() -> Self {
+            RecordingSink { events: Mutex::new(Vec::new()), cancelled: AtomicBool::new(false) }
+        }
+        fn cancel(&self) {
+            self.cancelled.store(true, Ordering::SeqCst);
+        }
+        fn events(&self) -> Vec<ProgressEvent> {
+            self.events.lock().unwrap().clone()
+        }
+    }
+
+    impl Progress for RecordingSink {
+        fn event(&self, event: ProgressEvent) {
+            self.events.lock().unwrap().push(event);
+        }
+        fn cancelled(&self) -> bool {
+            self.cancelled.load(Ordering::SeqCst)
+        }
     }
 
     fn definition(sha256: Option<String>) -> ModelRef {
@@ -273,28 +355,140 @@ mod tests {
     }
 
     #[test]
-    fn a_store_blob_answers_without_a_hashing_pass() {
-        let t = tempfile::tempdir().unwrap();
-        let lib = Library::new(t.path().join("lib"));
-        let sha = sha_of(b"GGUF");
-        // the store holds the file by hash; the library holds nothing at all
-        let cas = plinth_core::cas::Cas::open(lib.root().join("store")).unwrap();
-        let blob = cas.blob_path(&sha).unwrap();
-        std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
-        std::fs::write(&blob, b"GGUF").unwrap();
-        let mut index = plinth_core::cas::Index::default();
-        index.blobs.insert(
-            sha.clone(),
-            plinth_core::cas::BlobEntry { size: 4, storage: plinth_core::cas::Storage::Copy, added_unix: 0, manifests: Default::default() },
-        );
-        index.save_atomic(&lib.root().join("store/index.json")).unwrap();
+    fn a_same_size_corrupt_store_blob_is_a_structural_block() {
+        let (_t, lib, blob, sha) = store_fixture(b"GGUF");
+        // Same length as the recorded model, different bytes.
+        std::fs::write(&blob, b"BAAD").unwrap();
         let model = definition(Some(sha.clone()));
-        let sink = CountingSink { events: Arc::new(AtomicUsize::new(0)), allow: false };
-        let got = resolve(&lib, &model, &sink).expect("the blob is the identity");
+        plinth_core::hash::test_hooks::reset_file_hashes(&blob);
+        let e = resolve(&lib, &model, &crate::adapter::NoProgress).unwrap_err();
+        assert_eq!(e.status, 422, "{e:?}");
+        assert_eq!(e.code, "instance_model_mismatch");
+        assert_eq!(e.params["expected"], serde_json::json!(sha), "{e:?}");
+        assert_eq!(e.params["found"], serde_json::json!(sha_of(b"BAAD")), "{e:?}");
+        assert!(e.message.contains(&sha), "the expected digest is shown: {}", e.message);
+    }
+
+    #[test]
+    fn a_verified_store_blob_still_notices_same_size_corruption_later() {
+        let (_t, lib, blob, sha) = store_fixture(b"GGUF");
+        let model = definition(Some(sha.clone()));
+        let first = resolve(&lib, &model, &crate::adapter::NoProgress).expect("the good blob is the identity");
+        assert_eq!(first.source, IdentitySource::ContentStore);
+        assert_eq!(first.path, blob);
+        assert!(first.hashed_now, "the CAS start verifies the exact bytes");
+        // A later same-length corruption is read in full and refused on every start.
+        std::fs::write(&blob, b"BAAD").unwrap();
+        let e = resolve(&lib, &model, &crate::adapter::NoProgress).unwrap_err();
+        assert_eq!(e.status, 422, "{e:?}");
+        assert_eq!(e.code, "instance_model_mismatch");
+        assert_eq!(e.params["expected"], serde_json::json!(sha), "{e:?}");
+        assert_eq!(e.params["found"], serde_json::json!(sha_of(b"BAAD")), "{e:?}");
+    }
+
+    #[test]
+    fn a_store_blob_with_a_verified_library_record_is_still_read_in_full() {
+        let (_t, lib, blob, sha) = store_fixture(b"GGUF");
+        // The normal download/import contract: the record is on the library path, and that path is a hardlink to the blob.
+        let named = lib.root().join("models/owner/repo/rev/model.gguf");
+        std::fs::create_dir_all(named.parent().unwrap()).unwrap();
+        std::fs::hard_link(&blob, &named).unwrap();
+        let at = plinth_runtime::digests::stat(&named).unwrap();
+        plinth_runtime::digests::record_at(lib.root(), &named, &sha, plinth_runtime::digests::Origin::Download, at).unwrap();
+        assert_eq!(plinth_runtime::digests::recorded(lib.root(), &named).as_deref(), Some(sha.as_str()));
+        let model = definition(Some(sha.clone()));
+        let sink = RecordingSink::new();
+        let got = resolve(&lib, &model, &sink).expect("the verified bytes answer");
         assert_eq!(got.source, IdentitySource::ContentStore);
         assert_eq!(got.path, blob);
-        assert!(!got.hashed_now);
-        assert!(got.path.is_file());
+        assert!(got.hashed_now, "the CAS path reads every start even when a digest record exists");
+        assert!(sink.events().iter().any(|e| e.task == "hash model"), "the full read reports progress");
+    }
+
+    #[test]
+    fn a_legacy_digest_record_without_file_id_or_witness_cannot_vouch_for_the_cas_blob() {
+        let (_t, lib, blob, sha) = store_fixture(b"GGUF");
+        let named = lib.root().join("models/owner/repo/rev/model.gguf");
+        std::fs::create_dir_all(named.parent().unwrap()).unwrap();
+        std::fs::hard_link(&blob, &named).unwrap();
+        let old_time = std::fs::metadata(&named).unwrap().modified().unwrap();
+        let mtime_ns = plinth_runtime::digests::stat(&named).unwrap().1;
+        // An old-style record: path, size, nanosecond mtime and hash, with no file id and no byte witness.
+        let legacy = serde_json::json!({
+            "files": { plinth_runtime::digests::key(&named): { "size": 4, "mtime_ns": mtime_ns, "sha256": sha, "how": "download" } }
+        });
+        let cache = plinth_runtime::digests::cache_path(lib.root());
+        std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+        std::fs::write(&cache, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        // Same-size corruption in place, then the old mtime restored: the legacy record still matches by path/size/time.
+        std::fs::write(&named, b"BAAD").unwrap();
+        std::fs::File::options().write(true).open(&named).unwrap().set_modified(old_time).unwrap();
+        assert_eq!(plinth_runtime::digests::recorded(lib.root(), &named).as_deref(), Some(sha.as_str()), "the legacy record alone would fit");
+        let model = definition(Some(sha.clone()));
+        let e = resolve(&lib, &model, &crate::adapter::NoProgress).unwrap_err();
+        assert_eq!(e.status, 422, "{e:?}");
+        assert_eq!(e.code, "instance_model_mismatch");
+        assert_eq!(e.params["expected"], serde_json::json!(sha), "{e:?}");
+        assert_eq!(e.params["found"], serde_json::json!(sha_of(b"BAAD")), "{e:?}");
+    }
+
+    #[test]
+    fn a_same_size_edit_in_the_unsampled_middle_with_preserved_mtime_cannot_vouch_for_the_cas_blob() {
+        let original = vec![b'a'; 1_048_576];
+        let sha = sha_of(&original);
+        let (_t, lib, blob, stored_sha) = store_fixture(&original);
+        assert_eq!(stored_sha, sha);
+        let named = lib.root().join("models/owner/repo/rev/model.gguf");
+        std::fs::create_dir_all(named.parent().unwrap()).unwrap();
+        std::fs::hard_link(&blob, &named).unwrap();
+        let old_time = std::fs::metadata(&named).unwrap().modified().unwrap();
+        let at = plinth_runtime::digests::stat(&named).unwrap();
+        plinth_runtime::digests::record_at(lib.root(), &named, &sha, plinth_runtime::digests::Origin::Download, at).unwrap();
+        // Offset 100000 is neither the first 64 KiB, the middle 64 KiB (512K..576K) nor the last 64 KiB.
+        let mut changed = original.clone();
+        changed[100_000] = b'X';
+        std::fs::write(&named, &changed).unwrap();
+        std::fs::File::options().write(true).open(&named).unwrap().set_modified(old_time).unwrap();
+        assert_eq!(plinth_runtime::digests::stat(&named).unwrap(), at, "size and nanosecond mtime are restored");
+        assert_eq!(plinth_runtime::digests::recorded(lib.root(), &named).as_deref(), Some(sha.as_str()), "the witness sample alone still fits");
+        let model = ModelRef {
+            sha256: Some(sha.clone()),
+            library_id: "owner/repo/rev/model.gguf".into(),
+            name: "model.gguf".into(),
+            size_bytes: original.len() as u64,
+            shards: 1,
+        };
+        let e = resolve(&lib, &model, &crate::adapter::NoProgress).unwrap_err();
+        assert_eq!(e.status, 422, "{e:?}");
+        assert_eq!(e.code, "instance_model_mismatch");
+        assert_eq!(e.params["expected"], serde_json::json!(sha), "{e:?}");
+        assert_eq!(e.params["found"], serde_json::json!(sha_of(&changed)), "{e:?}");
+    }
+
+    #[test]
+    fn a_store_blob_is_verified_in_full_with_progress_and_cancellation() {
+        let (_t, lib, blob, sha) = store_fixture(b"GGUF");
+        let model = definition(Some(sha.clone()));
+        let sink = RecordingSink::new();
+        let got = resolve(&lib, &model, &sink).expect("the exact bytes are the identity");
+        assert_eq!(got.source, IdentitySource::ContentStore);
+        assert_eq!(got.path, blob);
+        assert!(got.hashed_now, "the CAS start hashed the whole file this time");
+        let events = sink.events();
+        assert!(!events.is_empty(), "the full verification reports progress");
+        assert!(events.iter().all(|e| e.task == "hash model"), "{events:?}");
+        assert_eq!(events.first().unwrap().total_bytes, Some(4));
+        assert_eq!(events.last().unwrap().done_bytes, 4);
+        assert_eq!(events.last().unwrap().total_bytes, Some(4));
+
+        // Cancellation is honored: no identity is returned (not even a digest from a cache), and no final progress event.
+        let cancelled = RecordingSink::new();
+        cancelled.cancel();
+        let e = resolve(&lib, &model, &cancelled).unwrap_err();
+        assert_eq!(e.status, 499, "{e:?}");
+        assert_eq!(e.code, "step_cancelled");
+        let events = cancelled.events();
+        assert!(!events.is_empty() && events.iter().all(|e| e.done_bytes == 0), "cancelled before reading: {events:?}");
     }
 
     /// A native pack in CAS needs its registered name, even though its identity is the blob.
@@ -330,13 +524,13 @@ mod tests {
     #[test]
     fn a_native_basalt_cas_blob_uses_its_verified_named_hardlink() {
         let (_t, lib, model, blob, named) = basalt_fixture();
-        let sink = CountingSink { events: Arc::new(AtomicUsize::new(0)), allow: false };
+        let sink = RecordingSink::new();
         let got = resolve(&lib, &model, &sink).unwrap();
         assert_eq!(got.path, named);
         assert_eq!(got.source, IdentitySource::ContentStore);
         assert_eq!(got.sha256, model.sha256.unwrap());
-        assert!(!got.hashed_now);
-        assert_eq!(sink.events.load(Ordering::SeqCst), 0);
+        assert!(got.hashed_now, "the CAS blob is read in full before its named hardlink is accepted");
+        assert!(sink.events().iter().any(|e| e.task == "hash model"));
         assert_eq!(plinth_runtime::filelock::identity_of(&blob).unwrap(),
                    plinth_runtime::filelock::identity_of(&named).unwrap());
         let opened = crate::types::ModelFiles::open(&got.path).unwrap();

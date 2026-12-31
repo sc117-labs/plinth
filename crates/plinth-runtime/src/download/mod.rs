@@ -705,14 +705,20 @@ impl Job {
             let req2 = req.clone();
             let staged = match &target { Target::Staged { stage, dest } => Some((stage.clone(), dest.clone())), _ => None };
             let hit = tokio::task::spawn_blocking(move || -> Result<Option<DownloadOutcome>> {
-                let _g = lib2.lock_store();
+                let _g = lib2.lock_store()?;
                 let mut cas = lib2.open_cas()?;
                 match cas.stored_size(&hash) {
                     Some(size)
                         if req2.expected_size.is_none_or(|s| s == size) && cas.verify_blob(&hash).is_ok() =>
                     {
                         let dest = if let Some((stage, dest)) = staged {
-                            stage.materialize(&cas, &hash, &dest)?
+                            let dest = stage.materialize(&cas, &hash, &dest)?;
+                            // The staged link is the library path the download would have written; record its
+                            // verified version so a native-pack publish does not hash the blob again.
+                            if let Some(at) = crate::digests::stat(&dest) {
+                                let _ = crate::digests::record_at(lib2.root(), &dest, &hash, crate::digests::Origin::Download, at);
+                            }
+                            dest
                         } else {
                             cas.add_refs(&req2.manifest_id(), [hash.as_str()])?;
                             materialize_into_models(&lib2, &cas, &req2, &hash)?
@@ -1281,7 +1287,7 @@ impl Job {
             });
         }
         let (blob, dest, placement) = tokio::task::spawn_blocking(move || -> Result<(PathBuf, PathBuf, Placement)> {
-            let _g = lib2.lock_store();
+            let _g = lib2.lock_store()?;
             let mut cas = lib2.open_cas()?;
             // the version of the file that was hashed while it came in: its size and modification time now, before it is linked
             let hashed_version = crate::digests::stat(&part2);

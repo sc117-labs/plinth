@@ -105,6 +105,12 @@ impl LibraryArgs {
         Ok(Library::new(crate::defaults::library(&self.library)?))
     }
 
+    /// A shared cross-process library use gate, refused while the desktop app is moving the library.
+    pub(crate) fn shared_gate(&self) -> Res<plinth_runtime::library::gate::LibraryGate> {
+        let root = crate::defaults::library(&self.library)?;
+        Ok(plinth_runtime::library::gate::LibraryGate::shared(&root)?)
+    }
+
     fn scan_dirs(&self) -> Vec<PathBuf> {
         let mut dirs = self.scan.clone();
         if let Some(v) = std::env::var_os("PLINTH_ENGINE_SCAN") {
@@ -829,6 +835,7 @@ pub fn engine(cmd: EngineCommand) -> Res<u8> {
             crate::engine_preview::run(&word)
         }
         EngineCommand::Import { lib, engine, dir, verify_official, release, package, yes } => {
+            let _use_gate = lib.shared_gate()?;
             if let Some(folder) = verify_official {
                 return import_official(&lib, &engine, &folder, release.as_deref(), package.as_deref(), yes);
             }
@@ -902,6 +909,7 @@ pub fn engine(cmd: EngineCommand) -> Res<u8> {
             Ok(if had_failure { exit::ERROR } else { exit::OK })
         }
         EngineCommand::Adopt { lib, kind, ready_json, skip_output_hash } => {
+            let _use_gate = lib.shared_gate()?;
             let verify_output_hash = !skip_output_hash;
             let (id, label) = match kind.as_str() {
                 "strata-gguf" => (EngineId::Strata, "Strata GGUF-derived files"),
@@ -962,6 +970,7 @@ Adapter::Strata(a) => a.adopt_gguf(&ready_json, verify_output_hash, &progress())
         }
         EngineCommand::Install { lib, engine, backend, dry_run, only } => {
             let id: EngineId = parse_word(&engine)?;
+            let _use_gate = lib.shared_gate()?;
             if id != EngineId::LlamaCpp {
                 return install_qwen4(lib, id, dry_run, only);
             }
@@ -1023,7 +1032,10 @@ Adapter::Strata(a) => a.adopt_gguf(&ready_json, verify_output_hash, &progress())
         EngineCommand::Update(a) => crate::engine_update::update(a),
         EngineCommand::Rollback(a) => crate::engine_update::rollback(a),
         EngineCommand::Prepare { lib, gguf, engine, plan_only, cancel_after, build, max_write_bytes, ple_gguf } => prepare_cmd(lib, gguf, engine, plan_only, cancel_after, build, max_write_bytes, ple_gguf),
-        EngineCommand::GetPack { lib, engine, dry_run, patch, base } => get_pack_cmd(lib, engine, dry_run, patch, base),
+        EngineCommand::GetPack { lib, engine, dry_run, patch, base } => {
+            let _use_gate = lib.shared_gate()?;
+            get_pack_cmd(lib, engine, dry_run, patch, base)
+        }
     }
 }
 
@@ -1038,6 +1050,8 @@ fn mb(n: u64) -> String {
 /// `plinth engine install --engine strata|polystrata|basalt`
 fn install_qwen4(lib: LibraryArgs, id: EngineId, dry_run: bool, only: Option<String>) -> Res<u8> {
     use plinth_engines::install::{self, Component};
+    let root = crate::defaults::library(&lib.library)?;
+    let _use_gate = plinth_runtime::library::gate::LibraryGate::shared(&root)?;
     if id == EngineId::Kvmem {
         return Err(out::usage("KVMem v0.20.poly2 is not downloaded by Plinth. Unpack the reviewed kvmem/kvmem Windows x64 package and run `plinth engine import --engine kvmem --scan <folder>`."));
     }
@@ -1248,6 +1262,8 @@ fn native_strata_prepare_note(json_output: bool, error: &plinth_engines::Error) 
 
 /// `plinth engine prepare <gguf> --engine ...`
 fn prepare_cmd(lib: LibraryArgs, gguf: PathBuf, engine: String, plan_only: bool, cancel_after: Option<u64>, build: Option<String>, max_write_bytes: Option<u64>, ple_gguf: Option<PathBuf>) -> Res<u8> {
+    let root = crate::defaults::library(&lib.library)?;
+    let _use_gate = plinth_runtime::library::gate::LibraryGate::shared(&root)?;
     let id: EngineId = parse_word(&engine)?;
     if id == EngineId::LlamaCpp {
         return Err(out::usage("llama.cpp reads the GGUF file as it is; there is nothing to prepare"));
@@ -2137,6 +2153,8 @@ fn model_json(m: &ModelFiles, path: &std::path::Path, id: &Option<String>) -> Va
 }
 
 pub fn run_model(args: RunArgs) -> Res<u8> {
+    let root = crate::defaults::library(&args.lib.library)?;
+    let _use_gate = plinth_runtime::library::gate::LibraryGate::shared(&root)?;
     let p = prepare_run(&args)?;
     if !out::json() {
         println!(
@@ -2600,6 +2618,10 @@ fn extract_text(body: &str, path: &str, stream: bool) -> (String, usize) {
 }
 
 pub fn run_gateway(args: GatewayArgs) -> Res<u8> {
+    let _use_gate = match &args.library {
+        Some(l) => Some(plinth_runtime::library::gate::LibraryGate::shared(l)?),
+        None => None,
+    };
     let listen = crate::defaults::listen(args.listen);
     let security = crate::remote::resolve(&args.remote, listen)?;
     crate::remote::print_exemption_warning(security.remote, security.lan_require_key, security.loopback_exempt);

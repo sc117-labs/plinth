@@ -251,6 +251,7 @@ fn update_dry_run(a: &UpdateArgs, id: EngineId, u: &Updater) -> Res<u8> {
 
 pub fn update(a: UpdateArgs) -> Res<u8> {
     let id: EngineId = parse_word(&a.engine)?;
+    let _use_gate = a.lib.shared_gate()?;
     let mut u = updater(&a.lib, &a.settings)?;
     if a.dry_run {
         return update_dry_run(&a, id, &u);
@@ -320,6 +321,7 @@ pub fn update(a: UpdateArgs) -> Res<u8> {
 
 pub fn rollback(a: RollbackArgs) -> Res<u8> {
     let id: EngineId = parse_word(&a.engine)?;
+    let _use_gate = a.lib.shared_gate()?;
     let u = Updater::new(a.lib.library()?, &[], None)?;
     match u.rollback(id, false) {
         Ok(r) => {

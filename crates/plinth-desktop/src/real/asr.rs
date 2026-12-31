@@ -686,6 +686,7 @@ pub fn hotwords_for_root(root: &Path) -> Vec<String> {
 pub async fn collect_hotwords(app: &Arc<App>) -> Vec<String> {
     let root = app.library_root().await;
     tokio::task::spawn_blocking(move || hotwords_for_root(&root)).await.unwrap_or_default()
+
 }
 
 fn coded_detail(e: impl std::fmt::Display) -> String {

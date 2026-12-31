@@ -88,6 +88,7 @@ mod ple_step_a_tests;
 mod ple_step_b_tests;
 pub mod recommend;
 pub(crate) mod reparse;
+mod staging;
 pub mod routes;
 pub mod runner;
 pub mod strata;

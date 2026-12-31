@@ -332,7 +332,39 @@ async function savePermission(v, permission) {
 
 let fullDialog = null;
 let drawerWasOpen = false;
+let drawerReturn = null;
 const drawer = () => document.querySelector?.('#chat-pi-drawer');
+const drawerOpen = () => { try { return drawer()?.matches?.(':popover-open') === true; } catch { return false; } };
+const DRAWER_FOCUS = 'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])';
+const drawerFocusables = (box) => [...(box?.querySelectorAll?.(DRAWER_FOCUS) || [])].filter((el) =>
+  !el.disabled && !el.hidden && !(typeof el.getClientRects === 'function' && el.getClientRects().length === 0));
+if (typeof document !== 'undefined') {
+  // The drawer sits over the page with a scrim, so its focus enters it when shown and stays inside on Tab.
+  document.addEventListener('toggle', (e) => {
+    if (e.target?.id !== 'chat-pi-drawer') return;
+    const box = e.target;
+    if (e.newState === 'open') {
+      const at = document.activeElement;
+      drawerReturn = at && at !== box && !box.contains?.(at) ? at : document.querySelector?.('#chat-pi-open') || null;
+      const first = drawerFocusables(box)[0];
+      (first || box).focus?.({ preventScroll: true });
+    } else if (e.newState === 'closed') {
+      const back = drawerReturn; drawerReturn = null;
+      const at = document.activeElement;
+      if (back?.isConnected && !document.querySelector?.('dialog[open]') && (!at || at === document.body || at === box || box.contains?.(at))) back.focus?.({ preventScroll: true });
+    }
+  }, true);
+}
+export function onKey(e) {
+  if (e.key !== 'Tab' || !drawerOpen()) return false;
+  const box = drawer(), items = drawerFocusables(box);
+  if (!items.length) { e.preventDefault(); box.focus?.({ preventScroll: true }); return true; }
+  const i = items.indexOf(document.activeElement);
+  if (i !== -1 && (e.shiftKey ? i > 0 : i < items.length - 1)) return false;
+  e.preventDefault();
+  (e.shiftKey ? items[items.length - 1] : items[0]).focus({ preventScroll: true });
+  return true;
+}
 function reopenDrawer() {
   if (!drawerWasOpen) return;
   drawerWasOpen = false;

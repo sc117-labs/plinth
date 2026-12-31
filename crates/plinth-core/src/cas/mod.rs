@@ -235,7 +235,21 @@ impl Cas {
         if let Some(h) = &opts.expect_sha256 {
             check_sha256(h)?;
         }
-        let before = fs::metadata(src).at(src)?;
+        // A symbolic link is resolved to the regular file it names before it is hashed and linked.
+        // Hard-linking the link itself would put a link in the store: deleting the source link, or
+        // its target, would then break the blob even though its bytes were verified.
+        let link_meta = fs::symlink_metadata(src).at(src)?;
+        let source = if link_meta.file_type().is_symlink() {
+            let target = fs::canonicalize(src).at(src)?;
+            let target_meta = fs::metadata(&target).at(src)?;
+            if !target_meta.is_file() {
+                return Err(Error::NotAFile { path: src.into() });
+            }
+            target
+        } else {
+            src.to_path_buf()
+        };
+        let before = fs::metadata(&source).at(src)?;
         if !before.is_file() {
             return Err(Error::NotAFile { path: src.into() });
         }
@@ -243,8 +257,12 @@ impl Cas {
         let mut tmp = TmpGuard(Some(self.new_tmp()));
         let mut warnings = Vec::new();
 
-        let (hash, size, mut placement) = match self.linker.hard_link(src, tmp.path()) {
+        let (hash, size, mut placement) = match self.linker.hard_link(&source, tmp.path()) {
             Ok(()) => {
+                let linked = fs::symlink_metadata(tmp.path()).at(src)?;
+                if linked.file_type().is_symlink() || !linked.file_type().is_file() {
+                    return Err(Error::NotAFile { path: src.into() });
+                }
                 let (h, n) = sha256_file(tmp.path())?;
                 (h, n, Placement::Hardlinked)
             }
@@ -260,7 +278,7 @@ impl Cas {
                     });
                 }
                 ensure_space(&self.root, before.len(), opts.copy.reserve_bytes)?;
-                let (h, n) = copy_hashing(src, tmp.path()).at(src)?;
+                let (h, n) = copy_hashing(&source, tmp.path()).at(src)?;
                 warnings.push(format!(
                     "hardlink failed ({reason}); copied {n} bytes into the store, \
                      this uses extra disk space"
@@ -270,7 +288,7 @@ impl Cas {
         };
 
         // The source must not have been modified while we read it.
-        let after = fs::metadata(src).at(src)?;
+        let after = fs::metadata(&source).at(src)?;
         if after.len() != before.len() || size != before.len() || after.modified().ok() != before.modified().ok() {
             return Err(Error::SourceChanged { path: src.into() });
         }
@@ -498,47 +516,66 @@ impl Cas {
 
     /// List blobs no manifest references, blob files the index lost track of, and staging
     /// leftovers. Nothing is deleted unless `delete` is `true`.
+    ///
+    /// Every directory walked or removed must be a plain directory: a symlink or Windows junction
+    /// at `sha256`, a shard or `tmp` redirects the walk outside the store root and is skipped (or
+    /// refused on deletion) instead of collecting or deleting files there.
     pub fn gc(&mut self, delete: bool) -> Result<GcReport> {
+        if !plain_dir(&self.root) {
+            return Err(Error::OutsideRoot { path: self.root.clone(), root: self.root.clone() });
+        }
         let mut report = GcReport::default();
 
         for (hash, entry) in &self.index.blobs {
             if entry.manifests.is_empty() {
+                let path = self.blob_path(hash)?;
+                if !plain_file(&path) || !self.under_plain_dirs(&path) {
+                    continue;
+                }
                 report.items.push(GcItem {
                     kind: GcKind::Unreferenced,
                     hash: Some(hash.clone()),
-                    path: self.blob_path(hash)?,
+                    path,
                     size: entry.size,
                 });
             }
         }
 
         let sha_dir = self.root.join("sha256");
-        for shard in read_dir_sorted(&sha_dir)? {
-            if !shard.is_dir() {
-                continue;
-            }
-            for file in read_dir_sorted(&shard)? {
-                let Some(name) = file.file_name().and_then(|n| n.to_str()) else { continue };
-                if !crate::hash::is_valid_sha256(name)
-                    || shard.file_name().and_then(|n| n.to_str()) != Some(&name[..2])
-                    || self.index.blobs.contains_key(name)
-                {
+        if plain_dir(&sha_dir) {
+            for shard in read_dir_sorted(&sha_dir)? {
+                if !plain_dir(&shard) {
                     continue;
                 }
-                let size = fs::metadata(&file).at(&file)?.len();
-                report.items.push(GcItem {
-                    kind: GcKind::Untracked,
-                    hash: Some(name.to_string()),
-                    path: file,
-                    size,
-                });
+                for file in read_dir_sorted(&shard)? {
+                    if !plain_file(&file) {
+                        continue;
+                    }
+                    let Some(name) = file.file_name().and_then(|n| n.to_str()) else { continue };
+                    if !crate::hash::is_valid_sha256(name)
+                        || shard.file_name().and_then(|n| n.to_str()) != Some(&name[..2])
+                        || self.index.blobs.contains_key(name)
+                    {
+                        continue;
+                    }
+                    let size = fs::metadata(&file).at(&file)?.len();
+                    report.items.push(GcItem {
+                        kind: GcKind::Untracked,
+                        hash: Some(name.to_string()),
+                        path: file,
+                        size,
+                    });
+                }
             }
         }
 
-        for file in read_dir_sorted(&self.root.join("tmp"))? {
-            if file.is_file() {
-                let size = fs::metadata(&file).at(&file)?.len();
-                report.items.push(GcItem { kind: GcKind::TmpLeftover, hash: None, path: file, size });
+        let tmp_dir = self.root.join("tmp");
+        if plain_dir(&tmp_dir) {
+            for file in read_dir_sorted(&tmp_dir)? {
+                if plain_file(&file) {
+                    let size = fs::metadata(&file).at(&file)?.len();
+                    report.items.push(GcItem { kind: GcKind::TmpLeftover, hash: None, path: file, size });
+                }
             }
         }
 
@@ -551,7 +588,7 @@ impl Cas {
                     self.index.blobs.remove(h);
                 }
                 if let Some(parent) = item.path.parent() {
-                    if parent != self.root.join("tmp") {
+                    if parent != self.root.join("tmp") && plain_dir(parent) {
                         // Only succeeds when the two-hex directory is empty.
                         let _ = fs::remove_dir(parent);
                     }
@@ -593,10 +630,63 @@ impl Cas {
         Ok((deleted, bytes))
     }
 
-    /// The only delete in this crate. Refuses anything that is not lexically inside the root.
+    /// The path is lexically below the root and every ancestor directory between them is a plain
+    /// directory (no symlink/junction), so listing or deleting it can never follow a redirected folder.
+    fn under_plain_dirs(&self, path: &Path) -> bool {
+        if !plain_dir(&self.root) {
+            return false;
+        }
+        let Ok(rel) = path.strip_prefix(&self.root) else { return false };
+        let mut cur = self.root.clone();
+        let comps: Vec<Component> = rel.components().collect();
+        let Some((_, dirs)) = comps.split_last() else { return false };
+        for part in dirs {
+            let Component::Normal(name) = part else { return false };
+            cur.push(name);
+            if !plain_dir(&cur) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The only delete in this crate. Refuses anything that is not lexically inside the root,
+    /// and refuses any link/junction along the path (the resolved parent must stay inside the
+    /// canonical root) so a redirected directory can never delete a file outside the store.
     fn remove_inside_root(&self, path: &Path) -> Result<()> {
         let escapes = path.components().any(|c| matches!(c, Component::ParentDir));
-        if escapes || !path.starts_with(&self.root) || path == self.root {
+        if escapes || !path.starts_with(&self.root) || path == self.root || !plain_dir(&self.root) {
+            return Err(Error::OutsideRoot { path: path.into(), root: self.root.clone() });
+        }
+        let rel = path.strip_prefix(&self.root).map_err(|_| Error::OutsideRoot { path: path.into(), root: self.root.clone() })?;
+        let mut cur = self.root.clone();
+        let comps: Vec<Component> = rel.components().collect();
+        let Some((last, dirs)) = comps.split_last() else {
+            return Err(Error::OutsideRoot { path: path.into(), root: self.root.clone() });
+        };
+        for part in dirs {
+            let Component::Normal(name) = part else {
+                return Err(Error::OutsideRoot { path: path.into(), root: self.root.clone() });
+            };
+            cur.push(name);
+            if !plain_dir(&cur) {
+                return Err(Error::OutsideRoot { path: path.into(), root: self.root.clone() });
+            }
+        }
+        let Component::Normal(name) = last else {
+            return Err(Error::OutsideRoot { path: path.into(), root: self.root.clone() });
+        };
+        cur.push(name);
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) if meta.file_type().is_file() && !is_link_meta(&meta) => {}
+            Ok(_) => return Err(Error::OutsideRoot { path: path.into(), root: self.root.clone() }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(Error::Io { path: path.into(), source: e }),
+        }
+        let root_canon = fs::canonicalize(&self.root).at(&self.root)?;
+        let parent = path.parent().ok_or_else(|| Error::OutsideRoot { path: path.into(), root: self.root.clone() })?;
+        let parent_canon = fs::canonicalize(parent).at(parent)?;
+        if !parent_canon.starts_with(&root_canon) {
             return Err(Error::OutsideRoot { path: path.into(), root: self.root.clone() });
         }
         match fs::remove_file(path) {
@@ -605,6 +695,29 @@ impl Cas {
             Err(e) => Err(Error::Io { path: path.into(), source: e }),
         }
     }
+}
+
+fn is_link_meta(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+fn plain_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !is_link_meta(&m))
+}
+
+fn plain_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && !is_link_meta(&m))
 }
 
 fn read_dir_sorted(dir: &Path) -> Result<Vec<PathBuf>> {

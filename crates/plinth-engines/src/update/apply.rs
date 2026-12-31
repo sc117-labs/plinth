@@ -16,6 +16,7 @@ use crate::download::{sha256_file, DownloadRequest};
 use crate::error::IoContext;
 use crate::llama_cpp::builds::{self, Provenance, ProvenanceAsset};
 use crate::update::apply_pin;
+use crate::staging::StagingDir;
 
 /// True when `exe` is held open by a running process (Windows refuses a write open of a running
 /// program). Works across processes, so a `plinth run` in another console is seen too.
@@ -178,14 +179,8 @@ impl Updater {
                 rep.log_dir = Some(log_dir.clone());
                 rep
             }
-            Err(UpdateError::Cancelled) => {
-                let _ = std::fs::remove_dir_all(dest.with_extension("installing"));
-                return Err(Error::Cancelled);
-            }
-            Err(UpdateError::Fail(f)) => {
-                let _ = std::fs::remove_dir_all(dest.with_extension("installing"));
-                self.failed(&current, Some(&target), f, t0, Some(log_dir.clone()))
-            }
+            Err(UpdateError::Cancelled) => return Err(Error::Cancelled),
+            Err(UpdateError::Fail(f)) => self.failed(&current, Some(&target), f, t0, Some(log_dir.clone())),
         };
         let _ = std::fs::write(log_dir.join("report.json"), serde_json::to_vec_pretty(&report).unwrap_or_default());
         Ok(report)
@@ -237,7 +232,8 @@ impl Updater {
         let from = current.build.version.clone();
         let old_dir = active::dir_name(current);
         let mut downloaded = 0u64;
-        let staging = dest.with_extension("installing");
+        let mut stage: Option<StagingDir> = None;
+        let mut staging = PathBuf::new();
 
         // Already in the library: only a build this updater installed from a trusted checksum, and whose files are
         // still the ones it recorded, is reused. Anything else in that folder (a manual import, a record that
@@ -278,10 +274,10 @@ impl Updater {
                     return Err(Fail::budget("download", &e).into());
                 }
             }
-            if staging.exists() {
-                std::fs::remove_dir_all(&staging).map_err(|e| Fail::new("unpack", Coded::new(Code::UpdateCleanupFailed).with("detail", e.to_string()), format!("An unfinished earlier update could not be cleaned up: {e}.")))?;
-            }
-            std::fs::create_dir_all(&staging).map_err(|e| Fail::new("unpack", Coded::new(Code::UpdateStagingFailed).path("path", &staging).with("detail", e.to_string()), format!("Could not create {}: {e}.", staging.display())))?;
+            let parent = dest.parent().ok_or_else(|| Fail::new("unpack", Coded::new(Code::UpdateStagingFailed).with("detail", "the build folder has no parent"), "The build folder has no parent."))?;
+            let fresh = StagingDir::new(parent, "llama-update").map_err(|e| Fail::new("unpack", Coded::new(Code::UpdateStagingFailed).with("detail", e.to_string()), format!("Could not create a staging folder: {e}.")))?;
+            staging = fresh.path().to_path_buf();
+            stage = Some(fresh);
             for a in &target.assets {
                 if cancelled() {
                     return Err(UpdateError::Cancelled);
@@ -401,6 +397,9 @@ impl Updater {
             )
             .map_err(|e| Fail::new("switch", Coded::new(Code::UpdateSwitchFailed).with("detail", e.to_string()), format!("The new build could not be put in place: {e}.")))?
         };
+        if let Some(s) = stage.take() {
+            s.disarm();
+        }
         let new_dir = active::dir_name(&installed_build);
         let note = format!("update {from} -> {}", target.build_tag);
         active::write(&self.lib, EngineId::LlamaCpp, &new_dir, Some(&old_dir), &note)

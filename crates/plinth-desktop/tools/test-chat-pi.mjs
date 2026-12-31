@@ -445,6 +445,35 @@ test('a hanging status query from the old library is discarded after switching t
   delete fake.pi_component_status;
 });
 
+test('the Pi settings drawer keeps Tab inside it and wraps at both ends', async () => {
+  await readyConv();
+  await switchTo('pi');
+  const box = $('#chat-pi-drawer');
+  assert.ok(box, 'drawer element');
+  const matches = box.matches.bind(box);
+  box.matches = (sel) => (sel === ':popover-open' ? true : matches(sel));
+  const make = () => ({ disabled: false, hidden: false, focus() { document.activeElement = this; } });
+  const items = [make(), make(), make()];
+  box.querySelectorAll = () => items;
+  const key = (k, shiftKey = false) => {
+    let prevented = false;
+    chat.onKey({ key: k, shiftKey, target: document.activeElement, preventDefault() { prevented = true; } });
+    return prevented;
+  };
+  document.activeElement = items[0];
+  assert.equal(key('Tab'), false, 'ordinary Tab inside is left to the browser');
+  document.activeElement = items[2];
+  assert.equal(key('Tab'), true, 'Tab at the last control is handled');
+  assert.equal(document.activeElement, items[0], 'Tab wraps to the first control');
+  document.activeElement = items[0];
+  assert.equal(key('Tab', true), true, 'Shift+Tab at the first control is handled');
+  assert.equal(document.activeElement, items[2], 'Shift+Tab wraps to the last control');
+  document.activeElement = make();
+  assert.equal(key('Tab'), true, 'Tab outside the drawer is redirected');
+  assert.equal(document.activeElement, items[0], 'focus enters the drawer, not the page behind its scrim');
+  document.activeElement = null;
+});
+
 test('an uninstall receipt from the old library is discarded after switching libraries', async () => {
   S.settings = { ...S.settings, library_root: 'C:\\LibA' };
   await h.open([['q', 'a']], { target: TARGET });

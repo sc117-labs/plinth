@@ -29,6 +29,7 @@ use crate::extract;
 use crate::library::{utc_iso, Library};
 use crate::mirrors::EngineMirrors;
 use crate::platform::{self, HostPlatform};
+use crate::staging::StagingDir;
 use crate::types::*;
 
 const RECEIPT: &str = "component.json";
@@ -769,13 +770,6 @@ fn check_unpack_space(lib: &Library, archive: &Path, what: &str) -> Result<()> {
     check_unpack_space_with(lib, archive, what, &fs_available)
 }
 
-fn fresh_dir(p: &Path) -> Result<()> {
-    if p.exists() {
-        std::fs::remove_dir_all(p).at(p)?;
-    }
-    std::fs::create_dir_all(p).at(p)
-}
-
 /// Moves a completed staging folder to its final name without replacing a target that appeared meanwhile. Windows
 /// refuses to move a folder while any program holds a file in it open (error 5, or 32 for the folder itself); the
 /// bounded retry in [`crate::fsretry::rename_no_replace`] waits for a short-lived scanner or a process that is just
@@ -1096,8 +1090,9 @@ fn build_component(ctx: &Ctx<'_>, c: Component, body: &dyn Fn(&Path) -> Result<(
     if ctx.sink.cancelled() {
         return Err(Error::Cancelled);
     }
-    let partial = PathBuf::from(format!("{}.partial", dest.display()));
-    fresh_dir(&partial)?;
+    let parent = dest.parent().ok_or_else(|| Error::Unsupported(format!("{} has no parent folder", dest.display())))?;
+    let mut stage = StagingDir::new(parent, "component")?;
+    let partial = stage.path().to_path_buf();
     let result = body(&partial).and_then(|()| {
         if ctx.sink.cancelled() {
             return Err(Error::Cancelled);
@@ -1114,10 +1109,10 @@ fn build_component(ctx: &Ctx<'_>, c: Component, body: &dyn Fn(&Path) -> Result<(
         }
         replace_into_place_when("move a component folder into place", &partial, &dest, InstallTarget::Component(c), &|| ctx.sink.cancelled())
     });
-    if result.is_err() {
-        let _ = std::fs::remove_dir_all(&partial);
+    if let Err(e) = result {
+        return Err(e);
     }
-    result?;
+    stage.disarm();
     for asset in c.assets() {
         let archive = ctx.lib.downloads_dir().join(asset.name);
         if matches!(crate::reparse::cache_file_kind(&archive), crate::reparse::CacheFileKind::Protected) {
@@ -1353,9 +1348,9 @@ fn install_engine_files(
     need_space(ctx.lib, asset.size * 3, engine.label())?;
     let parent = ctx.lib.engines_dir(engine);
     std::fs::create_dir_all(&parent).at(&parent)?;
-    let staging = parent.join(".installing");
-    fresh_dir(&staging)?;
-    let run = || -> Result<InstalledBuild> {
+    let mut stage = StagingDir::new(&parent, "engine")?;
+    let staging = stage.path().to_path_buf();
+    let mut run = || -> Result<InstalledBuild> {
         if ctx.sink.cancelled() {
             return Err(Error::Cancelled);
         }
@@ -1388,10 +1383,12 @@ fn install_engine_files(
         engine_build::installed_from(&dest).ok_or_else(|| Error::NoBuild { engine: engine.label().into() })
     };
     let r = run();
-    if r.is_err() {
-        let _ = std::fs::remove_dir_all(&staging);
+    if let Ok(done) = r {
+        stage.disarm();
+        Ok(done)
+    } else {
+        Err(r.err().expect("checked Err"))
     }
-    r
 }
 
 /// Installs Strata: control bundle (Python, server, tools) plus the engine folder for one card family.
@@ -1651,9 +1648,9 @@ pub fn install_basalt_ada(
     )?;
     let parent = ctx.lib.engines_dir(EngineId::BasaltAda);
     std::fs::create_dir_all(&parent).at(&parent)?;
-    let staging = parent.join(".installing");
-    fresh_dir(&staging)?;
-    let run = || -> Result<InstalledBuild> {
+    let mut stage = StagingDir::new(&parent, "engine")?;
+    let staging = stage.path().to_path_buf();
+    let mut run = || -> Result<InstalledBuild> {
         if ctx.sink.cancelled() {
             return Err(Error::Cancelled);
         }
@@ -1764,10 +1761,12 @@ pub fn install_basalt_ada(
         })
     };
     let r = run();
-    if r.is_err() {
-        let _ = std::fs::remove_dir_all(&staging);
+    if let Ok(done) = r {
+        stage.disarm();
+        Ok(done)
+    } else {
+        Err(r.err().expect("checked Err"))
     }
-    r
 }
 
 /// Runs `f` with an installer context. Uses `downloader` when given, else a [`RuntimeDownloader`]
@@ -2596,11 +2595,13 @@ mod tests {
         let waited = t0.elapsed();
         assert!(waited >= std::time::Duration::from_secs(4), "the bounded wait was not spent: {waited:?}");
         assert!(waited < std::time::Duration::from_secs(12), "the bounded wait did not end: {waited:?}");
-        let staging = lib.engines_dir(EngineId::Polystrata).join(".installing");
+        let mut staged_from = None;
         match &err {
             Error::InstallMove { operation, from, to, os_error, source } => {
                 assert_eq!(*operation, "move the engine build into place");
-                assert_eq!(from, &staging);
+                assert_eq!(from.parent(), Some(lib.engines_dir(EngineId::Polystrata).as_path()));
+                assert!(from.file_name().is_some_and(|n| n.to_string_lossy().starts_with(".plinth-staging-")), "{from:?}");
+                staged_from = Some(from.clone());
                 assert_eq!(to, &dest);
                 assert_eq!(*os_error, Some(5));
                 assert!(source.to_string().contains("os error 5"), "{source}");
@@ -2627,7 +2628,7 @@ mod tests {
         let done = install_poly_engine(&lib, &zip, |_| Ok((poly_engine_meta(), "0.1.66-cuda13".into()))).unwrap();
         assert_eq!(done.root, dest);
         assert!(dest.join("strata-poly.exe").is_file());
-        assert!(!staging.exists());
+        let _ = staged_from;
     }
 
     #[cfg(windows)]
@@ -3099,8 +3100,15 @@ mod tests {
             }
             let mut held = self.held.lock().unwrap();
             if held.is_none() {
-                std::fs::create_dir_all(&self.partial).unwrap();
-                let marker = self.partial.join("held-marker.bin");
+                // The component install now uses a unique private staging folder; find the one this
+                // attempt created under the component parent and hold a file inside it.
+                let staging = std::fs::read_dir(&self.partial)
+                    .unwrap()
+                    .flatten()
+                    .map(|e| e.path())
+                    .find(|p| p.is_dir() && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(".plinth-staging-component-")))
+                    .expect("the active component staging folder");
+                let marker = staging.join("held-marker.bin");
                 std::fs::write(&marker, b"held").unwrap();
                 *held = Some(std::fs::OpenOptions::new().read(true).share_mode(7).open(&marker).unwrap());
             }
@@ -3275,11 +3283,11 @@ mod tests {
         std::fs::write(dest.join("keep.txt"), old_body).unwrap();
         let old_digest = digest_of(&dest.join("keep.txt"));
         let zip = a_poly_control_zip();
-        let partial = PathBuf::from(format!("{}.partial", dest.display()));
+        let partial_parent = dest.parent().unwrap().to_path_buf();
         let effect_dest = dest.clone();
         let fixture = Arc::new(HoldingPartialDownloader {
             bytes: zip.clone(),
-            partial: partial.clone(),
+            partial: partial_parent.clone(),
             held: std::sync::Mutex::new(None),
             effect: Some(Arc::new(move || write_valid_old_component(&effect_dest, Component::PolyControl))),
         });
@@ -4879,4 +4887,30 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn a_user_directory_at_the_old_installing_name_survives_an_engine_install() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let user_dir = lib.engines_dir(EngineId::Polystrata).join(".installing");
+        std::fs::create_dir_all(&user_dir).unwrap();
+        std::fs::write(user_dir.join("my-notes.txt"), b"user bytes").unwrap();
+        let done = install_poly_engine(&lib, &a_poly_engine_zip(), |_| Ok((poly_engine_meta(), "0.1.66-cuda13".into()))).unwrap();
+        assert_eq!(done.root, poly_dest(&lib));
+        assert_eq!(std::fs::read(user_dir.join("my-notes.txt")).unwrap(), b"user bytes", "a pre-existing .installing user folder is never deleted");
+    }
+
+    #[test]
+    fn a_user_directory_at_the_old_partial_name_survives_a_component_install() {
+        use std::sync::Arc;
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let user_dir = PathBuf::from(format!("{}.partial", component_dir(&lib, Component::PolyControl).display()));
+        std::fs::create_dir_all(&user_dir).unwrap();
+        std::fs::write(user_dir.join("my-notes.txt"), b"user bytes").unwrap();
+        let good: std::sync::Arc<dyn Downloader> = Arc::new(AFile(Box::leak(a_poly_control_zip().into_boxed_slice())));
+        let dir = with_ctx(&lib, &Some(good), &crate::adapter::NoProgress, |ctx| install_component(ctx, Component::PolyControl)).unwrap();
+        assert_eq!(dir, component_dir(&lib, Component::PolyControl));
+        assert_eq!(std::fs::read(user_dir.join("my-notes.txt")).unwrap(), b"user bytes", "a pre-existing .partial user folder is never deleted");
+    }
 }

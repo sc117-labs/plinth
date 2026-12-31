@@ -9,7 +9,7 @@
 //! A folder that holds weights directly is one model, exactly as it always was, and keeps its manifest id
 //! `local/<folder name>`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -27,6 +27,7 @@ use super::{
 };
 use crate::digests;
 use crate::error::{Error, IoContext, Result};
+use crate::filelock::{self, FileIdentity, LockError, LockKind};
 use crate::progress::{ProgressSink, TaskKind, TaskProgress, TaskState};
 use crate::util::link_count;
 
@@ -53,7 +54,7 @@ impl Library {
     /// that holds several models is imported one candidate at a time, after [`scan_import`] listed them and the
     /// person (or `--only`/`--all`) picked some: [`Library::import_selected`].
     pub fn import_folder(&self, src: &Path, sink: &dyn ProgressSink) -> Result<ImportReport> {
-        let _guard = self.lock_store();
+        let _guard = self.lock_store()?;
         let cas = self.open_cas()?;
         self.import_inner(cas, src, OnConflict::Refuse, sink)
     }
@@ -62,7 +63,7 @@ impl Library {
     /// it (issue #145). A folder with the same content is never replaced: its record is refreshed instead, so the same
     /// call is safe to make twice.
     pub fn import_folder_replacing(&self, src: &Path, sink: &dyn ProgressSink) -> Result<ImportReport> {
-        let _guard = self.lock_store();
+        let _guard = self.lock_store()?;
         let cas = self.open_cas()?;
         self.import_inner(cas, src, OnConflict::Replace, sink)
     }
@@ -70,7 +71,7 @@ impl Library {
     /// Like [`Library::import_folder`] with a caller-supplied store handle (tests use it to force the cross-volume
     /// path).
     pub fn import_folder_with(&self, cas: Cas, src: &Path, sink: &dyn ProgressSink) -> Result<ImportReport> {
-        let _guard = self.lock_store();
+        let _guard = self.lock_store()?;
         self.import_inner(cas, src, OnConflict::Refuse, sink)
     }
 
@@ -88,7 +89,7 @@ impl Library {
     /// `keys` are candidate ids, folder names or relative paths, as [`ImportScan::candidates`] lists them. A key
     /// that names no candidate refuses the whole import, so a typo never imports something else.
     pub fn import_selected(&self, src: &Path, keys: &[String], sink: &dyn ProgressSink) -> Result<Vec<ImportReport>> {
-        let _guard = self.lock_store();
+        let _guard = self.lock_store()?;
         let cas = self.open_cas()?;
         self.import_selected_inner(cas, src, keys, OnConflict::Refuse, sink, false)
     }
@@ -96,21 +97,21 @@ impl Library {
     /// [`Library::import_selected`] for a person who chose to replace a model that is already in the library with other
     /// files (issue #145). Same content is never replaced: its record is refreshed instead.
     pub fn import_selected_replacing(&self, src: &Path, keys: &[String], sink: &dyn ProgressSink) -> Result<Vec<ImportReport>> {
-        let _guard = self.lock_store();
+        let _guard = self.lock_store()?;
         let cas = self.open_cas()?;
         self.import_selected_inner(cas, src, keys, OnConflict::Replace, sink, false)
     }
 
     /// [`Library::import_selected`] with a caller-supplied store handle (tests).
     pub fn import_selected_with(&self, cas: Cas, src: &Path, keys: &[String], sink: &dyn ProgressSink) -> Result<Vec<ImportReport>> {
-        let _guard = self.lock_store();
+        let _guard = self.lock_store()?;
         self.import_selected_inner(cas, src, keys, OnConflict::Refuse, sink, false)
     }
 
     /// Desktop import with explicitly selected parent projectors. The fresh scan
     /// uses the same bounded walk and model IDs as the preview.
     pub fn import_with_projectors(&self, src: &Path, keys: &[String], replace: bool, sink: &dyn ProgressSink) -> Result<Vec<ImportReport>> {
-        let _guard = self.lock_store();
+        let _guard = self.lock_store()?;
         let on = if replace { OnConflict::Replace } else { OnConflict::Refuse };
         self.import_selected_inner(self.open_cas()?, src, keys, on, sink, true)
     }
@@ -238,11 +239,10 @@ impl Library {
                 if on == OnConflict::Refuse {
                     return Err(conflict.into_error(target));
                 }
-                // Replacing is the person's explicit choice: the model that is there goes through the library's own
-                // removal, so its links and its unreferenced blobs go with it (nothing in the user's folders is touched).
-                self.remove_folder_locked(&model_dir, false, None, &crate::recycle::RecycleBin)?;
+                return self.import_replacing_staged(cas, target, &model_dir, &started, sink);
             }
         }
+
         fs::create_dir_all(&model_dir).at(&model_dir)?;
         let total_bytes: u64 = target
             .files
@@ -250,88 +250,8 @@ impl Library {
             .map(|r| fs::metadata(target.dir.join(r)).map(|m| m.len()).unwrap_or(0))
             .sum();
         let task_id = format!("import:{}", target.id);
-        let mut done_bytes = 0u64;
         let mut files = Vec::new();
-
-        for (i, rel) in target.files.iter().enumerate() {
-            let abs = target.dir.join(rel);
-            let rel_str = rel.clone();
-            let size = fs::metadata(&abs).at(&abs)?.len();
-            let emit = |state: TaskState, done: u64, msg: Option<Coded>| {
-                sink.emit(&TaskProgress {
-                    task_id: task_id.clone(),
-                    kind: TaskKind::Import,
-                    state,
-                    label: format!("{rel_str} ({}/{})", i + 1, target.files.len()),
-                    bytes_done: done,
-                    bytes_total: total_bytes,
-                    rate_bps: 0,
-                    eta_secs: None,
-                    endpoint: None,
-                    message: msg,
-                });
-            };
-            emit(TaskState::Verifying, done_bytes, Some(Coded::new(Code::ImportHashing).with("file", rel_str.clone())));
-
-            let opts = ImportOptions {
-                copy: CopyPolicy::forbid(),
-                expect_sha256: None,
-                manifest: Some(target.id.clone()),
-            };
-            // the version of the file that is hashed: its size and modification time before the bytes are read
-            let hashed_version = digests::stat(&abs);
-            let file = match cas.import(&abs, &opts) {
-                Ok(o) => {
-                    let dest = model_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
-                    let mat = cas.materialize(&o.hash, &dest, CopyPolicy::forbid())?;
-                    // Plinth has just hashed this file: the digest is recorded for that version of it (and for the link under
-                    // `models/`, which is the same file when it was hardlinked). A file that changed meanwhile records nothing.
-                    if let Some(at) = hashed_version {
-                        let _ = digests::record_at(&self.root, &abs, &o.hash, digests::Origin::Import, at);
-                        if o.placement == Placement::Hardlinked {
-                            let _ = digests::record_at(&self.root, &dest, &o.hash, digests::Origin::Import, at);
-                        }
-                    }
-                    ImportedFile {
-                        path: rel_str.clone(),
-                        size: o.size,
-                        sha256: o.hash,
-                        role: guess_role(&rel_str),
-                        placement: match o.placement {
-                            Placement::AlreadyPresent => ImportPlacement::AlreadyInStore,
-                            _ => ImportPlacement::Hardlinked,
-                        },
-                        source_link_count: link_count(&abs),
-                        store_blob: Some(o.blob),
-                        materialized: Some(mat.dest),
-                        note: None,
-                    }
-                }
-                Err(CoreError::LinkFailed { reason, .. }) => {
-                    let (hash, n) = sha256_file(&abs)?;
-                    if let Some(at) = hashed_version {
-                        let _ = digests::record_at(&self.root, &abs, &hash, digests::Origin::Import, at);
-                    }
-                    ImportedFile {
-                        path: rel_str.clone(),
-                        size: n,
-                        sha256: hash,
-                        role: guess_role(&rel_str),
-                        placement: ImportPlacement::ReferencedInPlace,
-                        source_link_count: link_count(&abs),
-                        store_blob: None,
-                        materialized: None,
-                        note: Some(Coded::new(Code::ImportNoHardlink).with("reason", reason)),
-                    }
-                }
-                Err(e) => return Err(e.into()),
-            };
-            done_bytes += size;
-            // The screen says what happened to this file: a file of another volume is not linked, and saying so is the
-            // difference between "still importing" and "nothing happens any more".
-            emit(TaskState::Verifying, done_bytes, file.note.clone());
-            files.push(file);
-        }
+        self.import_files_into(cas, target, &model_dir, Some(target.id.clone()), sink, &task_id, total_bytes, &mut files)?;
 
         let rels: Vec<PathBuf> = target.files.iter().map(PathBuf::from).collect();
         let variant = Variant {
@@ -379,6 +299,336 @@ impl Library {
             refreshed: false,
             files,
         })
+    }
+
+    /// A replacement import is transactional: the complete new model is staged in a private sibling
+    /// folder first, then the old model's own files are moved to a private backup, the staged files are
+    /// published into the model folder (keeping any user files extra to the old record), and the CAS
+    /// references are committed. Every failure path restores the old model's files and user files and
+    /// removes the temporary stage/backup, so a failed replacement never leaves the old record missing.
+    fn import_replacing_staged(
+        &self,
+        cas: &mut Cas,
+        target: &ImportTarget,
+        model_dir: &Path,
+        started: &Instant,
+        sink: &dyn ProgressSink,
+    ) -> Result<ImportReport> {
+        self.validate_model_folder_path(model_dir)?;
+        binding_recovery::refuse_delete(model_dir)?;
+        binding_recovery::test_hooks::run_after_recovery_check(model_dir);
+        // Plan the old model before adding the staged temporary CAS references: this is the exact
+        // old record/blob set, and a running/loading old model is refused before anything is staged.
+        let old_plan = self.removal_plan_for(model_dir, false)?;
+        if old_plan.blocked.is_some() {
+            return Err(Error::ModelInUse(model_dir.to_string_lossy().into_owned()));
+        }
+        self.check_replacement_extras(target, model_dir)?;
+        let parent = model_dir.parent().ok_or_else(|| Error::InvalidRequest("the model folder has no parent".into()))?;
+        let token = replacement_token();
+        let staging = parent.join(format!(".plinth-import-{}", token));
+        let backup_dir = parent.join(format!(".plinth-import-backup-{}", token));
+        let temp_manifest = format!("__plinth_importing__{}", token);
+        fs::create_dir_all(parent).at(parent)?;
+        fs::create_dir(&staging).at(&staging)?;
+        let total_bytes: u64 = target
+            .files
+            .iter()
+            .map(|r| fs::metadata(target.dir.join(r)).map(|m| m.len()).unwrap_or(0))
+            .sum();
+        let task_id = format!("import:{}", target.id);
+        let mut files = Vec::new();
+        let staged = (|| -> Result<()> {
+            self.import_files_into(cas, target, &staging, Some(temp_manifest.clone()), sink, &task_id, total_bytes, &mut files)?;
+            let rels: Vec<PathBuf> = target.files.iter().map(PathBuf::from).collect();
+            let variant = Variant {
+                schema: MANIFEST_SCHEMA,
+                id: target.id.clone(),
+                family: target.folder.to_lowercase(),
+                variant: VariantTag::Custom,
+                name: guess_quant(&target.folder, &rels).unwrap_or_else(|| target.folder.clone()),
+                engines: vec![],
+                files: files
+                    .iter()
+                    .map(|f| ManifestFile { path: f.path.clone(), role: f.role, size: f.size, sha256: f.sha256.clone(), shared: false })
+                    .collect(),
+            };
+            variant.save(&staging.join(MANIFEST_FILE))?;
+            write_sidecar(&staging, target, &files)?;
+            Ok(())
+        })();
+        if let Err(e) = staged {
+            let _ = fs::remove_dir_all(&staging);
+            cleanup_temp_cas(cas, &temp_manifest, &files);
+            return Err(e);
+        }
+
+        // Hold the old model's maintenance locks from before touching any old file through publication and
+        // the CAS commit. A model that started loading while staging was in progress holds the shared start
+        // lock: refuse now and leave the old model untouched; a start arriving later is refused until commit.
+        let old_locks = match acquire_replacement_locks(&old_plan, model_dir) {
+            Ok(locks) => locks,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&staging);
+                cleanup_temp_cas(cas, &temp_manifest, &files);
+                return Err(e);
+            }
+        };
+        // Stage complete. Back up only the old model's Plinth-owned plain files (never user extras and
+        // never the live settings-lock sidecar); this is reversible until the CAS commit succeeds.
+        if let Err(e) = fs::create_dir(&backup_dir) {
+            let _ = fs::remove_dir_all(&staging);
+            cleanup_temp_cas(cas, &temp_manifest, &files);
+            return Err(Error::io(&backup_dir, e));
+        }
+        let mut backup = OldBackup::new(backup_dir.clone());
+        let backed = backup_old_model(&old_plan, model_dir, &mut backup);
+        if let Err(e) = backed {
+            let rb = backup.restore(model_dir);
+            let _ = fs::remove_dir_all(&staging);
+            cleanup_temp_cas(cas, &temp_manifest, &files);
+            if let Err(rb) = rb {
+                return Err(Error::Internal(format!("{e}; the old model's backup could not be restored ({rb}); backup kept at {}", backup_dir.display())));
+            }
+            return Err(e);
+        }
+
+        // Publish the staged files into the model folder, creating/merging directories and never
+        // overwriting an existing entry. Track every new file/dir so a failure can be rolled back.
+        let mut published = PublishedStage::default();
+        if let Err(e) = publish_stage_tracked(&staging, model_dir, &mut published) {
+            let rb = published.rollback(model_dir)
+                .and_then(|()| backup.restore(model_dir));
+            let _ = fs::remove_dir_all(&staging);
+            cleanup_temp_cas(cas, &temp_manifest, &files);
+            if let Err(rb) = rb {
+                return Err(Error::Internal(format!("{e}; the old model could not be restored cleanly ({rb}); backup kept at {}", backup_dir.display())));
+            }
+            let _ = fs::remove_dir_all(&backup_dir);
+            return Err(e);
+        }
+        let _ = fs::remove_dir(&staging);
+
+        // Commit CAS references: drop old refs, keep new blobs referenced, swap temp id for the real id.
+        // If any step fails, restore the old tree and best-effort restore the complete old CAS reference
+        // mapping before reporting the error. Old blobs are collected only after this commit succeeds.
+        let old_hashes: Vec<String> = old_plan
+            .blobs
+            .iter()
+            .filter_map(|b| b.path.file_name().and_then(|n| n.to_str()).map(str::to_string))
+            .collect();
+        let old_ref_ids = self.removal_ref_ids(model_dir, old_plan.manifest_id.as_deref());
+        // Snapshot every old reference mapping (including blobs shared with other models, which the
+        // removal plan's `blobs` list deliberately excludes because it only deletes exclusive blobs).
+        let old_refs: Vec<(String, Vec<String>)> = old_ref_ids
+            .iter()
+            .map(|id| {
+                let hashes = cas
+                    .index()
+                    .blobs
+                    .iter()
+                    .filter(|(_, e)| e.manifests.contains(id))
+                    .map(|(h, _)| h.clone())
+                    .collect();
+                (id.clone(), hashes)
+            })
+            .collect();
+        let new_hashes = blob_hashes(&files);
+        let mut commit_step = 0usize;
+        let committed = (|| -> Result<()> {
+            for id in &old_ref_ids {
+                cas.remove_manifest(id)?;
+                commit_step += 1;
+                replacement_commit_test_point(commit_step)?;
+            }
+            cas.add_refs(&target.id, new_hashes.iter().map(String::as_str))?;
+            commit_step += 1;
+            replacement_commit_test_point(commit_step)?;
+            if !new_hashes.is_empty() {
+                cas.remove_manifest(&temp_manifest)?;
+                commit_step += 1;
+                replacement_commit_test_point(commit_step)?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = committed {
+            let rb = published.rollback(model_dir)
+                .and_then(|()| backup.restore(model_dir));
+            // Best effort: put the complete old reference mapping back and drop the staged new references.
+            for h in &new_hashes {
+                let _ = cas.remove_refs(&target.id, [h.as_str()]);
+            }
+            let _ = cas.remove_manifest(&temp_manifest);
+            for (id, hashes) in &old_refs {
+                let surviving_old: Vec<&str> = hashes.iter().map(String::as_str).filter(|h| cas.entry(h).is_some()).collect();
+                if !surviving_old.is_empty() {
+                    let _ = cas.add_refs(id, surviving_old);
+                }
+            }
+            let _ = cas.delete_unreferenced(new_hashes.iter().map(String::as_str));
+            if let Err(rb) = rb {
+                return Err(Error::Internal(format!("{e}; the old model could not be restored cleanly ({rb}); backup kept at {}", backup_dir.display())));
+            }
+            let _ = fs::remove_dir_all(&backup_dir);
+            return Err(e);
+        }
+        let _ = fs::remove_dir_all(&backup_dir);
+        // Old blobs are deleted only after the reference swap has committed. A failure here leaves
+        // safe unreferenced blobs for the next GC; it must never roll back an already-committed model.
+        let _ = cas.delete_unreferenced(old_hashes.iter().map(String::as_str));
+        drop(old_locks);
+        // Final paths in the report point at the published folder, and linked files record their digest there.
+        for f in &mut files {
+            if let Some(dest) = f.materialized.take() {
+                let rel = dest.strip_prefix(&staging).unwrap_or(&dest).to_path_buf();
+                let final_dest = model_dir.join(rel);
+                if f.placement == ImportPlacement::Hardlinked {
+                    if let Some(at) = digests::stat(&final_dest) {
+                        let _ = digests::record_at(&self.root, &final_dest, &f.sha256, digests::Origin::Import, at);
+                    }
+                }
+                f.materialized = Some(final_dest);
+            }
+        }
+        forget_folder(&self.root, model_dir);
+        sink.emit(&TaskProgress {
+            task_id,
+            kind: TaskKind::Import,
+            state: TaskState::Done,
+            label: target.id.clone(),
+            bytes_done: total_bytes,
+            bytes_total: total_bytes,
+            rate_bps: 0,
+            eta_secs: None,
+            endpoint: None,
+            message: Some(Coded::new(Code::ImportDone).with("count", files.len())),
+        });
+        let bytes_linked = files.iter().filter(|f| f.placement != ImportPlacement::ReferencedInPlace).map(|f| f.size).sum();
+        let bytes_referenced = files.iter().filter(|f| f.placement == ImportPlacement::ReferencedInPlace).map(|f| f.size).sum();
+        Ok(ImportReport {
+            source: target.dir.clone(),
+            model_dir: model_dir.to_path_buf(),
+            manifest_path: model_dir.join(MANIFEST_FILE),
+            manifest_id: target.id.clone(),
+            bytes_total: total_bytes,
+            bytes_linked,
+            bytes_referenced,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            refreshed: false,
+            files,
+        })
+    }
+
+    /// Refuse a replacement whose target path would collide with anything in the old model folder that is not
+    /// an old manifest-listed plain file. Walks EVERY ancestor component itself (never relies on
+    /// `symlink_metadata(dest)` to report a missing child under an ordinary file), and rejects links, junctions,
+    /// ordinary-file ancestors, directories at a file path, and user files not owned by the old model. Runs
+    /// before anything is staged, backed up or deleted.
+    fn check_replacement_extras(&self, target: &ImportTarget, model_dir: &Path) -> Result<()> {
+        let old = Variant::load(&model_dir.join(MANIFEST_FILE)).ok();
+        let old_paths: BTreeSet<String> = old
+            .as_ref()
+            .map(|m| m.files.iter().map(|f| normalize_rel(&f.path)).collect())
+            .unwrap_or_default();
+        for rel in &target.files {
+            verify_replacement_target_path(model_dir, rel, old_paths.contains(&normalize_rel(rel)))?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn import_files_into(
+        &self,
+        cas: &mut Cas,
+        target: &ImportTarget,
+        dest_dir: &Path,
+        manifest_ref: Option<String>,
+        sink: &dyn ProgressSink,
+        task_id: &str,
+        total_bytes: u64,
+        files: &mut Vec<ImportedFile>,
+    ) -> Result<()> {
+        let mut done_bytes = 0u64;
+        for (i, rel) in target.files.iter().enumerate() {
+            let abs = target.dir.join(rel);
+            let rel_str = rel.clone();
+            let size = fs::metadata(&abs).at(&abs)?.len();
+            let emit = |state: TaskState, done: u64, msg: Option<Coded>| {
+                sink.emit(&TaskProgress {
+                    task_id: task_id.to_string(),
+                    kind: TaskKind::Import,
+                    state,
+                    label: format!("{rel_str} ({}/{})", i + 1, target.files.len()),
+                    bytes_done: done,
+                    bytes_total: total_bytes,
+                    rate_bps: 0,
+                    eta_secs: None,
+                    endpoint: None,
+                    message: msg,
+                });
+            };
+            emit(TaskState::Verifying, done_bytes, Some(Coded::new(Code::ImportHashing).with("file", rel_str.clone())));
+
+            let opts = ImportOptions {
+                copy: CopyPolicy::forbid(),
+                expect_sha256: None,
+                manifest: manifest_ref.clone(),
+            };
+            // the version of the file that is hashed: its size and modification time before the bytes are read
+            let hashed_version = digests::stat(&abs);
+            let file = match cas.import(&abs, &opts) {
+                Ok(o) => {
+                    let dest = dest_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+                    let mat = cas.materialize(&o.hash, &dest, CopyPolicy::forbid())?;
+                    // Plinth has just hashed this file: the digest is recorded for that version of it (and for the link under
+                    // `models/`, which is the same file when it was hardlinked). A file that changed meanwhile records nothing.
+                    if let Some(at) = hashed_version {
+                        let _ = digests::record_at(&self.root, &abs, &o.hash, digests::Origin::Import, at);
+                        if manifest_ref.as_deref() == Some(target.id.as_str()) && o.placement == Placement::Hardlinked {
+                            let _ = digests::record_at(&self.root, &dest, &o.hash, digests::Origin::Import, at);
+                        }
+                    }
+                    ImportedFile {
+                        path: rel_str.clone(),
+                        size: o.size,
+                        sha256: o.hash,
+                        role: guess_role(&rel_str),
+                        placement: match o.placement {
+                            Placement::AlreadyPresent => ImportPlacement::AlreadyInStore,
+                            _ => ImportPlacement::Hardlinked,
+                        },
+                        source_link_count: link_count(&abs),
+                        store_blob: Some(o.blob),
+                        materialized: Some(mat.dest),
+                        note: None,
+                    }
+                }
+                Err(CoreError::LinkFailed { reason, .. }) => {
+                    let (hash, n) = sha256_file(&abs)?;
+                    if let Some(at) = hashed_version {
+                        let _ = digests::record_at(&self.root, &abs, &hash, digests::Origin::Import, at);
+                    }
+                    ImportedFile {
+                        path: rel_str.clone(),
+                        size: n,
+                        sha256: hash,
+                        role: guess_role(&rel_str),
+                        placement: ImportPlacement::ReferencedInPlace,
+                        source_link_count: link_count(&abs),
+                        store_blob: None,
+                        materialized: None,
+                        note: Some(Coded::new(Code::ImportNoHardlink).with("reason", reason)),
+                    }
+                }
+                Err(e) => return Err(e.into()),
+            };
+            done_bytes += size;
+            // The screen says what happened to this file: a file of another volume is not linked, and saying so is the
+            // difference between "still importing" and "nothing happens any more".
+            emit(TaskState::Verifying, done_bytes, file.note.clone());
+            files.push(file);
+        }
+        Ok(())
     }
 
     /// The same model, picked again (issue #145): the picked folder holds exactly the files the manifest records, so
@@ -472,6 +722,369 @@ impl Library {
             files,
         })
     }
+}
+
+/// A private token for one staged replacement and its temporary CAS manifest reference.
+fn replacement_token() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+    format!("{}-{:x}-{:x}", std::process::id(), nanos, NEXT.fetch_add(1, Ordering::Relaxed))
+}
+
+fn normalize_rel(rel: &str) -> String {
+    let s = rel.replace('\\', "/");
+    #[cfg(windows)]
+    {
+        s.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        s
+    }
+}
+
+fn blob_hashes(files: &[ImportedFile]) -> Vec<String> {
+    let mut out: Vec<String> = files
+        .iter()
+        .filter_map(|f| f.store_blob.as_ref())
+        .filter_map(|p| p.file_name().and_then(|n| n.to_str()).map(str::to_string))
+        .collect();
+    out.sort();
+    out.dedup();
+    out
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only one-shot failure point inside the replacement publication after N moved files.
+    static REPLACEMENT_PUBLISH_FAIL_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+    /// Test-only one-shot failure after N replacement CAS commit steps.
+    static REPLACEMENT_COMMIT_FAIL_AFTER: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn fail_replacement_publish_after(files: usize) {
+    REPLACEMENT_PUBLISH_FAIL_AFTER.with(|f| f.set(Some(files)));
+}
+
+#[cfg(test)]
+fn take_replacement_publish_failure(moved: usize) -> bool {
+    REPLACEMENT_PUBLISH_FAIL_AFTER.with(|f| {
+        if f.get() == Some(moved) {
+            f.set(None);
+            true
+        } else {
+            false
+        }
+    })
+}
+
+#[cfg(not(test))]
+fn take_replacement_publish_failure(_moved: usize) -> bool {
+    false
+}
+
+#[cfg(test)]
+fn fail_replacement_commit_after(steps: usize) {
+    REPLACEMENT_COMMIT_FAIL_AFTER.with(|f| f.set(Some(steps)));
+}
+
+#[cfg(test)]
+fn replacement_commit_test_point(step: usize) -> Result<()> {
+    let fail = REPLACEMENT_COMMIT_FAIL_AFTER.with(|f| {
+        if f.get() == Some(step) {
+            f.set(None);
+            true
+        } else {
+            false
+        }
+    });
+    if fail {
+        Err(Error::Internal("injected replacement CAS commit failure".into()))
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(test))]
+fn replacement_commit_test_point(_step: usize) -> Result<()> {
+    Ok(())
+}
+
+/// Verify every existing component of a new model path before touching the old model. A missing component
+/// means the whole rest of the path is absent. Any existing ordinary-file ancestor, link/junction/reparse
+/// point, directory at the file's own path, or user file not listed by the old manifest is refused.
+fn verify_replacement_target_path(model_dir: &Path, rel: &str, owned_by_old: bool) -> Result<()> {
+    let parts: Vec<&str> = rel.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
+    if parts.is_empty() || rel.starts_with('/') || rel.starts_with('\\') || parts.iter().any(|p| *p == "." || *p == ".." || p.contains(':')) {
+        return Err(Error::InvalidRequest(format!("unsafe replacement path {rel:?}")));
+    }
+    let mut cur = model_dir.to_path_buf();
+    for (i, part) in parts.iter().enumerate() {
+        let next = cur.join(part);
+        let last = i + 1 == parts.len();
+        match fs::symlink_metadata(&next) {
+            Ok(meta) => {
+                if crate::path_safe::metadata_is_link(&meta) {
+                    return Err(Error::InvalidRequest(format!(
+                        "{} is a link or junction where the replacement needs an ordinary {}; nothing was changed",
+                        next.display(),
+                        if last { "file" } else { "folder" }
+                    )));
+                }
+                if !last {
+                    if !meta.is_dir() {
+                        return Err(Error::InvalidRequest(format!(
+                            "{} is a file where the replacement needs a folder; nothing was changed. Move that file out of the model folder first.",
+                            next.display()
+                        )));
+                    }
+                } else {
+                    if !meta.is_file() {
+                        return Err(Error::InvalidRequest(format!(
+                            "{} is a folder where the replacement needs a file; nothing was changed.",
+                            next.display()
+                        )));
+                    }
+                    if !owned_by_old {
+                        return Err(Error::InvalidRequest(format!(
+                            "{} holds a file that is not part of the old model and would be overwritten by the replacement; nothing was changed. Move that file out of the model folder first.",
+                            next.display()
+                        )));
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotADirectory => {
+                return Err(Error::InvalidRequest(format!(
+                    "{} has a non-folder ancestor; nothing was changed. Move the conflicting file out of the model folder first.",
+                    next.display()
+                )))
+            }
+            Err(e) => return Err(Error::io(&next, e)),
+        }
+        cur = next;
+    }
+    Ok(())
+}
+
+fn cleanup_temp_cas(cas: &mut Cas, temp_manifest: &str, files: &[ImportedFile]) {
+    let hashes = blob_hashes(files);
+    let _ = cas.remove_manifest(temp_manifest);
+    let _ = cas.delete_unreferenced(hashes.iter().map(String::as_str));
+}
+
+/// Acquire and retain exclusive maintenance locks on every existing old-model path (manifest-listed
+/// files, CAS blobs and referenced-in-place source files). A launch holds shared start locks on these
+/// identities, so this refuses with ModelInUse if any model is loading/running and blocks new starts
+/// until the returned guards are dropped.
+fn acquire_replacement_locks(plan: &super::RemovalPlan, model_dir: &Path) -> Result<Vec<filelock::FileLock>> {
+    let references: Vec<PathBuf> = import_sidecar(model_dir)
+        .map(|side| side.referenced.into_iter().map(|r| r.absolute).collect())
+        .unwrap_or_default();
+    let paths = plan
+        .library_files
+        .iter()
+        .map(|f| &f.path)
+        .chain(plan.blobs.iter().map(|b| &b.path))
+        .chain(references.iter());
+    let mut locks = Vec::new();
+    let mut locked: HashSet<FileIdentity> = HashSet::new();
+    for path in paths {
+        let id = match filelock::identity_of(path) {
+            Ok(id) => id,
+            Err(LockError::Refused(_)) => return Err(Error::ModelInUse(path.display().to_string())),
+            Err(LockError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(LockError::Io { path, source }) => return Err(Error::Io { path, source }),
+        };
+        if locked.contains(&id) {
+            continue;
+        }
+        match filelock::acquire(path, LockKind::Maintenance) {
+            Ok(lock) => {
+                locked.insert(lock.identity());
+                locks.push(lock);
+            }
+            Err(LockError::Refused(_)) => return Err(Error::ModelInUse(path.display().to_string())),
+            Err(LockError::Io { path, source }) => return Err(Error::Io { path, source }),
+        }
+    }
+    Ok(locks)
+}
+
+/// A reversible backup of the old model's Plinth-owned files (never user files or the live lock sidecar).
+struct OldBackup {
+    dir: PathBuf,
+    moved: Vec<(PathBuf, PathBuf)>,
+}
+
+impl OldBackup {
+    fn new(dir: PathBuf) -> Self {
+        Self { dir, moved: Vec::new() }
+    }
+
+    fn restore(&self, model_dir: &Path) -> std::result::Result<(), String> {
+        let mut errors = Vec::new();
+        for (original, backup) in self.moved.iter().rev() {
+            if !backup.exists() {
+                continue;
+            }
+            if let Some(parent) = original.parent() {
+                if let Err(e) = fs::create_dir_all(parent) {
+                    errors.push(format!("{}: {e}", parent.display()));
+                    continue;
+                }
+            }
+            if let Err(e) = fs::rename(backup, original) {
+                errors.push(format!("{}: {e}", original.display()));
+            }
+        }
+        if errors.is_empty() {
+            let _ = fs::remove_dir_all(&self.dir);
+            let _ = model_dir;
+            Ok(())
+        } else {
+            Err(errors.join("; "))
+        }
+    }
+}
+
+fn backup_old_model(plan: &super::RemovalPlan, model_dir: &Path, backup: &mut OldBackup) -> Result<()> {
+    let mut originals = Vec::new();
+    let manifest_files: BTreeSet<String> = Variant::load(&model_dir.join(MANIFEST_FILE))
+        .ok()
+        .map(|m| m.files.iter().map(|f| normalize_rel(&f.path)).collect())
+        .unwrap_or_default();
+    for f in &plan.library_files {
+        let rel = f.path.strip_prefix(model_dir).map_err(|_| {
+            Error::InvalidRequest(format!("{} is outside the model folder; the old model was left untouched", f.path.display()))
+        })?;
+        // A live reusable settings-lock sidecar (not listed by the old manifest) is held by the caller's
+        // FolderSettingsLock and stays in place. A file a person actually imported under that same name
+        // is manifest-owned model data: it must be backed up/replaced like any other old model file.
+        if f.path.file_name().is_some_and(|n| n == "plinth.model.json.lock")
+            && !manifest_files.contains(&normalize_rel(&rel.to_string_lossy()))
+        {
+            continue;
+        }
+        match fs::symlink_metadata(&f.path) {
+            Ok(meta) if meta.file_type().is_file() && !crate::path_safe::metadata_is_link(&meta) => {}
+            Ok(_) => {
+                return Err(Error::InvalidRequest(format!(
+                    "{} is not a plain file; the old model was left untouched",
+                    f.path.display()
+                )))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(Error::io(&f.path, e)),
+        }
+        let bak = backup.dir.join(rel);
+        if let Some(parent) = bak.parent() {
+            fs::create_dir_all(parent).at(parent)?;
+        }
+        if let Err(e) = fs::rename(&f.path, &bak) {
+            return Err(Error::io(&f.path, e));
+        }
+        backup.moved.push((f.path.clone(), bak));
+        originals.push(f.path.clone());
+    }
+    // Remove directories emptied by moving only the old model's own files; never a non-empty user dir.
+    prune_empty_parents(model_dir, &originals);
+    Ok(())
+}
+
+fn prune_empty_parents(model_dir: &Path, files: &[PathBuf]) {
+    let mut dirs: BTreeSet<PathBuf> = BTreeSet::new();
+    for p in files {
+        let mut parent = p.parent();
+        while let Some(dir) = parent {
+            if !dir.starts_with(model_dir) || dir == model_dir {
+                break;
+            }
+            dirs.insert(dir.to_path_buf());
+            parent = dir.parent();
+        }
+    }
+    for dir in dirs.iter().rev() {
+        let _ = fs::remove_dir(dir);
+    }
+}
+
+#[derive(Default)]
+struct PublishedStage {
+    moved_files: Vec<PathBuf>,
+    created_dirs: Vec<PathBuf>,
+}
+
+impl PublishedStage {
+    fn rollback(&self, model_dir: &Path) -> std::result::Result<(), String> {
+        let mut errors = Vec::new();
+        for path in self.moved_files.iter().rev() {
+            match fs::remove_file(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => errors.push(format!("{}: {e}", path.display())),
+            }
+        }
+        for dir in self.created_dirs.iter().rev() {
+            let _ = fs::remove_dir(dir);
+        }
+        if errors.is_empty() { Ok(()) } else { Err(format!("{}: {}", model_dir.display(), errors.join("; "))) }
+    }
+}
+
+/// Publish the staged folder into the existing plain model folder, merging directories and never
+/// overwriting an existing entry. Tracks every file/directory created so the caller can roll back.
+fn publish_stage_tracked(staging: &Path, model_dir: &Path, published: &mut PublishedStage) -> Result<()> {
+    match fs::symlink_metadata(model_dir) {
+        Ok(m) if m.is_dir() && !crate::path_safe::metadata_is_link(&m) => {}
+        Ok(_) => return Err(Error::InvalidRequest(format!("{} is not a plain folder for the imported model", model_dir.display()))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir(model_dir).at(model_dir)?;
+            published.created_dirs.push(model_dir.to_path_buf());
+        }
+        Err(e) => return Err(Error::io(model_dir, e)),
+    }
+    move_stage_entries_tracked(staging, model_dir, published)?;
+    Ok(())
+}
+
+fn move_stage_entries_tracked(from: &Path, to: &Path, published: &mut PublishedStage) -> Result<()> {
+    if take_replacement_publish_failure(published.moved_files.len()) {
+        return Err(Error::Internal("test: replacement publication interrupted".into()));
+    }
+    for e in fs::read_dir(from).at(from)? {
+        let e = e.at(from)?;
+        let src = e.path();
+        let dest = to.join(e.file_name());
+        let ft = e.file_type().at(&src)?;
+        if ft.is_symlink() || (!ft.is_file() && !ft.is_dir()) {
+            return Err(Error::InvalidRequest(format!("{} is a link or special file and cannot be published", src.display())));
+        }
+        if ft.is_dir() {
+            match fs::symlink_metadata(&dest) {
+                Ok(m) if m.is_dir() && !crate::path_safe::metadata_is_link(&m) => {}
+                Ok(_) => return Err(Error::InvalidRequest(format!("{} already exists and is not a plain folder", dest.display()))),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    fs::create_dir(&dest).at(&dest)?;
+                    published.created_dirs.push(dest.clone());
+                }
+                Err(e) => return Err(Error::io(&dest, e)),
+            }
+            move_stage_entries_tracked(&src, &dest, published)?;
+        } else {
+            if fs::symlink_metadata(&dest).is_ok() {
+                return Err(Error::InvalidRequest(format!("{} already exists; nothing was overwritten", dest.display())));
+            }
+            fs::rename(&src, &dest).at(&dest)?;
+            published.moved_files.push(dest);
+            if take_replacement_publish_failure(published.moved_files.len()) {
+                return Err(Error::Internal("test: replacement publication interrupted".into()));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// How one file of a refreshed import is held: the link the earlier import made (its bytes are the blob of the hash the
@@ -2987,6 +3600,305 @@ mod tests {
         // and the new model's own bytes are in the store, referenced by it
         let new_hash = &rep.files[0].sha256;
         assert!(lib.store_dir().join("sha256").join(&new_hash[..2]).join(new_hash).is_file());
+    }
+
+    /// A replacement that fails after the preview (here a source file disappears while the new folder
+    /// is being imported) must leave the old model complete and usable. The old code removed the old
+    /// model before reading the new files, so the disappearance left nothing in the library.
+    #[test]
+    fn a_replacement_whose_source_disappears_keeps_the_old_model_complete() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let old_src = d.path().join("old/Model");
+        write(&old_src.join("old-Q4_K_M.gguf"), b"old model bytes");
+        let first = lib.import_folder(&old_src, &crate::progress::NullSink).unwrap();
+        let old_manifest = fs::read(first.model_dir.join(MANIFEST_FILE)).unwrap();
+        let old_sidecar = fs::read(first.model_dir.join(IMPORT_SIDECAR)).unwrap();
+        let old_link = first.model_dir.join("old-Q4_K_M.gguf");
+        assert!(old_link.is_file());
+        let old_blob = first.files[0].store_blob.clone().unwrap();
+        assert!(old_blob.is_file());
+
+        let new_src = d.path().join("new/Model");
+        write(&new_src.join("new1-Q4_K_M.gguf"), b"new one");
+        let second = new_src.join("new2-Q4_K_M.gguf");
+        write(&second, b"new two");
+        let sink = crate::progress::FnSink(move |p: &crate::progress::TaskProgress| {
+            if p.state == crate::progress::TaskState::Verifying && p.label.contains("new2") {
+                let _ = fs::remove_file(&second);
+            }
+        });
+        let err = lib.import_folder_replacing(&new_src, &sink).unwrap_err();
+        assert!(err.to_string().contains("new2"), "the failure names the missing source: {err}");
+        assert_eq!(fs::read(first.model_dir.join(MANIFEST_FILE)).unwrap(), old_manifest, "the old manifest is untouched");
+        assert_eq!(fs::read(first.model_dir.join(IMPORT_SIDECAR)).unwrap(), old_sidecar, "the old sidecar is untouched");
+        assert!(old_link.is_file(), "the old model links are still there");
+        assert!(old_blob.is_file(), "the old model's blob is still there");
+        assert_eq!(fs::read(&old_link).unwrap(), b"old model bytes");
+        let rows = lib.import_scan(&old_src).unwrap();
+        assert_eq!(rows.candidates.len(), 1);
+        // No half-made staging folder survives the failed attempt.
+        let repo = first.model_dir.parent().unwrap();
+        assert!(!fs::read_dir(repo).unwrap().any(|e| e.ok().is_some_and(|e| e.file_name().to_string_lossy().starts_with(".plinth-import-"))));
+    }
+
+    /// A replacement keeps a file the person placed in the old model folder, and never overwrites it.
+    #[test]
+    fn a_replacement_keeps_a_user_file_in_the_old_folder() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let sink = crate::progress::NullSink;
+        let old_src = d.path().join("old/Model");
+        write(&old_src.join("old-Q4_K_M.gguf"), b"old model bytes");
+        let first = lib.import_folder(&old_src, &sink).unwrap();
+        fs::write(first.model_dir.join("notes.txt"), b"my notes").unwrap();
+        let new_src = d.path().join("new/Model");
+        write(&new_src.join("new-Q8_0.gguf"), b"new model bytes");
+        let rep = lib.import_folder_replacing(&new_src, &sink).unwrap();
+        assert!(rep.model_dir.join("new-Q8_0.gguf").is_file());
+        assert!(!rep.model_dir.join("old-Q4_K_M.gguf").exists());
+        assert_eq!(fs::read(rep.model_dir.join("notes.txt")).unwrap(), b"my notes", "the user's file in the folder is never deleted");
+    }
+
+    /// A replacement refuses to overwrite a user file whose name the new model also uses; the old
+    /// model stays intact and nothing is changed.
+    #[test]
+    fn a_replacement_refuses_to_overwrite_a_user_file_with_a_new_model_file_name() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let sink = crate::progress::NullSink;
+        let old_src = d.path().join("old/Model");
+        write(&old_src.join("old-Q4_K_M.gguf"), b"old model bytes");
+        let first = lib.import_folder(&old_src, &sink).unwrap();
+        fs::write(first.model_dir.join("new-Q8_0.gguf"), b"the person's own file").unwrap();
+        let new_src = d.path().join("new/Model");
+        write(&new_src.join("new-Q8_0.gguf"), b"new model bytes");
+        let err = lib.import_folder_replacing(&new_src, &sink).unwrap_err();
+        assert!(matches!(err, Error::InvalidRequest(_)), "{err}");
+        assert_eq!(fs::read(first.model_dir.join("new-Q8_0.gguf")).unwrap(), b"the person's own file");
+        assert!(first.model_dir.join("old-Q4_K_M.gguf").is_file(), "the old model was not removed");
+        assert!(first.model_dir.join(MANIFEST_FILE).is_file());
+    }
+
+    /// A user's ordinary file named like an ancestor component of a new model path (`sub` while
+    /// the new model has `sub/tokenizer.json`) must be detected before anything old is touched. The
+    /// old code called `symlink_metadata(model_dir/sub/tokenizer.json)`, got NotADirectory, treated
+    /// it as absent and later failed after deleting the old record.
+    #[test]
+    fn a_replacement_refuses_a_user_file_ancestor_and_keeps_the_old_model_usable() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let sink = crate::progress::NullSink;
+        let old_src = d.path().join("old/Model");
+        write(&old_src.join("old-Q4_K_M.gguf"), b"old model bytes");
+        let first = lib.import_folder(&old_src, &sink).unwrap();
+        write(&first.model_dir.join("sub"), b"my plain file named sub");
+        let before = tree_snapshot(&first.model_dir);
+        let manifest_before = fs::read(first.model_dir.join(MANIFEST_FILE)).unwrap();
+        let side_before = fs::read(first.model_dir.join(IMPORT_SIDECAR)).unwrap();
+
+        let new_src = d.path().join("new/Model");
+        write(&new_src.join("new-Q4_K_M.gguf"), b"new model bytes");
+        write(&new_src.join("sub").join("tokenizer.json"), b"{}");
+        // Make sure the scanner really lists the nested file that triggers the ancestor check.
+        assert!(lib.import_scan(&new_src).unwrap().candidates[0].files.iter().any(|f| f == "sub/tokenizer.json"));
+
+        let err = lib.import_folder_replacing(&new_src, &sink).unwrap_err();
+        assert!(matches!(err, Error::InvalidRequest(_)), "{err}");
+        assert!(err.to_string().contains("file where the replacement needs a folder"), "{err}");
+        assert_eq!(tree_snapshot(&first.model_dir), before, "old files and the user's `sub` file are byte-for-byte unchanged");
+        assert_eq!(fs::read(first.model_dir.join(MANIFEST_FILE)).unwrap(), manifest_before);
+        assert_eq!(fs::read(first.model_dir.join(IMPORT_SIDECAR)).unwrap(), side_before);
+        assert_eq!(fs::read(first.model_dir.join("sub")).unwrap(), b"my plain file named sub");
+        assert_eq!(fs::read(first.model_dir.join("old-Q4_K_M.gguf")).unwrap(), b"old model bytes");
+        // It is still a valid usable model row after the refused replacement.
+        let plan = lib.model_removal("local/Model@imported", false).unwrap();
+        assert!(plan.library_files.iter().any(|f| f.path.ends_with("old-Q4_K_M.gguf")));
+        let repo = first.model_dir.parent().unwrap();
+        assert!(!fs::read_dir(repo).unwrap().any(|e| e.ok().is_some_and(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            n.starts_with(".plinth-import-") || n.starts_with(".plinth-import-backup-")
+        })), "no stage or backup is left after the refusal");
+    }
+
+    #[test]
+    fn a_replacement_refuses_a_deeper_ordinary_file_ancestor_before_any_change() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let sink = crate::progress::NullSink;
+        let old_src = d.path().join("old/Model");
+        write(&old_src.join("old-Q4_K_M.gguf"), b"old bytes");
+        let first = lib.import_folder(&old_src, &sink).unwrap();
+        write(&first.model_dir.join("a"), b"file at first level");
+        let before = tree_snapshot(&first.model_dir);
+        let new_src = d.path().join("new/Model");
+        write(&new_src.join("new-Q4_K_M.gguf"), b"new bytes");
+        write(&new_src.join("a").join("b").join("c").join("tokenizer.json"), b"{}");
+        assert!(lib.import_scan(&new_src).unwrap().candidates[0].files.iter().any(|f| f == "a/b/c/tokenizer.json"));
+        let err = lib.import_folder_replacing(&new_src, &sink).unwrap_err();
+        assert!(matches!(err, Error::InvalidRequest(_)), "{err}");
+        assert!(err.to_string().contains("file where the replacement needs a folder"), "{err}");
+        assert_eq!(tree_snapshot(&first.model_dir), before);
+    }
+
+    /// A publication interruption after the old record was backed up and even after some new files
+    /// were moved must restore the old manifest, links and the user's own files, leaving it usable.
+    #[test]
+    fn a_replacement_publication_failure_restores_the_old_model_and_user_files() {
+        for (fail_after, label) in [(0usize, "before any file"), (1usize, "after one file")] {
+            let d = tempfile::tempdir().unwrap();
+            let lib = Library::open(d.path().join("library")).unwrap();
+            let sink = crate::progress::NullSink;
+            let old_src = d.path().join("old/Model");
+            write(&old_src.join("old-Q4_K_M.gguf"), b"old bytes");
+            let first = lib.import_folder(&old_src, &sink).unwrap();
+            write(&first.model_dir.join("notes.txt"), b"my notes");
+            write(&first.model_dir.join("subdir").join("keep.bin"), b"my subdir file");
+            let before = tree_snapshot(&first.model_dir);
+            let new_src = d.path().join("new/Model");
+            write(&new_src.join("new1-Q4_K_M.gguf"), b"new one");
+            write(&new_src.join("new2-Q8_0.gguf"), b"new two");
+            super::fail_replacement_publish_after(fail_after);
+            let err = lib.import_folder_replacing(&new_src, &sink).unwrap_err();
+            assert!(matches!(err, Error::Internal(_)), "{label}: {err}");
+            assert_eq!(tree_snapshot(&first.model_dir), before, "{label}: old model and user files are restored exactly");
+            let repo = first.model_dir.parent().unwrap();
+            assert!(!fs::read_dir(repo).unwrap().any(|e| e.ok().is_some_and(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                n.starts_with(".plinth-import-") || n.starts_with(".plinth-import-backup-")
+            })), "{label}: no stage/backup left");
+            // The old model is usable after the failed replacement, and a retry now succeeds.
+            let plan = lib.model_removal("local/Model@imported", false).unwrap();
+            assert!(plan.library_files.iter().any(|f| f.path.ends_with("old-Q4_K_M.gguf")), "{label}");
+            let rep = lib.import_folder_replacing(&new_src, &sink).unwrap();
+            assert!(rep.model_dir.join("new1-Q4_K_M.gguf").is_file(), "{label}");
+            assert_eq!(fs::read(rep.model_dir.join("notes.txt")).unwrap(), b"my notes", "{label}");
+            assert_eq!(fs::read(rep.model_dir.join("subdir").join("keep.bin")).unwrap(), b"my subdir file", "{label}");
+        }
+    }
+
+    /// A model that starts loading while replacement is staged (or is already running) holds the shared
+    /// start lock on its file identity; replacement must refuse and leave the old model intact, and clean
+    /// its staged/CAS temporary state.
+    #[test]
+    fn a_replacement_refuses_while_the_old_model_holds_a_start_lock() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let sink = crate::progress::NullSink;
+        let old_src = d.path().join("old/Model");
+        write(&old_src.join("old-Q4_K_M.gguf"), b"old bytes");
+        let first = lib.import_folder(&old_src, &sink).unwrap();
+        let before = tree_snapshot(&first.model_dir);
+        let old_link = first.model_dir.join("old-Q4_K_M.gguf");
+        let running = crate::filelock::start_lock(&old_link).unwrap();
+        let new_src = d.path().join("new/Model");
+        write(&new_src.join("new-Q4_K_M.gguf"), b"new bytes");
+        let err = lib.import_folder_replacing(&new_src, &sink).unwrap_err();
+        assert!(matches!(err, Error::ModelInUse(_)), "{err}");
+        assert_eq!(tree_snapshot(&first.model_dir), before, "old model and its files are untouched while a start holds it");
+        let repo = first.model_dir.parent().unwrap();
+        assert!(!fs::read_dir(repo).unwrap().any(|e| e.ok().is_some_and(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            n.starts_with(".plinth-import-") || n.starts_with(".plinth-import-backup-")
+        })), "the staged folder and temporary CAS references are cleaned after refusal");
+        drop(running);
+        let rep = lib.import_folder_replacing(&new_src, &sink).unwrap();
+        assert!(rep.model_dir.join("new-Q4_K_M.gguf").is_file());
+        assert!(!rep.model_dir.join("old-Q4_K_M.gguf").exists());
+    }
+
+    /// A CAS commit failure after old manifest refs were removed must restore the complete old
+    /// manifest-to-blob mapping, including blobs shared with another model (which removal_plan's
+    /// exclusive blob list omits), so a later deletion of the other model cannot collect them.
+    #[test]
+    fn a_replacement_commit_failure_restores_references_to_shared_blobs() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let sink = crate::progress::NullSink;
+        let shared = b"same weights shared by two models";
+        let old_src = d.path().join("old/Shared");
+        write(&old_src.join("weights.gguf"), shared);
+        let first = lib.import_folder(&old_src, &sink).unwrap();
+        let other_src = d.path().join("other/Other");
+        write(&other_src.join("weights.gguf"), shared);
+        let other = lib.import_folder(&other_src, &sink).unwrap();
+        let shared_hash = sha256_bytes(shared);
+        {
+            let cas = lib.open_cas().unwrap();
+            let entry = cas.entry(&shared_hash).expect("shared blob is indexed");
+            assert!(entry.manifests.contains(&first.manifest_id), "{:?}", entry.manifests);
+            assert!(entry.manifests.contains(&other.manifest_id), "{:?}", entry.manifests);
+        }
+        let old_manifest = Variant::load(&first.model_dir.join(MANIFEST_FILE)).unwrap();
+        let old_id = old_manifest.id.clone();
+        let before = tree_snapshot(&first.model_dir);
+        // Fail after all old removes and add_refs but before delete_unreferenced, so every old ref
+        // must be restored (including the shared blob's reference).
+        let old_ref_ids = lib.removal_ref_ids(&first.model_dir, Some(&old_id));
+        super::fail_replacement_commit_after(old_ref_ids.len() + 2);
+        let new_src = d.path().join("new/Shared");
+        write(&new_src.join("weights.gguf"), b"replacement bytes");
+        let err = lib.import_folder_replacing(&new_src, &sink).unwrap_err();
+        assert!(err.to_string().contains("injected replacement CAS commit failure"), "{err}");
+        assert_eq!(tree_snapshot(&first.model_dir), before, "old model files and manifest are restored");
+        {
+            let cas = lib.open_cas().unwrap();
+            let entry = cas.entry(&shared_hash).expect("shared blob stays indexed");
+            assert!(entry.manifests.contains(&old_id), "old model's shared-blob reference is restored: {:?}", entry.manifests);
+            assert!(entry.manifests.contains(&other.manifest_id), "{:?}", entry.manifests);
+        }
+        let repo = first.model_dir.parent().unwrap();
+        assert!(!fs::read_dir(repo).unwrap().any(|e| e.ok().is_some_and(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            n.starts_with(".plinth-import-") || n.starts_with(".plinth-import-backup-")
+        })));
+        let rep = lib.import_folder_replacing(&new_src, &sink).unwrap();
+        assert_eq!(rep.manifest_id, old_id);
+        assert!(rep.model_dir.join("weights.gguf").is_file());
+    }
+
+    /// A manifest-owned file named like the live settings lock is real model data, not the reusable
+    /// lock sidecar: replacement must back it up and publish the new model's version of that file.
+    #[test]
+    fn a_replacement_can_replace_a_manifest_owned_file_named_like_the_settings_lock() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let sink = crate::progress::NullSink;
+        let old_src = d.path().join("old/LockNamed");
+        write(&old_src.join("weights.gguf"), b"old weights");
+        write(&old_src.join("plinth.model.json.lock"), b"old user lock-named bytes");
+        let first = lib.import_folder(&old_src, &sink).unwrap();
+        assert_eq!(fs::read(first.model_dir.join("plinth.model.json.lock")).unwrap(), b"old user lock-named bytes");
+        let new_src = d.path().join("new/LockNamed");
+        write(&new_src.join("weights.gguf"), b"new weights");
+        write(&new_src.join("plinth.model.json.lock"), b"new lock-named model bytes");
+        let rep = lib.import_folder_replacing(&new_src, &sink).unwrap();
+        assert_eq!(fs::read(rep.model_dir.join("weights.gguf")).unwrap(), b"new weights");
+        assert_eq!(fs::read(rep.model_dir.join("plinth.model.json.lock")).unwrap(), b"new lock-named model bytes");
+        let repo = rep.model_dir.parent().unwrap();
+        assert!(!fs::read_dir(repo).unwrap().any(|e| e.ok().is_some_and(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            n.starts_with(".plinth-import-") || n.starts_with(".plinth-import-backup-")
+        })));
+    }
+
+    fn tree_snapshot(root: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+        fn walk(root: &Path, dir: &Path, out: &mut std::collections::BTreeMap<String, Vec<u8>>) {
+            for e in fs::read_dir(dir).unwrap() {
+                let e = e.unwrap();
+                let p = e.path();
+                let meta = fs::symlink_metadata(&p).unwrap();
+                if meta.is_dir() {
+                    walk(root, &p, out);
+                } else {
+                    let rel = p.strip_prefix(root).unwrap().to_string_lossy().replace('\\', "/");
+                    out.insert(rel, fs::read(&p).unwrap());
+                }
+            }
+        }
+        let mut out = std::collections::BTreeMap::new();
+        walk(root, root, &mut out);
+        out
     }
 
     /// The same conflict for a model imported by an older Plinth: its message says the source folder was not recorded,
