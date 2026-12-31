@@ -8,7 +8,7 @@ import { t, ta, raw, msgText, fmtDateTime, hasKey } from '../i18n.js';
 import { liveStats, formatFigure, captionText } from '../live/protocol.js';
 import * as session from '../live/call.js';
 import { syncAgentCards, runHtml, elapsedText, paintAgentSettings, stateText, actionText as agentActionText, TERMINAL } from '../live/agentview.js';
-import { settingsBody, statusHtml, inUseHtml } from '../live/settings.js';
+import { settingsBody, statusHtml, inUseHtml, setTier, contextWarnKey } from '../live/settings.js';
 import { infoButton, toggleInfo, watchInfos } from '../live/info.js';
 
 const { call } = session;
@@ -860,6 +860,12 @@ async function refreshDevices(root) {
 function collectParams(root) {
   if (!view?.paramsDirty) return {};
   const params = {};
+  // a length typed in is passed as it is (a warning, never a limit); empty keeps the default
+  const ctxField = $('#live-p-context', root);
+  if (ctxField && ctxField.value !== '') {
+    const c = Number(ctxField.value);
+    if (Number.isFinite(c)) params.context = Math.min(4194304, Math.max(1024, Math.trunc(c)));
+  }
   if (call.statusInfo?.engine?.kind === 'hybrid') {
     const maxVram = Number($('#live-p-max-vram', root)?.value);
     if (Number.isFinite(maxVram) && maxVram > 0) params.max_vram_mib = Math.max(2400, Math.trunc(maxVram));
@@ -1009,7 +1015,7 @@ const ACTIONS = {
     b.setAttribute('aria-expanded', body.hidden ? 'false' : 'true');
     b.classList.toggle('is-open', !body.hidden);
   },
-  'live-model-download': () => { void agentAction(() => session.downloadModel()); },
+  'live-model-download': () => { void agentAction(() => session.downloadModel($('#live-model-tier', el())?.value || '')); },
   'live-model-cancel': (b) => { void agentAction(() => session.cancelModelDownload(b.dataset.id)); },
   'live-pick-engine': () => { void pickPath('engine'); },
   'live-pick-model': () => { void pickPath('model'); },
@@ -1088,6 +1094,14 @@ export async function restore() {
 export function onInput(e) {
   const root = el();
   if (!root || !view || !root.contains(e.target)) return;
+  if (e.target.id === 'live-p-context') {
+    const warn = $('#live-context-warn', root);
+    const key = contextWarnKey(Number(e.target.value));
+    if (warn) {
+      warn.hidden = !key;
+      warn.innerHTML = key ? `${ico('warning', true)}<span>${esc(t(key))}</span>` : '';
+    }
+  }
   if (e.target.matches('[data-live-agent-access]')) {
     const box = e.target;
     void session.setAgentAccess(box.checked ? 'full' : 'ask').catch((err) => {
@@ -1105,6 +1119,11 @@ export function onInput(e) {
 
 export function onChange(e) {
   const root = el();
+  if (root && view && e.target?.id === 'live-model-tier') {
+    setTier(e.target.value);
+    refresh(root);
+    $('#live-model-tier', root)?.focus();
+  }
   if (root && view && root.contains(e.target) && e.target.id === 'live-mic') session.setMic(e.target.value);
   onInput(e);
 }

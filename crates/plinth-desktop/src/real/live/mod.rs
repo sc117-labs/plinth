@@ -147,6 +147,7 @@ pub async fn status(app: &Arc<App>) -> Value {
             "model": engine_model,
         },
         "model": model_status,
+        "model_tiers": engine::tiers_json(&hw),
         "session": session_info,
         "defaults": defaults,
         "confirm_generation": tools::confirm_generation(app),

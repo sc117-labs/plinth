@@ -4835,5 +4835,15 @@
   "live.entry_text.agent_failed": "{agent} did not finish the task",
   "live.entry_text.agent_stopped": "{agent}'s task was stopped",
   "live.engine_in_use": "Engine in use: ",
-  "live.model_file_in_use": "Model file in use: "
+  "live.model_file_in_use": "Model file in use: ",
+  "live.model_tier": "Model version",
+  "live.tier_default": "default",
+  "live.tier_low_memory": "low memory",
+  "live.tier_may_not_fit": "About {size}; this PC may not have enough memory, but you can still download it",
+  "live.model_download_size": "Download {size}",
+  "live.context_length": "Context length",
+  "live.context_info": "The default is 32768; make it larger or smaller as you need",
+  "live.context_info_never": "It only warns, it never blocks",
+  "live.context_warn_more_memory": "A longer context takes more memory; lower it if it does not fit",
+  "live.context_warn_beyond": "Longer than the model was trained for (262144); quality may drop"
 }

@@ -50,12 +50,31 @@ pub async fn plan_live_model(app: &Arc<App>) -> Result<LiveModelPlan, String> {
 
 /// The one-click download: the FIT model file and every component file from the FIT repository. The source (Hugging Face or its
 /// mirror / ModelScope) is chosen by the same probe as every other download, so it works where Hugging Face is not reachable.
-pub async fn plan_fit_model(app: &Arc<App>) -> Result<LiveModelPlan, String> {
-    let mut wanted: Vec<&str> = vec![FIT_MODEL_FILE];
-    wanted.extend(MODEL_COMPONENTS.iter().copied());
-    let mut plan = plan_repo(app, FIT_MODEL_REPO, &wanted, FIT_MODEL_FILE).await?;
+pub async fn plan_fit_model(app: &Arc<App>, tier: Option<&str>) -> Result<LiveModelPlan, String> {
+    // the default tier (Q4_K_S) unless one of the published tiers is named
+    let file = match tier.map(str::trim).filter(|t| !t.is_empty()) {
+        None => FIT_MODEL_FILE,
+        Some(id) => super::engine::fit_tier(id).map(|t| t.file).ok_or_else(|| format!("unknown model tier {id}"))?,
+    };
+    let (rep, _) = super::super::hubmap::probe_cached_source(app, FIT_MODEL_REPO, "main", None).await?;
+    let listed: Vec<String> = rep.repo_files.iter().map(|f| f.path.clone()).collect();
+    if !listed.iter().any(|p| p == file) {
+        return Err(format!("{file} is not published in {FIT_MODEL_REPO} yet"));
+    }
+    let mut wanted: Vec<&str> = vec![file];
+    wanted.extend(companion_set(&listed, super::engine::COMPANIONS_Q8, MODEL_COMPONENTS));
+    let mut plan = plan_repo(app, FIT_MODEL_REPO, &wanted, file).await?;
     plan.record_key = Some("live-model-fit".to_string());
     Ok(plan)
+}
+
+/// The companion files to download: the Q8_0 set when it is filled in and all of it is in the repository, otherwise the F16 set.
+pub fn companion_set<'a>(listed: &[String], q8: &'a [&'a str], f16: &'a [&'a str]) -> Vec<&'a str> {
+    if !q8.is_empty() && q8.iter().all(|f| listed.iter().any(|l| l == f)) {
+        q8.to_vec()
+    } else {
+        f16.to_vec()
+    }
 }
 
 async fn plan_repo(app: &Arc<App>, repo: &str, wanted_files: &[&str], main_file: &str) -> Result<LiveModelPlan, String> {
@@ -87,7 +106,7 @@ pub fn model_present(dir: &std::path::Path) -> bool {
 }
 
 pub fn model_present_with(dir: &std::path::Path, main_file: &str) -> bool {
-    dir.join(main_file).is_file() && super::engine::MODEL_COMPONENTS.iter().all(|rel| dir.join(rel).is_file())
+    dir.join(main_file).is_file() && super::engine::missing_components(dir).is_empty()
 }
 
 /// Runs the existing resumable downloader for all files of the plan, with pause/cancel controls and

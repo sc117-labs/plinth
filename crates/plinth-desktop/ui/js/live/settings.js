@@ -42,6 +42,27 @@ export function inUseHtml(status, running) {
     <p class="live-row-line">${ico('download', true)}<span>${esc(t('live.model_file_in_use'))}<strong id="live-model-in-use">${esc(file ? `${file}${kindText ? ' · ' + kindText : ''}` : t('live.model_missing'))}</strong></span></p>`;
 }
 
+/** The version picked in the picker; empty means the default one. */
+let chosenTier = '';
+export function setTier(id) { chosenTier = String(id || ''); }
+
+function sizeLabel(tier) {
+  return (tier.exact ? '' : '~') + bytesText(tier.bytes);
+}
+
+/** The short picker: one line per published version with its size; a version that may not fit says so but is never refused. */
+function tierPickerHtml(status) {
+  const tiers = Array.isArray(status?.model_tiers) ? status.model_tiers : [];
+  if (!tiers.length) return { picker: '', chosen: null };
+  const chosen = tiers.find((x) => x.id === chosenTier) || tiers.find((x) => x.default) || tiers[0];
+  const options = tiers.map((x) => {
+    const tag = x.default ? t('live.tier_default') : x.low_memory ? t('live.tier_low_memory') : '';
+    return `<option value="${esc(x.id)}"${x.id === chosen.id ? ' selected' : ''}>${esc(`${x.id} · ${sizeLabel(x)}${tag ? ` (${tag})` : ''}`)}</option>`;
+  }).join('');
+  const warn = chosen.fits === false ? `<p class="live-row-line" role="status">${ico('warning', true)}<span>${esc(t('live.tier_may_not_fit', { size: sizeLabel(chosen) }))}</span></p>` : '';
+  return { picker: `<select class="input live-tier" id="live-model-tier" aria-label="${ta('live.model_tier')}">${options}</select>${warn}`, chosen };
+}
+
 function chip(kind, text) {
   return `<span class="chip sm live-chip" data-kind="${esc(kind)}">${esc(text)}</span>`;
 }
@@ -78,6 +99,7 @@ export function statusHtml(status, dl) {
   const model = status?.model || {};
   const running = dl?.state === 'running';
   const modelFile = modelFileOf(model.model_file || model.file);
+  const tierPicker = tierPickerHtml(status);
   const engineRow = comp.installed
     ? `<li class="live-status-row" data-row="engine"><div class="live-row-head">${ico('engine-llama', true)}<span class="t-item">${esc(t('live.row_engine'))}</span>${chip('ok', t('live.row_ready'))}</div></li>`
     : `<li class="live-status-row" data-row="engine">
@@ -95,8 +117,8 @@ export function statusHtml(status, dl) {
   ])}</div>`;
   const modelBody = model.installed
     ? (modelFile ? `<p class="live-row-line mono">${esc(modelFile)}</p>` : '')
-    : `${modelDownloadHtml(dl)}${running ? '' : `<div class="live-row-actions">
-        <button type="button" class="btn btn-primary sm" data-action="live-model-download">${ico('download', true)}<span>${esc(t('live.model_download'))}</span></button>
+    : `${modelDownloadHtml(dl)}${running ? '' : `${tierPicker.picker}<div class="live-row-actions">
+        <button type="button" class="btn btn-primary sm" data-action="live-model-download">${ico('download', true)}<span>${esc(tierPicker.chosen ? t('live.model_download_size', { size: sizeLabel(tierPicker.chosen) }) : t('live.model_download'))}</span></button>
         <button type="button" class="btn btn-outline sm" data-action="live-pick-model">${ico('folder', true)}<span>${esc(t('live.choose_folder'))}</span></button>
       </div>`}`;
   return `<ul class="live-status-list">${engineRow}<li class="live-status-row" data-row="model">${modelHead}${modelBody}</li></ul>`;
@@ -112,6 +134,14 @@ function pathField(id, labelKey, value, pickAction, infoPoints) {
   </div>`;
 }
 
+/** The warning key for a context length (the same thresholds as the backend); a warning only, nothing is refused. */
+export function contextWarnKey(n) {
+  if (!Number.isFinite(n) || n <= 0) return '';
+  if (n > 262144) return 'live.context_warn_beyond';
+  if (n >= 98304) return 'live.context_warn_more_memory';
+  return '';
+}
+
 export function paramsInputs(status) {
   const d = status.defaults || {};
   const hybrid = status.engine?.kind === 'hybrid';
@@ -123,10 +153,12 @@ export function paramsInputs(status) {
           <button type="button" class="btn btn-outline sm" data-action="live-params-reset">${ico('reset', true)}<span>${esc(t('live.params_reset'))}</span></button>
           <span class="t-meta" id="live-params-note">${esc(t('live.defaults_hint'))}</span>
         </div>`;
+  const context = `${num('live-p-context', 'context', 'live.context_length', d.context ?? 32768, 1024, 4194304)}<p class="live-row-line" id="live-context-warn" role="status" hidden></p>`;
   if (hybrid) {
     return `<div class="live-params">
         ${num('live-p-max-vram', 'max_vram_mib', 'live.max_vram_mib', '', 2400, 131072, ` placeholder="${ta('live.max_vram_auto')}"`)}
         ${num('live-p-ram-experts', 'ram_experts_mib', 'live.ram_experts_mib', d.ram_experts_mib ?? 4096, 0, 131072)}
+        ${context}
         ${reset}
       </div>`;
   }
@@ -140,6 +172,7 @@ export function paramsInputs(status) {
         ${num('live-p-ncmoe', 'n_cpu_moe', 'live.n_cpu_moe', d.n_cpu_moe ?? 26, 0, 128)}
         ${num('live-p-ngl', 'ngl', 'live.ngl', d.ngl ?? 99, 0, 999)}
         ${num('live-p-threads', 'threads', 'live.threads', d.threads ?? 8, 1, 256)}
+        ${context}
         <label class="live-check" for="live-p-nommap">
           <input id="live-p-nommap" type="checkbox" data-live-param="no_mmap"${d.no_mmap ? ' checked' : ''}>
           <span>${esc(t('live.no_mmap'))}</span>
@@ -167,6 +200,8 @@ function advancedBody(status) {
     <div class="live-label-row"><h3 class="t-item">${esc(t('live.params_title'))}</h3>${infoButton([
       { icon: 'tuning', text: t(engineKind === 'hybrid' ? 'live.params_info_hybrid' : 'live.params_info') },
       { icon: 'reset', text: t('live.params_info_reset') },
+      { icon: 'gauge', text: t('live.context_info') },
+      { icon: 'warning', text: t('live.context_info_never') },
     ])}</div>
     ${gpu ? `<p class="live-row-line">${ico('gpu', true)}<span>${esc(gpu)}</span></p>` : ''}
     ${paramsInputs(status)}

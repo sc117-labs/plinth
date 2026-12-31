@@ -1167,3 +1167,104 @@ async fn settings_name_gpu0_for_the_hybrid_engine_and_the_roomiest_card_for_llam
     assert_eq!(hybrid["defaults"]["gpu"]["index"], 0, "the hybrid engine runs on GPU0 only, so Settings names GPU0");
     assert_eq!(hybrid["defaults"]["gpu"]["name"], "GPU zero");
 }
+#[test]
+fn every_fit_tier_and_any_other_model_file_is_recognised() {
+    let d = tempfile::tempdir().unwrap();
+    let put = |dir: &Path, name: &str, bytes: usize| {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join(name), vec![0u8; bytes]).unwrap();
+        dir.join(name)
+    };
+    // every published tier is a FIT file, the legacy name too; the official file is not
+    for tier in FIT_TIERS {
+        assert!(is_fit_file_name(tier.file), "{}", tier.file);
+    }
+    assert!(is_fit_file_name("FIT-Q4-Min.gguf") && is_fit_file_name("MiniCPM-o-5_5-FIT-Q8_0.gguf"));
+    assert!(!is_fit_file_name("MiniCPM-o-5_5-Q4_K_M.gguf") && !is_fit_file_name("notes.txt"));
+    assert_eq!(FIT_TIERS[0].file, FIT_MODEL_FILE, "the picker starts with the default");
+    assert!(fit_tier("q3_k_m").is_some_and(|t| t.low_memory));
+    // a folder with a Q6_K file: that is the model, and it is a FIT one
+    let q6 = d.path().join("q6");
+    let file = put(&q6, "MiniCPM-o-5_5-FIT-Q6_K.gguf", 8);
+    assert_eq!(select_model_file(&q6), Some(file.clone()));
+    assert_eq!(model_kind_of(&file), "fit");
+    // two tiers: the one that arrived last is the one meant
+    let both = d.path().join("both");
+    let old = put(&both, FIT_MODEL_FILE, 8);
+    std::fs::File::options().write(true).open(&old).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(3600)).unwrap();
+    let newer = put(&both, "MiniCPM-o-5_5-FIT-Q3_K_M.gguf", 8);
+    assert_eq!(select_model_file(&both), Some(newer));
+    // a model file with a name nobody knows is not turned away
+    let odd = d.path().join("odd");
+    let custom = put(&odd, "my-own-quant.gguf", 8);
+    put(&odd, "readme.txt", 4);
+    assert_eq!(select_model_file(&odd), Some(custom.clone()));
+    assert_eq!(model_kind_of(&custom), "custom");
+    // an empty folder has none
+    assert_eq!(select_model_file(&d.path().join("nothing")), None);
+}
+
+#[test]
+fn companion_files_in_q8_or_f16_are_both_accepted() {
+    let d = tempfile::tempdir().unwrap();
+    let f16 = d.path().join("f16");
+    for rel in MODEL_COMPONENTS {
+        let p = f16.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, b"x").unwrap();
+    }
+    assert!(missing_components(&f16).is_empty());
+    // the same files in Q8_0 (names as a quantizer writes them)
+    let q8 = d.path().join("q8");
+    for rel in MODEL_COMPONENTS {
+        let renamed = match rel.strip_suffix("-F16.gguf") {
+            Some(stem) => format!("{stem}-Q8_0.gguf"),
+            None => rel.replace(".gguf", "-Q8_0.gguf"),
+        };
+        let p = q8.join(renamed);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, b"x").unwrap();
+    }
+    assert!(missing_components(&q8).is_empty(), "{:?}", missing_components(&q8));
+    // one companion gone is still reported by its F16 name
+    std::fs::remove_file(q8.join("vision/MiniCPM-o-5_5-vision-Q8_0.gguf")).unwrap();
+    assert_eq!(missing_components(&q8), vec!["vision/MiniCPM-o-5_5-vision-F16.gguf".to_string()]);
+    assert_eq!(missing_components(&d.path().join("empty")).len(), MODEL_COMPONENTS.len());
+    // what the one-click download takes: F16 until the Q8 list is filled in and all of it is published
+    let listed: Vec<String> = MODEL_COMPONENTS.iter().map(|s| s.to_string()).chain(["a/q8-one.gguf".to_string(), "a/q8-two.gguf".to_string()]).collect();
+    let q8_set: &[&str] = &["a/q8-one.gguf", "a/q8-two.gguf"];
+    assert_eq!(super::super::model::companion_set(&listed, &[], MODEL_COMPONENTS), MODEL_COMPONENTS.to_vec(), "no Q8 list yet");
+    assert_eq!(super::super::model::companion_set(&listed, q8_set, MODEL_COMPONENTS), q8_set.to_vec(), "all of the Q8 list is published");
+    assert_eq!(super::super::model::companion_set(&listed[..listed.len() - 1], q8_set, MODEL_COMPONENTS), MODEL_COMPONENTS.to_vec(), "one is still missing: F16");
+    assert!(COMPANIONS_Q8.is_empty() || COMPANIONS_Q8.iter().all(|p| p.ends_with(".gguf")));
+}
+
+#[test]
+fn the_context_length_is_chosen_and_reaches_both_engines_with_a_warning_never_a_refusal() {
+    let model = Path::new("m.gguf");
+    // default: 32768 everywhere, no warning
+    let eff = hybrid::plan_params(Some(20_000.0), &json!({})).unwrap();
+    assert_eq!((eff["context"].as_u64(), eff["context_warning"].is_null()), (Some(32768), true));
+    let plan = hybrid::HybridPlan::from_effective(&eff).unwrap();
+    assert!(hybrid::build_poly_args(model, &plan).windows(2).any(|w| w == ["--max-context", "32768"]));
+    assert!(hybrid::build_server_args(model, &plan).windows(2).any(|w| w == ["-c", "32768"]));
+    // a chosen length goes to the omni server (-c) and to PolyStrata (--max-context)
+    let eff = hybrid::plan_params(Some(20_000.0), &json!({ "context": 131072 })).unwrap();
+    assert_eq!((eff["context"].as_u64(), eff["context_warning"].as_str()), (Some(131072), Some("more_memory")));
+    let plan = hybrid::HybridPlan::from_effective(&eff).unwrap();
+    assert!(hybrid::build_poly_args(model, &plan).windows(2).any(|w| w == ["--max-context", "131072"]));
+    assert!(hybrid::build_server_args(model, &plan).windows(2).any(|w| w == ["-c", "131072"]));
+    // longer than the model was trained for: only a warning
+    let eff = hybrid::plan_params(Some(20_000.0), &json!({ "context": 400000 })).unwrap();
+    assert_eq!((eff["context"].as_u64(), eff["context_warning"].as_str()), (Some(400000), Some("beyond_trained")));
+    // the llama.cpp engine takes it too
+    let args = build_server_args(model, 8080, &json!({ "context": 65536 }));
+    assert!(args.windows(2).any(|w| w == ["-c", "65536"]));
+    assert!(build_server_args(model, 8080, &json!({})).windows(2).any(|w| w == ["-c", "32768"]));
+    let planned = plan_params(&super::hw(vec![]), &json!({ "context": 200000 })).unwrap();
+    assert_eq!((planned["context"].as_u64(), planned["context_warning"].as_str()), (Some(200000), Some("more_memory")));
+    // only a number the engine can be given is refused
+    assert!(hybrid::plan_params(Some(20_000.0), &json!({ "context": 10 })).is_err());
+    assert!(plan_params(&super::hw(vec![]), &json!({ "context": "big" })).is_err());
+    assert!(plan_params(&super::hw(vec![]), &json!({ "context": 99_999_999_999u64 })).is_err());
+}

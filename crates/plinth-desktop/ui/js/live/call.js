@@ -470,8 +470,8 @@ function playReply(audio) {
 }
 
 /** The one-click model download shown in the settings; `live_status.downloads` brings it back after a reload. */
-export async function downloadModel() {
-  const started = await api.liveModelDownload();
+export async function downloadModel(tier) {
+  const started = await api.liveModelDownload(tier);
   if (started?.status === 'present') {
     call.modelDl = { state: 'done', task_id: '', pct: 1 };
     setStatusInfo(await api.liveStatus());

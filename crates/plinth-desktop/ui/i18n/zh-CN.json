@@ -4835,5 +4835,15 @@
   "live.entry_text.agent_failed": "{agent} 没有完成任务",
   "live.entry_text.agent_stopped": "{agent} 的任务已停止",
   "live.engine_in_use": "当前引擎：",
-  "live.model_file_in_use": "当前模型文件："
+  "live.model_file_in_use": "当前模型文件：",
+  "live.model_tier": "模型版本",
+  "live.tier_default": "推荐",
+  "live.tier_low_memory": "省内存",
+  "live.tier_may_not_fit": "约 {size}，这台电脑的内存可能不够，仍可以下载",
+  "live.model_download_size": "下载 {size}",
+  "live.context_length": "上下文长度",
+  "live.context_info": "默认 32768，想改大或改小都可以",
+  "live.context_info_never": "只提醒，不会拦着你",
+  "live.context_warn_more_memory": "更长的上下文会多占内存，放不下时调小一点",
+  "live.context_warn_beyond": "超过了模型训练时的长度（262144），效果可能变差"
 }

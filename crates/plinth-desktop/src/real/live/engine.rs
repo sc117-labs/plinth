@@ -26,12 +26,98 @@ pub const MODEL_FILE: &str = "MiniCPM-o-5_5-Q4_K_M.gguf";
 pub const FIT_MODEL_FILE: &str = "MiniCPM-o-5_5-FIT-Q4_K_S.gguf";
 pub const LEGACY_FIT_MODEL_FILE: &str = "FIT-Q4-Min.gguf";
 pub const FIT_MODEL_FILES: &[&str] = &[FIT_MODEL_FILE, LEGACY_FIT_MODEL_FILE];
+
+/// One published quantization of the FIT model. `bytes` is exact when `exact` is set and the published size otherwise
+/// (the tiers still uploading); the download reads the true size from the repository listing.
+pub struct FitTier {
+    pub id: &'static str,
+    pub file: &'static str,
+    pub bytes: u64,
+    pub exact: bool,
+    /// Shown as the one for little memory.
+    pub low_memory: bool,
+}
+
+/// The tiers the one-click download offers, in the order of the picker. The default is `FIT_MODEL_FILE` (Q4_K_S). Adding a tier is
+/// one line here; the recognition below does not depend on this list.
+pub const FIT_TIERS: &[FitTier] = &[
+    FitTier { id: "Q4_K_S", file: FIT_MODEL_FILE, bytes: 18_391_250_208, exact: true, low_memory: false },
+    FitTier { id: "Q3_K_M", file: "MiniCPM-o-5_5-FIT-Q3_K_M.gguf", bytes: 15_503_491_360, exact: true, low_memory: true },
+    FitTier { id: "Q4_K_M", file: "MiniCPM-o-5_5-FIT-Q4_K_M.gguf", bytes: 21_134_325_024, exact: true, low_memory: false },
+    FitTier { id: "Q5_K_M", file: "MiniCPM-o-5_5-FIT-Q5_K_M.gguf", bytes: 24_567_000_000, exact: false, low_memory: false },
+    FitTier { id: "Q6_K", file: "MiniCPM-o-5_5-FIT-Q6_K.gguf", bytes: 28_355_000_000, exact: false, low_memory: false },
+];
+
+/// The picker of the one-click download: every tier with its size and, when the hardware is known, whether it is likely to fit in the
+/// video memory of the first card plus the free memory. A hint only: nothing is refused because of it.
+pub fn tiers_json(hw: &HardwareProfile) -> Value {
+    let gpu_total = hw.gpus.iter().find(|g| !g.virtual_display).and_then(|g| g.vram_total_mib).map(|m| m * 1024 * 1024);
+    let ram_free = hw.memory.as_ref().map(|m| m.free_bytes);
+    json!(FIT_TIERS.iter().map(|t| {
+        // the weights live in video memory and in RAM together, with room kept for the caches
+        let fits = match (gpu_total, ram_free) {
+            (Some(g), Some(r)) => Some(t.bytes + 3 * 1_073_741_824 <= g + r),
+            _ => None,
+        };
+        json!({ "id": t.id, "file": t.file, "bytes": t.bytes, "exact": t.exact, "default": t.file == FIT_MODEL_FILE, "low_memory": t.low_memory, "fits": fits })
+    }).collect::<Vec<_>>())
+}
+
+pub fn fit_tier(id: &str) -> Option<&'static FitTier> {
+    FIT_TIERS.iter().find(|t| t.id.eq_ignore_ascii_case(id))
+}
+
+/// Any FIT file, whatever its tier: `MiniCPM-o-5_5-FIT-<tier>.gguf`, or the legacy name.
+pub fn is_fit_file_name(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n == LEGACY_FIT_MODEL_FILE.to_ascii_lowercase() || (n.starts_with("minicpm-o-5_5-fit-") && n.ends_with(".gguf"))
+}
+
+/// The FIT file of a folder: the newest one (a tier just downloaded is the one meant), ties by the default tier first.
+pub fn find_fit_file(dir: &Path) -> Option<PathBuf> {
+    let mut found: Vec<(std::time::SystemTime, bool, PathBuf)> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|e| e.path().is_file() && e.file_name().to_str().is_some_and(is_fit_file_name))
+        .map(|e| {
+            let at = e.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
+            let is_default = e.file_name().to_str() == Some(FIT_MODEL_FILE);
+            (at, is_default, e.path())
+        })
+        .collect();
+    found.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)).then(a.2.cmp(&b.2)));
+    found.into_iter().next().map(|f| f.2)
+}
 pub const MODEL_REPO: &str = "openbmb/MiniCPM-o-5_5-gguf";
 /// The repository of the one-click download: the FIT model with the audio, vision, TTS and token2wav files the pilot needs.
 pub const FIT_MODEL_REPO: &str = "SC117/MiniCPM-o-5_5-FIT-GGUF";
 pub const PINNED_VERSION: &str = "o5.5-93d02467";
 pub const VRAM_FULL_GPU_GIB: f64 = 27.5;
 pub const CONTEXT_SIZE: u32 = 32768;
+/// The context length is the person's to choose; these bounds only keep the number a number the engine can be given. Nothing here
+/// blocks a start for memory reasons: `context_warning` only says so.
+pub const CONTEXT_MIN: u64 = 1024;
+pub const CONTEXT_MAX: u64 = 4_194_304;
+/// What the model was trained for (its GGUF says 262144); beyond it quality, not memory, is the doubt.
+pub const CONTEXT_TRAINED: u64 = 262_144;
+/// From this length on the KV cache alone takes noticeably more memory than the default.
+pub const CONTEXT_HEAVY: u64 = 98_304;
+
+/// The context length a launch uses: the chosen one, else the default.
+pub fn context_from(params: &Value) -> u32 {
+    params.get("context").and_then(Value::as_u64).filter(|n| (CONTEXT_MIN..=CONTEXT_MAX).contains(n)).map(|n| n as u32).unwrap_or(CONTEXT_SIZE)
+}
+
+/// A warning for a context length that may not fit or may not help; never a refusal.
+pub fn context_warning(ctx: u64) -> Option<&'static str> {
+    if ctx > CONTEXT_TRAINED {
+        Some("beyond_trained")
+    } else if ctx >= CONTEXT_HEAVY {
+        Some("more_memory")
+    } else {
+        None
+    }
+}
 
 /// Files copied with their repository layout; `token2wav-gguf` is the engine's fixed folder name.
 pub const MODEL_COMPONENTS: &[&str] = &[
@@ -45,6 +131,12 @@ pub const MODEL_COMPONENTS: &[&str] = &[
     "token2wav-gguf/causal_hift.gguf",
     "token2wav-gguf/prompt_cache.gguf",
 ];
+
+/// The Q8_0 companion files (audio, vision, TTS, projector, Token2Wav) that are being uploaded to the FIT repository: about 1.4 GB
+/// less to download and 1.2 GiB less video memory. This is the only place to fill in when they are published: write the paths as the
+/// repository lists them. While it is empty (or a listed file is missing in the repository) the one-click download takes
+/// `MODEL_COMPONENTS` (F16), and a folder with either set is accepted (see `component_present`).
+pub const COMPANIONS_Q8: &[&str] = &[];
 
 /// Every file of the pinned Live model repository, downloaded with the existing HF/ModelScope
 /// downloader into `models/openbmb/MiniCPM-o-5_5-gguf/<revision>/...` without renaming folders.
@@ -169,24 +261,32 @@ pub fn component_status(app: &App) -> Value {
     })
 }
 
-/// The model file chosen in a folder: the public FIT name or its legacy name when present,
-/// otherwise the official Q4_K_M.
+/// The model file chosen in a folder: a FIT file of any tier (or the legacy name), else the official Q4_K_M, else the one other
+/// .gguf lying there (the person put it there; it is not turned away because of its name).
 pub fn select_model_file(dir: &Path) -> Option<PathBuf> {
     if dir.is_file() {
         return Some(dir.to_path_buf());
     }
-    for name in [FIT_MODEL_FILE, LEGACY_FIT_MODEL_FILE, MODEL_FILE] {
-        let p = dir.join(name);
-        if p.is_file() {
-            return Some(p);
-        }
+    if let Some(p) = find_fit_file(dir) {
+        return Some(p);
     }
-    None
+    let official = dir.join(MODEL_FILE);
+    if official.is_file() {
+        return Some(official);
+    }
+    let mut others: Vec<(u64, PathBuf)> = std::fs::read_dir(dir)
+        .ok()?
+        .flatten()
+        .filter(|e| e.path().is_file() && e.path().extension().and_then(|x| x.to_str()).is_some_and(|x| x.eq_ignore_ascii_case("gguf")))
+        .map(|e| (e.metadata().map(|m| m.len()).unwrap_or(0), e.path()))
+        .collect();
+    others.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    others.into_iter().next().map(|f| f.1)
 }
 
 pub fn model_kind_of(path: &Path) -> &'static str {
     match path.file_name().and_then(|n| n.to_str()) {
-        Some(n) if n.eq_ignore_ascii_case(FIT_MODEL_FILE) || n.eq_ignore_ascii_case(LEGACY_FIT_MODEL_FILE) => "fit",
+        Some(n) if is_fit_file_name(n) => "fit",
         Some(n) if n.eq_ignore_ascii_case(MODEL_FILE) => "official",
         _ => "custom",
     }
@@ -222,11 +322,9 @@ pub fn locate_model(app: &App, library_root: &Path, engine_root: Option<&Path>) 
     }
     if let Some(root) = engine_root {
         for folder in ["models", "models_fit"] {
-            for name in FIT_MODEL_FILES {
-                let cand = root.join(folder).join(name);
-                if cand.is_file() {
-                    return Some(ModelLocation { dir: cand.parent().unwrap_or(root).to_path_buf(), file: Some(cand), source: "engine", explicit_file: false });
-                }
+            let dir = root.join(folder);
+            if let Some(cand) = find_fit_file(&dir) {
+                return Some(ModelLocation { dir, file: Some(cand), source: "engine", explicit_file: false });
             }
         }
     }
@@ -236,10 +334,12 @@ pub fn locate_model(app: &App, library_root: &Path, engine_root: Option<&Path>) 
         if let Ok(rd) = std::fs::read_dir(&repo) {
             let mut dirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
             dirs.sort();
-            for wanted in [FIT_MODEL_FILE, LEGACY_FIT_MODEL_FILE, MODEL_FILE] {
-                if let Some(d) = dirs.iter().find(|d| d.join(wanted).is_file()) {
-                    return Some(ModelLocation { dir: d.clone(), file: Some(d.join(wanted)), source: "library", explicit_file: false });
-                }
+            // a FIT file of any tier first, then the official file
+            if let Some((d, f)) = dirs.iter().find_map(|d| find_fit_file(d).map(|f| (d, f))) {
+                return Some(ModelLocation { dir: d.clone(), file: Some(f), source: "library", explicit_file: false });
+            }
+            if let Some(d) = dirs.iter().find(|d| d.join(MODEL_FILE).is_file()) {
+                return Some(ModelLocation { dir: d.clone(), file: Some(d.join(MODEL_FILE)), source: "library", explicit_file: false });
             }
         }
     }
@@ -264,6 +364,26 @@ pub fn model_path_of(dir: &Path) -> Option<PathBuf> {
     select_model_file(dir)
 }
 
+/// A companion file counts when its own name is there or the same file in another precision (`...-audio-Q8_0.gguf` for
+/// `...-audio-F16.gguf`, `encoder-Q8_0.gguf` for `encoder.gguf`): same folder, same name up to the precision.
+pub fn component_present(base: &Path, rel: &str) -> bool {
+    if base.join(rel).is_file() {
+        return true;
+    }
+    let Some((folder, name)) = rel.rsplit_once('/') else { return false };
+    let stem = name.strip_suffix("-F16.gguf").or_else(|| name.strip_suffix(".gguf")).unwrap_or(name).to_ascii_lowercase();
+    std::fs::read_dir(base.join(folder)).ok().is_some_and(|rd| {
+        rd.flatten().any(|e| {
+            let n = e.file_name().to_string_lossy().to_ascii_lowercase();
+            n.ends_with(".gguf") && n.starts_with(&stem) && e.path().is_file()
+        })
+    })
+}
+
+pub fn missing_components(base: &Path) -> Vec<String> {
+    MODEL_COMPONENTS.iter().filter(|rel| !component_present(base, rel)).map(|rel| (*rel).to_string()).collect()
+}
+
 pub fn model_layout_problems(dir: &Path) -> Vec<String> {
     let base = if dir.is_file() { dir.parent().unwrap_or(dir) } else { dir };
     let mut missing = Vec::new();
@@ -272,11 +392,7 @@ pub fn model_layout_problems(dir: &Path) -> Vec<String> {
         missing.push(LEGACY_FIT_MODEL_FILE.to_string());
         missing.push(MODEL_FILE.to_string());
     }
-    for rel in MODEL_COMPONENTS {
-        if !base.join(rel).is_file() {
-            missing.push((*rel).to_string());
-        }
-    }
+    missing.extend(missing_components(base));
     missing
 }
 
@@ -294,11 +410,7 @@ pub fn model_layout_problems_for(loc: &ModelLocation) -> Vec<String> {
         missing.push(LEGACY_FIT_MODEL_FILE.to_string());
         missing.push(MODEL_FILE.to_string());
     }
-    for rel in MODEL_COMPONENTS {
-        if !base.join(rel).is_file() {
-            missing.push((*rel).to_string());
-        }
-    }
+    missing.extend(missing_components(base));
     missing
 }
 
@@ -320,7 +432,7 @@ pub fn validate_overrides(overrides: &Value) -> Result<(), String> {
         }
         return Err("Live parameters must be an object".to_string());
     };
-    if let Some(k) = obj.keys().find(|k| !matches!(k.as_str(), "n_cpu_moe" | "no_mmap" | "ngl" | "threads" | "gpu_index" | "max_spoken_tokens")) {
+    if let Some(k) = obj.keys().find(|k| !matches!(k.as_str(), "n_cpu_moe" | "no_mmap" | "ngl" | "threads" | "gpu_index" | "max_spoken_tokens" | "context")) {
         return Err(format!("unknown Live parameter: {k}"));
     }
     let int_range = |key: &str, min: u64, max: u64| -> Result<(), String> {
@@ -339,6 +451,7 @@ pub fn validate_overrides(overrides: &Value) -> Result<(), String> {
     int_range("ngl", 0, 999)?;
     int_range("threads", 1, 256)?;
     int_range("max_spoken_tokens", 1, 512)?;
+    int_range("context", CONTEXT_MIN, CONTEXT_MAX)?;
     int_range("gpu_index", 0, u32::MAX as u64)?;
     match obj.get("no_mmap") {
         None | Some(Value::Null) => Ok(()),
@@ -360,7 +473,8 @@ pub fn plan_params(hw: &HardwareProfile, overrides: &Value) -> Result<Value, Str
         .collect();
     let pool: Vec<&plinth_runtime::hardware::GpuInfo> = if nvidia.is_empty() { cards.clone() } else { nvidia };
     let ov = overrides.as_object();
-    let unknown = ov.map(|m| m.keys().filter(|k| !matches!(k.as_str(), "n_cpu_moe" | "no_mmap" | "ngl" | "threads" | "gpu_index" | "max_spoken_tokens")).cloned().collect::<Vec<_>>()).unwrap_or_default();
+    let unknown = ov.map(|m| m.keys().filter(|k| !matches!(k.as_str(), "n_cpu_moe" | "no_mmap" | "ngl" | "threads" | "gpu_index" | "max_spoken_tokens" | "context")).cloned().collect::<Vec<_>>()).unwrap_or_default();
+    let context = ov.and_then(|m| m.get("context")).and_then(Value::as_u64).unwrap_or(CONTEXT_SIZE as u64) as u32;
     if !unknown.is_empty() {
         return Err(format!("unknown Live parameter: {}", unknown.join(", ")));
     }
@@ -469,7 +583,8 @@ pub fn plan_params(hw: &HardwareProfile, overrides: &Value) -> Result<Value, Str
         "no_mmap": no_mmap,
         "ngl": ngl,
         "threads": threads,
-        "context": CONTEXT_SIZE,
+        "context": context,
+        "context_warning": context_warning(context as u64),
         "max_spoken_tokens": max_spoken_tokens,
         "threshold_gib": VRAM_FULL_GPU_GIB,
         "vram_free_gib": free_gib.map(|f| (f * 10.0).round() / 10.0),
@@ -491,7 +606,7 @@ pub fn build_server_args(model: &Path, port: u16, params: &Value) -> Vec<String>
         "-ngl".to_string(),
         n("ngl", 99).to_string(),
         "-c".to_string(),
-        CONTEXT_SIZE.to_string(),
+        context_from(params).to_string(),
         "-b".to_string(),
         "2048".to_string(),
         "-ub".to_string(),

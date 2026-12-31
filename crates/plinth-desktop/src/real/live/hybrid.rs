@@ -133,6 +133,8 @@ pub struct HybridPlan {
     pub health_timeout_ms: u64,
     pub init_timeout_ms: u64,
     pub max_spoken_tokens: u32,
+    /// The context length passed to the omni server (`-c`) and to PolyStrata (`--max-context`).
+    pub context: u32,
     pub budget: Value,
 }
 
@@ -161,7 +163,7 @@ pub fn plan_params(free_mib: Option<f64>, overrides: &Value) -> Result<Value, St
     let known = [
         "n_cpu_moe", "no_mmap", "ngl", "threads", "gpu_index", "max_spoken_tokens",
         "max_vram_mib", "poly_max_vram_cap_mib", "ram_experts_mib", "http_port", "poly_port",
-        "ready_timeout_ms", "health_timeout_ms", "init_timeout_ms",
+        "ready_timeout_ms", "health_timeout_ms", "init_timeout_ms", "context",
     ];
     if let Some(k) = ov.keys().find(|k| !known.contains(&k.as_str())) {
         return Err(format!("unknown Live parameter: {k}"));
@@ -215,6 +217,7 @@ pub fn plan_params(free_mib: Option<f64>, overrides: &Value) -> Result<Value, St
     let health_timeout_ms = get_u64(&ov, "health_timeout_ms", HEALTH_TIMEOUT_MS, 100, 600_000)?;
     let init_timeout_ms = get_u64(&ov, "init_timeout_ms", INIT_TIMEOUT_MS, 100, 600_000)?;
     let max_spoken_tokens = get_u64(&ov, "max_spoken_tokens", 24, 1, 512)? as u32;
+    let context = get_u64(&ov, "context", engine::CONTEXT_SIZE as u64, engine::CONTEXT_MIN, engine::CONTEXT_MAX)? as u32;
     let budget_json = serde_json::to_value(&budget).map_err(|e| e.to_string())?;
     Ok(json!({
         "engine_kind": "hybrid",
@@ -224,7 +227,8 @@ pub fn plan_params(free_mib: Option<f64>, overrides: &Value) -> Result<Value, St
         "no_mmap": false,
         "ngl": 0,
         "threads": 8,
-        "context": engine::CONTEXT_SIZE,
+        "context": context,
+        "context_warning": engine::context_warning(context as u64),
         "max_spoken_tokens": max_spoken_tokens,
         "hybrid_budget": budget_json,
         "max_vram_mib": budget.max_vram_mib,
@@ -253,6 +257,7 @@ impl HybridPlan {
             health_timeout_ms: eff.get("health_timeout_ms").and_then(Value::as_u64).unwrap_or(HEALTH_TIMEOUT_MS),
             init_timeout_ms: eff.get("init_timeout_ms").and_then(Value::as_u64).unwrap_or(INIT_TIMEOUT_MS),
             max_spoken_tokens: eff.get("max_spoken_tokens").and_then(Value::as_u64).unwrap_or(24) as u32,
+            context: engine::context_from(eff),
             budget: eff.get("hybrid_budget").cloned().unwrap_or(Value::Null),
         })
     }
@@ -263,7 +268,7 @@ pub fn build_poly_args(model: &Path, plan: &HybridPlan) -> Vec<String> {
         "--model".into(), model.display().to_string(),
         "--serve".into(),
         "--max-vram-mib".into(), plan.max_vram_mib.to_string(),
-        "--max-context".into(), engine::CONTEXT_SIZE.to_string(),
+        "--max-context".into(), plan.context.to_string(),
         "--threads".into(), "8".into(),
         "--ram-experts-mib".into(), plan.ram_experts_mib.to_string(),
     ]
@@ -275,7 +280,7 @@ pub fn build_server_args(model: &Path, plan: &HybridPlan) -> Vec<String> {
         "--host".into(), "127.0.0.1".into(),
         "--port".into(), plan.http_port.to_string(),
         "-ngl".into(), "0".into(),
-        "-c".into(), engine::CONTEXT_SIZE.to_string(),
+        "-c".into(), plan.context.to_string(),
         "-b".into(), "2048".into(),
         "-ub".into(), "512".into(),
         "-t".into(), "8".into(),

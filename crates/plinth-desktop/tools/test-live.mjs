@@ -504,7 +504,7 @@ test('Live shows which engine and model file are in use and exposes hybrid param
   assert.match(screen, /MiniCPM-o-5_5-FIT-Q4_K_S\.gguf/);
   assert.match(screen, /FIT-Q4-Min\.gguf/);
   assert.match(engine, /poly_exe_name/);
-  assert.doesNotMatch(engine, /0.0.0.0/);
+  assert.doesNotMatch(engine, /0\.0\.0\.0/);
   for (const lang of ['zh-CN', 'en']) {
     const copy = JSON.parse(readFileSync(path.join(ui, 'i18n', lang + '.json'), 'utf8'));
     for (const key of ['live.engine_kind_hybrid', 'live.engine_kind_llama_cpp', 'live.model_kind_fit', 'live.model_kind_official', 'live.model_file_in_use', 'live.params_info_hybrid', 'msg.live_hybrid_vram_too_low', 'msg.live_engine_exited']) assert.ok(copy[key], key);
@@ -736,8 +736,15 @@ test('Live page fixes: simple settings, one-click model download, stages, histor
   assert.match(settings, /data-action="live-pick-engine"/);
   assert.match(settings, /data-action="live-pick-model"/);
   assert.match(settings, /data-action="live-model-download"/);
-  assert.match(screen, /'live-model-download': \(\) => \{ void agentAction\(\(\) => session\.downloadModel\(\)\); \}/);
-  assert.match(call, /api\.liveModelDownload\(\)/);
+  assert.match(screen, /'live-model-download': \(\) => \{ void agentAction\(\(\) => session\.downloadModel\(/);
+  assert.match(call, /api\.liveModelDownload\(tier\)/);
+  // the version picker (default Q4_K_S, sizes shown, a version that may not fit only warns) and the context length
+  assert.match(settings, /id="live-model-tier"/);
+  assert.match(settings, /tiers\.find\(\(x\) => x\.default\)/);
+  assert.match(settings, /live\.tier_may_not_fit/);
+  assert.match(settings, /data-live-param="context"|'context', 'live\.context_length'/);
+  assert.match(screen, /params\.context = Math\.min\(4194304/);
+  assert.match(read('js/api.js'), /live_model_download', tier \? \{ tier \} : undefined/);
   assert.match(call, /export function restoreFromStatus/);
   assert.match(call, /status\.downloads/);
   assert.match(call, /status\.session/);

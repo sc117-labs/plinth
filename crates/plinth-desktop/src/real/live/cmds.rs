@@ -131,12 +131,20 @@ pub async fn live_component_install() -> R<Value> {
     Err(err("live_component_not_available", "Live engine component download is not included in this pilot; use PLINTH_LIVE_ENGINE_DIR or Settings → Live engine folder"))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelDownloadReq {
+    /// A tier id of `engine::FIT_TIERS` (`Q4_K_S` by default).
+    #[serde(default)]
+    tier: Option<String>,
+}
+
 /// One-click download of the Live model: the FIT file and the audio, vision, TTS and token2wav files from
 /// `SC117/MiniCPM-o-5_5-FIT-GGUF`, through the shared downloader (source probe with mirror fallback, resume, SHA-256 check per file).
 /// Progress comes on `task://progress` with `kind: "live_model"`; `download_cancel` with the task id stops it. A second call while one
 /// runs answers the running task.
 #[tauri::command]
-pub async fn live_model_download(handle: AppHandle, app: A<'_>) -> R<Value> {
+pub async fn live_model_download(handle: AppHandle, app: A<'_>, req: Option<ModelDownloadReq>) -> R<Value> {
     let app = app.inner().clone();
     {
         let rec = app.live.downloads.lock().unwrap_or_else(|p| p.into_inner());
@@ -144,7 +152,8 @@ pub async fn live_model_download(handle: AppHandle, app: A<'_>) -> R<Value> {
             return Ok(json!({ "status": "running", "task_id": r.task_id, "bytes_total": r.bytes_total }));
         }
     }
-    let plan = super::model::plan_fit_model(&app).await.map_err(|e| err("live_model_plan_failed", &e))?;
+    let tier = req.and_then(|r| r.tier);
+    let plan = super::model::plan_fit_model(&app, tier.as_deref()).await.map_err(|e| err("live_model_plan_failed", &e))?;
     let root = app.library_root().await;
     let dir = super::model::model_dir_for_repo(&root, &plan.repo, &plan.revision);
     if super::model::model_present_with(&dir, &plan.main_file) {
