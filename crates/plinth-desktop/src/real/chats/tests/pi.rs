@@ -38,7 +38,23 @@ pub(super) async fn create_pi(rig: &Rig, workspace: &Path, system_prompt: Option
 }
 
 pub(super) fn read_json(path: &Path) -> Value {
-    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+    // The fake child writes files with writeFileSync (truncate + write), and wait_file only waits
+    // for the path to exist. On a slow runner the reader can catch an empty/partial file; retry
+    // briefly until the JSON is complete instead of failing the test on that race.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let last = match std::fs::read(path) {
+            Ok(bytes) => match serde_json::from_slice(&bytes) {
+                Ok(v) => return v,
+                Err(e) => format!("parse {}: {e}", path.display()),
+            },
+            Err(e) => format!("read {}: {e}", path.display()),
+        };
+        if std::time::Instant::now() >= deadline {
+            panic!("{last}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
 }
 
 pub(super) fn info(ws: &Path) -> Value {
