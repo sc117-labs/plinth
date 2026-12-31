@@ -20,7 +20,7 @@ import { applyUiFont, composeFontStacks, fontInputState, normalizeUiFont } from 
 import { piComponent, ensure as ensurePi, uninstall as uninstallPi, cancel as cancelPi } from '../pi-component.js';
 
 const el = () => $('[data-view=settings]');
-const T = { guide: 'cherry', scan: null, scanning: false, cleaning: false, cleaned: null, diag: null, busyDiag: false, checking: false, legacyBusy: false, fw: undefined, show: { access: false, management: false }, busy: null, extBusy: false, extDraft: null, remoteErr: null, tokShow: false, tokEdit: false, tokDraft: '', msTokShow: false, msTokEdit: false, msTokDraft: '', ghTokShow: false, ghTokEdit: false, ghTokDraft: '', ghTokTest: null, ghTokBusy: false, customRole: null, customShow: false, customDraft: '', notesOpen: false, audioHosts: undefined, audioHostsLoading: false, audioHostOps: new Map(), audioStopErrors: new Map(), audioHostError: null, fontDraft: null, fontBusy: false, fontError: null };
+const T = { guide: 'cherry', scan: null, scanning: false, cleaning: false, cleaned: null, diag: null, busyDiag: false, checking: false, legacyBusy: false, fw: undefined, show: { access: false, management: false }, busy: null, extBusy: false, extDraft: null, extOriginDraft: null, extOriginError: null, extKeyDraft: '', extKeyError: null, remoteErr: null, tokShow: false, tokEdit: false, tokDraft: '', msTokShow: false, msTokEdit: false, msTokDraft: '', ghTokShow: false, ghTokEdit: false, ghTokDraft: '', ghTokTest: null, ghTokBusy: false, customRole: null, customShow: false, customDraft: '', notesOpen: false, audioHosts: undefined, audioHostsLoading: false, audioHostOps: new Map(), audioStopErrors: new Map(), audioHostError: null, fontDraft: null, fontBusy: false, fontError: null };
 // Settings → Storage (issue #125): the two choices for a new root, the plan of a move, and the move running now.
 const MOVE = { target: null, plan: null, busy: false, err: null, errCode: null, run: null, adding: false };
 // The folder a "remove from the list" dialog is about (issue #292). Taking a folder out of the list never touches it.
@@ -384,23 +384,44 @@ function networkCard() {
   </section>`;
 }
 
+const EXT_ORIGIN_RE = /^(?:chrome-extension:\/\/[a-p]{32}|moz-extension:\/\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
+function extensionApiBase() {
+  const port = (S.settings || {}).gateway_port || 17870;
+  return gatewayBase(S.gateway) || `http://127.0.0.1:${port}/v1`;
+}
+function extErrorText(id, key) {
+  const el = document.getElementById(id);
+  if (el) el.textContent = key ? t(key) : '';
+  const input = document.getElementById(id === 'ext-origin-error' ? 's-ext-origin' : 's-ext-key');
+  if (input) input.setAttribute('aria-invalid', key ? 'true' : 'false');
+}
+
 /* Browser extension bridge: one exact origin and a write-only inference key, reusing the existing
-   settings patch and access-key command. LAN stays off; /admin is never given this configuration. */
+   settings patch and access-key command. This setting only controls requests carrying that Origin. */
 function extensionCard() {
   const s = S.settings || {};
-  const origin = s.api?.extension_origin || '';
+  const savedOrigin = s.api?.extension_origin || '';
+  const origin = T.extOriginDraft === null ? savedOrigin : T.extOriginDraft;
+  const keyDraft = T.extKeyDraft || '';
   const keySet = !!S.remote?.has_access_key;
+  const apiBase = extensionApiBase();
   const infoLabel = ta('settings.browser_extension_info_title');
+  const originError = T.extOriginError ? t(T.extOriginError) : '';
+  const keyError = T.extKeyError ? t(T.extKeyError) : '';
   return `<section class="card" id="sec-extension" aria-labelledby="h-extension">
-    <header><h2 class="t-card" id="h-extension">${t('settings.browser_extension_title')}</h2><button type="button" class="ext-info" data-action="ext-info" aria-label="${infoLabel}" title="${infoLabel}">${ico('info', true)}</button></header>
+    <header><h2 class="t-card" id="h-extension">${t('settings.browser_extension_title')}</h2><button type="button" class="ext-info" data-action="ext-info" aria-label="${esc(infoLabel)}" title="${esc(infoLabel)}">${ico('info', true)}</button></header>
+    <p class="t-meta">${esc(t('settings.browser_extension_short'))}</p>
     <div class="stack-sm">
+      <div class="field"><span class="lbl">${t('settings.browser_extension_api')}</span><div class="chips"><code class="mono">${esc(apiBase)}</code><button type="button" class="btn btn-outline sm" data-action="copy" data-copy="${esc(apiBase)}">${ico('copy', true)}${t('common.copy')}</button></div></div>
       <div class="field"><label for="s-ext-origin">${t('settings.browser_extension_origin')}</label>
-        <input class="input mono" id="s-ext-origin" type="text" value="${esc(origin)}" placeholder="chrome-extension://…" autocomplete="off" spellcheck="false">
-        <div class="chips"><button class="btn btn-primary sm" data-action="ext-origin-save">${ico('save', true)}${t('settings.browser_extension_save')}</button><button class="btn btn-outline sm" data-action="ext-origin-revoke">${ico('close', true)}${t('settings.browser_extension_revoke')}</button></div>
+        <input class="input mono" id="s-ext-origin" type="text" value="${esc(origin)}" placeholder="${esc(t('settings.browser_extension_origin_placeholder'))}" autocomplete="off" spellcheck="false" aria-describedby="ext-origin-error" aria-invalid="${originError ? 'true' : 'false'}">
+        <span class="hint ext-error" id="ext-origin-error" role="alert">${esc(originError)}</span>
+        <div class="chips"><button type="button" class="btn btn-primary sm" data-action="ext-origin-save">${ico('save', true)}${t('settings.browser_extension_save')}</button><button type="button" class="btn btn-outline sm" data-action="ext-origin-revoke" ${savedOrigin ? '' : 'disabled'}>${ico('close', true)}${t('settings.browser_extension_revoke')}</button></div>
       </div>
       <div class="field"><label for="s-ext-key">${t('settings.browser_extension_key')} <span class="hint">${keySet ? t('settings.browser_extension_key_set') : t('settings.browser_extension_key_not_set')}</span></label>
-        <input class="input mono" id="s-ext-key" type="password" autocomplete="new-password" spellcheck="false" autocapitalize="off" placeholder="${esc(t('settings.browser_extension_key_placeholder'))}">
-        <div class="chips"><button class="btn btn-primary sm" data-action="ext-key-save">${ico('save', true)}${t('settings.browser_extension_save_key')}</button></div>
+        <input class="input mono" id="s-ext-key" type="password" value="${esc(keyDraft)}" autocomplete="new-password" spellcheck="false" autocapitalize="off" placeholder="${esc(t('settings.browser_extension_key_placeholder'))}" aria-describedby="ext-key-error" aria-invalid="${keyError ? 'true' : 'false'}">
+        <span class="hint ext-error" id="ext-key-error" role="alert">${esc(keyError)}</span>
+        <div class="chips"><button type="button" class="btn btn-primary sm" data-action="ext-key-save">${ico('save', true)}${t('settings.browser_extension_save_key')}</button></div>
       </div>
     </div>
   </section>`;
@@ -968,7 +989,7 @@ function externalServicesCard() {
 // Keep controls mounted while navigating between groups, including unsaved input.
 const groups = [
   ['updates', 'download', () => updateCard() + engUpdCard()],
-  ['network', 'globe', () => networkCard() + extensionCard() + netCheckCard() + `
+  ['network', 'globe', () => extensionCard() + networkCard() + netCheckCard() + `
     <section class="card" aria-labelledby="h-byok">
       <header><h2 class="t-card" id="h-byok">${t('byok.title')}</h2></header>
       <p class="t-meta">${t('byok.intro')}</p>
@@ -1482,32 +1503,84 @@ export const actions = {
   },
   'rk-custom-cancel'() { T.customRole = null; T.customShow = false; T.customDraft = ''; render(); },
   'ext-info'() {
-    infoDialog({ title: t('settings.browser_extension_info_title'), body: `<p>${t('settings.browser_extension_info_body')}</p><p class="t-meta">${t('settings.browser_extension_info_scope')}</p>` });
+    const apiBase = extensionApiBase();
+    infoDialog({
+      title: t('settings.browser_extension_info_title'),
+      body: `<p>${esc(t('settings.browser_extension_info_body'))}</p><p class="t-meta">${esc(t('settings.browser_extension_info_scope'))}</p><p class="t-meta">${esc(t('settings.browser_extension_id_help'))}</p><p class="t-meta">${esc(t('settings.browser_extension_api'))}: <code class="mono">${esc(apiBase)}</code></p>`,
+    });
   },
-  async 'ext-origin-save'() {
-    const v = (document.getElementById('s-ext-origin')?.value || '').trim();
-    await patch({ api: { extension_origin: v || null } }, v ? t('settings.browser_extension_saved') : t('settings.browser_extension_revoked'));
-  },
-  async 'ext-origin-revoke'() {
-    if (!(await confirmDialog({ title: t('settings.browser_extension_revoke_title'), body: `<p>${t('settings.browser_extension_revoke_body')}</p>`, ok: t('settings.browser_extension_revoke'), cancel: t('settings.cancel'), danger: true }))) return;
-    await patch({ api: { extension_origin: null } }, t('settings.browser_extension_revoked'));
-  },
-  async 'ext-key-save'(b) {
-    const input = document.getElementById('s-ext-key');
-    const v = (input?.value || '').trim();
-    if (v.length < 16 || v.length > 128 || !/^[\x21-\x7e]+$/u.test(v)) return bad(b, t('settings.an_access_key_needs'));
+  async 'ext-origin-save'(b) {
+    const input = document.getElementById('s-ext-origin');
+    const raw = input ? input.value : (T.extOriginDraft ?? '');
+    T.extOriginDraft = raw;
+    const v = raw.trim();
+    const fail = (key) => {
+      T.extOriginError = key;
+      extErrorText('ext-origin-error', key);
+      bad(b, t(key));
+    };
+    if (!v) return fail('settings.browser_extension_origin_required');
+    if (!EXT_ORIGIN_RE.test(v)) return fail('settings.browser_extension_origin_invalid');
+    T.extOriginError = null;
+    extErrorText('ext-origin-error', null);
     b.setAttribute('aria-disabled', 'true');
     try {
-      await api.remoteSetAccessKey(v, true);
-      if (input) input.value = '';
-      await refreshRemote();
-      toast(t('settings.browser_extension_key_saved'), 'success');
-    } catch (e) {
-      toast(e?.message || String(e), 'error');
+      S.settings = await api.setSettings({ api: { extension_origin: v } });
+      T.extOriginDraft = null;
+      toast(t('settings.browser_extension_saved'));
+      render();
+    } catch (_) {
+      fail('settings.browser_extension_origin_failed');
     } finally {
       b.removeAttribute('aria-disabled');
     }
-    render();
+  },
+  async 'ext-origin-revoke'(b) {
+    if (!S.settings?.api?.extension_origin) return;
+    if (!(await confirmDialog({ title: t('settings.browser_extension_revoke_title'), body: `<p>${esc(t('settings.browser_extension_revoke_body'))}</p>`, ok: t('settings.browser_extension_revoke'), cancel: t('settings.cancel'), danger: true }))) return;
+    b.setAttribute('aria-disabled', 'true');
+    try {
+      S.settings = await api.setSettings({ api: { extension_origin: null } });
+      T.extOriginDraft = null;
+      T.extOriginError = null;
+      extErrorText('ext-origin-error', null);
+      toast(t('settings.browser_extension_revoked'));
+      render();
+    } catch (_) {
+      T.extOriginError = 'settings.browser_extension_revoke_failed';
+      extErrorText('ext-origin-error', T.extOriginError);
+      bad(b, t(T.extOriginError));
+    } finally {
+      b.removeAttribute('aria-disabled');
+    }
+  },
+  async 'ext-key-save'(b) {
+    const input = document.getElementById('s-ext-key');
+    const raw = input ? input.value : (T.extKeyDraft ?? '');
+    T.extKeyDraft = raw;
+    const v = raw.trim();
+    if (v.length < 16 || v.length > 128 || !/^[\x21-\x7e]+$/u.test(v)) {
+      T.extKeyError = 'settings.browser_extension_key_invalid';
+      extErrorText('ext-key-error', T.extKeyError);
+      return bad(b, t(T.extKeyError));
+    }
+    T.extKeyError = null;
+    extErrorText('ext-key-error', null);
+    b.setAttribute('aria-disabled', 'true');
+    try {
+      await api.remoteSetAccessKey(v, true);
+      T.extKeyDraft = '';
+      if (input) input.value = '';
+      await refreshRemote();
+      toast(t('settings.browser_extension_key_saved'), 'success');
+      render();
+    } catch (_) {
+      T.extKeyError = 'settings.browser_extension_key_failed';
+      extErrorText('ext-key-error', T.extKeyError);
+      bad(b, t(T.extKeyError));
+    } finally {
+      b.removeAttribute('aria-disabled');
+    }
   },
   async 'rk-custom-save'(b) {
     const v = (document.getElementById(customInputId())?.value || '').trim();
@@ -1666,6 +1739,16 @@ export function onInput(e) {
   if (e.target?.id === 's-ms-token') T.msTokDraft = e.target.value;
   if (e.target?.id === 's-gh-token') T.ghTokDraft = e.target.value;
   if (e.target?.id === customInputId()) T.customDraft = e.target.value;
+  if (e.target?.id === 's-ext-origin') {
+    T.extOriginDraft = e.target.value;
+    if (T.extOriginError) { T.extOriginError = null; extErrorText('ext-origin-error', null); }
+    return;
+  }
+  if (e.target?.id === 's-ext-key') {
+    T.extKeyDraft = e.target.value;
+    if (T.extKeyError) { T.extKeyError = null; extErrorText('ext-key-error', null); }
+    return;
+  }
   if (e.target?.id === 's-ext-url') T.extDraft = { ...(T.extDraft || { protocol: document.getElementById('s-ext-protocol')?.value || 'openai' }), url: e.target.value };
 }
 export function onKey(e) {
