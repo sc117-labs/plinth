@@ -415,7 +415,7 @@ fn read_wav_16k(path: &std::path::Path) -> Vec<f32> {
     panic!("no data chunk in {}", path.display());
 }
 
-fn pcm_unit(samples: &[f32]) -> String {
+pub(in crate::real::live) fn pcm_unit(samples: &[f32]) -> String {
     let mut bytes = Vec::with_capacity(samples.len() * 4);
     for s in samples {
         bytes.extend_from_slice(&s.to_le_bytes());
@@ -423,7 +423,7 @@ fn pcm_unit(samples: &[f32]) -> String {
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
-fn speech_units(path: &std::path::Path) -> Vec<Vec<f32>> {
+pub(in crate::real::live) fn speech_units(path: &std::path::Path) -> Vec<Vec<f32>> {
     let samples = read_wav_16k(path);
     let mut units: Vec<Vec<f32>> = samples.chunks(16000).map(|c| {
         let mut u = vec![0.0f32; 16000];

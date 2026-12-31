@@ -1737,7 +1737,7 @@ async fn real_pi_on_the_live_engine() {
     };
     let (ok, res) = super::tool::run_tool(&app, "agent_task", Some(&json!({ "agent": "pi", "task": task }))).await;
     println!("REAL agent_task -> ok={ok} {res}");
-    assert_eq!(res["status"], "waiting_for_click");
+    assert_eq!(res["status"], "waiting_for_answer");
     let card = app.live.agent.pending_cards().pop().expect("the task card");
     println!("REAL card: {card}");
     assert_eq!(card["kind"], "agent_task");
@@ -1783,4 +1783,316 @@ async fn real_pi_on_the_live_engine() {
     crate::real::live::stop(&app, &handle).await;
     app.chats.close(crate::real::chats::Leaving::Quit).await;
     assert_eq!(status["state"], "done", "{status}");
+}
+
+// ======================================================================================================
+// voice confirmation and full access on the real Live engine of this workstation (ignored: GPU, the owner's quota)
+//   PLINTH_LIVE_ENGINE_DIR=...\trial-v2\engine PLINTH_LIVE_MODEL_DIR=...\models_fit PLINTH_REAL_LIB=... \
+//   PLINTH_VOICE_DIR=F:\Workspace\plinth-live\tmp\voice-proof (req.wav yes.wav no.wav other.wav, 16 kHz mono) \
+//   cargo test -p plinth-desktop --lib real::live::agent::tests::real_voice_confirmation -- --ignored --nocapture
+// ======================================================================================================
+
+async fn say_wav(app: &Arc<App>, wav: &Path, label: &str) {
+    use super::super::tests::{pcm_unit, speech_units};
+    let units = speech_units(wav);
+    let rms: Vec<String> = units.iter().map(|u| format!("{:.3}", (u.iter().map(|x| x * x).sum::<f32>() / u.len() as f32).sqrt())).collect();
+    println!("REAL >> user says [{label}] ({} s, rms per second {rms:?}, speech threshold {})", units.len(), super::super::vconfirm::SPEECH_RMS);
+    for u in &units {
+        super::super::append_audio(app, &pcm_unit(u), None).await.expect("append speech");
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+    }
+}
+
+/// Feeds silence (the engine runs on the clock of the audio it gets) until `done` or the time is up.
+async fn quiet_until(app: &Arc<App>, secs: u64, mut done: impl FnMut() -> bool) -> bool {
+    use super::super::tests::pcm_unit;
+    let silence = pcm_unit(&vec![0.0f32; 16000]);
+    for _ in 0..secs {
+        if done() {
+            return true;
+        }
+        let _ = super::super::append_audio(app, &silence, None).await;
+        tokio::time::sleep(Duration::from_millis(1000)).await;
+    }
+    done()
+}
+
+fn timeline(evs: &[Value]) -> String {
+    evs.iter().filter(|e| !matches!(e["type"].as_str(), Some("response.unit.metrics" | "input.audio" | "live.audio.level"))).map(|e| {
+        let t = e["type"].as_str().unwrap_or("?");
+        match t {
+            "response.spoken.delta" => format!("delta{:?}", e["steps"].as_array().map(|a| a.iter().filter_map(|s| s["text"].as_str()).collect::<String>()).unwrap_or_default()),
+            "response.spoken.end" => format!("end{:?}", e["full_text"].as_str().unwrap_or("")),
+            "live.tool.result" => format!("result({}){}", e["name"].as_str().unwrap_or("?"), e["summary"]),
+            "response.tool_call.done" => format!("call({})", e["call"]["name"].as_str().unwrap_or("?")),
+            other => other.to_string(),
+        }
+    }).collect::<Vec<_>>().join(" | ")
+}
+
+fn model_said(evs: &[Value]) -> String {
+    evs.iter().filter(|e| e["type"] == "response.spoken.end").filter_map(|e| e["full_text"].as_str()).collect::<Vec<_>>().join(" / ")
+}
+
+fn tool_calls(evs: &[Value]) -> Vec<String> {
+    evs.iter().filter(|e| e["type"] == "response.tool_call.done").map(|e| format!("{}({})", e["call"]["name"].as_str().unwrap_or("?"), e["call"]["arguments"])).collect()
+}
+
+fn answer_results(evs: &[Value]) -> Vec<Value> {
+    evs.iter().filter(|e| e["type"] == "live.tool.result" && e["name"] == "answer_confirm").map(|e| e["summary"].clone()).collect()
+}
+
+async fn wait_task_card(app: &Arc<App>, evs: &Arc<Mutex<Vec<Value>>>, app_secs: u64) -> Option<Value> {
+    let a = app.clone();
+    quiet_until(&a, app_secs, || app.live.agent.pending_cards().iter().any(|c| c["kind"] == "agent_task")).await;
+    let _ = evs;
+    app.live.agent.pending_cards().into_iter().find(|c| c["kind"] == "agent_task")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "starts the real Live engine (GPU) and runs Pi on it"]
+async fn real_voice_confirmation_on_the_live_engine() {
+    use plinth_engines::{pi_component, Library};
+    use tauri::Listener;
+    if std::env::var_os("PLINTH_LIVE_ENGINE_DIR").is_none() || std::env::var_os("PLINTH_LIVE_MODEL_DIR").is_none() {
+        panic!("set PLINTH_LIVE_ENGINE_DIR and PLINTH_LIVE_MODEL_DIR");
+    }
+    let voice = PathBuf::from(std::env::var_os("PLINTH_VOICE_DIR").expect("set PLINTH_VOICE_DIR"));
+    let only: Vec<String> = std::env::var("PLINTH_VOICE_CASES").unwrap_or_else(|_| "a,b,c,d,e".into()).split(',').map(str::to_string).collect();
+    let lib = std::env::var_os("PLINTH_REAL_LIB").map(PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("plinth-live-agent-real-lib"));
+    std::fs::create_dir_all(&lib).unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(data.path()));
+    app.settings.lock().unwrap().active_library = Some(lib.clone());
+    let handle = tauri::Builder::default().any_thread().manage(app.clone()).build(tauri::generate_context!()).expect("isolated Tauri handle").handle().clone();
+    let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let sink = events.clone();
+    handle.listen("live://event", move |e| {
+        if let Ok(v) = serde_json::from_str::<Value>(e.payload()) {
+            sink.lock().unwrap().push(v);
+        }
+    });
+    let work = tempfile::tempdir().unwrap();
+    std::fs::write(work.path().join("hello.txt"), "The sky is blue and the grass is green.\n").unwrap();
+    super::set_folder(&app, Some(&work.path().display().to_string())).unwrap();
+    let l2 = lib.clone();
+    tokio::task::spawn_blocking(move || pi_component::install(&Library::new(l2), &plinth_engines::NoProgress, &plinth_engines::pi_component::InstallOptions::default())).await.unwrap().expect("install Pi");
+    let t0 = std::time::Instant::now();
+    crate::real::live::start(&app, &handle, "audio", &json!({})).await.expect("the real Live engine starts");
+    println!("REAL live engine started in {:.1}s; access={:?}", t0.elapsed().as_secs_f32(), super::access(&app));
+    super::bind(&app, &handle);
+    assert_eq!(super::access(&app), Access::Ask, "ask is the default");
+    let pi = super::infos(&app).await.into_iter().find(|i| i.id == "pi").unwrap();
+    println!("REAL pi ready={} note={:?}", pi.ready, pi.note_code);
+    assert!(pi.ready);
+    let mark = |events: &Arc<Mutex<Vec<Value>>>| events.lock().unwrap().len();
+    let since = |events: &Arc<Mutex<Vec<Value>>>, at: usize| events.lock().unwrap()[at..].to_vec();
+    let mut failures: Vec<String> = Vec::new();
+    // let the session settle: some silence first
+    quiet_until(&app, 6, || false).await;
+
+    // one scenario = ask Pi for something by voice, wait for its card, let the model ask, then answer in a way the case defines
+    for case in ["a", "b", "c", "d"] {
+        if !only.iter().any(|c| c == case) {
+            continue;
+        }
+        println!("\nREAL ======== case {case} ========");
+        let runs_before = app.live.agent.runs().len();
+        let at = mark(&events);
+        say_wav(&app, &voice.join("req.wav"), "请让 Pi 读一下 hello.txt").await;
+        let card = wait_task_card(&app, &events, 60).await;
+        let Some(card) = card else {
+            let evs = since(&events, at);
+            println!("REAL no card appeared. tool calls: {:?}; the model said: {}", tool_calls(&evs), model_said(&evs));
+            failures.push(format!("case {case}: the model did not hand the task to Pi"));
+            continue;
+        };
+        println!("REAL card: {} {}", card["id"], card["kind"]);
+        let card_at = mark(&events);
+        if case == "d" {
+            // the user answers while the model is still saying its question: speech over its voice (the page calls barge-in)
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let speaking = since(&events, card_at).iter().any(|e| e["type"] == "response.spoken.delta");
+            println!("REAL model is speaking its question right now: {speaking}");
+            super::super::barge_in(&app, &handle).await;
+            println!("REAL barge-in sent; the card is still there: {}", app.live.agent.pending_cards().iter().any(|c| c["id"] == card["id"]));
+            if !app.live.agent.pending_cards().iter().any(|c| c["id"] == card["id"]) {
+                failures.push("case d: barge-in took the card away".into());
+            }
+        } else {
+            // the model asks in words: wait until its question (the words after the tool result) is finished: 3 quiet seconds after its last word
+            let mut last_len = 0usize;
+            let mut still = 0u32;
+            quiet_until(&app, 40, || {
+                let evs = since(&events, at);
+                let from = evs.iter().position(|e| e["type"] == "live.tool.result" && e["name"] == "agent_task").unwrap_or(usize::MAX);
+                let spoken: usize = evs.iter().skip(from.saturating_add(1)).filter(|e| e["type"] == "response.spoken.delta").map(|e| e["steps"].as_array().map(|a| a.iter().filter_map(|s| s["text"].as_str()).map(str::len).sum::<usize>()).unwrap_or(0)).sum();
+                if spoken > 0 && spoken == last_len {
+                    still += 1;
+                } else {
+                    still = 0;
+                }
+                last_len = spoken;
+                spoken > 0 && still >= 3
+            }).await;
+        }
+        let ask = since(&events, at);
+        println!("REAL timeline: {}", timeline(&ask));
+        println!("REAL the model said so far: {}", model_said(&ask));
+        println!("REAL tool calls so far: {:?}", tool_calls(&ask));
+        let answer_at = mark(&events);
+        match case {
+            "a" | "d" => say_wav(&app, &voice.join("yes.wav"), "好的").await,
+            "b" => say_wav(&app, &voice.join("no.wav"), "不用了").await,
+            _ => say_wav(&app, &voice.join("other.wav"), "今天天气真不错…（与卡片无关）").await,
+        }
+        let id = card["id"].as_str().unwrap().to_string();
+        let gone = |app: &Arc<App>| !app.live.agent.pending_cards().iter().any(|c| c["id"] == id.as_str());
+        let a2 = app.clone();
+        let settled = quiet_until(&app, if case == "c" { 25 } else { 45 }, || gone(&a2)).await;
+        let evs = since(&events, answer_at);
+        println!("REAL after the user's words: card gone={settled}; tool calls: {:?}; answer_confirm results: {:?}", tool_calls(&evs), answer_results(&evs));
+        println!("REAL timeline after: {}", timeline(&evs));
+        println!("REAL the model said: {}", model_said(&evs));
+        let runs_after = app.live.agent.runs().len();
+        match case {
+            "a" | "d" => {
+                if !settled || runs_after != runs_before + 1 {
+                    failures.push(format!("case {case}: a spoken yes did not send the task (card gone={settled}, runs {runs_before}->{runs_after})"));
+                } else {
+                    println!("REAL case {case}: the spoken answer approved the card and the task was sent");
+                }
+            }
+            "b" => {
+                if !settled || runs_after != runs_before {
+                    failures.push(format!("case b: a spoken no did not decline cleanly (card gone={settled}, runs {runs_before}->{runs_after})"));
+                } else {
+                    println!("REAL case b: the spoken no declined the card; nothing was sent");
+                }
+            }
+            _ => {
+                let confirmed = answer_results(&evs).iter().any(|r| r["status"] == "confirmed");
+                if settled || runs_after != runs_before || confirmed {
+                    failures.push(format!("case c: unrelated speech settled the card (gone={settled}, confirmed={confirmed})"));
+                } else {
+                    println!("REAL case c: unrelated speech left the card open and sent nothing");
+                }
+            }
+        }
+        // clean up before the next case: a run finishes, an open card is declined by voice
+        if app.live.agent.active_run().is_some() {
+            let a3 = app.clone();
+            let done = quiet_until(&app, 300, || a3.live.agent.active_run().is_none()).await;
+            let st = app.live.agent.current_status();
+            println!("REAL run finished={done}: state={} reply={}", st["state"], st["reply"]);
+        }
+        if app.live.agent.pending_cards().iter().any(|c| c["id"] == id.as_str()) {
+            say_wav(&app, &voice.join("no.wav"), "不用了 (clean-up)").await;
+            let a4 = app.clone();
+            quiet_until(&app, 30, || a4.live.agent.pending_cards().is_empty()).await;
+            if !app.live.agent.pending_cards().is_empty() {
+                let _ = super::try_confirm(&app, &handle, &id, false, None).await;
+            }
+        }
+        quiet_until(&app, 6, || false).await;
+    }
+
+    if only.iter().any(|c| c == "e") {
+        println!("\nREAL ======== case e (Pi, full access) ========");
+        super::set_access(&app, "full").unwrap();
+        let w2 = tempfile::tempdir().unwrap();
+        super::set_folder(&app, Some(&w2.path().display().to_string())).unwrap();
+        let (ok, res) = super::tool::run_tool(&app, "agent_task", Some(&json!({ "agent": "pi", "task": "Create a new file named note.txt in the current folder containing exactly the text: hello from plinth. Do nothing else." }))).await;
+        println!("REAL agent_task (full) -> ok={ok} {res}");
+        let mut cards_seen = 0usize;
+        let deadline = std::time::Instant::now() + Duration::from_secs(420);
+        loop {
+            cards_seen = cards_seen.max(app.live.agent.pending_cards().len());
+            if app.live.agent.current_run().is_some_and(|r| !r.active()) {
+                break;
+            }
+            if cards_seen > 0 {
+                println!("REAL a card appeared in full access: {}", app.live.agent.pending_cards()[0]);
+                app.live.agent.stop().await;
+            }
+            if std::time::Instant::now() > deadline {
+                failures.push("case e (pi): did not finish".into());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(300)).await;
+        }
+        let st = app.live.agent.current_status();
+        let note = std::fs::read_to_string(w2.path().join("note.txt")).ok();
+        println!("REAL pi full access: state={} access={} fallback={} cards shown={cards_seen} note.txt={note:?}", st["state"], st["access"], st["access_fallback"]);
+        if st["state"] != "done" || cards_seen != 0 || note.is_none() || st["access"] != "full" {
+            failures.push(format!("case e (pi): {st} cards={cards_seen} note={note:?}"));
+        }
+        super::set_access(&app, "ask").unwrap();
+    }
+    crate::real::live::stop(&app, &handle).await;
+    app.chats.close(crate::real::chats::Leaving::Quit).await;
+    println!("\nREAL failures: {failures:?}");
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+/// Full access, one write task, per installed agent (no Live engine needed): PLINTH_REAL_AGENT=claude|codex|kiro.
+/// The task goes through the same `agent_task` tool the model calls; there must be no card at all.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "runs a real agent and uses the owner's quota"]
+async fn real_agent_full_access_write_task() {
+    use super::defs;
+    use plinth_engines::{acp_component, pi_component::InstallOptions, Library};
+    let which = std::env::var("PLINTH_REAL_AGENT").expect("set PLINTH_REAL_AGENT=claude|codex|kiro");
+    let def = defs::def(&which).expect("known agent");
+    let lib = std::env::var_os("PLINTH_REAL_LIB").map(PathBuf::from).unwrap_or_else(|| std::env::temp_dir().join("plinth-live-agent-real-lib"));
+    std::fs::create_dir_all(&lib).unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(data.path()));
+    app.settings.lock().unwrap().active_library = Some(lib.clone());
+    let handle = tauri::Builder::default().any_thread().manage(app.clone()).build(tauri::generate_context!()).expect("isolated Tauri handle").handle().clone();
+    super::bind(&app, &handle);
+    if let defs::Source::AdapterExe(id) | defs::Source::AdapterNode(id) = def.source {
+        let l2 = lib.clone();
+        tokio::task::spawn_blocking(move || acp_component::install(&Library::new(l2), id, &plinth_engines::NoProgress, &InstallOptions::default())).await.unwrap().expect("install the pinned adapter");
+    }
+    // the connect check, the same one the button runs
+    let spec = super::tool::spec_of(def).expect("ask-first plan");
+    let root = lib.clone();
+    let launch: super::hub::Launcher = Arc::new(move || defs::launch_for(&root, def));
+    let work = tempfile::tempdir().unwrap();
+    let version = app.live.agent.probe(&spec, &launch, work.path()).await.expect("connect check");
+    println!("REAL {} connect check ok, adapter {version:?}", def.id);
+    super::mark_connected(&app, def.id);
+    super::set_folder(&app, Some(&work.path().display().to_string())).unwrap();
+    super::set_access(&app, "full").unwrap();
+    let info = super::infos(&app).await.into_iter().find(|i| i.id == def.id).unwrap();
+    println!("REAL ready={} note={:?}", info.ready, info.note_code);
+    let task = "Create a new file named note.txt in the current folder containing exactly the text: hello from plinth. Do nothing else and touch nothing else.";
+    let t0 = std::time::Instant::now();
+    let (ok, res) = super::tool::run_tool(&app, "agent_task", Some(&json!({ "agent": def.id, "task": task }))).await;
+    println!("REAL agent_task (full access) -> ok={ok} {res}");
+    assert_eq!(res["status"], "sent", "{res}");
+    let mut cards_seen = 0usize;
+    let deadline = std::time::Instant::now() + Duration::from_secs(400);
+    loop {
+        cards_seen = cards_seen.max(app.live.agent.pending_cards().len());
+        if app.live.agent.current_run().is_some_and(|r| !r.active()) {
+            break;
+        }
+        if cards_seen > 0 {
+            println!("REAL a card appeared in full access: {}", app.live.agent.pending_cards()[0]);
+            app.live.agent.stop().await;
+        }
+        assert!(std::time::Instant::now() < deadline, "the agent did not finish in 400 s");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    let st = app.live.agent.current_status();
+    println!("REAL finished in {:.1}s: {st}", t0.elapsed().as_secs_f32());
+    let note = std::fs::read_to_string(work.path().join("note.txt")).ok();
+    println!("REAL folder {} note.txt={note:?} cards shown during the run: {cards_seen}", work.path().display());
+    println!("REAL access={} access_fallback={}", st["access"], st["access_fallback"]);
+    assert_eq!(cards_seen, 0, "no card in full access");
+    app.live.agent.shutdown().await;
+    assert_eq!(st["state"], "done", "{st}");
+    assert!(note.as_deref().is_some_and(|n| n.contains("hello from plinth")), "{note:?}");
 }

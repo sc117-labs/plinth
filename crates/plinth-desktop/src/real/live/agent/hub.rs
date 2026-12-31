@@ -628,11 +628,11 @@ impl Hub {
         }
         self.rec(&conversation, "confirm", &format!("确认把任务发给 {}：{}", req.agent.name, report::cap(&req.task.replace('\n', " "), 160)), "agent_task", "pending");
         self.live_event(json!({ "type": "live.confirm.request", "card": task_card(&id, &req) }));
-        self.standalone_waiting_for_click(&req.agent);
+        self.standalone_waiting_for_answer(&req.agent);
         id
     }
 
-    fn standalone_waiting_for_click(&self, _agent: &AgentSpec) {
+    fn standalone_waiting_for_answer(&self, _agent: &AgentSpec) {
         // The tool result already told the model; nothing more to say until the click.
     }
 

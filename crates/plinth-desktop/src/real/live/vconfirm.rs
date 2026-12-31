@@ -100,11 +100,6 @@ impl VoiceState {
         let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         g.disarmed = true;
     }
-
-    #[cfg(test)]
-    pub fn speech_units(&self) -> u64 {
-        self.inner.lock().unwrap_or_else(|p| p.into_inner()).seq
-    }
 }
 
 /// Whether a card is still waiting for an answer, in either card store.

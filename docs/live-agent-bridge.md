@@ -15,7 +15,7 @@ Code: `crates/plinth-desktop/src/real/live/agent/` (bridge), `crates/plinth-engi
    session, sets its ask-first mode, reads that back, and stops the process again. No prompt is sent.
 2. The user chooses a working folder in a folder dialog (`live_agent_folder`). The model never sets it.
 3. In a call the model may call `agent_task{agent, task}`. In the default **ask** access that puts a card on
-   screen (`kind: "agent_task"`, task text editable) and the tool answers at once with `waiting_for_user`. In **full**
+   screen (`kind: "agent_task"`, task text editable) and the tool answers at once with `waiting_for_answer`. In **full**
    access (see below) the task is sent at once and the tool answers `sent`.
 4. The user answers the card by **voice** (the voice model calls `answer_confirm{allow}`, see below) or by **click**
    (`live_confirm {id, allow: true, text?}`); whichever comes first wins. Only an answer (or full access) sends a message to
