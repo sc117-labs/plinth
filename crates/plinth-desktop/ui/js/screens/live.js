@@ -2,14 +2,14 @@
 // follows the microphone or the reply, live captions and a dock of round controls. Engine paths, start
 // parameters, the transcript and tool results sit in side sheets. The call itself lives in ../live/call.js,
 // so leaving this page keeps it going; the top-bar pill shows it elsewhere. Write tools need a click.
-import { $, esc, ico, toast, openDlg, closeDlg, applyVars, confirmDialog } from '../util.js';
+import { $, esc, ico, toast, openDlg, closeDlg, applyVars, confirmDialog, msgHtml } from '../util.js';
 import { api } from '../api.js';
 import { t, ta, raw, msgText, parseCoded, fmtDateTime, hasKey } from '../i18n.js';
 import { composing } from '../compose.js';
 import { liveStats, formatFigure, captionText } from '../live/protocol.js';
 import * as session from '../live/call.js';
 import { syncAgentCards, runHtml, elapsedText, paintAgentSettings, stateText, actionText as agentActionText, TERMINAL } from '../live/agentview.js';
-import { settingsBody, statusHtml, inUseHtml, setTier, contextWarnKey } from '../live/settings.js';
+import { settingsBody, statusHtml, inUseHtml, setTier, contextWarnKey, advancedBody } from '../live/settings.js';
 import { infoButton, toggleInfo, watchInfos } from '../live/info.js';
 
 const { call } = session;
@@ -105,7 +105,7 @@ function settingsSheet(status) {
 
 function logSheet() {
   return sheet('dlg-live-log', 'live.log_title', `
-    <section class="live-sheet-section" id="live-convs-card" hidden aria-labelledby="live-convs-t">
+    <section class="live-sheet-section" id="live-convs-card" aria-labelledby="live-convs-t">
       <h3 class="t-item" id="live-convs-t">${esc(t('live.convs_title'))}</h3>
       <p class="t-meta">${esc(t('live.convs_note'))}</p>
       <div id="live-convs"></div>
@@ -137,6 +137,7 @@ function drawShell(root, status) {
           <button type="button" class="live-top-btn" data-action="live-open-log" aria-haspopup="dialog">${ico('chat', true)}<span>${esc(t('live.open_log'))}</span></button>
           <button type="button" class="live-top-btn" data-action="live-open-settings" aria-haspopup="dialog">${ico('settings', true)}<span>${esc(t('live.open_settings'))}</span></button>
         </div>
+        <p class="live-req-line">${esc(t('live.requirements'))}</p>
       </header>
       <div id="live-notice" class="live-notice" role="status" hidden></div>
       <div class="live-center">
@@ -189,7 +190,9 @@ function errorText(state) {
 function errorBlockHtml(state) {
   const detail = errorText(state);
   if (!detail) return '';
-  return `<div class="err-block" role="alert">${ico('error')}<div class="grow"><p class="t-meta">${esc(t('live.error', { detail }))}</p></div></div>`;
+  const coded = state.error?.code && !call.lastError ? state.error : parseCoded(call.lastError || '');
+  const line = coded ? msgHtml(coded) : esc(detail);
+  return `<div class="err-block" role="alert">${ico('error')}<div class="grow"><p class="t-meta">${line}</p></div></div>`;
 }
 
 function breakdownHtml(b) {
@@ -448,25 +451,40 @@ function entryHtml(x) {
   return `<p class="live-history-row${x.kind === 'user' ? ' is-user' : ''}">${chip}${esc(entryText(x))}</p>`;
 }
 
+function logErrorHtml(err, action, id = '') {
+  const said = err?.code ? msgText(err) : String(err?.message || err || '');
+  const key = action === 'live-log-retry' ? 'live.convs_error' : 'live.conv_error';
+  return `<div class="live-log-error"><p class="live-row-line" role="alert">${ico('warning', true)}<span>${esc(said || t(key))}</span></p><div class="live-row-actions"><button type="button" class="btn btn-outline sm" data-action="${action}"${id ? ` data-id="${esc(id)}"` : ''}>${ico('refresh', true)}<span>${esc(t('live.retry'))}</span></button></div></div>`;
+}
+
+function convEntryBody(id, open) {
+  if (!open) return '';
+  if (view.convEntriesError) return `<div class="live-conv-entries">${logErrorHtml(view.convEntriesError, 'live-conv-retry', id)}</div>`;
+  if (!view.convEntries) return `<p class="t-meta live-log-state" role="status">${esc(t('live.loading'))}</p>`;
+  const html = view.convEntries.length ? view.convEntries.slice(-30).map(entryHtml).join('') : `<p class="t-meta">${esc(t('live.no_transcript'))}</p>`;
+  return `<div class="live-conv-entries">${html}</div>`;
+}
+
 function convsHtml() {
   const busy = session.isActive() || call.starting;
+  const state = view.historyState || 'ready';
+  if (state === 'loading') return `<p class="t-meta live-log-state" role="status">${esc(t('live.convs_loading'))}</p>`;
+  if (state === 'error') return logErrorHtml(view.historyError, 'live-log-retry');
+  if (!view.history?.length) return `<p class="t-meta live-log-state">${esc(t('live.convs_empty'))}</p>`;
   return (view.history || []).map((conv) => {
     const id = String(conv.id);
     const open = view.openConv === id;
-    let entries = '';
-    if (open) {
-      if (!view.convEntries) entries = `<p class="t-meta">${esc(t('monitor.loading'))}</p>`;
-      else entries = view.convEntries.length ? view.convEntries.slice(-30).map(entryHtml).join('') : `<p class="t-meta">${esc(t('live.no_transcript'))}</p>`;
-    }
+    const n = Number(conv.count) || 0;
+    const count = t(n === 1 ? 'live.conv_count_one' : 'live.conv_count', { n });
     return `<article class="live-conv" data-conv="${esc(id)}">
       <p class="live-conv-title">${esc(convTitle(conv))}</p>
-      <p class="t-meta">${esc(fmtDateTime(conv.updated_ms))} · ${esc(t('live.conv_count', { n: Number(conv.count) || 0 }))}</p>
+      <p class="t-meta">${esc(fmtDateTime(conv.updated_ms))} · ${esc(count)}</p>
       <div class="chips">
         <button type="button" class="btn btn-outline sm" data-action="live-continue" data-id="${esc(id)}"${busy ? ' disabled' : ''}>${esc(t('live.conv_continue'))}</button>
         <button type="button" class="btn btn-ghost sm" data-action="live-view-conv" data-id="${esc(id)}" aria-expanded="${open ? 'true' : 'false'}">${esc(t(open ? 'live.conv_hide' : 'live.conv_show'))}</button>
         <button type="button" class="btn btn-ghost sm" data-action="live-delete-conv" data-id="${esc(id)}"${busy ? ' disabled' : ''}>${esc(t('chats.delete'))}</button>
       </div>
-      ${entries ? `<div class="live-conv-entries">${entries}</div>` : ''}
+      ${convEntryBody(id, open)}
     </article>`;
   }).join('');
 }
@@ -481,15 +499,50 @@ function resumeHtml() {
   return `<button type="button" class="live-top-btn live-resume-btn" data-action="live-continue" data-id="${esc(String(last.id))}">${ico('reset', true)}<span>${esc(t('live.resume_last', { title: convTitle(last) }))}</span></button>`;
 }
 
-async function loadHistory() {
+async function loadHistory(focusRetry = false) {
   const mine = view;
   if (!mine) return;
-  let list = null;
-  // Without the history commands the section and the resume button simply stay away.
-  try { list = await api.liveHistoryList(); } catch { list = null; }
-  if (view !== mine) return;
-  mine.history = Array.isArray(list) ? list : null;
+  mine.historyState = 'loading';
+  mine.historyError = null;
   refresh(el());
+  let list = null;
+  let failure = null;
+  // Without the history command the section explains that there is nothing saved yet.
+  try { list = await api.liveHistoryList(); } catch (e) { failure = e; }
+  if (view !== mine) return;
+  if (failure) {
+    mine.historyState = 'error';
+    mine.history = null;
+    mine.historyError = failure?.coded || { message: String(failure?.message || failure) };
+  } else {
+    mine.historyState = 'ready';
+    mine.history = Array.isArray(list) ? list : [];
+  }
+  refresh(el());
+  if (focusRetry) {
+    const root = el();
+    (root?.querySelector('#dlg-live-log [data-action="live-log-retry"]') || root?.querySelector('#dlg-live-log [data-action="dlg-close"]'))?.focus();
+  }
+}
+
+async function loadConvEntries(id, after = null) {
+  const mine = view;
+  if (!mine) return;
+  mine.convEntries = null;
+  mine.convEntriesError = null;
+  refresh(el());
+  let entries = [];
+  let failure = null;
+  try { entries = (await api.liveHistoryGet(id))?.entries || []; } catch (e) { failure = e; }
+  if (view !== mine || mine.openConv !== id) return;
+  if (failure) {
+    mine.convEntriesError = failure?.coded || { message: String(failure?.message || failure) };
+    mine.convEntries = [];
+  } else {
+    mine.convEntries = entries;
+  }
+  refresh(el());
+  after?.();
 }
 
 /** Calls the Pilot back into the same conversation, so it keeps the choice and the settings. */
@@ -567,7 +620,7 @@ function confirmCardHtml(card) {
   return `<article class="card live-confirm-card" data-confirm-id="${esc(id)}" tabindex="-1">
     <header>
       <span class="badge sand plain">${esc(t('live.confirm_needed'))}</span>
-      <h2 class="t-card-title">${esc(title)}</h2>${info.length ? infoButton(info) : ''}
+      <h2 class="t-card-title">${esc(title)}</h2>${info.length ? infoButton(info, 'live.info', id) : ''}
     </header>
     <p class="t-item">${esc(body)}</p>
     <div class="live-confirm-meta">${rows}</div>
@@ -601,11 +654,9 @@ function toolStatusLabel(status) {
 }
 
 function toolCardHtml(tool) {
-  const args = tool.args == null ? '' : (typeof tool.args === 'string' ? tool.args : JSON.stringify(tool.args));
   const result = tool.result == null ? '' : toolResultHtml(tool.name, tool.result, `card-${tool.id}`);
   return `<article class="live-tool-card" data-tool-id="${esc(tool.id)}" data-status="${esc(tool.status)}">
     <header><span class="t-item">${esc(toolName(tool.name))}</span><span class="chip sm">${esc(toolStatusLabel(tool.status))}</span></header>
-    ${args && args !== '{}' ? `<p class="t-meta">${esc(t('live.tool_args'))} <code class="mono">${esc(args.length > 400 ? args.slice(0, 400) + '…' : args)}</code></p>` : ''}
     ${result ? `<p class="t-meta">${esc(t('live.tool_result'))}</p>${result}` : ''}
   </article>`;
 }
@@ -645,7 +696,7 @@ function refreshDynamic(root) {
     } else {
       noticeEl.hidden = false;
       if (n.kind === 'renewing') setHtml(noticeEl, `${ico('refresh', true)}<span>${esc(t('live.context_renewing'))}</span>`);
-      else if (n.kind === 'renewed') setHtml(noticeEl, `<div class="grow"><p class="t-item">${esc(t('live.context_renewed'))}</p>${n.summary ? infoButton([{ icon: 'chat', text: String(n.summary).slice(0, 400) }], 'live.context_summary_label') : ''}</div>`);
+      else if (n.kind === 'renewed') setHtml(noticeEl, `${ico('refresh', true)}<p class="t-item grow">${esc(t('live.context_renewed'))}</p>${n.summary ? infoButton([{ icon: 'chat', text: String(n.summary).slice(0, 400) }], 'live.context_summary_label') : ''}`);
       else setHtml(noticeEl, `${ico('error', true)}<span>${esc(t('live.context_renew_failed'))}</span>`);
     }
   }
@@ -655,7 +706,7 @@ function refreshDynamic(root) {
   setHtml($('#live-deploy', root), deployHtml());
   const convs = $('#live-convs-card', root);
   if (convs) {
-    convs.hidden = !view.history?.length;
+    convs.hidden = false;
     setHtml($('#live-convs', root), convsHtml());
   }
   const caption = $('#live-subtitle', root);
@@ -683,7 +734,7 @@ function refreshDynamic(root) {
         if (dlg?.open) closeDlg(dlg);
       }
       // Typing in a task is not interrupted by the next card.
-      if (!document.activeElement?.matches?.('.live-agent-task')) (agentCard || confirms.querySelector('.live-confirm-card'))?.focus();
+      if (!document.activeElement?.matches?.('.live-agent-task')) (agentCard || confirms.querySelector('.live-confirm-card'))?.focus({ preventScroll: true });
     }
   }
   const run = session.visibleRun();
@@ -906,7 +957,11 @@ function refresh(root) {
   refreshDynamic(root);
   paintOrb(root);
   ensureLoop();
-  if (focused && (!focused.isConnected || !focused.getClientRects().length)) focusMain(root);
+  if (focused && (!focused.isConnected || !focused.getClientRects().length)) {
+    const open = root?.querySelector('dialog[open]');
+    if (open) (open.querySelector('[data-action="dlg-close"]') || open).focus?.();
+    else focusMain(root);
+  }
 }
 
 /** The call shown in the top bar while another page is open. */
@@ -1055,11 +1110,21 @@ async function pickPath(which) {
   const engineDir = which === 'engine' ? folder : (engineField?.value ?? (comp.source === 'settings' ? comp.dir || '' : ''));
   const modelDir = which === 'model' ? folder : (modelField?.value ?? (model.source === 'settings' ? model.dir || '' : ''));
   try {
+    const prevKind = call.statusInfo?.engine?.kind || 'llama_cpp';
+    const activeAction = document.activeElement?.dataset?.action || '';
     const next = await api.liveSetPaths(engineDir, modelDir);
     session.setStatusInfo(next);
-    if (engineField) engineField.value = engineDir;
-    if (modelField) modelField.value = modelDir;
+    if (prevKind !== (next?.engine?.kind || 'llama_cpp')) {
+      const advanced = $('#live-advanced-body', root);
+      if (advanced) advanced.innerHTML = advancedBody(next);
+      if (view) view.paramsDirty = false;
+    }
+    const ef = $('#live-engine-dir', root);
+    if (ef) ef.value = engineDir;
+    const mf = $('#live-model-dir', root);
+    if (mf) mf.value = modelDir;
     refresh(root);
+    if (activeAction) root.querySelector(`[data-action="${CSS.escape(activeAction)}"]`)?.focus();
     toast(t('live.paths_saved'), 'save');
   } catch (e) {
     toast(t('live.save_failed', { detail: e?.message || String(e) }), 'error');
@@ -1096,23 +1161,27 @@ const ACTIONS = {
     if (c) void session.start({ params: c.params, conversationId: c.conversationId, stopInstance: true });
   },
   'live-conflict-dismiss': () => { session.dismissConflict(); },
+  'live-log-retry': () => { void loadHistory(true); },
+  'live-conv-retry': (b) => {
+    const id = b.dataset.id;
+    if (!view || !id) return;
+    void loadConvEntries(id, () => {
+      const root = el();
+      (root?.querySelector(`[data-action="live-conv-retry"][data-id="${CSS.escape(id)}"]`) || root?.querySelector(`[data-action="live-view-conv"][data-id="${CSS.escape(id)}"]`))?.focus();
+    });
+  },
   async 'live-view-conv'(b) {
     const mine = view;
     const id = b.dataset.id;
     if (!mine) return;
-    const redraw = () => {
-      refresh(el());
-      el()?.querySelector(`[data-action="live-view-conv"][data-id="${CSS.escape(id)}"]`)?.focus();
-    };
+    const btn = () => el()?.querySelector(`[data-action="live-view-conv"][data-id="${CSS.escape(id)}"]`);
     mine.openConv = mine.openConv === id ? null : id;
     mine.convEntries = null;
-    redraw();
+    mine.convEntriesError = null;
+    refresh(el());
+    btn()?.focus();
     if (mine.openConv !== id) return;
-    let entries = [];
-    try { entries = (await api.liveHistoryGet(id))?.entries || []; } catch (e) { toast(e?.message || String(e), 'error'); }
-    if (view !== mine || mine.openConv !== id) return;
-    mine.convEntries = entries;
-    redraw();
+    void loadConvEntries(id, () => btn()?.focus());
   },
   async 'live-delete-conv'(b) {
     const id = b.dataset.id;
@@ -1188,13 +1257,22 @@ const ACTIONS = {
     const engineDir = $('#live-engine-dir', root)?.value ?? '';
     const modelDir = $('#live-model-dir', root)?.value ?? '';
     try {
+      const prevKind = call.statusInfo?.engine?.kind || 'llama_cpp';
       const status = await api.liveSetPaths(engineDir, modelDir);
       if (!view) return;
       session.setStatusInfo(status);
-      drawShell(root, status);
+      if (prevKind !== (status?.engine?.kind || 'llama_cpp')) {
+        const advanced = $('#live-advanced-body', root);
+        if (advanced) advanced.innerHTML = advancedBody(status);
+        view.paramsDirty = false;
+      }
+      const ef = $('#live-engine-dir', root);
+      if (ef) ef.value = engineDir;
+      const mf = $('#live-model-dir', root);
+      if (mf) mf.value = modelDir;
       refresh(root);
-      openDlg($('#dlg-live-settings', root));
       void refreshDevices(root);
+      root.querySelector('[data-action="live-save-paths"]')?.focus();
       toast(t('live.paths_saved'), 'save');
     } catch (e) {
       toast(t('live.save_failed', { detail: e?.message || String(e) }), 'error');
@@ -1317,7 +1395,7 @@ export async function render() {
     call.state.status = 'error';
     call.state.error = { detail: listenError };
   }
-  view = { paramsDirty: false, lvl: 0, raf: 0, lastVoiceAt: -Infinity, off: null, history: null, openConv: null, convEntries: null, rawOpen: new Set() };
+  view = { paramsDirty: false, lvl: 0, raf: 0, lastVoiceAt: -Infinity, off: null, history: null, historyState: 'loading', historyError: null, openConv: null, convEntries: null, convEntriesError: null, rawOpen: new Set() };
   session.restoreFromStatus(status);
   drawShell(root, status);
   const offInfos = watchInfos(root);

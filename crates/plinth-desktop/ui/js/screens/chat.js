@@ -8,10 +8,10 @@
 // sent, and the line above the composer says so for a cloud service. js/attachments.js holds
 // the rules (what a file is, how big it may be, what the chip says); this screen reads the file, keeps one copy in the message
 // and asks the backend whether the running model can see (the same facts the library card shows).
-import { $, esc, ico, bad, toast, toastPlace, errorBlock, errParts, redrawKeepFocus, copyText, markCopied, infoDialog } from '../util.js';
+import { $, esc, ico, bad, toast, toastPlace, errorBlock, errParts, redrawKeepFocus, copyText, markCopied, infoDialog, msgHtml as backendMsgHtml } from '../util.js';
 import { S, running } from '../store.js';
 import { api, listen } from '../api.js';
-import { t, th, ta, lz, raw, getLang } from '../i18n.js';
+import { t, th, ta, lz, raw, getLang, parseCoded } from '../i18n.js';
 import { IMAGE_EXT, TEXT_EXT, kindOf, problemOf, removeAt, sizeLabel, chipHtml, messageHtml } from '../attachments.js';
 import { context, room } from '../chat-context.js';
 import { isKept, readInParts } from '../documents.js';
@@ -151,8 +151,14 @@ export function draftText() { return S.chat.draft ?? ''; }
 let dictationBase = null;
 function updateVoiceUi() {
   if (!el() || el().hidden) return;
+  const active = document.activeElement;
+  const micFocused = active?.id === 'chat-mic';
+  const voiceFocused = !!active && !!active.closest?.('#chat-part-voice');
   side.put('chat-part-mic', micHtml());
   side.put('chat-part-voice', voiceStatusHtml());
+  // Replacing the button or the status strip must not drop keyboard focus on the floor.
+  if (micFocused) $('#chat-mic')?.focus({ preventScroll: true });
+  else if (voiceFocused) ($('#chat-part-voice button') || $('#chat-mic') || $('#chat-in'))?.focus({ preventScroll: true });
 }
 const dictation = new DictationController({
   api,
@@ -217,9 +223,15 @@ function voiceStatusHtml() {
     return `<div class="chat-voice-row" id="chat-voice-status" role="status">${loader}<span class="grow">${esc(text)}</span><button type="button" class="btn btn-outline sm chat-voice-cancel" data-action="chat-voice-cancel">${esc(t('chat.voice_cancel'))}</button></div>`;
   }
   if (phase === 'error') {
-    const parts = errParts(typeof dictation.error === 'string' ? { message: dictation.error } : dictation.error);
-    const text = parts.what && parts.why ? `${parts.what}${t('sep.sentence')}${parts.why}` : (parts.what || String(dictation.error?.message || dictation.error || ''));
-    return `<div class="chat-voice-row is-error" id="chat-voice-status" role="alert">${ico('warning')}<span class="grow">${esc(text)}</span><button type="button" class="btn btn-outline sm" data-action="chat-voice-retry">${esc(t('chat.voice_retry'))}</button><button type="button" class="btn btn-ghost sm" data-action="chat-voice-cancel">${esc(t('chat.voice_dismiss'))}</button></div>`;
+    const coded = parseCoded(dictation.error) || (dictation.error && typeof dictation.error === 'object' && dictation.error.code ? dictation.error : null);
+    let text;
+    if (coded) text = backendMsgHtml(coded);
+    else {
+      const parts = errParts(typeof dictation.error === 'string' ? { message: dictation.error } : dictation.error);
+      const plain = parts.what && parts.why ? `${parts.what}${t('sep.sentence')}${parts.why}` : (parts.what || String(dictation.error?.message || dictation.error || ''));
+      text = esc(plain);
+    }
+    return `<div class="chat-voice-row is-error" id="chat-voice-status" role="alert">${ico('warning')}<span class="grow">${text}</span><button type="button" class="btn btn-outline sm" data-action="chat-voice-retry">${esc(t('chat.voice_retry'))}</button><button type="button" class="btn btn-ghost sm" data-action="chat-voice-cancel">${esc(t('chat.voice_dismiss'))}</button></div>`;
   }
   return '';
 }

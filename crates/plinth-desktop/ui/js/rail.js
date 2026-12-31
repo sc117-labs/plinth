@@ -14,7 +14,7 @@ export const RAIL = [
   { id: 'help', icon: 'help', label: lz('common.help'), foot: true },
 ];
 
-const item = (e) => `<a class="rail-item" href="#/${e.id}" data-nav="${e.id}"><svg class="icon" aria-hidden="true"><use href="vendor/sprite.svg#i-${e.icon}"/></svg><span>${e.label}</span></a>`;
+const item = (e) => `<a class="rail-item" href="#/${e.id}" data-nav="${e.id}"><svg class="icon" aria-hidden="true"><use href="vendor/sprite.svg#i-${e.icon}"/></svg><span class="rail-label"><span>${e.label}</span>${e.id === 'live' ? `<span class="rail-beta">${lz('live.beta_badge')}</span>` : ''}</span></a>`;
 
 export function renderRail() {
   const rail = document.querySelector('.rail');

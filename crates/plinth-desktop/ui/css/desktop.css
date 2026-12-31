@@ -9,6 +9,8 @@
 .rail { gap: var(--space-4); overflow-y: auto; }
 .rail .brand { margin-bottom: var(--space-8); flex: none; }
 .rail-item { min-height: 60px; }
+.rail-label { display: inline-flex; align-items: center; justify-content: center; gap: var(--space-2); min-width: 0; max-width: 100%; }
+.rail-beta { display: inline-flex; align-items: center; height: 17px; padding: 0 var(--space-2); border-radius: var(--radius-full); background: var(--color-badge-sand); color: var(--color-badge-ink); font: var(--type-badge-plain); letter-spacing: var(--type-badge-plain-ls); white-space: nowrap; }
 .rail-foot { width: 100%; }
 .rail-foot .rail-item { margin-top: 0; }
 

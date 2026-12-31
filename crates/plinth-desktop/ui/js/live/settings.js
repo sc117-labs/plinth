@@ -116,15 +116,15 @@ export function statusHtml(status, dl) {
         <p class="live-row-line">${esc(t('live.engine_no_download'))}</p>
         <div class="live-row-actions"><button type="button" class="btn btn-outline sm" data-action="live-pick-engine">${ico('folder', true)}<span>${esc(t('live.choose_folder'))}</span></button></div>
       </li>`;
-  const modelHead = `<div class="live-row-head">${ico('download', true)}<span class="t-item">${esc(t('live.row_model'))}</span>${model.installed ? chip('ok', t('live.row_ready')) : chip('warn', t('live.row_missing'))}${model.installed ? '' : infoButton([
+  const modelHead = `<div class="live-row-head">${ico('download', true)}<span class="t-item">${esc(t('live.row_model'))}</span>${model.installed ? chip('ok', t('live.row_ready')) : chip('warn', t('live.row_missing'))}${infoButton([
     { icon: 'download', text: t('live.model_info_all') },
     { icon: 'resume', text: t('live.model_info_resume') },
     { icon: 'globe', text: t('live.model_info_mirror') },
   ])}</div>`;
-  const modelBody = model.installed
-    ? (modelFile ? `<p class="live-row-line mono">${esc(modelFile)}</p>` : '')
-    : `${modelDownloadHtml(dl)}${running ? '' : `${tierPicker.picker}<div class="live-row-actions">
-        <button type="button" class="btn btn-primary sm" data-action="live-model-download">${ico('download', true)}<span>${esc(tierPicker.chosen ? t('live.model_download_size', { size: sizeLabel(tierPicker.chosen) }) : t('live.model_download'))}</span></button>
+  const installed = model.installed && modelFile ? `<p class="live-row-line mono">${esc(modelFile)}</p>` : '';
+  const other = model.installed && !running ? `<p class="live-row-line">${ico('download', true)}<span>${esc(t('live.model_other_version'))}</span></p>` : '';
+  const modelBody = `${installed}${modelDownloadHtml(dl)}${running ? '' : `${other}${tierPicker.picker}<div class="live-row-actions">
+        <button type="button" class="btn ${model.installed ? 'btn-outline' : 'btn-primary'} sm" data-action="live-model-download">${ico('download', true)}<span>${esc(tierPicker.chosen ? t('live.model_download_size', { size: sizeLabel(tierPicker.chosen) }) : t('live.model_download'))}</span></button>
         <button type="button" class="btn btn-outline sm" data-action="live-pick-model">${ico('folder', true)}<span>${esc(t('live.choose_folder'))}</span></button>
       </div>`}`;
   return `<ul class="live-status-list">${engineRow}<li class="live-status-row" data-row="model">${modelHead}${modelBody}</li></ul>`;
@@ -211,7 +211,7 @@ export function paramsInputs(status) {
       </div>`;
 }
 
-function advancedBody(status) {
+export function advancedBody(status) {
   const comp = status.engine?.component || {};
   const model = status.model || {};
   const engineDir = comp.source === 'settings' ? (comp.dir || '') : '';

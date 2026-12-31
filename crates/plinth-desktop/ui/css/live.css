@@ -1,15 +1,16 @@
 /* Plinth Live: a voice-call room on one Basalt slab. Tokens only. The orb carries the state; the
    dock carries the controls; engine settings and the transcript live in side sheets. */
-[data-view=live] { display: grid; grid-template-rows: minmax(0, 1fr); height: 100%; min-height: 24rem; min-width: 0; }
+[data-view=live] { display: grid; grid-template-rows: minmax(0, 1fr); height: 100%; min-height: 0; min-width: 0; }
 [data-view=live][hidden] { display: none; }
 
 .live-room { position: relative; display: flex; flex-direction: column; gap: var(--space-12); min-height: 0; min-width: 0; padding: var(--space-18) var(--space-20) var(--space-14); border-radius: var(--radius-slab); border: var(--layout-outline-w) solid var(--color-slab-edge); background: linear-gradient(170deg, var(--color-slab-top), var(--color-slab-mid) 55%, var(--color-slab-low)); color: var(--color-on-slab); overflow: hidden; }
 .live-room :focus-visible { outline-color: var(--color-on-slab); }
 
-.live-top { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-12); flex-wrap: wrap; }
+.live-top { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-12); flex-wrap: wrap; flex: none; }
 .live-title { display: flex; align-items: center; gap: var(--space-4) var(--space-12); flex-wrap: wrap; min-width: 0; }
 .live-name { margin: 0; font: var(--type-section-head); color: var(--color-on-slab); }
-.live-model-line { margin: 0; flex-basis: 100%; font: var(--type-meta); color: var(--color-on-slab-meta); }
+.live-model-line, .live-req-line { margin: 0; flex-basis: 100%; font: var(--type-meta); color: var(--color-on-slab-meta); }
+.live-req-line { color: var(--color-on-slab-faint); }
 .live-top-actions { display: flex; gap: var(--space-8); }
 .live-top-btn { display: inline-flex; align-items: center; gap: var(--space-8); min-height: var(--layout-control-h-sm); padding: 0 var(--space-14); border-radius: var(--radius-full); border: var(--layout-hairline) solid var(--color-on-slab-hair); background: transparent; color: var(--color-on-slab); font: var(--type-meta); cursor: pointer; }
 .live-top-btn:hover { background: var(--color-on-slab-hover); }
@@ -30,7 +31,10 @@
 .live-room:not([data-video="none"]) .live-stage-status { font: var(--type-section-head); margin: 0; }
 .live-room:not([data-video="none"]) .live-stage-sub { display: none; }
 
-.live-orb { --lvl: 0; position: relative; margin-block: var(--space-26); width: clamp(9rem, 26vmin, 13rem); aspect-ratio: 1; border: 0; border-radius: var(--radius-full); background: transparent; padding: 0; cursor: pointer; }
+.live-orb { --lvl: 0; position: relative; margin-block: var(--space-26); width: clamp(9rem, 26vmin, 13rem); aspect-ratio: 1; border: 0; border-radius: var(--radius-full); background: transparent; padding: 0; cursor: pointer; transition: transform var(--t-release); }
+.live-orb:hover .live-orb-ring { border-color: var(--color-on-slab); }
+.live-orb:active:not(:disabled) { transform: scale(var(--motion-press-scale)); }
+.live-orb:active:not(:disabled) .live-orb-core { filter: brightness(0.9); }
 /* A confirmation card needs the room: the orb steps aside so the status stays readable above it. */
 .live-room:has(:is(.live-confirm-card, .live-deploy-card)) .live-orb { width: 6rem; margin-block: var(--space-10); }
 .live-room:has(.live-confirm-card) :is(.live-stage-sub, .live-caption) { display: none; }
@@ -75,7 +79,8 @@
 .live-tool-chip[data-status="awaiting_confirm"] { border-color: var(--color-badge-sand); }
 .live-tool-chip[data-status="error"] { border-color: var(--color-badge-rose); }
 
-.live-overlay { display: grid; gap: var(--space-10); justify-items: center; min-height: 0; }
+.live-overlay { display: grid; gap: var(--space-10); justify-items: center; min-height: 0; flex: none; }
+.live-overlay:not(:has(:is(.card, .live-deploy-card, .live-agent-run, .err-block, .live-download-row))) { display: none; }
 .live-overlay > * { width: min(100%, 40rem); }
 .live-overlay > :empty { display: none; }
 .live-room .err-block { background: var(--color-pebble); color: var(--color-text); }
@@ -83,7 +88,9 @@
 .live-confirms > div { display: contents; }
 .live-confirms:not(:has(.card)) { display: none; }
 .live-confirm-card { border: var(--layout-outline-w) solid var(--color-ink); gap: var(--space-10); color: var(--color-text); }
-.live-confirm-card header { justify-content: flex-start; flex-wrap: wrap; }
+.live-confirm-card header { justify-content: flex-start; flex-wrap: nowrap; align-items: center; }
+.live-confirm-card header > .badge { flex: none; }
+.live-confirm-card header .t-card-title { flex: 0 1 auto; min-width: 0; overflow-wrap: anywhere; }
 .live-confirm-card .t-card-title { margin: 0; }
 .live-confirm-card .t-item { margin: 0; color: var(--color-text); }
 .live-confirm-card .t-meta { margin: 0; }
@@ -139,7 +146,7 @@
 .live-deploy-card[data-state="failed"] { border: var(--layout-outline-w) solid var(--color-ink); }
 .live-room .live-deploy-card :focus-visible { outline-color: var(--color-ink); }
 
-.live-dock { display: grid; gap: var(--space-8); justify-items: center; }
+.live-dock { display: grid; gap: var(--space-8); justify-items: center; flex: none; }
 .live-mic-off { margin: 0; max-width: 46ch; padding: var(--space-4) var(--space-12); border: var(--layout-hairline) solid var(--color-on-slab-hair); border-radius: var(--radius-full); background: var(--color-on-slab-hover); color: var(--color-on-slab-meta); font: var(--type-meta); text-align: center; text-wrap: balance; }
 .live-mic-off[hidden] { display: none; }
 .live-type { display: flex; align-items: center; gap: var(--space-8); width: min(100%, 40rem); }
@@ -154,6 +161,7 @@
 .live-dock-btn { display: grid; justify-items: center; gap: var(--space-4); min-width: 4.5rem; padding: 0; border: 0; background: transparent; color: var(--color-on-slab); font: var(--type-meta); cursor: pointer; }
 .live-dock-icon { display: grid; place-items: center; width: 56px; height: 56px; border-radius: var(--radius-full); border: var(--layout-hairline) solid var(--color-on-slab-hair); background: var(--color-on-slab-hover); transition: background-color var(--t-select), color var(--t-select); }
 .live-dock-btn:hover:not(:disabled) .live-dock-icon { border-color: var(--color-on-slab-meta); }
+.live-dock-btn:active:not(:disabled) { transform: scale(var(--motion-press-scale)); }
 .live-dock-btn[aria-pressed="true"] .live-dock-icon { background: var(--color-slab-button); color: var(--color-slab-button-ink); }
 .live-dock-btn:disabled { cursor: default; opacity: 0.45; }
 .live-dock-btn[aria-pressed="true"]:disabled { opacity: 0.8; }
@@ -168,6 +176,8 @@
 .live-notice { display: flex; gap: var(--space-8); align-items: flex-start; align-self: center; width: min(100%, 40rem); padding: var(--space-10) var(--space-14); border-radius: var(--radius-day-box); border: var(--layout-hairline) solid var(--color-on-slab-hair); background: var(--color-on-slab-hover); font: var(--type-meta); }
 .live-notice[hidden] { display: none; }
 .live-notice .grow { display: grid; gap: var(--space-4); min-width: 0; }
+.live-notice > p.t-item { flex: 1; min-width: 0; }
+.live-notice > .live-info { margin-inline-start: auto; }
 .live-notice .t-item, .live-notice .t-meta { margin: 0; color: var(--color-on-slab); overflow-wrap: anywhere; }
 .live-notice summary { cursor: pointer; color: var(--color-on-slab-meta); min-height: var(--layout-control-h-sm); }
 
@@ -239,6 +249,7 @@ dialog.live-sheet { margin: 0 0 0 auto; height: 100vh; max-height: 100vh; width:
 
 @media (max-width: 640px) {
   .live-room { padding: var(--space-12); border-radius: var(--radius-panel); }
+  .live-model-line { display: none; }
   .live-stage-actions { gap: var(--space-8); }
   .live-dock-btn { min-width: 3rem; }
   .live-orb { width: 8rem; margin-block: var(--space-12); }
@@ -256,14 +267,36 @@ dialog.live-sheet { margin: 0 0 0 auto; height: 100vh; max-height: 100vh; width:
 }
 @media (max-height: 620px) {
   .live-room { gap: var(--space-8); padding-block: var(--space-10); }
-  .live-orb, .live-room:has(:is(.live-confirm-card, .live-deploy-card)) .live-orb { width: 4rem; margin-block: var(--space-4); }
+  .live-orb, .live-room:has(:is(.live-confirm-card, .live-deploy-card, .live-agent-run)) .live-orb { width: 4rem; margin-block: var(--space-4); }
   .live-stage-status { font: var(--type-section-head); margin: 0; }
   .live-model-line { display: none; }
+  .live-center { gap: var(--space-8); }
   .live-dock-icon { width: 44px; height: 44px; }
   .live-start { height: 44px; }
-  .live-confirms { max-height: 48vh; }
-  .live-agent-run { max-height: 30vh; }
-  .live-room:has(.live-agent-run) .live-orb { width: 3rem; }
+  /* A card needs the room on a short window: it scrolls in the overlay while the dock stays in view. */
+  .live-overlay { flex: 0 1 auto; min-height: 0; overflow-y: auto; align-content: start; }
+  .live-confirms { max-height: none; overflow: visible; }
+  .live-agent-run { max-height: none; overflow: visible; }
+  .live-room:has(:is(.live-confirm-card, .live-deploy-card, .live-agent-card, .live-agent-run)) .live-center { display: none; }
+}
+@media (max-height: 500px) {
+  /* At 400px high the orb yields its room to the status text and controls. */
+  .live-orb, .live-room[data-orb] .live-orb { display: none; }
+  .live-center { padding-block: var(--space-2); gap: var(--space-8); }
+  .live-room { padding-block: var(--space-8); }
+  .live-top-btn { padding: 0 var(--space-10); }
+  .live-dock { gap: var(--space-4); }
+  .live-dock-btn { gap: var(--space-2); }
+  .live-stage-actions { gap: var(--space-8); }
+  .live-room:has(:is(.live-confirm-card, .live-deploy-card, .live-agent-card, .live-agent-run)) .live-req-line { display: none; }
+  .live-room:has(:is(.live-confirm-card, .live-deploy-card, .live-agent-card, .live-agent-run)) .live-top { row-gap: var(--space-4); }
+  .live-room:has(:is(.live-confirm-card, .live-deploy-card)) .live-top { display: none; }
+  .live-room:has(:is(.live-confirm-card, .live-deploy-card)) .live-agent-run { display: none; }
+  .live-room:has(:is(.live-confirm-card, .live-deploy-card, .live-agent-card)) .live-type { display: none; }
+  .live-room:has(.live-agent-task) .live-agent-path, .live-room:has(.live-agent-task) .live-hint, .live-room:has(.live-agent-task) .live-confirm-card .field > label { display: none; }
+  .live-agent-task { min-height: 3em; max-height: 20vh; padding-block: var(--space-4); }
+  .live-confirm-card { padding: var(--space-12); gap: var(--space-8); }
+  .live-confirm-card .live-confirm-actions { padding-block: var(--space-2); }
 }
 @media (prefers-reduced-motion: reduce) {
   .live-dot, .live-orb-core, .live-orb-ring, .live-pill-dot { animation: none !important; transition: none; }
@@ -284,6 +317,7 @@ dialog.live-sheet { margin: 0 0 0 auto; height: 100vh; max-height: 100vh; width:
 .live-sheet .btn.sm { gap: var(--space-8); }
 
 /* The round info button and its small card: one short line per point, each with its own icon. */
+.live-err-text { min-width: 0; overflow-wrap: anywhere; }
 .live-info { position: relative; display: inline-flex; align-items: center; flex: none; }
 .live-info-btn { display: inline-grid; place-items: center; width: var(--layout-control-h-sm); height: var(--layout-control-h-sm); padding: 0; border-radius: var(--radius-full); color: var(--color-ink); cursor: pointer; }
 .live-info-btn[aria-expanded="true"] { background: var(--color-ink); color: var(--color-pebble); border-color: var(--color-ink); }
@@ -307,6 +341,11 @@ dialog.live-sheet { margin: 0 0 0 auto; height: 100vh; max-height: 100vh; width:
 .live-chip[data-kind="warn"] { background: var(--color-badge-sand); color: var(--color-badge-ink); }
 .live-path-row { display: flex; gap: var(--space-8); align-items: center; }
 .live-path-row .input { flex: 1; min-width: 0; }
+.live-path-row:has(> .input) > .btn.sm { min-height: var(--layout-control-h); }
+.live-sheet .field > label.switch { width: fit-content; justify-content: flex-start; }
+.live-log-state { margin: 0; padding: var(--space-4) 0; }
+.live-log-error { display: grid; gap: var(--space-8); min-width: 0; }
+.live-agent-run header > .icon, .live-agent-row header > .icon { flex: none; color: var(--color-secondary); }
 .live-advanced-btn { justify-self: start; }
 .live-advanced-btn.is-open .icon:last-child { rotate: 180deg; }
 .live-advanced-body { display: grid; gap: var(--space-12); padding-top: var(--space-8); }

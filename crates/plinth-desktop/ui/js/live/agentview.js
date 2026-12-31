@@ -54,7 +54,7 @@ function cardHtml(card, draft) {
     const where = card.cloud
       ? [{ icon: 'globe', text: t('live.agent_cloud_info_sent', { name }) }, { icon: 'eye', text: t('live.agent_cloud_info_read') }]
       : [{ icon: 'lock', text: t('live.agent_local_info_here', { name }) }, { icon: 'check', text: t('live.agent_local_info_ask') }];
-    return `<header>${badge}<h2 class="t-card-title">${esc(t('live.agent_task_title', { name }))}</h2>${infoButton(where)}</header>
+    return `<header>${badge}<h2 class="t-card-title">${esc(t('live.agent_task_title', { name }))}</h2>${infoButton(where, 'live.info', card.id)}</header>
       <p class="t-meta live-agent-path">${esc(t('live.agent_folder_in', { folder: card.folder || '' }))}</p>
       <p class="live-agent-cloud">${ico(card.cloud ? 'globe' : 'lock', true)}<span>${esc(t(card.cloud ? 'live.agent_cloud_short' : 'live.agent_local_short', { name }))}</span></p>
       <div class="field">
@@ -67,10 +67,10 @@ function cardHtml(card, draft) {
         <button type="button" class="btn btn-primary sm" data-action="live-agent-send" data-id="${id}">${esc(t('live.agent_send'))}</button>
       </div>`;
   }
-  return `<header>${badge}<h2 class="t-card-title">${esc(t('live.agent_perm_title', { name, action: actionText(card.action) }))}</h2></header>
+  return `<header>${badge}<h2 class="t-card-title">${esc(t('live.agent_perm_title', { name, action: actionText(card.action) }))}</h2>${infoButton([{ icon: 'check', text: t('live.agent_perm_once') }, { icon: 'clock', text: t('live.agent_perm_wait', { minutes }) }], 'live.info', card.id)}</header>
     <p class="t-item live-agent-plain">${esc(card.title || '')}</p>
     <pre class="live-agent-detail mono" tabindex="0" aria-label="${esc(t('live.agent_detail'))}">${esc(String(card.detail || '').slice(0, 4000))}</pre>
-    <p class="t-meta live-hint">${ico('mic', true)}<span>${esc(t(card.can_allow ? 'live.agent_perm_speak' : 'live.agent_perm_only_reject'))}</span>${infoButton([{ icon: 'check', text: t('live.agent_perm_once') }, { icon: 'clock', text: t('live.agent_perm_wait', { minutes }) }])}</p>
+    <p class="t-meta live-hint">${ico('mic', true)}<span>${esc(t(card.can_allow ? 'live.agent_perm_speak' : 'live.agent_perm_only_reject'))}</span></p>
     <div class="live-confirm-actions">
       <button type="button" class="btn ${card.can_allow ? 'btn-ghost' : 'btn-primary'} sm" data-action="live-confirm-decline" data-id="${id}">${esc(t('live.agent_reject'))}</button>
       ${card.can_allow ? `<button type="button" class="btn btn-primary sm" data-action="live-confirm-yes" data-id="${id}">${esc(t('live.agent_allow_once'))}</button>` : ''}
@@ -125,9 +125,9 @@ export function runHtml(run) {
   const reply = !live && run.reply
     ? `<div class="live-agent-reply-box"><p class="t-meta">${esc(t('live.agent_reply', { name }))}</p><div class="live-agent-reply" tabindex="0">${esc(run.reply)}</div></div>` : '';
   const error = run.state === 'failed'
-    ? `<p class="t-meta">${esc(t('live.agent_failed_next'))}</p>${run.error ? infoButton([{ icon: 'terminal', text: String(run.error).slice(0, 400) }], 'live.agent_error_detail') : ''}` : '';
+    ? `<p class="live-row-line live-agent-fail" role="status">${ico('warning', true)}<span>${esc(t('live.agent_failed_next'))}</span>${run.error ? infoButton([{ icon: 'terminal', text: String(run.error).slice(0, 400) }], 'live.agent_error_detail', run.run_id) : ''}</p>` : '';
   return `<article class="card live-agent-run" data-state="${esc(run.state)}" data-run="${esc(run.run_id)}">
-    <header><span class="t-item">${esc(name)}</span><span class="chip sm">${esc(stateText(run.state))}</span>${run.access === 'full' ? `<span class="chip sm">${esc(t('live.agent_run_full'))}</span>` : ''}<span class="t-meta" data-agent-elapsed></span></header>
+    <header>${ico('terminal', true)}<span class="t-item">${esc(name)}</span><span class="chip sm">${esc(stateText(run.state))}</span>${run.access === 'full' ? `<span class="chip sm">${esc(t('live.agent_run_full'))}</span>` : ''}<span class="t-meta" data-agent-elapsed></span></header>
     <p class="t-meta live-agent-path">${esc(t('live.agent_folder_in', { folder: run.folder || '' }))}</p>
     ${run.access_fallback ? `<p class="t-meta">${esc(t('live.agent_line_no_full'))}</p>` : ''}${line ? `<p class="live-agent-line">${esc(line)}</p>` : ''}${plan}${reply}${error}
     <div class="live-confirm-actions">${live
@@ -206,7 +206,7 @@ function agentRowHtml(agent, progress) {
       <div class="chips"><button type="button" class="btn btn-outline sm" data-action="live-agent-connect" data-id="${esc(agent.id)}">${esc(t('live.agent_connect'))}</button></div>`;
   }
   const failed = progress?.state === 'error' ? `<p class="t-meta live-agent-failed" role="alert">${esc(msgText(parseCoded(progress.error) || progress.error) || t('live.agent_connect_failed_plain'))}</p>` : '';
-  return `<header><span class="t-item">${esc(agent.name)}</span><span class="chip sm">${esc(status)}</span>${agent.version ? `<span class="t-meta">${esc(String(agent.version))}</span>` : ''}</header>
+  return `<header>${ico('terminal', true)}<span class="t-item">${esc(agent.name)}</span><span class="chip sm">${esc(status)}</span>${agent.version ? `<span class="t-meta">${esc(String(agent.version))}</span>` : ''}</header>
     ${note ? `<p class="t-meta">${esc(note)}</p>` : ''}${failed}${action}`;
 }
 
@@ -229,6 +229,7 @@ export function agentSettingsHtml() {
       </div>
     </div>
     <ul class="live-agents" id="live-agents"></ul>
+    <p class="t-meta live-log-state" id="live-agents-empty" hidden>${esc(t('live.agent_empty'))}</p>
   </section>`;
 }
 
@@ -248,6 +249,8 @@ export function paintAgentSettings(root, snapshot, connecting) {
   const list = $('#live-agents', section);
   // Agents that are neither on this PC nor offered would only be noise.
   const agents = (snapshot.agents || []).filter((a) => !['gemini', 'opencode'].includes(a.id) || a.ready);
+  const empty = $('#live-agents-empty', section);
+  if (empty) empty.hidden = agents.length > 0;
   for (const node of [...list.children]) if (!agents.some((a) => a.id === node.dataset.agent)) node.remove();
   for (const agent of agents) {
     let node = list.querySelector(`[data-agent="${CSS.escape(agent.id)}"]`);
