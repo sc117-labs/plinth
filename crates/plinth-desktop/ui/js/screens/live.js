@@ -541,6 +541,7 @@ function confirmCardHtml(card) {
     else fitNote = t('live.confirm_fit_ok', { need: raw(need) });
     rows = paramRows(card.params) + `<div class="live-confirm-parts"><span>${esc(fitNote)}</span></div>`;
     if (card.pilot_stops) extra = `<p class="t-meta">${esc(t('live.confirm_deploy_pilot'))}</p>`;
+    if (card.running_model) extra += `<p class="t-meta">${esc(t('live.confirm_deploy_stops_current', { name: card.running_model.name || card.running_model.file || '' }))}</p>`;
     okLabel = t('live.confirm_deploy_ok');
   } else if (kind === 'stop_engine') {
     const targetName = card.target === 'pilot' ? 'o5.5' : (model.name || model.file || card.target || '');

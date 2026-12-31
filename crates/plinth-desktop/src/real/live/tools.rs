@@ -1441,6 +1441,14 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
                 None => format!("预计需要约 {:.1} GiB 显存，当前可用显存尚不确定", need_vram),
             };
             let model_obj = json!({ "name": say, "file": file_name, "engine": "llama_cpp" });
+            let resident = {
+                let inst = app.instance.lock().unwrap().clone();
+                active_instance(&inst).then_some(inst)
+            };
+            let resident_name = resident.as_ref().map(|i| if i.name.trim().is_empty() { i.file.clone() } else { i.name.clone() });
+            let resident_card = resident.as_ref().map(public_instance_identity);
+            let resident_identity = resident.as_ref().map(instance_identity).unwrap_or(Value::Null);
+            let pilot_identity_value = pilot_identity_now(&app).await;
             // Calling deploy_model again replaces any earlier deploy confirmation card.
             let old_cards: Vec<PendingConfirm> = {
                 let mut st = app.live.confirms.lock().unwrap_or_else(|p| p.into_inner());
@@ -1465,16 +1473,22 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
                 st.next_id += 1;
                 st.next_id
             });
-            let card = json!({
-                "id": card_id,
-                "tool": "deploy_model",
-                "kind": "deploy",
-                "requires_click": true,
-                "model": model_obj,
-                "params": params,
-                "fit": fit_json,
-                "pilot_stops": true,
-            });
+            let card = {
+                let mut card = json!({
+                    "id": card_id,
+                    "tool": "deploy_model",
+                    "kind": "deploy",
+                    "requires_click": true,
+                    "model": model_obj,
+                    "params": params,
+                    "fit": fit_json,
+                    "pilot_stops": true,
+                });
+                if let Some(rm) = &resident_card {
+                    card["running_model"] = rm.clone();
+                }
+                card
+            };
             let signature = format!("deploy_model|{repo}|{file_name}|{preset_req}|{context_len}");
             let pending = PendingConfirm {
                 id: card_id.clone(),
@@ -1488,6 +1502,8 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
                     "revision": revision, "say": say, "quant": quant,
                     "model": model_obj, "params": params, "fit": fit_json,
                     "start_preset": start_preset, "conversation_id": conversation_id,
+                    "running_instance_identity": resident_identity,
+                    "pilot_identity": pilot_identity_value,
                 }),
                 session: session_target.clone(),
             };
@@ -1508,9 +1524,11 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
                 "params": params,
                 "fit": fit_json,
                 "pilot_stops": true,
+                "running_model": resident_card,
                 "message": format!(
-                    "请把设置告诉用户：模型 {}，上下文长度 {}，预设 {}；{}。必须等用户在屏幕上点击 Deploy 按钮才会停止 Pilot 并启动模型；现在还没有启动。",
-                    say, context_len, preset_req, fit_figures
+                    "请把设置告诉用户：模型 {}，上下文长度 {}，预设 {}；{}。{}必须等用户在屏幕上点击 Deploy 按钮才会停止 Pilot 并启动模型；现在还没有启动。",
+                    say, context_len, preset_req, fit_figures,
+                    resident_name.as_ref().map(|n| format!("点 Deploy 后还会先停止当前正在运行的模型 {n}，再启动新模型；")).unwrap_or_default(),
                 ),
             });
             send_result_to_session(&app, session_target.as_ref(), &call_id, result).await;
@@ -1918,6 +1936,8 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
             let say = pending.payload["say"].as_str().unwrap_or(&file).to_string();
             let params = pending.payload["params"].clone();
             let start_preset = pending.payload["start_preset"].as_str().unwrap_or("balanced").to_string();
+            let deploy_resident_identity = pending.payload["running_instance_identity"].clone();
+            let deploy_pilot_identity = pending.payload["pilot_identity"].clone();
             let result = json!({
                 "status": "starting",
                 "tool": "deploy_model",
@@ -1937,6 +1957,17 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
             emit_live(handle, deploy_status_event("stopping_pilot", &say, &params, None, None, None));
             let (app2, h2, card_id, conv2, start_preset2) = (app.clone(), handle.clone(), id_owned.clone(), pending_conversation.clone(), start_preset);
             tokio::spawn(async move {
+                let current_pilot = pilot_identity_now(&app2).await;
+                if !current_resident_matches(&app2, &deploy_resident_identity) || !pilot_identity_matches(&deploy_pilot_identity, &current_pilot) {
+                    let err_text = "运行中的模型或 o5.5 状态已变化，确认卡已作废；没有停止任何模型".to_string();
+                    if let Some(cid) = conv2.as_deref() {
+                        super::conversation::record_deploy(&app2, cid, "failed", &err_text, Some(&params));
+                        super::conversation::append_entry(&app2, cid, "tool", &err_text, Some("deploy_model"), Some("failed"));
+                    }
+                    emit_live(&h2, deploy_status_event("failed", &say, &params, None, None, Some(&err_text)));
+                    emit_live(&h2, json!({ "type": "live.tool.status", "id": card_id, "status": "failed", "tool": "deploy_model", "model": say, "error": err_text }));
+                    return;
+                }
                 let pilot = pilot_running(&app2).await;
                 stop_pilot_on_screen_confirm(&app2, &h2, pilot).await;
                 let text_start = format!("Pilot 已下线，正在启动 {}（预设 {}，上下文长度 {}）", say, params["preset"], ctx);

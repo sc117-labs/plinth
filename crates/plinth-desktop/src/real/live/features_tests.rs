@@ -890,6 +890,70 @@ async fn stop_card_expires_when_a_different_instance_replaced_the_shown_one() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn deploy_card_names_the_resident_model_and_expires_if_it_changed() {
+    let d = tempfile::tempdir().unwrap();
+    let (app, handle) = deploy_test_app(d.path()).await;
+    let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let sink = events.clone();
+    handle.listen("live://event", move |event| {
+        if let Ok(v) = serde_json::from_str::<Value>(event.payload()) { sink.lock().unwrap().push(v); }
+    });
+    let mut rx = set_deploy_session(&app, "conv-deploy-replaced").await;
+    {
+        let mut inst = app.instance.lock().unwrap();
+        inst.state = "running";
+        inst.name = "Resident A".into();
+        inst.file = "Resident-A-Q4_K_M.gguf".into();
+        inst.repo = "owner/Resident-A".into();
+        inst.engine = "llama_cpp".into();
+        inst.port = 19101;
+        inst.pid = 333;
+        inst.started_ms = 3000;
+        inst.instance_id = "run-resident-a".into();
+    }
+    tools::handle_tool_call(app.clone(), handle.clone(), 1, "call-deploy-replaced".into(), "deploy_model".into(), Some(json!({
+        "model": "Gemma", "preset": "balanced", "context_length": 8192
+    }))).await;
+    let evs = wait_events_until(&events, Duration::from_secs(5), |evs| evs.iter().any(|e| e["type"] == "live.confirm.request")).await;
+    let card = evs.iter().find(|e| e["type"] == "live.confirm.request").unwrap()["card"].clone();
+    let id = card["id"].as_str().unwrap().to_string();
+    assert_eq!(card["kind"], "deploy");
+    assert_eq!(card["running_model"]["name"], "Resident A");
+    assert_eq!(card["running_model"]["port"], 19101);
+    let initial: Value = serde_json::from_str(&tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.unwrap().unwrap()).unwrap();
+    let content: Value = serde_json::from_str(initial["content"].as_str().unwrap()).unwrap();
+    assert!(content["message"].as_str().unwrap().contains("Resident A"), "{}", content["message"]);
+    {
+        let mut inst = app.instance.lock().unwrap();
+        inst.name = "Resident B".into();
+        inst.file = "Resident-B-Q4_K_M.gguf".into();
+        inst.repo = "owner/Resident-B".into();
+        inst.port = 19102;
+        inst.pid = 444;
+        inst.started_ms = 4000;
+        inst.instance_id = "run-resident-b".into();
+    }
+    let err = tools::confirm(&app, &handle, &id, true, false).await.unwrap_err();
+    assert!(err.contains("live_confirmation_expired"), "{err}");
+    {
+        let inst = app.instance.lock().unwrap();
+        assert_eq!(inst.state, "running");
+        assert_eq!(inst.name, "Resident B");
+    }
+    assert!(app.live.confirms.lock().unwrap().pending.is_empty());
+    let evs = wait_events_until(&events, Duration::from_secs(3), |evs| {
+        evs.iter().any(|e| e["type"] == "live.confirm.resolved" && e["id"] == id.as_str() && e["status"] == "expired")
+    }).await;
+    assert!(evs.iter().any(|e| e["type"] == "live.confirm.resolved" && e["id"] == id.as_str() && e["status"] == "expired" && e["reason"] == "instance_changed"));
+    let next: Value = serde_json::from_str(&tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.unwrap().unwrap()).unwrap();
+    let c: Value = serde_json::from_str(next["content"].as_str().unwrap()).unwrap();
+    assert_eq!(c["status"], "expired");
+    let doc = conversation::get(&app, "conv-deploy-replaced").unwrap();
+    let entries = doc["entries"].as_array().unwrap();
+    assert!(entries.iter().any(|e| e["kind"] == "confirm" && e["card_id"] == id.as_str() && e["status"] == "expired"), "{entries:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn shutdown_flushes_partial_reply_and_emits_live_stopped() {
     use tauri::Listener;
     let d = tempfile::tempdir().unwrap();

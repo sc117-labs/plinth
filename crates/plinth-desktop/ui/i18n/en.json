@@ -4588,6 +4588,7 @@
   "live.confirm_deploy_title": "Deploy {name}",
   "live.confirm_deploy_body": "Starts {file} with {engine}",
   "live.confirm_deploy_pilot": "Deploying ends the o5.5 call to free memory for the new model. Call it back to change settings; it remembers this setup.",
+  "live.confirm_deploy_stops_current": "Deploying will also stop the currently running model: {name}.",
   "live.confirm_deploy_ok": "Deploy and end o5.5",
   "live.param_context": "Context length",
   "live.param_preset": "Profile",

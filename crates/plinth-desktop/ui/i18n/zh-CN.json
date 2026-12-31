@@ -4588,6 +4588,7 @@
   "live.confirm_deploy_title": "部署 {name}",
   "live.confirm_deploy_body": "用 {engine} 启动 {file}",
   "live.confirm_deploy_pilot": "点部署后 o5.5 会退出，把显存让给新模型；想改参数时再叫它回来，它记得这次的设置",
+  "live.confirm_deploy_stops_current": "点部署后还会先停止当前正在运行的模型：{name}",
   "live.confirm_deploy_ok": "部署并退出 o5.5",
   "live.param_context": "上下文长度",
   "live.param_preset": "配置",
