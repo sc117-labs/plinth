@@ -296,8 +296,23 @@ impl Cas {
                     ),
                 });
             }
-            placement = Placement::AlreadyPresent;
-            warnings.clear();
+            // Same size is not the same content: a damaged blob under this name must not be reused.
+            // The incoming file was just hashed as `hash`, so replacing the corrupt stored copy with
+            // it repairs the entry instead of silently accepting damaged bytes.
+            let (stored_hash, _) = sha256_file(&blob)?;
+            if stored_hash == hash {
+                placement = Placement::AlreadyPresent;
+                warnings.clear();
+            } else {
+                let parent = blob.parent().expect("blob has a parent");
+                fs::create_dir_all(parent).at(parent)?;
+                fs::rename(tmp.path(), &blob).at(&blob)?;
+                tmp.disarm();
+                warnings.push(format!(
+                    "the stored blob for {hash} was corrupt (its content hashed to {stored_hash}); \
+                     replaced it with the verified import"
+                ));
+            }
         } else {
             let parent = blob.parent().expect("blob has a parent");
             fs::create_dir_all(parent).at(parent)?;
@@ -337,15 +352,10 @@ impl Cas {
         copy: CopyPolicy,
     ) -> Result<MaterializeOutcome> {
         let blob = self.blob_path(hash)?;
+        // Verify the stored bytes before linking them anywhere. Size alone cannot tell a same-size
+        // corrupted blob from the content its name promises.
+        self.verify_blob(hash)?;
         let meta = fs::metadata(&blob).map_err(|_| Error::BlobMissing { hash: hash.into() })?;
-        if let Some(entry) = self.index.blobs.get(hash) {
-            if entry.size != meta.len() {
-                return Err(Error::CorruptBlob {
-                    hash: hash.into(),
-                    problem: format!("index says {} bytes, file has {}", entry.size, meta.len()),
-                });
-            }
-        }
 
         if dest.exists() {
             if same_file::is_same_file(&blob, dest).unwrap_or(false) {

@@ -257,6 +257,22 @@ async fn fetch_one(
     Ok(Verified { accepted, body: text, signature, source: source.clone(), package_base: base })
 }
 
+/// Read a successful response body in bounded chunks so a mirror that omits Content-Length (or lies
+/// about it) cannot make Plinth buffer an unbounded manifest in memory.
+async fn read_capped(mut resp: reqwest::Response, cap: usize, what: &str, url: &str) -> Result<Vec<u8>, String> {
+    if resp.content_length().is_some_and(|n| n > cap as u64) {
+        return Err(format!("{url} is larger than {what}"));
+    }
+    let mut bytes = Vec::with_capacity(resp.content_length().unwrap_or(0).min(1 << 20) as usize);
+    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("{url}: {e}"))? {
+        if bytes.len().saturating_add(chunk.len()) > cap {
+            return Err(format!("{url} is larger than {what}"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
 /// A successful body, capped. A 404/5xx/timeout is a plain network failure; the next source is asked.
 async fn fetch_bytes(app: &App, url: &str, cap: usize) -> Result<Vec<u8>, String> {
     if !super::urlcheck::https_or_loopback_http(url) {
@@ -267,14 +283,7 @@ async fn fetch_bytes(app: &App, url: &str, cap: usize) -> Result<Vec<u8>, String
     if !resp.status().is_success() {
         return Err(format!("{url} answered {}", resp.status()));
     }
-    if resp.content_length().is_some_and(|n| n > cap as u64) {
-        return Err(format!("{url} is larger than the {cap}-byte manifest cap"));
-    }
-    let bytes = resp.bytes().await.map_err(|e| format!("{url}: {e}"))?;
-    if bytes.len() > cap {
-        return Err(format!("{url} is larger than the {cap}-byte manifest cap"));
-    }
-    Ok(bytes.to_vec())
+    read_capped(resp, cap, &format!("the {cap}-byte manifest cap"), url).await
 }
 
 /// The detached signature: `None` on 404 (a source that predates the signed channel), an error on anything else.
@@ -287,14 +296,8 @@ async fn fetch_signature(app: &App, url: &str) -> Result<Option<String>, String>
     if !resp.status().is_success() {
         return Err(format!("{url} answered {}", resp.status()));
     }
-    if resp.content_length().is_some_and(|n| n > 16 * 1024) {
-        return Err(format!("{url} is larger than a signature"));
-    }
-    let bytes = resp.bytes().await.map_err(|e| format!("{url}: {e}"))?;
-    if bytes.len() > 16 * 1024 {
-        return Err(format!("{url} is larger than a signature"));
-    }
-    String::from_utf8(bytes.to_vec()).map(Some).map_err(|e| format!("{url}: the signature is not UTF-8: {e}"))
+    let bytes = read_capped(resp, 16 * 1024, "a signature", url).await?;
+    String::from_utf8(bytes).map(Some).map_err(|e| format!("{url}: the signature is not UTF-8: {e}"))
 }
 
 /// The HTTP client: the settings proxy when one is set (otherwise the system proxy), https-only redirects, and the
@@ -372,4 +375,32 @@ pub fn signed_channel() -> bool {
 pub fn stamp_check(app: &App) {
     let mut ui = app.ui.lock().unwrap();
     ui["update_last_check_ms"] = json!(now_ms());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::read_capped;
+
+    #[tokio::test]
+    async fn an_unbounded_streamed_manifest_is_refused_before_it_finishes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let Ok((mut s, _)) = listener.accept().await else { return };
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await;
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n").await;
+            let _ = s.write_all(&vec![b'a'; 2048]).await;
+            // Never finish the response: a client that buffers the whole body waits for EOF.
+            tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+        });
+        plinth_runtime::download::remote::init_tls();
+        let resp = reqwest::Client::builder().no_proxy().build().unwrap().get(format!("http://{addr}/latest.json")).send().await.unwrap();
+        let err = tokio::time::timeout(std::time::Duration::from_secs(2), read_capped(resp, 1024, "the manifest cap", "http://test"))
+            .await
+            .expect("the cap must stop the read, not wait for the response to end")
+            .unwrap_err();
+        assert!(err.contains("larger than"), "{err}");
+    }
 }

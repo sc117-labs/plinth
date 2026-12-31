@@ -254,6 +254,48 @@ fn materialize_copy_does_not_propagate_a_corrupt_blob() {
 }
 
 #[test]
+fn importing_a_same_size_corrupt_blob_repairs_it_instead_of_reusing_it() {
+    let s = Scratch::new();
+    let data = b"0123456789";
+    let src = s.write_src("a.bin", data);
+    // Import by copy so the stored blob is independent of `src` and can be corrupted in place.
+    let hash = {
+        let mut cas = Cas::open_with_linker(s.store(), Box::new(CrossVolumeLinker)).unwrap();
+        cas.import(&src, &ImportOptions { copy: CopyPolicy::allow(), ..opts() }).unwrap().hash
+    };
+    let blob = s.store().join("sha256").join(&hash[..2]).join(&hash);
+    fs::write(&blob, b"0123456780").unwrap(); // same length, different content
+
+    // Importing the real bytes again must not hand back `AlreadyPresent` while the stored copy is corrupt.
+    let good = s.write_src("good.bin", data);
+    let mut cas = Cas::open(s.store()).unwrap();
+    let out = cas.import(&good, &opts()).unwrap();
+    assert_eq!(out.hash, hash);
+    assert_eq!(out.placement, Placement::Hardlinked);
+    assert!(out.warnings.iter().any(|w| w.contains("corrupt")), "{:?}", out.warnings);
+    assert_eq!(fs::read(&out.blob).unwrap(), data);
+    assert!(cas.verify_blob(&hash).is_ok());
+}
+
+#[test]
+fn materialize_refuses_to_hardlink_a_same_size_corrupt_blob() {
+    let s = Scratch::new();
+    let data = b"0123456789";
+    let src = s.write_src("a.bin", data);
+    let hash = {
+        let mut cas = Cas::open_with_linker(s.store(), Box::new(CrossVolumeLinker)).unwrap();
+        cas.import(&src, &ImportOptions { copy: CopyPolicy::allow(), ..opts() }).unwrap().hash
+    };
+    fs::write(s.store().join("sha256").join(&hash[..2]).join(&hash), b"0123456780").unwrap();
+
+    let cas = Cas::open(s.store()).unwrap();
+    let dest = s.engine("a.bin");
+    let err = cas.materialize(&hash, &dest, CopyPolicy::forbid()).unwrap_err();
+    assert!(matches!(err, Error::CorruptBlob { .. }), "{err:?}");
+    assert!(!dest.exists(), "a corrupt blob was hardlinked into place");
+}
+
+#[test]
 fn corrupt_blobs_are_detected() {
     let s = Scratch::new();
     let mut cas = Cas::open_with_linker(s.store(), Box::new(CrossVolumeLinker)).unwrap();

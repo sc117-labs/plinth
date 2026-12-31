@@ -43,7 +43,7 @@ use crate::repo::RepoFile;
 use crate::source::RepoSource;
 use crate::util::pct_encode;
 
-/// The official ModelScope origin, the default base and the only origin a token may reach by default.
+/// The official ModelScope origin, the default base and the only origin a token may reach.
 pub const MODELSCOPE_ORIGIN: &str = "https://modelscope.cn";
 /// The server caps one `repo/files` answer at this many entries and truncates silently beyond it.
 pub const FILE_LIST_LIMIT: usize = 3000;
@@ -52,7 +52,8 @@ pub const FILE_LIST_LIMIT: usize = 3000;
 pub struct MsConfig {
     pub endpoints: Vec<String>,
     pub token: Option<Secret>,
-    /// Origins (`scheme://host[:port]`) that may receive the token.
+    /// Origins (`scheme://host[:port]`) that may receive the token. Defaults to the official
+    /// ModelScope origin; a configured mirror or custom base is never added automatically.
     pub token_origins: Vec<String>,
     pub proxy: Option<String>,
     pub connect_timeout: Duration,
