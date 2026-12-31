@@ -1043,7 +1043,7 @@ details[open] > summary:not(.preferences-group > summary, .think > summary, .cha
 /* ---------- info button and its card ---------- */
 .info-btn { width: var(--layout-control-h-sm); height: var(--layout-control-h-sm); flex: none; vertical-align: middle; }
 .title-info { display: flex; align-items: center; gap: var(--space-8); min-width: 0; flex-wrap: wrap; }
-.field > .lbl > .info-btn, .lbl > .info-btn { margin-left: var(--space-8); }
+.field > .lbl:has(> .info-btn), .param .lbl:has(> .info-btn) { justify-content: flex-start; }
 .info-card { position: fixed; inset: auto; margin: 0; box-sizing: border-box; width: min(360px, calc(100vw - 16px)); max-height: min(420px, calc(100vh - 16px)); overflow-y: auto; padding: var(--space-14); border: var(--layout-hairline) solid var(--color-outline); border-radius: var(--radius-day-box); background: var(--color-pebble); color: var(--color-text); box-shadow: 0 6px 14px rgba(0, 0, 0, 0.1); text-align: start; overflow-wrap: anywhere; }
 .info-card:popover-open { display: grid; gap: var(--space-10); justify-items: start; animation: info-in var(--motion-base) var(--motion-spring-soft); }
 .info-card h3 { color: var(--color-ink); }
