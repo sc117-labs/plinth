@@ -341,17 +341,36 @@ function presetName(preset) {
   return String(preset);
 }
 
-/** The launch settings the planner chose, as label/value facts. Unknown keys keep their own name. */
+/** The planner's English offload sentence (plinth_hub::probe::offload_label) in the page's language. */
+function offloadText(value) {
+  const text = String(value || '');
+  if (text === 'fully on the GPU') return t('live.offload_gpu');
+  if (text === 'CPU only') return t('live.offload_cpu');
+  let m = text.match(/^(\d+)\/(\d+) layers on the GPU$/);
+  if (m) return t('live.offload_layers', { n: raw(m[1]), total: raw(m[2]) });
+  m = text.match(/^experts of (\d+)\/(\d+) layers in RAM$/);
+  if (m) return t('live.offload_moe', { n: raw(m[1]), total: raw(m[2]) });
+  return '';
+}
+
+/** The launch settings worth reading. The planner's byte counts and flags stay out: the fit note covers memory. */
 function paramRows(params) {
-  return Object.entries(params || {})
-    .filter(([, v]) => v !== null && v !== undefined && v !== '' && typeof v !== 'object')
-    .map(([key, value]) => {
-      if (key === 'context_length') return [t('live.param_context'), String(value)];
-      if (key === 'preset') return [t('live.param_preset'), presetName(value)];
-      return [key, String(value)];
-    })
-    .map(([label, value]) => `<span>${esc(label)} <strong>${esc(value)}</strong></span>`)
-    .join('');
+  const rows = [];
+  if (params?.context_length) rows.push([t('live.param_context'), String(params.context_length)]);
+  if (params?.preset) rows.push([t('live.param_preset'), presetName(params.preset)]);
+  const offload = offloadText(params?.offload);
+  if (offload) rows.push([t('live.param_offload'), offload]);
+  return rows.map(([label, value]) => `<span>${esc(label)} <strong>${esc(value)}</strong></span>`).join('');
+}
+
+function engineName(id) {
+  return !id || id === 'llama_cpp' ? 'llama.cpp' : String(id);
+}
+
+/** Elapsed wall time, so a long load does not look like a frozen screen. */
+function waited(since, now) {
+  const s = Math.floor((now - since) / 1000);
+  return since && s >= 3 ? t('live.waited', { n: raw(String(s)) }) : '';
 }
 
 function deployButton(action, labelKey, cls = 'btn-primary') {
@@ -374,8 +393,10 @@ function deployHtml() {
   let body = '';
   let actions = '';
   if (d.state === 'stopping_pilot') title = t('live.deploy_stopping');
-  else if (d.state === 'starting') title = t('live.deploy_starting', { model });
-  else if (d.state === 'running') {
+  else if (d.state === 'starting') {
+    title = t('live.deploy_starting', { model });
+    actions = `<a class="btn btn-ghost sm" href="#/instances">${esc(t('live.deploy_view'))}</a>`;
+  } else if (d.state === 'running') {
     title = t('live.deploy_running', { model });
     const facts = (d.port ? `<span>${esc(t('live.deploy_port'))} <strong>${esc(String(d.port))}</strong></span>` : '')
       + (d.load_seconds != null ? `<span>${esc(t('live.deploy_load'))} <strong>${esc(t('live.seconds', { n: Math.round(Number(d.load_seconds)) }))}</strong></span>` : '')
@@ -384,7 +405,7 @@ function deployHtml() {
     actions = `${deployButton('live-deploy-dismiss', 'common.close', 'btn-ghost')}<a class="btn btn-ghost sm" href="#/instances">${esc(t('live.deploy_view'))}</a>${deployButton('live-call-back', 'live.call_back')}`;
   } else if (d.state === 'failed') {
     title = t('live.deploy_failed', { model });
-    body = d.error ? `<p class="t-meta">${esc(d.error)}</p>` : '';
+    body = `${d.error ? `<p class="t-meta">${esc(d.error)}</p>` : ''}<p class="t-meta">${esc(t('live.deploy_failed_next'))}</p>`;
     actions = `${deployButton('live-deploy-dismiss', 'common.close', 'btn-ghost')}${deployButton('live-call-back', 'live.call_back')}`;
   } else return '';
   return `<article class="card live-deploy-card" data-state="${esc(d.state)}">
@@ -394,13 +415,22 @@ function deployHtml() {
 }
 
 function convTitle(conv) {
-  return String(conv?.title || '').trim() || t('live.conv_untitled');
+  const title = String(conv?.title || '').trim();
+  // The backend stores this Chinese placeholder until a reply names the conversation.
+  return title && title !== '\u65b0\u7684\u5bf9\u8bdd' ? captionText(title) : t('live.conv_untitled');
+}
+
+function confirmLabel(status) {
+  if (status === 'confirmed') return t('live.entry_confirm');
+  if (status === 'declined') return t('live.entry_declined');
+  if (status === 'expired') return t('live.entry_expired');
+  return t('live.entry_pending');
 }
 
 function entryHtml(x) {
   let label = '';
   if (x.kind === 'tool') label = toolName(x.tool);
-  else if (x.kind === 'confirm') label = t('live.entry_confirm');
+  else if (x.kind === 'confirm') label = confirmLabel(x.status);
   else if (x.kind === 'deploy') label = t('live.entry_deploy');
   return `<p class="live-history-row">${label ? `<span class="chip sm">${esc(label)}</span> ` : ''}${esc(captionText(x.text || ''))}</p>`;
 }
@@ -431,7 +461,7 @@ function convsHtml() {
 /** Under the orb when idle: pick up the latest saved conversation without opening the sheet. */
 function resumeHtml() {
   const last = view.history?.[0];
-  if (!last || session.isActive() || call.starting || call.deploy || call.vramConflict) return '';
+  if (!last || !ready(call.statusInfo) || session.isActive() || call.starting || call.deploy || call.vramConflict) return '';
   return `<button type="button" class="live-top-btn live-resume-btn" data-action="live-continue" data-id="${esc(String(last.id))}">${ico('reset', true)}<span>${esc(t('live.resume_last', { title: convTitle(last) }))}</span></button>`;
 }
 
@@ -474,7 +504,7 @@ function confirmCardHtml(card) {
   if (kind === 'download_model') {
     title = t('live.confirm_download_title', { name: model.name || model.repo || '' });
     body = t('live.confirm_download_body', { repo: model.repo || '', file: model.file || '', size: raw(sizeText(model.bytes)) });
-    rows = `<span>${esc(t('live.confirm_size'))} <strong>${esc(sizeText(model.bytes))}</strong></span>`
+    rows = ''
       + (card.free_bytes != null ? `<span>${esc(t('live.confirm_free'))} <strong>${esc(sizeText(card.free_bytes))}</strong></span>` : '')
       + (card.target_path ? `<span>${esc(t('live.confirm_target'))} <strong>${esc(String(card.target_path))}</strong></span>` : '')
       + breakdownHtml(card.breakdown);
@@ -482,7 +512,7 @@ function confirmCardHtml(card) {
   } else if (kind === 'start_engine') {
     const fit = card.fit || {};
     title = t('live.confirm_start_title', { name: model.display || model.name || model.file || '' });
-    body = t('live.confirm_start_body', { engine: model.engine || 'llama.cpp', file: model.file || '' });
+    body = t('live.confirm_start_body', { engine: engineName(model.engine), file: model.file || '' });
     const need = giB(fit.need_vram_bytes);
     const freeV = fit.free_vram_bytes != null ? giB(fit.free_vram_bytes) : '—';
     let fitNote;
@@ -499,17 +529,21 @@ function confirmCardHtml(card) {
   } else if (kind === 'deploy') {
     const fit = card.fit || {};
     title = t('live.confirm_deploy_title', { name: model.name || model.file || '' });
-    body = t('live.confirm_deploy_body', { engine: model.engine || 'llama.cpp', file: model.file || '' });
+    body = t('live.confirm_deploy_body', { engine: engineName(model.engine), file: model.file || '' });
     const need = giB(fit.need_vram_bytes);
     const freeV = fit.free_vram_bytes != null ? giB(fit.free_vram_bytes) : '—';
-    const fitNote = fit.fits === false ? t('live.confirm_vram_conflict', { need: raw(need), free: raw(freeV) }) : t('live.confirm_fit_ok', { need: raw(need) });
+    // The free figure was read while o5.5 still held memory, so "does not fit" is not the last word here.
+    let fitNote;
+    if (fit.fits === false && card.pilot_stops) fitNote = t('live.confirm_fit_after_pilot', { need: raw(need), free: raw(freeV) });
+    else if (fit.fits === false) fitNote = t('live.confirm_vram_conflict', { need: raw(need), free: raw(freeV) });
+    else fitNote = t('live.confirm_fit_ok', { need: raw(need) });
     rows = paramRows(card.params) + `<div class="live-confirm-parts"><span>${esc(fitNote)}</span></div>`;
     if (card.pilot_stops) extra = `<p class="t-meta">${esc(t('live.confirm_deploy_pilot'))}</p>`;
     okLabel = t('live.confirm_deploy_ok');
   } else if (kind === 'stop_engine') {
-    const targetName = card.target === 'pilot' ? (model.name || 'MiniCPM-o 5.5 (Pilot)') : (model.name || model.file || card.target || '');
+    const targetName = card.target === 'pilot' ? 'o5.5' : (model.name || model.file || card.target || '');
     title = t('live.confirm_stop_title', { name: targetName });
-    body = t('live.confirm_stop_body', { target: targetName });
+    body = card.target === 'pilot' ? t('live.confirm_stop_pilot_body') : t('live.confirm_stop_body', { target: targetName });
     okLabel = t('live.confirm_stop_ok');
   }
   return `<article class="card live-confirm-card" data-confirm-id="${esc(id)}" tabindex="-1">
@@ -637,21 +671,27 @@ function refreshDynamic(root) {
       : `<p class="t-meta">${esc(t('live.no_transcript'))}</p>`);
   }
   const dl = Object.entries(state.downloadProgress || {});
-  const dlRows = dl.map(([taskId, p]) => {
-    const pct = p.status === 'done' ? 100 : Math.round((Number(p.pct) || 0) * 100);
-    return `<div class="live-download-row" data-task-id="${esc(taskId)}"><span class="t-item">${esc(p.model || taskId)}</span><span class="t-meta">${esc(String(pct))}%</span><div class="bar" data-p="${(pct / 100).toFixed(3)}" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100"><i></i></div></div>`;
-  }).join('');
+  const dlRows = dl.map(downloadRowHtml).join('');
   const dlCard = $('#live-downloads-card', root);
   if (dlCard) {
     dlCard.hidden = dl.length === 0;
     if (setHtml($('#live-downloads', root), dlRows)) applyVars(dlCard);
   }
   const mini = $('#live-downloads-mini', root);
-  const running = dl.filter(([, p]) => p.status === 'running');
-  if (setHtml(mini, running.length ? running.map(([taskId, p]) => {
-    const pct = Math.round((Number(p.pct) || 0) * 100);
-    return `<div class="live-download-row"><span class="t-item">${esc(p.model || taskId)}</span><span class="t-meta">${esc(String(pct))}%</span><div class="bar" data-p="${(pct / 100).toFixed(3)}" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100"><i></i></div></div>`;
-  }).join('') : '')) applyVars(mini);
+  const shown = dl.filter(([, p]) => p.status === 'running' || p.status === 'failed');
+  if (setHtml(mini, shown.map(downloadRowHtml).join(''))) applyVars(mini);
+}
+
+function downloadRowHtml([taskId, p]) {
+  const pct = p.status === 'done' ? 100 : Math.round((Number(p.pct) || 0) * 100);
+  const name = p.model || taskId;
+  let title = t('live.download_row', { name });
+  if (p.status === 'done') title = t('live.download_done', { file: name });
+  else if (p.status === 'failed') title = t('live.download_row_failed', { name });
+  else if (p.status === 'cancelled') title = t('live.download_row_cancelled', { name });
+  const bar = p.status === 'failed' || p.status === 'cancelled' ? ''
+    : `<div class="bar" data-p="${(pct / 100).toFixed(3)}" role="progressbar" aria-label="${esc(title)}" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100"><i></i></div>`;
+  return `<div class="live-download-row" data-task-id="${esc(taskId)}"><span class="t-item">${esc(title)}</span><span class="t-meta">${bar ? `${esc(String(pct))}%` : ''}</span>${bar}</div>`;
 }
 
 function ready(status) {
@@ -678,6 +718,9 @@ function orbMode(now) {
 
 function orbStatusText(mode) {
   if (mode === 'idle' && session.isDeploying()) return t('live.pill_deploying');
+  if (mode === 'idle' && call.vramConflict) return t('live.orb_pilot_waiting');
+  if (mode === 'idle' && call.deploy) return t('live.orb_pilot_left');
+  if (mode === 'idle' && !ready(call.statusInfo)) return t('live.orb_not_ready');
   if (mode === 'hearing') return t('live.status_hearing');
   if (mode === 'thinking') return t('live.status_thinking');
   if (mode === 'speaking') return t('live.status_speaking');
@@ -690,9 +733,15 @@ function orbSubText(mode, now) {
   const state = call.state;
   // The error block under the orb carries the reason; here only the way back.
   if (state.error) return t('live.hint_retry');
+  if (mode === 'idle' && session.isDeploying()) return [t('live.deploy_wait_hint'), waited(call.deploy?.since, now)].filter(Boolean).join(' \u00b7 ');
   if (mode === 'idle' && (call.deploy || call.vramConflict)) return '';
-  if (mode === 'idle') return ready(call.statusInfo) ? t('live.idle_ready') : t('live.idle_not_ready');
-  if (mode === 'connecting') return state.status === 'stopping' ? '' : t('live.loading_hint');
+  if (mode === 'idle') {
+    if (ready(call.statusInfo)) return t('live.idle_ready');
+    const engine = !!call.statusInfo?.engine?.component?.installed;
+    const model = !!call.statusInfo?.model?.installed;
+    return t(!engine && !model ? 'live.idle_not_ready' : engine ? 'live.idle_no_model' : 'live.idle_no_engine');
+  }
+  if (mode === 'connecting') return state.status === 'stopping' ? '' : [t('live.loading_hint'), waited(view.connectingSince, now)].filter(Boolean).join(' \u00b7 ');
   if (mode === 'muted') return t('live.hint_muted');
   if (mode === 'speaking') return t('live.hint_interrupt');
   if (mode === 'listening' && !call.heardSound && call.listenSince && now - call.listenSince > SILENT_HINT_MS) {
@@ -710,6 +759,7 @@ function paintOrb(root) {
   if (!speaking && micLevel > HEARING_RMS) view.lastVoiceAt = now;
   if (micLevel > HEARING_RMS) call.heardSound = true;
   const mode = orbMode(now);
+  view.connectingSince = mode === 'connecting' ? (view.connectingSince || now) : 0;
   const source = mode === 'speaking' ? (call.playback?.level?.() || 0) : (mode === 'muted' || mode === 'idle' || mode === 'error' ? 0 : micLevel);
   view.lvl = Math.max(Math.min(1, source * 6), view.lvl * 0.86);
   const stage = $('#live-stage', root);
@@ -717,7 +767,7 @@ function paintOrb(root) {
   const orb = $('#live-orb', root);
   if (orb) {
     orb.style.setProperty('--lvl', view.lvl < 0.005 ? '0' : view.lvl.toFixed(3));
-    const label = mode === 'speaking' ? t('live.interrupt') : mode === 'idle' || mode === 'error' ? t(call.deploy && !session.isDeploying() ? 'live.call_back' : 'live.start') : orbStatusText(mode);
+    const label = mode === 'speaking' ? t('live.interrupt') : mode === 'idle' || mode === 'error' ? t(call.deploy && !session.isDeploying() ? 'live.call_back' : ready(call.statusInfo) ? 'live.start' : 'live.open_setup') : orbStatusText(mode);
     if (orb.getAttribute('aria-label') !== label) orb.setAttribute('aria-label', label);
   }
   setText($('#live-stage-status', root), orbStatusText(mode));
@@ -726,13 +776,13 @@ function paintOrb(root) {
 }
 
 function ensureLoop() {
-  if (!view || view.raf || !session.isActive() || typeof globalThis.requestAnimationFrame !== 'function') return;
+  if (!view || view.raf || !(session.isActive() || session.isDeploying()) || typeof globalThis.requestAnimationFrame !== 'function') return;
   const mine = view;
   const tick = () => {
     if (view !== mine) return;
     mine.raf = 0;
     paintOrb(el());
-    if (session.isActive()) mine.raf = requestAnimationFrame(tick);
+    if (session.isActive() || session.isDeploying()) mine.raf = requestAnimationFrame(tick);
   };
   mine.raf = requestAnimationFrame(tick);
 }
@@ -769,11 +819,14 @@ function refreshControls(root) {
     startBtn.disabled = active || !!call.starting;
     // After a deploy the card holds the way back; a plain Start would open a new conversation.
     startBtn.hidden = !!(call.deploy || call.vramConflict);
+    const isReady = ready(call.statusInfo);
+    startBtn.dataset.action = isReady ? 'live-start' : 'live-open-settings';
+    setHtml(startBtn, `${ico(isReady ? 'mic' : 'settings', true)}<span>${esc(t(isReady ? 'live.start' : 'live.open_setup'))}</span>`);
   }
   const stopBtn = $('#live-stop-btn', root);
   if (stopBtn) stopBtn.disabled = !canStop || state.status === 'stopping';
   const interruptBtn = $('#live-interrupt-btn', root);
-  if (interruptBtn) interruptBtn.disabled = !active;
+  if (interruptBtn) interruptBtn.disabled = state.status !== 'listening';
   const micBtn = $('#live-mic-btn', root);
   if (micBtn) {
     micBtn.setAttribute('aria-pressed', call.muted ? 'true' : 'false');
@@ -788,12 +841,20 @@ function refreshControls(root) {
   refreshPreview(root);
 }
 
+/** A keyboard user keeps a place: when the focused control goes away, focus moves to the call's main one. */
+function focusMain(root) {
+  const target = session.isActive() ? $('#live-mic-btn', root) : $('#live-start-btn', root)?.getClientRects().length ? $('#live-start-btn', root) : $('#live-orb', root);
+  target?.focus();
+}
+
 function refresh(root) {
+  const focused = root?.contains(document.activeElement) ? document.activeElement : null;
   refreshControls(root);
   refreshDynamic(root);
   refreshEngineInUse(root);
   paintOrb(root);
   ensureLoop();
+  if (focused && (!focused.isConnected || !focused.getClientRects().length)) focusMain(root);
 }
 
 /** The call shown in the top bar while another page is open. */
@@ -877,11 +938,13 @@ async function startFlow(root) {
 }
 
 async function stopFlow() {
+  const hadFocus = !!el()?.contains(document.activeElement);
   await session.stop();
   const root = el();
   if (view && root && call.statusInfo) {
     drawShell(root, call.statusInfo);
     refresh(root);
+    if (hadFocus) focusMain(root);
   }
 }
 
@@ -903,6 +966,7 @@ const ACTIONS = {
     if (call.playback?.playing) void session.bargeIn();
     else if (session.isActive() || session.isDeploying() || call.vramConflict) return;
     else if (call.deploy) callBack();
+    else if (!ready(call.statusInfo)) ACTIONS['live-open-settings']();
     else void startFlow(el());
   },
   'live-mute': () => { session.setMuted(!call.muted); },

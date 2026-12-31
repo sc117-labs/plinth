@@ -196,7 +196,8 @@ export function reduceLiveEvent(state, event, meta = {}) {
     state.confirms = [];
     state.awaitingFirstAudio = false;
     state.renewing = false;
-    if (reason !== 'client_closed') state.contextNotice = { kind: 'failed', at: now };
+    // The context notice is about renewal only; a dropped connection is told by the error block.
+    state.contextNotice = null;
     return state;
   }
   if (type === 'live.confirm.request') {

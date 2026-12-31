@@ -612,3 +612,42 @@ test('captions write model names and sizes back the way they are read, and leave
   const plain = '这是一个很好的问题，我有三个建议，杠杆原理。';
   assert.equal(captionText(plain), plain);
 });
+
+test('every live_ error the backend can return has wording in both languages', () => {
+  const dir = path.join(desktop, 'src/real/live');
+  const codes = new Set();
+  for (const file of ['mod.rs', 'cmds.rs', 'conversation.rs', 'engine.rs', 'hybrid.rs', 'tools.rs']) {
+    const text = readFileSync(path.join(dir, file), 'utf8');
+    for (const m of text.matchAll(/(?:coded|coded_err|err|live_error)\("(live_[a-z_]+)"|"code": "(live_[a-z_]+)"/g)) codes.add(m[1] || m[2]);
+  }
+  codes.add('live_session_closed');
+  for (const lang of ['zh-CN', 'en']) {
+    const copy = JSON.parse(readFileSync(path.join(ui, 'i18n', lang + '.json'), 'utf8'));
+    // live_vram_conflict is a choice card (live.conflict_body), not an error message.
+    const missing = [...codes].filter((c) => c !== 'live_vram_conflict' && !copy['msg.' + c]);
+    assert.deepEqual(missing, [], lang);
+  }
+});
+
+test('a dropped connection is not reported as a failed context renewal', () => {
+  const state = initialState();
+  reduceLiveEvent(state, { type: 'live.started', input_mode: 'omni' }, { now: 1 });
+  reduceLiveEvent(state, { type: 'live.socket_closed', reason: 'connection reset' }, { now: 2 });
+  assert.equal(state.status, 'error');
+  assert.equal(state.contextNotice, null);
+  assert.equal(state.error.code, 'live_session_closed');
+});
+
+test('deploy card shows no raw planner keys, and prepare downloads move the progress row', () => {
+  const screen = readFileSync(path.join(ui, 'js/screens/live.js'), 'utf8');
+  const rows = screen.slice(screen.indexOf('function paramRows'), screen.indexOf('function engineName'));
+  assert.doesNotMatch(rows, /Object\.entries/);
+  // The offload sentences the page translates are the ones plinth_hub writes.
+  const probe = readFileSync(path.join(desktop, '../plinth-hub/src/probe.rs'), 'utf8');
+  for (const sentence of ['fully on the GPU', 'CPU only', 'layers on the GPU', 'layers in RAM']) {
+    assert.ok(probe.includes(sentence), sentence);
+    assert.ok(screen.includes(sentence), sentence);
+  }
+  const call = readFileSync(path.join(ui, 'js/live/call.js'), 'utf8');
+  assert.match(call, /payload\.kind === 'prepare' && payload\.step === 'download'/);
+});

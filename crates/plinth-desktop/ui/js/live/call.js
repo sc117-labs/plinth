@@ -125,6 +125,14 @@ export function setMuted(muted) {
   changed();
 }
 
+/** getUserMedia failures a person can act on; anything else keeps the browser's own words. */
+function micCode(error) {
+  if (error?.name === 'NotAllowedError' || error?.name === 'SecurityError') return 'live_mic_denied';
+  if (error?.name === 'NotFoundError' || error?.name === 'OverconstrainedError') return 'live_mic_not_found';
+  if (error?.name === 'NotReadableError') return 'live_mic_busy';
+  return 'live_mic_failed';
+}
+
 function fail(code, detail) {
   call.lastError = null;
   call.state.error = { code, params: { detail: String(detail) } };
@@ -211,7 +219,7 @@ export async function start({ params = {}, conversationId = null, stopInstance =
     if (call.token === token && call.capture === capture) {
       call.starting = false;
       call.state.status = 'error';
-      fail(video === 'none' ? 'live_mic_failed' : 'live_video_failed', e?.message || e);
+      fail(video === 'none' ? micCode(e) : 'live_video_failed', e?.message || e);
       changed();
     }
     return;
@@ -338,9 +346,13 @@ function playReply(audio) {
 }
 
 function onTaskProgress(payload) {
-  if (!payload || payload.kind !== 'live_model') return;
+  if (!payload) return;
   const state = call.state;
   const prev = state.downloadProgress[payload.task_id] || {};
+  // The o5.5 weights report as live_model; every other model the Pilot downloads is a prepare run,
+  // followed only when this call started it.
+  const prepare = payload.kind === 'prepare' && payload.step === 'download' && !!state.downloadProgress[payload.task_id];
+  if (payload.kind !== 'live_model' && !prepare) return;
   state.downloadProgress[payload.task_id] = {
     ...prev,
     status: payload.state === 'done' ? 'done' : payload.state === 'error' ? 'failed' : payload.state === 'cancelled' ? 'cancelled' : 'running',
@@ -380,6 +392,7 @@ function onLiveEvent(ev) {
       state: ev.state,
       model: String(ev.model?.name || ev.model?.file || ev.model || call.deploy?.model || ''),
       params: ev.params || call.deploy?.params || null,
+      since: call.deploy?.since || performance.now(),
       port: ev.port ?? null,
       load_seconds: ev.load_seconds ?? null,
       error: ev.error ? String(ev.error?.detail || ev.error?.message || ev.error) : '',

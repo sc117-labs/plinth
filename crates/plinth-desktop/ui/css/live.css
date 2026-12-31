@@ -1,6 +1,6 @@
 /* Plinth Live: a voice-call room on one Basalt slab. Tokens only. The orb carries the state; the
    dock carries the controls; engine settings and the transcript live in side sheets. */
-[data-view=live] { display: grid; grid-template-rows: minmax(0, 1fr); height: 100%; min-height: 34rem; min-width: 0; }
+[data-view=live] { display: grid; grid-template-rows: minmax(0, 1fr); height: 100%; min-height: 24rem; min-width: 0; }
 [data-view=live][hidden] { display: none; }
 
 .live-room { position: relative; display: flex; flex-direction: column; gap: var(--space-12); min-height: 0; min-width: 0; padding: var(--space-18) var(--space-20) var(--space-14); border-radius: var(--radius-slab); border: var(--layout-outline-w) solid var(--color-slab-edge); background: linear-gradient(170deg, var(--color-slab-top), var(--color-slab-mid) 55%, var(--color-slab-low)); color: var(--color-on-slab); overflow: hidden; }
@@ -32,7 +32,7 @@
 
 .live-orb { --lvl: 0; position: relative; margin-block: var(--space-26); width: clamp(9rem, 26vmin, 13rem); aspect-ratio: 1; border: 0; border-radius: var(--radius-full); background: transparent; padding: 0; cursor: pointer; }
 /* A confirmation card needs the room: the orb steps aside so the status stays readable above it. */
-.live-room:has(.live-confirm-card) .live-orb { width: 6rem; margin-block: var(--space-10); }
+.live-room:has(:is(.live-confirm-card, .live-deploy-card)) .live-orb { width: 6rem; margin-block: var(--space-10); }
 .live-room:has(.live-confirm-card) :is(.live-stage-sub, .live-caption) { display: none; }
 .live-orb-core, .live-orb-ring { position: absolute; inset: 14%; border-radius: var(--radius-full); pointer-events: none; }
 .live-orb-core { background: radial-gradient(circle at 34% 28%, var(--color-on-slab) 0%, var(--color-badge-sand) 42%, var(--color-slab-low) 100%); transform: scale(calc(1 + var(--lvl) * 0.18)); transition: transform 90ms linear, filter var(--t-select), opacity var(--t-select); }
@@ -62,9 +62,10 @@
 .live-subtitle-text { margin: 0; font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
 .live-subtitle-text.is-past { color: var(--color-on-slab-meta); }
 
+.live-resume { max-width: 100%; }
 .live-resume:empty { display: none; }
 .live-resume-btn { max-width: min(100%, 30rem); }
-.live-resume-btn span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.live-resume-btn span { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 .live-tool-strip { display: flex; flex-wrap: wrap; justify-content: center; gap: var(--space-8); list-style: none; margin: 0; padding: 0; }
 .live-tool-strip:empty { display: none; }
@@ -88,6 +89,10 @@
 .live-confirm-meta strong { color: var(--color-ink); font-weight: 600; }
 .live-confirm-parts { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: var(--space-4) var(--space-12); }
 .live-confirm-actions { display: flex; gap: var(--space-8); flex-wrap: wrap; align-items: center; justify-content: flex-end; }
+/* A long card scrolls in a small window; its buttons must not scroll out of sight with it. */
+.live-confirm-card .live-confirm-actions { position: sticky; bottom: 0; padding-block: var(--space-4); background: inherit; }
+/* The list scrolls; a card keeps its own height inside it, so nothing is cut off inside the card. */
+.live-confirms > * { min-height: max-content; }
 .live-deploy-card { gap: var(--space-8); color: var(--color-text); }
 .live-deploy-card p { margin: 0; overflow-wrap: anywhere; }
 .live-deploy-card[data-state="failed"] { border: var(--layout-outline-w) solid var(--color-ink); }
@@ -149,6 +154,9 @@ dialog.live-sheet { margin: 0 0 0 auto; height: 100vh; max-height: 100vh; width:
 .live-download-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--space-8) var(--space-12); align-items: center; }
 .live-download-row .bar { grid-column: 1 / -1; }
 .live-room .live-download-row :is(.t-item, .t-meta) { color: var(--color-on-slab); overflow-wrap: anywhere; }
+/* On the slab the fill is the light part; the page's ink fill would read as the empty one. */
+.live-room .live-download-row .bar { background: var(--color-on-slab-hair); }
+.live-room .live-download-row .bar i { background: var(--color-on-slab); }
 
 /* The call while another page is open: status, mute and end, always in view. */
 .live-pill { display: inline-flex; flex: none; align-items: center; gap: var(--space-4); min-height: var(--layout-control-h-sm); padding: 0 var(--space-4) 0 var(--space-12); border: var(--layout-outline-w) solid var(--color-ink); border-radius: var(--radius-full); background: var(--color-pebble); color: var(--color-ink); }
@@ -178,6 +186,15 @@ dialog.live-sheet { margin: 0 0 0 auto; height: 100vh; max-height: 100vh; width:
   .live-preview { max-height: 28vh; }
   .live-caption { max-height: 3.2em; }
   .live-privacy { display: none; }
+}
+@media (max-height: 620px) {
+  .live-room { gap: var(--space-8); padding-block: var(--space-10); }
+  .live-orb, .live-room:has(:is(.live-confirm-card, .live-deploy-card)) .live-orb { width: 4rem; margin-block: var(--space-4); }
+  .live-stage-status { font: var(--type-section-head); margin: 0; }
+  .live-model-line { display: none; }
+  .live-dock-icon { width: 44px; height: 44px; }
+  .live-start { height: 44px; }
+  .live-confirms { max-height: 48vh; }
 }
 @media (prefers-reduced-motion: reduce) {
   .live-dot, .live-orb-core, .live-orb-ring, .live-pill-dot { animation: none !important; transition: none; }
