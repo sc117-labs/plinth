@@ -45,6 +45,8 @@ export async function chatPage() {
   const act = async (name, node) => { const done = chat.actions[name](node ?? view.querySelector(`[data-action="${name}"]`)); await settle(); return done; };
   return {
     S, chat, chats, i18n, fake, commands, load, root, view, $, flush, fire, settle, act,
+    /** Sends one backend event to the page's listeners (for example asr://partial). */
+    event(name, payload) { listeners[name]?.(structuredClone(payload)); },
     /** An open conversation: `turns` are [question, answer] pairs. */
     async open(turns = [], more = {}) {
       const c = fake.seed({ title: 'T', target: TARGET, turns, ...more });

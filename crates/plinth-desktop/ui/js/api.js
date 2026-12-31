@@ -185,6 +185,13 @@ export const api = {
   chatsToolDecide: (req) => call('chats_tool_decide', req),
   chatsToolForget: (req) => call('chats_tool_forget', req),
   chatsUndoPiChanges: (req) => call('chats_undo_pi_changes', req),
+  // Local speech recognition for the chat composer: start waits for the pinned models on first use; audio chunks
+  // are 16 kHz mono float32; partial text arrives on asr://partial; stop returns the final second-pass text.
+  asrDictationStart: () => call('asr_dictation_start'),
+  asrDictationAudio: (id, data) => call('asr_dictation_audio', { id, data }),
+  asrDictationStop: (id) => call('asr_dictation_stop', { id }),
+  asrDictationCancel: (id) => call('asr_dictation_cancel', { id }),
+  asrStatus: () => call('asr_status'),
   // The optional Pi Agent component: status, install (task progress on task://progress, cancel via download_cancel) and uninstall.
   piComponentStatus: () => call('pi_component_status'),
   piComponentInstall: () => call('pi_component_install'),

@@ -177,8 +177,14 @@ p.chat-cloud, .chat-cloud > summary { display: flex; align-items: center; gap: v
 .chat-app .notice .grow { flex: 1; min-width: 0; display: grid; gap: var(--space-8); }
 .chat-app .notice summary { cursor: pointer; }
 .chat-app .notice pre { white-space: pre-wrap; font: var(--type-code); margin-top: var(--space-8); max-height: 10em; overflow: auto; }
-.chat-app .composer { flex: none; display: grid; grid-template-columns: auto auto auto minmax(0, 1fr) auto; align-items: end; }
+.chat-app .composer { flex: none; display: grid; grid-template-columns: auto auto auto auto minmax(0, 1fr) auto; align-items: end; }
 .chat-app .composer textarea { min-height: 60px; font: var(--type-body); }
+/* Framed mic button, aligned with the attach/tools controls; lit while recording, spinner while models prepare. */
+.chat-mic { border: var(--layout-hairline) solid var(--color-outline); background: var(--color-pebble); color: var(--color-text); }
+.chat-mic:hover { background: var(--color-hover); color: var(--color-ink); }
+.chat-mic.on { background: var(--color-action); border-color: var(--color-action); color: var(--color-on-action); }
+.chat-mic.on:hover { background: var(--color-action); color: var(--color-on-action); opacity: 0.9; }
+.chat-mic.is-busy .icon { animation: spin var(--motion-draw) linear infinite; }
 #chat-attach-area { flex: none; display: grid; gap: var(--space-8); }
 #chat-attach-area:empty { display: none; }
 #chat-part-queue:empty { display: none; }
@@ -308,13 +314,14 @@ dialog.library { width: min(920px, calc(100vw - var(--space-34))); }
 @media (max-width: 640px) { .assistant-editor { grid-template-columns: minmax(0, 1fr); } .assistant-side { max-width: 260px; } }
 @media (max-width: 520px) {
   /* the field takes the whole width, the buttons sit in one row under it */
-  .chat-app .composer { grid-template-columns: auto auto minmax(0, 1fr) auto; }
-  .chat-app .composer > textarea { grid-area: 1 / 1 / 2 / 5; }
+  .chat-app .composer { grid-template-columns: auto auto auto auto minmax(0, 1fr); }
+  .chat-app .composer > textarea { grid-area: 1 / 1 / 2 / 6; }
   .chat-app .composer > .icon-btn { grid-area: 2 / 1; }
   #chat-snippets-button { grid-area: 2 / 2; }
   #chat-tools-button { grid-area: 2 / 3; justify-self: start; }
+  #chat-mic { grid-area: 2 / 4; }
   /* only the icon is drawn; the word stays the name of the button */
-  #chat-send { grid-area: 2 / 4; padding-inline: var(--space-14); gap: 0; font-size: 0; }
+  #chat-send { grid-area: 2 / 5; padding-inline: var(--space-14); gap: 0; font-size: 0; }
   .chat-head { flex-wrap: wrap; }
   .chat-title { flex-basis: calc(100% - var(--space-48)); }
   /* the name of the model needs the room; the panel of the options has the prompt */
