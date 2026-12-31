@@ -2,9 +2,9 @@
 // follows the microphone or the reply, live captions and a dock of round controls. Engine paths, start
 // parameters, the transcript and tool results sit in side sheets. The call itself lives in ../live/call.js,
 // so leaving this page keeps it going; the top-bar pill shows it elsewhere. Write tools need a click.
-import { $, esc, ico, toast, openDlg, closeDlg, applyVars } from '../util.js';
+import { $, esc, ico, toast, openDlg, closeDlg, applyVars, confirmDialog } from '../util.js';
 import { api } from '../api.js';
-import { t, ta, raw, msgText } from '../i18n.js';
+import { t, ta, raw, msgText, fmtDateTime } from '../i18n.js';
 import { liveStats, formatFigure, captionText } from '../live/protocol.js';
 import * as session from '../live/call.js';
 
@@ -27,6 +27,7 @@ function toolName(name) {
     case 'download_model': return t('live.tool_name_download_model');
     case 'list_engines': return t('live.tool_name_list_engines');
     case 'start_engine': return t('live.tool_name_start_engine');
+    case 'deploy_model': return t('live.tool_name_deploy_model');
     case 'stop_engine': return t('live.tool_name_stop_engine');
     default: return name || '';
   }
@@ -243,6 +244,11 @@ function settingsSheet(status) {
 
 function logSheet() {
   return sheet('dlg-live-log', 'live.log_title', `
+    <section class="live-sheet-section" id="live-convs-card" hidden aria-labelledby="live-convs-t">
+      <h3 class="t-item" id="live-convs-t">${esc(t('live.convs_title'))}</h3>
+      <p class="t-meta">${esc(t('live.convs_note'))}</p>
+      <div id="live-convs"></div>
+    </section>
     <section class="live-sheet-section" aria-labelledby="live-history-t">
       <h3 class="t-item" id="live-history-t">${esc(t('live.transcript'))}</h3>
       <div id="live-history"></div>
@@ -279,12 +285,14 @@ function drawShell(root, status) {
         </button>
         <p class="live-stage-status" id="live-stage-status" role="status">${esc(t('live.orb_idle'))}</p>
         <p class="live-stage-sub" id="live-stage-sub"></p>
+        <div class="live-resume" id="live-resume"></div>
         <div class="live-caption" id="live-subtitle" role="region" aria-live="polite" aria-label="${ta('live.subtitles')}"></div>
         <ul class="live-tool-strip" id="live-tool-strip"></ul>
       </div>
       <div class="live-overlay">
         <div id="live-error" role="alert"></div>
         <div id="live-downloads-mini"></div>
+        <section id="live-deploy" class="live-deploy" aria-live="polite"></section>
         <section id="live-confirms" class="live-confirms" aria-live="polite"></section>
       </div>
       <footer class="live-dock">
@@ -326,6 +334,133 @@ function breakdownHtml(b) {
   return parts ? `<div class="live-confirm-parts"><span>${esc(t('live.size_parts'))}</span>${parts}</div>` : '';
 }
 
+function presetName(preset) {
+  if (preset === 'balanced') return t('live.preset_balanced');
+  if (preset === 'long_context') return t('live.preset_long_context');
+  if (preset === 'speed') return t('live.preset_speed');
+  return String(preset);
+}
+
+/** The launch settings the planner chose, as label/value facts. Unknown keys keep their own name. */
+function paramRows(params) {
+  return Object.entries(params || {})
+    .filter(([, v]) => v !== null && v !== undefined && v !== '' && typeof v !== 'object')
+    .map(([key, value]) => {
+      if (key === 'context_length') return [t('live.param_context'), String(value)];
+      if (key === 'preset') return [t('live.param_preset'), presetName(value)];
+      return [key, String(value)];
+    })
+    .map(([label, value]) => `<span>${esc(label)} <strong>${esc(value)}</strong></span>`)
+    .join('');
+}
+
+function deployButton(action, labelKey, cls = 'btn-primary') {
+  return `<button type="button" class="btn ${cls} sm" data-action="${action}">${esc(t(labelKey))}</button>`;
+}
+
+/** The handoff after a deploy click, or the choice when the Pilot no longer fits beside the model. */
+function deployHtml() {
+  const conflict = call.vramConflict;
+  if (conflict) {
+    return `<article class="card live-deploy-card" data-state="conflict">
+      <p class="t-item">${esc(t('live.conflict_body', { model: conflict.model || t('live.running_model') }))}</p>
+      <div class="live-confirm-actions">${deployButton('live-conflict-dismiss', 'live.conflict_keep', 'btn-ghost')}${deployButton('live-call-back-stop', 'live.conflict_stop')}</div>
+    </article>`;
+  }
+  const d = call.deploy;
+  if (!d || (!session.isDeploying() && (session.isActive() || call.starting))) return '';
+  const model = d.model || t('live.running_model');
+  let title;
+  let body = '';
+  let actions = '';
+  if (d.state === 'stopping_pilot') title = t('live.deploy_stopping');
+  else if (d.state === 'starting') title = t('live.deploy_starting', { model });
+  else if (d.state === 'running') {
+    title = t('live.deploy_running', { model });
+    const facts = (d.port ? `<span>${esc(t('live.deploy_port'))} <strong>${esc(String(d.port))}</strong></span>` : '')
+      + (d.load_seconds != null ? `<span>${esc(t('live.deploy_load'))} <strong>${esc(t('live.seconds', { n: Math.round(Number(d.load_seconds)) }))}</strong></span>` : '')
+      + paramRows(d.params);
+    body = facts ? `<div class="live-confirm-meta">${facts}</div>` : '';
+    actions = `${deployButton('live-deploy-dismiss', 'common.close', 'btn-ghost')}<a class="btn btn-ghost sm" href="#/instances">${esc(t('live.deploy_view'))}</a>${deployButton('live-call-back', 'live.call_back')}`;
+  } else if (d.state === 'failed') {
+    title = t('live.deploy_failed', { model });
+    body = d.error ? `<p class="t-meta">${esc(d.error)}</p>` : '';
+    actions = `${deployButton('live-deploy-dismiss', 'common.close', 'btn-ghost')}${deployButton('live-call-back', 'live.call_back')}`;
+  } else return '';
+  return `<article class="card live-deploy-card" data-state="${esc(d.state)}">
+    <p class="t-item">${esc(title)}</p>${body}
+    ${actions ? `<div class="live-confirm-actions">${actions}</div>` : ''}
+  </article>`;
+}
+
+function convTitle(conv) {
+  return String(conv?.title || '').trim() || t('live.conv_untitled');
+}
+
+function entryHtml(x) {
+  let label = '';
+  if (x.kind === 'tool') label = toolName(x.tool);
+  else if (x.kind === 'confirm') label = t('live.entry_confirm');
+  else if (x.kind === 'deploy') label = t('live.entry_deploy');
+  return `<p class="live-history-row">${label ? `<span class="chip sm">${esc(label)}</span> ` : ''}${esc(captionText(x.text || ''))}</p>`;
+}
+
+function convsHtml() {
+  const busy = session.isActive() || call.starting;
+  return (view.history || []).map((conv) => {
+    const id = String(conv.id);
+    const open = view.openConv === id;
+    let entries = '';
+    if (open) {
+      if (!view.convEntries) entries = `<p class="t-meta">${esc(t('monitor.loading'))}</p>`;
+      else entries = view.convEntries.length ? view.convEntries.slice(-30).map(entryHtml).join('') : `<p class="t-meta">${esc(t('live.no_transcript'))}</p>`;
+    }
+    return `<article class="live-conv" data-conv="${esc(id)}">
+      <p class="live-conv-title">${esc(convTitle(conv))}</p>
+      <p class="t-meta">${esc(fmtDateTime(conv.updated_ms))} · ${esc(t('live.conv_count', { n: Number(conv.count) || 0 }))}</p>
+      <div class="chips">
+        <button type="button" class="btn btn-outline sm" data-action="live-continue" data-id="${esc(id)}"${busy ? ' disabled' : ''}>${esc(t('live.conv_continue'))}</button>
+        <button type="button" class="btn btn-ghost sm" data-action="live-view-conv" data-id="${esc(id)}" aria-expanded="${open ? 'true' : 'false'}">${esc(t(open ? 'live.conv_hide' : 'live.conv_show'))}</button>
+        <button type="button" class="btn btn-ghost sm" data-action="live-delete-conv" data-id="${esc(id)}"${busy ? ' disabled' : ''}>${esc(t('chats.delete'))}</button>
+      </div>
+      ${entries ? `<div class="live-conv-entries">${entries}</div>` : ''}
+    </article>`;
+  }).join('');
+}
+
+/** Under the orb when idle: pick up the latest saved conversation without opening the sheet. */
+function resumeHtml() {
+  const last = view.history?.[0];
+  if (!last || session.isActive() || call.starting || call.deploy || call.vramConflict) return '';
+  return `<button type="button" class="live-top-btn live-resume-btn" data-action="live-continue" data-id="${esc(String(last.id))}">${ico('reset', true)}<span>${esc(t('live.resume_last', { title: convTitle(last) }))}</span></button>`;
+}
+
+async function loadHistory() {
+  const mine = view;
+  if (!mine) return;
+  let list = null;
+  // Without the history commands the section and the resume button simply stay away.
+  try { list = await api.liveHistoryList(); } catch { list = null; }
+  if (view !== mine) return;
+  mine.history = Array.isArray(list) ? list : null;
+  refresh(el());
+}
+
+/** Calls the Pilot back into the same conversation, so it keeps the choice and the settings. */
+function callBack() {
+  const root = el();
+  if (root && view) void session.start({ params: collectParams(root), conversationId: call.conversationId });
+}
+
+/** Starts from a click: nothing may be awaited before session.start. */
+function continueConversation(id) {
+  const root = el();
+  if (!root || !view || !id || session.isActive() || call.starting) return;
+  const log = $('#dlg-live-log', root);
+  if (log?.open) closeDlg(log);
+  void session.start({ params: collectParams(root), conversationId: id });
+}
+
 function confirmCardHtml(card) {
   const model = card.model || {};
   const kind = card.kind;
@@ -361,6 +496,16 @@ function confirmCardHtml(card) {
       offlineBtn = `<button type="button" class="btn btn-outline sm" data-action="live-confirm-offline" data-id="${esc(id)}">${ico('stop', true)}<span>${esc(t('live.confirm_offline_pilot'))}</span></button>`;
     }
     okLabel = t('live.confirm_start_ok');
+  } else if (kind === 'deploy') {
+    const fit = card.fit || {};
+    title = t('live.confirm_deploy_title', { name: model.name || model.file || '' });
+    body = t('live.confirm_deploy_body', { engine: model.engine || 'llama.cpp', file: model.file || '' });
+    const need = giB(fit.need_vram_bytes);
+    const freeV = fit.free_vram_bytes != null ? giB(fit.free_vram_bytes) : '—';
+    const fitNote = fit.fits === false ? t('live.confirm_vram_conflict', { need: raw(need), free: raw(freeV) }) : t('live.confirm_fit_ok', { need: raw(need) });
+    rows = paramRows(card.params) + `<div class="live-confirm-parts"><span>${esc(fitNote)}</span></div>`;
+    if (card.pilot_stops) extra = `<p class="t-meta">${esc(t('live.confirm_deploy_pilot'))}</p>`;
+    okLabel = t('live.confirm_deploy_ok');
   } else if (kind === 'stop_engine') {
     const targetName = card.target === 'pilot' ? (model.name || 'MiniCPM-o 5.5 (Pilot)') : (model.name || model.file || card.target || '');
     title = t('live.confirm_stop_title', { name: targetName });
@@ -445,6 +590,13 @@ function refreshDynamic(root) {
       else setHtml(noticeEl, `${ico('error', true)}<span>${esc(t('live.context_renew_failed'))}</span>`);
     }
   }
+  setHtml($('#live-resume', root), resumeHtml());
+  setHtml($('#live-deploy', root), deployHtml());
+  const convs = $('#live-convs-card', root);
+  if (convs) {
+    convs.hidden = !view.history?.length;
+    setHtml($('#live-convs', root), convsHtml());
+  }
   const caption = $('#live-subtitle', root);
   if (caption && setHtml(caption, captionHtml(state))) caption.scrollTop = caption.scrollHeight;
   const strip = $('#live-tool-strip', root);
@@ -525,6 +677,7 @@ function orbMode(now) {
 }
 
 function orbStatusText(mode) {
+  if (mode === 'idle' && session.isDeploying()) return t('live.pill_deploying');
   if (mode === 'hearing') return t('live.status_hearing');
   if (mode === 'thinking') return t('live.status_thinking');
   if (mode === 'speaking') return t('live.status_speaking');
@@ -537,6 +690,7 @@ function orbSubText(mode, now) {
   const state = call.state;
   // The error block under the orb carries the reason; here only the way back.
   if (state.error) return t('live.hint_retry');
+  if (mode === 'idle' && (call.deploy || call.vramConflict)) return '';
   if (mode === 'idle') return ready(call.statusInfo) ? t('live.idle_ready') : t('live.idle_not_ready');
   if (mode === 'connecting') return state.status === 'stopping' ? '' : t('live.loading_hint');
   if (mode === 'muted') return t('live.hint_muted');
@@ -563,7 +717,7 @@ function paintOrb(root) {
   const orb = $('#live-orb', root);
   if (orb) {
     orb.style.setProperty('--lvl', view.lvl < 0.005 ? '0' : view.lvl.toFixed(3));
-    const label = mode === 'speaking' ? t('live.interrupt') : mode === 'idle' || mode === 'error' ? t('live.start') : orbStatusText(mode);
+    const label = mode === 'speaking' ? t('live.interrupt') : mode === 'idle' || mode === 'error' ? t(call.deploy && !session.isDeploying() ? 'live.call_back' : 'live.start') : orbStatusText(mode);
     if (orb.getAttribute('aria-label') !== label) orb.setAttribute('aria-label', label);
   }
   setText($('#live-stage-status', root), orbStatusText(mode));
@@ -611,7 +765,11 @@ function refreshControls(root) {
   const badge = $('#live-badge', root);
   if (badge) badge.hidden = !active;
   const startBtn = $('#live-start-btn', root);
-  if (startBtn) startBtn.disabled = active || !!call.starting;
+  if (startBtn) {
+    startBtn.disabled = active || !!call.starting;
+    // After a deploy the card holds the way back; a plain Start would open a new conversation.
+    startBtn.hidden = !!(call.deploy || call.vramConflict);
+  }
   const stopBtn = $('#live-stop-btn', root);
   if (stopBtn) stopBtn.disabled = !canStop || state.status === 'stopping';
   const interruptBtn = $('#live-interrupt-btn', root);
@@ -643,18 +801,21 @@ function paintPill() {
   const pill = $('#live-pill');
   if (!pill) return;
   const here = String(globalThis.location?.hash || '').startsWith('#/live');
-  const show = !here && session.canStop();
+  const deploying = session.isDeploying();
+  const show = !here && (session.canStop() || deploying);
   pill.hidden = !show;
   if (!show) return;
   const active = session.isActive();
   const waiting = call.state.confirms.length > 0;
   pill.dataset.state = waiting ? 'confirm' : call.muted ? 'muted' : active ? 'live' : 'held';
-  const key = waiting ? 'live.pill_confirm' : !active ? 'live.pill_held' : call.muted ? 'live.status_muted'
+  const key = deploying ? 'live.pill_deploying' : waiting ? 'live.pill_confirm' : !active ? 'live.pill_held' : call.muted ? 'live.status_muted'
     : call.playback?.playing ? 'live.status_speaking' : statusKey(call.state);
   setText($('#live-pill-text'), t(key));
+  const end = $('#live-pill-end');
+  if (end) end.hidden = !session.canStop();
   const mute = $('#live-pill-mute');
   if (mute) {
-    mute.hidden = !active;
+    mute.hidden = !active || deploying;
     mute.setAttribute('aria-pressed', call.muted ? 'true' : 'false');
     mute.setAttribute('aria-label', t(call.muted ? 'live.unmute' : 'live.mute'));
     setHtml(mute, ico(call.muted ? 'mic-off' : 'mic', true));
@@ -662,6 +823,13 @@ function paintPill() {
 }
 
 session.subscribe(paintPill);
+// A deploy that finishes while another page is open is announced there.
+session.subscribe((what) => {
+  if (what !== 'live.deploy.status' || String(globalThis.location?.hash || '').startsWith('#/live')) return;
+  const d = call.deploy;
+  if (d?.state === 'running') toast(t('live.deploy_running', { model: d.model || t('live.running_model') }));
+  else if (d?.state === 'failed') toast(t('live.deploy_failed', { model: d.model || t('live.running_model') }), 'error');
+});
 globalThis.addEventListener?.('hashchange', paintPill);
 
 async function refreshDevices(root) {
@@ -733,12 +901,49 @@ const ACTIONS = {
   'live-orb': () => {
     if (!el() || !view) return;
     if (call.playback?.playing) void session.bargeIn();
-    else if (!session.isActive()) void startFlow(el());
+    else if (session.isActive() || session.isDeploying() || call.vramConflict) return;
+    else if (call.deploy) callBack();
+    else void startFlow(el());
   },
   'live-mute': () => { session.setMuted(!call.muted); },
   // Screen capture needs the click itself: nothing may be awaited before setVideo.
   'live-video': (b) => { void session.setVideo(session.videoMode() === b.dataset.mode ? 'none' : b.dataset.mode); },
-  'live-open-log': () => { openDlg($('#dlg-live-log', el())); },
+  'live-open-log': () => { openDlg($('#dlg-live-log', el())); void loadHistory(); },
+  'live-continue': (b) => { continueConversation(b.dataset.id); },
+  'live-call-back': () => { callBack(); },
+  'live-deploy-dismiss': () => { session.dismissDeploy(); },
+  'live-call-back-stop': () => {
+    const c = call.vramConflict;
+    if (c) void session.start({ params: c.params, conversationId: c.conversationId, stopInstance: true });
+  },
+  'live-conflict-dismiss': () => { session.dismissConflict(); },
+  async 'live-view-conv'(b) {
+    const mine = view;
+    const id = b.dataset.id;
+    if (!mine) return;
+    const redraw = () => {
+      refresh(el());
+      el()?.querySelector(`[data-action="live-view-conv"][data-id="${CSS.escape(id)}"]`)?.focus();
+    };
+    mine.openConv = mine.openConv === id ? null : id;
+    mine.convEntries = null;
+    redraw();
+    if (mine.openConv !== id) return;
+    let entries = [];
+    try { entries = (await api.liveHistoryGet(id))?.entries || []; } catch (e) { toast(e?.message || String(e), 'error'); }
+    if (view !== mine || mine.openConv !== id) return;
+    mine.convEntries = entries;
+    redraw();
+  },
+  async 'live-delete-conv'(b) {
+    const id = b.dataset.id;
+    const conv = view?.history?.find((c) => String(c.id) === id);
+    const ok = await confirmDialog({ title: t('live.conv_delete_title'), body: `<p>${esc(t('live.conv_delete_body', { title: convTitle(conv) }))}</p>`, ok: t('chats.delete'), danger: true });
+    if (!ok) return;
+    try { await api.liveHistoryDelete(id); } catch (e) { toast(e?.message || String(e), 'error'); }
+    if (call.conversationId === id) call.conversationId = null;
+    await loadHistory();
+  },
   'live-open-settings': () => {
     const root = el();
     if (!root) return;
@@ -823,9 +1028,13 @@ export async function render() {
     call.state.status = 'error';
     call.state.error = { detail: listenError };
   }
-  view = { paramsDirty: false, lvl: 0, raf: 0, lastVoiceAt: -Infinity, off: null };
+  view = { paramsDirty: false, lvl: 0, raf: 0, lastVoiceAt: -Infinity, off: null, history: null, openConv: null, convEntries: null };
   drawShell(root, status);
-  view.off = session.subscribe(() => refresh(el()));
+  view.off = session.subscribe((what) => {
+    refresh(el());
+    if (what === 'stopped' || what === 'live.stopped' || what === 'live.started') void loadHistory();
+  });
   refresh(root);
   paintPill();
+  void loadHistory();
 }

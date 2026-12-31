@@ -41,7 +41,27 @@ export const call = {
   listenSince: 0,
   /** Names shown for downloads, keyed by confirm card id and then by task id. */
   names: new Map(),
+  /** The saved conversation of the latest call; calling the Pilot back continues it. */
+  conversationId: null,
+  /** Latest deploy handoff, kept after the Pilot has stopped for it. */
+  deploy: null,
+  /** Set when calling the Pilot back would not fit beside the deployed model. */
+  vramConflict: null,
 };
+
+export function isDeploying() {
+  return call.deploy?.state === 'stopping_pilot' || call.deploy?.state === 'starting';
+}
+
+export function dismissConflict() {
+  call.vramConflict = null;
+  changed();
+}
+
+export function dismissDeploy() {
+  call.deploy = null;
+  changed();
+}
 
 const subscribers = new Set();
 export function subscribe(fn) {
@@ -147,11 +167,15 @@ function clearPlayback() {
   try { call.playback?.clear(); } catch { /* already gone */ }
 }
 
-/** Starts a call. Must run inside a click so the webview allows sound and screen capture. */
-export async function start({ params = {} } = {}) {
+/**
+ * Starts a call. Must run inside a click so the webview allows sound and screen capture. A
+ * conversation id continues that saved conversation; stopInstance also stops the running model.
+ */
+export async function start({ params = {}, conversationId = null, stopInstance = false } = {}) {
   if (call.starting || isActive()) return;
   call.starting = true;
   call.lastError = null;
+  call.vramConflict = null;
   const token = ++call.token;
   const video = ['camera', 'screen'].includes(call.videoChoice) ? call.videoChoice : 'none';
   call.state = { ...initialState(), status: 'starting' };
@@ -197,7 +221,10 @@ export async function start({ params = {} } = {}) {
   changed();
   try {
     // Always a picture-capable session, so camera and screen can be switched during the call.
-    const started = await api.liveStart('omni', params);
+    const extra = {};
+    if (conversationId) extra.conversation_id = conversationId;
+    if (stopInstance) extra.stop_instance = true;
+    const started = await api.liveStart('omni', params, extra);
     if (call.token === token) {
       if (started && started.engine) {
         call.statusInfo = started;
@@ -211,9 +238,16 @@ export async function start({ params = {} } = {}) {
     call.starting = false;
     call.activeRequest = false;
     try { capture.stop(); } catch { /* already stopped */ }
+    call.lastError = null;
+    if (e?.code === 'live_vram_conflict') {
+      // Not a failure: the user decides whether the running model makes room.
+      call.vramConflict = { conversationId, params, model: String(e.params?.model || e.params?.detail || '') };
+      call.state.status = 'idle';
+      changed();
+      return;
+    }
     call.state.status = 'error';
     call.state.error = { code: e?.code || 'live_start_failed', params: e?.params || { detail: e?.message || String(e) } };
-    call.lastError = null;
     changed();
     // A rejected start can be a validation error that happens before the old engine is stopped;
     // ask the backend whether an owned engine is still holding VRAM so End stays available.
@@ -337,6 +371,19 @@ function onLiveEvent(ev) {
   }
   if (ev.type === 'live.started') {
     call.engineHeld = true;
+    call.conversationId = ev.conversation_id || null;
+    // The handoff card has done its job once the Pilot is back.
+    call.deploy = null;
+  }
+  if (ev.type === 'live.deploy.status') {
+    call.deploy = {
+      state: ev.state,
+      model: String(ev.model?.name || ev.model?.file || ev.model || call.deploy?.model || ''),
+      params: ev.params || call.deploy?.params || null,
+      port: ev.port ?? null,
+      load_seconds: ev.load_seconds ?? null,
+      error: ev.error ? String(ev.error?.detail || ev.error?.message || ev.error) : '',
+    };
   }
   if (ev.type === 'live.failed') {
     // The start itself failed or the engine exited; the backend already cleaned up its owned engine.

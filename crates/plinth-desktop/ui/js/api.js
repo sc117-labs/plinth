@@ -112,7 +112,10 @@ export const api = {
   gateway: () => call('gateway_status'),
   // Plinth Live (MiniCPM-o 5.5 local pilot): loopback engine and IPC-only session bridge. No URL or port crosses IPC.
   liveStatus: () => call('live_status'),
-  liveStart: (input_mode, params = {}) => call('live_start', { input_mode, params }),
+  liveStart: (input_mode, params = {}, extra = {}) => call('live_start', { input_mode, params, ...extra }),
+  liveHistoryList: () => call('live_history_list'),
+  liveHistoryGet: (id) => call('live_history_get', { id }),
+  liveHistoryDelete: (id) => call('live_history_delete', { id }),
   liveStop: () => call('live_stop'),
   liveAppendAudio: (audio_base64, video_frame = null) => call('live_append_audio', { audio_base64, ...(video_frame ? { video_frame } : {}) }),
   liveBargeIn: () => call('live_barge_in'),

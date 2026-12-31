@@ -62,6 +62,10 @@
 .live-subtitle-text { margin: 0; font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
 .live-subtitle-text.is-past { color: var(--color-on-slab-meta); }
 
+.live-resume:empty { display: none; }
+.live-resume-btn { max-width: min(100%, 30rem); }
+.live-resume-btn span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
 .live-tool-strip { display: flex; flex-wrap: wrap; justify-content: center; gap: var(--space-8); list-style: none; margin: 0; padding: 0; }
 .live-tool-strip:empty { display: none; }
 .live-tool-chip { display: inline-flex; align-items: center; gap: var(--space-8); padding: var(--space-4) var(--space-12); border-radius: var(--radius-full); border: var(--layout-hairline) solid var(--color-on-slab-hair); background: var(--color-on-slab-hover); font: var(--type-meta); }
@@ -84,6 +88,10 @@
 .live-confirm-meta strong { color: var(--color-ink); font-weight: 600; }
 .live-confirm-parts { flex-basis: 100%; display: flex; flex-wrap: wrap; gap: var(--space-4) var(--space-12); }
 .live-confirm-actions { display: flex; gap: var(--space-8); flex-wrap: wrap; align-items: center; justify-content: flex-end; }
+.live-deploy-card { gap: var(--space-8); color: var(--color-text); }
+.live-deploy-card p { margin: 0; overflow-wrap: anywhere; }
+.live-deploy-card[data-state="failed"] { border: var(--layout-outline-w) solid var(--color-ink); }
+.live-room .live-deploy-card :focus-visible { outline-color: var(--color-ink); }
 
 .live-dock { display: grid; gap: var(--space-8); justify-items: center; }
 .live-stage-actions { display: flex; gap: var(--space-16); flex-wrap: wrap; align-items: flex-start; justify-content: center; }
@@ -96,6 +104,7 @@
 .live-stop-btn .live-dock-icon { background: var(--color-badge-rose); color: var(--color-badge-ink); border-color: var(--color-badge-rose); }
 .live-start { display: inline-flex; align-items: center; justify-content: center; gap: var(--space-8); height: 56px; padding: 0 var(--space-34); border: 0; border-radius: var(--radius-full); background: var(--color-slab-button); color: var(--color-slab-button-ink); font: var(--type-button); cursor: pointer; }
 .live-start:disabled { cursor: default; opacity: 0.5; }
+.live-start[hidden] { display: none; }
 .live-stage:not(.is-live):not(.has-stop) .live-stop-btn, .live-stage:not(.is-live) .live-interrupt-btn { display: none; }
 .live-stage:not(.is-live) #live-mic-btn, .live-stage.is-live #live-start-btn { display: none; }
 .live-privacy { margin: 0; text-align: center; font: var(--type-meta); color: var(--color-on-slab-faint); }
@@ -127,7 +136,9 @@ dialog.live-sheet { margin: 0 0 0 auto; height: 100vh; max-height: 100vh; width:
 .live-stats { display: flex; flex-wrap: wrap; gap: var(--space-8) var(--space-16); font: var(--type-meta); color: var(--color-secondary); }
 .live-stats strong { color: var(--color-ink); font-weight: 600; font-variant-numeric: tabular-nums; }
 
-#live-tools, #live-history { display: grid; gap: var(--space-8); min-width: 0; }
+#live-tools, #live-history, #live-convs, .live-conv-entries { display: grid; gap: var(--space-8); min-width: 0; }
+.live-conv { display: grid; gap: var(--space-4); padding: var(--space-10) var(--space-12); border-radius: var(--radius-day-box); border: var(--layout-hairline) solid var(--color-hairline); min-width: 0; }
+.live-conv-title { font: var(--type-item-title); color: var(--color-ink); overflow-wrap: anywhere; }
 .live-tool-card { display: grid; gap: var(--space-4); padding: var(--space-10) var(--space-12); border-radius: var(--radius-day-box); background: var(--color-chip); min-width: 0; }
 .live-tool-card header { display: flex; align-items: center; justify-content: space-between; gap: var(--space-8); flex-wrap: wrap; }
 .live-tool-card[data-status="awaiting_confirm"] { outline: var(--layout-outline-w) solid var(--color-ink); }
@@ -159,7 +170,7 @@ dialog.live-sheet { margin: 0 0 0 auto; height: 100vh; max-height: 100vh; width:
   .live-dock-btn { min-width: 3rem; }
   .live-orb { width: 8rem; margin-block: var(--space-12); }
   .live-dock-icon { width: 48px; height: 48px; }
-  .live-top-btn span { display: none; }
+  .live-top-actions .live-top-btn span { display: none; }
   .live-param-row { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-height: 700px) {
