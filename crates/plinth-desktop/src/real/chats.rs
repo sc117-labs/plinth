@@ -597,3 +597,74 @@ impl Page {
         }
     }
 }
+
+/// What the Live agent bridge (`live/agent/pi.rs`) may do with Pi conversations: make or reuse one, send a turn, stop it and
+/// answer a call that waits for a decision. It goes through the same `turn::start` as the chat page, so the run is an ordinary
+/// saved conversation there, and the permission of the conversation is `ask`, set here and read back before every turn.
+pub(crate) mod live_pi {
+    use super::*;
+    use own::{ChatMode, Own, PiPermission};
+    use plinth_chatstore::{NewConversation, Target};
+
+    /// Where the events of a turn (`chat://delta`, `chat://tool`) go besides the page.
+    pub type Emit = Arc<dyn Fn(&str, Value) + Send + Sync>;
+    pub type Log = Arc<dyn Fn(String) + Send + Sync>;
+
+    pub struct Started {
+        pub request: String,
+    }
+
+    /// A Pi conversation in `folder` for `target`: the one named by `reuse` when it still is exactly that (Pi mode, this
+    /// folder, tools on, permission `ask`, same target), otherwise a new one. `pi_full_default` is not consulted: the
+    /// permission is `ask`, explicitly.
+    pub async fn conversation(app: &Arc<App>, folder: &Path, target: Target, title: &str, reuse: Option<i64>) -> Result<i64, Coded> {
+        let store = app.chats.saved().await?;
+        let folder_text = folder.display().to_string();
+        if let Some(id) = reuse.map(ConversationId) {
+            if let Ok(c) = on(&store, move |s| s.get(id)).await {
+                let own = Own::read(&c.settings);
+                if own.mode() == ChatMode::Pi
+                    && own.pi_permission() == PiPermission::Ask
+                    && own.pi_tools_enabled()
+                    && own.workspace() == Some(folder_text.as_str())
+                    && c.target.as_ref() == Some(&target)
+                {
+                    return Ok(id.0);
+                }
+            }
+        }
+        let own = Own { mode: ChatMode::Pi, workspace: Some(folder_text), pi_tools: Some(true), pi_permission: PiPermission::Ask, ..Own::default() };
+        let new = NewConversation { title: title.chars().take(60).collect(), target: Some(target), settings: own.json() };
+        let c = on(&store, move |s| s.create(new)).await.map_err(store_error)?;
+        Ok(c.id.0)
+    }
+
+    /// Sends one user message as a Pi turn. Refuses when the conversation is no longer Pi with permission `ask`.
+    pub async fn send(app: &Arc<App>, conversation: i64, content: String, emit: Emit, log: Log) -> Result<Started, Coded> {
+        let id = ConversationId(conversation);
+        let store = app.chats.of(id).await?;
+        let c = on(&store, move |s| s.get(id)).await.map_err(store_error)?;
+        let own = Own::read(&c.settings);
+        if own.mode() != ChatMode::Pi || own.pi_permission() != PiPermission::Ask {
+            return Err(Coded::new(Code::PiFailed));
+        }
+        let ask = turn::Ask { conversation: id, parent: c.current_leaf, version: c.version, op: turn::Op::Send { content, files: Vec::new() } };
+        let answer = turn::start(app, Page { emit, log }, ask).await?;
+        Ok(Started { request: answer["request"].as_str().unwrap_or_default().to_string() })
+    }
+
+    /// Asks the turn to stop. A call that waits for a decision is denied by the stop.
+    pub fn cancel(app: &App, request: &str) -> bool {
+        app.chats.stop(request)
+    }
+
+    /// Answers one waiting call once (`remember` is never set: nothing is allowed for the rest of the conversation).
+    pub fn decide(app: &App, conversation: i64, request: &str, seq: i64, allow: bool) -> Result<(), Coded> {
+        app.chats.decide(ConversationId(conversation), request, seq, allow, false)
+    }
+
+    /// The target of a model that runs (the Live engine as an instance included) as a conversation remembers it.
+    pub fn local_target(inst: &super::super::state::Instance) -> Target {
+        turn::local_target(inst)
+    }
+}

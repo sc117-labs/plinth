@@ -51,6 +51,8 @@ pub struct Cfg {
     pub mode_verify_wait: Duration,
     pub stop_grace: Duration,
     pub permission_timeout: Duration,
+    /// An approval Pi waits for is denied after this long.
+    pub pi_permission_timeout: Duration,
     pub progress_interval: Duration,
     pub status_interval: Duration,
 }
@@ -64,6 +66,7 @@ impl Default for Cfg {
             mode_verify_wait: Duration::from_secs(3),
             stop_grace: Duration::from_secs(8),
             permission_timeout: Duration::from_secs(600),
+            pi_permission_timeout: Duration::from_secs(120),
             progress_interval: Duration::from_secs(45),
             status_interval: Duration::from_millis(600),
         }
@@ -80,13 +83,35 @@ pub struct AgentSpec {
 
 pub type Launcher = Arc<dyn Fn() -> Result<Resolved, String> + Send + Sync>;
 
+/// The Pi backend as the hub sees it (the implementation is `pi::LivePi`): one conversation per folder, a turn that
+/// reports through events, and decisions for the calls that wait. Nothing here can talk to an ACP agent.
+pub type BoxFut<T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send>>;
+
+pub struct PiTurn {
+    pub conversation: i64,
+    pub request: String,
+}
+
+pub trait PiDriver: Send + Sync {
+    /// Makes or reuses the conversation of `folder`, sends `task` as one turn and returns at once. Every `chat://` event of
+    /// the turn goes to `events`.
+    fn start(&self, folder: PathBuf, task: String, events: tokio::sync::mpsc::UnboundedSender<(String, Value)>) -> BoxFut<Result<PiTurn, String>>;
+    /// Stops the turn; a call that waits for a decision is denied by the stop.
+    fn cancel(&self, request: &str) -> bool;
+    /// Answers one waiting call, once.
+    fn decide(&self, conversation: i64, request: &str, seq: i64, allow: bool) -> Result<(), String>;
+}
+
 /// What the user's click on an agent_task card starts.
 #[derive(Clone)]
 pub struct TaskRequest {
     pub agent: AgentSpec,
     pub task: String,
     pub folder: PathBuf,
+    /// How an ACP agent is started; unused when `pi` is set.
     pub launch: Launcher,
+    /// Set for the Pi backend: the run goes through Plinth's own Pi agent instead of an ACP process.
+    pub pi: Option<Arc<dyn PiDriver>>,
 }
 
 #[derive(Default, Clone, Debug)]
@@ -114,6 +139,7 @@ impl Observed {
         match plan {
             AskPlan::Mode(m) => self.mode.as_deref() == Some(m),
             AskPlan::Option { id, value } => self.opts.get(*id).map(String::as_str) == Some(value),
+            AskPlan::Pi => true,
         }
     }
 }
@@ -143,7 +169,13 @@ pub struct PlanItem {
     pub status: String,
 }
 
+struct PiRef {
+    driver: Arc<dyn PiDriver>,
+    request: String,
+}
+
 struct RunInner {
+    pi: Option<PiRef>,
     state: &'static str,
     session: Option<String>,
     conn: Option<Arc<Conn>>,
@@ -214,11 +246,13 @@ struct PendingTask {
     conversation: Option<String>,
 }
 
+enum PermWire {
+    Acp { conn: Arc<Conn>, rpc_id: Value, allow_option: Option<String>, reject_option: Option<String> },
+    Pi { driver: Arc<dyn PiDriver>, conversation: i64, request: String, seq: i64 },
+}
+
 struct PendingPerm {
-    conn: Arc<Conn>,
-    rpc_id: Value,
-    allow_option: Option<String>,
-    reject_option: Option<String>,
+    wire: PermWire,
     run: Arc<Run>,
     action: &'static str,
 }
@@ -235,6 +269,7 @@ struct State {
 struct Inner {
     st: Mutex<State>,
     sink: OnceLock<Arc<dyn Sink>>,
+    pi: OnceLock<Arc<dyn PiDriver>>,
     seq: AtomicU64,
     cfg: Mutex<Cfg>,
 }
@@ -357,7 +392,7 @@ pub fn permission_detail(params: &Value) -> String {
 
 impl Hub {
     pub fn new() -> Hub {
-        Hub { inner: Arc::new(Inner { st: Mutex::new(State::default()), sink: OnceLock::new(), seq: AtomicU64::new(1), cfg: Mutex::new(Cfg::default()) }) }
+        Hub { inner: Arc::new(Inner { st: Mutex::new(State::default()), sink: OnceLock::new(), pi: OnceLock::new(), seq: AtomicU64::new(1), cfg: Mutex::new(Cfg::default()) }) }
     }
 
     #[cfg(test)]
@@ -369,6 +404,15 @@ impl Hub {
 
     pub fn bind(&self, sink: Arc<dyn Sink>) {
         let _ = self.inner.sink.set(sink);
+    }
+
+    /// Where Pi runs come from (set once, with the sink).
+    pub fn set_pi(&self, driver: Arc<dyn PiDriver>) {
+        let _ = self.inner.pi.set(driver);
+    }
+
+    pub fn pi_driver(&self) -> Option<Arc<dyn PiDriver>> {
+        self.inner.pi.get().cloned()
     }
 
     pub fn bound(&self) -> bool {
@@ -629,6 +673,7 @@ impl Hub {
             task: req.task.clone(),
             started_ms: now_ms(),
             inner: Mutex::new(RunInner {
+                pi: None,
                 state: "running",
                 session: None,
                 conn: None,
@@ -664,7 +709,130 @@ impl Hub {
 
     // ---- driving a run ----------------------------------------------------------------------------
 
+    /// A run on the Pi backend: one Pi turn in the conversation of the folder. Its events (`chat://delta`, `chat://tool`) arrive
+    /// on a channel; a call that waits for a decision becomes an approval card, the words become the reply.
+    async fn drive_pi(&self, run: Arc<Run>, req: TaskRequest, driver: Arc<dyn PiDriver>) {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(String, Value)>();
+        let turn = match driver.start(req.folder.clone(), req.task.clone(), tx).await {
+            Ok(t) => t,
+            Err(e) => return self.finish(&run, "failed", "没能让 Pi 开始", Some(report::redact(&e))),
+        };
+        let stop_now = {
+            let mut g = run.inner.lock().unwrap_or_else(|p| p.into_inner());
+            g.pi = Some(PiRef { driver: driver.clone(), request: turn.request.clone() });
+            g.stop_requested
+        };
+        if stop_now {
+            driver.cancel(&turn.request);
+        }
+        self.set_line(&run, "running", "任务已发送，Pi 正在处理");
+        self.standalone(format!("任务已经发给 {}，它开始处理了。你可以继续陪用户聊天，有进展会再告诉你。", run.agent.name));
+        let mut cards: HashMap<i64, String> = HashMap::new();
+        loop {
+            let next = tokio::time::timeout(Duration::from_millis(400), rx.recv()).await;
+            if !run.active() {
+                break; // stopped from outside and ended there
+            }
+            let (event, v) = match next {
+                Err(_) => continue,
+                Ok(Some(ev)) => ev,
+                Ok(None) => {
+                    return self.finish(&run, "failed", "Pi 意外结束了", Some("the Pi turn ended without a result".into()));
+                }
+            };
+            if v["id"].as_str() != Some(turn.request.as_str()) {
+                continue;
+            }
+            match event.as_str() {
+                "chat://delta" if v["done"] == true => {
+                    let status = v["status"].as_str().unwrap_or("");
+                    let stop_requested = run.inner.lock().unwrap_or_else(|p| p.into_inner()).stop_requested;
+                    if stop_requested || status == "stopped" {
+                        self.finish(&run, "stopped", "已停止", None);
+                    } else if v.get("error").is_some_and(|e| !e.is_null()) || matches!(status, "failed" | "interrupted") {
+                        let why = v["error"]["code"].as_str().unwrap_or(status).to_string();
+                        self.finish(&run, "failed", "Pi 没能完成", Some(report::redact(&why)));
+                    } else {
+                        self.finish(&run, "done", "完成了", None);
+                    }
+                    return;
+                }
+                "chat://delta" => {
+                    if let Some(text) = v["delta"].as_str().filter(|t| !t.is_empty()) {
+                        let mut g = run.inner.lock().unwrap_or_else(|p| p.into_inner());
+                        if g.segments.is_empty() {
+                            g.segments.push(String::new());
+                        }
+                        if let Some(last) = g.segments.last_mut() {
+                            if last.len() < 64 * 1024 {
+                                last.push_str(text);
+                            }
+                        }
+                    }
+                }
+                "chat://tool" => self.on_pi_tool(&run, &driver, &turn, &v["call"], &mut cards),
+                _ => {}
+            }
+        }
+    }
+
+    /// One tool call of a Pi turn. `awaiting` becomes a card; any later status of a call that has one ends the card (it was
+    /// answered in the chat page, denied, or stopped).
+    fn on_pi_tool(&self, run: &Arc<Run>, driver: &Arc<dyn PiDriver>, turn: &PiTurn, call: &Value, cards: &mut HashMap<i64, String>) {
+        let Some(seq) = call["seq"].as_i64() else { return };
+        let status = call["status"].as_str().unwrap_or("");
+        if status == "awaiting" {
+            if cards.contains_key(&seq) {
+                return;
+            }
+            let (action, title, detail) = pi_call_card(call);
+            let id = self.next("agent-perm");
+            let card = json!({
+                "id": id,
+                "kind": "agent_permission",
+                "requires_click": true,
+                "agent": { "id": run.agent.id, "name": run.agent.name },
+                "title": title,
+                "action": action,
+                "detail": detail,
+                "run_id": run.id,
+                "can_allow": true,
+            });
+            cards.insert(seq, id.clone());
+            let wire = PermWire::Pi { driver: driver.clone(), conversation: turn.conversation, request: turn.request.clone(), seq };
+            self.present_permission(run, wire, id, card, &title, action, self.cfg().pi_permission_timeout);
+            return;
+        }
+        if let Some(id) = cards.remove(&seq) {
+            // answered somewhere else (the chat page shows the same call) or ended without an answer
+            if let Some(p) = self.take_perm(&id) {
+                let allowed = matches!(status, "running" | "done" | "complete" | "completed");
+                self.rec_resolve(&run.conversation, "agent_permission", if allowed { "confirmed" } else { "declined" });
+                self.live_event(json!({ "type": "live.confirm.resolved", "id": id, "status": if allowed { "confirmed" } else { "declined" }, "reason": "answered_in_chat" }));
+                self.after_perm(&p);
+            }
+        }
+        if status == "running" {
+            let phrase = match pi_action(call) {
+                "edit" => "正在修改文件",
+                "execute" => "正在运行命令",
+                "read" => "正在查看文件",
+                "fetch" => "正在查网络资料",
+                _ => "正在处理",
+            };
+            {
+                let mut g = run.inner.lock().unwrap_or_else(|p| p.into_inner());
+                if g.segments.last().is_some_and(|s| !s.is_empty()) {
+                    g.segments.push(String::new());
+                }
+            }
+            self.progress(run, phrase);
+        }
+    }
     async fn drive(&self, run: Arc<Run>, req: TaskRequest) {
+        if let Some(driver) = req.pi.clone() {
+            return self.drive_pi(run, req, driver).await;
+        }
         let cfg = self.cfg();
         let conn = match self.ensure_conn(&req.agent, &req.launch, &req.folder).await {
             Ok(c) => c,
@@ -812,6 +980,8 @@ impl Hub {
             AskPlan::Mode(m) if has_mode_option => conn.client.request("session/set_config_option", json!({ "sessionId": sid, "configId": "mode", "value": m }), Some(cfg.mode_timeout)).await,
             AskPlan::Mode(_) => return Err("the agent offers no way to choose its permission mode".into()),
             AskPlan::Option { id, value } => conn.client.request("session/set_config_option", json!({ "sessionId": sid, "configId": id, "value": value }), Some(cfg.mode_timeout)).await,
+            // Pi is not an ACP agent: its conversation is created with permission `ask` and read back before every turn
+            AskPlan::Pi => return Ok(()),
         };
         let v = result.map_err(|e| format!("could not set the permission mode: {}", report::redact(&e.text())))?;
         if v.get("configOptions").is_some() {
@@ -999,6 +1169,7 @@ impl Hub {
                 _ => {} // allow_always and reject_always are never offered
             }
         }
+        let can_allow = allow_option.is_some();
         let id = self.next("agent-perm");
         let title = report::for_screen(tc["title"].as_str().unwrap_or("The agent asks for permission"), 200);
         let card = json!({
@@ -1010,26 +1181,32 @@ impl Hub {
             "action": action,
             "detail": permission_detail(params),
             "run_id": run.id,
-            "can_allow": allow_option.is_some(),
+            "can_allow": can_allow,
         });
+        let wire = PermWire::Acp { conn: conn.clone(), rpc_id, allow_option, reject_option };
+        self.present_permission(&run, wire, id, card, &title, action, self.cfg().permission_timeout);
+    }
+
+    /// Puts an approval card on screen and tells the voice model. Whatever the backend, no answer before `timeout` is
+    /// never an allow.
+    #[allow(clippy::too_many_arguments)]
+    fn present_permission(&self, run: &Arc<Run>, wire: PermWire, id: String, card: Value, title: &str, action: &'static str, timeout: Duration) {
         {
             let mut st = self.inner.st.lock().unwrap_or_else(|p| p.into_inner());
-            st.perms.insert(id.clone(), PendingPerm { conn: conn.clone(), rpc_id, allow_option, reject_option, run: run.clone(), action });
+            st.perms.insert(id.clone(), PendingPerm { wire, run: run.clone(), action });
             st.perm_cards.insert(id.clone(), card.clone());
         }
         run.inner.lock().unwrap_or_else(|p| p.into_inner()).pending_perms += 1;
-        self.set_line(&run, "waiting", &format!("等你在屏幕上批准：{}", action_phrase(action)));
-        self.rec(&run.conversation, "confirm", &format!("{} 请求批准：{}（{}）", run.agent.name, action_phrase(action), report::cap(&title, 80)), "agent_permission", "pending");
+        self.set_line(run, "waiting", &format!("等你在屏幕上批准：{}", action_phrase(action)));
+        self.rec(&run.conversation, "confirm", &format!("{} 请求批准：{}（{}）", run.agent.name, action_phrase(action), report::cap(title, 80)), "agent_permission", "pending");
         self.live_event(json!({ "type": "live.confirm.request", "card": card }));
         self.standalone(format!("{} 在等用户在屏幕上批准一个请求：它{}。语音里说好的不算数，必须用户点屏幕。先告诉用户看一下屏幕。", run.agent.name, action_phrase(action)));
-        // no answer is never an allow
-        let (hub, timeout, pid) = (self.clone(), self.cfg().permission_timeout, id);
+        let (hub, pid) = (self.clone(), id);
         tokio::spawn(async move {
             tokio::time::sleep(timeout).await;
             hub.expire_permission(&pid, "no_answer");
         });
     }
-
     fn take_perm(&self, id: &str) -> Option<PendingPerm> {
         let mut st = self.inner.st.lock().unwrap_or_else(|p| p.into_inner());
         st.perm_cards.remove(id);
@@ -1050,25 +1227,25 @@ impl Hub {
     /// The user clicked allow-once or reject-once on a permission card.
     pub fn click_permission(&self, id: &str, allow: bool) -> Result<Value, String> {
         let Some(p) = self.take_perm(id) else { return Err("expired".into()) };
-        let outcome = if allow {
-            match &p.allow_option {
-                Some(o) => json!({ "outcome": "selected", "optionId": o }),
-                None => {
-                    // cannot allow once: answer as a rejection rather than an allow-always
-                    match &p.reject_option {
-                        Some(o) => json!({ "outcome": "selected", "optionId": o }),
-                        None => json!({ "outcome": "cancelled" }),
-                    }
-                }
+        let allowed = match &p.wire {
+            PermWire::Acp { conn, rpc_id, allow_option, reject_option } => {
+                let pick = |o: &Option<String>| o.as_ref().map(|o| json!({ "outcome": "selected", "optionId": o }));
+                // cannot allow once: answer as a rejection, never as allow-always
+                let outcome = if allow { pick(allow_option).or_else(|| pick(reject_option)) } else { pick(reject_option) }.unwrap_or_else(|| json!({ "outcome": "cancelled" }));
+                conn.client.respond(rpc_id.clone(), json!({ "outcome": outcome }));
+                allow && allow_option.is_some()
             }
-        } else {
-            match &p.reject_option {
-                Some(o) => json!({ "outcome": "selected", "optionId": o }),
-                None => json!({ "outcome": "cancelled" }),
+            PermWire::Pi { driver, conversation, request, seq } => {
+                if driver.decide(*conversation, request, *seq, allow).is_err() {
+                    // the call is gone (the turn ended or it was answered in the chat page)
+                    self.rec_resolve(&p.run.conversation, "agent_permission", "expired");
+                    self.live_event(json!({ "type": "live.confirm.resolved", "id": id, "status": "expired", "reason": "gone" }));
+                    self.after_perm(&p);
+                    return Err("expired".into());
+                }
+                allow
             }
         };
-        let allowed = allow && p.allow_option.is_some();
-        p.conn.client.respond(p.rpc_id.clone(), json!({ "outcome": outcome }));
         {
             let mut g = p.run.inner.lock().unwrap_or_else(|x| x.into_inner());
             let line = format!("{}：{}", if allowed { "你允许了一次" } else { "你拒绝了" }, action_phrase(p.action));
@@ -1080,16 +1257,20 @@ impl Hub {
         Ok(json!({ "status": if allowed { "allowed_once" } else { "rejected_once" }, "id": id }))
     }
 
-    /// No answer after the time limit (or the run ended): the agent gets `cancelled`, never an allow.
+    /// No answer after the time limit (or the run ended): the agent gets `cancelled` (Pi: a denial), never an allow.
     fn expire_permission(&self, id: &str, reason: &str) {
         let Some(p) = self.take_perm(id) else { return };
-        p.conn.client.respond(p.rpc_id.clone(), json!({ "outcome": { "outcome": "cancelled" } }));
+        match &p.wire {
+            PermWire::Acp { conn, rpc_id, .. } => conn.client.respond(rpc_id.clone(), json!({ "outcome": { "outcome": "cancelled" } })),
+            PermWire::Pi { driver, conversation, request, seq } => {
+                let _ = driver.decide(*conversation, request, *seq, false);
+            }
+        }
         p.run.inner.lock().unwrap_or_else(|x| x.into_inner()).log.push(format!("没有人回应，已取消：{}", action_phrase(p.action)));
         self.rec_resolve(&p.run.conversation, "agent_permission", "expired");
         self.live_event(json!({ "type": "live.confirm.resolved", "id": id, "status": "expired", "reason": reason }));
         self.after_perm(&p);
     }
-
     fn drop_run_perms(&self, run: &Arc<Run>, reason: &str) {
         let ids: Vec<String> = {
             let st = self.inner.st.lock().unwrap_or_else(|p| p.into_inner());
@@ -1123,6 +1304,9 @@ impl Hub {
         if let (Some(conn), Some(sid)) = (&conn, &sid) {
             conn.client.notify("session/cancel", json!({ "sessionId": sid }));
         }
+        if let Some(pi) = run.inner.lock().unwrap_or_else(|p| p.into_inner()).pi.as_ref() {
+            pi.driver.cancel(&pi.request);
+        }
         let hub = self.clone();
         let grace = self.cfg().stop_grace;
         let run2 = run.clone();
@@ -1133,6 +1317,9 @@ impl Hub {
             }
             if run2.active() {
                 let conn = run2.inner.lock().unwrap_or_else(|p| p.into_inner()).conn.clone();
+                if let Some(pi) = run2.inner.lock().unwrap_or_else(|p| p.into_inner()).pi.as_ref() {
+                    pi.driver.cancel(&pi.request);
+                }
                 match conn {
                     Some(c) => {
                         c.proc.kill();
@@ -1167,6 +1354,11 @@ impl Hub {
 
     /// App quit: every agent tree dies. Pending approvals are answered as cancelled first.
     pub async fn shutdown(&self) {
+        if let Some(run) = self.active_run() {
+            if let Some(pi) = run.inner.lock().unwrap_or_else(|p| p.into_inner()).pi.as_ref() {
+                pi.driver.cancel(&pi.request);
+            }
+        }
         let ids: Vec<String> = self.inner.st.lock().unwrap_or_else(|p| p.into_inner()).perms.keys().cloned().collect();
         for id in ids {
             self.expire_permission(&id, "app_quit");
@@ -1271,4 +1463,45 @@ pub fn task_card(id: &str, req: &TaskRequest) -> Value {
         "folder": req.folder.display().to_string(),
         "cloud": true,
     })
+}
+
+/// The kind of action of a Pi tool call, for the card and the voice model.
+fn pi_action(call: &Value) -> &'static str {
+    let tool = call["tool"].as_str().unwrap_or("");
+    if call["server"] == "shell" || tool.contains("shell") || tool.contains("bash") || tool.contains("powershell") {
+        return "execute";
+    }
+    match tool {
+        "write" | "edit" => "edit",
+        "read" | "ls" | "grep" | "find" => "read",
+        t if t.contains("search") => "fetch",
+        _ => "other",
+    }
+}
+
+/// Action, title and detail (a diff or the command) of the approval card of a Pi call waiting for a decision.
+pub fn pi_call_card(call: &Value) -> (&'static str, String, String) {
+    let action = pi_action(call);
+    let args: Value = call["arguments"].as_str().and_then(|s| serde_json::from_str(s).ok()).unwrap_or(Value::Null);
+    let path = call["path"].as_str().or_else(|| args["path"].as_str()).unwrap_or("");
+    let tool = call["tool"].as_str().unwrap_or("tool");
+    let title = match action {
+        "edit" => format!("{} {}", if tool == "write" { "Write" } else { "Edit" }, path),
+        "execute" => "Run a command".to_string(),
+        "read" => format!("Read {path}"),
+        "fetch" => "Search the web".to_string(),
+        _ => tool.to_string(),
+    };
+    let mut detail = call["diff"].as_str().filter(|d| !d.trim().is_empty()).map(str::to_string).unwrap_or_default();
+    if detail.is_empty() {
+        detail = match action {
+            "execute" => args["command"].as_str().or_else(|| args["cmd"].as_str()).or_else(|| call["shell"]["command"].as_str()).unwrap_or("").to_string(),
+            "fetch" => args["query"].as_str().unwrap_or("").to_string(),
+            _ => String::new(),
+        };
+    }
+    if detail.trim().is_empty() && !args.is_null() {
+        detail = args.to_string();
+    }
+    (action, report::for_screen(&title, 200), report::for_screen(&detail, report::DETAIL_MAX))
 }

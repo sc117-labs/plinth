@@ -364,6 +364,10 @@ async fn send_bound(
 /// Sends one request to the model that `inst` was when the turn began, and returns the open stream. A model that has been stopped,
 /// replaced or restarted since then does not get it: the turn fails instead of going to whatever runs now.
 pub(super) async fn open_local(app: &Arc<App>, inst: &Instance, body: &Value, handed: &AtomicBool, log: impl Fn(String)) -> Result<reqwest::Response, UiErr> {
+    // The Live engine is a process of this app on its own loopback port and has no gateway: a Pi turn talks to it directly.
+    if inst.engine == super::live::agent::pi::LIVE_ENGINE {
+        return super::live::agent::pi::open_live(app, inst, body, handed, log).await;
+    }
     let gone = || ui(Code::ChatNoModel, &[], &[GO_LAUNCH]);
     let addr = app.gateway_addr.lock().unwrap().clone();
     let dispatch = chat_dispatch(app, inst, &addr).await.map_err(|()| gone())?;

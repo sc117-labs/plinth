@@ -11,7 +11,7 @@ use super::{
         own::PiPermission,
         search as search_backend,
         tools,
-        turn::{checked, route, Ask, Route, Turn},
+        turn::{checked, route_pi, Ask, Route, Turn},
         Decision, DecisionSlot, Page,
     },
     changes::{self, ChangeError, Preview, TargetInfo},
@@ -50,8 +50,9 @@ pub(crate) async fn start(
     if ask.conversation.0 >= super::super::TEMPORARY_FROM {
         return Err(Coded::new(Code::PiTemporaryUnsupported));
     }
-    let route = route(app, &target).await?;
+    let route = route_pi(app, &target).await?;
     let Route::Local(inst) = route else { return Err(Coded::new(Code::PiTargetUnsupported)) };
+    let on_live_engine = inst.engine == super::super::super::live::agent::pi::LIVE_ENGINE;
     // Pi reserves its own prompt and output budget inside the model's context; below 8192 tokens the Pi SDK
     // clamps generation to nearly nothing, so refuse before saving anything and say where to raise it.
     if inst.ctx > 0 && inst.ctx < 8192 {
@@ -62,8 +63,13 @@ pub(crate) async fn start(
     app.chats.pi.resolve_workspace(&own, ask.conversation)?;
     // A chat template that declares it cannot call tools runs Pi in plain chat mode; tools are left off even when the
     // conversation's switch is on, and the page explains why.
-    let template_tools = super::super::super::chat::template_supports_tools(&inst).await;
+    // The Live engine was probed with a tool request before it was offered; its tools are never switched off, because
+    // Pi on it must never degrade to plain chat.
+    let template_tools = if on_live_engine { Some(true) } else { super::super::super::chat::template_supports_tools(&inst).await };
     let tools_enabled = own.pi_tools_enabled() && template_tools != Some(false);
+    if on_live_engine && !tools_enabled {
+        return Err(Coded::new(Code::PiTargetUnsupported));
+    }
     let choice = on(&store, move |s| s.tools(ask.conversation)).await.map_err(super::super::store_error)?;
     let search = if choice.search && template_tools != Some(false) { app.chats.search_config().await } else { None };
     let mut tools: Vec<String> = own.pi_permission().tool_names(tools_enabled).into_iter().map(str::to_string).collect();

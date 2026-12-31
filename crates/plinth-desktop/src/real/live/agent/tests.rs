@@ -322,6 +322,7 @@ fn fast_cfg() -> Cfg {
         mode_verify_wait: Duration::from_millis(400),
         stop_grace: Duration::from_millis(1500),
         permission_timeout: Duration::from_secs(60),
+        pi_permission_timeout: Duration::from_secs(60),
         progress_interval: Duration::from_millis(50),
         status_interval: Duration::from_millis(0),
     }
@@ -361,7 +362,7 @@ fn launcher(f: &Fx, env: &[(&str, &str)]) -> Launcher {
 fn request(f: &Fx, spec: AgentSpec, task: &str, env: &[(&str, &str)]) -> TaskRequest {
     let folder = f.dir.path().join("work");
     std::fs::create_dir_all(&folder).unwrap();
-    TaskRequest { agent: spec, task: task.into(), folder, launch: launcher(f, env) }
+    TaskRequest { agent: spec, task: task.into(), folder, launch: launcher(f, env), pi: None }
 }
 
 async fn wait_until(what: &str, mut cond: impl FnMut() -> bool) {
@@ -983,6 +984,13 @@ async fn tool_arguments_are_validated_and_a_not_ready_agent_creates_no_card() {
     assert!(!ok);
     assert_eq!(res["status"], "not_ready", "{res}");
     assert!(!app.live.agent.has_pending_task(), "no card was created");
+    // Pi is listed like the others; without its component it is not ready, and says how to fix that
+    let snap = super::snapshot_json(&app).await;
+    let pi = snap["agents"].as_array().unwrap().iter().find(|a| a["id"] == "pi").expect("pi is in the list").clone();
+    assert_eq!((pi["name"].as_str(), pi["ready"].as_bool(), pi["connected"].as_bool(), pi["note_code"].as_str()), (Some("Pi"), Some(false), Some(false), Some("pi_not_installed")), "{pi}");
+    let (ok, res) = super::tool::run_tool(&app, "agent_task", Some(&json!({ "agent": "Pi", "task": "list the files" }))).await;
+    assert!(!ok && res["status"] == "not_ready", "{res}");
+    assert!(!app.live.agent.has_pending_task());
     let (ok, res) = super::tool::run_tool(&app, "agent_stop", None).await;
     assert!(ok && res["status"] == "nothing_running");
     let (ok, res) = super::tool::run_tool(&app, "agent_status", Some(&json!({}))).await;
@@ -1095,6 +1103,262 @@ async fn live_confirm_for_an_agent_card_goes_to_the_bridge_and_barge_in_leaves_i
 }
 
 // ======================================================================================================
+// the Pi backend (a scripted driver stands in for Plinth's own Pi agent)
+// ======================================================================================================
+
+use super::hub::{BoxFut, PiDriver, PiTurn};
+use tokio::sync::mpsc::UnboundedSender;
+
+#[derive(Default)]
+struct FakePi {
+    tx: Mutex<Option<UnboundedSender<(String, Value)>>>,
+    decisions: Mutex<Vec<(i64, bool)>>,
+    cancels: Mutex<Vec<String>>,
+    fail: Mutex<Option<String>>,
+    started: Mutex<Vec<(PathBuf, String)>>,
+}
+
+impl PiDriver for FakePi {
+    fn start(&self, folder: PathBuf, task: String, events: UnboundedSender<(String, Value)>) -> BoxFut<Result<PiTurn, String>> {
+        self.started.lock().unwrap().push((folder, task));
+        let failure = self.fail.lock().unwrap().clone();
+        *self.tx.lock().unwrap() = Some(events);
+        Box::pin(async move {
+            match failure {
+                Some(e) => Err(e),
+                None => Ok(PiTurn { conversation: 5, request: "req-1".into() }),
+            }
+        })
+    }
+    fn cancel(&self, request: &str) -> bool {
+        self.cancels.lock().unwrap().push(request.to_string());
+        true
+    }
+    fn decide(&self, _conversation: i64, _request: &str, seq: i64, allow: bool) -> Result<(), String> {
+        self.decisions.lock().unwrap().push((seq, allow));
+        Ok(())
+    }
+}
+
+impl FakePi {
+    fn say(&self, event: &str, v: Value) {
+        self.tx.lock().unwrap().as_ref().expect("the run started").send((event.to_string(), v)).unwrap();
+    }
+    fn delta(&self, text: &str) {
+        self.say("chat://delta", json!({ "id": "req-1", "delta": text, "done": false }));
+    }
+    fn call(&self, seq: i64, status: &str, extra: Value) {
+        let mut call = json!({ "seq": seq, "status": status });
+        for (k, v) in extra.as_object().cloned().unwrap_or_default() {
+            call[k] = v;
+        }
+        self.say("chat://tool", json!({ "id": "req-1", "conversation": 5, "call": call }));
+    }
+    fn done(&self, status: &str, error: Value) {
+        self.say("chat://delta", json!({ "id": "req-1", "delta": "", "done": true, "status": status, "error": error }));
+    }
+}
+
+fn pi_spec() -> AgentSpec {
+    AgentSpec { id: "pi".into(), name: "Pi".into(), ask: AskPlan::Pi }
+}
+
+fn pi_request(f: &Fx, driver: &Arc<FakePi>, task: &str) -> TaskRequest {
+    let mut r = request(f, pi_spec(), task, &[]);
+    r.pi = Some(driver.clone());
+    r
+}
+
+fn write_call(path: &str) -> Value {
+    json!({ "server": "file", "tool": "write", "arguments": json!({ "path": path, "content": "hi" }).to_string(), "diff": format!("--- {path}\n+++ {path}\n+hi\n"), "path": path })
+}
+
+#[tokio::test]
+async fn a_pi_run_asks_through_a_card_and_the_answer_goes_to_pi_once() {
+    let f = fx();
+    let pi = Arc::new(FakePi::default());
+    let id = f.hub.propose_task(pi_request(&f, &pi, "write a note"));
+    f.hub.click_task(&id, true, None).await.unwrap();
+    wait_until("pi started", || pi.tx.lock().unwrap().is_some() && !f.rec.said.lock().unwrap().is_empty()).await;
+    assert_eq!(pi.started.lock().unwrap()[0].1, "write a note");
+    assert!(f.rec.said_all().contains("发给 Pi"), "the model hears that it was sent");
+    pi.delta("Let me write it. ");
+    pi.call(3, "awaiting", write_call("note.txt"));
+    let card = until_permission_card(&f).await;
+    assert_eq!(card["agent"], json!({ "id": "pi", "name": "Pi" }));
+    assert_eq!((card["action"].as_str(), card["title"].as_str()), (Some("edit"), Some("Write note.txt")));
+    assert!(card["detail"].as_str().unwrap().contains("+hi"), "the diff is the detail: {card}");
+    assert_eq!(card["can_allow"], true);
+    assert_eq!(f.rec.last_status().unwrap()["state"], "waiting");
+    assert!(pi.decisions.lock().unwrap().is_empty(), "nothing is decided before the click");
+    f.hub.click_permission(&card_id(&card), true).unwrap();
+    assert_eq!(*pi.decisions.lock().unwrap(), vec![(3, true)]);
+    assert!(f.hub.click_permission(&card_id(&card), true).is_err(), "a card is clicked once");
+    pi.call(3, "running", json!({}));
+    pi.delta("Done, the note exists.");
+    pi.done("done", Value::Null);
+    let last = finished(&f).await;
+    assert_eq!(last["state"], "done");
+    assert!(last["reply"].as_str().unwrap().contains("the note exists"), "{last}");
+    assert!(f.rec.said_all().contains("完成了任务"));
+    assert_eq!(f.rec.last_status().unwrap()["agent"]["id"], "pi");
+}
+
+#[tokio::test]
+async fn rejecting_a_pi_call_denies_it() {
+    let f = fx();
+    let pi = Arc::new(FakePi::default());
+    let id = f.hub.propose_task(pi_request(&f, &pi, "run it"));
+    f.hub.click_task(&id, true, None).await.unwrap();
+    wait_until("started", || pi.tx.lock().unwrap().is_some()).await;
+    pi.call(1, "awaiting", json!({ "server": "shell", "tool": "powershell", "arguments": json!({ "command": "Remove-Item x" }).to_string() }));
+    let card = until_permission_card(&f).await;
+    assert_eq!((card["action"].as_str(), card["detail"].as_str()), (Some("execute"), Some("Remove-Item x")));
+    f.hub.click_permission(&card_id(&card), false).unwrap();
+    assert_eq!(*pi.decisions.lock().unwrap(), vec![(1, false)]);
+    pi.done("done", Value::Null);
+    finished(&f).await;
+}
+
+#[tokio::test]
+async fn a_pi_approval_nobody_answers_is_denied_after_the_pi_time_limit() {
+    let mut cfg = fast_cfg();
+    cfg.pi_permission_timeout = Duration::from_millis(400);
+    let f = fx_with(cfg);
+    let pi = Arc::new(FakePi::default());
+    let id = f.hub.propose_task(pi_request(&f, &pi, "run it"));
+    f.hub.click_task(&id, true, None).await.unwrap();
+    wait_until("started", || pi.tx.lock().unwrap().is_some()).await;
+    pi.call(2, "awaiting", write_call("x.txt"));
+    until_permission_card(&f).await;
+    wait_until("denied", || !pi.decisions.lock().unwrap().is_empty()).await;
+    assert_eq!(*pi.decisions.lock().unwrap(), vec![(2, false)], "silence is a denial, never an allow");
+    assert!(f.rec.events_of("live.confirm.resolved").iter().any(|e| e["status"] == "expired" && e["reason"] == "no_answer"));
+    assert!(f.hub.pending_cards().is_empty());
+    pi.done("done", Value::Null);
+    finished(&f).await;
+}
+
+#[tokio::test]
+async fn the_default_pi_time_limit_is_120_seconds() {
+    assert_eq!(Cfg::default().pi_permission_timeout, Duration::from_secs(120));
+}
+
+#[tokio::test]
+async fn call_end_leaves_a_pi_approval_open_and_never_answers_it() {
+    let f = fx();
+    let pi = Arc::new(FakePi::default());
+    let id = f.hub.propose_task(pi_request(&f, &pi, "write"));
+    f.hub.click_task(&id, true, None).await.unwrap();
+    wait_until("started", || pi.tx.lock().unwrap().is_some()).await;
+    pi.call(4, "awaiting", write_call("a.txt"));
+    let card = until_permission_card(&f).await;
+    f.hub.on_call_end();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(pi.decisions.lock().unwrap().is_empty(), "call end decided nothing");
+    assert!(f.hub.pending_cards().iter().any(|c| c["id"] == card["id"]));
+    assert!(f.hub.active_run().is_some(), "the run survives the call");
+    f.hub.click_permission(&card_id(&card), false).unwrap();
+    pi.done("done", Value::Null);
+    finished(&f).await;
+}
+
+#[tokio::test]
+async fn stop_cancels_the_pi_turn_drops_its_cards_and_ends_the_run() {
+    let f = fx();
+    let pi = Arc::new(FakePi::default());
+    let id = f.hub.propose_task(pi_request(&f, &pi, "write"));
+    f.hub.click_task(&id, true, None).await.unwrap();
+    wait_until("started", || pi.tx.lock().unwrap().is_some()).await;
+    pi.call(4, "awaiting", write_call("a.txt"));
+    until_permission_card(&f).await;
+    assert!(f.hub.stop().await);
+    assert_eq!(*pi.cancels.lock().unwrap(), vec!["req-1".to_string()]);
+    assert!(f.hub.pending_cards().is_empty());
+    assert_eq!(*pi.decisions.lock().unwrap(), vec![(4, false)], "the waiting call is denied, not allowed");
+    pi.done("stopped", Value::Null);
+    assert_eq!(finished(&f).await["state"], "stopped");
+}
+
+#[tokio::test]
+async fn a_pi_turn_that_does_not_end_after_stop_is_ended_by_the_grace_period() {
+    let f = fx();
+    let pi = Arc::new(FakePi::default());
+    let id = f.hub.propose_task(pi_request(&f, &pi, "hang"));
+    f.hub.click_task(&id, true, None).await.unwrap();
+    wait_until("started", || pi.tx.lock().unwrap().is_some()).await;
+    f.hub.stop().await;
+    assert_eq!(finished(&f).await["state"], "stopped");
+}
+
+#[tokio::test]
+async fn a_call_answered_in_the_chat_page_ends_the_card_without_the_bridge_deciding() {
+    let f = fx();
+    let pi = Arc::new(FakePi::default());
+    let id = f.hub.propose_task(pi_request(&f, &pi, "write"));
+    f.hub.click_task(&id, true, None).await.unwrap();
+    wait_until("started", || pi.tx.lock().unwrap().is_some()).await;
+    pi.call(6, "awaiting", write_call("a.txt"));
+    let card = until_permission_card(&f).await;
+    pi.call(6, "running", json!({}));
+    wait_until("card closed", || f.hub.pending_cards().is_empty()).await;
+    assert!(pi.decisions.lock().unwrap().is_empty(), "the bridge decided nothing");
+    assert!(f.rec.events_of("live.confirm.resolved").iter().any(|e| e["id"] == card["id"] && e["reason"] == "answered_in_chat"));
+    pi.done("done", Value::Null);
+    finished(&f).await;
+}
+
+#[tokio::test]
+async fn a_pi_run_that_cannot_start_or_ends_in_error_fails_with_a_reason() {
+    let f = fx();
+    let pi = Arc::new(FakePi::default());
+    *pi.fail.lock().unwrap() = Some("Pi needs a model: start a Live call or load a local model.".into());
+    let id = f.hub.propose_task(pi_request(&f, &pi, "x"));
+    f.hub.click_task(&id, true, None).await.unwrap();
+    let last = finished(&f).await;
+    assert_eq!(last["state"], "failed");
+    assert!(last["error"].as_str().unwrap().contains("needs a model"), "{last}");
+
+    let f = fx();
+    let pi = Arc::new(FakePi::default());
+    let id = f.hub.propose_task(pi_request(&f, &pi, "x"));
+    f.hub.click_task(&id, true, None).await.unwrap();
+    wait_until("started", || pi.tx.lock().unwrap().is_some()).await;
+    pi.done("failed", json!({ "code": "chat_engine_refused" }));
+    let last = finished(&f).await;
+    assert_eq!(last["state"], "failed");
+    assert!(last["error"].as_str().unwrap().contains("chat_engine_refused"), "{last}");
+}
+
+#[tokio::test]
+async fn events_of_another_request_are_ignored() {
+    let f = fx();
+    let pi = Arc::new(FakePi::default());
+    let id = f.hub.propose_task(pi_request(&f, &pi, "x"));
+    f.hub.click_task(&id, true, None).await.unwrap();
+    wait_until("started", || pi.tx.lock().unwrap().is_some()).await;
+    pi.say("chat://delta", json!({ "id": "someone-else", "done": true, "status": "done" }));
+    pi.say("chat://tool", json!({ "id": "someone-else", "call": { "seq": 1, "status": "awaiting", "tool": "write" } }));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(f.hub.active_run().is_some() && f.hub.pending_cards().is_empty());
+    pi.done("done", Value::Null);
+    finished(&f).await;
+}
+
+#[test]
+fn pi_cards_name_the_action_and_show_what_would_run() {
+    let (a, t, d) = super::hub::pi_call_card(&json!({ "server": "shell", "tool": "powershell", "arguments": json!({ "command": "git push" }).to_string() }));
+    assert_eq!((a, t.as_str(), d.as_str()), ("execute", "Run a command", "git push"));
+    let (a, t, _) = super::hub::pi_call_card(&json!({ "server": "file", "tool": "read", "arguments": json!({ "path": "C:/x/secret.txt" }).to_string() }));
+    assert_eq!((a, t.as_str()), ("read", "Read C:/x/secret.txt"));
+    let (a, t, d) = super::hub::pi_call_card(&json!({ "server": "file", "tool": "edit", "arguments": "{}", "path": "a.rs", "diff": "- old\n+ new" }));
+    assert_eq!((a, t.as_str(), d.as_str()), ("edit", "Edit a.rs", "- old\n+ new"));
+    let (a, _, d) = super::hub::pi_call_card(&json!({ "server": "search", "tool": "web_search", "arguments": json!({ "query": "rust acp" }).to_string() }));
+    assert_eq!((a, d.as_str()), ("fetch", "rust acp"));
+    let (_, _, d) = super::hub::pi_call_card(&json!({ "server": "shell", "tool": "powershell", "arguments": json!({ "command": "x".repeat(9000) }).to_string() }));
+    assert_eq!(d.chars().count(), 4000);
+}
+// ======================================================================================================
 // real agents (ignored: they use the owner's quota). Run with
 //   PLINTH_REAL_AGENT=claude|codex cargo test -p plinth-desktop --lib real::live::agent::tests::real_agent -- --ignored --nocapture
 // ======================================================================================================
@@ -1140,7 +1404,7 @@ async fn real_agent_read_and_explain() {
     } else {
         "Read the file hello.txt in the current folder and explain in one short sentence what it says. Do not create, change or delete anything."
     };
-    let id = f.hub.propose_task(TaskRequest { agent: spec, task: task.into(), folder: work.path().to_path_buf(), launch });
+    let id = f.hub.propose_task(TaskRequest { agent: spec, task: task.into(), folder: work.path().to_path_buf(), launch, pi: None });
     println!("REAL card: {}", f.rec.cards("agent_task")[0]);
     let t0 = std::time::Instant::now();
     f.hub.click_task(&id, true, None).await.unwrap();

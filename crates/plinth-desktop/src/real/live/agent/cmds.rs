@@ -95,7 +95,7 @@ impl Progress for ConnectProgress {
 pub async fn live_agent_connect(handle: AppHandle, app: A<'_>, req: AgentIdReq) -> R<Value> {
     let app = app.inner().clone();
     let Some(def) = defs::def(&req.id) else { return Err(coded("live_agent_unknown", &req.id)) };
-    if defs::resolve_cli(def).is_none() {
+    if def.source != defs::Source::Pi && defs::resolve_cli(def).is_none() {
         return Err(coded("live_agent_not_found", def.name));
     }
     let Some(spec) = tool::spec_of(def) else { return Err(coded("live_agent_not_supported", "no way to force this agent's ask-first mode was verified")) };
@@ -113,6 +113,28 @@ pub async fn live_agent_connect(handle: AppHandle, app: A<'_>, req: AgentIdReq) 
         };
         emit("running", "download", 0.0, json!(format!("Preparing {}", def.name)), None);
         let root = app.library_root().await;
+        if def.source == defs::Source::Pi {
+            // Pi is built into Plinth: connecting is installing its pinned component (the Chat page's own).
+            let options = InstallOptions::with_settings(&app.settings());
+            let sink = ConnectProgress { ctl: ctl.clone(), handle: handle.clone(), task: t.clone(), agent: def.id };
+            let r2 = root.clone();
+            let installed = tokio::task::spawn_blocking(move || plinth_engines::pi_component::install(&Library::new(r2), &sink, &options)).await;
+            match installed {
+                Ok(Ok(st)) => {
+                    app.chats.sync_pi_status(&st);
+                    app.log(&handle, "info", "live", format!("Pi {} installed for the Live agent bridge", st.pinned_version));
+                    let snap = super::snapshot_json(&app).await;
+                    return emit("done", "download", 1.0, json!("Pi is installed"), Some(("status", snap)));
+                }
+                Ok(Err(plinth_engines::Error::Cancelled)) => return emit("cancelled", "download", 0.0, json!("Connecting was cancelled"), None),
+                Ok(Err(e)) => {
+                    app.log(&handle, "error", "live", format!("Installing Pi failed: {e}"));
+                    let u = errors::from_engines(&e);
+                    return emit("error", "download", 0.0, u.coded.to_json(), Some(("error", u.json())));
+                }
+                Err(e) => return emit("error", "download", 0.0, json!(e.to_string()), Some(("error", json!(coded("live_agent_connect_failed", &e.to_string()))))),
+            }
+        }
         if let defs::Source::AdapterExe(id) | defs::Source::AdapterNode(id) = def.source {
             let options = InstallOptions::with_settings(&app.settings());
             let sink = ConnectProgress { ctl: ctl.clone(), handle: handle.clone(), task: t.clone(), agent: def.id };

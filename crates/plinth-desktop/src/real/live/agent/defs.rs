@@ -21,6 +21,8 @@ pub enum AskPlan {
     Mode(&'static str),
     /// `session/set_config_option` to this value.
     Option { id: &'static str, value: &'static str },
+    /// Plinth's own Pi agent: the conversation is created with `pi_permission: ask` and that is read back before every turn.
+    Pi,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,6 +33,8 @@ pub enum Source {
     AdapterNode(&'static str),
     /// The agent's own CLI speaks ACP.
     Native,
+    /// Plinth's own Pi agent (the Chat page's Pi mode); no ACP process.
+    Pi,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,6 +42,8 @@ pub enum Cli {
     Claude,
     Codex,
     Plain(&'static str),
+    /// Built into Plinth.
+    Builtin,
 }
 
 #[derive(Debug, PartialEq)]
@@ -57,6 +63,7 @@ pub const AGENTS: &[AgentDef] = &[
     AgentDef { id: "claude", name: "Claude Code", cli: Cli::Claude, source: Source::AdapterExe(acp_component::CLAUDE_ID), args: &[], ask: Some(AskPlan::Mode("default")), min_version: None },
     AgentDef { id: "codex", name: "Codex", cli: Cli::Codex, source: Source::AdapterNode(acp_component::CODEX_ID), args: &[], ask: Some(AskPlan::Mode("read-only")), min_version: Some("0.166.0") },
     AgentDef { id: "kiro", name: "Kiro", cli: Cli::Plain("kiro-cli"), source: Source::Native, args: &["acp"], ask: Some(AskPlan::Option { id: "autopilot", value: "off" }), min_version: None },
+    AgentDef { id: "pi", name: "Pi", cli: Cli::Builtin, source: Source::Pi, args: &[], ask: Some(AskPlan::Pi), min_version: None },
     AgentDef { id: "gemini", name: "Gemini CLI", cli: Cli::Plain("gemini"), source: Source::Native, args: &["--acp"], ask: None, min_version: None },
     AgentDef { id: "opencode", name: "OpenCode", cli: Cli::Plain("opencode"), source: Source::Native, args: &["acp"], ask: None, min_version: None },
 ];
@@ -178,6 +185,7 @@ pub fn resolve_cli(d: &AgentDef) -> Option<PathBuf> {
         Cli::Claude => resolve_claude(),
         Cli::Codex => resolve_codex(),
         Cli::Plain(name) => which(name),
+        Cli::Builtin => None,
     }
 }
 
@@ -272,6 +280,7 @@ pub fn snapshot(library_root: &Path, connected_ids: &[String]) -> Vec<AgentInfo>
     let lib = Library::new(library_root);
     AGENTS
         .iter()
+        .filter(|d| d.source != Source::Pi) // Pi has its own readiness (`pi::info`)
         .map(|d| {
             let cli = resolve_cli(d);
             let found = cli.is_some();
@@ -312,6 +321,7 @@ pub fn snapshot(library_root: &Path, connected_ids: &[String]) -> Vec<AgentInfo>
                         }
                     }
                 }
+                Source::Pi => {}
                 Source::Native => {
                     if found && note.is_none() {
                         connected = connected_ids.iter().any(|c| c == d.id);
@@ -343,8 +353,12 @@ pub struct Resolved {
 /// What to run for an agent. For an adapter this hashes the installed launcher against its pin.
 /// Blocking.
 pub fn launch_for(library_root: &Path, d: &AgentDef) -> Result<Resolved, String> {
+    if d.source == Source::Pi {
+        return Err("Pi is not started as a program".to_string());
+    }
     let cli = resolve_cli(d).ok_or_else(|| format!("{} was not found on this PC", d.name))?;
     match d.source {
+        Source::Pi => unreachable!("handled above"),
         Source::Native => Ok(Resolved { exe: cli, args: d.args.iter().map(|s| s.to_string()).collect(), env: Vec::new() }),
         Source::AdapterExe(id) => {
             let lib = Library::new(library_root);

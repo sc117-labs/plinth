@@ -15,6 +15,7 @@ pub mod acp;
 pub mod cmds;
 pub mod defs;
 pub mod hub;
+pub mod pi;
 pub mod report;
 pub mod tool;
 
@@ -83,6 +84,7 @@ pub fn bind(app: &Arc<App>, handle: &AppHandle) {
             super::tools::send_standalone_event(&app, text, id).await;
         }
     });
+    app.live.agent.set_pi(Arc::new(pi::LivePi::new(app, handle)));
     app.live.agent.bind(Arc::new(TauriSink { app: sink_app, handle: handle.clone(), tx }));
 }
 
@@ -147,7 +149,9 @@ pub fn mark_connected(app: &App, id: &str) {
 pub async fn infos(app: &Arc<App>) -> Vec<defs::AgentInfo> {
     let root = app.library_root().await;
     let connected = connected_ids(app);
-    tokio::task::spawn_blocking(move || defs::snapshot(&root, &connected)).await.unwrap_or_default()
+    let mut infos = tokio::task::spawn_blocking(move || defs::snapshot(&root, &connected)).await.unwrap_or_default();
+    infos.insert(2, pi::info(app).await);
+    infos
 }
 
 /// `live_agents()` / `live_agent_folder()` answer.

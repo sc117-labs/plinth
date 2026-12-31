@@ -150,7 +150,15 @@ pub async fn run_tool(app: &Arc<App>, name: &str, arguments: Option<&Value>) -> 
             let Some(spec) = spec_of(def) else { return (false, err_result("unknown_agent", "no agent with that name")) };
             let root = app.library_root().await;
             let launch: super::hub::Launcher = Arc::new(move || defs::launch_for(&root, def));
-            hub.propose_task(TaskRequest { agent: spec.clone(), task, folder, launch });
+            let pi = if def.source == defs::Source::Pi {
+                match hub.pi_driver() {
+                    Some(d) => Some(d),
+                    None => return (false, err_result("not_ready", "Pi is not set up yet")),
+                }
+            } else {
+                None
+            };
+            hub.propose_task(TaskRequest { agent: spec.clone(), task, folder, launch, pi });
             (true, json!({
                 "status": "waiting_for_click",
                 "agent": spec.name,
