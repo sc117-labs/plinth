@@ -340,6 +340,7 @@ function entryHtml(x) {
   if (x.kind === 'tool') label = toolName(x.tool);
   else if (x.kind === 'confirm') label = confirmLabel(x.status);
   else if (x.kind === 'deploy') label = t('live.entry_deploy');
+  else if (x.kind === 'user') label = t('live.entry_user');
   // Read tools store their raw JSON for the model's recap; the label alone says what happened.
   const raw = x.kind === 'tool' && /^\s*[[{]/.test(x.text || '');
   return `<p class="live-history-row">${label ? `<span class="chip sm">${esc(label)}</span> ` : ''}${raw ? '' : esc(entryText(x))}</p>`;
@@ -516,8 +517,10 @@ function setText(node, text) {
 function captionHtml(state) {
   const current = captionText(state.currentText.trim());
   if (current) return `<p class="live-subtitle-text">${esc(current)}<span class="caret" aria-hidden="true"></span></p>`;
+  const user = captionText(String(state.userPartial || '').trim());
+  if (user) return `<p class="live-subtitle-text is-user">${esc(user)}<span class="caret" aria-hidden="true"></span></p>`;
   const last = state.transcript.at(-1);
-  if (last && last.text && !last.confirmExpired) return `<p class="live-subtitle-text is-past">${esc(captionText(last.text))}</p>`;
+  if (last && last.text && !last.confirmExpired) return `<p class="live-subtitle-text is-past${last.kind === 'user' ? ' is-user' : ''}">${esc(captionText(last.text))}</p>`;
   return '';
 }
 
@@ -589,7 +592,7 @@ function refreshDynamic(root) {
     const rows = state.transcript.filter((x) => x.text);
     const card = $('#live-transcript-card', root);
     if (card) card.hidden = !rows.length;
-    setHtml(history, rows.slice(-12).map((x) => `<p class="live-history-row${x.interrupted ? ' interrupted' : ''}">${esc(captionText(x.text))}${x.interrupted ? ` <span class="t-meta">${esc(t('live.interrupted'))}</span>` : ''}</p>`).join(''));
+    setHtml(history, rows.slice(-12).map((x) => `<p class="live-history-row${x.interrupted ? ' interrupted' : ''}${x.kind === 'user' ? ' is-user' : ''}">${x.kind === 'user' ? `<span class="chip sm">${esc(t('live.entry_user'))}</span> ` : ''}${esc(captionText(x.text))}${x.interrupted ? ` <span class="t-meta">${esc(t('live.interrupted'))}</span>` : ''}</p>`).join(''));
   }
   const dl = Object.entries(state.downloadProgress || {});
   const dlRows = dl.map(downloadRowHtml).join('');

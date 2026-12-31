@@ -1,5 +1,5 @@
 //! Saving and continuing Live conversations under `<profile>/live/conversations/<id>.json`.
-//! Only text entries are stored (no audio, no frames; the engine provides no user transcript).
+//! Only text entries are stored (no audio, no frames; user turns come from the local speech captions).
 
 use super::super::state::{now_ms, App, LogLine};
 use serde_json::{json, Value};
@@ -408,8 +408,8 @@ pub fn record_deploy_coded(app: &App, id: &str, status: &str, text: &str, tool_p
     let _ = save_doc(app, id, &doc);
 }
 
-/// Short recap (about 2500 characters): deploy state first, then recent tool results and assistant
-/// turns. Used both when continuing a conversation and for context_full renewal.
+/// Short recap (about 2500 characters): deploy state first, then recent tool results, recent user utterances and
+/// assistant turns. Used both when continuing a conversation and for context_full renewal.
 pub fn build_recap(doc: &Value) -> String {
     let entries = doc["entries"].as_array().cloned().unwrap_or_default();
     if entries.is_empty() {
@@ -456,6 +456,20 @@ pub fn build_recap(doc: &Value) -> String {
     if !tools.is_empty() {
         tools.reverse();
         push(&mut out, &format!("最近工具结果：\n{}", tools.join("\n")));
+    }
+    let mut user_turns = Vec::new();
+    for e in entries.iter().rev().filter(|e| e["kind"] == "user") {
+        let text: String = e["text"].as_str().unwrap_or("").chars().take(240).collect();
+        if !text.trim().is_empty() {
+            user_turns.push(format!("- {}", text));
+        }
+        if user_turns.len() >= 10 {
+            break;
+        }
+    }
+    if !user_turns.is_empty() {
+        user_turns.reverse();
+        push(&mut out, &format!("最近用户说：\n{}", user_turns.join("\n")));
     }
     let mut turns = Vec::new();
     for e in entries.iter().rev().filter(|e| e["kind"] == "assistant") {

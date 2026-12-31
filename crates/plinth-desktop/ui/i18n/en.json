@@ -4572,6 +4572,7 @@
   "live.conv_delete_body": "\"{title}\" is removed from this PC and cannot be restored.",
   "live.resume_last": "Continue: {title}",
   "live.entry_confirm": "Confirmed",
+  "live.entry_user": "You",
   "live.entry_deploy": "Deploy",
   "live.confirm_deploy_title": "Deploy {name}",
   "live.confirm_deploy_body": "Starts {file} with {engine}",

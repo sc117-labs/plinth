@@ -69,6 +69,7 @@ export function initialState() {
     error: null,
     pendingError: null,
     transcript: [],
+    userPartial: '',
     currentText: '',
     currentId: 0,
     currentStartedAt: null,
@@ -87,11 +88,12 @@ export function initialState() {
   };
 }
 
-function pushTranscript(state, text, interrupted, firstAudioMs) {
+function pushTranscript(state, text, interrupted, firstAudioMs, kind = 'assistant') {
   const value = String(text || '').trim();
   if (!value) return;
   state.transcript.push({
     id: ++state.currentId,
+    kind,
     text: value,
     interrupted: !!interrupted,
     firstAudioMs: firstAudioMs ?? null,
@@ -125,6 +127,7 @@ export function reduceLiveEvent(state, event, meta = {}) {
     state.confirms = [];
     state.tools = [];
     state.transcript = [];
+    state.userPartial = '';
     state.currentText = '';
     state.units = [];
     state.lastUnitMs = null;
@@ -162,6 +165,7 @@ export function reduceLiveEvent(state, event, meta = {}) {
     state.awaitingFirstAudio = false;
     state.renewing = false;
     state.contextNotice = null;
+    state.userPartial = '';
     state.tools.forEach((t) => { if (t.status === 'awaiting_confirm' || t.status === 'pending_result') t.status = 'cancelled'; });
     return state;
   }
@@ -281,6 +285,19 @@ export function reduceLiveEvent(state, event, meta = {}) {
         model: event.model || prev.model || '',
         pct: prev.pct || 0,
       };
+    }
+    return state;
+  }
+  if (type === 'live.transcript') {
+    // Local user speech captions: partial text while the user talks, then one final entry for captions/history/recap.
+    const text = String(event.text ?? '').trim();
+    if (event.role === 'user' || !event.role) {
+      if (event.final) {
+        state.userPartial = '';
+        if (text) pushTranscript(state, text, false, null, 'user');
+      } else {
+        state.userPartial = text;
+      }
     }
     return state;
   }

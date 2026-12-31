@@ -885,6 +885,10 @@ async fn context_full_auto_renews_with_recap_and_expires_old_cards() {
     });
 
     let summary = super::build_context_summary(&app);
+    super::note_recent_user(&app, "帮我把 Plinth 的 GitHub 仓库 commit 一下");
+    let summary = super::build_context_summary(&app);
+    assert!(summary.contains("最近用户说"), "{summary}");
+    assert!(summary.contains("Plinth"), "{summary}");
     assert!(summary.contains("最近回答要点"), "{summary}");
     assert!(summary.contains("RTX 4080 SUPER"), "{summary}");
     assert!(summary.contains("get_hardware"), "{summary}");

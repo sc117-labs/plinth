@@ -117,9 +117,18 @@ loopback IPC commands: `live_status`, `live_start`, `live_stop`, `live_append_au
   answers their pending tool calls as cancelled.
 - o5.5 FC has no sliding window: `session.closed reason=context_full` (roughly every 10–15 minutes)
   closes the old `/backend` session on the same engine. The backend automatically opens a fresh
-  session with a short recap segment (recent answers + recent tool calls + ongoing downloads / running
-  model / Pilot state), expires old confirmation cards, keeps capture and the engine alive, and emits
-  `live.context_renewing` / `live.context_renewed` so the page shows a notice instead of an error.
+  session with a short recap segment (recent user utterances from local captions + recent answers +
+  recent tool calls + ongoing downloads / running model / Pilot state), expires old confirmation cards,
+  keeps capture and the engine alive, and emits `live.context_renewing` / `live.context_renewed` so the page
+  shows a notice instead of an error.
+- Local user captions (shared `plinth-asr` recognizer, Silero VAD over the same one-second units): the backend cuts
+  an utterance after a short silence, streams partial text to the page as `live.transcript` (`role: "user"`,
+  `final: false`) and appends the final full-context transcript as a `user` entry for subtitles and the rollover
+  recap (`final: true`). Units sent while the page's Web Audio playback is active, or while `response.spoken.delta`
+  audio is still estimated to be audible, are never fed to the caption worker: the model's own TTS voice is never
+  transcribed as the user. Audio stays in memory; nothing new is written to disk. The pinned TinyASR packs download
+  on first use through the configured Hugging Face endpoints (hf-mirror first), with hotwords from app data
+  (Plinth, library model names, engine and tool names) at score 1.3.
 
 ## Tools and confirmations
 

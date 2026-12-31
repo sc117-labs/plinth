@@ -789,3 +789,31 @@ test('Live page fixes: simple settings, one-click model download, stages, histor
     if (key.startsWith('live.') || key.startsWith('msg.live_')) assert.doesNotMatch(String(value), /\u3002/, key);
   }
 });
+
+test('local user speech captions show partial text, then a final user transcript, and never become an assistant turn', () => {
+  const state = initialState();
+  reduceLiveEvent(state, { type: 'live.started', input_mode: 'audio', port: 1234, model: 'm' }, { now: 1 });
+  reduceLiveEvent(state, { type: 'session.created' }, { now: 2 });
+  reduceLiveEvent(state, { type: 'live.transcript', role: 'user', final: false, text: '帮我把 Plinth' }, { now: 3 });
+  assert.equal(state.userPartial, '帮我把 Plinth');
+  assert.equal(state.transcript.length, 0, 'partial words are not history yet');
+  reduceLiveEvent(state, { type: 'live.transcript', role: 'user', final: true, text: '帮我把 Plinth 的 GitHub 仓库 commit 一下' }, { now: 4 });
+  assert.equal(state.userPartial, '');
+  assert.equal(state.transcript.at(-1).kind, 'user');
+  assert.equal(state.transcript.at(-1).text, '帮我把 Plinth 的 GitHub 仓库 commit 一下');
+  reduceLiveEvent(state, { type: 'response.spoken.end', full_text: '好的，我来看看' }, { now: 5 });
+  assert.equal(state.transcript.at(-1).kind, 'assistant');
+  const screen = readFileSync(path.join(ui, 'js/screens/live.js'), 'utf8');
+  assert.match(screen, /state\.userPartial/);
+  assert.match(screen, /is-user/);
+  assert.match(screen, /live\.entry_user/);
+  const protocol = readFileSync(path.join(ui, 'js/live/protocol.js'), 'utf8');
+  assert.match(protocol, /live\.transcript/);
+  const controller = readFileSync(path.join(ui, 'js/live/call.js'), 'utf8');
+  assert.match(controller, /liveAppendAudio\(audio, frame, !!call\.playback\?\.playing\)/);
+  const rust = readFileSync(path.join(desktop, 'src/real/live/speech.rs'), 'utf8');
+  assert.match(rust, /response\.spoken\.delta/);
+  assert.match(rust, /is_audible/);
+  assert.match(rust, /append_entry\(&self\.app, &self\.conversation_id, "user"/);
+  assert.match(rust, /plinth_asr::SpeechDetector/);
+});

@@ -446,7 +446,7 @@ async function onAudioUnit(unit, token) {
   const audio = float32ToBase64(unit);
   noteAudioUnitSent(call.state, performance.now(), hasSpeech);
   try {
-    await api.liveAppendAudio(audio, frame);
+    await api.liveAppendAudio(audio, frame, !!call.playback?.playing);
   } catch (e) {
     if (call.token !== token || e?.code === 'live_no_session') return;
     call.lastError = null;

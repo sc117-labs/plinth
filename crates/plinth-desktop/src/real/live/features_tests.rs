@@ -444,6 +444,23 @@ fn conversations_save_list_get_delete_and_reject_traversal() {
 }
 
 #[test]
+fn recap_includes_user_transcripts_in_their_own_section() {
+    let d = tempfile::tempdir().unwrap();
+    let app = App::for_test(d.path());
+    conversation::ensure_doc(&app, "conv-user").unwrap();
+    conversation::append_entry(&app, "conv-user", "user", "帮我把 Plinth 的 GitHub 仓库 commit 一下", None, None).unwrap();
+    conversation::append_entry(&app, "conv-user", "assistant", "好的，我来看看", None, None).unwrap();
+    conversation::append_entry(&app, "conv-user", "user", "再开一个 pull request", None, None).unwrap();
+    let doc = conversation::get(&app, "conv-user").unwrap();
+    let recap = conversation::build_recap(&doc);
+    assert!(recap.contains("最近用户说："), "{recap}");
+    assert!(recap.contains("帮我把 Plinth 的 GitHub 仓库 commit 一下"), "{recap}");
+    assert!(recap.contains("再开一个 pull request"), "{recap}");
+    assert!(recap.find("最近用户说").unwrap() < recap.find("最近回答").unwrap(), "user words come before answers: {recap}");
+    assert!(recap.chars().count() <= 2500);
+}
+
+#[test]
 fn resolve_confirm_matches_the_card_id_even_with_two_cards_of_the_same_tool() {
     let d = tempfile::tempdir().unwrap();
     let app = App::for_test(d.path());

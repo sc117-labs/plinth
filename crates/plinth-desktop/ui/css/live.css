@@ -61,6 +61,7 @@
 .live-caption:empty { display: none; }
 .live-subtitle-text { margin: 0; font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
 .live-subtitle-text.is-past { color: var(--color-on-slab-meta); }
+.live-subtitle-text.is-user:not(.is-past) { color: var(--color-on-slab); }
 
 .live-resume { max-width: 100%; }
 .live-resume:empty { display: none; }
@@ -190,6 +191,7 @@ dialog.live-sheet { margin: 0 0 0 auto; height: 100vh; max-height: 100vh; width:
 .live-tool-card[data-status="error"] { background: var(--color-danger-wash); }
 .live-tool-card code, .live-history-row { overflow-wrap: anywhere; }
 .live-history-row { padding: var(--space-8) var(--space-10); border-radius: var(--radius-day-box); background: var(--color-chip); color: var(--color-text); font: var(--type-body); }
+.live-history-row.is-user { background: var(--color-pebble); }
 .live-history-row.interrupted { color: var(--color-secondary); }
 .live-download-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--space-8) var(--space-12); align-items: center; }
 .live-download-row .bar { grid-column: 1 / -1; }

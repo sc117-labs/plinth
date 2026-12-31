@@ -4572,6 +4572,7 @@
   "live.conv_delete_body": "“{title}”会从本机删掉，删掉后不能恢复",
   "live.resume_last": "接着上次：{title}",
   "live.entry_confirm": "确认",
+  "live.entry_user": "你",
   "live.entry_deploy": "部署",
   "live.confirm_deploy_title": "部署 {name}",
   "live.confirm_deploy_body": "用 {engine} 启动 {file}",

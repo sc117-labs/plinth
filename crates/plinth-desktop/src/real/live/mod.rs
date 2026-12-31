@@ -7,6 +7,7 @@ pub mod conversation;
 pub mod engine;
 pub mod hybrid;
 pub mod model;
+pub mod speech;
 pub mod tools;
 pub mod vconfirm;
 
@@ -37,6 +38,8 @@ pub struct Live {
     /// Short memory of recent answers/tool calls for a context_full handoff to a fresh session.
     pub recent_turns: std::sync::Mutex<VecDeque<String>>,
     pub recent_tools: std::sync::Mutex<VecDeque<String>>,
+    /// Recent user utterances from local captions for the context_full fallback summary.
+    pub recent_user: std::sync::Mutex<VecDeque<String>>,
     /// True between a context_full close and the replacement session (socket-close noise is ignored).
     pub renewing: AtomicBool,
     pub gen: AtomicU64,
@@ -44,6 +47,8 @@ pub struct Live {
     pub agent: agent::Hub,
     /// Spoken answers to confirmation cards: speech heard, cards open (confirm).
     pub voice: vconfirm::VoiceState,
+    /// Local user speech captions (VAD + shared recognizer) and the model-playback gate for them.
+    pub speech: speech::SpeechBridge,
 }
 
 impl Live {
@@ -56,10 +61,12 @@ impl Live {
             spoken: std::sync::Mutex::new((0, String::new())),
             recent_turns: std::sync::Mutex::new(VecDeque::new()),
             recent_tools: std::sync::Mutex::new(VecDeque::new()),
+            recent_user: std::sync::Mutex::new(VecDeque::new()),
             renewing: AtomicBool::new(false),
             gen: AtomicU64::new(0),
             agent: agent::Hub::new(),
             voice: vconfirm::VoiceState::default(),
+            speech: speech::SpeechBridge::new(),
         }
     }
 }
@@ -202,6 +209,7 @@ async fn wait_health_owned(app: &Arc<App>, port: u16, gen: u64, timeout: Duratio
 }
 
 async fn stop_current(app: &Arc<App>, handle: Option<&AppHandle>, reason: &str, notify: bool) -> bool {
+    app.live.speech.stop_and_wait(Duration::from_millis(900)).await;
     flush_reply(app).await;
     app.live.gen.fetch_add(1, Ordering::SeqCst);
     stop_owned_session_engine(app, handle, reason, notify).await
@@ -209,6 +217,7 @@ async fn stop_current(app: &Arc<App>, handle: Option<&AppHandle>, reason: &str, 
 
 async fn stop_owned_session_engine(app: &Arc<App>, handle: Option<&AppHandle>, reason: &str, notify: bool) -> bool {
     app.live.renewing.store(false, Ordering::SeqCst);
+    app.live.speech.stop();
     let had_session = {
         let s = app.live.session.lock().await.take();
         let had = s.is_some();
@@ -323,6 +332,18 @@ pub fn note_recent_turn(app: &Arc<App>, text: &str) {
     }
 }
 
+pub fn note_recent_user(app: &Arc<App>, text: &str) {
+    let capped: String = text.trim().chars().take(240).collect();
+    if capped.is_empty() {
+        return;
+    }
+    let mut q = app.live.recent_user.lock().unwrap_or_else(|p| p.into_inner());
+    q.push_back(capped);
+    while q.len() > 8 {
+        q.pop_front();
+    }
+}
+
 pub fn note_recent_tool(app: &Arc<App>, text: &str) {
     let capped: String = text.trim().chars().take(180).collect();
     if capped.is_empty() {
@@ -340,7 +361,11 @@ pub fn note_recent_tool(app: &Arc<App>, text: &str) {
 pub fn build_context_summary(app: &Arc<App>) -> String {
     let turns: Vec<String> = app.live.recent_turns.lock().unwrap_or_else(|p| p.into_inner()).iter().cloned().collect();
     let tools_recent: Vec<String> = app.live.recent_tools.lock().unwrap_or_else(|p| p.into_inner()).iter().cloned().collect();
+    let user_recent: Vec<String> = app.live.recent_user.lock().unwrap_or_else(|p| p.into_inner()).iter().cloned().collect();
     let mut parts: Vec<String> = Vec::new();
+    if !user_recent.is_empty() {
+        parts.push(format!("最近用户说：\n- {}", user_recent.join("\n- ")));
+    }
     if !turns.is_empty() {
         parts.push(format!("最近回答要点：\n- {}", turns.join("\n- ")));
     }
@@ -403,6 +428,8 @@ async fn connect_and_wait_created(port: u16, init: Value) -> Result<(engine::Bac
 /// with a short recap, keeps the engine and browser capture alive, expires old confirmation cards and
 /// tells the page to show a notice instead of an error/disconnect.
 pub async fn renew_after_context_full(app: &Arc<App>, handle: &AppHandle, gen: u64) {
+    app.live.speech.flush_and_wait(Duration::from_millis(1500)).await;
+    app.live.speech.on_barge_in();
     flush_reply(app).await;
     let old = {
         let mut slot = app.live.session.lock().await;
@@ -617,6 +644,7 @@ pub async fn start_with_options(
     };
     // Reserve this start's generation before stopping the old engine or any async probe. A stop
     // after this point increments live.gen, so every later stage sees it and exits without starting.
+    app.live.speech.stop_and_wait(Duration::from_millis(900)).await;
     let gen = app.live.gen.fetch_add(1, Ordering::SeqCst) + 1;
     flush_reply(app).await;
     stop_owned_session_engine(app, Some(handle), "session_replaced", false).await;
@@ -897,6 +925,7 @@ pub async fn start_with_options(
         return Err(coded("live_start_cancelled", ""));
     }
     let _ = events_ready_tx.send(());
+    app.live.speech.start(app, handle, gen, &conversation_id, root.clone());
     agent::on_call_start(app, handle);
     Ok(status(app).await)
 }
@@ -932,6 +961,12 @@ fn looks_like_frame(bytes: &[u8]) -> bool {
 /// One second (or a partial unit) of 16 kHz mono float32 audio from the page, with one optional
 /// JPEG/PNG frame. The payload is validated, never written to disk and never logged.
 pub async fn append_audio(app: &Arc<App>, audio_b64: &str, frame_b64: Option<&str>) -> Result<Value, String> {
+    append_audio_with_speaking(app, audio_b64, frame_b64, false).await
+}
+
+/// The same with the page's playback state: audio units sent while the model is speaking are kept out of the user
+/// caption worker so the model's own TTS voice is never transcribed as the user.
+pub async fn append_audio_with_speaking(app: &Arc<App>, audio_b64: &str, frame_b64: Option<&str>, model_speaking: bool) -> Result<Value, String> {
     if audio_b64.is_empty() || audio_b64.len() > 400_000 {
         return Err(coded("live_invalid_audio", "audio chunk is empty or too large"));
     }
@@ -950,21 +985,27 @@ pub async fn append_audio(app: &Arc<App>, audio_b64: &str, frame_b64: Option<&st
             Some(f.to_string())
         }
     };
-    let session = app.live.session.lock().await;
-    let Some(s) = session.as_ref() else {
-        return Err(coded("live_no_session", ""));
-    };
-    if s.closed.load(Ordering::SeqCst) {
-        return Err(coded("live_no_session", "session is closed"));
+    let input_id;
+    {
+        let session = app.live.session.lock().await;
+        let Some(s) = session.as_ref() else {
+            return Err(coded("live_no_session", ""));
+        };
+        if s.closed.load(Ordering::SeqCst) {
+            return Err(coded("live_no_session", "session is closed"));
+        }
+        // user speech for the voice confirmation guard (nothing of the audio is kept)
+        app.live.voice.note_unit(&audio);
+        input_id = s.next_input_id();
+        let mut input = json!({ "input_id": input_id, "audio_base64": audio_b64 });
+        if let Some(f) = frame {
+            input["video_frames"] = json!([f]);
+        }
+        s.send(&json!({ "type": "input.append", "input": input }))?;
     }
-    // user speech for the voice confirmation guard (nothing of the audio is kept)
-    app.live.voice.note_unit(&audio);
-    let input_id = s.next_input_id();
-    let mut input = json!({ "input_id": input_id, "audio_base64": audio_b64 });
-    if let Some(f) = frame {
-        input["video_frames"] = json!([f]);
-    }
-    s.send(&json!({ "type": "input.append", "input": input }))?;
+    // In-memory copy for local captions; the bridge drops it while the model is audible.
+    let pcm: Vec<f32> = audio.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+    app.live.speech.audio(pcm, model_speaking);
     Ok(json!({ "ok": true, "input_id": input_id }))
 }
 
@@ -972,6 +1013,7 @@ pub async fn append_audio(app: &Arc<App>, audio_b64: &str, frame_b64: Option<&st
 /// question the card belongs to ("好的" over it), and a card ends only when it is answered (click or voice), replaced by a
 /// newer card of its kind, at call end, or at its own timeout. The engine is not stopped by barge-in.
 pub async fn barge_in(app: &Arc<App>, handle: &AppHandle) -> Value {
+    app.live.speech.on_barge_in();
     flush_reply(app).await;
     emit(handle, json!({ "type": "live.barge_in", "expired": [] }));
     let _ = app;
@@ -1019,7 +1061,9 @@ pub async fn shutdown_with_handle(app: &Arc<App>, handle: &AppHandle) {
 pub(super) async fn shutdown_inner(app: &Arc<App>, handle: Option<&AppHandle>) {
     // every agent tree dies with the app (the Job Objects also kill them if this never runs)
     agent::shutdown(app).await;
+    app.live.speech.stop_and_wait(Duration::from_millis(900)).await;
     flush_reply(app).await;
+    app.live.speech.stop();
     app.live.gen.fetch_add(1, Ordering::SeqCst);
     app.live.renewing.store(false, Ordering::SeqCst);
     let session = app.live.session.lock().await.take();

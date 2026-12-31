@@ -224,16 +224,16 @@ pub fn model_hotwords(rows: &[Value]) -> Vec<String> {
     out
 }
 
+/// Same list for a caller that already has the library root (a Live worker thread, no async runtime).
+pub fn hotwords_for_root(root: &Path) -> Vec<String> {
+    let rows = library::list(root);
+    hotwords_from_app_data(&model_hotwords(&rows))
+}
+
 /// Gather the hotword list on a blocking thread: library names first, then the static app vocabulary.
 pub async fn collect_hotwords(app: &Arc<App>) -> Vec<String> {
     let root = app.library_root().await;
-    let models = tokio::task::spawn_blocking(move || {
-        let rows = library::list(&root);
-        model_hotwords(&rows)
-    })
-    .await
-    .unwrap_or_default();
-    hotwords_from_app_data(&models)
+    tokio::task::spawn_blocking(move || hotwords_for_root(&root)).await.unwrap_or_default()
 }
 
 fn coded_detail(e: impl std::fmt::Display) -> String {

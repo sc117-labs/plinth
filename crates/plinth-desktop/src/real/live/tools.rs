@@ -1705,6 +1705,7 @@ pub fn handle_server_event(
 
 async fn handle_server_event_inner(app: Arc<App>, handle: AppHandle, gen: u64, event: Value) {
     let ty = event["type"].as_str().unwrap_or("").to_string();
+    app.live.speech.on_server_event(&event);
     if ty == "session.closed" && event["reason"] == "context_full" {
         // o5.5 FC has no sliding window: after roughly 10-15 minutes the 32768 context fills and the
         // server closes the session. Renew on the same engine with a short recap instead of dropping.
