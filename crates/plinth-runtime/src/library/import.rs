@@ -9,7 +9,7 @@
 //! A folder that holds weights directly is one model, exactly as it always was, and keeps its manifest id
 //! `local/<folder name>`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -27,6 +27,7 @@ use super::{
 };
 use crate::digests;
 use crate::error::{Error, IoContext, Result};
+use crate::filelock::{self, FileIdentity, LockError, LockKind};
 use crate::progress::{ProgressSink, TaskKind, TaskProgress, TaskState};
 use crate::util::link_count;
 
@@ -362,6 +363,17 @@ impl Library {
             return Err(e);
         }
 
+        // Hold the old model's maintenance locks from before touching any old file through publication and
+        // the CAS commit. A model that started loading while staging was in progress holds the shared start
+        // lock: refuse now and leave the old model untouched; a start arriving later is refused until commit.
+        let old_locks = match acquire_replacement_locks(&old_plan, model_dir) {
+            Ok(locks) => locks,
+            Err(e) => {
+                let _ = fs::remove_dir_all(&staging);
+                cleanup_temp_cas(cas, &temp_manifest, &files);
+                return Err(e);
+            }
+        };
         // Stage complete. Back up only the old model's Plinth-owned plain files (never user extras and
         // never the live settings-lock sidecar); this is reversible until the CAS commit succeeds.
         if let Err(e) = fs::create_dir(&backup_dir) {
@@ -438,6 +450,7 @@ impl Library {
             return Err(e);
         }
         let _ = fs::remove_dir_all(&backup_dir);
+        drop(old_locks);
         // Final paths in the report point at the published folder, and linked files record their digest there.
         for f in &mut files {
             if let Some(dest) = f.materialized.take() {
@@ -805,6 +818,44 @@ fn cleanup_temp_cas(cas: &mut Cas, temp_manifest: &str, files: &[ImportedFile]) 
     let hashes = blob_hashes(files);
     let _ = cas.remove_manifest(temp_manifest);
     let _ = cas.delete_unreferenced(hashes.iter().map(String::as_str));
+}
+
+/// Acquire and retain exclusive maintenance locks on every existing old-model path (manifest-listed
+/// files, CAS blobs and referenced-in-place source files). A launch holds shared start locks on these
+/// identities, so this refuses with ModelInUse if any model is loading/running and blocks new starts
+/// until the returned guards are dropped.
+fn acquire_replacement_locks(plan: &super::RemovalPlan, model_dir: &Path) -> Result<Vec<filelock::FileLock>> {
+    let references: Vec<PathBuf> = import_sidecar(model_dir)
+        .map(|side| side.referenced.into_iter().map(|r| r.absolute).collect())
+        .unwrap_or_default();
+    let paths = plan
+        .library_files
+        .iter()
+        .map(|f| &f.path)
+        .chain(plan.blobs.iter().map(|b| &b.path))
+        .chain(references.iter());
+    let mut locks = Vec::new();
+    let mut locked: HashSet<FileIdentity> = HashSet::new();
+    for path in paths {
+        let id = match filelock::identity_of(path) {
+            Ok(id) => id,
+            Err(LockError::Refused(_)) => return Err(Error::ModelInUse(path.display().to_string())),
+            Err(LockError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(LockError::Io { path, source }) => return Err(Error::Io { path, source }),
+        };
+        if locked.contains(&id) {
+            continue;
+        }
+        match filelock::acquire(path, LockKind::Maintenance) {
+            Ok(lock) => {
+                locked.insert(lock.identity());
+                locks.push(lock);
+            }
+            Err(LockError::Refused(_)) => return Err(Error::ModelInUse(path.display().to_string())),
+            Err(LockError::Io { path, source }) => return Err(Error::Io { path, source }),
+        }
+    }
+    Ok(locks)
 }
 
 /// A reversible backup of the old model's Plinth-owned files (never user files or the live lock sidecar).
@@ -3662,6 +3713,36 @@ mod tests {
             assert_eq!(fs::read(rep.model_dir.join("notes.txt")).unwrap(), b"my notes", "{label}");
             assert_eq!(fs::read(rep.model_dir.join("subdir").join("keep.bin")).unwrap(), b"my subdir file", "{label}");
         }
+    }
+
+    /// A model that starts loading while replacement is staged (or is already running) holds the shared
+    /// start lock on its file identity; replacement must refuse and leave the old model intact, and clean
+    /// its staged/CAS temporary state.
+    #[test]
+    fn a_replacement_refuses_while_the_old_model_holds_a_start_lock() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::open(d.path().join("library")).unwrap();
+        let sink = crate::progress::NullSink;
+        let old_src = d.path().join("old/Model");
+        write(&old_src.join("old-Q4_K_M.gguf"), b"old bytes");
+        let first = lib.import_folder(&old_src, &sink).unwrap();
+        let before = tree_snapshot(&first.model_dir);
+        let old_link = first.model_dir.join("old-Q4_K_M.gguf");
+        let running = crate::filelock::start_lock(&old_link).unwrap();
+        let new_src = d.path().join("new/Model");
+        write(&new_src.join("new-Q4_K_M.gguf"), b"new bytes");
+        let err = lib.import_folder_replacing(&new_src, &sink).unwrap_err();
+        assert!(matches!(err, Error::ModelInUse(_)), "{err}");
+        assert_eq!(tree_snapshot(&first.model_dir), before, "old model and its files are untouched while a start holds it");
+        let repo = first.model_dir.parent().unwrap();
+        assert!(!fs::read_dir(repo).unwrap().any(|e| e.ok().is_some_and(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            n.starts_with(".plinth-import-") || n.starts_with(".plinth-import-backup-")
+        })), "the staged folder and temporary CAS references are cleaned after refusal");
+        drop(running);
+        let rep = lib.import_folder_replacing(&new_src, &sink).unwrap();
+        assert!(rep.model_dir.join("new-Q4_K_M.gguf").is_file());
+        assert!(!rep.model_dir.join("old-Q4_K_M.gguf").exists());
     }
 
     fn tree_snapshot(root: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
