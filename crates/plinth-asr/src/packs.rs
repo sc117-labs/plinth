@@ -75,6 +75,9 @@ pub const EN: ModelFile = ModelFile {
 /// Everything the recognizer needs on first use: the language router, VAD and both language packs (zh, en).
 pub const REQUIRED: [ModelFile; 4] = [VAD, TINYLID, ZH, EN];
 
+/// Compressed bytes of all four required files on first use: 75,265,126 B (about 75 MB decimal / 71.8 MiB).
+pub const REQUIRED_TOTAL_BYTES: u64 = VAD.compressed_size + TINYLID.compressed_size + ZH.compressed_size + EN.compressed_size;
+
 /// The recognizable language packs: TinyASR code -> pinned file.
 pub const LANGUAGE_PACKS: [(&str, ModelFile); 2] = [("zh", ZH), ("en", EN)];
 
@@ -199,6 +202,7 @@ mod tests {
             assert!(f.url("https://hf-mirror.com").starts_with("https://hf-mirror.com/TelegramMessenger/TinyASR/resolve/"));
         }
         assert_eq!(LANGUAGE_PACKS.map(|(code, _)| code), ["zh", "en"]);
+        assert_eq!(REQUIRED_TOTAL_BYTES, 75_265_126, "the first-use total shown in the UI includes both packs and shared files");
     }
 
     #[test]

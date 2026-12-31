@@ -199,11 +199,19 @@ impl TinyAsrSession {
         if audio.is_empty() {
             return Ok(None);
         }
-        let detected = self.lid.detect(&audio, &["zh", "en"]);
+        // Only packs whose file is present can be picked. On first use the preferred-language pack may be ready
+        // before the other one arrives: then the opening audio is recognized in that language, and later sessions
+        // auto-detect again once the second pack's atomic unpack has landed.
+        let candidates: Vec<&str> = ["zh", "en"].into_iter().filter(|code| self.inner.paths.pack_path(code).is_some_and(|p| p.is_file())).collect();
+        if candidates.is_empty() {
+            return Err(AsrError::Model("no speech language packs are installed".into()));
+        }
+        let fallback = candidates[0];
+        let detected = if candidates.len() == 1 { Some((fallback.to_string(), 1.0)) } else { self.lid.detect(&audio, &candidates) };
         let lang = match detected {
-            Some((code, _p)) if code == "zh" || code == "en" => self.lang_static(&code)?,
-            Some(_) => "zh",
-            None if force && d.speech_chunks > 0 => "zh",
+            Some((code, _p)) if candidates.iter().any(|c| *c == code) => self.lang_static(&code)?,
+            Some(_) => self.lang_static(fallback)?,
+            None if force && d.speech_chunks > 0 => self.lang_static(fallback)?,
             None if force => {
                 // Silence: nothing to transcribe, and no reason to load a pack.
                 self.stage = Stage::Done;

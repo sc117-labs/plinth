@@ -189,26 +189,32 @@ export class MicCapture {
 }
 
 /**
- * Dictation controller: owns the IPC session and capture, calls back with partial/final text and phase changes.
+ * Dictation controller: owns the IPC session, first-use pack preparation progress/cancel/retry and microphone capture.
  * `api` is `{ asrDictationStart, asrDictationAudio, asrDictationStop, asrDictationCancel }`; `capture` defaults to MicCapture.
+ * Phases: idle -> preparing (progress events, cancel/retry available) -> recording -> stopping -> idle, or error.
  */
 export class DictationController {
-  constructor({ api, capture = null, onPhase = () => {}, onPartial = () => {}, onFinal = () => {}, onError = () => {} }) {
+  constructor({ api, capture = null, onPhase = () => {}, onPrep = () => {}, onPartial = () => {}, onFinal = () => {}, onError = () => {} }) {
     this.api = api;
     this.capture = capture || new MicCapture();
     this.onPhase = onPhase;
+    this.onPrep = onPrep;
     this.onPartial = onPartial;
     this.onFinal = onFinal;
     this.onError = onError;
     this.phase = 'idle';
+    this.prep = null;
+    this.error = null;
     this.id = null;
     this.token = 0;
     this.sending = Promise.resolve();
     this.base = null;
+    this.earlyPrep = null;
+    this.captureStarting = false;
   }
 
   active() {
-    return this.phase !== 'idle';
+    return this.phase === 'preparing' || this.phase === 'recording' || this.phase === 'stopping';
   }
 
   conversation() {
@@ -220,51 +226,89 @@ export class DictationController {
     this.onPhase(phase);
   }
 
+  setPrep(prep) {
+    this.prep = prep;
+    this.onPrep(prep);
+  }
+
+  setError(error) {
+    this.id = null;
+    this.prep = null;
+    this.error = error;
+    this.captureStarting = false;
+    this.setPhase('error');
+  }
+
   async start(base) {
     if (this.active()) return false;
     const token = ++this.token;
     this.base = base;
-    this.setPhase('starting');
-    let id;
+    this.id = null;
+    this.prep = null;
+    this.error = null;
+    this.earlyPrep = null;
+    this.captureStarting = false;
+    this.sending = Promise.resolve();
+    this.setPhase('preparing');
+    let result;
     try {
-      ({ id } = await this.api.asrDictationStart());
+      result = await this.api.asrDictationStart(base.lang || 'zh');
     } catch (e) {
       if (this.token !== token) return false;
-      this.base = null;
-      this.id = null;
-      this.setPhase('idle');
-      this.onError(e);
+      this.setError(e);
       return false;
     }
     if (this.token !== token) {
-      // Cancelled while the models were loading: drop the session the backend just created.
-      try { await this.api.asrDictationCancel(id); } catch { /* already gone */ }
+      if (result?.id) { try { await this.api.asrDictationCancel(result.id); } catch { /* already gone */ } }
       return false;
     }
-    this.id = id;
+    this.id = result.id;
+    this.lang = result.lang || base.lang || 'zh';
+    if (result.ready) {
+      const total = Number(result.total_bytes ?? result.prep?.total_bytes ?? 0);
+      this.setPrep({ state: 'ready', done_bytes: total, total_bytes: total });
+      return this.beginCapture(token);
+    }
+    this.setPrep(result.prep || { state: 'downloading', done_bytes: 0, total_bytes: Number(result.total_bytes) || 0 });
+    const buffered = this.earlyPrep;
+    this.earlyPrep = null;
+    if (buffered && buffered.id === this.id) this.onPrepEvent(buffered);
+    return true;
+  }
+
+  /** Preparation finished (or was already ready): leave the preparing state and start recording. */
+  async beginCapture(token) {
+    if (this.captureStarting) return false;
+    this.captureStarting = true;
     this.sending = Promise.resolve();
     try {
       const started = await this.capture.start((chunk) => this.send(chunk, token));
-      if (!started || this.token !== token) {
-        try { await this.api.asrDictationCancel(id); } catch { /* already gone */ }
-        if (this.token === token) { this.id = null; this.base = null; this.setPhase('idle'); }
+      if (!started || token !== this.token) {
+        const id = this.id;
+        if (id) { try { await this.api.asrDictationCancel(id); } catch { /* already gone */ } }
+        if (token === this.token) { this.id = null; this.base = null; this.prep = null; this.captureStarting = false; this.setPhase('idle'); }
         return false;
       }
     } catch (e) {
-      if (this.token === token) {
-        try { await this.api.asrDictationCancel(id); } catch { /* already gone */ }
+      if (token === this.token) {
+        const id = this.id;
         this.id = null;
         this.base = null;
+        this.prep = null;
+        this.captureStarting = false;
+        try { await this.api.asrDictationCancel(id); } catch { /* already gone */ }
         this.setPhase('idle');
         this.onError(e);
       }
       return false;
     }
-    if (this.token !== token) {
+    if (token !== this.token) {
       this.capture.stop();
-      try { await this.api.asrDictationCancel(id); } catch { /* already gone */ }
+      const id = this.id;
+      if (id) { try { await this.api.asrDictationCancel(id); } catch { /* already gone */ } }
       return false;
     }
+    this.captureStarting = false;
     this.setPhase('recording');
     return true;
   }
@@ -286,6 +330,9 @@ export class DictationController {
     this.capture.stop();
     this.id = null;
     this.base = null;
+    this.prep = null;
+    this.error = null;
+    this.captureStarting = false;
     this.setPhase('idle');
     if (id) { try { void this.api.asrDictationCancel(id); } catch { /* already gone */ } }
     this.onError(e);
@@ -297,13 +344,42 @@ export class DictationController {
     this.onPartial(String(payload.text ?? ''));
   }
 
-  /** Stop the microphone, flush the last chunk and wait for the final second pass. */
-  async stop() {
-    if (this.phase !== 'recording') {
-      // Starting: cancel the pending start; idle/stopping: nothing to add.
-      if (this.phase === 'starting') this.cancel();
+  /** Preparation event from the backend (`asr://prep`): downloading progress, ready, or a coded error. */
+  onPrepEvent(payload) {
+    if (!payload || this.phase !== 'preparing') return;
+    if (!this.id) {
+      this.earlyPrep = payload;
       return;
     }
+    if (payload.id !== this.id) return;
+    if (payload.state === 'error') {
+      this.setError(payload.error || 'speech recognition is not available');
+      return;
+    }
+    if (payload.state === 'cancelled') return;
+    if (payload.state === 'ready') {
+      if (this.prep?.state === 'ready') return;
+      const total = Number(payload.total_bytes ?? this.prep?.total_bytes ?? 0);
+      this.setPrep({ ...payload, state: 'ready', done_bytes: total, total_bytes: total });
+      void this.beginCapture(this.token);
+      return;
+    }
+    this.setPrep(payload);
+  }
+
+  /** Retry a failed/stalled preparation, resuming partial files on the backend with a fresh session id. */
+  async retry() {
+    if (this.phase !== 'error' || !this.base) return false;
+    return this.start(this.base);
+  }
+
+  /** Stop the microphone, flush the last chunk and wait for the final second pass. */
+  async stop() {
+    if (this.phase === 'preparing' || this.phase === 'error') {
+      this.cancel();
+      return;
+    }
+    if (this.phase !== 'recording') return;
     const token = this.token;
     const id = this.id;
     this.setPhase('stopping');
@@ -315,6 +391,8 @@ export class DictationController {
       if (token !== this.token) return;
       this.id = null;
       this.base = null;
+      this.prep = null;
+      this.captureStarting = false;
       this.setPhase('idle');
       this.onFinal(String(result?.text ?? ''));
     } catch (e) {
@@ -322,14 +400,18 @@ export class DictationController {
     }
   }
 
-  /** Drop the session and microphone without a final pass; text already inserted stays in the composer. */
+  /** Drop preparation or recording without a final pass; partial downloads stay on disk for resume. */
   cancel() {
     const id = this.id;
     this.token += 1;
     this.capture.stop();
     this.id = null;
     this.base = null;
-    if (this.active()) this.setPhase('idle');
+    this.prep = null;
+    this.error = null;
+    this.earlyPrep = null;
+    this.captureStarting = false;
+    if (this.phase !== 'idle') this.setPhase('idle');
     if (id) { try { void this.api.asrDictationCancel(id); } catch { /* already gone */ } }
   }
 }

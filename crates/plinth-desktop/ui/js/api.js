@@ -187,7 +187,7 @@ export const api = {
   chatsUndoPiChanges: (req) => call('chats_undo_pi_changes', req),
   // Local speech recognition for the chat composer: start waits for the pinned models on first use; audio chunks
   // are 16 kHz mono float32; partial text arrives on asr://partial; stop returns the final second-pass text.
-  asrDictationStart: () => call('asr_dictation_start'),
+  asrDictationStart: (lang) => call('asr_dictation_start', { lang }),
   asrDictationAudio: (id, data) => call('asr_dictation_audio', { id, data }),
   asrDictationStop: (id) => call('asr_dictation_stop', { id }),
   asrDictationCancel: (id) => call('asr_dictation_cancel', { id }),

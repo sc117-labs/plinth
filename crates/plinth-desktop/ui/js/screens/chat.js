@@ -149,14 +149,21 @@ export function draftText() { return S.chat.draft ?? ''; }
 
 /* ---------- voice input: shared local recognizer, text lands in the composer and is never sent by itself ---------- */
 let dictationBase = null;
+function updateVoiceUi() {
+  if (!el() || el().hidden) return;
+  side.put('chat-part-mic', micHtml());
+  side.put('chat-part-voice', voiceStatusHtml());
+}
 const dictation = new DictationController({
   api,
   capture: new MicCapture(),
-  onPhase: () => { if (el() && !el().hidden) side.put('chat-part-mic', micHtml()); },
+  onPhase: updateVoiceUi,
+  onPrep: updateVoiceUi,
   onPartial: (text) => applyDictation(text),
   onFinal: (text) => {
     applyDictation(text);
     dictationBase = null;
+    updateVoiceUi();
     const box = $('#chat-in');
     if (box) {
       box.focus?.({ preventScroll: true });
@@ -165,6 +172,7 @@ const dictation = new DictationController({
   },
   onError: (e) => {
     dictationBase = null;
+    updateVoiceUi();
     if (el() && !el().hidden) {
       const name = e?.name || '';
       const key = ['NotAllowedError', 'SecurityError'].includes(name) ? 'chat.voice_denied'
@@ -175,17 +183,45 @@ const dictation = new DictationController({
   },
 });
 
-try { void listen('asr://partial', (p) => dictation.onPartialEvent(p)).catch(() => {}); } catch { /* no event bridge in a plain page test */ }
+try {
+  void listen('asr://partial', (p) => dictation.onPartialEvent(p)).catch(() => {});
+  void listen('asr://prep', (p) => dictation.onPrepEvent(p)).catch(() => {});
+} catch { /* no event bridge in a plain page test */ }
 
-/** The composer's mic button: framed like the other controls, spinner while models prepare, stop glyph while recording. */
+const mb = (bytes) => (Number(bytes) / 1e6).toFixed(1);
+
+/** The composer's mic button: framed like the other controls, spinner while preparing, stop glyph while recording. */
 function micHtml() {
   const phase = dictation.phase;
-  const busy = phase === 'starting';
-  const active = phase !== 'idle';
+  const busy = phase === 'preparing';
+  const active = phase === 'recording' || phase === 'stopping';
   const key = busy ? 'chat.voice_wait' : active ? 'chat.voice_stop' : 'chat.voice_input';
   const label = ta(key);
   const icon = busy ? ico('loader').replace('class="icon"', 'class="icon spin"') : ico(active ? 'stop' : 'mic');
-  return `<button type="button" class="icon-btn chat-mic${active ? ' on' : ''}${busy ? ' is-busy' : ''}" id="chat-mic" data-action="chat-mic" aria-pressed="${active}" aria-label="${label}" title="${label}"${busy ? ' aria-busy="true"' : ''}>${icon}</button>`;
+  return `<button type="button" class="icon-btn chat-mic${active ? ' on' : ''}${busy ? ' is-busy' : ''}" id="chat-mic" data-action="chat-mic" aria-pressed="${active || busy}" aria-label="${label}" title="${label}"${busy ? ' aria-busy="true"' : ''}>${icon}</button>`;
+}
+
+/** Inline status strip above the composer: download progress with a framed cancel button, or a readable error with retry. */
+function voiceStatusHtml() {
+  const phase = dictation.phase;
+  if (phase === 'preparing') {
+    const prep = dictation.prep || {};
+    const total = Number(prep.total_bytes) || 0;
+    const done = Number(prep.done_bytes) || 0;
+    const pct = total > 0 ? Math.min(100, Math.round((done * 100) / total)) : 0;
+    let text;
+    if (prep.state === 'ready') text = t('chat.voice_mic_starting');
+    else if (prep.state === 'unpacking') text = t('chat.voice_unpacking');
+    else text = t('chat.voice_downloading', { done: mb(done), total: mb(total), pct });
+    const loader = ico('loader').replace('class="icon"', 'class="icon spin"');
+    return `<div class="chat-voice-row" id="chat-voice-status" role="status">${loader}<span class="grow">${esc(text)}</span><button type="button" class="btn btn-outline sm chat-voice-cancel" data-action="chat-voice-cancel">${esc(t('chat.voice_cancel'))}</button></div>`;
+  }
+  if (phase === 'error') {
+    const parts = errParts(typeof dictation.error === 'string' ? { message: dictation.error } : dictation.error);
+    const text = parts.what && parts.why ? `${parts.what}${t('sep.sentence')}${parts.why}` : (parts.what || String(dictation.error?.message || dictation.error || ''));
+    return `<div class="chat-voice-row is-error" id="chat-voice-status" role="alert">${ico('warning')}<span class="grow">${esc(text)}</span><button type="button" class="btn btn-outline sm" data-action="chat-voice-retry">${esc(t('chat.voice_retry'))}</button><button type="button" class="btn btn-ghost sm" data-action="chat-voice-cancel">${esc(t('chat.voice_dismiss'))}</button></div>`;
+  }
+  return '';
 }
 
 /** Replace only the dictated span in the open composer, leaving text before/after the cursor and never sending. */
@@ -710,6 +746,7 @@ function composerHtml(c) {
   return `<div id="chat-attach-area">${attachmentAreaHtml(c)}</div>
     <div id="chat-docs">${docs.html(c)}</div>
     <div class="chat-part" id="chat-part-queue">${queueHtml(c)}</div>
+    <div class="chat-part" id="chat-part-voice">${voiceStatusHtml()}</div>
     <div class="composer">
       <input type="file" id="chat-file" hidden multiple accept="${esc(ACCEPT)}">
       <button type="button" class="icon-btn" data-action="chat-attach" aria-label="${ta('chat.attach_a_file')}" title="${ta('chat.attach_a_file')}">${ico('attach')}</button>
@@ -817,6 +854,7 @@ const parts = (c) => ({
   'chat-part-cloud': cloudHtml(c),
   'chat-part-dest': tools.destHtml(c),
   'chat-part-queue': queueHtml(c),
+  'chat-part-voice': voiceStatusHtml(),
   'chat-part-send': sendHtml(c),
   'chat-part-snippets': snippets.buttonHtml(),
   'chat-part-tools': tools.buttonHtml(c),
@@ -827,7 +865,7 @@ const parts = (c) => ({
 let drawnLanguage = null;
 export function render() {
   const c = S.chat;
-  if (dictation.active() && dictationBase && dictationBase.c !== c) { dictation.cancel(); dictationBase = null; }
+  if ((dictation.active() || dictation.phase === 'error') && dictationBase && dictationBase.c !== c) { dictation.cancel(); dictationBase = null; }
   if (running()) ensureCaps(); else { capsFor = null; caps = null; tools.setCaps(null); }
   tools.ensure();
   void chats.begin();
@@ -1325,7 +1363,7 @@ const asks = (run) => (b) => { side.closeMenu(); return sendable(S.chat) ? run(b
 
 export const actions = {
   ...side.actions,
-  'chats-new'() { if (dictation.active()) dictation.cancel(); dictationBase = null; side.closeDrawer(); clearChat(); $('#chat-in')?.focus(); },
+  'chats-new'() { if (dictation.active() || dictation.phase === 'error') dictation.cancel(); dictationBase = null; side.closeDrawer(); clearChat(); $('#chat-in')?.focus(); },
   'chats-new-temporary'() { side.closeDrawer(); startNew(true); },
   ...picker.actions,
   ...options.actions,
@@ -1412,7 +1450,7 @@ export const actions = {
   },
   async 'chat-send'(b) {
     const c = S.chat;
-    if (dictation.active()) { dictation.cancel(); dictationBase = null; }
+    if (dictation.active() || dictation.phase === 'error') { dictation.cancel(); dictationBase = null; }
     if (attachBlocked(c)) return;
     if (generating(c)) { queueComposer(c); return; }
     if (chats.occupied(c)) return;
@@ -1457,15 +1495,19 @@ export const actions = {
   'chat-attach'(b) { pickFor = holderAt(b); $('#chat-file')?.click(); },
   'chat-mic'() {
     if (dictation.active()) { void dictation.stop(); return; }
+    if (dictation.phase === 'error') { dictation.cancel(); dictationBase = null; }
     const box = $('#chat-in');
     if (!box) return;
     const value = box.value ?? '';
     const start = Number.isInteger(box.selectionStart) ? box.selectionStart : value.length;
     const end = Number.isInteger(box.selectionEnd) ? Math.max(start, box.selectionEnd) : start;
-    const base = { c: S.chat, conversation: S.chat, prefix: value.slice(0, start), suffix: value.slice(end), last: value };
+    const lang = getLang().startsWith('zh') ? 'zh' : 'en';
+    const base = { c: S.chat, conversation: S.chat, prefix: value.slice(0, start), suffix: value.slice(end), last: value, lang };
     dictationBase = base;
     void dictation.start(base);
   },
+  'chat-voice-cancel'() { dictation.cancel(); dictationBase = null; },
+  'chat-voice-retry'() { if (dictation.phase === 'error') { if (dictationBase) { dictationBase.last = $('#chat-in')?.value ?? dictationBase.last; } void dictation.retry(); } },
   'chat-unattach'(b) {
     const c = holderAt(b);
     const before = shownTarget();
@@ -1544,7 +1586,7 @@ export function onInput(e) {
   if (e.target?.id === 'chat-edit' && S.chat.editing) { S.chat.editing.draft = e.target.value; docs.typed(S.chat.editing); }
   if (e.target?.id === 'chat-in') {
     const c = S.chat, box = e.target, before = shownTarget();
-    if (dictation.active() && dictationBase && box.value !== dictationBase.last) { dictation.cancel(); dictationBase = null; }
+    if ((dictation.active() || dictation.phase === 'error') && dictationBase && box.value !== dictationBase.last) { dictation.cancel(); dictationBase = null; }
     if (c.pendingQueueTexts) {
       if (composing(null, box)) return;
       const pending = c.pendingQueueTexts;
@@ -1581,7 +1623,7 @@ export function onKey(e) {
   // a link of a reply has no href (its address is untrusted), so Enter is ours to handle
   if (e.key === 'Enter' && e.target?.matches?.('[data-action="chat-link"]')) { e.preventDefault(); void openLink(e.target.dataset.url); return; }
   if (e.target?.id === 'chat-in' && e.key === 'Enter' && !e.shiftKey && !composing(e)) { e.preventDefault(); actions['chat-send']($('#chat-send')); return; }
-  if (e.key === 'Escape' && dictation.active() && !overlayOpen() && !e.defaultPrevented) { e.preventDefault(); dictation.cancel(); dictationBase = null; return; }
+  if (e.key === 'Escape' && (dictation.active() || dictation.phase === 'error') && !overlayOpen() && !e.defaultPrevented) { e.preventDefault(); dictation.cancel(); dictationBase = null; return; }
   if (e.key === 'Escape' && !composing(e)) {
     if (!el() || el().hidden || e.defaultPrevented || e.target?.closest?.('dialog') || overlayOpen()) return;
     const tgt = e.target;
@@ -1595,6 +1637,6 @@ export function onKey(e) {
 
 /** Leaving the chat page stops dictation; the text already in the composer stays. */
 export function destroy() {
-  if (dictation.active()) dictation.cancel();
+  if (dictation.active() || dictation.phase === 'error') dictation.cancel();
   dictationBase = null;
 }
