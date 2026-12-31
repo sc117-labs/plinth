@@ -1384,17 +1384,8 @@ async fn handle_server_event_inner(app: Arc<App>, handle: AppHandle, gen: u64, e
         return;
     }
     emit_live(&handle, event.clone());
-    if ty == "response.spoken.end" {
-        if let Some(text) = event["full_text"].as_str().filter(|s| !s.trim().is_empty()) {
-            super::note_recent_turn(&app, text);
-            let cid = {
-                let sess = app.live.session.lock().await;
-                sess.as_ref().filter(|s| s.generation == gen).map(|s| s.conversation_id.clone())
-            };
-            if let Some(cid) = cid {
-                super::conversation::append_entry(&app, &cid, "assistant", text, None, None);
-            }
-        }
+    if let Some(text) = super::collect_reply(&app, gen, &event) {
+        super::record_reply(&app, gen, &text).await;
     }
     if ty == "response.tool_call.done" {
         let call_id = event["tool_call_id"].as_str().or_else(|| event["call"]["id"].as_str()).unwrap_or("").to_string();

@@ -432,7 +432,9 @@ function entryHtml(x) {
   if (x.kind === 'tool') label = toolName(x.tool);
   else if (x.kind === 'confirm') label = confirmLabel(x.status);
   else if (x.kind === 'deploy') label = t('live.entry_deploy');
-  return `<p class="live-history-row">${label ? `<span class="chip sm">${esc(label)}</span> ` : ''}${esc(captionText(x.text || ''))}</p>`;
+  // Read tools store their raw JSON for the model's recap; the label alone says what happened.
+  const raw = x.kind === 'tool' && /^\s*[[{]/.test(x.text || '');
+  return `<p class="live-history-row">${label ? `<span class="chip sm">${esc(label)}</span> ` : ''}${raw ? '' : esc(captionText(x.text || ''))}</p>`;
 }
 
 function convsHtml() {

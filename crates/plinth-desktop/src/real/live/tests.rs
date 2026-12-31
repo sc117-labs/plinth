@@ -1150,3 +1150,22 @@ mod hybrid_tests;
 
 #[path = "features_tests.rs"]
 mod features_tests;
+
+#[test]
+fn a_reply_is_saved_whole_not_just_its_last_unit() {
+    let d = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(d.path()));
+    let delta = |t: &str| json!({"type":"response.spoken.delta","steps":[{"kind":"text","text":t}]});
+    let end = |reason: &str, full: &str| json!({"type":"response.spoken.end","reason":reason,"full_text":full});
+    assert_eq!(super::collect_reply(&app, 1, &delta("你的显卡是 RTX 5080，")), None);
+    assert_eq!(super::collect_reply(&app, 1, &end("slot_eos", "")), None);
+    assert_eq!(super::collect_reply(&app, 1, &delta("显存 16 GB。")), None);
+    assert_eq!(
+        super::collect_reply(&app, 1, &end("turn_eos", "显存 16 GB。")).as_deref(),
+        Some("你的显卡是 RTX 5080，显存 16 GB。")
+    );
+    assert_eq!(super::collect_reply(&app, 1, &end("turn_eos", "好的")).as_deref(), Some("好的"));
+    // Pieces left over from an older session never leak into the next one.
+    super::collect_reply(&app, 1, &delta("旧的"));
+    assert_eq!(super::collect_reply(&app, 2, &end("turn_eos", "新的")).as_deref(), Some("新的"));
+}

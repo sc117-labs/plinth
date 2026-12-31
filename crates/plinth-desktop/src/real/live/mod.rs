@@ -30,6 +30,8 @@ pub struct Live {
     pub session: tokio::sync::Mutex<Option<engine::LiveSession>>,
     pub confirms: std::sync::Mutex<tools::ConfirmState>,
     pub downloads: std::sync::Mutex<HashMap<String, tools::DownloadRec>>,
+    /// Text of the reply being spoken, with the session generation it belongs to.
+    pub spoken: std::sync::Mutex<(u64, String)>,
     /// Short memory of recent answers/tool calls for a context_full handoff to a fresh session.
     pub recent_turns: std::sync::Mutex<VecDeque<String>>,
     pub recent_tools: std::sync::Mutex<VecDeque<String>>,
@@ -45,6 +47,7 @@ impl Live {
             session: tokio::sync::Mutex::new(None),
             confirms: std::sync::Mutex::new(tools::ConfirmState::default()),
             downloads: std::sync::Mutex::new(HashMap::new()),
+            spoken: std::sync::Mutex::new((0, String::new())),
             recent_turns: std::sync::Mutex::new(VecDeque::new()),
             recent_tools: std::sync::Mutex::new(VecDeque::new()),
             renewing: AtomicBool::new(false),
@@ -175,6 +178,7 @@ async fn wait_health_owned(app: &Arc<App>, port: u16, gen: u64, timeout: Duratio
 }
 
 async fn stop_current(app: &Arc<App>, handle: Option<&AppHandle>, reason: &str, notify: bool) -> bool {
+    flush_reply(app).await;
     app.live.gen.fetch_add(1, Ordering::SeqCst);
     stop_owned_session_engine(app, handle, reason, notify).await
 }
@@ -226,6 +230,59 @@ async fn kill_started_generation(app: &Arc<App>, gen: u64) {
         if let Some(mut e) = slot.take() {
             e.kill_owned().await;
         }
+    }
+}
+
+/// A reply arrives in pieces: the text is in `response.spoken.delta` steps, and the `full_text` of
+/// each `response.spoken.end` covers only that unit. Returns the whole reply once it ends (the same
+/// rule the page uses for captions).
+pub fn collect_reply(app: &Arc<App>, gen: u64, event: &Value) -> Option<String> {
+    let ty = event["type"].as_str().unwrap_or("");
+    if ty != "response.spoken.delta" && ty != "response.spoken.end" {
+        return None;
+    }
+    let mut spoken = app.live.spoken.lock().unwrap_or_else(|p| p.into_inner());
+    if spoken.0 != gen {
+        *spoken = (gen, String::new());
+    }
+    if ty == "response.spoken.delta" {
+        for step in event["steps"].as_array().into_iter().flatten() {
+            if step["kind"] == "text" {
+                spoken.1.push_str(step["text"].as_str().unwrap_or(""));
+            }
+        }
+        return None;
+    }
+    if matches!(event["reason"].as_str(), Some("slot_eos" | "tts_pad")) {
+        return None;
+    }
+    let full = event["full_text"].as_str().unwrap_or("");
+    let mut text = std::mem::take(&mut spoken.1);
+    if !full.is_empty() && (text.trim().is_empty() || full.starts_with(&text)) {
+        text = full.to_string();
+    } else if !text.ends_with(full) {
+        text.push_str(full);
+    }
+    (!text.trim().is_empty()).then_some(text)
+}
+
+/// Keeps a reply for the context recap and in the saved conversation.
+pub async fn record_reply(app: &Arc<App>, gen: u64, text: &str) {
+    note_recent_turn(app, text);
+    let cid = app.live.session.lock().await.as_ref().filter(|s| s.generation == gen).map(|s| s.conversation_id.clone());
+    if let Some(cid) = cid {
+        conversation::append_entry(app, &cid, "assistant", text, None, None);
+    }
+}
+
+/// Keeps the part already spoken when the user cuts a reply off or ends the call.
+async fn flush_reply(app: &Arc<App>) {
+    let (gen, text) = {
+        let mut spoken = app.live.spoken.lock().unwrap_or_else(|p| p.into_inner());
+        (spoken.0, std::mem::take(&mut spoken.1))
+    };
+    if !text.trim().is_empty() {
+        record_reply(app, gen, &text).await;
     }
 }
 
@@ -861,6 +918,7 @@ pub async fn append_audio(app: &Arc<App>, audio_b64: &str, frame_b64: Option<&st
 /// User barge-in: old confirmation cards expire at once and their pending tool calls are answered
 /// as cancelled so the model can handle the new speech. The engine is not stopped by barge-in.
 pub async fn barge_in(app: &Arc<App>, handle: &AppHandle) -> Value {
+    flush_reply(app).await;
     let expired = tools::expire_confirmations(app, handle, "barge_in");
     for (_, ids) in &expired {
         for id in ids {
