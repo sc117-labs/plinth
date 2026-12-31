@@ -82,6 +82,11 @@ jobs:
           PLINTH_TEST_PYTHON: ${{ steps.python.outputs.python-path }}
         run: cargo test -p plinth-core -p plinth-runtime -p plinth-engines -p plinth-cli -p plinth-hub --lib
 
+      # Local speech recognition: the shared module's pinned-pack/hotword tests and the vendored TinyASR unit tests.
+      # No model files, network, audio device or Tauri build.
+      - name: Speech recognition module tests (plinth-asr, tinyasr, Linux)
+        run: cargo test -p plinth-asr -p tinyasr --lib
+
       # The saved conversations: temporary folders only, no desktop build, no network. `grep` fails the step when no test ran.
       - name: Saved conversations tests (plinth-chatstore, Linux)
         shell: bash
