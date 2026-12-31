@@ -104,8 +104,22 @@ nothing resolves "latest" and `npx` is never run.
 * **Route:** `chats::turn::route_pi` and `chat::open_live` add the Live engine as a loopback target for Pi turns only (the same-process check is the engine's pid and port; the request carries no Plinth capability and no proxy). Ordinary chat keeps `route` and never reaches the Live engine.
 * **Facade:** `chats::live_pi` (`conversation`, `send`, `cancel`, `decide`) makes or reuses one Pi conversation per agent folder (Pi mode, the folder as workspace, tools on), starts the turn through the same `turn::start` as the chat page, so the run is an ordinary saved conversation there. The conversation is created with `pi_permission` set explicitly to `ask` (or `full` when the task starts in full access; `pi_full_default` is never consulted) and read back before every turn; one that does not match the task's mode is neither reused nor run.
 * **Approvals:** a call that waits (`chat://tool`, status `awaiting`) becomes an `agent_permission` card (action `edit` / `execute` / `read` / `fetch`, the diff or the command as detail); the answer (voice or click) goes through `Chats::decide` once, never with "remember"; in full access the call is allowed once at once. Silence for 120 s denies the call. A stop, a call that was answered in the chat page, or the end of the turn closes the card. Call end and barge-in leave it open, as for the ACP agents.
-* **Install:** `live_agent_connect({id: "pi"})` installs Pi's pinned component (the Chat page's own, 62 MB).
+* **Install and local Pi:** `live_agent_connect({id: "pi"})` installs Pi's pinned component (the Chat page's own,
+  62 MB) when no compatible Pi is already on the PC. Plinth discovers a local `pi` launcher on PATH or in the usual
+  npm/pnpm/`~/.pi` folders and reads its version from `--version` (or the npm package beside a `.cmd`/`.bat` shim).
+  A local Pi at 1.10.0 or newer (`LOCAL_MIN_VERSION`) is used directly and shows its version with no download; older
+  copies still show their version and why they are not used, and Connect installs the pinned 1.12.0 component. Pi
+  cards read Installed with the version, and Connect names what it installs (Pi component) or checks.
 * **Cards:** `agent_task` cards of Pi carry `cloud: false`: the model runs on this PC.
+
+## Coding-assistant cards and conversation record
+
+- Agent cards read **Installed** with the version when a CLI exists (not just "Not connected"). When Connect would
+  install an adapter, a short line names what it installs — the Claude Code bridge (about 254 MB) or the Codex bridge
+  (about 483 KB) — followed by the size; native CLIs (Kiro) and Pi with a usable local install say that Connect only
+  checks and downloads nothing, with no size line. A missing or zero size is never shown as "0 MB".
+- Tool results in the Live transcript and conversation record show a short readable list (model name + size) or a
+  summary; the raw JSON sits behind a framed **Raw data** expand button.
 
 ## What an agent still runs without asking
 

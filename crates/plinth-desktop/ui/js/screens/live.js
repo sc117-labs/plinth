@@ -407,7 +407,7 @@ function genericToolSummary(data) {
 }
 
 /** Readable summary plus the raw JSON behind its own framed expand button, for every tool result. */
-function toolResultHtml(name, value) {
+function toolResultHtml(name, value, key = '') {
   const parsed = parseToolResult(value);
   if (!parsed.raw && !parsed.structured) return '';
   const data = parsed.data;
@@ -423,8 +423,11 @@ function toolResultHtml(name, value) {
   } else {
     summary = `<p class="live-tool-summary">${esc(String(data ?? parsed.raw).slice(0, 240))}</p>`;
   }
-  const id = `live-raw-${++toolRawSeq}`;
-  const rawButton = parsed.raw ? `<button type="button" class="btn btn-outline sm live-raw-btn" data-action="live-raw" aria-expanded="false" aria-controls="${id}">${ico('chevron-down', true)}<span>${esc(t('live.tool_raw'))}</span></button><pre id="${id}" class="live-raw-body mono" hidden>${esc(parsed.raw)}</pre>` : '';
+  const id = key
+    ? `live-raw-${String(key).replace(/[^A-Za-z0-9_-]/g, '-')}`
+    : `live-raw-${++toolRawSeq}`;
+  const expanded = !!view?.rawOpen?.has(id);
+  const rawButton = parsed.raw ? `<button type="button" class="btn btn-outline sm live-raw-btn" data-action="live-raw" aria-expanded="${expanded ? 'true' : 'false'}" aria-controls="${esc(id)}">${ico('chevron-down', true)}<span>${esc(t(expanded ? 'live.tool_raw_hide' : 'live.tool_raw'))}</span></button><pre id="${esc(id)}" class="live-raw-body mono"${expanded ? '' : ' hidden'}>${esc(parsed.raw)}</pre>` : '';
   return `<div class="live-tool-result" data-tool="${esc(name || '')}">${summary}${rawButton}</div>`;
 }
 
@@ -437,7 +440,10 @@ function entryHtml(x) {
   const chip = label ? `<span class="chip sm">${esc(label)}</span> ` : '';
   if (x.kind === 'tool') {
     const parsed = parseToolResult(x.text);
-    if (parsed.structured || /^\s*[[{]/.test(x.text || '')) return `<div class="live-history-row live-history-tool">${chip}${toolResultHtml(x.tool, x.text)}</div>`;
+    if (parsed.structured || /^\s*[[{]/.test(x.text || '')) {
+      const key = `entry-${view?.openConv || ''}-${x.at_ms || 0}-${x.tool || ''}-${x.kind}`;
+      return `<div class="live-history-row live-history-tool">${chip}${toolResultHtml(x.tool, x.text, key)}</div>`;
+    }
   }
   return `<p class="live-history-row${x.kind === 'user' ? ' is-user' : ''}">${chip}${esc(entryText(x))}</p>`;
 }
@@ -596,7 +602,7 @@ function toolStatusLabel(status) {
 
 function toolCardHtml(tool) {
   const args = tool.args == null ? '' : (typeof tool.args === 'string' ? tool.args : JSON.stringify(tool.args));
-  const result = tool.result == null ? '' : toolResultHtml(tool.name, tool.result);
+  const result = tool.result == null ? '' : toolResultHtml(tool.name, tool.result, `card-${tool.id}`);
   return `<article class="live-tool-card" data-tool-id="${esc(tool.id)}" data-status="${esc(tool.status)}">
     <header><span class="t-item">${esc(toolName(tool.name))}</span><span class="chip sm">${esc(toolStatusLabel(tool.status))}</span></header>
     ${args && args !== '{}' ? `<p class="t-meta">${esc(t('live.tool_args'))} <code class="mono">${esc(args.length > 400 ? args.slice(0, 400) + '…' : args)}</code></p>` : ''}
@@ -1140,6 +1146,11 @@ const ACTIONS = {
     b.setAttribute('aria-expanded', open ? 'true' : 'false');
     const label = b.querySelector('span');
     if (label) label.textContent = t(open ? 'live.tool_raw_hide' : 'live.tool_raw');
+    if (view) {
+      view.rawOpen ||= new Set();
+      if (open) view.rawOpen.add(body.id);
+      else view.rawOpen.delete(body.id);
+    }
   },
   'live-model-download': () => { void agentAction(() => session.downloadModel($('#live-model-tier', el())?.value || '')); },
   'live-model-cancel': (b) => { void agentAction(() => session.cancelModelDownload(b.dataset.id)); },
@@ -1304,7 +1315,7 @@ export async function render() {
     call.state.status = 'error';
     call.state.error = { detail: listenError };
   }
-  view = { paramsDirty: false, lvl: 0, raf: 0, lastVoiceAt: -Infinity, off: null, history: null, openConv: null, convEntries: null };
+  view = { paramsDirty: false, lvl: 0, raf: 0, lastVoiceAt: -Infinity, off: null, history: null, openConv: null, convEntries: null, rawOpen: new Set() };
   session.restoreFromStatus(status);
   drawShell(root, status);
   const offInfos = watchInfos(root);

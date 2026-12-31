@@ -933,11 +933,13 @@ test('conversation record shows a readable tool list and keeps raw JSON behind a
   const css = read('css/live.css');
   assert.match(screen, /function parseToolResult\(value\)/);
   assert.match(screen, /function modelListHtml\([\s\S]*?slice\(0, 5\)[\s\S]*?live\.tool_more/);
-  assert.match(screen, /function toolResultHtml\(name, value\)/);
-  assert.match(screen, /class="btn btn-outline sm live-raw-btn" data-action="live-raw" aria-expanded="false" aria-controls="\$\{id\}"/);
-  assert.match(screen, /<pre id="\$\{id\}" class="live-raw-body mono" hidden>/);
-  assert.match(screen, /if \(x\.kind === 'tool'\) \{[\s\S]*?toolResultHtml\(x\.tool, x\.text\)/);
-  assert.match(screen, /toolCardHtml[\s\S]*?toolResultHtml\(tool\.name, tool\.result\)/);
+  assert.match(screen, /function toolResultHtml\(name, value(?:, key = '')?\)/);
+  assert.match(screen, /class="btn btn-outline sm live-raw-btn" data-action="live-raw" aria-expanded="\$\{expanded \? 'true' : 'false'\}" aria-controls="\$\{esc\(id\)\}"/);
+  assert.match(screen, /<pre id="\$\{esc\(id\)\}" class="live-raw-body mono"\$\{expanded \? '' : ' hidden'\}>/);
+  assert.match(screen, /rawOpen: new Set\(\)/);
+  assert.match(screen, /view\.rawOpen\.add\(body\.id\)/);
+  assert.match(screen, /if \(x\.kind === 'tool'\) \{[\s\S]*?toolResultHtml\(x\.tool, x\.text, key\)/);
+  assert.match(screen, /toolCardHtml[\s\S]*?toolResultHtml\(tool\.name, tool\.result, `card-\$\{tool\.id\}`\)/);
   assert.match(screen, /'live-raw': \(b\) => \{[\s\S]*?body\.hidden = !open[\s\S]*?aria-expanded/);
   assert.match(css, /\.live-tool-list li \{[^}]*border:/);
   assert.match(css, /\.live-raw-body \{[^}]*border:/);

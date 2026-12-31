@@ -47,8 +47,9 @@ unchanged (single `llama-omni-server` child, same argv, env and health checks).
   `max_vram_mib` skips reading free VRAM and is recorded as `source=cli`; the budget is logged.
   Only GPU0 is used (`CUDA_VISIBLE_DEVICES=0` + `CUDA_DEVICE_ORDER=PCI_BUS_ID`), never GPU1 or
   other cards, so the card `nvidia-smi --id=0` measured is the card CUDA runs on.
-- PolyStrata starts first with `--serve --max-vram-mib <budget> --max-context 32768 --threads 8
-  --ram-experts-mib 4096` and `STRATA_HYBRID_PORT`. Readiness waits for `listening on` in its
+- PolyStrata starts first with `--serve --kv q8_0 --max-vram-mib <budget> --max-context 32768 --threads 8
+  --ram-experts-mib 4096` and `STRATA_HYBRID_PORT`. `q8_0` KV was measured at 10,714 B/token (256K context
+  kept recall and tool calls; p95 434 ms vs 428 ms for fp16). Readiness waits for `listening on` in its
   merged log (120 s), never by probing the single-client TCP port. Then llama-omni-server starts
   with `-ngl 0 -c 32768 -b 2048 -ub 512 -t 8 --seed 123`, `PLINTH_POLY=1`,
   `PLINTH_POLY_PORT` and the documented OMNI/LLAMA env defaults; health is polled (60 s), then
@@ -71,6 +72,15 @@ unchanged (single `llama-omni-server` child, same argv, env and health checks).
   capture closes at once on tray hide), then waits for both children while holding the engine slot.
 - The Live status and page show which engine is in use (hybrid or llama.cpp) and which model file is
   selected (`MiniCPM-o-5_5-FIT-Q4_K_S.gguf` / legacy `FIT-Q4-Min.gguf` vs official `Q4_K_M`); `live.started` carries `kind` and `model`.
+
+## Context sizing and model-tier hints
+
+- Auto context is sized from GPU VRAM only (system RAM is never counted; the KV cache lives in video memory) and is
+  capped by the measured q8_0 ceilings: 8 GB→32K, 12 GB→64K, 16 GB→128K, 24 GB and more→256K. Manual lengths stay
+  free: they only show a warning, never a refusal.
+- Model-tier hints come from the simulated five-tier benchmark (minimum / recommended VRAM): Q3_K_M 8/12 GB,
+  Q4_K_S 8/16 GB, Q4_K_M 10/16 GB, Q5_K_M 10/24 GB, Q6_K 12/24 GB. Low tiers on a small card also show that they
+  need about 16 GB of free system RAM. Hints only: every tier can still be downloaded.
 
 ## Engine launch
 
@@ -104,8 +114,20 @@ unchanged (single `llama-omni-server` child, same argv, env and health checks).
 
 CSP keeps the webview away from the engine socket. Rust owns the WebSocket and exposes only
 loopback IPC commands: `live_status`, `live_start`, `live_stop`, `live_append_audio`,
-`live_barge_in`, `live_confirm`, `live_set_paths`, `live_component_status` and
-`live_component_install`.
+`live_send_text`, `live_set_typing`, `live_barge_in`, `live_confirm`, `live_set_paths`,
+`live_component_status` and `live_component_install`.
+
+- **Typing mode:** when there is no microphone or permission is denied, the call starts in typing mode instead of
+  failing and shows why the mic is off. The text box (Enter or the framed Send button) also works while the mic is on.
+  In typing mode Rust sends the typed turn as a `standalone_event` ("用户用键盘输入：…") plus one silent 16 kHz unit,
+  then only on-demand units: bounded silent nudges when the model ignores a typed turn, continuation after `slot_eos`,
+  and one unit after a tool result. Idle silence sends no GPU work. Sending while the model speaks barges in first.
+  Replies are spoken and shown as subtitles, the typed text is recorded as the user, and camera/screen frames ride
+  the typed unit; typed "yes"/"好的" counts as the newest confirmation card's answer. The first-audio figure measures
+  from the typed send to the first reply audio.
+- **Conversation record:** tool results are rendered as short readable summaries (for model lists: up to five names and
+  sizes) with the full JSON behind a framed Raw data button, expandable in place; the record retains structured JSON up
+  to 64,000 characters.
 
 - Audio sent by the page is 16 kHz mono little-endian float32, one base64 unit per second
   (`live_append_audio`, optional JPEG/PNG frame in `omni` mode).
@@ -140,6 +162,7 @@ bounded strings, no control characters).
 
 - `cargo test -p plinth-desktop --lib real::live::tests` — fake `/backend` server tests (init
   before WS, session.init, audio events with missing padding, tool_result/standalone_event,
+  typing-mode event + silent unit + bounded nudges, q8 context ceilings and tier hints,
   strict args, single-card defaults, owned-process stop, barge-in expiry) plus hybrid tests with
   fake PolyStrata/omni processes (compiled from `tools/fake-live-hybrid-engine.rs` by `rustc`) covering
   budget formula, layout/model choice, startup order, readiness, failures, mutual kill, full
