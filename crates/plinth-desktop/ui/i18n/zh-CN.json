@@ -1172,7 +1172,7 @@
   "instances.api_title": "统一接口",
   "instances.busy": "正在处理 {alias}…",
   "instances.copy_cli": "复制命令",
-  "instances.empty_note": "只用一个模型时用工作台；多开用 plinth instance 添加",
+  "instances.empty_note": "只用一个模型时用工作台；多开点“新建模型设置”",
   "instances.empty_title": "还没有实例",
   "instances.err_no_build": "还没有选引擎版本，暂时不能启动",
   "instances.eyebrow": "同时运行多个模型",
@@ -4451,5 +4451,12 @@
   "short.msg.guard_stopped.why": "超过安全上限，已停下并清理；提高上限后重试",
   "short.msg.import_conflict_legacy.why": "库里同名条目和所选文件夹不一致；替换只改库里的条目，不动你的文件",
   "short.msg.chat_no_local_token.why": "对话没有发出；用当前 Windows 账户启动一次 Plinth 后重试",
-  "common.full_message": "完整说明"
+  "common.full_message": "完整说明",
+  "instances.new_setup": "新建模型设置",
+  "instances.setup_model": "模型",
+  "instances.setup_name": "名称",
+  "instances.setup_context": "上下文长度（可不填）",
+  "instances.setup_create": "创建",
+  "instances.setup_done": "已创建 {alias}，点“启动”即可使用",
+  "instances.setup_no_model": "先下载或导入一个模型"
 }

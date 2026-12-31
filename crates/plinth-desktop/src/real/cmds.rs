@@ -825,6 +825,26 @@ pub struct AliasReq {
     alias: String,
 }
 
+#[derive(Deserialize)]
+pub struct InstanceNewReq {
+    name: String,
+    /// A library model id, as the model library lists it.
+    model: String,
+    engine: String,
+    context: Option<u32>,
+}
+
+/// New model setup from the screen: pick a model and an engine, name it. Like `instance_create`, it never starts it.
+#[tauri::command]
+pub async fn instance_new(handle: AppHandle, app: A<'_>, req: InstanceNewReq) -> R<Value> {
+    let app = app.inner().clone();
+    let _write = app.begin_write()?;
+    let layer = instances::ensure(&app, &handle).await.map_err(|u| u.plain())?;
+    let out = instances::create_from_model(&layer, &req.name, &req.model, &req.engine, req.context).await.map_err(|u| u.plain())?;
+    app.log(&handle, "info", "instances", format!("Instance {} created", out["instance"]["alias"].as_str().unwrap_or("?")));
+    Ok(out)
+}
+
 /// Remove a stopped definition. Refused with `instance_running` while it runs: Plinth never stops an instance in
 /// order to delete it.
 #[tauri::command]

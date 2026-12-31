@@ -1172,7 +1172,7 @@
   "instances.api_title": "Unified API",
   "instances.busy": "Working on {alias}…",
   "instances.copy_cli": "Copy the command",
-  "instances.empty_note": "For one model use Studio; add more with plinth instance",
+  "instances.empty_note": "For one model use Studio; for more press New model setup",
   "instances.empty_title": "No instances yet",
   "instances.err_no_build": "No engine version is chosen yet, so this cannot start.",
   "instances.eyebrow": "Run models side by side",
@@ -4451,5 +4451,12 @@
   "short.msg.guard_stopped.why": "Over the safety limit, stopped and cleaned up. Raise the limit and try again",
   "short.msg.import_conflict_legacy.why": "The library entry does not match this folder. Replacing changes the entry only, not your files",
   "short.msg.chat_no_local_token.why": "Your message was not sent. Open Plinth once as this Windows user, then try again",
-  "common.full_message": "Full message"
+  "common.full_message": "Full message",
+  "instances.new_setup": "New model setup",
+  "instances.setup_model": "Model",
+  "instances.setup_name": "Name",
+  "instances.setup_context": "Context length (optional)",
+  "instances.setup_create": "Create",
+  "instances.setup_done": "Created {alias}. Press Start to use it",
+  "instances.setup_no_model": "Download or import a model first"
 }
