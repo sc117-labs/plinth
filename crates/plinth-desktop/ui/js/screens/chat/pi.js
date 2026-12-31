@@ -94,12 +94,14 @@ function workspaceHtml(c) {
   const defaultPath = !ws && base && c.cid != null ? joinPath(base, 'agent-workspaces', String(c.cid)) : '';
   const name = ws ? (ws.split(/[\\/]/).filter(Boolean).at(-1) || ws) : t('chats.pi_workspace_default_name');
   const shown = ws || defaultPath || t('chats.pi_workspace_default_hint');
+  // A path breaks after its separators, not in the middle of a folder name.
+  const shownHtml = esc(shown).replace(/([\\/])/g, '$1<wbr>');
   return `<div class="chat-pi-workspace" role="group" aria-label="${ta('chats.pi_workspace')}">
     <span class="chat-pi-ico" aria-hidden="true">${ico('folder')}</span>
     <div class="chat-pi-text">
       <b>${t('chats.pi_workspace')}</b>
       <span class="chat-pi-ws-name">${esc(name)}</span>
-      <code class="mono chat-pi-ws-path" title="${esc(shown)}" dir="auto">${esc(shown)}</code>
+      <code class="mono chat-pi-ws-path" title="${esc(shown)}" dir="auto">${shownHtml}</code>
       <div class="chips">
         <button type="button" class="btn btn-outline sm" data-action="pi-workspace-pick"${dis}>${t('chats.pi_workspace_choose')}</button>
         <button type="button" class="btn btn-ghost sm" data-action="pi-workspace-default"${dis || !ws ? ' disabled' : ''}>${t('chats.pi_workspace_use_default')}</button>
