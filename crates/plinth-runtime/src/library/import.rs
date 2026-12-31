@@ -381,6 +381,14 @@ impl Library {
             tx.discard();
             return Err(e);
         }
+        if let Err(e) = replacement_sync_tree(&staging, true)
+            .and_then(|()| replacement_sync_dir(&tx.dir))
+            .and_then(|()| replacement_sync_dir(parent))
+        {
+            cleanup_temp_cas(cas, &temp_manifest, &files);
+            tx.discard();
+            return Err(e);
+        }
         if let Err(e) = tx.update_state(ReplacementState::Staged) {
             cleanup_temp_cas(cas, &temp_manifest, &files);
             tx.discard();
@@ -409,6 +417,19 @@ impl Library {
             if let Err(rb) = rb {
                 tx.keep_for_recovery();
                 return Err(Error::Internal(format!("{e}; the old model's backup could not be restored ({rb}); backup kept at {}", backup_dir.display())));
+            }
+            tx.discard();
+            return Err(e);
+        }
+        if let Err(e) = replacement_sync_tree(&backup_dir, false)
+            .and_then(|()| replacement_sync_tree(model_dir, false))
+            .and_then(|()| replacement_sync_dir(&tx.dir))
+        {
+            let rb = backup.restore(model_dir);
+            cleanup_temp_cas(cas, &temp_manifest, &files);
+            if let Err(rb) = rb {
+                tx.keep_for_recovery();
+                return Err(Error::Internal(format!("{e}; the old model could not be restored cleanly ({rb}); backup kept at {}", backup_dir.display())));
             }
             tx.discard();
             return Err(e);
@@ -442,6 +463,17 @@ impl Library {
         // Files were moved out of the stage; remove the empty nested folders it leaves, keeping any
         // non-empty content a person may have placed inside.
         let _ = cleanup_empty_tree(&staging);
+        if let Err(e) = replacement_sync_tree(model_dir, false).and_then(|()| replacement_sync_dir(&tx.dir)) {
+            let rb = published.rollback(model_dir)
+                .and_then(|()| backup.restore(model_dir));
+            cleanup_temp_cas(cas, &temp_manifest, &files);
+            if let Err(rb) = rb {
+                tx.keep_for_recovery();
+                return Err(Error::Internal(format!("{e}; the old model could not be restored cleanly ({rb}); backup kept at {}", backup_dir.display())));
+            }
+            tx.discard();
+            return Err(e);
+        }
         if let Err(e) = tx.update_state(ReplacementState::Committing) {
             let rb = published.rollback(model_dir)
                 .and_then(|()| backup.restore(model_dir));
@@ -501,6 +533,21 @@ impl Library {
                 return Err(Error::Internal(format!("{e}; the old model could not be restored cleanly ({rb}); backup kept at {}", backup_dir.display())));
             }
             tx.discard();
+            return Err(e);
+        }
+        if let Err(e) = (|| -> Result<()> {
+            for hash in &new_hashes {
+                let blob = cas.blob_path(hash)?;
+                if let Some(parent) = blob.parent() {
+                    if parent.exists() {
+                        replacement_sync_dir(parent)?;
+                    }
+                }
+            }
+            replacement_sync_dir(&cas.root())?;
+            replacement_sync_dir(&tx.dir)
+        })() {
+            tx.keep_for_recovery();
             return Err(e);
         }
         tx.journal.state = ReplacementState::Committed;
@@ -952,6 +999,13 @@ impl ReplacementTx {
             tx.discard();
             return Err(e);
         }
+        if let Err(e) = replacement_sync_dir(parent)
+            .and_then(|()| replacement_sync_dir(&tx.dir))
+            .and_then(|()| replacement_sync_dir(&tx.stage))
+        {
+            tx.discard();
+            return Err(e);
+        }
         Ok(tx)
     }
 
@@ -966,8 +1020,8 @@ impl ReplacementTx {
 
     /// Remove a transaction whose stage/backup operations were rolled back or discarded in-process.
     fn discard(mut self) {
-        remove_replacement_plain_tree(&self.stage);
-        remove_replacement_plain_tree(&self.backup);
+        let _ = remove_replacement_tree_safe(&self.stage);
+        let _ = cleanup_empty_tree(&self.backup);
         let _ = fs::remove_file(&self.journal_path);
         let _ = cleanup_empty_tree(&self.dir);
         self.lock.take();
@@ -986,30 +1040,270 @@ impl ReplacementTx {
         if !self.journal.old_hashes.is_empty() {
             let _ = cas.delete_unreferenced(self.journal.old_hashes.iter().map(String::as_str));
         }
-        remove_replacement_plain_tree(&self.backup);
-        // The published files have already left the stage; only empty nested folders remain.
-        // Remove those without deleting unexpected non-empty user content.
-        let _ = cleanup_empty_tree(&self.stage);
-        let _ = fs::remove_file(&self.journal_path);
-        let _ = cleanup_empty_tree(&self.dir);
+        let backup_clean = cleanup_replacement_backup_committed(&self.journal, &self.backup).is_ok();
+        if backup_clean {
+            // The published files have already left the stage; only empty nested folders remain.
+            // Remove those without deleting unexpected non-empty user content.
+            let _ = cleanup_empty_tree(&self.stage);
+            let _ = fs::remove_file(&self.journal_path);
+            let _ = cleanup_empty_tree(&self.dir);
+        }
         self.lock.take();
-        let _ = fs::remove_file(&self.lock_path);
+        if backup_clean {
+            let _ = fs::remove_file(&self.lock_path);
+        }
     }
 }
 
 fn write_replacement_journal(path: &Path, journal: &ReplacementJournal) -> Result<()> {
     let data = serde_json::to_vec_pretty(journal).map_err(|source| Error::Json { path: path.to_path_buf(), source })?;
-    crate::settings::atomic_write_bytes(path, &data).at(path)
+    crate::settings::atomic_write_bytes(path, &data).at(path)?;
+    if let Some(parent) = path.parent() {
+        replacement_sync_dir(parent)?;
+    }
+    Ok(())
 }
 
 fn replacement_plain_dir(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir() && !crate::path_safe::metadata_is_link(&meta))
 }
 
-fn remove_replacement_plain_tree(path: &Path) {
-    if replacement_plain_dir(path) {
-        let _ = fs::remove_dir_all(path);
+#[cfg(unix)]
+fn replacement_sync_dir(path: &Path) -> Result<()> {
+    let file = fs::File::open(path).at(path)?;
+    file.sync_all().at(path)?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn replacement_sync_dir(path: &Path) -> Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FlushFileBuffers, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        OPEN_EXISTING,
+    };
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            GENERIC_WRITE,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(Error::io(path, std::io::Error::last_os_error()));
     }
+    let flushed = unsafe { FlushFileBuffers(handle) };
+    let error = (flushed == 0).then(|| std::io::Error::last_os_error());
+    unsafe { CloseHandle(handle) };
+    if let Some(error) = error {
+        return Err(Error::io(path, error));
+    }
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+fn replacement_sync_dir(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
+fn replacement_sync_file(path: &Path) -> Result<()> {
+    let file = match fs::OpenOptions::new().read(true).write(true).open(path) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            // A read-only hardlink (for example a read-only source file) cannot be opened for
+            // write; its bytes already existed before the import and directory flushing still
+            // protects the new directory entry.
+            return Ok(());
+        }
+        Err(e) => return Err(Error::io(path, e)),
+    };
+    file.sync_all().at(path)?;
+    Ok(())
+}
+
+fn replacement_sync_tree(root: &Path, sync_files: bool) -> Result<()> {
+    if !replacement_plain_dir(root) {
+        if fs::symlink_metadata(root).is_ok() {
+            return Err(Error::Internal(format!("replacement recovery refuses non-plain folder {}", root.display())));
+        }
+        return Ok(());
+    }
+    fn walk(dir: &Path, dirs: &mut Vec<PathBuf>, sync_files: bool) -> Result<()> {
+        dirs.push(dir.to_path_buf());
+        let entries = fs::read_dir(dir).at(dir)?;
+        for entry in entries {
+            let entry = entry.map_err(|e| Error::io(dir, e))?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).at(&path)?;
+            if crate::path_safe::metadata_is_link(&meta) {
+                continue;
+            }
+            if meta.is_dir() {
+                walk(&path, dirs, sync_files)?;
+            } else if meta.is_file() && sync_files {
+                replacement_sync_file(&path)?;
+            }
+        }
+        Ok(())
+    }
+    let mut dirs = Vec::new();
+    walk(root, &mut dirs, sync_files)?;
+    for dir in dirs.iter().rev() {
+        replacement_sync_dir(dir)?;
+    }
+    Ok(())
+}
+
+/// Resolve a journal path below a plain root, checking every existing ancestor component for a
+/// link/junction before returning it. Missing parents may be created only when requested, one
+/// plain directory at a time.
+fn replacement_safe_path(root: &Path, rel: &str, create_parents: bool) -> Result<PathBuf> {
+    let target = inside(root, rel).ok_or_else(|| Error::Internal(format!("unsafe replacement path {rel:?}")))?;
+    match fs::symlink_metadata(root) {
+        Ok(meta) => {
+            if crate::path_safe::metadata_is_link(&meta) || !meta.is_dir() {
+                return Err(Error::Internal(format!("replacement recovery refuses non-folder root {}", root.display())));
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if !create_parents {
+                return Ok(target);
+            }
+            if let Some(parent) = root.parent() {
+                fs::create_dir_all(parent).at(parent)?;
+            }
+            match fs::create_dir(root) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let meta = fs::symlink_metadata(root).at(root)?;
+                    if crate::path_safe::metadata_is_link(&meta) || !meta.is_dir() {
+                        return Err(Error::Internal(format!("replacement recovery refuses non-folder root {}", root.display())));
+                    }
+                }
+                Err(e) => return Err(Error::io(root, e)),
+            }
+        }
+        Err(e) => return Err(Error::io(root, e)),
+    }
+    let rel_path = target
+        .strip_prefix(root)
+        .map_err(|_| Error::Internal(format!("unsafe replacement path {rel:?}")))?;
+    let mut cur = root.to_path_buf();
+    let components: Vec<_> = rel_path.components().collect();
+    for (i, component) in components.iter().enumerate() {
+        let std::path::Component::Normal(name) = component else {
+            return Err(Error::Internal(format!("unsafe replacement path {rel:?}")));
+        };
+        cur.push(name);
+        let last = i + 1 == components.len();
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if crate::path_safe::metadata_is_link(&meta) {
+                    return Err(Error::Internal(format!("replacement recovery refuses link/junction at {}", cur.display())));
+                }
+                if !last && !meta.is_dir() {
+                    return Err(Error::Internal(format!("replacement recovery refuses non-folder ancestor {}", cur.display())));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if last || !create_parents {
+                    return Ok(target);
+                }
+                match fs::create_dir(&cur) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        let meta = fs::symlink_metadata(&cur).at(&cur)?;
+                        if crate::path_safe::metadata_is_link(&meta) || !meta.is_dir() {
+                            return Err(Error::Internal(format!("replacement recovery refuses non-folder ancestor {}", cur.display())));
+                        }
+                    }
+                    Err(e) => return Err(Error::io(&cur, e)),
+                }
+            }
+            Err(e) => return Err(Error::io(&cur, e)),
+        }
+    }
+    Ok(target)
+}
+
+/// Remove plain files and directories under root without following links/junctions; leaves any
+/// link/special entry and its parent directories in place. Returns true when root was removed.
+fn remove_replacement_tree_safe(root: &Path) -> Result<bool> {
+    let meta = match fs::symlink_metadata(root) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(true),
+        Err(e) => return Err(Error::io(root, e)),
+    };
+    if crate::path_safe::metadata_is_link(&meta) || !meta.is_dir() {
+        return Ok(false);
+    }
+    let mut all_gone = true;
+    for entry in fs::read_dir(root).at(root)? {
+        let entry = entry.map_err(|e| Error::io(root, e))?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).at(&path)?;
+        if meta.is_dir() && !crate::path_safe::metadata_is_link(&meta) {
+            if !remove_replacement_tree_safe(&path)? {
+                all_gone = false;
+            }
+        } else if meta.is_file() && !crate::path_safe::metadata_is_link(&meta) {
+            fs::remove_file(&path).at(&path)?;
+        } else {
+            all_gone = false;
+        }
+    }
+    if all_gone {
+        fs::remove_dir(root).at(root)?;
+        Ok(true)
+    } else {
+        Ok(false)
+    }
+}
+
+/// After a committed replacement, remove only old model backup files whose identity matches the
+/// journal; unrecognized files a person placed in the backup stay in place.
+fn cleanup_replacement_backup_committed(journal: &ReplacementJournal, backup: &Path) -> Result<()> {
+    if !replacement_plain_dir(backup) {
+        if fs::symlink_metadata(backup).is_ok() {
+            return Ok(());
+        }
+        return Ok(());
+    }
+    let old_map: BTreeMap<String, &ReplacementFile> = journal.old_files.iter().map(|f| (normalize_rel(&f.path), f)).collect();
+    fn walk(dir: &Path, backup: &Path, old_map: &BTreeMap<String, &ReplacementFile>) -> Result<()> {
+        for entry in fs::read_dir(dir).at(dir)? {
+            let entry = entry.map_err(|e| Error::io(dir, e))?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).at(&path)?;
+            if crate::path_safe::metadata_is_link(&meta) {
+                continue;
+            }
+            if meta.is_dir() {
+                walk(&path, backup, old_map)?;
+            } else if meta.is_file() {
+                let rel = path.strip_prefix(backup).map(rel_to_string).unwrap_or_default();
+                if rel.is_empty() {
+                    continue;
+                }
+                if let Some(old) = old_map.get(&normalize_rel(&rel)) {
+                    if replacement_file_matches(&path, old) {
+                        fs::remove_file(&path).at(&path)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+    walk(backup, backup, &old_map)?;
+    cleanup_empty_tree(backup);
+    Ok(())
 }
 
 /// Remove empty directories under `root` bottom-up and `root` itself if it becomes empty.
@@ -1196,20 +1490,18 @@ fn replacement_new_identity_ok(cas: &Cas, journal: &ReplacementJournal, model_di
     let Some(expected_manifest) = &journal.new_manifest_sha256 else {
         return Err(Error::Internal("replacement journal has no new manifest identity".into()));
     };
-    let manifest_path = model_dir.join(MANIFEST_FILE);
+    let manifest_path = replacement_safe_path(model_dir, MANIFEST_FILE, false)?;
     if !replacement_manifest_bytes_match(&manifest_path, expected_manifest) {
         return Err(Error::Internal(format!("{} does not match the replacement's new manifest identity", manifest_path.display())));
     }
     if let Some(expected_sidecar) = &journal.new_sidecar_sha256 {
-        let sidecar_path = model_dir.join(IMPORT_SIDECAR);
+        let sidecar_path = replacement_safe_path(model_dir, IMPORT_SIDECAR, false)?;
         if !replacement_manifest_bytes_match(&sidecar_path, expected_sidecar) {
             return Err(Error::Internal(format!("{} does not match the replacement's new sidecar identity", sidecar_path.display())));
         }
     }
     for file in &journal.new_files {
-        let Some(path) = inside(model_dir, &file.path) else {
-            return Err(Error::Internal(format!("unsafe replacement file path {:?}", file.path)));
-        };
+        let path = replacement_safe_path(model_dir, &file.path, false)?;
         if !replacement_file_matches(&path, file) {
             return Err(Error::Internal(format!("{} does not match the replacement's new model identity", path.display())));
         }
@@ -1228,8 +1520,10 @@ fn replacement_new_identity_ok(cas: &Cas, journal: &ReplacementJournal, model_di
 fn replacement_rollback_files(journal: &ReplacementJournal, tx_dir: &Path, model_dir: &Path) -> Result<()> {
     let backup_dir = tx_dir.join(REPLACE_BACKUP_NAME);
     if let Some(sha) = &journal.old_manifest_sha256 {
-        let in_backup = replacement_manifest_bytes_match(&backup_dir.join(MANIFEST_FILE), sha);
-        let in_model = replacement_manifest_bytes_match(&model_dir.join(MANIFEST_FILE), sha);
+        let backup_manifest = replacement_safe_path(&backup_dir, MANIFEST_FILE, false)?;
+        let model_manifest = replacement_safe_path(model_dir, MANIFEST_FILE, false)?;
+        let in_backup = replacement_manifest_bytes_match(&backup_manifest, sha);
+        let in_model = replacement_manifest_bytes_match(&model_manifest, sha);
         if !in_backup && !in_model {
             return Err(Error::Internal(format!(
                 "replacement recovery cannot verify the old manifest identity (sha256 {sha}); keeping {} for inspection",
@@ -1238,8 +1532,10 @@ fn replacement_rollback_files(journal: &ReplacementJournal, tx_dir: &Path, model
         }
     }
     if let Some(sha) = &journal.old_sidecar_sha256 {
-        let in_backup = replacement_manifest_bytes_match(&backup_dir.join(IMPORT_SIDECAR), sha);
-        let in_model = replacement_manifest_bytes_match(&model_dir.join(IMPORT_SIDECAR), sha);
+        let backup_sidecar = replacement_safe_path(&backup_dir, IMPORT_SIDECAR, false)?;
+        let model_sidecar = replacement_safe_path(model_dir, IMPORT_SIDECAR, false)?;
+        let in_backup = replacement_manifest_bytes_match(&backup_sidecar, sha);
+        let in_model = replacement_manifest_bytes_match(&model_sidecar, sha);
         if !in_backup && !in_model {
             return Err(Error::Internal(format!(
                 "replacement recovery cannot verify the old sidecar identity (sha256 {sha}); keeping {} for inspection",
@@ -1254,9 +1550,7 @@ fn replacement_rollback_files(journal: &ReplacementJournal, tx_dir: &Path, model
     // in the model folder untouched: a crash during backup can happen before an old file was moved.
     let mut removed = Vec::new();
     for file in &journal.new_files {
-        let Some(dest) = inside(model_dir, &file.path) else {
-            return Err(Error::Internal(format!("unsafe replacement new path {:?}", file.path)));
-        };
+        let dest = replacement_safe_path(model_dir, &file.path, false)?;
         let meta = match fs::symlink_metadata(&dest) {
             Ok(meta) => meta,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -1285,12 +1579,8 @@ fn replacement_rollback_files(journal: &ReplacementJournal, tx_dir: &Path, model
 
     // Restore every old Plinth-owned file from the backup (or prove it never left the model folder).
     for file in &journal.old_files {
-        let Some(dest) = inside(model_dir, &file.path) else {
-            return Err(Error::Internal(format!("unsafe replacement old path {:?}", file.path)));
-        };
-        let Some(backup) = inside(&backup_dir, &file.path) else {
-            return Err(Error::Internal(format!("unsafe replacement backup path {:?}", file.path)));
-        };
+        let dest = replacement_safe_path(model_dir, &file.path, true)?;
+        let backup = replacement_safe_path(&backup_dir, &file.path, false)?;
         let backup_exists = match fs::symlink_metadata(&backup) {
             Ok(meta) => {
                 if crate::path_safe::metadata_is_link(&meta) || !meta.is_file() {
@@ -1332,9 +1622,7 @@ fn replacement_rollback_files(journal: &ReplacementJournal, tx_dir: &Path, model
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
                 Err(e) => return Err(Error::io(&dest, e)),
             }
-            if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent).at(parent)?;
-            }
+            let dest = replacement_safe_path(model_dir, &file.path, true)?;
             fs::rename(&backup, &dest).at(&dest)?;
         } else if !replacement_file_matches(&dest, file) {
             return Err(Error::Internal(format!(
@@ -1346,21 +1634,19 @@ fn replacement_rollback_files(journal: &ReplacementJournal, tx_dir: &Path, model
     }
 
     if let Some(sha) = &journal.old_manifest_sha256 {
-        let path = model_dir.join(MANIFEST_FILE);
+        let path = replacement_safe_path(model_dir, MANIFEST_FILE, false)?;
         if !replacement_manifest_bytes_match(&path, sha) {
             return Err(Error::Internal(format!("restored old manifest {} does not match its recorded identity", path.display())));
         }
     }
     if let Some(sha) = &journal.old_sidecar_sha256 {
-        let path = model_dir.join(IMPORT_SIDECAR);
+        let path = replacement_safe_path(model_dir, IMPORT_SIDECAR, false)?;
         if !replacement_manifest_bytes_match(&path, sha) {
             return Err(Error::Internal(format!("restored old sidecar {} does not match its recorded identity", path.display())));
         }
     }
     for file in &journal.old_files {
-        let Some(dest) = inside(model_dir, &file.path) else {
-            return Err(Error::Internal(format!("unsafe replacement old path {:?}", file.path)));
-        };
+        let dest = replacement_safe_path(model_dir, &file.path, false)?;
         if !replacement_file_matches(&dest, file) {
             return Err(Error::Internal(format!("restored old model file {} does not match its recorded identity", dest.display())));
         }
@@ -1410,7 +1696,7 @@ fn replacement_rollback_cas(cas: &mut Cas, journal: &ReplacementJournal) -> Resu
     Ok(())
 }
 
-fn replacement_complete_commit(cas: &mut Cas, journal: &mut ReplacementJournal, tx_dir: &Path) -> Result<()> {
+fn replacement_complete_commit(cas: &mut Cas, journal: &mut ReplacementJournal, model_dir: &Path, tx_dir: &Path) -> Result<()> {
     for id in &journal.old_ref_ids {
         cas.remove_manifest(id)?;
     }
@@ -1418,6 +1704,18 @@ fn replacement_complete_commit(cas: &mut Cas, journal: &mut ReplacementJournal, 
         cas.add_refs(&journal.manifest_id, journal.new_hashes.iter().map(String::as_str))?;
     }
     cas.remove_manifest(&journal.temp_manifest)?;
+    for hash in &journal.new_hashes {
+        if let Ok(blob) = cas.blob_path(hash) {
+            if let Some(parent) = blob.parent() {
+                if parent.exists() {
+                    replacement_sync_dir(parent)?;
+                }
+            }
+        }
+    }
+    replacement_sync_dir(&cas.root())?;
+    replacement_sync_tree(model_dir, false)?;
+    replacement_sync_dir(tx_dir)?;
     journal.state = ReplacementState::Committed;
     write_replacement_journal(&tx_dir.join(REPLACE_JOURNAL_FILE), journal)
 }
@@ -1427,9 +1725,7 @@ fn replacement_cleanup_committed(cas: &mut Cas, journal: &ReplacementJournal, tx
         let _ = cas.delete_unreferenced(journal.old_hashes.iter().map(String::as_str));
     }
     let backup = tx_dir.join(REPLACE_BACKUP_NAME);
-    if replacement_plain_dir(&backup) {
-        fs::remove_dir_all(&backup).at(&backup)?;
-    }
+    cleanup_replacement_backup_committed(journal, &backup)?;
     let stage = tx_dir.join(REPLACE_STAGE_NAME);
     if replacement_plain_dir(&stage) {
         // Normally only empty nested folders are left; preserve any unexpected non-empty content.
@@ -1443,7 +1739,7 @@ fn replacement_cleanup_committed(cas: &mut Cas, journal: &ReplacementJournal, tx
 fn replacement_cleanup_rolled_back(tx_dir: &Path) -> Result<()> {
     let stage = tx_dir.join(REPLACE_STAGE_NAME);
     if replacement_plain_dir(&stage) {
-        fs::remove_dir_all(&stage).at(&stage)?;
+        let _ = remove_replacement_tree_safe(&stage)?;
     }
     let backup = tx_dir.join(REPLACE_BACKUP_NAME);
     if replacement_plain_dir(&backup) && !cleanup_empty_tree(&backup) && fs::symlink_metadata(&backup).is_ok() {
@@ -1571,7 +1867,7 @@ fn recover_replacement_tx_locked(root: &Path, tx_dir: &Path, cas: &mut Cas) -> R
             } else {
                 replacement_rollback_cas(cas, &journal)?;
                 if replacement_plain_dir(&stage) {
-                    fs::remove_dir_all(&stage).at(&stage)?;
+                    let _ = remove_replacement_tree_safe(&stage)?;
                 }
                 if replacement_plain_dir(&backup) {
                     cleanup_empty_tree(&backup);
@@ -1587,9 +1883,9 @@ fn recover_replacement_tx_locked(root: &Path, tx_dir: &Path, cas: &mut Cas) -> R
         }
         ReplacementState::Committing | ReplacementState::Committed => match replacement_new_identity_ok(cas, &journal, &model_dir) {
             Ok(()) => {
-                if journal.state == ReplacementState::Committing {
-                    replacement_complete_commit(cas, &mut journal, tx_dir)?;
-                }
+                // Replay the final CAS reference mapping even for a Committed journal: a power loss
+                // may have kept the journal while the last CAS index save/rename was not durable.
+                replacement_complete_commit(cas, &mut journal, &model_dir, tx_dir)?;
                 replacement_cleanup_committed(cas, &journal, tx_dir)?;
             }
             Err(new_error) => {
@@ -1695,7 +1991,7 @@ fn replacement_journal_lock_paths(
     let mut paths = Vec::new();
     for file in journal.old_files.iter().chain(journal.new_files.iter()) {
         for base in [model_dir, &backup, &stage] {
-            if let Some(path) = inside(base, &file.path) {
+            if let Ok(path) = replacement_safe_path(base, &file.path, false) {
                 paths.push(path);
             }
         }
@@ -1736,7 +2032,7 @@ fn legacy_recovery_lock_paths(
     let mut paths = Vec::new();
     for rel in rels {
         for base in [model_dir, backup, staging] {
-            if let Some(path) = inside(base, &rel) {
+            if let Ok(path) = replacement_safe_path(base, &rel, false) {
                 paths.push(path);
             }
         }
@@ -1777,6 +2073,86 @@ fn acquire_replacement_recovery_locks(paths: Vec<PathBuf>) -> Result<Option<Vec<
         }
     }
     Ok(Some(locks))
+}
+
+/// Remove recognized old files from a legacy backup after a committed replacement, first moving
+/// the backup out of the backup prefix so preserved unknown user content is never retried as a
+/// recovery backup on a later open.
+fn cleanup_legacy_backup_committed(
+    backup: &Path,
+    repo_dir: &Path,
+    token: &str,
+    old_manifest: Option<&Variant>,
+    old_manifest_bytes: Option<&[u8]>,
+) -> Result<()> {
+    if !replacement_plain_dir(backup) {
+        return Ok(());
+    }
+    let mut kept = None;
+    for attempt in 0..1024u32 {
+        let candidate = if attempt == 0 {
+            repo_dir.join(format!(".plinth-import-kept-{}", token))
+        } else {
+            repo_dir.join(format!(".plinth-import-kept-{}-{}", token, attempt))
+        };
+        match fs::symlink_metadata(&candidate) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                fs::rename(backup, &candidate).at(&candidate)?;
+                kept = Some(candidate);
+                break;
+            }
+            Ok(_) => continue,
+            Err(e) => return Err(Error::io(&candidate, e)),
+        }
+    }
+    let Some(kept) = kept else {
+        return Err(Error::Internal(format!("cannot choose a preservation name for legacy backup {}", backup.display())));
+    };
+    let old_map = old_manifest.map(legacy_old_files_set).unwrap_or_default();
+    let old_sha = old_manifest_bytes.map(sha256_bytes);
+    let has_old_manifest = old_manifest.is_some();
+    fn walk(dir: &Path, kept: &Path, old_map: &BTreeMap<String, (u64, String)>, old_sha: Option<&str>, has_old_manifest: bool) -> Result<()> {
+        for entry in fs::read_dir(dir).at(dir)? {
+            let entry = entry.map_err(|e| Error::io(dir, e))?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path).at(&path)?;
+            if crate::path_safe::metadata_is_link(&meta) {
+                continue;
+            }
+            if meta.is_dir() {
+                walk(&path, kept, old_map, old_sha, has_old_manifest)?;
+                continue;
+            }
+            if !meta.is_file() {
+                continue;
+            }
+            let rel = path.strip_prefix(kept).map(rel_to_string).unwrap_or_default();
+            if rel.is_empty() {
+                continue;
+            }
+            let norm = normalize_rel(&rel);
+            let recognized = if rel == MANIFEST_FILE {
+                old_sha.is_some_and(|sha| fs::read(&path).ok().is_some_and(|bytes| sha256_bytes(&bytes) == sha))
+            } else if rel == IMPORT_SIDECAR {
+                serde_json::from_slice::<ImportSidecar>(&fs::read(&path).at(&path)?).is_ok_and(|side| side.schema == 1)
+            } else if let Some((size, _)) = old_map.get(&norm) {
+                meta.len() == *size
+            } else {
+                has_old_manifest
+                    && matches!(
+                        rel.as_str(),
+                        "plinth.model.json" | "plinth.model.json.lock" | "plinth.model.json.tmp"
+                    )
+            };
+            if recognized {
+                fs::remove_file(&path).at(&path)?;
+            }
+        }
+        Ok(())
+    }
+    walk(&kept, &kept, &old_map, old_sha.as_deref(), has_old_manifest)?;
+    cleanup_empty_tree(&kept);
+    Ok(())
 }
 
 fn legacy_old_files_set(manifest: &Variant) -> BTreeMap<String, (u64, String)> {
@@ -1911,7 +2287,8 @@ fn recover_legacy_backup(lib: &Library, root: &Path, repo_dir: &Path, backup: &P
             .iter()
             .filter(|f| !new_referenced.contains(&normalize_rel(&f.path)))
             .all(|f| {
-                inside(&model_dir, &f.path)
+                replacement_safe_path(&model_dir, &f.path, false)
+                    .ok()
                     .is_some_and(|path| crate::path_safe::is_plain_file(&path) && fs::metadata(&path).ok().is_some_and(|m| m.len() == f.size))
             })
     });
@@ -1940,9 +2317,13 @@ fn recover_legacy_backup(lib: &Library, root: &Path, repo_dir: &Path, backup: &P
         if !cleanup.is_empty() {
             let _ = cas.delete_unreferenced(cleanup.iter().map(String::as_str));
         }
-        if replacement_plain_dir(backup) {
-            fs::remove_dir_all(backup).at(backup)?;
-        }
+        cleanup_legacy_backup_committed(
+            backup,
+            repo_dir,
+            token,
+            old_manifest.as_ref(),
+            old_manifest_bytes.as_deref(),
+        )?;
         cleanup_legacy_staging(&staging, new_manifest.as_ref())?;
         return Ok(true);
     }
@@ -2017,7 +2398,10 @@ fn recover_legacy_backup(lib: &Library, root: &Path, repo_dir: &Path, backup: &P
     if let Some(new) = new_manifest.as_ref() {
         let mut removed = Vec::new();
         for file in &new.files {
-            let Some(dest) = inside(&model_dir, &file.path) else { continue };
+            let dest = match replacement_safe_path(&model_dir, &file.path, false) {
+                Ok(path) => path,
+                Err(_) => return Err(Error::Internal(format!("legacy recovery refuses unsafe path {:?}", file.path))),
+            };
             let meta = match fs::symlink_metadata(&dest) {
                 Ok(meta) => meta,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
@@ -2090,9 +2474,7 @@ fn recover_legacy_backup(lib: &Library, root: &Path, repo_dir: &Path, backup: &P
         }
     }
     for (rel, backup_path) in &backup_rels {
-        let Some(dest) = inside(&model_dir, rel) else {
-            return Err(Error::Internal(format!("unsafe legacy backup path {rel:?}")));
-        };
+        let dest = replacement_safe_path(&model_dir, rel, true)?;
         match fs::symlink_metadata(&dest) {
             Ok(meta) => {
                 if crate::path_safe::metadata_is_link(&meta) || !meta.is_file() {
@@ -7101,7 +7483,12 @@ mod replacement_recovery_tests {
             .unwrap()
             .flatten()
             .map(|e| e.path())
-            .find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(".plinth-import-tx-")))
+            .find(|p| {
+                p.is_dir() && p.file_name().is_some_and(|n| {
+                    let name = n.to_string_lossy();
+                    name.starts_with(".plinth-import-tx-") && !name.ends_with(".lock")
+                })
+            })
             .expect("transaction directory");
         let backup_file = tx_dir.join("backup").join("old-Q4_K_M.gguf");
         assert!(backup_file.is_file());
@@ -7115,7 +7502,9 @@ mod replacement_recovery_tests {
         let err = Library::open(&root).expect_err("recovery must refuse an old backup file with another identity");
         assert!(err.to_string().contains("old model identity"), "{err}");
         assert!(backup_file.is_file(), "the backup is kept for inspection instead of being deleted");
-        assert!(repo.read_dir().unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with(".plinth-import-tx-")));
+        assert!(repo.read_dir().unwrap().flatten().any(|e| {
+            e.path().is_dir() && e.file_name().to_string_lossy().starts_with(".plinth-import-tx-")
+        }));
     }
 
     #[test]
@@ -7134,7 +7523,12 @@ mod replacement_recovery_tests {
             .unwrap()
             .flatten()
             .map(|e| e.path())
-            .find(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(".plinth-import-tx-")))
+            .find(|p| {
+                p.is_dir() && p.file_name().is_some_and(|n| {
+                    let name = n.to_string_lossy();
+                    name.starts_with(".plinth-import-tx-") && !name.ends_with(".lock")
+                })
+            })
             .expect("transaction directory");
         let journal: ReplacementJournal = serde_json::from_slice(&fs::read(tx_dir.join(REPLACE_JOURNAL_FILE)).unwrap()).unwrap();
         let published = journal
@@ -7172,7 +7566,7 @@ mod replacement_recovery_tests {
         let held = settings_lock::FolderSettingsLock::acquire_existing(&model).expect("hold the model settings lock");
         let deferred = Library::open(&root).unwrap();
         assert!(fs::read_dir(&repo).unwrap().flatten().any(|e| {
-            e.file_name().to_string_lossy().starts_with(".plinth-import-tx-")
+            e.path().is_dir() && e.file_name().to_string_lossy().starts_with(".plinth-import-tx-")
         }), "recovery defers instead of racing model settings saves");
         drop(deferred);
         drop(held);
@@ -7181,6 +7575,151 @@ mod replacement_recovery_tests {
         assert!(hidden_leftovers(&repo).is_empty(), "leftovers {:?}", hidden_leftovers(&repo));
         let plan = recovered.model_removal("local/Model@imported", false).unwrap();
         assert!(plan.library_files.iter().any(|f| f.path.ends_with("old-Q4_K_M.gguf")));
+    }
+
+    #[test]
+    fn committed_recovery_repairs_final_cas_references_before_cleanup() {
+        crate::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let (lib, root, new_src, first) = old_new_fixture(d.path(), true);
+        let repo = first.model_dir.parent().unwrap().to_path_buf();
+        simulate_replacement_crash_at(ReplacementCrashPoint::Committed);
+        crash(|| lib.import_folder_replacing(&new_src, &NullSink));
+        drop(lib);
+
+        // Simulate a lost last CAS index rename: the journal is Committed, but the index still has
+        // the old reference under local/Model and none of the new blob references.
+        let old_hash = sha256_bytes(b"old model bytes");
+        {
+            let mut cas = Cas::open(root.join("store")).unwrap();
+            for hash in new_source_hashes() {
+                cas.remove_refs("local/Model", [hash.as_str()]).unwrap();
+            }
+            cas.add_refs("local/Model", [old_hash.as_str()]).unwrap();
+        }
+        let reopened = Library::open(&root).unwrap();
+        assert!(hidden_leftovers(&repo).is_empty(), "leftovers {:?}", hidden_leftovers(&repo));
+        let cas = reopened.open_cas().unwrap();
+        for hash in new_source_hashes() {
+            assert!(cas.entry(&hash).is_some_and(|entry| entry.manifests.contains("local/Model")), "new ref restored for {hash}");
+        }
+        assert!(cas.entry(&old_hash).is_none(), "old exclusive blob is collected after the repaired commit");
+        assert_eq!(fs::read(first.model_dir.join("new-Q8_0.gguf")).unwrap(), b"new model bytes");
+    }
+
+    #[test]
+    fn committed_cleanup_keeps_unknown_files_placed_in_the_backup() {
+        crate::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let (lib, root, new_src, first) = old_new_fixture(d.path(), true);
+        let repo = first.model_dir.parent().unwrap().to_path_buf();
+        let model = first.model_dir.clone();
+        simulate_replacement_crash_at(ReplacementCrashPoint::Committed);
+        crash(|| lib.import_folder_replacing(&new_src, &NullSink));
+        drop(lib);
+        let tx_dir = fs::read_dir(&repo)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.is_dir() && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(".plinth-import-tx-")))
+            .expect("transaction directory");
+        let backup_note = tx_dir.join(REPLACE_BACKUP_NAME).join("user-note.txt");
+        write_file(&backup_note, b"my backup note");
+
+        let reopened = Library::open(&root).unwrap();
+        assert_eq!(fs::read(&backup_note).unwrap(), b"my backup note", "unknown backup content is preserved");
+        assert!(model.join("new-Q8_0.gguf").is_file());
+        assert!(!tx_dir.join(REPLACE_BACKUP_NAME).join("old-Q4_K_M.gguf").exists(), "recognized old backup files are removed");
+        drop(reopened);
+        let _again = Library::open(&root).unwrap();
+        assert_eq!(fs::read(&backup_note).unwrap(), b"my backup note", "later opens keep the preserved content without error");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_refuses_to_follow_a_nested_symlink_below_the_model_folder() {
+        crate::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let (lib, root, new_src, first) = old_new_fixture(d.path(), true);
+        let repo = first.model_dir.parent().unwrap().to_path_buf();
+        simulate_replacement_crash_at(ReplacementCrashPoint::BackedUp);
+        crash(|| lib.import_folder_replacing(&new_src, &NullSink));
+        drop(lib);
+        let outside = d.path().join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        let outside_file = outside.join("config.json");
+        fs::write(&outside_file, b"outside user data").unwrap();
+        let link = first.model_dir.join("oldsub");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+
+        let err = Library::open(&root).expect_err("recovery must refuse a nested symlink path");
+        assert!(err.to_string().contains("link") || err.to_string().contains("unsafe"), "{err}");
+        assert_eq!(fs::read(&outside_file).unwrap(), b"outside user data", "nothing outside the library is deleted or restored through the link");
+        assert!(repo.read_dir().unwrap().flatten().any(|e| {
+            e.path().is_dir() && e.file_name().to_string_lossy().starts_with(".plinth-import-tx-")
+        }), "the transaction backup stays for inspection");
+    }
+
+    #[test]
+    fn legacy_committed_cleanup_preserves_unknown_backup_content() {
+        crate::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("library");
+        let lib = Library::open(&root).unwrap();
+        let old_src = d.path().join("old/Model");
+        write_file(&old_src.join("old-Q4_K_M.gguf"), b"old model bytes");
+        write_file(&old_src.join("old-tokenizer.json"), br#"{"old":true}"#);
+        let first = lib.import_folder(&old_src, &NullSink).unwrap();
+        let repo = first.model_dir.parent().unwrap().to_path_buf();
+
+        let new_root = d.path().join("library-new");
+        let new_lib = Library::open(&new_root).unwrap();
+        let new_src = d.path().join("new/Model");
+        write_file(&new_src.join("new-Q8_0.gguf"), b"new model bytes");
+        write_file(&new_src.join("nested/deeper/tokenizer.json"), br#"{"new":true}"#);
+        let new_rep = new_lib.import_folder(&new_src, &NullSink).unwrap();
+        let new_tree = snapshot(&new_rep.model_dir);
+        drop(new_lib);
+
+        let backup = repo.join(".plinth-import-backup-legacycommit");
+        for rel in ["plinth.manifest.json", "plinth.import.json", "old-Q4_K_M.gguf", "old-tokenizer.json"] {
+            let from = first.model_dir.join(rel);
+            let to = backup.join(rel);
+            if from.exists() {
+                fs::create_dir_all(to.parent().unwrap()).unwrap();
+                fs::rename(from, to).unwrap();
+            }
+        }
+        write_file(&backup.join("user-note.txt"), b"my legacy backup note");
+        for (rel, bytes) in &new_tree {
+            write_file(&first.model_dir.join(rel), bytes);
+        }
+        {
+            let mut cas = lib.open_cas().unwrap();
+            for id in lib.removal_ref_ids(&first.model_dir, Some("local/Model")) {
+                cas.remove_manifest(&id).unwrap();
+            }
+            for rel in ["new-Q8_0.gguf", "nested/deeper/tokenizer.json"] {
+                let opts = ImportOptions { copy: CopyPolicy::forbid(), expect_sha256: None, manifest: Some("local/Model".into()) };
+                cas.import(&new_src.join(rel), &opts).unwrap();
+            }
+        }
+        drop(lib);
+
+        let reopened = Library::open(&root).unwrap();
+        assert_eq!(fs::read(first.model_dir.join("new-Q8_0.gguf")).unwrap(), b"new model bytes");
+        let kept = fs::read_dir(&repo)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.is_dir() && p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(".plinth-import-kept-")))
+            .expect("legacy backup moved out of the backup prefix");
+        assert_eq!(fs::read(kept.join("user-note.txt")).unwrap(), b"my legacy backup note", "unknown content preserved");
+        assert!(!kept.join("old-Q4_K_M.gguf").exists(), "recognized old backup files removed");
+        assert!(!backup.exists(), "legacy backup folder is gone");
+        drop(reopened);
+        let _again = Library::open(&root).unwrap();
+        assert_eq!(fs::read(kept.join("user-note.txt")).unwrap(), b"my legacy backup note", "later opens keep the note");
     }
 
 }
