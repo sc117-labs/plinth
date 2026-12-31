@@ -4,12 +4,25 @@
 // Every enqueue also carries an epoch: a clear()/destroy() while resume() or the decoder promise is
 // pending makes that late enqueue return false so old audio can never start after a barge-in.
 
+import { analyserLevel } from './protocol.js';
+
 export function createLivePlayback({ createContext, sampleRate = 24000 } = {}) {
   let context = null;
+  let analyser = null;
   let nextTime = 0;
   let destroyed = false;
   let epoch = 0;
   const sources = new Set();
+
+  /** Replies go through an analyser so the orb can move with the voice. */
+  const output = (ctx) => {
+    if (analyser) return analyser;
+    if (!ctx.createAnalyser) return ctx.destination;
+    analyser = ctx.createAnalyser();
+    analyser.fftSize = 1024;
+    analyser.connect(ctx.destination);
+    return analyser;
+  };
 
   const ensureContext = () => {
     if (destroyed) throw new Error('The Live player was destroyed');
@@ -32,6 +45,8 @@ export function createLivePlayback({ createContext, sampleRate = 24000 } = {}) {
     get usesAudioElement() { return false; },
     get queued() { return sources.size; },
     get playing() { return sources.size > 0; },
+
+    level() { return sources.size ? analyserLevel(analyser) : 0; },
 
     async prepare() {
       if (destroyed) return;
@@ -58,7 +73,7 @@ export function createLivePlayback({ createContext, sampleRate = 24000 } = {}) {
       buffer.copyToChannel(samples, 0);
       const source = ctx.createBufferSource();
       source.buffer = buffer;
-      source.connect(ctx.destination);
+      source.connect(output(ctx));
       const now = ctx.currentTime || 0;
       const start = Math.max(now + 0.01, nextTime || 0);
       nextTime = start + buffer.duration;
@@ -93,6 +108,7 @@ export function createLivePlayback({ createContext, sampleRate = 24000 } = {}) {
       nextTime = 0;
       const ctx = context;
       context = null;
+      analyser = null;
       if (ctx) {
         try { const p = ctx.close?.(); p?.catch?.(() => {}); } catch { /* already closed */ }
       }

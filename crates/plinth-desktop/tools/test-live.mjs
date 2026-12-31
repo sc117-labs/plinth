@@ -537,3 +537,38 @@ test('the Live page subscribes to backend events through an export that really e
   assert.match(screen, /import \{ api, listen \} from '\.\.\/api\.js';/);
   assert.match(screen, /await listen\('live:\/\/event', onLiveEvent\)/);
 });
+
+test('a full one-second reply chunk decodes: the engine sends about 24000 samples per unit', () => {
+  // The old cap was 24 * 120 samples (0.12 s): every real chunk threw, was swallowed, and Live stayed silent.
+  const second = new Float32Array(24000).fill(0.25);
+  const out = float32FromBase64(float32ToBase64(second));
+  assert.equal(out.length, 24000);
+  assert.equal(out[23999], 0.25);
+});
+
+test('a spoken turn keeps every unit until the model ends it', () => {
+  const state = initialState();
+  const delta = (text) => reduceLiveEvent(state, { type: 'response.spoken.delta', steps: [{ kind: 'text', text }] }, { now: 1 });
+  delta('你的电脑有两块显卡，');
+  reduceLiveEvent(state, { type: 'response.spoken.end', reason: 'slot_eos' }, { now: 2 });
+  delta('能跑很大的模型。');
+  reduceLiveEvent(state, { type: 'response.spoken.end', reason: 'turn_eos', full_text: '能跑很大的模型。' }, { now: 3 });
+  assert.equal(state.transcript.at(-1).text, '你的电脑有两块显卡，能跑很大的模型。');
+  delta('还需要别的吗');
+  reduceLiveEvent(state, { type: 'response.spoken.end', reason: 'listen' }, { now: 4 });
+  assert.equal(state.transcript.at(-1).text, '还需要别的吗');
+  assert.equal(state.currentText, '');
+});
+
+test('muting keeps the one-second timeline and silences the microphone tracks', async () => {
+  const mic = fakeStream('mic');
+  const cap = new LiveCapture({ mediaDevices: { getUserMedia: () => Promise.resolve(mic) }, createAudioContext: fakeMediaContext });
+  assert.equal(await cap.start({ videoMode: 'none' }), true);
+  cap.setMuted(true);
+  assert.equal(mic.tracks[0].enabled, false);
+  assert.equal(cap.level(), 0);
+  cap.setMuted(false);
+  assert.equal(mic.tracks[0].enabled, true);
+  cap.stop();
+  assert.equal(cap.muted, false);
+});

@@ -373,5 +373,20 @@
   "name": "trash",
   "group": "action",
   "fillable": true
+ },
+ {
+  "name": "mic",
+  "group": "action",
+  "fillable": true
+ },
+ {
+  "name": "mic-off",
+  "group": "action",
+  "fillable": false
+ },
+ {
+  "name": "video",
+  "group": "action",
+  "fillable": true
  }
 ]

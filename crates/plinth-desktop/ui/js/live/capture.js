@@ -5,6 +5,8 @@
 // Audio is accumulated to 1 second of 16 kHz mono float32 and handed to the page as a Float32Array;
 // frames are grabbed from a canvas as JPEG when a unit is sent. Nothing is persisted or logged here.
 
+import { analyserLevel } from './protocol.js';
+
 export function resampleLinear(samples, fromRate, toRate) {
   if (!samples?.length) return new Float32Array(0);
   if (fromRate === toRate) return Float32Array.from(samples);
@@ -106,7 +108,14 @@ export class LiveCapture {
     this.videoEl = null;
     this.canvas = null;
     this.videoMode = 'none';
+    this.videoStream = null;
     this.micReady = false;
+    this.micStream = null;
+    this.analyser = null;
+    this.muted = false;
+    /** Chosen input device; empty means the system default. */
+    this.deviceId = null;
+    this.deviceLabel = '';
     this.active = false;
     this.starting = false;
     /** Bumped by stop(); every awaited permission result checks its own start generation. */
@@ -124,15 +133,16 @@ export class LiveCapture {
     const mode = ['camera', 'screen'].includes(videoMode) ? videoMode : 'none';
     let mic = null;
     try {
-      mic = await md.getUserMedia({
-        audio: { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true },
-        video: false,
-      });
+      const audio = { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+      if (this.deviceId) audio.deviceId = { ideal: this.deviceId };
+      mic = await md.getUserMedia({ audio, video: false });
       if (stale()) {
         stopTracks(mic);
         return false;
       }
       this.streams.push(mic);
+      this.micStream = mic;
+      this.deviceLabel = mic.getAudioTracks?.()[0]?.label || '';
       this.micReady = true;
       this.videoMode = mode;
       let videoStream = null;
@@ -208,12 +218,29 @@ export class LiveCapture {
       this.acc?.push(input, ctx.sampleRate || 16000);
     };
     source.connect(processor);
+    // The level meter under the orb reads the microphone directly.
+    if (ctx.createAnalyser) {
+      this.analyser = ctx.createAnalyser();
+      this.analyser.fftSize = 1024;
+      source.connect(this.analyser);
+    }
     // Some webviews only run the processor when it is connected to the destination; a zero-gain node keeps it silent.
     const mute = ctx.createGain();
     mute.gain.value = 0;
     processor.connect(mute);
     mute.connect(ctx.destination);
     if (ctx.state === 'suspended') Promise.resolve(ctx.resume?.()).catch(() => {});
+  }
+
+  /** Current microphone loudness (0 while muted or not capturing). */
+  level() {
+    return this.active && !this.muted ? analyserLevel(this.analyser) : 0;
+  }
+
+  /** Muted tracks deliver silence, so the model's one-second timeline keeps running. */
+  setMuted(muted) {
+    this.muted = !!muted;
+    for (const track of this.micStream?.getTracks?.() || []) track.enabled = !this.muted;
   }
 
   setupVideo(stream) {
@@ -230,6 +257,7 @@ export class LiveCapture {
     canvas.height = 360;
     this.videoEl = video;
     this.canvas = canvas;
+    this.videoStream = stream;
   }
 
   async graspFrame() {
@@ -272,8 +300,12 @@ export class LiveCapture {
       try { this.videoEl.srcObject = null; this.videoEl.remove?.(); } catch { /* detached */ }
     }
     this.videoEl = null;
+    this.videoStream = null;
     this.canvas = null;
     this.videoMode = 'none';
+    this.micStream = null;
+    this.analyser = null;
+    this.muted = false;
     this.acc?.reset?.();
     this.acc = null;
   }

@@ -1,9 +1,10 @@
-// Plinth Live (MiniCPM-o 5.5 local pilot) screen. The page never opens a WebSocket itself: it sends
-// one 16 kHz float32 unit (and optional JPEG frame) per IPC call, receives `live://event`, plays the
-// returned 24 kHz PCM in memory, and asks for an explicit screen click before any write tool runs.
-import { $, esc, ico, toast, bad } from '../util.js';
+// Plinth Live (MiniCPM-o 5.5 local pilot) screen, laid out as a voice call: one room, a voice orb that
+// follows the microphone or the reply, live captions and a dock of round controls. Engine paths, start
+// parameters, the transcript and tool results sit in side sheets. The page never opens a WebSocket itself:
+// it sends one 16 kHz float32 unit (and optional JPEG frame) per IPC call, receives `live://event`, plays
+// the returned 24 kHz PCM in memory, and asks for an explicit screen click before any write tool runs.
+import { $, esc, ico, toast, openDlg, closeDlg, applyVars } from '../util.js';
 import { api, listen } from '../api.js';
-import { S } from '../store.js';
 import { t, ta, raw, msgText } from '../i18n.js';
 import {
   initialState,
@@ -21,19 +22,27 @@ import { LiveCapture } from '../live/capture.js';
 const el = () => $('[data-view=live]');
 const SPEECH_RMS = 0.018;
 const BARGE_RMS = 0.045;
+/** The orb calls it speech above this analyser level; quieter is room noise. */
+const HEARING_RMS = 0.02;
+/** Silence this long after listening starts, with nothing heard at all, points at the microphone. */
+const SILENT_HINT_MS = 8000;
+const MIC_PREF = 'plinth.live.mic';
 
 let generation = 0;
 let live = null;
 
-const TOOL_LABEL = {
-  get_hardware: 'get_hardware',
-  list_local_models: 'list_local_models',
-  search_models: 'search_models',
-  download_model: 'download_model',
-  list_engines: 'list_engines',
-  start_engine: 'start_engine',
-  stop_engine: 'stop_engine',
-};
+function toolName(name) {
+  switch (name) {
+    case 'get_hardware': return t('live.tool_name_get_hardware');
+    case 'list_local_models': return t('live.tool_name_list_local_models');
+    case 'search_models': return t('live.tool_name_search_models');
+    case 'download_model': return t('live.tool_name_download_model');
+    case 'list_engines': return t('live.tool_name_list_engines');
+    case 'start_engine': return t('live.tool_name_start_engine');
+    case 'stop_engine': return t('live.tool_name_stop_engine');
+    default: return name || '';
+  }
+}
 
 function sizeText(bytes) {
   const n = Number(bytes);
@@ -48,16 +57,27 @@ function giB(bytes) {
   return Number.isFinite(n) && n > 0 ? (n / 1073741824).toFixed(1) : '—';
 }
 
+function readMicPref() {
+  try { return globalThis.localStorage?.getItem(MIC_PREF) || ''; } catch { return ''; }
+}
+
+function writeMicPref(id) {
+  try {
+    if (id) globalThis.localStorage?.setItem(MIC_PREF, id);
+    else globalThis.localStorage?.removeItem(MIC_PREF);
+  } catch { /* private storage */ }
+}
+
 function statusKey(state) {
   if (state.renewing) return 'live.status_renewing';
-  if (state.status === 'idle') return 'live.status_idle';
+  if (state.status === 'idle') return 'live.orb_idle';
   if (state.status === 'error') return 'live.status_error';
   if (state.status === 'stopping') return 'live.status_stopping';
   if (state.stage === 'starting_engine') return 'live.status_starting';
   if (state.stage === 'initializing') return 'live.status_initializing';
   if (state.stage === 'connecting' || state.status === 'starting') return 'live.status_connecting';
   if (state.status === 'listening') return 'live.status_listening';
-  return 'live.status_idle';
+  return 'live.orb_idle';
 }
 
 function activeNow() {
@@ -76,6 +96,7 @@ function cleanup(sendStop = false) {
   const old = live;
   live = null;
   if (!old) return;
+  if (old.raf) globalThis.cancelAnimationFrame?.(old.raf);
   for (const off of old.unlisteners) { try { off?.(); } catch { /* detached */ } }
   try { old.capture?.stop(); } catch { /* already stopped */ }
   try { old.playback?.destroy(); } catch { /* already closed */ }
@@ -128,7 +149,7 @@ function paramsInputs(status) {
   const hybrid = status.engine?.kind === 'hybrid';
   if (hybrid) {
     return `
-    <details class="live-advanced card">
+    <details class="live-advanced">
       <summary>${ico('tuning', true)}<span>${esc(t('live.advanced'))}</span></summary>
       <div class="live-params">
         <div class="live-param-row">
@@ -153,7 +174,7 @@ function paramsInputs(status) {
           <select class="input" id="live-p-gpu" data-live-param="gpu_index">${cards.map((c) => `<option value="${esc(String(c.index))}"${Number(d.gpu?.index) === Number(c.index) ? ' selected' : ''}>${esc(`${c.name} · ${c.free_gib ?? '—'} GiB`)}</option>`).join('')}</select>
         </div>` : '';
   return `
-    <details class="live-advanced card">
+    <details class="live-advanced">
       <summary>${ico('tuning', true)}<span>${esc(t('live.advanced'))}</span></summary>
       <div class="live-params">
         ${gpuSelect}
@@ -181,7 +202,21 @@ function paramsInputs(status) {
     </details>`;
 }
 
-function drawShell(root, status) {
+function dockButton(id, attrs, icon, labelKey, cls = '') {
+  return `<button type="button" class="live-dock-btn${cls ? ' ' + cls : ''}" id="${id}" ${attrs}><span class="live-dock-icon">${ico(icon)}</span><span class="live-dock-label">${esc(t(labelKey))}</span></button>`;
+}
+
+function sheet(id, titleKey, body) {
+  return `<dialog class="live-sheet" id="${id}" aria-labelledby="${id}-t">
+    <header class="live-sheet-head">
+      <h2 class="t-section" id="${id}-t">${esc(t(titleKey))}</h2>
+      <button type="button" class="icon-btn" data-action="dlg-close" data-dlg="${id}" aria-label="${ta('common.close')}">${ico('close')}</button>
+    </header>
+    <div class="live-sheet-body">${body}</div>
+  </dialog>`;
+}
+
+function settingsSheet(status) {
   const comp = status.engine?.component || {};
   const model = status.model || {};
   const defaults = status.defaults || {};
@@ -198,109 +233,123 @@ function drawShell(root, status) {
   const modelState = model.installed
     ? t('live.model_ready')
     : (model.missing?.length ? t('live.model_incomplete', { missing: (model.missing || []).join(', ') }) : t('live.model_missing'));
-  root.innerHTML = `
-    <div class="page-head live-head">
-      <div>
-        <p class="t-eyebrow">${esc(t('live.eyebrow'))}</p>
-        <h1 class="t-display" id="h-live" tabindex="-1">${esc(t('common.live'))}</h1>
+  return sheet('dlg-live-settings', 'live.settings_title', `
+    <section class="live-sheet-section">
+      <div class="field">
+        <label for="live-mic">${esc(t('live.mic_device'))}</label>
+        <select class="input" id="live-mic"><option value="">${esc(t('live.mic_default'))}</option></select>
+        <p class="t-meta">${esc(t('live.mic_device_hint'))}</p>
       </div>
-      <p class="t-meta" id="live-page-status" role="status"></p>
-    </div>
-    <p class="t-meta live-intro">${esc(t('live.intro'))}</p>
-    <p class="t-meta live-network-note">${esc(t('live.network_note'))}</p>
-    <div class="live-grid">
-      <section class="live-stage card" id="live-stage" data-active="false" aria-labelledby="live-stage-t">
-        <div class="live-stage-head">
-          <span class="live-live-badge" id="live-badge" hidden><span class="live-dot" aria-hidden="true"></span>${esc(t('live.live_badge'))}</span>
-          <h2 class="t-card-title" id="live-stage-t">${esc(t('live.ready_to_start'))}</h2>
-        </div>
-        <p class="live-stage-status" id="live-stage-status" role="status">${esc(t('live.status_idle'))}</p>
-        <p class="live-stage-sub" id="live-stage-sub">${esc(t('live.ready_to_start'))}</p>
-        <div class="live-devices" id="live-devices"></div>
-        <div class="live-indicator" id="live-indicator" hidden role="status">
-          ${ico('pulse', true)}<span>${esc(t('live.indicator_active'))}</span>
-        </div>
-        <p class="live-privacy">${esc(t('live.privacy_note'))}</p>
-        <div class="live-stage-actions">
-          <button type="button" class="btn btn-primary" id="live-start-btn" data-action="live-start">${ico('start', true)}<span>${esc(t('live.start'))}</span></button>
-          <button type="button" class="btn btn-primary live-stop-btn" id="live-stop-btn" data-action="live-stop">${ico('stop', true)}<span>${esc(t('live.stop'))}</span></button>
-          <button type="button" class="btn btn-pebble" id="live-interrupt-btn" data-action="live-interrupt">${ico('pause', true)}<span>${esc(t('live.interrupt'))}</span></button>
-        </div>
-        <div class="live-setup">
-          <div class="field">
-            <label for="live-video">${esc(t('live.video_label'))}</label>
-            <select class="input" id="live-video">
-              <option value="none">${esc(t('live.video_none'))}</option>
-              <option value="camera">${esc(t('live.video_camera'))}</option>
-              <option value="screen">${esc(t('live.video_screen'))}</option>
-            </select>
-          </div>
-          <p class="t-meta">${esc(t('live.mic_required'))} · ${esc(t('live.interrupt_hint'))}</p>
-        </div>
-      </section>
-      <div class="live-side stack">
-        <section class="card live-setup-card">
-          <header><h2 class="t-section">${esc(t('live.engine'))}</h2></header>
-          <p class="live-ok" id="live-engine-state">${esc(engineState)}</p>
-          <p class="t-meta live-engine-kind">${esc(t('live.engine_in_use'))} <strong id="live-engine-in-use">${esc(engineKindText(engineKind))}</strong></p>
-          <div class="field">
-            <label for="live-engine-dir">${esc(t('live.engine_dir'))}</label>
-            <input class="input mono" id="live-engine-dir" type="text" spellcheck="false" autocomplete="off" value="${esc(engineDir)}" placeholder="${ta('live.paths_placeholder')}">
-            <p class="t-meta">${esc(t('live.engine_dir_hint'))}</p>
-          </div>
-          <div class="field">
-            <label for="live-model-dir">${esc(t('live.model_dir'))}</label>
-            <input class="input mono" id="live-model-dir" type="text" spellcheck="false" autocomplete="off" value="${esc(modelDir)}" placeholder="${ta('live.paths_placeholder')}">
-          </div>
-          <div class="field">
-            <p class="t-meta" id="live-model-state">${esc(modelState)}</p>
-            <p class="t-meta live-model-in-use">${esc(t('live.model_file_in_use'))} <strong id="live-model-in-use">${esc(modelUseFile ? `${modelUseFile}${modelUseKind ? ' · ' + modelUseKind : ''}` : t('live.model_missing'))}</strong></p>
-          </div>
-          <div class="chips">
-            <button type="button" class="btn btn-outline sm" data-action="live-save-paths">${ico('save', true)}<span>${esc(t('live.save_paths'))}</span></button>
-          </div>
-        </section>
-        <section class="card live-params-card">
-          <header><h2 class="t-section">${esc(t('live.params_title'))}</h2></header>
-          <p class="t-meta">${esc(t(engineKind === 'hybrid' ? 'live.params_defaults_hybrid' : 'live.params_defaults', { mode: raw(esc(modeLabel)) }))}</p>
-          ${gpu ? `<p class="t-meta">${esc(gpu)}</p>` : ''}
-          <p class="t-meta">${esc(t('live.params_note'))}</p>
-          ${paramsInputs(status)}
-        </section>
-      </div>
-    </div>
-    <div id="live-error" role="alert"></div>
-    <div id="live-notice" class="live-notice" role="status" hidden></div>
-    <section class="card live-subtitle-card" aria-labelledby="live-subtitle-t">
-      <header>
-        <h2 class="t-section" id="live-subtitle-t">${esc(t('live.subtitles'))}</h2>
-        <span class="t-meta" id="live-playback-state">${esc(t('live.audio_idle'))}</span>
-      </header>
-      <div id="live-subtitle"></div>
-      <div id="live-stats" class="reply-stats live-stats" role="group" aria-live="off" aria-label="${ta('live.stats_title')}" title="${ta('live.stats_note')}"></div>
     </section>
-    <section id="live-confirms" class="live-confirms" aria-live="polite"></section>
-    <div class="live-grid-2">
-      <section class="card live-tools-card" aria-labelledby="live-tools-t">
-        <header><h2 class="t-section" id="live-tools-t">${esc(t('live.tools_title'))}</h2></header>
-        <div id="live-tools"></div>
-      </section>
-      <section class="card live-history-card" aria-labelledby="live-history-t">
-        <header><h2 class="t-section" id="live-history-t">${esc(t('live.transcript'))}</h2></header>
-        <div id="live-history"></div>
-      </section>
-    </div>
-    <section class="card live-downloads-card" id="live-downloads-card" hidden aria-labelledby="live-downloads-t">
-      <header><h2 class="t-section" id="live-downloads-t">${esc(t('live.download_task'))}</h2></header>
-      <div id="live-downloads"></div>
-    </section>`;
+    <section class="live-sheet-section">
+      <h3 class="t-item">${esc(t('live.engine'))}</h3>
+      <p class="live-ok" id="live-engine-state">${esc(engineState)}</p>
+      <p class="t-meta">${esc(t('live.engine_in_use'))} <strong id="live-engine-in-use">${esc(engineKindText(engineKind))}</strong></p>
+      <p class="t-meta" id="live-model-state">${esc(modelState)}</p>
+      <p class="t-meta">${esc(t('live.model_file_in_use'))} <strong id="live-model-in-use">${esc(modelUseFile ? `${modelUseFile}${modelUseKind ? ' · ' + modelUseKind : ''}` : t('live.model_missing'))}</strong></p>
+      <div class="field">
+        <label for="live-engine-dir">${esc(t('live.engine_dir'))}</label>
+        <input class="input mono" id="live-engine-dir" type="text" spellcheck="false" autocomplete="off" value="${esc(engineDir)}" placeholder="${ta('live.paths_placeholder')}">
+        <p class="t-meta">${esc(t('live.engine_dir_hint'))}</p>
+      </div>
+      <div class="field">
+        <label for="live-model-dir">${esc(t('live.model_dir'))}</label>
+        <input class="input mono" id="live-model-dir" type="text" spellcheck="false" autocomplete="off" value="${esc(modelDir)}" placeholder="${ta('live.paths_placeholder')}">
+      </div>
+      <div class="chips">
+        <button type="button" class="btn btn-outline sm" data-action="live-save-paths">${ico('save', true)}<span>${esc(t('live.save_paths'))}</span></button>
+      </div>
+    </section>
+    <section class="live-sheet-section">
+      <h3 class="t-item">${esc(t('live.params_title'))}</h3>
+      <p class="t-meta">${esc(t(engineKind === 'hybrid' ? 'live.params_defaults_hybrid' : 'live.params_defaults', { mode: raw(esc(modeLabel)) }))}</p>
+      ${gpu ? `<p class="t-meta">${esc(gpu)}</p>` : ''}
+      <p class="t-meta">${esc(t('live.params_note'))}</p>
+      ${paramsInputs(status)}
+    </section>
+    <section class="live-sheet-section">
+      <h3 class="t-item">${esc(t('live.stats_title'))}</h3>
+      <p class="t-meta" id="live-playback-state">${esc(t('live.audio_idle'))}</p>
+      <div id="live-stats" class="live-stats" role="group" aria-label="${ta('live.stats_title')}" title="${ta('live.stats_note')}"></div>
+    </section>
+    <section class="live-sheet-section">
+      <p class="t-meta">${esc(t('live.privacy_note'))}</p>
+      <p class="t-meta live-network-note">${esc(t('live.network_note'))}</p>
+    </section>`);
 }
 
-function errorBlockHtml(state) {
+function logSheet() {
+  return sheet('dlg-live-log', 'live.log_title', `
+    <section class="live-sheet-section" aria-labelledby="live-history-t">
+      <h3 class="t-item" id="live-history-t">${esc(t('live.transcript'))}</h3>
+      <div id="live-history"></div>
+    </section>
+    <section class="live-sheet-section" aria-labelledby="live-tools-t">
+      <h3 class="t-item" id="live-tools-t">${esc(t('live.tools_title'))}</h3>
+      <div id="live-tools"></div>
+    </section>
+    <section class="live-sheet-section" id="live-downloads-card" hidden aria-labelledby="live-downloads-t">
+      <h3 class="t-item" id="live-downloads-t">${esc(t('live.download_task'))}</h3>
+      <div id="live-downloads"></div>
+    </section>`);
+}
+
+function drawShell(root, status) {
+  root.innerHTML = `
+    <div class="live-stage live-room" id="live-stage" data-active="false" data-orb="idle" data-video="none">
+      <header class="live-top">
+        <div class="live-title">
+          <h1 class="live-name" id="h-live" tabindex="-1">${esc(t('common.live'))}</h1>
+          <span class="live-live-badge" id="live-badge" hidden><span class="live-dot" aria-hidden="true"></span>${esc(t('live.live_badge'))}</span>
+          <p class="live-model-line">${esc(t('live.model_line'))}</p>
+        </div>
+        <div class="live-top-actions">
+          <button type="button" class="live-top-btn" data-action="live-open-log" aria-haspopup="dialog">${ico('chat', true)}<span>${esc(t('live.open_log'))}</span></button>
+          <button type="button" class="live-top-btn" data-action="live-open-settings" aria-haspopup="dialog">${ico('settings', true)}<span>${esc(t('live.open_settings'))}</span></button>
+        </div>
+      </header>
+      <div id="live-notice" class="live-notice" role="status" hidden></div>
+      <div class="live-center">
+        <video class="live-preview" id="live-preview" muted playsinline hidden aria-hidden="true"></video>
+        <button type="button" class="live-orb" id="live-orb" data-action="live-orb" aria-label="${ta('live.start')}">
+          <span class="live-orb-ring" aria-hidden="true"></span><span class="live-orb-ring outer" aria-hidden="true"></span><span class="live-orb-core" aria-hidden="true"></span>
+        </button>
+        <p class="live-stage-status" id="live-stage-status" role="status">${esc(t('live.orb_idle'))}</p>
+        <p class="live-stage-sub" id="live-stage-sub"></p>
+        <div class="live-caption" id="live-subtitle" role="region" aria-live="polite" aria-label="${ta('live.subtitles')}"></div>
+        <ul class="live-tool-strip" id="live-tool-strip"></ul>
+      </div>
+      <div class="live-overlay">
+        <div id="live-error" role="alert"></div>
+        <div id="live-downloads-mini"></div>
+        <section id="live-confirms" class="live-confirms" aria-live="polite"></section>
+      </div>
+      <footer class="live-dock">
+        <div class="live-stage-actions">
+          ${dockButton('live-mic-btn', 'data-action="live-mute" aria-pressed="false"', 'mic', 'live.mute')}
+          ${dockButton('live-cam-btn', 'data-action="live-video" data-mode="camera" aria-pressed="false"', 'video', 'live.camera')}
+          ${dockButton('live-screen-btn', 'data-action="live-video" data-mode="screen" aria-pressed="false"', 'monitor', 'live.screen')}
+          <button type="button" class="live-start" id="live-start-btn" data-action="live-start">${ico('mic', true)}<span>${esc(t('live.start'))}</span></button>
+          ${dockButton('live-interrupt-btn', 'data-action="live-interrupt"', 'pause', 'live.interrupt_short', 'live-interrupt-btn')}
+          ${dockButton('live-stop-btn', 'data-action="live-stop"', 'close', 'live.end', 'live-stop-btn')}
+        </div>
+        <p class="live-privacy">${esc(t('live.privacy_short'))}</p>
+      </footer>
+    </div>
+    ${logSheet()}
+    ${settingsSheet(status)}`;
+}
+
+function errorText(state) {
   let detail = '';
   if (state.error?.code && state.error.params) detail = msgText(state.error);
   else if (state.error?.detail) detail = String(state.error.detail);
   if (live?.lastError) detail = live.lastError;
+  return detail;
+}
+
+function errorBlockHtml(state) {
+  const detail = errorText(state);
   if (!detail) return '';
   return `<div class="err-block" role="alert">${ico('error')}<div class="grow"><p class="t-meta">${esc(t('live.error', { detail }))}</p></div></div>`;
 }
@@ -345,7 +394,7 @@ function confirmCardHtml(card) {
     body = t('live.confirm_stop_body', { target: targetName });
     okLabel = t('live.confirm_stop_ok');
   }
-  return `<article class="card live-confirm-card" data-confirm-id="${esc(id)}">
+  return `<article class="card live-confirm-card" data-confirm-id="${esc(id)}" tabindex="-1">
     <header>
       <span class="badge sand plain">${esc(t('live.confirm_needed'))}</span>
       <h2 class="t-card-title">${esc(title)}</h2>
@@ -379,92 +428,201 @@ function toolStatusLabel(status) {
 function toolCardHtml(tool) {
   const args = tool.args == null ? '' : (typeof tool.args === 'string' ? tool.args : JSON.stringify(tool.args));
   const result = tool.result == null ? '' : (typeof tool.result === 'string' ? tool.result : JSON.stringify(tool.result));
-  const label = TOOL_LABEL[tool.name] || tool.name || '';
   return `<article class="live-tool-card" data-tool-id="${esc(tool.id)}" data-status="${esc(tool.status)}">
-    <header><span class="t-item">${esc(label)}</span><span class="chip sm">${esc(toolStatusLabel(tool.status))}</span></header>
-    ${args ? `<p class="t-meta">${esc(t('live.tool_args'))} <code class="mono">${esc(args.length > 400 ? args.slice(0, 400) + '…' : args)}</code></p>` : ''}
+    <header><span class="t-item">${esc(toolName(tool.name))}</span><span class="chip sm">${esc(toolStatusLabel(tool.status))}</span></header>
+    ${args && args !== '{}' ? `<p class="t-meta">${esc(t('live.tool_args'))} <code class="mono">${esc(args.length > 400 ? args.slice(0, 400) + '…' : args)}</code></p>` : ''}
     ${result ? `<p class="t-meta">${esc(t('live.tool_result'))} <code class="mono">${esc(result.length > 500 ? result.slice(0, 500) + '…' : result)}</code></p>` : ''}
   </article>`;
+}
+
+/** Rewrites an element only when its content changed, so live regions announce once and focus stays. */
+function setHtml(node, html) {
+  if (!node || node.dataset.html === html) return false;
+  node.dataset.html = html;
+  node.innerHTML = html;
+  return true;
+}
+
+function setText(node, text) {
+  if (node && node.textContent !== text) node.textContent = text;
+}
+
+function captionHtml(state) {
+  const current = state.currentText.trim();
+  if (current) return `<p class="live-subtitle-text">${esc(current)}<span class="caret" aria-hidden="true"></span></p>`;
+  const last = state.transcript.at(-1);
+  if (last && last.text && !last.confirmExpired) return `<p class="live-subtitle-text is-past">${esc(last.text)}</p>`;
+  return '';
 }
 
 function refreshDynamic(root) {
   if (!root || !live) return;
   const state = live.state;
-  const errBox = $('#live-error', root);
-  if (errBox) errBox.innerHTML = errorBlockHtml(state);
+  setHtml($('#live-error', root), errorBlockHtml(state));
   const noticeEl = $('#live-notice', root);
   if (noticeEl) {
     const n = state.contextNotice;
     if (!n) {
       noticeEl.hidden = true;
-      noticeEl.innerHTML = '';
+      setHtml(noticeEl, '');
     } else {
       noticeEl.hidden = false;
-      if (n.kind === 'renewing') noticeEl.innerHTML = `${ico('refresh', true)}<span>${esc(t('live.context_renewing'))}</span>`;
-      else if (n.kind === 'renewed') noticeEl.innerHTML = `<div class="grow"><p class="t-item">${esc(t('live.context_renewed'))}</p>${n.summary ? `<details><summary>${esc(t('live.context_summary_label'))}</summary><p class="t-meta">${esc(n.summary)}</p></details>` : ''}</div>`;
-      else noticeEl.innerHTML = `${ico('error', true)}<span>${esc(t('live.context_renew_failed'))}</span>`;
+      if (n.kind === 'renewing') setHtml(noticeEl, `${ico('refresh', true)}<span>${esc(t('live.context_renewing'))}</span>`);
+      else if (n.kind === 'renewed') setHtml(noticeEl, `<div class="grow"><p class="t-item">${esc(t('live.context_renewed'))}</p>${n.summary ? `<details><summary>${esc(t('live.context_summary_label'))}</summary><p class="t-meta">${esc(n.summary)}</p></details>` : ''}</div>`);
+      else setHtml(noticeEl, `${ico('error', true)}<span>${esc(t('live.context_renew_failed'))}</span>`);
     }
   }
-  const sub = $('#live-subtitle', root);
-  if (sub) {
-    const current = state.currentText.trim();
-    const last = state.transcript.at(-1);
-    if (current) {
-      sub.innerHTML = `<p class="live-subtitle-text" aria-live="polite">${esc(current)}<span class="caret" aria-hidden="true"></span></p>`;
-    } else if (last && !last.interrupted && !last.confirmExpired) {
-      sub.innerHTML = `<p class="live-subtitle-text" aria-live="polite">${esc(last.text)}</p>`;
-    } else {
-      sub.innerHTML = `<p class="t-meta live-subtitle-placeholder">${esc(t('live.listening_placeholder'))}</p>`;
-    }
-  }
+  const caption = $('#live-subtitle', root);
+  if (caption && setHtml(caption, captionHtml(state))) caption.scrollTop = caption.scrollHeight;
+  const strip = $('#live-tool-strip', root);
+  setHtml(strip, state.tools.slice(-3).map((tool) => `<li class="live-tool-chip" data-status="${esc(tool.status)}"><span>${esc(toolName(tool.name))}</span><span class="live-tool-chip-state">${esc(toolStatusLabel(tool.status))}</span></li>`).join(''));
   const statsBox = $('#live-stats', root);
   if (statsBox) {
     const s = liveStats(state);
-    const measured = s.unitCount > 0 || s.firstAudioMs != null;
-    statsBox.innerHTML = `<span class="badge ${measured ? 'sage' : 'mist'} plain">${esc(measured ? t('studio.measured') : t('live.stats_title'))}</span>`
-      + `<span>${esc(t('live.first_audio'))} <strong>${esc(formatFigure(s.firstAudioMs, 0))}</strong></span>`
+    setHtml(statsBox, `<span>${esc(t('live.first_audio'))} <strong>${esc(formatFigure(s.firstAudioMs, 0))}</strong></span>`
       + `<span>${esc(t('live.unit_last'))} <strong>${esc(formatFigure(s.unitLastMs, 0))}</strong></span>`
       + `<span>${esc(t('live.unit_p50'))} <strong>${esc(formatFigure(s.unitP50Ms, 0))}</strong></span>`
       + `<span>${esc(t('live.unit_p95'))} <strong>${esc(formatFigure(s.unitP95Ms, 0))}</strong></span>`
-      + `<span>${esc(t('live.unit_count'))} <strong>${raw(String(s.unitCount))}</strong></span>`;
+      + `<span>${esc(t('live.unit_count'))} <strong>${esc(String(s.unitCount))}</strong></span>`);
   }
   const confirms = $('#live-confirms', root);
   if (confirms) {
-    confirms.innerHTML = state.confirms.map(confirmCardHtml).join('');
+    const fresh = state.confirms.some((c) => !confirms.querySelector(`[data-confirm-id="${CSS.escape(String(c.id))}"]`));
+    setHtml(confirms, state.confirms.map(confirmCardHtml).join(''));
+    if (fresh) {
+      // A new card must be seen and clicked: nothing may stay on top of it.
+      for (const id of ['#dlg-live-log', '#dlg-live-settings']) {
+        const dlg = $(id, root);
+        if (dlg?.open) closeDlg(dlg);
+      }
+      confirms.querySelector('.live-confirm-card')?.focus();
+    }
   }
   const tools = $('#live-tools', root);
-  if (tools) {
-    tools.innerHTML = state.tools.length
-      ? state.tools.slice(-12).map(toolCardHtml).join('')
-      : `<p class="t-meta">${esc(t('live.no_transcript'))}</p>`;
-  }
+  setHtml(tools, state.tools.length
+    ? state.tools.slice(-12).map(toolCardHtml).join('')
+    : `<p class="t-meta">${esc(t('live.no_tools'))}</p>`);
   const history = $('#live-history', root);
   if (history) {
     const rows = state.transcript.filter((x) => x.text || x.confirmExpired);
-    history.innerHTML = rows.length
-      ? rows.slice(-8).map((x) => x.confirmExpired
+    setHtml(history, rows.length
+      ? rows.slice(-12).map((x) => x.confirmExpired
         ? `<p class="live-history-row t-meta">${esc(t('live.confirm_expired_status'))}</p>`
         : `<p class="live-history-row${x.interrupted ? ' interrupted' : ''}">${esc(x.text)}${x.interrupted ? ` <span class="t-meta">${esc(t('live.interrupted'))}</span>` : ''}</p>`).join('')
-      : `<p class="t-meta">${esc(t('live.no_transcript'))}</p>`;
+      : `<p class="t-meta">${esc(t('live.no_transcript'))}</p>`);
   }
-  const dlCard = $('#live-downloads-card', root);
   const dl = Object.entries(state.downloadProgress || {});
+  const dlRows = dl.map(([taskId, p]) => {
+    const pct = p.status === 'done' ? 100 : Math.round((Number(p.pct) || 0) * 100);
+    return `<div class="live-download-row" data-task-id="${esc(taskId)}"><span class="t-item">${esc(p.model || taskId)}</span><span class="t-meta">${esc(String(pct))}%</span><div class="bar" data-p="${(pct / 100).toFixed(3)}" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100"><i></i></div></div>`;
+  }).join('');
+  const dlCard = $('#live-downloads-card', root);
   if (dlCard) {
     dlCard.hidden = dl.length === 0;
-    const box = $('#live-downloads', root);
-    if (box) {
-      box.innerHTML = dl.map(([taskId, p]) => {
-        const pct = p.status === 'done' ? 100 : Math.round((Number(p.pct) || 0) * 100);
-        return `<div class="live-download-row" data-task-id="${esc(taskId)}"><span class="t-item">${esc(p.model || taskId)}</span><span class="t-meta">${esc(String(pct))}%</span><div class="bar" data-p="${(pct / 100).toFixed(3)}" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100"><i></i></div></div>`;
-      }).join('');
-    }
+    if (setHtml($('#live-downloads', root), dlRows)) applyVars(dlCard);
   }
-  const playbackState = $('#live-playback-state', root);
-  if (playbackState) {
-    playbackState.textContent = live.playback?.playing ? t('live.playing') : t('live.audio_idle');
+  const mini = $('#live-downloads-mini', root);
+  const running = dl.filter(([, p]) => p.status === 'running');
+  if (setHtml(mini, running.length ? running.map(([taskId, p]) => {
+    const pct = Math.round((Number(p.pct) || 0) * 100);
+    return `<div class="live-download-row"><span class="t-item">${esc(p.model || taskId)}</span><span class="t-meta">${esc(String(pct))}%</span><div class="bar" data-p="${(pct / 100).toFixed(3)}" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100"><i></i></div></div>`;
+  }).join('') : '')) applyVars(mini);
+}
+
+function ready(status) {
+  return !!status?.engine?.component?.installed && !!status?.model?.installed;
+}
+
+function runningTool() {
+  return [...live.state.tools].reverse().find((tool) => tool.status === 'running' || tool.status === 'pending_result') || null;
+}
+
+/** What the orb shows: one of idle, connecting, listening, hearing, thinking, tool, speaking, muted, error. */
+function orbMode(now) {
+  const state = live.state;
+  if (state.status === 'error') return 'error';
+  if (state.renewing || state.status === 'starting' || state.status === 'stopping') return 'connecting';
+  if (state.status !== 'listening') return 'idle';
+  if (live.playback?.playing) return 'speaking';
+  if (live.muted) return 'muted';
+  if (now - live.lastVoiceAt < 600) return 'hearing';
+  if (runningTool()) return 'tool';
+  if (state.awaitingFirstAudio && state.lastSpeechSentAt != null && now - state.lastSpeechSentAt < 8000) return 'thinking';
+  return 'listening';
+}
+
+function orbStatusText(mode) {
+  if (mode === 'hearing') return t('live.status_hearing');
+  if (mode === 'thinking') return t('live.status_thinking');
+  if (mode === 'speaking') return t('live.status_speaking');
+  if (mode === 'muted') return t('live.status_muted');
+  if (mode === 'tool') return t('live.status_tool', { name: toolName(runningTool()?.name) });
+  return t(statusKey(live.state));
+}
+
+function orbSubText(mode, now) {
+  const state = live.state;
+  // The error block under the orb carries the reason; here only the way back.
+  if (state.error) return t('live.hint_retry');
+  if (mode === 'idle') return ready(live.statusInfo) ? t('live.idle_ready') : t('live.idle_not_ready');
+  if (mode === 'connecting') return state.status === 'stopping' ? '' : t('live.loading_hint');
+  if (mode === 'muted') return t('live.hint_muted');
+  if (mode === 'speaking') return t('live.hint_interrupt');
+  if (mode === 'listening' && !live.heardSound && live.listenSince && now - live.listenSince > SILENT_HINT_MS) {
+    return t('live.hint_silent', { name: live.capture?.deviceLabel || t('live.mic_default') });
   }
-  const indicator = $('#live-indicator', root);
-  if (indicator) indicator.hidden = !(live.capture?.active || activeNow());
+  return mode === 'listening' ? t('live.hint_talk') : '';
+}
+
+/** The orb, its level and the two lines under it. Runs on every event and on every animation frame. */
+function paintOrb(root) {
+  if (!root || !live) return;
+  const now = performance.now();
+  const speaking = !!live.playback?.playing;
+  const micLevel = live.capture?.level?.() || 0;
+  if (!speaking && micLevel > HEARING_RMS) live.lastVoiceAt = now;
+  if (micLevel > HEARING_RMS) live.heardSound = true;
+  const mode = orbMode(now);
+  const source = mode === 'speaking' ? (live.playback?.level?.() || 0) : (mode === 'muted' || mode === 'idle' || mode === 'error' ? 0 : micLevel);
+  live.lvl = Math.max(Math.min(1, source * 6), live.lvl * 0.86);
+  const stage = $('#live-stage', root);
+  if (stage && stage.dataset.orb !== mode) stage.dataset.orb = mode;
+  const orb = $('#live-orb', root);
+  if (orb) {
+    orb.style.setProperty('--lvl', live.lvl < 0.005 ? '0' : live.lvl.toFixed(3));
+    const label = mode === 'speaking' ? t('live.interrupt') : mode === 'idle' || mode === 'error' ? t('live.start') : orbStatusText(mode);
+    if (orb.getAttribute('aria-label') !== label) orb.setAttribute('aria-label', label);
+  }
+  setText($('#live-stage-status', root), orbStatusText(mode));
+  setText($('#live-stage-sub', root), orbSubText(mode, now));
+  setText($('#live-playback-state', root), speaking ? t('live.playing') : t('live.audio_idle'));
+}
+
+function ensureLoop() {
+  if (!live || live.raf || !activeNow() || typeof globalThis.requestAnimationFrame !== 'function') return;
+  const mine = live;
+  const tick = () => {
+    if (live !== mine) return;
+    mine.raf = 0;
+    const root = el();
+    paintOrb(root);
+    if (activeNow()) mine.raf = requestAnimationFrame(tick);
+  };
+  mine.raf = requestAnimationFrame(tick);
+}
+
+function refreshPreview(root) {
+  const preview = $('#live-preview', root);
+  const stage = $('#live-stage', root);
+  if (!preview || !live) return;
+  const stream = live.capture?.active ? live.capture.videoStream : null;
+  const mode = stream ? live.capture.videoMode : 'none';
+  if (stage) stage.dataset.video = mode;
+  if (preview.srcObject !== (stream || null)) {
+    preview.srcObject = stream || null;
+    if (stream) Promise.resolve(preview.play?.()).catch(() => {});
+  }
+  preview.hidden = !stream;
 }
 
 function refreshControls(root) {
@@ -480,42 +638,49 @@ function refreshControls(root) {
   }
   const badge = $('#live-badge', root);
   if (badge) badge.hidden = !active;
-  const statusText = $('#live-stage-status', root);
-  if (statusText) statusText.textContent = t(statusKey(state));
-  const pageStatus = $('#live-page-status', root);
-  if (pageStatus) pageStatus.textContent = t(statusKey(state));
-  const sub = $('#live-stage-sub', root);
-  if (sub) {
-    if (state.error) sub.textContent = state.error.code ? msgText(state.error) : String(state.error.detail || '');
-    else if (live.capture?.active) sub.textContent = t('live.indicator_active');
-    else sub.textContent = t('live.ready_to_start');
-  }
-  const devices = $('#live-devices', root);
-  if (devices) {
-    const bits = [];
-    bits.push(`<span class="chip sm">${ico(live.capture?.micReady ? 'check' : 'close', true)}${esc(t(live.capture?.micReady ? 'live.mic_on' : 'live.mic_off'))}</span>`);
-    if (live.capture?.videoMode === 'camera') bits.push(`<span class="chip sm">${ico('check', true)}${esc(t('live.camera_on'))}</span>`);
-    if (live.capture?.videoMode === 'screen') bits.push(`<span class="chip sm">${ico('check', true)}${esc(t('live.screen_on'))}</span>`);
-    devices.innerHTML = bits.join('');
-  }
   const startBtn = $('#live-start-btn', root);
   if (startBtn) startBtn.disabled = active || !!live.starting;
   const stopBtn = $('#live-stop-btn', root);
   if (stopBtn) stopBtn.disabled = !canStop || state.status === 'stopping';
   const interruptBtn = $('#live-interrupt-btn', root);
   if (interruptBtn) interruptBtn.disabled = !active;
-  const videoSelect = $('#live-video', root);
-  if (videoSelect) videoSelect.disabled = active || !!live.starting;
-  const indicator = $('#live-indicator', root);
-  if (indicator) indicator.hidden = !(live.capture?.active || active);
-  const playbackState = $('#live-playback-state', root);
-  if (playbackState) playbackState.textContent = live.playback?.playing ? t('live.playing') : t('live.audio_idle');
+  const micBtn = $('#live-mic-btn', root);
+  if (micBtn) {
+    micBtn.setAttribute('aria-pressed', live.muted ? 'true' : 'false');
+    setHtml($('.live-dock-icon', micBtn), ico(live.muted ? 'mic-off' : 'mic'));
+    setText($('.live-dock-label', micBtn), t(live.muted ? 'live.unmute' : 'live.mute'));
+  }
+  const chosen = active || live.starting ? (live.capture?.videoMode || live.videoChoice) : live.videoChoice;
+  for (const id of ['#live-cam-btn', '#live-screen-btn']) {
+    const btn = $(id, root);
+    if (!btn) continue;
+    btn.setAttribute('aria-pressed', chosen === btn.dataset.mode ? 'true' : 'false');
+    btn.disabled = active || !!live.starting;
+    btn.title = active ? t('live.video_locked') : '';
+  }
+  refreshPreview(root);
 }
 
 function refresh(root) {
   refreshControls(root);
   refreshDynamic(root);
   refreshEngineInUse(root);
+  paintOrb(root);
+  ensureLoop();
+}
+
+async function refreshDevices(root) {
+  const select = $('#live-mic', root);
+  const md = globalThis.navigator?.mediaDevices;
+  if (!select || !md?.enumerateDevices) return;
+  let devices = [];
+  try { devices = (await md.enumerateDevices()).filter((d) => d.kind === 'audioinput' && d.deviceId !== 'default' && d.deviceId !== 'communications'); } catch { return; }
+  const options = [`<option value="">${esc(t('live.mic_default'))}</option>`];
+  devices.forEach((d, i) => {
+    if (d.deviceId) options.push(`<option value="${esc(d.deviceId)}">${esc(d.label || t('live.mic_device_n', { n: raw(String(i + 1)) }))}</option>`);
+  });
+  select.innerHTML = options.join('');
+  select.value = devices.some((d) => d.deviceId === live?.micId) ? live.micId : '';
 }
 
 async function triggerBargeIn(root) {
@@ -557,10 +722,16 @@ async function startFlow(root) {
   live.starting = true;
   live.lastError = null;
   const token = ++live.token;
-  const videoMode = $('#live-video', root)?.value || 'none';
+  const videoMode = ['camera', 'screen'].includes(live.videoChoice) ? live.videoChoice : 'none';
   const inputMode = videoMode === 'none' ? 'audio' : 'omni';
   live.state = { ...initialState(), inputMode, status: 'starting' };
   live.state.error = null;
+  live.muted = false;
+  live.heardSound = false;
+  live.listenSince = 0;
+  live.lastVoiceAt = -Infinity;
+  // Create and resume the output context inside the click, before any await can lose the gesture.
+  try { void live.playback?.prepare?.(); } catch { /* later play reports */ }
   const capture = new LiveCapture({
     onUnit: (unit) => { void onAudioUnit(unit, token); },
     onError: (err) => {
@@ -571,6 +742,7 @@ async function startFlow(root) {
       refresh(root);
     },
   });
+  capture.deviceId = live.micId || null;
   live.capture = capture;
   refresh(root);
   let captureStarted = false;
@@ -589,7 +761,6 @@ async function startFlow(root) {
   }
   if (!live || live.token !== token || live.capture !== capture || captureStarted === false) { capture.stop(); return; }
   live.activeRequest = true;
-  try { live.playback?.prepare?.(); } catch { /* later play reports */ }
   refresh(root);
   try {
     const started = await api.liveStart(inputMode, collectParams(root));
@@ -644,6 +815,7 @@ async function stopFlow(root) {
   try { nextStatus = await api.liveStop(); } catch (e) { live.lastError = e?.message || String(e); }
   if (!live) return;
   live.state = initialState();
+  live.muted = false;
   if (nextStatus) {
     live.statusInfo = nextStatus;
     live.engineHeld = !!nextStatus?.engine?.running;
@@ -699,6 +871,29 @@ const ACTIONS = {
   'live-start': () => { if (el()) void startFlow(el()); },
   'live-stop': () => { if (el()) void stopFlow(el()); },
   'live-interrupt': () => { if (el()) void triggerBargeIn(el()); },
+  'live-orb': () => {
+    if (!el() || !live) return;
+    if (live.playback?.playing) void triggerBargeIn(el());
+    else if (!activeNow()) void startFlow(el());
+  },
+  'live-mute': () => {
+    if (!el() || !live) return;
+    live.muted = !live.muted;
+    live.capture?.setMuted?.(live.muted);
+    refresh(el());
+  },
+  'live-video': (b) => {
+    if (!el() || !live || activeNow() || live.starting) return;
+    live.videoChoice = live.videoChoice === b.dataset.mode ? 'none' : b.dataset.mode;
+    refresh(el());
+  },
+  'live-open-log': () => { openDlg($('#dlg-live-log', el())); },
+  'live-open-settings': () => {
+    const root = el();
+    if (!root) return;
+    openDlg($('#dlg-live-settings', root));
+    void refreshDevices(root);
+  },
   'live-confirm-yes': (b) => { void confirmCard(b.dataset.id, true, false); },
   'live-confirm-offline': (b) => { void confirmCard(b.dataset.id, true, true); },
   'live-confirm-decline': (b) => { void confirmCard(b.dataset.id, false, false); },
@@ -713,6 +908,8 @@ const ACTIONS = {
       live.statusInfo = status;
       drawShell(root, status);
       refresh(root);
+      openDlg($('#dlg-live-settings', root));
+      void refreshDevices(root);
       toast(t('live.paths_saved'), 'save');
     } catch (e) {
       toast(t('live.save_failed', { detail: e?.message || String(e) }), 'error');
@@ -748,6 +945,11 @@ export function onInput(e) {
 }
 
 export function onChange(e) {
+  const root = el();
+  if (root && live && root.contains(e.target) && e.target.id === 'live-mic') {
+    live.micId = e.target.value;
+    writeMicPref(live.micId);
+  }
   onInput(e);
 }
 
@@ -765,16 +967,32 @@ function onTaskProgress(payload) {
   if (el()) refreshDynamic(el());
 }
 
+/** A reply chunk that cannot be decoded or played is shown on screen: silence must never be silent. */
+function playReply(audio) {
+  const fail = (error) => {
+    if (!live) return;
+    live.lastError = t('live.audio_failed', { detail: String(error?.message || error) });
+    if (el()) refreshDynamic(el());
+  };
+  try {
+    const samples = float32FromBase64(audio);
+    if (samples.length) live.playback?.enqueue(samples)?.catch(fail);
+  } catch (error) {
+    fail(error);
+  }
+}
+
 function onLiveEvent(ev) {
   if (!live) return;
   const root = el();
   const wasStatus = live.state.status;
   reduceLiveEvent(live.state, ev, { now: performance.now() });
   if (ev.type === 'response.spoken.delta' && typeof ev.audio === 'string' && ev.audio.length > 0) {
-    try {
-      const samples = float32FromBase64(ev.audio);
-      if (samples.length) live.playback?.enqueue(samples).catch(() => {});
-    } catch { /* malformed/empty audio chunk is ignored, not logged */ }
+    playReply(ev.audio);
+  }
+  if (ev.type === 'session.created') {
+    live.listenSince = performance.now();
+    live.heardSound = false;
   }
   if (ev.type === 'live.started') {
     live.engineHeld = true;
@@ -826,7 +1044,7 @@ export async function render() {
     status = await api.liveStatus();
   } catch (e) {
     if (mine !== generation) return;
-    root.innerHTML = `<div class="page-head"><div><p class="t-eyebrow">${esc(t('live.eyebrow'))}</p><h1 class="t-display" id="h-live" tabindex="-1">${esc(t('common.live'))}</h1></div></div><div class="err-block" role="alert">${ico('error')}<div class="grow"><p class="t-meta">${esc(e?.message || String(e))}</p></div></div>`;
+    root.innerHTML = `<div class="page-head"><div><h1 class="t-display" id="h-live" tabindex="-1">${esc(t('common.live'))}</h1></div></div><div class="err-block" role="alert">${ico('error')}<div class="grow"><p class="t-meta">${esc(e?.message || String(e))}</p></div></div>`;
     return;
   }
   if (mine !== generation || !root.isConnected) return;
@@ -843,6 +1061,14 @@ export async function render() {
     paramsDirty: false,
     lastError: null,
     bargeLatched: false,
+    videoChoice: 'none',
+    micId: readMicPref(),
+    muted: false,
+    heardSound: false,
+    listenSince: 0,
+    lastVoiceAt: -Infinity,
+    lvl: 0,
+    raf: 0,
   };
   drawShell(root, status);
   refresh(root);

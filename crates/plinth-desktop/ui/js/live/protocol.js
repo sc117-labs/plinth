@@ -26,8 +26,9 @@ export function bytesToBase64(bytes) {
   return btoa(binary);
 }
 
-/** Decodes little-endian float32 PCM from base64; padding may be missing and URL-safe chars accepted. */
-export function float32FromBase64(text, maxSamples = 24 * 120) {
+/** Decodes little-endian float32 PCM from base64; padding may be missing and URL-safe chars accepted.
+ *  The engine sends one reply chunk per unit, about a second of 24 kHz audio; the cap is 60 s. */
+export function float32FromBase64(text, maxSamples = 24000 * 60) {
   const bytes = decodeBase64Loose(text, maxSamples * 4);
   if (bytes.length % 4 !== 0) throw new Error('float32 PCM length must be a multiple of 4');
   const count = bytes.length / 4;
@@ -49,6 +50,14 @@ export function rms(samples) {
   let sum = 0;
   for (let i = 0; i < samples.length; i += 1) sum += samples[i] * samples[i];
   return Math.sqrt(sum / samples.length);
+}
+
+/** RMS of what an AnalyserNode heard last; 0 where the webview has no analyser. */
+export function analyserLevel(analyser) {
+  if (!analyser?.getFloatTimeDomainData) return 0;
+  const data = new Float32Array(analyser.fftSize);
+  analyser.getFloatTimeDomainData(data);
+  return rms(data);
 }
 
 export function initialState() {
@@ -297,11 +306,17 @@ export function reduceLiveEvent(state, event, meta = {}) {
     return state;
   }
   if (type === 'response.spoken.end') {
-    const text = typeof event.full_text === 'string' && event.full_text.trim() ? event.full_text : state.currentText;
+    // One unit ends here; the turn only ends on turn_eos or when the model goes back to listening.
+    if (event.reason === 'slot_eos' || event.reason === 'tts_pad') return state;
+    const full = typeof event.full_text === 'string' ? event.full_text : '';
+    // full_text on turn_eos is that last unit's text, already appended by its delta.
+    let text = state.currentText;
+    if (!text.trim() || full.startsWith(text)) text = full || text;
+    else if (full && !text.endsWith(full)) text += full;
     if (text.trim()) pushTranscript(state, text, false, state.firstAudioMs);
     state.currentText = '';
     state.currentStartedAt = null;
-    state.awaitingFirstAudio = false;
+    if (event.reason !== 'listen') state.awaitingFirstAudio = false;
     return state;
   }
   if (type === 'response.unit.metrics') {
