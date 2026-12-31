@@ -1150,6 +1150,7 @@ struct FakePi {
     fail: Mutex<Option<String>>,
     started: Mutex<Vec<(PathBuf, String)>>,
     full: Mutex<Vec<bool>>,
+    live_model: bool,
 }
 
 impl PiDriver for FakePi {
@@ -1157,11 +1158,12 @@ impl PiDriver for FakePi {
         self.started.lock().unwrap().push((folder, task));
         self.full.lock().unwrap().push(full);
         let failure = self.fail.lock().unwrap().clone();
+        let live_model = self.live_model;
         *self.tx.lock().unwrap() = Some(events);
         Box::pin(async move {
             match failure {
                 Some(e) => Err(e),
-                None => Ok(PiTurn { conversation: 5, request: "req-1".into() }),
+                None => Ok(PiTurn { conversation: 5, request: "req-1".into(), live_model }),
             }
         })
     }
@@ -1206,6 +1208,22 @@ fn pi_request(f: &Fx, driver: &Arc<FakePi>, task: &str) -> TaskRequest {
 
 fn write_call(path: &str) -> Value {
     json!({ "server": "file", "tool": "write", "arguments": json!({ "path": path, "content": "hi" }).to_string(), "diff": format!("--- {path}\n+++ {path}\n+hi\n"), "path": path })
+}
+
+#[tokio::test]
+async fn has_live_model_run_tracks_only_running_pi_tasks_on_the_live_engine() {
+    let f = fx();
+    let pi = Arc::new(FakePi { live_model: true, ..Default::default() });
+    assert!(!f.hub.has_live_model_run());
+    let id = f.hub.propose_task(pi_request(&f, &pi, "use the Live model"));
+    f.hub.click_task(&id, true, None).await.unwrap();
+    wait_until("pi started", || pi.tx.lock().unwrap().is_some()).await;
+    wait_until("run records pi live model", || f.hub.has_live_model_run()).await;
+    pi.delta("done");
+    pi.done("done", Value::Null);
+    let last = finished(&f).await;
+    assert_eq!(last["state"], "done");
+    assert!(!f.hub.has_live_model_run(), "a finished run no longer pins the Live engine");
 }
 
 #[tokio::test]

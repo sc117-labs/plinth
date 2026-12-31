@@ -96,6 +96,8 @@ pub type BoxFut<T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Sen
 pub struct PiTurn {
     pub conversation: i64,
     pub request: String,
+    /// True when this turn runs on the Live engine (so ending the call must keep that engine alive for it).
+    pub live_model: bool,
 }
 
 pub trait PiDriver: Send + Sync {
@@ -180,6 +182,7 @@ pub struct PlanItem {
 struct PiRef {
     driver: Arc<dyn PiDriver>,
     request: String,
+    live_model: bool,
 }
 
 struct RunInner {
@@ -503,6 +506,18 @@ impl Hub {
         self.current_run().filter(|r| r.active())
     }
 
+    /// Whether a running Pi task is using the Live engine for its requests, so ending the voice
+    /// call must not kill the model underneath it.
+    pub fn has_live_model_run(&self) -> bool {
+        let runs: Vec<Arc<Run>> = {
+            let st = self.inner.st.lock().unwrap_or_else(|p| p.into_inner());
+            st.runs.iter().filter(|r| r.active()).cloned().collect()
+        };
+        runs.iter().any(|r| {
+            r.inner.lock().unwrap_or_else(|p| p.into_inner()).pi.as_ref().is_some_and(|p| p.live_model)
+        })
+    }
+
     pub fn runs(&self) -> Vec<Arc<Run>> {
         self.inner.st.lock().unwrap_or_else(|p| p.into_inner()).runs.iter().cloned().collect()
     }
@@ -813,7 +828,7 @@ impl Hub {
         let stop_now = {
             let mut g = run.inner.lock().unwrap_or_else(|p| p.into_inner());
             g.access = req.access;
-            g.pi = Some(PiRef { driver: driver.clone(), request: turn.request.clone() });
+            g.pi = Some(PiRef { driver: driver.clone(), request: turn.request.clone(), live_model: turn.live_model });
             g.stop_requested
         };
         if stop_now {

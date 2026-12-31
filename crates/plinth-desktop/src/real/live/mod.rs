@@ -261,7 +261,30 @@ async fn stop_owned_session_engine(app: &Arc<App>, handle: Option<&AppHandle>, r
     {
         app.cross_test_gate("live_after_stopped_before_kill").await;
     }
-    if let Some(mut e) = engine_slot.take() {
+    // A running Pi task may be using the Live engine's chat endpoint. Ending the voice call keeps
+    // that engine until Pi finishes, then releases it if no new call has taken over the slot.
+    let keep_for_pi = reason == "stopped" && app.live.agent.has_live_model_run();
+    if keep_for_pi {
+        let engine_gen = engine_slot.as_ref().map(|e| e.generation);
+        let app2 = app.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                if !app2.live.agent.has_live_model_run() {
+                    break;
+                }
+            }
+            if app2.live.session.lock().await.is_some() {
+                return;
+            }
+            let mut slot = app2.live.engine.lock().await;
+            if slot.as_ref().map(|e| e.generation) == engine_gen {
+                if let Some(mut e) = slot.take() {
+                    e.kill_owned().await;
+                }
+            }
+        });
+    } else if let Some(mut e) = engine_slot.take() {
         e.kill_owned().await;
     }
     drop(engine_slot);

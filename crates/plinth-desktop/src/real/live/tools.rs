@@ -1790,6 +1790,21 @@ async fn handle_server_event_inner(app: Arc<App>, handle: AppHandle, gen: u64, e
     if ty == "session.closed" {
         emit_live(&handle, json!({ "type": "live.session_closed", "reason": event["reason"], "diagnostic": event["diagnostic"] }));
     }
+    if matches!(ty.as_str(), "session.closed" | "live.socket_closed") {
+        // The backend session is gone for good: clear it so live_status cannot report it active and
+        // a page reload never offers to attach to a dead session. The engine stays separately stoppable.
+        let dead = {
+            let mut slot = app.live.session.lock().await;
+            if slot.as_ref().is_some_and(|s| s.generation == gen) {
+                slot.take()
+            } else {
+                None
+            }
+        };
+        if let Some(s) = dead {
+            s.stop();
+        }
+    }
 }
 
 /// Clicking a card is the only way a write tool runs. `offline_pilot` is accepted only when the
