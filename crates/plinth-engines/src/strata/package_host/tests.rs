@@ -665,7 +665,9 @@ fn synthetic_host(library: &Path, doc: Doc, accepted_sequence: u64) -> VerifiedP
             sequence,
             accepted_sequence,
         }),
+        publisher_feed: None,
         budget: None,
+        publisher_feed_keys: None,
     }
 }
 
@@ -3689,4 +3691,268 @@ fn failed_install_does_not_refund_bytes_held_by_a_surviving_hardlink() {
                 .then_some(entry.path())
         })
         .any(|path| path.exists()));
+}
+
+// ---- Strata publisher-signed update feed: package host and reopen ----
+
+struct TestFeedSigner {
+    id: &'static str,
+    public: &'static str,
+    pair: ring::signature::Ed25519KeyPair,
+}
+
+impl TestFeedSigner {
+    fn new() -> Self {
+        use base64::prelude::{Engine as _, BASE64_STANDARD};
+        use ring::signature::{Ed25519KeyPair, KeyPair};
+        let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
+        let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let id: &'static str = Box::leak("a1b2c3d4e5f60708".to_string().into_boxed_str());
+        let public: &'static str = Box::leak(
+            BASE64_STANDARD
+                .encode(pair.public_key().as_ref())
+                .into_boxed_str(),
+        );
+        Self { id, public, pair }
+    }
+
+    fn keys(&self) -> &'static [(&'static str, &'static str)] {
+        Box::leak(vec![(self.id, self.public)].into_boxed_slice())
+    }
+
+    fn feed(&self, entries: &[&Asset], expires_at: Option<&str>, sequence: u64) -> TrustedPublisherFeed {
+        use base64::prelude::{Engine as _, BASE64_STANDARD};
+        let row = |asset: &Asset| {
+            json!({
+                "platform": "windows-x86_64",
+                "url": asset.source.name,
+                "size": asset.source.size,
+                "sha256": asset.source.sha256,
+            })
+        };
+        let rows: Vec<_> = entries.iter().map(|asset| row(asset)).collect();
+        let mut engine_rows = Vec::new();
+        let mut shape_rows = Vec::new();
+        let mut control_rows = Vec::new();
+        for (asset, row) in entries.iter().zip(rows.iter()) {
+            match asset.key.track.kind {
+                Kind::Control => control_rows.push(row.clone()),
+                Kind::Drafter { .. } => {}
+                _ => {
+                    let mut r = row.clone();
+                    r["shape"] = json!("q4_lite");
+                    r["backend"] = json!("cuda");
+                    r["variant"] = json!("cuda13");
+                    r["version"] = json!(asset.key.version);
+                    shape_rows.push(r.clone());
+                    engine_rows.push(r);
+                }
+            }
+        }
+        let doc = json!({
+            "schema_version": 1,
+            "feed": "strata-updates",
+            "channel": "stable",
+            "sequence": sequence,
+            "expires_at": expires_at,
+            "engine": {"packages": engine_rows},
+            "shape_engines": {"packages": shape_rows},
+            "dsv41": {"packages": []},
+            "drafters": {"packages": []},
+            "control": {"version": "0.1.99", "packages": control_rows},
+        });
+        let bytes = serde_json::to_vec(&doc).unwrap();
+        let sig = self.pair.sign(&bytes);
+        let sig_json = json!({
+            "alg": "ed25519",
+            "key_id": self.id,
+            "value": BASE64_STANDARD.encode(sig.as_ref()),
+        })
+        .to_string();
+        let mut trust = crate::strata::publisher_feed::Trust::with_keys(&[(self.id, self.public)]);
+        // For the expired fixture the caller wants the stored proof (launch path), which ignores expiry.
+        if expires_at.is_some() {
+            TrustedPublisherFeed::verify_stored_with_keys(&bytes, &sig_json, &[(self.id, self.public)]).unwrap()
+        } else {
+            trust.accept("strata-feed.json", &bytes, &sig_json).unwrap()
+        }
+    }
+}
+
+fn install_from_publisher_feed_result(
+    library: &Path,
+    package: &SyntheticArchivePackage,
+    feed: &TrustedPublisherFeed,
+    keys: &'static [(&'static str, &'static str)],
+) -> (Result<Installed>, Arc<ArchiveDownloader>) {
+    let downloader = Arc::new(ArchiveDownloader {
+        bytes: package.archive.clone(),
+        budget: None,
+        calls: AtomicUsize::new(0),
+        cancel_after_download: None,
+    });
+    let updater = Updater::new(Library::new(library.to_path_buf()), &[], None)
+        .unwrap()
+        .with_downloader(downloader.clone())
+        .with_test_publisher_feed_keys(keys);
+    let mut target = package.target.clone();
+    target.trust = ChecksumTrust::PublisherFeed;
+    let result = install_verified_package_with_feed(
+        &updater,
+        &package.asset,
+        &target,
+        Some(feed),
+        &NoProgress,
+    );
+    (result, downloader)
+}
+
+fn install_from_publisher_feed(
+    library: &Path,
+    package: &SyntheticArchivePackage,
+    feed: &TrustedPublisherFeed,
+    keys: &'static [(&'static str, &'static str)],
+) -> Installed {
+    install_from_publisher_feed_result(library, package, feed, keys)
+        .0
+        .unwrap()
+}
+
+#[test]
+fn verified_feed_installs_packages_and_reopens_offline_without_a_manifest() {
+    let signer = TestFeedSigner::new();
+    let keys = signer.keys();
+    let lib = tempdir().unwrap();
+    let library = lib.path();
+    let engine = synthetic_archive_package(b"feed engine payload", "0.1.77", "feed-build", "v0.2.30");
+    let control = synthetic_control_archive_package(b"feed control payload", "0.1.77", "v0.2.30");
+    let feed = signer.feed(&[&engine.asset, &control.asset], None, 173);
+
+    let installed_engine = install_from_publisher_feed(library, &engine, &feed, keys);
+    let installed_control = install_from_publisher_feed(library, &control, &feed, keys);
+    let host = VerifiedPackageHost::new_with_sources(library, None, None, None).unwrap();
+    assert!(host.publisher_feed_path(&installed_engine.key).is_file());
+    assert!(host.publisher_feed_signature_path(&installed_engine.key).is_file());
+    assert!(host.publisher_feed_path(&installed_control.key).is_file());
+    assert!(host.publisher_feed_signature_path(&installed_control.key).is_file());
+
+    // The record wire shape is unchanged from v0.2.6's deny_unknown_fields VerificationRecord:
+    // extra feed files live beside it, so an older release can still parse the record.
+    let record: serde_json::Value = serde_json::from_slice(
+        &fs::read(host.verification_record_path(&installed_engine.key)).unwrap(),
+    )
+    .unwrap();
+    let mut keys_in_record: Vec<&str> = record.as_object().unwrap().keys().map(String::as_str).collect();
+    keys_in_record.sort();
+    assert_eq!(
+        keys_in_record,
+        vec![
+            "archive_name",
+            "archive_sha256",
+            "archive_size",
+            "asset",
+            "files",
+            "key",
+            "manifest_sequence",
+            "schema",
+        ]
+    );
+
+    // Offline reopen with no manifest and no in-memory feed: the stored feed and .sig are
+    // re-verified with the embedded-key path (test keys here) and the exact entry authorizes it.
+    let reopen_host = VerifiedPackageHost::new_with_sources(library, None, None, None)
+        .unwrap()
+        .with_test_publisher_keys(keys);
+    let reopen_policy = SignedPackagePolicy::new_optional(None, None, None, &reopen_host).unwrap();
+    let reopen_store = Store::new(library, &reopen_policy).unwrap();
+    assert_eq!(
+        reopen_store.open(&installed_engine.root).unwrap().key,
+        installed_engine.key
+    );
+    assert_eq!(
+        reopen_store.open(&installed_control.root).unwrap().key,
+        installed_control.key
+    );
+
+    // A newer feed that drops these versions does not invalidate the stored proof.
+    let newer = signer.feed(&[], None, 174);
+    let newer_host = VerifiedPackageHost::new_with_sources(library, None, None, Some(&newer))
+        .unwrap()
+        .with_test_publisher_keys(keys);
+    let newer_policy = SignedPackagePolicy::new_optional(None, Some(&newer), None, &newer_host).unwrap();
+    let newer_store = Store::new(library, &newer_policy).unwrap();
+    assert_eq!(
+        newer_store.open(&installed_engine.root).unwrap().key,
+        installed_engine.key
+    );
+
+    // One changed byte in the stored feed is detected at reopen.
+    let feed_path = host.publisher_feed_path(&installed_engine.key);
+    let mut stored = fs::read(&feed_path).unwrap();
+    let i = stored.len() / 2;
+    stored[i] ^= 1;
+    fs::write(&feed_path, &stored).unwrap();
+    let err = reopen_store.open(&installed_engine.root).unwrap_err();
+    assert!(err.to_string().contains("stored Strata publisher feed"), "{err}");
+}
+
+#[test]
+fn expired_publisher_feed_blocks_new_acceptance_but_not_reopen_of_installed_packages() {
+    let signer = TestFeedSigner::new();
+    let keys = signer.keys();
+    let lib = tempdir().unwrap();
+    let library = lib.path();
+    let engine = synthetic_archive_package(b"expired feed engine", "0.1.77", "expired-build", "v0.2.30");
+    let valid_feed = signer.feed(&[&engine.asset], None, 173);
+    let expired_feed = signer.feed(&[&engine.asset], Some("2020-01-01T00:00:00Z"), 173);
+
+    // The same signed bytes are refused for a new install/acceptance and for a new package install.
+    let mut trust = crate::strata::publisher_feed::Trust::with_keys(&[(signer.id, signer.public)]);
+    let err = trust
+        .accept("strata-feed.json", expired_feed.raw(), expired_feed.signature())
+        .unwrap_err();
+    assert!(matches!(err, crate::strata::publisher_feed::Problem::Expired { .. }), "{err:?}");
+    assert_eq!(trust.highest("strata-feed.json"), 0);
+    let (result, _downloader) = install_from_publisher_feed_result(library, &engine, &expired_feed, keys);
+    assert!(result.unwrap_err().to_string().contains("expired"));
+
+    // Install while valid, then replace the stored proof with the now-expired feed: reopening stays
+    // exempt from expiry and still re-verifies the signature and exact entry.
+    let installed = install_from_publisher_feed(library, &engine, &valid_feed, keys);
+    let host = VerifiedPackageHost::new_with_sources(library, None, None, None)
+        .unwrap()
+        .with_test_publisher_keys(keys);
+    fs::write(host.publisher_feed_path(&installed.key), expired_feed.raw()).unwrap();
+    fs::write(host.publisher_feed_signature_path(&installed.key), expired_feed.signature()).unwrap();
+    let policy = SignedPackagePolicy::new_optional(None, None, None, &host).unwrap();
+    let store = Store::new(library, &policy).unwrap();
+    assert_eq!(store.open(&installed.root).unwrap().key, installed.key);
+}
+
+#[test]
+fn install_time_rechecks_expired_feed_and_persisted_watermark() {
+    let signer = TestFeedSigner::new();
+    let keys = signer.keys();
+    let lib = tempdir().unwrap();
+    let library = lib.path();
+    let engine = synthetic_archive_package(b"recheck feed engine", "0.1.77", "recheck-build", "v0.2.30");
+
+    let expired = signer.feed(&[&engine.asset], Some("2020-01-01T00:00:00Z"), 173);
+    let (result, downloader) = install_from_publisher_feed_result(library, &engine, &expired, keys);
+    let err = result.expect_err("expired feed must be refused at install time").to_string();
+    assert!(err.contains("expired"), "{err}");
+    assert_eq!(downloader.calls.load(Ordering::SeqCst), 0, "nothing downloaded for an expired feed");
+
+    let replayed = signer.feed(&[&engine.asset], None, 173);
+    let cache = library.join("cache").join("engines");
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(
+        cache.join("strata-feed-trust.json"),
+        br#"{"feeds":{"strata-feed.json":174}}"#,
+    )
+    .unwrap();
+    let (result, downloader) = install_from_publisher_feed_result(library, &engine, &replayed, keys);
+    let err = result.expect_err("replayed feed must be refused at install time").to_string();
+    assert!(err.contains("already accepted") || err.contains("older feed"), "{err}");
+    assert_eq!(downloader.calls.load(Ordering::SeqCst), 0, "nothing downloaded for a replayed feed");
 }

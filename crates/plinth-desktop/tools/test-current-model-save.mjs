@@ -181,7 +181,7 @@ test('the refusal is worded in the language the page is in (zh-CN)', async () =>
     assert.equal(result.ok, false);
     assert.equal(S.current.repo, OLD.repo);
     assert.equal(toasts.length, 1);
-    assert.match(toastTexts()[0], /模型选择没有保存下来：Access is denied\. \(os error 5\)。/);
+    assert.match(toastTexts()[0], /模型选择没有保存下来：Access is denied\. \(os error 5\)；/);
     assert.match(toastTexts()[0], /请再试一次/);
   } finally {
     I.setLanguage('en');

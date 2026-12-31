@@ -218,6 +218,8 @@ export class Lz {
   [Symbol.toPrimitive]() { return this.toString(); }
 }
 export const lz = (key, params) => new Lz(key, params);
+/** Joins translated sentences: a part that already ends in punctuation gets only the space English needs; Chinese strings carry no full stop, so they get the separator. */
+export const sentences = (...parts) => parts.filter(Boolean).reduce((a, b) => `${a}${/[.!?。！？…；：:]\s*$/.test(a) ? (isEn() ? ' ' : '') : t('sep.sentence')}${b}`);
 
 /* ---------- messages from the backend ---------- */
 

@@ -2,7 +2,7 @@
 import { $, $$, esc, ico, toast, bad, go, tabBar, fmtGb, fmtNum, verdictBadge, hint, openDlg, closeDlg, errorBlock, errParts, ENGINE_NAME, ENGINE_KIND, gb, importBar, applyVars, patchBar, patchText, authorLabel, quantLabel, candidateRows, setCandidateTicks } from '../util.js';
 import { flip } from '../motion.js';
 import { S, notify, librarySelection, setCurrent, live, refresh, realFileName } from '../store.js';
-import { ensureModels, idOf, rowOf, visionBadge, multimodalBadge, modelSettingsBlock } from '../hub.js';
+import { ensureModels, idOf, rowOf, visionBadge, multimodalBadge, modelSettingsBlock, foldMore } from '../hub.js';
 import { projectorNote } from '../visionstate.js';
 import { packInLibrary, packLine, publishedPack } from '../nativepack.js';
 import { cardFamilyIcon } from '../modelfamily.js';
@@ -11,7 +11,7 @@ import { api, listen } from '../api.js';
 import { importStorageHtml } from '../importstorage.js';
 import { imeKeystroke } from '../compose.js';
 import { quantOf } from '../modelidentity.js';
-import { t, th, ta, lz, raw, msgText } from '../i18n.js';
+import { t, th, ta, lz, raw, msgText, sentences } from '../i18n.js';
 
 const el = () => $('[data-view=models]');
 const M = { tab: 'rec', tier: null, query: '', list: [], picks: null, loading: false, error: null, loadingMore: false, next: null, moreError: null, searched: false, imp: null, detail: null, sel: null, probe: null, mtp: new Map(), mtpTask: null, mtpConfirm: null, mtpMode: 'safe' };
@@ -234,7 +234,7 @@ function mtpConfirmHtml(path, s) {
   const p = M.mtpConfirm.plan, mode = M.mtpMode;
   const safe = p.safe_available, inplace = p.in_place_available;
   const opt = (m, label, needs, on, warn) => `<button class="row${mode === m ? ' sel' : ''}" role="radio" aria-checked="${mode === m}" data-action="mtp-mode" data-mode="${m}" ${on ? '' : 'aria-disabled="true"'}>
-      <span class="grow"><span class="t-item">${label}</span><span class="t-meta">${t('models.mtp_needs_free', { gb: fmtGb(needs / 1e9) })}${warn ? ' ' + t('models.mtp_in_place_warning') : ''}</span></span></button>`;
+      <span class="grow"><span class="t-item">${label}</span><span class="t-meta">${sentences(t('models.mtp_needs_free', { gb: fmtGb(needs / 1e9) }), warn ? t('models.mtp_in_place_warning') : '')}</span></span></button>`;
   return `<div class="mtp-notice"><p class="t-item">${t('models.mtp_confirm_title')}</p>
     <p class="t-meta mono">${esc(p.patch_path)} · ${fmtGb(p.patch_bytes / 1e9)}</p>
     <div class="file-list" role="radiogroup" aria-label="${ta('models.mtp_mode')}">
@@ -732,7 +732,7 @@ function importHtml() {
   return `<section class="card" aria-labelledby="h-imp">
     <header><h2 class="t-card" id="h-imp">${t('common.i_already_have_model_files')}</h2>${ico('folder')}</header>
     <p class="t-meta">${t('models.choose_the_folder_that_holds')}${hint('hardlink', t('common.what_is_a_hard_link'))}</p>
-    <p class="t-meta" id="import-folder-guidance">${t('models.import_folder_guidance')}</p>
+    ${foldMore('import-guidance', `<p class="t-meta" id="import-folder-guidance">${t('models.import_folder_guidance')}</p>`)}
     <div class="input-row"><input class="input mono" id="imp-path" placeholder="${ta('common.d_models_some_model')}" value="${esc(path)}" aria-label="${ta('models.model_folder_path')}" autocomplete="off"><button class="btn btn-outline" id="imp-pick" data-action="imp-pick">${ico('folder', true)}${t('models.choose_folder')}</button><button class="btn btn-primary" id="imp-scan" data-action="imp-scan">${ico('search', true)}${t('common.check')}</button></div>
     ${insideLibraryHint ? `<p class="t-meta" id="import-inside-library-hint" role="status">${ico('info', true)} ${esc(t('msg.lib_import_inside'))}</p>` : ''}
     ${topLevelHint ? `<p class="t-meta" id="import-local-model-top-level-hint" role="status">${ico('info', true)} ${topLevelHint}</p>` : ''}

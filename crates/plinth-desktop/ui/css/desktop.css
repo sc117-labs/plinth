@@ -974,3 +974,60 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
   .studio-grid .slab h2.swap, .studio-grid .slab .emblem.bump,
   .studio-grid .slab .emblem.bump .e1, .slab-status .dot { animation: none; }
 }
+
+/* ---------- long explanations behind "Details" ---------- */
+.fold-more > summary, .download-about > summary { width: fit-content; cursor: pointer; }
+.fold-more > summary ~ * { display: block; margin-top: var(--space-4); }
+.download-about[open] > summary { margin-bottom: var(--space-10); }
+.eng-dev { display: block; }
+.eng-dev > summary { cursor: pointer; }
+.eng-dev > :not(summary) { margin-top: var(--space-12); }
+#custom-engine-stage { display: grid; gap: var(--space-10); }
+
+/* ---------- narrow windows ---------- */
+/* A page is one column that is never wider than the window: a long title or button row wraps instead of pushing it out. */
+.view { grid-template-columns: minmax(0, 1fr); }
+@media (max-width: 760px) {
+  .page-head { flex-direction: column; align-items: flex-start; gap: var(--space-10); }
+  .page-head > * { min-width: 0; max-width: 100%; }
+  .page-head .t-meta { max-width: 100%; }
+  .page-head .chips, .page-title-row { flex-wrap: wrap; }
+}
+@media (max-width: 900px) {
+  /* The toolbar stays on one line: the guide and update entries keep their icon, their words stay for screen readers. */
+  .top-actions { flex-wrap: nowrap; }
+  #guide-open > span, .upd-badge > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  #status-pill { min-width: 0; white-space: nowrap; overflow: hidden; }
+  #status-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  #status-live { display: none; }
+}
+@media (max-width: 640px) {
+  :root { --layout-rail-width: 80px; }
+  .rail { padding-inline: var(--space-4); }
+  .rail .rail-ind { inset-inline: var(--space-4); }
+  .topbar { padding-inline: var(--space-16); }
+  #status-pill { flex: 1 1 160px; }
+  .g-3 { grid-template-columns: minmax(0, 1fr); }
+  .hl-row { flex-wrap: wrap; }
+  /* a table scrolls sideways in its wrapper; its words are not broken into columns of letters */
+  .tbl-wrap .tbl :is(th, td) { white-space: nowrap; }
+  .hl-row > code.grow { flex: 1 1 100%; min-width: 0; overflow-wrap: anywhere; }
+  /* a bar stuck to the bottom would cover half of a short, narrow window */
+  .save-bar { position: static; }
+  .download-metrics, .download-section .download-metrics { grid-template-columns: repeat(auto-fit, minmax(110px, 1fr)); }
+  /* without its words the update entry still differs from the downloads entry beside it */
+  .upd-badge { background: var(--color-badge-sand); color: var(--color-badge-ink); }
+  .download-entry > span[data-i18n] { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+}
+
+/* Short windows: all eight rail entries fit, so Settings and Help never scroll out of sight. 400px is the window's smallest height. */
+@media (max-height: 640px) {
+  .rail { padding-block: var(--space-8); }
+  .rail .brand { margin-bottom: 0; }
+  .rail-item { min-height: 50px; gap: var(--space-4); }
+}
+@media (max-height: 500px) {
+  .rail { gap: 0; padding-block: var(--space-4); }
+  .rail .brand { display: none; }
+  .rail-item { min-height: 44px; gap: 0; }
+}

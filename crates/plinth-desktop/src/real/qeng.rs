@@ -2541,6 +2541,9 @@ mod write_cap_tests {
         let basalt_size = estimated_write(&lib, EngineId::Basalt, &m);
         assert_ne!(basalt_size, basalt::PACK_BYTES);
         assert!(basalt_size < basalt::PACK_BYTES, "a 4-byte file does not need the reference model's 36.9 GB: {basalt_size}");
+        let basalt_ada_size = estimated_write(&lib, EngineId::BasaltAda, &m);
+        assert_eq!(basalt_ada_size, basalt_size, "Basalt-Ada shares the Basalt pre-install estimate");
+        assert!(basalt_ada_size > (15 << 20), "not the 15 MiB fallback: {basalt_ada_size}");
         let strata_size = estimated_write(&lib, EngineId::Strata, &m);
         assert!(strata_size < 24_900_000_000, "{strata_size}");
         // a Strata native pack needs only its small tokenizer conversion, sized from the files it reads

@@ -646,6 +646,18 @@ impl GithubClient {
         })
     }
 
+    /// Fetch one exact address as raw bytes, without any text decoding. Used where a signature or
+    /// metadata digest covers the exact bytes served (the Strata publisher feed).
+    pub(crate) fn get_bytes_exact(&self, url: &str) -> std::result::Result<Vec<u8>, String> {
+        let http = self.http.clone();
+        let url = url.to_owned();
+        run(async move {
+            let response = http.get(url).send().await.map_err(|e| e.to_string())?;
+            if !response.status().is_success() { return Err(format!("HTTP {}", response.status().as_u16())); }
+            response.bytes().await.map(|b| b.to_vec()).map_err(|e| e.to_string())
+        })
+    }
+
     pub fn get_text(&self, official_url: &str) -> Result<String> {
         let mut last = String::from("no address answered");
         for u in self.download_urls(official_url) {

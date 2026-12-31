@@ -111,12 +111,12 @@ function assertNewGuidanceSemantics(text, lang) {
     }
   } else {
     assert.match(text, /预览是只读的/);
-    assert.match(text, /模型库内的文件夹也可以选择[^。]*仅用于该预览/);
+    assert.match(text, /模型库内的文件夹也可以选择[^。；]*仅用于该预览/);
     assert.match(text, /预览不会登记、移动或改动文件/);
     assert.match(text, /也不能在此导入或收录/);
     assert.match(text, /实际导入仍需选择模型库外的原始模型文件夹/);
     assert.match(text, /导入会把模型加入模型库/);
-    for (const sentence of text.split('。').filter(Boolean)) {
+    for (const sentence of text.split(/[。；]/).filter(Boolean)) {
       assert.ok(!(sentence.includes('导入') && sentence.includes('只读')),
         `read-only must not describe actual import: ${sentence}`);
     }
@@ -164,7 +164,7 @@ test('empty library and existing-model library share import-open and its guidanc
     S.settings = { library_root: 'F:/library', library_files: {} };
     S.instance = { state: 'stopped' };
     assets.render();
-    assert.equal(hasImportOpen(viewAssets.innerHTML), 3, `${lang}: empty library has header/empty/detail import-open entries`);
+    assert.equal(hasImportOpen(viewAssets.innerHTML), 2, `${lang}: empty library has one header and one empty-state import-open entry`);
     assert.ok(viewAssets.innerHTML.includes(escHtml(t('common.i_already_have_model_files'))));
     assert.ok(viewAssets.innerHTML.includes(escHtml(t('assets.the_library_is_empty'))));
 

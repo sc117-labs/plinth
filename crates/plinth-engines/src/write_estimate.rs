@@ -147,7 +147,7 @@ pub fn preview(lib: &Library, engine: EngineId, model: &ModelFiles) -> Option<Es
             let (steps, exact) = strata_gguf_steps(lib, model);
             Some(Estimate { bytes: steps.iter().sum(), exact })
         }
-        EngineId::Basalt => Some(basalt_pack_bytes(lib, model)),
+        EngineId::Basalt | EngineId::BasaltAda => Some(basalt_pack_bytes(lib, model)),
         EngineId::Polystrata => Some(polystrata_tokenizer_bytes(lib, model)),
         _ => None,
     }
@@ -219,6 +219,21 @@ mod tests {
         // and neither is the reference model's measured size
         assert_ne!(basalt_pack_bytes(&lib, &ms).bytes, crate::basalt::PACK_BYTES);
         assert_ne!(strata_gguf_steps(&lib, &ms).0, STRATA_VERIFIED);
+    }
+
+    #[test]
+    fn basalt_ada_preview_uses_the_same_pack_estimate_as_basalt() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let p = file(t.path(), "m.gguf", &[("blk.0.attn_q.weight", &[100, 100], 8)], 4096);
+        let m = model_of(&p);
+        let basalt = preview(&lib, EngineId::Basalt, &m);
+        let ada = preview(&lib, EngineId::BasaltAda, &m);
+        assert_eq!(ada, basalt, "Basalt-Ada shares the Basalt pack estimate");
+        assert_eq!(ada, Some(basalt_pack_bytes(&lib, &m)));
+        let estimated = ada.unwrap();
+        assert!(!estimated.exact);
+        assert!(estimated.bytes > (15 << 20), "not the 15 MiB no-preview fallback: {}", estimated.bytes);
     }
 
     #[test]

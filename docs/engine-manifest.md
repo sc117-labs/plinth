@@ -5,6 +5,14 @@ Status: implemented in `crates/plinth-engines/src/engine_manifest.rs` and `crate
 are signed with a different test key (`8B4C0D1E2F3A4B5C`) that no released Plinth accepts — see "What is left" at
 the end.
 
+**For Strata the manifest is optional and never limits which versions can be installed.** Strata publishes its own
+Ed25519-signed `strata-feed.json` + `.sig` with the files of each release; Plinth embeds that publisher public key
+(`crates/plinth-engines/src/strata/publisher_feed.rs`) and trusts exact `(name, size, SHA-256)` entries from the
+verified feed at the same rank as this manifest (`ChecksumTrust::PublisherFeed`). A Strata install, update, pair
+registration, reopen or launch succeeds with a verified publisher feed (or the feed + `.sig` stored with the installed
+pair) even when this Plinth manifest is missing, stale, expired, has a lower sequence, or does not list the version.
+The manifest remains an additional trusted source for engines that use it; it is not an allowlist for Strata.
+
 ## Why it exists
 
 Before 0.1.8 an engine update had two sources of a checksum: Plinth's compiled-in pins, and `api.github.com` itself.

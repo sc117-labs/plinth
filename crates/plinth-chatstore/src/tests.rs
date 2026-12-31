@@ -42,8 +42,20 @@ pub(crate) fn fail_rename_now() -> std::io::Result<()> {
     })
 }
 
+/// Opens a store this process has just let go of. A child that a test on another thread is spawning holds a copy of the
+/// lock file's descriptor until it reaches exec, so for a moment the store can still look in use.
+fn reopen(dir: &Path) -> (ChatStore, OpenReport) {
+    let until = Instant::now() + Duration::from_secs(5);
+    loop {
+        match ChatStore::open(dir) {
+            Err(Error::InUse) if Instant::now() < until => std::thread::sleep(Duration::from_millis(10)),
+            opened => return opened.expect("the store opens"),
+        }
+    }
+}
+
 fn open(dir: &Path) -> ChatStore {
-    ChatStore::open(dir).expect("the store opens").0
+    reopen(dir).0
 }
 
 fn target() -> Target {
@@ -92,6 +104,13 @@ fn texts(messages: &[Message]) -> Vec<&str> {
 fn thread_texts(s: &ChatStore, c: ConversationId) -> Vec<String> {
     let leaf = s.get(c).unwrap().current_leaf;
     leaf.map_or(vec![], |l| s.thread(c, l).unwrap().into_iter().map(|m| m.message.content).collect())
+}
+
+/// Keeps the next `append` from writing on its own: a slow runner can take more than the second between two calls.
+fn not_due(s: &ChatStore) {
+    for p in s.lock().pending.values_mut() {
+        p.since = Instant::now();
+    }
 }
 
 /// Makes the next `append` write at once instead of after a second.
@@ -793,7 +812,7 @@ fn a_killed_process_leaves_the_text_it_had_written() {
     child.kill().unwrap();
     child.wait().unwrap();
 
-    let (s, report) = ChatStore::open(d.path()).unwrap();
+    let (s, report) = reopen(d.path());
     assert_eq!((report.interrupted, report.preserved), (1, None));
     let c = s.list(None, 10).unwrap().remove(0);
     let thread = s.thread(c.id, c.current_leaf.unwrap()).unwrap();
@@ -825,7 +844,7 @@ fn a_lock_of_another_program_is_an_error_and_loses_nothing() {
     assert_eq!(std::fs::read(db(d.path())).unwrap(), before);
     other.execute_batch("ROLLBACK").unwrap();
     drop(other);
-    let (s, report) = ChatStore::open(d.path()).unwrap();
+    let (s, report) = reopen(d.path());
     assert_eq!((report.preserved, report.interrupted), (None, 1));
     assert_eq!(thread_texts(&s, c)[0], "q");
 }
@@ -957,7 +976,7 @@ fn a_full_disk_saves_nothing_of_the_turn_and_keeps_the_text_for_later() {
     s.finish(t.reply, Finish::new(Status::Done)).unwrap();
     assert_eq!(thread_texts(&s, c)[1].len(), big.len() + 1);
     drop(s);
-    assert_eq!(ChatStore::open(d.path()).unwrap().1, OpenReport::default());
+    assert_eq!(reopen(d.path()).1, OpenReport::default());
 }
 
 #[test]
@@ -1025,7 +1044,7 @@ fn a_damaged_database_is_set_aside_whole_and_replaced() {
         let chat_dir = d.path().join("chat");
         let read = |dir: &Path, name: &str| std::fs::read(dir.join(name)).ok();
         let before = ["chat.db", "chat.db-wal"].map(|n| read(&chat_dir, n).unwrap());
-        let (s, report) = ChatStore::open(d.path()).unwrap();
+        let (s, report) = reopen(d.path());
         let kept = report.preserved.expect("the caller is told where");
         assert!(kept.starts_with(&chat_dir));
         assert_eq!(["chat.db", "chat.db-wal"].map(|n| read(&kept, n).unwrap()), before, "byte for byte, the WAL too");
@@ -1037,7 +1056,7 @@ fn a_damaged_database_is_set_aside_whole_and_replaced() {
         say(&s, c, None, "q", "a");
         s.purge_deleted(i64::MAX).unwrap();
         drop(s);
-        let (_, report) = ChatStore::open(d.path()).unwrap();
+        let (_, report) = reopen(d.path());
         assert_eq!(report, OpenReport::default());
         assert_eq!(std::fs::read_dir(kept.join("files")).unwrap().count(), 1);
     }
@@ -1057,7 +1076,7 @@ fn when_the_damaged_set_cannot_be_moved_nothing_is_replaced() {
         RENAMES_LEFT.set(None);
         assert_eq!(r, Err(Error::PreserveFailed(5)), "rename {n}");
         assert_eq!(everything(d.path()), before, "rename {n}: everything is where it was, and no new database");
-        assert!(ChatStore::open(d.path()).unwrap().1.preserved.is_some());
+        assert!(reopen(d.path()).1.preserved.is_some());
     }
 }
 
@@ -1075,7 +1094,7 @@ fn a_damaged_database_another_program_holds_is_not_replaced() {
     assert_eq!(std::fs::read(db(d.path())).unwrap(), before);
     assert!(d.path().join("chat").join("chat.db-wal").exists(), "the WAL went back to its database");
     drop(held);
-    assert!(ChatStore::open(d.path()).unwrap().1.preserved.is_some());
+    assert!(reopen(d.path()).1.preserved.is_some());
 }
 
 #[test]
@@ -1089,7 +1108,7 @@ fn a_move_that_was_cut_short_is_finished_before_anything_else() {
     std::fs::create_dir(&kept).unwrap();
     std::fs::write(kept.join(".moving"), b"").unwrap();
     std::fs::rename(chat_dir.join("chat.db-wal"), kept.join("chat.db-wal")).unwrap();
-    let (s, report) = ChatStore::open(d.path()).unwrap();
+    let (s, report) = reopen(d.path());
     assert_eq!(report.preserved.as_deref(), Some(kept.as_path()));
     for name in ["chat.db", "chat.db-wal", "files"] {
         assert!(kept.join(name).exists(), "{name}");
@@ -1103,7 +1122,7 @@ fn a_missing_database_does_not_cost_its_attachments_or_its_wal() {
     let d = tempfile::tempdir().unwrap();
     crashed(d.path());
     std::fs::remove_file(db(d.path())).unwrap();
-    let (_, report) = ChatStore::open(d.path()).unwrap();
+    let (_, report) = reopen(d.path());
     let kept = report.preserved.unwrap();
     assert!(kept.join("chat.db-wal").exists());
     assert_eq!(std::fs::read_dir(kept.join("files")).unwrap().count(), 1);
@@ -1115,13 +1134,13 @@ fn an_old_journal_without_its_database_is_set_aside() {
     let chat_dir = d.path().join("chat");
     std::fs::create_dir(&chat_dir).unwrap();
     std::fs::write(chat_dir.join("chat.db-journal"), b"an old journal").unwrap();
-    let (s, report) = ChatStore::open(d.path()).unwrap();
+    let (s, report) = reopen(d.path());
     assert_eq!(std::fs::read(report.preserved.unwrap().join("chat.db-journal")).unwrap(), b"an old journal");
     assert!(!chat_dir.join("chat.db-journal").exists());
     let c = chat(&s, "new");
     say(&s, c, None, "q", "a");
     drop(s);
-    assert_eq!(ChatStore::open(d.path()).unwrap().1, OpenReport::default());
+    assert_eq!(reopen(d.path()).1, OpenReport::default());
 }
 
 #[test]
@@ -1152,7 +1171,7 @@ fn a_newer_database_is_read_and_never_changed() {
     };
     drop(s);
     let before = std::fs::read(db(d.path())).unwrap();
-    let (s, report) = ChatStore::open(d.path()).unwrap();
+    let (s, report) = reopen(d.path());
     assert_eq!(report, OpenReport { read_only: true, ..Default::default() });
     assert_eq!(s.get(c).unwrap().title, "from the future");
     assert_eq!(s.thread(c, t.reply).unwrap()[1].message.status, Status::Generating, "not even that is marked");
@@ -1206,7 +1225,7 @@ fn a_version_below_zero_is_refused_and_nothing_is_touched() {
         assert_eq!(everything(d.path()), before, "{version}: no upgrade, no new database, no renaming, no cleaning");
 
         set_version(d.path(), 1);
-        let (s, report) = ChatStore::open(d.path()).unwrap();
+        let (s, report) = reopen(d.path());
         assert_eq!(report, OpenReport::default());
         assert_eq!(s.get(c).unwrap().title, "in the wal", "the newest change is still there");
         let thread = s.thread(c, s.get(c).unwrap().current_leaf.unwrap()).unwrap();
@@ -1220,7 +1239,7 @@ fn the_largest_version_is_a_newer_one_and_stays_read_only() {
     let c = crashed(d.path());
     set_version(d.path(), i32::MAX);
     let before = everything(d.path());
-    let (s, report) = ChatStore::open(d.path()).unwrap();
+    let (s, report) = reopen(d.path());
     assert!(report.read_only);
     assert_eq!(s.get(c).unwrap().title, "in the wal");
     drop(s);
@@ -1699,6 +1718,7 @@ fn tooly(s: &ChatStore) -> (ConversationId, MessageId, MessageId) {
     assert!(!s
         .append_round(t.reply, 0, "looking", "hmm", "think0", ReasoningField::ReasoningContent, Some(&json!({"encrypted_content": "cipher0"})))
         .unwrap());
+    not_due(s);
     assert!(!s.append_round(t.reply, 0, "", "", " more", ReasoningField::ReasoningContent, None).unwrap());
     flush_due(s);
     assert!(s.append_round(t.reply, 0, "", "", "", ReasoningField::ReasoningContent, None).unwrap());
@@ -1714,6 +1734,7 @@ fn tooly(s: &ChatStore) -> (ConversationId, MessageId, MessageId) {
     refused.arguments = r#"{"path":"secret.txt"}"#.into();
     refused.result = Some("not allowed".into());
     s.begin_round(t.reply, 1, 7).unwrap();
+    not_due(s);
     assert!(!s
         .append_round(t.reply, 1, " answer", "", "", ReasoningField::Reasoning, Some(&json!({"encrypted_content": "cipher1"})))
         .unwrap());
@@ -1819,7 +1840,7 @@ fn waiting_or_running_tools_become_interrupted_on_import_and_at_start_but_not_wh
     s.add_tool_call(t.reply, &call).unwrap();
     s.update_tool_call(t.reply, 0, ToolStatus::Running, None, false, None).unwrap();
     drop(s);
-    let (s, report) = ChatStore::open(d.path()).unwrap();
+    let (s, report) = reopen(d.path());
     assert_eq!(report.interrupted, 1);
     let leaf2 = s.get(c2).unwrap().current_leaf.unwrap();
     let thread2 = s.thread(c2, leaf2).unwrap();
@@ -1830,7 +1851,7 @@ fn waiting_or_running_tools_become_interrupted_on_import_and_at_start_but_not_wh
         s.thread(kept, s.get(kept).unwrap().current_leaf.unwrap()).unwrap()[1].message.tools.iter().map(|t| t.status).collect();
     assert_eq!(kept_statuses, [ToolStatus::Done, ToolStatus::Denied]);
     drop(s);
-    let (s, report) = ChatStore::open(d.path()).unwrap();
+    let (s, report) = reopen(d.path());
     assert_eq!(report, OpenReport::default(), "opening again changes nothing");
     assert_eq!(s.thread(kept, kept_reply).unwrap()[1].message.tools.len(), 2);
     drop(s);
@@ -1848,7 +1869,7 @@ fn waiting_or_running_tools_become_interrupted_on_import_and_at_start_but_not_wh
     }
     drop(s);
     let before = std::fs::read(db(d.path())).unwrap();
-    let (s, report) = ChatStore::open(d.path()).unwrap();
+    let (s, report) = reopen(d.path());
     assert!(report.read_only);
     let leaf3 = s.get(c3).unwrap().current_leaf.unwrap();
     let thread3 = s.thread(c3, leaf3).unwrap();
@@ -2081,7 +2102,7 @@ fn a_failed_tool_table_creation_rolls_back_as_a_whole_and_leaves_the_database_wh
     let quick: String = conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0)).unwrap();
     assert_eq!(quick, "ok");
     drop(conn);
-    let (s, report) = ChatStore::open(d.path()).unwrap();
+    let (s, report) = reopen(d.path());
     assert_eq!(report, OpenReport::default());
     assert_eq!(s.export_json(c).unwrap(), old_export);
     assert_eq!(count(&s, "tool_calls"), 0);
@@ -2106,7 +2127,7 @@ fn a_0_2_5_database_gains_the_tool_tables_without_changing_its_data_or_version()
         conn.execute_batch("DROP TABLE tool_calls; DROP TABLE conversation_tools; DROP TABLE message_rounds;").unwrap();
         conn.pragma_update(None, "user_version", 1).unwrap();
     }
-    let (s, report) = ChatStore::open(d.path()).unwrap();
+    let (s, report) = reopen(d.path());
     assert_eq!(report, OpenReport::default());
     assert_eq!(s.export_json(c).unwrap(), old_export, "version 1 export stays byte for byte the old shape and data");
     assert_eq!(thread_texts(&s, c), old_texts);
@@ -2131,7 +2152,7 @@ fn a_0_2_5_database_gains_the_tool_tables_without_changing_its_data_or_version()
     let before = (count(&s, "tool_calls"), count(&s, "message_rounds"), count(&s, "conversation_tools"));
     drop(s);
     for _ in 0..3 {
-        let (s, report) = ChatStore::open(d.path()).unwrap();
+        let (s, report) = reopen(d.path());
         assert_eq!(report, OpenReport::default());
         let version: i64 = s.lock().conn.query_row("PRAGMA user_version", [], |r| r.get(0)).unwrap();
         assert_eq!(version, 1);
@@ -2330,7 +2351,7 @@ fn readers_and_writers_do_not_get_in_each_others_way() {
     });
     assert_eq!(count(&s, "messages"), 200);
     drop(s);
-    assert_eq!(ChatStore::open(d.path()).unwrap().1, OpenReport::default());
+    assert_eq!(reopen(d.path()).1, OpenReport::default());
 }
 
 #[test]
@@ -2395,7 +2416,7 @@ fn imported_messages_stay_marked_across_reopen_new_replies_and_forks() {
     let before = to.imported_message_ids(new.id).unwrap();
     // 重开应用后仍是这些
     drop(to);
-    let (to, _) = ChatStore::open(dst.path()).unwrap();
+    let (to, _) = reopen(dst.path());
     assert_eq!(to.imported_message_ids(new.id).unwrap(), before);
     // 分叉带上原消息的导入标记
     let fork = to.fork(new.id, t.reply, "fork").unwrap();

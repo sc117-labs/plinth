@@ -7,9 +7,9 @@ import { foundTestView } from '../foundtest.js';
 import * as official from '../official.js';
 import * as customPreview from '../custom-engine-preview.js';
 import { api } from '../api.js';
-import { H, buildText } from '../hub.js';
+import { H, buildText, foldMore } from '../hub.js';
 import { flip } from '../motion.js';
-import { t, th, ta, raw, msgText, hasKey } from '../i18n.js';
+import { t, th, ta, raw, msgText, hasKey, sentences } from '../i18n.js';
 
 const el = () => $('[data-view=engines]');
 
@@ -265,11 +265,11 @@ function installedBuildsCard() {
   return `<section class="card span-all" id="sec-enginstalled" aria-labelledby="h-enginstalled">
     <header><h2 class="t-card" id="h-enginstalled">${t('engines.installed_builds_title')}</h2><span class="t-meta">${t('engines.installed_builds_readonly')}</span></header>
     <div class="eng-installed">${body || `<p class="t-meta">${t('engines.installed_builds_none')}</p>`}</div>
-    <div class="eng-installed-guidance">
+    ${foldMore('engines-installed', `<div class="eng-installed-guidance">
       <p class="t-meta">${th('engines.installed_builds_help')}</p>
       <p class="t-meta">${th('engines.installed_builds_manual')}</p>
       <p class="t-meta">${th('engines.installed_builds_recover')}</p>
-    </div>
+    </div>`)}
   </section>`;
 }
 
@@ -303,7 +303,7 @@ export function render() {
   const paint = () => {
     el().innerHTML = `
     <div class="page-head">
-      <div class="page-title-row"><h1 class="t-display" id="h-engines" tabindex="-1">${t('common.engines')}</h1><button class="btn btn-outline sm" type="button" data-action="custom-engine-open">${ico('search', true)}${t('engines.custom_preview_entry')}</button></div>
+      <h1 class="t-display" id="h-engines" tabindex="-1">${t('common.engines')}</h1>
       <p class="t-meta">${t('engines.intro')}</p>
     </div>
     <div class="engines-grid">
@@ -314,13 +314,18 @@ export function render() {
         <div class="engine-list" role="radiogroup" aria-label="${ta('common.engine')}">${engineRows()}</div>
         <p class="t-meta pin-end">${hint('engine')}</p>
       </section>
-      <div class="card span-all" id="custom-engine-stage">${customPreview.stageContent()}</div>
       ${installedBuildsCard()}
       ${engUpdCard('engines')}
       <section class="card span-all" aria-labelledby="h-engfolders">
         <header><h2 class="t-card" id="h-engfolders">${t('studio.engine_folders')}</h2><span class="t-meta">${t('studio.engine_folders_note')}</span></header>
         ${engineFolders()}
       </section>
+      <details class="card span-all eng-dev" data-keep="engines-dev"${H.open.has('keep:engines-dev') ? ' open' : ''}>
+        <summary class="t-card">${t('engines.developer_tools')}</summary>
+        <p class="t-meta">${t('engines.developer_tools_note')}</p>
+        <div class="chips"><button class="btn btn-outline sm" type="button" data-action="custom-engine-open">${ico('search', true)}${t('engines.custom_preview_entry')}</button></div>
+        <div id="custom-engine-stage">${customPreview.stageContent()}</div>
+      </details>
     </div>`;
   };
   // While an engine installs or a found build is tested, a re-render must not FLIP the rows: the progress line above
@@ -365,7 +370,7 @@ export const actions = {
       const plan = await api.engineInstallPlan(id);
       let confirm = false;
       if (plan.confirm?.required) {
-        if (!(await confirmBig(plan.confirm, { title: `${t('studio.install')} ${e?.name || id}`, intro: `${t('studio.this_step_has_a_lot')} ${t('prepare.engine_install_unpacked_note')}` }))) return;
+        if (!(await confirmBig(plan.confirm, { title: `${t('studio.install')} ${e?.name || id}`, intro: sentences(t('studio.this_step_has_a_lot'), t('prepare.engine_install_unpacked_note')) }))) return;
         confirm = true;
       }
       S.engineTask = { engine: id, state: 'running', pct: 0, message: t('studio.starting_the_install') };

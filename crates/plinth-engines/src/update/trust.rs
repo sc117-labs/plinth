@@ -87,6 +87,7 @@ fn strength(t: ChecksumTrust) -> &'static str {
     match t {
         ChecksumTrust::Pinned => "Plinth's own pins",
         ChecksumTrust::SignedManifest => "the signed engine list",
+        ChecksumTrust::PublisherFeed => "the Strata publisher feed",
         ChecksumTrust::GithubOfficial => "github.com",
         ChecksumTrust::MirrorOnly => "the download mirror",
         ChecksumTrust::Missing => "nothing",
@@ -118,6 +119,43 @@ pub fn apply_to_assets(assets: &mut [TargetAsset], engine: EngineId, doc: &Doc) 
                 a.conflict = None;
                 covered += 1;
             }
+        }
+    }
+    Ok(covered)
+}
+
+/// Applies a verified Strata publisher feed to one engine's files.
+///
+/// Every file the feed lists is trusted at the same rank as the signed engine manifest. A file that
+/// already has a trusted checksum is compared, never silently replaced: any disagreement about the same
+/// name, size or SHA-256 is a conflict and nothing is downloaded.
+pub fn apply_to_files_from_publisher_feed(
+    files: &mut [TargetFile],
+    feed: &crate::strata::publisher_feed::TrustedPublisherFeed,
+) -> Result<usize, String> {
+    let mut covered = 0;
+    for f in files.iter_mut() {
+        let Some(entry) = feed.asset(&f.name) else { continue };
+        let size_disagrees = f.size != 0 && f.size != entry.size;
+        let sha_disagrees = f
+            .sha256
+            .as_deref()
+            .is_some_and(|current| !current.eq_ignore_ascii_case(&entry.sha256));
+        if size_disagrees || sha_disagrees {
+            return Err(format!(
+                "The Strata publisher feed gives {} SHA-256 {} ({} bytes), but the release gave {} ({} bytes). One of them is wrong about the same file, so nothing was downloaded.",
+                f.name,
+                entry.sha256,
+                entry.size,
+                f.sha256.as_deref().unwrap_or("no checksum"),
+                f.size
+            ));
+        }
+        if !f.trust.is_trusted() {
+            f.sha256 = Some(entry.sha256.clone());
+            f.size = entry.size;
+            f.trust = ChecksumTrust::PublisherFeed;
+            covered += 1;
         }
     }
     Ok(covered)
