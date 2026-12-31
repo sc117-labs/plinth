@@ -226,6 +226,7 @@ async function open(lang, theme, size, fixture = {}) {
     hash: '#/live',
     seed,
     seedArg: fixture,
+    args: ['--disable-gpu'],
   });
   await u.lang(lang);
   await u.theme(theme);
