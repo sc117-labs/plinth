@@ -283,7 +283,7 @@ function footHtml(m, i) {
     : (canGoOn(c, m) ? button('chats-continue', 'resume', t('chats.go_on'), !sendable(c)) : '')
       + (m.content ? button('chat-copy', 'copy', t('common.copy'), false, t('chat.copy_reply')) : '')
       + button('chats-regenerate', 'refresh', t('chats.regenerate'), !canRepeat(c, i));
-  const versions = versionsHtml(c, m), actions = `<span class="msg-actions">${quick}<button type="button" class="icon-btn" data-action="chats-message-menu" data-id="${m.id}" aria-haspopup="menu" aria-label="${ta('chats.more_actions')}">${ico('more', true)}</button></span>`;
+  const versions = versionsHtml(c, m), actions = `<span class="msg-actions">${quick}<button type="button" class="icon-btn" data-action="chats-message-menu" data-id="${m.id}" aria-haspopup="menu" aria-label="${ta('chats.more_actions')}" title="${ta('chats.more_actions')}">${ico('more', true)}</button></span>`;
   return m.role === 'user' ? actions + versions : versions + actions;
 }
 
@@ -322,7 +322,7 @@ function attachEntryHtml(e) {
   const label = failed
     ? t(problem.key, problem.params)
     : t('chat.attach_reading_named', { name: e.name });
-  return `<li class="attach-chip ${failed ? 'attach-failed' : 'attach-reading'}"><span class="attach-glyph">${ico('file', true)}</span><span class="attach-text"><span class="attach-name" title="${esc(e.name)}">${esc(e.name)}</span><span class="t-meta">${esc(label)}</span></span><button type="button" class="icon-btn attach-remove" data-action="chat-attach-entry-remove" data-id="${e.id}" aria-label="${esc(t('chat.attach_remove_named', { name: e.name }))}">${ico('close', true)}</button></li>`;
+  return `<li class="attach-chip ${failed ? 'attach-failed' : 'attach-reading'}"><span class="attach-glyph">${ico('file', true)}</span><span class="attach-text"><span class="attach-name" title="${esc(e.name)}">${esc(e.name)}</span><span class="t-meta">${esc(label)}</span></span><button type="button" class="icon-btn attach-remove" data-action="chat-attach-entry-remove" data-id="${e.id}" aria-label="${esc(t('chat.attach_remove_named', { name: e.name }))}" title="${esc(t('chat.attach_remove_named', { name: e.name }))}">${ico('close', true)}</button></li>`;
 }
 /** Chips, synchronous read placeholders/failed rows, the reading status and the persistent refusal. */
 function attachmentAreaHtml(c) {
@@ -725,8 +725,8 @@ function spaceHtml(c) {
 function headHtml(c) {
   const name = c.cid == null ? (c.temporary ? t('chats.new_temporary') : t('chats.new')) : side.nameOf(c.meta);
   const title = side.renaming?.where === 'top' && side.renaming.cid === c.cid ? side.renameHtml() : `<h1 class="t-card" id="h-chat" tabindex="-1" title="${esc(name)}">${esc(name)}</h1>`;
-  const menu = c.cid == null ? '' : `<button type="button" class="icon-btn" id="chat-title-menu" data-action="chats-menu" data-where="top" data-id="${c.cid}" aria-haspopup="menu" aria-label="${ta('chats.more_for', { name })}">${ico('more', true)}</button>`;
-  return `<button type="button" class="icon-btn" id="chat-drawer" data-action="chats-drawer" aria-expanded="${side.drawerOpen()}" aria-controls="chat-side" aria-label="${ta('chats.open_list')}">${ico('sidebar', true)}</button>
+  const menu = c.cid == null ? '' : `<button type="button" class="icon-btn" id="chat-title-menu" data-action="chats-menu" data-where="top" data-id="${c.cid}" aria-haspopup="menu" aria-label="${ta('chats.more_for', { name })}" title="${ta('chats.more_for', { name })}">${ico('more', true)}</button>`;
+  return `<button type="button" class="icon-btn" id="chat-drawer" data-action="chats-drawer" aria-expanded="${side.drawerOpen()}" aria-controls="chat-side" aria-label="${ta('chats.open_list')}" title="${ta('chats.open_list')}">${ico('sidebar', true)}</button>
     <div class="chat-title">${title}${menu}</div>
     ${c.temporary ? `<span class="badge plain mist">${t('chats.temporary')}</span>` : ''}${library.titleHtml(c)}${options.promptOf(c) ? `<button type="button" class="badge plain chat-prompted" data-action="chat-options" title="${ta('chats.has_prompt')}">${ico('edit', true)}<span>${t('chats.has_prompt')}</span></button>` : ''}${modelHtml(c)}`;
 }
@@ -750,6 +750,7 @@ const parts = (c) => ({
   'chat-part-head': headHtml(c),
   'chat-part-temporary': temporaryHtml(c),
   'chat-part-pi': pi.barHtml(c),
+  'chat-part-pi-panel': pi.panelHtml(c),
   'chat-part-notes': notesHtml(c),
   'chat-part-cloud': cloudHtml(c),
   'chat-part-dest': tools.destHtml(c),
@@ -797,6 +798,7 @@ export function render() {
     <div class="chat-menu chat-assistants" id="chat-assistants" popover role="dialog" tabindex="-1" aria-label="${ta('chats.assistants')}"></div>
     <div class="chat-menu chat-snippets" id="chat-snippets" popover></div>
     <div class="chat-menu chat-tools" id="chat-tools" popover role="dialog" aria-label="${ta('chats.tools_title')}"></div>
+    <div class="chat-menu chat-pi-drawer" id="chat-pi-drawer" popover role="dialog" tabindex="-1" aria-label="${ta('chats.pi_settings')}">${part('pi-panel')}</div>
     <p class="sr" role="status" id="chat-said"></p>`;
   });
   const l = $('#chat-list');

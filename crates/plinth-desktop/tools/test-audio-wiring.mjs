@@ -53,7 +53,8 @@ test('public wiring exposes an explicit audio entry, fixed IPC only, and keeps C
   assert.equal(parse('#/audio').panel, 'audio');
   const rail = readFileSync(path.join(desktop, 'ui/js/rail.js'), 'utf8');
   // The existing rail order and its tests stay untouched; the explicit entry lives in Settings and #/audio.
-  assert.deepEqual([...rail.matchAll(/\{ id: '(\w+)'/g)].map((m) => m[1]), ['workspace', 'instances', 'models', 'engines', 'chat', 'live', 'monitor', 'settings', 'help']);
+  assert.deepEqual([...rail.matchAll(/\{ id: '(\w+)'/g)].map((m) => m[1]), ['workspace', 'models', 'engines', 'chat', 'live', 'monitor', 'settings', 'help']);
+
   const workspace = readFileSync(path.join(tree, 'Cargo.toml'), 'utf8');
   assert.match(workspace, /^\[workspace\]\s*$/m);
   assert.equal(path.relative(tree, desktop), path.join('crates', 'plinth-desktop'));

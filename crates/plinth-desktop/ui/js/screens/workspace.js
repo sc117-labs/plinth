@@ -1,5 +1,5 @@
 // Studio: the current model and engine, start/stop, API address, memory, savings, things that need attention.
-import { $, esc, ico, toast, bad, go, fmtGb, gb, redrawKeepFocus, hint, isPlainSlow, ENGINE_NAME, errorBlock, applyVars, fmtTps, setVar } from '../util.js';
+import { $, esc, ico, toast, bad, go, fmtGb, gb, redrawKeepFocus, hint, isPlainSlow, ENGINE_NAME, errorBlock, applyVars, fmtTps, setVar, msgHtml, tabBar } from '../util.js';
 import { S, selectedCard, librarySelection, fileOf, setCurrent, notify, currentSavePending, currentSavingMessage, sameSelection, buildKeyOf } from '../store.js';
 import { legacyBanner } from './settings.js';
 import { api } from '../api.js';
@@ -25,7 +25,7 @@ function head() {
   const eng = ENGINE_NAME[i.state !== 'stopped' ? i.engine : cur?.engine] || '';
   const retry = stopRetry(i);
   if (retry) return { state: 'error', eyebrow: t('studio.error', { eng }), title: t('studio.stop_failed'), main: ['stop', t('studio.retry_stop')], err: true, retry };
-  if (i.state === 'running' && S.gateway?.listening === false) return { state: 'running', eyebrow: t('app.service_not_connected'), title: i.name || i.repo, main: ['settings', t('studio.open_settings')], to: 'settings' };
+  if (i.state === 'running' && S.gateway?.listening === false) return { state: 'running', eyebrow: t('app.service_not_connected'), title: i.name || i.repo, main: ['settings', t('studio.open_settings')], to: 'settings/network' };
   if (i.state === 'running') return { state: 'running', eyebrow: t('studio.running', { eng }), title: i.name || i.repo, main: ['chat', t('studio.chat_now')], to: 'chat' };
   if (i.state === 'starting') return { state: 'starting', eyebrow: t('studio.starting', { eng }), title: i.name || i.repo, main: ['download', t('studio.view_downloads')], busy: true, to: 'downloads' };
   if (i.state === 'stopping') return { state: 'stopping', eyebrow: t('studio.stopping', { eng }), title: t('common.stopping'), main: ['loader', t('studio.stopping_2')], busy: true };
@@ -39,7 +39,7 @@ function head() {
     return { state: 'transfer', eyebrow: t(failed), title: S.run.plan.name || cur.repo, main: ['download', t('studio.view_downloads')], to: 'downloads' };
   }
   if (!cur) return { state: 'empty', title: t('studio.first_chat'), eyebrow: S.library.length ? t('assets.model_library') : t('studio.no_model_yet'), main: S.library.length ? ['assets', t('studio.see_downloaded')] : ['discover', t('studio.find_fit')], to: S.library.length ? 'models/downloaded' : 'models/find' };
-  if (S.gateway?.listening === false && haveFiles(cur)) return { state: 'stopped', eyebrow: t('app.service_not_connected'), title: c?.name || cur.repo, main: ['settings', t('studio.open_settings')], to: 'settings' };
+  if (S.gateway?.listening === false && haveFiles(cur)) return { state: 'stopped', eyebrow: t('app.service_not_connected'), title: c?.name || cur.repo, main: ['settings', t('studio.open_settings')], to: 'settings/network' };
   if (!haveFiles(cur)) return { state: 'stopped', eyebrow: t('studio.not_downloaded', { eng }), title: c?.name || cur.repo, main: ['prepare', t('common.prepare_and_start')] };
   return { state: 'stopped', eyebrow: t('studio.ready', { eng }), title: c?.name || cur.repo, main: ['start', t('studio.start_model')] };
 }
@@ -197,7 +197,7 @@ export function render() {
   const attention = [];
   const local = haveFiles(cur);
   const runtimeWarning = on && i.runtime_warning
-    ? `<div class="notice caution studio-runtime-warning" role="status">${ico('warning')}<div class="grow"><p class="t-item">${esc(t('studio.runtime_notice'))}</p><p class="t-meta">${esc(msgText(i.runtime_warning))}</p></div></div>`
+    ? `<div class="notice caution studio-runtime-warning" role="status">${ico('warning')}<div class="grow"><p class="t-item">${esc(t('studio.runtime_notice'))}</p><p class="t-meta">${msgHtml(i.runtime_warning)}</p></div></div>`
     : '';
   const check = h.err ? i.message || { code: 'start_failed' } : h.state === 'stopped' && local
     ? beforeLaunch(S.gateway, S.engines.find((e) => e.id === cur.engine), verdict) : null;
@@ -217,7 +217,7 @@ export function render() {
   // A failed start offers the next engine of the order ([`plinth_engines::recommend`], one button, never automatic): the Studio shows
   // it before the logs line, so the way forward is the first thing seen.
   if (h.err && !h.retry && i.fallback && i.engine === cur?.engine) attention.push({ what: th('studio.try_engine_offer', { engine: i.fallback.name }), why: msgText(i.fallback.reason), next: [{ label: t('studio.try_engine', { engine: i.fallback.name }), action: 'start-fallback' }] });
-  if (S.gateway?.listening === false && h.state !== 'empty' && (!blocking || blocking.code !== S.gateway.error?.code)) attention.push({ what: t('studio.the_unified_api_isnt_open'), why: msgText(S.gateway.error) || t('studio.the_port_may_be_in'), next: [{ label: t('studio.open_settings'), action: 'open-settings' }] });
+  if (S.gateway?.listening === false && h.state !== 'empty' && (!blocking || blocking.code !== S.gateway.error?.code)) attention.push({ what: t('studio.the_unified_api_isnt_open'), why: msgText(S.gateway.error) || t('studio.the_port_may_be_in'), next: [{ label: t('studio.open_settings'), action: 'open-port' }] });
   // Only a plain "slower" verdict is worth a line here. A backend that labels a slow one (`level_label`: unverified,
   // e.g. the architecture list does not name it, there is no estimate, or it is an embedding model) has already said
   // what it means: repeating it as "this combination will be slower" would be a second, wrong sentence.
@@ -230,8 +230,8 @@ export function render() {
     <div><div class="page-title-row"><h1 class="t-display" id="h-workspace" tabindex="-1">${t('common.studio')}</h1>
       ${on ? `<span class="badge sage plain">${t('downloads.server_running')}</span>` : ''}</div>
       <p class="t-meta">${t('studio.intro')}</p></div>
-    <button id="ws-manage" class="btn btn-ghost sm" data-action="goto" data-to="instances">${ico('tuning', true)}${t('common.instances')}</button>
   </div>
+  ${tabBar('workspace')}
   <div class="studio-grid">
     <section class="slab" id="slab" data-state="${h.state}" aria-label="${ta('studio.current_model_and_engine')}">
       <svg class="emblem" viewBox="88 88 336 336" aria-hidden="true"><path class="e1" fill-rule="evenodd" d="M158 96H254A100 100 0 0 1 254 296H222V352H158Z M222 156H254A40 40 0 0 1 254 236H222Z"/><rect class="e2" x="112" y="360" width="288" height="56" rx="16"/></svg>

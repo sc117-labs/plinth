@@ -41,6 +41,7 @@ beforeEach(async () => {
   await settle();
 });
 
+const panel = () => $('#chat-part-pi-panel');
 const part = () => $('#chat-part-pi');
 const savedSettings = () => h.calls('chats_set_settings').at(-1);
 const readyPi = async (settings = {}) => {
@@ -59,7 +60,7 @@ const beginTurn = async (text = 'edit') => {
   fake.delta(id, '');
   return id;
 };
-const permRadio = (value) => part().querySelector(`[data-pi-permission="${value}"]`);
+const permRadio = (value) => panel().querySelector(`[data-pi-permission="${value}"]`);
 const togglePerm = async (value) => {
   const input = permRadio(value);
   assert.ok(input, `permission radio ${value}`);
@@ -86,8 +87,8 @@ test('permission is ask-every-time by default and can be switched to read-only a
   const c = await readyPi();
   assert.equal(permRadio('ask').checked, true, 'default is ask every time');
   assert.equal(permRadio('read_only').checked, false);
-  assert.match(part().textContent, /Write and edit ask every time/i);
-  assert.match(part().textContent, /Ask every time/i);
+  assert.match(panel().textContent, /each write and command asks/i);
+  assert.match(panel().textContent, /Ask every time/i);
 
   await togglePerm('read_only');
   assert.equal(savedSettings().settings.mode, 'pi');
@@ -95,13 +96,12 @@ test('permission is ask-every-time by default and can be switched to read-only a
   assert.equal(savedSettings().settings.pi_permission, 'read_only');
   assert.equal(fake.conversations.get(c.id).settings.pi_permission, 'read_only');
   assert.equal(permRadio('read_only').checked, true);
-  assert.match(part().textContent, /Read only: only read and ls/i);
-  assert.match(part().textContent, /cannot be written or edited/i);
+  assert.match(panel().textContent, /Only reads; no edits, no commands/i);
 
   await togglePerm('ask');
   assert.equal(savedSettings().settings.pi_permission, 'ask');
   assert.equal(permRadio('ask').checked, true);
-  assert.match(part().textContent, /Write and edit ask every time/i);
+  assert.match(panel().textContent, /each write and command asks/i);
 
   // Turning the master tools switch off disables the permission choices.
   const box = $('#chat-pi-tools');
@@ -111,8 +111,8 @@ test('permission is ask-every-time by default and can be switched to read-only a
   await settle();
   assert.equal(permRadio('ask').disabled, true);
   assert.equal(permRadio('read_only').disabled, true);
-  assert.match(part().textContent, /Off: file tools and commands are off/i);
-  assert.match(part().textContent, /web search follows its own Tools menu switch/i);
+  assert.match(panel().textContent, /Files and commands are off/i);
+  assert.match(panel().textContent, /web search still follows the Tools menu/i);
 });
 
 test('write confirmation shows full input, diff and new-file marker, remembers only inside, and the card shows diff and undo', async () => {
@@ -277,7 +277,7 @@ test('evicted snapshots are explained in the Pi panel and on the old reply', asy
 test('every new bilingual string exists, matches keys, and never claims a sandbox', () => {
   const keys = [
     'chats.pi_permission', 'chats.pi_perm_ask', 'chats.pi_perm_ask_desc', 'chats.pi_perm_read_only', 'chats.pi_perm_read_only_desc',
-    'chats.pi_tools_on_desc', 'chats.pi_tools_read_only_desc', 'chats.pi_permission_failed', 'chats.pi_evicted_note',
+    'chats.pi_tools_on_desc', 'chats.pi_rule_ask', 'chats.pi_permission_failed', 'chats.pi_evicted_note',
     'chats.tool_write_name', 'chats.tool_edit_name', 'chats.tool_target_file_inside', 'chats.tool_confirm_diff',
     'chats.tool_diff_label', 'chats.tool_new_file', 'chats.tool_undo_done', 'chats.tool_undo_conflict', 'chats.tool_undo_evicted',
     'chats.tool_applied_stopped', 'chats.undo_button', 'chats.undo_note', 'chats.undo_done', 'chats.undo_conflict',

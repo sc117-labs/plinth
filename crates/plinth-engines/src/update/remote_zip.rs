@@ -83,10 +83,18 @@ impl GithubClient {
         let tail_start = total - tail_len;
         let tail = self.range(official_url, tail_start, total - 1)?;
         let (off, size) = directory_place(&tail).ok_or_else(|| bad("no zip directory at the end"))?;
-        if size > MAX_DIRECTORY || off + size > total {
+        let end = off.checked_add(size).filter(|end| *end <= total);
+        if size == 0 || size > MAX_DIRECTORY || end.is_none() {
             return Err(bad("the directory is not where it should be"));
         }
-        let cd = if off >= tail_start { tail[(off - tail_start) as usize..(off - tail_start + size) as usize].to_vec() } else { self.range(official_url, off, off + size - 1)? };
+        let end = end.unwrap();
+        let cd = if off >= tail_start {
+            let start = (off - tail_start) as usize;
+            let stop = (end - tail_start) as usize;
+            tail.get(start..stop).ok_or_else(|| bad("the directory is not inside the tail"))?.to_vec()
+        } else {
+            self.range(official_url, off, end - 1)?
+        };
         parse_directory(&cd).ok_or_else(|| bad("the directory cannot be parsed"))
     }
 
@@ -96,12 +104,19 @@ impl GithubClient {
         if e.size > MAX_ENTRY || e.compressed > MAX_ENTRY {
             return Err(bad("it is too large to read this way"));
         }
-        let head = self.range(official_url, e.local_header, e.local_header + 29)?;
+        let head_end = e.local_header.checked_add(29).ok_or_else(|| bad("the header offset overflows"))?;
+        let head = self.range(official_url, e.local_header, head_end)?;
         if head.get(..4) != Some(b"PK\x03\x04") {
             return Err(bad("no file header there"));
         }
         let skip = 30 + u16le(&head, 26).ok_or_else(|| bad("short header"))? as u64 + u16le(&head, 28).ok_or_else(|| bad("short header"))? as u64;
-        let data = if e.compressed == 0 { Vec::new() } else { self.range(official_url, e.local_header + skip, e.local_header + skip + e.compressed - 1)? };
+        let data_start = e.local_header.checked_add(skip).ok_or_else(|| bad("the data offset overflows"))?;
+        let data = if e.compressed == 0 {
+            Vec::new()
+        } else {
+            let data_end = data_start.checked_add(e.compressed - 1).ok_or_else(|| bad("the data range overflows"))?;
+            self.range(official_url, data_start, data_end)?
+        };
         let out = match e.method {
             0 => data,
             8 => {

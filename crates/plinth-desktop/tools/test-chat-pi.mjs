@@ -43,6 +43,7 @@ beforeEach(async () => {
   await settle();
 });
 
+const panel = () => $('#chat-part-pi-panel');
 const part = () => $('#chat-part-pi');
 const radio = (mode) => part().querySelector(`[data-pi-mode="${mode}"]`);
 const switchTo = async (mode) => {
@@ -66,17 +67,16 @@ test('default is ordinary Chat; switching saves mode=pi per conversation through
   const c = await h.open([['q', 'a']], { target: TARGET });
   assert.equal(radio('chat').checked, true);
   assert.equal(radio('pi').checked, false);
-  assert.equal(part().querySelector('.chat-pi-panel'), null);
+  assert.equal(panel().querySelector('.chat-pi-panel'), null);
   assert.match(part().textContent, /Beta/i);
-  assert.match(part().textContent, /read files and list folders/i);
 
   await switchTo('pi');
   assert.equal(fake.conversations.get(c.id).settings.mode, 'pi');
   assert.deepEqual(savedSettings(), { id: c.id, settings: { mode: 'pi', params: {} } });
   assert.equal(radio('pi').checked, true);
-  assert.ok(part().querySelector('.chat-pi-panel'), 'Pi panel is shown');
+  assert.ok(panel().querySelector('.chat-pi-panel'), 'Pi panel is shown');
   assert.match(part().textContent, /beta/i);
-  assert.match(part().textContent, /read files and list folders/i);
+  assert.match(panel().textContent, /Reads inside the folder/i);
   assert.equal(h.calls('pi_component_install').length, 0, 'switching never downloads the component automatically');
 
   // Another conversation stays in ordinary chat; switching back is saved the same way.
@@ -91,14 +91,14 @@ test('default is ordinary Chat; switching saves mode=pi per conversation through
   await switchTo('chat');
   assert.equal(pi.modeOf(S.chat), 'chat');
   assert.equal(savedSettings().settings.mode, 'chat');
-  assert.equal(part().querySelector('.chat-pi-panel'), null);
+  assert.equal(panel().querySelector('.chat-pi-panel'), null);
 });
 
 test('temporary conversations cannot switch to Pi and say why', async () => {
   const c = await h.open([['q', 'a']], { target: TARGET, temporary: true });
   const input = radio('pi');
   assert.ok(input.disabled, 'the Pi choice is disabled for a temporary conversation');
-  assert.match(part().textContent, /Temporary conversations.*cannot use Pi Agent/i);
+  assert.match(part().textContent, /Temporary chats can't use Pi Agent/i);
   const ok = await pi.setMode(S.chat, 'pi');
   assert.equal(ok, false);
   assert.equal(h.calls('chats_set_settings').length, 0);
@@ -150,7 +150,7 @@ test('the component says its size, downloads only on click, shows progress, canc
   fake.piInstalled = true;
   fake.emit('task://progress', { task_id: second, kind: 'pi', step: 'download', state: 'done', pct: 1, status: fake.piStatus(), ts_ms: 3 });
   await settle();
-  assert.match(part().textContent, /Pi 1\.12\.0 is installed|is installed/i);
+  assert.match(panel().textContent, /Pi 1\.12\.0 is installed|is installed/i);
   assert.equal(part().querySelector('[data-action="pi-install"]'), null);
   assert.equal($('#chat-send').getAttribute('aria-disabled'), null, 'sending is enabled once installed');
   assert.ok($('#chat-part-tools #chat-tools-button'), 'the tools button is available in Pi mode');
@@ -159,7 +159,7 @@ test('the component says its size, downloads only on click, shows progress, canc
 test('working folder is always visible in Pi mode, picker chooses it, and Use default clears it back to the managed folder', async () => {
   await readyConv();
   await switchTo('pi');
-  const ws = () => part().querySelector('.chat-pi-workspace');
+  const ws = () => panel().querySelector('.chat-pi-workspace');
   assert.ok(ws(), 'working folder is shown in the panel');
   assert.match(ws().textContent, /Working folder/);
   assert.match(ws().textContent, /Default \(managed empty folder\)/);
@@ -336,7 +336,7 @@ test('the component status is refetched when the active library root changes', a
   await switchTo('pi');
   const before = h.calls('pi_component_status').length;
   assert.ok(before >= 1);
-  assert.match(part().textContent, /is installed/i);
+  assert.match(panel().textContent, /is installed/i);
   fake.piInstalled = false;
   S.settings = { ...S.settings, library_root: 'C:\\AnotherLibrary' };
   chats.changed();
@@ -359,12 +359,12 @@ test('done before the install answer is not resurrected as running', async () =>
   fake.emit('task://progress', { task_id: answer.task_id, kind: 'pi', step: 'download', state: 'done', pct: 1, status: fake.piStatus(), ts_ms: 1 });
   await settle();
   assert.equal(piComp.piComponent.task, null);
-  assert.match(part().textContent, /is installed/i);
+  assert.match(panel().textContent, /is installed/i);
   g.open();
   await pending;
   await settle();
   assert.equal(piComp.piComponent.task, null, 'the late answer does not recreate a completed task');
-  assert.match(part().textContent, /is installed/i);
+  assert.match(panel().textContent, /is installed/i);
   assert.equal(part().querySelector('[data-action="pi-install"]'), null);
 });
 
@@ -453,7 +453,7 @@ test('an uninstall receipt from the old library is discarded after switching lib
   await switchTo('pi');
   await settle();
   await settle();
-  assert.match(part().textContent, /is installed/i);
+  assert.match(panel().textContent, /is installed/i);
   const g = gate();
   fake.pi_component_uninstall = () => g.wait.then(() => ({
     removed: true,

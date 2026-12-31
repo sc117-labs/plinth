@@ -188,10 +188,9 @@ fn make_ms_client(n: &NetArgs) -> Result<MsClient, Box<dyn std::error::Error>> {
     if eps.is_empty() {
         eps = vec![plinth_hub::modelscope::MODELSCOPE_ORIGIN.to_string()];
     }
-    let mut token_origins = vec![plinth_hub::modelscope::MODELSCOPE_ORIGIN.to_string()];
-    token_origins.extend(eps.iter().cloned());
-    token_origins.sort();
-    token_origins.dedup();
+    // The token is only for the official registry origin: custom ModelScope endpoints are mirrors and
+    // must not receive the user's credential.
+    let token_origins = vec![plinth_hub::modelscope::MODELSCOPE_ORIGIN.to_string()];
     let cfg = MsConfig {
         endpoints: eps,
         token: std::env::var("MODELSCOPE_API_TOKEN").ok().filter(|t| !t.is_empty()).map(Secret::new),

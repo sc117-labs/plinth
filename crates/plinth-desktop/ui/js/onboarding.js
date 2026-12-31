@@ -1,6 +1,6 @@
 // The welcome dialog keeps the original network consent and migration notice.
 // After a choice, a non-modal guide shares the existing screens and their controls.
-import { $, esc, ico, toast, go } from './util.js';
+import { $, esc, ico, toast, go, showSection } from './util.js';
 import { S, notify, refresh, invalidateInstancesScope } from './store.js';
 import { api } from './api.js';
 import { parse } from './routes.js';
@@ -347,6 +347,9 @@ function locate(focus = false) {
   const selector = steps[active?.id]?.[1];
   if (!selector) return;
   const panel = $('[data-view]:not([hidden])');
+  // A guide that points at a setting opens the section it is in.
+  const section = panel.querySelector(selector)?.closest('.preferences-group[hidden]');
+  if (section) showSection(panel, section.id.replace('settings-', ''));
   watch.observe(panel, { childList: true, subtree: true });
   highlighted = [...panel.querySelectorAll(selector)].find((el) => el.getClientRects().length);
   const missing = !highlighted;

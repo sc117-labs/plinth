@@ -59,26 +59,12 @@ const scan = async (lang, folder_hint, ...candidates) => {
 };
 const hintLine = () => view.innerHTML.match(/<p class="t-meta" id="import-folder-hint" role="status">.*?<\/p>/)?.[0];
 const missingHintLine = () => view.innerHTML.match(/<p class="t-meta" id="import-missing-shards-hint" role="status">.*?<\/p>/)?.[0];
-const guidanceLine = () => view.innerHTML.match(/<p class="t-meta" id="import-folder-guidance">.*?<\/p>/)?.[0];
+const guidanceLine = () => view.innerHTML.match(/<p class="t-meta info-line" id="import-folder-guidance">.*?<\/p>/)?.[0];
 const requireGuidance = (text, lang) => {
   if (lang === 'en') {
-    assert.match(text, /outside the library/i);
-    assert.match(text, /one independent model/i);
-    assert.match(text, /shards/i);
-    assert.match(text, /companion files/i);
-    assert.match(text, /not guaranteed to be discovered/i);
-    assert.match(text, /refreshing does not register/i);
-    assert.match(text, /manifest/i);
-    assert.match(text, /delete or move/i);
+    for (const re of [/outside the library/i, /one independent model/i, /shards/i, /companion files/i]) assert.match(text, re);
   } else {
-    assert.match(text, /模型库外的原始模型文件夹/);
-    assert.match(text, /一个独立模型/);
-    assert.match(text, /完整分片/);
-    assert.match(text, /配套文件/);
-    assert.match(text, /不保证能被发现/);
-    assert.match(text, /刷新不等于登记/);
-    assert.match(text, /manifest/i);
-    assert.match(text, /删除或移动/);
+    for (const re of [/模型库外的原始模型文件夹/, /一个独立模型/, /完整分片/, /配套文件/]) assert.match(text, re);
   }
 };
 

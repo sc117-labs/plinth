@@ -40,6 +40,7 @@ beforeEach(async () => {
   await settle();
 });
 
+const panel = () => $('#chat-part-pi-panel');
 const part = () => $('#chat-part-pi');
 const readyPi = async (settings = {}) => {
   fake.piInstalled = true;
@@ -193,27 +194,27 @@ test('a timed-out command card shows Timed out and says the process tree was kil
 
 test('read-only wording says commands cannot run, and every new bilingual string exists without claiming to be a sandbox', async () => {
   const c = await readyPi();
-  const input = part().querySelector('[data-pi-permission="read_only"]');
+  const input = panel().querySelector('[data-pi-permission="read_only"]');
   input.checked = true;
   chat.onChange({ target: input });
   await settle();
   await settle();
   assert.equal(fake.conversations.get(c.id).settings.pi_permission, 'read_only');
-  assert.match(part().textContent, /commands cannot run/i);
-  assert.match(part().textContent, /commands are not available/i);
+  assert.match(panel().textContent, /no commands/i);
+  assert.match(panel().textContent, /no commands/i);
   i18n.setLanguage('zh-CN');
   chats.changed();
   await settle();
-  assert.match(part().textContent, /不能执行命令/);
-  assert.match(part().textContent, /不提供记住选项/);
-  assert.match(part().textContent, /命令做的改动不跟踪，撤不回/);
+  assert.match(panel().textContent, /不改不跑/);
+  assert.match(panel().textContent, /不提供记住选项/);
+  assert.match(panel().textContent, /命令改动撤不回/);
 
   const keys = [
     'chats.tool_shell_name', 'chats.tool_shell_command', 'chats.tool_shell_cwd', 'chats.tool_shell_timeout',
     'chats.tool_shell_timeout_value', 'chats.tool_shell_exit', 'chats.tool_shell_timed_out_note',
     'chats.tool_shell_stopped_note', 'chats.tool_shell_not_run_note', 'chats.tool_shell_undo_note',
     'chats.tool_status_timed_out', 'chats.tool_target_shell', 'chats.shell_confirm_boundary',
-    'chats.pi_tools_on_desc', 'chats.pi_perm_ask_desc', 'chats.pi_tools_read_only_desc', 'chats.undo_note',
+    'chats.pi_tools_on_desc', 'chats.pi_perm_ask_desc', 'chats.pi_perm_read_only_desc', 'chats.undo_note',
   ];
   for (const lang of ['en', 'zh-CN']) {
     i18n.setLanguage(lang);
@@ -233,7 +234,7 @@ test('read-only wording says commands cannot run, and every new bilingual string
   assert.match(zhBoundary, /工作目录以外/);
   assert.match(zhBoundary, /联网/);
   assert.match(i18n.t('chats.undo_note'), /命令做的改动不跟踪，撤不回/);
-  assert.match(i18n.t('chats.pi_tools_read_only_desc'), /不能执行命令/);
+  assert.match(i18n.t('chats.pi_perm_read_only_desc'), /不改不跑/);
   i18n.setLanguage('en');
   const en = JSON.parse(readFileSync(new URL('../ui/i18n/en.json', import.meta.url), 'utf8'));
   const zh = JSON.parse(readFileSync(new URL('../ui/i18n/zh-CN.json', import.meta.url), 'utf8'));

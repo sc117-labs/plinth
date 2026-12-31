@@ -161,6 +161,7 @@ export const api = {
   // the run folder's log, and one alias' lifecycle. The plural prefix belongs to the definitions — `start`/`stop` above
   // are still the 0.1.7 workspace's single instance, whose command names this release must not move.
   instancesList: () => call('instances_list'),
+  instanceNew: (req) => call('instance_new', req),
   instanceLogs: (alias, lines = 0) => call('instance_logs', { alias, lines }),
   instancesStart: (alias) => call('instances_start', { alias }),
   instancesStop: (alias) => call('instances_stop', { alias }),

@@ -936,6 +936,67 @@ pub fn choose_installed_build(
     }
 }
 
+/// What stops a definition from being built from a library model.
+#[derive(Debug)]
+pub enum FromModelError {
+    /// No model of this id in the library.
+    UnknownModel(String),
+    /// The library lists it, but its file cannot be resolved.
+    Model(ManageError),
+    /// The library has no build of this engine, so nothing could start the instance (sections 7 and 9).
+    NoBuild(EngineId),
+    /// The named build is not an installed one; the sentence says which are.
+    Build(String),
+}
+
+/// What a new definition is made from.
+pub struct FromModel<'a> {
+    pub alias: &'a str,
+    pub model_alias: Option<String>,
+    pub model_id: &'a str,
+    pub engine: EngineId,
+    /// A build folder or version; `None` pins the active one.
+    pub build: Option<&'a str>,
+    pub follow_active: bool,
+    pub launch: LaunchParams,
+}
+
+/// A definition for one library model: the rules `plinth instance create --model` and the app's new model setup share.
+/// The autoload and keep-warm choices stay at their defaults and the caller validates the record.
+pub fn from_model(lib: &Library, n: FromModel<'_>) -> std::result::Result<Instance, FromModelError> {
+    let wanted = n.model_id.trim().replace('\\', "/");
+    let Some(row) = crate::manage::list_library_models(lib).into_iter().find(|m| m.id == wanted) else {
+        return Err(FromModelError::UnknownModel(wanted));
+    };
+    let path = crate::manage::resolve_model(lib, &row.id).map_err(FromModelError::Model)?;
+    // A record that names no build could never start (section 9), and section 1.2's all-null triple is what the
+    // *migration* writes when it finds none, not something a person asked for here. Without a named build the
+    // **active** one is pinned (`installed_builds` puts it first): a new instance follows the person's current
+    // choice instead of the newest folder.
+    let installed = crate::engine_build::installed_builds(lib, n.engine);
+    let Some(active_or_first) = installed.first() else {
+        return Err(FromModelError::NoBuild(n.engine));
+    };
+    let engine_ref = if n.follow_active {
+        EngineRef::follow_active(n.engine)
+    } else {
+        match n.build {
+            Some(word) => EngineRef::from_build(&choose_installed_build(lib, n.engine, word).map_err(FromModelError::Build)?, lib),
+            None => EngineRef::from_build(active_or_first, lib),
+        }
+    };
+    let model = ModelRef {
+        // The digest record when it already knows the file; else none, and the first start hashes it
+        // (section 1.3: `null` means "not hashed yet", never a guessed hash).
+        sha256: crate::model_digest::known(lib, &path),
+        library_id: row.id,
+        name: row.name,
+        size_bytes: row.size_bytes,
+        shards: row.shards,
+    };
+    Ok(Instance::new(n.alias.trim(), n.model_alias, engine_ref, model, n.launch))
+}
+
 fn has_control(s: &str) -> bool {
     s.chars().any(char::is_control)
 }
@@ -2195,5 +2256,17 @@ mod tests {
         );
         let conflicts = id_conflicts(&list.instances);
         assert_eq!(conflicts.get("default-model").map(|v| v.len()), Some(2));
+    }
+    #[test]
+    fn from_model_refuses_an_unknown_model_and_a_library_without_a_build() {
+        let d = tempfile::tempdir().unwrap();
+        let lib = Library::new(d.path().join("lib"));
+        let dir = lib.root().join("models").join("owner").join("repo").join("main");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("m-Q4_K_M.gguf"), b"GGUF").unwrap();
+        let ask = |model_id| FromModel { alias: "coder", model_alias: None, model_id, engine: EngineId::LlamaCpp, build: None, follow_active: false, launch: LaunchParams::default() };
+
+        assert!(matches!(from_model(&lib, ask("owner/repo/main/missing.gguf")), Err(FromModelError::UnknownModel(id)) if id.ends_with("missing.gguf")));
+        assert!(matches!(from_model(&lib, ask("owner/repo/main/m-Q4_K_M.gguf")), Err(FromModelError::NoBuild(EngineId::LlamaCpp))));
     }
 }

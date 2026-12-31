@@ -453,21 +453,11 @@ dialog.library { width: min(920px, calc(100vw - var(--space-34))); }
 .chat-mode-opt > span { display: inline-flex; align-items: center; gap: var(--space-4); }
 /* the badge is a span inside the segment's span: it keeps its own ink, height and padding on both themes */
 .chat-mode-opt input + span > .chat-beta { min-height: 20px; height: 20px; padding: 0 var(--space-8); background: var(--color-badge-sand); color: var(--color-badge-ink); font: var(--type-badge-plain); }
-.chat-pi-beta-note, .chat-pi-temp-note { margin: 0; overflow-wrap: anywhere; }
-.chat-pi-panel { display: grid; gap: var(--space-8); margin-top: var(--space-4); padding: var(--space-10) var(--space-12); border: var(--layout-hairline) solid var(--color-outline); border-radius: var(--radius-day-box); background: var(--color-pebble); }
+.chat-pi-temp-note { margin: 0; overflow-wrap: anywhere; }
 .chat-pi-notice { padding: var(--space-8) var(--space-10); }
 .chat-pi-install { display: grid; gap: var(--space-8); }
 .chat-pi-checking, .chat-pi-installed { display: flex; align-items: center; gap: var(--space-8); margin: 0; }
 .chat-pi-error:empty { display: none; }
-.chat-pi-workspace { display: flex; align-items: center; gap: var(--space-8); min-width: 0; }
-.chat-pi-ws-icon { flex: none; display: grid; place-items: center; width: var(--space-26); height: var(--space-26); border-radius: var(--radius-tile); background: var(--color-chip); color: var(--color-text); }
-.chat-pi-workspace .grow { flex: 1; min-width: 0; display: grid; gap: var(--space-2); }
-.chat-pi-ws-name { font: var(--type-body); color: var(--color-ink); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.chat-pi-ws-path { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--color-secondary); font: var(--type-code); }
-.chat-pi-workspace .chips { flex-wrap: wrap; justify-content: flex-end; }
-.chat-pi-tools-row { display: flex; align-items: flex-start; gap: var(--space-8); }
-.chat-pi-tools-row input { margin-top: var(--space-4); flex: none; }
-.chat-pi-tools-row .grow { flex: 1; min-width: 0; display: grid; gap: var(--space-2); }
 .chat-pi-context { display: grid; gap: var(--space-4); border-top: var(--layout-hairline) solid var(--color-outline); padding-top: var(--space-8); }
 .chat-pi-context p { margin: 0; }
 .chat-pi-context ul { margin: 0; padding-left: var(--space-16); display: grid; gap: var(--space-2); }
@@ -486,15 +476,6 @@ dialog.library { width: min(920px, calc(100vw - var(--space-34))); }
 .chat-undo-note { flex: 1 1 100%; }
 .chat-undo-files { margin: 0; padding-left: var(--space-16); display: grid; gap: var(--space-2); }
 .chat-undo-files code { overflow-wrap: anywhere; }
-.chat-pi-perm { display: grid; gap: var(--space-4); }
-.chat-pi-perm-opt { display: flex; align-items: flex-start; gap: var(--space-8); padding: var(--space-8) var(--space-8); border: var(--layout-hairline) solid var(--color-outline); border-radius: var(--radius-tile); }
-.chat-pi-perm-opt.on { border-color: var(--color-ink); background: var(--color-chip); }
-.chat-pi-perm-opt input { flex: none; margin-top: var(--space-4); accent-color: var(--color-action); }
-.chat-pi-perm-opt .grow { display: grid; gap: var(--space-2); min-width: 0; font: var(--type-body); }
-.chat-pi-perm-opt .t-meta { overflow-wrap: anywhere; }
-.chat-pi-full-default { display: flex; align-items: flex-start; gap: var(--space-8); padding: var(--space-8) var(--space-8); border: var(--layout-hairline) solid var(--color-outline); border-radius: var(--radius-tile); }
-.chat-pi-full-default input { flex: none; margin-top: var(--space-4); accent-color: var(--color-action); }
-.chat-pi-full-default .grow { display: grid; gap: var(--space-2); min-width: 0; font: var(--type-body); }
 .chat-full-badge { display: flex; align-items: center; gap: var(--space-8); width: 100%; margin: 0 0 var(--space-4); padding: var(--space-8) var(--space-10); border: 2px solid var(--color-danger, #a32d2d); border-radius: var(--radius-tile); background: var(--color-danger-wash, #f8e3e3); color: var(--color-ink); font: var(--type-body); font-weight: 700; text-align: left; cursor: pointer; }
 .chat-full-badge:hover { filter: brightness(0.98); }
 .chat-full-badge .chat-full-badge-hint { margin-left: auto; font: var(--type-meta); font-weight: 400; color: var(--color-secondary); }
@@ -506,7 +487,30 @@ dialog.library { width: min(920px, calc(100vw - var(--space-34))); }
 .chat-pi-evicted p { margin: 0; }
 .chat-pi-evicted ul { margin: 0; padding-left: var(--space-16); display: grid; gap: var(--space-2); }
 .chat-pi-evicted code { overflow-wrap: anywhere; }
-@media (max-width: 700px) { .chat-pi-workspace { flex-wrap: wrap; } .chat-pi-workspace .chips { width: 100%; justify-content: flex-start; } }
-/* Pi's settings scroll in their own space, so they can never push the message box out of the window. */
-.chat-card .chat-pi-panel { flex: 0 1 auto; min-height: 72px; max-height: 40%; overflow-y: auto; }
-@media (min-height: 520px) { .chat-card:has(.chat-pi-panel) .chat-list { min-height: 80px; } }
+
+/* Pi's settings: a drawer on the right, one row per thing */
+.chat-pi-drawer:popover-open { inset: 0 0 0 auto; width: min(380px, 100vw); height: 100dvh; max-height: 100dvh; overflow-y: auto; overscroll-behavior: contain; padding: var(--space-16); border-width: 0 0 0 var(--layout-hairline); border-radius: var(--radius-card) 0 0 var(--radius-card); background: var(--color-paper); box-shadow: 0 0 0 100vmax var(--color-scrim); animation: pi-drawer-in var(--motion-long) var(--motion-ease-drawer) both; }
+@keyframes pi-drawer-in { from { transform: translateX(100%); } }
+@media (prefers-reduced-motion: reduce) { .chat-pi-drawer:popover-open { animation: none; } }
+.chat-pi-panel { display: grid; gap: var(--space-12); }
+.chat-pi-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-8); }
+.chat-pi-workspace, .chat-pi-row, .chat-pi-perm-opt { display: flex; align-items: center; gap: var(--space-12); min-width: 0; padding: var(--space-12) var(--space-14); border-radius: var(--radius-row); background: var(--color-pebble); }
+.chat-pi-workspace { align-items: flex-start; }
+.chat-pi-ico { flex: none; display: grid; place-items: center; width: var(--space-34); height: var(--space-34); border-radius: var(--radius-full); background: var(--color-chip); color: var(--color-ink); }
+.chat-pi-text { flex: 1; min-width: 0; display: grid; gap: var(--space-2); font: var(--type-body); color: var(--color-ink); }
+.chat-pi-ws-name { overflow-wrap: anywhere; }
+.chat-pi-ws-path { overflow-wrap: break-word; color: var(--color-secondary); font: var(--type-code); }
+.chat-pi-workspace .chips { margin-top: var(--space-8); }
+.switch.chat-pi-row { display: flex; }
+.chat-pi-perm { display: grid; gap: var(--space-4); }
+.chat-pi-perm > .t-meta { padding-inline: var(--space-14); }
+.chat-pi-perm-opt { position: relative; cursor: pointer; border: var(--layout-outline-w) solid transparent; }
+.chat-pi-perm-opt input { position: absolute; inset: 0; appearance: none; margin: 0; border: 0; background: transparent; cursor: pointer; border-radius: inherit; }
+.chat-pi-perm-opt input:focus-visible { outline: var(--layout-focus-w) solid var(--color-focus); outline-offset: var(--layout-focus-offset); }
+.chat-pi-perm-opt input:disabled { cursor: default; }
+.chat-pi-perm-opt:has(input:disabled) { opacity: 0.4; }
+.chat-pi-perm-opt.on { border-color: var(--color-ink); }
+.chat-pi-mark { flex: none; visibility: hidden; }
+.chat-pi-perm-opt.on .chat-pi-mark { visibility: visible; }
+.chat-pi-risk { display: flex; align-items: center; gap: var(--space-4); color: var(--color-ink); }
+.chat-pi-rules ul { margin: var(--space-8) 0 0; padding-left: var(--space-18); display: grid; gap: var(--space-4); }

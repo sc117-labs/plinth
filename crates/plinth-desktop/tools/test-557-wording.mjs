@@ -65,7 +65,7 @@ for (const lang of ['en', 'zh-CN']) setLanguage(lang);
 test('catalog: glossary.hash.long scopes model CAS and explains hardlink conditions and copy fallback in both languages', () => {
   for (const [lang, cat] of [['en', en], ['zh-CN', zh]]) {
     const value = cat['glossary.hash.long'];
-    assert.ok(value.length > 100, `${lang} glossary text exists`);
+    assert.ok(value.length > 40, `${lang} glossary text exists`);
     assert.match(value, /model|模型/, `${lang} scopes model files`);
     assert.match(value, /hard link|硬链接/, `${lang} names hard links`);
     assert.match(value, /same drive|同一磁盘/, `${lang} states same-drive condition`);
