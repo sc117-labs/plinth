@@ -64,14 +64,18 @@ pub fn companion_prompt(names: &[&str]) -> String {
 pub async fn augment(app: &Arc<App>, init: &mut Value) {
     let infos = super::infos(app).await;
     let ready: Vec<(&str, &str)> = infos.iter().filter(|i| i.ready).map(|i| (i.id, i.name)).collect();
-    let recap = app.live.agent.recap();
+    augment_with(init, &ready, app.live.agent.recap());
+}
+
+/// The pure part of [`augment`].
+pub fn augment_with(init: &mut Value, ready: &[(&str, &str)], recap: Option<String>) {
     if ready.is_empty() && recap.is_none() {
         return;
     }
     let Some(system) = init.get_mut("payload").and_then(|p| p.get_mut("system")) else { return };
     if !ready.is_empty() {
         if let Some(tools) = system.get_mut("tools").and_then(Value::as_array_mut) {
-            tools.extend(schemas(&ready));
+            tools.extend(schemas(ready));
         }
         let names: Vec<&str> = ready.iter().map(|(_, n)| *n).collect();
         if let Some(segs) = system.get_mut("segments").and_then(Value::as_array_mut) {

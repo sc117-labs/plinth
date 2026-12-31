@@ -1011,6 +1011,38 @@ fn schemas_and_prompt_carry_the_contract_and_the_companion_rules() {
     assert!(p.chars().count() < 700, "short enough for a 32k-token context that renews every ten minutes: {}", p.chars().count());
 }
 
+#[test]
+fn ready_agents_add_tools_prompt_and_recap_to_the_session_init_and_nothing_else_changes() {
+    let base = crate::real::live::engine::session_init_message_with_context("audio", 24, Some("earlier recap"));
+    let n_tools = base["payload"]["system"]["tools"].as_array().unwrap().len();
+    let n_segs = base["payload"]["system"]["segments"].as_array().unwrap().len();
+
+    let mut with = base.clone();
+    super::tool::augment_with(&mut with, &[("claude", "Claude Code")], Some("编码智能体：交给 Claude Code 的任务「x」已完成".into()));
+    let tools = with["payload"]["system"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), n_tools + 3);
+    let names: Vec<&str> = tools.iter().map(|t| t["function"]["name"].as_str().unwrap()).collect();
+    assert_eq!(&names[n_tools..], ["agent_task", "agent_status", "agent_stop"]);
+    assert_eq!(&names[..n_tools], &base["payload"]["system"]["tools"].as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap()).collect::<Vec<_>>()[..], "the existing tools are untouched");
+    let segs = with["payload"]["system"]["segments"].as_array().unwrap();
+    assert_eq!(segs.len(), n_segs + 2);
+    assert!(segs[n_segs]["text"].as_str().unwrap().contains("Claude Code") && !segs[n_segs]["text"].as_str().unwrap().contains("Codex"), "only the ready agent is named");
+    assert!(segs[n_segs + 1]["text"].as_str().unwrap().starts_with("用户回来了"));
+    let mut without = with.clone();
+    without["payload"]["system"]["tools"] = base["payload"]["system"]["tools"].clone();
+    without["payload"]["system"]["segments"] = base["payload"]["system"]["segments"].clone();
+    assert_eq!(without, base, "nothing outside tools and segments changed");
+
+    // a recap alone (the agent was disconnected meanwhile) adds no tools
+    let mut recap_only = base.clone();
+    super::tool::augment_with(&mut recap_only, &[], Some("r".into()));
+    assert_eq!(recap_only["payload"]["system"]["tools"], base["payload"]["system"]["tools"]);
+    assert_eq!(recap_only["payload"]["system"]["segments"].as_array().unwrap().len(), n_segs + 1);
+    // nothing to add: byte-identical
+    let mut none = base.clone();
+    super::tool::augment_with(&mut none, &[], None);
+    assert_eq!(none, base);
+}
 #[tokio::test]
 async fn live_confirm_for_an_agent_card_goes_to_the_bridge_and_barge_in_leaves_it_alone() {
     let d = tempfile::tempdir().unwrap();
