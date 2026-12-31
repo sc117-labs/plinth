@@ -266,8 +266,9 @@ fn node_ok(node: &Path) -> Result<(), String> {
 
 // ---- status of every agent -------------------------------------------------------------------------
 
+/// `connected_ids` are the agents whose connect check (start, session, ask-first mode read back) passed.
 /// Blocking: reads the library, runs `--version` of found programs (cached).
-pub fn snapshot(library_root: &Path, connected_native: &[String]) -> Vec<AgentInfo> {
+pub fn snapshot(library_root: &Path, connected_ids: &[String]) -> Vec<AgentInfo> {
     let lib = Library::new(library_root);
     AGENTS
         .iter()
@@ -292,27 +293,28 @@ pub fn snapshot(library_root: &Path, connected_native: &[String]) -> Vec<AgentIn
                     } else if !st.installed {
                         let mb = st.download_bytes / 1_000_000;
                         note.get_or_insert(("not_connected", format!("Click connect to install the {} bridge ({mb} MB, checked against a pinned SHA-256).", d.name)));
-                    } else {
-                        connected = found && note.is_none();
                     }
                     if matches!(d.source, Source::AdapterNode(_)) && found && note.is_none() {
                         match resolve_node() {
-                            None => {
-                                connected = false;
-                                note = Some(("node_missing", format!("Node.js {NODE_MIN_MAJOR} or newer is needed for the {} bridge.", d.name)));
-                            }
+                            None => note = Some(("node_missing", format!("Node.js {NODE_MIN_MAJOR} or newer is needed for the {} bridge.", d.name))),
                             Some(n) => {
                                 if let Err(e) = node_ok(&n) {
-                                    connected = false;
                                     note = Some(("node_too_old", e));
                                 }
                             }
                         }
                     }
+                    // installed and checked: the check result is remembered per agent
+                    if st.installed && found && note.is_none() {
+                        connected = connected_ids.iter().any(|c| c == d.id);
+                        if !connected {
+                            note = Some(("not_connected", format!("Click connect to check {} once (the bridge is installed; nothing is sent).", d.name)));
+                        }
+                    }
                 }
                 Source::Native => {
                     if found && note.is_none() {
-                        connected = connected_native.iter().any(|c| c == d.id);
+                        connected = connected_ids.iter().any(|c| c == d.id);
                         if !connected {
                             note = Some(("not_connected", format!("Click connect to check {} once; nothing is installed.", d.name)));
                         }

@@ -51,6 +51,10 @@ Code: `crates/plinth-desktop/src/real/live/agent/` (bridge), `crates/plinth-engi
 | `kiro` | `kiro-cli acp` | none (the user's install) | `session/set_config_option autopilot = off` |
 | `gemini`, `opencode` | `gemini --acp`, `opencode acp` | none | registered, found, **not offered**: no verified way to force and read back ask-first mode (see below) |
 
+Why these sources: the Claude adapter's npm package is unbundled and would need `npm install` of transitive dependencies, so the standalone release archive (one file, one hash) is used. The Codex adapter has no standalone archive (its GitHub releases carry no assets and the ACP registry lists only `npx`), so the exact npm tarball is pinned instead; it is one fully bundled JavaScript file that needs only Node.js. Kiro, Gemini CLI and OpenCode are the user's own installs.
+
+A connected agent is one whose adapter is installed (where one is needed) **and** whose connect check passed (start, `session/new`, ask-first mode set and read back); the check result is remembered per agent, and an agent that is installed but not yet checked is not offered to the model.
+
 Every pin is an exact URL, size and SHA-256 for the archive and for the launcher file, checked after download,
 again before unpacking, and again (launcher hash) right before every launch. The version is part of the pin;
 nothing resolves "latest" and `npx` is never run.

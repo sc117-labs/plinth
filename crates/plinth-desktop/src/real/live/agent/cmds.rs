@@ -141,9 +141,7 @@ pub async fn live_agent_connect(handle: AppHandle, app: A<'_>, req: AgentIdReq) 
         });
         match app.live.agent.probe(&spec, &launch, &cwd).await {
             Ok(version) => {
-                if matches!(def.source, defs::Source::Native) {
-                    super::mark_connected(&app, def.id);
-                }
+                super::mark_connected(&app, def.id);
                 app.log(&handle, "info", "live", format!("{} connected{}", def.name, version.map(|v| format!(" (adapter {v})")).unwrap_or_default()));
                 let snap = super::snapshot_json(&app).await;
                 emit("done", "verify", 1.0, json!(format!("{} is connected", def.name)), Some(("status", snap)));

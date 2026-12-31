@@ -130,12 +130,12 @@ pub fn set_folder(app: &App, path: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
-fn connected_native(app: &App) -> Vec<String> {
+fn connected_ids(app: &App) -> Vec<String> {
     app.ui.lock().unwrap_or_else(|p| p.into_inner()).get("live_agents_connected").and_then(Value::as_array).map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default()
 }
 
 pub fn mark_connected(app: &App, id: &str) {
-    let mut list = connected_native(app);
+    let mut list = connected_ids(app);
     if !list.iter().any(|x| x == id) {
         list.push(id.to_string());
     }
@@ -146,8 +146,8 @@ pub fn mark_connected(app: &App, id: &str) {
 /// Every agent with what the page needs, computed off the async threads (hashing, `--version`).
 pub async fn infos(app: &Arc<App>) -> Vec<defs::AgentInfo> {
     let root = app.library_root().await;
-    let native = connected_native(app);
-    tokio::task::spawn_blocking(move || defs::snapshot(&root, &native)).await.unwrap_or_default()
+    let connected = connected_ids(app);
+    tokio::task::spawn_blocking(move || defs::snapshot(&root, &connected)).await.unwrap_or_default()
 }
 
 /// `live_agents()` / `live_agent_folder()` answer.

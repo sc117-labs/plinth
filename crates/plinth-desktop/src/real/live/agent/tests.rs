@@ -385,22 +385,46 @@ async fn finished(f: &Fx) -> Value {
     f.rec.last_status().unwrap()
 }
 
-fn pid_alive(pid: u32) -> bool {
+/// A process identified by its id *and* its start time. Windows hands a freed process id to the next
+/// process that starts, and these tests start many, so an id alone cannot say whether "that" process lives.
+#[derive(Clone, Debug)]
+struct ProcId {
+    pid: u32,
+    start: Option<String>,
+}
+
+fn proc_start(pid: u32) -> Option<String> {
     #[cfg(windows)]
     {
-        let out = std::process::Command::new("tasklist").args(["/FI", &format!("PID eq {pid}"), "/FO", "CSV", "/NH"]).output().unwrap();
-        String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\""))
+        let script = format!("(Get-Process -Id {pid} -ErrorAction SilentlyContinue).StartTime.ToFileTimeUtc()");
+        let out = std::process::Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &script]).output().ok()?;
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        (!s.is_empty()).then_some(s)
     }
     #[cfg(not(windows))]
     {
-        std::process::Command::new("kill").args(["-0", &pid.to_string()]).status().map(|s| s.success()).unwrap_or(false)
+        // field 22 of /proc/<pid>/stat is the start time in clock ticks since boot
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        stat.rsplit(')').next()?.split_whitespace().nth(19).map(str::to_string)
     }
 }
 
-async fn wait_dead(pid: u32) {
-    wait_until("process to die", || !pid_alive(pid)).await;
+fn proc_id(pid: u32) -> ProcId {
+    ProcId { pid, start: proc_start(pid) }
 }
 
+fn pid_alive(id: &ProcId) -> bool {
+    id.start.is_some() && proc_start(id.pid) == id.start
+}
+
+async fn wait_dead(id: &ProcId) {
+    assert!(id.start.is_some(), "the process was already gone when it was first looked at: {id:?}");
+    let deadline = std::time::Instant::now() + Duration::from_secs(40);
+    while pid_alive(id) {
+        assert!(std::time::Instant::now() < deadline, "timed out waiting for process {id:?} to die");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+}
 fn card_id(c: &Value) -> String {
     c["id"].as_str().unwrap().to_string()
 }
@@ -762,10 +786,10 @@ async fn an_agent_that_ignores_cancel_is_killed_after_the_grace_period() {
     let id = f.hub.propose_task(request(&f, spec(), "SLOW job", &[("FAKE_IGNORE_CANCEL", "1")]));
     f.hub.click_task(&id, true, None).await.unwrap();
     wait_until("agent process", || f.hub.conn_count() == 1).await;
-    let pid = f.hub.pids()[0];
+    let pid = proc_id(f.hub.pids()[0]);
     f.hub.stop().await;
     assert_eq!(finished(&f).await["state"], "stopped");
-    wait_dead(pid).await;
+    wait_dead(&pid).await;
 }
 
 #[tokio::test]
@@ -783,17 +807,17 @@ async fn a_run_survives_the_end_of_the_call_and_is_in_the_recap_when_the_user_ca
     let id = f.hub.propose_task(request(&f, spec(), "SLOW job", &[("FAKE_SLOW_MS", "700")]));
     f.hub.click_task(&id, true, None).await.unwrap();
     wait_until("running", || f.hub.conn_count() == 1).await;
-    let pid = f.hub.pids()[0];
+    let pid = proc_id(f.hub.pids()[0]);
     f.hub.on_call_end();
     assert!(f.hub.active_run().is_some(), "the run did not end with the call");
-    assert!(pid_alive(pid), "the agent process was not killed by the call ending");
+    assert!(pid_alive(&pid), "the agent process was not killed by the call ending");
     let recap = f.hub.recap().unwrap();
     assert!(recap.contains("SLOW job") && recap.contains("还在进行"), "{recap}");
     let last = finished(&f).await;
     assert_eq!(last["state"], "done");
     let recap = f.hub.recap().unwrap();
     assert!(recap.contains("已完成") && recap.contains("slow job"), "the result is in the recap: {recap}");
-    assert!(pid_alive(pid), "the agent is still there for the next task");
+    assert!(pid_alive(&pid), "the agent is still there for the next task");
     let rec = f.rec.records.lock().unwrap();
     assert!(rec.iter().any(|r| r.0 == "tool" && r.2 == "agent_task" && r.3 == "done" && r.1.contains("完成")), "the result is recorded in the conversation history: {rec:?}");
     assert!(rec.iter().any(|r| r.0 == "tool" && r.2 == "agent_task" && r.3 == "running" && r.1.contains("SLOW job")), "the sent task is recorded");
@@ -816,12 +840,12 @@ async fn shutdown_kills_the_agent_and_every_process_it_started() {
     let id = f.hub.propose_task(request(&f, spec(), "CHILD job", &[("FAKE_PID_FILE", &pid_file.display().to_string())]));
     f.hub.click_task(&id, true, None).await.unwrap();
     wait_until("helper pid", || pid_file.exists() && !std::fs::read_to_string(&pid_file).unwrap_or_default().is_empty()).await;
-    let child: u32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
-    let agent = f.hub.pids()[0];
-    assert!(pid_alive(agent) && pid_alive(child), "both processes run before the shutdown");
+    let child = proc_id(std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap());
+    let agent = proc_id(f.hub.pids()[0]);
+    assert!(pid_alive(&agent) && pid_alive(&child), "both processes run before the shutdown");
     f.hub.shutdown().await;
-    wait_dead(agent).await;
-    wait_dead(child).await;
+    wait_dead(&agent).await;
+    wait_dead(&child).await;
 }
 
 #[tokio::test]
@@ -1164,7 +1188,7 @@ async fn barge_in_never_answers_or_cancels_an_agent_and_the_call_hooks_reach_the
     app.live.agent.click_task(&id, true, None).await.unwrap();
     wait_until("permission card", || !app.live.agent.pending_cards().is_empty()).await;
     let run = app.live.agent.current_run().unwrap();
-    let pid = app.live.agent.pids()[0];
+    let pid = proc_id(app.live.agent.pids()[0]);
 
     // the user talks over the model: Live expires its own cards; the agent's request stays open
     crate::real::live::barge_in(&app, &handle).await;
@@ -1177,13 +1201,13 @@ async fn barge_in_never_answers_or_cancels_an_agent_and_the_call_hooks_reach_the
     let card_before = app.live.agent.pending_cards()[0].clone();
     crate::real::live::stop(&app, &handle).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(run.active() && pid_alive(pid), "ending the call does not stop the agent");
+    assert!(run.active() && pid_alive(&pid), "ending the call does not stop the agent");
     assert_eq!(app.live.agent.pending_cards(), vec![card_before]);
     assert!(!log_lines(&f).iter().any(|l| l.get("response_to").is_some()), "call end answered nothing");
 
     // app quit through the real shutdown path kills the agent
     crate::real::live::shutdown(&app).await;
-    wait_dead(pid).await;
+    wait_dead(&pid).await;
 }
 
 // ======================================================================================================
