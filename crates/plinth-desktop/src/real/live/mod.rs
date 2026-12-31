@@ -1029,8 +1029,14 @@ pub async fn append_audio_with_speaking(app: &Arc<App>, audio_b64: &str, frame_b
         if s.closed.load(Ordering::SeqCst) {
             return Err(coded("live_no_session", "session is closed"));
         }
-        // user speech for the voice confirmation guard (nothing of the audio is kept)
-        app.live.voice.note_unit(&audio);
+        // User speech for the voice confirmation guard (nothing of the audio is kept). When the page
+        // says the model's playback is active, or the server-side playback estimate still has a short
+        // tail, TTS echo is never counted as the user; a quiet sample clears any disarmed state.
+        if model_speaking || app.live.speech.is_audible() {
+            app.live.voice.note_level(0.0);
+        } else {
+            app.live.voice.note_unit(&audio);
+        }
         input_id = s.next_input_id();
         let mut input = json!({ "input_id": input_id, "audio_base64": audio_b64 });
         if let Some(f) = frame {

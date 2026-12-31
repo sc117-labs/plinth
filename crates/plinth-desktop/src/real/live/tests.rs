@@ -514,6 +514,38 @@ async fn typing_pending_gets_bounded_silent_nudges_until_the_model_answers() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn model_playback_and_tts_tail_never_arm_the_voice_confirmation_guard() {
+    let d = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(d.path()));
+    let (tx, _rx) = mpsc::unbounded_channel();
+    *app.live.session.lock().await = Some(LiveSession {
+        generation: 1,
+        input_mode: "omni".into(),
+        conversation_id: String::new(),
+        tx,
+        tasks: vec![],
+        input_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        model: std::path::PathBuf::from("m.gguf"),
+        port: 1,
+    });
+    let loud = pcm_unit(&vec![0.3f32; 16000]);
+    app.live.voice.card_shown("card-echo");
+    assert_eq!(app.live.voice.newest_open(|_| true), Some(("card-echo".into(), false)));
+    // Loud TTS echo while the page reports playback: not user speech, card stays unarmed.
+    append_audio_with_speaking(&app, &loud, None, true).await.unwrap();
+    assert_eq!(app.live.voice.newest_open(|_| true), Some(("card-echo".into(), false)));
+    // Server audio chunk estimate also blocks units after the page flag goes quiet (short tail).
+    app.live.speech.on_server_event(&json!({"type":"response.spoken.delta","audio":"A".repeat(400_000)}));
+    append_audio_with_speaking(&app, &loud, None, false).await.unwrap();
+    assert_eq!(app.live.voice.newest_open(|_| true), Some(("card-echo".into(), false)));
+    // After a barge-in the model is no longer audible; a real user unit arms the card again.
+    app.live.speech.on_barge_in();
+    append_audio_with_speaking(&app, &loud, None, false).await.unwrap();
+    assert_eq!(app.live.voice.newest_open(|_| true), Some(("card-echo".into(), true)));
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn terminal_session_close_clears_the_active_session_for_status_and_reloads() {
     let d = tempfile::tempdir().unwrap();
     let app = Arc::new(App::for_test(d.path()));
