@@ -3,8 +3,9 @@ use super::super::engine::{LiveSession, MODEL_COMPONENTS, MODEL_FILE, MODEL_REPO
 use super::super::tools;
 use super::super::*;
 use super::{real_handle, wait_events_until};
-use crate::real::state::App;
+use crate::real::state::{App, RunRec, TaskCtl, now_ms};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::sync::{atomic::Ordering, Arc, Mutex};
 use std::time::Duration;
 use tauri::Listener;
@@ -315,4 +316,73 @@ fn audio_pcm(samples: &[f32]) -> String {
 fn omni_session_accepts_units_without_or_with_frames() {
     assert_eq!(engine::session_init_message("audio", 24)["payload"]["input_mode"], "omni");
     assert!(engine::session_init_message("audio", 24)["payload"]["system"]["segments"][0]["text"].as_str().unwrap().contains("user_video_slot"));
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ending_a_live_call_keeps_prepare_download_running_and_failures_are_visible() {
+    use tauri::Listener;
+    let d = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(d.path()));
+    app.ui.lock().unwrap()["notifications"] = json!(false);
+    let lib = d.path().join("library");
+    std::fs::create_dir_all(&lib).unwrap();
+    app.settings.lock().unwrap().active_library = Some(lib.clone());
+    let handle = real_handle(&app).await;
+    let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let sink = events.clone();
+    handle.listen("live://event", move |event| {
+        if let Ok(v) = serde_json::from_str::<Value>(event.payload()) { sink.lock().unwrap().push(v); }
+    });
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    *app.live.session.lock().await = Some(LiveSession {
+        generation: 1, input_mode: "omni".into(), tx, tasks: vec![],
+        input_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        model: std::path::PathBuf::from("m.gguf"), port: 1,
+    });
+    let ctl = Arc::new(TaskCtl::default());
+    app.tasks.lock().unwrap().insert("task-9".into(), ctl.clone());
+    let steps = Mutex::new(HashMap::new());
+    steps.lock().unwrap().insert("download".into(), json!({"state": "running", "bytes_done": 20_000_000u64, "bytes_total": 100_000_000u64}));
+    app.runs.lock().unwrap().insert("task-9".into(), Arc::new(RunRec {
+        task_id: "task-9".into(), mode: "download_only".into(), plan: json!({}), repo: "owner/Demo-Model".into(),
+        revision: "main".into(), engine: "llama_cpp".into(), library_root: lib.clone(), files: vec!["Demo-Q4_K_M.gguf".into()],
+        started_ms: now_ms(), steps, ctl: ctl.clone(),
+    }));
+    app.live.downloads.lock().unwrap().insert("k".into(), tools::DownloadRec {
+        task_id: "task-9".into(), key: "k".into(), status: "running".into(),
+        repo: "owner/Demo-Model".into(), file: "Demo-Q4_K_M.gguf".into(), model_dir: None, started_ms: 1,
+        bytes_done: 20_000_000, bytes_total: 100_000_000, error: None, updated_ms: 1,
+    });
+    // Ending the call stops only the Pilot/session; the prepare task is not ours to cancel.
+    super::stop(&app, &handle).await;
+    assert!(!ctl.cancelled.load(Ordering::SeqCst), "live_stop must not cancel a background prepare download");
+    assert!(!ctl.done.load(Ordering::SeqCst));
+    assert!(app.runs.lock().unwrap().contains_key("task-9"));
+    assert_eq!(app.live.downloads.lock().unwrap().get("k").unwrap().status, "running");
+    // Simulate the download task ending with a network failure while no Live session is open.
+    app.runs.lock().unwrap().get("task-9").unwrap().steps.lock().unwrap().insert(
+        "download".into(), json!({"state": "error", "bytes_done": 20_971_520u64, "bytes_total": 100_000_000u64, "error": {"message": "connection reset by peer"}}),
+    );
+    ctl.done.store(true, Ordering::SeqCst);
+    let status = tools::finish_download_record(&app, &handle, "k", "Demo Model", "task-9", "confirm-1", Some(&ctl)).await;
+    assert_eq!(status, "failed");
+    let rec = app.live.downloads.lock().unwrap().get("k").cloned().unwrap();
+    assert_eq!(rec.status, "failed");
+    assert!(rec.error.as_deref().unwrap().contains("connection reset"), "{:?}", rec.error);
+    let listed = tools::native_downloads_json(&app);
+    assert_eq!(listed["downloads"][0]["status"], "failed");
+    assert!(listed["downloads"][0]["error"].as_str().unwrap().contains("connection reset"));
+    assert_eq!(listed["downloads"][0]["bytes_done"], 20_971_520u64);
+    let logs = app.logs.lock().unwrap().iter().filter(|l| l.source == "live").map(|l| l.text.clone()).collect::<Vec<_>>();
+    assert!(logs.iter().any(|l| l.contains("connection reset")), "failure is in the app log: {logs:?}");
+    let evs = events.lock().unwrap().clone();
+    let failed = evs.iter().find(|e| e["type"] == "live.tool.status" && e["status"] == "failed").expect("live.tool.status failed");
+    assert!(failed["error"].as_str().unwrap().contains("connection reset"), "{failed}");
+    // The live.status downloads snapshot exposes the failure even after the call ended.
+    let st = super::super::status(&app).await;
+    let dl = st["downloads"].as_array().unwrap();
+    assert!(dl.iter().any(|d| d["status"] == "failed" && d["error"].as_str().is_some_and(|e| e.contains("connection reset"))), "{st}");
+
 }

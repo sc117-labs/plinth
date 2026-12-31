@@ -605,6 +605,7 @@ pub struct PendingConfirm {
     pub payload: Value,
 }
 
+#[derive(Clone)]
 pub struct DownloadRec {
     pub task_id: String,
     pub key: String,
@@ -613,6 +614,109 @@ pub struct DownloadRec {
     pub file: String,
     pub model_dir: Option<PathBuf>,
     pub started_ms: u64,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub error: Option<String>,
+    pub updated_ms: u64,
+}
+
+fn run_download_snapshot(app: &Arc<App>, task: &str) -> Option<Value> {
+    let run = app.runs.lock().unwrap_or_else(|p| p.into_inner()).get(task).cloned()?;
+    let steps = run.steps.lock().unwrap_or_else(|p| p.into_inner());
+    steps.get("download").cloned()
+}
+
+fn coded_detail_text(v: &Value, depth: usize) -> Option<String> {
+    if depth > 4 {
+        return None;
+    }
+    match v {
+        Value::String(t) => {
+            let t = t.trim();
+            (!t.is_empty()).then(|| t.chars().take(400).collect())
+        }
+        Value::Object(m) => {
+            for key in ["detail", "message", "error", "reason"] {
+                if let Some(found) = m.get(key).and_then(|x| coded_detail_text(x, depth + 1)) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(a) => a.iter().find_map(|x| coded_detail_text(x, depth + 1)),
+        _ => None,
+    }
+}
+
+/// Marks a Live-tracked prepare download finished, persists its progress/failure reason and tells
+/// the page and the model. Runs even when the Live session has already ended.
+pub(super) async fn finish_download_record(
+    app: &Arc<App>, handle: &AppHandle, key: &str, say: &str, task: &str, card_id: &str, ctl: Option<&Arc<TaskCtl>>,
+) -> String {
+    let cancelled = ctl.is_some_and(|c| c.cancelled.load(Ordering::SeqCst));
+    let guard_hit = ctl.is_some_and(|c| c.guard_hit.load(Ordering::SeqCst));
+    let rec = app.live.downloads.lock().unwrap_or_else(|p| p.into_inner()).get(key).map(|r| (r.repo.clone(), r.file.clone()));
+    let root = app.library_root().await;
+    let present = rec.as_ref().is_some_and(|(repo, file)| {
+        let rows = model_rows(&root);
+        rows.iter().any(|r| r["repo"].as_str().is_some_and(|x| x.eq_ignore_ascii_case(repo)) && r["files"].as_array().is_some_and(|a| a.iter().any(|f| f["name"].as_str().is_some_and(|n| n == file || n.ends_with(file.as_str())))))
+    });
+    let snap = run_download_snapshot(app, task);
+    let snap_error = snap.as_ref().and_then(|v| {
+        if v["state"].as_str() == Some("error") {
+            coded_detail_text(&v["error"], 0).or_else(|| coded_detail_text(&v["message"], 0))
+        } else {
+            None
+        }
+    });
+    let (status, reason): (&str, Option<String>) = if present {
+        ("done", None)
+    } else if guard_hit {
+        ("cancelled", Some("download stopped by the library size limit".into()))
+    } else if cancelled {
+        ("cancelled", Some("download was cancelled".into()))
+    } else {
+        ("failed", Some(snap_error.unwrap_or_else(|| "download connection stopped or the app exited before the model files were complete".into())))
+    };
+    if let Some(r) = app.live.downloads.lock().unwrap_or_else(|p| p.into_inner()).get_mut(key) {
+        r.status = status.to_string();
+        r.updated_ms = now_ms();
+        if let Some(s) = &snap {
+            if let Some(t) = s["bytes_total"].as_u64().filter(|t| *t > 0) {
+                r.bytes_total = t;
+            }
+            if let Some(d) = s["bytes_done"].as_u64() {
+                r.bytes_done = d;
+            }
+        }
+        if status == "done" {
+            r.bytes_done = r.bytes_total;
+            r.error = None;
+        } else {
+            r.error = reason.clone();
+        }
+    }
+    if status == "failed" {
+        app.log(handle, "error", "live", format!("Live download failed for {say}: {}", reason.as_deref().unwrap_or("unknown reason")));
+    } else if status == "cancelled" {
+        app.log(handle, "warn", "live", format!("Live download cancelled for {say}: {}", reason.as_deref().unwrap_or("cancelled")));
+    }
+    let msg = match status {
+        "done" => format!("下载完成：{say} 已经下载好了，可以使用了。"),
+        "cancelled" => format!("下载已取消：{say}。原因：{}。", reason.as_deref().unwrap_or("已取消")),
+        _ => format!("下载失败：{say}。原因：{}。", reason.as_deref().unwrap_or("下载中断")),
+    };
+    emit_live(handle, json!({
+        "type": "live.tool.status",
+        "id": card_id,
+        "status": status,
+        "task_id": task,
+        "tool": "download_model",
+        "model": say,
+        "error": reason,
+    }));
+    send_standalone_event(app, msg, standalone_event_id(app)).await;
+    status.to_string()
 }
 
 fn live_error(c: &str, detail: &str) -> String {
@@ -1262,6 +1366,10 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
                         file: live_engine::MODEL_FILE.into(),
                         model_dir: None,
                         started_ms: now_ms(),
+                        bytes_done: 0,
+                        bytes_total: live_plan.total_bytes,
+                        error: None,
+                        updated_ms: now_ms(),
                     },
                 );
                 let result = json!({
@@ -1285,26 +1393,41 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
                 let ctl2 = ctl.clone();
                 tokio::spawn(async move {
                     let _done = TaskDone(ctl.clone());
-                    live_model::download_live_model(app2.clone(), h2.clone(), t2.clone(), ctl2, live_plan).await;
+                    let dl_result = live_model::download_live_model(app2.clone(), h2.clone(), t2.clone(), ctl2, live_plan).await;
                     let root = app2.library_root().await;
                     let dir = live_model::model_dir_for(&root, &rev);
                     let ok = live_model::model_present(&dir);
                     let cancelled = ctl.cancelled.load(Ordering::SeqCst);
                     let status = if ok { "done" } else if cancelled { "cancelled" } else { "failed" };
+                    let reason = if ok {
+                        None
+                    } else if cancelled {
+                        Some("download was cancelled".to_string())
+                    } else {
+                        Some(dl_result.err().unwrap_or_else(|| "download failed or the model folder is incomplete".to_string()))
+                    };
                     if let Some(r) = app2.live.downloads.lock().unwrap().get_mut(&key2) {
                         r.status = status.to_string();
+                        r.updated_ms = now_ms();
                         if ok {
                             r.model_dir = Some(dir.clone());
+                            r.bytes_done = r.bytes_total;
+                            r.error = None;
+                        } else {
+                            r.error = reason.clone();
                         }
+                    }
+                    if status == "failed" {
+                        app2.log(&h2, "error", "live", format!("Live model download failed for {say2}: {}", reason.as_deref().unwrap_or("unknown reason")));
                     }
                     let msg = if ok {
                         format!("下载完成：{} 已经下载好了，可以使用了。", say2)
                     } else if cancelled {
                         format!("下载已取消：{}。", say2)
                     } else {
-                        format!("下载失败：{}。可以在 Live 页面看到状态。", say2)
+                        format!("下载失败：{}。原因：{}。", say2, reason.as_deref().unwrap_or("下载中断"))
                     };
-                    emit_live(&h2, json!({ "type": "live.tool.status", "id": card_id, "status": status, "task_id": t2, "tool": "download_model", "model": say2 }));
+                    emit_live(&h2, json!({ "type": "live.tool.status", "id": card_id, "status": status, "task_id": t2, "tool": "download_model", "model": say2, "error": reason }));
                     send_standalone_event(&app2, msg, standalone_event_id(&app2)).await;
                 });
                 return Ok(result);
@@ -1332,6 +1455,10 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
                     file: plan["file"].as_str().unwrap_or("").to_string(),
                     model_dir: None,
                     started_ms: now_ms(),
+                    bytes_done: 0,
+                    bytes_total: total,
+                    error: None,
+                    updated_ms: now_ms(),
                 },
             );
             let result = json!({
@@ -1353,34 +1480,37 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
             let (app2, h2, key2, say2, task2, card_id) = (app.clone(), handle.clone(), key_hint, say.clone(), task.clone(), id_owned.clone());
             tokio::spawn(async move {
                 let ctl = app2.tasks.lock().unwrap().get(&task2).cloned();
+                let mut last_pct = -1i64;
                 if let Some(ref ctl) = ctl {
                     loop {
+                        let snap = run_download_snapshot(&app2, &task2);
+                        if let Some(s) = snap {
+                            let bd = s["bytes_done"].as_u64().unwrap_or(0);
+                            let bt = s["bytes_total"].as_u64().unwrap_or(0);
+                            if let Some(r) = app2.live.downloads.lock().unwrap().get_mut(&key2) {
+                                if bt > 0 { r.bytes_total = bt; }
+                                r.bytes_done = bd;
+                                r.updated_ms = now_ms();
+                            }
+                            let pct = if bt > 0 { (bd.saturating_mul(100) / bt) as i64 } else { 0 };
+                            if pct != last_pct {
+                                last_pct = pct;
+                                emit_live(&h2, json!({
+                                    "type": "live.tool.status", "id": card_id, "status": "running",
+                                    "task_id": task2, "tool": "download_model", "model": say2,
+                                    "bytes_done": bd, "bytes_total": bt, "pct": pct,
+                                }));
+                            }
+                        }
                         if ctl.done.load(Ordering::SeqCst) {
                             break;
                         }
                         tokio::time::sleep(Duration::from_millis(250)).await;
                     }
                 }
-                let cancelled = ctl.as_ref().is_some_and(|c| c.cancelled.load(Ordering::SeqCst));
-                let rec = app2.live.downloads.lock().unwrap().get(&key2).map(|r| (r.repo.clone(), r.file.clone()));
-                let root = app2.library_root().await;
-                let present = rec.as_ref().is_some_and(|(repo, file)| {
-                    let rows = model_rows(&root);
-                    rows.iter().any(|r| r["repo"].as_str().is_some_and(|x| x.eq_ignore_ascii_case(repo)) && r["files"].as_array().is_some_and(|a| a.iter().any(|f| f["name"].as_str().is_some_and(|n| n == file || n.ends_with(file.as_str())))))
-                });
-                let status = if present { "done" } else if cancelled { "cancelled" } else { "failed" };
-                if let Some(r) = app2.live.downloads.lock().unwrap().get_mut(&key2) {
-                    r.status = status.to_string();
-                }
-                let msg = if present {
-                    format!("下载完成：{} 已经下载好了，可以使用了。", say2)
-                } else if cancelled {
-                    format!("下载已取消：{}。", say2)
-                } else {
-                    format!("下载失败：{}。可以在 Live 页面看到状态。", say2)
-                };
-                emit_live(&h2, json!({ "type": "live.tool.status", "id": card_id, "status": status, "task_id": task2, "tool": "download_model", "model": say2 }));
-                send_standalone_event(&app2, msg, standalone_event_id(&app2)).await;
+                // The Live call may have ended while this download kept going: record and announce
+                // the outcome anyway so a failure is never silent.
+                finish_download_record(&app2, &h2, &key2, &say2, &task2, &card_id, ctl.as_ref()).await;
             });
             return Ok(result);
         }
@@ -1485,7 +1615,8 @@ pub fn native_downloads_json(app: &Arc<App>) -> Value {
         .values()
         .map(|r| json!({
             "task_id": r.task_id, "status": r.status, "repo": r.repo, "file": r.file,
-            "started_ms": r.started_ms,
+            "started_ms": r.started_ms, "updated_ms": r.updated_ms,
+            "bytes_done": r.bytes_done, "bytes_total": r.bytes_total, "error": r.error,
             "model_dir": r.model_dir.as_ref().map(|p| p.display().to_string()),
         }))
         .collect();

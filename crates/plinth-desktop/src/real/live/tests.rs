@@ -803,7 +803,7 @@ async fn context_full_auto_renews_with_recap_and_expires_old_cards() {
     app.live.downloads.lock().unwrap().insert("k".into(), tools::DownloadRec {
         task_id: "live-7".into(), key: "k".into(), status: "running".into(),
         repo: "openbmb/MiniCPM-o-5_5-gguf".into(), file: "MiniCPM-o-5_5-Q4_K_M.gguf".into(),
-        model_dir: None, started_ms: 1,
+        model_dir: None, started_ms: 1, bytes_done: 0, bytes_total: 0, error: None, updated_ms: 1,
     });
     let handle = real_handle(&app).await;
     let events = Arc::new(Mutex::new(Vec::<Value>::new()));

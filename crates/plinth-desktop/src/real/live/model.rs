@@ -65,7 +65,7 @@ pub fn model_present(dir: &std::path::Path) -> bool {
 
 /// Runs the existing resumable downloader for all files of the plan, with pause/cancel controls and
 /// `task://progress` events, and leaves the model folder on success.
-pub async fn download_live_model(app: Arc<App>, h: AppHandle, task: String, ctl: Arc<TaskCtl>, plan: LiveModelPlan) {
+pub async fn download_live_model(app: Arc<App>, h: AppHandle, task: String, ctl: Arc<TaskCtl>, plan: LiveModelPlan) -> Result<(), String> {
     let root = app.library_root().await;
     let dir = model_dir_for(&root, &plan.revision);
     emit(&h, &task, "running", 0.0, json!({ "message": "Starting Live model download", "bytes_done": 0, "bytes_total": plan.total_bytes }));
@@ -75,7 +75,7 @@ pub async fn download_live_model(app: Arc<App>, h: AppHandle, task: String, ctl:
         Err(e) => {
             let msg = format!("cannot open the library: {e}");
             emit(&h, &task, "error", 0.0, json!({ "message": msg, "error": msg }));
-            return;
+            return Err(msg);
         }
     };
     let settings = app.settings();
@@ -117,7 +117,7 @@ pub async fn download_live_model(app: Arc<App>, h: AppHandle, task: String, ctl:
         Err(e) => {
             let msg = format!("download could not start: {e}");
             emit(&h, &task, "error", 0.0, json!({ "message": msg, "error": msg }));
-            return;
+            return Err(msg);
         }
     };
     let mut handles = Vec::new();
@@ -141,7 +141,7 @@ pub async fn download_live_model(app: Arc<App>, h: AppHandle, task: String, ctl:
                 }
                 let msg = format!("cannot start {path}: {e}");
                 emit(&h, &task, "error", 0.0, json!({ "message": msg, "error": msg }));
-                return;
+                return Err(msg);
             }
         }
     }
@@ -186,18 +186,19 @@ pub async fn download_live_model(app: Arc<App>, h: AppHandle, task: String, ctl:
     }
     if ctl.cancelled.load(Ordering::SeqCst) || cancelled {
         emit(&h, &task, "cancelled", 0.0, json!({ "message": "Live model download cancelled" }));
-        return;
+        return Err("Live model download cancelled".into());
     }
     if let Some(err) = first_err {
         app.log(&h, "error", "live", format!("Live model download failed: {err}"));
         emit(&h, &task, "error", 0.0, json!({ "message": err, "error": err }));
-        return;
+        return Err(err);
     }
     if !model_present(&dir) {
         let msg = format!("model folder is incomplete after download: {}", dir.display());
         emit(&h, &task, "error", 0.0, json!({ "message": msg, "error": msg }));
-        return;
+        return Err(msg);
     }
     let _ = reused;
     emit(&h, &task, "done", 1.0, json!({ "message": "Live model ready", "model_dir": dir.display().to_string(), "finished": true }));
+    Ok(())
 }
