@@ -499,7 +499,7 @@ dialog.library { width: min(920px, calc(100vw - var(--space-34))); }
 .chat-pi-ico { flex: none; display: grid; place-items: center; width: var(--space-34); height: var(--space-34); border-radius: var(--radius-full); background: var(--color-chip); color: var(--color-ink); }
 .chat-pi-text { flex: 1; min-width: 0; display: grid; gap: var(--space-2); font: var(--type-body); color: var(--color-ink); }
 .chat-pi-ws-name { overflow-wrap: anywhere; }
-.chat-pi-ws-path { overflow-wrap: anywhere; color: var(--color-secondary); font: var(--type-code); }
+.chat-pi-ws-path { overflow-wrap: break-word; color: var(--color-secondary); font: var(--type-code); }
 .chat-pi-workspace .chips { margin-top: var(--space-8); }
 .switch.chat-pi-row { display: flex; }
 .chat-pi-perm { display: grid; gap: var(--space-4); }
