@@ -47,7 +47,98 @@ export const call = {
   deploy: null,
   /** Set when calling the Pilot back would not fit beside the deployed model. */
   vramConflict: null,
+  // The agent bridge. A run belongs to the app, not to the call, so none of this is reset by End,
+  // barge-in or a new call.
+  /** `live_agents()` answer: folder and agents. */
+  agents: null,
+  /** Cards of the bridge that still wait for a click. */
+  agentCards: [],
+  /** Task text as the user edited it, by card id. */
+  agentDrafts: new Map(),
+  /** Latest `live.agent.status`. */
+  agentRun: null,
+  /** Run the user closed, and the finished run already seen on the Live page. */
+  agentDismissed: null,
+  agentSeen: null,
+  /** Connect progress by agent id. */
+  agentConnect: {},
 };
+
+/** Cards already answered: a slow snapshot must not bring one back. */
+const resolvedAgentCards = new Set();
+let agentRunEvents = 0;
+
+export function isAgentCard(card) {
+  return card?.kind === 'agent_task' || card?.kind === 'agent_permission';
+}
+
+export function visibleRun() {
+  return call.agentRun && call.agentRun.run_id !== call.agentDismissed ? call.agentRun : null;
+}
+
+export function dismissRun() {
+  call.agentDismissed = call.agentRun?.run_id || null;
+  changed();
+}
+
+function addAgentCard(card) {
+  if (!card?.id || resolvedAgentCards.has(card.id) || call.agentCards.some((c) => c.id === card.id)) return;
+  call.agentCards.push(card);
+}
+
+function dropAgentCard(id) {
+  resolvedAgentCards.add(id);
+  call.agentCards = call.agentCards.filter((c) => c.id !== id);
+  call.agentDrafts.delete(id);
+}
+
+function applyAgents(snapshot, since = agentRunEvents) {
+  if (!snapshot?.agents) return;
+  call.agents = snapshot;
+  for (const card of snapshot.pending || []) addAgentCard(card);
+  // An event that arrived while the snapshot was on its way is newer than the snapshot.
+  if (snapshot.run && since === agentRunEvents) call.agentRun = snapshot.run;
+  changed('agents');
+}
+
+/** Cards and the run that outlived the page (a reload), and the list for the settings sheet. */
+export async function restoreAgents() {
+  await connect();
+  const since = agentRunEvents;
+  applyAgents(await api.liveAgents(), since);
+}
+
+export async function connectAgent(id) {
+  call.agentConnect[id] = { state: 'running', step: 'download', pct: 0 };
+  changed();
+  try {
+    await connect();
+    const started = await api.liveAgentConnect(id);
+    if (call.agentConnect[id]?.state === 'running') call.agentConnect[id] = { ...call.agentConnect[id], task_id: started?.task_id };
+  } catch (e) {
+    call.agentConnect[id] = { state: 'error', error: e?.coded || String(e?.message || e) };
+  }
+  changed();
+}
+
+export async function setAgentFolder(folder) {
+  applyAgents(await api.liveAgentFolder(folder));
+}
+
+export async function stopAgent() {
+  await api.liveAgentStop();
+}
+
+function onAgentEvent(ev) {
+  if (ev.type === 'live.confirm.request' && isAgentCard(ev.card)) addAgentCard(ev.card);
+  else if (ev.type === 'live.confirm.resolved' && String(ev.id).startsWith('agent-')) dropAgentCard(ev.id);
+  else if (ev.type === 'live.agent.status') {
+    agentRunEvents += 1;
+    call.agentRun = ev;
+  } else return false;
+  changed(ev.type, ev);
+  return true;
+}
 
 export function isDeploying() {
   return call.deploy?.state === 'stopping_pilot' || call.deploy?.state === 'starting';
@@ -68,8 +159,8 @@ export function subscribe(fn) {
   subscribers.add(fn);
   return () => subscribers.delete(fn);
 }
-function changed(what = 'state') {
-  for (const fn of subscribers) fn(what);
+function changed(what = 'state', detail = null) {
+  for (const fn of subscribers) fn(what, detail);
 }
 
 export function isActive() {
@@ -296,8 +387,16 @@ export async function stop() {
   changed('stopped');
 }
 
-export async function confirm(id, allow, offlinePilot = false) {
-  await api.liveConfirm(id, allow, offlinePilot);
+export async function confirm(id, allow, offlinePilot = false, text = null) {
+  try {
+    await api.liveConfirm(id, allow, offlinePilot, text);
+    if (String(id).startsWith('agent-')) dropAgentCard(id);
+  } catch (e) {
+    // A card the backend no longer knows cannot be answered; keeping it would only mislead.
+    if (String(id).startsWith('agent-') && (e?.code === 'live_confirmation_expired' || e?.code === 'live_agent_busy')) dropAgentCard(id);
+    changed();
+    throw e;
+  }
   changed();
 }
 
@@ -347,6 +446,16 @@ function playReply(audio) {
 
 function onTaskProgress(payload) {
   if (!payload) return;
+  if (payload.kind === 'live_agent') {
+    const prev = call.agentConnect[payload.agent] || {};
+    call.agentConnect[payload.agent] = { ...prev, ...payload, error: payload.error || null };
+    if (payload.step === 'verify' && payload.state === 'done') {
+      delete call.agentConnect[payload.agent];
+      applyAgents(payload.status);
+    } else if (payload.state === 'cancelled') delete call.agentConnect[payload.agent];
+    changed('agent-connect');
+    return;
+  }
   const state = call.state;
   const prev = state.downloadProgress[payload.task_id] || {};
   // The o5.5 weights report as live_model; every other model the Pilot downloads is a prepare run,
@@ -372,6 +481,8 @@ function rememberName(ev) {
 }
 
 function onLiveEvent(ev) {
+  // Agent cards stay out of the call state: barge-in and call end must not clear them.
+  if (onAgentEvent(ev)) return;
   rememberName(ev);
   reduceLiveEvent(call.state, ev, { now: performance.now() });
   if (ev.type === 'response.spoken.delta' && typeof ev.audio === 'string' && ev.audio.length > 0) {

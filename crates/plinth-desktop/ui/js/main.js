@@ -434,6 +434,8 @@ async function boot() {
   resolve(S.settings.ui_language, S.settings.ui_language_effective);
   applyUiFont(S.settings?.ui_font);
   applyStatic();
+  // An agent run or a card waiting for a click outlives a reload; the top bar has to show it.
+  void live.restore();
   renderRail();
   setTheme(S.settings.theme || 'system');
   // A final chat delta or an instance notification can rebuild the composer. Keep native

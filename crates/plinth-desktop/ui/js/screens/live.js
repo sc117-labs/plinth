@@ -7,6 +7,7 @@ import { api } from '../api.js';
 import { t, ta, raw, msgText, fmtDateTime } from '../i18n.js';
 import { liveStats, formatFigure, captionText } from '../live/protocol.js';
 import * as session from '../live/call.js';
+import { syncAgentCards, runHtml, elapsedText, agentSettingsHtml, paintAgentSettings, stateText, TERMINAL } from '../live/agentview.js';
 
 const { call } = session;
 const el = () => $('[data-view=live]');
@@ -29,6 +30,10 @@ function toolName(name) {
     case 'start_engine': return t('live.tool_name_start_engine');
     case 'deploy_model': return t('live.tool_name_deploy_model');
     case 'stop_engine': return t('live.tool_name_stop_engine');
+    case 'agent_task': return t('live.tool_name_agent_task');
+    case 'agent_status': return t('live.tool_name_agent_status');
+    case 'agent_stop': return t('live.tool_name_agent_stop');
+    case 'agent_permission': return t('live.tool_name_agent_permission');
     default: return name || '';
   }
 }
@@ -205,6 +210,7 @@ function settingsSheet(status) {
         <p class="t-meta">${esc(t('live.mic_device_hint'))}</p>
       </div>
     </section>
+    ${agentSettingsHtml()}
     <section class="live-sheet-section">
       <h3 class="t-item">${esc(t('live.engine'))}</h3>
       <p class="live-ok" id="live-engine-state">${esc(engineState)}</p>
@@ -293,7 +299,8 @@ function drawShell(root, status) {
         <div id="live-error" role="alert"></div>
         <div id="live-downloads-mini"></div>
         <section id="live-deploy" class="live-deploy" aria-live="polite"></section>
-        <section id="live-confirms" class="live-confirms" aria-live="polite"></section>
+        <section id="live-agent-run" class="live-agent-panel" aria-live="polite" aria-label="${ta('live.agent_section')}"></section>
+        <section id="live-confirms" class="live-confirms" aria-live="polite"><div id="live-cards"></div><div id="live-agent-cards"></div></section>
       </div>
       <footer class="live-dock">
         <div class="live-stage-actions">
@@ -646,19 +653,26 @@ function refreshDynamic(root) {
       + `<span>${esc(t('live.unit_p95'))} <strong>${esc(formatFigure(s.unitP95Ms, 0))}</strong></span>`
       + `<span>${esc(t('live.unit_count'))} <strong>${esc(String(s.unitCount))}</strong></span>`);
   }
-  const confirms = $('#live-confirms', root);
+  const confirms = $('#live-cards', root);
   if (confirms) {
     const fresh = state.confirms.some((c) => !confirms.querySelector(`[data-confirm-id="${CSS.escape(String(c.id))}"]`));
     setHtml(confirms, state.confirms.map(confirmCardHtml).join(''));
-    if (fresh) {
+    const agentCard = syncAgentCards($('#live-agent-cards', root), call.agentCards, call.agentDrafts);
+    if (fresh || agentCard) {
       // A new card must be seen and clicked: nothing may stay on top of it.
       for (const id of ['#dlg-live-log', '#dlg-live-settings']) {
         const dlg = $(id, root);
         if (dlg?.open) closeDlg(dlg);
       }
-      confirms.querySelector('.live-confirm-card')?.focus();
+      // Typing in a task is not interrupted by the next card.
+      if (!document.activeElement?.matches?.('.live-agent-task')) (agentCard || confirms.querySelector('.live-confirm-card'))?.focus();
     }
   }
+  const run = session.visibleRun();
+  setHtml($('#live-agent-run', root), runHtml(run));
+  setText($('[data-agent-elapsed]', root), elapsedText(run));
+  if (run && TERMINAL.includes(run.state)) call.agentSeen = run.run_id;
+  paintAgentSettings(root, call.agents, call.agentConnect);
   const tools = $('#live-tools', root);
   setHtml(tools, state.tools.length
     ? state.tools.slice(-12).map(toolCardHtml).join('')
@@ -865,15 +879,26 @@ function paintPill() {
   if (!pill) return;
   const here = String(globalThis.location?.hash || '').startsWith('#/live');
   const deploying = session.isDeploying();
-  const show = !here && (session.canStop() || deploying);
+  const held = session.canStop() || deploying;
+  const card = call.agentCards[0];
+  const run = session.visibleRun();
+  // A finished run stays up until the Live page has shown it.
+  const news = run && (!TERMINAL.includes(run.state) || call.agentSeen !== run.run_id);
+  const show = !here && (held || !!card || !!news);
   pill.hidden = !show;
   if (!show) return;
   const active = session.isActive();
   const waiting = call.state.confirms.length > 0;
-  pill.dataset.state = waiting ? 'confirm' : call.muted ? 'muted' : active ? 'live' : 'held';
-  const key = deploying ? 'live.pill_deploying' : waiting ? 'live.pill_confirm' : !active ? 'live.pill_held' : call.muted ? 'live.status_muted'
-    : call.playback?.playing ? 'live.status_speaking' : statusKey(call.state);
-  setText($('#live-pill-text'), t(key));
+  pill.dataset.state = waiting || card ? 'confirm' : call.muted ? 'muted' : active ? 'live' : held ? 'held' : 'agent';
+  let text;
+  if (card) text = card.kind === 'agent_permission' ? t('live.pill_agent_permission', { name: card.agent?.name || '' }) : t('live.pill_agent_task');
+  else if (!held) text = t('live.pill_agent', { name: run.agent?.name || '', state: stateText(run.state) });
+  else {
+    const key = deploying ? 'live.pill_deploying' : waiting ? 'live.pill_confirm' : !active ? 'live.pill_held' : call.muted ? 'live.status_muted'
+      : call.playback?.playing ? 'live.status_speaking' : statusKey(call.state);
+    text = news ? `${t(key)} \u00b7 ${run.agent?.name || ''}` : t(key);
+  }
+  setText($('#live-pill-text'), text);
   const end = $('#live-pill-end');
   if (end) end.hidden = !session.canStop();
   const mute = $('#live-pill-mute');
@@ -886,6 +911,17 @@ function paintPill() {
 }
 
 session.subscribe(paintPill);
+// A task that ends while another page is open is announced there.
+session.subscribe((what, ev) => {
+  if (what !== 'live.agent.status' || !TERMINAL.includes(ev?.state) || String(globalThis.location?.hash || '').startsWith('#/live')) return;
+  toast(t('live.pill_agent', { name: ev.agent?.name || '', state: stateText(ev.state) }), ev.state === 'failed' ? 'error' : 'success');
+});
+// The elapsed time of a running task moves once a second while the page shows it.
+globalThis.setInterval?.(() => {
+  const run = session.visibleRun();
+  const node = view && run && !TERMINAL.includes(run.state) ? el()?.querySelector('[data-agent-elapsed]') : null;
+  if (node) node.textContent = elapsedText(run);
+}, 1000)?.unref?.();
 // A deploy that finishes while another page is open is announced there.
 session.subscribe((what) => {
   if (what !== 'live.deploy.status' || String(globalThis.location?.hash || '').startsWith('#/live')) return;
@@ -950,12 +986,22 @@ async function stopFlow() {
   }
 }
 
-async function confirmCard(id, allow, offlinePilot = false) {
+async function confirmCard(id, allow, offlinePilot = false, text = null) {
+  // One click, one answer: the buttons wait for the backend.
+  const buttons = [...(el()?.querySelectorAll(`[data-confirm-id="${CSS.escape(String(id))}"] button`) || [])];
+  buttons.forEach((b) => { b.disabled = true; });
   try {
-    await session.confirm(id, allow, offlinePilot);
+    await session.confirm(id, allow, offlinePilot, text);
   } catch (e) {
     toast(e?.message || String(e), 'error');
+  } finally {
+    buttons.forEach((b) => { if (b.isConnected) b.disabled = false; });
   }
+}
+
+/** An agent action from a button: the failure is told, nothing else changes. */
+async function agentAction(run) {
+  try { await run(); } catch (e) { toast(e?.message || String(e), 'error'); }
 }
 
 const ACTIONS = {
@@ -1015,10 +1061,33 @@ const ACTIONS = {
     if (!root) return;
     openDlg($('#dlg-live-settings', root));
     void refreshDevices(root);
+    // What is on this PC may have changed since the page opened.
+    void session.restoreAgents().catch(() => {});
   },
   'live-confirm-yes': (b) => { void confirmCard(b.dataset.id, true, false); },
   'live-confirm-offline': (b) => { void confirmCard(b.dataset.id, true, true); },
   'live-confirm-decline': (b) => { void confirmCard(b.dataset.id, false, false); },
+  'live-agent-send': (b) => {
+    const box = el()?.querySelector(`[data-agent-draft="${CSS.escape(b.dataset.id)}"]`);
+    const text = box?.value.trim();
+    if (!text) { toast(t('live.agent_task_empty'), 'error'); box?.focus(); return; }
+    void confirmCard(b.dataset.id, true, false, text);
+  },
+  // Stop also lives on the panel only; the call's End leaves the agent working.
+  'live-agent-stop': () => { void agentAction(() => session.stopAgent()); },
+  'live-agent-dismiss': () => { session.dismissRun(); },
+  'live-agent-connect': (b) => { void session.connectAgent(b.dataset.id); },
+  'live-agent-cancel': (b) => {
+    const task = call.agentConnect[b.dataset.id]?.task_id;
+    if (task) void agentAction(() => api.downloadCancel(task));
+  },
+  'live-agent-pick': () => {
+    void agentAction(async () => {
+      const folder = await api.pickFolder();
+      if (folder) await session.setAgentFolder(folder);
+    });
+  },
+  'live-agent-clear': () => { void agentAction(() => session.setAgentFolder(null)); },
   async 'live-save-paths'() {
     const root = el();
     if (!root || !view) return;
@@ -1056,9 +1125,15 @@ const ACTIONS = {
 
 export const actions = ACTIONS;
 
+/** Called once at start-up, whatever page is open. */
+export async function restore() {
+  try { await session.restoreAgents(); } catch { /* a build without the agent bridge */ }
+}
+
 export function onInput(e) {
   const root = el();
   if (!root || !view || !root.contains(e.target)) return;
+  if (e.target.matches('[data-agent-draft]')) call.agentDrafts.set(e.target.dataset.agentDraft, e.target.value);
   if (e.target.matches('[data-live-param]')) {
     view.paramsDirty = true;
     const note = $('#live-params-note', root);
@@ -1096,11 +1171,14 @@ export async function render() {
   }
   view = { paramsDirty: false, lvl: 0, raf: 0, lastVoiceAt: -Infinity, off: null, history: null, openConv: null, convEntries: null };
   drawShell(root, status);
-  view.off = session.subscribe((what) => {
+  view.off = session.subscribe((what, detail) => {
     refresh(el());
+    // A card that ran out is said once; the other endings are visible on screen.
+    if (what === 'live.confirm.resolved' && detail?.reason === 'no_answer') toast(t('live.agent_no_answer'), 'error');
     if (what === 'stopped' || what === 'live.stopped' || what === 'live.started') void loadHistory();
   });
   refresh(root);
   paintPill();
   void loadHistory();
+  void session.restoreAgents().catch(() => {});
 }

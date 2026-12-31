@@ -323,7 +323,7 @@ test('start conflict card offers taking Pilot offline but never auto-stops anyth
   assert.match(screen, /data-action="live-confirm-offline"/);
   assert.match(screen, /data-action="live-confirm-yes"/);
   assert.match(screen, /confirmCard\(b\.dataset\.id, true, true\)/);
-  assert.match(readFileSync(path.join(ui, 'js/live/call.js'), 'utf8'), /api\.liveConfirm\(id, allow, offlinePilot\)/);
+  assert.match(readFileSync(path.join(ui, 'js/live/call.js'), 'utf8'), /api\.liveConfirm\(id, allow, offlinePilot, text\)/);
   assert.doesNotMatch(screen, /liveConfirm\([^)]*offline_pilot[^)]*auto/i);
   const tools = readFileSync(path.join(desktop, 'src/real/live/tools.rs'), 'utf8');
   assert.match(tools, /if offline_pilot \{\s*let stopped = super::stop_owned_inner/);
@@ -620,7 +620,7 @@ test('captions write model names and sizes back the way they are read, and leave
 test('every live_ error the backend can return has wording in both languages', () => {
   const dir = path.join(desktop, 'src/real/live');
   const codes = new Set();
-  for (const file of ['mod.rs', 'cmds.rs', 'conversation.rs', 'engine.rs', 'hybrid.rs', 'tools.rs']) {
+  for (const file of ['mod.rs', 'cmds.rs', 'conversation.rs', 'engine.rs', 'hybrid.rs', 'tools.rs', 'agent/mod.rs', 'agent/cmds.rs']) {
     const text = readFileSync(path.join(dir, file), 'utf8');
     for (const m of text.matchAll(/(?:coded|coded_err|err|live_error)\("(live_[a-z_]+)"|"code": "(live_[a-z_]+)"/g)) codes.add(m[1] || m[2]);
   }
@@ -654,4 +654,27 @@ test('deploy card shows no raw planner keys, and prepare downloads move the prog
   }
   const call = readFileSync(path.join(ui, 'js/live/call.js'), 'utf8');
   assert.match(call, /payload\.kind === 'prepare' && payload\.step === 'download'/);
+});
+
+test('agent bridge: agent text is escaped, cards survive barge-in and call end, and sends need the click', () => {
+  const view = readFileSync(path.join(ui, 'js/live/agentview.js'), 'utf8');
+  for (const field of ['card.task', 'card.title', 'card.detail', 'card.folder', 'run.reply', 'run.error', 'item.text', 'run.folder']) {
+    const uses = [...view.matchAll(/\$\{([^{}]*)\}/g)].map((m) => m[1]).filter((x) => x.includes(field));
+    for (const use of uses) assert.match(use, /esc\(|t\(/, `${field}: ${use}`);
+  }
+  assert.doesNotMatch(view, /renderMarkdown|insertAdjacentHTML/);
+  assert.doesNotMatch(view, /allow_always|allow-always/);
+  const call = readFileSync(path.join(ui, 'js/live/call.js'), 'utf8');
+  // Agent events never reach the call reducer, which clears its cards on barge-in and End.
+  assert.match(call, /if \(onAgentEvent\(ev\)\) return;\s*rememberName\(ev\);\s*reduceLiveEvent/);
+  const stop = call.slice(call.indexOf('export async function stop()'), call.indexOf('export async function confirm('));
+  assert.doesNotMatch(stop, /agent/);
+  const screen = readFileSync(path.join(ui, 'js/screens/live.js'), 'utf8');
+  assert.match(screen, /confirmCard\(b\.dataset\.id, true, false, text\)/);
+  // The Chinese activity sentences translated for other languages are the ones the hub writes.
+  const hub = readFileSync(path.join(desktop, 'src/real/live/agent/hub.rs'), 'utf8');
+  const lines = [...view.slice(view.indexOf('const LINES'), view.indexOf('function lineText')).matchAll(/\['((?:\\u[0-9a-f]{4}| )+)'/g)]
+    .map((m) => JSON.parse(`"${m[1]}"`));
+  assert.equal(lines.length, 7);
+  for (const line of lines) assert.ok(hub.includes(line.trim()), line);
 });
