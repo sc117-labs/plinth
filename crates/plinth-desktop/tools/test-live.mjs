@@ -851,6 +851,12 @@ test('statusHtml renders the untested-card warning in installed and missing engi
     assert.match(zhMissing, /未在这张显卡上测试过/);
     assert.match(zhMissing, /data-action="live-component-download"/);
     i18n.setLanguage('en');
+    const igpu = statusHtml(status({ warning: 'igpu_ram_short', installed: false, state: 'not_installed', version: null }), null, null);
+    assert.match(igpu, /data-warning="igpu_ram_short"/);
+    assert.match(igpu, /shares system RAM/);
+    i18n.setLanguage('zh-CN');
+    assert.match(statusHtml(status({ warning: 'igpu_ram_short', installed: false, state: 'not_installed', version: null }), null, null), /显存与系统内存共用/);
+    i18n.setLanguage('en');
     const tested = statusHtml(status({ warning: null, installed: false, state: 'not_installed', version: null }), null, null);
     assert.doesNotMatch(tested, /data-warning=/);
   } finally {
@@ -871,9 +877,9 @@ test('statusHtml renders the experimental Vulkan warning in installed and missin
     i18n.setCatalogs({ en, 'zh-CN': zh });
     i18n.setLanguage('en');
     const { statusHtml } = await import(pathToFileURL(path.join(ui, 'js/live/settings.js')).href);
-    const asset = { name: 'plinth-live-engine-windows-x64-vulkan.zip', url: 'https://github.com/sc117-labs/plinth-live-engine/releases/download/v0.1.2/plinth-live-engine-windows-x64-vulkan.zip', size: 25936172, sha256: '9b6869efaef77b17a5c9db8cbaef31e53d38c8db4b60d51da8ae537f1c068f54' };
+    const asset = { name: 'plinth-live-engine-windows-x64-vulkan.zip', url: 'https://github.com/sc117-labs/plinth-live-engine/releases/download/v0.1.2/plinth-live-engine-windows-x64-vulkan.zip', size: 25936288, sha256: '1096ed3681f4d7cfd15713e32933f3a27e1ee46a1db724947d8c3bc7bda7d169' };
     const status = (component) => ({
-      engine: { kind: 'llama_cpp', component: { supported: true, reason: null, warning: 'vulkan_experimental', bundle: 'vulkan_standalone', download_bytes: 25936172, pinned_version: '0.1.2', asset, ...component } },
+      engine: { kind: 'llama_cpp', component: { supported: true, reason: null, warning: 'vulkan_experimental', bundle: 'vulkan_standalone', download_bytes: 25936288, pinned_version: '0.1.2', asset, ...component } },
       model: { installed: false },
       model_tiers: [],
     });

@@ -131,7 +131,7 @@ pub async fn status(app: &Arc<App>) -> Value {
     let hw = app.hardware().await;
     // The hybrid engine runs on GPU0 only, so the page names GPU0 (not the card that happens to have the most free memory).
     let hybrid = component["kind"].as_str() == Some("hybrid");
-    let bundle = engine::default_bundle(&hw);
+    let bundle = engine::bundle_for_engine(&hw, component["dir"].as_str().map(std::path::Path::new));
     let mut defaults = hybrid
         .then(|| engine::plan_params(&hw, &json!({ "gpu_index": 0 })).ok())
         .flatten()
@@ -734,7 +734,7 @@ pub async fn start_with_options(
     // Auto context: the longest length that fits the VRAM free now (a table of estimates in engine.rs); a chosen length is used as it is
     let headroom = engine::context_headroom_mib(&hw);
     let card_total = engine::context_card_total_mib(&hw);
-    let bundle = engine::default_bundle(&hw);
+    let bundle = engine::bundle_for_engine(&hw, Some(&engine_dir));
     let auto_context = engine::context_is_auto(overrides).then(|| engine::auto_context_for(bundle, headroom, card_total));
     let mut with_context = checked.clone();
     if let Some(c) = auto_context {
@@ -815,6 +815,9 @@ pub async fn start_with_options(
         {
             app.cross_test_gate("live_pure_before_register").await;
         }
+        // Resolve the Vulkan device before taking the engine lock: the probe has a bounded
+        // deadline but must not hold up Stop/quit while it runs.
+        let eff = engine::prepare_vulkan_params(&exe, &eff);
         let (spawned_port, pid_value) = {
             let mut slot = app.live.engine.lock().await;
             if app.live.gen.load(Ordering::SeqCst) != gen || slot.is_some() {

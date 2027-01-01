@@ -1519,6 +1519,33 @@ fn component_status_reports_the_pinned_release_and_hides_unsupported_hardware() 
 }
 
 #[test]
+fn selecting_a_vulkan_engine_folder_on_a_cuda_card_reports_vulkan_backend() {
+    let d = tempfile::tempdir().unwrap();
+    let engine = d.path().join("vulkan-bin");
+    std::fs::create_dir_all(&engine).unwrap();
+    let server_name = if cfg!(windows) { "llama-omni-server.exe" } else { "llama-omni-server" };
+    std::fs::write(engine.join(server_name), b"fake server").unwrap();
+    if cfg!(windows) {
+        std::fs::write(engine.join("ggml-vulkan.dll"), b"fake vulkan").unwrap();
+    }
+    let profile = d.path().join("profile");
+    let app = Arc::new(App::for_test(&profile));
+    let mut rtx4080 = super::gpu("RTX 4080 SUPER", 30_000, "GPU-0");
+    rtx4080.compute_capability = Some("8.9".into());
+    *app.hw.lock().unwrap() = Some(Arc::new(super::hw(vec![rtx4080])));
+    app.ui.lock().unwrap()["live_engine_dir"] = json!(engine.display().to_string());
+    let st = component_status(&app);
+    assert_eq!(st["kind"], "llama_cpp");
+    assert_eq!(st["hybrid"], false);
+    if cfg!(windows) {
+        assert_eq!(st["bundle"], "vulkan_standalone");
+        assert_eq!(st["warning"], "vulkan_experimental");
+        let bundle = plinth_engines::live_engine::BundleId::parse(st["bundle"].as_str().unwrap()).unwrap();
+        assert_eq!(bundle, plinth_engines::live_engine::BundleId::VulkanStandalone);
+    }
+}
+
+#[test]
 fn model_plan_disk_check_counts_resume_bytes_and_refuses_short_space() {
     use super::super::model::{check_plan_space, remaining_bytes_for_plan, LiveModelPlan};
     let d = tempfile::tempdir().unwrap();

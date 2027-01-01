@@ -55,7 +55,7 @@ Vulkan bundle `plinth-live-engine-windows-x64-vulkan.zip` (`v0.1.2`) into
 the experimental warning, and the model from
 `SC117/MiniCPM-o-5_5-FIT-GGUF` at the pinned commit `f0e75ebe7854ab8b4bb1455212127e2c04110512`.
 Each engine asset is pinned by exact URL, size and SHA-256 (`bddcac68...` for CUDA v0.1.1,
-`9b6869ef...` for Vulkan v0.1.2); every model file is checked
+`1096ed36...` for Vulkan v0.1.2); every model file is checked
 against the SHA-256 published at that pinned commit (no unverified download). Both downloads use
 the existing mirror settings (GitHub mirrors for the engine; Hugging Face / hf-mirror / ModelScope
 endpoints and source order for the model), show progress, support cancel while keeping the partial
@@ -65,7 +65,10 @@ starting. The model tier is chosen from GPU VRAM when the person has not picked 
 x64 or a real NVIDIA/AMD/Intel GPU) shows one short reason instead of a download; supported cards
 show one short warning instead of being refused: `untested_gpu` for NVIDIA Turing/Ampere/Blackwell
 cards other than the tested sm_89, and `vulkan_experimental` for AMD, Intel and pre-Turing NVIDIA
-cards. Both can still download and start.
+cards. Both can still download and start. An integrated GPU (e.g. Radeon 610M) reports shared
+system RAM as VRAM: the Vulkan planner budgets it against free system RAM instead and shows the
+`igpu_ram_short` warning when the ~28 GiB the 35B MoE model needs is not available, without
+refusing the start.
 
 During development a local build/model can still be used in either of two ways (the dev folder wins
 over the managed component/model):

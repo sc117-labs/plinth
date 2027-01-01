@@ -4865,6 +4865,7 @@
   "live.engine_unsupported_gpu": "The Live engine needs an NVIDIA, AMD or Intel graphics card",
   "live.engine_unsupported": "The Live engine cannot run on this PC",
   "live.engine_vulkan_experimental": "Experimental Vulkan engine - tested only on RTX 40; speed and accuracy are not verified on this card",
+  "live.engine_igpu_ram_short": "Experimental Vulkan on an integrated GPU: it shares system RAM, and this 35B model needs about 28 GB - free RAM is short; expect swapping, very slow units or OOM",
   "live.engine_untested_gpu": "Not tested on this card",
   "live.engine_dl_title": "Engine download",
   "live.engine_dl_downloading": "Downloading",

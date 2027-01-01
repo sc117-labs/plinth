@@ -185,10 +185,67 @@ fn vulkan_plan_sizes_n_cpu_moe_from_dedicated_vram_and_warns_not_refuses() {
     assert!(p_max["n_cpu_moe"].as_u64().unwrap() >= p_long["n_cpu_moe"].as_u64().unwrap());
     assert_eq!(auto_context_for(bundle, Some(60_000), Some(32_760)), 32_768, "Vulkan Auto context is the measured 32k");
     assert_eq!(auto_context_for(plinth_engines::live_engine::BundleId::CudaHybrid, Some(60_000), Some(32_760)), auto_context(Some(60_000), Some(32_760)));
+
+    // Device probe: a stalled probe command is killed at the deadline and returns promptly.
+    #[cfg(windows)]
+    {
+        let mut cmd = std::process::Command::new("ping.exe");
+        cmd.args(["-n", "8", "127.0.0.1"]);
+        cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::null());
+        let t = std::time::Instant::now();
+        let out = run_capture_with_timeout(cmd, std::time::Duration::from_millis(300));
+        assert!(out.is_none(), "a stalled probe must time out, not hang");
+        assert!(t.elapsed() < std::time::Duration::from_secs(3), "probe timeout must return promptly");
+    }
     // Explicit override still wins.
     let p = plan_params_for(&amd16, &json!({"n_cpu_moe": 30, "no_mmap": false}), bundle).unwrap();
     assert_eq!(p["n_cpu_moe"], 30);
     assert_eq!(p["no_mmap"], false);
+
+    // Integrated GPU: reported "VRAM" is shared system RAM; budget uses free RAM and warns
+    // (never refuses) when the shared memory + CPU MoE need is short, like the Radeon 610M laptop.
+    let mut amd610 = gpu_vendor("AMD Radeon(TM) 610M", GpuVendor::Amd, 16_238, None);
+    amd610.integrated = true;
+    let mut laptop = hw(vec![amd610.clone()]);
+    laptop.memory = Some(plinth_runtime::hardware::MemoryInfo { total_bytes: 32 << 30, free_bytes: 17 << 30 });
+    let p = plan_params_for(&laptop, &json!({}), bundle).unwrap();
+    assert_eq!(p["integrated_gpu"], true);
+    assert_eq!(p["ram_short"], true);
+    assert_eq!(p["warning"], "igpu_ram_short");
+    assert_eq!(p["vram_budget_mib"], (17u64 << 30) / (1024 * 1024) - 1024, "iGPU budget comes from free RAM, not the 16238 MiB shared VRAM");
+    assert!(p["notes"].as_array().unwrap().iter().any(|n| n.as_str().unwrap_or("").contains("WARNING: integrated GPU shares system RAM")));
+    // Same iGPU on a 64 GB machine with plenty free: still experimental, no RAM-short warning.
+    let mut big = hw(vec![amd610]);
+    big.memory = Some(plinth_runtime::hardware::MemoryInfo { total_bytes: 64 << 30, free_bytes: 52 << 30 });
+    let p = plan_params_for(&big, &json!({}), bundle).unwrap();
+    assert_eq!(p["integrated_gpu"], true);
+    assert_eq!(p["ram_short"], false);
+    assert_eq!(p["warning"], "vulkan_experimental");
+}
+
+#[test]
+fn selected_engine_folder_backend_wins_over_cuda_hardware_for_planning() {
+    let d = tempfile::tempdir().unwrap();
+    let rtx4080 = hw(vec![gpu("NVIDIA GeForce RTX 4080 SUPER", 30_000, "GPU-a")]);
+    // A dev/installed Vulkan folder (ggml-vulkan.dll, no CUDA DLL) uses the Vulkan plan/env even
+    // on a supported RTX card.
+    std::fs::write(d.path().join("llama-omni-server.exe"), b"fake").unwrap();
+    std::fs::write(d.path().join("ggml-vulkan.dll"), b"fake").unwrap();
+    assert_eq!(bundle_for_engine(&rtx4080, Some(d.path())), plinth_engines::live_engine::BundleId::VulkanStandalone);
+    let p = plan_params_for(&rtx4080, &json!({}), bundle_for_engine(&rtx4080, Some(d.path()))).unwrap();
+    assert_eq!(p["backend"], "vulkan");
+    let env: std::collections::HashMap<String, String> = child_env(&p, d.path()).into_iter().collect();
+    assert_eq!(env.get("OMNI_VOC_DEVICE").map(String::as_str), Some("gpu"), "explicit Vulkan folder must run the GPU vocoder");
+    assert!(env.get("GGML_VK_VISIBLE_DEVICES").is_some(), "explicit Vulkan folder must select a Vulkan device");
+    assert!(!env.contains_key("CUDA_VISIBLE_DEVICES"));
+    // A CUDA folder (ggml-cuda.dll) keeps the CUDA plan.
+    std::fs::remove_file(d.path().join("ggml-vulkan.dll")).unwrap();
+    std::fs::write(d.path().join("ggml-cuda.dll"), b"fake").unwrap();
+    assert_eq!(bundle_for_engine(&rtx4080, Some(d.path())), plinth_engines::live_engine::BundleId::CudaHybrid);
+    let p = plan_params_for(&rtx4080, &json!({}), bundle_for_engine(&rtx4080, Some(d.path()))).unwrap();
+    assert_eq!(p["mode"], "full_gpu");
+    // No override folder: hardware chooses (RTX 40 -> CUDA).
+    assert_eq!(bundle_for_engine(&rtx4080, None), plinth_engines::live_engine::BundleId::CudaHybrid);
 }
 
 #[test]

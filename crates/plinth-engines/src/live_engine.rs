@@ -64,25 +64,29 @@ pub const POLY_EXE_SIZE: u64 = 358_276_096;
 pub const POLY_EXE_SHA256: &str = "e433771fe0f484df11725daae059ce3404ee60448ad1acc88dc91714371c95f6";
 
 // --- Draft vendor-neutral Vulkan standalone bundle (llama.cpp-omni only, no PolyStrata) ---
-// Built from the patched llama.cpp-omni tree (commit dbc478f + the Vulkan audio-encoder
-// integrated-GPU / CPU fallback fixes and RAM-bounded mmap prefetch) with -DGGML_VULKAN=ON
-// on Windows x64 with deterministic path-mapped builds so no private build path is embedded.
-// It is NOT published yet; the pin below is the prepared local artifact
-// `R:\plinth-live-engine-windows-x64-vulkan.zip`. Publish that exact asset at the draft tag
-// `v0.1.2` before merging, or update the URL/pin together.
+// Built reproducibly from a neutral root (R:\vulkan-src\llama.cpp-omni) at the pinned upstream
+// base 93d02467 plus llama.cpp-omni.patch (10 commits, final 1d53405c; includes the Vulkan audio
+// IGPU/CPU fallback fixes, conv_1d im2col type, RAM-bounded mmap prefetch and Windows HIP HANDLE
+// compare) with scripts/build-windows-llama-omni-vulkan.cmd: -DGGML_VULKAN=ON -DGGML_CUDA=OFF,
+// deterministic path mapping, no local paths embedded. It is NOT published yet; the pin below is
+// the prepared local artifact `R:\plinth-live-engine-windows-x64-vulkan.zip`. Publish that exact
+// asset at the draft tag `v0.1.2` before merging, or update the URL/pin together.
 pub const VULKAN_BUNDLE_ID: &str = "vulkan_standalone";
 pub const VULKAN_VERSION: &str = "0.1.2";
 pub const VULKAN_TAG: &str = "v0.1.2";
 pub const VULKAN_ASSET_NAME: &str = "plinth-live-engine-windows-x64-vulkan.zip";
 pub const VULKAN_ASSET_URL: &str = "https://github.com/sc117-labs/plinth-live-engine/releases/download/v0.1.2/plinth-live-engine-windows-x64-vulkan.zip";
-pub const VULKAN_ASSET_SIZE: u64 = 25_936_172;
-pub const VULKAN_ASSET_SHA256: &str = "9b6869efaef77b17a5c9db8cbaef31e53d38c8db4b60d51da8ae537f1c068f54";
-pub const VULKAN_UNPACKED_BYTES: u64 = 86_180_378;
+pub const VULKAN_ASSET_SIZE: u64 = 25_936_288;
+pub const VULKAN_ASSET_SHA256: &str = "1096ed3681f4d7cfd15713e32933f3a27e1ee46a1db724947d8c3bc7bda7d169";
+pub const VULKAN_UNPACKED_BYTES: u64 = 86_180_890;
 pub const VULKAN_SERVER_EXE_SIZE: u64 = 1_035_776;
-pub const VULKAN_SERVER_EXE_SHA256: &str = "7f66632a817f87ce7b01c3306d6fa605639690a17b0724f15e049ee60ec30359";
+pub const VULKAN_SERVER_EXE_SHA256: &str = "16c833ffff471da1ed7f5be66b8dc9cbac1580769409ff9cfb4930c470549cea";
 
 const LOCK_FILE: &str = "live-engine.lock";
 const LOCK_DIR: &str = ".locks";
+/// Rough free system RAM below which an integrated GPU (which shares system RAM instead of owning
+/// dedicated VRAM) gets `igpu_ram_short`: model GPU buffers + CPU MoE experts + OS headroom.
+pub const IGPU_RAM_NEED_MIB: u64 = 29_000;
 
 /// Which pinned engine bundle a PC should download and run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -258,10 +262,22 @@ pub fn support(hw: &HardwareProfile) -> Support {
     if !matches!(card.vendor, GpuVendor::Nvidia | GpuVendor::Amd | GpuVendor::Intel) {
         return unsupported("unsupported_gpu");
     }
+    // An integrated GPU reports shared system RAM as its VRAM (e.g. Radeon 610M shows ~16 GB);
+    // the model still needs ~28 GiB of real RAM for GPU buffers plus CPU/offloaded MoE experts.
+    let available_ram_mib = hw
+        .memory
+        .as_ref()
+        .map(|m| m.free_bytes / (1024 * 1024))
+        .unwrap_or_else(|| card.vram_total_mib.unwrap_or(0));
+    let warning = if card.integrated && available_ram_mib < IGPU_RAM_NEED_MIB {
+        "igpu_ram_short"
+    } else {
+        "vulkan_experimental"
+    };
     Support {
         supported: true,
         reason: None,
-        warning: Some("vulkan_experimental"),
+        warning: Some(warning),
         bundle: Some(BundleId::VulkanStandalone.id()),
         kind: Some(BundleId::VulkanStandalone.kind()),
     }
@@ -1099,6 +1115,22 @@ mod tests {
             assert_eq!(support(&mixed_vk).bundle, Some("vulkan_standalone"));
             assert_eq!(support(&mixed_vk).warning, Some("vulkan_experimental"));
             assert_eq!(selected_gpu(&mixed_vk).map(|g| g.name.as_str()), Some("NVIDIA GeForce RTX 4080 SUPER"));
+        }
+        // Integrated GPU reports shared RAM as VRAM; low free system RAM warns clearly (never refuses).
+        let mut igpu = gpu("AMD Radeon(TM) 610M", GpuVendor::Amd, None);
+        igpu.integrated = true;
+        let mut laptop = hw(vec![igpu.clone()]);
+        laptop.memory = Some(MemoryInfo { total_bytes: 32 << 30, free_bytes: 17 << 30 });
+        let st = support(&laptop);
+        assert_eq!(st.supported, windows);
+        if windows {
+            assert_eq!(st.bundle, Some("vulkan_standalone"));
+            assert_eq!(st.warning, Some("igpu_ram_short"));
+        }
+        let mut desktop_igpu = hw(vec![igpu]);
+        desktop_igpu.memory = Some(MemoryInfo { total_bytes: 64 << 30, free_bytes: 52 << 30 });
+        if windows {
+            assert_eq!(support(&desktop_igpu).warning, Some("vulkan_experimental"));
         }
         let none = hw(vec![]);
         assert!(!support(&none).supported);
