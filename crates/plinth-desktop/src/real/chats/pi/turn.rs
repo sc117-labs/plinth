@@ -237,6 +237,7 @@ async fn run(
     let mut custom_fail: HashMap<String, String> = HashMap::new();
     let mut seq_next: i64 = 0;
     let mut steer_closed = false;
+    let mut had_steer = false;
     let changes = &app.chats.changes;
 
     'turn: loop {
@@ -273,6 +274,7 @@ async fn run(
         let value = match next {
             Next::Stop => continue,
             Next::Steer(Some(line)) => {
+                had_steer = true;
                 // Persist the accepted line in the conversation store before handing it to Pi, so the
                 // ordinary chat record and a later session rebuild both contain the instruction.
                 if on(&store, {
@@ -1086,7 +1088,9 @@ async fn run(
         finish_reason,
     )
     .await;
-    if status == Status::Done {
+    // A turn that received steering lines must not leave a reusable process keyed only by the reply's
+    // own path: that key excludes the steering children, so a later edit/branch could reuse old instructions.
+    if status == Status::Done && !had_steer {
         if let Ok(saved) = on(&store, move |s| s.path(conversation, reply)).await {
             let history = session::history_without_prompt(&saved, None);
             let key = session::history_key(&history, &target, &workspace);

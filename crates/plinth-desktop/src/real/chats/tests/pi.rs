@@ -896,13 +896,23 @@ async fn steer_sends_a_line_to_the_running_pi_turn_and_the_reply_uses_it() {
     assert!(log.iter().any(|c| c["type"] == "steer" && c["message"] == "请用中文回答"), "the host sent the documented steer RPC: {log:?}");
     assert!(!rig.app.chats.steer_pi(id, &request, "late".into()), "a finished turn no longer accepts steering lines");
 
-    // A later turn rebuilds Pi's session from the store; the saved steering line is part of that history.
-    let steering_id = thread[2]["id"].as_i64().unwrap();
-    let t2 = rig.send(id, Some(steering_id), done["version"].as_i64().unwrap(), "history:").await;
+    // Steering invalidates Pi process reuse: a turn branching from the reply (whose history key would
+    // otherwise match the pre-steering path) must rebuild its process instead of keeping old instructions.
+    let reply_id = thread[1]["id"].as_i64().unwrap();
+    let pid_before = info(&ws)["pid"].as_u64().unwrap_or(0);
+    let t2 = rig.send(id, Some(reply_id), done["version"].as_i64().unwrap(), "history:").await;
     let done2 = rig.done(&t2["request"]).await;
     assert_eq!(done2["status"], "done", "{done2}");
-    let thread2 = rig.thread(id).await;
-    let last = thread2.last().unwrap()["content"].as_str().unwrap();
+    let pid_after = info(&ws)["pid"].as_u64().unwrap_or(0);
+    assert_ne!(pid_after, pid_before, "a steering addition invalidates Pi process reuse");
+
+    // A later turn from the steering branch rebuilds Pi's session from the store; the saved steering line is replayed.
+    let steering_id = thread[2]["id"].as_i64().unwrap();
+    let t3 = rig.send(id, Some(steering_id), done2["version"].as_i64().unwrap(), "history:").await;
+    let done3 = rig.done(&t3["request"]).await;
+    assert_eq!(done3["status"], "done", "{done3}");
+    let thread3 = rig.thread(id).await;
+    let last = thread3.last().unwrap()["content"].as_str().unwrap();
     assert!(last.contains("请用中文回答"), "rebuilding the Pi session replays the saved steering message: {last}");
     rig.app.chats.close(Leaving::Quit).await;
 }
