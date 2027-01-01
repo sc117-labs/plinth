@@ -146,7 +146,7 @@ export function webTaskHtml(task, draft = '') {
     <p class="live-agent-line">${esc(query)}${host ? `<span class="t-meta">${esc(host)}</span>` : ''}</p>
     ${lines}${add}
     <div class="live-confirm-actions">${live
-    ? `<button type="button" class="btn btn-outline sm" data-action="live-agent-stop">${ico('stop', true)}<span>${esc(t('live.agent_stop'))}</span></button>`
+    ? `<button type="button" class="btn btn-outline sm" data-action="live-agent-stop" data-id="${esc(task.id)}">${ico('stop', true)}<span>${esc(t('live.agent_stop'))}</span></button>`
     : `<button type="button" class="btn btn-ghost sm" data-action="live-web-dismiss" data-id="${esc(task.id)}">${esc(t('common.close'))}</button>`}</div>
   </article>`;
 }
@@ -183,7 +183,7 @@ export function runHtml(run, draft = '') {
     <p class="t-meta live-agent-path">${esc(t('live.agent_folder_in', { folder: run.folder || '' }))}</p>
     ${run.access_fallback ? `<p class="t-meta">${esc(t('live.agent_line_no_full'))}</p>` : ''}${line ? `<p class="live-agent-line">${esc(line)}</p>` : ''}${plan}${lines}${add}${reply}${error}
     <div class="live-confirm-actions">${live
-    ? `<button type="button" class="btn btn-outline sm" data-action="live-agent-stop">${ico('stop', true)}<span>${esc(t('live.agent_stop'))}</span></button>`
+    ? `<button type="button" class="btn btn-outline sm" data-action="live-agent-stop" data-id="${esc(run.run_id)}">${ico('stop', true)}<span>${esc(t('live.agent_stop'))}</span></button>`
     : `<button type="button" class="btn btn-ghost sm" data-action="live-agent-dismiss">${esc(t('common.close'))}</button>`}</div>
   </article>`;
 }

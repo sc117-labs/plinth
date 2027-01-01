@@ -1535,6 +1535,7 @@ test('task activity: elapsed, steps, add-a-line by typing or voice, and the hang
   assert.match(call, /export async function addTaskLine\(id, text\)/);
   assert.match(call, /api\.liveTaskLine\(id \|\| null, line\)/);
   assert.match(api, /liveTaskLine: \(id, text\) => call\('live_task_line'/);
+  assert.match(api, /liveAgentStop: \(id = null\) => call\('live_agent_stop'/);
   assert.match(tool, /TASK_LINE_TOOL/);
   assert.match(tool, /"task_add_line"/);
   assert.match(tool, /super::super::add_task_line\(app, handle, None, &line\)/);
@@ -1577,6 +1578,22 @@ test('task activity: elapsed, steps, add-a-line by typing or voice, and the hang
   assert.match(readFileSync(path.join(desktop, 'src/lib.rs'), 'utf8'), /mock_audio::live_stop_choice/);
   assert.match(liveMod, /pub async fn stop_with_choice/);
 
+  assert.match(view, /data-action="live-agent-stop" data-id="\$\{esc\(run\.run_id\)\}"/);
+  assert.match(view, /data-action="live-agent-stop" data-id="\$\{esc\(task\.id\)\}"/);
+  assert.match(call, /export async function stopAgent\(id = null\)/);
+  assert.match(screen, /session\.stopAgent\(b\?\.dataset\?\.id \|\| null\)/);
+  assert.match(readFileSync(path.join(desktop, 'src/real/live/mod.rs'), 'utf8'), /pub async fn stop_task/);
+  assert.match(readFileSync(path.join(desktop, 'src/real/live/agent/cmds.rs'), 'utf8'), /req: Option<Value>/);
+  assert.match(hub, /pub async fn stop_run/);
+  assert.match(websearch, /pub fn cancel_task/);
+  assert.match(websearch, /pub fn cancel_running\(app: &Arc<App>, _handle: Option<&AppHandle>, include_kept: bool\)/);
+  assert.match(websearch, /if !include_kept && t\.keep\.load/);
+  assert.match(liveMod, /websearch::keep_running\(app\);\s*\} else \{\s*websearch::cancel_running\(app, Some\(h\), true\)/);
+  assert.match(liveMod, /websearch::cancel_running\(app, Some\(handle\), false\)/);
+  assert.match(hub, /let suppress_delivery = \{/);
+  assert.match(hub, /g\.kept_after_call \|\| g\.call_ended \|\| g\.stop_requested/);
+  assert.match(hub, /perm_gate: Mutex<\(\)>/);
+  assert.match(hub, /is_terminal\(g\.state\)/);
   // Safety: unanswered cards are denied at hang-up; kept tasks never get a new approval after hang-up.
   assert.match(hub, /pub fn on_call_end_choice\(&self, keep: bool\)/);
   assert.match(hub, /kept_after_call/);
@@ -1590,7 +1607,7 @@ test('task activity: elapsed, steps, add-a-line by typing or voice, and the hang
   assert.match(websearch, /pub fn cancel_running/);
   assert.match(websearch, /fn finish_task/);
   assert.match(liveMod, /websearch::keep_running\(app\)/);
-  assert.match(liveMod, /websearch::cancel_running\(app, Some\(h\)\)/);
+  assert.match(liveMod, /websearch::cancel_running\(app, Some\(h\), true\)/);
   assert.match(liveMod, /reason == "stopped" && app\.live\.agent\.has_live_model_run\(\)/);
 
   // Kept tasks keep a visible stop button on the card and the top-bar pill.

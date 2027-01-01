@@ -127,7 +127,7 @@ export const api = {
   liveAgents: () => call('live_agents'),
   liveAgentConnect: (id) => call('live_agent_connect', { id }),
   liveAgentFolder: (path) => call('live_agent_folder', { path }),
-  liveAgentStop: () => call('live_agent_stop'),
+  liveAgentStop: (id = null) => call('live_agent_stop', id ? { id } : undefined),
   liveAgentAccess: (mode) => call('live_agent_access', { mode }),
   liveAgentDraft: (id, text) => call('live_agent_draft', { id, text }),
   liveModelDownload: (tier) => call('live_model_download', tier ? { tier } : undefined),

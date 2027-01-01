@@ -185,14 +185,25 @@ pub async fn add_line(app: &Arc<App>, handle: Option<&AppHandle>, task_id: Optio
 
 /// Stops every in-flight web search (the default Stop / disconnect path). Pending search cards are
 /// expired separately by expire_confirmations; searches already running see `cancel` and record cancelled.
-pub fn cancel_running(app: &Arc<App>, _handle: Option<&AppHandle>) -> usize {
+pub fn cancel_running(app: &Arc<App>, _handle: Option<&AppHandle>, include_kept: bool) -> usize {
     let map = app.live.web_tasks.lock().unwrap_or_else(|p| p.into_inner());
     let mut n = 0;
     for t in map.values().filter(|t| t.state == "running") {
+        if !include_kept && t.keep.load(Ordering::SeqCst) {
+            continue;
+        }
         t.cancel.store(true, Ordering::SeqCst);
         n += 1;
     }
     n
+}
+
+/// Stops one specific running web search by its card id; unrelated tasks keep running.
+pub fn cancel_task(app: &Arc<App>, _handle: Option<&AppHandle>, id: &str) -> bool {
+    let map = app.live.web_tasks.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(t) = map.get(id).filter(|t| t.state == "running") else { return false; };
+    t.cancel.store(true, Ordering::SeqCst);
+    true
 }
 
 /// Keeps in-flight web searches running after the call ends (keep-tasks hang-up): they finish and record

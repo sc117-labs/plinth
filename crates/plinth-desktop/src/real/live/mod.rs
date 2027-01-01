@@ -325,6 +325,17 @@ async fn stop_owned_session_engine(app: &Arc<App>, handle: Option<&AppHandle>, r
     app.live.typing.store(false, Ordering::SeqCst);
     app.live.typing_pending.store(false, Ordering::SeqCst);
     app.live.typing_nudges.store(0, Ordering::SeqCst);
+    // Apply an explicit hang-up choice before the session is taken away, so a kept search can never
+    // observe a dead session while its keep flag is not set yet.
+    if let (Some(h), Some(keep)) = (handle, task_choice) {
+        agent::on_call_end_choice(app, h, keep);
+        if keep {
+            websearch::keep_running(app);
+        } else {
+            websearch::cancel_running(app, Some(h), true);
+        }
+        let _ = tools::expire_confirmations(app, h, reason);
+    }
     let had_session = {
         let s = app.live.session.lock().await.take();
         let had = s.is_some();
@@ -338,17 +349,8 @@ async fn stop_owned_session_engine(app: &Arc<App>, handle: Option<&AppHandle>, r
     let mut engine_slot = app.live.engine.lock().await;
     let had_engine = engine_slot.is_some();
     if let Some(h) = handle {
-        match task_choice {
-            Some(keep) => {
-                agent::on_call_end_choice(app, h, keep);
-                if keep {
-                    websearch::keep_running(app);
-                } else {
-                    websearch::cancel_running(app, Some(h));
-                }
-                let _ = tools::expire_confirmations(app, h, reason);
-            }
-            None => cancel_call_work(app, h, reason),
+        if task_choice.is_none() {
+            cancel_call_work(app, h, reason);
         }
         if notify {
             // Emit as soon as the session is stopped; the page closes microphone/camera/screen now,
@@ -714,8 +716,28 @@ pub async fn add_task_line(app: &Arc<App>, handle: Option<&AppHandle>, task_id: 
 
 pub(super) fn cancel_call_work(app: &Arc<App>, handle: &AppHandle, reason: &str) {
     agent::on_call_end(app, handle);
-    websearch::cancel_running(app, Some(handle));
+    // Implicit/replacement call end preserves searches the user already chose to keep; only an
+    // explicit Stop (hang-up choice, card Stop or voice stop all) cancels kept searches.
+    websearch::cancel_running(app, Some(handle), false);
     let _ = tools::expire_confirmations(app, handle, reason);
+}
+
+/// Stops one task by id (a task card's Stop button), or every running task when no id is given
+/// (voice stop all). Unrelated cards stay running.
+pub async fn stop_task(app: &Arc<App>, handle: Option<&AppHandle>, id: Option<&str>) -> bool {
+    match id {
+        Some(id) => {
+            if app.live.agent.stop_run(id).await {
+                return true;
+            }
+            websearch::cancel_task(app, handle, id)
+        }
+        None => {
+            let hub = app.live.agent.stop().await;
+            let web = websearch::cancel_running(app, handle, true) > 0;
+            hub || web
+        }
+    }
 }
 
 pub async fn stop(app: &Arc<App>, handle: &AppHandle) -> Value {

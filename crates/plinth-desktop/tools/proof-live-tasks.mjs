@@ -86,15 +86,20 @@ function seed() {
     live_agents: () => ({ folder: 'F:\\Projects\\site', access: 'ask', agents: [], pending: [], run: null }),
     live_agent_folder: (req) => ({ folder: req.path, access: 'ask', agents: [], pending: [], run: null }),
     live_agent_access: (req) => ({ folder: 'F:\\Projects\\site', access: req.mode, agents: [], pending: [], run: null }),
-    live_agent_stop: () => {
-      window.__mockLive.lastAgentStop += 1;
-      if (window.__mockLive.run) {
-        window.__mockLive.run = { ...window.__mockLive.run, state: 'stopped', line: '已停止', line_code: 'stopping' };
-        emit('live://event', { type: 'live.agent.status', ...window.__mockLive.run });
+    live_agent_stop: (req) => {
+      const id = req?.id || null;
+      window.__mockLive.lastAgentStop = id;
+      if (!id || id === window.__mockLive.run?.run_id) {
+        if (window.__mockLive.run) {
+          window.__mockLive.run = { ...window.__mockLive.run, state: 'stopped', line: '已停止', line_code: 'stopping' };
+          emit('live://event', { type: 'live.agent.status', ...window.__mockLive.run });
+        }
       }
-      if (window.__mockLive.web) {
-        window.__mockLive.web = { ...window.__mockLive.web, state: 'cancelled' };
-        emit('live://event', { type: 'live.web.status', ...window.__mockLive.web });
+      if (!id || id === window.__mockLive.web?.id) {
+        if (window.__mockLive.web) {
+          window.__mockLive.web = { ...window.__mockLive.web, state: 'cancelled' };
+          emit('live://event', { type: 'live.web.status', ...window.__mockLive.web });
+        }
       }
       return { ok: true, stopped: true };
     },
@@ -205,7 +210,13 @@ const web = {
   await u.page.screenshot({ path: resolve(out, '06-kept-task-stop-en-light.png') });
   await u.page.click('.live-agent-run[data-run="run-1"] [data-action="live-agent-stop"]');
   await u.page.waitForTimeout(200);
-  assert.equal(await u.page.evaluate(() => window.__mockLive.lastAgentStop), 1);
+  assert.equal(await u.page.evaluate(() => window.__mockLive.lastAgentStop), 'run-1', 'the card Stop passes its own task id');
+  assert.equal(await u.page.evaluate(() => window.__mockLive.web?.state), 'running', 'stopping the Pi card leaves the web search running');
+  assert.equal(await u.page.locator('.live-web-task [data-action="live-agent-stop"]').count(), 1);
+  await u.page.click('.live-web-task [data-action="live-agent-stop"]');
+  await u.page.waitForTimeout(200);
+  assert.equal(await u.page.evaluate(() => window.__mockLive.lastAgentStop), 'call-web-1', 'the web card Stop passes its own task id');
+  assert.equal(await u.page.evaluate(() => window.__mockLive.web?.state), 'cancelled');
   u.done();
   await u.browser.close();
 }

@@ -231,8 +231,8 @@ export async function setAgentAccess(mode) {
   applyAgents(await api.liveAgentAccess(mode));
 }
 
-export async function stopAgent() {
-  await api.liveAgentStop();
+export async function stopAgent(id = null) {
+  await api.liveAgentStop(id);
 }
 
 function onAgentEvent(ev) {

@@ -2725,3 +2725,20 @@ async fn a_line_added_while_pi_is_starting_is_delivered_once_pi_is_ready() {
     pi.done("done", Value::Null);
     finished(&f).await;
 }
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_one_task_by_id_does_not_cancel_another_id() {
+    let f = fx();
+    let pi = Arc::new(FakePi::default());
+    let id = f.hub.propose_task(pi_request(&f, &pi, "run by id"));
+    f.hub.click_task(&id, true, None).await.unwrap();
+    wait_until("started", || pi.tx.lock().unwrap().is_some()).await;
+    let run_id = f.hub.current_run().unwrap().id.clone();
+    assert!(!f.hub.stop_run("run-not-this").await, "a different card id does not stop this run");
+    assert!(pi.cancels.lock().unwrap().is_empty());
+    assert!(f.hub.stop_run(&run_id).await, "the matching card id stops the run");
+    assert_eq!(*pi.cancels.lock().unwrap(), vec!["req-1".to_string()]);
+    pi.done("stopped", Value::Null);
+    assert_eq!(finished(&f).await["state"], "stopped");
+}

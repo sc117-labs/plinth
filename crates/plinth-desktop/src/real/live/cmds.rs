@@ -220,7 +220,7 @@ pub struct LiveTaskLineReq {
 /// Adds a typed line to the running task card (Pi/ACP task or web search).
 #[tauri::command]
 pub async fn live_task_line(handle: AppHandle, app: A<'_>, req: LiveTaskLineReq) -> R<Value> {
-    if req.id.as_ref().is_some_and(|id| id.is_empty() || id.len() > 80 || id.chars().any(|c| !c.is_ascii_alphanumeric() && c != '-')) {
+    if req.id.as_ref().is_some_and(|id| id.is_empty() || id.chars().count() > 160 || id.chars().any(|c| c.is_control())) {
         return Err(err("live_task_line_invalid", "bad task id"));
     }
     if req.text.chars().count() > super::agent::report::TASK_MAX * 2 {

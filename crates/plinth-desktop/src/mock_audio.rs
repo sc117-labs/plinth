@@ -343,6 +343,6 @@ pub fn live_agent_draft(_req: Value) -> R<Value> {
 }
 
 #[tauri::command]
-pub fn live_agent_stop() -> R<Value> {
+pub fn live_agent_stop(_req: Option<Value>) -> R<Value> {
     Ok(json!({ "ok": true, "stopped": false }))
 }

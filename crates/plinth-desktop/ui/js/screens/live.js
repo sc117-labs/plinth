@@ -1700,7 +1700,7 @@ const ACTIONS = {
     if (!text) { toast(t('live.agent_task_empty'), 'error'); box?.focus(); return; }
     void confirmCard(b.dataset.id, true, false, text);
   },
-  'live-agent-stop': () => { void agentAction(() => session.stopAgent()); },
+  'live-agent-stop': (b) => { void agentAction(() => session.stopAgent(b?.dataset?.id || null)); },
   'live-agent-dismiss': () => { session.dismissRun(); },
   'live-task-line': (b) => { void sendTaskLine(b.dataset.id); },
   'live-web-dismiss': (b) => { session.dismissWebTask(b.dataset.id); },

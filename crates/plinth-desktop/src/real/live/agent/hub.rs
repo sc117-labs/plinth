@@ -347,6 +347,9 @@ struct State {
 
 struct Inner {
     st: Mutex<State>,
+    /// Serializes placing/answering permission cards with hang-up/stop/finish setting their flags
+    /// and sweeping cards: a late request is either refused before insertion or swept after it.
+    perm_gate: Mutex<()>,
     sink: OnceLock<Arc<dyn Sink>>,
     pi: OnceLock<Arc<dyn PiDriver>>,
     seq: AtomicU64,
@@ -472,7 +475,7 @@ pub fn permission_detail(params: &Value) -> String {
 
 impl Hub {
     pub fn new() -> Hub {
-        Hub { inner: Arc::new(Inner { st: Mutex::new(State::default()), sink: OnceLock::new(), pi: OnceLock::new(), seq: AtomicU64::new(1), cfg: Mutex::new(Cfg::default()), stopping: AtomicBool::new(false) }) }
+        Hub { inner: Arc::new(Inner { st: Mutex::new(State::default()), perm_gate: Mutex::new(()), sink: OnceLock::new(), pi: OnceLock::new(), seq: AtomicU64::new(1), cfg: Mutex::new(Cfg::default()), stopping: AtomicBool::new(false) }) }
     }
 
     #[cfg(test)]
@@ -658,6 +661,7 @@ impl Hub {
     }
 
     fn finish(&self, run: &Arc<Run>, state: &'static str, line: &str, error: Option<String>) {
+        let gate = self.inner.perm_gate.lock().unwrap_or_else(|p| p.into_inner());
         {
             let mut g = run.inner.lock().unwrap_or_else(|p| p.into_inner());
             if is_terminal(g.state) {
@@ -716,7 +720,12 @@ impl Hub {
         self.rec_coded(&run.conversation, "tool", &record, run.tool, state, code, params);
         // pending approvals of a finished run can no longer be answered
         self.drop_run_perms(run, "run_ended");
-        if run.inner.lock().unwrap_or_else(|p| p.into_inner()).call_ended || run.inner.lock().unwrap_or_else(|p| p.into_inner()).kept_after_call {
+        drop(gate);
+        let suppress_delivery = {
+            let g = run.inner.lock().unwrap_or_else(|p| p.into_inner());
+            g.call_ended || g.kept_after_call
+        };
+        if suppress_delivery {
             // The call that asked ended: never deliver a completion/failure/stop sentence to a later call.
             return;
         }
@@ -873,6 +882,13 @@ impl Hub {
         self.rec_coded(&conversation, "tool", &sent, "agent_task", "running", "agent_sent", json!({ "agent": agent_name, "task": task_text }));
         self.live_event(json!({ "type": "live.confirm.resolved", "id": id, "status": "confirmed" }));
         Ok(json!({ "status": "sent", "id": id, "run_id": run.id }))
+    }
+
+    /// Stops one specific run by its card id (per-card Stop); unrelated tasks keep running.
+    pub async fn stop_run(&self, id: &str) -> bool {
+        let Some(run) = self.runs().into_iter().find(|r| r.active() && r.id == id) else { return false; };
+        self.cancel_run_with(&run, "stopped", false);
+        true
     }
 
     /// Full access: the task is sent at once, with no card. The user sees the run on screen and can stop it.
@@ -1663,12 +1679,40 @@ impl Hub {
     fn present_permission(&self, run: &Arc<Run>, wire: PermWire, id: String, mut card: Value, title: &str, action: &'static str, timeout: Duration) {
         // how long the card waits, so the page says it in its own words and never has to guess
         card["timeout_s"] = json!(timeout.as_secs());
+        // Check the ended/stopping flags and insert the card while holding the run lock. Hang-up/stop
+        // sets those flags under the same lock before sweeping existing cards, so a late request is
+        // either refused here or seen and denied by the sweep -- it can never remain approvable.
+        let gate = self.inner.perm_gate.lock().unwrap_or_else(|p| p.into_inner());
+        let denied = {
+            let g = run.inner.lock().unwrap_or_else(|p| p.into_inner());
+            g.kept_after_call || g.call_ended || g.stop_requested || is_terminal(g.state)
+        };
+        if denied {
+            drop(gate);
+            match wire {
+                PermWire::Acp { conn, rpc_id, .. } => conn.client.respond(rpc_id, json!({ "outcome": { "outcome": "cancelled" } })),
+                PermWire::Pi { driver, conversation, request, seq } => {
+                    let _ = driver.decide(conversation, &request, seq, false);
+                }
+            }
+            let line = format!("通话已结束或任务已停止，没有批准的请求已拒绝：{}", action_phrase(action));
+            {
+                let mut g = run.inner.lock().unwrap_or_else(|p| p.into_inner());
+                g.log.push(line.clone());
+                if g.log.len() > MAX_LOG {
+                    g.log.remove(0);
+                }
+            }
+            self.rec_coded(&run.conversation, "tool", &line, "agent_permission", "declined", "agent_post_call_denied", json!({ "agent": run.agent.name, "action": action, "title": report::cap(title, 80) }));
+            return;
+        }
         {
             let mut st = self.inner.st.lock().unwrap_or_else(|p| p.into_inner());
             st.perms.insert(id.clone(), PendingPerm { wire, run: run.clone(), action });
             st.perm_cards.insert(id.clone(), card.clone());
         }
         run.inner.lock().unwrap_or_else(|p| p.into_inner()).pending_perms += 1;
+        drop(gate);
         self.set_line(run, "waiting", &format!("等你在屏幕上批准：{}", action_phrase(action)));
         self.rec_confirm(&run.conversation, &id, &format!("{} 请求批准：{}（{}）", run.agent.name, action_phrase(action), report::cap(title, 80)), "agent_permission", "pending", "agent_confirm_permission", json!({ "agent": run.agent.name, "action": action, "title": report::cap(title, 80) }));
         self.live_event(json!({ "type": "live.confirm.request", "card": card }));
@@ -1715,7 +1759,26 @@ impl Hub {
 
     /// The user clicked allow-once or reject-once on a permission card.
     pub fn click_permission(&self, id: &str, allow: bool) -> Result<Value, String> {
+        let _gate = self.inner.perm_gate.lock().unwrap_or_else(|p| p.into_inner());
         let Some(p) = self.take_perm(id) else { return Err("expired".into()) };
+        // A click that raced a hang-up/stop/finish is never turned into an allow.
+        let ended = {
+            let g = p.run.inner.lock().unwrap_or_else(|x| x.into_inner());
+            g.kept_after_call || g.call_ended || g.stop_requested || is_terminal(g.state)
+        };
+        if ended {
+            match &p.wire {
+                PermWire::Acp { conn, rpc_id, .. } => conn.client.respond(rpc_id.clone(), json!({ "outcome": { "outcome": "cancelled" } })),
+                PermWire::Pi { driver, conversation, request, seq } => {
+                    let _ = driver.decide(*conversation, request, *seq, false);
+                }
+            }
+            p.run.inner.lock().unwrap_or_else(|x| x.into_inner()).log.push(format!("通话已结束或任务已停止，点击已拒绝：{}", action_phrase(p.action)));
+            self.rec_resolve_card(&p.run.conversation, id, "agent_permission", "expired");
+            self.live_event(json!({ "type": "live.confirm.resolved", "id": id, "status": "expired", "reason": "call_ended" }));
+            self.after_perm(&p);
+            return Err("expired".into());
+        }
         let allowed = match &p.wire {
             PermWire::Acp { conn, rpc_id, allow_option, reject_option } => {
                 let pick = |o: &Option<String>| o.as_ref().map(|o| json!({ "outcome": "selected", "optionId": o }));
@@ -1791,6 +1854,7 @@ impl Hub {
     /// ends the run after the grace period if the backend does not settle. `call_ended` means the Live
     /// call that started this work is gone, so nothing from the run is delivered afterwards.
     fn cancel_run_with(&self, run: &Arc<Run>, permission_reason: &str, call_ended: bool) {
+        let gate = self.inner.perm_gate.lock().unwrap_or_else(|p| p.into_inner());
         let (conn, sid) = {
             let mut g = run.inner.lock().unwrap_or_else(|p| p.into_inner());
             if is_terminal(g.state) {
@@ -1813,6 +1877,7 @@ impl Hub {
             pi.driver.cancel(&pi.request);
         }
         self.drop_run_perms(run, permission_reason);
+        drop(gate);
         self.set_line(run, "running", "正在停止");
         let hub = self.clone();
         let grace = self.cfg().stop_grace;
@@ -1842,11 +1907,17 @@ impl Hub {
 
     /// Ends the agent's work at once: cancel, then kill the whole tree. Used when the safe mode cannot be restored.
     fn stop_now(&self, run: &Arc<Run>, conn: &Arc<Conn>) {
-        run.inner.lock().unwrap_or_else(|p| p.into_inner()).stop_requested = true;
-        if let Some(sid) = run.inner.lock().unwrap_or_else(|p| p.into_inner()).session.clone() {
+        let gate = self.inner.perm_gate.lock().unwrap_or_else(|p| p.into_inner());
+        let sid = {
+            let mut g = run.inner.lock().unwrap_or_else(|p| p.into_inner());
+            g.stop_requested = true;
+            g.session.clone()
+        };
+        if let Some(sid) = sid {
             conn.client.notify("session/cancel", json!({ "sessionId": sid }));
         }
         self.drop_run_perms(run, "stopped");
+        drop(gate);
         self.forget_conn(conn);
     }
 
@@ -1877,6 +1948,7 @@ impl Hub {
         };
         for run in active {
             if keep {
+                let _gate = self.inner.perm_gate.lock().unwrap_or_else(|p| p.into_inner());
                 run.inner.lock().unwrap_or_else(|p| p.into_inner()).kept_after_call = true;
                 self.drop_run_perms(&run, "call_ended");
             } else {
@@ -1907,6 +1979,7 @@ impl Hub {
             } else {
                 // An unanswered permission card is always denied when the call ends, even though an
                 // external agent's run itself keeps its existing survive-the-call contract.
+                let _gate = self.inner.perm_gate.lock().unwrap_or_else(|p| p.into_inner());
                 self.drop_run_perms(&run, "call_ended");
             }
         }

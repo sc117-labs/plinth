@@ -244,9 +244,7 @@ async fn run_tool_for(app: &Arc<App>, handle: Option<&AppHandle>, session_gen: O
         }
         "agent_status" => (true, hub.status_for_model()),
         "agent_stop" => {
-            let stopped = hub.stop().await;
-            let web = super::super::websearch::cancel_running(app, handle);
-            if stopped || web > 0 {
+            if super::super::stop_task(app, handle, None).await {
                 (true, json!({ "status": "stopping", "message": "正在停止，停好了会有事件告诉你。" }))
             } else {
                 (true, json!({ "status": "nothing_running", "message": "现在没有任务在做事。" }))

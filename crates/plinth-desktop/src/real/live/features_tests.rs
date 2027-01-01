@@ -1933,6 +1933,8 @@ async fn call_end_keep_lets_a_web_search_finish_and_default_stop_cancels_it() {
     let status = crate::real::live::stop_with_choice(&app, &handle, true).await;
     assert!(app.live.session.lock().await.is_none(), "the call ended");
     assert!(status["web_tasks"].as_array().is_some_and(|list| list.iter().any(|t| t["id"] == "call-keep" && t["state"] == "running")), "the running web task stays on the card: {status}");
+    // Starting a new call replaces the dead session and runs the implicit cleanup: a kept search must survive it.
+    crate::real::live::cancel_call_work(&app, &handle, "session_replaced");
     let done = wait_events_until(&events, Duration::from_secs(6), |evs| {
         evs.iter().any(|e| e["type"] == "live.web.status" && e["id"] == "call-keep" && e["state"] == "done")
     }).await;
@@ -1973,5 +1975,41 @@ async fn call_end_keep_lets_a_web_search_finish_and_default_stop_cancels_it() {
     assert!(doc["entries"].as_array().unwrap().iter().any(|e| e["kind"] == "tool" && e["tool"] == "web_search" && e["status"] == "cancelled"), "the stopped search is recorded cancelled: {doc}");
     assert!(!doc["entries"].as_array().unwrap().iter().any(|e| e["kind"] == "tool" && e["tool"] == "web_search" && e["status"] == "ok"), "a stopped search is not recorded as ok");
     assert_eq!(crate::real::live::add_task_line(&app, Some(&handle), Some("call-stop"), "太晚了").await.unwrap_err(), "no_running_task");
+    server.abort();
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_one_web_task_card_leaves_another_search_running() {
+    let (base, mock, server) = serve_mock_search().await;
+    mock.delay_ms.store(2500, Ordering::SeqCst);
+    let (app, handle, events, _rx) = live_search_test_app("conv-web-stop-one").await;
+    search_setup(&app, &base, "BSA-live-stop-one-secret-0123456789");
+    super::super::agent::set_access(&app, "full").unwrap();
+    let mut searches = Vec::new();
+    for id in ["call-web-a", "call-web-b"] {
+        let (app2, handle2) = (app.clone(), handle.clone());
+        let call_id = id.to_string();
+        let query = format!("slow {id} 搜索");
+        searches.push(tokio::spawn(async move {
+            tools::handle_tool_call(app2, handle2, 1, call_id, "web_search".into(), Some(json!({ "query": query }))).await;
+        }));
+    }
+    wait_events_until(&events, Duration::from_secs(3), |evs| {
+        ["call-web-a", "call-web-b"].iter().all(|id| evs.iter().any(|e| e["type"] == "live.web.status" && e["id"] == *id && e["state"] == "running"))
+    }).await;
+    assert!(crate::real::live::stop_task(&app, Some(&handle), Some("call-web-a")).await, "the card id matches the first search");
+    let cancelled = wait_events_until(&events, Duration::from_secs(2), |evs| {
+        evs.iter().any(|e| e["type"] == "live.web.status" && e["id"] == "call-web-a" && e["state"] == "cancelled")
+    }).await;
+    assert!(cancelled.iter().any(|e| e["type"] == "live.web.status" && e["id"] == "call-web-a" && e["state"] == "cancelled"));
+    assert!(!cancelled.iter().any(|e| e["type"] == "live.web.status" && e["id"] == "call-web-b" && matches!(e["state"].as_str(), Some("cancelled" | "done"))), "the other search keeps running: {cancelled:?}");
+    assert!(crate::real::live::stop_task(&app, Some(&handle), Some("call-web-b")).await, "the second card stops its own search");
+    wait_events_until(&events, Duration::from_secs(2), |evs| {
+        evs.iter().any(|e| e["type"] == "live.web.status" && e["id"] == "call-web-b" && e["state"] == "cancelled")
+    }).await;
+    for s in searches {
+        s.await.unwrap();
+    }
     server.abort();
 }
