@@ -1529,7 +1529,9 @@ test('task activity: elapsed, steps, add-a-line by typing or voice, and the hang
   assert.match(screen, /'live-task-line': \(b\) => \{ void sendTaskLine\(b\.dataset\.id\); \}/);
   assert.match(screen, /async function sendTaskLine\(id\)/);
   assert.match(screen, /session\.addTaskLine\(id, text\)/);
-  assert.match(screen, /const latest = call\.taskLineDrafts\.get\(key\);[\s\S]*?if \(latest === undefined \|\| latest === text\) call\.taskLineDrafts\.delete\(id\);/);
+  assert.match(screen, /const raw = input\?\.value \?\? call\.taskLineDrafts\.get\(id\) \?\? '';/);
+  assert.match(screen, /const text = raw\.trim\(\);/);
+  assert.match(screen, /const latest = call\.taskLineDrafts\.get\(key\);[\s\S]*?if \(latest === undefined \|\| latest === raw\) call\.taskLineDrafts\.delete\(id\);/);
   assert.match(screen, /current\.value = call\.taskLineDrafts\.get\(key\) \?\? '';[\s\S]*?refresh\(el\(\)\)/);
   assert.match(screen, /if \(call\.taskLineSending\.has\(key\)\) return;/);
   assert.match(view, /call\.taskLineSending\?\.has\(String\(id\)\) \? ' disabled' : ''/);
@@ -1600,6 +1602,7 @@ test('task activity: elapsed, steps, add-a-line by typing or voice, and the hang
   assert.match(readFileSync(path.join(desktop, '../plinth-chatstore/src/turns.rs'), 'utf8'), /Anchor to the generating reply and its existing steering messages/);
   assert.match(readFileSync(path.join(desktop, '../plinth-chatstore/src/turns.rs'), 'utf8'), /parent_id = \?2 AND role = 'user'/);
   assert.match(hub, /conn\.client\.start_request\("session\/prompt"/);
+  assert.match(readFileSync(path.join(desktop, '../plinth-chatstore/src/turns.rs'), 'utf8'), /live_conversation\(tx, conversation\)\?;[\s\S]*?live_message\(tx, conversation, reply\)\?\.role != Role::Assistant/);
   assert.match(readFileSync(path.join(desktop, 'src/real/live/agent/acp.rs'), 'utf8'), /pub\(crate\) fn start_request/);
   assert.match(hub, /if g\.stop_requested \|\| g\.call_ended \{\s*AcpNext::Cancelled/);
   assert.match(hub, /AcpNext::Cancelled => self\.finish\(&run, "stopped", "已停止", None\)/);

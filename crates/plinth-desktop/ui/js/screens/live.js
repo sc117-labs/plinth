@@ -1460,7 +1460,8 @@ async function sendTaskLine(id) {
   const field = () => el()?.querySelector(`[data-task-line-input="${CSS.escape(key)}"]`);
   const button = () => el()?.querySelector(`[data-action="live-task-line"][data-id="${CSS.escape(key)}"]`);
   const input = field();
-  const text = (input?.value ?? call.taskLineDrafts.get(id) ?? '').trim();
+  const raw = input?.value ?? call.taskLineDrafts.get(id) ?? '';
+  const text = raw.trim();
   if (!text) { input?.focus(); return; }
   call.taskLineSending.add(key);
   const btn = button();
@@ -1468,7 +1469,7 @@ async function sendTaskLine(id) {
   try {
     await session.addTaskLine(id, text);
     const latest = call.taskLineDrafts.get(key);
-    if (latest === undefined || latest === text) call.taskLineDrafts.delete(id);
+    if (latest === undefined || latest === raw) call.taskLineDrafts.delete(id);
     // The backend status event redraws the card while the await is in flight; update the current
     // replacement input with any newer draft the user typed meanwhile (empty only when none is kept).
     const current = field();

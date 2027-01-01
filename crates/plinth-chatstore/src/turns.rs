@@ -85,6 +85,12 @@ impl ChatStore {
         }
         self.lock().write(|tx, _| {
             let (conversation, _) = generating(tx, reply)?;
+            // The conversation and reply must still be live: a reply deleted while the line waited
+            // cannot receive a visible steering child or become the leaf again.
+            live_conversation(tx, conversation)?;
+            if live_message(tx, conversation, reply)?.role != Role::Assistant {
+                return Err(Error::Invalid("steering belongs to an assistant reply"));
+            }
             // Anchor to the generating reply and its existing steering messages, not to whatever
             // branch the user happens to be viewing in another chat pane.
             let mut parent = reply;
