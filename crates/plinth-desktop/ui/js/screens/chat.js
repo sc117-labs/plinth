@@ -1655,9 +1655,10 @@ export const actions = {
     const a = c.attachments[i];
     if (!a || a.shrunkFrom == null || !a.originalUrl) return;
     const { hash, message, ...rest } = a;
-    c.attachments[i] = a.useOriginal
+    const next = a.useOriginal
       ? { ...rest, url: a.shrunkUrl, size: a.shrunkSize, mime: a.shrunkMime, useOriginal: false }
       : { ...rest, shrunkUrl: a.url, shrunkSize: a.size, shrunkMime: a.mime, url: a.originalUrl, size: a.shrunkFrom, mime: a.originalMime || '', useOriginal: true };
+    c.attachments = c.attachments.map((x, j) => (j === i ? next : x));
     refreshAttachments(c);
     areaOf(c)?.querySelector(`[data-action="chat-attach-original"][data-i="${i}"]`)?.focus();
   },

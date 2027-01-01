@@ -220,6 +220,12 @@ test('editing a sent shrunk picture sends the copy the user switched to, not the
   assert.equal(edited.useOriginal, true);
   assert.equal(edited.hash, undefined, 'the saved-file reference is cleared when switching copies');
   assert.equal(edited.message, undefined, 'the edit sends the chosen bytes, not a reuse of the old hash');
+  // Switching to another message and back keeps the pending copy selection (the baseline array is not mutated).
+  const again = () => $('#chat-list').children;
+  await act('chats-edit', again()[0].querySelector('.msg-foot [data-action="chats-edit"]'));
+  await act('chats-edit', again()[again().length - 2].querySelector('.msg-foot [data-action="chats-edit"]'));
+  assert.equal(S.chat.editing.attachments[0].useOriginal, true, 'the selection is kept with the unsent edit');
+  assert.equal(S.chat.editing.attachments[0].hash, undefined);
   await act('chats-edit-send');
   const [call] = h.calls('chats_edit');
   assert.deepEqual(call.files, [{ name: 'photo.jpg', mime: 'image/jpeg', data: btoa(header) }], 'the original bytes go as a new file');
