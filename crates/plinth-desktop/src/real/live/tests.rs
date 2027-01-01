@@ -328,7 +328,7 @@ fn model_layout_requires_every_component_and_the_token2wav_gguf_name() {
 fn tool_arguments_are_treated_as_untrusted_input() {
     let schemas = tool_schemas();
     let names: Vec<&str> = schemas.as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["get_hardware", "list_local_models", "search_models", "download_model", "list_engines", "deploy_model", "stop_engine", "web_search", "answer_confirm"]);
+    assert_eq!(names, ["get_hardware", "list_local_models", "search_models", "download_model", "list_engines", "deploy_model", "stop_engine", "web_search", "answer_confirm", "cua_observe", "cua_click", "cua_type"]);
     assert!(matches!(parse_arguments("get_hardware", Some(&json!({}))).unwrap(), ToolCall::GetHardware));
     assert!(matches!(parse_arguments("get_hardware", Some(&json!({"x": 1}))).is_err(), true));
     assert!(matches!(parse_arguments("search_models", Some(&json!({"query": "  Qwen4 35B  "}))).unwrap(), ToolCall::SearchModels { .. }));
@@ -395,7 +395,7 @@ async fn fake_ws(mut socket: WebSocket, st: FakeState) {
     assert_eq!(payload["mode"], "full_duplex");
     assert_eq!(payload["fc_duplex"], true);
     assert_eq!(payload["input_mode"], "omni");
-    assert_eq!(payload["system"]["tools"].as_array().unwrap().len(), 9);
+    assert_eq!(payload["system"]["tools"].as_array().unwrap().len(), 12);
     assert_eq!(payload["config"]["decoding_policy"], "constrained_decoding");
     st.log.lock().unwrap().push("ws:session.init".into());
     let _ = socket.send(AxMessage::Text(json!({"type":"session.created","session_id":"s1","model_family":"o5"}).to_string().into())).await;
@@ -903,7 +903,7 @@ fn print_unit_metrics(events: &[Value], label: &str) {
     );
 }
 
-async fn wait_events_until(events: &Arc<Mutex<Vec<Value>>>, timeout: std::time::Duration, mut done: impl FnMut(&[Value]) -> bool) -> Vec<Value> {
+pub(super) async fn wait_events_until(events: &Arc<Mutex<Vec<Value>>>, timeout: std::time::Duration, mut done: impl FnMut(&[Value]) -> bool) -> Vec<Value> {
     let deadline = tokio::time::Instant::now() + timeout;
     loop {
         let now = events.lock().unwrap().clone();
@@ -1336,7 +1336,7 @@ async fn context_full_auto_renews_with_recap_and_expires_old_cards() {
     let init = session_init_message_with_context("audio", 24, Some(&summary));
     assert_eq!(init["payload"]["system"]["segments"].as_array().unwrap().len(), 3);
     assert!(init["payload"]["system"]["segments"][2]["text"].as_str().unwrap().contains("RTX 4080 SUPER"));
-    assert_eq!(init["payload"]["system"]["tools"].as_array().unwrap().len(), 9);
+    assert_eq!(init["payload"]["system"]["tools"].as_array().unwrap().len(), 12);
     assert_eq!(session_init_message("audio", 24)["payload"]["system"]["segments"].as_array().unwrap().len(), 2);
 
     // A half-spoken reply is flushed and recorded before the replacement session takes over,

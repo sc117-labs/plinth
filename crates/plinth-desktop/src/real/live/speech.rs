@@ -373,6 +373,8 @@ impl Worker {
                     if self.app.live.gen.load(std::sync::atomic::Ordering::SeqCst) == self.gen {
                         super::note_recent_user(&self.app, &text);
                         super::conversation::append_entry(&self.app, &self.conversation_id, "user", &text, None, None);
+                        let (a, h, g, t) = (self.app.clone(), self.handle.clone(), self.gen, text.clone());
+                        tauri::async_runtime::spawn(async move { super::cua::bridge::on_voice_final(&a, &h, g, &t).await; });
                     }
                 }
             }
@@ -401,6 +403,9 @@ impl Worker {
     fn emit_transcript(&self, text: &str, final_: bool) {
         if self.app.live.gen.load(std::sync::atomic::Ordering::SeqCst) != self.gen {
             return;
+        }
+        if !final_ {
+            super::cua::bridge::on_voice_interim(&self.app, text);
         }
         let _ = self.handle.emit(
             "live://event",

@@ -162,7 +162,7 @@ pub struct InputEffect {
 }
 
 pub struct CuaManager {
-    backend: Arc<dyn CuaBackend>,
+    backend: std::sync::RwLock<Arc<dyn CuaBackend>>,
     inner: Mutex<Inner>,
     cancel_epoch: Arc<AtomicU64>,
     obs_seq: AtomicU64,
@@ -314,7 +314,7 @@ impl CuaManager {
 
     pub fn with_quiet_ms(backend: Arc<dyn CuaBackend>, quiet_ms: u32) -> Self {
         Self {
-            backend,
+            backend: std::sync::RwLock::new(backend),
             inner: Mutex::new(Inner {
                 enabled: false,
                 target: None,
@@ -336,7 +336,12 @@ impl CuaManager {
         }
     }
 
-    pub fn backend(&self) -> Arc<dyn CuaBackend> { self.backend.clone() }
+    pub fn backend(&self) -> Arc<dyn CuaBackend> { self.backend.read().unwrap_or_else(|p| p.into_inner()).clone() }
+
+    /// Swap the backend (tests use a deterministic fake; production never calls this).
+    pub fn replace_backend(&self, backend: Arc<dyn CuaBackend>) {
+        *self.backend.write().unwrap_or_else(|p| p.into_inner()) = backend;
+    }
     pub fn cancel_epoch(&self) -> Arc<AtomicU64> { self.cancel_epoch.clone() }
     pub fn quiet_ms(&self) -> u32 { self.quiet_ms }
 
@@ -416,7 +421,7 @@ impl CuaManager {
 
     pub fn list_windows(&self) -> Result<Vec<WindowInfo>, CuaError> {
         if !self.lock().enabled { return Err(CuaError::plain(codes::DISABLED)); }
-        self.backend.list_windows()
+        self.backend().list_windows()
     }
 
     /// The user picks and confirms exactly one target window. Requires a confirmed, eligible,
@@ -429,7 +434,7 @@ impl CuaManager {
         if !confirmed {
             return Err(CuaError::plain(codes::UNCONFIRMED_TARGET));
         }
-        let info = self.backend.probe_window(hwnd)?;
+        let info = self.backend().probe_window(hwnd)?;
         if !info.eligible {
             let code = info.refuse_code.clone().unwrap_or_else(|| codes::TARGET_LOST.to_string());
             return Err(CuaError::plain(&code));
@@ -539,7 +544,7 @@ impl CuaManager {
             (target, task)
         };
         let obs_id = self.next_obs_id();
-        let obs = match self.backend.observe(&target, obs_id, true) {
+        let obs = match self.backend().observe(&target, obs_id, true) {
             Ok(o) => finalize_obs(o, obs_id),
             Err(e) => {
                 let mut inner = self.lock();
@@ -623,7 +628,7 @@ impl CuaManager {
 
         // Phase 2: fresh re-observe before the action (UIA tree only; no model observation updated yet).
         let pre_id = self.next_obs_id();
-        let fresh = match self.backend.observe(&target, pre_id, false) {
+        let fresh = match self.backend().observe(&target, pre_id, false) {
             Ok(o) => finalize_obs(o, pre_id),
             Err(e) => {
                 let mut inner = self.lock();
@@ -747,7 +752,7 @@ impl CuaManager {
                     action: action.clone(),
                     gate: ActGate { cancel_epoch: self.cancel_epoch.clone(), expected_epoch: task.generation, quiet_ms: self.quiet_ms },
                 };
-                let act_out = self.backend.act(req);
+                let act_out = self.backend().act(req);
                 self.finish_untracked_act(act_out, action_name, target, task, node.role, node.automation_id.clone(), node.name.clone(), text_chars, now_ms)
             }
         }
@@ -819,7 +824,7 @@ impl CuaManager {
 
     fn observe_after_action(&self, target: &WindowTarget, task: &TaskInfo, now_ms: u64) -> Option<ObservedTurn> {
         let post_id = self.next_obs_id();
-        let post = match self.backend.observe(target, post_id, true) {
+        let post = match self.backend().observe(target, post_id, true) {
             Ok(o) => finalize_obs(o, post_id),
             Err(e) => {
                 let mut inner = self.lock();
@@ -916,7 +921,7 @@ impl CuaManager {
 
         // Fresh re-observe before the confirmed action.
         let pre_id = self.next_obs_id();
-        let fresh = match self.backend.observe(&target, pre_id, false) {
+        let fresh = match self.backend().observe(&target, pre_id, false) {
             Ok(o) => finalize_obs(o, pre_id),
             Err(e) => {
                 let mut inner = self.lock();
@@ -991,7 +996,7 @@ impl CuaManager {
             action: action.clone(),
             gate: ActGate { cancel_epoch: self.cancel_epoch.clone(), expected_epoch: task.generation, quiet_ms: self.quiet_ms },
         };
-        let act_out = self.backend.act(req);
+        let act_out = self.backend().act(req);
         match act_out {
             Ok(success) => {
                 {

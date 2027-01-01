@@ -85,6 +85,9 @@ pub fn tool_schemas() -> Value {
     if let Some(arr) = list.as_array_mut() {
         arr.push(super::super::chats::web_search_definition());
         arr.push(super::vconfirm::schema());
+        for tool in super::cua::prompt::tool_definitions() {
+            arr.push(tool);
+        }
     }
     list
 }
@@ -159,6 +162,9 @@ pub enum ToolCall {
     DeployModel { model: String, quantization: Option<String>, context_length: Option<u32>, preset: Option<String> },
     StopEngine { model: Option<String> },
     WebSearch { query: String },
+    CuaObserve,
+    CuaClick { target: String },
+    CuaType { target: String, text: String },
 }
 
 pub fn parse_arguments(name: &str, args_value: Option<&Value>) -> Result<ToolCall, String> {
@@ -221,6 +227,32 @@ pub fn parse_arguments(name: &str, args_value: Option<&Value>) -> Result<ToolCal
             no_extra(&args, &["model"])?;
             let model = text_arg(&args, "model", false, MAX_ARG_CHARS)?;
             Ok(ToolCall::StopEngine { model })
+        }
+        "cua_observe" => {
+            no_extra(&args, &[])?;
+            Ok(ToolCall::CuaObserve)
+        }
+        "cua_click" => {
+            no_extra(&args, &["target"])?;
+            let target = text_arg(&args, "target", true, 64)?.unwrap();
+            Ok(ToolCall::CuaClick { target })
+        }
+        "cua_type" => {
+            no_extra(&args, &["target", "text"])?;
+            let target = text_arg(&args, "target", true, 64)?.unwrap();
+            let text = match args.get("text") {
+                Some(Value::String(s)) => {
+                    if s.chars().count() > super::cua::types::MAX_TEXT_CHARS {
+                        return Err("text is longer than 2000 characters".into());
+                    }
+                    if s.contains('\0') || s.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
+                        return Err("text contains a control character".into());
+                    }
+                    s.clone()
+                }
+                _ => return Err("text must be a string".into()),
+            };
+            Ok(ToolCall::CuaType { target, text })
         }
         "web_search" => {
             no_extra(&args, &["query"])?;
@@ -478,6 +510,25 @@ pub(super) async fn send_tool_result_checked(app: &Arc<App>, target: &SessionTar
 pub(super) async fn send_result_to_session(app: &Arc<App>, target: Option<&SessionTarget>, tool_call_id: &str, content: Value) {
     if let Some(t) = target {
         send_tool_result_checked(app, t, tool_call_id, content).await;
+    }
+}
+
+/// CUA tool results carry the fresh window observation in their JSON text and one screenshot frame
+/// on the on-demand unit. The session-generation identity is rechecked.
+pub(super) async fn send_tool_result_with_frame(app: &Arc<App>, target: Option<&SessionTarget>, tool_call_id: &str, content: Value, frame_b64: Option<&str>, force_unit: bool) {
+    let content = normalize_tool_result_content(content);
+    let session = app.live.session.lock().await;
+    let Some(s) = session.as_ref().filter(|s| match target { Some(t) => t.matches(s), None => true }) else { return; };
+    if s.send(&json!({
+        "type": "input.tool_result",
+        "tool_call_id": tool_call_id,
+        "content": content,
+    })).is_err() {
+        return;
+    }
+    super::expect_typing_reply(app);
+    if force_unit || app.live.typing.load(Ordering::SeqCst) {
+        let _ = super::send_silent_unit(s, frame_b64);
     }
 }
 
@@ -1307,6 +1358,10 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
             return;
         }
     };
+    if matches!(parsed, ToolCall::CuaObserve | ToolCall::CuaClick { .. } | ToolCall::CuaType { .. }) {
+        super::cua::bridge::handle_tool(app.clone(), handle.clone(), call_id.clone(), &parsed, conversation_id.as_deref(), session_target.as_ref()).await;
+        return;
+    }
     match parsed {
         ToolCall::GetHardware | ToolCall::ListLocalModels | ToolCall::SearchModels { .. } | ToolCall::ListEngines => {
             match execute_read(&app, &parsed).await {
@@ -1693,6 +1748,7 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
             let _ = gen;
             return;
         }
+        ToolCall::CuaObserve | ToolCall::CuaClick { .. } | ToolCall::CuaType { .. } => unreachable!("cua tools are dispatched before the built-in tool match"),
         ToolCall::StopEngine { model } => {
             let inst = app.instance.lock().unwrap().clone();
             let inst_active = active_instance(&inst);

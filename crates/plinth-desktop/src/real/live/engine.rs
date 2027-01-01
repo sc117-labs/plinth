@@ -1313,7 +1313,7 @@ pub fn system_prompt_for(selected: Option<&str>) -> String {
 
 /// The built-in Live system prompt: default persona plus the fixed code-appended rules.
 pub fn system_task_prompt() -> String {
-    system_prompt_for(None)
+    system_prompt_for(None) + super::cua::prompt::system_appendix()
 }
 
 pub fn session_init_message(input_mode: &str, max_spoken_tokens: u32) -> Value {

@@ -72,6 +72,10 @@ pub struct Live {
     /// The selected Live prompt snapshot of the current call, so a context-full renewal keeps the prompt the call
     /// started with and a selection change applies to the next call.
     pub call_prompt: std::sync::Mutex<String>,
+    /// Pilot command mode: off by default; one user-confirmed target window; UIA-only actions.
+    pub cua: Arc<cua::CuaManager>,
+    /// Background input monitor (pause/Esc) while Pilot mode is enabled.
+    pub cua_monitor: tokio::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
 
 impl Live {
@@ -98,6 +102,8 @@ impl Live {
             speech: speech::SpeechBridge::new(),
             path_gate: tokio::sync::Mutex::new(()),
             call_prompt: std::sync::Mutex::new(String::new()),
+            cua: Arc::new(cua::CuaManager::new(cua::default_backend())),
+            cua_monitor: tokio::sync::Mutex::new(None),
         }
     }
 }
@@ -263,6 +269,7 @@ pub async fn status(app: &Arc<App>) -> Value {
         "session": session_info,
         "defaults": defaults,
         "setup": setup_status,
+        "cua": cua::bridge::status_json(app),
         "confirm_generation": tools::confirm_generation(app),
         "downloads": tools::native_downloads_json(app)["downloads"].clone(),
         "privacy": {
@@ -682,6 +689,7 @@ pub async fn renew_after_context_full(app: &Arc<App>, handle: &AppHandle, gen: u
 /// Live confirmation card. Never answers a pending approval as allowed.
 pub(super) fn cancel_call_work(app: &Arc<App>, handle: &AppHandle, reason: &str) {
     agent::on_call_end(app, handle);
+    cua::bridge::on_call_end(app, handle, reason);
     let _ = tools::expire_confirmations(app, handle, reason);
 }
 
@@ -1218,6 +1226,10 @@ pub async fn append_audio_with_speaking(app: &Arc<App>, audio_b64: &str, frame_b
             Some(f.to_string())
         }
     };
+    // Pilot command mode with a confirmed target routes voice through local final captions only:
+    // microphone units still feed the caption worker and the voice-confirmation guard, but the
+    // model receives only the final transcript turn, identical to typed commands.
+    let cua_listen = app.live.cua.is_enabled() && app.live.cua.target().is_some();
     let input_id;
     {
         let session = app.live.session.lock().await;
@@ -1241,20 +1253,24 @@ pub async fn append_audio_with_speaking(app: &Arc<App>, audio_b64: &str, frame_b
             app.live.voice.note_unit(&audio);
         }
         input_id = s.next_input_id();
-        let mut input = json!({ "input_id": input_id, "audio_base64": audio_b64 });
-        if let Some(f) = frame {
-            input["video_frames"] = json!([f]);
+        if !cua_listen {
+            let mut input = json!({ "input_id": input_id, "audio_base64": audio_b64 });
+            if let Some(f) = frame {
+                input["video_frames"] = json!([f]);
+            }
+            s.send(&json!({ "type": "input.append", "input": input }))?;
         }
-        s.send(&json!({ "type": "input.append", "input": input }))?;
     }
-    // A real microphone unit means the call is driven by capture again, not by typing-mode on-demand units.
-    app.live.typing.store(false, Ordering::SeqCst);
-    app.live.typing_pending.store(false, Ordering::SeqCst);
-    app.live.typing_nudges.store(0, Ordering::SeqCst);
+    if !cua_listen {
+        // A real microphone unit means the call is driven by capture again, not by typing-mode on-demand units.
+        app.live.typing.store(false, Ordering::SeqCst);
+        app.live.typing_pending.store(false, Ordering::SeqCst);
+        app.live.typing_nudges.store(0, Ordering::SeqCst);
+    }
     // In-memory copy for local captions; the bridge drops it while the model is audible.
     let pcm: Vec<f32> = audio.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
     app.live.speech.audio(pcm, model_speaking);
-    Ok(json!({ "ok": true, "input_id": input_id }))
+    Ok(json!({ "ok": true, "input_id": input_id, "cua_listen": cua_listen }))
 }
 
 /// One second of 16 kHz mono float32 silence, base64 PCM. In typing mode this is the audio half of an on-demand unit;
@@ -1297,6 +1313,15 @@ pub fn pump_typing_unit(app: &Arc<App>, section: &engine::LiveSession) {
 /// tool results already enter through), count it as user speech for confirmation cards, record it as a user entry, and
 /// send one silent unit so the model answers now. When the microphone works, no extra unit is sent: the next 1 s mic unit carries it.
 pub async fn send_text(app: &Arc<App>, text: &str, frame_b64: Option<&str>, typing: bool) -> Result<Value, String> {
+    send_text_inner(app, None, text, frame_b64, typing).await
+}
+
+/// Typed turn from the Live page command (has a handle so Pilot status/card events can be emitted).
+pub async fn send_text_with_handle(app: &Arc<App>, handle: &AppHandle, text: &str, frame_b64: Option<&str>, typing: bool) -> Result<Value, String> {
+    send_text_inner(app, Some(handle), text, frame_b64, typing).await
+}
+
+async fn send_text_inner(app: &Arc<App>, handle: Option<&AppHandle>, text: &str, frame_b64: Option<&str>, typing: bool) -> Result<Value, String> {
     let text = text.trim();
     if text.is_empty() {
         return Err(coded("live_invalid_text", "typed input is empty"));
@@ -1306,6 +1331,13 @@ pub async fn send_text(app: &Arc<App>, text: &str, frame_b64: Option<&str>, typi
     }
     if text.chars().any(|c| c == '\0' || (c.is_control() && c != '\n' && c != '\t')) {
         return Err(coded("live_invalid_text", "typed input contains a control character"));
+    }
+    // Pilot command mode: while enabled with a confirmed target, typed commands start a CUA task
+    // on the same final-transcript path as voice final captions and include the window observation.
+    if app.live.cua.is_enabled() && app.live.cua.target().is_some() {
+        if let Some(h) = handle {
+            return cua::bridge::typed_command(app, h, text, frame_b64, typing).await;
+        }
     }
     app.live.typing.store(typing, Ordering::SeqCst);
     app.live.typing_pending.store(typing, Ordering::SeqCst);
@@ -1400,6 +1432,7 @@ pub fn reopen_after_update(app: &Arc<App>) {
 }
 
 pub(super) async fn shutdown_inner(app: &Arc<App>, handle: Option<&AppHandle>) {
+    cua::bridge::shutdown(app).await;
     // every agent tree dies with the app (the Job Objects also kill them if this never runs)
     agent::shutdown(app).await;
     app.live.speech.stop_and_wait(Duration::from_millis(900)).await;
