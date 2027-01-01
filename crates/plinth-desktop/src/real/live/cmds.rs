@@ -486,6 +486,12 @@ pub async fn live_set_voice(app: A<'_>, req: VoiceReq) -> R<Value> {
     if !super::voices::is_known_voice(&req.id) {
         return Err(err("live_voice_unknown", &req.id));
     }
+    {
+        let session = app.inner().live.session.lock().await;
+        if session.as_ref().is_some_and(|s| !s.closed.load(Ordering::SeqCst)) {
+            return Err(err("live_call_active", &req.id));
+        }
+    }
     super::voices::remember_selected_voice(app.inner(), &req.id);
     Ok(super::status(app.inner()).await)
 }

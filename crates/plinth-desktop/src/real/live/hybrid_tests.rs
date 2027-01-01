@@ -488,7 +488,7 @@ async fn hybrid_fake_failures_are_readable_and_clean_up_the_other_process() {
         app.live.gen.store(gen, Ordering::SeqCst);
         let before_logs: Vec<String> = std::fs::read_dir(&log_dir).ok().into_iter().flatten().flatten()
             .filter_map(|e| e.file_name().to_str().map(str::to_string)).collect();
-        let err = match hybrid::launch(&app, &handle, &layout, &model, &eff, &temp, gen, None).await {
+        let err = match hybrid::launch(&app, &handle, &layout, &model, &eff, &temp, gen, None, None).await {
             Ok(_) => panic!("{case} should fail"),
             Err(e) => e,
         };
@@ -542,7 +542,7 @@ async fn launch_fake_for_supervision(
         "health_timeout_ms": 4000, "init_timeout_ms": 4000,
     })).unwrap();
     app.live.gen.store(gen, Ordering::SeqCst);
-    let launched = hybrid::launch(app, handle, layout, model, &eff, temp, gen, None).await.expect("fake hybrid launch");
+    let launched = hybrid::launch(app, handle, layout, model, &eff, temp, gen, None, None).await.expect("fake hybrid launch");
     let poly_pid = launched.poly_pid;
     let server_pid = launched.server_pid;
     assert!(app.live.engine.lock().await.is_some(), "launch kept the engine in the shared slot");
@@ -652,6 +652,7 @@ async fn hiding_to_tray_stops_both_hybrid_processes() {
         params: json!({}),
         generation: 5,
         voice_root: None,
+        voice_id: None,
     });
     stop_for_window_hide(&app, &handle);
     let evs = wait_events_until(&events, Duration::from_secs(5), |evs| evs.iter().any(|e| e["type"] == "live.stopped")).await;
@@ -821,6 +822,7 @@ async fn start_validates_before_stop_and_stops_old_engine_before_gpu_free_read()
         params: json!({}),
         generation: 1,
         voice_root: None,
+        voice_id: None,
     });
     app.live.gen.store(1, Ordering::SeqCst);
 
@@ -875,7 +877,7 @@ async fn hybrid_launch_checks_generation_after_omni_init_and_kills_both() {
     let task = {
         let (a, h) = (app.clone(), handle.clone());
         let (layout_c, model_c, temp_c, eff_c) = (layout.clone(), model.clone(), temp.clone(), eff.clone());
-        tokio::spawn(async move { hybrid::launch(&a, &h, &layout_c, &model_c, &eff_c, &temp_c, 1, None).await })
+        tokio::spawn(async move { hybrid::launch(&a, &h, &layout_c, &model_c, &eff_c, &temp_c, 1, None, None).await })
     };
     tokio::time::timeout(Duration::from_secs(15), gate.reached()).await.expect("reached post-omni_init gate");
     let poly_pid = read_pid(&temp, "fake_poly.pid");

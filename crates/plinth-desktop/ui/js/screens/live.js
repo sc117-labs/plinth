@@ -702,7 +702,7 @@ function refreshDynamic(root) {
       else setHtml(noticeEl, `${ico('error', true)}<span>${esc(t('live.context_renew_failed'))}</span>`);
     }
   }
-  const voiceBusy = session.isActive() || call.starting || session.isDeploying();
+  const voiceBusy = session.isActive() || call.starting || call.detached || session.isDeploying();
   setHtml($('#live-voice-box', root), voiceSectionHtml(call.statusInfo || {}, call.voiceDl, voiceBusy));
   setHtml($('#live-status', root), statusHtml(call.statusInfo || {}, call.modelDl, call.componentDl));
   setHtml($('#live-in-use', root), inUseHtml(call.statusInfo || {}, call.state.session));

@@ -5016,5 +5016,6 @@
   "msg.live_voice_invalid": "音色文件校验失败，请重新下载（{detail}）",
   "msg.live_voice_stage_failed": "无法为这个音色准备模型目录：{detail}",
   "live.voice_qingling": "晴铃 · 小队长",
-  "live.voice_xiyin": "汐音 · 夜航"
+  "live.voice_xiyin": "汐音 · 夜航",
+  "msg.live_call_active": "请先结束对话再更换音色"
 }

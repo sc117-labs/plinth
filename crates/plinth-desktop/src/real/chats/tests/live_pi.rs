@@ -33,6 +33,7 @@ async fn register_live_engine(rig: &Rig, port: u16) {
         params: json!({ "context": 32768 }),
         generation: 7,
         voice_root: None,
+        voice_id: None,
     });
 }
 

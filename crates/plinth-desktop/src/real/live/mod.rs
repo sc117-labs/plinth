@@ -524,7 +524,10 @@ pub async fn renew_after_context_full(app: &Arc<App>, handle: &AppHandle, gen: u
     tools::expire_confirmations(app, handle, "context_full");
     let summary = conversation::recap_for(app, &conversation_id).unwrap_or_else(|| build_context_summary(app));
     let root = app.library_root().await;
-    let voice_ref_b64 = voices::selected_reference_b64(app, &root);
+    // The running engine's voice, not the current picker value: a detached call can outlive a reload
+    // while the selection changes, and renewal must keep the reference the engine was launched with.
+    let engine_voice = { app.live.engine.lock().await.as_ref().and_then(|eng| eng.voice_id.clone()) };
+    let voice_ref_b64 = engine_voice.as_deref().and_then(|id| voices::reference_b64(&root, id).ok());
     // Give the server a moment to release the old single active session after the close frame.
     tokio::time::sleep(Duration::from_millis(350)).await;
     let mut init = match voice_ref_b64.as_deref() {
@@ -820,6 +823,7 @@ pub async fn start_with_options(
     };
     let launch_model = voice_overlay.as_ref().map(|o| o.model_path.clone()).unwrap_or_else(|| model_path.clone());
     let voice_root = voice_overlay.as_ref().map(|o| o.root.clone());
+    let voice_id_for_engine = if selected_voice == voices::VOICE_DEFAULT { None } else { Some(selected_voice.clone()) };
     let port: u16;
     let pid: u32;
     if hybrid_mode {
@@ -828,7 +832,7 @@ pub async fn start_with_options(
             "port": eff["http_port"].as_u64().unwrap_or(0),
             "pid": 0, "params": eff, "started_ms": now_ms(),
         }));
-        let launched = match hybrid::launch(app, handle, &layout, &launch_model, &eff, &temp_dir, gen, voice_root.clone()).await {
+        let launched = match hybrid::launch(app, handle, &layout, &launch_model, &eff, &temp_dir, gen, voice_root.clone(), voice_id_for_engine.clone()).await {
             Ok(v) => v,
             Err(e) => {
                 if let Some(root) = voice_root.as_deref() { voices::remove_overlay(root); }
@@ -889,6 +893,7 @@ pub async fn start_with_options(
                         params: eff.clone(),
                         generation: gen,
                         voice_root: voice_root.clone(),
+                        voice_id: voice_id_for_engine.clone(),
                     });
                     emit(handle, json!({
                         "type": "live.status",

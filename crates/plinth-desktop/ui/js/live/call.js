@@ -610,8 +610,9 @@ export function restoreFromStatus(status) {
       }
     } else if (d.repo === VOICE_REPO) {
       const voiceId = String(d.file || '').split('/')[0] || '';
+      const selected = status.voices?.selected || status.voices?.default || 'default';
       const state = d.status === 'running' ? 'running' : d.status === 'failed' ? 'error' : d.status === 'cancelled' ? 'cancelled' : 'done';
-      if (state === 'running' || state === 'error') {
+      if (voiceId === selected && (state === 'running' || state === 'error')) {
         call.voiceDl = { voice_id: voiceId, task_id: d.task_id, state, pct: d.bytes_total ? d.bytes_done / d.bytes_total : 0, bytes_done: d.bytes_done, bytes_total: d.bytes_total, error: d.error || null };
       }
     } else if (d.status === 'running' && !call.state.downloadProgress[d.task_id]) {

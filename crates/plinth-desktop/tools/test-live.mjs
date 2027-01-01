@@ -1070,7 +1070,7 @@ test('preset voices: built-in default, pinned on-demand downloads, restart line 
   assert.ok(body.indexOf('live-mic') < body.indexOf('live-voice') && body.indexOf('live-voice') < body.indexOf('live-status'));
   assert.match(body, /id="live-voice-box"[\s\S]*?voiceSectionHtml/);
   // Chosen before a call starts: disabled while a call/deploy is running, updated through live_set_voice + live_voice_download.
-  assert.match(screen, /const voiceBusy = session\.isActive\(\) \|\| call\.starting \|\| session\.isDeploying\(\)/);
+  assert.match(screen, /const voiceBusy = session\.isActive\(\) \|\| call\.starting \|\| call\.detached \|\| session\.isDeploying\(\)/);
   assert.match(screen, /voiceSectionHtml\(call\.statusInfo \|\| \{\}, call\.voiceDl, voiceBusy\)/);
   assert.match(screen, /e\.target\.id === 'live-voice'[\s\S]*?void changeVoice\(e\.target\.value\)/);
   assert.match(screen, /'live-voice-download':[\s\S]*?session\.downloadVoice/);

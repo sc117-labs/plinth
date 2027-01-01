@@ -5016,5 +5016,6 @@
   "msg.live_voice_invalid": "The voice files failed verification; download the voice again — {detail}",
   "msg.live_voice_stage_failed": "Could not prepare the model folder for this voice: {detail}",
   "live.voice_qingling": "Qingling · Captain",
-  "live.voice_xiyin": "Xiyin · Night Flight"
+  "live.voice_xiyin": "Xiyin · Night Flight",
+  "msg.live_call_active": "End the call before changing the voice"
 }

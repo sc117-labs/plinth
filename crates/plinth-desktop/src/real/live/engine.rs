@@ -1113,6 +1113,8 @@ pub struct LiveEngine {
     pub generation: u64,
     /// Temporary model folder staged for a preset voice (removed with the engine).
     pub voice_root: Option<PathBuf>,
+    /// Preset voice id launched with this engine (None for the built-in default); renewal keeps its reference.
+    pub voice_id: Option<String>,
 }
 
 pub async fn kill_child(child: &mut Option<std::process::Child>, timeout: Duration) {

@@ -176,10 +176,13 @@ pub fn status_json(app: &App, root: &Path) -> Value {
     })];
     for preset in VOICE_PRESETS {
         let dir = voice_dir(root, preset.id);
+        // The selected voice is fully verified so a same-size corrupt cache shows as not ready and
+        // can be repaired with the download button; other voices only pay the cheap size check.
+        let installed = if preset.id == selected { check_voice_dir(&dir, preset) == VoiceCheck::Ready } else { files_present(&dir, preset) };
         items.push(json!({
             "id": preset.id,
             "builtin": false,
-            "installed": files_present(&dir, preset),
+            "installed": installed,
             "bytes": total_bytes(preset),
             "files": preset.files.iter().map(|f| json!({ "name": f.name, "bytes": f.bytes, "sha256": f.sha256 })).collect::<Vec<_>>(),
         }));
@@ -297,15 +300,28 @@ fn emit(h: &AppHandle, task: &str, state: &str, pct: f64, extra: Value) {
 /// ModelScope and source-order settings), pausing/cancelling with the task controls and verifying
 /// every file's exact size and SHA-256. Emits `task://progress` events with kind `live_voice`.
 pub async fn download_voice(app: Arc<App>, h: AppHandle, task: String, ctl: Arc<TaskCtl>, id: &'static str) -> Result<PathBuf, String> {
-    let Some(preset) = find_voice(id) else { return Err(format!("unknown voice {id}")); };
+    let Some(preset) = find_voice(id) else {
+        let msg = format!("unknown voice {id}");
+        emit(&h, &task, "error", 0.0, json!({ "voice_id": id, "message": msg, "error": msg }));
+        return Err(msg);
+    };
     let root = app.library_root().await;
     let dir = voice_dir(&root, id);
     let total = total_bytes(preset).max(1);
     emit(&h, &task, "running", 0.0, json!({ "voice_id": id, "bytes_done": 0, "bytes_total": total }));
+    let err_msg = |msg: String| -> String {
+        emit(&h, &task, "error", 0.0, json!({ "voice_id": id, "message": msg.clone(), "error": msg.clone() }));
+        msg
+    };
     app.log(&h, "info", "live", format!("Downloading voice {id} ({} files, {:.1} MB) into {}", preset.files.len(), total as f64 / 1e6, dir.display()));
-    let lib = Library::open(&root).map_err(|e| format!("cannot open the library: {e}"))?;
+    let lib = match Library::open(&root) {
+        Ok(l) => l,
+        Err(e) => return Err(err_msg(format!("cannot open the library: {e}"))),
+    };
     let downloads_dir = lib.downloads_dir();
-    std::fs::create_dir_all(&downloads_dir).map_err(|e| format!("cannot create the downloads folder: {e}"))?;
+    if let Err(e) = std::fs::create_dir_all(&downloads_dir) {
+        return Err(err_msg(format!("cannot create the downloads folder: {e}")));
+    }
     let cfg = DownloaderConfig::from_settings(&app.settings());
     let per: Arc<Mutex<HashMap<String, TaskProgress>>> = Arc::new(Mutex::new(HashMap::new()));
     let sink = {
@@ -335,7 +351,10 @@ pub async fn download_voice(app: Arc<App>, h: AppHandle, task: String, ctl: Arc<
             }));
         })
     };
-    let dl = Downloader::new(lib, cfg, Arc::new(sink)).map_err(|e| format!("download could not start: {e}"))?;
+    let dl = match Downloader::new(lib, cfg, Arc::new(sink)) {
+        Ok(d) => d,
+        Err(e) => return Err(err_msg(format!("download could not start: {e}"))),
+    };
     let mut handles = Vec::new();
     for f in preset.files {
         let file = format!("{id}/{}", f.name);
