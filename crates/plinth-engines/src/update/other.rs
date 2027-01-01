@@ -1043,6 +1043,26 @@ impl Updater {
                         (rel, asset, f, fallback)
                     }
                     None => {
+                        if list_fetched.origin == FetchOrigin::StaleCache {
+                            // The list came from an older saved answer when GitHub could not be reached: a miss there is a
+                            // failed check, never proof that upstream has not published the package (issue #845).
+                            let stale = list_fetched
+                                .note
+                                .clone()
+                                .unwrap_or_else(|| "GitHub could not be reached, so an older saved answer is shown.".into());
+                            return Err(Error::Download {
+                                url: self.gh.api.clone(),
+                                reason: format!(
+                                    "The newest PolyStrata release {} has no {} {} engine package, and the earlier release list checked came from an older saved answer rather than a fresh GitHub answer, so Plinth cannot tell whether upstream has published this package: no matching package is among the {} release(s) in that saved list (the list read is capped at {} per check). {} Check again when GitHub is reachable.",
+                                    latest.tag_name,
+                                    platform.word(),
+                                    backend.label(),
+                                    checked.len(),
+                                    POLY_RELEASE_PAGE,
+                                    stale
+                                ),
+                            });
+                        }
                         return Err(Error::Unsupported(format!(
                             "PolyStrata upstream has not published a {} {} engine package in the most recent GitHub releases checked: the newest release {} has no such package, and no matching package is among the {} most recent release(s) checked (the list read is capped at {} per check).",
                             platform.word(),
@@ -4428,12 +4448,17 @@ mod tests {
         assert!(err.to_string().contains("no Qwen4 engine package"), "{err}");
     }
 
-    fn serve_poly_releases_fixture(latest: Value, releases: Value, list_ok: bool) -> (std::net::SocketAddr, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    fn serve_poly_releases_fixture_switching(
+        latest: Value,
+        releases: Value,
+    ) -> (std::net::SocketAddr, std::sync::Arc<std::sync::Mutex<Vec<String>>>, std::sync::Arc<std::sync::atomic::AtomicBool>) {
         use std::io::{BufRead, BufReader, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen2 = seen.clone();
+        let fail_list = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail_list2 = fail_list.clone();
         let latest = latest.to_string();
         let releases = releases.to_string();
         std::thread::spawn(move || {
@@ -4455,13 +4480,23 @@ mod tests {
                 } else if path.ends_with("/repos/simplexai-labs/PolyStrata/releases/latest") {
                     ("200 OK", latest.clone())
                 } else if path.contains("/repos/simplexai-labs/PolyStrata/releases?") {
-                    if list_ok { ("200 OK", releases.clone()) } else { ("500 Internal Server Error", String::new()) }
+                    if fail_list2.load(std::sync::atomic::Ordering::SeqCst) {
+                        ("500 Internal Server Error", String::new())
+                    } else {
+                        ("200 OK", releases.clone())
+                    }
                 } else {
                     ("404 Not Found", String::new())
                 };
                 let _ = write!(stream, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
             }
         });
+        (addr, seen, fail_list)
+    }
+
+    fn serve_poly_releases_fixture(latest: Value, releases: Value, list_ok: bool) -> (std::net::SocketAddr, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let (addr, seen, fail_list) = serve_poly_releases_fixture_switching(latest, releases);
+        fail_list.store(!list_ok, std::sync::atomic::Ordering::SeqCst);
         (addr, seen)
     }
 
@@ -4560,6 +4595,63 @@ mod tests {
         assert!(msg.contains("most recent") && msg.contains("capped at 100"), "the message states the finite window checked: {msg}");
         assert!(!msg.contains("any earlier release") && !msg.contains("all releases"), "it must not claim the whole history was checked: {msg}");
         assert!(!msg.contains("GitHub could not be reached"), "an upstream absence is not a network failure: {msg}");
+        assert!(!msg.contains("older saved answer") && !msg.contains("stale"), "a fresh list keeps the original Unsupported wording: {msg}");
+    }
+
+    #[test]
+    fn polystrata_stale_cached_release_list_without_a_match_is_a_check_failure_not_upstream_absence() {
+        let wrong = "strata-poly-windows-x64-hip-rdna2-0000000000000000.zip";
+        let latest = poly_release_json("v0.2.20-poly.20", vec![poly_asset_json("v0.2.20-poly.20", wrong, 10, &"20".repeat(32))]);
+        let previous = poly_release_json("v0.2.20-poly.19", vec![poly_asset_json("v0.2.20-poly.19", wrong, 10, &"19".repeat(32))]);
+        let list = serde_json::json!([latest.clone(), previous]);
+        let (addr, seen, fail_list) = serve_poly_releases_fixture_switching(latest, list);
+        let (_t, u) = poly_updater_for_server(addr);
+        // First check: a fresh release list with no matching package is still reported as an upstream absence, and its
+        // answers are saved.
+        let fresh = u.poly_target(true, Backend::Cuda13).unwrap_err();
+        assert!(matches!(fresh, Error::Unsupported(_)), "a fresh list with no match keeps the upstream wording: {fresh}");
+        assert!(seen.lock().unwrap().iter().any(|p| p.contains("/releases?")), "the release list was read and saved: {:?}", *seen.lock().unwrap());
+        // Make the release-list request fail while the newest release still answers: the same check now gets the saved
+        // older list (StaleCache) and must not present it as upstream confirming the package was never published.
+        fail_list.store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = u.poly_target(true, Backend::Cuda13).unwrap_err();
+        let msg = err.to_string();
+        assert!(matches!(err, Error::Download { .. }), "a stale cached list is a check failure, not a confirmed upstream absence: {err}");
+        assert!(!msg.contains("has not published"), "it must not claim upstream confirmed the package was never published: {msg}");
+        assert!(msg.contains("older saved answer") && msg.contains("HTTP 500"), "the stale/check note is kept in the message: {msg}");
+        assert!(msg.contains("v0.2.20-poly.20") && msg.contains("NVIDIA CUDA 13"), "{msg}");
+        assert!(msg.contains("cannot tell whether upstream") || msg.contains("cannot confirm"), "it says the package presence could not be confirmed: {msg}");
+        assert!(msg.contains("capped at 100"), "the finite window wording stays: {msg}");
+    }
+
+    #[test]
+    fn polystrata_stale_cached_list_with_the_fallback_package_keeps_the_stale_and_fallback_notes() {
+        use crate::platform::HostPlatform;
+        let name = match HostPlatform::host() {
+            HostPlatform::Linux => "strata-poly-linux-x64-cuda13-4444444444444444.tar.gz",
+            _ => "strata-poly-windows-x64-4444444444444444.zip",
+        };
+        let sha = "44".repeat(32);
+        let wrong = "strata-poly-windows-x64-hip-rdna2-0000000000000000.zip";
+        let latest = poly_release_json("v0.2.20-poly.20", vec![poly_asset_json("v0.2.20-poly.20", wrong, 10, &"20".repeat(32))]);
+        let older = poly_release_json("v0.2.20-poly.19", vec![poly_asset_json("v0.2.20-poly.19", name, 100, &sha)]);
+        let list = serde_json::json!([latest.clone(), older]);
+        let (addr, _seen, fail_list) = serve_poly_releases_fixture_switching(latest, list);
+        let (_t, u) = poly_updater_for_server(addr);
+        // First, a fresh list with a matching fallback package: the target is offered with the usual fallback note.
+        let fresh = u.poly_target(false, Backend::Cuda13).unwrap();
+        assert_eq!(fresh.release_tag, "v0.2.20-poly.19");
+        assert_eq!(fresh.origin, FetchOrigin::Network);
+        assert!(fresh.note.as_deref().is_some_and(|n| n.contains("Plinth uses v0.2.20-poly.19")));
+        // Then the list request fails: the saved list still has the matching package, so the same fallback is offered, with
+        // both the stale-cache note and the fallback sentence kept.
+        fail_list.store(true, std::sync::atomic::Ordering::SeqCst);
+        let target = u.poly_target(true, Backend::Cuda13).unwrap();
+        assert_eq!((target.release_tag.as_str(), target.files[0].name.as_str(), target.files[0].sha256.as_deref()), ("v0.2.20-poly.19", name, Some(sha.as_str())));
+        assert_eq!(target.origin, FetchOrigin::StaleCache);
+        let note = target.note.as_deref().unwrap_or("");
+        assert!(note.contains("older saved answer") && note.contains("HTTP 500"), "the stale note is kept: {note}");
+        assert!(note.contains("v0.2.20-poly.20") && note.contains("Plinth uses v0.2.20-poly.19"), "the fallback note is kept: {note}");
     }
 
     #[test]

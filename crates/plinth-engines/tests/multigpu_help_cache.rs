@@ -217,7 +217,7 @@ fn supervisor_loader_error_is_not_cached_and_recovers_in_same_process() {
     let (help_path, devices_path) = cache_paths(&f);
 
     assert_eq!(
-        multigpu::read_help_in(&f.build_dir, &f.exe),
+        multigpu::read_help_in(&f.build_dir, &f.exe, &[]),
         None,
         "loader stderr is not a help answer"
     );
@@ -286,7 +286,7 @@ fn supervisor_legit_nonzero_help_multi_and_single_stay_consistent() {
         use std::io::Write as _;
         writeln!(f, "help_stderr=1").unwrap();
     }
-    let flags = multigpu::read_help_in(&multi.build_dir, &multi.exe).expect("legitimate non-zero help is an answer");
+    let flags = multigpu::read_help_in(&multi.build_dir, &multi.exe, &[]).expect("legitimate non-zero help is an answer");
     assert_eq!(flags.device, Some(ValueForm::Comma));
     let spec = multi
         .adapter
@@ -313,7 +313,7 @@ fn supervisor_legit_nonzero_help_multi_and_single_stay_consistent() {
 
     let single = prepare_fixture(&dir.path().join("single"), Devices::Auto);
     write_probe_config(&single.build_dir, "single", 3, "two", 0);
-    let flags: HelpFlags = multigpu::read_help_in(&single.build_dir, &single.exe).expect("legit non-zero single help");
+    let flags: HelpFlags = multigpu::read_help_in(&single.build_dir, &single.exe, &[]).expect("legit non-zero single help");
     assert_eq!(flags.device, Some(ValueForm::Single));
     let spec = single
         .adapter
@@ -522,10 +522,10 @@ fn successful_help_without_device_flags_is_a_real_answer_but_empty_output_is_not
     let dir = tempfile::tempdir().unwrap();
     let f = prepare_fixture(dir.path(), Devices::Auto);
     write_probe_config(&f.build_dir, "silent", 0, "two", 0);
-    assert_eq!(multigpu::read_help_in(&f.build_dir, &f.exe), None);
+    assert_eq!(multigpu::read_help_in(&f.build_dir, &f.exe, &[]), None);
     assert!(!cache_paths(&f).0.exists());
     write_probe_config(&f.build_dir, "unrelated", 0, "two", 0);
-    assert_eq!(multigpu::read_help_in(&f.build_dir, &f.exe), Some(HelpFlags::default()));
+    assert_eq!(multigpu::read_help_in(&f.build_dir, &f.exe, &[]), Some(HelpFlags::default()));
     assert_eq!(
         multigpu::known_help_in(&f.build_dir, &f.exe),
         Some(HelpFlags::default())
