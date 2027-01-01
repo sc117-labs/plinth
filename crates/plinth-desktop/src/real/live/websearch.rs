@@ -503,7 +503,9 @@ pub(super) async fn handle_tool_call(
                     tools::send_result_to_session(app, Some(target), call_id, result).await;
                 }
                 finish_task(app, handle, &task.id, "done");
-                tools::emit_live(handle, json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": TOOL_NAME, "ok": true, "summary": rec }));
+                if alive {
+                    tools::emit_live(handle, json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": TOOL_NAME, "ok": true, "summary": rec }));
+                }
             }
             Outcome::Failed { message, log } => {
                 app.log(handle, "warn", "live", log);
@@ -519,7 +521,9 @@ pub(super) async fn handle_tool_call(
                     tools::send_result_to_session(app, Some(target), call_id, result.clone()).await;
                 }
                 finish_task(app, handle, &task.id, "failed");
-                tools::emit_live(handle, json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": TOOL_NAME, "ok": false, "summary": error_record(&query, &host, &message) }));
+                if alive {
+                    tools::emit_live(handle, json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": TOOL_NAME, "ok": false, "summary": error_record(&query, &host, &message) }));
+                }
             }
             Outcome::Cancelled => {
                 record_cancelled(app, conversation_id, &query, &host).await;
@@ -639,7 +643,9 @@ pub(super) async fn run_confirmed(
                 send_standalone(&app, &handle, Some(&target), standalone_content(&query, &host, &text, &notes)).await;
             }
             finish_task(&app, &handle, &task.id, "done");
-            tools::emit_live(&handle, json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": TOOL_NAME, "ok": true, "summary": rec }));
+            if alive {
+                tools::emit_live(&handle, json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": TOOL_NAME, "ok": true, "summary": rec }));
+            }
         }
         Outcome::Failed { message, log } => {
             app.log(&handle, "warn", "live", log);
@@ -649,13 +655,15 @@ pub(super) async fn run_confirmed(
                 send_standalone(&app, &handle, Some(&target), format!("这次联网搜索没有发出或没有成功：{message} 请简短告诉用户原因，不要编造搜索结果。")).await;
             }
             finish_task(&app, &handle, &task.id, "failed");
-            tools::emit_live(&handle, json!({
-                "type": "live.tool.result",
-                "tool_call_id": call_id,
-                "name": TOOL_NAME,
-                "ok": false,
-                "summary": { "status": "error", "query": query, "error": message },
-            }));
+            if alive {
+                tools::emit_live(&handle, json!({
+                    "type": "live.tool.result",
+                    "tool_call_id": call_id,
+                    "name": TOOL_NAME,
+                    "ok": false,
+                    "summary": { "status": "error", "query": query, "error": message },
+                }));
+            }
         }
         Outcome::Cancelled => {
             record_cancelled(&app, conversation_id.as_deref(), &query, &host).await;

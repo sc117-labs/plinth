@@ -1589,6 +1589,10 @@ test('task activity: elapsed, steps, add-a-line by typing or voice, and the hang
   assert.match(hub, /pub async fn stop_run/);
   assert.match(hub, /r\.tool == super::tool::WORK_TOOL && g\.pi\.is_none\(\) && !g\.stop_requested && !g\.call_ended/);
   assert.match(websearch, /"status": "cancelled",\s*"reason": "stopped"/);
+  assert.match(websearch, /if alive \{\s*tools::emit_live\(handle, json!\(\{ "type": "live\.tool\.result"/);
+  assert.match(hub, /const MAX_PENDING_LINES: usize = 8;/);
+  assert.match(hub, /if g\.follow_ups\.len\(\) >= MAX_PENDING_LINES \{\s*return Err\("too_many_lines"\.into\(\)\);/);
+  assert.match(hub, /const MAX_TASK_LINES: usize = 8;/);
   assert.match(websearch, /let id = format!\("web-\{\}", app\.seq\.fetch_add\(1, Ordering::SeqCst\)\);/);
   assert.match(websearch, /pub call_id: String/);
   assert.match(hub, /let kept = run\.inner\.lock\(\)[\s\S]*?kept_after_call;[\s\S]*?if !kept \{\s*self\.cancel_run_with/);

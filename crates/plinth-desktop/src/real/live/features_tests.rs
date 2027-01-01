@@ -1943,6 +1943,7 @@ async fn call_end_keep_lets_a_web_search_finish_and_default_stop_cancels_it() {
         evs.iter().any(|e| e["type"] == "live.web.status" && e["id"].as_str() == Some(keep_id.as_str()) && e["state"] == "done")
     }).await;
     assert!(done.iter().any(|e| e["type"] == "live.web.status" && e["id"].as_str() == Some(keep_id.as_str()) && e["state"] == "done"), "kept search finishes: {done:?}");
+    assert!(!done.iter().any(|e| e["type"] == "live.tool.result" && e["tool_call_id"] == "call-keep"), "a kept search finishing after the call ended does not emit a tool result into a later call: {done:?}");
     search.await.unwrap();
     let doc = conversation::get(&app, "conv-search-keep").unwrap();
     let rec: Value = serde_json::from_str(doc["entries"].as_array().unwrap().iter().rev().find(|e| e["kind"] == "tool" && e["tool"] == "web_search" && e["status"] == "ok").expect("kept search record")["text"].as_str().unwrap()).unwrap();

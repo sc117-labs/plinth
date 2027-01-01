@@ -231,6 +231,7 @@ async fn run_tool_for(app: &Arc<App>, handle: Option<&AppHandle>, session_gen: O
                         let detail = match code.as_str() {
                             "no_running_task" => "现在没有正在运行的任务可以补充。",
                             "task_stopping" | "task_not_running" => "任务正在停止，这句话没有送出去。",
+                            "too_many_lines" => "正在等待发送的补充太多了，等任务处理完一些再补充。",
                             "empty" => "补充的话是空的。",
                             "too_long" => "补充的话超过两千字，请精简后再试。",
                             other => other,

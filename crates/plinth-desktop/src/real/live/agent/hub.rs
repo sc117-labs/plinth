@@ -370,6 +370,10 @@ impl Default for Hub {
 
 const MAX_RUNS: usize = 8;
 const MAX_LOG: usize = 40;
+/// Lines displayed on a running task card (history only; the delivery queue bounds separately).
+const MAX_TASK_LINES: usize = 8;
+/// Maximum accepted lines waiting for a backend that cannot take steering yet; further additions are rejected.
+const MAX_PENDING_LINES: usize = 8;
 
 pub fn action_of(kind: &str) -> &'static str {
     match kind {
@@ -947,15 +951,16 @@ impl Hub {
             driver.add_line(conversation, &request, line.clone()).map_err(|_| "task_not_running".to_string())?;
         } else {
             let mut g = run.inner.lock().unwrap_or_else(|p| p.into_inner());
-            g.follow_ups.push_back(line.clone());
-            while g.follow_ups.len() > 8 {
-                g.follow_ups.pop_front();
+            // Never discard an instruction we already reported as added; reject the addition instead.
+            if g.follow_ups.len() >= MAX_PENDING_LINES {
+                return Err("too_many_lines".into());
             }
+            g.follow_ups.push_back(line.clone());
         }
         let (steps, lines) = {
             let mut g = run.inner.lock().unwrap_or_else(|p| p.into_inner());
             g.lines.push(line.clone());
-            while g.lines.len() > 8 {
+            while g.lines.len() > MAX_TASK_LINES {
                 g.lines.remove(0);
             }
             g.log.push(format!("用户补充：{}", report::cap(&line, 120)));

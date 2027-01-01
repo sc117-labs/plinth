@@ -2767,3 +2767,29 @@ async fn a_starting_pi_work_task_retains_the_engine_when_kept_at_hang_up() {
     wait_until("work run done", || app.live.agent.current_run().is_some_and(|r| !r.active())).await;
     assert!(!app.live.agent.has_live_model_run(), "the engine is released once the kept Pi task ends");
 }
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn pending_line_overflow_is_rejected_instead_of_dropping_accepted_lines() {
+    let f = fx();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let pi = Arc::new(FakePi { start_gate: Mutex::new(Some(gate.clone())), ..Default::default() });
+    let id = f.hub.propose_task(pi_request(&f, &pi, "start slowly"));
+    f.hub.click_task(&id, true, None).await.unwrap();
+    wait_until("start called", || !pi.started.lock().unwrap().is_empty()).await;
+    let run_id = f.hub.current_run().unwrap().id.clone();
+    for i in 1..=8 {
+        let res = f.hub.add_line(Some(&run_id), &format!("line {i}")).unwrap();
+        assert_eq!(res["status"], "added");
+    }
+    let err = f.hub.add_line(Some(&run_id), "line 9").unwrap_err();
+    assert_eq!(err, "too_many_lines", "a full delivery queue rejects instead of discarding accepted lines");
+    let status = f.hub.current_status();
+    assert_eq!(status["lines"].as_array().unwrap().len(), 8, "the displayed history stays bounded separately");
+    assert_eq!(status["lines"][0], "line 1");
+    gate.notify_one();
+    wait_until("all eight lines delivered", || pi.lines.lock().unwrap().len() == 8).await;
+    assert_eq!(*pi.lines.lock().unwrap(), (1..=8).map(|i| format!("line {i}")).collect::<Vec<_>>(), "no accepted instruction was dropped");
+    pi.done("done", Value::Null);
+    finished(&f).await;
+}
