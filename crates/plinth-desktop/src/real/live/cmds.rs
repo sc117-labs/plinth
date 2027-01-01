@@ -161,6 +161,19 @@ pub async fn live_stop(handle: AppHandle, app: A<'_>) -> R<Value> {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct LiveStopChoiceReq {
+    #[serde(default)]
+    keep_tasks: bool,
+}
+
+/// End from the page: ask "let it finish" or "stop" when tasks run. Unanswered cards are denied either way.
+#[tauri::command]
+pub async fn live_stop_choice(handle: AppHandle, app: A<'_>, req: LiveStopChoiceReq) -> R<Value> {
+    Ok(super::stop_with_choice(app.inner(), &handle, req.keep_tasks).await)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LiveAudioReq {
     audio_base64: String,
     #[serde(default)]
@@ -194,6 +207,35 @@ pub struct LiveTextReq {
 #[tauri::command]
 pub async fn live_send_text(app: A<'_>, req: LiveTextReq) -> R<Value> {
     super::send_text(app.inner(), &req.text, req.video_frame.as_deref(), req.typing).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiveTaskLineReq {
+    #[serde(default)]
+    id: Option<String>,
+    text: String,
+}
+
+/// Adds a typed line to the running task card (Pi/ACP task or web search).
+#[tauri::command]
+pub async fn live_task_line(handle: AppHandle, app: A<'_>, req: LiveTaskLineReq) -> R<Value> {
+    if req.id.as_ref().is_some_and(|id| id.is_empty() || id.len() > 80 || id.chars().any(|c| !c.is_ascii_alphanumeric() && c != '-')) {
+        return Err(err("live_task_line_invalid", "bad task id"));
+    }
+    if req.text.chars().count() > super::agent::report::TASK_MAX * 2 {
+        return Err(err("live_task_line_invalid", "line too long"));
+    }
+    super::add_task_line(app.inner(), Some(&handle), req.id.as_deref(), &req.text).await.map_err(|code| {
+        let (key, detail) = match code.as_str() {
+            "no_running_task" => ("live_task_line_no_task", "no running task"),
+            "task_stopping" | "task_not_running" => ("live_task_line_stopping", "task is stopping"),
+            "empty" => ("live_task_line_invalid", "empty line"),
+            "too_long" => ("live_task_line_invalid", "line too long"),
+            other => ("live_task_line_invalid", other),
+        };
+        err(key, detail)
+    })
 }
 
 #[derive(Deserialize)]

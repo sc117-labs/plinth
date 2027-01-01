@@ -29,7 +29,7 @@ use std::{
     time::Duration,
 };
 use tauri::{AppHandle, Emitter};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 /// How long the usage and `[DONE]` may take after a finish reason. Some services send neither and leave the connection open.
 const TAIL: Duration = Duration::from_secs(5);
@@ -131,6 +131,8 @@ struct Running {
     /// It writes no reply but summarizes the conversation.
     compacting: bool,
     stop: watch::Sender<bool>,
+    /// Pi turns only: lines the user adds to the running task are sent to the Pi child as `steer` commands.
+    steer: Option<mpsc::UnboundedSender<String>>,
 }
 
 impl Chats {
@@ -288,6 +290,16 @@ impl Chats {
             *slot = Some(Arc::new(ChatStore::temporary().map_err(store_error)?));
         }
         Ok(slot.clone().expect("made above"))
+    }
+
+    /// Adds a line to a running Pi turn (only that turn's conversation; ordinary chat turns have no steer channel).
+    pub(super) fn steer_pi(&self, id: ConversationId, request: &str, line: String) -> bool {
+        let turns = self.turns.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(t) = turns.running.get(request) else { return false; };
+        if t.conversation != id || t.compacting {
+            return false;
+        }
+        t.steer.as_ref().is_some_and(|tx| tx.send(line).is_ok())
     }
 
     /// Asks one turn to stop. `false`: there is no such turn (any more).
@@ -707,6 +719,11 @@ pub(crate) mod live_pi {
     /// Asks the turn to stop. A call that waits for a decision is denied by the stop.
     pub fn cancel(app: &App, request: &str) -> bool {
         app.chats.stop(request)
+    }
+
+    /// Adds a line to the running Pi turn of this conversation. `false` when it is no longer running.
+    pub fn steer(app: &App, conversation: i64, request: &str, line: String) -> bool {
+        app.chats.steer_pi(ConversationId(conversation), request, line)
     }
 
     /// Answers one waiting call once (`remember` is never set: nothing is allowed for the rest of the conversation).

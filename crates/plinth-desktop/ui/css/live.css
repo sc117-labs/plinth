@@ -632,3 +632,12 @@ dialog.live-sheet { margin: 0 0 0 auto; height: 100vh; max-height: 100vh; width:
   padding: 0;
 }
 .live-room[data-avatar="chan"]:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task, .live-agent-card)) { --live-chan-width: 9rem; }
+/* Running task cards: added lines and the add-a-line field. */
+.live-task-lines { display: grid; gap: var(--space-4); margin: 0; }
+.live-task-lines p { margin: 0; }
+.live-task-lines ul { display: grid; gap: var(--space-4); margin: 0; padding: 0; list-style: none; }
+.live-task-lines li { padding: var(--space-4) var(--space-8); border-inline-start: 2px solid var(--color-hairline); overflow-wrap: anywhere; }
+.live-task-add { display: flex; gap: var(--space-8); align-items: center; }
+.live-task-add .input { flex: 1; min-width: 0; }
+.live-task-add .btn { flex: none; min-height: var(--layout-control-h-sm); }
+.live-web-task .live-agent-line { overflow-wrap: anywhere; }

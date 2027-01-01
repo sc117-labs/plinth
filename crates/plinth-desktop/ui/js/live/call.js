@@ -101,6 +101,10 @@ export const call = {
   agentDrafts: new Map(),
   /** Latest `live.agent.status`. */
   agentRun: null,
+  /** Running and recent web_search tasks (`live.web.status`). */
+  webTasks: [],
+  /** Unsent text typed into a task card's add-line field, by task id, kept across status redraws. */
+  taskLineDrafts: new Map(),
   /** Run the user closed, and the finished run already seen on the Live page. */
   agentDismissed: null,
   agentSeen: null,
@@ -133,6 +137,49 @@ export function visibleRun() {
 export function dismissRun() {
   call.agentDismissed = call.agentRun?.run_id || null;
   changed();
+}
+
+function upsertWebTask(ev) {
+  const id = String(ev?.id || '');
+  if (!id) return;
+  const prev = call.webTasks.find((t) => t.id === id);
+  const task = { ...(prev || {}), ...ev, id, notes: Array.isArray(ev.notes) ? ev.notes : (prev?.notes || []) };
+  const i = call.webTasks.findIndex((t) => t.id === id);
+  if (i >= 0) call.webTasks[i] = task;
+  else call.webTasks.push(task);
+  if (call.webTasks.length > 8) {
+    const drop = call.webTasks.findIndex((t) => t.state !== 'running');
+    if (drop >= 0) call.webTasks.splice(drop, 1);
+    else call.webTasks.splice(0, call.webTasks.length - 8);
+  }
+}
+
+export function dismissWebTask(id) {
+  call.webTasks = call.webTasks.filter((t) => t.id !== id);
+  call.taskLineDrafts.delete(id);
+  changed();
+}
+
+export function activeAgentRun() {
+  const run = call.agentRun;
+  return run && !['done', 'failed', 'stopped'].includes(run.state) ? run : null;
+}
+
+export function runningTaskCount() {
+  return (activeAgentRun() ? 1 : 0) + call.webTasks.filter((t) => t.state === 'running').length;
+}
+
+export function hasRunningTasks() {
+  return runningTaskCount() > 0;
+}
+
+/** Adds a typed line to the running task card (Pi/ACP task or web search). */
+export async function addTaskLine(id, text) {
+  const line = String(text ?? '').trim();
+  if (!line) return false;
+  const res = await api.liveTaskLine(id || null, line);
+  changed('task-line', res);
+  return res;
 }
 
 function addAgentCard(card) {
@@ -198,6 +245,8 @@ function onAgentEvent(ev) {
   } else if (ev.type === 'live.agent.status') {
     agentRunEvents += 1;
     call.agentRun = ev;
+  } else if (ev.type === 'live.web.status') {
+    upsertWebTask(ev);
   } else return false;
   changed(ev.type, ev);
   return true;
@@ -232,7 +281,7 @@ export function isActive() {
 
 /** True while a session exists or an engine may hold memory, so there is something to end. */
 export function canStop() {
-  return isActive() || call.starting || !!call.state.session || call.activeRequest || call.engineHeld || !!call.statusInfo?.engine?.running;
+  return isActive() || call.starting || !!call.state.session || call.activeRequest || call.engineHeld || !!call.statusInfo?.engine?.running || hasRunningTasks();
 }
 
 export function videoMode() {
@@ -818,7 +867,7 @@ export async function start({ params = {}, conversationId = null, stopInstance =
   changed();
 }
 
-export async function stop() {
+export async function stop(keepTasks = false) {
   call.token += 1;
   call.starting = false;
   call.activeRequest = false;
@@ -829,7 +878,7 @@ export async function stop() {
   changed();
   let next = null;
   let failure = null;
-  try { next = await api.liveStop(); } catch (e) { failure = e?.message || String(e); }
+  try { next = await api.liveStopChoice(!!keepTasks); } catch (e) { failure = e?.message || String(e); }
   const downloads = call.state.downloadProgress;
   const transcript = call.state.transcript;
   call.state = { ...initialState(), downloadProgress: downloads, transcript };
@@ -1150,6 +1199,7 @@ export function restoreFromStatus(status) {
     if (keep && (!same || (Number(call.setup?.updated_ms) || 0) <= (Number(setupTask.updated_ms) || 0))) call.setup = setupTask;
     else if (!keep && same && call.setup?.state === 'running') call.setup = null;
   }
+  for (const t of status.web_tasks || []) upsertWebTask(t);
   const s = status.session;
   call.detached = s?.active && !isActive() && !call.starting ? { input_mode: s.input_mode, conversation_id: s.conversation_id || null } : null;
   changed('restore');
@@ -1314,8 +1364,11 @@ function onLiveEvent(ev) {
     clearPlayback();
     call.starting = false;
     call.activeRequest = false;
-    call.engineHeld = false;
-    if (call.statusInfo?.engine) call.statusInfo.engine.running = false;
+    // A kept Pi task can still hold the engine after the call ended; the stop response sets the exact state.
+    if (!activeAgentRun()) {
+      call.engineHeld = false;
+      if (call.statusInfo?.engine) call.statusInfo.engine.running = false;
+    }
   }
   if (ev.type === 'live.barge_in') clearPlayback();
   changed(ev.type);

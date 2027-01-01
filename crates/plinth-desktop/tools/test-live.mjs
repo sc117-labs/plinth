@@ -1490,3 +1490,118 @@ test('one-click setup: one primary button, one size line, one progress view, can
     if (!hadDocument) delete globalThis.document; else globalThis.document = oldDocument;
   }
 });
+
+test('task activity: elapsed, steps, add-a-line by typing or voice, and the hang-up keep/stop choice', () => {
+  const read = (f) => readFileSync(path.join(ui, f), 'utf8');
+  const view = read('js/live/agentview.js');
+  const call = read('js/live/call.js');
+  const screen = read('js/screens/live.js');
+  const api = read('js/api.js');
+  const css = read('css/live.css');
+  const hub = readFileSync(path.join(desktop, 'src/real/live/agent/hub.rs'), 'utf8');
+  const websearch = readFileSync(path.join(desktop, 'src/real/live/websearch.rs'), 'utf8');
+  const liveMod = readFileSync(path.join(desktop, 'src/real/live/mod.rs'), 'utf8');
+  const tool = readFileSync(path.join(desktop, 'src/real/live/agent/tool.rs'), 'utf8');
+  const piTurn = readFileSync(path.join(desktop, 'src/real/chats/pi/turn.rs'), 'utf8');
+  const fakePi = readFileSync(path.join(desktop, 'src/real/chats/tests/fixtures/fake_pi.mjs'), 'utf8');
+
+  // Cards show elapsed time and step count for running tasks (Pi/ACP and web search).
+  assert.match(view, /export function stepsText\(steps\)/);
+  assert.match(view, /data-agent-steps/);
+  assert.match(view, /data-web-steps/);
+  assert.match(view, /data-web-elapsed/);
+  assert.match(view, /live\.task_steps/);
+  assert.match(view, /export function webTaskHtml\(task/);
+  assert.match(view, /export function webTasksHtml\(tasks/);
+  assert.match(view, /live\.web_state_running/);
+  assert.match(hub, /"steps": g\.steps/);
+  assert.match(hub, /step_seqs: HashSet<i64>/);
+  assert.match(hub, /step_ids: HashSet<String>/);
+  assert.match(websearch, /steps: 1/);
+  assert.match(websearch, /"steps": t\.steps/);
+
+  // Add a line by typing on the card or by voice (task_add_line).
+  assert.match(view, /data-task-line-input="\$\{esc\(String\(id\)\)\}"/);
+  assert.match(view, /data-action="live-task-line"/);
+  assert.match(view, /live\.task_line_placeholder/);
+  assert.match(view, /taskLinesHtml\(run\.lines\)/);
+  assert.match(view, /taskLinesHtml\(task\.notes\)/);
+  assert.match(screen, /'live-task-line': \(b\) => \{ void sendTaskLine\(b\.dataset\.id\); \}/);
+  assert.match(screen, /async function sendTaskLine\(id\)/);
+  assert.match(screen, /session\.addTaskLine\(id, text\)/);
+  assert.match(screen, /data-task-line-input/);
+  assert.match(screen, /call\.taskLineDrafts\.set/);
+  assert.match(call, /export async function addTaskLine\(id, text\)/);
+  assert.match(call, /api\.liveTaskLine\(id \|\| null, line\)/);
+  assert.match(api, /liveTaskLine: \(id, text\) => call\('live_task_line'/);
+  assert.match(tool, /TASK_LINE_TOOL/);
+  assert.match(tool, /"task_add_line"/);
+  assert.match(tool, /super::super::add_task_line\(app, handle, None, &line\)/);
+  assert.match(liveMod, /pub async fn add_task_line/);
+  assert.match(websearch, /pub async fn add_line/);
+  assert.match(hub, /pub fn add_line\(&self, task_id: Option<&str>, line: &str\)/);
+  assert.match(piTurn, /"type": "steer"/);
+  assert.match(fakePi, /cmd\.type === "steer"/);
+  assert.match(readFileSync(path.join(desktop, 'src/real/live/cmds.rs'), 'utf8'), /pub async fn live_task_line/);
+  assert.match(readFileSync(path.join(desktop, 'src/real/mod.rs'), 'utf8'), /live::cmds::live_task_line/);
+  assert.match(readFileSync(path.join(desktop, 'src/lib.rs'), 'utf8'), /mock_audio::live_task_line/);
+  assert.match(css, /\.live-task-add/);
+  assert.match(css, /\.live-task-lines/);
+
+  // Web task cards live outside the call state and update from live.web.status.
+  assert.match(call, /webTasks: \[\]/);
+  assert.match(call, /ev\.type === 'live\.web\.status'/);
+  assert.match(call, /upsertWebTask\(ev\)/);
+  assert.match(call, /export function hasRunningTasks\(\)/);
+  assert.match(screen, /webTasksHtml\(call\.webTasks, call\.taskLineDrafts\)/);
+  assert.match(screen, /'live-web-dismiss': \(b\) => \{ session\.dismissWebTask\(b\.dataset\.id\); \}/);
+  assert.match(view, /live\.web_state_/);
+  assert.match(call, /status\.web_tasks/);
+
+  // Ending a call while tasks run asks Let it finish / Stop, with Stop focused (default).
+  const stopFlow = screen.slice(screen.indexOf('async function stopFlow()'), screen.indexOf('async function sendTaskLine('));
+  assert.match(stopFlow, /session\.hasRunningTasks\(\)/);
+  assert.match(stopFlow, /confirmDialog\(\{/);
+  assert.match(stopFlow, /ok: t\('live\.end_tasks_keep'\)/);
+  assert.match(stopFlow, /cancel: t\('live\.end_tasks_stop'\)/);
+  assert.match(stopFlow, /session\.stop\(keep\)/);
+  assert.ok(stopFlow.indexOf("ok: t('live.end_tasks_keep')") < stopFlow.indexOf("cancel: t('live.end_tasks_stop')"));
+  assert.match(screen, /live\.end_tasks_title/);
+  assert.match(screen, /live\.end_tasks_body/);
+  assert.match(call, /export async function stop\(keepTasks = false\)/);
+  assert.match(call, /api\.liveStopChoice\(!!keepTasks\)/);
+  assert.match(api, /liveStopChoice: \(keep_tasks\) => call\('live_stop_choice'/);
+  assert.match(readFileSync(path.join(desktop, 'src/real/live/cmds.rs'), 'utf8'), /pub async fn live_stop_choice/);
+  assert.match(readFileSync(path.join(desktop, 'src/real/mod.rs'), 'utf8'), /live::cmds::live_stop_choice/);
+  assert.match(readFileSync(path.join(desktop, 'src/lib.rs'), 'utf8'), /mock_audio::live_stop_choice/);
+  assert.match(liveMod, /pub async fn stop_with_choice/);
+
+  // Safety: unanswered cards are denied at hang-up; kept tasks never get a new approval after hang-up.
+  assert.match(hub, /pub fn on_call_end_choice\(&self, keep: bool\)/);
+  assert.match(hub, /kept_after_call/);
+  assert.match(hub, /self\.drop_run_perms\(&run, "call_ended"\)/);
+  assert.match(hub, /kept_after_call \{/);
+  assert.match(hub, /driver\.decide\(turn\.conversation, &turn\.request, seq, false\)/);
+  assert.match(hub, /outcome.*cancelled/);
+  assert.match(websearch, /pub fn keep_running/);
+  assert.match(websearch, /pub fn cancel_running/);
+  assert.match(websearch, /fn finish_task/);
+  assert.match(liveMod, /websearch::keep_running\(app\)/);
+  assert.match(liveMod, /websearch::cancel_running\(app, Some\(h\)\)/);
+  assert.match(liveMod, /reason == "stopped" && app\.live\.agent\.has_live_model_run\(\)/);
+
+  // Kept tasks keep a visible stop button on the card and the top-bar pill.
+  assert.match(view, /data-action="live-agent-stop"/);
+  assert.match(call, /call\.engineHeld \|\| !!call\.statusInfo\?\.engine\?\.running \|\| hasRunningTasks\(\)/);
+  assert.match(screen, /session\.hasRunningTasks\(\)/);
+  assert.match(screen, /live\.pill_task_running/);
+
+  for (const key of ['live.task_steps', 'live.task_line_placeholder', 'live.task_line_label', 'live.task_line_send', 'live.task_line_added', 'live.task_line_failed', 'live.web_state_running', 'live.web_state_done', 'live.web_state_failed', 'live.web_state_cancelled', 'live.end_tasks_title', 'live.end_tasks_body', 'live.end_tasks_keep', 'live.end_tasks_stop', 'live.pill_task_running', 'msg.live_task_line_no_task', 'msg.live_task_line_stopping', 'msg.live_task_line_invalid']) {
+    assert.ok(zh[key] && en[key], key);
+    assert.doesNotMatch(String(zh[key]), /\u3002/, key);
+  }
+  assert.match(zh['live.end_tasks_keep'], /做完/);
+  assert.match(zh['live.end_tasks_stop'], /停/);
+  assert.match(en['live.end_tasks_keep'], /finish/i);
+  assert.match(en['live.end_tasks_stop'], /stop/i);
+});

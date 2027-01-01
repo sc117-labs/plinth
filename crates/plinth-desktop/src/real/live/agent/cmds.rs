@@ -80,7 +80,8 @@ pub async fn live_agent_draft(app: A<'_>, req: AgentDraftReq) -> R<Value> {
 pub async fn live_agent_stop(handle: AppHandle, app: A<'_>) -> R<Value> {
     super::bind(app.inner(), &handle);
     let stopped = app.live.agent.stop().await;
-    Ok(json!({ "ok": true, "stopped": stopped }))
+    let web = super::super::websearch::cancel_running(app.inner(), Some(&handle));
+    Ok(json!({ "ok": true, "stopped": stopped || web > 0 }))
 }
 
 struct DoneOnDrop(Arc<TaskCtl>);

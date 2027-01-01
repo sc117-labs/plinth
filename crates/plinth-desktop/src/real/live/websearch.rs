@@ -6,12 +6,15 @@
 //! record or logs.
 
 use super::super::chats::{self, search as search_backend};
-use super::super::state::App;
+use super::super::state::{now_ms, App};
 use super::agent::defs::Access;
 use super::tools::{self, PendingConfirm, SessionTarget};
 use super::conversation;
 use serde_json::{json, Value};
-use std::sync::Arc;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+};
 use std::time::Duration;
 use tauri::AppHandle;
 
@@ -24,6 +27,9 @@ const MAX_TITLE_CHARS: usize = 200;
 /// model); a source whose URL is absurdly long is dropped instead.
 const MAX_URL_CHARS: usize = 2048;
 const MAX_SNIPPET_CHARS: usize = 500;
+/// Lines added by the user are bounded in the stored record and model material so a full search
+/// record stays under the Live record limit.
+const MAX_NOTE_CHARS: usize = 300;
 
 fn cap_chars(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
@@ -71,15 +77,164 @@ pub(crate) fn parse_sources(text: &str) -> Vec<Value> {
     out
 }
 
+/// One web_search task as the Live page and the task-line feature see it.
+#[derive(Clone)]
+pub struct WebTask {
+    pub id: String,
+    pub query: String,
+    pub host: String,
+    pub conversation_id: Option<String>,
+    pub started_ms: u64,
+    pub steps: u64,
+    pub state: String,
+    pub notes: Vec<String>,
+    pub keep: Arc<AtomicBool>,
+    pub cancel: Arc<AtomicBool>,
+}
+
+fn task_json(t: &WebTask) -> Value {
+    json!({
+        "type": "live.web.status",
+        "id": t.id,
+        "query": t.query,
+        "host": t.host,
+        "conversation_id": t.conversation_id,
+        "started_ms": t.started_ms,
+        "steps": t.steps,
+        "state": t.state,
+        "notes": t.notes,
+    })
+}
+
+fn emit_task(handle: Option<&AppHandle>, task: &WebTask) {
+    if let Some(h) = handle {
+        tools::emit_live(h, task_json(task));
+    }
+}
+
+fn prune_tasks(map: &mut std::collections::HashMap<String, WebTask>) {
+    while map.len() > 8 {
+        let Some(old) = map.iter().filter(|(_, t)| t.state != "running").min_by_key(|(_, t)| t.started_ms).map(|(id, _)| id.clone()) else { break };
+        map.remove(&old);
+    }
+}
+
+fn start_task(app: &Arc<App>, handle: &AppHandle, id: &str, query: &str, host: &str, conversation_id: Option<&str>) -> WebTask {
+    let task = WebTask {
+        id: id.to_string(),
+        query: query.to_string(),
+        host: host.to_string(),
+        conversation_id: conversation_id.map(str::to_string),
+        started_ms: now_ms(),
+        steps: 1,
+        state: "running".into(),
+        notes: Vec::new(),
+        keep: Arc::new(AtomicBool::new(false)),
+        cancel: Arc::new(AtomicBool::new(false)),
+    };
+    {
+        let mut map = app.live.web_tasks.lock().unwrap_or_else(|p| p.into_inner());
+        map.insert(id.to_string(), task.clone());
+        prune_tasks(&mut map);
+    }
+    emit_task(Some(handle), &task);
+    task
+}
+
+fn finish_task(app: &Arc<App>, handle: &AppHandle, id: &str, state: &str) {
+    let task = {
+        let mut map = app.live.web_tasks.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(t) = map.get_mut(id) else { return; };
+        t.state = state.to_string();
+        t.clone()
+    };
+    emit_task(Some(handle), &task);
+}
+
+fn task_notes(app: &Arc<App>, id: &str) -> Vec<String> {
+    let map = app.live.web_tasks.lock().unwrap_or_else(|p| p.into_inner());
+    map.get(id).map(|t| t.notes.clone()).unwrap_or_default()
+}
+
+/// Adds a line to the running web_search task (by id, else the latest running one). The line is delivered
+/// with the result material; it never changes the search query or sends another network request.
+pub async fn add_line(app: &Arc<App>, handle: Option<&AppHandle>, task_id: Option<&str>, line: &str) -> Result<Value, String> {
+    let task = {
+        let mut map = app.live.web_tasks.lock().unwrap_or_else(|p| p.into_inner());
+        let target = match task_id {
+            Some(id) => map.get_mut(id).filter(|t| t.state == "running"),
+            None => map.values_mut().filter(|t| t.state == "running").max_by_key(|t| t.started_ms),
+        };
+        let Some(t) = target else { return Err("no_running_task".into()); };
+        t.notes.push(line.to_string());
+        while t.notes.len() > 8 {
+            t.notes.remove(0);
+        }
+        t.clone()
+    };
+    emit_task(handle, &task);
+    Ok(json!({
+        "status": "added",
+        "task_id": task.id,
+        "line": line,
+        "steps": task.steps,
+        "notes": task.notes,
+        "message": "已把这句话加给正在运行的联网搜索任务，不要另开任务。",
+    }))
+}
+
+/// Stops every in-flight web search (the default Stop / disconnect path). Pending search cards are
+/// expired separately by expire_confirmations; searches already running see `cancel` and record cancelled.
+pub fn cancel_running(app: &Arc<App>, _handle: Option<&AppHandle>) -> usize {
+    let map = app.live.web_tasks.lock().unwrap_or_else(|p| p.into_inner());
+    let mut n = 0;
+    for t in map.values().filter(|t| t.state == "running") {
+        t.cancel.store(true, Ordering::SeqCst);
+        n += 1;
+    }
+    n
+}
+
+/// Keeps in-flight web searches running after the call ends (keep-tasks hang-up): they finish and record
+/// their sources, but the result is not delivered to the ended call.
+pub fn keep_running(app: &Arc<App>) {
+    let map = app.live.web_tasks.lock().unwrap_or_else(|p| p.into_inner());
+    for t in map.values().filter(|t| t.state == "running") {
+        t.keep.store(true, Ordering::SeqCst);
+    }
+}
+
+pub fn has_running(app: &Arc<App>) -> bool {
+    let map = app.live.web_tasks.lock().unwrap_or_else(|p| p.into_inner());
+    map.values().any(|t| t.state == "running")
+}
+
+/// Running and recent web tasks for live_status / page reload.
+pub fn snapshot_json(app: &Arc<App>) -> Value {
+    let map = app.live.web_tasks.lock().unwrap_or_else(|p| p.into_inner());
+    let mut list: Vec<WebTask> = map.values().cloned().collect();
+    list.sort_by_key(|t| t.started_ms);
+    Value::Array(list.into_iter().map(|t| {
+        let mut v = task_json(&t);
+        if let Some(o) = v.as_object_mut() {
+            o.remove("type");
+        }
+        v
+    }).collect())
+}
+
 enum Outcome {
     Ok { text: String, sources: Vec<Value> },
     Failed { message: String, log: String },
     Cancelled,
 }
 
-async fn wait_session_gone(app: &Arc<App>, target: &SessionTarget) {
+async fn wait_search_stop(app: &Arc<App>, target: &SessionTarget, keep: &AtomicBool, cancel: &AtomicBool) {
     loop {
-        if !target.alive_in(app).await {
+        if cancel.load(Ordering::SeqCst) {
+            return;
+        }
+        if !keep.load(Ordering::SeqCst) && !target.alive_in(app).await {
             return;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -115,17 +270,17 @@ async fn run_shared_entry(app: &Arc<App>, config: &search_backend::Config, query
     }
 }
 
-async fn run_search(app: &Arc<App>, query: &str, config: Option<search_backend::Config>, target: &SessionTarget) -> Outcome {
-    if !target.alive_in(app).await {
+async fn run_search(app: &Arc<App>, query: &str, config: Option<search_backend::Config>, target: &SessionTarget, keep: &AtomicBool, cancel: &AtomicBool) -> Outcome {
+    if cancel.load(Ordering::SeqCst) || (!keep.load(Ordering::SeqCst) && !target.alive_in(app).await) {
         return Outcome::Cancelled;
     }
     let fut = call_chat_search(app, query, config.as_ref());
     tokio::pin!(fut);
-    let gone = wait_session_gone(app, target);
-    tokio::pin!(gone);
+    let stop = wait_search_stop(app, target, keep, cancel);
+    tokio::pin!(stop);
     tokio::select! {
         biased;
-        _ = &mut gone => Outcome::Cancelled,
+        _ = &mut stop => Outcome::Cancelled,
         res = &mut fut => match res {
             Ok((text, sources)) => Outcome::Ok { text, sources },
             Err((message, log)) => Outcome::Failed { message, log },
@@ -165,7 +320,20 @@ fn bounded_sources(sources: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-fn ok_record(query: &str, host: &str, text: &str, sources: &[Value]) -> Value {
+fn bounded_notes(notes: &[String]) -> Vec<String> {
+    notes.iter().map(|n| cap_chars(n, MAX_NOTE_CHARS)).collect()
+}
+
+fn notes_phrase(notes: &[String]) -> String {
+    let notes = bounded_notes(notes);
+    if notes.is_empty() {
+        String::new()
+    } else {
+        format!("用户补充：{}。", notes.join("；"))
+    }
+}
+
+fn ok_record(query: &str, host: &str, text: &str, sources: &[Value], notes: &[String]) -> Value {
     let mut v = json!({
         "status": "ok",
         "query": query,
@@ -175,26 +343,34 @@ fn ok_record(query: &str, host: &str, text: &str, sources: &[Value]) -> Value {
     if !host.is_empty() {
         v["host"] = json!(host);
     }
-    v
-}
-
-fn model_result(query: &str, host: &str, text: &str) -> Value {
-    let mut v = json!({
-        "status": "ok",
-        "query": query,
-        "text": cap_chars(&speakable_text(text), MAX_MODEL_TEXT),
-        "message": "这是联网搜索结果。请用一句简短自然的话告诉用户答案，不要朗读链接、编号或符号；来源会显示在记录面板里。",
-    });
-    if !host.is_empty() {
-        v["host"] = json!(host);
+    if !notes.is_empty() {
+        v["notes"] = json!(bounded_notes(notes));
     }
     v
 }
 
-fn standalone_content(query: &str, host: &str, text: &str) -> String {
+fn model_result(query: &str, host: &str, text: &str, notes: &[String]) -> Value {
+    let extra = if notes.is_empty() { String::new() } else { format!(" {}", notes_phrase(notes)) };
+    let mut v = json!({
+        "status": "ok",
+        "query": query,
+        "text": cap_chars(&speakable_text(text), MAX_MODEL_TEXT),
+        "message": format!("这是联网搜索结果。请用一句简短自然的话告诉用户答案，不要朗读链接、编号或符号；来源会显示在记录面板里。{extra}"),
+    });
+    if !host.is_empty() {
+        v["host"] = json!(host);
+    }
+    if !notes.is_empty() {
+        v["notes"] = json!(bounded_notes(notes));
+    }
+    v
+}
+
+fn standalone_content(query: &str, host: &str, text: &str, notes: &[String]) -> String {
     let where_at = if host.is_empty() { String::new() } else { format!("，服务：{host}") };
+    let extra = if notes.is_empty() { String::new() } else { format!("{}", notes_phrase(notes)) };
     format!(
-        "联网搜索完成（关键词：{query}{where_at}）。请用简短自然的话直接回答用户，不要朗读链接、编号或符号；来源会显示在记录面板。结果：\n{}",
+        "联网搜索完成（关键词：{query}{where_at}）。{extra}请用简短自然的话直接回答用户，不要朗读链接、编号或符号；来源会显示在记录面板。结果：\n{}",
         cap_chars(&speakable_text(text), MAX_MODEL_TEXT)
     )
 }
@@ -291,33 +467,46 @@ pub(super) async fn handle_tool_call(
     }
     let host = config.consent_host().to_string();
     if super::agent::access(app) == Access::Full {
-        let outcome = run_search(app, &query, Some(config), target).await;
+        let task = start_task(app, handle, call_id, &query, &host, conversation_id);
+        let outcome = run_search(app, &query, Some(config), target, &task.keep, &task.cancel).await;
+        let kept = task.keep.load(Ordering::SeqCst);
+        let alive = target.alive_in(app).await;
         match outcome {
             Outcome::Ok { text, sources } => {
-                if !target.alive_in(app).await {
+                if !alive && !kept {
                     record_cancelled(app, conversation_id, &query, &host).await;
+                    finish_task(app, handle, call_id, "cancelled");
                     return;
                 }
-                let rec = ok_record(&query, &host, &text, &sources);
+                let notes = task_notes(app, call_id);
+                let rec = ok_record(&query, &host, &text, &sources, &notes);
                 record(app, conversation_id, &rec, "ok").await;
-                let result = model_result(&query, &host, &text);
-                tools::send_result_to_session(app, Some(target), call_id, result.clone()).await;
+                if alive {
+                    let result = model_result(&query, &host, &text, &notes);
+                    tools::send_result_to_session(app, Some(target), call_id, result).await;
+                }
+                finish_task(app, handle, call_id, "done");
                 tools::emit_live(handle, json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": TOOL_NAME, "ok": true, "summary": rec }));
             }
             Outcome::Failed { message, log } => {
                 app.log(handle, "warn", "live", log);
-                if !target.alive_in(app).await {
+                if !alive && !kept {
                     record_cancelled(app, conversation_id, &query, &host).await;
+                    finish_task(app, handle, call_id, "cancelled");
                     return;
                 }
                 let rec = error_record(&query, &host, &message);
                 record(app, conversation_id, &rec, "error").await;
-                let result = json!({ "status": "error", "error": { "code": "search_failed", "detail": message }, "message": message });
-                tools::send_result_to_session(app, Some(target), call_id, result.clone()).await;
-                tools::emit_live(handle, json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": TOOL_NAME, "ok": false, "summary": result }));
+                if alive {
+                    let result = json!({ "status": "error", "error": { "code": "search_failed", "detail": message }, "message": message });
+                    tools::send_result_to_session(app, Some(target), call_id, result.clone()).await;
+                }
+                finish_task(app, handle, call_id, "failed");
+                tools::emit_live(handle, json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": TOOL_NAME, "ok": false, "summary": error_record(&query, &host, &message) }));
             }
             Outcome::Cancelled => {
                 record_cancelled(app, conversation_id, &query, &host).await;
+                finish_task(app, handle, call_id, "cancelled");
             }
         }
         return;
@@ -400,25 +589,45 @@ pub(super) async fn run_confirmed(
         record_cancelled(&app, conversation_id.as_deref(), &query, &host).await;
         return;
     };
-    let outcome = run_search(&app, &query, config, &target).await;
+    let task = start_task(&app, &handle, &call_id, &query, &host, conversation_id.as_deref());
+    let outcome = run_search(&app, &query, config, &target, &task.keep, &task.cancel).await;
+    let kept = task.keep.load(Ordering::SeqCst);
     let alive = target.alive_in(&app).await;
-    if !alive {
+    if !alive && !kept {
         record_cancelled(&app, conversation_id.as_deref(), &query, &host).await;
+        finish_task(&app, &handle, &call_id, "cancelled");
         return;
     }
+    let notes = task_notes(&app, &call_id);
     match outcome {
         Outcome::Ok { text, sources } => {
-            let rec = ok_record(&query, &host, &text, &sources);
+            let rec = ok_record(&query, &host, &text, &sources, &notes);
             record(&app, conversation_id.as_deref(), &rec, "ok").await;
-            send_standalone(&app, &handle, Some(&target), standalone_content(&query, &host, &text)).await;
+            if alive {
+                send_standalone(&app, &handle, Some(&target), standalone_content(&query, &host, &text, &notes)).await;
+            }
+            finish_task(&app, &handle, &call_id, "done");
             tools::emit_live(&handle, json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": TOOL_NAME, "ok": true, "summary": rec }));
         }
         Outcome::Failed { message, log } => {
             app.log(&handle, "warn", "live", log);
-            report_failure(&app, &handle, Some(&target), conversation_id.as_deref(), &call_id, &query, &host, &message).await;
+            let rec = error_record(&query, &host, &message);
+            record(&app, conversation_id.as_deref(), &rec, "error").await;
+            if alive {
+                send_standalone(&app, &handle, Some(&target), format!("这次联网搜索没有发出或没有成功：{message} 请简短告诉用户原因，不要编造搜索结果。")).await;
+            }
+            finish_task(&app, &handle, &call_id, "failed");
+            tools::emit_live(&handle, json!({
+                "type": "live.tool.result",
+                "tool_call_id": call_id,
+                "name": TOOL_NAME,
+                "ok": false,
+                "summary": { "status": "error", "query": query, "error": message },
+            }));
         }
         Outcome::Cancelled => {
             record_cancelled(&app, conversation_id.as_deref(), &query, &host).await;
+            finish_task(&app, &handle, &call_id, "cancelled");
             tools::emit_live(&handle, json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": TOOL_NAME, "ok": false, "summary": cancelled_record(&query, &host) }));
         }
     }
@@ -488,7 +697,7 @@ mod tests {
             .map(|i| json!({ "title": format!("T{i} {}", "t".repeat(400)), "url": format!("https://example.com/{i}/{}", "u".repeat(800)), "snippet": big }))
             .chain(std::iter::once(json!({ "title": "huge", "url": format!("https://example.com/{}", "u".repeat(3000)), "snippet": "huge" })))
             .collect();
-        let rec = ok_record("query", "api.search.brave.com", &format!("1. title\n   https://example.com/1\n   {big}"), &sources);
+        let rec = ok_record("query", "api.search.brave.com", &format!("1. title\n   https://example.com/1\n   {big}"), &sources, &[]);
         let text = rec.to_string();
         assert!(text.len() < 60_000, "stored record must stay under the Live 64 KB limit: {}", text.len());
         let parsed: Value = serde_json::from_str(&text).expect("stored record stays valid JSON");

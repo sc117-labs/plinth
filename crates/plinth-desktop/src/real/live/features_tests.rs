@@ -1860,3 +1860,118 @@ async fn web_search_from_an_ended_session_creates_no_card_and_sends_no_request()
     assert!(!events.lock().unwrap().iter().any(|e| e["type"] == "live.confirm.request" && e["card"]["kind"] == "web_search"), "no card is created");
     server.abort();
 }
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn web_search_task_reports_steps_elapsed_and_accepts_an_added_line() {
+    let (base, mock, server) = serve_mock_search().await;
+    mock.delay_ms.store(700, Ordering::SeqCst);
+    let (app, handle, events, mut rx) = live_search_test_app("conv-search-task-line").await;
+    search_setup(&app, &base, "BSA-live-task-line-secret-0123456789");
+    super::super::agent::set_access(&app, "full").unwrap();
+    let (app2, handle2) = (app.clone(), handle.clone());
+    let search = tokio::spawn(async move {
+        tools::handle_tool_call(app2, handle2, 1, "call-line".into(), "web_search".into(), Some(json!({ "query": "slow 搜索" }))).await;
+    });
+    let running = wait_events_until(&events, Duration::from_secs(3), |evs| {
+        evs.iter().any(|e| e["type"] == "live.web.status" && e["id"] == "call-line" && e["state"] == "running")
+    }).await;
+    let task = running.iter().find(|e| e["type"] == "live.web.status" && e["id"] == "call-line").expect("running web task card event");
+    assert!(task["started_ms"].as_u64().is_some_and(|ms| ms > 0), "the card has a start time for elapsed: {task}");
+    assert_eq!(task["steps"], 1, "a running search has one step: {task}");
+
+    // The voice tool task_add_line reaches the running web search and updates the card snapshot.
+    super::super::agent::tool::handle_tool(app.clone(), handle.clone(), 1, "call-add-line".into(), "task_add_line".into(), Some(json!({ "line": "只看第一条结果" }))).await;
+    let added = wait_events_until(&events, Duration::from_secs(3), |evs| {
+        evs.iter().any(|e| e["type"] == "live.web.status" && e["id"] == "call-line" && e["notes"].as_array().is_some_and(|n| n.iter().any(|x| x == "只看第一条结果")))
+    }).await;
+    assert!(added.iter().any(|e| e["type"] == "live.web.status" && e["steps"] == 1), "the added line does not add a search step");
+    let added_result = loop {
+        let v = next_ws(&mut rx, "task_add_line result").await;
+        if v["type"] == "input.tool_result" && v["tool_call_id"] == "call-add-line" { break v; }
+    };
+    let added_content: Value = serde_json::from_str(added_result["content"].as_str().unwrap()).unwrap();
+    assert_eq!(added_content["status"], "added", "{added_content}");
+    assert_eq!(added_content["notes"], json!(["只看第一条结果"]));
+
+    search.await.unwrap();
+    let result = loop {
+        let v = next_ws(&mut rx, "search result after added line").await;
+        if v["type"] == "input.tool_result" && v["tool_call_id"] == "call-line" { break v; }
+    };
+    let content: Value = serde_json::from_str(result["content"].as_str().unwrap()).unwrap();
+    assert_eq!(content["status"], "ok", "{content}");
+    assert_eq!(content["notes"], json!(["只看第一条结果"]), "the added line travels with the result material");
+    assert!(content["message"].as_str().unwrap().contains("用户补充：只看第一条结果"), "{content}");
+    wait_events_until(&events, Duration::from_secs(3), |evs| {
+        evs.iter().any(|e| e["type"] == "live.tool.result" && e["name"] == "web_search" && e["ok"] == true)
+    }).await;
+    let done = wait_events_until(&events, Duration::from_secs(3), |evs| {
+        evs.iter().any(|e| e["type"] == "live.web.status" && e["id"] == "call-line" && e["state"] == "done")
+    }).await;
+    let rec_ev = done.iter().find(|e| e["type"] == "live.tool.result" && e["name"] == "web_search").unwrap();
+    assert_eq!(rec_ev["summary"]["notes"], json!(["只看第一条结果"]));
+    assert_eq!(mock.calls.lock().unwrap().len(), 1, "adding a line never sends another search request");
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn call_end_keep_lets_a_web_search_finish_and_default_stop_cancels_it() {
+    // Keep: the search finishes and records its sources after the call ended.
+    let (base, mock, server) = serve_mock_search().await;
+    mock.delay_ms.store(3000, Ordering::SeqCst);
+    let (app, handle, events, mut rx) = live_search_test_app("conv-search-keep").await;
+    search_setup(&app, &base, "BSA-live-keep-secret-0123456789");
+    super::super::agent::set_access(&app, "full").unwrap();
+    let (app2, handle2) = (app.clone(), handle.clone());
+    let search = tokio::spawn(async move {
+        tools::handle_tool_call(app2, handle2, 1, "call-keep".into(), "web_search".into(), Some(json!({ "query": "slow keep 搜索" }))).await;
+    });
+    wait_events_until(&events, Duration::from_secs(3), |evs| {
+        evs.iter().any(|e| e["type"] == "live.web.status" && e["id"] == "call-keep" && e["state"] == "running")
+    }).await;
+    let status = crate::real::live::stop_with_choice(&app, &handle, true).await;
+    assert!(app.live.session.lock().await.is_none(), "the call ended");
+    assert!(status["web_tasks"].as_array().is_some_and(|list| list.iter().any(|t| t["id"] == "call-keep" && t["state"] == "running")), "the running web task stays on the card: {status}");
+    let done = wait_events_until(&events, Duration::from_secs(6), |evs| {
+        evs.iter().any(|e| e["type"] == "live.web.status" && e["id"] == "call-keep" && e["state"] == "done")
+    }).await;
+    assert!(done.iter().any(|e| e["type"] == "live.web.status" && e["id"] == "call-keep" && e["state"] == "done"), "kept search finishes: {done:?}");
+    search.await.unwrap();
+    let doc = conversation::get(&app, "conv-search-keep").unwrap();
+    let rec: Value = serde_json::from_str(doc["entries"].as_array().unwrap().iter().rev().find(|e| e["kind"] == "tool" && e["tool"] == "web_search" && e["status"] == "ok").expect("kept search record")["text"].as_str().unwrap()).unwrap();
+    assert_eq!(rec["query"], "slow keep 搜索");
+    let mut delivered = Vec::new();
+    while let Ok(text) = rx.try_recv() {
+        delivered.push(text);
+    }
+    assert!(!delivered.iter().any(|m| m.contains("input.tool_result") || m.contains("input.standalone_event")), "nothing is delivered to the ended call: {delivered:?}");
+    let after = crate::real::live::status(&app).await;
+    assert!(after["web_tasks"].as_array().is_some_and(|list| list.iter().any(|t| t["id"] == "call-keep" && t["state"] == "done")), "reload shows the finished kept task: {after}");
+    server.abort();
+
+    // Stop: the default choice cancels the running search and records it as cancelled.
+    let (base, mock, server) = serve_mock_search().await;
+    mock.delay_ms.store(3000, Ordering::SeqCst);
+    let (app, handle, events, _rx) = live_search_test_app("conv-search-stop").await;
+    search_setup(&app, &base, "BSA-live-stop-secret-0123456789");
+    super::super::agent::set_access(&app, "full").unwrap();
+    let (app2, handle2) = (app.clone(), handle.clone());
+    let search = tokio::spawn(async move {
+        tools::handle_tool_call(app2, handle2, 1, "call-stop".into(), "web_search".into(), Some(json!({ "query": "slow stop 搜索" }))).await;
+    });
+    wait_events_until(&events, Duration::from_secs(3), |evs| {
+        evs.iter().any(|e| e["type"] == "live.web.status" && e["id"] == "call-stop" && e["state"] == "running")
+    }).await;
+    crate::real::live::stop_with_choice(&app, &handle, false).await;
+    let cancelled = wait_events_until(&events, Duration::from_secs(2), |evs| {
+        evs.iter().any(|e| e["type"] == "live.web.status" && e["id"] == "call-stop" && e["state"] == "cancelled")
+    }).await;
+    assert!(cancelled.iter().any(|e| e["type"] == "live.web.status" && e["id"] == "call-stop" && e["state"] == "cancelled"), "default Stop cancels the web search: {cancelled:?}");
+    search.await.unwrap();
+    let doc = conversation::get(&app, "conv-search-stop").unwrap();
+    assert!(doc["entries"].as_array().unwrap().iter().any(|e| e["kind"] == "tool" && e["tool"] == "web_search" && e["status"] == "cancelled"), "the stopped search is recorded cancelled: {doc}");
+    assert!(!doc["entries"].as_array().unwrap().iter().any(|e| e["kind"] == "tool" && e["tool"] == "web_search" && e["status"] == "ok"), "a stopped search is not recorded as ok");
+    assert_eq!(crate::real::live::add_task_line(&app, Some(&handle), Some("call-stop"), "太晚了").await.unwrap_err(), "no_running_task");
+    server.abort();
+}

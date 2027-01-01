@@ -217,6 +217,12 @@ pub fn on_call_end(app: &Arc<App>, handle: &AppHandle) {
     app.live.agent.on_call_end();
 }
 
+/// Explicit hang-up choice: keep running tasks or stop them; unanswered approval cards are always denied.
+pub fn on_call_end_choice(app: &Arc<App>, handle: &AppHandle, keep: bool) {
+    bind(app, handle);
+    app.live.agent.on_call_end_choice(keep);
+}
+
 /// App quit: every agent tree is killed.
 pub async fn shutdown(app: &Arc<App>) {
     app.live.agent.shutdown().await;

@@ -874,3 +874,34 @@ async fn pi_custom_prompt_applies_from_the_next_turn_while_fixed_rules_and_tool_
     assert_eq!(done3["status"], "done", "{done3}");
     rig.app.chats.close(Leaving::Quit).await;
 }
+
+#[tokio::test]
+async fn steer_sends_a_line_to_the_running_pi_turn_and_the_reply_uses_it() {
+    let mut rig = rig_with(|app| app.instance.lock().unwrap().ctx = 8192);
+    install_fake(&rig);
+    let server = Server::new().await;
+    rig.run_local(&server, "llama_cpp");
+    let ws = workspace(&rig, "ws-steer");
+    let (id, version) = create_pi(&rig, &ws, None, None).await;
+    let t = rig.send(id, None, version, "WAITSTEER now").await;
+    let request = t["request"].as_str().unwrap().to_string();
+    timeout(SOON, async {
+        loop {
+            if rpc_log(&ws).iter().any(|c| c["type"] == "prompt") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("the fake Pi received the prompt");
+    assert!(rig.app.chats.steer_pi(id, &request, "请用中文回答".into()), "the running Pi turn accepts a steering line");
+    let done = rig.done(&t["request"]).await;
+    assert_eq!(done["status"], "done", "{done}");
+    let thread = rig.thread(id).await;
+    assert!(thread[1]["content"].as_str().unwrap().contains("steered:请用中文回答"), "{thread:?}");
+    let log = rpc_log(&ws);
+    assert!(log.iter().any(|c| c["type"] == "steer" && c["message"] == "请用中文回答"), "the host sent the documented steer RPC: {log:?}");
+    assert!(!rig.app.chats.steer_pi(id, &request, "late".into()), "a finished turn no longer accepts steering lines");
+    rig.app.chats.close(Leaving::Quit).await;
+}

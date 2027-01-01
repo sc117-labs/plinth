@@ -9,7 +9,7 @@ import { composing } from '../compose.js';
 import { liveStats, formatFigure, captionText, visibleTools } from '../live/protocol.js';
 import { createCaptionView } from '../live/captions.js';
 import * as session from '../live/call.js';
-import { syncAgentCards, runHtml, elapsedText, paintAgentSettings, stateText, actionText as agentActionText, TERMINAL } from '../live/agentview.js';
+import { syncAgentCards, runHtml, webTasksHtml, elapsedText, paintAgentSettings, stateText, actionText as agentActionText, TERMINAL } from '../live/agentview.js';
 import { settingsBody, statusHtml, inUseHtml, setTier, getTier, contextWarnKey, advancedBody } from '../live/settings.js';
 import { setupView, setupPanelHtml, setupPiNoteHtml } from '../live/setup.js';
 import { orbModuleHtml, orbStateFor, applyOrbModule } from '../live/orb.js';
@@ -837,8 +837,24 @@ function refreshDynamic(root) {
     }
   }
   const run = session.visibleRun();
-  setHtml($('#live-agent-run', root), runHtml(run));
+  const activeLine = document.activeElement?.matches?.('[data-task-line-input]')
+    ? { id: document.activeElement.dataset.taskLineInput, value: document.activeElement.value, start: document.activeElement.selectionStart, end: document.activeElement.selectionEnd }
+    : null;
+  const draftOf = (id) => call.taskLineDrafts.get(id) || '';
+  setHtml($('#live-agent-run', root), runHtml(run, draftOf(run?.run_id)) + webTasksHtml(call.webTasks, call.taskLineDrafts));
   setText($('[data-agent-elapsed]', root), elapsedText(run));
+  for (const task of call.webTasks) {
+    const node = root.querySelector(`[data-task-id="${CSS.escape(String(task.id))}"] [data-web-elapsed]`);
+    if (node) node.textContent = elapsedText(task);
+  }
+  if (activeLine) {
+    const input = root.querySelector(`[data-task-line-input="${CSS.escape(String(activeLine.id))}"]`);
+    if (input) {
+      input.value = activeLine.value;
+      input.focus({ preventScroll: true });
+      try { input.setSelectionRange(activeLine.start, activeLine.end); } catch { /* not a text selection */ }
+    }
+  }
   if (run && TERMINAL.includes(run.state)) call.agentSeen = run.run_id;
   paintAgentSettings(root, call.agents, call.agentConnect);
   // After the card overlays changed: a confirm card hides the caption, and removing it must let
@@ -1162,7 +1178,7 @@ function paintPill() {
   const run = session.visibleRun();
   // A finished run stays up until the Live page has shown it.
   const news = run && (!TERMINAL.includes(run.state) || call.agentSeen !== run.run_id);
-  const show = !here && (held || !!card || !!news);
+  const show = !here && (held || !!card || !!news || session.hasRunningTasks());
   pill.hidden = !show;
   if (!show) return;
   const active = session.isActive();
@@ -1172,7 +1188,8 @@ function paintPill() {
   if (card) text = card.kind === 'agent_permission' ? t('live.pill_agent_permission', { name: card.agent?.name || '' }) : t('live.pill_agent_task');
   else if (!held) text = t('live.pill_agent', { name: run.agent?.name || '', state: stateText(run.state) });
   else {
-    const key = deploying ? 'live.pill_deploying' : waiting ? 'live.pill_confirm' : !active ? 'live.pill_held' : call.muted ? 'live.status_muted'
+    const engineHeld = !!call.engineHeld || !!call.statusInfo?.engine?.running;
+    const key = deploying ? 'live.pill_deploying' : waiting ? 'live.pill_confirm' : !active ? (session.hasRunningTasks() ? 'live.pill_task_running' : engineHeld ? 'live.pill_held' : 'live.pill_task_running') : call.muted ? 'live.status_muted'
       : call.playback?.playing ? 'live.status_speaking' : statusKey(call.state);
     text = news ? `${t(key)} \u00b7 ${run.agent?.name || ''}` : t(key);
   }
@@ -1194,11 +1211,29 @@ session.subscribe((what, ev) => {
   if (what !== 'live.agent.status' || !TERMINAL.includes(ev?.state) || String(globalThis.location?.hash || '').startsWith('#/live')) return;
   toast(t('live.pill_agent', { name: ev.agent?.name || '', state: stateText(ev.state) }), ev.state === 'failed' ? 'error' : 'success');
 });
+// Once the last kept task ends, refresh status so a held engine that has now been released no longer shows a stop control.
+session.subscribe((what, ev) => {
+  if (what !== 'live.agent.status' && what !== 'live.web.status') return;
+  const terminal = what === 'live.web.status' ? ev?.state !== 'running' : TERMINAL.includes(ev?.state);
+  if (!terminal || session.hasRunningTasks() || session.isActive() || call.starting || call.detached) return;
+  globalThis.setTimeout?.(() => {
+    if (session.hasRunningTasks() || session.isActive() || call.starting || call.detached) return;
+    void api.liveStatus().then((st) => {
+      if (st && !session.isActive() && !call.starting && !session.hasRunningTasks()) session.setStatusInfo(st);
+    }).catch(() => {});
+  }, 900);
+});
 // The elapsed time of a running task moves once a second while the page shows it.
 globalThis.setInterval?.(() => {
+  const root = view ? el() : null;
+  if (!root) return;
   const run = session.visibleRun();
-  const node = view && run && !TERMINAL.includes(run.state) ? el()?.querySelector('[data-agent-elapsed]') : null;
+  const node = run && !TERMINAL.includes(run.state) ? root.querySelector('[data-agent-elapsed]') : null;
   if (node) node.textContent = elapsedText(run);
+  for (const task of call.webTasks) {
+    const tNode = root.querySelector(`[data-task-id="${CSS.escape(String(task.id))}"] [data-web-elapsed]`);
+    if (tNode) tNode.textContent = elapsedText(task);
+  }
 }, 1000)?.unref?.();
 // A deploy that finishes while another page is open is announced there.
 session.subscribe((what) => {
@@ -1394,13 +1429,44 @@ async function changeVoice(id) {
 
 async function stopFlow() {
   const hadFocus = !!el()?.contains(document.activeElement);
-  await session.stop();
+  const liveCall = session.isActive() || !!call.starting || !!call.detached || !!call.state.session;
+  let keep = false;
+  if (session.hasRunningTasks() && liveCall) {
+    // Default is Stop: the Stop button (Cancel) is focused, so Enter or Esc stops and never keeps by accident.
+    keep = await confirmDialog({
+      title: t('live.end_tasks_title'),
+      body: `<p>${esc(t('live.end_tasks_body'))}</p>`,
+      ok: t('live.end_tasks_keep'),
+      cancel: t('live.end_tasks_stop'),
+    });
+  }
+  await session.stop(keep);
   const root = el();
   if (view && root && call.statusInfo) {
     drawShell(root, call.statusInfo);
   paintAvatarPreviews(root);
     refresh(root);
     if (hadFocus) focusMain(root);
+  }
+}
+
+async function sendTaskLine(id) {
+  const root = el();
+  if (!root) return;
+  const input = root.querySelector(`[data-task-line-input="${CSS.escape(String(id))}"]`);
+  const text = (input?.value ?? call.taskLineDrafts.get(id) ?? '').trim();
+  if (!text) { input?.focus(); return; }
+  const btn = root.querySelector(`[data-action="live-task-line"][data-id="${CSS.escape(String(id))}"]`);
+  if (btn) btn.disabled = true;
+  try {
+    await session.addTaskLine(id, text);
+    call.taskLineDrafts.delete(id);
+    if (input) input.value = '';
+  } catch (e) {
+    const coded = parseCoded(e);
+    toast(t('live.task_line_failed', { detail: coded ? msgText(coded) : (e?.message || String(e)) }), 'error');
+  } finally {
+    if (btn?.isConnected) btn.disabled = false;
   }
 }
 
@@ -1624,9 +1690,10 @@ const ACTIONS = {
     if (!text) { toast(t('live.agent_task_empty'), 'error'); box?.focus(); return; }
     void confirmCard(b.dataset.id, true, false, text);
   },
-  // Stop also lives on the panel only; the call's End leaves the agent working.
   'live-agent-stop': () => { void agentAction(() => session.stopAgent()); },
   'live-agent-dismiss': () => { session.dismissRun(); },
+  'live-task-line': (b) => { void sendTaskLine(b.dataset.id); },
+  'live-web-dismiss': (b) => { session.dismissWebTask(b.dataset.id); },
   'live-agent-connect': (b) => { void session.connectAgent(b.dataset.id); },
   'live-agent-cancel': (b) => {
     const task = call.agentConnect[b.dataset.id]?.task_id;
@@ -1716,6 +1783,13 @@ async function sendTyped() {
 }
 
 export function onKey(e) {
+  if (e.target?.matches?.('[data-task-line-input]') && !composing(e)) {
+    if (e.key === 'Enter' && !e.shiftKey) {
+      e.preventDefault();
+      void sendTaskLine(e.target.dataset.taskLineInput);
+    }
+    return;
+  }
   if (e.target?.id !== 'live-type-input' || composing(e)) return;
   if (e.key === 'Enter' && !e.shiftKey) {
     e.preventDefault();
@@ -1748,6 +1822,9 @@ export function onInput(e) {
     const id = e.target.dataset.agentDraft;
     call.agentDrafts.set(id, e.target.value);
     void api.liveAgentDraft(id, e.target.value).catch(() => {});
+  }
+  if (e.target.matches('[data-task-line-input]')) {
+    call.taskLineDrafts.set(e.target.dataset.taskLineInput, e.target.value);
   }
   if (e.target.matches('[data-live-param]')) {
     view.paramsDirty = true;

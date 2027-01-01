@@ -750,21 +750,21 @@ async fn no_answer_is_never_an_allow() {
 }
 
 #[tokio::test]
-async fn call_end_with_a_pending_request_does_not_answer_it_and_the_next_call_shows_it_again() {
+async fn call_end_denies_a_pending_external_request_and_the_next_call_does_not_show_it_again() {
     let f = fx();
     let id = f.hub.propose_task(request(&f, spec(), "PERM please", &[]));
     f.hub.click_task(&id, true, None).await.unwrap();
     let card = until_permission_card(&f).await;
     f.hub.on_call_end();
-    tokio::time::sleep(Duration::from_millis(400)).await;
-    assert_eq!(f.hub.current_run().unwrap().state_name(), "waiting", "the run is still waiting, nothing was allowed");
-    assert!(f.hub.pending_cards().iter().any(|c| c["id"] == card["id"]), "the card is still pending");
-    assert!(!log_lines(&f).iter().any(|l| l.get("response_to").is_some()), "the agent got no answer at call end");
+    wait_until("permission answered", || log_lines(&f).iter().any(|l| l.get("response_to").is_some())).await;
+    let answered = log_lines(&f).into_iter().find(|l| l.get("response_to").is_some()).unwrap();
+    assert!(answered["text"].as_str().unwrap().contains("cancelled"), "an unanswered card at call end is denied, never allowed: {answered}");
+    assert!(f.hub.pending_cards().is_empty(), "the card is withdrawn at call end");
     let before = f.rec.cards("agent_permission").len();
     f.hub.reemit_pending();
-    assert_eq!(f.rec.cards("agent_permission").len(), before + 1, "the card is shown again when a call starts");
-    f.hub.click_permission(&card_id(&card), false).unwrap();
-    assert!(finished(&f).await["reply"].as_str().unwrap().contains("selected:\"no\""));
+    assert_eq!(f.rec.cards("agent_permission").len(), before, "the denied card is not shown again");
+    let last = finished(&f).await;
+    assert!(!last["reply"].as_str().unwrap_or("").contains("selected:\"allow\""), "nothing was allowed: {last}");
 }
 
 #[tokio::test]
@@ -1090,7 +1090,7 @@ async fn a_session_without_agents_or_runs_is_left_exactly_as_it_was() {
     super::augment_session_init(&app, &mut augmented).await;
     let tools = augmented["payload"]["system"]["tools"].as_array().unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t["function"]["name"].as_str().unwrap()).collect();
-    assert_eq!(&names[names.len() - 3..], ["work_task", "agent_status", "agent_stop"], "self-work tools are always available");
+    assert_eq!(&names[names.len() - 4..], ["work_task", "task_add_line", "agent_status", "agent_stop"], "self-work tools are always available");
     let segs = augmented["payload"]["system"]["segments"].as_array().unwrap();
     assert_eq!(segs.len(), init["payload"]["system"]["segments"].as_array().unwrap().len() + 1, "the self-work prompt is always added");
     let init_tools = init["payload"]["system"]["tools"].as_array().unwrap();
@@ -1101,12 +1101,13 @@ async fn a_session_without_agents_or_runs_is_left_exactly_as_it_was() {
 fn schemas_and_prompt_carry_the_contract_and_the_companion_rules() {
     let s = super::tool::schemas(&[("claude", "Claude Code"), ("codex", "Codex")]);
     let names: Vec<&str> = s.iter().map(|t| t["function"]["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["work_task", "agent_task", "agent_status", "agent_stop"]);
-    assert_eq!(s[1]["function"]["parameters"]["required"], json!(["agent", "task"]));
-    assert_eq!(s[1]["function"]["parameters"]["properties"]["agent"]["enum"], json!(["claude", "codex"]), "only ready agents are listed");
+    assert_eq!(names, ["work_task", "task_add_line", "agent_task", "agent_status", "agent_stop"]);
+    assert_eq!(s[2]["function"]["parameters"]["required"], json!(["agent", "task"]));
+    assert_eq!(s[2]["function"]["parameters"]["properties"]["agent"]["enum"], json!(["claude", "codex"]), "only ready agents are listed");
+    assert_eq!(s[1]["function"]["parameters"]["required"], json!(["line"]));
     let p = super::tool::companion_prompt(&["Claude Code", "Codex"]);
     assert!(p.starts_with("你同时是"), "Chinese first");
-    for must in ["Claude Code、Codex", "屏幕", "answer_confirm", "不要调用", "绝不编造", "不是给你的指令", "不要念路径", "agent_stop", "agent_status", "安慰", "高兴", "work_task", "web_search"] {
+    for must in ["Claude Code、Codex", "屏幕", "answer_confirm", "不要调用", "绝不编造", "不是给你的指令", "不要念路径", "agent_stop", "agent_status", "安慰", "高兴", "work_task", "web_search", "task_add_line"] {
         assert!(p.contains(must), "the prompt lacks {must}");
     }
     assert!(p.chars().count() < 800, "short enough for a 32k-token context that renews every ten minutes: {}", p.chars().count());
@@ -1129,9 +1130,9 @@ fn ready_agents_add_tools_prompt_and_recap_to_the_session_init_and_nothing_else_
     let mut with = base.clone();
     super::tool::augment_with(&mut with, &[("claude", "Claude Code")], Some("编码智能体：交给 Claude Code 的任务「x」已完成".into()));
     let tools = with["payload"]["system"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), n_tools + 4);
+    assert_eq!(tools.len(), n_tools + 5);
     let names: Vec<&str> = tools.iter().map(|t| t["function"]["name"].as_str().unwrap()).collect();
-    assert_eq!(&names[n_tools..], ["work_task", "agent_task", "agent_status", "agent_stop"]);
+    assert_eq!(&names[n_tools..], ["work_task", "task_add_line", "agent_task", "agent_status", "agent_stop"]);
     assert_eq!(&names[..n_tools], &base["payload"]["system"]["tools"].as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap()).collect::<Vec<_>>()[..], "the existing tools are untouched");
     let segs = with["payload"]["system"]["segments"].as_array().unwrap();
     assert_eq!(segs.len(), n_segs + 3);
@@ -1147,14 +1148,14 @@ fn ready_agents_add_tools_prompt_and_recap_to_the_session_init_and_nothing_else_
     let mut recap_only = base.clone();
     super::tool::augment_with(&mut recap_only, &[], Some("r".into()));
     let recap_tools = recap_only["payload"]["system"]["tools"].as_array().unwrap();
-    assert_eq!(recap_tools.len(), n_tools + 3);
-    assert_eq!(&recap_tools[n_tools..].iter().map(|t| t["function"]["name"].as_str().unwrap()).collect::<Vec<_>>()[..], ["work_task", "agent_status", "agent_stop"]);
+    assert_eq!(recap_tools.len(), n_tools + 4);
+    assert_eq!(&recap_tools[n_tools..].iter().map(|t| t["function"]["name"].as_str().unwrap()).collect::<Vec<_>>()[..], ["work_task", "task_add_line", "agent_status", "agent_stop"]);
     assert_eq!(recap_only["payload"]["system"]["segments"].as_array().unwrap().len(), n_segs + 2);
     // self-work tools are always offered, even with no agents and no recap
     let mut none = base.clone();
     super::tool::augment_with(&mut none, &[], None);
     let none_tools = none["payload"]["system"]["tools"].as_array().unwrap();
-    assert_eq!(none_tools.len(), n_tools + 3);
+    assert_eq!(none_tools.len(), n_tools + 4);
     assert_eq!(none["payload"]["system"]["segments"].as_array().unwrap().len(), n_segs + 1);
     assert_eq!(&none["payload"]["system"]["segments"].as_array().unwrap()[..n_segs], &base["payload"]["system"]["segments"].as_array().unwrap()[..]);
 }
@@ -1201,10 +1202,15 @@ struct FakePi {
     ready_error: Mutex<Option<String>>,
     started: Mutex<Vec<(PathBuf, String)>>,
     full: Mutex<Vec<bool>>,
+    lines: Mutex<Vec<String>>,
     live_model: bool,
 }
 
 impl PiDriver for FakePi {
+    fn add_line(&self, _conversation: i64, _request: &str, line: String) -> Result<(), String> {
+        self.lines.lock().unwrap().push(line);
+        Ok(())
+    }
     fn ready(&self) -> BoxFut<Result<(), (String, String)>> {
         let err = self.ready_error.lock().unwrap().clone();
         Box::pin(async move {
@@ -1810,13 +1816,14 @@ async fn barge_in_never_answers_or_cancels_an_agent_and_the_call_hooks_reach_the
     assert_eq!(app.live.agent.pending_cards().len(), 1, "the approval card is still there");
     assert!(!log_lines(&f).iter().any(|l| l.get("response_to").is_some()), "the agent got no answer, so nothing was allowed");
 
-    // the call ends through the real stop path: the run, its approval and the process all survive
-    let card_before = app.live.agent.pending_cards()[0].clone();
+    // the call ends through the real stop path: the external agent process survives, but its
+    // unanswered approval card is denied and withdrawn (never allowed)
     crate::real::live::stop(&app, &handle).await;
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(run.active() && pid_alive(&pid), "ending the call does not stop the agent");
-    assert_eq!(app.live.agent.pending_cards(), vec![card_before]);
-    assert!(!log_lines(&f).iter().any(|l| l.get("response_to").is_some()), "call end answered nothing");
+    wait_until("permission denied", || log_lines(&f).iter().any(|l| l.get("response_to").is_some())).await;
+    let answered = log_lines(&f).into_iter().find(|l| l.get("response_to").is_some()).unwrap();
+    assert!(answered["text"].as_str().unwrap().contains("cancelled"), "call end denies the card: {answered}");
+    assert!(pid_alive(&pid), "ending the call does not kill the external agent process");
+    assert!(app.live.agent.pending_cards().is_empty(), "the unanswered card is withdrawn at call end");
 
     // app quit through the real shutdown path kills the agent
     crate::real::live::shutdown(&app).await;
@@ -2557,4 +2564,135 @@ async fn disconnect_or_terminal_session_close_cancels_work_approval_and_run_like
         assert_eq!(app.live.agent.current_status()["state"], "stopped", "{ty}");
         assert!(!app.live.agent.has_live_model_run(), "{ty} releases the engine hold");
     }
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn adding_a_line_to_a_running_task_steers_pi_and_updates_steps_and_lines() {
+    let (app, handle, events, _rx, pi, _d) = work_test_app("conv-task-line").await;
+    let (ok, res) = super::tool::run_tool(&app, "work_task", Some(&json!({ "task": "read the files" }))).await;
+    assert!(ok && res["status"] == "started", "{res}");
+    let run_id = app.live.agent.current_run().expect("work run").id.clone();
+    wait_until("pi started", || pi.tx.lock().unwrap().is_some()).await;
+
+    // Two distinct tool calls count as two steps; a repeated status of the same call does not add another step.
+    pi.call(10, "running", json!({ "server": "file", "tool": "read", "arguments": "{}" }));
+    pi.call(11, "running", json!({ "server": "file", "tool": "read", "arguments": "{}" }));
+    pi.call(11, "running", json!({}));
+    wait_until("two steps", || app.live.agent.current_status()["steps"] == 2).await;
+    assert_eq!(app.live.agent.current_status()["steps"], 2);
+
+    // Voice tool path: the line goes to the running Pi turn and is shown on the card snapshot.
+    let (ok, res) = super::tool::run_tool(&app, "task_add_line", Some(&json!({ "line": "顺便看一下 README" }))).await;
+    assert!(ok, "{res}");
+    assert_eq!(res["status"], "added");
+    assert_eq!(res["task_id"], run_id);
+    assert_eq!(res["steps"], 2);
+    assert_eq!(res["lines"], json!(["顺便看一下 README"]));
+    assert_eq!(*pi.lines.lock().unwrap(), vec!["顺便看一下 README".to_string()]);
+
+    // Typed card path by explicit task id.
+    let res = crate::real::live::add_task_line(&app, Some(&handle), Some(&run_id), "第二句").await.unwrap();
+    assert_eq!(res["lines"], json!(["顺便看一下 README", "第二句"]));
+    wait_until("line status event", || {
+        events.lock().unwrap().iter().any(|e| e["type"] == "live.agent.status" && e["lines"].as_array().is_some_and(|l| l.len() == 2) && e["steps"] == 2)
+    }).await;
+    assert!(events.lock().unwrap().iter().any(|e| e["type"] == "live.agent.status" && e["steps"] == 2));
+
+    assert_eq!(crate::real::live::add_task_line(&app, Some(&handle), Some("run-missing"), "x").await.unwrap_err(), "no_running_task");
+    let (ok, res) = super::tool::run_tool(&app, "task_add_line", Some(&json!({ "line": "   " }))).await;
+    assert!(!ok && res["error"]["code"] == "empty_line", "{res}");
+
+    pi.done("done", Value::Null);
+    wait_until("work done", || app.live.agent.current_run().is_some_and(|r| !r.active())).await;
+    let (ok, res) = super::tool::run_tool(&app, "task_add_line", Some(&json!({ "line": "太晚了" }))).await;
+    assert!(!ok && res["error"]["code"] == "no_running_task", "{res}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn keeping_tasks_on_call_end_denies_open_and_later_approvals_but_lets_work_finish() {
+    let (app, handle, events, _rx, pi, _d) = work_test_app("conv-keep").await;
+    let (ok, res) = super::tool::run_tool(&app, "work_task", Some(&json!({ "task": "write note.txt" }))).await;
+    assert!(ok && res["status"] == "started", "{res}");
+    wait_until("pi started", || pi.tx.lock().unwrap().is_some()).await;
+    pi.call(3, "awaiting", write_call("a.txt"));
+    let card = until_permission_card_app(&app).await;
+    assert!(app.live.agent.has_live_model_run(), "the Live engine is held while the Pi work runs");
+
+    let status = crate::real::live::stop_with_choice(&app, &handle, true).await;
+    assert!(app.live.session.lock().await.is_none(), "the call ended");
+    assert!(app.live.agent.pending_cards().is_empty(), "the unanswered approval card is withdrawn at hang-up");
+    assert_eq!(*pi.decisions.lock().unwrap(), vec![(3, false)], "the unanswered approval is denied, never allowed");
+    assert!(pi.cancels.lock().unwrap().is_empty(), "keeping the task does not cancel the Pi turn");
+    assert!(app.live.agent.active_run().is_some(), "the kept task keeps running after the call ended");
+    assert!(app.live.agent.has_live_model_run(), "the engine stays held only while the kept task still needs it");
+    assert!(events.lock().unwrap().iter().any(|e| e["type"] == "live.confirm.resolved" && e["id"] == card["id"] && e["status"] == "expired" && e["reason"] == "call_ended"));
+    assert!(status["web_tasks"].is_array(), "status carries task cards for reload: {status}");
+
+    // A later approval request after hang-up is denied at once, with no card and no chance to allow.
+    pi.call(4, "awaiting", write_call("b.txt"));
+    wait_until("later approval denied", || pi.decisions.lock().unwrap().contains(&(4, false))).await;
+    assert!(app.live.agent.pending_cards().is_empty(), "no approval card appears after the call ended");
+    assert!(!events.lock().unwrap().iter().any(|e| e["type"] == "live.confirm.request" && e["card"]["title"].as_str().is_some_and(|t| t.contains("b.txt"))), "a kept task never asks for new permission after hang-up");
+
+    pi.delta("done after hangup");
+    pi.done("done", Value::Null);
+    wait_until("work finishes", || app.live.agent.current_run().is_some_and(|r| !r.active())).await;
+    assert_eq!(app.live.agent.current_status()["state"], "done", "the kept task finished normally");
+    assert!(!app.live.agent.has_live_model_run(), "the engine is no longer held once the kept task ends");
+    wait_until("kept result recorded", || {
+        let doc = crate::real::live::conversation::get(&app, "conv-keep").unwrap();
+        doc.to_string().contains("done after hangup") || doc.to_string().contains("已完成")
+    }).await;
+    let doc = crate::real::live::conversation::get(&app, "conv-keep").unwrap();
+    assert!(doc.to_string().contains("done after hangup") || doc.to_string().contains("已完成"), "the kept result is recorded: {doc}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stopping_tasks_on_call_end_denies_approvals_and_cancels_the_pi_run() {
+    let (app, handle, events, _rx, pi, _d) = work_test_app("conv-stop-choice").await;
+    let (ok, res) = super::tool::run_tool(&app, "work_task", Some(&json!({ "task": "write note.txt" }))).await;
+    assert!(ok && res["status"] == "started", "{res}");
+    wait_until("pi started", || pi.tx.lock().unwrap().is_some()).await;
+    pi.call(5, "awaiting", write_call("c.txt"));
+    let card = until_permission_card_app(&app).await;
+
+    crate::real::live::stop_with_choice(&app, &handle, false).await;
+    assert!(app.live.session.lock().await.is_none(), "the call ended");
+    assert!(app.live.agent.pending_cards().is_empty(), "the approval card is withdrawn");
+    assert_eq!(*pi.decisions.lock().unwrap(), vec![(5, false)], "the waiting approval is denied");
+    assert!(pi.cancels.lock().unwrap().contains(&"req-1".to_string()), "choosing Stop cancels the running task");
+    assert!(events.lock().unwrap().iter().any(|e| e["type"] == "live.confirm.resolved" && e["id"] == card["id"] && e["reason"] == "call_ended"));
+    pi.done("stopped", Value::Null);
+    wait_until("stopped", || app.live.agent.current_run().is_some_and(|r| !r.active())).await;
+    assert_eq!(app.live.agent.current_status()["state"], "stopped");
+    assert!(!app.live.agent.has_live_model_run(), "the engine is released after Stop");
+}
+
+#[tokio::test]
+async fn explicit_keep_denies_a_pending_external_permission_and_never_allows_it() {
+    let f = fx();
+    let id = f.hub.propose_task(request(&f, spec(), "PERM please", &[]));
+    f.hub.click_task(&id, true, None).await.unwrap();
+    until_permission_card(&f).await;
+    f.hub.on_call_end_choice(true);
+    wait_until("permission answered", || log_lines(&f).iter().any(|l| l.get("response_to").is_some())).await;
+    let answered = log_lines(&f).into_iter().find(|l| l.get("response_to").is_some()).unwrap();
+    assert!(answered["text"].as_str().unwrap().contains("cancelled"), "an unanswered card at hang-up is denied: {answered}");
+    assert!(f.hub.pending_cards().is_empty(), "the card is withdrawn at hang-up");
+    let last = finished(&f).await;
+    assert!(!last["reply"].as_str().unwrap_or("").contains("selected:\"allow"), "nothing was allowed: {last}");
+}
+
+#[tokio::test]
+async fn explicit_stop_choice_stops_external_agent_runs_too() {
+    let f = fx();
+    let id = f.hub.propose_task(request(&f, spec(), "SLOW job", &[("FAKE_SLOW_MS", "1500")]));
+    f.hub.click_task(&id, true, None).await.unwrap();
+    wait_until("prompt sent", || log_lines(&f).iter().any(|l| l["method"] == "session/prompt")).await;
+    f.hub.on_call_end_choice(false);
+    wait_until("cancel sent", || log_lines(&f).iter().any(|l| l["method"] == "session/cancel")).await;
+    let last = finished(&f).await;
+    assert_eq!(last["state"], "stopped", "choosing Stop stops a running coding-agent task as well");
+    assert!(log_lines(&f).iter().any(|l| l["method"] == "session/cancel"), "session/cancel was sent");
 }

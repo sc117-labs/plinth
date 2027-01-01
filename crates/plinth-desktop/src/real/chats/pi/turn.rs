@@ -169,6 +169,8 @@ async fn run(
         }
     };
     let (runtime, process, generation, workspace, shell_spec) = (prepared.runtime, prepared.process, prepared.generation, prepared.workspace, prepared.shell);
+    let (steer_tx, mut steer_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    held.set_steer(steer_tx);
     let pi_destination = changes::workspace_destination(&workspace);
     let confirm_timeout = app.chats.pi.confirm_timeout();
     let shell_registry = app.chats.pi.shells();
@@ -230,6 +232,7 @@ async fn run(
     let mut tool_rows: HashMap<String, ToolCall> = HashMap::new();
     let mut custom_fail: HashMap<String, String> = HashMap::new();
     let mut seq_next: i64 = 0;
+    let mut steer_closed = false;
     let changes = &app.chats.changes;
 
     'turn: loop {
@@ -246,6 +249,7 @@ async fn run(
             Event(Option<Value>),
             Stop,
             Deadline,
+            Steer(Option<String>),
         }
         let next = if stopping {
             let left = stop_deadline.unwrap_or_else(Instant::now).saturating_duration_since(Instant::now());
@@ -258,11 +262,22 @@ async fn run(
             tokio::select! {
                 biased;
                 _ = wait_stop(&mut stop) => Next::Stop,
+                line = steer_rx.recv(), if !steer_closed => Next::Steer(line),
                 ev = events.recv() => Next::Event(ev),
             }
         };
         let value = match next {
             Next::Stop => continue,
+            Next::Steer(Some(line)) => {
+                let id = format!("steer-{}-{}", prompt_id, seq_next);
+                seq_next += 1;
+                let _ = process.send(json!({ "id": id, "type": "steer", "message": line })).await;
+                continue;
+            }
+            Next::Steer(None) => {
+                steer_closed = true;
+                continue;
+            }
             Next::Deadline => {
                 // The abort did not settle inside the grace period: kill the whole tree now.
                 shell_registry.cancel_conversation(conversation);

@@ -80,6 +80,7 @@ let hanging = false;
 let busy = false;
 let aborted = false;
 let partial = "";
+const steerLines = [];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const confirmWaiters = new Map();
 const waitConfirm = (id) => new Promise((resolve) => confirmWaiters.set(id, resolve));
@@ -163,6 +164,22 @@ async function onPrompt(cmd) {
     send({ type: "message_end", message });
     send({ type: "turn_end", message, toolResults: [] });
     send({ type: "agent_settled", aborted: false });
+    busy = false;
+    return;
+  }
+  if (text.startsWith("WAITSTEER")) {
+    send({ type: "message_start", message: { role: "assistant", content: [], stopReason: "pending", timestamp: Date.now() } });
+    appendEntry({ role: "user", content: text, timestamp: Date.now() });
+    while (!aborted && steerLines.length === 0) await sleep(20);
+    if (aborted) return;
+    const finalText = "steered:" + steerLines.join("|");
+    const finalMessage = { role: "assistant", content: [{ type: "text", text: finalText }], api: "openai-completions", provider: "plinth-host", model: modelId, usage: { input: 11, output: 7, totalTokens: 18 }, stopReason: "stop", timestamp: Date.now() };
+    send({ type: "message_update", usage: finalMessage.usage, assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: finalText } });
+    send({ type: "message_end", message: finalMessage });
+    send({ type: "turn_end", message: finalMessage, toolResults: [] });
+    send({ type: "agent_end", messages: [finalMessage], willRetry: false });
+    send({ type: "agent_settled", aborted: false });
+    appendEntry(finalMessage);
     busy = false;
     return;
   }
@@ -496,6 +513,9 @@ process.stdin.on("data", (chunk) => {
       onPrompt(cmd).catch(() => {
         send({ type: "agent_settled", aborted: false });
       });
+    } else if (cmd.type === "steer") {
+      steerLines.push(String(cmd.message || ""));
+      send({ id: cmd.id, type: "response", command: "steer", success: true });
     } else if (cmd.type === "clear_queue") {
       send({ id: cmd.id, type: "response", command: "clear_queue", success: true, data: { steering: [], followUp: [] } });
     } else if (cmd.type === "abort") {

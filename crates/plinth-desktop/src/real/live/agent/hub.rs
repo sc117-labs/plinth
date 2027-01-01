@@ -14,7 +14,7 @@ use super::defs::{Access, AskPlan, Resolved};
 use super::report::{self, clean_report};
 use serde_json::{json, Value};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -109,6 +109,8 @@ pub struct PiTurn {
 }
 
 pub trait PiDriver: Send + Sync {
+    /// Adds a line to the running Pi turn as a steering message (`steer` RPC). Fails when the turn is gone.
+    fn add_line(&self, conversation: i64, request: &str, line: String) -> Result<(), String>;
     /// Whether Pi can run now (component installed/found and a model available); `Err(code, sentence)` says how to fix it.
     fn ready(&self) -> BoxFut<Result<(), (String, String)>>;
     /// Makes or reuses the conversation of `folder`, sends `task` as one turn and returns at once. Every `chat://` event of
@@ -191,6 +193,7 @@ pub struct PlanItem {
 
 struct PiRef {
     driver: Arc<dyn PiDriver>,
+    conversation: i64,
     request: String,
     live_model: bool,
 }
@@ -207,9 +210,19 @@ struct RunInner {
     line: String,
     plan_items: Vec<PlanItem>,
     segments: Vec<String>,
+    /// Tool actions started by the run, for the task card's step count.
+    steps: u64,
+    step_seqs: HashSet<i64>,
+    step_ids: HashSet<String>,
+    /// Lines the user added to this running task (most recent last, capped for the card).
+    lines: Vec<String>,
+    /// External coding agents: lines waiting to be sent as the next prompt after the current turn ends.
+    follow_ups: VecDeque<String>,
     stop_requested: bool,
     /// The Live call ended while this work run was active: cancel it and deliver nothing from it afterwards.
     call_ended: bool,
+    /// The user chose "let it finish" at hang-up: the run continues, but no new approval is ever shown or allowed after the call ended.
+    kept_after_call: bool,
     last_progress_ms: u64,
     last_emit_ms: u64,
     error: Option<String>,
@@ -584,6 +597,8 @@ impl Hub {
             "access_fallback": g.fallback,
             "line": g.line,
             "line_code": line_code(&g.line),
+            "steps": g.steps,
+            "lines": g.lines,
         });
         if !g.plan_items.is_empty() {
             v["plan"] = json!(g.plan_items.iter().map(|p| json!({ "text": p.text, "status": p.status })).collect::<Vec<_>>());
@@ -700,7 +715,7 @@ impl Hub {
         self.rec_coded(&run.conversation, "tool", &record, run.tool, state, code, params);
         // pending approvals of a finished run can no longer be answered
         self.drop_run_perms(run, "run_ended");
-        if run.inner.lock().unwrap_or_else(|p| p.into_inner()).call_ended {
+        if run.inner.lock().unwrap_or_else(|p| p.into_inner()).call_ended || run.inner.lock().unwrap_or_else(|p| p.into_inner()).kept_after_call {
             // The call that asked ended: never deliver a completion/failure/stop sentence to a later call.
             return;
         }
@@ -890,6 +905,52 @@ impl Hub {
         Ok(json!({ "status": "started", "run_id": run.id, "access": access }))
     }
 
+    /// Adds one line from the user to the running task (by typing on the card or by voice).
+    /// Pi receives it immediately as a `steer` command; an ACP agent receives it as its next prompt after the
+    /// current turn ends. Returns the updated step/line snapshot for the card.
+    pub fn add_line(&self, task_id: Option<&str>, line: &str) -> Result<Value, String> {
+        let line = report::normalize_task(line).map_err(|e| format!("line_{e}"))?;
+        let run = match task_id {
+            Some(id) => self.runs().into_iter().find(|r| r.active() && r.id == id),
+            None => self.active_run(),
+        }
+        .ok_or_else(|| "no_running_task".to_string())?;
+        let (pi, stopping) = {
+            let g = run.inner.lock().unwrap_or_else(|p| p.into_inner());
+            (g.pi.as_ref().map(|pi| (pi.driver.clone(), pi.conversation, pi.request.clone())), g.stop_requested)
+        };
+        if stopping {
+            return Err("task_stopping".into());
+        }
+        if let Some((driver, conversation, request)) = pi {
+            driver.add_line(conversation, &request, line.clone()).map_err(|_| "task_not_running".to_string())?;
+        } else {
+            let mut g = run.inner.lock().unwrap_or_else(|p| p.into_inner());
+            g.follow_ups.push_back(line.clone());
+            while g.follow_ups.len() > 8 {
+                g.follow_ups.pop_front();
+            }
+        }
+        let (steps, lines) = {
+            let mut g = run.inner.lock().unwrap_or_else(|p| p.into_inner());
+            g.lines.push(line.clone());
+            while g.lines.len() > 8 {
+                g.lines.remove(0);
+            }
+            g.log.push(format!("用户补充：{}", report::cap(&line, 120)));
+            (g.steps, g.lines.clone())
+        };
+        self.emit_status(&run);
+        Ok(json!({
+            "status": "added",
+            "task_id": run.id,
+            "line": line,
+            "steps": steps,
+            "lines": lines,
+            "message": "已把这句话加给正在运行的任务，不要另开任务。",
+        }))
+    }
+
     /// Makes the run, announces it and drives it in the background. The only place a message can start toward an agent.
     /// Checking that nothing runs and adding the run happen under one lock, so two quick sends cannot both start.
     fn launch_run(&self, req: TaskRequest, conversation: Option<String>, announce_start: bool) -> Result<Arc<Run>, String> {
@@ -914,8 +975,14 @@ impl Hub {
                 line: String::new(),
                 plan_items: Vec::new(),
                 segments: Vec::new(),
+                steps: 0,
+                step_seqs: HashSet::new(),
+                step_ids: HashSet::new(),
+                lines: Vec::new(),
+                follow_ups: VecDeque::new(),
                 stop_requested: false,
                 call_ended: false,
+                kept_after_call: false,
                 last_progress_ms: now_ms(),
                 last_emit_ms: 0,
                 error: None,
@@ -955,7 +1022,7 @@ impl Hub {
         let (stop_now, call_ended) = {
             let mut g = run.inner.lock().unwrap_or_else(|p| p.into_inner());
             g.access = req.access;
-            g.pi = Some(PiRef { driver: driver.clone(), request: turn.request.clone(), live_model: turn.live_model });
+            g.pi = Some(PiRef { driver: driver.clone(), conversation: turn.conversation, request: turn.request.clone(), live_model: turn.live_model });
             (g.stop_requested, g.call_ended)
         };
         if stop_now {
@@ -1039,9 +1106,36 @@ impl Hub {
             return;
         }
         let Some(seq) = call["seq"].as_i64() else { return };
+        let first_step = {
+            let mut g = run.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if g.step_seqs.insert(seq) {
+                g.steps += 1;
+                true
+            } else {
+                false
+            }
+        };
+        if first_step {
+            self.emit_status(run);
+        }
         let status = call["status"].as_str().unwrap_or("");
         if status == "awaiting" {
             if cards.contains_key(&seq) {
+                return;
+            }
+            if run.inner.lock().unwrap_or_else(|p| p.into_inner()).kept_after_call {
+                let (action, title, _detail) = pi_call_card(call);
+                cards.insert(seq, String::new());
+                let _ = driver.decide(turn.conversation, &turn.request, seq, false);
+                let line = format!("通话已结束，没有批准的请求已拒绝：{}", action_phrase(action));
+                {
+                    let mut g = run.inner.lock().unwrap_or_else(|p| p.into_inner());
+                    g.log.push(line.clone());
+                    if g.log.len() > MAX_LOG {
+                        g.log.remove(0);
+                    }
+                }
+                self.rec_coded(&run.conversation, "tool", &format!("{} 请求批准：{}（通话已结束，已拒绝）", run.agent.name, report::cap(&title, 80)), "agent_permission", "declined", "agent_post_call_denied", json!({ "agent": run.agent.name, "action": action, "title": report::cap(&title, 80) }));
                 return;
             }
             let (action, title, detail) = pi_call_card(call);
@@ -1127,27 +1221,48 @@ impl Hub {
         }
         self.set_line(&run, "running", "任务已发送，它正在处理");
         self.standalone(format!("任务已经发给 {}，它开始处理了。你可以继续陪用户聊天，有进展会再告诉你。", run.agent.name));
-        let res = conn.client.request("session/prompt", json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": req.task }] }), None).await;
-        let stop_requested = run.inner.lock().unwrap_or_else(|p| p.into_inner()).stop_requested;
-        match res {
-            Ok(v) => {
-                let reason = v["stopReason"].as_str().unwrap_or("end_turn");
-                match reason {
-                    "end_turn" if !stop_requested => self.finish(&run, "done", "完成了", None),
-                    "cancelled" | "end_turn" => self.finish(&run, "stopped", "已停止", None),
-                    "refusal" => self.finish(&run, "failed", "它拒绝了这个任务", Some("the agent refused the task".into())),
-                    "max_tokens" | "max_turn_requests" => self.finish(&run, "failed", "它用完了自己的额度或步数上限", Some(format!("the agent stopped: {reason}"))),
-                    other => self.finish(&run, "failed", "它异常结束了", Some(format!("stop reason {other}"))),
+        let mut prompt_text = req.task.clone();
+        loop {
+            let res = conn.client.request("session/prompt", json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": prompt_text }] }), None).await;
+            let stop_requested = run.inner.lock().unwrap_or_else(|p| p.into_inner()).stop_requested;
+            match res {
+                Ok(v) => {
+                    let reason = v["stopReason"].as_str().unwrap_or("end_turn");
+                    if reason == "end_turn" && !stop_requested {
+                        let next = {
+                            let mut g = run.inner.lock().unwrap_or_else(|p| p.into_inner());
+                            if is_terminal(g.state) {
+                                None
+                            } else {
+                                g.follow_ups.pop_front()
+                            }
+                        };
+                        if let Some(line) = next {
+                            prompt_text = line;
+                            self.progress(&run, "继续处理");
+                            continue;
+                        }
+                        self.finish(&run, "done", "完成了", None);
+                    } else if reason == "cancelled" || reason == "end_turn" {
+                        self.finish(&run, "stopped", "已停止", None);
+                    } else if reason == "refusal" {
+                        self.finish(&run, "failed", "它拒绝了这个任务", Some("the agent refused the task".into()));
+                    } else if reason == "max_tokens" || reason == "max_turn_requests" {
+                        self.finish(&run, "failed", "它用完了自己的额度或步数上限", Some(format!("the agent stopped: {reason}")));
+                    } else {
+                        self.finish(&run, "failed", "它异常结束了", Some(format!("stop reason {reason}")));
+                    }
                 }
+                Err(RpcError::Closed) if stop_requested => self.finish(&run, "stopped", "已停止", None),
+                Err(RpcError::Closed) => self.finish(&run, "failed", "智能体意外退出了", Some(redacted_exit(&conn))),
+                Err(e) if e.code() == Some(-32000) => self.finish(&run, "failed", "智能体需要先登录", Some(auth_hint(&req.agent))),
+                Err(e) if stop_requested => {
+                    let _ = e;
+                    self.finish(&run, "stopped", "已停止", None);
+                }
+                Err(e) => self.finish(&run, "failed", "智能体报错了", Some(report::redact(&e.text()))),
             }
-            Err(RpcError::Closed) if stop_requested => self.finish(&run, "stopped", "已停止", None),
-            Err(RpcError::Closed) => self.finish(&run, "failed", "智能体意外退出了", Some(redacted_exit(&conn))),
-            Err(e) if e.code() == Some(-32000) => self.finish(&run, "failed", "智能体需要先登录", Some(auth_hint(&req.agent))),
-            Err(e) if stop_requested => {
-                let _ = e;
-                self.finish(&run, "stopped", "已停止", None)
-            }
-            Err(e) => self.finish(&run, "failed", "智能体报错了", Some(report::redact(&e.text()))),
+            break;
         }
     }
 
@@ -1365,12 +1480,19 @@ impl Hub {
             }
             "tool_call" => {
                 if let Some(run) = self.run_for_session(conn, sid) {
-                    {
+                    let first_step = {
                         let mut g = run.inner.lock().unwrap_or_else(|p| p.into_inner());
-                        if g.segments.last().is_some_and(|s| !s.is_empty()) {
+                        if g.segments.last().is_some_and(|s| !s.trim().is_empty()) {
                             g.segments.push(String::new());
                         }
-                    }
+                        let id = u["toolCallId"].as_str().unwrap_or("");
+                        if !id.is_empty() && g.step_ids.insert(id.to_string()) {
+                            g.steps += 1;
+                            true
+                        } else {
+                            false
+                        }
+                    };
                     let phrase = match action_of(u["kind"].as_str().unwrap_or("other")) {
                         "edit" => "正在修改文件",
                         "execute" => "正在运行命令",
@@ -1379,6 +1501,9 @@ impl Hub {
                         _ => "正在处理",
                     };
                     self.progress(&run, phrase);
+                    if first_step {
+                        self.emit_status(&run);
+                    }
                 }
             }
             "plan" => {
@@ -1491,6 +1616,19 @@ impl Hub {
                 self.note_auto_allow(&run, action);
                 return;
             }
+        }
+        // The call ended with "let it finish": a request that needs a new answer is refused, never left open or allowed.
+        if run.inner.lock().unwrap_or_else(|p| p.into_inner()).kept_after_call {
+            conn.client.respond(rpc_id, json!({ "outcome": { "outcome": "cancelled" } }));
+            let line = format!("通话已结束，没有批准的请求已拒绝：{}", action_phrase(action));
+            let mut g = run.inner.lock().unwrap_or_else(|p| p.into_inner());
+            g.log.push(line.clone());
+            if g.log.len() > MAX_LOG {
+                g.log.remove(0);
+            }
+            drop(g);
+            self.rec_coded(&run.conversation, "tool", &line, "agent_permission", "declined", "agent_post_call_denied", json!({ "agent": run.agent.name, "action": action }));
+            return;
         }
         let can_allow = allow_option.is_some();
         let id = self.next("agent-perm");
@@ -1714,22 +1852,54 @@ impl Hub {
         conn.proc.kill();
     }
 
-    /// The Live call ended. A card waiting for a click is withdrawn (its voice context is gone), and every
+    /// Explicit hang-up choice from the Live page while tasks run. `keep = true` lets every active task
+    /// (Pi work_task, coding agents, web searches) finish, but pending approval cards are denied at once and
+    /// any later request needing permission is refused instead of shown; `keep = false` stops every active
+    /// task and denies its pending cards. A task card nobody clicked is always withdrawn.
+    pub fn on_call_end_choice(&self, keep: bool) {
+        let dropped = self.inner.st.lock().unwrap_or_else(|p| p.into_inner()).pending_task.take().map(|p| (p.id, p.conversation));
+        if let Some((id, cid)) = dropped {
+            self.rec_resolve_card(&cid, &id, "agent_task", "expired");
+            self.live_event(json!({ "type": "live.confirm.resolved", "id": id, "status": "expired", "reason": "call_ended" }));
+        }
+        let active: Vec<Arc<Run>> = {
+            let st = self.inner.st.lock().unwrap_or_else(|p| p.into_inner());
+            st.runs.iter().filter(|r| r.active()).cloned().collect()
+        };
+        for run in active {
+            if keep {
+                run.inner.lock().unwrap_or_else(|p| p.into_inner()).kept_after_call = true;
+                self.drop_run_perms(&run, "call_ended");
+            } else {
+                self.cancel_run_with(&run, "call_ended", true);
+            }
+        }
+    }
+
+    /// The Live call ended implicitly (window hide, terminal session close, failed renewal, or a plain
+    /// stop with no running task). A card waiting for a click is withdrawn (its voice context is gone), and every
     /// active work_task run (the Live model's own Pi tools) is cancelled at once together with its pending
     /// approval cards, so no write/command can be approved and the engine is no longer held for it.
-    /// External coding-agent runs keep their existing survive-the-call contract; their approvals stay open.
+    /// External coding-agent runs keep their existing survive-the-call contract, but their unanswered
+    /// approval cards are denied and withdrawn too (nothing at hang-up is left approvable).
     pub fn on_call_end(&self) {
         let dropped = self.inner.st.lock().unwrap_or_else(|p| p.into_inner()).pending_task.take().map(|p| (p.id, p.conversation));
         if let Some((id, cid)) = dropped {
             self.rec_resolve_card(&cid, &id, "agent_task", "expired");
             self.live_event(json!({ "type": "live.confirm.resolved", "id": id, "status": "expired", "reason": "call_ended" }));
         }
-        let works: Vec<Arc<Run>> = {
+        let active: Vec<Arc<Run>> = {
             let st = self.inner.st.lock().unwrap_or_else(|p| p.into_inner());
-            st.runs.iter().filter(|r| r.active() && r.tool == super::tool::WORK_TOOL).cloned().collect()
+            st.runs.iter().filter(|r| r.active()).cloned().collect()
         };
-        for run in works {
-            self.cancel_run_with(&run, "call_ended", true);
+        for run in active {
+            if run.tool == super::tool::WORK_TOOL {
+                self.cancel_run_with(&run, "call_ended", true);
+            } else {
+                // An unanswered permission card is always denied when the call ends, even though an
+                // external agent's run itself keeps its existing survive-the-call contract.
+                self.drop_run_perms(&run, "call_ended");
+            }
         }
     }
 

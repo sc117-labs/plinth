@@ -100,10 +100,59 @@ export function syncAgentCards(box, cards, drafts) {
   return fresh;
 }
 
+function activeState(state) {
+  return !['done', 'failed', 'stopped', 'cancelled'].includes(state);
+}
+
 export function elapsedText(run, now = Date.now()) {
-  if (!run?.started_ms || TERMINAL.includes(run.state)) return '';
+  if (!run?.started_ms || !activeState(run.state)) return '';
   const s = Math.max(0, Math.floor((now - run.started_ms) / 1000));
   return s < 60 ? t('live.agent_elapsed_s', { s: raw(String(s)) }) : t('live.agent_elapsed_m', { m: raw(String(Math.floor(s / 60))), s: raw(String(s % 60)) });
+}
+
+export function stepsText(steps) {
+  const n = Math.max(0, Math.floor(Number(steps) || 0));
+  return t('live.task_steps', { n: raw(String(n)) });
+}
+
+function taskLinesHtml(lines) {
+  if (!Array.isArray(lines) || !lines.length) return '';
+  return `<div class="live-task-lines"><p class="t-meta">${esc(t('live.task_line_added'))}</p><ul>${lines.map((line) => `<li>${esc(String(line))}</li>`).join('')}</ul></div>`;
+}
+
+function addLineHtml(id, draft) {
+  const value = draft ? ` value="${esc(String(draft))}"` : '';
+  return `<div class="live-task-add"><input class="input live-task-add-input" type="text" maxlength="2000" autocomplete="off" data-task-line-input="${esc(String(id))}" placeholder="${esc(t('live.task_line_placeholder'))}" aria-label="${esc(t('live.task_line_label'))}"${value}><button type="button" class="btn btn-outline sm" data-action="live-task-line" data-id="${esc(String(id))}">${esc(t('live.task_line_send'))}</button></div>`;
+}
+
+export function webStateText(state) {
+  if (state === 'running') return t('live.web_state_running');
+  if (state === 'done') return t('live.web_state_done');
+  if (state === 'failed') return t('live.web_state_failed');
+  if (state === 'cancelled') return t('live.web_state_cancelled');
+  return String(state || '');
+}
+
+/** A running or finished web_search task card: query, elapsed time, step count, added lines and stop/close. */
+export function webTaskHtml(task, draft = '') {
+  if (!task) return '';
+  const live = task.state === 'running';
+  const query = String(task.query || '');
+  const host = task.host ? ` · ${task.host}` : '';
+  const lines = taskLinesHtml(task.notes);
+  const add = live ? addLineHtml(task.id, draft) : '';
+  return `<article class="card live-agent-run live-web-task" data-state="${esc(task.state)}" data-task-id="${esc(task.id)}">
+    <header>${ico('search', true)}<span class="t-item">${esc(t('live.tool_name_web_search'))}</span><span class="chip sm">${esc(webStateText(task.state))}</span><span class="t-meta" data-web-elapsed></span><span class="t-meta" data-web-steps>${esc(stepsText(task.steps))}</span></header>
+    <p class="live-agent-line">${esc(query)}${host ? `<span class="t-meta">${esc(host)}</span>` : ''}</p>
+    ${lines}${add}
+    <div class="live-confirm-actions">${live
+    ? `<button type="button" class="btn btn-outline sm" data-action="live-agent-stop">${ico('stop', true)}<span>${esc(t('live.agent_stop'))}</span></button>`
+    : `<button type="button" class="btn btn-ghost sm" data-action="live-web-dismiss" data-id="${esc(task.id)}">${esc(t('common.close'))}</button>`}</div>
+  </article>`;
+}
+
+export function webTasksHtml(tasks, drafts = new Map()) {
+  return (Array.isArray(tasks) ? tasks : []).map((task) => webTaskHtml(task, drafts?.get?.(task.id) || '')).join('');
 }
 
 function planMark(status) {
@@ -113,11 +162,13 @@ function planMark(status) {
 }
 
 /** The panel of the running or just finished task. The elapsed time is filled in by the caller. */
-export function runHtml(run) {
+export function runHtml(run, draft = '') {
   if (!run) return '';
   const name = run.agent?.name || '';
-  const live = !TERMINAL.includes(run.state);
+  const live = activeState(run.state);
   const line = lineText(run);
+  const lines = taskLinesHtml(run.lines);
+  const add = live ? addLineHtml(run.run_id, draft) : '';
   const plan = Array.isArray(run.plan) && run.plan.length
     ? `<ul class="live-agent-plan">${run.plan.map((item) => {
       const [label, mark] = planMark(item.status);
@@ -128,9 +179,9 @@ export function runHtml(run) {
   const error = run.state === 'failed'
     ? `<p class="live-row-line live-agent-fail" role="status">${ico('warning', true)}<span>${esc(t('live.agent_failed_next'))}</span>${run.error ? infoButton([{ icon: 'terminal', text: String(run.error).slice(0, 400) }], 'live.agent_error_detail', run.run_id) : ''}</p>` : '';
   return `<article class="card live-agent-run" data-state="${esc(run.state)}" data-run="${esc(run.run_id)}">
-    <header>${ico('terminal', true)}<span class="t-item">${esc(name)}</span><span class="chip sm">${esc(stateText(run.state))}</span>${run.access === 'full' ? `<span class="chip sm">${esc(t('live.agent_run_full'))}</span>` : ''}<span class="t-meta" data-agent-elapsed></span></header>
+    <header>${ico('terminal', true)}<span class="t-item">${esc(name)}</span><span class="chip sm">${esc(stateText(run.state))}</span>${run.access === 'full' ? `<span class="chip sm">${esc(t('live.agent_run_full'))}</span>` : ''}<span class="t-meta" data-agent-elapsed></span><span class="t-meta" data-agent-steps>${esc(stepsText(run.steps))}</span></header>
     <p class="t-meta live-agent-path">${esc(t('live.agent_folder_in', { folder: run.folder || '' }))}</p>
-    ${run.access_fallback ? `<p class="t-meta">${esc(t('live.agent_line_no_full'))}</p>` : ''}${line ? `<p class="live-agent-line">${esc(line)}</p>` : ''}${plan}${reply}${error}
+    ${run.access_fallback ? `<p class="t-meta">${esc(t('live.agent_line_no_full'))}</p>` : ''}${line ? `<p class="live-agent-line">${esc(line)}</p>` : ''}${plan}${lines}${add}${reply}${error}
     <div class="live-confirm-actions">${live
     ? `<button type="button" class="btn btn-outline sm" data-action="live-agent-stop">${ico('stop', true)}<span>${esc(t('live.agent_stop'))}</span></button>`
     : `<button type="button" class="btn btn-ghost sm" data-action="live-agent-dismiss">${esc(t('common.close'))}</button>`}</div>

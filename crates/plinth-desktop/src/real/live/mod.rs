@@ -36,6 +36,8 @@ pub struct Live {
     pub session: tokio::sync::Mutex<Option<engine::LiveSession>>,
     pub confirms: std::sync::Mutex<tools::ConfirmState>,
     pub downloads: std::sync::Mutex<HashMap<String, tools::DownloadRec>>,
+    /// Running/recent web_search tasks shown as cards (elapsed, steps, added lines, stop/cancel state).
+    pub web_tasks: std::sync::Mutex<HashMap<String, websearch::WebTask>>,
     /// The one-click setup task snapshot: progress, failure and the last Pi result, so a reloaded page finds it again.
     pub setup: std::sync::Mutex<Option<Value>>,
     /// Serializes starting the one-click setup task so two quick clicks cannot both pass the
@@ -80,6 +82,7 @@ impl Live {
             session: tokio::sync::Mutex::new(None),
             confirms: std::sync::Mutex::new(tools::ConfirmState::default()),
             downloads: std::sync::Mutex::new(HashMap::new()),
+            web_tasks: std::sync::Mutex::new(HashMap::new()),
             setup: std::sync::Mutex::new(None),
             setup_start: std::sync::Mutex::new(()),
             spoken: std::sync::Mutex::new((0, String::new())),
@@ -264,6 +267,7 @@ pub async fn status(app: &Arc<App>) -> Value {
         "setup": setup_status,
         "confirm_generation": tools::confirm_generation(app),
         "downloads": tools::native_downloads_json(app)["downloads"].clone(),
+        "web_tasks": websearch::snapshot_json(app),
         "privacy": {
             "loopback_only": true,
             "audio_saved": false,
@@ -304,13 +308,17 @@ async fn wait_health_owned(app: &Arc<App>, port: u16, gen: u64, timeout: Duratio
 }
 
 async fn stop_current(app: &Arc<App>, handle: Option<&AppHandle>, reason: &str, notify: bool) -> bool {
+    stop_current_choice(app, handle, reason, notify, None).await
+}
+
+async fn stop_current_choice(app: &Arc<App>, handle: Option<&AppHandle>, reason: &str, notify: bool, task_choice: Option<bool>) -> bool {
     app.live.speech.stop_and_wait(Duration::from_millis(900)).await;
     flush_reply(app).await;
     app.live.gen.fetch_add(1, Ordering::SeqCst);
-    stop_owned_session_engine(app, handle, reason, notify).await
+    stop_owned_session_engine(app, handle, reason, notify, task_choice).await
 }
 
-async fn stop_owned_session_engine(app: &Arc<App>, handle: Option<&AppHandle>, reason: &str, notify: bool) -> bool {
+async fn stop_owned_session_engine(app: &Arc<App>, handle: Option<&AppHandle>, reason: &str, notify: bool, task_choice: Option<bool>) -> bool {
     app.live.renewing.store(false, Ordering::SeqCst);
     app.live.barge_suppress.store(false, Ordering::SeqCst);
     app.live.speech.stop();
@@ -330,7 +338,18 @@ async fn stop_owned_session_engine(app: &Arc<App>, handle: Option<&AppHandle>, r
     let mut engine_slot = app.live.engine.lock().await;
     let had_engine = engine_slot.is_some();
     if let Some(h) = handle {
-        cancel_call_work(app, h, reason);
+        match task_choice {
+            Some(keep) => {
+                agent::on_call_end_choice(app, h, keep);
+                if keep {
+                    websearch::keep_running(app);
+                } else {
+                    websearch::cancel_running(app, Some(h));
+                }
+                let _ = tools::expire_confirmations(app, h, reason);
+            }
+            None => cancel_call_work(app, h, reason),
+        }
         if notify {
             // Emit as soon as the session is stopped; the page closes microphone/camera/screen now,
             // before waiting for the two child processes to exit.
@@ -679,13 +698,35 @@ pub async fn renew_after_context_full(app: &Arc<App>, handle: &AppHandle, gen: u
 /// new start, a terminal backend session.closed / WebSocket disconnect, engine exit, failed renewal):
 /// withdraws pending agent cards and cancels active work_task runs/processes, then expires every
 /// Live confirmation card. Never answers a pending approval as allowed.
+/// Adds one user line to the running task: a Pi/ACP task in the agent hub, or a running web_search task.
+/// `task_id` selects a specific card; without it the current task (hub run first, else latest web search) gets it.
+pub async fn add_task_line(app: &Arc<App>, handle: Option<&AppHandle>, task_id: Option<&str>, line: &str) -> Result<Value, String> {
+    let line = agent::report::normalize_task(line).map_err(|e| e.to_string())?;
+    let hub_match = match task_id {
+        Some(id) => app.live.agent.runs().into_iter().any(|r| r.active() && r.id == id),
+        None => app.live.agent.active_run().is_some(),
+    };
+    if hub_match {
+        return app.live.agent.add_line(task_id, &line);
+    }
+    websearch::add_line(app, handle, task_id, &line).await
+}
+
 pub(super) fn cancel_call_work(app: &Arc<App>, handle: &AppHandle, reason: &str) {
     agent::on_call_end(app, handle);
+    websearch::cancel_running(app, Some(handle));
     let _ = tools::expire_confirmations(app, handle, reason);
 }
 
 pub async fn stop(app: &Arc<App>, handle: &AppHandle) -> Value {
     stop_current(app, Some(handle), "stopped", true).await;
+    status(app).await
+}
+
+/// Explicit End from the page: `keep_tasks = true` lets running tasks finish (engine held only while a
+/// Pi task still needs it), `false` (the default) stops every running task. Pending cards are always denied.
+pub async fn stop_with_choice(app: &Arc<App>, handle: &AppHandle, keep_tasks: bool) -> Value {
+    stop_current_choice(app, Some(handle), "stopped", true, Some(keep_tasks)).await;
     status(app).await
 }
 
@@ -851,7 +892,7 @@ pub async fn start_with_options(
     let gen = app.live.gen.fetch_add(1, Ordering::SeqCst) + 1;
     app.live.barge_suppress.store(false, Ordering::SeqCst);
     flush_reply(app).await;
-    stop_owned_session_engine(app, Some(handle), "session_replaced", false).await;
+    stop_owned_session_engine(app, Some(handle), "session_replaced", false, None).await;
     if app.live.gen.load(Ordering::SeqCst) != gen {
         return Err(coded("live_start_cancelled", ""));
     }
