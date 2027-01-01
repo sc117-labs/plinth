@@ -12,7 +12,7 @@ import { syncAgentCards, runHtml, elapsedText, paintAgentSettings, stateText, ac
 import { settingsBody, statusHtml, inUseHtml, setTier, getTier, contextWarnKey, advancedBody } from '../live/settings.js';
 import { setupView, setupPanelHtml, setupPiNoteHtml } from '../live/setup.js';
 import { orbModuleHtml, orbStateFor, applyOrbModule } from '../live/orb.js';
-import { audioButtonHtml, audioPanelHtml, paintAudioPanel, setAudioLevel } from '../live/audiopanel.js';
+import { audioButtonHtml, audioPanelHtml, paintAudioPanel, setAudioLevel, fitAudioPanel } from '../live/audiopanel.js';
 import { createMicProbe } from '../live/audio.js';
 import { infoButton, toggleInfo, watchInfos } from '../live/info.js';
 import { voiceSectionHtml, voiceReady } from '../live/voices.js';
@@ -1708,6 +1708,8 @@ export async function render() {
   };
   document.addEventListener('click', onDocClick);
   document.addEventListener('keydown', onDocKey, true);
+  const onResize = () => { if (view?.audioOpen) fitAudioPanel(el()); };
+  globalThis.addEventListener?.('resize', onResize);
   view.off = session.subscribe((what, detail) => {
     refresh(el());
     // A card that ran out is said once; the other endings are visible on screen.
@@ -1725,5 +1727,6 @@ export async function render() {
     offInfos();
     document.removeEventListener('click', onDocClick);
     document.removeEventListener('keydown', onDocKey, true);
+    globalThis.removeEventListener?.('resize', onResize);
   };
 }

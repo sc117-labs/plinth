@@ -20,19 +20,21 @@ export function audioPanelHtml() {
       <h2 class="t-item" id="live-audio-title">${esc(t('live.audio_title'))}</h2>
       <button type="button" class="icon-btn" data-action="live-audio-close" aria-label="${ta('common.close')}" title="${ta('common.close')}">${ico('close', true)}</button>
     </div>
-    <div class="live-audio-section">
-      <label for="live-audio-mic">${esc(t('live.audio_mic'))}</label>
-      <select class="input" id="live-audio-mic" aria-label="${ta('live.audio_mic')}"></select>
-      <div class="live-level" id="live-audio-level" role="meter" aria-label="${ta('live.audio_level')}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i></i></div>
-      <p class="live-audio-note" id="live-audio-mic-note" role="status" hidden></p>
+    <div class="live-audio-body">
+      <div class="live-audio-section">
+        <label for="live-audio-mic">${esc(t('live.audio_mic'))}</label>
+        <select class="input" id="live-audio-mic" aria-label="${ta('live.audio_mic')}"></select>
+        <div class="live-level" id="live-audio-level" role="meter" aria-label="${ta('live.audio_level')}" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><i></i></div>
+        <p class="live-audio-note" id="live-audio-mic-note" role="status" hidden></p>
+      </div>
+      <div class="live-audio-section">
+        <label for="live-audio-speaker">${esc(t('live.audio_speaker'))}</label>
+        <select class="input" id="live-audio-speaker" aria-label="${ta('live.audio_speaker')}"></select>
+        <p class="live-audio-output-follow" id="live-audio-output-follow" hidden>${esc(t('live.audio_output_system'))}</p>
+        <p class="live-audio-note" id="live-audio-speaker-note" role="status" hidden></p>
+      </div>
+      <p class="live-audio-echo" id="live-audio-echo" role="status" hidden></p>
     </div>
-    <div class="live-audio-section">
-      <label for="live-audio-speaker">${esc(t('live.audio_speaker'))}</label>
-      <select class="input" id="live-audio-speaker" aria-label="${ta('live.audio_speaker')}"></select>
-      <p class="live-audio-output-follow" id="live-audio-output-follow" hidden>${esc(t('live.audio_output_system'))}</p>
-      <p class="live-audio-note" id="live-audio-speaker-note" role="status" hidden></p>
-    </div>
-    <p class="live-audio-echo" id="live-audio-echo" role="status" hidden></p>
   </div>`;
 }
 
@@ -139,6 +141,27 @@ export function paintAudioPanel(root, call) {
     const text = missingText();
     if (spkNote.textContent !== text) spkNote.textContent = text;
   }
+  fitAudioPanel(root);
+}
+
+/** Keeps the open panel inside the visible Live card: cap its height above the dock so the header
+ *  and close button always stay on screen and only the body scrolls on short windows. */
+export function fitAudioPanel(root) {
+  const panel = root?.querySelector('#live-audio-panel');
+  if (!panel || panel.hidden) return;
+  const room = panel.closest?.('.live-room');
+  const dock = panel.closest?.('.live-dock');
+  if (!room || !dock) return;
+  const roomRect = room.getBoundingClientRect();
+  const dockRect = dock.getBoundingClientRect();
+  if (!(dockRect.top > roomRect.top)) return;
+  const panelRect = panel.getBoundingClientRect();
+  const border = parseFloat(getComputedStyle(room).borderTopWidth) || 0;
+  const inset = 8;
+  const available = Math.floor(panelRect.bottom - (roomRect.top + border) - inset);
+  const rem = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+  const cap = Math.floor(22 * rem);
+  panel.style.maxHeight = `${Math.max(0, Math.min(cap, available))}px`;
 }
 
 /** Sets the level bar width from an RMS reading (scaled like the orb, muted shows zero). */

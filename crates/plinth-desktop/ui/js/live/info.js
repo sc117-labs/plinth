@@ -23,11 +23,45 @@ function infoId(label, points) {
 export function infoButton(points, label = 'live.info', key = '') {
   const shown = points.filter((p) => p && p.text);
   const id = infoId(key ? `${label}|${key}` : label, shown);
-  const rows = shown.map((p) => `<li>${ico(p.icon || 'info', true)}<span>${esc(p.text)}</span></li>`).join('');
+  const rows = shown.map((p) => `<span class="live-info-row">${ico(p.icon || 'info', true)}<span>${esc(p.text)}</span></span>`).join('');
   return `<span class="live-info">
     <button type="button" class="live-info-btn" data-action="live-info" aria-expanded="false" aria-controls="${id}" aria-label="${ta(label)}" title="${ta(label)}">${ico('info', true)}</button>
-    <ul class="live-info-card" id="${id}" role="group" hidden>${rows}</ul>
+    <span class="live-info-card" id="${id}" role="group" hidden>${rows}</span>
   </span>`;
+}
+
+/** Keeps an open info card inside the visible scroll area: flip above the button when there is
+ *  more room there, and cap its height so a long list scrolls instead of being cut off. */
+function placeInfoCard(card, btn) {
+  if (!card || !btn || card.hidden) return;
+  card.style.maxHeight = '';
+  delete card.dataset.placement;
+  const btnRect = btn.getBoundingClientRect();
+  let top = 4;
+  let bottom = innerHeight - 4;
+  for (let p = card.parentElement; p && p !== document.body; p = p.parentElement) {
+    const s = getComputedStyle(p);
+    if (/(auto|scroll|hidden|clip)/.test(`${s.overflowY} ${s.overflowX}`)) {
+      const r = p.getBoundingClientRect();
+      top = Math.max(top, r.top + 4);
+      bottom = Math.min(bottom, r.bottom - 4);
+      if (p.matches?.('dialog.live-sheet')) {
+        const head = p.querySelector('.live-sheet-head')?.getBoundingClientRect();
+        if (head) top = Math.max(top, head.bottom + 4);
+      }
+      break;
+    }
+  }
+  const gap = 4;
+  const below = Math.max(0, bottom - (btnRect.bottom + gap));
+  const above = Math.max(0, btnRect.top - gap - top);
+  const rem = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+  const cap = Math.floor(20 * rem);
+  const want = Math.min(card.scrollHeight || cap, cap);
+  const up = below < want && above > below;
+  const avail = Math.max(0, Math.min(cap, up ? above : below));
+  card.dataset.placement = up ? 'up' : 'down';
+  card.style.maxHeight = `${Math.floor(avail)}px`;
 }
 
 /** Opens or closes the card of this button; every other card closes. */
@@ -38,6 +72,7 @@ export function toggleInfo(btn) {
   closeInfos(btn.closest('[data-view=live]') || document, open ? card : null);
   card.hidden = !open;
   btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+  if (open) placeInfoCard(card, btn);
 }
 
 export function closeInfos(root = document, except = null) {
@@ -59,10 +94,19 @@ export function watchInfos(root) {
     e.stopPropagation();
     closeInfos(root);
   };
+  const replace = (e) => {
+    if (e?.target?.closest?.('.live-info-card')) return;
+    const open = [...root.querySelectorAll('.live-info-card')].find((c) => !c.hidden);
+    if (open) placeInfoCard(open, open.closest('.live-info')?.querySelector('.live-info-btn'));
+  };
   document.addEventListener('click', onClick);
   document.addEventListener('keydown', onKey, true);
+  globalThis.addEventListener?.('resize', replace);
+  document.addEventListener('scroll', replace, true);
   return () => {
     document.removeEventListener('click', onClick);
     document.removeEventListener('keydown', onKey, true);
+    globalThis.removeEventListener?.('resize', replace);
+    document.removeEventListener('scroll', replace, true);
   };
 }

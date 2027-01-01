@@ -260,6 +260,134 @@ function assertSameDockCircle(audio, neighbour, label) {
   }
 }
 
+async function panelGeometry(page) {
+  return page.evaluate(() => {
+    const panel = document.querySelector('#live-audio-panel');
+    const room = document.querySelector('.live-room');
+    const head = panel?.querySelector('.live-audio-head');
+    const title = panel?.querySelector('#live-audio-title');
+    const close = panel?.querySelector('[data-action="live-audio-close"]');
+    const body = panel?.querySelector('.live-audio-body');
+    if (!panel || !room || !head || !title || !close || !body) return null;
+    const pr = panel.getBoundingClientRect();
+    const rr = room.getBoundingClientRect();
+    const hr = head.getBoundingClientRect();
+    const tr = title.getBoundingClientRect();
+    const cr = close.getBoundingClientRect();
+    const hit = document.elementFromPoint(cr.left + cr.width / 2, cr.top + cr.height / 2);
+    return {
+      shown: !panel.hidden,
+      panel: { top: pr.top, bottom: pr.bottom, left: pr.left, right: pr.right, width: pr.width, height: pr.height },
+      room: { top: rr.top, bottom: rr.bottom, left: rr.left, right: rr.right },
+      head: { top: hr.top, bottom: hr.bottom, height: hr.height },
+      title: { text: title.textContent.trim(), top: tr.top, bottom: tr.bottom, width: tr.width, height: tr.height },
+      close: { top: cr.top, bottom: cr.bottom, left: cr.left, right: cr.right },
+      closeHit: hit?.closest?.('[data-action="live-audio-close"]') === close,
+      panelOverflowY: getComputedStyle(panel).overflowY,
+      bodyOverflowY: getComputedStyle(body).overflowY,
+      bodyClient: body.clientHeight,
+      bodyScroll: body.scrollHeight,
+      panelClient: panel.clientHeight,
+      panelScroll: panel.scrollHeight,
+      maxHeight: getComputedStyle(panel).maxHeight,
+    };
+  });
+}
+
+function assertPanelFits(fit, label) {
+  assert.ok(fit, `${label}: audio panel exists`);
+  assert.equal(fit.shown, true, `${label}: panel visible`);
+  assert.ok(fit.panel.top >= fit.room.top - 1 && fit.panel.bottom <= fit.room.bottom + 1 && fit.panel.left >= fit.room.left - 1 && fit.panel.right <= fit.room.right + 1, `${label}: panel fits inside the visible Live card: ${JSON.stringify({ panel: fit.panel, room: fit.room })}`);
+  assert.ok(fit.head.height > 0 && fit.head.top >= fit.panel.top - 1 && fit.head.bottom <= fit.panel.bottom + 1, `${label}: header stays inside the panel: ${JSON.stringify(fit.head)}`);
+  assert.ok(fit.title.width > 0 && fit.title.height > 0 && fit.title.text.length > 0, `${label}: panel title is readable: ${JSON.stringify(fit.title)}`);
+  assert.ok(fit.close.top >= fit.panel.top - 1 && fit.close.bottom <= fit.panel.bottom + 1 && fit.close.left >= fit.panel.left - 1 && fit.close.right <= fit.panel.right + 1, `${label}: close control stays inside the panel: ${JSON.stringify(fit.close)}`);
+  assert.equal(fit.closeHit, true, `${label}: close control is clickable`);
+  assert.equal(fit.panelOverflowY, 'hidden', `${label}: panel itself does not scroll`);
+  assert.equal(fit.bodyOverflowY, 'auto', `${label}: panel body scrolls`);
+  assert.ok(fit.panelScroll <= fit.panelClient + 1, `${label}: panel scroll height equals its capped height`);
+}
+
+async function assertPanelScrolls(page, label) {
+  const res = await page.evaluate(() => {
+    const panel = document.querySelector('#live-audio-panel');
+    const head = panel.querySelector('.live-audio-head');
+    const close = panel.querySelector('[data-action="live-audio-close"]');
+    const body = panel.querySelector('.live-audio-body');
+    const headBefore = head.getBoundingClientRect().top;
+    const closeBefore = close.getBoundingClientRect();
+    const before = body.scrollTop;
+    body.scrollTop = body.scrollHeight;
+    const after = body.scrollTop;
+    const headAfter = head.getBoundingClientRect().top;
+    const closeAfter = close.getBoundingClientRect();
+    const hit = document.elementFromPoint(closeAfter.left + closeAfter.width / 2, closeAfter.top + closeAfter.height / 2);
+    return {
+      scrollable: body.scrollHeight > body.clientHeight + 1,
+      before,
+      after,
+      headFixed: Math.abs(headAfter - headBefore) < 0.5,
+      closeFixed: Math.abs(closeAfter.top - closeBefore.top) < 0.5,
+      closeHit: hit?.closest?.('[data-action="live-audio-close"]') === close,
+    };
+  });
+  assert.equal(res.scrollable, true, `${label}: body overflows at 720x400: ${JSON.stringify(res)}`);
+  assert.ok(res.after > res.before, `${label}: body scrolls: ${JSON.stringify(res)}`);
+  assert.equal(res.headFixed, true, `${label}: header stays fixed while the body scrolls`);
+  assert.equal(res.closeFixed, true, `${label}: close control stays fixed while the body scrolls`);
+  assert.equal(res.closeHit, true, `${label}: close control stays clickable while the body scrolls`);
+}
+
+async function focusByKeyboard(page, selector) {
+  await page.evaluate((sel) => {
+    const el = document.querySelector(sel);
+    const prev = el?.id === 'live-audio-speaker'
+      ? document.querySelector('#live-audio-mic')
+      : document.querySelector('#live-audio-panel [data-action="live-audio-close"]');
+    prev?.focus();
+  }, selector);
+  await page.keyboard.press('Tab');
+  await page.waitForFunction((sel) => {
+    const el = document.querySelector(sel);
+    if (!el || document.activeElement !== el || !el.matches(':focus-visible')) return false;
+    const anims = el.getAnimations?.() || [];
+    return anims.every((a) => a.playState === 'finished') && parseFloat(getComputedStyle(el).outlineOffset) < 0;
+  }, selector, { timeout: 2000 });
+}
+
+async function assertPanelFocusRings(page, label) {
+  for (const selector of ['#live-audio-mic', '#live-audio-speaker']) {
+    await focusByKeyboard(page, selector);
+    const info = await page.evaluate((sel) => {
+      const el = document.querySelector(sel);
+      const body = el.closest('.live-audio-body');
+      const s = getComputedStyle(el);
+      const r = el.getBoundingClientRect();
+      const br = body.getBoundingClientRect();
+      const width = parseFloat(s.outlineWidth) || 0;
+      const offset = parseFloat(s.outlineOffset) || 0;
+      return {
+        id: el.id,
+        focusVisible: el.matches(':focus-visible'),
+        style: s.outlineStyle,
+        color: s.outlineColor,
+        borderColor: s.borderTopColor,
+        width,
+        offset,
+        ringInsideControl: offset < 0 && offset + width <= 0,
+        rect: { left: r.left, right: r.right, top: r.top, bottom: r.bottom },
+        body: { left: br.left, right: br.right, top: br.top, bottom: br.bottom },
+      };
+    }, selector);
+    assert.equal(info.focusVisible, true, `${label}: ${selector} is keyboard focused`);
+    assert.equal(info.style, 'solid', `${label}: ${selector} has a solid focus ring`);
+    assert.ok(info.width > 0 && info.ringInsideControl, `${label}: ${selector} ring is drawn inset so the scroll container cannot clip it: ${JSON.stringify(info)}`);
+    assert.equal(info.color, info.borderColor, `${label}: ${selector} focus ring uses the ink color on pebble: ${JSON.stringify(info)}`);
+    assert.ok(info.rect.left >= info.body.left - 0.5 && info.rect.right <= info.body.right + 0.5 && info.rect.top >= info.body.top - 0.5 && info.rect.bottom <= info.body.bottom + 0.5, `${label}: ${selector} sits inside the scroll body: ${JSON.stringify(info)}`);
+  }
+  await focusByKeyboard(page, '#live-audio-mic');
+  await page.evaluate(() => { const body = document.querySelector('#live-audio-panel .live-audio-body'); if (body) body.scrollTop = 0; });
+}
+
 /* 1. idle: one framed button in the dock, panel opens with devices and a live meter */
 {
   const u = await open('en', 'light', [1280, 800]);
@@ -366,7 +494,11 @@ function assertSameDockCircle(audio, neighbour, label) {
   assertSameDockCircle(await dockMetrics(u.page, '#live-audio-btn'), await dockMetrics(u.page, '#live-cam-btn'), 'idle narrow');
   const box = await u.page.locator('#live-audio-panel').boundingBox();
   assert.ok(box && box.x >= 0 && box.y >= 0 && box.x + box.width <= 720 && box.y + box.height <= 400, `panel inside narrow window: ${JSON.stringify(box)}`);
+  await assertPanelFocusRings(u.page, 'idle narrow en');
+  const fit = await panelGeometry(u.page);
+  assertPanelFits(fit, 'idle narrow en');
   await shot(u, '05-idle-panel-narrow-en-light');
+  await assertPanelScrolls(u.page, 'idle narrow en');
   await u.page.keyboard.press('Escape');
   const noScroll = await u.page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1);
   assert.equal(noScroll, true, 'no horizontal overflow');
@@ -622,7 +754,173 @@ function assertSameDockCircle(audio, neighbour, label) {
   await u.page.click('#live-start-btn');
   await u.page.waitForFunction(() => document.querySelector('#live-stage')?.dataset.active === 'true');
   await openPanel(u);
+  await u.page.selectOption('#live-audio-mic', 'mic-a');
+  await u.page.selectOption('#live-audio-speaker', 'spk-a');
+  await u.page.waitForSelector('#live-audio-echo:not([hidden])');
+  await assertPanelFocusRings(u.page, 'in-call narrow en');
+  const fit = await panelGeometry(u.page);
+  assertPanelFits(fit, 'in-call narrow en');
   await shot(u, '11-incall-panel-narrow-en-light');
+  await assertPanelScrolls(u.page, 'in-call narrow en');
+  u.done();
+  await u.browser.close();
+}
+
+/* 4b. narrow zh dark idle and in-call: header + close visible and clickable, body scrolls */
+{
+  const u = await open('zh-CN', 'dark', [720, 400]);
+  await openPanel(u);
+  await u.page.selectOption('#live-audio-mic', 'mic-a');
+  await u.page.selectOption('#live-audio-speaker', 'spk-a');
+  await u.page.waitForSelector('#live-audio-echo:not([hidden])');
+  await assertPanelFocusRings(u.page, 'idle narrow zh');
+  const fit = await panelGeometry(u.page);
+  assertPanelFits(fit, 'idle narrow zh');
+  await shot(u, '13-idle-panel-narrow-zh-dark');
+  await assertPanelScrolls(u.page, 'idle narrow zh');
+  await u.page.locator('#live-audio-panel [data-action="live-audio-close"]').click();
+  await u.page.waitForFunction(() => document.querySelector('#live-audio-panel')?.hidden === true);
+  await u.page.click('#live-start-btn');
+  await u.page.waitForFunction(() => document.querySelector('#live-stage')?.dataset.active === 'true');
+  await openPanel(u);
+  await u.page.selectOption('#live-audio-mic', 'mic-a');
+  await u.page.selectOption('#live-audio-speaker', 'spk-a');
+  await u.page.waitForSelector('#live-audio-echo:not([hidden])');
+  await assertPanelFocusRings(u.page, 'in-call narrow zh');
+  const callFit = await panelGeometry(u.page);
+  assertPanelFits(callFit, 'in-call narrow zh');
+  await shot(u, '14-incall-panel-narrow-zh-dark');
+  await assertPanelScrolls(u.page, 'in-call narrow zh');
+  u.done();
+  await u.browser.close();
+}
+
+/* 4c. resizing down to 720x400 while the panel is open refits it inside the card */
+{
+  const u = await open('en', 'light', [1280, 800]);
+  await openPanel(u);
+  await u.page.setViewportSize({ width: 720, height: 400 });
+  await u.page.waitForTimeout(180);
+  await assertPanelFocusRings(u.page, 'resized idle to 720x400');
+  const fit = await panelGeometry(u.page);
+  assertPanelFits(fit, 'resized idle to 720x400');
+  await assertPanelScrolls(u.page, 'resized idle to 720x400');
+  await u.page.setViewportSize({ width: 1280, height: 800 });
+  await u.page.waitForTimeout(180);
+  const back = await panelGeometry(u.page);
+  assertPanelFits(back, 'resized idle back to 1280x800');
+  assert.ok(back.panel.height <= 352 + 1, `desktop cap restored: ${JSON.stringify(back.panel)}`);
+  u.done();
+  await u.browser.close();
+}
+
+/* 5. other Live popovers and sheets at 720x400 stay usable */
+{
+  const u = await open('en', 'light', [720, 400]);
+  await u.page.click('[data-action="live-open-settings"]');
+  await u.page.waitForSelector('#dlg-live-settings[open]');
+  await u.page.waitForTimeout(150);
+  const sheet = await u.page.evaluate(() => {
+    const d = document.querySelector('#dlg-live-settings');
+    const head = d.querySelector('.live-sheet-head');
+    const close = d.querySelector('[data-action="dlg-close"]');
+    const dr = d.getBoundingClientRect();
+    const hr = head.getBoundingClientRect();
+    const cr = close.getBoundingClientRect();
+    const hit = document.elementFromPoint(cr.left + cr.width / 2, cr.top + cr.height / 2);
+    return {
+      dialog: { top: dr.top, bottom: dr.bottom, left: dr.left, right: dr.right },
+      head: { top: hr.top, bottom: hr.bottom },
+      close: { top: cr.top, bottom: cr.bottom, left: cr.left, right: cr.right },
+      hit: hit?.closest?.('[data-action="dlg-close"]') === close,
+      scrollable: d.scrollHeight > d.clientHeight + 1,
+    };
+  });
+  assert.ok(sheet.dialog.top >= -1 && sheet.dialog.bottom <= 401 && sheet.dialog.left >= -1 && sheet.dialog.right <= 721, `settings sheet inside 720x400: ${JSON.stringify(sheet.dialog)}`);
+  assert.ok(sheet.head.top >= -1 && sheet.close.top >= 0 && sheet.close.bottom <= 400 && sheet.hit, `settings sheet header/close visible and clickable: ${JSON.stringify(sheet)}`);
+  assert.equal(sheet.scrollable, true, 'settings sheet scrolls on a short window');
+  await u.page.evaluate(() => { const d = document.querySelector('#dlg-live-settings'); d.scrollTop = Math.min(d.scrollHeight, 240); });
+  await u.page.waitForTimeout(80);
+  const scrolled = await u.page.evaluate(() => {
+    const d = document.querySelector('#dlg-live-settings');
+    const close = d.querySelector('[data-action="dlg-close"]');
+    const cr = close.getBoundingClientRect();
+    const hit = document.elementFromPoint(cr.left + cr.width / 2, cr.top + cr.height / 2);
+    return { top: d.scrollTop, closeTop: cr.top, closeBottom: cr.bottom, hit: hit?.closest?.('[data-action="dlg-close"]') === close };
+  });
+  assert.ok(scrolled.top > 0 && scrolled.closeTop >= 0 && scrolled.closeBottom <= 400 && scrolled.hit, `settings sheet close stays pinned while scrolling: ${JSON.stringify(scrolled)}`);
+  // Info popover near the bottom of the sheet flips instead of opening below the viewport.
+  const infoTarget = await u.page.evaluate(() => {
+    const d = document.querySelector('#dlg-live-settings');
+    const btns = [...d.querySelectorAll('.live-info-btn')];
+    const idx = btns.findIndex((b) => b.getClientRects().length);
+    const b = btns[idx];
+    const br = b.getBoundingClientRect();
+    d.scrollTop += br.top - 290;
+    return { idx, label: b.getAttribute('aria-label') };
+  });
+  await u.page.locator('#dlg-live-settings .live-info-btn').nth(infoTarget.idx).click();
+  await u.page.waitForSelector('#dlg-live-settings .live-info-card:not([hidden])');
+  const info = await u.page.evaluate(() => {
+    const d = document.querySelector('#dlg-live-settings');
+    const head = d.querySelector('.live-sheet-head').getBoundingClientRect();
+    const card = [...d.querySelectorAll('.live-info-card')].find((c) => !c.hidden);
+    const r = card.getBoundingClientRect();
+    const hit = document.elementFromPoint(r.left + Math.min(20, r.width / 2), r.top + Math.min(20, r.height / 2));
+    return {
+      card: { top: r.top, bottom: r.bottom, left: r.left, right: r.right },
+      headBottom: head.bottom,
+      dialog: { top: d.getBoundingClientRect().top, bottom: d.getBoundingClientRect().bottom },
+      overflowY: getComputedStyle(card).overflowY,
+      hit: hit?.closest?.('.live-info-card') === card,
+      placement: card.dataset.placement,
+    };
+  });
+  assert.ok(info.card.top >= info.headBottom - 1 && info.card.bottom <= info.dialog.bottom + 1 && info.card.left >= 0 && info.card.right <= 720, `settings info popover stays inside the visible sheet: ${JSON.stringify(info)}`);
+  assert.equal(info.overflowY, 'auto', 'info popover scrolls when long');
+  assert.equal(info.hit, true, 'settings info popover is clickable');
+  await u.page.click('#dlg-live-settings [data-action="dlg-close"]');
+  await u.page.waitForFunction(() => !document.querySelector('#dlg-live-settings')?.open);
+  await u.page.click('[data-action="live-open-log"]');
+  await u.page.waitForSelector('#dlg-live-log[open]');
+  await u.page.waitForTimeout(120);
+  const log = await u.page.evaluate(() => {
+    const d = document.querySelector('#dlg-live-log');
+    const close = d.querySelector('[data-action="dlg-close"]');
+    const cr = close.getBoundingClientRect();
+    const hit = document.elementFromPoint(cr.left + cr.width / 2, cr.top + cr.height / 2);
+    const dr = d.getBoundingClientRect();
+    return { dialog: { top: dr.top, bottom: dr.bottom }, closeTop: cr.top, closeBottom: cr.bottom, hit: hit?.closest?.('[data-action="dlg-close"]') === close };
+  });
+  assert.ok(log.dialog.top >= -1 && log.dialog.bottom <= 401 && log.closeTop >= 0 && log.closeBottom <= 400 && log.hit, `log sheet header/close visible and clickable: ${JSON.stringify(log)}`);
+  await u.page.click('#dlg-live-log [data-action="dlg-close"]');
+  await u.page.waitForFunction(() => !document.querySelector('#dlg-live-log')?.open);
+  // A long deploy error info popover in the scrollable overlay caps its height instead of being cut off.
+  await u.page.evaluate(() => {
+    window.emitMock('live://event', { type: 'live.deploy.status', state: 'failed', model: { name: 'Test model' }, error: 'Error detail '.repeat(60) });
+  });
+  await u.page.waitForSelector('.live-deploy-card .live-info-btn');
+  await u.page.click('.live-deploy-card .live-info-btn');
+  await u.page.waitForSelector('.live-deploy-card .live-info-card:not([hidden])');
+  const deployInfo = await u.page.evaluate(() => {
+    const ov = document.querySelector('.live-overlay');
+    const card = document.querySelector('.live-deploy-card .live-info-card');
+    const r = card.getBoundingClientRect();
+    const o = ov.getBoundingClientRect();
+    const hit = document.elementFromPoint(r.left + Math.min(20, r.width / 2), r.top + Math.min(20, r.height / 2));
+    return {
+      card: { top: r.top, bottom: r.bottom, left: r.left, right: r.right },
+      overlay: { top: o.top, bottom: o.bottom, left: o.left, right: o.right },
+      overflowY: getComputedStyle(card).overflowY,
+      scrollable: card.scrollHeight > card.clientHeight + 1,
+      hit: hit?.closest?.('.live-info-card') === card,
+      placement: card.dataset.placement,
+    };
+  });
+  assert.ok(deployInfo.card.top >= deployInfo.overlay.top - 1 && deployInfo.card.bottom <= deployInfo.overlay.bottom + 1 && deployInfo.card.left >= deployInfo.overlay.left - 1 && deployInfo.card.right <= deployInfo.overlay.right + 1, `deploy error info popover stays inside the visible overlay: ${JSON.stringify(deployInfo)}`);
+  assert.equal(deployInfo.overflowY, 'auto', 'deploy error info popover scrolls');
+  assert.equal(deployInfo.hit, true, 'deploy error info popover is clickable');
+  await shot(u, '15-popover-sheet-narrow-en-light');
   u.done();
   await u.browser.close();
 }

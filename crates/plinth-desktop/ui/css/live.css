@@ -192,10 +192,14 @@
 .live-audio-mark { position: absolute; top: 3px; right: 3px; width: 9px; height: 9px; border-radius: var(--radius-full); border: var(--layout-hairline) solid var(--color-slab-top); background: var(--color-badge-sand); }
 .live-audio-mark[hidden] { display: none; }
 .live-audio-mark[data-echo="detected"] { background: var(--color-badge-rose); }
-.live-audio-pop { position: absolute; z-index: 8; left: 50%; bottom: calc(100% + var(--space-10)); transform: translateX(-50%); width: min(22rem, calc(100vw - 2rem)); max-height: min(22rem, 60vh); overflow-y: auto; display: grid; gap: var(--space-12); padding: var(--space-14); border-radius: var(--radius-day-box); border: var(--layout-outline-w) solid var(--color-ink); background: var(--color-pebble); color: var(--color-text); box-shadow: 0 6px 24px rgb(0 0 0 / 0.18); }
+.live-audio-pop { position: absolute; z-index: 8; left: 50%; bottom: calc(100% + var(--space-10)); transform: translateX(-50%); width: min(22rem, calc(100vw - 2rem)); max-height: min(22rem, 60vh); overflow: hidden; display: flex; flex-direction: column; gap: var(--space-12); padding: var(--space-14); border-radius: var(--radius-day-box); border: var(--layout-outline-w) solid var(--color-ink); background: var(--color-pebble); color: var(--color-text); box-shadow: 0 6px 24px rgb(0 0 0 / 0.18); }
 .live-audio-pop[hidden] { display: none; }
-.live-audio-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-8); }
+.live-audio-head { flex: none; display: flex; align-items: center; justify-content: space-between; gap: var(--space-8); }
 .live-audio-head h2 { margin: 0; color: var(--color-ink); }
+.live-audio-body { display: grid; gap: var(--space-12); min-height: 0; overflow-y: auto; }
+/* Scroll containers clip outer focus rings and the room's white ring is invisible on pebble in light; draw these rings inset in ink. */
+.live-audio-pop :focus-visible, .live-info-card :focus-visible { outline-color: var(--color-ink); }
+.live-audio-body :focus-visible, .live-info-card :focus-visible { outline-offset: calc((var(--layout-focus-w) + var(--layout-focus-offset)) * -1); }
 .live-audio-section { display: grid; gap: var(--space-8); min-width: 0; }
 .live-audio-section label { margin: 0; font: var(--type-meta); color: var(--color-text); }
 .live-audio-pop .input { min-width: 0; max-width: 100%; }
@@ -361,10 +365,11 @@ dialog.live-sheet { margin: 0 0 0 auto; height: 100vh; max-height: 100vh; width:
 .live-info { position: relative; display: inline-flex; align-items: center; flex: none; }
 .live-info-btn { display: inline-grid; place-items: center; width: var(--layout-control-h-sm); height: var(--layout-control-h-sm); padding: 0; border-radius: var(--radius-full); color: var(--color-ink); cursor: pointer; }
 .live-info-btn[aria-expanded="true"] { background: var(--color-ink); color: var(--color-pebble); border-color: var(--color-ink); }
-.live-info-card { position: absolute; z-index: 5; inset-block-start: calc(100% + var(--space-4)); inset-inline-end: 0; display: grid; gap: var(--space-8); width: max-content; max-width: min(20rem, 80vw); margin: 0; padding: var(--space-12) var(--space-14); list-style: none; border-radius: var(--radius-day-box); border: var(--layout-outline-w) solid var(--color-ink); background: var(--color-pebble); color: var(--color-text); font: var(--type-meta); box-shadow: 0 6px 24px rgb(0 0 0 / 0.18); }
+.live-info-card { position: absolute; z-index: 5; inset-block-start: calc(100% + var(--space-4)); inset-inline-end: 0; display: grid; gap: var(--space-8); width: max-content; max-width: min(20rem, 80vw); max-height: min(20rem, calc(100vh - 16px)); overflow-y: auto; margin: 0; padding: var(--space-12) var(--space-14); list-style: none; border-radius: var(--radius-day-box); border: var(--layout-outline-w) solid var(--color-ink); background: var(--color-pebble); color: var(--color-text); font: var(--type-meta); box-shadow: 0 6px 24px rgb(0 0 0 / 0.18); }
+.live-info-card[data-placement="up"] { inset-block-start: auto; inset-block-end: calc(100% + var(--space-4)); }
 .live-info-card[hidden] { display: none; }
-.live-info-card li { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: var(--space-8); align-items: start; overflow-wrap: anywhere; }
-.live-info-card li .icon { margin-top: 2px; }
+.live-info-card .live-info-row { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: var(--space-8); align-items: start; overflow-wrap: anywhere; }
+.live-info-card .live-info-row .icon { margin-top: 2px; }
 .live-confirm-card header .live-info, .live-agent-card header .live-info { margin-inline-start: auto; }
 
 /* Settings: status rows, folder fields, the Advanced switch. */
