@@ -2493,6 +2493,44 @@ pub(crate) fn config_json_with(pack: &Path, alias: &str, ctx: u32, port: u16, bu
     .expect("json")
 }
 
+/// Forked resident-expert controls for native Basalt packs. The upstream writer deliberately kept
+/// `resident-experts: false` + `mmap-experts: true` for every machine; on an 8 GB card with 32 GB of
+/// system RAM that leaves most experts on the SSD and makes verification windows miss their deadline.
+///
+/// These keys are written only when the person set the corresponding tuning field, so a launch
+/// without them stays byte-for-byte the upstream configuration.
+pub(crate) fn apply_resident_tuning(contents: &str, tuning: &Tuning) -> String {
+    let Ok(mut root) = serde_json::from_str::<Value>(contents) else {
+        return contents.to_string();
+    };
+    let Some(engine) = root.get_mut("engine").and_then(Value::as_object_mut) else {
+        return contents.to_string();
+    };
+    if let Some(on) = tuning.resident_experts {
+        if on {
+            // The resident copy replaces the plain file mapping. Leaving both would let the
+            // mapping switch win and silently disable the RAM tier.
+            engine.remove("mmap-experts");
+            engine.insert("resident-experts".into(), json!(true));
+        } else {
+            engine.insert("resident-experts".into(), json!(false));
+        }
+    }
+    if let Some(gib) = tuning.resident_budget_gib {
+        engine.insert("resident-budget-gib".into(), json!(gib));
+    }
+    if let Some(mib) = tuning.checkpoint_pool_mib {
+        engine.insert("checkpoint-pool-mib".into(), json!(mib));
+    }
+    if let Some(on) = tuning.fit_max_tokens {
+        engine.insert("fit-max-tokens".into(), json!(on));
+    }
+    if let Some(n) = tuning.spec {
+        engine.insert("spec".into(), json!(n));
+    }
+    serde_json::to_string_pretty(&root).unwrap_or_else(|_| contents.to_string())
+}
+
 /// What the generated config says about one instance's request slots (`max-running`, 1..64), in the engine's own words for
 /// this build: the person's own number when they set one, or the fact that nothing is written and the engine's own default
 /// decides. `parallel` is the v0.6.2 name of the same count, not a second setting and never the number of model instances.
@@ -3416,7 +3454,13 @@ impl EngineAdapter for BasaltAdapter {
         if !is_budget_refusal(failure) {
             return None;
         }
-        let spec = self.spec_with_budget(prepared, preset, hw, None);
+        // The retry drops the budget even when the person set one in the saved tuning: clear it on a
+        // retry-local copy so the second config omits `resident-budget-gib` while every other option
+        // and the saved profile stay unchanged. Config generation reads the tuning, so passing no
+        // budget to `config_json_with` alone would write the rejected value again.
+        let mut retry_prepared = prepared.clone();
+        retry_prepared.options.tuning.resident_budget_gib = None;
+        let spec = self.spec_with_budget(&retry_prepared, preset, hw, None);
         let max = engine_max_budget(failure).map(|m| format!(" (it allows at most {m:.1} GB right now)"));
         Some((spec, format!("Basalt refused to start over the resident RAM budget{}; Plinth started it again without one, so Basalt chooses how much of the model stays in RAM itself. The rest is read from disk, so answers can be slower.", max.unwrap_or_default())))
     }
@@ -3902,6 +3946,7 @@ impl BasaltAdapter {
                 prepared.build.build.engine, prepared.options.tuning.cache_type, &facts,);
             contents = write(decision.word.unwrap_or("fp16"));
         }
+        contents = apply_resident_tuning(&contents, &prepared.options.tuning);
         let mut args = vec!["serve".into(), "--config".into(), format!("{RUN_DIR}{sep}basalt_config.json")];
         // v0.8's official serve launcher accepts --python. Bind the actual launch (and its retry)
         // to the interpreter which passed uv.lock, rather than searching PATH a second time.
@@ -4214,6 +4259,33 @@ mod tests {
         assert_eq!(v["engine"]["mmap-experts"], true);
         assert_eq!(v["engine"]["resident-experts"], false);
         assert_eq!(v["server"]["port"], 4000);
+    }
+
+    #[test]
+    fn resident_tuning_reaches_the_generated_basalt_config() {
+        let base = config_json_for(Path::new(r"D:\p\m.basalt"), "alias", 2048, 4000, None, false, false, 0, false);
+        // No tuning: byte-for-byte the upstream writer, so old profiles are not changed.
+        assert_eq!(apply_resident_tuning(&base, &Tuning::default()), base);
+        let tuning = Tuning {
+            resident_experts: Some(true),
+            resident_budget_gib: Some(10),
+            checkpoint_pool_mib: Some(512),
+            fit_max_tokens: Some(true),
+            spec: Some(0),
+            ..Default::default()
+        };
+        let v: Value = serde_json::from_str(&apply_resident_tuning(&base, &tuning)).unwrap();
+        assert_eq!(v["engine"]["resident-experts"], true);
+        assert!(v["engine"].get("mmap-experts").is_none(), "the resident copy replaces the plain mapping");
+        assert_eq!(v["engine"]["resident-budget-gib"], 10);
+        assert_eq!(v["engine"]["checkpoint-pool-mib"], 512);
+        assert_eq!(v["engine"]["fit-max-tokens"], true);
+        assert_eq!(v["engine"]["spec"], 0);
+        // Explicitly turning the resident copy off keeps the upstream mmap configuration.
+        let off = Tuning { resident_experts: Some(false), ..Default::default() };
+        let v: Value = serde_json::from_str(&apply_resident_tuning(&base, &off)).unwrap();
+        assert_eq!(v["engine"]["resident-experts"], false);
+        assert_eq!(v["engine"]["mmap-experts"], true);
     }
 
     #[test]
@@ -4595,6 +4667,66 @@ Connection: close
         assert!(why.contains("1.3 GB") && why.contains("without one"), "{why}");
         assert!(!is_budget_refusal("crashed: out of memory"));
         assert!(a.retry_launch(&prepared, &preset, &hw, "crashed").is_none());
+    }
+
+    #[test]
+    fn a_retried_launch_drops_an_explicit_resident_budget_and_keeps_every_other_option() {
+        let t = tempfile::tempdir().unwrap();
+        let a = BasaltAdapter::new(Library::new(t.path()));
+        let build = InstalledBuild {
+            build: BuildRef { engine: EngineId::Basalt, version: VERSION.into(), backend: Backend::Cuda13 },
+            root: t.path().into(),
+            bin_dir: t.path().into(),
+            server_exe: t.path().join("basalt.exe"),
+            mode: InstallMode::Hardlinked,
+            commit: None,
+            components: Default::default(),
+        };
+        let model = ModelFiles { name: "m".into(), shards: vec![PathBuf::from("m.gguf")], total_bytes: 1, facts: Default::default(), companions: vec![] };
+        let tuning = Tuning {
+            resident_experts: Some(true),
+            resident_budget_gib: Some(10),
+            checkpoint_pool_mib: Some(512),
+            fit_max_tokens: Some(true),
+            spec: Some(0),
+            parallel: Some(2),
+            ..Default::default()
+        };
+        let prepared = Prepared {
+            engine: EngineId::Basalt,
+            model,
+            options: LaunchOptions { tuning, ..Default::default() },
+            build,
+            port: 4001,
+            fingerprint: "f".into(),
+            artifacts: BTreeMap::from([("pack".to_string(), PathBuf::from(r"D:\p\m.basalt"))]),
+        };
+        let preset = a.presets().remove(0);
+        let hw = HardwareFacts { ram_free_bytes: Some(14 * GIB), ..Default::default() };
+        let saved = serde_json::to_string(&prepared.options).unwrap();
+        let first = a.launch_spec(&prepared, &preset, &hw);
+        let first_json: Value = serde_json::from_str(&first.files[0].contents).unwrap();
+        assert_eq!(first_json["engine"]["resident-budget-gib"], 10);
+        assert_eq!(first_json["engine"]["resident-experts"], true);
+        assert_eq!(first_json["engine"]["checkpoint-pool-mib"], 512);
+        assert_eq!(first_json["engine"]["fit-max-tokens"], true);
+        assert_eq!(first_json["engine"]["spec"], 0);
+        let refused = "error: --resident-budget-gib 10 too high: 9.0 GiB free, 7.6 GiB reserve, file cache and the driver's page tracking; max 1.3";
+        let (second, why) = a.retry_launch(&prepared, &preset, &hw, refused).unwrap();
+        let retry: Value = serde_json::from_str(&second.files[0].contents).unwrap();
+        assert!(retry["engine"].get("resident-budget-gib").is_none(), "the retry config still carries the rejected budget: {}", second.files[0].contents);
+        assert!(!second.files[0].contents.contains("resident-budget-gib"), "{}", second.files[0].contents);
+        assert_eq!(retry["engine"]["resident-experts"], true);
+        assert!(retry["engine"].get("mmap-experts").is_none(), "the resident copy still replaces the plain mapping");
+        assert_eq!(retry["engine"]["checkpoint-pool-mib"], 512);
+        assert_eq!(retry["engine"]["fit-max-tokens"], true);
+        assert_eq!(retry["engine"]["spec"], 0);
+        assert_eq!(retry["models"][0]["parallel"], 2);
+        assert!(why.contains("1.3 GB") && why.contains("without one"), "{why}");
+        // The saved profile and the original launch are unchanged by the retry.
+        assert_eq!(prepared.options.tuning.resident_budget_gib, Some(10));
+        assert_eq!(serde_json::to_string(&prepared.options).unwrap(), saved);
+        assert_eq!(a.launch_spec(&prepared, &preset, &hw).files[0].contents, first.files[0].contents);
     }
 
     #[test]

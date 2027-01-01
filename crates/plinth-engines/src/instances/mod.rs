@@ -360,9 +360,9 @@ pub struct LaunchParams {
     pub draft_unbound: bool,
     /// The tuning fields a saved profile carries that the fixed list above does not name
     /// (`parallel`, `ram_keep_gib`, `vram_reserve_mib`, `pool_workers`, `prefill`,
-    /// `conversation_cache_mib`, `projector_on_cpu`, `drafting`). Kept verbatim (object or
-    /// `null`) so a profile written by the profile editor round-trips; validated as a `Tuning`
-    /// whenever it is present.
+    /// `conversation_cache_mib`, `projector_on_cpu`, `drafting`, and the Basalt resident-expert
+    /// and launch-safety controls). Kept verbatim (object or `null`) so a profile written by the
+    /// profile editor round-trips; validated as a `Tuning` whenever it is present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tuning: Option<Value>,
 }
@@ -1055,6 +1055,67 @@ fn validate_model_ref(m: &ModelRef) -> std::result::Result<(), String> {
     Ok(())
 }
 
+/// Every key `launch.tuning` may carry: the fields of [`crate::types::Tuning`]. The test below
+/// fails when a Tuning field is missing here.
+const TUNING_KEYS: &[&str] = &[
+    "cache_type",
+    "resident_experts",
+    "resident_budget_gib",
+    "checkpoint_pool_mib",
+    "fit_max_tokens",
+    "spec",
+    "flash_attn",
+    "batch",
+    "threads",
+    "parallel",
+    "ram_keep_gib",
+    "vram_reserve_mib",
+    "pool_workers",
+    "prefill",
+    "conversation_cache_mib",
+    "mmap_experts",
+    "projector_on_cpu",
+    "vision_gpu",
+    "vision_max_tokens",
+    "drafting",
+    "devices",
+    "yarn_target",
+    "ninfer_kv_dtype",
+    "ninfer_kv_capacity",
+    "ninfer_host_kv_mib",
+    "ninfer_host_cache_mib",
+    "ninfer_kv_headroom_mib",
+    "ninfer_cuda_graphs",
+    "ninfer_cuda_graph_allowance_mib",
+    "ninfer_disk_kv_path",
+    "ninfer_disk_kv_gib",
+    "ninfer_disk_kv_restore",
+    "ninfer_kv_ring",
+    "ninfer_kv_ring_window",
+    "ninfer_kv_ring_retrieve",
+    "ninfer_default_max_tokens",
+    "ninfer_reasoning_effort",
+    "ninfer_thinking_budget",
+    "ninfer_temperature",
+    "ninfer_top_p",
+    "ninfer_top_k",
+    "ninfer_presence_penalty",
+    "ninfer_min_p",
+    "ninfer_greedy",
+    "ninfer_structured_output",
+    "ninfer_vision",
+    "ninfer_vision_residency",
+    "ninfer_vision_max_merged",
+    "ninfer_media_cache_mib",
+    "ninfer_context_cache_policy",
+    "ninfer_max_shared_prefixes",
+    "ninfer_derive_session_keys",
+    "ninfer_auto_long_anchors",
+    "ninfer_long_anchor_spacing",
+    "ninfer_draft_tokens",
+    "ninfer_mtp_attention_window",
+];
+
 fn validate_launch(l: &LaunchParams) -> std::result::Result<(), String> {
     if let Some(c) = l.context {
         if !(256..=4_194_304).contains(&c) {
@@ -1071,25 +1132,6 @@ fn validate_launch(l: &LaunchParams) -> std::result::Result<(), String> {
         .map_err(|e| format!("launch.devices {e}"))?;
     if let Some(t) = &l.tuning {
         if !t.is_null() {
-            const TUNING_KEYS: &[&str] = &[
-                "cache_type",
-                "flash_attn",
-                "batch",
-                "threads",
-                "parallel",
-                "ram_keep_gib",
-                "vram_reserve_mib",
-                "pool_workers",
-                "prefill",
-                "conversation_cache_mib",
-                "mmap_experts",
-                "projector_on_cpu",
-                "vision_gpu",
-                "vision_max_tokens",
-                "drafting",
-                "devices",
-                "yarn_target",
-            ];
             match t.as_object() {
                 Some(obj) => {
                     if let Some(bad) = obj.keys().find(|k| !TUNING_KEYS.contains(&k.as_str())) {
@@ -2257,6 +2299,136 @@ mod tests {
         let conflicts = id_conflicts(&list.instances);
         assert_eq!(conflicts.get("default-model").map(|v| v.len()), Some(2));
     }
+    /// Every field of `Tuning` set to a valid non-default value: a new field added to `Tuning`
+    /// makes this literal fail to compile until it is listed here, and the whitelist test below
+    /// then names it when `TUNING_KEYS` has not been extended.
+    fn full_tuning() -> crate::types::Tuning {
+        use crate::hardware::Devices;
+        use crate::types::{CacheType, ConversationCache, Drafting, Tuning};
+        Tuning {
+            cache_type: Some(CacheType::Q8_0),
+            resident_experts: Some(true),
+            resident_budget_gib: Some(10),
+            checkpoint_pool_mib: Some(512),
+            fit_max_tokens: Some(true),
+            spec: Some(0),
+            flash_attn: Some(true),
+            batch: Some(256),
+            threads: Some(4),
+            parallel: Some(2),
+            ram_keep_gib: Some(2),
+            vram_reserve_mib: Some(512),
+            pool_workers: Some(1),
+            prefill: Some(256),
+            conversation_cache_mib: Some(ConversationCache::Mib(2048)),
+            mmap_experts: Some(false),
+            projector_on_cpu: Some(true),
+            vision_gpu: Some(true),
+            vision_max_tokens: Some(300),
+            drafting: Some(Drafting::Auto),
+            devices: Some(Devices::Auto),
+            yarn_target: Some(524_288),
+            ninfer_kv_dtype: Some("k8v4".into()),
+            ninfer_kv_capacity: Some(ConversationCache::Mib(4096)),
+            ninfer_host_kv_mib: Some(1024),
+            ninfer_host_cache_mib: Some(1024),
+            ninfer_kv_headroom_mib: Some(512),
+            ninfer_cuda_graphs: Some(true),
+            ninfer_cuda_graph_allowance_mib: Some(512),
+            ninfer_disk_kv_path: Some("D:\\kv".into()),
+            ninfer_disk_kv_gib: Some(8),
+            ninfer_disk_kv_restore: Some(true),
+            ninfer_kv_ring: Some(true),
+            ninfer_kv_ring_window: Some(2048),
+            ninfer_kv_ring_retrieve: Some(512),
+            ninfer_default_max_tokens: Some(1024),
+            ninfer_reasoning_effort: Some("auto".into()),
+            ninfer_thinking_budget: Some(1024),
+            ninfer_temperature: Some("0.7".into()),
+            ninfer_top_p: Some("0.9".into()),
+            ninfer_top_k: Some(40),
+            ninfer_presence_penalty: Some("0.0".into()),
+            ninfer_min_p: Some("0.05".into()),
+            ninfer_greedy: Some(true),
+            ninfer_structured_output: Some(true),
+            ninfer_vision: Some(true),
+            ninfer_vision_residency: Some("resident".into()),
+            ninfer_vision_max_merged: Some(1024),
+            ninfer_media_cache_mib: Some(256),
+            ninfer_context_cache_policy: Some("default".into()),
+            ninfer_max_shared_prefixes: Some(7),
+            ninfer_derive_session_keys: Some(true),
+            ninfer_auto_long_anchors: Some(true),
+            ninfer_long_anchor_spacing: Some(128),
+            ninfer_draft_tokens: Some(4),
+            ninfer_mtp_attention_window: Some(1024),
+        }
+    }
+
+    #[test]
+    fn every_tuning_field_is_allowed_by_the_instance_record_whitelist() {
+        let tuning = full_tuning();
+        tuning.validate().expect("the all-fields fixture is valid");
+        let json = serde_json::to_value(&tuning).unwrap();
+        let keys = json.as_object().unwrap();
+        let missing: Vec<&str> = keys.keys().map(String::as_str).filter(|k| !TUNING_KEYS.contains(k)).collect();
+        assert!(missing.is_empty(), "Tuning fields missing from TUNING_KEYS: {missing:?}");
+        let stale: Vec<&str> = TUNING_KEYS.iter().copied().filter(|k| !keys.contains_key(*k)).collect();
+        assert!(stale.is_empty(), "TUNING_KEYS names no Tuning field: {stale:?}");
+        for (engine, alias) in [(EngineId::Basalt, "basalt-full"), (EngineId::BasaltAda, "basalt-ada-full")] {
+            let mut inst = sample(alias);
+            inst.engine = EngineRef::new(engine, "v0.7.1", Backend::Cuda13, None);
+            inst.launch = LaunchParams { tuning: Some(json.clone()), ..Default::default() };
+            inst.validate().unwrap_or_else(|e| panic!("{engine:?}: a record with every Tuning field must be valid: {e}"));
+            let opts = crate::manage::instance_options(&inst).unwrap();
+            assert_eq!(serde_json::to_value(&opts.tuning).unwrap(), json, "{engine:?}: instance options keep every Tuning field");
+        }
+    }
+
+    #[test]
+    fn resident_and_launch_safety_tuning_survive_the_instance_record_path_for_both_basalt_engines() {
+        for (engine, alias) in [(EngineId::Basalt, "basalt-resident"), (EngineId::BasaltAda, "basalt-ada-resident")] {
+            let (_d, s) = store();
+            let mut inst = sample(alias);
+            inst.engine = EngineRef::new(engine, "v0.7.1", Backend::Cuda13, None);
+            let tuning = serde_json::json!({
+                "resident_experts": true,
+                "resident_budget_gib": 10,
+                "checkpoint_pool_mib": 512,
+                "fit_max_tokens": true,
+                "spec": 0,
+            });
+            inst.launch.tuning = Some(tuning.clone());
+            s.put(&inst).unwrap_or_else(|e| panic!("{engine:?}: the record with the five controls must save: {e:?}"));
+            let got = s.get(alias).unwrap();
+            assert_eq!(got.launch.tuning.as_ref(), Some(&tuning));
+            let opts = crate::manage::instance_options(&got).unwrap();
+            let t = opts.tuning;
+            assert_eq!(
+                (t.resident_experts, t.resident_budget_gib, t.checkpoint_pool_mib, t.fit_max_tokens, t.spec),
+                (Some(true), Some(10), Some(512), Some(true), Some(0)),
+                "{engine:?}: all five controls reach the launch options"
+            );
+            // An explicit off/false is a real choice too, never read as an unknown field.
+            let off = serde_json::json!({
+                "resident_experts": false,
+                "resident_budget_gib": 1,
+                "checkpoint_pool_mib": 0,
+                "fit_max_tokens": false,
+                "spec": 1,
+            });
+            let mut off_inst = got;
+            off_inst.launch.tuning = Some(off);
+            off_inst.validate().unwrap_or_else(|e| panic!("{engine:?}: explicit off values must validate: {e}"));
+            let t = crate::manage::instance_options(&off_inst).unwrap().tuning;
+            assert_eq!(
+                (t.resident_experts, t.resident_budget_gib, t.checkpoint_pool_mib, t.fit_max_tokens, t.spec),
+                (Some(false), Some(1), Some(0), Some(false), Some(1)),
+                "{engine:?}: explicit off values survive"
+            );
+        }
+    }
+
     #[test]
     fn from_model_refuses_an_unknown_model_and_a_library_without_a_build() {
         let d = tempfile::tempdir().unwrap();

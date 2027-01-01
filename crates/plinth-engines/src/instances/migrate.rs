@@ -954,6 +954,17 @@ mod tests {
     }
 
     #[test]
+    fn params_keep_resident_and_launch_safety_tuning_for_both_basalt_engines() {
+        for engine in [EngineId::Basalt, EngineId::BasaltAda] {
+            round_trip_tuning(engine, "resident_experts", true.into());
+            round_trip_tuning(engine, "resident_budget_gib", 10.into());
+            round_trip_tuning(engine, "checkpoint_pool_mib", 512.into());
+            round_trip_tuning(engine, "fit_max_tokens", true.into());
+            round_trip_tuning(engine, "spec", 0.into());
+        }
+    }
+
+    #[test]
     fn params_invalid_tuning_never_creates_an_instance() {
         for (engine, tuning) in [
             (EngineId::LlamaCpp, serde_json::json!({"yarn_target": 255})),

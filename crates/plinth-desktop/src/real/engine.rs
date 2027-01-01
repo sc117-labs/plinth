@@ -405,6 +405,19 @@ fn tuning_from(preset: &Value) -> Tuning {
     t.pool_workers = zero("pool_workers");
     // the reader's per-picture image limit: 0 is the engine's own no-limit word there too, so only an absent box is Plinth's default
     t.vision_max_tokens = zero("vision_max_tokens");
+    // Basalt's resident-expert and launch-safety controls: on/off or nothing at all; their numbers keep 0 where 0 is a
+    // real choice (the checkpoint pool and the verify window)
+    let flag = |k: &str| match preset.get(k) {
+        Some(Value::Bool(b)) => Some(*b),
+        Some(Value::String(s)) if s == "on" => Some(true),
+        Some(Value::String(s)) if s == "off" => Some(false),
+        _ => None,
+    };
+    t.resident_experts = flag("resident_experts");
+    t.fit_max_tokens = flag("fit_max_tokens");
+    t.resident_budget_gib = n("resident_budget_gib");
+    t.checkpoint_pool_mib = zero("checkpoint_pool_mib");
+    t.spec = zero("spec");
     // the conversation cache: a number of MiB (0 is off), or `auto` for the engine to size it from the free RAM itself. The field
     // is a text box so `auto` can be shown as itself; a box holding a number still means that number. Empty is Plinth's default.
     t.conversation_cache_mib = match preset.get("conversation_cache_mib") {
@@ -2198,6 +2211,26 @@ mod tests {
         assert_eq!(preset_from(&json!({"devices": [0, 1]})).1.tuning.devices, Some(plinth_engines::Devices::Cards(vec![0, 1])));
         assert_eq!(preset_from(&json!({"devices": "0,1"})).1.tuning.devices, Some(plinth_engines::Devices::Cards(vec![0, 1])));
         assert_eq!(preset_from(&json!({"devices": "cpu"})).1.tuning.devices, Some(plinth_engines::Devices::Cpu));
+        // Basalt's resident-expert and launch-safety controls: on/off switches, and numbers where 0 is a real value for the
+        // checkpoint pool and verify window; empty controls stay absent, never zero
+        let (_, o) = preset_from(&json!({
+            "resident_experts": "on", "resident_budget_gib": 10, "checkpoint_pool_mib": 512,
+            "fit_max_tokens": "on", "spec": 0
+        }));
+        assert_eq!(
+            (o.tuning.resident_experts, o.tuning.resident_budget_gib, o.tuning.checkpoint_pool_mib, o.tuning.fit_max_tokens, o.tuning.spec),
+            (Some(true), Some(10), Some(512), Some(true), Some(0))
+        );
+        let (_, o) = preset_from(&json!({"resident_experts": false, "fit_max_tokens": "off", "checkpoint_pool_mib": 0}));
+        assert_eq!(
+            (o.tuning.resident_experts, o.tuning.fit_max_tokens, o.tuning.checkpoint_pool_mib),
+            (Some(false), Some(false), Some(0))
+        );
+        let (_, o) = preset_from(&json!({"resident_experts": "", "resident_budget_gib": "", "checkpoint_pool_mib": "", "fit_max_tokens": "", "spec": ""}));
+        assert_eq!(
+            (o.tuning.resident_experts, o.tuning.resident_budget_gib, o.tuning.checkpoint_pool_mib, o.tuning.fit_max_tokens, o.tuning.spec),
+            (None, None, None, None, None)
+        );
     }
 
     /// Issue #163: an explicit switch stops a live engine, starts on a free page, and is busy while another start or

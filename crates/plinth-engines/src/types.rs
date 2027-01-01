@@ -952,6 +952,25 @@ pub struct Tuning {
     /// [`crate::kvsupport`] from the build, the pack and the launch rather than from a version or a model name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_type: Option<CacheType>,
+    /// Basalt: keep experts that do not fit in VRAM in page-locked system RAM and exchange them with the
+    /// GPU cache (`resident-experts` in basalt_config.json). Unset keeps Plinth's historical mmap launch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resident_experts: Option<bool>,
+    /// Basalt: upper bound in GiB for the RAM-resident expert copy (`resident-budget-gib`). Unset lets
+    /// the engine size it; on a 32 GB Windows machine an explicit budget is the stable choice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resident_budget_gib: Option<u32>,
+    /// Basalt: page-locked MiB reserved for conversation checkpoints (`checkpoint-pool-mib`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint_pool_mib: Option<u32>,
+    /// Basalt: cap generated tokens to the room left in the context instead of answering 400
+    /// (`fit-max-tokens` in basalt_config.json).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fit_max_tokens: Option<bool>,
+    /// Basalt: speculative verification window (`spec`); `Some(0)` turns drafting and its verify
+    /// windows off, which is the stable setting when experts are computed by the CPU pool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spec: Option<u32>,
     /// Flash Attention on or off (llama.cpp `-fa`). Unset leaves it to llama.cpp (auto).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flash_attn: Option<bool>,
@@ -1164,6 +1183,11 @@ impl Tuning {
             }
         }
         keep(&mut self.cache_type, other.cache_type);
+        keep(&mut self.resident_experts, other.resident_experts);
+        keep(&mut self.resident_budget_gib, other.resident_budget_gib);
+        keep(&mut self.checkpoint_pool_mib, other.checkpoint_pool_mib);
+        keep(&mut self.fit_max_tokens, other.fit_max_tokens);
+        keep(&mut self.spec, other.spec);
         keep(&mut self.flash_attn, other.flash_attn);
         keep(&mut self.batch, other.batch);
         keep(&mut self.threads, other.threads);
@@ -1292,6 +1316,21 @@ impl Tuning {
         if self.cache_type.is_some() {
             v.push("cache_type");
         }
+        if self.resident_experts.is_some() {
+            v.push("resident_experts");
+        }
+        if self.resident_budget_gib.is_some() {
+            v.push("resident_budget_gib");
+        }
+        if self.checkpoint_pool_mib.is_some() {
+            v.push("checkpoint_pool_mib");
+        }
+        if self.fit_max_tokens.is_some() {
+            v.push("fit_max_tokens");
+        }
+        if self.spec.is_some() {
+            v.push("spec");
+        }
         if self.flash_attn.is_some() {
             v.push("flash_attn");
         }
@@ -1402,7 +1441,10 @@ impl Tuning {
             // what it may write is judged by `crate::kvsupport` from the build, the pack and the launch. The request-slot
             // count (`max-running`, `parallel` on v0.6.2) is the one instance's concurrency, so it is the same control the
             // other engines take; Plinth writes it only when the person set it.
-            (EngineId::Basalt | EngineId::BasaltAda, _) => &["cache_type", "devices", "parallel"],
+            (EngineId::Basalt | EngineId::BasaltAda, _) => &[
+                "cache_type", "devices", "parallel",
+                "resident_experts", "resident_budget_gib", "checkpoint_pool_mib", "fit_max_tokens", "spec",
+            ],
             // NInfer takes its own flag family plus the shared request count, prefill chunk,
             // drafting choice and graphics-card choice. Options that exist only in some builds
             // (disk KV, vision residency, KV ring, ...) are gated by the build's own answers.
@@ -1438,10 +1480,13 @@ impl Tuning {
 
     /// The rules a saved profile's tuning must meet; the message names the field.
     pub fn validate(&self) -> std::result::Result<(), String> {
-        let ranges: [(&str, Option<u32>, u32, u32); 24] = [
+        let ranges: [(&str, Option<u32>, u32, u32); 27] = [
             ("batch", self.batch, 1, 65_536),
             ("threads", self.threads, 1, 1024),
             ("parallel", self.parallel, 1, 64),
+            ("resident_budget_gib", self.resident_budget_gib, 1, 1024),
+            ("checkpoint_pool_mib", self.checkpoint_pool_mib, 0, 1_048_576),
+            ("spec", self.spec, 0, 64),
             ("ram_keep_gib", self.ram_keep_gib, 1, 1024),
             ("vram_reserve_mib", self.vram_reserve_mib, 0, 1_048_576),
             ("pool_workers", self.pool_workers, 0, 1024),
@@ -2308,8 +2353,12 @@ mod tests {
         t.merge_from(&Tuning::default());
         assert_eq!(t, Tuning { cache_type: Some(CacheType::Q8_0), ..saved });
         // and every field can be replaced
-        t.merge_from(&Tuning { flash_attn: Some(false), batch: Some(1024), threads: Some(6), parallel: Some(2), ram_keep_gib: Some(3), vram_reserve_mib: Some(0), pool_workers: Some(1), prefill: Some(512), conversation_cache_mib: Some(ConversationCache::Mib(2048)), ..Default::default() });
+        t.merge_from(&Tuning { flash_attn: Some(false), batch: Some(1024), threads: Some(6), parallel: Some(2), ram_keep_gib: Some(3), vram_reserve_mib: Some(0), pool_workers: Some(1), prefill: Some(512), conversation_cache_mib: Some(ConversationCache::Mib(2048)), resident_experts: Some(true), resident_budget_gib: Some(10), checkpoint_pool_mib: Some(512), fit_max_tokens: Some(true), spec: Some(0), ..Default::default() });
         assert_eq!((t.flash_attn, t.batch, t.threads, t.parallel, t.ram_keep_gib, t.vram_reserve_mib, t.pool_workers, t.prefill, t.conversation_cache_mib), (Some(false), Some(1024), Some(6), Some(2), Some(3), Some(0), Some(1), Some(512), Some(ConversationCache::Mib(2048))));
+        assert_eq!((t.resident_experts, t.resident_budget_gib, t.checkpoint_pool_mib, t.fit_max_tokens, t.spec), (Some(true), Some(10), Some(512), Some(true), Some(0)));
+        // the new Basalt controls merge like every other field, including explicit false/zero choices
+        t.merge_from(&Tuning { resident_experts: Some(false), fit_max_tokens: Some(false), checkpoint_pool_mib: Some(0), spec: Some(1), ..Default::default() });
+        assert_eq!((t.resident_experts, t.fit_max_tokens, t.checkpoint_pool_mib, t.spec), (Some(false), Some(false), Some(0), Some(1)));
     }
 
     #[test]

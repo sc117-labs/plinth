@@ -937,7 +937,11 @@ mod tests {
                 "local/approved",
                 "Model.gguf",
                 "basalt",
-                json!({"preset": "balanced", "devices": "cpu"}),
+                json!({
+                    "preset": "balanced", "devices": "cpu",
+                    "resident_experts": "on", "resident_budget_gib": 10,
+                    "checkpoint_pool_mib": 512, "fit_max_tokens": "on", "spec": 0
+                }),
                 None,
                 Some(approved.clone()),
                 None,
@@ -961,6 +965,17 @@ mod tests {
         assert_eq!(runner.view().pid, Some(page.pid));
         let port = runner.view().port.expect("runner port");
         let pid = runner.view().pid.expect("runner pid");
+        let run_dir = runner.view().run_dir.expect("runner run directory");
+        let config: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(run_dir.join("basalt_config.json")).expect("generated Basalt config"),
+        )
+        .unwrap();
+        assert_eq!(config["engine"]["resident-experts"], true);
+        assert!(config["engine"].get("mmap-experts").is_none(), "the resident copy replaces the plain mapping");
+        assert_eq!(config["engine"]["resident-budget-gib"], 10);
+        assert_eq!(config["engine"]["checkpoint-pool-mib"], 512);
+        assert_eq!(config["engine"]["fit-max-tokens"], true);
+        assert_eq!(config["engine"]["spec"], 0);
         assert!(layer.registry.get(&adopted.alias).await.is_some());
         assert!(!layer.store.exists(&adopted.alias), "the temporary approval route writes no schema-one definition");
         assert!(
