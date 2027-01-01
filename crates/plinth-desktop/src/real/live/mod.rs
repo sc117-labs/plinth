@@ -4,6 +4,7 @@
 pub mod agent;
 pub mod cmds;
 pub mod conversation;
+pub mod cua;
 pub mod engine;
 pub mod hybrid;
 pub mod model;
