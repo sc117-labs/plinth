@@ -28,8 +28,10 @@ no cloud service or API key. Chat composer dictation uses the same shared local 
   (a 32 GB card reported 48.7 GB), sizes `--n-cpu-moe`: measured process peaks on an RTX 4080 SUPER
   were 14.0 GiB at n=30 (16 GB tier), 11.3 GiB at n=36 (12 GB needs n≈38), 9.6 GiB at n=40 (8 GB
   still needs Q8 towers and a smaller context), and 27.2 GiB for all layers on GPU (32 GB cards
-  only). Auto context defaults to the measured 32,768 tokens; a longer manual context charges its
-  F16 KV cache (~20 KiB/token) against the same VRAM budget and raises `--n-cpu-moe`. It was tested
+  only). The planner scales its measured Q4_K_M estimate and per-layer `--n-cpu-moe` saving by the
+  selected GGUF's size (larger Q5/Q6 tiers offload more), and Auto context defaults to the measured
+  32,768 tokens; a longer manual context charges its F16 KV cache (~20 KiB/token) against the same
+  VRAM budget and raises `--n-cpu-moe`. It was tested
   on an RTX 4080 SUPER (Vulkan on NVIDIA): voice, tools, TTS and screenshot
   comprehension worked; packed VPM image inputs were bit-identical to CUDA and the 66x2048 VPM
   embeddings had cosine 0.9987 with the same answer, at n=30 omni compute p50/p95 730/1140 ms

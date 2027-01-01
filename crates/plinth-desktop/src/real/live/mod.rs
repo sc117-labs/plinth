@@ -132,10 +132,11 @@ pub async fn status(app: &Arc<App>) -> Value {
     // The hybrid engine runs on GPU0 only, so the page names GPU0 (not the card that happens to have the most free memory).
     let hybrid = component["kind"].as_str() == Some("hybrid");
     let bundle = engine::bundle_for_engine(&hw, component["dir"].as_str().map(std::path::Path::new));
+    let model_file_for_plan = model_status["model_file"].as_str().map(std::path::PathBuf::from);
     let mut defaults = hybrid
         .then(|| engine::plan_params(&hw, &json!({ "gpu_index": 0 })).ok())
         .flatten()
-        .unwrap_or_else(|| engine::plan_params_for(&hw, &json!({}), bundle).unwrap_or_else(|e| json!({ "error": e })));
+        .unwrap_or_else(|| engine::plan_params_for_model(&hw, &json!({}), bundle, model_file_for_plan.as_deref()).unwrap_or_else(|e| json!({ "error": e })));
     // the context Auto would pick now, and the choices of the picker
     let headroom = engine::context_headroom_mib(&hw);
     let card_total = engine::context_card_total_mib(&hw);
@@ -769,7 +770,7 @@ pub async fn start_with_options(
             }
         }
     } else {
-        let eff = engine::plan_params_for(&hw, overrides, bundle).map_err(|e| coded("live_invalid_params", &e))?;
+        let eff = engine::plan_params_for_model(&hw, overrides, bundle, Some(&model_path)).map_err(|e| coded("live_invalid_params", &e))?;
         if let Some(inst) = running_instance.as_ref() {
             if pilot_fit_conflict(app, &root, &model_path, &hw).is_some() {
                 return Err(vram_conflict_error(inst));

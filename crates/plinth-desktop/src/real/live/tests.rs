@@ -221,6 +221,21 @@ fn vulkan_plan_sizes_n_cpu_moe_from_dedicated_vram_and_warns_not_refuses() {
     assert_eq!(p["integrated_gpu"], true);
     assert_eq!(p["ram_short"], false);
     assert_eq!(p["warning"], "vulkan_experimental");
+
+    // A larger model tier scales both the process estimate and per-layer MoE saving: a 28 GiB
+    // GGUF on a 32 GB card no longer reports n_cpu_moe=0 with the Q4-sized 27,832 MiB estimate.
+    let (base_q4, layer_q4) = vulkan_model_baseline_mib(Some(21_166_323_776));
+    assert!((base_q4 - 27_832.0).abs() < 2.0, "Q4_K_M baseline stays the measured peak, got {base_q4}");
+    assert!((layer_q4 - 440.0).abs() < 1.0);
+    let (base_big, layer_big) = vulkan_model_baseline_mib(Some(28u64 << 30));
+    assert!(base_big > 36_000.0 && layer_big > 600.0);
+    let rtx32 = hw(vec![gpu("NVIDIA GeForce RTX 4080 SUPER", 29_000, "GPU-a")]);
+    let p_q4 = plan_params_vulkan_with_size(&rtx32, &json!({}), Some(21_166_323_776)).unwrap();
+    assert_eq!(p_q4["n_cpu_moe"], 0);
+    let p_big = plan_params_vulkan_with_size(&rtx32, &json!({}), Some(28u64 << 30)).unwrap();
+    assert!(p_big["n_cpu_moe"].as_u64().unwrap() > 0, "larger tier must offload MoE layers");
+    assert_eq!(p_big["model_layer_saving_mib"].as_u64().unwrap(), layer_big.round() as u64);
+    assert_eq!(p_big["model_bytes"], (28u64 << 30));
 }
 
 #[test]

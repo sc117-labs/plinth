@@ -754,8 +754,23 @@ pub fn plan_params_for(
     overrides: &Value,
     bundle: plinth_engines::live_engine::BundleId,
 ) -> Result<Value, String> {
+    plan_params_for_model(hw, overrides, bundle, None)
+}
+
+/// Same as [`plan_params_for`], with the selected model file: the Vulkan planner scales its
+/// measured Q4_K_M process peak and per-layer offload saving by that GGUF's size so a larger tier
+/// (Q5/Q6_K) does not keep a Q4-sized estimate and report a fit that exhausts VRAM.
+pub fn plan_params_for_model(
+    hw: &HardwareProfile,
+    overrides: &Value,
+    bundle: plinth_engines::live_engine::BundleId,
+    model_path: Option<&Path>,
+) -> Result<Value, String> {
     match bundle {
-        plinth_engines::live_engine::BundleId::VulkanStandalone => plan_params_vulkan(hw, overrides),
+        plinth_engines::live_engine::BundleId::VulkanStandalone => {
+            let bytes = model_path.and_then(|p| std::fs::metadata(p).ok()).map(|m| m.len());
+            plan_params_vulkan_with_size(hw, overrides, bytes)
+        }
         plinth_engines::live_engine::BundleId::CudaHybrid => plan_params_cuda(hw, overrides),
     }
 }
@@ -783,12 +798,32 @@ const VULKAN_HEADROOM_MIB: u64 = 1_024;
 /// increase `n_cpu_moe` instead of silently exhausting VRAM.
 const VULKAN_BASE_CONTEXT_TOKENS: u64 = 32_768;
 const VULKAN_KV_BYTES_PER_TOKEN: f64 = 20_480.0;
+/// Measured Q4_K_M MiniCPM-o 5.5 GGUF size; the fixed overhead is towers + KV + runtime, the rest
+/// scales with the chosen model tier.
+const VULKAN_Q4KM_MODEL_BYTES: u64 = 21_166_323_776;
+const VULKAN_Q4KM_MODEL_MIB: f64 = 20_186.0;
+const VULKAN_FIXED_OVERHEAD_MIB: f64 = VULKAN_FULL_PROCESS_MIB - VULKAN_Q4KM_MODEL_MIB;
+
+/// Scales the base process estimate and per-MoE-layer offload saving for a model file size
+/// (`None` keeps the measured Q4_K_M baseline), clamped to 0.5..2.5 for odd files.
+pub(crate) fn vulkan_model_baseline_mib(model_bytes: Option<u64>) -> (f64, f64) {
+    let weights_mib = model_bytes.map(|b| b as f64 / (1024.0 * 1024.0)).unwrap_or(VULKAN_Q4KM_MODEL_MIB);
+    let base = VULKAN_FIXED_OVERHEAD_MIB + weights_mib;
+    let scale = (weights_mib / VULKAN_Q4KM_MODEL_MIB).clamp(0.5, 2.5);
+    (base, VULKAN_PER_MOE_LAYER_MIB * scale)
+}
+
+/// Vulkan standalone launch parameters using the measured Q4_K_M baseline (model size unknown).
+pub fn plan_params_vulkan(hw: &HardwareProfile, overrides: &Value) -> Result<Value, String> {
+    plan_params_vulkan_with_size(hw, overrides, None)
+}
 
 /// Vulkan standalone launch parameters (llama.cpp-omni only, no PolyStrata). Picks the best
 /// discrete card, sizes `n_cpu_moe` so the estimated process peak fits the card's dedicated
 /// VRAM, and warns (never refuses) when even n=40 is tight (8 GB cards need smaller context
 /// and/or Q8 towers). Overrides (`n_cpu_moe`, `no_mmap`, `ngl`, `threads`, ...) still win.
-pub fn plan_params_vulkan(hw: &HardwareProfile, overrides: &Value) -> Result<Value, String> {
+/// `model_bytes` is the selected GGUF's byte size (None keeps the measured Q4_K_M baseline).
+pub(crate) fn plan_params_vulkan_with_size(hw: &HardwareProfile, overrides: &Value, model_bytes: Option<u64>) -> Result<Value, String> {
     validate_overrides(overrides)?;
     let cards: Vec<&plinth_runtime::hardware::GpuInfo> = hw.gpus.iter().filter(|g| !g.virtual_display).collect();
     let ov = overrides.as_object();
@@ -831,9 +866,10 @@ pub fn plan_params_vulkan(hw: &HardwareProfile, overrides: &Value) -> Result<Val
         }
     };
     let extra_context_mib = context.saturating_sub(VULKAN_BASE_CONTEXT_TOKENS as u32) as f64 * VULKAN_KV_BYTES_PER_TOKEN / (1024.0 * 1024.0);
-    let base_process_mib = VULKAN_FULL_PROCESS_MIB + extra_context_mib;
+    let (model_base_mib, model_layer_mib) = vulkan_model_baseline_mib(model_bytes);
+    let base_process_mib = model_base_mib + extra_context_mib;
     let need_mib = (base_process_mib - budget_mib as f64).max(0.0);
-    let auto_moe = ((need_mib / VULKAN_PER_MOE_LAYER_MIB).ceil() as u32).min(VULKAN_MAX_N_CPU_MOE);
+    let auto_moe = ((need_mib / model_layer_mib).ceil() as u32).min(VULKAN_MAX_N_CPU_MOE);
     let default_no_mmap = auto_moe > 0;
     let get_u32 = |key: &str, default: u32, max: u32| -> Result<u32, String> {
         match ov.and_then(|m| m.get(key)) {
@@ -881,7 +917,7 @@ pub fn plan_params_vulkan(hw: &HardwareProfile, overrides: &Value) -> Result<Val
         free_gib: g.vram_free_mib.map(|m| (m as f64 / 1024.0 * 10.0).round() / 10.0),
         total_gib: g.vram_total_mib.map(|m| (m as f64 / 1024.0 * 10.0).round() / 10.0),
     });
-    let estimate_mib = (base_process_mib - VULKAN_PER_MOE_LAYER_MIB * n_cpu_moe as f64).max(0.0).round() as u32;
+    let estimate_mib = (base_process_mib - model_layer_mib * n_cpu_moe as f64).max(0.0).round() as u32;
     // CPU/offloaded MoE experts live in normal RAM (~0.454 GiB per layer). On an integrated GPU
     // the GPU buffers and these experts compete for the same system RAM.
     const CPU_MOE_LAYER_MIB: f64 = 465.0;
@@ -901,7 +937,8 @@ pub fn plan_params_vulkan(hw: &HardwareProfile, overrides: &Value) -> Result<Val
         }
     } else {
         let card = chosen_card.map(|g| format!("{} ({} MiB total, {} MiB free reported)", g.name, g.vram_total_mib.unwrap_or(0), g.vram_free_mib.map(|m| m.to_string()).unwrap_or_else(|| "unknown".into()))).unwrap_or_else(|| "unknown card".into());
-        notes.push(format!("{}; dedicated-VRAM budget {} MiB, estimated process peak {} MiB with n_cpu_moe {} (context {} tokens, extra KV estimate {} MiB).", card, budget_mib, estimate_mib, n_cpu_moe, context, extra_context_mib.round() as u32));
+        let model_note = model_bytes.map(|b| format!(" model {} MiB (~{:.2}x Q4_K_M),", b / (1024 * 1024), model_base_mib / VULKAN_FULL_PROCESS_MIB)).unwrap_or_default();
+        notes.push(format!("{}; dedicated-VRAM budget {} MiB, estimated process peak {} MiB with n_cpu_moe {} (context {} tokens, extra KV estimate {} MiB,{} per-layer saving {:.0} MiB).", card, budget_mib, estimate_mib, n_cpu_moe, context, extra_context_mib.round() as u32, model_note, model_layer_mib));
     }
     if estimate_mib as u64 > budget_mib && n_cpu_moe >= VULKAN_MAX_N_CPU_MOE {
         notes.push("This card is below the ~10 GiB the F16 tower stack needs even with every MoE layer on the CPU; expect swapping or OOM. Use Q8 towers and a smaller context, or a bigger card.".to_string());
@@ -930,7 +967,10 @@ pub fn plan_params_vulkan(hw: &HardwareProfile, overrides: &Value) -> Result<Val
         "context": context,
         "context_warning": context_warning(context as u64),
         "max_spoken_tokens": max_spoken_tokens,
-        "threshold_gib": (VULKAN_FULL_PROCESS_MIB + VULKAN_HEADROOM_MIB as f64) / 1024.0,
+        "threshold_gib": (model_base_mib + VULKAN_HEADROOM_MIB as f64) / 1024.0,
+        "model_bytes": model_bytes,
+        "model_process_base_mib": model_base_mib.round() as u32,
+        "model_layer_saving_mib": model_layer_mib.round() as u32,
         "context_kv_extra_mib": extra_context_mib.round() as u32,
         "vram_free_gib": free_mib.map(|m| (m as f64 / 1024.0 * 10.0).round() / 10.0),
         "vram_budget_mib": budget_mib,
