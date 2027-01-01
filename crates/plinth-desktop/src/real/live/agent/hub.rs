@@ -1979,7 +1979,19 @@ impl Hub {
         };
         for run in active {
             if run.tool == super::tool::WORK_TOOL {
-                self.cancel_run_with(&run, "call_ended", true);
+                // A work task the user already chose to keep at hang-up survives later implicit
+                // cleanup too (window hide, replacement, terminal close); only an explicit Stop cancels it.
+                let kept = {
+                    let _gate = self.inner.perm_gate.lock().unwrap_or_else(|p| p.into_inner());
+                    let kept = run.inner.lock().unwrap_or_else(|p| p.into_inner()).kept_after_call;
+                    if kept {
+                        self.drop_run_perms(&run, "call_ended");
+                    }
+                    kept
+                };
+                if !kept {
+                    self.cancel_run_with(&run, "call_ended", true);
+                }
             } else {
                 // An unanswered permission card is always denied when the call ends, even though an
                 // external agent's run itself keeps its existing survive-the-call contract.

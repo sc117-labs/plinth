@@ -1160,7 +1160,9 @@ function refresh(root) {
   }
   paintOrb(root);
   ensureLoop();
-  if (focused && (!focused.isConnected || !focused.getClientRects().length)) {
+  const lost = focused && (!focused.isConnected || !focused.getClientRects().length);
+  const kept = document.activeElement && document.activeElement !== document.body && root?.contains(document.activeElement);
+  if (lost && !kept) {
     const open = root?.querySelector('dialog[open]');
     if (open) (open.querySelector('[data-action="dlg-close"]') || open).focus?.();
     else focusMain(root);

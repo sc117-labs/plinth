@@ -2633,6 +2633,10 @@ async fn keeping_tasks_on_call_end_denies_open_and_later_approvals_but_lets_work
     assert!(app.live.agent.has_live_model_run(), "the engine stays held only while the kept task still needs it");
     assert!(events.lock().unwrap().iter().any(|e| e["type"] == "live.confirm.resolved" && e["id"] == card["id"] && e["status"] == "expired" && e["reason"] == "call_ended"));
     assert!(status["web_tasks"].is_array(), "status carries task cards for reload: {status}");
+    // A later implicit cleanup (window hide / replacement / terminal close) must not cancel a kept task.
+    app.live.agent.on_call_end();
+    assert!(pi.cancels.lock().unwrap().is_empty(), "implicit cleanup preserves a work task the user chose to keep");
+    assert!(app.live.agent.active_run().is_some(), "the kept task stays active through implicit cleanup");
 
     // A later approval request after hang-up is denied at once, with no card and no chance to allow.
     pi.call(4, "awaiting", write_call("b.txt"));

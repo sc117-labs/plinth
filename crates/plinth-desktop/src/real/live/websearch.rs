@@ -80,7 +80,10 @@ pub(crate) fn parse_sources(text: &str) -> Vec<Value> {
 /// One web_search task as the Live page and the task-line feature see it.
 #[derive(Clone)]
 pub struct WebTask {
+    /// Host-generated unique card id (independent of any session's tool_call_id, which may repeat).
     pub id: String,
+    /// The Live session tool_call_id this search answers.
+    pub call_id: String,
     pub query: String,
     pub host: String,
     pub conversation_id: Option<String>,
@@ -96,6 +99,7 @@ fn task_json(t: &WebTask) -> Value {
     json!({
         "type": "live.web.status",
         "id": t.id,
+        "call_id": t.call_id,
         "query": t.query,
         "host": t.host,
         "conversation_id": t.conversation_id,
@@ -119,9 +123,11 @@ fn prune_tasks(map: &mut std::collections::HashMap<String, WebTask>) {
     }
 }
 
-fn start_task(app: &Arc<App>, handle: &AppHandle, id: &str, query: &str, host: &str, conversation_id: Option<&str>) -> WebTask {
+fn start_task(app: &Arc<App>, handle: &AppHandle, call_id: &str, query: &str, host: &str, conversation_id: Option<&str>) -> WebTask {
+    let id = format!("web-{}", app.seq.fetch_add(1, Ordering::SeqCst));
     let task = WebTask {
-        id: id.to_string(),
+        id: id.clone(),
+        call_id: call_id.to_string(),
         query: query.to_string(),
         host: host.to_string(),
         conversation_id: conversation_id.map(str::to_string),
@@ -134,7 +140,7 @@ fn start_task(app: &Arc<App>, handle: &AppHandle, id: &str, query: &str, host: &
     };
     {
         let mut map = app.live.web_tasks.lock().unwrap_or_else(|p| p.into_inner());
-        map.insert(id.to_string(), task.clone());
+        map.insert(id, task.clone());
         prune_tasks(&mut map);
     }
     emit_task(Some(handle), &task);
@@ -486,24 +492,24 @@ pub(super) async fn handle_tool_call(
             Outcome::Ok { text, sources } => {
                 if !alive && !kept {
                     record_cancelled(app, conversation_id, &query, &host).await;
-                    finish_task(app, handle, call_id, "cancelled");
+                    finish_task(app, handle, &task.id, "cancelled");
                     return;
                 }
-                let notes = task_notes(app, call_id);
+                let notes = task_notes(app, &task.id);
                 let rec = ok_record(&query, &host, &text, &sources, &notes);
                 record(app, conversation_id, &rec, "ok").await;
                 if alive {
                     let result = model_result(&query, &host, &text, &notes);
                     tools::send_result_to_session(app, Some(target), call_id, result).await;
                 }
-                finish_task(app, handle, call_id, "done");
+                finish_task(app, handle, &task.id, "done");
                 tools::emit_live(handle, json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": TOOL_NAME, "ok": true, "summary": rec }));
             }
             Outcome::Failed { message, log } => {
                 app.log(handle, "warn", "live", log);
                 if !alive && !kept {
                     record_cancelled(app, conversation_id, &query, &host).await;
-                    finish_task(app, handle, call_id, "cancelled");
+                    finish_task(app, handle, &task.id, "cancelled");
                     return;
                 }
                 let rec = error_record(&query, &host, &message);
@@ -512,12 +518,12 @@ pub(super) async fn handle_tool_call(
                     let result = json!({ "status": "error", "error": { "code": "search_failed", "detail": message }, "message": message });
                     tools::send_result_to_session(app, Some(target), call_id, result.clone()).await;
                 }
-                finish_task(app, handle, call_id, "failed");
+                finish_task(app, handle, &task.id, "failed");
                 tools::emit_live(handle, json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": TOOL_NAME, "ok": false, "summary": error_record(&query, &host, &message) }));
             }
             Outcome::Cancelled => {
                 record_cancelled(app, conversation_id, &query, &host).await;
-                finish_task(app, handle, call_id, "cancelled");
+                finish_task(app, handle, &task.id, "cancelled");
                 if alive {
                     let result = json!({
                         "status": "cancelled",
@@ -621,10 +627,10 @@ pub(super) async fn run_confirmed(
     let alive = target.alive_in(&app).await;
     if !alive && !kept {
         record_cancelled(&app, conversation_id.as_deref(), &query, &host).await;
-        finish_task(&app, &handle, &call_id, "cancelled");
+        finish_task(&app, &handle, &task.id, "cancelled");
         return;
     }
-    let notes = task_notes(&app, &call_id);
+    let notes = task_notes(&app, &task.id);
     match outcome {
         Outcome::Ok { text, sources } => {
             let rec = ok_record(&query, &host, &text, &sources, &notes);
@@ -632,7 +638,7 @@ pub(super) async fn run_confirmed(
             if alive {
                 send_standalone(&app, &handle, Some(&target), standalone_content(&query, &host, &text, &notes)).await;
             }
-            finish_task(&app, &handle, &call_id, "done");
+            finish_task(&app, &handle, &task.id, "done");
             tools::emit_live(&handle, json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": TOOL_NAME, "ok": true, "summary": rec }));
         }
         Outcome::Failed { message, log } => {
@@ -642,7 +648,7 @@ pub(super) async fn run_confirmed(
             if alive {
                 send_standalone(&app, &handle, Some(&target), format!("这次联网搜索没有发出或没有成功：{message} 请简短告诉用户原因，不要编造搜索结果。")).await;
             }
-            finish_task(&app, &handle, &call_id, "failed");
+            finish_task(&app, &handle, &task.id, "failed");
             tools::emit_live(&handle, json!({
                 "type": "live.tool.result",
                 "tool_call_id": call_id,
@@ -653,7 +659,7 @@ pub(super) async fn run_confirmed(
         }
         Outcome::Cancelled => {
             record_cancelled(&app, conversation_id.as_deref(), &query, &host).await;
-            finish_task(&app, &handle, &call_id, "cancelled");
+            finish_task(&app, &handle, &task.id, "cancelled");
             if alive {
                 let result = json!({
                     "status": "cancelled",

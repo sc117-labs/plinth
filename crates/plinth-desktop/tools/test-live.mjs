@@ -1530,6 +1530,8 @@ test('task activity: elapsed, steps, add-a-line by typing or voice, and the hang
   assert.match(screen, /async function sendTaskLine\(id\)/);
   assert.match(screen, /session\.addTaskLine\(id, text\)/);
   assert.match(screen, /const current = field\(\);[\s\S]*?current\.value = '';[\s\S]*?refresh\(el\(\)\)/);
+  assert.match(screen, /const lost = focused && \(!focused\.isConnected \|\| !focused\.getClientRects\(\)\.length\);/);
+  assert.match(screen, /const kept = document\.activeElement && document\.activeElement !== document\.body/);
   assert.match(screen, /data-task-line-input/);
   assert.match(screen, /call\.taskLineDrafts\.set/);
   assert.match(call, /export async function addTaskLine\(id, text\)/);
@@ -1587,6 +1589,9 @@ test('task activity: elapsed, steps, add-a-line by typing or voice, and the hang
   assert.match(hub, /pub async fn stop_run/);
   assert.match(hub, /r\.tool == super::tool::WORK_TOOL && g\.pi\.is_none\(\) && !g\.stop_requested && !g\.call_ended/);
   assert.match(websearch, /"status": "cancelled",\s*"reason": "stopped"/);
+  assert.match(websearch, /let id = format!\("web-\{\}", app\.seq\.fetch_add\(1, Ordering::SeqCst\)\);/);
+  assert.match(websearch, /pub call_id: String/);
+  assert.match(hub, /let kept = run\.inner\.lock\(\)[\s\S]*?kept_after_call;[\s\S]*?if !kept \{\s*self\.cancel_run_with/);
   assert.match(websearch, /pub fn cancel_task/);
   assert.match(websearch, /pub fn cancel_running\(app: &Arc<App>, _handle: Option<&AppHandle>, include_kept: bool\)/);
   assert.match(websearch, /if !include_kept && t\.keep\.load/);

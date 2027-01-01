@@ -170,6 +170,14 @@ const web = {
   assert.match(await u.page.locator('.live-web-task [data-web-elapsed]').textContent(), /秒/);
 
   await u.page.fill('.live-agent-run[data-run="run-1"] [data-task-line-input]', '顺便检查测试结果');
+  // A progress status redraw while typing keeps the replacement input focused with the draft intact.
+  await u.page.evaluate(() => {
+    Object.assign(window.__mockLive.run, { steps: 6, line: '正在运行命令', line_code: 'execute' });
+    window.emitMock('live://event', { type: 'live.agent.status', ...window.__mockLive.run });
+  });
+  await u.page.waitForTimeout(150);
+  assert.equal(await u.page.evaluate(() => document.activeElement?.dataset?.taskLineInput), 'run-1', 'progress redraw keeps add-line focus');
+  assert.equal(await u.page.locator('.live-agent-run[data-run="run-1"] [data-task-line-input]').inputValue(), '顺便检查测试结果');
   await u.page.press('.live-agent-run[data-run="run-1"] [data-task-line-input]', 'Enter');
   await u.page.waitForTimeout(200);
   assert.equal(await u.page.evaluate(() => window.__mockLive.lastTaskLine?.text), '顺便检查测试结果');
