@@ -334,7 +334,19 @@ export class FakeChats {
   chats_tools_get() { return { search: this.searchState(), mcp: [] }; }
   chats_tools_save_search({ provider, key, clear } = {}) {
     if (clear) {
-      if (provider != null || key != null) throw this.error('chat_not_accepted', { detail: 'clear cannot be combined with provider or key' });
+      if (key != null) throw this.error('chat_not_accepted', { detail: 'clear cannot be combined with key' });
+      const oldActive = this.search?.provider || 'auto';
+      if (provider != null) {
+        if (!FakeChats.PROVIDERS.includes(provider)) throw this.error('chat_not_accepted', { detail: 'provider must be auto, brave, bocha, tinyfish, anysearch, tavily, exa, serper or zhipu' });
+        if (provider === 'auto') throw this.error('chat_not_accepted', { detail: 'auto has no key to remove' });
+        if (oldActive === provider && this.search?.key) this.searchKeys[provider] = this.search.key;
+        delete this.searchKeys[provider];
+        if (oldActive === provider) {
+          this.search = null;
+          for (const c of this.conversations.values()) c.grants = (c.grants || []).filter((g) => g.server !== 'search');
+        }
+        return { search: this.searchState() };
+      }
       const had = !!this.search || Object.keys(this.searchKeys || {}).length > 0;
       this.search = null;
       this.searchKeys = {};

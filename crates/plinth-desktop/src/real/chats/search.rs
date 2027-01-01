@@ -283,6 +283,26 @@ pub(crate) struct Saved {
 pub(crate) fn save(store: &dyn SecretStore, provider: Option<Provider>, key: Option<&str>, clear: bool) -> Result<Saved, Coded> {
     let old = read(store)?;
     if clear {
+        if let Some(provider) = provider {
+            if provider == Provider::Auto {
+                return Err(coded(Code::ChatNotAccepted, &[("detail", json!("auto has no key to remove"))]));
+            }
+            let slot = provider.slot();
+            store.delete(&slot).map_err(|_| unreadable())?;
+            if store.get(&slot).map_err(|_| unreadable())?.is_some() {
+                return Err(unreadable());
+            }
+            let active_removed = old.provider == provider || store.get(PROVIDER_SLOT).map_err(|_| unreadable())?.as_deref() == Some(provider.as_str());
+            if active_removed {
+                store.set(PROVIDER_SLOT, Provider::Auto.as_str()).map_err(|_| unreadable())?;
+                if store.get(PROVIDER_SLOT).map_err(|_| unreadable())?.as_deref() != Some(Provider::Auto.as_str()) {
+                    return Err(unreadable());
+                }
+            }
+            let provider_changed = old.provider == provider;
+            let config = if provider_changed { Config::auto() } else { old.clone() };
+            return Ok(Saved { config, provider_changed });
+        }
         let had_any_key = Provider::API.iter().any(|p| has_key(store, *p).unwrap_or(false));
         for p in Provider::API {
             store.delete(&p.slot()).map_err(|_| unreadable())?;
@@ -1211,7 +1231,20 @@ mod tests {
         assert_eq!((st["configured"].as_bool(), st["provider"].as_str()), (Some(false), Some("auto")));
         assert_eq!((st["keys"]["brave"].as_bool(), st["keys"]["bocha"].as_bool()), (Some(true), Some(true)));
 
-        // Clear removes every key and the selection.
+        // Removing one provider's key keeps the other provider's key; removing the active one returns to Auto.
+        let removed = save(&store, Some(Provider::Brave), None, true).unwrap();
+        assert!(!removed.provider_changed);
+        assert_eq!(store.get("chat_search_key_brave").unwrap(), None);
+        assert_eq!(store.get("chat_search_key_bocha").unwrap().as_deref(), Some("bocha-key"));
+        let removed = save(&store, Some(Provider::Bocha), None, true).unwrap();
+        assert!(!removed.provider_changed, "the active provider was already Auto");
+        assert_eq!(store.get("chat_search_key_bocha").unwrap(), None);
+        assert_eq!(state(&store).unwrap()["keys"]["brave"], false);
+        assert_eq!(save(&store, Some(Provider::Auto), None, true).err().unwrap().code, Code::ChatNotAccepted);
+
+        // Clear (without provider) removes every key and the selection.
+        save(&store, Some(Provider::Brave), Some("BSA-key"), false).unwrap();
+        save(&store, Some(Provider::Bocha), Some("bocha-key"), false).unwrap();
         let saved = save(&store, None, None, true).unwrap();
         assert_eq!(saved.config.provider, Provider::Auto);
         assert_eq!(store.get("chat_search_key_brave").unwrap(), None);

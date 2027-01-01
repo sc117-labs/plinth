@@ -103,7 +103,7 @@ test('changing to another search service needs its own key, and removing the key
   h.fake.search = { provider: 'bocha', key: 'sk-bocha-new-key-0123456789' };
   await h.act('chat-search-settings');
   await h.act('chat-search-clear');
-  assert.deepEqual(h.calls('chats_tools_save_search').at(-1), { clear: true });
+  assert.deepEqual(h.calls('chats_tools_save_search').at(-1), { clear: true, provider: 'bocha' });
   assert.equal(h.fake.search, null);
 });
 

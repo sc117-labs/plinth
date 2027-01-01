@@ -740,10 +740,16 @@ pub async fn chats_tools_save_search(view: Webview, app: A<'_>, req: SaveSearchR
 
 pub(super) async fn tools_save_search(app: &App, req: SaveSearchReq) -> Result<Value, Coded> {
     if req.clear {
-        if req.provider.is_some() || req.key.is_some() {
-            return Err(coded(Code::ChatNotAccepted, &[("detail", json!("clear cannot be combined with provider or key"))]));
+        if req.key.is_some() {
+            return Err(coded(Code::ChatNotAccepted, &[("detail", json!("clear cannot be combined with key"))]));
         }
-        let search = app.chats.save_search(None, None, true).await?;
+        let provider = match req.provider.as_deref() {
+            None => None,
+            Some(s) => Some(super::search::Provider::parse(s).ok_or_else(|| {
+                coded(Code::ChatNotAccepted, &[("detail", json!("provider must be auto, brave, bocha, tinyfish, anysearch, tavily, exa, serper or zhipu"))])
+            })?),
+        };
+        let search = app.chats.save_search(provider, None, true).await?;
         return Ok(json!({ "search": search }));
     }
     let Some(provider) = req.provider.as_deref().and_then(super::search::Provider::parse) else {

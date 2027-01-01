@@ -459,7 +459,7 @@ function searchDialogHtml() {
     keyBlock = `<div class="chat-search-key-row"><label class="chat-field grow"><span>${t('chats.search_key_label')}</span><input class="input mono" id="chat-search-key" type="password" autocomplete="new-password" spellcheck="false" autocapitalize="off" placeholder="${esc(placeholder)}"></label>${link}</div>`;
   }
   const keys = lib.search.keys || {};
-  const canClear = Object.keys(keys).some((k) => !!keys[k]);
+  const canClear = provider !== 'auto' && (!!selected.has_key || !!keys[provider]);
   return `<div class="in chat-search-dialog">
     <header class="chat-dialog-head"><h2 class="t-section" id="chat-search-title">${t('chats.search_settings_title')}</h2><button type="button" class="icon-btn" data-action="chat-search-close" aria-label="${ta('common.close')}" title="${ta('common.close')}">${ico('close', true)}</button></header>
     <div class="chat-search-providers" role="radiogroup" aria-labelledby="chat-search-title">
@@ -531,9 +531,11 @@ async function saveSearch() {
 
 async function clearSearch() {
   if (searchForm.busy) return;
+  const provider = searchForm.provider || lib.search.provider || 'auto';
+  if (provider === 'auto') return;
   searchForm.busy = true;
   try {
-    const res = await api.chatsToolsSaveSearch({ clear: true });
+    const res = await api.chatsToolsSaveSearch({ clear: true, provider });
     lib.search = res?.search && typeof res.search === 'object' ? takeSearch(res.search) : emptySearch();
     lib.error = null;
     searchForm.busy = false;

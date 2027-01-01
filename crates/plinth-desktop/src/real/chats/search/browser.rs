@@ -717,4 +717,54 @@ mod tests {
         assert!(result.is_err(), "a timed-out process is an error");
         assert!(started.elapsed() < Duration::from_secs(5), "the child was killed and waited for, not left for a minute");
     }
+
+    fn pid_alive(pid: u32) -> bool {
+        #[cfg(windows)]
+        {
+            plinth_engines::job::process_alive(pid)
+        }
+        #[cfg(not(windows))]
+        {
+            std::process::Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        }
+    }
+
+    #[tokio::test]
+    async fn dropping_a_search_future_kills_the_browser_process_tree() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid.txt");
+        let script = "require('fs').writeFileSync(process.env.PLINTH_TEST_PID_FILE, String(process.pid)); setTimeout(() => {}, 60000);";
+        let mut cmd = tokio::process::Command::new("node");
+        cmd.args(["-e", script])
+            .env("PLINTH_TEST_PID_FILE", &pid_file)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let task = tokio::spawn(async move { run_command(cmd, Duration::from_secs(60)).await });
+        let mut pid = None;
+        for _ in 0..100 {
+            if let Ok(text) = std::fs::read_to_string(&pid_file) {
+                if let Ok(parsed) = text.trim().parse::<u32>() {
+                    pid = Some(parsed);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let pid = pid.expect("the child wrote its pid");
+        assert!(pid_alive(pid), "the test child is running before the search is cancelled");
+        task.abort();
+        let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+        let started = Instant::now();
+        while pid_alive(pid) {
+            assert!(started.elapsed() < Duration::from_secs(5), "the cancelled search must kill its child process tree");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
 }

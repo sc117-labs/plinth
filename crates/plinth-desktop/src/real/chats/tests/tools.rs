@@ -661,14 +661,29 @@ async fn search_settings_are_saved_read_and_cleared_without_network_or_key_leaks
         assert_eq!(s["search"]["provider"], provider);
         assert_eq!(rig.app.chats.search_secrets.get(&format!("chat_search_key_{provider}")).unwrap().as_deref(), Some(key));
     }
-    // 清掉回到自动（浏览器）
+    // 移除单个服务的密钥：只删除选中的那个，其它服务的密钥保留；移除当前服务后回到自动（浏览器）
+    let saved = rig.save_search(Some("brave"), Some(SEARCH_KEY), false).await.unwrap();
+    assert_eq!(saved["search"]["provider"], "brave");
+    let saved = rig.save_search(Some("bocha"), Some("bocha-key-123"), false).await.unwrap();
+    assert_eq!(saved["search"]["keys"]["brave"], true);
+    let only_brave_removed = rig.save_search(Some("brave"), None, true).await.unwrap();
+    assert_eq!((only_brave_removed["search"]["provider"].as_str(), only_brave_removed["search"]["keys"]["brave"].as_bool(), only_brave_removed["search"]["keys"]["bocha"].as_bool()), (Some("bocha"), Some(false), Some(true)));
+    assert_eq!(rig.app.chats.search_secrets.get("chat_search_key_brave").unwrap(), None);
+    assert_eq!(rig.app.chats.search_secrets.get("chat_search_key_bocha").unwrap().as_deref(), Some("bocha-key-123"));
+    let bocha_removed = rig.save_search(Some("bocha"), None, true).await.unwrap();
+    assert_eq!((bocha_removed["search"]["provider"].as_str(), bocha_removed["search"]["keys"]["bocha"].as_bool()), (Some("auto"), Some(false)));
+    assert_eq!(rig.app.chats.search_secrets.get("chat_search_key_bocha").unwrap(), None);
+    // clear key 不能和 key 混用；auto 没有可删的 key
+    assert_eq!(code(rig.save_search(Some("brave"), Some("x"), true).await), Code::ChatNotAccepted);
+    assert_eq!(code(rig.save_search(Some("auto"), None, true).await), Code::ChatNotAccepted);
+    // 清掉全部（无 provider）：回到自动（浏览器）
+    rig.save_search(Some("brave"), Some(SEARCH_KEY), false).await.unwrap();
+    rig.save_search(Some("bocha"), Some("bocha-key-123"), false).await.unwrap();
     let cleared = rig.save_search(None, None, true).await.unwrap();
     assert_eq!((cleared["search"]["configured"].as_bool(), cleared["search"]["provider"].as_str(), cleared["search"]["host"].as_str()), (Some(false), Some("auto"), Some("www.bing.com")));
     for p in ["brave", "bocha", "tinyfish", "anysearch", "tavily", "exa", "serper", "zhipu"] {
         assert_eq!(rig.app.chats.search_secrets.get(&format!("chat_search_key_{p}")).unwrap(), None);
     }
-    // clear 和 provider/key 不能混用
-    assert_eq!(code(rig.save_search(Some("brave"), None, true).await), Code::ChatNotAccepted);
 }
 
 #[tokio::test]
