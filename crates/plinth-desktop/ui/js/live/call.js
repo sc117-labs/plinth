@@ -502,33 +502,6 @@ async function refreshAudioDevicesOnce({ skipMicSwitch = false } = {}) {
   changed('audio');
 }
 
-/** Picks a microphone (empty = system default); a live call switches its capture without restarting. */
-export async function setMic(id) {
-  const deviceId = id || '';
-  const device = call.micDevices.find((d) => d.deviceId === deviceId);
-  const prev = { id: call.micId, label: call.micLabel, missing: call.micMissing, fallback: call.micFallbackLabel, ambiguous: call.micAmbiguous };
-  call.micId = deviceId;
-  call.micLabel = deviceId ? (device?.label ?? (deviceId === prev.id ? prev.label : '')) : '';
-  call.micAmbiguous = deviceId ? labelAmbiguous(call.micDevices, call.micLabel) : false;
-  if (!deviceId) {
-    call.micMissing = false;
-    call.micFallbackLabel = '';
-  } else {
-    const res = resolveDevice(call.micDevices, { deviceId, label: call.micLabel });
-    call.micMissing = !!call.devicesLabelled && !res.device;
-    call.micFallbackLabel = call.micMissing ? call.micLabel : '';
-  }
-  persistAudio();
-  const capture = call.capture;
-  if (!capture?.active) {
-    // A change during capture.start() (permission prompt / video open) is applied when startup finishes.
-    if (capture && (capture.starting || call.starting)) micDirtyDuringStart = true;
-    updateEchoState();
-    changed('audio');
-    return;
-  }
-  micSwitchBusy += 1;
-
 export function cuaSupportedInfo() {
   return call.cuaSupported || !!call.statusInfo?.cua?.supported;
 }
@@ -574,6 +547,34 @@ export async function clearCuaTarget() {
 export async function stopCua() {
   applyCuaStatus(await api.liveCuaStop());
 }
+
+/** Picks a microphone (empty = system default); a live call switches its capture without restarting. */
+export async function setMic(id) {
+  const deviceId = id || '';
+  const device = call.micDevices.find((d) => d.deviceId === deviceId);
+  const prev = { id: call.micId, label: call.micLabel, missing: call.micMissing, fallback: call.micFallbackLabel, ambiguous: call.micAmbiguous };
+  call.micId = deviceId;
+  call.micLabel = deviceId ? (device?.label ?? (deviceId === prev.id ? prev.label : '')) : '';
+  call.micAmbiguous = deviceId ? labelAmbiguous(call.micDevices, call.micLabel) : false;
+  if (!deviceId) {
+    call.micMissing = false;
+    call.micFallbackLabel = '';
+  } else {
+    const res = resolveDevice(call.micDevices, { deviceId, label: call.micLabel });
+    call.micMissing = !!call.devicesLabelled && !res.device;
+    call.micFallbackLabel = call.micMissing ? call.micLabel : '';
+  }
+  persistAudio();
+  const capture = call.capture;
+  if (!capture?.active) {
+    // A change during capture.start() (permission prompt / video open) is applied when startup finishes.
+    if (capture && (capture.starting || call.starting)) micDirtyDuringStart = true;
+    updateEchoState();
+    changed('audio');
+    return;
+  }
+  micSwitchBusy += 1;
+
   try {
     if (deviceId && call.micMissing) {
       const result = await switchCaptureMic(capture, null, 'lost');
