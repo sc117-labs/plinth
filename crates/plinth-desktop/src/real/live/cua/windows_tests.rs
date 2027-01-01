@@ -103,8 +103,12 @@ fn real_window_uia_observe_click_type_password_confirm_cancel_and_gates() {
         eprintln!("skipping real-window test: fixture window did not appear (no interactive desktop?)");
         return;
     };
+    if info.elevated {
+        eprintln!("skipping real-window test: fixture inherited an elevated token from the test host (policy refuses elevated targets)");
+        return;
+    }
     assert!(info.eligible, "fixture should be eligible: {info:?}");
-    assert!(!info.own && !info.elevated && !info.security);
+    assert!(!info.own && !info.security);
     assert_eq!(info.process_name.to_ascii_lowercase(), "powershell.exe");
 
     let dyn_backend: Arc<dyn CuaBackend> = backend.clone();
