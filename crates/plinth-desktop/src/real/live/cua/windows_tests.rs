@@ -123,6 +123,7 @@ fn real_window_uia_observe_click_type_password_confirm_cancel_and_gates() {
     let shot = turn.screenshot_b64.as_deref().expect("PrintWindow screenshot");
     let png = base64::engine::general_purpose::STANDARD.decode(shot).unwrap();
     assert!(png.starts_with(&[0x89, b'P', b'N', b'G']), "screenshot should be a PNG");
+    eprintln!("real-window evidence: window={} pid={} process={} nodes={} screenshot={} bytes printwindow-png", info.hwnd, info.pid, info.process_name, turn.nodes, png.len());
 
     let refresh_ref = find_ref(&turn.rendered, "Button", "Refresh");
     let out = mgr.click(&refresh_ref, 3);
@@ -233,6 +234,9 @@ fn real_window_uia_observe_click_type_password_confirm_cancel_and_gates() {
     assert!(!failed.dispatched);
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(fixture.number("refresh"), 2, "blocked backend calls never dispatch");
+    let final_state = fixture.state().unwrap_or_default();
+    let log = mgr.action_log();
+    eprintln!("real-window evidence: final fixture state={} actions={} last={:?}", final_state, log.len(), log.last().map(|r| (r.action.as_str(), r.status, r.pattern.as_deref())));
 }
 
 fn mgrs_turn(mgr: &CuaManager) -> String {
