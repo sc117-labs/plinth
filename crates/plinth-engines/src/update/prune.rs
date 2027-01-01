@@ -85,8 +85,16 @@ impl Updater {
                 continue;
             }
             let dir = parent.join(&name);
-            if !is_own_folder(&parent, &dir) {
+            if !is_own_folder(&parent, &dir) || !std::fs::symlink_metadata(&dir).is_ok_and(|m| {
+                m.is_dir() && !crate::reparse::metadata_is_link(&dir, &m)
+            }) {
                 rep.skipped.push(format!("{name}: it is not an ordinary folder inside the library's engines folder, so it was not deleted."));
+                continue;
+            }
+            // Only a folder that still holds exactly the files Plinth installed may be pruned. A file the
+            // person added, a changed file, a missing file or any link leaves the whole old build in place.
+            if let Err(why) = builds::folder_matches_install_record(&dir) {
+                rep.skipped.push(format!("{name}: its folder no longer matches its install record ({why}), so it was not deleted."));
                 continue;
             }
             if super::apply::exe_in_use(&b.server_exe) {

@@ -54,6 +54,7 @@ llama.cpp、Strata、PolyStrata、Basalt 都在列表里。Plinth 按你的显�
 - **已有的模型直接用。** 导入同一个盘上的文件夹，不会再占一份空间。
 - **参数自己调。** 上下文长度、显卡层数、缓存都能改，一个模型可以存几套配置。
 - **心里有数。** 有实时监控，也有测速，可以在这台电脑上比较不同引擎。
+- **实时对话（测试版）。** 跟本机 MiniCPM-o 5.5 语音、摄像头或屏幕对话，聊天输入框也能语音转文字。需要 Windows x64、NVIDIA RTX 40/50、显存最低 8 GB（建议 16 GB）；8 GB 显卡需约 16 GB 空闲内存（建议 32 GB 内存）。[说明](docs/live.md)
 
 <a id="界面截图"></a>
 
@@ -114,7 +115,7 @@ Claude Code 用同一个地址，去掉 `/v1`。它的完整设置，以及在�
 
 ## 即将上线
 
-语音识别、语音合成、图片生成。现在还不能用。
+图片生成。现在还不能用。
 
 <a id="系统要求与现阶段说明"></a><a id="常见问题"></a>
 
@@ -131,7 +132,7 @@ Claude Code 用同一个地址，去掉 `/v1`。它的完整设置，以及在�
 
 ## 文档
 
-- [安装、系统要求和已知限制](docs/install.zh-CN.md)
+- [安装、系统要求和已知限制](docs/install.zh-CN.md) · [实时对话（测试版）](docs/live.md)
 - [接入你的软件](docs/connect-apps.zh-CN.md) · [四个引擎](docs/engines.zh-CN.md) · [局域网访问、管理页面和隐私](docs/network-and-privacy.zh-CN.md) <a id="隐私与安全"></a>
 - [用自己的 API 密钥聊天](docs/byok-chat-guide.md#中文)
 - <a id="给-agent-用"></a>给 Agent 和脚本：[`plinth` 命令](docs/cli-for-agents.zh-CN.md)，支持 `--json` 输出和固定的退出码，另有[现成的 skill](skills/plinth-cli/SKILL.md)

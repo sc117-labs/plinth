@@ -1,0 +1,490 @@
+//! Tauri commands of the Live page. The webview never sees an engine URL, port choice, command line or
+//! credentials: it starts/stops a session, sends one audio unit (and optional frame) per call, receives
+//! `live://event`, and clicks confirmation cards.
+
+use super::super::state::{now_ms, App, TaskCtl};
+use super::{engine, tools};
+use plinth_engines::{
+    adapter::{Progress, ProgressEvent},
+    live_engine,
+    Library as EngLibrary,
+};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::sync::{atomic::Ordering, Arc};
+use tauri::{AppHandle, Emitter, State};
+
+type A<'a> = State<'a, Arc<App>>;
+type R<T> = Result<T, String>;
+
+/// A reserved download record for one engine/model install. It is inserted as `starting` before
+/// the slow hardware/library waits, so two quick clicks cannot both start and overwrite the same
+/// record (Cancel would then miss one task). Dropping an uncommitted guard removes the placeholder.
+struct DownloadSlotGuard {
+    app: Arc<App>,
+    key: String,
+    armed: bool,
+}
+
+impl Drop for DownloadSlotGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut rec = self.app.live.downloads.lock().unwrap_or_else(|p| p.into_inner());
+            if rec.get(&self.key).is_some_and(|r| r.status == "starting") {
+                rec.remove(&self.key);
+            }
+        }
+    }
+}
+
+impl DownloadSlotGuard {
+    fn commit(mut self, rec: tools::DownloadRec) {
+        self.app.live.downloads.lock().unwrap_or_else(|p| p.into_inner()).insert(self.key.clone(), rec);
+        self.armed = false;
+    }
+}
+
+/// Reserves the slot for `key` atomically or waits for a concurrent reservation to become a real task.
+async fn reserve_download_slot(app: &Arc<App>, key: &str, repo: &str, file: &str, bytes_total: u64) -> Result<std::result::Result<DownloadSlotGuard, Value>, String> {
+    loop {
+        enum Step { Starting, Running(Value), Take }
+        let step = {
+            let rec = app.live.downloads.lock().unwrap_or_else(|p| p.into_inner());
+            match rec.get(key) {
+                Some(r) if r.status == "starting" => Step::Starting,
+                Some(r) if r.status == "running" && app.tasks.lock().unwrap_or_else(|p| p.into_inner()).contains_key(&r.task_id) => Step::Running(json!({ "status": "running", "task_id": r.task_id, "bytes_total": r.bytes_total })),
+                _ => Step::Take,
+            }
+        };
+        match step {
+            Step::Starting => {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                continue;
+            }
+            Step::Running(v) => return Ok(Err(v)),
+            Step::Take => {}
+        }
+        enum Insert { Starting, Running(Value), Reserved(DownloadSlotGuard) }
+        let inserted = {
+            let mut rec = app.live.downloads.lock().unwrap_or_else(|p| p.into_inner());
+            match rec.get(key) {
+                Some(r) if r.status == "starting" => Insert::Starting,
+                Some(r) if r.status == "running" && app.tasks.lock().unwrap_or_else(|p| p.into_inner()).contains_key(&r.task_id) => Insert::Running(json!({ "status": "running", "task_id": r.task_id, "bytes_total": r.bytes_total })),
+                _ => {
+                    let started = now_ms();
+                    rec.insert(key.to_string(), tools::DownloadRec {
+                        task_id: String::new(), key: key.to_string(), status: "starting".into(),
+                        repo: repo.to_string(), file: file.to_string(), model_dir: None,
+                        started_ms: started, bytes_done: 0, bytes_total, error: None, updated_ms: started,
+                    });
+                    Insert::Reserved(DownloadSlotGuard { app: app.clone(), key: key.to_string(), armed: true })
+                }
+            }
+        };
+        match inserted {
+            Insert::Starting => { tokio::time::sleep(std::time::Duration::from_millis(25)).await; continue; }
+            Insert::Running(v) => return Ok(Err(v)),
+            Insert::Reserved(guard) => return Ok(Ok(guard)),
+        }
+    }
+}
+
+fn err(code: &str, detail: &str) -> String {
+    json!({ "code": code, "params": { "detail": detail } }).to_string()
+}
+
+#[tauri::command]
+pub async fn live_status(app: A<'_>) -> R<Value> {
+    Ok(super::status(app.inner()).await)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiveStartReq {
+    #[serde(default = "default_mode")]
+    input_mode: String,
+    #[serde(default)]
+    params: Value,
+    #[serde(default)]
+    conversation_id: Option<String>,
+    #[serde(default)]
+    stop_instance: Option<bool>,
+    /// The call starts without a microphone (typing mode): no periodic audio units, only on-demand silent units when text or an event needs the model.
+    #[serde(default)]
+    typing: Option<bool>,
+}
+
+fn default_mode() -> String {
+    "audio".to_string()
+}
+
+#[tauri::command]
+pub async fn live_start(handle: AppHandle, app: A<'_>, req: LiveStartReq) -> R<Value> {
+    let mut params = if req.params.is_null() { json!({}) } else { req.params };
+    let stop_instance = req.stop_instance.or_else(|| params.get("stop_instance").and_then(Value::as_bool)).unwrap_or(false);
+    if let Some(m) = params.as_object_mut() {
+        m.remove("conversation_id");
+        m.remove("stop_instance");
+    }
+    let result = super::start_with_options(app.inner(), &handle, &req.input_mode, &params, req.conversation_id.as_deref(), stop_instance).await;
+    app.inner().live.typing.store(result.is_ok() && req.typing.unwrap_or(false), std::sync::atomic::Ordering::SeqCst);
+    app.inner().live.typing_pending.store(false, std::sync::atomic::Ordering::SeqCst);
+    app.inner().live.typing_nudges.store(0, std::sync::atomic::Ordering::SeqCst);
+    result
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiveHistoryReq {
+    id: String,
+}
+
+#[tauri::command]
+pub fn live_history_list(app: A<'_>) -> R<Value> {
+    Ok(super::conversation::list(app.inner()))
+}
+
+#[tauri::command]
+pub fn live_history_get(app: A<'_>, req: LiveHistoryReq) -> R<Value> {
+    super::conversation::get(app.inner(), &req.id)
+}
+
+#[tauri::command]
+pub fn live_history_delete(app: A<'_>, req: LiveHistoryReq) -> R<Value> {
+    super::conversation::delete(app.inner(), &req.id)
+}
+
+#[tauri::command]
+pub async fn live_stop(handle: AppHandle, app: A<'_>) -> R<Value> {
+    Ok(super::stop(app.inner(), &handle).await)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiveAudioReq {
+    audio_base64: String,
+    #[serde(default)]
+    video_frame: Option<String>,
+    /// True while the page's playback queue is playing the model's own voice.
+    #[serde(default)]
+    model_speaking: bool,
+}
+
+#[tauri::command]
+pub async fn live_append_audio(app: A<'_>, req: LiveAudioReq) -> R<Value> {
+    super::append_audio_with_speaking(app.inner(), &req.audio_base64, req.video_frame.as_deref(), req.model_speaking).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiveTextReq {
+    text: String,
+    #[serde(default)]
+    video_frame: Option<String>,
+    /// False when the microphone is on (the next mic unit drives the turn); true in typing mode (send one silent unit now).
+    #[serde(default)]
+    typing: bool,
+}
+
+/// A typed user turn: recorded as the user, sent into the session's input_event_slot as a standalone event, and in typing
+/// mode followed by one on-demand silent unit. It counts as a spoken answer for the newest confirmation card.
+#[tauri::command]
+pub async fn live_send_text(app: A<'_>, req: LiveTextReq) -> R<Value> {
+    super::send_text(app.inner(), &req.text, req.video_frame.as_deref(), req.typing).await
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiveSetTypingReq {
+    typing: bool,
+}
+
+/// Tells the backend the attached call is in typing mode (no periodic microphone units).
+#[tauri::command]
+pub async fn live_set_typing(app: A<'_>, req: LiveSetTypingReq) -> R<Value> {
+    app.inner().live.typing.store(req.typing, std::sync::atomic::Ordering::SeqCst);
+    if !req.typing {
+        app.inner().live.typing_pending.store(false, std::sync::atomic::Ordering::SeqCst);
+        app.inner().live.typing_nudges.store(0, std::sync::atomic::Ordering::SeqCst);
+    }
+    Ok(json!({ "ok": true }))
+}
+
+#[tauri::command]
+pub async fn live_barge_in(handle: AppHandle, app: A<'_>) -> R<Value> {
+    Ok(super::barge_in(app.inner(), &handle).await)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LiveConfirmReq {
+    id: String,
+    #[serde(default)]
+    allow: bool,
+    #[serde(default)]
+    offline_pilot: bool,
+    /// The edited task text of an agent_task card.
+    #[serde(default)]
+    text: Option<String>,
+}
+
+#[tauri::command]
+pub async fn live_confirm(handle: AppHandle, app: A<'_>, req: LiveConfirmReq) -> R<Value> {
+    if req.id.is_empty() || req.id.len() > 80 || req.id.chars().any(|c| !c.is_ascii_alphanumeric() && c != '-') {
+        return Err(err("live_invalid_confirmation", "bad confirmation id"));
+    }
+    if req.text.as_ref().is_some_and(|t| t.chars().count() > super::agent::report::TASK_MAX * 2) {
+        return Err(err("live_agent_task_invalid", "task text too long"));
+    }
+    if let Some(res) = super::agent::try_confirm(app.inner(), &handle, &req.id, req.allow, req.text.as_deref()).await {
+        return res;
+    }
+    tools::confirm(app.inner(), &handle, &req.id, req.allow, req.offline_pilot).await
+}
+
+#[tauri::command]
+pub async fn live_component_status(app: A<'_>) -> R<Value> {
+    Ok(engine::component_status(app.inner()))
+}
+
+struct LiveEngineProgress {
+    ctl: Arc<TaskCtl>,
+    handle: AppHandle,
+    task: String,
+    app: Arc<App>,
+    key: String,
+}
+
+impl Progress for LiveEngineProgress {
+    fn event(&self, ev: ProgressEvent) {
+        let unpacking = ev.task.starts_with("unpack");
+        let total = ev.total_bytes.unwrap_or(if unpacking { live_engine::UNPACKED_BYTES } else { live_engine::ASSET_SIZE }).max(1);
+        let step = if unpacking { "unpack" } else { "download" };
+        let pct = if unpacking {
+            0.85 + 0.15 * (ev.done_bytes as f64 / total as f64).min(1.0)
+        } else {
+            0.85 * (ev.done_bytes as f64 / live_engine::ASSET_SIZE.max(1) as f64).min(1.0)
+        };
+        if let Some(r) = self.app.live.downloads.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&self.key) {
+            if !unpacking {
+                r.bytes_done = ev.done_bytes.min(live_engine::ASSET_SIZE);
+            }
+            r.updated_ms = now_ms();
+        }
+        let _ = self.handle.emit(
+            "task://progress",
+            json!({
+                "task_id": self.task, "kind": "live_engine", "step": step, "state": "running",
+                "pct": pct, "bytes_done": ev.done_bytes, "bytes_total": total,
+                "rate_bps": 0, "message": ev.message, "ts_ms": now_ms(),
+            }),
+        );
+    }
+
+    fn cancelled(&self) -> bool {
+        self.ctl.cancelled.load(Ordering::SeqCst)
+    }
+}
+
+struct EngineDoneOnDrop(Arc<TaskCtl>);
+impl Drop for EngineDoneOnDrop {
+    fn drop(&mut self) {
+        self.0.done.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Downloads and installs the pinned Plinth Live engine release (`v0.1.0`) into the active library's component folder.
+/// Returns `{status:"started", task_id, bytes_total}`; progress arrives on `task://progress` with `kind: "live_engine"`,
+/// and `download_cancel` with the task id cancels while keeping the partial archive for the next click to resume.
+#[tauri::command]
+pub async fn live_component_install(handle: AppHandle, app: A<'_>) -> R<Value> {
+    let app = app.inner().clone();
+    let guard = match reserve_download_slot(&app, "live-engine", live_engine::REPO, live_engine::ASSET_NAME, live_engine::ASSET_SIZE).await? {
+        Ok(guard) => guard,
+        Err(running) => return Ok(running),
+    };
+    let hw = app.hardware().await;
+    let support = live_engine::support(&hw);
+    if !support.supported {
+        return Err(err("live_component_unsupported", support.reason.unwrap_or("unsupported")));
+    }
+    let root = app.library_root().await;
+    let lib = EngLibrary::new(root.clone());
+    if live_engine::status(&lib, &hw).installed {
+        return Ok(json!({ "status": "present", "component": engine::component_status(&app) }));
+    }
+    let (task, ctl) = app.register_task("live-engine")?;
+    let key = "live-engine".to_string();
+    let started = now_ms();
+    guard.commit(tools::DownloadRec {
+        task_id: task.clone(),
+        key: key.clone(),
+        status: "running".into(),
+        repo: live_engine::REPO.into(),
+        file: live_engine::ASSET_NAME.into(),
+        model_dir: None,
+        started_ms: started,
+        bytes_done: 0,
+        bytes_total: live_engine::ASSET_SIZE,
+        error: None,
+        updated_ms: started,
+    });
+    let out = json!({
+        "status": "started", "task_id": task, "repo": live_engine::REPO,
+        "bytes_total": live_engine::ASSET_SIZE, "file": live_engine::ASSET_NAME,
+        "asset": { "name": live_engine::ASSET_NAME, "url": live_engine::ASSET_URL, "size": live_engine::ASSET_SIZE, "sha256": live_engine::ASSET_SHA256 },
+    });
+    let options = live_engine::InstallOptions::with_settings(&app.settings());
+    let (t2, key2) = (task.clone(), key.clone());
+    tauri::async_runtime::spawn(async move {
+        let _done = EngineDoneOnDrop(ctl.clone());
+        let emit = |h: &AppHandle, state: &str, pct: f64, message: &str, error: Option<String>, component: Option<Value>| {
+            let mut p = json!({ "task_id": t2, "kind": "live_engine", "step": if state == "done" { "done" } else { "download" }, "state": state, "pct": pct, "message": message, "ts_ms": now_ms() });
+            if let Some(e) = error {
+                p["error"] = json!(e);
+            }
+            if let Some(c) = component {
+                p["component"] = c;
+            }
+            let _ = h.emit("task://progress", p);
+        };
+        emit(&handle, "running", 0.0, "Starting Live engine download", None, None);
+        let (h2, t3, a2, key3, opt) = (handle.clone(), t2.clone(), app.clone(), key2.clone(), options);
+        let result = tokio::task::spawn_blocking(move || {
+            let lib = EngLibrary::new(root);
+            let sink = LiveEngineProgress { ctl: ctl.clone(), handle: h2, task: t3, app: a2, key: key3 };
+            live_engine::install(&lib, &sink, &opt)
+        })
+        .await;
+        match result {
+            Ok(Ok(st)) => {
+                if let Some(r) = app.live.downloads.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&key2) {
+                    r.status = "done".into();
+                    r.bytes_done = r.bytes_total;
+                    r.model_dir = Some(st.dir.clone());
+                    r.error = None;
+                    r.updated_ms = now_ms();
+                }
+                app.log(&handle, "info", "live", format!("Live engine {} installed at {}", st.pinned_version, st.dir.display()));
+                let component = engine::component_status(&app);
+                emit(&handle, "done", 1.0, "Live engine ready", None, Some(component));
+            }
+            Ok(Err(plinth_engines::Error::Cancelled)) => {
+                if let Some(r) = app.live.downloads.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&key2) {
+                    r.status = "cancelled".into();
+                    r.error = None;
+                    r.updated_ms = now_ms();
+                }
+                app.log(&handle, "warn", "live", "Live engine download cancelled; partial archive kept for resume");
+                emit(&handle, "cancelled", 0.0, "Live engine download cancelled", None, None);
+            }
+            Ok(Err(e)) => {
+                let msg = e.to_string();
+                if let Some(r) = app.live.downloads.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&key2) {
+                    r.status = "failed".into();
+                    r.error = Some(msg.clone());
+                    r.updated_ms = now_ms();
+                }
+                app.log(&handle, "error", "live", format!("Installing Live engine failed: {msg}"));
+                emit(&handle, "error", 0.0, &msg, Some(msg.clone()), None);
+            }
+            Err(e) => {
+                let msg = format!("Live engine install task failed: {e}");
+                if let Some(r) = app.live.downloads.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&key2) {
+                    r.status = "failed".into();
+                    r.error = Some(msg.clone());
+                    r.updated_ms = now_ms();
+                }
+                app.log(&handle, "error", "live", format!("Installing Live engine failed: {msg}"));
+                emit(&handle, "error", 0.0, &msg, Some(msg.clone()), None);
+            }
+        }
+    });
+    Ok(out)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ModelDownloadReq {
+    /// A tier id of `engine::FIT_TIERS` (`Q4_K_S` by default).
+    #[serde(default)]
+    tier: Option<String>,
+}
+
+/// One-click download of the Live model: the FIT file and the audio, vision, TTS and token2wav files from
+/// `SC117/MiniCPM-o-5_5-FIT-GGUF`, through the shared downloader (source probe with mirror fallback, resume, SHA-256 check per file).
+/// Progress comes on `task://progress` with `kind: "live_model"`; `download_cancel` with the task id stops it. A second call while one
+/// runs answers the running task.
+#[tauri::command]
+pub async fn live_model_download(handle: AppHandle, app: A<'_>, req: Option<ModelDownloadReq>) -> R<Value> {
+    let app = app.inner().clone();
+    let guard = match reserve_download_slot(&app, "live-model-fit", super::engine::FIT_MODEL_REPO, "", 0).await? {
+        Ok(guard) => guard,
+        Err(running) => return Ok(running),
+    };
+    let tier = req.and_then(|r| r.tier);
+    let plan = super::model::plan_fit_model(&app, tier.as_deref()).await.map_err(|e| err("live_model_plan_failed", &e))?;
+    let root = app.library_root().await;
+    let dir = super::model::model_dir_for_repo(&root, &plan.repo, &plan.revision);
+    if let Some(done) = super::model::finished_dir(&dir, &plan.main_file) {
+        super::engine::remember_selected_model(&app, &plan.main_file);
+        return Ok(json!({ "status": "present", "model_dir": done.display().to_string() }));
+    }
+    let (task, ctl) = app.register_task("live")?;
+    let key = plan.record_key.clone().unwrap_or_else(|| "live-model-fit".to_string());
+    let started = super::super::state::now_ms();
+    guard.commit(tools::DownloadRec {
+        task_id: task.clone(),
+        key: key.clone(),
+        status: "running".into(),
+        repo: plan.repo.clone(),
+        file: plan.main_file.clone(),
+        model_dir: None,
+        started_ms: started,
+        bytes_done: 0,
+        bytes_total: plan.total_bytes,
+        error: None,
+        updated_ms: started,
+    });
+    let out = json!({ "status": "started", "task_id": task, "repo": plan.repo, "source": plan.source, "bytes_total": plan.total_bytes, "files": plan.files.len() });
+    let (t2, ctl2, dir2, main_file) = (task.clone(), ctl.clone(), dir.clone(), plan.main_file.clone());
+    tauri::async_runtime::spawn(async move {
+        let result = super::model::download_live_model(app.clone(), handle.clone(), t2.clone(), ctl2.clone(), plan).await;
+        let done = result.as_ref().ok().cloned().or_else(|| super::model::finished_dir(&dir2, &main_file));
+        let ok = done.as_ref().is_some_and(|d| super::model::model_present_with(d, &main_file));
+        let cancelled = ctl2.cancelled.load(std::sync::atomic::Ordering::SeqCst);
+        if let Some(r) = app.live.downloads.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&key) {
+            r.status = if ok { "done" } else if cancelled { "cancelled" } else { "failed" }.to_string();
+            r.updated_ms = super::super::state::now_ms();
+            if ok {
+                r.bytes_done = r.bytes_total;
+                r.model_dir = done.clone();
+                r.error = None;
+            } else {
+                r.error = result.err().filter(|_| !cancelled);
+            }
+        }
+        if ok {
+            super::engine::remember_selected_model(&app, &main_file);
+        }
+        ctl2.done.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    Ok(out)
+}
+
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LivePathsReq {
+    #[serde(default)]
+    engine_dir: Option<String>,
+    #[serde(default)]
+    model_dir: Option<String>,
+}
+
+#[tauri::command]
+pub async fn live_set_paths(handle: AppHandle, app: A<'_>, req: LivePathsReq) -> R<Value> {
+    super::set_paths(app.inner(), req.engine_dir.as_deref(), req.model_dir.as_deref());
+    let _ = handle;
+    Ok(super::status(app.inner()).await)
+}

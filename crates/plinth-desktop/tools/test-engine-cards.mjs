@@ -103,7 +103,7 @@ function setup() {
 }
 
 /** The card markup with the disclosures taken out: what a person sees without opening Details. */
-const visiblePart = (html) => html.replace(/<details[\s\S]*?<\/details>/g, '');
+const visiblePart = (html) => html.replace(/<template>[\s\S]*?<\/template>/g, '');
 /** One engine card from the rendered list, so a test never mistakes the current-engine hero's button for the card's. */
 const cardOf = (html, id) => {
   const at = html.indexOf(`data-eng="${id}"`);
@@ -127,7 +127,7 @@ test('one card per engine: the name, state and one summary line; the note and th
   assert.ok(html.includes(t('msg.engine_note_strata')), 'the note is in the disclosure');
   assert.ok(html.includes(t('msg.engine_choice_unlisted', { engine: 'PolyStrata' })), 'the reason is in the disclosure');
   assert.ok(html.includes('NVIDIA runtime libraries'), 'the packages are in the disclosure');
-  assert.ok(html.includes(`<summary class="t-meta">${t('hub.details')}</summary>`), 'the disclosure says Details in the current language');
+  assert.ok(html.includes(`title="Strata · ${t('hub.details')}"`), 'the info button is named Details in the current language');
   assert.ok(visiblePart(html).includes(t('studio.engine_recommended')), 'the first engine is marked recommended');
 });
 
@@ -153,7 +153,7 @@ test('llama.cpp not installed shows one bilingual guide on the card (not repeate
     assert.match(guide, /GGUF/, `${language}: guide names the model kind`);
     assert.ok(visible.includes(guide), `${language}: guide is visible on the card without opening Details`);
     assert.equal(card.split(guide).length - 1, 1, `${language}: the guide appears once on the card, never repeated inside Details`);
-    const detail = card.split('<div class="eng-detail">')[1] || '';
+    const detail = card.match(/<template>[\s\S]*?<\/template>/)?.[0] || '';
     assert.ok(!detail.includes(guide), `${language}: the Details disclosure carries no second copy of the guide`);
     assert.match(visible, /<button[^>]*data-action="goto" data-to="prepare"/, `${language}: a current llama.cpp model offers Prepare`);
     assert.ok(visible.includes(t('engines.pointer.open_prepare')), `${language}: the Prepare button is labelled`);
@@ -262,12 +262,12 @@ test('the summaries stay one-liners in both languages; the notes keep the verifi
     }
   }
   // Conversion space separates the final pack from the temporary peak; the SC117 UD-Q4_K_XL + MTP numbers stay conditioned.
-  assert.match(zh['msg.engine_note_basalt'], /SC117 UD-Q4_K_XL 文件集（含 MTP，默认 down 专家设置）/);
-  assert.match(zh['msg.engine_note_basalt'], /最终包约 38\.7 GB/);
-  assert.match(zh['msg.engine_note_basalt'], /写入峰值约 47\.3 GB（含约 8\.6 GB 临时文件/);
-  assert.match(en['msg.engine_note_basalt'], /SC117 UD-Q4_K_XL file set with MTP and the default down-expert setting/);
-  assert.match(en['msg.engine_note_basalt'], /final pack is about 38\.7 GB/);
-  assert.match(en['msg.engine_note_basalt'], /writes peak at about 47\.3 GB including about 8\.6 GB of temporary files/);
+  assert.match(zh['msg.engine_note_basalt'], /SC117 UD-Q4_K_XL（含 MTP）/);
+  assert.match(zh['msg.engine_note_basalt'], /包约 38\.7 GB/);
+  assert.match(zh['msg.engine_note_basalt'], /写入峰值约 47\.3 GB（临时 8\.6 GB）/);
+  assert.match(en['msg.engine_note_basalt'], /SC117 UD-Q4_K_XL with MTP/);
+  assert.match(en['msg.engine_note_basalt'], /about 38\.7 GB/);
+  assert.match(en['msg.engine_note_basalt'], /47\.3 GB at peak \(8\.6 GB temporary\)/);
   assert.doesNotMatch(zh['msg.engine_note_basalt'] + en['msg.engine_note_basalt'], /about 37 GB|37 GB/, 'the old single 37 GB conversion size is gone');
   // The stale-pack message points at checking the plan and estimated write amount before confirming; it must not
   // promise a separate final/temporary breakdown on Prepare, imply automatic conversion or fallback, or call the total
@@ -345,6 +345,55 @@ test('Engines and Settings share four model-independent update rows, retry, prog
     S.engUpdRun = { busy: true, engine: 'polystrata', progress: { stage: 'download', pct: 0.48 } };
     assert.match(engUpdCard(), /data-engine="polystrata"[^]*aria-valuenow="48"/);
   }
+});
+
+test('engine update rows show the installed release tag beside upstream and label the base engine build (#814)', async () => {
+  setup();
+  const { engUpdCard } = await import(file('engupd.js'));
+  const base = { installed: true, installed_backend: 'cuda13', trust: 'github_official', problem: null, blocked: null, previous: null };
+  for (const language of ['zh-CN', 'en']) {
+    i18n.setLanguage(language);
+    S.engUpdRun = { busy: false };
+    S.engUpd = { checked_ms: Date.now(), engines: [
+      { ...base, id: 'polystrata', installed_version: '0.1.66+3232ad0b', installed_release: 'v0.2.20-poly.19', latest_version: 'v0.2.20-poly.19', upstream_version: 'v0.2.20-poly.19', verified_version: 'v0.2.20-poly.19', update_available: false, can_update: false, previous: { version: '0.1.66+7519242a' } },
+      { ...base, id: 'strata', installed_backend: 'hip_rdna4', installed_version: '0.1.85', installed_release: 'v0.2.34', latest_version: '0.1.85', upstream_version: 'v0.2.35', verified_version: '0.1.85', update_available: true, can_update: true, download_bytes: 10_000_000 },
+      { ...base, id: 'basalt', installed_version: 'v0.7.1', installed_release: 'v0.7.1', latest_version: 'v0.7.1', upstream_version: 'v0.7.1', verified_version: 'v0.7.1', update_available: false, can_update: false },
+      { ...base, id: 'llama_cpp', installed_backend: 'cpu', installed_version: 'b12971', installed_release: null, latest_version: 'b13040', upstream_version: 'b13040', verified_version: 'b13040', update_available: true, can_update: true, download_bytes: 420_000_000 },
+    ] };
+    const card = engUpdCard('engines');
+    const rowOf = (id) => card.split(`<li data-engine="${id}"`)[1]?.split('</li>')[0] || '';
+
+    const poly = rowOf('polystrata');
+    assert.ok(poly.includes('data-installed-release="v0.2.20-poly.19"'), `${language}: installed release is marked: ${poly}`);
+    assert.ok(poly.includes(t('engupd.installed_version', { version: 'v0.2.20-poly.19' })), `${language}: installed release tag is shown: ${poly}`);
+    assert.ok(poly.includes(t('engupd.upstream', { version: 'v0.2.20-poly.19' })), `${language}: upstream tag stays beside it for comparison: ${poly}`);
+    assert.ok(poly.includes(t('engupd.base_build', { version: '0.1.66+3232ad0b' })), `${language}: base build is labelled: ${poly}`);
+    assert.ok(poly.includes('data-installed-build="0.1.66+3232ad0b"') && poly.includes('(cuda13)'), `${language}: base build keeps its backend: ${poly}`);
+    assert.ok(!poly.includes(t('engupd.installed_version', { version: '0.1.66+3232ad0b' })), `${language}: base build is not worded as the installed release: ${poly}`);
+    assert.match(poly, /<button class="btn btn-outline sm" data-action="engupd-back" data-engine="polystrata"[^>]*>[^]*0\.1\.66\+7519242a/, `${language}: previous build keeps its framed rollback button`);
+
+    const strata = rowOf('strata');
+    assert.ok(strata.includes(t('engupd.installed_version', { version: 'v0.2.34' })) && strata.includes(t('engupd.base_build', { version: '0.1.85' })), `${language}: Strata shows its release tag and base build: ${strata}`);
+    assert.ok(strata.includes(t('engupd.upstream', { version: 'v0.2.35' })), `${language}: Strata compares release tags: ${strata}`);
+    assert.ok(strata.includes('(hip_rdna4)'), `${language}: Strata base build keeps its backend: ${strata}`);
+
+    const basalt = rowOf('basalt');
+    assert.ok(basalt.includes(t('engupd.installed_version', { version: 'v0.7.1' })) && !basalt.includes(t('engupd.base_build', { version: 'v0.7.1' })), `${language}: Basalt's version is already its release tag: ${basalt}`);
+    const llama = rowOf('llama_cpp');
+    assert.ok(llama.includes(t('engupd.installed_version', { version: 'b12971' })) && !llama.includes(t('engupd.base_build', { version: 'b12971' })), `${language}: llama.cpp keeps its build line: ${llama}`);
+
+    // A build with no recorded release tag shows the base build honestly instead of claiming a tag.
+    S.engUpd.engines = [{ ...base, id: 'polystrata', installed_version: '0.1.66+3232ad0b', installed_release: null, latest_version: 'v0.2.20-poly.19', upstream_version: 'v0.2.20-poly.19', verified_version: 'v0.2.20-poly.19', update_available: true, can_update: true, download_bytes: 10_000_000 }];
+    const missing = engUpdCard('engines').split('<li data-engine="polystrata"')[1]?.split('</li>')[0] || '';
+    assert.ok(missing.includes(t('engupd.base_build', { version: '0.1.66+3232ad0b' })), `${language}: missing release shows the labelled base build: ${missing}`);
+    assert.ok(!missing.includes(t('engupd.installed_version', { version: '0.1.66+3232ad0b' })) && !missing.includes('data-installed-release='), `${language}: missing release claims no installed tag: ${missing}`);
+
+    // A pin-derived tag the backend could not find recorded with the build is not shown as an installed release either.
+    S.engUpd.engines = [{ ...base, id: 'polystrata', installed_version: '0.1.66', installed_release: 'v0.2.20-poly.12', installed_release_recorded: false, latest_version: 'v0.2.20-poly.19', upstream_version: 'v0.2.20-poly.19', verified_version: 'v0.2.20-poly.19', update_available: true, can_update: true, download_bytes: 10_000_000 }];
+    const derived = engUpdCard('engines').split('<li data-engine="polystrata"')[1]?.split('</li>')[0] || '';
+    assert.ok(derived.includes(t('engupd.base_build', { version: '0.1.66' })) && !derived.includes(t('engupd.installed_version', { version: 'v0.2.20-poly.12' })) && !derived.includes('data-installed-release='), `${language}: unrecorded derived tag stays a labelled base build: ${derived}`);
+  }
+  i18n.setLanguage('zh-CN');
 });
 
 test('Strata 0.1.85 Control repair is not worded as an engine version update (#423)', async () => {

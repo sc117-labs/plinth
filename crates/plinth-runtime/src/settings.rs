@@ -3,6 +3,7 @@
 //! Tests and tools pass an explicit path to [`SettingsStore::at`]; only [`SettingsStore::default_location`]
 //! looks at `%APPDATA%`.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
@@ -34,28 +35,45 @@ pub fn engine_scan_dirs(data_dir: &Path) -> Result<Vec<PathBuf>> {
 }
 
 /// Add one engine folder to `engine_scan`, unless it is there already (compared case-insensitively, as Windows paths
-/// are). Returns every folder after the change and whether this one was added.
+/// are). Returns every folder after the change and whether this one was added. The read-modify-write and the atomic
+/// replacement happen under the file's own cross-process lock, so a concurrent CLI/app save cannot drop another
+/// writer's change.
 pub fn add_engine_scan_dir(data_dir: &Path, dir: &Path) -> Result<(Vec<PathBuf>, bool)> {
-    let mut dirs = engine_scan_dirs(data_dir)?;
+    let path = data_dir.join("desktop-ui.json");
+    let _lock = lock_json_file(&path).at(&path)?;
+    let mut v = read_engine_scan_settings(data_dir)?;
+    let mut dirs = engine_scan_of(&v);
     let key = dir_key(dir);
     if dirs.iter().any(|d| dir_key(d) == key) {
         return Ok((dirs, false));
     }
     dirs.push(dir.to_path_buf());
-    write_engine_scan_dirs(data_dir, &dirs)?;
+    v["engine_scan"] = serde_json::Value::Array(dirs.iter().map(|d| serde_json::Value::String(d.to_string_lossy().into_owned())).collect());
+    write_json_value(&path, &v)?;
     Ok((dirs, true))
 }
 
 /// Remove one engine folder from `engine_scan`. Returns every folder after the change and whether one was removed.
 pub fn remove_engine_scan_dir(data_dir: &Path, dir: &Path) -> Result<(Vec<PathBuf>, bool)> {
-    let dirs = engine_scan_dirs(data_dir)?;
+    let path = data_dir.join("desktop-ui.json");
+    let _lock = lock_json_file(&path).at(&path)?;
+    let mut v = read_engine_scan_settings(data_dir)?;
+    let dirs = engine_scan_of(&v);
     let key = dir_key(dir);
     let kept: Vec<PathBuf> = dirs.iter().filter(|d| dir_key(d) != key).cloned().collect();
     let removed = kept.len() != dirs.len();
     if removed {
-        write_engine_scan_dirs(data_dir, &kept)?;
+        v["engine_scan"] = serde_json::Value::Array(kept.iter().map(|d| serde_json::Value::String(d.to_string_lossy().into_owned())).collect());
+        write_json_value(&path, &v)?;
     }
     Ok((kept, removed))
+}
+
+fn engine_scan_of(v: &serde_json::Value) -> Vec<PathBuf> {
+    v.get("engine_scan")
+        .and_then(serde_json::Value::as_array)
+        .map(|a| a.iter().filter_map(|x| x.as_str()).map(PathBuf::from).collect())
+        .unwrap_or_default()
 }
 
 fn dir_key(p: &Path) -> String {
@@ -88,18 +106,59 @@ fn read_engine_scan_settings(data_dir: &Path) -> Result<serde_json::Value> {
     Ok(v)
 }
 
-/// Write the folder list into `desktop-ui.json`, keeping every other setting: a temp file and a rename, so a Plinth
-/// that starts meanwhile reads either the old or the new file.
-fn write_engine_scan_dirs(data_dir: &Path, dirs: &[PathBuf]) -> Result<()> {
-    let path = data_dir.join("desktop-ui.json");
-    std::fs::create_dir_all(data_dir).at(data_dir)?;
-    let mut v = read_engine_scan_settings(data_dir)?;
-    v["engine_scan"] = serde_json::Value::Array(dirs.iter().map(|d| serde_json::Value::String(d.to_string_lossy().into_owned())).collect());
-    let tmp = path.with_extension("json.tmp");
-    let data = serde_json::to_vec_pretty(&v).map_err(|source| Error::Json { path: path.clone(), source })?;
-    std::fs::write(&tmp, data).at(&tmp)?;
-    std::fs::rename(&tmp, &path).at(&path)?;
+/// A cross-process exclusive lock for a JSON settings file (`<file>.lock`), held across one read-modify-write.
+/// The lock file stays in place (never deleted), so two processes always lock the same inode.
+pub struct JsonFileLock {
+    _file: std::fs::File,
+}
+
+const JSON_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Take the cross-process lock for `path` (its sibling `<path without extension>.json.lock`).
+pub fn lock_json_file(path: &Path) -> std::io::Result<JsonFileLock> {
+    let lock_path = path.with_extension("json.lock");
+    if let Some(dir) = lock_path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let file = std::fs::OpenOptions::new().create(true).read(true).write(true).truncate(false).open(&lock_path)?;
+    let deadline = std::time::Instant::now() + JSON_LOCK_TIMEOUT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(JsonFileLock { _file: file }),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::WouldBlock,
+                        format!("{} is being saved by another Plinth process; try again when it finishes", path.display()),
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(e),
+        }
+    }
+}
+
+/// Write bytes atomically: a unique temporary file in the same folder, flushed with fsync, then renamed over
+/// the target. A crash leaves the old file intact; a fixed temp name or an unflushed write could leave it empty.
+pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let mut tmp = tempfile::Builder::new().prefix(".plinth-write-").suffix(".tmp").tempfile_in(dir)?;
+    tmp.write_all(bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path).map_err(|e| e.error)?;
+    #[cfg(unix)]
+    {
+        let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
+    }
     Ok(())
+}
+
+fn write_json_value(path: &Path, v: &serde_json::Value) -> Result<()> {
+    let data = serde_json::to_vec_pretty(v).map_err(|source| Error::Json { path: path.to_path_buf(), source })?;
+    atomic_write_bytes(path, &data).at(path)
 }
 
 /// The Plinth data folder, the one place the desktop app and the command line both keep `settings.json`:
@@ -145,20 +204,18 @@ pub fn clear_model_selection(ui: &mut serde_json::Value, id: &str) -> Vec<String
 /// Clear a removed model from <data dir>/desktop-ui.json and report the choices that were cleared.
 pub fn clear_model_references(data_dir: &Path, id: &str) -> Result<Vec<String>> {
     let path = data_dir.join("desktop-ui.json");
+    let _lock = lock_json_file(&path).at(&path)?;
     let text = match std::fs::read_to_string(&path) {
         Ok(text) => text,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(source) => return Err(Error::Io { path, source }),
     };
-    let mut v = serde_json::from_str(&text).map_err(|source| Error::Json { path: path.clone(), source })?;
+    let mut v: serde_json::Value = serde_json::from_str(&text).map_err(|source| Error::Json { path: path.clone(), source })?;
     let cleared = clear_model_selection(&mut v, id);
     if cleared.is_empty() {
         return Ok(cleared);
     }
-    let data = serde_json::to_vec_pretty(&v).map_err(|source| Error::Json { path: path.clone(), source })?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, data).at(&tmp)?;
-    std::fs::rename(&tmp, &path).at(&path)?;
+    write_json_value(&path, &v)?;
     Ok(cleared)
 }
 
@@ -454,6 +511,10 @@ pub struct Settings {
     /// are not local instances, and registering, listing or removing them never contacts, probes, forwards to or
     /// collects a key for them. Empty by default; files from older builds load without this field.
     pub external_services: Vec<ExternalService>,
+    /// Top-level keys this build does not know yet. They are kept verbatim and written back on save, so an older
+    /// build cannot silently discard a field a newer build saved.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, serde_json::Value>,
 }
 
 impl Default for Settings {
@@ -485,6 +546,7 @@ impl Default for Settings {
             engine_ready_timeout_secs: 0,
             mtp_not_now: vec![],
             external_services: vec![],
+            extra: BTreeMap::new(),
         }
     }
 }
@@ -595,6 +657,12 @@ impl Settings {
 
     /// Normalise and check. Called on load and before every save.
     pub fn validate(&mut self) -> Result<()> {
+        if self.schema != SETTINGS_SCHEMA {
+            return Err(Error::Settings(format!(
+                "settings schema {} is not supported by this build (it reads schema {SETTINGS_SCHEMA}); update Plinth before changing the file",
+                self.schema
+            )));
+        }
         if self.gateway_port == 0 {
             return Err(Error::Settings("gateway_port must not be 0".into()));
         }
@@ -1209,6 +1277,21 @@ fn secret_fields(s: &mut Settings) -> [(&'static str, &mut Option<String>); 4] {
     ]
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_WRITE_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn fail_next_settings_write() {
+    TEST_WRITE_FAILURE.with(|f| f.set(true));
+}
+
+#[cfg(test)]
+fn take_test_write_failure() -> bool {
+    TEST_WRITE_FAILURE.with(|f| f.replace(false))
+}
+
 impl SettingsStore {
     /// Settings in a plain file with the secrets inside it (tests, fixtures, tools given an explicit file).
     pub fn at(path: impl Into<PathBuf>) -> SettingsStore {
@@ -1372,6 +1455,8 @@ impl SettingsStore {
             Some(b) => serde_json::from_slice(b).map_err(|source| Error::Json { path: self.path.clone(), source })?,
             None => Settings::default(),
         };
+        // `_revision` is the store's own opaque change marker for key-only rotations, not a user field.
+        s.extra.remove("_revision");
         self.baseline.lock().unwrap().get_or_insert_with(|| Self::fingerprint(bytes.as_deref().unwrap_or_default()));
         let Some(store) = &self.secrets else {
             s.validate()?;
@@ -1506,7 +1591,6 @@ impl SettingsStore {
         }
         let dir = self.path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
         std::fs::create_dir_all(dir).at(dir)?;
-        let tmp = self.path.with_extension("json.tmp");
         let json_error = |source| Error::Json { path: self.path.clone(), source };
         let mut value = serde_json::to_value(&out).map_err(json_error)?;
         if self.secrets.is_some() {
@@ -1517,8 +1601,11 @@ impl SettingsStore {
             value["_revision"] = hex::encode(revision).into();
         }
         let data = serde_json::to_vec_pretty(&value).map_err(json_error)?;
-        std::fs::write(&tmp, &data).at(&tmp)?;
-        std::fs::rename(&tmp, &self.path).at(&self.path)?;
+        #[cfg(test)]
+        if take_test_write_failure() {
+            return Err(Error::Io { path: self.path.clone(), source: std::io::Error::other("test: settings write fails") });
+        }
+        atomic_write_bytes(&self.path, &data).at(&self.path)?;
         *self.baseline.lock().unwrap() = Some(Self::fingerprint(&data));
         Ok(())
     }
@@ -2181,11 +2268,9 @@ mod tests {
         s.remote.set_management_key(&format!("  {new}  ")).unwrap();
         assert!(!format!("{:?}", s.remote).contains(new));
         assert!(s.remote.set_access_key(new).is_err());
-        let tmp = path.with_extension("json.tmp");
-        std::fs::create_dir(&tmp).unwrap();
+        fail_next_settings_write();
         assert!(store.save(&s).is_err());
         assert!(mem.get(REMOTE_MANAGEMENT_KEY).unwrap() == Some(old));
-        std::fs::remove_dir(tmp).unwrap();
         store.save(&s).unwrap();
         assert!(!std::fs::read_to_string(&path).unwrap().contains(new));
         let restarted = SettingsStore::at(path).with_secrets(mem).load().unwrap();
@@ -2321,11 +2406,10 @@ mod tests {
         s.enable_remote(Some("0.0.0.0".parse().unwrap())).unwrap();
         store.save(&s).unwrap();
         assert!(store.remote_confirmed());
-        // a save that fails leaves nothing confirmed (the temporary file name is taken by a folder)
-        std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
+        // a save that fails leaves nothing confirmed
+        fail_next_settings_write();
         assert!(store.save(&s).is_err());
         assert!(!store.remote_confirmed(), "the failed save withdrew it");
-        std::fs::remove_dir(path.with_extension("json.tmp")).unwrap();
         store.save(&s).unwrap();
         assert!(store.remote_confirmed());
         // turning it off withdraws it
@@ -2391,8 +2475,8 @@ mod tests {
         // a valid confirmation that cannot be removed or overwritten (held open by another program)
         let held = pin(&record);
         assert!(std::fs::remove_file(&record).is_err() && std::fs::write(&record, b"x").is_err(), "the record is stuck");
-        // the user turns remote off, and the save that writes it fails (the temporary file name is taken by a folder), so the file keeps saying "on"
-        std::fs::create_dir(path.with_extension("json.tmp")).unwrap();
+        // the user turns remote off, and the save that writes it fails, so the file keeps saying "on"
+        fail_next_settings_write();
         let mut off = on.clone();
         off.remote.enabled = false;
         assert!(store.save(&off).is_err());
@@ -2403,7 +2487,6 @@ mod tests {
         assert!(!store.remote_confirmed(), "but it is older than the revoke entry, so the start is closed");
         // once the program lets go, a good save of the on state writes a newer record
         drop(held);
-        std::fs::remove_dir(path.with_extension("json.tmp")).unwrap();
         store.save(&on).unwrap();
         assert!(store.remote_confirmed(), "a confirmation newer than the last revoke counts");
         store.save(&off).unwrap();
@@ -2477,6 +2560,49 @@ mod tests {
     }
     /// The engine folders are one setting in the app's own file: adding one keeps every other setting, adding the same
     /// folder twice (however it is spelled) changes nothing, and removing one touches no file in it.
+    #[test]
+    fn unknown_settings_fields_survive_a_load_and_save_and_a_newer_schema_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        std::fs::write(&path, r#"{"schema":1,"language":"en","future_field":{"kept":true}}"#).unwrap();
+        let store = SettingsStore::at(&path);
+        let mut s = store.load().unwrap();
+        assert_eq!(s.extra.get("future_field"), Some(&serde_json::json!({"kept": true})));
+        s.language = "zh-CN".into();
+        store.save(&s).unwrap();
+        let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(saved["language"], "zh-CN");
+        assert_eq!(saved["future_field"], serde_json::json!({"kept": true}), "a field this build does not know is not dropped");
+
+        std::fs::write(&path, r#"{"schema":99,"language":"en"}"#).unwrap();
+        let newer = SettingsStore::at(&path).load().unwrap_err();
+        assert!(newer.to_string().contains("schema 99"), "{newer}");
+        assert!(std::fs::read_to_string(&path).unwrap().contains("\"schema\":99"), "a newer settings file is left untouched");
+    }
+
+    #[test]
+    fn engine_scan_updates_keep_other_fields_and_never_use_a_fixed_temp_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        let a = dir.path().join("engines");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::write(data.join("desktop-ui.json"), r#"{"theme":"dark","current_model":{"repo":"local/A"}}"#).unwrap();
+        // A directory occupying the old fixed temporary name must not block an atomic write anymore.
+        std::fs::create_dir(data.join("desktop-ui.json.tmp")).unwrap();
+        let (dirs, added) = add_engine_scan_dir(&data, &a).unwrap();
+        assert!(added && dirs == vec![a.clone()]);
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(data.join("desktop-ui.json")).unwrap()).unwrap();
+        assert_eq!(v["theme"], "dark");
+        assert_eq!(v["current_model"]["repo"], "local/A");
+        assert_eq!(v["engine_scan"], serde_json::json!([a.display().to_string()]));
+        let cleared = clear_model_references(&data, "local/A").unwrap();
+        assert_eq!(cleared, ["current_model"]);
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(data.join("desktop-ui.json")).unwrap()).unwrap();
+        assert!(v.get("current_model").is_none());
+        assert_eq!(v["engine_scan"], serde_json::json!([a.display().to_string()]));
+    }
+
     #[test]
     fn engine_folders_are_added_once_and_removed_by_any_spelling() {
         let dir = tempfile::tempdir().unwrap();
@@ -2638,6 +2764,29 @@ mod tests {
         assert!(!err.contains("synthetic-key-534"), "a key-like field's value is not echoed: {err}");
     }
 
+
+    #[test]
+    fn concurrent_engine_scan_updates_do_not_lose_each_others_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(&data).unwrap();
+        std::fs::write(data.join("desktop-ui.json"), r#"{"theme":"dark"}"#).unwrap();
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let dir = dir.path().join(format!("folder-{i}"));
+            std::fs::create_dir_all(&dir).unwrap();
+            let data = data.clone();
+            handles.push(std::thread::spawn(move || add_engine_scan_dir(&data, &dir).unwrap()));
+        }
+        for h in handles {
+            assert!(h.join().unwrap().1, "each folder is added once");
+        }
+        let mut saved = engine_scan_dirs(&data).unwrap();
+        saved.sort();
+        assert_eq!(saved.len(), 8, "no concurrent addition was lost: {saved:?}");
+        let v: serde_json::Value = serde_json::from_slice(&std::fs::read(data.join("desktop-ui.json")).unwrap()).unwrap();
+        assert_eq!(v["theme"], "dark");
+    }
 }
 
 #[cfg(test)]

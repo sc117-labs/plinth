@@ -1,9 +1,9 @@
 // Shell: routing, top bar, global actions. Screens live in js/screens/*.js.
 import { $, $$, esc, ico, toast, later, openDlg, closeDlg, copyButton, go, bad, autoPlainBadges, applyVars, fmtTps, joined } from './util.js';
+import { closeInfo } from './info.js';
 import { pillStart, settlePill, followControl, swapView, viewPosition, slideView, glideRail, syncSegs } from './motion.js';
 import { S, liveDownloads, init, refresh, subscribe, running, saveFailureDetail } from './store.js';
 import { inTauri, api } from './api.js';
-import { TERMS } from './glossary.js';
 import * as workspace from './screens/workspace.js';
 import * as instances from './screens/instances.js';
 import * as models from './screens/models.js';
@@ -11,6 +11,7 @@ import * as engines from './screens/engines.js';
 import * as prepare from './screens/prepare.js';
 import * as downloads from './screens/downloads.js';
 import * as chat from './screens/chat.js';
+import * as live from './screens/live.js';
 import * as tuning from './screens/tuning.js';
 import * as params from './screens/params.js';
 import * as assets from './screens/assets.js';
@@ -31,7 +32,7 @@ import { badgeView } from './updatebadge.js';
 import { downloadEntryView } from './downloadbadge.js';
 
 // Panels, by name. Which view and tab shows which panel is in js/routes.js.
-const SCREENS = { workspace, instances, models, engines, prepare, downloads, chat, tuning, params, assets, monitor, audio, settings, feedback, help };
+const SCREENS = { workspace, instances, models, engines, prepare, downloads, chat, tuning, params, assets, monitor, audio, settings, feedback, help, live };
 const q = new URLSearchParams(location.search);
 export const STILL = q.has('still');
 let current = null; // the panel on screen (see js/routes.js): a screen module's name
@@ -252,7 +253,7 @@ function updatePanelHtml() {
   const rel = releaseUrl(u);
   const status = v.statusKey ? (Object.keys(v.statusParams || {}).length ? th(v.statusKey, v.statusParams) : t(v.statusKey)) : '';
   return `<div class="in">
-    <header class="dm-head"><div class="grow"><p class="t-eyebrow">${esc(t('settings.updates'))}</p><h2 class="t-section" id="du-t">${esc(t(v.labelKey || 'settings.updates'))}</h2></div><button class="icon-btn" data-action="dlg-close" data-dlg="dlg-update" aria-label="${ta('common.close')}">${ico('close')}</button></header>
+    <header class="dm-head"><div class="grow"><p class="t-eyebrow">${esc(t('settings.updates'))}</p><h2 class="t-section" id="du-t">${esc(t(v.labelKey || 'settings.updates'))}</h2></div><button class="icon-btn" data-action="dlg-close" data-dlg="dlg-update" aria-label="${ta('common.close')}" title="${ta('common.close')}">${ico('close')}</button></header>
     ${status ? `<div class="notice" data-state="${esc(v.state)}">${ico(v.state === 'error' ? 'warning' : v.installNow || v.state === 'available' ? 'download' : 'info')}<div class="grow"><p class="t-item">${status}</p>${u.message ? `<p class="t-meta">${esc(msgText(u.message))}</p>` : ''}</div></div>` : ''}
     ${v.state === 'downloading' ? `<div class="bar" id="upd-dl-bar2" data-p="${Math.min(1, u.pct || 0).toFixed(3)}" role="progressbar" aria-valuenow="${Math.round(Math.min(1, u.pct || 0) * 100)}" aria-valuemin="0" aria-valuemax="100" aria-label="${ta('settings.update_download_progress')}"><i></i></div>` : ''}
     ${nv.text ? `<div class="upd-notes" id="upd-notes2"><p class="lbl">${t('settings.whats_new')}</p><p class="t-meta">${notesHtml(nv.text)}</p>${nv.total > UPD_NOTES_MAX ? `<button class="btn btn-ghost sm" data-action="upd2-notes-more" aria-expanded="${nv.open}">${ico('chevron-down', true)}${nv.open ? t('settings.show_less_notes') : t('settings.show_more_notes')}</button>` : ''}</div>` : ''}
@@ -305,13 +306,13 @@ export const ACTIONS = {
   async 'upd2-later'(b) { try { await api.updateDownload(false); S.update = await api.updateStatus(); drawUpdatePanel(); } catch (e) { bad(b, e.message); } },
   async 'upd2-install-pending'(b) { try { await api.updateCheck(true); await api.updateDownload(true); } catch (e) { bad(b, e.message); } },
   'dlg-close'(el) { closeDlg(document.getElementById(el.dataset.dlg)); },
-  term(el) { showTerm(el.dataset.term); },
-  'goto-help'() { closeDlg($('#dlg-term')); go('help'); },
+  'goto-help'() { closeInfo(); closeDlg($('#dlg-model')); go('help'); },
   copy(el) { copyButton(el, el.dataset.copy, el.dataset.done || t('common.copied')); },
   goto(el) { go(el.dataset.to); },
   'open-onboarding'() { onboarding.open(0, true); },
   'resume-onboarding'() { onboarding.open(S.settings?.onboarding?.step || 0, false); },
   'open-settings'() { go('settings'); },
+  'open-port'() { go('settings/network'); },
   'open-github-token'() {
     const open = (tries = 0) => {
       if (settings.openGithubToken()) return;
@@ -329,15 +330,6 @@ export const ACTIONS = {
   'open-params'() { const id = params.currentId(); go(id ? 'models/params/' + encodeURIComponent(id) : 'prepare/config'); },
   'open-workspace'() { go('workspace'); },
 };
-
-function showTerm(id) {
-  const term = TERMS.find((x) => x.id === id);
-  if (!term) return;
-  $('#term-t').textContent = term.name;
-  $('#term-short').textContent = term.short;
-  $('#term-long').textContent = term.long;
-  openDlg($('#dlg-term'));
-}
 
 const registry = [ACTIONS];
 for (const s of Object.values(SCREENS)) if (s.actions) registry.push(s.actions);
@@ -376,17 +368,29 @@ const busyDialog = (d) => d instanceof HTMLDialogElement && d.dataset?.busy === 
 document.addEventListener('click', (e) => { if (dismissible(e.target)) closeDlg(e.target); });
 // The native `cancel` (Escape on a modal dialog) is cancelled for a busy dialog too: without `preventDefault` the
 // browser's own default closes the dialog, whatever this page says about it.
+/** An open light-dismiss popover (an info card, for one) sits above the dialog that holds its button. */
+const openPopover = () => {
+  for (const box of document.querySelectorAll('[popover]')) {
+    if (box.getAttribute('popover') === 'manual') continue;
+    try { if (box.matches(':popover-open')) return box; } catch { /* an engine without popover support */ }
+  }
+  return null;
+};
 document.addEventListener('cancel', (e) => {
+  const popover = openPopover();
+  if (popover) { e.preventDefault(); popover.hidePopover(); return; }
   if (dismissible(e.target)) { e.preventDefault(); closeDlg(e.target); }
   else if (busyDialog(e.target)) e.preventDefault();
 }, true);
 // Escape always closes what is open (issue #78): the native `cancel` above is the first line, but a synthetic or
 // swallowed one must not leave a modal dialog — and its dim backdrop — up with nothing to close it. The onboarding
 // dialog is excluded here too: its own step handling owns Escape (it saves where you stopped). A busy dialog on top
-// closes nothing: neither itself nor anything under it.
+// closes nothing: neither itself nor anything under it. A popover inside the dialog closes first, leaving the dialog up.
 document.addEventListener('keydown', (e) => {
   if (e.key !== 'Escape') return;
   const open = [...document.querySelectorAll('dialog[open]')];
+  const popover = open.length ? openPopover() : null;
+  if (popover) { e.preventDefault(); popover.hidePopover(); return; }
   if (busyDialog(open[open.length - 1])) { e.preventDefault(); return; }
   const d = open.find((x) => dismissible(x));
   if (d) { e.preventDefault(); closeDlg(d); }
@@ -433,6 +437,8 @@ async function boot() {
   resolve(S.settings.ui_language, S.settings.ui_language_effective);
   applyUiFont(S.settings?.ui_font);
   applyStatic();
+  // An agent run or a card waiting for a click outlives a reload; the top bar has to show it.
+  void live.restore();
   renderRail();
   setTheme(S.settings.theme || 'system');
   // A final chat delta or an instance notification can rebuild the composer. Keep native

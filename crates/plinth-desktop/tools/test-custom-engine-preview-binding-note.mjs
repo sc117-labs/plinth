@@ -134,24 +134,18 @@ test('custom engine preview renders one collapsed bilingual binding/unbinding no
 
 test('binding note states the required boundaries without inferring binding, source or verification', () => {
   for (const phrase of [
-    'cannot prove the source of an existing binding',
-    'whether this package is bound or verified',
-    'Unbinding clears only the local reference for this package in the current profile',
-    'keeps the public package, original files, and other bindings',
+    'cannot determine whether this package is bound or verified',
+    'Unbinding clears only the local reference',
+    'original files and other bindings are kept',
+    'nothing is uninstalled',
     'Starting needs separate authorization',
-    'unbinding is not uninstalling',
   ]) assert.ok(en[BODY].includes(phrase), `English note missing: ${phrase}`);
-  assert.equal(zh[BODY],
-    '本次预览无法确认已有绑定的来源，也无法判断该包是否已绑定、是否通过验证；'
-    + '解除绑定只会清除当前配置中该包的本地引用，保留公开包、原文件和其他绑定；'
-    + '启动需要单独授权；解除绑定不会卸载引擎');
   for (const phrase of [
-    '无法确认已有绑定的来源',
-    '是否已绑定、是否通过验证',
-    '解除绑定只会清除当前配置中该包的本地引用',
-    '保留公开包、原文件和其他绑定',
-    '启动需要单独授权',
-    '解除绑定不会卸载引擎',
+    '无法判断该包是否已绑定或通过验证',
+    '只清除本机引用',
+    '保留原文件和其他绑定',
+    '不卸载引擎',
+    '启动需单独授权',
   ]) assert.ok(zh[BODY].includes(phrase), `Chinese note missing: ${phrase}`);
 
   const preview = readFileSync(path.join(js, 'custom-engine-preview.js'), 'utf8');

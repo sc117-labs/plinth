@@ -1,8 +1,9 @@
 // Settings: updates, start-up behaviour, network, disk and cache cleanup, diagnostics, chat-app snippets, experiments.
-import { $, esc, ico, toast, bad, fmtGb, hint, copyButton, infoDialog, closeDlg, importBar, applyVars, patchBar, patchText, bytesExact, later, confirmDialog, driveLetter, gatewayBase, go, errParts } from '../util.js';
+import { $, esc, ico, toast, bad, fmtGb, hint, copyButton, infoDialog, closeDlg, importBar, applyVars, patchBar, patchText, bytesExact, later, confirmDialog, driveLetter, gatewayBase, go, errParts, infoButton, infoLine, showSection } from '../util.js';
+import { parse } from '../routes.js';
 import { S, refresh, notify, refreshRemote, invalidateInstancesScope } from '../store.js';
 import { api, listen } from '../api.js';
-import { H, loadAuto, setAuto, AUTO_NOTE, foldMore } from '../hub.js';
+import { H, loadAuto, setAuto, AUTO_NOTE } from '../hub.js';
 import { t, th, ta, lz, raw, msgText, getLang, fmtDateTime, fmtBytes } from '../i18n.js';
 import { engUpdCard, engUpdActions, paintEngUpd } from '../engupd.js';
 import { updateAddressField } from '../updatesrc.js';
@@ -361,11 +362,10 @@ function networkCard() {
     <header><h2 class="t-card" id="h-net">${t('settings.network')}</h2></header>
     <div class="stack-sm">
       <div class="stack-sm" id="net-manual">
-      <div class="field"><span class="lbl">${t('settings.download_source_order')}</span><div class="seg" role="radiogroup" aria-label="${ta('settings.download_source_order')}">${[['huggingface_only', t('settings.source_hf_only')], ['huggingface_first', t('settings.source_hf_first')], ['modelscope_first', t('settings.source_ms_first')], ['modelscope_only', t('settings.source_ms_only')]].map(([k, l]) => `<label><input type="radio" name="source_order" value="${k}" ${order === k ? 'checked' : ''}><span>${l}</span></label>`).join('')}</div>${foldMore('set-order', `<span class="hint">${t('settings.source_order_hint')}</span>`)}</div>
+      <div class="field"><span class="lbl">${t('settings.download_source_order')}${infoButton(t('settings.download_source_order'), infoLine('info', t('settings.source_order_hint')))}</span><div class="seg" role="radiogroup" aria-label="${ta('settings.download_source_order')}">${[['huggingface_only', t('settings.source_hf_only')], ['huggingface_first', t('settings.source_hf_first')], ['modelscope_first', t('settings.source_ms_first')], ['modelscope_only', t('settings.source_ms_only')]].map(([k, l]) => `<label><input type="radio" name="source_order" value="${k}" ${order === k ? 'checked' : ''}><span>${l}</span></label>`).join('')}</div></div>
       <p class="t-meta">${th('settings.current_source_order_line', { source: raw(esc(firstLabel)), endpoint: raw(esc(plan[0]?.endpoint || '')) })}</p>
       ${sourceLine()}
-      <label class="switch"><input type="checkbox" id="s-smart-source" data-s="smart_source" ${s.smart_source ? 'checked' : ''} aria-describedby="smart-source-hint"><span class="track"></span><span>${t('smart_source.enable')}</span></label>
-      ${foldMore('set-smart', `<p class="t-meta" id="smart-source-hint">${t('smart_source.hint')}</p>`)}
+      <div class="title-info"><label class="switch"><input type="checkbox" id="s-smart-source" data-s="smart_source" ${s.smart_source ? 'checked' : ''}><span class="track"></span><span>${t('smart_source.enable')}</span></label>${infoButton(t('smart_source.enable'), `<p class="t-meta info-line" id="smart-source-hint">${t('smart_source.hint')}</p>`)}</div>
       <div class="field"><label for="s-ep">${t('settings.download_sources_tried_in_order')}${hint('mirror', '?')}</label><textarea class="input mono" id="s-ep" rows="2" data-s="endpoints" spellcheck="false">${esc((s.endpoints || []).join('\n'))}</textarea><span class="hint">${t('settings.one_per_line_if_the')}</span></div>
       <div class="field"><label for="s-msep">${t('settings.modelscope_sources')}${hint('mirror', '?')}</label><textarea class="input mono" id="s-msep" rows="1" data-s="modelscope_endpoints" spellcheck="false" placeholder="https://modelscope.cn">${esc((s.modelscope_endpoints || []).join('\n'))}</textarea><span class="hint">${t('settings.modelscope_sources_hint')}</span></div>
       <div class="field"><label for="s-mirrors">${t('settings.github_mirrors')}${hint('mirror', '?')}</label><textarea class="input mono" id="s-mirrors" rows="2" data-s="github_mirrors" spellcheck="false" placeholder="https://gh-proxy.com">${esc((s.github_mirrors || []).join('\n'))}</textarea><span class="hint">${t('settings.github_mirrors_hint')}</span></div>
@@ -443,13 +443,13 @@ function tokenField() {
   }
   return `<div class="field key-field" id="f-hf-token"><label for="s-hf-token">${t('settings.hugging_face_access_token')} <span class="hint">${t('settings.optional_only_needed_for_gated')}</span></label>
     <div class="input-row"><input class="input mono" id="s-hf-token" type="${T.tokShow ? 'text' : 'password'}" value="${esc(T.tokDraft)}" placeholder="hf_…" autocomplete="off" spellcheck="false" autocapitalize="off">
-      <button class="icon-btn" data-action="tok-toggle" aria-pressed="${T.tokShow}" aria-label="${ta('settings.token', { tokShow: T.tokShow ? t('settings.hide') : t('settings.show') })}">${ico(T.tokShow ? 'eye-off' : 'eye')}</button></div>
+      <button class="icon-btn" data-action="tok-toggle" aria-pressed="${T.tokShow}" aria-label="${ta('settings.token', { tokShow: T.tokShow ? t('settings.hide') : t('settings.show') })}" title="${ta('settings.token', { tokShow: T.tokShow ? t('settings.hide') : t('settings.show') })}">${ico(T.tokShow ? 'eye-off' : 'eye')}</button></div>
     <div class="chips"><button class="btn btn-primary sm" data-action="tok-save">${ico('save', true)}${t('settings.save_token')}</button>
       ${set ? `<button class="btn btn-ghost sm" data-action="tok-cancel">${t('settings.cancel')}</button>` : link}</div>${hintTxt}</div>`;
 }
 /* ---------- ModelScope token (issue #80; public files need none) ----------
    Same shape as the Hugging Face token field above, kept apart: the backend never sends it back
-   (`modelscope_token_set` only). It is sent only to ModelScope origins — never to Hugging Face. */
+   (`modelscope_token_set` only). It is sent only to modelscope.cn — never to Hugging Face or a mirror. */
 const MS_TOKEN_URL = 'https://modelscope.cn/my/myProfile/accessToken';
 function msTokenField() {
   const set = !!S.settings?.modelscope_token_set, editing = T.msTokEdit || !set;
@@ -461,7 +461,7 @@ function msTokenField() {
   }
   return `<div class="field key-field" id="f-ms-token"><label for="s-ms-token">${t('settings.modelscope_access_token')} <span class="hint">${t('settings.modelscope_token_optional')}</span></label>
     <div class="input-row"><input class="input mono" id="s-ms-token" type="${T.msTokShow ? 'text' : 'password'}" value="${esc(T.msTokDraft)}" autocomplete="off" spellcheck="false" autocapitalize="off">
-      <button class="icon-btn" data-action="mstok-toggle" aria-pressed="${T.msTokShow}" aria-label="${ta('settings.token', { tokShow: T.msTokShow ? t('settings.hide') : t('settings.show') })}">${ico(T.msTokShow ? 'eye-off' : 'eye')}</button></div>
+      <button class="icon-btn" data-action="mstok-toggle" aria-pressed="${T.msTokShow}" aria-label="${ta('settings.token', { tokShow: T.msTokShow ? t('settings.hide') : t('settings.show') })}" title="${ta('settings.token', { tokShow: T.msTokShow ? t('settings.hide') : t('settings.show') })}">${ico(T.msTokShow ? 'eye-off' : 'eye')}</button></div>
     <div class="chips"><button class="btn btn-primary sm" data-action="mstok-save">${ico('save', true)}${t('settings.save_token')}</button>
       ${set ? `<button class="btn btn-ghost sm" data-action="mstok-cancel">${t('settings.cancel')}</button>` : `<button class="btn btn-ghost sm" data-action="mstok-open">${ico('external', true)}${t('settings.open_the_token_page')}</button>`}</div><span class="hint">${t('settings.modelscope_token_hint')}</span></div>`;
 }
@@ -514,7 +514,7 @@ function githubTokenField() {
   return `<div class="field key-field" id="f-gh-token" data-github-token-can-save="true" data-github-token-saved="${saved}">
     <label for="s-gh-token">${head}</label>
     <div class="input-row"><input class="input mono" id="s-gh-token" type="${T.ghTokShow ? 'text' : 'password'}" value="${esc(T.ghTokDraft)}" placeholder="github_pat_…" autocomplete="off" spellcheck="false" autocapitalize="off">
-      <button class="icon-btn" data-action="ghtok-toggle" aria-pressed="${T.ghTokShow}" aria-label="${ta('settings.token', { tokShow: T.ghTokShow ? t('settings.hide') : t('settings.show') })}">${ico(T.ghTokShow ? 'eye-off' : 'eye')}</button></div>
+      <button class="icon-btn" data-action="ghtok-toggle" aria-pressed="${T.ghTokShow}" aria-label="${ta('settings.token', { tokShow: T.ghTokShow ? t('settings.hide') : t('settings.show') })}" title="${ta('settings.token', { tokShow: T.ghTokShow ? t('settings.hide') : t('settings.show') })}">${ico(T.ghTokShow ? 'eye-off' : 'eye')}</button></div>
     <div class="chips"><button class="btn btn-primary sm" data-action="ghtok-save"${T.ghTokBusy ? ' aria-disabled="true"' : ''}>${ico('save', true)}${t('settings.save_token')}</button>
       ${saved ? `<button class="btn btn-ghost sm" data-action="ghtok-cancel">${t('settings.cancel')}</button>` : ''}${testBtn}${openBtn}</div>
     <span class="hint">${t('settings.github_token_hint')}</span>${sourceLine}${githubTokenTestBlock()}</div>`;
@@ -523,12 +523,7 @@ function githubTokenField() {
 export function openGithubToken() {
   const view = el();
   if (!view) return false;
-  const net = document.getElementById('settings-network');
-  if (net) net.open = true;
-  for (const item of view.querySelectorAll('.preferences-nav button')) {
-    if (item.dataset.group === 'network') item.setAttribute('aria-current', 'location');
-    else item.removeAttribute('aria-current');
-  }
+  showSection(view, 'network');
   const field = document.getElementById('f-gh-token');
   if (!field) return false;
   field.scrollIntoView({ block: 'center' });
@@ -560,7 +555,7 @@ function keyRow(which, label, term, custom = false) {
   return `<div class="field key-field"><span class="lbl">${label} ${hint(term, '?')}</span>
     <div class="key-row">
       <code class="keybox mono" id="rk-${which}" ${k ? '' : 'data-none="true"'}>${k ? (shown ? esc(k) : MASK) : t('settings.cant_read_the_key')}</code>
-      <button class="icon-btn" data-action="rk-toggle" data-k="${which}" aria-pressed="${shown}" aria-label="${shown ? t('settings.hide') : t('settings.show')}${label}" ${k ? '' : 'aria-disabled="true"'}>${ico(shown ? 'eye-off' : 'eye')}</button>
+      <button class="icon-btn" data-action="rk-toggle" data-k="${which}" aria-pressed="${shown}" aria-label="${shown ? t('settings.hide') : t('settings.show')}${label}" title="${shown ? t('settings.hide') : t('settings.show')}${label}" ${k ? '' : 'aria-disabled="true"'}>${ico(shown ? 'eye-off' : 'eye')}</button>
       <button class="btn btn-pebble sm" data-action="rk-copy" data-k="${which}" ${k ? '' : 'aria-disabled="true"'}>${ico('copy', true)}<span>${t('common.copy')}</span></button>
       <button class="btn btn-outline sm" data-action="rk-regen" data-k="${which}" ${T.busy ? 'aria-disabled="true"' : ''}>${ico('refresh', true)}${t('settings.regenerate')}</button>
     </div>
@@ -575,7 +570,7 @@ function customKeyEditor() {
   return `<div class="field key-field" id="f-${T.customRole}-custom">
     <label for="${customInputId()}">${customLabel()} <span class="hint">${rule}</span></label>
     <div class="input-row"><input class="input mono" id="${customInputId()}" type="${T.customShow ? 'text' : 'password'}" autocomplete="new-password" spellcheck="false" autocapitalize="off" placeholder="${esc(rule)}">
-      <button class="icon-btn" data-action="rk-custom-toggle" aria-pressed="${T.customShow}" aria-label="${T.customShow ? t('settings.hide') : t('settings.show')}${customLabel()}">${ico(T.customShow ? 'eye-off' : 'eye')}</button></div>
+      <button class="icon-btn" data-action="rk-custom-toggle" aria-pressed="${T.customShow}" aria-label="${T.customShow ? t('settings.hide') : t('settings.show')}${customLabel()}" title="${T.customShow ? t('settings.hide') : t('settings.show')}${customLabel()}">${ico(T.customShow ? 'eye-off' : 'eye')}</button></div>
     <div class="chips"><button class="btn btn-primary sm" data-action="rk-custom-save" ${T.busy ? 'aria-disabled="true"' : ''}>${ico('save', true)}${t(admin ? 'settings.save_management_key' : 'settings.save_access_key')}</button>
       <button class="btn btn-ghost sm" data-action="rk-custom-cancel">${t('settings.cancel')}</button></div>
     </div>`;
@@ -977,8 +972,7 @@ function externalServicesCard() {
     <span class="chips"><button class="btn btn-ghost sm" type="button" data-action="ext-remove" data-protocol="${esc(d.protocol)}" data-url="${esc(d.baseUrl)}" ${T.extBusy ? 'aria-disabled="true"' : ''}>${ico('minus', true)}${esc(t('external_services.remove'))}</button></span>
   </div>`).join('');
   return `<section class="card" id="sec-external-services" aria-labelledby="h-ext">
-    <header><h2 class="t-card" id="h-ext">${esc(t('external_services.title'))}</h2><span class="badge mist">${esc(t('external_services.kind'))}</span></header>
-    ${foldMore('set-ext', `<p class="t-meta">${esc(t('external_services.note'))}</p>`)}
+    <header><div class="title-info"><h2 class="t-card" id="h-ext">${esc(t('external_services.title'))}</h2>${infoButton(t('external_services.title'), infoLine('lan', esc(t('external_services.note'))))}</div><span class="badge mist">${esc(t('external_services.kind'))}</span></header>
     ${rows ? `<div class="stack-sm ext-list">${rows}</div>` : `<p class="t-meta" id="ext-empty">${esc(t('external_services.empty'))}</p>`}
     <div class="field"><label for="s-ext-protocol">${esc(t('external_services.protocol'))}</label><select class="input" id="s-ext-protocol" autocomplete="off"><option value="openai">${esc(t('external_services.protocol_openai'))}</option><option value="ollama">${esc(t('external_services.protocol_ollama'))}</option></select></div>
     <div class="field"><label for="s-ext-url">${esc(t('external_services.base'))}</label><input class="input mono" id="s-ext-url" type="text" inputmode="url" autocomplete="off" spellcheck="false" placeholder="https://example.invalid/v1"></div>
@@ -1033,10 +1027,10 @@ export function render() {
   const speechFields = ['audio-host-engine-speech', 'audio-host-model-speech', 'audio-host-voice', 'audio-host-sid'];
   const draftValues = speechFields.map(id => document.getElementById(id)?.value);
   const open = new Map([...el().querySelectorAll('details[id]')].map(d => [d.id, d.open]));
-  const active = el().querySelector('[aria-current="location"]')?.dataset.group || 'updates';
+  // `#/settings/<section>` opens that section; otherwise the one on screen stays.
+  const asked = parse(location.hash);
+  const active = (asked.view === 'settings' && groups.some(([id]) => id === asked.tab) && asked.tab) || el().querySelector('[aria-current="location"]')?.dataset.group || 'updates';
   const existing = $('#project-body');
-  const focusGroup = document.activeElement?.closest('.preferences-group')?.id;
-  const onSummary = document.activeElement?.tagName === 'SUMMARY';
   if (existing && !projectCacheMatches(existing, S.settings, getLang())) {
     delete existing.dataset.loaded;
     existing.replaceChildren();
@@ -1045,14 +1039,14 @@ export function render() {
   <div class="page-head">
     <div><h1 class="t-display" id="h-settings" tabindex="-1">${t('common.settings')}</h1>
     <p class="t-meta">${t('settings.updates_startup_network_disk_cleanup')}</p></div>
-    <button class="btn btn-pebble sm" data-action="settings-jump" data-group="general">${t('lang.' + getLang())}</button>
+    <button class="btn btn-ghost sm" data-action="settings-jump" data-group="general">${t('lang.' + getLang())}</button>
   </div>
   ${legacyBanner()}
   <div class="preferences">
     <nav class="preferences-nav" aria-label="${ta('common.settings')}">${groups.map(([id, icon]) => `<button type="button" class="btn btn-ghost sm" data-action="settings-jump" data-group="${id}" aria-controls="settings-${id}" ${active === id ? 'aria-current="location"' : ''}>${ico(icon, true)}${t('settings.group_' + id)}</button>`).join('')}</nav>
-    <div class="preferences-list">${groups.map(([id, , body]) => `<details class="preferences-group" id="settings-${id}" ${(open.get('settings-' + id) ?? (id !== 'project')) ? 'open' : ''}>
-      <summary><span><strong class="t-card">${t('settings.group_' + id)}</strong><span class="t-meta">${t('settings.note_' + id)}</span></span>${ico('chevron-down', true)}</summary>
-      ${body()}</details>`).join('')}</div>
+    <div class="preferences-list">${groups.map(([id, , body]) => `<section class="preferences-group" id="settings-${id}" aria-labelledby="h-settings-${id}"${active === id ? '' : ' hidden'}>
+      <header class="preferences-head" tabindex="-1"><h2 class="t-card" id="h-settings-${id}">${t('settings.group_' + id)}</h2><span class="t-meta">${t('settings.note_' + id)}</span></header>
+      ${body()}</section>`).join('')}</div>
   </div>`;
   const fields = speechFields.map(id => document.getElementById(id));
   if (fields.every(Boolean) && draftValues.every(v => v !== undefined)
@@ -1067,11 +1061,8 @@ export function render() {
   const extProtocol = document.getElementById('s-ext-protocol');
   if (extProtocol && T.extDraft) extProtocol.value = T.extDraft.protocol;
   if (existing) $('#project-body').replaceWith(existing);
-  for (const d of el().querySelectorAll('details[id]:not(.preferences-group)')) if (open.has(d.id)) d.open = open.get(d.id);
-  const project = $('#settings-project');
-  project.ontoggle = () => { if (project.open) loadProject(); };
-  if (project.open) loadProject();
-  if (onSummary && focusGroup) document.getElementById(focusGroup)?.querySelector('summary')?.focus({ preventScroll: true });
+  for (const d of el().querySelectorAll('details[id]')) if (open.has(d.id)) d.open = open.get(d.id);
+  if (active === 'project') loadProject();
   applyVars(el());
   paintFontField();
   if (!H.auto && !H.autoAsked) { H.autoAsked = true; loadAuto(); }
@@ -1279,16 +1270,15 @@ export const actions = {
   },
   'settings-jump'(b) {
     const d = document.getElementById('settings-' + b.dataset.group);
-    d.open = true;
-    for (const item of el().querySelectorAll('.preferences-nav button')) {
-      if (item.dataset.group === b.dataset.group) item.setAttribute('aria-current', 'location');
-      else item.removeAttribute('aria-current');
-    }
+    showSection(el(), b.dataset.group);
+    // An address that named another section would otherwise win the next redraw.
+    if (parse(location.hash).tab) history.replaceState(null, '', '#/settings');
+    if (b.dataset.group === 'project') loadProject();
     if (b.matches('.page-head button')) {
       const language = d.querySelector('[name=ui_language]:checked');
       if (language) { language.focus(); language.closest('.field').scrollIntoView({ block: 'center' }); return; }
     }
-    d.querySelector('summary').focus({ preventScroll: true });
+    d.querySelector('.preferences-head').focus({ preventScroll: true });
     d.scrollIntoView({ block: 'start' });
   },
   ...engUpdActions,

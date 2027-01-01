@@ -197,7 +197,7 @@ async fn download_async(args: DownloadArgs) -> CliResult {
     }
     if !args.modelscope_endpoints.is_empty() {
         cfg.modelscope_endpoints = args.modelscope_endpoints.iter().map(|e| e.trim_end_matches('/').to_string()).collect();
-        cfg.http.modelscope_token_origins = cfg.modelscope_endpoints.clone();
+        // The ModelScope token stays limited to the official origin; a custom base/mirror gets no credential.
     }
     if let Some(m) = args.chunk_mib {
         cfg.chunk_size = m << 20;
@@ -225,6 +225,7 @@ async fn download_async(args: DownloadArgs) -> CliResult {
         }
     }
 
+    let _use_gate = plinth_runtime::library::gate::LibraryGate::shared(args.lib_dir())?;
     let library = Library::open(args.lib_dir())?;
     let crash_after = args.crash_after;
     let exiting = Arc::new(AtomicBool::new(false));
@@ -344,6 +345,7 @@ pub fn library(cmd: LibraryCommand) -> CliResult {
                 return Err(out::usage("--all imports every model of the folder, --only picks some: pass one or the other"));
             }
             let library = crate::defaults::library(&library)?;
+            let _use_gate = plinth_runtime::library::gate::LibraryGate::shared(&library)?;
             let lib = Library::open(&library)?;
             let scan = lib.import_scan(&folder)?;
             if scan.candidates.is_empty() {
@@ -372,6 +374,7 @@ pub fn library(cmd: LibraryCommand) -> CliResult {
         }
         LibraryCommand::Remove { id, delete_source, yes, library } => {
             let library = crate::defaults::library(&library)?;
+            let mut use_gate = Some(plinth_runtime::library::gate::LibraryGate::shared(&library)?);
             let lib = Library::open(&library)?;
             let plan = lib.model_removal(&id, delete_source)?;
             // A removal that stops here still prints its plan: the only object on stdout.
@@ -384,6 +387,7 @@ pub fn library(cmd: LibraryCommand) -> CliResult {
                 let c = plan.blocked.clone().expect("blocked");
                 return Err(Box::new(out::CliError::new(c, format!("{} is in use: stop the model first, then remove it", plan.model_dir.display()))));
             }
+            let mut gate_dropped_for_prompt = false;
             if !yes {
                 use std::io::IsTerminal;
                 if !std::io::stdin().is_terminal() {
@@ -399,6 +403,9 @@ pub fn library(cmd: LibraryCommand) -> CliResult {
                     out::event_err("plan", serde_json::to_value(&plan)?);
                 } else {
                     print_removal_plan(&plan, delete_source);
+                    // Do not hold the library open across an interactive wait; it is re-taken before the destructive call.
+                    drop(use_gate.take());
+                    gate_dropped_for_prompt = true;
                     eprint!("Remove this model{}? [y/N] ", if delete_source { " and send its source files to the Recycle Bin" } else { "" });
                 }
                 let confirm = || -> std::io::Result<bool> {
@@ -419,6 +426,10 @@ pub fn library(cmd: LibraryCommand) -> CliResult {
                     return Ok(exit::CANCELLED);
                 }
             }
+            if gate_dropped_for_prompt || use_gate.is_none() {
+                use_gate = Some(plinth_runtime::library::gate::LibraryGate::shared(&library)?);
+            }
+            let _use_gate = use_gate;
             let outcome = lib.remove_model_confirmed(&plan.id, delete_source, &plan.sources)?;
             let cleared = match plinth_runtime::settings::data_dir()
                 .and_then(|d| plinth_runtime::settings::clear_model_references(&d, &outcome.plan.id))

@@ -110,6 +110,11 @@
   "fillable": false
  },
  {
+  "name": "mic",
+  "group": "action",
+  "fillable": true
+ },
+ {
   "name": "file",
   "group": "action",
   "fillable": true
@@ -371,6 +376,16 @@
  },
  {
   "name": "trash",
+  "group": "action",
+  "fillable": true
+ },
+ {
+  "name": "mic-off",
+  "group": "action",
+  "fillable": false
+ },
+ {
+  "name": "video",
   "group": "action",
   "fillable": true
  }

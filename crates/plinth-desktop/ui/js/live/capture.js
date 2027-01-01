@@ -1,0 +1,362 @@
+// Microphone (required) + optional camera/screen capture. Devices are opened only from an explicit
+// Start click and every track is stopped when the session ends or the page is left. A start carries
+// its own generation: if stop()/leave() happens while a permission prompt is pending, every late
+// stream is stopped immediately and never attached to the capture (or to a newer session).
+// Audio is accumulated to 1 second of 16 kHz mono float32 and handed to the page as a Float32Array;
+// frames are grabbed from a canvas as JPEG when a unit is sent. Nothing is persisted or logged here.
+
+import { analyserLevel } from './protocol.js';
+
+export function resampleLinear(samples, fromRate, toRate) {
+  if (!samples?.length) return new Float32Array(0);
+  if (fromRate === toRate) return Float32Array.from(samples);
+  const ratio = fromRate / toRate;
+  const outLen = Math.max(1, Math.floor(samples.length / ratio));
+  const out = new Float32Array(outLen);
+  for (let i = 0; i < outLen; i += 1) {
+    const pos = i * ratio;
+    const a = Math.floor(pos);
+    const b = Math.min(samples.length - 1, a + 1);
+    const t = pos - a;
+    out[i] = samples[a] * (1 - t) + samples[b] * t;
+  }
+  return out;
+}
+
+export class Pcm16kAccumulator {
+  constructor(onUnit, rate = 16000) {
+    this.onUnit = onUnit;
+    this.rate = rate;
+    this.buffer = new Float32Array(rate);
+    this.filled = 0;
+    this.sourceRate = rate;
+    this.carry = new Float32Array(0);
+  }
+
+  push(input, sourceRate) {
+    this.sourceRate = sourceRate || 16000;
+    let data = input;
+    if (this.sourceRate !== this.rate) {
+      const joined = new Float32Array(this.carry.length + input.length);
+      joined.set(this.carry, 0);
+      joined.set(input, this.carry.length);
+      data = resampleLinear(joined, this.sourceRate, this.rate);
+      this.carry = new Float32Array(0);
+    }
+    let offset = 0;
+    while (offset < data.length) {
+      const take = Math.min(data.length - offset, this.rate - this.filled);
+      this.buffer.set(data.subarray(offset, offset + take), this.filled);
+      this.filled += take;
+      offset += take;
+      if (this.filled >= this.rate) {
+        const unit = this.buffer;
+        this.buffer = new Float32Array(this.rate);
+        this.filled = 0;
+        this.onUnit(unit);
+      }
+    }
+  }
+
+  flush() {
+    if (this.filled <= 0) return;
+    const out = this.buffer.slice(0, this.filled);
+    // Pad a partial second with silence so the engine always receives a full 1 s unit.
+    if (out.length < this.rate) {
+      const padded = new Float32Array(this.rate);
+      padded.set(out, 0);
+      this.filled = 0;
+      this.buffer = new Float32Array(this.rate);
+      this.onUnit(padded);
+      return;
+    }
+    this.filled = 0;
+    this.buffer = new Float32Array(this.rate);
+    this.onUnit(out);
+  }
+
+  reset() {
+    this.buffer = new Float32Array(this.rate);
+    this.filled = 0;
+    this.carry = new Float32Array(0);
+  }
+}
+
+function stopTracks(stream) {
+  for (const track of stream?.getTracks?.() || []) {
+    try { track.stop(); } catch { /* already ended */ }
+  }
+}
+
+export class LiveCapture {
+  constructor({
+    onUnit,
+    onError = () => {},
+    onVideoEnded = () => {},
+    mediaDevices = null,
+    createAudioContext = null,
+    createElement = null,
+  } = {}) {
+    this.onUnit = onUnit;
+    this.onError = onError;
+    this.onVideoEnded = onVideoEnded;
+    /** Bumped by every video switch so a slow permission answer cannot override a newer choice. */
+    this.videoTicket = 0;
+    this.mediaDevices = mediaDevices;
+    this.createAudioContext = createAudioContext;
+    this.createElement = createElement;
+    this.streams = [];
+    this.audioContext = null;
+    this.source = null;
+    this.processor = null;
+    this.videoEl = null;
+    this.canvas = null;
+    this.videoMode = 'none';
+    this.videoStream = null;
+    this.micReady = false;
+    this.micStream = null;
+    this.micError = null;
+    this.analyser = null;
+    this.muted = false;
+    /** Chosen input device; empty means the system default. */
+    this.deviceId = null;
+    this.deviceLabel = '';
+    this.active = false;
+    this.starting = false;
+    /** Bumped by stop(); every awaited permission result checks its own start generation. */
+    this.generation = 0;
+    this.acc = null;
+  }
+
+  async start({ videoMode = 'none' } = {}) {
+    if (this.active || this.starting) return false;
+    const md = this.mediaDevices || globalThis.navigator?.mediaDevices;
+    const gen = ++this.generation;
+    this.starting = true;
+    this.micError = null;
+    const stale = () => gen !== this.generation;
+    const mode = ['camera', 'screen'].includes(videoMode) ? videoMode : 'none';
+    let mic = null;
+    try {
+      if (!md?.getUserMedia) throw Object.assign(new Error('mediaDevices unavailable'), { name: 'NotFoundError' });
+      const audio = { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true };
+      if (this.deviceId) audio.deviceId = { ideal: this.deviceId };
+      mic = await md.getUserMedia({ audio, video: false });
+      if (stale()) {
+        stopTracks(mic);
+        return false;
+      }
+      this.streams.push(mic);
+      this.micStream = mic;
+      this.deviceLabel = mic.getAudioTracks?.()[0]?.label || '';
+      this.micReady = true;
+    } catch (error) {
+      if (stale()) {
+        if (mic) stopTracks(mic);
+        return false;
+      }
+      // No microphone (missing, permission denied, busy): the call continues in typing mode; this is not an error.
+      mic = null;
+      this.micReady = false;
+      this.micStream = null;
+      this.micError = { name: String(error?.name || ''), message: String(error?.message || error) };
+    }
+    let videoStream = null;
+    if (mode !== 'none') {
+      try {
+        if (!md || (mode === 'screen' && !md.getDisplayMedia)) {
+          throw Object.assign(new Error('capture unavailable'), { name: 'NotFoundError' });
+        }
+        videoStream = await this.openVideo(md, mode);
+      } catch (error) {
+        if (stale()) return false;
+        this.stop();
+        throw error;
+      }
+      if (stale()) {
+        stopTracks(videoStream);
+        return false;
+      }
+    }
+    if (stale()) {
+      if (videoStream) stopTracks(videoStream);
+      return false;
+    }
+    if (this.micReady && mic) this.setupAudio(mic);
+    if (videoStream) this.attachVideo(mode, videoStream);
+    this.active = true;
+    this.starting = false;
+    return true;
+  }
+
+  openVideo(md, mode) {
+    if (mode === 'camera') return md.getUserMedia({ audio: false, video: { width: { ideal: 640 }, height: { ideal: 360 } } });
+    if (!md.getDisplayMedia) throw new Error('screen capture unavailable');
+    return md.getDisplayMedia({ audio: false, video: true });
+  }
+
+  attachVideo(mode, stream) {
+    this.streams.push(stream);
+    this.videoMode = mode;
+    this.setupVideo(stream);
+    // The system's own "Stop sharing" (or an unplugged camera) turns the picture off; the call goes on.
+    stream.getVideoTracks?.()[0]?.addEventListener?.('ended', () => {
+      if (this.videoStream !== stream) return;
+      this.releaseVideo();
+      this.onVideoEnded();
+    });
+  }
+
+  /** Switches the picture during a call. The microphone and its one-second timeline are not touched. */
+  async setVideo(mode) {
+    if (!this.active) return false;
+    const next = ['camera', 'screen'].includes(mode) ? mode : 'none';
+    const ticket = ++this.videoTicket;
+    if (next === 'none') {
+      this.releaseVideo();
+      return true;
+    }
+    const gen = this.generation;
+    const md = this.mediaDevices || globalThis.navigator?.mediaDevices;
+    const stream = await this.openVideo(md, next);
+    if (gen !== this.generation || ticket !== this.videoTicket) {
+      stopTracks(stream);
+      return false;
+    }
+    this.releaseVideo();
+    this.attachVideo(next, stream);
+    return true;
+  }
+
+  releaseVideo() {
+    const stream = this.videoStream;
+    if (stream) {
+      stopTracks(stream);
+      this.streams = this.streams.filter((s) => s !== stream);
+    }
+    if (this.videoEl) {
+      try { this.videoEl.srcObject = null; this.videoEl.remove?.(); } catch { /* detached */ }
+    }
+    this.videoEl = null;
+    this.videoStream = null;
+    this.canvas = null;
+    this.videoMode = 'none';
+  }
+
+  setupAudio(stream) {
+    const factory = this.createAudioContext || ((opts) => {
+      const Ctx = globalThis.AudioContext || globalThis.webkitAudioContext;
+      if (!Ctx) throw new Error('Web Audio is unavailable in this webview');
+      return new Ctx(opts);
+    });
+    // 16 kHz is requested directly where supported; otherwise every block is resampled.
+    let ctx;
+    try { ctx = factory({ sampleRate: 16000 }); } catch { ctx = factory(); }
+    this.audioContext = ctx;
+    const source = ctx.createMediaStreamSource(stream);
+    const processor = ctx.createScriptProcessor(4096, 1, 1);
+    this.source = source;
+    this.processor = processor;
+    this.acc = new Pcm16kAccumulator((unit) => {
+      if (!this.active || this.processor !== processor) return;
+      this.onUnit?.(unit);
+    }, 16000);
+    processor.onaudioprocess = (ev) => {
+      if (!this.active) return;
+      const input = ev.inputBuffer.getChannelData(0);
+      this.acc?.push(input, ctx.sampleRate || 16000);
+    };
+    source.connect(processor);
+    // The level meter under the orb reads the microphone directly.
+    if (ctx.createAnalyser) {
+      this.analyser = ctx.createAnalyser();
+      this.analyser.fftSize = 1024;
+      source.connect(this.analyser);
+    }
+    // Some webviews only run the processor when it is connected to the destination; a zero-gain node keeps it silent.
+    const mute = ctx.createGain();
+    mute.gain.value = 0;
+    processor.connect(mute);
+    mute.connect(ctx.destination);
+    if (ctx.state === 'suspended') Promise.resolve(ctx.resume?.()).catch(() => {});
+  }
+
+  /** Current microphone loudness (0 while muted or not capturing). */
+  level() {
+    return this.active && !this.muted ? analyserLevel(this.analyser) : 0;
+  }
+
+  /** Muted tracks deliver silence, so the model's one-second timeline keeps running. */
+  setMuted(muted) {
+    this.muted = !!muted;
+    for (const track of this.micStream?.getTracks?.() || []) track.enabled = !this.muted;
+  }
+
+  setupVideo(stream) {
+    const make = this.createElement || ((tag) => globalThis.document.createElement(tag));
+    const video = make('video');
+    video.muted = true;
+    video.playsInline = true;
+    video.srcObject = stream;
+    video.style.display = 'none';
+    if (typeof globalThis.document !== 'undefined') globalThis.document.body?.appendChild?.(video);
+    Promise.resolve(video.play?.()).catch(() => {});
+    const canvas = make('canvas');
+    canvas.width = 640;
+    canvas.height = 360;
+    this.videoEl = video;
+    this.canvas = canvas;
+    this.videoStream = stream;
+  }
+
+  async graspFrame() {
+    if (this.videoMode === 'none') return null;
+    const video = this.videoEl;
+    if (!video || !this.canvas || !video.videoWidth) return null;
+    const c = this.canvas;
+    const ratio = Math.min(c.width / video.videoWidth, c.height / video.videoHeight);
+    const w = Math.max(1, Math.round(video.videoWidth * ratio));
+    const h = Math.max(1, Math.round(video.videoHeight * ratio));
+    const ctx = c.getContext('2d');
+    ctx.drawImage(video, Math.round((c.width - w) / 2), Math.round((c.height - h) / 2), w, h);
+    const blob = await new Promise((resolve) => c.toBlob(resolve, 'image/jpeg', 0.78));
+    if (!blob) return null;
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+    return btoa(binary);
+  }
+
+  stop() {
+    // Invalidate any permission request still awaiting its result before releasing current devices.
+    this.generation += 1;
+    this.active = false;
+    this.starting = false;
+    this.micReady = false;
+    this.micError = null;
+    this.videoTicket += 1;
+    this.releaseVideo();
+    const streams = this.streams;
+    this.streams = [];
+    for (const stream of streams) stopTracks(stream);
+    try { this.processor?.disconnect?.(); } catch { /* already gone */ }
+    try { this.source?.disconnect?.(); } catch { /* already gone */ }
+    if (this.processor) this.processor.onaudioprocess = null;
+    this.processor = null;
+    this.source = null;
+    if (this.audioContext) {
+      try { const p = this.audioContext.close?.(); p?.catch?.(() => {}); } catch { /* already closed */ }
+    }
+    this.audioContext = null;
+    this.micStream = null;
+    this.analyser = null;
+    this.muted = false;
+    this.acc?.reset?.();
+    this.acc = null;
+  }
+}
+
+export function encodeUnitPayload(unit, frameBase64 = null) {
+  // Kept here so tests can check the exact request shape without a browser.
+  return frameBase64 ? { audio: unit, videoFrame: frameBase64 } : { audio: unit };
+}

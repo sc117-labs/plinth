@@ -1,5 +1,5 @@
 // Downloaded models: what is on disk, where, whether its fingerprint is checked, and how much space is left.
-import { $, esc, ico, toast, go, tabBar, fmtGb, hint, applyVars, mediaLabel, openDlg, closeDlg, errorBlock, redrawKeepFocus, later, confirmDialog, ENGINE_NAME } from '../util.js';
+import { $, esc, ico, toast, go, tabBar, fmtGb, hint, applyVars, mediaLabel, openDlg, closeDlg, errorBlock, redrawKeepFocus, later, confirmDialog, ENGINE_NAME, infoButton, infoLine } from '../util.js';
 import { openLastGood, targetEngineFor } from '../lastgood.js';
 import { S, setCurrent, card, instanceBusy, isRunningSelection, serverLibraryRow, currentSaveMessage, realFileName, sameSelection, buildKeyOf } from '../store.js';
 import { api } from '../api.js';
@@ -253,8 +253,7 @@ function storageCards() {
     <p class="t-meta">${th('assets.library_location_you_can_change', { root })}</p>
   </section>
   <section class="card" aria-labelledby="h-dd">
-    <header><h2 class="t-card" id="h-dd">${t('assets.why_does_this_save_space')}</h2><span class="badge sage">${t('common.reuse')}</span></header>
-    <p class="t-meta">${t('assets.plinth_decides_whether_two_files')}${hint('hardlink', t('common.what_is_a_hard_link'))}</p>
+    <header><div class="title-info"><h2 class="t-card" id="h-dd">${t('assets.why_does_this_save_space')}</h2>${infoButton(t('assets.why_does_this_save_space'), `${infoLine('reuse', t('assets.plinth_decides_whether_two_files'))}${infoLine('disk', t('common.what_is_a_hard_link'))}`)}</div><span class="badge sage">${t('common.reuse')}</span></header>
     <p class="t-num">${fmtGb(S.savedGb || 0)}</p><p class="t-meta">${t('assets.space_saved_by_reuse_in')}</p>
   </section>`;
 }
@@ -315,7 +314,7 @@ function removeHtml() {
   const sources = p.sources || [];
   const second = RM.source && sources.length > 0;
   return `<div class="in">
-    <header class="dm-head"><div class="grow"><p class="t-meta mono">${esc(p.id)}</p><h2 class="t-section" id="dr-t">${t('assets.remove_model')}</h2></div><button class="icon-btn" data-action="rm-cancel" aria-label="${ta('common.close')}">${ico('close')}</button></header>
+    <header class="dm-head"><div class="grow"><p class="t-meta mono">${esc(p.id)}</p><h2 class="t-section" id="dr-t">${t('assets.remove_model')}</h2></div><button class="icon-btn" data-action="rm-cancel" aria-label="${ta('common.close')}" title="${ta('common.close')}">${ico('close')}</button></header>
     <div class="stack-sm">
       <ul class="items">
         <li>${ico('assets', true)}<span class="grow"><span class="t-item">${t('assets.remove_record')}</span><span class="t-meta">${th('assets.remove_record_detail', { files: raw((p.library_files || []).length), size: raw(gbs(p.library_bytes)) })}</span></span></li>
@@ -383,7 +382,7 @@ function fileDlgHtml() {
       <span class="tail"><span class="t-item">${fmtGb(e.size)}</span>${sel ? `<span class="badge sage">${ico('check', true)}${t('common.selected')}</span>` : ''}</span></button>`;
   };
   return `<div class="in">
-    <header class="dm-head"><div class="grow"><p class="t-meta mono">${esc(l.repo)}</p><h2 class="t-section" id="df-t">${t('assets.choose_a_model_file')}</h2></div><button class="icon-btn" data-action="fp-close" aria-label="${ta('common.close')}">${ico('close')}</button></header>
+    <header class="dm-head"><div class="grow"><p class="t-meta mono">${esc(l.repo)}</p><h2 class="t-section" id="df-t">${t('assets.choose_a_model_file')}</h2></div><button class="icon-btn" data-action="fp-close" aria-label="${ta('common.close')}" title="${ta('common.close')}">${ico('close')}</button></header>
     ${replacing ? `<div class="notice" id="fp-switch-note">${ico('refresh')}<div class="grow"><p class="t-item">${th('assets.switch_stops_the_running', { name: [S.instance.name || S.instance.repo, S.instance.file, S.instance.port].filter(Boolean).join(' · ') })}</p><p class="t-meta">${t('assets.the_new_model_loads_after')}</p></div></div>` : ''}
     ${FP.busy ? `<div class="notice" id="fp-busy" role="status">${ico('loader').replace('class="icon', 'class="icon spin')}<span class="grow">${t('assets.switching_and_loading')}</span></div>` : ''}
     <p class="t-meta">${t('assets.every_file_with_its_role')}</p>

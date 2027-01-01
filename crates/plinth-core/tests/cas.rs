@@ -1,6 +1,7 @@
 mod common;
 
 use std::fs;
+use std::path::Path;
 
 use common::*;
 use plinth_core::cas::{Cas, CopyPolicy, GcKind, ImportOptions, Placement, Storage};
@@ -254,6 +255,48 @@ fn materialize_copy_does_not_propagate_a_corrupt_blob() {
 }
 
 #[test]
+fn importing_a_same_size_corrupt_blob_repairs_it_instead_of_reusing_it() {
+    let s = Scratch::new();
+    let data = b"0123456789";
+    let src = s.write_src("a.bin", data);
+    // Import by copy so the stored blob is independent of `src` and can be corrupted in place.
+    let hash = {
+        let mut cas = Cas::open_with_linker(s.store(), Box::new(CrossVolumeLinker)).unwrap();
+        cas.import(&src, &ImportOptions { copy: CopyPolicy::allow(), ..opts() }).unwrap().hash
+    };
+    let blob = s.store().join("sha256").join(&hash[..2]).join(&hash);
+    fs::write(&blob, b"0123456780").unwrap(); // same length, different content
+
+    // Importing the real bytes again must not hand back `AlreadyPresent` while the stored copy is corrupt.
+    let good = s.write_src("good.bin", data);
+    let mut cas = Cas::open(s.store()).unwrap();
+    let out = cas.import(&good, &opts()).unwrap();
+    assert_eq!(out.hash, hash);
+    assert_eq!(out.placement, Placement::Hardlinked);
+    assert!(out.warnings.iter().any(|w| w.contains("corrupt")), "{:?}", out.warnings);
+    assert_eq!(fs::read(&out.blob).unwrap(), data);
+    assert!(cas.verify_blob(&hash).is_ok());
+}
+
+#[test]
+fn materialize_refuses_to_hardlink_a_same_size_corrupt_blob() {
+    let s = Scratch::new();
+    let data = b"0123456789";
+    let src = s.write_src("a.bin", data);
+    let hash = {
+        let mut cas = Cas::open_with_linker(s.store(), Box::new(CrossVolumeLinker)).unwrap();
+        cas.import(&src, &ImportOptions { copy: CopyPolicy::allow(), ..opts() }).unwrap().hash
+    };
+    fs::write(s.store().join("sha256").join(&hash[..2]).join(&hash), b"0123456780").unwrap();
+
+    let cas = Cas::open(s.store()).unwrap();
+    let dest = s.engine("a.bin");
+    let err = cas.materialize(&hash, &dest, CopyPolicy::forbid()).unwrap_err();
+    assert!(matches!(err, Error::CorruptBlob { .. }), "{err:?}");
+    assert!(!dest.exists(), "a corrupt blob was hardlinked into place");
+}
+
+#[test]
 fn corrupt_blobs_are_detected() {
     let s = Scratch::new();
     let mut cas = Cas::open_with_linker(s.store(), Box::new(CrossVolumeLinker)).unwrap();
@@ -408,3 +451,346 @@ fn blob_path_cannot_escape_the_store() {
     }
 }
 
+
+#[test]
+fn importing_a_symlink_stores_a_regular_blob_that_survives_source_removal() {
+    let s = Scratch::new();
+    let target = s.write_src("target.bin", b"linked bytes");
+    let link = s.src("link.bin");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    #[cfg(windows)]
+    {
+        if std::os::windows::fs::symlink_file(&target, &link).is_err() {
+            eprintln!("skipped: this machine did not let the test make a file symlink");
+            return;
+        }
+    }
+    let mut cas = Cas::open(s.store()).unwrap();
+    let out = cas.import(&link, &opts()).unwrap();
+    assert_eq!(out.hash, hash_of(b"linked bytes"));
+    assert_eq!(out.placement, Placement::Hardlinked);
+    let meta = fs::symlink_metadata(&out.blob).unwrap();
+    assert!(meta.file_type().is_file() && !meta.file_type().is_symlink(), "the blob is a regular file, not a link");
+    assert_eq!(fs::read(&out.blob).unwrap(), b"linked bytes");
+    fs::remove_file(&link).unwrap();
+    fs::remove_file(&target).unwrap();
+    assert_eq!(fs::read(&out.blob).unwrap(), b"linked bytes", "deleting the source link and target must not break the blob");
+    assert!(cas.verify_blob(&out.hash).is_ok());
+}
+
+#[cfg(any(windows, unix))]
+fn make_dir_link(link: &Path, target: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link.to_string_lossy().replace('/', "\\"))
+            .arg(target.to_string_lossy().replace('/', "\\"))
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+}
+
+#[cfg(any(windows, unix))]
+#[test]
+fn gc_does_not_follow_a_linked_sha256_or_tmp_directory_outside_the_store() {
+    let s = Scratch::new();
+    let mut cas = Cas::open(s.store()).unwrap();
+    let src = s.write_src("tracked.bin", b"tracked");
+    let tracked = cas.import(&src, &ImportOptions { manifest: Some("m".into()), ..opts() }).unwrap();
+
+    let outside = s.src("outside-store");
+    fs::create_dir_all(&outside).unwrap();
+
+    // Redirect store/sha256 to an outside shard tree and store/tmp to an outside folder. A naive
+    // GC would list and delete these outside files as untracked blobs/tmp leftovers.
+    fs::rename(s.store().join("sha256"), outside.join("sha256")).unwrap();
+    let h = "ab".repeat(32);
+    let outside_blob = outside.join("sha256").join("ab").join(&h);
+    fs::create_dir_all(outside_blob.parent().unwrap()).unwrap();
+    fs::write(&outside_blob, b"outside blob").unwrap();
+    fs::remove_dir_all(s.store().join("tmp")).unwrap();
+    fs::create_dir_all(outside.join("tmp")).unwrap();
+    let outside_tmp = outside.join("tmp").join("victim");
+    fs::write(&outside_tmp, b"outside tmp").unwrap();
+    let ok1 = make_dir_link(&s.store().join("sha256"), &outside.join("sha256"));
+    let ok2 = make_dir_link(&s.store().join("tmp"), &outside.join("tmp"));
+    #[cfg(windows)]
+    if !ok1 || !ok2 { return; }
+    #[cfg(unix)]
+    assert!(ok1 && ok2);
+    let initial_blob = tracked.blob.clone();
+
+    let dry = cas.gc(false).unwrap();
+    assert!(dry.items.is_empty(), "linked directories must not be scanned: {:?}", dry.items);
+    cas.gc(true).unwrap();
+    assert_eq!(fs::read(&outside_blob).unwrap(), b"outside blob", "outside blob must survive GC");
+    assert_eq!(fs::read(&outside_tmp).unwrap(), b"outside tmp", "outside tmp file must survive GC");
+    assert!(initial_blob.exists(), "the tracked store blob is untouched");
+}
+
+#[cfg(any(windows, unix))]
+fn remove_dir_link(link: &Path) {
+    #[cfg(windows)]
+    let _ = fs::remove_dir(link);
+    #[cfg(unix)]
+    let _ = fs::remove_file(link);
+}
+
+#[cfg(unix)]
+fn make_file_link(link: &Path, target: &Path) -> bool {
+    std::os::unix::fs::symlink(target, link).is_ok()
+}
+
+#[cfg(windows)]
+fn make_file_link(link: &Path, target: &Path) -> bool {
+    std::os::windows::fs::symlink_file(target, link).is_ok()
+}
+
+#[cfg(any(windows, unix))]
+#[test]
+fn cas_open_and_import_refuse_linked_store_sha256_tmp_and_shard() {
+    // The store root itself redirected to an outside folder.
+    {
+        let s = Scratch::new();
+        let outside = s.src("outside-store");
+        fs::create_dir_all(&outside).unwrap();
+        let link = s.store();
+        assert!(make_dir_link(&link, &outside), "could not make a directory link");
+        let err = match Cas::open(&link) { Ok(_) => panic!("a linked store root must be refused"), Err(e) => e };
+        assert!(matches!(err, Error::OutsideRoot { .. }), "{err:?}");
+        assert!(!outside.join("sha256").exists() && !outside.join("tmp").exists(), "nothing was created outside");
+        remove_dir_link(&link);
+    }
+    // A linked sha256 or tmp directory before the store is opened.
+    for name in ["sha256", "tmp"] {
+        let s = Scratch::new();
+        fs::create_dir_all(s.store()).unwrap();
+        let outside = s.src(&format!("outside-open-{name}"));
+        fs::create_dir_all(&outside).unwrap();
+        let link = s.store().join(name);
+        assert!(make_dir_link(&link, &outside), "could not make a directory link");
+        let err = match Cas::open(s.store()) { Ok(_) => panic!("a linked store child must be refused"), Err(e) => e };
+        assert!(matches!(err, Error::OutsideRoot { .. }), "{name}: {err:?}");
+        assert!(fs::read_dir(&outside).unwrap().next().is_none(), "{name}: nothing was written outside");
+        remove_dir_link(&link);
+    }
+    // A linked sha256/tmp swapped in after open must refuse the import before any outside write.
+    for name in ["sha256", "tmp"] {
+        let s = Scratch::new();
+        let mut cas = Cas::open(s.store()).unwrap();
+        let outside = s.src(&format!("outside-import-{name}"));
+        fs::create_dir_all(&outside).unwrap();
+        let link = s.store().join(name);
+        fs::remove_dir(&link).unwrap();
+        assert!(make_dir_link(&link, &outside), "could not make a directory link");
+        let src = s.write_src("model.gguf", b"model payload that must stay inside");
+        let err = cas.import(&src, &opts()).unwrap_err();
+        assert!(matches!(err, Error::OutsideRoot { .. }), "{name}: {err:?}");
+        assert!(fs::read_dir(&outside).unwrap().next().is_none(), "{name}: no model bytes outside");
+        assert!(cas.index().blobs.is_empty());
+        assert_eq!(fs::read(&src).unwrap(), b"model payload that must stay inside", "source untouched");
+        remove_dir_link(&link);
+    }
+    // A linked shard directory: the staging hash stays in tmp, and nothing is renamed outside.
+    {
+        let s = Scratch::new();
+        let mut cas = Cas::open(s.store()).unwrap();
+        let data = b"shard model payload";
+        let hash = hash_of(data);
+        let src = s.write_src("shard.gguf", data);
+        let outside = s.src("outside-shard");
+        fs::create_dir_all(&outside).unwrap();
+        let shard = s.store().join("sha256").join(&hash[..2]);
+        assert!(make_dir_link(&shard, &outside), "could not make a directory link");
+        let err = cas.import(&src, &opts()).unwrap_err();
+        assert!(matches!(err, Error::OutsideRoot { .. }), "{err:?}");
+        assert!(fs::read_dir(&outside).unwrap().next().is_none(), "nothing renamed into the linked shard");
+        assert!(cas.index().blobs.is_empty());
+        assert_eq!(fs::read_dir(s.store().join("tmp")).unwrap().count(), 0, "staging file cleaned");
+        remove_dir_link(&shard);
+    }
+}
+
+#[cfg(any(windows, unix))]
+fn assert_materialize_rejects_linked_store_dir(level: &str) {
+    let s = Scratch::new();
+    let data = bytes(4096, 7);
+    let src = s.write_src("model.gguf", &data);
+    let mut cas = Cas::open(s.store()).unwrap();
+    let out = cas.import(&src, &opts()).unwrap();
+    let hash = out.hash.clone();
+    let prefix = hash[..2].to_string();
+    let outside = s.src(&format!("outside-materialize-{level}"));
+    let outside_blob;
+    if level == "sha256" {
+        fs::create_dir_all(&outside).unwrap();
+        fs::rename(s.store().join("sha256"), outside.join("sha256")).unwrap();
+        outside_blob = outside.join("sha256").join(&prefix).join(&hash);
+        assert!(make_dir_link(&s.store().join("sha256"), &outside.join("sha256")), "could not make a directory link");
+    } else {
+        fs::create_dir_all(outside.join("sha256")).unwrap();
+        fs::rename(s.store().join("sha256").join(&prefix), outside.join("sha256").join(&prefix)).unwrap();
+        outside_blob = outside.join("sha256").join(&prefix).join(&hash);
+        assert!(make_dir_link(&s.store().join("sha256").join(&prefix), &outside.join("sha256").join(&prefix)), "could not make a directory link");
+    }
+    assert_eq!(fs::read(&outside_blob).unwrap(), data, "the outside folder holds the valid blob bytes");
+
+    assert_eq!(cas.stored_size(&hash), None, "{level}: size must not be read through a link");
+    let err = cas.verify_blob(&hash).unwrap_err();
+    assert!(matches!(err, Error::OutsideRoot { .. }), "{level}: verify: {err:?}");
+    let dest = s.engine("materialized.gguf");
+    let err = cas.materialize(&hash, &dest, CopyPolicy::forbid()).unwrap_err();
+    assert!(matches!(err, Error::OutsideRoot { .. }), "{level}: materialize: {err:?}");
+    assert!(!dest.exists(), "{level}: no materialized file from outside content");
+    assert_eq!(fs::read(&outside_blob).unwrap(), data, "{level}: outside content untouched");
+
+    if level == "sha256" {
+        remove_dir_link(&s.store().join("sha256"));
+    } else {
+        remove_dir_link(&s.store().join("sha256").join(&prefix));
+    }
+}
+
+#[cfg(any(windows, unix))]
+#[test]
+fn materialize_and_reads_refuse_linked_sha256_or_shard_and_never_use_outside_content() {
+    assert_materialize_rejects_linked_store_dir("shard");
+    assert_materialize_rejects_linked_store_dir("sha256");
+}
+
+#[cfg(any(windows, unix))]
+#[test]
+fn materialize_refuses_a_linked_blob_file_and_never_uses_outside_content() {
+    let s = Scratch::new();
+    let data = bytes(2048, 8);
+    let src = s.write_src("model.gguf", &data);
+    let mut cas = Cas::open(s.store()).unwrap();
+    let out = cas.import(&src, &opts()).unwrap();
+    let hash = out.hash.clone();
+    let outside_file = s.src("outside-blob.gguf");
+    fs::write(&outside_file, &data).unwrap();
+    // Move the blob out and leave a file link at its name.
+    fs::rename(&out.blob, &outside_file).unwrap();
+    if !make_file_link(&out.blob, &outside_file) {
+        eprintln!("skipping: this system could not make a file link");
+        return;
+    }
+    assert_eq!(fs::read(&outside_file).unwrap(), data, "outside content is valid but must not be used");
+    assert_eq!(cas.stored_size(&hash), None);
+    let err = cas.verify_blob(&hash).unwrap_err();
+    assert!(matches!(err, Error::OutsideRoot { .. }), "{err:?}");
+    let dest = s.engine("materialized.gguf");
+    let err = cas.materialize(&hash, &dest, CopyPolicy::forbid()).unwrap_err();
+    assert!(matches!(err, Error::OutsideRoot { .. }), "{err:?}");
+    assert!(!dest.exists());
+    assert_eq!(fs::read(&outside_file).unwrap(), data);
+    fs::remove_file(&out.blob).unwrap();
+}
+
+#[cfg(any(windows, unix))]
+#[test]
+fn gc_does_not_follow_a_linked_shard_outside_the_store() {
+    let s = Scratch::new();
+    let mut cas = Cas::open(s.store()).unwrap();
+    let src = s.write_src("tracked.bin", b"tracked");
+    let tracked = cas.import(&src, &ImportOptions { manifest: Some("m".into()), ..opts() }).unwrap();
+    let outside = s.src("outside-gc-shard");
+    let h = "ab".repeat(32);
+    let outside_shard = outside.join("sha256").join("ab");
+    let outside_blob = outside_shard.join(&h);
+    fs::create_dir_all(&outside_shard).unwrap();
+    fs::write(&outside_blob, b"outside shard blob").unwrap();
+    let shard = s.store().join("sha256").join("ab");
+    assert!(make_dir_link(&shard, &outside_shard), "could not make a directory link");
+    let dry = cas.gc(false).unwrap();
+    assert!(dry.items.is_empty(), "a linked shard must not be scanned: {:?}", dry.items);
+    cas.gc(true).unwrap();
+    assert_eq!(fs::read(&outside_blob).unwrap(), b"outside shard blob");
+    assert!(tracked.blob.exists());
+    remove_dir_link(&shard);
+}
+
+#[test]
+fn materialize_copy_fallback_does_not_touch_a_preexisting_partial_file() {
+    let s = Scratch::new();
+    let data = bytes(70_000, 9);
+    let src = s.write_src("a.bin", &data);
+    let hash = {
+        let mut cas = Cas::open_with_linker(s.store(), Box::new(CrossVolumeLinker)).unwrap();
+        cas.import(&src, &ImportOptions { copy: CopyPolicy::allow(), ..opts() }).unwrap().hash
+    };
+    let cas = Cas::open_with_linker(s.store(), Box::new(CrossVolumeLinker)).unwrap();
+    let dest = s.engine("copy/a.bin");
+    fs::create_dir_all(dest.parent().unwrap()).unwrap();
+    let user_partial = dest.with_file_name("a.bin.plinth-partial");
+    fs::write(&user_partial, b"user notes left here").unwrap();
+
+    let out = cas.materialize(&hash, &dest, CopyPolicy::allow()).unwrap();
+    assert_eq!(out.placement, Placement::Copied);
+    assert_eq!(fs::read(&dest).unwrap(), data);
+    assert_eq!(fs::read(&user_partial).unwrap(), b"user notes left here", "pre-existing partial file untouched");
+    assert_eq!(fs::read_dir(dest.parent().unwrap()).unwrap().count(), 2, "only dest and the user's file remain");
+}
+
+#[cfg(unix)]
+#[test]
+fn cas_open_refuses_a_linked_store_root_spelled_with_a_trailing_slash_or_dot() {
+    for suffix in ["/", "/."] {
+        let s = Scratch::new();
+        let outside = s.src("outside-spelling");
+        fs::create_dir_all(&outside).unwrap();
+        let link = s.store();
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let spelling = PathBuf::from(format!("{}{suffix}", link.display()));
+        let err = match Cas::open(&spelling) {
+            Ok(_) => panic!("a linked store root with suffix {suffix:?} must be refused"),
+            Err(e) => e,
+        };
+        assert!(matches!(err, Error::OutsideRoot { .. }), "{suffix}: {err:?}");
+        assert!(!outside.join("sha256").exists() && !outside.join("tmp").exists(), "{suffix}: nothing created outside");
+        fs::remove_file(&link).unwrap();
+    }
+}
+
+#[test]
+fn saving_the_index_does_not_touch_a_preexisting_sibling_temp_entry() {
+    for as_dir in [false, true] {
+        let s = Scratch::new();
+        let mut cas = Cas::open(s.store()).unwrap();
+        let user_tmp = s.store().join("index.json.tmp");
+        if as_dir {
+            fs::create_dir(&user_tmp).unwrap();
+            fs::write(user_tmp.join("note.txt"), b"user notes").unwrap();
+        } else {
+            fs::write(&user_tmp, b"user temp file").unwrap();
+        }
+        let src = s.write_src("a.bin", b"index save");
+        cas.import(&src, &opts()).unwrap();
+        if as_dir {
+            assert_eq!(fs::read(user_tmp.join("note.txt")).unwrap(), b"user notes", "sibling temp directory untouched");
+        } else {
+            assert_eq!(fs::read(&user_tmp).unwrap(), b"user temp file", "sibling temp file untouched");
+        }
+        assert!(s.store().join("index.json").is_file());
+    }
+}
+
+#[test]
+fn gc_removes_an_abandoned_hidden_index_temp_left_in_tmp() {
+    let s = Scratch::new();
+    let mut cas = Cas::open(s.store()).unwrap();
+    let stale = s.store().join("tmp").join(".index.json.tmp-1-abc-0");
+    fs::write(&stale, b"interrupted index").unwrap();
+    let report = cas.gc(false).unwrap();
+    assert!(report.items.iter().any(|i| i.kind == GcKind::TmpLeftover && i.path == stale), "{:?}", report.items);
+    cas.gc(true).unwrap();
+    assert!(!stale.exists(), "GC cleans an interrupted index temp staged under tmp");
+}

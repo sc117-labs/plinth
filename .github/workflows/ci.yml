@@ -88,6 +88,11 @@ jobs:
           PLINTH_TEST_PYTHON: ${{ steps.python.outputs.python-path }}
         run: cargo test -p plinth-runtime -p plinth-engines -p plinth-cli --lib
 
+      # Local speech recognition: the shared module's pinned-pack/hotword tests and the vendored TinyASR unit tests.
+      # No model files, network, audio device or Tauri build.
+      - name: Speech recognition module tests (plinth-asr, tinyasr)
+        run: cargo test -p plinth-asr -p tinyasr --lib
+
       # The saved conversations: temporary folders only, no desktop build, no network. `grep` fails the step when no test ran.
       - name: Saved conversations tests (plinth-chatstore)
         shell: bash
@@ -246,6 +251,42 @@ jobs:
             if (!passed) throw new Error('No test of ' + group + ' ran')
             console.log(`${passed} tests of ${group} passed`)
           }
+
+      # Plinth Live: the filtered desktop lib step above does not include real::live::. Run those
+      # Rust tests in the same Windows job (reusing the desktop test binary compiled above) when a
+      # PR touches Live or the paths its tests use. The two #[ignore] workstation tests need the real
+      # engine/model and stay skipped; a filter that matches no test is a failure, like chats/byok.
+      - name: Plinth Live tests on related PRs
+        if: github.event_name == 'pull_request'
+        shell: node {0}
+        run: |
+          const { execFileSync, spawnSync } = require('node:child_process')
+          const desktop = 'crates/plinth-desktop/'
+          const changed = execFileSync('git', ['diff', '--name-only', 'HEAD^1', 'HEAD', '--',
+            '.github/workflows/ci.yml',
+            'Cargo.toml',
+            'Cargo.lock',
+            desktop + 'Cargo.toml',
+            desktop + 'src/lib.rs',
+            ...['live', 'mod.rs', 'state.rs', 'engine.rs', 'hw.rs', 'library.rs', 'prepare.rs', 'qeng.rs', 'cmds.rs', 'errors.rs'].map((name) => desktop + 'src/real/' + name),
+          ], { encoding: 'utf8' })
+          if (!changed.trim()) {
+            console.log('No Plinth Live-related changes')
+            process.exit(0)
+          }
+          const { stdout, status, error } = spawnSync('cargo', ['test', '--locked', '--offline', '-p', 'plinth-desktop', '--lib', '--',
+            '--format', 'pretty', '--color', 'never', 'real::live::'],
+            { encoding: 'utf8', stdio: ['ignore', 'pipe', 'inherit'], maxBuffer: 64 * 1024 * 1024 })
+          console.log(stdout)
+          if (status !== 0) throw new Error(`The Plinth Live tests ended with ${error || status}`)
+          const lines = stdout.split(/\r?\n/)
+          const passed = lines.filter((line) => line.startsWith('test real::live::') && line.endsWith(' ... ok')).length
+          const ignored = lines.filter((line) => line.startsWith('test real::live::') && line.includes(' ... ignored')).length
+          for (const name of ['live_e2e_real_engine_voice_asks_hardware_tool_and_speaks_answer', 'live_e2e_real_engine_voice_asks_start_model_confirmation_then_starts']) {
+            if (!lines.some((line) => line.startsWith('test real::live::tests::' + name + ' ... ignored'))) throw new Error('Real-device test must stay ignored in CI: ' + name)
+          }
+          if (!passed) throw new Error('No test of real::live:: ran')
+          console.log(`${passed} tests of real::live:: passed; ${ignored} ignored`)
 
       # Office files are read by the program started again (src/office.rs), so this needs the program itself. No window is opened.
       - name: Office files on related PRs

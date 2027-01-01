@@ -15,6 +15,7 @@ mod pi_full;
 mod tls;
 mod tools;
 mod history;
+mod live_pi;
 
 use super::{
     cloud::{self, Service},

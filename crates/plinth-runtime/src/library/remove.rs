@@ -20,7 +20,7 @@ use plinth_core::manifest::Variant;
 use plinth_core::msg::{Code, Coded};
 use serde::{Deserialize, Serialize};
 
-use super::{binding_recovery, forget_folder, import_sidecar, settings_lock, strip_verbatim, Library, MANIFEST_FILE};
+use super::{binding_recovery, forget_folder, import_sidecar, settings_lock, strip_verbatim, Library, IMPORT_SIDECAR, MANIFEST_FILE};
 use crate::error::{Error, IoContext, Result};
 use crate::filelock::{self, FileIdentity, LockError, LockKind};
 use crate::recycle::Recycler;
@@ -106,7 +106,7 @@ impl Library {
     fn remove_model_checked(
         &self, id: &str, delete_sources: bool, expected: Option<&[RemovalFile]>, recycler: &dyn Recycler,
     ) -> Result<RemovalOutcome> {
-        let _guard = self.lock_store();
+        let _guard = self.lock_store()?;
         self.remove_model_locked(id, delete_sources, expected, recycler)
     }
 
@@ -123,6 +123,10 @@ impl Library {
         // legacy sidecar only when that file already exists.
         let _settings_lock = settings_lock::FolderSettingsLock::acquire_existing(&folder)
             .map_err(settings_lock::SettingsLockError::into_error)?;
+        {
+            let mut cas = self.open_cas()?;
+            self.recover_pending_replacement_locked(&folder, &mut cas)?;
+        }
         self.remove_folder_locked(&folder, delete_sources, expected, recycler)
     }
 
@@ -190,8 +194,29 @@ impl Library {
                 recycled.push(s.path.clone());
             }
         }
-        // Plinth's record: the model folder (manifest, sidecar and the links), then the blobs no manifest references.
-        remove_tree(&plan.model_dir)?;
+        // Plinth's own files only: the manifest, the sidecar and the links/manifest-listed files.
+        // Anything else a person put in the model folder is left untouched; empty folders Plinth
+        // made are removed afterwards without ever deleting a non-empty one.
+        let mut dirs_to_prune: BTreeSet<PathBuf> = BTreeSet::new();
+        for f in &plan.library_files {
+            if plain_file(&f.path)? {
+                fs::remove_file(&f.path).at(&f.path)?;
+            }
+            let mut parent = f.path.parent();
+            while let Some(dir) = parent {
+                if !dir.starts_with(&plan.model_dir) || dir == plan.model_dir {
+                    break;
+                }
+                dirs_to_prune.insert(dir.to_path_buf());
+                parent = dir.parent();
+            }
+        }
+        for dir in dirs_to_prune.iter().rev() {
+            let _ = fs::remove_dir(dir);
+        }
+        if matches!(plain_directory(&plan.model_dir), Ok(true)) {
+            let _ = fs::remove_dir(&plan.model_dir);
+        }
         // A listing kept for this folder (see folder_index) must not be served after it is gone.
         forget_folder(self.root(), &plan.model_dir);
         // the repository folder of an import is Plinth's own too: it goes when it holds no other revision
@@ -312,7 +337,7 @@ impl Library {
 
     /// The manifest ids a folder's files can be referenced under: the manifest's own id, and the downloader's
     /// `owner/repo@revision`.
-    fn removal_ref_ids(&self, folder: &Path, manifest_id: Option<&str>) -> Vec<String> {
+    pub(crate) fn removal_ref_ids(&self, folder: &Path, manifest_id: Option<&str>) -> Vec<String> {
         let mut ids: Vec<String> = Vec::new();
         if let Some(m) = manifest_id {
             ids.push(m.to_string());
@@ -329,7 +354,7 @@ impl Library {
         ids
     }
 
-    fn removal_plan_for(&self, folder: &Path, delete_sources: bool) -> Result<RemovalPlan> {
+    pub(crate) fn removal_plan_for(&self, folder: &Path, delete_sources: bool) -> Result<RemovalPlan> {
         let manifest_path = folder.join(MANIFEST_FILE);
         let manifest = Variant::load(&manifest_path).ok();
         let reference_ids = self.removal_ref_ids(folder, manifest.as_ref().map(|v| v.id.as_str()));
@@ -337,8 +362,44 @@ impl Library {
         let parts: Vec<String> = rel.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
         let id = if parts.len() >= 3 { format!("{}/{}@{}", parts[0], parts[1], parts[2]) } else { rel.to_string_lossy().replace('\\', "/") };
 
+        // Only Plinth's own files are removed: the manifest, the import sidecar and the
+        // regular files the manifest lists. A file a person put in the folder themselves is
+        // not part of the record and is never counted or deleted.
         let mut library_files = Vec::new();
-        walk_files(folder, &mut library_files)?;
+        let mut seen_paths: BTreeSet<PathBuf> = BTreeSet::new();
+        // Plinth's per-model settings record, its lock sidecar and its temporary name live in the model folder
+        // too and belong to Plinth's record, not to the person's model files.
+        for name in [MANIFEST_FILE, IMPORT_SIDECAR, "plinth.model.json", "plinth.model.json.lock", "plinth.model.json.tmp"] {
+            let p = folder.join(name);
+            if plain_file(&p)? && seen_paths.insert(p.clone()) {
+                let size = fs::metadata(&p).at(&p)?.len();
+                library_files.push(RemovalFile { path: p.clone(), size, link_count: link_count(&p), identity: None });
+            }
+        }
+        if let Some(manifest) = manifest.as_ref() {
+            for f in &manifest.files {
+                let Some(p) = file_below(folder, &f.path) else { continue };
+                if !plain_file(&p)? || !seen_paths.insert(p.clone()) {
+                    continue;
+                }
+                let size = fs::metadata(&p).at(&p)?.len();
+                library_files.push(RemovalFile { path: p.clone(), size, link_count: link_count(&p), identity: None });
+            }
+        } else if fs::symlink_metadata(&manifest_path).is_err() {
+            // A model folder with no manifest at all (placed in the library by hand or by an old
+            // build): there is no record to tell model files from anything else, so remove the
+            // files the library recognizes as model files and keep unknown user files.
+            let mut legacy = Vec::new();
+            walk_legacy_files(folder, folder, &mut legacy)?;
+            for p in legacy {
+                if !plain_file(&p)? || !seen_paths.insert(p.clone()) {
+                    continue;
+                }
+                let size = fs::metadata(&p).at(&p)?.len();
+                library_files.push(RemovalFile { path: p.clone(), size, link_count: link_count(&p), identity: None });
+            }
+        }
+        library_files.sort_by(|a, b| a.path.cmp(&b.path));
         let library_bytes = library_files.iter().map(|f| f.size).sum();
 
         // The store blobs this model references that no other manifest references: they go with it.
@@ -535,32 +596,87 @@ fn has_any_file(dir: &Path) -> bool {
     fs::read_dir(dir).is_ok_and(|mut rd| rd.next().is_some())
 }
 
-/// Every regular file below `dir`, with its size and link count. Symlinks are skipped.
-fn walk_files(dir: &Path, out: &mut Vec<RemovalFile>) -> Result<()> {
-    for e in fs::read_dir(dir).at(dir)? {
-        let e = e.at(dir)?;
-        let ft = e.file_type().at(e.path())?;
-        if ft.is_dir() && plain_directory(&e.path())? {
-            walk_files(&e.path(), out)?;
-        } else if ft.is_file() {
-            let p = e.path();
-            let size = e.metadata().map(|m| m.len()).unwrap_or(0);
-            out.push(RemovalFile { path: p.clone(), size, link_count: link_count(&p), identity: None });
+/// A plain regular file: not a symlink, junction or another reparse point.
+fn plain_file(path: &Path) -> Result<bool> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(Error::io(path, e)),
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Ok(false);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Ok(false);
         }
     }
-    out.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(true)
+}
+
+/// Model files of a folder without a manifest: only entries the library itself recognizes as model
+/// content (weights, tokenizers, projectors and configs), reached through plain directories.
+fn walk_legacy_files(base: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    let rd = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(Error::io(dir, e)),
+    };
+    for e in rd {
+        let e = e.at(dir)?;
+        let path = e.path();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(Error::io(&path, e)),
+        };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
+        if plain_directory(&path)? {
+            if path != base {
+                walk_legacy_files(base, &path, out)?;
+            }
+        } else if plain_file(&path)? && super::is_model_file(&path) {
+            out.push(path);
+        }
+    }
+    out.sort();
     Ok(())
 }
 
-/// Deletes a model folder below `models/`, and nothing outside it.
-fn remove_tree(dir: &Path) -> Result<()> {
-    let meta = fs::symlink_metadata(dir).at(dir)?;
-    if meta.is_dir() {
-        fs::remove_dir_all(dir).at(dir)?;
-    } else {
-        fs::remove_file(dir).at(dir)?;
+/// A manifest path inside `folder`, reached through plain directories only. `None` for an
+/// unsafe path or one that is not there; never follows a link or a junction.
+fn file_below(folder: &Path, rel: &str) -> Option<PathBuf> {
+    let mut out = folder.to_path_buf();
+    let mut parts = rel.split(['/', '\\']).filter(|s| !s.is_empty());
+    let first = parts.next()?;
+    if first == "." || first == ".." || rel.starts_with('/') || rel.starts_with('\\') {
+        return None;
     }
-    Ok(())
+    for part in std::iter::once(first).chain(parts) {
+        if part == "." || part == ".." || part.contains(':') {
+            return None;
+        }
+        out.push(part);
+    }
+    if out == folder || !out.starts_with(folder) {
+        return None;
+    }
+    let mut parent = out.parent();
+    while let Some(dir) = parent {
+        if dir == folder {
+            break;
+        }
+        match plain_directory(dir) {
+            Ok(true) => {}
+            _ => return None,
+        }
+        parent = dir.parent();
+    }
+    Some(out)
 }
 
 
@@ -862,6 +978,51 @@ mod tests {
         assert!(out.recycled.is_empty());
         assert!(!dir.exists());
         assert_eq!(fs::read(src.join("m.gguf")).unwrap(), b"weights on another volume");
+    }
+
+    #[test]
+    fn a_user_file_added_beside_the_links_is_kept_when_the_model_is_removed() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("models").join("Picked");
+        write(&src.join("Picked-Q4_K_M.gguf"), &vec![8u8; 2048]);
+        write(&src.join("tokenizer.json"), b"{}");
+        let lib = lib_in(&d);
+        lib.import_folder(&src, &NullSink).unwrap();
+        let dir = lib.model_dir("local", "Picked", "imported").unwrap();
+        // A file the person places inside the library model folder themselves is not part of the manifest.
+        write(&dir.join("my-notes.txt"), b"keep these bytes");
+        write(&dir.join("sub").join("keep.bin"), b"user subfolder");
+        write(&dir.join("extra-Q8_0.gguf"), b"a separate weight the person put here");
+
+        let plan = lib.model_removal("local/Picked@imported", false).unwrap();
+        assert!(plan.library_files.iter().all(|f| !f.path.ends_with("my-notes.txt") && !f.path.ends_with("keep.bin") && !f.path.ends_with("extra-Q8_0.gguf")), "{plan:?}");
+        let out = lib.remove_model("local/Picked@imported", false).unwrap();
+        assert_eq!(out.plan, plan);
+        assert!(dir.is_dir(), "the folder stays while it holds the person's files");
+        assert_eq!(fs::read(dir.join("my-notes.txt")).unwrap(), b"keep these bytes");
+        assert_eq!(fs::read(dir.join("sub").join("keep.bin")).unwrap(), b"user subfolder");
+        assert_eq!(fs::read(dir.join("extra-Q8_0.gguf")).unwrap(), b"a separate weight the person put here");
+        assert!(!dir.join(MANIFEST_FILE).exists() && !dir.join(IMPORT_SIDECAR).exists(), "Plinth's own record is gone");
+        assert!(!dir.join("Picked-Q4_K_M.gguf").exists() && !dir.join("tokenizer.json").exists(), "the manifest's links are gone");
+    }
+
+    #[test]
+    fn only_the_manifests_files_are_removed_from_a_nested_model_folder() {
+        let d = tempfile::tempdir().unwrap();
+        let src = d.path().join("Nested");
+        write(&src.join("nested-Q4_K_M.gguf"), b"weights");
+        write(&src.join("sub").join("tokenizer.json"), b"{}");
+        let lib = lib_in(&d);
+        lib.import_folder(&src, &NullSink).unwrap();
+        let dir = lib.model_dir("local", "Nested", "imported").unwrap();
+        write(&dir.join("sub").join("user.txt"), b"keep");
+
+        let plan = lib.model_removal("local/Nested@imported", false).unwrap();
+        assert_eq!(plan.library_files.len(), 4, "{plan:?}");
+        lib.remove_model("local/Nested@imported", false).unwrap();
+        assert!(!dir.join("nested-Q4_K_M.gguf").exists());
+        assert!(!dir.join("sub").join("tokenizer.json").exists());
+        assert_eq!(fs::read(dir.join("sub").join("user.txt")).unwrap(), b"keep", "a user file in a model subfolder is kept");
     }
 
     #[test]

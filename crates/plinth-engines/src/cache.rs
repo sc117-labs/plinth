@@ -32,6 +32,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use plinth_runtime::library::partial_names;
+use plinth_runtime::path_safe::{is_plain_directory, is_plain_file, metadata_is_link};
 
 use crate::instances::InstanceStore;
 use crate::library::Library;
@@ -153,7 +154,13 @@ pub fn clean(root: &Path, keep: usize, confirm: bool) -> Result<Outcome, Refusal
     }
     let plan = scan(root, keep);
     let mut out = Outcome::default();
+    let downloads = root.join("downloads");
+    let runs = root.join("runs");
     for a in &plan.archives {
+        if !is_plain_directory(&downloads) || !is_plain_file(&a.path) {
+            out.failed.push(Failure { path: a.path.clone(), reason: "it is a link or outside the plain downloads folder, so it was not deleted".into() });
+            continue;
+        }
         match std::fs::remove_file(&a.path) {
             Ok(()) => {
                 out.archives_removed += 1;
@@ -163,6 +170,10 @@ pub fn clean(root: &Path, keep: usize, confirm: bool) -> Result<Outcome, Refusal
         }
     }
     for r in &plan.runs {
+        if !is_plain_directory(&runs) || !is_plain_directory(&r.path) {
+            out.failed.push(Failure { path: r.path.clone(), reason: "it is a link or outside the plain runs folder, so it was not deleted".into() });
+            continue;
+        }
         match std::fs::remove_dir_all(&r.path) {
             Ok(()) => {
                 out.runs_removed += 1;
@@ -177,15 +188,18 @@ pub fn clean(root: &Path, keep: usize, confirm: bool) -> Result<Outcome, Refusal
 /// The complete installer archives directly in `downloads/`. A `.part` file is an unfinished download and is never one
 /// of them; `quarantine/` holds a file a checksum refused and is left as it is.
 fn archives(downloads: &Path) -> Vec<Item> {
+    if !is_plain_directory(downloads) {
+        return Vec::new();
+    }
     let Ok(rd) = std::fs::read_dir(downloads) else { return Vec::new() };
     let mut out: Vec<Item> = rd
         .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter(|e| is_plain_file(&e.path()))
         .filter(|e| is_installer_archive(&e.file_name().to_string_lossy()))
         .filter(|e| !open_by_another_program(&e.path()))
         .filter_map(|e| {
             let path = e.path();
-            let bytes = e.metadata().ok()?.len();
+            let bytes = std::fs::metadata(&path).ok()?.len();
             Some(Item { path, bytes })
         })
         .collect();
@@ -223,10 +237,13 @@ fn runs_older_than(lib: &Library, keep: usize) -> (Vec<Item>, usize) {
 /// Every folder under `runs/` whose name starts with a run stamp, oldest first. Anything else in that folder (a file, a
 /// folder of another shape) is not a run of Plinth's and is never listed.
 fn run_dirs(runs: &Path) -> Vec<(String, PathBuf)> {
+    if !is_plain_directory(runs) {
+        return Vec::new();
+    }
     let Ok(rd) = std::fs::read_dir(runs) else { return Vec::new() };
     let mut out: Vec<(String, PathBuf)> = rd
         .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter(|e| is_plain_directory(&e.path()))
         .filter_map(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
             let path = e.path();
@@ -271,6 +288,9 @@ fn run_logs_open(dir: &Path) -> bool {
 /// The bytes a folder holds, all the way down.
 fn tree_bytes(path: &Path) -> u64 {
     let Ok(md) = std::fs::symlink_metadata(path) else { return 0 };
+    if metadata_is_link(&md) {
+        return 0;
+    }
     if md.is_file() {
         return md.len();
     }
@@ -430,5 +450,73 @@ mod tests {
         std::fs::create_dir_all(root.join("runs").join("a-folder-of-someone-else")).unwrap();
         let plan = scan(&root, 1);
         assert_eq!(names(&plan.runs), vec!["20260101-000000-llama_cpp".to_string()]);
+    }
+
+    fn make_dir_link(link: &Path, target: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link.to_string_lossy().replace('/', "\\"))
+                .arg(target.to_string_lossy().replace('/', "\\"))
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = (link, target);
+            false
+        }
+    }
+
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn cache_scan_and_clean_do_not_follow_linked_downloads_or_runs_outside_the_library() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("lib");
+        let outside = t.path().join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(outside.join("downloads")).unwrap();
+        std::fs::create_dir_all(outside.join("runs/20260101-000000-cpu")).unwrap();
+        let outside_archive = outside.join("downloads/leftover.zip");
+        std::fs::write(&outside_archive, b"outside zip").unwrap();
+        let outside_log = outside.join("runs/20260101-000000-cpu/stdout.log");
+        std::fs::write(&outside_log, b"outside log").unwrap();
+        let ok1 = make_dir_link(&root.join("downloads"), &outside.join("downloads"));
+        let ok2 = make_dir_link(&root.join("runs"), &outside.join("runs"));
+        #[cfg(windows)]
+        if !ok1 || !ok2 { return; }
+        #[cfg(unix)]
+        assert!(ok1 && ok2);
+
+        let plan = scan(&root, 1);
+        assert!(plan.archives.is_empty() && plan.runs.is_empty(), "no outside entry may be listed: {plan:?}");
+        let out = clean(&root, 1, true).unwrap();
+        assert_eq!((out.archives_removed, out.runs_removed), (0, 0));
+        assert_eq!(std::fs::read(&outside_archive).unwrap(), b"outside zip");
+        assert_eq!(std::fs::read(&outside_log).unwrap(), b"outside log");
+    }
+
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn a_linked_run_folder_inside_runs_is_not_listed_or_deleted() {
+        let (_t, root) = library("linked-run", &["20260103-000000-llama_cpp"]);
+        let outside = root.parent().unwrap().join("outside-run");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("keep.txt"), b"keep").unwrap();
+        let link = root.join("runs/20260101-000000-llama_cpp");
+        if !make_dir_link(&link, &outside) {
+            return;
+        }
+        let plan = scan(&root, 1);
+        assert!(plan.runs.is_empty(), "the junction itself is not an ordinary run folder: {plan:?}");
+        clean(&root, 1, true).unwrap();
+        assert_eq!(std::fs::read(outside.join("keep.txt")).unwrap(), b"keep");
     }
 }

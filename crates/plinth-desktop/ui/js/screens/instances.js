@@ -3,7 +3,7 @@
 // the run folder's own log. The list is read when the page opens and again after every operation: the answer is the
 // state after the operation, never a promise. Creating and removing definitions is the next slice (the CLI writes them
 // today, `plinth instance create`), so this page never fakes a form for it.
-import { $, esc, ico, toast, bad, applyVars, hint, gatewayBase, ENGINE_NAME, ENGINE_BADGE, ENGINE_ICON } from '../util.js';
+import { $, esc, ico, toast, bad, applyVars, hint, gatewayBase, ENGINE_NAME, ENGINE_BADGE, ENGINE_ICON, infoButton, infoLine, tabBar, errorBlock, openDlg, closeDlg, go } from '../util.js';
 import { S, loadInstances, loadInstanceLogs, instancesScopeToken } from '../store.js';
 import { api } from '../api.js';
 import { t, raw, th, msgText } from '../i18n.js';
@@ -187,11 +187,10 @@ function apiCard() {
     <p class="t-meta">${t('instances.api_note')}</p>`
     : `<div class="ins-routing" data-routing="off" data-routing-source="${esc(i.routingSource || 'desktop')}">
       ${base ? `<p class="t-meta ins-api-note">${esc(t('instances.api_note_off'))}</p>` : ''}
-      <p class="t-item">${esc(t('instances.routing_off'))}</p>
-      ${foldMore('ins-routing', `<p class="t-meta">${esc(t('instances.routing_off_hint', { alias: ALIAS_PATH }))}</p>`)}
+      <div class="title-info"><p class="t-meta">${esc(t('instances.routing_off'))}</p>${infoButton(t('instances.routing_off'), infoLine('info', esc(t('instances.routing_off_hint', { alias: ALIAS_PATH }))))}</div>
     </div>`;
   return `<section class="card ins-api" aria-labelledby="h-insapi">
-    <header><h2 class="t-card" id="h-insapi">${t('instances.api_title')}</h2>${hint('api')}</header>
+    <header><div class="title-info"><h2 class="t-card" id="h-insapi">${t('instances.api_title')}</h2>${hint('api')}</div></header>
     ${i.refused ? refusalBlock(i.refused) : ''}
     <div class="key-row">${address}</div>
     ${failure}
@@ -227,13 +226,14 @@ function logsCard() {
 export function render() {
   el().innerHTML = `
     <div class="page-head">
-      <div><p class="t-eyebrow">${t('instances.eyebrow')}</p><h1 class="t-display" id="h-instances" tabindex="-1">${t('common.instances')}</h1></div>
-      <p class="t-meta">${t('instances.intro')}</p>
+      <div><h1 class="t-display" id="h-instances" tabindex="-1">${t('common.studio')}</h1>
+        <p class="t-meta">${t('instances.intro')}</p></div>
     </div>
+    ${tabBar('workspace')}
     <div class="stack instances-page">
       ${apiCard()}
       <section class="card" aria-labelledby="h-inslist">
-        <header><h2 class="t-card" id="h-inslist">${t('instances.list_title')}</h2><span class="t-meta">${t('instances.list_note')}</span></header>
+        <header><h2 class="t-card" id="h-inslist">${t('instances.list_title')}</h2><button class="btn btn-primary sm" type="button" data-action="ins-new">${ico('plus', true)}${t('instances.new_setup')}</button></header>
         ${S.instances.opError ? refusalBlock(S.instances.opError) : ''}
         ${S.instances.error ? refusalBlock(S.instances.error) : ''}
         ${S.instances.busy ? `<p class="t-meta ins-busy" role="status">${esc(t('instances.busy', { alias: S.instances.busy.alias }))}</p>` : ''}
@@ -297,7 +297,63 @@ async function operate(btn, kind) {
   }
 }
 
+/* ---------- new model setup ---------- */
+/** Model files a setup can name: one per model (the first part of a split one), never a companion. The library's
+ *  own role (`file_kind` in real/library.rs) tells a model from a projector, draft layer or PLE table. */
+const modelFiles = () => S.library.flatMap((l) => (l.files || [])
+  .filter((f) => (f.kind || 'model') === 'model' && !/-(?!00001-)\d{5}-of-\d{5}\./.test(f.name))
+  .map((f) => ({ id: f.id, label: `${l.name} · ${f.name}`, engine: l.engine })));
+
+function setupDialog() {
+  const models = modelFiles();
+  const engines = S.engines.filter((e) => e.installed);
+  const head = `<h2 class="t-section" id="h-setup">${t('instances.new_setup')}</h2>`;
+  const cancel = `<button class="btn btn-ghost" type="button" data-action="dlg-close" data-dlg="dlg-setup">${t('common.cancel')}</button>`;
+  if (!models.length || !engines.length) {
+    const [text, action, label] = models.length ? ['instances.err_no_build', 'choose-engine', 'instances.go_engines'] : ['instances.setup_no_model', 'choose-file', 'common.choose_a_model'];
+    return `<div class="in">${head}<p class="t-item">${t(text)}</p><div class="foot">${cancel}<button class="btn btn-primary" type="button" data-action="ins-setup-go" data-to="${action}">${t(label)}</button></div></div>`;
+  }
+  const option = (value, label, chosen) => `<option value="${esc(value)}"${chosen ? ' selected' : ''}>${esc(label)}</option>`;
+  return `<div class="in">${head}
+    <div class="field"><label for="setup-model">${t('instances.setup_model')}</label><select class="input" id="setup-model">${models.map((m) => option(m.id, m.label)).join('')}</select></div>
+    <div class="field"><label for="setup-engine">${t('common.engine')}</label><select class="input" id="setup-engine">${engines.map((e) => option(e.id, ENGINE_NAME[e.id] || e.name, e.id === models[0].engine)).join('')}</select></div>
+    <div class="field"><label for="setup-name">${t('instances.setup_name')}</label><input class="input" id="setup-name" autocomplete="off" spellcheck="false" placeholder="coder"></div>
+    <details><summary>${t('tuning.engine_options')}</summary><div class="field"><label for="setup-context">${t('instances.setup_context')}</label><input class="input mono" id="setup-context" type="number" min="1" inputmode="numeric"></div></details>
+    <div id="setup-error"></div>
+    <div class="foot">${cancel}<button class="btn btn-primary" type="button" data-action="ins-save">${t('instances.setup_create')}</button></div>
+  </div>`;
+}
+
+async function saveSetup(button) {
+  const dlg = document.getElementById('dlg-setup');
+  const value = (id) => dlg.querySelector(`#${id}`)?.value.trim() || '';
+  const name = value('setup-name');
+  if (!name) { dlg.querySelector('#setup-name').focus(); return; }
+  button.disabled = true;
+  try {
+    // The backend builds the record by the command line's rules and its refusal is shown as it says it.
+    await api.instanceNew({ name, model: value('setup-model'), engine: value('setup-engine'), context: Number(value('setup-context')) || null });
+  } catch (e) {
+    button.disabled = false;
+    dlg.querySelector('#setup-error').innerHTML = errorBlock(e);
+    return;
+  }
+  closeDlg(dlg);
+  toast(t('instances.setup_done', { alias: name }), 'success');
+  await loadInstances().catch(() => {});
+}
+
 export const actions = {
+  'ins-new'() {
+    const dlg = document.getElementById('dlg-setup');
+    dlg.innerHTML = setupDialog();
+    openDlg(dlg);
+  },
+  'ins-save'(b) { return saveSetup(b); },
+  'ins-setup-go'(b) {
+    closeDlg(document.getElementById('dlg-setup'));
+    go(b.dataset.to === 'choose-engine' ? 'engines' : modelFiles().length ? 'models/downloaded' : 'models/find');
+  },
   // The page is its own reader: nothing else refreshes the definitions, so every operation ends by reading them again.
   async 'ins-reload'() { S.instances.opError = null; await loadInstances(); render(); },
   'ins-start'(b) { return operate(b, 'start'); },

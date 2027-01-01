@@ -35,6 +35,28 @@ pub const DEFAULT_API: &str = "https://api.github.com";
 pub const DEFAULT_WEB: &str = "https://github.com";
 pub const CACHE_TTL: Duration = Duration::from_secs(24 * 3600);
 
+/// How many bytes one metadata answer (release JSON, rate limit, signed list, feed) may have.
+const MAX_METADATA_BYTES: usize = 16 << 20;
+/// How many bytes one range request may ask for and accept.
+const MAX_RANGE_BYTES: u64 = 16 << 20;
+
+/// Read a response body in bounded chunks. A metadata or range answer from a mirror is not trusted
+/// to stay small because its Content-Length says so (or is absent); exceeding `cap` stops the read
+/// instead of buffering the whole answer in memory.
+async fn read_capped(mut response: reqwest::Response, cap: usize) -> std::result::Result<Vec<u8>, String> {
+    if response.content_length().is_some_and(|n| n > cap as u64) {
+        return Err(format!("the answer is larger than {cap} bytes"));
+    }
+    let mut bytes = Vec::with_capacity(response.content_length().unwrap_or(0).min(1 << 20) as usize);
+    while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+        if bytes.len().saturating_add(chunk.len()) > cap {
+            return Err(format!("the answer is larger than {cap} bytes"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
+}
+
 /// Runs a future on a private runtime and waits for it on a plain thread. Works from any
 /// thread, including one that belongs to another tokio runtime.
 fn run<F>(f: F) -> F::Output
@@ -378,7 +400,7 @@ impl GithubClient {
                     let status = resp.status().as_u16();
                     let h = |n: &str| resp.headers().get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
                     let (etag, remaining, reset, retry_after) = (h("etag"), h("x-ratelimit-remaining"), h("x-ratelimit-reset"), h("retry-after"));
-                    let body = resp.text().await.map_err(|e| e.to_string())?;
+                    let body = String::from_utf8(read_capped(resp, MAX_METADATA_BYTES).await?).map_err(|e| e.to_string())?;
                     Ok::<_, String>((status, etag, remaining, reset, retry_after, body))
                 });
                 let (status, new_etag, remaining, reset, retry_after, body) = match reply {
@@ -506,7 +528,7 @@ impl GithubClient {
                 let status = r.status().as_u16();
                 let h = |n: &str| r.headers().get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
                 let (remaining, reset, retry_after) = (h("x-ratelimit-remaining"), h("x-ratelimit-reset"), h("retry-after"));
-                let body = r.text().await.ok()?;
+                let body = String::from_utf8(read_capped(r, MAX_METADATA_BYTES).await.ok()?).ok()?;
                 Some((status, remaining, reset, retry_after, body))
             });
             let Some((status, remaining, reset, retry_after, body)) = reply else { return None };
@@ -558,7 +580,7 @@ impl GithubClient {
                 let status = resp.status().as_u16();
                 let h = |n: &str| resp.headers().get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
                 let (remaining, reset, retry_after) = (h("x-ratelimit-remaining"), h("x-ratelimit-reset"), h("retry-after"));
-                let body = resp.text().await.map_err(|e| e.to_string())?;
+                let body = String::from_utf8(read_capped(resp, MAX_METADATA_BYTES).await?).map_err(|e| e.to_string())?;
                 Ok::<_, String>((status, remaining, reset, retry_after, body))
             });
             let (status, remaining, reset, retry_after, body) = match reply {
@@ -620,17 +642,21 @@ impl GithubClient {
     /// that ignores the range (and would send the whole file) is refused, so this never downloads an archive by accident.
     pub fn range(&self, official_url: &str, start: u64, end: u64) -> Result<Vec<u8>> {
         let (http, url) = (self.http.clone(), official_url.to_string());
-        let want = end - start + 1;
+        let want = end
+            .checked_sub(start)
+            .and_then(|n| n.checked_add(1))
+            .filter(|n| *n <= MAX_RANGE_BYTES)
+            .ok_or_else(|| Error::Download { url: official_url.to_string(), reason: format!("invalid or oversized range {start}-{end}") })?;
         run(async move {
             let r = http.get(&url).header("Range", format!("bytes={start}-{end}")).send().await.map_err(|e| e.to_string())?;
             if r.status().as_u16() != 206 {
                 return Err(format!("HTTP {} (no partial answer)", r.status().as_u16()));
             }
-            let b = r.bytes().await.map_err(|e| e.to_string())?;
+            let b = read_capped(r, want as usize).await?;
             if b.len() as u64 != want {
                 return Err(format!("{} bytes came back for a request of {want}", b.len()));
             }
-            Ok(b.to_vec())
+            Ok(b)
         })
         .map_err(|reason| Error::Download { url: official_url.to_string(), reason })
     }
@@ -642,7 +668,8 @@ impl GithubClient {
         run(async move {
             let response = http.get(url).send().await.map_err(|e| e.to_string())?;
             if !response.status().is_success() { return Err(format!("HTTP {}", response.status().as_u16())); }
-            response.text().await.map_err(|e| e.to_string())
+            let body = read_capped(response, MAX_METADATA_BYTES).await?;
+            String::from_utf8(body).map_err(|e| e.to_string())
         })
     }
 
@@ -654,7 +681,7 @@ impl GithubClient {
         run(async move {
             let response = http.get(url).send().await.map_err(|e| e.to_string())?;
             if !response.status().is_success() { return Err(format!("HTTP {}", response.status().as_u16())); }
-            response.bytes().await.map(|b| b.to_vec()).map_err(|e| e.to_string())
+            read_capped(response, MAX_METADATA_BYTES).await
         })
     }
 
@@ -927,6 +954,64 @@ mod tests {
     fn test_client(lib: &Library, base: &str, token: Option<&str>, allow_test_origin: bool) -> GithubClient {
         let c = GithubClient::new(lib, &[], None).unwrap().with_bases(base, base).with_token(token.map(str::to_string));
         if allow_test_origin { c.trust_origin_for_tests(base) } else { c }
+    }
+
+    /// A server that answers once with a body and then closes, optionally without Content-Length.
+    fn serve_body(body: Vec<u8>, with_length: bool) -> String {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = l.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let Ok((mut s, _)) = l.accept() else { return };
+            let mut r = BufReader::new(s.try_clone().unwrap());
+            let mut line = String::new();
+            let _ = r.read_line(&mut line);
+            loop {
+                let mut h = String::new();
+                if r.read_line(&mut h).unwrap_or(0) == 0 || h == "\r\n" { break; }
+            }
+            let head = if with_length {
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len())
+            } else {
+                "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n".to_string()
+            };
+            let _ = s.write_all(head.as_bytes());
+            let _ = s.write_all(&body);
+        });
+        format!("http://{addr}")
+    }
+
+    #[test]
+    fn oversized_metadata_answers_are_refused_instead_of_buffered_whole() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        // get_json: a valid release answer padded past the cap.
+        let huge_release = format!(r#"{{"tag_name":"v1.0.0","html_url":"https://github.com/o/r/releases/tag/v1.0.0","assets":[],"pad":"{}"}}"#, "x".repeat(MAX_METADATA_BYTES));
+        let (base, _) = serve({
+            let huge_release = huge_release.clone();
+            move |_| Reply::json(200, &huge_release)
+        });
+        let c = test_client(&lib, &base, None, false);
+        let err = c.get_json("/repos/o/r/releases/latest", true).unwrap_err();
+        assert!(format!("{err:?}").contains("larger than") || err.to_string().contains("larger than"), "{err:?}");
+        // official_get: the same oversized body is refused, not read whole and parsed.
+        assert!(c.official_get("/repos/o/r/releases/tags/v1.0.0").is_none());
+
+        // get_text_exact: over the cap, including without a Content-Length (streamed / closed socket).
+        let huge = vec![b'a'; MAX_METADATA_BYTES + 1];
+        for with_length in [true, false] {
+            let base = serve_body(huge.clone(), with_length);
+            let c = test_client(&lib, &base, None, false);
+            let err = c.get_text_exact(&format!("{base}/engine-manifest.json")).unwrap_err();
+            assert!(err.contains("larger than"), "{err}");
+        }
+
+        // range: a 206 with more bytes than asked for is refused without reading the whole body.
+        let (bytes_base, _) = serve(|_| Reply { status: 206, headers: vec![], body: vec![b'z'; 1024] });
+        let c = GithubClient::new(&lib, &[], None).unwrap().with_bases(&bytes_base, &bytes_base);
+        let err = c.range(&format!("{bytes_base}/codeload.zip"), 0, 9).unwrap_err();
+        assert!(err.to_string().contains("larger than"), "{err}");
     }
 
     #[test]

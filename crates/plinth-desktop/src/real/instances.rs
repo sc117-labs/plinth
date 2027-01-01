@@ -42,13 +42,13 @@ use plinth_engines::{
     gateway::Gateway,
     host::EngineHost,
     instances::{
-        attach, migrate_default, GatewayLock, Instance, InstanceLauncher, InstanceLaunch, InstanceRegistry, InstanceStore, MigrationOutcome, RegistryInstance,
+        attach, from_model, migrate_default, FromModel, FromModelError, GatewayLock, Instance, LaunchParams, InstanceLauncher, InstanceLaunch, InstanceRegistry, InstanceStore, MigrationOutcome, RegistryInstance,
     },
     library::{utc_iso, Library},
     manage::ManageError,
     port::PortRegistry,
     runner::RunnerState,
-    supervisor,
+    supervisor, EngineId,
 };
 use serde_json::{json, Value};
 use std::{
@@ -395,6 +395,24 @@ pub async fn list(inst: &Instances) -> Result<Value, UiErr> {
 /// describe a launch, not a definition.
 pub async fn create(inst: &Instances, body: Value) -> Result<Value, UiErr> {
     let definition = from_body(body).map_err(|detail| invalid("this is not an instance definition this version accepts", detail))?;
+    let created = inst.registry.create(definition).await.map_err(managed)?;
+    Ok(json!({ "schema": plinth_engines::instances::SCHEMA, "created": true, "instance": created }))
+}
+
+/// The app's new model setup: a name, a library model and an engine, with the context length when the person set one.
+/// The record is built by the rules `plinth instance create --model` uses; nothing here refuses a size or a setting.
+pub async fn create_from_model(inst: &Instances, name: &str, model: &str, engine: &str, context: Option<u32>) -> Result<Value, UiErr> {
+    let engine: EngineId = engine.parse().map_err(|e| invalid("engine", format!("{e}")))?;
+    let mut launch = LaunchParams::default();
+    launch.context = context;
+    let spec = FromModel { alias: name, model_alias: None, model_id: model, engine, build: None, follow_active: false, launch };
+    let definition = from_model(&inst.library, spec).map_err(|e| match e {
+        FromModelError::UnknownModel(id) => UiErr::of(Coded::new(Code::ModelNotFound).with("id", id).with("known", json!([]))),
+        FromModelError::Model(e) => managed(e),
+        FromModelError::NoBuild(engine) => UiErr::of(Coded::new(Code::NoBuild).with("engine", engine.label())),
+        FromModelError::Build(detail) => invalid("build", detail),
+    })?;
+    definition.validate().map_err(|reason| invalid("this definition cannot be accepted", reason))?;
     let created = inst.registry.create(definition).await.map_err(managed)?;
     Ok(json!({ "schema": plinth_engines::instances::SCHEMA, "created": true, "instance": created }))
 }

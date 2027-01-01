@@ -155,3 +155,141 @@ pub async fn audio_host_start(_req: Value) -> R<Value> {
 pub async fn audio_host_stop(_req: Value) -> R<Value> {
     Ok(json!({ "ok": true }))
 }
+
+// ---- Plinth Live (demo backend: synthetic status only; no engine, device or network) ----
+
+fn mock_live_status() -> Value {
+    json!({
+        "engine": {
+            "component": { "installed": false, "supported": true, "state": "not_installed", "pinned_version": "o5.5-93d02467", "version": null, "exe": null, "dir": null, "source": "none", "platform": "windows-x64", "download_bytes": 0, "asset": null },
+            "running": false, "port": 0, "pid": 0, "params": null, "model": ""
+        },
+        "model": { "installed": false, "source": "none", "dir": null, "missing": ["MiniCPM-o-5_5-Q4_K_M.gguf"] },
+        "session": null,
+        "defaults": { "mode": "full_gpu", "full_gpu": true, "n_cpu_moe": 0, "no_mmap": false, "ngl": 99, "threads": 8, "context": 32768, "max_spoken_tokens": 24, "threshold_gib": 27.5, "vram_free_gb": 24.0, "gpu": { "index": 0, "name": "NVIDIA GeForce RTX 5070 Ti", "uuid": null, "free_gib": 24.0 }, "notes": [] },
+        "confirm_generation": 0,
+        "downloads": [],
+        "privacy": { "loopback_only": true, "audio_saved": false, "frames_saved": false, "logs_media": false }
+    })
+}
+
+#[tauri::command]
+pub async fn live_status() -> R<Value> {
+    Ok(mock_live_status())
+}
+
+#[tauri::command]
+pub async fn live_start(_req: Value) -> R<Value> {
+    Err("The demo backend has no Live engine; use the real app with a local engine folder and model.".into())
+}
+
+#[tauri::command]
+pub async fn live_stop() -> R<Value> {
+    Ok(mock_live_status())
+}
+
+#[tauri::command]
+pub async fn live_append_audio(_req: Value) -> R<Value> {
+    Err(json!({ "code": "live_no_session", "params": {} }).to_string())
+}
+
+#[tauri::command]
+pub async fn live_send_text(_req: Value) -> R<Value> {
+    Err(json!({ "code": "live_no_session", "params": {} }).to_string())
+}
+
+#[tauri::command]
+pub async fn live_set_typing(_req: Value) -> R<Value> {
+    Ok(json!({ "ok": true }))
+}
+
+#[tauri::command]
+pub async fn live_barge_in() -> R<Value> {
+    Ok(json!({ "ok": true, "expired": [] }))
+}
+
+#[tauri::command]
+pub async fn live_confirm(_req: Value) -> R<Value> {
+    Err(json!({ "code": "live_confirmation_expired", "params": {} }).to_string())
+}
+
+#[tauri::command]
+pub async fn live_component_status() -> R<Value> {
+    Ok(mock_live_status()["engine"]["component"].clone())
+}
+
+#[tauri::command]
+pub async fn live_component_install() -> R<Value> {
+    Err(json!({ "code": "live_component_not_available", "params": {} }).to_string())
+}
+
+#[tauri::command]
+pub async fn live_model_download() -> R<Value> {
+    Ok(json!({ "status": "started", "task_id": "live-mock", "repo": "SC117/MiniCPM-o-5_5-FIT-GGUF", "bytes_total": 21_000_000_000u64, "files": 10 }))
+}
+
+#[tauri::command]
+pub async fn live_set_paths(_req: Value) -> R<Value> {
+    Ok(mock_live_status())
+}
+
+#[tauri::command]
+pub fn live_history_list() -> R<Value> {
+    Ok(json!([]))
+}
+
+#[tauri::command]
+pub fn live_history_get(_req: Value) -> R<Value> {
+    Err(json!({ "code": "live_history_not_found", "params": {} }).to_string())
+}
+
+#[tauri::command]
+pub fn live_history_delete(_req: Value) -> R<Value> {
+    Err(json!({ "code": "live_history_not_found", "params": {} }).to_string())
+}
+
+// ---- Live agent bridge (demo backend: a fixed list, nothing is installed or started) ----
+
+fn mock_live_agents() -> Value {
+    json!({
+        "folder": null,
+        "agents": [
+            { "id": "claude", "name": "Claude Code", "found": false, "connected": false, "version": null, "note": "Claude Code was not found on this PC; Live uses the copy you already installed.", "note_code": "cli_not_found", "ready": false },
+            { "id": "codex", "name": "Codex", "found": false, "connected": false, "version": null, "note": "Codex was not found on this PC; Live uses the copy you already installed.", "note_code": "cli_not_found", "ready": false },
+            { "id": "kiro", "name": "Kiro", "found": false, "connected": false, "version": null, "note": "Kiro was not found on this PC; Live uses the copy you already installed.", "note_code": "cli_not_found", "ready": false },
+            { "id": "gemini", "name": "Gemini CLI", "found": false, "connected": false, "version": null, "note": "Gemini CLI was not found on this PC; Live uses the copy you already installed.", "note_code": "cli_not_found", "ready": false },
+            { "id": "opencode", "name": "OpenCode", "found": false, "connected": false, "version": null, "note": "OpenCode was not found on this PC; Live uses the copy you already installed.", "note_code": "cli_not_found", "ready": false }
+        ],
+        "pending": []
+    })
+}
+
+#[tauri::command]
+pub fn live_agents() -> R<Value> {
+    Ok(mock_live_agents())
+}
+
+#[tauri::command]
+pub fn live_agent_connect(_req: Value) -> R<Value> {
+    Err(json!({ "code": "live_agent_not_found", "params": { "detail": "The demo backend has no agents." } }).to_string())
+}
+
+#[tauri::command]
+pub fn live_agent_folder(_req: Value) -> R<Value> {
+    Ok(mock_live_agents())
+}
+
+#[tauri::command]
+pub fn live_agent_access(_req: Value) -> R<Value> {
+    Ok(mock_live_agents())
+}
+
+#[tauri::command]
+pub fn live_agent_draft(_req: Value) -> R<Value> {
+    Ok(json!({ "ok": true }))
+}
+
+#[tauri::command]
+pub fn live_agent_stop() -> R<Value> {
+    Ok(json!({ "ok": true, "stopped": false }))
+}

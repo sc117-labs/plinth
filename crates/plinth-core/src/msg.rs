@@ -541,6 +541,10 @@ codes! {
     GatewayUnreachable = "gateway_unreachable" ["detail"] Text;
     GatewayReadFailed = "gateway_read_failed" ["detail"] Text;
 
+    // Local speech recognition (chat dictation and Live captions): model download/load or a failed pass.
+    AsrFailed = "asr_failed" ["detail"] WhatWhy;
+    AsrDownloadFailed = "asr_download_failed" ["detail"] WhatWhy;
+    AsrDownloadStalled = "asr_download_stalled" ["seconds"] WhatWhy;
     ChatNoModel = "chat_no_model" [] WhatWhy;
     ChatGatewayDown = "chat_gateway_down" [] WhatWhy;
     ChatNotReady = "chat_not_ready" [] WhatWhy;

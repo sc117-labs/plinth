@@ -30,6 +30,7 @@ use crate::control::{self, PyEnv};
 use crate::download::{sha256_file, DownloadRequest};
 use crate::engine_build::{self, BuildMeta};
 use crate::error::IoContext;
+use crate::staging::StagingDir;
 use crate::extract;
 
 /// The record an update writes into the build folder it made.
@@ -288,6 +289,28 @@ fn release_of(b: &InstalledBuild) -> Option<String> {
         EngineId::BasaltAda if b.build.version == assets::BASALT_ADA_RELEASE_VERSION => Some(assets::BASALT_ADA_RELEASE_VERSION.into()),
         _ => None,
     }
+}
+
+/// The release recorded in the build folder itself (the trusted install manifest or the update record), or a build whose
+/// version is already its release tag. `None` for an older build whose release is only inferred from the current pin.
+fn recorded_release_of(b: &InstalledBuild) -> Option<String> {
+    if let crate::build_manifest::ManifestState::Present(m) = crate::build_manifest::read(&b.root) {
+        if m.engine == b.build.engine && !m.upstream.release_tag.is_empty() {
+            return Some(m.upstream.release_tag);
+        }
+    }
+    if let Some(r) = read_record(&b.root) {
+        if !r.release_tag.is_empty() {
+            return Some(r.release_tag);
+        }
+    }
+    (b.build.engine == EngineId::Polystrata && b.build.version.starts_with('v')).then(|| b.build.version.clone())
+}
+
+/// The release shown as installed: the build's own manifest first (initial installs have a manifest but no update record),
+/// then [`release_of`] for builds from before manifests. Update comparisons keep using [`release_of`] unchanged.
+fn installed_release_of(b: &InstalledBuild) -> Option<String> {
+    recorded_release_of(b).or_else(|| release_of(b))
 }
 
 /// `note` with `more` added in one sentence, or `more` alone.
@@ -1461,7 +1484,8 @@ impl Updater {
         let current = builds.first();
         info.installed_version = current.map(|b| b.build.version.clone());
         info.installed_backend = current.map(|b| b.build.backend);
-        info.installed_release = current.and_then(release_of);
+        info.installed_release = current.and_then(installed_release_of);
+        info.installed_release_recorded = current.and_then(recorded_release_of).is_some();
         info.previous_build = active::read(&self.lib, engine).and_then(|p| p.previous);
         match self.resolve_target(engine, current, force) {
             Ok(mut t) => {
@@ -2101,14 +2125,9 @@ impl Updater {
             return Err(UpdateOtherError::Cancelled);
         }
         // unpack beside the old build
-        let staging = parent.join(format!(".installing-{}", crate::library::utc_compact(SystemTime::now())));
-        if staging.exists() {
-            let _ = std::fs::remove_dir_all(&staging);
-        }
-        std::fs::create_dir_all(&staging).map_err(|e| OFail::new("unpack", Coded::new(Code::UpdateStagingFailed).path("path", &staging).with("detail", e.to_string()), format!("Could not create {}: {e}.", staging.display())))?;
-        let cleanup = |staging: &Path| {
-            let _ = std::fs::remove_dir_all(staging);
-        };
+        let mut stage = StagingDir::new(&parent, "engine-update").map_err(|e| OFail::new("unpack", Coded::new(Code::UpdateStagingFailed).with("detail", e.to_string()), format!("Could not create a staging folder: {e}.")))?;
+        let staging = stage.path().to_path_buf();
+        let cleanup = |_staging: &Path| {};
         let built = match engine {
             EngineId::Strata => self.assemble_strata(current, target, &paths, &staging, budget.as_ref(), sink),
             EngineId::Polystrata => self.assemble_poly(current, target, &paths, &staging, budget.as_ref(), sink),
@@ -2229,6 +2248,7 @@ impl Updater {
             }
             return Err(OFail::new("switch", Coded::new(Code::UpdateSwitchFailed).with("detail", e.to_string()), format!("The new build could not be put in place: {e}.")).into());
         }
+        stage.disarm();
         let new_dir = to_ref.dir_name();
         let note = format!("update {from} -> {}", target.version);
         if let Err(e) = self.select_update_build(engine, &new_dir, &old_dir, &note, switch) {
@@ -3482,6 +3502,53 @@ impl From<OFail> for UpdateOtherError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_installed_builds_release_comes_from_its_install_manifest_before_the_pin() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("build");
+        std::fs::create_dir_all(&root).unwrap();
+        // A PolyStrata install from v0.2.20-poly.19 has no update record (it was installed, not updated); its base
+        // engine version 0.1.66 is shared by other releases, so the manifest's recorded tag is the honest answer.
+        crate::build_manifest::write(
+            &root,
+            EngineId::Polystrata,
+            "0.1.66+3232ad0b",
+            crate::build_manifest::Upstream::new(POLYSTRATA_REPO, "v0.2.20-poly.19", vec![], ChecksumTrust::GithubOfficial),
+        )
+        .unwrap();
+        let build = InstalledBuild {
+            build: BuildRef { engine: EngineId::Polystrata, version: "0.1.66+3232ad0b".into(), backend: Backend::Cuda13 },
+            root,
+            bin_dir: PathBuf::new(),
+            server_exe: PathBuf::new(),
+            mode: InstallMode::Downloaded,
+            commit: None,
+            components: Default::default(),
+        };
+        assert_eq!(installed_release_of(&build).as_deref(), Some("v0.2.20-poly.19"));
+        assert_eq!(recorded_release_of(&build).as_deref(), Some("v0.2.20-poly.19"));
+    }
+
+    #[test]
+    fn a_pin_only_release_stays_derived_and_is_not_called_recorded() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("build");
+        std::fs::create_dir_all(&root).unwrap();
+        let build = InstalledBuild {
+            build: BuildRef { engine: EngineId::Polystrata, version: "0.1.66".into(), backend: Backend::Cuda13 },
+            root,
+            bin_dir: PathBuf::new(),
+            server_exe: PathBuf::new(),
+            mode: InstallMode::Downloaded,
+            commit: None,
+            components: Default::default(),
+        };
+        // The update comparison still sees the pin's release (unchanged behaviour); the display knows it was not recorded.
+        assert_eq!(release_of(&build).as_deref(), Some("v0.2.20-poly.12"));
+        assert_eq!(recorded_release_of(&build), None);
+        assert_eq!(installed_release_of(&build).as_deref(), Some("v0.2.20-poly.12"));
+    }
 
     #[test]
     fn a_pinned_basalt_ada_build_reports_its_release() {

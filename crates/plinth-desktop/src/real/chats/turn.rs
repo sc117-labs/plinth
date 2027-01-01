@@ -93,6 +93,19 @@ pub(super) async fn route(app: &App, target: &Target) -> Result<Route, Coded> {
     Ok(Route::Cloud { service, model: target.model.clone() })
 }
 
+/// Like [`route`], and also the model the Live engine has loaded: only a Pi turn may go there (the Live agent bridge, `live/agent/pi.rs`).
+/// Ordinary chat keeps [`route`] and never reaches the Live engine.
+pub(super) async fn route_pi(app: &App, target: &Target) -> Result<Route, Coded> {
+    if target.kind == TargetKind::Local && target.instance_alias.as_deref() == Some(super::super::live::agent::pi::LIVE_ALIAS) {
+        let inst = super::super::live::agent::pi::live_instance(app).await;
+        return match inst {
+            Some(inst) if local_target(&inst) == *target => Ok(Route::Local(inst)),
+            _ => Err(coded(Code::ChatModelChanged, &[("model", json!(target.model))])),
+        };
+    }
+    route(app, target).await
+}
+
 /// Where a request writes what the user need not see.
 type Log<'a> = &'a (dyn Fn(String) + Send + Sync);
 

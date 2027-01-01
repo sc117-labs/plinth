@@ -13,6 +13,7 @@
 <link rel="stylesheet" href="css/chat.css">
 <link rel="stylesheet" href="css/chat-markdown.css">
 <link rel="stylesheet" href="audio-workbench/styles.css">
+<link rel="stylesheet" href="css/live.css">
 <link rel="stylesheet" href="css/guide.css">
 <script type="module" src="js/main.js"></script>
 </head>
@@ -29,6 +30,11 @@
   <div class="main-col">
     <header class="topbar">
       <a class="status-pill" id="status-pill" href="#/monitor" data-i18n-title="shell.open_monitor"><span class="pill-plate" aria-hidden="true"></span><span class="dot" id="status-dot" data-s="stopped"></span><span id="status-text" role="status" aria-live="polite" data-i18n="shell.connecting"></span><span id="status-live"></span></a>
+      <div class="live-pill" id="live-pill" role="group" hidden>
+        <a class="live-pill-main" href="#/live" data-i18n-title="live.pill_open"><span class="live-pill-dot" aria-hidden="true"></span><span id="live-pill-text" role="status"></span></a>
+        <button type="button" class="live-pill-btn" id="live-pill-mute" data-action="live-mute" aria-pressed="false"></button>
+        <button type="button" class="live-pill-btn end" id="live-pill-end" data-action="live-stop" data-i18n-aria-label="live.end" data-i18n-title="live.end"><svg class="icon sm" aria-hidden="true"><use href="vendor/sprite.svg#i-close"/></svg></button>
+      </div>
       <div class="top-actions">
         <!-- the persistent Downloads entry (js/downloadbadge.js `downloadEntryView`): always there, count and one
              aggregate bar for the totals the backend really reported -->
@@ -43,8 +49,8 @@
           <span class="chip line" id="mock-chip" hidden data-i18n="shell.demo_backend"></span>
         </div>
         <button class="btn btn-ghost sm" id="guide-open" data-action="guide-page"><svg class="icon sm" aria-hidden="true"><use href="vendor/sprite.svg#i-help"/></svg><span data-i18n="guide.label"></span></button>
-        <button class="icon-btn" id="btn-theme" data-action="theme" data-i18n-aria-label="shell.switch_theme"></button>
-        <button class="icon-btn" data-action="refresh-all" data-i18n-aria-label="shell.refresh"><svg class="icon" aria-hidden="true"><use href="vendor/sprite.svg#i-refresh"/></svg></button>
+        <button class="icon-btn" id="btn-theme" data-action="theme" data-i18n-aria-label="shell.switch_theme" data-i18n-title="shell.switch_theme"></button>
+        <button class="icon-btn" data-action="refresh-all" data-i18n-aria-label="shell.refresh" data-i18n-title="shell.refresh"><svg class="icon" aria-hidden="true"><use href="vendor/sprite.svg#i-refresh"/></svg></button>
       </div>
     </header>
     <aside id="guide" hidden aria-labelledby="guide-title"></aside>
@@ -57,6 +63,7 @@
       <section class="view" data-view="prepare" hidden aria-labelledby="h-prepare"></section>
       <section class="view" data-view="downloads" hidden aria-labelledby="h-downloads"></section>
       <section class="view" data-view="chat" hidden aria-labelledby="h-chat"></section>
+      <section class="view" data-view="live" hidden aria-labelledby="h-live"></section>
       <section class="view" data-view="tuning" hidden aria-labelledby="h-tuning"></section>
       <section class="view" data-view="params" hidden aria-labelledby="h-params"></section>
       <section class="view" data-view="assets" hidden aria-labelledby="h-assets"></section>
@@ -68,16 +75,6 @@
     </main>
   </div>
 </div>
-
-<dialog id="dlg-term" aria-labelledby="term-t">
-  <div class="in">
-    <p class="t-eyebrow" data-i18n="shell.what_is_this"></p>
-    <h2 class="t-section" id="term-t"></h2>
-    <p class="t-item" id="term-short"></p>
-    <p class="t-meta" id="term-long"></p>
-    <div class="foot"><button class="btn btn-ghost" data-action="goto-help" data-i18n="shell.see_all_in_help"></button><button class="btn btn-primary" data-action="dlg-close" data-dlg="dlg-term" data-i18n="shell.got_it"></button></div>
-  </div>
-</dialog>
 
 <dialog id="dlg-update" aria-labelledby="du-t"></dialog>
 
@@ -117,6 +114,8 @@
     <div class="foot"><button class="btn btn-ghost" data-action="dlg-close" data-dlg="dlg-confirm" id="dc-cancel" data-i18n="common.cancel"></button><button class="btn btn-primary" id="dc-ok"></button></div>
   </div>
 </dialog>
+
+<dialog id="dlg-setup" aria-labelledby="h-setup"></dialog>
 
 <dialog id="dlg-big" aria-labelledby="db-t">
   <div class="in">

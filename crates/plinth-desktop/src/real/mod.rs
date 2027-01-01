@@ -2,6 +2,7 @@
 //! catalog) and plinth-engines (llama.cpp, supervisor, gateway). The command contract is the one the mock follows.
 
 mod appdata;
+mod asr;
 mod audio;
 mod audio_hosts;
 mod basalt_pack;
@@ -30,6 +31,7 @@ mod migrate;
 mod library;
 mod lifecycle;
 mod linuxupd;
+mod live;
 mod monitor;
 mod mtp;
 mod netdiag;
@@ -87,6 +89,7 @@ fn build_app() -> Arc<App> {
     // diagnostics redaction before anything can be logged
     let _ = hub::local_token();
     let ui_path = dir.join("desktop-ui.json");
+    let ui_baseline = std::fs::read(&ui_path).ok();
     let mut ui = settings::load_ui(&ui_path);
     if let Some(rec) = &migration {
         ui["migration"] = rec.clone();
@@ -99,6 +102,7 @@ fn build_app() -> Arc<App> {
         settings_gate: tokio::sync::Mutex::new(()),
         library_switch: tokio::sync::Mutex::new(()),
         ui: Mutex::new(ui),
+        ui_baseline: Mutex::new(ui_baseline),
         hw: Mutex::new(None),
         slot: tokio::sync::Mutex::new(Slot::Empty),
         audio_library: Default::default(),
@@ -117,6 +121,7 @@ fn build_app() -> Arc<App> {
         history_errors: Mutex::default(),
         runs: Mutex::new(HashMap::new()),
         chats: chats::Chats::new(dir.clone()),
+        asr: asr::AsrService::new(dir.join("speech")),
         seq: AtomicU64::new(0),
         probes: Mutex::new(HashMap::new()),
         searches: Mutex::new(VecDeque::new()),
@@ -131,6 +136,7 @@ fn build_app() -> Arc<App> {
         library_writer_gate: Mutex::new(()),
         eng_update: Mutex::new(engupd::Status::default()),
         instances: Mutex::new(None),
+        live: live::Live::new(),
         #[cfg(test)]
         test_gates: Mutex::new(HashMap::new()),
         #[cfg(test)]
@@ -268,6 +274,27 @@ pub fn run() {
             mtp::mtp_cancel,
             mtp::mtp_not_now,
             cmds::instance_start,
+            live::cmds::live_status,
+            live::cmds::live_start,
+            live::cmds::live_stop,
+            live::cmds::live_append_audio,
+            live::cmds::live_send_text,
+            live::cmds::live_set_typing,
+            live::cmds::live_barge_in,
+            live::cmds::live_confirm,
+            live::cmds::live_component_status,
+            live::cmds::live_component_install,
+            live::cmds::live_model_download,
+            live::cmds::live_set_paths,
+            live::cmds::live_history_list,
+            live::cmds::live_history_get,
+            live::cmds::live_history_delete,
+            live::agent::cmds::live_agents,
+            live::agent::cmds::live_agent_connect,
+            live::agent::cmds::live_agent_folder,
+            live::agent::cmds::live_agent_access,
+            live::agent::cmds::live_agent_draft,
+            live::agent::cmds::live_agent_stop,
             engine::last_good::last_good_config,
             cmds::instance_switch,
             cmds::instance_stop,
@@ -278,6 +305,7 @@ pub fn run() {
             // owns `instance_start` and `instance_stop`, and a Tauri command name is one global string.
             cmds::instances_list,
             cmds::instance_create,
+            cmds::instance_new,
             cmds::instance_remove,
             cmds::instances_start,
             cmds::instances_stop,
@@ -341,6 +369,11 @@ pub fn run() {
             chats::cmds::chats_import,
             chats::cmds::chats_read_office,
             chats::cmds::chats_stop_reading,
+            asr::asr_dictation_start,
+            asr::asr_dictation_audio,
+            asr::asr_dictation_stop,
+            asr::asr_dictation_cancel,
+            asr::asr_status,
             audio::audio_transcribe,
             audio::audio_speech,
             audio::audio_cancel,
@@ -400,6 +433,9 @@ pub fn run() {
                 // The size the person leaves is the one the next start comes back at, before the window can be hidden.
                 window::remember(w, &window_state);
                 if lifecycle::close_to_tray(&window_state) {
+                    // Hiding to the tray keeps the webview alive: stop Live first so the page receives live.stopped
+                    // (closing microphone/camera/screen capture) and the Pilot engine releases its VRAM.
+                    live::stop_for_window_hide(&window_state, w.app_handle());
                     let _ = w.hide();
                 } else {
                     quit(&window_state, w.app_handle());

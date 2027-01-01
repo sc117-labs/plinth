@@ -11,9 +11,10 @@
 //!
 //! * the published values, as one [`Spec`] ([`NATIVE`]) and the constants of [`NativePack`] the desktop's notice can point at;
 //! * the `BPDELTA1` patch format and a pure-Rust streaming applier ([`apply`]): the source is only read, the output is hashed while
-//!   it is written, it lands as `<name>.partial` and is renamed only when its SHA-256 is the published one, so an interrupted or
-//!   wrong run leaves no file that looks finished. The write cap, the free-space reserve and `PLINTH_MAX_NEW_BYTES` apply: the
-//!   bytes are charged on `<name>.partial` and the record moves to the final name with the rename;
+//!   it is written to a fresh hidden staging file beside `<name>` and is renamed only when its SHA-256 is the published one, so
+//!   an interrupted or wrong run leaves no file that looks finished and a pre-existing `<name>.partial` is untouched. The write
+//!   cap, the free-space reserve and `PLINTH_MAX_NEW_BYTES` apply: the bytes are charged on that staging file and the record
+//!   moves to the final name with the rename;
 //! * the plan ([`plan`], [`plan_with`]): the patch route while the library holds the official base pack (named by Plinth's digest
 //!   record, read once when there is none), else the full pack; and the execution ([`get`], [`get_with`]) with the existing
 //!   resumable downloader.
@@ -604,7 +605,7 @@ impl GetReport {
 /// `patch_file` is a local patch instead of the download (the CLI's `--patch`, and the one real proof); `None` downloads it.
 /// With a budget (`limits.budget`, given to the downloader as well) nothing is recorded here: the downloader charges its own bytes
 /// on the partial file and moves that record to the file it lands on (a resumed download therefore records only what it charged),
-/// the applier charges its output on `….partial` and moves the record with the rename, and the patch is given back below as soon as
+/// the applier charges its output on its hidden staging file and moves the record with the rename, and the patch is given back below as soon as
 /// it is deleted. A record made here from `spec.size` would put bytes on the pack that this run never charged.
 pub fn get(lib: &Library, plan: &PackPlan, downloader: &dyn Downloader, patch_file: Option<&Path>, limits: &Limits, sink: &dyn Progress) -> Result<GetReport> {
     let started = Instant::now();

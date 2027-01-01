@@ -150,19 +150,6 @@ impl DownloaderConfig {
         out
     }
 
-    /// The endpoints of the plan as bare bases, in order — what the ModelScope token may be sent to (a
-    /// configured base stands in for the official origin in tests).
-    fn modelscope_origins(&self) -> Vec<String> {
-        let mut bases: Vec<String> = self.modelscope_endpoints.iter().map(|e| e.trim_end_matches('/').to_string()).collect();
-        if bases.is_empty() && self.source_order.needs_modelscope() {
-            bases = source::DEFAULT_MODELSCOPE_ENDPOINTS.iter().map(|s| s.to_string()).collect();
-        }
-        if bases.is_empty() {
-            bases = vec![source::MODELSCOPE_ORIGIN.to_string()];
-        }
-        bases
-    }
-
     pub fn from_settings(s: &Settings) -> DownloaderConfig {
         let mut cfg = DownloaderConfig {
             endpoints: s.endpoints.clone(),
@@ -176,7 +163,8 @@ impl DownloaderConfig {
             },
             ..DownloaderConfig::default()
         };
-        cfg.http.modelscope_token_origins = cfg.modelscope_origins();
+        // The ModelScope token goes only to the official origin. A configured ModelScope base is a mirror
+        // or another host, and HttpConfig::default already limits the token to `https://modelscope.cn`.
         // Both are settings of the app and flags of `plinth dl --concurrency`. No number keeps the defaults above.
         if let Some(n) = s.downloads.parallel_files {
             cfg.max_parallel_files = n as usize;
@@ -475,13 +463,8 @@ impl Downloader {
         if cfg.source_plan().is_empty() {
             return Err(Error::InvalidRequest("no endpoints configured".into()));
         }
-        // A hand-built config names its ModelScope bases as endpoints without deriving their origins;
-        // derive them here so a token set beside them is allowed to those bases and nowhere else. An
-        // explicitly configured origin list (tests, a custom base) is kept as written.
-        let mut cfg = cfg;
-        if cfg.http.modelscope_token_origins == remote::MODELSCOPE_TOKEN_ORIGINS.iter().map(|s| s.to_string()).collect::<Vec<_>>() {
-            cfg.http.modelscope_token_origins = cfg.modelscope_origins();
-        }
+        // The ModelScope token stays limited to its official origin; a configured base or mirror is
+        // only a source and never widens the token's origins.
         let client = build_client(&cfg.http)?;
         let auth = SourceAuthorizer::new(&cfg.http)?;
         let files = Arc::new(Semaphore::new(cfg.max_parallel_files.max(1)));
@@ -722,13 +705,20 @@ impl Job {
             let req2 = req.clone();
             let staged = match &target { Target::Staged { stage, dest } => Some((stage.clone(), dest.clone())), _ => None };
             let hit = tokio::task::spawn_blocking(move || -> Result<Option<DownloadOutcome>> {
-                let _g = lib2.lock_store();
+                let _g = lib2.lock_store()?;
                 let mut cas = lib2.open_cas()?;
                 match cas.stored_size(&hash) {
-                    Some(size) if req2.expected_size.is_none_or(|s| s == size) => {
+                    Some(size)
+                        if req2.expected_size.is_none_or(|s| s == size) && cas.verify_blob(&hash).is_ok() =>
+                    {
                         let dest = if let Some((stage, dest)) = staged {
-                            cas.verify_blob(&hash)?;
-                            stage.materialize(&cas, &hash, &dest)?
+                            let dest = stage.materialize(&cas, &hash, &dest)?;
+                            // The staged link is the library path the download would have written; record its
+                            // verified version so a native-pack publish does not hash the blob again.
+                            if let Some(at) = crate::digests::stat(&dest) {
+                                let _ = crate::digests::record_at(lib2.root(), &dest, &hash, crate::digests::Origin::Download, at);
+                            }
+                            dest
                         } else {
                             cas.add_refs(&req2.manifest_id(), [hash.as_str()])?;
                             materialize_into_models(&lib2, &cas, &req2, &hash)?
@@ -1297,7 +1287,7 @@ impl Job {
             });
         }
         let (blob, dest, placement) = tokio::task::spawn_blocking(move || -> Result<(PathBuf, PathBuf, Placement)> {
-            let _g = lib2.lock_store();
+            let _g = lib2.lock_store()?;
             let mut cas = lib2.open_cas()?;
             // the version of the file that was hashed while it came in: its size and modification time now, before it is linked
             let hashed_version = crate::digests::stat(&part2);
@@ -1488,6 +1478,8 @@ impl Job {
             can_resume: self.req.can_resume(),
             retries: self.inner.cfg.retries_per_endpoint,
             backoff: self.inner.cfg.retry_backoff,
+            sink: self.inner.sink.clone(),
+            task_id: self.task_id.clone(),
         });
         for _ in 0..workers {
             set.spawn(chunk_worker(ctx.clone(), queue.clone(), tx.clone()));
@@ -1581,6 +1573,8 @@ struct WorkerCtx {
     can_resume: bool,
     retries: u32,
     backoff: Duration,
+    sink: Arc<dyn ProgressSink>,
+    task_id: String,
 }
 
 async fn chunk_worker(ctx: Arc<WorkerCtx>, queue: Arc<Mutex<VecDeque<ChunkJob>>>, tx: mpsc::Sender<Msg>) -> std::result::Result<(), String> {
@@ -1701,6 +1695,9 @@ async fn one_request(ctx: &WorkerCtx, idx: usize, pos: &mut u64, end: u64, tx: &
                     return Err(fatal("response exceeded the requested range"));
                 }
                 buf.extend_from_slice(&bytes);
+                if !bytes.is_empty() {
+                    ctx.sink.bytes_received(&ctx.task_id, bytes.len() as u64);
+                }
                 // Hold the last buffer until EOF, including on responses without Content-Length.
                 if buf.len() >= WRITE_BUF && (bytes.len() as u64) < room {
                     flush(ctx, idx, pos, &mut buf, tx).await?;
@@ -2007,7 +2004,7 @@ mod tests {
         s.endpoints = vec!["https://mirror.example".into()];
         assert_eq!(DownloaderConfig::from_settings(&s).endpoints, vec!["https://mirror.example".to_string()]);
         // and the source order with its ModelScope bases and token (issue #80): the plan the
-        // downloader walks, and the token's origins derived from those bases.
+        // downloader walks, and the token's origins kept to the official registry origin.
         let mut s = Settings::default();
         s.source_order = SourceOrder::ModelScopeFirst;
         s.modelscope_endpoints = vec!["https://modelscope.cn".into()];
@@ -2019,6 +2016,10 @@ mod tests {
         assert_eq!(c.http.modelscope_token.as_deref(), Some("ms_FAKE"));
         assert_eq!(c.http.modelscope_token_origins, vec!["https://modelscope.cn".to_string()]);
         assert_eq!(c.http.token.as_deref(), Some("hf_FAKE"));
+        // A configured custom ModelScope base or mirror is still walked, but never gets the token.
+        s.modelscope_endpoints = vec!["https://ms-mirror.example".into()];
+        let c = DownloaderConfig::from_settings(&s);
+        assert_eq!(c.http.modelscope_token_origins, vec!["https://modelscope.cn".to_string()]);
     }
 
     #[test]

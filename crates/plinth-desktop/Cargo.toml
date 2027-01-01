@@ -39,10 +39,12 @@ plinth-core = { workspace = true }
 plinth-runtime = { workspace = true }
 plinth-hub = { workspace = true }
 plinth-chatstore = { workspace = true }
+plinth-asr = { workspace = true }
 plinth-engines = { workspace = true }
 reqwest = { workspace = true }
 rustls = { workspace = true }
 futures-util = { workspace = true }
+tokio-tungstenite = { version = "0.30", default-features = false, features = ["connect", "handshake"] }
 
 # `getuid` for the single-instance lock in the session's runtime folder (src/single_instance.rs). Nothing else here uses
 # libc, and nothing on Windows does.
@@ -56,6 +58,7 @@ windows-sys = { workspace = true, features = ["Win32_Security_Credentials", "Win
 [dev-dependencies]
 flate2.workspace = true
 tar.workspace = true
+axum = { workspace = true, features = ["ws", "json"] }
 
 [features]
 # The demo backend (fixtures, no network, no engine process) for UI tests. Release builds use the real backend.

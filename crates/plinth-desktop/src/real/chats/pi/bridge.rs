@@ -244,7 +244,7 @@ async fn handle(
     }
 
     // The target and current model state are read here, at request time, never from the Pi request.
-    let inst = match turn::route(&app, &target).await {
+    let inst = match turn::route_pi(&app, &target).await {
         Ok(turn::Route::Local(inst)) => inst,
         Ok(_) => return refuse_message(&mut stream, "502 Bad Gateway", "pi_target_unsupported").await,
         Err(e) => return refuse_message(&mut stream, "503 Service Unavailable", e.code.as_str()).await,

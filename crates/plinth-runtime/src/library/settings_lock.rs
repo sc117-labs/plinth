@@ -134,6 +134,7 @@ fn lock_until(file: &File, display: &Path) -> Result<(), SettingsLockError> {
                         LOCK_TIMEOUT.as_secs()
                     )));
                 }
+                test_hooks::run_on_contention();
                 std::thread::sleep(LOCK_RETRY);
             }
             Err(std::fs::TryLockError::Error(e)) => {
@@ -268,11 +269,54 @@ impl FolderSettingsLock {
 
 impl Drop for FolderSettingsLock {
     fn drop(&mut self) {
+        // Test-only pause point: at this instant every field lock is still held, so a test can
+        // observe a waiter blocked on the same locks without racing the work the holder did.
+        test_hooks::run_before_unlock();
         HELD_KEYS.with(|held| {
             let mut held = held.borrow_mut();
             if let Some(index) = held.iter().rposition(|key| key == &self.key) {
                 held.remove(index);
             }
         });
+    }
+}
+
+/// Test hooks for the settings-folder lock. A normal thread installs none, so each hook costs
+/// one empty thread-local borrow per retry or guard drop.
+pub mod test_hooks {
+    use std::cell::RefCell;
+    use std::sync::Arc;
+
+    type Hook = Arc<dyn Fn() + Send + Sync>;
+
+    thread_local! {
+        static BEFORE_UNLOCK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+        static ON_CONTENTION: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    /// Runs `hook` once on this thread just before its next [`super::FolderSettingsLock`] guard
+    /// releases any lock; when several guards are dropped together they are all still held.
+    pub fn pause_before_unlock_on_this_thread(hook: Hook) {
+        BEFORE_UNLOCK.with(|slot| *slot.borrow_mut() = Some(hook));
+    }
+
+    /// Runs `hook` once on this thread the first time one of its settings lock acquisitions finds
+    /// the lock held elsewhere.
+    pub fn on_lock_contention_on_this_thread(hook: Hook) {
+        ON_CONTENTION.with(|slot| *slot.borrow_mut() = Some(hook));
+    }
+
+    pub(super) fn run_before_unlock() {
+        let hook = BEFORE_UNLOCK.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+
+    pub(super) fn run_on_contention() {
+        let hook = ON_CONTENTION.with(|slot| slot.borrow_mut().take());
+        if let Some(hook) = hook {
+            hook();
+        }
     }
 }

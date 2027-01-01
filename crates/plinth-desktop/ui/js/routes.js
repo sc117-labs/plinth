@@ -5,6 +5,7 @@ import { lz } from './i18n.js';
 
 /** Tabs of a view: [tab id, label]. The first one is the default. */
 export const TABS = {
+  workspace: [['overview', lz('nav.overview')], ['instances', lz('common.instances')]],
   models: [['downloaded', lz('nav.my_models')], ['find', lz('nav.find_models')]],
   monitor: [['live', lz('nav.overview')], ['api', lz('nav.api')], ['bench', lz('nav.benchmark')], ['logs', lz('common.logs')]],
   help: [['help', lz('nav.help')], ['feedback', lz('nav.feedback')]],
@@ -12,16 +13,17 @@ export const TABS = {
 
 /** Which panel draws a tab. */
 export const PANEL = {
+  workspace: { overview: 'workspace', instances: 'instances' },
   models: { downloaded: 'assets', find: 'models' },
   monitor: { live: 'monitor', api: 'monitor', bench: 'monitor', logs: 'monitor' },
   help: { help: 'help', feedback: 'feedback' },
 };
 
 /** Page titles, one per view. */
-export const TITLES = { workspace: lz('common.studio'), instances: lz('common.instances'), models: lz('common.models'), engines: lz('common.engines'), prepare: lz('common.prepare'), downloads: lz('common.downloads'), chat: lz('common.chat'), monitor: lz('common.monitor'), audio: lz('common.audio'), settings: lz('common.settings'), help: lz('common.help') };
+export const TITLES = { workspace: lz('common.studio'), instances: lz('common.instances'), models: lz('common.models'), engines: lz('common.engines'), prepare: lz('common.prepare'), downloads: lz('common.downloads'), chat: lz('common.chat'), live: lz('common.live'), monitor: lz('common.monitor'), audio: lz('common.audio'), settings: lz('common.settings'), help: lz('common.help') };
 
 /** Pages that used to have their own rail entry, and where they live now. Old links and bookmarks keep working. */
-export const MOVED = { tuning: 'prepare/config', assets: 'models/downloaded', logs: 'monitor/logs', feedback: 'help/feedback' };
+export const MOVED = { instances: 'workspace/instances', tuning: 'prepare/config', assets: 'models/downloaded', logs: 'monitor/logs', feedback: 'help/feedback' };
 
 // The model-level parameter editor (`#/models/params/<model-id>`) and its per-model `params/<model-id>.launch.json` are
 // the parameter-editor work's own route and file (issue #219). Every other parameter entry point of 0.1.9 lands on the same
@@ -39,7 +41,8 @@ export function parse(hash) {
   // The parameters used to be a Studio tab. They are now the custom-configuration state of Prepare;
   // canonical Prepare itself has no visible tab strip, so `#/prepare/confirm` is written as `#/prepare`.
   if (view === 'workspace' && tab === 'tuning') { view = 'prepare'; tab = 'config'; moved = true; }
-  else if (view === 'workspace' && tab) { tab = undefined; moved = true; }
+  // The first Studio tab is the page itself: `#/workspace`, never `#/workspace/overview`.
+  else if (view === 'workspace' && tab && tab !== 'instances') { tab = undefined; moved = true; }
   if (view === 'prepare' && tab !== 'config') {
     if (tab) moved = true;
     tab = undefined;
@@ -60,4 +63,4 @@ export function parse(hash) {
 }
 
 /** The hash a parsed route should show (used to replace an old address). */
-export const hashOf = (r) => `#/${r.view}${r.tab ? `/${r.tab}` : ''}`;
+export const hashOf = (r) => `#/${r.view}${r.tab && !(r.view === 'workspace' && r.tab === 'overview') ? `/${r.tab}` : ''}`;

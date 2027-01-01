@@ -19,6 +19,7 @@ use super::state::App;
 use plinth_core::msg::Code;
 use plinth_core::cas::GcKind;
 use plinth_runtime::budget::{self, Deleted};
+use plinth_runtime::path_safe::{is_plain_directory, is_plain_directory_below, metadata_is_link};
 use plinth_runtime::{link_count, Library};
 use serde_json::{json, Value};
 use std::{
@@ -32,6 +33,9 @@ pub fn reclaimable(path: &Path) -> u64 {
     let mut stack = vec![path.to_path_buf()];
     while let Some(p) = stack.pop() {
         let Ok(md) = std::fs::symlink_metadata(&p) else { continue };
+        if metadata_is_link(&md) {
+            continue;
+        }
         if md.is_dir() {
             if let Ok(rd) = std::fs::read_dir(&p) {
                 stack.extend(rd.flatten().map(|e| e.path()));
@@ -54,15 +58,20 @@ fn kind_name(k: &GcKind) -> &'static str {
 /// Derived folders that are not usable: unfinished conversions and folders without a readable stamp.
 pub fn stale_derived(root: &Path) -> Vec<(PathBuf, &'static str)> {
     let mut out = vec![];
-    let Ok(engines) = std::fs::read_dir(root.join("derived")) else { return out };
+    let derived = root.join("derived");
+    if !is_plain_directory(&derived) {
+        return out;
+    }
+    let Ok(engines) = std::fs::read_dir(&derived) else { return out };
     for eng in engines.flatten() {
-        if !eng.path().is_dir() {
+        let eng_path = eng.path();
+        if !is_plain_directory(&eng_path) {
             continue;
         }
-        let Ok(items) = std::fs::read_dir(eng.path()) else { continue };
+        let Ok(items) = std::fs::read_dir(&eng_path) else { continue };
         for it in items.flatten() {
             let p = it.path();
-            if !p.is_dir() {
+            if !is_plain_directory(&p) || !is_plain_directory_below(&derived, &p) {
                 continue;
             }
             let name = it.file_name().to_string_lossy().to_string();
@@ -70,7 +79,8 @@ pub fn stale_derived(root: &Path) -> Vec<(PathBuf, &'static str)> {
                 out.push((p, "partial"));
             } else {
                 let stamp = p.join("build_stamp.json");
-                let ok = std::fs::read_to_string(&stamp).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).is_some();
+                let ok = std::fs::metadata(&stamp).is_ok_and(|m| m.is_file() && !metadata_is_link(&m))
+                    && std::fs::read_to_string(&stamp).ok().and_then(|s| serde_json::from_str::<Value>(&s).ok()).is_some();
                 if !ok {
                     out.push((p, "no_stamp"));
                 }
@@ -158,8 +168,14 @@ pub async fn clean(app: &Arc<App>, confirm: bool) -> Result<Value, String> {
 }
 
 /// Deletes one stale derived folder and reports the bytes the disk really gave back for it. A folder that cannot be deleted is
-/// an error and gives nothing back: the caller only refunds what this returned.
-fn delete_stale_dir(p: &Path) -> Result<u64, String> {
+/// an error and gives nothing back: the caller only refunds what this returned. The path is checked again right before the
+/// deletion so a folder replaced by a symlink/junction (or whose parent was redirected) is refused and nothing outside the
+/// derived folder is removed.
+fn delete_stale_dir(root: &Path, p: &Path) -> Result<u64, String> {
+    let derived = root.join("derived");
+    if !is_plain_directory(&derived) || !is_plain_directory_below(&derived, p) || !is_plain_directory(p) {
+        return Err(format!("{}: it is a link or outside the plain derived folder, so it was not deleted", p.display()));
+    }
     let freed = reclaimable(p);
     std::fs::remove_dir_all(p).map(|()| freed).map_err(|e| format!("{}: {e}", p.display()))
 }
@@ -183,7 +199,7 @@ pub(crate) fn give_back(root: &Path, deleted: &[Deleted]) -> Result<budget::Refu
 
 pub fn clean_blocking(root: &Path) -> Result<Value, String> {
     let lib = Library::open(root).map_err(|e| super::errors::from_runtime(&e).plain())?;
-    let _lock = lib.lock_store();
+    let _lock = lib.lock_store().map_err(|e| super::errors::from_runtime(&e).plain())?;
     let mut cas = lib.open_cas().map_err(|e| super::errors::from_runtime(&e).plain())?;
     let preview = cas.gc(false).map_err(|e| super::errors::err(Code::CacheScanFailed, &[("detail", json!(e.to_string()))]))?;
     // What the disk will really give back for each store leftover, measured before anything is deleted: a blob another hardlink
@@ -194,7 +210,7 @@ pub fn clean_blocking(root: &Path) -> Result<Value, String> {
     let rep = cas.gc(true).map_err(|e| super::errors::err(Code::CacheCleanFailed, &[("detail", json!(e.to_string()))]))?;
     let (mut der_removed, mut der_reclaim, mut failed) = (0usize, 0u64, vec![]);
     for (p, _) in stale_derived(root) {
-        match delete_stale_dir(&p) {
+        match delete_stale_dir(root, &p) {
             Ok(freed) => {
                 der_removed += 1;
                 der_reclaim += freed;
@@ -426,7 +442,7 @@ mod tests {
         let not_a_dir = root.join("derived/strata/not-a-folder.partial");
         std::fs::create_dir_all(not_a_dir.parent().unwrap()).unwrap();
         std::fs::write(&not_a_dir, vec![2u8; 300]).unwrap();
-        let e = delete_stale_dir(&not_a_dir).expect_err("a regular file cannot be removed as a folder");
+        let e = delete_stale_dir(root, &not_a_dir).expect_err("a regular file cannot be removed as a folder");
         assert!(e.contains("not-a-folder.partial"), "{e}");
         assert!(not_a_dir.exists(), "a failed delete leaves the path where it was");
         // the budget was charged for it (bad luck), yet the failed delete contributes no entry to refund
@@ -471,5 +487,64 @@ mod tests {
         assert_eq!(reclaimable(&a), 1000);
         std::fs::hard_link(&a, t.path().join("b.bin")).unwrap();
         assert_eq!(reclaimable(&a), 0);
+    }
+
+    #[cfg(any(windows, unix))]
+    fn make_dir_link(link: &Path, target: &Path) -> bool {
+        #[cfg(windows)]
+        {
+            std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link.to_string_lossy().replace('/', "\\"))
+                .arg(target.to_string_lossy().replace('/', "\\"))
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+    }
+
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn a_linked_derived_folder_is_not_scanned_or_deleted_outside_the_library() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("lib");
+        let outside = t.path().join("outside");
+        std::fs::create_dir_all(root.join("store")).unwrap();
+        std::fs::create_dir_all(outside.join("derived/strata/gguf-outside")).unwrap();
+        let keep = outside.join("derived/strata/gguf-outside/keep.bin");
+        std::fs::write(&keep, b"outside derived file").unwrap();
+        if !make_dir_link(&root.join("derived"), &outside.join("derived")) {
+            return;
+        }
+        assert!(stale_derived(&root).is_empty(), "a linked derived root must not be walked");
+        let out = clean_blocking(&root).unwrap();
+        assert_eq!(out["derived_removed"], json!(0), "{out}");
+        assert_eq!(out["freed_bytes"], json!(0), "{out}");
+        assert_eq!(std::fs::read(&keep).unwrap(), b"outside derived file");
+    }
+
+    #[cfg(any(windows, unix))]
+    #[test]
+    fn a_linked_derived_engine_folder_is_not_scanned_or_deleted_outside_the_library() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("lib");
+        let outside = t.path().join("outside");
+        std::fs::create_dir_all(root.join("store")).unwrap();
+        std::fs::create_dir_all(root.join("derived")).unwrap();
+        std::fs::create_dir_all(outside.join("gguf-outside")).unwrap();
+        let keep = outside.join("gguf-outside/keep.bin");
+        std::fs::write(&keep, b"outside derived file").unwrap();
+        if !make_dir_link(&root.join("derived/strata"), &outside) {
+            return;
+        }
+        assert!(stale_derived(&root).is_empty());
+        let out = clean_blocking(&root).unwrap();
+        assert_eq!(out["derived_removed"], json!(0), "{out}");
+        assert_eq!(std::fs::read(&keep).unwrap(), b"outside derived file");
     }
 }

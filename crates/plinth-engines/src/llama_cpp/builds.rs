@@ -15,6 +15,7 @@ use crate::adapter::{Progress, ProgressEvent};
 use crate::download::{DownloadRequest, Downloader};
 use crate::error::{Error, IoContext, Result};
 use crate::library::{utc_iso, Library};
+use crate::staging::StagingDir;
 use crate::mirrors::EngineMirrors;
 use crate::platform::{self, HostPlatform};
 use crate::types::*;
@@ -550,11 +551,9 @@ pub fn install(lib: &Library, dl: &dyn Downloader, build: &BuildRef, mirrors: &E
         let zips: u64 = catalog::assets(build.backend).iter().map(|a| a.size).sum();
         b.check(&format!("install llama.cpp {}", build.dir_name()), zips.saturating_mul(3))?;
     }
-    let staging = dest.with_extension("installing");
-    if staging.exists() {
-        std::fs::remove_dir_all(&staging).at(&staging)?;
-    }
-    std::fs::create_dir_all(&staging).at(&staging)?;
+    let parent = dest.parent().ok_or_else(|| Error::Unsupported(format!("{} has no parent folder", dest.display())))?;
+    let mut stage = StagingDir::new(parent, "llama")?;
+    let staging = stage.path().to_path_buf();
     for a in catalog::assets(build.backend) {
         let zip_path = lib.downloads_dir().join(a.file);
         let urls = mirrors.candidates(&a.url());
@@ -564,10 +563,7 @@ pub fn install(lib: &Library, dl: &dyn Downloader, build: &BuildRef, mirrors: &E
             other => other,
         })?;
         sink.event(ProgressEvent { task: format!("unpack {}", a.file), done_bytes: 0, total_bytes: None, message: None });
-        if let Err(e) = unpack_asset(&zip_path, &staging, budget.as_ref(), sink) {
-            let _ = std::fs::remove_dir_all(&staging);
-            return Err(e);
-        }
+        unpack_asset(&zip_path, &staging, budget.as_ref(), sink)?;
     }
     if !server_exe_in(&staging).is_file() {
         return Err(Error::Archive { archive: staging, reason: format!("no {} in the downloaded files", server_exe_name()) });
@@ -589,6 +585,7 @@ pub fn install(lib: &Library, dl: &dyn Downloader, build: &BuildRef, mirrors: &E
         },
     )?;
     crate::fsretry::rename(&staging, &dest).at(&dest)?;
+    stage.disarm();
     // The result is in place and checked: the server executable, `engine.json`, and the folder under its final name.
     // Only now do the archives go; every failure above keeps them, so a retry unpacks the same files again instead
     // of downloading gigabytes a second time.
@@ -651,6 +648,76 @@ pub(crate) fn test_build(lib: &Library, version: &str, backend: Backend, extra_f
     }
     let source = Provenance { release: version.to_string(), assets: Vec::new(), metadata_via: "a test".into(), files: Vec::new() };
     finalize_download(&staging, &dest, &build, None, source).expect("the test build is written the way an install writes one")
+}
+
+/// Whether `dir` still holds exactly the files its install record (`engine.json` -> `source.files`) lists,
+/// ignoring Plinth's own capability record (`plinth-caps.json`, which probes may update) and the install record
+/// itself. Links, junctions and extra files end the match: automatic pruning must never delete a folder to which
+/// a person added their own files.
+pub(crate) fn folder_matches_install_record(dir: &Path) -> std::result::Result<(), String> {
+    let j: EngineJson = std::fs::read(dir.join(ENGINE_JSON))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .ok_or_else(|| "its install record (engine.json) cannot be read".to_string())?;
+    if j.mode != InstallMode::Downloaded {
+        return Err("it was not installed by Plinth (its record is not a downloaded install)".into());
+    }
+    let src = j.source.ok_or_else(|| "its install record has no list of installed files".to_string())?;
+    if src.files.is_empty() {
+        return Err("its install record has an empty file list".into());
+    }
+    fn walk(root: &Path, dir: &Path, out: &mut std::collections::BTreeMap<String, FileRecord>) -> std::result::Result<(), String> {
+        let rd = std::fs::read_dir(dir).map_err(|e| format!("{} cannot be read: {e}", dir.display()))?;
+        for e in rd {
+            let e = e.map_err(|e| format!("{} cannot be read: {e}", dir.display()))?;
+            let p = e.path();
+            let meta = std::fs::symlink_metadata(&p).map_err(|e| format!("{} cannot be inspected: {e}", p.display()))?;
+            if crate::reparse::metadata_is_link(&p, &meta) {
+                return Err(format!("{} is a link or junction", p.display()));
+            }
+            if meta.is_dir() {
+                walk(root, &p, out)?;
+            } else if meta.is_file() {
+                let rel = p
+                    .strip_prefix(root)
+                    .map_err(|e| e.to_string())?
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                if rel == ENGINE_JSON || crate::caps::record::is_record_name(&rel) {
+                    continue;
+                }
+                let size = meta.len();
+                let sha256 = crate::download::sha256_file(&p).map_err(|e| e.to_string())?;
+                out.insert(rel.clone(), FileRecord { path: rel, size, sha256 });
+            } else {
+                return Err(format!("{} is not a plain file or folder", p.display()));
+            }
+        }
+        Ok(())
+    }
+    let mut now = std::collections::BTreeMap::new();
+    walk(dir, dir, &mut now)?;
+    let mut was: std::collections::BTreeMap<String, FileRecord> = src
+        .files
+        .into_iter()
+        .filter(|f| f.path != ENGINE_JSON && !crate::caps::record::is_record_name(&f.path))
+        .map(|f| (f.path.clone(), f))
+        .collect();
+    if let Some(path) = was.keys().find(|p| !now.contains_key(*p)) {
+        return Err(format!("{} is missing", path));
+    }
+    if let Some(path) = now.keys().find(|p| !was.contains_key(*p)) {
+        return Err(format!("{} was added", path));
+    }
+    for (path, got) in &now {
+        let want = was.remove(path).expect("same keys");
+        if want.size != got.size || !want.sha256.eq_ignore_ascii_case(&got.sha256) {
+            return Err(format!("{} was changed", path));
+        }
+    }
+    Ok(())
 }
 
 /// Every file below `dir` (except the install record itself), sorted by path.
@@ -1108,5 +1175,25 @@ mod tests {
         let rec = Recorder(Default::default());
         let _ = install(&lib, &rec, &build, &EngineMirrors::none(), &NoProgress);
         assert!(rec.0.lock().unwrap()[0].iter().all(|u| *u == pinned[0].url()));
+    }
+
+    #[test]
+    fn a_preexisting_user_directory_at_the_old_predictable_staging_name_is_never_deleted() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let asset = &catalog::assets(Backend::Cpu)[0];
+        std::fs::create_dir_all(lib.downloads_dir()).unwrap();
+        std::fs::write(lib.downloads_dir().join(asset.file), archive_bytes(asset.file, true)).unwrap();
+        let dest = lib.build_dir(EngineId::LlamaCpp, &cpu_build().dir_name());
+        std::fs::create_dir_all(&dest).unwrap();
+        // The old installer used a fixed sibling `<dest>.installing` and deleted it first. A directory a
+        // person already keeps there (even one named exactly that) must be preserved, and a unique private
+        // staging folder used instead.
+        let user_dir = dest.with_extension("installing");
+        std::fs::create_dir_all(&user_dir).unwrap();
+        std::fs::write(user_dir.join("my-notes.txt"), b"precious user bytes").unwrap();
+        let done = install(&lib, &NoFetch, &cpu_build(), &EngineMirrors::none(), &crate::adapter::NoProgress).unwrap();
+        assert!(done.server_exe.is_file());
+        assert_eq!(std::fs::read(user_dir.join("my-notes.txt")).unwrap(), b"precious user bytes", "the user directory at the old staging name was not touched");
     }
 }

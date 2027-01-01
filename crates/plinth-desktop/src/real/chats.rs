@@ -168,8 +168,9 @@ impl Chats {
         self.pi.set_executable(None);
     }
 
-    /// What the Pi component status says the host should use: a healthy installed executable, or nothing. Keeps the
-    /// host in step after install, uninstall and startup without touching the component itself.
+    /// What the Pi component status says the host should use: a healthy installed component first, else a compatible
+    /// Pi already installed on this PC, else nothing. Keeps the host in step after install, uninstall and startup
+    /// without touching the component itself.
     pub fn sync_pi_status(&self, status: &plinth_engines::pi_component::PiStatus) {
         if status.installed {
             if let Some(exe) = status.exe.clone() {
@@ -177,15 +178,21 @@ impl Chats {
                 return;
             }
         }
-        self.clear_pi_executable();
+        let local = plinth_engines::pi_component::local_pi().filter(|l| l.compatible);
+        self.pi.set_local_executable(local);
     }
 
     /// Finds the pinned, healthy Pi executable under a library root at application start (or after the active library
-    /// changes), wiring it into the host when installed and clearing the old path otherwise.
+    /// changes), else a compatible Pi already on this PC, wiring it into the host or clearing the old path.
     pub fn refresh_pi_executable(&self, root: &Path) -> bool {
         let exe = plinth_engines::pi_component::installed_exe(&plinth_engines::Library::new(root.to_path_buf()));
-        let found = exe.is_some();
-        self.pi.set_executable(exe);
+        if exe.is_some() {
+            self.pi.set_executable(exe);
+            return true;
+        }
+        let local = plinth_engines::pi_component::local_pi().filter(|l| l.compatible);
+        let found = local.is_some();
+        self.pi.set_local_executable(local);
         found
     }
 
@@ -595,5 +602,93 @@ impl Page {
             }),
             log: Arc::new(move |text| app.log(&h, "error", "chat", text)),
         }
+    }
+}
+
+/// What the Live agent bridge (`live/agent/pi.rs`) may do with Pi conversations: make or reuse one, send a turn, stop it and
+/// answer a call that waits for a decision. It goes through the same `turn::start` as the chat page, so the run is an ordinary
+/// saved conversation there, and the permission of the conversation is `ask`, set here and read back before every turn.
+pub(crate) mod live_pi {
+    use super::*;
+    use own::{ChatMode, Own, PiPermission};
+    use plinth_chatstore::{NewConversation, Target};
+
+    /// Where the events of a turn (`chat://delta`, `chat://tool`) go besides the page.
+    pub type Emit = Arc<dyn Fn(&str, Value) + Send + Sync>;
+    pub type Log = Arc<dyn Fn(String) + Send + Sync>;
+
+    pub struct Started {
+        pub request: String,
+    }
+
+    /// A Pi conversation in `folder` for `target`: the one named by `reuse` when it still is exactly that (Pi mode, this
+    /// folder, tools on, permission `ask`, same target), otherwise a new one. `pi_full_default` is not consulted: the
+    /// permission is `ask`, explicitly.
+    pub async fn conversation(app: &Arc<App>, folder: &Path, target: Target, title: &str, reuse: Option<i64>, full: bool) -> Result<i64, Coded> {
+        let permission = if full { PiPermission::Full } else { PiPermission::Ask };
+        let store = app.chats.saved().await?;
+        let folder_text = folder.display().to_string();
+        if let Some(id) = reuse.map(ConversationId) {
+            if let Ok(c) = on(&store, move |s| s.get(id)).await {
+                let own = Own::read(&c.settings);
+                if own.mode() == ChatMode::Pi
+                    && own.pi_permission() == permission
+                    && own.pi_tools_enabled()
+                    && own.workspace() == Some(folder_text.as_str())
+                    && c.target.as_ref() == Some(&target)
+                {
+                    return Ok(id.0);
+                }
+            }
+        }
+        let own = Own { mode: ChatMode::Pi, workspace: Some(folder_text), pi_tools: Some(true), pi_permission: permission, ..Own::default() };
+        let new = NewConversation { title: title.chars().take(60).collect(), target: Some(target), settings: own.json() };
+        let c = on(&store, move |s| s.create(new)).await.map_err(store_error)?;
+        Ok(c.id.0)
+    }
+
+    /// Sends one user message as a Pi turn. Refuses when the conversation is no longer Pi with permission `ask`.
+    pub async fn send(app: &Arc<App>, conversation: i64, content: String, full: bool, emit: Emit, log: Log) -> Result<Started, Coded> {
+        let id = ConversationId(conversation);
+        let store = app.chats.of(id).await?;
+        let c = on(&store, move |s| s.get(id)).await.map_err(store_error)?;
+        let own = Own::read(&c.settings);
+        // the permission the user chose is read back: ask unless full access was chosen for this task
+        let wanted = if full { PiPermission::Full } else { PiPermission::Ask };
+        if own.mode() != ChatMode::Pi || own.pi_permission() != wanted {
+            return Err(Coded::new(Code::PiFailed));
+        }
+        let ask = turn::Ask { conversation: id, parent: c.current_leaf, version: c.version, op: turn::Op::Send { content, files: Vec::new() } };
+        let answer = turn::start(app, Page { emit, log }, ask).await?;
+        Ok(Started { request: answer["request"].as_str().unwrap_or_default().to_string() })
+    }
+
+    /// Asks the turn to stop. A call that waits for a decision is denied by the stop.
+    pub fn cancel(app: &App, request: &str) -> bool {
+        app.chats.stop(request)
+    }
+
+    /// Answers one waiting call once (`remember` is never set: nothing is allowed for the rest of the conversation).
+    pub fn decide(app: &App, conversation: i64, request: &str, seq: i64, allow: bool) -> Result<(), Coded> {
+        app.chats.decide(ConversationId(conversation), request, seq, allow, false)
+    }
+
+    /// The saved conversations as the chat page opens them (newest first), for evidence of what a run left there.
+    #[cfg(test)]
+    pub async fn describe_recent(app: &Arc<App>, limit: usize) -> Vec<Value> {
+        let Ok(store) = app.chats.saved().await else { return Vec::new() };
+        let rows = on(&store, move |s| s.list(None, limit)).await.unwrap_or_default();
+        let mut out = Vec::new();
+        for c in rows {
+            if let Ok(v) = cmds::get(app, c.id).await {
+                out.push(v);
+            }
+        }
+        out
+    }
+
+    /// The target of a model that runs (the Live engine as an instance included) as a conversation remembers it.
+    pub fn local_target(inst: &super::super::state::Instance) -> Target {
+        turn::local_target(inst)
     }
 }

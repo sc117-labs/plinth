@@ -116,13 +116,13 @@ function buildApi() {
       <p class="t-meta">${t('monitor.api_intro')}</p>
       <ul class="items">
         <li>${ico('api', true)}<span class="grow"><span class="t-item">${t('logs.address')}</span><span class="t-meta mono">${esc(base || t('app.service_not_connected'))}</span></span>${base ? `<button class="btn btn-pebble sm" data-action="copy" data-copy="${esc(base)}">${ico('copy', true)}<span>${t('common.copy')}</span></button>` : ''}</li>
-        <li>${ico('key', true)}<span class="grow"><span class="t-item">${t('monitor.keys_and_lan')}</span><span class="t-meta">${keyOn ? t('monitor.key_required_note') : t('monitor.key_settings_note')}</span></span><button class="btn btn-outline sm" data-action="goto" data-to="settings">${t('common.settings')}</button></li>
+        <li>${ico('key', true)}<span class="grow"><span class="t-item">${t('monitor.keys_and_lan')}</span><span class="t-meta">${keyOn ? t('monitor.key_required_note') : t('monitor.key_settings_note')}</span></span><button class="btn btn-outline sm" data-action="goto" data-to="settings/remote">${t('common.settings')}</button></li>
       </ul>
     </section>
     <section class="card span-all" aria-labelledby="h-api-admin">
       <header><h2 class="t-card" id="h-api-admin">${t('settings.admin_page')}</h2><span class="badge ${r?.enabled ? 'sage' : 'mist'}">${r?.enabled ? t('logs.on') : t('logs.off')}</span></header>
       <p class="t-meta">${t('monitor.web_admin_note')}</p>
-      ${adminUrl ? `<div class="hl-row"><code class="mono grow">${esc(adminUrl)}</code><button class="btn btn-pebble sm" data-action="copy" data-copy="${esc(adminUrl)}">${ico('copy', true)}<span>${t('common.copy')}</span></button><button class="btn btn-ghost sm" data-action="goto" data-to="settings">${t('monitor.manage_remote_access')}</button></div>` : `<p class="t-meta">${t('app.service_not_connected')}</p>`}
+      ${adminUrl ? `<div class="hl-row"><code class="mono grow">${esc(adminUrl)}</code><button class="btn btn-pebble sm" data-action="copy" data-copy="${esc(adminUrl)}">${ico('copy', true)}<span>${t('common.copy')}</span></button><button class="btn btn-ghost sm" data-action="goto" data-to="settings/remote">${t('monitor.manage_remote_access')}</button></div>` : `<p class="t-meta">${t('app.service_not_connected')}</p>`}
     </section>
   </div>`;
   applyVars(root);

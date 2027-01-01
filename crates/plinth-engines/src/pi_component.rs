@@ -7,7 +7,8 @@
 //! reparse points), and publishes a complete folder atomically:
 //!
 //! * final folder: `<library>/components/pi/<version>/<platform>/`
-//! * staging folder: `<final>.partial` (removed on failure/cancel)
+//! * staging folder: a private hidden `.plinth-staging-pi-component-*` directory beside the final
+//!   folder (removed only on failure/cancel; any pre-existing `<final>.partial` is untouched)
 //! * receipt: `<final>/component.json`, written last
 //! * license: `<final>/LICENSE` (MIT text, included in this crate)
 //!
@@ -15,11 +16,14 @@
 //! corrupt folder is replaced by a fresh build; concurrent installs and uninstall are serialised
 //! across processes by one library lock file.
 
+use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::SystemTime;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use plinth_runtime::filelock::FileIdentity;
 use serde::{Deserialize, Serialize};
@@ -34,6 +38,7 @@ use crate::library::{utc_iso, Library};
 use crate::mirrors::EngineMirrors;
 use crate::platform;
 use crate::reparse;
+use crate::staging::StagingDir;
 
 pub const COMPONENT_ID: &str = "pi";
 pub const RECEIPT: &str = "component.json";
@@ -56,6 +61,266 @@ pub const LINUX_X64_EXE_SHA256: &str = "2d007aff676b071f630ec3e4f9aa8a2cff265a28
 
 const LOCK_FILE: &str = "pi-component.lock";
 const LOCK_DIR: &str = ".locks";
+const STAGE_PREFIX: &str = ".plinth-staging-pi-component-";
+const STAGE_OWNER_SUFFIX: &str = ".owner";
+const STAGE_OWNER_TEXT: &[u8] = b"plinth-pi-staging-v1
+";
+
+/// The oldest Pi CLI found on this PC that Plinth drives with its fixed RPC arguments, extension hooks and models.json.
+/// 1.10.0 is the laptop build; 1.11 and 1.12 add model types and fixes without changing that surface. Older copies
+/// still show their version, but are not launched (the pinned component can be installed on connect).
+pub const LOCAL_MIN_VERSION: &str = "1.10.0";
+
+/// A Pi program already installed on this PC (an npm global shim or a standalone executable).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalPi {
+    /// The launcher found on PATH or in a usual npm global folder (`pi.cmd`, `pi.exe` or `pi`).
+    pub path: PathBuf,
+    /// The program spawned: the launcher itself, or Node.js with the package's JavaScript entry.
+    pub program: PathBuf,
+    /// Arguments before Pi's own fixed arguments (the package entry for an npm shim).
+    pub prefix: Vec<OsString>,
+    /// The version the launcher reported; `None` when it could not be read.
+    pub version: Option<String>,
+    /// True when the version is at least [`LOCAL_MIN_VERSION`] and the launcher can be spawned.
+    pub compatible: bool,
+    /// Why an existing launcher cannot be used: `too_old`, `version_unreadable`, `node_missing` or `entry_missing`.
+    pub reason: Option<&'static str>,
+}
+
+fn local_version_tuple(v: &str) -> Vec<u64> {
+    v.split('.').map(|p| p.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().unwrap_or(0)).collect()
+}
+
+fn local_version_at_least(a: &str, b: &str) -> bool {
+    let (x, y) = (local_version_tuple(a), local_version_tuple(b));
+    for i in 0..x.len().max(y.len()) {
+        let (p, q) = (x.get(i).copied().unwrap_or(0), y.get(i).copied().unwrap_or(0));
+        if p != q {
+            return p > q;
+        }
+    }
+    true
+}
+
+/// First `1.2.3`-looking token of a `--version` line.
+pub fn parse_local_version(line: &str) -> Option<String> {
+    line.split(|c: char| c.is_whitespace() || c == '(' || c == ')' || c == ',')
+        .map(|t| t.trim_start_matches('v'))
+        .find(|t| {
+            t.split('.').count() >= 2
+                && t.split('.').all(|p| !p.is_empty() && p.chars().take_while(|c| c.is_ascii_digit()).count() > 0)
+                && t.chars().next().is_some_and(|c| c.is_ascii_digit())
+        })
+        .map(str::to_string)
+}
+
+fn local_command_env(cmd: &mut Command) {
+    cmd.env_clear();
+    #[cfg(windows)]
+    let keep = ["PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "COMSPEC", "TEMP", "TMP", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE", "SYSTEMDRIVE"];
+    #[cfg(not(windows))]
+    let keep = ["PATH", "LANG", "LC_ALL", "LC_CTYPE"];
+    for (key, value) in std::env::vars_os() {
+        let name = key.to_string_lossy();
+        if keep.iter().any(|k| name.eq_ignore_ascii_case(k)) {
+            cmd.env(key, value);
+        }
+    }
+}
+
+fn find_on_path(name: &str) -> Option<PathBuf> {
+    let paths = std::env::var_os("PATH")?;
+    let exts: &[&str] = if cfg!(windows) { &["exe", "cmd", "bat"] } else { &[""] };
+    for dir in std::env::split_paths(&paths) {
+        for ext in exts {
+            let cand = if ext.is_empty() { dir.join(name) } else { dir.join(format!("{name}.{ext}")) };
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+fn find_local_launcher() -> Option<PathBuf> {
+    if let Some(p) = find_on_path("pi") {
+        return Some(p);
+    }
+    #[cfg(windows)]
+    {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            let npm = PathBuf::from(appdata).join("npm");
+            for name in ["pi.exe", "pi.cmd", "pi.bat"] {
+                let cand = npm.join(name);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            let cand = PathBuf::from(local).join("pnpm").join("pi.cmd");
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+        if let Some(home) = std::env::var_os("USERPROFILE") {
+            let cand = PathBuf::from(home).join(".pi").join("agent").join("bin").join("pi.cmd");
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(home) = std::env::var_os("HOME") {
+            let home = PathBuf::from(home);
+            for rel in [".local/bin/pi", ".npm-global/bin/pi", ".pi/agent/bin/pi"] {
+                let cand = home.join(rel);
+                if cand.is_file() {
+                    return Some(cand);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// The npm package beside a shim: its declared `pi` entry and package.json version.
+fn npm_package_beside(launcher: &Path) -> Option<(PathBuf, Option<String>)> {
+    let dir = launcher.parent()?;
+    let pkg = dir.join("node_modules").join("@earendil-works").join("pi-coding-agent");
+    let json: serde_json::Value = serde_json::from_slice(&fs::read(pkg.join("package.json")).ok()?).ok()?;
+    let version = json.get("version").and_then(|v| v.as_str()).map(str::to_string);
+    let bin = json.get("bin")?;
+    let rel = bin.as_str().or_else(|| bin.get("pi").and_then(|v| v.as_str()))?;
+    let script = pkg.join(rel);
+    script.is_file().then_some((script, version))
+}
+
+/// Resolves how to spawn a discovered Pi launcher. An npm `.cmd` shim is run as Node.js with the package's bin
+/// script; a standalone executable is run directly. Returns the program, its leading arguments and a package.json
+/// version when it can be read without starting anything.
+fn resolve_local_launcher(path: &Path) -> std::result::Result<(PathBuf, Vec<OsString>, Option<String>), &'static str> {
+    let script_shim = path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
+    if !script_shim {
+        return Ok((path.to_path_buf(), Vec::new(), None));
+    }
+    #[cfg(windows)]
+    {
+        let dir = path.parent().ok_or("entry_missing")?;
+        let (script, version) = match npm_package_beside(path) {
+            Some(found) => found,
+            None => {
+                let launcher = dir.join("pi-launcher.js");
+                if launcher.is_file() {
+                    (launcher, None)
+                } else {
+                    return Err("entry_missing");
+                }
+            }
+        };
+        let node = find_on_path("node").ok_or("node_missing")?;
+        Ok((node, vec![script.into_os_string()], version))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = script_shim;
+        Ok((path.to_path_buf(), Vec::new(), None))
+    }
+}
+
+fn run_local_version(program: &Path, prefix: &[OsString]) -> Option<String> {
+    let mut cmd = Command::new(program);
+    cmd.args(prefix).arg("--version").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    local_command_env(&mut cmd);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let value = (|| {
+        let mut child = cmd.spawn().ok()?;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if Instant::now() >= deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(25)),
+                Err(_) => return None,
+            }
+        }
+        let mut out = String::new();
+        use std::io::Read;
+        child.stdout.take()?.read_to_string(&mut out).ok()?;
+        parse_local_version(out.lines().next().unwrap_or(""))
+    })();
+    value
+}
+
+/// Inspects one discovered Pi launcher (without PATH lookup or caching). Always returns a record when a file exists;
+/// `compatible` says whether Plinth may launch it, and `reason` why not when it may not.
+pub fn inspect_local_pi(path: &Path) -> LocalPi {
+    let mut out = LocalPi {
+        path: path.to_path_buf(),
+        program: path.to_path_buf(),
+        prefix: Vec::new(),
+        version: None,
+        compatible: false,
+        reason: None,
+    };
+    match resolve_local_launcher(path) {
+        Ok((program, prefix, package_version)) => {
+            out.program = program;
+            out.prefix = prefix;
+            out.version = run_local_version(&out.program, &out.prefix).or(package_version);
+            match out.version.as_deref() {
+                None => {
+                    out.reason = Some("version_unreadable");
+                    return out;
+                }
+                Some(v) if !local_version_at_least(v, LOCAL_MIN_VERSION) => {
+                    out.reason = Some("too_old");
+                    return out;
+                }
+                Some(_) => out.compatible = true,
+            }
+        }
+        Err(reason) => {
+            out.reason = Some(reason);
+            out.version = npm_package_beside(path).and_then(|(_, v)| v);
+        }
+    }
+    if !out.program.is_file() && out.compatible {
+        out.compatible = false;
+        out.reason = Some("entry_missing");
+    }
+    out
+}
+
+/// A Pi CLI on this PC that Plinth can run instead of installing its pinned component. `None` when no `pi` is found.
+/// The quick one-run PC installed 1.10.0 under the npm global folder; 1.7.0 on another PC is returned with
+/// `compatible: false, reason: Some("too_old")` so the card can show its version and why it is not used.
+pub fn local_pi() -> Option<LocalPi> {
+    type Cache = Mutex<HashMap<(String, PathBuf, u64, u64), LocalPi>>;
+    static CACHE: OnceLock<Cache> = OnceLock::new();
+    let path = find_local_launcher()?;
+    let meta = fs::metadata(&path).ok()?;
+    let mtime = meta.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_millis()).unwrap_or(0) as u64;
+    let path_env = std::env::var("PATH").unwrap_or_default();
+    let key = (path_env, path.clone(), meta.len(), mtime);
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(found) = cache.lock().unwrap_or_else(|p| p.into_inner()).get(&key) {
+        return Some(found.clone());
+    }
+    let found = inspect_local_pi(&path);
+    cache.lock().unwrap_or_else(|p| p.into_inner()).insert(key, found.clone());
+    Some(found)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ArchiveKind {
@@ -403,7 +668,10 @@ fn status_for(lib: &Library, pkg: &Package) -> PiStatus {
     match fs::symlink_metadata(&dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             let partial = partial_dir_for(&dir);
-            let state = if fs::symlink_metadata(&partial).is_ok() { "incomplete" } else { "not_installed" };
+            let stale_stage = fs::read_dir(&version)
+                .map(|rd| rd.flatten().any(|entry| entry.file_name().to_string_lossy().starts_with(".plinth-staging-pi-component-")))
+                .unwrap_or(false);
+            let state = if fs::symlink_metadata(&partial).is_ok() || stale_stage { "incomplete" } else { "not_installed" };
             status_from(lib, pkg, dir, false, state)
         }
         Err(_) => status_from(lib, pkg, dir, false, "corrupt"),
@@ -468,16 +736,69 @@ fn lock_component(lib: &Library) -> Result<File> {
     Ok(file)
 }
 
-/// Removes only a stale staging folder (`<final>.partial`), refusing to follow a link.
-fn clean_partial(partial: &Path) -> Result<()> {
-    match fs::symlink_metadata(partial) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(source) => Err(Error::Io { path: partial.to_path_buf(), source }),
-        Ok(meta) if reparse::metadata_is_link(partial, &meta) => {
-            Err(Error::Unsupported(format!("{} is a link, not Pi's staging folder; Plinth did not follow it", partial.display())))
+fn stage_owner_path(stage: &Path) -> PathBuf {
+    let mut name = stage.file_name().unwrap_or_default().to_os_string();
+    name.push(STAGE_OWNER_SUFFIX);
+    stage.with_file_name(name)
+}
+
+fn plain_stage_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|m| m.is_file() && !reparse::metadata_is_link(path, &m))
+}
+
+fn stage_owner_is_valid(path: &Path) -> bool {
+    plain_stage_file(path)
+        && fs::symlink_metadata(path).is_ok_and(|m| m.len() == STAGE_OWNER_TEXT.len() as u64)
+        && fs::read(path).is_ok_and(|bytes| bytes == STAGE_OWNER_TEXT)
+}
+
+fn create_stage_owner(stage: &Path) -> Result<PathBuf> {
+    let path = stage_owner_path(stage);
+    let mut file = OpenOptions::new().write(true).create_new(true).open(&path).at(&path)?;
+    let wrote = (|| -> std::io::Result<()> {
+        file.write_all(STAGE_OWNER_TEXT)?;
+        file.sync_all()
+    })();
+    if let Err(source) = wrote {
+        drop(file);
+        let _ = fs::remove_file(&path);
+        return Err(Error::Io { path, source });
+    }
+    Ok(path)
+}
+
+/// Reclaim private Pi staging directories left by an interrupted install. Called under the
+/// component lock, so no other Pi install can be using them. Only plain hidden directories with
+/// our exact prefix and a valid ownership sidecar are removed; user `<target>.partial` entries
+/// and unowned directories with similar names are left untouched.
+fn recover_abandoned_pi_stages(version_dir: &Path) {
+    let Ok(entries) = fs::read_dir(version_dir) else { return };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        if let Some(stage_name) = name.strip_suffix(STAGE_OWNER_SUFFIX) {
+            if !stage_name.starts_with(STAGE_PREFIX) || version_dir.join(stage_name).exists() {
+                continue;
+            }
+            if stage_owner_is_valid(&path) {
+                let _ = fs::remove_file(&path);
+            }
+            continue;
         }
-        Ok(meta) if !meta.is_dir() => Err(Error::Unsupported(format!("{} is a file, not Pi's staging folder", partial.display()))),
-        Ok(_) => fsretry::remove_dir_all(partial).at(partial),
+        if !name.starts_with(STAGE_PREFIX) {
+            continue;
+        }
+        let is_plain_dir = fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir() && !reparse::metadata_is_link(&path, &m));
+        if !is_plain_dir {
+            continue;
+        }
+        let owner = stage_owner_path(&path);
+        if !stage_owner_is_valid(&owner) {
+            continue;
+        }
+        if refuse_links_in_tree(&path).is_ok() && fs::remove_dir_all(&path).is_ok() {
+            let _ = fs::remove_file(&owner);
+        }
     }
 }
 
@@ -697,12 +1018,16 @@ fn install_package(lib: &Library, pkg: &Package, sink: &dyn Progress, options: &
     // Refuse linked/junction ancestors before reading status, creating anything, downloading or moving.
     check_real_dir_if_exists(&components)?;
     check_real_dir_if_exists(&root)?;
-    check_real_dir_if_exists(&version_dir)?;
+    if check_real_dir_if_exists(&version_dir)? {
+        // Recover only Plinth-owned private stages left by an interrupted install; never touch
+        // user `.partial` paths or unowned entries.
+        recover_abandoned_pi_stages(&version_dir);
+    }
     let target = version_dir.join(pkg.platform);
-    let partial = partial_dir_for(&target);
 
     if healthy(&target, pkg)? {
-        clean_partial(&partial)?;
+        // A healthy component is a no-op. In particular, leave any user `<target>.partial`
+        // directory or file alone: it is not ours to delete.
         return Ok(status_from(lib, pkg, target, true, "installed"));
     }
     if sink.cancelled() {
@@ -717,8 +1042,17 @@ fn install_package(lib: &Library, pkg: &Package, sink: &dyn Progress, options: &
     if fs::symlink_metadata(&target).is_ok() && !exists {
         return Err(Error::Unsupported(format!("{} is a file, not a Pi component folder; Plinth left it in place", target.display())));
     }
-    clean_partial(&partial)?;
-    fs::create_dir(&partial).at(&partial)?;
+    // A fresh hidden staging folder proves this attempt created it; a pre-existing
+    // `<target>.partial` (file or directory) is never reused, overwritten or deleted.
+    let stage = StagingDir::new(&version_dir, "pi-component")?;
+    let stage_path = stage.path().to_path_buf();
+    let owner_path = match create_stage_owner(&stage_path) {
+        Ok(path) => path,
+        Err(e) => {
+            drop(stage);
+            return Err(e);
+        }
+    };
 
     let result = (|| -> Result<()> {
         let archive = fetch_archive(lib, pkg, options, sink)?;
@@ -727,30 +1061,38 @@ fn install_package(lib: &Library, pkg: &Package, sink: &dyn Progress, options: &
             return Err(Error::Cancelled);
         }
         let budget = lib.budget()?;
-        extract_package(&archive, &partial, pkg, sink, budget.as_ref())?;
+        extract_package(&archive, &stage_path, pkg, sink, budget.as_ref())?;
         if sink.cancelled() {
             return Err(Error::Cancelled);
         }
-        verify_extracted(pkg, &partial)?;
+        verify_extracted(pkg, &stage_path)?;
         {
-            let license_path = partial.join(LICENSE_FILE);
+            let license_path = stage_path.join(LICENSE_FILE);
             let mut license = File::create(&license_path).at(&license_path)?;
             license.write_all(LICENSE_TEXT.as_bytes()).at(&license_path)?;
             license.flush().at(&license_path)?;
         }
-        let receipt_path = partial.join(RECEIPT);
+        let receipt_path = stage_path.join(RECEIPT);
         let receipt = Receipt::for_package(pkg);
         fs::write(&receipt_path, serde_json::to_vec_pretty(&receipt).expect("json")).at(&receipt_path)?;
         if sink.cancelled() {
             return Err(Error::Cancelled);
         }
-        publish(&partial, &target, sink)
+        publish(&stage_path, &target, sink)
     })();
 
-    if result.is_err() {
-        let _ = clean_partial(&partial);
+    // `stage` stays armed until publication succeeds; on error its drop removes only the private
+    // folder this attempt created. Keep the ownership sidecar if the folder could not be removed,
+    // so a later install can recover it.
+    if let Err(e) = result {
+        drop(stage);
+        if !stage_path.exists() {
+            let _ = fs::remove_file(&owner_path);
+        }
+        return Err(e);
     }
-    result?;
+    stage.disarm();
+    let _ = fs::remove_file(&owner_path);
 
     // A completed install removes its verified archive; a cancelled/failed one keeps it so the next
     // attempt can reuse or resume it.
@@ -1054,16 +1396,16 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_install_is_cleaned_and_reinstall_succeeds() {
+    fn cancelled_install_keeps_preexisting_partial_cleans_its_stage_and_reinstall_succeeds() {
         let t = tempfile::tempdir().unwrap();
         let lib = Library::new(t.path().join("lib"));
         let (_f, pkg) = valid_fixture();
         let bytes = fs::read(&_f.path).unwrap();
         let target = target_dir(&lib, &pkg);
         let partial = partial_dir_for(&target);
-        // A previous run crashed after creating the staging folder and some junk in it.
+        // A user directory already sits at the old predictable staging name.
         fs::create_dir_all(partial.join("junk")).unwrap();
-        fs::write(partial.join("junk/half.bin"), b"half").unwrap();
+        fs::write(partial.join("junk/user-notes.bin"), b"half").unwrap();
 
         let cancelled = Arc::new(AtomicBool::new(false));
         let dl = Arc::new(FileDownloader {
@@ -1077,7 +1419,12 @@ mod tests {
         let err = install_package(&lib, &pkg, &CancelSink(cancelled.clone()), &opts(dl)).unwrap_err();
         assert!(matches!(err, Error::Cancelled), "{err:?}");
         assert!(!target.exists(), "cancelled install published nothing");
-        assert!(!partial.exists(), "stale staging folder was cleaned after cancellation");
+        assert_eq!(fs::read(partial.join("junk/user-notes.bin")).unwrap(), b"half", "user partial directory is preserved");
+        let leftovers: Vec<String> = fs::read_dir(target.parent().unwrap()).unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".plinth-staging-"))
+            .collect();
+        assert!(leftovers.is_empty(), "this attempt's private staging folder was cleaned: {leftovers:?}");
         assert!(!status_for(&lib, &pkg).installed);
 
         let dl = downloader(bytes);
@@ -1090,7 +1437,7 @@ mod tests {
         assert_eq!(fs::read(target.join(LICENSE_FILE)).unwrap(), LICENSE_TEXT.as_bytes());
         let receipt: Receipt = serde_json::from_slice(&fs::read(target.join(RECEIPT)).unwrap()).unwrap();
         assert!(receipt.proves(&pkg));
-        assert!(!partial.exists());
+        assert_eq!(fs::read(partial.join("junk/user-notes.bin")).unwrap(), b"half", "reinstall also leaves the user partial directory alone");
     }
 
     #[test]
@@ -1308,6 +1655,116 @@ mod tests {
     }
 
     #[test]
+    fn preexisting_partial_directory_and_file_are_never_deleted_by_install() {
+        // Fresh install with a user directory at the old predictable `<target>.partial` path.
+        {
+            let t = tempfile::tempdir().unwrap();
+            let lib = Library::new(t.path().join("lib"));
+            let (_f, pkg) = valid_fixture();
+            let bytes = fs::read(&_f.path).unwrap();
+            let target = target_dir(&lib, &pkg);
+            let partial = partial_dir_for(&target);
+            fs::create_dir_all(&partial).unwrap();
+            fs::write(partial.join("user-notes.txt"), b"keep my notes").unwrap();
+            let st = install_package(&lib, &pkg, &crate::NoProgress, &opts(downloader(bytes))).unwrap();
+            assert!(st.installed && st.state == "installed");
+            assert_eq!(fs::read(partial.join("user-notes.txt")).unwrap(), b"keep my notes", "fresh install must not delete the user's partial directory");
+            assert!(target.join(RECEIPT).is_file());
+        }
+        // Fresh install with a user file at the old predictable `<target>.partial` path.
+        {
+            let t = tempfile::tempdir().unwrap();
+            let lib = Library::new(t.path().join("lib"));
+            let (_f, pkg) = valid_fixture();
+            let bytes = fs::read(&_f.path).unwrap();
+            let target = target_dir(&lib, &pkg);
+            let partial = partial_dir_for(&target);
+            fs::create_dir_all(partial.parent().unwrap()).unwrap();
+            fs::write(&partial, b"user partial file").unwrap();
+            let st = install_package(&lib, &pkg, &crate::NoProgress, &opts(downloader(bytes))).unwrap();
+            assert!(st.installed && st.state == "installed");
+            assert_eq!(fs::read(&partial).unwrap(), b"user partial file", "fresh install must not replace the user's partial file");
+        }
+    }
+
+    #[test]
+    fn a_healthy_component_keeps_a_preexisting_user_partial_directory() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let (_f, pkg) = valid_fixture();
+        let bytes = fs::read(&_f.path).unwrap();
+        let st = install_package(&lib, &pkg, &crate::NoProgress, &opts(downloader(bytes))).unwrap();
+        assert!(st.installed);
+        let partial = partial_dir_for(&target_dir(&lib, &pkg));
+        fs::create_dir_all(&partial).unwrap();
+        fs::write(partial.join("user-notes.txt"), b"still mine").unwrap();
+        let st = install_package(&lib, &pkg, &crate::NoProgress, &opts(downloader(Vec::new()))).unwrap();
+        assert!(st.installed, "a healthy component is a no-op");
+        assert_eq!(fs::read(partial.join("user-notes.txt")).unwrap(), b"still mine", "healthy cleanup must not delete the user directory");
+    }
+
+    #[test]
+    fn failed_install_keeps_the_user_partial_and_cleans_only_its_own_private_stage() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let (_f, pkg) = valid_fixture();
+        let target = target_dir(&lib, &pkg);
+        let partial = partial_dir_for(&target);
+        fs::create_dir_all(&partial).unwrap();
+        fs::write(partial.join("user-notes.txt"), b"keep on failure").unwrap();
+        // Wrong bytes fail archive verification after the private stage was created.
+        let bad = downloader(vec![b'x'; pkg.size as usize]);
+        let err = install_package(&lib, &pkg, &crate::NoProgress, &opts(bad)).unwrap_err();
+        assert!(matches!(err, Error::HashMismatch { .. }), "{err:?}");
+        assert_eq!(fs::read(partial.join("user-notes.txt")).unwrap(), b"keep on failure", "a failed install must not delete the user's partial directory");
+        assert!(!target.exists(), "nothing was published");
+        let leftovers: Vec<String> = fs::read_dir(target.parent().unwrap()).unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains(".plinth-staging-"))
+            .collect();
+        assert!(leftovers.is_empty(), "this run's private staging folder must be removed: {leftovers:?}");
+    }
+
+    #[test]
+    fn abandoned_owned_pi_stage_is_reclaimed_on_retry_while_user_paths_stay() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let (_f, pkg) = valid_fixture();
+        let bytes = fs::read(&_f.path).unwrap();
+        let target = target_dir(&lib, &pkg);
+        let version_dir = target.parent().unwrap().to_path_buf();
+        fs::create_dir_all(&version_dir).unwrap();
+        let partial = partial_dir_for(&target);
+        fs::create_dir_all(&partial).unwrap();
+        fs::write(partial.join("user-notes.txt"), b"keep my notes").unwrap();
+        let abandoned = version_dir.join(format!("{STAGE_PREFIX}1-abc-0"));
+        fs::create_dir_all(&abandoned).unwrap();
+        fs::write(abandoned.join("half-extracted.bin"), b"junk").unwrap();
+        let abandoned_owner = stage_owner_path(&abandoned);
+        fs::write(&abandoned_owner, STAGE_OWNER_TEXT).unwrap();
+        let unowned = version_dir.join(format!("{STAGE_PREFIX}unowned"));
+        fs::create_dir_all(&unowned).unwrap();
+        fs::write(unowned.join("note.txt"), b"not ours").unwrap();
+
+        let st = install_package(&lib, &pkg, &crate::NoProgress, &opts(downloader(bytes))).unwrap();
+        assert!(st.installed && st.state == "installed");
+        assert!(!abandoned.exists() && !abandoned_owner.exists(), "owned abandoned stage reclaimed");
+        assert_eq!(fs::read(partial.join("user-notes.txt")).unwrap(), b"keep my notes", "user partial preserved");
+        assert_eq!(fs::read(unowned.join("note.txt")).unwrap(), b"not ours", "unowned similar name preserved");
+
+        // A healthy reinstall also reclaims an owned abandoned stage left after interruption.
+        let abandoned2 = version_dir.join(format!("{STAGE_PREFIX}2-abc-0"));
+        fs::create_dir_all(&abandoned2).unwrap();
+        fs::write(abandoned2.join("junk.bin"), b"junk").unwrap();
+        let owner2 = stage_owner_path(&abandoned2);
+        fs::write(&owner2, STAGE_OWNER_TEXT).unwrap();
+        let st = install_package(&lib, &pkg, &crate::NoProgress, &opts(downloader(Vec::new()))).unwrap();
+        assert!(st.installed);
+        assert!(!abandoned2.exists() && !owner2.exists(), "healthy install reclaims owned abandoned stage");
+        assert_eq!(fs::read(partial.join("user-notes.txt")).unwrap(), b"keep my notes", "user partial still preserved");
+    }
+
+    #[test]
     fn the_license_text_is_the_official_mit_license() {
         // Checkouts on Windows may rewrite the include file to CRLF; the license words are the same.
         let text = LICENSE_TEXT.replace("\r\n", "\n");
@@ -1364,6 +1821,90 @@ mod tests {
                 assert!(out.status.success(), "{} --version failed", exe.display());
                 assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), assets::PI_VERSION);
             }
+        }
+    }
+
+    #[test]
+    fn local_pi_version_lines_are_parsed_and_compared_to_the_minimum() {
+        assert_eq!(parse_local_version("1.10.0"), Some("1.10.0".into()));
+        assert_eq!(parse_local_version("pi v1.12.3"), Some("1.12.3".into()));
+        assert_eq!(parse_local_version("0.66.1 (linux)"), Some("0.66.1".into()));
+        assert_eq!(parse_local_version("unknown"), None);
+        assert_eq!(parse_local_version(""), None);
+        assert!(local_version_at_least("1.10.0", LOCAL_MIN_VERSION));
+        assert!(local_version_at_least("1.12.0", LOCAL_MIN_VERSION));
+        assert!(local_version_at_least("1.10", "1.10.0"));
+        assert!(!local_version_at_least("1.9.9", LOCAL_MIN_VERSION));
+        assert!(!local_version_at_least("1.7.0", LOCAL_MIN_VERSION));
+        assert!(!local_version_at_least("2.0.0", "10.0.0"));
+    }
+
+    #[test]
+    fn a_local_pi_shim_resolves_the_package_entry_and_reads_the_version() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path();
+        let pkg = root.join("node_modules").join("@earendil-works").join("pi-coding-agent");
+        let dist = pkg.join("dist");
+        fs::create_dir_all(&dist).unwrap();
+        fs::write(pkg.join("package.json"), r#"{"name":"@earendil-works/pi-coding-agent","version":"1.10.0","bin":{"pi":"dist/cli.js"}}"#).unwrap();
+        fs::write(dist.join("cli.js"), "console.log('1.10.0')\n").unwrap();
+
+        #[cfg(windows)]
+        {
+            if find_on_path("node").is_none() {
+                eprintln!("skipping local pi shim test: node is not on PATH");
+                return;
+            }
+            let shim = root.join("pi.cmd");
+            fs::write(&shim, "@echo off\r\n").unwrap();
+            let local = inspect_local_pi(&shim);
+            assert_eq!(local.path, shim);
+            assert_eq!(local.version.as_deref(), Some("1.10.0"));
+            assert!(local.compatible, "{local:?}");
+            assert_eq!(local.reason, None);
+            assert_eq!(local.prefix.len(), 1);
+            assert_eq!(Path::new(&local.prefix[0]), dist.join("cli.js"));
+
+            // An older npm package is reported with its version and not launched.
+            let old = tempfile::tempdir().unwrap();
+            let old_pkg = old.path().join("node_modules").join("@earendil-works").join("pi-coding-agent");
+            fs::create_dir_all(old_pkg.join("dist")).unwrap();
+            fs::write(old_pkg.join("package.json"), r#"{"name":"@earendil-works/pi-coding-agent","version":"1.7.0","bin":"dist/cli.js"}"#).unwrap();
+            fs::write(old_pkg.join("dist/cli.js"), "console.log('1.7.0')\n").unwrap();
+            let old_shim = old.path().join("pi.cmd");
+            fs::write(&old_shim, "@echo off\r\n").unwrap();
+            let old_local = inspect_local_pi(&old_shim);
+            assert_eq!(old_local.version.as_deref(), Some("1.7.0"));
+            assert!(!old_local.compatible);
+            assert_eq!(old_local.reason, Some("too_old"));
+
+            // A shim with no package or launcher beside it is not runnable.
+            let empty = tempfile::tempdir().unwrap();
+            let empty_shim = empty.path().join("pi.cmd");
+            fs::write(&empty_shim, "@echo off\r\n").unwrap();
+            let missing = inspect_local_pi(&empty_shim);
+            assert!(!missing.compatible);
+            assert_eq!(missing.reason, Some("entry_missing"));
+            assert_eq!(missing.version, None);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let bin = root.join("pi");
+            fs::write(&bin, "#!/bin/sh\necho 1.10.0\n").unwrap();
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+            let local = inspect_local_pi(&bin);
+            assert_eq!(local.version.as_deref(), Some("1.10.0"));
+            assert!(local.compatible, "{local:?}");
+            assert_eq!(local.program, bin);
+            assert!(local.prefix.is_empty());
+            let old = root.join("pi-old");
+            fs::write(&old, "#!/bin/sh\necho 1.7.0\n").unwrap();
+            fs::set_permissions(&old, fs::Permissions::from_mode(0o755)).unwrap();
+            let old_local = inspect_local_pi(&old);
+            assert_eq!(old_local.version.as_deref(), Some("1.7.0"));
+            assert!(!old_local.compatible);
+            assert_eq!(old_local.reason, Some("too_old"));
         }
     }
 

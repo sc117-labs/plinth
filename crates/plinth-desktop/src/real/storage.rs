@@ -404,13 +404,17 @@ pub async fn library_root_activate(handle: AppHandle, app: A<'_>, req: ActivateA
         // The gate: refuse while any download, conversion or install is running, and hold new ones out until the move
         // ends. Taken before the plan, so the plan and the move see the same library.
         let gate = app.begin_move()?;
+        // Also hold the cross-process library gate over source and target for the whole move, so a CLI
+        // import/removal/download/engine write cannot run while the library is being moved and split it in two.
+        let move_gate = plinth_runtime::library::gate::LibraryGate::exclusive_move(&source, &target)
+            .map_err(|_| blocked(Code::LibMoveWritingOther))?;
         let (from, to) = (source.clone(), target.clone());
         let plan = tokio::task::spawn_blocking(move || migrate::plan_move(&from, &to))
             .await
             .map_err(|e| errors::err(Code::InternalError, &[("detail", json!(e.to_string()))]))?
             .map_err(|e| errors::from_runtime(&e).plain())?;
         plan.check_space().map_err(|e| errors::from_runtime(&e).plain())?;
-        start_move(app.inner().clone(), handle, plan, gate, audio)?;
+        start_move(app.inner().clone(), handle, plan, gate, audio, move_gate)?;
         return Ok(json!({ "settings": settings::get(app.inner()).await, "move": move_status() }));
     }
     // The new root gets the library layout now (a nested folder is created whole), then the settings say it is active.
@@ -470,7 +474,7 @@ pub fn library_move_status() -> Value {
 /// Starts the move on a background task: the copy runs on a blocking thread, the settings change after it, and everything
 /// the person needs to see is an event on [`MOVE_EVENT`].
 fn start_move(app: Arc<App>, handle: AppHandle, plan: MovePlan, gate: MoveStart,
-    audio: tokio::sync::OwnedRwLockWriteGuard<()>) -> R<()> {
+    audio: tokio::sync::OwnedRwLockWriteGuard<()>, move_gate: plinth_runtime::library::gate::LibraryGate) -> R<()> {
     let cancel = CancelToken::default();
     {
         let mut g = job().lock().unwrap();
@@ -486,6 +490,7 @@ fn start_move(app: Arc<App>, handle: AppHandle, plan: MovePlan, gate: MoveStart,
         // in between, and it is released however this task ends.
         let _gate = gate;
         let _audio = audio;
+        let _move_gate = move_gate;
         let (source, refresh_target) = (plan.source.clone(), target.clone());
         let res = tokio::task::spawn_blocking(move || {
             // The library's own locks, for the length of the copy: no download can register while they are held, and the

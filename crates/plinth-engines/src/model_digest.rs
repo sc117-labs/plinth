@@ -14,6 +14,9 @@
 //! 2. otherwise [`ensure`] streams the file once, tells the user what it is doing and how big the file is, and records the
 //!    result.
 //!
+//! The instance CAS start does not use this cache as proof: [`verify_exact`] hashes the exact bytes with progress and
+//! cancellation on every start, covering legacy records and unsampled middle edits (`docs/instances-v1.md` §1.3).
+//!
 //! A `plinth.manifest.json` next to a file is not a source of digests. It is a sidecar that lives beside a file anyone can
 //! replace or copy, and its listing says nothing about which version of the file was hashed. It may name a candidate, never
 //! stand in for hashing.
@@ -98,6 +101,52 @@ pub fn ensure(lib: &Library, role: &str, path: &Path, sink: &dyn Progress) -> Re
 /// This is a planning operation. Refusing an old approval must stay read-only.
 pub fn refresh(lib: &Library, role: &str, path: &Path, sink: &dyn Progress) -> Result<String> {
     hash_and_record(lib, role, path, sink, true)
+}
+
+/// Read the exact bytes of `path` and return their SHA-256, reporting progress (`task` is
+/// `hash <role>`) and honoring cancellation. Unlike [`ensure`] and [`refresh`], this never answers
+/// from the digest record: the bytes themselves are the proof. This is what the instance CAS start
+/// uses so a legacy record (without a file id or byte witness), or an edit in the unsampled middle
+/// of a large file with its modification time restored, cannot stand in for the content.
+pub fn verify_exact(role: &str, path: &Path, sink: &dyn Progress) -> Result<String> {
+    let stamp = plinth_runtime::digests::change_stamp(path);
+    let before = stat(path).ok_or_else(|| Error::Unsupported(format!("{role}: {} cannot be read.", path.display())))?;
+    let total = before.0;
+    let task = format!("hash {role}");
+    let what = format!("Reading {} ({}) to verify its exact SHA-256", path.display(), gb(total));
+    sink.event(ProgressEvent { task: task.clone(), done_bytes: 0, total_bytes: Some(total), message: Some(what.clone()) });
+    if sink.cancelled() {
+        return Err(Error::Cancelled);
+    }
+    let mut f = File::open(path).at(path)?;
+    let mut h = Sha256::new();
+    let mut buf = vec![0u8; 4 << 20];
+    let mut done = 0u64;
+    let mut last = Instant::now() - Duration::from_secs(1);
+    loop {
+        if sink.cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let n = f.read(&mut buf).at(path)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+        done += n as u64;
+        if last.elapsed() >= Duration::from_millis(250) {
+            last = Instant::now();
+            sink.event(ProgressEvent { task: task.clone(), done_bytes: done, total_bytes: Some(total), message: Some(what.clone()) });
+        }
+    }
+    if sink.cancelled() {
+        return Err(Error::Cancelled);
+    }
+    let sha = hex::encode(h.finalize());
+    if stat(path) != Some(before) || done != total || plinth_runtime::digests::change_stamp(path) != stamp {
+        return Err(Error::Unsupported(format!("{role}: {} changed while it was being read, so its SHA-256 was not verified.", path.display())));
+    }
+    sink.event(ProgressEvent { task: task.clone(), done_bytes: done, total_bytes: Some(total), message: Some(what) });
+    Ok(sha)
 }
 
 fn hash_and_record(lib: &Library, role: &str, path: &Path, sink: &dyn Progress, refresh: bool) -> Result<String> {

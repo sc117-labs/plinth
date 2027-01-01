@@ -131,6 +131,10 @@ pub struct EngineUpdateInfo {
     pub installed_backend: Option<Backend>,
     /// The release the installed build was pinned to (Strata, PolyStrata), for comparison with `latest_version`.
     pub installed_release: Option<String>,
+    /// Whether `installed_release` was recorded with the build (install manifest, update record or a release-tag version),
+    /// rather than derived from the release current Plinth pins. The window shows the base build alone when this is false.
+    #[serde(default)]
+    pub installed_release_recorded: bool,
     pub latest_version: Option<String>,
     #[serde(default)]
     pub upstream_version: Option<String>,
@@ -642,6 +646,7 @@ impl Updater {
             installed_version: None,
             installed_backend: None,
             installed_release: None,
+            installed_release_recorded: false,
             latest_version: None,
             upstream_version: None,
             blocked: None,

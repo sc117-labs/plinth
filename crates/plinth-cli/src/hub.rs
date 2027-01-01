@@ -188,10 +188,9 @@ fn make_ms_client(n: &NetArgs) -> Result<MsClient, Box<dyn std::error::Error>> {
     if eps.is_empty() {
         eps = vec![plinth_hub::modelscope::MODELSCOPE_ORIGIN.to_string()];
     }
-    let mut token_origins = vec![plinth_hub::modelscope::MODELSCOPE_ORIGIN.to_string()];
-    token_origins.extend(eps.iter().cloned());
-    token_origins.sort();
-    token_origins.dedup();
+    // The token is only for the official registry origin: custom ModelScope endpoints are mirrors and
+    // must not receive the user's credential.
+    let token_origins = vec![plinth_hub::modelscope::MODELSCOPE_ORIGIN.to_string()];
     let cfg = MsConfig {
         endpoints: eps,
         token: std::env::var("MODELSCOPE_API_TOKEN").ok().filter(|t| !t.is_empty()).map(Secret::new),
@@ -690,6 +689,7 @@ pub fn quickstart(a: QuickstartArgs) -> Result<u8, Box<dyn std::error::Error>> {
     }
 
     step(2, format!("Downloading into {} (resumable, SHA-256 checked) ...", library.display()));
+    let _use_gate = plinth_runtime::library::gate::LibraryGate::shared(&library)?;
     let last_pct = std::sync::Mutex::new((String::new(), 101u64));
     let sink = Arc::new(FnSink(move |p: &TaskProgress| {
         let pct = if p.bytes_total > 0 { p.bytes_done * 100 / p.bytes_total } else { 0 };
