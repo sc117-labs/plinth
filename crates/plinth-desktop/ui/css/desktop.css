@@ -679,7 +679,7 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
 }
 
 /* Studio keeps the selected model and its next action together, even on compact windows. */
-/* At the two-column breakpoint, allow the next-step labels to wrap at
+/* At the two-column breakpoint, allow the strip's labels to wrap at
    word boundaries without stretching the adjacent launch panel. */
 .studio-grid { display: grid; grid-template-columns: minmax(0, 1.42fr) minmax(396px, .88fr); gap: var(--layout-card-gap); }
 .studio-grid .slab { min-height: var(--layout-slab-height); padding: var(--space-18) var(--space-20); gap: var(--space-8); }
@@ -757,10 +757,43 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
   --layout-content-max: 1240px;
   --layout-card-gap: 14px;
 }
-.next-step, .studio-recent { display: flex; align-items: center; gap: var(--space-10); overflow-wrap: anywhere; }
-.next-step { background: var(--color-chip); padding: var(--space-12); border-radius: var(--radius-panel); }
-.next-step b { flex: none; background: var(--color-pebble); border-radius: 50%; width: 30px; line-height: 30px; text-align: center; }
-.next-step > div, .studio-recent > div, #library-query { flex: 1; min-width: 0; }
+.studio-recent > div, #library-query { flex: 1; min-width: 0; }
+/* Issue #770: the workbench's four-step strip (choose model, choose engine, adjust parameters, start). One framed
+   chip per step: icon, short name, one short status line. The step the person is on carries aria-current="step";
+   done steps are inked like the guide rail's dots. The chips are buttons, so every step has a visible frame. */
+.flow-steps { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--space-8); margin: 0; padding: 0; list-style: none; }
+/* The chip is the only child of its cell: the li grids it so the button fills the cell (a bare button
+   would size to its content) and every step in a row lines up at the same height. */
+.flow-steps > li { display: grid; }
+.flow-step {
+  display: flex; flex-direction: column; align-items: center; gap: var(--space-4);
+  min-width: 0; padding: var(--space-10) var(--space-12);
+  border: var(--layout-hairline) solid var(--color-hairline); border-radius: var(--radius-day-box);
+  background: var(--color-chip); color: var(--color-secondary); text-align: center;
+  transition: background-color var(--t-fast), border-color var(--t-fast), transform var(--t-release);
+}
+.flow-step .flow-badge { display: grid; place-items: center; flex: none; width: var(--space-26); height: var(--space-26); border-radius: var(--radius-full); background: var(--color-pebble); }
+.flow-step .flow-text { display: flex; flex-direction: column; align-items: center; gap: var(--space-2); min-width: 0; max-width: 100%; }
+.flow-step .flow-name, .flow-step .flow-line { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.flow-step .flow-name { font: var(--type-meta); font-weight: 600; color: var(--color-ink); }
+.flow-step .flow-line { font: var(--type-meta); }
+.flow-step.is-done .flow-badge { background: var(--color-ink); color: var(--color-on-action); }
+.flow-step.is-current { border-color: var(--color-ink); background: var(--color-pebble); }
+.flow-step.is-current .flow-badge { color: var(--color-ink); }
+/* At the two-column breakpoint the card stands beside the slab: the four steps become a vertical
+   stepper that fills the column, one framed row per step with the badge at the leading edge. */
+@media (min-width: 1041px) {
+  .flow-card { grid-template-rows: auto minmax(0, 1fr); align-content: stretch; }
+  .flow-steps { grid-template-columns: minmax(0, 1fr); grid-template-rows: repeat(4, minmax(0, 1fr)); }
+  .flow-step { flex-direction: row; justify-content: flex-start; text-align: left; gap: var(--space-12); padding: var(--space-8) var(--space-14); }
+  .flow-step .flow-text { flex: 1; align-items: flex-start; }
+}
+@media (hover: hover) and (pointer: fine) {
+  .flow-step:hover { background: var(--color-hover); border-color: var(--color-outline); }
+  .flow-step:active { transform: scale(var(--motion-press-scale)); transition-duration: var(--motion-instant); transition-timing-function: var(--motion-ease-exit); }
+}
+@media (max-width: 560px) { .flow-steps { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (prefers-reduced-motion: reduce) { .flow-step { transition-property: background-color, border-color; } }
 .studio-overview { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--layout-card-gap); }
 .studio-more > summary { cursor: pointer; padding: var(--space-8) 0; }
 .reply-block { display: grid; gap: var(--space-8); min-width: 0; grid-template-columns: minmax(0, 1fr); }
