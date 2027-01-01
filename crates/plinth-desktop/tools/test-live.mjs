@@ -1561,6 +1561,8 @@ test('task activity: elapsed, steps, add-a-line by typing or voice, and the hang
   assert.match(screen, /'live-web-dismiss': \(b\) => \{ session\.dismissWebTask\(b\.dataset\.id\); \}/);
   assert.match(view, /live\.web_state_/);
   assert.match(call, /status\.web_tasks/);
+  assert.match(call, /while \(call\.webTasks\.length > 8\) \{[\s\S]*?const drop = call\.webTasks\.findIndex\(\(t\) => t\.state !== 'running'\);/);
+  assert.match(call, /if \(drop < 0\) break;/);
 
   // Ending a call while tasks run asks Let it finish / Stop, with Stop focused (default).
   const stopFlow = screen.slice(screen.indexOf('async function stopFlow()'), screen.indexOf('async function sendTaskLine('));
@@ -1593,6 +1595,8 @@ test('task activity: elapsed, steps, add-a-line by typing or voice, and the hang
   assert.match(hub, /const MAX_PENDING_LINES: usize = 8;/);
   assert.match(hub, /if g\.follow_ups\.len\(\) >= MAX_PENDING_LINES \{\s*return Err\("too_many_lines"\.into\(\)\);/);
   assert.match(hub, /const MAX_TASK_LINES: usize = 8;/);
+  assert.match(websearch, /if line\.chars\(\)\.count\(\) > MAX_NOTE_CHARS \{\s*return Err\("note_too_long"\.into\(\)\);/);
+  assert.match(websearch, /fn bounded_notes\(notes: &\[String\]\) -> Vec<String> \{\s*\/\/ add_line rejects anything over MAX_NOTE_CHARS, so accepted lines are delivered whole here\.\s*notes\.to_vec\(\)/);
   assert.match(websearch, /let id = format!\("web-\{\}", app\.seq\.fetch_add\(1, Ordering::SeqCst\)\);/);
   assert.match(websearch, /pub call_id: String/);
   assert.match(hub, /let kept = run\.inner\.lock\(\)[\s\S]*?kept_after_call;[\s\S]*?if !kept \{\s*self\.cancel_run_with/);

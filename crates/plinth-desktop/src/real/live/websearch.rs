@@ -27,8 +27,8 @@ const MAX_TITLE_CHARS: usize = 200;
 /// model); a source whose URL is absurdly long is dropped instead.
 const MAX_URL_CHARS: usize = 2048;
 const MAX_SNIPPET_CHARS: usize = 500;
-/// Lines added by the user are bounded in the stored record and model material so a full search
-/// record stays under the Live record limit.
+/// Maximum accepted line added to a web search; accepted lines are delivered in full to the model
+/// and stored record (longer submissions are rejected rather than silently shortened).
 const MAX_NOTE_CHARS: usize = 300;
 
 fn cap_chars(s: &str, max: usize) -> String {
@@ -182,6 +182,9 @@ pub async fn add_line(app: &Arc<App>, handle: Option<&AppHandle>, task_id: Optio
         let Some(t) = target else { return Err("no_running_task".into()); };
         if t.cancel.load(Ordering::SeqCst) {
             return Err("task_stopping".into());
+        }
+        if line.chars().count() > MAX_NOTE_CHARS {
+            return Err("note_too_long".into());
         }
         // Every accepted line must reach the search result material; reject overflow instead of dropping an accepted line.
         if t.notes.len() >= 8 {
@@ -350,7 +353,8 @@ fn bounded_sources(sources: &[Value]) -> Vec<Value> {
 }
 
 fn bounded_notes(notes: &[String]) -> Vec<String> {
-    notes.iter().map(|n| cap_chars(n, MAX_NOTE_CHARS)).collect()
+    // add_line rejects anything over MAX_NOTE_CHARS, so accepted lines are delivered whole here.
+    notes.to_vec()
 }
 
 fn notes_phrase(notes: &[String]) -> String {

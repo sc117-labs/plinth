@@ -147,10 +147,12 @@ function upsertWebTask(ev) {
   const i = call.webTasks.findIndex((t) => t.id === id);
   if (i >= 0) call.webTasks[i] = task;
   else call.webTasks.push(task);
-  if (call.webTasks.length > 8) {
+  // Prune only finished history: a running search keeps its card, Stop and add-line controls even
+  // when more than eight searches are active at once.
+  while (call.webTasks.length > 8) {
     const drop = call.webTasks.findIndex((t) => t.state !== 'running');
-    if (drop >= 0) call.webTasks.splice(drop, 1);
-    else call.webTasks.splice(0, call.webTasks.length - 8);
+    if (drop < 0) break;
+    call.webTasks.splice(drop, 1);
   }
 }
 

@@ -5288,5 +5288,6 @@
   "msg.live_task_line_no_task": "现在没有正在运行的任务可以补充",
   "msg.live_task_line_stopping": "任务正在停止，这句话没有送出去",
   "msg.live_task_line_invalid": "这句话不能加给任务，请检查后再试",
-  "msg.live_task_line_too_many": "正在等待发送的补充太多了，等任务处理完一些再补充"
+  "msg.live_task_line_too_many": "正在等待发送的补充太多了，等任务处理完一些再补充",
+  "msg.live_task_line_too_long": "这行补充太长了，联网搜索补充最多 300 字"
 }

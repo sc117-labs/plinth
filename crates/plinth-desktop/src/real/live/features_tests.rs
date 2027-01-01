@@ -2117,6 +2117,8 @@ async fn web_search_added_line_overflow_is_rejected_and_all_accepted_notes_deliv
         evs.iter().any(|e| e["type"] == "live.web.status" && e["query"] == "slow notes 搜索" && e["state"] == "running")
     }).await;
     let task_id = running.iter().find(|e| e["type"] == "live.web.status" && e["query"] == "slow notes 搜索").unwrap()["id"].as_str().unwrap().to_string();
+    let too_long = "长".repeat(301);
+    assert_eq!(crate::real::live::add_task_line(&app, Some(&handle), Some(&task_id), &too_long).await.unwrap_err(), "note_too_long", "a line over the accepted limit is rejected, never silently truncated");
     for i in 1..=8 {
         let res = crate::real::live::add_task_line(&app, Some(&handle), Some(&task_id), &format!("note {i}")).await.unwrap();
         assert_eq!(res["status"], "added");
@@ -2131,6 +2133,7 @@ async fn web_search_added_line_overflow_is_rejected_and_all_accepted_notes_deliv
     assert_eq!(content["notes"].as_array().unwrap().len(), 8, "all accepted notes travel with the result: {content}");
     assert_eq!(content["notes"][0], "note 1");
     assert_eq!(content["notes"][7], "note 8");
+    assert!(!content["notes"].to_string().contains("长长长"), "the rejected long line is not part of the result");
     wait_events_until(&events, Duration::from_secs(3), |evs| {
         evs.iter().any(|e| e["type"] == "live.web.status" && e["id"].as_str() == Some(task_id.as_str()) && e["state"] == "done")
     }).await;

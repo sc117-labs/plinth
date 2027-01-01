@@ -231,6 +231,7 @@ pub async fn live_task_line(handle: AppHandle, app: A<'_>, req: LiveTaskLineReq)
             "no_running_task" => ("live_task_line_no_task", "no running task"),
             "task_stopping" | "task_not_running" => ("live_task_line_stopping", "task is stopping"),
             "too_many_lines" => ("live_task_line_too_many", "too many lines are already waiting"),
+            "note_too_long" => ("live_task_line_too_long", "web-search line is too long"),
             "empty" => ("live_task_line_invalid", "empty line"),
             "too_long" => ("live_task_line_invalid", "line too long"),
             other => ("live_task_line_invalid", other),
