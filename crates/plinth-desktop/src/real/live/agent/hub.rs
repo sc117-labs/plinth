@@ -208,6 +208,8 @@ struct RunInner {
     plan_items: Vec<PlanItem>,
     segments: Vec<String>,
     stop_requested: bool,
+    /// The Live call ended while this work run was active: cancel it and deliver nothing from it afterwards.
+    call_ended: bool,
     last_progress_ms: u64,
     last_emit_ms: u64,
     error: Option<String>,
@@ -698,6 +700,10 @@ impl Hub {
         self.rec_coded(&run.conversation, "tool", &record, run.tool, state, code, params);
         // pending approvals of a finished run can no longer be answered
         self.drop_run_perms(run, "run_ended");
+        if run.inner.lock().unwrap_or_else(|p| p.into_inner()).call_ended {
+            // The call that asked ended: never deliver a completion/failure/stop sentence to a later call.
+            return;
+        }
         let name = &run.agent.name;
         match state {
             "done" => {
@@ -909,6 +915,7 @@ impl Hub {
                 plan_items: Vec::new(),
                 segments: Vec::new(),
                 stop_requested: false,
+                call_ended: false,
                 last_progress_ms: now_ms(),
                 last_emit_ms: 0,
                 error: None,
@@ -945,17 +952,20 @@ impl Hub {
             Ok(t) => t,
             Err(e) => return self.finish(&run, "failed", "没能让 Pi 开始", Some(report::redact(&e))),
         };
-        let stop_now = {
+        let (stop_now, call_ended) = {
             let mut g = run.inner.lock().unwrap_or_else(|p| p.into_inner());
             g.access = req.access;
             g.pi = Some(PiRef { driver: driver.clone(), request: turn.request.clone(), live_model: turn.live_model });
-            g.stop_requested
+            (g.stop_requested, g.call_ended)
         };
         if stop_now {
             driver.cancel(&turn.request);
+            if call_ended {
+                return self.finish(&run, "stopped", "已停止", None);
+            }
         }
         self.set_line(&run, "running", "任务已发送，Pi 正在处理");
-        if run.announce_start {
+        if run.announce_start && !call_ended {
             if run.tool == super::tool::WORK_TOOL {
                 self.standalone("已经开始处理了。用一句短话告诉用户你来查看或修改，不要说交给了别人；有进展会再告诉你。".to_string());
             } else {
@@ -978,11 +988,14 @@ impl Hub {
             if v["id"].as_str() != Some(turn.request.as_str()) {
                 continue;
             }
+            let (stopping, call_ended_now) = {
+                let g = run.inner.lock().unwrap_or_else(|p| p.into_inner());
+                (g.stop_requested, g.call_ended)
+            };
             match event.as_str() {
                 "chat://delta" if v["done"] == true => {
                     let status = v["status"].as_str().unwrap_or("");
-                    let stop_requested = run.inner.lock().unwrap_or_else(|p| p.into_inner()).stop_requested;
-                    if stop_requested || status == "stopped" {
+                    if stopping || call_ended_now || status == "stopped" {
                         self.finish(&run, "stopped", "已停止", None);
                     } else if v.get("error").is_some_and(|e| !e.is_null()) || matches!(status, "failed" | "interrupted") {
                         let why = v["error"]["code"].as_str().unwrap_or(status).to_string();
@@ -993,6 +1006,10 @@ impl Hub {
                     return;
                 }
                 "chat://delta" => {
+                    // Nothing after a stop or call end may reach the run or be delivered later.
+                    if stopping {
+                        continue;
+                    }
                     if let Some(text) = v["delta"].as_str().filter(|t| !t.is_empty()) {
                         let mut g = run.inner.lock().unwrap_or_else(|p| p.into_inner());
                         if g.segments.is_empty() {
@@ -1005,7 +1022,11 @@ impl Hub {
                         }
                     }
                 }
-                "chat://tool" => self.on_pi_tool(&run, &driver, &turn, &v["call"], &mut cards),
+                "chat://tool" => {
+                    if !stopping {
+                        self.on_pi_tool(&run, &driver, &turn, &v["call"], &mut cards);
+                    }
+                }
                 _ => {}
             }
         }
@@ -1014,6 +1035,9 @@ impl Hub {
     /// One tool call of a Pi turn. `awaiting` becomes a card; any later status of a call that has one ends the card (it was
     /// answered in the chat page, denied, or stopped).
     fn on_pi_tool(&self, run: &Arc<Run>, driver: &Arc<dyn PiDriver>, turn: &PiTurn, call: &Value, cards: &mut HashMap<i64, String>) {
+        if run.inner.lock().unwrap_or_else(|p| p.into_inner()).stop_requested {
+            return;
+        }
         let Some(seq) = call["seq"].as_i64() else { return };
         let status = call["status"].as_str().unwrap_or("");
         if status == "awaiting" {
@@ -1530,7 +1554,7 @@ impl Hub {
         let back_to_running = {
             let mut g = p.run.inner.lock().unwrap_or_else(|p| p.into_inner());
             g.pending_perms = g.pending_perms.saturating_sub(1);
-            g.pending_perms == 0 && g.state == "waiting"
+            g.pending_perms == 0 && g.state == "waiting" && !g.stop_requested
         };
         if back_to_running {
             self.set_line(&p.run, "running", "继续处理");
@@ -1607,19 +1631,37 @@ impl Hub {
             self.live_event(json!({ "type": "live.confirm.resolved", "id": id, "status": "expired", "reason": "stopped" }));
         }
         let Some(run) = self.active_run() else { return dropped_card.is_some() };
+        self.cancel_run_with(&run, "stopped", false);
+        true
+    }
+
+    /// Cancels one active run: marks it stopping, denies pending permissions, cancels the backend, and
+    /// ends the run after the grace period if the backend does not settle. `call_ended` means the Live
+    /// call that started this work is gone, so nothing from the run is delivered afterwards.
+    fn cancel_run_with(&self, run: &Arc<Run>, permission_reason: &str, call_ended: bool) {
         let (conn, sid) = {
             let mut g = run.inner.lock().unwrap_or_else(|p| p.into_inner());
+            if is_terminal(g.state) {
+                return;
+            }
+            if call_ended {
+                if g.call_ended {
+                    return;
+                }
+                g.call_ended = true;
+            }
             g.stop_requested = true;
             (g.conn.clone(), g.session.clone())
         };
-        self.set_line(&run, "running", "正在停止");
-        self.drop_run_perms(&run, "stopped");
+        // Cancel the backend first so a denied call cannot continue into another tool while the stop is sent.
         if let (Some(conn), Some(sid)) = (&conn, &sid) {
             conn.client.notify("session/cancel", json!({ "sessionId": sid }));
         }
         if let Some(pi) = run.inner.lock().unwrap_or_else(|p| p.into_inner()).pi.as_ref() {
             pi.driver.cancel(&pi.request);
         }
+        self.drop_run_perms(run, permission_reason);
+        self.set_line(run, "running", "正在停止");
         let hub = self.clone();
         let grace = self.cfg().stop_grace;
         let run2 = run.clone();
@@ -1644,7 +1686,6 @@ impl Hub {
                 }
             }
         });
-        true
     }
 
     /// Ends the agent's work at once: cancel, then kill the whole tree. Used when the safe mode cannot be restored.
@@ -1668,13 +1709,22 @@ impl Hub {
         conn.proc.kill();
     }
 
-    /// The Live call ended. A card waiting for a click is withdrawn (its voice context is gone);
-    /// approvals the agent waits on stay open and are never answered with an allow.
+    /// The Live call ended. A card waiting for a click is withdrawn (its voice context is gone), and every
+    /// active work_task run (the Live model's own Pi tools) is cancelled at once together with its pending
+    /// approval cards, so no write/command can be approved and the engine is no longer held for it.
+    /// External coding-agent runs keep their existing survive-the-call contract; their approvals stay open.
     pub fn on_call_end(&self) {
         let dropped = self.inner.st.lock().unwrap_or_else(|p| p.into_inner()).pending_task.take().map(|p| (p.id, p.conversation));
         if let Some((id, cid)) = dropped {
             self.rec_resolve_card(&cid, &id, "agent_task", "expired");
             self.live_event(json!({ "type": "live.confirm.resolved", "id": id, "status": "expired", "reason": "call_ended" }));
+        }
+        let works: Vec<Arc<Run>> = {
+            let st = self.inner.st.lock().unwrap_or_else(|p| p.into_inner());
+            st.runs.iter().filter(|r| r.active() && r.tool == super::tool::WORK_TOOL).cloned().collect()
+        };
+        for run in works {
+            self.cancel_run_with(&run, "call_ended", true);
         }
     }
 

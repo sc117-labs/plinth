@@ -1359,7 +1359,7 @@ async fn the_default_pi_time_limit_is_120_seconds() {
 }
 
 #[tokio::test]
-async fn call_end_leaves_a_pi_approval_open_and_never_answers_it() {
+async fn call_end_cancels_a_pi_work_approval_and_the_run_immediately() {
     let f = fx();
     let pi = Arc::new(FakePi::default());
     let id = f.hub.propose_task(pi_request(&f, &pi, "write"));
@@ -1368,13 +1368,14 @@ async fn call_end_leaves_a_pi_approval_open_and_never_answers_it() {
     pi.call(4, "awaiting", write_call("a.txt"));
     let card = until_permission_card(&f).await;
     f.hub.on_call_end();
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    assert!(pi.decisions.lock().unwrap().is_empty(), "call end decided nothing");
-    assert!(f.hub.pending_cards().iter().any(|c| c["id"] == card["id"]));
-    assert!(f.hub.active_run().is_some(), "the run survives the call");
-    f.hub.click_permission(&card_id(&card), false).unwrap();
-    pi.done("done", Value::Null);
-    finished(&f).await;
+    assert_eq!(*pi.decisions.lock().unwrap(), vec![(4, false)], "call end denies the waiting Pi call, never allows it");
+    assert!(f.hub.pending_cards().is_empty(), "the approval card is withdrawn at once");
+    assert!(f.rec.events_of("live.confirm.resolved").iter().any(|e| e["id"] == card["id"] && e["status"] == "expired" && e["reason"] == "call_ended"));
+    assert_eq!(*pi.cancels.lock().unwrap(), vec!["req-1".to_string()], "call end cancels the running work_task");
+    assert_eq!(f.rec.last_status().unwrap()["state"], "running");
+    assert!(f.hub.active_run().is_some(), "the run ends when the backend settles");
+    pi.done("stopped", Value::Null);
+    assert_eq!(finished(&f).await["state"], "stopped");
 }
 
 #[tokio::test]
@@ -2421,5 +2422,114 @@ async fn work_task_routes_pi_and_派_to_self_work_and_validates_arguments() {
         wait_until("work done", || app.live.agent.current_run().is_some_and(|r| !r.active())).await;
         let run = app.live.agent.current_run().unwrap();
         assert_eq!(run.tool, super::tool::WORK_TOOL, "{agent} runs as own work");
+    }
+}
+
+
+// ======================================================================================================
+// Ending the Live call cancels own work_task runs, their pending confirmations and late deliveries
+// ======================================================================================================
+
+async fn app_with_live_call(conv: &str) -> (Arc<App>, tauri::AppHandle, Arc<Mutex<Vec<Value>>>, tokio::sync::mpsc::UnboundedReceiver<String>, tempfile::TempDir) {
+    use tauri::Listener;
+    let d = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(d.path()));
+    app.settings.lock().unwrap().active_library = Some(d.path().join("lib"));
+    app.ui.lock().unwrap()["notifications"] = json!(false);
+    let handle = tauri::Builder::default().any_thread().manage(app.clone()).build(tauri::generate_context!()).expect("isolated Tauri handle").handle().clone();
+    let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let sink = events.clone();
+    handle.listen("live://event", move |e| {
+        if let Ok(v) = serde_json::from_str::<Value>(e.payload()) {
+            sink.lock().unwrap().push(v);
+        }
+    });
+    crate::real::live::conversation::ensure_doc(&app, conv).unwrap();
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    *app.live.session.lock().await = Some(crate::real::live::engine::LiveSession {
+        generation: 1,
+        input_mode: "omni".into(),
+        conversation_id: conv.into(),
+        tx,
+        tasks: vec![],
+        input_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        model: PathBuf::from("m.gguf"),
+        port: 1,
+    });
+    (app, handle, events, rx, d)
+}
+
+async fn work_test_app(conv: &str) -> (Arc<App>, tauri::AppHandle, Arc<Mutex<Vec<Value>>>, tokio::sync::mpsc::UnboundedReceiver<String>, Arc<FakePi>, tempfile::TempDir) {
+    let (app, handle, events, rx, d) = app_with_live_call(conv).await;
+    let work = d.path().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    super::set_folder(&app, Some(&work.display().to_string())).unwrap();
+    let pi = Arc::new(FakePi { live_model: true, ..Default::default() });
+    app.live.agent.set_pi(pi.clone());
+    super::bind(&app, &handle);
+    (app, handle, events, rx, pi, d)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ending_the_call_cancels_a_pending_work_approval_and_lets_the_engine_stop() {
+    let (app, handle, events, _rx, pi, _d) = work_test_app("conv-stop-pending").await;
+    let (ok, res) = super::tool::run_tool(&app, "work_task", Some(&json!({ "task": "write note.txt" }))).await;
+    assert!(ok && res["status"] == "started", "{res}");
+    wait_until("pi started", || pi.tx.lock().unwrap().is_some()).await;
+    pi.call(3, "awaiting", write_call("note.txt"));
+    let card = until_permission_card_app(&app).await;
+    assert!(app.live.agent.has_live_model_run(), "the Live engine is held while the Pi work run waits");
+    let started = std::time::Instant::now();
+    crate::real::live::stop(&app, &handle).await;
+    // The pending approval must be withdrawn and denied at once, not left until its 120 s timeout.
+    assert!(app.live.agent.pending_cards().is_empty(), "the pending approval card is withdrawn on call end");
+    assert_eq!(*pi.decisions.lock().unwrap(), vec![(3, false)], "the waiting Pi tool call is denied, never allowed");
+    assert!(pi.cancels.lock().unwrap().contains(&"req-1".to_string()), "ending the call cancels the running work_task");
+    assert!(events.lock().unwrap().iter().any(|e| e["type"] == "live.confirm.resolved" && e["id"] == card["id"] && e["reason"] == "call_ended"), "{:?}", events.lock().unwrap());
+    // The Pi turn ends on cancellation; no engine may be retained for it.
+    pi.done("stopped", Value::Null);
+    wait_until("work run stopped", || app.live.agent.current_run().is_some_and(|r| !r.active())).await;
+    assert_eq!(app.live.agent.current_status()["state"], "stopped");
+    assert!(!app.live.agent.has_live_model_run(), "the Live engine is no longer held after the work run stops");
+    assert!(started.elapsed() < Duration::from_secs(10), "ending the call settled promptly: {:?}", started.elapsed());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ending_the_call_cancels_a_running_read_only_work_task_and_drops_late_results() {
+    let (app, handle, events, mut rx, pi, _d) = work_test_app("conv-stop-readonly").await;
+    let (ok, res) = super::tool::run_tool(&app, "work_task", Some(&json!({ "task": "list the files" }))).await;
+    assert!(ok && res["status"] == "started", "{res}");
+    wait_until("pi started", || pi.tx.lock().unwrap().is_some()).await;
+    pi.delta("Listing the working folder. ");
+    crate::real::live::stop(&app, &handle).await;
+    assert!(pi.cancels.lock().unwrap().contains(&"req-1".to_string()), "ending the call cancels a running read-only work_task");
+
+    // A late completion from the Pi turn must not turn the run into done or deliver its result anywhere.
+    let events_after_stop = events.lock().unwrap().len();
+    pi.delta("Done: files are a.txt, b.txt");
+    pi.done("done", Value::Null);
+    wait_until("work run stopped", || app.live.agent.current_run().is_some_and(|r| !r.active())).await;
+    assert_eq!(app.live.agent.current_status()["state"], "stopped", "a late done after live.stopped stays stopped");
+    assert!(!app.live.agent.has_live_model_run(), "the Live engine is no longer held");
+    let late = events.lock().unwrap()[events_after_stop..].to_vec();
+    assert!(!late.iter().any(|e| e["type"] == "live.agent.status" && e["state"] == "done"), "no done status after call end: {late:?}");
+    let mut messages = Vec::new();
+    while let Ok(text) = rx.try_recv() {
+        messages.push(text);
+    }
+    assert!(!messages.iter().any(|m| m.contains("a.txt") || m.contains("处理完了") || m.contains("Done:")), "no late result is delivered to the ended call: {messages:?}");
+    let doc = crate::real::live::conversation::get(&app, "conv-stop-readonly").unwrap();
+    assert!(!doc.to_string().contains("a.txt") && !doc.to_string().contains("处理完了"), "no late work result is recorded: {doc}");
+}
+
+async fn until_permission_card_app(app: &Arc<App>) -> Value {
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(card) = app.live.agent.pending_cards().into_iter().find(|c| c["kind"] == "agent_permission") {
+            return card;
+        }
+        assert!(std::time::Instant::now() < deadline, "timed out waiting for the approval card");
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }

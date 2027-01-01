@@ -30,8 +30,10 @@ Code: `crates/plinth-desktop/src/real/live/agent/` (bridge), `crates/plinth-engi
 6. When the agent wants to run a command or change a file it sends `session/request_permission`; in ask access that
    becomes a card (`kind: "agent_permission"`) with allow once / reject once, and a short event tells the voice model
    what the action is so it can read it aloud and ask. In full access the request is answered with allow once at once.
-7. The run belongs to the app, not to the call. Ending the call or barging in does not stop it. When the user
-   calls back, the recap contains the running or finished task.
+7. An external coding-agent run belongs to the app, not to the call: ending the call or barging in does not
+   stop it, and when the user calls back the recap contains the running or finished task. The Live model's own
+   `work_task` run is cancelled by the end of the call together with its pending approval cards and process tree,
+   and nothing from it is delivered or executed afterwards.
 
 ## Safety rules and where they are enforced
 
@@ -40,7 +42,7 @@ Code: `crates/plinth-desktop/src/real/live/agent/` (bridge), `crates/plinth-engi
 | In ask access every message to an agent needs an answer (voice or click); text is editable on the card | only `Hub::click_task` (card answered) and `Hub::start_now` (full access) call `session/prompt`; `agent_task` only calls `Hub::propose_task` in ask access | `nothing_reaches_the_agent_before_the_click...`, `a_click_with_an_edited_text...`, `a_declined_card...` |
 | Ask-first mode set explicitly on every prompt and read back; otherwise nothing is sent | `Hub::apply_access` → `Hub::enforce_ask` (set_mode / set_config_option, then wait for `current_mode_update` / `config_option_update` / response) | `the_session_is_set_to_ask_mode...`, `a_mode_change_the_agent_ignores...`, `an_unconfirmed_mode_change...` |
 | Permission cards offer only allow-once and reject-once; never allow-always, also in full access | `Hub::on_permission` keeps `allow_once` / `reject_once` option ids only | `allow_always_is_never_chosen...`, `reject_selects...`, `full_access_sends_at_once...` |
-| No answer, call end or timeout is never an allow | silence is answered `cancelled`; call end leaves the request open; agent cards live outside the model's confirmation state | `no_answer_is_never_an_allow`, `call_end_with_a_pending_request...` |
+| No answer, call end or timeout is never an allow | silence is answered `cancelled`; call end leaves an external agent's request open but denies and withdraws a `work_task` approval at once; agent cards live outside the model's confirmation state | `no_answer_is_never_an_allow`, `call_end_with_a_pending_request...`, `call_end_cancels_a_pi_work_approval_and_the_run_immediately` |
 | Barge-in does not expire a card and does not cancel the run | `live::barge_in` only flushes the reply (`live.barge_in`, `expired: []`) | `backend_tools_return_results_barge_in_keeps_cards...`, `barge_in_never_answers...` |
 | A voice answer needs user speech after the card appeared; each next card needs new speech | `vconfirm::VoiceState` counts speech units (RMS above 0.018, the page's threshold) in `append_audio`; `answer_confirm` without new speech returns `waiting_for_user` | `the_voice_guard_counts_only_speech...`, `answer_confirm_settles_the_newest_card...` |
 | A running task keeps the mode it started with; a refused full mode means ask mode, said on screen and to the model | `RunInner.access` / `fallback`, `Hub::apply_access` | `a_task_keeps_the_mode_it_started_with`, `an_agent_that_refuses_full_access...` |
@@ -117,7 +119,10 @@ through the same tools, cards, events and rules.
   A local Pi at 1.10.0 or newer (`LOCAL_MIN_VERSION`) is used directly and shows its version with no download; older
   copies still show their version and why they are not used, and Connect installs the pinned 1.12.0 component. Pi
   cards read Installed with the version, and Connect names what it installs (Pi component) or checks.
-* **Cards:** `agent_task` cards of Pi carry `cloud: false`: the model runs on this PC.
+* **Cards:** `agent_task` cards of Pi carry `cloud: false`: the model runs on this PC. **Call end** withdraws any
+  pending `agent_permission` card for a `work_task` run, answers the waiting Pi call as denied, cancels the turn
+  and kills its process tree; no completion, delta or approval from that run is delivered after `live.stopped`
+  (`ending_the_call_cancels_*` tests use the real stop path).
 
 ## Coding-assistant cards and conversation record
 

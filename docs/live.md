@@ -252,9 +252,12 @@ no control characters).
   model instance, no second model loaded — in the Live working folder and access mode. `ask` keeps
   the Pi approval cards (click or voice `answer_confirm`; writes/edits, shell commands, reads outside
   the folder and web searches ask), `full` starts the Pi conversation in full access and allows
-  those calls once without cards. Pi is not listed in `agent_task`; asking for Pi or 派 (`match_agent`
-  aliases 派 to Pi) routes to `work_task`. `agent_task` stays for Claude Code, Codex and Kiro only
-  when the user explicitly names them.
+  those calls once without cards. Ending the Live call cancels a running `work_task` at once: pending
+  approval cards are withdrawn and denied, the Pi turn and its process tree stop, the Live engine is
+  no longer held for it, and no late result is delivered or recorded. Pi is not listed in
+  `agent_task`; asking for Pi or 派 (`match_agent` aliases 派 to Pi) routes to `work_task`. `agent_task`
+  stays for Claude Code, Codex and Kiro only when the user explicitly names them; those external
+  agent runs keep their existing survive-the-call behaviour.
 - **Web search (`web_search`)**: shared with Chat Pi mode: one definition, saved provider/key,
   request validation, timeout and result format; asks first in `ask` access (card `kind: "web_search"`,
   answered by click or voice) and skips the card in `full` access; re-reads the service after the
