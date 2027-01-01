@@ -91,7 +91,9 @@ pub fn default_next(code: Code) -> Vec<Next> {
         C::ChatInterrupted => &[OPEN_LOGS, RETRY],
         C::ChatCompactThinking | C::ChatCompactEmpty | C::ChatCompactCut | C::ChatCompactLong | C::ChatCompactChanged => &[RETRY],
         C::ChatImportNotPlinth | C::ChatImportVersion | C::ChatImportDamaged | C::ChatServiceContext | C::ChatServiceUnsupported | C::ChatNothingToContinue | C::ChatCompacting | C::ChatCompactUnready | C::ChatCompactFiles | C::ChatCompactSpace | C::ChatCompactContext => &[],
-        C::ChatDigestSpace | C::ChatAttachmentType | C::ChatAttachmentSize | C::ChatDocumentPassword | C::ChatDocumentUnreadable => &[],
+        // The picture refusals (issue #781) are fixed in the composer too — a too-large picture is made smaller there, and a
+        // conversation whose pictures overfill one request is the user's to slim — so, like the others, they offer nothing.
+        C::ChatDigestSpace | C::ChatAttachmentType | C::ChatAttachmentSize | C::ChatImageTooLarge | C::ChatImageHistory | C::ChatDocumentPassword | C::ChatDocumentUnreadable => &[],
         C::QengNinferMissing => &[GO_ENGINES],
         C::InstanceEngineUnavailable => &[GO_WORKSPACE],
         _ => &[OPEN_LOGS],

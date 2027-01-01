@@ -556,6 +556,12 @@ codes! {
     // backend refuses them again, because the file bytes reach the request builder from the page.
     ChatAttachmentType = "chat_attachment_type" ["name"] WhatWhy;
     ChatAttachmentSize = "chat_attachment_size" ["name", "size", "limit"] WhatWhy;
+    // Issue #781, the two ways a picture is too large, each with its own way out. `chat_image_too_large` is one file
+    // over the picture limit, and the composer can make a smaller copy of it, so the sentence offers that. `chat_image_history`
+    // is a whole request over the gateway's body limit while every picture in it is within its own limit: the pictures the
+    // conversation keeps are sent again with every turn, so the sentence names them and says what to do about the conversation.
+    ChatImageTooLarge = "chat_image_too_large" ["name", "size", "limit"] WhatWhy;
+    ChatImageHistory = "chat_image_history" ["size", "limit", "pictures", "bytes"] WhatWhy;
     // A Word, Excel or PowerPoint file of which Plinth takes the text itself.
     ChatDocumentPassword = "chat_document_password" ["name"] WhatWhy;
     ChatDocumentUnreadable = "chat_document_unreadable" ["name"] WhatWhy;

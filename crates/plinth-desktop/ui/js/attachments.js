@@ -77,7 +77,9 @@ export function problemOf(f, { vision = false } = {}) {
   const size = Number(f?.size) || 0;
   if (kind === 'image') {
     if (!vision) return { key: 'chat.pictures_need_a_vision_model', params: {} };
-    if (size > ATTACH.image_bytes) return { key: 'chat.attach_too_large', params: { name, size: sizeLabel(size), limit: sizeLabel(ATTACH.image_bytes) } };
+    // Issue #781: a picture over the limit is no longer refused here. The read job makes a smaller copy of it
+    // (js/imagefit.js decides, the canvas draws) and the chip says so, with a button that sends the original instead;
+    // a picture that cannot be made smaller — an animation — is refused there, in words that say why.
   } else if (size > ATTACH.text_bytes) {
     return { key: 'chat.attach_too_large', params: { name, size: sizeLabel(size), limit: sizeLabel(ATTACH.text_bytes) } };
   }
@@ -90,12 +92,19 @@ export function removeAt(list, index) {
   return index >= 0 && index < l.length ? l.filter((_, i) => i !== index) : l;
 }
 
-/** The composer's preview chip: a thumbnail for a picture, the name and size for a file, and its remove button. */
+/** The composer's preview chip: a thumbnail for a picture, the name and size for a file, and its remove button.
+ *  A picture the composer made smaller (issue #781) says so in its size line and carries one more button: the original. */
 export function chipHtml(a, index, h) {
   const face = a.kind === 'image' && a.url
     ? `<img class="attach-thumb" src="${h.esc(a.url)}" alt="">`
     : `<span class="attach-glyph">${h.ico('file', true)}</span>`;
-  return `<li class="attach-chip">${face}<span class="attach-text"><span class="attach-name" title="${h.esc(a.name)}">${h.esc(a.name)}</span><span class="t-meta">${h.esc(h.size(a.size))}</span></span><button type="button" class="icon-btn attach-remove" data-action="chat-unattach" data-i="${index}" aria-label="${h.esc(h.t('chat.attach_remove_named', { name: a.name }))}" title="${h.esc(h.t('chat.attach_remove_named', { name: a.name }))}">${h.ico('close', true)}</button></li>`;
+  const shrunk = a.kind === 'image' && a.shrunkFrom
+    ? `<button type="button" class="chip attach-fit" data-action="chat-attach-original" data-i="${index}" aria-label="${h.esc(h.t(a.useOriginal ? 'chat.attach_use_shrunk' : 'chat.attach_send_original'))}" title="${h.esc(h.t(a.useOriginal ? 'chat.attach_use_shrunk' : 'chat.attach_send_original'))}">${h.esc(h.t(a.useOriginal ? 'chat.attach_use_shrunk' : 'chat.attach_send_original'))}</button>`
+    : '';
+  const note = a.useOriginal ? h.t('chat.attach_original') : a.shrunkFrom ? h.t('chat.attach_shrunk_note', { from: h.size(a.shrunkFrom) }) : '';
+  const meta = note ? `${h.size(a.size)} · ${note}` : h.size(a.size);
+  const cls = `attach-chip${shrunk ? ' has-fit' : ''}`;
+  return `<li class="${cls}">${face}<span class="attach-text"><span class="attach-name" title="${h.esc(a.name)}">${h.esc(a.name)}</span><span class="t-meta">${h.esc(meta)}</span></span>${shrunk}<button type="button" class="icon-btn attach-remove" data-action="chat-unattach" data-i="${index}" aria-label="${h.esc(h.t('chat.attach_remove_named', { name: a.name }))}" title="${h.esc(h.t('chat.attach_remove_named', { name: a.name }))}">${h.ico('close', true)}</button></li>`;
 }
 
 /** The chip a finished message keeps for one attachment: the picture itself once, or the file's name and size. */

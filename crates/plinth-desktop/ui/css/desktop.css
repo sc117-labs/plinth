@@ -162,11 +162,17 @@ dialog .in .items > li, dialog .in .row { min-width: 0; }
 .chat-card { position: relative; }
 .attach-list { display: flex; gap: var(--space-8); flex-wrap: wrap; list-style: none; padding: 0; margin: 0; }
 .attach-chip { display: flex; align-items: center; gap: var(--space-8); min-width: 0; max-width: 280px; padding: var(--space-4) var(--space-4) var(--space-4) var(--space-8); border-radius: var(--radius-full); background: var(--color-chip); }
+.attach-chip.has-fit { max-width: min(100%, 480px); }
+.attach-chip.has-fit .attach-text { flex: 1 1 auto; }
 .attach-thumb { display: block; width: var(--space-34); height: var(--space-34); object-fit: cover; border-radius: var(--radius-full); background: var(--color-pebble); flex: none; }
 .attach-glyph { display: grid; place-items: center; flex: none; width: var(--space-34); height: var(--space-34); border-radius: var(--radius-full); background: var(--color-pebble); color: var(--color-secondary); }
 .attach-text { display: grid; gap: var(--space-2); min-width: 0; }
 .attach-name { font: var(--type-meta); color: var(--color-text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .attach-remove { flex: none; width: var(--space-22); height: var(--space-22); }
+/* issue #781: the one control on a shrunk picture's chip — a framed chip that sends the original, and back. */
+.attach-fit { flex: none; border: var(--layout-hairline) solid var(--color-outline); background: transparent; color: var(--color-ink); transition: background-color var(--t-fast), border-color var(--t-fast), color var(--t-fast), transform var(--t-release); }
+.attach-fit:hover { background: var(--color-hover); border-color: var(--color-ink); color: var(--color-ink); }
+.attach-fit:active { transform: scale(var(--motion-press-scale)); transition-duration: var(--motion-instant); transition-timing-function: var(--motion-ease-exit); }
 .attach-error { display: flex; gap: var(--space-8); align-items: flex-start; font: var(--type-meta); color: var(--color-ink); }
 .attach-error .icon { flex: none; margin-top: var(--space-2); }
 .attach-hint { display: flex; gap: var(--space-8); align-items: center; }

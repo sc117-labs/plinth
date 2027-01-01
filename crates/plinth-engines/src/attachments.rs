@@ -141,6 +141,15 @@ pub struct Attachment {
 pub enum Refusal {
     Unsupported { name: String },
     TooLarge { name: String, size: u64, limit: u64 },
+    /// One picture over [`MAX_IMAGE_BYTES`] (issue #781). Its own case, not [`Refusal::TooLarge`]: the composer makes a
+    /// smaller copy of such a picture before it sends, so the sentence has to say that and this one has to stay distinct
+    /// from [`Refusal::PicturesOverBudget`], which is about the whole request and not about one file.
+    ImageTooLarge { name: String, size: u64, limit: u64 },
+    /// The whole request over the gateway's body limit, because of the pictures the conversation keeps (issue #781).
+    /// Every picture in it is within its own limit; it is their number, and the history that carries them into every
+    /// turn, that makes the request too large. `size` and `limit` are the request's bytes and the gateway's limit, and
+    /// `pictures` and `bytes` are how much of it the pictures are.
+    PicturesOverBudget { size: u64, limit: u64, pictures: u64, bytes: u64 },
     ImagesRefused { model: String },
     Malformed { name: String },
 }
@@ -151,6 +160,16 @@ impl HasCode for Refusal {
             Refusal::Unsupported { name } => Coded::new(Code::ChatAttachmentType).with("name", json!(name)),
             Refusal::TooLarge { name, size, limit } => {
                 Coded::new(Code::ChatAttachmentSize).with("name", json!(name)).with("size", json!(size)).with("limit", json!(limit))
+            }
+            Refusal::ImageTooLarge { name, size, limit } => {
+                Coded::new(Code::ChatImageTooLarge).with("name", json!(name)).with("size", json!(size)).with("limit", json!(limit))
+            }
+            Refusal::PicturesOverBudget { size, limit, pictures, bytes } => {
+                Coded::new(Code::ChatImageHistory)
+                    .with("size", json!(size))
+                    .with("limit", json!(limit))
+                    .with("pictures", json!(pictures))
+                    .with("bytes", json!(bytes))
             }
             Refusal::ImagesRefused { model } => Coded::new(Code::ChatVisionRequired).with("model", json!(model)),
             Refusal::Malformed { name } => Coded::new(Code::ChatAttachmentType).with("name", json!(name)),
@@ -221,6 +240,85 @@ pub fn split_data_url(url: &str) -> Option<(&str, &str)> {
     Some((media, payload))
 }
 
+/// The bytes a base64 payload stands for. The padding is not a byte: 70 bytes are 96 characters with `==`, not 72.
+pub fn base64_bytes(payload: &str) -> u64 {
+    let pad = payload.bytes().rev().take_while(|b| *b == b'=').count().min(2) as u64;
+    (payload.len() as u64 / 4 * 3).saturating_sub(pad)
+}
+
+/// The bytes a picture's `data:` URL stands for, or `None` when it is not one.
+pub fn payload_bytes(url: &str) -> Option<u64> {
+    Some(base64_bytes(split_data_url(url)?.1))
+}
+
+/// What the pictures of an outgoing request are (issue #781): how many pictures it carries and the bytes their payloads
+/// stand for. Every turn of a conversation is sent again with the next one, so the pictures saved with earlier turns are
+/// in every later request; this counts all of them, in the OpenAI `image_url` parts and the Anthropic `image` blocks.
+pub fn picture_weight(body: &Value) -> (u64, u64) {
+    /// One content part: an OpenAI `image_url` part or an Anthropic `image` block, and the bytes it stands for.
+    fn one(part: &Value) -> Option<u64> {
+        if let Some(url) = part.get("image_url").and_then(|u| u.get("url")).and_then(Value::as_str) {
+            return payload_bytes(url);
+        }
+        part.get("source").and_then(|s| s.get("data")).and_then(Value::as_str).map(base64_bytes)
+    }
+    let mut pictures = 0u64;
+    let mut bytes = 0u64;
+    for m in body.get("messages").and_then(Value::as_array).into_iter().flatten() {
+        // A message whose content is a plain string carries no picture; only the parts shape does.
+        if let Some(parts) = m.get("content").and_then(Value::as_array) {
+            for p in parts.iter().filter_map(one) {
+                pictures += 1;
+                bytes += p;
+            }
+        }
+    }
+    (pictures, bytes)
+}
+
+/// A whole request that is larger than `limit` bytes and how much of it is pictures (issue #781).
+#[derive(Clone, Debug, PartialEq)]
+pub struct OverBudget {
+    /// The bytes the request itself takes, as JSON.
+    pub size: u64,
+    /// The limit it is measured against: the gateway's own body limit.
+    pub limit: u64,
+    /// How many pictures it carries.
+    pub pictures: u64,
+    /// The bytes those pictures stand for.
+    pub bytes: u64,
+}
+
+/// Whether an outgoing request is over the gateway's body limit because of the pictures it carries, and if so what
+/// those pictures are. `None` when it fits, and `None` when it is over the limit with no pictures in it: a request
+/// that is too large without pictures keeps the gateway's own bare `request_too_large`, which does not blame images.
+///
+/// This is the check the chat makes *before* it sends, so a request that would meet the gateway's bare
+/// `request_too_large` is refused first with a sentence that names the pictures (issue #781). It does not replace the
+/// gateway's own check, which stays and is the last word: a request that gets here by a road nobody measured is still
+/// refused there. `limit` is a parameter so a test can ask with a small one; the caller passes the gateway's number.
+///
+/// The size is the exact JSON the request would send, which means a copy of it: a request is measured once, before it
+/// is sent, and only on the road to this PC's own gateway.
+pub fn over_budget(body: &Value, limit: u64) -> Option<OverBudget> {
+    let size = serde_json::to_vec(body).ok()?.len() as u64;
+    if size <= limit {
+        return None;
+    }
+    let (pictures, bytes) = picture_weight(body);
+    if pictures == 0 {
+        return None;
+    }
+    Some(OverBudget { size, limit, pictures, bytes })
+}
+
+/// [`Refusal::PicturesOverBudget`] for a request [`over_budget`] found too large.
+impl OverBudget {
+    pub fn refusal(&self) -> Refusal {
+        Refusal::PicturesOverBudget { size: self.size, limit: self.limit, pictures: self.pictures, bytes: self.bytes }
+    }
+}
+
 /// The attachments of one message as the page sent them (`{ kind, name, size, mime, url | text }`), checked.
 ///
 /// The kind is worked out here from the name and MIME type, never taken from the page: a page that labels a PDF
@@ -241,7 +339,7 @@ pub fn parse_attachments(message: &Value, images: bool, model: &str) -> Result<V
                     return Err(Refusal::ImagesRefused { model: model.to_string() });
                 }
                 if declared > MAX_IMAGE_BYTES {
-                    return Err(Refusal::TooLarge { name, size: declared, limit: MAX_IMAGE_BYTES });
+                    return Err(Refusal::ImageTooLarge { name, size: declared, limit: MAX_IMAGE_BYTES });
                 }
                 let url = a.get("url").and_then(Value::as_str).unwrap_or("");
                 let Some((media, payload)) = split_data_url(url) else { return Err(Refusal::Malformed { name }) };
@@ -249,11 +347,9 @@ pub fn parse_attachments(message: &Value, images: bool, model: &str) -> Result<V
                     return Err(Refusal::Unsupported { name });
                 }
                 // The page reports the size; the payload is measured too, so a page that lies cannot send more.
-                // base64 padding is not decoded bytes: 70-byte PNG -> 96 chars with "==" -> 70, not 72.
-                let pad = payload.bytes().rev().take_while(|b| *b == b'=').count().min(2) as u64;
-                let bytes = (payload.len() as u64 / 4 * 3).saturating_sub(pad);
+                let bytes = base64_bytes(payload);
                 if bytes > MAX_IMAGE_BYTES {
-                    return Err(Refusal::TooLarge { name, size: bytes, limit: MAX_IMAGE_BYTES });
+                    return Err(Refusal::ImageTooLarge { name, size: bytes, limit: MAX_IMAGE_BYTES });
                 }
                 out.push(Attachment { kind, name, size: declared.max(bytes), mime: media.to_string(), body: url.to_string() });
             }
@@ -456,10 +552,112 @@ mod tests {
 
         // an image over the picture limit is refused too, and the payload is measured as well as the claim
         let msg = json!({ "role": "user", "content": "", "attachments": [image_file("big.png", "AAAA", MAX_IMAGE_BYTES + 1)] });
-        assert!(matches!(parse_attachments(&msg, true, "m"), Err(Refusal::TooLarge { .. })));
+        assert!(matches!(parse_attachments(&msg, true, "m"), Err(Refusal::ImageTooLarge { .. })));
         let payload = "A".repeat((MAX_IMAGE_BYTES as usize / 3 + 8) * 4);
         let lying = json!({ "role": "user", "content": "", "attachments": [image_file("lie.png", &payload, 10)] });
-        assert!(matches!(parse_attachments(&lying, true, "m"), Err(Refusal::TooLarge { .. })));
+        assert!(matches!(parse_attachments(&lying, true, "m"), Err(Refusal::ImageTooLarge { .. })));
+    }
+
+    /// Issue #781: one picture over the picture limit is its own refusal, with its own words, because the composer makes
+    /// a smaller copy of it before it sends. A picture at the limit is not one, whatever its name or type.
+    #[test]
+    fn one_picture_over_the_picture_limit_is_its_own_refusal() {
+        let msg = json!({ "role": "user", "content": "look", "attachments": [image_file("photo.png", "AAAA", MAX_IMAGE_BYTES + 1)] });
+        let r = parse_attachments(&msg, true, "m").unwrap_err();
+        assert_eq!(r, Refusal::ImageTooLarge { name: "photo.png".into(), size: MAX_IMAGE_BYTES + 1, limit: MAX_IMAGE_BYTES });
+        let coded = r.coded();
+        assert_eq!(coded.code, Code::ChatImageTooLarge);
+        assert_eq!((coded.params["name"].as_str(), coded.params["size"].as_u64(), coded.params["limit"].as_u64()), (Some("photo.png"), Some(MAX_IMAGE_BYTES + 1), Some(MAX_IMAGE_BYTES)));
+        // a picture at the limit is sent, and a text file over its own limit keeps the older refusal and its code
+        assert!(parse_attachments(&json!({ "role": "user", "content": "", "attachments": [image_file("edge.png", "AAAA", MAX_IMAGE_BYTES)] }), true, "m").is_ok());
+        let text = parse_attachments(&json!({ "role": "user", "content": "", "attachments": [text_file("huge.txt", "x", MAX_TEXT_FILE_BYTES + 1)] }), false, "m").unwrap_err();
+        assert_eq!(text.coded().code, Code::ChatAttachmentSize, "a text file is not a picture");
+    }
+
+    /// Issue #781, the other limit: every picture of a conversation is within the picture limit, and the conversation
+    /// itself is what makes the request too large for the gateway. The refusal names the request, the limit, and the
+    /// pictures that are responsible for it, so the sentence can say what to do about the conversation.
+    #[test]
+    fn a_request_over_the_gateway_limit_is_refused_for_its_pictures_and_not_for_one_file() {
+        // Four pictures of 1 MiB each: each is far inside the 10 MB picture limit, and together they are over a 4 MiB
+        // budget. A payload that stands for exactly 1 MiB: 349525 whole groups plus one byte, which base64 writes as
+        // two more characters and two padding.
+        let megabyte = format!("{}==", "A".repeat(1_398_102));
+        assert_eq!(base64_bytes(&megabyte), 1024 * 1024);
+        let picture = || json!({ "type": "image_url", "image_url": { "url": format!("data:image/png;base64,{megabyte}") } });
+        let body = json!({ "model": "m", "messages": [
+            { "role": "user", "content": "first" },
+            { "role": "user", "content": [picture(), picture()] },
+            { "role": "assistant", "content": "answer" },
+            { "role": "user", "content": [picture(), picture()] },
+        ] });
+        // the pictures themselves are accepted one by one ...
+        for i in 0..4 {
+            let msg = json!({ "role": "user", "content": "", "attachments": [image_file(&format!("p{i}.png"), &megabyte, 1024 * 1024)] });
+            assert!(parse_attachments(&msg, true, "m").is_ok(), "picture {i} is within the picture limit");
+        }
+        // ... and the request that carries them is over a 4 MiB budget, which is what the gateway's own limit does.
+        let over = over_budget(&body, 4 << 20).expect("six pictures of 1 MiB do not fit in 4 MiB");
+        assert_eq!(over.limit, 4 << 20);
+        assert_eq!((over.pictures, over.bytes), (4, 4 * 1024 * 1024), "the four picture parts, and the bytes they stand for");
+        assert!(over.size > over.limit, "the request itself is {} bytes", over.size);
+        let coded = over.refusal().coded();
+        assert_eq!(coded.code, Code::ChatImageHistory);
+        assert_eq!(coded.params["pictures"], json!(4));
+        assert_eq!(coded.params["bytes"], json!(4 * 1024 * 1024));
+        assert_eq!(coded.params["limit"], json!(4 << 20));
+        // the same request inside a bigger budget is not refused at all, and one byte under it is
+        let exact = serde_json::to_vec(&body).unwrap().len() as u64;
+        assert!(over_budget(&body, exact).is_none(), "a request at the gateway limit is allowed");
+        assert!(over_budget(&body, exact - 1).is_some(), "one byte over the gateway limit is refused");
+        assert!(over_budget(&body, 64 << 20).is_none());
+        // a request with no pictures is over the limit too, but it is not blamed on image history: the gateway keeps
+        // its own bare refusal for it
+        let plain = json!({ "model": "m", "messages": [{ "role": "user", "content": "x".repeat(4096) }] });
+        assert!(over_budget(&plain, 1024).is_none(), "no pictures, no image-history sentence");
+        assert!(over_budget(&plain, 1 << 20).is_none());
+    }
+
+    /// The pictures of a request are counted where they are: in the parts of a message, in either shape, and never in a
+    /// message whose content is a plain string. A `data:` URL that is not base64 is not a picture's payload.
+    #[test]
+    fn the_pictures_of_a_request_are_counted_in_both_request_shapes() {
+        let openai = json!({ "messages": [{ "role": "user", "content": [
+            { "type": "text", "text": "look" },
+            { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAAA" } },
+            { "type": "image_url", "image_url": { "url": "https://example.com/a.png" } }
+        ] }, { "role": "user", "content": "plain text, no pictures" }] });
+        assert_eq!(picture_weight(&openai), (1, 3), "one base64 picture of 3 bytes; a URL is not a payload here");
+        let anthropic = json!({ "messages": [{ "role": "user", "content": [
+            { "type": "image", "source": { "type": "base64", "media_type": "image/png", "data": "AAAA" } }
+        ] }] });
+        assert_eq!(picture_weight(&anthropic), (1, 3));
+        assert_eq!(picture_weight(&json!({ "messages": [] })), (0, 0));
+        // one byte is two characters of padding: `QQ==` is one byte, and padding is never counted as a byte
+        assert_eq!(payload_bytes("data:image/webp;base64,QQ=="), Some(1));
+        assert_eq!(base64_bytes(""), 0);
+        assert_eq!(payload_bytes("not a data URL"), None);
+    }
+
+    /// Issue #781: nothing here rewrites a picture. An animation and a transparent picture cross the boundary as the
+    /// bytes that were sent, so whatever the composer decided to do with them, the backend cannot undo it silently.
+    #[test]
+    fn an_animation_and_a_transparent_picture_cross_unchanged() {
+        // A real 2-frame GIF (two 1x1 frames, 66 bytes): the backend measures it and sends it as it is. The declared
+        // size is the file's own bytes, which is what the page reports for it — not the length of its base64.
+        const GIF: &str = "R0lGODlhAQABAPAAAAD/AAAA/yH5BAAKAAAALAAAAAABAAEAAAICTAEAIfkEAAoAAAAsAAAAAAEAAQAAAgJMAQA7";
+        let url = format!("data:image/gif;base64,{GIF}");
+        let msg = json!({ "role": "user", "content": "look", "attachments": [{ "name": "spin.gif", "size": base64_bytes(GIF), "mime": "image/gif", "url": url }] });
+        let atts = parse_attachments(&msg, true, "m").unwrap();
+        assert_eq!((atts[0].mime.as_str(), atts[0].body.as_str()), ("image/gif", url.as_str()), "the animation is not flattened");
+        assert_eq!((base64_bytes(GIF), atts[0].size), (66, 66), "the whole file is measured, both frames and all");
+        // A real 1x1 transparent PNG (colour type 6, a pixel of 255,0,0,0): its bytes travel the same way.
+        const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DAAAAEAQEARwbK3gAAAABJRU5ErkJggg==";
+        let url = format!("data:image/png;base64,{PNG}");
+        let msg = json!({ "role": "user", "content": "look", "attachments": [{ "name": "clear.png", "size": base64_bytes(PNG), "mime": "image/png", "url": url }] });
+        let atts = parse_attachments(&msg, true, "m").unwrap();
+        assert_eq!(atts[0].body, url, "the transparent picture is not flattened onto a background");
+        assert_eq!(atts[0].size, base64_bytes(PNG));
     }
 
     #[test]
@@ -520,7 +718,8 @@ mod tests {
         let parts = openai_content("look", &atts);
         assert_eq!(parts[1], json!({ "type": "image_url", "image_url": { "url": url } }));
         let over = json!({ "role": "user", "content": "look", "attachments": [image(MAX_IMAGE_BYTES + 1)] });
-        assert!(matches!(parse_attachments(&over, true, "m"), Err(Refusal::TooLarge { name, size, limit }) if name == "shot.png" && size == MAX_IMAGE_BYTES + 1 && limit == MAX_IMAGE_BYTES));
+        // issue #781: one picture over the picture limit is its own refusal, not the text file's
+        assert!(matches!(parse_attachments(&over, true, "m"), Err(Refusal::ImageTooLarge { name, size, limit }) if name == "shot.png" && size == MAX_IMAGE_BYTES + 1 && limit == MAX_IMAGE_BYTES));
         // the bytes are the real PNG, whose decoded length is what the page reports for this file
         assert_eq!((PNG_B64.len(), pad, bytes), (96, 2, 70));
         let msg = json!({ "role": "user", "content": "look", "attachments": [image(bytes)] });

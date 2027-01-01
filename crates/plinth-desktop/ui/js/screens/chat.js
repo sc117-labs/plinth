@@ -12,7 +12,8 @@ import { $, esc, ico, bad, toast, toastPlace, errorBlock, errParts, redrawKeepFo
 import { S, running } from '../store.js';
 import { api, listen } from '../api.js';
 import { t, th, ta, lz, raw, getLang, parseCoded } from '../i18n.js';
-import { IMAGE_EXT, TEXT_EXT, kindOf, problemOf, removeAt, sizeLabel, chipHtml, messageHtml } from '../attachments.js';
+import { ATTACH, IMAGE_EXT, TEXT_EXT, kindOf, problemOf, removeAt, sizeLabel, chipHtml, messageHtml } from '../attachments.js';
+import { encodedBytes, fitPlan, inspect, nextPlan, unfitProblem } from '../imagefit.js';
 import { context, room } from '../chat-context.js';
 import { isKept, readInParts } from '../documents.js';
 import { composing } from '../compose.js';
@@ -450,7 +451,7 @@ function attachmentAreaHtml(c) {
   return `${list}${reading}${err}`;
 }
 /** What the area shows, without the bytes: a picture is megabytes of text, and that is not built again for every redraw. */
-const filesKey = (c) => JSON.stringify([getLang(), (c.attachments || []).map((a) => [a.name, a.size, !!a.url]), [...docs.drawnHere(c)], (attachSessions.get(c)?.entries || []).map((e) => [e.id, e.status]), c.attachError]);
+const filesKey = (c) => JSON.stringify([getLang(), (c.attachments || []).map((a) => [a.name, a.size, a.mime, !!a.url, !!a.useOriginal, a.shrunkFrom || 0]), [...docs.drawnHere(c)], (attachSessions.get(c)?.entries || []).map((e) => [e.id, e.status]), c.attachError]);
 const filesDrawn = new WeakMap(); // area -> key
 function drawFiles(c) {
   docs.draw(c);
@@ -1230,7 +1231,68 @@ async function readAttachment(f, onReader, entry) {
   }
   const a = { kind: kindOf(f.name, f.type), name: f.name, size: f.size, mime: f.type || '', url: await dataUrl(f, onReader) };
   if (docs.accepts(f.name)) return { kind: 'text', name: f.name, size: f.size, mime: '', doc: await docs.readOffice(f.name, a.url, onReader) };
-  return a.kind === 'text' ? docs.readText(a) : a;
+  if (a.kind === 'text') return docs.readText(a);
+  // Issue #781: a picture over the picture limit gets a smaller copy here, before anything is sent. js/imagefit.js
+  // decides from the picture's own bytes what to do with it and the canvas draws that plan; an animation and a picture
+  // that cannot be made smaller are refused there, in words that say why — never flattened into a still.
+  const bytes = Math.max(Number(f?.size) || 0, encodedBytes(a.url) ?? 0);
+  if (a.kind === 'image' && bytes > ATTACH.image_bytes) return shrinkPicture(a, bytes);
+  return a;
+}
+
+/** A `data:` URL's payload as bytes, for the picture's own head to read (issue #781). */
+function dataUrlBytes(url) {
+  const bin = atob(url.slice(url.indexOf(',') + 1));
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
+/** The decoded picture of a `data:` URL, for the canvas to draw from (issue #781). */
+const loadImage = (url) => new Promise((resolve, reject) => {
+  const img = new Image();
+  img.onload = () => resolve(img);
+  img.onerror = () => reject(new Error('picture could not be decoded'));
+  img.src = url;
+});
+
+/** Why a picture could not be made smaller, as the refusal that names it (issue #781). */
+const unfit = (a, from, why) => unfitProblem(why, { name: a.name, size: sizeLabel(from), limit: sizeLabel(ATTACH.image_bytes) });
+
+/**
+ * A smaller copy of an over-limit picture (issue #781): the longest edge drawn to the plan's, recompressed at the
+ * plan's quality. A picture that may be transparent comes back as PNG, which keeps the alpha channel; the rest come
+ * back as JPEG. The first copy is a guess — while it is still over the limit [`nextPlan`] gives a shorter edge and the
+ * next quality, and when nothing is left the picture is refused with its reason. The copy keeps the original beside
+ * it, so the chip can send either one. Throws `{ problem, refused: true }` when there is no copy: unlike a read
+ * failure, that is a refusal of the file itself and leaves no broken row behind.
+ */
+async function shrinkPicture(a, from) {
+  const refuse = (why) => { throw { problem: unfit(a, from, why), refused: true }; };
+  let plan = fitPlan(inspect(dataUrlBytes(a.url)), from, ATTACH.image_bytes);
+  if (!plan.ok) refuse(plan.why);
+  let img;
+  try {
+    img = await loadImage(a.url);
+  } catch {
+    refuse('unknown');
+  }
+  const w = img.naturalWidth || img.width || 0, ht = img.naturalHeight || img.height || 0;
+  if (!w || !ht) refuse('unknown');
+  for (;;) {
+    const scale = Math.min(1, plan.edge / Math.max(w, ht));
+    const canvas = document.createElement('canvas');
+    canvas.width = Math.max(1, Math.round(w * scale));
+    canvas.height = Math.max(1, Math.round(ht * scale));
+    canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+    const url = canvas.toDataURL(plan.mime, plan.quality);
+    const size = encodedBytes(url) ?? 0;
+    if (size > 0 && size <= ATTACH.image_bytes) {
+      return { ...a, size, mime: plan.mime, url, shrunkFrom: from, originalUrl: a.url, originalMime: a.mime, useOriginal: false };
+    }
+    plan = nextPlan(plan, size, ATTACH.image_bytes);
+    if (!plan) refuse('small');
+  }
 }
 
 /** Reads one reserved file; successful merge commits in selection order and removes its placeholder only after merge. */
@@ -1238,6 +1300,7 @@ async function runAttachmentJob(job) {
   const { c, st, entry, file } = job;
   let att = null;
   let problem = null;
+  let refused = false;
   let committed = false;
   try {
     try {
@@ -1251,6 +1314,7 @@ async function runAttachmentJob(job) {
       }, entry);
     } catch (e) {
       problem = e?.problem || { key: 'chat.attach_read_failed', params: { name: entry.name } };
+      refused = !!e?.refused;
     }
     if (c.gone || entry.cancelled || !st.entries.includes(entry)) return;
     if (!problem) {
@@ -1268,6 +1332,16 @@ async function runAttachmentJob(job) {
       committed = true;
       const entryIndex = st.entries.indexOf(entry);
       if (entryIndex >= 0) st.entries.splice(entryIndex, 1);
+      return;
+    }
+    if (refused) {
+      // A file the composer refuses (an animation too large to make smaller, a head it cannot trust) is not a broken
+      // read waiting for removal: it leaves no row, holds nothing back, and the same alert unsupported files use
+      // stays above the composer until the next file is added or the message is sent.
+      const entryIndex = st.entries.indexOf(entry);
+      if (entryIndex >= 0) st.entries.splice(entryIndex, 1);
+      c.attachError = problem;
+      notifyAttach(c, problem);
       return;
     }
     entry.status = 'failed';
@@ -1533,6 +1607,23 @@ export const actions = {
     refreshAttachments(c);
     if (shownTarget() !== before) render();
     fieldOf(c)?.focus();
+  },
+  // Issue #781: the chip of a picture the composer made smaller sends the original instead, and back again.
+  'chat-attach-original'(b) {
+    const c = holderAt(b);
+    const i = Number(b.dataset.i);
+    const a = c.attachments[i];
+    if (!a || a.shrunkFrom == null || !a.originalUrl) return;
+    if (a.useOriginal) {
+      a.url = a.shrunkUrl; a.size = a.shrunkSize; a.mime = a.shrunkMime;
+      a.useOriginal = false;
+    } else {
+      a.shrunkUrl = a.url; a.shrunkSize = a.size; a.shrunkMime = a.mime;
+      a.url = a.originalUrl; a.size = a.shrunkFrom; a.mime = a.originalMime || '';
+      a.useOriginal = true;
+    }
+    refreshAttachments(c);
+    areaOf(c)?.querySelector(`[data-action="chat-attach-original"][data-i="${i}"]`)?.focus();
   },
   'chat-attach-entry-remove'(b) {
     const c = holderAt(b);
