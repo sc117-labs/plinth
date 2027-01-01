@@ -190,7 +190,7 @@ pub struct Support {
     /// One short machine-readable reason: `unsupported_os` or `unsupported_gpu`.
     pub reason: Option<&'static str>,
     /// One short warning when the card can run a bundle but was not tested on it here
-    /// (`untested_gpu` for non-sm_89 CUDA cards, `vulkan_experimental` for Vulkan).
+    /// (`untested_gpu` for untested CUDA cards, `vulkan_experimental` for Vulkan).
     pub warning: Option<&'static str>,
     /// Chosen bundle id (`cuda_hybrid` or `vulkan_standalone`), None when unsupported.
     pub bundle: Option<&'static str>,
@@ -225,9 +225,10 @@ fn looks_pre_turing(name: &str) -> bool {
 }
 
 /// A card's vendor and architecture choose its bundle. Windows x64 + an NVIDIA card on GPU0
-/// whose compute capability the CUDA bundle covers keeps the hybrid CUDA bundle: sm_89 (RTX 40)
-/// has no warning, every other covered card gets the one-line `untested_gpu` warning (Turing
-/// through Blackwell, multi-arch v0.1.1). AMD, Intel, pre-Turing NVIDIA (Pascal/Volta/Maxwell,
+/// whose compute capability the CUDA bundle covers keeps the hybrid CUDA bundle: the tested
+/// cards sm_89 (RTX 40) and sm_120 (RTX 50) have no warning, every other covered card gets the
+/// one-line `untested_gpu` warning (Turing RTX 20/16 and Ampere RTX 30 / A-series, multi-arch
+/// v0.1.1). AMD, Intel, pre-Turing NVIDIA (Pascal/Volta/Maxwell,
 /// which CUDA 13 cannot target) and any other real NVIDIA card get the vendor-neutral Vulkan
 /// standalone bundle with the one-line `vulkan_experimental` warning instead of a refusal; the
 /// chosen card is the best discrete card (integrated is a fallback). No real GPU, unknown vendor
@@ -241,7 +242,7 @@ pub fn support(hw: &HardwareProfile) -> Support {
     let Some(gpu) = primary else { return unsupported("unsupported_gpu") };
     if gpu.vendor == GpuVendor::Nvidia {
         let cuda: Option<Option<&'static str>> = match parse_cc(gpu.compute_capability.as_deref()) {
-            Some(cc) if runs_bundled_kernels(cc) => Some(if cc == (8, 9) { None } else { Some("untested_gpu") }),
+            Some(cc) if runs_bundled_kernels(cc) => Some(if cc == (8, 9) || cc == (12, 0) { None } else { Some("untested_gpu") }),
             Some(_) => None, // pre-Turing CUDA (Pascal/Volta/Maxwell): Vulkan experimental
             None if looks_pre_turing(&gpu.name) => None,
             // Unknown compute capability and not clearly older: let CUDA try with the warning, as before.
@@ -600,6 +601,112 @@ pub fn installed_dir(lib: &Library) -> Option<PathBuf> {
 /// Where the pinned engine executable lives, without reading/hashing the component.
 pub fn installed_server_exe(lib: &Library) -> Option<PathBuf> {
     installed_dir(lib).map(|d| d.join(SERVER_EXE))
+}
+
+/// The version folder names of every engine bundle Plinth currently pins (CUDA hybrid and
+/// experimental Vulkan). Any other version folder under `components/live-engine` is superseded.
+pub fn current_bundle_versions() -> [&'static str; 2] {
+    [CUDA_HYBRID.version, VULKAN_STANDALONE.version]
+}
+
+#[derive(Deserialize)]
+struct InstalledReceipt {
+    component: String,
+    version: String,
+    tag: String,
+    platform: String,
+}
+
+/// True only when `version_dir` holds a Plinth Live engine receipt for that exact version under a
+/// matching platform folder. A user's own folder or arbitrary directory has no such receipt.
+fn is_plinth_live_engine_install(version_dir: &Path, version: &str) -> bool {
+    let Ok(entries) = fs::read_dir(version_dir) else { return false };
+    for entry in entries.flatten() {
+        let platform_dir = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&platform_dir) else { continue };
+        if reparse::metadata_is_link(&platform_dir, &meta) || !meta.is_dir() {
+            continue;
+        }
+        let Some(platform_name) = platform_dir.file_name().and_then(|n| n.to_str()) else { continue };
+        let receipt_path = platform_dir.join(RECEIPT);
+        let Ok(meta) = fs::symlink_metadata(&receipt_path) else { continue };
+        if reparse::metadata_is_link(&receipt_path, &meta) || !meta.is_file() {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&receipt_path) else { continue };
+        let Ok(receipt) = serde_json::from_slice::<InstalledReceipt>(&bytes) else { continue };
+        if receipt.component == COMPONENT_ID
+            && receipt.version == version
+            && receipt.tag == format!("v{version}")
+            && (receipt.platform == platform_name || receipt.platform == WINDOWS_X64_PLATFORM)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Lexical "path is inside dir or equal" check without following links; case-insensitive on Windows.
+fn path_within(path: &Path, dir: &Path) -> bool {
+    fn norm(p: &Path) -> Vec<String> {
+        let absolute = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+        absolute
+            .components()
+            .map(|c| {
+                let s = c.as_os_str().to_string_lossy().into_owned();
+                if cfg!(windows) { s.to_ascii_lowercase() } else { s }
+            })
+            .collect()
+    }
+    let (path, dir) = (norm(path), norm(dir));
+    path.len() >= dir.len() && path[..dir.len()] == dir[..]
+}
+
+/// Removes superseded Plinth-installed Live engine version folders under
+/// `<library>/components/live-engine/<version>/`.
+///
+/// Deliberately narrow:
+/// * only runs when a current pinned bundle is installed and verified healthy;
+/// * only removes a direct version folder whose name is not pinned by any current bundle and
+///   that carries a matching Plinth `live-engine` receipt (arbitrary folders, models and voices
+///   are never touched; the caller passes chosen/running engine folders in `protected`);
+/// * skips a folder containing or inside any `protected` path (a chosen or running engine folder);
+/// * best effort: removal failures are ignored, never block Live, and the removed paths are returned.
+pub fn cleanup_superseded_versions(lib: &Library, protected: &[PathBuf]) -> Vec<PathBuf> {
+    let specs = [&CUDA_HYBRID, &VULKAN_STANDALONE];
+    let current = current_bundle_versions();
+    if !specs.iter().any(|spec| healthy(&target_dir_for(lib, spec), spec).ok() == Some(true)) {
+        return Vec::new();
+    }
+    let components = lib.root().join("components");
+    let root = component_root(lib);
+    if is_real_dir(&components).ok() != Some(true) || is_real_dir(&root).ok() != Some(true) {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(&root) else { return Vec::new() };
+    let mut removed = Vec::new();
+    for entry in entries.flatten() {
+        let version_dir = entry.path();
+        let Ok(version) = entry.file_name().into_string() else { continue };
+        if current.contains(&version.as_str()) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&version_dir) else { continue };
+        if reparse::metadata_is_link(&version_dir, &meta) || !meta.is_dir() {
+            continue;
+        }
+        if !is_plinth_live_engine_install(&version_dir, &version) {
+            continue;
+        }
+        if protected.iter().any(|p| path_within(p, &version_dir) || path_within(&version_dir, p)) {
+            continue;
+        }
+        if fsretry::remove_dir_all(&version_dir).is_ok() {
+            removed.push(version_dir);
+        }
+    }
+    removed.sort();
+    removed
 }
 
 /// Options for the real downloader: configured GitHub mirrors, proxy and an optional injected
@@ -1013,6 +1120,7 @@ mod tests {
         assert_eq!(TAG, "v0.1.1");
         assert_eq!(VULKAN_VERSION, "0.1.2");
         assert_eq!(VULKAN_TAG, "v0.1.2");
+        assert_eq!(current_bundle_versions(), ["0.1.1", "0.1.2"]);
         assert!(ASSET_URL.ends_with(&format!("/{TAG}/{ASSET_NAME}")));
         assert_eq!(ASSET_SHA256.len(), 64);
         assert_eq!(SERVER_EXE_SHA256.len(), 64);
@@ -1041,18 +1149,21 @@ mod tests {
     #[test]
     fn support_keeps_cuda_for_covered_nvidia_and_sends_amd_intel_and_pre_turing_to_vulkan() {
         let windows = cfg!(all(windows, target_arch = "x86_64"));
-        // RTX 40 sm_89: tested CUDA hybrid, no warning.
-        let rtx4080 = hw(vec![gpu("NVIDIA GeForce RTX 4080 SUPER", GpuVendor::Nvidia, Some("8.9"))]);
-        let st = support(&rtx4080);
-        if windows {
-            assert_eq!(st, Support { supported: true, reason: None, warning: None, bundle: Some("cuda_hybrid"), kind: Some("hybrid") });
-        } else {
-            assert_eq!(st.reason, Some("unsupported_os"));
-            assert!(!st.supported);
-            assert_eq!(st.bundle, None);
+        // Tested CUDA hybrid cards: RTX 40 sm_89 and RTX 50 sm_120 (v0.1.1 passed on the RTX 5080
+        // laptop on 2027-01-01) get no warning.
+        for (name, cc) in [("NVIDIA GeForce RTX 4080 SUPER", "8.9"), ("NVIDIA GeForce RTX 5080", "12.0"), ("NVIDIA GeForce RTX 5070 Ti", "12.0")] {
+            let st = support(&hw(vec![gpu(name, GpuVendor::Nvidia, Some(cc))]));
+            if windows {
+                assert_eq!(st, Support { supported: true, reason: None, warning: None, bundle: Some("cuda_hybrid"), kind: Some("hybrid") }, "{name}");
+            } else {
+                assert_eq!(st.reason, Some("unsupported_os"), "{name}");
+                assert!(!st.supported, "{name}");
+                assert_eq!(st.bundle, None, "{name}");
+            }
         }
-        // Other Turing/Ampere/Blackwell cards: CUDA hybrid with the one-line untested_gpu warning (as PR #821).
-        for (name, cc) in [("NVIDIA GeForce RTX 3080", "8.6"), ("NVIDIA GeForce RTX 3090", "8.6"), ("NVIDIA GeForce RTX 5070 Ti", "12.0"), ("NVIDIA GeForce RTX 2080 Ti", "7.5")] {
+        // Turing RTX 20/16 and Ampere RTX 30 / A-series cards stay covered by the bundle but untested:
+        // CUDA hybrid with the one-line untested_gpu warning.
+        for (name, cc) in [("NVIDIA GeForce RTX 3080", "8.6"), ("NVIDIA GeForce RTX 3090", "8.6"), ("NVIDIA GeForce RTX 2080 Ti", "7.5"), ("NVIDIA GeForce GTX 1660", "7.5")] {
             let st = support(&hw(vec![gpu(name, GpuVendor::Nvidia, Some(cc))]));
             assert_eq!(st.supported, windows, "{name}");
             if windows {
@@ -1216,6 +1327,94 @@ mod tests {
         let err = check_free_space(t.path(), u64::MAX / 4, 1).unwrap_err().to_string();
         assert!(err.contains("not enough free disk space"), "{err}");
         assert!(err.contains("GB"), "{err}");
+    }
+
+    fn write_healthy_current_vulkan(lib: &Library) -> PathBuf {
+        let dir = target_dir_for(lib, &VULKAN_STANDALONE);
+        fs::create_dir_all(&dir).unwrap();
+        let exe = File::create(dir.join(SERVER_EXE)).unwrap();
+        exe.set_len(VULKAN_SERVER_EXE_SIZE).unwrap();
+        for rel in VULKAN_STANDALONE.required_files {
+            let p = dir.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, b"notice").unwrap();
+        }
+        let mut receipt = Receipt::expected(&VULKAN_STANDALONE);
+        receipt.installed_at = "2027-01-01T00:00:00Z".into();
+        fs::write(dir.join(RECEIPT), serde_json::to_vec_pretty(&receipt).unwrap()).unwrap();
+        assert!(healthy(&dir, &VULKAN_STANDALONE).unwrap(), "test fixture must be a verified current install");
+        dir
+    }
+
+    fn write_superseded_engine_folder(lib: &Library, version: &str, with_receipt: bool) -> PathBuf {
+        let platform = WINDOWS_X64_PLATFORM;
+        let dir = component_root(lib).join(version).join(platform);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(SERVER_EXE), b"old engine").unwrap();
+        if with_receipt {
+            let receipt = serde_json::json!({
+                "schema": 1, "component": COMPONENT_ID, "version": version, "tag": format!("v{version}"),
+                "platform": platform, "asset": { "name": "old.zip", "size": 10, "sha256": "00" },
+                "server_exe": SERVER_EXE, "server_size": 10, "server_sha256": "00",
+                "poly_exe": POLY_EXE, "poly_size": 10, "poly_sha256": "00",
+                "installed_at": "2026-12-31T00:00:00Z",
+            });
+            fs::write(dir.join(RECEIPT), serde_json::to_vec(&receipt).unwrap()).unwrap();
+        }
+        component_root(lib).join(version)
+    }
+
+    #[test]
+    fn cleanup_removes_nothing_without_a_verified_current_engine() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let old = write_superseded_engine_folder(&lib, "0.1.0", true);
+        let removed = cleanup_superseded_versions(&lib, &[]);
+        assert!(removed.is_empty(), "no current engine installed, nothing removed: {removed:?}");
+        assert!(old.is_dir(), "superseded folder stays until a current engine is verified");
+    }
+
+    #[test]
+    fn cleanup_removes_superseded_and_keeps_current_cuda_and_vulkan() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let old = write_superseded_engine_folder(&lib, "0.1.0", true);
+        let cuda = component_root(&lib).join(VERSION);
+        fs::create_dir_all(cuda.join(WINDOWS_X64_PLATFORM)).unwrap();
+        fs::write(cuda.join("keep.txt"), b"current CUDA").unwrap();
+        let vk = write_healthy_current_vulkan(&lib);
+        let removed = cleanup_superseded_versions(&lib, &[]);
+        assert_eq!(removed, vec![old.clone()]);
+        assert!(!old.exists(), "superseded v0.1.0 removed");
+        assert!(cuda.join("keep.txt").is_file(), "current CUDA version folder kept");
+        assert!(healthy(&vk, &VULKAN_STANDALONE).unwrap(), "current Vulkan version folder kept and still verified");
+        // A version-looking folder without a Plinth receipt is not ours and is left alone.
+        let stray = component_root(&lib).join("0.0.9").join(WINDOWS_X64_PLATFORM);
+        fs::create_dir_all(&stray).unwrap();
+        fs::write(stray.join("mine.txt"), b"user data").unwrap();
+        assert!(cleanup_superseded_versions(&lib, &[]).is_empty());
+        assert!(stray.join("mine.txt").is_file());
+    }
+
+    #[test]
+    fn cleanup_keeps_user_chosen_and_running_engine_folders() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let old = write_superseded_engine_folder(&lib, "0.1.0", true);
+        let vk = write_healthy_current_vulkan(&lib);
+        let chosen = old.join(WINDOWS_X64_PLATFORM);
+        let removed = cleanup_superseded_versions(&lib, &[chosen.clone()]);
+        assert!(removed.is_empty(), "a user-chosen engine folder inside a superseded version is kept");
+        assert!(chosen.is_dir());
+        let running = chosen.join(SERVER_EXE);
+        let removed = cleanup_superseded_versions(&lib, &[old.clone(), running]);
+        assert!(removed.is_empty(), "a running engine's folder is kept");
+        assert!(old.is_dir());
+        // Without protection the same superseded folder is removed, while the current one stays.
+        let removed = cleanup_superseded_versions(&lib, &[]);
+        assert_eq!(removed, vec![old.clone()]);
+        assert!(!old.exists());
+        assert!(vk.is_dir());
     }
 
     #[test]

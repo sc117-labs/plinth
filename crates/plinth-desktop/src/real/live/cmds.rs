@@ -377,6 +377,10 @@ pub async fn live_component_install(handle: AppHandle, app: A<'_>) -> R<Value> {
                 app.log(&handle, "info", "live", format!("Live engine {} installed at {}", st.pinned_version, st.dir.display()));
                 let component = engine::component_status(&app);
                 emit(&handle, "done", 1.0, "Live engine ready", None, Some(component));
+                let (clean_app, clean_handle) = (app.clone(), handle.clone());
+                tauri::async_runtime::spawn(async move {
+                    super::cleanup_superseded_engine_folders(&clean_app, Some(&clean_handle)).await;
+                });
             }
             Ok(Err(plinth_engines::Error::Cancelled)) => {
                 if let Some(r) = app.live.downloads.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&key2) {

@@ -499,6 +499,10 @@ pub fn run() {
                     let _ = engine::ensure_host(&st, &h, &root).await;
                 }
                 let _ = st.hardware().await; // warm the hardware probe so the first screen is instant
+                let (clean_app, clean_handle) = (st.clone(), h.clone());
+                tauri::async_runtime::spawn(async move {
+                    live::cleanup_superseded_engine_folders(&clean_app, Some(&clean_handle)).await;
+                });
                 lifecycle::after_start(st.clone(), h.clone()).await;
             });
             Ok(())

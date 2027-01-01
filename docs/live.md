@@ -11,8 +11,9 @@ no cloud service or API key. Chat composer dictation uses the same shared local 
   macOS build.
 - **One NVIDIA Turing or newer GPU (GPU0)** for the tested CUDA hybrid bundle (v0.1.1): it carries
   kernels for sm_75 (RTX 20 / GTX 16), sm_80/sm_86 (Ampere, RTX 30 / A-series), sm_89 (Ada, RTX 40)
-  and sm_120 (Blackwell, RTX 50). It was built and regression-tested here only on sm_89 (RTX 40);
-  every other listed card downloads and starts with one short "Not tested on this card"
+  and sm_120 (Blackwell, RTX 50). It was built and regression-tested on sm_89 (RTX 40) and sm_120
+  (RTX 50; the v0.1.1 bundle passed on an RTX 5080 laptop on 2027-01-01); RTX 20/16 (Turing) and
+  RTX 30 / A-series (Ampere) cards download and start with one short "Not tested on this card"
   (`untested_gpu`) warning. Other CUDA 13 targets not in this bundle (Hopper sm_90, Blackwell
   sm_100/110) would need their architectures added. The hybrid stack binds CUDA to GPU0 only
   (`CUDA_VISIBLE_DEVICES=0`) and reads its free memory with `nvidia-smi`; the pure llama.cpp path
@@ -67,12 +68,18 @@ download for a later resume, and check free disk space (with the downloader rese
 starting. The model tier is chosen from GPU VRAM when the person has not picked one (small cards:
 `Q3_K_M`, 16 GB: `Q4_K_S`, 24 GB+: `Q5_K_M`). Unsupported OS/hardware (anything other than Windows
 x64 or a real NVIDIA/AMD/Intel GPU) shows one short reason instead of a download; supported cards
-show one short warning instead of being refused: `untested_gpu` for NVIDIA Turing/Ampere/Blackwell
-cards other than the tested sm_89, and `vulkan_experimental` for AMD, Intel and pre-Turing NVIDIA
-cards. Both can still download and start. An integrated GPU (e.g. Radeon 610M) reports shared
-system RAM as VRAM: the Vulkan planner budgets it against free system RAM instead and shows the
-`igpu_ram_short` warning when the ~28 GiB the 35B MoE model needs is not available, without
-refusing the start.
+show one short warning instead of being refused: `untested_gpu` for NVIDIA Turing/Ampere cards
+(RTX 20/16 and RTX 30 / A-series; RTX 40 sm_89 and RTX 50 sm_120 are tested), and
+`vulkan_experimental` for AMD, Intel and pre-Turing NVIDIA cards. Both can still download and
+start. An integrated GPU (e.g. Radeon 610M) reports shared system RAM as VRAM: the Vulkan planner
+budgets it against free system RAM instead and shows the `igpu_ram_short` warning when the ~28 GiB
+the 35B MoE model needs is not available, without refusing the start.
+
+After a current pinned engine bundle is installed and verified, Plinth also removes superseded
+engine version folders that it installed under `<library>/components/live-engine/<version>/` (for
+example the old v0.1.0 folder left by 0.2.8). It runs at startup and after install, never removes
+the current v0.1.1/v0.1.2 folders, a user-chosen engine folder, models or voices, or a folder in
+use by a running engine; a removal failure is ignored and never blocks Live.
 
 During development a local build/model can still be used in either of two ways (the dev folder wins
 over the managed component/model):
@@ -266,5 +273,5 @@ no control characters).
   `live_e2e_real_engine_voice_asks_start_model_confirmation_then_starts`. They print per-unit
   `response.unit.metrics` wall-clock p50/p95 for measurement.
 
-Not verified in this pilot: real microphone / echo / camera hardware, real 16G consumer card
-(sm_120 build), release engine-component packaging, and LAN/remote access (out of scope).
+Not verified in this pilot: real microphone / echo / camera hardware, release engine-component
+packaging, and LAN/remote access (out of scope).
