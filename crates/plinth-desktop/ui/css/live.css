@@ -390,7 +390,7 @@ dialog.live-sheet { margin: 0 0 0 auto; height: 100vh; max-height: 100vh; width:
 .live-source-list li { display: flex; gap: var(--space-8); align-items: flex-start; min-width: 0; }
 .live-source-num { flex: none; font: var(--type-meta); color: var(--color-text-meta, inherit); }
 .live-source-body { display: grid; gap: var(--space-2); min-width: 0; }
-.live-source-link, .live-source-title { padding: 0; border: 0; background: none; color: inherit; font: var(--type-item); text-align: start; text-decoration: underline; cursor: pointer; overflow-wrap: anywhere; }
+.live-source-link, .live-source-title { padding: 0; border: 0; background: none; color: inherit; font: var(--type-body); text-align: start; text-decoration: underline; cursor: pointer; overflow-wrap: anywhere; }
 .live-source-link:hover { color: var(--color-accent, inherit); }
 .live-source-snippet, .live-source-url { margin: 0; overflow-wrap: anywhere; }
 

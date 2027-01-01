@@ -185,7 +185,7 @@ p.chat-cloud, .chat-cloud > summary { display: flex; align-items: center; gap: v
 .chat-mic.on { background: var(--color-action); border-color: var(--color-action); color: var(--color-on-action); }
 .chat-mic.on:hover { background: var(--color-action); color: var(--color-on-action); opacity: 0.9; }
 .chat-mic.is-busy .icon { animation: spin var(--motion-draw) linear infinite; }
-.chat-voice-row { display: flex; align-items: center; gap: var(--space-8); min-height: var(--layout-control-h-sm); padding: var(--space-6) var(--space-10); border: var(--layout-hairline) solid var(--color-outline); border-radius: var(--radius-day-box); background: var(--color-pebble); color: var(--color-text); font: var(--type-meta); }
+.chat-voice-row { display: flex; align-items: center; gap: var(--space-8); min-height: var(--layout-control-h-sm); padding: var(--space-8) var(--space-10); border: var(--layout-hairline) solid var(--color-outline); border-radius: var(--radius-day-box); background: var(--color-pebble); color: var(--color-text); font: var(--type-meta); }
 .chat-voice-row > .icon { flex: none; }
 .chat-voice-row > .grow { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .chat-voice-row > .btn { flex: none; }
