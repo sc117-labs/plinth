@@ -9,8 +9,7 @@
 .live-top { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--space-12); flex-wrap: wrap; flex: none; }
 .live-title { display: flex; align-items: center; gap: var(--space-4) var(--space-12); flex-wrap: wrap; min-width: 0; }
 .live-name { margin: 0; font: var(--type-section-head); color: var(--color-on-slab); }
-.live-model-line, .live-req-line { margin: 0; flex-basis: 100%; font: var(--type-meta); color: var(--color-on-slab-meta); }
-.live-req-line { color: var(--color-on-slab-faint); }
+.live-model-line { margin: 0; flex-basis: 100%; font: var(--type-meta); color: var(--color-on-slab-meta); }
 .live-top-actions { display: flex; gap: var(--space-8); }
 .live-top-btn { display: inline-flex; align-items: center; gap: var(--space-8); min-height: var(--layout-control-h-sm); padding: 0 var(--space-14); border-radius: var(--radius-full); border: var(--layout-hairline) solid var(--color-on-slab-hair); background: transparent; color: var(--color-on-slab); font: var(--type-meta); cursor: pointer; }
 .live-top-btn:hover { background: var(--color-on-slab-hover); }
@@ -289,7 +288,6 @@ dialog.live-sheet { margin: 0 0 0 auto; height: 100vh; max-height: 100vh; width:
   .live-dock { gap: var(--space-4); }
   .live-dock-btn { gap: var(--space-2); }
   .live-stage-actions { gap: var(--space-8); }
-  .live-room:has(:is(.live-confirm-card, .live-deploy-card, .live-agent-card, .live-agent-run)) .live-req-line { display: none; }
   .live-room:has(:is(.live-confirm-card, .live-deploy-card, .live-agent-card, .live-agent-run)) .live-top { row-gap: var(--space-4); }
   .live-room:has(:is(.live-confirm-card, .live-deploy-card)) .live-top { display: none; }
   .live-room:has(:is(.live-confirm-card, .live-deploy-card)) .live-agent-run { display: none; }

@@ -739,6 +739,8 @@ test('Live page fixes: simple settings, one-click model download, stages, histor
   for (const marker of ['live-engine-dir', 'live-model-dir', 'paramsInputs', 'live-stats', 'live.privacy_title']) assert.ok(advanced.includes(marker), marker);
   const visible = body.slice(0, body.indexOf('<div id="live-advanced-body"'));
   assert.doesNotMatch(visible, /live-engine-dir|live-model-dir|live-stats|PLINTH_LIVE/);
+  assert.doesNotMatch(screen, /live\.requirements|live-req-line/);
+  assert.doesNotMatch(css, /live-req-line/);
   // 1: choose-folder buttons and a one-click model download that survives a reload
   assert.match(settings, /data-action="live-pick-engine"/);
   assert.match(settings, /data-action="live-pick-model"/);
@@ -937,7 +939,7 @@ test('local user speech captions show partial text, then a final user transcript
   assert.match(rust, /plinth_asr::SpeechDetector/);
 });
 
-test('measured q8 context and tier hints: q8_0 KV, ceilings and small-card RAM hints', () => {
+test('measured q8 context and tier fields: q8_0 KV, ceilings and no static requirement hints', () => {
   const read = (f) => readFileSync(path.join(desktop, f), 'utf8');
   const engine = read('src/real/live/engine.rs');
   assert.match(engine, /CONTEXT_BYTES_PER_TOKEN: u64 = 10_714;/);
@@ -949,14 +951,11 @@ test('measured q8 context and tier hints: q8_0 KV, ceilings and small-card RAM h
   assert.match(engine, /min_vram_gb: 12, recommended_vram_gb: 24/);
   assert.match(read('src/real/live/hybrid.rs'), /"--kv"\.into\(\), "q8_0"\.into\(\)/);
   const settings = read('ui/js/live/settings.js');
-  assert.match(settings, /live\.tier_vram_hint/);
-  assert.match(settings, /live\.tier_ram_hint/);
-  assert.match(settings, /small_card_ram_gb/);
-  for (const key of ['live.tier_vram_hint', 'live.tier_ram_hint', 'live.tier_may_not_fit']) assert.ok(zh[key] && en[key], key);
-  assert.match(en['live.tier_vram_hint'], /\{min\}.*\{recommended\}/);
-  assert.match(zh['live.tier_vram_hint'], /\{min\}.*\{recommended\}/);
-  assert.match(en['live.tier_ram_hint'], /16|\{ram\}/);
-  assert.match(zh['live.tier_ram_hint'], /\{ram\}/);
+  assert.doesNotMatch(settings, /live\.tier_vram_hint|live\.tier_ram_hint|live-tier-hint/);
+  assert.doesNotMatch(settings, /recommended_vram_gb|small_card_ram_gb/);
+  assert.match(settings, /live\.tier_may_not_fit/);
+  for (const key of ['live.tier_vram_hint', 'live.tier_ram_hint', 'live.requirements']) assert.ok(!(key in zh) && !(key in en), key);
+  assert.ok(zh['live.tier_may_not_fit'] && en['live.tier_may_not_fit']);
 });
 
 test('typing mode: call without a microphone, keep camera, typed turns enter the record and measure first audio', async () => {

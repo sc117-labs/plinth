@@ -1475,7 +1475,7 @@ fn component_status_reports_the_pinned_release_and_hides_unsupported_hardware() 
     if cfg!(all(windows, target_arch = "x86_64")) {
         assert_eq!(st["supported"], true);
         assert_eq!(st["reason"], Value::Null);
-        assert_eq!(st["warning"], Value::Null, "sm_89 is the tested card");
+        assert_eq!(st["warning"], Value::Null, "sm_89 is a tested card");
         assert_eq!(st["state"], "not_installed");
         assert_eq!(st["installed"], false);
         assert_eq!(st["kind"], "hybrid");
@@ -1484,7 +1484,22 @@ fn component_status_reports_the_pinned_release_and_hides_unsupported_hardware() 
         assert_eq!(st["asset"]["name"], "plinth-live-engine-windows-x64-cuda13.4-sm75-sm80-sm86-sm89-sm120.zip");
         assert!(st["asset"]["url"].as_str().unwrap().contains("/releases/download/v0.1.1/"));
     }
-    // Ampere/RTX 30 is covered by the bundle but was not tested here: it downloads with one short warning.
+    // RTX 50 / sm_120 is tested too (sm_120 was tested on an RTX 5080 Laptop on 2027-01-01): no warning.
+    let tested_50 = Arc::new(App::for_test(&d.path().join("profile-tested-50")));
+    let mut rtx5080 = super::gpu("RTX 5080", 16_000, "GPU-tested-50");
+    rtx5080.compute_capability = Some("12.0".into());
+    *tested_50.hw.lock().unwrap() = Some(Arc::new(super::hw(vec![rtx5080])));
+    tested_50.settings.lock().unwrap().active_library = Some(d.path().join("library-tested-50"));
+    let st = component_status(&tested_50);
+    assert_eq!(st["supported"], cfg!(all(windows, target_arch = "x86_64")));
+    if cfg!(all(windows, target_arch = "x86_64")) {
+        assert_eq!(st["warning"], Value::Null, "sm_120 / RTX 50 is tested too");
+        assert_eq!(st["state"], "not_installed");
+        assert_eq!(st["download_bytes"], 784_531_297u64);
+        assert_eq!(st["kind"], "hybrid");
+    }
+    // RTX 20/16 (Turing) and RTX 30 (Ampere) are covered by the bundle but were not tested here:
+    // they download with one short warning.
     let untested = Arc::new(App::for_test(&d.path().join("profile-untested")));
     let mut untested_gpu = super::gpu("RTX 3090", 20_000, "GPU-untested");
     untested_gpu.compute_capability = Some("8.6".into());
@@ -1520,6 +1535,92 @@ fn component_status_reports_the_pinned_release_and_hides_unsupported_hardware() 
         assert_eq!(st["reason"], "unsupported_os");
         assert_eq!(st["download_bytes"], 0);
     }
+}
+
+fn write_superseded_live_engine(library: &Path, version: &str) -> PathBuf {
+    let dir = library.join("components/live-engine").join(version).join("windows-x64");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("llama-omni-server.exe"), b"old engine").unwrap();
+    let receipt = json!({
+        "component": plinth_engines::live_engine::COMPONENT_ID,
+        "version": version,
+        "tag": format!("v{version}"),
+        "platform": plinth_engines::live_engine::WINDOWS_X64_PLATFORM,
+    });
+    std::fs::write(dir.join("component.json"), serde_json::to_vec(&receipt).unwrap()).unwrap();
+    dir.parent().unwrap().to_path_buf()
+}
+
+fn write_verified_current_vulkan(library: &Path) -> PathBuf {
+    use plinth_engines::live_engine as le;
+    let dir = library.join("components/live-engine").join(le::VULKAN_VERSION).join("windows-x64-vulkan");
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = std::fs::File::create(dir.join(le::SERVER_EXE)).unwrap();
+    exe.set_len(le::VULKAN_SERVER_EXE_SIZE).unwrap();
+    for rel in le::VULKAN_STANDALONE.required_files {
+        let p = dir.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, b"notice").unwrap();
+    }
+    let receipt = json!({
+        "schema": 2,
+        "component": le::COMPONENT_ID,
+        "version": le::VULKAN_VERSION,
+        "tag": le::VULKAN_TAG,
+        "platform": le::WINDOWS_X64_PLATFORM,
+        "bundle": le::VULKAN_BUNDLE_ID,
+        "asset": { "name": le::VULKAN_ASSET_NAME, "size": le::VULKAN_ASSET_SIZE, "sha256": le::VULKAN_ASSET_SHA256 },
+        "server_exe": le::SERVER_EXE,
+        "server_size": le::VULKAN_SERVER_EXE_SIZE,
+        "server_sha256": le::VULKAN_SERVER_EXE_SHA256,
+        "poly_exe": null,
+        "poly_size": null,
+        "poly_sha256": null,
+        "installed_at": "2027-01-01T00:00:00Z",
+    });
+    std::fs::write(dir.join(le::RECEIPT), serde_json::to_vec(&receipt).unwrap()).unwrap();
+    dir
+}
+
+#[tokio::test]
+async fn superseded_live_engine_cleanup_removes_old_and_keeps_user_chosen() {
+    let d = tempfile::tempdir().unwrap();
+    let library = d.path().join("library");
+    let old = write_superseded_live_engine(&library, "0.1.0");
+    let current = write_verified_current_vulkan(&library);
+    let app = Arc::new(App::for_test(&d.path().join("profile-cleanup")));
+    app.settings.lock().unwrap().active_library = Some(library.clone());
+    // A user-chosen engine folder pointing inside the old version folder must never be removed.
+    app.ui.lock().unwrap()["live_engine_dir"] = json!(old.display().to_string());
+    super::super::cleanup_superseded_engine_folders(&app, None).await;
+    assert!(current.is_dir(), "current engine kept");
+    assert!(old.is_dir(), "user-chosen folder kept");
+    // With no user override and a verified current engine, the superseded folder is removed.
+    app.ui.lock().unwrap().as_object_mut().unwrap().remove("live_engine_dir");
+    super::super::cleanup_superseded_engine_folders(&app, None).await;
+    assert!(!old.exists(), "superseded engine folder removed after current engine is verified");
+    assert!(current.is_dir(), "current engine kept");
+}
+
+#[tokio::test]
+async fn superseded_live_engine_cleanup_waits_for_path_gate_and_protects_new_choice() {
+    let d = tempfile::tempdir().unwrap();
+    let library = d.path().join("library");
+    let old = write_superseded_live_engine(&library, "0.1.0");
+    let current = write_verified_current_vulkan(&library);
+    let app = Arc::new(App::for_test(&d.path().join("profile-gate")));
+    app.settings.lock().unwrap().active_library = Some(library.clone());
+    // Hold the same gate `live_set_paths` and cleanup share; cleanup must wait before snapshot/removal.
+    let gate = app.live.path_gate.lock().await;
+    let cleaner = app.clone();
+    let task = tokio::spawn(async move { super::super::cleanup_superseded_engine_folders(&cleaner, None).await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(old.is_dir(), "cleanup waits for the path gate");
+    super::super::set_paths(&app, Some(&old.display().to_string()), None);
+    drop(gate);
+    task.await.unwrap();
+    assert!(old.is_dir(), "newly chosen superseded folder is protected after cleanup resumes");
+    assert!(current.is_dir(), "current engine kept");
 }
 
 #[test]

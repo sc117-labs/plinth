@@ -377,6 +377,10 @@ pub async fn live_component_install(handle: AppHandle, app: A<'_>) -> R<Value> {
                 app.log(&handle, "info", "live", format!("Live engine {} installed at {}", st.pinned_version, st.dir.display()));
                 let component = engine::component_status(&app);
                 emit(&handle, "done", 1.0, "Live engine ready", None, Some(component));
+                let (clean_app, clean_handle) = (app.clone(), handle.clone());
+                tauri::async_runtime::spawn(async move {
+                    super::cleanup_superseded_engine_folders(&clean_app, Some(&clean_handle)).await;
+                });
             }
             Ok(Err(plinth_engines::Error::Cancelled)) => {
                 if let Some(r) = app.live.downloads.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&key2) {
@@ -584,6 +588,9 @@ pub struct LivePathsReq {
 
 #[tauri::command]
 pub async fn live_set_paths(handle: AppHandle, app: A<'_>, req: LivePathsReq) -> R<Value> {
+    // Same gate as superseded-engine cleanup, so a newly chosen folder cannot be deleted by a
+    // cleanup that snapshotted the old choice.
+    let _paths = app.inner().live.path_gate.lock().await;
     super::set_paths(app.inner(), req.engine_dir.as_deref(), req.model_dir.as_deref());
     let _ = handle;
     Ok(super::status(app.inner()).await)

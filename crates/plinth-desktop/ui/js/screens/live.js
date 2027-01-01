@@ -138,7 +138,6 @@ function drawShell(root, status) {
           <button type="button" class="live-top-btn" data-action="live-open-log" aria-haspopup="dialog">${ico('chat', true)}<span>${esc(t('live.open_log'))}</span></button>
           <button type="button" class="live-top-btn" data-action="live-open-settings" aria-haspopup="dialog">${ico('settings', true)}<span>${esc(t('live.open_settings'))}</span></button>
         </div>
-        <p class="live-req-line">${esc(t('live.requirements'))}</p>
       </header>
       <div id="live-notice" class="live-notice" role="status" hidden></div>
       <div class="live-center">

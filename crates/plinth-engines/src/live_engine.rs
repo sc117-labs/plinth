@@ -17,6 +17,7 @@
 //! file. The archive is kept while an install is cancelled or fails so the next attempt resumes.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -190,7 +191,7 @@ pub struct Support {
     /// One short machine-readable reason: `unsupported_os` or `unsupported_gpu`.
     pub reason: Option<&'static str>,
     /// One short warning when the card can run a bundle but was not tested on it here
-    /// (`untested_gpu` for non-sm_89 CUDA cards, `vulkan_experimental` for Vulkan).
+    /// (`untested_gpu` for untested CUDA cards, `vulkan_experimental` for Vulkan).
     pub warning: Option<&'static str>,
     /// Chosen bundle id (`cuda_hybrid` or `vulkan_standalone`), None when unsupported.
     pub bundle: Option<&'static str>,
@@ -225,9 +226,10 @@ fn looks_pre_turing(name: &str) -> bool {
 }
 
 /// A card's vendor and architecture choose its bundle. Windows x64 + an NVIDIA card on GPU0
-/// whose compute capability the CUDA bundle covers keeps the hybrid CUDA bundle: sm_89 (RTX 40)
-/// has no warning, every other covered card gets the one-line `untested_gpu` warning (Turing
-/// through Blackwell, multi-arch v0.1.1). AMD, Intel, pre-Turing NVIDIA (Pascal/Volta/Maxwell,
+/// whose compute capability the CUDA bundle covers keeps the hybrid CUDA bundle: the tested
+/// cards sm_89 (RTX 40) and sm_120 (RTX 50) have no warning, every other covered card gets the
+/// one-line `untested_gpu` warning (Turing RTX 20/16 and Ampere RTX 30 / A-series, multi-arch
+/// v0.1.1). AMD, Intel, pre-Turing NVIDIA (Pascal/Volta/Maxwell,
 /// which CUDA 13 cannot target) and any other real NVIDIA card get the vendor-neutral Vulkan
 /// standalone bundle with the one-line `vulkan_experimental` warning instead of a refusal; the
 /// chosen card is the best discrete card (integrated is a fallback). No real GPU, unknown vendor
@@ -241,7 +243,7 @@ pub fn support(hw: &HardwareProfile) -> Support {
     let Some(gpu) = primary else { return unsupported("unsupported_gpu") };
     if gpu.vendor == GpuVendor::Nvidia {
         let cuda: Option<Option<&'static str>> = match parse_cc(gpu.compute_capability.as_deref()) {
-            Some(cc) if runs_bundled_kernels(cc) => Some(if cc == (8, 9) { None } else { Some("untested_gpu") }),
+            Some(cc) if runs_bundled_kernels(cc) => Some(if cc == (8, 9) || cc == (12, 0) { None } else { Some("untested_gpu") }),
             Some(_) => None, // pre-Turing CUDA (Pascal/Volta/Maxwell): Vulkan experimental
             None if looks_pre_turing(&gpu.name) => None,
             // Unknown compute capability and not clearly older: let CUDA try with the warning, as before.
@@ -600,6 +602,327 @@ pub fn installed_dir(lib: &Library) -> Option<PathBuf> {
 /// Where the pinned engine executable lives, without reading/hashing the component.
 pub fn installed_server_exe(lib: &Library) -> Option<PathBuf> {
     installed_dir(lib).map(|d| d.join(SERVER_EXE))
+}
+
+/// The version folder names of every engine bundle Plinth currently pins (CUDA hybrid and
+/// experimental Vulkan). Any other version folder under `components/live-engine` is superseded.
+pub fn current_bundle_versions() -> [&'static str; 2] {
+    [CUDA_HYBRID.version, VULKAN_STANDALONE.version]
+}
+
+/// Files the v0.1.0 archive carries after extraction strips its top-level `engine/` folder.
+/// Used only to remove a superseded v0.1.0 install when its receipt does not list its files.
+const V0_1_0_ARCHIVE_FILES: &[&str] = &[
+    "LICENSE-PolyStrata.txt",
+    "LICENSE-llama.cpp-omni.txt",
+    "THIRD_PARTY_NOTICES.md",
+    "cublas64_13.dll",
+    "cublasLt64_13.dll",
+    "cudart64_13.dll",
+    "default_ref_audio.wav",
+    "ggml-base.dll",
+    "ggml-cpu.dll",
+    "ggml-cuda.dll",
+    "ggml.dll",
+    "libcrypto-4-x64.dll",
+    "libssl-4-x64.dll",
+    "licenses/Plinth-Live-Engine-LICENSE.txt",
+    "licenses/Plinth-Live-Engine-NOTICE.txt",
+    "licenses/PolyStrata/LICENSE",
+    "licenses/PolyStrata/engine/third_party/ggml/LICENSE",
+    "licenses/PolyStrata/engine/third_party/gufo/NOTICE.md",
+    "licenses/PolyStrata/engine/third_party/libstrix/NOTICE.md",
+    "licenses/PolyStrata/engine/third_party/sfnx/LICENSE",
+    "licenses/PolyStrata/engine/third_party/sfnx/NOTICE.md",
+    "licenses/PolyStrata/engine/third_party/stb/LICENSE",
+    "licenses/PolyStrata/engine/third_party/strata-ggml/LICENSE",
+    "licenses/PolyStrata/engine/third_party/strata-gguf-py/LICENSE",
+    "licenses/PolyStrata/engine/third_party/strata-gguf-py/converter/LICENSE",
+    "licenses/PolyStrata/engine/third_party/strata-llama/LICENSE",
+    "licenses/PolyStrata/engine/third_party/strata-llama/licenses/LICENSE-jsonhpp",
+    "licenses/PolyStrata/engine/third_party/strata-llama/vendor/hash/rotate-bits/LICENSE.md",
+    "licenses/PolyStrata/engine/third_party/strata-llama/vendor/hash/sha256/LICENSE",
+    "licenses/PolyStrata/engine/third_party/strata-llama/vendor/hash/xxhash/LICENSE",
+    "licenses/PolyStrata/engine/third_party/xgrammar/3rdparty/dlpack/LICENSE",
+    "licenses/PolyStrata/engine/third_party/xgrammar/LICENSE",
+    "licenses/PolyStrata/engine/third_party/xgrammar/NOTICE",
+    "licenses/PolyStrata/engine/third_party/zstd-dec/LICENSE",
+    "licenses/llama.cpp-omni/LICENSE",
+    "licenses/llama.cpp-omni/gguf-py/LICENSE",
+    "licenses/llama.cpp-omni/licenses/LICENSE-curl",
+    "licenses/llama.cpp-omni/licenses/LICENSE-httplib",
+    "licenses/llama.cpp-omni/licenses/LICENSE-jsonhpp",
+    "licenses/llama.cpp-omni/licenses/LICENSE-linenoise",
+    "licenses/llama.cpp-omni/vendor/cpp-httplib/LICENSE",
+    "licenses/runtime/MICROSOFT-VC-RUNTIME.md",
+    "licenses/runtime/Microsoft-Redist.txt",
+    "licenses/runtime/NVIDIA-CUDA-EULA.txt",
+    "licenses/runtime/OpenSSL-ACKNOWLEDGEMENTS.txt",
+    "licenses/runtime/OpenSSL-AUTHORS.txt",
+    "licenses/runtime/OpenSSL-LICENSE.txt",
+    "llama-common.dll",
+    "llama-omni-server.exe",
+    "llama.dll",
+    "msvcp140.dll",
+    "omni.dll",
+    "strata-poly.exe",
+    "vcruntime140.dll",
+    "vcruntime140_1.dll",
+];
+
+#[derive(Deserialize)]
+struct InstalledReceipt {
+    component: String,
+    version: String,
+    tag: String,
+    platform: String,
+    /// Optional list of installer-written paths relative to the platform folder. Older receipts
+    /// (including v0.1.0) have no list and fall back to [`V0_1_0_ARCHIVE_FILES`] for v0.1.0 only.
+    #[serde(default, alias = "installed_files", alias = "file_list")]
+    files: Vec<String>,
+}
+
+struct SupersededInstall {
+    platform_dir: PathBuf,
+    files: Vec<String>,
+}
+
+/// Returns the installer-written file lists for matching platform folders under `version_dir`, or
+/// None when there is no matching Plinth receipt or ownership cannot be determined safely.
+fn superseded_install_files(version_dir: &Path, version: &str) -> Option<Vec<SupersededInstall>> {
+    let entries = fs::read_dir(version_dir).ok()?;
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let platform_dir = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&platform_dir) else { continue };
+        if reparse::metadata_is_link(&platform_dir, &meta) || !meta.is_dir() {
+            continue;
+        }
+        let Some(platform_name) = platform_dir.file_name().and_then(|n| n.to_str()) else { continue };
+        let receipt_path = platform_dir.join(RECEIPT);
+        let Ok(meta) = fs::symlink_metadata(&receipt_path) else { continue };
+        if reparse::metadata_is_link(&receipt_path, &meta) || !meta.is_file() {
+            continue;
+        }
+        let Ok(bytes) = fs::read(&receipt_path) else { continue };
+        let Ok(receipt) = serde_json::from_slice::<InstalledReceipt>(&bytes) else { continue };
+        if receipt.component != COMPONENT_ID
+            || receipt.version != version
+            || receipt.tag != format!("v{version}")
+            || !(receipt.platform == platform_name || receipt.platform == WINDOWS_X64_PLATFORM)
+        {
+            continue;
+        }
+        let files = if !receipt.files.is_empty() {
+            receipt.files
+        } else if version == "0.1.0" {
+            V0_1_0_ARCHIVE_FILES.iter().map(|s| (*s).to_string()).collect()
+        } else {
+            // No ownership list for this old version: leave it untouched rather than delete
+            // files that may include user data.
+            continue;
+        };
+        found.push(SupersededInstall { platform_dir, files });
+    }
+    (!found.is_empty()).then_some(found)
+}
+
+/// Convert a receipt/archive relative path to a plain relative path; refuse `..`, roots, prefixes
+/// and any other component that could escape the platform folder.
+fn safe_installer_rel(rel: &str) -> Option<PathBuf> {
+    let path = Path::new(rel);
+    if path.is_absolute() {
+        return None;
+    }
+    let mut clean = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            std::path::Component::Normal(part) => clean.push(part),
+            _ => return None,
+        }
+    }
+    (!clean.as_os_str().is_empty()).then_some(clean)
+}
+
+/// Join a validated relative path without traversing any link or junction inside the installed
+/// folder, so an installer-listed path can never point outside the version folder.
+fn installer_file_path(platform_dir: &Path, rel: &Path) -> Option<PathBuf> {
+    let comps: Vec<_> = rel.components().collect();
+    let mut cur = platform_dir.to_path_buf();
+    for (i, comp) in comps.iter().enumerate() {
+        let std::path::Component::Normal(part) = comp else { return None };
+        cur.push(part);
+        if i + 1 < comps.len() {
+            let meta = fs::symlink_metadata(&cur).ok()?;
+            if reparse::metadata_is_link(&cur, &meta) || !meta.is_dir() {
+                return None;
+            }
+        }
+    }
+    Some(cur)
+}
+
+/// Remove empty directories bottom-up inside `dir`; true only when `dir` itself was removed.
+fn prune_empty_dirs(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else { return false };
+    let mut empty = true;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else { empty = false; continue };
+        if reparse::metadata_is_link(&path, &meta) || !meta.is_dir() || !prune_empty_dirs(&path) {
+            empty = false;
+        }
+    }
+    empty && fs::remove_dir(dir).is_ok()
+}
+
+/// Removes only installer-written files of one superseded install, then prunes directories left
+/// empty. User files are never touched and keep their directories. Returns true when every
+/// installer file (including the receipt) was removed.
+fn clean_superseded_install(version_dir: &Path, install: &SupersededInstall) -> bool {
+    let mut rels: Vec<PathBuf> = Vec::new();
+    for rel in &install.files {
+        let Some(clean) = safe_installer_rel(rel) else { continue };
+        if clean != Path::new(RECEIPT) && !rels.contains(&clean) {
+            rels.push(clean);
+        }
+    }
+    rels.sort();
+    let mut failed = false;
+    for rel in rels {
+        let Some(path) = installer_file_path(&install.platform_dir, &rel) else { continue };
+        let Ok(meta) = fs::symlink_metadata(&path) else { continue };
+        if reparse::metadata_is_link(&path, &meta) || !meta.is_file() {
+            continue;
+        }
+        if fs::remove_file(&path).is_err() {
+            failed = true;
+        }
+    }
+    // Remove the receipt last; if an earlier file could not be removed keep it so the next run can
+    // retry instead of losing the ownership record.
+    if !failed {
+        let receipt_path = install.platform_dir.join(RECEIPT);
+        if let Ok(meta) = fs::symlink_metadata(&receipt_path) {
+            if !reparse::metadata_is_link(&receipt_path, &meta) && meta.is_file() {
+                failed = fs::remove_file(&receipt_path).is_err();
+            }
+        }
+    }
+    prune_empty_dirs(version_dir);
+    !failed
+}
+
+/// Resolve symlinks/junctions in `path` without requiring the leaf to exist: canonicalize the
+/// longest existing ancestor and re-append the remaining components. `None` means the path exists
+/// but could not be resolved safely (or has no resolvable ancestor); callers then refuse to delete.
+fn resolve_path_aliases(path: &Path) -> Option<PathBuf> {
+    if let Ok(resolved) = fs::canonicalize(path) {
+        return Some(resolved);
+    }
+    if fs::symlink_metadata(path).is_ok() {
+        return None;
+    }
+    let absolute = std::path::absolute(path).ok()?;
+    let mut tail: Vec<OsString> = Vec::new();
+    let mut cur = absolute.as_path();
+    loop {
+        if let Ok(resolved) = fs::canonicalize(cur) {
+            let mut out = resolved;
+            for name in tail.iter().rev() {
+                out.push(name);
+            }
+            return Some(out);
+        }
+        let parent = cur.parent()?;
+        let name = cur.file_name()?.to_os_string();
+        tail.push(name);
+        cur = parent;
+    }
+}
+
+fn path_components(path: &Path) -> Vec<String> {
+    path.components()
+        .map(|c| {
+            let s = c.as_os_str().to_string_lossy().into_owned();
+            if cfg!(windows) { s.to_ascii_lowercase() } else { s }
+        })
+        .collect()
+}
+
+fn components_within(path: &[String], dir: &[String]) -> bool {
+    path.len() >= dir.len() && path[..dir.len()] == dir[..]
+}
+
+/// True when any protected path equals, contains or lies inside `version_dir`, comparing both
+/// resolved filesystem paths (junctions/symlinks) and path spellings. If a path cannot be resolved
+/// safely, returns true so the folder is not deleted.
+fn is_protected_folder(version_dir: &Path, protected: &[PathBuf]) -> bool {
+    let Some(version_real) = resolve_path_aliases(version_dir) else { return true };
+    let version_real = path_components(&version_real);
+    let version_abs = path_components(&std::path::absolute(version_dir).unwrap_or_else(|_| version_dir.to_path_buf()));
+    for p in protected {
+        let Some(p_real) = resolve_path_aliases(p) else { return true };
+        let p_real = path_components(&p_real);
+        let p_abs = path_components(&std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()));
+        for (a, b) in [(&p_real, &version_real), (&p_abs, &version_abs), (&p_real, &version_abs), (&p_abs, &version_real)] {
+            if components_within(a, b) || components_within(b, a) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Removes installer-written files of superseded Plinth Live engine versions under
+/// `<library>/components/live-engine/<version>/`, then removes directories left empty.
+///
+/// Deliberately narrow:
+/// * only runs when a current pinned bundle is installed and verified healthy;
+/// * only acts on a direct version folder whose name is not pinned by any current bundle and
+///   that carries a matching Plinth `live-engine` receipt; only files the installer wrote (the
+///   receipt's own list when present, otherwise the known v0.1.0 archive list) are deleted;
+///   any extra user file stays with its folder, and models/voices/arbitrary folders are never
+///   touched;
+/// * skips a folder containing or inside any `protected` path (a chosen or running engine folder);
+/// * best effort: removal failures are ignored and never block Live; returns version folders
+///   that were completely removed.
+pub fn cleanup_superseded_versions(lib: &Library, protected: &[PathBuf]) -> Vec<PathBuf> {
+    let specs = [&CUDA_HYBRID, &VULKAN_STANDALONE];
+    let current = current_bundle_versions();
+    if !specs.iter().any(|spec| healthy(&target_dir_for(lib, spec), spec).ok() == Some(true)) {
+        return Vec::new();
+    }
+    let components = lib.root().join("components");
+    let root = component_root(lib);
+    if is_real_dir(&components).ok() != Some(true) || is_real_dir(&root).ok() != Some(true) {
+        return Vec::new();
+    }
+    let Ok(entries) = fs::read_dir(&root) else { return Vec::new() };
+    let mut removed = Vec::new();
+    for entry in entries.flatten() {
+        let version_dir = entry.path();
+        let Ok(version) = entry.file_name().into_string() else { continue };
+        if current.contains(&version.as_str()) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&version_dir) else { continue };
+        if reparse::metadata_is_link(&version_dir, &meta) || !meta.is_dir() {
+            continue;
+        }
+        let Some(installs) = superseded_install_files(&version_dir, &version) else { continue };
+        if is_protected_folder(&version_dir, protected) {
+            continue;
+        }
+        for install in &installs {
+            clean_superseded_install(&version_dir, install);
+        }
+        if !version_dir.exists() {
+            removed.push(version_dir);
+        }
+    }
+    removed.sort();
+    removed
 }
 
 /// Options for the real downloader: configured GitHub mirrors, proxy and an optional injected
@@ -1013,6 +1336,7 @@ mod tests {
         assert_eq!(TAG, "v0.1.1");
         assert_eq!(VULKAN_VERSION, "0.1.2");
         assert_eq!(VULKAN_TAG, "v0.1.2");
+        assert_eq!(current_bundle_versions(), ["0.1.1", "0.1.2"]);
         assert!(ASSET_URL.ends_with(&format!("/{TAG}/{ASSET_NAME}")));
         assert_eq!(ASSET_SHA256.len(), 64);
         assert_eq!(SERVER_EXE_SHA256.len(), 64);
@@ -1041,18 +1365,21 @@ mod tests {
     #[test]
     fn support_keeps_cuda_for_covered_nvidia_and_sends_amd_intel_and_pre_turing_to_vulkan() {
         let windows = cfg!(all(windows, target_arch = "x86_64"));
-        // RTX 40 sm_89: tested CUDA hybrid, no warning.
-        let rtx4080 = hw(vec![gpu("NVIDIA GeForce RTX 4080 SUPER", GpuVendor::Nvidia, Some("8.9"))]);
-        let st = support(&rtx4080);
-        if windows {
-            assert_eq!(st, Support { supported: true, reason: None, warning: None, bundle: Some("cuda_hybrid"), kind: Some("hybrid") });
-        } else {
-            assert_eq!(st.reason, Some("unsupported_os"));
-            assert!(!st.supported);
-            assert_eq!(st.bundle, None);
+        // Tested CUDA hybrid cards: RTX 40 sm_89 and RTX 50 sm_120 (tested on an RTX 5080 Laptop
+        // on 2027-01-01) get no warning.
+        for (name, cc) in [("NVIDIA GeForce RTX 4080 SUPER", "8.9"), ("NVIDIA GeForce RTX 5080", "12.0"), ("NVIDIA GeForce RTX 5070 Ti", "12.0")] {
+            let st = support(&hw(vec![gpu(name, GpuVendor::Nvidia, Some(cc))]));
+            if windows {
+                assert_eq!(st, Support { supported: true, reason: None, warning: None, bundle: Some("cuda_hybrid"), kind: Some("hybrid") }, "{name}");
+            } else {
+                assert_eq!(st.reason, Some("unsupported_os"), "{name}");
+                assert!(!st.supported, "{name}");
+                assert_eq!(st.bundle, None, "{name}");
+            }
         }
-        // Other Turing/Ampere/Blackwell cards: CUDA hybrid with the one-line untested_gpu warning (as PR #821).
-        for (name, cc) in [("NVIDIA GeForce RTX 3080", "8.6"), ("NVIDIA GeForce RTX 3090", "8.6"), ("NVIDIA GeForce RTX 5070 Ti", "12.0"), ("NVIDIA GeForce RTX 2080 Ti", "7.5")] {
+        // Turing RTX 20/16 and Ampere RTX 30 / A-series cards stay covered by the bundle but untested:
+        // CUDA hybrid with the one-line untested_gpu warning.
+        for (name, cc) in [("NVIDIA GeForce RTX 3080", "8.6"), ("NVIDIA GeForce RTX 3090", "8.6"), ("NVIDIA GeForce RTX 2080 Ti", "7.5"), ("NVIDIA GeForce GTX 1660", "7.5")] {
             let st = support(&hw(vec![gpu(name, GpuVendor::Nvidia, Some(cc))]));
             assert_eq!(st.supported, windows, "{name}");
             if windows {
@@ -1216,6 +1543,188 @@ mod tests {
         let err = check_free_space(t.path(), u64::MAX / 4, 1).unwrap_err().to_string();
         assert!(err.contains("not enough free disk space"), "{err}");
         assert!(err.contains("GB"), "{err}");
+    }
+
+    fn write_healthy_current_vulkan(lib: &Library) -> PathBuf {
+        let dir = target_dir_for(lib, &VULKAN_STANDALONE);
+        fs::create_dir_all(&dir).unwrap();
+        let exe = File::create(dir.join(SERVER_EXE)).unwrap();
+        exe.set_len(VULKAN_SERVER_EXE_SIZE).unwrap();
+        for rel in VULKAN_STANDALONE.required_files {
+            let p = dir.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, b"notice").unwrap();
+        }
+        let mut receipt = Receipt::expected(&VULKAN_STANDALONE);
+        receipt.installed_at = "2027-01-01T00:00:00Z".into();
+        fs::write(dir.join(RECEIPT), serde_json::to_vec_pretty(&receipt).unwrap()).unwrap();
+        assert!(healthy(&dir, &VULKAN_STANDALONE).unwrap(), "test fixture must be a verified current install");
+        dir
+    }
+
+    fn write_superseded_engine_folder(lib: &Library, version: &str, with_receipt: bool) -> PathBuf {
+        let platform = WINDOWS_X64_PLATFORM;
+        let dir = component_root(lib).join(version).join(platform);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(SERVER_EXE), b"old engine").unwrap();
+        if with_receipt {
+            let receipt = serde_json::json!({
+                "schema": 1, "component": COMPONENT_ID, "version": version, "tag": format!("v{version}"),
+                "platform": platform, "asset": { "name": "old.zip", "size": 10, "sha256": "00" },
+                "server_exe": SERVER_EXE, "server_size": 10, "server_sha256": "00",
+                "poly_exe": POLY_EXE, "poly_size": 10, "poly_sha256": "00",
+                "installed_at": "2026-12-31T00:00:00Z",
+            });
+            fs::write(dir.join(RECEIPT), serde_json::to_vec(&receipt).unwrap()).unwrap();
+        }
+        component_root(lib).join(version)
+    }
+
+    #[test]
+    fn cleanup_removes_nothing_without_a_verified_current_engine() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let old = write_superseded_engine_folder(&lib, "0.1.0", true);
+        let removed = cleanup_superseded_versions(&lib, &[]);
+        assert!(removed.is_empty(), "no current engine installed, nothing removed: {removed:?}");
+        assert!(old.is_dir(), "superseded folder stays until a current engine is verified");
+    }
+
+    #[test]
+    fn cleanup_removes_superseded_and_keeps_current_cuda_and_vulkan() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let old = write_superseded_engine_folder(&lib, "0.1.0", true);
+        let cuda = component_root(&lib).join(VERSION);
+        fs::create_dir_all(cuda.join(WINDOWS_X64_PLATFORM)).unwrap();
+        fs::write(cuda.join("keep.txt"), b"current CUDA").unwrap();
+        let vk = write_healthy_current_vulkan(&lib);
+        let removed = cleanup_superseded_versions(&lib, &[]);
+        assert_eq!(removed, vec![old.clone()]);
+        assert!(!old.exists(), "superseded v0.1.0 removed");
+        assert!(cuda.join("keep.txt").is_file(), "current CUDA version folder kept");
+        assert!(healthy(&vk, &VULKAN_STANDALONE).unwrap(), "current Vulkan version folder kept and still verified");
+        // A version-looking folder without a Plinth receipt is not ours and is left alone.
+        let stray = component_root(&lib).join("0.0.9").join(WINDOWS_X64_PLATFORM);
+        fs::create_dir_all(&stray).unwrap();
+        fs::write(stray.join("mine.txt"), b"user data").unwrap();
+        assert!(cleanup_superseded_versions(&lib, &[]).is_empty());
+        assert!(stray.join("mine.txt").is_file());
+    }
+
+    #[test]
+    fn cleanup_keeps_extra_user_files_in_a_superseded_engine_folder() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let old = write_superseded_engine_folder(&lib, "0.1.0", true);
+        let platform = old.join(WINDOWS_X64_PLATFORM);
+        fs::create_dir_all(platform.join("licenses/runtime")).unwrap();
+        fs::write(platform.join("llama.dll"), b"installer dll").unwrap();
+        fs::write(platform.join("licenses/runtime/OpenSSL-LICENSE.txt"), b"installer license").unwrap();
+        let notes = platform.join("my-notes.txt");
+        fs::write(&notes, b"user notes").unwrap();
+        let custom = platform.join("my-models");
+        fs::create_dir_all(&custom).unwrap();
+        fs::write(custom.join("model.gguf"), b"user model").unwrap();
+        let _vk = write_healthy_current_vulkan(&lib);
+        let removed = cleanup_superseded_versions(&lib, &[]);
+        assert!(removed.is_empty(), "the folder stays for the user's file: {removed:?}");
+        assert!(!platform.join(SERVER_EXE).exists(), "installer executable removed");
+        assert!(!platform.join("llama.dll").exists(), "installer dll removed");
+        assert!(!platform.join("licenses").exists(), "empty installer directories removed");
+        assert!(!platform.join(RECEIPT).exists(), "installer receipt removed");
+        assert_eq!(fs::read(&notes).unwrap(), b"user notes", "user file stays with its folder");
+        assert_eq!(fs::read(custom.join("model.gguf")).unwrap(), b"user model", "user folder stays");
+        assert!(old.is_dir(), "superseded version folder is kept for the user's file");
+        // Without the receipt the folder is not ours any more: another run leaves it alone.
+        assert!(cleanup_superseded_versions(&lib, &[]).is_empty());
+        assert_eq!(fs::read(&notes).unwrap(), b"user notes");
+    }
+
+    #[test]
+    fn cleanup_uses_the_receipt_file_list_when_present() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let old = write_superseded_engine_folder(&lib, "0.1.0", true);
+        let platform = old.join(WINDOWS_X64_PLATFORM);
+        fs::write(platform.join("listed-installer.bin"), b"installer").unwrap();
+        fs::write(platform.join("user-file.txt"), b"user").unwrap();
+        let receipt = serde_json::json!({
+            "component": COMPONENT_ID, "version": "0.1.0", "tag": "v0.1.0", "platform": WINDOWS_X64_PLATFORM,
+            "files": [SERVER_EXE, "listed-installer.bin"],
+        });
+        fs::write(platform.join(RECEIPT), serde_json::to_vec(&receipt).unwrap()).unwrap();
+        let _vk = write_healthy_current_vulkan(&lib);
+        let removed = cleanup_superseded_versions(&lib, &[]);
+        assert!(removed.is_empty(), "the folder stays for the user's file: {removed:?}");
+        assert!(!platform.join(SERVER_EXE).exists(), "listed installer exe removed");
+        assert!(!platform.join("listed-installer.bin").exists(), "listed installer file removed");
+        assert!(!platform.join(RECEIPT).exists(), "installer receipt removed");
+        assert_eq!(fs::read(platform.join("user-file.txt")).unwrap(), b"user", "unlisted user file stays");
+        assert!(platform.join("user-file.txt").is_file());
+    }
+
+    #[cfg(windows)]
+    fn directory_alias(link: &Path, target: &Path) -> bool {
+        std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    #[cfg(unix)]
+    fn directory_alias(link: &Path, target: &Path) -> bool {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+
+    #[cfg(not(any(windows, unix)))]
+    fn directory_alias(_link: &Path, _target: &Path) -> bool {
+        false
+    }
+
+    #[test]
+    fn cleanup_keeps_chosen_engine_selected_through_directory_alias() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let old = write_superseded_engine_folder(&lib, "0.1.0", true);
+        let _vk = write_healthy_current_vulkan(&lib);
+        let alias = t.path().join("chosen-engine-link");
+        assert!(directory_alias(&alias, &old.join(WINDOWS_X64_PLATFORM)), "test needs a junction or symlink alias");
+        let removed = cleanup_superseded_versions(&lib, &[alias.clone()]);
+        assert!(removed.is_empty(), "a chosen alias protects the superseded folder: {removed:?}");
+        assert!(old.is_dir());
+        let alias_root = t.path().join("chosen-version-link");
+        assert!(directory_alias(&alias_root, &old));
+        assert!(cleanup_superseded_versions(&lib, &[alias_root]).is_empty());
+        assert!(old.is_dir());
+        assert!(cleanup_superseded_versions(&lib, &[alias]).is_empty());
+        let removed = cleanup_superseded_versions(&lib, &[]);
+        assert_eq!(removed, vec![old.clone()]);
+        assert!(!old.exists());
+    }
+
+    #[test]
+    fn cleanup_keeps_user_chosen_and_running_engine_folders() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let old = write_superseded_engine_folder(&lib, "0.1.0", true);
+        let vk = write_healthy_current_vulkan(&lib);
+        let chosen = old.join(WINDOWS_X64_PLATFORM);
+        let removed = cleanup_superseded_versions(&lib, &[chosen.clone()]);
+        assert!(removed.is_empty(), "a user-chosen engine folder inside a superseded version is kept");
+        assert!(chosen.is_dir());
+        let running = chosen.join(SERVER_EXE);
+        let removed = cleanup_superseded_versions(&lib, &[old.clone(), running]);
+        assert!(removed.is_empty(), "a running engine's folder is kept");
+        assert!(old.is_dir());
+        // Without protection the same superseded folder is removed, while the current one stays.
+        let removed = cleanup_superseded_versions(&lib, &[]);
+        assert_eq!(removed, vec![old.clone()]);
+        assert!(!old.exists());
+        assert!(vk.is_dir());
     }
 
     #[test]

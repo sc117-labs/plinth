@@ -58,6 +58,9 @@ pub struct Live {
     pub voice: vconfirm::VoiceState,
     /// Local user speech captions (VAD + shared recognizer) and the model-playback gate for them.
     pub speech: speech::SpeechBridge,
+    /// Serializes changing the chosen engine folder (`live_engine_dir`) with superseded-folder
+    /// cleanup, so cleanup's protected-path snapshot and removal cannot interleave a new choice.
+    pub path_gate: tokio::sync::Mutex<()>,
 }
 
 impl Live {
@@ -80,6 +83,7 @@ impl Live {
             agent: agent::Hub::new(),
             voice: vconfirm::VoiceState::default(),
             speech: speech::SpeechBridge::new(),
+            path_gate: tokio::sync::Mutex::new(()),
         }
     }
 }
@@ -118,6 +122,42 @@ impl Drop for VoiceOverlayGuard {
 pub fn component_installed(app: &App) -> bool {
     let (dir, _) = engine::configured_engine_dir(app);
     dir.as_deref().and_then(engine::resolve_server_exe).is_some()
+}
+
+/// Best-effort cleanup of superseded managed Live engine version folders (for example the v0.1.0
+/// folder left by 0.2.8). The engine module enforces the narrow rules: only after a current pinned
+/// bundle is installed and verified, only folders with a matching Plinth `live-engine` receipt
+/// under `components/live-engine/<version>/`, never current versions or arbitrary files. Here the
+/// user's chosen engine folder and the executable of a running/held engine are passed as protected
+/// paths so such a folder is never removed while in use. Failures are ignored and never block Live.
+pub async fn cleanup_superseded_engine_folders(app: &Arc<App>, handle: Option<&AppHandle>) {
+    // Hold the path-change gate through snapshot and removal: `live_set_paths` takes the same
+    // gate, so a folder chosen while cleanup runs cannot be snapshotted as unprotected and deleted.
+    let _paths = app.live.path_gate.lock().await;
+    let root = app.library_root().await;
+    let (override_dir, _) = engine::configured_dir_override(app);
+    let running_exe = { app.live.engine.lock().await.as_ref().map(|e| e.exe.clone()) };
+    let mut protected = Vec::new();
+    if let Some(dir) = override_dir {
+        protected.push(dir);
+    }
+    if let Some(exe) = running_exe {
+        protected.push(exe);
+    }
+    let lib = plinth_engines::Library::new(root);
+    let removed = tokio::task::spawn_blocking(move || plinth_engines::live_engine::cleanup_superseded_versions(&lib, &protected))
+        .await
+        .unwrap_or_default();
+    if !removed.is_empty() {
+        if let Some(h) = handle {
+            app.log(
+                h,
+                "info",
+                "live",
+                format!("Removed superseded Live engine folder(s): {}", removed.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")),
+            );
+        }
+    }
 }
 
 /// Everything the Live page shows before a session starts: engine/model availability, the single-card
