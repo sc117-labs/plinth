@@ -1033,32 +1033,51 @@ async function refreshDevices(root) {
 
 function collectParams(root) {
   if (!view?.paramsDirty) return {};
+  // Only send fields the person actually edited: changing context alone must keep the
+  // backend's automatic n_cpu_moe sizing (and its context/model-tier adjustments), not submit
+  // the stale displayed default as an explicit override.
+  const edited = view.paramsEdited instanceof Set ? view.paramsEdited : null;
+  const has = (key) => !edited || edited.has(key);
   const params = {};
   // a length typed in is passed as it is (a warning, never a limit); empty keeps the default
   const ctxField = $('#live-p-context', root);
-  if (ctxField && ctxField.value !== '' && ctxField.value !== 'auto') {
+  if (has('context') && ctxField && ctxField.value !== '' && ctxField.value !== 'auto') {
     const c = Number(ctxField.value);
     if (Number.isFinite(c)) params.context = Math.min(4194304, Math.max(1024, Math.trunc(c)));
   }
   if (call.statusInfo?.engine?.kind === 'hybrid') {
-    const maxVram = Number($('#live-p-max-vram', root)?.value);
-    if (Number.isFinite(maxVram) && maxVram > 0) params.max_vram_mib = Math.max(2400, Math.trunc(maxVram));
-    const ramExperts = Number($('#live-p-ram-experts', root)?.value);
-    if (Number.isFinite(ramExperts)) params.ram_experts_mib = Math.max(0, Math.trunc(ramExperts));
+    if (has('max_vram_mib')) {
+      const maxVram = Number($('#live-p-max-vram', root)?.value);
+      if (Number.isFinite(maxVram) && maxVram > 0) params.max_vram_mib = Math.max(2400, Math.trunc(maxVram));
+    }
+    if (has('ram_experts_mib')) {
+      const ramExperts = Number($('#live-p-ram-experts', root)?.value);
+      if (Number.isFinite(ramExperts)) params.ram_experts_mib = Math.max(0, Math.trunc(ramExperts));
+    }
     return params;
   }
-  const n = Number($('#live-p-ncmoe', root)?.value);
-  if (Number.isFinite(n)) params.n_cpu_moe = Math.max(0, Math.trunc(n));
-  const ngl = Number($('#live-p-ngl', root)?.value);
-  if (Number.isFinite(ngl)) params.ngl = Math.max(0, Math.trunc(ngl));
-  const th = Number($('#live-p-threads', root)?.value);
-  if (Number.isFinite(th)) params.threads = Math.max(1, Math.trunc(th));
-  const mm = $('#live-p-nommap', root);
-  if (mm) params.no_mmap = !!mm.checked;
-  const gpu = $('#live-p-gpu', root);
-  if (gpu && gpu.value !== '') {
-    const n = Number(gpu.value);
-    if (Number.isFinite(n)) params.gpu_index = Math.max(0, Math.trunc(n));
+  if (has('n_cpu_moe')) {
+    const n = Number($('#live-p-ncmoe', root)?.value);
+    if (Number.isFinite(n)) params.n_cpu_moe = Math.max(0, Math.trunc(n));
+  }
+  if (has('ngl')) {
+    const ngl = Number($('#live-p-ngl', root)?.value);
+    if (Number.isFinite(ngl)) params.ngl = Math.max(0, Math.trunc(ngl));
+  }
+  if (has('threads')) {
+    const th = Number($('#live-p-threads', root)?.value);
+    if (Number.isFinite(th)) params.threads = Math.max(1, Math.trunc(th));
+  }
+  if (has('no_mmap')) {
+    const mm = $('#live-p-nommap', root);
+    if (mm) params.no_mmap = !!mm.checked;
+  }
+  if (has('gpu_index')) {
+    const gpu = $('#live-p-gpu', root);
+    if (gpu && gpu.value !== '') {
+      const n = Number(gpu.value);
+      if (Number.isFinite(n)) params.gpu_index = Math.max(0, Math.trunc(n));
+    }
   }
   return params;
 }
@@ -1256,6 +1275,7 @@ const ACTIONS = {
         const advanced = $('#live-advanced-body', root);
         if (advanced) advanced.innerHTML = advancedBody(status);
         view.paramsDirty = false;
+        view.paramsEdited = new Set();
       }
       const ef = $('#live-engine-dir', root);
       if (ef) ef.value = engineDir;
@@ -1281,6 +1301,7 @@ const ACTIONS = {
     if ($('#live-p-max-vram', root)) $('#live-p-max-vram', root).value = '';
     if ($('#live-p-ram-experts', root)) $('#live-p-ram-experts', root).value = String(d.ram_experts_mib ?? 4096);
     view.paramsDirty = false;
+    view.paramsEdited = new Set();
     const note = $('#live-params-note', root);
     if (note) note.textContent = t('live.defaults_hint');
   },
@@ -1352,6 +1373,8 @@ export function onInput(e) {
   }
   if (e.target.matches('[data-live-param]')) {
     view.paramsDirty = true;
+    if (!(view.paramsEdited instanceof Set)) view.paramsEdited = new Set();
+    view.paramsEdited.add(e.target.dataset.liveParam);
     const note = $('#live-params-note', root);
     if (note) note.textContent = t('live.params_overridden');
   }
@@ -1390,7 +1413,7 @@ export async function render() {
     call.state.status = 'error';
     call.state.error = { detail: listenError };
   }
-  view = { paramsDirty: false, lvl: 0, raf: 0, lastVoiceAt: -Infinity, off: null, history: null, historyState: 'loading', historyError: null, openConv: null, convEntries: null, convEntriesError: null, rawOpen: new Set() };
+  view = { paramsDirty: false, paramsEdited: new Set(), lvl: 0, raf: 0, lastVoiceAt: -Infinity, off: null, history: null, historyState: 'loading', historyError: null, openConv: null, convEntries: null, convEntriesError: null, rawOpen: new Set() };
   session.restoreFromStatus(status);
   drawShell(root, status);
   const offInfos = watchInfos(root);

@@ -772,6 +772,10 @@ test('Live page fixes: simple settings, one-click model download, stages, histor
   assert.match(settings, /live\.engine_untested_gpu/);
   assert.match(settings, /live\.engine_vulkan_experimental/);
   assert.match(settings, /data-warning=/);
+  // Changing context alone must not submit the displayed (stale) n_cpu_moe as an override.
+  assert.match(screen, /paramsEdited/);
+  assert.match(screen, /edited\.has\(key\)/);
+  assert.match(screen, /if \(has\('n_cpu_moe'\)\)/);
   assert.match(call, /export async function downloadComponent/);
   assert.match(call, /api\.liveComponentInstall\(\)/);
   assert.match(call, /payload\.kind === 'live_engine'/);
