@@ -265,13 +265,13 @@ test('the refusal of a picture that could not be made smaller exists in both lan
   assert.equal(problem.key, 'chat.attach_image_too_large');
   assert.deepEqual(problem.params, { name: 'spin.gif', size: '12 MB', limit: '10 MB', why: 'animation' });
   I.setLanguage('en');
-  assert.match(I.t(problem.key, problem.params), /animation is not made smaller/i);
+  assert.equal(I.t(problem.key, problem.params), "spin.gif is 12 MB, over the 10 MB limit; animations can't be shrunk.");
   assert.match(I.t(problem.key, problem.params), /spin\.gif/);
   const other = F.unfitProblem('small', { name: 'a.png', size: '12 MB', limit: '10 MB' });
-  assert.match(I.t(other.key, other.params), /cannot be made smaller/);
+  assert.equal(I.t(other.key, other.params), "a.png is 12 MB, over the 10 MB limit; this picture can't be shrunk.");
   I.setLanguage('zh-CN');
-  assert.match(I.t(problem.key, problem.params), /动画/);
-  assert.match(I.t(other.key, other.params), /无法/);
+  assert.equal(I.t(problem.key, problem.params), 'spin.gif 12 MB，超过单张 10 MB 上限，动图不能缩小');
+  assert.equal(I.t(other.key, other.params), 'a.png 12 MB，超过单张 10 MB 上限，这张图片不能缩小');
   // the composer's own words for a picture it did make smaller, in both languages
   for (const k of ['chat.attach_shrunk_note', 'chat.attach_send_original', 'chat.attach_use_shrunk', 'chat.attach_original']) {
     assert.equal(typeof zh[k], 'string', `zh-CN ${k}`);
@@ -288,7 +288,7 @@ test('the refusal of a picture that could not be made smaller exists in both lan
 test('the two backend picture refusals are distinct and actionable in both languages', () => {
   const one = { code: 'chat_image_too_large', params: { name: 'photo.png', size: 12_000_000, limit: 10_000_000 } };
   const history = { code: 'chat_image_history', params: { size: 70_000_000, limit: 64 << 20, pictures: 5, bytes: 65_000_000 } };
-  for (const [lang, smaller, conversation] of [['en', /smaller/i, /new conversation/i], ['zh-CN', /更小/, /新开一个对话/]]) {
+  for (const [lang, smaller, conversation] of [['en', /smaller/i, /new chat/i], ['zh-CN', /更小/, /新开对话/]]) {
     I.setLanguage(lang);
     const a = I.msgText(one), b = I.msgText(history);
     assert.notEqual(a, b, `${lang}: the two refusals are different sentences`);

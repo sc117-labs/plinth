@@ -105,7 +105,7 @@ test('a picture over the processing ceiling is refused before it is read, with o
   assert.equal(over.key, 'chat.attach_image_huge');
   assert.deepEqual(over.params, { name: 'huge.png', limit: '100 MB' });
   I.setLanguage('en');
-  assert.equal(I.t(over.key, over.params), 'huge.png is too large to process here; the limit is 100 MB.');
+  assert.equal(I.t(over.key, over.params), 'huge.png is over the 100 MB processing limit.');
   I.setLanguage('zh-CN');
   assert.match(I.t(over.key, over.params), /huge\.png/);
   assert.match(I.t(over.key, over.params), /100 MB/);

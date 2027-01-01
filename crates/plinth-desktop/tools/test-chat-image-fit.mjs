@@ -144,8 +144,7 @@ test('an animation over the limit is refused in words that say why and leaves no
   h.i18n.setLanguage('en');
   const alert = area().querySelector('[role="alert"]');
   assert.ok(alert, 'the refusal is shown where a refusal is shown');
-  assert.match(alert.textContent, /spin\.gif is 12 MB; a picture may be 10 MB\. An animation is not made smaller here\./);
-  assert.match(alert.textContent, /Save a smaller version of it and add that file\./);
+  assert.equal(alert.textContent.trim(), "spin.gif is 12 MB, over the 10 MB limit; animations can't be shrunk.");
   assert.equal($('#chat-send').disabled, false, 'nothing is left reading, so Send is free');
   // adding another picture clears the refusal, as it does for an unsupported file
   const good = imageFile('ok.jpg', 'image/jpeg', 1_000, latin1(jpeg(800, 600)));
@@ -164,7 +163,7 @@ test('a file above the read ceiling is refused before its bytes are read', async
   assert.equal(area().querySelector('.attach-chip'), null);
   h.i18n.setLanguage('en');
   const alert = area().querySelector('[role="alert"]');
-  assert.match(alert.textContent, /enormous\.png is too large to process here; the limit is 100 MB\./);
+  assert.equal(alert.textContent.trim(), 'enormous.png is over the 100 MB processing limit.');
 });
 
 test('a picture over the pixel ceiling is refused before any canvas is drawn', async () => {
@@ -179,7 +178,7 @@ test('a picture over the pixel ceiling is refused before any canvas is drawn', a
   assert.equal(canvases.length, 0, 'nothing was drawn for a picture over the pixel ceiling');
   h.i18n.setLanguage('en');
   const alert = area().querySelector('[role="alert"]');
-  assert.match(alert.textContent, /huge\.png is too large to process here; the limit is 100 MP\./);
+  assert.equal(alert.textContent.trim(), 'huge.png is over the 100 MP processing limit.');
 });
 
 test('removing a fitted attachment releases its data URLs', async () => {
@@ -281,7 +280,7 @@ test('a picture under the limit but over the pixel ceiling is refused with the s
   assert.deepEqual(staged(), []);
   assert.equal(canvases.length, 0);
   h.i18n.setLanguage('en');
-  assert.match(area().querySelector('[role="alert"]').textContent, /wide\.png is too large to process here; the limit is 100 MP\./);
+  assert.equal(area().querySelector('[role="alert"]').textContent.trim(), 'wide.png is over the 100 MP processing limit.');
 });
 
 test('a still GIF under the limit is a picture, and one over it that cannot be read says so', async () => {
@@ -296,5 +295,5 @@ test('a still GIF under the limit is a picture, and one over it that cannot be r
   await junk.done();
   h.i18n.setLanguage('en');
   const alert = area().querySelector('[role="alert"]');
-  assert.match(alert.textContent, /odd\.png is 12 MB; a picture may be 10 MB\. This picture cannot be made smaller here\./);
+  assert.equal(alert.textContent.trim(), "odd.png is 12 MB, over the 10 MB limit; this picture can't be shrunk.");
 });

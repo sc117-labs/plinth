@@ -78,8 +78,10 @@ const apng = (w, h, frames) => {
 
 const big = noisePng(2400, 1800); // ~12.9 MB, single frame: shrinks
 const spin = apng(1800, 1200, 2); // ~12.9 MB, two frames: refused as an animation
+const longName = 'a-very-long-descriptive-photo-name-from-the-camera-roll-2027-01-01-final-export.png';
 writeFileSync(path.join(files, 'big.png'), big);
 writeFileSync(path.join(files, 'spin.png'), spin);
+writeFileSync(path.join(files, longName), big);
 console.log(`big.png ${(big.length / 1e6).toFixed(1)} MB, spin.png ${(spin.length / 1e6).toFixed(1)} MB`);
 
 // --- the shot ---------------------------------------------------------------------------------------------------
@@ -147,9 +149,9 @@ try {
     await page.screenshot({ path: `${out}/${label}.png` });
   }
 
-  // An animation over the limit: refused in words that say why, in both languages and themes, and never drawn smaller.
+  // An animation over the limit: refused in one short line, in both languages and themes, and never drawn smaller.
   await clearChips();
-  for (const [language, themeName, word] of [['zh-CN', 'dark', '动画'], ['zh-CN', 'light', '动画'], ['en', 'dark', 'animation'], ['en', 'light', 'animation']]) {
+  for (const [language, themeName, word] of [['zh-CN', 'dark', '动图'], ['zh-CN', 'light', '动图'], ['en', 'dark', 'animations'], ['en', 'light', 'animations']]) {
     await lang(language);
     await theme(themeName);
     await page.waitForTimeout(300);
@@ -164,6 +166,49 @@ try {
     await page.waitForTimeout(3400);
     await theme(themeName);
     const label = `chat-image-fit-animation-${language}-${themeName}`;
+    fit(label);
+    await page.screenshot({ path: `${out}/${label}.png` });
+  }
+
+  // Long file name at a narrow width: the remove button stays inside the chip with its icon centred in its circle,
+  // and the chip and its one control stay inside the composer in both languages.
+  await page.setViewportSize({ width: 820, height: 800 });
+  await page.waitForTimeout(500);
+  for (const [language, themeName] of [['zh-CN', 'dark'], ['en', 'light']]) {
+    await clearChips();
+    await lang(language);
+    await theme(themeName);
+    await page.waitForTimeout(300);
+    await page.evaluate(() => { const i = document.querySelector('#chat-file'); i.value = ''; });
+    await page.setInputFiles('#chat-file', path.join(files, longName));
+    if (!(await waitFitted())) { problems += 1; console.log(`${language}/${themeName} long: the picture was not made smaller`); continue; }
+    await page.waitForTimeout(400);
+    await theme(themeName);
+    const geo = await page.evaluate(() => {
+      const chip = document.querySelector('.attach-chip.has-fit');
+      const remove = chip?.querySelector('.attach-remove');
+      const icon = remove?.querySelector('svg');
+      const fitButton = chip?.querySelector('.attach-fit');
+      const area = document.querySelector('#chat-attach-area');
+      if (!chip || !remove || !icon || !fitButton || !area) return null;
+      const c = chip.getBoundingClientRect(), r = remove.getBoundingClientRect(), i = icon.getBoundingClientRect();
+      const f = fitButton.getBoundingClientRect(), a = area.getBoundingClientRect();
+      return {
+        meta: chip.querySelector('.t-meta')?.textContent || '',
+        nameShown: chip.querySelector('.attach-name')?.textContent === chip.querySelector('.attach-name')?.title,
+        removeInsideChip: r.left >= c.left && r.right <= c.right && r.top >= c.top && r.bottom <= c.bottom,
+        iconInsideRemove: i.left >= r.left && i.right <= r.right && i.top >= r.top && i.bottom <= r.bottom,
+        iconCentered: Math.abs((i.left + i.right) / 2 - (r.left + r.right) / 2) <= 1 && Math.abs((i.top + i.bottom) / 2 - (r.top + r.bottom) / 2) <= 1,
+        chipInsideArea: c.left >= a.left - 1 && c.right <= a.right + 1,
+        buttonInsideChip: f.left >= c.left && f.right <= c.right,
+      };
+    });
+    console.log(`${language}/${themeName} long chip:`, JSON.stringify(geo));
+    if (!geo || !geo.removeInsideChip || !geo.iconInsideRemove || !geo.iconCentered || !geo.chipInsideArea || !geo.buttonInsideChip) {
+      problems += 1;
+      console.log('long chip geometry check failed');
+    }
+    const label = `chat-image-fit-long-${language}-${themeName}`;
     fit(label);
     await page.screenshot({ path: `${out}/${label}.png` });
   }
