@@ -1615,7 +1615,8 @@ test('task activity: elapsed, steps, add-a-line by typing or voice, and the hang
   assert.match(websearch, /fn finish_task/);
   assert.match(liveMod, /websearch::keep_running\(app\)/);
   assert.match(liveMod, /websearch::cancel_running\(app, Some\(h\), true\)/);
-  assert.match(liveMod, /reason == "stopped" && app\.live\.agent\.has_live_model_run\(\)/);
+  assert.match(liveMod, /matches!\(reason, "stopped" \| "session_replaced"\) && app\.live\.agent\.has_live_model_run\(\)/);
+  assert.match(liveMod, /A Pi task started in the tiny gap[\s\S]*?live_agent_pi_busy/);
 
   // Kept tasks keep a visible stop button on the card and the top-bar pill.
   assert.match(view, /data-action="live-agent-stop"/);

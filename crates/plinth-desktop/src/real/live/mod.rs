@@ -364,7 +364,9 @@ async fn stop_owned_session_engine(app: &Arc<App>, handle: Option<&AppHandle>, r
     }
     // A running Pi task may be using the Live engine's chat endpoint. Ending the voice call keeps
     // that engine until Pi finishes, then releases it if no new call has taken over the slot.
-    let keep_for_pi = reason == "stopped" && app.live.agent.has_live_model_run();
+    // Retain the engine while a Pi task on the Live model is active for an explicit/kept call end or
+    // a replacement start; a kept Pi task must not lose its model under a new call.
+    let keep_for_pi = matches!(reason, "stopped" | "session_replaced") && app.live.agent.has_live_model_run();
     if keep_for_pi {
         let engine_gen = engine_slot.as_ref().map(|e| e.generation);
         let app2 = app.clone();
@@ -908,6 +910,11 @@ pub async fn start_with_options(
             }
         }
     }
+    // Re-check right before ending the old call: a Pi task may have started while the conversation,
+    // voice overlay or speech stop was awaited.
+    if app.live.agent.has_live_model_run() {
+        return Err(coded("live_agent_pi_busy", "Pi is still using the Live engine for its task; wait for it to finish or stop Pi first"));
+    }
     // Reserve this start's generation before stopping the old engine or any async probe. A stop
     // after this point increments live.gen, so every later stage sees it and exits without starting.
     app.live.speech.stop_and_wait(Duration::from_millis(900)).await;
@@ -917,6 +924,11 @@ pub async fn start_with_options(
     stop_owned_session_engine(app, Some(handle), "session_replaced", false, None).await;
     if app.live.gen.load(Ordering::SeqCst) != gen {
         return Err(coded("live_start_cancelled", ""));
+    }
+    // A Pi task started in the tiny gap before the old session was stopped keeps the old engine;
+    // refuse the new start rather than launching a second engine over the kept task's model.
+    if app.live.agent.has_live_model_run() {
+        return Err(coded("live_agent_pi_busy", "Pi is still using the Live engine for its task; wait for it to finish or stop Pi first"));
     }
     if stop_instance && running_instance.is_some() {
         if let Err(u) = super::engine::stop_instance(app, handle).await {
