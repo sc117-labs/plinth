@@ -405,15 +405,19 @@ function extensionCard() {
   const keyDraft = T.extKeyDraft || '';
   const keySet = !!S.remote?.has_access_key;
   const apiBase = extensionApiBase();
-  const infoLabel = ta('settings.browser_extension_info_title');
   const originError = T.extOriginError ? t(T.extOriginError) : '';
   const keyError = T.extKeyError ? t(T.extKeyError) : '';
+  const info = infoButton(t('settings.browser_extension_info_title'), [
+    infoLine('api', esc(t('settings.browser_extension_info_scope'))),
+    infoLine('lock', esc(t('settings.browser_extension_info_body'))),
+    infoLine('globe', esc(t('settings.browser_extension_info_format'))),
+    infoLine('key', esc(t('settings.browser_extension_info_key'))),
+  ].join(''));
   return `<section class="card" id="sec-extension" aria-labelledby="h-extension">
-    <header><h2 class="t-card" id="h-extension">${t('settings.browser_extension_title')}</h2><button type="button" class="ext-info" data-action="ext-info" aria-label="${esc(infoLabel)}" title="${esc(infoLabel)}">${ico('info', true)}</button></header>
-    <p class="t-meta">${esc(t('settings.browser_extension_short'))}</p>
+    <header><div class="title-info"><h2 class="t-card" id="h-extension">${t('settings.browser_extension_title')}</h2>${info}</div></header>
     <div class="stack-sm">
       <div class="field"><span class="lbl">${t('settings.browser_extension_api')}</span><div class="chips"><code class="mono">${esc(apiBase)}</code><button type="button" class="btn btn-outline sm" data-action="copy" data-copy="${esc(apiBase)}">${ico('copy', true)}${t('common.copy')}</button></div></div>
-      <div class="field"><label for="s-ext-origin">${t('settings.browser_extension_origin')}</label>
+      <div class="field"><label for="s-ext-origin">${t('settings.browser_extension_origin')} <span class="hint">${t('settings.browser_extension_id_hint')}</span></label>
         <input class="input mono" id="s-ext-origin" type="text" value="${esc(origin)}" placeholder="${esc(t('settings.browser_extension_origin_placeholder'))}" autocomplete="off" spellcheck="false" aria-describedby="ext-origin-error" aria-invalid="${originError ? 'true' : 'false'}">
         <span class="hint ext-error" id="ext-origin-error" role="alert">${esc(originError)}</span>
         <div class="chips"><button type="button" class="btn btn-primary sm" data-action="ext-origin-save">${ico('save', true)}${t('settings.browser_extension_save')}</button><button type="button" class="btn btn-outline sm" data-action="ext-origin-revoke" ${savedOrigin ? '' : 'disabled'}>${ico('close', true)}${t('settings.browser_extension_revoke')}</button></div>
@@ -983,12 +987,12 @@ function externalServicesCard() {
 // Keep controls mounted while navigating between groups, including unsaved input.
 const groups = [
   ['updates', 'download', () => updateCard() + engUpdCard()],
-  ['network', 'globe', () => extensionCard() + networkCard() + netCheckCard() + `
+  ['network', 'globe', () => networkCard() + netCheckCard() + `
     <section class="card" aria-labelledby="h-byok">
       <header><h2 class="t-card" id="h-byok">${t('byok.title')}</h2></header>
       <p class="t-meta">${t('byok.intro')}</p>
       <button class="btn btn-outline sm" data-action="byok-open">${t('byok.manage')}</button>
-    </section>` + externalServicesCard()],
+    </section>` + externalServicesCard() + extensionCard()],
   ['remote', 'lock', () => `<section class="card" aria-labelledby="h-remote">${remoteBlock()}</section>${snippetCard()}`],
   ['storage', 'disk', () => storageCard() + cacheCard()],
   ['general', 'tuning', () => startupCard() + piCard() + cliCard() + audioEntryCard() + engineCard() + autoLoadCard() + diagCard() + advancedCard()],
@@ -1492,13 +1496,6 @@ export const actions = {
     b.innerHTML = ico(T.customShow ? 'eye-off' : 'eye');
   },
   'rk-custom-cancel'() { T.customRole = null; T.customShow = false; T.customDraft = ''; render(); },
-  'ext-info'() {
-    const apiBase = extensionApiBase();
-    infoDialog({
-      title: t('settings.browser_extension_info_title'),
-      body: `<p>${esc(t('settings.browser_extension_info_body'))}</p><p class="t-meta">${esc(t('settings.browser_extension_info_scope'))}</p><p class="t-meta">${esc(t('settings.browser_extension_id_help'))}</p><p class="t-meta">${esc(t('settings.browser_extension_api'))}: <code class="mono">${esc(apiBase)}</code></p>`,
-    });
-  },
   async 'ext-origin-save'(b) {
     const input = document.getElementById('s-ext-origin');
     const raw = input ? input.value : (T.extOriginDraft ?? '');
@@ -1754,7 +1751,7 @@ export function onKey(e) {
   if (e.key === 'Enter' && e.target?.id === 's-ms-token') { e.preventDefault(); actions['mstok-save'](document.querySelector('[data-action="mstok-save"]')); }
   if (e.key === 'Enter' && e.target?.id === 's-gh-token') { e.preventDefault(); actions['ghtok-save'](document.querySelector('[data-action="ghtok-save"]')); }
   if (e.key === 'Enter' && e.target?.id === customInputId()) { e.preventDefault(); actions['rk-custom-save'](document.querySelector('[data-action="rk-custom-save"]')); }
-  if (e.key === 'Enter' && e.target?.id === 's-ext-origin') { e.preventDefault(); return actions['ext-origin-save'](); }
+  if (e.key === 'Enter' && e.target?.id === 's-ext-origin') { e.preventDefault(); return actions['ext-origin-save'](document.querySelector('[data-action="ext-origin-save"]')); }
   if (e.key === 'Enter' && e.target?.id === 's-ext-key') { e.preventDefault(); return actions['ext-key-save'](document.querySelector('[data-action="ext-key-save"]')); }
 }
 export async function onChange(e) {

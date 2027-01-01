@@ -1576,7 +1576,10 @@ mod tests {
         const CHROME: &str = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
         const FIREFOX: &str = "moz-extension://01234567-89ab-cdef-0123-456789abcdef";
         let dir = tempfile::tempdir().unwrap();
-        let app = Arc::new(App::for_test(dir.path()));
+        let secrets = Arc::new(plinth_runtime::secrets::MemorySecrets::default());
+        let mut app = App::for_test(dir.path());
+        app.store = plinth_runtime::SettingsStore::at(dir.path().join("settings.json")).with_secrets(secrets.clone());
+        let app = Arc::new(app);
         let mut s = plinth_runtime::Settings::default();
         s.gateway_port = free_port();
         s.remote.access_key = Some(ACCESS.into());
@@ -1598,15 +1601,15 @@ mod tests {
         assert_eq!(status(CHROME).await, 200);
 
         // A failed settings save leaves store, memory and the live gateway on the old origin.
-        let blocked = dir.path().join("settings.json.tmp");
-        std::fs::create_dir(&blocked).unwrap();
-        let err = super::super::settings::set(&app, json!({"api": {"extension_origin": FIREFOX}})).await.expect_err("save must fail");
+        // The credential write in the same save fails, so the commit returns before publishing anything.
+        secrets.fail_writes.store(true, std::sync::atomic::Ordering::SeqCst);
+        let err = super::super::settings::set(&app, json!({"api": {"extension_origin": FIREFOX}, "token": "hf_test"})).await.expect_err("save must fail");
         assert!(!err.is_empty());
         assert_eq!(app.settings().api.extension_origin.as_deref(), Some(CHROME), "memory kept the old origin");
         assert_eq!(app.store.load().unwrap().api.extension_origin.as_deref(), Some(CHROME), "store kept the old origin");
         assert_eq!(status(CHROME).await, 200);
         assert_eq!(status(FIREFOX).await, 403);
-        std::fs::remove_dir(&blocked).unwrap();
+        secrets.fail_writes.store(false, std::sync::atomic::Ordering::SeqCst);
 
         // An invalid replacement is refused earlier and leaves live/store/memory unchanged too.
         assert!(super::super::settings::set(&app, json!({"api": {"extension_origin": "chrome-extension://bad"}})).await.is_err());

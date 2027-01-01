@@ -54,12 +54,17 @@ fn only_canonical_chrome_edge_and_firefox_origins_are_accepted() {
         "chrome-extension://abcdefghijklmnopabcdefghijklmnop/",
         "chrome-extension://abcdefghijklmnopabcdefghijklmnop:80",
         "chrome-extension://user@abcdefghijklmnopabcdefghijklmnop",
+        "chrome-extension://*",
+        "chrome-extension://abcdefghijklmnopabcdefghijklmnop,*",
+        "chrome-extension://abcdefghijklmnopabcdefghijklmnop,chrome-extension://ponmlkjihgfedcbaponmlkjihgfedcba",
         // Firefox: one canonical lower-case UUID host, nothing else.
         "moz-extension://01234567-89ab-cdef-0123-456789abcde",
         "moz-extension://01234567-89AB-CDEF-0123-456789ABCDEF",
         "moz-extension://not-a-uuid",
         "moz-extension://01234567-89ab-cdef-0123-456789abcdef/",
         "moz-extension://01234567-89ab-cdef-0123-456789abcdef:1",
+        "moz-extension://*",
+        "moz-extension://01234567-89ab-cdef-0123-456789abcdef,01234567-89ab-cdef-0123-456789abcdee",
         // Other schemes, including web pages that merely look like extensions.
         "https://abcdefghijklmnopabcdefghijklmnop",
         "http://abcdefghijklmnopabcdefghijklmnop",

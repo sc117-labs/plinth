@@ -284,6 +284,9 @@ async fn firefox_origin_is_supported_and_invalid_config_is_rejected() {
         "moz-extension://01234567-89ab-cdef-0123-456789abcde",
         "moz-extension://01234567-89AB-CDEF-0123-456789ABCDEF",
         "moz-extension://not-a-uuid",
+        "chrome-extension://*",
+        "moz-extension://*",
+        "chrome-extension://abcdefghijklmnopabcdefghijklmnop,chrome-extension://ponmlkjihgfedcbaponmlkjihgfedcba",
         "https://abcdefghijklmnopabcdefghijklmnop",
         "safari-web-extension://01234567-89ab-cdef-0123-456789abcdef",
     ] {

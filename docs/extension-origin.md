@@ -16,7 +16,7 @@ This setting only controls requests that carry the selected extension Origin; it
 ## Desktop: configure or replace (live)
 
 1. Do **not** turn on *Let other devices on the local network use the models on this PC* for this.
-2. Open **Settings → Network → Browser extension** (the first card in Network). The circular info button opens the short format and extension-ID card.
+2. Open **Settings → Network → Browser extension** (the last card in Network). The info button opens the short format, scope and key card; the extension origin label names where to find the extension ID.
 3. Paste the exact origin into **Extension origin (exact)** and choose **Save**. Saving an empty field shows an error and does not revoke anything; use **Revoke** to clear a saved origin. The running gateway applies a saved origin on the next request; no restart is needed.
 4. Enter a 16–128 character printable ASCII key without spaces into **Inference access key (write-only)** and choose **Save key** if no saved key exists yet. The field is write-only: it uses the existing settings and credential store, is not echoed back and is not shown in `settings.json` on a normal Windows profile. Saving a new key replaces the old one.
 5. Point the extension at the API address shown on the card (default `http://127.0.0.1:17870/v1`) with the key in the `Authorization` header.
