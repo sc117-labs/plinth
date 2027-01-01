@@ -798,11 +798,15 @@ const VULKAN_HEADROOM_MIB: u64 = 1_024;
 /// increase `n_cpu_moe` instead of silently exhausting VRAM.
 const VULKAN_BASE_CONTEXT_TOKENS: u64 = 32_768;
 const VULKAN_KV_BYTES_PER_TOKEN: f64 = 20_480.0;
-/// Measured Q4_K_M MiniCPM-o 5.5 GGUF size; the fixed overhead is towers + KV + runtime, the rest
-/// scales with the chosen model tier.
+/// Measured Q4_K_M MiniCPM-o 5.5 GGUF size. The fixed 7,646 MiB overhead is the measured
+/// non-LLM part of the process peak at 32k tokens: F16 companion files (vision ~1,056 MiB, audio,
+/// TTS, projector and Token2Wav flow/encoder/vocoder), 32k F16 KV cache and runtime buffers. The
+/// companion set is the same for every LLM tier, so it is covered by this fixed term and only the
+/// LLM weight portion scales with the selected tier's GGUF size. Q8 companions would only make
+/// the real footprint smaller than this F16-based estimate.
 const VULKAN_Q4KM_MODEL_BYTES: u64 = 21_166_323_776;
 const VULKAN_Q4KM_MODEL_MIB: f64 = 20_186.0;
-const VULKAN_FIXED_OVERHEAD_MIB: f64 = VULKAN_FULL_PROCESS_MIB - VULKAN_Q4KM_MODEL_MIB;
+pub(crate) const VULKAN_FIXED_OVERHEAD_MIB: f64 = VULKAN_FULL_PROCESS_MIB - VULKAN_Q4KM_MODEL_MIB;
 
 /// Scales the base process estimate and per-MoE-layer offload saving for a model file size
 /// (`None` keeps the measured Q4_K_M baseline), clamped to 0.5..2.5 for odd files.
@@ -938,7 +942,7 @@ pub(crate) fn plan_params_vulkan_with_size(hw: &HardwareProfile, overrides: &Val
     } else {
         let card = chosen_card.map(|g| format!("{} ({} MiB total, {} MiB free reported)", g.name, g.vram_total_mib.unwrap_or(0), g.vram_free_mib.map(|m| m.to_string()).unwrap_or_else(|| "unknown".into()))).unwrap_or_else(|| "unknown card".into());
         let model_note = model_bytes.map(|b| format!(" model {} MiB (~{:.2}x Q4_K_M),", b / (1024 * 1024), model_base_mib / VULKAN_FULL_PROCESS_MIB)).unwrap_or_default();
-        notes.push(format!("{}; dedicated-VRAM budget {} MiB, estimated process peak {} MiB with n_cpu_moe {} (context {} tokens, extra KV estimate {} MiB,{} per-layer saving {:.0} MiB).", card, budget_mib, estimate_mib, n_cpu_moe, context, extra_context_mib.round() as u32, model_note, model_layer_mib));
+        notes.push(format!("{}; dedicated-VRAM budget {} MiB, estimated process peak {} MiB with n_cpu_moe {} (includes F16 vision/audio/TTS/Token2Wav companions + 32k KV + runtime in the fixed 7646 MiB; context {} tokens, extra KV estimate {} MiB,{} per-layer saving {:.0} MiB).", card, budget_mib, estimate_mib, n_cpu_moe, context, extra_context_mib.round() as u32, model_note, model_layer_mib));
     }
     if estimate_mib as u64 > budget_mib && n_cpu_moe >= VULKAN_MAX_N_CPU_MOE {
         notes.push("This card is below the ~10 GiB the F16 tower stack needs even with every MoE layer on the CPU; expect swapping or OOM. Use Q8 towers and a smaller context, or a bigger card.".to_string());

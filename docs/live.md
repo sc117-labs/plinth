@@ -31,15 +31,17 @@ no cloud service or API key. Chat composer dictation uses the same shared local 
   only). The planner scales its measured Q4_K_M estimate and per-layer `--n-cpu-moe` saving by the
   selected GGUF's size (larger Q5/Q6 tiers offload more), and Auto context defaults to the measured
   32,768 tokens; a longer manual context charges its F16 KV cache (~20 KiB/token) against the same
-  VRAM budget and raises `--n-cpu-moe`. It was tested
-  on an RTX 4080 SUPER (Vulkan on NVIDIA): voice, tools, TTS and screenshot
-  comprehension worked; packed VPM image inputs were bit-identical to CUDA and the 66x2048 VPM
-  embeddings had cosine 0.9987 with the same answer, at n=30 omni compute p50/p95 730/1140 ms
-  versus CUDA 611/889 ms. On the single real AMD check so far (Radeon 610M iGPU), model, vision,
-  TTS and vocoder loaded on Vulkan but `omni_init` aborted in the audio encoder; the draft bundle
-  falls back to integrated GPUs (IGPU) in the APM path and repairs the CPU-only Whisper fallback,
-  pending a rerun on that laptop. Speed, real-time behaviour, driver features and vision accuracy on
-  AMD and Intel cards remain unproven.
+  VRAM budget and raises `--n-cpu-moe`. The fixed part of the estimate covers the F16 companion
+  files (vision, audio, TTS projector, Token2Wav) plus 32k KV and runtime for every tier; only
+  the LLM weights scale with the selected Q4/Q5/Q6 file. It was tested on an RTX 4080 SUPER
+  (Vulkan on NVIDIA): voice, tools, TTS and screenshot comprehension worked; packed VPM image
+  inputs were bit-identical to CUDA and the 66x2048 VPM embeddings had cosine 0.9987 with the same
+  answer, at n=30 omni compute p50/p95 730/1140 ms versus CUDA 611/889 ms. **AMD and Intel are
+  experimental and not tested end-to-end:** one diagnostic run on a Radeon 610M iGPU with the
+  revised bundle reached `omni_init` HTTP 200 with the audio encoder and vision on Vulkan0 (no
+  assertion), but that 16 GiB shared-RAM laptop ran out of RAM during the first session prefill
+  before any spoken reply, tool or screenshot result. Speed, real-time behaviour, driver features
+  and vision accuracy on AMD and Intel cards remain unproven.
 - **Video memory and RAM**: the FIT tier benchmarks start at **8 GB VRAM** (Q3_K_M, Q4_K_S) and
   recommend **16 GB** (Q4_K_S). An 8 GB card runs the low tiers (Q3_K_M, Q4_K_S) with about **16 GB
   of free system RAM**, so a 16 GB machine is not enough; **32 GB installed** is recommended for

@@ -222,20 +222,39 @@ fn vulkan_plan_sizes_n_cpu_moe_from_dedicated_vram_and_warns_not_refuses() {
     assert_eq!(p["ram_short"], false);
     assert_eq!(p["warning"], "vulkan_experimental");
 
-    // A larger model tier scales both the process estimate and per-layer MoE saving: a 28 GiB
-    // GGUF on a 32 GB card no longer reports n_cpu_moe=0 with the Q4-sized 27,832 MiB estimate.
-    let (base_q4, layer_q4) = vulkan_model_baseline_mib(Some(21_166_323_776));
-    assert!((base_q4 - 27_832.0).abs() < 2.0, "Q4_K_M baseline stays the measured peak, got {base_q4}");
-    assert!((layer_q4 - 440.0).abs() < 1.0);
-    let (base_big, layer_big) = vulkan_model_baseline_mib(Some(28u64 << 30));
-    assert!(base_big > 36_000.0 && layer_big > 600.0);
+    // Companion files (vision/audio/TTS/Token2Wav F16 + 32k KV + runtime) are the fixed
+    // 7,646 MiB overhead, independent of the selected LLM tier and already included in every
+    // estimate below. Q4_K_S/Q4_K_M/Q6_K regressions use the exact FIT tier byte sizes.
+    assert!((VULKAN_FIXED_OVERHEAD_MIB - 7_646.0).abs() < 2.0, "fixed overhead must cover the F16 companions + 32k KV + runtime, got {VULKAN_FIXED_OVERHEAD_MIB}");
+    let (base_q4m, layer_q4m) = vulkan_model_baseline_mib(Some(21_166_323_776));
+    assert!((base_q4m - 27_832.0).abs() < 2.0, "Q4_K_M baseline stays the measured peak, got {base_q4m}");
+    assert!((layer_q4m - 440.0).abs() < 1.0);
+    let q4s_bytes = FIT_TIERS.iter().find(|t| t.id == "Q4_K_S").unwrap().bytes;
+    let q6_bytes = FIT_TIERS.iter().find(|t| t.id == "Q6_K").unwrap().bytes;
+    let (base_q4s, layer_q4s) = vulkan_model_baseline_mib(Some(q4s_bytes));
+    assert!(base_q4s < base_q4m && base_q4s > VULKAN_FIXED_OVERHEAD_MIB + 17_000.0, "Q4_K_S includes companions + smaller weights: {base_q4s}");
+    assert!(layer_q4s < 440.0 && layer_q4s > 350.0);
+    let (base_q6, layer_q6) = vulkan_model_baseline_mib(Some(q6_bytes));
+    assert!(base_q6 > 34_000.0 && base_q6 < 35_500.0, "Q6_K includes companions + 27,044 MiB weights: {base_q6}");
+    assert!(layer_q6 > 580.0 && layer_q6 < 610.0);
+    // Q4_K_S on a 16 GB card fits with n_cpu_moe; Q6_K on a 32 GB card must offload instead of
+    // reporting the Q4-sized n=0 fit; Q6_K on a 24 GB card offloads more.
+    let rtx16 = hw(vec![gpu("NVIDIA GeForce RTX 4080 SUPER 16G", 15_000, "GPU-16")]);
+    let p_q4s = plan_params_vulkan_with_size(&rtx16, &json!({}), Some(q4s_bytes)).unwrap();
+    assert!(p_q4s["n_cpu_moe"].as_u64().unwrap() > 0);
+    assert!(p_q4s["vram_estimate_mib"].as_u64().unwrap() <= 15_000 - 1024);
     let rtx32 = hw(vec![gpu("NVIDIA GeForce RTX 4080 SUPER", 29_000, "GPU-a")]);
-    let p_q4 = plan_params_vulkan_with_size(&rtx32, &json!({}), Some(21_166_323_776)).unwrap();
-    assert_eq!(p_q4["n_cpu_moe"], 0);
-    let p_big = plan_params_vulkan_with_size(&rtx32, &json!({}), Some(28u64 << 30)).unwrap();
-    assert!(p_big["n_cpu_moe"].as_u64().unwrap() > 0, "larger tier must offload MoE layers");
-    assert_eq!(p_big["model_layer_saving_mib"].as_u64().unwrap(), layer_big.round() as u64);
-    assert_eq!(p_big["model_bytes"], (28u64 << 30));
+    let p_q4m = plan_params_vulkan_with_size(&rtx32, &json!({}), Some(21_166_323_776)).unwrap();
+    assert_eq!(p_q4m["n_cpu_moe"], 0);
+    let p_q6 = plan_params_vulkan_with_size(&rtx32, &json!({}), Some(q6_bytes)).unwrap();
+    assert!(p_q6["n_cpu_moe"].as_u64().unwrap() > 0, "Q6_K larger tier must offload MoE layers");
+    assert!(p_q6["vram_estimate_mib"].as_u64().unwrap() <= 29_000 - 1024);
+    assert_eq!(p_q6["model_layer_saving_mib"].as_u64().unwrap(), layer_q6.round() as u64);
+    assert_eq!(p_q6["model_bytes"], q6_bytes);
+    let rtx24 = hw(vec![gpu("NVIDIA GeForce RTX 4090", 23_000, "GPU-24")]);
+    let p_q6_24 = plan_params_vulkan_with_size(&rtx24, &json!({}), Some(q6_bytes)).unwrap();
+    assert!(p_q6_24["n_cpu_moe"].as_u64().unwrap() > p_q6["n_cpu_moe"].as_u64().unwrap());
+    assert!(p_q6_24["vram_estimate_mib"].as_u64().unwrap() <= 23_000 - 1024);
 }
 
 #[test]
