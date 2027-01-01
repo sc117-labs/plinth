@@ -1096,6 +1096,7 @@ test('preset voices: built-in default, pinned on-demand downloads, restart line 
   assert.match(rust, /expected_size: Some/);
   assert.match(rust, /sha256: "[0-9a-f]{64}"/);
   assert.match(rust, /pub const VOICE_REPO: &str = "SC117\/Plinth-Live-Voices"/);
+  assert.match(rust, /pub const VOICE_REPO_REVISION: &str = "[0-9a-f]{40}"/);
   assert.match(rust, /pub const VOICE_DEFAULT: &str = "default"/);
   for (const id of ['qingling', 'xiyin', 'lively_girl', 'warm_female', 'cool_female', 'calm_male', 'bright_male', 'neutral']) {
     assert.match(rust, new RegExp(`id: "${id}"`), id);

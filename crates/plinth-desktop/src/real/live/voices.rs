@@ -16,11 +16,12 @@ use std::sync::{atomic::Ordering, Arc, Mutex};
 use tauri::{AppHandle, Emitter};
 
 pub const VOICE_DEFAULT: &str = "default";
-/// The repository the pinned voice files are published to (Hugging Face, mirrored on ModelScope and
-/// reachable through the configured hf-mirror endpoints). The revision is `main`; the size and
-/// SHA-256 below are the pin: a changed file is refused instead of loaded.
+/// The repository the pinned voice files are published to (Hugging Face, reachable directly and
+/// through the configured hf-mirror endpoint; ModelScope-first falls back to Hugging Face). The
+/// revision is the immutable commit that first published all eight voices; the size and SHA-256
+/// below are pinned too, so a later commit or mirror serving other bytes cannot change a download.
 pub const VOICE_REPO: &str = "SC117/Plinth-Live-Voices";
-pub const VOICE_REPO_REVISION: &str = "main";
+pub const VOICE_REPO_REVISION: &str = "8d4a2eaa653556685b32a76ae96f7a1c15e8220f";
 pub const VOICE_PROMPT_CACHE: &str = "prompt_cache.gguf";
 pub const VOICE_REFERENCE: &str = "reference.wav";
 pub const SELECTED_VOICE_KEY: &str = "live_voice_selected";

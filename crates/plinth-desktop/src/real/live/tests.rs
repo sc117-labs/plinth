@@ -1505,6 +1505,8 @@ const VOICE_TEST_FILES: &[voices::VoiceFile] = &[
 
 #[test]
 fn voice_catalogue_pins_sizes_hashes_and_keeps_the_builtin_default() {
+    assert_eq!(voices::VOICE_REPO_REVISION.len(), 40, "the voice repository revision is a pinned commit");
+    assert!(voices::VOICE_REPO_REVISION.bytes().all(|b| b.is_ascii_hexdigit()));
     let ids: Vec<&str> = voices::VOICE_PRESETS.iter().map(|v| v.id).collect();
     assert_eq!(ids, ["qingling", "xiyin", "lively_girl", "warm_female", "cool_female", "calm_male", "bright_male", "neutral"]);
     assert!(voices::find_voice("default").is_none(), "the built-in default is not a downloadable preset");
@@ -1622,4 +1624,59 @@ fn session_init_with_voice_adds_the_reference_audio_segment_and_default_stays_un
     assert_eq!(rsegs.len(), 6);
     assert_eq!(rsegs[2]["text"], "earlier recap");
     assert_eq!(rsegs[4]["kind"], "audio");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "network: downloads a pinned voice anonymously from Hugging Face, hf-mirror and the ModelScope-first fallback"]
+async fn real_voice_download_anonymous_from_hf_mirror_and_both_source_orders() {
+    use plinth_runtime::download::source::SourceOrder;
+    use super::voices;
+    let cases: Vec<(&str, SourceOrder, Vec<&str>, Option<Vec<&str>>, &str)> = vec![
+        ("official-hf", SourceOrder::HuggingFaceOnly, vec!["https://huggingface.co"], None, "huggingface.co"),
+        ("hf-mirror", SourceOrder::HuggingFaceOnly, vec!["https://hf-mirror.com"], None, "hf-mirror.com"),
+        ("huggingface-first", SourceOrder::HuggingFaceFirst, vec!["https://hf-mirror.com", "https://huggingface.co"], None, ""),
+        ("modelscope-first-fallback", SourceOrder::ModelScopeFirst, vec!["https://hf-mirror.com", "https://huggingface.co"], Some(vec!["https://modelscope.cn"]), ""),
+    ];
+    for (name, order, endpoints, ms_endpoints, expect_endpoint) in cases {
+        let d = tempfile::tempdir().unwrap();
+        let app = Arc::new(App::for_test(&d.path().join("profile")));
+        app.ui.lock().unwrap()["notifications"] = json!(false);
+        let lib = d.path().join("library");
+        std::fs::create_dir_all(&lib).unwrap();
+        {
+            let mut s = app.settings.lock().unwrap();
+            s.active_library = Some(lib.clone());
+            s.source_order = order;
+            s.endpoints = endpoints.iter().map(|s| s.to_string()).collect();
+            s.hf_token = None;
+            s.modelscope_token = None;
+            if let Some(ms) = ms_endpoints {
+                s.modelscope_endpoints = ms.iter().map(|s| s.to_string()).collect();
+            }
+        }
+        let handle = real_handle(&app).await;
+        let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let sink = events.clone();
+        use tauri::Listener;
+        handle.listen("task://progress", move |event| {
+            if let Ok(v) = serde_json::from_str::<Value>(event.payload()) {
+                sink.lock().unwrap().push(v);
+            }
+        });
+        let task = format!("voice-download-{name}");
+        let ctl = Arc::new(crate::real::state::TaskCtl::default());
+        let dir = voices::download_voice(app.clone(), handle.clone(), task, ctl, "qingling")
+            .await
+            .unwrap_or_else(|e| panic!("{name}: download failed: {e}"));
+        let preset = voices::find_voice("qingling").unwrap();
+        assert_eq!(voices::check_voice_dir(&dir, preset), voices::VoiceCheck::Ready, "{name}: verified files");
+        assert_eq!(dir, voices::voice_dir(&lib, "qingling"), "{name}: library layout");
+        let evs = events.lock().unwrap().clone();
+        assert!(evs.iter().any(|e| e["kind"] == "live_voice" && e["state"] == "done"), "{name}: no done event: {evs:?}");
+        let seen: Vec<String> = evs.iter().filter_map(|e| e["endpoint"].as_str().map(str::to_string)).collect();
+        println!("{name}: endpoints={seen:?}");
+        if !expect_endpoint.is_empty() {
+            assert!(seen.iter().any(|e| e.contains(expect_endpoint)), "{name}: expected {expect_endpoint} in {seen:?}");
+        }
+    }
 }
