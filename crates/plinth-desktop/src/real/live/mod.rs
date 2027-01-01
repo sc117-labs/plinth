@@ -58,6 +58,9 @@ pub struct Live {
     pub voice: vconfirm::VoiceState,
     /// Local user speech captions (VAD + shared recognizer) and the model-playback gate for them.
     pub speech: speech::SpeechBridge,
+    /// Serializes changing the chosen engine folder (`live_engine_dir`) with superseded-folder
+    /// cleanup, so cleanup's protected-path snapshot and removal cannot interleave a new choice.
+    pub path_gate: tokio::sync::Mutex<()>,
 }
 
 impl Live {
@@ -80,6 +83,7 @@ impl Live {
             agent: agent::Hub::new(),
             voice: vconfirm::VoiceState::default(),
             speech: speech::SpeechBridge::new(),
+            path_gate: tokio::sync::Mutex::new(()),
         }
     }
 }
@@ -127,6 +131,9 @@ pub fn component_installed(app: &App) -> bool {
 /// user's chosen engine folder and the executable of a running/held engine are passed as protected
 /// paths so such a folder is never removed while in use. Failures are ignored and never block Live.
 pub async fn cleanup_superseded_engine_folders(app: &Arc<App>, handle: Option<&AppHandle>) {
+    // Hold the path-change gate through snapshot and removal: `live_set_paths` takes the same
+    // gate, so a folder chosen while cleanup runs cannot be snapshotted as unprotected and deleted.
+    let _paths = app.live.path_gate.lock().await;
     let root = app.library_root().await;
     let (override_dir, _) = engine::configured_dir_override(app);
     let running_exe = { app.live.engine.lock().await.as_ref().map(|e| e.exe.clone()) };

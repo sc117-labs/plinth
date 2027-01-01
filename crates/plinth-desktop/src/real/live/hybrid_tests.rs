@@ -1602,6 +1602,27 @@ async fn superseded_live_engine_cleanup_removes_old_and_keeps_user_chosen() {
     assert!(current.is_dir(), "current engine kept");
 }
 
+#[tokio::test]
+async fn superseded_live_engine_cleanup_waits_for_path_gate_and_protects_new_choice() {
+    let d = tempfile::tempdir().unwrap();
+    let library = d.path().join("library");
+    let old = write_superseded_live_engine(&library, "0.1.0");
+    let current = write_verified_current_vulkan(&library);
+    let app = Arc::new(App::for_test(&d.path().join("profile-gate")));
+    app.settings.lock().unwrap().active_library = Some(library.clone());
+    // Hold the same gate `live_set_paths` and cleanup share; cleanup must wait before snapshot/removal.
+    let gate = app.live.path_gate.lock().await;
+    let cleaner = app.clone();
+    let task = tokio::spawn(async move { super::super::cleanup_superseded_engine_folders(&cleaner, None).await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(old.is_dir(), "cleanup waits for the path gate");
+    super::super::set_paths(&app, Some(&old.display().to_string()), None);
+    drop(gate);
+    task.await.unwrap();
+    assert!(old.is_dir(), "newly chosen superseded folder is protected after cleanup resumes");
+    assert!(current.is_dir(), "current engine kept");
+}
+
 #[test]
 fn selecting_a_vulkan_engine_folder_on_a_cuda_card_reports_vulkan_backend() {
     let d = tempfile::tempdir().unwrap();

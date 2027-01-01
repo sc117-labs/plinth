@@ -17,6 +17,7 @@
 //! file. The archive is kept while an install is cancelled or fails so the next attempt resumes.
 
 use std::collections::HashMap;
+use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -646,20 +647,65 @@ fn is_plinth_live_engine_install(version_dir: &Path, version: &str) -> bool {
     false
 }
 
-/// Lexical "path is inside dir or equal" check without following links; case-insensitive on Windows.
-fn path_within(path: &Path, dir: &Path) -> bool {
-    fn norm(p: &Path) -> Vec<String> {
-        let absolute = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
-        absolute
-            .components()
-            .map(|c| {
-                let s = c.as_os_str().to_string_lossy().into_owned();
-                if cfg!(windows) { s.to_ascii_lowercase() } else { s }
-            })
-            .collect()
+/// Resolve symlinks/junctions in `path` without requiring the leaf to exist: canonicalize the
+/// longest existing ancestor and re-append the remaining components. `None` means the path exists
+/// but could not be resolved safely (or has no resolvable ancestor); callers then refuse to delete.
+fn resolve_path_aliases(path: &Path) -> Option<PathBuf> {
+    if let Ok(resolved) = fs::canonicalize(path) {
+        return Some(resolved);
     }
-    let (path, dir) = (norm(path), norm(dir));
+    if fs::symlink_metadata(path).is_ok() {
+        return None;
+    }
+    let absolute = std::path::absolute(path).ok()?;
+    let mut tail: Vec<OsString> = Vec::new();
+    let mut cur = absolute.as_path();
+    loop {
+        if let Ok(resolved) = fs::canonicalize(cur) {
+            let mut out = resolved;
+            for name in tail.iter().rev() {
+                out.push(name);
+            }
+            return Some(out);
+        }
+        let parent = cur.parent()?;
+        let name = cur.file_name()?.to_os_string();
+        tail.push(name);
+        cur = parent;
+    }
+}
+
+fn path_components(path: &Path) -> Vec<String> {
+    path.components()
+        .map(|c| {
+            let s = c.as_os_str().to_string_lossy().into_owned();
+            if cfg!(windows) { s.to_ascii_lowercase() } else { s }
+        })
+        .collect()
+}
+
+fn components_within(path: &[String], dir: &[String]) -> bool {
     path.len() >= dir.len() && path[..dir.len()] == dir[..]
+}
+
+/// True when any protected path equals, contains or lies inside `version_dir`, comparing both
+/// resolved filesystem paths (junctions/symlinks) and path spellings. If a path cannot be resolved
+/// safely, returns true so the folder is not deleted.
+fn is_protected_folder(version_dir: &Path, protected: &[PathBuf]) -> bool {
+    let Some(version_real) = resolve_path_aliases(version_dir) else { return true };
+    let version_real = path_components(&version_real);
+    let version_abs = path_components(&std::path::absolute(version_dir).unwrap_or_else(|_| version_dir.to_path_buf()));
+    for p in protected {
+        let Some(p_real) = resolve_path_aliases(p) else { return true };
+        let p_real = path_components(&p_real);
+        let p_abs = path_components(&std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()));
+        for (a, b) in [(&p_real, &version_real), (&p_abs, &version_abs), (&p_real, &version_abs), (&p_abs, &version_real)] {
+            if components_within(a, b) || components_within(b, a) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Removes superseded Plinth-installed Live engine version folders under
@@ -698,7 +744,7 @@ pub fn cleanup_superseded_versions(lib: &Library, protected: &[PathBuf]) -> Vec<
         if !is_plinth_live_engine_install(&version_dir, &version) {
             continue;
         }
-        if protected.iter().any(|p| path_within(p, &version_dir) || path_within(&version_dir, p)) {
+        if is_protected_folder(&version_dir, protected) {
             continue;
         }
         if fsretry::remove_dir_all(&version_dir).is_ok() {
@@ -1394,6 +1440,48 @@ mod tests {
         fs::write(stray.join("mine.txt"), b"user data").unwrap();
         assert!(cleanup_superseded_versions(&lib, &[]).is_empty());
         assert!(stray.join("mine.txt").is_file());
+    }
+
+    #[cfg(windows)]
+    fn directory_alias(link: &Path, target: &Path) -> bool {
+        std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    #[cfg(unix)]
+    fn directory_alias(link: &Path, target: &Path) -> bool {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+
+    #[cfg(not(any(windows, unix)))]
+    fn directory_alias(_link: &Path, _target: &Path) -> bool {
+        false
+    }
+
+    #[test]
+    fn cleanup_keeps_chosen_engine_selected_through_directory_alias() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let old = write_superseded_engine_folder(&lib, "0.1.0", true);
+        let _vk = write_healthy_current_vulkan(&lib);
+        let alias = t.path().join("chosen-engine-link");
+        assert!(directory_alias(&alias, &old.join(WINDOWS_X64_PLATFORM)), "test needs a junction or symlink alias");
+        let removed = cleanup_superseded_versions(&lib, &[alias.clone()]);
+        assert!(removed.is_empty(), "a chosen alias protects the superseded folder: {removed:?}");
+        assert!(old.is_dir());
+        let alias_root = t.path().join("chosen-version-link");
+        assert!(directory_alias(&alias_root, &old));
+        assert!(cleanup_superseded_versions(&lib, &[alias_root]).is_empty());
+        assert!(old.is_dir());
+        assert!(cleanup_superseded_versions(&lib, &[alias]).is_empty());
+        let removed = cleanup_superseded_versions(&lib, &[]);
+        assert_eq!(removed, vec![old.clone()]);
+        assert!(!old.exists());
     }
 
     #[test]

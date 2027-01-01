@@ -588,6 +588,9 @@ pub struct LivePathsReq {
 
 #[tauri::command]
 pub async fn live_set_paths(handle: AppHandle, app: A<'_>, req: LivePathsReq) -> R<Value> {
+    // Same gate as superseded-engine cleanup, so a newly chosen folder cannot be deleted by a
+    // cleanup that snapshotted the old choice.
+    let _paths = app.inner().live.path_gate.lock().await;
     super::set_paths(app.inner(), req.engine_dir.as_deref(), req.model_dir.as_deref());
     let _ = handle;
     Ok(super::status(app.inner()).await)
