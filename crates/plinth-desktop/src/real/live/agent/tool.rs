@@ -149,7 +149,7 @@ fn work_started_result(access: Access) -> Value {
     })
 }
 
-async fn start_work(app: &Arc<App>, session_gen: Option<u64>, task: String) -> (bool, Value) {
+async fn start_work(app: &Arc<App>, session_gen: Option<u64>, task: String, call_epoch: u64) -> (bool, Value) {
     let hub = &app.live.agent;
     let Some(folder) = super::folder(app) else {
         return (false, json!({ "status": "no_folder", "message": "还没有选工作文件夹。请用户在 Live 设置里点选择文件夹，选好后再试。" }));
@@ -180,8 +180,9 @@ async fn start_work(app: &Arc<App>, session_gen: Option<u64>, task: String) -> (
     }
     let launch: super::hub::Launcher = Arc::new(move || defs::launch_for(&root, defs::def("pi").expect("Pi is defined")));
     let req = TaskRequest { agent: spec.clone(), task, folder, launch, access, pi: Some(driver) };
-    match hub.start_work(req) {
+    match hub.start_work_for(req, call_epoch) {
         Ok(_) => (true, work_started_result(access)),
+        Err(e) if e == "call_ended" => (false, err_result("call_ended", "the Live call ended before this task could start")),
         Err(_) => (false, json!({ "status": "busy", "message": "已经有一个任务在进行，等它做完或让用户说停下。" })),
     }
 }
@@ -192,6 +193,9 @@ pub async fn run_tool(app: &Arc<App>, name: &str, arguments: Option<&Value>) -> 
 }
 
 async fn run_tool_for(app: &Arc<App>, handle: Option<&AppHandle>, session_gen: Option<u64>, name: &str, arguments: Option<&Value>) -> (bool, Value) {
+    // Captured before any await: a call that ends while readiness/agent probes are in flight must
+    // reject the launch even if a new call starts before launch_run runs.
+    let call_epoch = app.live.agent.call_ticket();
     if let Some(gen) = session_gen {
         if !session_alive(app, gen).await {
             return session_closed();
@@ -215,7 +219,7 @@ async fn run_tool_for(app: &Arc<App>, handle: Option<&AppHandle>, session_gen: O
                 Err("empty") => return (false, err_result("empty_task", "the task is empty")),
                 Err(_) => return (false, json!({ "status": "error", "error": { "code": "task_too_long", "detail": "任务超过两千字，请精简后再试。" } })),
             };
-            return start_work(app, session_gen, task).await;
+            return start_work(app, session_gen, task, call_epoch).await;
         }
         TASK_LINE_TOOL => {
             if let Some(k) = args.keys().find(|k| k.as_str() != "line") {
@@ -269,7 +273,7 @@ async fn run_tool_for(app: &Arc<App>, handle: Option<&AppHandle>, session_gen: O
             };
             // Pi (and 派) is the model's own tool backend, so a request naming it is done directly instead of handed over.
             if def.source == defs::Source::Pi {
-                return start_work(app, session_gen, task).await;
+                return start_work(app, session_gen, task, call_epoch).await;
             }
             let infos = super::infos(app).await;
             if let Some(gen) = session_gen {
@@ -284,9 +288,6 @@ async fn run_tool_for(app: &Arc<App>, handle: Option<&AppHandle>, session_gen: O
             let Some(folder) = super::folder(app) else {
                 return (false, json!({ "status": "no_folder", "message": "还没有选工作文件夹。请用户在 Live 设置里点选择文件夹，选好后再试。" }));
             };
-            if hub.active_run().is_some() {
-                return (false, json!({ "status": "busy", "message": "已经有一个任务在进行，等它做完或让用户说停下。" }));
-            }
             let Some(spec) = spec_of(def) else { return (false, err_result("unknown_agent", "no agent with that name")) };
             let root = app.library_root().await;
             if let Some(gen) = session_gen {
@@ -299,22 +300,26 @@ async fn run_tool_for(app: &Arc<App>, handle: Option<&AppHandle>, session_gen: O
             let req = TaskRequest { agent: spec.clone(), task, folder, launch, access, pi: None };
             if access == defs::Access::Full {
                 // full access: sent at once, no card; the run is on screen with a Stop button
-                return match hub.start_now(req) {
+                return match hub.start_now_for(req, call_epoch) {
                     Ok(_) => (true, json!({
                         "status": "sent",
                         "agent": spec.name,
                         "access": "full",
                         "message": "已经直接发给它了（用户开了完全访问），不会再逐步问用户。简短告诉用户已经开始，之后会有事件告诉你。",
                     })),
+                    Err(e) if e == "call_ended" => (false, err_result("call_ended", "the Live call ended before this task could start")),
                     Err(_) => (false, json!({ "status": "busy", "message": "已经有一个任务在进行，等它做完或让用户说停下。" })),
                 };
             }
-            hub.propose_task(req);
-            (true, json!({
-                "status": "waiting_for_answer",
-                "agent": spec.name,
-                "message": "任务已经放在屏幕上。请用一句话告诉用户要交给谁做什么并问可不可以；用户点击发送或说话同意（你调用 answer_confirm）后才会发出，之后会有事件告诉你。",
-            }))
+            match hub.propose_task_for(req, call_epoch) {
+                Ok(_) => (true, json!({
+                    "status": "waiting_for_answer",
+                    "agent": spec.name,
+                    "message": "任务已经放在屏幕上。请用一句话告诉用户要交给谁做什么并问可不可以；用户点击发送或说话同意（你调用 answer_confirm）后才会发出，之后会有事件告诉你。",
+                })),
+                Err(e) if e == "call_ended" => (false, err_result("call_ended", "the Live call ended before this task could be proposed")),
+                Err(e) => (false, err_result("not_ready", &e)),
+            }
         }
         other => (false, err_result("unknown_tool", other)),
     }

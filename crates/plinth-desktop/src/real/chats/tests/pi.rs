@@ -916,3 +916,35 @@ async fn steer_sends_a_line_to_the_running_pi_turn_and_the_reply_uses_it() {
     assert!(last.contains("请用中文回答"), "rebuilding the Pi session replays the saved steering message: {last}");
     rig.app.chats.close(Leaving::Quit).await;
 }
+
+
+#[tokio::test]
+async fn steering_invalidates_an_already_reused_process_key() {
+    let mut rig = rig_with(|app| app.instance.lock().unwrap().ctx = 8192);
+    install_fake(&rig);
+    let server = Server::new().await;
+    rig.run_local(&server, "llama_cpp");
+    let ws = workspace(&rig, "ws-steer-reused");
+    let (id, version) = create_pi(&rig, &ws, None, None).await;
+    // Turn 1 finishes healthy and records the process as reusable for its reply path.
+    let t1 = rig.send(id, None, version, "first").await;
+    let done1 = rig.done(&t1["request"]).await;
+    assert_eq!(done1["status"], "done");
+    let pid = info(&ws)["pid"].as_u64().unwrap_or(0);
+    let reply1 = t1["reply"].as_i64().unwrap();
+
+    // Turn 2 continues from that reply and reuses the same process; steering during it must clear the old key.
+    let t2 = rig.send(id, Some(reply1), done1["version"].as_i64().unwrap(), "WAITSTEER now").await;
+    let request = t2["request"].as_str().unwrap().to_string();
+    assert!(rig.app.chats.steer_pi(id, &request, "steer on reused process".into()), "steering works on a reused turn");
+    let done2 = rig.done(&t2["request"]).await;
+    assert_eq!(done2["status"], "done", "{done2}");
+    assert_eq!(info(&ws)["pid"].as_u64().unwrap_or(0), pid, "turn 2 reused the first turn's live process");
+
+    // Branching again from reply1 has the turn-1 history key; it must rebuild instead of reusing the steered process.
+    let t3 = rig.send(id, Some(reply1), done2["version"].as_i64().unwrap(), "history:").await;
+    let done3 = rig.done(&t3["request"]).await;
+    assert_eq!(done3["status"], "done", "{done3}");
+    assert_ne!(info(&ws)["pid"].as_u64().unwrap_or(0), pid, "steering cleared the earlier reuse key so the branch rebuilds");
+    rig.app.chats.close(Leaving::Quit).await;
+}

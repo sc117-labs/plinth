@@ -5289,5 +5289,6 @@
   "msg.live_task_line_stopping": "The task is stopping, so that line was not sent",
   "msg.live_task_line_invalid": "That line could not be added to the task",
   "msg.live_task_line_too_many": "Too many lines are already waiting; wait for the task to process some and try again",
-  "msg.live_task_line_too_long": "That line is too long; a web-search addition can be at most 300 characters"
+  "msg.live_task_line_too_long": "That line is too long; a web-search addition can be at most 300 characters",
+  "msg.live_agent_stop_invalid": "That stop request is invalid; refresh the page and try again"
 }

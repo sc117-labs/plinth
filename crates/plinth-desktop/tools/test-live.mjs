@@ -1600,6 +1600,8 @@ test('task activity: elapsed, steps, add-a-line by typing or voice, and the hang
   assert.match(readFileSync(path.join(desktop, 'src/real/chats/pi/turn.rs'), 'utf8'), /s\.add_steering\(reply, &line\)/);
   assert.match(readFileSync(path.join(desktop, 'src/real/chats/pi/turn.rs'), 'utf8'), /let mut had_steer = false;/);
   assert.match(readFileSync(path.join(desktop, 'src/real/chats/pi/turn.rs'), 'utf8'), /if status == Status::Done && !had_steer/);
+  assert.match(readFileSync(path.join(desktop, 'src/real/chats/pi/turn.rs'), 'utf8'), /runtime\.forget_reusable\(generation\);/);
+  assert.match(readFileSync(path.join(desktop, 'src/real/chats/pi/mod.rs'), 'utf8'), /pub\(super\) fn forget_reusable\(&self, generation: u64\)/);
   assert.match(readFileSync(path.join(desktop, '../plinth-chatstore/src/turns.rs'), 'utf8'), /pub fn add_steering\(&self, reply: MessageId, content: &str\)/);
   assert.match(readFileSync(path.join(desktop, '../plinth-chatstore/src/turns.rs'), 'utf8'), /Anchor to the generating reply and its existing steering messages/);
   assert.match(readFileSync(path.join(desktop, '../plinth-chatstore/src/turns.rs'), 'utf8'), /parent_id = \?2 AND role = 'user'/);

@@ -260,6 +260,17 @@ fn fake_agent_main() {
                     p.perm_sent = true;
                     send(json!({ "jsonrpc": "2.0", "id": 901, "method": "fs/read_text_file", "params": { "sessionId": sid, "path": "C:/secret.txt" } }));
                 }
+                "LATEPERM" if !p.perm_sent => {
+                    let delay_ms = std::env::var("FAKE_PERM_DELAY_MS").ok().and_then(|s| s.parse::<u64>().ok()).unwrap_or(180);
+                    if p.started.elapsed() >= Duration::from_millis(delay_ms) {
+                        p.perm_sent = true;
+                        send(json!({ "jsonrpc": "2.0", "method": "session/update", "params": { "sessionId": sid, "update": { "sessionUpdate": "tool_call", "toolCallId": "t9", "title": "Run a command", "kind": "execute", "status": "pending" } } }));
+                        send(json!({ "jsonrpc": "2.0", "id": 903, "method": "session/request_permission", "params": {
+                            "sessionId": sid,
+                            "toolCall": { "toolCallId": "t9", "title": "Run `echo later`", "kind": "execute", "status": "pending", "rawInput": { "command": "echo later" } },
+                            "options": [{ "optionId": "once", "name": "Once", "kind": "allow_once" }, { "optionId": "no", "name": "No", "kind": "reject_once" }] } }));
+                    }
+                }
                 "FOREIGN" if !p.perm_sent => {
                     p.perm_sent = true;
                     send(json!({ "jsonrpc": "2.0", "id": 902, "method": "session/request_permission", "params": { "sessionId": "not-ours", "toolCall": { "toolCallId": "x", "title": "x", "kind": "execute" }, "options": [{ "optionId": "once", "name": "Once", "kind": "allow_once" }] } }));
@@ -1204,6 +1215,7 @@ struct FakePi {
     full: Mutex<Vec<bool>>,
     lines: Mutex<Vec<String>>,
     start_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    ready_gate: Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
     live_model: bool,
 }
 
@@ -1214,7 +1226,12 @@ impl PiDriver for FakePi {
     }
     fn ready(&self) -> BoxFut<Result<(), (String, String)>> {
         let err = self.ready_error.lock().unwrap().clone();
+        let gate = self.ready_gate.lock().unwrap().clone();
         Box::pin(async move {
+            if let Some((entered, release)) = gate {
+                entered.notify_one();
+                release.notified().await;
+            }
             match err {
                 Some(why) => Err(("pi_not_installed".to_string(), why)),
                 None => Ok(()),
@@ -2820,4 +2837,147 @@ async fn kept_task_progress_and_delayed_start_never_speak_into_a_later_call() {
     assert_eq!(last["state"], "done");
     assert!(!f.rec.said.lock().unwrap()[said_before..].iter().any(|s| s.contains("处理完了") || s.contains("已经处理完了")), "a kept completion never speaks into a later call: {:?}", &f.rec.said.lock().unwrap()[said_before..]);
     let _ = f.dir;
+}
+
+
+// ======================================================================================================
+// Implicit call end (no hang-up dialog) behaves like Let it finish for external runs; launches after
+// the sweep are rejected by the call epoch for both Stop and Let it finish.
+// ======================================================================================================
+
+#[tokio::test(flavor = "multi_thread")]
+async fn implicit_call_end_marks_external_run_call_ended_and_denies_later_approvals() {
+    let mut cfg = fast_cfg();
+    cfg.permission_timeout = Duration::from_millis(200);
+    let f = fx_with(cfg);
+    let id = f.hub.propose_task(request(&f, spec(), "LATEPERM please", &[("FAKE_PERM_DELAY_MS", "150")]));
+    f.hub.click_task(&id, true, None).await.unwrap();
+    wait_until("prompt started", || !prompts(&f).is_empty()).await;
+    let run = f.hub.current_run().unwrap();
+    let said_before = f.rec.said.lock().unwrap().len();
+    let cards_before = f.rec.cards("agent_permission").len();
+    let events_before = f.rec.events.lock().unwrap().len();
+    f.hub.on_call_end();
+    assert!(f.hub.active_run().is_some(), "an external run survives an implicit call end");
+    assert_eq!(f.hub.current_status()["state"], "running", "the run card (and its Stop control) stays on screen");
+    assert!(!log_lines(&f).iter().any(|l| l["method"] == "session/cancel"), "implicit call end does not cancel the external run");
+    wait_until("later permission answered", || log_lines(&f).iter().any(|l| l.get("response_to").is_some())).await;
+    let answered = log_lines(&f).into_iter().find(|l| l.get("response_to").is_some()).unwrap();
+    assert!(answered["text"].as_str().unwrap().contains("cancelled"), "a later approval after implicit end is denied, never allowed: {answered}");
+    assert_eq!(f.rec.cards("agent_permission").len(), cards_before, "no approval card is created after implicit call end");
+    let last = finished(&f).await;
+    assert_eq!(last["state"], "done", "the run finishes without speaking into a later call");
+    let said_after = &f.rec.said.lock().unwrap()[said_before..];
+    assert!(!said_after.iter().any(|s| s.contains("批准卡") || s.contains("完成了") || s.contains("处理完了")), "implicit end suppresses approval and completion announcements: {said_after:?}");
+    let new_events = &f.rec.events.lock().unwrap()[events_before..];
+    assert!(!new_events.iter().any(|e| e["type"] == "live.agent.status" && e["state"] == "waiting"), "no waiting-for-approval state after implicit end: {new_events:?}");
+    let _ = run;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn implicit_call_end_keeps_full_access_external_mode_and_still_can_be_stopped() {
+    let f = fx();
+    f.hub.start_now(full_request(&f, "LATEPERM full", &[("FAKE_PERM_DELAY_MS", "150")])).unwrap();
+    wait_until("prompt started", || !prompts(&f).is_empty()).await;
+    let said_before = f.rec.said.lock().unwrap().len();
+    f.hub.on_call_end();
+    wait_until("full-access later permission answered", || log_lines(&f).iter().any(|l| l.get("response_to").is_some())).await;
+    let answered = log_lines(&f).into_iter().find(|l| l.get("response_to").is_some()).unwrap();
+    assert!(answered["text"].as_str().unwrap().contains("selected:\"once\""), "full access keeps its chosen mode after an implicit end: {answered}");
+    assert!(f.rec.cards("agent_permission").is_empty());
+    let last = finished(&f).await;
+    assert_eq!((last["state"].as_str(), last["access"].as_str()), (Some("done"), Some("full")));
+    let said_after = &f.rec.said.lock().unwrap()[said_before..];
+    assert!(!said_after.iter().any(|s| s.contains("完成了") || s.contains("处理完了")), "a kept full-access run does not announce completion into a later call: {said_after:?}");
+
+    // The kept run's card Stop control remains reachable after implicit end.
+    let f2 = fx();
+    let id = f2.hub.propose_task(request(&f2, spec(), "SLOW stoppable", &[("FAKE_SLOW_MS", "1500")]));
+    f2.hub.click_task(&id, true, None).await.unwrap();
+    wait_until("slow prompt started", || !prompts(&f2).is_empty()).await;
+    let run = f2.hub.current_run().unwrap();
+    f2.hub.on_call_end();
+    assert!(f2.hub.active_run().is_some());
+    assert!(f2.hub.stop_run(&run.id).await, "the kept run can still be stopped from its card");
+    assert_eq!(finished(&f2).await["state"], "stopped");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_work_task_racing_hang_up_cannot_launch_after_the_sweep_for_either_choice() {
+    for (label, keep) in [("stop", false), ("keep", true)] {
+        let (app, _handle, _events, _rx, pi, _d) = work_test_app(&format!("conv-race-work-{label}")).await;
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        *pi.ready_gate.lock().unwrap() = Some((entered.clone(), release.clone()));
+        let app2 = app.clone();
+        let task = tokio::spawn(async move {
+            super::tool::run_tool(&app2, "work_task", Some(&json!({ "task": "must not start" }))).await
+        });
+        tokio::time::timeout(Duration::from_secs(5), entered.notified()).await.expect("Pi readiness check started");
+        app.live.agent.on_call_end_choice(keep);
+        release.notify_one();
+        let (ok, res) = tokio::time::timeout(Duration::from_secs(5), task).await.expect("work_task returned").unwrap();
+        assert!(!ok, "{label}: task must be rejected");
+        assert_eq!(res["error"]["code"], "call_ended", "{label}: {res}");
+        assert!(app.live.agent.current_run().is_none(), "{label}: no run was launched after the sweep");
+        assert!(pi.started.lock().unwrap().is_empty(), "{label}: Pi never started");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_card_send_racing_call_end_cannot_launch_after_the_sweep_for_either_choice() {
+    for (label, keep) in [("stop", false), ("keep", true)] {
+        let f = fx();
+        let id = f.hub.propose_task(request(&f, spec(), "SLOW card race", &[("FAKE_SLOW_MS", "300")]));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        f.hub.set_click_gate(entered.clone(), release.clone());
+        let hub = f.hub.clone();
+        let id2 = id.clone();
+        let click = tokio::spawn(async move { hub.click_task(&id2, true, None).await });
+        tokio::time::timeout(Duration::from_secs(5), entered.notified()).await.expect("click reached launch gate");
+        f.hub.on_call_end_choice(keep);
+        release.notify_one();
+        let res = tokio::time::timeout(Duration::from_secs(5), click).await.expect("click returned").unwrap();
+        assert_eq!(res.unwrap_err(), "call_ended", "{label}: card Send after sweep rejected");
+        assert!(f.hub.current_run().is_none(), "{label}: no run was launched after the sweep");
+        assert_eq!(f.hub.conn_count(), 0, "{label}: the agent process was never started");
+        assert!(!f.log.exists(), "{label}: no prompt reached an agent");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_task_epoch_rejects_stale_tickets_and_allows_a_new_call() {
+    let f = fx();
+    let old_ticket = f.hub.call_ticket();
+    f.hub.on_call_end_choice(true);
+    let stale = full_request(&f, "hello", &[]);
+    assert_eq!(f.hub.start_now_for(stale.clone(), old_ticket).unwrap_err(), "call_ended");
+    assert!(f.hub.current_run().is_none());
+    // A stale agent_task proposal is rejected too and leaves no pending card.
+    let stale_card = request(&f, spec(), "LATEPERM stale", &[]);
+    assert_eq!(f.hub.propose_task_for(stale_card.clone(), old_ticket).unwrap_err(), "call_ended");
+    assert!(!f.hub.has_pending_task(), "a stale proposal creates no card");
+    // A new call opens a new epoch; the old ticket still cannot launch into it.
+    f.hub.on_call_start();
+    assert_eq!(f.hub.start_now_for(stale.clone(), old_ticket).unwrap_err(), "call_ended", "an old call's ticket cannot launch into the new call");
+    assert!(f.hub.current_run().is_none());
+    assert_eq!(f.hub.propose_task_for(stale_card, old_ticket).unwrap_err(), "call_ended", "an old proposal cannot appear during a new call");
+    assert!(!f.hub.has_pending_task());
+    // A ticket captured in the new call can launch normally.
+    let fresh = f.hub.call_ticket();
+    assert_ne!(fresh, old_ticket);
+    f.hub.start_now_for(stale, fresh).unwrap();
+    assert_eq!(finished(&f).await["state"], "done");
+}
+
+#[tokio::test]
+async fn a_bad_stop_id_has_its_own_error_code_not_the_task_line_code() {
+    use tauri::Manager;
+    let d = tempfile::tempdir().unwrap();
+    let app = app_in(d.path());
+    let handle = tauri::Builder::default().any_thread().manage(app.clone()).build(tauri::generate_context!()).expect("isolated Tauri handle").handle().clone();
+    let err = super::cmds::live_agent_stop(handle.clone(), handle.state(), Some(json!({ "id": "bad\u{0001}id" }))).await.unwrap_err();
+    assert!(err.contains("live_agent_stop_invalid"), "{err}");
+    assert!(!err.contains("live_task_line_invalid"), "{err}");
 }

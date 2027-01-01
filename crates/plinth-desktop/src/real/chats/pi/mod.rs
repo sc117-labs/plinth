@@ -693,6 +693,15 @@ impl PiRuntime {
         }
     }
 
+    /// Clears the reuse key of the live process (for example when a steering line changes the
+    /// session history outside the store path the key was computed from).
+    pub(super) fn forget_reusable(&self, generation: u64) {
+        let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if st.generation == generation {
+            st.history_key = None;
+        }
+    }
+
     /// Records that a finished, healthy turn is now reflected in the live Pi session.
     pub(super) fn mark_reusable(&self, generation: u64, history_key: String) {
         let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());

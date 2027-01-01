@@ -208,6 +208,7 @@ pub async fn snapshot_json(app: &Arc<App>) -> Value {
 /// A call started: approvals the agent still waits on are shown again.
 pub fn on_call_start(app: &Arc<App>, handle: &AppHandle) {
     bind(app, handle);
+    app.live.agent.on_call_start();
     app.live.agent.reemit_pending();
 }
 

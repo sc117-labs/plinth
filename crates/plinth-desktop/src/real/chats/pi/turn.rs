@@ -275,6 +275,9 @@ async fn run(
             Next::Stop => continue,
             Next::Steer(Some(line)) => {
                 had_steer = true;
+                // Clear any reuse key left from an earlier finished turn: a later branch from that
+                // reply must not reuse this process carrying instructions outside its saved path.
+                runtime.forget_reusable(generation);
                 // Persist the accepted line in the conversation store before handing it to Pi, so the
                 // ordinary chat record and a later session rebuild both contain the instruction.
                 if on(&store, {

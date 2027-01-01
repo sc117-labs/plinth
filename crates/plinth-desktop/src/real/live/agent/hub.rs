@@ -326,6 +326,8 @@ struct PendingTask {
     id: String,
     req: TaskRequest,
     conversation: Option<String>,
+    /// Call epoch when the task card was proposed; a click from an ended/replaced call is rejected.
+    epoch: u64,
 }
 
 enum PermWire {
@@ -346,6 +348,15 @@ struct State {
     pending_task: Option<PendingTask>,
     perms: HashMap<String, PendingPerm>,
     perm_cards: HashMap<String, Value>,
+    /// True once a call ended (implicit or explicit hang-up) and until a new call starts: no task may
+    /// be launched into an ended call after its sweep.
+    call_closed: bool,
+    /// Monotonic call epoch: advanced on every call end and call start, so a request that began in an
+    /// older call cannot launch after a sweep or into a replacement call.
+    call_epoch: u64,
+    /// Test-only barrier used to hold click_task between taking its card and launch_run.
+    #[cfg(test)]
+    click_gate: Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
 }
 
 struct Inner {
@@ -543,6 +554,30 @@ impl Hub {
     }
 
     // ---- reading state --------------------------------------------------------------------------
+
+    /// The current call epoch; tool handlers capture it once at entry and pass it to launches.
+    pub fn call_ticket(&self) -> u64 {
+        self.inner.st.lock().unwrap_or_else(|p| p.into_inner()).call_epoch
+    }
+
+    /// A new call started: open the launch gate on a fresh epoch (old tickets can never match again).
+    pub fn on_call_start(&self) {
+        let mut st = self.inner.st.lock().unwrap_or_else(|p| p.into_inner());
+        st.call_closed = false;
+        st.call_epoch = st.call_epoch.wrapping_add(1);
+    }
+
+    /// Atomically closes the call epoch and takes the pending task card + active run snapshot under
+    /// the same lock launch_run uses, so a racing launch is either rejected (tombstone wins) or
+    /// included in the sweep snapshot (launch wins).
+    fn begin_call_end_sweep(&self) -> (Option<(String, Option<String>)>, Vec<Arc<Run>>) {
+        let mut st = self.inner.st.lock().unwrap_or_else(|p| p.into_inner());
+        st.call_closed = true;
+        st.call_epoch = st.call_epoch.wrapping_add(1);
+        let dropped = st.pending_task.take().map(|p| (p.id, p.conversation));
+        let active: Vec<Arc<Run>> = st.runs.iter().filter(|r| r.active()).cloned().collect();
+        (dropped, active)
+    }
 
     pub fn current_run(&self) -> Option<Arc<Run>> {
         self.inner.st.lock().unwrap_or_else(|p| p.into_inner()).runs.back().cloned()
@@ -786,12 +821,16 @@ impl Hub {
     // ---- model-side proposals ---------------------------------------------------------------------
 
     /// Puts a task on screen. The agent is not contacted. A newer proposal replaces an older card.
-    pub fn propose_task(&self, req: TaskRequest) -> String {
+    /// Errors with `call_ended` when the proposal belongs to an ended/replaced call.
+    pub fn propose_task_for(&self, req: TaskRequest, epoch: u64) -> Result<String, String> {
         let id = self.next("agent-task");
         let conversation = self.inner.sink.get().and_then(|s| s.conversation_id());
         let replaced = {
             let mut st = self.inner.st.lock().unwrap_or_else(|p| p.into_inner());
-            st.pending_task.replace(PendingTask { id: id.clone(), req: req.clone(), conversation: conversation.clone() }).map(|p| (p.id, p.conversation))
+            if st.call_closed || st.call_epoch != epoch {
+                return Err("call_ended".into());
+            }
+            st.pending_task.replace(PendingTask { id: id.clone(), req: req.clone(), conversation: conversation.clone(), epoch }).map(|p| (p.id, p.conversation))
         };
         if let Some((old, old_cid)) = replaced {
             self.rec_resolve_card(&old_cid, &old, "agent_task", "expired");
@@ -800,7 +839,12 @@ impl Hub {
         self.rec_confirm(&conversation, &id, &format!("确认把任务发给 {}：{}", req.agent.name, report::cap(&req.task.replace('\n', " "), 160)), "agent_task", "pending", "agent_confirm_task", json!({ "agent": req.agent.name, "task": report::cap(&req.task.replace('\n', " "), 160) }));
         self.live_event(json!({ "type": "live.confirm.request", "card": task_card(&id, &req) }));
         self.standalone_waiting_for_answer(&req.agent);
-        id
+        Ok(id)
+    }
+
+    pub fn propose_task(&self, req: TaskRequest) -> String {
+        let epoch = self.call_ticket();
+        self.propose_task_for(req, epoch).unwrap_or_default()
     }
 
     fn standalone_waiting_for_answer(&self, _agent: &AgentSpec) {
@@ -877,7 +921,7 @@ impl Hub {
                 _ => None,
             }
         };
-        let Some(PendingTask { id, mut req, conversation }) = pending else { return Err("expired".into()) };
+        let Some(PendingTask { id, mut req, conversation, epoch }) = pending else { return Err("expired".into()) };
         if !allow {
             self.rec_resolve_card(&conversation, &id, "agent_task", "declined");
             self.live_event(json!({ "type": "live.confirm.resolved", "id": id, "status": "declined" }));
@@ -887,18 +931,22 @@ impl Hub {
         if let Some(text) = edited {
             req.task = text;
         }
-        if self.active_run().is_some() {
-            self.rec_resolve_card(&conversation, &id, "agent_task", "expired");
-            self.live_event(json!({ "type": "live.confirm.resolved", "id": id, "status": "expired", "reason": "busy" }));
-            return Err("busy".into());
+        #[cfg(test)]
+        {
+            let gate = self.inner.st.lock().unwrap_or_else(|p| p.into_inner()).click_gate.take();
+            if let Some((entered, release)) = gate {
+                entered.notify_one();
+                release.notified().await;
+            }
         }
         let sent = format!("任务已发送给 {}：{}", req.agent.name, report::cap(&req.task.replace('\n', " "), 200));
         let (agent_name, task_text) = (req.agent.name.clone(), report::cap(&req.task.replace('\n', " "), 200));
-        let run = match self.launch_run(req, conversation.clone(), true) {
+        let run = match self.launch_run(req, conversation.clone(), true, epoch) {
             Ok(r) => r,
             Err(e) => {
+                let reason = if e == "call_ended" { "call_ended" } else { "busy" };
                 self.rec_resolve_card(&conversation, &id, "agent_task", "expired");
-                self.live_event(json!({ "type": "live.confirm.resolved", "id": id, "status": "expired", "reason": "busy" }));
+                self.live_event(json!({ "type": "live.confirm.resolved", "id": id, "status": "expired", "reason": reason }));
                 return Err(e);
             }
         };
@@ -917,13 +965,15 @@ impl Hub {
 
     /// Full access: the task is sent at once, with no card. The user sees the run on screen and can stop it.
     pub fn start_now(&self, req: TaskRequest) -> Result<Value, String> {
-        if self.active_run().is_some() {
-            return Err("busy".into());
-        }
+        let epoch = self.call_ticket();
+        self.start_now_for(req, epoch)
+    }
+
+    pub fn start_now_for(&self, req: TaskRequest, epoch: u64) -> Result<Value, String> {
         let conversation = self.inner.sink.get().and_then(|s| s.conversation_id());
         let sent = format!("任务已直接发送给 {}（完全访问）：{}", req.agent.name, report::cap(&req.task.replace('\n', " "), 200));
         let (agent_name, task_text) = (req.agent.name.clone(), report::cap(&req.task.replace('\n', " "), 200));
-        let run = self.launch_run(req, conversation.clone(), true)?;
+        let run = self.launch_run(req, conversation.clone(), true, epoch)?;
         let (tool, code, text, params) = if run.tool == super::tool::WORK_TOOL {
             (run.tool, "work_started", format!("开始处理：{task_text}"), json!({ "task": task_text }))
         } else {
@@ -935,13 +985,15 @@ impl Hub {
 
     /// The Live model does the work itself with Pi tools: start at once with no handoff card (`ask` still asks per sensitive tool call).
     pub fn start_work(&self, req: TaskRequest) -> Result<Value, String> {
-        if self.active_run().is_some() {
-            return Err("busy".into());
-        }
+        let epoch = self.call_ticket();
+        self.start_work_for(req, epoch)
+    }
+
+    pub fn start_work_for(&self, req: TaskRequest, epoch: u64) -> Result<Value, String> {
         let conversation = self.inner.sink.get().and_then(|s| s.conversation_id());
         let task_text = report::cap(&req.task.replace('\n', " "), 200);
         let access = req.access.name();
-        let run = self.launch_run(req, conversation.clone(), false)?;
+        let run = self.launch_run(req, conversation.clone(), false, epoch)?;
         self.rec_coded(&conversation, "tool", &format!("开始处理：{task_text}"), super::tool::WORK_TOOL, "running", "work_started", json!({ "task": task_text }));
         Ok(json!({ "status": "started", "run_id": run.id, "access": access }))
     }
@@ -1006,8 +1058,9 @@ impl Hub {
     }
 
     /// Makes the run, announces it and drives it in the background. The only place a message can start toward an agent.
-    /// Checking that nothing runs and adding the run happen under one lock, so two quick sends cannot both start.
-    fn launch_run(&self, req: TaskRequest, conversation: Option<String>, announce_start: bool) -> Result<Arc<Run>, String> {
+    /// The call epoch/tombstone check, the busy check and adding the run happen under one lock, so a
+    /// launch cannot slip in after a hang-up sweep and two quick sends cannot both start.
+    fn launch_run(&self, req: TaskRequest, conversation: Option<String>, announce_start: bool, epoch: u64) -> Result<Arc<Run>, String> {
         let tool = if req.pi.is_some() { super::tool::WORK_TOOL } else { "agent_task" };
         let run = Arc::new(Run {
             id: self.next("run"),
@@ -1048,6 +1101,9 @@ impl Hub {
         });
         {
             let mut st = self.inner.st.lock().unwrap_or_else(|p| p.into_inner());
+            if st.call_closed || st.call_epoch != epoch {
+                return Err("call_ended".into());
+            }
             if st.runs.iter().any(|r| r.active()) {
                 return Err("busy".into());
             }
@@ -2014,21 +2070,21 @@ impl Hub {
     /// (Pi work_task, coding agents, web searches) finish, but pending approval cards are denied at once and
     /// any later request needing permission is refused instead of shown; `keep = false` stops every active
     /// task and denies its pending cards. A task card nobody clicked is always withdrawn.
+    fn keep_run_after_call(&self, run: &Arc<Run>) {
+        let _gate = self.inner.perm_gate.lock().unwrap_or_else(|p| p.into_inner());
+        run.inner.lock().unwrap_or_else(|p| p.into_inner()).kept_after_call = true;
+        self.drop_run_perms(run, "call_ended");
+    }
+
     pub fn on_call_end_choice(&self, keep: bool) {
-        let dropped = self.inner.st.lock().unwrap_or_else(|p| p.into_inner()).pending_task.take().map(|p| (p.id, p.conversation));
+        let (dropped, active) = self.begin_call_end_sweep();
         if let Some((id, cid)) = dropped {
             self.rec_resolve_card(&cid, &id, "agent_task", "expired");
             self.live_event(json!({ "type": "live.confirm.resolved", "id": id, "status": "expired", "reason": "call_ended" }));
         }
-        let active: Vec<Arc<Run>> = {
-            let st = self.inner.st.lock().unwrap_or_else(|p| p.into_inner());
-            st.runs.iter().filter(|r| r.active()).cloned().collect()
-        };
         for run in active {
             if keep {
-                let _gate = self.inner.perm_gate.lock().unwrap_or_else(|p| p.into_inner());
-                run.inner.lock().unwrap_or_else(|p| p.into_inner()).kept_after_call = true;
-                self.drop_run_perms(&run, "call_ended");
+                self.keep_run_after_call(&run);
             } else {
                 self.cancel_run_with(&run, "call_ended", true);
             }
@@ -2042,15 +2098,11 @@ impl Hub {
     /// External coding-agent runs keep their existing survive-the-call contract, but their unanswered
     /// approval cards are denied and withdrawn too (nothing at hang-up is left approvable).
     pub fn on_call_end(&self) {
-        let dropped = self.inner.st.lock().unwrap_or_else(|p| p.into_inner()).pending_task.take().map(|p| (p.id, p.conversation));
+        let (dropped, active) = self.begin_call_end_sweep();
         if let Some((id, cid)) = dropped {
             self.rec_resolve_card(&cid, &id, "agent_task", "expired");
             self.live_event(json!({ "type": "live.confirm.resolved", "id": id, "status": "expired", "reason": "call_ended" }));
         }
-        let active: Vec<Arc<Run>> = {
-            let st = self.inner.st.lock().unwrap_or_else(|p| p.into_inner());
-            st.runs.iter().filter(|r| r.active()).cloned().collect()
-        };
         for run in active {
             if run.tool == super::tool::WORK_TOOL {
                 // A work task the user already chose to keep at hang-up survives later implicit
@@ -2067,10 +2119,10 @@ impl Hub {
                     self.cancel_run_with(&run, "call_ended", true);
                 }
             } else {
-                // An unanswered permission card is always denied when the call ends, even though an
-                // external agent's run itself keeps its existing survive-the-call contract.
-                let _gate = self.inner.perm_gate.lock().unwrap_or_else(|p| p.into_inner());
-                self.drop_run_perms(&run, "call_ended");
+                // An implicit end behaves like Let it finish for external coding-agent runs: the run
+                // survives, but it is marked call-ended so new approvals are refused, nothing is
+                // announced into a later call, and full access keeps its chosen mode.
+                self.keep_run_after_call(&run);
             }
         }
     }
@@ -2087,6 +2139,11 @@ impl Hub {
     /// stay stopped and pending approvals stay expired; only the closing gate is lifted.
     pub fn reopen(&self) {
         self.inner.stopping.store(false, Ordering::SeqCst);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_click_gate(&self, entered: Arc<tokio::sync::Notify>, release: Arc<tokio::sync::Notify>) {
+        self.inner.st.lock().unwrap_or_else(|p| p.into_inner()).click_gate = Some((entered, release));
     }
 
     #[cfg(test)]
