@@ -1455,11 +1455,14 @@ async function stopFlow() {
 async function sendTaskLine(id) {
   const root = el();
   if (!root) return;
-  const field = () => el()?.querySelector(`[data-task-line-input="${CSS.escape(String(id))}"]`);
-  const button = () => el()?.querySelector(`[data-action="live-task-line"][data-id="${CSS.escape(String(id))}"]`);
+  const key = String(id ?? '');
+  if (call.taskLineSending.has(key)) return;
+  const field = () => el()?.querySelector(`[data-task-line-input="${CSS.escape(key)}"]`);
+  const button = () => el()?.querySelector(`[data-action="live-task-line"][data-id="${CSS.escape(key)}"]`);
   const input = field();
   const text = (input?.value ?? call.taskLineDrafts.get(id) ?? '').trim();
   if (!text) { input?.focus(); return; }
+  call.taskLineSending.add(key);
   const btn = button();
   if (btn) btn.disabled = true;
   try {
@@ -1477,6 +1480,7 @@ async function sendTaskLine(id) {
     const coded = parseCoded(e);
     toast(t('live.task_line_failed', { detail: coded ? msgText(coded) : (e?.message || String(e)) }), 'error');
   } finally {
+    call.taskLineSending.delete(key);
     const currentBtn = button();
     if (currentBtn) currentBtn.disabled = false;
   }

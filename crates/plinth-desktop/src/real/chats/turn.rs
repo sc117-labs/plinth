@@ -285,6 +285,14 @@ impl Turn {
             t.steer = Some(tx);
         }
     }
+
+    /// Closes steering once Pi's receive loop ends: cleanup/saving still keeps the running entry, but
+    /// an addition during finalization must not be accepted into a channel nobody reads anymore.
+    pub(super) fn close_steer(&self) {
+        if let Some(t) = self.app.chats.turns.lock().unwrap_or_else(|p| p.into_inner()).running.get_mut(&self.request) {
+            t.steer = None;
+        }
+    }
 }
 
 impl Drop for Turn {

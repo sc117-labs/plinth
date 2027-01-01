@@ -122,7 +122,8 @@ function taskLinesHtml(lines) {
 
 function addLineHtml(id, draft) {
   const value = draft ? ` value="${esc(String(draft))}"` : '';
-  return `<div class="live-task-add"><input class="input live-task-add-input" type="text" maxlength="2000" autocomplete="off" data-task-line-input="${esc(String(id))}" placeholder="${esc(t('live.task_line_placeholder'))}" aria-label="${esc(t('live.task_line_label'))}"${value}><button type="button" class="btn btn-outline sm" data-action="live-task-line" data-id="${esc(String(id))}">${esc(t('live.task_line_send'))}</button></div>`;
+  const sending = call.taskLineSending?.has(String(id)) ? ' disabled' : '';
+  return `<div class="live-task-add"><input class="input live-task-add-input" type="text" maxlength="2000" autocomplete="off" data-task-line-input="${esc(String(id))}" placeholder="${esc(t('live.task_line_placeholder'))}" aria-label="${esc(t('live.task_line_label'))}"${value}><button type="button" class="btn btn-outline sm" data-action="live-task-line" data-id="${esc(String(id))}"${sending}>${esc(t('live.task_line_send'))}</button></div>`;
 }
 
 export function webStateText(state) {

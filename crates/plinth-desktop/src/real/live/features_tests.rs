@@ -1319,6 +1319,8 @@ fn download_key_only_maps_the_live_model_name_or_repo() {
 struct MockSearch {
     calls: Arc<Mutex<Vec<(String, String)>>>,
     delay_ms: Arc<std::sync::atomic::AtomicU64>,
+    /// When true, a slow search waits here until released (deterministic without long sleeps).
+    hold: Arc<std::sync::atomic::AtomicBool>,
 }
 
 fn percent_decode(raw: &str) -> String {
@@ -1354,7 +1356,11 @@ async fn mock_brave_search(
     let query = query_param(&uri, "q").unwrap_or_default();
     st.calls.lock().unwrap().push((token, query.clone()));
     let delay = st.delay_ms.load(Ordering::SeqCst);
-    if delay > 0 && query.contains("slow") {
+    if st.hold.load(Ordering::SeqCst) {
+        while st.hold.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    } else if delay > 0 && query.contains("slow") {
         tokio::time::sleep(Duration::from_millis(delay)).await;
     }
     axum::Json(json!({ "web": { "results": [
@@ -1866,6 +1872,7 @@ async fn web_search_from_an_ended_session_creates_no_card_and_sends_no_request()
 async fn web_search_task_reports_steps_elapsed_and_accepts_an_added_line() {
     let (base, mock, server) = serve_mock_search().await;
     mock.delay_ms.store(700, Ordering::SeqCst);
+    mock.hold.store(true, Ordering::SeqCst);
     let (app, handle, events, mut rx) = live_search_test_app("conv-search-task-line").await;
     search_setup(&app, &base, "BSA-live-task-line-secret-0123456789");
     super::super::agent::set_access(&app, "full").unwrap();
@@ -1896,6 +1903,7 @@ async fn web_search_task_reports_steps_elapsed_and_accepts_an_added_line() {
     let added_content: Value = serde_json::from_str(added_result["content"].as_str().unwrap()).unwrap();
     assert_eq!(added_content["status"], "added", "{added_content}");
     assert_eq!(added_content["notes"], json!(["只看第一条结果"]));
+    mock.hold.store(false, Ordering::SeqCst);
 
     search.await.unwrap();
     let result = loop {
@@ -1922,7 +1930,7 @@ async fn web_search_task_reports_steps_elapsed_and_accepts_an_added_line() {
 async fn call_end_keep_lets_a_web_search_finish_and_default_stop_cancels_it() {
     // Keep: the search finishes and records its sources after the call ended.
     let (base, mock, server) = serve_mock_search().await;
-    mock.delay_ms.store(3000, Ordering::SeqCst);
+    mock.hold.store(true, Ordering::SeqCst);
     let (app, handle, events, mut rx) = live_search_test_app("conv-search-keep").await;
     search_setup(&app, &base, "BSA-live-keep-secret-0123456789");
     super::super::agent::set_access(&app, "full").unwrap();
@@ -1939,6 +1947,7 @@ async fn call_end_keep_lets_a_web_search_finish_and_default_stop_cancels_it() {
     assert!(status["web_tasks"].as_array().is_some_and(|list| list.iter().any(|t| t["id"].as_str() == Some(keep_id.as_str()) && t["state"] == "running")), "the running web task stays on the card: {status}");
     // Starting a new call replaces the dead session and runs the implicit cleanup: a kept search must survive it.
     crate::real::live::cancel_call_work(&app, &handle, "session_replaced");
+    mock.hold.store(false, Ordering::SeqCst);
     let done = wait_events_until(&events, Duration::from_secs(6), |evs| {
         evs.iter().any(|e| e["type"] == "live.web.status" && e["id"].as_str() == Some(keep_id.as_str()) && e["state"] == "done")
     }).await;
@@ -1959,7 +1968,7 @@ async fn call_end_keep_lets_a_web_search_finish_and_default_stop_cancels_it() {
 
     // Stop: the default choice cancels the running search and records it as cancelled.
     let (base, mock, server) = serve_mock_search().await;
-    mock.delay_ms.store(3000, Ordering::SeqCst);
+    mock.hold.store(true, Ordering::SeqCst);
     let (app, handle, events, _rx) = live_search_test_app("conv-search-stop").await;
     search_setup(&app, &base, "BSA-live-stop-secret-0123456789");
     super::super::agent::set_access(&app, "full").unwrap();
@@ -1976,6 +1985,7 @@ async fn call_end_keep_lets_a_web_search_finish_and_default_stop_cancels_it() {
         evs.iter().any(|e| e["type"] == "live.web.status" && e["id"].as_str() == Some(stop_id.as_str()) && e["state"] == "cancelled")
     }).await;
     assert!(cancelled.iter().any(|e| e["type"] == "live.web.status" && e["id"].as_str() == Some(stop_id.as_str()) && e["state"] == "cancelled"), "default Stop cancels the web search: {cancelled:?}");
+    mock.hold.store(false, Ordering::SeqCst);
     search.await.unwrap();
     let doc = conversation::get(&app, "conv-search-stop").unwrap();
     assert!(doc["entries"].as_array().unwrap().iter().any(|e| e["kind"] == "tool" && e["tool"] == "web_search" && e["status"] == "cancelled"), "the stopped search is recorded cancelled: {doc}");
@@ -1988,7 +1998,7 @@ async fn call_end_keep_lets_a_web_search_finish_and_default_stop_cancels_it() {
 #[tokio::test(flavor = "multi_thread")]
 async fn stopping_one_web_task_card_leaves_another_search_running() {
     let (base, mock, server) = serve_mock_search().await;
-    mock.delay_ms.store(2500, Ordering::SeqCst);
+    mock.hold.store(true, Ordering::SeqCst);
     let (app, handle, events, mut rx) = live_search_test_app("conv-web-stop-one").await;
     search_setup(&app, &base, "BSA-live-stop-one-secret-0123456789");
     super::super::agent::set_access(&app, "full").unwrap();
@@ -2067,7 +2077,7 @@ async fn a_web_search_confirmation_expired_by_hang_up_can_never_take_effect() {
 #[tokio::test(flavor = "multi_thread")]
 async fn reused_tool_call_id_never_overwrites_a_previous_search_card() {
     let (base, mock, server) = serve_mock_search().await;
-    mock.delay_ms.store(2500, Ordering::SeqCst);
+    mock.hold.store(true, Ordering::SeqCst);
     let (app, handle, events, _rx) = live_search_test_app("conv-web-reuse-id").await;
     search_setup(&app, &base, "BSA-live-reuse-id-secret-0123456789");
     super::super::agent::set_access(&app, "full").unwrap();
@@ -2097,6 +2107,7 @@ async fn reused_tool_call_id_never_overwrites_a_previous_search_card() {
     wait_events_until(&events, Duration::from_secs(2), |evs| {
         evs.iter().any(|e| e["type"] == "live.web.status" && e["id"].as_str() == Some(second_id.as_str()) && e["state"] == "cancelled")
     }).await;
+    mock.hold.store(false, Ordering::SeqCst);
     for s in searches { s.await.unwrap(); }
     server.abort();
 }
@@ -2105,7 +2116,7 @@ async fn reused_tool_call_id_never_overwrites_a_previous_search_card() {
 #[tokio::test(flavor = "multi_thread")]
 async fn web_search_added_line_overflow_is_rejected_and_all_accepted_notes_delivered() {
     let (base, mock, server) = serve_mock_search().await;
-    mock.delay_ms.store(600, Ordering::SeqCst);
+    mock.hold.store(true, Ordering::SeqCst);
     let (app, handle, events, mut rx) = live_search_test_app("conv-web-notes-overflow").await;
     search_setup(&app, &base, "BSA-live-notes-overflow-secret-0123456789");
     super::super::agent::set_access(&app, "full").unwrap();
@@ -2124,6 +2135,7 @@ async fn web_search_added_line_overflow_is_rejected_and_all_accepted_notes_deliv
         assert_eq!(res["status"], "added");
     }
     assert_eq!(crate::real::live::add_task_line(&app, Some(&handle), Some(&task_id), "note 9").await.unwrap_err(), "too_many_lines", "overflow is rejected instead of dropping an accepted note");
+    mock.hold.store(false, Ordering::SeqCst);
     search.await.unwrap();
     let result = loop {
         let v = next_ws(&mut rx, "search result after notes").await;

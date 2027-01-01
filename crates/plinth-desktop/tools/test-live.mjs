@@ -1530,6 +1530,8 @@ test('task activity: elapsed, steps, add-a-line by typing or voice, and the hang
   assert.match(screen, /async function sendTaskLine\(id\)/);
   assert.match(screen, /session\.addTaskLine\(id, text\)/);
   assert.match(screen, /const current = field\(\);[\s\S]*?current\.value = '';[\s\S]*?refresh\(el\(\)\)/);
+  assert.match(screen, /if \(call\.taskLineSending\.has\(key\)\) return;/);
+  assert.match(view, /call\.taskLineSending\?\.has\(String\(id\)\) \? ' disabled' : ''/);
   assert.match(screen, /const lost = focused && \(!focused\.isConnected \|\| !focused\.getClientRects\(\)\.length\);/);
   assert.match(screen, /const kept = document\.activeElement && document\.activeElement !== document\.body/);
   assert.match(screen, /data-task-line-input/);
@@ -1614,6 +1616,8 @@ test('task activity: elapsed, steps, add-a-line by typing or voice, and the hang
   assert.match(hub, /kept_after_call/);
   assert.match(hub, /a_line_added_while_pi_is_starting_is_delivered_once_pi_is_ready|follow_ups\.drain/);
   assert.match(readFileSync(path.join(desktop, 'src/real/chats/pi/turn.rs'), 'utf8'), /held\.set_steer\(steer_tx\)/);
+  assert.match(readFileSync(path.join(desktop, 'src/real/chats/turn.rs'), 'utf8'), /pub\(super\) fn close_steer\(&self\)/);
+  assert.match(readFileSync(path.join(desktop, 'src/real/chats/pi/turn.rs'), 'utf8'), /held\.close_steer\(\);\s*let stopped = stopping/);
   assert.match(hub, /self\.drop_run_perms\(&run, "call_ended"\)/);
   assert.match(hub, /kept_after_call \{/);
   assert.match(hub, /driver\.decide\(turn\.conversation, &turn\.request, seq, false\)/);

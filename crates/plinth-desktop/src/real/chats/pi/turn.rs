@@ -1018,6 +1018,9 @@ async fn run(
         }
     }
 
+    // The receive loop is over (Pi settled or closed): no further added line can be delivered,
+    // even while tools are settled and the reply is saved/released.
+    held.close_steer();
     let stopped = stopping || *stop.borrow();
     let (status, error) = if stopped {
         (Status::Stopped, None)
@@ -1625,6 +1628,7 @@ async fn finish_turn(
     usage: Option<Value>,
     finish_reason: Option<String>,
 ) -> Option<i64> {
+    held.close_steer();
     let finish_result = Finish {
         status,
         content: Some(content),

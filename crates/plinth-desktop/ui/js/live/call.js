@@ -105,6 +105,8 @@ export const call = {
   webTasks: [],
   /** Unsent text typed into a task card's add-line field, by task id, kept across status redraws. */
   taskLineDrafts: new Map(),
+  /** Task ids with an add-line request currently in flight, so Enter/click cannot submit twice. */
+  taskLineSending: new Set(),
   /** Run the user closed, and the finished run already seen on the Live page. */
   agentDismissed: null,
   agentSeen: null,
