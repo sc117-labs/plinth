@@ -30,7 +30,11 @@ const app = await launch({
   env: { PLINTH_CRED_TARGET: 'Plinth/test-web-search-shot', PLINTH_ENGINE_SCAN: win(lib), PLINTH_CHECK_DELAY_SECS: '99999' },
 });
 const { page } = app;
-const shot = async (name) => { await page.mouse.move(2, 2); await page.waitForTimeout(120); await page.screenshot({ path: path.join(out, name) }); };
+const shot = async (name) => {
+  await page.mouse.move(2, 2);
+  await page.waitForTimeout(160);
+  await page.screenshot({ path: path.join(out, name) });
+};
 const openDialog = async () => {
   await page.click('#chat-tools-button');
   await page.waitForSelector('#chat-tools [data-action="chat-search-settings"]');
@@ -38,10 +42,11 @@ const openDialog = async () => {
   await page.waitForFunction(() => document.querySelector('#dlg-chat-search')?.open);
   await page.waitForTimeout(300);
 };
-const closeDialog = async () => {
+const openFresh = async () => {
   await page.click('#dlg-chat-search [data-action="chat-search-close"]');
   await page.waitForFunction(() => !document.querySelector('#dlg-chat-search')?.open);
   await page.waitForTimeout(150);
+  await openDialog();
 };
 const setLang = async (lang) => {
   await page.evaluate(async (l) => { const m = await import('/js/main.js'); await m.changeLanguage(l); }, lang);
@@ -51,10 +56,37 @@ const setTheme = async (theme) => {
   await page.evaluate((t) => { document.documentElement.dataset.theme = t; }, theme);
   await page.waitForTimeout(300);
 };
-const pickBrave = async () => {
-  await page.click('#dlg-chat-search label[for="chat-search-brave"]');
-  await page.waitForSelector('#chat-search-key');
+const pick = async (provider) => {
+  await page.click(`#dlg-chat-search label[for="chat-search-${provider}"]`);
+  if (provider !== 'auto') await page.waitForSelector('#chat-search-key');
   await page.waitForTimeout(200);
+};
+const states = async (lang) => {
+  if (await page.evaluate(() => !!document.querySelector('#dlg-chat-search')?.open)) {
+    await page.click('#dlg-chat-search [data-action="chat-search-close"]');
+    await page.waitForFunction(() => !document.querySelector('#dlg-chat-search')?.open);
+  }
+  await setLang(lang);
+  await setTheme('light');
+  for (const provider of ['auto', 'brave', 'anysearch']) {
+    await openDialog();
+    await pick(provider);
+    await shot(`web-search-dialog-${lang}-${provider}-light.png`);
+    await setTheme('dark');
+    await shot(`web-search-dialog-${lang}-${provider}-dark.png`);
+    await setTheme('light');
+    const info = await page.evaluate(() => ({
+      provider: document.querySelector('#dlg-chat-search input[name="chat-search-provider"]:checked')?.value,
+      keyField: !!document.querySelector('#chat-search-key'),
+      placeholder: document.querySelector('#chat-search-key')?.getAttribute('placeholder') || null,
+      link: document.querySelector('[data-action="chat-search-key-link"]')?.dataset?.url || null,
+      title: document.querySelector('#chat-search-title')?.textContent,
+    }));
+    console.log(JSON.stringify({ lang, ...info }));
+    await page.click('#dlg-chat-search [data-action="chat-search-close"]');
+    await page.waitForFunction(() => !document.querySelector('#dlg-chat-search')?.open);
+    await page.waitForTimeout(120);
+  }
 };
 try {
   await page.setViewportSize({ width: 1280, height: 800 });
@@ -70,27 +102,10 @@ try {
     dialogOpen: !!document.querySelector('#dlg-chat-search')?.open,
   }));
   console.log(JSON.stringify(auto));
-  await shot('web-search-dialog-zh-CN-auto-light.png');
-  await pickBrave();
-  await shot('web-search-dialog-zh-CN-light.png');
-  await setTheme('dark');
-  await shot('web-search-dialog-zh-CN-dark.png');
-  await closeDialog();
-  await setLang('en');
-  await setTheme('light');
-  await openDialog();
-  await shot('web-search-dialog-en-auto-light.png');
-  await pickBrave();
-  await shot('web-search-dialog-en-light.png');
-  await setTheme('dark');
-  await shot('web-search-dialog-en-dark.png');
-  const picked = await page.evaluate(() => ({
-    provider: document.querySelector('#dlg-chat-search input[name="chat-search-provider"]:checked')?.value,
-    keyField: !!document.querySelector('#chat-search-key'),
-    link: document.querySelector('[data-action="chat-search-key-link"]')?.dataset?.url,
-    title: document.querySelector('#chat-search-title')?.textContent,
-  }));
-  console.log(JSON.stringify(picked));
+  await page.click('#dlg-chat-search [data-action="chat-search-close"]');
+  await page.waitForFunction(() => !document.querySelector('#dlg-chat-search')?.open);
+  await states('zh-CN');
+  await states('en');
   console.log(`screenshots in ${out}`);
 } finally {
   await app.close();

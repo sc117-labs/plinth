@@ -451,16 +451,20 @@ dialog.library { width: min(920px, calc(100vw - var(--space-34))); }
 .chat-dialog-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-8); }
 .chat-search-dialog .icon-btn { flex: none; border: var(--layout-outline-w) solid var(--color-outline); }
 .chat-search-providers { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: var(--space-8); }
-.chat-search-provider { display: flex; align-items: flex-start; gap: var(--space-6); min-width: 0; padding: var(--space-8) var(--space-10); border: var(--layout-outline-w) solid var(--color-outline); border-radius: var(--radius-day-box); cursor: pointer; }
-.chat-search-provider:hover { border-color: var(--color-ink); }
+.chat-search-provider { position: relative; display: flex; align-items: center; min-width: 0; padding: var(--space-8) var(--space-12); border: var(--layout-outline-w) solid var(--color-outline); border-radius: var(--radius-day-box); cursor: pointer; }
+.chat-search-provider:hover { border-color: var(--color-secondary); }
 .chat-search-provider.on { border-color: var(--color-ink); background: var(--color-chip); }
-.chat-search-provider input { flex: none; margin: var(--space-2) 0 0; accent-color: var(--color-action); }
-.chat-search-provider .grow { flex: 1; display: grid; justify-items: start; align-content: center; gap: var(--space-2); min-width: 0; font: var(--type-body); color: var(--color-text); }
+/* The radio stays in the label for keyboard and screen reader behaviour; its dot is visually hidden because the
+   selected tile's border and chip already show the choice, so the name and tag align on their own. */
+.chat-search-provider input { position: absolute; width: 1px; height: 1px; margin: 0; padding: 0; overflow: hidden; clip-path: inset(50%); opacity: 0; }
+.chat-search-provider:has(input:focus-visible) { outline: var(--layout-focus-w) solid var(--color-focus); outline-offset: var(--layout-focus-offset); }
+.chat-search-provider .grow { flex: 1; display: grid; justify-items: start; align-content: center; gap: var(--space-2); min-width: 0; font: var(--type-body); color: var(--color-text); text-align: start; }
 .chat-search-provider b { min-width: 0; overflow-wrap: anywhere; font-weight: 600; line-height: 1.25; }
 .chat-search-tag { flex: none; padding: 0 var(--space-4); border: var(--layout-hairline) solid var(--color-outline); border-radius: var(--radius-full); font: var(--type-meta); color: var(--color-secondary); white-space: nowrap; }
 .chat-search-key-row { display: flex; align-items: flex-end; gap: var(--space-8); }
 .chat-search-key-row .grow { flex: 1; min-width: 0; }
-.chat-search-key-link { flex: none; border: var(--layout-outline-w) solid var(--color-outline); white-space: nowrap; }
+.chat-search-key-row .input, .chat-search-key-link { min-height: var(--layout-control-h); height: var(--layout-control-h); }
+.chat-search-key-link { flex: none; border: var(--layout-outline-w) solid var(--color-outline); padding: 0 var(--space-16); white-space: nowrap; }
 .chat-search-error:empty { display: none; }
 .chat-search-error { margin: 0; color: var(--color-ink); font-weight: 600; }
 

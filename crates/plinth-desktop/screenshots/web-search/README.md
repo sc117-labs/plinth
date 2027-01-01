@@ -5,11 +5,10 @@ Generated from the built app with `node crates/plinth-desktop/tools/shoot-web-se
 isolated `PLINTH_DATA_DIR`, a throw-away library folder and an isolated credential prefix; no key was saved and the
 owner's profile, library and credentials were not touched.
 
-| file | language | theme | selection |
-|---|---|---|---|
-| web-search-dialog-zh-CN-auto-light.png | zh-CN | light | 自动（浏览器）, the default, no key field |
-| web-search-dialog-zh-CN-light.png | zh-CN | light | Brave Search selected, one key field and its key link |
-| web-search-dialog-zh-CN-dark.png | zh-CN | dark | Brave Search selected |
-| web-search-dialog-en-auto-light.png | en | light | Auto (browser), the default, no key field |
-| web-search-dialog-en-light.png | en | light | Brave Search selected |
-| web-search-dialog-en-dark.png | en | dark | Brave Search selected |
+Every state is captured in zh-CN and en, light and dark:
+
+| selection | files |
+|---|---|
+| 自动（浏览器） / Auto (browser), the default, no key field | `web-search-dialog-{zh-CN,en}-auto-{light,dark}.png` |
+| Brave Search selected, one key field and its key link | `web-search-dialog-{zh-CN,en}-brave-{light,dark}.png` |
+| AnySearch selected, optional key field with the anonymous placeholder | `web-search-dialog-{zh-CN,en}-anysearch-{light,dark}.png` |
