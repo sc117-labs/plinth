@@ -17,13 +17,32 @@ fn main() {
             let _ = writeln!(f, "{path}\t{}", args.join("\u{1f}"));
         }
     }
+    // Test-only fixture for the multi-GPU probe (issue #844): when this file names a directory, the stand-in only starts
+    // if the platform loader search variable gives this process that directory (otherwise it fails like an engine whose
+    // runtime DLL/SO is missing). No real package or GPU is involved.
+    if let Ok(need) = std::fs::read_to_string(dir.join("fake_require_loader_dir.txt")) {
+        let need = need.trim();
+        if !need.is_empty() {
+            let var = if cfg!(windows) { "PATH" } else { "LD_LIBRARY_PATH" };
+            let found = std::env::var_os(var)
+                .is_some_and(|value| std::env::split_paths(&value).any(|dir| dir == std::path::Path::new(need)));
+            if !found {
+                eprintln!("error while loading shared libraries: amdhip64: cannot open shared object file: No such file or directory");
+                std::process::exit(127);
+            }
+        }
+    }
     let version = std::fs::read_to_string(dir.join("version.txt")).unwrap_or_else(|_| "0.0.0".into());
     match args.first().map(String::as_str) {
         Some("--version") => println!("fake-engine {}", version.trim()),
         Some("--model") => println!("fake strata engine started"),
         _ if args.iter().any(|a| a == "--model" || a == "--pack") => println!("fake strata engine started"),
         Some("--help") => {
-            println!("usage: strata-poly --model FILE.gguf (--serve | --tokens ID,ID,...)");
+            if let Ok(text) = std::fs::read_to_string(dir.join("fake_help.txt")) {
+                print!("{text}");
+            } else {
+                println!("usage: strata-poly --model FILE.gguf (--serve | --tokens ID,ID,...)");
+            }
             std::process::exit(2);
         }
         Some("-B") => {

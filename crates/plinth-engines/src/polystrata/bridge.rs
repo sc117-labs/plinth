@@ -212,7 +212,8 @@ impl Engine for PolystrataEngine {
                 && crate::engine_build::installed_from(&build.root).as_ref() == Some(build)
                 && self.manifest.resolve(&build.root).is_ok()
             {
-                crate::multigpu::read_help_in(&build.root, &build.server_exe);
+                let lib_dirs = crate::engine_build::dll_search_dirs(build);
+                crate::multigpu::read_help_in(&build.root, &build.server_exe, &lib_dirs);
             }
         }
         self.device_set_readonly(prepared, hw)

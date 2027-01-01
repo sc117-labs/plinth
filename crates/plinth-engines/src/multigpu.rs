@@ -621,17 +621,49 @@ pub(crate) fn remember_help_answer(build_dir: &Path, exe: &Path, flags: HelpFlag
     }
 }
 
+/// The directories a probe child is given ahead of this process's inherited loader entries: the executable's own folder
+/// first (the loader searches it before `PATH` on Windows; on Linux it has to be on `LD_LIBRARY_PATH`), then the build's
+/// trusted library folders from [`crate::engine_build::dll_search_dirs`] in that function's order (for example the
+/// package's `BUILD.json` `rocm/bin`). Duplicates keep their first position, so the executable's own folder is not repeated
+/// when the build's first folder is the same place.
+fn probe_loader_dirs(exe: &Path, lib_dirs: &[PathBuf]) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut add = |dir: PathBuf| {
+        if !dir.as_os_str().is_empty() && !dirs.contains(&dir) {
+            dirs.push(dir);
+        }
+    };
+    if let Some(dir) = exe.parent() {
+        add(dir.to_path_buf());
+    }
+    for dir in lib_dirs {
+        add(dir.clone());
+    }
+    dirs
+}
+
+/// Gives a probe child the same loader search path a real start computes: the executable's folder and the build's trusted
+/// library folders ahead of this process's inherited entries, on the platform's loader variable (`PATH` on Windows,
+/// `LD_LIBRARY_PATH` on Linux). The parent's own environment is untouched.
+fn set_probe_loader_path(cmd: &mut std::process::Command, exe: &Path, lib_dirs: &[PathBuf]) {
+    let var = crate::platform::lib_path_var();
+    if let Some(value) = crate::platform::child_loader_path(&probe_loader_dirs(exe, lib_dirs), std::env::var_os(var).as_deref()) {
+        cmd.env(var, value);
+    }
+}
+
 /// Runs `<exe> --help` (a fraction of a second; no model is loaded) and reads the flags it documents, writing the answer into the
-/// build's folder for a later preview.
+/// build's folder for a later preview. `lib_dirs` are the build's trusted library folders (`engine_build::dll_search_dirs`),
+/// put on the child's loader path with the executable's own folder, the same order a real start gives the engine (issue #844).
 ///
 /// `None` when the engine did not start, printed nothing, timed out, or failed without documenting any flags. Leave that unknown
 /// uncached so a start can retry after a missing library is restored. A good answer is remembered per file (path, size, modification
 /// time), so a start asks once per build.
-pub fn read_help_in(build_dir: &Path, exe: &Path) -> Option<HelpFlags> {
+pub fn read_help_in(build_dir: &Path, exe: &Path, lib_dirs: &[PathBuf]) -> Option<HelpFlags> {
     if let Some(v) = known_help_in(build_dir, exe) {
         return Some(v);
     }
-    let (text, ok) = ask(exe, &["--help"], Duration::from_secs(30))?;
+    let (text, ok) = ask(exe, &["--help"], Duration::from_secs(30), lib_dirs)?;
     let flags = parse_help(&text);
     // Like the workbench bridge, accept builds that print real help and exit non-zero, but skip loader diagnostics.
     if !ok && flags == HelpFlags::default() {
@@ -643,27 +675,16 @@ pub fn read_help_in(build_dir: &Path, exe: &Path) -> Option<HelpFlags> {
 
 /// [`read_help_in`] with the answer written beside the executable (a build with no library folder at hand).
 pub fn read_help(exe: &Path) -> Option<HelpFlags> {
-    read_help_in(exe.parent().unwrap_or(Path::new(".")), exe)
+    read_help_in(exe.parent().unwrap_or(Path::new(".")), exe, &[])
 }
 
 /// Runs `exe` with `args` from its own folder and returns both streams joined and whether it exited successfully.
 /// `None` when it did not start, printed nothing, or did not answer in `timeout`.
-fn ask(exe: &Path, args: &[&str], timeout: Duration) -> Option<(String, bool)> {
+fn ask(exe: &Path, args: &[&str], timeout: Duration, lib_dirs: &[PathBuf]) -> Option<(String, bool)> {
     plinth_runtime::dialogs::no_system_error_dialogs();
     let mut cmd = std::process::Command::new(exe);
     cmd.args(args).stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
-    // On Linux the engine's libraries sit beside it, not on the loader's path.
-    if !cfg!(windows) {
-        if let Some(dir) = exe.parent() {
-            let mut dirs = vec![dir.to_path_buf()];
-            if let Some(have) = std::env::var_os("LD_LIBRARY_PATH") {
-                dirs.extend(std::env::split_paths(&have));
-            }
-            if let Ok(v) = std::env::join_paths(dirs) {
-                cmd.env("LD_LIBRARY_PATH", v);
-            }
-        }
-    }
+    set_probe_loader_path(&mut cmd, exe, lib_dirs);
     if let Some(dir) = exe.parent() {
         cmd.current_dir(dir);
     }
@@ -772,16 +793,17 @@ pub fn known_split(exe: &Path) -> Option<bool> {
 }
 
 /// Runs [`SPLIT_PROBE`] (a fraction of a second; no model, no server) and writes the answer into the build's folder for a later
-/// preview. `None` when the build could not be asked — an unknown, never a "no". A real answer is remembered per file (path, size,
+/// preview. `None` when the build could not be asked — an unknown, never a "no". `lib_dirs` are the build's trusted library
+/// folders, put on the child's loader path just like [`read_help_in`]. A real answer is remembered per file (path, size,
 /// modification time), so a start asks once per build.
-pub fn read_split_in(build_dir: &Path, exe: &Path) -> Option<bool> {
+pub fn read_split_in(build_dir: &Path, exe: &Path, lib_dirs: &[PathBuf]) -> Option<bool> {
     let meta = std::fs::metadata(exe).ok()?;
     if let Some(v) = known_split_in(build_dir, exe) {
         return Some(v);
     }
     let key: Key = (exe.to_path_buf(), meta.len(), meta.modified().ok());
     // This probe deliberately passes a bogus value and reads the error's grammar.
-    let (text, _) = ask(exe, &SPLIT_PROBE, Duration::from_secs(30))?;
+    let (text, _) = ask(exe, &SPLIT_PROBE, Duration::from_secs(30), lib_dirs)?;
     let supported = split_answer(&text)?;
     split_cache().lock().unwrap().insert(key, supported);
     let answer = SplitAnswer { exe: exe.to_path_buf(), bytes: meta.len(), modified_ns: modified_ns(&meta), supported };
@@ -794,7 +816,7 @@ pub fn read_split_in(build_dir: &Path, exe: &Path) -> Option<bool> {
 
 /// [`read_split_in`] with the answer written beside the executable (a build with no library folder at hand).
 pub fn read_split(exe: &Path) -> Option<bool> {
-    read_split_in(exe.parent().unwrap_or(Path::new(".")), exe)
+    read_split_in(exe.parent().unwrap_or(Path::new(".")), exe, &[])
 }
 
 /// Test-only: remember what a build's split probe answered, so a test can drive the adapters' plans without running an engine. The
@@ -1079,6 +1101,78 @@ layers per card: \"24,36,42\" for 4 GPUs, not \"24,12,6,6\" (got \"bogus\")";
         assert_eq!(one.args, ["--gpu", "1"]);
         // the same flag twice: one value per flag is what "repeated" documents, and a help that takes one value gets one
         assert!(DeviceArgs::list("--device", &[], &["0".into()], ValueForm::Single).args == ["--device", "0"]);
+    }
+
+    use crate::types::{Backend, BuildRef, EngineId, InstallMode, InstalledBuild};
+
+    fn probe_build(root: &Path, backend: Backend, build_json: Option<&str>) -> InstalledBuild {
+        let exe = root.join(crate::platform::exe_file("strata-poly"));
+        std::fs::write(&exe, b"poly").unwrap();
+        if let Some(doc) = build_json {
+            std::fs::write(root.join("BUILD.json"), doc).unwrap();
+        }
+        InstalledBuild {
+            build: BuildRef { engine: EngineId::Polystrata, version: "0.1.66".into(), backend },
+            root: root.to_path_buf(),
+            bin_dir: root.to_path_buf(),
+            server_exe: exe,
+            mode: InstallMode::Downloaded,
+            commit: None,
+            components: Default::default(),
+        }
+    }
+
+    fn path_value(paths: &[PathBuf]) -> String {
+        std::env::join_paths(paths).unwrap().to_string_lossy().into_owned()
+    }
+
+    /// Issue #844: the probe child gets the build's trusted library folders (`dll_search_dirs`, including a HIP package's
+    /// `BUILD.json` `rocm/bin`) ahead of this process's inherited loader entries, in the order a real launch uses.
+    #[test]
+    fn a_hip_builds_probe_dirs_include_rocm_bin_in_order_and_keep_inherited_entries_last() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("poly");
+        let rocm = root.join("rocm").join("bin");
+        std::fs::create_dir_all(&rocm).unwrap();
+        let outside = t.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let build = probe_build(
+            &root,
+            Backend::HipRdna3,
+            Some(r#"{"version":"0.1.66","backend":"hip","family":"rdna3","lib_dirs":["rocm/bin","../outside"]}"#),
+        );
+        let lib_dirs = crate::engine_build::dll_search_dirs(&build);
+        assert_eq!(lib_dirs, vec![root.clone(), rocm.clone()], "only the package's existing rocm/bin follows the bin folder: {lib_dirs:?}");
+        let probe = probe_loader_dirs(&build.server_exe, &lib_dirs);
+        assert_eq!(probe, vec![root.clone(), rocm.clone()], "the probe gets the exe folder first and rocm/bin next, item for item: {probe:?}");
+        assert!(!probe.iter().any(|d| d.starts_with(&outside)), "a lib_dir outside the package is never trusted: {probe:?}");
+        let inherited = [t.path().join("inherited-a"), t.path().join("inherited-b")];
+        let value = crate::platform::child_loader_path(&probe, Some(std::ffi::OsStr::new(&path_value(&inherited)))).unwrap();
+        let expected = [root.clone(), rocm.clone(), inherited[0].clone(), inherited[1].clone()];
+        assert_eq!(std::env::split_paths(&value).collect::<Vec<_>>(), expected, "trusted dirs keep their order ahead of the inherited entries");
+        // duplicates keep the first position, so a build folder that is the exe folder is not repeated
+        let dedup = probe_loader_dirs(&build.server_exe, &[root.clone(), rocm.clone(), root.clone()]);
+        assert_eq!(dedup, vec![root.clone(), rocm.clone()]);
+    }
+
+    /// Issue #844: a CUDA build or one without `BUILD.json` gets the same probe directories as before, item by item: the
+    /// executable's own folder plus the inherited loader entries, with no extra folder added.
+    #[test]
+    fn cuda_or_no_build_json_probe_dirs_match_the_existing_exe_folder_plus_inherited_path() {
+        for json in [None, Some(r#"{"version":"0.1.66","cuda":"13.0","lib_dirs":["../outside"]}"#)] {
+            let t = tempfile::tempdir().unwrap();
+            let root = t.path().join("poly");
+            std::fs::create_dir_all(&root).unwrap();
+            let build = probe_build(&root, Backend::Cuda13, json);
+            let lib_dirs = crate::engine_build::dll_search_dirs(&build);
+            assert_eq!(lib_dirs, vec![root.clone()], "no trusted BUILD.json lib_dirs adds nothing to a CUDA build: {lib_dirs:?}");
+            let probe = probe_loader_dirs(&build.server_exe, &lib_dirs);
+            assert_eq!(probe, vec![root.clone()], "the probe keeps the exe folder only: {probe:?}");
+            let inherited = [t.path().join("inherited-a"), t.path().join("inherited-b")];
+            let value = crate::platform::child_loader_path(&probe, Some(std::ffi::OsStr::new(&path_value(&inherited)))).unwrap();
+            assert_eq!(std::env::split_paths(&value).collect::<Vec<_>>(), vec![root.clone(), inherited[0].clone(), inherited[1].clone()], "item for item, the old exe-folder-plus-inherited order");
+            assert_eq!(probe_loader_dirs(&build.server_exe, &[]), vec![root.clone()], "read_help's wrapper with no build folders keeps the exe folder");
+        }
     }
 
     #[test]

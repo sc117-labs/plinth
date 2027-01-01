@@ -442,7 +442,12 @@ impl LlamaCppAdapter {
         let backend = build.build.backend;
         let requested = opts.tuning.devices.clone().unwrap_or(Devices::Auto);
         let (cards, _) = hw.launch_gpus(&requested, backend.gpu_vendor(), backend == Backend::Cpu || opts.force_cpu, false);
-        let help = if mode == ProbeMode::Start { multigpu::read_help_in(&build.root, &build.server_exe) } else { multigpu::known_help_in(&build.root, &build.server_exe) };
+        let help = if mode == ProbeMode::Start {
+            let lib_dirs = crate::engine_build::dll_search_dirs(build);
+            multigpu::read_help_in(&build.root, &build.server_exe, &lib_dirs)
+        } else {
+            multigpu::known_help_in(&build.root, &build.server_exe)
+        };
         let answered = help.as_ref();
         let asked = mode != ProbeMode::Preview;
         let help_arg = if asked { Help::Asked(answered) } else { answered.map_or(Help::NotRun, |h| Help::Asked(Some(h))) };
