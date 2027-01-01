@@ -448,11 +448,15 @@ async fn run_command(mut cmd: tokio::process::Command, limit: Duration) -> Resul
     let bytes = match tokio::time::timeout(Duration::from_secs(2), reader).await {
         Ok(Ok(Ok(bytes))) => bytes,
         Ok(Ok(Err(e))) => {
-            running.abort.take();
+            if let Some(abort) = running.abort.take() {
+                abort.abort();
+            }
             return Err(e);
         }
         _ => {
-            running.abort.take();
+            if let Some(abort) = running.abort.take() {
+                abort.abort();
+            }
             return Err("browser output unavailable".into());
         }
     };
