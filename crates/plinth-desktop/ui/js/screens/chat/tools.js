@@ -22,16 +22,19 @@ const PROVIDER_IDS = ['auto', 'anysearch', 'tinyfish', 'brave', 'bocha', 'tavily
 const TAGS = { auto: 'chats.search_tag_free', anysearch: 'chats.search_tag_free', tinyfish: 'chats.search_tag_free', tavily: 'chats.search_tag_free', bocha: 'chats.search_tag_cn_direct', zhipu: 'chats.search_tag_cn_direct' };
 const BADGE = { awaiting: 'sand', running: 'ink', done: 'sage', failed: 'rose', denied: 'rose', stopped: 'mist', interrupted: 'sand' };
 
-const emptySearch = () => ({ configured: false, provider: 'auto', host: HOSTS.auto, has_key: false, keys: {}, providers: [] });
+const AUTO_CONSENT_HOST = 'www.bing.com, lite.duckduckgo.com, api.anysearch.com';
+const emptySearch = () => ({ configured: false, provider: 'auto', host: HOSTS.auto, consent_host: AUTO_CONSENT_HOST, has_key: false, keys: {}, providers: [] });
 function takeSearch(r) {
   const s = r && typeof r === 'object' ? r : {};
   const provider = typeof s.provider === 'string' && s.provider ? s.provider : 'auto';
   const keys = s.keys && typeof s.keys === 'object' && !Array.isArray(s.keys) ? { ...s.keys } : {};
   if (s.has_key && provider !== 'auto') keys[provider] = true;
+  const host = typeof s.host === 'string' && s.host ? s.host : (HOSTS[provider] || HOSTS.auto);
   return {
     configured: !!s.configured,
     provider,
-    host: typeof s.host === 'string' && s.host ? s.host : (HOSTS[provider] || HOSTS.auto),
+    host,
+    consent_host: typeof s.consent_host === 'string' && s.consent_host ? s.consent_host : (provider === 'auto' ? AUTO_CONSENT_HOST : host),
     has_key: !!s.has_key,
     keys,
     providers: Array.isArray(s.providers) ? s.providers.filter((p) => p && typeof p.id === 'string').map((p) => ({ ...p })) : [],
@@ -74,7 +77,7 @@ export function ensure() {
 
 const providerShort = (p) => (PROVIDER_IDS.includes(p) ? t(`chats.search_provider_${p}_short`) : '');
 const providerMeta = (p) => lib.search.providers.find((x) => x.id === p) || { id: p, host: HOSTS[p] || HOSTS.auto, needs_key: p !== 'auto' && p !== 'anysearch', has_key: !!lib.search.keys?.[p], key_url: '' };
-const hostOf = () => lib.search.host || HOSTS[lib.search.provider] || HOSTS.auto;
+const hostOf = () => lib.search.consent_host || lib.search.host || HOSTS[lib.search.provider] || HOSTS.auto;
 
 /** Whether the running model's chat template says it takes no tools. Unknown and cloud targets are allowed to try. */
 export function templateNoTools(c) {
@@ -456,7 +459,7 @@ function searchDialogHtml() {
     keyBlock = `<div class="chat-search-key-row"><label class="chat-field grow"><span>${t('chats.search_key_label')}</span><input class="input mono" id="chat-search-key" type="password" autocomplete="new-password" spellcheck="false" autocapitalize="off" placeholder="${esc(placeholder)}"></label>${link}</div>`;
   }
   const keys = lib.search.keys || {};
-  const canClear = lib.search.configured || Object.keys(keys).some((k) => !!keys[k]);
+  const canClear = Object.keys(keys).some((k) => !!keys[k]);
   return `<div class="in chat-search-dialog">
     <header class="chat-dialog-head"><h2 class="t-section" id="chat-search-title">${t('chats.search_settings_title')}</h2><button type="button" class="icon-btn" data-action="chat-search-close" aria-label="${ta('common.close')}" title="${ta('common.close')}">${ico('close', true)}</button></header>
     <div class="chat-search-providers" role="radiogroup" aria-labelledby="chat-search-title">

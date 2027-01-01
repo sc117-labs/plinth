@@ -54,6 +54,7 @@ export class FakeChats {
     tavily: 'https://app.tavily.com/home', exa: 'https://dashboard.exa.ai/api-keys',
     serper: 'https://serper.dev/dashboard', zhipu: 'https://bigmodel.cn/apikey/platform',
   };
+  static AUTO_CONSENT_HOST = 'www.bing.com, lite.duckduckgo.com, api.anysearch.com';
   static needsKey(provider) { return provider !== 'auto' && provider !== 'anysearch'; }
   searchState() {
     const active = this.search?.provider || 'auto';
@@ -67,6 +68,7 @@ export class FakeChats {
       configured: active !== 'auto',
       provider: active,
       host: FakeChats.HOSTS[active],
+      consent_host: active === 'auto' ? FakeChats.AUTO_CONSENT_HOST : FakeChats.HOSTS[active],
       has_key: hasKey,
       keys,
       providers: FakeChats.PROVIDERS.map((id) => ({

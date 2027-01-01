@@ -368,7 +368,7 @@ pub(super) async fn start(app: &Arc<App>, page: Page, turn: Ask) -> Result<Value
         Route::Local(inst) => format!("local|{}|{}", inst.alias, inst.file),
         Route::Cloud { service, model } => format!("cloud|{}|{}|{}", service.key_ref, cloud::host(service), model),
     };
-    let search_dest = search::destination_key(&route_key, search.as_ref().map_or("", |c| c.provider.host()));
+    let search_dest = search::destination_key(&route_key, search.as_ref().map_or("", |c| c.consent_host()));
     let answer = json!({ "request": held.request, "conversation": conversation, "version": saved.version, "user": saved.user, "reply": saved.reply });
     let stop = held.stop.clone();
     let reply = Reply {

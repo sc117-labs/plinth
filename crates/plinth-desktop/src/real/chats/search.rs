@@ -107,6 +107,15 @@ impl Provider {
         }
     }
 
+    /// The hosts a confirmation covers for this provider. Auto can fall back from Bing to DuckDuckGo Lite and then
+    /// to AnySearch's anonymous tier, so consent and remembered grants name all three from the start.
+    pub(crate) fn consent_host(self) -> &'static str {
+        match self {
+            Provider::Auto => "www.bing.com, lite.duckduckgo.com, api.anysearch.com",
+            other => other.host(),
+        }
+    }
+
     pub(crate) fn base(self) -> &'static str {
         match self {
             Provider::Auto => "https://www.bing.com",
@@ -160,6 +169,10 @@ pub(crate) struct Config {
 impl Config {
     pub(crate) fn auto() -> Config {
         Config { provider: Provider::Auto, key: String::new() }
+    }
+
+    pub(crate) fn consent_host(&self) -> &'static str {
+        self.provider.consent_host()
     }
 }
 
@@ -222,6 +235,7 @@ pub(crate) fn state(store: &dyn SecretStore) -> Result<Value, Coded> {
         "configured": config.provider != Provider::Auto,
         "provider": config.provider.as_str(),
         "host": config.provider.host(),
+        "consent_host": config.provider.consent_host(),
         "has_key": active_saved,
         "keys": keys,
         "providers": providers,
@@ -248,6 +262,7 @@ pub(crate) fn auto_state() -> Value {
         "configured": false,
         "provider": "auto",
         "host": Provider::Auto.host(),
+        "consent_host": Provider::Auto.consent_host(),
         "has_key": false,
         "keys": keys,
         "providers": providers,
@@ -1238,6 +1253,20 @@ mod tests {
             assert!(!url.contains('?') && !url.contains('#'), "no referral parameters: {url}");
             assert!(!url.contains("utm_"), "{url}");
         }
+    }
+
+    #[test]
+    fn auto_consent_names_every_fallback_service_bing_first() {
+        let host = Provider::Auto.consent_host();
+        let bing = host.find("www.bing.com").expect("Bing named");
+        let ddg = host.find("lite.duckduckgo.com").expect("DuckDuckGo fallback named");
+        let any = host.find("api.anysearch.com").expect("AnySearch fallback named");
+        assert!(bing < ddg && ddg < any, "{host}");
+        assert_eq!(Provider::Brave.consent_host(), "api.search.brave.com");
+        assert_eq!(Config::auto().consent_host(), host);
+        let store = MemorySecrets::default();
+        assert_eq!(state(&store).unwrap()["consent_host"], host);
+        assert_eq!(state(&store).unwrap()["host"], "www.bing.com", "the primary host stays www.bing.com");
     }
 
     fn numbered_results(text: &str) -> usize {

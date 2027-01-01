@@ -141,7 +141,7 @@ async fn run(
     let started = Instant::now();
     let full_access = own.pi_permission() == PiPermission::Full;
     let mut search_snapshot = search_initial;
-    let search_dest = search_snapshot.as_ref().map(|c| pi_search::destination(&inst.alias, &inst.file, c.provider.host())).unwrap_or_default();
+    let search_dest = search_snapshot.as_ref().map(|c| pi_search::destination(&inst.alias, &inst.file, c.consent_host())).unwrap_or_default();
 
     let Some(prompt_msg) = path.messages.last().filter(|m| m.role == Role::User).cloned() else {
         finish_turn(&page, &store, &mut held, reply, &target, &request, conversation, started, Status::Failed, Some(Coded::new(Code::PiFailed)), String::new(), String::new(), None, None).await;

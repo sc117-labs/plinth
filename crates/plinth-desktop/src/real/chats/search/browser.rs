@@ -6,6 +6,7 @@
 
 use super::{format_results, is_public_http_url, read_limited, Failure, Hit, Provider, ReadError, MAX_BODY};
 use base64::Engine as _;
+use plinth_core::msg::Code;
 use regex::Regex;
 use reqwest::{Method, Url};
 use std::{
@@ -72,6 +73,35 @@ impl Engine {
     }
 }
 
+/// How the configured app proxy is given to the browser. Chromium's --proxy-server cannot take credentials, so a
+/// credentialed proxy skips the browser path and lets the HTTP fallbacks (which honor the proxy) do the search.
+#[derive(Debug, PartialEq, Eq)]
+enum BrowserProxy {
+    System,
+    Server(String),
+    Skip,
+}
+
+fn browser_proxy(proxy: &Option<String>) -> Result<BrowserProxy, Failure> {
+    let Some(proxy) = proxy.as_deref().filter(|p| !p.trim().is_empty()) else { return Ok(BrowserProxy::System) };
+    let url = super::super::super::errors::parse_proxy(&Some(proxy.to_string()), Code::ChatServiceProxyBad).map_err(|e| Failure {
+        message: "搜索失败：代理或网络设置无法使用".into(),
+        log: format!("search: browser proxy bad: {}", e.code.as_str()),
+    })?;
+    let Some(url) = url else { return Ok(BrowserProxy::System) };
+    if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
+        return Err(Failure { message: "搜索失败：代理地址必须是 http:// 或 https://".into(), log: "search: browser proxy bad scheme".into() });
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Ok(BrowserProxy::Skip);
+    }
+    let mut server = format!("{}://{}", url.scheme(), url.host_str().unwrap_or_default());
+    if let Some(port) = url.port() {
+        server.push_str(&format!(":{port}"));
+    }
+    Ok(BrowserProxy::Server(server))
+}
+
 /// Runs the keyless search: browser attempts first, then a direct Bing request, then AnySearch anonymously. `base` is
 /// only set by tests; it turns the Bing page fetch into one request to that base (still with the same HTML parsing).
 pub(super) async fn search(proxy: &Option<String>, query: &str, base: Option<&str>, timeout: Duration) -> Result<String, Failure> {
@@ -85,18 +115,35 @@ pub(super) async fn search(proxy: &Option<String>, query: &str, base: Option<&st
         return Ok(format_results(&hits));
     }
 
+    let proxy_mode = browser_proxy(proxy)?;
     let browsers = existing_browsers();
+    let skipped_by_proxy = matches!(proxy_mode, BrowserProxy::Skip);
+    let usable_browsers: &[PathBuf] = if skipped_by_proxy { &[] } else { &browsers };
+    let proxy_server = match &proxy_mode {
+        BrowserProxy::Server(server) => Some(server.as_str()),
+        _ => None,
+    };
     let mut log_notes: Vec<String> = Vec::new();
     let deadline = Instant::now() + timeout.min(BROWSER_LIMIT);
-    for engine in engines() {
+    let engine_list = engines();
+    for (index, engine) in engine_list.iter().enumerate() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            log_notes.push(format!("search: browser timed out before {}", engine.name));
+            break;
+        }
+        // Reserve a fair share for the remaining engines so one stalled Bing attempt cannot starve DuckDuckGo.
+        let engines_left = (engine_list.len() - index) as u32;
+        let engine_deadline = Instant::now() + remaining / engines_left.max(1);
         let url = engine.url(query, None)?;
-        for browser in &browsers {
+        for browser in usable_browsers {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
+            let attempt = engine_deadline.saturating_duration_since(Instant::now()).min(remaining);
+            if attempt.is_zero() {
                 log_notes.push(format!("search: browser timed out before {}", engine.name));
                 break;
             }
-            match run_dom(browser, url.as_str(), remaining).await {
+            match run_dom(browser, url.as_str(), attempt, proxy_server).await {
                 Ok(html) => {
                     let hits = engine.parse(&html);
                     if !hits.is_empty() {
@@ -111,35 +158,38 @@ pub(super) async fn search(proxy: &Option<String>, query: &str, base: Option<&st
         }
     }
 
-    // No browser (some Linux machines) or every browser attempt failed: ask Bing directly over HTTPS with the same
-    // page-fetching URL protections (public http(s) only, redirects checked one by one).
-    let bing = engines()[0];
+    let fallback_note = |how: &str| -> String {
+        if skipped_by_proxy {
+            format!("（配置的代理带账号密码，浏览器无法使用它，已{how}。）")
+        } else if browsers.is_empty() {
+            format!("（没有找到可用的 Edge/Chrome 浏览器，已{how}。）")
+        } else {
+            format!("（浏览器搜索没有成功，已{how}。）")
+        }
+    };
+
+    // No browser (some Linux machines), a credentialed proxy or every browser attempt failed: ask Bing directly over
+    // HTTPS with the same page-fetching URL protections (public http(s) only, redirects checked one by one).
+    let bing = engine_list[0];
     let url = bing.url(query, None)?;
     match fetch_page(proxy, url, bing, timeout.min(DIRECT_LIMIT), false).await {
         Ok(hits) if !hits.is_empty() => {
-            let note = if browsers.is_empty() {
-                "（没有找到可用的 Edge/Chrome 浏览器，已直接向 Bing 查询。）"
-            } else {
-                "（浏览器搜索没有返回结果，已直接向 Bing 查询。）"
-            };
-            return Ok(format!("{note}\n{}", format_results(&hits)));
+            return Ok(format!("{}\n{}", fallback_note("直接向 Bing 查询"), format_results(&hits)));
         }
         Ok(_) => log_notes.push("search: direct bing returned no results".into()),
         Err(f) => log_notes.push(f.log),
     }
 
-    // Last sensible fallback: AnySearch's anonymous tier needs no key and no browser.
+    // Last sensible fallback: AnySearch's anonymous tier needs no key and no browser. Every one of these hosts was
+    // named in the Auto consent host list before the user approved the search.
     match super::run_provider(proxy, Provider::Anysearch, "", query, None, timeout.min(DIRECT_LIMIT)).await {
-        Ok(text) => {
-            let note = if browsers.is_empty() {
-                "（没有找到可用的 Edge/Chrome 浏览器，已改用 AnySearch 匿名搜索。）"
-            } else {
-                "（浏览器搜索没有成功，已改用 AnySearch 匿名搜索。）"
-            };
-            Ok(format!("{note}\n{text}"))
-        }
+        Ok(text) => Ok(format!("{}\n{text}", fallback_note("改用 AnySearch 匿名搜索"))),
         Err(_) => Err(Failure {
-            message: "搜索失败：这台电脑没有可用的浏览器，直接搜索和 AnySearch 匿名搜索也没有成功。".into(),
+            message: if skipped_by_proxy {
+                "搜索失败：配置的代理无法用于浏览器，直接搜索和 AnySearch 匿名搜索也没有成功。".into()
+            } else {
+                "搜索失败：这台电脑没有可用的浏览器，直接搜索和 AnySearch 匿名搜索也没有成功。".into()
+            },
             log: format!("{}; search: anysearch anonymous fallback failed", log_notes.join("; ")),
         }),
     }
@@ -266,11 +316,22 @@ fn ordered_candidates(windows: bool, path_env: Option<&OsStr>, pf: Option<&OsStr
 /// Runs one headless browser once and returns its DOM, or an error reason (no query, no key, no page content). The
 /// process is started in a fresh temporary profile, bounded by `timeout` (capped by the browser limit), and killed by
 /// its own PID if it overruns; the temporary profile is removed afterwards.
-async fn run_dom(browser: &Path, url: &str, timeout: Duration) -> Result<String, String> {
+async fn run_dom(browser: &Path, url: &str, timeout: Duration, proxy: Option<&str>) -> Result<String, String> {
     let profile = tempfile::Builder::new().prefix("plinth-search-").tempdir().map_err(|_| "temporary profile failed".to_string())?;
     let limit = timeout.min(BROWSER_LIMIT);
     let mut cmd = tokio::process::Command::new(browser);
-    cmd.args([
+    cmd.args(dom_args(profile.path(), url, proxy));
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    }
+    let bytes = run_command(cmd, limit).await?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn dom_args(profile: &Path, url: &str, proxy: Option<&str>) -> Vec<String> {
+    let mut args: Vec<String> = [
         "--headless=new",
         "--disable-gpu",
         "--no-first-run",
@@ -285,21 +346,56 @@ async fn run_dom(browser: &Path, url: &str, timeout: Duration) -> Result<String,
         "--mute-audio",
         "--hide-scrollbars",
         "--window-size=1280,900",
-    ]);
-    cmd.arg(format!("--user-data-dir={}", profile.path().display()));
-    cmd.arg(format!("--virtual-time-budget={VIRTUAL_TIME_BUDGET_MS}"));
-    cmd.args(["--dump-dom", url]);
-    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
-    #[cfg(windows)]
-    {
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    args.push(format!("--user-data-dir={}", profile.display()));
+    args.push(format!("--virtual-time-budget={VIRTUAL_TIME_BUDGET_MS}"));
+    if let Some(proxy) = proxy {
+        args.push(format!("--proxy-server={proxy}"));
     }
-    let bytes = run_command(cmd, limit).await?;
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    args.push("--dump-dom".into());
+    args.push(url.into());
+    args
+}
+
+/// Owns the spawned browser and its stdout reader. Dropping it (a cancelled chat or Pi turn, an early return) aborts
+/// the reader and kills the browser process tree synchronously, exactly as a timeout does.
+struct RunningChild {
+    child: Option<tokio::process::Child>,
+    reader: Option<tokio::task::JoinHandle<Result<Vec<u8>, String>>>,
+    abort: Option<tokio::task::AbortHandle>,
+}
+
+impl RunningChild {
+    fn disarm(&mut self) {
+        if let Some(abort) = self.abort.take() {
+            abort.abort();
+        }
+        if let Some(reader) = self.reader.take() {
+            reader.abort();
+        }
+        self.child.take();
+    }
+}
+
+impl Drop for RunningChild {
+    fn drop(&mut self) {
+        if let Some(abort) = self.abort.take() {
+            abort.abort();
+        }
+        if let Some(reader) = self.reader.take() {
+            reader.abort();
+        }
+        if let Some(child) = self.child.as_mut() {
+            kill_tree_now(child);
+        }
+    }
 }
 
 /// Spawns one command with bounded time and output, reads stdout while it runs, and kills exactly this child when the
-/// time runs out (its process tree on Windows).
+/// time runs out or the caller cancels the search (its process tree on Windows).
 async fn run_command(mut cmd: tokio::process::Command, limit: Duration) -> Result<Vec<u8>, String> {
     if limit.is_zero() {
         return Err("timed out".into());
@@ -323,29 +419,61 @@ async fn run_command(mut cmd: tokio::process::Command, limit: Duration) -> Resul
         }
         Ok::<Vec<u8>, String>(bytes)
     });
-    let waited = tokio::time::timeout(limit, child.wait()).await;
+    let abort = reader.abort_handle();
+    let mut running = RunningChild { child: Some(child), reader: Some(reader), abort: Some(abort) };
+    let waited = {
+        let child = running.child.as_mut().expect("child is present");
+        tokio::time::timeout(limit, child.wait()).await
+    };
     let status = match waited {
         Ok(Ok(status)) => status,
         Ok(Err(_)) => {
-            stop_child(&mut child).await;
-            reader.abort();
+            if let Some(child) = running.child.as_mut() {
+                stop_child(child).await;
+            }
+            running.disarm();
             return Err("browser wait failed".into());
         }
         Err(_) => {
-            stop_child(&mut child).await;
-            reader.abort();
+            if let Some(child) = running.child.as_mut() {
+                stop_child(child).await;
+            }
+            running.disarm();
             return Err("timed out".into());
         }
     };
+    // The child has exited and been reaped; do not let the guard try to kill its pid again.
+    running.child.take();
+    let reader = running.reader.take().expect("reader is present");
     let bytes = match tokio::time::timeout(Duration::from_secs(2), reader).await {
         Ok(Ok(Ok(bytes))) => bytes,
-        Ok(Ok(Err(e))) => return Err(e),
-        _ => return Err("browser output unavailable".into()),
+        Ok(Ok(Err(e))) => {
+            running.abort.take();
+            return Err(e);
+        }
+        _ => {
+            running.abort.take();
+            return Err("browser output unavailable".into());
+        }
     };
+    running.abort.take();
     if !status.success() {
         return Err(format!("browser exited with {}", status.code().unwrap_or(-1)));
     }
     Ok(bytes)
+}
+
+/// Kills the browser process and its children synchronously (used from Drop when a search future is cancelled).
+fn kill_tree_now(child: &mut tokio::process::Child) {
+    #[cfg(windows)]
+    if let Some(pid) = child.id() {
+        use std::os::windows::process::CommandExt;
+        let mut killer = std::process::Command::new("taskkill");
+        killer.args(["/PID", &pid.to_string(), "/T", "/F"]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        killer.creation_flags(0x0800_0000);
+        let _ = killer.status();
+    }
+    let _ = child.start_kill();
 }
 
 /// Kills exactly the browser process this search started (its process tree on Windows, by its own PID).
@@ -561,6 +689,23 @@ mod tests {
     fn direct_fallback_refuses_private_page_urls() {
         let url = Url::parse("http://127.0.0.1:8080/search").unwrap();
         assert!(!is_public_http_url(&url));
+    }
+
+    #[test]
+    fn configured_proxy_is_passed_to_the_browser_or_skipped_when_it_needs_credentials() {
+        assert_eq!(browser_proxy(&None).unwrap(), BrowserProxy::System);
+        assert_eq!(browser_proxy(&Some("http://127.0.0.1:7890".into())).unwrap(), BrowserProxy::Server("http://127.0.0.1:7890".into()));
+        assert_eq!(browser_proxy(&Some("https://proxy.example:8443/path".into())).unwrap(), BrowserProxy::Server("https://proxy.example:8443".into()));
+        assert_eq!(browser_proxy(&Some("http://user:pass@proxy.example:7890".into())).unwrap(), BrowserProxy::Skip);
+        assert!(browser_proxy(&Some("not a proxy".into())).is_err());
+        assert!(browser_proxy(&Some("socks5://127.0.0.1:1080".into())).is_err());
+        let profile = Path::new("C:/Temp/plinth-search-test");
+        let with_proxy = dom_args(profile, "https://www.bing.com/search?q=x", Some("http://127.0.0.1:7890"));
+        assert!(with_proxy.contains(&"--proxy-server=http://127.0.0.1:7890".to_string()), "{with_proxy:?}");
+        assert!(with_proxy.iter().any(|a| a.starts_with("--user-data-dir=") && a.contains("plinth-search-test")));
+        assert!(with_proxy.iter().any(|a| a == "--dump-dom"));
+        let system = dom_args(profile, "https://www.bing.com/search?q=x", None);
+        assert!(!system.iter().any(|a| a.starts_with("--proxy-server=")));
     }
 
     #[tokio::test]
