@@ -692,7 +692,14 @@ pub async fn start_with_options(
     let voice_preset = if selected_voice == voices::VOICE_DEFAULT { None } else { voices::find_voice(&selected_voice) };
     if let Some(p) = voice_preset {
         let dir = voices::voice_dir(&root, p.id);
+        // Hashing a 190-302 MB cache yields; a Stop or window hide during it bumps live.gen.
+        // Remember the generation across the wait so a cancelled start does not later reserve a
+        // fresh one and launch an engine.
+        let gen_before_check = app.live.gen.load(Ordering::SeqCst);
         let check = tokio::task::spawn_blocking(move || voices::check_voice_dir(&dir, p)).await.map_err(|e| coded("live_voice_invalid", &e.to_string()))?;
+        if app.live.gen.load(Ordering::SeqCst) != gen_before_check {
+            return Err(coded("live_start_cancelled", ""));
+        }
         match check {
             voices::VoiceCheck::Ready => {}
             voices::VoiceCheck::Missing => return Err(coded("live_voice_missing", p.id)),
