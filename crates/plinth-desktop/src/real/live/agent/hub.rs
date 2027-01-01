@@ -216,6 +216,9 @@ struct RunInner {
     step_ids: HashSet<String>,
     /// Lines the user added to this running task (most recent last, capped for the card).
     lines: Vec<String>,
+    /// Set when the ACP loop is finalizing a done run with an empty addition queue; additions racing
+    /// the finalization are rejected under the same run lock instead of being queued after the last turn.
+    finishing: bool,
     /// Lines queued before a backend can accept them: a Pi turn that is still starting, or an ACP
     /// agent's next prompt after the current turn ends.
     follow_ups: VecDeque<String>,
@@ -965,6 +968,9 @@ impl Hub {
             if g.stop_requested {
                 return Err("task_stopping".into());
             }
+            if g.finishing {
+                return Err("task_not_running".into());
+            }
             if let Some(pi) = g.pi.as_ref() {
                 Delivery::Pi(pi.driver.clone(), pi.conversation, pi.request.clone())
             } else {
@@ -1027,6 +1033,7 @@ impl Hub {
                 step_seqs: HashSet::new(),
                 step_ids: HashSet::new(),
                 lines: Vec::new(),
+                finishing: false,
                 follow_ups: VecDeque::new(),
                 stop_requested: false,
                 call_ended: false,
@@ -1285,20 +1292,29 @@ impl Hub {
                 Ok(v) => {
                     let reason = v["stopReason"].as_str().unwrap_or("end_turn");
                     if reason == "end_turn" && !stop_requested {
+                        enum AcpNext { Line(String), Done, Terminal }
                         let next = {
                             let mut g = run.inner.lock().unwrap_or_else(|p| p.into_inner());
                             if is_terminal(g.state) {
-                                None
+                                AcpNext::Terminal
+                            } else if let Some(line) = g.follow_ups.pop_front() {
+                                AcpNext::Line(line)
                             } else {
-                                g.follow_ups.pop_front()
+                                // Mark finalizing under the same lock add_line uses to enqueue: a racing
+                                // addition is rejected instead of landing in a queue no turn will read.
+                                g.finishing = true;
+                                AcpNext::Done
                             }
                         };
-                        if let Some(line) = next {
-                            prompt_text = line;
-                            self.progress(&run, "继续处理");
-                            continue;
+                        match next {
+                            AcpNext::Line(line) => {
+                                prompt_text = line;
+                                self.progress(&run, "继续处理");
+                                continue;
+                            }
+                            AcpNext::Done => self.finish(&run, "done", "完成了", None),
+                            AcpNext::Terminal => {}
                         }
-                        self.finish(&run, "done", "完成了", None);
                     } else if reason == "cancelled" || reason == "end_turn" {
                         self.finish(&run, "stopped", "已停止", None);
                     } else if reason == "refusal" {

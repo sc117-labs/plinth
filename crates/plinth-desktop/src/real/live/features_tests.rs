@@ -2100,3 +2100,42 @@ async fn reused_tool_call_id_never_overwrites_a_previous_search_card() {
     for s in searches { s.await.unwrap(); }
     server.abort();
 }
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn web_search_added_line_overflow_is_rejected_and_all_accepted_notes_delivered() {
+    let (base, mock, server) = serve_mock_search().await;
+    mock.delay_ms.store(600, Ordering::SeqCst);
+    let (app, handle, events, mut rx) = live_search_test_app("conv-web-notes-overflow").await;
+    search_setup(&app, &base, "BSA-live-notes-overflow-secret-0123456789");
+    super::super::agent::set_access(&app, "full").unwrap();
+    let (app2, handle2) = (app.clone(), handle.clone());
+    let search = tokio::spawn(async move {
+        tools::handle_tool_call(app2, handle2, 1, "call-notes".into(), "web_search".into(), Some(json!({ "query": "slow notes 搜索" }))).await;
+    });
+    let running = wait_events_until(&events, Duration::from_secs(3), |evs| {
+        evs.iter().any(|e| e["type"] == "live.web.status" && e["query"] == "slow notes 搜索" && e["state"] == "running")
+    }).await;
+    let task_id = running.iter().find(|e| e["type"] == "live.web.status" && e["query"] == "slow notes 搜索").unwrap()["id"].as_str().unwrap().to_string();
+    for i in 1..=8 {
+        let res = crate::real::live::add_task_line(&app, Some(&handle), Some(&task_id), &format!("note {i}")).await.unwrap();
+        assert_eq!(res["status"], "added");
+    }
+    assert_eq!(crate::real::live::add_task_line(&app, Some(&handle), Some(&task_id), "note 9").await.unwrap_err(), "too_many_lines", "overflow is rejected instead of dropping an accepted note");
+    search.await.unwrap();
+    let result = loop {
+        let v = next_ws(&mut rx, "search result after notes").await;
+        if v["type"] == "input.tool_result" && v["tool_call_id"] == "call-notes" { break v; }
+    };
+    let content: Value = serde_json::from_str(result["content"].as_str().unwrap()).unwrap();
+    assert_eq!(content["notes"].as_array().unwrap().len(), 8, "all accepted notes travel with the result: {content}");
+    assert_eq!(content["notes"][0], "note 1");
+    assert_eq!(content["notes"][7], "note 8");
+    wait_events_until(&events, Duration::from_secs(3), |evs| {
+        evs.iter().any(|e| e["type"] == "live.web.status" && e["id"].as_str() == Some(task_id.as_str()) && e["state"] == "done")
+    }).await;
+    let doc = conversation::get(&app, "conv-web-notes-overflow").unwrap();
+    let rec: Value = serde_json::from_str(doc["entries"].as_array().unwrap().iter().rev().find(|e| e["kind"] == "tool" && e["tool"] == "web_search" && e["status"] == "ok").expect("search record")["text"].as_str().unwrap()).unwrap();
+    assert_eq!(rec["notes"].as_array().unwrap().len(), 8);
+    server.abort();
+}

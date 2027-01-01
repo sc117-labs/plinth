@@ -172,10 +172,11 @@ pub async fn add_line(app: &Arc<App>, handle: Option<&AppHandle>, task_id: Optio
             None => map.values_mut().filter(|t| t.state == "running").max_by_key(|t| t.started_ms),
         };
         let Some(t) = target else { return Err("no_running_task".into()); };
-        t.notes.push(line.to_string());
-        while t.notes.len() > 8 {
-            t.notes.remove(0);
+        // Every accepted line must reach the search result material; reject overflow instead of dropping an accepted line.
+        if t.notes.len() >= 8 {
+            return Err("too_many_lines".into());
         }
+        t.notes.push(line.to_string());
         t.clone()
     };
     emit_task(handle, &task);
