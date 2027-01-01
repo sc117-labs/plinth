@@ -1314,3 +1314,11 @@ async fn a_conversation_with_no_key_searches_through_the_browser_fallback() {
     let done = rig.done(&t["request"]).await;
     assert_eq!(done["status"], "done");
 }
+
+#[tokio::test]
+async fn an_unreadable_search_store_is_unavailable_not_switched_to_auto() {
+    let rig = rig();
+    rig.search_key("brave", SEARCH_KEY).await;
+    rig.app.chats.search_secrets.fail_reads.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert!(rig.app.chats.search_config().await.is_none(), "a failed credential read must not silently become Auto browser search");
+}

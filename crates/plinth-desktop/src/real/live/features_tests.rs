@@ -1740,6 +1740,26 @@ async fn ending_the_call_expires_a_keyless_web_search_card_and_sends_nothing() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn live_web_search_does_not_use_the_browser_fallback_when_search_settings_are_unreadable() {
+    let (base, mock, server) = serve_mock_bing().await;
+    let (app, handle, events, mut rx) = live_search_test_app("conv-search-unreadable").await;
+    *app.chats.search_base.lock().unwrap() = Some(base);
+    app.chats.search_secrets.fail_reads.store(true, Ordering::SeqCst);
+    super::super::agent::set_access(&app, "full").unwrap();
+    tools::handle_tool_call(app.clone(), handle.clone(), 1, "call-unreadable".into(), "web_search".into(), Some(json!({"query": "无法读取设置"}))).await;
+    let result = loop {
+        let v = next_ws(&mut rx, "unreadable settings result").await;
+        if v["type"] == "input.tool_result" && v["tool_call_id"] == "call-unreadable" { break v; }
+    };
+    let content: Value = serde_json::from_str(result["content"].as_str().unwrap()).unwrap();
+    assert_eq!(content["status"], "error");
+    assert!(content["message"].as_str().unwrap().contains("无法读取"), "{content}");
+    assert!(mock.calls.lock().unwrap().is_empty(), "an unreadable credential store must not send the query to browser fallbacks");
+    assert!(!events.lock().unwrap().iter().any(|e| e["type"] == "live.tool.result" && e["name"] == "web_search" && e["ok"] == true));
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn repeated_identical_live_web_search_keeps_one_pending_record_and_resolves_it_once() {
     let (base, mock, server) = serve_mock_search().await;
     let (app, handle, events, mut rx) = live_search_test_app("conv-search-repeat").await;

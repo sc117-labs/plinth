@@ -274,13 +274,24 @@ pub(super) async fn handle_tool_call(
         tools::emit_live(handle, json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": TOOL_NAME, "ok": false, "summary": result }));
         return;
     }
-    let config = app.chats.search_config().await;
+    let Some(config) = app.chats.search_config().await else {
+        if !target.alive_in(app).await {
+            return;
+        }
+        let reason = "搜索失败：搜索设置无法读取，这次调用没有发出。";
+        let rec = error_record(&query, "", reason);
+        record(app, conversation_id, &rec, "error").await;
+        let result = json!({ "status": "error", "error": { "code": "search_failed", "detail": reason }, "message": reason });
+        tools::send_result_to_session(app, Some(target), call_id, result.clone()).await;
+        tools::emit_live(handle, json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": TOOL_NAME, "ok": false, "summary": result }));
+        return;
+    };
     if !target.alive_in(app).await {
         return;
     }
-    let host = config.as_ref().map(|c| c.consent_host().to_string()).unwrap_or_default();
+    let host = config.consent_host().to_string();
     if super::agent::access(app) == Access::Full {
-        let outcome = run_search(app, &query, config, target).await;
+        let outcome = run_search(app, &query, Some(config), target).await;
         match outcome {
             Outcome::Ok { text, sources } => {
                 if !target.alive_in(app).await {
@@ -340,7 +351,7 @@ pub(super) async fn handle_tool_call(
         card,
         payload,
         session: Some(target.clone()),
-        search: config,
+        search: Some(config),
     };
     match tools::register_pending_ex(app, handle, pending) {
         Ok((registered_id, is_new)) => {

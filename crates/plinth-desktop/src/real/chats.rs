@@ -403,8 +403,9 @@ impl Chats {
     }
 
     /// The saved search settings (provider and key, empty key for Auto or anonymous AnySearch), for a turn that
-    /// selected web search. Never `None`: with no API configured this is `Provider::Auto`, which searches through the
-    /// browser, so callers always have a working search without asking for a key.
+    /// selected web search. A successful read with no API configured is `Provider::Auto`, which searches through the
+    /// browser, so callers always have a working search without asking for a key; an unreadable credential store is
+    /// `None` (search unavailable), never a silent switch to Auto.
     pub(crate) async fn search_config(&self) -> Option<search::Config> {
         #[cfg(test)]
         {
@@ -412,12 +413,11 @@ impl Chats {
             if let Some(rx) = gate {
                 let _ = rx.await;
             }
-            Some(search::read(&self.search_secrets).unwrap_or_else(|_| search::Config::auto()))
+            search::read(&self.search_secrets).ok()
         }
         #[cfg(all(not(test), any(windows, unix)))]
         {
-            let read = tokio::task::spawn_blocking(|| search::with_store(|store| search::read(store))).await.ok().and_then(|r| r.ok());
-            Some(read.unwrap_or_else(search::Config::auto))
+            tokio::task::spawn_blocking(|| search::with_store(|store| search::read(store))).await.ok().and_then(|r| r.ok())
         }
         #[cfg(all(not(test), not(any(windows, unix))))]
         {
