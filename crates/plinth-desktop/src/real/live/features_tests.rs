@@ -1716,6 +1716,30 @@ async fn live_web_search_without_a_key_cancels_without_sending_more_when_stopped
 
 
 #[tokio::test(flavor = "multi_thread")]
+async fn ending_the_call_expires_a_keyless_web_search_card_and_sends_nothing() {
+    let (base, mock, server) = serve_mock_bing().await;
+    let (app, handle, events, mut rx) = live_search_test_app("conv-search-nokey-end").await;
+    *app.chats.search_base.lock().unwrap() = Some(base);
+    tools::handle_tool_call(app.clone(), handle.clone(), 1, "call-end-search".into(), "web_search".into(), Some(json!({"query": "通话结束不搜索"}))).await;
+    assert_eq!(next_ws(&mut rx, "awaiting result").await["type"], "input.tool_result");
+    wait_events_until(&events, Duration::from_secs(3), |evs| evs.iter().any(|e| e["type"] == "live.confirm.request" && e["card"]["kind"] == "web_search")).await;
+    assert!(mock.calls.lock().unwrap().is_empty(), "nothing is sent before approval");
+    crate::real::live::stop(&app, &handle).await;
+    assert_no_model_messages(&mut rx);
+    assert!(mock.calls.lock().unwrap().is_empty(), "ending the call sends no Auto search request");
+    let evs = wait_events_until(&events, Duration::from_secs(3), |evs| {
+        evs.iter().any(|e| e["type"] == "live.confirm.resolved" && e["card"].is_null() && e["status"] == "expired")
+            || evs.iter().any(|e| e["type"] == "live.confirm.resolved" && e["status"] == "expired")
+    }).await;
+    assert!(evs.iter().any(|e| e["type"] == "live.confirm.resolved" && e["status"] == "expired"), "{evs:?}");
+    assert!(!evs.iter().any(|e| e["type"] == "live.tool.result" && e["name"] == "web_search"));
+    let doc = conversation::get(&app, "conv-search-nokey-end").unwrap();
+    assert!(!doc["entries"].as_array().unwrap().iter().any(|e| e["kind"] == "confirm" && e["tool"] == "web_search" && e["status"] == "pending"), "{doc}");
+    assert!(doc["entries"].as_array().unwrap().iter().any(|e| e["kind"] == "confirm" && e["tool"] == "web_search" && e["status"] == "expired"), "{doc}");
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn repeated_identical_live_web_search_keeps_one_pending_record_and_resolves_it_once() {
     let (base, mock, server) = serve_mock_search().await;
     let (app, handle, events, mut rx) = live_search_test_app("conv-search-repeat").await;
