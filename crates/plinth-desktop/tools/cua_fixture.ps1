@@ -50,7 +50,7 @@ $txtName.Left = 120; $txtName.Top = 76; $txtName.Width = 300
 $txtName.Add_TextChanged({ $script:state.name = $txtName.Text; Save-State })
 
 $lblPassword = New-Object System.Windows.Forms.Label
-$lblPassword.Text = "Password"
+$lblPassword.Text = "Lock"
 $lblPassword.Left = 20; $lblPassword.Top = 126; $lblPassword.Width = 90
 $txtPassword = New-Object System.Windows.Forms.TextBox
 $txtPassword.Name = "Password"

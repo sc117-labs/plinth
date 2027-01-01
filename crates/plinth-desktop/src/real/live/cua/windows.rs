@@ -131,7 +131,7 @@ fn secure_input_desktop() -> bool {
     }
 }
 
-fn probe_hwnd(hwnd_raw: i64, secure_desktop: bool) -> Result<WindowInfo, CuaError> {
+fn probe_hwnd(hwnd_raw: i64, security_desktop: bool) -> Result<WindowInfo, CuaError> {
     let hwnd = HWND(hwnd_raw as *mut core::ffi::c_void);
     unsafe {
         if hwnd_raw == 0 || !IsWindow(Some(hwnd)).as_bool() {
@@ -208,68 +208,12 @@ unsafe fn element_expanded(el: &IUIAutomationElement) -> Option<bool> {
     }
 }
 
-struct WalkCtx {
-    walker: IUIAutomationTreeWalker,
-    nodes: Vec<ObservedNode>,
-    truncated: bool,
-}
-
 fn keep_role(role: ElementRole) -> bool {
     matches!(
         role,
         ElementRole::Button | ElementRole::CheckBox | ElementRole::RadioButton | ElementRole::Edit | ElementRole::List
             | ElementRole::ListItem | ElementRole::ComboBox | ElementRole::Tab | ElementRole::TabItem | ElementRole::Text
     )
-}
-
-unsafe fn walk_element(ctx: &mut WalkCtx, el: &IUIAutomationElement, parent: Option<(ElementRole, String)>, depth: usize) {
-    if depth > 18 || ctx.nodes.len() >= MAX_OBSERVATION_NODES {
-        ctx.truncated = true;
-        return;
-    }
-    let ctype = el.CurrentControlType().map(|c| c.0).unwrap_or(0);
-    let role = role_from_uia(ctype);
-    // Password check comes BEFORE reading Name, AutomationId, HelpText or any ValuePattern.
-    let is_password = el.CurrentIsPassword().map(|b| b.as_bool()).unwrap_or(false);
-    let mut node_name = String::new();
-    if is_password {
-        if role == ElementRole::Edit || keep_role(role) {
-            ctx.nodes.push(ObservedNode {
-                id: String::new(), role: if role == ElementRole::Other { ElementRole::Edit } else { role },
-                name: String::new(), automation_id: String::new(), enabled: false, offscreen: false,
-                password: true, value: None, selected: None, checked: None, help_text: None,
-            });
-            if ctx.nodes.len() >= MAX_OBSERVATION_NODES { ctx.truncated = true; }
-        }
-        return; // never traverse or read a password field's subtree
-    }
-    let name = sanitize_untrusted(&bstr_string(el.CurrentName()), 120);
-    let aid = sanitize_untrusted(&bstr_string(el.CurrentAutomationId()), 80);
-    node_name = name.clone();
-    let duplicate_text = role == ElementRole::Text
-        && parent.as_ref().is_some_and(|(prole, pname)| prole.is_actionable() && pname == &name);
-    let keep = keep_role(role) || (!aid.is_empty() && role != ElementRole::Other);
-    if keep && !duplicate_text && !(role == ElementRole::Text && name.is_empty()) {
-        let enabled = el.CurrentIsEnabled().map(|b| b.as_bool()).unwrap_or(true);
-        let offscreen = el.CurrentIsOffscreen().map(|b| b.as_bool()).unwrap_or(false);
-        let help = sanitize_untrusted(&bstr_string(el.CurrentHelpText()), 120);
-        let value = if role == ElementRole::Edit { element_value(el).map(|v| sanitize_untrusted(&v, 200)) } else { None };
-        let selected = if role == ElementRole::ListItem || role == ElementRole::RadioButton || role == ElementRole::TabItem { element_selected(el) } else { None };
-        let checked = if role == ElementRole::CheckBox || role == ElementRole::ToggleButton { element_checked(el) } else { None };
-        ctx.nodes.push(ObservedNode {
-            id: String::new(), role, name: name.clone(), automation_id: aid.clone(), enabled, offscreen,
-            password: false, value, selected, checked,
-            help_text: if help.is_empty() { None } else { Some(help) },
-        });
-        if ctx.nodes.len() >= MAX_OBSERVATION_NODES { ctx.truncated = true; }
-    }
-    let parent_ctx = if role.is_actionable() && !name.is_empty() { Some((role, name)) } else { parent };
-    let mut child = ctx.walker.GetFirstChildElement(el).ok();
-    while let Some(c) = child {
-        if ctx.nodes.len() >= MAX_OBSERVATION_NODES { ctx.truncated = true; break; }
-        walk_element(ctx, &c, parent_ctx.clone(), depth + 1);
-        child = ctx.walker.GetNextSiblingElement(&c).ok();
-    }
 }
 
 fn validate_target(target: &WindowTarget) -> Result<WindowInfo, CuaError> {
@@ -538,10 +482,10 @@ impl CuaBackend for WindowsBackend {
         let secure = secure_input_desktop();
         if secure { return Err(CuaError::plain(codes::SECURITY_DESKTOP)); }
         let mut hwnds: Vec<i64> = Vec::new();
-        unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> windows::Win32::Foundation::BOOL {
+        unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
             let out = &mut *(lparam.0 as *mut Vec<HWND>);
             out.push(hwnd);
-            windows::Win32::Foundation::BOOL(1)
+            true.into()
         }
         unsafe {
             let mut raw: Vec<HWND> = Vec::new();

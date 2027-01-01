@@ -2,6 +2,7 @@
 //! machine tests can assert observe/act order, exact target use and last-moment gate checks.
 
 use super::types::*;
+use base64::Engine as _;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};

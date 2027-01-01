@@ -29,7 +29,7 @@ fn action_nodes() -> Vec<ObservedNode> {
         fake_node("x", ElementRole::Button, "Send", "Send"),
         fake_node("x", ElementRole::Button, "Delete", "Delete"),
         fake_node("x", ElementRole::Button, "Pay now", "Pay"),
-        fake_node("x", ElementRole::Edit, "Name", "Name"),
+        ObservedNode { value: Some(String::new()), ..fake_node("x", ElementRole::Edit, "Name", "Name") },
         fake_node("x", ElementRole::CheckBox, "Gift wrap", "GiftWrap"),
     ]
 }
@@ -182,7 +182,7 @@ fn reobserve_before_every_action_and_stale_or_moved_targets() {
     // missing / disabled / ambiguous / password targets never call the actuator.
     for (case, fresh_nodes, want) in [
         ("moved", action_nodes(), None),
-        ("missing", action_nodes().into_iter().filter(|n| n.aid != "Refresh").collect::<Vec<_>>(), Some(codes::TARGET_MISSING)),
+        ("missing", action_nodes().into_iter().filter(|n| n.automation_id != "Refresh").collect::<Vec<_>>(), Some(codes::TARGET_MISSING)),
         ("disabled", { let mut v = action_nodes(); v[0].enabled = false; v }, Some(codes::TARGET_DISABLED)),
         ("ambiguous", { let mut v = action_nodes(); v.push(fake_node("x", ElementRole::Button, "Refresh", "Refresh")); v }, Some(codes::TARGET_AMBIGUOUS)),
     ] {
@@ -330,7 +330,7 @@ fn sensitive_actions_need_deny_default_confirmation_and_revalidate_on_allow() {
     for (aid, want_reason, is_type) in [("Delete", "delete", false), ("Pay", "pay", false), ("Name", "overwrite", true)] {
         let backend = FakeBackend::new(vec![fake_window(10, "Pilot bench.")]);
         let mut nodes = action_nodes();
-        nodes.iter_mut().find(|n| n.aid == "Name").unwrap().value = Some("Mira".into());
+        nodes.iter_mut().find(|n| n.automation_id == "Name").unwrap().value = Some("Mira".into());
         backend.push_observation(fake_obs(nodes.clone()));
         backend.push_observation(fake_obs(nodes.clone()));
         let dyn_backend: Arc<dyn CuaBackend> = backend.clone();
@@ -390,7 +390,7 @@ fn sensitive_actions_need_deny_default_confirmation_and_revalidate_on_allow() {
     let out = mgr.click(&r, 1);
     let id = out.card_id.unwrap();
     mgr.confirm_card(&id, true, 2).unwrap();
-    backend.push_observation(fake_obs(action_nodes().into_iter().filter(|n| n.aid != "Delete").collect()));
+    backend.push_observation(fake_obs(action_nodes().into_iter().filter(|n| n.automation_id != "Delete").collect()));
     let gone = mgr.execute_confirmed(&id, 3);
     assert_eq!(gone.status, "blocked");
     assert_eq!(gone.code.as_deref(), Some(codes::TARGET_MISSING));

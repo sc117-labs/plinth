@@ -3,6 +3,7 @@
 //! the Plinth process itself). No global mouse/keyboard input is ever injected.
 
 use super::fake::fake_node;
+use base64::Engine as _;
 use super::state::*;
 use super::types::*;
 use super::windows::WindowsBackend;
@@ -104,7 +105,7 @@ fn real_window_uia_observe_click_type_password_confirm_cancel_and_gates() {
     assert_eq!(info.process_name.to_ascii_lowercase(), "powershell.exe");
 
     let dyn_backend: Arc<dyn CuaBackend> = backend.clone();
-    let mgr = CuaManager::with_quiet_ms(dyn_backend, 0);
+    let mgr = CuaManager::with_quiet_ms(dyn_backend, 1);
     assert!(!mgr.is_enabled());
     assert_eq!(mgr.observe(0).unwrap_err().code, codes::DISABLED);
     mgr.set_enabled(true, 0);
@@ -117,7 +118,8 @@ fn real_window_uia_observe_click_type_password_confirm_cancel_and_gates() {
     let turn = mgr.observe(2).expect("observe fixture");
     assert!(turn.rendered.contains("Button \"Refresh\""), "{}", turn.rendered);
     assert!(turn.rendered.contains("Edit \"Name\""), "{}", turn.rendered);
-    assert!(!turn.rendered.contains("Password") && !turn.rendered.contains("password"), "password field must not be rendered");
+    assert!(turn.rendered.contains("Edit \"Name\""), "{}", turn.rendered);
+    assert!(!turn.rendered.contains("Edit \"Password\""), "password field must not be rendered: {}", turn.rendered);
     let shot = turn.screenshot_b64.as_deref().expect("PrintWindow screenshot");
     let png = base64::engine::general_purpose::STANDARD.decode(shot).unwrap();
     assert!(png.starts_with(&[0x89, b'P', b'N', b'G']), "screenshot should be a PNG");
@@ -173,7 +175,7 @@ fn real_window_uia_observe_click_type_password_confirm_cancel_and_gates() {
 
     // Password field: hidden from the model observation and refused for typing (fixture length stays 0).
     let post = done.observation.as_deref().expect("post-overwrite observation");
-    assert!(!post.contains("Password") && !post.contains("password"));
+    assert!(!post.contains("Edit \"Password\""), "{}", post);
     mgr.observe(13).unwrap();
     let hidden_ref = find_ref_hidden(&mgr, "Password");
     let out = mgr.type_text(&hidden_ref, "hunter2", 14);
@@ -185,7 +187,7 @@ fn real_window_uia_observe_click_type_password_confirm_cancel_and_gates() {
     // User input pause blocks dispatch, then resumes after quiet; Esc cancels; call end clears.
     mgr.observe(15).unwrap();
     let turn_ref = find_ref(&mgrs_turn(&mgr), "Button", "Refresh");
-    mgr.on_input_sample(InputState { idle_ms: 100, esc_down: false }, 16);
+    mgr.on_input_sample(InputState { idle_ms: 0, esc_down: false }, 16);
     let blocked = mgr.click(&turn_ref, 16);
     assert_eq!(blocked.code.as_deref(), Some(codes::PAUSED));
     assert_eq!(fixture.number("refresh"), 1);

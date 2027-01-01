@@ -606,14 +606,10 @@ impl CuaManager {
             }
             let task = inner.task.clone().unwrap();
             let target = inner.target.clone().unwrap();
-            let Some(obs) = inner.model_obs.as_ref() else {
-                let seq = inner.record(now_ms, action_name, ElementRole::Other, target_ref, "", ActionStatus::Error, None, Some(codes::INVALID_REF), None, text_chars, false);
-                let _ = seq;
-                return ToolOutcome::error(codes::INVALID_REF, "call cua_observe first and use an id from the latest observation", None);
-            };
-            let Some(node) = obs.nodes.iter().find(|n| n.id == target_ref) else {
+            let node_opt = inner.model_obs.as_ref().and_then(|obs| obs.nodes.iter().find(|n| n.id == target_ref).cloned());
+            let Some(node) = node_opt else {
                 inner.record(now_ms, action_name, ElementRole::Other, target_ref, "", ActionStatus::Error, None, Some(codes::INVALID_REF), None, text_chars, false);
-                return ToolOutcome::error(codes::INVALID_REF, "id is not from the latest observation", None);
+                return ToolOutcome::error(codes::INVALID_REF, "call cua_observe first and use an id from the latest observation", None);
             };
             if node.password {
                 inner.record(now_ms, action_name, node.role, "", "", ActionStatus::Blocked, None, Some(codes::PASSWORD_FIELD), None, text_chars, false);
@@ -880,22 +876,25 @@ impl CuaManager {
     pub fn execute_confirmed(&self, id: &str, now_ms: u64) -> ToolOutcome {
         let prep = {
             let mut inner = self.lock();
-            let Some(ready) = inner.ready.as_ref() else { return ToolOutcome::error(codes::CONFIRM_EXPIRED, "no confirmed action is waiting", None); };
-            if ready.id != id {
+            let Some((ready_id, ready_target_name)) = inner.ready.as_ref().map(|r| (r.id.clone(), r.action.target_name.clone())) else {
+                return ToolOutcome::error(codes::CONFIRM_EXPIRED, "no confirmed action is waiting", None);
+            };
+            if ready_id != id {
                 return ToolOutcome::error(codes::CONFIRM_UNKNOWN, "confirmation id does not match", None);
             }
             if let Err(e) = self.gate_locked(&inner) {
                 if e.code == codes::PAUSED {
-                    return ToolOutcome::blocked(codes::PAUSED, Some(ready.action.target_name.clone()), true);
+                    return ToolOutcome::blocked(codes::PAUSED, Some(ready_target_name), true);
                 }
                 // Cancel / Esc / task gone: the ready action has been dropped by cancel_locked;
                 // if Esc is latched without a cancel yet, drop it explicitly.
                 if e.code == codes::ESC {
                     inner.esc_down = true;
-                    let ready = inner.ready.take().unwrap();
-                    inner.update_record(ready.action.record_seq, |r| { r.status = ActionStatus::Cancelled; r.outcome = Some("esc".into()); });
+                    if let Some(ready) = inner.ready.take() {
+                        inner.update_record(ready.action.record_seq, |r| { r.status = ActionStatus::Cancelled; r.outcome = Some("esc".into()); });
+                    }
                 }
-                return ToolOutcome::blocked(&e.code, Some(ready.action.target_name.clone()), false);
+                return ToolOutcome::blocked(&e.code, Some(ready_target_name), false);
             }
             let task = inner.task.clone().unwrap();
             let target = inner.target.clone().unwrap();
@@ -913,7 +912,7 @@ impl CuaManager {
             "click" => NativeAction::Click,
             _ => NativeAction::Type { text: pending.text.clone() },
         };
-        let text_chars = if action_name == "type" { Some(pending.text.chars().count()) } else { None };
+        let _text_chars = if action_name == "type" { Some(pending.text.chars().count()) } else { None };
 
         // Fresh re-observe before the confirmed action.
         let pre_id = self.next_obs_id();

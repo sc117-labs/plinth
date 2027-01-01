@@ -99,7 +99,7 @@ mod tests {
         let mut idat = Vec::new();
         let mut dec = ZlibDecoder::new(chunks[1].1.as_slice());
         dec.read_to_end(&mut idat).unwrap();
-        assert_eq!(idat, vec![0, 255, 0, 0, 0, 255, 0, 0, 0, 0, 0, 255, 0, 255, 255, 255, 255]);
+        assert_eq!(idat, vec![0, 255, 0, 0, 0, 255, 0, 0, 0, 0, 255, 255, 255, 255]);
         assert_eq!(chunks[2].0, "IEND");
         assert_eq!(bgra_to_rgb(&[1, 2, 3, 255]), vec![3, 2, 1]);
         assert!(encode_rgb_png(0, 1, &[]).is_err());

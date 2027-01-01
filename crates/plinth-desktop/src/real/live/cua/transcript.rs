@@ -78,7 +78,7 @@ mod tests {
 
     fn planner(text: &str) -> String {
         // Stand-in for a planner that types the order number found in the instruction.
-        text.chars().filter(|c| c.is_ascii_digit() || ('\u{4e00}'..='\u{9fff}').contains(c)).collect()
+        text.chars().filter(|c| c.is_ascii_digit()).collect()
     }
 
     #[test]
