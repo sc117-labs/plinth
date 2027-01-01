@@ -16,7 +16,9 @@
 //! * **Strata's GGUF route** and **PolyStrata** never see the projector: a separate reader program
 //!   (`strata-vision.exe`, [`READER_EXE`]) owns it, and the control server writes both files into the `"vision"`
 //!   section of the run config ([`crate::control::VisionSection`]). Strata's `strata.exe` is then told only that images
-//!   are allowed (a bare `--vision`); `strata-poly.exe` is told nothing at all.
+//!   are allowed (a bare `--vision`); `strata-poly.exe` is told nothing at all. A PolyStrata package that declares
+//!   `"vision": "none"` in its `BUILD.json` (the Windows HIP packages) ships no reader: it simply has no image input,
+//!   while a package that declares a vision component still has to include the reader.
 //! * **Basalt** reads images from its own converted pack, not from a projector next to the model file.
 //!
 //! [`reader_decision`] is the one answer the plan describes and the launch carries out.
@@ -177,8 +179,42 @@ pub fn resolve(model_first: &Path, choice: Option<&MmprojChoice>) -> Vision {
 }
 
 /// The program that reads a projector for the Strata-family engines. It ships next to the engine's own executables
-/// (`strata.exe`, `strata-q4-lite.exe`, `strata-poly.exe`) in both packages.
+/// (`strata.exe`, `strata-q4-lite.exe`, `strata-poly.exe`) in packages that include vision. A PolyStrata package whose
+/// `BUILD.json` declares `"vision": "none"` (the Windows HIP packages) ships no reader and has no image input.
 pub const READER_EXE: &str = "strata-vision.exe";
+
+/// What an engine package's `BUILD.json` says about its picture reader.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PackageVision {
+    /// No readable `BUILD.json`, no `vision` key, or a null value: the package makes no declaration.
+    Unspecified,
+    /// `"vision": "none"` (or `<false>`): the package intentionally ships no picture reader.
+    None,
+    /// A vision component is declared (for example `"gpu-cuda13"`): the package must ship the reader.
+    Declared(String),
+}
+
+/// Reads the `vision` declaration in `engine_dir/BUILD.json`. A missing or unreadable file answers
+/// [`PackageVision::Unspecified`] (nothing is assumed either way); a malformed value counts as a declaration so a broken
+/// package is not mistaken for one that intentionally has no vision.
+pub fn package_vision(engine_dir: &Path) -> PackageVision {
+    let Ok(raw) = std::fs::read(engine_dir.join("BUILD.json")) else { return PackageVision::Unspecified };
+    let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&raw) else { return PackageVision::Unspecified };
+    match doc.get("vision") {
+        None | Some(serde_json::Value::Null) => PackageVision::Unspecified,
+        Some(serde_json::Value::Bool(false)) => PackageVision::None,
+        Some(serde_json::Value::Bool(true)) => PackageVision::Declared("true".into()),
+        Some(serde_json::Value::String(s)) => {
+            let v = s.trim();
+            if v.is_empty() || v.eq_ignore_ascii_case("none") {
+                PackageVision::None
+            } else {
+                PackageVision::Declared(v.to_string())
+            }
+        }
+        Some(other) => PackageVision::Declared(other.to_string()),
+    }
+}
 
 /// [`READER_EXE`] in an engine folder, or `None` when that folder has no reader. The Windows name comes first, then the
 /// bare name, so a package built elsewhere is found too.

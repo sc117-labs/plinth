@@ -739,9 +739,10 @@ fn mtp_state_warning(state: crate::mtp::State) -> Option<String> {
 }
 
 /// What this start does with the model's pictures, from the one pairing Plinth made ([`crate::vision::resolve`]): the reader in the
-/// engine folder (`strata-vision.exe`, which ships beside `strata-poly.exe`) reads the projector on the CPU, and the control server
-/// writes it into the run config's `"vision"` section. PolyStrata needs no family name in the config (it is a Strata fork whose
-/// server does not derive a build from `model_name`), and `strata-poly.exe` itself is given no image argument at all.
+/// engine folder (`strata-vision.exe` in packages that include vision; a HIP package may declare `vision: none` and have none)
+/// reads the projector on the CPU, and the control server writes it into the run config's `"vision"` section. PolyStrata needs no
+/// family name in the config (it is a Strata fork whose server does not derive a build from `model_name`), and `strata-poly.exe`
+/// itself is given no image argument at all.
 pub(crate) fn vision_decision(build: &InstalledBuild, pairing: &crate::vision::Vision) -> crate::vision::VisionDecision {
     crate::vision::reader_decision(pairing, crate::vision::reader_exe(&build.bin_dir), None, false)
 }
@@ -863,8 +864,8 @@ impl EngineAdapter for PolyStrataAdapter {
         control::presets()
     }
 
-    /// Pictures reach this engine through the control server's `"vision"` section and the reader beside it (see
-    /// [`vision_decision`]); the plan states what a start does with them.
+    /// Pictures reach this engine through the control server's `"vision"` section and the reader beside it when the package
+    /// ships one (see [`vision_decision`]); the plan states what a start does with them, including a model on a `vision: none` package.
     fn supports_vision(&self) -> bool {
         true
     }
@@ -1074,7 +1075,7 @@ impl PolyStrataAdapter {
             gpu: Vec::new(),
             layer_split: None,
             arch: "qwen4exp",
-            lib_dirs: vec![prepared.build.bin_dir.clone()],
+            lib_dirs: crate::engine_build::dll_search_dirs(&prepared.build),
             log_name: "strata-poly.log",
             mtp_flag: false,
             drafting,
