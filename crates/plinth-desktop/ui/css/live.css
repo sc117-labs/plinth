@@ -442,13 +442,13 @@ dialog.live-sheet { margin: 0 0 0 auto; height: 100vh; max-height: 100vh; width:
 @media (max-height: 500px) {
   .live-orb, .live-room[data-orb] .live-orb { display: block; width: clamp(5.75rem, 17vmin, 7rem); }
   .live-info-stack { min-height: 0; }
-  .live-stage-main { gap: var(--space-6); }
+  .live-stage-main { gap: var(--space-4); }
   .live-center { padding-block: 0; }
   .live-dock-btn { gap: 0; min-width: 2.5rem; }
   .live-dock-icon { width: 34px; height: 34px; }
   .live-dock-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
   .live-start { height: 36px; padding: 0 var(--space-20); }
-  .live-setup-panel { gap: var(--space-6); }
+  .live-setup-panel { gap: var(--space-4); }
   .live-setup-panel .live-setup-primary.btn, .live-setup-chip, .live-room .live-setup .btn-outline { min-height: 36px; padding: 0 var(--space-14); }
 }
 @media (prefers-reduced-motion: reduce) {
