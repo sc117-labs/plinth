@@ -1182,6 +1182,18 @@ impl GithubClient {
         let f = self.get_json(&format!("/repos/{repo}/releases/tags/{tag}"), force)?;
         Ok((parse_release(&f.body, repo)?, f))
     }
+
+    /// Lists a repository's releases as GitHub returns them (newest first). Used when the latest release lacks this
+    /// PC's backend package and an earlier release may still carry it; `per_page` is at most GitHub's 100.
+    pub fn releases(&self, repo: &str, per_page: u32, force: bool) -> Result<(Vec<GhRelease>, Fetched)> {
+        let path = format!("/repos/{repo}/releases?per_page={per_page}");
+        let f = self.get_json(&path, force)?;
+        let list = serde_json::from_str::<Vec<GhRelease>>(&f.body).map_err(|e| Error::Download {
+            url: format!("{}{path}", self.api),
+            reason: format!("GitHub's answer for the release list could not be read: {e}"),
+        })?;
+        Ok((list, f))
+    }
 }
 
 #[cfg(test)]
