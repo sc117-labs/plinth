@@ -1032,7 +1032,7 @@ fn live_error(c: &str, detail: &str) -> String {
     coded_err(c, detail)
 }
 
-pub(super) fn register_pending(app: &Arc<App>, handle: &AppHandle, pending: PendingConfirm) -> Result<String, Vec<String>> {
+pub(super) fn register_pending_ex(app: &Arc<App>, handle: &AppHandle, pending: PendingConfirm) -> Result<(String, bool), Vec<String>> {
     let mut st = app.live.confirms.lock().unwrap_or_else(|p| p.into_inner());
     if pending.generation != st.generation {
         return Err(pending.tool_call_ids);
@@ -1046,7 +1046,7 @@ pub(super) fn register_pending(app: &Arc<App>, handle: &AppHandle, pending: Pend
         let mut card = same.card.clone();
         card["tool_call_ids"] = json!(same.tool_call_ids);
         emit_live(handle, json!({ "type": "live.confirm.request", "card": card }));
-        return Ok(id);
+        return Ok((id, false));
     }
     // A newer card of the same kind replaces the older one (its pending tool calls are answered as replaced).
     let older: Vec<String> = st.pending.values().filter(|p| p.kind == pending.kind && p.generation == pending.generation).map(|p| p.id.clone()).collect();
@@ -1076,7 +1076,11 @@ pub(super) fn register_pending(app: &Arc<App>, handle: &AppHandle, pending: Pend
     }
     app.live.voice.card_shown(&id);
     emit_live(handle, json!({ "type": "live.confirm.request", "card": card }));
-    Ok(id)
+    Ok((id, true))
+}
+
+pub(super) fn register_pending(app: &Arc<App>, handle: &AppHandle, pending: PendingConfirm) -> Result<String, Vec<String>> {
+    register_pending_ex(app, handle, pending).map(|(id, _)| id)
 }
 
 pub fn expire_confirmations(app: &Arc<App>, handle: &AppHandle, reason: &str) -> Vec<(String, Vec<String>)> {
@@ -1326,7 +1330,7 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
             }
         }
         ToolCall::WebSearch { query } => {
-            super::websearch::handle_tool_call(&app, &handle, &call_id, &query, conversation_id.as_deref(), session_target.as_ref()).await;
+            super::websearch::handle_tool_call(&app, &handle, &call_id, &query, conversation_id.as_deref(), session_target.as_ref(), tool_confirm_gen).await;
             return;
         }
         ToolCall::DownloadModel { name: model_name, quantization } => {
@@ -1974,7 +1978,23 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
             let target = pending_session.clone();
             let conversation_id = pending_conversation.clone();
             let call_id = pending.tool_call_ids.first().cloned().unwrap_or_default();
+            let alive = match target.as_ref() {
+                Some(t) => t.alive_in(app).await,
+                None => false,
+            };
+            if !alive {
+                super::websearch::record_cancelled(app, conversation_id.as_deref(), &query, &host).await;
+                return Ok(json!({ "status": "cancelled", "id": id }));
+            }
             let fresh = app.chats.search_config().await;
+            let still_alive = match target.as_ref() {
+                Some(t) => t.alive_in(app).await,
+                None => false,
+            };
+            if !still_alive {
+                super::websearch::record_cancelled(app, conversation_id.as_deref(), &query, &host).await;
+                return Ok(json!({ "status": "cancelled", "id": id }));
+            }
             match super::websearch::check_after_confirm(pending.search.as_ref(), fresh) {
                 Err((message, log)) => {
                     app.log(handle, "warn", "live", log);

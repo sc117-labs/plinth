@@ -109,6 +109,8 @@ pub struct PiTurn {
 }
 
 pub trait PiDriver: Send + Sync {
+    /// Whether Pi can run now (component installed/found and a model available); `Err(code, sentence)` says how to fix it.
+    fn ready(&self) -> BoxFut<Result<(), (String, String)>>;
     /// Makes or reuses the conversation of `folder`, sends `task` as one turn and returns at once. Every `chat://` event of
     /// the turn goes to `events`.
     fn start(&self, folder: PathBuf, task: String, full: bool, events: tokio::sync::mpsc::UnboundedSender<(String, Value)>) -> BoxFut<Result<PiTurn, String>>;

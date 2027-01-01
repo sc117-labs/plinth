@@ -1138,6 +1138,9 @@ test('conversation record shows a readable tool list and keeps raw JSON behind a
   assert.ok(zh['live.confirm_search_title'] && en['live.confirm_search_title']);
   assert.ok(zh['live.confirm_search_body'] && en['live.confirm_search_body']);
   assert.ok(zh['live.entry_text.confirm_web_search'] && en['live.entry_text.confirm_web_search']);
+  for (const code of ['confirm_web_search', 'work_started', 'work_done', 'work_failed', 'work_stopped']) {
+    assert.match(screen, new RegExp(`${code}: 'live\.entry_text\.${code}'`), `history code ${code} is translated`);
+  }
   const websearch = readFileSync(path.join(desktop, 'src/real/live/websearch.rs'), 'utf8');
   assert.match(websearch, /fn speakable_text/);
   assert.match(websearch, /search_backend::run\(&proxy, config, query/);

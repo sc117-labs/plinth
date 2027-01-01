@@ -16,8 +16,11 @@ use tauri::AppHandle;
 
 pub const TOOL_NAME: &str = "web_search";
 const MAX_MODEL_TEXT: usize = 12_000;
-const MAX_RECORD_CHARS: usize = 60_000;
 const MAX_QUERY_CHARS: usize = 512;
+const MAX_SOURCES: usize = 10;
+const MAX_TITLE_CHARS: usize = 200;
+const MAX_URL_CHARS: usize = 500;
+const MAX_SNIPPET_CHARS: usize = 500;
 
 fn cap_chars(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
@@ -48,8 +51,10 @@ pub(crate) fn parse_sources(text: &str) -> Vec<Value> {
         if line.is_empty() {
             continue;
         }
-        let numbered = line
-            .split_once('.')
+        // Only unindented lines are result headings from format_results; indented snippet text such as
+        // "   1. Install the update" must stay a snippet instead of becoming a new source.
+        let indented = raw.starts_with(' ') || raw.starts_with('\t');
+        let numbered = (!indented).then(|| line.split_once('.')).flatten()
             .filter(|(n, rest)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()) && rest.starts_with(' '));
         if let Some((_num, rest)) = numbered {
             finish(&mut cur, &mut out);
@@ -69,13 +74,12 @@ enum Outcome {
     Cancelled,
 }
 
-async fn wait_session_gone(app: &Arc<App>, target: Option<&SessionTarget>) {
-    let Some(target) = target else { return };
+async fn wait_session_gone(app: &Arc<App>, target: &SessionTarget) {
     loop {
-        tokio::time::sleep(Duration::from_millis(100)).await;
         if !target.alive_in(app).await {
             return;
         }
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
 }
 
@@ -108,22 +112,18 @@ async fn search_via_shared_entry(_app: &Arc<App>, _query: &str) -> Result<(Strin
     ))
 }
 
-async fn run_search(app: &Arc<App>, query: &str, config: Option<search_backend::Config>, target: Option<&SessionTarget>) -> Outcome {
+async fn run_search(app: &Arc<App>, query: &str, config: Option<search_backend::Config>, target: &SessionTarget) -> Outcome {
+    if !target.alive_in(app).await {
+        return Outcome::Cancelled;
+    }
     let fut = call_chat_search(app, query, config.as_ref());
     tokio::pin!(fut);
-    match target {
-        Some(_) => {
-            let gone = wait_session_gone(app, target);
-            tokio::pin!(gone);
-            tokio::select! {
-                res = &mut fut => match res {
-                    Ok((text, sources)) => Outcome::Ok { text, sources },
-                    Err((message, log)) => Outcome::Failed { message, log },
-                },
-                _ = &mut gone => Outcome::Cancelled,
-            }
-        }
-        None => match fut.await {
+    let gone = wait_session_gone(app, target);
+    tokio::pin!(gone);
+    tokio::select! {
+        biased;
+        _ = &mut gone => Outcome::Cancelled,
+        res = &mut fut => match res {
             Ok((text, sources)) => Outcome::Ok { text, sources },
             Err((message, log)) => Outcome::Failed { message, log },
         },
@@ -141,12 +141,29 @@ fn speakable_text(text: &str) -> String {
         .join("\n")
 }
 
+/// Keeps every stored field bounded so the serialized record always stays valid JSON well under the
+/// Live record limit (ten sources with a 4,000-character snippet would otherwise exceed 60 KB when text
+/// and sources both carry the snippets).
+fn bounded_sources(sources: &[Value]) -> Vec<Value> {
+    sources
+        .iter()
+        .take(MAX_SOURCES)
+        .map(|s| {
+            json!({
+                "title": cap_chars(s["title"].as_str().unwrap_or(""), MAX_TITLE_CHARS),
+                "url": cap_chars(s["url"].as_str().unwrap_or(""), MAX_URL_CHARS),
+                "snippet": cap_chars(s["snippet"].as_str().unwrap_or(""), MAX_SNIPPET_CHARS),
+            })
+        })
+        .collect()
+}
+
 fn ok_record(query: &str, host: &str, text: &str, sources: &[Value]) -> Value {
     let mut v = json!({
         "status": "ok",
         "query": query,
-        "text": cap_chars(text, MAX_RECORD_CHARS),
-        "sources": sources,
+        "text": cap_chars(text, MAX_MODEL_TEXT),
+        "sources": bounded_sources(sources),
     });
     if !host.is_empty() {
         v["host"] = json!(host);
@@ -193,9 +210,15 @@ fn cancelled_record(query: &str, host: &str) -> Value {
 
 async fn record(app: &Arc<App>, conversation_id: Option<&str>, value: &Value, status: &str) {
     if let Some(cid) = conversation_id {
-        let text = cap_chars(&value.to_string(), MAX_RECORD_CHARS);
-        conversation::append_entry(app, cid, "tool", &text, Some(TOOL_NAME), Some(status));
+        // Values reaching here are already bounded per field, so the stored text is complete valid JSON.
+        conversation::append_entry(app, cid, "tool", &value.to_string(), Some(TOOL_NAME), Some(status));
     }
+}
+
+/// Records a search that was cancelled because the calling Live session ended before dispatch.
+pub(super) async fn record_cancelled(app: &Arc<App>, conversation_id: Option<&str>, query: &str, host: &str) {
+    let rec = cancelled_record(query, host);
+    record(app, conversation_id, &rec, "cancelled").await;
 }
 
 async fn send_standalone(app: &Arc<App>, handle: &AppHandle, target: Option<&SessionTarget>, content: String) {
@@ -217,7 +240,13 @@ pub(super) async fn handle_tool_call(
     query: &str,
     conversation_id: Option<&str>,
     session: Option<&SessionTarget>,
+    confirm_gen: u64,
 ) {
+    // A queued tool call from an ended or replaced session must not sweep the web or create a card.
+    let Some(target) = session else { return; };
+    if !target.alive_in(app).await {
+        return;
+    }
     let query = match chats::search_prepare_request(&json!({ "query": query }), true, true) {
         Ok(q) => q,
         Err(reason) => {
@@ -239,28 +268,38 @@ pub(super) async fn handle_tool_call(
         return;
     }
     let config = app.chats.search_config().await;
+    if !target.alive_in(app).await {
+        return;
+    }
     let host = config.as_ref().map(|c| c.provider.host().to_string()).unwrap_or_default();
     if super::agent::access(app) == Access::Full {
-        let outcome = run_search(app, &query, config, session).await;
+        let outcome = run_search(app, &query, config, target).await;
         match outcome {
             Outcome::Ok { text, sources } => {
+                if !target.alive_in(app).await {
+                    record_cancelled(app, conversation_id, &query, &host).await;
+                    return;
+                }
                 let rec = ok_record(&query, &host, &text, &sources);
                 record(app, conversation_id, &rec, "ok").await;
                 let result = model_result(&query, &host, &text);
-                tools::send_result_to_session(app, session, call_id, result.clone()).await;
+                tools::send_result_to_session(app, Some(target), call_id, result.clone()).await;
                 tools::emit_live(handle, json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": TOOL_NAME, "ok": true, "summary": rec }));
             }
             Outcome::Failed { message, log } => {
                 app.log(handle, "warn", "live", log);
+                if !target.alive_in(app).await {
+                    record_cancelled(app, conversation_id, &query, &host).await;
+                    return;
+                }
                 let rec = error_record(&query, &host, &message);
                 record(app, conversation_id, &rec, "error").await;
                 let result = json!({ "status": "error", "error": { "code": "search_failed", "detail": message }, "message": message });
-                tools::send_result_to_session(app, session, call_id, result.clone()).await;
+                tools::send_result_to_session(app, Some(target), call_id, result.clone()).await;
                 tools::emit_live(handle, json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": TOOL_NAME, "ok": false, "summary": result }));
             }
             Outcome::Cancelled => {
-                let rec = cancelled_record(&query, &host);
-                record(app, conversation_id, &rec, "cancelled").await;
+                record_cancelled(app, conversation_id, &query, &host).await;
             }
         }
         return;
@@ -287,25 +326,33 @@ pub(super) async fn handle_tool_call(
     };
     let pending = PendingConfirm {
         id: card_id.clone(),
-        generation: tools::confirm_generation(app),
+        generation: confirm_gen,
         kind: "web_search".into(),
         tool_call_ids: vec![call_id.to_string()],
         signature: format!("web_search|{query}"),
         card,
         payload,
-        session: session.cloned(),
+        session: Some(target.clone()),
         search: config,
     };
-    if let Some(cid) = conversation_id {
-        let text = if host.is_empty() { format!("确认联网搜索：{query}") } else { format!("确认联网搜索：{query}（{host}）") };
-        let params = if host.is_empty() { json!({ "query": query }) } else { json!({ "query": query, "host": host }) };
-        conversation::append_confirm_coded(app, cid, &card_id, &text, TOOL_NAME, "confirm_web_search", params);
-    }
-    if let Err(ids) = tools::register_pending(app, handle, pending) {
-        for id in ids {
-            tools::send_result_to_session(app, session, &id, json!({ "status": "cancelled", "reason": "user_barged_in" })).await;
+    match tools::register_pending_ex(app, handle, pending) {
+        Ok((registered_id, is_new)) => {
+            // Only a newly registered card gets a pending history entry: an identical repeated call reuses
+            // the card already on screen, so writing its own row would leave an unresolvable pending entry.
+            if is_new {
+                if let Some(cid) = conversation_id {
+                    let text = if host.is_empty() { format!("确认联网搜索：{query}") } else { format!("确认联网搜索：{query}（{host}）") };
+                    let params = if host.is_empty() { json!({ "query": query }) } else { json!({ "query": query, "host": host }) };
+                    conversation::append_confirm_coded(app, cid, &registered_id, &text, TOOL_NAME, "confirm_web_search", params);
+                }
+            }
         }
-        return;
+        Err(ids) => {
+            for id in ids {
+                tools::send_result_to_session(app, Some(target), &id, json!({ "status": "cancelled", "reason": "user_barged_in" })).await;
+            }
+            return;
+        }
     }
     let host_hint = if host.is_empty() { String::new() } else { format!("（搜索词会发给 {host}）") };
     let initial = json!({
@@ -315,7 +362,7 @@ pub(super) async fn handle_tool_call(
         "query": query,
         "message": format!("请用一句短话问用户要不要联网搜索“{query}”{host_hint}；用户点击确认或说话同意（调用 answer_confirm）后才会联网搜索，现在还没有发出搜索请求。"),
     });
-    tools::send_result_to_session(app, session, call_id, initial).await;
+    tools::send_result_to_session(app, Some(target), call_id, initial).await;
 }
 
 /// Runs an approved search after the Live confirmation answered yes: re-reads the service first, then searches in the
@@ -331,22 +378,30 @@ pub(super) async fn run_confirmed(
     host: String,
     config: Option<search_backend::Config>,
 ) {
-    let outcome = run_search(&app, &query, config, target.as_ref()).await;
+    let Some(target) = target else {
+        record_cancelled(&app, conversation_id.as_deref(), &query, &host).await;
+        return;
+    };
+    let outcome = run_search(&app, &query, config, &target).await;
+    let alive = target.alive_in(&app).await;
+    if !alive {
+        record_cancelled(&app, conversation_id.as_deref(), &query, &host).await;
+        return;
+    }
     match outcome {
         Outcome::Ok { text, sources } => {
             let rec = ok_record(&query, &host, &text, &sources);
             record(&app, conversation_id.as_deref(), &rec, "ok").await;
-            send_standalone(&app, &handle, target.as_ref(), standalone_content(&query, &host, &text)).await;
+            send_standalone(&app, &handle, Some(&target), standalone_content(&query, &host, &text)).await;
             tools::emit_live(&handle, json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": TOOL_NAME, "ok": true, "summary": rec }));
         }
         Outcome::Failed { message, log } => {
             app.log(&handle, "warn", "live", log);
-            report_failure(&app, &handle, target.as_ref(), conversation_id.as_deref(), &call_id, &query, &host, &message).await;
+            report_failure(&app, &handle, Some(&target), conversation_id.as_deref(), &call_id, &query, &host, &message).await;
         }
         Outcome::Cancelled => {
-            let rec = cancelled_record(&query, &host);
-            record(&app, conversation_id.as_deref(), &rec, "cancelled").await;
-            tools::emit_live(&handle, json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": TOOL_NAME, "ok": false, "summary": rec }));
+            record_cancelled(&app, conversation_id.as_deref(), &query, &host).await;
+            tools::emit_live(&handle, json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": TOOL_NAME, "ok": false, "summary": cancelled_record(&query, &host) }));
         }
     }
 }
@@ -389,5 +444,45 @@ pub(crate) fn check_after_confirm(
             "搜索服务已从本机搜索换成配置好的服务，这次调用没有发出。".to_string(),
             "A Live search was not sent: a search service was configured while the confirmation waited".to_string(),
         )),
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_sources_keeps_indented_numbered_snippet_lines_with_their_source() {
+        let text = "1. 标题一\n   https://example.com/1\n   1. Install the update\n2. 标题二\n   https://example.com/2\n   摘要二";
+        let sources = parse_sources(text);
+        assert_eq!(sources.len(), 2, "{sources:?}");
+        assert_eq!(sources[0]["snippet"], "1. Install the update");
+        assert_eq!(sources[1]["title"], "标题二");
+        assert_eq!(sources[1]["snippet"], "摘要二");
+    }
+
+    #[test]
+    fn stored_search_record_is_bounded_valid_json_and_keeps_clickable_sources() {
+        let big = "x".repeat(4000);
+        let sources: Vec<Value> = (0..10)
+            .map(|i| json!({ "title": format!("T{i} {}", "t".repeat(400)), "url": format!("https://example.com/{i}/{}", "u".repeat(800)), "snippet": big }))
+            .collect();
+        let rec = ok_record("query", "api.search.brave.com", &format!("1. title\n   https://example.com/1\n   {big}"), &sources);
+        let text = rec.to_string();
+        assert!(text.len() < 60_000, "stored record must stay under the Live 64 KB limit: {}", text.len());
+        let parsed: Value = serde_json::from_str(&text).expect("stored record stays valid JSON");
+        assert_eq!(parsed["sources"].as_array().unwrap().len(), 10);
+        assert_eq!(parsed["sources"][0]["snippet"].as_str().unwrap().chars().count(), MAX_SNIPPET_CHARS);
+        assert_eq!(parsed["sources"][0]["url"].as_str().unwrap().chars().count(), MAX_URL_CHARS);
+    }
+
+    #[test]
+    fn record_cancellation_and_confirm_checks_choose_the_safe_path() {
+        assert!(check_after_confirm(None, None).unwrap().is_none());
+        let old = search_backend::Config { provider: search_backend::Provider::Brave, key: "BSA-old".into() };
+        let new = search_backend::Config { provider: search_backend::Provider::Brave, key: "BSA-new".into() };
+        assert!(check_after_confirm(Some(&old), Some(new)).is_err());
+        assert!(check_after_confirm(Some(&old), None).is_err());
     }
 }

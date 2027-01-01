@@ -1196,12 +1196,22 @@ struct FakePi {
     decisions: Mutex<Vec<(i64, bool)>>,
     cancels: Mutex<Vec<String>>,
     fail: Mutex<Option<String>>,
+    ready_error: Mutex<Option<String>>,
     started: Mutex<Vec<(PathBuf, String)>>,
     full: Mutex<Vec<bool>>,
     live_model: bool,
 }
 
 impl PiDriver for FakePi {
+    fn ready(&self) -> BoxFut<Result<(), (String, String)>> {
+        let err = self.ready_error.lock().unwrap().clone();
+        Box::pin(async move {
+            match err {
+                Some(why) => Err(("pi_not_installed".to_string(), why)),
+                None => Ok(()),
+            }
+        })
+    }
     fn start(&self, folder: PathBuf, task: String, full: bool, events: UnboundedSender<(String, Value)>) -> BoxFut<Result<PiTurn, String>> {
         self.started.lock().unwrap().push((folder, task));
         self.full.lock().unwrap().push(full);
@@ -2365,6 +2375,16 @@ async fn work_task_routes_pi_and_派_to_self_work_and_validates_arguments() {
     super::set_folder(&app, Some(&work.display().to_string())).unwrap();
     let pi = Arc::new(FakePi::default());
     app.live.agent.set_pi(pi.clone());
+
+    // Without a ready Pi the tool returns setup guidance and starts nothing.
+    *pi.ready_error.lock().unwrap() = Some("Click connect to install Pi.".into());
+    let (ok, res) = super::tool::run_tool(&app, "work_task", Some(&json!({ "task": "list the files" }))).await;
+    assert!(!ok && res["status"] == "not_ready", "{res}");
+    assert_eq!(res["agent"], "Pi");
+    assert!(res["message"].as_str().unwrap().contains("Live 设置"), "{res}");
+    assert!(pi.started.lock().unwrap().is_empty(), "nothing was started");
+    assert!(!app.live.agent.has_pending_task());
+    *pi.ready_error.lock().unwrap() = None;
 
     for (args, code) in [
         (json!({}), "invalid_arguments"),

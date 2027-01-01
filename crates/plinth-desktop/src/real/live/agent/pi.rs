@@ -259,6 +259,18 @@ fn plain(c: Coded) -> String {
 }
 
 impl PiDriver for LivePi {
+    fn ready(&self) -> BoxFut<Result<(), (String, String)>> {
+        let app = self.app.clone();
+        Box::pin(async move {
+            let app = app.upgrade().ok_or(("pi_not_ready".to_string(), "Plinth is closing".to_string()))?;
+            let info = info(&app).await;
+            if info.ready {
+                return Ok(());
+            }
+            Err((info.note_code.unwrap_or("pi_not_ready").to_string(), info.note.unwrap_or_else(|| "Pi is not ready yet.".to_string())))
+        })
+    }
+
     fn start(&self, folder: PathBuf, task: String, full: bool, events: tokio::sync::mpsc::UnboundedSender<(String, Value)>) -> BoxFut<Result<PiTurn, String>> {
         let (app, handle) = (self.app.upgrade(), self.handle.clone());
         let known = self.conversations.lock().unwrap_or_else(|p| p.into_inner()).get(&folder).copied();

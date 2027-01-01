@@ -152,6 +152,14 @@ async fn start_work(app: &Arc<App>, session_gen: Option<u64>, task: String) -> (
     let Some(driver) = hub.pi_driver() else {
         return (false, err_result("not_ready", "Pi is not set up yet"));
     };
+    if let Err((code, why)) = driver.ready().await {
+        return (false, json!({
+            "status": "not_ready",
+            "agent": "Pi",
+            "code": code,
+            "message": format!("Pi 工具现在还不能用：{why} 请用户在 Live 设置里点连接安装或检查 Pi，再试一次。"),
+        }));
+    }
     let access = super::access(app);
     let root = app.library_root().await;
     if let Some(gen) = session_gen {

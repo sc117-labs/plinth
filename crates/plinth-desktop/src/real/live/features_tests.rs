@@ -1347,6 +1347,15 @@ async fn next_ws(rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>, what: &s
     serde_json::from_str::<Value>(&text).unwrap()
 }
 
+/// After a stopped/ended call the session channel may still carry its close frame; no model input may be sent.
+fn assert_no_model_messages(rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>) {
+    while let Ok(text) = rx.try_recv() {
+        let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        let ty = v["type"].as_str().unwrap_or("");
+        assert!(!ty.starts_with("input."), "nothing is sent to the ended call: {v}");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn live_web_search_asks_first_then_speaks_short_answer_and_records_sources() {
     let (base, mock, server) = serve_mock_search().await;
@@ -1392,7 +1401,7 @@ async fn live_web_search_asks_first_then_speaks_short_answer_and_records_sources
     let standalone = next_ws(&mut rx, "standalone search result").await;
     assert_eq!(standalone["type"], "input.standalone_event");
     let said = standalone["content"].as_str().unwrap();
-    assert!(said.contains("标题一") && said.contains("摘要一"), "{said}");
+    assert!(said.contains("标题一") && said.contains("摘要一") && said.contains("标题二") && said.contains("摘要二"), "{said}");
     assert!(said.contains("来源会显示在记录面板") && said.contains("不要朗读链接"));
     assert!(!said.contains("https://example.com"), "the model is told not to read links aloud; the record holds them");
     let doc = conversation::get(&app, "conv-search").unwrap();
@@ -1404,6 +1413,12 @@ async fn live_web_search_asks_first_then_speaks_short_answer_and_records_sources
     assert_eq!(rec["sources"][0]["title"], "标题一");
     assert_eq!(rec["sources"][0]["url"], "https://example.com/1");
     assert_eq!(rec["sources"][0]["snippet"], "摘要一");
+    assert_eq!(rec["sources"].as_array().unwrap().len(), 2, "one record source per result actually returned");
+    assert_eq!(rec["sources"][1]["title"], "标题二");
+    assert_eq!(rec["sources"][1]["url"], "https://example.com/2");
+    assert_eq!(rec["sources"][1]["snippet"], "摘要二");
+    assert_eq!(rec["sources"], result_ev["summary"]["sources"], "the record panel and the tool result event carry the same sources");
+    assert_eq!(mock.calls.lock().unwrap().len(), 1, "the record matches the single search actually sent");
     assert!(!doc.to_string().contains(key), "the record must never carry the key");
     assert!(!events.lock().unwrap().iter().any(|e| e.to_string().contains(key)), "events must never carry the key");
     server.abort();
@@ -1485,7 +1500,7 @@ async fn live_web_search_refuses_when_the_saved_service_changed_after_the_card()
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn live_web_search_cancels_when_the_call_ends_while_the_request_is_in_flight() {
+async fn live_web_search_cancels_when_the_call_is_stopped_while_the_request_is_in_flight() {
     let (base, mock, server) = serve_mock_search().await;
     mock.delay_ms.store(400, Ordering::SeqCst);
     let (app, handle, _events, mut rx) = live_search_test_app("conv-search-cancel").await;
@@ -1496,17 +1511,51 @@ async fn live_web_search_cancels_when_the_call_ends_while_the_request_is_in_flig
     let task = tokio::spawn(async move {
         tools::handle_tool_call(a, h, 1, "call-slow".into(), "web_search".into(), Some(json!({"query": "slow query"}))).await;
     });
-    // Wait until the request reached the mock search server, then end the call.
+    // Wait until the request reached the mock search server, then stop the Live call through the real stop path.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     while mock.calls.lock().unwrap().is_empty() {
         assert!(tokio::time::Instant::now() < deadline, "search request did not start");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    app.live.session.lock().await.as_ref().unwrap().closed.store(true, Ordering::SeqCst);
+    crate::real::live::stop(&app, &handle).await;
     task.await.unwrap();
-    assert!(rx.try_recv().is_err(), "nothing is sent to the ended call");
+    assert_no_model_messages(&mut rx);
     let doc = conversation::get(&app, "conv-search-cancel").unwrap();
     assert!(doc["entries"].as_array().unwrap().iter().any(|e| e["kind"] == "tool" && e["tool"] == "web_search" && e["status"] == "cancelled"), "{doc}");
+    assert_eq!(mock.calls.lock().unwrap().len(), 1, "the in-flight HTTP request was started once and no retry followed");
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn live_web_search_sends_nothing_when_the_call_ends_while_the_saved_service_is_being_read() {
+    let (base, mock, server) = serve_mock_search().await;
+    let (app, handle, events, mut rx) = live_search_test_app("conv-search-race").await;
+    search_setup(&app, &base, "BSA-live-race-secret-0123456789");
+    super::super::agent::set_access(&app, "full").unwrap();
+    // Hold search_config() like a slow credential-store read, start a full-access tool call, end the call,
+    // then let the read finish: the request must not leave and nothing may be sent back.
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    *app.chats.search_config_gate.lock().await = Some(release_rx);
+    let a = app.clone();
+    let h = handle.clone();
+    let task = tokio::spawn(async move {
+        tools::handle_tool_call(a, h, 1, "call-race".into(), "web_search".into(), Some(json!({"query": "配置读取时结束"}))).await;
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        if app.chats.search_config_gate.lock().await.is_none() {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "tool call did not reach the search config read");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    crate::real::live::stop(&app, &handle).await;
+    release_tx.send(()).unwrap();
+    task.await.unwrap();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(mock.calls.lock().unwrap().is_empty(), "no HTTP request leaves after the call ended during the config read");
+    assert_no_model_messages(&mut rx);
+    assert!(!events.lock().unwrap().iter().any(|e| e["type"] == "live.tool.result" && e["name"] == "web_search"), "no search result event is emitted");
     server.abort();
 }
 
@@ -1590,4 +1639,46 @@ async fn live_web_search_without_a_saved_key_asks_then_reports_a_plain_search_fa
     assert!(evs.iter().any(|e| e["type"] == "live.tool.result" && e["name"] == "web_search" && e["ok"] == false));
     let doc = conversation::get(&app, "conv-search-nokey").unwrap();
     assert!(doc["entries"].as_array().unwrap().iter().any(|e| e["kind"] == "tool" && e["tool"] == "web_search" && e["status"] == "error"), "{doc}");
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn repeated_identical_live_web_search_keeps_one_pending_record_and_resolves_it_once() {
+    let (base, mock, server) = serve_mock_search().await;
+    let (app, handle, events, mut rx) = live_search_test_app("conv-search-repeat").await;
+    search_setup(&app, &base, "BSA-live-repeat-secret-0123456789");
+    tools::handle_tool_call(app.clone(), handle.clone(), 1, "call-a".into(), "web_search".into(), Some(json!({"query": "重复 搜索"}))).await;
+    assert_eq!(next_ws(&mut rx, "first awaiting result").await["type"], "input.tool_result");
+    wait_events_until(&events, Duration::from_secs(3), |evs| evs.iter().any(|e| e["type"] == "live.confirm.request" && e["card"]["kind"] == "web_search")).await;
+    tools::handle_tool_call(app.clone(), handle.clone(), 1, "call-b".into(), "web_search".into(), Some(json!({"query": "重复 搜索"}))).await;
+    assert_eq!(next_ws(&mut rx, "second awaiting result").await["type"], "input.tool_result");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let doc = conversation::get(&app, "conv-search-repeat").unwrap();
+    let pending = doc["entries"].as_array().unwrap().iter().filter(|e| e["kind"] == "confirm" && e["tool"] == "web_search" && e["status"] == "pending").count();
+    assert_eq!(pending, 1, "the repeated call reuses the card and leaves only one pending history row: {doc}");
+    app.live.voice.note_level(0.3);
+    let (ok, spoken) = super::vconfirm::answer(&app, &handle, Some(&json!({"allow": true}))).await;
+    assert!(ok && spoken["status"] == "confirmed", "{spoken}");
+    wait_events_until(&events, Duration::from_secs(3), |evs| {
+        evs.iter().any(|e| e["type"] == "live.tool.result" && e["name"] == "web_search" && e["ok"] == true)
+    }).await;
+    let doc = conversation::get(&app, "conv-search-repeat").unwrap();
+    let entries = doc["entries"].as_array().unwrap();
+    assert_eq!(entries.iter().filter(|e| e["kind"] == "confirm" && e["tool"] == "web_search" && e["status"] == "pending").count(), 0, "no pending confirm row remains: {doc}");
+    assert_eq!(entries.iter().filter(|e| e["kind"] == "confirm" && e["tool"] == "web_search" && e["status"] == "confirmed").count(), 1, "{doc}");
+    assert_eq!(mock.calls.lock().unwrap().len(), 1, "one confirmed search runs once");
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn web_search_from_an_ended_session_creates_no_card_and_sends_no_request() {
+    let (base, mock, server) = serve_mock_search().await;
+    let (app, handle, events, _rx) = live_search_test_app("conv-search-ended").await;
+    search_setup(&app, &base, "BSA-live-ended-secret-0123456789");
+    // No session at generation 99 (the call already ended or was replaced).
+    tools::handle_tool_call(app.clone(), handle.clone(), 99, "call-dead".into(), "web_search".into(), Some(json!({"query": "结束后的搜索"}))).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(mock.calls.lock().unwrap().is_empty(), "nothing is searched");
+    assert!(!events.lock().unwrap().iter().any(|e| e["type"] == "live.confirm.request" && e["card"]["kind"] == "web_search"), "no card is created");
+    server.abort();
 }

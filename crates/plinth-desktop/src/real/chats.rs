@@ -79,6 +79,9 @@ pub struct Chats {
     /// Where tests point the search client.
     #[cfg(test)]
     pub(super) search_base: Mutex<Option<String>>,
+    /// Tests only: pause one search_config read so a test can end the call while the service is being read.
+    #[cfg(test)]
+    pub(super) search_config_gate: tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
 }
 
 /// One tool call that waits for the page's decision. In memory only.
@@ -156,6 +159,8 @@ impl Chats {
             search_secrets: Default::default(),
             #[cfg(test)]
             search_base: Mutex::default(),
+            #[cfg(test)]
+            search_config_gate: tokio::sync::Mutex::new(None),
         }
     }
 
@@ -402,6 +407,10 @@ impl Chats {
     pub(crate) async fn search_config(&self) -> Option<search::Config> {
         #[cfg(test)]
         {
+            let gate = self.search_config_gate.lock().await.take();
+            if let Some(rx) = gate {
+                let _ = rx.await;
+            }
             search::read(&self.search_secrets).ok().flatten()
         }
         #[cfg(all(not(test), windows))]

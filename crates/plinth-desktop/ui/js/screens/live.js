@@ -331,6 +331,11 @@ const ENTRY_KEYS = {
   agent_done: 'live.entry_text.agent_done',
   agent_failed: 'live.entry_text.agent_failed',
   agent_stopped: 'live.entry_text.agent_stopped',
+  confirm_web_search: 'live.entry_text.confirm_web_search',
+  work_started: 'live.entry_text.work_started',
+  work_done: 'live.entry_text.work_done',
+  work_failed: 'live.entry_text.work_failed',
+  work_stopped: 'live.entry_text.work_stopped',
 };
 
 function entryText(x) {
