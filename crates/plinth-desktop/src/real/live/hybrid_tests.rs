@@ -1494,18 +1494,28 @@ fn component_status_reports_the_pinned_release_and_hides_unsupported_hardware() 
         assert_eq!(st["download_bytes"], 784_531_297u64);
         assert_eq!(st["kind"], "hybrid");
     }
-    // Pascal is structurally impossible for this CUDA 13 bundle: refused with the short reason and no size.
+    // Pascal cannot run the CUDA 13 bundle; it falls back to the experimental Vulkan standalone bundle.
     let old = Arc::new(App::for_test(&d.path().join("profile-old")));
     let mut old_gpu = super::gpu("GTX 1080", 8_000, "GPU-old");
     old_gpu.compute_capability = Some("6.1".into());
     *old.hw.lock().unwrap() = Some(Arc::new(super::hw(vec![old_gpu])));
     old.settings.lock().unwrap().active_library = Some(d.path().join("library-old"));
     let st = component_status(&old);
-    assert_eq!(st["supported"], false);
     if cfg!(all(windows, target_arch = "x86_64")) {
-        assert_eq!(st["reason"], "unsupported_gpu");
+        // Older NVIDIA cards now fall back to the vendor-neutral Vulkan standalone bundle with one
+        // short experimental warning instead of being refused.
+        assert_eq!(st["supported"], true);
+        assert_eq!(st["reason"], Value::Null);
+        assert_eq!(st["bundle"], "vulkan_standalone");
+        assert_eq!(st["kind"], "llama_cpp");
+        assert_eq!(st["warning"], "vulkan_experimental");
+        assert_eq!(st["download_bytes"], plinth_engines::live_engine::VULKAN_ASSET_SIZE);
+        assert_eq!(st["asset"]["name"], plinth_engines::live_engine::VULKAN_ASSET_NAME);
+    } else {
+        assert_eq!(st["supported"], false);
+        assert_eq!(st["reason"], "unsupported_os");
+        assert_eq!(st["download_bytes"], 0);
     }
-    assert_eq!(st["download_bytes"], 0);
 }
 
 #[test]

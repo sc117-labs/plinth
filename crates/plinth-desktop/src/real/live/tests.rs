@@ -128,6 +128,75 @@ fn child_environment_sets_one_visible_card_and_loopback_no_proxy() {
     }
 }
 
+fn gpu_vendor(name: &str, vendor: GpuVendor, total_mib: u64, free_mib: Option<u64>) -> GpuInfo {
+    GpuInfo {
+        name: name.into(),
+        vendor,
+        integrated: false,
+        virtual_display: false,
+        vram_total_mib: Some(total_mib),
+        vram_free_mib: free_mib,
+        driver_version: Some("31.0".into()),
+        compute_capability: None,
+        pci_bus_id: None,
+        uuid: Some("GPU-vendor".into()),
+        source: GpuSource::Registry,
+    }
+}
+
+#[test]
+fn vulkan_plan_sizes_n_cpu_moe_from_dedicated_vram_and_warns_not_refuses() {
+    let bundle = plinth_engines::live_engine::BundleId::VulkanStandalone;
+    // 16 GB AMD card: total only (no free probe) -> n_cpu_moe 29, process estimate fits 16 GB.
+    let amd16 = hw(vec![gpu_vendor("AMD Radeon RX 7900 XTX", GpuVendor::Amd, 16_384, None)]);
+    let p = plan_params_for(&amd16, &json!({}), bundle).unwrap();
+    assert_eq!(p["backend"], "vulkan");
+    assert_eq!(p["bundle"], "vulkan_standalone");
+    assert_eq!(p["n_cpu_moe"], 29);
+    assert_eq!(p["no_mmap"], true);
+    assert_eq!(p["mode"], "cpu_moe");
+    assert!(p["vram_estimate_mib"].as_u64().unwrap() <= 16_384 - 1024);
+    assert_eq!(p["warning"], "vulkan_experimental");
+    // 12 GB Intel card -> n_cpu_moe 38.
+    let intel12 = hw(vec![gpu_vendor("Intel(R) Arc(TM) B580 Graphics", GpuVendor::Intel, 12_288, None)]);
+    let p = plan_params_for(&intel12, &json!({}), bundle).unwrap();
+    assert_eq!(p["n_cpu_moe"], 38);
+    assert!(p["vram_estimate_mib"].as_u64().unwrap() <= 12_288 - 1024);
+    assert_eq!(p["warning"], "vulkan_experimental");
+    // 32 GB card -> full GPU, no mmap offload.
+    let amd32 = hw(vec![gpu_vendor("AMD Radeon RX 7900", GpuVendor::Amd, 32_760, None)]);
+    let p = plan_params_for(&amd32, &json!({}), bundle).unwrap();
+    assert_eq!(p["n_cpu_moe"], 0);
+    assert_eq!(p["no_mmap"], false);
+    assert_eq!(p["mode"], "full_gpu");
+    // 8 GB card: cannot fit the F16 towers even with n=40; warns, does not refuse.
+    let amd8 = hw(vec![gpu_vendor("AMD Radeon RX 7600", GpuVendor::Amd, 8_192, None)]);
+    let p = plan_params_for(&amd8, &json!({}), bundle).unwrap();
+    assert_eq!(p["n_cpu_moe"], 40);
+    assert_eq!(p["warning"], "vulkan_experimental");
+    assert!(p["notes"].as_array().unwrap().iter().any(|n| n.as_str().unwrap_or("").contains("below the ~10 GiB")));
+    // Explicit override still wins.
+    let p = plan_params_for(&amd16, &json!({"n_cpu_moe": 30, "no_mmap": false}), bundle).unwrap();
+    assert_eq!(p["n_cpu_moe"], 30);
+    assert_eq!(p["no_mmap"], false);
+}
+
+#[test]
+fn vulkan_child_env_sets_visible_device_and_gpu_vocoder_instead_of_cuda() {
+    let amd16 = hw(vec![gpu_vendor("AMD Radeon RX 7900 XTX", GpuVendor::Amd, 16_384, None)]);
+    let p = plan_params_for(&amd16, &json!({}), plinth_engines::live_engine::BundleId::VulkanStandalone).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let env: std::collections::HashMap<String, String> = child_env(&p, dir.path()).into_iter().collect();
+    assert_eq!(env.get("GGML_VK_VISIBLE_DEVICES").map(String::as_str), Some("0"));
+    assert_eq!(env.get("OMNI_VOC_DEVICE").map(String::as_str), Some("gpu"));
+    assert!(!env.contains_key("CUDA_VISIBLE_DEVICES"), "Vulkan bundle must not set CUDA_VISIBLE_DEVICES");
+    // --list-devices output parser chooses the matching card, or the planned index for identical twins.
+    let listing = "Available devices:\n  Vulkan0: NVIDIA GeForce RTX 4080 SUPER (48707 MiB, 47936 MiB free)\n  Vulkan1: NVIDIA GeForce RTX 4080 SUPER (48707 MiB, 47938 MiB free)\n";
+    assert_eq!(parse_vulkan_devices(listing), vec!["NVIDIA GeForce RTX 4080 SUPER", "NVIDIA GeForce RTX 4080 SUPER"]);
+    let mixed = "Available devices:\n  Vulkan0: Intel(R) UHD Graphics (16000 MiB, 15000 MiB free)\n  Vulkan1: AMD Radeon RX 7900 XTX (24560 MiB, 24000 MiB free)\n";
+    assert_eq!(parse_vulkan_devices(mixed), vec!["Intel(R) UHD Graphics", "AMD Radeon RX 7900 XTX"]);
+}
+
 #[test]
 fn model_layout_requires_every_component_and_the_token2wav_gguf_name() {
     let d = tempfile::tempdir().unwrap();

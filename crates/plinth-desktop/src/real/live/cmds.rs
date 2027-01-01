@@ -253,21 +253,23 @@ struct LiveEngineProgress {
     task: String,
     app: Arc<App>,
     key: String,
+    spec: &'static live_engine::BundleSpec,
 }
 
 impl Progress for LiveEngineProgress {
     fn event(&self, ev: ProgressEvent) {
         let unpacking = ev.task.starts_with("unpack");
-        let total = ev.total_bytes.unwrap_or(if unpacking { live_engine::UNPACKED_BYTES } else { live_engine::ASSET_SIZE }).max(1);
+        let asset_size = self.spec.asset_size;
+        let total = ev.total_bytes.unwrap_or(if unpacking { self.spec.unpacked_bytes } else { asset_size }).max(1);
         let step = if unpacking { "unpack" } else { "download" };
         let pct = if unpacking {
             0.85 + 0.15 * (ev.done_bytes as f64 / total as f64).min(1.0)
         } else {
-            0.85 * (ev.done_bytes as f64 / live_engine::ASSET_SIZE.max(1) as f64).min(1.0)
+            0.85 * (ev.done_bytes as f64 / asset_size.max(1) as f64).min(1.0)
         };
         if let Some(r) = self.app.live.downloads.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&self.key) {
             if !unpacking {
-                r.bytes_done = ev.done_bytes.min(live_engine::ASSET_SIZE);
+                r.bytes_done = ev.done_bytes.min(asset_size);
             }
             r.updated_ms = now_ms();
         }
@@ -299,15 +301,21 @@ impl Drop for EngineDoneOnDrop {
 #[tauri::command]
 pub async fn live_component_install(handle: AppHandle, app: A<'_>) -> R<Value> {
     let app = app.inner().clone();
-    let guard = match reserve_download_slot(&app, "live-engine", live_engine::REPO, live_engine::ASSET_NAME, live_engine::ASSET_SIZE).await? {
-        Ok(guard) => guard,
-        Err(running) => return Ok(running),
-    };
     let hw = app.hardware().await;
     let support = live_engine::support(&hw);
     if !support.supported {
         return Err(err("live_component_unsupported", support.reason.unwrap_or("unsupported")));
     }
+    let bundle = support.bundle.and_then(live_engine::BundleId::parse).unwrap_or(live_engine::BundleId::CudaHybrid);
+    let spec = bundle.spec();
+    if let Some(warning) = support.warning {
+        // One short warning, not a refusal: the Vulkan bundle installs on AMD/Intel/older NVIDIA.
+        app.log(&handle, "warn", "live", format!("Live engine bundle {} warning '{}'; installing anyway", bundle.id(), warning));
+    }
+    let guard = match reserve_download_slot(&app, "live-engine", live_engine::REPO, spec.asset_name, spec.asset_size).await? {
+        Ok(guard) => guard,
+        Err(running) => return Ok(running),
+    };
     let root = app.library_root().await;
     let lib = EngLibrary::new(root.clone());
     if live_engine::status(&lib, &hw).installed {
@@ -321,18 +329,19 @@ pub async fn live_component_install(handle: AppHandle, app: A<'_>) -> R<Value> {
         key: key.clone(),
         status: "running".into(),
         repo: live_engine::REPO.into(),
-        file: live_engine::ASSET_NAME.into(),
+        file: spec.asset_name.into(),
         model_dir: None,
         started_ms: started,
         bytes_done: 0,
-        bytes_total: live_engine::ASSET_SIZE,
+        bytes_total: spec.asset_size,
         error: None,
         updated_ms: started,
     });
     let out = json!({
         "status": "started", "task_id": task, "repo": live_engine::REPO,
-        "bytes_total": live_engine::ASSET_SIZE, "file": live_engine::ASSET_NAME,
-        "asset": { "name": live_engine::ASSET_NAME, "url": live_engine::ASSET_URL, "size": live_engine::ASSET_SIZE, "sha256": live_engine::ASSET_SHA256 },
+        "bundle": bundle.id(), "warning": support.warning,
+        "bytes_total": spec.asset_size, "file": spec.asset_name,
+        "asset": { "name": spec.asset_name, "url": spec.asset_url, "size": spec.asset_size, "sha256": spec.asset_sha256 },
     });
     let options = live_engine::InstallOptions::with_settings(&app.settings());
     let (t2, key2) = (task.clone(), key.clone());
@@ -352,8 +361,8 @@ pub async fn live_component_install(handle: AppHandle, app: A<'_>) -> R<Value> {
         let (h2, t3, a2, key3, opt) = (handle.clone(), t2.clone(), app.clone(), key2.clone(), options);
         let result = tokio::task::spawn_blocking(move || {
             let lib = EngLibrary::new(root);
-            let sink = LiveEngineProgress { ctl: ctl.clone(), handle: h2, task: t3, app: a2, key: key3 };
-            live_engine::install(&lib, &sink, &opt)
+            let sink = LiveEngineProgress { ctl: ctl.clone(), handle: h2, task: t3, app: a2, key: key3, spec };
+            live_engine::install_bundle(&lib, &sink, &opt, bundle)
         })
         .await;
         match result {
