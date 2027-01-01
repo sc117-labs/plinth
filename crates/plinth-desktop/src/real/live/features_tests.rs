@@ -2007,8 +2007,11 @@ async fn stopping_one_web_task_card_leaves_another_search_running() {
     let task_b = running.iter().find(|e| e["type"] == "live.web.status" && e["call_id"] == "call-web-b").unwrap()["id"].as_str().unwrap().to_string();
     assert_ne!(task_a, task_b, "each search gets its own card id");
     assert!(crate::real::live::stop_task(&app, Some(&handle), Some(&task_a)).await, "the card id matches the first search");
+    // Wait for both the cancelled card and the matching tool-result event: the result is emitted
+    // after an awaited send, so checking only the card event would race the tool-result event.
     let cancelled = wait_events_until(&events, Duration::from_secs(2), |evs| {
         evs.iter().any(|e| e["type"] == "live.web.status" && e["id"].as_str() == Some(task_a.as_str()) && e["state"] == "cancelled")
+            && evs.iter().any(|e| e["type"] == "live.tool.result" && e["tool_call_id"] == "call-web-a" && e["ok"] == false && e["summary"]["status"] == "cancelled")
     }).await;
     assert!(cancelled.iter().any(|e| e["type"] == "live.web.status" && e["id"].as_str() == Some(task_a.as_str()) && e["state"] == "cancelled"));
     assert!(cancelled.iter().any(|e| e["type"] == "live.tool.result" && e["tool_call_id"] == "call-web-a" && e["ok"] == false && e["summary"]["status"] == "cancelled"), "stopping a live full-access search emits the matching tool-result event: {cancelled:?}");
