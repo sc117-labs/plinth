@@ -55,7 +55,7 @@ export function voiceSectionHtml(status, dl, busy = false) {
     const mine = dl && (!dl.voice_id || dl.voice_id === item.id) ? dl : null;
     if (mine?.state === 'error') {
       const detail = mine.error ? String(mine.error) : '';
-      state = `<p class="live-row-line" role="alert">${ico('warning', true)}<span>${esc(t('live.voice_download_failed'))}</span>${detail ? infoButton([{ icon: 'terminal', text: detail.slice(0, 300) }], 'live.voice_download_raw') : ''}</p>
+      state = `<div class="live-row-line" role="alert">${ico('warning', true)}<span>${esc(t('live.voice_download_failed'))}</span>${detail ? infoButton([{ icon: 'terminal', text: detail.slice(0, 300) }], 'live.voice_download_raw') : ''}</div>
         <div class="live-row-actions"><button type="button" class="btn btn-outline sm" data-action="live-voice-download">${ico('refresh', true)}<span>${esc(t('live.voice_retry'))}</span></button></div>`;
     } else if (mine?.state === 'running') {
       const pct = Math.max(0, Math.min(100, Math.round((Number(mine.pct) || 0) * 100)));
@@ -68,14 +68,14 @@ export function voiceSectionHtml(status, dl, busy = false) {
         </div>
         <div class="live-row-actions"><button type="button" class="btn btn-outline sm" data-action="live-voice-cancel" data-id="${esc(mine.task_id || '')}">${ico('close', true)}<span>${esc(t('common.cancel'))}</span></button></div>`;
     } else if (item.installed) {
-      state = `<p class="live-row-line">${ico('success', true)}<span>${esc(t('live.voice_ready'))} · ${esc(sizeText(item.bytes))}</span></p>`;
+      state = `<div class="live-row-line">${ico('success', true)}<span>${esc(t('live.voice_ready'))} · ${esc(sizeText(item.bytes))}</span></div>`;
     } else {
       state = `<div class="live-row-actions"><button type="button" class="btn btn-primary sm" data-action="live-voice-download">${ico('download', true)}<span>${esc(t('live.voice_download_size', { size: raw(sizeText(item.bytes)) }))}</span></button></div>`;
     }
   }
   return `<div class="live-voice-panel">
     <select class="input" id="live-voice" aria-label="${ta('live.voice_title')}"${busy ? ' disabled' : ''}>${options}</select>
-    <p class="live-row-line">${ico('refresh', true)}<span>${esc(t('live.voice_restart'))}</span>${info}</p>
+    <div class="live-row-line">${ico('refresh', true)}<span>${esc(t('live.voice_restart'))}</span>${info}</div>
     ${state}
   </div>`;
 }

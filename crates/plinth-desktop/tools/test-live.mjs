@@ -1065,6 +1065,10 @@ test('preset voices: built-in default, pinned on-demand downloads, restart line 
   assert.match(voices, /live\.voice_download_size/);
   assert.match(voices, /live\.voice_restart/);
   assert.match(voices, /disabled/);
+  // The row with infoButton must be a div: a <ul> inside <p> would be reparsed out of the button's span and the info card would never open.
+  assert.match(voices, /<div class="live-row-line">\$\{ico\('refresh', true\)\}<span>\$\{esc\(t\('live\.voice_restart'\)\)\}<\/span>\$\{info\}<\/div>/);
+  assert.match(voices, /<div class="live-row-line" role="alert">[\s\S]*?infoButton\([\s\S]*?<\/div>/);
+  assert.doesNotMatch(voices, /<p class="live-row-line"[^>]*>[^<]*\$\{info\}/);
   // The settings sheet places the voice section before the status rows and outside Advanced (no walls of text).
   const body = settings.slice(settings.indexOf('export function settingsBody'));
   assert.ok(body.indexOf('live-mic') < body.indexOf('live-voice') && body.indexOf('live-voice') < body.indexOf('live-status'));
