@@ -2793,3 +2793,31 @@ async fn pending_line_overflow_is_rejected_instead_of_dropping_accepted_lines() 
     pi.done("done", Value::Null);
     finished(&f).await;
 }
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn kept_task_progress_and_delayed_start_never_speak_into_a_later_call() {
+    let f = fx();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let pi = Arc::new(FakePi { start_gate: Mutex::new(Some(gate.clone())), ..Default::default() });
+    let id = f.hub.propose_task(pi_request(&f, &pi, "keep quiet after hangup"));
+    f.hub.click_task(&id, true, None).await.unwrap();
+    wait_until("start called", || !pi.started.lock().unwrap().is_empty()).await;
+    f.hub.on_call_end_choice(true);
+    let said_before = f.rec.said.lock().unwrap().len();
+    // Releasing Pi's delayed startup on a kept task must not deliver the start announcement.
+    gate.notify_one();
+    wait_until("pi events installed", || pi.tx.lock().unwrap().is_some()).await;
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(!f.rec.said.lock().unwrap()[said_before..].iter().any(|s| s.contains("已经开始处理")), "a kept task's delayed startup never speaks: {:?}", &f.rec.said.lock().unwrap()[said_before..]);
+    // Progress after hang-up still updates the card/status but never reaches the voice model.
+    pi.call(1, "running", json!({ "server": "file", "tool": "read", "arguments": "{}" }));
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(!f.rec.said.lock().unwrap()[said_before..].iter().any(|s| s.contains("的进展")), "a kept task's progress never speaks: {:?}", &f.rec.said.lock().unwrap()[said_before..]);
+    assert!(f.rec.last_status().is_some_and(|s| s["steps"] == 1), "the task card still updates");
+    pi.done("done", Value::Null);
+    let last = finished(&f).await;
+    assert_eq!(last["state"], "done");
+    assert!(!f.rec.said.lock().unwrap()[said_before..].iter().any(|s| s.contains("处理完了") || s.contains("已经处理完了")), "a kept completion never speaks into a later call: {:?}", &f.rec.said.lock().unwrap()[said_before..]);
+    let _ = f.dir;
+}
