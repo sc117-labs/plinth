@@ -5,6 +5,7 @@ import { esc, ico, openDlg, closeDlg, errParts, toast } from './util.js';
 import { t, ta } from './i18n.js';
 import { api } from './api.js';
 import { composing } from './compose.js';
+import * as assistants from './screens/chat/assistants.js';
 
 export const P = { state: 'unknown', max: 4000, defaults: {}, custom: [], selected: { live: '', pi: '' }, error: null };
 let loading = null;
@@ -144,6 +145,7 @@ function el() {
   dialogEl.setAttribute('class', 'chat-tool-dialog prompt-dialog');
   dialogEl.setAttribute('aria-labelledby', 'prompt-dialog-title');
   dialogEl.addEventListener('input', onDialogInput);
+  dialogEl.addEventListener('compositionend', onDialogCompositionEnd);
   dialogEl.addEventListener('keydown', onDialogKey);
   dialogEl.addEventListener('close', () => { if (dialog) { dialog = null; repaint(); } });
   document.body.append(dialogEl);
@@ -194,12 +196,28 @@ function syncDialogFields() {
   for (const b of dialogEl.querySelectorAll?.('[data-action="prompt-save"], [data-action="prompt-delete"]') || []) b.setAttribute('aria-busy', dialog.busy ? 'true' : 'false');
 }
 
+function readDialogFields() {
+  if (!dialog || !dialogEl) return;
+  const name = dialogEl.querySelector('#prompt-name');
+  const prompt = dialogEl.querySelector('#prompt-prompt');
+  if (name && typeof name.value === 'string') dialog.name = name.value;
+  if (prompt && typeof prompt.value === 'string') dialog.prompt = prompt.value;
+}
+
 function onDialogInput(e) {
   if (!dialog || composing(e)) return;
   const id = e.target?.id;
   if (id === 'prompt-name') dialog.name = e.target.value;
   else if (id === 'prompt-prompt') dialog.prompt = e.target.value;
   else return;
+  dialog.error = '';
+  syncDialogFields();
+}
+
+// Safari can deliver the final input before compositionend; read the visible values once the composition closes.
+function onDialogCompositionEnd() {
+  if (!dialog) return;
+  readDialogFields();
   dialog.error = '';
   syncDialogFields();
 }
@@ -254,6 +272,7 @@ function closeEditor() {
 
 async function saveDialog() {
   if (!dialog || dialog.busy || dialog.builtin) return;
+  readDialogFields();
   const d = dialog;
   const name = d.name.trim();
   if (!name) { d.error = t('chats.needs_name'); syncDialogFields(); dialogEl.querySelector('#prompt-name')?.focus?.(); return; }
@@ -265,6 +284,9 @@ async function saveDialog() {
   try {
     const saved = await api.promptsSave({ ...(d.id ? { id: d.id } : {}), name, prompt: d.prompt });
     applyState(saved);
+    // The custom prompts live in the Chat assistants file; refresh that page's whole-library cache so its next save
+    // cannot send a stale copy that drops this prompt or reverts an edit.
+    await assistants.again().catch(() => {});
     const savedId = typeof saved?.saved_id === 'string' ? saved.saved_id : '';
     if (savedId) applyState(await api.promptsSelect(d.mode, savedId));
     dialog = null;
@@ -284,6 +306,7 @@ async function deleteDialog() {
   syncDialogFields();
   try {
     applyState(await api.promptsDelete(d.id));
+    await assistants.again().catch(() => {});
     dialog = null;
     const dlg = dialogEl;
     if (dlg?.open) closeDlg(dlg);

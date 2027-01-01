@@ -78,7 +78,24 @@ test('prompt picker markup, default/custom selection and the small editor dialog
   const h = await chatPage();
   const backend = makeBackend();
   Object.assign(h.commands, backend.handlers);
+  // The real prompts_save/prompts_delete mutate the same assistants file chat_assistants reads.
+  const realSave = backend.handlers.prompts_save;
+  backend.handlers.prompts_save = (req) => {
+    const out = realSave(req);
+    const item = out.custom.find((x) => x.id === out.saved_id);
+    const at = h.fake.library.assistants.findIndex((a) => a.id === item.id);
+    const saved = { id: item.id, name: item.name, system_prompt: item.prompt, params: {}, cover: 'dawn' };
+    if (at >= 0) h.fake.library.assistants[at] = saved; else h.fake.library.assistants.push(saved);
+    return out;
+  };
+  const realDelete = backend.handlers.prompts_delete;
+  backend.handlers.prompts_delete = (req) => {
+    const out = realDelete(req);
+    h.fake.library.assistants = h.fake.library.assistants.filter((a) => a.id !== req.id);
+    return out;
+  };
   const prompts = await h.load('prompts.js');
+  const assistants = await h.load('screens/chat/assistants.js');
   h.fake.piInstalled = true;
   const c = await h.open([['q', 'a']], { target: TARGET });
   const piRadio = h.$('#chat-part-pi input[data-pi-mode="pi"]');
@@ -175,6 +192,7 @@ test('prompt picker markup, default/custom selection and the small editor dialog
   await prompts.actions['prompt-delete']();
   await h.settle();
   assert.equal(backend.D.custom.some((x) => x.id === saved.id), false);
+  assert.equal(assistants.lib.assistants.some((a) => a.id === saved.id), false, 'the Chat assistants cache is refreshed after deleting');
   assert.equal(backend.D.selected.pi, 'plinth:pi');
   assert.equal(sel().value, 'plinth:pi');
   assert.equal(globalThis.document.querySelector('#dlg-prompt').open, false);
@@ -201,7 +219,25 @@ test('prompt picker markup, default/custom selection and the small editor dialog
   await prompts.actions['prompt-save']();
   await h.settle();
   assert.equal(backend.D.selected.pi, backend.D.custom.find((x) => x.name === 'My Pi').id);
-  await h.cleanup?.();
+
+  // Safari IME order: the final input is still composing; compositionend must commit the visible field values.
+  sel().value = '__new__';
+  prompts.onChange({ target: sel() });
+  await h.settle();
+  dlg = globalThis.document.querySelector('#dlg-prompt');
+  const nameField = dlg.querySelector('#prompt-name');
+  const promptField = dlg.querySelector('#prompt-prompt');
+  nameField.value = '汉字名字';
+  promptField.value = '用中文回答，保持简短。';
+  dlg.dispatchEvent({ type: 'input', target: promptField, isComposing: true });
+  assert.equal(prompts.dialogState().prompt, '', 'a composing input is not committed yet');
+  dlg.dispatchEvent({ type: 'compositionend', target: promptField });
+  assert.equal(prompts.dialogState().name, '汉字名字');
+  assert.equal(prompts.dialogState().prompt, '用中文回答，保持简短。');
+  await prompts.actions['prompt-save']();
+  await h.settle();
+  const ime = backend.D.custom.find((x) => x.name === '汉字名字');
+  assert.ok(ime && ime.prompt === '用中文回答，保持简短。', 'Save submits the composed text');
 });
 
 test('the prompt strings exist in both languages and the Chinese over-limit line has no full stop', () => {
