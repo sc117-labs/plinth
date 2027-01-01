@@ -73,7 +73,9 @@ function png(b) {
     // tRNS is the transparency chunk of palette (3), grey (0) and truecolour (2) pictures; colour types 4 and 6
     // carry an alpha channel without it.
     else if (type === 'tRNS' && (colour === 0 || colour === 2 || colour === 3)) alpha = true;
-    at += 12 + len;
+    const next = at + 12 + len;
+    if (next <= at) return null; // every chunk must move the walk forward
+    at = next;
     if (type === 'IEND') { whole = true; break; }
   }
   // A file that stops before its IEND was not walked to the end, and an animation may be what follows. An `acTL`
@@ -96,6 +98,7 @@ function gif(b) {
   let at = 13;
   if (b[10] & 0x80) at += 3 * (2 ** ((b[10] & 7) + 1)); // the global colour table
   for (let steps = 0; at < b.length && steps < 65536; steps += 1) {
+    const before = at;
     const c = b[at];
     if (c === 0x2c) {
       frames += 1;
@@ -118,6 +121,7 @@ function gif(b) {
     } else {
       return null; // not a GIF this can follow
     }
+    if (at <= before) return null; // a malformed block never stalls the walk
   }
   // Without the trailer the walk stopped mid-file, and a GIF is the format most often animated: an unfinished count is
   // no count, and a still is never assumed.
@@ -135,17 +139,23 @@ function webp(b) {
   let width = 0, height = 0, alpha = false, animated = false;
   let at = 12;
   let sawVp8 = false;
-  while (at + 8 <= b.length) {
+  for (let steps = 0; at + 8 <= b.length && steps < 65536; steps += 1) {
     const four = str(b, at, 4);
     const size = u32(b, at + 4);
+    // RIFF chunk sizes are unsigned. Compute the payload end as a plain number and reject a chunk that runs past the
+    // input: a signed bitwise round would turn 0xfffffff8 into -8 and stall here. The even pad byte is not part of the
+    // size; a final odd chunk may legitimately end at the file's last byte without it.
+    const end = at + 8 + size;
+    if (end > b.length) return null;
     if (four === 'VP8X') {
-      if (at + 18 > b.length) return null;
+      if (size < 10) return null;
       const flags = b[at + 8];
       alpha = !!(flags & 0x10);
       animated = !!(flags & 0x02);
       width = 1 + (b[at + 12] | (b[at + 13] << 8) | (b[at + 14] << 16));
       height = 1 + (b[at + 15] | (b[at + 16] << 8) | (b[at + 17] << 16));
-    } else if (four === 'VP8L' && at + 13 <= b.length) {
+    } else if (four === 'VP8L') {
+      if (size < 5) return null;
       const bits = u32(b, at + 9);
       width = width || ((bits & 0x3fff) + 1);
       height = height || (((bits >> 14) & 0x3fff) + 1);
@@ -153,7 +163,7 @@ function webp(b) {
     } else if (four === 'VP8 ') {
       sawVp8 = true;
     }
-    at += 8 + (size + 1 & ~1); // the stored size is one less than it is, and chunks are padded to an even size
+    at = end + (size & 1);
   }
   if (!width || !height) {
     // A plain lossy WebP states no edges here. That is not a failure: the composer draws the decoded picture and knows
@@ -166,7 +176,8 @@ function webp(b) {
 /** JPEG: the marker walk to the first start-of-frame, which carries the edges. A JPEG has no alpha channel. */
 function jpeg(b) {
   let at = 2;
-  while (at + 9 < b.length) {
+  for (let steps = 0; at + 9 < b.length && steps < 1 << 20; steps += 1) {
+    const before = at;
     if (b[at] !== 0xff) { at += 1; continue; }
     const marker = b[at + 1];
     if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) { at += 2; continue; }
@@ -175,7 +186,9 @@ function jpeg(b) {
     if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
       return { format: 'jpeg', width: u16be(b, at + 7), height: u16be(b, at + 5), alpha: false, frames: 1, animated: false };
     }
-    at += 2 + u16be(b, at + 2); // the segment length is big-endian too
+    const next = at + 2 + u16be(b, at + 2); // the segment length is big-endian too
+    if (next <= before) break; // a malformed length never stalls the walk
+    at = next;
   }
   return null;
 }
@@ -183,6 +196,18 @@ function jpeg(b) {
 /** BMP: the header's own width, height and bit count. A 32-bit BMP may carry alpha, so it is read as one that might. */
 function bmp(b) {
   return { format: 'bmp', width: u32(b, 18) | 0, height: Math.abs(u32(b, 22) | 0), alpha: u16(b, 28) >= 32, frames: 1, animated: false };
+}
+
+/**
+ * Whether a picture stays within `maxPixels` decoded pixels. Its head's edges are used when known, and the caller
+ * passes the decoded edges once the picture is decoded (for a format whose head states none, or to check a head that
+ * told the truth); unknown edges are not refused here.
+ */
+export function withinPixels(info, width, height, maxPixels) {
+  const w = Number(width) || Number(info?.width) || 0;
+  const h = Number(height) || Number(info?.height) || 0;
+  if (!w || !h) return true;
+  return w * h <= Number(maxPixels);
 }
 
 /**

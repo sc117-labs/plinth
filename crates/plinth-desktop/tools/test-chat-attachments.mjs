@@ -89,11 +89,28 @@ test('a text file over its limit is refused with its size and the limit', () => 
 test('a picture over the picture limit is not turned away here: the read job makes a smaller copy (issue #781)', () => {
   // the composer reads the picture and js/imagefit.js decides from its bytes what the copy is, or why there is none
   assert.equal(A.problemOf(file('big.png', 'image/png', A.ATTACH.image_bytes + 1), { vision: true }), null);
-  assert.equal(A.problemOf(file('big.png', 'image/png', 500_000_000), { vision: true }), null);
   // at the limit itself it was always fine
   assert.equal(A.problemOf(file('big.png', 'image/png', A.ATTACH.image_bytes), { vision: true }), null);
   // and a text-only model still refuses the picture before anything is read
   assert.equal(A.problemOf(file('big.png', 'image/png', A.ATTACH.image_bytes + 1), { vision: false }).key, 'chat.pictures_need_a_vision_model');
+});
+
+test('a picture over the processing ceiling is refused before it is read, with one short message', () => {
+  // The numbers are pinned here so a report, a test and the composer cannot drift apart.
+  assert.equal(A.ATTACH.image_input_bytes, 100_000_000);
+  assert.equal(A.ATTACH.image_pixels, 100_000_000);
+  const at = A.problemOf(file('huge.png', 'image/png', A.ATTACH.image_input_bytes), { vision: true });
+  assert.equal(at, null);
+  const over = A.problemOf(file('huge.png', 'image/png', A.ATTACH.image_input_bytes + 1), { vision: true });
+  assert.equal(over.key, 'chat.attach_image_huge');
+  assert.deepEqual(over.params, { name: 'huge.png', limit: '100 MB' });
+  I.setLanguage('en');
+  assert.equal(I.t(over.key, over.params), 'huge.png is too large to process here; the limit is 100 MB.');
+  I.setLanguage('zh-CN');
+  assert.match(I.t(over.key, over.params), /huge\.png/);
+  assert.match(I.t(over.key, over.params), /100 MB/);
+  // a text-only model still says it needs a vision model before anything about size
+  assert.equal(A.problemOf(file('huge.png', 'image/png', A.ATTACH.image_input_bytes + 1), { vision: false }).key, 'chat.pictures_need_a_vision_model');
 });
 
 test('a picture on a text-only model is refused with the sentence to switch models', () => {
@@ -169,7 +186,7 @@ test('a size reads the way the rest of the app writes one', () => {
 });
 
 test('every sentence the composer can show exists in both languages', () => {
-  for (const k of ['chat.attach_a_file', 'chat.attach_remove_named', 'chat.attach_too_large', 'chat.attach_unsupported', 'chat.attach_read_failed', 'chat.attachments', 'chat.drop_to_attach', 'chat.pictures_need_a_vision_model', 'chat.attach_image_too_large', 'chat.attach_shrunk_note', 'chat.attach_send_original', 'chat.attach_use_shrunk', 'chat.attach_original', 'msg.chat_attachment_size.what', 'msg.chat_attachment_size.why', 'msg.chat_attachment_type.what', 'msg.chat_attachment_type.why', 'msg.chat_vision_required.what', 'msg.chat_vision_required.why', 'msg.chat_image_too_large.what', 'msg.chat_image_too_large.why', 'msg.chat_image_history.what', 'msg.chat_image_history.why']) {
+  for (const k of ['chat.attach_a_file', 'chat.attach_remove_named', 'chat.attach_too_large', 'chat.attach_unsupported', 'chat.attach_read_failed', 'chat.attachments', 'chat.drop_to_attach', 'chat.pictures_need_a_vision_model', 'chat.attach_image_huge', 'chat.attach_image_too_large', 'chat.attach_shrunk_note', 'chat.attach_send_original', 'chat.attach_use_shrunk', 'chat.attach_original', 'msg.chat_attachment_size.what', 'msg.chat_attachment_size.why', 'msg.chat_attachment_type.what', 'msg.chat_attachment_type.why', 'msg.chat_vision_required.what', 'msg.chat_vision_required.why', 'msg.chat_image_too_large.what', 'msg.chat_image_too_large.why', 'msg.chat_image_history.what', 'msg.chat_image_history.why']) {
     assert.equal(typeof zh[k], 'string', `zh-CN ${k}`);
     assert.equal(typeof en[k], 'string', `en ${k}`);
   }

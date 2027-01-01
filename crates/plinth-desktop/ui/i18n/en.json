@@ -237,6 +237,7 @@
   "chat.attach_reading_named": "Reading {name}...",
   "chat.attach_remove": "Remove",
   "chat.attach_remove_named": "Remove {name}",
+  "chat.attach_image_huge": "{name} is too large to process here; the limit is {limit}.",
   "chat.attach_image_too_large": "{name} is {size}; a picture may be {limit}. {why, select, animation {An animation is not made smaller here.} other {This picture cannot be made smaller here.}} Save a smaller version of it and add that file.",
   "chat.attach_original": "original",
   "chat.attach_send_original": "Send original",

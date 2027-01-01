@@ -13,6 +13,10 @@
 export const ATTACH = {
   /** A picture's bytes on disk. */
   image_bytes: 10_000_000,
+  /** The largest picture file the composer will read into memory to inspect and shrink: 100 MB, for ordinary huge photos. */
+  image_input_bytes: 100_000_000,
+  /** The largest decoded picture the composer will draw for shrinking: 100 megapixels. */
+  image_pixels: 100_000_000,
   /** A text file's bytes on disk, about what the store keeps of one file. One that does not fit into the context is chosen from (chat/docs.js). */
   text_bytes: 32_000_000,
 };
@@ -77,7 +81,9 @@ export function problemOf(f, { vision = false } = {}) {
   const size = Number(f?.size) || 0;
   if (kind === 'image') {
     if (!vision) return { key: 'chat.pictures_need_a_vision_model', params: {} };
-    // Issue #781: a picture over the limit is no longer refused here. The read job makes a smaller copy of it
+    // A huge file is refused before a byte is read: reading it into a data URL to shrink it is what would fill memory.
+    if (size > ATTACH.image_input_bytes) return { key: 'chat.attach_image_huge', params: { name, limit: sizeLabel(ATTACH.image_input_bytes) } };
+    // Issue #781: a picture over the send limit is not refused here. The read job makes a smaller copy of it
     // (js/imagefit.js decides, the canvas draws) and the chip says so, with a button that sends the original instead;
     // a picture that cannot be made smaller — an animation — is refused there, in words that say why.
   } else if (size > ATTACH.text_bytes) {

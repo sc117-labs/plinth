@@ -105,6 +105,16 @@ test('WebP states alpha and animation in its own flags, and lossless in its own 
   assert.equal(lossy.format, 'webp');
   assert.equal(lossy.width, 0, 'a plain lossy WebP states no edges this reads without decoding it');
   assert.equal(F.inspect(Buffer.concat([Buffer.from('RIFFxxxxWEBP'), Buffer.from('NOPE')])), null, 'a container without a frame this knows is nothing');
+  // a crafted chunk length near 2^32 used to wrap signed to -8 and loop forever; it must end as unreadable
+  const hang = Buffer.alloc(20);
+  hang.write('RIFF', 0, 'ascii');
+  hang.writeUInt32LE(12, 4);
+  hang.write('WEBP', 8, 'ascii');
+  hang.write('VP8X', 12, 'ascii');
+  hang.writeUInt32LE(0xfffffff8, 16);
+  assert.equal(F.inspect(hang), null, 'a chunk length past the input is refused, never walked');
+  // a chunk that claims to run past the file is refused too
+  assert.equal(F.inspect(webp({ vp8x: { flags: 0, width: 10, height: 10 } }).subarray(0, 24)), null);
 });
 
 test('bytes that are not the head of a picture are nothing', () => {
@@ -117,7 +127,46 @@ test('bytes that are not the head of a picture are nothing', () => {
   assert.equal(F.inspect(truncated).frames, 0, 'but a walk that stopped says nothing about frames');
 });
 
+test('every container walker stops on crafted tiny headers and always moves forward', () => {
+  // PNG: a chunk whose length is 0xffffffff ends the walk without looping; the head is still read.
+  const p = Buffer.from(png({ width: 1, height: 1, colour: 2 }));
+  p.writeUInt32BE(0xffffffff, 33); // the IDAT chunk's length
+  const pi = F.inspect(p);
+  assert.equal(pi.width, 1);
+  assert.equal(pi.frames, 0, 'an unfinished PNG walk assumes no frame count');
+  // JPEG: zero-length segments and stray bytes still advance to the end.
+  assert.equal(F.inspect(Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x00, 0xff, 0xe0, 0x00, 0x00])), null);
+  // GIF: a sub-block claiming 255 bytes in a tiny file stops the walk and assumes no frames.
+  const tinyGif = Buffer.from([0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 1, 0, 1, 0, 0, 0, 0, 0x21, 0xf9, 0xff, 0xff]);
+  const gi = F.inspect(tinyGif);
+  assert.equal(gi.frames, 0, 'a GIF whose sub-block overruns is not counted as a still');
+  // WebP: the huge length test above (0xfffffff8): the payload end is checked before the step.
+  const hang = Buffer.alloc(20);
+  hang.write('RIFF', 0, 'ascii'); hang.writeUInt32LE(12, 4); hang.write('WEBP', 8, 'ascii');
+  hang.write('VP8X', 12, 'ascii'); hang.writeUInt32LE(0xfffffff8, 16);
+  assert.equal(F.inspect(hang), null);
+  // A zero-sized chunk advances by its 8-byte header rather than standing still.
+  const empty = Buffer.alloc(20);
+  empty.write('RIFF', 0, 'ascii'); empty.writeUInt32LE(12, 4); empty.write('WEBP', 8, 'ascii');
+  empty.write('NOPE', 12, 'ascii'); empty.writeUInt32LE(0, 16);
+  assert.equal(F.inspect(empty), null);
+});
+
 // ---------- fitPlan ----------
+
+test('a picture over the pixel ceiling is refused from its head or its decoded edges', () => {
+  const head = Buffer.from(png({ width: 1, height: 1, colour: 2 }));
+  head.writeUInt32BE(12000, 16);
+  head.writeUInt32BE(9000, 20);
+  const big = F.inspect(head);
+  assert.equal(big.width * big.height, 108_000_000);
+  assert.equal(F.withinPixels(big, 0, 0, 100_000_000), false, '108 MP is over the 100 MP ceiling');
+  assert.equal(F.withinPixels(F.inspect(jpeg(8000, 6000)), 0, 0, 100_000_000), true, '48 MP is inside it');
+  // a lossy WebP head states no edges, so the decoded edges are what the composer checks
+  assert.equal(F.withinPixels(F.inspect(webp({ lossy: true })), 12000, 9000, 100_000_000), false);
+  assert.equal(F.withinPixels(null, 10000, 10000, 100_000_000), true);
+  assert.equal(F.withinPixels(null, 0, 0, 100_000_000), true, 'unknown edges are left to the next check');
+});
 
 test('a picture over the limit is planned smaller, by the share of bytes it is over', () => {
   const plan = F.fitPlan(F.inspect(jpeg(4000, 3000)), 15_000_000, LIMIT);

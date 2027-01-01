@@ -237,6 +237,7 @@
   "chat.attach_reading_named": "正在读取 {name}...",
   "chat.attach_remove": "移除",
   "chat.attach_remove_named": "移除 {name}",
+  "chat.attach_image_huge": "{name} 太大，无法在这里处理；上限是 {limit}",
   "chat.attach_image_too_large": "{name} 有 {size}，单张图片上限是 {limit}。{why, select, animation {动画不会在这里被缩小。} other {这张图片无法在这里缩小。}}请另存一张更小的图片，再添加那个文件",
   "chat.attach_original": "原图",
   "chat.attach_send_original": "发送原图",

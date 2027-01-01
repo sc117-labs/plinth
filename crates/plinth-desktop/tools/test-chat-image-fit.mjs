@@ -26,8 +26,10 @@ function imageFile(name, type, size, header) {
 const latin1 = (buf) => buf.toString('latin1');
 
 // The reader the page uses for a file's bytes, and the two things a node has none of: a decoder and a canvas.
+let reads = 0;
 globalThis.FileReader = class {
   readAsDataURL(f) {
+    reads += 1;
     this.file = f;
     f.bytes.then((text) => { this.result = `data:${f.type};base64,${btoa(text)}`; this.onload?.(); }, (e) => { this.error = e; this.onerror?.(); });
   }
@@ -82,6 +84,7 @@ beforeEach(async () => {
   decoded = { w: 0, h: 0 };
   canvases = [];
   outUrls = [];
+  reads = 0;
 });
 
 test('a picture over the limit is drawn smaller, the chip says so, and Send carries the copy', async () => {
@@ -153,6 +156,76 @@ test('an animation over the limit is refused in words that say why and leaves no
   assert.equal(staged().length, 1);
 });
 
+test('a file above the read ceiling is refused before its bytes are read', async () => {
+  const one = imageFile('enormous.png', 'image/png', 100_000_001, '');
+  await attach(one);
+  assert.equal(reads, 0, 'the composer never reads a picture over the ceiling into a data URL');
+  assert.deepEqual(staged(), []);
+  assert.equal(area().querySelector('.attach-chip'), null);
+  h.i18n.setLanguage('en');
+  const alert = area().querySelector('[role="alert"]');
+  assert.match(alert.textContent, /enormous\.png is too large to process here; the limit is 100 MB\./);
+});
+
+test('a picture over the pixel ceiling is refused before any canvas is drawn', async () => {
+  // A tiny valid PNG whose IHDR claims 12000 x 9000 = 108 MP (over the 100 MP ceiling).
+  const huge = Buffer.from(png({ width: 1, height: 1, colour: 2 }));
+  huge.writeUInt32BE(12000, 16);
+  huge.writeUInt32BE(9000, 20);
+  const one = imageFile('huge.png', 'image/png', 12_000_000, latin1(huge));
+  await attach(one);
+  await one.done();
+  assert.deepEqual(staged(), []);
+  assert.equal(canvases.length, 0, 'nothing was drawn for a picture over the pixel ceiling');
+  h.i18n.setLanguage('en');
+  const alert = area().querySelector('[role="alert"]');
+  assert.match(alert.textContent, /huge\.png is too large to process here; the limit is 100 MP\./);
+});
+
+test('removing a fitted attachment releases its data URLs', async () => {
+  const header = latin1(jpeg(4000, 3000));
+  const one = imageFile('photo.jpg', 'image/jpeg', 15_000_000, header);
+  decoded = { w: 4000, h: 3000 };
+  await attach(one);
+  await one.done();
+  const a = staged()[0];
+  assert.ok(a.url && a.originalUrl, 'the fitted attachment holds both copies while staged');
+  await act('chat-unattach', area().querySelector('[data-action="chat-unattach"]'));
+  assert.deepEqual(staged(), []);
+  assert.equal(a.url, undefined);
+  assert.equal(a.originalUrl, undefined);
+  assert.equal(a.shrunkUrl, undefined);
+});
+
+test('editing a sent shrunk picture sends the copy the user switched to, not the saved hash', async () => {
+  const header = latin1(jpeg(4000, 3000));
+  const one = imageFile('photo.jpg', 'image/jpeg', 15_000_000, header);
+  decoded = { w: 4000, h: 3000 };
+  await attach(one);
+  await one.done();
+  h.type('look');
+  await act('chat-send');
+  const cid = S.chat.cid;
+  h.fake.delta(cid, 'seen');
+  h.fake.end(cid);
+  h.flush();
+  await settle();
+  const rows = $('#chat-list').children;
+  const edit = rows[rows.length - 2].querySelector('.msg-foot [data-action="chats-edit"]');
+  assert.ok(edit, 'the sent user message can be edited');
+  await act('chats-edit', edit);
+  const toggle = $('#chat-edit-files').querySelector('[data-action="chat-attach-original"]');
+  assert.ok(toggle, 'the saved message keeps the copy control while it is still in memory');
+  await act('chat-attach-original', toggle);
+  const edited = S.chat.editing.attachments[0];
+  assert.equal(edited.useOriginal, true);
+  assert.equal(edited.hash, undefined, 'the saved-file reference is cleared when switching copies');
+  assert.equal(edited.message, undefined, 'the edit sends the chosen bytes, not a reuse of the old hash');
+  await act('chats-edit-send');
+  const [call] = h.calls('chats_edit');
+  assert.deepEqual(call.files, [{ name: 'photo.jpg', mime: 'image/jpeg', data: btoa(header) }], 'the original bytes go as a new file');
+});
+
 test('a copy that is still too large is tried again with a shorter edge and the next quality', async () => {
   const header = latin1(jpeg(4000, 3000));
   const one = imageFile('big.jpg', 'image/jpeg', 15_000_000, header);
@@ -196,6 +269,19 @@ test('a picture at or under the limit crosses untouched', async () => {
   assert.equal(a.url, `data:image/jpeg;base64,${btoa(header)}`);
   assert.equal(sendButtons().length, 0);
   assert.doesNotMatch(area().textContent, /shrunk/);
+});
+
+test('a picture under the limit but over the pixel ceiling is refused with the same short message', async () => {
+  const huge = Buffer.from(png({ width: 1, height: 1, colour: 2 }));
+  huge.writeUInt32BE(12000, 16);
+  huge.writeUInt32BE(9000, 20);
+  const one = imageFile('wide.png', 'image/png', 8_000_000, latin1(huge));
+  await attach(one);
+  await one.done();
+  assert.deepEqual(staged(), []);
+  assert.equal(canvases.length, 0);
+  h.i18n.setLanguage('en');
+  assert.match(area().querySelector('[role="alert"]').textContent, /wide\.png is too large to process here; the limit is 100 MP\./);
 });
 
 test('a still GIF under the limit is a picture, and one over it that cannot be read says so', async () => {

@@ -13,7 +13,7 @@ import { S, running } from '../store.js';
 import { api, listen } from '../api.js';
 import { t, th, ta, lz, raw, getLang, parseCoded } from '../i18n.js';
 import { ATTACH, IMAGE_EXT, TEXT_EXT, kindOf, problemOf, removeAt, sizeLabel, chipHtml, messageHtml } from '../attachments.js';
-import { encodedBytes, fitPlan, inspect, nextPlan, unfitProblem } from '../imagefit.js';
+import { encodedBytes, fitPlan, inspect, nextPlan, unfitProblem, withinPixels } from '../imagefit.js';
 import { context, room } from '../chat-context.js';
 import { isKept, readInParts } from '../documents.js';
 import { composing } from '../compose.js';
@@ -1202,6 +1202,7 @@ const dataUrl = (file, onReader) => new Promise((resolve, reject) => {
   const finish = (fn, value) => {
     if (settled) return;
     settled = true;
+    try { r.onload = r.onerror = r.onabort = null; } catch {}
     try { onReader?.(null); } catch {}
     fn(value);
   };
@@ -1234,9 +1235,16 @@ async function readAttachment(f, onReader, entry) {
   if (a.kind === 'text') return docs.readText(a);
   // Issue #781: a picture over the picture limit gets a smaller copy here, before anything is sent. js/imagefit.js
   // decides from the picture's own bytes what to do with it and the canvas draws that plan; an animation and a picture
-  // that cannot be made smaller are refused there, in words that say why — never flattened into a still.
+  // that cannot be made smaller are refused there, in words that say why — never flattened into a still. A picture over
+  // the read ceiling is refused before its data URL is decoded or drawn, so one huge file cannot fill memory.
   const bytes = Math.max(Number(f?.size) || 0, encodedBytes(a.url) ?? 0);
-  if (a.kind === 'image' && bytes > ATTACH.image_bytes) return shrinkPicture(a, bytes);
+  if (a.kind === 'image') {
+    if (bytes > ATTACH.image_input_bytes) throw { problem: tooHuge(a, sizeLabel(ATTACH.image_input_bytes)), refused: true };
+    if (bytes > ATTACH.image_bytes) return shrinkPicture(a, bytes);
+    // Even a picture under the send limit is refused above the pixel ceiling: its head says how many pixels the
+    // engine and any later viewer would have to handle, and the same short message names the limit.
+    if (!withinPixels(inspect(dataUrlBytes(a.url)), 0, 0, ATTACH.image_pixels)) throw { problem: tooHuge(a, PIXEL_LIMIT), refused: true };
+  }
   return a;
 }
 
@@ -1256,6 +1264,16 @@ const loadImage = (url) => new Promise((resolve, reject) => {
   img.src = url;
 });
 
+const PIXEL_LIMIT = `${Math.round(ATTACH.image_pixels / 1e6)} MP`;
+/** Why a picture is over the processing ceiling, as the short refusal that names it (issue #781). */
+const tooHuge = (a, limit) => ({ key: 'chat.attach_image_huge', params: { name: a.name, limit } });
+/** Drop the bytes a removed or cancelled attachment held, so the data URLs and decoded copies can be collected at once. */
+function releaseAttachment(a) {
+  if (!a || typeof a !== 'object') return;
+  delete a.url;
+  delete a.originalUrl;
+  delete a.shrunkUrl;
+}
 /** Why a picture could not be made smaller, as the refusal that names it (issue #781). */
 const unfit = (a, from, why) => unfitProblem(why, { name: a.name, size: sizeLabel(from), limit: sizeLabel(ATTACH.image_bytes) });
 
@@ -1269,29 +1287,45 @@ const unfit = (a, from, why) => unfitProblem(why, { name: a.name, size: sizeLabe
  */
 async function shrinkPicture(a, from) {
   const refuse = (why) => { throw { problem: unfit(a, from, why), refused: true }; };
-  let plan = fitPlan(inspect(dataUrlBytes(a.url)), from, ATTACH.image_bytes);
+  const refuseHuge = () => { throw { problem: tooHuge(a, PIXEL_LIMIT), refused: true }; };
+  const info = inspect(dataUrlBytes(a.url));
+  let plan = fitPlan(info, from, ATTACH.image_bytes);
   if (!plan.ok) refuse(plan.why);
+  if (!withinPixels(info, 0, 0, ATTACH.image_pixels)) refuseHuge();
   let img;
   try {
-    img = await loadImage(a.url);
-  } catch {
-    refuse('unknown');
-  }
-  const w = img.naturalWidth || img.width || 0, ht = img.naturalHeight || img.height || 0;
-  if (!w || !ht) refuse('unknown');
-  for (;;) {
-    const scale = Math.min(1, plan.edge / Math.max(w, ht));
-    const canvas = document.createElement('canvas');
-    canvas.width = Math.max(1, Math.round(w * scale));
-    canvas.height = Math.max(1, Math.round(ht * scale));
-    canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
-    const url = canvas.toDataURL(plan.mime, plan.quality);
-    const size = encodedBytes(url) ?? 0;
-    if (size > 0 && size <= ATTACH.image_bytes) {
-      return { ...a, size, mime: plan.mime, url, shrunkFrom: from, originalUrl: a.url, originalMime: a.mime, useOriginal: false };
+    try {
+      img = await loadImage(a.url);
+    } catch {
+      refuse('unknown');
     }
-    plan = nextPlan(plan, size, ATTACH.image_bytes);
-    if (!plan) refuse('small');
+    const w = img.naturalWidth || img.width || 0, ht = img.naturalHeight || img.height || 0;
+    if (!w || !ht) refuse('unknown');
+    if (!withinPixels(null, w, ht, ATTACH.image_pixels)) refuseHuge();
+    for (;;) {
+      const scale = Math.min(1, plan.edge / Math.max(w, ht));
+      const canvas = document.createElement('canvas');
+      let url;
+      try {
+        canvas.width = Math.max(1, Math.round(w * scale));
+        canvas.height = Math.max(1, Math.round(ht * scale));
+        canvas.getContext('2d').drawImage(img, 0, 0, canvas.width, canvas.height);
+        url = canvas.toDataURL(plan.mime, plan.quality);
+      } finally {
+        canvas.width = 0;
+        canvas.height = 0;
+      }
+      const size = encodedBytes(url) ?? 0;
+      if (size > 0 && size <= ATTACH.image_bytes) {
+        return { ...a, size, mime: plan.mime, url, shrunkFrom: from, originalUrl: a.url, originalMime: a.mime, useOriginal: false };
+      }
+      plan = nextPlan(plan, size, ATTACH.image_bytes);
+      if (!plan) refuse('small');
+    }
+  } finally {
+    if (img) {
+      try { img.onload = img.onerror = null; img.src = ''; } catch {}
+    }
   }
 }
 
@@ -1316,7 +1350,7 @@ async function runAttachmentJob(job) {
       problem = e?.problem || { key: 'chat.attach_read_failed', params: { name: entry.name } };
       refused = !!e?.refused;
     }
-    if (c.gone || entry.cancelled || !st.entries.includes(entry)) return;
+    if (c.gone || entry.cancelled || !st.entries.includes(entry)) { releaseAttachment(att); return; }
     if (!problem) {
       const current = c.attachments || [];
       ensureAttachmentOrders(c, st);
@@ -1360,7 +1394,9 @@ async function runAttachmentJob(job) {
       notifyAttach(c, problem);
     }
   } finally {
+    if (!committed) releaseAttachment(att);
     job.cancelRead = null;
+    job.file = null;
     if (entry.counted) {
       entry.counted = false;
       st.active = Math.max(0, st.active - 1);
@@ -1600,7 +1636,9 @@ export const actions = {
     const c = holderAt(b);
     const before = shownTarget();
     const i = Number(b.dataset.i);
-    c.attachments[i]?.doc?.drawing?.stop();
+    const gone = c.attachments[i];
+    gone?.doc?.drawing?.stop();
+    releaseAttachment(gone);
     c.attachments = removeAt(c.attachments, i);
     if (isKept(c.attachments[i - 1]) && !readInParts(c.attachments[i - 1])) c.attachments = removeAt(c.attachments, i - 1); // it is there for that part only
     c.attachError = attachFailureProblem(attachSessions.get(c));
@@ -1608,20 +1646,18 @@ export const actions = {
     if (shownTarget() !== before) render();
     fieldOf(c)?.focus();
   },
-  // Issue #781: the chip of a picture the composer made smaller sends the original instead, and back again.
+  // Issue #781: the chip of a picture the composer made smaller sends the original instead, and back again. The new
+  // copy is a new attachment object without the saved-file reference: an edit then sends these bytes instead of
+  // reusing the old saved hash, and the editor sees that its files changed.
   'chat-attach-original'(b) {
     const c = holderAt(b);
     const i = Number(b.dataset.i);
     const a = c.attachments[i];
     if (!a || a.shrunkFrom == null || !a.originalUrl) return;
-    if (a.useOriginal) {
-      a.url = a.shrunkUrl; a.size = a.shrunkSize; a.mime = a.shrunkMime;
-      a.useOriginal = false;
-    } else {
-      a.shrunkUrl = a.url; a.shrunkSize = a.size; a.shrunkMime = a.mime;
-      a.url = a.originalUrl; a.size = a.shrunkFrom; a.mime = a.originalMime || '';
-      a.useOriginal = true;
-    }
+    const { hash, message, ...rest } = a;
+    c.attachments[i] = a.useOriginal
+      ? { ...rest, url: a.shrunkUrl, size: a.shrunkSize, mime: a.shrunkMime, useOriginal: false }
+      : { ...rest, shrunkUrl: a.url, shrunkSize: a.size, shrunkMime: a.mime, url: a.originalUrl, size: a.shrunkFrom, mime: a.originalMime || '', useOriginal: true };
     refreshAttachments(c);
     areaOf(c)?.querySelector(`[data-action="chat-attach-original"][data-i="${i}"]`)?.focus();
   },
