@@ -1583,7 +1583,7 @@ fn voice_files_are_verified_by_size_and_sha_and_overlay_swaps_only_the_cache() {
     assert_eq!(std::fs::read(overlay.root.join("vision/MiniCPM-o-5_5-vision-F16.gguf")).unwrap(), b"companion");
     assert_eq!(std::fs::read(overlay.root.join("tts/MiniCPM-o-5_5-tts-F16.gguf")).unwrap(), b"companion");
     assert_eq!(std::fs::read(model_dir.join("token2wav-gguf/prompt_cache.gguf")).unwrap(), b"original", "the user's model folder is untouched");
-    assert!(overlay.root.starts_with(root.path()), "the overlay is beside the model folder for same-volume hard links");
+    assert!(overlay.root.starts_with(&model_dir), "the overlay is inside the model folder so mount points stay on one filesystem");
     let overlay_root = overlay.root.clone();
     assert!(overlay_root.to_string_lossy().contains("-g7"), "the generation is part of the overlay path: {}", overlay_root.display());
     // Two starts of the same model and voice have distinct overlays; stale cleanup of the old one

@@ -238,21 +238,35 @@ pub fn prepare_overlay(model: &Path, voice_id: &str, voice_cache: &Path, generat
     let model_dir = if model.is_file() { model.parent().unwrap_or(Path::new(".")) } else { model };
     let model_name = model.file_name().ok_or_else(|| format!("model path has no file name: {}", model.display()))?;
     let stem: String = model_name.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
-    let parent = model_dir.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(model_dir);
-    // The generation keeps two starts of the same model and voice apart so a stale start's cleanup
-    // can never delete the overlay a newer start is using.
-    let root = parent.join(".plinth-live-voice-roots").join(format!("{stem}-{voice_id}-g{generation}"));
+    // Keep the overlay inside the model folder: it is then on the same filesystem even when the
+    // model folder itself is a mount point (a sibling under its parent could be another device and
+    // fail hard links with EXDEV). The generation keeps two starts of the same model and voice
+    // apart so a stale start's cleanup can never delete the overlay a newer start is using.
+    let root = model_dir.join(".plinth-live-voice-roots").join(format!("{stem}-{voice_id}-g{generation}"));
     if root.exists() {
         std::fs::remove_dir_all(&root).map_err(|e| format!("cannot clear old voice folder {}: {e}", root.display()))?;
     }
     std::fs::create_dir_all(&root).map_err(|e| format!("cannot create voice folder {}: {e}", root.display()))?;
-    let link = |from: &Path, to: &Path| -> Result<(), String> {
+    let stage = |from: &Path, to: &Path, copy_fallback: bool| -> Result<(), String> {
         if let Some(p) = to.parent() {
             std::fs::create_dir_all(p).map_err(|e| format!("cannot create {}: {e}", p.display()))?;
         }
-        std::fs::hard_link(from, to).map_err(|e| format!("cannot link {} -> {}: {e}", from.display(), to.display()))
+        let linked = std::fs::hard_link(from, to);
+        if linked.is_ok() {
+            return Ok(());
+        }
+        if copy_fallback {
+            // Filesystems without hard links (e.g. exFAT) and cross-device targets still work by
+            // copying; the model file itself is large, so this is only the fallback.
+            if let Err(copy_err) = std::fs::copy(from, to) {
+                let _ = std::fs::remove_file(to);
+                return Err(format!("cannot stage {} -> {}: hard link failed ({:?}); copy failed: {copy_err}", from.display(), to.display(), linked.err()));
+            }
+            return Ok(());
+        }
+        Err(format!("cannot link {} -> {}: {:?}", from.display(), to.display(), linked.err()))
     };
-    if let Err(e) = link(model, &root.join(model_name)) {
+    if let Err(e) = stage(model, &root.join(model_name), true) {
         remove_overlay(&root);
         return Err(e);
     }
@@ -267,19 +281,16 @@ pub fn prepare_overlay(model: &Path, voice_id: &str, voice_cache: &Path, generat
             if folder == "token2wav-gguf" && name.to_string_lossy().eq_ignore_ascii_case(VOICE_PROMPT_CACHE) {
                 continue;
             }
-            if let Err(e) = link(&entry.path(), &root.join(folder).join(&name)) {
+            if let Err(e) = stage(&entry.path(), &root.join(folder).join(&name), true) {
                 remove_overlay(&root);
                 return Err(e);
             }
         }
     }
     let dst_cache = root.join("token2wav-gguf").join(VOICE_PROMPT_CACHE);
-    if let Some(p) = dst_cache.parent() {
-        std::fs::create_dir_all(p).map_err(|e| format!("cannot create {}: {e}", p.display()))?;
-    }
-    if let Err(e) = std::fs::hard_link(voice_cache, &dst_cache).or_else(|_| std::fs::copy(voice_cache, &dst_cache).map(|_| ())) {
+    if let Err(e) = stage(voice_cache, &dst_cache, true) {
         remove_overlay(&root);
-        return Err(format!("cannot stage {}: {e}", voice_cache.display()));
+        return Err(e);
     }
     Ok(VoiceOverlay { model_path: root.join(model_name), root })
 }
