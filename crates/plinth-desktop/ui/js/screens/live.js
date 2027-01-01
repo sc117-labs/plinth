@@ -9,9 +9,12 @@ import { composing } from '../compose.js';
 import { liveStats, formatFigure, captionText } from '../live/protocol.js';
 import * as session from '../live/call.js';
 import { syncAgentCards, runHtml, elapsedText, paintAgentSettings, stateText, actionText as agentActionText, TERMINAL } from '../live/agentview.js';
-import { settingsBody, statusHtml, inUseHtml, setTier, contextWarnKey, advancedBody } from '../live/settings.js';
+import { settingsBody, statusHtml, inUseHtml, setTier, getTier, contextWarnKey, advancedBody } from '../live/settings.js';
+import { setupView, setupPanelHtml, setupPiNoteHtml } from '../live/setup.js';
+import { orbModuleHtml, orbStateFor, applyOrbModule } from '../live/orb.js';
 import { infoButton, toggleInfo, watchInfos } from '../live/info.js';
 import { voiceSectionHtml, voiceReady } from '../live/voices.js';
+import { S, refresh as refreshStore, invalidateInstancesScope } from '../store.js';
 
 const { call } = session;
 const el = () => $('[data-view=live]');
@@ -89,7 +92,7 @@ export function destroy() {
 const ICON_SPEAK_STOP = '<svg class="icon" aria-hidden="true" focusable="false" viewBox="0 0 24 24"><path d="M3.5 9.8h3l4.2-3.6v11.6l-4.2-3.6h-3Z"/><rect x="14.5" y="9.5" width="5.5" height="5.5" rx="1.4"/></svg>';
 
 function dockButton(id, attrs, icon, labelKey, cls = '') {
-  return `<button type="button" class="live-dock-btn${cls ? ' ' + cls : ''}" id="${id}" ${attrs}><span class="live-dock-icon">${icon === 'speak-stop' ? ICON_SPEAK_STOP : ico(icon)}</span><span class="live-dock-label">${esc(t(labelKey))}</span></button>`;
+  return `<button type="button" class="live-dock-btn${cls ? ' ' + cls : ''}" id="${id}" ${attrs} aria-label="${ta(labelKey)}"><span class="live-dock-icon">${icon === 'speak-stop' ? ICON_SPEAK_STOP : ico(icon)}</span><span class="live-dock-label">${esc(t(labelKey))}</span></button>`;
 }
 
 function sheet(id, titleKey, body) {
@@ -143,15 +146,19 @@ function drawShell(root, status) {
       </header>
       <div id="live-notice" class="live-notice" role="status" hidden></div>
       <div class="live-center">
-        <video class="live-preview" id="live-preview" muted playsinline hidden aria-hidden="true"></video>
-        <button type="button" class="live-orb" id="live-orb" data-action="live-orb" aria-label="${ta('live.start')}">
-          <span class="live-orb-ring" aria-hidden="true"></span><span class="live-orb-ring outer" aria-hidden="true"></span><span class="live-orb-core" aria-hidden="true"></span>
-        </button>
-        <p class="live-stage-status" id="live-stage-status" role="status">${esc(t('live.orb_idle'))}</p>
-        <p class="live-stage-sub" id="live-stage-sub"></p>
-        <div class="live-resume" id="live-resume"></div>
-        <div class="live-caption" id="live-subtitle" role="region" aria-live="polite" aria-label="${ta('live.subtitles')}"></div>
-        <ul class="live-tool-strip" id="live-tool-strip"></ul>
+        <div class="live-stage-main">
+          <video class="live-preview" id="live-preview" muted playsinline hidden aria-hidden="true"></video>
+          ${orbModuleHtml()}
+          <div class="live-info-stack">
+            <div id="live-setup" class="live-setup"></div>
+            <p class="live-stage-status" id="live-stage-status" role="status">${esc(t('live.orb_idle'))}</p>
+            <p class="live-stage-sub" id="live-stage-sub"></p>
+            <div id="live-setup-pi" class="live-setup-pi"></div>
+            <div class="live-resume" id="live-resume"></div>
+          </div>
+          <div class="live-caption" id="live-subtitle" role="region" aria-live="polite" aria-label="${ta('live.subtitles')}"></div>
+          <ul class="live-tool-strip" id="live-tool-strip"></ul>
+        </div>
       </div>
       <div class="live-overlay">
         <div id="live-error" role="alert"></div>
@@ -715,6 +722,35 @@ function captionHtml(state) {
   return '';
 }
 
+/** The one-click setup panel and the small Pi retry note; empty once everything needed is ready. */
+function refreshSetup(root) {
+  if (!root || !view) return;
+  const sv = setupView({
+    status: call.statusInfo || {},
+    task: call.setup,
+    tier: getTier(),
+    busy: session.isActive() || !!call.starting || session.isDeploying() || !!call.deploy || !!call.vramConflict,
+  });
+  const setupNode = $('#live-setup', root);
+  if (setupNode && setHtml(setupNode, setupPanelHtml(sv))) applyVars(setupNode);
+  const piNode = $('#live-setup-pi', root);
+  if (piNode) setHtml(piNode, setupPiNoteHtml(sv));
+  applyOrbModule($('#live-orb-module', root), orbStateFor({
+    ready: ready(call.statusInfo),
+    active: session.isActive(),
+    starting: !!call.starting || !!call.detached,
+    deploying: session.isDeploying(),
+    setupMode: sv.mode,
+    setupPct: sv.pct,
+  }));
+  const stage = $('#live-stage', root);
+  if (stage) {
+    stage.dataset.setup = sv.panel ? 'true' : 'false';
+    stage.dataset.setupMode = sv.panel ? sv.mode : '';
+  }
+  view.setup = sv;
+}
+
 function refreshDynamic(root) {
   if (!root || !view) return;
   const state = call.state;
@@ -892,7 +928,12 @@ function paintOrb(root) {
   const orb = $('#live-orb', root);
   if (orb) {
     orb.style.setProperty('--lvl', view.lvl < 0.005 ? '0' : view.lvl.toFixed(3));
-    const label = mode === 'speaking' ? t('live.interrupt') : mode === 'idle' || mode === 'error' ? t(call.deploy && !session.isDeploying() ? 'live.call_back' : ready(call.statusInfo) ? 'live.start' : 'live.open_setup') : orbStatusText(mode);
+    const setupMode = view?.setup?.mode;
+    const label = mode === 'speaking' ? t('live.interrupt') : mode === 'idle' || mode === 'error'
+      ? t(call.deploy && !session.isDeploying() ? 'live.call_back'
+        : ready(call.statusInfo) ? 'live.start'
+          : (setupMode === 'setup' || setupMode === 'failed' || setupMode === 'cancelled') ? 'live.setup_start' : 'live.open_setup')
+      : orbStatusText(mode);
     if (orb.getAttribute('aria-label') !== label) orb.setAttribute('aria-label', label);
   }
   setText($('#live-stage-status', root), orbStatusText(mode));
@@ -945,10 +986,10 @@ function refreshControls(root) {
   if (startBtn) {
     startBtn.disabled = active || !!call.starting;
     // After a deploy the card holds the way back; a plain Start would open a new conversation.
-    startBtn.hidden = !!(call.deploy || call.vramConflict);
     const isReady = ready(call.statusInfo);
-    startBtn.dataset.action = isReady ? 'live-start' : 'live-open-settings';
-    setHtml(startBtn, `${ico(isReady ? 'mic' : 'settings', true)}<span>${esc(t(isReady ? 'live.start' : 'live.open_setup'))}</span>`);
+    startBtn.hidden = !!(call.deploy || call.vramConflict) || !isReady;
+    startBtn.dataset.action = 'live-start';
+    setHtml(startBtn, `${ico('mic', true)}<span>${esc(t('live.start'))}</span>`);
   }
   const stopBtn = $('#live-stop-btn', root);
   if (stopBtn) stopBtn.disabled = !canStop || state.status === 'stopping';
@@ -974,15 +1015,17 @@ function refreshControls(root) {
 
 /** A keyboard user keeps a place: when the focused control goes away, focus moves to the call's main one. */
 function focusMain(root) {
+  const setupTarget = root?.querySelector('#live-setup [data-action], #live-setup-pi [data-action]');
   const target = session.isActive()
     ? (call.typing ? $('#live-type-input', root) : $('#live-mic-btn', root))
-    : ($('#live-start-btn', root)?.getClientRects().length ? $('#live-start-btn', root) : $('#live-orb', root));
+    : (setupTarget || ($('#live-start-btn', root)?.getClientRects().length ? $('#live-start-btn', root) : $('#live-orb', root)));
   target?.focus();
 }
 
 function refresh(root) {
   const focused = root?.contains(document.activeElement) ? document.activeElement : null;
   refreshControls(root);
+  refreshSetup(root);
   refreshDynamic(root);
   paintOrb(root);
   ensureLoop();
@@ -1187,6 +1230,34 @@ async function agentAction(run) {
   try { await run(); } catch (e) { toast(e?.message || String(e), 'error'); }
 }
 
+/** Insufficient disk space: pick another library folder, switch to it and retry the setup. */
+async function chooseSetupFolder() {
+  const folder = await api.pickFolder().catch((e) => { toast(e?.message || String(e), 'error'); return null; });
+  if (!folder) return;
+  try {
+    const added = await api.libraryRootAdd(folder);
+    if (added && typeof added === 'object') S.settings = { ...(S.settings || {}), ...added };
+    const activated = await api.libraryRootActivate(folder, 'path');
+    if (activated?.settings && typeof activated.settings === 'object') S.settings = { ...(S.settings || {}), ...activated.settings };
+    else if (!added || typeof added !== 'object' || !('library_root' in added)) S.settings = await api.settings();
+    invalidateInstancesScope();
+    await refreshStore(['library', 'engines']).catch(() => {});
+    if (!view) return;
+    const status = await api.liveStatus();
+    if (!view) return;
+    session.setStatusInfo(status);
+    refresh(el());
+    await session.startSetup(setupTier());
+  } catch (e) {
+    toast(e?.message || String(e), 'error');
+  }
+}
+
+/** The chosen drawer tier, else the tier remembered by the setup task (so Resume after a reload keeps it). */
+function setupTier() {
+  return getTier() || call.setup?.tier || '';
+}
+
 const ACTIONS = {
   'live-start': () => { if (el()) void startFlow(el()); },
   // End, interrupt and mute also work from the top-bar pill, with the page not drawn.
@@ -1197,8 +1268,11 @@ const ACTIONS = {
     if (call.playback?.playing) void session.bargeIn();
     else if (session.isActive() || session.isDeploying() || call.vramConflict) return;
     else if (call.deploy) callBack();
-    else if (!ready(call.statusInfo)) ACTIONS['live-open-settings']();
-    else void startFlow(el());
+    else if (!ready(call.statusInfo)) {
+      const m = view.setup?.mode;
+      if (m === 'setup' || m === 'failed' || m === 'cancelled') void session.startSetup(setupTier());
+      else ACTIONS['live-open-settings']();
+    } else void startFlow(el());
   },
   'live-mute': () => { session.setMuted(!call.muted); },
   'live-type-send': () => { void sendTyped(); },
@@ -1285,6 +1359,10 @@ const ACTIONS = {
     if (id) void agentAction(() => session.downloadVoice(id));
   },
   'live-voice-cancel': (b) => { void agentAction(() => session.cancelVoiceDownload(b.dataset.id)); },
+  'live-setup-start': () => { void session.startSetup(setupTier()); },
+  'live-setup-pi-retry': () => { void session.startSetup(setupTier()); },
+  'live-setup-cancel': (b) => { void session.cancelSetup(b.dataset.id || ''); },
+  'live-setup-choose-folder': () => { void chooseSetupFolder(); },
   'live-model-download': () => { void agentAction(() => session.downloadModel($('#live-model-tier', el())?.value || '')); },
   'live-model-cancel': (b) => { void agentAction(() => session.cancelModelDownload(b.dataset.id)); },
   'live-component-download': () => { void agentAction(() => session.downloadComponent()); },

@@ -635,9 +635,9 @@ test('captions write model names and sizes back the way they are read, and leave
 test('every live_ error the backend can return has wording in both languages', () => {
   const dir = path.join(desktop, 'src/real/live');
   const codes = new Set();
-  for (const file of ['mod.rs', 'cmds.rs', 'conversation.rs', 'engine.rs', 'hybrid.rs', 'tools.rs', 'agent/mod.rs', 'agent/cmds.rs']) {
+  for (const file of ['mod.rs', 'cmds.rs', 'conversation.rs', 'engine.rs', 'hybrid.rs', 'tools.rs', 'setup.rs', 'agent/mod.rs', 'agent/cmds.rs']) {
     const text = readFileSync(path.join(dir, file), 'utf8');
-    for (const m of text.matchAll(/(?:coded|coded_err|err|live_error)\("(live_[a-z_]+)"|"code": "(live_[a-z_]+)"/g)) codes.add(m[1] || m[2]);
+    for (const m of text.matchAll(/(?:coded|coded_err|err|live_error|SetupError::new)\("(live_[a-z_]+)"|"code": "(live_[a-z_]+)"/g)) codes.add(m[1] || m[2]);
   }
   codes.add('live_session_closed');
   for (const lang of ['zh-CN', 'en']) {
@@ -1245,4 +1245,226 @@ test('preset voices: built-in default, pinned on-demand downloads, restart line 
     assert.ok(zh[key] && en[key], key);
   }
   for (const key of Object.keys(zh).filter((k) => k.startsWith('live.'))) assert.doesNotMatch(zh[key], /\u3002/, key);
+});
+
+test('one-click setup: one primary button, one size line, one progress view, cancel/resume and Pi retry in both languages', async () => {
+  const hadWindow = Object.prototype.hasOwnProperty.call(globalThis, 'window');
+  const hadDocument = Object.prototype.hasOwnProperty.call(globalThis, 'document');
+  const oldWindow = globalThis.window;
+  const oldDocument = globalThis.document;
+  globalThis.window = globalThis.window || {};
+  globalThis.document = globalThis.document || { documentElement: {}, querySelector: () => null, querySelectorAll: () => [] };
+  try {
+    const i18n = await import(pathToFileURL(path.join(ui, 'js/i18n.js')).href);
+    i18n.setCatalogs({ en, 'zh-CN': zh });
+    i18n.setLanguage('en');
+    const { setupView, setupPanelHtml, setupPiNoteHtml, setupErrorText } = await import(pathToFileURL(path.join(ui, 'js/live/setup.js')).href);
+    const { orbModuleHtml, orbStateFor, applyOrbModule } = await import(pathToFileURL(path.join(ui, 'js/live/orb.js')).href);
+    const setupStatus = (over = {}) => ({
+      engine: { component: { installed: false, supported: true, reason: null, download_bytes: 784531297, asset: { size: 784531297 }, kind: 'hybrid' } },
+      model: { installed: false },
+      model_tiers: [
+        { id: 'Q4_K_S', bytes: 18391250208, default: true, exact: true },
+        { id: 'Q3_K_M', bytes: 15503491360, default: false, exact: true },
+      ],
+      voices: { selected: 'default', default: 'default', items: [{ id: 'default', builtin: true, installed: true, bytes: 0 }] },
+      setup: {
+        needed: true, ready: false,
+        engine: { needed: true, installed: false, supported: true, reason: null, bytes: 784531297 },
+        model: { needed: true, installed: false, bytes: 18391250208, exact: true, approx: false, tier: 'Q4_K_S', main_present: false },
+        pi: { needed: true, installed: false, supported: true, reused: null, bytes: 62104500, error: null },
+        voice: { needed: false, id: 'default', bytes: 0 },
+        total_bytes: 19235776005,
+        task: null,
+      },
+      ...over,
+    });
+
+    // Missing engine, model and Pi: one primary button, one short size line and one change chip.
+    const sv = setupView({ status: setupStatus(), tier: '' });
+    assert.equal(sv.mode, 'setup');
+    const html = setupPanelHtml(sv);
+    assert.match(html, /data-action="live-setup-start"/);
+    assert.match(html, /data-action="live-open-settings"/);
+    assert.match(html, /live-setup-chip/);
+    assert.ok(html.indexOf('Engine 0.8 GB') > 0 && html.indexOf('Model 18.4 GB') > 0 && html.indexOf('Pi 62 MB') > 0, html);
+    assert.ok(html.indexOf('Engine 0.8 GB') < html.indexOf('Model 18.4 GB') && html.indexOf('Model 18.4 GB') < html.indexOf('Pi 62 MB'));
+    assert.doesNotMatch(html, /<details|live\.idle_|live\.requirements|Setup will|This will/);
+    // Changing the model tier in the drawer updates the size line before the click.
+    i18n.setLanguage('zh-CN');
+    const zhHtml = setupPanelHtml(setupView({ status: setupStatus(), tier: 'Q3_K_M' }));
+    assert.match(zhHtml, /引擎 0\.8 GB/);
+    assert.match(zhHtml, /模型 15\.5 GB/);
+    assert.match(zhHtml, /Pi 62 MB/);
+    assert.match(zhHtml, /一键准备就绪/);
+    assert.match(zhHtml, /更改版本或文件夹/);
+    i18n.setLanguage('en');
+
+    // Reuse: an installed engine/model and a compatible local Pi are left out of the line.
+    const reused = setupStatus();
+    reused.engine.component.installed = true;
+    reused.model.installed = true;
+    reused.setup.engine = { ...reused.setup.engine, needed: false, installed: true, bytes: 0 };
+    reused.setup.model = { ...reused.setup.model, needed: false, installed: true, bytes: 0 };
+    reused.setup.pi = { ...reused.setup.pi, needed: false, installed: true, reused: 'local', bytes: 0 };
+    reused.setup.needed = false;
+    reused.setup.ready = true;
+    const ready = setupView({ status: reused, tier: '' });
+    assert.equal(ready.mode, 'ready');
+    assert.equal(ready.pieces.length, 0);
+    assert.equal(setupPanelHtml(ready), '');
+    assert.equal(setupPiNoteHtml(ready), '');
+
+    // A Pi failure never blocks talking: ready page + one short retry.
+    const piFailed = setupStatus();
+    piFailed.engine.component.installed = true;
+    piFailed.model.installed = true;
+    piFailed.setup.engine = { ...piFailed.setup.engine, needed: false, installed: true, bytes: 0 };
+    piFailed.setup.model = { ...piFailed.setup.model, needed: false, installed: true, bytes: 0 };
+    piFailed.setup.pi = { ...piFailed.setup.pi, needed: true, bytes: 62104500, error: { code: 'live_setup_pi_failed', params: {} } };
+    piFailed.setup.task = { task_id: 'live-setup-pi', state: 'done', pi_failed: true, pi_error: { code: 'live_setup_pi_failed', params: {} }, pct: 1, updated_ms: 50 };
+    const piView = setupView({ status: piFailed, task: piFailed.setup.task, tier: '' });
+    assert.equal(piView.mode, 'pi_error');
+    assert.equal(setupPanelHtml(piView), '');
+    const note = setupPiNoteHtml(piView);
+    assert.match(note, /Pi did not finish/);
+    assert.match(note, /data-action="live-setup-pi-retry"/);
+    assert.match(note, /Retry Pi/);
+
+    // One progress view: current step, percent and speed, with Cancel.
+    const running = setupStatus();
+    running.setup.task = { task_id: 'live-setup-1', state: 'running', step: 'engine', step_index: 2, step_total: 5, pct: 0.42, step_pct: 0.6, rate_bps: 48200000, updated_ms: 10 };
+    const runningView = setupView({ status: running, task: running.setup.task, tier: '' });
+    assert.equal(runningView.mode, 'running');
+    const runHtml = setupPanelHtml(runningView);
+    assert.match(runHtml, /role="progressbar"/);
+    assert.match(runHtml, /aria-valuenow="42"/);
+    assert.match(runHtml, /live-setup-headline/);
+    assert.match(runHtml, /Downloading engine/);
+    assert.match(runHtml, /42%/);
+    assert.match(runHtml, /48 MB\/s/);
+    assert.match(runHtml, /Step 2 of 5/);
+    assert.match(runHtml, /data-action="live-setup-cancel" data-id="live-setup-1"/);
+    assert.doesNotMatch(runHtml, /class="bar[ \"]/);
+    assert.doesNotMatch(runHtml, /<details/);
+
+    // Cancel ends in a resumable state; a second click resumes the same setup.
+    const cancelled = setupStatus();
+    cancelled.setup.task = { task_id: 'live-setup-1', state: 'cancelled', step: 'model', step_index: 3, step_total: 5, pct: 0.4, updated_ms: 20 };
+    const cancelView = setupView({ status: cancelled, task: cancelled.setup.task, tier: '' });
+    assert.equal(cancelView.mode, 'cancelled');
+    const cancelHtml = setupPanelHtml(cancelView);
+    assert.match(cancelHtml, /Paused/);
+    assert.match(cancelHtml, /40%/);
+    assert.match(cancelHtml, /data-action="live-setup-start"/);
+    assert.match(cancelHtml, /Resume/);
+
+    // Error: one short reason and Retry; short disk space also lets the user choose a folder.
+    const failed = setupStatus();
+    failed.setup.task = { task_id: 'live-setup-1', state: 'failed', step: 'engine', step_index: 2, step_total: 5, pct: 0.1, updated_ms: 30, error: { code: 'live_setup_engine_failed', params: {}, detail: 'connection reset' } };
+    const failView = setupView({ status: failed, task: failed.setup.task, tier: '' });
+    assert.equal(failView.mode, 'failed');
+    const failHtml = setupPanelHtml(failView);
+    assert.match(failHtml, /The engine did not finish downloading/);
+    assert.match(failHtml, /data-action="live-setup-start"/);
+    assert.match(failHtml, /Retry/);
+    assert.doesNotMatch(failHtml, /live-setup-choose-folder/);
+    assert.doesNotMatch(failHtml, /connection reset/);
+    const noSpace = setupStatus();
+    noSpace.setup.task = { task_id: 'live-setup-2', state: 'failed', step: 'prepare', step_index: 1, step_total: 1, pct: 0, updated_ms: 40, error: { code: 'live_setup_no_space', params: { needed: '20.6 GB', free: '12.0 GB' } } };
+    const spaceView = setupView({ status: noSpace, task: noSpace.setup.task, tier: '' });
+    assert.match(spaceView.errorText, /Not enough disk space/);
+    assert.match(spaceView.errorText, /20\.6 GB/);
+    assert.match(spaceView.errorText, /12\.0 GB/);
+    assert.equal(spaceView.noSpace, true);
+    assert.match(setupPanelHtml(spaceView), /data-action="live-setup-choose-folder"/);
+    i18n.setLanguage('zh-CN');
+    assert.match(setupErrorText({ code: 'live_setup_no_space', params: { needed: '20.6 GB', free: '12.0 GB' } }), /磁盘空间不够.*20\.6 GB.*12\.0 GB/);
+    i18n.setLanguage('en');
+
+    // Unsupported hardware: one short reason, no download button.
+    const unsupported = setupStatus();
+    unsupported.engine.component.supported = false;
+    unsupported.engine.component.reason = 'unsupported_gpu';
+    unsupported.setup.engine = { needed: false, installed: false, supported: false, reason: 'unsupported_gpu', bytes: 0 };
+    unsupported.setup.model.needed = false;
+    unsupported.setup.pi.needed = false;
+    unsupported.setup.needed = false;
+    const unsupView = setupView({ status: unsupported, tier: '' });
+    assert.equal(unsupView.mode, 'unsupported');
+    const unsupHtml = setupPanelHtml(unsupView);
+    assert.match(unsupHtml, /NVIDIA, AMD or Intel/);
+    assert.doesNotMatch(unsupHtml, /live-setup-start/);
+
+    // Nothing renders while a call is active, and the setup state survives leaving the page.
+    assert.equal(setupPanelHtml(setupView({ status: setupStatus(), busy: true })), '');
+    const call = readFileSync(path.join(ui, 'js/live/call.js'), 'utf8');
+    assert.match(call, /payload\.kind === 'live_setup'/);
+    assert.match(call, /if \(payload\.state === 'done'\) void refresh\(\['library', 'engines', 'settings'\]\)/);
+    assert.match(call, /call\.setup = \{ \.\.\.prev, \.\.\.payload/);
+    assert.match(call, /api\.liveSetupStart\(tier\)/);
+    assert.match(call, /status\.setup\?\.task/);
+    assert.match(call, /export async function cancelSetup/);
+    assert.match(call, /api\.downloadCancel\(id\)/);
+    const screen = readFileSync(path.join(ui, 'js/screens/live.js'), 'utf8');
+    assert.match(screen, /refreshSetup\(root\)/);
+    assert.match(screen, /'live-setup-start':/);
+    assert.match(screen, /function setupTier\(\) \{\s*return getTier\(\) \|\| call\.setup\?\.tier \|\| ''/);
+    assert.ok(zh['live.setup_start'] && en['live.setup_start']);
+    assert.match(screen, /'live-setup-cancel':/);
+    assert.match(screen, /'live-setup-pi-retry':/);
+    assert.match(screen, /'live-setup-choose-folder':/);
+    assert.match(screen, /api\.libraryRootAdd\(folder\)[\s\S]*?S\.settings = \{ \.\.\.\(S\.settings \|\| \{\}\), \.\.\.added \}[\s\S]*?api\.libraryRootActivate\(folder, 'path'\)[\s\S]*?S\.settings = \{ \.\.\.\(S\.settings \|\| \{\}\), \.\.\.activated\.settings \}[\s\S]*?invalidateInstancesScope\(\)[\s\S]*?refreshStore\(\['library', 'engines'\]\)[\s\S]*?session\.startSetup/);
+    const api = readFileSync(path.join(ui, 'js/api.js'), 'utf8');
+    assert.match(api, /live_setup_start/);
+    assert.match(readFileSync(path.join(ui, 'js/live/setup.js'), 'utf8'), /live\.setup_start/);
+    // The orb is one swappable module with a state attribute (idle/downloading/failed/ready/in_call),
+    // always present in the centred stage, with soft ripples and a progress ring.
+    const orbMarkup = orbModuleHtml();
+    assert.match(orbMarkup, /id="live-orb-module" data-state="idle" data-progress="0" data-paused="false"/);
+    assert.match(orbMarkup, /id="live-orb"/);
+    assert.match(orbMarkup, /live-orb-ripple/);
+    assert.match(orbMarkup, /live-orb-progress-fill/);
+    assert.deepEqual(orbStateFor({ ready: false, active: false, starting: false, deploying: false, setupMode: 'setup', setupPct: 0 }), { state: 'idle', pct: 0, paused: false });
+    assert.deepEqual(orbStateFor({ ready: false, active: false, starting: false, deploying: false, setupMode: 'running', setupPct: 0.42 }), { state: 'downloading', pct: 0.42, paused: false });
+    assert.deepEqual(orbStateFor({ ready: false, active: false, starting: false, deploying: false, setupMode: 'cancelled', setupPct: 0.4 }), { state: 'downloading', pct: 0.4, paused: true });
+    assert.deepEqual(orbStateFor({ ready: false, active: false, starting: false, deploying: false, setupMode: 'failed', setupPct: 0 }), { state: 'failed', pct: 0, paused: false });
+    assert.deepEqual(orbStateFor({ ready: true, active: false, starting: false, deploying: false, setupMode: 'ready', setupPct: 0 }), { state: 'ready', pct: 0, paused: false });
+    assert.deepEqual(orbStateFor({ ready: true, active: true, starting: false, deploying: false, setupMode: 'ready', setupPct: 0 }), { state: 'in_call', pct: 0, paused: false });
+    const fakeOrb = { dataset: {}, style: { props: {}, setProperty(k, v) { this.props[k] = v; } } };
+    applyOrbModule(fakeOrb, { state: 'downloading', pct: 0.42, paused: true });
+    assert.equal(fakeOrb.dataset.state, 'downloading');
+    assert.equal(fakeOrb.dataset.progress, '42');
+    assert.equal(fakeOrb.dataset.paused, 'true');
+    assert.equal(fakeOrb.style.props['--live-orb-progress'], '0.420');
+    assert.match(screen, /orbModuleHtml\(\)/);
+    assert.match(screen, /applyOrbModule\(/);
+    assert.match(screen, /live-stage-main/);
+    assert.match(screen, /live-info-stack/);
+    assert.equal(en['live.setup_cancelled'], 'Paused');
+    assert.equal(zh['live.setup_cancelled'], '已暂停');
+    const css = readFileSync(path.join(ui, 'css/live.css'), 'utf8');
+    assert.match(css, /\.live-stage-main \{[^}]*margin-block: auto/);
+    assert.match(css, /\.live-room\[data-setup="true"\] :is\(\.live-stage-status/);
+    assert.doesNotMatch(css, /data-setup="true"\][^{]*\.live-orb[,)]/);
+    assert.match(css, /\.live-setup-chip \{[^}]*border:/);
+    assert.match(css, /\.live-orb-module \{/);
+    assert.match(css, /\.live-orb-ripple \{[^}]*animation: live-ripple/);
+    assert.match(css, /@keyframes live-ripple/);
+    assert.match(css, /\.live-orb-module\[data-state="downloading"\] \.live-orb-progress \{ opacity: 1/);
+    assert.match(css, /\.live-orb-module\[data-state="failed"\] \{ opacity:/);
+    assert.match(css, /\.live-orb-module\[data-paused="true"\]/);
+    assert.match(css, /@media \(prefers-reduced-motion: reduce\) \{[\s\S]*?\.live-orb-ripple/);
+    assert.match(readFileSync(path.join(desktop, 'src/real/live/setup.rs'), 'utf8'), /live_setup_start|pub async fn start/);
+    assert.match(readFileSync(path.join(desktop, 'src/real/mod.rs'), 'utf8'), /live::cmds::live_setup_start/);
+    assert.match(readFileSync(path.join(desktop, 'src/lib.rs'), 'utf8'), /mock_audio::live_setup_start/);
+    // catalogs carry the same setup keys, and the Chinese text has no full stop.
+    for (const key of ['live.setup_start', 'live.setup_change', 'live.setup_piece_engine', 'live.setup_piece_model', 'live.setup_piece_pi', 'live.setup_step_prepare', 'live.setup_step_engine', 'live.setup_step_model', 'live.setup_step_pi', 'live.setup_step_configure', 'live.setup_cancelled', 'live.setup_resume', 'live.setup_choose_folder', 'live.setup_pi_failed', 'live.setup_pi_retry', 'msg.live_setup_no_space', 'msg.live_setup_engine_failed', 'msg.live_setup_model_failed', 'msg.live_setup_pi_failed', 'msg.live_setup_voice_failed', 'msg.live_setup_config_failed']) {
+      assert.ok(zh[key] && en[key], key);
+      assert.doesNotMatch(zh[key], /\u3002/, key);
+    }
+  } finally {
+    if (!hadWindow) delete globalThis.window; else globalThis.window = oldWindow;
+    if (!hadDocument) delete globalThis.document; else globalThis.document = oldDocument;
+  }
 });

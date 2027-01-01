@@ -16,10 +16,10 @@
 .live-live-badge { display: inline-flex; align-items: center; gap: var(--space-8); padding: var(--space-4) var(--space-10); border-radius: var(--radius-full); background: var(--color-badge-sand); color: var(--color-badge-ink); font: var(--type-badge); letter-spacing: var(--type-badge-ls); }
 .live-dot { width: 8px; height: 8px; border-radius: var(--radius-full); background: var(--color-badge-ink); animation: live-pulse 1.4s var(--motion-ease-standard) infinite; }
 
-.live-center { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; align-items: center; gap: var(--space-12); padding: var(--space-8) 0; }
-.live-center > :first-child { margin-top: auto; }
-.live-center > :last-child { margin-bottom: auto; }
-.live-center > * { flex: none; }
+.live-center { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; align-items: center; padding: var(--space-8) 0; }
+.live-stage-main { display: flex; flex-direction: column; align-items: center; gap: var(--space-12); width: 100%; margin-block: auto; flex: none; }
+.live-info-stack { display: grid; justify-items: center; align-content: start; gap: var(--space-8); width: min(100%, 40rem); min-height: 8.5rem; }
+.live-info-stack > * { min-width: 0; max-width: 100%; }
 
 .live-preview { width: min(100%, 30rem); max-height: 30vh; border-radius: var(--radius-day-box); object-fit: cover; background: var(--color-slab-top); }
 .live-preview[hidden] { display: none; }
@@ -30,7 +30,7 @@
 .live-room:not([data-video="none"]) .live-stage-status { font: var(--type-section-head); margin: 0; }
 .live-room:not([data-video="none"]) .live-stage-sub { display: none; }
 
-.live-orb { --lvl: 0; position: relative; margin-block: var(--space-26); width: clamp(9rem, 26vmin, 13rem); aspect-ratio: 1; border: 0; border-radius: var(--radius-full); background: transparent; padding: 0; cursor: pointer; transition: transform var(--t-release); }
+.live-orb { --lvl: 0; position: relative; z-index: 1; margin-block: 0; width: clamp(9.5rem, 26vmin, 16rem); aspect-ratio: 1; border: 0; border-radius: var(--radius-full); background: transparent; padding: 0; cursor: pointer; transition: transform var(--t-release); }
 .live-orb:hover .live-orb-ring { border-color: var(--color-on-slab); }
 .live-orb:active:not(:disabled) { transform: scale(var(--motion-press-scale)); }
 .live-orb:active:not(:disabled) .live-orb-core { filter: brightness(0.9); }
@@ -43,6 +43,25 @@
 .live-orb-ring.outer { transform: scale(calc(1.3 + var(--lvl) * 0.42)); opacity: 0.55; transition-duration: 180ms; }
 
 .live-room[data-orb="idle"] .live-orb-core { animation: live-breathe 4s var(--motion-ease-standard) infinite alternate; }
+/* The orb module: a replaceable visual with one state attribute; soft ripples keep it alive in every state. */
+.live-orb-module { position: relative; display: grid; place-items: center; flex: none; }
+.live-orb-ripple { position: absolute; inset: 14%; border-radius: var(--radius-full); border: 1px solid var(--color-on-slab-hair); pointer-events: none; opacity: 0; animation: live-ripple 3.6s cubic-bezier(0.2, 0.6, 0.3, 1) infinite; }
+.live-orb-ripple.r2 { animation-delay: 1.2s; }
+.live-orb-ripple.r3 { animation-delay: 2.4s; }
+.live-orb-progress { position: absolute; inset: 0; width: 100%; height: 100%; z-index: 2; pointer-events: none; opacity: 0; transform: rotate(-90deg); transition: opacity var(--t-select); }
+.live-orb-progress circle { fill: none; stroke-width: 2; }
+.live-orb-progress-track { stroke: var(--color-on-slab-hair); }
+.live-orb-progress-fill { stroke: var(--color-badge-sand); stroke-linecap: round; stroke-dasharray: 100; stroke-dashoffset: calc(100 - var(--live-orb-progress, 0) * 100); transition: stroke-dashoffset var(--t-select); }
+.live-orb-module[data-state="downloading"] .live-orb-progress { opacity: 1; }
+.live-orb-module[data-state="downloading"] .live-orb-core { animation-duration: 1.8s; }
+.live-orb-module[data-state="downloading"] .live-orb-ripple { animation-duration: 2.4s; }
+.live-orb-module[data-paused="true"] .live-orb-progress { opacity: 0.7; }
+.live-orb-module[data-paused="true"] .live-orb-progress-fill { stroke: var(--color-on-slab-meta); }
+.live-orb-module[data-paused="true"] .live-orb-core { animation-duration: 3s; }
+.live-orb-module[data-state="failed"] { opacity: 0.68; }
+.live-orb-module[data-state="failed"] .live-orb-core { filter: grayscale(1) brightness(0.6); animation-duration: 5s; }
+.live-orb-module[data-state="failed"] .live-orb-ripple { animation-duration: 6s; }
+@keyframes live-ripple { 0% { scale: 1; opacity: 0.62; } 100% { scale: 1.8; opacity: 0; } }
 .live-room[data-orb="connecting"] .live-orb-core { opacity: 0.55; }
 .live-room[data-orb="connecting"] .live-orb-ring:not(.outer) { border-color: transparent; border-top-color: var(--color-on-slab); animation: live-spin 1.1s linear infinite; }
 .live-room[data-orb="hearing"] .live-orb-ring { border-color: var(--color-badge-sand); }
@@ -57,7 +76,7 @@
 @keyframes live-breathe { from { scale: 0.96; } to { scale: 1.03; } }
 @keyframes live-pulse { 0%, 100% { opacity: 1; transform: scale(1); } 50% { opacity: 0.35; transform: scale(0.72); } }
 
-.live-stage-status { margin: var(--space-8) 0 0; font: var(--type-slab-headline); letter-spacing: var(--type-slab-headline-ls); text-align: center; }
+.live-stage-status { margin: 0; font: var(--type-slab-headline); letter-spacing: var(--type-slab-headline-ls); text-align: center; }
 .live-stage-sub { margin: 0; max-width: 46ch; text-wrap: balance; text-align: center; font: var(--type-body); color: var(--color-on-slab-meta); }
 .live-stage-sub:empty { display: none; }
 .live-caption { width: min(100%, 40rem); max-height: 6.4em; overflow-y: auto; text-align: center; font: var(--type-card-title); line-height: 1.6; }
@@ -374,3 +393,66 @@ dialog.live-sheet { margin: 0 0 0 auto; height: 100vh; max-height: 100vh; width:
 .live-source-link, .live-source-title { padding: 0; border: 0; background: none; color: inherit; font: var(--type-item); text-align: start; text-decoration: underline; cursor: pointer; overflow-wrap: anywhere; }
 .live-source-link:hover { color: var(--color-accent, inherit); }
 .live-source-snippet, .live-source-url { margin: 0; overflow-wrap: anywhere; }
+
+/* One-click setup as one centred stage: the same live orb sits above every state; the setup panel,
+   the ready lines and the Pi note share one reserved area underneath so nothing jumps. */
+.live-room[data-setup="true"] :is(.live-stage-status, .live-stage-sub, .live-resume) { display: none; }
+.live-room[data-setup="true"] .live-stage-actions { visibility: hidden; pointer-events: none; }
+.live-setup { display: grid; width: min(100%, 38rem); justify-items: center; }
+.live-setup:empty { display: none; }
+.live-setup-panel { display: grid; width: 100%; justify-items: center; gap: var(--space-10); }
+.live-setup-row { display: flex; flex-wrap: wrap; gap: var(--space-8); align-items: center; justify-content: center; }
+.live-setup .live-setup-primary.btn { border: var(--layout-outline-w) solid var(--color-slab-button); }
+.live-setup .live-setup-primary.btn:hover:not(:disabled) { opacity: var(--motion-hover-opacity); }
+.live-setup-chip { display: inline-flex; align-items: center; justify-content: center; min-height: var(--layout-control-h-sm); padding: 0 var(--space-14); border-radius: var(--radius-full); border: var(--layout-hairline) solid var(--color-on-slab-hair); background: transparent; color: var(--color-on-slab); font: var(--type-meta); cursor: pointer; }
+.live-setup-chip:hover { background: var(--color-on-slab-hover); border-color: var(--color-on-slab-meta); }
+.live-setup-line { margin: 0; max-width: 100%; text-align: center; text-wrap: balance; font: var(--type-meta); color: var(--color-on-slab); overflow-wrap: anywhere; }
+.live-setup-progress { display: grid; justify-items: center; gap: var(--space-8); width: 100%; }
+.live-setup-progress-meter { display: grid; justify-items: center; gap: var(--space-4); width: 100%; }
+.live-setup-headline { margin: 0; text-align: center; font: var(--type-item-title); font-weight: 600; color: var(--color-on-slab); overflow-wrap: anywhere; }
+.live-setup-meta { margin: 0; text-align: center; font: var(--type-meta); color: var(--color-on-slab-meta); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+.live-setup-meta:empty { display: none; }
+.live-setup-error { display: inline-flex; align-items: center; justify-content: center; gap: var(--space-8); max-width: 100%; margin: 0; padding: var(--space-8) var(--space-12); border-radius: var(--radius-day-box); border: var(--layout-hairline) solid var(--color-on-slab-hair); background: var(--color-on-slab-hover); color: var(--color-on-slab); font: var(--type-meta); }
+.live-setup-error .live-setup-error-text { min-width: 0; overflow-wrap: anywhere; }
+.live-room .live-setup .btn-outline, .live-room .live-setup-pi .btn-outline { border: var(--layout-outline-w) solid var(--color-on-slab-hair); color: var(--color-on-slab); background: transparent; }
+.live-room .live-setup .btn-outline:hover:not(:disabled), .live-room .live-setup-pi .btn-outline:hover:not(:disabled) { border-color: var(--color-on-slab); background: var(--color-on-slab-hover); }
+.live-setup-pi { display: flex; justify-content: center; width: min(100%, 36rem); }
+.live-setup-pi:empty { display: none; }
+.live-setup-pi-row { display: inline-flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: var(--space-8); max-width: 100%; padding: var(--space-4) var(--space-8) var(--space-4) var(--space-12); border: var(--layout-hairline) solid var(--color-on-slab-hair); border-radius: var(--radius-full); background: var(--color-on-slab-hover); }
+.live-setup-pi-row .t-meta { margin: 0; color: var(--color-on-slab); }
+@media (max-width: 640px) {
+  .live-setup-row { gap: var(--space-8); }
+}
+/* Every control in a setup row keeps the same framed height, so the primary button, change chip,
+   retry and choose-folder line up on one row. */
+.live-setup-panel .live-setup-primary.btn { min-height: var(--layout-control-h); min-width: 0; padding: 0 var(--space-22); }
+.live-setup-chip { min-height: var(--layout-control-h); }
+.live-room .live-setup .btn-outline { min-height: var(--layout-control-h); padding: 0 var(--space-16); }
+
+/* Short and narrow windows keep the orb present and large enough to read, with the info stack tighter. */
+@media (max-height: 700px) {
+  .live-orb { width: clamp(8.5rem, 24vmin, 11rem); }
+  .live-info-stack { min-height: 7.5rem; }
+}
+@media (max-height: 620px) {
+  .live-orb, .live-room:has(:is(.live-confirm-card, .live-deploy-card, .live-agent-run)) .live-orb { width: clamp(7rem, 21vmin, 9rem); }
+  .live-info-stack { min-height: 6.5rem; }
+  .live-stage-main { gap: var(--space-8); }
+}
+@media (max-height: 500px) {
+  .live-orb, .live-room[data-orb] .live-orb { display: block; width: clamp(5.75rem, 17vmin, 7rem); }
+  .live-info-stack { min-height: 0; }
+  .live-stage-main { gap: var(--space-6); }
+  .live-center { padding-block: 0; }
+  .live-dock-btn { gap: 0; min-width: 2.5rem; }
+  .live-dock-icon { width: 34px; height: 34px; }
+  .live-dock-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .live-start { height: 36px; padding: 0 var(--space-20); }
+  .live-setup-panel { gap: var(--space-6); }
+  .live-setup-panel .live-setup-primary.btn, .live-setup-chip, .live-room .live-setup .btn-outline { min-height: 36px; padding: 0 var(--space-14); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .live-orb-ripple { animation: none !important; opacity: 0.35; scale: 1; }
+  .live-orb-ripple.r2, .live-orb-ripple.r3 { display: none; }
+  .live-orb-progress-fill { transition: none !important; }
+}

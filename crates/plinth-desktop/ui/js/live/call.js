@@ -3,6 +3,7 @@
 // subscribe and draw what is here. Only an explicit End (or hiding the window to the tray) ends a call.
 import { api, listen } from '../api.js';
 import { t } from '../i18n.js';
+import { refresh } from '../store.js';
 import {
   initialState,
   reduceLiveEvent,
@@ -68,6 +69,8 @@ export const call = {
   agentConnect: {},
   /** A call the backend still holds after this page was reloaded (see restoreFromStatus). */
   detached: null,
+  /** The one-click setup task (engine + model + Pi + voice): task id, step, percentage, speed and error. Survives leaving the page. */
+  setup: null,
   /** The one-click model download: task id, state, percentage and bytes. It survives a page reload (live_status lists it). */
   modelDl: null,
   /** The one-click engine component download, likewise restored from live_status.downloads after a reload. */
@@ -537,6 +540,35 @@ export async function downloadModel(tier) {
   changed('model-download');
 }
 
+export async function startSetup(tier = '') {
+  try {
+    const started = await api.liveSetupStart(tier);
+    if (started?.setup) {
+      const cur = call.setup;
+      const next = started.setup;
+      if (!cur || cur.task_id !== next.task_id || (Number(cur.updated_ms) || 0) <= (Number(next.updated_ms) || 0)) {
+        call.setup = { ...next, updated_ms: next.updated_ms || Date.now() };
+        changed('setup');
+      }
+    }
+    if (started?.status === 'present' || started?.status === 'done') {
+      call.setup = null;
+      setStatusInfo(await api.liveStatus());
+      changed('setup');
+    }
+    return started;
+  } catch (e) {
+    call.setup = { task_id: '', state: 'failed', error: e?.coded || { code: 'live_setup_config_failed', params: {}, detail: String(e?.message || e) }, updated_ms: Date.now() };
+    changed('setup');
+    return null;
+  }
+}
+
+export async function cancelSetup(taskId) {
+  const id = taskId || call.setup?.task_id;
+  if (id) await api.downloadCancel(id);
+}
+
 export async function cancelModelDownload(taskId) {
   if (taskId) await api.downloadCancel(taskId);
 }
@@ -619,6 +651,13 @@ export function restoreFromStatus(status) {
       call.state.downloadProgress[d.task_id] = { status: 'running', model: String(d.file || d.repo || d.task_id), file: String(d.file || ''), pct: d.bytes_total ? d.bytes_done / d.bytes_total : 0 };
     }
   }
+  const setupTask = status.setup?.task;
+  if (setupTask && setupTask.task_id) {
+    const same = call.setup?.task_id === setupTask.task_id;
+    const keep = setupTask.state === 'running' || setupTask.state === 'failed' || setupTask.state === 'cancelled' || setupTask.pi_failed === true;
+    if (keep && (!same || (Number(call.setup?.updated_ms) || 0) <= (Number(setupTask.updated_ms) || 0))) call.setup = setupTask;
+    else if (!keep && same && call.setup?.state === 'running') call.setup = null;
+  }
   const s = status.session;
   call.detached = s?.active && !isActive() && !call.starting ? { input_mode: s.input_mode, conversation_id: s.conversation_id || null } : null;
   changed('restore');
@@ -626,6 +665,16 @@ export function restoreFromStatus(status) {
 
 function onTaskProgress(payload) {
   if (!payload) return;
+  if (payload.kind === 'live_setup') {
+    const prev = call.setup && (!call.setup.task_id || call.setup.task_id === payload.task_id) ? call.setup : {};
+    call.setup = { ...prev, ...payload, updated_ms: payload.ts_ms ?? payload.updated_ms ?? Date.now() };
+    if (payload.state === 'done' || payload.state === 'failed' || payload.state === 'cancelled') {
+      void api.liveStatus().then((st) => { if (st) setStatusInfo(st); changed('setup'); }).catch(() => {});
+    }
+    if (payload.state === 'done') void refresh(['library', 'engines', 'settings']).catch(() => {});
+    changed('setup');
+    return;
+  }
   if (payload.kind === 'live_engine' && (!call.componentDl || payload.task_id === call.componentDl.task_id)) {
     const state = payload.state === 'done' ? 'done' : payload.state === 'error' ? 'error' : payload.state === 'cancelled' ? 'cancelled' : 'running';
     const prev = call.componentDl || {};

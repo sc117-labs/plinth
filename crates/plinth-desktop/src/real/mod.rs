@@ -284,6 +284,8 @@ pub fn run() {
             live::cmds::live_confirm,
             live::cmds::live_component_status,
             live::cmds::live_component_install,
+            live::cmds::live_setup_start,
+            live::cmds::live_setup_status,
             live::cmds::live_model_download,
             live::cmds::live_set_voice,
             live::cmds::live_voice_download,

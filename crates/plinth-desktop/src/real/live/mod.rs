@@ -7,6 +7,7 @@ pub mod conversation;
 pub mod engine;
 pub mod hybrid;
 pub mod model;
+pub mod setup;
 pub mod speech;
 pub mod tools;
 pub mod vconfirm;
@@ -35,6 +36,11 @@ pub struct Live {
     pub session: tokio::sync::Mutex<Option<engine::LiveSession>>,
     pub confirms: std::sync::Mutex<tools::ConfirmState>,
     pub downloads: std::sync::Mutex<HashMap<String, tools::DownloadRec>>,
+    /// The one-click setup task snapshot: progress, failure and the last Pi result, so a reloaded page finds it again.
+    pub setup: std::sync::Mutex<Option<Value>>,
+    /// Serializes starting the one-click setup task so two quick clicks cannot both pass the
+    /// running-task check and start two runners.
+    pub setup_start: std::sync::Mutex<()>,
     /// Text of the reply being spoken, with the session generation it belongs to.
     pub spoken: std::sync::Mutex<(u64, String)>,
     /// Short memory of recent answers/tool calls for a context_full handoff to a fresh session.
@@ -71,6 +77,8 @@ impl Live {
             session: tokio::sync::Mutex::new(None),
             confirms: std::sync::Mutex::new(tools::ConfirmState::default()),
             downloads: std::sync::Mutex::new(HashMap::new()),
+            setup: std::sync::Mutex::new(None),
+            setup_start: std::sync::Mutex::new(()),
             spoken: std::sync::Mutex::new((0, String::new())),
             recent_turns: std::sync::Mutex::new(VecDeque::new()),
             recent_tools: std::sync::Mutex::new(VecDeque::new()),
@@ -132,10 +140,16 @@ pub fn component_installed(app: &App) -> bool {
 /// user's chosen engine folder and the executable of a running/held engine are passed as protected
 /// paths so such a folder is never removed while in use. Failures are ignored and never block Live.
 pub async fn cleanup_superseded_engine_folders(app: &Arc<App>, handle: Option<&AppHandle>) {
+    let root = app.library_root().await;
+    cleanup_superseded_engine_folders_at(app, handle, root).await;
+}
+
+/// The same cleanup against one explicit library root, so a one-click setup keeps using the
+/// library it planned with even if the active library changes while the task runs.
+pub async fn cleanup_superseded_engine_folders_at(app: &Arc<App>, handle: Option<&AppHandle>, root: PathBuf) {
     // Hold the path-change gate through snapshot and removal: `live_set_paths` takes the same
     // gate, so a folder chosen while cleanup runs cannot be snapshotted as unprotected and deleted.
     let _paths = app.live.path_gate.lock().await;
-    let root = app.library_root().await;
     let (override_dir, _) = engine::configured_dir_override(app);
     let running_exe = { app.live.engine.lock().await.as_ref().map(|e| e.exe.clone()) };
     let mut protected = Vec::new();
@@ -189,6 +203,7 @@ pub async fn status(app: &Arc<App>) -> Value {
     };
     let voices_status = voices::status_json(app, &root);
     let hw = app.hardware().await;
+    let setup_status = setup::summary(app, &root, &hw, &component, &model_status, &voices_status);
     // The hybrid engine runs on GPU0 only, so the page names GPU0 (not the card that happens to have the most free memory).
     let hybrid = component["kind"].as_str() == Some("hybrid");
     let bundle = engine::bundle_for_engine(&hw, component["dir"].as_str().map(std::path::Path::new));
@@ -242,6 +257,7 @@ pub async fn status(app: &Arc<App>) -> Value {
         "voices": voices_status,
         "session": session_info,
         "defaults": defaults,
+        "setup": setup_status,
         "confirm_generation": tools::confirm_generation(app),
         "downloads": tools::native_downloads_json(app)["downloads"].clone(),
         "privacy": {

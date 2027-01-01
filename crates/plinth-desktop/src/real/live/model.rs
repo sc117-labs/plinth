@@ -10,14 +10,14 @@ use plinth_runtime::{
 };
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
-    path::PathBuf,
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
     sync::{atomic::Ordering, Arc, Mutex},
     time::Duration,
 };
 use tauri::{AppHandle, Emitter};
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct LiveModelPlan {
     pub repo: String,
     pub revision: String,
@@ -56,6 +56,12 @@ pub async fn plan_live_model(app: &Arc<App>) -> Result<LiveModelPlan, String> {
 /// probe as every other download, so it works where Hugging Face is not reachable; the pinned commit and every file's
 /// SHA-256 are checked on every source.
 pub async fn plan_fit_model(app: &Arc<App>, tier: Option<&str>) -> Result<LiveModelPlan, String> {
+    plan_fit_model_with_preference(app, tier, false).await
+}
+
+/// The same plan, with a preference for the F16 companion set when the target folder already holds
+/// F16 companions (so only the missing ones are fetched instead of switching the whole set to Q8_0).
+pub async fn plan_fit_model_with_preference(app: &Arc<App>, tier: Option<&str>, prefer_f16: bool) -> Result<LiveModelPlan, String> {
     // the tier chosen from the card's VRAM unless one of the published tiers is named ("auto" uses the VRAM choice)
     let hw = app.hardware().await;
     let file = match tier.map(str::trim).filter(|t| !t.is_empty() && !t.eq_ignore_ascii_case("auto")) {
@@ -68,13 +74,164 @@ pub async fn plan_fit_model(app: &Arc<App>, tier: Option<&str>) -> Result<LiveMo
         return Err(format!("{file} is not published in {FIT_MODEL_REPO} at {} yet", super::engine::FIT_MODEL_REVISION));
     }
     let mut wanted: Vec<&str> = vec![file];
-    let companions = companion_set(&listed, super::engine::COMPANIONS_Q8, MODEL_COMPONENTS);
+    let q8_list: &[&str] = if prefer_f16 { &[] } else { super::engine::COMPANIONS_Q8 };
+    let companions = companion_set(&listed, q8_list, MODEL_COMPONENTS);
     let q8 = companions.first().is_some_and(|f| f.starts_with(super::engine::Q8_PREFIX));
     wanted.extend(companions);
     let mut plan = plan_repo_at(app, FIT_MODEL_REPO, super::engine::FIT_MODEL_REVISION, &wanted, file).await?;
     plan.record_key = Some("live-model-fit".to_string());
     plan.stage_prefix = q8.then(|| super::engine::Q8_PREFIX.to_string());
     Ok(plan)
+}
+
+/// The published FIT tier whose model file is already lying in `dir` (or `dir-q8` beside it), if any.
+/// Used to reuse a partial download of another tier instead of fetching the recommended one over it.
+pub fn existing_tier_in_dir(dir: &Path) -> Option<&'static super::engine::FitTier> {
+    let sibling = sibling_q8_dir(dir);
+    for d in [dir, sibling.as_path()] {
+        for tier in super::engine::FIT_TIERS {
+            if d.join(tier.file).is_file() {
+                return Some(tier);
+            }
+        }
+        // The legacy name was the Q4_K_S file under its old name.
+        if d.join(super::engine::LEGACY_FIT_MODEL_FILE).is_file() {
+            return super::engine::fit_tier("Q4_K_S");
+        }
+    }
+    None
+}
+
+fn sibling_q8_dir(dir: &Path) -> PathBuf {
+    let name = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    dir.with_file_name(format!("{name}-q8"))
+}
+
+/// True when the folder already holds F16 companion files (so the F16 set is completed rather than
+/// downloading the whole Q8_0 set into a sibling folder).
+pub fn prefer_f16_companions(dir: &Path) -> bool {
+    let sibling = sibling_q8_dir(dir);
+    for d in [dir, sibling.as_path()] {
+        for folder in ["vision", "audio", "tts"] {
+            if std::fs::read_dir(d.join(folder)).ok().is_some_and(|rd| {
+                rd.flatten().any(|e| e.file_name().to_string_lossy().to_ascii_uppercase().contains("F16"))
+            }) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The files already on this machine that can be reused for `plan`, after checking their size and
+/// SHA-256 (a recorded digest from an earlier verified download answers without reading the bytes
+/// again). A wrong-sized or corrupt file is never counted as reused.
+#[derive(Clone, Debug, Default)]
+pub struct ModelReuse {
+    pub skip: HashSet<String>,
+    pub reused_files: usize,
+    pub reused_bytes: u64,
+    pub missing_files: usize,
+    pub missing_bytes: u64,
+}
+
+fn verify_existing_file_uncached(path: &Path, size: u64, sha: &str) -> bool {
+    if !std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == size) {
+        return false;
+    }
+    let before = plinth_runtime::digests::stat(path);
+    let Ok((actual, len)) = plinth_core::hash::sha256_file(path) else { return false };
+    len == size && before == plinth_runtime::digests::stat(path) && actual.eq_ignore_ascii_case(sha)
+}
+
+fn verify_existing_file(root: &Path, path: &Path, size: u64, sha: &str) -> bool {
+    if !std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == size) {
+        return false;
+    }
+    if let Some(recorded) = plinth_runtime::digests::recorded(root, path) {
+        return recorded.eq_ignore_ascii_case(sha);
+    }
+    let before = plinth_runtime::digests::stat(path);
+    let Ok((actual, len)) = plinth_core::hash::sha256_file(path) else { return false };
+    if len != size || before != plinth_runtime::digests::stat(path) || !actual.eq_ignore_ascii_case(sha) {
+        return false;
+    }
+    if let Some(at) = before {
+        let _ = plinth_runtime::digests::record_at(root, path, &actual, plinth_runtime::digests::Origin::Local, at);
+    }
+    true
+}
+
+fn reuse_candidates(dir: &Path, plan: &LiveModelPlan, path: &str) -> Vec<PathBuf> {
+    let sibling = sibling_q8_dir(dir);
+    let mut out = vec![dir.join(path)];
+    if let Some(prefix) = plan.stage_prefix.as_deref() {
+        if let Some(rel) = path.strip_prefix(prefix) {
+            out.push(dir.join(rel));
+            out.push(sibling.join(rel));
+            out.push(sibling.join(path));
+        }
+    } else {
+        out.push(sibling.join(path));
+    }
+    // A legacy Q4_K_S main file still counts when its bytes are the same file.
+    if path == plan.main_file && plan.main_file == FIT_MODEL_FILE {
+        out.push(dir.join(super::engine::LEGACY_FIT_MODEL_FILE));
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Checks every planned file against the files already on disk in `dir`, its `-q8` sibling and
+/// any extra partial folders already chosen on this PC (a configured/dev model folder, for
+/// example), and returns which repository paths can be skipped. A verified file found outside the
+/// target folder is linked (or copied) into the repository layout under `dir`, so the shared
+/// downloader/staging and the final completeness check see it. Runs on a blocking thread: hashes
+/// only files without a still-valid recorded digest.
+pub fn reuse_existing(root: &Path, dir: &Path, plan: &LiveModelPlan) -> ModelReuse {
+    reuse_existing_with_dirs(root, dir, &[], plan)
+}
+
+pub fn reuse_existing_with_dirs(root: &Path, dir: &Path, extra_dirs: &[PathBuf], plan: &LiveModelPlan) -> ModelReuse {
+    let mut out = ModelReuse::default();
+    for (path, size, sha) in &plan.files {
+        let sha = sha.as_deref();
+        let hit = sha.and_then(|sha| {
+            std::iter::once(dir).chain(extra_dirs.iter().map(PathBuf::as_path)).find_map(|base| {
+                reuse_candidates(base, plan, path).into_iter().find(|cand| verify_existing_file(root, cand, *size, sha))
+            })
+        });
+        if let Some(found) = hit {
+            // A legacy main file, or a file reused from another partial folder, is linked under the
+            // repository path the downloader's staging and the completeness check use. A cross-volume
+            // or filesystem without hard links is not copied here (that would bypass the disk-space
+            // check before any byte is written): such a file is simply fetched into the library.
+            let target = dir.join(path);
+            if found != target && (path == &plan.main_file || !found.starts_with(dir)) {
+                if target.exists() && std::fs::remove_file(&target).is_err() {
+                    out.missing_files += 1;
+                    out.missing_bytes = out.missing_bytes.saturating_add(*size);
+                    continue;
+                }
+                if let Some(parent) = target.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if std::fs::hard_link(&found, &target).is_err() {
+                    out.missing_files += 1;
+                    out.missing_bytes = out.missing_bytes.saturating_add(*size);
+                    continue;
+                }
+            }
+            out.skip.insert(path.clone());
+            out.reused_files += 1;
+            out.reused_bytes = out.reused_bytes.saturating_add(*size);
+        } else {
+            out.missing_files += 1;
+            out.missing_bytes = out.missing_bytes.saturating_add(*size);
+        }
+    }
+    out
 }
 
 /// SHA-256 and size of the two non-GGUF companion files in the pinned FIT repository. The tree API publishes only a
@@ -153,8 +310,23 @@ pub fn remaining_bytes_for_plan_with_store(
     downloads_dir: &std::path::Path,
     store: Option<&plinth_core::cas::Cas>,
 ) -> u64 {
+    remaining_bytes_for_plan_subset(plan, &HashSet::new(), dir, downloads_dir, store)
+}
+
+/// Like [`remaining_bytes_for_plan_with_store`](remaining_bytes_for_plan_with_store), with the set of
+/// repository paths already verified on disk (`skip`) counted as no new bytes.
+pub fn remaining_bytes_for_plan_subset(
+    plan: &LiveModelPlan,
+    skip: &HashSet<String>,
+    dir: &std::path::Path,
+    downloads_dir: &std::path::Path,
+    store: Option<&plinth_core::cas::Cas>,
+) -> u64 {
     let mut needed = 0u64;
     for (path, size, sha) in &plan.files {
+        if skip.contains(path) {
+            continue;
+        }
         if std::fs::metadata(dir.join(path)).is_ok_and(|m| m.is_file() && m.len() == *size) {
             continue;
         }
@@ -185,48 +357,123 @@ pub fn check_plan_space(free_bytes: u64, needed: u64, reserve: u64) -> Result<()
     Ok(())
 }
 
+/// What the shared model downloader reports. A caller that emits the old `live_model` events and
+/// the one-click setup (which needs one combined progress view) both subscribe through this.
+pub struct ModelProgressEvent {
+    pub state: &'static str,
+    pub pct: f64,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub rate_bps: u64,
+    pub file: String,
+    pub endpoint: Option<String>,
+}
+
+pub trait ModelObserver: Send + Sync {
+    fn start(&self, bytes_total: u64);
+    fn progress(&self, ev: &ModelProgressEvent);
+    fn done(&self, dir: &Path, bytes_total: u64);
+    fn error(&self, message: &str);
+    fn cancelled(&self);
+}
+
+struct LegacyModelObserver {
+    h: AppHandle,
+    task: String,
+    _plan_total: u64,
+}
+
+impl ModelObserver for LegacyModelObserver {
+    fn start(&self, bytes_total: u64) {
+        emit(&self.h, &self.task, "running", 0.0, json!({ "message": "Starting Live model download", "bytes_done": 0, "bytes_total": bytes_total }));
+    }
+    fn progress(&self, ev: &ModelProgressEvent) {
+        let _ = self.h.emit(
+            "task://progress",
+            json!({
+                "task_id": self.task, "kind": "live_model", "step": "download", "state": ev.state,
+                "pct": ev.pct, "bytes_done": ev.bytes_done, "bytes_total": ev.bytes_total,
+                "rate_bps": ev.rate_bps, "file": ev.file, "endpoint": ev.endpoint,
+                "ts_ms": now_ms(),
+            }),
+        );
+    }
+    fn done(&self, dir: &Path, bytes_total: u64) {
+        emit(&self.h, &self.task, "done", 1.0, json!({ "message": "Live model ready", "model_dir": dir.display().to_string(), "finished": true, "bytes_done": bytes_total, "bytes_total": bytes_total }));
+    }
+    fn error(&self, message: &str) {
+        emit(&self.h, &self.task, "error", 0.0, json!({ "message": message, "error": message }));
+    }
+    fn cancelled(&self) {
+        emit(&self.h, &self.task, "cancelled", 0.0, json!({ "message": "Live model download cancelled" }));
+    }
+}
+
 /// Runs the existing resumable downloader for all files of the plan, with pause/cancel controls and
 /// `task://progress` events, and leaves the model folder on success.
 pub async fn download_live_model(app: Arc<App>, h: AppHandle, task: String, ctl: Arc<TaskCtl>, plan: LiveModelPlan) -> Result<PathBuf, String> {
-    let root = app.library_root().await;
+    let total = plan.total_bytes;
+    let obs = Arc::new(LegacyModelObserver { h: h.clone(), task: task.clone(), _plan_total: total });
+    download_live_model_observed(app, h, task, ctl, plan, None, HashSet::new(), obs).await
+}
+
+/// The shared downloader behind [`download_live_model`](download_live_model): files in `skip` were
+/// already verified on disk and are not fetched again; only the missing files start downloader
+/// handles. The final folder staging and completeness check still run, so a partial folder is
+/// completed around the files that were reused.
+pub async fn download_live_model_observed(
+    app: Arc<App>,
+    h: AppHandle,
+    _task: String,
+    ctl: Arc<TaskCtl>,
+    plan: LiveModelPlan,
+    root: Option<PathBuf>,
+    skip: HashSet<String>,
+    observer: Arc<dyn ModelObserver>,
+) -> Result<PathBuf, String> {
+    let root = match root {
+        Some(root) => root,
+        None => app.library_root().await,
+    };
     let dir = model_dir_for_repo(&root, &plan.repo, &plan.revision);
-    emit(&h, &task, "running", 0.0, json!({ "message": "Starting Live model download", "bytes_done": 0, "bytes_total": plan.total_bytes }));
-    app.log(&h, "info", "live", format!("Downloading MiniCPM-o 5.5 ({} files, {:.2} GB) into {}", plan.files.len(), plan.total_bytes as f64 / 1e9, dir.display()));
+    let fetch_total: u64 = plan.files.iter().filter(|(path, _, _)| !skip.contains(path)).map(|(_, size, _)| *size).sum();
+    observer.start(plan.total_bytes);
+    app.log(&h, "info", "live", format!("Downloading MiniCPM-o 5.5 ({} files, {:.2} GB, {} already present) into {}", plan.files.len(), plan.total_bytes as f64 / 1e9, skip.len(), dir.display()));
     let lib = match Library::open(&root) {
         Ok(l) => l,
         Err(e) => {
             let msg = format!("cannot open the library: {e}");
-            emit(&h, &task, "error", 0.0, json!({ "message": msg, "error": msg }));
+            observer.error(&msg);
             return Err(msg);
         }
     };
     let downloads_dir = lib.downloads_dir();
     if let Err(e) = std::fs::create_dir_all(&downloads_dir) {
         let msg = format!("cannot create the downloads folder: {e}");
-        emit(&h, &task, "error", 0.0, json!({ "message": msg, "error": msg }));
+        observer.error(&msg);
         return Err(msg);
     }
     let store = lib.open_cas().ok();
-    let needed = remaining_bytes_for_plan_with_store(&plan, &dir, &downloads_dir, store.as_ref());
+    let needed = remaining_bytes_for_plan_subset(&plan, &skip, &dir, &downloads_dir, store.as_ref());
     let free = match fs4::available_space(&downloads_dir) {
         Ok(n) => n,
         Err(e) => {
             let msg = format!("cannot read free disk space: {e}");
-            emit(&h, &task, "error", 0.0, json!({ "message": msg, "error": msg }));
+            observer.error(&msg);
             return Err(msg);
         }
     };
     if let Err(msg) = check_plan_space(free, needed, plinth_runtime::download::DEFAULT_SPACE_RESERVE_BYTES) {
         app.log(&h, "error", "live", format!("Live model download refused: {msg}"));
-        emit(&h, &task, "error", 0.0, json!({ "message": msg, "error": msg }));
+        observer.error(&msg);
         return Err(msg);
     }
     let settings = app.settings();
     let cfg = DownloaderConfig::from_settings(&settings);
     let per: Arc<Mutex<HashMap<String, TaskProgress>>> = Arc::new(Mutex::new(HashMap::new()));
-    let total = plan.total_bytes.max(1);
+    let total = fetch_total.max(1);
     let sink = {
-        let (h2, t2, info, per, app2) = (h.clone(), task.clone(), plan.clone(), per.clone(), app.clone());
+        let (info, per, app2, obs2) = (plan.clone(), per.clone(), app.clone(), observer.clone());
         FnSink(move |p: &TaskProgress| {
             if !info.files.iter().any(|(name, _, _)| p.label == format!("{}/{}", info.repo, name)) && p.label != info.repo {
                 // Downloader labels a file as repo/file; accept both forms for robustness.
@@ -250,27 +497,30 @@ pub async fn download_live_model(app: Arc<App>, h: AppHandle, task: String, ctl:
                 TaskState::Failed | TaskState::Cancelled => return,
                 _ => "running",
             };
-            let _ = h2.emit(
-                "task://progress",
-                json!({
-                    "task_id": t2, "kind": "live_model", "step": "download", "state": state,
-                    "pct": pct, "bytes_done": done, "bytes_total": info.total_bytes,
-                    "rate_bps": rate, "file": p.label, "endpoint": p.endpoint,
-                    "ts_ms": now_ms(),
-                }),
-            );
+            obs2.progress(&ModelProgressEvent {
+                state,
+                pct,
+                bytes_done: done,
+                bytes_total: total,
+                rate_bps: rate,
+                file: p.label.clone(),
+                endpoint: p.endpoint.clone(),
+            });
         })
     };
     let dl = match Downloader::new(lib, cfg, Arc::new(sink)) {
         Ok(d) => d,
         Err(e) => {
             let msg = format!("download could not start: {e}");
-            emit(&h, &task, "error", 0.0, json!({ "message": msg, "error": msg }));
+            observer.error(&msg);
             return Err(msg);
         }
     };
     let mut handles = Vec::new();
     for (path, size, sha) in &plan.files {
+        if skip.contains(path) {
+            continue;
+        }
         let req = DownloadRequest {
             repo: plan.repo.clone(),
             revision: plan.revision.clone(),
@@ -289,7 +539,7 @@ pub async fn download_live_model(app: Arc<App>, h: AppHandle, task: String, ctl:
                     let _ = hd.wait().await;
                 }
                 let msg = format!("cannot start {path}: {e}");
-                emit(&h, &task, "error", 0.0, json!({ "message": msg, "error": msg }));
+                observer.error(&msg);
                 return Err(msg);
             }
         }
@@ -334,21 +584,21 @@ pub async fn download_live_model(app: Arc<App>, h: AppHandle, task: String, ctl:
         }
     }
     if ctl.cancelled.load(Ordering::SeqCst) || cancelled {
-        emit(&h, &task, "cancelled", 0.0, json!({ "message": "Live model download cancelled" }));
+        observer.cancelled();
         return Err("Live model download cancelled".into());
     }
     if let Some(err) = first_err {
         app.log(&h, "error", "live", format!("Live model download failed: {err}"));
-        emit(&h, &task, "error", 0.0, json!({ "message": err, "error": err }));
+        observer.error(&err);
         return Err(err);
     }
     // the Q8_0 companions are put beside the model under the names the engine looks for (nothing existing is overwritten or removed)
     let dir = match plan.stage_prefix.as_deref() {
-        Some(prefix) => match stage_companions(&dir, prefix, &plan.files, &plan.main_file) {
+        Some(prefix) => match stage_companions_impl(Some(&root), &dir, prefix, &plan.files, &plan.main_file) {
             Ok(staged) => staged,
             Err(e) => {
                 let msg = format!("could not place the companion files: {e}");
-                emit(&h, &task, "error", 0.0, json!({ "message": msg, "error": msg }));
+                observer.error(&msg);
                 return Err(msg);
             }
         },
@@ -356,11 +606,11 @@ pub async fn download_live_model(app: Arc<App>, h: AppHandle, task: String, ctl:
     };
     if !model_present_with(&dir, &plan.main_file) {
         let msg = format!("model folder is incomplete after download: {}", dir.display());
-        emit(&h, &task, "error", 0.0, json!({ "message": msg, "error": msg }));
+        observer.error(&msg);
         return Err(msg);
     }
     let _ = reused;
-    emit(&h, &task, "done", 1.0, json!({ "message": "Live model ready", "model_dir": dir.display().to_string(), "finished": true }));
+    observer.done(&dir, plan.total_bytes);
     Ok(dir)
 }
 
@@ -376,8 +626,19 @@ fn link_or_copy(from: &std::path::Path, to: &std::path::Path) -> std::io::Result
 
 /// Puts the files of `<prefix>vision/...` etc. beside the model as `vision/...`, where the engine looks for them. When the model folder
 /// already holds the F16 companions (a user's own or an earlier download) they stay untouched: the Q8 set and a link to the model go
-/// into a sibling folder `<name>-q8` instead. A file that is already there is never replaced. Returns the folder to use.
+/// into a sibling folder `<name>-q8` instead. A destination that is already there is verified (size and SHA-256) before it is skipped;
+/// a truncated or corrupt staged companion is replaced from the verified source under the repository prefix. Returns the folder to use.
 pub fn stage_companions(dir: &std::path::Path, prefix: &str, files: &[(String, u64, Option<String>)], main_file: &str) -> Result<PathBuf, String> {
+    stage_companions_impl(None, dir, prefix, files, main_file)
+}
+
+fn stage_companions_impl(
+    root: Option<&Path>,
+    dir: &std::path::Path,
+    prefix: &str,
+    files: &[(String, u64, Option<String>)],
+    main_file: &str,
+) -> Result<PathBuf, String> {
     let has_f16 = ["vision", "audio", "tts"].iter().any(|folder| {
         std::fs::read_dir(dir.join(folder)).ok().is_some_and(|rd| rd.flatten().any(|e| e.file_name().to_string_lossy().to_ascii_uppercase().contains("F16")))
     });
@@ -388,15 +649,47 @@ pub fn stage_companions(dir: &std::path::Path, prefix: &str, files: &[(String, u
         dir.to_path_buf()
     };
     std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+    let matches = |path: &Path, size: u64, sha: Option<&str>| -> bool {
+        match sha {
+            Some(sha) => root.map_or_else(|| verify_existing_file_uncached(path, size, sha), |root| verify_existing_file(root, path, size, sha)),
+            None => std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == size),
+        }
+    };
     if target != dir {
-        link_or_copy(&dir.join(main_file), &target.join(main_file)).map_err(|e| format!("{main_file}: {e}"))?;
+        let to = target.join(main_file);
+        let main_entry = files.iter().find(|(path, _, _)| path == main_file);
+        let valid = match main_entry {
+            Some((_, size, sha)) => matches(&to, *size, sha.as_deref()),
+            None => to.is_file(),
+        };
+        if !valid {
+            let from = dir.join(main_file);
+            if !from.is_file() {
+                return Err(format!("{main_file}: verified model file is missing from {}", dir.display()));
+            }
+            if to.exists() {
+                std::fs::remove_file(&to).map_err(|e| format!("{main_file}: {e}"))?;
+            }
+            link_or_copy(&from, &to).map_err(|e| format!("{main_file}: {e}"))?;
+        }
     }
-    for (path, _, _) in files {
+    for (path, size, sha) in files {
         let Some(rel) = path.strip_prefix(prefix) else { continue };
         if !rel.to_ascii_lowercase().ends_with(".gguf") {
             continue;
         }
-        link_or_copy(&dir.join(path), &target.join(rel)).map_err(|e| format!("{rel}: {e}"))?;
+        let to = target.join(rel);
+        if matches(&to, *size, sha.as_deref()) {
+            continue;
+        }
+        let from = dir.join(path);
+        if !from.is_file() {
+            return Err(format!("{rel}: verified downloaded file is missing at {}", from.display()));
+        }
+        if to.exists() {
+            std::fs::remove_file(&to).map_err(|e| format!("{rel}: {e}"))?;
+        }
+        link_or_copy(&from, &to).map_err(|e| format!("{rel}: {e}"))?;
     }
     Ok(target)
 }

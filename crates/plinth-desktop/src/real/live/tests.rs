@@ -873,7 +873,7 @@ pub(in crate::real::live) fn speech_units(path: &std::path::Path) -> Vec<Vec<f32
     units
 }
 
-async fn real_handle(app: &Arc<App>) -> tauri::AppHandle {
+pub(super) async fn real_handle(app: &Arc<App>) -> tauri::AppHandle {
     tauri::Builder::default().any_thread().manage(app.clone())
         .build(tauri::generate_context!()).expect("isolated Tauri handle").handle().clone()
 }

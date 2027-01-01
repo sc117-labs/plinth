@@ -95,6 +95,45 @@ ModelScope downloader from Plinth's settings and writes
 `<library>/models/openbmb/MiniCPM-o-5_5-gguf/<revision>/` unchanged, including the fixed
 `token2wav-gguf/` folder name.
 
+### One-click setup on the Live page
+
+When anything Live needs is missing (engine, model, the selected preset voice or the Pi component
+used by Live's own file/command tools), the Live page shows one primary **Set up Live** button,
+one short size line of what will be fetched (`Engine 0.8 GB · Model 18.4 GB · Pi 62 MB`) and one
+small chip that opens the settings drawer to change the model tier or folders. Nothing downloads
+before that click.
+
+`live_setup_start` runs one backend task (`kind: "live_setup"` on `task://progress`) that plans
+from what this PC already has and fetches only what is missing: it reuses a healthy configured or
+managed engine folder for this GPU, a complete local model (any FIT tier and either companion set)
+or an incomplete model folder with verified existing main/companion files (size and SHA-256; an
+existing F16 companion set stays F16 instead of downloading the Q8_0 set), an installed Pi
+component or a compatible local `pi`, and already verified voice files. The model plan is read
+through the existing mirror/network settings and source order; the engine and Pi installers use the
+configured GitHub mirrors and proxy. The engine model and Pi pins keep their SHA-256 checks. If the
+active library drive cannot hold the downloads plus the shared 512 MiB reserve, the task refuses
+before writing with `live_setup_no_space` and the page offers Choose folder (switch the active
+library folder) as well as Retry.
+
+All setup states share one centred stage around the large Live orb: missing shows the orb with
+the primary button, change chip and size line under it; downloading keeps the same orb with a
+progress ring, the step/percent headline, speed and step count, and Cancel; paused shows the same
+ring paused with Resume; failed dims the orb and shows one short reason with Retry; ready keeps the
+same centred orb above the start controls so nothing jumps between states. The orb breathes with
+soft ripples in every state (animations stop under `prefers-reduced-motion`). The visual is one
+replaceable module (`#live-orb-module` in `ui/js/live/orb.js`) carrying `data-state` (`idle`,
+`downloading`, `failed`, `ready`, `in_call`), `data-progress` (0-100), `data-paused` and
+`--live-orb-progress` (0-1); another visual can replace its contents without touching the stage
+layout.
+
+Cancel keeps the download archive/partial files and offers Resume, and the task keeps running when
+the page is left and is restored from `live_status.setup.task`. An engine/model/voice/configure
+failure ends in one short reason and Retry. A Pi failure is non-blocking: the setup finishes engine
+and model, the call can start, and the ready page shows one small Retry Pi control. After
+installing or reusing the pieces, `configure` clears a broken manual engine/model folder preference
+when the managed/library copy is verified, remembers the selected model file, verifies the final
+status and runs the existing superseded-engine cleanup.
+
 ## Hybrid engine (PolyStrata + llama-omni-server)
 
 When the configured engine folder contains both `llama-omni-server` and `strata-poly` (flat, under
@@ -201,7 +240,7 @@ unchanged (single `llama-omni-server` child, same argv, env and health checks).
 CSP keeps the webview away from the engine socket. Rust owns the WebSocket and exposes only
 loopback IPC commands: `live_status`, `live_start`, `live_stop`, `live_append_audio`,
 `live_send_text`, `live_set_typing`, `live_barge_in`, `live_confirm`, `live_set_paths`,
-`live_component_status` and `live_component_install`.
+`live_component_status`, `live_component_install`, `live_setup_start` and `live_setup_status`.
 
 - **Typing mode:** when there is no microphone or permission is denied, the call starts in typing mode instead of
   failing and shows why the mic is off. The text box (Enter or the framed Send button) also works while the mic is on.
@@ -288,10 +327,22 @@ no control characters).
   fake PolyStrata/omni processes (compiled from `tools/fake-live-hybrid-engine.rs` by `rustc`) covering
   budget formula, layout/model choice, startup order, readiness, failures, mutual kill, full
   start/WS/stop and pure-llama.cpp fallback when `strata-poly` is absent.
-- `node --test crates/plinth-desktop/tools/test-live.mjs` (and the full `tools/test-*.mjs` suite).
+- `node --test crates/plinth-desktop/tools/test-live.mjs` (and the full `tools/test-*.mjs` suite);
+  it includes `setup.rs` tests for step order, cancel/resume, reuse of verified existing files,
+  free-space refusal and non-blocking Pi failure, plus UI tests for the one-click line, progress,
+  cancel/resume, errors, both languages and catalogs.
 - `node tools/proof-live-beta.mjs <outDir>` (from `crates/plinth-desktop`, with the demo backend and
-  `tools/ui-in-edge.mjs`) renders the Live page, cards, conversation record and chat voice input in
-  Edge for layout/text/state screenshots and checks.
+  `tools/ui-in-edge.mjs`) renders the Live page, cards, conversation record, one-click setup states
+  and chat voice input in Edge for layout/text/state screenshots and checks.
+- `node tools/proof-live-setup-local.mjs <outDir>` (from `crates/plinth-desktop`, after
+  `cargo build -p plinth-desktop --features custom-protocol`) drives the real installed UI in a
+  WebView window against a local HTTP fake registry with tiny GGUF-model files: no request before
+  the click, engine/local-Pi reuse, existing companion reuse, progress, leaving the page, cancel +
+  Resumable Range and an unreachable-source error. It uses isolated data/library folders and no GPU.
+- `node tools/proof-live-stage.mjs <outDir>` (from `crates/plinth-desktop`, same build) captures the
+  real window stage at 1024x700, 1280x800, 1920x1080 and 720x400 narrow, in en light and zh-CN dark,
+  for missing, downloading, paused, failed and ready; it asserts the orb is visible and centred for
+  each state, the size line stays in view, and two frames one second apart differ (orb alive).
 - Real-engine ignored tests (require `PLINTH_LIVE_ENGINE_DIR` and `PLINTH_LIVE_MODEL_DIR`; with the
   hybrid engine folder set the first runs FIT/PolyStrata end-to-end):
   `live_e2e_real_engine_voice_asks_hardware_tool_and_speaks_answer` and

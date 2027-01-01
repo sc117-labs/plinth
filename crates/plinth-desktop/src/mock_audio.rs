@@ -183,6 +183,14 @@ fn mock_live_status() -> Value {
         "defaults": { "mode": "full_gpu", "full_gpu": true, "n_cpu_moe": 0, "no_mmap": false, "ngl": 99, "threads": 8, "context": 32768, "max_spoken_tokens": 24, "threshold_gib": 27.5, "vram_free_gb": 24.0, "gpu": { "index": 0, "name": "NVIDIA GeForce RTX 5070 Ti", "uuid": null, "free_gib": 24.0 }, "notes": [] },
         "confirm_generation": 0,
         "downloads": [],
+        "setup": {
+            "needed": true, "ready": false,
+            "engine": { "needed": true, "installed": false, "supported": true, "reason": null, "bytes": 784531297u64 },
+            "model": { "needed": true, "installed": false, "bytes": 18391250208u64, "exact": true, "approx": false, "tier": "Q4_K_S", "main_present": false },
+            "pi": { "needed": true, "installed": false, "supported": true, "reused": null, "bytes": 62104500u64, "error": null },
+            "voice": { "needed": false, "id": "default", "bytes": 0 },
+            "total_bytes": 19235776005u64, "task": null
+        },
         "privacy": { "loopback_only": true, "audio_saved": false, "frames_saved": false, "logs_media": false }
     })
 }
@@ -235,6 +243,16 @@ pub async fn live_component_status() -> R<Value> {
 #[tauri::command]
 pub async fn live_component_install() -> R<Value> {
     Err(json!({ "code": "live_component_not_available", "params": {} }).to_string())
+}
+
+#[tauri::command]
+pub async fn live_setup_start() -> R<Value> {
+    Ok(json!({ "status": "started", "task_id": "live-setup-mock", "setup": { "task_id": "live-setup-mock", "state": "running", "step": "engine", "step_index": 2, "step_total": 5, "pct": 0.1, "step_pct": 0.0, "bytes_done": 0, "bytes_total": 19235776005u64, "rate_bps": 0, "error": null, "pi_failed": false, "pi_error": null } }))
+}
+
+#[tauri::command]
+pub async fn live_setup_status() -> R<Value> {
+    Ok(Value::Null)
 }
 
 #[tauri::command]

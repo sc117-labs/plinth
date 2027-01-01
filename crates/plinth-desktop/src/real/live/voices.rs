@@ -9,7 +9,7 @@ use plinth_runtime::progress::FnSink;
 use plinth_runtime::{DownloadRequest, Downloader, DownloaderConfig, Library, TaskProgress, TaskState};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{atomic::Ordering, Arc, Mutex};
@@ -318,6 +318,65 @@ where
     Ok(VoiceOverlay { model_path: root.join(model_name), root })
 }
 
+/// Verified files already in the voice folder (exact size and SHA-256). Used by the one-click setup
+/// so only the missing voice files are fetched.
+pub fn reuse_voice_files(dir: &Path, preset: &VoicePreset) -> HashSet<String> {
+    let mut skip = HashSet::new();
+    for f in preset.files {
+        let path = dir.join(f.name);
+        let ok = std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() == f.bytes)
+            && sha256_file(&path).is_ok_and(|s| s.eq_ignore_ascii_case(f.sha256));
+        if ok {
+            skip.insert(f.name.to_string());
+        }
+    }
+    skip
+}
+
+pub struct VoiceProgressEvent {
+    pub state: &'static str,
+    pub pct: f64,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub rate_bps: u64,
+    pub file: String,
+}
+
+pub trait VoiceObserver: Send + Sync {
+    fn start(&self, bytes_total: u64);
+    fn progress(&self, ev: &VoiceProgressEvent);
+    fn done(&self, dir: &Path, bytes_total: u64);
+    fn error(&self, message: &str);
+    fn cancelled(&self);
+}
+
+struct LegacyVoiceObserver {
+    h: AppHandle,
+    task: String,
+    voice_id: String,
+}
+
+impl VoiceObserver for LegacyVoiceObserver {
+    fn start(&self, total: u64) {
+        emit(&self.h, &self.task, "running", 0.0, json!({ "voice_id": self.voice_id, "bytes_done": 0, "bytes_total": total }));
+    }
+    fn progress(&self, ev: &VoiceProgressEvent) {
+        emit(&self.h, &self.task, ev.state, ev.pct, json!({
+            "voice_id": self.voice_id, "bytes_done": ev.bytes_done, "bytes_total": ev.bytes_total,
+            "rate_bps": ev.rate_bps, "file": ev.file,
+        }));
+    }
+    fn done(&self, _dir: &Path, total: u64) {
+        emit(&self.h, &self.task, "done", 1.0, json!({ "voice_id": self.voice_id, "bytes_done": total, "bytes_total": total, "finished": true }));
+    }
+    fn error(&self, msg: &str) {
+        emit(&self.h, &self.task, "error", 0.0, json!({ "voice_id": self.voice_id, "message": msg, "error": msg }));
+    }
+    fn cancelled(&self) {
+        emit(&self.h, &self.task, "cancelled", 0.0, json!({ "voice_id": self.voice_id, "message": "Voice download cancelled" }));
+    }
+}
+
 fn emit(h: &AppHandle, task: &str, state: &str, pct: f64, extra: Value) {
     let mut p = json!({
         "task_id": task, "kind": "live_voice", "step": "download", "state": state,
@@ -331,24 +390,44 @@ fn emit(h: &AppHandle, task: &str, state: &str, pct: f64, extra: Value) {
     let _ = h.emit("task://progress", p);
 }
 
-/// Downloads the pinned files of one voice through the shared downloader (the app's endpoint,
+/// Downloads the pinned files of one preset voice through the shared downloader (the app's endpoint,
 /// ModelScope and source-order settings), pausing/cancelling with the task controls and verifying
 /// every file's exact size and SHA-256. Emits `task://progress` events with kind `live_voice`.
 pub async fn download_voice(app: Arc<App>, h: AppHandle, task: String, ctl: Arc<TaskCtl>, id: &'static str) -> Result<PathBuf, String> {
+    let obs = Arc::new(LegacyVoiceObserver { h: h.clone(), task: task.clone(), voice_id: id.to_string() });
+    download_voice_observed(app, h.clone(), task, ctl, id, None, HashSet::new(), obs).await
+}
+
+/// The shared voice downloader behind [`download_voice`](download_voice): files in `skip` were
+/// already verified on disk and are not fetched again.
+pub async fn download_voice_observed(
+    app: Arc<App>,
+    h: AppHandle,
+    task: String,
+    ctl: Arc<TaskCtl>,
+    id: &'static str,
+    root: Option<PathBuf>,
+    skip: HashSet<String>,
+    observer: Arc<dyn VoiceObserver>,
+) -> Result<PathBuf, String> {
     let Some(preset) = find_voice(id) else {
         let msg = format!("unknown voice {id}");
-        emit(&h, &task, "error", 0.0, json!({ "voice_id": id, "message": msg, "error": msg }));
+        observer.error(&msg);
         return Err(msg);
     };
-    let root = app.library_root().await;
+    let root = match root {
+        Some(root) => root,
+        None => app.library_root().await,
+    };
     let dir = voice_dir(&root, id);
     let total = total_bytes(preset).max(1);
-    emit(&h, &task, "running", 0.0, json!({ "voice_id": id, "bytes_done": 0, "bytes_total": total }));
+    let fetch_total: u64 = preset.files.iter().filter(|f| !skip.contains(f.name)).map(|f| f.bytes).sum::<u64>().max(1);
+    observer.start(total);
     let err_msg = |msg: String| -> String {
-        emit(&h, &task, "error", 0.0, json!({ "voice_id": id, "message": msg.clone(), "error": msg.clone() }));
+        observer.error(&msg);
         msg
     };
-    app.log(&h, "info", "live", format!("Downloading voice {id} ({} files, {:.1} MB) into {}", preset.files.len(), total as f64 / 1e6, dir.display()));
+    app.log(&h, "info", "live", format!("Downloading voice {id} ({} files, {:.1} MB, {} already present) into {}", preset.files.len(), total as f64 / 1e6, skip.len(), dir.display()));
     let lib = match Library::open(&root) {
         Ok(l) => l,
         Err(e) => return Err(err_msg(format!("cannot open the library: {e}"))),
@@ -360,7 +439,7 @@ pub async fn download_voice(app: Arc<App>, h: AppHandle, task: String, ctl: Arc<
     let cfg = DownloaderConfig::from_settings(&app.settings());
     let per: Arc<Mutex<HashMap<String, TaskProgress>>> = Arc::new(Mutex::new(HashMap::new()));
     let sink = {
-        let (h2, t2, per, app2) = (h.clone(), task.clone(), per.clone(), app.clone());
+        let (per, app2, obs2, t2) = (per.clone(), app.clone(), observer.clone(), task.clone());
         FnSink(move |p: &TaskProgress| {
             let belongs = preset.files.iter().any(|f| p.label.ends_with(&format!("{id}/{}", f.name))) || p.label.ends_with(id);
             if !belongs {
@@ -370,8 +449,8 @@ pub async fn download_voice(app: Arc<App>, h: AppHandle, task: String, ctl: Arc<
             g.insert(p.task_id.clone(), p.clone());
             let done: u64 = g.values().map(|x| x.bytes_done.min(x.bytes_total.max(x.bytes_done))).sum();
             let rate: u64 = g.values().map(|x| x.rate_bps).sum();
-            let pct = (done as f64 / total as f64).min(1.0);
-            if let Some(r) = app2.live.downloads.lock().unwrap_or_else(|p| p.into_inner()).values_mut().find(|r| r.task_id == t2) {
+            let pct = (done as f64 / fetch_total as f64).min(1.0);
+            if let Some(r) = app2.live.downloads.lock().unwrap_or_else(|p| p.into_inner()).values_mut().find(|r| !r.task_id.is_empty() && r.task_id == t2) {
                 r.bytes_done = done.min(total);
                 r.updated_ms = now_ms();
             }
@@ -380,10 +459,14 @@ pub async fn download_voice(app: Arc<App>, h: AppHandle, task: String, ctl: Arc<
                 TaskState::Failed | TaskState::Cancelled => return,
                 _ => "running",
             };
-            emit(&h2, &t2, state, pct, json!({
-                "voice_id": id, "bytes_done": done, "bytes_total": total,
-                "rate_bps": rate, "file": p.label, "endpoint": p.endpoint,
-            }));
+            obs2.progress(&VoiceProgressEvent {
+                state,
+                pct,
+                bytes_done: done,
+                bytes_total: fetch_total,
+                rate_bps: rate,
+                file: p.label.clone(),
+            });
         })
     };
     let dl = match Downloader::new(lib, cfg, Arc::new(sink)) {
@@ -392,6 +475,9 @@ pub async fn download_voice(app: Arc<App>, h: AppHandle, task: String, ctl: Arc<
     };
     let mut handles = Vec::new();
     for f in preset.files {
+        if skip.contains(f.name) {
+            continue;
+        }
         let file = format!("{id}/{}", f.name);
         let req = DownloadRequest {
             repo: VOICE_REPO.to_string(),
@@ -411,7 +497,7 @@ pub async fn download_voice(app: Arc<App>, h: AppHandle, task: String, ctl: Arc<
                     let _ = hd.wait().await;
                 }
                 let msg = format!("cannot start voice file {file}: {e}");
-                emit(&h, &task, "error", 0.0, json!({ "voice_id": id, "message": msg, "error": msg }));
+                observer.error(&msg);
                 return Err(msg);
             }
         }
@@ -446,28 +532,28 @@ pub async fn download_voice(app: Arc<App>, h: AppHandle, task: String, ctl: Arc<
         }
     }
     if ctl.cancelled.load(Ordering::SeqCst) || cancelled {
-        emit(&h, &task, "cancelled", 0.0, json!({ "voice_id": id, "message": "Voice download cancelled" }));
+        observer.cancelled();
         return Err("Voice download cancelled".into());
     }
     if let Some(err) = first_err {
         app.log(&h, "error", "live", format!("Voice {id} download failed: {err}"));
-        emit(&h, &task, "error", 0.0, json!({ "voice_id": id, "message": err, "error": err }));
+        observer.error(&err);
         return Err(err);
     }
     match check_voice_dir(&dir, preset) {
         VoiceCheck::Ready => {}
         VoiceCheck::Missing => {
             let msg = format!("voice files are missing after download: {}", dir.display());
-            emit(&h, &task, "error", 0.0, json!({ "voice_id": id, "message": msg, "error": msg }));
+            observer.error(&msg);
             return Err(msg);
         }
         VoiceCheck::Invalid(detail) => {
             let msg = format!("voice files failed verification: {detail}");
-            emit(&h, &task, "error", 0.0, json!({ "voice_id": id, "message": msg, "error": msg }));
+            observer.error(&msg);
             return Err(msg);
         }
     }
-    emit(&h, &task, "done", 1.0, json!({ "voice_id": id, "bytes_done": total, "bytes_total": total, "finished": true }));
+    observer.done(&dir, total);
     Ok(dir)
 }
 

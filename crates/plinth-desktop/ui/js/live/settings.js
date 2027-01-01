@@ -46,6 +46,7 @@ export function inUseHtml(status, running) {
 /** The version picked in the picker; empty means the default one. */
 let chosenTier = '';
 export function setTier(id) { chosenTier = String(id || ''); }
+export function getTier() { return chosenTier; }
 
 function sizeLabel(tier) {
   return (tier.exact ? '' : '~') + bytesText(tier.bytes);

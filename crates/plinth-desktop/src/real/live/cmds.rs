@@ -247,6 +247,28 @@ pub async fn live_component_status(app: A<'_>) -> R<Value> {
     Ok(engine::component_status(app.inner()))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetupReq {
+    /// A tier id of `engine::FIT_TIERS`; empty/absent picks an existing tier already on disk or the recommendation.
+    #[serde(default)]
+    tier: Option<String>,
+}
+
+/// One-click Live setup: fetch only what is missing (engine bundle for this GPU, model tier with
+/// companions, Pi component, selected voice), verify it, configure Live and leave it ready to start.
+/// Progress arrives on `task://progress` with kind `live_setup`; `download_cancel` stops it and a
+/// later call resumes from the kept archive/partial files.
+#[tauri::command]
+pub async fn live_setup_start(handle: AppHandle, app: A<'_>, req: Option<SetupReq>) -> R<Value> {
+    super::setup::start(app.inner().clone(), handle, req.and_then(|r| r.tier)).await.map_err(|e| e.to_json().to_string())
+}
+
+#[tauri::command]
+pub async fn live_setup_status(app: A<'_>) -> R<Value> {
+    Ok(super::setup::current_snapshot(app.inner()).unwrap_or(Value::Null))
+}
+
 struct LiveEngineProgress {
     ctl: Arc<TaskCtl>,
     handle: AppHandle,
