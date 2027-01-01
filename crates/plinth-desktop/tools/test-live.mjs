@@ -828,11 +828,11 @@ test('statusHtml renders the untested-card warning in installed and missing engi
     const asset = {
       name: 'plinth-live-engine-windows-x64-cuda13.4-sm75-sm80-sm86-sm89-sm120.zip',
       url: 'https://github.com/sc117-labs/plinth-live-engine/releases/download/v0.1.1/plinth-live-engine-windows-x64-cuda13.4-sm75-sm80-sm86-sm89-sm120.zip',
-      size: 784_559_643,
-      sha256: '02f44374888689236f72e1cf7d3ca378d63872cb4ecdc8b3d3c49718874fa798',
+      size: 784_531_297,
+      sha256: 'bddcac68f7e77354354a5c263e219df8ded139e222ec21b6809c76c87ac70ada',
     };
     const status = (component) => ({
-      engine: { kind: 'hybrid', component: { supported: true, reason: null, warning: 'untested_gpu', download_bytes: 784_559_643, pinned_version: '0.1.1', asset, ...component } },
+      engine: { kind: 'hybrid', component: { supported: true, reason: null, warning: 'untested_gpu', download_bytes: 784_531_297, pinned_version: '0.1.1', asset, ...component } },
       model: { installed: false },
       model_tiers: [],
     });

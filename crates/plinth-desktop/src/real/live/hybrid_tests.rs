@@ -1475,8 +1475,8 @@ fn component_status_reports_the_pinned_release_and_hides_unsupported_hardware() 
         assert_eq!(st["state"], "not_installed");
         assert_eq!(st["installed"], false);
         assert_eq!(st["kind"], "hybrid");
-        assert_eq!(st["download_bytes"], 784_559_643u64);
-        assert_eq!(st["asset"]["sha256"], "02f44374888689236f72e1cf7d3ca378d63872cb4ecdc8b3d3c49718874fa798");
+        assert_eq!(st["download_bytes"], 784_531_297u64);
+        assert_eq!(st["asset"]["sha256"], "bddcac68f7e77354354a5c263e219df8ded139e222ec21b6809c76c87ac70ada");
         assert_eq!(st["asset"]["name"], "plinth-live-engine-windows-x64-cuda13.4-sm75-sm80-sm86-sm89-sm120.zip");
         assert!(st["asset"]["url"].as_str().unwrap().contains("/releases/download/v0.1.1/"));
     }
@@ -1491,7 +1491,7 @@ fn component_status_reports_the_pinned_release_and_hides_unsupported_hardware() 
     if cfg!(all(windows, target_arch = "x86_64")) {
         assert_eq!(st["warning"], "untested_gpu");
         assert_eq!(st["state"], "not_installed");
-        assert_eq!(st["download_bytes"], 784_559_643u64);
+        assert_eq!(st["download_bytes"], 784_531_297u64);
         assert_eq!(st["kind"], "hybrid");
     }
     // Pascal is structurally impossible for this CUDA 13 bundle: refused with the short reason and no size.

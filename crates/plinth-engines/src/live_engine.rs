@@ -46,21 +46,21 @@ pub const REPO: &str = "sc117-labs/plinth-live-engine";
 /// network: the downloader only uses the bytes available at this address and checks the pin.
 pub const ASSET_NAME: &str = "plinth-live-engine-windows-x64-cuda13.4-sm75-sm80-sm86-sm89-sm120.zip";
 pub const ASSET_URL: &str = "https://github.com/sc117-labs/plinth-live-engine/releases/download/v0.1.1/plinth-live-engine-windows-x64-cuda13.4-sm75-sm80-sm86-sm89-sm120.zip";
-pub const ASSET_SIZE: u64 = 784_559_643;
-pub const ASSET_SHA256: &str = "02f44374888689236f72e1cf7d3ca378d63872cb4ecdc8b3d3c49718874fa798";
+pub const ASSET_SIZE: u64 = 784_531_297;
+pub const ASSET_SHA256: &str = "bddcac68f7e77354354a5c263e219df8ded139e222ec21b6809c76c87ac70ada";
 
 /// Total unpacked size of the pinned archive (sum of the 55 file entries), used for the
 /// pre-download free-space check together with the archive size and the downloader reserve.
-pub const UNPACKED_BYTES: u64 = 1_153_170_073;
+pub const UNPACKED_BYTES: u64 = 1_153_142_425;
 
 pub const WINDOWS_X64_PLATFORM: &str = "windows-x64";
 
 pub const SERVER_EXE: &str = "llama-omni-server.exe";
 pub const SERVER_EXE_SIZE: u64 = 1_130_496;
-pub const SERVER_EXE_SHA256: &str = "429a1dcef801a08a76653c43e25437a6a52604525b30004f81fd559d24ba2e67";
+pub const SERVER_EXE_SHA256: &str = "488b671f285453ec94d3b12002cb7e574b681c05937720fad8b08f6c8c33a72a";
 pub const POLY_EXE: &str = "strata-poly.exe";
-pub const POLY_EXE_SIZE: u64 = 358_277_632;
-pub const POLY_EXE_SHA256: &str = "7041abb3d8bc877059d543c095b351eed06a81755074ef1dd4fd1a48533e6553";
+pub const POLY_EXE_SIZE: u64 = 358_276_096;
+pub const POLY_EXE_SHA256: &str = "e433771fe0f484df11725daae059ce3404ee60448ad1acc88dc91714371c95f6";
 
 const LOCK_FILE: &str = "live-engine.lock";
 const LOCK_DIR: &str = ".locks";

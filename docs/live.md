@@ -32,7 +32,7 @@ The Live page downloads the engine release `v0.1.1` of `sc117-labs/plinth-live-e
 `<library>/components/live-engine/0.1.1/windows-x64/` and the model from
 `SC117/MiniCPM-o-5_5-FIT-GGUF` at the pinned commit `f0e75ebe7854ab8b4bb1455212127e2c04110512`.
 The engine asset is pinned by exact URL, size and SHA-256
-(`02f44374888689236f72e1cf7d3ca378d63872cb4ecdc8b3d3c49718874fa798`); every model file is checked
+(`bddcac68f7e77354354a5c263e219df8ded139e222ec21b6809c76c87ac70ada`); every model file is checked
 against the SHA-256 published at that pinned commit (no unverified download). Both downloads use
 the existing mirror settings (GitHub mirrors for the engine; Hugging Face / hf-mirror / ModelScope
 endpoints and source order for the model), show progress, support cancel while keeping the partial
