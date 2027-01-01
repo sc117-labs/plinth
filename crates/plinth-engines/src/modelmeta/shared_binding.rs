@@ -3364,17 +3364,21 @@ mod tests {
         });
         reached_rx.recv_timeout(Duration::from_secs(10)).unwrap();
         let (bind_tx, bind_rx) = std::sync::mpsc::channel();
+        let (contended_tx, contended_rx) = std::sync::mpsc::channel();
         let bind_root = fx.root.clone();
         let bind_lock = fx.lock_dir.clone();
         let bind_model = fx.model_id.clone();
         let bind_companion = fx.companion_id.clone();
         let bind = std::thread::spawn(move || {
             plinth_runtime::filelock::test_hooks::use_lock_dir_on_this_thread(bind_lock);
+            plinth_runtime::library::settings_lock::test_hooks::on_lock_contention_on_this_thread(Arc::new(move || {
+                let _ = contended_tx.send(());
+            }));
             let store = ModelStore::new(&Library::new(&bind_root));
             let result = bind_shared_vision(&store, &bind_companion, &[bind_model]);
             bind_tx.send(result).unwrap();
         });
-        std::thread::sleep(Duration::from_millis(250));
+        contended_rx.recv_timeout(Duration::from_secs(10)).expect("binding must contend for the held settings lock");
         let early = bind_rx.try_recv().ok();
         {
             let (lock, cv) = &*gate;
@@ -3449,18 +3453,7 @@ mod tests {
         write(&replacement.join("B/weights.gguf"), &model_bytes(6));
         let (reached_tx, reached_rx) = std::sync::mpsc::channel();
         let gate = Arc::new((Mutex::new(false), Condvar::new()));
-        let hook_gate = gate.clone();
-        plinth_runtime::library::binding_recovery::test_hooks::pause_after_recovery_check(
-            &b_dir,
-            Arc::new(move || {
-                reached_tx.send(()).unwrap();
-                let (lock, cv) = &*hook_gate;
-                let mut released = lock.lock().unwrap();
-                while !*released {
-                    released = cv.wait(released).unwrap();
-                }
-            }),
-        );
+        let import_gate = gate.clone();
         let (import_tx, import_rx) = std::sync::mpsc::channel();
         let import_root = root.clone();
         let import_lock = lock_dir.clone();
@@ -3468,16 +3461,31 @@ mod tests {
         let import = std::thread::spawn(move || {
             plinth_runtime::filelock::test_hooks::use_lock_dir_on_this_thread(import_lock);
             let lib = plinth_runtime::Library::open(&import_root).unwrap();
+            // Pause on the first guard drop while every guard is still held: both folders are
+            // replaced and both settings locks stay held until the gate opens, so slow durable
+            // work is not left racing the binding's 5 second lock timeout after release.
+            plinth_runtime::library::settings_lock::test_hooks::pause_before_unlock_on_this_thread(Arc::new(move || {
+                reached_tx.send(()).unwrap();
+                let (lock, cv) = &*import_gate;
+                let mut released = lock.lock().unwrap();
+                while !*released {
+                    released = cv.wait(released).unwrap();
+                }
+            }));
             let keys = vec!["local/B".to_string(), "local/A".to_string()];
             let result = lib.import_selected_replacing(&replacement_for_thread, &keys, &plinth_runtime::progress::NullSink);
             import_tx.send(result).unwrap();
         });
         reached_rx.recv_timeout(Duration::from_secs(10)).unwrap();
         let (bind_tx, bind_rx) = std::sync::mpsc::channel();
+        let (contended_tx, contended_rx) = std::sync::mpsc::channel();
         let bind_root = root.clone();
         let bind_lock = lock_dir.clone();
         let bind = std::thread::spawn(move || {
             plinth_runtime::filelock::test_hooks::use_lock_dir_on_this_thread(bind_lock);
+            plinth_runtime::library::settings_lock::test_hooks::on_lock_contention_on_this_thread(Arc::new(move || {
+                let _ = contended_tx.send(());
+            }));
             let store = ModelStore::new(&Library::new(&bind_root));
             let result = bind_shared_vision(
                 &store,
@@ -3486,7 +3494,7 @@ mod tests {
             );
             bind_tx.send(result).unwrap();
         });
-        std::thread::sleep(Duration::from_millis(250));
+        contended_rx.recv_timeout(Duration::from_secs(10)).expect("binding must contend for the held settings locks");
         let early = bind_rx.try_recv().ok();
         {
             let (lock, cv) = &*gate;
