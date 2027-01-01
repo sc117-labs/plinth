@@ -6,6 +6,7 @@
 //   cargo build -p plinth-desktop --features custom-protocol
 //   cd crates/plinth-desktop && PLINTH_PLAYWRIGHT_FROM=<a file next to playwright-core> node tools/proof-live-audio-window.mjs [outDir]
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -18,6 +19,11 @@ mkdirSync(out, { recursive: true });
 if (!existsSync(exe)) { console.error(`missing ${exe}: build with cargo build -p plinth-desktop --features custom-protocol`); process.exit(2); }
 const base = mkdtempSync(path.join(process.env.PLINTH_TMP || os.tmpdir(), 'plinth-live-audio-window-'));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function removeDir(dir) {
+  for (let i = 0; i < 12; i += 1) {
+    try { rmSync(dir, { recursive: true, force: true }); return; } catch { await sleep(250); }
+  }
+}
 let passed = 0, problems = 0;
 const check = (name, ok, detail = '') => {
   if (ok) { passed += 1; console.log(`ok   ${name}`); }
@@ -212,8 +218,47 @@ async function installFakeAudio(page) {
   });
 }
 
+/** Resizes the real WebView2 window so its client area is exactly width x height CSS pixels. */
+async function resizeNative(page, width, height) {
+  const pid = app?.proc?.pid;
+  if (!pid) throw new Error('app is not running');
+  for (let i = 0; i < 8; i += 1) {
+    const cur = await ev(page, () => ({ iw: innerWidth, ih: innerHeight }));
+    if (cur.iw === width && cur.ih === height) return;
+    const ps = `Add-Type @"
+using System; using System.Runtime.InteropServices;
+public class PlinthResizeWin {
+  [StructLayout(LayoutKind.Sequential)] public struct RECT { public int Left, Top, Right, Bottom; }
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+  [DllImport("user32.dll")] public static extern bool GetClientRect(IntPtr h, out RECT r);
+  [DllImport("user32.dll")] public static extern bool MoveWindow(IntPtr h, int x, int y, int w, int hgt, bool repaint);
+}
+"@
+$p = Get-Process -Id ${pid} -ErrorAction Stop
+$h = $p.MainWindowHandle
+$wr = New-Object PlinthResizeWin+RECT
+$cr = New-Object PlinthResizeWin+RECT
+[PlinthResizeWin]::GetWindowRect($h, [ref]$wr) | Out-Null
+[PlinthResizeWin]::GetClientRect($h, [ref]$cr) | Out-Null
+$ow = $wr.Right - $wr.Left
+$oh = $wr.Bottom - $wr.Top
+$cw = $cr.Right - $cr.Left
+$ch = $cr.Bottom - $cr.Top
+$sx = if (${cur.iw} -gt 0) { $cw / ${cur.iw} } else { 1 }
+$sy = if (${cur.ih} -gt 0) { $ch / ${cur.ih} } else { 1 }
+$newW = [int][Math]::Round((${width} * $sx) + ($ow - $cw))
+$newH = [int][Math]::Round((${height} * $sy) + ($oh - $ch))
+[PlinthResizeWin]::MoveWindow($h, -30000, -30000, $newW, $newH, $true) | Out-Null`;
+    const r = spawnSync('powershell', ['-NoProfile', '-NonInteractive', '-Command', ps], { encoding: 'utf8' });
+    if (r.status !== 0) throw new Error(`native resize failed: ${(r.stderr || '').trim()}`);
+    await sleep(150);
+  }
+  const done = await ev(page, () => ({ iw: innerWidth, ih: innerHeight }));
+  if (done.iw !== width || done.ih !== height) throw new Error(`native window client is ${done.iw}x${done.ih}, expected ${width}x${height}`);
+}
+
 async function applyDisplay(page, lang, theme, width, height) {
-  await page.setViewportSize({ width, height });
+  await resizeNative(page, width, height);
   const cur = await ev(page, () => ({ lang: document.documentElement.lang, theme: document.documentElement.dataset.theme || 'system' }));
   if (cur.lang !== lang || cur.theme !== theme) {
     await ev(page, async ([l, th, langChanged, themeChanged]) => {
@@ -231,6 +276,122 @@ async function openPanel(page) {
   await page.waitForSelector('#live-audio-panel:not([hidden])');
   await page.waitForSelector('#live-audio-mic option', { state: 'attached' });
   await page.waitForTimeout(120);
+}
+async function panelMetrics(page) {
+  return ev(page, () => {
+    const panel = document.querySelector('#live-audio-panel');
+    const room = document.querySelector('.live-room');
+    const head = panel?.querySelector('.live-audio-head');
+    const title = panel?.querySelector('#live-audio-title');
+    const close = panel?.querySelector('[data-action="live-audio-close"]');
+    const body = panel?.querySelector('.live-audio-body');
+    if (!panel || !room || !head || !title || !close || !body) return null;
+    const pr = panel.getBoundingClientRect();
+    const rr = room.getBoundingClientRect();
+    const hr = head.getBoundingClientRect();
+    const tr = title.getBoundingClientRect();
+    const cr = close.getBoundingClientRect();
+    const hit = document.elementFromPoint(cr.left + cr.width / 2, cr.top + cr.height / 2);
+    return {
+      shown: !panel.hidden,
+      panel: { top: pr.top, bottom: pr.bottom, left: pr.left, right: pr.right, width: pr.width, height: pr.height },
+      room: { top: rr.top, bottom: rr.bottom, left: rr.left, right: rr.right },
+      head: { top: hr.top, bottom: hr.bottom },
+      title: { w: tr.width, h: tr.height, text: title.textContent.trim() },
+      close: { top: cr.top, bottom: cr.bottom, left: cr.left, right: cr.right },
+      closeHit: hit?.closest?.('[data-action="live-audio-close"]') === close,
+      panelOverflowY: getComputedStyle(panel).overflowY,
+      bodyOverflowY: getComputedStyle(body).overflowY,
+      bodyClient: body.clientHeight,
+      bodyScroll: body.scrollHeight,
+      panelClient: panel.clientHeight,
+      panelScroll: panel.scrollHeight,
+    };
+  });
+}
+
+function checkPanelFits(label, m) {
+  check(`${label}: panel fits inside the visible Live card`, !!m && m.shown && m.panel.top >= m.room.top - 1 && m.panel.bottom <= m.room.bottom + 1 && m.panel.left >= m.room.left - 1 && m.panel.right <= m.room.right + 1, JSON.stringify(m));
+  check(`${label}: title visible and close control clickable`, !!m && m.head.top >= m.panel.top - 1 && m.head.bottom <= m.panel.bottom + 1 && m.title.w > 0 && m.title.h > 0 && m.title.text.length > 0 && m.close.top >= m.panel.top - 1 && m.close.bottom <= m.panel.bottom + 1 && m.closeHit, JSON.stringify(m && { head: m.head, title: m.title, close: m.close, hit: m.closeHit }));
+  check(`${label}: only the body scrolls`, !!m && m.panelOverflowY === 'hidden' && m.bodyOverflowY === 'auto' && m.panelScroll <= m.panelClient + 1, JSON.stringify(m && { po: m.panelOverflowY, bo: m.bodyOverflowY, ps: m.panelScroll, pc: m.panelClient }));
+}
+
+async function checkPanelScrolls(page, label) {
+  const r = await ev(page, () => {
+    const panel = document.querySelector('#live-audio-panel');
+    const head = panel.querySelector('.live-audio-head');
+    const close = panel.querySelector('[data-action="live-audio-close"]');
+    const body = panel.querySelector('.live-audio-body');
+    const headBefore = head.getBoundingClientRect().top;
+    const closeBefore = close.getBoundingClientRect();
+    const before = body.scrollTop;
+    body.scrollTop = body.scrollHeight;
+    const after = body.scrollTop;
+    const headAfter = head.getBoundingClientRect().top;
+    const closeAfter = close.getBoundingClientRect();
+    const hit = document.elementFromPoint(closeAfter.left + closeAfter.width / 2, closeAfter.top + closeAfter.height / 2);
+    return {
+      scrollable: body.scrollHeight > body.clientHeight + 1,
+      before,
+      after,
+      headFixed: Math.abs(headAfter - headBefore) < 0.5,
+      closeFixed: Math.abs(closeAfter.top - closeBefore.top) < 0.5,
+      closeHit: hit?.closest?.('[data-action="live-audio-close"]') === close,
+    };
+  });
+  check(`${label}: body scrolls while header and close stay fixed and clickable`, r.scrollable && r.after > r.before && r.headFixed && r.closeFixed && r.closeHit, JSON.stringify(r));
+}
+
+async function checkAudioFocusRing(page, label) {
+  await ev(page, () => {
+    const body = document.querySelector('#live-audio-panel .live-audio-body');
+    if (body) body.scrollTop = 0;
+    document.querySelector('#live-audio-panel [data-action="live-audio-close"]')?.focus();
+  });
+  await page.keyboard.press('Tab');
+  await waitFor(page, () => {
+    const el = document.querySelector('#live-audio-mic');
+    if (!el || document.activeElement !== el || !el.matches(':focus-visible')) return false;
+    const anims = el.getAnimations?.() || [];
+    return anims.every((a) => a.playState === 'finished') && parseFloat(getComputedStyle(el).outlineOffset) < 0;
+  });
+  const info = await ev(page, () => {
+    const el = document.querySelector('#live-audio-mic');
+    const body = el.closest('.live-audio-body');
+    const s = getComputedStyle(el);
+    const r = el.getBoundingClientRect();
+    const br = body.getBoundingClientRect();
+    const width = parseFloat(s.outlineWidth) || 0;
+    const offset = parseFloat(s.outlineOffset) || 0;
+    return {
+      focusVisible: el.matches(':focus-visible'),
+      style: s.outlineStyle,
+      color: s.outlineColor,
+      borderColor: s.borderTopColor,
+      width,
+      offset,
+      ringInsideControl: offset < 0 && offset + width <= 0,
+      rect: { left: r.left, right: r.right, top: r.top, bottom: r.bottom },
+      body: { left: br.left, right: br.right, top: br.top, bottom: br.bottom },
+    };
+  });
+  check(`${label}: mic select focus ring is whole (inset, ink, inside body)`, info.focusVisible && info.style === 'solid' && info.width > 0 && info.ringInsideControl && info.color === info.borderColor && info.rect.left >= info.body.left - 0.5 && info.rect.right <= info.body.right + 0.5 && info.rect.top >= info.body.top - 0.5 && info.rect.bottom <= info.body.bottom + 0.5, JSON.stringify(info));
+}
+
+async function checkPanelScrollbar(page, label) {
+  const s = await ev(page, () => {
+    const body = document.querySelector('#live-audio-panel .live-audio-body');
+    return {
+      overflowY: getComputedStyle(body).overflowY,
+      scrollable: body.scrollHeight > body.clientHeight + 1,
+      clientHeight: body.clientHeight,
+      scrollHeight: body.scrollHeight,
+      offsetWidth: body.offsetWidth,
+      clientWidth: body.clientWidth,
+      gutter: body.offsetWidth - body.clientWidth,
+    };
+  });
+  check(`${label}: overflowing body shows an always-visible scrollbar gutter`, s.overflowY === 'auto' && s.scrollable && s.gutter >= 8, JSON.stringify(s));
 }
 
 let app;
@@ -395,14 +556,57 @@ try {
   await waitFor(page, () => window.__audioState.sink === 'spk-a2' && window.__audioDevices.streams().some((s) => s.deviceId === 'mic-a2' && s.stopped === 0));
   check('chosen duplicate devices are restored by id, not the same-named originals', await page.locator('#live-audio-mic').inputValue() === 'mic-a2' && await page.locator('#live-audio-speaker').inputValue() === 'spk-a2');
 
+  // 720x400 (the app minimum window): in-call then idle, en and zh, resizing the real window.
+  await openPanel(page);
+  await applyDisplay(page, 'en', 'light', 720, 400);
+  await openPanel(page);
+  await page.waitForTimeout(150);
+  const nativeSize = await ev(page, () => ({ w: innerWidth, h: innerHeight }));
+  check('native window client size is 720x400', nativeSize.w === 720 && nativeSize.h === 400, JSON.stringify(nativeSize));
+  checkPanelFits('real window in-call narrow en', await panelMetrics(page));
+  await checkAudioFocusRing(page, 'real window in-call narrow en');
+  await checkPanelScrollbar(page, 'real window in-call narrow en');
+  await page.screenshot({ path: path.join(out, 'window-incall-narrow-en-light.png') });
+  await checkPanelScrolls(page, 'real window in-call narrow en');
+  await applyDisplay(page, 'zh-CN', 'dark', 720, 400);
+  await openPanel(page);
+  await page.waitForTimeout(150);
+  checkPanelFits('real window in-call narrow zh', await panelMetrics(page));
+  await checkAudioFocusRing(page, 'real window in-call narrow zh');
+  await checkPanelScrollbar(page, 'real window in-call narrow zh');
+  await page.screenshot({ path: path.join(out, 'window-incall-narrow-zh-dark.png') });
+  await checkPanelScrolls(page, 'real window in-call narrow zh');
+  await page.keyboard.press('Escape');
+  await waitFor(page, () => document.querySelector('#live-audio-panel')?.hidden === true);
+  await page.click('#live-stop-btn');
+  await waitFor(page, () => document.querySelector('#live-stage')?.classList.contains('is-live') === false, null, 15000);
+  await applyDisplay(page, 'en', 'light', 720, 400);
+  await openPanel(page);
+  await page.waitForTimeout(150);
+  checkPanelFits('real window idle narrow en', await panelMetrics(page));
+  await checkAudioFocusRing(page, 'real window idle narrow en');
+  await checkPanelScrollbar(page, 'real window idle narrow en');
+  await page.screenshot({ path: path.join(out, 'window-idle-narrow-en-light.png') });
+  await checkPanelScrolls(page, 'real window idle narrow en');
+  await applyDisplay(page, 'zh-CN', 'dark', 720, 400);
+  await openPanel(page);
+  await page.waitForTimeout(150);
+  checkPanelFits('real window idle narrow zh', await panelMetrics(page));
+  await checkAudioFocusRing(page, 'real window idle narrow zh');
+  await checkPanelScrollbar(page, 'real window idle narrow zh');
+  await page.screenshot({ path: path.join(out, 'window-idle-narrow-zh-dark.png') });
+  await checkPanelScrolls(page, 'real window idle narrow zh');
+  await page.keyboard.press('Escape');
+  await waitFor(page, () => document.querySelector('#live-audio-panel')?.hidden === true);
+
   const errors = app.logs.filter((l) => /\[pageerror\]|\[error\]/i.test(l));
   check('no page errors in the real window', errors.length === 0, errors.join('\n'));
   await app.close();
   app = null;
-  rmSync(env.profile, { recursive: true, force: true });
+  await removeDir(env.profile);
 } finally {
   if (app) { try { await app.close(); } catch { /* ignore */ } }
-  try { rmSync(base, { recursive: true, force: true }); } catch { /* ignore */ }
+  await removeDir(base);
 }
 console.log(`\n${passed} passed, ${problems} failed; screenshots in ${out}`);
 process.exit(problems ? 1 : 0);

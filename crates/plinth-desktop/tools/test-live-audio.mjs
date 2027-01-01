@@ -761,7 +761,18 @@ test('Live page has one framed audio button in the dock, a small panel, no dupli
   // Long device names end with an ellipsis instead of being cut mid-word.
   assert.match(css, /\.live-audio-pop select\.input \{[^}]*overflow: hidden[^}]*text-overflow: ellipsis/);
   assert.match(css, /\.live-audio-pop \{[^}]*border:[^}]*background: var\(--color-pebble\)/);
-  assert.match(css, /\.live-audio-pop \{[^}]*overflow-y: auto/);
+  // The panel itself never scrolls: its header stays put while only the body scrolls.
+  assert.match(css, /\.live-audio-pop \{[^}]*overflow: hidden[^}]*display: flex[^}]*flex-direction: column/);
+  assert.match(css, /\.live-audio-head \{[^}]*flex: none/);
+  assert.match(css, /\.live-audio-body \{[^}]*min-height: 0[^}]*overflow-y: auto/);
+  // Focus rings in scrolling popovers are drawn inset in ink so they are never cut off or white on white.
+  assert.match(css, /\.live-audio-pop :focus-visible, \.live-info-card :focus-visible \{[^}]*outline-color: var\(--color-ink\)/);
+  assert.match(css, /\.live-audio-body :focus-visible, \.live-info-card :focus-visible \{[^}]*outline-offset: calc\(\(var\(--layout-focus-w\) \+ var\(--layout-focus-offset\)\) \* -1\)/);
+  assert.match(panel, /<div class="live-audio-head">[\s\S]*?<\/div>\s*<div class="live-audio-body">[\s\S]*?live-audio-mic[\s\S]*?live-audio-speaker[\s\S]*?live-audio-echo/);
+  assert.match(panel, /export function fitAudioPanel\(root\)[\s\S]*?getBoundingClientRect\(\)[\s\S]*?panel\.style\.maxHeight =/);
+  assert.match(panel, /spkNote\.textContent = text;\s*\}\s*fitAudioPanel\(root\);\s*\}/);
+  assert.match(screen, /fitAudioPanel\(el\(\)\)/);
+  assert.match(screen, /addEventListener\?\.\('resize', onResize\)/);
   assert.doesNotMatch(css, /scrollbar-width|scrollbar-color/, 'scrollbar style A uses the shared WebKit rules only');
   assert.match(screen, /e\.target\.id === 'live-audio-mic'[\s\S]*?session\.setMic\(select\.value\)/);
   assert.match(screen, /e\.target\.id === 'live-audio-speaker'[\s\S]*?session\.setSpeaker\(e\.target\.value\)/);
