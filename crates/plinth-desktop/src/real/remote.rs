@@ -1632,6 +1632,123 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn revoke_during_startup_waits_for_the_installed_gateway_and_is_not_lost() {
+        const ACCESS: &str = "test-access-key-0123456789abcdef";
+        const CHROME: &str = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
+        let dir = tempfile::tempdir().unwrap();
+        let app = Arc::new(App::for_test(dir.path()));
+        let mut s = plinth_runtime::Settings::default();
+        s.gateway_port = free_port();
+        s.remote.access_key = Some(ACCESS.into());
+        s.api.extension_origin = Some(CHROME.into());
+        s.validate().unwrap();
+        app.store.save(&s).unwrap();
+        *app.settings.lock().unwrap() = s;
+
+        let gate = app.test_gate("gateway.start.after_snapshot");
+        let starter = tokio::spawn({
+            let app = app.clone();
+            async move { super::super::state::start_gateway_with_admin(&app, None).await }
+        });
+        gate.reached().await;
+
+        // The revoke arrives while startup has the old snapshot and has not published a slot yet.
+        let revoker = tokio::spawn({
+            let app = app.clone();
+            async move { super::super::settings::set(&app, json!({"api": {"extension_origin": null}})).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!revoker.is_finished(), "the revoke waits for startup's settings gate instead of returning success against an empty slot");
+        assert_eq!(app.settings().api.extension_origin.as_deref(), Some(CHROME), "startup's snapshot is still current while the gate is held");
+
+        gate.open();
+        assert!(starter.await.unwrap(), "the startup gateway opens");
+        let revoked = revoker.await.unwrap();
+        assert!(revoked.is_ok(), "the queued revoke succeeds after the gateway is published: {revoked:?}");
+        assert_eq!(app.settings().api.extension_origin, None);
+        assert_eq!(app.store.load().unwrap().api.extension_origin, None, "the store holds the revoke");
+
+        let addr = {
+            let g = app.slot.lock().await;
+            match &*g {
+                Slot::Pending(gw) => gw.addr(),
+                _ => panic!("startup must publish its gateway slot"),
+            }
+        };
+        let c = reqwest::Client::builder().no_proxy().build().unwrap();
+        let r = c.get(format!("http://{addr}/v1/models")).header("origin", CHROME).bearer_auth(ACCESS).send().await.unwrap();
+        assert_eq!(r.status(), 403, "the gateway installed by startup refuses the revoked origin at once");
+        let r = c
+            .request(reqwest::Method::OPTIONS, format!("http://{addr}/v1/models"))
+            .header("origin", CHROME)
+            .header("access-control-request-method", "GET")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403, "and its preflight is refused too");
+        assert_eq!(c.get(format!("http://{addr}/v1/models")).send().await.unwrap().status(), 200, "ordinary local clients stay unchanged");
+        let slot = std::mem::replace(&mut *app.slot.lock().await, Slot::Empty);
+        if let Slot::Pending(gw) = slot {
+            gw.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn access_key_change_during_startup_waits_and_reaches_the_installed_gateway() {
+        const OLD: &str = "test-access-key-old-0123456789abcdef";
+        const NEW: &str = "test-access-key-new-0123456789abcdef";
+        const CHROME: &str = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
+        let dir = tempfile::tempdir().unwrap();
+        let app = Arc::new(App::for_test(dir.path()));
+        let mut s = plinth_runtime::Settings::default();
+        s.gateway_port = free_port();
+        s.remote.access_key = Some(OLD.into());
+        s.api.extension_origin = Some(CHROME.into());
+        s.validate().unwrap();
+        app.store.save(&s).unwrap();
+        *app.settings.lock().unwrap() = s;
+
+        let gate = app.test_gate("gateway.start.after_snapshot");
+        let starter = tokio::spawn({
+            let app = app.clone();
+            async move { super::super::state::start_gateway_with_admin(&app, None).await }
+        });
+        gate.reached().await;
+        // The same sequence remote_set_access_key runs while holding settings_gate.
+        let changer = tokio::spawn({
+            let app = app.clone();
+            async move {
+                let _gate = app.settings_gate.lock().await;
+                let mut s = app.settings();
+                s.remote.set_access_key(NEW).unwrap();
+                apply_security(&app, s).await
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!changer.is_finished(), "the key change waits for startup's settings gate");
+        assert_eq!(app.settings().remote.access_key.as_deref(), Some(OLD));
+        gate.open();
+        assert!(starter.await.unwrap());
+        let changed = changer.await.unwrap();
+        assert!(changed.is_ok(), "the queued key change reaches the installed gateway: {changed:?}");
+        assert_eq!(app.settings().remote.access_key.as_deref(), Some(NEW));
+        let addr = {
+            let g = app.slot.lock().await;
+            match &*g {
+                Slot::Pending(gw) => gw.addr(),
+                _ => panic!("startup must publish its gateway slot"),
+            }
+        };
+        let c = reqwest::Client::builder().no_proxy().build().unwrap();
+        assert_eq!(c.get(format!("http://{addr}/v1/models")).header("origin", CHROME).bearer_auth(OLD).send().await.unwrap().status(), 401, "the old key stops working");
+        assert_eq!(c.get(format!("http://{addr}/v1/models")).header("origin", CHROME).bearer_auth(NEW).send().await.unwrap().status(), 200, "the new key works on the startup gateway");
+        let slot = std::mem::replace(&mut *app.slot.lock().await, Slot::Empty);
+        if let Slot::Pending(gw) = slot {
+            gw.shutdown().await;
+        }
+    }
+
+    #[tokio::test]
     async fn local_access_key_save_with_extension_origin_updates_only_the_extension_gate() {
         const ACCESS: &str = "test-access-key-0123456789abcdef";
         const CHROME: &str = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
