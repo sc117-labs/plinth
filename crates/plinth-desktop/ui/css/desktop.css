@@ -1008,6 +1008,7 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
 /* ---------- browser extension access card (#651) ---------- */
 .ext-error { color: var(--color-ink); }
 .ext-error:empty { display: none; }
+.ext-offline { display: inline-flex; align-items: center; gap: var(--space-8); }
 
 /* ---------- long explanations behind "Details" ---------- */
 .fold-more > summary { width: fit-content; cursor: pointer; }

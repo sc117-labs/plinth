@@ -288,6 +288,42 @@ try {
   check('Live revoke from the card takes effect at once (extension 403, no CORS grant)', !r.ok && rawAfter.status === 403 && rawAfter.headers['access-control-allow-origin'] === undefined, `browser=${r.ok ? r.status : 'blocked'} raw=${rawAfter.status} acao=${rawAfter.headers['access-control-allow-origin']}`);
   local = await rawFetch(`${uiBase}/v1/models`);
   check('Live revoke: ordinary local client stays unchanged (no key)', local.status === 200, `status=${local.status}`);
+  await app.close();
+  app = null;
+
+  // Offline/busy port: the card must show the unavailable state and never advertise or copy a guessed address.
+  const busyPort = await freePort();
+  const blocker = createServer();
+  await new Promise((resolve) => blocker.listen(busyPort, '127.0.0.1', resolve));
+  const offlineProfile = path.join(work, 'ui-offline');
+  mkdirSync(offlineProfile, { recursive: true });
+  writeFileSync(path.join(offlineProfile, 'settings.json'), JSON.stringify({ schema: 1, gateway_port: busyPort, language: 'zh-CN', telemetry: false }, null, 2));
+  writeFileSync(path.join(offlineProfile, 'desktop-ui.json'), JSON.stringify({
+    theme: 'system', ui_language: 'zh-CN', update_mode: 'remind', update_endpoint: '', update_sources: [],
+    onboarding: { done: true, step: 8, choices: {} },
+  }, null, 2));
+  const offlineApp = await launch({ data: offlineProfile, port: await freePort(), env: { PLINTH_CHECK_DELAY_SECS: '99999' } });
+  try {
+    await offlineApp.page.setViewportSize({ width: 1280, height: 950 });
+    await offlineApp.page.waitForTimeout(2500);
+    await offlineApp.page.evaluate(() => { document.querySelector('#onb [data-action="onb-skip"]')?.click(); });
+    await offlineApp.page.evaluate(() => { location.hash = '#/settings/network'; });
+    await offlineApp.page.waitForSelector('#sec-extension .ext-offline', { timeout: 15000 });
+    const offline = await offlineApp.page.evaluate(() => {
+      const card = document.querySelector('#sec-extension');
+      const copy = card?.querySelector('[data-action="copy"]');
+      return {
+        text: card?.querySelector('.ext-offline')?.textContent?.trim() || '',
+        copyDisabled: !!copy?.disabled,
+        hasCode: !!card?.querySelector('code.mono'),
+        cardText: card?.textContent || '',
+      };
+    });
+    check('Offline gateway on an occupied port: card shows the unavailable state, no address and a disabled Copy', offline.text.includes('网关离线') && offline.copyDisabled && !offline.hasCode && !offline.cardText.includes(String(busyPort)), JSON.stringify({ ...offline, cardText: offline.cardText.replace(/\s+/g, ' ').slice(0, 160) }));
+  } finally {
+    await offlineApp.close();
+    blocker.close();
+  }
 
   // CLI gateway + fake OpenAI-compatible engine for a real 200 model list and chat completion.
   const fakePort = await freePort();

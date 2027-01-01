@@ -26,4 +26,4 @@ PLINTH_PLAYWRIGHT_FROM=<playwright-core/package.json> PLINTH_BROWSER=<Chromium o
   node crates/plinth-desktop/tools/proof-extension-origin.mjs
 ```
 
-Recorded run: Chromium 143.0.7499.4 (Playwright bundled `chromium-1200`), 29/29 checks passed.
+Recorded run: Chromium 143.0.7499.4 (Playwright bundled `chromium-1200`), 30/30 checks passed (including the offline/occupied-port card state).

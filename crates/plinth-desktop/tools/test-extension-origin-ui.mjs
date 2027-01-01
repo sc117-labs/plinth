@@ -22,7 +22,11 @@ test('the card is compact and framed: no explanatory paragraph, one info button,
   assert.doesNotMatch(card, /infoDialog\(|ext-info|browser_extension_short/, 'help lives behind the shared info button, not a paragraph or custom modal');
   assert.match(card, /infoButton\(t\('settings\.browser_extension_info_title'\)/);
   assert.match(card, /id="sec-extension"/);
-  assert.match(card, /<span class="lbl">\$\{t\('settings\.browser_extension_api'\)\}<\/span><div class="chips"><code class="mono">/);
+  assert.match(card, /<span class="lbl">\$\{t\('settings\.browser_extension_api'\)\}<\/span>\$\{apiRow\}/);
+  assert.match(card, /const apiRow = apiBase\s*\? `<div class="chips"><code class="mono">\$\{esc\(apiBase\)\}<\/code><button type="button" class="btn btn-outline sm" data-action="copy" data-copy="\$\{esc\(apiBase\)\}">/);
+  assert.match(card, /: `<div class="chips"><span class="hint ext-offline">\$\{ico\('warning', true\)\}\$\{t\('app\.service_not_connected'\)\}<\/span><button type="button" class="btn btn-outline sm" data-action="copy" disabled>/);
+  assert.match(settings, /function extensionApiBase\(\) \{[^}]*return gatewayBase\(S\.gateway\);\s*\}/, 'the card never guesses a port when the gateway is not listening');
+  assert.doesNotMatch(settings.slice(start, end), /\|\| `http:\/\/127\.0\.0\.1:/, 'no fallback URL for an offline or failed gateway');
   assert.match(card, /<label for="s-ext-origin">\$\{t\('settings\.browser_extension_origin'\)\} <span class="hint">\$\{t\('settings\.browser_extension_id_hint'\)\}<\/span><\/label>/);
   assert.match(card, /<label for="s-ext-key">\$\{t\('settings\.browser_extension_key'\)\}/);
   assert.match(card, /data-action="copy" data-copy="\$\{esc\(apiBase\)\}"/);

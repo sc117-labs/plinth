@@ -386,8 +386,9 @@ function networkCard() {
 
 const EXT_ORIGIN_RE = /^(?:chrome-extension:\/\/[a-p]{32}|moz-extension:\/\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
 function extensionApiBase() {
-  const port = (S.settings || {}).gateway_port || 17870;
-  return gatewayBase(S.gateway) || `http://127.0.0.1:${port}/v1`;
+  // Only a live Plinth gateway has an address to offer: an empty answer means this PC's port may belong to another
+  // program (a failed bind), so never guess it or hand it out for copying.
+  return gatewayBase(S.gateway);
 }
 function extErrorText(id, key) {
   const el = document.getElementById(id);
@@ -405,6 +406,9 @@ function extensionCard() {
   const keyDraft = T.extKeyDraft || '';
   const keySet = !!S.remote?.has_access_key;
   const apiBase = extensionApiBase();
+  const apiRow = apiBase
+    ? `<div class="chips"><code class="mono">${esc(apiBase)}</code><button type="button" class="btn btn-outline sm" data-action="copy" data-copy="${esc(apiBase)}">${ico('copy', true)}${t('common.copy')}</button></div>`
+    : `<div class="chips"><span class="hint ext-offline">${ico('warning', true)}${t('app.service_not_connected')}</span><button type="button" class="btn btn-outline sm" data-action="copy" disabled>${ico('copy', true)}${t('common.copy')}</button></div>`;
   const originError = T.extOriginError ? t(T.extOriginError) : '';
   const keyError = T.extKeyError ? t(T.extKeyError) : '';
   const info = infoButton(t('settings.browser_extension_info_title'), [
@@ -416,7 +420,7 @@ function extensionCard() {
   return `<section class="card" id="sec-extension" aria-labelledby="h-extension">
     <header><div class="title-info"><h2 class="t-card" id="h-extension">${t('settings.browser_extension_title')}</h2>${info}</div></header>
     <div class="stack-sm">
-      <div class="field"><span class="lbl">${t('settings.browser_extension_api')}</span><div class="chips"><code class="mono">${esc(apiBase)}</code><button type="button" class="btn btn-outline sm" data-action="copy" data-copy="${esc(apiBase)}">${ico('copy', true)}${t('common.copy')}</button></div></div>
+      <div class="field"><span class="lbl">${t('settings.browser_extension_api')}</span>${apiRow}</div>
       <div class="field"><label for="s-ext-origin">${t('settings.browser_extension_origin')} <span class="hint">${t('settings.browser_extension_id_hint')}</span></label>
         <input class="input mono" id="s-ext-origin" type="text" value="${esc(origin)}" placeholder="${esc(t('settings.browser_extension_origin_placeholder'))}" autocomplete="off" spellcheck="false" aria-describedby="ext-origin-error" aria-invalid="${originError ? 'true' : 'false'}">
         <span class="hint ext-error" id="ext-origin-error" role="alert">${esc(originError)}</span>
