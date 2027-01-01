@@ -4776,6 +4776,9 @@
   "live.model_line": "MiniCPM-o 5.5 · runs on this PC",
   "live.open_log": "Transcript",
   "live.open_settings": "Settings",
+  "live.personalize": "Personalize",
+  "live.personalize_title": "Personalize",
+  "live.appearance_title": "Appearance",
   "live.log_title": "Conversation",
   "live.settings_title": "Live settings",
   "live.orb_idle": "Tap to start talking",
@@ -4787,9 +4790,9 @@
   "live.status_tool": "Working: {name}…",
   "live.status_muted": "Microphone muted",
   "live.hint_talk": "Just talk. Speak any time to interrupt",
-  "live.hint_interrupt": "Speak or tap the orb to interrupt",
+  "live.hint_interrupt": "Speak or tap to interrupt",
   "live.hint_muted": "Unmute with the microphone button below",
-  "live.hint_silent": "I have not heard anything yet. Try speaking; if the orb does not move, check that the microphone is not muted or pick another one in Settings. Now using: {name}",
+  "live.hint_silent": "I have not heard anything yet. Try speaking; if nothing moves, check that the microphone is not muted or pick another one under Audio. Now using: {name}",
   "live.mute": "Mute",
   "live.unmute": "Unmute",
   "live.camera": "Camera",
@@ -5180,5 +5183,8 @@
   "live.echo_likely": "Echo likely",
   "live.echo_detected": "Echo detected",
   "live.echo_likely_tip": "Speakers may echo into the mic; headphones recommended",
-  "live.echo_detected_tip": "Speaker audio is reaching the microphone; echo guard is on"
+  "live.echo_detected_tip": "Speaker audio is reaching the microphone; echo guard is on",
+  "live.avatar_group": "Live avatar",
+  "live.avatar_orb": "Orb",
+  "live.avatar_117": "117-chan"
 }

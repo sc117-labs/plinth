@@ -1,3 +1,7 @@
 Plinth, Copyright 2026 SC117
 
 Licensed under the Apache License, Version 2.0. See LICENSE.
+
+Character artwork: the pixel character 117 (117-sprite.png and 117-sprite.json under
+crates/plinth-desktop/ui/assets/pixel-avatar/) belongs to SC117 and is for use in Plinth only.
+It is not covered by the Apache License, Version 2.0.

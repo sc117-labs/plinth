@@ -4776,6 +4776,9 @@
   "live.model_line": "MiniCPM-o 5.5 · 全部在本机",
   "live.open_log": "记录",
   "live.open_settings": "设置",
+  "live.personalize": "个性化",
+  "live.personalize_title": "个性化",
+  "live.appearance_title": "形象",
   "live.log_title": "对话记录",
   "live.settings_title": "实时对话设置",
   "live.orb_idle": "点一下开始对话",
@@ -4787,9 +4790,9 @@
   "live.status_tool": "正在{name}…",
   "live.status_muted": "麦克风已静音",
   "live.hint_talk": "直接说话就行，随时开口打断",
-  "live.hint_interrupt": "开口或点圆球可以打断",
+  "live.hint_interrupt": "开口或点一下可以打断",
   "live.hint_muted": "点下方麦克风按钮取消静音",
-  "live.hint_silent": "还没听到你的声音；说句话试试；圆球不动就检查麦克风是否静音，或在设置里换一个；当前：{name}",
+  "live.hint_silent": "还没听到你的声音；说句话试试；没有动静就检查麦克风是否静音，或点下方“音频”换一个；当前：{name}",
   "live.mute": "静音",
   "live.unmute": "取消静音",
   "live.camera": "摄像头",
@@ -5180,5 +5183,8 @@
   "live.echo_likely": "可能回声",
   "live.echo_detected": "检测到回声",
   "live.echo_likely_tip": "外放时麦克风可能回声，建议戴耳机",
-  "live.echo_detected_tip": "扬声器声音进入了麦克风；回声防护已开启"
+  "live.echo_detected_tip": "扬声器声音进入了麦克风；回声防护已开启",
+  "live.avatar_group": "Live 形象",
+  "live.avatar_orb": "光球",
+  "live.avatar_117": "117酱"
 }
