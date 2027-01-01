@@ -333,14 +333,15 @@ for (const { lang, theme } of L) {
   for (const [sizeName, size] of [['wide', [1280, 900]], ['narrow', [720, 900]], ['short', [1280, 400]]]) {
     const u = await open(lang, theme, size, { status: 'ready' });
     if (sizeName === 'wide') {
-      // the rail badge and the requirements line must be visible at rest
+      // the rail badge is visible at rest; static hardware requirements are not text on the page
       const facts = await u.page.evaluate(() => ({
         badge: document.querySelector('.rail-item[data-nav="live"] .rail-beta')?.textContent?.trim() || '',
         req: document.querySelector('.live-req-line')?.textContent?.trim() || '',
         title: document.querySelector('.live-title')?.innerText || '',
       }));
       assert.ok(facts.badge, 'Live rail entry has a beta badge');
-      assert.ok(/Windows x64.*(NVIDIA|Vulkan).*(VRAM|显存).*(RAM|内存)/.test(facts.req), 'requirements line names OS, GPU, VRAM and RAM');
+      assert.equal(facts.req, '', 'no requirements line on the Live page');
+      assert.doesNotMatch(facts.title, /Windows x64|NVIDIA|Vulkan|VRAM|显存|内存/, 'no static hardware requirements under the title');
       console.log('idle facts', lang, JSON.stringify(facts));
     }
     await shot(u, `01-idle-${sizeName}-${lang}-${theme}`);
@@ -355,6 +356,7 @@ for (const { lang, theme } of L) {
   await shot(u, '02-missing-en-light');
   await u.page.click('[data-action="live-open-settings"]');
   await u.page.waitForTimeout(250);
+  assert.equal(await u.page.locator('#live-tier-hint').count(), 0, 'model row has no static VRAM/RAM hints');
   await shot(u, '03-settings-en-light');
   await u.page.click('[data-action="live-advanced"]');
   await u.page.waitForTimeout(200);
