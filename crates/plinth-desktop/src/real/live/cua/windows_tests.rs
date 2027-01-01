@@ -199,8 +199,15 @@ fn real_window_uia_observe_click_type_password_confirm_cancel_and_gates() {
     // Esc cancels active task/card; late confirm does not dispatch.
     let post = ok.observation.as_deref().expect("post refresh observation");
     let pay_ref = find_ref(post, "Button", "Pay now");
-    let out = mgr.click(&pay_ref, 18);
-    assert_eq!(out.status, "awaiting_confirmation");
+    let mut out = mgr.click(&pay_ref, 18);
+    if out.status != "awaiting_confirmation" {
+        // One UI settle retry if the freshly painted WinForms button was not yet in the tree.
+        std::thread::sleep(Duration::from_millis(150));
+        let turn = mgr.observe(18).unwrap();
+        let pay_ref = find_ref(&turn.rendered, "Button", "Pay now");
+        out = mgr.click(&pay_ref, 18);
+    }
+    assert_eq!(out.status, "awaiting_confirmation", "{out:?}");
     let card_id = out.card_id.clone().unwrap();
     mgr.on_input_sample(InputState { idle_ms: 5000, esc_down: true }, 19);
     assert!(mgr.active_task().is_none());

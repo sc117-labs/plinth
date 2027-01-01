@@ -17,6 +17,7 @@ import { createMicProbe } from '../live/audio.js';
 import { infoButton, toggleInfo, watchInfos } from '../live/info.js';
 import { voiceSectionHtml, voiceReady } from '../live/voices.js';
 import * as prompts from '../prompts.js';
+import { cuaPanelHtml, cuaPickerHtml, cuaConfirmCard, cuaSupported } from '../live/cua.js';
 import { S, refresh as refreshStore, invalidateInstancesScope } from '../store.js';
 
 const { call } = session;
@@ -46,6 +47,9 @@ function toolName(name) {
     case 'agent_permission': return t('live.tool_name_agent_permission');
     case 'web_search': return t('live.tool_name_web_search');
     case 'work_task': return t('live.tool_name_work_task');
+    case 'cua_observe': return t('live.tool_name_cua_observe');
+    case 'cua_click': return t('live.tool_name_cua_click');
+    case 'cua_type': return t('live.tool_name_cua_type');
     default: return name || '';
   }
 }
@@ -114,6 +118,10 @@ function settingsSheet(status) {
   return sheet('dlg-live-settings', 'live.settings_title', settingsBody(status, call.modelDl, call.componentDl, call.voiceDl));
 }
 
+function cuaSheet() {
+  return sheet('dlg-live-cua', 'live.cua_pick_title', '<div id="live-cua-windows" class="live-cua-windows"></div>');
+}
+
 function logSheet() {
   return sheet('dlg-live-log', 'live.log_title', `
     <section class="live-sheet-section" id="live-convs-card" aria-labelledby="live-convs-t">
@@ -160,6 +168,7 @@ function drawShell(root, status) {
             <p class="live-stage-sub" id="live-stage-sub"></p>
             <div id="live-setup-pi" class="live-setup-pi"></div>
             <div class="live-resume" id="live-resume"></div>
+            <div id="live-cua" class="live-cua" hidden></div>
           </div>
           <div class="live-caption" id="live-subtitle" role="region" aria-live="polite" aria-label="${ta('live.subtitles')}"></div>
           <ul class="live-tool-strip" id="live-tool-strip"></ul>
@@ -190,7 +199,8 @@ function drawShell(root, status) {
       </footer>
     </div>
     ${logSheet()}
-    ${settingsSheet(status)}`;
+    ${settingsSheet(status)}
+    ${cuaSheet()}`;
 }
 
 function errorText(state) {
@@ -660,10 +670,15 @@ function confirmCardHtml(card) {
       ? t('live.confirm_search_body', { host: card.host, query: card.query || '' })
       : t('live.confirm_search_body_local', { query: card.query || '' });
     okLabel = t('live.confirm_search_ok');
+  } else if (kind === 'cua_action') {
+    const c = cuaConfirmCard(card);
+    title = c.title;
+    body = c.body;
+    okLabel = c.okLabel;
   }
   const typing = !!call.typing;
   const hintKey = typing ? 'live.confirm_type_or_click' : 'live.confirm_speak_or_click';
-  return `<article class="card live-confirm-card" data-confirm-id="${esc(id)}" tabindex="-1">
+  return `<article class="card live-confirm-card" data-kind="${esc(kind || '')}" data-confirm-id="${esc(id)}" tabindex="-1">
     <header>
       <span class="badge sand plain">${esc(t('live.confirm_needed'))}</span>
       <h2 class="t-card-title">${esc(title)}</h2>${info.length ? infoButton(info, 'live.info', id) : ''}
@@ -810,8 +825,12 @@ function refreshDynamic(root) {
         const dlg = $(id, root);
         if (dlg?.open) closeDlg(dlg);
       }
-      // Typing in a task is not interrupted by the next card.
-      if (!document.activeElement?.matches?.('.live-agent-task')) (agentCard || confirms.querySelector('.live-confirm-card'))?.focus({ preventScroll: true });
+      // Typing in a task is not interrupted by the next card. A CUA action card defaults to deny: focus Decline.
+      if (!document.activeElement?.matches?.('.live-agent-task')) {
+        const cuaCard = confirms.querySelector('.live-confirm-card[data-kind="cua_action"]');
+        if (fresh && cuaCard) cuaCard.querySelector('[data-action="live-confirm-decline"]')?.focus({ preventScroll: true });
+        else (agentCard || confirms.querySelector('.live-confirm-card'))?.focus({ preventScroll: true });
+      }
     }
   }
   const run = session.visibleRun();
@@ -1029,6 +1048,22 @@ function focusMain(root) {
   target?.focus();
 }
 
+function refreshCua(root) {
+  if (!root || !view) return;
+  const box = $('#live-cua', root);
+  if (box) {
+    if (!session.cuaSupportedInfo()) {
+      if (!box.hidden) { box.hidden = true; setHtml(box, ''); }
+    } else {
+      box.hidden = false;
+      const action = root.contains(document.activeElement) ? document.activeElement.closest('#live-cua [data-action]')?.dataset.action : null;
+      if (setHtml(box, cuaPanelHtml(session.cuaState())) && action) box.querySelector(`[data-action="${action}"]`)?.focus({ preventScroll: true });
+    }
+  }
+  const picker = $('#live-cua-windows', root);
+  if (picker) setHtml(picker, cuaPickerHtml(view.cuaWindows, view.cuaPickHwnd, view.cuaPickError));
+}
+
 function refresh(root) {
   const focused = root?.contains(document.activeElement) ? document.activeElement : null;
   refreshControls(root);
@@ -1045,7 +1080,7 @@ function refresh(root) {
     if (!inCall) void ensureAudioProbe();
     tickAudioLevel();
   }
-  paintOrb(root);
+  refreshCua(root);  paintOrb(root);
   ensureLoop();
   if (focused && (!focused.isConnected || !focused.getClientRects().length)) {
     const open = root?.querySelector('dialog[open]');
@@ -1352,6 +1387,35 @@ async function agentAction(run) {
   try { await run(); } catch (e) { toast(e?.message || String(e), 'error'); }
 }
 
+async function cuaAction(run) {
+  try { await run(); } catch (e) {
+    const coded = parseCoded(e);
+    toast(t('live.cua_failed', { detail: coded ? msgText(coded) : (e?.message || String(e)) }), 'error');
+  }
+}
+
+async function loadCuaWindows() {
+  const mine = view;
+  if (!mine) return;
+  mine.cuaWindows = null;
+  mine.cuaPickError = null;
+  refresh(el());
+  try {
+    const list = await session.cuaWindows();
+    if (view !== mine) return;
+    mine.cuaWindows = list;
+    if (mine.cuaPickHwnd && !list.some((w) => Number(w.hwnd) === Number(mine.cuaPickHwnd))) mine.cuaPickHwnd = null;
+  } catch (e) {
+    if (view !== mine) return;
+    mine.cuaWindows = [];
+    mine.cuaPickError = parseCoded(e) || String(e?.message || e);
+  }
+  refresh(el());
+  const root = el();
+  const target = mine.cuaPickHwnd ? root?.querySelector('.live-cua-window[aria-pressed="true"]') : null;
+  (target || root?.querySelector('.live-cua-window') || root?.querySelector('#live-cua-use'))?.focus?.();
+}
+
 /** Insufficient disk space: pick another library folder, switch to it and retry the setup. */
 async function chooseSetupFolder() {
   const folder = await api.pickFolder().catch((e) => { toast(e?.message || String(e), 'error'); return null; });
@@ -1495,6 +1559,41 @@ const ACTIONS = {
   'live-component-cancel': (b) => { void agentAction(() => session.cancelComponentDownload(b.dataset.id)); },
   'live-pick-engine': () => { void pickPath('engine'); },
   'live-pick-model': () => { void pickPath('model'); },
+  'live-cua-toggle': () => { const cur = session.cuaState(); void cuaAction(() => session.setCuaEnabled(!(cur?.enabled))); },
+  'live-cua-choose': () => {
+    if (!view) return;
+    const dlg = $('#dlg-live-cua', el());
+    view.cuaPickHwnd = session.cuaState()?.target?.hwnd ?? null;
+    view.cuaWindows = null;
+    view.cuaPickError = null;
+    refresh(el());
+    if (dlg) openDlg(dlg);
+    void loadCuaWindows();
+  },
+  'live-cua-pick-window': (b) => {
+    if (!view) return;
+    view.cuaPickHwnd = Number(b.dataset.hwnd);
+    refresh(el());
+    $('#live-cua-use', el())?.focus();
+  },
+  'live-cua-use-window': () => {
+    const hwnd = view?.cuaPickHwnd;
+    if (!hwnd) return;
+    const root = el();
+    const dlg = $('#dlg-live-cua', root);
+    if (dlg) closeDlg(dlg);
+    void cuaAction(async () => {
+      await session.setCuaTarget(hwnd);
+      if (view) view.cuaPickHwnd = null;
+      refresh(el());
+    });
+  },
+  'live-cua-cancel': () => {
+    const dlg = $('#dlg-live-cua', el());
+    if (dlg) closeDlg(dlg);
+    if (view) { view.cuaPickHwnd = null; refresh(el()); }
+  },
+  'live-cua-stop': () => { void cuaAction(() => session.stopCua()); },
   'live-confirm-yes': (b) => { void confirmCard(b.dataset.id, true, false); },
   'live-confirm-offline': (b) => { void confirmCard(b.dataset.id, true, true); },
   'live-confirm-decline': (b) => { void confirmCard(b.dataset.id, false, false); },
@@ -1691,8 +1790,7 @@ export async function render() {
     call.state.status = 'error';
     call.state.error = { detail: listenError };
   }
-  view = { paramsDirty: false, paramsEdited: new Set(), lvl: 0, raf: 0, lastVoiceAt: -Infinity, off: null, history: null, historyState: 'loading', historyError: null, openConv: null, convEntries: null, convEntriesError: null, rawOpen: new Set(), audioOpen: false, audioTimer: 0, audioProbe: null, audioProbeDevice: null, audioProbeSig: '', audioProbePendingSig: null, audioProbeFailedSig: '', audioProbeGen: 0, audioLive: false };
-  session.restoreFromStatus(status);
+  view = { paramsDirty: false, paramsEdited: new Set(), lvl: 0, raf: 0, lastVoiceAt: -Infinity, off: null, history: null, historyState: 'loading', historyError: null, openConv: null, convEntries: null, convEntriesError: null, rawOpen: new Set(), audioOpen: false, audioTimer: 0, audioProbe: null, audioProbeDevice: null, audioProbeSig: '', audioProbePendingSig: null, audioProbeFailedSig: '', audioProbeGen: 0, audioLive: false, cuaWindows: null, cuaPickHwnd: null, cuaPickError: null };  session.restoreFromStatus(status);
   drawShell(root, status);
   const offInfos = watchInfos(root);
   const onDocClick = (e) => {

@@ -1472,3 +1472,86 @@ test('one-click setup: one primary button, one size line, one progress view, can
     if (!hadDocument) delete globalThis.document; else globalThis.document = oldDocument;
   }
 });
+
+test('Pilot command mode: compact controls, window picker, deny-default card and action record in both languages', async () => {
+  const hadWindow = Object.prototype.hasOwnProperty.call(globalThis, 'window');
+  const hadDocument = Object.prototype.hasOwnProperty.call(globalThis, 'document');
+  const oldWindow = globalThis.window;
+  const oldDocument = globalThis.document;
+  globalThis.window = globalThis.window || {};
+  globalThis.document = globalThis.document || { documentElement: {}, querySelector: () => null, querySelectorAll: () => [] };
+  try {
+    const i18n = await import(pathToFileURL(path.join(ui, 'js/i18n.js')).href);
+    i18n.setCatalogs({ en, 'zh-CN': zh });
+    i18n.setLanguage('en');
+    const { cuaPanelHtml, cuaPickerHtml, cuaConfirmCard, cuaStateKey } = await import(pathToFileURL(path.join(ui, 'js/live/cua.js')).href);
+
+    const off = cuaPanelHtml({ enabled: false, state: 'off', action_log: [] });
+    assert.match(off, /data-action="live-cua-toggle"/);
+    assert.match(off, /aria-pressed="false"/);
+    assert.doesNotMatch(off, /data-action="live-cua-stop"/);
+    assert.doesNotMatch(off, /<p[^>]*>[^<]{80,}/, 'no standing explanation text');
+
+    const running = cuaPanelHtml({
+      enabled: true, state: 'running', target: { hwnd: 10, title: 'Pilot bench.' }, task: { id: 1 }, paused: false,
+      action_log: [
+        { action: 'click', target_name: 'Refresh', status: 'ok' },
+        { action: 'type', target_name: 'Name', reason: 'overwrite', status: 'pending_confirmation' },
+      ],
+    });
+    assert.match(running, /data-action="live-cua-choose"/);
+    assert.match(running, /data-action="live-cua-stop"/);
+    assert.match(running, /Click Refresh · Done/);
+    assert.match(running, /Type Name · Overwrite · Needs confirm/);
+    assert.match(running, /role="log"/);
+    const paused = cuaPanelHtml({ enabled: true, state: 'paused', paused: true, target: { hwnd: 1, title: 'x' }, action_log: [] });
+    assert.match(paused, /Paused/);
+    assert.match(paused, /disabled/, 'Stop stays visible but disabled when idle');
+    assert.equal(cuaStateKey({ enabled: true, state: 'running', target: { hwnd: 1 } }), 'live.cua_working');
+
+    const picker = cuaPickerHtml([{ hwnd: 10, title: 'Pilot bench.', process: 'fixture.exe' }], 10, null);
+    assert.match(picker, /data-action="live-cua-pick-window"/);
+    assert.match(picker, /aria-pressed="true"/);
+    assert.match(picker, /data-action="live-cua-use-window"/);
+    assert.doesNotMatch(picker, /id="live-cua-use"[^>]*disabled/);
+    assert.match(cuaPickerHtml([], null, null), /No windows/);
+
+    const card = cuaConfirmCard({ action: 'click', reason: 'send', target: 'Send', window: 'Pilot bench.' });
+    assert.equal(card.title, 'Send this?');
+    assert.match(card.body, /Click "Send" in "Pilot bench."/);
+    assert.equal(cuaConfirmCard({ action: 'type', reason: 'overwrite', target: 'Name', window: 'Pilot bench.' }).title, 'Overwrite this?');
+
+    i18n.setLanguage('zh-CN');
+    const zhOff = cuaPanelHtml({ enabled: false, state: 'off', action_log: [] });
+    assert.match(zhOff, /电脑操作/);
+    const zhCard = cuaConfirmCard({ action: 'click', reason: 'delete', target: '删除', window: '测试' });
+    assert.match(zhCard.body, /在「测试」中点击「删除」/);
+    assert.doesNotMatch(JSON.stringify([zhOff, zhCard]), /\u3002/);
+
+    const apiSrc = readFileSync(path.join(ui, 'js/api.js'), 'utf8');
+    for (const cmd of ['live_cua_set_enabled', 'live_cua_windows', 'live_cua_choose_target', 'live_cua_clear_target', 'live_cua_stop']) assert.ok(apiSrc.includes(`'${cmd}'`), cmd);
+    const screen = readFileSync(path.join(ui, 'js/screens/live.js'), 'utf8');
+    const controller = readFileSync(path.join(ui, 'js/live/call.js'), 'utf8');
+    const cuaSrc = readFileSync(path.join(ui, 'js/live/cua.js'), 'utf8');
+    const css = readFileSync(path.join(ui, 'css/live.css'), 'utf8');
+    assert.match(screen, /id="live-cua"/);
+    assert.match(screen, /'live-cua-stop'/);
+    assert.match(cuaSrc, /data-action="live-cua-stop"/);
+    assert.match(cuaSrc, /data-action="live-cua-choose"/);
+    assert.match(screen, /kind === 'cua_action'/);
+    assert.match(screen, /data-kind=/);
+    assert.match(screen, /live-confirm-decline/);
+    assert.match(screen, /live-cua-use-window/);
+    assert.match(controller, /live\.cua\.status/);
+    assert.match(controller, /setCuaEnabled/);
+    assert.match(controller, /setCuaTarget/);
+    assert.match(css, /\.live-cua-panel/);
+    assert.match(css, /\.live-cua-log \{[^}]*overflow-y: auto/);
+    assert.match(css, /\.live-cua-window\[aria-pressed="true"\]/);
+    for (const key of ['live.cua_title', 'live.cua_stop', 'live.cua_log', 'live.cua_confirm_body', 'live.cua_pick_title', 'msg.live_cua_disabled', 'msg.live_cua_password_field']) assert.ok(zh[key] && en[key], key);
+    for (const key of Object.keys(zh).filter((k) => k.startsWith('live.cua_') || k.startsWith('msg.live_cua_'))) assert.doesNotMatch(zh[key], /\u3002/, key);
+  } finally {
+    if (!hadWindow) delete globalThis.window; else globalThis.window = oldWindow;
+    if (!hadDocument) delete globalThis.document; else globalThis.document = oldDocument;
+  }
+});
