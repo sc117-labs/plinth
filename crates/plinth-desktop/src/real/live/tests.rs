@@ -1573,7 +1573,7 @@ fn voice_files_are_verified_by_size_and_sha_and_overlay_swaps_only_the_cache() {
         std::fs::write(&p, if *rel == "token2wav-gguf/prompt_cache.gguf" { b"original".as_slice() } else { b"companion".as_slice() }).unwrap();
     }
     let voice_cache = dir.join("prompt_cache.gguf");
-    let overlay = voices::prepare_overlay(&model_dir.join(FIT_MODEL_FILE), "test_voice", &voice_cache).unwrap();
+    let overlay = voices::prepare_overlay(&model_dir.join(FIT_MODEL_FILE), "test_voice", &voice_cache, 7).unwrap();
     assert!(overlay.model_path.is_file());
     assert_eq!(overlay.model_path.file_name().unwrap(), FIT_MODEL_FILE);
     assert_eq!(std::fs::read(overlay.root.join("token2wav-gguf/prompt_cache.gguf")).unwrap(), b"good");
@@ -1582,10 +1582,17 @@ fn voice_files_are_verified_by_size_and_sha_and_overlay_swaps_only_the_cache() {
     assert_eq!(std::fs::read(model_dir.join("token2wav-gguf/prompt_cache.gguf")).unwrap(), b"original", "the user's model folder is untouched");
     assert!(overlay.root.starts_with(root.path()), "the overlay is beside the model folder for same-volume hard links");
     let overlay_root = overlay.root.clone();
-    drop(overlay);
-    assert!(overlay_root.exists(), "dropping the handle does not delete it; the engine owns cleanup");
+    assert!(overlay_root.to_string_lossy().contains("-g7"), "the generation is part of the overlay path: {}", overlay_root.display());
+    // Two starts of the same model and voice have distinct overlays; stale cleanup of the old one
+    // leaves the newer start's model and companions in place.
+    let newer = voices::prepare_overlay(&model_dir.join(FIT_MODEL_FILE), "test_voice", &voice_cache, 8).unwrap();
+    assert_ne!(newer.root, overlay_root);
     voices::remove_overlay(&overlay_root);
     assert!(!overlay_root.exists());
+    assert!(newer.model_path.is_file(), "removing the stale overlay keeps the newer one");
+    assert!(newer.root.join("token2wav-gguf/prompt_cache.gguf").is_file());
+    voices::remove_overlay(&newer.root);
+    assert!(!newer.root.exists());
     assert!(std::fs::read(model_dir.join("token2wav-gguf/prompt_cache.gguf")).is_ok());
 }
 

@@ -230,12 +230,14 @@ pub fn remove_overlay(root: &Path) {
     }
 }
 
-pub fn prepare_overlay(model: &Path, voice_id: &str, voice_cache: &Path) -> Result<VoiceOverlay, String> {
+pub fn prepare_overlay(model: &Path, voice_id: &str, voice_cache: &Path, generation: u64) -> Result<VoiceOverlay, String> {
     let model_dir = if model.is_file() { model.parent().unwrap_or(Path::new(".")) } else { model };
     let model_name = model.file_name().ok_or_else(|| format!("model path has no file name: {}", model.display()))?;
     let stem: String = model_name.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
     let parent = model_dir.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(model_dir);
-    let root = parent.join(".plinth-live-voice-roots").join(format!("{stem}-{voice_id}"));
+    // The generation keeps two starts of the same model and voice apart so a stale start's cleanup
+    // can never delete the overlay a newer start is using.
+    let root = parent.join(".plinth-live-voice-roots").join(format!("{stem}-{voice_id}-g{generation}"));
     if root.exists() {
         std::fs::remove_dir_all(&root).map_err(|e| format!("cannot clear old voice folder {}: {e}", root.display()))?;
     }

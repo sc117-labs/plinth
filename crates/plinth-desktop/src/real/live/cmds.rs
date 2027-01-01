@@ -508,7 +508,13 @@ pub async fn live_voice_download(handle: AppHandle, app: A<'_>, req: VoiceReq) -
     };
     let root = app.library_root().await;
     let dir = super::voices::voice_dir(&root, preset.id);
-    if super::voices::files_present(&dir, preset) {
+    // A present file is only skipped after a full size + SHA-256 check: a same-size corrupt cache
+    // must still go through the downloader, which replaces it with verified bytes.
+    let dir_check = dir.clone();
+    let check = tokio::task::spawn_blocking(move || super::voices::check_voice_dir(&dir_check, preset))
+        .await
+        .map_err(|e| e.to_string())?;
+    if check == super::voices::VoiceCheck::Ready {
         super::voices::remember_selected_voice(&app, preset.id);
         return Ok(json!({ "status": "present", "voice": preset.id }));
     }

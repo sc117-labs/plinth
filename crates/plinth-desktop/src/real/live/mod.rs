@@ -808,7 +808,7 @@ pub async fn start_with_options(
     let voice_overlay = match voice_preset {
         Some(p) => {
             let cache = voices::voice_dir(&root, p.id).join(voices::VOICE_PROMPT_CACHE);
-            match voices::prepare_overlay(&model_path, p.id, &cache) {
+            match voices::prepare_overlay(&model_path, p.id, &cache, gen) {
                 Ok(ov) => Some(ov),
                 Err(e) => {
                     let _ = std::fs::remove_dir_all(&temp_dir);
