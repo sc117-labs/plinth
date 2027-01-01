@@ -35,16 +35,22 @@ export function infoButton(points, label = 'live.info', key = '') {
 function placeInfoCard(card, btn) {
   if (!card || !btn || card.hidden) return;
   card.style.maxHeight = '';
+  card.style.maxWidth = '';
+  card.style.insetInlineEnd = '';
   delete card.dataset.placement;
   const btnRect = btn.getBoundingClientRect();
   let top = 4;
   let bottom = innerHeight - 4;
+  let left = 4;
+  let right = innerWidth - 4;
   for (let p = card.parentElement; p && p !== document.body; p = p.parentElement) {
     const s = getComputedStyle(p);
     if (/(auto|scroll|hidden|clip)/.test(`${s.overflowY} ${s.overflowX}`)) {
       const r = p.getBoundingClientRect();
       top = Math.max(top, r.top + 4);
       bottom = Math.min(bottom, r.bottom - 4);
+      left = Math.max(left, r.left + 4);
+      right = Math.min(right, r.right - 4);
       if (p.matches?.('dialog.live-sheet')) {
         const head = p.querySelector('.live-sheet-head')?.getBoundingClientRect();
         if (head) top = Math.max(top, head.bottom + 4);
@@ -62,6 +68,12 @@ function placeInfoCard(card, btn) {
   const avail = Math.max(0, Math.min(cap, up ? above : below));
   card.dataset.placement = up ? 'up' : 'down';
   card.style.maxHeight = `${Math.floor(avail)}px`;
+  // A narrow scroll column (the split card stage with the 117 avatar) may be slimmer than the
+  // card's CSS max-width: cap it to the column and nudge it horizontally so it stays inside.
+  if (right - left > 0 && card.getBoundingClientRect().width > right - left) card.style.maxWidth = `${Math.max(0, Math.floor(right - left))}px`;
+  const box = card.getBoundingClientRect();
+  const shift = box.left < left ? left - box.left : box.right > right ? right - box.right : 0;
+  if (shift) card.style.insetInlineEnd = `${-shift}px`;
 }
 
 /** Opens or closes the card of this button; every other card closes. */

@@ -116,12 +116,18 @@ test('prompt picker markup, default/custom selection and the small editor dialog
   assert.equal(sel().value, 'pirate', 'the selected custom prompt is shown');
   assert.ok(sel().querySelectorAll('option').some((o) => o.getAttribute('selected') !== null && o.value === 'pirate'));
 
-  // Live uses the same picker in its side panel (not the orb stage).
+  // Live's picker now lives in the Personalize sheet; Live settings no longer carries it.
   const liveSettings = readFileSync(path.join(desktop, 'ui/js/live/settings.js'), 'utf8');
-  assert.ok(liveSettings.includes("promptPickerHtml('live')"));
-  const settingsBody = liveSettings.slice(liveSettings.indexOf('export function settingsBody'));
-  assert.ok(settingsBody.includes('live-prompt-section') && settingsBody.indexOf('live-voice') < settingsBody.indexOf('live-prompt-section'));
-  assert.ok(css.includes('.prompt-frame') && /\.prompt-frame \{[^}]*border:/.test(css));
+  const livePersonalize = readFileSync(path.join(desktop, 'ui/js/live/personalize.js'), 'utf8');
+  assert.ok(!liveSettings.includes('promptPickerHtml') && !liveSettings.includes('live-prompt-section'), 'the Live settings sheet has no prompt picker');
+  assert.ok(liveSettings.includes('export function settingsBody') && !liveSettings.slice(liveSettings.indexOf('export function settingsBody')).includes('live-avatar-setting'));
+  assert.ok(livePersonalize.includes("promptPickerHtml('live')"), 'the Live prompt picker sits in Personalize');
+  assert.ok(livePersonalize.includes('id="live-prompt-section"'));
+  assert.ok(livePersonalize.indexOf('live-appearance-section') < livePersonalize.indexOf('live-prompt-section'), 'appearance comes before the prompt picker');
+  assert.ok(css.includes('.prompt-frame') && /.prompt-frame {[^}]*border:/.test(css));
+  // The pencil has a visible surface at rest and the select matches the 36px controls beside it (Edge geometry).
+  assert.match(css, /\.prompt-edit \{[^}]*background: var\(--color-chip\)/);
+  assert.match(css, /\.prompt-select \{[^}]*height: var\(--layout-control-h-sm\)[^}]*align-self: center/);
 
   // Selecting another option saves the mode's selection; __new__ opens the blank editor without changing it.
   sel().value = 'plinth:pi';
@@ -356,7 +362,7 @@ test('the prompt strings exist in both languages and the Chinese over-limit line
     'chats.prompt', 'chats.prompt_default', 'chats.prompt_new_option', 'chats.prompt_edit', 'chats.prompt_new_title',
     'chats.prompt_default_title', 'chats.prompt_name', 'chats.prompt_name_placeholder', 'chats.prompt_text',
     'chats.prompt_text_placeholder', 'chats.prompt_too_long', 'chats.prompt_copy_default', 'chats.prompt_copy_name',
-    'live.prompt_title', 'msg.chat_prompt_too_long.what', 'msg.chat_prompt_too_long.why',
+    'live.prompt_title', 'live.personalize', 'live.personalize_title', 'live.appearance_title', 'msg.chat_prompt_too_long.what', 'msg.chat_prompt_too_long.why',
     'msg.chat_prompt_invalid.what', 'msg.chat_prompt_invalid.why', 'msg.chat_prompt_builtin.what', 'msg.chat_prompt_builtin.why',
   ]) {
     assert.ok(en[key] && zh[key], `both languages have ${key}`);

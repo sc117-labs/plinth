@@ -10,7 +10,7 @@
 .live-title { display: flex; align-items: center; gap: var(--space-4) var(--space-12); flex-wrap: wrap; min-width: 0; }
 .live-name { margin: 0; font: var(--type-section-head); color: var(--color-on-slab); }
 .live-model-line { margin: 0; flex-basis: 100%; font: var(--type-meta); color: var(--color-on-slab-meta); }
-.live-top-actions { display: flex; gap: var(--space-8); }
+.live-top-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--space-8); }
 .live-top-btn { display: inline-flex; align-items: center; gap: var(--space-8); min-height: var(--layout-control-h-sm); padding: 0 var(--space-14); border-radius: var(--radius-full); border: var(--layout-hairline) solid var(--color-on-slab-hair); background: transparent; color: var(--color-on-slab); font: var(--type-meta); cursor: pointer; }
 .live-top-btn:hover { background: var(--color-on-slab-hover); }
 .live-live-badge { display: inline-flex; align-items: center; gap: var(--space-8); padding: var(--space-4) var(--space-10); border-radius: var(--radius-full); background: var(--color-badge-sand); color: var(--color-badge-ink); font: var(--type-badge); letter-spacing: var(--type-badge-ls); }
@@ -300,7 +300,7 @@ dialog.live-sheet { margin: 0 0 0 auto; height: 100vh; max-height: 100vh; width:
   .live-dock-btn { min-width: 3rem; }
   .live-orb { width: 8rem; margin-block: var(--space-12); }
   .live-dock-icon { width: 48px; height: 48px; }
-  .live-top-actions .live-top-btn span { display: none; }
+  .live-top-actions { justify-content: flex-end; }
   .live-param-row { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-height: 700px) {
@@ -484,4 +484,76 @@ dialog.live-sheet { margin: 0 0 0 auto; height: 100vh; max-height: 100vh; width:
   .live-orb-ripple { animation: none !important; opacity: 0.35; scale: 1; }
   .live-orb-ripple.r2, .live-orb-ripple.r3 { display: none; }
   .live-orb-progress-fill { transition: none !important; }
+}
+
+/* Personalize sheet: appearance previews and the Live prompt picker. No explanation text. */
+.live-avatar-setting { display: block; }
+.live-avatar-choice { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-10); }
+.live-avatar-option { display: grid; justify-items: center; align-content: center; gap: var(--space-8); min-width: 0; min-height: var(--layout-control-h); padding: var(--space-10); border: var(--layout-hairline) solid var(--color-hairline); border-radius: var(--radius-day-box); background: var(--color-pebble); color: var(--color-text); font: var(--type-meta); cursor: pointer; }
+.live-avatar-option:hover { border-color: var(--color-ink); }
+.live-avatar-option[aria-pressed="true"] { border-color: var(--color-ink); background: var(--color-chip); color: var(--color-ink); box-shadow: inset 0 0 0 var(--layout-hairline) var(--color-ink); }
+.live-avatar-option:focus-visible { outline: var(--layout-focus-w) solid var(--color-ink); outline-offset: var(--layout-focus-offset); }
+.live-avatar-option-label { font: var(--type-item-title); color: inherit; }
+.live-avatar-preview { display: grid; place-items: center; width: 72px; height: 88px; pointer-events: none; }
+.live-avatar-preview-orb { position: relative; width: 64px; height: 64px; border-radius: var(--radius-full); }
+.live-avatar-preview-orb-core { position: absolute; inset: 14%; border-radius: var(--radius-full); background: radial-gradient(circle at 34% 28%, var(--color-on-slab) 0%, var(--color-badge-sand) 42%, var(--color-slab-low) 100%); }
+.live-avatar-preview-orb-ring { position: absolute; inset: 0; border-radius: var(--radius-full); border: var(--layout-hairline) solid var(--color-hairline); }
+.live-avatar-preview-canvas { display: block; image-rendering: pixelated; width: 72px; height: 88px; }
+.live-avatar-option[aria-pressed="true"] .live-avatar-preview-orb-ring { border-color: var(--color-badge-sand); }
+
+/* Pixel avatar swap: the same orb module box, with the sheet's frames drawn as crisp whole-pixel canvas. */
+.live-avatar-wrap { position: absolute; inset: 0; display: none; place-items: center; pointer-events: none; background: transparent; }
+.live-room[data-avatar="chan"] .live-avatar-wrap { display: grid; }
+.live-avatar-canvas { image-rendering: pixelated; display: block; }
+.live-room[data-avatar="chan"] :is(.live-orb-core, .live-orb-progress, .live-orb-ripple) { display: none; }
+/* The orb's own rings follow the same --lvl, state theme colours and motion; circular and concentric
+   behind the sprite without a background, so the page shows through and the pixels are untouched. The
+   4px/20px module padding keeps the loudest 1.72x ring inside the box. */
+.live-room[data-avatar="chan"] .live-orb-ring { display: block; inset: auto; left: 50%; top: 50%; width: calc(9rem * 0.72); height: calc(9rem * 0.72); translate: -50% -50%; background: transparent; box-shadow: none; transform: scale(calc(1.16 + var(--lvl) * 0.4)); transition: transform 120ms linear, border-color var(--t-select); }
+.live-room[data-avatar="chan"] .live-orb-ring.outer { transform: scale(calc(1.3 + var(--lvl) * 0.42)); opacity: 0.55; transition-duration: 180ms; }
+.live-room[data-avatar="chan"][data-orb="error"] .live-orb-ring { border-color: var(--color-badge-rose); }
+.live-room[data-avatar="chan"] .live-orb { display: block; width: 9rem; margin-block: 0; aspect-ratio: 72 / 88; border-radius: var(--radius-day-box); background: transparent; transition: none; }
+.live-room[data-avatar="chan"] .live-orb:active:not(:disabled) { transform: none; }
+.live-room[data-avatar="chan"] .live-orb-module { padding: 4px 20px; }
+.live-orb.is-dragging { cursor: grabbing; z-index: 3; }
+
+/* Short window with 117-chan: keep the 2x sprite and its status readable side by side. */
+@media (max-height: 500px) {
+  .live-room[data-avatar="chan"] { gap: var(--space-4); padding-block: var(--space-4); }
+  .live-room[data-avatar="chan"] .live-type { display: none; }
+  .live-room[data-avatar="chan"] .live-preview { display: none; }
+  .live-room[data-avatar="chan"] .live-stage-main { display: grid; grid-template-columns: auto minmax(0, 1fr); grid-template-areas: "orb info"; align-items: center; justify-items: center; column-gap: var(--space-8); row-gap: var(--space-4); width: 100%; margin-block: auto; }
+  .live-room[data-avatar="chan"] .live-orb-module { grid-area: orb; }
+  .live-room[data-avatar="chan"] .live-info-stack { grid-area: info; width: 100%; max-width: none; min-height: 0; justify-items: center; align-content: center; }
+  .live-room[data-avatar="chan"] .live-caption { grid-column: 1 / -1; width: 100%; }
+  .live-room[data-avatar="chan"] .live-tool-strip { grid-column: 1 / -1; }
+}
+
+/* While a task card shares the stage, keep the avatar readable and the status in view. */
+@media (min-height: 701px) {
+  .live-room:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task)) .live-center { flex: 0 0 auto; overflow: visible; visibility: visible; padding-block: 0; }
+  .live-room:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task)) .live-overlay { flex: 1 1 0; min-height: 0; overflow-y: auto; align-content: start; }
+  .live-room[data-avatar="chan"]:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task)) .live-stage-main { flex-direction: row; align-items: center; justify-content: center; gap: var(--space-8); width: auto; margin: 0; }
+  .live-room[data-avatar="chan"]:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task)) .live-info-stack { width: auto; max-width: 15rem; min-height: 0; align-content: center; justify-items: center; }
+}
+@media (max-height: 700px) {
+  /* The side-by-side card layout is only for the 117 sprite; the orb keeps the existing short-window card flow. */
+  .live-room[data-avatar="chan"]:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task)) { display: grid; grid-template-columns: minmax(0, auto) minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr) auto; column-gap: var(--space-12); row-gap: var(--space-8); }
+  .live-room[data-avatar="chan"]:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task)) .live-top { grid-column: 1 / -1; grid-row: 1; }
+  .live-room[data-avatar="chan"]:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task)) .live-center { grid-column: 1; grid-row: 2; display: flex; flex: none; overflow: visible; visibility: visible; align-self: center; padding: 0; min-height: 0; }
+  .live-room[data-avatar="chan"]:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task)) .live-overlay { grid-column: 2; grid-row: 2; min-height: 0; max-height: 100%; overflow-y: auto; align-content: start; }
+  .live-room[data-avatar="chan"]:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task)) .live-info-stack { width: auto; max-width: 12rem; min-height: 0; align-content: center; justify-items: center; }
+  .live-room[data-avatar="chan"]:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task)) .live-dock { grid-column: 1 / -1; grid-row: 3; }
+  .live-room[data-avatar="chan"]:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task)) .live-stage-main { display: flex; flex-direction: column; align-items: center; gap: var(--space-4); width: auto; margin: 0; }
+}
+@media (max-height: 500px) {
+  .live-room:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task)) .live-top { display: none; }
+  .live-room:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task, .live-agent-card)) .live-type { display: none; }
+  .live-room:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task)) { column-gap: var(--space-8); row-gap: var(--space-4); padding-block: var(--space-4); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .live-orb-ring, .live-orb-ring.outer { transition: none !important; }
+  .live-room[data-avatar="chan"] .live-orb-ring { animation: none !important; transition: none; transform: scale(1.16); opacity: calc(0.35 + var(--lvl) * 0.65); }
+  .live-room[data-avatar="chan"] .live-orb-ring.outer { animation: none !important; transition: none; transform: scale(1.32); opacity: 0.55; }
 }
