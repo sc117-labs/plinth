@@ -90,6 +90,8 @@ pub struct WebTask {
     pub started_ms: u64,
     pub steps: u64,
     pub state: String,
+    /// True once the result snapshot has been captured or the task has finished: no more lines are accepted.
+    closed: bool,
     pub notes: Vec<String>,
     pub keep: Arc<AtomicBool>,
     pub cancel: Arc<AtomicBool>,
@@ -134,6 +136,7 @@ fn start_task(app: &Arc<App>, handle: &AppHandle, call_id: &str, query: &str, ho
         started_ms: now_ms(),
         steps: 1,
         state: "running".into(),
+        closed: false,
         notes: Vec::new(),
         keep: Arc::new(AtomicBool::new(false)),
         cancel: Arc::new(AtomicBool::new(false)),
@@ -151,15 +154,20 @@ fn finish_task(app: &Arc<App>, handle: &AppHandle, id: &str, state: &str) {
     let task = {
         let mut map = app.live.web_tasks.lock().unwrap_or_else(|p| p.into_inner());
         let Some(t) = map.get_mut(id) else { return; };
+        t.closed = true;
         t.state = state.to_string();
         t.clone()
     };
     emit_task(Some(handle), &task);
 }
 
-fn task_notes(app: &Arc<App>, id: &str) -> Vec<String> {
-    let map = app.live.web_tasks.lock().unwrap_or_else(|p| p.into_inner());
-    map.get(id).map(|t| t.notes.clone()).unwrap_or_default()
+/// Atomically closes additions to a running search and captures its final notes under the task-map
+/// lock: a line racing finalization is either part of this snapshot or rejected as no longer running.
+fn close_task_notes(app: &Arc<App>, id: &str) -> Vec<String> {
+    let mut map = app.live.web_tasks.lock().unwrap_or_else(|p| p.into_inner());
+    let Some(t) = map.get_mut(id) else { return Vec::new(); };
+    t.closed = true;
+    t.notes.clone()
 }
 
 /// Adds a line to the running web_search task (by id, else the latest running one). The line is delivered
@@ -168,10 +176,13 @@ pub async fn add_line(app: &Arc<App>, handle: Option<&AppHandle>, task_id: Optio
     let task = {
         let mut map = app.live.web_tasks.lock().unwrap_or_else(|p| p.into_inner());
         let target = match task_id {
-            Some(id) => map.get_mut(id).filter(|t| t.state == "running"),
-            None => map.values_mut().filter(|t| t.state == "running").max_by_key(|t| t.started_ms),
+            Some(id) => map.get_mut(id).filter(|t| t.state == "running" && !t.closed),
+            None => map.values_mut().filter(|t| t.state == "running" && !t.closed).max_by_key(|t| t.started_ms),
         };
         let Some(t) = target else { return Err("no_running_task".into()); };
+        if t.cancel.load(Ordering::SeqCst) {
+            return Err("task_stopping".into());
+        }
         // Every accepted line must reach the search result material; reject overflow instead of dropping an accepted line.
         if t.notes.len() >= 8 {
             return Err("too_many_lines".into());
@@ -489,6 +500,7 @@ pub(super) async fn handle_tool_call(
         let outcome = run_search(app, &query, Some(config), target, &task.keep, &task.cancel).await;
         let kept = task.keep.load(Ordering::SeqCst);
         let alive = target.alive_in(app).await;
+        let notes = close_task_notes(app, &task.id);
         match outcome {
             Outcome::Ok { text, sources } => {
                 if !alive && !kept {
@@ -496,7 +508,6 @@ pub(super) async fn handle_tool_call(
                     finish_task(app, handle, &task.id, "cancelled");
                     return;
                 }
-                let notes = task_notes(app, &task.id);
                 let rec = ok_record(&query, &host, &text, &sources, &notes);
                 record(app, conversation_id, &rec, "ok").await;
                 if alive {
@@ -630,12 +641,12 @@ pub(super) async fn run_confirmed(
     let outcome = run_search(&app, &query, config, &target, &task.keep, &task.cancel).await;
     let kept = task.keep.load(Ordering::SeqCst);
     let alive = target.alive_in(&app).await;
+    let notes = close_task_notes(&app, &task.id);
     if !alive && !kept {
         record_cancelled(&app, conversation_id.as_deref(), &query, &host).await;
         finish_task(&app, &handle, &task.id, "cancelled");
         return;
     }
-    let notes = task_notes(&app, &task.id);
     match outcome {
         Outcome::Ok { text, sources } => {
             let rec = ok_record(&query, &host, &text, &sources, &notes);
