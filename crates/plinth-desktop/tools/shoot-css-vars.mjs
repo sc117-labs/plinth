@@ -1,6 +1,7 @@
-// The two spots an undefined custom property quietly emptied, shot in the real page: the composer's voice status
-// strip (css/chat.css, .chat-voice-row) and the Live web-search sources (css/live.css, .live-source-link and
-// .live-source-title). Run it once against the tree you want shot and once against the tree before the fix:
+// The spots an undefined custom property quietly emptied, shot in the real page: the composer's voice status strip
+// (css/chat.css, .chat-voice-row), the Live web-search sources (css/live.css, .live-source-link and
+// .live-source-title), and the Live setup stage at a short window (css/live.css, .live-stage-main and
+// .live-setup-panel). Run it once against the tree you want shot and once against the tree before the fix:
 //   node tools/shoot-css-vars.mjs <outDir>
 //
 // playwright-core comes from PLINTH_PLAYWRIGHT_FROM (a package.json next to it), as in drive.mjs. Every file is
@@ -53,6 +54,10 @@ const LIVE_STATUS = {
  * The Live page's saved conversations: one whose `web_search` result carries sources, so the real log draws the real
  * source list. `addInitScript` hands the seed a single argument, so all of it travels in that one object.
  */
+const setupSeed = (S) => {
+  window.capAnswers.live_status = S;
+  window.capAnswers.live_agents = { folder: null, agents: [] };
+};
 const sourcesSeed = ({ status, list, get }) => {
   window.capAnswers.live_status = status;
   window.capAnswers.live_agents = { folder: null, agents: [] };
@@ -125,6 +130,26 @@ const sourceType = (page) => page.evaluate(() => {
   return { fontSize: cs.fontSize, fontWeight: cs.fontWeight, lineHeight: cs.lineHeight, fontFamily: cs.fontFamily.split(',')[0] };
 });
 
+/**
+ * What the short-window Live stage really computed: both gaps, and whether the stage still fits the window. The two
+ * rules this spot covers only apply at `max-height: 500px`, so the window has to be shorter than that.
+ */
+const stageGaps = (page) => page.evaluate(() => {
+  const gap = (sel) => {
+    const el = document.querySelector(sel);
+    return el ? getComputedStyle(el).rowGap : null;
+  };
+  const room = document.querySelector('.live-room');
+  return {
+    stage: gap('.live-stage-main'),
+    panel: gap('.live-setup-panel'),
+    mode: document.querySelector('.live-setup-panel')?.dataset.mode ?? null,
+    height: Math.round(document.querySelector('.live-stage-main')?.getBoundingClientRect().height || 0),
+    fits: room ? room.scrollHeight <= room.clientHeight + 1 : null,
+    viewport: [innerWidth, innerHeight],
+  };
+});
+
 /** The strip is drawn twice: once as soon as the phase turns to preparing, then again with the pack's real bytes. */
 async function shootVoiceRow(ui, theme, problems) {
   await ui.page.click('#chat-mic', { timeout: 8000 });
@@ -159,6 +184,19 @@ async function shootSources(ui, theme, problems) {
   await shot(ui.page, ['.live-conv'], `live-sources-${theme}.png`);
 }
 
+/** The setup panel is drawn whenever the engine or the model is missing, which the stub above says both are. */
+async function shootSetup(ui, theme, problems) {
+  await ui.page.waitForSelector('.live-stage-main', { timeout: 8000 });
+  await ui.page.waitForSelector('.live-setup-panel', { timeout: 8000 });
+  await ui.theme(theme);
+  await settled(ui);
+  const gaps = await stageGaps(ui.page);
+  console.log(`setup/${theme}: ${JSON.stringify(gaps)}`);
+  if (gaps.stage === 'normal' || gaps.panel === 'normal') problems.push(`setup/${theme}: a gap declaration was dropped`);
+  if (!gaps.fits) problems.push(`setup/${theme}: the stage does not fit a ${gaps.viewport[1]}px window`);
+  await shot(ui.page, ['.live-stage-main'], `live-setup-short-${theme}.png`);
+}
+
 const problems = [];
 
 /**
@@ -181,6 +219,8 @@ async function spot(label, open, work) {
 for (const theme of ['light', 'dark']) {
   await spot(`voice/${theme}`, () => openUi({ hash: '#/chat', seed: voiceSeed }), (ui) => shootVoiceRow(ui, theme, problems));
   await spot(`sources/${theme}`, () => openUi({ hash: '#/live', seed: sourcesSeed, seedArg: liveSeedArg() }), (ui) => shootSources(ui, theme, problems));
+  // Short enough to be inside the `max-height: 500px` block the two gap rules live in.
+  await spot(`setup/${theme}`, () => openUi({ hash: '#/live', viewport: { width: 1100, height: 480 }, seed: setupSeed, seedArg: LIVE_STATUS }), (ui) => shootSetup(ui, theme, problems));
 }
 
 console.log(problems.length ? `PROBLEMS:\n  ${problems.join('\n  ')}` : `shot ${out}`);
