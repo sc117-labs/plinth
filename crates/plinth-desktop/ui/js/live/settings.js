@@ -129,7 +129,7 @@ export function statusHtml(status, dl, compDl) {
   const supported = comp.supported !== false;
   const reasonKey = comp.reason === 'unsupported_os' ? 'live.engine_unsupported_os' : comp.reason === 'unsupported_gpu' ? 'live.engine_unsupported_gpu' : 'live.engine_unsupported';
   const engineReason = supported ? '' : `<p class="live-row-line" role="status" data-reason="${esc(comp.reason || '')}">${ico('warning', true)}<span>${esc(t(reasonKey))}</span></p>`;
-  const warningKey = comp.warning === 'untested_gpu' ? 'live.engine_untested_gpu' : '';
+  const warningKey = comp.warning === 'igpu_ram_short' ? 'live.engine_igpu_ram_short' : comp.warning === 'vulkan_experimental' ? 'live.engine_vulkan_experimental' : comp.warning === 'untested_gpu' ? 'live.engine_untested_gpu' : '';
   const engineWarning = supported && warningKey ? `<p class="live-row-line" role="status" data-warning="${esc(comp.warning)}">${ico('warning', true)}<span>${esc(t(warningKey))}</span></p>` : '';
   const engineSize = Number(comp.download_bytes) > 0 ? bytesText(comp.download_bytes) : '';
   const engineAction = compDl?.state === 'error' ? t('live.engine_dl_retry') : engineSize ? t('live.engine_download_size', { size: engineSize }) : t('live.engine_download');

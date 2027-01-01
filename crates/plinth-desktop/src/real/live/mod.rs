@@ -150,15 +150,17 @@ pub async fn status(app: &Arc<App>) -> Value {
     let hw = app.hardware().await;
     // The hybrid engine runs on GPU0 only, so the page names GPU0 (not the card that happens to have the most free memory).
     let hybrid = component["kind"].as_str() == Some("hybrid");
+    let bundle = engine::bundle_for_engine(&hw, component["dir"].as_str().map(std::path::Path::new));
+    let model_file_for_plan = model_status["model_file"].as_str().map(std::path::PathBuf::from);
     let mut defaults = hybrid
         .then(|| engine::plan_params(&hw, &json!({ "gpu_index": 0 })).ok())
         .flatten()
-        .unwrap_or_else(|| engine::plan_params(&hw, &json!({})).unwrap_or_else(|e| json!({ "error": e })));
+        .unwrap_or_else(|| engine::plan_params_for_model(&hw, &json!({}), bundle, model_file_for_plan.as_deref()).unwrap_or_else(|e| json!({ "error": e })));
     // the context Auto would pick now, and the choices of the picker
     let headroom = engine::context_headroom_mib(&hw);
     let card_total = engine::context_card_total_mib(&hw);
     if defaults.is_object() {
-        defaults["context"] = json!(engine::auto_context(headroom, card_total));
+        defaults["context"] = json!(engine::auto_context_for(bundle, headroom, card_total));
         defaults["context_auto"] = json!(true);
         defaults["context_choices"] = json!(engine::CONTEXT_CHOICES);
         defaults["context_headroom_mib"] = json!(headroom);
@@ -802,7 +804,8 @@ pub async fn start_with_options(
     // Auto context: the longest length that fits the VRAM free now (a table of estimates in engine.rs); a chosen length is used as it is
     let headroom = engine::context_headroom_mib(&hw);
     let card_total = engine::context_card_total_mib(&hw);
-    let auto_context = engine::context_is_auto(overrides).then(|| engine::auto_context(headroom, card_total));
+    let bundle = engine::bundle_for_engine(&hw, Some(&engine_dir));
+    let auto_context = engine::context_is_auto(overrides).then(|| engine::auto_context_for(bundle, headroom, card_total));
     let mut with_context = checked.clone();
     if let Some(c) = auto_context {
         if !with_context.is_object() {
@@ -836,7 +839,7 @@ pub async fn start_with_options(
             }
         }
     } else {
-        let eff = engine::plan_params(&hw, overrides).map_err(|e| coded("live_invalid_params", &e))?;
+        let eff = engine::plan_params_for_model(&hw, overrides, bundle, Some(&model_path)).map_err(|e| coded("live_invalid_params", &e))?;
         if let Some(inst) = running_instance.as_ref() {
             if pilot_fit_conflict(app, &root, &model_path, &hw).is_some() {
                 return Err(vram_conflict_error(inst));
@@ -887,6 +890,9 @@ pub async fn start_with_options(
         {
             app.cross_test_gate("live_pure_before_register").await;
         }
+        // Resolve the Vulkan device before taking the engine lock: the probe has a bounded
+        // deadline but must not hold up Stop/quit while it runs.
+        let eff = engine::prepare_vulkan_params(&exe, &eff);
         let (spawned_port, pid_value) = {
             let mut slot = app.live.engine.lock().await;
             if app.live.gen.load(Ordering::SeqCst) != gen || slot.is_some() {

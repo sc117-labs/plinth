@@ -208,6 +208,17 @@ pub fn auto_context(headroom_mib: Option<u64>, card_total_mib: Option<u64>) -> u
     choice.min(auto_context_ceiling(card_total_mib))
 }
 
+/// Auto context for the selected bundle. The CUDA hybrid stack keeps its q8_0 KV estimate; the
+/// experimental Vulkan standalone path defaults to the 32k length it was measured at (its F16 KV
+/// grows ~20 KiB/token and `plan_params_vulkan` charges explicit longer contexts against VRAM).
+/// A manual longer context is still allowed, only warned about.
+pub fn auto_context_for(bundle: plinth_engines::live_engine::BundleId, headroom_mib: Option<u64>, card_total_mib: Option<u64>) -> u32 {
+    match bundle {
+        plinth_engines::live_engine::BundleId::VulkanStandalone => CONTEXT_SIZE.min(auto_context_ceiling(card_total_mib)),
+        plinth_engines::live_engine::BundleId::CudaHybrid => auto_context(headroom_mib, card_total_mib),
+    }
+}
+
 /// Whether the chosen context asks for Auto: nothing chosen, `"auto"` or 0.
 pub fn context_is_auto(params: &Value) -> bool {
     match params.get("context") {
@@ -333,7 +344,8 @@ pub fn configured_engine_dir(app: &App) -> (Option<PathBuf>, &'static str) {
         return (dir, source);
     }
     let root = active_library_root_sync(app);
-    if let Some(dir) = plinth_engines::live_engine::installed_dir(&plinth_engines::Library::new(root)) {
+    let hw = app.hardware_blocking();
+    if let Some(dir) = plinth_engines::live_engine::installed_dir_for(&plinth_engines::Library::new(root), &hw) {
         return (Some(dir), "component");
     }
     (None, "none")
@@ -415,7 +427,18 @@ pub fn component_status(app: &App) -> Value {
         (None, "none", EngineLayout::default(), false)
     };
     let exe = layout.server_exe.clone();
-    let kind = if layout.poly_exe.is_some() || (support.supported && source != "settings" && source != "env") { "hybrid" } else { "llama_cpp" };
+    // Installed folder decides hybrid vs standalone; before install the bundle chosen for the hardware does.
+    let kind = if installed {
+        if layout.poly_exe.is_some() { "hybrid" } else { "llama_cpp" }
+    } else {
+        support.kind.unwrap_or("llama_cpp")
+    };
+    let bundle = bundle_for_engine(&hw, dir.as_deref());
+    let warning = if support.bundle == Some("cuda_hybrid") && bundle == plinth_engines::live_engine::BundleId::VulkanStandalone {
+        Some("vulkan_experimental")
+    } else {
+        support.warning
+    };
     let state = if installed {
         "installed"
     } else if !support.supported {
@@ -441,10 +464,11 @@ pub fn component_status(app: &App) -> Value {
         "installed": installed,
         "supported": support.supported,
         "reason": support.reason,
-        "warning": support.warning,
+        "warning": warning,
         "state": state,
         "kind": kind,
-        "hybrid": layout.poly_exe.is_some() || (kind == "hybrid" && installed),
+        "hybrid": layout.poly_exe.is_some(),
+        "bundle": bundle.id(),
         "poly_exe": layout.poly_exe.as_ref().map(|p| p.display().to_string()),
         "bin_dir": layout.server_dir.as_ref().map(|p| p.display().to_string()),
         "pinned_version": managed.pinned_version,
@@ -689,10 +713,287 @@ pub fn validate_overrides(overrides: &Value) -> Result<(), String> {
     }
 }
 
+/// Which bundle/backend the hardware (or an explicit test override) selects.
+pub fn default_bundle(hw: &HardwareProfile) -> plinth_engines::live_engine::BundleId {
+    if std::env::var_os("PLINTH_LIVE_USE_VULKAN").is_some_and(|v| !v.is_empty() && v != "0") {
+        return plinth_engines::live_engine::BundleId::VulkanStandalone;
+    }
+    plinth_engines::live_engine::support(hw)
+        .bundle
+        .and_then(plinth_engines::live_engine::BundleId::parse)
+        .unwrap_or(plinth_engines::live_engine::BundleId::CudaHybrid)
+}
+
+/// Bundle for a chosen engine folder when there is one, else the hardware default. A development
+/// or installed folder that carries `ggml-vulkan.dll` (and no CUDA DLL) is the Vulkan standalone
+/// build even on a supported RTX card; a folder with `ggml-cuda.dll` or `strata-poly.exe` is CUDA.
+pub fn bundle_for_engine(hw: &HardwareProfile, engine_dir: Option<&Path>) -> plinth_engines::live_engine::BundleId {
+    use plinth_engines::live_engine::BundleId;
+    if std::env::var_os("PLINTH_LIVE_USE_VULKAN").is_some_and(|v| !v.is_empty() && v != "0") {
+        return BundleId::VulkanStandalone;
+    }
+    if let Some(dir) = engine_dir {
+        let layout = resolve_layout(dir);
+        let dirs: Vec<PathBuf> = [layout.server_dir.clone(), layout.dir.clone()].into_iter().flatten().collect();
+        let has = |name: &str| dirs.iter().any(|d| d.join(name).is_file());
+        if has("ggml-vulkan.dll") && !has("ggml-cuda.dll") {
+            return BundleId::VulkanStandalone;
+        }
+        if has("ggml-cuda.dll") || layout.poly_exe.is_some() {
+            return BundleId::CudaHybrid;
+        }
+    }
+    default_bundle(hw)
+}
+
+/// Launch parameters for the selected bundle. The CUDA hybrid / pure CUDA path keeps the
+/// 27.5 GiB threshold and `n_cpu_moe` 26 behaviour; the Vulkan standalone bundle sizes
+/// `n_cpu_moe` from the card's dedicated VRAM (measured on a 32 GB RTX 4080 SUPER).
+pub fn plan_params_for(
+    hw: &HardwareProfile,
+    overrides: &Value,
+    bundle: plinth_engines::live_engine::BundleId,
+) -> Result<Value, String> {
+    plan_params_for_model(hw, overrides, bundle, None)
+}
+
+/// Same as [`plan_params_for`], with the selected model file: the Vulkan planner scales its
+/// measured Q4_K_M process peak and per-layer offload saving by that GGUF's size so a larger tier
+/// (Q5/Q6_K) does not keep a Q4-sized estimate and report a fit that exhausts VRAM.
+pub fn plan_params_for_model(
+    hw: &HardwareProfile,
+    overrides: &Value,
+    bundle: plinth_engines::live_engine::BundleId,
+    model_path: Option<&Path>,
+) -> Result<Value, String> {
+    match bundle {
+        plinth_engines::live_engine::BundleId::VulkanStandalone => {
+            let bytes = model_path.and_then(|p| std::fs::metadata(p).ok()).map(|m| m.len());
+            plan_params_vulkan_with_size(hw, overrides, bytes)
+        }
+        plinth_engines::live_engine::BundleId::CudaHybrid => plan_params_cuda(hw, overrides),
+    }
+}
+
+/// Parameters used when no explicit bundle was resolved yet (hardware decides).
+pub fn plan_params(hw: &HardwareProfile, overrides: &Value) -> Result<Value, String> {
+    match default_bundle(hw) {
+        plinth_engines::live_engine::BundleId::VulkanStandalone => plan_params_vulkan(hw, overrides),
+        plinth_engines::live_engine::BundleId::CudaHybrid => plan_params_cuda(hw, overrides),
+    }
+}
+
+/// Measured peak process VRAM of the full-GPU Vulkan standalone stack on an RTX 4080 SUPER
+/// 32 GB (Q4_K_M + F16 towers, 32768 context): 27,832 MiB (nvidia-smi peak 31,050 minus the
+/// 3,218 MiB another process held). Each MoE layer kept on the CPU removes about 440 MiB:
+/// measured 16,028 (n=26), 14,339 (n=30), 11,549 (n=36), 9,862 (n=40).
+const VULKAN_FULL_PROCESS_MIB: f64 = 27_832.0;
+const VULKAN_PER_MOE_LAYER_MIB: f64 = 440.0;
+const VULKAN_MAX_N_CPU_MOE: u32 = 40;
+/// Desktop/other-app VRAM kept aside on top of the card's reported free memory.
+const VULKAN_HEADROOM_MIB: u64 = 1_024;
+/// The measured full-process peak above is at 32,768 tokens; longer contexts add F16 KV cache
+/// (MiniCPM-o 5.5: 2 KV heads x 256 key + 256 value, ~10 full-attention layers -> ~20 KiB/token;
+/// the hybrid q8_0 fit is 10,714 B/token). Charged conservatively so long Auto/manual contexts
+/// increase `n_cpu_moe` instead of silently exhausting VRAM.
+const VULKAN_BASE_CONTEXT_TOKENS: u64 = 32_768;
+const VULKAN_KV_BYTES_PER_TOKEN: f64 = 20_480.0;
+/// Measured Q4_K_M MiniCPM-o 5.5 GGUF size. The fixed 7,646 MiB overhead is the measured
+/// non-LLM part of the process peak at 32k tokens: F16 companion files (vision ~1,056 MiB, audio,
+/// TTS, projector and Token2Wav flow/encoder/vocoder), 32k F16 KV cache and runtime buffers. The
+/// companion set is the same for every LLM tier, so it is covered by this fixed term and only the
+/// LLM weight portion scales with the selected tier's GGUF size. Q8 companions would only make
+/// the real footprint smaller than this F16-based estimate.
+const VULKAN_Q4KM_MODEL_BYTES: u64 = 21_166_323_776;
+const VULKAN_Q4KM_MODEL_MIB: f64 = 20_186.0;
+pub(crate) const VULKAN_FIXED_OVERHEAD_MIB: f64 = VULKAN_FULL_PROCESS_MIB - VULKAN_Q4KM_MODEL_MIB;
+
+/// Scales the base process estimate and per-MoE-layer offload saving for a model file size
+/// (`None` keeps the measured Q4_K_M baseline), clamped to 0.5..2.5 for odd files.
+pub(crate) fn vulkan_model_baseline_mib(model_bytes: Option<u64>) -> (f64, f64) {
+    let weights_mib = model_bytes.map(|b| b as f64 / (1024.0 * 1024.0)).unwrap_or(VULKAN_Q4KM_MODEL_MIB);
+    let base = VULKAN_FIXED_OVERHEAD_MIB + weights_mib;
+    let scale = (weights_mib / VULKAN_Q4KM_MODEL_MIB).clamp(0.5, 2.5);
+    (base, VULKAN_PER_MOE_LAYER_MIB * scale)
+}
+
+/// Vulkan standalone launch parameters using the measured Q4_K_M baseline (model size unknown).
+pub fn plan_params_vulkan(hw: &HardwareProfile, overrides: &Value) -> Result<Value, String> {
+    plan_params_vulkan_with_size(hw, overrides, None)
+}
+
+/// Vulkan standalone launch parameters (llama.cpp-omni only, no PolyStrata). Picks the best
+/// discrete card, sizes `n_cpu_moe` so the estimated process peak fits the card's dedicated
+/// VRAM, and warns (never refuses) when even n=40 is tight (8 GB cards need smaller context
+/// and/or Q8 towers). Overrides (`n_cpu_moe`, `no_mmap`, `ngl`, `threads`, ...) still win.
+/// `model_bytes` is the selected GGUF's byte size (None keeps the measured Q4_K_M baseline).
+pub(crate) fn plan_params_vulkan_with_size(hw: &HardwareProfile, overrides: &Value, model_bytes: Option<u64>) -> Result<Value, String> {
+    validate_overrides(overrides)?;
+    let cards: Vec<&plinth_runtime::hardware::GpuInfo> = hw.gpus.iter().filter(|g| !g.virtual_display).collect();
+    let ov = overrides.as_object();
+    let context = ov.and_then(|m| m.get("context")).and_then(Value::as_u64).unwrap_or(CONTEXT_SIZE as u64) as u32;
+    let chosen_index = match ov.and_then(|m| m.get("gpu_index")) {
+        Some(v) if v.is_null() => None,
+        Some(v) => {
+            let i = v.as_u64().ok_or_else(|| "gpu_index must be a non-negative integer".to_string())? as usize;
+            if !cards.iter().enumerate().any(|(n, _)| n == i) {
+                return Err(format!("gpu_index {i} is not an available graphics card"));
+            }
+            Some(i)
+        }
+        None => None,
+    };
+    let chosen: Option<(usize, &plinth_runtime::hardware::GpuInfo)> = match chosen_index {
+        Some(i) => cards.get(i).copied().map(|g| (i, g)),
+        None => cards
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, g)| (!g.integrated, g.vram_total_mib.unwrap_or(0), g.vram_free_mib.unwrap_or(0)))
+            .map(|(i, g)| (i, *g)),
+    };
+    let chosen_card = chosen.map(|(_, g)| g);
+    let free_mib = chosen_card.and_then(|g| g.vram_free_mib);
+    let total_mib = chosen_card.and_then(|g| g.vram_total_mib);
+    // Integrated GPUs share system RAM and report it as VRAM (Radeon 610M: ~16 GiB); budget
+    // against free system RAM instead of trusting the reported VRAM. Discrete cards use dedicated
+    // free/total VRAM.
+    let integrated = chosen_card.is_some_and(|g| g.integrated);
+    let ram_free_mib = hw.memory.as_ref().map(|m| m.free_bytes / (1024 * 1024));
+    let ram_total_mib = hw.memory.as_ref().map(|m| m.total_bytes / (1024 * 1024));
+    let budget_mib = if integrated {
+        ram_free_mib.unwrap_or_else(|| total_mib.unwrap_or(8 * 1024)).saturating_sub(VULKAN_HEADROOM_MIB)
+    } else {
+        match (free_mib, total_mib) {
+            (Some(f), _) => f.saturating_sub(VULKAN_HEADROOM_MIB),
+            (None, Some(t)) => t.saturating_sub(VULKAN_HEADROOM_MIB),
+            (None, None) => 8 * 1024 - VULKAN_HEADROOM_MIB,
+        }
+    };
+    let extra_context_mib = context.saturating_sub(VULKAN_BASE_CONTEXT_TOKENS as u32) as f64 * VULKAN_KV_BYTES_PER_TOKEN / (1024.0 * 1024.0);
+    let (model_base_mib, model_layer_mib) = vulkan_model_baseline_mib(model_bytes);
+    let base_process_mib = model_base_mib + extra_context_mib;
+    let need_mib = (base_process_mib - budget_mib as f64).max(0.0);
+    let auto_moe = ((need_mib / model_layer_mib).ceil() as u32).min(VULKAN_MAX_N_CPU_MOE);
+    let default_no_mmap = auto_moe > 0;
+    let get_u32 = |key: &str, default: u32, max: u32| -> Result<u32, String> {
+        match ov.and_then(|m| m.get(key)) {
+            None | Some(Value::Null) => Ok(default),
+            Some(v) => {
+                let n = v.as_u64().ok_or_else(|| format!("{key} must be an integer"))?;
+                if n > max as u64 {
+                    return Err(format!("{key} must be between 0 and {max}"));
+                }
+                Ok(n as u32)
+            }
+        }
+    };
+    let n_cpu_moe = get_u32("n_cpu_moe", auto_moe, 128)?;
+    let no_mmap = match ov.and_then(|m| m.get("no_mmap")) {
+        Some(Value::Null) | None => default_no_mmap,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("no_mmap must be a boolean".to_string()),
+    };
+    let ngl = get_u32("ngl", 99, 999)?;
+    let threads = match ov.and_then(|m| m.get("threads")) {
+        None | Some(Value::Null) => 8,
+        Some(v) => {
+            let n = v.as_u64().ok_or_else(|| "threads must be an integer".to_string())?;
+            if n == 0 || n > 256 {
+                return Err("threads must be between 1 and 256".to_string());
+            }
+            n as u32
+        }
+    };
+    let max_spoken_tokens = match ov.and_then(|m| m.get("max_spoken_tokens")) {
+        None | Some(Value::Null) => 24,
+        Some(v) => {
+            let n = v.as_u64().ok_or_else(|| "max_spoken_tokens must be an integer".to_string())?;
+            if n == 0 || n > 512 {
+                return Err("max_spoken_tokens must be between 1 and 512".to_string());
+            }
+            n as u32
+        }
+    };
+    let choice = chosen.map(|(index, g)| GpuChoice {
+        index,
+        name: g.name.clone(),
+        uuid: g.uuid.clone(),
+        free_gib: g.vram_free_mib.map(|m| (m as f64 / 1024.0 * 10.0).round() / 10.0),
+        total_gib: g.vram_total_mib.map(|m| (m as f64 / 1024.0 * 10.0).round() / 10.0),
+    });
+    let estimate_mib = (base_process_mib - model_layer_mib * n_cpu_moe as f64).max(0.0).round() as u32;
+    // CPU/offloaded MoE experts live in normal RAM (~0.454 GiB per layer). On an integrated GPU
+    // the GPU buffers and these experts compete for the same system RAM.
+    const CPU_MOE_LAYER_MIB: f64 = 465.0;
+    let cpu_moe_ram_mib = (CPU_MOE_LAYER_MIB * n_cpu_moe as f64).round() as u32;
+    let ram_estimate_mib = estimate_mib.saturating_add(cpu_moe_ram_mib);
+    let ram_avail_mib = ram_free_mib.or(ram_total_mib).unwrap_or(0);
+    let ram_short = integrated && u64::from(ram_estimate_mib.saturating_add(VULKAN_HEADROOM_MIB as u32)) > ram_avail_mib;
+    let mut notes = vec![];
+    notes.push("Vulkan standalone: llama.cpp-omni only (no PolyStrata), experimental on AMD/Intel and older NVIDIA cards.".to_string());
+    if cards.is_empty() {
+        notes.push("No graphics card was found; the engine will run on the CPU.".to_string());
+    } else if integrated {
+        let card = chosen_card.map(|g| format!("{} (integrated GPU, {} MiB reported shared memory)", g.name, g.vram_total_mib.unwrap_or(0))).unwrap_or_else(|| "unknown integrated card".into());
+        notes.push(format!("{}; shared-RAM budget {} MiB from free system RAM ({} MiB free / {} MiB total), GPU buffer estimate {} MiB + CPU MoE estimate {} MiB = ~{} MiB RAM needed, n_cpu_moe {} (context {} tokens).", card, budget_mib, ram_free_mib.unwrap_or(0), ram_total_mib.unwrap_or(0), estimate_mib, cpu_moe_ram_mib, ram_estimate_mib, n_cpu_moe, context));
+        if ram_short {
+            notes.push("WARNING: integrated GPU shares system RAM and free RAM is short for this 35B MoE model (about 28 GiB needed): expect swapping, very slow units or OOM. Close other apps or use a smaller model. This is a warning only; the engine will still try.".to_string());
+        }
+    } else {
+        let card = chosen_card.map(|g| format!("{} ({} MiB total, {} MiB free reported)", g.name, g.vram_total_mib.unwrap_or(0), g.vram_free_mib.map(|m| m.to_string()).unwrap_or_else(|| "unknown".into()))).unwrap_or_else(|| "unknown card".into());
+        let model_note = model_bytes.map(|b| format!(" model {} MiB (~{:.2}x Q4_K_M),", b / (1024 * 1024), model_base_mib / VULKAN_FULL_PROCESS_MIB)).unwrap_or_default();
+        notes.push(format!("{}; dedicated-VRAM budget {} MiB, estimated process peak {} MiB with n_cpu_moe {} (includes F16 vision/audio/TTS/Token2Wav companions + 32k KV + runtime in the fixed 7646 MiB; context {} tokens, extra KV estimate {} MiB,{} per-layer saving {:.0} MiB).", card, budget_mib, estimate_mib, n_cpu_moe, context, extra_context_mib.round() as u32, model_note, model_layer_mib));
+    }
+    if estimate_mib as u64 > budget_mib && n_cpu_moe >= VULKAN_MAX_N_CPU_MOE {
+        notes.push("This card is below the ~10 GiB the F16 tower stack needs even with every MoE layer on the CPU; expect swapping or OOM. Use Q8 towers and a smaller context, or a bigger card.".to_string());
+    } else if n_cpu_moe > 0 && !integrated {
+        notes.push(format!("{} MoE layers stay in system RAM without mmap; expect ~{} GB extra RAM and CPU-bound units.", n_cpu_moe, (12.0 + 0.45 * n_cpu_moe as f64).round()));
+    }
+    // This planner is the Vulkan standalone path itself, so the warning is independent of the
+    // managed-install OS gate (planning stays usable for Linux dev folders; tests run on Linux too).
+    let warning = Some(if ram_short { "igpu_ram_short" } else { "vulkan_experimental" });
+    Ok(json!({
+        "backend": "vulkan",
+        "bundle": "vulkan_standalone",
+        "gpu": choice,
+        "cards": cards.iter().enumerate().map(|(i, g)| json!({
+            "index": i, "name": g.name,
+            "free_gib": g.vram_free_mib.map(|m| (m as f64 / 1024.0 * 10.0).round() / 10.0),
+            "total_gib": g.vram_total_mib.map(|m| (m as f64 / 1024.0 * 10.0).round() / 10.0),
+        })).collect::<Vec<_>>(),
+        "mode": if n_cpu_moe == 0 { "full_gpu" } else { "cpu_moe" },
+        "full_gpu": n_cpu_moe == 0,
+        "n_cpu_moe": n_cpu_moe,
+        "n_cpu_moe_auto": auto_moe,
+        "no_mmap": no_mmap,
+        "ngl": ngl,
+        "threads": threads,
+        "context": context,
+        "context_warning": context_warning(context as u64),
+        "max_spoken_tokens": max_spoken_tokens,
+        "threshold_gib": (model_base_mib + VULKAN_HEADROOM_MIB as f64) / 1024.0,
+        "model_bytes": model_bytes,
+        "model_process_base_mib": model_base_mib.round() as u32,
+        "model_layer_saving_mib": model_layer_mib.round() as u32,
+        "context_kv_extra_mib": extra_context_mib.round() as u32,
+        "vram_free_gib": free_mib.map(|m| (m as f64 / 1024.0 * 10.0).round() / 10.0),
+        "vram_budget_mib": budget_mib,
+        "vram_estimate_mib": estimate_mib,
+        "integrated_gpu": integrated,
+        "ram_free_mib": ram_free_mib,
+        "ram_total_mib": ram_total_mib,
+        "cpu_moe_ram_mib": cpu_moe_ram_mib,
+        "ram_estimate_mib": ram_estimate_mib,
+        "ram_short": ram_short,
+        "warning": warning,
+        "notes": notes,
+    }))
+}
+
 /// Default launch parameters from the single card with the most free VRAM. On a multi-GPU
 /// machine only one card is used for the estimate and for the child (`CUDA_VISIBLE_DEVICES`);
 /// the two cards' free VRAM is never summed.
-pub fn plan_params(hw: &HardwareProfile, overrides: &Value) -> Result<Value, String> {
+fn plan_params_cuda(hw: &HardwareProfile, overrides: &Value) -> Result<Value, String> {
     validate_overrides(overrides)?;
     let cards: Vec<&plinth_runtime::hardware::GpuInfo> = hw.gpus.iter().filter(|g| !g.virtual_display).collect();
     let nvidia: Vec<&plinth_runtime::hardware::GpuInfo> = cards
@@ -856,7 +1157,109 @@ pub fn build_server_args(model: &Path, port: u16, params: &Value) -> Vec<String>
     args
 }
 
+/// Parses `llama-omni-server --list-devices` output (`Vulkan0: NVIDIA GeForce RTX ... (..)`).
+pub fn parse_vulkan_devices(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        let Some((label, rest)) = line.split_once(": ") else { continue };
+        if !label.to_ascii_lowercase().starts_with("vulkan") {
+            continue;
+        }
+        let name = rest.split(" (").next().unwrap_or(rest).trim();
+        if !name.is_empty() {
+            out.push(name.to_string());
+        }
+    }
+    out
+}
+
+/// Runs a short probe command with stdout captured and a hard deadline; on timeout the child is
+/// killed and reaped, so a stalled GPU driver can never block the caller indefinitely.
+pub(crate) fn run_capture_with_timeout(mut cmd: std::process::Command, timeout: std::time::Duration) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut child = cmd.spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let mut timed_out = false;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(std::time::Duration::from_millis(20)),
+            Ok(None) => {
+                timed_out = true;
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let out = reader.join().ok()?;
+    if timed_out { None } else { Some(out) }
+}
+
+/// Finds the Vulkan device index for the selected card by asking the engine binary what it sees.
+/// With several identical cards (e.g. two RTX 4080 SUPER) it falls back to the planned index.
+pub fn resolve_vulkan_device(exe: &Path, gpu_name: &str, planned_index: usize) -> Option<usize> {
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--list-devices").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
+    let out = run_capture_with_timeout(cmd, std::time::Duration::from_millis(2000))?;
+    let text = String::from_utf8_lossy(&out).into_owned();
+    let names = parse_vulkan_devices(&text);
+    if names.is_empty() {
+        return None;
+    }
+    let want = gpu_name.trim().to_ascii_lowercase();
+    if !want.is_empty() {
+        let matches: Vec<usize> = names
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| {
+                let n = n.to_ascii_lowercase();
+                n == want || n.starts_with(&want) || want.starts_with(&n)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        if matches.len() == 1 {
+            return Some(matches[0]);
+        }
+    }
+    Some(planned_index.min(names.len() - 1))
+}
+
+/// Fills in `gpu.vulkan_index` by probing the engine binary. Call this before taking the
+/// `app.live.engine` lock so the (bounded) probe never blocks Stop or quit.
+pub fn prepare_vulkan_params(exe: &Path, params: &Value) -> Value {
+    let mut params = params.clone();
+    if params.get("backend").and_then(Value::as_str) == Some("vulkan") && params.get("gpu").and_then(|g| g.get("vulkan_index")).is_none() {
+        let name = params.get("gpu").and_then(|g| g.get("name")).and_then(Value::as_str).unwrap_or("");
+        let planned = params.get("gpu").and_then(|g| g.get("index")).and_then(Value::as_u64).unwrap_or(0) as usize;
+        if let Some(idx) = resolve_vulkan_device(exe, name, planned) {
+            if let Some(g) = params.get_mut("gpu").and_then(Value::as_object_mut) {
+                g.insert("vulkan_index".into(), json!(idx));
+            }
+        }
+    }
+    params
+}
+
 pub fn child_env(selected: &Value, temp_dir: &Path) -> Vec<(String, String)> {
+    let vulkan = selected.get("backend").and_then(Value::as_str) == Some("vulkan");
     let mut env = vec![
         ("OMNI_TTS_RETRY_FIRST".into(), "1".into()),
         ("LLAMA_MOE_KEEP_DECODE".into(), "1".into()),
@@ -874,6 +1277,19 @@ pub fn child_env(selected: &Value, temp_dir: &Path) -> Vec<(String, String)> {
         ("TMP".into(), temp_dir.display().to_string()),
         ("CUDA_DEVICE_ORDER".into(), "PCI_BUS_ID".into()),
     ];
+    if vulkan {
+        // Vulkan standalone: select the card by Vulkan device index, and put the Token2Wav
+        // vocoder on the GPU (the non-CUDA build defaults it to CPU, measured 3-12 s per second
+        // of audio vs 70-100 ms on the GPU).
+        env.push(("OMNI_VOC_DEVICE".into(), "gpu".into()));
+        let visible = selected
+            .get("gpu")
+            .and_then(|g| g.get("vulkan_index").and_then(Value::as_u64).or_else(|| g.get("index").and_then(Value::as_u64)));
+        if let Some(v) = visible {
+            env.push(("GGML_VK_VISIBLE_DEVICES".into(), v.to_string()));
+        }
+        return env;
+    }
     // The product default uses one card only: the selected card's CUDA UUID when the probe gave
     // one, otherwise its index in the card list. An explicit environment choice is kept.
     if std::env::var_os("CUDA_VISIBLE_DEVICES").filter(|v| !v.is_empty()).is_none() {
@@ -964,7 +1380,8 @@ pub async fn spawn_engine(exe: &Path, model: &Path, params: &Value, temp_dir: &P
     let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).map_err(|e| format!("cannot reserve a loopback port: {e}"))?;
     let port = listener.local_addr().map_err(|e| e.to_string())?.port();
     drop(listener);
-    let args = build_server_args(model, port, params);
+    let params = params.clone();
+    let args = build_server_args(model, port, &params);
     let mut cmd = std::process::Command::new(exe);
     let debug_log = std::env::var_os("PLINTH_LIVE_ENGINE_LOG").map(std::path::PathBuf::from);
     let stderr = match &debug_log {
@@ -983,7 +1400,7 @@ pub async fn spawn_engine(exe: &Path, model: &Path, params: &Value, temp_dir: &P
         .stdin(Stdio::null())
         .stdout(stdout)
         .stderr(stderr);
-    for (k, v) in child_env(params, temp_dir) {
+    for (k, v) in child_env(&params, temp_dir) {
         cmd.env(k, v);
     }
     // Do not inherit a proxy into the loopback engine child.

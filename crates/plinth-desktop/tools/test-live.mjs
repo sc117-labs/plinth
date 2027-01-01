@@ -770,7 +770,12 @@ test('Live page fixes: simple settings, one-click model download, stages, histor
   assert.match(settings, /live\.engine_unsupported_gpu/);
   assert.match(settings, /live\.engine_unsupported_os/);
   assert.match(settings, /live\.engine_untested_gpu/);
+  assert.match(settings, /live\.engine_vulkan_experimental/);
   assert.match(settings, /data-warning=/);
+  // Changing context alone must not submit the displayed (stale) n_cpu_moe as an override.
+  assert.match(screen, /paramsEdited/);
+  assert.match(screen, /edited\.has\(key\)/);
+  assert.match(screen, /if \(has\('n_cpu_moe'\)\)/);
   assert.match(call, /export async function downloadComponent/);
   assert.match(call, /api\.liveComponentInstall\(\)/);
   assert.match(call, /payload\.kind === 'live_engine'/);
@@ -848,6 +853,52 @@ test('statusHtml renders the untested-card warning in installed and missing engi
     const zhMissing = statusHtml(status({ installed: false, state: 'not_installed', version: null }), null, null);
     assert.match(zhMissing, /data-warning="untested_gpu"/);
     assert.match(zhMissing, /未在这张显卡上测试过/);
+    assert.match(zhMissing, /data-action="live-component-download"/);
+    i18n.setLanguage('en');
+    const igpu = statusHtml(status({ warning: 'igpu_ram_short', installed: false, state: 'not_installed', version: null }), null, null);
+    assert.match(igpu, /data-warning="igpu_ram_short"/);
+    assert.match(igpu, /shares system RAM/);
+    i18n.setLanguage('zh-CN');
+    assert.match(statusHtml(status({ warning: 'igpu_ram_short', installed: false, state: 'not_installed', version: null }), null, null), /显存与系统内存共用/);
+    i18n.setLanguage('en');
+    const tested = statusHtml(status({ warning: null, installed: false, state: 'not_installed', version: null }), null, null);
+    assert.doesNotMatch(tested, /data-warning=/);
+  } finally {
+    if (hadWindow) globalThis.window = oldWindow; else delete globalThis.window;
+    if (hadDocument) globalThis.document = oldDocument; else delete globalThis.document;
+  }
+});
+
+test('statusHtml renders the experimental Vulkan warning in installed and missing engine states', async () => {
+  const hadWindow = Object.prototype.hasOwnProperty.call(globalThis, 'window');
+  const hadDocument = Object.prototype.hasOwnProperty.call(globalThis, 'document');
+  const oldWindow = globalThis.window;
+  const oldDocument = globalThis.document;
+  globalThis.window = globalThis.window || {};
+  globalThis.document = globalThis.document || { documentElement: {}, querySelector: () => null, querySelectorAll: () => [] };
+  try {
+    const i18n = await import(pathToFileURL(path.join(ui, 'js/i18n.js')).href);
+    i18n.setCatalogs({ en, 'zh-CN': zh });
+    i18n.setLanguage('en');
+    const { statusHtml } = await import(pathToFileURL(path.join(ui, 'js/live/settings.js')).href);
+    const asset = { name: 'plinth-live-engine-windows-x64-vulkan.zip', url: 'https://github.com/sc117-labs/plinth-live-engine/releases/download/v0.1.2/plinth-live-engine-windows-x64-vulkan.zip', size: 25936288, sha256: '1096ed3681f4d7cfd15713e32933f3a27e1ee46a1db724947d8c3bc7bda7d169' };
+    const status = (component) => ({
+      engine: { kind: 'llama_cpp', component: { supported: true, reason: null, warning: 'vulkan_experimental', bundle: 'vulkan_standalone', download_bytes: 25936288, pinned_version: '0.1.2', asset, ...component } },
+      model: { installed: false },
+      model_tiers: [],
+    });
+    const installed = statusHtml(status({ installed: true, state: 'installed', version: '0.1.2' }), null, null);
+    assert.match(installed, /data-warning="vulkan_experimental"/);
+    assert.match(installed, /Experimental Vulkan engine/);
+    assert.doesNotMatch(installed, /data-action="live-component-download"/);
+    const missing = statusHtml(status({ installed: false, state: 'not_installed', version: null }), null, null);
+    assert.match(missing, /data-warning="vulkan_experimental"/);
+    assert.match(missing, /Experimental Vulkan engine/);
+    assert.match(missing, /data-action="live-component-download"/, 'an experimental supported card keeps the engine download button');
+    i18n.setLanguage('zh-CN');
+    const zhMissing = statusHtml(status({ installed: false, state: 'not_installed', version: null }), null, null);
+    assert.match(zhMissing, /data-warning="vulkan_experimental"/);
+    assert.match(zhMissing, /实验性 Vulkan 引擎/);
     assert.match(zhMissing, /data-action="live-component-download"/);
     i18n.setLanguage('en');
     const tested = statusHtml(status({ warning: null, installed: false, state: 'not_installed', version: null }), null, null);

@@ -1,7 +1,8 @@
 //! Plinth Live engine component.
 //!
-//! The engine is the Windows x64 release of `sc117-labs/plinth-live-engine`
-//! (`v0.1.1`, multi-arch Turing through Blackwell), pinned here by exact URL, byte size and SHA-256. Installing it reuses the
+//! The engine is the Windows x64 release of `sc117-labs/plinth-live-engine` (`v0.1.1`,
+//! multi-arch Turing through Blackwell, or the experimental Vulkan standalone bundle), pinned
+//! here by exact URL, byte size and SHA-256. Installing it reuses the
 //! existing engine downloader (configured GitHub mirrors first, proxy, progress, cancellation
 //! and resumable `.part`/`.part.json` state), checks the archive bytes against the pin again,
 //! extracts through [`crate::extract`] (no absolute paths, `..` or links), verifies the two
@@ -22,7 +23,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use plinth_runtime::filelock::FileIdentity;
-use plinth_runtime::hardware::{GpuVendor, HardwareProfile};
+use plinth_runtime::hardware::{GpuInfo, GpuVendor, HardwareProfile};
 use serde::{Deserialize, Serialize};
 
 use crate::adapter::{Progress, ProgressEvent};
@@ -62,19 +63,143 @@ pub const POLY_EXE: &str = "strata-poly.exe";
 pub const POLY_EXE_SIZE: u64 = 358_276_096;
 pub const POLY_EXE_SHA256: &str = "e433771fe0f484df11725daae059ce3404ee60448ad1acc88dc91714371c95f6";
 
+// --- Draft vendor-neutral Vulkan standalone bundle (llama.cpp-omni only, no PolyStrata) ---
+// Built reproducibly from a neutral root (R:\vulkan-src\llama.cpp-omni) at the pinned upstream
+// base 93d02467 plus llama.cpp-omni.patch (10 commits, final 1d53405c; includes the Vulkan audio
+// IGPU/CPU fallback fixes, conv_1d im2col type, RAM-bounded mmap prefetch and Windows HIP HANDLE
+// compare) with scripts/build-windows-llama-omni-vulkan.cmd: -DGGML_VULKAN=ON -DGGML_CUDA=OFF,
+// deterministic path mapping, no local paths embedded. It is NOT published yet; the pin below is
+// the prepared local artifact `R:\plinth-live-engine-windows-x64-vulkan.zip`. Publish that exact
+// asset at the draft tag `v0.1.2` before merging, or update the URL/pin together.
+pub const VULKAN_BUNDLE_ID: &str = "vulkan_standalone";
+pub const VULKAN_VERSION: &str = "0.1.2";
+pub const VULKAN_TAG: &str = "v0.1.2";
+pub const VULKAN_ASSET_NAME: &str = "plinth-live-engine-windows-x64-vulkan.zip";
+pub const VULKAN_ASSET_URL: &str = "https://github.com/sc117-labs/plinth-live-engine/releases/download/v0.1.2/plinth-live-engine-windows-x64-vulkan.zip";
+pub const VULKAN_ASSET_SIZE: u64 = 25_936_288;
+pub const VULKAN_ASSET_SHA256: &str = "1096ed3681f4d7cfd15713e32933f3a27e1ee46a1db724947d8c3bc7bda7d169";
+pub const VULKAN_UNPACKED_BYTES: u64 = 86_180_890;
+pub const VULKAN_SERVER_EXE_SIZE: u64 = 1_035_776;
+pub const VULKAN_SERVER_EXE_SHA256: &str = "16c833ffff471da1ed7f5be66b8dc9cbac1580769409ff9cfb4930c470549cea";
+
 const LOCK_FILE: &str = "live-engine.lock";
 const LOCK_DIR: &str = ".locks";
+/// Rough free system RAM below which an integrated GPU (which shares system RAM instead of owning
+/// dedicated VRAM) gets `igpu_ram_short`: model GPU buffers + CPU MoE experts + OS headroom.
+pub const IGPU_RAM_NEED_MIB: u64 = 29_000;
 
-/// Why the pinned engine cannot run on this PC, or `None` when it can; and whether the card is one
-/// the bundled kernels were actually tested on.
+/// Which pinned engine bundle a PC should download and run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BundleId {
+    /// NVIDIA sm_89 / sm_120: PolyStrata CUDA LLM + llama.cpp-omni CUDA controller.
+    CudaHybrid,
+    /// Vendor-neutral Vulkan llama.cpp-omni standalone (no PolyStrata), for AMD, Intel and
+    /// NVIDIA cards outside the CUDA SASS set. Experimental until tested on real AMD/Intel cards.
+    VulkanStandalone,
+}
+
+impl BundleId {
+    pub fn id(self) -> &'static str {
+        match self {
+            BundleId::CudaHybrid => "cuda_hybrid",
+            BundleId::VulkanStandalone => VULKAN_BUNDLE_ID,
+        }
+    }
+    pub fn kind(self) -> &'static str {
+        match self {
+            BundleId::CudaHybrid => "hybrid",
+            BundleId::VulkanStandalone => "llama_cpp",
+        }
+    }
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "cuda_hybrid" => Some(BundleId::CudaHybrid),
+            VULKAN_BUNDLE_ID | "vulkan" => Some(BundleId::VulkanStandalone),
+            _ => None,
+        }
+    }
+    pub fn spec(self) -> &'static BundleSpec {
+        match self {
+            BundleId::CudaHybrid => &CUDA_HYBRID,
+            BundleId::VulkanStandalone => &VULKAN_STANDALONE,
+        }
+    }
+}
+
+/// One pinned engine bundle: archive identity, executables, license files and layout.
+pub struct BundleSpec {
+    pub id: BundleId,
+    pub version: &'static str,
+    pub tag: &'static str,
+    pub asset_name: &'static str,
+    pub asset_url: &'static str,
+    pub asset_size: u64,
+    pub asset_sha256: &'static str,
+    pub unpacked_bytes: u64,
+    pub platform_dir: &'static str,
+    pub server_size: u64,
+    pub server_sha256: &'static str,
+    /// PolyStrata executable for the hybrid bundle: (name, size, sha256).
+    pub poly: Option<(&'static str, u64, &'static str)>,
+    pub required_files: &'static [&'static str],
+}
+
+pub const CUDA_HYBRID: BundleSpec = BundleSpec {
+    id: BundleId::CudaHybrid,
+    version: VERSION,
+    tag: TAG,
+    asset_name: ASSET_NAME,
+    asset_url: ASSET_URL,
+    asset_size: ASSET_SIZE,
+    asset_sha256: ASSET_SHA256,
+    unpacked_bytes: UNPACKED_BYTES,
+    platform_dir: WINDOWS_X64_PLATFORM,
+    server_size: SERVER_EXE_SIZE,
+    server_sha256: SERVER_EXE_SHA256,
+    poly: Some((POLY_EXE, POLY_EXE_SIZE, POLY_EXE_SHA256)),
+    required_files: &["THIRD_PARTY_NOTICES.md", "licenses/Plinth-Live-Engine-LICENSE.txt", "licenses/runtime/NVIDIA-CUDA-EULA.txt"],
+};
+
+pub const VULKAN_STANDALONE: BundleSpec = BundleSpec {
+    id: BundleId::VulkanStandalone,
+    version: VULKAN_VERSION,
+    tag: VULKAN_TAG,
+    asset_name: VULKAN_ASSET_NAME,
+    asset_url: VULKAN_ASSET_URL,
+    asset_size: VULKAN_ASSET_SIZE,
+    asset_sha256: VULKAN_ASSET_SHA256,
+    unpacked_bytes: VULKAN_UNPACKED_BYTES,
+    platform_dir: "windows-x64-vulkan",
+    server_size: VULKAN_SERVER_EXE_SIZE,
+    server_sha256: VULKAN_SERVER_EXE_SHA256,
+    poly: None,
+    required_files: &[
+        "THIRD_PARTY_NOTICES.md",
+        "licenses/Plinth-Live-Engine-LICENSE.txt",
+        "licenses/llama.cpp-omni/LICENSE",
+        "licenses/runtime/OpenSSL-LICENSE.txt",
+        "licenses/vulkan/shaderc-LICENSE.txt",
+    ],
+};
+
+/// Why the pinned engine cannot run on this PC, plus the chosen bundle and one short warning.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Support {
     pub supported: bool,
     /// One short machine-readable reason: `unsupported_os` or `unsupported_gpu`.
     pub reason: Option<&'static str>,
-    /// One short machine-readable warning when the card can run the bundle but was not tested on it
-    /// here: `untested_gpu`. A warning only: download and start stay available.
+    /// One short warning when the card can run a bundle but was not tested on it here
+    /// (`untested_gpu` for non-sm_89 CUDA cards, `vulkan_experimental` for Vulkan).
     pub warning: Option<&'static str>,
+    /// Chosen bundle id (`cuda_hybrid` or `vulkan_standalone`), None when unsupported.
+    pub bundle: Option<&'static str>,
+    /// `hybrid` or `llama_cpp`.
+    pub kind: Option<&'static str>,
+}
+
+fn unsupported(reason: &'static str) -> Support {
+    Support { supported: false, reason: Some(reason), warning: None, bundle: None, kind: None }
 }
 
 fn parse_cc(raw: Option<&str>) -> Option<(u32, u32)> {
@@ -82,16 +207,16 @@ fn parse_cc(raw: Option<&str>) -> Option<(u32, u32)> {
     Some((major.trim().parse().ok()?, minor.trim().parse().ok()?))
 }
 
-/// The bundled SASS/PTX covers Turing (sm_75), Ampere/Ada (sm_80, sm_86, sm_89) and Blackwell
-/// (sm_120/sm_120a). CUDA binary compatibility lets an sm_80 cubin run on any 8.x card and the
-/// sm_120 cubin on 12.x; a 7.x card must be 7.5. CUDA 13 itself cannot target Pascal or older
-/// (or Volta sm_70), so those cards are structurally impossible for this bundle.
+/// The bundled CUDA SASS/PTX covers Turing (sm_75), Ampere/Ada (sm_80, sm_86, sm_89) and
+/// Blackwell (sm_120/sm_120a). CUDA binary compatibility lets an sm_80 cubin run on any 8.x card
+/// and the sm_120 cubin on 12.x; a 7.x card must be 7.5. CUDA 13 itself cannot target Pascal or
+/// older (or Volta sm_70); those cards fall through to the experimental Vulkan bundle.
 fn runs_bundled_kernels((major, minor): (u32, u32)) -> bool {
     (major == 7 && minor == 5) || major == 8 || major == 12
 }
 
 /// True when a card name, on a probe that could not read the compute capability, is clearly older
-/// than Turing and therefore cannot run this bundle.
+/// than Turing and therefore not covered by the CUDA bundle.
 fn looks_pre_turing(name: &str) -> bool {
     let name = name.to_ascii_uppercase();
     ["GTX 10", "GTX 9", "GTX 7", "GT 10", "GT 9", "P100", "P40", "P4", "V100", "TITAN V", "TITAN X", "QUADRO P", "QUADRO V", "TESLA P", "TESLA V", "TESLA K", "MX", "K80", "K40", "K20"]
@@ -99,32 +224,68 @@ fn looks_pre_turing(name: &str) -> bool {
         .any(|old| name.contains(old))
 }
 
-/// The release supports Windows x64 on NVIDIA cards whose compute capability is covered by the
-/// bundled kernels: Turing (sm_75), Ampere/Ada (sm_80, sm_86, sm_89) and Blackwell (sm_120). The
-/// only card the bundle was tested on is sm_89 (RTX 40); every other supported card downloads and
-/// starts with one short "not tested on this card" warning. Only an operating system other than
-/// Windows x64, a non-NVIDIA GPU, no real GPU, or a card older than Turing (structurally
-/// impossible: CUDA 13 cannot target it and the bundle has no kernels for it) is refused.
+/// A card's vendor and architecture choose its bundle. Windows x64 + an NVIDIA card on GPU0
+/// whose compute capability the CUDA bundle covers keeps the hybrid CUDA bundle: sm_89 (RTX 40)
+/// has no warning, every other covered card gets the one-line `untested_gpu` warning (Turing
+/// through Blackwell, multi-arch v0.1.1). AMD, Intel, pre-Turing NVIDIA (Pascal/Volta/Maxwell,
+/// which CUDA 13 cannot target) and any other real NVIDIA card get the vendor-neutral Vulkan
+/// standalone bundle with the one-line `vulkan_experimental` warning instead of a refusal; the
+/// chosen card is the best discrete card (integrated is a fallback). No real GPU, unknown vendor
+/// or another OS gets one short reason.
 pub fn support(hw: &HardwareProfile) -> Support {
     if !cfg!(all(windows, target_arch = "x86_64")) {
-        return Support { supported: false, reason: Some("unsupported_os"), warning: None };
+        return unsupported("unsupported_os");
     }
-    // The managed hybrid stack always runs on GPU0 (the first real card), so only that card decides support.
-    let Some(gpu) = hw.gpus.iter().find(|g| !g.virtual_display) else {
-        return Support { supported: false, reason: Some("unsupported_gpu"), warning: None };
+    // The managed hybrid stack always runs on GPU0 (the first real card), so CUDA support is decided by GPU0.
+    let primary = hw.gpus.iter().find(|g| !g.virtual_display);
+    let Some(gpu) = primary else { return unsupported("unsupported_gpu") };
+    if gpu.vendor == GpuVendor::Nvidia {
+        let cuda: Option<Option<&'static str>> = match parse_cc(gpu.compute_capability.as_deref()) {
+            Some(cc) if runs_bundled_kernels(cc) => Some(if cc == (8, 9) { None } else { Some("untested_gpu") }),
+            Some(_) => None, // pre-Turing CUDA (Pascal/Volta/Maxwell): Vulkan experimental
+            None if looks_pre_turing(&gpu.name) => None,
+            // Unknown compute capability and not clearly older: let CUDA try with the warning, as before.
+            None => Some(Some("untested_gpu")),
+        };
+        if let Some(warning) = cuda {
+            return Support {
+                supported: true,
+                reason: None,
+                warning,
+                bundle: Some(BundleId::CudaHybrid.id()),
+                kind: Some(BundleId::CudaHybrid.kind()),
+            };
+        }
+    }
+    let real: Vec<&GpuInfo> = hw.gpus.iter().filter(|g| !g.virtual_display).collect();
+    let Some(card) = hw.best_gpu().or_else(|| real.first().copied()) else { return unsupported("unsupported_gpu") };
+    if !matches!(card.vendor, GpuVendor::Nvidia | GpuVendor::Amd | GpuVendor::Intel) {
+        return unsupported("unsupported_gpu");
+    }
+    // An integrated GPU reports shared system RAM as its VRAM (e.g. Radeon 610M shows ~16 GB);
+    // the model still needs ~28 GiB of real RAM for GPU buffers plus CPU/offloaded MoE experts.
+    let available_ram_mib = hw
+        .memory
+        .as_ref()
+        .map(|m| m.free_bytes / (1024 * 1024))
+        .unwrap_or_else(|| card.vram_total_mib.unwrap_or(0));
+    let warning = if card.integrated && available_ram_mib < IGPU_RAM_NEED_MIB {
+        "igpu_ram_short"
+    } else {
+        "vulkan_experimental"
     };
-    if gpu.vendor != GpuVendor::Nvidia {
-        return Support { supported: false, reason: Some("unsupported_gpu"), warning: None };
+    Support {
+        supported: true,
+        reason: None,
+        warning: Some(warning),
+        bundle: Some(BundleId::VulkanStandalone.id()),
+        kind: Some(BundleId::VulkanStandalone.kind()),
     }
-    match parse_cc(gpu.compute_capability.as_deref()) {
-        Some(cc) if !runs_bundled_kernels(cc) => Support { supported: false, reason: Some("unsupported_gpu"), warning: None },
-        Some((8, 9)) => Support { supported: true, reason: None, warning: None },
-        Some(_) => Support { supported: true, reason: None, warning: Some("untested_gpu") },
-        None if looks_pre_turing(&gpu.name) => Support { supported: false, reason: Some("unsupported_gpu"), warning: None },
-        // The probe could not read the compute capability and the name is not known to be older:
-        // nothing structural rules the card out, so let the person try with the same warning.
-        None => Support { supported: true, reason: None, warning: Some("untested_gpu") },
-    }
+}
+
+/// The GPU the Vulkan bundle will run on: the best discrete real card, else the first real card.
+pub fn selected_gpu<'a>(hw: &'a HardwareProfile) -> Option<&'a GpuInfo> {
+    hw.best_gpu().or_else(|| hw.gpus.iter().find(|g| !g.virtual_display))
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -140,7 +301,7 @@ pub struct LiveEngineStatus {
     /// True only when a complete installation is present (the pinned engine folder or a dev folder
     /// is merged in by the desktop layer).
     pub installed: bool,
-    /// Whether this PC/OS can run the pinned release at all.
+    /// Whether this PC/OS can run a pinned release at all.
     pub supported: bool,
     /// `installed`, `not_installed`, `incomplete`, `corrupt` or `unsupported`.
     pub state: String,
@@ -155,12 +316,16 @@ pub struct LiveEngineStatus {
     pub asset: AssetInfo,
     /// Short reason when `supported` is false.
     pub reason: Option<&'static str>,
-    /// Short warning when the card is supported but was not tested on this bundle (`untested_gpu`).
+    /// Bundle chosen for this PC: `cuda_hybrid` or `vulkan_standalone`.
+    pub bundle: Option<&'static str>,
+    /// `hybrid` or `llama_cpp`.
+    pub kind: Option<&'static str>,
+    /// One short warning when supported but experimental (`vulkan_experimental`).
     pub warning: Option<&'static str>,
 }
 
-fn asset_info() -> AssetInfo {
-    AssetInfo { name: ASSET_NAME.to_string(), url: ASSET_URL.to_string(), size: ASSET_SIZE, sha256: ASSET_SHA256.to_string() }
+fn asset_info(spec: &BundleSpec) -> AssetInfo {
+    AssetInfo { name: spec.asset_name.to_string(), url: spec.asset_url.to_string(), size: spec.asset_size, sha256: spec.asset_sha256.to_string() }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -177,42 +342,51 @@ struct Receipt {
     version: String,
     tag: String,
     platform: String,
+    /// Empty on receipts written before bundle selection (schema 1 = CUDA hybrid).
+    #[serde(default)]
+    bundle: String,
     asset: ReceiptAsset,
     server_exe: String,
     server_size: u64,
     server_sha256: String,
-    poly_exe: String,
-    poly_size: u64,
-    poly_sha256: String,
+    #[serde(default)]
+    poly_exe: Option<String>,
+    #[serde(default)]
+    poly_size: Option<u64>,
+    #[serde(default)]
+    poly_sha256: Option<String>,
     installed_at: String,
 }
 
 impl Receipt {
-    fn expected() -> Receipt {
+    fn expected(spec: &BundleSpec) -> Receipt {
         Receipt {
-            schema: 1,
+            schema: 2,
             component: COMPONENT_ID.into(),
-            version: VERSION.into(),
-            tag: TAG.into(),
+            version: spec.version.into(),
+            tag: spec.tag.into(),
             platform: WINDOWS_X64_PLATFORM.into(),
-            asset: ReceiptAsset { name: ASSET_NAME.into(), size: ASSET_SIZE, sha256: ASSET_SHA256.into() },
+            bundle: spec.id.id().into(),
+            asset: ReceiptAsset { name: spec.asset_name.into(), size: spec.asset_size, sha256: spec.asset_sha256.into() },
             server_exe: SERVER_EXE.into(),
-            server_size: SERVER_EXE_SIZE,
-            server_sha256: SERVER_EXE_SHA256.into(),
-            poly_exe: POLY_EXE.into(),
-            poly_size: POLY_EXE_SIZE,
-            poly_sha256: POLY_EXE_SHA256.into(),
+            server_size: spec.server_size,
+            server_sha256: spec.server_sha256.into(),
+            poly_exe: spec.poly.map(|(n, _, _)| n.to_string()),
+            poly_size: spec.poly.map(|(_, s, _)| s),
+            poly_sha256: spec.poly.map(|(_, _, h)| h.to_string()),
             installed_at: String::new(),
         }
     }
 
-    fn proves(&self) -> bool {
-        let want = Receipt::expected();
-        self.schema == want.schema
-            && self.component == want.component
+    fn proves(&self, spec: &BundleSpec) -> bool {
+        let want = Receipt::expected(spec);
+        let bundle_ok = self.bundle == want.bundle
+            || (self.bundle.is_empty() && spec.id == BundleId::CudaHybrid && self.schema == 1);
+        self.component == want.component
             && self.version == want.version
             && self.tag == want.tag
             && self.platform == want.platform
+            && bundle_ok
             && self.asset == want.asset
             && self.server_exe == want.server_exe
             && self.server_size == want.server_size
@@ -220,6 +394,7 @@ impl Receipt {
             && self.poly_exe == want.poly_exe
             && self.poly_size == want.poly_size
             && self.poly_sha256 == want.poly_sha256
+            && (self.schema == 1 || self.schema == want.schema)
     }
 }
 
@@ -228,38 +403,51 @@ pub fn component_root(lib: &Library) -> PathBuf {
     lib.root().join("components").join(COMPONENT_ID)
 }
 
-/// Where the pinned version installs for Windows x64. Empty until installed.
+/// Where a pinned bundle installs for Windows x64. Empty until installed.
+pub fn target_dir_for(lib: &Library, spec: &BundleSpec) -> PathBuf {
+    component_root(lib).join(spec.version).join(spec.platform_dir)
+}
+
+/// Where the CUDA hybrid bundle installs (kept for existing callers/tests).
 pub fn target_dir(lib: &Library) -> PathBuf {
-    component_root(lib).join(VERSION).join(WINDOWS_X64_PLATFORM)
+    target_dir_for(lib, &CUDA_HYBRID)
 }
 
 fn partial_dir_for(target: &Path) -> PathBuf {
     PathBuf::from(format!("{}.partial", target.display()))
 }
 
-fn status_from(dir: PathBuf, installed: bool, state: &str, support: &Support) -> LiveEngineStatus {
+fn status_from(dir: PathBuf, installed: bool, state: &str, support: &Support, spec: &BundleSpec) -> LiveEngineStatus {
     let license = installed.then(|| dir.join("licenses").join("Plinth-Live-Engine-LICENSE.txt"));
     LiveEngineStatus {
         installed,
         supported: support.supported,
         state: if !support.supported && !installed { "unsupported".into() } else { state.to_string() },
-        pinned_version: VERSION.to_string(),
-        version: installed.then(|| VERSION.to_string()),
+        pinned_version: spec.version.to_string(),
+        version: installed.then(|| spec.version.to_string()),
         dir,
         component_dir: PathBuf::new(),
-        platform: support.supported.then_some(WINDOWS_X64_PLATFORM),
+        platform: support.supported.then_some(spec.platform_dir),
         license,
-        download_bytes: if support.supported { ASSET_SIZE } else { 0 },
-        asset: asset_info(),
+        download_bytes: if support.supported { spec.asset_size } else { 0 },
+        asset: asset_info(spec),
         reason: support.reason,
+        bundle: support.bundle,
+        kind: support.kind,
         warning: support.warning,
     }
 }
 
-fn installed_status(lib: &Library) -> LiveEngineStatus {
-    let dir = target_dir(lib);
-    let sup = Support { supported: true, reason: None, warning: None };
-    let mut st = status_from(dir, true, "installed", &sup);
+fn installed_status(lib: &Library, spec: &BundleSpec) -> LiveEngineStatus {
+    let dir = target_dir_for(lib, spec);
+    let sup = Support {
+        supported: true,
+        reason: None,
+        warning: if spec.id == BundleId::VulkanStandalone { Some("vulkan_experimental") } else { None },
+        bundle: Some(spec.id.id()),
+        kind: Some(spec.id.kind()),
+    };
+    let mut st = status_from(dir, true, "installed", &sup, spec);
     st.component_dir = component_root(lib);
     st
 }
@@ -332,16 +520,21 @@ fn read_receipt(dir: &Path) -> Option<Receipt> {
     serde_json::from_slice(&fs::read(dir.join(RECEIPT)).ok()?).ok()
 }
 
-/// A healthy copy has a matching receipt and regular executables of the pinned sizes.
-fn healthy(dir: &Path) -> std::result::Result<bool, Error> {
+/// A healthy copy has a matching receipt, regular executables of the pinned sizes and the
+/// bundle's required notice files.
+fn healthy(dir: &Path, spec: &BundleSpec) -> std::result::Result<bool, Error> {
     if !is_real_dir(dir)? {
         return Ok(false);
     }
     let Some(receipt) = read_receipt(dir) else { return Ok(false) };
-    if !receipt.proves() {
+    if !receipt.proves(spec) {
         return Ok(false);
     }
-    for (name, size) in [(SERVER_EXE, SERVER_EXE_SIZE), (POLY_EXE, POLY_EXE_SIZE)] {
+    let mut exes = vec![(SERVER_EXE, spec.server_size)];
+    if let Some((name, size, _)) = spec.poly {
+        exes.push((name, size));
+    }
+    for (name, size) in exes {
         let path = dir.join(name);
         if !is_regular_file(&path)? {
             return Ok(false);
@@ -351,8 +544,10 @@ fn healthy(dir: &Path) -> std::result::Result<bool, Error> {
             return Ok(false);
         }
     }
-    if !is_regular_file(&dir.join("THIRD_PARTY_NOTICES.md"))? || !is_regular_file(&dir.join("licenses/Plinth-Live-Engine-LICENSE.txt"))? {
-        return Ok(false);
+    for rel in spec.required_files {
+        if !is_regular_file(&dir.join(rel))? {
+            return Ok(false);
+        }
     }
     Ok(true)
 }
@@ -360,23 +555,24 @@ fn healthy(dir: &Path) -> std::result::Result<bool, Error> {
 /// Current state of the pinned Live engine in `lib`. Reads the library only; starts nothing.
 pub fn status(lib: &Library, hw: &HardwareProfile) -> LiveEngineStatus {
     let sup = support(hw);
-    let dir = target_dir(lib);
+    let spec = sup.bundle.and_then(BundleId::parse).map(|b| b.spec()).unwrap_or(&CUDA_HYBRID);
+    let dir = target_dir_for(lib, spec);
     let mut st = if check_real_dir_if_exists(&lib.root().join("components")).is_err()
         || check_real_dir_if_exists(&component_root(lib)).is_err()
-        || check_real_dir_if_exists(&component_root(lib).join(VERSION)).is_err()
+        || check_real_dir_if_exists(&component_root(lib).join(spec.version)).is_err()
     {
-        status_from(dir, false, "corrupt", &sup)
+        status_from(dir, false, "corrupt", &sup, spec)
     } else {
         match fs::symlink_metadata(&dir) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let partial = partial_dir_for(&dir);
                 let state = if fs::symlink_metadata(&partial).is_ok() { "incomplete" } else { "not_installed" };
-                status_from(dir, false, state, &sup)
+                status_from(dir, false, state, &sup, spec)
             }
-            Err(_) => status_from(dir, false, "corrupt", &sup),
-            Ok(_) => match healthy(&dir) {
-                Ok(true) => status_from(dir, true, "installed", &sup),
-                _ => status_from(dir, false, "corrupt", &sup),
+            Err(_) => status_from(dir, false, "corrupt", &sup, spec),
+            Ok(_) => match healthy(&dir, spec) {
+                Ok(true) => status_from(dir, true, "installed", &sup, spec),
+                _ => status_from(dir, false, "corrupt", &sup, spec),
             },
         }
     };
@@ -387,10 +583,18 @@ pub fn status(lib: &Library, hw: &HardwareProfile) -> LiveEngineStatus {
     st
 }
 
-/// Folder of a healthy pinned installation, for starting Live. `None` until installed.
+/// Folder of the healthy pinned bundle chosen for this hardware, for starting Live.
+pub fn installed_dir_for(lib: &Library, hw: &HardwareProfile) -> Option<PathBuf> {
+    let sup = support(hw);
+    let spec = sup.bundle.and_then(BundleId::parse).map(|b| b.spec())?;
+    let dir = target_dir_for(lib, spec);
+    healthy(&dir, spec).ok().filter(|ok| *ok).map(|_| dir)
+}
+
+/// Folder of a healthy pinned CUDA hybrid installation (kept for existing callers).
 pub fn installed_dir(lib: &Library) -> Option<PathBuf> {
     let dir = target_dir(lib);
-    healthy(&dir).ok().filter(|ok| *ok).map(|_| dir)
+    healthy(&dir, &CUDA_HYBRID).ok().filter(|ok| *ok).map(|_| dir)
 }
 
 /// Where the pinned engine executable lives, without reading/hashing the component.
@@ -435,12 +639,20 @@ fn clean_partial(partial: &Path) -> Result<()> {
 /// How many bytes the install still needs on the library volume: the archive (when it is not
 /// already complete or preallocated) plus the unpacked files. `reserve` keeps the downloader's
 /// free-space reserve.
+pub fn bytes_needed_for_install_with_archive_for(spec: &BundleSpec, archive_present: bool, archive_allocated: u64) -> u64 {
+    spec.unpacked_bytes + if archive_present { 0 } else { spec.asset_size.saturating_sub(archive_allocated.min(spec.asset_size)) }
+}
+
 pub fn bytes_needed_for_install_with_archive(archive_present: bool, archive_allocated: u64) -> u64 {
-    UNPACKED_BYTES + if archive_present { 0 } else { ASSET_SIZE.saturating_sub(archive_allocated.min(ASSET_SIZE)) }
+    bytes_needed_for_install_with_archive_for(&CUDA_HYBRID, archive_present, archive_allocated)
+}
+
+pub fn bytes_needed_for_install_for(spec: &BundleSpec, archive_present: bool) -> u64 {
+    bytes_needed_for_install_with_archive_for(spec, archive_present, 0)
 }
 
 pub fn bytes_needed_for_install(archive_present: bool) -> u64 {
-    bytes_needed_for_install_with_archive(archive_present, 0)
+    bytes_needed_for_install_for(&CUDA_HYBRID, archive_present)
 }
 
 /// Checks free space before a byte is written, with a readable refusal instead of a failure in
@@ -463,8 +675,8 @@ pub fn check_free_space(dir: &Path, needed: u64, reserve: u64) -> Result<()> {
     Ok(())
 }
 
-fn fetch_archive(lib: &Library, options: &InstallOptions, sink: &dyn Progress) -> Result<PathBuf> {
-    let dest = lib.downloads_dir().join(ASSET_NAME);
+fn fetch_archive(lib: &Library, options: &InstallOptions, sink: &dyn Progress, spec: &BundleSpec) -> Result<PathBuf> {
+    let dest = lib.downloads_dir().join(spec.asset_name);
     fs::create_dir_all(lib.downloads_dir()).at(&lib.downloads_dir())?;
     if reparse::cache_file_kind(&dest) == reparse::CacheFileKind::Protected {
         return Err(Error::Unsupported(format!(
@@ -475,17 +687,17 @@ fn fetch_archive(lib: &Library, options: &InstallOptions, sink: &dyn Progress) -
     if sink.cancelled() {
         return Err(Error::Cancelled);
     }
-    let archive_ready = fs::metadata(&dest).is_ok_and(|m| m.is_file() && m.len() == ASSET_SIZE);
+    let archive_ready = fs::metadata(&dest).is_ok_and(|m| m.is_file() && m.len() == spec.asset_size);
     let downloads = lib.downloads_dir();
-    let (part_path, _) = plinth_runtime::download::state::part_paths(&downloads, "asset", &ASSET_SHA256[..16], ASSET_NAME);
+    let (part_path, _) = plinth_runtime::download::state::part_paths(&downloads, "asset", &spec.asset_sha256[..16], spec.asset_name);
     let archive_allocated = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
     let reserve = plinth_runtime::download::DEFAULT_SPACE_RESERVE_BYTES;
-    check_free_space(&downloads, bytes_needed_for_install_with_archive(archive_ready, archive_allocated), reserve)?;
+    check_free_space(&downloads, bytes_needed_for_install_with_archive_for(spec, archive_ready, archive_allocated), reserve)?;
     let request = DownloadRequest {
-        urls: options.mirrors.candidates(ASSET_URL),
+        urls: options.mirrors.candidates(spec.asset_url),
         dest: dest.clone(),
-        expected_sha256: ASSET_SHA256.to_string(),
-        expected_size: ASSET_SIZE,
+        expected_sha256: spec.asset_sha256.to_string(),
+        expected_size: spec.asset_size,
     };
     let result = match &options.downloader {
         Some(dl) => dl.download(&request, sink),
@@ -495,34 +707,34 @@ fn fetch_archive(lib: &Library, options: &InstallOptions, sink: &dyn Progress) -
         }
     };
     result.map_err(|e| match e {
-        Error::Download { url, reason } => Error::Download { url, reason: format!("{} ({}) could not be fetched: {reason}", ASSET_NAME, ASSET_SIZE) },
+        Error::Download { url, reason } => Error::Download { url, reason: format!("{} ({}) could not be fetched: {reason}", spec.asset_name, spec.asset_size) },
         other => other,
     })?;
     Ok(dest)
 }
 
 /// Checks the archive bytes against the compile-time pin after the downloader returned.
-fn verify_archive(path: &Path) -> Result<()> {
+fn verify_archive(path: &Path, spec: &BundleSpec) -> Result<()> {
     let meta = fs::symlink_metadata(path).at(path)?;
     if reparse::metadata_is_link(path, &meta) || !meta.is_file() {
         return Err(Error::Unsupported(format!("{} is not a regular downloaded archive", path.display())));
     }
     let actual_size = meta.len();
-    if actual_size != ASSET_SIZE {
-        return Err(Error::SizeMismatch { path: path.to_path_buf(), expected: ASSET_SIZE, actual: actual_size });
+    if actual_size != spec.asset_size {
+        return Err(Error::SizeMismatch { path: path.to_path_buf(), expected: spec.asset_size, actual: actual_size });
     }
     let actual_sha = sha256_file(path)?;
-    if !actual_sha.eq_ignore_ascii_case(ASSET_SHA256) {
-        return Err(Error::HashMismatch { path: path.to_path_buf(), expected: ASSET_SHA256.to_string(), actual: actual_sha });
+    if !actual_sha.eq_ignore_ascii_case(spec.asset_sha256) {
+        return Err(Error::HashMismatch { path: path.to_path_buf(), expected: spec.asset_sha256.to_string(), actual: actual_sha });
     }
     Ok(())
 }
 
-fn verify_exe(dir: &Path, name: &str, size: u64, sha: &str) -> Result<()> {
+fn verify_exe(dir: &Path, name: &str, size: u64, sha: &str, archive: &str) -> Result<()> {
     let exe = dir.join(name);
-    let meta = fs::symlink_metadata(&exe).map_err(|e| Error::Archive { archive: PathBuf::from(ASSET_NAME), reason: format!("the archive has no {name} ({e})") })?;
+    let meta = fs::symlink_metadata(&exe).map_err(|e| Error::Archive { archive: PathBuf::from(archive), reason: format!("the archive has no {name} ({e})") })?;
     if reparse::metadata_is_link(&exe, &meta) || !meta.is_file() {
-        return Err(Error::Archive { archive: PathBuf::from(ASSET_NAME), reason: format!("{name} is not a regular file in the archive") });
+        return Err(Error::Archive { archive: PathBuf::from(archive), reason: format!("{name} is not a regular file in the archive") });
     }
     if meta.len() != size {
         return Err(Error::SizeMismatch { path: exe, expected: size, actual: meta.len() });
@@ -535,14 +747,16 @@ fn verify_exe(dir: &Path, name: &str, size: u64, sha: &str) -> Result<()> {
     Ok(())
 }
 
-fn verify_extracted(dir: &Path) -> Result<()> {
-    verify_exe(dir, SERVER_EXE, SERVER_EXE_SIZE, SERVER_EXE_SHA256)?;
-    verify_exe(dir, POLY_EXE, POLY_EXE_SIZE, POLY_EXE_SHA256)?;
-    for rel in ["THIRD_PARTY_NOTICES.md", "licenses/Plinth-Live-Engine-LICENSE.txt", "licenses/runtime/NVIDIA-CUDA-EULA.txt"] {
+fn verify_extracted(dir: &Path, spec: &BundleSpec) -> Result<()> {
+    verify_exe(dir, SERVER_EXE, spec.server_size, spec.server_sha256, spec.asset_name)?;
+    if let Some((name, size, sha)) = spec.poly {
+        verify_exe(dir, name, size, sha, spec.asset_name)?;
+    }
+    for rel in spec.required_files {
         let p = dir.join(rel);
-        let meta = fs::symlink_metadata(&p).map_err(|e| Error::Archive { archive: PathBuf::from(ASSET_NAME), reason: format!("the archive has no {rel} ({e})") })?;
+        let meta = fs::symlink_metadata(&p).map_err(|e| Error::Archive { archive: PathBuf::from(spec.asset_name), reason: format!("the archive has no {rel} ({e})") })?;
         if reparse::metadata_is_link(&p, &meta) || !meta.is_file() {
-            return Err(Error::Archive { archive: PathBuf::from(ASSET_NAME), reason: format!("{rel} is not a regular file in the archive") });
+            return Err(Error::Archive { archive: PathBuf::from(spec.asset_name), reason: format!("{rel} is not a regular file in the archive") });
         }
     }
     Ok(())
@@ -679,20 +893,20 @@ fn publish(partial: &Path, target: &Path, sink: &dyn Progress) -> Result<()> {
     }
 }
 
-fn install_package(lib: &Library, sink: &dyn Progress, options: &InstallOptions) -> Result<LiveEngineStatus> {
+fn install_package(lib: &Library, sink: &dyn Progress, options: &InstallOptions, spec: &BundleSpec) -> Result<LiveEngineStatus> {
     let _lock = lock_component(lib)?;
     let components = lib.root().join("components");
     let root = component_root(lib);
-    let version_dir = root.join(VERSION);
+    let version_dir = root.join(spec.version);
     check_real_dir_if_exists(&components)?;
     check_real_dir_if_exists(&root)?;
     check_real_dir_if_exists(&version_dir)?;
-    let target = target_dir(lib);
+    let target = target_dir_for(lib, spec);
     let partial = partial_dir_for(&target);
 
-    if healthy(&target)? {
+    if healthy(&target, spec)? {
         clean_partial(&partial)?;
-        return Ok(installed_status(lib));
+        return Ok(installed_status(lib, spec));
     }
     if sink.cancelled() {
         return Err(Error::Cancelled);
@@ -708,8 +922,8 @@ fn install_package(lib: &Library, sink: &dyn Progress, options: &InstallOptions)
     fs::create_dir(&partial).at(&partial)?;
 
     let result = (|| -> Result<()> {
-        let archive = fetch_archive(lib, options, sink)?;
-        verify_archive(&archive)?;
+        let archive = fetch_archive(lib, options, sink, spec)?;
+        verify_archive(&archive, spec)?;
         if sink.cancelled() {
             return Err(Error::Cancelled);
         }
@@ -718,8 +932,8 @@ fn install_package(lib: &Library, sink: &dyn Progress, options: &InstallOptions)
         if sink.cancelled() {
             return Err(Error::Cancelled);
         }
-        verify_extracted(&partial)?;
-        let mut receipt = Receipt::expected();
+        verify_extracted(&partial, spec)?;
+        let mut receipt = Receipt::expected(spec);
         receipt.installed_at = utc_iso(SystemTime::now());
         let receipt_path = partial.join(RECEIPT);
         fs::write(&receipt_path, serde_json::to_vec_pretty(&receipt).expect("json")).at(&receipt_path)?;
@@ -736,20 +950,25 @@ fn install_package(lib: &Library, sink: &dyn Progress, options: &InstallOptions)
 
     // A completed install removes its verified archive; a cancelled/failed one keeps it so the
     // next attempt can reuse or resume it.
-    let archive = lib.downloads_dir().join(ASSET_NAME);
+    let archive = lib.downloads_dir().join(spec.asset_name);
     if reparse::cache_file_kind(&archive) != reparse::CacheFileKind::Protected {
         let _ = fs::remove_file(&archive);
     }
-    Ok(installed_status(lib))
+    Ok(installed_status(lib, spec))
 }
 
-/// Installs the pinned engine component into `<library>/components/live-engine`. A healthy copy
-/// makes this a no-op; a cancelled/failed attempt leaves the verified partial archive for resume.
-pub fn install(lib: &Library, sink: &dyn Progress, options: &InstallOptions) -> Result<LiveEngineStatus> {
+/// Installs the pinned bundle chosen for this hardware into `<library>/components/live-engine`.
+/// A healthy copy makes this a no-op; a cancelled/failed attempt leaves the archive for resume.
+pub fn install_bundle(lib: &Library, sink: &dyn Progress, options: &InstallOptions, bundle: BundleId) -> Result<LiveEngineStatus> {
     if !cfg!(all(windows, target_arch = "x86_64")) {
         return Err(Error::Unsupported("The Live engine is available only for Windows x64".into()));
     }
-    install_package(lib, sink, options)
+    install_package(lib, sink, options, bundle.spec())
+}
+
+/// Installs the CUDA hybrid bundle (kept for existing callers).
+pub fn install(lib: &Library, sink: &dyn Progress, options: &InstallOptions) -> Result<LiveEngineStatus> {
+    install_bundle(lib, sink, options, BundleId::CudaHybrid)
 }
 
 #[cfg(test)]
@@ -789,81 +1008,136 @@ mod tests {
     }
 
     #[test]
-    fn pins_match_the_v0_1_1_release() {
+    fn pins_match_the_published_v0_1_1_cuda_release_and_the_draft_vulkan_bundle() {
         assert_eq!(VERSION, "0.1.1");
         assert_eq!(TAG, "v0.1.1");
+        assert_eq!(VULKAN_VERSION, "0.1.2");
+        assert_eq!(VULKAN_TAG, "v0.1.2");
         assert!(ASSET_URL.ends_with(&format!("/{TAG}/{ASSET_NAME}")));
         assert_eq!(ASSET_SHA256.len(), 64);
         assert_eq!(SERVER_EXE_SHA256.len(), 64);
         assert_eq!(POLY_EXE_SHA256.len(), 64);
-        assert!(ASSET_SIZE > 600_000_000);
+        assert!(ASSET_SIZE > 700_000_000);
         assert_eq!(bytes_needed_for_install(false), ASSET_SIZE + UNPACKED_BYTES);
         assert_eq!(bytes_needed_for_install(true), UNPACKED_BYTES);
         assert_eq!(bytes_needed_for_install_with_archive(false, ASSET_SIZE), UNPACKED_BYTES, "a preallocated archive needs no extra space");
         assert_eq!(bytes_needed_for_install_with_archive(false, ASSET_SIZE / 2), UNPACKED_BYTES + ASSET_SIZE - ASSET_SIZE / 2, "only the unallocated archive tail counts");
+        let vk = &VULKAN_STANDALONE;
+        assert_eq!(vk.id, BundleId::VulkanStandalone);
+        assert!(vk.poly.is_none());
+        assert_eq!(vk.asset_sha256.len(), 64);
+        assert_eq!(vk.server_sha256.len(), 64);
+        assert!(vk.asset_size < ASSET_SIZE / 10, "Vulkan bundle is an order of magnitude smaller than the CUDA hybrid bundle");
+        assert!(VULKAN_ASSET_URL.ends_with(&format!("/{VULKAN_TAG}/{VULKAN_ASSET_NAME}")));
+        assert!(vk.required_files.contains(&"THIRD_PARTY_NOTICES.md"));
+        assert!(vk.required_files.contains(&"licenses/Plinth-Live-Engine-LICENSE.txt"));
+        assert!(vk.required_files.contains(&"licenses/vulkan/shaderc-LICENSE.txt"));
+        assert_eq!(bytes_needed_for_install_for(vk, false), VULKAN_ASSET_SIZE + VULKAN_UNPACKED_BYTES);
+        assert_eq!(bytes_needed_for_install_for(vk, true), VULKAN_UNPACKED_BYTES);
+        assert_eq!(BundleId::parse("vulkan_standalone"), Some(BundleId::VulkanStandalone));
+        assert_eq!(BundleId::parse("cuda_hybrid"), Some(BundleId::CudaHybrid));
     }
 
     #[test]
-    fn support_is_windows_x64_turing_or_newer_with_untested_warning_except_sm89() {
+    fn support_keeps_cuda_for_covered_nvidia_and_sends_amd_intel_and_pre_turing_to_vulkan() {
         let windows = cfg!(all(windows, target_arch = "x86_64"));
+        // RTX 40 sm_89: tested CUDA hybrid, no warning.
         let rtx4080 = hw(vec![gpu("NVIDIA GeForce RTX 4080 SUPER", GpuVendor::Nvidia, Some("8.9"))]);
+        let st = support(&rtx4080);
         if windows {
-            assert_eq!(support(&rtx4080), Support { supported: true, reason: None, warning: None }, "sm_89 is the tested card");
+            assert_eq!(st, Support { supported: true, reason: None, warning: None, bundle: Some("cuda_hybrid"), kind: Some("hybrid") });
         } else {
-            assert_eq!(support(&rtx4080), Support { supported: false, reason: Some("unsupported_os"), warning: None });
+            assert_eq!(st.reason, Some("unsupported_os"));
+            assert!(!st.supported);
+            assert_eq!(st.bundle, None);
         }
-        for (name, cc) in [
-            ("NVIDIA GeForce RTX 2080 Ti", "7.5"),
-            ("NVIDIA GeForce GTX 1660", "7.5"),
-            ("NVIDIA A100", "8.0"),
-            ("NVIDIA GeForce RTX 3090", "8.6"),
-            ("NVIDIA GeForce RTX 5070 Ti", "12.0"),
-        ] {
+        // Other Turing/Ampere/Blackwell cards: CUDA hybrid with the one-line untested_gpu warning (as PR #821).
+        for (name, cc) in [("NVIDIA GeForce RTX 3080", "8.6"), ("NVIDIA GeForce RTX 3090", "8.6"), ("NVIDIA GeForce RTX 5070 Ti", "12.0"), ("NVIDIA GeForce RTX 2080 Ti", "7.5")] {
             let st = support(&hw(vec![gpu(name, GpuVendor::Nvidia, Some(cc))]));
-            if windows {
-                assert_eq!(st, Support { supported: true, reason: None, warning: Some("untested_gpu") }, "{name} sm_{cc}");
-            } else {
-                assert_eq!(st, Support { supported: false, reason: Some("unsupported_os"), warning: None }, "{name} on non-Windows");
-            }
-        }
-        for (name, cc) in [("NVIDIA GeForce GTX 1080", "6.1"), ("NVIDIA TITAN V", "7.0"), ("NVIDIA Tesla P100", "6.0")] {
-            let old = support(&hw(vec![gpu(name, GpuVendor::Nvidia, Some(cc))]));
-            assert!(!old.supported, "{name} sm_{cc} is structurally impossible for CUDA 13");
-            assert_eq!(old.warning, None);
-            if windows {
-                assert_eq!(old.reason, Some("unsupported_gpu"));
-            } else {
-                assert_eq!(old.reason, Some("unsupported_os"));
-            }
-        }
-        let mixed = hw(vec![gpu("RTX 3090", GpuVendor::Nvidia, Some("8.6")), gpu("RTX 4080", GpuVendor::Nvidia, Some("8.9"))]);
-        let mixed_st = support(&mixed);
-        assert_eq!(mixed_st.supported, windows, "the hybrid engine runs on GPU0, so GPU1 does not decide");
-        if windows {
-            assert_eq!(mixed_st.warning, Some("untested_gpu"), "GPU0 is the untested Ampere card");
-        }
-        let mixed_old = hw(vec![gpu("GTX 1080", GpuVendor::Nvidia, Some("6.1")), gpu("RTX 4080", GpuVendor::Nvidia, Some("8.9"))]);
-        assert!(!support(&mixed_old).supported, "a supported GPU1 does not rescue an impossible GPU0");
-        let amd = hw(vec![gpu("AMD Radeon RX 7900 XTX", GpuVendor::Amd, None)]);
-        assert!(!support(&amd).supported);
-        let none = hw(vec![]);
-        assert!(!support(&none).supported);
-    }
-
-    #[test]
-    fn a_missing_compute_capability_uses_the_name_only_to_refuse_cards_older_than_turing() {
-        let windows = cfg!(all(windows, target_arch = "x86_64"));
-        let old = support(&hw(vec![gpu("NVIDIA GeForce GTX 1080", GpuVendor::Nvidia, None)]));
-        assert!(!old.supported);
-        if windows {
-            assert_eq!(old.reason, Some("unsupported_gpu"));
-        }
-        for name in ["NVIDIA GeForce RTX 4090", "NVIDIA GeForce RTX 3080", "NVIDIA GeForce RTX 2080"] {
-            let st = support(&hw(vec![gpu(name, GpuVendor::Nvidia, None)]));
             assert_eq!(st.supported, windows, "{name}");
             if windows {
-                assert_eq!(st.warning, Some("untested_gpu"), "{name} has no compute capability to confirm the tested card");
+                assert_eq!(st.bundle, Some("cuda_hybrid"), "{name}");
+                assert_eq!(st.kind, Some("hybrid"), "{name}");
+                assert_eq!(st.warning, Some("untested_gpu"), "{name}");
             }
+        }
+        // GPU0 covered CUDA card decides (PR #821 multi-GPU rule): 3090 + 4080 stays CUDA with warning.
+        let mixed = hw(vec![gpu("RTX 3090", GpuVendor::Nvidia, Some("8.6")), gpu("RTX 4080", GpuVendor::Nvidia, Some("8.9"))]);
+        if windows {
+            assert_eq!(support(&mixed).bundle, Some("cuda_hybrid"));
+            assert_eq!(support(&mixed).warning, Some("untested_gpu"));
+        }
+        // Pre-Turing NVIDIA (Pascal/Volta): CUDA 13 cannot target them, so Vulkan experimental instead of a refusal.
+        for (name, cc) in [("NVIDIA GeForce GTX 1080", "6.1"), ("NVIDIA Tesla V100", "7.0"), ("NVIDIA GeForce GTX 1080", "6.1")] {
+            let st = support(&hw(vec![gpu(name, GpuVendor::Nvidia, Some(cc))]));
+            assert_eq!(st.supported, windows, "{name}");
+            if windows {
+                assert_eq!(st.bundle, Some("vulkan_standalone"), "{name}");
+                assert_eq!(st.kind, Some("llama_cpp"), "{name}");
+                assert_eq!(st.warning, Some("vulkan_experimental"), "{name}");
+            }
+        }
+        // Unknown compute capability on a clearly old name also goes to Vulkan.
+        let pre = support(&hw(vec![gpu("NVIDIA GeForce GTX 1080", GpuVendor::Nvidia, None)]));
+        assert_eq!(pre.supported, windows);
+        if windows {
+            assert_eq!(pre.bundle, Some("vulkan_standalone"));
+            assert_eq!(pre.warning, Some("vulkan_experimental"));
+        }
+        // Unknown compute capability and not clearly old: CUDA untested warning, as PR #821.
+        let unknown = support(&hw(vec![gpu("NVIDIA Some New Card", GpuVendor::Nvidia, None)]));
+        if windows {
+            assert_eq!(unknown.bundle, Some("cuda_hybrid"));
+            assert_eq!(unknown.warning, Some("untested_gpu"));
+        }
+        // AMD and Intel: experimental Vulkan standalone, best discrete card chosen.
+        let amd = hw(vec![gpu("AMD Radeon RX 7900 XTX", GpuVendor::Amd, None)]);
+        let st = support(&amd);
+        assert_eq!(st.supported, windows);
+        if windows {
+            assert_eq!(st.bundle, Some("vulkan_standalone"));
+            assert_eq!(st.kind, Some("llama_cpp"));
+            assert_eq!(st.warning, Some("vulkan_experimental"));
+            assert_eq!(selected_gpu(&amd).map(|g| g.name.as_str()), Some("AMD Radeon RX 7900 XTX"));
+        }
+        let intel = hw(vec![gpu("Intel(R) Arc(TM) A770 Graphics", GpuVendor::Intel, None)]);
+        let st = support(&intel);
+        assert_eq!(st.supported, windows);
+        if windows {
+            assert_eq!(st.bundle, Some("vulkan_standalone"));
+            assert_eq!(st.warning, Some("vulkan_experimental"));
+        }
+        // AMD iGPU first plus RTX 4080: Vulkan chooses the best discrete card.
+        let mut big = gpu("NVIDIA GeForce RTX 4080 SUPER", GpuVendor::Nvidia, Some("8.9"));
+        big.vram_total_mib = Some(32_760);
+        let mixed_vk = hw(vec![gpu("AMD Radeon(TM) 610M", GpuVendor::Amd, None), big]);
+        if windows {
+            assert_eq!(support(&mixed_vk).bundle, Some("vulkan_standalone"));
+            assert_eq!(support(&mixed_vk).warning, Some("vulkan_experimental"));
+            assert_eq!(selected_gpu(&mixed_vk).map(|g| g.name.as_str()), Some("NVIDIA GeForce RTX 4080 SUPER"));
+        }
+        // Integrated GPU reports shared RAM as VRAM; low free system RAM warns clearly (never refuses).
+        let mut igpu = gpu("AMD Radeon(TM) 610M", GpuVendor::Amd, None);
+        igpu.integrated = true;
+        let mut laptop = hw(vec![igpu.clone()]);
+        laptop.memory = Some(MemoryInfo { total_bytes: 32 << 30, free_bytes: 17 << 30 });
+        let st = support(&laptop);
+        assert_eq!(st.supported, windows);
+        if windows {
+            assert_eq!(st.bundle, Some("vulkan_standalone"));
+            assert_eq!(st.warning, Some("igpu_ram_short"));
+        }
+        let mut desktop_igpu = hw(vec![igpu]);
+        desktop_igpu.memory = Some(MemoryInfo { total_bytes: 64 << 30, free_bytes: 52 << 30 });
+        if windows {
+            assert_eq!(support(&desktop_igpu).warning, Some("vulkan_experimental"));
+        }
+        let none = hw(vec![]);
+        assert!(!support(&none).supported);
+        assert_eq!(support(&none).reason, Some(if windows { "unsupported_gpu" } else { "unsupported_os" }));
+        let other = hw(vec![gpu("Some Accelerator", GpuVendor::Other, None)]);
+        if windows {
+            assert_eq!(support(&other).reason, Some("unsupported_gpu"));
         }
     }
 
@@ -873,7 +1147,9 @@ mod tests {
             return;
         }
         let st = support(&hw(vec![gpu("RTX 4080", GpuVendor::Nvidia, Some("8.9"))]));
-        assert_eq!(st, Support { supported: false, reason: Some("unsupported_os"), warning: None });
+        assert_eq!(st.reason, Some("unsupported_os"));
+        assert!(!st.supported);
+        assert_eq!(st.bundle, None);
     }
 
     #[test]
@@ -885,6 +1161,9 @@ mod tests {
         if cfg!(all(windows, target_arch = "x86_64")) {
             assert_eq!(st.state, "not_installed");
             assert_eq!(st.download_bytes, ASSET_SIZE);
+            assert_eq!(st.bundle, Some("cuda_hybrid"));
+            assert_eq!(st.warning, None);
+            assert_eq!(st.dir, st.component_dir.join(VERSION).join(WINDOWS_X64_PLATFORM));
         } else {
             assert_eq!(st.state, "unsupported");
             assert_eq!(st.reason, Some("unsupported_os"));
@@ -893,38 +1172,39 @@ mod tests {
         assert_eq!(st.pinned_version, "0.1.1");
         assert_eq!(st.asset.sha256, ASSET_SHA256);
         assert_eq!(st.component_dir, lib.root().join("components").join(COMPONENT_ID));
-        assert_eq!(st.dir, st.component_dir.join(VERSION).join(WINDOWS_X64_PLATFORM));
         assert_eq!(installed_dir(&lib), None);
+
+        // AMD/Intel get the Vulkan bundle instead of "unsupported": installable, with one warning.
+        let amd = hw(vec![gpu("AMD Radeon RX 7900 XTX", GpuVendor::Amd, None)]);
+        let st = status(&lib, &amd);
+        assert_eq!(st.supported, cfg!(all(windows, target_arch = "x86_64")));
+        if cfg!(all(windows, target_arch = "x86_64")) {
+            assert_eq!(st.state, "not_installed");
+            assert_eq!(st.bundle, Some("vulkan_standalone"));
+            assert_eq!(st.kind, Some("llama_cpp"));
+            assert_eq!(st.warning, Some("vulkan_experimental"));
+            assert_eq!(st.asset.name, VULKAN_ASSET_NAME);
+            assert_eq!(st.download_bytes, VULKAN_ASSET_SIZE);
+            assert_eq!(st.pinned_version, VULKAN_VERSION);
+            assert_eq!(st.dir, st.component_dir.join(VULKAN_VERSION).join("windows-x64-vulkan"));
+        }
     }
 
     #[test]
-    fn unsupported_hardware_shows_one_short_reason_and_no_download_size() {
+    fn no_real_gpu_or_unknown_vendor_is_the_only_hardware_refusal() {
         let t = tempfile::tempdir().unwrap();
         let lib = Library::new(t.path().join("lib"));
-        let st = status(&lib, &hw(vec![gpu("GTX 1080", GpuVendor::Nvidia, Some("6.1"))]));
+        let none = hw(vec![]);
+        let st = status(&lib, &none);
         assert!(!st.supported);
         assert_eq!(st.state, "unsupported");
+        assert_eq!(st.download_bytes, 0);
         if cfg!(all(windows, target_arch = "x86_64")) {
             assert_eq!(st.reason, Some("unsupported_gpu"));
         }
-        assert_eq!(st.warning, None);
-        assert_eq!(st.download_bytes, 0);
-    }
-
-    #[test]
-    fn untested_turing_and_newer_cards_still_offer_the_download_with_one_short_warning() {
-        if !cfg!(all(windows, target_arch = "x86_64")) {
-            return;
-        }
-        for (name, cc) in [("RTX 2080", "7.5"), ("RTX 3090", "8.6"), ("RTX 5070 Ti", "12.0")] {
-            let t = tempfile::tempdir().unwrap();
-            let lib = Library::new(t.path().join("lib"));
-            let st = status(&lib, &hw(vec![gpu(name, GpuVendor::Nvidia, Some(cc))]));
-            assert!(st.supported, "{name} sm_{cc}");
-            assert_eq!(st.state, "not_installed", "{name} sm_{cc}");
-            assert_eq!(st.reason, None);
-            assert_eq!(st.warning, Some("untested_gpu"));
-            assert_eq!(st.download_bytes, ASSET_SIZE);
+        let other = hw(vec![gpu("Some Accelerator", GpuVendor::Other, None)]);
+        if cfg!(all(windows, target_arch = "x86_64")) {
+            assert_eq!(support(&other).reason, Some("unsupported_gpu"));
         }
     }
 

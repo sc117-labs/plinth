@@ -9,15 +9,39 @@ no cloud service or API key. Chat composer dictation uses the same shared local 
 - **Windows x64** for the managed engine download; Linux x64 builds can still be developed against
   a local engine folder (`PLINTH_LIVE_ENGINE_DIR`) and model (`PLINTH_LIVE_MODEL_DIR`). There is no
   macOS build.
-- **One NVIDIA Turing or newer GPU (GPU0)** for the managed engine: the bundle carries kernels for
-  sm_75 (RTX 20 / GTX 16), sm_80/sm_86 (Ampere, RTX 30 / A-series), sm_89 (Ada, RTX 40) and sm_120
-  (Blackwell, RTX 50). It was built and regression-tested here only on sm_89 (RTX 40); every other
-  listed card downloads and starts with one short "Not tested on this card" warning. Pascal and older
-  (including Volta sm_70) are refused because CUDA 13 dropped offline compilation for them; supporting
-  them would need a separate CUDA 12.x build. Other CUDA 13 targets not in this bundle (Hopper sm_90,
-  Blackwell sm_100/110) would need their architectures added. The hybrid stack binds CUDA to GPU0 only
-  (`CUDA_VISIBLE_DEVICES=0`) and reads its free memory with `nvidia-smi`; the pure llama.cpp path still
-  picks one card only.
+- **One NVIDIA Turing or newer GPU (GPU0)** for the tested CUDA hybrid bundle (v0.1.1): it carries
+  kernels for sm_75 (RTX 20 / GTX 16), sm_80/sm_86 (Ampere, RTX 30 / A-series), sm_89 (Ada, RTX 40)
+  and sm_120 (Blackwell, RTX 50). It was built and regression-tested here only on sm_89 (RTX 40);
+  every other listed card downloads and starts with one short "Not tested on this card"
+  (`untested_gpu`) warning. Other CUDA 13 targets not in this bundle (Hopper sm_90, Blackwell
+  sm_100/110) would need their architectures added. The hybrid stack binds CUDA to GPU0 only
+  (`CUDA_VISIBLE_DEVICES=0`) and reads its free memory with `nvidia-smi`; the pure llama.cpp path
+  still picks one card only.
+- **AMD, Intel and other NVIDIA cards: experimental Vulkan standalone bundle.** A second pinned
+  bundle ships `llama-omni-server` alone (no PolyStrata) built with `-DGGML_VULKAN=ON` for Windows
+  x64. It is offered for AMD Radeon, Intel GPUs and NVIDIA cards outside the CUDA bundle (pre-Turing
+  Pascal/Volta/Maxwell, which CUDA 13 cannot target) with one short `Experimental Vulkan engine -
+  tested only on RTX 40; speed and accuracy are not verified on this card` (`vulkan_experimental`)
+  warning instead of a refusal. It selects one card with `GGML_VK_VISIBLE_DEVICES` (probed from
+  `llama-omni-server --list-devices` by card name) and sets `OMNI_VOC_DEVICE=gpu` (without it the
+  non-CUDA build runs the Token2Wav vocoder on the CPU). Dedicated VRAM, not Vulkan's reported heap
+  (a 32 GB card reported 48.7 GB), sizes `--n-cpu-moe`: measured process peaks on an RTX 4080 SUPER
+  were 14.0 GiB at n=30 (16 GB tier), 11.3 GiB at n=36 (12 GB needs n≈38), 9.6 GiB at n=40 (8 GB
+  still needs Q8 towers and a smaller context), and 27.2 GiB for all layers on GPU (32 GB cards
+  only). The planner scales its measured Q4_K_M estimate and per-layer `--n-cpu-moe` saving by the
+  selected GGUF's size (larger Q5/Q6 tiers offload more), and Auto context defaults to the measured
+  32,768 tokens; a longer manual context charges its F16 KV cache (~20 KiB/token) against the same
+  VRAM budget and raises `--n-cpu-moe`. The fixed part of the estimate covers the F16 companion
+  files (vision, audio, TTS projector, Token2Wav) plus 32k KV and runtime for every tier; only
+  the LLM weights scale with the selected Q4/Q5/Q6 file. It was tested on an RTX 4080 SUPER
+  (Vulkan on NVIDIA): voice, tools, TTS and screenshot comprehension worked; packed VPM image
+  inputs were bit-identical to CUDA and the 66x2048 VPM embeddings had cosine 0.9987 with the same
+  answer, at n=30 omni compute p50/p95 730/1140 ms versus CUDA 611/889 ms. **AMD and Intel are
+  experimental and not tested end-to-end:** one diagnostic run on a Radeon 610M iGPU with the
+  revised bundle reached `omni_init` HTTP 200 with the audio encoder and vision on Vulkan0 (no
+  assertion), but that 16 GiB shared-RAM laptop ran out of RAM during the first session prefill
+  before any spoken reply, tool or screenshot result. Speed, real-time behaviour, driver features
+  and vision accuracy on AMD and Intel cards remain unproven.
 - **Video memory and RAM**: the FIT tier benchmarks start at **8 GB VRAM** (Q3_K_M, Q4_K_S) and
   recommend **16 GB** (Q4_K_S). An 8 GB card runs the low tiers (Q3_K_M, Q4_K_S) with about **16 GB
   of free system RAM**, so a 16 GB machine is not enough; **32 GB installed** is recommended for
@@ -29,19 +53,26 @@ no cloud service or API key. Chat composer dictation uses the same shared local 
 ## Engine and model download
 
 The Live page downloads the engine release `v0.1.1` of `sc117-labs/plinth-live-engine` into
-`<library>/components/live-engine/0.1.1/windows-x64/` and the model from
+`<library>/components/live-engine/0.1.1/windows-x64/` for the tested CUDA bundle, or the draft
+Vulkan bundle `plinth-live-engine-windows-x64-vulkan.zip` (`v0.1.2`) into
+`<library>/components/live-engine/0.1.2/windows-x64-vulkan/` for AMD/Intel/other NVIDIA cards with
+the experimental warning, and the model from
 `SC117/MiniCPM-o-5_5-FIT-GGUF` at the pinned commit `f0e75ebe7854ab8b4bb1455212127e2c04110512`.
-The engine asset is pinned by exact URL, size and SHA-256
-(`bddcac68f7e77354354a5c263e219df8ded139e222ec21b6809c76c87ac70ada`); every model file is checked
+Each engine asset is pinned by exact URL, size and SHA-256 (`bddcac68...` for CUDA v0.1.1,
+`1096ed36...` for Vulkan v0.1.2); every model file is checked
 against the SHA-256 published at that pinned commit (no unverified download). Both downloads use
 the existing mirror settings (GitHub mirrors for the engine; Hugging Face / hf-mirror / ModelScope
 endpoints and source order for the model), show progress, support cancel while keeping the partial
 download for a later resume, and check free disk space (with the downloader reserve) before
 starting. The model tier is chosen from GPU VRAM when the person has not picked one (small cards:
 `Q3_K_M`, 16 GB: `Q4_K_S`, 24 GB+: `Q5_K_M`). Unsupported OS/hardware (anything other than Windows
-x64, a non-NVIDIA GPU, or an NVIDIA card older than Turing) shows one short reason instead of a
-  download; supported cards other than the tested sm_89 show one short "Not tested on this card"
-  warning and can still download and start.
+x64 or a real NVIDIA/AMD/Intel GPU) shows one short reason instead of a download; supported cards
+show one short warning instead of being refused: `untested_gpu` for NVIDIA Turing/Ampere/Blackwell
+cards other than the tested sm_89, and `vulkan_experimental` for AMD, Intel and pre-Turing NVIDIA
+cards. Both can still download and start. An integrated GPU (e.g. Radeon 610M) reports shared
+system RAM as VRAM: the Vulkan planner budgets it against free system RAM instead and shows the
+`igpu_ram_short` warning when the ~28 GiB the 35B MoE model needs is not available, without
+refusing the start.
 
 During development a local build/model can still be used in either of two ways (the dev folder wins
 over the managed component/model):

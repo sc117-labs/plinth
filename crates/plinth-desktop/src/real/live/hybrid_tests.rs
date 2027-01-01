@@ -1498,18 +1498,55 @@ fn component_status_reports_the_pinned_release_and_hides_unsupported_hardware() 
         assert_eq!(st["download_bytes"], 784_531_297u64);
         assert_eq!(st["kind"], "hybrid");
     }
-    // Pascal is structurally impossible for this CUDA 13 bundle: refused with the short reason and no size.
+    // Pascal cannot run the CUDA 13 bundle; it falls back to the experimental Vulkan standalone bundle.
     let old = Arc::new(App::for_test(&d.path().join("profile-old")));
     let mut old_gpu = super::gpu("GTX 1080", 8_000, "GPU-old");
     old_gpu.compute_capability = Some("6.1".into());
     *old.hw.lock().unwrap() = Some(Arc::new(super::hw(vec![old_gpu])));
     old.settings.lock().unwrap().active_library = Some(d.path().join("library-old"));
     let st = component_status(&old);
-    assert_eq!(st["supported"], false);
     if cfg!(all(windows, target_arch = "x86_64")) {
-        assert_eq!(st["reason"], "unsupported_gpu");
+        // Older NVIDIA cards now fall back to the vendor-neutral Vulkan standalone bundle with one
+        // short experimental warning instead of being refused.
+        assert_eq!(st["supported"], true);
+        assert_eq!(st["reason"], Value::Null);
+        assert_eq!(st["bundle"], "vulkan_standalone");
+        assert_eq!(st["kind"], "llama_cpp");
+        assert_eq!(st["warning"], "vulkan_experimental");
+        assert_eq!(st["download_bytes"], plinth_engines::live_engine::VULKAN_ASSET_SIZE);
+        assert_eq!(st["asset"]["name"], plinth_engines::live_engine::VULKAN_ASSET_NAME);
+    } else {
+        assert_eq!(st["supported"], false);
+        assert_eq!(st["reason"], "unsupported_os");
+        assert_eq!(st["download_bytes"], 0);
     }
-    assert_eq!(st["download_bytes"], 0);
+}
+
+#[test]
+fn selecting_a_vulkan_engine_folder_on_a_cuda_card_reports_vulkan_backend() {
+    let d = tempfile::tempdir().unwrap();
+    let engine = d.path().join("vulkan-bin");
+    std::fs::create_dir_all(&engine).unwrap();
+    let server_name = if cfg!(windows) { "llama-omni-server.exe" } else { "llama-omni-server" };
+    std::fs::write(engine.join(server_name), b"fake server").unwrap();
+    if cfg!(windows) {
+        std::fs::write(engine.join("ggml-vulkan.dll"), b"fake vulkan").unwrap();
+    }
+    let profile = d.path().join("profile");
+    let app = Arc::new(App::for_test(&profile));
+    let mut rtx4080 = super::gpu("RTX 4080 SUPER", 30_000, "GPU-0");
+    rtx4080.compute_capability = Some("8.9".into());
+    *app.hw.lock().unwrap() = Some(Arc::new(super::hw(vec![rtx4080])));
+    app.ui.lock().unwrap()["live_engine_dir"] = json!(engine.display().to_string());
+    let st = component_status(&app);
+    assert_eq!(st["kind"], "llama_cpp");
+    assert_eq!(st["hybrid"], false);
+    if cfg!(windows) {
+        assert_eq!(st["bundle"], "vulkan_standalone");
+        assert_eq!(st["warning"], "vulkan_experimental");
+        let bundle = plinth_engines::live_engine::BundleId::parse(st["bundle"].as_str().unwrap()).unwrap();
+        assert_eq!(bundle, plinth_engines::live_engine::BundleId::VulkanStandalone);
+    }
 }
 
 #[test]
