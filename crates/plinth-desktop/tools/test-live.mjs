@@ -1111,6 +1111,8 @@ test('preset voices: built-in default, pinned on-demand downloads, restart line 
   assert.match(mod, /session_init_message_with_context\(input_mode, max_tokens, recap\.as_deref\(\)\)/);
   assert.match(mod, /session_init_message_with_voice\(input_mode, max_tokens, recap\.as_deref\(\), Some\(ref_b64\)\)/);
   assert.match(mod, /check_voice_dir/);
+  assert.match(mod, /live_voice_unlinkable/);
+  assert.match(mod, /VoiceOverlayGuard/);
   assert.match(mod, /prepare_overlay/);
   assert.match(mod, /"voice": selected_voice/);
   // The staged overlay never edits the user's model folder and is removed with the engine.
@@ -1119,7 +1121,7 @@ test('preset voices: built-in default, pinned on-demand downloads, restart line 
   assert.match(engine, /voice_root: Option<PathBuf>/);
   assert.match(engine, /remove_overlay\(&root\)/);
   // Error codes have wording in both languages.
-  for (const key of ['msg.live_voice_unknown', 'msg.live_voice_missing', 'msg.live_voice_invalid', 'msg.live_voice_stage_failed']) {
+  for (const key of ['msg.live_voice_unknown', 'msg.live_voice_missing', 'msg.live_voice_invalid', 'msg.live_voice_stage_failed', 'msg.live_voice_unlinkable']) {
     assert.ok(zh[key] && en[key], key);
   }
   for (const key of Object.keys(zh).filter((k) => k.startsWith('live.'))) assert.doesNotMatch(zh[key], /\u3002/, key);

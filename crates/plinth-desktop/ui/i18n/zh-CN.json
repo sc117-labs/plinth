@@ -5017,5 +5017,6 @@
   "msg.live_voice_stage_failed": "无法为这个音色准备模型目录：{detail}",
   "live.voice_qingling": "晴铃 · 小队长",
   "live.voice_xiyin": "汐音 · 夜航",
-  "msg.live_call_active": "请先结束对话再更换音色"
+  "msg.live_call_active": "请先结束对话再更换音色",
+  "msg.live_voice_unlinkable": "这个磁盘不能切换音色：无法为大型文件创建硬链接（{detail}）；请使用内置音色，或把模型放到支持硬链接的磁盘"
 }

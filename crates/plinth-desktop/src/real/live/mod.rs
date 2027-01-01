@@ -98,6 +98,23 @@ fn emit(handle: &AppHandle, v: Value) {
     let _ = handle.emit("live://event", v);
 }
 
+/// Removes a staged preset-voice overlay unless ownership was transferred to a launched engine.
+struct VoiceOverlayGuard(Option<PathBuf>);
+
+impl VoiceOverlayGuard {
+    fn take(&mut self) -> Option<PathBuf> {
+        self.0.take()
+    }
+}
+
+impl Drop for VoiceOverlayGuard {
+    fn drop(&mut self) {
+        if let Some(root) = self.0.take() {
+            voices::remove_overlay(&root);
+        }
+    }
+}
+
 pub fn component_installed(app: &App) -> bool {
     let (dir, _) = engine::configured_engine_dir(app);
     dir.as_deref().and_then(engine::resolve_server_exe).is_some()
@@ -736,6 +753,28 @@ pub async fn start_with_options(
         let inst = app.instance.lock().unwrap();
         matches!(inst.state, "starting" | "running").then(|| inst.clone())
     };
+    // Stage the preset voice overlay before stopping the current engine: when this drive cannot
+    // hard-link large files, the current voice/call keeps running and the error says why. The
+    // overlay removes itself on every failure or cancellation below until an engine owns it.
+    let mut overlay_guard = VoiceOverlayGuard(None);
+    let mut launch_model = model_path.clone();
+    if let Some(p) = voice_preset {
+        let cache = voices::voice_dir(&root, p.id).join(voices::VOICE_PROMPT_CACHE);
+        let overlay_seq = app.seq.fetch_add(1, Ordering::SeqCst);
+        match voices::prepare_overlay(&model_path, p.id, &cache, overlay_seq) {
+            Ok(ov) => {
+                launch_model = ov.model_path.clone();
+                overlay_guard.0 = Some(ov.root);
+            }
+            Err(e) => {
+                let (code, detail) = match e {
+                    voices::VoiceStageError::Unlinkable(d) => ("live_voice_unlinkable", d),
+                    voices::VoiceStageError::Failed(d) => ("live_voice_stage_failed", d),
+                };
+                return Err(coded(code, &detail));
+            }
+        }
+    }
     // Reserve this start's generation before stopping the old engine or any async probe. A stop
     // after this point increments live.gen, so every later stage sees it and exits without starting.
     app.live.speech.stop_and_wait(Duration::from_millis(900)).await;
@@ -813,23 +852,7 @@ pub async fn start_with_options(
     let temp_dir = engine::temp_root_for(app, gen);
     if let Some(base) = temp_dir.parent() { let _ = std::fs::remove_dir_all(base); }
     std::fs::create_dir_all(temp_dir.join("output")).map_err(|e| coded("live_start_failed", &e.to_string()))?;
-    // A preset voice stages a temporary model folder whose prompt_cache.gguf is the pinned voice cache;
-    // the user's model folder itself is never changed. The built-in default uses it as it is.
-    let voice_overlay = match voice_preset {
-        Some(p) => {
-            let cache = voices::voice_dir(&root, p.id).join(voices::VOICE_PROMPT_CACHE);
-            match voices::prepare_overlay(&model_path, p.id, &cache, gen) {
-                Ok(ov) => Some(ov),
-                Err(e) => {
-                    let _ = std::fs::remove_dir_all(&temp_dir);
-                    return Err(coded("live_voice_stage_failed", &e));
-                }
-            }
-        }
-        None => None,
-    };
-    let launch_model = voice_overlay.as_ref().map(|o| o.model_path.clone()).unwrap_or_else(|| model_path.clone());
-    let voice_root = voice_overlay.as_ref().map(|o| o.root.clone());
+    let voice_root = overlay_guard.0.clone();
     let voice_id_for_engine = if selected_voice == voices::VOICE_DEFAULT { None } else { Some(selected_voice.clone()) };
     let port: u16;
     let pid: u32;
@@ -840,9 +863,11 @@ pub async fn start_with_options(
             "pid": 0, "params": eff, "started_ms": now_ms(),
         }));
         let launched = match hybrid::launch(app, handle, &layout, &launch_model, &eff, &temp_dir, gen, voice_root.clone(), voice_id_for_engine.clone()).await {
-            Ok(v) => v,
+            Ok(v) => {
+                overlay_guard.take();
+                v
+            }
             Err(e) => {
-                if let Some(root) = voice_root.as_deref() { voices::remove_overlay(root); }
                 let _ = std::fs::remove_dir_all(&temp_dir);
                 if e == hybrid::CANCELLED || app.live.gen.load(Ordering::SeqCst) != gen {
                     return Err(coded("live_start_cancelled", ""));
@@ -866,7 +891,6 @@ pub async fn start_with_options(
             let mut slot = app.live.engine.lock().await;
             if app.live.gen.load(Ordering::SeqCst) != gen || slot.is_some() {
                 drop(slot);
-                if let Some(root) = voice_root.as_deref() { voices::remove_overlay(root); }
                 let _ = std::fs::remove_dir_all(&temp_dir);
                 return Err(coded("live_start_cancelled", ""));
             }
@@ -877,7 +901,6 @@ pub async fn start_with_options(
                         let _ = job.terminate();
                         let _ = child.kill();
                         let _ = child.wait();
-                        if let Some(root) = voice_root.as_deref() { voices::remove_overlay(root); }
                         let _ = std::fs::remove_dir_all(&temp_dir);
                         return Err(coded("live_start_cancelled", ""));
                     }
@@ -902,6 +925,7 @@ pub async fn start_with_options(
                         voice_root: voice_root.clone(),
                         voice_id: voice_id_for_engine.clone(),
                     });
+                    overlay_guard.take();
                     emit(handle, json!({
                         "type": "live.status",
                         "state": "starting_engine",
@@ -914,7 +938,6 @@ pub async fn start_with_options(
                 }
                 Err(e) => {
                     drop(slot);
-                    if let Some(root) = voice_root.as_deref() { voices::remove_overlay(root); }
                     let _ = std::fs::remove_dir_all(&temp_dir);
                     emit(handle, json!({ "type": "live.failed", "code": "live_engine_start_failed", "detail": e }));
                     return Err(coded("live_engine_start_failed", &e));

@@ -216,10 +216,24 @@ pub fn selected_reference_b64(app: &App, root: &Path) -> Option<String> {
 /// A staged model folder for one voice: hard links of the user's model and companions plus the
 /// selected pinned `prompt_cache.gguf`. Temporary (removed when the engine stops); the real model
 /// folder is never modified.
+#[derive(Debug, Clone)]
 pub struct VoiceOverlay {
     pub model_path: PathBuf,
     pub root: PathBuf,
 }
+
+/// Why a voice overlay could not be staged. `Unlinkable` is the friendly "this drive cannot
+/// switch voices" case: a large file needs a hard link and the filesystem does not provide one
+/// (e.g. exFAT) or it is on another device; large files are never copied silently.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VoiceStageError {
+    Unlinkable(String),
+    Failed(String),
+}
+
+/// Only files at or below this size may be copied when hard links are unavailable. Every real
+/// model/tower/cache file is larger; the copy path exists for tiny companion files and tests.
+const MAX_STAGE_COPY_BYTES: u64 = 32 * 1024 * 1024;
 
 impl VoiceOverlay {
     pub fn cleanup(&self) {
@@ -234,9 +248,19 @@ pub fn remove_overlay(root: &Path) {
     }
 }
 
-pub fn prepare_overlay(model: &Path, voice_id: &str, voice_cache: &Path, generation: u64) -> Result<VoiceOverlay, String> {
+pub fn prepare_overlay(model: &Path, voice_id: &str, voice_cache: &Path, generation: u64) -> Result<VoiceOverlay, VoiceStageError> {
+    prepare_overlay_with(model, voice_id, voice_cache, generation, MAX_STAGE_COPY_BYTES, |from, to| std::fs::hard_link(from, to))
+}
+
+fn prepare_overlay_with<F>(
+    model: &Path, voice_id: &str, voice_cache: &Path, generation: u64, max_copy_bytes: u64, link: F,
+) -> Result<VoiceOverlay, VoiceStageError>
+where
+    F: Fn(&Path, &Path) -> std::io::Result<()>,
+{
+    let failed = |msg: String| VoiceStageError::Failed(msg);
     let model_dir = if model.is_file() { model.parent().unwrap_or(Path::new(".")) } else { model };
-    let model_name = model.file_name().ok_or_else(|| format!("model path has no file name: {}", model.display()))?;
+    let model_name = model.file_name().ok_or_else(|| failed(format!("model path has no file name: {}", model.display())))?;
     let stem: String = model_name.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
     // Keep the overlay inside the model folder: it is then on the same filesystem even when the
     // model folder itself is a mount point (a sibling under its parent could be another device and
@@ -244,51 +268,50 @@ pub fn prepare_overlay(model: &Path, voice_id: &str, voice_cache: &Path, generat
     // apart so a stale start's cleanup can never delete the overlay a newer start is using.
     let root = model_dir.join(".plinth-live-voice-roots").join(format!("{stem}-{voice_id}-g{generation}"));
     if root.exists() {
-        std::fs::remove_dir_all(&root).map_err(|e| format!("cannot clear old voice folder {}: {e}", root.display()))?;
+        std::fs::remove_dir_all(&root).map_err(|e| failed(format!("cannot clear old voice folder {}: {e}", root.display())))?;
     }
-    std::fs::create_dir_all(&root).map_err(|e| format!("cannot create voice folder {}: {e}", root.display()))?;
-    let stage = |from: &Path, to: &Path, copy_fallback: bool| -> Result<(), String> {
+    std::fs::create_dir_all(&root).map_err(|e| failed(format!("cannot create voice folder {}: {e}", root.display())))?;
+    let stage = |from: &Path, to: &Path| -> Result<(), VoiceStageError> {
         if let Some(p) = to.parent() {
-            std::fs::create_dir_all(p).map_err(|e| format!("cannot create {}: {e}", p.display()))?;
+            std::fs::create_dir_all(p).map_err(|e| failed(format!("cannot create {}: {e}", p.display())))?;
         }
-        let linked = std::fs::hard_link(from, to);
-        if linked.is_ok() {
-            return Ok(());
+        let link_err = match link(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e) => e,
+        };
+        let size = std::fs::metadata(from).map(|m| m.len()).unwrap_or(0);
+        if size > max_copy_bytes {
+            let name = from.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| from.display().to_string());
+            return Err(VoiceStageError::Unlinkable(format!("{name} ({:.1} MiB): hard link unavailable: {link_err}", size as f64 / 1048576.0)));
         }
-        if copy_fallback {
-            // Filesystems without hard links (e.g. exFAT) and cross-device targets still work by
-            // copying; the model file itself is large, so this is only the fallback.
-            if let Err(copy_err) = std::fs::copy(from, to) {
-                let _ = std::fs::remove_file(to);
-                return Err(format!("cannot stage {} -> {}: hard link failed ({:?}); copy failed: {copy_err}", from.display(), to.display(), linked.err()));
-            }
-            return Ok(());
+        // Only small files may be copied when hard links are unavailable (e.g. exFAT); large model,
+        // tower and cache files are never copied silently.
+        if let Err(copy_err) = std::fs::copy(from, to) {
+            let _ = std::fs::remove_file(to);
+            return Err(failed(format!("cannot stage {} -> {}: hard link failed ({link_err}); copy failed: {copy_err}", from.display(), to.display())));
         }
-        Err(format!("cannot link {} -> {}: {:?}", from.display(), to.display(), linked.err()))
+        Ok(())
     };
-    if let Err(e) = stage(model, &root.join(model_name), true) {
-        remove_overlay(&root);
-        return Err(e);
-    }
-    for folder in ["vision", "audio", "tts", "token2wav-gguf"] {
-        let src_dir = model_dir.join(folder);
-        let Ok(rd) = std::fs::read_dir(&src_dir) else { continue };
-        for entry in rd.flatten() {
-            if !entry.path().is_file() {
-                continue;
-            }
-            let name = entry.file_name();
-            if folder == "token2wav-gguf" && name.to_string_lossy().eq_ignore_ascii_case(VOICE_PROMPT_CACHE) {
-                continue;
-            }
-            if let Err(e) = stage(&entry.path(), &root.join(folder).join(&name), true) {
-                remove_overlay(&root);
-                return Err(e);
+    let result: Result<(), VoiceStageError> = (|| {
+        stage(model, &root.join(model_name))?;
+        for folder in ["vision", "audio", "tts", "token2wav-gguf"] {
+            let src_dir = model_dir.join(folder);
+            let Ok(rd) = std::fs::read_dir(&src_dir) else { continue };
+            for entry in rd.flatten() {
+                if !entry.path().is_file() {
+                    continue;
+                }
+                let name = entry.file_name();
+                if folder == "token2wav-gguf" && name.to_string_lossy().eq_ignore_ascii_case(VOICE_PROMPT_CACHE) {
+                    continue;
+                }
+                stage(&entry.path(), &root.join(folder).join(&name))?;
             }
         }
-    }
-    let dst_cache = root.join("token2wav-gguf").join(VOICE_PROMPT_CACHE);
-    if let Err(e) = stage(voice_cache, &dst_cache, true) {
+        stage(voice_cache, &root.join("token2wav-gguf").join(VOICE_PROMPT_CACHE))?;
+        Ok(())
+    })();
+    if let Err(e) = result {
         remove_overlay(&root);
         return Err(e);
     }
@@ -446,4 +469,78 @@ pub async fn download_voice(app: Arc<App>, h: AppHandle, task: String, ctl: Arc<
     }
     emit(&h, &task, "done", 1.0, json!({ "voice_id": id, "bytes_done": total, "bytes_total": total, "finished": true }));
     Ok(dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn failing_link(_from: &Path, _to: &Path) -> std::io::Result<()> {
+        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "hard links are not supported"))
+    }
+
+    fn layout(root: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+        let model_dir = root.join("models_fit");
+        for p in [
+            model_dir.join("model.gguf"),
+            model_dir.join("vision/v.gguf"),
+            model_dir.join("tts/big.gguf"),
+            model_dir.join("tts/small.gguf"),
+            model_dir.join("token2wav-gguf/causal_hift.gguf"),
+            model_dir.join("token2wav-gguf/prompt_cache.gguf"),
+        ] {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        }
+        std::fs::write(model_dir.join("model.gguf"), b"model").unwrap();
+        std::fs::write(model_dir.join("vision/v.gguf"), b"vvvv").unwrap();
+        std::fs::write(model_dir.join("tts/big.gguf"), vec![b'x'; 40]).unwrap();
+        std::fs::write(model_dir.join("tts/small.gguf"), b"small").unwrap();
+        std::fs::write(model_dir.join("token2wav-gguf/causal_hift.gguf"), b"hift").unwrap();
+        std::fs::write(model_dir.join("token2wav-gguf/prompt_cache.gguf"), b"original").unwrap();
+        let cache = root.join("voice_cache.gguf");
+        std::fs::write(&cache, b"voice").unwrap();
+        let overlay_parent = model_dir.join(".plinth-live-voice-roots");
+        let model = model_dir.join("model.gguf");
+        (model_dir, cache, overlay_parent, model)
+    }
+
+    #[test]
+    fn overlay_copies_only_small_files_and_refuses_unlinkable_large_ones() {
+        let d = tempfile::tempdir().unwrap();
+        let (model_dir, cache, overlay_parent, model) = layout(d.path());
+        // Limit 8 bytes: model/v/small/cache are copied; big.gguf (40 B) is refused, not copied.
+        let err = prepare_overlay_with(&model, "lively_girl", &cache, 1, 8, failing_link).unwrap_err();
+        match err {
+            VoiceStageError::Unlinkable(detail) => assert!(detail.contains("big.gguf") && detail.contains("hard link unavailable"), "{detail}"),
+            other => panic!("expected Unlinkable, got {other:?}"),
+        }
+        assert!(!overlay_parent.exists(), "failed staging removes the temporary overlay folder");
+        assert_eq!(std::fs::read(&model).unwrap(), b"model", "the original model is unchanged");
+        assert_eq!(std::fs::read(model_dir.join("tts/big.gguf")).unwrap(), vec![b'x'; 40], "the large file is left untouched");
+        assert_eq!(std::fs::read(model_dir.join("token2wav-gguf/prompt_cache.gguf")).unwrap(), b"original");
+
+        // With a limit above big.gguf, the synthetic small files are copied when hard links fail.
+        let overlay = prepare_overlay_with(&model, "lively_girl", &cache, 2, 64, failing_link).unwrap();
+        assert_eq!(std::fs::read(&overlay.model_path).unwrap(), b"model");
+        assert_eq!(std::fs::read(overlay.root.join("tts/big.gguf")).unwrap(), vec![b'x'; 40]);
+        assert_eq!(std::fs::read(overlay.root.join("token2wav-gguf/prompt_cache.gguf")).unwrap(), b"voice");
+        assert_eq!(std::fs::read(model_dir.join("token2wav-gguf/prompt_cache.gguf")).unwrap(), b"original");
+        let root = overlay.root.clone();
+        remove_overlay(&root);
+        assert!(!overlay_parent.exists(), "cleanup removes the overlay and its temporary parent");
+        assert_eq!(std::fs::read(&model).unwrap(), b"model");
+    }
+
+    #[test]
+    fn overlay_refuses_an_unlinkable_model_file_without_copying_it() {
+        let d = tempfile::tempdir().unwrap();
+        let (_model_dir, cache, overlay_parent, model) = layout(d.path());
+        let err = prepare_overlay_with(&model, "lively_girl", &cache, 3, 2, failing_link).unwrap_err();
+        match err {
+            VoiceStageError::Unlinkable(detail) => assert!(detail.contains("model.gguf"), "{detail}"),
+            other => panic!("expected Unlinkable, got {other:?}"),
+        }
+        assert!(!overlay_parent.exists(), "no partial overlay remains after a refused model copy");
+        assert_eq!(std::fs::read(&model).unwrap(), b"model");
+    }
 }
