@@ -6,6 +6,7 @@
 // frames are grabbed from a canvas as JPEG when a unit is sent. Nothing is persisted or logged here.
 
 import { analyserLevel } from './protocol.js';
+import { micConstraints, shouldFallBackToDefault } from './audio.js';
 
 export function resampleLinear(samples, fromRate, toRate) {
   if (!samples?.length) return new Float32Array(0);
@@ -24,9 +25,10 @@ export function resampleLinear(samples, fromRate, toRate) {
 }
 
 export class Pcm16kAccumulator {
-  constructor(onUnit, rate = 16000) {
+  constructor(onUnit, rate = 16000, transform = null) {
     this.onUnit = onUnit;
     this.rate = rate;
+    this.transform = transform;
     this.buffer = new Float32Array(rate);
     this.filled = 0;
     this.sourceRate = rate;
@@ -42,6 +44,10 @@ export class Pcm16kAccumulator {
       joined.set(input, this.carry.length);
       data = resampleLinear(joined, this.sourceRate, this.rate);
       this.carry = new Float32Array(0);
+    }
+    if (this.transform) {
+      const next = this.transform(data);
+      if (next?.length) data = next;
     }
     let offset = 0;
     while (offset < data.length) {
@@ -93,13 +99,18 @@ export class LiveCapture {
     onUnit,
     onError = () => {},
     onVideoEnded = () => {},
+    onMicEnded = () => {},
     mediaDevices = null,
     createAudioContext = null,
     createElement = null,
+    echo = null,
   } = {}) {
     this.onUnit = onUnit;
     this.onError = onError;
     this.onVideoEnded = onVideoEnded;
+    this.onMicEnded = onMicEnded;
+    /** Optional software echo guard (live/echo.js); processMic is called on 16 kHz blocks. */
+    this.echo = echo;
     /** Bumped by every video switch so a slow permission answer cannot override a newer choice. */
     this.videoTicket = 0;
     this.mediaDevices = mediaDevices;
@@ -120,6 +131,14 @@ export class LiveCapture {
     this.muted = false;
     /** Chosen input device; empty means the system default. */
     this.deviceId = null;
+    /** The device actually requested for the stream currently open (null = system default). */
+    this.requestedDeviceId = null;
+    this.actualDeviceId = null;
+    this.browserEchoCancellation = null;
+    this.micTrackSettings = null;
+    this.micFallback = false;
+    /** Bumped by every microphone switch so a slow permission answer cannot replace a newer choice. */
+    this.micTicket = 0;
     this.deviceLabel = '';
     this.active = false;
     this.starting = false;
@@ -128,27 +147,61 @@ export class LiveCapture {
     this.acc = null;
   }
 
+  openMic(md, deviceId) {
+    if (!md?.getUserMedia) return Promise.reject(Object.assign(new Error('mediaDevices unavailable'), { name: 'NotFoundError' }));
+    return md.getUserMedia(micConstraints(deviceId || ''));
+  }
+
+  readTrack(stream) {
+    const track = stream?.getAudioTracks?.()[0] || stream?.getTracks?.()[0] || null;
+    let settings = {};
+    try { settings = track?.getSettings?.() || {}; } catch { settings = {}; }
+    this.micTrackSettings = settings;
+    this.deviceLabel = track?.label || '';
+    this.actualDeviceId = settings.deviceId || null;
+    this.browserEchoCancellation = typeof settings.echoCancellation === 'boolean' ? settings.echoCancellation : null;
+    return track;
+  }
+
+  bindMicEnded(stream) {
+    const track = stream?.getAudioTracks?.()[0] || stream?.getTracks?.()[0];
+    track?.addEventListener?.('ended', () => {
+      if (this.micStream !== stream || !this.active) return;
+      this.micReady = false;
+      this.acc?.reset?.();
+      this.onMicEnded?.();
+    });
+  }
+
   async start({ videoMode = 'none' } = {}) {
     if (this.active || this.starting) return false;
     const md = this.mediaDevices || globalThis.navigator?.mediaDevices;
     const gen = ++this.generation;
+    const micTicket = ++this.micTicket;
     this.starting = true;
     this.micError = null;
-    const stale = () => gen !== this.generation;
+    this.micFallback = false;
+    const stale = () => gen !== this.generation || micTicket !== this.micTicket;
     const mode = ['camera', 'screen'].includes(videoMode) ? videoMode : 'none';
+    const chosen = this.deviceId || null;
     let mic = null;
     try {
-      if (!md?.getUserMedia) throw Object.assign(new Error('mediaDevices unavailable'), { name: 'NotFoundError' });
-      const audio = { channelCount: 1, echoCancellation: true, noiseSuppression: true, autoGainControl: true };
-      if (this.deviceId) audio.deviceId = { ideal: this.deviceId };
-      mic = await md.getUserMedia({ audio, video: false });
+      try {
+        mic = await this.openMic(md, chosen);
+      } catch (error) {
+        if (stale()) { if (mic) stopTracks(mic); return false; }
+        if (!chosen || !shouldFallBackToDefault(error)) throw error;
+        mic = await this.openMic(md, null);
+        this.micFallback = true;
+      }
       if (stale()) {
         stopTracks(mic);
         return false;
       }
       this.streams.push(mic);
       this.micStream = mic;
-      this.deviceLabel = mic.getAudioTracks?.()[0]?.label || '';
+      this.requestedDeviceId = this.micFallback ? null : chosen;
+      this.readTrack(mic);
       this.micReady = true;
     } catch (error) {
       if (stale()) {
@@ -159,6 +212,7 @@ export class LiveCapture {
       mic = null;
       this.micReady = false;
       this.micStream = null;
+      this.requestedDeviceId = null;
       this.micError = { name: String(error?.name || ''), message: String(error?.message || error) };
     }
     let videoStream = null;
@@ -182,11 +236,90 @@ export class LiveCapture {
       if (videoStream) stopTracks(videoStream);
       return false;
     }
-    if (this.micReady && mic) this.setupAudio(mic);
+    if (this.micReady && mic) {
+      this.setupAudio(mic);
+      this.bindMicEnded(mic);
+    }
     if (videoStream) this.attachVideo(mode, videoStream);
     this.active = true;
     this.starting = false;
     return true;
+  }
+
+  /**
+   * Switches the microphone during a call without disturbing the backend session, the one-second
+   * accumulator or the playback queue. A chosen device that disappeared falls back to the system
+   * default; if even that fails the previous stream stays open and the result says why.
+   */
+  async switchMic(deviceId, { fallback = true } = {}) {
+    if (!this.active) return { ok: false, error: Object.assign(new Error('no active capture'), { name: 'NotFoundError' }) };
+    const md = this.mediaDevices || globalThis.navigator?.mediaDevices;
+    const gen = this.generation;
+    const ticket = ++this.micTicket;
+    const wanted = deviceId || null;
+    let stream = null;
+    let fellBack = false;
+    try {
+      try {
+        stream = await this.openMic(md, wanted);
+      } catch (error) {
+        if (gen !== this.generation || ticket !== this.micTicket) return { ok: false, cancelled: true };
+        if (!wanted || !fallback || !shouldFallBackToDefault(error)) return { ok: false, error };
+        try {
+          stream = await this.openMic(md, null);
+          fellBack = true;
+        } catch (fallbackError) {
+          if (gen !== this.generation || ticket !== this.micTicket) return { ok: false, cancelled: true };
+          return { ok: false, error: fallbackError, targetError: error };
+        }
+      }
+      if (gen !== this.generation || ticket !== this.micTicket) {
+        stopTracks(stream);
+        return { ok: false, cancelled: true };
+      }
+      const oldStream = this.micStream;
+      if (this.audioContext && this.processor) {
+        let nextSource = null;
+        try {
+          nextSource = this.audioContext.createMediaStreamSource(stream);
+          try { this.source?.disconnect?.(); } catch { /* already detached */ }
+          nextSource.connect(this.processor);
+          if (this.analyser) nextSource.connect(this.analyser);
+        } catch (error) {
+          stopTracks(stream);
+          try { nextSource?.disconnect?.(); } catch { /* detached */ }
+          // Reattach the old source if it was already disconnected before the new graph failed.
+          if (oldStream && this.audioContext) {
+            try {
+              const again = this.audioContext.createMediaStreamSource(oldStream);
+              again.connect(this.processor);
+              if (this.analyser) again.connect(this.analyser);
+              this.source = again;
+            } catch { /* old stream is gone too */ }
+          }
+          return { ok: false, error };
+        }
+        this.source = nextSource;
+      } else {
+        this.setupAudio(stream);
+      }
+      if (oldStream) {
+        this.streams = this.streams.filter((s) => s !== oldStream);
+        stopTracks(oldStream);
+      }
+      this.streams.push(stream);
+      this.micStream = stream;
+      this.requestedDeviceId = fellBack ? null : wanted;
+      this.micFallback = fellBack;
+      this.readTrack(stream);
+      this.micReady = true;
+      this.micError = null;
+      this.bindMicEnded(stream);
+      if (this.muted) for (const track of stream.getTracks?.() || []) track.enabled = false;
+      return { ok: true, fellBack, target: this.requestedDeviceId, label: this.deviceLabel, actualDeviceId: this.actualDeviceId };
+    } catch (error) {
+      return { ok: false, error };
+    }
   }
 
   openVideo(md, mode) {
@@ -258,11 +391,24 @@ export class LiveCapture {
     this.source = source;
     this.processor = processor;
     this.acc = new Pcm16kAccumulator((unit) => {
-      if (!this.active || this.processor !== processor) return;
+      if (!this.active || !this.micReady || this.processor !== processor) return;
       this.onUnit?.(unit);
-    }, 16000);
+    }, 16000, (samples) => {
+      // No ready microphone (ended track, no replacement yet): suspend units and never subtract a
+      // learned estimate from silence; resuming starts from a clean accumulator.
+      if (!this.micReady) return new Float32Array(samples.length);
+      // Muted tracks deliver zeros; never subtract a learned echo estimate from those zeros (that
+      // would synthesize inverted playback audio into the uplink). Bypassing also freezes adaptation.
+      if (this.muted) {
+        try { this.echo?.dropBefore?.(globalThis.performance?.now?.() ?? Date.now()); } catch { /* ignore */ }
+        return new Float32Array(samples.length);
+      }
+      if (!this.echo) return samples;
+      const now = globalThis.performance?.now?.() ?? Date.now();
+      return this.echo.processMic(samples, now);
+    });
     processor.onaudioprocess = (ev) => {
-      if (!this.active) return;
+      if (!this.active || !this.micReady) return;
       const input = ev.inputBuffer.getChannelData(0);
       this.acc?.push(input, ctx.sampleRate || 16000);
     };
@@ -283,7 +429,7 @@ export class LiveCapture {
 
   /** Current microphone loudness (0 while muted or not capturing). */
   level() {
-    return this.active && !this.muted ? analyserLevel(this.analyser) : 0;
+    return this.active && this.micReady && !this.muted ? analyserLevel(this.analyser) : 0;
   }
 
   /** Muted tracks deliver silence, so the model's one-second timeline keeps running. */
@@ -334,6 +480,12 @@ export class LiveCapture {
     this.starting = false;
     this.micReady = false;
     this.micError = null;
+    this.micTicket += 1;
+    this.requestedDeviceId = null;
+    this.actualDeviceId = null;
+    this.browserEchoCancellation = null;
+    this.micTrackSettings = null;
+    this.micFallback = false;
     this.videoTicket += 1;
     this.releaseVideo();
     const streams = this.streams;
@@ -348,6 +500,7 @@ export class LiveCapture {
       try { const p = this.audioContext.close?.(); p?.catch?.(() => {}); } catch { /* already closed */ }
     }
     this.audioContext = null;
+    this.muteGain = null;
     this.micStream = null;
     this.analyser = null;
     this.muted = false;

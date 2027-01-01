@@ -3,6 +3,7 @@
 // subscribe and draw what is here. Only an explicit End (or hiding the window to the tray) ends a call.
 import { api, listen } from '../api.js';
 import { t } from '../i18n.js';
+import { toast } from '../util.js';
 import { refresh } from '../store.js';
 import {
   initialState,
@@ -15,14 +16,31 @@ import {
 } from './protocol.js';
 import { createLivePlayback } from './playback.js';
 import { LiveCapture } from './capture.js';
+import { EchoGuard } from './echo.js';
+import {
+  loadAudioPrefs,
+  saveAudioPrefs,
+  parseDevices,
+  resolveDevice,
+  labelAmbiguous,
+  devicesAreLabelled,
+  echoRiskFor,
+  outputKind,
+  sinkSelectionSupported,
+} from './audio.js';
 
 const SPEECH_RMS = 0.018;
 const BARGE_RMS = 0.045;
-const MIC_PREF = 'plinth.live.mic';
-
-function readMicPref() {
-  try { return globalThis.localStorage?.getItem(MIC_PREF) || ''; } catch { return ''; }
-}
+const initialAudioPrefs = loadAudioPrefs();
+let echoGuard = null;
+let audioSync = null;
+let audioAgain = false;
+let deviceListenerInstalled = false;
+let lastInputSignature = null;
+let skipMicSwitchOnce = false;
+let micSwitchBusy = 0;
+let micRefreshAgain = false;
+let micDirtyDuringStart = false;
 
 export const call = {
   state: initialState(),
@@ -37,7 +55,26 @@ export const call = {
   bargeLatched: false,
   /** Camera or screen chosen before the call starts; during a call the capture's own mode counts. */
   videoChoice: 'none',
-  micId: readMicPref(),
+  micId: initialAudioPrefs.input?.deviceId || '',
+  micLabel: initialAudioPrefs.input?.label || '',
+  micAmbiguous: initialAudioPrefs.input?.ambiguous === true,
+  speakerId: initialAudioPrefs.output?.deviceId || '',
+  speakerLabel: initialAudioPrefs.output?.label || '',
+  speakerAmbiguous: initialAudioPrefs.output?.ambiguous === true,
+  micDevices: [],
+  speakerDevices: [],
+  defaultMicLabel: '',
+  defaultSpeakerLabel: '',
+  devicesLabelled: false,
+  sinkSupported: sinkSelectionSupported(),
+  micMissing: false,
+  speakerMissing: false,
+  micFallbackLabel: '',
+  speakerFallbackLabel: '',
+  echoRisk: false,
+  echoDetected: false,
+  echoActive: false,
+  browserEchoCancellation: null,
   muted: false,
   /** No microphone (missing or denied): the call runs in typing mode. */
   typing: false,
@@ -226,12 +263,316 @@ export function setStatusInfo(status) {
   changed();
 }
 
-export function setMic(id) {
-  call.micId = id || '';
+function persistAudio() {
+  saveAudioPrefs({
+    ...(call.micId ? { input: { deviceId: call.micId, label: call.micLabel || '', ...(call.micAmbiguous ? { ambiguous: true } : {}) } } : {}),
+    ...(call.speakerId ? { output: { deviceId: call.speakerId, label: call.speakerLabel || '', ...(call.speakerAmbiguous ? { ambiguous: true } : {}) } } : {}),
+  }, globalThis.localStorage);
+}
+
+function currentMicLabel() {
+  if (call.capture?.micReady) return call.capture.deviceLabel || (call.capture.requestedDeviceId ? call.micLabel : call.defaultMicLabel) || '';
+  if (call.capture?.active && call.capture.requestedDeviceId) return call.micLabel || '';
+  if (call.micId && !call.micMissing) return call.micLabel || '';
+  return call.defaultMicLabel || call.micLabel || '';
+}
+
+function currentSpeakerLabel() {
+  if (!call.sinkSupported) return call.defaultSpeakerLabel || '';
+  if (call.speakerId && !call.speakerMissing) return call.speakerLabel || '';
+  return call.defaultSpeakerLabel || '';
+}
+
+function updateEchoState() {
+  const mic = currentMicLabel();
+  const speaker = currentSpeakerLabel();
+  const risk = echoRiskFor(mic, speaker);
+  const active = outputKind(speaker) !== 'headphones';
+  if (echoGuard) {
+    if (echoGuard.active !== active) echoGuard.setActive(active);
+  }
+  call.echoActive = echoGuard ? echoGuard.active : active;
+  call.echoRisk = risk;
+  if (!call.echoActive && call.echoDetected) call.echoDetected = false;
+  if (call.capture) call.browserEchoCancellation = call.capture.browserEchoCancellation ?? null;
+}
+
+function makeEchoGuard() {
+  return new EchoGuard({
+    active: true,
+    onDetect: (detected) => {
+      if (call.echoDetected === detected) return;
+      call.echoDetected = detected;
+      changed('audio');
+    },
+  });
+}
+
+function ensurePlayback() {
+  if (!call.playback) {
+    call.playback = createLivePlayback({
+      // Retention only makes sense while a microphone processor consumes it; typing mode has no uplink.
+      onReference: (samples, rate, startMs) => { try { if (echoGuard && call.capture?.audioContext) echoGuard.onReference(samples, rate, startMs); } catch { /* guard must not break playback */ } },
+      onReferenceClear: (atMs) => { try { echoGuard?.onReferenceClear(atMs); } catch { /* ignore */ } },
+      onSinkError: (attempted) => handleSinkError(attempted),
+    });
+  }
+  return call.playback;
+}
+
+function handleSinkError(attempted) {
+  if (!attempted) return;
+  const label = call.speakerLabel || '';
+  const first = !call.speakerFallbackLabel;
+  call.speakerMissing = true;
+  call.speakerFallbackLabel = label || attempted;
+  updateEchoState();
+  changed('audio');
+  if (first && isActive()) toast(t('live.audio_speaker_lost'), 'warning');
+}
+
+function installDeviceListener() {
+  if (deviceListenerInstalled) return;
+  const md = globalThis.navigator?.mediaDevices;
+  if (!md || typeof md.addEventListener !== 'function') return;
+  deviceListenerInstalled = true;
+  md.addEventListener('devicechange', () => { void refreshAudioDevices(); });
+}
+
+/** Re-reads the device list, resolves remembered choices and lets a live call follow devices. */
+export function refreshAudioDevices({ skipMicSwitch = false } = {}) {
+  installDeviceListener();
+  if (skipMicSwitch) skipMicSwitchOnce = true;
+  if (audioSync) {
+    audioAgain = true;
+    return audioSync;
+  }
+  audioSync = (async () => {
+    try {
+      do {
+        audioAgain = false;
+        const skip = skipMicSwitchOnce;
+        skipMicSwitchOnce = false;
+        await refreshAudioDevicesOnce({ skipMicSwitch: skip });
+      } while (audioAgain);
+    } finally {
+      skipMicSwitchOnce = false;
+      audioSync = null;
+    }
+  })();
+  return audioSync;
+}
+
+async function switchCaptureMic(capture, target, reason = 'switch', options = {}) {
+  if (!capture?.active) return { ok: false, cancelled: true };
+  const beforeFallback = call.micFallbackLabel;
+  const result = await capture.switchMic(target, options);
+  if (call.capture !== capture) return result;
+  if (!result.ok) {
+    if (!result.cancelled && !capture.micReady) {
+      call.micFallbackLabel = call.micLabel || '';
+      if (!call.typing) {
+        call.typing = true;
+        call.micOffKey = micOffKey(result.error);
+        try { await api.liveSetTyping?.(true); } catch { /* the next typed turn carries the flag */ }
+      }
+    }
+    updateEchoState();
+    changed('audio');
+    return result;
+  }
+  const fellBack = !!result.fellBack;
+  call.browserEchoCancellation = capture.browserEchoCancellation ?? null;
+  try { echoGuard?.resetFilter?.(); } catch { /* guard must not block a switch */ }
+  if (call.micId && (fellBack || call.micMissing)) call.micFallbackLabel = call.micLabel || '';
+  else if (!call.micId || !call.micMissing) {
+    if (!fellBack) call.micFallbackLabel = '';
+  }
+  if (call.typing) {
+    call.typing = false;
+    call.micOffKey = null;
+    try { await api.liveSetTyping?.(false); } catch { /* the next typed turn carries the flag */ }
+  }
+  if (fellBack && beforeFallback !== call.micFallbackLabel && isActive() && call.micId) toast(t('live.audio_mic_lost'), 'mic-off');
+  updateEchoState();
+  changed('audio');
+  return result;
+}
+
+async function refreshAudioDevicesOnce({ skipMicSwitch = false } = {}) {
+  const md = globalThis.navigator?.mediaDevices;
+  if (call.capture) call.browserEchoCancellation = call.capture.browserEchoCancellation ?? null;
+  call.sinkSupported = call.playback?.supportsSink?.() ?? sinkSelectionSupported();
+  if (!md?.enumerateDevices) {
+    updateEchoState();
+    changed('audio');
+    return;
+  }
+  let all = [];
+  try { all = await md.enumerateDevices(); } catch { updateEchoState(); changed('audio'); return; }
+  const parsed = parseDevices(all);
+  const inputsLabelled = devicesAreLabelled(parsed.inputs);
+  const outputsLabelled = devicesAreLabelled(parsed.outputs);
+  const inputSignature = parsed.inputs.map((d) => d.deviceId).sort().join('|');
+  const changedInputs = lastInputSignature !== null && lastInputSignature !== inputSignature;
+  lastInputSignature = inputSignature;
+  call.micDevices = parsed.inputs;
+  call.speakerDevices = parsed.outputs;
+  if (parsed.defaultInputLabel) call.defaultMicLabel = parsed.defaultInputLabel;
+  if (parsed.defaultOutputLabel) call.defaultSpeakerLabel = parsed.defaultOutputLabel;
+  call.devicesLabelled = inputsLabelled;
+  const micRes = call.micId ? resolveDevice(parsed.inputs, { deviceId: call.micId, label: call.micLabel, ambiguous: call.micAmbiguous }) : { device: null, missing: false };
+  const spkRes = call.speakerId ? resolveDevice(parsed.outputs, { deviceId: call.speakerId, label: call.speakerLabel, ambiguous: call.speakerAmbiguous }) : { device: null, missing: false };
+  let saved = false;
+  if (micRes.device) {
+    if (call.micId && micRes.device.deviceId !== call.micId) { call.micId = micRes.device.deviceId; saved = true; }
+    if (micRes.device.label && micRes.device.label !== call.micLabel) { call.micLabel = micRes.device.label; saved = true; }
+    if (call.micId === micRes.device.deviceId) {
+      const ambiguous = labelAmbiguous(parsed.inputs, micRes.device.label);
+      if (ambiguous !== call.micAmbiguous) { call.micAmbiguous = ambiguous; saved = true; }
+    }
+  }
+  if (spkRes.device) {
+    if (call.speakerId && spkRes.device.deviceId !== call.speakerId) { call.speakerId = spkRes.device.deviceId; saved = true; }
+    if (spkRes.device.label && spkRes.device.label !== call.speakerLabel) { call.speakerLabel = spkRes.device.label; saved = true; }
+    if (call.speakerId === spkRes.device.deviceId) {
+      const ambiguous = labelAmbiguous(parsed.outputs, spkRes.device.label);
+      if (ambiguous !== call.speakerAmbiguous) { call.speakerAmbiguous = ambiguous; saved = true; }
+    }
+  }
+  if (saved) persistAudio();
+  const wasMicMissing = call.micMissing;
+  const wasSpeakerMissing = call.speakerMissing;
+  const micMissing = !!call.micId && inputsLabelled && !micRes.device;
+  const spkMissing = !!call.speakerId && outputsLabelled && !spkRes.device;
+  call.micMissing = micMissing;
+  call.speakerMissing = spkMissing;
+  const fellBackLive = !!(call.capture?.active && call.capture.micFallback && call.capture.requestedDeviceId === null && call.micId);
+  if (micMissing) call.micFallbackLabel = call.micLabel || '';
+  else if (fellBackLive) call.micFallbackLabel = call.micLabel || '';
+  else if (!call.micId || micRes.device) call.micFallbackLabel = '';
+  if (spkMissing) call.speakerFallbackLabel = call.speakerLabel || '';
+  else if (!call.speakerId || spkRes.device) call.speakerFallbackLabel = '';
+
+  const capture = call.capture;
+  if (capture?.active && !skipMicSwitch) {
+    if (micSwitchBusy > 0) {
+      micRefreshAgain = true;
+    } else {
+      const chosenPresent = !!call.micId && !!micRes.device;
+      const current = capture.requestedDeviceId ?? null;
+      let target = null;
+      let reason = 'switch';
+      let shouldSwitch = false;
+      if (chosenPresent) {
+        target = micRes.device.deviceId;
+        if (current !== target || !capture.micReady) { shouldSwitch = true; reason = capture.micFallback || call.micFallbackLabel ? 'restore' : 'switch'; }
+      } else if (call.micId) {
+        target = null;
+        if (current !== null || !capture.micReady) { shouldSwitch = true; reason = 'lost'; }
+      } else if (!call.micId) {
+        if (current !== null || !capture.micReady || (changedInputs && capture.micReady)) { shouldSwitch = true; target = null; reason = 'follow'; }
+      }
+      if (shouldSwitch) await switchCaptureMic(capture, target, reason);
+    }
+  } else if (capture?.active && capture.micReady && !call.typing) {
+    // even with skipMicSwitch the one-second timeline and risk state stay in sync
+    updateEchoState();
+  }
+
+  const playback = call.playback;
+  if (playback) {
+    const desired = call.sinkSupported && call.speakerId && !call.speakerMissing ? (spkRes.device?.deviceId || call.speakerId) : '';
+    if (call.sinkSupported && desired !== (playback.sinkId || '')) {
+      const ok = await playback.setSinkId(desired);
+      if (!ok && desired) {
+        call.speakerMissing = true;
+        call.speakerFallbackLabel = call.speakerLabel || desired;
+      }
+    }
+  }
+  updateEchoState();
+  if (!wasMicMissing && call.micMissing && capture?.active && call.micId) toast(t('live.audio_mic_lost'), 'mic-off');
+  if (spkMissing && !wasSpeakerMissing && playback?.playing) toast(t('live.audio_speaker_lost'), 'warning');
+  changed('audio');
+}
+
+/** Picks a microphone (empty = system default); a live call switches its capture without restarting. */
+export async function setMic(id) {
+  const deviceId = id || '';
+  const device = call.micDevices.find((d) => d.deviceId === deviceId);
+  const prev = { id: call.micId, label: call.micLabel, missing: call.micMissing, fallback: call.micFallbackLabel, ambiguous: call.micAmbiguous };
+  call.micId = deviceId;
+  call.micLabel = deviceId ? (device?.label ?? (deviceId === prev.id ? prev.label : '')) : '';
+  call.micAmbiguous = deviceId ? labelAmbiguous(call.micDevices, call.micLabel) : false;
+  if (!deviceId) {
+    call.micMissing = false;
+    call.micFallbackLabel = '';
+  } else {
+    const res = resolveDevice(call.micDevices, { deviceId, label: call.micLabel });
+    call.micMissing = !!call.devicesLabelled && !res.device;
+    call.micFallbackLabel = call.micMissing ? call.micLabel : '';
+  }
+  persistAudio();
+  const capture = call.capture;
+  if (!capture?.active) {
+    // A change during capture.start() (permission prompt / video open) is applied when startup finishes.
+    if (capture && (capture.starting || call.starting)) micDirtyDuringStart = true;
+    updateEchoState();
+    changed('audio');
+    return;
+  }
+  micSwitchBusy += 1;
   try {
-    if (id) globalThis.localStorage?.setItem(MIC_PREF, id);
-    else globalThis.localStorage?.removeItem(MIC_PREF);
-  } catch { /* private storage */ }
+    if (deviceId && call.micMissing) {
+      const result = await switchCaptureMic(capture, null, 'lost');
+      if (!result.ok && !result.cancelled) call.micFallbackLabel = call.micLabel;
+      updateEchoState();
+      changed('audio');
+      return;
+    }
+    const result = await switchCaptureMic(capture, deviceId || null, deviceId ? 'switch' : 'follow', deviceId ? { fallback: false } : {});
+    if (!result.ok && !result.cancelled) {
+      call.micId = prev.id;
+      call.micLabel = prev.label;
+      call.micMissing = prev.missing;
+      call.micFallbackLabel = prev.fallback;
+      call.micAmbiguous = prev.ambiguous;
+      persistAudio();
+      toast(t('live.audio_switch_failed', { detail: result.error?.message || String(result.error) }), 'error');
+    }
+  } finally {
+    micSwitchBusy -= 1;
+    if (micSwitchBusy === 0 && micRefreshAgain) {
+      micRefreshAgain = false;
+      void refreshAudioDevices();
+    }
+  }
+  updateEchoState();
+  changed('audio');
+}
+
+/** Picks a speaker/headphones (empty = system default); a live call moves the playback sink in place. */
+export function setSpeaker(id) {
+  const deviceId = id || '';
+  const device = call.speakerDevices.find((d) => d.deviceId === deviceId);
+  call.speakerId = deviceId;
+  call.speakerLabel = deviceId ? (device?.label ?? call.speakerLabel ?? '') : '';
+  call.speakerAmbiguous = deviceId ? labelAmbiguous(call.speakerDevices, call.speakerLabel) : false;
+  call.speakerMissing = false;
+  call.speakerFallbackLabel = '';
+  persistAudio();
+  const playback = call.playback;
+  if (playback) {
+    const sink = call.sinkSupported && deviceId ? deviceId : '';
+    if (sink !== (playback.sinkId || '')) {
+      try { echoGuard?.resetFilter?.(); } catch { /* guard must not block a switch */ }
+      // onSinkError reports a current failure; stale failures are ignored by the player.
+      void Promise.resolve(playback.setSinkId(sink)).catch(() => {});
+    }
+  }
+  updateEchoState();
+  changed('audio');
 }
 
 export function setMuted(muted) {
@@ -291,6 +632,13 @@ function releaseCapture() {
   const capture = call.capture;
   call.capture = null;
   try { capture?.stop(); } catch { /* already stopped */ }
+  if (echoGuard) {
+    echoGuard.reset();
+    echoGuard = null;
+  }
+  call.echoDetected = false;
+  call.echoActive = false;
+  call.browserEchoCancellation = null;
 }
 
 function clearPlayback() {
@@ -314,9 +662,19 @@ export async function start({ params = {}, conversationId = null, stopInstance =
   call.micOffKey = null;
   call.heardSound = false;
   call.listenSince = 0;
-  if (!call.playback) call.playback = createLivePlayback();
+  call.echoDetected = false;
+  call.echoRisk = false;
+  call.echoActive = true;
+  micDirtyDuringStart = false;
+  echoGuard = makeEchoGuard();
+  const playback = ensurePlayback();
+  const initialSink = call.sinkSupported && call.speakerId && !call.speakerMissing ? call.speakerId : '';
+  if ((playback.sinkId || '') !== initialSink) {
+    // onSinkError reports a current failure; stale failures are ignored by the player.
+    void playback.setSinkId(initialSink).catch(() => {});
+  }
   // Create and resume the output context inside the click, before any await can lose the gesture.
-  try { void call.playback.prepare?.(); } catch { /* later play reports */ }
+  try { void playback.prepare?.(); } catch { /* later play reports */ }
   const capture = new LiveCapture({
     onUnit: (unit) => { void onAudioUnit(unit, token); },
     onError: (err) => {
@@ -330,7 +688,17 @@ export async function start({ params = {}, conversationId = null, stopInstance =
       call.videoChoice = 'none';
       changed('video');
     },
+    onMicEnded: () => {
+      if (call.capture !== capture) return;
+      call.micMissing = !!call.micId;
+      if (call.micId) call.micFallbackLabel = call.micLabel || '';
+      updateEchoState();
+      changed('audio');
+      void refreshAudioDevices();
+    },
+    echo: echoGuard,
   });
+  const startedMicId = call.micId;
   capture.deviceId = call.micId || null;
   call.capture = capture;
   changed();
@@ -339,6 +707,7 @@ export async function start({ params = {}, conversationId = null, stopInstance =
     await connect();
     captureStarted = await capture.start({ videoMode: video });
   } catch (e) {
+    micDirtyDuringStart = false;
     capture.stop();
     if (call.token === token && call.capture === capture) {
       call.starting = false;
@@ -351,7 +720,39 @@ export async function start({ params = {}, conversationId = null, stopInstance =
   if (call.token !== token || call.capture !== capture || captureStarted === false) { capture.stop(); return; }
   call.typing = !capture.micReady;
   call.micOffKey = call.typing ? micOffKey(capture.micError) : null;
+  call.browserEchoCancellation = capture.browserEchoCancellation ?? null;
+  if (call.micId && capture.micFallback) call.micFallbackLabel = call.micLabel || '';
   call.activeRequest = true;
+  await refreshAudioDevices({ skipMicSwitch: true }).catch(() => {});
+  if (call.token !== token || call.capture !== capture) { capture.stop(); return; }
+  if (micDirtyDuringStart || call.micId !== startedMicId) {
+    micDirtyDuringStart = false;
+    const res = call.micId
+      ? resolveDevice(call.micDevices, { deviceId: call.micId, label: call.micLabel, ambiguous: call.micAmbiguous })
+      : { device: null, missing: false };
+    const chosenPresent = !!call.micId && !!res.device;
+    const target = chosenPresent ? res.device.deviceId : null;
+    const current = capture.requestedDeviceId ?? null;
+    if (!capture.micReady || target !== current) {
+      const previousLabel = call.micLabel;
+      const result = await switchCaptureMic(capture, target, chosenPresent ? 'switch' : 'lost', chosenPresent ? { fallback: false } : {});
+      if (!result.ok && !result.cancelled) {
+        // Keep the panel honest about the microphone the capture actually opened.
+        const actual = current ? call.micDevices.find((d) => d.deviceId === current) : null;
+        call.micId = actual ? actual.deviceId : '';
+        call.micLabel = actual?.label || '';
+        call.micAmbiguous = actual ? labelAmbiguous(call.micDevices, actual.label) : false;
+        call.micMissing = !!call.micId && call.devicesLabelled && !actual;
+        call.micFallbackLabel = call.micMissing ? (previousLabel || '') : '';
+        persistAudio();
+        toast(t('live.audio_switch_failed', { detail: result.error?.message || String(result.error) }), 'error');
+      }
+      updateEchoState();
+      changed('audio');
+    }
+  }
+  if (call.token !== token || call.capture !== capture) { capture.stop(); return; }
+  if (call.micId && capture.micFallback && capture.requestedDeviceId === null) call.micFallbackLabel = call.micLabel || '';
   if (attach && call.detached) {
     // The backend call outlived a page reload: only the microphone is opened again, nothing is restarted.
     call.starting = false;
@@ -429,6 +830,7 @@ export async function stop() {
   call.muted = false;
   call.typing = false;
   call.micOffKey = null;
+  call.echoDetected = false;
   call.lastError = failure;
   if (failure) call.state.error = { detail: failure };
   if (next) {
@@ -488,6 +890,11 @@ async function onAudioUnit(unit, token) {
   const capture = call.capture;
   if (call.token !== token || !capture?.active) return;
   if (call.state.status !== 'listening') return;
+  // No microphone ready (typing mode / device lost): never upload periodic units or touch the
+  // backend's typing flag until a replacement microphone is open.
+  if (!capture.micReady || call.typing) return;
+  // Muted uplink stays exactly zero even if a transform produced anything.
+  if (call.muted) unit = new Float32Array(unit.length);
   const level = rms(unit);
   const hasSpeech = level > SPEECH_RMS;
   if (hasSpeech) call.heardSound = true;

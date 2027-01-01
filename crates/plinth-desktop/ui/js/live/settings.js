@@ -276,15 +276,6 @@ export function advancedBody(status) {
 /** The sheet's whole body. */
 export function settingsBody(status, dl, compDl, voiceDl) {
   return `
-    <section class="live-sheet-section">
-      <div class="field">
-        <div class="live-label-row"><label for="live-mic">${esc(t('live.mic_device'))}</label>${infoButton([
-          { icon: 'mic', text: t('live.mic_info_default') },
-          { icon: 'refresh', text: t('live.mic_info_change') },
-        ])}</div>
-        <select class="input" id="live-mic"><option value="">${esc(t('live.mic_default'))}</option></select>
-      </div>
-    </section>
     <section class="live-sheet-section" aria-labelledby="live-voice-t">
       <h3 class="t-item" id="live-voice-t">${esc(t('live.voice_title'))}</h3>
       <div id="live-voice-box">${voiceSectionHtml(status, voiceDl, false)}</div>

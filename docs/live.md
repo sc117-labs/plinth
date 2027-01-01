@@ -235,6 +235,38 @@ unchanged (single `llama-omni-server` child, same argv, env and health checks).
   short spoken answer, sources in the record panel). Without a saved API key the shared module's
   system-browser search handles the query; Live never refuses just because no key is set.
 
+## Audio devices and echo guard
+
+- The dock on the Live page (idle and in-call) has one framed **Audio** button (`#live-audio-btn`) that opens a
+  small panel above the dock: microphone select with a live level bar, speaker/headphones select when the
+  webview supports `AudioContext.setSinkId()`, and a one-line notice only when a saved device is missing.
+  It replaces the old microphone-only select in the settings sheet.
+- Choices are saved in `localStorage` (`plinth.live.audio`, v1, with id + label; the old `plinth.live.mic` key is
+  still read and kept in step). Device ids that rotate are matched back by cleaned label. If the chosen
+  device disappears, the call falls back to the system default, shows the short missing notice and keeps the
+  saved choice; when the device returns it is selected again. A device change is handled through
+  `devicechange`, track `ended` and fallback on `NotFoundError`/`OverconstrainedError`/`NotReadableError`.
+- Switching microphone or speaker mid-call keeps the backend session, the one-second audio timeline and the
+  playback queue: the capture graph swaps its `MediaStreamSource` onto the same processor/accumulator, and
+  playback calls `setSinkId` on the live `AudioContext`. If no microphone remains the call stays up in
+  typing mode and switches back when one appears.
+- While the panel is open with no call, a temporary microphone probe (analyser only, nothing uploaded) drives
+  the level bar and is closed when the panel or page closes; during a call the session capture level is used.
+- **Echo:** capture asks `getUserMedia` for `echoCancellation: true` together with noise suppression and
+  auto gain, and records the real `getSettings()` values (including `browserEchoCancellation`). Playback stays
+  on Web Audio and now sets the output sink explicitly so Chromium's echo reference follows the chosen
+  device. Because WebView2/Edge does not reliably reference Web Audio playback in the browser canceller (and
+  CPM-o Desktop documents that speaker leakage can make MiniCPM-o stop answering), an in-page software echo
+  guard (`ui/js/live/echo.js`) runs alongside it: playback PCM is timestamped against `getOutputTimestamp()`, a
+  short NLMS filter with delay search and Geigel double-talk freeze linearly subtracts the correlated echo
+  from the 16 kHz uplink, and barge-in still works. The guard is bypassed only when the output is recognised
+  as headphones.
+- The button shows one small dot only when leakage is **likely** (recognised speakers + built-in microphone)
+  or **detected** (the filter's reference correlation and echo estimate show speaker audio in the mic); the
+  panel repeats the short status only in that case. Headphones, headset microphones and unknown labels stay
+  unmarked. Real speaker echo cannot be produced on a machine without an active speaker/microphone pair; the
+  synthetic checks are in `tools/test-live-audio.mjs`.
+
 ## Session bridge
 
 CSP keeps the webview away from the engine socket. Rust owns the WebSocket and exposes only

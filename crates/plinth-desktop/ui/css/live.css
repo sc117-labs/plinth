@@ -167,7 +167,7 @@
 .live-deploy-card[data-state="failed"] { border: var(--layout-outline-w) solid var(--color-ink); }
 .live-room .live-deploy-card :focus-visible { outline-color: var(--color-ink); }
 
-.live-dock { display: grid; gap: var(--space-8); justify-items: center; flex: none; }
+.live-dock { display: grid; gap: var(--space-8); justify-items: center; flex: none; position: relative; }
 .live-type { display: flex; align-items: center; gap: var(--space-8); width: min(100%, 40rem); }
 .live-type[hidden] { display: none; }
 .live-type-input { flex: 1 1 auto; min-width: 0; height: var(--layout-control-h-sm); padding: 0 var(--space-14); border: var(--layout-hairline) solid var(--color-on-slab-hair); border-radius: var(--radius-full); background: var(--color-on-slab-hover); color: var(--color-on-slab); font: var(--type-body); }
@@ -184,6 +184,30 @@
 .live-dock-btn[aria-pressed="true"] .live-dock-icon { background: var(--color-slab-button); color: var(--color-slab-button-ink); }
 .live-dock-btn:disabled { cursor: default; opacity: 0.45; }
 .live-dock-btn[aria-pressed="true"]:disabled { opacity: 0.8; }
+
+/* Audio devices: a normal dock circle (same icon circle + label-under as Camera/Screen/Mute/Interrupt/End),
+   always present in the idle and in-call rows, with a small panel above the dock. */
+.live-audio-btn .live-dock-icon { position: relative; }
+.live-audio-btn[aria-expanded="true"] .live-dock-icon { border-color: var(--color-on-slab); }
+.live-audio-mark { position: absolute; top: 3px; right: 3px; width: 9px; height: 9px; border-radius: var(--radius-full); border: var(--layout-hairline) solid var(--color-slab-top); background: var(--color-badge-sand); }
+.live-audio-mark[hidden] { display: none; }
+.live-audio-mark[data-echo="detected"] { background: var(--color-badge-rose); }
+.live-audio-pop { position: absolute; z-index: 8; left: 50%; bottom: calc(100% + var(--space-10)); transform: translateX(-50%); width: min(22rem, calc(100vw - 2rem)); max-height: min(22rem, 60vh); overflow-y: auto; display: grid; gap: var(--space-12); padding: var(--space-14); border-radius: var(--radius-day-box); border: var(--layout-outline-w) solid var(--color-ink); background: var(--color-pebble); color: var(--color-text); box-shadow: 0 6px 24px rgb(0 0 0 / 0.18); }
+.live-audio-pop[hidden] { display: none; }
+.live-audio-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-8); }
+.live-audio-head h2 { margin: 0; color: var(--color-ink); }
+.live-audio-section { display: grid; gap: var(--space-8); min-width: 0; }
+.live-audio-section label { margin: 0; font: var(--type-meta); color: var(--color-text); }
+.live-audio-pop .input { min-width: 0; max-width: 100%; }
+.live-audio-pop select.input { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.live-level { height: 8px; border-radius: var(--radius-full); border: var(--layout-hairline) solid var(--color-hairline); background: var(--color-chip); overflow: hidden; }
+.live-level > i { display: block; width: 100%; height: 100%; transform-origin: left center; transform: scaleX(var(--lvl, 0)); background: var(--color-ink); transition: transform 80ms linear; }
+.live-level[data-muted="true"] > i { background: var(--color-secondary); }
+.live-audio-note, .live-audio-echo, .live-audio-output-follow { margin: 0; display: flex; align-items: center; gap: var(--space-8); font: var(--type-meta); color: var(--color-secondary); }
+.live-audio-note[hidden], .live-audio-echo[hidden], .live-audio-output-follow[hidden] { display: none; }
+.live-audio-echo { color: var(--color-ink); }
+.live-audio-echo[data-echo="likely"], .live-audio-echo[data-echo="detected"] { padding: var(--space-8) var(--space-10); border-radius: var(--radius-day-box); background: var(--color-badge-sand); color: var(--color-badge-ink); }
+.live-audio-echo[data-echo="detected"] { background: var(--color-badge-rose); }
 .live-stop-btn .live-dock-icon { background: var(--color-badge-rose); color: var(--color-badge-ink); border-color: var(--color-badge-rose); }
 .live-start { display: inline-flex; align-items: center; justify-content: center; gap: var(--space-8); height: 56px; padding: 0 var(--space-34); border: 0; border-radius: var(--radius-full); background: var(--color-slab-button); color: var(--color-slab-button-ink); font: var(--type-button); cursor: pointer; }
 .live-start:disabled { cursor: default; opacity: 0.5; }

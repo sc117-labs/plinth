@@ -12,6 +12,8 @@ import { syncAgentCards, runHtml, elapsedText, paintAgentSettings, stateText, ac
 import { settingsBody, statusHtml, inUseHtml, setTier, getTier, contextWarnKey, advancedBody } from '../live/settings.js';
 import { setupView, setupPanelHtml, setupPiNoteHtml } from '../live/setup.js';
 import { orbModuleHtml, orbStateFor, applyOrbModule } from '../live/orb.js';
+import { audioButtonHtml, audioPanelHtml, paintAudioPanel, setAudioLevel } from '../live/audiopanel.js';
+import { createMicProbe } from '../live/audio.js';
 import { infoButton, toggleInfo, watchInfos } from '../live/info.js';
 import { voiceSectionHtml, voiceReady } from '../live/voices.js';
 import * as prompts from '../prompts.js';
@@ -76,9 +78,11 @@ function statusKey(state) {
 function leaveView() {
   generation += 1;
   const old = view;
-  view = null;
   if (!old) return;
+  view = null;
   if (old.raf) globalThis.cancelAnimationFrame?.(old.raf);
+  if (old.audioTimer) { try { globalThis.clearInterval?.(old.audioTimer); } catch { /* detached */ } }
+  stopAudioProbe(old);
   old.off?.();
 }
 
@@ -177,10 +181,12 @@ function drawShell(root, status) {
           ${dockButton('live-mic-btn', `data-action="live-mute" aria-pressed="false" aria-keyshortcuts="Control+D" title="${ta('live.mute_tip')}"`, 'mic', 'live.mute')}
           ${dockButton('live-cam-btn', 'data-action="live-video" data-mode="camera" aria-pressed="false"', 'video', 'live.camera')}
           ${dockButton('live-screen-btn', 'data-action="live-video" data-mode="screen" aria-pressed="false"', 'monitor', 'live.screen')}
+          ${audioButtonHtml()}
           <button type="button" class="live-start" id="live-start-btn" data-action="live-start">${ico('mic', true)}<span>${esc(t('live.start'))}</span></button>
           ${dockButton('live-interrupt-btn', `data-action="live-interrupt" title="${ta('live.interrupt_tip')}"`, 'speak-stop', 'live.interrupt_short', 'live-interrupt-btn')}
           ${dockButton('live-stop-btn', 'data-action="live-stop"', 'close', 'live.end', 'live-stop-btn')}
         </div>
+        ${audioPanelHtml()}
       </footer>
     </div>
     ${logSheet()}
@@ -1028,6 +1034,17 @@ function refresh(root) {
   refreshControls(root);
   refreshSetup(root);
   refreshDynamic(root);
+  paintAudioPanel(root, call);
+  if (view?.audioOpen) {
+    const inCall = audioInCall();
+    if (inCall !== view.audioLive) {
+      view.audioLive = inCall;
+      if (inCall) stopAudioProbe(view);
+      else { view.audioProbeFailedSig = ''; void ensureAudioProbe(); }
+    }
+    if (!inCall) void ensureAudioProbe();
+    tickAudioLevel();
+  }
   paintOrb(root);
   ensureLoop();
   if (focused && (!focused.isConnected || !focused.getClientRects().length)) {
@@ -1095,18 +1112,122 @@ session.subscribe((what) => {
 });
 globalThis.addEventListener?.('hashchange', paintPill);
 
-async function refreshDevices(root) {
-  const select = $('#live-mic', root);
-  const md = globalThis.navigator?.mediaDevices;
-  if (!select || !md?.enumerateDevices) return;
-  let devices = [];
-  try { devices = (await md.enumerateDevices()).filter((d) => d.kind === 'audioinput' && d.deviceId !== 'default' && d.deviceId !== 'communications'); } catch { return; }
-  const options = [`<option value="">${esc(t('live.mic_default'))}</option>`];
-  devices.forEach((d, i) => {
-    if (d.deviceId) options.push(`<option value="${esc(d.deviceId)}">${esc(d.label || t('live.mic_device_n', { n: raw(String(i + 1)) }))}</option>`);
+function audioInCall() {
+  return session.isActive() || !!call.capture || !!call.starting;
+}
+
+function stopAudioProbe(target = view) {
+  if (!target) return;
+  const probe = target.audioProbe;
+  target.audioProbe = null;
+  target.audioProbeDevice = null;
+  target.audioProbeSig = '';
+  target.audioProbePendingSig = null;
+  target.audioProbeGen = (target.audioProbeGen || 0) + 1;
+  try { probe?.close?.(); } catch { /* already closed */ }
+}
+
+function audioProbeSignature(deviceId) {
+  const devices = (call.micDevices || []).map((d) => `${d.deviceId}:${d.label}`).join('|');
+  return `${deviceId}|${call.micMissing ? 1 : 0}|${call.defaultMicLabel || ''}|${devices}`;
+}
+
+async function ensureAudioProbe({ force = false } = {}) {
+  if (!view || !view.audioOpen) return;
+  if (audioInCall()) { stopAudioProbe(view); return; }
+  const deviceId = call.micId && !call.micMissing ? call.micId : '';
+  const signature = audioProbeSignature(deviceId);
+  if (!force && view.audioProbe && view.audioProbeDevice === deviceId && view.audioProbeSig === signature && !view.audioProbe.ended) return;
+  if (!force && view.audioProbePendingSig === signature) return;
+  if (!force && view.audioProbeFailedSig === signature) return;
+  stopAudioProbe(view);
+  const mine = view;
+  const gen = ++mine.audioProbeGen;
+  mine.audioProbeDevice = deviceId;
+  mine.audioProbeSig = signature;
+  mine.audioProbePendingSig = signature;
+  mine.audioProbeFailedSig = '';
+  try {
+    const probe = await createMicProbe({
+      deviceId,
+      mediaDevices: globalThis.navigator?.mediaDevices,
+      onEnded: () => {
+        if (view !== mine || !mine.audioOpen || audioInCall()) return;
+        mine.audioProbeSig = '';
+        mine.audioProbeFailedSig = '';
+        void ensureAudioProbe({ force: true });
+      },
+    });
+    if (view !== mine || !mine.audioOpen || gen !== mine.audioProbeGen) { probe.close(); return; }
+    mine.audioProbe = probe;
+    mine.audioProbeDevice = deviceId;
+    mine.audioProbeSig = signature;
+    // Permission now exposes device labels and outputs; refresh the lists once.
+    void session.refreshAudioDevices().then(() => { if (view === mine) refresh(el()); });
+  } catch {
+    if (view === mine && gen === mine.audioProbeGen) mine.audioProbeFailedSig = signature;
+  } finally {
+    if (mine.audioProbePendingSig === signature) mine.audioProbePendingSig = null;
+  }
+}
+
+function tickAudioLevel() {
+  const root = el();
+  if (!view || !view.audioOpen || !root) return;
+  const inCall = audioInCall();
+  const muted = !!call.muted;
+  const level = inCall ? (call.capture?.micReady ? (call.capture.level?.() || 0) : 0) : (view.audioProbe?.readLevel?.() || 0);
+  setAudioLevel(root, level, muted);
+}
+
+function stopAudioLoop() {
+  if (!view?.audioTimer) return;
+  try { globalThis.clearInterval?.(view.audioTimer); } catch { /* detached */ }
+  view.audioTimer = 0;
+}
+
+function openAudioPanel() {
+  if (!view) return;
+  const root = el();
+  view.audioOpen = true;
+  view.audioLive = audioInCall();
+  const panel = root?.querySelector('#live-audio-panel');
+  if (panel) panel.hidden = false;
+  const btn = root?.querySelector('#live-audio-btn');
+  if (btn) btn.setAttribute('aria-expanded', 'true');
+  paintAudioPanel(root, call);
+  tickAudioLevel();
+  if (!view.audioTimer) view.audioTimer = globalThis.setInterval?.(() => tickAudioLevel(), 80);
+  void session.refreshAudioDevices().then(() => {
+    if (view && view.audioOpen) { refresh(el()); ensureAudioProbe(); }
   });
-  select.innerHTML = options.join('');
-  select.value = devices.some((d) => d.deviceId === call.micId) ? call.micId : '';
+  void ensureAudioProbe();
+}
+
+function closeAudioPanel(refocus = false) {
+  if (!view) return;
+  view.audioOpen = false;
+  stopAudioLoop();
+  stopAudioProbe(view);
+  const root = el();
+  const panel = root?.querySelector('#live-audio-panel');
+  if (panel) panel.hidden = true;
+  const btn = root?.querySelector('#live-audio-btn');
+  if (btn) {
+    btn.setAttribute('aria-expanded', 'false');
+    if (refocus) btn.focus?.();
+  }
+}
+
+function toggleAudioPanel() {
+  if (!view) return;
+  if (view.audioOpen) closeAudioPanel(true);
+  else openAudioPanel();
+}
+
+async function refreshDevices(root) {
+  await session.refreshAudioDevices();
+  if (view && el()) paintAudioPanel(root || el(), call);
 }
 
 function collectParams(root) {
@@ -1277,6 +1398,8 @@ const ACTIONS = {
     } else void startFlow(el());
   },
   'live-mute': () => { session.setMuted(!call.muted); },
+  'live-audio': () => { toggleAudioPanel(); },
+  'live-audio-close': () => { closeAudioPanel(true); },
   'live-type-send': () => { void sendTyped(); },
   // Screen capture needs the click itself: nothing may be awaited before setVideo.
   'live-video': (b) => { void session.setVideo(session.videoMode() === b.dataset.mode ? 'none' : b.dataset.mode); },
@@ -1527,7 +1650,21 @@ export function onChange(e) {
     void changeVoice(e.target.value);
     return;
   }
-  if (root && view && root.contains(e.target) && e.target.id === 'live-mic') session.setMic(e.target.value);
+  if (root && view && root.contains(e.target) && e.target.id === 'live-audio-mic') {
+    const select = e.target;
+    void session.setMic(select.value).then(() => {
+      if (!view) return;
+      const next = el()?.querySelector('#live-audio-mic');
+      next?.focus?.();
+      void refreshDevices(el());
+      void ensureAudioProbe();
+    });
+    return;
+  }
+  if (root && view && root.contains(e.target) && e.target.id === 'live-audio-speaker') {
+    session.setSpeaker(e.target.value);
+    return;
+  }
   onInput(e);
 }
 
@@ -1554,10 +1691,23 @@ export async function render() {
     call.state.status = 'error';
     call.state.error = { detail: listenError };
   }
-  view = { paramsDirty: false, paramsEdited: new Set(), lvl: 0, raf: 0, lastVoiceAt: -Infinity, off: null, history: null, historyState: 'loading', historyError: null, openConv: null, convEntries: null, convEntriesError: null, rawOpen: new Set() };
+  view = { paramsDirty: false, paramsEdited: new Set(), lvl: 0, raf: 0, lastVoiceAt: -Infinity, off: null, history: null, historyState: 'loading', historyError: null, openConv: null, convEntries: null, convEntriesError: null, rawOpen: new Set(), audioOpen: false, audioTimer: 0, audioProbe: null, audioProbeDevice: null, audioProbeSig: '', audioProbePendingSig: null, audioProbeFailedSig: '', audioProbeGen: 0, audioLive: false };
   session.restoreFromStatus(status);
   drawShell(root, status);
   const offInfos = watchInfos(root);
+  const onDocClick = (e) => {
+    if (!view?.audioOpen) return;
+    if (e.target.closest?.('#live-audio-panel, #live-audio-btn')) return;
+    closeAudioPanel();
+  };
+  const onDocKey = (e) => {
+    if (e.key !== 'Escape' || !view?.audioOpen) return;
+    e.preventDefault();
+    e.stopPropagation();
+    closeAudioPanel(true);
+  };
+  document.addEventListener('click', onDocClick);
+  document.addEventListener('keydown', onDocKey, true);
   view.off = session.subscribe((what, detail) => {
     refresh(el());
     // A card that ran out is said once; the other endings are visible on screen.
@@ -1568,6 +1718,12 @@ export async function render() {
   paintPill();
   void loadHistory();
   void session.restoreAgents().catch(() => {});
+  void session.refreshAudioDevices().then(() => { if (view) refresh(el()); });
   const offSubscribe = view.off;
-  view.off = () => { offSubscribe?.(); offInfos(); };
+  view.off = () => {
+    offSubscribe?.();
+    offInfos();
+    document.removeEventListener('click', onDocClick);
+    document.removeEventListener('keydown', onDocKey, true);
+  };
 }

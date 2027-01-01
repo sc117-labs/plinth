@@ -735,9 +735,10 @@ test('Live page fixes: simple settings, one-click model download, stages, histor
   const view = read('js/live/agentview.js');
   const zh = JSON.parse(read('i18n/zh-CN.json'));
   const en = JSON.parse(read('i18n/en.json'));
-  // 2: the sheet shows the microphone and the status; folders, parameters and figures sit behind Advanced
+  // 2: the sheet shows the voice and the status; the microphone/speaker panel lives in the dock button; folders, parameters and figures sit behind Advanced
   const body = settings.slice(settings.indexOf('export function settingsBody'));
-  assert.ok(body.indexOf('live-mic') < body.indexOf('live-status') && body.indexOf('live-status') < body.indexOf('live-advanced-body'));
+  assert.ok(body.indexOf('live-voice') < body.indexOf('live-status') && body.indexOf('live-status') < body.indexOf('live-advanced-body'));
+  assert.doesNotMatch(body, /id="live-mic"/, 'the old microphone select moved to the audio panel');
   const advanced = settings.slice(settings.indexOf('function advancedBody'), settings.indexOf('export function settingsBody'));
   for (const marker of ['live-engine-dir', 'live-model-dir', 'paramsInputs', 'live-stats', 'live.privacy_title']) assert.ok(advanced.includes(marker), marker);
   const visible = body.slice(0, body.indexOf('<div id="live-advanced-body"'));
@@ -1191,7 +1192,8 @@ test('preset voices: built-in default, pinned on-demand downloads, restart line 
   assert.doesNotMatch(voices, /<p class="live-row-line"[^>]*>[^<]*\$\{info\}/);
   // The settings sheet places the voice section before the status rows and outside Advanced (no walls of text).
   const body = settings.slice(settings.indexOf('export function settingsBody'));
-  assert.ok(body.indexOf('live-mic') < body.indexOf('live-voice') && body.indexOf('live-voice') < body.indexOf('live-status'));
+  assert.ok(body.indexOf('live-voice') < body.indexOf('live-status'));
+  assert.doesNotMatch(body, /id="live-mic"/, 'the audio device panel lives in the dock button');
   assert.match(body, /id="live-voice-box"[\s\S]*?voiceSectionHtml/);
   // Chosen before a call starts: disabled while a call/deploy is running, updated through live_set_voice + live_voice_download.
   assert.match(screen, /const voiceBusy = session\.isActive\(\) \|\| call\.starting \|\| call\.detached \|\| session\.isDeploying\(\)/);
