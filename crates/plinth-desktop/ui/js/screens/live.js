@@ -1453,20 +1453,30 @@ async function stopFlow() {
 async function sendTaskLine(id) {
   const root = el();
   if (!root) return;
-  const input = root.querySelector(`[data-task-line-input="${CSS.escape(String(id))}"]`);
+  const field = () => el()?.querySelector(`[data-task-line-input="${CSS.escape(String(id))}"]`);
+  const button = () => el()?.querySelector(`[data-action="live-task-line"][data-id="${CSS.escape(String(id))}"]`);
+  const input = field();
   const text = (input?.value ?? call.taskLineDrafts.get(id) ?? '').trim();
   if (!text) { input?.focus(); return; }
-  const btn = root.querySelector(`[data-action="live-task-line"][data-id="${CSS.escape(String(id))}"]`);
+  const btn = button();
   if (btn) btn.disabled = true;
   try {
     await session.addTaskLine(id, text);
     call.taskLineDrafts.delete(id);
-    if (input) input.value = '';
+    // The backend status event redraws the card while the await is in flight; clear the current
+    // replacement input (not the detached pre-await node) and refresh from the deleted draft.
+    const current = field();
+    if (current) {
+      current.value = '';
+      current.focus({ preventScroll: true });
+    }
+    if (view && el()) refresh(el());
   } catch (e) {
     const coded = parseCoded(e);
     toast(t('live.task_line_failed', { detail: coded ? msgText(coded) : (e?.message || String(e)) }), 'error');
   } finally {
-    if (btn?.isConnected) btn.disabled = false;
+    const currentBtn = button();
+    if (currentBtn) currentBtn.disabled = false;
   }
 }
 

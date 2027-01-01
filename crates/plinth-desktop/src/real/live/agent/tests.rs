@@ -1203,6 +1203,7 @@ struct FakePi {
     started: Mutex<Vec<(PathBuf, String)>>,
     full: Mutex<Vec<bool>>,
     lines: Mutex<Vec<String>>,
+    start_gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
     live_model: bool,
 }
 
@@ -1225,8 +1226,12 @@ impl PiDriver for FakePi {
         self.full.lock().unwrap().push(full);
         let failure = self.fail.lock().unwrap().clone();
         let live_model = self.live_model;
+        let gate = self.start_gate.lock().unwrap().clone();
         *self.tx.lock().unwrap() = Some(events);
         Box::pin(async move {
+            if let Some(g) = gate {
+                g.notified().await;
+            }
             match failure {
                 Some(e) => Err(e),
                 None => Ok(PiTurn { conversation: 5, request: "req-1".into(), live_model }),
@@ -2695,4 +2700,28 @@ async fn explicit_stop_choice_stops_external_agent_runs_too() {
     let last = finished(&f).await;
     assert_eq!(last["state"], "stopped", "choosing Stop stops a running coding-agent task as well");
     assert!(log_lines(&f).iter().any(|l| l["method"] == "session/cancel"), "session/cancel was sent");
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_line_added_while_pi_is_starting_is_delivered_once_pi_is_ready() {
+    let f = fx();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let pi = Arc::new(FakePi { start_gate: Mutex::new(Some(gate.clone())), ..Default::default() });
+    let id = f.hub.propose_task(pi_request(&f, &pi, "start slowly"));
+    f.hub.click_task(&id, true, None).await.unwrap();
+    wait_until("start called", || !pi.started.lock().unwrap().is_empty()).await;
+    let run = f.hub.current_run().unwrap();
+    assert!(run.active(), "the run is visible before Pi finishes starting");
+    assert!(pi.lines.lock().unwrap().is_empty(), "nothing sent to Pi yet");
+
+    let res = f.hub.add_line(Some(&run.id), "请用中文回答").unwrap();
+    assert_eq!(res["status"], "added", "{res}");
+    assert_eq!(res["lines"], json!(["请用中文回答"]));
+    assert!(pi.lines.lock().unwrap().is_empty(), "the line waits until the Pi turn exists");
+    gate.notify_one();
+    wait_until("queued line delivered", || pi.lines.lock().unwrap().contains(&"请用中文回答".to_string())).await;
+    assert_eq!(pi.lines.lock().unwrap().len(), 1, "the queued line is delivered exactly once");
+    pi.done("done", Value::Null);
+    finished(&f).await;
 }

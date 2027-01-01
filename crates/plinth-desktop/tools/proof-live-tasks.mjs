@@ -169,6 +169,7 @@ const web = {
   await u.page.waitForTimeout(200);
   assert.equal(await u.page.evaluate(() => window.__mockLive.lastTaskLine?.text), '顺便检查测试结果');
   assert.match(await u.page.locator('.live-agent-run[data-run="run-1"] .live-task-lines').innerText(), /顺便检查测试结果/);
+  assert.equal(await u.page.locator('.live-agent-run[data-run="run-1"] [data-task-line-input]').inputValue(), '', 'the submitted text is cleared from the redrawn input');
   await u.page.screenshot({ path: resolve(out, '02-added-line-zh-dark.png') });
 
   await u.page.click('#live-stop-btn');

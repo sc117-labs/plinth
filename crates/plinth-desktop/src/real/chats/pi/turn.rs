@@ -89,6 +89,10 @@ pub(crate) async fn start(
     let answer = json!({ "request": held.request, "conversation": conversation, "version": saved.version, "user": saved.user, "reply": saved.reply });
     let stop = held.stop.clone();
     let request = held.request.clone();
+    // Register steering before spawning so a line added as soon as this turn starts (even while Pi
+    // is still preparing) is buffered in this channel instead of failing as a finished turn.
+    let (steer_tx, steer_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    held.set_steer(steer_tx);
     tokio::spawn(run(
         app.clone(),
         page,
@@ -104,6 +108,7 @@ pub(crate) async fn start(
         stop,
         tools,
         search,
+        steer_rx,
     ));
     Ok(answer)
 }
@@ -137,6 +142,7 @@ async fn run(
     mut stop: watch::Receiver<bool>,
     tools: Vec<String>,
     search_initial: Option<search_backend::Config>,
+    mut steer_rx: tokio::sync::mpsc::UnboundedReceiver<String>,
 ) {
     let started = Instant::now();
     let full_access = own.pi_permission() == PiPermission::Full;
@@ -169,8 +175,6 @@ async fn run(
         }
     };
     let (runtime, process, generation, workspace, shell_spec) = (prepared.runtime, prepared.process, prepared.generation, prepared.workspace, prepared.shell);
-    let (steer_tx, mut steer_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-    held.set_steer(steer_tx);
     let pi_destination = changes::workspace_destination(&workspace);
     let confirm_timeout = app.chats.pi.confirm_timeout();
     let shell_registry = app.chats.pi.shells();

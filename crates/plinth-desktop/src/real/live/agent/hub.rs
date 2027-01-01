@@ -216,7 +216,8 @@ struct RunInner {
     step_ids: HashSet<String>,
     /// Lines the user added to this running task (most recent last, capped for the card).
     lines: Vec<String>,
-    /// External coding agents: lines waiting to be sent as the next prompt after the current turn ends.
+    /// Lines queued before a backend can accept them: a Pi turn that is still starting, or an ACP
+    /// agent's next prompt after the current turn ends.
     follow_ups: VecDeque<String>,
     stop_requested: bool,
     /// The Live call ended while this work run was active: cancel it and deliver nothing from it afterwards.
@@ -1019,16 +1020,24 @@ impl Hub {
             Ok(t) => t,
             Err(e) => return self.finish(&run, "failed", "没能让 Pi 开始", Some(report::redact(&e))),
         };
-        let (stop_now, call_ended) = {
+        let (stop_now, call_ended, queued) = {
             let mut g = run.inner.lock().unwrap_or_else(|p| p.into_inner());
             g.access = req.access;
             g.pi = Some(PiRef { driver: driver.clone(), conversation: turn.conversation, request: turn.request.clone(), live_model: turn.live_model });
-            (g.stop_requested, g.call_ended)
+            // A line added while Pi was still starting was queued in follow_ups; deliver it now, once.
+            let queued: Vec<String> = if run.tool == super::tool::WORK_TOOL { g.follow_ups.drain(..).collect() } else { Vec::new() };
+            (g.stop_requested, g.call_ended, queued)
         };
         if stop_now {
             driver.cancel(&turn.request);
             if call_ended {
                 return self.finish(&run, "stopped", "已停止", None);
+            }
+            return;
+        }
+        for line in queued {
+            if driver.add_line(turn.conversation, &turn.request, line).is_err() {
+                // The turn already ended before the queued line could be sent; nothing else to deliver.
             }
         }
         self.set_line(&run, "running", "任务已发送，Pi 正在处理");

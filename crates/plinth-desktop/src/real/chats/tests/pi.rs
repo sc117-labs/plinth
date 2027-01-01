@@ -885,17 +885,7 @@ async fn steer_sends_a_line_to_the_running_pi_turn_and_the_reply_uses_it() {
     let (id, version) = create_pi(&rig, &ws, None, None).await;
     let t = rig.send(id, None, version, "WAITSTEER now").await;
     let request = t["request"].as_str().unwrap().to_string();
-    timeout(SOON, async {
-        loop {
-            if rpc_log(&ws).iter().any(|c| c["type"] == "prompt") {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(30)).await;
-        }
-    })
-    .await
-    .expect("the fake Pi received the prompt");
-    assert!(rig.app.chats.steer_pi(id, &request, "请用中文回答".into()), "the running Pi turn accepts a steering line");
+    assert!(rig.app.chats.steer_pi(id, &request, "请用中文回答".into()), "the running Pi turn accepts a steering line immediately, even while Pi is still preparing");
     let done = rig.done(&t["request"]).await;
     assert_eq!(done["status"], "done", "{done}");
     let thread = rig.thread(id).await;

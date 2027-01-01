@@ -1529,6 +1529,7 @@ test('task activity: elapsed, steps, add-a-line by typing or voice, and the hang
   assert.match(screen, /'live-task-line': \(b\) => \{ void sendTaskLine\(b\.dataset\.id\); \}/);
   assert.match(screen, /async function sendTaskLine\(id\)/);
   assert.match(screen, /session\.addTaskLine\(id, text\)/);
+  assert.match(screen, /const current = field\(\);[\s\S]*?current\.value = '';[\s\S]*?refresh\(el\(\)\)/);
   assert.match(screen, /data-task-line-input/);
   assert.match(screen, /call\.taskLineDrafts\.set/);
   assert.match(call, /export async function addTaskLine\(id, text\)/);
@@ -1579,6 +1580,8 @@ test('task activity: elapsed, steps, add-a-line by typing or voice, and the hang
   // Safety: unanswered cards are denied at hang-up; kept tasks never get a new approval after hang-up.
   assert.match(hub, /pub fn on_call_end_choice\(&self, keep: bool\)/);
   assert.match(hub, /kept_after_call/);
+  assert.match(hub, /a_line_added_while_pi_is_starting_is_delivered_once_pi_is_ready|follow_ups\.drain/);
+  assert.match(readFileSync(path.join(desktop, 'src/real/chats/pi/turn.rs'), 'utf8'), /held\.set_steer\(steer_tx\)/);
   assert.match(hub, /self\.drop_run_perms\(&run, "call_ended"\)/);
   assert.match(hub, /kept_after_call \{/);
   assert.match(hub, /driver\.decide\(turn\.conversation, &turn\.request, seq, false\)/);
