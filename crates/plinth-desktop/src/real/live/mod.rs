@@ -7,9 +7,12 @@ pub mod conversation;
 pub mod engine;
 pub mod hybrid;
 pub mod model;
+pub mod setup;
 pub mod speech;
 pub mod tools;
 pub mod vconfirm;
+pub mod voices;
+pub mod websearch;
 
 #[cfg(test)]
 mod tests;
@@ -33,6 +36,11 @@ pub struct Live {
     pub session: tokio::sync::Mutex<Option<engine::LiveSession>>,
     pub confirms: std::sync::Mutex<tools::ConfirmState>,
     pub downloads: std::sync::Mutex<HashMap<String, tools::DownloadRec>>,
+    /// The one-click setup task snapshot: progress, failure and the last Pi result, so a reloaded page finds it again.
+    pub setup: std::sync::Mutex<Option<Value>>,
+    /// Serializes starting the one-click setup task so two quick clicks cannot both pass the
+    /// running-task check and start two runners.
+    pub setup_start: std::sync::Mutex<()>,
     /// Text of the reply being spoken, with the session generation it belongs to.
     pub spoken: std::sync::Mutex<(u64, String)>,
     /// Short memory of recent answers/tool calls for a context_full handoff to a fresh session.
@@ -57,6 +65,12 @@ pub struct Live {
     pub voice: vconfirm::VoiceState,
     /// Local user speech captions (VAD + shared recognizer) and the model-playback gate for them.
     pub speech: speech::SpeechBridge,
+    /// Serializes changing the chosen engine folder (`live_engine_dir`) with superseded-folder
+    /// cleanup, so cleanup's protected-path snapshot and removal cannot interleave a new choice.
+    pub path_gate: tokio::sync::Mutex<()>,
+    /// The selected Live prompt snapshot of the current call, so a context-full renewal keeps the prompt the call
+    /// started with and a selection change applies to the next call.
+    pub call_prompt: std::sync::Mutex<String>,
 }
 
 impl Live {
@@ -66,6 +80,8 @@ impl Live {
             session: tokio::sync::Mutex::new(None),
             confirms: std::sync::Mutex::new(tools::ConfirmState::default()),
             downloads: std::sync::Mutex::new(HashMap::new()),
+            setup: std::sync::Mutex::new(None),
+            setup_start: std::sync::Mutex::new(()),
             spoken: std::sync::Mutex::new((0, String::new())),
             recent_turns: std::sync::Mutex::new(VecDeque::new()),
             recent_tools: std::sync::Mutex::new(VecDeque::new()),
@@ -79,6 +95,8 @@ impl Live {
             agent: agent::Hub::new(),
             voice: vconfirm::VoiceState::default(),
             speech: speech::SpeechBridge::new(),
+            path_gate: tokio::sync::Mutex::new(()),
+            call_prompt: std::sync::Mutex::new(String::new()),
         }
     }
 }
@@ -97,9 +115,68 @@ fn emit(handle: &AppHandle, v: Value) {
     let _ = handle.emit("live://event", v);
 }
 
+/// Removes a staged preset-voice overlay unless ownership was transferred to a launched engine.
+struct VoiceOverlayGuard(Option<PathBuf>);
+
+impl VoiceOverlayGuard {
+    fn take(&mut self) -> Option<PathBuf> {
+        self.0.take()
+    }
+}
+
+impl Drop for VoiceOverlayGuard {
+    fn drop(&mut self) {
+        if let Some(root) = self.0.take() {
+            voices::remove_overlay(&root);
+        }
+    }
+}
+
 pub fn component_installed(app: &App) -> bool {
     let (dir, _) = engine::configured_engine_dir(app);
     dir.as_deref().and_then(engine::resolve_server_exe).is_some()
+}
+
+/// Best-effort cleanup of superseded managed Live engine version folders (for example the v0.1.0
+/// folder left by 0.2.8). The engine module enforces the narrow rules: only after a current pinned
+/// bundle is installed and verified, only folders with a matching Plinth `live-engine` receipt
+/// under `components/live-engine/<version>/`, never current versions or arbitrary files. Here the
+/// user's chosen engine folder and the executable of a running/held engine are passed as protected
+/// paths so such a folder is never removed while in use. Failures are ignored and never block Live.
+pub async fn cleanup_superseded_engine_folders(app: &Arc<App>, handle: Option<&AppHandle>) {
+    let root = app.library_root().await;
+    cleanup_superseded_engine_folders_at(app, handle, root).await;
+}
+
+/// The same cleanup against one explicit library root, so a one-click setup keeps using the
+/// library it planned with even if the active library changes while the task runs.
+pub async fn cleanup_superseded_engine_folders_at(app: &Arc<App>, handle: Option<&AppHandle>, root: PathBuf) {
+    // Hold the path-change gate through snapshot and removal: `live_set_paths` takes the same
+    // gate, so a folder chosen while cleanup runs cannot be snapshotted as unprotected and deleted.
+    let _paths = app.live.path_gate.lock().await;
+    let (override_dir, _) = engine::configured_dir_override(app);
+    let running_exe = { app.live.engine.lock().await.as_ref().map(|e| e.exe.clone()) };
+    let mut protected = Vec::new();
+    if let Some(dir) = override_dir {
+        protected.push(dir);
+    }
+    if let Some(exe) = running_exe {
+        protected.push(exe);
+    }
+    let lib = plinth_engines::Library::new(root);
+    let removed = tokio::task::spawn_blocking(move || plinth_engines::live_engine::cleanup_superseded_versions(&lib, &protected))
+        .await
+        .unwrap_or_default();
+    if !removed.is_empty() {
+        if let Some(h) = handle {
+            app.log(
+                h,
+                "info",
+                "live",
+                format!("Removed superseded Live engine folder(s): {}", removed.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")),
+            );
+        }
+    }
 }
 
 /// Everything the Live page shows before a session starts: engine/model availability, the single-card
@@ -128,18 +205,22 @@ pub async fn status(app: &Arc<App>) -> Value {
             })
         }
     };
+    let voices_status = voices::status_json(app, &root);
     let hw = app.hardware().await;
+    let setup_status = setup::summary(app, &root, &hw, &component, &model_status, &voices_status);
     // The hybrid engine runs on GPU0 only, so the page names GPU0 (not the card that happens to have the most free memory).
     let hybrid = component["kind"].as_str() == Some("hybrid");
+    let bundle = engine::bundle_for_engine(&hw, component["dir"].as_str().map(std::path::Path::new));
+    let model_file_for_plan = model_status["model_file"].as_str().map(std::path::PathBuf::from);
     let mut defaults = hybrid
         .then(|| engine::plan_params(&hw, &json!({ "gpu_index": 0 })).ok())
         .flatten()
-        .unwrap_or_else(|| engine::plan_params(&hw, &json!({})).unwrap_or_else(|e| json!({ "error": e })));
+        .unwrap_or_else(|| engine::plan_params_for_model(&hw, &json!({}), bundle, model_file_for_plan.as_deref()).unwrap_or_else(|e| json!({ "error": e })));
     // the context Auto would pick now, and the choices of the picker
     let headroom = engine::context_headroom_mib(&hw);
     let card_total = engine::context_card_total_mib(&hw);
     if defaults.is_object() {
-        defaults["context"] = json!(engine::auto_context(headroom, card_total));
+        defaults["context"] = json!(engine::auto_context_for(bundle, headroom, card_total));
         defaults["context_auto"] = json!(true);
         defaults["context_choices"] = json!(engine::CONTEXT_CHOICES);
         defaults["context_headroom_mib"] = json!(headroom);
@@ -177,8 +258,10 @@ pub async fn status(app: &Arc<App>) -> Value {
         },
         "model": model_status,
         "model_tiers": engine::tiers_json(&hw),
+        "voices": voices_status,
         "session": session_info,
         "defaults": defaults,
+        "setup": setup_status,
         "confirm_generation": tools::confirm_generation(app),
         "downloads": tools::native_downloads_json(app)["downloads"].clone(),
         "privacy": {
@@ -247,14 +330,7 @@ async fn stop_owned_session_engine(app: &Arc<App>, handle: Option<&AppHandle>, r
     let mut engine_slot = app.live.engine.lock().await;
     let had_engine = engine_slot.is_some();
     if let Some(h) = handle {
-        agent::on_call_end(app, h);
-        let expired = tools::expire_confirmations(app, h, reason);
-        for (_, ids) in &expired {
-            for id in ids {
-                // The session is closing; a best-effort cancellation tells the model if the socket is still open.
-                let _ = id;
-            }
-        }
+        cancel_call_work(app, h, reason);
         if notify {
             // Emit as soon as the session is stopped; the page closes microphone/camera/screen now,
             // before waiting for the two child processes to exit.
@@ -514,15 +590,25 @@ pub async fn renew_after_context_full(app: &Arc<App>, handle: &AppHandle, gen: u
     };
     if !engine_alive {
         app.live.renewing.store(false, Ordering::SeqCst);
+        cancel_call_work(app, handle, "context_renew_failed");
         emit(handle, json!({ "type": "live.context_renew_failed", "detail": "the Pilot engine is no longer running" }));
         return;
     }
     emit(handle, json!({ "type": "live.context_renewing" }));
     tools::expire_confirmations(app, handle, "context_full");
     let summary = conversation::recap_for(app, &conversation_id).unwrap_or_else(|| build_context_summary(app));
+    let root = app.library_root().await;
+    // The running engine's voice, not the current picker value: a detached call can outlive a reload
+    // while the selection changes, and renewal must keep the reference the engine was launched with.
+    let engine_voice = { app.live.engine.lock().await.as_ref().and_then(|eng| eng.voice_id.clone()) };
+    let voice_ref_b64 = engine_voice.as_deref().and_then(|id| voices::reference_b64(&root, id).ok());
+    let call_prompt = app.live.call_prompt.lock().unwrap_or_else(|p| p.into_inner()).clone();
     // Give the server a moment to release the old single active session after the close frame.
     tokio::time::sleep(Duration::from_millis(350)).await;
-    let mut init = engine::session_init_message_with_context(&input_mode, max_tokens, Some(&summary));
+    let mut init = match voice_ref_b64.as_deref() {
+        Some(ref_b64) => engine::session_init_message_with_voice_prompt(&input_mode, max_tokens, Some(&summary), Some(ref_b64), Some(&call_prompt)),
+        None => engine::session_init_message_with_context_prompt(&input_mode, max_tokens, Some(&summary), Some(&call_prompt)),
+    };
     agent::augment_session_init(app, &mut init).await;
     let mut last_err = String::new();
     for attempt in 0..3u32 {
@@ -585,7 +671,17 @@ pub async fn renew_after_context_full(app: &Arc<App>, handle: &AppHandle, gen: u
         }
     }
     app.live.renewing.store(false, Ordering::SeqCst);
+    cancel_call_work(app, handle, "context_renew_failed");
     emit(handle, json!({ "type": "live.context_renew_failed", "detail": last_err }));
+}
+
+/// The one cancel path for a call that is ending, whatever ended it (explicit Stop, window hide, a
+/// new start, a terminal backend session.closed / WebSocket disconnect, engine exit, failed renewal):
+/// withdraws pending agent cards and cancels active work_task runs/processes, then expires every
+/// Live confirmation card. Never answers a pending approval as allowed.
+pub(super) fn cancel_call_work(app: &Arc<App>, handle: &AppHandle, reason: &str) {
+    agent::on_call_end(app, handle);
+    let _ = tools::expire_confirmations(app, handle, reason);
 }
 
 pub async fn stop(app: &Arc<App>, handle: &AppHandle) -> Value {
@@ -676,6 +772,25 @@ pub async fn start_with_options(
     if !model_path.is_file() {
         return Err(coded("live_model_missing", &model_path.display().to_string()));
     }
+    // A preset voice is chosen before the call and must be present with its pinned size and SHA-256.
+    let selected_voice = voices::selected_voice(app);
+    let voice_preset = if selected_voice == voices::VOICE_DEFAULT { None } else { voices::find_voice(&selected_voice) };
+    if let Some(p) = voice_preset {
+        let dir = voices::voice_dir(&root, p.id);
+        // Hashing a 190-302 MB cache yields; a Stop or window hide during it bumps live.gen.
+        // Remember the generation across the wait so a cancelled start does not later reserve a
+        // fresh one and launch an engine.
+        let gen_before_check = app.live.gen.load(Ordering::SeqCst);
+        let check = tokio::task::spawn_blocking(move || voices::check_voice_dir(&dir, p)).await.map_err(|e| coded("live_voice_invalid", &e.to_string()))?;
+        if app.live.gen.load(Ordering::SeqCst) != gen_before_check {
+            return Err(coded("live_start_cancelled", ""));
+        }
+        match check {
+            voices::VoiceCheck::Ready => {}
+            voices::VoiceCheck::Missing => return Err(coded("live_voice_missing", p.id)),
+            voices::VoiceCheck::Invalid(detail) => return Err(coded("live_voice_invalid", &detail)),
+        }
+    }
     // Validate input parameters before stopping an existing engine or reading free VRAM.
     // "auto" (or nothing) for the context is worked out below from the memory that is free then; the rest is checked now
     let mut checked = overrides.clone();
@@ -702,10 +817,34 @@ pub async fn start_with_options(
     // that may block calling the Pilot back.
     let (conversation_id, existing_conversation) = conversation::load_or_new(app, requested_conversation)?;
     let recap = existing_conversation.as_ref().map(conversation::build_recap).filter(|r| !r.trim().is_empty());
+    // Read the selected prompt for this call now; renewal reuses this snapshot instead of reading it again.
+    let call_prompt = super::chats::prompts::active_prompt(app, super::chats::prompts::PromptMode::Live).await;
     let mut running_instance = {
         let inst = app.instance.lock().unwrap();
         matches!(inst.state, "starting" | "running").then(|| inst.clone())
     };
+    // Stage the preset voice overlay before stopping the current engine: when this drive cannot
+    // hard-link large files, the current voice/call keeps running and the error says why. The
+    // overlay removes itself on every failure or cancellation below until an engine owns it.
+    let mut overlay_guard = VoiceOverlayGuard(None);
+    let mut launch_model = model_path.clone();
+    if let Some(p) = voice_preset {
+        let cache = voices::voice_dir(&root, p.id).join(voices::VOICE_PROMPT_CACHE);
+        let overlay_seq = app.seq.fetch_add(1, Ordering::SeqCst);
+        match voices::prepare_overlay(&model_path, p.id, &cache, overlay_seq) {
+            Ok(ov) => {
+                launch_model = ov.model_path.clone();
+                overlay_guard.0 = Some(ov.root);
+            }
+            Err(e) => {
+                let (code, detail) = match e {
+                    voices::VoiceStageError::Unlinkable(d) => ("live_voice_unlinkable", d),
+                    voices::VoiceStageError::Failed(d) => ("live_voice_stage_failed", d),
+                };
+                return Err(coded(code, &detail));
+            }
+        }
+    }
     // Reserve this start's generation before stopping the old engine or any async probe. A stop
     // after this point increments live.gen, so every later stage sees it and exits without starting.
     app.live.speech.stop_and_wait(Duration::from_millis(900)).await;
@@ -733,7 +872,8 @@ pub async fn start_with_options(
     // Auto context: the longest length that fits the VRAM free now (a table of estimates in engine.rs); a chosen length is used as it is
     let headroom = engine::context_headroom_mib(&hw);
     let card_total = engine::context_card_total_mib(&hw);
-    let auto_context = engine::context_is_auto(overrides).then(|| engine::auto_context(headroom, card_total));
+    let bundle = engine::bundle_for_engine(&hw, Some(&engine_dir));
+    let auto_context = engine::context_is_auto(overrides).then(|| engine::auto_context_for(bundle, headroom, card_total));
     let mut with_context = checked.clone();
     if let Some(c) = auto_context {
         if !with_context.is_object() {
@@ -767,7 +907,7 @@ pub async fn start_with_options(
             }
         }
     } else {
-        let eff = engine::plan_params(&hw, overrides).map_err(|e| coded("live_invalid_params", &e))?;
+        let eff = engine::plan_params_for_model(&hw, overrides, bundle, Some(&model_path)).map_err(|e| coded("live_invalid_params", &e))?;
         if let Some(inst) = running_instance.as_ref() {
             if pilot_fit_conflict(app, &root, &model_path, &hw).is_some() {
                 return Err(vram_conflict_error(inst));
@@ -783,6 +923,8 @@ pub async fn start_with_options(
     let temp_dir = engine::temp_root_for(app, gen);
     if let Some(base) = temp_dir.parent() { let _ = std::fs::remove_dir_all(base); }
     std::fs::create_dir_all(temp_dir.join("output")).map_err(|e| coded("live_start_failed", &e.to_string()))?;
+    let voice_root = overlay_guard.0.clone();
+    let voice_id_for_engine = if selected_voice == voices::VOICE_DEFAULT { None } else { Some(selected_voice.clone()) };
     let port: u16;
     let pid: u32;
     if hybrid_mode {
@@ -791,8 +933,11 @@ pub async fn start_with_options(
             "port": eff["http_port"].as_u64().unwrap_or(0),
             "pid": 0, "params": eff, "started_ms": now_ms(),
         }));
-        let launched = match hybrid::launch(app, handle, &layout, &model_path, &eff, &temp_dir, gen).await {
-            Ok(v) => v,
+        let launched = match hybrid::launch(app, handle, &layout, &launch_model, &eff, &temp_dir, gen, voice_root.clone(), voice_id_for_engine.clone()).await {
+            Ok(v) => {
+                overlay_guard.take();
+                v
+            }
             Err(e) => {
                 let _ = std::fs::remove_dir_all(&temp_dir);
                 if e == hybrid::CANCELLED || app.live.gen.load(Ordering::SeqCst) != gen {
@@ -813,6 +958,9 @@ pub async fn start_with_options(
         {
             app.cross_test_gate("live_pure_before_register").await;
         }
+        // Resolve the Vulkan device before taking the engine lock: the probe has a bounded
+        // deadline but must not hold up Stop/quit while it runs.
+        let eff = engine::prepare_vulkan_params(&exe, &eff);
         let (spawned_port, pid_value) = {
             let mut slot = app.live.engine.lock().await;
             if app.live.gen.load(Ordering::SeqCst) != gen || slot.is_some() {
@@ -820,7 +968,7 @@ pub async fn start_with_options(
                 let _ = std::fs::remove_dir_all(&temp_dir);
                 return Err(coded("live_start_cancelled", ""));
             }
-            match engine::spawn_engine(&exe, &model_path, &eff, &temp_dir).await {
+            match engine::spawn_engine(&exe, &launch_model, &eff, &temp_dir).await {
                 Ok((mut child, spawned_port, job)) => {
                     if app.live.gen.load(Ordering::SeqCst) != gen || slot.is_some() {
                         drop(slot);
@@ -842,13 +990,16 @@ pub async fn start_with_options(
                         port: spawned_port,
                         poly_port: None,
                         exe: exe.clone(),
-                        model: model_path.clone(),
+                        model: launch_model.clone(),
                         poly_log: None,
                         server_log: None,
                         temp_dir: temp_dir.clone(),
                         params: eff.clone(),
                         generation: gen,
+                        voice_root: voice_root.clone(),
+                        voice_id: voice_id_for_engine.clone(),
                     });
+                    overlay_guard.take();
                     emit(handle, json!({
                         "type": "live.status",
                         "state": "starting_engine",
@@ -926,7 +1077,22 @@ pub async fn start_with_options(
     }
     emit(handle, json!({ "type": "live.status", "state": "connecting", "port": port, "pid": pid }));
     let max_tokens = eff["max_spoken_tokens"].as_u64().unwrap_or(24) as u32;
-    let mut init_msg = engine::session_init_message_with_context(input_mode, max_tokens, recap.as_deref());
+    let voice_ref_b64 = match voice_preset {
+        Some(p) => match voices::reference_b64(&root, p.id) {
+            Ok(b) => Some(b),
+            Err(e) => {
+                kill_started_generation(app, gen).await;
+                emit(handle, json!({ "type": "live.failed", "code": "live_voice_invalid", "detail": e }));
+                return Err(coded("live_voice_invalid", &e));
+            }
+        },
+        None => None,
+    };
+    *app.live.call_prompt.lock().unwrap_or_else(|p| p.into_inner()) = call_prompt.clone();
+    let mut init_msg = match voice_ref_b64.as_deref() {
+        Some(ref_b64) => engine::session_init_message_with_voice_prompt(input_mode, max_tokens, recap.as_deref(), Some(ref_b64), Some(&call_prompt)),
+        None => engine::session_init_message_with_context_prompt(input_mode, max_tokens, recap.as_deref(), Some(&call_prompt)),
+    };
     agent::augment_session_init(app, &mut init_msg).await;
     let client = match engine::connect_backend(port, init_msg).await {
         Ok(c) => c,
@@ -982,6 +1148,7 @@ pub async fn start_with_options(
         "port": port,
         "pid": pid,
         "model": model_path.display().to_string(),
+        "voice": selected_voice,
         "params": eff,
         "conversation_id": conversation_id,
         "generation": gen,

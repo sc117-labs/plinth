@@ -12,11 +12,37 @@ import * as pi from './pi.js';
 import { composing } from '../../compose.js';
 import { parseHtml, morph } from './view.js';
 
-const HOSTS = { brave: 'api.search.brave.com', bocha: 'api.bocha.cn' };
+const HOSTS = {
+  auto: 'www.bing.com', brave: 'api.search.brave.com', bocha: 'api.bocha.cn', tinyfish: 'api.search.tinyfish.ai',
+  anysearch: 'api.anysearch.com', tavily: 'api.tavily.com', exa: 'api.exa.ai', serper: 'google.serper.dev', zhipu: 'open.bigmodel.cn',
+};
+/** Compact tile order: auto (the browser default) first, then the API providers. */
+const PROVIDER_IDS = ['auto', 'anysearch', 'tinyfish', 'brave', 'bocha', 'tavily', 'exa', 'serper', 'zhipu'];
+/** At most one short tag per tile; providers without a tag show none. */
+const TAGS = { auto: 'chats.search_tag_free', anysearch: 'chats.search_tag_free', tinyfish: 'chats.search_tag_free', tavily: 'chats.search_tag_free', bocha: 'chats.search_tag_cn_direct', zhipu: 'chats.search_tag_cn_direct' };
 const BADGE = { awaiting: 'sand', running: 'ink', done: 'sage', failed: 'rose', denied: 'rose', stopped: 'mist', interrupted: 'sand' };
 
-/** What `chats_tools_get` said: never a key, only whether one is saved and where search words would go. */
-export const lib = { loaded: false, loading: null, error: null, search: { configured: false, provider: null, host: null }, mcp: [] };
+const AUTO_CONSENT_HOST = 'www.bing.com, lite.duckduckgo.com, api.anysearch.com';
+const emptySearch = () => ({ configured: false, provider: 'auto', host: HOSTS.auto, consent_host: AUTO_CONSENT_HOST, has_key: false, keys: {}, providers: [] });
+function takeSearch(r) {
+  const s = r && typeof r === 'object' ? r : {};
+  const provider = typeof s.provider === 'string' && s.provider ? s.provider : 'auto';
+  const keys = s.keys && typeof s.keys === 'object' && !Array.isArray(s.keys) ? { ...s.keys } : {};
+  if (s.has_key && provider !== 'auto') keys[provider] = true;
+  const host = typeof s.host === 'string' && s.host ? s.host : (HOSTS[provider] || HOSTS.auto);
+  return {
+    configured: !!s.configured,
+    provider,
+    host,
+    consent_host: typeof s.consent_host === 'string' && s.consent_host ? s.consent_host : (provider === 'auto' ? AUTO_CONSENT_HOST : host),
+    has_key: !!s.has_key,
+    keys,
+    providers: Array.isArray(s.providers) ? s.providers.filter((p) => p && typeof p.id === 'string').map((p) => ({ ...p })) : [],
+  };
+}
+
+/** What `chats_tools_get` said: never a key, only where search words would go and which providers have a saved key. */
+export const lib = { loaded: false, loading: null, error: null, search: emptySearch(), mcp: [] };
 
 /** The capabilities of the running model (`chat_capabilities.tools`), for the template note in the menu. */
 let capsInfo = null;
@@ -24,7 +50,8 @@ export function setCaps(caps) {
   capsInfo = caps || null;
 }
 
-/** Whether this PC can keep a search key safely (Windows Credential Manager). Elsewhere search is not offered. */
+/** Kept for callers that ask which platform this is; search settings work on every platform now (the browser entry is
+ *  always available, and keys use the system credential store or the user-only secret file store). */
 export const onWindows = () => {
   const os = S.hw?.os;
   if (typeof os === 'string' && os.trim()) return /windows/i.test(os);
@@ -32,16 +59,15 @@ export const onWindows = () => {
   return /windows|win32|win64|wow64/i.test(what);
 };
 
-/** The tools menu / confirmation dialog need the saved search service; reads it once. */
+/** The tools menu / confirmation dialog need the saved search settings; reads them once. */
 export function ensure() {
   if (lib.loaded) return Promise.resolve(lib);
   if (lib.loading) return lib.loading;
   lib.loading = api.chatsToolsGet().then((r) => {
-    lib.search = r?.search && typeof r.search === 'object' ? { configured: !!r.search.configured, provider: r.search.provider || null, host: r.search.host || null } : lib.search;
+    if (r?.search && typeof r.search === 'object') lib.search = takeSearch(r.search);
     lib.mcp = Array.isArray(r?.mcp) ? r.mcp : [];
     lib.loaded = true;
     lib.error = null;
-    if (lib.search.provider && !lib.search.host) lib.search.host = HOSTS[lib.search.provider] || null;
   }).catch((e) => { lib.error = e; }).finally(() => {
     lib.loading = null;
     chats.changed();
@@ -49,8 +75,9 @@ export function ensure() {
   return lib.loading;
 }
 
-const providerShort = (p) => (p === 'brave' ? t('chats.search_provider_brave_short') : p === 'bocha' ? t('chats.search_provider_bocha_short') : '');
-const hostOf = () => lib.search.host || HOSTS[lib.search.provider] || '';
+const providerShort = (p) => (PROVIDER_IDS.includes(p) ? t(`chats.search_provider_${p}_short`) : '');
+const providerMeta = (p) => lib.search.providers.find((x) => x.id === p) || { id: p, host: HOSTS[p] || HOSTS.auto, needs_key: p !== 'auto' && p !== 'anysearch', has_key: !!lib.search.keys?.[p], key_url: '' };
+const hostOf = () => lib.search.consent_host || lib.search.host || HOSTS[lib.search.provider] || HOSTS.auto;
 
 /** Whether the running model's chat template says it takes no tools. Unknown and cloud targets are allowed to try. */
 export function templateNoTools(c) {
@@ -59,10 +86,10 @@ export function templateNoTools(c) {
   return !!(capsInfo?.model && capsInfo.model === S.instance?.name && S.instance?.state === 'running' && capsInfo.tools?.supported === false);
 }
 
-/** Whether a search the model asks for would really go out for this conversation: the tool is on, a key is saved, the
- *  platform can keep one, and the model's template takes tools. */
+/** Whether a search the model asks for would really go out for this conversation: the tool is on and the model's
+ *  template takes tools. No key is required any more: with no API configured Plinth searches through the system browser. */
 export function searchOn(c) {
-  return onWindows() && !templateNoTools(c) && !!lib.search.configured && !!c?.tools?.search;
+  return !templateNoTools(c) && !!c?.tools?.search;
 }
 
 const enabledCount = (c) => (searchOn(c) ? 1 : 0) + (c?.tools?.mcp?.length || 0);
@@ -85,17 +112,14 @@ export function buttonHtml(c) {
 }
 
 export function menuHtml(c) {
-  const win = onWindows();
   const noTemplate = templateNoTools(c);
   const search = lib.search;
   const on = !!c?.tools?.search;
-  const off = !win || noTemplate || !search.configured;
+  const off = noTemplate;
   // while the first message (create) or a turn start is in flight the choice must not change underneath the command
   const blocked = off || !!c?.sending;
   let desc;
-  if (!win) desc = t('chats.tools_platform_unsupported');
-  else if (noTemplate) desc = t('chats.tools_template_unsupported');
-  else if (!search.configured) desc = t('chats.tools_search_no_key');
+  if (noTemplate) desc = t('chats.tools_template_unsupported');
   else if (on) desc = t('chats.tools_search_desc', { provider: providerShort(search.provider), host: hostOf() });
   else desc = t('chats.tools_search_off_named', { provider: providerShort(search.provider), host: hostOf() });
   const grants = (c?.grants || []).slice();
@@ -107,7 +131,7 @@ export function menuHtml(c) {
     <div class="chat-tools-row${off ? ' off' : ''}${on && !off ? ' on' : ''}">
       <input type="checkbox" id="chat-tools-search"${on ? ' checked' : ''}${blocked ? ' disabled' : ''}>
       <label for="chat-tools-search" class="grow"><b>${t('chats.tools_search')}</b><span class="t-meta">${esc(desc)}</span></label>
-      ${win ? `<button type="button" class="btn btn-ghost sm" data-action="chat-search-settings">${t('chats.tools_search_settings')}</button>` : ''}
+      <button type="button" class="btn btn-ghost sm" data-action="chat-search-settings">${t('chats.tools_search_settings')}</button>
     </div>
     <p class="chat-tools-title">${t('chats.tools_allowed_title')}</p>
     ${grantRows}
@@ -419,23 +443,31 @@ async function decide(allow, remember = false) {
 const searchForm = { provider: null, error: null, busy: false };
 
 function searchDialogHtml() {
-  const provider = searchForm.provider || lib.search.provider || 'brave';
-  const keep = lib.search.configured && lib.search.provider === provider;
-  const saved = lib.search.configured ? t('chats.search_key_saved') : t('chats.search_key_empty');
+  const provider = searchForm.provider || lib.search.provider || 'auto';
+  const selected = providerMeta(provider);
+  const keep = provider !== 'auto' && (!!selected.has_key || !!lib.search.keys?.[provider]);
   const err = searchForm.error ? errParts(searchForm.error) : null;
   const errText = err ? [err.what, err.why].filter(Boolean).join(t('sep.sentence')) : '';
-  const radio = (id, value, label, note) => `<label class="chat-search-provider${provider === value ? ' on' : ''}" for="chat-search-${id}"><input type="radio" id="chat-search-${id}" name="chat-search-provider" value="${value}"${provider === value ? ' checked' : ''}><span class="grow"><b>${label}</b><span class="t-meta">${note}</span></span></label>`;
+  const tile = (id) => {
+    const tag = TAGS[id] ? t(TAGS[id]) : '';
+    return `<label class="chat-search-provider${provider === id ? ' on' : ''}" for="chat-search-${id}"><input type="radio" id="chat-search-${id}" name="chat-search-provider" value="${id}"${provider === id ? ' checked' : ''}><span class="grow"><b>${esc(t(`chats.search_provider_${id}`))}</b>${tag ? `<span class="chat-search-tag">${esc(tag)}</span>` : ''}</span></label>`;
+  };
+  let keyBlock = '';
+  if (provider !== 'auto') {
+    const placeholder = provider === 'anysearch' && !keep ? t('chats.search_key_placeholder_optional') : keep ? t('chats.search_key_placeholder_keep') : t('chats.search_key_placeholder_new');
+    const link = selected.key_url ? `<button type="button" class="btn btn-outline sm chat-search-key-link" data-action="chat-search-key-link" data-url="${esc(selected.key_url)}">${ico('external', true)}<span>${t('chats.search_get_key')}</span></button>` : '';
+    keyBlock = `<div class="chat-search-key-row"><label class="chat-field grow"><span>${t('chats.search_key_label')}</span><input class="input mono" id="chat-search-key" type="password" autocomplete="new-password" spellcheck="false" autocapitalize="off" placeholder="${esc(placeholder)}"></label>${link}</div>`;
+  }
+  const keys = lib.search.keys || {};
+  const canClear = provider !== 'auto' && (!!selected.has_key || !!keys[provider]);
   return `<div class="in chat-search-dialog">
     <header class="chat-dialog-head"><h2 class="t-section" id="chat-search-title">${t('chats.search_settings_title')}</h2><button type="button" class="icon-btn" data-action="chat-search-close" aria-label="${ta('common.close')}" title="${ta('common.close')}">${ico('close', true)}</button></header>
     <div class="chat-search-providers" role="radiogroup" aria-labelledby="chat-search-title">
-      ${radio('brave', 'brave', t('chats.search_provider_brave'), t('chats.search_provider_brave_note'))}
-      ${radio('bocha', 'bocha', t('chats.search_provider_bocha'), t('chats.search_provider_bocha_note'))}
+      ${PROVIDER_IDS.map(tile).join('')}
     </div>
-    <label class="chat-field"><span>${t('chats.search_key_label')}</span><input class="input mono" id="chat-search-key" type="password" autocomplete="new-password" spellcheck="false" autocapitalize="off" placeholder="${esc(keep ? t('chats.search_key_placeholder_keep') : t('chats.search_key_placeholder_new'))}" aria-describedby="chat-search-saved"></label>
-    <p class="t-meta" id="chat-search-saved">${esc(saved)}</p>
-    <p class="t-meta chat-search-note">${t('chats.search_note')}</p>
+    ${keyBlock}
     <p class="t-meta chat-search-error" id="chat-search-error" role="alert">${esc(errText)}</p>
-    <div class="foot">${lib.search.configured ? `<button type="button" class="btn btn-ghost" data-action="chat-search-clear">${t('chats.search_clear')}</button>` : ''}<button type="button" class="btn btn-ghost" data-action="chat-search-close">${t('common.cancel')}</button><button type="button" class="btn btn-primary" data-action="chat-search-save">${t('chats.search_save')}</button></div>
+    <div class="foot">${canClear ? `<button type="button" class="btn btn-ghost" data-action="chat-search-clear">${t('chats.search_clear')}</button>` : ''}<button type="button" class="btn btn-ghost" data-action="chat-search-close">${t('common.cancel')}</button><button type="button" class="btn btn-primary" data-action="chat-search-save">${t('chats.search_save')}</button></div>
   </div>`;
 }
 
@@ -462,8 +494,7 @@ function closeToolsMenu() {
 export async function openSearchSettings() {
   closeToolsMenu();
   await ensure();
-  if (!onWindows()) return;
-  searchForm.provider = lib.search.provider || 'brave';
+  searchForm.provider = lib.search.provider || 'auto';
   searchForm.error = null;
   const dlg = ensureDialog('dlg-chat-search', 'chat-search-dialog');
   paintSearch();
@@ -474,13 +505,13 @@ export async function openSearchSettings() {
 
 async function saveSearch() {
   if (searchForm.busy) return;
-  const provider = searchForm.provider || lib.search.provider || 'brave';
+  const provider = searchForm.provider || lib.search.provider || 'auto';
   const key = String($('#chat-search-key')?.value || '').trim();
-  if (!onWindows()) return;
   searchForm.busy = true;
   try {
-    const res = await api.chatsToolsSaveSearch(key ? { provider, key } : { provider });
-    lib.search = res?.search && typeof res.search === 'object' ? { configured: !!res.search.configured, provider: res.search.provider || null, host: res.search.host || null } : lib.search;
+    const req = provider === 'auto' ? { provider } : (key ? { provider, key } : { provider });
+    const res = await api.chatsToolsSaveSearch(req);
+    if (res?.search && typeof res.search === 'object') lib.search = takeSearch(res.search);
     lib.error = null;
     searchForm.busy = false;
     searchForm.error = null;
@@ -500,17 +531,20 @@ async function saveSearch() {
 
 async function clearSearch() {
   if (searchForm.busy) return;
+  const provider = searchForm.provider || lib.search.provider || 'auto';
+  if (provider === 'auto') return;
   searchForm.busy = true;
   try {
-    const res = await api.chatsToolsSaveSearch({ clear: true });
-    lib.search = res?.search && typeof res.search === 'object' ? { configured: !!res.search.configured, provider: res.search.provider || null, host: res.search.host || null } : { configured: false, provider: null, host: null };
+    const res = await api.chatsToolsSaveSearch({ clear: true, provider });
+    lib.search = res?.search && typeof res.search === 'object' ? takeSearch(res.search) : emptySearch();
     lib.error = null;
     searchForm.busy = false;
     searchForm.error = null;
+    searchForm.provider = lib.search.provider || 'auto';
     const line = $('#chat-search-key');
     if (line) line.value = '';
     paintSearch();
-    $('#chat-search-key')?.focus();
+    $('#chat-search-auto')?.focus();
     toast(t('chats.search_cleared'));
     if (S.chat.cid != null) void chats.load(S.chat);
     chats.changed();
@@ -544,7 +578,7 @@ export function onChange(e) {
     return true;
   }
   if (String(tgt.getAttribute?.('name') || tgt.name || '') === 'chat-search-provider' && tgt.checked) {
-    searchForm.provider = String(tgt.getAttribute?.('value') || tgt.value || 'brave');
+    searchForm.provider = String(tgt.getAttribute?.('value') || tgt.value || 'auto');
     searchForm.error = null;
     paintSearch();
     $(`#chat-search-${searchForm.provider}`)?.focus();
@@ -600,6 +634,11 @@ export const actions = {
   'chat-search-close'() { closeSearch(); },
   'chat-search-save'() { return saveSearch(); },
   'chat-search-clear'() { return clearSearch(); },
+  async 'chat-search-key-link'(b) {
+    const url = b?.dataset?.url || '';
+    if (!url) return;
+    try { await api.openUrl(url); } catch (e) { toast(errParts(e).what, 'error'); }
+  },
   'chat-tool-cancel'() { return decide(false); },
   'chat-tool-allow'() { return decide(true, pending?.remember); },
   'chat-tool-stop'() { const c = S.chat; if (c.busy || c.sending) chats.stop(c); },

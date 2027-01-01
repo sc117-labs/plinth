@@ -33,7 +33,7 @@ impl Drop for TaskDone {
 }
 
 pub fn tool_schemas() -> Value {
-    json!([
+    let mut list = json!([
         { "type": "function", "function": {
             "name": "get_hardware",
             "description": "查看本机硬件（显卡、显存、内存、CPU），评估能跑多大的本地模型",
@@ -81,11 +81,15 @@ pub fn tool_schemas() -> Value {
                 "model": { "type": "string", "description": "要停止的模型或引擎，可选" }
             }, "required": [] }
         }},
-        super::vconfirm::schema()
-    ])
+    ]);
+    if let Some(arr) = list.as_array_mut() {
+        arr.push(super::super::chats::web_search_definition());
+        arr.push(super::vconfirm::schema());
+    }
+    list
 }
 
-fn coded_err(c: &str, detail: &str) -> String {
+pub(super) fn coded_err(c: &str, detail: &str) -> String {
     json!({ "code": c, "params": { "detail": detail } }).to_string()
 }
 
@@ -108,7 +112,7 @@ fn deploy_status_event(state: &str, model: &str, params: &Value, port: Option<u1
     v
 }
 
-fn emit_live(handle: &AppHandle, v: Value) {
+pub(super) fn emit_live(handle: &AppHandle, v: Value) {
     let _ = handle.emit("live://event", v);
 }
 
@@ -154,6 +158,7 @@ pub enum ToolCall {
     ListEngines,
     DeployModel { model: String, quantization: Option<String>, context_length: Option<u32>, preset: Option<String> },
     StopEngine { model: Option<String> },
+    WebSearch { query: String },
 }
 
 pub fn parse_arguments(name: &str, args_value: Option<&Value>) -> Result<ToolCall, String> {
@@ -216,6 +221,25 @@ pub fn parse_arguments(name: &str, args_value: Option<&Value>) -> Result<ToolCal
             no_extra(&args, &["model"])?;
             let model = text_arg(&args, "model", false, MAX_ARG_CHARS)?;
             Ok(ToolCall::StopEngine { model })
+        }
+        "web_search" => {
+            no_extra(&args, &["query"])?;
+            let query = match args.get("query") {
+                Some(Value::String(s)) => {
+                    if s.trim().is_empty() {
+                        return Err("query must not be empty".into());
+                    }
+                    if s.contains('\0') {
+                        return Err("query contains a control character".into());
+                    }
+                    if s.chars().count() > 512 {
+                        return Err("query is longer than 512 characters".into());
+                    }
+                    s.clone()
+                }
+                _ => return Err("query must be a string".into()),
+            };
+            Ok(ToolCall::WebSearch { query })
         }
         other => Err(format!("unknown tool {other}")),
     }
@@ -316,7 +340,7 @@ fn strip_task_ids(v: Value) -> Value {
     }
 }
 
-fn standalone_event_id(app: &Arc<App>) -> String {
+pub(super) fn standalone_event_id(app: &Arc<App>) -> String {
     format!("live_event_{}", app.seq.fetch_add(1, Ordering::SeqCst))
 }
 
@@ -430,6 +454,12 @@ impl SessionTarget {
             && !self.closed.load(Ordering::SeqCst)
             && Arc::ptr_eq(&s.closed, &self.closed)
     }
+
+    /// True while the exact Live session that issued the call is still the active one.
+    pub(super) async fn alive_in(&self, app: &Arc<App>) -> bool {
+        let session = app.live.session.lock().await;
+        session.as_ref().is_some_and(|s| self.matches(s))
+    }
 }
 
 pub(super) async fn send_tool_result_checked(app: &Arc<App>, target: &SessionTarget, tool_call_id: &str, content: Value) {
@@ -445,7 +475,7 @@ pub(super) async fn send_tool_result_checked(app: &Arc<App>, target: &SessionTar
     super::pump_typing_unit(app, s);
 }
 
-async fn send_result_to_session(app: &Arc<App>, target: Option<&SessionTarget>, tool_call_id: &str, content: Value) {
+pub(super) async fn send_result_to_session(app: &Arc<App>, target: Option<&SessionTarget>, tool_call_id: &str, content: Value) {
     if let Some(t) = target {
         send_tool_result_checked(app, t, tool_call_id, content).await;
     }
@@ -476,7 +506,7 @@ pub(super) async fn send_standalone_event_checked(app: &Arc<App>, target: &Sessi
     super::pump_typing_unit(app, s);
 }
 
-async fn send_standalone_event_best_effort(app: &Arc<App>, target: Option<&SessionTarget>, content: String, event_id: String) {
+pub(super) async fn send_standalone_event_best_effort(app: &Arc<App>, target: Option<&SessionTarget>, content: String, event_id: String) {
     if let Some(t) = target {
         send_standalone_event_checked(app, t, content, event_id).await;
     } else {
@@ -756,6 +786,9 @@ pub struct PendingConfirm {
     pub card: Value,
     pub payload: Value,
     pub session: Option<SessionTarget>,
+    /// In memory only: the search service snapshot for a web_search card, so a provider or key change after the
+    /// confirmation refuses the call. Never serialized into the card, events or the conversation record.
+    pub search: Option<crate::real::chats::search::Config>,
 }
 
 fn active_instance(inst: &Instance) -> bool {
@@ -999,7 +1032,7 @@ fn live_error(c: &str, detail: &str) -> String {
     coded_err(c, detail)
 }
 
-fn register_pending(app: &Arc<App>, handle: &AppHandle, pending: PendingConfirm) -> Result<String, Vec<String>> {
+pub(super) fn register_pending_ex(app: &Arc<App>, handle: &AppHandle, pending: PendingConfirm) -> Result<(String, bool), Vec<String>> {
     let mut st = app.live.confirms.lock().unwrap_or_else(|p| p.into_inner());
     if pending.generation != st.generation {
         return Err(pending.tool_call_ids);
@@ -1013,7 +1046,7 @@ fn register_pending(app: &Arc<App>, handle: &AppHandle, pending: PendingConfirm)
         let mut card = same.card.clone();
         card["tool_call_ids"] = json!(same.tool_call_ids);
         emit_live(handle, json!({ "type": "live.confirm.request", "card": card }));
-        return Ok(id);
+        return Ok((id, false));
     }
     // A newer card of the same kind replaces the older one (its pending tool calls are answered as replaced).
     let older: Vec<String> = st.pending.values().filter(|p| p.kind == pending.kind && p.generation == pending.generation).map(|p| p.id.clone()).collect();
@@ -1043,7 +1076,11 @@ fn register_pending(app: &Arc<App>, handle: &AppHandle, pending: PendingConfirm)
     }
     app.live.voice.card_shown(&id);
     emit_live(handle, json!({ "type": "live.confirm.request", "card": card }));
-    Ok(id)
+    Ok((id, true))
+}
+
+pub(super) fn register_pending(app: &Arc<App>, handle: &AppHandle, pending: PendingConfirm) -> Result<String, Vec<String>> {
+    register_pending_ex(app, handle, pending).map(|(id, _)| id)
 }
 
 pub fn expire_confirmations(app: &Arc<App>, handle: &AppHandle, reason: &str) -> Vec<(String, Vec<String>)> {
@@ -1292,6 +1329,10 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
                 }
             }
         }
+        ToolCall::WebSearch { query } => {
+            super::websearch::handle_tool_call(&app, &handle, &call_id, &query, conversation_id.as_deref(), session_target.as_ref(), tool_confirm_gen).await;
+            return;
+        }
         ToolCall::DownloadModel { name: model_name, quantization } => {
             // An identical download already running is reused instead of creating another task.
             let mut key_hint = download_key_hint(&model_name, quantization.as_deref());
@@ -1409,6 +1450,7 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
                             "conversation_id": conversation_id,
                         }),
                         session: session_target.clone(),
+                        search: None,
                     };
                     if let Some(cid) = &conversation_id {
                         super::conversation::append_confirm_coded(&app, cid, &card_id, &format!("确认下载 {}，约 {:.1} GB", say, total as f64 / 1_000_000_000.0), "download_model", "confirm_download", json!({ "name": say, "gb": round_one(total as f64 / 1_000_000_000.0) }));
@@ -1621,6 +1663,7 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
                     "pilot_identity": pilot_identity_value,
                 }),
                 session: session_target.clone(),
+                search: None,
             };
             if let Some(cid) = &conversation_id {
                 super::conversation::append_confirm_coded(&app, cid, &card_id, &format!("确认部署 {}（预设 {}，上下文 {}）", say, preset_req, context_len), "deploy_model", "confirm_deploy", json!({ "name": say, "preset": preset_req, "ctx": context_len }));
@@ -1719,6 +1762,7 @@ pub async fn handle_tool_call(app: Arc<App>, handle: AppHandle, gen: u64, call_i
                     "pilot_identity": if target == "pilot" { pilot_identity_value } else { Value::Null },
                 }),
                 session: session_target.clone(),
+                search: None,
             };
             if let Some(cid) = &conversation_id {
                 super::conversation::append_confirm_coded(&app, cid, &card_id, &format!("确认停止 {}", target), "stop_engine", "confirm_stop", json!({ "target": target }));
@@ -1859,6 +1903,8 @@ async fn handle_server_event_inner(app: Arc<App>, handle: AppHandle, gen: u64, e
         if let Some(s) = dead {
             super::flush_reply_for_conversation(&app, gen, &s.conversation_id).await;
             s.stop();
+            let reason = if ty == "live.socket_closed" { "socket_closed".to_string() } else { event["reason"].as_str().unwrap_or("session_closed").to_string() };
+            super::cancel_call_work(&app, &handle, &reason);
         }
     }
 }
@@ -1901,6 +1947,7 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
                     "download_model" => "下载",
                     "deploy" => "部署",
                     "stop_engine" => "停止",
+                    "web_search" => "联网搜索",
                     other => other,
                 };
                 send_standalone_event_best_effort(app, p_session.as_ref(), format!("用户拒绝了这个操作（user_declined，{label}），没有执行。不要执行它，请简短回应用户。"), standalone_event_id(app)).await;
@@ -1927,6 +1974,44 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool, 
     }
     emit_live(handle, json!({ "type": "live.confirm.resolved", "id": id, "status": if allow { "confirmed" } else { "declined" }, "offline_pilot": offline_pilot }));
     match pending.kind.as_str() {
+        "web_search" => {
+            let query = pending.payload["query"].as_str().unwrap_or("").to_string();
+            let host = pending.payload["host"].as_str().unwrap_or("").to_string();
+            let target = pending_session.clone();
+            let conversation_id = pending_conversation.clone();
+            let call_id = pending.tool_call_ids.first().cloned().unwrap_or_default();
+            let alive = match target.as_ref() {
+                Some(t) => t.alive_in(app).await,
+                None => false,
+            };
+            if !alive {
+                super::websearch::record_cancelled(app, conversation_id.as_deref(), &query, &host).await;
+                return Ok(json!({ "status": "cancelled", "id": id }));
+            }
+            let fresh = app.chats.search_config().await;
+            let still_alive = match target.as_ref() {
+                Some(t) => t.alive_in(app).await,
+                None => false,
+            };
+            if !still_alive {
+                super::websearch::record_cancelled(app, conversation_id.as_deref(), &query, &host).await;
+                return Ok(json!({ "status": "cancelled", "id": id }));
+            }
+            match super::websearch::check_after_confirm(pending.search.as_ref(), fresh) {
+                Err((message, log)) => {
+                    app.log(handle, "warn", "live", log);
+                    super::websearch::report_failure(app, handle, target.as_ref(), conversation_id.as_deref(), &call_id, &query, &host, &message).await;
+                    Ok(json!({ "status": "failed", "id": id, "reason": message }))
+                }
+                Ok(config) => {
+                    let (app2, handle2) = (app.clone(), handle.clone());
+                    tokio::spawn(async move {
+                        super::websearch::run_confirmed(app2, handle2, target, conversation_id, call_id, query, host, config).await;
+                    });
+                    Ok(json!({ "status": "searching", "id": id }))
+                }
+            }
+        }
         "download_model" => {
             let plan = pending.payload["plan"].clone();
             let key_hint = pending.payload["key_hint"].as_str().unwrap_or("").to_string();

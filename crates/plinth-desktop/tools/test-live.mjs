@@ -484,7 +484,8 @@ test('Live wiring keeps WS in Rust, devices closed until Start, and CSP unchange
   assert.match(mod, /"audio_saved": false/);
   assert.match(mod, /"frames_saved": false/);
   assert.match(mod, /"logs_media": false/);
-  assert.match(screen, /live\.privacy_short/);
+  assert.doesNotMatch(screen, /live\.privacy_short/);
+  assert.doesNotMatch(screen, /live-privacy/);
 });
 
 test('Live shows which engine and model file are in use and exposes hybrid parameters', () => {
@@ -529,6 +530,8 @@ test('leaving the Live page keeps the call; End stays available while an engine 
 
 test('Live catalogs keep identical keys and the security copy in both languages', () => {
   assert.deepEqual(Object.keys(en).sort(), Object.keys(zh).sort());
+  assert.equal(zh['live.privacy_short'], undefined);
+  assert.equal(en['live.privacy_short'], undefined);
   for (const key of ['live.start', 'live.stop', 'live.confirm_speak_or_click', 'live.agent_access', 'live.agent_access_note', 'live.confirm_offline_pilot', 'live.privacy_nothing_saved', 'live.first_audio', 'live.unit_p95', 'msg.live_confirmation_expired']) {
     assert.ok(zh[key] && en[key], key);
   }
@@ -632,9 +635,9 @@ test('captions write model names and sizes back the way they are read, and leave
 test('every live_ error the backend can return has wording in both languages', () => {
   const dir = path.join(desktop, 'src/real/live');
   const codes = new Set();
-  for (const file of ['mod.rs', 'cmds.rs', 'conversation.rs', 'engine.rs', 'hybrid.rs', 'tools.rs', 'agent/mod.rs', 'agent/cmds.rs']) {
+  for (const file of ['mod.rs', 'cmds.rs', 'conversation.rs', 'engine.rs', 'hybrid.rs', 'tools.rs', 'setup.rs', 'agent/mod.rs', 'agent/cmds.rs']) {
     const text = readFileSync(path.join(dir, file), 'utf8');
-    for (const m of text.matchAll(/(?:coded|coded_err|err|live_error)\("(live_[a-z_]+)"|"code": "(live_[a-z_]+)"/g)) codes.add(m[1] || m[2]);
+    for (const m of text.matchAll(/(?:coded|coded_err|err|live_error|SetupError::new)\("(live_[a-z_]+)"|"code": "(live_[a-z_]+)"/g)) codes.add(m[1] || m[2]);
   }
   codes.add('live_session_closed');
   for (const lang of ['zh-CN', 'en']) {
@@ -732,13 +735,16 @@ test('Live page fixes: simple settings, one-click model download, stages, histor
   const view = read('js/live/agentview.js');
   const zh = JSON.parse(read('i18n/zh-CN.json'));
   const en = JSON.parse(read('i18n/en.json'));
-  // 2: the sheet shows the microphone and the status; folders, parameters and figures sit behind Advanced
+  // 2: the sheet shows the voice and the status; the microphone/speaker panel lives in the dock button; folders, parameters and figures sit behind Advanced
   const body = settings.slice(settings.indexOf('export function settingsBody'));
-  assert.ok(body.indexOf('live-mic') < body.indexOf('live-status') && body.indexOf('live-status') < body.indexOf('live-advanced-body'));
+  assert.ok(body.indexOf('live-voice') < body.indexOf('live-status') && body.indexOf('live-status') < body.indexOf('live-advanced-body'));
+  assert.doesNotMatch(body, /id="live-mic"/, 'the old microphone select moved to the audio panel');
   const advanced = settings.slice(settings.indexOf('function advancedBody'), settings.indexOf('export function settingsBody'));
   for (const marker of ['live-engine-dir', 'live-model-dir', 'paramsInputs', 'live-stats', 'live.privacy_title']) assert.ok(advanced.includes(marker), marker);
   const visible = body.slice(0, body.indexOf('<div id="live-advanced-body"'));
   assert.doesNotMatch(visible, /live-engine-dir|live-model-dir|live-stats|PLINTH_LIVE/);
+  assert.doesNotMatch(screen, /live\.requirements|live-req-line/);
+  assert.doesNotMatch(css, /live-req-line/);
   // 1: choose-folder buttons and a one-click model download that survives a reload
   assert.match(settings, /data-action="live-pick-engine"/);
   assert.match(settings, /data-action="live-pick-model"/);
@@ -769,6 +775,13 @@ test('Live page fixes: simple settings, one-click model download, stages, histor
   assert.match(settings, /data-action="live-component-cancel"/);
   assert.match(settings, /live\.engine_unsupported_gpu/);
   assert.match(settings, /live\.engine_unsupported_os/);
+  assert.match(settings, /live\.engine_untested_gpu/);
+  assert.match(settings, /live\.engine_vulkan_experimental/);
+  assert.match(settings, /data-warning=/);
+  // Changing context alone must not submit the displayed (stale) n_cpu_moe as an override.
+  assert.match(screen, /paramsEdited/);
+  assert.match(screen, /edited\.has\(key\)/);
+  assert.match(screen, /if \(has\('n_cpu_moe'\)\)/);
   assert.match(call, /export async function downloadComponent/);
   assert.match(call, /api\.liveComponentInstall\(\)/);
   assert.match(call, /payload\.kind === 'live_engine'/);
@@ -810,6 +823,98 @@ test('Live page fixes: simple settings, one-click model download, stages, histor
   }
 });
 
+test('statusHtml renders the untested-card warning in installed and missing engine states', async () => {
+  const hadWindow = Object.prototype.hasOwnProperty.call(globalThis, 'window');
+  const hadDocument = Object.prototype.hasOwnProperty.call(globalThis, 'document');
+  const oldWindow = globalThis.window;
+  const oldDocument = globalThis.document;
+  // settings.js reaches util.js -> call.js -> api.js, which reads window.__TAURI__ at import time.
+  globalThis.window = globalThis.window || {};
+  globalThis.document = globalThis.document || { documentElement: {}, querySelector: () => null, querySelectorAll: () => [] };
+  try {
+    const i18n = await import(pathToFileURL(path.join(ui, 'js/i18n.js')).href);
+    i18n.setCatalogs({ en, 'zh-CN': zh });
+    i18n.setLanguage('en');
+    const { statusHtml } = await import(pathToFileURL(path.join(ui, 'js/live/settings.js')).href);
+    const asset = {
+      name: 'plinth-live-engine-windows-x64-cuda13.4-sm75-sm80-sm86-sm89-sm120.zip',
+      url: 'https://github.com/sc117-labs/plinth-live-engine/releases/download/v0.1.1/plinth-live-engine-windows-x64-cuda13.4-sm75-sm80-sm86-sm89-sm120.zip',
+      size: 784_531_297,
+      sha256: 'bddcac68f7e77354354a5c263e219df8ded139e222ec21b6809c76c87ac70ada',
+    };
+    const status = (component) => ({
+      engine: { kind: 'hybrid', component: { supported: true, reason: null, warning: 'untested_gpu', download_bytes: 784_531_297, pinned_version: '0.1.1', asset, ...component } },
+      model: { installed: false },
+      model_tiers: [],
+    });
+    const installed = statusHtml(status({ installed: true, state: 'installed', version: '0.1.1' }), null, null);
+    assert.match(installed, /data-warning="untested_gpu"/);
+    assert.match(installed, /Not tested on this card/);
+    assert.doesNotMatch(installed, /data-action="live-component-download"/);
+    const missing = statusHtml(status({ installed: false, state: 'not_installed', version: null }), null, null);
+    assert.match(missing, /data-warning="untested_gpu"/);
+    assert.match(missing, /Not tested on this card/);
+    assert.match(missing, /data-action="live-component-download"/, 'an untested supported card keeps the engine download button');
+    i18n.setLanguage('zh-CN');
+    const zhMissing = statusHtml(status({ installed: false, state: 'not_installed', version: null }), null, null);
+    assert.match(zhMissing, /data-warning="untested_gpu"/);
+    assert.match(zhMissing, /未在这张显卡上测试过/);
+    assert.match(zhMissing, /data-action="live-component-download"/);
+    i18n.setLanguage('en');
+    const igpu = statusHtml(status({ warning: 'igpu_ram_short', installed: false, state: 'not_installed', version: null }), null, null);
+    assert.match(igpu, /data-warning="igpu_ram_short"/);
+    assert.match(igpu, /shares system RAM/);
+    i18n.setLanguage('zh-CN');
+    assert.match(statusHtml(status({ warning: 'igpu_ram_short', installed: false, state: 'not_installed', version: null }), null, null), /显存与系统内存共用/);
+    i18n.setLanguage('en');
+    const tested = statusHtml(status({ warning: null, installed: false, state: 'not_installed', version: null }), null, null);
+    assert.doesNotMatch(tested, /data-warning=/);
+  } finally {
+    if (hadWindow) globalThis.window = oldWindow; else delete globalThis.window;
+    if (hadDocument) globalThis.document = oldDocument; else delete globalThis.document;
+  }
+});
+
+test('statusHtml renders the experimental Vulkan warning in installed and missing engine states', async () => {
+  const hadWindow = Object.prototype.hasOwnProperty.call(globalThis, 'window');
+  const hadDocument = Object.prototype.hasOwnProperty.call(globalThis, 'document');
+  const oldWindow = globalThis.window;
+  const oldDocument = globalThis.document;
+  globalThis.window = globalThis.window || {};
+  globalThis.document = globalThis.document || { documentElement: {}, querySelector: () => null, querySelectorAll: () => [] };
+  try {
+    const i18n = await import(pathToFileURL(path.join(ui, 'js/i18n.js')).href);
+    i18n.setCatalogs({ en, 'zh-CN': zh });
+    i18n.setLanguage('en');
+    const { statusHtml } = await import(pathToFileURL(path.join(ui, 'js/live/settings.js')).href);
+    const asset = { name: 'plinth-live-engine-windows-x64-vulkan.zip', url: 'https://github.com/sc117-labs/plinth-live-engine/releases/download/v0.1.2/plinth-live-engine-windows-x64-vulkan.zip', size: 25936288, sha256: '1096ed3681f4d7cfd15713e32933f3a27e1ee46a1db724947d8c3bc7bda7d169' };
+    const status = (component) => ({
+      engine: { kind: 'llama_cpp', component: { supported: true, reason: null, warning: 'vulkan_experimental', bundle: 'vulkan_standalone', download_bytes: 25936288, pinned_version: '0.1.2', asset, ...component } },
+      model: { installed: false },
+      model_tiers: [],
+    });
+    const installed = statusHtml(status({ installed: true, state: 'installed', version: '0.1.2' }), null, null);
+    assert.match(installed, /data-warning="vulkan_experimental"/);
+    assert.match(installed, /Experimental Vulkan engine/);
+    assert.doesNotMatch(installed, /data-action="live-component-download"/);
+    const missing = statusHtml(status({ installed: false, state: 'not_installed', version: null }), null, null);
+    assert.match(missing, /data-warning="vulkan_experimental"/);
+    assert.match(missing, /Experimental Vulkan engine/);
+    assert.match(missing, /data-action="live-component-download"/, 'an experimental supported card keeps the engine download button');
+    i18n.setLanguage('zh-CN');
+    const zhMissing = statusHtml(status({ installed: false, state: 'not_installed', version: null }), null, null);
+    assert.match(zhMissing, /data-warning="vulkan_experimental"/);
+    assert.match(zhMissing, /实验性 Vulkan 引擎/);
+    assert.match(zhMissing, /data-action="live-component-download"/);
+    i18n.setLanguage('en');
+    const tested = statusHtml(status({ warning: null, installed: false, state: 'not_installed', version: null }), null, null);
+    assert.doesNotMatch(tested, /data-warning=/);
+  } finally {
+    if (hadWindow) globalThis.window = oldWindow; else delete globalThis.window;
+    if (hadDocument) globalThis.document = oldDocument; else delete globalThis.document;
+  }
+});
+
 test('local user speech captions show partial text, then a final user transcript, and never become an assistant turn', () => {
   const state = initialState();
   reduceLiveEvent(state, { type: 'live.started', input_mode: 'audio', port: 1234, model: 'm' }, { now: 1 });
@@ -838,7 +943,7 @@ test('local user speech captions show partial text, then a final user transcript
   assert.match(rust, /plinth_asr::SpeechDetector/);
 });
 
-test('measured q8 context and tier hints: q8_0 KV, ceilings and small-card RAM hints', () => {
+test('measured q8 context and tier fields: q8_0 KV, ceilings and no static requirement hints', () => {
   const read = (f) => readFileSync(path.join(desktop, f), 'utf8');
   const engine = read('src/real/live/engine.rs');
   assert.match(engine, /CONTEXT_BYTES_PER_TOKEN: u64 = 10_714;/);
@@ -850,14 +955,11 @@ test('measured q8 context and tier hints: q8_0 KV, ceilings and small-card RAM h
   assert.match(engine, /min_vram_gb: 12, recommended_vram_gb: 24/);
   assert.match(read('src/real/live/hybrid.rs'), /"--kv"\.into\(\), "q8_0"\.into\(\)/);
   const settings = read('ui/js/live/settings.js');
-  assert.match(settings, /live\.tier_vram_hint/);
-  assert.match(settings, /live\.tier_ram_hint/);
-  assert.match(settings, /small_card_ram_gb/);
-  for (const key of ['live.tier_vram_hint', 'live.tier_ram_hint', 'live.tier_may_not_fit']) assert.ok(zh[key] && en[key], key);
-  assert.match(en['live.tier_vram_hint'], /\{min\}.*\{recommended\}/);
-  assert.match(zh['live.tier_vram_hint'], /\{min\}.*\{recommended\}/);
-  assert.match(en['live.tier_ram_hint'], /16|\{ram\}/);
-  assert.match(zh['live.tier_ram_hint'], /\{ram\}/);
+  assert.doesNotMatch(settings, /live\.tier_vram_hint|live\.tier_ram_hint|live-tier-hint/);
+  assert.doesNotMatch(settings, /recommended_vram_gb|small_card_ram_gb/);
+  assert.match(settings, /live\.tier_may_not_fit/);
+  for (const key of ['live.tier_vram_hint', 'live.tier_ram_hint', 'live.requirements']) assert.ok(!(key in zh) && !(key in en), key);
+  assert.ok(zh['live.tier_may_not_fit'] && en['live.tier_may_not_fit']);
 });
 
 test('typing mode: call without a microphone, keep camera, typed turns enter the record and measure first audio', async () => {
@@ -1025,4 +1127,348 @@ test('conversation record shows a readable tool list and keeps raw JSON behind a
   }
   const tools = readFileSync(path.join(desktop, 'src/real/live/tools.rs'), 'utf8');
   assert.match(tools, /\.chars\(\)\.take\(64_000\)/);
+  // Web search sources show in the record panel as clickable titles with snippets; the model gets a URL-free text.
+  assert.match(screen, /function sourceListHtml\(data\)/);
+  assert.match(screen, /Array\.isArray\(data\.sources\)[\s\S]*?sourceListHtml\(data\)/);
+  assert.match(screen, /data-action="live-open-url" data-url=/);
+  assert.match(screen, /case 'web_search': return t\('live\.tool_name_web_search'\)/);
+  assert.match(screen, /case 'work_task': return t\('live\.tool_name_work_task'\)/);
+  assert.match(screen, /kind === 'web_search'/);
+  assert.ok(zh['live.tool_name_web_search'] && en['live.tool_name_web_search']);
+  assert.ok(zh['live.tool_name_work_task'] && en['live.tool_name_work_task']);
+  assert.ok(zh['live.confirm_search_title'] && en['live.confirm_search_title']);
+  assert.ok(zh['live.confirm_search_body'] && en['live.confirm_search_body']);
+  assert.ok(zh['live.entry_text.confirm_web_search'] && en['live.entry_text.confirm_web_search']);
+  for (const code of ['confirm_web_search', 'work_started', 'work_done', 'work_failed', 'work_stopped']) {
+    assert.match(screen, new RegExp(`${code}: 'live\.entry_text\.${code}'`), `history code ${code} is translated`);
+  }
+  const websearch = readFileSync(path.join(desktop, 'src/real/live/websearch.rs'), 'utf8');
+  assert.match(websearch, /fn speakable_text/);
+  assert.match(websearch, /search_backend::run\(&proxy, config, query/);
+  assert.match(websearch, /check_after_confirm/);
+});
+
+test('preset voices: built-in default, pinned on-demand downloads, restart line and framed control', async () => {
+  const read = (f) => readFileSync(path.join(ui, f), 'utf8');
+  const readRust = (f) => readFileSync(path.join(desktop, 'src/real/live', f), 'utf8');
+  const voices = read('js/live/voices.js');
+  const settings = read('js/live/settings.js');
+  const screen = read('js/screens/live.js');
+  const call = read('js/live/call.js');
+  const api = read('js/api.js');
+  const css = read('css/live.css');
+  const rust = readRust('voices.rs');
+  const engine = readRust('engine.rs');
+  const mod = readRust('mod.rs');
+  const cmds = readRust('cmds.rs');
+  // Display names in both languages, with the built-in default kept as the default choice.
+  for (const [id, enName, zhName] of [
+    ['default', 'Built-in default', '内置默认'],
+    ['qingling', 'Qingling · Captain', '晴铃 · 小队长'],
+    ['xiyin', 'Xiyin · Night Flight', '汐音 · 夜航'],
+    ['lively_girl', 'Lively', '元气少女'],
+    ['warm_female', 'Warm', '温柔女声'],
+    ['cool_female', 'Composed', '清冷御姐'],
+    ['calm_male', 'Calm', '沉稳男声'],
+    ['bright_male', 'Bright', '阳光男声'],
+    ['neutral', 'Neutral', '中性声线'],
+  ]) {
+    assert.equal(en[`live.voice_${id}`], enName);
+    assert.equal(zh[`live.voice_${id}`], zhName);
+  }
+  assert.match(en['live.voice_restart'], /restarts the engine/);
+  assert.match(zh['live.voice_restart'], /重启引擎/);
+  assert.match(voices, /t\(`live\.voice_\$\{id\}`\)/);
+  assert.match(voices, /status\?\.voices\?\.selected \|\| status\?\.voices\?\.default \|\| 'default'/);
+  assert.match(voices, /builtin: true/);
+  assert.match(voices, /data-action="live-voice-download"/);
+  assert.match(voices, /data-action="live-voice-cancel"/);
+  assert.match(voices, /live\.voice_download_size/);
+  assert.match(voices, /live\.voice_restart/);
+  assert.match(voices, /disabled/);
+  // The row with infoButton must be a div: a <ul> inside <p> would be reparsed out of the button's span and the info card would never open.
+  assert.match(voices, /<div class="live-row-line">\$\{ico\('refresh', true\)\}<span>\$\{esc\(t\('live\.voice_restart'\)\)\}<\/span>\$\{info\}<\/div>/);
+  assert.match(voices, /<div class="live-row-line" role="alert">[\s\S]*?infoButton\([\s\S]*?<\/div>/);
+  assert.doesNotMatch(voices, /<p class="live-row-line"[^>]*>[^<]*\$\{info\}/);
+  // The settings sheet places the voice section before the status rows and outside Advanced (no walls of text).
+  const body = settings.slice(settings.indexOf('export function settingsBody'));
+  assert.ok(body.indexOf('live-voice') < body.indexOf('live-status'));
+  assert.doesNotMatch(body, /id="live-mic"/, 'the audio device panel lives in the dock button');
+  assert.match(body, /id="live-voice-box"[\s\S]*?voiceSectionHtml/);
+  // Chosen before a call starts: disabled while a call/deploy is running, updated through live_set_voice + live_voice_download.
+  assert.match(screen, /const voiceBusy = session\.isActive\(\) \|\| call\.starting \|\| call\.detached \|\| session\.isDeploying\(\)/);
+  assert.match(screen, /voiceSectionHtml\(call\.statusInfo \|\| \{\}, call\.voiceDl, voiceBusy\)/);
+  assert.match(screen, /e\.target\.id === 'live-voice'[\s\S]*?void changeVoice\(e\.target\.value\)/);
+  assert.match(screen, /'live-voice-download':[\s\S]*?session\.downloadVoice/);
+  assert.match(screen, /'live-voice-cancel':[\s\S]*?session\.cancelVoiceDownload/);
+  assert.match(call, /export async function setVoice\(id\)[\s\S]*?api\.liveSetVoice\(id\)[\s\S]*?await downloadVoice\(id\)/);
+  assert.match(call, /export async function downloadVoice\(id\)[\s\S]*?api\.liveVoiceDownload\(id\)/);
+  assert.match(call, /payload\.kind === 'live_voice'/);
+  assert.match(call, /const VOICE_REPO = 'SC117\/Plinth-Live-Voices'/);
+  assert.match(api, /liveSetVoice: \(id\) => call\('live_set_voice', \{ id \}\)/);
+  assert.match(api, /liveVoiceDownload: \(id\) => call\('live_voice_download', \{ id \}\)/);
+  assert.match(readFileSync(path.join(desktop, 'src/real/mod.rs'), 'utf8'), /live::cmds::live_voice_download/);
+  assert.match(readFileSync(path.join(desktop, 'src/lib.rs'), 'utf8'), /mock_audio::live_set_voice/);
+  // Framed controls: a bordered panel, the select and buttons are framed by the shared styles.
+  assert.match(css, /\.live-voice-panel \{[^}]*border:/);
+  assert.match(css, /\.live-voice-panel \.input \{[^}]*max-width: 100%/);
+  // On-demand download uses the shared downloader settings (HF / hf-mirror / ModelScope order) and pins size + SHA-256.
+  assert.match(rust, /DownloaderConfig::from_settings\(&app\.settings\(\)\)/);
+  assert.match(rust, /expected_sha256: Some/);
+  assert.match(rust, /expected_size: Some/);
+  assert.match(rust, /sha256: "[0-9a-f]{64}"/);
+  assert.match(rust, /pub const VOICE_REPO: &str = "SC117\/Plinth-Live-Voices"/);
+  assert.match(rust, /pub const VOICE_REPO_REVISION: &str = "[0-9a-f]{40}"/);
+  assert.match(rust, /pub const VOICE_DEFAULT: &str = "default"/);
+  for (const id of ['qingling', 'xiyin', 'lively_girl', 'warm_female', 'cool_female', 'calm_male', 'bright_male', 'neutral']) {
+    assert.match(rust, new RegExp(`id: "${id}"`), id);
+  }
+  assert.match(cmds, /pub async fn live_set_voice/);
+  assert.match(cmds, /pub async fn live_voice_download/);
+  assert.match(cmds, /live_voice_unknown/);
+  // The built-in default keeps the existing session.init segments; a preset voice adds its audio reference.
+  assert.match(engine, /fn session_init_message_with_voice/);
+  assert.match(engine, /"kind": "audio"/);
+  assert.match(engine, /模仿音频样本的音色并生成新的内容/);
+  assert.match(mod, /session_init_message_with_context_prompt\(input_mode, max_tokens, recap\.as_deref\(\), Some\(&call_prompt\)\)/);
+  assert.match(mod, /session_init_message_with_voice_prompt\(input_mode, max_tokens, recap\.as_deref\(\), Some\(ref_b64\), Some\(&call_prompt\)\)/);
+  assert.match(mod, /check_voice_dir/);
+  assert.match(mod, /live_voice_unlinkable/);
+  assert.match(mod, /VoiceOverlayGuard/);
+  assert.match(mod, /prepare_overlay/);
+  assert.match(mod, /"voice": selected_voice/);
+  // The staged overlay never edits the user's model folder and is removed with the engine.
+  assert.match(rust, /\.plinth-live-voice-roots/);
+  assert.match(rust, /std::fs::hard_link/);
+  assert.match(engine, /voice_root: Option<PathBuf>/);
+  assert.match(engine, /remove_overlay\(&root\)/);
+  // Error codes have wording in both languages.
+  for (const key of ['msg.live_voice_unknown', 'msg.live_voice_missing', 'msg.live_voice_invalid', 'msg.live_voice_stage_failed', 'msg.live_voice_unlinkable']) {
+    assert.ok(zh[key] && en[key], key);
+  }
+  for (const key of Object.keys(zh).filter((k) => k.startsWith('live.'))) assert.doesNotMatch(zh[key], /\u3002/, key);
+});
+
+test('one-click setup: one primary button, one size line, one progress view, cancel/resume and Pi retry in both languages', async () => {
+  const hadWindow = Object.prototype.hasOwnProperty.call(globalThis, 'window');
+  const hadDocument = Object.prototype.hasOwnProperty.call(globalThis, 'document');
+  const oldWindow = globalThis.window;
+  const oldDocument = globalThis.document;
+  globalThis.window = globalThis.window || {};
+  globalThis.document = globalThis.document || { documentElement: {}, querySelector: () => null, querySelectorAll: () => [] };
+  try {
+    const i18n = await import(pathToFileURL(path.join(ui, 'js/i18n.js')).href);
+    i18n.setCatalogs({ en, 'zh-CN': zh });
+    i18n.setLanguage('en');
+    const { setupView, setupPanelHtml, setupPiNoteHtml, setupErrorText } = await import(pathToFileURL(path.join(ui, 'js/live/setup.js')).href);
+    const { orbModuleHtml, orbStateFor, applyOrbModule } = await import(pathToFileURL(path.join(ui, 'js/live/orb.js')).href);
+    const setupStatus = (over = {}) => ({
+      engine: { component: { installed: false, supported: true, reason: null, download_bytes: 784531297, asset: { size: 784531297 }, kind: 'hybrid' } },
+      model: { installed: false },
+      model_tiers: [
+        { id: 'Q4_K_S', bytes: 18391250208, default: true, exact: true },
+        { id: 'Q3_K_M', bytes: 15503491360, default: false, exact: true },
+      ],
+      voices: { selected: 'default', default: 'default', items: [{ id: 'default', builtin: true, installed: true, bytes: 0 }] },
+      setup: {
+        needed: true, ready: false,
+        engine: { needed: true, installed: false, supported: true, reason: null, bytes: 784531297 },
+        model: { needed: true, installed: false, bytes: 18391250208, exact: true, approx: false, tier: 'Q4_K_S', main_present: false },
+        pi: { needed: true, installed: false, supported: true, reused: null, bytes: 62104500, error: null },
+        voice: { needed: false, id: 'default', bytes: 0 },
+        total_bytes: 19235776005,
+        task: null,
+      },
+      ...over,
+    });
+
+    // Missing engine, model and Pi: one primary button, one short size line and one change chip.
+    const sv = setupView({ status: setupStatus(), tier: '' });
+    assert.equal(sv.mode, 'setup');
+    const html = setupPanelHtml(sv);
+    assert.match(html, /data-action="live-setup-start"/);
+    assert.match(html, /data-action="live-open-settings"/);
+    assert.match(html, /live-setup-chip/);
+    assert.ok(html.indexOf('Engine 0.8 GB') > 0 && html.indexOf('Model 18.4 GB') > 0 && html.indexOf('Pi 62 MB') > 0, html);
+    assert.ok(html.indexOf('Engine 0.8 GB') < html.indexOf('Model 18.4 GB') && html.indexOf('Model 18.4 GB') < html.indexOf('Pi 62 MB'));
+    assert.doesNotMatch(html, /<details|live\.idle_|live\.requirements|Setup will|This will/);
+    // Changing the model tier in the drawer updates the size line before the click.
+    i18n.setLanguage('zh-CN');
+    const zhHtml = setupPanelHtml(setupView({ status: setupStatus(), tier: 'Q3_K_M' }));
+    assert.match(zhHtml, /引擎 0\.8 GB/);
+    assert.match(zhHtml, /模型 15\.5 GB/);
+    assert.match(zhHtml, /Pi 62 MB/);
+    assert.match(zhHtml, /一键准备就绪/);
+    assert.match(zhHtml, /更改版本或文件夹/);
+    i18n.setLanguage('en');
+
+    // Reuse: an installed engine/model and a compatible local Pi are left out of the line.
+    const reused = setupStatus();
+    reused.engine.component.installed = true;
+    reused.model.installed = true;
+    reused.setup.engine = { ...reused.setup.engine, needed: false, installed: true, bytes: 0 };
+    reused.setup.model = { ...reused.setup.model, needed: false, installed: true, bytes: 0 };
+    reused.setup.pi = { ...reused.setup.pi, needed: false, installed: true, reused: 'local', bytes: 0 };
+    reused.setup.needed = false;
+    reused.setup.ready = true;
+    const ready = setupView({ status: reused, tier: '' });
+    assert.equal(ready.mode, 'ready');
+    assert.equal(ready.pieces.length, 0);
+    assert.equal(setupPanelHtml(ready), '');
+    assert.equal(setupPiNoteHtml(ready), '');
+
+    // A Pi failure never blocks talking: ready page + one short retry.
+    const piFailed = setupStatus();
+    piFailed.engine.component.installed = true;
+    piFailed.model.installed = true;
+    piFailed.setup.engine = { ...piFailed.setup.engine, needed: false, installed: true, bytes: 0 };
+    piFailed.setup.model = { ...piFailed.setup.model, needed: false, installed: true, bytes: 0 };
+    piFailed.setup.pi = { ...piFailed.setup.pi, needed: true, bytes: 62104500, error: { code: 'live_setup_pi_failed', params: {} } };
+    piFailed.setup.task = { task_id: 'live-setup-pi', state: 'done', pi_failed: true, pi_error: { code: 'live_setup_pi_failed', params: {} }, pct: 1, updated_ms: 50 };
+    const piView = setupView({ status: piFailed, task: piFailed.setup.task, tier: '' });
+    assert.equal(piView.mode, 'pi_error');
+    assert.equal(setupPanelHtml(piView), '');
+    const note = setupPiNoteHtml(piView);
+    assert.match(note, /Pi did not finish/);
+    assert.match(note, /data-action="live-setup-pi-retry"/);
+    assert.match(note, /Retry Pi/);
+
+    // One progress view: current step, percent and speed, with Cancel.
+    const running = setupStatus();
+    running.setup.task = { task_id: 'live-setup-1', state: 'running', step: 'engine', step_index: 2, step_total: 5, pct: 0.42, step_pct: 0.6, rate_bps: 48200000, updated_ms: 10 };
+    const runningView = setupView({ status: running, task: running.setup.task, tier: '' });
+    assert.equal(runningView.mode, 'running');
+    const runHtml = setupPanelHtml(runningView);
+    assert.match(runHtml, /role="progressbar"/);
+    assert.match(runHtml, /aria-valuenow="42"/);
+    assert.match(runHtml, /live-setup-headline/);
+    assert.match(runHtml, /Downloading engine/);
+    assert.match(runHtml, /42%/);
+    assert.match(runHtml, /48 MB\/s/);
+    assert.match(runHtml, /Step 2 of 5/);
+    assert.match(runHtml, /data-action="live-setup-cancel" data-id="live-setup-1"/);
+    assert.doesNotMatch(runHtml, /class="bar[ \"]/);
+    assert.doesNotMatch(runHtml, /<details/);
+
+    // Cancel ends in a resumable state; a second click resumes the same setup.
+    const cancelled = setupStatus();
+    cancelled.setup.task = { task_id: 'live-setup-1', state: 'cancelled', step: 'model', step_index: 3, step_total: 5, pct: 0.4, updated_ms: 20 };
+    const cancelView = setupView({ status: cancelled, task: cancelled.setup.task, tier: '' });
+    assert.equal(cancelView.mode, 'cancelled');
+    const cancelHtml = setupPanelHtml(cancelView);
+    assert.match(cancelHtml, /Paused/);
+    assert.match(cancelHtml, /40%/);
+    assert.match(cancelHtml, /data-action="live-setup-start"/);
+    assert.match(cancelHtml, /Resume/);
+
+    // Error: one short reason and Retry; short disk space also lets the user choose a folder.
+    const failed = setupStatus();
+    failed.setup.task = { task_id: 'live-setup-1', state: 'failed', step: 'engine', step_index: 2, step_total: 5, pct: 0.1, updated_ms: 30, error: { code: 'live_setup_engine_failed', params: {}, detail: 'connection reset' } };
+    const failView = setupView({ status: failed, task: failed.setup.task, tier: '' });
+    assert.equal(failView.mode, 'failed');
+    const failHtml = setupPanelHtml(failView);
+    assert.match(failHtml, /The engine did not finish downloading/);
+    assert.match(failHtml, /data-action="live-setup-start"/);
+    assert.match(failHtml, /Retry/);
+    assert.doesNotMatch(failHtml, /live-setup-choose-folder/);
+    assert.doesNotMatch(failHtml, /connection reset/);
+    const noSpace = setupStatus();
+    noSpace.setup.task = { task_id: 'live-setup-2', state: 'failed', step: 'prepare', step_index: 1, step_total: 1, pct: 0, updated_ms: 40, error: { code: 'live_setup_no_space', params: { needed: '20.6 GB', free: '12.0 GB' } } };
+    const spaceView = setupView({ status: noSpace, task: noSpace.setup.task, tier: '' });
+    assert.match(spaceView.errorText, /Not enough disk space/);
+    assert.match(spaceView.errorText, /20\.6 GB/);
+    assert.match(spaceView.errorText, /12\.0 GB/);
+    assert.equal(spaceView.noSpace, true);
+    assert.match(setupPanelHtml(spaceView), /data-action="live-setup-choose-folder"/);
+    i18n.setLanguage('zh-CN');
+    assert.match(setupErrorText({ code: 'live_setup_no_space', params: { needed: '20.6 GB', free: '12.0 GB' } }), /磁盘空间不够.*20\.6 GB.*12\.0 GB/);
+    i18n.setLanguage('en');
+
+    // Unsupported hardware: one short reason, no download button.
+    const unsupported = setupStatus();
+    unsupported.engine.component.supported = false;
+    unsupported.engine.component.reason = 'unsupported_gpu';
+    unsupported.setup.engine = { needed: false, installed: false, supported: false, reason: 'unsupported_gpu', bytes: 0 };
+    unsupported.setup.model.needed = false;
+    unsupported.setup.pi.needed = false;
+    unsupported.setup.needed = false;
+    const unsupView = setupView({ status: unsupported, tier: '' });
+    assert.equal(unsupView.mode, 'unsupported');
+    const unsupHtml = setupPanelHtml(unsupView);
+    assert.match(unsupHtml, /NVIDIA, AMD or Intel/);
+    assert.doesNotMatch(unsupHtml, /live-setup-start/);
+
+    // Nothing renders while a call is active, and the setup state survives leaving the page.
+    assert.equal(setupPanelHtml(setupView({ status: setupStatus(), busy: true })), '');
+    const call = readFileSync(path.join(ui, 'js/live/call.js'), 'utf8');
+    assert.match(call, /payload\.kind === 'live_setup'/);
+    assert.match(call, /if \(payload\.state === 'done'\) void refresh\(\['library', 'engines', 'settings'\]\)/);
+    assert.match(call, /call\.setup = \{ \.\.\.prev, \.\.\.payload/);
+    assert.match(call, /api\.liveSetupStart\(tier\)/);
+    assert.match(call, /status\.setup\?\.task/);
+    assert.match(call, /export async function cancelSetup/);
+    assert.match(call, /api\.downloadCancel\(id\)/);
+    const screen = readFileSync(path.join(ui, 'js/screens/live.js'), 'utf8');
+    assert.match(screen, /refreshSetup\(root\)/);
+    assert.match(screen, /if \(ready\(call\.statusInfo\)\) return '';/);
+    assert.ok(!zh['live.idle_ready'] && !en['live.idle_ready'], 'the ready state has no standing explanation line');
+    assert.match(screen, /'live-setup-start':/);
+    assert.match(screen, /function setupTier\(\) \{\s*return getTier\(\) \|\| call\.setup\?\.tier \|\| ''/);
+    assert.ok(zh['live.setup_start'] && en['live.setup_start']);
+    assert.match(screen, /'live-setup-cancel':/);
+    assert.match(screen, /'live-setup-pi-retry':/);
+    assert.match(screen, /'live-setup-choose-folder':/);
+    assert.match(screen, /api\.libraryRootAdd\(folder\)[\s\S]*?S\.settings = \{ \.\.\.\(S\.settings \|\| \{\}\), \.\.\.added \}[\s\S]*?api\.libraryRootActivate\(folder, 'path'\)[\s\S]*?S\.settings = \{ \.\.\.\(S\.settings \|\| \{\}\), \.\.\.activated\.settings \}[\s\S]*?invalidateInstancesScope\(\)[\s\S]*?refreshStore\(\['library', 'engines'\]\)[\s\S]*?session\.startSetup/);
+    const api = readFileSync(path.join(ui, 'js/api.js'), 'utf8');
+    assert.match(api, /live_setup_start/);
+    assert.match(readFileSync(path.join(ui, 'js/live/setup.js'), 'utf8'), /live\.setup_start/);
+    // The orb is one swappable module with a state attribute (idle/downloading/failed/ready/in_call),
+    // always present in the centred stage, with soft ripples and a progress ring.
+    const orbMarkup = orbModuleHtml();
+    assert.match(orbMarkup, /id="live-orb-module" data-state="idle" data-progress="0" data-paused="false"/);
+    assert.match(orbMarkup, /id="live-orb"/);
+    assert.match(orbMarkup, /live-orb-ripple/);
+    assert.match(orbMarkup, /live-orb-progress-fill/);
+    assert.deepEqual(orbStateFor({ ready: false, active: false, starting: false, deploying: false, setupMode: 'setup', setupPct: 0 }), { state: 'idle', pct: 0, paused: false });
+    assert.deepEqual(orbStateFor({ ready: false, active: false, starting: false, deploying: false, setupMode: 'running', setupPct: 0.42 }), { state: 'downloading', pct: 0.42, paused: false });
+    assert.deepEqual(orbStateFor({ ready: false, active: false, starting: false, deploying: false, setupMode: 'cancelled', setupPct: 0.4 }), { state: 'downloading', pct: 0.4, paused: true });
+    assert.deepEqual(orbStateFor({ ready: false, active: false, starting: false, deploying: false, setupMode: 'failed', setupPct: 0 }), { state: 'failed', pct: 0, paused: false });
+    assert.deepEqual(orbStateFor({ ready: true, active: false, starting: false, deploying: false, setupMode: 'ready', setupPct: 0 }), { state: 'ready', pct: 0, paused: false });
+    assert.deepEqual(orbStateFor({ ready: true, active: true, starting: false, deploying: false, setupMode: 'ready', setupPct: 0 }), { state: 'in_call', pct: 0, paused: false });
+    const fakeOrb = { dataset: {}, style: { props: {}, setProperty(k, v) { this.props[k] = v; } } };
+    applyOrbModule(fakeOrb, { state: 'downloading', pct: 0.42, paused: true });
+    assert.equal(fakeOrb.dataset.state, 'downloading');
+    assert.equal(fakeOrb.dataset.progress, '42');
+    assert.equal(fakeOrb.dataset.paused, 'true');
+    assert.equal(fakeOrb.style.props['--live-orb-progress'], '0.420');
+    assert.match(screen, /orbModuleHtml\(\)/);
+    assert.match(screen, /applyOrbModule\(/);
+    assert.match(screen, /live-stage-main/);
+    assert.match(screen, /live-info-stack/);
+    assert.equal(en['live.setup_cancelled'], 'Paused');
+    assert.equal(zh['live.setup_cancelled'], '已暂停');
+    const css = readFileSync(path.join(ui, 'css/live.css'), 'utf8');
+    assert.match(css, /\.live-stage-main \{[^}]*margin-block: auto/);
+    assert.match(css, /\.live-room\[data-setup="true"\] :is\(\.live-stage-status/);
+    assert.doesNotMatch(css, /data-setup="true"\][^{]*\.live-orb[,)]/);
+    assert.match(css, /\.live-setup-chip \{[^}]*border:/);
+    assert.match(css, /\.live-orb-module \{/);
+    assert.match(css, /\.live-orb-ripple \{[^}]*animation: live-ripple/);
+    assert.match(css, /@keyframes live-ripple/);
+    assert.match(css, /\.live-orb-module\[data-state="downloading"\] \.live-orb-progress \{ opacity: 1/);
+    assert.match(css, /\.live-orb-module\[data-state="failed"\] \{ opacity:/);
+    assert.match(css, /\.live-orb-module\[data-paused="true"\]/);
+    assert.match(css, /@media \(prefers-reduced-motion: reduce\) \{[\s\S]*?\.live-orb-ripple/);
+    assert.match(readFileSync(path.join(desktop, 'src/real/live/setup.rs'), 'utf8'), /live_setup_start|pub async fn start/);
+    assert.match(readFileSync(path.join(desktop, 'src/real/mod.rs'), 'utf8'), /live::cmds::live_setup_start/);
+    assert.match(readFileSync(path.join(desktop, 'src/lib.rs'), 'utf8'), /mock_audio::live_setup_start/);
+    // catalogs carry the same setup keys, and the Chinese text has no full stop.
+    for (const key of ['live.setup_start', 'live.setup_change', 'live.setup_piece_engine', 'live.setup_piece_model', 'live.setup_piece_pi', 'live.setup_step_prepare', 'live.setup_step_engine', 'live.setup_step_model', 'live.setup_step_pi', 'live.setup_step_configure', 'live.setup_cancelled', 'live.setup_resume', 'live.setup_choose_folder', 'live.setup_pi_failed', 'live.setup_pi_retry', 'msg.live_setup_no_space', 'msg.live_setup_engine_failed', 'msg.live_setup_model_failed', 'msg.live_setup_pi_failed', 'msg.live_setup_voice_failed', 'msg.live_setup_config_failed']) {
+      assert.ok(zh[key] && en[key], key);
+      assert.doesNotMatch(zh[key], /\u3002/, key);
+    }
+  } finally {
+    if (!hadWindow) delete globalThis.window; else globalThis.window = oldWindow;
+    if (!hadDocument) delete globalThis.document; else globalThis.document = oldDocument;
+  }
 });

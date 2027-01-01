@@ -46,7 +46,7 @@ for (const l of ['zh-CN', 'en']) {
     window.fake.search = { provider: 'brave', key: 'BSA-mock-search-key-000000000001' };
     const chats = await import('/js/screens/chat/chats.js');
     const tools = await import('/js/screens/chat/tools.js');
-    Object.assign(tools.lib, { loaded: false, loading: null, error: null, search: { configured: false, provider: null, host: null }, mcp: [] });
+    Object.assign(tools.lib, { loaded: false, loading: null, error: null, search: { configured: false, provider: 'auto', host: 'www.bing.com', has_key: false, keys: {}, providers: [] }, mcp: [] });
     const target = { kind: 'local', model: instanceFixture.library_id, instance_alias: instanceFixture.alias };
     const c = window.fake.seed({
       title: word.title,

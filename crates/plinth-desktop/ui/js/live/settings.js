@@ -4,6 +4,8 @@ import { esc, ico } from '../util.js';
 import { t, ta, raw, msgText, parseCoded } from '../i18n.js';
 import { infoButton } from './info.js';
 import { agentSettingsHtml } from './agentview.js';
+import { voiceSectionHtml } from './voices.js';
+import { promptPickerHtml } from '../prompts.js';
 
 const GB = 1e9;
 
@@ -45,6 +47,7 @@ export function inUseHtml(status, running) {
 /** The version picked in the picker; empty means the default one. */
 let chosenTier = '';
 export function setTier(id) { chosenTier = String(id || ''); }
+export function getTier() { return chosenTier; }
 
 function sizeLabel(tier) {
   return (tier.exact ? '' : '~') + bytesText(tier.bytes);
@@ -59,14 +62,8 @@ function tierPickerHtml(status) {
     const tag = x.default ? t('live.tier_default') : x.low_memory ? t('live.tier_low_memory') : '';
     return `<option value="${esc(x.id)}"${x.id === chosen.id ? ' selected' : ''}>${esc(`${x.id} · ${sizeLabel(x)}${tag ? ` (${tag})` : ''}`)}</option>`;
   }).join('');
-  const hints = [];
-  if (Number(chosen.min_vram_gb) > 0 && Number(chosen.recommended_vram_gb) > 0) {
-    hints.push(t('live.tier_vram_hint', { min: String(chosen.min_vram_gb), recommended: String(chosen.recommended_vram_gb) }));
-  }
-  if (chosen.small_card_ram_gb) hints.push(t('live.tier_ram_hint', { ram: String(chosen.small_card_ram_gb) }));
-  const hint = hints.length ? `<p class="live-row-line" id="live-tier-hint">${ico('gauge', true)}<span>${esc(hints.join(' \u00b7 '))}</span></p>` : '';
   const warn = chosen.fits === false ? `<p class="live-row-line" role="status">${ico('warning', true)}<span>${esc(t('live.tier_may_not_fit', { min: String(chosen.min_vram_gb) }))}</span></p>` : '';
-  return { picker: `<select class="input live-tier" id="live-model-tier" aria-label="${ta('live.model_tier')}">${options}</select>${hint}${warn}`, chosen };
+  return { picker: `<select class="input live-tier" id="live-model-tier" aria-label="${ta('live.model_tier')}">${options}</select>${warn}`, chosen };
 }
 
 function chip(kind, text) {
@@ -128,16 +125,18 @@ export function statusHtml(status, dl, compDl) {
   const supported = comp.supported !== false;
   const reasonKey = comp.reason === 'unsupported_os' ? 'live.engine_unsupported_os' : comp.reason === 'unsupported_gpu' ? 'live.engine_unsupported_gpu' : 'live.engine_unsupported';
   const engineReason = supported ? '' : `<p class="live-row-line" role="status" data-reason="${esc(comp.reason || '')}">${ico('warning', true)}<span>${esc(t(reasonKey))}</span></p>`;
+  const warningKey = comp.warning === 'igpu_ram_short' ? 'live.engine_igpu_ram_short' : comp.warning === 'vulkan_experimental' ? 'live.engine_vulkan_experimental' : comp.warning === 'untested_gpu' ? 'live.engine_untested_gpu' : '';
+  const engineWarning = supported && warningKey ? `<p class="live-row-line" role="status" data-warning="${esc(comp.warning)}">${ico('warning', true)}<span>${esc(t(warningKey))}</span></p>` : '';
   const engineSize = Number(comp.download_bytes) > 0 ? bytesText(comp.download_bytes) : '';
   const engineAction = compDl?.state === 'error' ? t('live.engine_dl_retry') : engineSize ? t('live.engine_download_size', { size: engineSize }) : t('live.engine_download');
   const engineRow = comp.installed
-    ? `<li class="live-status-row" data-row="engine"><div class="live-row-head">${ico('engine-llama', true)}<span class="t-item">${esc(t('live.row_engine'))}</span>${chip('ok', t('live.row_ready'))}</div></li>`
+    ? `<li class="live-status-row" data-row="engine"><div class="live-row-head">${ico('engine-llama', true)}<span class="t-item">${esc(t('live.row_engine'))}</span>${chip('ok', t('live.row_ready'))}</div>${engineWarning}</li>`
     : `<li class="live-status-row" data-row="engine">
         <div class="live-row-head">${ico('engine-llama', true)}<span class="t-item">${esc(t('live.row_engine'))}</span>${chip('warn', t('live.row_missing'))}${infoButton([
           { icon: 'download', text: t('live.engine_info_soon') },
           { icon: 'folder', text: t('live.engine_info_folder') },
         ])}</div>
-        ${engineReason}${supported ? `${engineDownloadHtml(compDl)}${compRunning ? '' : `<div class="live-row-actions">
+        ${engineReason}${engineWarning}${supported ? `${engineDownloadHtml(compDl)}${compRunning ? '' : `<div class="live-row-actions">
           <button type="button" class="btn btn-primary sm" data-action="live-component-download">${ico('download', true)}<span>${esc(engineAction)}</span></button>
           <button type="button" class="btn btn-outline sm" data-action="live-pick-engine">${ico('folder', true)}<span>${esc(t('live.choose_folder'))}</span></button>
         </div>`}` : ''}
@@ -275,16 +274,15 @@ export function advancedBody(status) {
 }
 
 /** The sheet's whole body. */
-export function settingsBody(status, dl, compDl) {
+export function settingsBody(status, dl, compDl, voiceDl) {
   return `
-    <section class="live-sheet-section">
-      <div class="field">
-        <div class="live-label-row"><label for="live-mic">${esc(t('live.mic_device'))}</label>${infoButton([
-          { icon: 'mic', text: t('live.mic_info_default') },
-          { icon: 'refresh', text: t('live.mic_info_change') },
-        ])}</div>
-        <select class="input" id="live-mic"><option value="">${esc(t('live.mic_default'))}</option></select>
-      </div>
+    <section class="live-sheet-section" aria-labelledby="live-voice-t">
+      <h3 class="t-item" id="live-voice-t">${esc(t('live.voice_title'))}</h3>
+      <div id="live-voice-box">${voiceSectionHtml(status, voiceDl, false)}</div>
+    </section>
+    <section class="live-sheet-section" id="live-prompt-section" aria-labelledby="live-prompt-t">
+      <div class="live-label-row"><h3 class="t-item" id="live-prompt-t">${esc(t('live.prompt_title'))}</h3></div>
+      <div id="live-prompt-box">${promptPickerHtml('live')}</div>
     </section>
     <section class="live-sheet-section" aria-labelledby="live-status-t">
       <h3 class="t-item" id="live-status-t">${esc(t('live.status_title'))}</h3>

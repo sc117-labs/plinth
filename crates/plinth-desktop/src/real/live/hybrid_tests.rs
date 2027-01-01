@@ -488,7 +488,7 @@ async fn hybrid_fake_failures_are_readable_and_clean_up_the_other_process() {
         app.live.gen.store(gen, Ordering::SeqCst);
         let before_logs: Vec<String> = std::fs::read_dir(&log_dir).ok().into_iter().flatten().flatten()
             .filter_map(|e| e.file_name().to_str().map(str::to_string)).collect();
-        let err = match hybrid::launch(&app, &handle, &layout, &model, &eff, &temp, gen).await {
+        let err = match hybrid::launch(&app, &handle, &layout, &model, &eff, &temp, gen, None, None).await {
             Ok(_) => panic!("{case} should fail"),
             Err(e) => e,
         };
@@ -542,7 +542,7 @@ async fn launch_fake_for_supervision(
         "health_timeout_ms": 4000, "init_timeout_ms": 4000,
     })).unwrap();
     app.live.gen.store(gen, Ordering::SeqCst);
-    let launched = hybrid::launch(app, handle, layout, model, &eff, temp, gen).await.expect("fake hybrid launch");
+    let launched = hybrid::launch(app, handle, layout, model, &eff, temp, gen, None, None).await.expect("fake hybrid launch");
     let poly_pid = launched.poly_pid;
     let server_pid = launched.server_pid;
     assert!(app.live.engine.lock().await.is_some(), "launch kept the engine in the shared slot");
@@ -651,6 +651,8 @@ async fn hiding_to_tray_stops_both_hybrid_processes() {
         temp_dir: temp.clone(),
         params: json!({}),
         generation: 5,
+        voice_root: None,
+        voice_id: None,
     });
     stop_for_window_hide(&app, &handle);
     let evs = wait_events_until(&events, Duration::from_secs(5), |evs| evs.iter().any(|e| e["type"] == "live.stopped")).await;
@@ -819,6 +821,8 @@ async fn start_validates_before_stop_and_stops_old_engine_before_gpu_free_read()
         temp_dir: old_tmp.clone(),
         params: json!({}),
         generation: 1,
+        voice_root: None,
+        voice_id: None,
     });
     app.live.gen.store(1, Ordering::SeqCst);
 
@@ -873,7 +877,7 @@ async fn hybrid_launch_checks_generation_after_omni_init_and_kills_both() {
     let task = {
         let (a, h) = (app.clone(), handle.clone());
         let (layout_c, model_c, temp_c, eff_c) = (layout.clone(), model.clone(), temp.clone(), eff.clone());
-        tokio::spawn(async move { hybrid::launch(&a, &h, &layout_c, &model_c, &eff_c, &temp_c, 1).await })
+        tokio::spawn(async move { hybrid::launch(&a, &h, &layout_c, &model_c, &eff_c, &temp_c, 1, None, None).await })
     };
     tokio::time::timeout(Duration::from_secs(15), gate.reached()).await.expect("reached post-omni_init gate");
     let poly_pid = read_pid(&temp, "fake_poly.pid");
@@ -1471,25 +1475,179 @@ fn component_status_reports_the_pinned_release_and_hides_unsupported_hardware() 
     if cfg!(all(windows, target_arch = "x86_64")) {
         assert_eq!(st["supported"], true);
         assert_eq!(st["reason"], Value::Null);
+        assert_eq!(st["warning"], Value::Null, "sm_89 is a tested card");
         assert_eq!(st["state"], "not_installed");
         assert_eq!(st["installed"], false);
         assert_eq!(st["kind"], "hybrid");
-        assert_eq!(st["download_bytes"], 649_420_099u64);
-        assert_eq!(st["asset"]["sha256"], "4089ee18cfc71053ffa7f5aa37e75d339a68976ed9f0be9aef34637d6f09a363");
-        assert_eq!(st["asset"]["name"], "plinth-live-engine-windows-x64-cuda13.4-sm89-sm120.zip");
-        assert!(st["asset"]["url"].as_str().unwrap().contains("/releases/download/v0.1.0/"));
+        assert_eq!(st["download_bytes"], 784_531_297u64);
+        assert_eq!(st["asset"]["sha256"], "bddcac68f7e77354354a5c263e219df8ded139e222ec21b6809c76c87ac70ada");
+        assert_eq!(st["asset"]["name"], "plinth-live-engine-windows-x64-cuda13.4-sm75-sm80-sm86-sm89-sm120.zip");
+        assert!(st["asset"]["url"].as_str().unwrap().contains("/releases/download/v0.1.1/"));
     }
+    // RTX 50 / sm_120 is tested too (sm_120 was tested on an RTX 5080 Laptop on 2027-01-01): no warning.
+    let tested_50 = Arc::new(App::for_test(&d.path().join("profile-tested-50")));
+    let mut rtx5080 = super::gpu("RTX 5080", 16_000, "GPU-tested-50");
+    rtx5080.compute_capability = Some("12.0".into());
+    *tested_50.hw.lock().unwrap() = Some(Arc::new(super::hw(vec![rtx5080])));
+    tested_50.settings.lock().unwrap().active_library = Some(d.path().join("library-tested-50"));
+    let st = component_status(&tested_50);
+    assert_eq!(st["supported"], cfg!(all(windows, target_arch = "x86_64")));
+    if cfg!(all(windows, target_arch = "x86_64")) {
+        assert_eq!(st["warning"], Value::Null, "sm_120 / RTX 50 is tested too");
+        assert_eq!(st["state"], "not_installed");
+        assert_eq!(st["download_bytes"], 784_531_297u64);
+        assert_eq!(st["kind"], "hybrid");
+    }
+    // RTX 20/16 (Turing) and RTX 30 (Ampere) are covered by the bundle but were not tested here:
+    // they download with one short warning.
+    let untested = Arc::new(App::for_test(&d.path().join("profile-untested")));
+    let mut untested_gpu = super::gpu("RTX 3090", 20_000, "GPU-untested");
+    untested_gpu.compute_capability = Some("8.6".into());
+    *untested.hw.lock().unwrap() = Some(Arc::new(super::hw(vec![untested_gpu])));
+    untested.settings.lock().unwrap().active_library = Some(d.path().join("library-untested"));
+    let st = component_status(&untested);
+    assert_eq!(st["supported"], cfg!(all(windows, target_arch = "x86_64")));
+    if cfg!(all(windows, target_arch = "x86_64")) {
+        assert_eq!(st["warning"], "untested_gpu");
+        assert_eq!(st["state"], "not_installed");
+        assert_eq!(st["download_bytes"], 784_531_297u64);
+        assert_eq!(st["kind"], "hybrid");
+    }
+    // Pascal cannot run the CUDA 13 bundle; it falls back to the experimental Vulkan standalone bundle.
     let old = Arc::new(App::for_test(&d.path().join("profile-old")));
-    let mut old_gpu = super::gpu("RTX 3090", 20_000, "GPU-old");
-    old_gpu.compute_capability = Some("8.6".into());
+    let mut old_gpu = super::gpu("GTX 1080", 8_000, "GPU-old");
+    old_gpu.compute_capability = Some("6.1".into());
     *old.hw.lock().unwrap() = Some(Arc::new(super::hw(vec![old_gpu])));
     old.settings.lock().unwrap().active_library = Some(d.path().join("library-old"));
     let st = component_status(&old);
-    assert_eq!(st["supported"], false);
     if cfg!(all(windows, target_arch = "x86_64")) {
-        assert_eq!(st["reason"], "unsupported_gpu");
+        // Older NVIDIA cards now fall back to the vendor-neutral Vulkan standalone bundle with one
+        // short experimental warning instead of being refused.
+        assert_eq!(st["supported"], true);
+        assert_eq!(st["reason"], Value::Null);
+        assert_eq!(st["bundle"], "vulkan_standalone");
+        assert_eq!(st["kind"], "llama_cpp");
+        assert_eq!(st["warning"], "vulkan_experimental");
+        assert_eq!(st["download_bytes"], plinth_engines::live_engine::VULKAN_ASSET_SIZE);
+        assert_eq!(st["asset"]["name"], plinth_engines::live_engine::VULKAN_ASSET_NAME);
+    } else {
+        assert_eq!(st["supported"], false);
+        assert_eq!(st["reason"], "unsupported_os");
+        assert_eq!(st["download_bytes"], 0);
     }
-    assert_eq!(st["download_bytes"], 0);
+}
+
+fn write_superseded_live_engine(library: &Path, version: &str) -> PathBuf {
+    let dir = library.join("components/live-engine").join(version).join("windows-x64");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("llama-omni-server.exe"), b"old engine").unwrap();
+    let receipt = json!({
+        "component": plinth_engines::live_engine::COMPONENT_ID,
+        "version": version,
+        "tag": format!("v{version}"),
+        "platform": plinth_engines::live_engine::WINDOWS_X64_PLATFORM,
+    });
+    std::fs::write(dir.join("component.json"), serde_json::to_vec(&receipt).unwrap()).unwrap();
+    dir.parent().unwrap().to_path_buf()
+}
+
+fn write_verified_current_vulkan(library: &Path) -> PathBuf {
+    use plinth_engines::live_engine as le;
+    let dir = library.join("components/live-engine").join(le::VULKAN_VERSION).join("windows-x64-vulkan");
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = std::fs::File::create(dir.join(le::SERVER_EXE)).unwrap();
+    exe.set_len(le::VULKAN_SERVER_EXE_SIZE).unwrap();
+    for rel in le::VULKAN_STANDALONE.required_files {
+        let p = dir.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, b"notice").unwrap();
+    }
+    let receipt = json!({
+        "schema": 2,
+        "component": le::COMPONENT_ID,
+        "version": le::VULKAN_VERSION,
+        "tag": le::VULKAN_TAG,
+        "platform": le::WINDOWS_X64_PLATFORM,
+        "bundle": le::VULKAN_BUNDLE_ID,
+        "asset": { "name": le::VULKAN_ASSET_NAME, "size": le::VULKAN_ASSET_SIZE, "sha256": le::VULKAN_ASSET_SHA256 },
+        "server_exe": le::SERVER_EXE,
+        "server_size": le::VULKAN_SERVER_EXE_SIZE,
+        "server_sha256": le::VULKAN_SERVER_EXE_SHA256,
+        "poly_exe": null,
+        "poly_size": null,
+        "poly_sha256": null,
+        "installed_at": "2027-01-01T00:00:00Z",
+    });
+    std::fs::write(dir.join(le::RECEIPT), serde_json::to_vec(&receipt).unwrap()).unwrap();
+    dir
+}
+
+#[tokio::test]
+async fn superseded_live_engine_cleanup_removes_old_and_keeps_user_chosen() {
+    let d = tempfile::tempdir().unwrap();
+    let library = d.path().join("library");
+    let old = write_superseded_live_engine(&library, "0.1.0");
+    let current = write_verified_current_vulkan(&library);
+    let app = Arc::new(App::for_test(&d.path().join("profile-cleanup")));
+    app.settings.lock().unwrap().active_library = Some(library.clone());
+    // A user-chosen engine folder pointing inside the old version folder must never be removed.
+    app.ui.lock().unwrap()["live_engine_dir"] = json!(old.display().to_string());
+    super::super::cleanup_superseded_engine_folders(&app, None).await;
+    assert!(current.is_dir(), "current engine kept");
+    assert!(old.is_dir(), "user-chosen folder kept");
+    // With no user override and a verified current engine, the superseded folder is removed.
+    app.ui.lock().unwrap().as_object_mut().unwrap().remove("live_engine_dir");
+    super::super::cleanup_superseded_engine_folders(&app, None).await;
+    assert!(!old.exists(), "superseded engine folder removed after current engine is verified");
+    assert!(current.is_dir(), "current engine kept");
+}
+
+#[tokio::test]
+async fn superseded_live_engine_cleanup_waits_for_path_gate_and_protects_new_choice() {
+    let d = tempfile::tempdir().unwrap();
+    let library = d.path().join("library");
+    let old = write_superseded_live_engine(&library, "0.1.0");
+    let current = write_verified_current_vulkan(&library);
+    let app = Arc::new(App::for_test(&d.path().join("profile-gate")));
+    app.settings.lock().unwrap().active_library = Some(library.clone());
+    // Hold the same gate `live_set_paths` and cleanup share; cleanup must wait before snapshot/removal.
+    let gate = app.live.path_gate.lock().await;
+    let cleaner = app.clone();
+    let task = tokio::spawn(async move { super::super::cleanup_superseded_engine_folders(&cleaner, None).await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(old.is_dir(), "cleanup waits for the path gate");
+    super::super::set_paths(&app, Some(&old.display().to_string()), None);
+    drop(gate);
+    task.await.unwrap();
+    assert!(old.is_dir(), "newly chosen superseded folder is protected after cleanup resumes");
+    assert!(current.is_dir(), "current engine kept");
+}
+
+#[test]
+fn selecting_a_vulkan_engine_folder_on_a_cuda_card_reports_vulkan_backend() {
+    let d = tempfile::tempdir().unwrap();
+    let engine = d.path().join("vulkan-bin");
+    std::fs::create_dir_all(&engine).unwrap();
+    let server_name = if cfg!(windows) { "llama-omni-server.exe" } else { "llama-omni-server" };
+    std::fs::write(engine.join(server_name), b"fake server").unwrap();
+    if cfg!(windows) {
+        std::fs::write(engine.join("ggml-vulkan.dll"), b"fake vulkan").unwrap();
+    }
+    let profile = d.path().join("profile");
+    let app = Arc::new(App::for_test(&profile));
+    let mut rtx4080 = super::gpu("RTX 4080 SUPER", 30_000, "GPU-0");
+    rtx4080.compute_capability = Some("8.9".into());
+    *app.hw.lock().unwrap() = Some(Arc::new(super::hw(vec![rtx4080])));
+    app.ui.lock().unwrap()["live_engine_dir"] = json!(engine.display().to_string());
+    let st = component_status(&app);
+    assert_eq!(st["kind"], "llama_cpp");
+    assert_eq!(st["hybrid"], false);
+    if cfg!(windows) {
+        assert_eq!(st["bundle"], "vulkan_standalone");
+        assert_eq!(st["warning"], "vulkan_experimental");
+        let bundle = plinth_engines::live_engine::BundleId::parse(st["bundle"].as_str().unwrap()).unwrap();
+        assert_eq!(bundle, plinth_engines::live_engine::BundleId::VulkanStandalone);
+    }
 }
 
 #[test]
@@ -1550,4 +1708,93 @@ fn selected_model_tier_from_settings_wins_over_newest_mtime() {
     remember_selected_model(&app, "missing.gguf");
     let loc = locate_model(&app, d.path(), None).unwrap();
     assert_eq!(loc.file, Some(newer), "a missing selection falls back to the normal scan");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the real voice hosting package at F:/Workspace/plinth-live/voices/hosting"]
+async fn in_app_voice_switch_restarts_the_engine_with_the_new_cache_and_reference() {
+    use super::super::voices;
+    use sha2::{Digest, Sha256};
+    let host = Path::new("F:/Workspace/plinth-live/voices/hosting");
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path();
+    let layout = compile_fake_engines(root);
+    let model_dir = write_model_dir(root);
+    let app = fake_app(&root.join("profile"), layout.dir.as_ref().unwrap(), &model_dir);
+    let lib = root.join("library");
+    std::fs::create_dir_all(&lib).unwrap();
+    app.settings.lock().unwrap().active_library = Some(lib.clone());
+    for id in ["qingling", "xiyin"] {
+        let dir = voices::voice_dir(&lib, id);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, src) in [
+            ("prompt_cache.gguf", host.join(id).join("prompt_cache.gguf")),
+            ("reference.wav", host.join(id).join("reference.wav")),
+        ] {
+            assert!(src.is_file(), "voice package missing {}", src.display());
+            let dst = dir.join(name);
+            if !dst.exists() {
+                std::fs::hard_link(&src, &dst).or_else(|_| std::fs::copy(&src, &dst).map(|_| ())).unwrap();
+            }
+        }
+    }
+    let handle = real_handle(&app).await;
+    let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let sink = events.clone();
+    handle.listen("live://event", move |event| {
+        if let Ok(v) = serde_json::from_str::<Value>(event.payload()) {
+            sink.lock().unwrap().push(v);
+        }
+    });
+    let sha = |p: &Path| -> String {
+        let bytes = std::fs::read(p).unwrap();
+        Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect()
+    };
+    let (hp, pp) = free_port_pair();
+    let overrides = json!({
+        "max_vram_mib": 4096, "http_port": hp, "poly_port": pp,
+        "ready_timeout_ms": 5000, "health_timeout_ms": 5000, "init_timeout_ms": 5000,
+    });
+
+    // First call with qingling: the engine launches from the staged root with its pinned cache and the
+    // session.init system prompt carries qingling's reference WAV as an audio segment.
+    voices::remember_selected_voice(&app, "qingling");
+    let started_q = start(&app, &handle, "audio", &overrides).await.expect("start qingling");
+    assert_eq!(started_q["voices"]["selected"], "qingling");
+    let seen_q = wait_events_until(&events, Duration::from_secs(5), |evs| evs.iter().any(|e| e["type"] == "session.created")).await;
+    let live_q = seen_q.iter().find(|e| e["type"] == "live.started").expect("live.started for qingling");
+    assert_eq!(live_q["voice"], "qingling");
+    let (overlay_q, temp_q, pid_q) = {
+        let slot = app.live.engine.lock().await;
+        let eng = slot.as_ref().expect("engine slot");
+        (eng.voice_root.clone().expect("qingling overlay"), eng.temp_dir.clone(), eng.pid)
+    };
+    assert!(overlay_q.to_string_lossy().contains("qingling"), "{}", overlay_q.display());
+    assert_eq!(sha(&overlay_q.join("token2wav-gguf/prompt_cache.gguf")), "20a77c306c3ee12ddbe5beed5e3d1590ec8cc80af0cec94350ddc7f77e78c679");
+    let ws_q = std::fs::read_to_string(temp_q.join("fake_ws_init")).unwrap();
+    assert!(ws_q.contains("\"kind\":\"audio\"") || ws_q.contains("\"kind\": \"audio\""), "qingling reference audio segment: {}", &ws_q[..ws_q.len().min(400)]);
+    assert!(ws_q.contains("UklGR"), "reference WAV base64 in system.segments");
+
+    // Selecting xiyin in settings and starting a new call restarts the engine with xiyin's overlay.
+    stop(&app, &handle).await;
+    assert!(!overlay_q.exists(), "qingling overlay is removed with its engine");
+    voices::remember_selected_voice(&app, "xiyin");
+    let started_x = start(&app, &handle, "audio", &overrides).await.expect("start xiyin");
+    assert_eq!(started_x["voices"]["selected"], "xiyin");
+    let seen_x = wait_events_until(&events, Duration::from_secs(5), |evs| evs.iter().any(|e| e["type"] == "live.started" && e["voice"] == "xiyin")).await;
+    let live_x = seen_x.iter().find(|e| e["type"] == "live.started" && e["voice"] == "xiyin").expect("live.started for xiyin");
+    assert_eq!(live_x["voice"], "xiyin");
+    assert_ne!(live_x["pid"], pid_q, "a new engine process serves the new voice");
+    let (overlay_x, temp_x) = {
+        let slot = app.live.engine.lock().await;
+        let eng = slot.as_ref().expect("engine slot");
+        (eng.voice_root.clone().expect("xiyin overlay"), eng.temp_dir.clone())
+    };
+    assert!(overlay_x.to_string_lossy().contains("xiyin"), "{}", overlay_x.display());
+    assert_eq!(sha(&overlay_x.join("token2wav-gguf/prompt_cache.gguf")), "b910e667e41c243a72139499e5ccff467d6d700cd0ed0f56978208e2a4f8920c");
+    let ws_x = std::fs::read_to_string(temp_x.join("fake_ws_init")).unwrap();
+    assert!(ws_x.contains("UklGR"));
+    assert_ne!(ws_x, ws_q, "the session reference audio follows the selected voice");
+    stop(&app, &handle).await;
+    assert!(!overlay_x.exists(), "xiyin overlay is removed with its engine");
 }

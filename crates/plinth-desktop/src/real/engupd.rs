@@ -201,6 +201,7 @@ pub(crate) async fn check_all(app: &Arc<App>, refresh: bool) -> Result<Value, St
             "reset_at": n.reset_at,
             "reset_ms": n.reset_at.saturating_mul(1000),
             "authenticated": n.authenticated,
+            "kind": n.kind,
         }));
         Ok(json!({
             "checked_ms": now_ms(),

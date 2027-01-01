@@ -5,6 +5,7 @@ mod assistants;
 mod compact;
 mod digest;
 mod own;
+mod prompts;
 mod pi;
 mod pi_real;
 mod pi_tools;
@@ -233,6 +234,29 @@ fn say(content: &str) -> Op {
 
 fn code<T>(r: Result<T, Coded>) -> Code {
     r.err().expect("refused").code
+}
+
+/// A smallest-possible valid GGUF header with one string key and one tensor, enough for the library's vision probe:
+/// the model declares its architecture and the projector beside it is named `mmproj-F16.gguf` (issue #781's history test).
+fn gguf_header(arch: &str) -> Vec<u8> {
+    fn s(out: &mut Vec<u8>, v: &str) {
+        out.extend((v.len() as u64).to_le_bytes());
+        out.extend(v.as_bytes());
+    }
+    let mut out = b"GGUF".to_vec();
+    out.extend(3u32.to_le_bytes());
+    out.extend(1u64.to_le_bytes()); // tensor count
+    out.extend(1u64.to_le_bytes()); // metadata count
+    s(&mut out, "general.architecture");
+    out.extend(8u32.to_le_bytes());
+    s(&mut out, arch);
+    s(&mut out, "blk.0.w");
+    out.extend(2u32.to_le_bytes());
+    out.extend(4u64.to_le_bytes());
+    out.extend(4u64.to_le_bytes());
+    out.extend(0u32.to_le_bytes());
+    out.extend(0u64.to_le_bytes());
+    out
 }
 
 impl Rig {
@@ -1205,7 +1229,11 @@ async fn files_are_sent_from_the_saved_copies() {
     let with = |files| Op::Send { content: "look".into(), files };
     // refused before anything is saved
     assert_eq!(code(rig.start(id, None, version, with(vec![new("a.pdf", "application/pdf", b"%PDF")])).await), Code::ChatAttachmentType);
-    assert_eq!(code(rig.start(id, None, version, with(vec![new("a.png", "image/png", &vec![0; 10_000_001])])).await), Code::ChatAttachmentSize);
+    // a picture over the limit gets its own error, not the generic size one (issue #781): the name, its size and the
+    // 10 MB picture limit, so the sentence can say which picture and what to do about it
+    let over = rig.start(id, None, version, with(vec![new("a.png", "image/png", &vec![0; 10_000_001])])).await.unwrap_err();
+    assert_eq!(over.code, Code::ChatImageTooLarge);
+    assert_eq!((over.params["name"].as_str(), over.params["size"].as_u64(), over.params["limit"].as_u64()), (Some("a.png"), Some(10_000_001), Some(10_000_000)));
     assert!(rig.thread(id).await.is_empty());
 
     let t = rig.start(id, None, version, with(vec![new("p.jpg", "", b"\xff\xd8pic"), new("n.txt", "text/plain", b"notes")])).await.unwrap();
@@ -1245,6 +1273,64 @@ async fn files_are_sent_from_the_saved_copies() {
     let done = rig.done(&t["request"]).await;
     assert_eq!((&done["error"]["code"], &done["status"], &done["sent"]), (&json!("chat_vision_required"), &json!("refused"), &json!(false)));
     assert_eq!(rig.thread(id).await[0]["status"], "refused");
+    server.nobody_comes().await;
+}
+
+/// Issue #781's other limit: every picture in a conversation is within its own 10 MB limit, but the pictures the
+/// conversation keeps are sent again with every turn, so a later turn is over the gateway's body limit. It is refused
+/// before it leaves, as image history and not as one too-large file, with the gateway's own number and the pictures that
+/// fill it. The gateway's own check stays; this only gives the earlier, more useful refusal.
+#[tokio::test]
+async fn a_conversation_whose_pictures_overfill_one_request_is_refused_as_image_history() {
+    let (mut rig, server) = (rig(), Server::new().await);
+    // A vision model with its projector in this test's own library, so pictures are allowed on the local route.
+    let lib = rig.dir.path().join("lib");
+    let folder = lib.join("models").join("qwen").join("vision").join("main");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("Vision.gguf"), gguf_header("qwen3vl")).unwrap();
+    std::fs::write(folder.join("mmproj-F16.gguf"), gguf_header("clip")).unwrap();
+    rig.app.settings.lock().unwrap().active_library = Some(lib);
+    rig.run_local(&server, "llama_cpp");
+    {
+        let mut inst = rig.app.instance.lock().unwrap();
+        inst.repo = "qwen/vision".into();
+        inst.file = "Vision.gguf".into();
+    }
+    // LAN mode's own body limit setting makes the test small: the default 64 MiB and the local 64 MiB are unchanged.
+    {
+        let mut s = rig.app.settings.lock().unwrap();
+        s.remote.enabled = true;
+        s.remote.max_body_mib = 1;
+        s.remote.access_key = Some("made-up-access-key-0123456789".into());
+    }
+    let (id, version) = rig.create(Some(Pick::Local {})).await;
+    let photo = |name: &str| TurnFile::New { name: name.into(), mime: "image/png".into(), bytes: vec![7u8; 400_000] };
+    let with = |content: &str, files| Op::Send { content: content.into(), files };
+
+    // One 400 KiB picture is 533 KiB of base64: the first turn fits in 1 MiB and reaches the gateway.
+    let t = rig.start(id, None, version, with("first", vec![photo("a.png")])).await.unwrap();
+    drop(server.next().await); // the vision probe's challenge; an unanswered probe is unknown, never a refusal
+    let mut conn = server.next_local().await;
+    assert_eq!(conn.body["messages"][0]["content"][0]["type"], "text");
+    conn.begin().await;
+    conn.say(json!({ "content": "seen" })).await;
+    conn.end("stop").await;
+    let done = rig.done(&t["request"]).await;
+    assert_eq!((&done["status"], &done["error"]), (&json!("done"), &Value::Null));
+
+    // The next turn sends the first picture again with the new one: over 1 MiB, refused before the gateway gets it.
+    let parent = t["reply"].as_i64();
+    let version = done["version"].as_i64().unwrap();
+    let t = rig.start(id, parent, version, with("second", vec![photo("b.png")])).await.unwrap();
+    drop(server.next().await); // the vision probe; no chat request may follow it
+    let done = rig.done(&t["request"]).await;
+    assert_eq!((&done["status"], &done["sent"]), (&json!("refused"), &json!(false)));
+    assert_eq!(done["error"]["code"], "chat_image_history");
+    assert_eq!(done["error"]["params"]["limit"], json!(1 << 20));
+    assert_eq!(done["error"]["params"]["pictures"], json!(2));
+    assert_eq!(done["error"]["params"]["bytes"], json!(800_000));
+    assert!(done["error"]["params"]["size"].as_u64().unwrap() > 1 << 20, "the whole request is over the limit: {}", done["error"]);
+    assert_eq!(rig.thread(id).await.last().unwrap()["status"], "refused");
     server.nobody_comes().await;
 }
 

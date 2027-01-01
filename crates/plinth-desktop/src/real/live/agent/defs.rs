@@ -106,7 +106,11 @@ pub fn match_agent(raw: &str) -> Option<&'static AgentDef> {
     let k: String = raw.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
     AGENTS.iter().find(|d| {
         let name: String = d.name.chars().filter(|c| c.is_alphanumeric()).collect::<String>().to_lowercase();
-        k == d.id || k == name || (d.id == "claude" && k.starts_with("claude")) || (d.id == "gemini" && k.starts_with("gemini"))
+        k == d.id
+            || k == name
+            || (d.id == "claude" && k.starts_with("claude"))
+            || (d.id == "gemini" && k.starts_with("gemini"))
+            || (d.id == "pi" && matches!(k.as_str(), "派" | "派智能体" | "piagent"))
     })
 }
 

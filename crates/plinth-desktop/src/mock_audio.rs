@@ -165,10 +165,32 @@ fn mock_live_status() -> Value {
             "running": false, "port": 0, "pid": 0, "params": null, "model": ""
         },
         "model": { "installed": false, "source": "none", "dir": null, "missing": ["MiniCPM-o-5_5-Q4_K_M.gguf"] },
+        "voices": {
+            "selected": "default", "default": "default", "repo": "SC117/Plinth-Live-Voices",
+            "items": [
+                { "id": "default", "builtin": true, "installed": true, "bytes": 0 },
+                { "id": "qingling", "builtin": false, "installed": false, "bytes": 230032140u64 },
+                { "id": "xiyin", "builtin": false, "installed": false, "bytes": 302549260u64 },
+                { "id": "lively_girl", "builtin": false, "installed": false, "bytes": 232821260u64 },
+                { "id": "warm_female", "builtin": false, "installed": false, "bytes": 243977740u64 },
+                { "id": "cool_female", "builtin": false, "installed": false, "bytes": 280236300u64 },
+                { "id": "calm_male", "builtin": false, "installed": false, "bytes": 202140940u64 },
+                { "id": "bright_male", "builtin": false, "installed": false, "bytes": 193773580u64 },
+                { "id": "neutral", "builtin": false, "installed": false, "bytes": 266290700u64 }
+            ]
+        },
         "session": null,
         "defaults": { "mode": "full_gpu", "full_gpu": true, "n_cpu_moe": 0, "no_mmap": false, "ngl": 99, "threads": 8, "context": 32768, "max_spoken_tokens": 24, "threshold_gib": 27.5, "vram_free_gb": 24.0, "gpu": { "index": 0, "name": "NVIDIA GeForce RTX 5070 Ti", "uuid": null, "free_gib": 24.0 }, "notes": [] },
         "confirm_generation": 0,
         "downloads": [],
+        "setup": {
+            "needed": true, "ready": false,
+            "engine": { "needed": true, "installed": false, "supported": true, "reason": null, "bytes": 784531297u64 },
+            "model": { "needed": true, "installed": false, "bytes": 18391250208u64, "exact": true, "approx": false, "tier": "Q4_K_S", "main_present": false },
+            "pi": { "needed": true, "installed": false, "supported": true, "reused": null, "bytes": 62104500u64, "error": null },
+            "voice": { "needed": false, "id": "default", "bytes": 0 },
+            "total_bytes": 19235776005u64, "task": null
+        },
         "privacy": { "loopback_only": true, "audio_saved": false, "frames_saved": false, "logs_media": false }
     })
 }
@@ -224,8 +246,29 @@ pub async fn live_component_install() -> R<Value> {
 }
 
 #[tauri::command]
+pub async fn live_setup_start() -> R<Value> {
+    Ok(json!({ "status": "started", "task_id": "live-setup-mock", "setup": { "task_id": "live-setup-mock", "state": "running", "step": "engine", "step_index": 2, "step_total": 5, "pct": 0.1, "step_pct": 0.0, "bytes_done": 0, "bytes_total": 19235776005u64, "rate_bps": 0, "error": null, "pi_failed": false, "pi_error": null } }))
+}
+
+#[tauri::command]
+pub async fn live_setup_status() -> R<Value> {
+    Ok(Value::Null)
+}
+
+#[tauri::command]
 pub async fn live_model_download() -> R<Value> {
     Ok(json!({ "status": "started", "task_id": "live-mock", "repo": "SC117/MiniCPM-o-5_5-FIT-GGUF", "bytes_total": 21_000_000_000u64, "files": 10 }))
+}
+
+#[tauri::command]
+pub async fn live_set_voice(_req: Value) -> R<Value> {
+    Ok(mock_live_status())
+}
+
+#[tauri::command]
+pub async fn live_voice_download(req: Option<Value>) -> R<Value> {
+    let id = req.as_ref().and_then(|r| r.get("id")).and_then(Value::as_str).unwrap_or("warm_female");
+    Ok(json!({ "status": "started", "task_id": "live-voice-mock", "voice": id, "repo": "SC117/Plinth-Live-Voices", "bytes_total": 243977740u64 }))
 }
 
 #[tauri::command]

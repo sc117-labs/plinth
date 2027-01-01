@@ -247,27 +247,51 @@ pub async fn live_component_status(app: A<'_>) -> R<Value> {
     Ok(engine::component_status(app.inner()))
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SetupReq {
+    /// A tier id of `engine::FIT_TIERS`; empty/absent picks an existing tier already on disk or the recommendation.
+    #[serde(default)]
+    tier: Option<String>,
+}
+
+/// One-click Live setup: fetch only what is missing (engine bundle for this GPU, model tier with
+/// companions, Pi component, selected voice), verify it, configure Live and leave it ready to start.
+/// Progress arrives on `task://progress` with kind `live_setup`; `download_cancel` stops it and a
+/// later call resumes from the kept archive/partial files.
+#[tauri::command]
+pub async fn live_setup_start(handle: AppHandle, app: A<'_>, req: Option<SetupReq>) -> R<Value> {
+    super::setup::start(app.inner().clone(), handle, req.and_then(|r| r.tier)).await.map_err(|e| e.to_json().to_string())
+}
+
+#[tauri::command]
+pub async fn live_setup_status(app: A<'_>) -> R<Value> {
+    Ok(super::setup::current_snapshot(app.inner()).unwrap_or(Value::Null))
+}
+
 struct LiveEngineProgress {
     ctl: Arc<TaskCtl>,
     handle: AppHandle,
     task: String,
     app: Arc<App>,
     key: String,
+    spec: &'static live_engine::BundleSpec,
 }
 
 impl Progress for LiveEngineProgress {
     fn event(&self, ev: ProgressEvent) {
         let unpacking = ev.task.starts_with("unpack");
-        let total = ev.total_bytes.unwrap_or(if unpacking { live_engine::UNPACKED_BYTES } else { live_engine::ASSET_SIZE }).max(1);
+        let asset_size = self.spec.asset_size;
+        let total = ev.total_bytes.unwrap_or(if unpacking { self.spec.unpacked_bytes } else { asset_size }).max(1);
         let step = if unpacking { "unpack" } else { "download" };
         let pct = if unpacking {
             0.85 + 0.15 * (ev.done_bytes as f64 / total as f64).min(1.0)
         } else {
-            0.85 * (ev.done_bytes as f64 / live_engine::ASSET_SIZE.max(1) as f64).min(1.0)
+            0.85 * (ev.done_bytes as f64 / asset_size.max(1) as f64).min(1.0)
         };
         if let Some(r) = self.app.live.downloads.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&self.key) {
             if !unpacking {
-                r.bytes_done = ev.done_bytes.min(live_engine::ASSET_SIZE);
+                r.bytes_done = ev.done_bytes.min(asset_size);
             }
             r.updated_ms = now_ms();
         }
@@ -293,21 +317,27 @@ impl Drop for EngineDoneOnDrop {
     }
 }
 
-/// Downloads and installs the pinned Plinth Live engine release (`v0.1.0`) into the active library's component folder.
+/// Downloads and installs the pinned Plinth Live engine release (`v0.1.1`) into the active library's component folder.
 /// Returns `{status:"started", task_id, bytes_total}`; progress arrives on `task://progress` with `kind: "live_engine"`,
 /// and `download_cancel` with the task id cancels while keeping the partial archive for the next click to resume.
 #[tauri::command]
 pub async fn live_component_install(handle: AppHandle, app: A<'_>) -> R<Value> {
     let app = app.inner().clone();
-    let guard = match reserve_download_slot(&app, "live-engine", live_engine::REPO, live_engine::ASSET_NAME, live_engine::ASSET_SIZE).await? {
-        Ok(guard) => guard,
-        Err(running) => return Ok(running),
-    };
     let hw = app.hardware().await;
     let support = live_engine::support(&hw);
     if !support.supported {
         return Err(err("live_component_unsupported", support.reason.unwrap_or("unsupported")));
     }
+    let bundle = support.bundle.and_then(live_engine::BundleId::parse).unwrap_or(live_engine::BundleId::CudaHybrid);
+    let spec = bundle.spec();
+    if let Some(warning) = support.warning {
+        // One short warning, not a refusal: the Vulkan bundle installs on AMD/Intel/older NVIDIA.
+        app.log(&handle, "warn", "live", format!("Live engine bundle {} warning '{}'; installing anyway", bundle.id(), warning));
+    }
+    let guard = match reserve_download_slot(&app, "live-engine", live_engine::REPO, spec.asset_name, spec.asset_size).await? {
+        Ok(guard) => guard,
+        Err(running) => return Ok(running),
+    };
     let root = app.library_root().await;
     let lib = EngLibrary::new(root.clone());
     if live_engine::status(&lib, &hw).installed {
@@ -321,18 +351,19 @@ pub async fn live_component_install(handle: AppHandle, app: A<'_>) -> R<Value> {
         key: key.clone(),
         status: "running".into(),
         repo: live_engine::REPO.into(),
-        file: live_engine::ASSET_NAME.into(),
+        file: spec.asset_name.into(),
         model_dir: None,
         started_ms: started,
         bytes_done: 0,
-        bytes_total: live_engine::ASSET_SIZE,
+        bytes_total: spec.asset_size,
         error: None,
         updated_ms: started,
     });
     let out = json!({
         "status": "started", "task_id": task, "repo": live_engine::REPO,
-        "bytes_total": live_engine::ASSET_SIZE, "file": live_engine::ASSET_NAME,
-        "asset": { "name": live_engine::ASSET_NAME, "url": live_engine::ASSET_URL, "size": live_engine::ASSET_SIZE, "sha256": live_engine::ASSET_SHA256 },
+        "bundle": bundle.id(), "warning": support.warning,
+        "bytes_total": spec.asset_size, "file": spec.asset_name,
+        "asset": { "name": spec.asset_name, "url": spec.asset_url, "size": spec.asset_size, "sha256": spec.asset_sha256 },
     });
     let options = live_engine::InstallOptions::with_settings(&app.settings());
     let (t2, key2) = (task.clone(), key.clone());
@@ -352,8 +383,8 @@ pub async fn live_component_install(handle: AppHandle, app: A<'_>) -> R<Value> {
         let (h2, t3, a2, key3, opt) = (handle.clone(), t2.clone(), app.clone(), key2.clone(), options);
         let result = tokio::task::spawn_blocking(move || {
             let lib = EngLibrary::new(root);
-            let sink = LiveEngineProgress { ctl: ctl.clone(), handle: h2, task: t3, app: a2, key: key3 };
-            live_engine::install(&lib, &sink, &opt)
+            let sink = LiveEngineProgress { ctl: ctl.clone(), handle: h2, task: t3, app: a2, key: key3, spec };
+            live_engine::install_bundle(&lib, &sink, &opt, bundle)
         })
         .await;
         match result {
@@ -368,6 +399,10 @@ pub async fn live_component_install(handle: AppHandle, app: A<'_>) -> R<Value> {
                 app.log(&handle, "info", "live", format!("Live engine {} installed at {}", st.pinned_version, st.dir.display()));
                 let component = engine::component_status(&app);
                 emit(&handle, "done", 1.0, "Live engine ready", None, Some(component));
+                let (clean_app, clean_handle) = (app.clone(), handle.clone());
+                tauri::async_runtime::spawn(async move {
+                    super::cleanup_superseded_engine_folders(&clean_app, Some(&clean_handle)).await;
+                });
             }
             Ok(Err(plinth_engines::Error::Cancelled)) => {
                 if let Some(r) = app.live.downloads.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&key2) {
@@ -475,6 +510,97 @@ pub async fn live_model_download(handle: AppHandle, app: A<'_>, req: Option<Mode
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct VoiceReq {
+    id: String,
+}
+
+/// Saves the preset voice chosen before a call starts. The built-in `default` stays the fallback;
+/// an unknown id is refused instead of being stored.
+#[tauri::command]
+pub async fn live_set_voice(app: A<'_>, req: VoiceReq) -> R<Value> {
+    if !super::voices::is_known_voice(&req.id) {
+        return Err(err("live_voice_unknown", &req.id));
+    }
+    {
+        let session = app.inner().live.session.lock().await;
+        if session.as_ref().is_some_and(|s| !s.closed.load(Ordering::SeqCst)) {
+            return Err(err("live_call_active", &req.id));
+        }
+    }
+    super::voices::remember_selected_voice(app.inner(), &req.id);
+    Ok(super::status(app.inner()).await)
+}
+
+/// Downloads the pinned voice files on demand through the shared downloader (configured endpoints,
+/// ModelScope and source order), verifying each file's exact size and SHA-256. Progress arrives on
+/// `task://progress` with kind `live_voice`; a running download answers its task instead of starting a second.
+#[tauri::command]
+pub async fn live_voice_download(handle: AppHandle, app: A<'_>, req: VoiceReq) -> R<Value> {
+    let app = app.inner().clone();
+    let Some(preset) = super::voices::find_voice(&req.id) else {
+        return Err(err("live_voice_unknown", &req.id));
+    };
+    let main_file = format!("{}/{}", preset.id, super::voices::VOICE_PROMPT_CACHE);
+    let total = super::voices::total_bytes(preset);
+    let key = format!("live-voice-{}", preset.id);
+    let guard = match reserve_download_slot(&app, &key, super::voices::VOICE_REPO, &main_file, total).await? {
+        Ok(guard) => guard,
+        Err(running) => return Ok(running),
+    };
+    let root = app.library_root().await;
+    let dir = super::voices::voice_dir(&root, preset.id);
+    // A present file is only skipped after a full size + SHA-256 check: a same-size corrupt cache
+    // must still go through the downloader, which replaces it with verified bytes.
+    let dir_check = dir.clone();
+    let check = tokio::task::spawn_blocking(move || super::voices::check_voice_dir(&dir_check, preset))
+        .await
+        .map_err(|e| e.to_string())?;
+    if check == super::voices::VoiceCheck::Ready {
+        super::voices::remember_selected_voice(&app, preset.id);
+        return Ok(json!({ "status": "present", "voice": preset.id }));
+    }
+    let (task, ctl) = app.register_task("live")?;
+    let started = super::super::state::now_ms();
+    guard.commit(tools::DownloadRec {
+        task_id: task.clone(),
+        key: key.clone(),
+        status: "running".into(),
+        repo: super::voices::VOICE_REPO.into(),
+        file: main_file,
+        model_dir: None,
+        started_ms: started,
+        bytes_done: 0,
+        bytes_total: total,
+        error: None,
+        updated_ms: started,
+    });
+    let out = json!({
+        "status": "started", "task_id": task, "voice": preset.id,
+        "repo": super::voices::VOICE_REPO, "bytes_total": total,
+    });
+    let (t2, ctl2, key2, id2) = (task.clone(), ctl.clone(), key.clone(), preset.id);
+    tauri::async_runtime::spawn(async move {
+        let result = super::voices::download_voice(app.clone(), handle.clone(), t2.clone(), ctl2.clone(), id2).await;
+        let ok = result.is_ok();
+        let cancelled = ctl2.cancelled.load(Ordering::SeqCst);
+        if let Some(r) = app.live.downloads.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&key2) {
+            r.status = if ok { "done" } else if cancelled { "cancelled" } else { "failed" }.to_string();
+            r.updated_ms = super::super::state::now_ms();
+            if ok {
+                r.bytes_done = r.bytes_total;
+                r.model_dir = result.as_ref().ok().cloned();
+                r.error = None;
+            } else {
+                r.error = result.err().filter(|_| !cancelled);
+            }
+        }
+        ctl2.done.store(true, Ordering::SeqCst);
+    });
+    Ok(out)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LivePathsReq {
     #[serde(default)]
     engine_dir: Option<String>,
@@ -484,6 +610,9 @@ pub struct LivePathsReq {
 
 #[tauri::command]
 pub async fn live_set_paths(handle: AppHandle, app: A<'_>, req: LivePathsReq) -> R<Value> {
+    // Same gate as superseded-engine cleanup, so a newly chosen folder cannot be deleted by a
+    // cleanup that snapshotted the old choice.
+    let _paths = app.inner().live.path_gate.lock().await;
     super::set_paths(app.inner(), req.engine_dir.as_deref(), req.model_dir.as_deref());
     let _ = handle;
     Ok(super::status(app.inner()).await)

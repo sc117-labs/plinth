@@ -284,7 +284,11 @@ pub fn run() {
             live::cmds::live_confirm,
             live::cmds::live_component_status,
             live::cmds::live_component_install,
+            live::cmds::live_setup_start,
+            live::cmds::live_setup_status,
             live::cmds::live_model_download,
+            live::cmds::live_set_voice,
+            live::cmds::live_voice_download,
             live::cmds::live_set_paths,
             live::cmds::live_history_list,
             live::cmds::live_history_get,
@@ -344,6 +348,10 @@ pub fn run() {
             chats::cmds::chats_set_settings,
             chats::cmds::chats_assistants,
             chats::cmds::chats_save_assistants,
+            chats::prompts::prompts_get,
+            chats::prompts::prompts_select,
+            chats::prompts::prompts_save,
+            chats::prompts::prompts_delete,
             chats::cmds::chats_cover,
             chats::cmds::chats_delete,
             chats::cmds::chats_undo_delete,
@@ -497,6 +505,10 @@ pub fn run() {
                     let _ = engine::ensure_host(&st, &h, &root).await;
                 }
                 let _ = st.hardware().await; // warm the hardware probe so the first screen is instant
+                let (clean_app, clean_handle) = (st.clone(), h.clone());
+                tauri::async_runtime::spawn(async move {
+                    live::cleanup_superseded_engine_folders(&clean_app, Some(&clean_handle)).await;
+                });
                 lifecycle::after_start(st.clone(), h.clone()).await;
             });
             Ok(())

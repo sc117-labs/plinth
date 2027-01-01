@@ -368,7 +368,7 @@ pub(super) async fn start(app: &Arc<App>, page: Page, turn: Ask) -> Result<Value
         Route::Local(inst) => format!("local|{}|{}", inst.alias, inst.file),
         Route::Cloud { service, model } => format!("cloud|{}|{}|{}", service.key_ref, cloud::host(service), model),
     };
-    let search_dest = format!("{route_key}|search:{}", search.as_ref().map_or("", |c| c.provider.host()));
+    let search_dest = search::destination_key(&route_key, search.as_ref().map_or("", |c| c.consent_host()));
     let answer = json!({ "request": held.request, "conversation": conversation, "version": saved.version, "user": saved.user, "reply": saved.reply });
     let stop = held.stop.clone();
     let reply = Reply {
@@ -423,13 +423,23 @@ pub(super) fn checked(files: Vec<TurnFile>) -> Result<Vec<TurnFile>, Coded> {
     let refuse = |r: Refusal| Err(r.coded());
     for f in &files {
         if let TurnFile::New { name, mime, bytes } = f {
-            let limit = match attachments::kind_of(name, mime) {
-                Some(Kind::Image) => attachments::MAX_IMAGE_BYTES,
-                Some(Kind::Text) => attachments::MAX_TEXT_FILE_BYTES,
+            match attachments::kind_of(name, mime) {
+                // Issue #781: one picture over the picture limit is its own refusal, the same one
+                // `attachments::parse_attachments` gives, so the sentence the person reads names a picture whatever
+                // road the file took (a new attachment here, one already saved when a request is built).
+                Some(Kind::Image) if bytes.len() as u64 > attachments::MAX_IMAGE_BYTES => {
+                    return refuse(Refusal::ImageTooLarge { name: name.clone(), size: bytes.len() as u64, limit: attachments::MAX_IMAGE_BYTES });
+                }
+                Some(kind) => {
+                    let limit = match kind {
+                        Kind::Image => attachments::MAX_IMAGE_BYTES,
+                        Kind::Text => attachments::MAX_TEXT_FILE_BYTES,
+                    };
+                    if bytes.len() as u64 > limit {
+                        return refuse(Refusal::TooLarge { name: name.clone(), size: bytes.len() as u64, limit });
+                    }
+                }
                 None => return refuse(Refusal::Unsupported { name: name.clone() }),
-            };
-            if bytes.len() as u64 > limit {
-                return refuse(Refusal::TooLarge { name: name.clone(), size: bytes.len() as u64, limit });
             }
         }
     }
@@ -858,12 +868,6 @@ impl Reply {
                 }
             }
         }
-        // 每轮请求开始先把这一轮的 (round, at) 写进 message_rounds，再发请求。
-        let at = self.at.1 as i64;
-        match on(&self.store, move |s| s.begin_round(reply_id, round, at)).await {
-            Ok(()) => self.round_begun = true,
-            Err(e) => return Err(db_end(e)),
-        }
         let params = self.own.params(&self.app);
         let mut body = match &self.route {
             Route::Local(inst) => {
@@ -882,6 +886,24 @@ impl Reply {
         };
         if tools_on {
             body["tools"] = json!(self.tools);
+        }
+        // Issue #781: a conversation keeps its pictures, and every turn sends them again, so a conversation of pictures
+        // can make one request larger than the gateway accepts while every picture in it is within its own limit. It is
+        // measured here, before a round begins or anything is sent, so the refusal can name the pictures instead of the
+        // gateway's bare `request_too_large`. The limit is the gateway's own number, read from where the gateway reads
+        // it, and the gateway keeps its own check: this only says why earlier. A request over the limit without pictures
+        // is left to the gateway's own refusal, which does not blame images.
+        if let Route::Local(_) = &self.route {
+            let limit = plinth_engines::gateway::security::body_limit(&self.app.settings().remote) as u64;
+            if let Some(over) = attachments::over_budget(&body, limit) {
+                return Err(End { status: Status::Refused, error: Some(UiErr::of(over.refusal().coded())) });
+            }
+        }
+        // 每轮请求开始先把这一轮的 (round, at) 写进 message_rounds，再发请求。
+        let at = self.at.1 as i64;
+        match on(&self.store, move |s| s.begin_round(reply_id, round, at)).await {
+            Ok(()) => self.round_begun = true,
+            Err(e) => return Err(db_end(e)),
         }
         let prior = self.handed.load(Ordering::SeqCst);
         let round_handed = AtomicBool::new(false);
@@ -1308,23 +1330,14 @@ impl Reply {
             // 不把搜索词发给另一家服务，也不用已经删除的密钥。同一家的新密钥可以用，后面的调用也改用它。
             let fresh = self.app.chats.search_config().await;
             let mut refusal = None;
-            let config = match (self.search.clone(), fresh) {
-                (Some(old), Some(now)) if now.provider == old.provider => {
+            let config = match search::check_dispatch(self.search.as_ref(), fresh) {
+                Ok(now) => {
                     self.search = Some(now.clone());
                     Some(now)
                 }
-                (Some(old), Some(now)) => {
-                    (self.page.log)(format!("A search was not sent: the search service changed from {} to {} while it waited", old.provider.host(), now.provider.host()));
-                    refusal = Some(format!("搜索服务已从 {} 换成 {}，这次调用没有发出。", old.provider.host(), now.provider.host()));
-                    None
-                }
-                (Some(_), None) => {
-                    (self.page.log)("A search was not sent: the search service or its key was removed while it waited".into());
-                    refusal = Some("搜索服务已被清除或密钥已删除，这次调用没有发出。".into());
-                    None
-                }
-                (None, _) => {
-                    refusal = Some("搜索服务没有配置。".into());
+                Err((message, log)) => {
+                    (self.page.log)(log);
+                    refusal = Some(message);
                     None
                 }
             };

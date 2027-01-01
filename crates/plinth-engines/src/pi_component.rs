@@ -391,6 +391,12 @@ fn pinned_package() -> Option<Package> {
     }
 }
 
+/// Rough extra disk space needed while installing the pinned Pi component: the archive plus its
+/// unpacked executable (the archive stays in downloads while it is extracted).
+pub fn space_needed_for_install() -> Option<u64> {
+    pinned_package().map(|p| p.size.saturating_add(p.exe_size))
+}
+
 fn package_from_asset(kind: ArchiveKind, asset: Asset, exe_name: &str, exe_size: u64, exe_sha256: &str, platform: &'static str) -> Package {
     Package {
         version: assets::PI_VERSION.to_string(),

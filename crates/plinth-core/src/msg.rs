@@ -556,6 +556,12 @@ codes! {
     // backend refuses them again, because the file bytes reach the request builder from the page.
     ChatAttachmentType = "chat_attachment_type" ["name"] WhatWhy;
     ChatAttachmentSize = "chat_attachment_size" ["name", "size", "limit"] WhatWhy;
+    // Issue #781, the two ways a picture is too large, each with its own way out. `chat_image_too_large` is one file
+    // over the picture limit, and the composer can make a smaller copy of it, so the sentence offers that. `chat_image_history`
+    // is a whole request over the gateway's body limit while every picture in it is within its own limit: the pictures the
+    // conversation keeps are sent again with every turn, so the sentence names them and says what to do about the conversation.
+    ChatImageTooLarge = "chat_image_too_large" ["name", "size", "limit"] WhatWhy;
+    ChatImageHistory = "chat_image_history" ["size", "limit", "pictures", "bytes"] WhatWhy;
     // A Word, Excel or PowerPoint file of which Plinth takes the text itself.
     ChatDocumentPassword = "chat_document_password" ["name"] WhatWhy;
     ChatDocumentUnreadable = "chat_document_unreadable" ["name"] WhatWhy;
@@ -617,6 +623,9 @@ codes! {
     ChatToolsRepeat = "chat_tools_repeat" [] WhatWhy;
     ChatMcpFailed = "chat_mcp_failed" ["server", "detail"] WhatWhy;
     ChatSearchKey = "chat_search_key" [] WhatWhy;
+    ChatPromptTooLong = "chat_prompt_too_long" ["max"] WhatWhy;
+    ChatPromptInvalid = "chat_prompt_invalid" [] WhatWhy;
+    ChatPromptBuiltin = "chat_prompt_builtin" [] WhatWhy;
     // Pi Agent mode (pure chat first): the host only starts Pi when the executable was given to it, and it never
     // silently falls back to ordinary chat or another model when Pi cannot run.
     PiUnavailable = "pi_unavailable" [] WhatWhy;

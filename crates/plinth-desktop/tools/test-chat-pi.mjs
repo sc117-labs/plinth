@@ -231,7 +231,7 @@ test('Pi mode refuses a context below 8192, says where to change it, and accepts
 test('Pi mode shows the web search switch and destination line from the shared tools menu; Chat mode keeps them', async () => {
   installed();
   fake.search = { provider: 'brave', key: 'BSA-made-up-key-0123456789' };
-  Object.assign(tools.lib, { loaded: false, loading: null, error: null, search: { configured: false, provider: null, host: null }, mcp: [] });
+  Object.assign(tools.lib, { loaded: false, loading: null, error: null, search: { configured: false, provider: 'auto', host: 'www.bing.com', has_key: false, keys: {}, providers: [] }, mcp: [] });
   await targets.readService();
   await h.open([['q', 'a']], { target: TARGET, settings: { mode: 'pi', params: {}, workspace: 'C:\\Synthetic\\Project Folder' }, tools: { search: true, mcp: [] } });
   await settle();

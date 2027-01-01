@@ -6,7 +6,11 @@
 //! * Addresses are tried in the order the user set: every mirror (`<mirror>/<official url>`), then
 //!   the official address. A source that answered "rate limit exceeded" is not asked again until
 //!   its limit resets (remembered in the cache folder), and the older cached answer is used when
-//!   nothing answers.
+//!   nothing answers. A manual refresh that finds the official source under a remembered *primary*
+//!   quota cooldown asks the free `GET /rate_limit` once for that exact token/anonymous key and clears
+//!   it only when the server reports more than 2 requests left. A secondary limit keeps the server's
+//!   explicit `Retry-After` (not the primary window reset), and a legacy entry whose kind was not
+//!   recorded is never cleared by a primary-quota answer alone.
 //! * A token (saved in Windows Credential Manager through `plinth_runtime::github_token`, or
 //!   `GITHUB_TOKEN` / `GH_TOKEN` in the environment) is sent only to `https://api.github.com`, never to
 //!   a mirror, a download address, a redirect to another host or a custom API base, and is never logged
@@ -17,11 +21,11 @@
 //! * A mirror is trusted for bytes and for the news ("a new build exists"), never as the only
 //!   source of a checksum: see [`GithubClient::official_get`] and `Updater::update`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use plinth_core::origin::{TokenOrigins, GITHUB_API_ORIGIN};
@@ -114,21 +118,157 @@ struct CacheEntry {
     body: String,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct RateFile {
-    /// `source base|token:<fingerprint>` or `source base|anonymous` -> unix time when its limit resets.
-    /// The anonymous and each token's quota are kept apart; only a short SHA-256 fingerprint of a
-    /// token is ever part of a key, never the token value itself.
-    blocked_until: BTreeMap<String, u64>,
+/// What kind of server limit a remembered cooldown describes. It decides whether a later
+/// `GET /rate_limit` answer about the primary core quota may say anything about it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RateLimitKind {
+    /// A cooldown written by an older Plinth that did not record its kind. It is never cleared by a
+    /// `/rate_limit` probe alone: the entry may have been a secondary limit whose Retry-After was lost.
+    #[default]
+    Unknown,
+    /// The primary quota was exhausted (`x-ratelimit-remaining: 0`) until `x-ratelimit-reset`.
+    Primary,
+    /// A secondary/abuse limit (`Retry-After`, or a 403/429 while the primary quota was not exhausted).
+    /// A healthy primary quota does not prove this one is over.
+    Secondary,
 }
 
-/// A remembered limit of the official GitHub API, for the window to show its reset time.
+/// One remembered cooldown. The old `rate-limits.json` stored a bare unix time; that form is still
+/// read and treated as [`RateLimitKind::Unknown`], never as a primary limit that may be probed away.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(untagged)]
+enum StoredLimit {
+    Until(u64),
+    Entry {
+        until: u64,
+        #[serde(default)]
+        kind: RateLimitKind,
+        /// A server's explicit retry deadline (`Retry-After`), kept apart from the primary quota reset
+        /// so a later quota probe or a shorter primary reset cannot shorten an explicit wait.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_until: Option<u64>,
+    },
+}
+
+impl StoredLimit {
+    fn until(self) -> u64 {
+        match self {
+            Self::Until(t) => t,
+            Self::Entry { until, .. } => until,
+        }
+    }
+
+    fn kind(self) -> RateLimitKind {
+        match self {
+            Self::Until(_) => RateLimitKind::Unknown,
+            Self::Entry { kind, .. } => kind,
+        }
+    }
+
+    fn retry_until(self) -> Option<u64> {
+        match self {
+            Self::Until(_) => None,
+            Self::Entry { retry_until, .. } => retry_until,
+        }
+    }
+
+    fn deadline(self) -> u64 {
+        self.until().max(self.retry_until().unwrap_or(0))
+    }
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct RateFile {
+    /// `source base|token:<fingerprint>` or `source base|anonymous` -> when its limit resets and why.
+    /// The anonymous and each token's quota are kept apart; only a short SHA-256 fingerprint of a
+    /// token is ever part of a key, never the token value itself.
+    blocked_until: BTreeMap<String, StoredLimit>,
+}
+
+impl RateFile {
+    /// The active cooldown for `key`, ignoring entries whose time has passed.
+    fn active(&self, key: &str, now: u64) -> Option<(u64, RateLimitKind)> {
+        let stored = self.blocked_until.get(key).copied()?;
+        let until = stored.deadline();
+        (until > now).then(|| (until, stored.kind()))
+    }
+
+    fn active_retry(&self, key: &str, now: u64) -> Option<u64> {
+        self.blocked_until.get(key).and_then(|s| s.retry_until()).filter(|t| *t > now)
+    }
+
+    /// Record a new limited answer for `key`. An existing explicit retry deadline is never shortened:
+    /// the new deadline is the later of this answer's time and the still-active explicit wait.
+    fn record_limit(&mut self, key: &str, l: LimitedUntil, now: u64) {
+        let old_retry = self.active_retry(key, now);
+        let new_retry = l.retry_at.filter(|t| *t > now);
+        let retry_until = match (old_retry, new_retry) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let until = l.until.max(retry_until.unwrap_or(0));
+        let kind = if l.kind == RateLimitKind::Secondary || retry_until.is_some_and(|r| r > l.until) {
+            RateLimitKind::Secondary
+        } else {
+            l.kind
+        };
+        self.blocked_until.insert(key.to_string(), StoredLimit::Entry { until, kind, retry_until });
+    }
+
+    /// Remember a primary reset / low-quota deadline without shortening an explicit Retry-After wait.
+    fn record_primary_reset(&mut self, key: &str, reset_at: u64, now: u64) {
+        let old_retry = self.active_retry(key, now);
+        let primary = reset_at.max(now + 1);
+        let until = primary.max(old_retry.unwrap_or(0));
+        let kind = if old_retry.is_some_and(|r| r > primary) { RateLimitKind::Secondary } else { RateLimitKind::Primary };
+        self.blocked_until.insert(key.to_string(), StoredLimit::Entry { until, kind, retry_until: old_retry });
+    }
+
+    /// Reconcile a 200 `/rate_limit` answer for `key`: clear a primary cooldown only when the core
+    /// quota is healthy again, and then only its primary part — a still-active explicit Retry-After
+    /// wait is kept. Secondary and unknown entries are untouched.
+    fn reconcile_available(&mut self, key: &str, remaining: u64, reset_at: u64, now: u64) {
+        let old = self.blocked_until.get(key).copied();
+        let old_retry = self.active_retry(key, now);
+        if remaining > 2 {
+            match old {
+                Some(entry) if entry.kind() == RateLimitKind::Primary => {
+                    if let Some(retry) = old_retry {
+                        self.blocked_until.insert(key.to_string(), StoredLimit::Entry {
+                            until: retry,
+                            kind: RateLimitKind::Secondary,
+                            retry_until: Some(retry),
+                        });
+                    } else {
+                        self.blocked_until.remove(key);
+                    }
+                }
+                Some(_) => { /* Secondary/Unknown: a healthy primary quota says nothing about it. */ }
+                None => {}
+            }
+        } else if old.is_none() || old.is_some_and(|entry| entry.kind() == RateLimitKind::Primary) {
+            self.record_primary_reset(key, reset_at, now);
+        }
+    }
+}
+
+/// Serializes rate-file read-modify-write across clients in this process; the file lock below
+/// serializes other Plinth processes using the same library.
+static RATE_FILE_LOCK: Mutex<()> = Mutex::new(());
+
+/// A remembered limit of the official GitHub API, for the window to show its reset/retry time.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RateLimitNotice {
-    /// Unix seconds when the limit resets.
+    /// Unix seconds when the limit resets, or (for a secondary limit) when the server said to retry.
     pub reset_at: u64,
     /// Whether the limited quota was the authenticated one.
     pub authenticated: bool,
+    /// Whether the remembered wait is a primary quota reset or a secondary Retry-After.
+    #[serde(default)]
+    pub kind: RateLimitKind,
 }
 
 /// The answer of `GET /rate_limit`, without any token value.
@@ -163,6 +303,15 @@ pub struct GithubClient {
     token_origins: TokenOrigins,
     /// Set when the last token the API answered was rejected with 401 (invalid or expired).
     token_rejected: Arc<AtomicBool>,
+    /// Per manual-refresh round: keys already probed against `/rate_limit`, and keys that got a fresh
+    /// limited answer in this round (a fresh answer is not probed again immediately).
+    refresh: Arc<Mutex<RefreshState>>,
+}
+
+#[derive(Default)]
+struct RefreshState {
+    probed: BTreeSet<String>,
+    fresh: BTreeSet<String>,
 }
 
 impl std::fmt::Debug for GithubClient {
@@ -197,6 +346,7 @@ impl GithubClient {
             token: resolved.token().map(str::to_string),
             token_origins: TokenOrigins::only(&[GITHUB_API_ORIGIN]),
             token_rejected: Arc::new(AtomicBool::new(false)),
+            refresh: Arc::new(Mutex::new(RefreshState::default())),
         })
     }
 
@@ -307,15 +457,84 @@ impl GithubClient {
         self.cache_dir.join("rate-limits.json")
     }
 
-    fn read_rates(&self) -> RateFile {
-        std::fs::read(self.rate_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    fn read_rates_file(path: &std::path::Path) -> RateFile {
+        std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
     }
 
-    fn write_rates(&self, r: &RateFile) {
+    /// Read-only snapshot for callers that only display or check: expired rows are ignored in memory.
+    /// Atomic writes mean a lock-free read sees a complete old or new file, never a torn one.
+    fn read_rates(&self) -> RateFile {
+        let mut r = Self::read_rates_file(&self.rate_file());
+        let now = now_secs();
+        r.blocked_until.retain(|_, stored| stored.deadline() > now);
+        r
+    }
+
+    /// Read-modify-write under a process-wide mutex and the cross-process lock for this library's
+    /// rate file. The file is re-read inside both locks, expired rows are pruned there, and the write
+    /// uses a unique temporary name with an atomic replace. That way one check's cleanup can never
+    /// erase a cooldown another check (desktop / /admin) saved in between.
+    fn with_rates<R>(&self, f: impl FnOnce(&mut RateFile) -> (R, bool)) -> R {
+        let _process = RATE_FILE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let path = self.rate_file();
         let _ = std::fs::create_dir_all(&self.cache_dir);
-        if let Ok(b) = serde_json::to_vec(r) {
-            let _ = std::fs::write(self.rate_file(), b);
+        let _guard = plinth_runtime::settings::lock_json_file(&path).ok();
+        let mut rates = Self::read_rates_file(&path);
+        let now = now_secs();
+        let before = rates.blocked_until.len();
+        rates.blocked_until.retain(|_, stored| stored.deadline() > now);
+        let mut dirty = rates.blocked_until.len() != before;
+        let (result, changed) = f(&mut rates);
+        dirty |= changed;
+        if dirty && _guard.is_some() {
+            if let Ok(bytes) = serde_json::to_vec(&rates) {
+                let _ = plinth_runtime::settings::atomic_write_bytes(&path, &bytes);
+            }
         }
+        result
+    }
+
+    fn prune_expired_rates(&self) {
+        self.with_rates(|_| ((), false));
+    }
+
+    fn record_limit_key(&self, key: &str, l: LimitedUntil) {
+        let now = now_secs();
+        self.with_rates(|rates| {
+            rates.record_limit(key, l, now);
+            ((), true)
+        });
+        self.mark_fresh(key);
+    }
+
+    fn record_primary_reset_key(&self, key: &str, reset_at: u64) {
+        let now = now_secs();
+        self.with_rates(|rates| {
+            rates.record_primary_reset(key, reset_at, now);
+            ((), true)
+        });
+        self.mark_fresh(key);
+    }
+
+    /// Starts a manual refresh round (`Updater::clear_check_cache` on a forced check/update): the next
+    /// time a locally cooled official primary quota is met, `/rate_limit` may be asked once for that key.
+    pub fn begin_manual_refresh(&self) {
+        let mut st = self.refresh.lock().unwrap_or_else(|p| p.into_inner());
+        st.probed.clear();
+        st.fresh.clear();
+    }
+
+    fn can_probe(&self, key: &str) -> bool {
+        let st = self.refresh.lock().unwrap_or_else(|p| p.into_inner());
+        !st.probed.contains(key) && !st.fresh.contains(key)
+    }
+
+    fn mark_probed(&self, key: &str) {
+        self.refresh.lock().unwrap_or_else(|p| p.into_inner()).probed.insert(key.to_string());
+    }
+
+    fn mark_fresh(&self, key: &str) {
+        self.refresh.lock().unwrap_or_else(|p| p.into_inner()).fresh.insert(key.to_string());
     }
 
     fn rate_key_for(&self, base: &str, authenticated: bool) -> String {
@@ -336,8 +555,8 @@ impl GithubClient {
             (None, _) => vec![(anon_key, false)],
         };
         for (key, authenticated) in keys {
-            if let Some(until) = rates.blocked_until.get(&key).copied().filter(|t| *t > now) {
-                return Some(RateLimitNotice { reset_at: until, authenticated });
+            if let Some((until, kind)) = rates.active(&key, now) {
+                return Some(RateLimitNotice { reset_at: until, authenticated, kind });
             }
         }
         None
@@ -347,9 +566,81 @@ impl GithubClient {
     pub fn official_limit_note(&self) -> Option<String> {
         self.rate_limit_notice().map(|n| {
             let how = if n.authenticated { "with the token" } else { "anonymously" };
-            let extra = if n.authenticated { " Replace or remove the token in Settings -> Network, or wait for the reset." } else { " Add a GitHub token in Settings -> Network to raise the limit." };
-            format!("api.github.com is over its request limit {how}; it resets at {} (UTC).{extra}", iso_utc(n.reset_at))
+            let extra = wait_extra(n.authenticated, n.kind);
+            if n.kind == RateLimitKind::Secondary {
+                format!("api.github.com asked Plinth to wait {how} (secondary limit); retry after {} (UTC).{extra}", iso_utc(n.reset_at))
+            } else {
+                format!("api.github.com is over its request limit {how}; it resets at {} (UTC).{extra}", iso_utc(n.reset_at))
+            }
         })
+    }
+
+    /// One `GET <api>/rate_limit` request with one auth mode. The token is sent only to an origin it
+    /// is allowed to reach; it is never part of the reply struct or an error.
+    fn rate_limit_reply(&self, authenticated: bool) -> std::result::Result<RateLimitReply, String> {
+        let url = format!("{}/rate_limit", self.api);
+        let token = if authenticated && self.token.is_some() && self.token_allowed_for(&url) { self.token.clone() } else { None };
+        let http = self.http.clone();
+        run(async move {
+            let mut rq = http.get(&url).header("Accept", "application/vnd.github+json").header("X-GitHub-Api-Version", "2022-11-28");
+            if let Some(tok) = &token {
+                rq = rq.bearer_auth(tok);
+            }
+            let resp = rq.send().await.map_err(|e| e.to_string())?;
+            let status = resp.status().as_u16();
+            let h = |n: &str| resp.headers().get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
+            let (remaining, reset, retry_after) = (h("x-ratelimit-remaining"), h("x-ratelimit-reset"), h("retry-after"));
+            let body = String::from_utf8(read_capped(resp, MAX_METADATA_BYTES).await?).map_err(|e| e.to_string())?;
+            Ok(RateLimitReply { status, remaining, reset, retry_after, body })
+        })
+    }
+
+    /// A forced/manual check met a remembered primary cooldown on the official API. Ask the free
+    /// `/rate_limit` endpoint for this exact token/anonymous key once per refresh round: only a 200
+    /// with more than 2 remaining on the primary core quota clears that key. A still-exhausted quota
+    /// renews the primary cooldown; anything the server answers as limited is stored with its own kind
+    /// and time; secondary limits (and legacy entries of unknown kind) are never probed away.
+    fn probe_primary_cooldown(&self, key: &str, authenticated: bool) -> ProbeOutcome {
+        self.mark_probed(key);
+        let url = format!("{}/rate_limit", self.api);
+        if authenticated && !(self.token.is_some() && self.token_allowed_for(&url)) {
+            return ProbeOutcome::Continue;
+        }
+        let Ok(reply) = self.rate_limit_reply(authenticated) else { return ProbeOutcome::Continue };
+        if reply.status == 401 && authenticated {
+            self.token_rejected.store(true, Ordering::SeqCst);
+            return ProbeOutcome::TokenRejected(format!("{} rejected the GitHub token (HTTP 401: it is invalid or expired); trying anonymously.", short(&self.api)));
+        }
+        if authenticated && reply.status == 200 {
+            self.token_rejected.store(false, Ordering::SeqCst);
+        }
+        if reply.status == 200 {
+            let Some((_limit, remaining, reset_at)) = parse_rate_window(&reply.body) else { return ProbeOutcome::Continue };
+            let now = now_secs();
+            self.with_rates(|rates| {
+                rates.reconcile_available(key, remaining, reset_at, now);
+                ((), true)
+            });
+            return ProbeOutcome::Continue;
+        }
+        if is_rate_limited(reply.status, reply.remaining.as_deref(), reply.retry_after.as_deref(), &reply.body) {
+            let l = limit_until(reply.remaining.as_deref(), reply.reset.as_deref(), reply.retry_after.as_deref(), now_secs());
+            self.record_limit_key(key, l);
+        }
+        ProbeOutcome::Continue
+    }
+
+    /// Reconcile the remembered cooldown for one auth mode with a 200 `GET /rate_limit` answer.
+    /// Only a primary cooldown may be cleared when the primary quota is healthy again; a secondary
+    /// limit and a legacy entry whose kind is unknown are kept, because the core quota does not
+    /// reveal whether those are over. An explicit Retry-After wait is preserved until it expires.
+    fn reconcile_rate_available(&self, authenticated: bool, remaining: u64, reset_at: u64) {
+        let key = self.rate_key_for(&self.api, authenticated);
+        let now = now_secs();
+        self.with_rates(|rates| {
+            rates.reconcile_available(&key, remaining, reset_at, now);
+            ((), true)
+        });
     }
 
     /// GET `<official api>/<path>` (path starts with `/`). `force` skips the 24-hour rule but still
@@ -363,7 +654,7 @@ impl GithubClient {
                 return Ok(Fetched { body: c.body.clone(), origin: FetchOrigin::Cache, via: c.via.clone(), age_secs: age, note: None });
             }
         }
-        let mut rates = self.read_rates();
+        self.prune_expired_rates();
         let mut notes: Vec<String> = Vec::new();
         let mut not_found = 0usize;
         let mut asked = 0usize;
@@ -378,9 +669,18 @@ impl GithubClient {
             let modes: &[bool] = if send_token { &[true, false] } else { &[false] };
             for &authenticated in modes {
                 let key = self.rate_key_for(base, authenticated);
-                if rates.blocked_until.get(&key).is_some_and(|t| *t > now_secs()) {
-                    let until = rates.blocked_until.get(&key).copied().unwrap_or(0);
-                    notes.push(format!("{} is over its request limit ({}); it resets at {} (UTC) and was skipped.", short(base), if authenticated { "with the token" } else { "anonymously" }, iso_utc(until)));
+                let mut blocked = self.read_rates().active(&key, now_secs());
+                if let Some((_, RateLimitKind::Primary)) = blocked {
+                    if force && base == &self.api && self.can_probe(&key) {
+                        if let ProbeOutcome::TokenRejected(note) = self.probe_primary_cooldown(&key, authenticated) {
+                            notes.push(note);
+                            continue;
+                        }
+                        blocked = self.read_rates().active(&key, now_secs());
+                    }
+                }
+                if let Some((until, kind)) = blocked {
+                    notes.push(blocked_sentence(base, authenticated, until, kind));
                     continue;
                 }
                 asked += 1;
@@ -418,16 +718,10 @@ impl GithubClient {
                 if authenticated && (status == 200 || status == 304) {
                     self.token_rejected.store(false, Ordering::SeqCst);
                 }
-                let limited = status == 429
-                    || (status == 403 && (remaining.as_deref() == Some("0") || retry_after.is_some() || body.to_ascii_lowercase().contains("rate limit")));
-                if limited {
-                    let until = reset
-                        .and_then(|r| r.parse::<u64>().ok())
-                        .or_else(|| retry_after.and_then(|r| r.parse::<u64>().ok()).map(|s| now_secs() + s))
-                        .unwrap_or(now_secs() + 3600);
-                    rates.blocked_until.insert(key.clone(), until);
-                    self.write_rates(&rates);
-                    notes.push(limit_sentence(base, authenticated, until));
+                if is_rate_limited(status, remaining.as_deref(), retry_after.as_deref(), &body) {
+                    let l = limit_until(remaining.as_deref(), reset.as_deref(), retry_after.as_deref(), now_secs());
+                    self.record_limit_key(&key, l);
+                    notes.push(limit_sentence(base, authenticated, l.until, l.kind));
                     continue;
                 }
                 match status {
@@ -435,8 +729,7 @@ impl GithubClient {
                         // Running low: remember to leave this source alone until the limit resets.
                         if let (Some(rem), Some(res)) = (remaining.as_deref().and_then(|r| r.parse::<u32>().ok()), reset.as_deref().and_then(|r| r.parse::<u64>().ok())) {
                             if rem <= 2 && base == &self.api {
-                                rates.blocked_until.insert(key.clone(), res);
-                                self.write_rates(&rates);
+                                self.record_primary_reset_key(&key, res);
                             }
                         }
                         self.write_cache(&CacheEntry { path: path.to_string(), etag: new_etag, via: base.clone(), fetched_at: now_secs(), body: body.clone() });
@@ -514,7 +807,7 @@ impl GithubClient {
         let modes: &[bool] = if send_token { &[true, false] } else { &[false] };
         for &authenticated in modes {
             let key = self.rate_key_for(&self.api, authenticated);
-            if self.read_rates().blocked_until.get(&key).is_some_and(|t| *t > now_secs()) {
+            if self.read_rates().active(&key, now_secs()).is_some() {
                 continue;
             }
             let (http, url2) = (self.http.clone(), url.clone());
@@ -542,16 +835,9 @@ impl GithubClient {
             if status == 200 {
                 return Some(body);
             }
-            let limited = status == 429
-                || (status == 403 && (remaining.as_deref() == Some("0") || retry_after.is_some() || body.to_ascii_lowercase().contains("rate limit")));
-            if limited {
-                let until = reset
-                    .and_then(|r| r.parse::<u64>().ok())
-                    .or_else(|| retry_after.and_then(|r| r.parse::<u64>().ok()).map(|s| now_secs() + s))
-                    .unwrap_or(now_secs() + 3600);
-                let mut rates = self.read_rates();
-                rates.blocked_until.insert(key, until);
-                self.write_rates(&rates);
+            if is_rate_limited(status, remaining.as_deref(), retry_after.as_deref(), &body) {
+                let l = limit_until(remaining.as_deref(), reset.as_deref(), retry_after.as_deref(), now_secs());
+                self.record_limit_key(&key, l);
                 continue;
             }
             return None;
@@ -569,22 +855,8 @@ impl GithubClient {
         let mut token_invalid = false;
         let mut anonymous_fallback = false;
         for &authenticated in modes {
-            let (http, url2) = (self.http.clone(), url.clone());
-            let token = if authenticated { self.token.clone() } else { None };
-            let reply = run(async move {
-                let mut rq = http.get(&url2).header("Accept", "application/vnd.github+json").header("X-GitHub-Api-Version", "2022-11-28");
-                if let Some(tok) = &token {
-                    rq = rq.bearer_auth(tok);
-                }
-                let resp = rq.send().await.map_err(|e| e.to_string())?;
-                let status = resp.status().as_u16();
-                let h = |n: &str| resp.headers().get(n).and_then(|v| v.to_str().ok()).map(str::to_string);
-                let (remaining, reset, retry_after) = (h("x-ratelimit-remaining"), h("x-ratelimit-reset"), h("retry-after"));
-                let body = String::from_utf8(read_capped(resp, MAX_METADATA_BYTES).await?).map_err(|e| e.to_string())?;
-                Ok::<_, String>((status, remaining, reset, retry_after, body))
-            });
-            let (status, remaining, reset, retry_after, body) = match reply {
-                Ok(r) => r,
+            let (status, remaining, reset, retry_after, body) = match self.rate_limit_reply(authenticated) {
+                Ok(r) => (r.status, r.remaining, r.reset, r.retry_after, r.body),
                 Err(reason) => return Err(Error::Download { url: format!("{}/rate_limit", self.api), reason }),
             };
             if status == 401 && authenticated {
@@ -601,22 +873,29 @@ impl GithubClient {
                     url: format!("{}/rate_limit", self.api),
                     reason: "GitHub's rate limit answer could not be read".into(),
                 })?;
+                // Keep the remembered state in step with what the server just reported: prune expired rows,
+                // clear a stale primary cooldown, never infer that a secondary cooldown is over.
+                self.reconcile_rate_available(authenticated, remaining, reset_at);
                 return Ok(RateLimitInfo { status, token_invalid, anonymous_fallback, limit: Some(limit), remaining: Some(remaining), reset_at: Some(reset_at) });
             }
-            let limited = status == 429 || (status == 403 && (remaining.as_deref() == Some("0") || retry_after.is_some() || body.to_ascii_lowercase().contains("rate limit")));
-            if limited {
-                let reset_at = reset
-                    .and_then(|r| r.parse::<u64>().ok())
-                    .or_else(|| retry_after.and_then(|r| r.parse::<u64>().ok()).map(|s| now_secs() + s));
-                let remaining = remaining.and_then(|r| r.parse::<u64>().ok()).or(Some(0));
+            if is_rate_limited(status, remaining.as_deref(), retry_after.as_deref(), &body) {
                 let parsed = parse_rate_window(&body);
+                let mut l = limit_until(remaining.as_deref(), reset.as_deref(), retry_after.as_deref(), now_secs());
+                if reset.is_none() && retry_after.is_none() {
+                    if let Some((_, _, s)) = parsed {
+                        l.until = s;
+                    }
+                }
+                let remaining_at = remaining.as_deref().and_then(|r| r.parse::<u64>().ok()).or(Some(0));
+                let key = self.rate_key_for(&self.api, authenticated);
+                self.record_limit_key(&key, l);
                 return Ok(RateLimitInfo {
                     status,
                     token_invalid,
                     anonymous_fallback,
                     limit: parsed.map(|(l, _, _)| l),
-                    remaining,
-                    reset_at: reset_at.or_else(|| parsed.map(|(_, _, s)| s)),
+                    remaining: remaining_at,
+                    reset_at: Some(l.until),
                 });
             }
             return Err(Error::Download { url: format!("{}/rate_limit", self.api), reason: format!("GitHub answered HTTP {status}") });
@@ -735,15 +1014,100 @@ fn iso_utc(secs: u64) -> String {
     crate::library::utc_iso(UNIX_EPOCH + Duration::from_secs(secs))
 }
 
-fn limit_sentence(base: &str, authenticated: bool, until: u64) -> String {
+/// The headers of one `/rate_limit` answer (no token value).
+struct RateLimitReply {
+    status: u16,
+    remaining: Option<String>,
+    reset: Option<String>,
+    retry_after: Option<String>,
+    body: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LimitedUntil {
+    until: u64,
+    kind: RateLimitKind,
+    /// The server's explicit `Retry-After` deadline, kept separately so it is never shortened by a
+    /// later primary quota reset or a `/rate_limit` probe showing primary quota is back.
+    retry_at: Option<u64>,
+}
+
+enum ProbeOutcome {
+    Continue,
+    TokenRejected(String),
+}
+
+/// The shared "is this answer a rate limit?" rule for `get_json`, `official_get` and `/rate_limit`.
+fn is_rate_limited(status: u16, remaining: Option<&str>, retry_after: Option<&str>, body: &str) -> bool {
+    status == 429
+        || (status == 403 && (remaining == Some("0") || retry_after.is_some() || body.to_ascii_lowercase().contains("rate limit")))
+}
+
+/// When a rate-limit answer says to wait, and which kind of limit it was. A secondary limit (primary
+/// quota not exhausted) keeps the server's explicit `Retry-After` even when the primary window reset
+/// is much later. A primary limit keeps its window reset (a longer explicit Retry-After still wins).
+fn limit_until(remaining: Option<&str>, reset: Option<&str>, retry_after: Option<&str>, now: u64) -> LimitedUntil {
+    let remaining = remaining.and_then(|v| v.trim().parse::<u64>().ok());
+    let reset_at = reset.and_then(|v| v.trim().parse::<u64>().ok()).filter(|t| *t > 0);
+    let retry_at = retry_after.and_then(|v| v.trim().parse::<u64>().ok()).map(|s| now.saturating_add(s));
+    match remaining {
+        Some(0) => {
+            let until = match (reset_at, retry_at) {
+                (Some(r), Some(t)) => r.max(t),
+                (Some(r), None) => r,
+                (None, Some(t)) => t,
+                (None, None) => now.saturating_add(3600),
+            };
+            LimitedUntil { until, kind: RateLimitKind::Primary, retry_at }
+        }
+        Some(_) => LimitedUntil {
+            until: retry_at.or(reset_at).unwrap_or_else(|| now.saturating_add(3600)),
+            kind: RateLimitKind::Secondary,
+            retry_at,
+        },
+        None => match (retry_at, reset_at) {
+            (Some(t), _) => LimitedUntil { until: t, kind: RateLimitKind::Secondary, retry_at: Some(t) },
+            (None, Some(r)) => LimitedUntil { until: r, kind: RateLimitKind::Primary, retry_at: None },
+            (None, None) => LimitedUntil { until: now.saturating_add(3600), kind: RateLimitKind::Secondary, retry_at: None },
+        },
+    }
+}
+
+fn wait_extra(authenticated: bool, kind: RateLimitKind) -> &'static str {
+    match (authenticated, kind == RateLimitKind::Secondary) {
+        (true, true) => " Wait, or replace the token in Settings -> Network.",
+        (true, false) => " Replace or remove the token in Settings -> Network, or wait for the reset.",
+        (false, true) => " Wait, or add a GitHub token in Settings -> Network to raise the primary limit.",
+        (false, false) => " Add a GitHub token in Settings -> Network to raise the limit.",
+    }
+}
+
+fn limit_sentence(base: &str, authenticated: bool, until: u64, kind: RateLimitKind) -> String {
     let minutes = until.saturating_sub(now_secs()) / 60 + 1;
     let how = if authenticated { "with the token" } else { "anonymously" };
-    let extra = if authenticated { " Replace or remove the token in Settings -> Network, or wait for the reset." } else { " Add a GitHub token in Settings -> Network to raise the limit." };
-    format!(
-        "{} is over its request limit {how}; the limit resets at {} (UTC), about {minutes} min from now.{extra}",
-        short(base),
-        iso_utc(until)
-    )
+    let extra = wait_extra(authenticated, kind);
+    if kind == RateLimitKind::Secondary {
+        format!(
+            "{} asked Plinth to wait {how} (secondary limit); retry after {} (UTC), about {minutes} min from now.{extra}",
+            short(base),
+            iso_utc(until)
+        )
+    } else {
+        format!(
+            "{} is over its request limit {how}; the limit resets at {} (UTC), about {minutes} min from now.{extra}",
+            short(base),
+            iso_utc(until)
+        )
+    }
+}
+
+fn blocked_sentence(base: &str, authenticated: bool, until: u64, kind: RateLimitKind) -> String {
+    let how = if authenticated { "with the token" } else { "anonymously" };
+    if kind == RateLimitKind::Secondary {
+        format!("{} asked Plinth to wait ({how}); retry after {} (UTC) and was skipped.", short(base), iso_utc(until))
+    } else {
+        format!("{} is over its request limit ({how}); it resets at {} (UTC) and was skipped.", short(base), iso_utc(until))
+    }
 }
 
 /// The core window of GitHub's `/rate_limit` answer: `resources.core`, falling back to `rate`.
@@ -1130,7 +1494,9 @@ mod tests {
         let stale = again.get_json("/repos/o/r/releases/latest", true).unwrap();
         assert_eq!(stale.origin, FetchOrigin::StaleCache);
         assert!(stale.note.as_deref().unwrap_or("").contains("request limit"), "{:?}", stale.note);
-        assert_eq!(seen.lock().unwrap().len(), hits, "the blocked anonymous quota was asked again");
+        let after = seen.lock().unwrap();
+        assert!(after[hits..].iter().all(|x| x.path == "/rate_limit"), "only the free probe may ask while the anonymous quota is blocked: {:?}", &after[hits..]);
+        drop(after);
 
         // The other direction: a limited token falls back to the anonymous quota, and only the token key is blocked.
         let t3 = tempfile::tempdir().unwrap();
@@ -1242,5 +1608,298 @@ mod tests {
         let err = c4.get_json("/repos/o/r/releases/latest", true).unwrap_err().to_string();
         assert!(err.contains("rejected the GitHub token") && err.contains("401") && err.contains("invalid or expired"), "{err}");
         assert!(!err.contains(FAKE_TOKEN));
+    }
+
+    fn limited_primary_reply(reset: u64) -> Reply {
+        Reply {
+            status: 403,
+            headers: vec![("x-ratelimit-remaining".into(), "0".into()), ("x-ratelimit-reset".into(), reset.to_string())],
+            body: br#"{"message":"API rate limit exceeded"}"#.to_vec(),
+        }
+    }
+
+    #[test]
+    fn manual_refresh_probes_only_the_matching_primary_key_and_never_clears_another_modes_cooldown() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let reset = now_secs() + 3600;
+        let recovered = Arc::new(AtomicBool::new(false));
+        let r2 = recovered.clone();
+        let (base, seen) = serve(move |req| {
+            if req.path == "/rate_limit" {
+                if req.auth.is_some() {
+                    rate_reply(58, reset)
+                } else {
+                    rate_reply(0, reset)
+                }
+            } else if !r2.load(Ordering::SeqCst) {
+                limited_primary_reply(reset)
+            } else if req.auth.is_some() {
+                release_reply()
+            } else {
+                limited_primary_reply(reset)
+            }
+        });
+        // Record a primary cooldown for both the token quota and the anonymous quota.
+        let first = test_client(&lib, &base, Some(FAKE_TOKEN), true);
+        assert!(first.get_json("/repos/o/r/releases/latest", true).is_err());
+        let rates: RateFile = serde_json::from_slice(&std::fs::read(first.rate_file()).unwrap()).unwrap();
+        let token_key = token_rate_key(&base, FAKE_TOKEN);
+        let anon_key = anonymous_rate_key(&base);
+        assert!(rates.blocked_until.contains_key(&token_key) && rates.blocked_until.contains_key(&anon_key));
+        let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(first.rate_file()).unwrap()).unwrap();
+        assert_eq!(raw["blocked_until"][&token_key]["kind"], "primary", "the new file records the kind: {raw}");
+
+        // Manual refresh: the token quota answers 58/60 on `/rate_limit`, so only that key may be cleared.
+        recovered.store(true, Ordering::SeqCst);
+        let c = test_client(&lib, &base, Some(FAKE_TOKEN), true);
+        c.begin_manual_refresh();
+        let f = c.get_json("/repos/o/r/releases/latest", true).unwrap();
+        assert_eq!(f.origin, FetchOrigin::Network);
+        let rates: RateFile = serde_json::from_slice(&std::fs::read(c.rate_file()).unwrap()).unwrap();
+        assert!(!rates.blocked_until.contains_key(&token_key), "the healthy token primary cooldown was cleared");
+        assert!(rates.blocked_until.contains_key(&anon_key), "the anonymous quota was not probed or cleared by the token answer");
+        let s = seen.lock().unwrap();
+        assert!(s.iter().any(|x| x.path == "/rate_limit" && x.auth.is_some()), "a token probe was asked: {s:?}");
+        assert!(!s.iter().any(|x| x.path == "/rate_limit" && x.auth.is_none()), "the anonymous key was not probed on the token path");
+        drop(s);
+
+        // Token rejected with 401 on the probe: its cooldown stays; the anonymous key may recover on its own mode.
+        let t2 = tempfile::tempdir().unwrap();
+        let lib2 = Library::new(t2.path().join("lib"));
+        let recovered2 = Arc::new(AtomicBool::new(false));
+        let r3 = recovered2.clone();
+        let (base2, seen2) = serve(move |req| {
+            if req.path == "/rate_limit" {
+                if req.auth.is_some() {
+                    Reply::json(401, r#"{"message":"Bad credentials"}"#)
+                } else {
+                    rate_reply(58, reset)
+                }
+            } else if !r3.load(Ordering::SeqCst) {
+                limited_primary_reply(reset)
+            } else if req.auth.is_none() {
+                release_reply()
+            } else {
+                Reply::json(401, r#"{"message":"Bad credentials"}"#)
+            }
+        });
+        let first2 = test_client(&lib2, &base2, Some(FAKE_TOKEN), true);
+        assert!(first2.get_json("/repos/o/r/releases/latest", true).is_err());
+        recovered2.store(true, Ordering::SeqCst);
+        let c2 = test_client(&lib2, &base2, Some(FAKE_TOKEN), true);
+        c2.begin_manual_refresh();
+        let f2 = c2.get_json("/repos/o/r/releases/latest", true).unwrap();
+        assert_eq!(f2.origin, FetchOrigin::Network);
+        assert!(f2.note.as_deref().unwrap_or("").contains("rejected the GitHub token"), "{:?}", f2.note);
+        let rates2: RateFile = serde_json::from_slice(&std::fs::read(c2.rate_file()).unwrap()).unwrap();
+        assert!(rates2.blocked_until.contains_key(&token_rate_key(&base2, FAKE_TOKEN)), "a 401 token probe must not clear the token cooldown");
+        assert!(!rates2.blocked_until.contains_key(&anonymous_rate_key(&base2)), "the anonymous mode recovered from its own 200");
+        let s2 = seen2.lock().unwrap();
+        assert!(s2.iter().any(|x| x.path == "/rate_limit" && x.auth.is_some()));
+        assert!(s2.iter().any(|x| x.path == "/rate_limit" && x.auth.is_none()));
+        drop(s2);
+    }
+
+    #[test]
+    fn rate_limit_200_clears_a_stale_primary_cooldown_but_never_a_secondary_or_unknown_one() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let reset = now_secs() + 3600;
+        let (base, _) = serve(move |_| rate_reply(58, reset));
+        let token_key = token_rate_key(&base, FAKE_TOKEN);
+        let anon_key = anonymous_rate_key(&base);
+        let expired_key = format!("{base}|token:deadbeefdeadbeef");
+        std::fs::create_dir_all(lib.root().join("cache/updates")).unwrap();
+        let path = lib.root().join("cache/updates/rate-limits.json");
+        std::fs::write(
+            &path,
+            serde_json::json!({"blocked_until": {
+                token_key.clone(): {"until": reset, "kind": "primary"},
+                anon_key.clone(): {"until": reset, "kind": "secondary"},
+                expired_key.clone(): now_secs() - 10,
+            }})
+            .to_string(),
+        )
+        .unwrap();
+        let c = test_client(&lib, &base, Some(FAKE_TOKEN), true);
+        let r = c.rate_limit().unwrap();
+        assert_eq!((r.status, r.remaining), (200, Some(58)));
+        let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(raw["blocked_until"].get(&token_key).is_none(), "stale primary cooldown cleared on a 200: {raw}");
+        assert_eq!(raw["blocked_until"][&anon_key]["kind"], "secondary", "secondary cooldown kept: {raw}");
+        assert!(raw["blocked_until"].get(&expired_key).is_none(), "expired entry pruned: {raw}");
+
+        // An anonymous 200 does not clear a remembered secondary limit either: remaining > 2 is the primary quota only.
+        let anon = test_client(&lib, &base, None, false);
+        let r2 = anon.rate_limit().unwrap();
+        assert_eq!(r2.remaining, Some(58));
+        let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(raw["blocked_until"][&anon_key]["kind"], "secondary", "secondary cooldown still kept: {raw}");
+    }
+
+    #[test]
+    fn a_legacy_cooldown_of_unknown_kind_is_never_probed_away_by_a_manual_refresh() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let (base, seen) = serve(|_| release_reply());
+        let key = anonymous_rate_key(&base);
+        let until = now_secs() + 3600;
+        std::fs::create_dir_all(lib.root().join("cache/updates")).unwrap();
+        let path = lib.root().join("cache/updates/rate-limits.json");
+        std::fs::write(&path, serde_json::json!({"blocked_until": {key.clone(): until}}).to_string()).unwrap();
+        let c = test_client(&lib, &base, None, false);
+        assert_eq!(c.rate_limit_notice().unwrap().kind, RateLimitKind::Unknown);
+        c.begin_manual_refresh();
+        assert!(c.get_json("/repos/o/r/releases/latest", true).is_err());
+        let asked = seen.lock().unwrap().len();
+        assert_eq!(asked, 0, "an unknown legacy cooldown is not probed or requested: {:?}", seen.lock().unwrap());
+        let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(raw["blocked_until"].get(&key).and_then(|v| v.as_u64()), Some(until), "legacy cooldown kept until it expires: {raw}");
+    }
+
+    #[test]
+    fn explicit_retry_deadline_is_preserved_when_the_primary_quota_recovers() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let short_reset = now_secs() + 300;
+        let allow_release = Arc::new(AtomicBool::new(false));
+        let r2 = allow_release.clone();
+        let (base, seen) = serve(move |req| {
+            if req.path == "/rate_limit" {
+                rate_reply(58, short_reset)
+            } else if r2.load(Ordering::SeqCst) {
+                release_reply()
+            } else {
+                Reply {
+                    status: 403,
+                    headers: vec![
+                        ("x-ratelimit-remaining".into(), "0".into()),
+                        ("x-ratelimit-reset".into(), short_reset.to_string()),
+                        ("retry-after".into(), "1800".into()),
+                    ],
+                    body: br#"{"message":"API rate limit exceeded"}"#.to_vec(),
+                }
+            }
+        });
+        // A primary limit answer with a 5-minute reset but an explicit 30-minute Retry-After.
+        let c = test_client(&lib, &base, None, false);
+        let before_record = now_secs();
+        assert!(c.get_json("/repos/o/r/releases/latest", true).is_err());
+        let key = anonymous_rate_key(&base);
+        let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(c.rate_file()).unwrap()).unwrap();
+        let retry_until = raw["blocked_until"][&key]["retry_until"].as_u64().expect("explicit Retry-After is stored separately");
+        assert!(retry_until >= before_record + 1790 && retry_until <= before_record + 1810, "{raw}");
+        let notice = c.rate_limit_notice().unwrap();
+        assert!(notice.reset_at >= retry_until, "the 30-minute explicit wait was not shortened by the 5-minute reset: {notice:?}");
+
+        // A manual refresh probe now sees a healthy primary quota, but the explicit wait is still active:
+        // it must neither clear the cooldown nor request the release metadata.
+        allow_release.store(true, Ordering::SeqCst);
+        let before = seen.lock().unwrap().len();
+        let c2 = test_client(&lib, &base, None, false);
+        c2.begin_manual_refresh();
+        assert!(c2.get_json("/repos/o/r/releases/latest", true).is_err());
+        let paths: Vec<String> = seen.lock().unwrap()[before..].iter().map(|x| x.path.clone()).collect();
+        assert!(paths.iter().any(|p| p == "/rate_limit"), "manual refresh probed: {paths:?}");
+        assert!(!paths.iter().any(|p| p.contains("/repos/")), "the explicit Retry-After wait was respected: {paths:?}");
+        let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(c2.rate_file()).unwrap()).unwrap();
+        assert!(raw["blocked_until"][&key]["until"].as_u64().unwrap() >= retry_until, "{raw}");
+        assert_eq!(raw["blocked_until"][&key]["retry_until"].as_u64(), Some(retry_until), "{raw}");
+        let notice = c2.rate_limit_notice().expect("explicit wait still remembered");
+        assert!(notice.reset_at >= retry_until && notice.kind == RateLimitKind::Secondary, "{notice:?}");
+
+        // The same holds when the user tests the token and `/rate_limit` returns 58 remaining for a
+        // primary entry carrying a longer explicit Retry-After: it must not be shortened or cleared.
+        let t2 = tempfile::tempdir().unwrap();
+        let lib2 = Library::new(t2.path().join("lib"));
+        let key2 = anonymous_rate_key(&base);
+        std::fs::create_dir_all(lib2.root().join("cache/updates")).unwrap();
+        let path2 = lib2.root().join("cache/updates/rate-limits.json");
+        std::fs::write(
+            &path2,
+            serde_json::json!({"blocked_until": {key2.clone(): {"until": retry_until, "kind": "primary", "retry_until": retry_until}}}).to_string(),
+        )
+        .unwrap();
+        let c3 = test_client(&lib2, &base, None, false);
+        let r = c3.rate_limit().unwrap();
+        assert_eq!(r.remaining, Some(58));
+        let notice = c3.rate_limit_notice().expect("explicit wait still remembered");
+        assert!(notice.reset_at >= retry_until && notice.kind == RateLimitKind::Secondary, "reconcile on 200 must not shorten the explicit wait: {notice:?}");
+        let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&path2).unwrap()).unwrap();
+        assert!(raw["blocked_until"][&key2]["until"].as_u64().unwrap() >= retry_until, "{raw}");
+        assert_eq!(raw["blocked_until"][&key2]["retry_until"].as_u64(), Some(retry_until), "{raw}");
+    }
+
+    #[test]
+    fn concurrent_rate_file_updates_are_serialized_and_prune_does_not_erase_new_cooldowns() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let expired = anonymous_rate_key("http://expired.example");
+        let dir = lib.root().join("cache/updates");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rate-limits.json");
+        std::fs::write(
+            &path,
+            serde_json::json!({"blocked_until": {expired.clone(): now_secs() - 10}}).to_string(),
+        )
+        .unwrap();
+        let a = GithubClient::new(&lib, &[], None).unwrap().with_token(None);
+        let b = GithubClient::new(&lib, &[], None).unwrap().with_token(None);
+        let deadline = now_secs() + 3600;
+        std::thread::scope(|scope| {
+            let a2 = a.clone();
+            scope.spawn(move || {
+                for i in 0..20 {
+                    let now = now_secs();
+                    a2.with_rates(|rates| {
+                        rates.record_limit(
+                            &format!("http://a.example|token:a{i}"),
+                            LimitedUntil { until: deadline, kind: RateLimitKind::Primary, retry_at: Some(deadline) },
+                            now,
+                        );
+                        ((), true)
+                    });
+                    a2.prune_expired_rates();
+                }
+            });
+            let b2 = b.clone();
+            scope.spawn(move || {
+                for i in 0..20 {
+                    let now = now_secs();
+                    b2.with_rates(|rates| {
+                        rates.record_limit(
+                            &format!("http://b.example|token:b{i}"),
+                            LimitedUntil { until: deadline + 60, kind: RateLimitKind::Secondary, retry_at: Some(deadline + 60) },
+                            now,
+                        );
+                        ((), true)
+                    });
+                }
+            });
+        });
+        let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let map = raw["blocked_until"].as_object().unwrap();
+        assert!(!map.contains_key(&expired), "expired row pruned");
+        for i in 0..20 {
+            assert!(map.contains_key(&format!("http://a.example|token:a{i}")), "a{i} survived: {raw}");
+            assert!(map.contains_key(&format!("http://b.example|token:b{i}")), "b{i} survived: {raw}");
+        }
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "no fixed or leftover temp files: {leftovers:?}");
+    }
+
+    #[test]
+    fn retry_after_wins_over_the_primary_reset_for_a_secondary_limit() {
+        let now = 1_000;
+        assert_eq!(limit_until(Some("58"), Some("9999999"), Some("60"), now), LimitedUntil { until: 1_060, kind: RateLimitKind::Secondary, retry_at: Some(1_060) });
+        assert_eq!(limit_until(Some("0"), Some("5000"), Some("60"), now), LimitedUntil { until: 5_000, kind: RateLimitKind::Primary, retry_at: Some(1_060) });
+        assert_eq!(limit_until(Some("0"), Some("5000"), Some("6000"), now), LimitedUntil { until: 7_000, kind: RateLimitKind::Primary, retry_at: Some(7_000) });
+        assert_eq!(limit_until(None, Some("5000"), Some("60"), now), LimitedUntil { until: 1_060, kind: RateLimitKind::Secondary, retry_at: Some(1_060) });
     }
 }

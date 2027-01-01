@@ -24,8 +24,10 @@ function seed(cfg) {
     { id: 'Q6_K', file: 'MiniCPM-o-5_5-FIT-Q6_K.gguf', bytes: 28355000000, exact: false, default: false, low_memory: false, fits: true, min_vram_gb: 12, recommended_vram_gb: 24, vram_hint: 'below_minimum', small_card_ram_gb: null, ram_hint_ok: null },
   ];
   function makeStatus(mode) {
-    const installed = mode !== 'missing' && mode !== 'no-engine';
-    const modelInstalled = mode === 'ready' || mode === 'downloading';
+    const engineMissing = mode === 'no-engine' || mode.startsWith('setup-');
+    const installed = !engineMissing;
+    const modelInstalled = mode === 'ready' || mode === 'downloading' || mode === 'pi-error';
+    const piInstalled = !engineMissing && mode !== 'pi-error';
     const engineKind = window.__mockLive.engineKind || 'hybrid';
     const hybrid = engineKind === 'hybrid';
     const component = installed
@@ -34,6 +36,32 @@ function seed(cfg) {
     const model = modelInstalled
       ? { installed: true, source: 'library', dir: 'F:\\Plinth\\models\\SC117\\MiniCPM-o-5_5-FIT-GGUF\\main', file: 'MiniCPM-o-5_5-FIT-Q4_K_S.gguf', model_file: 'F:\\Plinth\\models\\SC117\\MiniCPM-o-5_5-FIT-GGUF\\main\\MiniCPM-o-5_5-FIT-Q4_K_S.gguf', kind: 'fit', missing: [] }
       : { installed: false, source: 'none', dir: null, file: null, model_file: null, kind: null, missing: ['MiniCPM-o-5_5-FIT-Q4_K_S.gguf', 'FIT-Q4-Min.gguf', 'MiniCPM-o-5_5-Q4_K_M.gguf'] };
+    const setupTier = window.__mockLive.tier || 'Q4_K_S';
+    const setupTask = mode === 'setup-running'
+      ? { task_id: 'live-setup-mock', state: 'running', tier: setupTier, step: 'engine', step_index: 2, step_total: 5, steps: ['prepare', 'engine', 'model', 'pi', 'configure'], pct: 0.42, step_pct: 0.6, bytes_done: 330000000, bytes_total: 784531297, rate_bps: 48200000, error: null, pi_failed: false, pi_error: null, updated_ms: now }
+      : mode === 'setup-failed'
+        ? { task_id: 'live-setup-mock', state: 'failed', step: 'engine', step_index: 2, step_total: 5, pct: 0.1, updated_ms: now, error: { code: 'live_setup_engine_failed', params: {}, detail: 'connection reset by peer' } }
+        : mode === 'setup-nospace'
+          ? { task_id: 'live-setup-mock', state: 'failed', step: 'prepare', step_index: 1, step_total: 1, pct: 0, updated_ms: now, error: { code: 'live_setup_no_space', params: { needed: '20.6 GB', free: '12.0 GB' } } }
+          : mode === 'setup-cancelled'
+            ? { task_id: 'live-setup-mock', state: 'cancelled', tier: 'Q3_K_M', step: 'model', step_index: 3, step_total: 5, pct: 0.4, updated_ms: now }
+            : mode === 'pi-error'
+              ? { task_id: 'live-setup-mock', state: 'done', step: 'configure', step_index: 5, step_total: 5, pct: 1, updated_ms: now, pi_failed: true, pi_error: { code: 'live_setup_pi_failed', params: {} } }
+              : null;
+    const engineNeeded = !installed;
+    const modelNeeded = !modelInstalled;
+    const piNeeded = !piInstalled;
+    const piError = mode === 'pi-error' ? { code: 'live_setup_pi_failed', params: {} } : null;
+    const setup = {
+      needed: engineNeeded || modelNeeded || piNeeded,
+      ready: installed && modelInstalled,
+      engine: { needed: engineNeeded, installed, supported: true, reason: null, bytes: engineNeeded ? 784531297 : 0 },
+      model: { needed: modelNeeded, installed: modelInstalled, bytes: modelNeeded ? 18391250208 : 0, exact: true, approx: false, tier: 'Q4_K_S', main_present: false },
+      pi: { needed: piNeeded, installed: piInstalled, supported: true, reused: piInstalled ? 'component' : null, bytes: piNeeded ? 62104500 : 0, error: piError },
+      voice: { needed: false, id: 'default', bytes: 0 },
+      total_bytes: (engineNeeded ? 784531297 : 0) + (modelNeeded ? 18391250208 : 0) + (piNeeded ? 62104500 : 0),
+      task: setupTask,
+    };
     const downloading = mode === 'model-download'
       ? [{ repo: 'SC117/MiniCPM-o-5_5-FIT-GGUF', task_id: 'live-model-fit', status: 'running', bytes_done: 7724325000, bytes_total: 18391250208, rate_bps: 48200000, updated_ms: now }]
       : mode === 'model-download-error'
@@ -43,6 +71,20 @@ function seed(cfg) {
       engine: { component, kind: installed ? engineKind : 'llama_cpp', running: !!window.__mockLive.engineRunning, port: 0, pid: 0, poly_pid: null, poly_port: null, params: null, model: '' },
       model,
       model_tiers: tiers,
+      voices: {
+        selected: window.__mockLive.voice || 'default', default: 'default', repo: 'SC117/Plinth-Live-Voices',
+        items: [
+          { id: 'default', builtin: true, installed: true, bytes: 0 },
+          { id: 'qingling', builtin: false, installed: false, bytes: 230032140 },
+          { id: 'xiyin', builtin: false, installed: false, bytes: 302549260 },
+          { id: 'lively_girl', builtin: false, installed: false, bytes: 232821260 },
+          { id: 'warm_female', builtin: false, installed: false, bytes: 243977740 },
+          { id: 'cool_female', builtin: false, installed: false, bytes: 280236300 },
+          { id: 'calm_male', builtin: false, installed: false, bytes: 202140940 },
+          { id: 'bright_male', builtin: false, installed: false, bytes: 193773580 },
+          { id: 'neutral', builtin: false, installed: false, bytes: 266290700 },
+        ],
+      },
       session: window.__mockLive.session || null,
       defaults: {
         mode: installed ? (hybrid ? 'hybrid' : 'full_gpu') : 'full_gpu', full_gpu: true, n_cpu_moe: 26, no_mmap: false, ngl: 99, threads: 8,
@@ -53,6 +95,7 @@ function seed(cfg) {
       },
       confirm_generation: 0,
       downloads: downloading,
+      setup,
       privacy: { loopback_only: true, audio_saved: false, frames_saved: false, logs_media: false },
     };
   }
@@ -93,6 +136,10 @@ function seed(cfg) {
     engineKind: cfg.engineKind || 'hybrid',
     nextFolder: 'F:\\Plinth\\hybrid-engine',
     lastStartReq: null,
+    tier: '',
+    lastSetupReq: null,
+    lastCancel: null,
+    folders: [],
     engineRunning: false,
     session: null,
     running: null,
@@ -170,7 +217,25 @@ function seed(cfg) {
       if (req?.engine_dir) window.__mockLive.engineKind = /hybrid|strata/i.test(req.engine_dir) ? 'hybrid' : 'llama_cpp';
       return makeStatus(window.__mockLive.mode);
     },
-    download_cancel: () => ({ ok: true }),
+    live_setup_start: (req) => {
+      window.__mockLive.lastSetupReq = req;
+      window.__mockLive.tier = req?.tier || window.__mockLive.tier || 'Q4_K_S';
+      window.__mockLive.mode = 'setup-running';
+      const id = 'live-setup-mock';
+      const tier = window.__mockLive.tier;
+      setTimeout(() => emit('task://progress', { task_id: id, kind: 'live_setup', tier, state: 'running', step: 'engine', step_index: 2, step_total: 5, pct: 0.42, step_pct: 0.6, bytes_done: 330000000, bytes_total: 784531297, rate_bps: 48200000, error: null, pi_failed: false, pi_error: null, ts_ms: Date.now() }), 20);
+      return { status: 'started', task_id: id, setup: { task_id: id, tier, state: 'running', step: 'prepare', step_index: 1, step_total: 1, pct: 0, updated_ms: Date.now() } };
+    },
+    live_setup_status: () => null,
+    download_cancel: (req) => {
+      window.__mockLive.lastCancel = req.task_id;
+      if (window.__mockLive.mode === 'setup-running') window.__mockLive.mode = 'setup-cancelled';
+      emit('task://progress', { task_id: req.task_id, kind: 'live_setup', tier: window.__mockLive.tier || 'Q4_K_S', state: 'cancelled', step: 'model', step_index: 3, step_total: 5, pct: 0.4, step_pct: 0.2, bytes_done: 0, bytes_total: 0, rate_bps: 0, error: null, pi_failed: false, pi_error: null, ts_ms: Date.now() });
+      return { ok: true };
+    },
+    library_root_add: (req) => { window.__mockLive.folders.push(['add', req.path]); return { library_roots: [req.path] }; },
+    library_root_activate: (req) => { window.__mockLive.folders.push(['activate', req.path, req.mode]); return { settings: { library_root: req.path }, move: null }; },
+
     pick_folder: () => window.__mockLive.nextFolder || 'F:\\Plinth\\live-engine',
     asr_status: () => ({ ready: true, languages: ['zh', 'en'], packs: ['mock'], total_bytes: 128000000 }),
     asr_dictation_start: (req) => {
@@ -319,14 +384,15 @@ for (const { lang, theme } of L) {
   for (const [sizeName, size] of [['wide', [1280, 900]], ['narrow', [720, 900]], ['short', [1280, 400]]]) {
     const u = await open(lang, theme, size, { status: 'ready' });
     if (sizeName === 'wide') {
-      // the rail badge and the requirements line must be visible at rest
+      // the rail badge is visible at rest; static hardware requirements are not text on the page
       const facts = await u.page.evaluate(() => ({
         badge: document.querySelector('.rail-item[data-nav="live"] .rail-beta')?.textContent?.trim() || '',
         req: document.querySelector('.live-req-line')?.textContent?.trim() || '',
         title: document.querySelector('.live-title')?.innerText || '',
       }));
       assert.ok(facts.badge, 'Live rail entry has a beta badge');
-      assert.ok(/Windows x64.*NVIDIA RTX 40\/50.*(VRAM|显存).*(RAM|内存)/.test(facts.req), 'requirements line names OS, GPU, VRAM and RAM');
+      assert.equal(facts.req, '', 'no requirements line on the Live page');
+      assert.doesNotMatch(facts.title, /Windows x64|NVIDIA|Vulkan|VRAM|显存|内存/, 'no static hardware requirements under the title');
       console.log('idle facts', lang, JSON.stringify(facts));
     }
     await shot(u, `01-idle-${sizeName}-${lang}-${theme}`);
@@ -341,6 +407,7 @@ for (const { lang, theme } of L) {
   await shot(u, '02-missing-en-light');
   await u.page.click('[data-action="live-open-settings"]');
   await u.page.waitForTimeout(250);
+  assert.equal(await u.page.locator('#live-tier-hint').count(), 0, 'model row has no static VRAM/RAM hints');
   await shot(u, '03-settings-en-light');
   await u.page.click('[data-action="live-advanced"]');
   await u.page.waitForTimeout(200);
@@ -730,6 +797,125 @@ for (const mode of ['empty', 'error']) {
   assert(await u.page.locator('[data-confirm-id="confirm-info"] .live-info-card').isVisible(), 'an open explanation survives an unchanged refresh');
   assert.equal(await u.page.locator('[data-confirm-id="confirm-info"] .live-info-card').getAttribute('id'), before, 'the explanation id is stable');
   await shot(u, '51-info-open-after-refresh-en-light');
+  u.done();
+  await u.browser.close();
+}
+
+
+/* ---------- 10. one-click setup: missing, running, cancelled, failed, disk short, Pi retry ---------- */
+for (const { lang, theme } of L) {
+  const u = await open(lang, theme, [1280, 900], { status: 'setup-missing', history: 'empty' });
+  await shot(u, `52-setup-missing-${lang}-${theme}`);
+  const primary = u.page.locator('[data-action="live-setup-start"]');
+  assert.equal(await primary.count(), 1, 'one primary setup button');
+  const line = await u.page.locator('.live-setup-line').innerText();
+  assert.match(line, lang === 'zh-CN' ? /引擎 0\.8 GB/ : /Engine 0\.8 GB/);
+  assert.match(line, lang === 'zh-CN' ? /模型 18\.4 GB/ : /Model 18\.4 GB/);
+  assert.match(line, /Pi 62 MB/);
+  assert.equal(await u.page.locator('.live-setup-chip').count(), 1, 'one small change chip');
+  assert.equal(await u.page.locator('#live-start-btn').isVisible(), false, 'the start button stays out of the way until ready');
+  assert.equal(await u.page.locator('.live-orb').isVisible(), true, 'the orb stays in the centred stage');
+  assert.equal(await u.page.locator('#live-orb-module').getAttribute('data-state'), 'idle', 'missing setup keeps the orb in its idle state');
+  assert.equal(await u.page.locator('#live-orb-module').getAttribute('data-progress'), '0');
+  assert.match(await u.page.evaluate(() => getComputedStyle(document.querySelector('.live-orb-ripple')).animationName), /live-ripple/, 'soft ripples animate around the orb');
+  u.done();
+  await u.browser.close();
+}
+{
+  const u = await open('zh-CN', 'dark', [720, 400], { status: 'setup-missing', history: 'empty' });
+  await shot(u, '52-setup-missing-zh-dark-narrow-short');
+  u.done();
+  await u.browser.close();
+}
+{
+  const u = await open('en', 'light', [1280, 900], { status: 'setup-missing', history: 'empty' });
+  await u.page.click('.live-setup-chip');
+  await u.page.waitForSelector('#dlg-live-settings[open]');
+  assert(await u.page.locator('#live-model-tier').isVisible(), 'the change chip opens the drawer with the tier picker');
+  await u.page.selectOption('#live-model-tier', 'Q3_K_M');
+  await u.page.keyboard.press('Escape');
+  await u.page.waitForTimeout(150);
+  assert.match(await u.page.locator('.live-setup-line').innerText(), /Model 15\.5 GB/, 'tier change updates the size line');
+  await shot(u, '53-setup-tier-changed-en-light');
+  await u.page.click('[data-action="live-setup-start"]');
+  await u.page.waitForSelector('.live-setup-panel[data-mode="running"]');
+  await u.page.waitForTimeout(80);
+  assert.equal(await u.page.evaluate(() => window.__mockLive.lastSetupReq.tier), 'Q3_K_M', 'the chosen tier is sent to the setup');
+  assert.equal(await u.page.locator('#live-orb-module').getAttribute('data-state'), 'downloading', 'the same orb shows the downloading state');
+  assert.equal(await u.page.locator('#live-orb-module').getAttribute('data-progress'), '42', 'the orb carries the download percent');
+  const runText = await u.page.locator('.live-setup-panel').innerText();
+  assert.match(runText, /Step 2 of 5/);
+  assert.match(runText, /Downloading engine/);
+  assert.match(runText, /42%/);
+  assert.match(runText, /48 MB\/s/);
+  await shot(u, '54-setup-running-en-light');
+  await u.page.click('[data-action="live-setup-cancel"]');
+  await u.page.waitForSelector('.live-setup-panel[data-mode="cancelled"]');
+  assert.equal(await u.page.evaluate(() => window.__mockLive.lastCancel), 'live-setup-mock', 'cancel stops the backend task');
+  assert.match(await u.page.locator('.live-setup-panel').innerText(), /Paused/);
+  assert.match(await u.page.locator('.live-setup-panel').innerText(), /Resume/);
+  assert.equal(await u.page.locator('#live-orb-module').getAttribute('data-paused'), 'true', 'paused keeps the orb progress ring paused');
+  await shot(u, '55-setup-cancelled-en-light');
+  await u.page.click('[data-action="live-setup-start"]');
+  await u.page.waitForSelector('.live-setup-panel[data-mode="running"]');
+  assert.equal(await u.page.evaluate(() => window.__mockLive.lastSetupReq.tier), 'Q3_K_M', 'resume keeps the chosen tier');
+  u.done();
+  await u.browser.close();
+}
+
+{
+  // A reloaded page restores the task snapshot from live_status and Resume sends its remembered tier.
+  const u = await open('en', 'light', [1280, 900], { status: 'setup-cancelled', history: 'empty' });
+  await u.page.click('[data-action="live-setup-start"]');
+  await u.page.waitForSelector('.live-setup-panel[data-mode="running"]');
+  assert.equal(await u.page.evaluate(() => window.__mockLive.lastSetupReq.tier), 'Q3_K_M', 'Resume after reload sends the tier saved with the task');
+  u.done();
+  await u.browser.close();
+}
+for (const mode of ['setup-failed', 'setup-nospace']) {
+  const u = await open('en', mode === 'setup-nospace' ? 'dark' : 'light', [1280, 900], { status: mode, history: 'empty' });
+  const text = await u.page.locator('.live-setup-panel').innerText();
+  if (mode === 'setup-failed') {
+    assert.match(text, /The engine did not finish downloading/);
+    assert.doesNotMatch(text, /connection reset/);
+    assert.equal(await u.page.locator('[data-action="live-setup-choose-folder"]').count(), 0);
+    assert.equal(await u.page.locator('#live-orb-module').getAttribute('data-state'), 'failed', 'failed shows a dimmed orb');
+    assert.ok(Number(await u.page.evaluate(() => getComputedStyle(document.querySelector('#live-orb-module')).opacity)) < 1, 'the failed orb is dimmed');
+  } else {
+    assert.match(text, /Not enough disk space/);
+    assert.match(text, /20\.6 GB/);
+    assert.equal(await u.page.locator('[data-action="live-setup-choose-folder"]').count(), 1);
+  }
+  assert.equal(await u.page.locator('[data-action="live-setup-start"]').count(), 1, 'retry button');
+  await shot(u, `56-${mode}-en-light`);
+  u.done();
+  await u.browser.close();
+}
+{
+  const u = await open('zh-CN', 'dark', [720, 400], { status: 'setup-nospace', history: 'empty' });
+  await shot(u, '56-setup-nospace-zh-dark-narrow-short');
+  await u.page.click('[data-action="live-setup-choose-folder"]');
+  await u.page.waitForSelector('.live-setup-panel[data-mode="running"]');
+  const folders = await u.page.evaluate(() => window.__mockLive.folders);
+  assert.deepEqual(folders[0], ['add', 'F:\\Plinth\\hybrid-engine']);
+  assert.deepEqual(folders[1], ['activate', 'F:\\Plinth\\hybrid-engine', 'path']);
+  assert.equal(await u.page.evaluate(() => window.__plinth.S.settings.library_root), 'F:\\Plinth\\hybrid-engine', 'the shared settings store follows the new library folder');
+  assert.ok(await u.page.evaluate(() => !!window.__mockLive.lastSetupReq), 'choosing a folder retries setup there');
+  await shot(u, '57-setup-choose-folder-running-zh-dark');
+  u.done();
+  await u.browser.close();
+}
+for (const { lang, theme } of L) {
+  const u = await open(lang, theme, [1280, 900], { status: 'pi-error', history: 'empty' });
+  assert.equal(await u.page.locator('.live-orb').isVisible(), true, 'the orb stays available when only Pi failed');
+  assert.equal(await u.page.locator('#live-orb-module').getAttribute('data-state'), 'ready', 'a ready stage keeps the orb in its ready state');
+  const note = await u.page.locator('.live-setup-pi').innerText();
+  assert.match(note, lang === 'zh-CN' ? /Pi 没有安装完成/ : /Pi did not finish/);
+  assert.equal(await u.page.locator('[data-action="live-setup-pi-retry"]').count(), 1);
+  await shot(u, `58-pi-retry-${lang}-${theme}`);
+  await u.page.click('[data-action="live-setup-pi-retry"]');
+  await u.page.waitForSelector('.live-setup-panel[data-mode="running"]');
+  assert.ok(await u.page.evaluate(() => !!window.__mockLive.lastSetupReq), 'the Pi retry starts setup');
   u.done();
   await u.browser.close();
 }

@@ -275,7 +275,7 @@ async fn search_tool_is_offered_only_when_enabled_and_a_service_is_available() {
     install_fake(&rig);
     let server = Server::new().await;
     rig.run_local(&server, "llama_cpp");
-    // 1. No service even though the conversation switch is on: no web_search in args or gate config.
+    // 1. No saved key, conversation switch on: the auto browser entry still offers web_search (no dead end about a key).
     let ws = workspace(&rig, "ws-offer-none");
     let (id, version) = create_pi_search(&rig, &ws, PiPermission::Ask, true).await;
     let t = rig.send(id, None, version, "hello").await;
@@ -283,11 +283,11 @@ async fn search_tool_is_offered_only_when_enabled_and_a_service_is_available() {
     let start = info(&ws);
     let args: Vec<String> = start["args"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
     let at = args.iter().position(|a| a == "--tools").unwrap();
-    assert!(!args[at + 1].split(',').any(|n| n == "web_search"), "no service: {}", args[at + 1]);
+    assert!(args[at + 1].split(',').any(|n| n == "web_search"), "auto browser entry offers search: {}", args[at + 1]);
     let agent = args.iter().position(|a| a == "--agent-dir").unwrap();
     let agent = std::path::PathBuf::from(&args[agent + 1]);
     let gate: Value = serde_json::from_str(&std::fs::read_to_string(agent.join("plinth-pi-gate.json")).unwrap()).unwrap();
-    assert!(!gate["enabled"].as_array().unwrap().iter().any(|n| n == "web_search"), "{gate}");
+    assert!(gate["enabled"].as_array().unwrap().iter().any(|n| n == "web_search"), "{gate}");
     assert!(!std::fs::read_to_string(agent.join("plinth-pi-gate.json")).unwrap().contains(SEARCH_KEY));
 
     // 2. Service saved but conversation switch off: still no web_search.
@@ -521,7 +521,7 @@ async fn changing_switch_service_or_key_while_a_pi_search_waits_refuses_after_co
         let said = failed["call"]["result"].as_str().unwrap();
         match case {
             "off" => assert!(said.contains("关闭"), "{case}: {said}"),
-            "clear" => assert!(said.contains("清除") || said.contains("删除"), "{case}: {said}"),
+            "clear" => assert!(said.contains("www.bing.com") || said.contains("清除"), "{case}: {said}"),
             "key" => {
                 assert!(said.contains("密钥已更换"), "{case}: {said}");
                 assert!(!said.contains(SEARCH_KEY) && !said.contains(NEW_KEY), "{case}: {said}");
@@ -638,5 +638,32 @@ async fn a_long_bocha_summary_is_head_truncated_with_a_notice_on_the_pi_card_and
     let reopened = cmds::get(&rig.app, id).await.unwrap();
     let card = &reopened["messages"].as_array().unwrap().last().unwrap()["tools"][0];
     assert_eq!(card["result"].as_str().unwrap(), result);
+    rig.app.chats.close(Leaving::Quit).await;
+}
+
+#[tokio::test]
+async fn pi_search_without_a_key_runs_through_the_browser_fallback() {
+    let rig = rig_with(|app| app.instance.lock().unwrap().ctx = 8192);
+    install_fake(&rig);
+    let model = Server::new().await;
+    rig.run_local(&model, "llama_cpp");
+    let search = Server::new().await;
+    let ws = workspace(&rig, "ws-pi-search-no-key");
+    search_at(&rig, &format!("http://{}", search.addr));
+    let (id, version) = create_pi_search(&rig, &ws, PiPermission::Ask, true).await;
+    let mut rig = rig;
+    let t = rig.send(id, None, version, &script(json!([search_call("call_no_key", "no key query")]), "done")).await;
+    let request = t["request"].as_str().unwrap().to_string();
+    let awaiting = wait_tool(&mut rig, "awaiting").await;
+    let seq = awaiting["call"]["seq"].as_i64().unwrap();
+    decide(&rig, id, &request, seq, true, false).unwrap();
+    let sc = search.next().await;
+    assert!(sc.head.starts_with("GET /?q="), "{}", sc.head);
+    assert!(sc.head.to_ascii_lowercase().contains("user-agent:"), "{}", sc.head);
+    sc.answer("200 OK", r#"<ol id="b_results"><li class="b_algo"><h2><a href="https://example.com/p">Pi 结果</a></h2><p>Pi 摘要</p></li></ol>"#).await;
+    let done_tool = wait_tool(&mut rig, "done").await;
+    assert_eq!(done_tool["call"]["result"], "1. Pi 结果\n   https://example.com/p\n   Pi 摘要");
+    let done = rig.done(&t["request"]).await;
+    assert_eq!((&done["status"], &done["error"]), (&json!("done"), &Value::Null), "{done}");
     rig.app.chats.close(Leaving::Quit).await;
 }

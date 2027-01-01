@@ -11,6 +11,7 @@ import { t, th, ta, raw, msgText } from '../i18n.js';
 import { runActive } from '../downloadbadge.js';
 import { phaseOf } from '../downloadphase.js';
 import { phaseText } from './downloads.js';
+import { flowStripHtml, flowTarget } from '../flowstrip.js';
 
 const el = () => $('[data-view=workspace]');
 let lastHead = '', lastState = '';
@@ -162,28 +163,6 @@ function rememberRun(i) {
   recent.length = Math.min(recent.length, 3);
 }
 
-function nextSteps(h, url) {
-  const steps = [];
-  const link = (to, label) => `<button class="btn btn-ghost sm" data-action="goto" data-to="${to}">${label}</button>`;
-  if (h.to === 'chat') {
-    steps.push([t('studio.ask'), t('studio.ask_hint'), link('chat', t('common.chat'))]);
-    if (url) steps.push([t('studio.connect'), t('studio.connect_hint'), `<button class="btn btn-ghost sm" data-action="copy" data-copy="${esc(url)}">${t('common.copy_address')}</button>`]);
-  } else if (h.state === 'transfer' || h.busy) {
-    steps.push([t('studio.view_downloads'), t('downloads.active_hint'), link('downloads', t('common.downloads'))]);
-  } else if (h.err || h.to === 'settings') {
-    steps.push([t('studio.view_logs'), t('studio.review_hint'), link('monitor/logs', t('studio.view_logs'))]);
-  } else if (h.state === 'empty') {
-    steps.push([t('studio.find_fit'), t('studio.find_hint'), link('models/find', t('nav.find_models'))]);
-  } else {
-    steps.push([t('assets.launch_params'), t('studio.params_hint'), link('prepare/config', t('assets.launch_params'))]);
-  }
-  if (h.to !== 'chat') steps.push([t('common.models'), t('studio.local_hint'), link('models/downloaded', t('studio.see_downloaded'))]);
-  steps.push([t('studio.monitor'), t('studio.monitor_hint'), link('monitor', t('common.monitor'))]);
-  return `<section class="card next-card"><h2 class="t-card">${t('studio.next')}</h2>
-    ${steps.map(([name, note, action], n) => `<div class="next-step"><b>${n + 1}</b><div><strong>${name}</strong><p class="t-meta">${note}</p></div>${action}</div>`).join('')}
-  </section>`;
-}
-
 export function render() {
   const h = head(), i = S.instance, cur = S.current, c = selectedCard(cur), f = c && fileOf(c, cur.file);
   const on = i.state === 'running', transfer = h.state === 'transfer';
@@ -253,7 +232,7 @@ export function render() {
         ${transfer && h.to === 'prepare' ? `<button id="ws-downloads" class="btn btn-slab-ghost" data-action="goto" data-to="downloads">${t('studio.view_downloads')}</button>` : ''}
       </div>
     </section>
-    ${nextSteps(h, url)}
+    ${flowStripHtml(S)}
   </div>
   ${url ? `<div class="api-pill">
     ${ico('api')}
@@ -287,6 +266,19 @@ export function render() {
 }
 
 export const actions = {
+  // The four-step strip (issue #770) only navigates: it never starts, stops or downloads anything, so a running
+  // instance is never touched by it. With everything ready its Start step lands here and points at the slab's own
+  // Start button instead of navigating.
+  'flow-step'(btn) {
+    const target = flowTarget(btn.dataset.step, S);
+    if (!target) return;
+    if (target === 'workspace') {
+      const main = $('#slab-main');
+      if (main) { main.scrollIntoView({ block: 'nearest', behavior: 'instant' }); main.focus({ preventScroll: true }); }
+      return;
+    }
+    go(target);
+  },
   'ws-recent'(b) {
     const row = S.library.find(l => l.repo === b.dataset.repo && l.files.some(f => f.name === b.dataset.file));
     if (!row) { toast(t('studio.unavailable'), 'info'); return; }

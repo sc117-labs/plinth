@@ -316,6 +316,16 @@ test('the engine update card shows the reset time and the entry to add a token w
     const tokenCard = engupd.engUpdCard();
     assert.match(tokenCard, /data-mode="token"/);
     assert.ok(tokenCard.includes(I.t('engupd.rate_limit.token')), lang);
+    // a secondary limit shows its own retry time instead of a primary quota reset, and is not presented as lifted by a token
+    S.engUpd.rate_limit = { reset_at: Math.floor(resetMs / 1000), reset_ms: resetMs, authenticated: false, kind: 'secondary' };
+    const secondaryCard = engupd.engUpdCard();
+    assert.match(secondaryCard, /data-kind="secondary"/, lang);
+    assert.ok(secondaryCard.includes(I.t('engupd.rate_limit.retry_title', { time: I.fmtDateTime(resetMs) })), lang);
+    assert.ok(secondaryCard.includes(I.t('engupd.rate_limit.secondary_anonymous')), lang);
+    assert.ok(!secondaryCard.includes(I.t('engupd.rate_limit.title', { time: I.fmtDateTime(resetMs) })), lang);
+    S.engUpd.rate_limit.authenticated = true;
+    const secondaryTokenCard = engupd.engUpdCard();
+    assert.ok(secondaryTokenCard.includes(I.t('engupd.rate_limit.secondary_token')), lang);
     // an expired limit is no longer shown
     S.engUpd.rate_limit.reset_ms = Date.now() - 1000;
     assert.ok(!engupd.engUpdCard().includes('engupd-rate-limit'), 'expired reset is hidden');
@@ -330,7 +340,7 @@ test('rate-limit update errors offer the add-token action in their error block, 
   assert.ok(block.includes(en['act.open_github_token']));
   for (const lang of ['en', 'zh-CN']) {
     I.setLanguage(lang);
-    for (const key of ['act.open_github_token', 'msg.github_token_invalid', 'msg.github_token_save_unsupported', 'msg.github_token_storage_failed', 'engupd.rate_limit.title', 'engupd.rate_limit.anonymous', 'engupd.rate_limit.token', 'engupd.rate_limit.action']) {
+    for (const key of ['act.open_github_token', 'msg.github_token_invalid', 'msg.github_token_save_unsupported', 'msg.github_token_storage_failed', 'engupd.rate_limit.title', 'engupd.rate_limit.retry_title', 'engupd.rate_limit.anonymous', 'engupd.rate_limit.secondary_anonymous', 'engupd.rate_limit.secondary_token', 'engupd.rate_limit.token', 'engupd.rate_limit.action']) {
       assert.ok(I.t(key, { detail: 'x', time: 'T' }).length > 0, key);
     }
   }

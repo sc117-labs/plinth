@@ -1,9 +1,12 @@
 # Plinth Live agent bridge
 
-The local voice model (MiniCPM-o 5.5) hands work to the user's own coding agents and stays the voice
-between the two: it relays what the user wants, tells the user what the agent does, and keeps them company
-while the agent works. The agent is a separate program the user already has; Plinth drives it over the
-[Agent Client Protocol](https://agentclientprotocol.com) v1 (JSON-RPC over stdio), one client for all agents.
+The local voice model (MiniCPM-o 5.5) does its own file, command and web search work with Pi tools on
+the Live engine's single model instance (`work_task`, `web_search`), and only hands work to the user's
+own external coding agents when the user explicitly names them (Claude Code, Codex or Kiro). It stays
+the voice between the two: it relays what the user wants, tells the user what the agent does, and keeps
+them company while the agent works. The external agent is a separate program the user already has;
+Plinth drives it over the [Agent Client Protocol](https://agentclientprotocol.com) v1 (JSON-RPC over
+stdio), one client for all agents.
 
 Code: `crates/plinth-desktop/src/real/live/agent/` (bridge), `crates/plinth-engines/src/acp_component.rs`
 (pinned adapter install).
@@ -27,8 +30,10 @@ Code: `crates/plinth-desktop/src/real/live/agent/` (bridge), `crates/plinth-engi
 6. When the agent wants to run a command or change a file it sends `session/request_permission`; in ask access that
    becomes a card (`kind: "agent_permission"`) with allow once / reject once, and a short event tells the voice model
    what the action is so it can read it aloud and ask. In full access the request is answered with allow once at once.
-7. The run belongs to the app, not to the call. Ending the call or barging in does not stop it. When the user
-   calls back, the recap contains the running or finished task.
+7. An external coding-agent run belongs to the app, not to the call: ending the call or barging in does not
+   stop it, and when the user calls back the recap contains the running or finished task. The Live model's own
+   `work_task` run is cancelled by the end of the call together with its pending approval cards and process tree,
+   and nothing from it is delivered or executed afterwards.
 
 ## Safety rules and where they are enforced
 
@@ -37,7 +42,7 @@ Code: `crates/plinth-desktop/src/real/live/agent/` (bridge), `crates/plinth-engi
 | In ask access every message to an agent needs an answer (voice or click); text is editable on the card | only `Hub::click_task` (card answered) and `Hub::start_now` (full access) call `session/prompt`; `agent_task` only calls `Hub::propose_task` in ask access | `nothing_reaches_the_agent_before_the_click...`, `a_click_with_an_edited_text...`, `a_declined_card...` |
 | Ask-first mode set explicitly on every prompt and read back; otherwise nothing is sent | `Hub::apply_access` → `Hub::enforce_ask` (set_mode / set_config_option, then wait for `current_mode_update` / `config_option_update` / response) | `the_session_is_set_to_ask_mode...`, `a_mode_change_the_agent_ignores...`, `an_unconfirmed_mode_change...` |
 | Permission cards offer only allow-once and reject-once; never allow-always, also in full access | `Hub::on_permission` keeps `allow_once` / `reject_once` option ids only | `allow_always_is_never_chosen...`, `reject_selects...`, `full_access_sends_at_once...` |
-| No answer, call end or timeout is never an allow | silence is answered `cancelled`; call end leaves the request open; agent cards live outside the model's confirmation state | `no_answer_is_never_an_allow`, `call_end_with_a_pending_request...` |
+| No answer, call end or timeout is never an allow | silence is answered `cancelled`; call end leaves an external agent's request open but denies and withdraws a `work_task` approval at once; agent cards live outside the model's confirmation state | `no_answer_is_never_an_allow`, `call_end_with_a_pending_request...`, `call_end_cancels_a_pi_work_approval_and_the_run_immediately` |
 | Barge-in does not expire a card and does not cancel the run | `live::barge_in` only flushes the reply (`live.barge_in`, `expired: []`) | `backend_tools_return_results_barge_in_keeps_cards...`, `barge_in_never_answers...` |
 | A voice answer needs user speech after the card appeared; each next card needs new speech | `vconfirm::VoiceState` counts speech units (RMS above 0.018, the page's threshold) in `append_audio`; `answer_confirm` without new speech returns `waiting_for_user` | `the_voice_guard_counts_only_speech...`, `answer_confirm_settles_the_newest_card...` |
 | A running task keeps the mode it started with; a refused full mode means ask mode, said on screen and to the model | `RunInner.access` / `fallback`, `Hub::apply_access` | `a_task_keeps_the_mode_it_started_with`, `an_agent_that_refuses_full_access...` |
@@ -96,9 +101,13 @@ Every pin is an exact URL, size and SHA-256 for the archive and for the launcher
 again before unpacking, and again (launcher hash) right before every launch. The version is part of the pin;
 nothing resolves "latest" and `npx` is never run.
 
-## Pi (the second backend)
+## Pi (the model's own tools)
 
-`pi` is Plinth's own Pi agent (the Chat page's Pi mode), driven through the same tools, cards, events and rules.
+`pi` is Plinth's own Pi agent (the Chat page's Pi mode), now used as the Live model's own hands rather
+than as an agent to hand work to. `work_task` starts Pi directly (no `agent_task` card) in the Live
+working folder with the Live access mode; `agent_task` only lists external agents. `match_agent`
+recognises `派` as Pi, and an `agent_task` request naming Pi or 派 routes to `work_task`. It is driven
+through the same tools, cards, events and rules.
 
 * **Model:** the Live engine's own loaded o5.5 through `POST /v1/chat/completions` on the port Live already uses (the engine build that serves it; probed once per engine process with a one-token request that carries a tool, so a build without the endpoint or without tool support is not used); otherwise the running local model (context at least 8192 and a template with tools); otherwise Pi is listed as not ready with the reason (`note_code`: `pi_not_installed`, `pi_no_model`, `pi_endpoint_missing`, `pi_context_small`, `pi_tools_unsupported`). Pi never runs as plain chat: on the Live engine its tools are never switched off, and a conversation without tools is refused.
 * **Route:** `chats::turn::route_pi` and `chat::open_live` add the Live engine as a loopback target for Pi turns only (the same-process check is the engine's pid and port; the request carries no Plinth capability and no proxy). Ordinary chat keeps `route` and never reaches the Live engine.
@@ -110,7 +119,10 @@ nothing resolves "latest" and `npx` is never run.
   A local Pi at 1.10.0 or newer (`LOCAL_MIN_VERSION`) is used directly and shows its version with no download; older
   copies still show their version and why they are not used, and Connect installs the pinned 1.12.0 component. Pi
   cards read Installed with the version, and Connect names what it installs (Pi component) or checks.
-* **Cards:** `agent_task` cards of Pi carry `cloud: false`: the model runs on this PC.
+* **Cards:** `agent_task` cards of Pi carry `cloud: false`: the model runs on this PC. **Call end** withdraws any
+  pending `agent_permission` card for a `work_task` run, answers the waiting Pi call as denied, cancels the turn
+  and kills its process tree; no completion, delta or approval from that run is delivered after `live.stopped`
+  (`ending_the_call_cancels_*` tests use the real stop path).
 
 ## Coding-assistant cards and conversation record
 

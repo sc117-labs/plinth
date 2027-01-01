@@ -58,6 +58,10 @@ impl RpcError {
 pub enum Inbound {
     Notification { method: String, params: Value },
     Request { id: Value, method: String, params: Value },
+    /// A response to a request of ours, in wire order with the notifications and agent requests before it. The
+    /// receiver hands it to [`AcpClient::resolve`] after those earlier notifications are processed, so a completion
+    /// cannot overtake the output that led to it.
+    Response { id: u64, result: Result<Value, RpcError> },
     /// The agent's stdout ended.
     Closed,
 }
@@ -153,26 +157,19 @@ impl AcpClient {
                         }
                         (None, Some(id)) => {
                             let Some(id) = id.as_u64() else { continue };
-                            let waiter = pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
-                            if let Some(tx) = waiter {
-                                let res = match msg.get("error") {
-                                    Some(e) if !e.is_null() => Err(RpcError::Remote {
-                                        code: e.get("code").and_then(Value::as_i64).unwrap_or(-32603),
-                                        message: e.get("message").and_then(Value::as_str).unwrap_or("agent error").chars().take(300).collect(),
-                                    }),
-                                    _ => Ok(msg.get("result").cloned().unwrap_or(Value::Null)),
-                                };
-                                let _ = tx.send(res);
-                            }
+                            let result = match msg.get("error") {
+                                Some(e) if !e.is_null() => Err(RpcError::Remote {
+                                    code: e.get("code").and_then(Value::as_i64).unwrap_or(-32603),
+                                    message: e.get("message").and_then(Value::as_str).unwrap_or("agent error").chars().take(300).collect(),
+                                }),
+                                _ => Ok(msg.get("result").cloned().unwrap_or(Value::Null)),
+                            };
+                            let _ = in_tx.send(Inbound::Response { id, result });
                         }
                         _ => {}
                     }
                 }
                 closed.store(true, Ordering::SeqCst);
-                let waiting: Vec<_> = pending.lock().unwrap_or_else(|p| p.into_inner()).drain().collect();
-                for (_, tx) in waiting {
-                    let _ = tx.send(Err(RpcError::Closed));
-                }
                 let _ = in_tx.send(Inbound::Closed);
             })
             .ok();
@@ -181,6 +178,22 @@ impl AcpClient {
 
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::SeqCst)
+    }
+
+    /// Resolves a waiter for a response delivered by the inbound pump, in the order it was read.
+    pub(crate) fn resolve(&self, id: u64, result: Result<Value, RpcError>) {
+        let waiter = self.pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
+        if let Some(tx) = waiter {
+            let _ = tx.send(result);
+        }
+    }
+
+    /// Answers every request still waiting once the inbound stream has ended.
+    pub(crate) fn close_pending(&self) {
+        let waiting: Vec<_> = self.pending.lock().unwrap_or_else(|p| p.into_inner()).drain().collect();
+        for (_, tx) in waiting {
+            let _ = tx.send(Err(RpcError::Closed));
+        }
     }
 
     fn send_line(&self, v: &Value) {
@@ -352,6 +365,41 @@ mod tests {
         assert!(matches!(read_capped_line(&mut r, &mut buf, 50), Ok(Some(Some(())))));
         assert_eq!(String::from_utf8_lossy(&buf).trim(), "{\"ok\":1}");
         assert!(matches!(read_capped_line(&mut r, &mut buf, 50), Ok(None)), "EOF");
+    }
+
+    #[tokio::test]
+    async fn notifications_before_a_response_are_handled_before_it_resolves() {
+        let lines = format!(
+            "{}\n{}\n",
+            json!({ "jsonrpc": "2.0", "method": "session/update", "params": { "n": 1 } }),
+            json!({ "jsonrpc": "2.0", "id": 7, "result": { "ok": true } }),
+        );
+        let (client, mut rx) = AcpClient::new(Box::new(std::io::Cursor::new(lines.into_bytes())), Box::new(std::io::sink()));
+        let (tx, wait) = tokio::sync::oneshot::channel();
+        client.pending.lock().unwrap().insert(7, tx);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_by_pump = seen.clone();
+        let client_by_pump = client.clone();
+        let pump = tokio::spawn(async move {
+            while let Some(msg) = rx.recv().await {
+                match msg {
+                    Inbound::Notification { method, .. } => seen_by_pump.lock().unwrap().push(method),
+                    Inbound::Response { id, result } => {
+                        seen_by_pump.lock().unwrap().push("response".into());
+                        client_by_pump.resolve(id, result);
+                    }
+                    Inbound::Request { .. } => {}
+                    Inbound::Closed => {
+                        client_by_pump.close_pending();
+                        break;
+                    }
+                }
+            }
+        });
+        let got = tokio::time::timeout(Duration::from_secs(2), wait).await.expect("a response").unwrap().unwrap();
+        assert_eq!(got["ok"], true);
+        pump.await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), ["session/update".to_string(), "response".to_string()]);
     }
 
     #[test]

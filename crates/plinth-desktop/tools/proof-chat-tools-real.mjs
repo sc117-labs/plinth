@@ -73,6 +73,8 @@ try {
   await page.waitForSelector('#chat-tools #chat-tools-search');
   await page.click('#chat-tools [data-action="chat-search-settings"]');
   await page.waitForFunction(() => document.querySelector('#dlg-chat-search')?.open);
+  await page.click('label[for="chat-search-brave"]');
+  await page.waitForSelector('#chat-search-key');
   await page.fill('#chat-search-key', KEY);
   await page.click('[data-action="chat-search-save"]');
   await page.waitForFunction(() => !document.querySelector('#dlg-chat-search')?.open);
@@ -132,7 +134,7 @@ try {
   await page.waitForFunction(() => [...document.querySelectorAll('#chat-list .chat-tool')].at(-1)?.dataset.state === 'failed', null, { timeout: 30000 });
   const card2 = await page.evaluate(() => { const c = [...document.querySelectorAll('#chat-list .chat-tool')].at(-1); return { state: c.dataset.state, text: c.innerText }; });
   say('cleared card:', JSON.stringify(card2).slice(0, 400));
-  ok(card2.state === 'failed' && card2.text.includes('清除'), 'clearing the service while the dialog waits fails the call with a reason and sends nothing');
+  ok(card2.state === 'failed' && (card2.text.includes('换成') || card2.text.includes('清除')), 'clearing the service while the dialog waits fails the call with a reason and sends nothing');
   await shot('real-05-cleared-fail');
   await page.waitForFunction(() => document.querySelector('#chat-send')?.dataset.action === 'chat-send', null, { timeout: 120000 });
   // save a key again so the next turns carry tools (the backend reads the service at the start of each turn)

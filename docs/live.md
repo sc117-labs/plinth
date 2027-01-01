@@ -9,9 +9,40 @@ no cloud service or API key. Chat composer dictation uses the same shared local 
 - **Windows x64** for the managed engine download; Linux x64 builds can still be developed against
   a local engine folder (`PLINTH_LIVE_ENGINE_DIR`) and model (`PLINTH_LIVE_MODEL_DIR`). There is no
   macOS build.
-- **One NVIDIA RTX 40 or 50 series GPU (GPU0)** for the managed engine (CUDA sm_89 / sm_120). The
-  hybrid stack binds CUDA to GPU0 only (`CUDA_VISIBLE_DEVICES=0`) and reads its free memory with
-  `nvidia-smi`; the pure llama.cpp path still picks one card only.
+- **One NVIDIA Turing or newer GPU (GPU0)** for the tested CUDA hybrid bundle (v0.1.1): it carries
+  kernels for sm_75 (RTX 20 / GTX 16), sm_80/sm_86 (Ampere, RTX 30 / A-series), sm_89 (Ada, RTX 40)
+  and sm_120 (Blackwell, RTX 50). It was built and regression-tested on sm_89 (RTX 40); sm_120
+  (RTX 50) was tested on an RTX 5080 Laptop on 2027-01-01; RTX 20/16 (Turing) and RTX 30 /
+  A-series (Ampere) cards download and start with one short "Not tested on this card"
+  (`untested_gpu`) warning. Other CUDA 13 targets not in this bundle (Hopper sm_90, Blackwell
+  sm_100/110) would need their architectures added. The hybrid stack binds CUDA to GPU0 only
+  (`CUDA_VISIBLE_DEVICES=0`) and reads its free memory with `nvidia-smi`; the pure llama.cpp path
+  still picks one card only.
+- **AMD, Intel and other NVIDIA cards: experimental Vulkan standalone bundle.** A second pinned
+  bundle ships `llama-omni-server` alone (no PolyStrata) built with `-DGGML_VULKAN=ON` for Windows
+  x64. It is offered for AMD Radeon, Intel GPUs and NVIDIA cards outside the CUDA bundle (pre-Turing
+  Pascal/Volta/Maxwell, which CUDA 13 cannot target) with one short `Experimental Vulkan engine -
+  tested only on RTX 40; speed and accuracy are not verified on this card` (`vulkan_experimental`)
+  warning instead of a refusal. It selects one card with `GGML_VK_VISIBLE_DEVICES` (probed from
+  `llama-omni-server --list-devices` by card name) and sets `OMNI_VOC_DEVICE=gpu` (without it the
+  non-CUDA build runs the Token2Wav vocoder on the CPU). Dedicated VRAM, not Vulkan's reported heap
+  (a 32 GB card reported 48.7 GB), sizes `--n-cpu-moe`: measured process peaks on an RTX 4080 SUPER
+  were 14.0 GiB at n=30 (16 GB tier), 11.3 GiB at n=36 (12 GB needs n≈38), 9.6 GiB at n=40 (8 GB
+  still needs Q8 towers and a smaller context), and 27.2 GiB for all layers on GPU (32 GB cards
+  only). The planner scales its measured Q4_K_M estimate and per-layer `--n-cpu-moe` saving by the
+  selected GGUF's size (larger Q5/Q6 tiers offload more), and Auto context defaults to the measured
+  32,768 tokens; a longer manual context charges its F16 KV cache (~20 KiB/token) against the same
+  VRAM budget and raises `--n-cpu-moe`. The fixed part of the estimate covers the F16 companion
+  files (vision, audio, TTS projector, Token2Wav) plus 32k KV and runtime for every tier; only
+  the LLM weights scale with the selected Q4/Q5/Q6 file. It was tested on an RTX 4080 SUPER
+  (Vulkan on NVIDIA): voice, tools, TTS and screenshot comprehension worked; packed VPM image
+  inputs were bit-identical to CUDA and the 66x2048 VPM embeddings had cosine 0.9987 with the same
+  answer, at n=30 omni compute p50/p95 730/1140 ms versus CUDA 611/889 ms. **AMD and Intel are
+  experimental and not tested end-to-end:** one diagnostic run on a Radeon 610M iGPU with the
+  revised bundle reached `omni_init` HTTP 200 with the audio encoder and vision on Vulkan0 (no
+  assertion), but that 16 GiB shared-RAM laptop ran out of RAM during the first session prefill
+  before any spoken reply, tool or screenshot result. Speed, real-time behaviour, driver features
+  and vision accuracy on AMD and Intel cards remain unproven.
 - **Video memory and RAM**: the FIT tier benchmarks start at **8 GB VRAM** (Q3_K_M, Q4_K_S) and
   recommend **16 GB** (Q4_K_S). An 8 GB card runs the low tiers (Q3_K_M, Q4_K_S) with about **16 GB
   of free system RAM**, so a 16 GB machine is not enough; **32 GB installed** is recommended for
@@ -22,18 +53,34 @@ no cloud service or API key. Chat composer dictation uses the same shared local 
 
 ## Engine and model download
 
-The Live page downloads the engine release `v0.1.0` of `sc117-labs/plinth-live-engine` into
-`<library>/components/live-engine/0.1.0/windows-x64/` and the model from
+The Live page downloads the engine release `v0.1.1` of `sc117-labs/plinth-live-engine` into
+`<library>/components/live-engine/0.1.1/windows-x64/` for the tested CUDA bundle, or the draft
+Vulkan bundle `plinth-live-engine-windows-x64-vulkan.zip` (`v0.1.2`) into
+`<library>/components/live-engine/0.1.2/windows-x64-vulkan/` for AMD/Intel/other NVIDIA cards with
+the experimental warning, and the model from
 `SC117/MiniCPM-o-5_5-FIT-GGUF` at the pinned commit `f0e75ebe7854ab8b4bb1455212127e2c04110512`.
-The engine asset is pinned by exact URL, size and SHA-256
-(`4089ee18cfc71053ffa7f5aa37e75d339a68976ed9f0be9aef34637d6f09a363`); every model file is checked
+Each engine asset is pinned by exact URL, size and SHA-256 (`bddcac68...` for CUDA v0.1.1,
+`1096ed36...` for Vulkan v0.1.2); every model file is checked
 against the SHA-256 published at that pinned commit (no unverified download). Both downloads use
 the existing mirror settings (GitHub mirrors for the engine; Hugging Face / hf-mirror / ModelScope
 endpoints and source order for the model), show progress, support cancel while keeping the partial
 download for a later resume, and check free disk space (with the downloader reserve) before
 starting. The model tier is chosen from GPU VRAM when the person has not picked one (small cards:
 `Q3_K_M`, 16 GB: `Q4_K_S`, 24 GB+: `Q5_K_M`). Unsupported OS/hardware (anything other than Windows
-x64 or an NVIDIA RTX 40/50 series card) shows one short reason instead of a download.
+x64 or a real NVIDIA/AMD/Intel GPU) shows one short reason instead of a download; supported cards
+show one short warning instead of being refused: `untested_gpu` for NVIDIA Turing/Ampere cards
+(RTX 20/16 and RTX 30 / A-series; RTX 40 sm_89 and RTX 50 sm_120 are tested), and
+`vulkan_experimental` for AMD, Intel and pre-Turing NVIDIA cards. Both can still download and
+start. An integrated GPU (e.g. Radeon 610M) reports shared system RAM as VRAM: the Vulkan planner
+budgets it against free system RAM instead and shows the `igpu_ram_short` warning when the ~28 GiB
+the 35B MoE model needs is not available, without refusing the start.
+
+After a current pinned engine bundle is installed and verified, Plinth also removes the files its
+installer wrote for a superseded engine version under `<library>/components/live-engine/<version>/`
+(for example the old v0.1.0 folder left by 0.2.8), then removes directories left empty; any extra
+file the user put there stays with its folder. It runs at startup and after install, never touches
+the current v0.1.1/v0.1.2 folders, a user-chosen engine folder, models or voices, or a folder in
+use by a running engine; a removal failure is ignored and never blocks Live.
 
 During development a local build/model can still be used in either of two ways (the dev folder wins
 over the managed component/model):
@@ -47,6 +94,45 @@ The official-model downloader (`download_model` tool) still uses the existing Hu
 ModelScope downloader from Plinth's settings and writes
 `<library>/models/openbmb/MiniCPM-o-5_5-gguf/<revision>/` unchanged, including the fixed
 `token2wav-gguf/` folder name.
+
+### One-click setup on the Live page
+
+When anything Live needs is missing (engine, model, the selected preset voice or the Pi component
+used by Live's own file/command tools), the Live page shows one primary **Set up Live** button,
+one short size line of what will be fetched (`Engine 0.8 GB · Model 18.4 GB · Pi 62 MB`) and one
+small chip that opens the settings drawer to change the model tier or folders. Nothing downloads
+before that click.
+
+`live_setup_start` runs one backend task (`kind: "live_setup"` on `task://progress`) that plans
+from what this PC already has and fetches only what is missing: it reuses a healthy configured or
+managed engine folder for this GPU, a complete local model (any FIT tier and either companion set)
+or an incomplete model folder with verified existing main/companion files (size and SHA-256; an
+existing F16 companion set stays F16 instead of downloading the Q8_0 set), an installed Pi
+component or a compatible local `pi`, and already verified voice files. The model plan is read
+through the existing mirror/network settings and source order; the engine and Pi installers use the
+configured GitHub mirrors and proxy. The engine model and Pi pins keep their SHA-256 checks. If the
+active library drive cannot hold the downloads plus the shared 512 MiB reserve, the task refuses
+before writing with `live_setup_no_space` and the page offers Choose folder (switch the active
+library folder) as well as Retry.
+
+All setup states share one centred stage around the large Live orb: missing shows the orb with
+the primary button, change chip and size line under it; downloading keeps the same orb with a
+progress ring, the step/percent headline, speed and step count, and Cancel; paused shows the same
+ring paused with Resume; failed dims the orb and shows one short reason with Retry; ready keeps the
+same centred orb above the start controls so nothing jumps between states. The orb breathes with
+soft ripples in every state (animations stop under `prefers-reduced-motion`). The visual is one
+replaceable module (`#live-orb-module` in `ui/js/live/orb.js`) carrying `data-state` (`idle`,
+`downloading`, `failed`, `ready`, `in_call`), `data-progress` (0-100), `data-paused` and
+`--live-orb-progress` (0-1); another visual can replace its contents without touching the stage
+layout.
+
+Cancel keeps the download archive/partial files and offers Resume, and the task keeps running when
+the page is left and is restored from `live_status.setup.task`. An engine/model/voice/configure
+failure ends in one short reason and Retry. A Pi failure is non-blocking: the setup finishes engine
+and model, the call can start, and the ready page shows one small Retry Pi control. After
+installing or reusing the pieces, `configure` clears a broken manual engine/model folder preference
+when the managed/library copy is verified, remembers the selected model file, verifies the final
+status and runs the existing superseded-engine cleanup.
 
 ## Hybrid engine (PolyStrata + llama-omni-server)
 
@@ -142,16 +228,51 @@ unchanged (single `llama-omni-server` child, same argv, env and health checks).
   `engineHeld` from status/events, keeps the stop button enabled whenever an owned engine may still
   hold VRAM. Leaving the Live page keeps the call running in the top-bar pill; only End, hiding the
   window to the tray, or closing the app calls `live_stop`.
-- `deploy_model` confirmation cards note the model that will be stopped before the target starts;
-  `search_models` is the one network call (model-generated query sent to HF/ModelScope), which the
-  page says explicitly.
+- `deploy_model` confirmation cards note the model that will be stopped before the target starts.
+  `search_models` queries the model hub (model-generated query sent to HF/ModelScope); `web_search`
+  uses the same shared web search entry point, saved service settings and consent rules as Chat Pi
+  mode (click or voice confirmation unless Full access is on, provider/key re-read after the card,
+  short spoken answer, sources in the record panel). Without a saved API key the shared module's
+  system-browser search handles the query; Live never refuses just because no key is set.
+
+## Audio devices and echo guard
+
+- The dock on the Live page (idle and in-call) has one framed **Audio** button (`#live-audio-btn`) that opens a
+  small panel above the dock: microphone select with a live level bar, speaker/headphones select when the
+  webview supports `AudioContext.setSinkId()`, and a one-line notice only when a saved device is missing.
+  It replaces the old microphone-only select in the settings sheet.
+- Choices are saved in `localStorage` (`plinth.live.audio`, v1, with id + label; the old `plinth.live.mic` key is
+  still read and kept in step). Device ids that rotate are matched back by cleaned label. If the chosen
+  device disappears, the call falls back to the system default, shows the short missing notice and keeps the
+  saved choice; when the device returns it is selected again. A device change is handled through
+  `devicechange`, track `ended` and fallback on `NotFoundError`/`OverconstrainedError`/`NotReadableError`.
+- Switching microphone or speaker mid-call keeps the backend session, the one-second audio timeline and the
+  playback queue: the capture graph swaps its `MediaStreamSource` onto the same processor/accumulator, and
+  playback calls `setSinkId` on the live `AudioContext`. If no microphone remains the call stays up in
+  typing mode and switches back when one appears.
+- While the panel is open with no call, a temporary microphone probe (analyser only, nothing uploaded) drives
+  the level bar and is closed when the panel or page closes; during a call the session capture level is used.
+- **Echo:** capture asks `getUserMedia` for `echoCancellation: true` together with noise suppression and
+  auto gain, and records the real `getSettings()` values (including `browserEchoCancellation`). Playback stays
+  on Web Audio and now sets the output sink explicitly so Chromium's echo reference follows the chosen
+  device. Because WebView2/Edge does not reliably reference Web Audio playback in the browser canceller (and
+  CPM-o Desktop documents that speaker leakage can make MiniCPM-o stop answering), an in-page software echo
+  guard (`ui/js/live/echo.js`) runs alongside it: playback PCM is timestamped against `getOutputTimestamp()`, a
+  short NLMS filter with delay search and Geigel double-talk freeze linearly subtracts the correlated echo
+  from the 16 kHz uplink, and barge-in still works. The guard is bypassed only when the output is recognised
+  as headphones.
+- The button shows one small dot only when leakage is **likely** (recognised speakers + built-in microphone)
+  or **detected** (the filter's reference correlation and echo estimate show speaker audio in the mic); the
+  panel repeats the short status only in that case. Headphones, headset microphones and unknown labels stay
+  unmarked. Real speaker echo cannot be produced on a machine without an active speaker/microphone pair; the
+  synthetic checks are in `tools/test-live-audio.mjs`.
 
 ## Session bridge
 
 CSP keeps the webview away from the engine socket. Rust owns the WebSocket and exposes only
 loopback IPC commands: `live_status`, `live_start`, `live_stop`, `live_append_audio`,
 `live_send_text`, `live_set_typing`, `live_barge_in`, `live_confirm`, `live_set_paths`,
-`live_component_status` and `live_component_install`.
+`live_component_status`, `live_component_install`, `live_setup_start` and `live_setup_status`.
 
 - **Typing mode:** when there is no microphone or permission is denied, the call starts in typing mode instead of
   failing and shows why the mic is off. The text box (Enter or the framed Send button) also works while the mic is on.
@@ -191,17 +312,38 @@ loopback IPC commands: `live_status`, `live_start`, `live_stop`, `live_append_au
 ## Tools and confirmations
 
 `get_hardware`, `list_local_models`, `search_models`, `list_engines`, `download_model`,
-`deploy_model`, `stop_engine`, `answer_confirm`, plus the coding-agent tools when an agent is
-connected. Argument objects are validated as untrusted input (known keys only, bounded strings,
+`deploy_model`, `stop_engine`, `web_search`, `work_task`, `agent_status`, `agent_stop`,
+`answer_confirm`, plus `agent_task` only when an external coding agent (Claude Code, Codex, Kiro)
+is connected. Argument objects are validated as untrusted input (known keys only, bounded strings,
 no control characters).
+
+- **Own work (`work_task`)**: the Live model does file and command work itself instead of handing
+  the user off. It starts the existing Pi agent backend (the Chat page's Pi mode tools: read, ls,
+  write, edit, shell) on the Live engine's own o5.5 model through `POST /v1/chat/completions` — one
+  model instance, no second model loaded — in the Live working folder and access mode. `ask` keeps
+  the Pi approval cards (click or voice `answer_confirm`; writes/edits, shell commands, reads outside
+  the folder and web searches ask), `full` starts the Pi conversation in full access and allows
+  those calls once without cards. Ending the Live call cancels a running `work_task` at once: pending
+  approval cards are withdrawn and denied, the Pi turn and its process tree stop, the Live engine is
+  no longer held for it, and no late result is delivered or recorded. Pi is not listed in
+  `agent_task`; asking for Pi or 派 (`match_agent` aliases 派 to Pi) routes to `work_task`. `agent_task`
+  stays for Claude Code, Codex and Kiro only when the user explicitly names them; those external
+  agent runs keep their existing survive-the-call behaviour.
+- **Web search (`web_search`)**: shared with Chat Pi mode: one definition, saved provider/key,
+  request validation, timeout and result format; asks first in `ask` access (card `kind: "web_search"`,
+  answered by click or voice) and skips the card in `full` access; re-reads the service after the
+  card so a provider or key change refuses the call before dispatch; cancels when the call ends.
+  The record stores structured sources (title, URL, snippet) while the model gets a URL-free result
+  with an instruction to answer briefly. No page-fetch tool exists in the chat page, so Live has none.
 
 - Read-only tools run immediately. The engine/model download also has a one-click button in Live
   settings; the pinned engine release and model files are checked against their SHA-256 pins.
-- `download_model`, `deploy_model`, `stop_engine`, agent tasks and agent approvals present an
-  on-screen card. A card is answered by a click, by speech (the model calls `answer_confirm` only
-  after speech that arrived after the card appeared and is not the model's own TTS echo), or by a
-  typed yes/no in typing mode. Duplicate download calls reuse the active task/pending card. Long
-  work returns a short tool result and reports completion with `input.standalone_event`.
+- `download_model`, `deploy_model`, `stop_engine`, `web_search`, agent tasks and agent/own-work
+  approvals present an on-screen card. A card is answered by a click, by speech (the model calls
+  `answer_confirm` only after speech that arrived after the card appeared and is not the model's own
+  TTS echo), or by a typed yes/no in typing mode. Duplicate download calls reuse the active
+  task/pending card. Long work returns a short tool result and reports completion with
+  `input.standalone_event`.
 - The deploy/start confirmation card shows the VRAM fit estimate and notes the model that will be
   stopped. Deploying a model ends the current voice call and can take the Pilot's engine offline;
   stopping the Pilot is either confirmed on the card or explicitly requested, and nothing else on
@@ -217,15 +359,27 @@ no control characters).
   fake PolyStrata/omni processes (compiled from `tools/fake-live-hybrid-engine.rs` by `rustc`) covering
   budget formula, layout/model choice, startup order, readiness, failures, mutual kill, full
   start/WS/stop and pure-llama.cpp fallback when `strata-poly` is absent.
-- `node --test crates/plinth-desktop/tools/test-live.mjs` (and the full `tools/test-*.mjs` suite).
+- `node --test crates/plinth-desktop/tools/test-live.mjs` (and the full `tools/test-*.mjs` suite);
+  it includes `setup.rs` tests for step order, cancel/resume, reuse of verified existing files,
+  free-space refusal and non-blocking Pi failure, plus UI tests for the one-click line, progress,
+  cancel/resume, errors, both languages and catalogs.
 - `node tools/proof-live-beta.mjs <outDir>` (from `crates/plinth-desktop`, with the demo backend and
-  `tools/ui-in-edge.mjs`) renders the Live page, cards, conversation record and chat voice input in
-  Edge for layout/text/state screenshots and checks.
+  `tools/ui-in-edge.mjs`) renders the Live page, cards, conversation record, one-click setup states
+  and chat voice input in Edge for layout/text/state screenshots and checks.
+- `node tools/proof-live-setup-local.mjs <outDir>` (from `crates/plinth-desktop`, after
+  `cargo build -p plinth-desktop --features custom-protocol`) drives the real installed UI in a
+  WebView window against a local HTTP fake registry with tiny GGUF-model files: no request before
+  the click, engine/local-Pi reuse, existing companion reuse, progress, leaving the page, cancel +
+  Resumable Range and an unreachable-source error. It uses isolated data/library folders and no GPU.
+- `node tools/proof-live-stage.mjs <outDir>` (from `crates/plinth-desktop`, same build) captures the
+  real window stage at 1024x700, 1280x800, 1920x1080 and 720x400 narrow, in en light and zh-CN dark,
+  for missing, downloading, paused, failed and ready; it asserts the orb is visible and centred for
+  each state, the size line stays in view, and two frames one second apart differ (orb alive).
 - Real-engine ignored tests (require `PLINTH_LIVE_ENGINE_DIR` and `PLINTH_LIVE_MODEL_DIR`; with the
   hybrid engine folder set the first runs FIT/PolyStrata end-to-end):
   `live_e2e_real_engine_voice_asks_hardware_tool_and_speaks_answer` and
   `live_e2e_real_engine_voice_asks_start_model_confirmation_then_starts`. They print per-unit
   `response.unit.metrics` wall-clock p50/p95 for measurement.
 
-Not verified in this pilot: real microphone / echo / camera hardware, real 16G consumer card
-(sm_120 build), release engine-component packaging, and LAN/remote access (out of scope).
+Not verified in this pilot: real microphone / echo / camera hardware, release engine-component
+packaging, and LAN/remote access (out of scope).

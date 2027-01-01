@@ -32,6 +32,22 @@ use sha2::{Digest, Sha256};
 use crate::error::{Error, Result};
 
 pub const LOCAL_MAX_BODY: usize = 64 << 20;
+
+/// The body limit the gateway on this PC gives a request: [`LOCAL_MAX_BODY`] while it is loopback only, and the
+/// settings' own `remote.max_body_mib` once LAN mode is on (issue #781).
+///
+/// The chat measures the request it is about to send against this number *before* it sends it, so a request that would
+/// meet the gateway's bare `request_too_large` is refused first with a sentence that names the pictures the
+/// conversation keeps. Reading the limit from here is what keeps the two from drifting: the gateway stays the last
+/// word and nothing here raises it.
+pub fn body_limit(remote: &plinth_runtime::settings::RemoteSettings) -> usize {
+    if remote.enabled {
+        remote.max_body_mib as usize * (1 << 20)
+    } else {
+        LOCAL_MAX_BODY
+    }
+}
+
 const WINDOW: Duration = Duration::from_secs(60);
 const MAX_TRACKED_IPS: usize = 4096;
 
@@ -111,7 +127,7 @@ impl SecurityConfig {
             loopback_exempt: r.loopback_exempt,
             management_remote: r.management_remote,
             management_key: r.management_key.clone(),
-            max_body_bytes: r.max_body_mib as usize * (1 << 20),
+            max_body_bytes: body_limit(r),
             auth_failures_per_minute: r.auth_failures_per_minute,
             extension_origin,
             extension_inference_key: if has_extension { r.access_key.clone().filter(|k| !k.is_empty()) } else { None },
@@ -798,6 +814,26 @@ mod tests {
         // Row 73 of the limits audit: a remote client may send the image a local client can (64 MiB, from the settings default).
         assert_eq!(c.max_body_bytes, plinth_runtime::settings::DEFAULT_REMOTE_MAX_BODY_MIB as usize * (1 << 20));
         assert_eq!(c.max_body_bytes, 64 << 20);
+    }
+
+    /// Issue #781: the number the chat measures its own request against before it sends has to be the number this
+    /// gateway enforces, whatever the settings say. It is read from here so the two cannot drift, and it is never a
+    /// bigger number than the gateway's: a request the gateway would refuse is refused before it is sent, not after.
+    #[test]
+    fn the_body_limit_the_chat_reads_is_the_one_the_gateway_enforces() {
+        let mut s = plinth_runtime::Settings::default();
+        // loopback only: 64 MiB, and the settings' own remote setting changes nothing while LAN mode is off
+        assert_eq!(body_limit(&s.remote), LOCAL_MAX_BODY);
+        s.remote.max_body_mib = 8;
+        assert_eq!(body_limit(&s.remote), LOCAL_MAX_BODY, "LAN mode is off, so the remote setting does not apply yet");
+        // LAN mode on: the settings' own number, in both directions
+        s.remote.enabled = true;
+        assert_eq!(body_limit(&s.remote), 8 << 20);
+        assert_eq!(SecurityConfig::from_settings(&s).unwrap().max_body_bytes, body_limit(&s.remote));
+        s.remote.max_body_mib = 256;
+        assert_eq!(body_limit(&s.remote), 256 << 20);
+        assert_eq!(SecurityConfig::from_settings(&s).unwrap().max_body_bytes, body_limit(&s.remote));
+        assert_eq!(LOCAL_MAX_BODY, 64 << 20, "the local limit itself is not raised here");
     }
 
     /// The owner's 0.1.7 decision: with LAN mode on and no key required, a private LAN client needs nothing, on both

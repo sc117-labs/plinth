@@ -41,7 +41,7 @@ use crate::library::{utc_iso, Library};
 use crate::llama_cpp::{builds, catalog};
 use crate::types::*;
 
-pub use github::{FetchOrigin, GithubClient, RateLimitInfo, RateLimitNotice};
+pub use github::{FetchOrigin, GithubClient, RateLimitInfo, RateLimitKind, RateLimitNotice};
 pub use issues::{IssueState, IssueStatus};
 pub use smoke::{SmokeKind, SmokeReport, SmokeStep};
 
@@ -596,6 +596,9 @@ impl Updater {
     fn clear_check_cache(&self) {
         self.manifest.clear();
         *self.converter_cache.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        // A forced/manual check starts a fresh round: a locally cooled official primary quota may be
+        // probed once against the free `/rate_limit` endpoint for the key that is actually used.
+        self.gh.begin_manual_refresh();
     }
 
     // ---- checking ------------------------------------------------------------------------

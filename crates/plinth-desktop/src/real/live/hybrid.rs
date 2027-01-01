@@ -538,6 +538,8 @@ pub async fn launch(
     eff: &Value,
     temp_dir: &Path,
     gen: u64,
+    mut voice_root: Option<PathBuf>,
+    voice_id: Option<String>,
 ) -> Result<LaunchedHybrid, String> {
     let server_exe = layout.server_exe.clone().ok_or_else(|| "omni server binary not found".to_string())?;
     let poly_exe = layout.poly_exe.clone().ok_or_else(|| "PolyStrata binary not found".to_string())?;
@@ -587,6 +589,8 @@ pub async fn launch(
             temp_dir: temp_dir.to_path_buf(),
             params: eff.clone(),
             generation: gen,
+            voice_root: voice_root.take(),
+            voice_id,
         });
         poly_pid
     };
@@ -800,7 +804,7 @@ pub async fn supervise(app: Arc<App>, handle: AppHandle, gen: u64) {
         if let Some(s) = sess {
             s.stop();
         }
-        super::tools::expire_confirmations(&app, &handle, "engine_exit");
+        super::cancel_call_work(&app, &handle, "engine_exit");
         eng.kill_owned().await;
         if app.live.gen.load(Ordering::SeqCst) == gen {
             let _ = handle.emit("live://event", json!({ "type": "live.failed", "code": "live_engine_exited", "detail": reason }));

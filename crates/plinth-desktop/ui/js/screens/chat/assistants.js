@@ -28,13 +28,21 @@ export function ensure() {
 export function again() { asked = null; return ensure(); }
 const take = (all) => ({ default: all.default, assistants: all.assistants || [], snippets: all.snippets || [] });
 
+const savedListeners = new Set();
+/** Called after a successful whole-library save, so other views of the shared file (the Live/Pi prompt pickers) refresh. */
+export const onSaved = (fn) => { savedListeners.add(fn); return () => savedListeners.delete(fn); };
+
 let last = Promise.resolve();
-/** Changes a copy of everything and saves it. One save after the other, each with what the one before has made. Fails as the command does. */
+/** Changes a copy of everything and saves it. One save after the other, each with what the one before has made. The current
+ *  library is read first so a change written elsewhere (Live/Pi custom prompts) is merged rather than overwritten by a stale
+ *  whole-library copy. Fails as the command does. */
 export function save(change) {
   const run = last.then(async () => {
-    const { assistants, snippets } = lib, next = structuredClone({ default: lib.default, assistants, snippets });
+    const { default: usual, assistants, snippets } = take(await api.chatsAssistants());
+    const next = structuredClone({ default: usual, assistants, snippets });
     change(next);
     Object.assign(lib, take(await api.chatsSaveAssistants(next)));
+    for (const fn of savedListeners) { try { fn(); } catch { /* a listener is only a refresh */ } }
     tell();
   });
   last = run.catch(() => {});

@@ -465,7 +465,7 @@ function arrive(el, index) {
   const delay = ms('--motion-stagger-tight') * index;
   const duration = ms('--motion-base');
   const y = px('--motion-shift-sm');
-  const start = el.matches('button, .next-step') ? num('--motion-press-opacity') : 1 - num('--motion-press-opacity');
+  const start = el.matches('button') ? num('--motion-press-opacity') : 1 - num('--motion-press-opacity');
   return el.animate(travel(0, -y, { dock: true }).map(({ y: dy, offset }) => ({
     translate: '0 ' + (y + dy) + 'px', opacity: start + (1 - start) * offset, offset,
   })), { duration, delay, fill: 'backwards' });
@@ -562,10 +562,10 @@ export function studioMotion(root) {
     }
     const load = $('#slab-load', panel);
     if (load && !$('#slab-load', slab)) track('#sl-load-text', arrive($('#sl-load-text', load), 1));
-    const steps = grid.querySelectorAll('.next-step');
-    next.querySelectorAll('.next-step').forEach((row, i) => {
+    const steps = grid.querySelectorAll('.flow-step');
+    next.querySelectorAll('.flow-step').forEach((row, i) => {
       if (row.textContent !== steps[i]?.textContent) {
-        track('.next-step:nth-child(' + (i + 2) + ')', arrive(row, i + 1));
+        track('.flow-steps > li:nth-child(' + (i + 1) + ') .flow-step', arrive(row, i));
       }
     });
   };
