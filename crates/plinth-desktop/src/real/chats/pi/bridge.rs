@@ -250,8 +250,11 @@ async fn handle(
         Err(e) => return refuse_message(&mut stream, "503 Service Unavailable", e.code.as_str()).await,
     };
 
-    // The conversation's system prompt, parameters and thinking follow the same rules as ordinary local chat.
-    if let Some(system) = own.system(None) {
+    // The selected Pi persona and any per-conversation prompt precede Pi's own system prompt. The fixed Pi rules,
+    // tool allowlist and confirmation gate are appended/enforced by code, so a custom prompt cannot remove them.
+    let selected = super::super::prompts::active_prompt(&app, super::super::prompts::PromptMode::Pi).await;
+    let system = super::super::prompts::pi_system(&selected, own.system_prompt.as_deref());
+    {
         let messages = body["messages"].as_array_mut().expect("checked above");
         let first_system = messages.first_mut().filter(|m| m["role"] == "system");
         if let Some(first) = first_system {

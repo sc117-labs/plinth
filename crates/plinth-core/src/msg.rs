@@ -623,6 +623,9 @@ codes! {
     ChatToolsRepeat = "chat_tools_repeat" [] WhatWhy;
     ChatMcpFailed = "chat_mcp_failed" ["server", "detail"] WhatWhy;
     ChatSearchKey = "chat_search_key" [] WhatWhy;
+    ChatPromptTooLong = "chat_prompt_too_long" ["max"] WhatWhy;
+    ChatPromptInvalid = "chat_prompt_invalid" [] WhatWhy;
+    ChatPromptBuiltin = "chat_prompt_builtin" [] WhatWhy;
     // Pi Agent mode (pure chat first): the host only starts Pi when the executable was given to it, and it never
     // silently falls back to ordinary chat or another model when Pi cannot run.
     PiUnavailable = "pi_unavailable" [] WhatWhy;

@@ -5,6 +5,7 @@ import { t, ta, raw, msgText, parseCoded } from '../i18n.js';
 import { infoButton } from './info.js';
 import { agentSettingsHtml } from './agentview.js';
 import { voiceSectionHtml } from './voices.js';
+import { promptPickerHtml } from '../prompts.js';
 
 const GB = 1e9;
 
@@ -287,6 +288,10 @@ export function settingsBody(status, dl, compDl, voiceDl) {
     <section class="live-sheet-section" aria-labelledby="live-voice-t">
       <h3 class="t-item" id="live-voice-t">${esc(t('live.voice_title'))}</h3>
       <div id="live-voice-box">${voiceSectionHtml(status, voiceDl, false)}</div>
+    </section>
+    <section class="live-sheet-section" id="live-prompt-section" aria-labelledby="live-prompt-t">
+      <div class="live-label-row"><h3 class="t-item" id="live-prompt-t">${esc(t('live.prompt_title'))}</h3></div>
+      <div id="live-prompt-box">${promptPickerHtml('live')}</div>
     </section>
     <section class="live-sheet-section" aria-labelledby="live-status-t">
       <h3 class="t-item" id="live-status-t">${esc(t('live.status_title'))}</h3>

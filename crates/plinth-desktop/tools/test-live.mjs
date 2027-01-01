@@ -1228,8 +1228,8 @@ test('preset voices: built-in default, pinned on-demand downloads, restart line 
   assert.match(engine, /fn session_init_message_with_voice/);
   assert.match(engine, /"kind": "audio"/);
   assert.match(engine, /模仿音频样本的音色并生成新的内容/);
-  assert.match(mod, /session_init_message_with_context\(input_mode, max_tokens, recap\.as_deref\(\)\)/);
-  assert.match(mod, /session_init_message_with_voice\(input_mode, max_tokens, recap\.as_deref\(\), Some\(ref_b64\)\)/);
+  assert.match(mod, /session_init_message_with_context_prompt\(input_mode, max_tokens, recap\.as_deref\(\), Some\(&call_prompt\)\)/);
+  assert.match(mod, /session_init_message_with_voice_prompt\(input_mode, max_tokens, recap\.as_deref\(\), Some\(ref_b64\), Some\(&call_prompt\)\)/);
   assert.match(mod, /check_voice_dir/);
   assert.match(mod, /live_voice_unlinkable/);
   assert.match(mod, /VoiceOverlayGuard/);

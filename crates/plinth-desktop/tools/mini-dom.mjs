@@ -96,6 +96,7 @@ class Element extends Node {
   offsetWidth = 0;
   constructor(tag) {
     super();
+    this._listeners = new Map();
     this.nodeName = tag.toUpperCase();
     if (tag === 'template') this.content = new Fragment();
     const { attrs } = this;
@@ -119,12 +120,29 @@ class Element extends Node {
   get nextElementSibling() { let n = this.nextSibling; while (n && n.nodeType !== 1) n = n.nextSibling; return n; }
   matches(sel) { return matches(this, sel); }
   closest(sel) { for (let n = this; n?.nodeType === 1; n = n.parentNode) if (n.matches(sel)) return n; return null; }
-  addEventListener() {}
-  removeEventListener() {}
+  addEventListener(type, fn) {
+    if (!this._listeners.has(type)) this._listeners.set(type, new Set());
+    this._listeners.get(type).add(fn);
+  }
+  removeEventListener(type, fn) { this._listeners.get(type)?.delete(fn); }
+  dispatchEvent(ev) {
+    const event = { preventDefault() {}, stopPropagation() {}, ...ev, type: ev.type, target: ev.target ?? this };
+    for (const fn of [...(this._listeners.get(event.type) || [])]) fn(event);
+    return true;
+  }
+  showModal() { this.open = true; }
+  close(value) { this.open = false; this.dispatchEvent({ type: 'close', returnValue: value }); }
   focus() { document.activeElement = this; }
   getBoundingClientRect() { return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 }; }
   select() {}
-  get value() { return this.typed ?? (this.nodeName === 'TEXTAREA' ? this.textContent : this.getAttribute('value') || ''); }
+  get value() {
+    if (this.nodeName === 'SELECT') {
+      if (this.typed !== undefined) return this.typed;
+      const opts = this.querySelectorAll('option');
+      return (opts.find((o) => o.hasAttribute('selected')) || opts[0])?.getAttribute('value') || '';
+    }
+    return this.typed ?? (this.nodeName === 'TEXTAREA' ? this.textContent : this.getAttribute('value') || '');
+  }
   set value(v) { this.typed = v; }
   get innerHTML() {
     const out = (n) => {

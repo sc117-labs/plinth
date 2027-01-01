@@ -7,7 +7,11 @@ use base64::prelude::{Engine, BASE64_STANDARD};
 use plinth_core::{hash::sha256_bytes, msg::io_coded};
 use plinth_runtime::settings::ChatSettings;
 use serde::{de::DeserializeOwned, Deserialize, Deserializer, Serialize};
-use std::{fs, io::Write, path::{Path, PathBuf}};
+use std::{
+    fs, io::Write,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 /// The assistant that is always there. It has no name of its own unless the user gives it one: the page has the word.
 const PLAIN: &str = "plain";
@@ -96,7 +100,30 @@ impl Library {
         }
         self
     }
+
+    /// The custom prompts of Live and Pi are the saved assistants, except `plain` and the ones without a prompt.
+    fn prompt_entries(&self) -> Vec<PromptEntry> {
+        self.assistants
+            .iter()
+            .filter(|a| a.id != PLAIN && !a.system_prompt.trim().is_empty())
+            .map(|a| PromptEntry { id: a.id.clone(), name: a.name.clone(), system_prompt: a.system_prompt.clone() })
+            .collect()
+    }
+
+    fn find_prompt(&self, id: &str) -> Option<&Assistant> {
+        self.assistants.iter().find(|a| a.id == id && a.id != PLAIN)
+    }
 }
+
+/// One prompt that Live or Pi can select: a saved assistant with a non-empty system prompt.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct PromptEntry {
+    pub id: String,
+    pub name: String,
+    pub system_prompt: String,
+}
+
+static NEXT_PROMPT: AtomicU64 = AtomicU64::new(1);
 
 /// What the file says. One that is no JSON of ours (edited by hand, with a comma missing) is kept under another name, which is the second
 /// answer: the next save would write over it. The `first` time after a start it also removes the pictures that are not used any more. Not
@@ -265,4 +292,64 @@ pub(super) async fn save(app: &App, library: Library) -> Result<Value, Coded> {
 
 pub(super) async fn cover(app: &App, name: String) -> Result<Vec<u8>, Coded> {
     in_folder(app, false, move |chat, _, _| picture(chat, &name)).await
+}
+
+/// The saved custom prompts. Reusing the assistants file keeps one prompt library for Chat, Live and Pi.
+pub(super) async fn prompt_list(app: &App) -> Result<Vec<PromptEntry>, Coded> {
+    let (library, _) = in_folder(app, true, load).await?;
+    Ok(library.prompt_entries())
+}
+
+/// Creates a saved prompt (no id) or changes only the name and prompt of an existing assistant, keeping its pictures,
+/// parameters and model. Returns the saved entry.
+pub(super) async fn prompt_save(app: &App, id: Option<&str>, name: String, system_prompt: String) -> Result<PromptEntry, Coded> {
+    let id = id.map(str::to_string);
+    in_folder(app, false, move |chat, settings, _| {
+        let (mut library, _) = load(chat, settings, false)?;
+        let id = match id {
+            Some(id) => {
+                let Some(a) = library.assistants.iter_mut().find(|a| a.id == id && a.id != PLAIN) else {
+                    return Err(Coded::new(Code::ChatNotFound));
+                };
+                a.name = name;
+                a.system_prompt = system_prompt;
+                a.id.clone()
+            }
+            None => {
+                let now = plinth_chatstore::now_ms();
+                let mut candidate = format!("prompt-{now}-{}", NEXT_PROMPT.fetch_add(1, Ordering::Relaxed));
+                let mut n = 1u32;
+                while library.assistants.iter().any(|a| a.id == candidate) {
+                    candidate = format!("prompt-{now}-{n}");
+                    n += 1;
+                }
+                library.assistants.push(Assistant {
+                    id: candidate.clone(),
+                    name,
+                    system_prompt,
+                    ..Assistant::default()
+                });
+                candidate
+            }
+        };
+        let saved = store(chat, library, settings)?;
+        let entry = saved.find_prompt(&id).cloned().ok_or_else(|| Coded::new(Code::ChatNotFound))?;
+        Ok(PromptEntry { id: entry.id, name: entry.name, system_prompt: entry.system_prompt })
+    })
+    .await
+}
+
+/// Deletes a saved prompt. `plain` and an unknown id are refused; the caller falls back to the default when it was selected.
+pub(super) async fn prompt_delete(app: &App, id: &str) -> Result<(), Coded> {
+    let id = id.to_string();
+    in_folder(app, false, move |chat, settings, _| {
+        let (mut library, _) = load(chat, settings, false)?;
+        let Some(at) = library.assistants.iter().position(|a| a.id == id && a.id != PLAIN) else {
+            return Err(Coded::new(Code::ChatNotFound));
+        };
+        library.assistants.remove(at);
+        store(chat, library, settings)?;
+        Ok(())
+    })
+    .await
 }

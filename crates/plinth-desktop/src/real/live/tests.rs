@@ -1344,6 +1344,16 @@ async fn context_full_auto_renews_with_recap_and_expires_old_cards() {
     conversation::ensure_doc(&app, "conv-test").unwrap();
     conversation::append_entry(&app, "conv-test", "assistant", "之前帮用户看了显卡：RTX 4080 SUPER，32 GiB 显存；正在下载 MiniCPM-o-5_5-Q4_K_M.gguf", None, None);
     assert_eq!(super::collect_reply(&app, 1, &json!({"type":"response.spoken.delta","steps":[{"kind":"text","text":"半句回答"}]})), None);
+    // The call's prompt snapshot (not a selection changed mid-call) is used for the context-full renewal, while the
+    // next call reads the new selection.
+    {
+        use crate::real::chats::prompts::{self, PromptMode};
+        let (_, _) = prompts::save_for(&app, None, "Snapshot".into(), "Snapshot persona for this call.".into()).await.unwrap();
+        let (next_id, _) = prompts::save_for(&app, None, "Next".into(), "Next call persona.".into()).await.unwrap();
+        prompts::select_for(&app, PromptMode::Live, &next_id).await.unwrap();
+        *app.live.call_prompt.lock().unwrap() = "Snapshot persona for this call.".into();
+        assert_eq!(prompts::active_prompt(&app, PromptMode::Live).await, "Next call persona.");
+    }
     // The raw backend handler intercepts context_full: no session_closed/socket_closed error events reach the page.
     tools::handle_server_event(app.clone(), handle.clone(), 1, json!({"type":"session.closed","reason":"context_full"})).await;
     let evs = wait_events_until(&events, std::time::Duration::from_secs(10), |evs| evs.iter().any(|e| e["type"] == "live.context_renewed")).await;
@@ -1371,6 +1381,10 @@ async fn context_full_auto_renews_with_recap_and_expires_old_cards() {
     assert_eq!(inits[0]["type"], "session.init");
     let seg = &inits[0]["payload"]["system"]["segments"];
     assert_eq!(seg.as_array().unwrap().len(), 4);
+    let prompt_text = seg[1]["text"].as_str().unwrap();
+    assert!(prompt_text.contains("Snapshot persona for this call."), "the renewal keeps the call's prompt snapshot: {prompt_text}");
+    assert!(!prompt_text.contains("Next call persona."), "a selection changed mid-call applies to the next call only: {prompt_text}");
+    assert!(prompt_text.contains("answer_confirm"), "the fixed rules stay appended to the custom persona");
     assert!(seg[2]["text"].as_str().unwrap().contains("之前帮用户看了显卡"), "recap was sent in the new session.init");
     assert!(seg[2]["text"].as_str().unwrap().contains("MiniCPM-o-5_5-Q4_K_M.gguf"));
     // The new session's outbound channel works.

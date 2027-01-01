@@ -68,6 +68,9 @@ pub struct Live {
     /// Serializes changing the chosen engine folder (`live_engine_dir`) with superseded-folder
     /// cleanup, so cleanup's protected-path snapshot and removal cannot interleave a new choice.
     pub path_gate: tokio::sync::Mutex<()>,
+    /// The selected Live prompt snapshot of the current call, so a context-full renewal keeps the prompt the call
+    /// started with and a selection change applies to the next call.
+    pub call_prompt: std::sync::Mutex<String>,
 }
 
 impl Live {
@@ -93,6 +96,7 @@ impl Live {
             voice: vconfirm::VoiceState::default(),
             speech: speech::SpeechBridge::new(),
             path_gate: tokio::sync::Mutex::new(()),
+            call_prompt: std::sync::Mutex::new(String::new()),
         }
     }
 }
@@ -598,11 +602,12 @@ pub async fn renew_after_context_full(app: &Arc<App>, handle: &AppHandle, gen: u
     // while the selection changes, and renewal must keep the reference the engine was launched with.
     let engine_voice = { app.live.engine.lock().await.as_ref().and_then(|eng| eng.voice_id.clone()) };
     let voice_ref_b64 = engine_voice.as_deref().and_then(|id| voices::reference_b64(&root, id).ok());
+    let call_prompt = app.live.call_prompt.lock().unwrap_or_else(|p| p.into_inner()).clone();
     // Give the server a moment to release the old single active session after the close frame.
     tokio::time::sleep(Duration::from_millis(350)).await;
     let mut init = match voice_ref_b64.as_deref() {
-        Some(ref_b64) => engine::session_init_message_with_voice(&input_mode, max_tokens, Some(&summary), Some(ref_b64)),
-        None => engine::session_init_message_with_context(&input_mode, max_tokens, Some(&summary)),
+        Some(ref_b64) => engine::session_init_message_with_voice_prompt(&input_mode, max_tokens, Some(&summary), Some(ref_b64), Some(&call_prompt)),
+        None => engine::session_init_message_with_context_prompt(&input_mode, max_tokens, Some(&summary), Some(&call_prompt)),
     };
     agent::augment_session_init(app, &mut init).await;
     let mut last_err = String::new();
@@ -812,6 +817,8 @@ pub async fn start_with_options(
     // that may block calling the Pilot back.
     let (conversation_id, existing_conversation) = conversation::load_or_new(app, requested_conversation)?;
     let recap = existing_conversation.as_ref().map(conversation::build_recap).filter(|r| !r.trim().is_empty());
+    // Read the selected prompt for this call now; renewal reuses this snapshot instead of reading it again.
+    let call_prompt = super::chats::prompts::active_prompt(app, super::chats::prompts::PromptMode::Live).await;
     let mut running_instance = {
         let inst = app.instance.lock().unwrap();
         matches!(inst.state, "starting" | "running").then(|| inst.clone())
@@ -1081,9 +1088,10 @@ pub async fn start_with_options(
         },
         None => None,
     };
+    *app.live.call_prompt.lock().unwrap_or_else(|p| p.into_inner()) = call_prompt.clone();
     let mut init_msg = match voice_ref_b64.as_deref() {
-        Some(ref_b64) => engine::session_init_message_with_voice(input_mode, max_tokens, recap.as_deref(), Some(ref_b64)),
-        None => engine::session_init_message_with_context(input_mode, max_tokens, recap.as_deref()),
+        Some(ref_b64) => engine::session_init_message_with_voice_prompt(input_mode, max_tokens, recap.as_deref(), Some(ref_b64), Some(&call_prompt)),
+        None => engine::session_init_message_with_context_prompt(input_mode, max_tokens, recap.as_deref(), Some(&call_prompt)),
     };
     agent::augment_session_init(app, &mut init_msg).await;
     let client = match engine::connect_backend(port, init_msg).await {

@@ -14,6 +14,7 @@ import { setupView, setupPanelHtml, setupPiNoteHtml } from '../live/setup.js';
 import { orbModuleHtml, orbStateFor, applyOrbModule } from '../live/orb.js';
 import { infoButton, toggleInfo, watchInfos } from '../live/info.js';
 import { voiceSectionHtml, voiceReady } from '../live/voices.js';
+import * as prompts from '../prompts.js';
 import { S, refresh as refreshStore, invalidateInstancesScope } from '../store.js';
 
 const { call } = session;
@@ -1259,6 +1260,7 @@ function setupTier() {
 }
 
 const ACTIONS = {
+  ...prompts.actions,
   'live-start': () => { if (el()) void startFlow(el()); },
   // End, interrupt and mute also work from the top-bar pill, with the page not drawn.
   'live-stop': () => { void stopFlow(); },
@@ -1321,6 +1323,7 @@ const ACTIONS = {
   'live-open-settings': () => {
     const root = el();
     if (!root) return;
+    void prompts.ensure();
     openDlg($('#dlg-live-settings', root));
     void refreshDevices(root);
     // What is on this PC may have changed since the page opened.
@@ -1513,6 +1516,7 @@ export function onInput(e) {
 }
 
 export function onChange(e) {
+  if (prompts.onChange(e)) return;
   const root = el();
   if (root && view && e.target?.id === 'live-model-tier') {
     setTier(e.target.value);
@@ -1532,6 +1536,7 @@ export async function render() {
   if (!root) return;
   leaveView();
   const mine = ++generation;
+  void prompts.ensure();
   let status;
   let listenError = null;
   try {

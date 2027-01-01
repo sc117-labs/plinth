@@ -5,6 +5,7 @@ mod assistants;
 mod compact;
 mod digest;
 mod own;
+mod prompts;
 mod pi;
 mod pi_real;
 mod pi_tools;

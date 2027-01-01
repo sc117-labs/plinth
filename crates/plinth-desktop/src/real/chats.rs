@@ -11,6 +11,7 @@ pub mod cmds;
 mod compact;
 pub(super) mod own;
 mod pi;
+pub(crate) mod prompts;
 pub(crate) mod search;
 mod tools;
 mod turn;

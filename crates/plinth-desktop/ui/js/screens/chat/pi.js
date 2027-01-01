@@ -9,6 +9,8 @@ import * as chats from './chats.js';
 import * as targets from './targets.js';
 import { templateNoTools } from './tools.js';
 import { piComponent, ensure as ensurePi, install as installPi, cancel as cancelPi } from '../../pi-component.js';
+import * as prompts from '../../prompts.js';
+import { promptPickerHtml } from '../../prompts.js';
 
 export const modeOf = (v) => (chats.settingsOf(v)?.mode === 'pi' ? 'pi' : 'chat');
 export const isPi = (v) => modeOf(v) === 'pi';
@@ -130,6 +132,8 @@ export function barHtml(c) {
     state = `<button type="button" class="btn btn-pebble sm" id="chat-pi-open" popovertarget="chat-pi-drawer" aria-haspopup="dialog" title="${ta('chats.pi_settings')}">${ico(off ? 'tuning' : PERM_ICON[perm], true)}<span>${esc(label)}</span>${ico('chevron-right', true)}</button>`;
     if (!off && perm === 'full') state += `<span class="t-meta chat-pi-risk">${ico('warning', true)}${t('chats.pi_full_risk')}</span>`;
   }
+  if (mode === 'pi') void prompts.ensure();
+  const prompt = mode === 'pi' ? promptPickerHtml('pi', { inline: true, withLabel: true }) : '';
   const sw = `<div class="chat-pi-bar">
     <div class="chat-pi-mode">
       <span class="lbl">${t('chats.pi_mode_label')}</span>
@@ -139,6 +143,7 @@ export function barHtml(c) {
       </div>
       ${infoButton(t('chats.pi_about'), infoLine('eye', t('chats.pi_about_read')) + infoLine('chat', t('chats.pi_about_ask')) + infoLine('flask', t('chats.pi_about_beta')))}
       ${state}
+      ${prompt}
     </div>
     ${temp ? `<p class="t-meta chat-pi-temp-note" role="note">${t('chats.pi_temporary_reason')}</p>` : ''}
   </div>`;
@@ -267,6 +272,7 @@ async function pickWorkspace(v) {
 }
 
 export function onChange(e) {
+  if (prompts.onChange(e)) return true;
   const tgt = e.target;
   if (tgt?.id === 'chat-pi-tools') {
     void saveTools(S.chat, !!tgt.checked);
@@ -502,6 +508,7 @@ async function saveTools(v, on) {
 }
 
 export const actions = {
+  ...prompts.actions,
   'pi-mode-chat'() { return setMode(S.chat, 'chat'); },
   'pi-install'() { return piComponentInstall(); },
   'pi-install-cancel'() { return cancelPi(); },
