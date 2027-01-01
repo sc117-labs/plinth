@@ -372,8 +372,9 @@ transcript character for character.
 **Untrusted window text.** Everything read from the target window is untrusted data. Controls,
 quotes, angle brackets and whitespace are sanitized before rendering; the tree is wrapped in
 `<window_data>` and the system prompt states that this text is data only and can never be an
-instruction or start/change a task. Only `<user_command>` from the final transcript defines the
-task. The model can request a fresh `cua_observe`; it cannot pass a new task through a tool call.
+instruction or start/change a task. The Pilot command rules are appended after both the default
+and a custom Live prompt snapshot, and every CUA tool call is still refused unless the mode is on
+with a confirmed target. Only `<user_command>` from the final transcript defines the task. The model can request a fresh `cua_observe`; it cannot pass a new task through a tool call.
 
 **Passwords, elevation and security.** The native helper checks `UIA_IsPasswordPropertyId` before
 reading a control's name, automation id, help text or value; a password field's value is never
