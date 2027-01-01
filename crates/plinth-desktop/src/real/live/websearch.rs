@@ -1,8 +1,9 @@
-//! The Live model's web_search tool. It uses the same saved search service (provider and key in the Credential
-//! Manager), request validation, timeout, consent rule and result format as web search in Chat Pi mode (#771).
-//! Every search asks the user first (click or voice answer_confirm) unless Full access is on; the service is
-//! re-read after confirmation, and a changed provider or key refuses the call before any request goes out.
-//! The key never enters the card, the events, the conversation record or logs.
+//! The Live model's web_search tool. It uses the same shared search entry point (settings, provider call or browser
+//! fallback, consent rule, result format) as ordinary chat and Pi mode. Every search asks the user first (click or
+//! voice answer_confirm) unless Full access is on; the confirmation names every possible recipient for Auto (Bing,
+//! DuckDuckGo Lite and AnySearch anonymously); the service is re-read after confirmation, and a changed provider or
+//! key refuses the call before any request goes out. The key never enters the card, the events, the conversation
+//! record or logs.
 
 use super::super::chats::{self, search as search_backend};
 use super::super::state::App;
@@ -88,10 +89,20 @@ async fn wait_session_gone(app: &Arc<App>, target: &SessionTarget) {
 /// Calls the shared Chat web search entry point once and parses its formatted result into sources.
 async fn call_chat_search(app: &Arc<App>, query: &str, config: Option<&search_backend::Config>) -> Result<(String, Vec<Value>), (String, String)> {
     let Some(config) = config else {
-        // No API key: the shared search entry point added with the shared web search module handles this case
-        // (Plinth searches with the system browser). Do not refuse just because no key is saved.
+        // No API key: the shared search entry point's Auto (browser) fallback handles it. Do not refuse just because
+        // no key is saved.
         return search_via_shared_entry(app, query).await;
     };
+    run_shared_entry(app, config, query).await
+}
+
+/// The no-API-key branch: call the same shared entry point with Auto, which searches through the system browser (or
+/// its direct Bing fallback) without asking for a key.
+async fn search_via_shared_entry(app: &Arc<App>, query: &str) -> Result<(String, Vec<Value>), (String, String)> {
+    run_shared_entry(app, &search_backend::Config::auto(), query).await
+}
+
+async fn run_shared_entry(app: &Arc<App>, config: &search_backend::Config, query: &str) -> Result<(String, Vec<Value>), (String, String)> {
     let proxy = app.settings().proxy;
     let base = app.chats.search_base_hint();
     let timeout = app.chats.search_timeout();
@@ -102,16 +113,6 @@ async fn call_chat_search(app: &Arc<App>, query: &str, config: Option<&search_ba
         }
         Err(f) => Err((f.message, f.log)),
     }
-}
-
-/// The no-API-key branch: the shared chat search module's browser fallback is wired in here by its own PR.
-/// Until that lands, report plainly that search failed instead of refusing the tool as unsupported or adding
-/// a second search path or provider here.
-async fn search_via_shared_entry(_app: &Arc<App>, _query: &str) -> Result<(String, Vec<Value>), (String, String)> {
-    Err((
-        "搜索失败：这次没有查到结果，请稍后再试。".to_string(),
-        "Live web search without an API key needs the shared chat web search module".to_string(),
-    ))
 }
 
 async fn run_search(app: &Arc<App>, query: &str, config: Option<search_backend::Config>, target: &SessionTarget) -> Outcome {
@@ -277,7 +278,7 @@ pub(super) async fn handle_tool_call(
     if !target.alive_in(app).await {
         return;
     }
-    let host = config.as_ref().map(|c| c.provider.host().to_string()).unwrap_or_default();
+    let host = config.as_ref().map(|c| c.consent_host().to_string()).unwrap_or_default();
     if super::agent::access(app) == Access::Full {
         let outcome = run_search(app, &query, config, target).await;
         match outcome {
@@ -496,5 +497,11 @@ mod tests {
         let new = search_backend::Config { provider: search_backend::Provider::Brave, key: "BSA-new".into() };
         assert!(check_after_confirm(Some(&old), Some(new)).is_err());
         assert!(check_after_confirm(Some(&old), None).is_err());
+        // Auto (no key) stays Auto and still searches; adding a keyed service while the card waited refuses.
+        let auto = search_backend::Config::auto();
+        assert!(check_after_confirm(Some(&auto), Some(search_backend::Config::auto())).unwrap().is_some());
+        assert!(check_after_confirm(Some(&auto), Some(old)).is_err());
+        assert!(check_after_confirm(None, Some(search_backend::Config::auto())).is_err());
+        assert_eq!(auto.consent_host(), "www.bing.com, lite.duckduckgo.com, api.anysearch.com");
     }
 }

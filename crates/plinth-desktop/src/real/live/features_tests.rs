@@ -1319,6 +1319,35 @@ fn search_setup(app: &Arc<App>, base: &str, key: &str) {
     *app.chats.search_base.lock().unwrap() = Some(base.to_string());
 }
 
+#[derive(Clone, Default)]
+struct MockBing {
+    calls: Arc<Mutex<Vec<String>>>,
+    delay_ms: Arc<std::sync::atomic::AtomicU64>,
+}
+
+async fn mock_bing_page(axum::extract::State(st): axum::extract::State<MockBing>, uri: axum::http::Uri) -> axum::response::Html<&'static str> {
+    let query = query_param(&uri, "q").unwrap_or_default();
+    st.calls.lock().unwrap().push(uri.to_string());
+    let delay = st.delay_ms.load(Ordering::SeqCst);
+    if delay > 0 && query.contains("slow") {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+    }
+    axum::response::Html(
+        r#"<ol id="b_results"><li class="b_algo"><h2><a href="https://example.com/nokey">无密钥结果</a></h2><p>无密钥摘要</p></li><li class="b_algo"><h2><a href="https://example.com/nokey2">结果二</a></h2><p>摘要二</p></li></ol>"#,
+    )
+}
+
+async fn serve_mock_bing() -> (String, MockBing, tokio::task::JoinHandle<()>) {
+    let st = MockBing::default();
+    let app = axum::Router::new().route("/", axum::routing::get(mock_bing_page)).with_state(st.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://127.0.0.1:{port}"), st, handle)
+}
+
 async fn live_search_test_app(conv: &str) -> (Arc<App>, tauri::AppHandle, Arc<Mutex<Vec<Value>>>, tokio::sync::mpsc::UnboundedReceiver<String>) {
     let d = tempfile::tempdir().unwrap();
     // Keep the TempDir alive for the whole test by leaking it deliberately (short test process).
@@ -1613,32 +1642,76 @@ async fn mocked_model_tool_call_events_route_web_search_and_work_task_to_the_rig
 
 
 #[tokio::test(flavor = "multi_thread")]
-async fn live_web_search_without_a_saved_key_asks_then_reports_a_plain_search_failure() {
+async fn live_web_search_without_a_key_names_all_recipients_then_searches_with_browser_fallback() {
+    let (base, mock, server) = serve_mock_bing().await;
     let (app, handle, events, mut rx) = live_search_test_app("conv-search-nokey").await;
+    *app.chats.search_base.lock().unwrap() = Some(base);
     tools::handle_tool_call(app.clone(), handle.clone(), 1, "call-nokey".into(), "web_search".into(), Some(json!({"query": "没有密钥的搜索"}))).await;
     let initial = next_ws(&mut rx, "awaiting result").await;
     assert_eq!(initial["type"], "input.tool_result");
     let content: Value = serde_json::from_str(initial["content"].as_str().unwrap()).unwrap();
     assert_eq!(content["status"], "awaiting_confirmation");
+    let message = content["message"].as_str().unwrap();
+    assert!(message.contains("www.bing.com") && message.contains("lite.duckduckgo.com") && message.contains("api.anysearch.com"), "{message}");
     let evs = wait_events_until(&events, Duration::from_secs(3), |evs| evs.iter().any(|e| e["type"] == "live.confirm.request")).await;
     let card = evs.iter().find(|e| e["type"] == "live.confirm.request").unwrap()["card"].clone();
     assert_eq!(card["kind"], "web_search");
-    assert!(card.get("host").is_none(), "no host is shown when no API service is saved");
+    assert_eq!(card["host"], "www.bing.com, lite.duckduckgo.com, api.anysearch.com", "the card names every possible recipient before approval");
+    assert!(mock.calls.lock().unwrap().is_empty(), "nothing is sent before the user confirms");
+    let doc = conversation::get(&app, "conv-search-nokey").unwrap();
+    assert!(doc["entries"].as_array().unwrap().iter().any(|e| e["kind"] == "confirm" && e["tool"] == "web_search" && e["status"] == "pending"), "{doc}");
     app.live.voice.note_level(0.3);
     let (ok, spoken) = super::vconfirm::answer(&app, &handle, Some(&json!({"allow": true}))).await;
     assert!(ok && spoken["status"] == "confirmed", "{spoken}");
     let said = loop {
-        let v = next_ws(&mut rx, "standalone failure").await;
+        let v = next_ws(&mut rx, "standalone search result").await;
         if v["type"] == "input.standalone_event" { break v["content"].as_str().unwrap().to_string(); }
     };
-    assert!(said.contains("搜索失败"), "{said}");
-    assert!(!said.contains("不能搜索") && !said.contains("不能联网"), "{said}");
+    assert!(said.contains("无密钥结果") && said.contains("无密钥摘要"), "{said}");
+    assert!(!said.contains("搜索失败"), "{said}");
     let evs = wait_events_until(&events, Duration::from_secs(3), |evs| {
-        evs.iter().any(|e| e["type"] == "live.tool.result" && e["name"] == "web_search" && e["ok"] == false)
+        evs.iter().any(|e| e["type"] == "live.tool.result" && e["name"] == "web_search" && e["ok"] == true)
     }).await;
-    assert!(evs.iter().any(|e| e["type"] == "live.tool.result" && e["name"] == "web_search" && e["ok"] == false));
+    let result_ev = evs.iter().find(|e| e["type"] == "live.tool.result" && e["name"] == "web_search" && e["ok"] == true).expect("search result event");
+    assert_eq!(result_ev["summary"]["sources"][0]["title"], "无密钥结果");
+    assert_eq!(result_ev["summary"]["sources"][0]["url"], "https://example.com/nokey");
+    assert!(result_ev["summary"]["host"].as_str().unwrap().contains("www.bing.com"));
+    let calls = mock.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    assert!(calls[0].contains("q="), "{}", calls[0]);
     let doc = conversation::get(&app, "conv-search-nokey").unwrap();
-    assert!(doc["entries"].as_array().unwrap().iter().any(|e| e["kind"] == "tool" && e["tool"] == "web_search" && e["status"] == "error"), "{doc}");
+    let tool_entry = doc["entries"].as_array().unwrap().iter().find(|e| e["kind"] == "tool" && e["tool"] == "web_search" && e["status"] == "ok").expect("search record entry");
+    let rec: Value = serde_json::from_str(tool_entry["text"].as_str().unwrap()).unwrap();
+    assert_eq!(rec["sources"][0]["title"], "无密钥结果");
+    assert_eq!(rec["host"], "www.bing.com, lite.duckduckgo.com, api.anysearch.com");
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn live_web_search_without_a_key_cancels_without_sending_more_when_stopped() {
+    let (base, mock, server) = serve_mock_bing().await;
+    mock.delay_ms.store(400, Ordering::SeqCst);
+    let (app, handle, events, mut rx) = live_search_test_app("conv-search-nokey-cancel").await;
+    *app.chats.search_base.lock().unwrap() = Some(base);
+    super::super::agent::set_access(&app, "full").unwrap();
+    let a = app.clone();
+    let h = handle.clone();
+    let task = tokio::spawn(async move {
+        tools::handle_tool_call(a, h, 1, "call-nokey-slow".into(), "web_search".into(), Some(json!({"query": "slow 没有密钥"}))).await;
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while mock.calls.lock().unwrap().is_empty() {
+        assert!(tokio::time::Instant::now() < deadline, "the Auto search request did not start");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    crate::real::live::stop(&app, &handle).await;
+    task.await.unwrap();
+    assert_no_model_messages(&mut rx);
+    assert!(!events.lock().unwrap().iter().any(|e| e["type"] == "live.tool.result" && e["name"] == "web_search"), "nothing is sent back after stop");
+    let doc = conversation::get(&app, "conv-search-nokey-cancel").unwrap();
+    assert!(doc["entries"].as_array().unwrap().iter().any(|e| e["kind"] == "tool" && e["tool"] == "web_search" && e["status"] == "cancelled"), "{doc}");
+    assert_eq!(mock.calls.lock().unwrap().len(), 1, "the in-flight request started once and was not retried");
+    server.abort();
 }
 
 
@@ -1672,10 +1745,10 @@ async fn repeated_identical_live_web_search_keeps_one_pending_record_and_resolve
 
 #[tokio::test(flavor = "multi_thread")]
 async fn web_search_from_an_ended_session_creates_no_card_and_sends_no_request() {
-    let (base, mock, server) = serve_mock_search().await;
+    let (base, mock, server) = serve_mock_bing().await;
     let (app, handle, events, _rx) = live_search_test_app("conv-search-ended").await;
-    search_setup(&app, &base, "BSA-live-ended-secret-0123456789");
-    // No session at generation 99 (the call already ended or was replaced).
+    *app.chats.search_base.lock().unwrap() = Some(base);
+    // No key saved: the Auto browser fallback must still respect an ended call.
     tools::handle_tool_call(app.clone(), handle.clone(), 99, "call-dead".into(), "web_search".into(), Some(json!({"query": "结束后的搜索"}))).await;
     tokio::time::sleep(Duration::from_millis(150)).await;
     assert!(mock.calls.lock().unwrap().is_empty(), "nothing is searched");
