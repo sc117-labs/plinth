@@ -13,6 +13,7 @@ let dialog = null;
 let dialogEl = null;
 const seenEvents = new WeakSet();
 const listeners = new Set();
+assistants.onSaved(() => { void ensure(true); });
 
 /** Tells callers that the selected prompt or the custom list changed. */
 export function subscribe(fn) { listeners.add(fn); return () => listeners.delete(fn); }
@@ -48,7 +49,7 @@ export function ensure(force = false) {
   loading = api.promptsGet().then((r) => {
     applyState(r);
   }).catch((error) => {
-    P.state = 'failed';
+    if (P.state !== 'ready') P.state = 'failed';
     P.error = error;
     repaint();
   }).finally(() => { loading = null; });

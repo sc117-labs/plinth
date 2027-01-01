@@ -240,6 +240,50 @@ test('prompt picker markup, default/custom selection and the small editor dialog
   assert.ok(ime && ime.prompt === '用中文回答，保持简短。', 'Save submits the composed text');
 });
 
+test('Chat library saves merge with the shared file and refresh the Live/Pi pickers', async () => {
+  const h = await chatPage();
+  const stateFromFake = () => ({
+    max: 4000,
+    defaults: {
+      live: { id: 'plinth:live', prompt: 'Default Live.' },
+      pi: { id: 'plinth:pi', prompt: 'Default Pi.' },
+    },
+    custom: h.fake.library.assistants.filter((a) => a.id !== 'plain' && (a.system_prompt || '').trim()).map((a) => ({ id: a.id, name: a.name, prompt: a.system_prompt })),
+    selected: { live: 'plinth:live', pi: 'plinth:pi' },
+  });
+  let gets = 0;
+  h.commands.prompts_get = () => { gets += 1; return stateFromFake(); };
+  h.commands.prompts_select = stateFromFake;
+  const prompts = await h.load('prompts.js');
+  const assistants = await h.load('screens/chat/assistants.js');
+  await assistants.again();
+  await prompts.ensure();
+  await h.settle();
+  assert.equal(prompts.P.custom.length, 0);
+
+  // A prompt written elsewhere after Chat loaded its whole-library cache. Chat's cache is stale; its save must read the
+  // current file first, keep the new prompt, and then refresh the prompt pickers with the saved result.
+  h.fake.library.assistants.push({ id: 'ext', name: 'Written elsewhere', system_prompt: 'Keep me.', params: {}, cover: 'dawn' });
+  assert.equal(assistants.lib.assistants.some((a) => a.id === 'ext'), false, 'the Chat cache is stale before the save');
+  const getsBefore = gets;
+  await assistants.save((all) => { all.snippets.push({ id: 'n', title: 'Hi', text: 'Hello' }); });
+  await h.settle();
+  assert.ok(h.fake.library.assistants.some((a) => a.id === 'ext' && a.system_prompt === 'Keep me.'), 'the fresh merge keeps the externally written prompt');
+  assert.ok(h.fake.library.snippets.some((sn) => sn.id === 'n'), 'and applies the Chat save');
+  assert.ok(gets > getsBefore, 'the picker state is refreshed after the Chat save');
+  assert.equal(prompts.P.custom.find((c) => c.id === 'ext')?.prompt, 'Keep me.');
+
+  // Editing that prompt through the Chat library refreshes the picker text too.
+  await assistants.save((all) => {
+    const a = all.assistants.find((x) => x.id === 'ext');
+    a.name = 'Renamed in Chat';
+    a.system_prompt = 'Edited in Chat.';
+  });
+  await h.settle();
+  assert.equal(prompts.P.custom.find((c) => c.id === 'ext')?.name, 'Renamed in Chat');
+  assert.equal(prompts.P.custom.find((c) => c.id === 'ext')?.prompt, 'Edited in Chat.');
+});
+
 test('the prompt strings exist in both languages and the Chinese over-limit line has no full stop', () => {
   for (const key of [
     'chats.prompt', 'chats.prompt_default', 'chats.prompt_new_option', 'chats.prompt_edit', 'chats.prompt_new_title',
