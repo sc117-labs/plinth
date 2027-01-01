@@ -357,7 +357,7 @@ async fn stop_child(child: &mut tokio::process::Child) {
         {
             killer.creation_flags(0x0800_0000);
         }
-        let _ = killer.status().await;
+        let _ = tokio::time::timeout(Duration::from_secs(3), killer.status()).await;
     }
     let _ = child.start_kill();
     let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;

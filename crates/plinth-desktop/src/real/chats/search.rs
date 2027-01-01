@@ -586,6 +586,12 @@ pub(super) async fn run_provider(proxy: &Option<String>, provider: Provider, key
         Err(ReadError::Broken) => return Err(fail(format!("搜索失败：{host} 的连接中断了"), format!("search: {host} response cut"))),
     };
     let value: Value = serde_json::from_slice(&body).map_err(|_| fail(format!("搜索失败：{host} 返回了无法读取的内容"), format!("search: {host} invalid JSON")))?;
+    if provider == Provider::Anysearch {
+        if let Some(code) = value.get("code").and_then(Value::as_i64).filter(|c| *c != 0) {
+            let said = clean(value.get("message").and_then(Value::as_str).unwrap_or(""), key);
+            return Err(fail(format!("搜索失败（{}）：{said}", code), format!("search: {host} returned code {code}")));
+        }
+    }
     let hits = extract(provider, &value).ok_or_else(|| fail(format!("搜索失败：{host} 返回了无法读取的结果"), format!("search: {host} unexpected result shape")))?;
     Ok(format_results(&hits))
 }
