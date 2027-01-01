@@ -751,6 +751,7 @@ impl CuaManager {
                     signature: node.signature(),
                     action: action.clone(),
                     gate: ActGate { cancel_epoch: self.cancel_epoch.clone(), expected_epoch: task.generation, quiet_ms: self.quiet_ms },
+                    approved_reason: None,
                 };
                 let act_out = self.backend().act(req);
                 self.finish_untracked_act(act_out, action_name, target, task, node.role, node.automation_id.clone(), node.name.clone(), text_chars, now_ms)
@@ -788,7 +789,7 @@ impl CuaManager {
                     let mut inner = self.lock();
                     let mut status = if dispatched {
                         ActionStatus::Error
-                    } else if matches!(code.as_str(), codes::CANCELLED | codes::ESC | codes::PAUSED | codes::TARGET_MISSING | codes::TARGET_DISABLED | codes::TARGET_AMBIGUOUS | codes::PASSWORD_FIELD) {
+                    } else if matches!(code.as_str(), codes::CANCELLED | codes::ESC | codes::PAUSED | codes::TARGET_MISSING | codes::TARGET_DISABLED | codes::TARGET_AMBIGUOUS | codes::PASSWORD_FIELD | codes::CONFIRM_REQUIRED) {
                         ActionStatus::Blocked
                     } else {
                         ActionStatus::Error
@@ -800,7 +801,11 @@ impl CuaManager {
                     } else if code == codes::PAUSED {
                         inner.user_active = true;
                     } else if code == codes::CANCELLED {
-                        if inner.task.is_some() { self.cancel_locked(&mut inner, "cancelled", now_ms); }
+                        // Only cancel the task this action belonged to; a new command may already
+                        // have replaced it with a fresh generation.
+                        if inner.task.as_ref().is_some_and(|t| t.id == task.id && t.generation == task.generation) {
+                            self.cancel_locked(&mut inner, "cancelled", now_ms);
+                        }
                     } else if code == codes::TARGET_MISSING || code == codes::TARGET_DISABLED || code == codes::TARGET_AMBIGUOUS || code == codes::PASSWORD_FIELD {
                         // keep task alive; the model sees a fresh observation next
                     }
@@ -813,7 +818,7 @@ impl CuaManager {
                     ToolOutcome::blocked(&code, Some(display_name), false)
                 } else if retry {
                     ToolOutcome::blocked(&code, Some(display_name), true)
-                } else if code == codes::TARGET_MISSING || code == codes::TARGET_DISABLED || code == codes::TARGET_AMBIGUOUS || code == codes::PASSWORD_FIELD {
+                } else if code == codes::TARGET_MISSING || code == codes::TARGET_DISABLED || code == codes::TARGET_AMBIGUOUS || code == codes::PASSWORD_FIELD || code == codes::CONFIRM_REQUIRED {
                     ToolOutcome::blocked(&code, Some(display_name), false)
                 } else {
                     ToolOutcome::error(&code, detail, Some(display_name))
@@ -873,6 +878,19 @@ impl CuaManager {
         let _ = now_ms;
         inner.ready = Some(ReadyAction { id: pc.id.clone(), action: pc.action });
         Ok(ConfirmResolution { status: "allowed".into(), id: id.to_string() })
+    }
+
+    /// Expire a confirmed action that was armed but never dispatched (for example the retry
+    /// deadline passed while the user kept using the mouse/keyboard). The active task stays.
+    pub fn expire_ready(&self, id: &str, outcome: &str) -> bool {
+        let mut inner = self.lock();
+        if !inner.ready.as_ref().is_some_and(|r| r.id == id) { return false; }
+        let ready = inner.ready.take().unwrap();
+        inner.update_record(ready.action.record_seq, |r| {
+            r.status = ActionStatus::Expired;
+            r.outcome = Some(outcome.to_string());
+        });
+        true
     }
 
     /// Execute an allowed confirmation card after the user input has gone quiet. Re-observes
@@ -995,6 +1013,7 @@ impl CuaManager {
             signature: resolved_node.signature(),
             action: action.clone(),
             gate: ActGate { cancel_epoch: self.cancel_epoch.clone(), expected_epoch: task.generation, quiet_ms: self.quiet_ms },
+            approved_reason: Some(pending.reason.as_str()),
         };
         let act_out = self.backend().act(req);
         match act_out {
@@ -1015,9 +1034,15 @@ impl CuaManager {
                 let mut inner = self.lock();
                 let code = fail.code.clone();
                 if code == codes::PAUSED {
-                    // User input resumed between revalidation and dispatch; keep the confirmed action
-                    // ready for a retry after quiet.
+                    // User input resumed between revalidation and dispatch; nothing was dispatched.
+                    // Re-arm the same confirmed action so the quiet retry can execute it once.
                     inner.user_active = true;
+                    if inner.ready.is_none()
+                        && inner.target.as_ref() == Some(&target)
+                        && inner.task.as_ref().is_some_and(|t| t.id == task.id && t.generation == task.generation)
+                    {
+                        inner.ready = Some(ReadyAction { id: id.to_string(), action: pending.clone() });
+                    }
                     return ToolOutcome::blocked(codes::PAUSED, Some(pending.target_name.clone()), true);
                 }
                 let status = if fail.dispatched {
@@ -1030,7 +1055,9 @@ impl CuaManager {
                 if code == codes::ESC {
                     inner.esc_down = true;
                     self.cancel_locked(&mut inner, "esc", now_ms);
-                } else if code == codes::CANCELLED && inner.task.is_some() {
+                } else if code == codes::CANCELLED
+                    && inner.task.as_ref().is_some_and(|t| t.id == task.id && t.generation == task.generation)
+                {
                     self.cancel_locked(&mut inner, "cancelled", now_ms);
                 }
                 inner.update_record(pending.record_seq, |r| {

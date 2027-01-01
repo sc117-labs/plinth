@@ -5210,6 +5210,7 @@
   "msg.live_cua_windows_only": "Windows only",
   "msg.live_cua_invalid_window": "Window not found",
   "msg.live_cua_confirm_pending": "A confirmation is open",
+  "msg.live_cua_confirm_required": "Needs confirmation before changing",
   "msg.live_cua_invalid_arg": "Invalid input",
   "msg.live_cua_unsupported": "Not supported",
   "msg.live_cua_confirm_rejected": "Confirmation rejected"

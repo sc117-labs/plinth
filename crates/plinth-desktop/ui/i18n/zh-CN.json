@@ -5210,6 +5210,7 @@
   "msg.live_cua_windows_only": "仅支持 Windows",
   "msg.live_cua_invalid_window": "找不到窗口",
   "msg.live_cua_confirm_pending": "有确认等待回答",
+  "msg.live_cua_confirm_required": "需要确认后才能修改",
   "msg.live_cua_invalid_arg": "输入无效",
   "msg.live_cua_unsupported": "不支持",
   "msg.live_cua_confirm_rejected": "确认被拒绝"

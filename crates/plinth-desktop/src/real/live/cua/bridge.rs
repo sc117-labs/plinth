@@ -2,7 +2,7 @@
 //! tools observe/act through the safety state machine, and sensitive actions become Live
 //! confirmation cards that default to deny. All window access stays in the native backend.
 
-use super::prompt::{render_pilot_turn, TOOL_CLICK, TOOL_OBSERVE, TOOL_TYPE};
+use super::prompt::{render_confirmation_reply, render_pilot_turn, TOOL_CLICK, TOOL_OBSERVE, TOOL_TYPE};
 use super::state::*;
 use super::types::*;
 use crate::real::live::tools::{self, ToolCall};
@@ -189,6 +189,14 @@ pub async fn typed_command(app: &Arc<App>, handle: &AppHandle, text: &str, _fram
     if !conversation_id.is_empty() {
         let _ = crate::real::live::conversation::append_entry(app, &conversation_id, "user", text, None, None);
     }
+    // A typed answer to an open confirmation card (for example "yes" or "cancel") must reach
+    // the model as a reply to that card, not replace the task and cancel the card it answers.
+    if app.live.cua.pending_card().is_some() {
+        let content = render_confirmation_reply(text);
+        let input_id = send_pilot_turn(app, Some(generation), content, None).await?;
+        emit_status(app, handle);
+        return Ok(json!({ "ok": true, "cua": true, "confirmation_reply": true, "input_id": input_id }));
+    }
     let task = app.live.cua.submit_typed_command(text, now_ms()).map_err(|e| coded_cua(&e))?;
     emit_status(app, handle);
     let turn = match quiet_and_observe(app, &task).await {
@@ -213,10 +221,20 @@ pub fn on_voice_interim(app: &Arc<App>, text: &str) {
 
 /// Voice final transcript entry point: only this final text starts or replaces a Pilot task.
 /// Interim captions never reach here. The model gets the same <user_command>/<window_data> turn
-/// as typed input, plus the target-window screenshot.
+/// as typed input, plus the target-window screenshot. While a confirmation card is open, the
+/// final text is routed as an answer to that card instead so the original task and card survive.
 pub async fn on_voice_final(app: &Arc<App>, handle: &AppHandle, gen: u64, text: &str) {
     if !app.live.cua.is_enabled() || app.live.cua.target().is_none() { return; }
     if app.live.gen.load(Ordering::SeqCst) != gen { return; }
+    if app.live.cua.pending_card().is_some() {
+        let reply = text.trim();
+        if reply.is_empty() { return; }
+        let content = render_confirmation_reply(reply);
+        if let Err(e) = send_pilot_turn(app, Some(gen), content, None).await {
+            app.log(handle, "warn", "live", format!("Pilot could not send a voice confirmation reply to the model: {e}"));
+        }
+        return;
+    }
     let task = match app.live.cua.on_voice_final(text, now_ms()) {
         Ok(t) => t,
         Err(e) => {
@@ -385,7 +403,11 @@ async fn execute_confirmed_after_quiet(app: Arc<App>, handle: AppHandle, id: Str
                 let out = tokio::task::spawn_blocking(move || cua2.execute_confirmed(&id2, now_ms())).await
                     .unwrap_or_else(|e| ToolOutcome::error(codes::UNSUPPORTED, e.to_string(), None));
                 if out.status == "blocked" && out.code.as_deref() == Some(codes::PAUSED) {
-                    if tokio::time::Instant::now() >= deadline { final_outcome = Some(out); break; }
+                    if tokio::time::Instant::now() >= deadline {
+                        app.live.cua.expire_ready(&id, "user_input_timeout");
+                        final_outcome = Some(ToolOutcome::error("cua_user_input_timeout", "user input did not settle before the retry deadline", None));
+                        break;
+                    }
                     tokio::time::sleep(Duration::from_millis(90)).await;
                     continue;
                 }
@@ -394,8 +416,9 @@ async fn execute_confirmed_after_quiet(app: Arc<App>, handle: AppHandle, id: Str
             }
         }
         if tokio::time::Instant::now() >= deadline {
-            emit_status(&app, &handle);
-            return;
+            app.live.cua.expire_ready(&id, "user_input_timeout");
+            final_outcome = Some(ToolOutcome::error("cua_user_input_timeout", "user input did not settle before the retry deadline", None));
+            break;
         }
         tokio::time::sleep(Duration::from_millis(90)).await;
     }

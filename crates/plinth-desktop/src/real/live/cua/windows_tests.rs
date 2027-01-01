@@ -181,6 +181,24 @@ fn real_window_uia_observe_click_type_password_confirm_cancel_and_gates() {
     assert_eq!(done.status, "ok", "{done:?}");
     fixture.wait_for("name Noah", |s| s["name"].as_str() == Some("Noah"));
 
+    // Native fresh-node policy recheck: Name now contains "Noah". A stale allowed write or a
+    // mismatched approved reason must block without changing it (an approved overwrite is the
+    // only way the earlier confirmed write, already covered above, reaches SetValue).
+    let target_now = mgr.target().unwrap();
+    let epoch = mgr.cancel_epoch().load(std::sync::atomic::Ordering::SeqCst);
+    let name_sig = ElementSignature { role: ElementRole::Edit, automation_id: "Name".into(), name: "Name".into(), password: false };
+    let stale_req = |approved_reason: Option<&'static str>| NativeActRequest {
+        target: target_now.clone(), signature: name_sig.clone(), action: NativeAction::Type { text: "Racer".into() },
+        gate: ActGate { cancel_epoch: mgr.cancel_epoch(), expected_epoch: epoch, quiet_ms: 0 }, approved_reason,
+    };
+    let failed = backend.act(stale_req(None)).unwrap_err();
+    assert_eq!(failed.code, codes::CONFIRM_REQUIRED);
+    assert!(!failed.dispatched);
+    let failed = backend.act(stale_req(Some("send"))).unwrap_err();
+    assert_eq!(failed.code, codes::CONFIRM_REQUIRED);
+    std::thread::sleep(Duration::from_millis(150));
+    assert_eq!(fixture.string("name"), "Noah", "unapproved fresh-node overwrite must not dispatch");
+
     // Password field: hidden from the model observation and refused for typing (fixture length stays 0).
     let post = done.observation.as_deref().expect("post-overwrite observation");
     assert!(!post.contains("Edit \"Password\""), "{}", post);
@@ -229,13 +247,13 @@ fn real_window_uia_observe_click_type_password_confirm_cancel_and_gates() {
     let token = Arc::new(std::sync::atomic::AtomicU64::new(5));
     let failed = backend.act(NativeActRequest {
         target: target.clone(), signature: sig.clone(), action: NativeAction::Click,
-        gate: ActGate { cancel_epoch: token.clone(), expected_epoch: 4, quiet_ms: 0 },
+        gate: ActGate { cancel_epoch: token.clone(), expected_epoch: 4, quiet_ms: 0 }, approved_reason: None,
     }).unwrap_err();
     assert_eq!(failed.code, codes::CANCELLED);
     assert!(!failed.dispatched);
     let failed = backend.act(NativeActRequest {
-        target, signature: sig, action: NativeAction::Click,
-        gate: ActGate { cancel_epoch: token, expected_epoch: 5, quiet_ms: 2_000_000_000 },
+        target: target.clone(), signature: sig, action: NativeAction::Click,
+        gate: ActGate { cancel_epoch: token, expected_epoch: 5, quiet_ms: 2_000_000_000 }, approved_reason: None,
     }).unwrap_err();
     assert_eq!(failed.code, codes::PAUSED);
     assert!(!failed.dispatched);

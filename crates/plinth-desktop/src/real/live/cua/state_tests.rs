@@ -658,3 +658,65 @@ fn action_record_is_visible_and_never_stores_raw_typed_text_or_secrets() {
     assert_eq!(out.status, "error");
     assert_eq!(out.code.as_deref(), Some(codes::INVALID_REF));
 }
+
+#[test]
+fn confirmed_action_paused_at_dispatch_rearms_ready_and_expires_cleanly() {
+    let backend = FakeBackend::new(vec![fake_window(10, "Pilot bench.")]);
+    push_nodes(&backend, 5, action_nodes());
+    let dyn_backend: Arc<dyn CuaBackend> = backend.clone();
+    let mgr = CuaManager::with_quiet_ms(dyn_backend, QUIET_MS);
+    mgr.set_enabled(true, 0);
+    mgr.choose_target(10, true, 0).unwrap();
+    mgr.submit_typed_command("Click Send", 0).unwrap();
+    mgr.observe(0).unwrap();
+    let send_ref = find_ref(&mgr, "Send");
+    let out = mgr.click(&send_ref, 1);
+    assert_eq!(out.status, "awaiting_confirmation");
+    let card_id = out.card_id.unwrap();
+    mgr.confirm_card(&card_id, true, 2).unwrap();
+
+    // Input becomes active after revalidation/observe but before the backend pattern call: the
+    // quiet gate refuses the dispatch and the same confirmed action stays armed for a retry.
+    backend.set_input(InputState { idle_ms: 50, esc_down: false });
+    let blocked = mgr.execute_confirmed(&card_id, 3);
+    assert_eq!(blocked.status, "blocked");
+    assert_eq!(blocked.code.as_deref(), Some(codes::PAUSED));
+    assert_eq!(blocked.retry, Some(true));
+    let st = mgr.status();
+    assert!(st.confirm_ready, "ready action must survive a pre-dispatch pause");
+    assert_eq!(st.state, "confirming");
+    let rec = st.action_log.last().unwrap().clone();
+    assert_eq!(rec.status, ActionStatus::ConfirmedWaiting);
+    assert!(!rec.dispatched);
+
+    // Quiet again: retrying the same id re-observes, revalidates and dispatches once.
+    backend.set_input(InputState { idle_ms: 5000, esc_down: false });
+    let _ = mgr.on_input_sample(InputState { idle_ms: 5000, esc_down: false }, 4);
+    push_nodes(&backend, 2, action_nodes());
+    let done = mgr.execute_confirmed(&card_id, 4);
+    assert_eq!(done.status, "ok", "{done:?}");
+    assert_eq!(done.pattern.as_deref(), Some("Invoke"));
+    assert_eq!(backend.act_requests().last().unwrap().approved_reason, Some("send"));
+    let st = mgr.status();
+    assert!(!st.confirm_ready);
+    assert_eq!(st.state, "running");
+    let last = st.action_log.last().unwrap().clone();
+    assert_eq!(last.status, ActionStatus::Ok);
+    assert!(last.dispatched);
+
+    // Armed action that times out expires without canceling the task or leaving a stuck ready slot.
+    let send_ref = find_ref(&mgr, "Send");
+    let out = mgr.click(&send_ref, 5);
+    assert_eq!(out.status, "awaiting_confirmation", "{out:?}");
+    let second = out.card_id.unwrap();
+    mgr.confirm_card(&second, true, 6).unwrap();
+    assert!(mgr.expire_ready(&second, "user_input_timeout"));
+    assert!(!mgr.expire_ready(&second, "user_input_timeout"));
+    let st = mgr.status();
+    assert!(!st.confirm_ready);
+    assert!(st.task.is_some(), "expiry keeps the task alive");
+    let rec = st.action_log.last().unwrap();
+    assert_eq!(rec.status, ActionStatus::Expired);
+    assert_eq!(rec.outcome.as_deref(), Some("user_input_timeout"));
+    assert_eq!(mgr.execute_confirmed(&second, 7).status, "error");
+}

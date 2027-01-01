@@ -50,6 +50,7 @@ pub mod codes {
     pub const UNSUPPORTED: &str = "cua_unsupported";
     pub const CONFIRM_REJECTED: &str = "cua_confirm_rejected";
     pub const CONFIRM_PENDING: &str = "cua_confirm_pending";
+    pub const CONFIRM_REQUIRED: &str = "cua_confirm_required";
     pub const TARGET_INVALID: &str = "cua_target_invalid";
 }
 
@@ -243,6 +244,10 @@ pub struct NativeActRequest {
     pub signature: ElementSignature,
     pub action: NativeAction,
     pub gate: ActGate,
+    /// Confirmation reason the user approved for this action (`None` for an action the manager
+    /// allowed without a card). The native backend re-evaluates the policy on its own fresh node
+    /// and refuses when a confirmation reason is required that was not approved here.
+    pub approved_reason: Option<&'static str>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

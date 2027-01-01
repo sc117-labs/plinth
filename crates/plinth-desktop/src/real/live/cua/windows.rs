@@ -4,7 +4,7 @@
 //! immediately before the UIA pattern call, then invoke exactly one pattern.
 
 use super::png::{bgra_to_rgb, encode_rgb_png};
-use super::policy::{is_security_process_name, is_security_window_title, refuse_code_for, sanitize_untrusted};
+use super::policy::{fresh_policy_denied, is_security_process_name, is_security_window_title, refuse_code_for, sanitize_untrusted};
 use super::types::*;
 use base64::Engine as _;
 use std::sync::atomic::Ordering;
@@ -564,6 +564,12 @@ impl CuaBackend for WindowsBackend {
         }
         if !node.enabled {
             return Err(ActFailure::blocked(codes::TARGET_DISABLED, "target is disabled"));
+        }
+        // Re-evaluate the safety policy on the native fresh node: content can change after the
+        // manager's observation (for example an empty edit field filled programmatically), so an
+        // action that now needs a confirmation card must carry the matching approved reason.
+        if let Some((code, detail)) = fresh_policy_denied(&req.action, &node, req.approved_reason) {
+            return Err(ActFailure::blocked(code, detail));
         }
         // Final gate check immediately before the UIA pattern call (also repeated inside dispatch_pattern).
         if let Some(code) = gate_block(&req.gate) {

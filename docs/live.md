@@ -367,7 +367,10 @@ record speculative history and never start or change a task. The final caption s
 task (exact text; no similarity threshold or punctuation/digit normalization) and gets a model turn
 with `<user_command>` (final transcript) plus `<window_data>` (UIA tree) and the target-window
 PrintWindow screenshot. Speculative plans are reused only when their source text equals the final
-transcript character for character.
+transcript character for character. While a confirmation card is open, a typed or final voice
+reply is sent to the model as an answer to that card (`<confirmation_reply>`) instead of
+starting a new task, so the original task and card survive until `answer_confirm` or a click
+resolves them.
 
 **Untrusted window text.** Everything read from the target window is untrusted data. Controls,
 quotes, angle brackets and whitespace are sanitized before rendering; the tree is wrapped in
@@ -392,7 +395,11 @@ drops the card. A voice allow still needs user speech after the card appeared. B
 (including a confirmed one after quiet) the state machine takes a fresh UIA observation, resolves
 the target by stable `role + AutomationId + name` signature (never old refs or coordinates), and
 the native helper re-observes and re-checks the gate immediately before the UIA pattern call.
-Missing, disabled, ambiguous or password targets decline without dispatch. A shared atomic cancel
+The native helper also re-evaluates the action policy on its own fresh node (for example an edit
+field populated programmatically after an allowed empty-field write) and blocks with
+`cua_confirm_required` unless the request carries the matching approved reason; an approved
+reason never overrides a refusal or a different required reason. Missing, disabled, ambiguous or
+password targets decline without dispatch. A shared atomic cancel
 epoch is bumped by stop, Esc, call end, target change, disable and a new command; the native helper
 checks that epoch, `GetAsyncKeyState(VK_ESCAPE)` and `GetLastInputInfo` immediately before a
 pattern call, so nothing is dispatched after cancel/Esc/call end (an already-dispatched pattern is

@@ -1,7 +1,7 @@
 //! Pure policy: window eligibility, untrusted-text cleaning and which actions need a
 //! deny-by-default confirmation card or are refused outright.
 
-use super::types::{codes, ElementRole, ObservedNode, MAX_TEXT_CHARS, MAX_UNTRUSTED_CHARS};
+use super::types::{codes, ElementRole, NativeAction, ObservedNode, MAX_TEXT_CHARS, MAX_UNTRUSTED_CHARS};
 use serde::{Deserialize, Serialize};
 
 /// Confirmation reasons for actions that send, delete, pay or overwrite.
@@ -152,6 +152,24 @@ pub fn type_policy(node: &ObservedNode, new_text: &str) -> ActionPolicy {
     }
 }
 
+/// Last-moment policy check on the native backend's fresh node. The manager classified an earlier
+/// observation, but window content can change before the pattern call (for example an edit field
+/// populated programmatically after an allowed empty-field write). A refusal always blocks; a
+/// confirmation reason is accepted only when the user approved exactly that reason for this action.
+pub fn fresh_policy_denied(action: &NativeAction, node: &ObservedNode, approved_reason: Option<&str>) -> Option<(&'static str, &'static str)> {
+    let policy = match action {
+        NativeAction::Click => click_policy(node),
+        NativeAction::Type { text } => type_policy(node, text),
+    };
+    match policy {
+        ActionPolicy::Refuse(code) => Some((code, "fresh node policy refuses this action")),
+        ActionPolicy::Confirm(reason) if approved_reason != Some(reason.as_str()) => {
+            Some((codes::CONFIRM_REQUIRED, "fresh node now requires a confirmation that was not approved"))
+        }
+        _ => None,
+    }
+}
+
 /// Clean untrusted window text for display inside the model prompt: controls and line
 /// separators become spaces, angle brackets are replaced so no text can close a prompt
 /// boundary tag, quotes are flattened, whitespace is collapsed and length is capped.
@@ -284,6 +302,26 @@ mod tests {
         assert!(is_security_window_title("User Account Control"));
         assert!(is_security_window_title("Windows 安全中心"));
         assert!(!is_security_window_title("Pilot bench."));
+    }
+
+    #[test]
+    fn fresh_policy_recheck_blocks_unapproved_overwrite_and_accepts_matching_approval() {
+        let empty = node(ElementRole::Edit, "Name", "Name", Some(""));
+        let write = NativeAction::Type { text: "Mira".into() };
+        assert_eq!(fresh_policy_denied(&write, &empty, None), None, "empty field write was allowed");
+        let filled = node(ElementRole::Edit, "Name", "Name", Some("Already there"));
+        assert_eq!(fresh_policy_denied(&write, &filled, None), Some((codes::CONFIRM_REQUIRED, "fresh node now requires a confirmation that was not approved")));
+        assert_eq!(fresh_policy_denied(&write, &filled, Some("send")), Some((codes::CONFIRM_REQUIRED, "fresh node now requires a confirmation that was not approved")));
+        assert_eq!(fresh_policy_denied(&write, &filled, Some("overwrite")), None);
+        let pay = node(ElementRole::Button, "Pay now", "Pay", None);
+        assert_eq!(fresh_policy_denied(&NativeAction::Click, &pay, None), Some((codes::CONFIRM_REQUIRED, "fresh node now requires a confirmation that was not approved")));
+        assert_eq!(fresh_policy_denied(&NativeAction::Click, &pay, Some("pay")), None);
+        assert_eq!(fresh_policy_denied(&NativeAction::Click, &pay, Some("delete")), Some((codes::CONFIRM_REQUIRED, "fresh node now requires a confirmation that was not approved")));
+        let mut secret = node(ElementRole::Edit, "", "", Some("x"));
+        secret.password = true;
+        assert_eq!(fresh_policy_denied(&write, &secret, Some("overwrite")), Some((codes::PASSWORD_FIELD, "fresh node policy refuses this action")));
+        let button = node(ElementRole::Button, "Send", "Send", None);
+        assert_eq!(fresh_policy_denied(&write, &button, Some("overwrite")), Some((codes::NOT_EDITABLE, "fresh node policy refuses this action")));
     }
 
     #[test]

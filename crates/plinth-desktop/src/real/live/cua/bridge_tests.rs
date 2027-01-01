@@ -216,3 +216,91 @@ async fn disabled_cua_tools_are_refused_and_stop_cancels_task() {
     assert!(!status.action_log.is_empty());
     let _ = now_ms();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn typed_confirmation_reply_keeps_open_card_and_original_task() {
+    let (app, handle, backend, mut rx, _events) = cua_app(8).await;
+    app.live.gen.store(1, Ordering::SeqCst);
+    app.live.cua.submit_typed_command("Click Send", 0).unwrap();
+    app.live.cua.observe(0).unwrap();
+    let task_before = app.live.cua.active_task().unwrap();
+    let send_ref = ref_for(&app, "Send");
+    tools::handle_tool_call(app.clone(), handle.clone(), 1, "call-click".into(), "cua_click".into(), Some(json!({"target": send_ref}))).await;
+    let result = next_msg(&mut rx).await;
+    assert_eq!(result["type"], "input.tool_result");
+    let unit = next_msg(&mut rx).await;
+    assert_eq!(unit["type"], "input.append");
+    let content: Value = serde_json::from_str(result["content"].as_str().unwrap()).unwrap();
+    let card_id = content["card_id"].as_str().unwrap().to_string();
+    assert_eq!(app.live.cua.pending_card().unwrap()["id"], card_id.as_str());
+
+    // Typing out "yes" while the card is open must reach the model as a reply to that card,
+    // not call begin_task/cancel_locked and cancel the card it is answering.
+    let res = crate::real::live::send_text_with_handle(&app, &handle, "yes, go ahead", None, true).await.unwrap();
+    assert_eq!(res["confirmation_reply"], true, "{res}");
+    let task_after = app.live.cua.active_task().unwrap();
+    assert_eq!((task_after.id, task_after.transcript.clone()), (task_before.id, task_before.transcript.clone()));
+    assert_eq!(app.live.cua.pending_card().unwrap()["id"], card_id.as_str(), "typed reply must keep the open card");
+    let event = next_msg(&mut rx).await;
+    assert_eq!(event["type"], "input.standalone_event");
+    let reply_content = event["content"].as_str().unwrap();
+    assert!(reply_content.contains("<confirmation_reply>yes, go ahead</confirmation_reply>"), "{reply_content}");
+    assert!(!reply_content.contains("<window_data"), "confirmation reply is not a new observation task: {reply_content}");
+    let unit = next_msg(&mut rx).await;
+    assert_eq!(unit["type"], "input.append");
+
+    // The model answers the still-open card with answer_confirm; the voice/typed guard accepts
+    // the typed reply and the original approved action dispatches once.
+    let allow_arg = json!({"allow": true});
+    let (ok, ans) = crate::real::live::vconfirm::answer(&app, &handle, Some(&allow_arg)).await;
+    assert!(ok, "{ans}");
+    assert_eq!(ans["status"], "confirmed");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        let done = app.live.cua.action_log().last().is_some_and(|r| r.status == super::state::ActionStatus::Ok && r.dispatched);
+        if done { break; }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    assert_eq!(backend.act_calls(), 1, "the original approved action dispatches once");
+    let rec = app.live.cua.action_log().pop().unwrap();
+    assert_eq!(rec.status, super::state::ActionStatus::Ok);
+    assert_eq!(app.live.cua.active_task().unwrap().id, task_before.id);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn voice_confirmation_reply_keeps_open_card_and_original_task() {
+    let (app, handle, backend, mut rx, _events) = cua_app(4).await;
+    app.live.gen.store(1, Ordering::SeqCst);
+    app.live.cua.submit_typed_command("Click Send", 0).unwrap();
+    app.live.cua.observe(0).unwrap();
+    let task_before = app.live.cua.active_task().unwrap();
+    let send_ref = ref_for(&app, "Send");
+    tools::handle_tool_call(app.clone(), handle.clone(), 1, "call-click".into(), "cua_click".into(), Some(json!({"target": send_ref}))).await;
+    let result = next_msg(&mut rx).await;
+    assert_eq!(result["type"], "input.tool_result");
+    let unit = next_msg(&mut rx).await;
+    assert_eq!(unit["type"], "input.append");
+    let content: Value = serde_json::from_str(result["content"].as_str().unwrap()).unwrap();
+    let card_id = content["card_id"].as_str().unwrap().to_string();
+
+    app.live.voice.note_level(0.1); // fresh user speech after the card appeared
+    bridge::on_voice_final(&app, &handle, 1, "yes please").await;
+    let task_after = app.live.cua.active_task().unwrap();
+    assert_eq!((task_after.id, task_after.transcript.clone()), (task_before.id, task_before.transcript.clone()));
+    assert_eq!(app.live.cua.pending_card().unwrap()["id"], card_id.as_str(), "voice reply must keep the open card");
+    let event = next_msg(&mut rx).await;
+    assert_eq!(event["type"], "input.standalone_event");
+    let reply_content = event["content"].as_str().unwrap();
+    assert!(reply_content.contains("<confirmation_reply>yes please</confirmation_reply>"), "{reply_content}");
+    let unit = next_msg(&mut rx).await;
+    assert_eq!(unit["type"], "input.append");
+
+    // The spoken answer resolves the original card; declining never dispatches.
+    let deny_arg = json!({"allow": false});
+    let (ok, ans) = crate::real::live::vconfirm::answer(&app, &handle, Some(&deny_arg)).await;
+    assert!(ok, "{ans}");
+    assert_eq!(ans["status"], "declined");
+    assert!(app.live.cua.pending_card().is_none());
+    assert_eq!(backend.act_calls(), 0);
+    assert_eq!(app.live.cua.active_task().unwrap().id, task_before.id);
+}
