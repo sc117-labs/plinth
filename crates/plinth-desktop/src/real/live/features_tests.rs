@@ -2013,3 +2013,33 @@ async fn stopping_one_web_task_card_leaves_another_search_running() {
     }
     server.abort();
 }
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_web_search_confirmation_expired_by_hang_up_can_never_take_effect() {
+    let (base, mock, server) = serve_mock_search().await;
+    let (app, handle, events, mut rx) = live_search_test_app("conv-search-expired-hangup").await;
+    search_setup(&app, &base, "BSA-live-expired-hangup-secret-0123456789");
+    tools::handle_tool_call(app.clone(), handle.clone(), 1, "call-expired".into(), "web_search".into(), Some(json!({ "query": "撤销后的搜索" }))).await;
+    let initial = next_ws(&mut rx, "awaiting confirmation result").await;
+    assert_eq!(initial["type"], "input.tool_result");
+    let evs = wait_events_until(&events, Duration::from_secs(3), |evs| {
+        evs.iter().any(|e| e["type"] == "live.confirm.request" && e["card"]["kind"] == "web_search")
+    }).await;
+    let card = evs.iter().find(|e| e["type"] == "live.confirm.request" && e["card"]["kind"] == "web_search").unwrap()["card"]["id"].as_str().unwrap().to_string();
+
+    // Hang-up (Let it finish or Stop) expires every Live confirmation card.
+    crate::real::live::stop_with_choice(&app, &handle, true).await;
+    wait_events_until(&events, Duration::from_secs(2), |evs| {
+        evs.iter().any(|e| e["type"] == "live.confirm.resolved" && e["id"] == card.as_str() && e["status"] == "expired")
+    }).await;
+    // A stale click or voice answer for that revoked card is refused and never starts a search.
+    let err = tools::confirm(&app, &handle, &card, true, false).await.unwrap_err();
+    assert!(err.contains("live_confirmation_expired"), "the revoked card is expired: {err}");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(mock.calls.lock().unwrap().is_empty(), "an expired confirmation can never send a search after hang-up");
+    assert!(!events.lock().unwrap().iter().any(|e| e["type"] == "live.confirm.resolved" && e["id"] == card.as_str() && e["status"] == "confirmed"), "the revoked card never becomes confirmed");
+    let doc = conversation::get(&app, "conv-search-expired-hangup").unwrap();
+    assert!(doc["entries"].as_array().unwrap().iter().any(|e| e["kind"] == "confirm" && e["tool"] == "web_search" && e["status"] == "expired"), "the record keeps the card expired: {doc}");
+    server.abort();
+}

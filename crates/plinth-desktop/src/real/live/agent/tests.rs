@@ -2679,12 +2679,13 @@ async fn explicit_keep_denies_a_pending_external_permission_and_never_allows_it(
     let f = fx();
     let id = f.hub.propose_task(request(&f, spec(), "PERM please", &[]));
     f.hub.click_task(&id, true, None).await.unwrap();
-    until_permission_card(&f).await;
+    let card = until_permission_card(&f).await;
     f.hub.on_call_end_choice(true);
     wait_until("permission answered", || log_lines(&f).iter().any(|l| l.get("response_to").is_some())).await;
     let answered = log_lines(&f).into_iter().find(|l| l.get("response_to").is_some()).unwrap();
     assert!(answered["text"].as_str().unwrap().contains("cancelled"), "an unanswered card at hang-up is denied: {answered}");
     assert!(f.hub.pending_cards().is_empty(), "the card is withdrawn at hang-up");
+    assert!(f.hub.click_permission(&card_id(&card), true).is_err(), "a revoked card can never be clicked into an allow");
     let last = finished(&f).await;
     assert!(!last["reply"].as_str().unwrap_or("").contains("selected:\"allow"), "nothing was allowed: {last}");
 }

@@ -1148,8 +1148,16 @@ impl Hub {
             if cards.contains_key(&seq) {
                 return;
             }
+            let (action, title, detail) = pi_call_card(call);
+            // Full access is the user's explicit pre-approval for the task's whole run (same as ACP agents).
+            if run.inner.lock().unwrap_or_else(|p| p.into_inner()).access == Access::Full {
+                cards.insert(seq, String::new());
+                if driver.decide(turn.conversation, &turn.request, seq, true).is_ok() {
+                    self.note_auto_allow(run, action);
+                }
+                return;
+            }
             if run.inner.lock().unwrap_or_else(|p| p.into_inner()).kept_after_call {
-                let (action, title, _detail) = pi_call_card(call);
                 cards.insert(seq, String::new());
                 let _ = driver.decide(turn.conversation, &turn.request, seq, false);
                 let line = format!("通话已结束，没有批准的请求已拒绝：{}", action_phrase(action));
@@ -1161,14 +1169,6 @@ impl Hub {
                     }
                 }
                 self.rec_coded(&run.conversation, "tool", &format!("{} 请求批准：{}（通话已结束，已拒绝）", run.agent.name, report::cap(&title, 80)), "agent_permission", "declined", "agent_post_call_denied", json!({ "agent": run.agent.name, "action": action, "title": report::cap(&title, 80) }));
-                return;
-            }
-            let (action, title, detail) = pi_call_card(call);
-            if run.inner.lock().unwrap_or_else(|p| p.into_inner()).access == Access::Full {
-                cards.insert(seq, String::new());
-                if driver.decide(turn.conversation, &turn.request, seq, true).is_ok() {
-                    self.note_auto_allow(run, action);
-                }
                 return;
             }
             let id = self.next("agent-perm");
