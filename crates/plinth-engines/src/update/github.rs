@@ -1183,8 +1183,10 @@ impl GithubClient {
         Ok((parse_release(&f.body, repo)?, f))
     }
 
-    /// Lists a repository's releases as GitHub returns them (newest first). Used when the latest release lacks this
-    /// PC's backend package and an earlier release may still carry it; `per_page` is at most GitHub's 100.
+    /// Lists one page of a repository's releases as GitHub returns them (newest first), up to `per_page` (GitHub's
+    /// maximum is 100). Used as a bounded recent-release window when the latest release lacks this PC's backend
+    /// package; it is not paginated and callers must not describe a miss here as every release the repository ever
+    /// published.
     pub fn releases(&self, repo: &str, per_page: u32, force: bool) -> Result<(Vec<GhRelease>, Fetched)> {
         let path = format!("/repos/{repo}/releases?per_page={per_page}");
         let f = self.get_json(&path, force)?;

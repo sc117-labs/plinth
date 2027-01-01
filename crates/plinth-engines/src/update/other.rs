@@ -74,6 +74,10 @@ const CONVERSION_MINUTES: u32 = 60;
 const BASALT_REQUANT_BYTES: u64 = 47_300_000_000;
 const REQUANT_CONVERSION_MINUTES: u32 = 10;
 const TOKENIZER_BYTES: u64 = 14_000_000;
+/// How many recent PolyStrata releases `poly_target` reads when the latest lacks this backend's package. GitHub's
+/// `/releases` endpoint returns newest first and accepts at most 100 per page; PolyStrata has far fewer releases than
+/// that, and the check is one bounded page (never paginated and never described as the complete history).
+const POLY_RELEASE_PAGE: u32 = 100;
 
 fn strata_stable_tag(tag: &str) -> bool {
     tag.strip_prefix('v').is_some_and(|version| {
@@ -997,9 +1001,10 @@ impl Updater {
             Some(asset) => (latest, asset, latest_fetched, None),
             None => {
                 // The newest PolyStrata release can omit some backends (for example the Windows HIP packages of
-                // v0.2.20-poly.20). Fall back along the release sequence to the most recent release that ships this
-                // platform's package for the requested backend; never substitute another backend or card family.
-                let (releases, list_fetched) = self.gh.releases(POLYSTRATA_REPO, 100, force).map_err(|e| {
+                // v0.2.20-poly.20). Check the most recent releases (one GitHub page, up to `POLY_RELEASE_PAGE`; not
+                // paginated) and fall back to the newest release that ships this platform's package for the requested
+                // backend; never substitute another backend or card family or claim the whole history was checked.
+                let (releases, list_fetched) = self.gh.releases(POLYSTRATA_REPO, POLY_RELEASE_PAGE, force).map_err(|e| {
                     let detail = match &e {
                         Error::Download { reason, .. } => reason.clone(),
                         other => other.to_string(),
@@ -1039,11 +1044,12 @@ impl Updater {
                     }
                     None => {
                         return Err(Error::Unsupported(format!(
-                            "PolyStrata upstream has not published a {} {} engine package in its GitHub releases: the newest release {} has no such package, and neither does any earlier release (checked {} releases).",
+                            "PolyStrata upstream has not published a {} {} engine package in the most recent GitHub releases checked: the newest release {} has no such package, and no matching package is among the {} most recent release(s) checked (the list read is capped at {} per check).",
                             platform.word(),
                             backend.label(),
                             latest.tag_name,
-                            checked.len()
+                            checked.len(),
+                            POLY_RELEASE_PAGE
                         )))
                     }
                 }
@@ -4540,7 +4546,7 @@ mod tests {
     }
 
     #[test]
-    fn polystrata_with_no_matching_package_in_any_release_says_upstream_has_not_published_it() {
+    fn polystrata_with_no_matching_package_in_the_recent_releases_checked_says_upstream_has_not_published_it() {
         let wrong = "strata-poly-windows-x64-hip-rdna2-0000000000000000.zip";
         let latest = poly_release_json("v0.2.20-poly.20", vec![poly_asset_json("v0.2.20-poly.20", wrong, 10, &"20".repeat(32))]);
         let previous = poly_release_json("v0.2.20-poly.19", vec![poly_asset_json("v0.2.20-poly.19", wrong, 10, &"19".repeat(32))]);
@@ -4551,6 +4557,8 @@ mod tests {
         let msg = err.to_string();
         assert!(matches!(err, Error::Unsupported(_)), "{err}");
         assert!(msg.contains("has not published") && msg.contains("NVIDIA CUDA 13") && msg.contains("v0.2.20-poly.20"), "{msg}");
+        assert!(msg.contains("most recent") && msg.contains("capped at 100"), "the message states the finite window checked: {msg}");
+        assert!(!msg.contains("any earlier release") && !msg.contains("all releases"), "it must not claim the whole history was checked: {msg}");
         assert!(!msg.contains("GitHub could not be reached"), "an upstream absence is not a network failure: {msg}");
     }
 
