@@ -952,20 +952,65 @@ fn relative_lib_dir_components(entry: &str) -> Option<Vec<&str>> {
     (!parts.is_empty()).then_some(parts)
 }
 
-/// The existing directories under `build.root` that its `BUILD.json` lists in `lib_dirs`. Only relative paths whose
-/// resolved target stays inside the canonical build root and is a directory are returned; links or junctions pointing
-/// outside the build, absolute/drive/UNC entries, `..` escapes, missing paths and non-directories are ignored. The path
-/// returned keeps the build's spelling (not the canonical target) so callers still see their own library path.
+/// `engine.json` writes relative paths with `/` (`rel_string`), while a Windows package path may be stored there
+/// with forward slashes; normalize separators to the platform's spelling so a joined metadata folder and any
+/// `lib_dirs` below it display and compare with the package's native path.
+fn native_path_spelling(p: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        let s = p.to_string_lossy();
+        if s.contains('/') {
+            return PathBuf::from(s.replace('/', "\\"));
+        }
+    }
+    p
+}
+
+/// The folder that holds an engine package's own metadata (`BUILD.json`). A downloaded or hardlinked build lives
+/// whole inside the library, so its package root is `build.root`. A referenced build is used where the person keeps it
+/// (`write_referenced` leaves only `engine.json` in the library record folder), so its package root is the imported
+/// folder recorded in `engine.json` / the absolute `build.bin_dir`: prefer the folder that actually holds `BUILD.json`
+/// (the executable folder for flat packages, otherwise the imported package root), and never fall back to the library
+/// record folder for a referenced build.
+pub(crate) fn build_metadata_root(build: &InstalledBuild) -> PathBuf {
+    match build.mode {
+        InstallMode::Referenced => {
+            let exe_dir = native_path_spelling(build.bin_dir.clone());
+            if exe_dir.join("BUILD.json").is_file() {
+                return exe_dir;
+            }
+            let imported = std::fs::read(build.root.join(ENGINE_JSON))
+                .ok()
+                .and_then(|raw| serde_json::from_slice::<EngineJson>(&raw).ok())
+                .and_then(|j| j.imported_from)
+                .map(native_path_spelling)
+                .filter(|p| p.is_absolute() && p.is_dir());
+            if let Some(p) = imported.filter(|p| p.join("BUILD.json").is_file()) {
+                return p;
+            }
+            exe_dir
+        }
+        _ => build.root.clone(),
+    }
+}
+
+/// The existing directories under the package metadata root that its `BUILD.json` lists in `lib_dirs`. For a
+/// referenced build that root is the imported package folder where the files stay; for a downloaded or hardlinked build
+/// it is `build.root`. Only relative paths whose resolved target stays inside that root's canonical folder and is a
+/// directory are returned; links or junctions pointing outside the package, absolute/drive/UNC entries, `..` escapes,
+/// missing paths and non-directories are ignored. The path returned keeps the package's spelling (not the canonical
+/// target) so callers still see their own library path.
 fn build_lib_dirs(build: &InstalledBuild) -> Vec<PathBuf> {
-    let Ok(raw) = std::fs::read(build.root.join("BUILD.json")) else { return Vec::new() };
+    let metadata_root = build_metadata_root(build);
+    let Ok(raw) = std::fs::read(metadata_root.join("BUILD.json")) else { return Vec::new() };
     let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&raw) else { return Vec::new() };
     let Some(entries) = doc.get("lib_dirs").and_then(serde_json::Value::as_array) else { return Vec::new() };
-    let Ok(root) = std::fs::canonicalize(&build.root) else { return Vec::new() };
+    let Ok(root) = std::fs::canonicalize(&metadata_root) else { return Vec::new() };
     let mut out = Vec::new();
     for entry in entries {
         let Some(entry) = entry.as_str() else { continue };
         let Some(parts) = relative_lib_dir_components(entry) else { continue };
-        let candidate = parts.iter().fold(build.root.clone(), |p, part| p.join(part));
+        let candidate = parts.iter().fold(metadata_root.clone(), |p, part| p.join(part));
         let Ok(resolved) = std::fs::canonicalize(&candidate) else { continue };
         if !resolved.starts_with(&root) || !resolved.is_dir() {
             continue;
@@ -1751,6 +1796,69 @@ mod tests {
             let _ = std::fs::remove_file(&link);
         } else {
             eprintln!("could not create a link/junction; escaping-link case skipped");
+        }
+    }
+
+    #[test]
+    fn build_json_lib_dirs_read_a_referenced_packages_metadata_folder_and_reject_escapes() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let pkg = t.path().join("pkg");
+        let rocm = pkg.join("rocm").join("bin");
+        std::fs::create_dir_all(&rocm).unwrap();
+        std::fs::write(rocm.join("amdhip64.dll"), b"runtime").unwrap();
+        let exe = pkg.join(crate::platform::exe_file("strata-poly"));
+        std::fs::write(&exe, b"exe").unwrap();
+        let outside = t.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("outside.dll"), b"outside").unwrap();
+        let link = pkg.join("linked");
+        #[cfg(windows)]
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link.to_string_lossy().replace('/', "\\"))
+            .arg(outside.to_string_lossy().replace('/', "\\"))
+            .status()
+            .is_ok_and(|s| s.success());
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(&outside, &link).is_ok();
+        std::fs::write(
+            pkg.join("BUILD.json"),
+            serde_json::json!({
+                "version": "0.1.66", "backend": "hip", "family": "rdna2", "vision": "none",
+                "lib_dirs": ["rocm/bin", "../outside", outside.to_string_lossy(), "linked"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let meta = BuildMeta {
+            build: BuildRef { engine: EngineId::Polystrata, version: "0.1.66+3232ad0b".into(), backend: Backend::HipRdna2 },
+            commit: Some("3232ad0b3c8f8aaf".into()),
+            server_exe_rel: crate::platform::exe_file("strata-poly").into(),
+            linked_components: vec![],
+            external_components: vec![],
+            library_components: vec![],
+            imported_from: pkg.clone(),
+        };
+        let dest = lib.build_dir(EngineId::Polystrata, &meta.build.dir_name());
+        let b = write_referenced(&dest, &meta, &[LinkItem { from: pkg.clone(), to: PathBuf::from(".") }]).unwrap();
+        assert_eq!(b.mode, InstallMode::Referenced);
+        assert_eq!(b.root, dest);
+        let library_files: Vec<String> = std::fs::read_dir(&dest).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert_eq!(library_files, ["engine.json"], "a referenced build keeps only its record in the library");
+        assert_eq!(b.bin_dir, pkg, "the record points at the package where it stays");
+        let dirs = dll_search_dirs(&b);
+        assert!(dirs.contains(&b.bin_dir));
+        assert!(dirs.contains(&rocm), "the referenced package's BUILD.json lib_dirs are searched: {dirs:?}");
+        assert!(missing_runtime_dlls(&b, &["amdhip64.dll"]).is_empty(), "{dirs:?}");
+        assert!(!dirs.contains(&outside) && !dirs.iter().any(|d| d.starts_with(&outside)), "{dirs:?}");
+        assert!(!dirs.contains(&link), "a link out of the referenced package is refused: {dirs:?}");
+        assert_eq!(missing_runtime_dlls(&b, &["outside.dll"]), ["outside.dll"], "outside files are never trusted through lib_dirs");
+        if made {
+            #[cfg(windows)]
+            let _ = std::fs::remove_dir(&link);
+            #[cfg(unix)]
+            let _ = std::fs::remove_file(&link);
         }
     }
 

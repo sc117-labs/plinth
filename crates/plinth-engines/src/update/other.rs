@@ -4658,6 +4658,79 @@ mod tests {
         assert_eq!(report.steps.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["vision", "engine"]);
     }
 
+    fn referenced_poly_hip_fixture(t: &Path, with_fake_engine: bool) -> (InstalledBuild, PathBuf, PathBuf) {
+        let lib = Library::new(t.join("lib"));
+        let pkg = t.join("pkg");
+        let rocm = pkg.join("rocm").join("bin");
+        std::fs::create_dir_all(&rocm).unwrap();
+        std::fs::write(rocm.join("amdhip64.dll"), b"runtime").unwrap();
+        let exe = pkg.join(crate::platform::exe_file("strata-poly"));
+        if with_fake_engine {
+            std::fs::copy(fake_engine_example(), &exe).unwrap();
+            crate::platform::make_executable(&exe);
+        } else {
+            std::fs::write(&exe, b"exe").unwrap();
+        }
+        let outside = t.join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("outside.dll"), b"outside").unwrap();
+        std::fs::write(
+            pkg.join("BUILD.json"),
+            serde_json::json!({
+                "version": "0.1.66", "src": "3232ad0b3c8f8aaf", "backend": "hip", "family": "rdna2", "vision": "none",
+                "lib_dirs": ["rocm/bin", "../outside"]
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let meta = crate::engine_build::BuildMeta {
+            build: BuildRef { engine: EngineId::Polystrata, version: "0.1.66+3232ad0b".into(), backend: Backend::HipRdna2 },
+            commit: Some("3232ad0b3c8f8aaf".into()),
+            server_exe_rel: crate::platform::exe_file("strata-poly").into(),
+            linked_components: vec![],
+            external_components: vec![],
+            library_components: vec![],
+            imported_from: pkg.clone(),
+        };
+        let dest = lib.build_dir(EngineId::Polystrata, &meta.build.dir_name());
+        let build = crate::engine_build::write_referenced(
+            &dest,
+            &meta,
+            &[crate::engine_build::LinkItem { from: pkg.clone(), to: PathBuf::from(".") }],
+        )
+        .unwrap();
+        (build, pkg, rocm)
+    }
+
+    #[test]
+    fn referenced_polystrata_hip_build_smoke_reads_the_packages_build_json_and_rocm_lib_dir() {
+        let t = tempfile::tempdir().unwrap();
+        let (b, pkg, rocm) = referenced_poly_hip_fixture(t.path(), true);
+        assert_eq!(b.mode, InstallMode::Referenced);
+        assert!(!b.root.join("BUILD.json").exists(), "the library folder only holds the record");
+        assert!(pkg.join("rocm").join("bin").is_dir());
+        let dirs = crate::engine_build::dll_search_dirs(&b);
+        assert!(dirs.contains(&rocm), "the referenced package's rocm/bin is on the smoke path: {dirs:?}");
+        let report = start_up_test(&b, &t.path().join("log"));
+        assert!(report.passed, "{:?}", report.failure);
+        assert_eq!(report.steps.iter().map(|s| s.name.as_str()).collect::<Vec<_>>(), ["engine"], "vision: none skips the absent reader");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn referenced_polystrata_hip_loader_note_names_the_packages_rocm_lib_dir() {
+        let t = tempfile::tempdir().unwrap();
+        let (b, _pkg, rocm) = referenced_poly_hip_fixture(t.path(), false);
+        let dirs = crate::engine_build::dll_search_dirs(&b);
+        assert!(dirs.contains(&rocm), "{dirs:?}");
+        assert!(!dirs.iter().any(|d| d.starts_with(t.path().join("outside"))), "{dirs:?}");
+        let note = loader_note(EngineId::Polystrata, &b, 0xC000_0135u32 as i32).expect("a loader failure");
+        let lower = note.to_ascii_lowercase();
+        assert!(!lower.contains("cudart") && !lower.contains("cublas"), "{note}");
+        assert!(note.contains(&rocm.display().to_string()), "the referenced package's rocm/bin is named: {note}");
+        assert!(lower.contains("hip") && lower.contains("rocm"), "{note}");
+    }
+
     /// Issue #124: a program Windows refused to load reports only an exit code, so the start-up test says which of the build's
     /// known runtime files are not where Windows looks, and which pinned part provides them. The probe's own answer stays first.
     #[cfg(windows)]
@@ -6141,13 +6214,7 @@ fn start_up_test_for(b: &InstalledBuild, version: &str, log_dir: &Path, on_step:
         }
         EngineId::Polystrata => {
             let reader = crate::vision::reader_exe(&b.bin_dir);
-            let declaration = if b.root.join("BUILD.json").is_file() {
-                crate::vision::package_vision(&b.root)
-            } else if b.bin_dir != b.root {
-                crate::vision::package_vision(&b.bin_dir)
-            } else {
-                crate::vision::PackageVision::Unspecified
-            };
+            let declaration = crate::vision::package_vision(&crate::engine_build::build_metadata_root(b));
             match (reader, declaration) {
                 (Some(vision), _) => run("vision", &vision, &["--version"], &|code, _| if code == 0 { Ok(()) } else { Err(format!("strata-vision did not start (exit {code})")) }),
                 // BUILD.json declares a vision component (for example a CUDA package): the reader is required, so its
