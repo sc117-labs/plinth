@@ -1026,3 +1026,96 @@ test('conversation record shows a readable tool list and keeps raw JSON behind a
   const tools = readFileSync(path.join(desktop, 'src/real/live/tools.rs'), 'utf8');
   assert.match(tools, /\.chars\(\)\.take\(64_000\)/);
 });
+
+test('preset voices: built-in default, pinned on-demand downloads, restart line and framed control', async () => {
+  const read = (f) => readFileSync(path.join(ui, f), 'utf8');
+  const readRust = (f) => readFileSync(path.join(desktop, 'src/real/live', f), 'utf8');
+  const voices = read('js/live/voices.js');
+  const settings = read('js/live/settings.js');
+  const screen = read('js/screens/live.js');
+  const call = read('js/live/call.js');
+  const api = read('js/api.js');
+  const css = read('css/live.css');
+  const rust = readRust('voices.rs');
+  const engine = readRust('engine.rs');
+  const mod = readRust('mod.rs');
+  const cmds = readRust('cmds.rs');
+  // Display names in both languages, with the built-in default kept as the default choice.
+  for (const [id, enName, zhName] of [
+    ['default', 'Built-in default', '内置默认'],
+    ['qingling', 'Qingling · Captain', '晴铃 · 小队长'],
+    ['xiyin', 'Xiyin · Night Flight', '汐音 · 夜航'],
+    ['lively_girl', 'Lively', '元气少女'],
+    ['warm_female', 'Warm', '温柔女声'],
+    ['cool_female', 'Composed', '清冷御姐'],
+    ['calm_male', 'Calm', '沉稳男声'],
+    ['bright_male', 'Bright', '阳光男声'],
+    ['neutral', 'Neutral', '中性声线'],
+  ]) {
+    assert.equal(en[`live.voice_${id}`], enName);
+    assert.equal(zh[`live.voice_${id}`], zhName);
+  }
+  assert.match(en['live.voice_restart'], /restarts the engine/);
+  assert.match(zh['live.voice_restart'], /重启引擎/);
+  assert.match(voices, /t\(`live\.voice_\$\{id\}`\)/);
+  assert.match(voices, /status\?\.voices\?\.selected \|\| status\?\.voices\?\.default \|\| 'default'/);
+  assert.match(voices, /builtin: true/);
+  assert.match(voices, /data-action="live-voice-download"/);
+  assert.match(voices, /data-action="live-voice-cancel"/);
+  assert.match(voices, /live\.voice_download_size/);
+  assert.match(voices, /live\.voice_restart/);
+  assert.match(voices, /disabled/);
+  // The settings sheet places the voice section before the status rows and outside Advanced (no walls of text).
+  const body = settings.slice(settings.indexOf('export function settingsBody'));
+  assert.ok(body.indexOf('live-mic') < body.indexOf('live-voice') && body.indexOf('live-voice') < body.indexOf('live-status'));
+  assert.match(body, /id="live-voice-box"[\s\S]*?voiceSectionHtml/);
+  // Chosen before a call starts: disabled while a call/deploy is running, updated through live_set_voice + live_voice_download.
+  assert.match(screen, /const voiceBusy = session\.isActive\(\) \|\| call\.starting \|\| session\.isDeploying\(\)/);
+  assert.match(screen, /voiceSectionHtml\(call\.statusInfo \|\| \{\}, call\.voiceDl, voiceBusy\)/);
+  assert.match(screen, /e\.target\.id === 'live-voice'[\s\S]*?void changeVoice\(e\.target\.value\)/);
+  assert.match(screen, /'live-voice-download':[\s\S]*?session\.downloadVoice/);
+  assert.match(screen, /'live-voice-cancel':[\s\S]*?session\.cancelVoiceDownload/);
+  assert.match(call, /export async function setVoice\(id\)[\s\S]*?api\.liveSetVoice\(id\)[\s\S]*?await downloadVoice\(id\)/);
+  assert.match(call, /export async function downloadVoice\(id\)[\s\S]*?api\.liveVoiceDownload\(id\)/);
+  assert.match(call, /payload\.kind === 'live_voice'/);
+  assert.match(call, /const VOICE_REPO = 'SC117\/Plinth-Live-Voices'/);
+  assert.match(api, /liveSetVoice: \(id\) => call\('live_set_voice', \{ id \}\)/);
+  assert.match(api, /liveVoiceDownload: \(id\) => call\('live_voice_download', \{ id \}\)/);
+  assert.match(readFileSync(path.join(desktop, 'src/real/mod.rs'), 'utf8'), /live::cmds::live_voice_download/);
+  assert.match(readFileSync(path.join(desktop, 'src/lib.rs'), 'utf8'), /mock_audio::live_set_voice/);
+  // Framed controls: a bordered panel, the select and buttons are framed by the shared styles.
+  assert.match(css, /\.live-voice-panel \{[^}]*border:/);
+  assert.match(css, /\.live-voice-panel \.input \{[^}]*max-width: 100%/);
+  // On-demand download uses the shared downloader settings (HF / hf-mirror / ModelScope order) and pins size + SHA-256.
+  assert.match(rust, /DownloaderConfig::from_settings\(&app\.settings\(\)\)/);
+  assert.match(rust, /expected_sha256: Some/);
+  assert.match(rust, /expected_size: Some/);
+  assert.match(rust, /sha256: "[0-9a-f]{64}"/);
+  assert.match(rust, /pub const VOICE_REPO: &str = "SC117\/Plinth-Live-Voices"/);
+  assert.match(rust, /pub const VOICE_DEFAULT: &str = "default"/);
+  for (const id of ['qingling', 'xiyin', 'lively_girl', 'warm_female', 'cool_female', 'calm_male', 'bright_male', 'neutral']) {
+    assert.match(rust, new RegExp(`id: "${id}"`), id);
+  }
+  assert.match(cmds, /pub async fn live_set_voice/);
+  assert.match(cmds, /pub async fn live_voice_download/);
+  assert.match(cmds, /live_voice_unknown/);
+  // The built-in default keeps the existing session.init segments; a preset voice adds its audio reference.
+  assert.match(engine, /fn session_init_message_with_voice/);
+  assert.match(engine, /"kind": "audio"/);
+  assert.match(engine, /模仿音频样本的音色并生成新的内容/);
+  assert.match(mod, /session_init_message_with_context\(input_mode, max_tokens, recap\.as_deref\(\)\)/);
+  assert.match(mod, /session_init_message_with_voice\(input_mode, max_tokens, recap\.as_deref\(\), Some\(ref_b64\)\)/);
+  assert.match(mod, /check_voice_dir/);
+  assert.match(mod, /prepare_overlay/);
+  assert.match(mod, /"voice": selected_voice/);
+  // The staged overlay never edits the user's model folder and is removed with the engine.
+  assert.match(rust, /\.plinth-live-voice-roots/);
+  assert.match(rust, /std::fs::hard_link/);
+  assert.match(engine, /voice_root: Option<PathBuf>/);
+  assert.match(engine, /remove_overlay\(&root\)/);
+  // Error codes have wording in both languages.
+  for (const key of ['msg.live_voice_unknown', 'msg.live_voice_missing', 'msg.live_voice_invalid', 'msg.live_voice_stage_failed']) {
+    assert.ok(zh[key] && en[key], key);
+  }
+  for (const key of Object.keys(zh).filter((k) => k.startsWith('live.'))) assert.doesNotMatch(zh[key], /\u3002/, key);
+});

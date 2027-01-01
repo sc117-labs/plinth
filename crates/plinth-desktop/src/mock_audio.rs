@@ -165,6 +165,20 @@ fn mock_live_status() -> Value {
             "running": false, "port": 0, "pid": 0, "params": null, "model": ""
         },
         "model": { "installed": false, "source": "none", "dir": null, "missing": ["MiniCPM-o-5_5-Q4_K_M.gguf"] },
+        "voices": {
+            "selected": "default", "default": "default", "repo": "SC117/Plinth-Live-Voices",
+            "items": [
+                { "id": "default", "builtin": true, "installed": true, "bytes": 0 },
+                { "id": "qingling", "builtin": false, "installed": false, "bytes": 230032140u64 },
+                { "id": "xiyin", "builtin": false, "installed": false, "bytes": 302549260u64 },
+                { "id": "lively_girl", "builtin": false, "installed": false, "bytes": 232821260u64 },
+                { "id": "warm_female", "builtin": false, "installed": false, "bytes": 243977740u64 },
+                { "id": "cool_female", "builtin": false, "installed": false, "bytes": 280236300u64 },
+                { "id": "calm_male", "builtin": false, "installed": false, "bytes": 202140940u64 },
+                { "id": "bright_male", "builtin": false, "installed": false, "bytes": 193773580u64 },
+                { "id": "neutral", "builtin": false, "installed": false, "bytes": 266290700u64 }
+            ]
+        },
         "session": null,
         "defaults": { "mode": "full_gpu", "full_gpu": true, "n_cpu_moe": 0, "no_mmap": false, "ngl": 99, "threads": 8, "context": 32768, "max_spoken_tokens": 24, "threshold_gib": 27.5, "vram_free_gb": 24.0, "gpu": { "index": 0, "name": "NVIDIA GeForce RTX 5070 Ti", "uuid": null, "free_gib": 24.0 }, "notes": [] },
         "confirm_generation": 0,
@@ -226,6 +240,17 @@ pub async fn live_component_install() -> R<Value> {
 #[tauri::command]
 pub async fn live_model_download() -> R<Value> {
     Ok(json!({ "status": "started", "task_id": "live-mock", "repo": "SC117/MiniCPM-o-5_5-FIT-GGUF", "bytes_total": 21_000_000_000u64, "files": 10 }))
+}
+
+#[tauri::command]
+pub async fn live_set_voice(_req: Value) -> R<Value> {
+    Ok(mock_live_status())
+}
+
+#[tauri::command]
+pub async fn live_voice_download(req: Option<Value>) -> R<Value> {
+    let id = req.as_ref().and_then(|r| r.get("id")).and_then(Value::as_str).unwrap_or("warm_female");
+    Ok(json!({ "status": "started", "task_id": "live-voice-mock", "voice": id, "repo": "SC117/Plinth-Live-Voices", "bytes_total": 243977740u64 }))
 }
 
 #[tauri::command]

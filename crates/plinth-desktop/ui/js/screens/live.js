@@ -11,6 +11,7 @@ import * as session from '../live/call.js';
 import { syncAgentCards, runHtml, elapsedText, paintAgentSettings, stateText, actionText as agentActionText, TERMINAL } from '../live/agentview.js';
 import { settingsBody, statusHtml, inUseHtml, setTier, contextWarnKey, advancedBody } from '../live/settings.js';
 import { infoButton, toggleInfo, watchInfos } from '../live/info.js';
+import { voiceSectionHtml, voiceReady } from '../live/voices.js';
 
 const { call } = session;
 const el = () => $('[data-view=live]');
@@ -100,7 +101,7 @@ function sheet(id, titleKey, body) {
 }
 
 function settingsSheet(status) {
-  return sheet('dlg-live-settings', 'live.settings_title', settingsBody(status, call.modelDl, call.componentDl));
+  return sheet('dlg-live-settings', 'live.settings_title', settingsBody(status, call.modelDl, call.componentDl, call.voiceDl));
 }
 
 function logSheet() {
@@ -701,6 +702,8 @@ function refreshDynamic(root) {
       else setHtml(noticeEl, `${ico('error', true)}<span>${esc(t('live.context_renew_failed'))}</span>`);
     }
   }
+  const voiceBusy = session.isActive() || call.starting || session.isDeploying();
+  setHtml($('#live-voice-box', root), voiceSectionHtml(call.statusInfo || {}, call.voiceDl, voiceBusy));
   setHtml($('#live-status', root), statusHtml(call.statusInfo || {}, call.modelDl, call.componentDl));
   setHtml($('#live-in-use', root), inUseHtml(call.statusInfo || {}, call.state.session));
   setHtml($('#live-resume', root), resumeHtml());
@@ -779,7 +782,7 @@ function downloadRowHtml([taskId, p]) {
 }
 
 function ready(status) {
-  return !!status?.engine?.component?.installed && !!status?.model?.installed;
+  return !!status?.engine?.component?.installed && !!status?.model?.installed && voiceReady(status);
 }
 
 function runningTool() {
@@ -824,6 +827,7 @@ function orbSubText(mode, now) {
     if (ready(call.statusInfo)) return t('live.idle_ready');
     const engine = !!call.statusInfo?.engine?.component?.installed;
     const model = !!call.statusInfo?.model?.installed;
+    if (engine && model && !voiceReady(call.statusInfo)) return t('live.idle_no_voice');
     return t(!engine && !model ? 'live.idle_not_ready' : engine ? 'live.idle_no_model' : 'live.idle_no_engine');
   }
   if (mode === 'connecting') {
@@ -1067,6 +1071,16 @@ async function startFlow(root) {
   await session.start({ params: collectParams(root) });
 }
 
+async function changeVoice(id) {
+  try {
+    await session.setVoice(id);
+  } catch (e) {
+    const coded = parseCoded(e);
+    toast(t('live.voice_switch_failed', { detail: coded ? msgText(coded) : (e?.message || String(e)) }), 'error');
+  }
+  if (view && el()) $('#live-voice', el())?.focus();
+}
+
 async function stopFlow() {
   const hadFocus = !!el()?.contains(document.activeElement);
   await session.stop();
@@ -1212,6 +1226,11 @@ const ACTIONS = {
       else view.rawOpen.delete(body.id);
     }
   },
+  'live-voice-download': () => {
+    const id = $('#live-voice', el())?.value || call.statusInfo?.voices?.selected;
+    if (id) void agentAction(() => session.downloadVoice(id));
+  },
+  'live-voice-cancel': (b) => { void agentAction(() => session.cancelVoiceDownload(b.dataset.id)); },
   'live-model-download': () => { void agentAction(() => session.downloadModel($('#live-model-tier', el())?.value || '')); },
   'live-model-cancel': (b) => { void agentAction(() => session.cancelModelDownload(b.dataset.id)); },
   'live-component-download': () => { void agentAction(() => session.downloadComponent()); },
@@ -1363,6 +1382,10 @@ export function onChange(e) {
     setTier(e.target.value);
     refresh(root);
     $('#live-model-tier', root)?.focus();
+  }
+  if (root && view && root.contains(e.target) && e.target.id === 'live-voice') {
+    void changeVoice(e.target.value);
+    return;
   }
   if (root && view && root.contains(e.target) && e.target.id === 'live-mic') session.setMic(e.target.value);
   onInput(e);

@@ -43,6 +43,20 @@ function seed(cfg) {
       engine: { component, kind: installed ? engineKind : 'llama_cpp', running: !!window.__mockLive.engineRunning, port: 0, pid: 0, poly_pid: null, poly_port: null, params: null, model: '' },
       model,
       model_tiers: tiers,
+      voices: {
+        selected: window.__mockLive.voice || 'default', default: 'default', repo: 'SC117/Plinth-Live-Voices',
+        items: [
+          { id: 'default', builtin: true, installed: true, bytes: 0 },
+          { id: 'qingling', builtin: false, installed: false, bytes: 230032140 },
+          { id: 'xiyin', builtin: false, installed: false, bytes: 302549260 },
+          { id: 'lively_girl', builtin: false, installed: false, bytes: 232821260 },
+          { id: 'warm_female', builtin: false, installed: false, bytes: 243977740 },
+          { id: 'cool_female', builtin: false, installed: false, bytes: 280236300 },
+          { id: 'calm_male', builtin: false, installed: false, bytes: 202140940 },
+          { id: 'bright_male', builtin: false, installed: false, bytes: 193773580 },
+          { id: 'neutral', builtin: false, installed: false, bytes: 266290700 },
+        ],
+      },
       session: window.__mockLive.session || null,
       defaults: {
         mode: installed ? (hybrid ? 'hybrid' : 'full_gpu') : 'full_gpu', full_gpu: true, n_cpu_moe: 26, no_mmap: false, ngl: 99, threads: 8,

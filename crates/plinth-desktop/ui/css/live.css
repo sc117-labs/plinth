@@ -332,6 +332,8 @@ dialog.live-sheet { margin: 0 0 0 auto; height: 100vh; max-height: 100vh; width:
 .live-label-row { display: flex; align-items: center; justify-content: space-between; gap: var(--space-8); }
 .live-label-row label, .live-label-row h3 { margin: 0; }
 .live-status-list { display: grid; gap: var(--space-8); list-style: none; margin: 0; padding: 0; }
+.live-voice-panel { display: grid; gap: var(--space-8); padding: var(--space-10) var(--space-12); border: var(--layout-hairline) solid var(--color-hairline); border-radius: var(--radius-day-box); min-width: 0; }
+.live-voice-panel .input { min-width: 0; max-width: 100%; }
 .live-status-row { display: grid; gap: var(--space-8); padding: var(--space-10) var(--space-12); border-radius: var(--radius-day-box); border: var(--layout-hairline) solid var(--color-hairline); min-width: 0; }
 .live-row-head { display: flex; align-items: center; gap: var(--space-8); min-width: 0; }
 .live-row-head .live-info { margin-inline-start: auto; }

@@ -475,6 +475,85 @@ pub async fn live_model_download(handle: AppHandle, app: A<'_>, req: Option<Mode
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct VoiceReq {
+    id: String,
+}
+
+/// Saves the preset voice chosen before a call starts. The built-in `default` stays the fallback;
+/// an unknown id is refused instead of being stored.
+#[tauri::command]
+pub async fn live_set_voice(app: A<'_>, req: VoiceReq) -> R<Value> {
+    if !super::voices::is_known_voice(&req.id) {
+        return Err(err("live_voice_unknown", &req.id));
+    }
+    super::voices::remember_selected_voice(app.inner(), &req.id);
+    Ok(super::status(app.inner()).await)
+}
+
+/// Downloads the pinned voice files on demand through the shared downloader (configured endpoints,
+/// ModelScope and source order), verifying each file's exact size and SHA-256. Progress arrives on
+/// `task://progress` with kind `live_voice`; a running download answers its task instead of starting a second.
+#[tauri::command]
+pub async fn live_voice_download(handle: AppHandle, app: A<'_>, req: VoiceReq) -> R<Value> {
+    let app = app.inner().clone();
+    let Some(preset) = super::voices::find_voice(&req.id) else {
+        return Err(err("live_voice_unknown", &req.id));
+    };
+    let main_file = format!("{}/{}", preset.id, super::voices::VOICE_PROMPT_CACHE);
+    let total = super::voices::total_bytes(preset);
+    let key = format!("live-voice-{}", preset.id);
+    let guard = match reserve_download_slot(&app, &key, super::voices::VOICE_REPO, &main_file, total).await? {
+        Ok(guard) => guard,
+        Err(running) => return Ok(running),
+    };
+    let root = app.library_root().await;
+    let dir = super::voices::voice_dir(&root, preset.id);
+    if super::voices::files_present(&dir, preset) {
+        super::voices::remember_selected_voice(&app, preset.id);
+        return Ok(json!({ "status": "present", "voice": preset.id }));
+    }
+    let (task, ctl) = app.register_task("live")?;
+    let started = super::super::state::now_ms();
+    guard.commit(tools::DownloadRec {
+        task_id: task.clone(),
+        key: key.clone(),
+        status: "running".into(),
+        repo: super::voices::VOICE_REPO.into(),
+        file: main_file,
+        model_dir: None,
+        started_ms: started,
+        bytes_done: 0,
+        bytes_total: total,
+        error: None,
+        updated_ms: started,
+    });
+    let out = json!({
+        "status": "started", "task_id": task, "voice": preset.id,
+        "repo": super::voices::VOICE_REPO, "bytes_total": total,
+    });
+    let (t2, ctl2, key2, id2) = (task.clone(), ctl.clone(), key.clone(), preset.id);
+    tauri::async_runtime::spawn(async move {
+        let result = super::voices::download_voice(app.clone(), handle.clone(), t2.clone(), ctl2.clone(), id2).await;
+        let ok = result.is_ok();
+        let cancelled = ctl2.cancelled.load(Ordering::SeqCst);
+        if let Some(r) = app.live.downloads.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&key2) {
+            r.status = if ok { "done" } else if cancelled { "cancelled" } else { "failed" }.to_string();
+            r.updated_ms = super::super::state::now_ms();
+            if ok {
+                r.bytes_done = r.bytes_total;
+                r.model_dir = result.as_ref().ok().cloned();
+                r.error = None;
+            } else {
+                r.error = result.err().filter(|_| !cancelled);
+            }
+        }
+        ctl2.done.store(true, Ordering::SeqCst);
+    });
+    Ok(out)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct LivePathsReq {
     #[serde(default)]
     engine_dir: Option<String>,

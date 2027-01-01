@@ -1,0 +1,416 @@
+//! Preset voices for Plinth Live: the catalogue of pinned voice files (size and SHA-256), download on
+//! demand through the shared HF / ModelScope downloader and a per-call model folder that swaps only
+//! `token2wav-gguf/prompt_cache.gguf`. The built-in voice stays the default and the model folder in
+//! the library is never modified.
+
+use super::super::state::{now_ms, App, TaskCtl};
+use super::model::model_dir_for_repo;
+use plinth_runtime::progress::FnSink;
+use plinth_runtime::{DownloadRequest, Downloader, DownloaderConfig, Library, TaskProgress, TaskState};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::sync::{atomic::Ordering, Arc, Mutex};
+use tauri::{AppHandle, Emitter};
+
+pub const VOICE_DEFAULT: &str = "default";
+/// The repository the pinned voice files are published to (Hugging Face, mirrored on ModelScope and
+/// reachable through the configured hf-mirror endpoints). The revision is `main`; the size and
+/// SHA-256 below are the pin: a changed file is refused instead of loaded.
+pub const VOICE_REPO: &str = "SC117/Plinth-Live-Voices";
+pub const VOICE_REPO_REVISION: &str = "main";
+pub const VOICE_PROMPT_CACHE: &str = "prompt_cache.gguf";
+pub const VOICE_REFERENCE: &str = "reference.wav";
+pub const SELECTED_VOICE_KEY: &str = "live_voice_selected";
+
+#[derive(Debug, Clone, Copy)]
+pub struct VoiceFile {
+    pub name: &'static str,
+    pub bytes: u64,
+    pub sha256: &'static str,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct VoicePreset {
+    pub id: &'static str,
+    pub files: &'static [VoiceFile],
+}
+
+const FILES_QINGLING: &[VoiceFile] = &[
+    VoiceFile { name: VOICE_PROMPT_CACHE, bytes: 229_717_216, sha256: "20a77c306c3ee12ddbe5beed5e3d1590ec8cc80af0cec94350ddc7f77e78c679" },
+    VoiceFile { name: VOICE_REFERENCE, bytes: 314_924, sha256: "f27dcdb2c1b7ed3aba17f6f77442635c51e4afe814b7e2a125ce2a9c866613ce" },
+];
+const FILES_XIYIN: &[VoiceFile] = &[
+    VoiceFile { name: VOICE_PROMPT_CACHE, bytes: 302_134_496, sha256: "b910e667e41c243a72139499e5ccff467d6d700cd0ed0f56978208e2a4f8920c" },
+    VoiceFile { name: VOICE_REFERENCE, bytes: 414_764, sha256: "05cc52cb354b73774b5360c715e7500224b5a0f446a670c4706e93d03784f4fe" },
+];
+const FILES_LIVELY_GIRL: &[VoiceFile] = &[
+    VoiceFile { name: VOICE_PROMPT_CACHE, bytes: 232_502_496, sha256: "69156edfe44d7878c820eabb77ca3033d94a951d9fa9f14c6ea32cf4755b4210" },
+    VoiceFile { name: VOICE_REFERENCE, bytes: 318_764, sha256: "7680034f1e8c0229cb9157f8f12685211b0ef2b5e2e0ffcfe14ff8a49a97d233" },
+];
+const FILES_WARM_FEMALE: &[VoiceFile] = &[
+    VoiceFile { name: VOICE_PROMPT_CACHE, bytes: 243_643_616, sha256: "95b42f8cbae13dfc3053e7111d34c49b901a7b17146bb2369c6f7177b5a7028c" },
+    VoiceFile { name: VOICE_REFERENCE, bytes: 334_124, sha256: "f80875ce0710e6b97424c364c7adb417f94982155758b7c468ad4491aa38f918" },
+];
+const FILES_COOL_FEMALE: &[VoiceFile] = &[
+    VoiceFile { name: VOICE_PROMPT_CACHE, bytes: 279_852_256, sha256: "05dfba2a7f610f75d5af2249dfa31925b762ef359048116bf3df0a1f279e0adf" },
+    VoiceFile { name: VOICE_REFERENCE, bytes: 384_044, sha256: "69303aab77ceefc60af7094bd3cdc7e380cad79bea33c61a7d5e826021b86120" },
+];
+const FILES_CALM_MALE: &[VoiceFile] = &[
+    VoiceFile { name: VOICE_PROMPT_CACHE, bytes: 201_864_416, sha256: "08faf25c27faa548de4f8668235662b477c944bf52685958610c8e91d349d7c6" },
+    VoiceFile { name: VOICE_REFERENCE, bytes: 276_524, sha256: "6c03cdaae9a6fcbc5a3f0aa335ec658392f03e93c2addc3d2bd6a20fda5722b4" },
+];
+const FILES_BRIGHT_MALE: &[VoiceFile] = &[
+    VoiceFile { name: VOICE_PROMPT_CACHE, bytes: 193_508_576, sha256: "823d70f71e3be49648e97a1916758b57c75e33b1a4dabf6b5523a392dcae8380" },
+    VoiceFile { name: VOICE_REFERENCE, bytes: 265_004, sha256: "de96516422f2ac36a12c27e43135f4438c24cc28baa8d386b25b002db0ea6c5a" },
+];
+const FILES_NEUTRAL: &[VoiceFile] = &[
+    VoiceFile { name: VOICE_PROMPT_CACHE, bytes: 265_925_856, sha256: "075c1fcf926120bf97025458d0b99ffa1674bb2b1f355a69ebf171abfca24d15" },
+    VoiceFile { name: VOICE_REFERENCE, bytes: 364_844, sha256: "61c5d7dff246abee31fd639f0048bfd5d20a0647326ed4e2b5f939a1a6475271" },
+];
+
+/// The selectable voices, in the order of the picker. The built-in voice is not listed here: it uses
+/// the model folder's own `token2wav-gguf/prompt_cache.gguf` and stays the default.
+pub const VOICE_PRESETS: &[VoicePreset] = &[
+    VoicePreset { id: "qingling", files: FILES_QINGLING },
+    VoicePreset { id: "xiyin", files: FILES_XIYIN },
+    VoicePreset { id: "lively_girl", files: FILES_LIVELY_GIRL },
+    VoicePreset { id: "warm_female", files: FILES_WARM_FEMALE },
+    VoicePreset { id: "cool_female", files: FILES_COOL_FEMALE },
+    VoicePreset { id: "calm_male", files: FILES_CALM_MALE },
+    VoicePreset { id: "bright_male", files: FILES_BRIGHT_MALE },
+    VoicePreset { id: "neutral", files: FILES_NEUTRAL },
+];
+
+pub fn find_voice(id: &str) -> Option<&'static VoicePreset> {
+    VOICE_PRESETS.iter().find(|v| v.id == id)
+}
+
+pub fn is_known_voice(id: &str) -> bool {
+    id == VOICE_DEFAULT || find_voice(id).is_some()
+}
+
+pub fn total_bytes(preset: &VoicePreset) -> u64 {
+    preset.files.iter().map(|f| f.bytes).sum()
+}
+
+/// The voice chosen in Live settings; an absent or unknown value keeps the built-in default.
+pub fn selected_voice(app: &App) -> String {
+    let id = app.ui.lock().ok().and_then(|u| u.get(SELECTED_VOICE_KEY).and_then(Value::as_str).map(str::to_string)).unwrap_or_default();
+    if is_known_voice(&id) { id } else { VOICE_DEFAULT.to_string() }
+}
+
+pub fn remember_selected_voice(app: &App, id: &str) {
+    if !is_known_voice(id) {
+        return;
+    }
+    if let Ok(mut ui) = app.ui.lock() {
+        ui[SELECTED_VOICE_KEY] = json!(id);
+    }
+    app.save_ui();
+}
+
+/// Where the pinned files of one voice live in the active library (the downloader's repository layout).
+pub fn voice_dir(root: &Path, id: &str) -> PathBuf {
+    model_dir_for_repo(root, VOICE_REPO, VOICE_REPO_REVISION).join(id)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VoiceCheck {
+    Ready,
+    Missing,
+    Invalid(String),
+}
+
+fn sha256_file(path: &Path) -> Result<String, String> {
+    let mut file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf).map_err(|e| format!("{}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Presence and exact size of every pinned file (cheap; used for the status snapshot).
+pub fn files_present(dir: &Path, preset: &VoicePreset) -> bool {
+    preset.files.iter().all(|f| std::fs::metadata(dir.join(f.name)).is_ok_and(|m| m.is_file() && m.len() == f.bytes))
+}
+
+/// Full size and SHA-256 verification of every pinned file (used before an engine starts with the voice).
+pub fn check_voice_dir(dir: &Path, preset: &VoicePreset) -> VoiceCheck {
+    let mut missing = false;
+    for f in preset.files {
+        let path = dir.join(f.name);
+        let meta = match std::fs::metadata(&path) {
+            Ok(m) if m.is_file() => m,
+            _ => {
+                missing = true;
+                continue;
+            }
+        };
+        if meta.len() != f.bytes {
+            return VoiceCheck::Invalid(format!("{} is {} bytes, expected {}", f.name, meta.len(), f.bytes));
+        }
+        match sha256_file(&path) {
+            Ok(sha) if sha.eq_ignore_ascii_case(f.sha256) => {}
+            Ok(sha) => return VoiceCheck::Invalid(format!("{} checksum {} does not match {}", f.name, &sha[..sha.len().min(12)], &f.sha256[..12])),
+            Err(e) => return VoiceCheck::Invalid(e),
+        }
+    }
+    if missing { VoiceCheck::Missing } else { VoiceCheck::Ready }
+}
+
+/// The snapshot the Live page reads: the selected voice, the built-in default and every preset with
+/// its pinned size and whether its files are present.
+pub fn status_json(app: &App, root: &Path) -> Value {
+    let selected = selected_voice(app);
+    let mut items = vec![json!({
+        "id": VOICE_DEFAULT, "builtin": true, "installed": true, "bytes": 0,
+    })];
+    for preset in VOICE_PRESETS {
+        let dir = voice_dir(root, preset.id);
+        items.push(json!({
+            "id": preset.id,
+            "builtin": false,
+            "installed": files_present(&dir, preset),
+            "bytes": total_bytes(preset),
+            "files": preset.files.iter().map(|f| json!({ "name": f.name, "bytes": f.bytes, "sha256": f.sha256 })).collect::<Vec<_>>(),
+        }));
+    }
+    json!({
+        "selected": selected,
+        "default": VOICE_DEFAULT,
+        "repo": VOICE_REPO,
+        "items": items,
+    })
+}
+
+/// The reference WAV of a voice as base64 for the `session.init` system audio segment.
+pub fn reference_b64(root: &Path, id: &str) -> Result<String, String> {
+    use base64::Engine as _;
+    let path = voice_dir(root, id).join(VOICE_REFERENCE);
+    let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+/// Reference WAV of the selected voice, if a non-default voice is selected and its file is readable.
+pub fn selected_reference_b64(app: &App, root: &Path) -> Option<String> {
+    let id = selected_voice(app);
+    if id == VOICE_DEFAULT {
+        return None;
+    }
+    reference_b64(root, &id).ok()
+}
+
+/// A staged model folder for one voice: hard links of the user's model and companions plus the
+/// selected pinned `prompt_cache.gguf`. Temporary (removed when the engine stops); the real model
+/// folder is never modified.
+pub struct VoiceOverlay {
+    pub model_path: PathBuf,
+    pub root: PathBuf,
+}
+
+impl VoiceOverlay {
+    pub fn cleanup(&self) {
+        remove_overlay(&self.root);
+    }
+}
+
+pub fn remove_overlay(root: &Path) {
+    let _ = std::fs::remove_dir_all(root);
+    if let Some(parent) = root.parent() {
+        let _ = std::fs::remove_dir(parent);
+    }
+}
+
+pub fn prepare_overlay(model: &Path, voice_id: &str, voice_cache: &Path) -> Result<VoiceOverlay, String> {
+    let model_dir = if model.is_file() { model.parent().unwrap_or(Path::new(".")) } else { model };
+    let model_name = model.file_name().ok_or_else(|| format!("model path has no file name: {}", model.display()))?;
+    let stem: String = model_name.to_string_lossy().chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' }).collect();
+    let parent = model_dir.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(model_dir);
+    let root = parent.join(".plinth-live-voice-roots").join(format!("{stem}-{voice_id}"));
+    if root.exists() {
+        std::fs::remove_dir_all(&root).map_err(|e| format!("cannot clear old voice folder {}: {e}", root.display()))?;
+    }
+    std::fs::create_dir_all(&root).map_err(|e| format!("cannot create voice folder {}: {e}", root.display()))?;
+    let link = |from: &Path, to: &Path| -> Result<(), String> {
+        if let Some(p) = to.parent() {
+            std::fs::create_dir_all(p).map_err(|e| format!("cannot create {}: {e}", p.display()))?;
+        }
+        std::fs::hard_link(from, to).map_err(|e| format!("cannot link {} -> {}: {e}", from.display(), to.display()))
+    };
+    if let Err(e) = link(model, &root.join(model_name)) {
+        remove_overlay(&root);
+        return Err(e);
+    }
+    for folder in ["vision", "audio", "tts", "token2wav-gguf"] {
+        let src_dir = model_dir.join(folder);
+        let Ok(rd) = std::fs::read_dir(&src_dir) else { continue };
+        for entry in rd.flatten() {
+            if !entry.path().is_file() {
+                continue;
+            }
+            let name = entry.file_name();
+            if folder == "token2wav-gguf" && name.to_string_lossy().eq_ignore_ascii_case(VOICE_PROMPT_CACHE) {
+                continue;
+            }
+            if let Err(e) = link(&entry.path(), &root.join(folder).join(&name)) {
+                remove_overlay(&root);
+                return Err(e);
+            }
+        }
+    }
+    let dst_cache = root.join("token2wav-gguf").join(VOICE_PROMPT_CACHE);
+    if let Some(p) = dst_cache.parent() {
+        std::fs::create_dir_all(p).map_err(|e| format!("cannot create {}: {e}", p.display()))?;
+    }
+    if let Err(e) = std::fs::hard_link(voice_cache, &dst_cache).or_else(|_| std::fs::copy(voice_cache, &dst_cache).map(|_| ())) {
+        remove_overlay(&root);
+        return Err(format!("cannot stage {}: {e}", voice_cache.display()));
+    }
+    Ok(VoiceOverlay { model_path: root.join(model_name), root })
+}
+
+fn emit(h: &AppHandle, task: &str, state: &str, pct: f64, extra: Value) {
+    let mut p = json!({
+        "task_id": task, "kind": "live_voice", "step": "download", "state": state,
+        "pct": pct, "ts_ms": now_ms(),
+    });
+    if let (Some(o), Some(e)) = (p.as_object_mut(), extra.as_object()) {
+        for (k, v) in e {
+            o.insert(k.clone(), v.clone());
+        }
+    }
+    let _ = h.emit("task://progress", p);
+}
+
+/// Downloads the pinned files of one voice through the shared downloader (the app's endpoint,
+/// ModelScope and source-order settings), pausing/cancelling with the task controls and verifying
+/// every file's exact size and SHA-256. Emits `task://progress` events with kind `live_voice`.
+pub async fn download_voice(app: Arc<App>, h: AppHandle, task: String, ctl: Arc<TaskCtl>, id: &'static str) -> Result<PathBuf, String> {
+    let Some(preset) = find_voice(id) else { return Err(format!("unknown voice {id}")); };
+    let root = app.library_root().await;
+    let dir = voice_dir(&root, id);
+    let total = total_bytes(preset).max(1);
+    emit(&h, &task, "running", 0.0, json!({ "voice_id": id, "bytes_done": 0, "bytes_total": total }));
+    app.log(&h, "info", "live", format!("Downloading voice {id} ({} files, {:.1} MB) into {}", preset.files.len(), total as f64 / 1e6, dir.display()));
+    let lib = Library::open(&root).map_err(|e| format!("cannot open the library: {e}"))?;
+    let downloads_dir = lib.downloads_dir();
+    std::fs::create_dir_all(&downloads_dir).map_err(|e| format!("cannot create the downloads folder: {e}"))?;
+    let cfg = DownloaderConfig::from_settings(&app.settings());
+    let per: Arc<Mutex<HashMap<String, TaskProgress>>> = Arc::new(Mutex::new(HashMap::new()));
+    let sink = {
+        let (h2, t2, per, app2) = (h.clone(), task.clone(), per.clone(), app.clone());
+        FnSink(move |p: &TaskProgress| {
+            let belongs = preset.files.iter().any(|f| p.label.ends_with(&format!("{id}/{}", f.name))) || p.label.ends_with(id);
+            if !belongs {
+                return;
+            }
+            let mut g = per.lock().unwrap();
+            g.insert(p.task_id.clone(), p.clone());
+            let done: u64 = g.values().map(|x| x.bytes_done.min(x.bytes_total.max(x.bytes_done))).sum();
+            let rate: u64 = g.values().map(|x| x.rate_bps).sum();
+            let pct = (done as f64 / total as f64).min(1.0);
+            if let Some(r) = app2.live.downloads.lock().unwrap_or_else(|p| p.into_inner()).values_mut().find(|r| r.task_id == t2) {
+                r.bytes_done = done.min(total);
+                r.updated_ms = now_ms();
+            }
+            let state = match p.state {
+                TaskState::Paused => "paused",
+                TaskState::Failed | TaskState::Cancelled => return,
+                _ => "running",
+            };
+            emit(&h2, &t2, state, pct, json!({
+                "voice_id": id, "bytes_done": done, "bytes_total": total,
+                "rate_bps": rate, "file": p.label, "endpoint": p.endpoint,
+            }));
+        })
+    };
+    let dl = Downloader::new(lib, cfg, Arc::new(sink)).map_err(|e| format!("download could not start: {e}"))?;
+    let mut handles = Vec::new();
+    for f in preset.files {
+        let file = format!("{id}/{}", f.name);
+        let req = DownloadRequest {
+            repo: VOICE_REPO.to_string(),
+            revision: VOICE_REPO_REVISION.to_string(),
+            file: file.clone(),
+            expected_sha256: Some(f.sha256.to_string()),
+            expected_size: Some(f.bytes),
+            preferred_source: None,
+        };
+        match dl.start(req) {
+            Ok(hd) => handles.push((file, hd)),
+            Err(e) => {
+                for (_, hd) in &handles {
+                    hd.cancel_keep_partial();
+                }
+                for (_, hd) in handles {
+                    let _ = hd.wait().await;
+                }
+                let msg = format!("cannot start voice file {file}: {e}");
+                emit(&h, &task, "error", 0.0, json!({ "voice_id": id, "message": msg, "error": msg }));
+                return Err(msg);
+            }
+        }
+    }
+    let mut was_paused = false;
+    loop {
+        if handles.iter().all(|(_, hd)| hd.is_finished()) {
+            break;
+        }
+        let (p, c) = (ctl.paused.load(Ordering::SeqCst), ctl.cancelled.load(Ordering::SeqCst));
+        if c {
+            for (_, hd) in &handles {
+                hd.cancel_keep_partial();
+            }
+        } else if p != was_paused {
+            was_paused = p;
+            for (_, hd) in &handles {
+                if p { hd.pause(); } else { hd.resume(); }
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let mut first_err: Option<String> = None;
+    let mut cancelled = false;
+    for (file, hd) in handles {
+        match hd.wait().await {
+            Ok(_) => {}
+            Err(plinth_runtime::Error::Cancelled) => cancelled = true,
+            Err(e) => {
+                first_err.get_or_insert(format!("{file}: {e}"));
+            }
+        }
+    }
+    if ctl.cancelled.load(Ordering::SeqCst) || cancelled {
+        emit(&h, &task, "cancelled", 0.0, json!({ "voice_id": id, "message": "Voice download cancelled" }));
+        return Err("Voice download cancelled".into());
+    }
+    if let Some(err) = first_err {
+        app.log(&h, "error", "live", format!("Voice {id} download failed: {err}"));
+        emit(&h, &task, "error", 0.0, json!({ "voice_id": id, "message": err, "error": err }));
+        return Err(err);
+    }
+    match check_voice_dir(&dir, preset) {
+        VoiceCheck::Ready => {}
+        VoiceCheck::Missing => {
+            let msg = format!("voice files are missing after download: {}", dir.display());
+            emit(&h, &task, "error", 0.0, json!({ "voice_id": id, "message": msg, "error": msg }));
+            return Err(msg);
+        }
+        VoiceCheck::Invalid(detail) => {
+            let msg = format!("voice files failed verification: {detail}");
+            emit(&h, &task, "error", 0.0, json!({ "voice_id": id, "message": msg, "error": msg }));
+            return Err(msg);
+        }
+    }
+    emit(&h, &task, "done", 1.0, json!({ "voice_id": id, "bytes_done": total, "bytes_total": total, "finished": true }));
+    Ok(dir)
+}

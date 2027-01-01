@@ -212,6 +212,8 @@ pub fn run() {
             mock_audio::live_component_status,
             mock_audio::live_component_install,
             mock_audio::live_model_download,
+            mock_audio::live_set_voice,
+            mock_audio::live_voice_download,
             mock_audio::live_set_paths,
             mock_audio::live_history_list,
             mock_audio::live_history_get,

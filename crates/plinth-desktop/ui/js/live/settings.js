@@ -4,6 +4,7 @@ import { esc, ico } from '../util.js';
 import { t, ta, raw, msgText, parseCoded } from '../i18n.js';
 import { infoButton } from './info.js';
 import { agentSettingsHtml } from './agentview.js';
+import { voiceSectionHtml } from './voices.js';
 
 const GB = 1e9;
 
@@ -275,7 +276,7 @@ export function advancedBody(status) {
 }
 
 /** The sheet's whole body. */
-export function settingsBody(status, dl, compDl) {
+export function settingsBody(status, dl, compDl, voiceDl) {
   return `
     <section class="live-sheet-section">
       <div class="field">
@@ -285,6 +286,10 @@ export function settingsBody(status, dl, compDl) {
         ])}</div>
         <select class="input" id="live-mic"><option value="">${esc(t('live.mic_default'))}</option></select>
       </div>
+    </section>
+    <section class="live-sheet-section" aria-labelledby="live-voice-t">
+      <h3 class="t-item" id="live-voice-t">${esc(t('live.voice_title'))}</h3>
+      <div id="live-voice-box">${voiceSectionHtml(status, voiceDl, false)}</div>
     </section>
     <section class="live-sheet-section" aria-labelledby="live-status-t">
       <h3 class="t-item" id="live-status-t">${esc(t('live.status_title'))}</h3>

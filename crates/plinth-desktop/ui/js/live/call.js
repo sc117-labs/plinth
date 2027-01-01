@@ -72,6 +72,8 @@ export const call = {
   modelDl: null,
   /** The one-click engine component download, likewise restored from live_status.downloads after a reload. */
   componentDl: null,
+  /** The selected preset voice's download: voice id, state, percentage and bytes. Survives a page reload through live_status.downloads. */
+  voiceDl: null,
 };
 
 /** Cards already answered: a slow snapshot must not bring one back. */
@@ -555,8 +557,39 @@ export async function cancelComponentDownload(taskId) {
   if (taskId) await api.downloadCancel(taskId);
 }
 
+/** Saves the preset voice chosen before a call starts; a non-default voice not yet on disk downloads on demand. */
+export async function setVoice(id) {
+  const status = await api.liveSetVoice(id);
+  if (status) setStatusInfo(status);
+  const item = status?.voices?.items?.find((x) => x.id === id);
+  if (id !== 'default' && item && !item.installed) {
+    await downloadVoice(id);
+  } else {
+    call.voiceDl = null;
+    changed('voice');
+  }
+}
+
+/** Downloads the pinned files of one preset voice; a healthy install answers `present` and refreshes status. */
+export async function downloadVoice(id) {
+  const started = await api.liveVoiceDownload(id);
+  if (started?.status === 'present') {
+    call.voiceDl = null;
+    setStatusInfo(await api.liveStatus());
+    changed('voice-download');
+    return;
+  }
+  call.voiceDl = { voice_id: id, state: 'running', task_id: started?.task_id || '', pct: 0, bytes_done: 0, bytes_total: Number(started?.bytes_total) || 0 };
+  changed('voice-download');
+}
+
+export async function cancelVoiceDownload(taskId) {
+  if (taskId) await api.downloadCancel(taskId);
+}
+
 const FIT_REPO = 'SC117/MiniCPM-o-5_5-FIT-GGUF';
 const LIVE_ENGINE_REPO = 'sc117-labs/plinth-live-engine';
+const VOICE_REPO = 'SC117/Plinth-Live-Voices';
 
 /**
  * What a reload loses and the backend still has: the running model download and a call that is still going. The download shows
@@ -574,6 +607,12 @@ export function restoreFromStatus(status) {
       const state = d.status === 'running' ? 'running' : d.status === 'done' ? 'done' : d.status === 'failed' ? 'error' : 'cancelled';
       if (!call.modelDl || call.modelDl.task_id === d.task_id || call.modelDl.state !== 'running') {
         call.modelDl = { task_id: d.task_id, state, pct: d.bytes_total ? d.bytes_done / d.bytes_total : 0, bytes_done: d.bytes_done, bytes_total: d.bytes_total, error: d.error };
+      }
+    } else if (d.repo === VOICE_REPO) {
+      const voiceId = String(d.file || '').split('/')[0] || '';
+      const state = d.status === 'running' ? 'running' : d.status === 'failed' ? 'error' : d.status === 'cancelled' ? 'cancelled' : 'done';
+      if (state === 'running' || state === 'error') {
+        call.voiceDl = { voice_id: voiceId, task_id: d.task_id, state, pct: d.bytes_total ? d.bytes_done / d.bytes_total : 0, bytes_done: d.bytes_done, bytes_total: d.bytes_total, error: d.error || null };
       }
     } else if (d.status === 'running' && !call.state.downloadProgress[d.task_id]) {
       call.state.downloadProgress[d.task_id] = { status: 'running', model: String(d.file || d.repo || d.task_id), file: String(d.file || ''), pct: d.bytes_total ? d.bytes_done / d.bytes_total : 0 };
@@ -604,6 +643,29 @@ function onTaskProgress(payload) {
       void api.liveStatus().then(setStatusInfo).catch(() => {});
     }
     changed('component-download');
+    return;
+  }
+  if (payload.kind === 'live_voice') {
+    const voiceId = payload.voice_id || call.voiceDl?.voice_id || '';
+    if (call.voiceDl?.voice_id && voiceId && call.voiceDl.voice_id !== voiceId) return;
+    const state = payload.state === 'done' ? 'done' : payload.state === 'error' ? 'error' : payload.state === 'cancelled' ? 'cancelled' : 'running';
+    if (state === 'done' || state === 'cancelled') {
+      call.voiceDl = null;
+      void api.liveStatus().then(setStatusInfo).catch(() => {});
+    } else {
+      call.voiceDl = {
+        ...(call.voiceDl || {}),
+        voice_id: voiceId,
+        task_id: payload.task_id || call.voiceDl?.task_id || '',
+        state,
+        pct: Number(payload.pct) || call.voiceDl?.pct || 0,
+        bytes_done: payload.bytes_done ?? call.voiceDl?.bytes_done,
+        bytes_total: payload.bytes_total ?? call.voiceDl?.bytes_total,
+        rate_bps: payload.rate_bps ?? call.voiceDl?.rate_bps,
+        error: state === 'error' ? (payload.error || payload.message || '') : null,
+      };
+    }
+    changed('voice-download');
     return;
   }
   if (payload.kind === 'live_model' && call.modelDl && payload.task_id === call.modelDl.task_id) {

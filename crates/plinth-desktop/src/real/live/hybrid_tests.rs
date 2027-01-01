@@ -488,7 +488,7 @@ async fn hybrid_fake_failures_are_readable_and_clean_up_the_other_process() {
         app.live.gen.store(gen, Ordering::SeqCst);
         let before_logs: Vec<String> = std::fs::read_dir(&log_dir).ok().into_iter().flatten().flatten()
             .filter_map(|e| e.file_name().to_str().map(str::to_string)).collect();
-        let err = match hybrid::launch(&app, &handle, &layout, &model, &eff, &temp, gen).await {
+        let err = match hybrid::launch(&app, &handle, &layout, &model, &eff, &temp, gen, None).await {
             Ok(_) => panic!("{case} should fail"),
             Err(e) => e,
         };
@@ -542,7 +542,7 @@ async fn launch_fake_for_supervision(
         "health_timeout_ms": 4000, "init_timeout_ms": 4000,
     })).unwrap();
     app.live.gen.store(gen, Ordering::SeqCst);
-    let launched = hybrid::launch(app, handle, layout, model, &eff, temp, gen).await.expect("fake hybrid launch");
+    let launched = hybrid::launch(app, handle, layout, model, &eff, temp, gen, None).await.expect("fake hybrid launch");
     let poly_pid = launched.poly_pid;
     let server_pid = launched.server_pid;
     assert!(app.live.engine.lock().await.is_some(), "launch kept the engine in the shared slot");
@@ -651,6 +651,7 @@ async fn hiding_to_tray_stops_both_hybrid_processes() {
         temp_dir: temp.clone(),
         params: json!({}),
         generation: 5,
+        voice_root: None,
     });
     stop_for_window_hide(&app, &handle);
     let evs = wait_events_until(&events, Duration::from_secs(5), |evs| evs.iter().any(|e| e["type"] == "live.stopped")).await;
@@ -819,6 +820,7 @@ async fn start_validates_before_stop_and_stops_old_engine_before_gpu_free_read()
         temp_dir: old_tmp.clone(),
         params: json!({}),
         generation: 1,
+        voice_root: None,
     });
     app.live.gen.store(1, Ordering::SeqCst);
 
@@ -873,7 +875,7 @@ async fn hybrid_launch_checks_generation_after_omni_init_and_kills_both() {
     let task = {
         let (a, h) = (app.clone(), handle.clone());
         let (layout_c, model_c, temp_c, eff_c) = (layout.clone(), model.clone(), temp.clone(), eff.clone());
-        tokio::spawn(async move { hybrid::launch(&a, &h, &layout_c, &model_c, &eff_c, &temp_c, 1).await })
+        tokio::spawn(async move { hybrid::launch(&a, &h, &layout_c, &model_c, &eff_c, &temp_c, 1, None).await })
     };
     tokio::time::timeout(Duration::from_secs(15), gate.reached()).await.expect("reached post-omni_init gate");
     let poly_pid = read_pid(&temp, "fake_poly.pid");
@@ -1550,4 +1552,93 @@ fn selected_model_tier_from_settings_wins_over_newest_mtime() {
     remember_selected_model(&app, "missing.gguf");
     let loc = locate_model(&app, d.path(), None).unwrap();
     assert_eq!(loc.file, Some(newer), "a missing selection falls back to the normal scan");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires the real voice hosting package at F:/Workspace/plinth-live/voices/hosting"]
+async fn in_app_voice_switch_restarts_the_engine_with_the_new_cache_and_reference() {
+    use super::super::voices;
+    use sha2::{Digest, Sha256};
+    let host = Path::new("F:/Workspace/plinth-live/voices/hosting");
+    let d = tempfile::tempdir().unwrap();
+    let root = d.path();
+    let layout = compile_fake_engines(root);
+    let model_dir = write_model_dir(root);
+    let app = fake_app(&root.join("profile"), layout.dir.as_ref().unwrap(), &model_dir);
+    let lib = root.join("library");
+    std::fs::create_dir_all(&lib).unwrap();
+    app.settings.lock().unwrap().active_library = Some(lib.clone());
+    for id in ["qingling", "xiyin"] {
+        let dir = voices::voice_dir(&lib, id);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, src) in [
+            ("prompt_cache.gguf", host.join(id).join("prompt_cache.gguf")),
+            ("reference.wav", host.join(id).join("reference.wav")),
+        ] {
+            assert!(src.is_file(), "voice package missing {}", src.display());
+            let dst = dir.join(name);
+            if !dst.exists() {
+                std::fs::hard_link(&src, &dst).or_else(|_| std::fs::copy(&src, &dst).map(|_| ())).unwrap();
+            }
+        }
+    }
+    let handle = real_handle(&app).await;
+    let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let sink = events.clone();
+    handle.listen("live://event", move |event| {
+        if let Ok(v) = serde_json::from_str::<Value>(event.payload()) {
+            sink.lock().unwrap().push(v);
+        }
+    });
+    let sha = |p: &Path| -> String {
+        let bytes = std::fs::read(p).unwrap();
+        Sha256::digest(&bytes).iter().map(|b| format!("{b:02x}")).collect()
+    };
+    let (hp, pp) = free_port_pair();
+    let overrides = json!({
+        "max_vram_mib": 4096, "http_port": hp, "poly_port": pp,
+        "ready_timeout_ms": 5000, "health_timeout_ms": 5000, "init_timeout_ms": 5000,
+    });
+
+    // First call with qingling: the engine launches from the staged root with its pinned cache and the
+    // session.init system prompt carries qingling's reference WAV as an audio segment.
+    voices::remember_selected_voice(&app, "qingling");
+    let started_q = start(&app, &handle, "audio", &overrides).await.expect("start qingling");
+    assert_eq!(started_q["voices"]["selected"], "qingling");
+    let seen_q = wait_events_until(&events, Duration::from_secs(5), |evs| evs.iter().any(|e| e["type"] == "session.created")).await;
+    let live_q = seen_q.iter().find(|e| e["type"] == "live.started").expect("live.started for qingling");
+    assert_eq!(live_q["voice"], "qingling");
+    let (overlay_q, temp_q, pid_q) = {
+        let slot = app.live.engine.lock().await;
+        let eng = slot.as_ref().expect("engine slot");
+        (eng.voice_root.clone().expect("qingling overlay"), eng.temp_dir.clone(), eng.pid)
+    };
+    assert!(overlay_q.to_string_lossy().contains("qingling"), "{}", overlay_q.display());
+    assert_eq!(sha(&overlay_q.join("token2wav-gguf/prompt_cache.gguf")), "20a77c306c3ee12ddbe5beed5e3d1590ec8cc80af0cec94350ddc7f77e78c679");
+    let ws_q = std::fs::read_to_string(temp_q.join("fake_ws_init")).unwrap();
+    assert!(ws_q.contains("\"kind\":\"audio\"") || ws_q.contains("\"kind\": \"audio\""), "qingling reference audio segment: {}", &ws_q[..ws_q.len().min(400)]);
+    assert!(ws_q.contains("UklGR"), "reference WAV base64 in system.segments");
+
+    // Selecting xiyin in settings and starting a new call restarts the engine with xiyin's overlay.
+    stop(&app, &handle).await;
+    assert!(!overlay_q.exists(), "qingling overlay is removed with its engine");
+    voices::remember_selected_voice(&app, "xiyin");
+    let started_x = start(&app, &handle, "audio", &overrides).await.expect("start xiyin");
+    assert_eq!(started_x["voices"]["selected"], "xiyin");
+    let seen_x = wait_events_until(&events, Duration::from_secs(5), |evs| evs.iter().any(|e| e["type"] == "live.started" && e["voice"] == "xiyin")).await;
+    let live_x = seen_x.iter().find(|e| e["type"] == "live.started" && e["voice"] == "xiyin").expect("live.started for xiyin");
+    assert_eq!(live_x["voice"], "xiyin");
+    assert_ne!(live_x["pid"], pid_q, "a new engine process serves the new voice");
+    let (overlay_x, temp_x) = {
+        let slot = app.live.engine.lock().await;
+        let eng = slot.as_ref().expect("engine slot");
+        (eng.voice_root.clone().expect("xiyin overlay"), eng.temp_dir.clone())
+    };
+    assert!(overlay_x.to_string_lossy().contains("xiyin"), "{}", overlay_x.display());
+    assert_eq!(sha(&overlay_x.join("token2wav-gguf/prompt_cache.gguf")), "b910e667e41c243a72139499e5ccff467d6d700cd0ed0f56978208e2a4f8920c");
+    let ws_x = std::fs::read_to_string(temp_x.join("fake_ws_init")).unwrap();
+    assert!(ws_x.contains("UklGR"));
+    assert_ne!(ws_x, ws_q, "the session reference audio follows the selected voice");
+    stop(&app, &handle).await;
+    assert!(!overlay_x.exists(), "xiyin overlay is removed with its engine");
 }

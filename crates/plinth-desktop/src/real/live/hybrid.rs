@@ -538,6 +538,7 @@ pub async fn launch(
     eff: &Value,
     temp_dir: &Path,
     gen: u64,
+    mut voice_root: Option<PathBuf>,
 ) -> Result<LaunchedHybrid, String> {
     let server_exe = layout.server_exe.clone().ok_or_else(|| "omni server binary not found".to_string())?;
     let poly_exe = layout.poly_exe.clone().ok_or_else(|| "PolyStrata binary not found".to_string())?;
@@ -587,6 +588,7 @@ pub async fn launch(
             temp_dir: temp_dir.to_path_buf(),
             params: eff.clone(),
             generation: gen,
+            voice_root: voice_root.take(),
         });
         poly_pid
     };

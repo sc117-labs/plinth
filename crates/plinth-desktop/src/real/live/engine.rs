@@ -899,7 +899,14 @@ pub fn session_init_message(input_mode: &str, max_spoken_tokens: u32) -> Value {
 
 /// `session.init` with an optional short recap appended as a third text segment. Used when
 /// `context_full` closes an old session and the same engine continues in a fresh one.
-pub fn session_init_message_with_context(_input_mode: &str, max_spoken_tokens: u32, context: Option<&str>) -> Value {
+pub fn session_init_message_with_context(input_mode: &str, max_spoken_tokens: u32, context: Option<&str>) -> Value {
+    session_init_message_with_voice(input_mode, max_spoken_tokens, context, None)
+}
+
+/// `session.init` with an optional reference WAV (base64) for a preset voice. The same reference is
+/// used for the T2W prompt cache of the call; here it enters the LLM's voice-clone system prompt as
+/// the `kind: "audio"` segment the FC protocol accepts (FC rejects `ref_audio_*` legacy fields).
+pub fn session_init_message_with_voice(_input_mode: &str, max_spoken_tokens: u32, context: Option<&str>, voice_ref_wav_b64: Option<&str>) -> Value {
     // Sessions always open in omni mode so camera/screen can be switched mid-call; the engine
     // accepts units with or without a frame.
     let prefix = SYSTEM_PREFIX_ZH_VIDEO;
@@ -911,6 +918,11 @@ pub fn session_init_message_with_context(_input_mode: &str, max_spoken_tokens: u
     if let Some(ctx) = context.map(str::trim).filter(|s| !s.is_empty()) {
         let capped: String = ctx.chars().take(2500).collect();
         segments.push(json!({ "kind": "text", "text": capped }));
+    }
+    if let Some(ref_b64) = voice_ref_wav_b64.map(str::trim).filter(|s| !s.is_empty()) {
+        segments.push(json!({ "kind": "text", "text": "模仿音频样本的音色并生成新的内容。\n" }));
+        segments.push(json!({ "kind": "audio", "audio": { "source": "base64", "format": "wav", "data": ref_b64 } }));
+        segments.push(json!({ "kind": "text", "text": "你的任务是用这种声音模式来当一个助手。请认真、高质量地回复用户的问题。请用高自然度的方式和你聊天。\n" }));
     }
     json!({
         "type": "session.init",
@@ -1099,6 +1111,8 @@ pub struct LiveEngine {
     pub temp_dir: PathBuf,
     pub params: Value,
     pub generation: u64,
+    /// Temporary model folder staged for a preset voice (removed with the engine).
+    pub voice_root: Option<PathBuf>,
 }
 
 pub async fn kill_child(child: &mut Option<std::process::Child>, timeout: Duration) {
@@ -1135,6 +1149,9 @@ impl Drop for LiveEngine {
         self.job.take();
         self.poly_job.take();
         let _ = std::fs::remove_dir_all(&self.temp_dir);
+        if let Some(root) = self.voice_root.take() {
+            super::voices::remove_overlay(&root);
+        }
         // On Windows the job drops next, closing the handle and killing anything still in it.
     }
 }
@@ -1156,6 +1173,9 @@ impl LiveEngine {
         self.job.take();
         self.poly_job.take();
         let _ = std::fs::remove_dir_all(&self.temp_dir);
+        if let Some(root) = self.voice_root.take() {
+            super::voices::remove_overlay(&root);
+        }
     }
     pub fn server_alive(&mut self) -> bool {
         match self.child.as_mut() {
