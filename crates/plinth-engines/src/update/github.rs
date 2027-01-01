@@ -140,7 +140,15 @@ pub enum RateLimitKind {
 #[serde(untagged)]
 enum StoredLimit {
     Until(u64),
-    Entry { until: u64, #[serde(default)] kind: RateLimitKind },
+    Entry {
+        until: u64,
+        #[serde(default)]
+        kind: RateLimitKind,
+        /// A server's explicit retry deadline (`Retry-After`), kept apart from the primary quota reset
+        /// so a later quota probe or a shorter primary reset cannot shorten an explicit wait.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        retry_until: Option<u64>,
+    },
 }
 
 impl StoredLimit {
@@ -157,6 +165,17 @@ impl StoredLimit {
             Self::Entry { kind, .. } => kind,
         }
     }
+
+    fn retry_until(self) -> Option<u64> {
+        match self {
+            Self::Until(_) => None,
+            Self::Entry { retry_until, .. } => retry_until,
+        }
+    }
+
+    fn deadline(self) -> u64 {
+        self.until().max(self.retry_until().unwrap_or(0))
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -170,15 +189,75 @@ struct RateFile {
 impl RateFile {
     /// The active cooldown for `key`, ignoring entries whose time has passed.
     fn active(&self, key: &str, now: u64) -> Option<(u64, RateLimitKind)> {
-        let stored = self.blocked_until.get(key)?;
-        let until = stored.until();
+        let stored = self.blocked_until.get(key).copied()?;
+        let until = stored.deadline();
         (until > now).then(|| (until, stored.kind()))
     }
 
-    fn block(&mut self, key: impl Into<String>, until: u64, kind: RateLimitKind) {
-        self.blocked_until.insert(key.into(), StoredLimit::Entry { until, kind });
+    fn active_retry(&self, key: &str, now: u64) -> Option<u64> {
+        self.blocked_until.get(key).and_then(|s| s.retry_until()).filter(|t| *t > now)
+    }
+
+    /// Record a new limited answer for `key`. An existing explicit retry deadline is never shortened:
+    /// the new deadline is the later of this answer's time and the still-active explicit wait.
+    fn record_limit(&mut self, key: &str, l: LimitedUntil, now: u64) {
+        let old_retry = self.active_retry(key, now);
+        let new_retry = l.retry_at.filter(|t| *t > now);
+        let retry_until = match (old_retry, new_retry) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        let until = l.until.max(retry_until.unwrap_or(0));
+        let kind = if l.kind == RateLimitKind::Secondary || retry_until.is_some_and(|r| r > l.until) {
+            RateLimitKind::Secondary
+        } else {
+            l.kind
+        };
+        self.blocked_until.insert(key.to_string(), StoredLimit::Entry { until, kind, retry_until });
+    }
+
+    /// Remember a primary reset / low-quota deadline without shortening an explicit Retry-After wait.
+    fn record_primary_reset(&mut self, key: &str, reset_at: u64, now: u64) {
+        let old_retry = self.active_retry(key, now);
+        let primary = reset_at.max(now + 1);
+        let until = primary.max(old_retry.unwrap_or(0));
+        let kind = if old_retry.is_some_and(|r| r > primary) { RateLimitKind::Secondary } else { RateLimitKind::Primary };
+        self.blocked_until.insert(key.to_string(), StoredLimit::Entry { until, kind, retry_until: old_retry });
+    }
+
+    /// Reconcile a 200 `/rate_limit` answer for `key`: clear a primary cooldown only when the core
+    /// quota is healthy again, and then only its primary part — a still-active explicit Retry-After
+    /// wait is kept. Secondary and unknown entries are untouched.
+    fn reconcile_available(&mut self, key: &str, remaining: u64, reset_at: u64, now: u64) {
+        let old = self.blocked_until.get(key).copied();
+        let old_retry = self.active_retry(key, now);
+        if remaining > 2 {
+            match old {
+                Some(entry) if entry.kind() == RateLimitKind::Primary => {
+                    if let Some(retry) = old_retry {
+                        self.blocked_until.insert(key.to_string(), StoredLimit::Entry {
+                            until: retry,
+                            kind: RateLimitKind::Secondary,
+                            retry_until: Some(retry),
+                        });
+                    } else {
+                        self.blocked_until.remove(key);
+                    }
+                }
+                Some(_) => { /* Secondary/Unknown: a healthy primary quota says nothing about it. */ }
+                None => {}
+            }
+        } else if old.is_none() || old.is_some_and(|entry| entry.kind() == RateLimitKind::Primary) {
+            self.record_primary_reset(key, reset_at, now);
+        }
     }
 }
+
+/// Serializes rate-file read-modify-write across clients in this process; the file lock below
+/// serializes other Plinth processes using the same library.
+static RATE_FILE_LOCK: Mutex<()> = Mutex::new(());
 
 /// A remembered limit of the official GitHub API, for the window to show its reset/retry time.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -378,15 +457,63 @@ impl GithubClient {
         self.cache_dir.join("rate-limits.json")
     }
 
+    fn read_rates_file(path: &std::path::Path) -> RateFile {
+        std::fs::read(path).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    }
+
+    /// Read-only snapshot for callers that only display or check: expired rows are ignored in memory.
+    /// Atomic writes mean a lock-free read sees a complete old or new file, never a torn one.
     fn read_rates(&self) -> RateFile {
-        let mut r: RateFile = std::fs::read(self.rate_file()).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        let mut r = Self::read_rates_file(&self.rate_file());
         let now = now_secs();
-        let before = r.blocked_until.len();
-        r.blocked_until.retain(|_, stored| stored.until() > now);
-        if r.blocked_until.len() != before {
-            self.write_rates(&r);
-        }
+        r.blocked_until.retain(|_, stored| stored.deadline() > now);
         r
+    }
+
+    /// Read-modify-write under a process-wide mutex and the cross-process lock for this library's
+    /// rate file. The file is re-read inside both locks, expired rows are pruned there, and the write
+    /// uses a unique temporary name with an atomic replace. That way one check's cleanup can never
+    /// erase a cooldown another check (desktop / /admin) saved in between.
+    fn with_rates<R>(&self, f: impl FnOnce(&mut RateFile) -> (R, bool)) -> R {
+        let _process = RATE_FILE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let path = self.rate_file();
+        let _ = std::fs::create_dir_all(&self.cache_dir);
+        let _guard = plinth_runtime::settings::lock_json_file(&path).ok();
+        let mut rates = Self::read_rates_file(&path);
+        let now = now_secs();
+        let before = rates.blocked_until.len();
+        rates.blocked_until.retain(|_, stored| stored.deadline() > now);
+        let mut dirty = rates.blocked_until.len() != before;
+        let (result, changed) = f(&mut rates);
+        dirty |= changed;
+        if dirty && _guard.is_some() {
+            if let Ok(bytes) = serde_json::to_vec(&rates) {
+                let _ = plinth_runtime::settings::atomic_write_bytes(&path, &bytes);
+            }
+        }
+        result
+    }
+
+    fn prune_expired_rates(&self) {
+        self.with_rates(|_| ((), false));
+    }
+
+    fn record_limit_key(&self, key: &str, l: LimitedUntil) {
+        let now = now_secs();
+        self.with_rates(|rates| {
+            rates.record_limit(key, l, now);
+            ((), true)
+        });
+        self.mark_fresh(key);
+    }
+
+    fn record_primary_reset_key(&self, key: &str, reset_at: u64) {
+        let now = now_secs();
+        self.with_rates(|rates| {
+            rates.record_primary_reset(key, reset_at, now);
+            ((), true)
+        });
+        self.mark_fresh(key);
     }
 
     /// Starts a manual refresh round (`Updater::clear_check_cache` on a forced check/update): the next
@@ -408,17 +535,6 @@ impl GithubClient {
 
     fn mark_fresh(&self, key: &str) {
         self.refresh.lock().unwrap_or_else(|p| p.into_inner()).fresh.insert(key.to_string());
-    }
-
-    fn write_rates(&self, r: &RateFile) {
-        let _ = std::fs::create_dir_all(&self.cache_dir);
-        let f = self.rate_file();
-        let tmp = f.with_extension("tmp");
-        if let Ok(b) = serde_json::to_vec(r) {
-            if std::fs::write(&tmp, b).is_ok() {
-                let _ = std::fs::rename(&tmp, &f);
-            }
-        }
     }
 
     fn rate_key_for(&self, base: &str, authenticated: bool) -> String {
@@ -484,8 +600,7 @@ impl GithubClient {
     /// with more than 2 remaining on the primary core quota clears that key. A still-exhausted quota
     /// renews the primary cooldown; anything the server answers as limited is stored with its own kind
     /// and time; secondary limits (and legacy entries of unknown kind) are never probed away.
-    fn probe_primary_cooldown(&self, key: &str, authenticated: bool, rates: &mut RateFile) -> ProbeOutcome {
-        let now = now_secs();
+    fn probe_primary_cooldown(&self, key: &str, authenticated: bool) -> ProbeOutcome {
         self.mark_probed(key);
         let url = format!("{}/rate_limit", self.api);
         if authenticated && !(self.token.is_some() && self.token_allowed_for(&url)) {
@@ -501,24 +616,16 @@ impl GithubClient {
         }
         if reply.status == 200 {
             let Some((_limit, remaining, reset_at)) = parse_rate_window(&reply.body) else { return ProbeOutcome::Continue };
-            if remaining > 2 {
-                if rates.blocked_until.remove(key).is_some() {
-                    self.write_rates(rates);
-                }
-            } else {
-                let until = reset_at.max(now + 1);
-                if rates.active(key, now) != Some((until, RateLimitKind::Primary)) {
-                    rates.block(key, until, RateLimitKind::Primary);
-                    self.write_rates(rates);
-                }
-            }
+            let now = now_secs();
+            self.with_rates(|rates| {
+                rates.reconcile_available(key, remaining, reset_at, now);
+                ((), true)
+            });
             return ProbeOutcome::Continue;
         }
         if is_rate_limited(reply.status, reply.remaining.as_deref(), reply.retry_after.as_deref(), &reply.body) {
-            let l = limit_until(reply.remaining.as_deref(), reply.reset.as_deref(), reply.retry_after.as_deref(), now);
-            rates.block(key, l.until, l.kind);
-            self.write_rates(rates);
-            self.mark_fresh(key);
+            let l = limit_until(reply.remaining.as_deref(), reply.reset.as_deref(), reply.retry_after.as_deref(), now_secs());
+            self.record_limit_key(key, l);
         }
         ProbeOutcome::Continue
     }
@@ -526,32 +633,14 @@ impl GithubClient {
     /// Reconcile the remembered cooldown for one auth mode with a 200 `GET /rate_limit` answer.
     /// Only a primary cooldown may be cleared when the primary quota is healthy again; a secondary
     /// limit and a legacy entry whose kind is unknown are kept, because the core quota does not
-    /// reveal whether those are over. When 2 or fewer requests are left, remember the primary reset.
+    /// reveal whether those are over. An explicit Retry-After wait is preserved until it expires.
     fn reconcile_rate_available(&self, authenticated: bool, remaining: u64, reset_at: u64) {
-        let mut rates = self.read_rates();
         let key = self.rate_key_for(&self.api, authenticated);
         let now = now_secs();
-        match rates.active(&key, now) {
-            Some((_, RateLimitKind::Primary)) => {
-                if remaining > 2 {
-                    if rates.blocked_until.remove(&key).is_some() {
-                        self.write_rates(&rates);
-                    }
-                } else {
-                    let until = reset_at.max(now + 1);
-                    if rates.active(&key, now) != Some((until, RateLimitKind::Primary)) {
-                        rates.block(key, until, RateLimitKind::Primary);
-                        self.write_rates(&rates);
-                    }
-                }
-            }
-            Some(_) => { /* Secondary/Unknown: a healthy primary quota says nothing about it. */ }
-            None if remaining <= 2 => {
-                rates.block(key, reset_at.max(now + 1), RateLimitKind::Primary);
-                self.write_rates(&rates);
-            }
-            None => {}
-        }
+        self.with_rates(|rates| {
+            rates.reconcile_available(&key, remaining, reset_at, now);
+            ((), true)
+        });
     }
 
     /// GET `<official api>/<path>` (path starts with `/`). `force` skips the 24-hour rule but still
@@ -565,7 +654,7 @@ impl GithubClient {
                 return Ok(Fetched { body: c.body.clone(), origin: FetchOrigin::Cache, via: c.via.clone(), age_secs: age, note: None });
             }
         }
-        let mut rates = self.read_rates();
+        self.prune_expired_rates();
         let mut notes: Vec<String> = Vec::new();
         let mut not_found = 0usize;
         let mut asked = 0usize;
@@ -580,14 +669,14 @@ impl GithubClient {
             let modes: &[bool] = if send_token { &[true, false] } else { &[false] };
             for &authenticated in modes {
                 let key = self.rate_key_for(base, authenticated);
-                let mut blocked = rates.active(&key, now_secs());
+                let mut blocked = self.read_rates().active(&key, now_secs());
                 if let Some((_, RateLimitKind::Primary)) = blocked {
                     if force && base == &self.api && self.can_probe(&key) {
-                        if let ProbeOutcome::TokenRejected(note) = self.probe_primary_cooldown(&key, authenticated, &mut rates) {
+                        if let ProbeOutcome::TokenRejected(note) = self.probe_primary_cooldown(&key, authenticated) {
                             notes.push(note);
                             continue;
                         }
-                        blocked = rates.active(&key, now_secs());
+                        blocked = self.read_rates().active(&key, now_secs());
                     }
                 }
                 if let Some((until, kind)) = blocked {
@@ -631,9 +720,7 @@ impl GithubClient {
                 }
                 if is_rate_limited(status, remaining.as_deref(), retry_after.as_deref(), &body) {
                     let l = limit_until(remaining.as_deref(), reset.as_deref(), retry_after.as_deref(), now_secs());
-                    rates.block(key.clone(), l.until, l.kind);
-                    self.write_rates(&rates);
-                    self.mark_fresh(&key);
+                    self.record_limit_key(&key, l);
                     notes.push(limit_sentence(base, authenticated, l.until, l.kind));
                     continue;
                 }
@@ -642,9 +729,7 @@ impl GithubClient {
                         // Running low: remember to leave this source alone until the limit resets.
                         if let (Some(rem), Some(res)) = (remaining.as_deref().and_then(|r| r.parse::<u32>().ok()), reset.as_deref().and_then(|r| r.parse::<u64>().ok())) {
                             if rem <= 2 && base == &self.api {
-                                rates.block(key.clone(), res, RateLimitKind::Primary);
-                                self.write_rates(&rates);
-                                self.mark_fresh(&key);
+                                self.record_primary_reset_key(&key, res);
                             }
                         }
                         self.write_cache(&CacheEntry { path: path.to_string(), etag: new_etag, via: base.clone(), fetched_at: now_secs(), body: body.clone() });
@@ -752,10 +837,7 @@ impl GithubClient {
             }
             if is_rate_limited(status, remaining.as_deref(), retry_after.as_deref(), &body) {
                 let l = limit_until(remaining.as_deref(), reset.as_deref(), retry_after.as_deref(), now_secs());
-                let mut rates = self.read_rates();
-                rates.block(key.clone(), l.until, l.kind);
-                self.write_rates(&rates);
-                self.mark_fresh(&key);
+                self.record_limit_key(&key, l);
                 continue;
             }
             return None;
@@ -805,10 +887,8 @@ impl GithubClient {
                     }
                 }
                 let remaining_at = remaining.as_deref().and_then(|r| r.parse::<u64>().ok()).or(Some(0));
-                let mut rates = self.read_rates();
                 let key = self.rate_key_for(&self.api, authenticated);
-                rates.block(key, l.until, l.kind);
-                self.write_rates(&rates);
+                self.record_limit_key(&key, l);
                 return Ok(RateLimitInfo {
                     status,
                     token_invalid,
@@ -947,6 +1027,9 @@ struct RateLimitReply {
 struct LimitedUntil {
     until: u64,
     kind: RateLimitKind,
+    /// The server's explicit `Retry-After` deadline, kept separately so it is never shortened by a
+    /// later primary quota reset or a `/rate_limit` probe showing primary quota is back.
+    retry_at: Option<u64>,
 }
 
 enum ProbeOutcome {
@@ -975,16 +1058,17 @@ fn limit_until(remaining: Option<&str>, reset: Option<&str>, retry_after: Option
                 (None, Some(t)) => t,
                 (None, None) => now.saturating_add(3600),
             };
-            LimitedUntil { until, kind: RateLimitKind::Primary }
+            LimitedUntil { until, kind: RateLimitKind::Primary, retry_at }
         }
         Some(_) => LimitedUntil {
             until: retry_at.or(reset_at).unwrap_or_else(|| now.saturating_add(3600)),
             kind: RateLimitKind::Secondary,
+            retry_at,
         },
         None => match (retry_at, reset_at) {
-            (Some(t), _) => LimitedUntil { until: t, kind: RateLimitKind::Secondary },
-            (None, Some(r)) => LimitedUntil { until: r, kind: RateLimitKind::Primary },
-            (None, None) => LimitedUntil { until: now.saturating_add(3600), kind: RateLimitKind::Secondary },
+            (Some(t), _) => LimitedUntil { until: t, kind: RateLimitKind::Secondary, retry_at: Some(t) },
+            (None, Some(r)) => LimitedUntil { until: r, kind: RateLimitKind::Primary, retry_at: None },
+            (None, None) => LimitedUntil { until: now.saturating_add(3600), kind: RateLimitKind::Secondary, retry_at: None },
         },
     }
 }
@@ -1675,11 +1759,147 @@ mod tests {
     }
 
     #[test]
+    fn explicit_retry_deadline_is_preserved_when_the_primary_quota_recovers() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let short_reset = now_secs() + 300;
+        let allow_release = Arc::new(AtomicBool::new(false));
+        let r2 = allow_release.clone();
+        let (base, seen) = serve(move |req| {
+            if req.path == "/rate_limit" {
+                rate_reply(58, short_reset)
+            } else if r2.load(Ordering::SeqCst) {
+                release_reply()
+            } else {
+                Reply {
+                    status: 403,
+                    headers: vec![
+                        ("x-ratelimit-remaining".into(), "0".into()),
+                        ("x-ratelimit-reset".into(), short_reset.to_string()),
+                        ("retry-after".into(), "1800".into()),
+                    ],
+                    body: br#"{"message":"API rate limit exceeded"}"#.to_vec(),
+                }
+            }
+        });
+        // A primary limit answer with a 5-minute reset but an explicit 30-minute Retry-After.
+        let c = test_client(&lib, &base, None, false);
+        let before_record = now_secs();
+        assert!(c.get_json("/repos/o/r/releases/latest", true).is_err());
+        let key = anonymous_rate_key(&base);
+        let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(c.rate_file()).unwrap()).unwrap();
+        let retry_until = raw["blocked_until"][&key]["retry_until"].as_u64().expect("explicit Retry-After is stored separately");
+        assert!(retry_until >= before_record + 1790 && retry_until <= before_record + 1810, "{raw}");
+        let notice = c.rate_limit_notice().unwrap();
+        assert!(notice.reset_at >= retry_until, "the 30-minute explicit wait was not shortened by the 5-minute reset: {notice:?}");
+
+        // A manual refresh probe now sees a healthy primary quota, but the explicit wait is still active:
+        // it must neither clear the cooldown nor request the release metadata.
+        allow_release.store(true, Ordering::SeqCst);
+        let before = seen.lock().unwrap().len();
+        let c2 = test_client(&lib, &base, None, false);
+        c2.begin_manual_refresh();
+        assert!(c2.get_json("/repos/o/r/releases/latest", true).is_err());
+        let paths: Vec<String> = seen.lock().unwrap()[before..].iter().map(|x| x.path.clone()).collect();
+        assert!(paths.iter().any(|p| p == "/rate_limit"), "manual refresh probed: {paths:?}");
+        assert!(!paths.iter().any(|p| p.contains("/repos/")), "the explicit Retry-After wait was respected: {paths:?}");
+        let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(c2.rate_file()).unwrap()).unwrap();
+        assert!(raw["blocked_until"][&key]["until"].as_u64().unwrap() >= retry_until, "{raw}");
+        assert_eq!(raw["blocked_until"][&key]["retry_until"].as_u64(), Some(retry_until), "{raw}");
+        let notice = c2.rate_limit_notice().expect("explicit wait still remembered");
+        assert!(notice.reset_at >= retry_until && notice.kind == RateLimitKind::Secondary, "{notice:?}");
+
+        // The same holds when the user tests the token and `/rate_limit` returns 58 remaining for a
+        // primary entry carrying a longer explicit Retry-After: it must not be shortened or cleared.
+        let t2 = tempfile::tempdir().unwrap();
+        let lib2 = Library::new(t2.path().join("lib"));
+        let key2 = anonymous_rate_key(&base);
+        std::fs::create_dir_all(lib2.root().join("cache/updates")).unwrap();
+        let path2 = lib2.root().join("cache/updates/rate-limits.json");
+        std::fs::write(
+            &path2,
+            serde_json::json!({"blocked_until": {key2.clone(): {"until": retry_until, "kind": "primary", "retry_until": retry_until}}}).to_string(),
+        )
+        .unwrap();
+        let c3 = test_client(&lib2, &base, None, false);
+        let r = c3.rate_limit().unwrap();
+        assert_eq!(r.remaining, Some(58));
+        let notice = c3.rate_limit_notice().expect("explicit wait still remembered");
+        assert!(notice.reset_at >= retry_until && notice.kind == RateLimitKind::Secondary, "reconcile on 200 must not shorten the explicit wait: {notice:?}");
+        let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&path2).unwrap()).unwrap();
+        assert!(raw["blocked_until"][&key2]["until"].as_u64().unwrap() >= retry_until, "{raw}");
+        assert_eq!(raw["blocked_until"][&key2]["retry_until"].as_u64(), Some(retry_until), "{raw}");
+    }
+
+    #[test]
+    fn concurrent_rate_file_updates_are_serialized_and_prune_does_not_erase_new_cooldowns() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let expired = anonymous_rate_key("http://expired.example");
+        let dir = lib.root().join("cache/updates");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rate-limits.json");
+        std::fs::write(
+            &path,
+            serde_json::json!({"blocked_until": {expired.clone(): now_secs() - 10}}).to_string(),
+        )
+        .unwrap();
+        let a = GithubClient::new(&lib, &[], None).unwrap().with_token(None);
+        let b = GithubClient::new(&lib, &[], None).unwrap().with_token(None);
+        let deadline = now_secs() + 3600;
+        std::thread::scope(|scope| {
+            let a2 = a.clone();
+            scope.spawn(move || {
+                for i in 0..20 {
+                    let now = now_secs();
+                    a2.with_rates(|rates| {
+                        rates.record_limit(
+                            &format!("http://a.example|token:a{i}"),
+                            LimitedUntil { until: deadline, kind: RateLimitKind::Primary, retry_at: Some(deadline) },
+                            now,
+                        );
+                        ((), true)
+                    });
+                    a2.prune_expired_rates();
+                }
+            });
+            let b2 = b.clone();
+            scope.spawn(move || {
+                for i in 0..20 {
+                    let now = now_secs();
+                    b2.with_rates(|rates| {
+                        rates.record_limit(
+                            &format!("http://b.example|token:b{i}"),
+                            LimitedUntil { until: deadline + 60, kind: RateLimitKind::Secondary, retry_at: Some(deadline + 60) },
+                            now,
+                        );
+                        ((), true)
+                    });
+                }
+            });
+        });
+        let raw: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        let map = raw["blocked_until"].as_object().unwrap();
+        assert!(!map.contains_key(&expired), "expired row pruned");
+        for i in 0..20 {
+            assert!(map.contains_key(&format!("http://a.example|token:a{i}")), "a{i} survived: {raw}");
+            assert!(map.contains_key(&format!("http://b.example|token:b{i}")), "b{i} survived: {raw}");
+        }
+        let leftovers: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "no fixed or leftover temp files: {leftovers:?}");
+    }
+
+    #[test]
     fn retry_after_wins_over_the_primary_reset_for_a_secondary_limit() {
         let now = 1_000;
-        assert_eq!(limit_until(Some("58"), Some("9999999"), Some("60"), now), LimitedUntil { until: 1_060, kind: RateLimitKind::Secondary });
-        assert_eq!(limit_until(Some("0"), Some("5000"), Some("60"), now), LimitedUntil { until: 5_000, kind: RateLimitKind::Primary });
-        assert_eq!(limit_until(Some("0"), Some("5000"), Some("6000"), now), LimitedUntil { until: 7_000, kind: RateLimitKind::Primary });
-        assert_eq!(limit_until(None, Some("5000"), Some("60"), now), LimitedUntil { until: 1_060, kind: RateLimitKind::Secondary });
+        assert_eq!(limit_until(Some("58"), Some("9999999"), Some("60"), now), LimitedUntil { until: 1_060, kind: RateLimitKind::Secondary, retry_at: Some(1_060) });
+        assert_eq!(limit_until(Some("0"), Some("5000"), Some("60"), now), LimitedUntil { until: 5_000, kind: RateLimitKind::Primary, retry_at: Some(1_060) });
+        assert_eq!(limit_until(Some("0"), Some("5000"), Some("6000"), now), LimitedUntil { until: 7_000, kind: RateLimitKind::Primary, retry_at: Some(7_000) });
+        assert_eq!(limit_until(None, Some("5000"), Some("60"), now), LimitedUntil { until: 1_060, kind: RateLimitKind::Secondary, retry_at: Some(1_060) });
     }
 }
