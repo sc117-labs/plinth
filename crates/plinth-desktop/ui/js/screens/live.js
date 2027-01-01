@@ -3,7 +3,7 @@
 // parameters, the transcript and tool results sit in side sheets. The call itself lives in ../live/call.js,
 // so leaving this page keeps it going; the top-bar pill shows it elsewhere. Write tools need a click.
 import { $, esc, ico, toast, openDlg, closeDlg, applyVars, confirmDialog, msgHtml } from '../util.js';
-import { api } from '../api.js';
+import { api, listen } from '../api.js';
 import { t, ta, raw, msgText, parseCoded, fmtDateTime, hasKey } from '../i18n.js';
 import { composing } from '../compose.js';
 import { liveStats, formatFigure, captionText } from '../live/protocol.js';
@@ -1022,8 +1022,49 @@ function refreshPreview(root) {
   preview.hidden = !stream;
 }
 
+function paintPetSwitch(root) {
+  if (!root || !view) return;
+  const input = $('#live-pet-switch', root);
+  if (!input) return;
+  input.checked = !!view.pet?.visible;
+}
+
+async function setPetVisible(next, root) {
+  if (!view) return;
+  const input = $('#live-pet-switch', root);
+  view.pet = { ...(view.pet || {}), visible: !!next };
+  paintPetSwitch(root);
+  if (input) input.disabled = true;
+  try {
+    const st = await api.petSetVisible(!!next);
+    if (!view) return;
+    view.pet = st || { ...(view.pet || {}), visible: !!next };
+  } catch (e) {
+    if (view) view.pet = { ...(view.pet || {}), visible: !next };
+    toast(e?.message || String(e), 'error');
+  } finally {
+    if (view) {
+      paintPetSwitch(root);
+      const box = $('#live-pet-switch', root);
+      if (box) box.disabled = false;
+    }
+  }
+}
+
+async function syncPet(root, mine) {
+  if (!view || generation !== mine) return;
+  paintPetSwitch(root);
+  try {
+    const st = await api.petStatus();
+    if (!view || generation !== mine || !st) return;
+    view.pet = st;
+    paintPetSwitch(root);
+  } catch { /* pet commands absent (page proof) */ }
+}
+
 function refreshControls(root) {
   if (!root || !view) return;
+  paintPetSwitch(root);
   const state = call.state;
   const active = session.isActive();
   const canStop = session.canStop();
@@ -1454,7 +1495,13 @@ const ACTIONS = {
     if (!root || !view) return;
     view.avatar?.select(b.dataset.avatar);
     paintAvatarPreviews(root);
+    void api.petSetAvatar(b.dataset.avatar).catch(() => {});
     refresh(root);
+  },
+  'live-pet-toggle': async () => {
+    const root = el();
+    if (!root || !view) return;
+    await setPetVisible(!view.pet?.visible, root);
   },
   'live-type-send': () => { void sendTyped(); },
   // Screen capture needs the click itself: nothing may be awaited before setVideo.
@@ -1503,6 +1550,7 @@ const ACTIONS = {
     const root = el();
     if (!root) return;
     void prompts.ensure();
+    if (view) void syncPet(root, generation);
     paintAvatarPreviews(root);
     openDlg($('#dlg-live-personalize', root));
   },
@@ -1703,6 +1751,10 @@ export function onInput(e) {
 export function onChange(e) {
   if (prompts.onChange(e)) return;
   const root = el();
+  if (root && view && root.contains(e.target) && e.target.id === 'live-pet-switch') {
+    void setPetVisible(e.target.checked, root);
+    return;
+  }
   if (root && view && e.target?.id === 'live-model-tier') {
     setTier(e.target.value);
     refresh(root);
@@ -1753,7 +1805,7 @@ export async function render() {
     call.state.status = 'error';
     call.state.error = { detail: listenError };
   }
-  view = { paramsDirty: false, paramsEdited: new Set(), lvl: 0, raf: 0, lastVoiceAt: -Infinity, off: null, history: null, historyState: 'loading', historyError: null, openConv: null, convEntries: null, convEntriesError: null, rawOpen: new Set(), audioOpen: false, audioTimer: 0, audioProbe: null, audioProbeDevice: null, audioProbeSig: '', audioProbePendingSig: null, audioProbeFailedSig: '', audioProbeGen: 0, audioLive: false };
+  view = { paramsDirty: false, paramsEdited: new Set(), lvl: 0, raf: 0, lastVoiceAt: -Infinity, off: null, history: null, historyState: 'loading', historyError: null, openConv: null, convEntries: null, convEntriesError: null, rawOpen: new Set(), audioOpen: false, audioTimer: 0, audioProbe: null, audioProbeDevice: null, audioProbeSig: '', audioProbePendingSig: null, audioProbeFailedSig: '', audioProbeGen: 0, audioLive: false, pet: null };
   session.restoreFromStatus(status);
   drawShell(root, status);
   paintAvatarPreviews(root);
@@ -1773,6 +1825,13 @@ export async function render() {
   document.addEventListener('keydown', onDocKey, true);
   const onResize = () => { if (view?.audioOpen) fitAudioPanel(el()); if (view) paintOrb(el()); };
   globalThis.addEventListener?.('resize', onResize);
+  let offPet = null;
+  void listen('pet://changed', (payload) => {
+    if (!view || generation !== mine || !payload) return;
+    view.pet = payload;
+    paintPetSwitch(el());
+  }).then((off) => { if (view && generation === mine) offPet = off; else off?.(); }).catch(() => {});
+  void syncPet(root, mine);
   const media = globalThis.matchMedia?.('(prefers-reduced-motion: reduce)') || null;
   const onVisibility = () => {
     if (!view) return;
@@ -1807,5 +1866,6 @@ export async function render() {
     document.removeEventListener('click', onDocClick);
     document.removeEventListener('keydown', onDocKey, true);
     globalThis.removeEventListener?.('resize', onResize);
+    try { offPet?.(); } catch { /* already gone */ }
   };
 }

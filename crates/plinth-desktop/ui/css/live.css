@@ -488,6 +488,7 @@ dialog.live-sheet { margin: 0 0 0 auto; height: 100vh; max-height: 100vh; width:
 
 /* Personalize sheet: appearance previews and the Live prompt picker. No explanation text. */
 .live-avatar-setting { display: block; }
+.live-pet-switch { width: fit-content; justify-content: flex-start; }
 .live-avatar-choice { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-10); }
 .live-avatar-option { display: grid; justify-items: center; align-content: center; gap: var(--space-8); min-width: 0; min-height: var(--layout-control-h); padding: var(--space-10); border: var(--layout-hairline) solid var(--color-hairline); border-radius: var(--radius-day-box); background: var(--color-pebble); color: var(--color-text); font: var(--type-meta); cursor: pointer; }
 .live-avatar-option:hover { border-color: var(--color-ink); }

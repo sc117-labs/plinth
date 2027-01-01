@@ -12,6 +12,7 @@ import * as prepare from './screens/prepare.js';
 import * as downloads from './screens/downloads.js';
 import * as chat from './screens/chat.js';
 import * as live from './screens/live.js';
+import * as petSync from './pet-sync.js';
 import * as tuning from './screens/tuning.js';
 import * as params from './screens/params.js';
 import * as assets from './screens/assets.js';
@@ -439,6 +440,8 @@ async function boot() {
   applyStatic();
   // An agent run or a card waiting for a click outlives a reload; the top bar has to show it.
   void live.restore();
+  // The optional desktop pet only mirrors state; its window is created when switched on.
+  void petSync.init();
   renderRail();
   setTheme(S.settings.theme || 'system');
   // A final chat delta or an instance notification can rebuild the composer. Keep native

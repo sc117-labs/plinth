@@ -11,6 +11,7 @@ export function personalizeBodyHtml(choice = readAvatarChoice()) {
     <section class="live-sheet-section" id="live-appearance-section" aria-labelledby="live-appearance-t">
       <div class="live-label-row"><h3 class="t-item" id="live-appearance-t">${esc(t('live.appearance_title'))}</h3></div>
       <div class="live-avatar-setting" id="live-avatar-choice">${avatarChoiceHtml(choice)}</div>
+      <label class="switch live-pet-switch"><input type="checkbox" id="live-pet-switch" data-live-pet-switch><span class="track"></span><span>${esc(t('live.pet_toggle'))}</span></label>
     </section>
     <section class="live-sheet-section" id="live-prompt-section" aria-labelledby="live-prompt-t">
       <div class="live-label-row"><h3 class="t-item" id="live-prompt-t">${esc(t('live.prompt_title'))}</h3></div>
