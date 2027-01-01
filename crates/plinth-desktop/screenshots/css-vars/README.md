@@ -22,11 +22,12 @@ snippet and URL one step down at `--type-meta`, and the app's own inline link bu
 | Screenshot | Before | After |
 |---|---|---|
 | `chat-voice-row-light.png`, `chat-voice-row-dark.png` | `padding: 0px`, row 38px tall: the icon, the line and the button sit on the border, because the one `padding` shorthand carried both lengths | `padding: 8px 10px`, row 54px tall |
-| `live-sources-light.png`, `live-sources-dark.png` | `font-size: 15px`, `font-weight: 400`, `line-height: 21px` — what the row inherits, because the invalid `font` shorthand was ignored | the same three numbers: this fix names the token that was already rendering, so it changes no pixels |
+| `live-sources-light.png`, `live-sources-dark.png` | `font-size: 15px`, `font-weight: 400`, `line-height: 21px` — what the row inherits, because the invalid `font` shorthand was ignored | the same three numbers, and the two files are byte-identical: this fix names the token that was already rendering |
 
-The second pair is the honest result, not a missing shot: `font: var(--type-item)` was inert, and the value it
-inherited happened to be `--type-body`. The fix makes that explicit and stops the declaration from depending on
-whatever an ancestor sets.
+The second pair being identical is the honest result, not a missing shot: `font: var(--type-item)` was inert, and the
+value it inherited happened to be `--type-body`. `md5sum before/live-sources-*.png after/live-sources-*.png` agrees.
+What the fix removes is the dependence on whatever an ancestor sets, so the declaration no longer survives or breaks
+with a change one level up.
 
 ## Run it
 

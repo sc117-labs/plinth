@@ -9,8 +9,8 @@
 // code paths — the voice strip by pressing the real microphone button with the voice-pack download stubbed, the
 // sources by opening the real conversation log and expanding a saved conversation whose tool result carries sources.
 //
-// Each shot is the affected element with its neighbours, and the computed font of the source title is printed so a
-// fix that changes no pixels can be shown to change none.
+// Each shot is the affected element with its neighbours, and the computed padding and font of each spot are printed,
+// so a fix that changes no pixels can be shown to change none.
 import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import path from 'node:path';
@@ -49,14 +49,31 @@ const LIVE_STATUS = {
   privacy: { loopback_only: true, audio_saved: false, frames_saved: false, logs_media: false },
 };
 
-/** A saved Live conversation whose web_search result carries sources: the real log renders the real source list. */
-// addInitScript hands the seed one argument, so everything the Live page needs travels in that one object.
+/**
+ * The Live page's saved conversations: one whose `web_search` result carries sources, so the real log draws the real
+ * source list. `addInitScript` hands the seed a single argument, so all of it travels in that one object.
+ */
 const sourcesSeed = ({ status, list, get }) => {
   window.capAnswers.live_status = status;
   window.capAnswers.live_agents = { folder: null, agents: [] };
   window.capAnswers.live_history_list = list;
   window.capAnswers.live_history_get = get;
 };
+
+// A fixed clock, so the pair of shots differs only in what the fix changes and not in the time on the record.
+const THEN = Date.UTC(2027, 0, 1, 12, 0, 0);
+
+const liveSeedArg = () => ({
+  status: LIVE_STATUS,
+  list: [{ id: 'shot-conv', updated_ms: THEN, count: 2, title: 'Basalt release date' }],
+  get: { entries: [
+    { kind: 'user', at_ms: THEN - 30000, text: 'When does Basalt ship?' },
+    { kind: 'tool', at_ms: THEN - 20000, tool: 'web_search', text: JSON.stringify({ sources: [
+      { title: 'Basalt 1.0 release notes and migration guide', url: 'https://example.com/basalt/release', snippet: 'The 1.0 line moves the engine folder under the library root and keeps the old path for one more release.' },
+      { title: 'Basalt download mirrors', url: 'https://example.com/basalt/mirrors', snippet: 'Regional mirrors carry the same signed manifests as the primary host.' },
+    ] }) },
+  ] },
+});
 
 /**
  * Screenshot `selectors` (their union, padded) so the shot is the spot with what sits around it. Scrolling first
@@ -86,72 +103,70 @@ async function shot(page, selectors, file, pad = 40) {
   return clip;
 }
 
-/** What the browser really computed for the source title: the fix has to be shown to move none of these by accident. */
+/** What the browser really computed for the source title: a fix has to be shown to move none of these by accident. */
 const sourceType = (page) => page.evaluate(() => {
   const el = document.querySelector('.live-source-link') || document.querySelector('.live-source-title');
   if (!el) return null;
   const cs = getComputedStyle(el);
-  const row = document.querySelector('.chat-voice-row, .live-source-list');
-  return {
-    fontSize: cs.fontSize, fontWeight: cs.fontWeight, lineHeight: cs.lineHeight, fontFamily: cs.fontFamily.split(',')[0],
-    rowPadding: row ? getComputedStyle(row).padding : null,
-    rowHeight: row ? Math.round(row.getBoundingClientRect().height) : null,
-  };
+  return { fontSize: cs.fontSize, fontWeight: cs.fontWeight, lineHeight: cs.lineHeight, fontFamily: cs.fontFamily.split(',')[0] };
 });
 
-const problems = [];
-for (const theme of ['light', 'dark']) {
-  // --- the composer's voice strip --------------------------------------------------------------------------------
-  {
-    const ui = await openUi({ hash: '#/chat', seed: voiceSeed });
-    try {
-      await ui.page.click('#chat-mic', { timeout: 8000 });
-      await ui.page.waitForSelector('.chat-voice-row', { timeout: 8000 });
-      // The strip is drawn twice: once as soon as the phase turns to preparing, then again with the pack's real bytes.
-      // 0.0 / 0.0 MB is the strip's first paint, before the pack's bytes land, so wait past it.
-      await ui.page.waitForFunction(() => {
-        const text = document.querySelector('.chat-voice-row')?.textContent || '';
-        return /\d+\.\d \/ \d+\.\d MB/.test(text) && !text.includes('0.0 / 0.0 MB');
-      });
-      const text = await ui.page.$eval('.chat-voice-row', (el) => el.textContent.trim().replace(/\s+/g, ' '));
-      await ui.theme(theme);
-      await ui.frame();
-      const box = await ui.page.$eval('.chat-voice-row', (el) => {
-        const cs = getComputedStyle(el);
-        return { padding: cs.padding, height: Math.round(el.getBoundingClientRect().height) };
-      });
-      console.log(`voice/${theme}: "${text}" padding=${box.padding} height=${box.height}px`);
-      if (!/MB/.test(text)) problems.push(`the voice strip did not show a download (${theme})`);
-      await shot(ui.page, ['.chat-voice-row', '.composer'], `chat-voice-row-${theme}.png`);
-    } finally { await ui.done(); await ui.browser.close(); }
-  }
+/** The strip is drawn twice: once as soon as the phase turns to preparing, then again with the pack's real bytes. */
+async function shootVoiceRow(ui, theme, problems) {
+  await ui.page.click('#chat-mic', { timeout: 8000 });
+  await ui.page.waitForSelector('.chat-voice-row', { timeout: 8000 });
+  // 0.0 / 0.0 MB is that first paint, before the pack's bytes land, so wait past it.
+  await ui.page.waitForFunction(() => {
+    const text = document.querySelector('.chat-voice-row')?.textContent || '';
+    return /\d+\.\d \/ \d+\.\d MB/.test(text) && !text.includes('0.0 / 0.0 MB');
+  });
+  const text = await ui.page.$eval('.chat-voice-row', (el) => el.textContent.trim().replace(/\s+/g, ' '));
+  await ui.theme(theme);
+  await ui.frame();
+  const box = await ui.page.$eval('.chat-voice-row', (el) => {
+    const cs = getComputedStyle(el);
+    return { padding: cs.padding, height: Math.round(el.getBoundingClientRect().height) };
+  });
+  console.log(`voice/${theme}: "${text}" padding=${box.padding} height=${box.height}px`);
+  if (!/MB/.test(text)) problems.push(`voice/${theme}: the strip did not show a download`);
+  await shot(ui.page, ['.chat-voice-row', '.composer'], `chat-voice-row-${theme}.png`);
+}
 
-  // --- the Live web-search sources -------------------------------------------------------------------------------
-  {
-    const history = {
-      list: [{ id: 'shot-conv', updated_ms: Date.now() - 60000, count: 2, title: 'Basalt release date' }],
-      get: { entries: [
-        { kind: 'user', at_ms: Date.now() - 90000, text: 'When does Basalt ship?' },
-        { kind: 'tool', at_ms: Date.now() - 80000, tool: 'web_search', text: JSON.stringify({ sources: [
-          { title: 'Basalt 1.0 release notes and migration guide', url: 'https://example.com/basalt/release', snippet: 'The 1.0 line moves the engine folder under the library root and keeps the old path for one more release.' },
-          { title: 'Basalt download mirrors', url: 'https://example.com/basalt/mirrors', snippet: 'Regional mirrors carry the same signed manifests as the primary host.' },
-        ] }) },
-      ] },
-    };
-    const ui = await openUi({ hash: '#/live', seed: sourcesSeed, seedArg: { status: LIVE_STATUS, ...history } });
-    try {
-      await ui.page.click('[data-action="live-open-log"]', { timeout: 8000 });
-      await ui.page.waitForSelector('.live-conv', { timeout: 8000 });
-      await ui.page.click('[data-action="live-view-conv"]', { timeout: 8000 });
-      await ui.page.waitForSelector('.live-source-list', { timeout: 8000 });
-      await ui.theme(theme);
-      await ui.frame();
-      const type = await sourceType(ui.page);
-      console.log(`sources/${theme}: ${JSON.stringify(type)}`);
-      if (!type) problems.push(`no source title on the Live page (${theme})`);
-      await shot(ui.page, ['.live-conv'], `live-sources-${theme}.png`);
-    } finally { await ui.done(); await ui.browser.close(); }
+async function shootSources(ui, theme, problems) {
+  await ui.page.click('[data-action="live-open-log"]', { timeout: 8000 });
+  await ui.page.waitForSelector('.live-conv', { timeout: 8000 });
+  await ui.page.click('[data-action="live-view-conv"]', { timeout: 8000 });
+  await ui.page.waitForSelector('.live-source-list', { timeout: 8000 });
+  await ui.theme(theme);
+  await ui.frame();
+  const type = await sourceType(ui.page);
+  console.log(`sources/${theme}: ${JSON.stringify(type)}`);
+  if (!type) problems.push(`sources/${theme}: no source title on the Live page`);
+  await shot(ui.page, ['.live-conv'], `live-sources-${theme}.png`);
+}
+
+const problems = [];
+
+/**
+ * One spot in one theme. The browser is closed whatever happens: `ui.done()` throws when the page reported an error,
+ * and closing only after it would leave a browser running behind a failed run instead of a report. Every failure,
+ * from the work or from the page check, lands in `problems`, so one broken spot cannot hide the other three.
+ */
+async function spot(label, open, work) {
+  const ui = await open();
+  try {
+    await work(ui);
+  } catch (e) {
+    problems.push(`${label}: ${e?.message || e}`);
+  } finally {
+    try { ui.done(); } catch (e) { problems.push(`${label}: page check: ${e?.message || e}`); }
+    await ui.browser.close();
   }
+}
+
+for (const theme of ['light', 'dark']) {
+  await spot(`voice/${theme}`, () => openUi({ hash: '#/chat', seed: voiceSeed }), (ui) => shootVoiceRow(ui, theme, problems));
+  await spot(`sources/${theme}`, () => openUi({ hash: '#/live', seed: sourcesSeed, seedArg: liveSeedArg() }), (ui) => shootSources(ui, theme, problems));
 }
 
 console.log(problems.length ? `PROBLEMS:\n  ${problems.join('\n  ')}` : `shot ${out}`);
