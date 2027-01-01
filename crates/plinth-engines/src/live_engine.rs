@@ -1,7 +1,7 @@
 //! Plinth Live engine component.
 //!
-//! The engine is the published Windows x64 release of `sc117-labs/plinth-live-engine`
-//! (`v0.1.0`), pinned here by exact URL, byte size and SHA-256. Installing it reuses the
+//! The engine is the Windows x64 release of `sc117-labs/plinth-live-engine`
+//! (`v0.1.1`, multi-arch Turing through Blackwell), pinned here by exact URL, byte size and SHA-256. Installing it reuses the
 //! existing engine downloader (configured GitHub mirrors first, proxy, progress, cancellation
 //! and resumable `.part`/`.part.json` state), checks the archive bytes against the pin again,
 //! extracts through [`crate::extract`] (no absolute paths, `..` or links), verifies the two
@@ -37,64 +37,93 @@ use crate::reparse;
 
 pub const COMPONENT_ID: &str = "live-engine";
 pub const RECEIPT: &str = "component.json";
-pub const VERSION: &str = "0.1.0";
-pub const TAG: &str = "v0.1.0";
+pub const VERSION: &str = "0.1.1";
+pub const TAG: &str = "v0.1.1";
 pub const REPO: &str = "sc117-labs/plinth-live-engine";
 
 /// The exact release asset that passed the latest real-GPU smoke test (and the integrated
 /// desktop smoke), pinned by name, size and SHA-256. Never read a version or checksum from the
 /// network: the downloader only uses the bytes available at this address and checks the pin.
-pub const ASSET_NAME: &str = "plinth-live-engine-windows-x64-cuda13.4-sm89-sm120.zip";
-pub const ASSET_URL: &str = "https://github.com/sc117-labs/plinth-live-engine/releases/download/v0.1.0/plinth-live-engine-windows-x64-cuda13.4-sm89-sm120.zip";
-pub const ASSET_SIZE: u64 = 649_420_099;
-pub const ASSET_SHA256: &str = "4089ee18cfc71053ffa7f5aa37e75d339a68976ed9f0be9aef34637d6f09a363";
+pub const ASSET_NAME: &str = "plinth-live-engine-windows-x64-cuda13.4-sm75-sm80-sm86-sm89-sm120.zip";
+pub const ASSET_URL: &str = "https://github.com/sc117-labs/plinth-live-engine/releases/download/v0.1.1/plinth-live-engine-windows-x64-cuda13.4-sm75-sm80-sm86-sm89-sm120.zip";
+pub const ASSET_SIZE: u64 = 784_559_643;
+pub const ASSET_SHA256: &str = "02f44374888689236f72e1cf7d3ca378d63872cb4ecdc8b3d3c49718874fa798";
 
 /// Total unpacked size of the pinned archive (sum of the 55 file entries), used for the
 /// pre-download free-space check together with the archive size and the downloader reserve.
-pub const UNPACKED_BYTES: u64 = 843_896_985;
+pub const UNPACKED_BYTES: u64 = 1_153_170_073;
 
 pub const WINDOWS_X64_PLATFORM: &str = "windows-x64";
 
 pub const SERVER_EXE: &str = "llama-omni-server.exe";
 pub const SERVER_EXE_SIZE: u64 = 1_130_496;
-pub const SERVER_EXE_SHA256: &str = "1da82b0891e420041f561cd80f0a58d9153b17abb7c0e27d61a2dc9b40d8069e";
+pub const SERVER_EXE_SHA256: &str = "429a1dcef801a08a76653c43e25437a6a52604525b30004f81fd559d24ba2e67";
 pub const POLY_EXE: &str = "strata-poly.exe";
-pub const POLY_EXE_SIZE: u64 = 170_692_096;
-pub const POLY_EXE_SHA256: &str = "81f55cf3ebec723387a072662d3e5312606d024f1ed46a3050e3ff51ea9624d6";
+pub const POLY_EXE_SIZE: u64 = 358_277_632;
+pub const POLY_EXE_SHA256: &str = "7041abb3d8bc877059d543c095b351eed06a81755074ef1dd4fd1a48533e6553";
 
 const LOCK_FILE: &str = "live-engine.lock";
 const LOCK_DIR: &str = ".locks";
 
-/// Why the pinned engine cannot run on this PC, or `None` when it can.
+/// Why the pinned engine cannot run on this PC, or `None` when it can; and whether the card is one
+/// the bundled kernels were actually tested on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Support {
     pub supported: bool,
     /// One short machine-readable reason: `unsupported_os` or `unsupported_gpu`.
     pub reason: Option<&'static str>,
+    /// One short machine-readable warning when the card can run the bundle but was not tested on it
+    /// here: `untested_gpu`. A warning only: download and start stay available.
+    pub warning: Option<&'static str>,
 }
 
-/// The release supports Windows x64 with an NVIDIA card whose compute capability is in the
-/// bundled SASS: sm_89 (RTX 40) or sm_120 (RTX 50 / Blackwell). An older card or an operating
-/// system other than Windows x64 gets one short reason instead of a download button.
+fn parse_cc(raw: Option<&str>) -> Option<(u32, u32)> {
+    let (major, minor) = raw?.trim().split_once('.')?;
+    Some((major.trim().parse().ok()?, minor.trim().parse().ok()?))
+}
+
+/// The bundled SASS/PTX covers Turing (sm_75), Ampere/Ada (sm_80, sm_86, sm_89) and Blackwell
+/// (sm_120/sm_120a). CUDA binary compatibility lets an sm_80 cubin run on any 8.x card and the
+/// sm_120 cubin on 12.x; a 7.x card must be 7.5. CUDA 13 itself cannot target Pascal or older
+/// (or Volta sm_70), so those cards are structurally impossible for this bundle.
+fn runs_bundled_kernels((major, minor): (u32, u32)) -> bool {
+    (major == 7 && minor == 5) || major == 8 || major == 12
+}
+
+/// True when a card name, on a probe that could not read the compute capability, is clearly older
+/// than Turing and therefore cannot run this bundle.
+fn looks_pre_turing(name: &str) -> bool {
+    let name = name.to_ascii_uppercase();
+    ["GTX 10", "GTX 9", "GTX 7", "GT 10", "GT 9", "P100", "P40", "P4", "V100", "TITAN V", "TITAN X", "QUADRO P", "QUADRO V", "TESLA P", "TESLA V", "TESLA K", "MX", "K80", "K40", "K20"]
+        .iter()
+        .any(|old| name.contains(old))
+}
+
+/// The release supports Windows x64 on NVIDIA cards whose compute capability is covered by the
+/// bundled kernels: Turing (sm_75), Ampere/Ada (sm_80, sm_86, sm_89) and Blackwell (sm_120). The
+/// only card the bundle was tested on is sm_89 (RTX 40); every other supported card downloads and
+/// starts with one short "not tested on this card" warning. Only an operating system other than
+/// Windows x64, a non-NVIDIA GPU, no real GPU, or a card older than Turing (structurally
+/// impossible: CUDA 13 cannot target it and the bundle has no kernels for it) is refused.
 pub fn support(hw: &HardwareProfile) -> Support {
     if !cfg!(all(windows, target_arch = "x86_64")) {
-        return Support { supported: false, reason: Some("unsupported_os") };
+        return Support { supported: false, reason: Some("unsupported_os"), warning: None };
     }
     // The managed hybrid stack always runs on GPU0 (the first real card), so only that card decides support.
-    let supported_card = hw.gpus.iter().find(|g| !g.virtual_display).is_some_and(|g| {
-        g.vendor == GpuVendor::Nvidia
-            && match g.compute_capability.as_deref().map(str::trim) {
-                Some(cc) => cc == "8.9" || cc == "12.0",
-                None => {
-                    let name = g.name.to_ascii_uppercase();
-                    name.contains("RTX 40") || name.contains("RTX 50")
-                }
-            }
-    });
-    if supported_card {
-        Support { supported: true, reason: None }
-    } else {
-        Support { supported: false, reason: Some("unsupported_gpu") }
+    let Some(gpu) = hw.gpus.iter().find(|g| !g.virtual_display) else {
+        return Support { supported: false, reason: Some("unsupported_gpu"), warning: None };
+    };
+    if gpu.vendor != GpuVendor::Nvidia {
+        return Support { supported: false, reason: Some("unsupported_gpu"), warning: None };
+    }
+    match parse_cc(gpu.compute_capability.as_deref()) {
+        Some(cc) if !runs_bundled_kernels(cc) => Support { supported: false, reason: Some("unsupported_gpu"), warning: None },
+        Some((8, 9)) => Support { supported: true, reason: None, warning: None },
+        Some(_) => Support { supported: true, reason: None, warning: Some("untested_gpu") },
+        None if looks_pre_turing(&gpu.name) => Support { supported: false, reason: Some("unsupported_gpu"), warning: None },
+        // The probe could not read the compute capability and the name is not known to be older:
+        // nothing structural rules the card out, so let the person try with the same warning.
+        None => Support { supported: true, reason: None, warning: Some("untested_gpu") },
     }
 }
 
@@ -126,6 +155,8 @@ pub struct LiveEngineStatus {
     pub asset: AssetInfo,
     /// Short reason when `supported` is false.
     pub reason: Option<&'static str>,
+    /// Short warning when the card is supported but was not tested on this bundle (`untested_gpu`).
+    pub warning: Option<&'static str>,
 }
 
 fn asset_info() -> AssetInfo {
@@ -221,12 +252,13 @@ fn status_from(dir: PathBuf, installed: bool, state: &str, support: &Support) ->
         download_bytes: if support.supported { ASSET_SIZE } else { 0 },
         asset: asset_info(),
         reason: support.reason,
+        warning: support.warning,
     }
 }
 
 fn installed_status(lib: &Library) -> LiveEngineStatus {
     let dir = target_dir(lib);
-    let sup = Support { supported: true, reason: None };
+    let sup = Support { supported: true, reason: None, warning: None };
     let mut st = status_from(dir, true, "installed", &sup);
     st.component_dir = component_root(lib);
     st
@@ -757,9 +789,9 @@ mod tests {
     }
 
     #[test]
-    fn pins_match_the_published_v0_1_0_release() {
-        assert_eq!(VERSION, "0.1.0");
-        assert_eq!(TAG, "v0.1.0");
+    fn pins_match_the_v0_1_1_release() {
+        assert_eq!(VERSION, "0.1.1");
+        assert_eq!(TAG, "v0.1.1");
         assert!(ASSET_URL.ends_with(&format!("/{TAG}/{ASSET_NAME}")));
         assert_eq!(ASSET_SHA256.len(), 64);
         assert_eq!(SERVER_EXE_SHA256.len(), 64);
@@ -772,30 +804,67 @@ mod tests {
     }
 
     #[test]
-    fn support_requires_windows_x64_and_rtx_40_or_50_sm89_sm120() {
+    fn support_is_windows_x64_turing_or_newer_with_untested_warning_except_sm89() {
         let windows = cfg!(all(windows, target_arch = "x86_64"));
         let rtx4080 = hw(vec![gpu("NVIDIA GeForce RTX 4080 SUPER", GpuVendor::Nvidia, Some("8.9"))]);
         if windows {
-            assert_eq!(support(&rtx4080), Support { supported: true, reason: None });
+            assert_eq!(support(&rtx4080), Support { supported: true, reason: None, warning: None }, "sm_89 is the tested card");
         } else {
-            assert_eq!(support(&rtx4080), Support { supported: false, reason: Some("unsupported_os") });
+            assert_eq!(support(&rtx4080), Support { supported: false, reason: Some("unsupported_os"), warning: None });
         }
-        let rtx5070 = hw(vec![gpu("NVIDIA GeForce RTX 5070 Ti", GpuVendor::Nvidia, Some("12.0"))]);
-        assert_eq!(support(&rtx5070).supported, windows, "RTX 50 is supported only on Windows x64");
-        let rtx3090 = hw(vec![gpu("NVIDIA GeForce RTX 3090", GpuVendor::Nvidia, Some("8.6"))]);
-        let old = support(&rtx3090);
-        assert!(!old.supported);
-        if windows {
-            assert_eq!(old.reason, Some("unsupported_gpu"));
-        } else {
-            assert_eq!(old.reason, Some("unsupported_os"));
+        for (name, cc) in [
+            ("NVIDIA GeForce RTX 2080 Ti", "7.5"),
+            ("NVIDIA GeForce GTX 1660", "7.5"),
+            ("NVIDIA A100", "8.0"),
+            ("NVIDIA GeForce RTX 3090", "8.6"),
+            ("NVIDIA GeForce RTX 5070 Ti", "12.0"),
+        ] {
+            let st = support(&hw(vec![gpu(name, GpuVendor::Nvidia, Some(cc))]));
+            if windows {
+                assert_eq!(st, Support { supported: true, reason: None, warning: Some("untested_gpu") }, "{name} sm_{cc}");
+            } else {
+                assert_eq!(st, Support { supported: false, reason: Some("unsupported_os"), warning: None }, "{name} on non-Windows");
+            }
+        }
+        for (name, cc) in [("NVIDIA GeForce GTX 1080", "6.1"), ("NVIDIA TITAN V", "7.0"), ("NVIDIA Tesla P100", "6.0")] {
+            let old = support(&hw(vec![gpu(name, GpuVendor::Nvidia, Some(cc))]));
+            assert!(!old.supported, "{name} sm_{cc} is structurally impossible for CUDA 13");
+            assert_eq!(old.warning, None);
+            if windows {
+                assert_eq!(old.reason, Some("unsupported_gpu"));
+            } else {
+                assert_eq!(old.reason, Some("unsupported_os"));
+            }
         }
         let mixed = hw(vec![gpu("RTX 3090", GpuVendor::Nvidia, Some("8.6")), gpu("RTX 4080", GpuVendor::Nvidia, Some("8.9"))]);
-        assert!(!support(&mixed).supported, "the hybrid engine runs on GPU0, so a supported GPU1 does not count");
+        let mixed_st = support(&mixed);
+        assert_eq!(mixed_st.supported, windows, "the hybrid engine runs on GPU0, so GPU1 does not decide");
+        if windows {
+            assert_eq!(mixed_st.warning, Some("untested_gpu"), "GPU0 is the untested Ampere card");
+        }
+        let mixed_old = hw(vec![gpu("GTX 1080", GpuVendor::Nvidia, Some("6.1")), gpu("RTX 4080", GpuVendor::Nvidia, Some("8.9"))]);
+        assert!(!support(&mixed_old).supported, "a supported GPU1 does not rescue an impossible GPU0");
         let amd = hw(vec![gpu("AMD Radeon RX 7900 XTX", GpuVendor::Amd, None)]);
         assert!(!support(&amd).supported);
         let none = hw(vec![]);
         assert!(!support(&none).supported);
+    }
+
+    #[test]
+    fn a_missing_compute_capability_uses_the_name_only_to_refuse_cards_older_than_turing() {
+        let windows = cfg!(all(windows, target_arch = "x86_64"));
+        let old = support(&hw(vec![gpu("NVIDIA GeForce GTX 1080", GpuVendor::Nvidia, None)]));
+        assert!(!old.supported);
+        if windows {
+            assert_eq!(old.reason, Some("unsupported_gpu"));
+        }
+        for name in ["NVIDIA GeForce RTX 4090", "NVIDIA GeForce RTX 3080", "NVIDIA GeForce RTX 2080"] {
+            let st = support(&hw(vec![gpu(name, GpuVendor::Nvidia, None)]));
+            assert_eq!(st.supported, windows, "{name}");
+            if windows {
+                assert_eq!(st.warning, Some("untested_gpu"), "{name} has no compute capability to confirm the tested card");
+            }
+        }
     }
 
     #[test]
@@ -804,7 +873,7 @@ mod tests {
             return;
         }
         let st = support(&hw(vec![gpu("RTX 4080", GpuVendor::Nvidia, Some("8.9"))]));
-        assert_eq!(st, Support { supported: false, reason: Some("unsupported_os") });
+        assert_eq!(st, Support { supported: false, reason: Some("unsupported_os"), warning: None });
     }
 
     #[test]
@@ -821,7 +890,7 @@ mod tests {
             assert_eq!(st.reason, Some("unsupported_os"));
             assert_eq!(st.download_bytes, 0);
         }
-        assert_eq!(st.pinned_version, "0.1.0");
+        assert_eq!(st.pinned_version, "0.1.1");
         assert_eq!(st.asset.sha256, ASSET_SHA256);
         assert_eq!(st.component_dir, lib.root().join("components").join(COMPONENT_ID));
         assert_eq!(st.dir, st.component_dir.join(VERSION).join(WINDOWS_X64_PLATFORM));
@@ -832,13 +901,31 @@ mod tests {
     fn unsupported_hardware_shows_one_short_reason_and_no_download_size() {
         let t = tempfile::tempdir().unwrap();
         let lib = Library::new(t.path().join("lib"));
-        let st = status(&lib, &hw(vec![gpu("RTX 3090", GpuVendor::Nvidia, Some("8.6"))]));
+        let st = status(&lib, &hw(vec![gpu("GTX 1080", GpuVendor::Nvidia, Some("6.1"))]));
         assert!(!st.supported);
         assert_eq!(st.state, "unsupported");
         if cfg!(all(windows, target_arch = "x86_64")) {
             assert_eq!(st.reason, Some("unsupported_gpu"));
         }
+        assert_eq!(st.warning, None);
         assert_eq!(st.download_bytes, 0);
+    }
+
+    #[test]
+    fn untested_turing_and_newer_cards_still_offer_the_download_with_one_short_warning() {
+        if !cfg!(all(windows, target_arch = "x86_64")) {
+            return;
+        }
+        for (name, cc) in [("RTX 2080", "7.5"), ("RTX 3090", "8.6"), ("RTX 5070 Ti", "12.0")] {
+            let t = tempfile::tempdir().unwrap();
+            let lib = Library::new(t.path().join("lib"));
+            let st = status(&lib, &hw(vec![gpu(name, GpuVendor::Nvidia, Some(cc))]));
+            assert!(st.supported, "{name} sm_{cc}");
+            assert_eq!(st.state, "not_installed", "{name} sm_{cc}");
+            assert_eq!(st.reason, None);
+            assert_eq!(st.warning, Some("untested_gpu"));
+            assert_eq!(st.download_bytes, ASSET_SIZE);
+        }
     }
 
     #[test]

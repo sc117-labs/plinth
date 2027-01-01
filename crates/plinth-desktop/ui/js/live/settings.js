@@ -128,16 +128,18 @@ export function statusHtml(status, dl, compDl) {
   const supported = comp.supported !== false;
   const reasonKey = comp.reason === 'unsupported_os' ? 'live.engine_unsupported_os' : comp.reason === 'unsupported_gpu' ? 'live.engine_unsupported_gpu' : 'live.engine_unsupported';
   const engineReason = supported ? '' : `<p class="live-row-line" role="status" data-reason="${esc(comp.reason || '')}">${ico('warning', true)}<span>${esc(t(reasonKey))}</span></p>`;
+  const warningKey = comp.warning === 'untested_gpu' ? 'live.engine_untested_gpu' : '';
+  const engineWarning = supported && warningKey ? `<p class="live-row-line" role="status" data-warning="${esc(comp.warning)}">${ico('warning', true)}<span>${esc(t(warningKey))}</span></p>` : '';
   const engineSize = Number(comp.download_bytes) > 0 ? bytesText(comp.download_bytes) : '';
   const engineAction = compDl?.state === 'error' ? t('live.engine_dl_retry') : engineSize ? t('live.engine_download_size', { size: engineSize }) : t('live.engine_download');
   const engineRow = comp.installed
-    ? `<li class="live-status-row" data-row="engine"><div class="live-row-head">${ico('engine-llama', true)}<span class="t-item">${esc(t('live.row_engine'))}</span>${chip('ok', t('live.row_ready'))}</div></li>`
+    ? `<li class="live-status-row" data-row="engine"><div class="live-row-head">${ico('engine-llama', true)}<span class="t-item">${esc(t('live.row_engine'))}</span>${chip('ok', t('live.row_ready'))}</div>${engineWarning}</li>`
     : `<li class="live-status-row" data-row="engine">
         <div class="live-row-head">${ico('engine-llama', true)}<span class="t-item">${esc(t('live.row_engine'))}</span>${chip('warn', t('live.row_missing'))}${infoButton([
           { icon: 'download', text: t('live.engine_info_soon') },
           { icon: 'folder', text: t('live.engine_info_folder') },
         ])}</div>
-        ${engineReason}${supported ? `${engineDownloadHtml(compDl)}${compRunning ? '' : `<div class="live-row-actions">
+        ${engineReason}${engineWarning}${supported ? `${engineDownloadHtml(compDl)}${compRunning ? '' : `<div class="live-row-actions">
           <button type="button" class="btn btn-primary sm" data-action="live-component-download">${ico('download', true)}<span>${esc(engineAction)}</span></button>
           <button type="button" class="btn btn-outline sm" data-action="live-pick-engine">${ico('folder', true)}<span>${esc(t('live.choose_folder'))}</span></button>
         </div>`}` : ''}

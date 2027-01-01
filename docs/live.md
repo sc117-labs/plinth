@@ -9,9 +9,15 @@ no cloud service or API key. Chat composer dictation uses the same shared local 
 - **Windows x64** for the managed engine download; Linux x64 builds can still be developed against
   a local engine folder (`PLINTH_LIVE_ENGINE_DIR`) and model (`PLINTH_LIVE_MODEL_DIR`). There is no
   macOS build.
-- **One NVIDIA RTX 40 or 50 series GPU (GPU0)** for the managed engine (CUDA sm_89 / sm_120). The
-  hybrid stack binds CUDA to GPU0 only (`CUDA_VISIBLE_DEVICES=0`) and reads its free memory with
-  `nvidia-smi`; the pure llama.cpp path still picks one card only.
+- **One NVIDIA Turing or newer GPU (GPU0)** for the managed engine: the bundle carries kernels for
+  sm_75 (RTX 20 / GTX 16), sm_80/sm_86 (Ampere, RTX 30 / A-series), sm_89 (Ada, RTX 40) and sm_120
+  (Blackwell, RTX 50). It was built and regression-tested here only on sm_89 (RTX 40); every other
+  listed card downloads and starts with one short "Not tested on this card" warning. Pascal and older
+  (including Volta sm_70) are refused because CUDA 13 dropped offline compilation for them; supporting
+  them would need a separate CUDA 12.x build. Other CUDA 13 targets not in this bundle (Hopper sm_90,
+  Blackwell sm_100/110) would need their architectures added. The hybrid stack binds CUDA to GPU0 only
+  (`CUDA_VISIBLE_DEVICES=0`) and reads its free memory with `nvidia-smi`; the pure llama.cpp path still
+  picks one card only.
 - **Video memory and RAM**: the FIT tier benchmarks start at **8 GB VRAM** (Q3_K_M, Q4_K_S) and
   recommend **16 GB** (Q4_K_S). An 8 GB card runs the low tiers (Q3_K_M, Q4_K_S) with about **16 GB
   of free system RAM**, so a 16 GB machine is not enough; **32 GB installed** is recommended for
@@ -22,18 +28,20 @@ no cloud service or API key. Chat composer dictation uses the same shared local 
 
 ## Engine and model download
 
-The Live page downloads the engine release `v0.1.0` of `sc117-labs/plinth-live-engine` into
-`<library>/components/live-engine/0.1.0/windows-x64/` and the model from
+The Live page downloads the engine release `v0.1.1` of `sc117-labs/plinth-live-engine` into
+`<library>/components/live-engine/0.1.1/windows-x64/` and the model from
 `SC117/MiniCPM-o-5_5-FIT-GGUF` at the pinned commit `f0e75ebe7854ab8b4bb1455212127e2c04110512`.
 The engine asset is pinned by exact URL, size and SHA-256
-(`4089ee18cfc71053ffa7f5aa37e75d339a68976ed9f0be9aef34637d6f09a363`); every model file is checked
+(`02f44374888689236f72e1cf7d3ca378d63872cb4ecdc8b3d3c49718874fa798`); every model file is checked
 against the SHA-256 published at that pinned commit (no unverified download). Both downloads use
 the existing mirror settings (GitHub mirrors for the engine; Hugging Face / hf-mirror / ModelScope
 endpoints and source order for the model), show progress, support cancel while keeping the partial
 download for a later resume, and check free disk space (with the downloader reserve) before
 starting. The model tier is chosen from GPU VRAM when the person has not picked one (small cards:
 `Q3_K_M`, 16 GB: `Q4_K_S`, 24 GB+: `Q5_K_M`). Unsupported OS/hardware (anything other than Windows
-x64 or an NVIDIA RTX 40/50 series card) shows one short reason instead of a download.
+x64, a non-NVIDIA GPU, or an NVIDIA card older than Turing) shows one short reason instead of a
+  download; supported cards other than the tested sm_89 show one short "Not tested on this card"
+  warning and can still download and start.
 
 During development a local build/model can still be used in either of two ways (the dev folder wins
 over the managed component/model):

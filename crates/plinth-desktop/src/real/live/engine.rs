@@ -394,7 +394,7 @@ pub fn resolve_server_exe(dir: &Path) -> Option<PathBuf> {
     resolve_layout(dir).server_exe
 }
 
-/// The engine component status in the shape Pi uses, now with the pinned v0.1.0 release asset
+/// The engine component status in the shape Pi uses, now with the pinned v0.1.1 release asset
 /// and one short reason when the PC's hardware or OS cannot run it. A dev folder chosen in the
 /// settings or PLINTH_LIVE_ENGINE_DIR still wins over the managed component.
 pub fn component_status(app: &App) -> Value {
@@ -441,6 +441,7 @@ pub fn component_status(app: &App) -> Value {
         "installed": installed,
         "supported": support.supported,
         "reason": support.reason,
+        "warning": support.warning,
         "state": state,
         "kind": kind,
         "hybrid": layout.poly_exe.is_some() || (kind == "hybrid" && installed),

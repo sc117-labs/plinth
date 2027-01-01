@@ -769,6 +769,8 @@ test('Live page fixes: simple settings, one-click model download, stages, histor
   assert.match(settings, /data-action="live-component-cancel"/);
   assert.match(settings, /live\.engine_unsupported_gpu/);
   assert.match(settings, /live\.engine_unsupported_os/);
+  assert.match(settings, /live\.engine_untested_gpu/);
+  assert.match(settings, /data-warning=/);
   assert.match(call, /export async function downloadComponent/);
   assert.match(call, /api\.liveComponentInstall\(\)/);
   assert.match(call, /payload\.kind === 'live_engine'/);

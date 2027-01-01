@@ -1471,17 +1471,33 @@ fn component_status_reports_the_pinned_release_and_hides_unsupported_hardware() 
     if cfg!(all(windows, target_arch = "x86_64")) {
         assert_eq!(st["supported"], true);
         assert_eq!(st["reason"], Value::Null);
+        assert_eq!(st["warning"], Value::Null, "sm_89 is the tested card");
         assert_eq!(st["state"], "not_installed");
         assert_eq!(st["installed"], false);
         assert_eq!(st["kind"], "hybrid");
-        assert_eq!(st["download_bytes"], 649_420_099u64);
-        assert_eq!(st["asset"]["sha256"], "4089ee18cfc71053ffa7f5aa37e75d339a68976ed9f0be9aef34637d6f09a363");
-        assert_eq!(st["asset"]["name"], "plinth-live-engine-windows-x64-cuda13.4-sm89-sm120.zip");
-        assert!(st["asset"]["url"].as_str().unwrap().contains("/releases/download/v0.1.0/"));
+        assert_eq!(st["download_bytes"], 784_559_643u64);
+        assert_eq!(st["asset"]["sha256"], "02f44374888689236f72e1cf7d3ca378d63872cb4ecdc8b3d3c49718874fa798");
+        assert_eq!(st["asset"]["name"], "plinth-live-engine-windows-x64-cuda13.4-sm75-sm80-sm86-sm89-sm120.zip");
+        assert!(st["asset"]["url"].as_str().unwrap().contains("/releases/download/v0.1.1/"));
     }
+    // Ampere/RTX 30 is covered by the bundle but was not tested here: it downloads with one short warning.
+    let untested = Arc::new(App::for_test(&d.path().join("profile-untested")));
+    let mut untested_gpu = super::gpu("RTX 3090", 20_000, "GPU-untested");
+    untested_gpu.compute_capability = Some("8.6".into());
+    *untested.hw.lock().unwrap() = Some(Arc::new(super::hw(vec![untested_gpu])));
+    untested.settings.lock().unwrap().active_library = Some(d.path().join("library-untested"));
+    let st = component_status(&untested);
+    assert_eq!(st["supported"], cfg!(all(windows, target_arch = "x86_64")));
+    if cfg!(all(windows, target_arch = "x86_64")) {
+        assert_eq!(st["warning"], "untested_gpu");
+        assert_eq!(st["state"], "not_installed");
+        assert_eq!(st["download_bytes"], 784_559_643u64);
+        assert_eq!(st["kind"], "hybrid");
+    }
+    // Pascal is structurally impossible for this CUDA 13 bundle: refused with the short reason and no size.
     let old = Arc::new(App::for_test(&d.path().join("profile-old")));
-    let mut old_gpu = super::gpu("RTX 3090", 20_000, "GPU-old");
-    old_gpu.compute_capability = Some("8.6".into());
+    let mut old_gpu = super::gpu("GTX 1080", 8_000, "GPU-old");
+    old_gpu.compute_capability = Some("6.1".into());
     *old.hw.lock().unwrap() = Some(Arc::new(super::hw(vec![old_gpu])));
     old.settings.lock().unwrap().active_library = Some(d.path().join("library-old"));
     let st = component_status(&old);

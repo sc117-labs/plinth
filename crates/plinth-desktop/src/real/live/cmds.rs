@@ -293,7 +293,7 @@ impl Drop for EngineDoneOnDrop {
     }
 }
 
-/// Downloads and installs the pinned Plinth Live engine release (`v0.1.0`) into the active library's component folder.
+/// Downloads and installs the pinned Plinth Live engine release (`v0.1.1`) into the active library's component folder.
 /// Returns `{status:"started", task_id, bytes_total}`; progress arrives on `task://progress` with `kind: "live_engine"`,
 /// and `download_cancel` with the task id cancels while keeping the partial archive for the next click to resume.
 #[tauri::command]

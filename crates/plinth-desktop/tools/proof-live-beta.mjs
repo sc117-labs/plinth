@@ -326,7 +326,7 @@ for (const { lang, theme } of L) {
         title: document.querySelector('.live-title')?.innerText || '',
       }));
       assert.ok(facts.badge, 'Live rail entry has a beta badge');
-      assert.ok(/Windows x64.*NVIDIA RTX 40\/50.*(VRAM|显存).*(RAM|内存)/.test(facts.req), 'requirements line names OS, GPU, VRAM and RAM');
+      assert.ok(/Windows x64.*NVIDIA Turing.*(VRAM|显存).*(RAM|内存)/.test(facts.req), 'requirements line names OS, GPU, VRAM and RAM');
       console.log('idle facts', lang, JSON.stringify(facts));
     }
     await shot(u, `01-idle-${sizeName}-${lang}-${theme}`);
