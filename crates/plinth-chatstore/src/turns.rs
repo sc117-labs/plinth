@@ -85,8 +85,22 @@ impl ChatStore {
         }
         self.lock().write(|tx, _| {
             let (conversation, _) = generating(tx, reply)?;
-            let current = live_conversation(tx, conversation)?;
-            let parent = current.current_leaf.ok_or(Error::Invalid("the conversation has no current message"))?;
+            // Anchor to the generating reply and its existing steering messages, not to whatever
+            // branch the user happens to be viewing in another chat pane.
+            let mut parent = reply;
+            loop {
+                let next: Option<MessageId> = tx
+                    .query_row(
+                        "SELECT id FROM messages WHERE conversation_id = ?1 AND parent_id = ?2 AND role = 'user' AND deletion_id IS NULL ORDER BY id DESC LIMIT 1",
+                        params![conversation, parent],
+                        |r| Ok(MessageId(r.get(0)?)),
+                    )
+                    .optional()?;
+                match next {
+                    Some(id) => parent = id,
+                    None => break,
+                }
+            }
             tx.execute(
                 "INSERT INTO messages (conversation_id, parent_id, role, status, content, created_at, updated_at)
                  VALUES (?1, ?2, 'user', 'done', ?3, ?4, ?4)",

@@ -1467,12 +1467,13 @@ async function sendTaskLine(id) {
   if (btn) btn.disabled = true;
   try {
     await session.addTaskLine(id, text);
-    call.taskLineDrafts.delete(id);
-    // The backend status event redraws the card while the await is in flight; clear the current
-    // replacement input (not the detached pre-await node) and refresh from the deleted draft.
+    const latest = call.taskLineDrafts.get(key);
+    if (latest === undefined || latest === text) call.taskLineDrafts.delete(id);
+    // The backend status event redraws the card while the await is in flight; update the current
+    // replacement input with any newer draft the user typed meanwhile (empty only when none is kept).
     const current = field();
     if (current) {
-      current.value = '';
+      current.value = call.taskLineDrafts.get(key) ?? '';
       current.focus({ preventScroll: true });
     }
     if (view && el()) refresh(el());

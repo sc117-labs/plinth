@@ -1286,7 +1286,33 @@ impl Hub {
         self.announce(&run, format!("任务已经发给 {}，它开始处理了。你可以继续陪用户聊天，有进展会再告诉你。", run.agent.name));
         let mut prompt_text = req.task.clone();
         loop {
-            let res = conn.client.request("session/prompt", json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": prompt_text }] }), None).await;
+            enum PromptDispatch {
+                Wait(u64, tokio::sync::oneshot::Receiver<Result<Value, RpcError>>),
+                Failed(RpcError),
+                Stopped,
+            }
+            // Check Stop and enqueue the prompt under the same run lock cancel_run_with takes before
+            // sending session/cancel: either the prompt is queued before cancel, or Stop wins and no
+            // prompt is sent at all.
+            let dispatch = {
+                let g = run.inner.lock().unwrap_or_else(|p| p.into_inner());
+                if g.stop_requested || g.call_ended || is_terminal(g.state) {
+                    PromptDispatch::Stopped
+                } else {
+                    match conn.client.start_request("session/prompt", json!({ "sessionId": sid, "prompt": [{ "type": "text", "text": prompt_text }] })) {
+                        Ok((id, rx)) => PromptDispatch::Wait(id, rx),
+                        Err(e) => PromptDispatch::Failed(e),
+                    }
+                }
+            };
+            let res = match dispatch {
+                PromptDispatch::Wait(id, rx) => conn.client.wait_response(id, rx, None).await,
+                PromptDispatch::Failed(e) => Err(e),
+                PromptDispatch::Stopped => {
+                    self.finish(&run, "stopped", "已停止", None);
+                    return;
+                }
+            };
             let stop_requested = run.inner.lock().unwrap_or_else(|p| p.into_inner()).stop_requested;
             match res {
                 Ok(v) => {

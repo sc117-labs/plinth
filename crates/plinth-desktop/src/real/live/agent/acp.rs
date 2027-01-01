@@ -202,9 +202,10 @@ impl AcpClient {
         }
     }
 
-    /// Sends a request and waits for its answer. `timeout: None` waits for as long as the agent lives
-    /// (a prompt turn can take minutes).
-    pub async fn request(&self, method: &str, params: Value, timeout: Option<Duration>) -> Result<Value, RpcError> {
+    /// Enqueues a request synchronously (without waiting for the answer) and returns the waiter.
+    /// Used by the hub to send an ACP prompt under the same run lock Stop reads, so a cancelled run
+    /// can never emit a prompt after the cancel notification.
+    pub(crate) fn start_request(&self, method: &str, params: Value) -> Result<(u64, oneshot::Receiver<Result<Value, RpcError>>), RpcError> {
         if self.is_closed() {
             return Err(RpcError::Closed);
         }
@@ -216,6 +217,11 @@ impl AcpClient {
             self.pending.lock().unwrap_or_else(|p| p.into_inner()).remove(&id);
             return Err(RpcError::Closed);
         }
+        Ok((id, rx))
+    }
+
+    /// Waits for a request previously started with [`AcpClient::start_request`].
+    pub(crate) async fn wait_response(&self, id: u64, rx: oneshot::Receiver<Result<Value, RpcError>>, timeout: Option<Duration>) -> Result<Value, RpcError> {
         let waited = match timeout {
             Some(t) => match tokio::time::timeout(t, rx).await {
                 Ok(r) => r,
@@ -227,6 +233,13 @@ impl AcpClient {
             None => rx.await,
         };
         waited.unwrap_or(Err(RpcError::Closed))
+    }
+
+    /// Sends a request and waits for its answer. `timeout: None` waits for as long as the agent lives
+    /// (a prompt turn can take minutes).
+    pub async fn request(&self, method: &str, params: Value, timeout: Option<Duration>) -> Result<Value, RpcError> {
+        let (id, rx) = self.start_request(method, params)?;
+        self.wait_response(id, rx, timeout).await
     }
 
     pub fn notify(&self, method: &str, params: Value) {
