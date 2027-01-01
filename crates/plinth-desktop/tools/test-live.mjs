@@ -1585,6 +1585,8 @@ test('task activity: elapsed, steps, add-a-line by typing or voice, and the hang
   assert.match(readFileSync(path.join(desktop, 'src/real/live/mod.rs'), 'utf8'), /pub async fn stop_task/);
   assert.match(readFileSync(path.join(desktop, 'src/real/live/agent/cmds.rs'), 'utf8'), /req: Option<Value>/);
   assert.match(hub, /pub async fn stop_run/);
+  assert.match(hub, /r\.tool == super::tool::WORK_TOOL && g\.pi\.is_none\(\) && !g\.stop_requested && !g\.call_ended/);
+  assert.match(websearch, /"status": "cancelled",\s*"reason": "stopped"/);
   assert.match(websearch, /pub fn cancel_task/);
   assert.match(websearch, /pub fn cancel_running\(app: &Arc<App>, _handle: Option<&AppHandle>, include_kept: bool\)/);
   assert.match(websearch, /if !include_kept && t\.keep\.load/);

@@ -518,6 +518,21 @@ pub(super) async fn handle_tool_call(
             Outcome::Cancelled => {
                 record_cancelled(app, conversation_id, &query, &host).await;
                 finish_task(app, handle, call_id, "cancelled");
+                if alive {
+                    let result = json!({
+                        "status": "cancelled",
+                        "reason": "stopped",
+                        "message": "这次联网搜索已被停止，没有搜到结果。请简短告诉用户已经停下，不要编造搜索结果。",
+                    });
+                    tools::send_result_to_session(app, Some(target), call_id, result).await;
+                    tools::emit_live(handle, json!({
+                        "type": "live.tool.result",
+                        "tool_call_id": call_id,
+                        "name": TOOL_NAME,
+                        "ok": false,
+                        "summary": cancelled_record(&query, &host),
+                    }));
+                }
             }
         }
         return;
@@ -639,7 +654,15 @@ pub(super) async fn run_confirmed(
         Outcome::Cancelled => {
             record_cancelled(&app, conversation_id.as_deref(), &query, &host).await;
             finish_task(&app, &handle, &call_id, "cancelled");
-            tools::emit_live(&handle, json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": TOOL_NAME, "ok": false, "summary": cancelled_record(&query, &host) }));
+            if alive {
+                let result = json!({
+                    "status": "cancelled",
+                    "reason": "stopped",
+                    "message": "这次联网搜索已被停止，没有搜到结果。请简短告诉用户已经停下，不要编造搜索结果。",
+                });
+                tools::send_result_to_session(&app, Some(&target), &call_id, result).await;
+                tools::emit_live(&handle, json!({ "type": "live.tool.result", "tool_call_id": call_id, "name": TOOL_NAME, "ok": false, "summary": cancelled_record(&query, &host) }));
+            }
         }
     }
 }

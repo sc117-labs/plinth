@@ -548,7 +548,11 @@ impl Hub {
             st.runs.iter().filter(|r| r.active()).cloned().collect()
         };
         runs.iter().any(|r| {
-            r.inner.lock().unwrap_or_else(|p| p.into_inner()).pi.as_ref().is_some_and(|p| p.live_model)
+            let g = r.inner.lock().unwrap_or_else(|p| p.into_inner());
+            g.pi.as_ref().is_some_and(|p| p.live_model)
+                // A work_task run that is still starting Pi has no PiRef yet; while it is not being
+                // stopped/cancelled it is choosing/preparing on the Live engine and must retain it.
+                || (r.tool == super::tool::WORK_TOOL && g.pi.is_none() && !g.stop_requested && !g.call_ended)
         })
     }
 

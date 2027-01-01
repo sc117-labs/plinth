@@ -1983,7 +1983,7 @@ async fn call_end_keep_lets_a_web_search_finish_and_default_stop_cancels_it() {
 async fn stopping_one_web_task_card_leaves_another_search_running() {
     let (base, mock, server) = serve_mock_search().await;
     mock.delay_ms.store(2500, Ordering::SeqCst);
-    let (app, handle, events, _rx) = live_search_test_app("conv-web-stop-one").await;
+    let (app, handle, events, mut rx) = live_search_test_app("conv-web-stop-one").await;
     search_setup(&app, &base, "BSA-live-stop-one-secret-0123456789");
     super::super::agent::set_access(&app, "full").unwrap();
     let mut searches = Vec::new();
@@ -2003,6 +2003,13 @@ async fn stopping_one_web_task_card_leaves_another_search_running() {
         evs.iter().any(|e| e["type"] == "live.web.status" && e["id"] == "call-web-a" && e["state"] == "cancelled")
     }).await;
     assert!(cancelled.iter().any(|e| e["type"] == "live.web.status" && e["id"] == "call-web-a" && e["state"] == "cancelled"));
+    assert!(cancelled.iter().any(|e| e["type"] == "live.tool.result" && e["tool_call_id"] == "call-web-a" && e["ok"] == false && e["summary"]["status"] == "cancelled"), "stopping a live full-access search emits the matching tool-result event: {cancelled:?}");
+    let stopped_result = loop {
+        let v = next_ws(&mut rx, "stopped full-access search result").await;
+        if v["type"] == "input.tool_result" && v["tool_call_id"] == "call-web-a" { break v; }
+    };
+    let stopped_content: Value = serde_json::from_str(stopped_result["content"].as_str().unwrap()).unwrap();
+    assert_eq!(stopped_content["status"], "cancelled", "the live model is told its search was stopped: {stopped_content}");
     assert!(!cancelled.iter().any(|e| e["type"] == "live.web.status" && e["id"] == "call-web-b" && matches!(e["state"].as_str(), Some("cancelled" | "done"))), "the other search keeps running: {cancelled:?}");
     assert!(crate::real::live::stop_task(&app, Some(&handle), Some("call-web-b")).await, "the second card stops its own search");
     wait_events_until(&events, Duration::from_secs(2), |evs| {

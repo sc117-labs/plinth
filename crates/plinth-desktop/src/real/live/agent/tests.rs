@@ -2743,3 +2743,23 @@ async fn stopping_one_task_by_id_does_not_cancel_another_id() {
     pi.done("stopped", Value::Null);
     assert_eq!(finished(&f).await["state"], "stopped");
 }
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_starting_pi_work_task_retains_the_engine_when_kept_at_hang_up() {
+    let (app, handle, _events, _rx, pi, _d) = work_test_app("conv-keep-starting").await;
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *pi.start_gate.lock().unwrap() = Some(gate.clone());
+    let (ok, res) = super::tool::run_tool(&app, "work_task", Some(&json!({ "task": "start slowly" }))).await;
+    assert!(ok && res["status"] == "started", "{res}");
+    wait_until("pi start called", || !pi.started.lock().unwrap().is_empty()).await;
+    assert!(app.live.agent.has_live_model_run(), "a starting, not-stopped Pi work task counts as needing the Live engine");
+    crate::real::live::stop_with_choice(&app, &handle, true).await;
+    assert!(app.live.agent.has_live_model_run(), "Let it finish keeps the engine while the Pi task is still starting");
+    gate.notify_one();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(app.live.agent.has_live_model_run(), "the running live-model Pi task keeps the engine held");
+    pi.done("done", Value::Null);
+    wait_until("work run done", || app.live.agent.current_run().is_some_and(|r| !r.active())).await;
+    assert!(!app.live.agent.has_live_model_run(), "the engine is released once the kept Pi task ends");
+}
