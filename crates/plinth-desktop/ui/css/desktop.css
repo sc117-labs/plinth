@@ -1005,6 +1005,11 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
   .studio-grid .slab .emblem.bump .e1, .slab-status .dot { animation: none; }
 }
 
+/* ---------- browser extension access card (#651) ---------- */
+.ext-error { color: var(--color-ink); }
+.ext-error:empty { display: none; }
+.ext-offline { display: inline-flex; align-items: center; gap: var(--space-8); }
+
 /* ---------- long explanations behind "Details" ---------- */
 .fold-more > summary { width: fit-content; cursor: pointer; }
 .fold-more > summary ~ * { display: block; margin-top: var(--space-4); }

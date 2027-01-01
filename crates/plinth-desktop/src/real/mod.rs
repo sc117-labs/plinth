@@ -485,15 +485,13 @@ pub fn run() {
                 // Wire the pinned Pi executable from the active library before any chat turn can ask for it.
                 pi::refresh_pi_executable_for_library(&st, &root).await;
                 mtp::recover_at_start(&st, &h, root).await;
-                let slot = state::start_gateway(&st, &h).await;
-                match &slot {
-                    Slot::Failed => {
-                        let msg = st.gateway_error.lock().unwrap().clone().map(|c| c.english()).unwrap_or_default();
-                        st.log(&h, "error", "gateway", msg);
-                    }
-                    _ => st.log(&h, "info", "gateway", format!("The unified API is open: http://{}/v1", st.gateway_addr.lock().unwrap())),
+                let started = state::start_gateway(&st, &h).await;
+                if !started {
+                    let msg = st.gateway_error.lock().unwrap().clone().map(|c| c.english()).unwrap_or_default();
+                    st.log(&h, "error", "gateway", msg);
+                } else {
+                    st.log(&h, "info", "gateway", format!("The unified API is open: http://{}/v1", st.gateway_addr.lock().unwrap()));
                 }
-                *st.slot.lock().await = slot;
                 // The page may have asked for the gateway status while the async start was still running (it then saw
                 // "not listening yet"). Publish the settled state — the real port or the coded failure — once, so no
                 // screen keeps a made-up address or an "online" pill from before the listener existed.

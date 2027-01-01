@@ -220,6 +220,7 @@ pub async fn set(app: &Arc<App>, patch: Value) -> Result<Value, String> {
     // final approval check and the stop of the healthy current backend. Order: settings_gate -> library_switch.
     let _library_gate = if map.contains_key("library_root") { Some(app.library_switch.lock().await) } else { None };
     let mut s = app.settings();
+    let before = s.clone();
     let mut ui_patch = Map::new();
     let mut net_changed = false;
     let mut library_changed = false;
@@ -315,9 +316,26 @@ pub async fn set(app: &Arc<App>, patch: Value) -> Result<Value, String> {
                 let on = v.as_bool().ok_or_else(|| err(Code::SettingsBadFormat, &[]))?;
                 ui_patch.insert(k, json!(on));
             }
-            // The unified API for outside clients: "an unasked request gets no thinking" (off by default).
+            // The unified API for outside clients: "an unasked request gets no thinking" (off by default)
+            // and the one exact browser-extension origin (absent/null/empty clears it). Merge
+            // so a patch for one api field does not wipe the other.
             "api" => {
-                s.api = serde_json::from_value(v).map_err(|_| err(Code::SettingsBadFormat, &[]))?;
+                let Value::Object(m) = &v else { return Err(err(Code::SettingsBadFormat, &[])); };
+                let mut api = s.api.clone();
+                if let Some(t) = m.get("thinking_off_by_default") {
+                    api.thinking_off_by_default = t.as_bool().ok_or_else(|| err(Code::SettingsBadFormat, &[]))?;
+                }
+                if let Some(o) = m.get("extension_origin") {
+                    api.extension_origin = match o {
+                        Value::Null => None,
+                        Value::String(text) => {
+                            let text = text.trim();
+                            (!text.is_empty()).then(|| text.to_string())
+                        }
+                        _ => return Err(err(Code::SettingsBadFormat, &[])),
+                    };
+                }
+                s.api = api;
             }
             // How much of the line the downloader uses. Empty fields keep the defaults (2 files, 4 range requests).
             "downloads" => {
@@ -436,6 +454,7 @@ pub async fn set(app: &Arc<App>, patch: Value) -> Result<Value, String> {
     // under the same lock, and only a runtime save that succeeds publishes either side. A patch can carry
     // both sides (`/admin` sends the library and the update mode in one POST), so an unwritable desktop
     // file must leave `settings.json` and memory exactly as they were.
+    let extension_changed = s.api.extension_origin != before.api.extension_origin;
     let committed: Result<(), String> = {
         let ui_commit = if ui_patch.is_empty() {
             None
@@ -473,6 +492,10 @@ pub async fn set(app: &Arc<App>, patch: Value) -> Result<Value, String> {
         Ok(())
     };
     committed?;
+    if extension_changed {
+        let after = app.settings();
+        super::remote::apply_extension_security(app, &before, &after).await?;
+    }
     drop(_library_gate);
     if library_changed {
         let root = app.library_root().await;
@@ -549,6 +572,32 @@ mod tests {
         let edited = set(&app, json!({ "endpoints": ["https://example.org"] })).await.unwrap();
         assert_eq!(edited["smart_source"], false);
         assert_eq!(edited["network_source"], "manual");
+    }
+
+    #[tokio::test]
+    async fn api_extension_origin_patches_merge_with_thinking_and_clear_to_none() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let d = tempfile::tempdir().unwrap();
+        let app = Arc::new(App::for_test(d.path()));
+        app.settings.lock().unwrap().active_library = Some(d.path().join("lib"));
+        const ORIGIN: &str = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
+
+        let saved = set(&app, json!({ "api": { "extension_origin": ORIGIN } })).await.unwrap();
+        assert_eq!(saved["api"]["extension_origin"], ORIGIN);
+        // A later patch for the other api field must not wipe the extension origin.
+        let saved = set(&app, json!({ "api": { "thinking_off_by_default": true } })).await.unwrap();
+        assert_eq!(saved["api"]["extension_origin"], ORIGIN);
+        assert_eq!(saved["api"]["thinking_off_by_default"], true);
+        assert_eq!(app.store.load().unwrap().api.extension_origin.as_deref(), Some(ORIGIN));
+
+        // Clearing with null removes it from the answer and the store (default deny again).
+        let saved = set(&app, json!({ "api": { "extension_origin": null } })).await.unwrap();
+        assert!(saved["api"].get("extension_origin").is_none());
+        assert_eq!(app.store.load().unwrap().api.extension_origin, None);
+
+        // An invalid origin is refused and leaves the stored selection unset.
+        assert!(set(&app, json!({ "api": { "extension_origin": "chrome-extension://bad" } })).await.is_err());
+        assert_eq!(app.settings().api.extension_origin, None);
     }
 
     /// Issue #211: `set` stores `api` and answers with `get`, so `get` must return it. Without it the "no thinking by default"

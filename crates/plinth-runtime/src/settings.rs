@@ -328,6 +328,23 @@ fn configured_api_thinking_off_in(settings_file: &Path) -> bool {
     saved_json(settings_file).and_then(|v| v.get("api")?.get("thinking_off_by_default")?.as_bool()).unwrap_or(false)
 }
 
+/// The one exact browser-extension origin allowed to call the local model list and chat inference,
+/// read from the plain `api.extension_origin` field of `settings.json` without opening a secret store.
+/// `None` when the field is absent, empty or not a canonical extension origin (default deny).
+pub fn configured_api_extension_origin() -> Option<String> {
+    data_dir().ok().and_then(|d| configured_api_extension_origin_in(&d.join("settings.json")))
+}
+
+/// The same plain-field read for an explicit settings file (CLI `--settings`).
+pub fn configured_api_extension_origin_in(settings_file: &Path) -> Option<String> {
+    let raw = saved_json(settings_file)?;
+    let origin = raw.get("api")?.get("extension_origin")?.as_str()?;
+    if origin.trim().is_empty() {
+        return None;
+    }
+    canonical_extension_origin(origin).ok()
+}
+
 /// `http://127.0.0.1:<configured gateway port>`: where the desktop app's gateway (or `plinth run`) listens by default.
 pub fn default_gateway_url() -> String {
     format!("http://127.0.0.1:{}", configured_gateway_port())
@@ -649,6 +666,11 @@ impl Settings {
         if self.gateway_port == 0 {
             return Err(Error::Settings("gateway_port must not be 0".into()));
         }
+        if let Some(origin) = self.api.extension_origin.take() {
+            let trimmed = origin.trim();
+            let next = if trimmed.is_empty() { None } else { Some(canonical_extension_origin(trimmed)?) };
+            self.api.extension_origin = next;
+        }
         if let Some(wait) = self.gateway.auto_load_wait_secs {
             if !(1..=3600).contains(&wait) {
                 return Err(Error::Settings(format!(
@@ -903,6 +925,44 @@ pub struct ApiSettings {
     /// Anthropic's `thinking: {"type": "disabled"}` (see `plinth_engines::thinking`). On, every unasked request asks
     /// the engine for no reasoning; a request that asks for thinking still gets it.
     pub thinking_off_by_default: bool,
+    /// The one explicit browser-extension origin allowed to use `GET /v1/models` and
+    /// `POST /v1/chat/completions` on this PC (Chrome/Edge `chrome-extension://<32 a-p>` or Firefox
+    /// `moz-extension://<UUID>`). `None` (the default) denies every extension origin. One exact origin,
+    /// never a list or wildcard; it does not change Host or access-key rules.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extension_origin: Option<String>,
+}
+
+/// Checks and canonicalises the single browser-extension origin. Chrome/Edge (Chromium) use a
+/// `chrome-extension://` origin with a 32-character extension id of lower-case `a`..=`p`; Firefox
+/// uses `moz-extension://` with a canonical lower-case UUID (8-4-4-4-12 hex digits). Paths, ports,
+/// user info, query/fragment, upper case or any other scheme are refused.
+///
+/// Returns an error for empty input; callers that store an optional value treat empty/whitespace as
+/// "not set" before calling this.
+pub fn canonical_extension_origin(input: &str) -> Result<String> {
+    let s = input.trim();
+    let ok = if let Some(id) = s.strip_prefix("chrome-extension://") {
+        id.len() == 32 && id.bytes().all(|b| (b'a'..=b'p').contains(&b))
+    } else if let Some(id) = s.strip_prefix("moz-extension://") {
+        let b = id.as_bytes();
+        b.len() == 36
+            && b.iter().enumerate().all(|(i, c)| {
+                if matches!(i, 8 | 13 | 18 | 23) {
+                    *c == b'-'
+                } else {
+                    c.is_ascii_digit() || (b'a'..=b'f').contains(c)
+                }
+            })
+    } else {
+        false
+    };
+    if !ok || s.is_empty() {
+        return Err(Error::Settings(
+            "api.extension_origin must be one exact canonical browser extension origin: chrome-extension://<32 a-p characters> (Chrome/Edge) or moz-extension://<lowercase UUID> (Firefox)".into(),
+        ));
+    }
+    Ok(s.to_string())
 }
 
 /// Who may start an instance from a request, and how long one request waits for it
