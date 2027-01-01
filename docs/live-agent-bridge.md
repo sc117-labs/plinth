@@ -1,9 +1,12 @@
 # Plinth Live agent bridge
 
-The local voice model (MiniCPM-o 5.5) hands work to the user's own coding agents and stays the voice
-between the two: it relays what the user wants, tells the user what the agent does, and keeps them company
-while the agent works. The agent is a separate program the user already has; Plinth drives it over the
-[Agent Client Protocol](https://agentclientprotocol.com) v1 (JSON-RPC over stdio), one client for all agents.
+The local voice model (MiniCPM-o 5.5) does its own file, command and web search work with Pi tools on
+the Live engine's single model instance (`work_task`, `web_search`), and only hands work to the user's
+own external coding agents when the user explicitly names them (Claude Code, Codex or Kiro). It stays
+the voice between the two: it relays what the user wants, tells the user what the agent does, and keeps
+them company while the agent works. The external agent is a separate program the user already has;
+Plinth drives it over the [Agent Client Protocol](https://agentclientprotocol.com) v1 (JSON-RPC over
+stdio), one client for all agents.
 
 Code: `crates/plinth-desktop/src/real/live/agent/` (bridge), `crates/plinth-engines/src/acp_component.rs`
 (pinned adapter install).
@@ -96,9 +99,13 @@ Every pin is an exact URL, size and SHA-256 for the archive and for the launcher
 again before unpacking, and again (launcher hash) right before every launch. The version is part of the pin;
 nothing resolves "latest" and `npx` is never run.
 
-## Pi (the second backend)
+## Pi (the model's own tools)
 
-`pi` is Plinth's own Pi agent (the Chat page's Pi mode), driven through the same tools, cards, events and rules.
+`pi` is Plinth's own Pi agent (the Chat page's Pi mode), now used as the Live model's own hands rather
+than as an agent to hand work to. `work_task` starts Pi directly (no `agent_task` card) in the Live
+working folder with the Live access mode; `agent_task` only lists external agents. `match_agent`
+recognises `派` as Pi, and an `agent_task` request naming Pi or 派 routes to `work_task`. It is driven
+through the same tools, cards, events and rules.
 
 * **Model:** the Live engine's own loaded o5.5 through `POST /v1/chat/completions` on the port Live already uses (the engine build that serves it; probed once per engine process with a one-token request that carries a tool, so a build without the endpoint or without tool support is not used); otherwise the running local model (context at least 8192 and a template with tools); otherwise Pi is listed as not ready with the reason (`note_code`: `pi_not_installed`, `pi_no_model`, `pi_endpoint_missing`, `pi_context_small`, `pi_tools_unsupported`). Pi never runs as plain chat: on the Live engine its tools are never switched off, and a conversation without tools is refused.
 * **Route:** `chats::turn::route_pi` and `chat::open_live` add the Live engine as a loopback target for Pi turns only (the same-process check is the engine's pid and port; the request carries no Plinth capability and no proxy). Ordinary chat keeps `route` and never reaches the Live engine.

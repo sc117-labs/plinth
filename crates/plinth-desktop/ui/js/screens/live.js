@@ -38,6 +38,8 @@ function toolName(name) {
     case 'agent_status': return t('live.tool_name_agent_status');
     case 'agent_stop': return t('live.tool_name_agent_stop');
     case 'agent_permission': return t('live.tool_name_agent_permission');
+    case 'web_search': return t('live.tool_name_web_search');
+    case 'work_task': return t('live.tool_name_work_task');
     default: return name || '';
   }
 }
@@ -171,7 +173,6 @@ function drawShell(root, status) {
           ${dockButton('live-interrupt-btn', `data-action="live-interrupt" title="${ta('live.interrupt_tip')}"`, 'speak-stop', 'live.interrupt_short', 'live-interrupt-btn')}
           ${dockButton('live-stop-btn', 'data-action="live-stop"', 'close', 'live.end', 'live-stop-btn')}
         </div>
-        <p class="live-privacy">${esc(t('live.privacy_short'))}</p>
       </footer>
     </div>
     ${logSheet()}
@@ -408,6 +409,24 @@ function genericToolSummary(data) {
   return `<p class="live-tool-summary">${esc(text.length > 220 ? text.slice(0, 220) + '…' : text)}</p>`;
 }
 
+/** Search sources: a clickable title (opens in the system browser), the link and a short snippet. */
+function sourceListHtml(data) {
+  const list = Array.isArray(data?.sources) ? data.sources.filter((s) => s && typeof s === 'object') : [];
+  if (!list.length) return `<p class="t-meta">${esc(t('live.tool_list_empty'))}</p>`;
+  const rows = list.map((src, i) => {
+    const title = String(src.title || src.url || '').trim();
+    const url = String(src.url || '').trim();
+    const snippet = String(src.snippet || '').trim();
+    const safe = /^https?:\/\//i.test(url);
+    const titleHtml = safe
+      ? `<button type="button" class="live-source-link" data-action="live-open-url" data-url="${esc(url)}">${esc(title || url)}</button>`
+      : `<span class="live-source-title">${esc(title)}</span>`;
+    const shortSnippet = snippet.length > 240 ? snippet.slice(0, 240) + '…' : snippet;
+    return `<li><span class="live-source-num">${i + 1}.</span><div class="live-source-body">${titleHtml}${shortSnippet ? `<p class="t-meta live-source-snippet">${esc(shortSnippet)}</p>` : ''}${safe ? `<span class="t-meta live-source-url">${esc(url)}</span>` : ''}</div></li>`;
+  }).join('');
+  return `<ol class="live-source-list">${rows}</ol>`;
+}
+
 /** Readable summary plus the raw JSON behind its own framed expand button, for every tool result. */
 function toolResultHtml(name, value, key = '') {
   const parsed = parseToolResult(value);
@@ -415,7 +434,8 @@ function toolResultHtml(name, value, key = '') {
   const data = parsed.data;
   let summary;
   if (data && typeof data === 'object' && !Array.isArray(data)) {
-    if (Array.isArray(data.results)) summary = modelListHtml(data.results);
+    if (Array.isArray(data.sources)) summary = sourceListHtml(data);
+    else if (Array.isArray(data.results)) summary = modelListHtml(data.results);
     else if (Array.isArray(data.models)) summary = modelListHtml(data.models);
     else if (Array.isArray(data.engines)) summary = modelListHtml(data.engines.map((e) => ({ name: e?.say || e?.name || e?.id || '' })));
     else if (typeof data.summary === 'string' && data.summary.trim()) summary = `<p class="live-tool-summary">${esc(data.summary.trim().slice(0, 240))}</p>`;
@@ -615,6 +635,12 @@ function confirmCardHtml(card) {
     title = t('live.confirm_stop_title', { name: targetName });
     body = card.target === 'pilot' ? t('live.confirm_stop_pilot_body') : t('live.confirm_stop_body', { target: targetName });
     okLabel = t('live.confirm_stop_ok');
+  } else if (kind === 'web_search') {
+    title = t('live.confirm_search_title');
+    body = card.host
+      ? t('live.confirm_search_body', { host: card.host, query: card.query || '' })
+      : t('live.confirm_search_body_local', { query: card.query || '' });
+    okLabel = t('live.confirm_search_ok');
   }
   const typing = !!call.typing;
   const hintKey = typing ? 'live.confirm_type_or_click' : 'live.confirm_speak_or_click';
@@ -1229,6 +1255,11 @@ const ACTIONS = {
     body.hidden = !body.hidden;
     b.setAttribute('aria-expanded', body.hidden ? 'false' : 'true');
     b.classList.toggle('is-open', !body.hidden);
+  },
+  async 'live-open-url'(b) {
+    const url = String(b.dataset.url || '');
+    if (!/^https?:\/\//i.test(url)) return;
+    try { await api.openUrl(url); } catch (e) { toast(e?.message || String(e), 'error'); }
   },
   'live-raw': (b) => {
     const body = b.closest('.live-tool-result')?.querySelector('.live-raw-body');

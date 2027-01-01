@@ -20,7 +20,7 @@ pub const TOOL_NAME: &str = "answer_confirm";
 pub fn schema() -> Value {
     json!({ "type": "function", "function": {
         "name": TOOL_NAME,
-        "description": "用户用语音同意或拒绝了屏幕上最新一张确认卡（下载、部署、停止、发任务给编码智能体、批准智能体的操作）时调用：allow 为 true 表示同意，false 表示拒绝。只在用户刚刚明确回答了你的确认问题时调用；用户说了不相干的话、还没回答，或者只是你自己想确认时，不要调用。",
+        "description": "用户用语音同意或拒绝了屏幕上最新一张确认卡（下载、部署、停止、联网搜索、发任务给编码智能体、批准你的工具或智能体的操作）时调用：allow 为 true 表示同意，false 表示拒绝。只在用户刚刚明确回答了你的确认问题时调用；用户说了不相干的话、还没回答，或者只是你自己想确认时，不要调用。",
         "parameters": { "type": "object", "properties": {
             "allow": { "type": "boolean", "description": "true：用户同意；false：用户拒绝" }
         }, "required": ["allow"] }

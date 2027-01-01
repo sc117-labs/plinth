@@ -21,7 +21,7 @@ const COUNT: usize = 10;
 const MAX_RESULTS: usize = 10;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum Provider {
+pub(crate) enum Provider {
     Brave,
     Bocha,
 }
@@ -44,7 +44,7 @@ impl Provider {
         }
     }
 
-    pub(super) fn host(self) -> &'static str {
+    pub(crate) fn host(self) -> &'static str {
         match self {
             Provider::Brave => "api.search.brave.com",
             Provider::Bocha => "api.bocha.cn",
@@ -65,7 +65,7 @@ impl Provider {
 
 /// A saved provider and its key. No `Debug`, so it cannot be printed by accident.
 #[derive(Clone)]
-pub(super) struct Config {
+pub(crate) struct Config {
     pub provider: Provider,
     pub key: String,
 }
@@ -187,7 +187,7 @@ pub(crate) use cred::with_store;
 
 /// Why a search did not come back, worded for the tool card and the model, and what the log gets (host and status only).
 #[derive(Debug)]
-pub(super) struct Failure {
+pub(crate) struct Failure {
     pub message: String,
     pub log: String,
 }
@@ -203,7 +203,7 @@ fn fail(message: impl Into<String>, log: impl Into<String>) -> Failure {
 }
 
 /// One search request. `base` is only set by tests; production always uses the provider's own host.
-pub(super) async fn run(proxy: &Option<String>, config: &Config, query: &str, base: Option<&str>, timeout: Duration) -> Result<String, Failure> {
+pub(crate) async fn run(proxy: &Option<String>, config: &Config, query: &str, base: Option<&str>, timeout: Duration) -> Result<String, Failure> {
     let host = config.provider.host();
     let base = base.unwrap_or_else(|| config.provider.base());
     let mut url = Url::parse(base).map_err(|_| fail(format!("搜索失败：{host} 的地址无法使用"), format!("search: {host} bad base url")))?;

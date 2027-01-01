@@ -4716,7 +4716,6 @@
   "live.screen": "屏幕",
   "live.end": "结束",
   "live.interrupt_short": "打断",
-  "live.privacy_short": "只连本机；不保存音视频；仅搜索模型联网",
   "live.mic_default": "系统默认麦克风",
   "live.mic_device_n": "麦克风 {n}",
   "live.param_offload": "放置",
@@ -5021,5 +5020,16 @@
   "live.voice_qingling": "晴铃 · 小队长",
   "live.voice_xiyin": "汐音 · 夜航",
   "msg.live_call_active": "请先结束对话再更换音色",
-  "msg.live_voice_unlinkable": "这个磁盘不能切换音色：无法为大型文件创建硬链接（{detail}）；请使用内置音色，或把模型放到支持硬链接的磁盘"
+  "msg.live_voice_unlinkable": "这个磁盘不能切换音色：无法为大型文件创建硬链接（{detail}）；请使用内置音色，或把模型放到支持硬链接的磁盘",
+  "live.tool_name_web_search": "联网搜索",
+  "live.tool_name_work_task": "自己动手",
+  "live.confirm_search_title": "确认联网搜索",
+  "live.confirm_search_body": "搜索词会发给 {host}：{query}",
+  "live.confirm_search_body_local": "搜索词：{query}",
+  "live.confirm_search_ok": "搜索",
+  "live.entry_text.confirm_web_search": "确认联网搜索：{query}",
+  "live.entry_text.work_started": "开始处理：{task}",
+  "live.entry_text.work_done": "已完成：{report}",
+  "live.entry_text.work_failed": "没有完成：{error}",
+  "live.entry_text.work_stopped": "已停止"
 }

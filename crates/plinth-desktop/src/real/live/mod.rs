@@ -11,6 +11,7 @@ pub mod speech;
 pub mod tools;
 pub mod vconfirm;
 pub mod voices;
+pub mod websearch;
 
 #[cfg(test)]
 mod tests;

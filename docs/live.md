@@ -189,9 +189,12 @@ unchanged (single `llama-omni-server` child, same argv, env and health checks).
   `engineHeld` from status/events, keeps the stop button enabled whenever an owned engine may still
   hold VRAM. Leaving the Live page keeps the call running in the top-bar pill; only End, hiding the
   window to the tray, or closing the app calls `live_stop`.
-- `deploy_model` confirmation cards note the model that will be stopped before the target starts;
-  `search_models` is the one network call (model-generated query sent to HF/ModelScope), which the
-  page says explicitly.
+- `deploy_model` confirmation cards note the model that will be stopped before the target starts.
+  `search_models` queries the model hub (model-generated query sent to HF/ModelScope); `web_search`
+  uses the same shared web search entry point, saved service settings and consent rules as Chat Pi
+  mode (click or voice confirmation unless Full access is on, provider/key re-read after the card,
+  short spoken answer, sources in the record panel). Without a saved API key the shared module's
+  system-browser search handles the query; Live never refuses just because no key is set.
 
 ## Session bridge
 
@@ -238,17 +241,35 @@ loopback IPC commands: `live_status`, `live_start`, `live_stop`, `live_append_au
 ## Tools and confirmations
 
 `get_hardware`, `list_local_models`, `search_models`, `list_engines`, `download_model`,
-`deploy_model`, `stop_engine`, `answer_confirm`, plus the coding-agent tools when an agent is
-connected. Argument objects are validated as untrusted input (known keys only, bounded strings,
+`deploy_model`, `stop_engine`, `web_search`, `work_task`, `agent_status`, `agent_stop`,
+`answer_confirm`, plus `agent_task` only when an external coding agent (Claude Code, Codex, Kiro)
+is connected. Argument objects are validated as untrusted input (known keys only, bounded strings,
 no control characters).
+
+- **Own work (`work_task`)**: the Live model does file and command work itself instead of handing
+  the user off. It starts the existing Pi agent backend (the Chat page's Pi mode tools: read, ls,
+  write, edit, shell) on the Live engine's own o5.5 model through `POST /v1/chat/completions` — one
+  model instance, no second model loaded — in the Live working folder and access mode. `ask` keeps
+  the Pi approval cards (click or voice `answer_confirm`; writes/edits, shell commands, reads outside
+  the folder and web searches ask), `full` starts the Pi conversation in full access and allows
+  those calls once without cards. Pi is not listed in `agent_task`; asking for Pi or 派 (`match_agent`
+  aliases 派 to Pi) routes to `work_task`. `agent_task` stays for Claude Code, Codex and Kiro only
+  when the user explicitly names them.
+- **Web search (`web_search`)**: shared with Chat Pi mode: one definition, saved provider/key,
+  request validation, timeout and result format; asks first in `ask` access (card `kind: "web_search"`,
+  answered by click or voice) and skips the card in `full` access; re-reads the service after the
+  card so a provider or key change refuses the call before dispatch; cancels when the call ends.
+  The record stores structured sources (title, URL, snippet) while the model gets a URL-free result
+  with an instruction to answer briefly. No page-fetch tool exists in the chat page, so Live has none.
 
 - Read-only tools run immediately. The engine/model download also has a one-click button in Live
   settings; the pinned engine release and model files are checked against their SHA-256 pins.
-- `download_model`, `deploy_model`, `stop_engine`, agent tasks and agent approvals present an
-  on-screen card. A card is answered by a click, by speech (the model calls `answer_confirm` only
-  after speech that arrived after the card appeared and is not the model's own TTS echo), or by a
-  typed yes/no in typing mode. Duplicate download calls reuse the active task/pending card. Long
-  work returns a short tool result and reports completion with `input.standalone_event`.
+- `download_model`, `deploy_model`, `stop_engine`, `web_search`, agent tasks and agent/own-work
+  approvals present an on-screen card. A card is answered by a click, by speech (the model calls
+  `answer_confirm` only after speech that arrived after the card appeared and is not the model's own
+  TTS echo), or by a typed yes/no in typing mode. Duplicate download calls reuse the active
+  task/pending card. Long work returns a short tool result and reports completion with
+  `input.standalone_event`.
 - The deploy/start confirmation card shows the VRAM fit estimate and notes the model that will be
   stopped. Deploying a model ends the current voice call and can take the Pilot's engine offline;
   stopping the Pilot is either confirmed on the card or explicitly requested, and nothing else on

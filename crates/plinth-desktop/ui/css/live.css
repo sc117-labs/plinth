@@ -171,7 +171,6 @@
 .live-start[hidden] { display: none; }
 .live-stage:not(.is-live):not(.has-stop) .live-stop-btn, .live-stage:not(.is-live) .live-interrupt-btn { display: none; }
 .live-stage:not(.is-live) #live-mic-btn, .live-stage.is-live #live-start-btn { display: none; }
-.live-privacy { margin: 0; text-align: center; font: var(--type-meta); color: var(--color-on-slab-faint); }
 
 .live-notice { display: flex; gap: var(--space-8); align-items: flex-start; align-self: center; width: min(100%, 40rem); padding: var(--space-10) var(--space-14); border-radius: var(--radius-day-box); border: var(--layout-hairline) solid var(--color-on-slab-hair); background: var(--color-on-slab-hover); font: var(--type-meta); }
 .live-notice[hidden] { display: none; }
@@ -261,7 +260,6 @@ dialog.live-sheet { margin: 0 0 0 auto; height: 100vh; max-height: 100vh; width:
   .live-orb { width: 7.5rem; }
   .live-preview { max-height: 28vh; }
   .live-caption { max-height: 3.2em; }
-  .live-privacy { display: none; }
   .live-room:has(:is(.live-confirm-card, .live-agent-run)) .live-orb { width: 4rem; margin-block: var(--space-4); }
   .live-agent-run { max-height: 30vh; }
 }
@@ -366,3 +364,13 @@ dialog.live-sheet { margin: 0 0 0 auto; height: 100vh; max-height: 100vh; width:
 .live-dock-btn.is-answering .live-dock-icon { background: var(--color-slab-button); color: var(--color-slab-button-ink); border-color: var(--color-slab-button); }
 .live-room .btn-ghost, .live-sheet .btn-ghost { border: var(--layout-hairline) solid var(--color-hairline); }
 .live-room .live-confirm-card .btn-ghost, .live-room .live-deploy-card .btn-ghost { border-color: var(--color-ink); }
+
+
+/* Web search sources in the record and tool cards. */
+.live-source-list { display: grid; gap: var(--space-8); margin: 0; padding: 0; list-style: none; }
+.live-source-list li { display: flex; gap: var(--space-8); align-items: flex-start; min-width: 0; }
+.live-source-num { flex: none; font: var(--type-meta); color: var(--color-text-meta, inherit); }
+.live-source-body { display: grid; gap: var(--space-2); min-width: 0; }
+.live-source-link, .live-source-title { padding: 0; border: 0; background: none; color: inherit; font: var(--type-item); text-align: start; text-decoration: underline; cursor: pointer; overflow-wrap: anywhere; }
+.live-source-link:hover { color: var(--color-accent, inherit); }
+.live-source-snippet, .live-source-url { margin: 0; overflow-wrap: anywhere; }

@@ -19,7 +19,7 @@ pub(super) struct ApprovedSearch {
 }
 
 /// Checks a search request from the extension before it is shown or approved. Only the one query argument is accepted.
-pub(super) fn prepare_request(input: &Value, enabled: bool, available: bool) -> Result<String, String> {
+pub(crate) fn prepare_request(input: &Value, enabled: bool, available: bool) -> Result<String, String> {
     if !enabled || !available {
         return Err("联网搜索没有在本对话启用或搜索服务不可用，这次调用没有发出。".to_string());
     }
@@ -35,7 +35,7 @@ pub(super) fn prepare_request(input: &Value, enabled: bool, available: bool) -> 
 /// Re-reads the saved search service right before a confirmed call is sent. The switch is checked by the caller.
 /// Any change to the provider or the key means the confirmation no longer covers what would be sent. Errors carry a
 /// message for the tool card and a log line with the host only.
-pub(super) fn check_config(initial: Option<&search::Config>, fresh: Option<search::Config>) -> Result<search::Config, (String, String)> {
+pub(crate) fn check_config(initial: Option<&search::Config>, fresh: Option<search::Config>) -> Result<search::Config, (String, String)> {
     match (initial, fresh) {
         (Some(old), Some(now)) if now.provider != old.provider => Err((
             format!("搜索服务已从 {} 换成 {}，这次调用没有发出。", old.provider.host(), now.provider.host()),

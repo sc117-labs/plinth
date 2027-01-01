@@ -328,7 +328,7 @@ fn model_layout_requires_every_component_and_the_token2wav_gguf_name() {
 fn tool_arguments_are_treated_as_untrusted_input() {
     let schemas = tool_schemas();
     let names: Vec<&str> = schemas.as_array().unwrap().iter().map(|t| t["function"]["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["get_hardware", "list_local_models", "search_models", "download_model", "list_engines", "deploy_model", "stop_engine", "answer_confirm"]);
+    assert_eq!(names, ["get_hardware", "list_local_models", "search_models", "download_model", "list_engines", "deploy_model", "stop_engine", "web_search", "answer_confirm"]);
     assert!(matches!(parse_arguments("get_hardware", Some(&json!({}))).unwrap(), ToolCall::GetHardware));
     assert!(matches!(parse_arguments("get_hardware", Some(&json!({"x": 1}))).is_err(), true));
     assert!(matches!(parse_arguments("search_models", Some(&json!({"query": "  Qwen4 35B  "}))).unwrap(), ToolCall::SearchModels { .. }));
@@ -343,6 +343,13 @@ fn tool_arguments_are_treated_as_untrusted_input() {
     assert!(parse_arguments("deploy_model", Some(&json!({"model": "MiniCPM-o", "context_length": 128}))).is_err());
     assert!(parse_arguments("start_engine", Some(&json!({"model": "MiniCPM-o"}))).is_err());
     assert!(parse_arguments("stop_engine", Some(&json!({}))).is_ok());
+    assert!(matches!(parse_arguments("web_search", Some(&json!({"query": " 富士 X100 固件  "}))).unwrap(), ToolCall::WebSearch { .. }));
+    assert!(parse_arguments("web_search", Some(&json!({"query": "完整 查询 \"with quotes\" and\nnewline"}))).is_ok());
+    assert!(parse_arguments("web_search", Some(&json!({}))).is_err());
+    assert!(parse_arguments("web_search", Some(&json!({"query": "  "}))).is_err());
+    assert!(parse_arguments("web_search", Some(&json!({"query": "x", "extra": 1}))).is_err());
+    assert!(parse_arguments("web_search", Some(&json!({"query": "x".repeat(513)}))).is_err());
+    assert!(parse_arguments("web_search", Some(&json!({"query": "a\0b"}))).is_err());
     assert!(parse_arguments("unknown_tool", Some(&json!({}))).is_err());
     assert!(parse_arguments("search_models", Some(&json!("not an object"))).is_err());
 }
@@ -388,7 +395,7 @@ async fn fake_ws(mut socket: WebSocket, st: FakeState) {
     assert_eq!(payload["mode"], "full_duplex");
     assert_eq!(payload["fc_duplex"], true);
     assert_eq!(payload["input_mode"], "omni");
-    assert_eq!(payload["system"]["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(payload["system"]["tools"].as_array().unwrap().len(), 9);
     assert_eq!(payload["config"]["decoding_policy"], "constrained_decoding");
     st.log.lock().unwrap().push("ws:session.init".into());
     let _ = socket.send(AxMessage::Text(json!({"type":"session.created","session_id":"s1","model_family":"o5"}).to_string().into())).await;
@@ -1294,6 +1301,7 @@ async fn context_full_auto_renews_with_recap_and_expires_old_cards() {
             card: json!({"id":"old-card","kind":"download_model","model":{"name":"demo"}}),
             payload: json!({}),
             session: None,
+            search: None,
         });
     }
     let temp = d.path().join("etmp");
@@ -1328,7 +1336,7 @@ async fn context_full_auto_renews_with_recap_and_expires_old_cards() {
     let init = session_init_message_with_context("audio", 24, Some(&summary));
     assert_eq!(init["payload"]["system"]["segments"].as_array().unwrap().len(), 3);
     assert!(init["payload"]["system"]["segments"][2]["text"].as_str().unwrap().contains("RTX 4080 SUPER"));
-    assert_eq!(init["payload"]["system"]["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(init["payload"]["system"]["tools"].as_array().unwrap().len(), 9);
     assert_eq!(session_init_message("audio", 24)["payload"]["system"]["segments"].as_array().unwrap().len(), 2);
 
     // A half-spoken reply is flushed and recorded before the replacement session takes over,
@@ -1362,7 +1370,7 @@ async fn context_full_auto_renews_with_recap_and_expires_old_cards() {
     assert_eq!(inits.len(), 1);
     assert_eq!(inits[0]["type"], "session.init");
     let seg = &inits[0]["payload"]["system"]["segments"];
-    assert_eq!(seg.as_array().unwrap().len(), 3);
+    assert_eq!(seg.as_array().unwrap().len(), 4);
     assert!(seg[2]["text"].as_str().unwrap().contains("之前帮用户看了显卡"), "recap was sent in the new session.init");
     assert!(seg[2]["text"].as_str().unwrap().contains("MiniCPM-o-5_5-Q4_K_M.gguf"));
     // The new session's outbound channel works.
@@ -1463,6 +1471,7 @@ async fn live_model_download_task_finishes_on_failure_and_success() {
             }
         }),
         session: None,
+        search: None,
     };
     // Failure path: no downloaded files exist, so the plan fails after it has started, and the task still finishes.
     app.live.confirms.lock().unwrap().pending.insert("c-fail".into(), pending("c-fail", "live-fail", "testrev-fail"));

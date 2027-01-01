@@ -195,6 +195,7 @@ async fn download_confirm_result_has_confirmation_total_breakdown_and_no_task_id
                 }
             }),
             session: None,
+            search: None,
         });
     }
     let result = tools::confirm(&app, &handle, "confirm-1", true, false).await.expect("confirm click");
@@ -580,7 +581,7 @@ async fn conversation_start_recap_append_renew_and_live_started_id() {
     let temp = { app.live.engine.lock().await.as_ref().unwrap().temp_dir.clone() };
     let ws_init = read_fake_ws_init(&temp).await;
     let segs = ws_init["payload"]["system"]["segments"].as_array().unwrap();
-    assert_eq!(segs.len(), 3, "recap segment is seeded into session.init");
+    assert_eq!(segs.len(), 4, "recap and self-work prompt are seeded into session.init");
     let seeded = segs[2]["text"].as_str().unwrap();
     assert!(seeded.contains("已部署 Gemma 四 E二 B it") && seeded.contains("端口 19123"));
     assert!(seeded.find("已部署").unwrap() < seeded.find("最近工具结果").unwrap());
@@ -1246,4 +1247,347 @@ fn download_key_only_maps_the_live_model_name_or_repo() {
         assert_ne!(key, live, "{other} must not reuse the Live download key");
         assert!(key.ends_with("|q4_k_m"), "{other}: {key}");
     }
+}
+
+
+// ======================================================================================================
+// Live web_search: shared chat search service, consent, voice confirmation, record sources
+// ======================================================================================================
+
+#[derive(Clone, Default)]
+struct MockSearch {
+    calls: Arc<Mutex<Vec<(String, String)>>>,
+    delay_ms: Arc<std::sync::atomic::AtomicU64>,
+}
+
+fn percent_decode(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => { out.push(b' '); i += 1; }
+            b'%' if i + 2 < bytes.len() => {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok());
+                if let Some(b) = hex { out.push(b); i += 3; } else { out.push(bytes[i]); i += 1; }
+            }
+            b => { out.push(b); i += 1; }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn query_param(uri: &axum::http::Uri, key: &str) -> Option<String> {
+    uri.query()?.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        (percent_decode(k) == key).then(|| percent_decode(v))
+    })
+}
+
+async fn mock_brave_search(
+    axum::extract::State(st): axum::extract::State<MockSearch>,
+    headers: axum::http::HeaderMap,
+    uri: axum::http::Uri,
+) -> axum::Json<Value> {
+    let token = headers.get("x-subscription-token").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let query = query_param(&uri, "q").unwrap_or_default();
+    st.calls.lock().unwrap().push((token, query.clone()));
+    let delay = st.delay_ms.load(Ordering::SeqCst);
+    if delay > 0 && query.contains("slow") {
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+    }
+    axum::Json(json!({ "web": { "results": [
+        { "title": "标题一", "url": "https://example.com/1", "description": "摘要一" },
+        { "title": "标题二", "url": "https://example.com/2", "description": "摘要二" }
+    ] } }))
+}
+
+async fn serve_mock_search() -> (String, MockSearch, tokio::task::JoinHandle<()>) {
+    let st = MockSearch::default();
+    let app = axum::Router::new().route("/res/v1/web/search", axum::routing::get(mock_brave_search)).with_state(st.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    (format!("http://127.0.0.1:{port}"), st, handle)
+}
+
+fn search_setup(app: &Arc<App>, base: &str, key: &str) {
+    use plinth_runtime::secrets::SecretStore;
+    app.chats.search_secrets.set("chat_search_key_brave", key).unwrap();
+    *app.chats.search_base.lock().unwrap() = Some(base.to_string());
+}
+
+async fn live_search_test_app(conv: &str) -> (Arc<App>, tauri::AppHandle, Arc<Mutex<Vec<Value>>>, tokio::sync::mpsc::UnboundedReceiver<String>) {
+    let d = tempfile::tempdir().unwrap();
+    // Keep the TempDir alive for the whole test by leaking it deliberately (short test process).
+    let root = d.keep();
+    let app = Arc::new(App::for_test(&root));
+    app.ui.lock().unwrap()["notifications"] = json!(false);
+    conversation::ensure_doc(&app, conv).unwrap();
+    let handle = real_handle(&app).await;
+    let events = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let sink = events.clone();
+    handle.listen("live://event", move |event| {
+        if let Ok(v) = serde_json::from_str::<Value>(event.payload()) { sink.lock().unwrap().push(v); }
+    });
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    *app.live.session.lock().await = Some(LiveSession {
+        generation: 1, input_mode: "omni".into(), conversation_id: conv.into(), tx, tasks: vec![],
+        input_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        model: std::path::PathBuf::from("m.gguf"), port: 1,
+    });
+    (app, handle, events, rx)
+}
+
+async fn next_ws(rx: &mut tokio::sync::mpsc::UnboundedReceiver<String>, what: &str) -> Value {
+    let text = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await.expect(what).expect("channel open");
+    serde_json::from_str::<Value>(&text).unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn live_web_search_asks_first_then_speaks_short_answer_and_records_sources() {
+    let (base, mock, server) = serve_mock_search().await;
+    let key = "BSA-live-web-search-secret-0123456789";
+    let (app, handle, events, mut rx) = live_search_test_app("conv-search").await;
+    search_setup(&app, &base, key);
+
+    tools::handle_tool_call(app.clone(), handle.clone(), 1, "call-search".into(), "web_search".into(), Some(json!({"query": "富士 X100 固件"}))).await;
+    let initial = next_ws(&mut rx, "awaiting_confirmation tool result").await;
+    assert_eq!(initial["type"], "input.tool_result");
+    let init_content: Value = serde_json::from_str(initial["content"].as_str().unwrap()).unwrap();
+    assert_eq!(init_content["status"], "awaiting_confirmation");
+    assert_eq!(init_content["tool"], "web_search");
+    assert_eq!(init_content["query"], "富士 X100 固件");
+    let evs = wait_events_until(&events, Duration::from_secs(3), |evs| evs.iter().any(|e| e["type"] == "live.confirm.request")).await;
+    let card = evs.iter().find(|e| e["type"] == "live.confirm.request").unwrap()["card"].clone();
+    assert_eq!(card["kind"], "web_search");
+    assert_eq!(card["query"], "富士 X100 固件");
+    assert_eq!(card["host"], "api.search.brave.com");
+    assert!(!card.to_string().contains(key), "the card must never carry the key");
+    assert!(mock.calls.lock().unwrap().is_empty(), "nothing is searched before the user answers");
+    let doc = conversation::get(&app, "conv-search").unwrap();
+    assert!(doc["entries"].as_array().unwrap().iter().any(|e| e["kind"] == "confirm" && e["tool"] == "web_search" && e["status"] == "pending"));
+    assert!(!doc.to_string().contains(key), "the conversation record must never carry the key");
+
+    // A spoken yes answers the card (the guard requires speech after the card appeared).
+    let (_, early) = super::vconfirm::answer(&app, &handle, Some(&json!({"allow": true}))).await;
+    assert_eq!(early["status"], "waiting_for_user", "{early}");
+    app.live.voice.note_level(0.3);
+    let (ok, spoken) = super::vconfirm::answer(&app, &handle, Some(&json!({"allow": true}))).await;
+    assert!(ok && spoken["status"] == "confirmed" && spoken["answered_by"] == "voice", "{spoken}");
+
+    let event_seen = wait_events_until(&events, Duration::from_secs(3), |evs| {
+        evs.iter().any(|e| e["type"] == "live.tool.result" && e["name"] == "web_search" && e["ok"] == true)
+    }).await;
+    let result_ev = event_seen.iter().find(|e| e["type"] == "live.tool.result" && e["name"] == "web_search" && e["ok"] == true).expect("search result event");
+    assert_eq!(result_ev["summary"]["sources"][0]["title"], "标题一");
+    assert_eq!(result_ev["summary"]["sources"][0]["url"], "https://example.com/1");
+    let calls = mock.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, key);
+    assert_eq!(calls[0].1, "富士 X100 固件");
+    let standalone = next_ws(&mut rx, "standalone search result").await;
+    assert_eq!(standalone["type"], "input.standalone_event");
+    let said = standalone["content"].as_str().unwrap();
+    assert!(said.contains("标题一") && said.contains("摘要一"), "{said}");
+    assert!(said.contains("来源会显示在记录面板") && said.contains("不要朗读链接"));
+    assert!(!said.contains("https://example.com"), "the model is told not to read links aloud; the record holds them");
+    let doc = conversation::get(&app, "conv-search").unwrap();
+    let entries = doc["entries"].as_array().unwrap();
+    assert!(entries.iter().any(|e| e["kind"] == "confirm" && e["tool"] == "web_search" && e["status"] == "confirmed"));
+    let tool_entry = entries.iter().find(|e| e["kind"] == "tool" && e["tool"] == "web_search" && e["status"] == "ok").expect("search record entry");
+    let rec: Value = serde_json::from_str(tool_entry["text"].as_str().unwrap()).unwrap();
+    assert_eq!(rec["query"], "富士 X100 固件");
+    assert_eq!(rec["sources"][0]["title"], "标题一");
+    assert_eq!(rec["sources"][0]["url"], "https://example.com/1");
+    assert_eq!(rec["sources"][0]["snippet"], "摘要一");
+    assert!(!doc.to_string().contains(key), "the record must never carry the key");
+    assert!(!events.lock().unwrap().iter().any(|e| e.to_string().contains(key)), "events must never carry the key");
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn live_web_search_declines_without_sending_and_full_access_skips_the_card() {
+    let (base, mock, server) = serve_mock_search().await;
+    let key = "BSA-live-web-search-secret-0123456789";
+    let (app, handle, events, mut rx) = live_search_test_app("conv-search-access").await;
+    search_setup(&app, &base, key);
+
+    // Ask access: a spoken no sends nothing.
+    tools::handle_tool_call(app.clone(), handle.clone(), 1, "call-no".into(), "web_search".into(), Some(json!({"query": "不要搜索"}))).await;
+    assert_eq!(next_ws(&mut rx, "awaiting result").await["type"], "input.tool_result");
+    wait_events_until(&events, Duration::from_secs(3), |evs| evs.iter().any(|e| e["type"] == "live.confirm.request" && e["card"]["kind"] == "web_search")).await;
+    app.live.voice.note_level(0.3);
+    let (ok, spoken) = super::vconfirm::answer(&app, &handle, Some(&json!({"allow": false}))).await;
+    assert!(ok && spoken["status"] == "declined", "{spoken}");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(mock.calls.lock().unwrap().is_empty(), "a declined search must not be sent");
+    assert!(events.lock().unwrap().iter().any(|e| e["type"] == "live.confirm.resolved" && e["status"] == "declined"), "the declined card is resolved");
+
+    // Full access: no card, search runs at once and returns the result as a tool result.
+    super::super::agent::set_access(&app, "full").unwrap();
+    let cards_before = events.lock().unwrap().iter().filter(|e| e["type"] == "live.confirm.request" && e["card"]["kind"] == "web_search").count();
+    tools::handle_tool_call(app.clone(), handle.clone(), 1, "call-full".into(), "web_search".into(), Some(json!({"query": "全权限搜索"}))).await;
+    let result = loop {
+        let v = next_ws(&mut rx, "full access tool result").await;
+        if v["type"] == "input.tool_result" && v["tool_call_id"] == "call-full" {
+            break v;
+        }
+    };
+    let content: Value = serde_json::from_str(result["content"].as_str().unwrap()).unwrap();
+    assert_eq!(content["status"], "ok");
+    assert!(content["text"].as_str().unwrap().contains("标题一"));
+    let cards_after = events.lock().unwrap().iter().filter(|e| e["type"] == "live.confirm.request" && e["card"]["kind"] == "web_search").count();
+    assert_eq!(cards_after, cards_before, "full access shows no search card");
+    let calls = mock.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].1, "全权限搜索");
+    let doc = conversation::get(&app, "conv-search-access").unwrap();
+    let tool_entry = doc["entries"].as_array().unwrap().iter().rev().find(|e| e["kind"] == "tool" && e["tool"] == "web_search" && e["status"] == "ok").expect("full access record entry");
+    let rec: Value = serde_json::from_str(tool_entry["text"].as_str().unwrap()).unwrap();
+    assert_eq!(rec["sources"].as_array().unwrap().len(), 2);
+    assert_eq!(rec["sources"][1]["url"], "https://example.com/2");
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn live_web_search_refuses_when_the_saved_service_changed_after_the_card() {
+    use plinth_runtime::secrets::SecretStore;
+    let (base, mock, server) = serve_mock_search().await;
+    let key = "BSA-live-web-search-secret-0123456789";
+    let new_key = "BSA-live-web-search-new-secret-0987654321";
+    let (app, handle, events, mut rx) = live_search_test_app("conv-search-change").await;
+    search_setup(&app, &base, key);
+
+    tools::handle_tool_call(app.clone(), handle.clone(), 1, "call-change".into(), "web_search".into(), Some(json!({"query": "等待时换密钥"}))).await;
+    assert_eq!(next_ws(&mut rx, "awaiting result").await["type"], "input.tool_result");
+    wait_events_until(&events, Duration::from_secs(3), |evs| evs.iter().any(|e| e["type"] == "live.confirm.request" && e["card"]["kind"] == "web_search")).await;
+    app.chats.search_secrets.set("chat_search_key_brave", new_key).unwrap();
+    app.live.voice.note_level(0.3);
+    let (ok, spoken) = super::vconfirm::answer(&app, &handle, Some(&json!({"allow": true}))).await;
+    assert!(ok && spoken["status"] == "confirmed", "{spoken}");
+    let evs = wait_events_until(&events, Duration::from_secs(3), |evs| {
+        evs.iter().any(|e| e["type"] == "live.tool.result" && e["name"] == "web_search" && e["ok"] == false)
+    }).await;
+    let fail = evs.iter().find(|e| e["type"] == "live.tool.result" && e["name"] == "web_search" && e["ok"] == false).expect("failed search event");
+    assert!(fail["summary"]["error"].as_str().unwrap().contains("密钥已更换"), "{fail}");
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(mock.calls.lock().unwrap().is_empty(), "a changed key refuses the call before any request goes out");
+    let standalone = next_ws(&mut rx, "standalone failure").await;
+    assert_eq!(standalone["type"], "input.standalone_event");
+    assert!(standalone["content"].as_str().unwrap().contains("密钥已更换"));
+    let text = conversation::get(&app, "conv-search-change").unwrap().to_string();
+    assert!(!text.contains(key) && !text.contains(new_key), "no key reaches the conversation record");
+    server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn live_web_search_cancels_when_the_call_ends_while_the_request_is_in_flight() {
+    let (base, mock, server) = serve_mock_search().await;
+    mock.delay_ms.store(400, Ordering::SeqCst);
+    let (app, handle, _events, mut rx) = live_search_test_app("conv-search-cancel").await;
+    search_setup(&app, &base, "BSA-live-web-search-secret-0123456789");
+    super::super::agent::set_access(&app, "full").unwrap();
+    let a = app.clone();
+    let h = handle.clone();
+    let task = tokio::spawn(async move {
+        tools::handle_tool_call(a, h, 1, "call-slow".into(), "web_search".into(), Some(json!({"query": "slow query"}))).await;
+    });
+    // Wait until the request reached the mock search server, then end the call.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while mock.calls.lock().unwrap().is_empty() {
+        assert!(tokio::time::Instant::now() < deadline, "search request did not start");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    app.live.session.lock().await.as_ref().unwrap().closed.store(true, Ordering::SeqCst);
+    task.await.unwrap();
+    assert!(rx.try_recv().is_err(), "nothing is sent to the ended call");
+    let doc = conversation::get(&app, "conv-search-cancel").unwrap();
+    assert!(doc["entries"].as_array().unwrap().iter().any(|e| e["kind"] == "tool" && e["tool"] == "web_search" && e["status"] == "cancelled"), "{doc}");
+    server.abort();
+}
+
+#[test]
+fn live_web_search_parses_formatted_results_into_sources() {
+    let text = "1. 标题一\n   https://example.com/1\n   摘要一\n2. 标题二\n   https://example.com/2\n   摘要二";
+    let src = super::websearch::parse_sources(text);
+    assert_eq!(src.len(), 2);
+    assert_eq!(src[0]["title"], "标题一");
+    assert_eq!(src[0]["url"], "https://example.com/1");
+    assert_eq!(src[0]["snippet"], "摘要一");
+    assert_eq!(src[1]["url"], "https://example.com/2");
+    assert!(super::websearch::parse_sources("没有找到相关结果。").is_empty());
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn mocked_model_tool_call_events_route_web_search_and_work_task_to_the_right_tools() {
+    let (base, mock, server) = serve_mock_search().await;
+    let (app, handle, events, mut rx) = live_search_test_app("conv-route").await;
+    search_setup(&app, &base, "BSA-live-route-secret-0123456789");
+
+    // The mocked model asks for web_search through the same response.tool_call.done event the engine sends.
+    tools::handle_server_event(app.clone(), handle.clone(), 1, json!({
+        "type": "response.tool_call.done",
+        "tool_call_id": "call-model-search",
+        "call": { "name": "web_search", "arguments": { "query": "模型发起的搜索" } }
+    })).await;
+    let initial = loop {
+        let v = next_ws(&mut rx, "web_search tool result").await;
+        if v["type"] == "input.tool_result" && v["tool_call_id"] == "call-model-search" { break v; }
+    };
+    let content: Value = serde_json::from_str(initial["content"].as_str().unwrap()).unwrap();
+    assert_eq!(content["status"], "awaiting_confirmation");
+    wait_events_until(&events, Duration::from_secs(3), |evs| {
+        evs.iter().any(|e| e["type"] == "live.confirm.request" && e["card"]["kind"] == "web_search" && e["card"]["query"] == "模型发起的搜索")
+    }).await;
+    assert!(mock.calls.lock().unwrap().is_empty(), "the mocked model's search still waits for the user");
+
+    // The same model asks for work_task without a working folder: routed to own work, not an agent handoff.
+    tools::handle_server_event(app.clone(), handle.clone(), 1, json!({
+        "type": "response.tool_call.done",
+        "tool_call_id": "call-model-work",
+        "call": { "name": "work_task", "arguments": { "task": "list the files in the working folder" } }
+    })).await;
+    let result = loop {
+        let v = next_ws(&mut rx, "work_task tool result").await;
+        if v["type"] == "input.tool_result" && v["tool_call_id"] == "call-model-work" { break v; }
+    };
+    let content: Value = serde_json::from_str(result["content"].as_str().unwrap()).unwrap();
+    assert_eq!(content["status"], "no_folder", "{content}");
+    assert!(!app.live.agent.has_pending_task(), "no agent_task handoff card is created");
+    server.abort();
+}
+
+
+#[tokio::test(flavor = "multi_thread")]
+async fn live_web_search_without_a_saved_key_asks_then_reports_a_plain_search_failure() {
+    let (app, handle, events, mut rx) = live_search_test_app("conv-search-nokey").await;
+    tools::handle_tool_call(app.clone(), handle.clone(), 1, "call-nokey".into(), "web_search".into(), Some(json!({"query": "没有密钥的搜索"}))).await;
+    let initial = next_ws(&mut rx, "awaiting result").await;
+    assert_eq!(initial["type"], "input.tool_result");
+    let content: Value = serde_json::from_str(initial["content"].as_str().unwrap()).unwrap();
+    assert_eq!(content["status"], "awaiting_confirmation");
+    let evs = wait_events_until(&events, Duration::from_secs(3), |evs| evs.iter().any(|e| e["type"] == "live.confirm.request")).await;
+    let card = evs.iter().find(|e| e["type"] == "live.confirm.request").unwrap()["card"].clone();
+    assert_eq!(card["kind"], "web_search");
+    assert!(card.get("host").is_none(), "no host is shown when no API service is saved");
+    app.live.voice.note_level(0.3);
+    let (ok, spoken) = super::vconfirm::answer(&app, &handle, Some(&json!({"allow": true}))).await;
+    assert!(ok && spoken["status"] == "confirmed", "{spoken}");
+    let said = loop {
+        let v = next_ws(&mut rx, "standalone failure").await;
+        if v["type"] == "input.standalone_event" { break v["content"].as_str().unwrap().to_string(); }
+    };
+    assert!(said.contains("搜索失败"), "{said}");
+    assert!(!said.contains("不能搜索") && !said.contains("不能联网"), "{said}");
+    let evs = wait_events_until(&events, Duration::from_secs(3), |evs| {
+        evs.iter().any(|e| e["type"] == "live.tool.result" && e["name"] == "web_search" && e["ok"] == false)
+    }).await;
+    assert!(evs.iter().any(|e| e["type"] == "live.tool.result" && e["name"] == "web_search" && e["ok"] == false));
+    let doc = conversation::get(&app, "conv-search-nokey").unwrap();
+    assert!(doc["entries"].as_array().unwrap().iter().any(|e| e["kind"] == "tool" && e["tool"] == "web_search" && e["status"] == "error"), "{doc}");
 }

@@ -484,7 +484,8 @@ test('Live wiring keeps WS in Rust, devices closed until Start, and CSP unchange
   assert.match(mod, /"audio_saved": false/);
   assert.match(mod, /"frames_saved": false/);
   assert.match(mod, /"logs_media": false/);
-  assert.match(screen, /live\.privacy_short/);
+  assert.doesNotMatch(screen, /live\.privacy_short/);
+  assert.doesNotMatch(screen, /live-privacy/);
 });
 
 test('Live shows which engine and model file are in use and exposes hybrid parameters', () => {
@@ -529,6 +530,8 @@ test('leaving the Live page keeps the call; End stays available while an engine 
 
 test('Live catalogs keep identical keys and the security copy in both languages', () => {
   assert.deepEqual(Object.keys(en).sort(), Object.keys(zh).sort());
+  assert.equal(zh['live.privacy_short'], undefined);
+  assert.equal(en['live.privacy_short'], undefined);
   for (const key of ['live.start', 'live.stop', 'live.confirm_speak_or_click', 'live.agent_access', 'live.agent_access_note', 'live.confirm_offline_pilot', 'live.privacy_nothing_saved', 'live.first_audio', 'live.unit_p95', 'msg.live_confirmation_expired']) {
     assert.ok(zh[key] && en[key], key);
   }
@@ -1123,6 +1126,22 @@ test('conversation record shows a readable tool list and keeps raw JSON behind a
   }
   const tools = readFileSync(path.join(desktop, 'src/real/live/tools.rs'), 'utf8');
   assert.match(tools, /\.chars\(\)\.take\(64_000\)/);
+  // Web search sources show in the record panel as clickable titles with snippets; the model gets a URL-free text.
+  assert.match(screen, /function sourceListHtml\(data\)/);
+  assert.match(screen, /Array\.isArray\(data\.sources\)[\s\S]*?sourceListHtml\(data\)/);
+  assert.match(screen, /data-action="live-open-url" data-url=/);
+  assert.match(screen, /case 'web_search': return t\('live\.tool_name_web_search'\)/);
+  assert.match(screen, /case 'work_task': return t\('live\.tool_name_work_task'\)/);
+  assert.match(screen, /kind === 'web_search'/);
+  assert.ok(zh['live.tool_name_web_search'] && en['live.tool_name_web_search']);
+  assert.ok(zh['live.tool_name_work_task'] && en['live.tool_name_work_task']);
+  assert.ok(zh['live.confirm_search_title'] && en['live.confirm_search_title']);
+  assert.ok(zh['live.confirm_search_body'] && en['live.confirm_search_body']);
+  assert.ok(zh['live.entry_text.confirm_web_search'] && en['live.entry_text.confirm_web_search']);
+  const websearch = readFileSync(path.join(desktop, 'src/real/live/websearch.rs'), 'utf8');
+  assert.match(websearch, /fn speakable_text/);
+  assert.match(websearch, /search_backend::run\(&proxy, config, query/);
+  assert.match(websearch, /check_after_confirm/);
 });
 
 test('preset voices: built-in default, pinned on-demand downloads, restart line and framed control', async () => {

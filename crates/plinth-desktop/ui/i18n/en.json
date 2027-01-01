@@ -4716,7 +4716,6 @@
   "live.screen": "Screen",
   "live.end": "End",
   "live.interrupt_short": "Interrupt",
-  "live.privacy_short": "Local only · nothing saved · only model search goes online",
   "live.mic_default": "System default microphone",
   "live.mic_device_n": "Microphone {n}",
   "live.param_offload": "Placement",
@@ -5021,5 +5020,16 @@
   "live.voice_qingling": "Qingling · Captain",
   "live.voice_xiyin": "Xiyin · Night Flight",
   "msg.live_call_active": "End the call before changing the voice",
-  "msg.live_voice_unlinkable": "This drive cannot switch voices: large files cannot be hard-linked here ({detail}); use the built-in voice or move the model to a drive that supports hard links"
+  "msg.live_voice_unlinkable": "This drive cannot switch voices: large files cannot be hard-linked here ({detail}); use the built-in voice or move the model to a drive that supports hard links",
+  "live.tool_name_web_search": "Web search",
+  "live.tool_name_work_task": "Work in the folder",
+  "live.confirm_search_title": "Confirm web search",
+  "live.confirm_search_body": "Search words will be sent to {host}: {query}",
+  "live.confirm_search_body_local": "Search words: {query}",
+  "live.confirm_search_ok": "Search",
+  "live.entry_text.confirm_web_search": "Confirm web search: {query}",
+  "live.entry_text.work_started": "Started: {task}",
+  "live.entry_text.work_done": "Done: {report}",
+  "live.entry_text.work_failed": "Not done: {error}",
+  "live.entry_text.work_stopped": "Stopped"
 }
