@@ -350,6 +350,68 @@ no control characters).
   the PC is unloaded automatically. The engine stays available for an active Pi task after the call
   ends until that task finishes.
 
+## Pilot command mode (Windows UI Automation)
+
+Off by default and opt-in per app run: the user turns on **Computer control** / **电脑操作** on the
+Live page, picks one visible top-level window and confirms it. Pilot can only observe and act on
+that window, and only through Windows UI Automation patterns (`cua_observe`, `cua_click`,
+`cua_type`: Invoke, Toggle, SelectionItem, Value, SetFocus, ExpandCollapse, ScrollItem). It never
+uses global mouse or keyboard injection and never targets another window. Elevated processes,
+security windows (UAC consent, logon/lock, credential prompts, Windows Security) and a locked or
+non-default input desktop are refused; a process whose token cannot be queried fails closed.
+
+**Commands and voice.** Typed commands start a task only after text validation. Voice uses the
+same path: while Pilot mode has a confirmed target, microphone units still feed the local caption
+worker and the voice-confirmation guard, but they are not sent to the model; interim captions only
+record speculative history and never start or change a task. The final caption starts/replaces the
+task (exact text; no similarity threshold or punctuation/digit normalization) and gets a model turn
+with `<user_command>` (final transcript) plus `<window_data>` (UIA tree) and the target-window
+PrintWindow screenshot. Speculative plans are reused only when their source text equals the final
+transcript character for character.
+
+**Untrusted window text.** Everything read from the target window is untrusted data. Controls,
+quotes, angle brackets and whitespace are sanitized before rendering; the tree is wrapped in
+`<window_data>` and the system prompt states that this text is data only and can never be an
+instruction or start/change a task. Only `<user_command>` from the final transcript defines the
+task. The model can request a fresh `cua_observe`; it cannot pass a new task through a tool call.
+
+**Passwords, elevation and security.** The native helper checks `UIA_IsPasswordPropertyId` before
+reading a control's name, automation id, help text or value; a password field's value is never
+read and the field itself is omitted from the model observation and refused for click/type. Every
+observation, action and target selection re-probes the target process (token elevation, security
+process/title lists, input desktop) and the window's pid; a changed pid, closed window, elevated
+or security window cancels the task and clears the target.
+
+**Confirmation and action safety.** Actions whose target text matches send, delete, pay or
+overwrite words (en/zh: send/submit/发送/提交, delete/remove/clear/删除/清空, pay/buy/checkout/支付/
+下单, save/replace/overwrite/保存/覆盖) and typing into a non-empty or unknown edit field produce a
+`cua_action` confirmation card that defaults to deny: nothing is dispatched until the user
+explicitly allows it by click or speech; deny, no answer, stop, Esc, call end or a new command
+drops the card. A voice allow still needs user speech after the card appeared. Before every action
+(including a confirmed one after quiet) the state machine takes a fresh UIA observation, resolves
+the target by stable `role + AutomationId + name` signature (never old refs or coordinates), and
+the native helper re-observes and re-checks the gate immediately before the UIA pattern call.
+Missing, disabled, ambiguous or password targets decline without dispatch. A shared atomic cancel
+epoch is bumped by stop, Esc, call end, target change, disable and a new command; the native helper
+checks that epoch, `GetAsyncKeyState(VK_ESCAPE)` and `GetLastInputInfo` immediately before a
+pattern call, so nothing is dispatched after cancel/Esc/call end (an already-dispatched pattern is
+not undone).
+
+**Pause, stop and action record.** A background monitor polls the real OS input state about every
+120 ms; recent mouse or keyboard input (under 650 ms quiet) pauses observation and dispatch with
+retry after quiet. Placing a confirmation-click or typed command waits for quiet before
+observing/acting. The Live page shows a visible Stop button while Pilot mode is on and a short
+record of recent actions (click/type, target name, outcome/pattern, paused or blocked state); raw
+typed text and password values are never stored — only the character count for typed actions. Stop
+or call end clears the task and cards while keeping the record.
+
+**Limits and not verified.** Windows only (other platforms report `cua_windows_only`); standard
+UIA controls only, with no coordinate mouse fallback for custom-drawn canvases, no multi-window
+sequences and no elevation/UAC bypass. The target selection and enabled switch are not persisted
+across app restarts. Voice relies on the local caption worker being available. Live verification
+of a real UAC/elevated window and real global input during a target action are covered by policy
+and forced-gate tests, not by a live UAC prompt or injected input.
+
 ## Verification
 
 - `cargo test -p plinth-desktop --lib real::live::tests` — fake `/backend` server tests (init

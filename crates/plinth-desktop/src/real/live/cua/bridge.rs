@@ -182,7 +182,7 @@ pub async fn typed_command(app: &Arc<App>, handle: &AppHandle, text: &str, _fram
     app.live.voice.note_text();
     let (generation, conversation_id) = {
         let session = app.live.session.lock().await;
-        let Some(s) = session.as_ref() else { return Err(coded_cua(&CuaError::plain(codes::NO_TASK)).replace("cua_no_task", "live_no_session")); };
+        let Some(s) = session.as_ref() else { return Err(json!({ "code": "live_no_session", "params": { "detail": "" } }).to_string()); };
         if s.closed.load(Ordering::SeqCst) { return Err(json!({ "code": "live_no_session", "params": { "detail": "session is closed" } }).to_string()); }
         (s.generation, s.conversation_id.clone())
     };
@@ -335,6 +335,7 @@ pub async fn handle_tool(app: Arc<App>, handle: AppHandle, call_id: String, call
 /// Live confirmation card click or voice answer. Deny never dispatches. Allow arms the action,
 /// waits for input quiet and dispatches through the state machine's revalidation.
 pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool) -> Result<Value, String> {
+    let task_before = app.live.cua.active_task().map(|t| t.id);
     let cua = app.live.cua.clone();
     let id_owned = id.to_string();
     let res = tokio::task::spawn_blocking(move || cua.confirm_card(&id_owned, allow, now_ms())).await
@@ -357,12 +358,12 @@ pub async fn confirm(app: &Arc<App>, handle: &AppHandle, id: &str, allow: bool) 
     let h = handle.clone();
     let id2 = id.to_string();
     tauri::async_runtime::spawn(async move {
-        execute_confirmed_after_quiet(a, h, id2).await;
+        execute_confirmed_after_quiet(a, h, id2, task_before).await;
     });
     Ok(json!({ "status": "confirmed", "id": id, "pending": true }))
 }
 
-async fn execute_confirmed_after_quiet(app: Arc<App>, handle: AppHandle, id: String) {
+async fn execute_confirmed_after_quiet(app: Arc<App>, handle: AppHandle, id: String, task_before: Option<u64>) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     let mut final_outcome: Option<ToolOutcome> = None;
     loop {
@@ -403,6 +404,11 @@ async fn execute_confirmed_after_quiet(app: Arc<App>, handle: AppHandle, id: Str
         None => return,
     };
     emit_status(&app, &handle);
+    // A new command, cancel, stop or call end replaced/cleared the task while waiting: never
+    // deliver a stale confirmation result into the new turn.
+    if app.live.cua.active_task().map(|t| t.id) != task_before {
+        return;
+    }
     let content = if outcome.status == "ok" {
         match (&outcome.observation, app.live.cua.active_task()) {
             (Some(obs), Some(task)) => render_pilot_turn(&task.transcript, obs, Some(&tool_summary(&outcome))),
