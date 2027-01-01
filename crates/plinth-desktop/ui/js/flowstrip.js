@@ -7,17 +7,16 @@
 import { t } from './i18n.js';
 import { ico } from './util.js';
 import { steps, transferStep } from './tutorial.js';
+import { selectionRow } from './libselection.js';
 
 export const FLOW_STEPS = ['model', 'engine', 'params', 'start'];
 const ICON = { model: 'discover', engine: 'cpu', params: 'tuning', start: 'start' };
 const NAME = { model: 'flow.model', engine: 'flow.engine', params: 'flow.params', start: 'flow.start' };
 
-/** Whether the selected model's file is on this PC. Mirrors the store's library-row identity (repo + file name)
- *  without importing the store: the strip only needs "could it start now", never the selection machinery. */
-const hasLocalFile = (S) => {
-  const file = S.current?.file;
-  return !!file && (S.library || []).some((l) => (l.files || []).some((f) => f.name === file));
-};
+/** Whether the selected model's file is on this PC. Asks the store's own selection predicate (js/libselection.js,
+ *  the body of `librarySelection`) so the strip agrees with the launch panel down to repo, revision, library id and
+ *  the native-pack `.strata` companion — a same-named file in another repository never counts as ready. */
+const hasLocalFile = (S) => !!(S.current?.repo && S.current?.file && selectionRow(S, S.current));
 
 /**
  * Which step the person is on, from the state alone:
@@ -74,8 +73,10 @@ export function flowState(S) {
 
 /**
  * Where a step click goes. The model, engine and parameters steps use the tutorial's own routes; the start step
- * follows the state: chat while running, the downloads page while a transfer or a start is going, the logs after a
- * failure, Prepare while the files are not here yet, and this page (its Start button) when everything is ready.
+ * follows the state and keeps the tutorial's destinations for a failure: chat while running, the downloads page
+ * while a transfer or a start is going, Prepare for a failed launch (its recovery controls), the downloads page
+ * for a failed or cancelled download, the logs for an instance error, Prepare while the files are not here yet,
+ * and this page (its Start button) when everything is ready.
  */
 export function flowTarget(step, S) {
   switch (step) {
@@ -85,8 +86,10 @@ export function flowTarget(step, S) {
     case 'start': {
       const st = flowState(S);
       if (st.running) return 'chat';
-      if (st.transfer === 'progress' || st.transfer === 'waiting') return 'downloads';
-      if (st.failed) return 'monitor/logs';
+      if (st.transfer === 'progress' || st.transfer === 'waiting') return steps.progress[0];
+      if (st.transfer === 'recovery') return steps.recovery[0];
+      if (st.transfer === 'failed') return steps.failed[0];
+      if (S.instance?.state === 'error') return steps.logs[0];
       return st.ready ? 'workspace' : 'prepare';
     }
     default: return null;
@@ -101,7 +104,8 @@ export function flowStripHtml(S) {
     const isCurrent = st.current === step;
     const isDone = !isCurrent && st.done[step];
     const cls = isCurrent ? ' is-current' : isDone ? ' is-done' : '';
-    return `<li><button type="button" class="flow-step${cls}" data-action="flow-step" data-step="${step}"${isCurrent ? ' aria-current="step"' : ''}>`
+    // The stable id lets `redrawKeepFocus` put the keyboard focus back on the same step after a store event redraws.
+    return `<li><button type="button" class="flow-step${cls}" id="flow-step-${step}" data-action="flow-step" data-step="${step}"${isCurrent ? ' aria-current="step"' : ''}>`
       + `<span class="flow-badge">${ico(ICON[step], true)}</span>`
       + `<span class="flow-text"><span class="flow-name">${t(NAME[step])}</span>`
       + `<span class="flow-line">${t(st.line[step])}</span></span></button></li>`;

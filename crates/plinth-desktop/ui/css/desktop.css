@@ -757,6 +757,7 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
   --layout-content-max: 1240px;
   --layout-card-gap: 14px;
 }
+.studio-recent { display: flex; align-items: center; gap: var(--space-10); overflow-wrap: anywhere; }
 .studio-recent > div, #library-query { flex: 1; min-width: 0; }
 /* Issue #770: the workbench's four-step strip (choose model, choose engine, adjust parameters, start). One framed
    chip per step: icon, short name, one short status line. The step the person is on carries aria-current="step";

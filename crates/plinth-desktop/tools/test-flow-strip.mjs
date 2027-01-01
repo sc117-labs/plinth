@@ -9,7 +9,9 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { setCatalogs } from '../ui/js/i18n.js';
 import { FLOW_STEPS, flowState, flowTarget, flowStripHtml } from '../ui/js/flowstrip.js';
+import { redrawKeepFocus } from '../ui/js/motion.js';
 import { parse, TITLES } from '../ui/js/routes.js';
+import { installDom } from './mini-dom.mjs';
 
 const ui = new URL('../ui/', import.meta.url);
 const en = JSON.parse(readFileSync(new URL('i18n/en.json', ui), 'utf8'));
@@ -96,9 +98,67 @@ test('a transfer, a start under way and a failure all sit on the start step with
   assert.equal(failed.line.start, 'flow.failed');
   assert.equal(failed.done.start, false);
   assert.equal(flowTarget('start', { ...withModel, instance: { state: 'error' } }), 'monitor/logs');
-  // a failed launch keeps the guide on recovery, like the tutorial dock
-  const recovery = flowState({ ...withModel, run: { task_id: 't', error: { step: 'launch' } } });
-  assert.equal(recovery.line.start, 'flow.failed');
+  // a failed launch keeps the guide on recovery, like the tutorial dock: Start lands on Prepare's recovery controls
+  const recovery = { ...withModel, run: { task_id: 't', error: { step: 'launch' } } };
+  assert.equal(flowState(recovery).line.start, 'flow.failed');
+  assert.equal(flowTarget('start', recovery), 'prepare');
+  // a failed or cancelled download lands on the downloads page, not the logs
+  const failedDl = { ...withModel, run: { task_id: 't', error: { step: 'prepare' } } };
+  assert.equal(flowState(failedDl).line.start, 'flow.failed');
+  assert.equal(flowTarget('start', failedDl), 'downloads');
+  const cancelled = { ...withModel, run: { task_id: 't', cancelled: true } };
+  assert.equal(flowTarget('start', cancelled), 'downloads');
+});
+
+test('a step button keeps its id so a workspace refresh returns keyboard focus to it', () => {
+  const html = flowStripHtml(withModel);
+  for (const step of FLOW_STEPS) assert.match(html, new RegExp(`id="flow-step-${step}"`), step);
+  assert.equal([...html.matchAll(/id="flow-step-/g)].length, FLOW_STEPS.length);
+  // The workbench redraws through redrawKeepFocus, which restores focus only by id.
+  const { root } = installDom('<div data-view="workspace"></div>');
+  const view = root.querySelector('[data-view=workspace]');
+  view.innerHTML = html;
+  const before = view.querySelector('#flow-step-params');
+  before.focus();
+  assert.equal(document.activeElement, before);
+  const redrawn = redrawKeepFocus(view, () => {
+    view.innerHTML = flowStripHtml({ ...withModel, instance: { state: 'running' } });
+  });
+  assert.ok(redrawn && redrawn !== before, 'the redraw replaced the step button');
+  assert.equal(document.activeElement.id, 'flow-step-params', 'the same step has focus after the refresh');
+  assert.equal(redrawn.isConnected, true);
+});
+
+test('readiness follows the store\u0027s own row identity: repo, revision, library id and the .strata companion', () => {
+  // a same-named file in another repository is not this model: the strip must not say Ready
+  const otherRepo = { ...stopped, library: [{ repo: 'b/m', files: [{ name: 'm.gguf' }] }], current: chosen };
+  assert.equal(flowState(otherRepo).ready, false);
+  assert.equal(flowState(otherRepo).current, 'start');
+  assert.equal(flowState(otherRepo).line.start, 'flow.prepare');
+  assert.equal(flowTarget('start', otherRepo), 'prepare');
+  // a selection saved against a vanished library id is not the row either
+  const goneId = { ...stopped, library: [{ repo: 'a/m', files: [{ id: 'other', name: 'm.gguf' }] }],
+    current: { ...chosen, library_id: 'mine' } };
+  assert.equal(flowState(goneId).ready, false);
+  // a revision mismatch is not the row
+  const wrongRev = { ...stopped, library: [{ repo: 'a/m', revision: 'r2', files: [{ name: 'm.gguf' }] }],
+    current: { ...chosen, revision: 'r1' } };
+  assert.equal(flowState(wrongRev).ready, false);
+  // the row that does hold the id is ready, and its revision matches when the selection pins one
+  const rightId = { ...stopped, library: [{ repo: 'a/m', revision: 'r1', files: [{ id: 'mine', name: 'm.gguf' }] }],
+    current: { ...chosen, revision: 'r1', library_id: 'mine' } };
+  assert.equal(flowState(rightId).ready, true);
+  // a native pack's companion (.strata) counts for its model even when its file name differs from the listed pack
+  const pack = { ...stopped, library: [{ repo: 'a/m', engine: 'strata', files: [{ id: 'p1', name: 'model.strata' }] }],
+    current: { repo: 'a/m', file: 'MTP/draft.strata', engine: 'strata', library_id: 'p1' } };
+  assert.equal(flowState(pack).ready, true);
+  // the old repo/file identity gets the same companion match for a pinned revision
+  const legacyPack = { ...stopped, library: [{ repo: 'a/m', revision: 'r1', engine: 'strata', files: [{ name: 'model.strata' }] }],
+    current: { repo: 'a/m', file: 'MTP/draft.strata', engine: 'strata', revision: 'r1' } };
+  assert.equal(flowState(legacyPack).ready, true);
+  // the strip and the launch panel share one predicate: js/libselection.js is store.js's own librarySelection body
+  const store = readFileSync(new URL('js/store.js', ui), 'utf8');
+  assert.match(store, /librarySelection = \(cur\) => selectionRow\(S, cur\)/);
 });
 
 test('the markup frames every step, marks exactly the current one and words it in both languages', () => {
@@ -145,4 +205,8 @@ test('the workbench shows the strip and no second numbered guide next to it', ()
   const motion = readFileSync(new URL('js/motion.js', ui), 'utf8');
   assert.doesNotMatch(motion, /\.next-step/);
   assert.match(motion, /\.flow-step/);
+  // the recent-model rows keep the layout the shared rule used to give them
+  const css = readFileSync(new URL('css/desktop.css', ui), 'utf8');
+  assert.match(css, /\.studio-recent \{[^}]*display: flex/);
+  assert.match(css, /\.studio-recent > div, #library-query \{ flex: 1; min-width: 0; \}/);
 });

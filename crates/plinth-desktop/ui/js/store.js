@@ -1,6 +1,7 @@
 // App state, filled from Rust commands and kept fresh by Rust events.
 import { api, listen } from './api.js';
 import { recordRun, ended, sameVersion } from './downloadreg.js';
+import { selectionRow } from './libselection.js';
 import { sameLibrary } from './libroot.js';
 import { t } from './i18n.js';
 import { toast } from './util.js';
@@ -343,23 +344,9 @@ export const withPackEngine = (sel) => {
   return next;
 };
 
-/** The library row a selection names: only the row that holds the selection's own file id when the selection carries one
- *  (a file id names the folder too), otherwise the old repo/file/revision identity. A row that has gone since the
- *  selection was saved is not a row: no other folder of the repository, and never `main`, stands in for it. */
-export const librarySelection = (cur) => {
-  if (!cur) return null;
-  if (cur.library_id) {
-    return S.library.find((l) => l.repo === cur.repo && (l.files || []).some((f) => f.id === cur.library_id && (f.name === cur.file
-      // A selection saved for a native pack's companion (`MTP/…strata`, `Vision.strata`) still belongs to that model.
-      || (/\.strata$/i.test(cur.file || '') && /\.strata$/i.test(f.name)))));
-  }
-  return S.library.find((l) => l.repo === cur.repo
-    && (cur.revision ? l.revision === cur.revision : !l.revision || l.engine)
-    && (l.files.some((f) => f.name === cur.file)
-      // A selection saved for a native pack's companion (`MTP/…strata`, `Vision.strata`) still belongs to that model: the
-      // library row lists the pack, and the backend prepares the main pack beside it (issues #75 and #94).
-      || (/\.strata$/i.test(cur.file || '') && l.files.some((f) => /\.strata$/i.test(f.name)))));
-};
+/** The library row a selection names — the shared pure predicate lives in js/libselection.js so the workbench's
+ *  four-step strip (issue #770) can ask the same question without importing the store. */
+export const librarySelection = (cur) => selectionRow(S, cur);
 
 export function selectedCard(cur) {
   if (!cur) return null;
