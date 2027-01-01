@@ -1484,7 +1484,7 @@ fn component_status_reports_the_pinned_release_and_hides_unsupported_hardware() 
         assert_eq!(st["asset"]["name"], "plinth-live-engine-windows-x64-cuda13.4-sm75-sm80-sm86-sm89-sm120.zip");
         assert!(st["asset"]["url"].as_str().unwrap().contains("/releases/download/v0.1.1/"));
     }
-    // RTX 50 / sm_120 is tested too (the v0.1.1 bundle passed on the RTX 5080 laptop on 2027-01-01): no warning.
+    // RTX 50 / sm_120 is tested too (sm_120 was tested on an RTX 5080 Laptop on 2027-01-01): no warning.
     let tested_50 = Arc::new(App::for_test(&d.path().join("profile-tested-50")));
     let mut rtx5080 = super::gpu("RTX 5080", 16_000, "GPU-tested-50");
     rtx5080.compute_capability = Some("12.0".into());
