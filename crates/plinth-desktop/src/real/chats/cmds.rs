@@ -747,7 +747,7 @@ pub(super) async fn tools_save_search(app: &App, req: SaveSearchReq) -> Result<V
         return Ok(json!({ "search": search }));
     }
     let Some(provider) = req.provider.as_deref().and_then(super::search::Provider::parse) else {
-        return Err(coded(Code::ChatNotAccepted, &[("detail", json!("provider must be brave or bocha"))]));
+        return Err(coded(Code::ChatNotAccepted, &[("detail", json!("provider must be auto, brave, bocha, tinyfish, anysearch, tavily, exa, serper or zhipu"))]));
     };
     let search = app.chats.save_search(Some(provider), req.key, false).await?;
     Ok(json!({ "search": search }))

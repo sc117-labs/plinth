@@ -19,45 +19,21 @@ pub(super) struct ApprovedSearch {
 }
 
 /// Checks a search request from the extension before it is shown or approved. Only the one query argument is accepted.
-pub(crate) fn prepare_request(input: &Value, enabled: bool, available: bool) -> Result<String, String> {
-    if !enabled || !available {
-        return Err("联网搜索没有在本对话启用或搜索服务不可用，这次调用没有发出。".to_string());
-    }
-    let Some(query) = input.get("query").and_then(Value::as_str) else {
-        return Err("工具参数无效：需要一个非空的 query 字符串，没有发出。".to_string());
-    };
-    if query.trim().is_empty() {
-        return Err("工具参数无效：需要一个非空的 query 字符串，没有发出。".to_string());
-    }
-    Ok(query.to_string())
+pub(super) fn prepare_request(input: &Value, enabled: bool, available: bool) -> Result<String, String> {
+    search::prepare_request(input, enabled, available)
 }
 
-/// Re-reads the saved search service right before a confirmed call is sent. The switch is checked by the caller.
+/// Re-reads the saved search settings right before a confirmed call is sent. The switch is checked by the caller.
 /// Any change to the provider or the key means the confirmation no longer covers what would be sent. Errors carry a
 /// message for the tool card and a log line with the host only.
-pub(crate) fn check_config(initial: Option<&search::Config>, fresh: Option<search::Config>) -> Result<search::Config, (String, String)> {
-    match (initial, fresh) {
-        (Some(old), Some(now)) if now.provider != old.provider => Err((
-            format!("搜索服务已从 {} 换成 {}，这次调用没有发出。", old.provider.host(), now.provider.host()),
-            format!("A Pi search was not sent: the search service changed from {} to {} while it waited", old.provider.host(), now.provider.host()),
-        )),
-        (Some(old), Some(now)) if now.key != old.key => Err((
-            "搜索服务的密钥已更换，这次调用没有发出。".to_string(),
-            format!("A Pi search was not sent: the search service key changed for {} while it waited", old.provider.host()),
-        )),
-        (Some(_), Some(now)) => Ok(now),
-        (Some(_), None) => Err((
-            "搜索服务已被清除或密钥已删除，这次调用没有发出。".to_string(),
-            "A Pi search was not sent: the search service or its key was removed while it waited".to_string(),
-        )),
-        (None, _) => Err(("搜索服务没有配置。".to_string(), "A Pi search was not sent: no search service is configured".to_string())),
-    }
+pub(super) fn check_config(initial: Option<&search::Config>, fresh: Option<search::Config>) -> Result<search::Config, (String, String)> {
+    search::check_config(initial, fresh)
 }
 
 /// Destination of a remembered permission for web search: the same local route key as ordinary chat (model alias and
 /// file) plus the search provider host.
 pub(super) fn destination(alias: &str, file: &str, host: &str) -> String {
-    format!("local|{alias}|{file}|search:{host}")
+    search::destination(alias, file, host)
 }
 
 /// The value returned to the extension for one executed (or refused) search call.

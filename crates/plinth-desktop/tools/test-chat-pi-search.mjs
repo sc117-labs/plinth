@@ -33,7 +33,7 @@ beforeEach(async () => {
   S.instance = { ...PI_MODEL };
   S.settings = { data_dir: 'C:\\PlinthData' };
   tools.setCaps(null);
-  Object.assign(tools.lib, { loaded: false, loading: null, error: null, search: { configured: false, provider: null, host: null }, mcp: [] });
+  Object.assign(tools.lib, { loaded: false, loading: null, error: null, search: { configured: false, provider: 'auto', host: 'www.bing.com', has_key: false, keys: {}, providers: [] }, mcp: [] });
   chats.start();
   Object.assign(S.chat, {
     draft: '', attachments: [], queue: [], error: null, temporary: false, editing: null, busy: false, sending: false,
@@ -46,7 +46,7 @@ beforeEach(async () => {
 const readyPiSearch = async ({ search = null, searchOn = true, permission = null } = {}) => {
   fake.piInstalled = true;
   fake.search = search;
-  Object.assign(tools.lib, { loaded: false, loading: null, error: null, search: { configured: false, provider: null, host: null }, mcp: [] });
+  Object.assign(tools.lib, { loaded: false, loading: null, error: null, search: { configured: false, provider: 'auto', host: 'www.bing.com', has_key: false, keys: {}, providers: [] }, mcp: [] });
   const settings = { mode: 'pi', params: {}, workspace: WS };
   if (permission) settings.pi_permission = permission;
   const c = await h.open([['q', 'a']], { target: TARGET, settings, tools: { search: searchOn, mcp: [] } });
@@ -98,16 +98,17 @@ test('Pi mode shows the shared Tools menu with the saved search service, toggles
   assert.equal($('#chat-part-dest').textContent.includes('api.search.brave.com'), false);
 });
 
-test('without a saved search service Pi search stays off and the menu says a key is needed', async () => {
+test('without a saved search service Pi search works through the auto browser entry and says where words go', async () => {
   await readyPiSearch({ search: null, searchOn: true });
-  assert.equal(tools.searchOn(S.chat), false, 'no service means search does not claim to work');
+  assert.equal(tools.searchOn(S.chat), true, 'the auto browser entry means search works without a key');
   assert.ok($('#chat-part-tools #chat-tools-button'), 'the tools button is still shown');
-  assert.equal($('#chat-part-dest').textContent.includes('api.search.brave.com'), false);
+  assert.match($('#chat-part-dest').textContent, /www\.bing\.com/);
   await act('chat-tools-open');
   const menu = $('#chat-tools');
   const box = menu.querySelector('#chat-tools-search');
-  assert.ok(box && box.disabled, 'search cannot be turned on without a key');
-  assert.match(menu.textContent, /Add a search service key first/i);
+  assert.ok(box && !box.disabled, 'search can be turned on without a key');
+  assert.match(menu.textContent, /Auto \(browser\)/i);
+  assert.equal(menu.querySelector('[data-action="chat-search-settings"]') !== null, true, 'settings stay available everywhere');
 });
 
 test('a Pi search call asks with the full query, search host, remember option and honest Pi search wording', async () => {

@@ -587,9 +587,9 @@ async fn a_grant_is_ignored_when_the_search_provider_changes() {
     finish(&mut conn, "stop", None).await;
     let done = rig.done(&t["request"]).await;
     assert_eq!(cmds::get(&rig.app, id).await.unwrap()["grants"], json!([{ "server": "search", "tool": "web_search" }]));
-    // 换到博查：旧密钥删掉，授权清掉
+    // 换到博查：旧密钥保留（每家一个槽），授权清掉
     rig.save_search(Some("bocha"), Some("bocha-new-key"), false).await.unwrap();
-    assert_eq!(rig.app.chats.search_secrets.get("chat_search_key_brave").unwrap(), None);
+    assert_eq!(rig.app.chats.search_secrets.get("chat_search_key_brave").unwrap().as_deref(), Some(SEARCH_KEY));
     assert_eq!(rig.app.chats.search_secrets.get("chat_search_key_bocha").unwrap().as_deref(), Some("bocha-new-key"));
     assert_eq!(cmds::get(&rig.app, id).await.unwrap()["grants"], json!([]));
     let t2 = rig.send(id, t["reply"].as_i64(), done["version"].as_i64().unwrap(), "again").await;
@@ -619,33 +619,54 @@ async fn a_grant_is_ignored_when_the_search_provider_changes() {
 #[tokio::test]
 async fn search_settings_are_saved_read_and_cleared_without_network_or_key_leaks() {
     let rig = rig();
-    assert_eq!(cmds::tools_get(&rig.app).await.unwrap(), json!({ "search": { "configured": false, "provider": null, "host": null }, "mcp": [] }));
+    let initial = cmds::tools_get(&rig.app).await.unwrap();
+    assert_eq!(initial["mcp"], json!([]));
+    assert_eq!((initial["search"]["configured"].as_bool(), initial["search"]["provider"].as_str(), initial["search"]["host"].as_str()), (Some(false), Some("auto"), Some("www.bing.com")));
+    assert_eq!(initial["search"]["keys"]["brave"], false);
     let saved = rig.save_search(Some("brave"), Some(SEARCH_KEY), false).await.unwrap();
-    assert_eq!(saved, json!({ "search": { "configured": true, "provider": "brave", "host": "api.search.brave.com" } }));
+    assert_eq!((saved["search"]["configured"].as_bool(), saved["search"]["provider"].as_str(), saved["search"]["host"].as_str(), saved["search"]["has_key"].as_bool()), (Some(true), Some("brave"), Some("api.search.brave.com"), Some(true)));
     assert!(!saved.to_string().contains(SEARCH_KEY));
     assert_eq!(rig.app.chats.search_secrets.get("chat_search_key_brave").unwrap().as_deref(), Some(SEARCH_KEY));
-    assert_eq!(cmds::tools_get(&rig.app).await.unwrap()["search"], json!({ "configured": true, "provider": "brave", "host": "api.search.brave.com" }));
+    assert_eq!(cmds::tools_get(&rig.app).await.unwrap()["search"]["provider"], "brave");
     // 同一家、不给 key：保留已存密钥
     assert_eq!(rig.save_search(Some("brave"), None, false).await.unwrap()["search"]["configured"], true);
     assert_eq!(rig.app.chats.search_secrets.get("chat_search_key_brave").unwrap().as_deref(), Some(SEARCH_KEY));
-    // 换一家、没给 key：拒绝
+    // 换一家、没给 key 且没有存过它自己的 key：拒绝
     assert_eq!(code(rig.save_search(Some("bocha"), None, false).await), Code::ChatSearchKey);
-    // 空密钥或带空白的密钥：拒绝
+    // 空密钥或带空白的密钥：拒绝（AnySearch 的密钥可选，另外验）
     for bad in ["", " ", "sk-bad key", "sk-隐藏"] {
         assert_eq!(code(rig.save_search(Some("bocha"), Some(bad), false).await), Code::ChatSearchKey, "{bad:?}");
     }
-    // 不做的服务（Tavily）与未知 provider
-    assert_eq!(code(rig.save_search(Some("tavily"), Some("tvly-x"), false).await), Code::ChatNotAccepted);
+    // 未知 provider 和没指定 provider：拒绝
+    assert_eq!(code(rig.save_search(Some("unknown"), Some("x"), false).await), Code::ChatNotAccepted);
     assert_eq!(code(rig.save_search(None, None, false).await), Code::ChatNotAccepted);
-    // 换到博查：旧密钥删除
+    // 换到博查：两家各自保留密钥，状态只回显不保存密钥的标记
     let saved = rig.save_search(Some("bocha"), Some("bocha-key-123"), false).await.unwrap();
-    assert_eq!(saved["search"], json!({ "configured": true, "provider": "bocha", "host": "api.bocha.cn" }));
-    assert_eq!(rig.app.chats.search_secrets.get("chat_search_key_brave").unwrap(), None);
+    assert_eq!((saved["search"]["provider"].as_str(), saved["search"]["host"].as_str()), (Some("bocha"), Some("api.bocha.cn")));
+    assert_eq!(saved["search"]["keys"]["brave"], true);
+    assert_eq!(saved["search"]["keys"]["bocha"], true);
+    assert!(!saved.to_string().contains("bocha-key-123"));
+    assert_eq!(rig.app.chats.search_secrets.get("chat_search_key_brave").unwrap().as_deref(), Some(SEARCH_KEY));
     assert_eq!(rig.app.chats.search_secrets.get("chat_search_key_bocha").unwrap().as_deref(), Some("bocha-key-123"));
-    // 清掉
+    // 换回 Brave 不用重新填 key；自动（浏览器）是真实选项，密钥保留但不使用
+    assert_eq!(rig.save_search(Some("brave"), None, false).await.unwrap()["search"]["provider"], "brave");
+    let auto = rig.save_search(Some("auto"), None, false).await.unwrap();
+    assert_eq!((auto["search"]["configured"].as_bool(), auto["search"]["provider"].as_str(), auto["search"]["host"].as_str()), (Some(false), Some("auto"), Some("www.bing.com")));
+    // AnySearch 不需要 key
+    let any = rig.save_search(Some("anysearch"), None, false).await.unwrap();
+    assert_eq!((any["search"]["provider"].as_str(), any["search"]["has_key"].as_bool()), (Some("anysearch"), Some(false)));
+    // 新增的其它服务也能保存自己的密钥
+    for (provider, key) in [("tinyfish", "tf-key"), ("tavily", "tvly-key"), ("exa", "exa-key"), ("serper", "serper-key"), ("zhipu", "zhipu-key")] {
+        let s = rig.save_search(Some(provider), Some(key), false).await.unwrap();
+        assert_eq!(s["search"]["provider"], provider);
+        assert_eq!(rig.app.chats.search_secrets.get(&format!("chat_search_key_{provider}")).unwrap().as_deref(), Some(key));
+    }
+    // 清掉回到自动（浏览器）
     let cleared = rig.save_search(None, None, true).await.unwrap();
-    assert_eq!(cleared, json!({ "search": { "configured": false, "provider": null, "host": null } }));
-    assert_eq!(rig.app.chats.search_secrets.get("chat_search_key_bocha").unwrap(), None);
+    assert_eq!((cleared["search"]["configured"].as_bool(), cleared["search"]["provider"].as_str(), cleared["search"]["host"].as_str()), (Some(false), Some("auto"), Some("www.bing.com")));
+    for p in ["brave", "bocha", "tinyfish", "anysearch", "tavily", "exa", "serper", "zhipu"] {
+        assert_eq!(rig.app.chats.search_secrets.get(&format!("chat_search_key_{p}")).unwrap(), None);
+    }
     // clear 和 provider/key 不能混用
     assert_eq!(code(rig.save_search(Some("brave"), None, true).await), Code::ChatNotAccepted);
 }
@@ -919,7 +940,7 @@ async fn changing_or_clearing_the_search_service_while_a_call_waits_fails_it_wit
     assert_eq!(rig.tool_event().await["call"]["status"], "running");
     let failed2 = rig.tool_event().await;
     assert_eq!((&failed2["call"]["status"], &failed2["call"]["is_error"]), (&json!("failed"), &json!(true)));
-    assert!(failed2["call"]["result"].as_str().unwrap().contains("清除"), "{:?}", failed2);
+    assert!(failed2["call"]["result"].as_str().unwrap().contains("www.bing.com"), "{:?}", failed2);
     search.nobody_comes().await;
     let mut conn = model.next().await;
     conn.begin().await;
@@ -1246,4 +1267,35 @@ async fn a_tool_only_reply_is_carried_in_later_history() {
     finish(&mut conn, "stop", None).await;
     rig.done(&t2["request"]).await;
     search.nobody_comes().await;
+}
+
+#[tokio::test]
+async fn a_conversation_with_no_key_searches_through_the_browser_fallback() {
+    let (mut rig, model, search) = (rig(), Server::new().await, Server::new().await);
+    rig.use_service(format!("http://{}", model.addr));
+    rig.search_at(&format!("http://{}", search.addr));
+    let (id, version) = rig.create_tools(pick(None), true).await;
+    let t = rig.send(id, None, version, "今天天气").await;
+    let mut conn = model.next().await;
+    assert_eq!(conn.body["tools"][0]["function"]["name"], "web_search", "no key still offers web_search");
+    conn.begin().await;
+    delta(&mut conn, json!({ "tool_calls": [{ "index": 0, "id": "c0", "function": { "name": "web_search", "arguments": "{\"query\":\"北京 天气\"}" } }] })).await;
+    finish(&mut conn, "tool_calls", None).await;
+    let waiting = rig.tool_event().await;
+    assert_eq!(waiting["call"]["status"], "awaiting");
+    allow(&rig, id, &t, 0, false).await;
+    rig.tool_event().await;
+    let sc = search.next().await;
+    assert!(sc.head.starts_with("GET /?q="), "auto browser fallback requests Bing directly when a test base is given: {}", sc.head);
+    assert!(sc.head.to_ascii_lowercase().contains("user-agent:"), "{}", sc.head);
+    sc.answer("200 OK", r#"<ol id="b_results"><li class="b_algo"><h2><a href="https://example.com/w">天气结果</a></h2><p>晴</p></li></ol>"#).await;
+    let done_tool = rig.tool_event().await;
+    assert_eq!((&done_tool["call"]["status"], &done_tool["call"]["is_error"]), (&json!("done"), &json!(false)));
+    assert!(done_tool["call"]["result"].as_str().unwrap().contains("1. 天气结果\n   https://example.com/w\n   晴"));
+    let mut conn = model.next().await;
+    conn.begin().await;
+    delta(&mut conn, json!({ "content": "晴。" })).await;
+    finish(&mut conn, "stop", None).await;
+    let done = rig.done(&t["request"]).await;
+    assert_eq!(done["status"], "done");
 }

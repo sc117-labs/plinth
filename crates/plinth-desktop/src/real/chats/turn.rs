@@ -368,7 +368,7 @@ pub(super) async fn start(app: &Arc<App>, page: Page, turn: Ask) -> Result<Value
         Route::Local(inst) => format!("local|{}|{}", inst.alias, inst.file),
         Route::Cloud { service, model } => format!("cloud|{}|{}|{}", service.key_ref, cloud::host(service), model),
     };
-    let search_dest = format!("{route_key}|search:{}", search.as_ref().map_or("", |c| c.provider.host()));
+    let search_dest = search::destination_key(&route_key, search.as_ref().map_or("", |c| c.provider.host()));
     let answer = json!({ "request": held.request, "conversation": conversation, "version": saved.version, "user": saved.user, "reply": saved.reply });
     let stop = held.stop.clone();
     let reply = Reply {
@@ -1330,23 +1330,14 @@ impl Reply {
             // 不把搜索词发给另一家服务，也不用已经删除的密钥。同一家的新密钥可以用，后面的调用也改用它。
             let fresh = self.app.chats.search_config().await;
             let mut refusal = None;
-            let config = match (self.search.clone(), fresh) {
-                (Some(old), Some(now)) if now.provider == old.provider => {
+            let config = match search::check_dispatch(self.search.as_ref(), fresh) {
+                Ok(now) => {
                     self.search = Some(now.clone());
                     Some(now)
                 }
-                (Some(old), Some(now)) => {
-                    (self.page.log)(format!("A search was not sent: the search service changed from {} to {} while it waited", old.provider.host(), now.provider.host()));
-                    refusal = Some(format!("搜索服务已从 {} 换成 {}，这次调用没有发出。", old.provider.host(), now.provider.host()));
-                    None
-                }
-                (Some(_), None) => {
-                    (self.page.log)("A search was not sent: the search service or its key was removed while it waited".into());
-                    refusal = Some("搜索服务已被清除或密钥已删除，这次调用没有发出。".into());
-                    None
-                }
-                (None, _) => {
-                    refusal = Some("搜索服务没有配置。".into());
+                Err((message, log)) => {
+                    (self.page.log)(log);
+                    refusal = Some(message);
                     None
                 }
             };

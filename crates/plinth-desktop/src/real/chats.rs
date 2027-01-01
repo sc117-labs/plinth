@@ -402,8 +402,9 @@ impl Chats {
         self.grants.lock().unwrap_or_else(|p| p.into_inner()).retain(|(_, server, _), _| server != "search");
     }
 
-    /// The saved search service with its key, for a turn that selected web search. `None` when there is none (or the
-    /// platform has nowhere to keep the key).
+    /// The saved search settings (provider and key, empty key for Auto or anonymous AnySearch), for a turn that
+    /// selected web search. Never `None`: with no API configured this is `Provider::Auto`, which searches through the
+    /// browser, so callers always have a working search without asking for a key.
     pub(crate) async fn search_config(&self) -> Option<search::Config> {
         #[cfg(test)]
         {
@@ -411,15 +412,16 @@ impl Chats {
             if let Some(rx) = gate {
                 let _ = rx.await;
             }
-            search::read(&self.search_secrets).ok().flatten()
+            Some(search::read(&self.search_secrets).unwrap_or_else(|_| search::Config::auto()))
         }
-        #[cfg(all(not(test), windows))]
+        #[cfg(all(not(test), any(windows, unix)))]
         {
-            tokio::task::spawn_blocking(|| search::with_store(|store| search::read(store))).await.ok().and_then(|r| r.ok()).flatten()
+            let read = tokio::task::spawn_blocking(|| search::with_store(|store| search::read(store))).await.ok().and_then(|r| r.ok());
+            Some(read.unwrap_or_else(search::Config::auto))
         }
-        #[cfg(all(not(test), not(windows)))]
+        #[cfg(all(not(test), not(any(windows, unix))))]
         {
-            None
+            Some(search::Config::auto())
         }
     }
 
@@ -442,36 +444,45 @@ impl Chats {
 
     /// What `chats_tools_get` shows about search: never the key.
     async fn search_state(&self) -> Result<Value, Coded> {
-        let config = self.search_config().await;
-        Ok(search::state_json(config.as_ref()))
+        #[cfg(test)]
+        {
+            search::state(&self.search_secrets)
+        }
+        #[cfg(all(not(test), any(windows, unix)))]
+        {
+            tokio::task::spawn_blocking(|| search::with_store(|store| search::state(store)))
+                .await
+                .map_err(|_| Coded::new(Code::ChatServiceUnreadable))?
+        }
+        #[cfg(all(not(test), not(any(windows, unix))))]
+        {
+            Ok(search::auto_state())
+        }
     }
 
-    /// Saves or clears the search service (`chats_tools_save_search`).
+    /// Saves or clears the search settings (`chats_tools_save_search`).
     async fn save_search(&self, provider: Option<search::Provider>, key: Option<String>, clear: bool) -> Result<Value, Coded> {
-        #[cfg(any(test, windows))]
-        {
-            let saved = {
-                #[cfg(test)]
-                {
-                    search::save(&self.search_secrets, provider, key.as_deref(), clear)?
-                }
-                #[cfg(all(not(test), windows))]
-                {
-                    tokio::task::spawn_blocking(move || search::with_store(|store| search::save(store, provider, key.as_deref(), clear)))
-                        .await
-                        .map_err(|_| Coded::new(Code::ChatServiceUnreadable))??
-                }
-            };
-            if saved.provider_changed {
-                self.forget_search_grants();
+        let saved = {
+            #[cfg(test)]
+            {
+                search::save(&self.search_secrets, provider, key.as_deref(), clear)?
             }
-            Ok(search::state_json(saved.config.as_ref()))
+            #[cfg(all(not(test), any(windows, unix)))]
+            {
+                tokio::task::spawn_blocking(move || search::with_store(|store| search::save(store, provider, key.as_deref(), clear)))
+                    .await
+                    .map_err(|_| Coded::new(Code::ChatServiceUnreadable))??
+            }
+            #[cfg(all(not(test), not(any(windows, unix))))]
+            {
+                let _ = (provider, key, clear);
+                return Err(Coded::new(Code::ChatServiceUnsupported));
+            }
+        };
+        if saved.provider_changed {
+            self.forget_search_grants();
         }
-        #[cfg(all(not(test), not(windows)))]
-        {
-            let _ = (provider, key, clear);
-            Err(Coded::new(Code::ChatServiceUnsupported))
-        }
+        self.search_state().await
     }
 
     /// The context files the current Pi process reported loading for a conversation, as paths only.
@@ -619,17 +630,17 @@ impl Page {
     }
 }
 
-/// Pi mode's web search request check, reused by Live's web_search tool so both refuse the same inputs.
+/// Shared web_search consent helpers for Live, reusing the same checks as Chat and Pi mode.
 pub(crate) fn search_prepare_request(input: &Value, enabled: bool, available: bool) -> Result<String, String> {
-    pi::search::prepare_request(input, enabled, available)
+    search::prepare_request(input, enabled, available)
 }
 
-/// The same post-confirmation service/key re-read as Pi mode: any provider or key change refuses the call.
+/// Re-reads the saved search settings after a confirmation: any provider or key change refuses the call.
 pub(crate) fn search_check_config(initial: Option<&search::Config>, fresh: Option<search::Config>) -> Result<search::Config, (String, String)> {
-    pi::search::check_config(initial, fresh)
+    search::check_config(initial, fresh)
 }
 
-/// The one web_search definition shared with Pi mode (same name, description and parameters).
+/// The one web_search definition shared with Chat and Pi mode (same name, description and parameters).
 pub(crate) fn web_search_definition() -> Value {
     tools::definitions()[0].clone()
 }

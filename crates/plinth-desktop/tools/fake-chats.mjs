@@ -30,8 +30,9 @@ export class FakeChats {
     this.library = { default: 'plain', assistants: [{ id: 'plain', name: '', system_prompt: '', params: {}, cover: 'dawn' }], snippets: [] };
     this.damaged = null;
     this.covers = new Map();
-    /** The saved web search service, with its key in memory only: `chats_tools_get` never returns the key. */
+    /** The saved web search settings, with keys in memory only: `chats_tools_get` never returns a key. */
     this.search = null;
+    this.searchKeys = {};
     /** The optional Pi component (off until an explicit install) and the folder `pick_folder` answers. */
     this.piInstalled = false;
     this.piSupported = true;
@@ -41,9 +42,37 @@ export class FakeChats {
     this.piTask = null;
     this.undoResult = null;
   }
-  static HOSTS = { brave: 'api.search.brave.com', bocha: 'api.bocha.cn' };
+  static PROVIDERS = ['auto', 'anysearch', 'tinyfish', 'brave', 'bocha', 'tavily', 'exa', 'serper', 'zhipu'];
+  static API_PROVIDERS = ['brave', 'bocha', 'tinyfish', 'anysearch', 'tavily', 'exa', 'serper', 'zhipu'];
+  static HOSTS = {
+    auto: 'www.bing.com', brave: 'api.search.brave.com', bocha: 'api.bocha.cn', tinyfish: 'api.search.tinyfish.ai',
+    anysearch: 'api.anysearch.com', tavily: 'api.tavily.com', exa: 'api.exa.ai', serper: 'google.serper.dev', zhipu: 'open.bigmodel.cn',
+  };
+  static KEY_URLS = {
+    brave: 'https://api-dashboard.search.brave.com/app/keys', bocha: 'https://open.bochaai.com/api-keys',
+    tinyfish: 'https://agent.tinyfish.ai/api-keys', anysearch: 'https://www.anysearch.com/console/api-keys',
+    tavily: 'https://app.tavily.com/home', exa: 'https://dashboard.exa.ai/api-keys',
+    serper: 'https://serper.dev/dashboard', zhipu: 'https://bigmodel.cn/apikey/platform',
+  };
+  static needsKey(provider) { return provider !== 'auto' && provider !== 'anysearch'; }
   searchState() {
-    return this.search ? { configured: true, provider: this.search.provider, host: FakeChats.HOSTS[this.search.provider] } : { configured: false, provider: null, host: null };
+    const active = this.search?.provider || 'auto';
+    const keys = {};
+    for (const provider of FakeChats.API_PROVIDERS) {
+      keys[provider] = !!(this.searchKeys?.[provider] || (active === provider && this.search?.key));
+    }
+    const activeKey = active === 'auto' ? '' : (this.search?.key ?? this.searchKeys?.[active] ?? '');
+    const hasKey = active !== 'auto' && !!activeKey;
+    return {
+      configured: active !== 'auto',
+      provider: active,
+      host: FakeChats.HOSTS[active],
+      has_key: hasKey,
+      keys,
+      providers: FakeChats.PROVIDERS.map((id) => ({
+        id, host: FakeChats.HOSTS[id], needs_key: FakeChats.needsKey(id), has_key: !!keys[id], key_url: FakeChats.KEY_URLS[id] || null,
+      })),
+    };
   }
   /** The whole in-memory backend as plain JSON, for a page reload in a proof (`restore` puts it back). */
   snapshot() {
@@ -51,6 +80,7 @@ export class FakeChats {
       conversations: [...this.conversations.values()].map((c) => ({ ...c, messages: [...c.messages.values()] })),
       running: [...this.running.entries()],
       search: this.search,
+      searchKeys: this.searchKeys,
       service: this.service,
       serviceModels: this.serviceModels,
       next: this.next,
@@ -68,6 +98,7 @@ export class FakeChats {
     }));
     this.running = new Map(s.running);
     this.search = s.search ?? null;
+    this.searchKeys = s.searchKeys ?? {};
     this.service = s.service ?? null;
     this.serviceModels = s.serviceModels || [];
     this.next = s.next;
@@ -302,18 +333,43 @@ export class FakeChats {
   chats_tools_save_search({ provider, key, clear } = {}) {
     if (clear) {
       if (provider != null || key != null) throw this.error('chat_not_accepted', { detail: 'clear cannot be combined with provider or key' });
-      const had = !!this.search;
+      const had = !!this.search || Object.keys(this.searchKeys || {}).length > 0;
       this.search = null;
+      this.searchKeys = {};
       if (had) for (const c of this.conversations.values()) c.grants = (c.grants || []).filter((g) => g.server !== 'search');
       return { search: this.searchState() };
     }
-    if (!provider || !(provider in FakeChats.HOSTS)) throw this.error('chat_not_accepted', { detail: 'provider must be brave or bocha' });
-    let k = key;
-    if (k == null) {
-      if (this.search?.provider === provider && this.search.key) k = this.search.key; else throw this.error('chat_search_key');
-    } else if (typeof k !== 'string' || !k || !/^[\x21-\x7e]{1,4096}$/.test(k)) throw this.error('chat_search_key');
-    const changed = this.search?.provider !== provider;
-    this.search = { provider, key: k };
+    if (!provider || !FakeChats.PROVIDERS.includes(provider)) throw this.error('chat_not_accepted', { detail: 'provider must be auto, brave, bocha, tinyfish, anysearch, tavily, exa, serper or zhipu' });
+    const oldActive = this.search?.provider || 'auto';
+    if (oldActive !== 'auto' && oldActive !== provider && this.search?.key) this.searchKeys[oldActive] = this.search.key;
+    if (provider === 'auto') {
+      if (key != null && key !== '') throw this.error('chat_not_accepted', { detail: 'auto search uses no key' });
+      this.search = null;
+    } else if (provider === 'anysearch') {
+      let k = key;
+      if (k === '') {
+        delete this.searchKeys.anysearch;
+      } else if (k == null) {
+        k = this.searchKeys.anysearch || '';
+      } else if (typeof k === 'string' && /^[\x21-\x7e]{1,4096}$/.test(k)) {
+        this.searchKeys.anysearch = k;
+      } else {
+        throw this.error('chat_search_key');
+      }
+      this.search = { provider, key: k || '' };
+    } else {
+      let k = key;
+      if (k == null) {
+        k = this.searchKeys[provider];
+        if (!k) throw this.error('chat_search_key');
+      } else if (typeof k !== 'string' || !k || !/^[\x21-\x7e]{1,4096}$/.test(k)) {
+        throw this.error('chat_search_key');
+      } else {
+        this.searchKeys[provider] = k;
+      }
+      this.search = { provider, key: k };
+    }
+    const changed = oldActive !== provider;
     if (changed) for (const c of this.conversations.values()) c.grants = (c.grants || []).filter((g) => g.server !== 'search');
     return { search: this.searchState() };
   }

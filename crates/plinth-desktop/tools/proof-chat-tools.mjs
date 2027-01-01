@@ -74,7 +74,14 @@ async function runLang(l) {
   const { page } = u;
 const shot = async (name) => { await u.frame(); await page.waitForTimeout(280); await page.screenshot({ path: resolve(out, `${name}.png`) }); };
 const openConv = async (id) => { await page.evaluate((id) => import('/js/screens/chat/chats.js').then((c) => c.open(id)), id); await page.waitForTimeout(60); await u.frame(); };
-const reset = () => page.evaluate(() => { fake.reset(); fake.service = null; sessionStorage.clear(); window.__plinth.S.hw = { gpus: [] }; });
+const reset = () => page.evaluate(async () => {
+  fake.reset();
+  fake.service = null;
+  sessionStorage.clear();
+  window.__plinth.S.hw = { gpus: [] };
+  const m = await import('/js/screens/chat/tools.js');
+  Object.assign(m.lib, { loaded: false, loading: null, error: null, search: { configured: false, provider: 'auto', host: 'www.bing.com', has_key: false, keys: {}, providers: [] }, mcp: [] });
+});
 const seed = (opts) => page.evaluate((opts) => {
   const target = opts.cloud
     ? { kind: 'service', service_id: 'ref-1', model: 'gpt-4o-mini', host: 'api.example.com', instance_alias: null }
@@ -109,19 +116,24 @@ const USAGE = { ttft_ms: 84.2, total_tokens: 512, completion_tokens: 431, prefil
   await u.lang(l);
   await u.theme('light');
 
-  /* ---------- 1. the Tools menu: no key -> settings -> key saved (never echoed) -> turned on ---------- */
+  /* ---------- 1. the Tools menu: auto browser needs no key -> settings -> key saved (never echoed) -> turned on ---------- */
   const cid = await seed({ title: w.title, turns: [], tools: { search: false, mcp: [] } });
   await openConv(cid);
   await page.click('#chat-tools-button');
   await page.waitForSelector('#chat-tools[popover]:popover-open, #chat-tools');
   await page.waitForFunction(() => document.querySelector('#chat-tools #chat-tools-search'));
-  ok(await page.evaluate(() => document.querySelector('#chat-tools-search').disabled), 'search cannot be turned on without a key');
+  ok(!(await page.evaluate(() => document.querySelector('#chat-tools-search').disabled)), 'search is available without a key through the auto browser entry');
   ok((await page.locator('#chat-tools').innerText()).length > 10, 'the menu has content');
   await page.click('#chat-tools [data-action="chat-search-settings"]');
   await page.waitForFunction(() => document.querySelector('#dlg-chat-search')?.open);
   const settingsText = await page.locator('#dlg-chat-search').innerText();
-  ok(/Brave Search API/.test(settingsText) && /Bocha/.test(settingsText), 'Brave and Bocha are offered');
-  ok(!/Tavily/i.test(settingsText), 'Tavily is not offered');
+  ok(await page.evaluate(() => ['auto', 'anysearch', 'tinyfish', 'brave', 'bocha', 'tavily', 'exa', 'serper', 'zhipu'].every((id) => !!document.querySelector(`#chat-search-${id}`))), 'compact tiles offer auto and every provider');
+  ok(!/\$5|0\.036|CNY|per search|own key|需自备/i.test(settingsText), 'no price lines or long hints');
+  ok(await page.evaluate(() => document.querySelector('#chat-search-auto')?.checked && !document.querySelector('#chat-search-key')), 'auto is the default and needs no key field');
+  await page.click('label[for="chat-search-brave"]');
+  await page.waitForSelector('#chat-search-key');
+  const link = await page.locator('[data-action="chat-search-key-link"]').getAttribute('data-url');
+  ok(link === 'https://api-dashboard.search.brave.com/app/keys', 'the selected provider has a link to its official key page');
   await page.fill('#chat-search-key', KEY);
   ok(await page.evaluate(() => !document.body.innerText.includes('BSA-mock-search-key')), 'a password field does not show the key as text');
   await page.click('[data-action="chat-search-save"]');
@@ -408,7 +420,7 @@ const USAGE = { ttft_ms: 84.2, total_tokens: 512, completion_tokens: 431, prefil
   await page.evaluate(() => { const [id] = [...fake.running.keys()]; });
   await page.waitForFunction(() => !fake.running.size);
 
-  /* ---------- 8. a platform without a key store, and a template without tools ---------- */
+  /* ---------- 8. a non-Windows platform still has the browser entry, and a template without tools ---------- */
   await reset();
   const menuCid = await seed({ title: w.title, turns: [], tools: { search: false, mcp: [] } });
   await openConv(menuCid);
@@ -416,10 +428,10 @@ const USAGE = { ttft_ms: 84.2, total_tokens: 512, completion_tokens: 431, prefil
   await page.click('#chat-tools-button');
   await page.waitForFunction(() => document.querySelector('#chat-tools #chat-tools-search'));
   const platMenu = await page.locator('#chat-tools').innerText();
-  ok(platMenu.includes(w.platform), 'a non-Windows platform says why web search is not available');
-  ok(await page.evaluate(() => document.querySelector('#chat-tools-search').disabled), 'and the search checkbox is disabled');
-  ok(await page.locator('#chat-tools [data-action="chat-search-settings"]').count() === 0, 'with no settings button');
-  await shot(`menu-platform-${l}`);
+  ok(platMenu.includes('www.bing.com'), 'a non-Windows platform still offers the auto browser entry');
+  ok(!(await page.evaluate(() => document.querySelector('#chat-tools-search').disabled)), 'the search checkbox works without a key store');
+  ok(await page.locator('#chat-tools [data-action="chat-search-settings"]').count() === 1, 'with the settings button');
+  await shot(`menu-nonwindows-${l}`);
   await page.keyboard.press('Escape');
   await page.evaluate(() => { window.__plinth.S.hw = { gpus: [] }; });
   await page.evaluate(() => {

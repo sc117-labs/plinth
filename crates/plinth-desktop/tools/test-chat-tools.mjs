@@ -20,22 +20,43 @@ async function waiting(h, call = {}) {
   return { c, id, tool };
 }
 
-test('the tools menu: no key means search cannot be turned on, and the settings add one without echoing it', async () => {
+test('the tools menu: auto browser works without a key; settings show compact tiles, one key field and a key link', async () => {
   const h = await chatPage();
   const c = await h.open([], { tools: { search: false, mcp: [] } });
   await h.act('chat-tools-open');
   const box = $('#chat-tools');
   assert.match(box.innerHTML, /chats|联网搜索|Web search/);
   const check = box.querySelector('#chat-tools-search');
-  assert.ok(check && check.disabled, 'search stays off until a key is saved');
-  assert.match(box.textContent, /search service key/i);
+  assert.ok(check && !check.disabled, 'search is available without a key through the auto browser entry');
+  assert.match(box.textContent, /Auto \(browser\)/);
+  assert.match(box.textContent, /www\.bing\.com/);
 
-  // settings: choose a provider, type a key, save; the key goes to the backend and nowhere in the page
+  // settings: auto is the default tile with no key field; all providers are compact tiles with at most one tag
   await h.act('chat-search-settings');
   const dlg = globalThis.document.querySelector('#dlg-chat-search');
-  assert.ok(dlg && dlg.innerHTML.includes('Brave Search API'), 'the dialog offers Brave');
-  assert.ok(dlg.innerHTML.includes('Bocha'), 'the dialog offers Bocha');
-  assert.ok(!dlg.innerHTML.includes('Tavily'), 'and no Tavily');
+  assert.ok(dlg && dlg.innerHTML.includes('Auto (browser)'), 'the dialog offers the auto browser default');
+  assert.equal(dlg.querySelector('#chat-search-auto')?.checked, true, 'auto is selected by default');
+  assert.equal(dlg.querySelector('#chat-search-key'), null, 'auto needs no key field');
+  for (const name of ['Auto (browser)', 'AnySearch', 'TinyFish', 'Brave Search', 'Bocha', 'Tavily', 'Exa', 'Serper', 'Zhipu Web Search']) {
+    assert.ok(dlg.textContent.includes(name), `the dialog offers ${name}`);
+  }
+  assert.equal(dlg.querySelectorAll('.chat-search-provider').length, 9, 'nine compact tiles');
+  assert.equal(dlg.querySelectorAll('.chat-search-tag').length, 6, 'at most one short tag per tagged tile');
+  assert.ok(dlg.textContent.includes('Free') && dlg.textContent.includes('China direct'));
+  assert.ok(!/\$5|CNY|per search|own key|account/i.test(dlg.textContent), 'no price lines or long hints');
+
+  // pick Brave: one key field and a link chip to its official key page opening through open_url
+  const radio = globalThis.document.querySelector('#chat-search-brave');
+  radio.checked = true;
+  h.chat.onChange({ target: radio });
+  assert.ok(globalThis.document.querySelector('#chat-search-key'), 'the selected provider gets one key field');
+  const link = globalThis.document.querySelector('[data-action="chat-search-key-link"]');
+  assert.equal(link?.dataset.url, 'https://api-dashboard.search.brave.com/app/keys');
+  let opened = null;
+  h.commands.open_url = (req) => { opened = req.url; return {}; };
+  await h.act('chat-search-key-link', link);
+  assert.equal(opened, 'https://api-dashboard.search.brave.com/app/keys', 'the link opens in the system browser through open_url');
+
   const KEY = 'BSA-very-secret-key-9876543210';
   globalThis.document.querySelector('#chat-search-key').value = KEY;
   await h.act('chat-search-save');
@@ -86,17 +107,41 @@ test('changing to another search service needs its own key, and removing the key
   assert.equal(h.fake.search, null);
 });
 
-test('a platform without a safe place for keys says so in the menu and offers no search settings', async () => {
+test('every API provider has its key page link, AnySearch works empty, and non-Windows still has the browser entry', async () => {
   const h = await chatPage();
-  await h.open([], { tools: { search: false, mcp: [] } });
   const before = h.S.hw;
   h.S.hw = { gpus: [], os: 'Linux 6.8' };
+  await h.open([], { tools: { search: false, mcp: [] } });
   await h.act('chat-tools-open');
   const menu = $('#chat-tools');
-  assert.match(menu.textContent, /no safe place to keep keys/i);
-  assert.equal(menu.querySelector('#chat-tools-search').disabled, true);
-  assert.equal(menu.querySelector('[data-action="chat-search-settings"]'), null);
+  assert.equal(menu.querySelector('#chat-tools-search').disabled, false, 'the browser entry is available on Linux too');
+  assert.ok(menu.querySelector('[data-action="chat-search-settings"]'), 'and settings stay available');
   h.S.hw = before;
+  await h.act('chat-search-settings');
+  const expected = {
+    anysearch: 'https://www.anysearch.com/console/api-keys',
+    tinyfish: 'https://agent.tinyfish.ai/api-keys',
+    brave: 'https://api-dashboard.search.brave.com/app/keys',
+    bocha: 'https://open.bochaai.com/api-keys',
+    tavily: 'https://app.tavily.com/home',
+    exa: 'https://dashboard.exa.ai/api-keys',
+    serper: 'https://serper.dev/dashboard',
+    zhipu: 'https://bigmodel.cn/apikey/platform',
+  };
+  for (const [id, url] of Object.entries(expected)) {
+    const radio = globalThis.document.querySelector(`#chat-search-${id}`);
+    radio.checked = true;
+    h.chat.onChange({ target: radio });
+    const link = globalThis.document.querySelector('[data-action="chat-search-key-link"]');
+    assert.equal(link?.dataset.url, url, id);
+  }
+  const any = globalThis.document.querySelector('#chat-search-anysearch');
+  any.checked = true;
+  h.chat.onChange({ target: any });
+  assert.match(globalThis.document.querySelector('#chat-search-key')?.getAttribute('placeholder') || '', /Optional/i);
+  await h.act('chat-search-save');
+  assert.deepEqual(h.calls('chats_tools_save_search').at(-1), { provider: 'anysearch' });
+  assert.equal(h.fake.search.provider, 'anysearch');
 });
 
 test('a model whose template takes no tools says so in the menu, and search is not active', async () => {
@@ -322,10 +367,16 @@ test('closing the search settings clears a typed key, and a typed key is cleared
   const h = await chatPage();
   await h.open([], { tools: { search: false, mcp: [] } });
   await h.act('chat-search-settings');
+  let radio = globalThis.document.querySelector('#chat-search-brave');
+  radio.checked = true;
+  h.chat.onChange({ target: radio });
   globalThis.document.querySelector('#chat-search-key').value = 'BSA-typed-then-cancelled-123456';
   await h.act('chat-search-close');
-  assert.equal(globalThis.document.querySelector('#chat-search-key')?.value || '', '', 'a cancelled key is not kept in the hidden dialog');
   await h.act('chat-search-settings');
+  radio = globalThis.document.querySelector('#chat-search-brave');
+  radio.checked = true;
+  h.chat.onChange({ target: radio });
+  assert.equal(globalThis.document.querySelector('#chat-search-key')?.value || '', '', 'a cancelled key is not kept in the hidden dialog');
   globalThis.document.querySelector('#chat-search-key').value = 'BSA-typed-then-saved-1234567890';
   await h.act('chat-search-save');
   assert.equal(globalThis.document.querySelector('#chat-search-key')?.value || '', '', 'a saved key is cleared from the field');
