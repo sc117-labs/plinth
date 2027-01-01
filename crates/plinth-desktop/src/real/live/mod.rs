@@ -1261,12 +1261,10 @@ pub async fn append_audio_with_speaking(app: &Arc<App>, audio_b64: &str, frame_b
             s.send(&json!({ "type": "input.append", "input": input }))?;
         }
     }
-    if !cua_listen {
-        // A real microphone unit means the call is driven by capture again, not by typing-mode on-demand units.
-        app.live.typing.store(false, Ordering::SeqCst);
-        app.live.typing_pending.store(false, Ordering::SeqCst);
-        app.live.typing_nudges.store(0, Ordering::SeqCst);
-    }
+    // A real microphone unit means the call is driven by capture again, not by typing-mode on-demand units.
+    app.live.typing.store(false, Ordering::SeqCst);
+    app.live.typing_pending.store(false, Ordering::SeqCst);
+    app.live.typing_nudges.store(0, Ordering::SeqCst);
     // In-memory copy for local captions; the bridge drops it while the model is audible.
     let pcm: Vec<f32> = audio.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
     app.live.speech.audio(pcm, model_speaking);
