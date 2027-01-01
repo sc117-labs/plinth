@@ -166,7 +166,7 @@ pub struct Conn {
     pub agent_id: String,
     pub client: Arc<AcpClient>,
     pub proc: AgentProcess,
-    pub version: Option<String>,
+    pub version: Mutex<Option<String>>,
     sessions: Mutex<HashMap<PathBuf, String>>,
     observed: Mutex<HashMap<String, Observed>>,
 }
@@ -1058,7 +1058,7 @@ impl Hub {
         let res = async {
             let sid = self.ensure_session(&conn, cwd, &cfg).await?;
             self.enforce_ask(&conn, &sid, &agent.ask, &cfg).await?;
-            Ok::<_, String>(conn.version.clone())
+            Ok::<_, String>(conn.version.lock().unwrap_or_else(|p| p.into_inner()).clone())
         }
         .await;
         conn.proc.kill();
@@ -1117,7 +1117,12 @@ impl Hub {
         let cfg = self.cfg();
         let (proc, stdout, stdin) = AgentProcess::spawn(&Launch { exe: &resolved.exe, args: resolved.args.clone(), cwd, env: resolved.env.clone() })?;
         let (client, rx) = AcpClient::new(stdout, stdin);
-        let mut conn = Conn { agent_id: agent_id.to_string(), client: client.clone(), proc, version: None, sessions: Mutex::new(HashMap::new()), observed: Mutex::new(HashMap::new()) };
+        let conn = Arc::new(Conn { agent_id: agent_id.to_string(), client: client.clone(), proc, version: Mutex::new(None), sessions: Mutex::new(HashMap::new()), observed: Mutex::new(HashMap::new()) });
+        // The pump is what resolves every response, in wire order after the notifications before it, so it starts
+        // before the first request is sent.
+        let hub = self.clone();
+        let c2 = conn.clone();
+        tokio::spawn(async move { hub.pump(c2, rx).await });
         let init = client.request("initialize", acp::initialize_params(), Some(cfg.init_timeout)).await;
         let init = match init {
             Ok(v) => v,
@@ -1131,11 +1136,7 @@ impl Hub {
             conn.proc.kill();
             return Err(format!("the agent speaks ACP version {}, Plinth needs version 1", init["protocolVersion"]));
         }
-        conn.version = init["agentInfo"]["version"].as_str().map(|s| s.chars().take(40).collect());
-        let conn = Arc::new(conn);
-        let hub = self.clone();
-        let c2 = conn.clone();
-        tokio::spawn(async move { hub.pump(c2, rx).await });
+        *conn.version.lock().unwrap_or_else(|p| p.into_inner()) = init["agentInfo"]["version"].as_str().map(|s| s.chars().take(40).collect());
         Ok(conn)
     }
 
@@ -1213,7 +1214,11 @@ impl Hub {
                         conn.client.respond_error(id, -32601, "method not supported by Plinth");
                     }
                 }
-                Inbound::Closed => break,
+                Inbound::Response { id, result } => conn.client.resolve(id, result),
+                Inbound::Closed => {
+                    conn.client.close_pending();
+                    break;
+                }
             }
         }
         self.on_conn_closed(&conn);
