@@ -129,7 +129,7 @@
 .live-confirms:has(.card ~ .card) .live-confirm-actions, .live-confirms:has(> div:not(:empty) ~ div:not(:empty)) .live-confirm-actions { position: static; }
 
 /* The agent bridge. Agent text is plain: it wraps anywhere and scrolls inside its own box. */
-.live-agent-panel { display: grid; min-height: 0; }
+.live-agent-panel { display: grid; gap: var(--layout-card-gap); min-height: 0; }
 .live-agent-run { gap: var(--space-8); color: var(--color-text); max-height: 34vh; overflow-y: auto; }
 .live-agent-run header, .live-agent-row header { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-start; gap: var(--space-8); }
 .live-agent-run p, .live-agent-card p, .live-agent-row p { margin: 0; }
@@ -144,7 +144,8 @@
 .live-agent-task { width: 100%; min-height: 4.5em; max-height: 30vh; resize: vertical; padding-block: var(--space-10); line-height: 1.5; }
 .live-agent-cloud { padding: var(--space-8) var(--space-12); border-radius: var(--radius-day-box); background: var(--color-badge-sand); color: var(--color-badge-ink); font: var(--type-meta); }
 .live-room .live-agent-run :focus-visible { outline-color: var(--color-ink); }
-.live-room:has(.live-agent-run) .live-orb { width: 6rem; margin-block: var(--space-10); }
+/* Task cards take the room of the orb: hide the whole module rather than clip it inside a short stage. */
+.live-room:has(.live-agent-run) .live-orb-module { display: none; }
 /* The panel takes the room of the idle explanations, never of the status itself. */
 .live-room:has(.live-agent-run) :is(.live-stage-sub, .live-resume) { display: none; }
 /* A card needs the room: the run shrinks to its heading and Stop. */

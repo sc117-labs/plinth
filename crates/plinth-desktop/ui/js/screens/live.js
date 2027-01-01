@@ -1434,12 +1434,14 @@ async function stopFlow() {
   const liveCall = session.isActive() || !!call.starting || !!call.detached || !!call.state.session;
   let keep = false;
   if (session.hasRunningTasks() && liveCall) {
-    // Default is Stop: the Stop button (Cancel) is focused, so Enter or Esc stops and never keeps by accident.
+    // Default is Stop: the Stop button (Cancel) is filled, focused and the keyboard default, so Enter or Esc
+    // stops and never keeps by accident.
     keep = await confirmDialog({
       title: t('live.end_tasks_title'),
       body: `<p>${esc(t('live.end_tasks_body'))}</p>`,
       ok: t('live.end_tasks_keep'),
       cancel: t('live.end_tasks_stop'),
+      cancelPrimary: true,
     });
   }
   await session.stop(keep);

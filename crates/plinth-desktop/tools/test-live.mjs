@@ -1497,7 +1497,9 @@ test('task activity: elapsed, steps, add-a-line by typing or voice, and the hang
   const call = read('js/live/call.js');
   const screen = read('js/screens/live.js');
   const api = read('js/api.js');
+  const util = read('js/util.js');
   const css = read('css/live.css');
+  const desktopCss = read('css/desktop.css');
   const hub = readFileSync(path.join(desktop, 'src/real/live/agent/hub.rs'), 'utf8');
   const websearch = readFileSync(path.join(desktop, 'src/real/live/websearch.rs'), 'utf8');
   const liveMod = readFileSync(path.join(desktop, 'src/real/live/mod.rs'), 'utf8');
@@ -1556,6 +1558,9 @@ test('task activity: elapsed, steps, add-a-line by typing or voice, and the hang
   assert.match(readFileSync(path.join(desktop, 'src/lib.rs'), 'utf8'), /mock_audio::live_task_line/);
   assert.match(css, /\.live-task-add/);
   assert.match(css, /\.live-task-lines/);
+  // Running task cards use the normal card gap, and the orb hides whole instead of being clipped.
+  assert.match(css, /\.live-agent-panel \{[^}]*gap: var\(--layout-card-gap\)/);
+  assert.match(css, /\.live-room:has\(\.live-agent-run\) \.live-orb-module \{ display: none; \}/);
 
   // Web task cards live outside the call state and update from live.web.status.
   assert.match(call, /webTasks: \[\]/);
@@ -1576,7 +1581,13 @@ test('task activity: elapsed, steps, add-a-line by typing or voice, and the hang
   assert.match(stopFlow, /confirmDialog\(\{/);
   assert.match(stopFlow, /ok: t\('live\.end_tasks_keep'\)/);
   assert.match(stopFlow, /cancel: t\('live\.end_tasks_stop'\)/);
+  assert.match(stopFlow, /cancelPrimary: true/);
   assert.match(stopFlow, /session\.stop\(keep\)/);
+  assert.match(util, /cancelPrimary = false/);
+  assert.match(util, /cancelPrimary \? 'btn-outline' : danger \? 'btn-danger' : 'btn-primary'/);
+  assert.match(util, /cancelPrimary \? 'btn-primary' : 'btn-ghost'/);
+  assert.match(util, /cancelb\.focus\(\)/);
+  assert.match(desktopCss, /#dlg-confirm #dc-cancel\.btn-primary:focus \{[^}]*outline: var\(--layout-focus-w\) solid var\(--color-focus\)/);
   assert.ok(stopFlow.indexOf("ok: t('live.end_tasks_keep')") < stopFlow.indexOf("cancel: t('live.end_tasks_stop')"));
   assert.match(screen, /live\.end_tasks_title/);
   assert.match(screen, /live\.end_tasks_body/);
@@ -1662,4 +1673,8 @@ test('task activity: elapsed, steps, add-a-line by typing or voice, and the hang
   assert.match(zh['live.end_tasks_stop'], /停/);
   assert.match(en['live.end_tasks_keep'], /finish/i);
   assert.match(en['live.end_tasks_stop'], /stop/i);
+  assert.ok(zh['live.end_tasks_body'].length <= 20, 'the Chinese dialog body stays one short line');
+  assert.ok(en['live.end_tasks_body'].length <= 40, 'the English dialog body stays one short line');
+  assert.match(zh['live.end_tasks_body'], /拒绝/);
+  assert.match(en['live.end_tasks_body'], /refused/i);
 });

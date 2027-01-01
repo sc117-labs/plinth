@@ -412,6 +412,8 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
 .notice.caution .grow { display: grid; gap: var(--space-4); min-width: 0; }
 .plain-list { display: grid; gap: var(--space-8); padding-left: var(--space-18); list-style: disc; }
 #dlg-confirm .code { margin: var(--space-8) 0; overflow-x: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+/* When Cancel is the safe default (filled primary), focus it visibly even after a pointer opened the dialog. */
+#dlg-confirm #dc-cancel.btn-primary:focus { outline: var(--layout-focus-w) solid var(--color-focus); outline-offset: var(--layout-focus-offset); }
 
 @media (prefers-reduced-motion: reduce) {
   .bar.indet > i, .slab-live[data-g="true"] .sl-dot { animation: none; }

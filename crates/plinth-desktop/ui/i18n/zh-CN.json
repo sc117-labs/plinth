@@ -5281,7 +5281,7 @@
   "live.web_state_failed": "搜索失败",
   "live.web_state_cancelled": "已停止",
   "live.end_tasks_title": "还有任务在运行",
-  "live.end_tasks_body": "要先让任务继续做完，还是现在就停掉？没回答的批准卡不会自动同意，需要批准的操作会被拒绝",
+  "live.end_tasks_body": "没批准的操作会被拒绝",
   "live.end_tasks_keep": "让它做完",
   "live.end_tasks_stop": "停掉",
   "live.pill_task_running": "任务还在运行",

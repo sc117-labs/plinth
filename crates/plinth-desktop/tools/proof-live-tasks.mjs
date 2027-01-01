@@ -164,6 +164,24 @@ const web = {
   const u = await open('zh-CN', 'dark');
   await startCallAndTasks(u.page, { run: { ...run, lines: ['请用中文总结'] }, web });
   await u.page.screenshot({ path: resolve(out, '01-running-tasks-zh-dark.png') });
+  const orb = await u.page.evaluate(() => {
+    const mod = document.querySelector('#live-orb-module');
+    const center = document.querySelector('.live-center');
+    if (!mod || !center) return { hidden: true };
+    const s = getComputedStyle(mod);
+    const r = mod.getBoundingClientRect();
+    if (s.display === 'none' || s.visibility === 'hidden' || r.width === 0 || r.height === 0) return { hidden: true };
+    const c = center.getBoundingClientRect();
+    return { hidden: false, inside: r.top >= c.top - 0.5 && r.bottom <= c.bottom + 0.5 && r.left >= c.left - 0.5 && r.right <= c.right + 0.5, orb: [r.top, r.bottom], center: [c.top, c.bottom] };
+  });
+  assert.ok(orb.hidden || orb.inside, `the orb must be whole or hidden, never clipped: ${JSON.stringify(orb)}`);
+  const cardGap = await u.page.evaluate(() => {
+    const panel = document.querySelector('#live-agent-run');
+    const cards = [...panel.children].filter((n) => n.matches('.live-agent-run'));
+    if (cards.length < 2) return null;
+    return { gap: cards[1].getBoundingClientRect().top - cards[0].getBoundingClientRect().bottom, cssGap: parseFloat(getComputedStyle(panel).rowGap) };
+  });
+  assert.ok(cardGap && cardGap.cssGap >= 11 && Math.abs(cardGap.gap - cardGap.cssGap) < 0.5, `task cards use the normal card gap: ${JSON.stringify(cardGap)}`);
   assert.equal(await u.page.locator('.live-agent-run[data-run="run-1"] [data-agent-steps]').textContent(), '已 5 步');
   assert.equal(await u.page.locator('.live-web-task [data-web-steps]').textContent(), '已 1 步');
   assert.match(await u.page.locator('.live-agent-run[data-run="run-1"] [data-agent-elapsed]').textContent(), /分|秒/);
@@ -190,7 +208,13 @@ const web = {
   assert.equal(await u.page.locator('#dlg-confirm').getAttribute('open'), '');
   assert.equal(await u.page.locator('#dc-ok').innerText(), '让它做完');
   assert.equal(await u.page.locator('#dc-cancel').innerText(), '停掉');
+  assert.equal(await u.page.locator('#dc-cancel').getAttribute('class'), 'btn btn-primary', 'Stop is the filled primary button');
+  assert.equal(await u.page.locator('#dc-ok').getAttribute('class'), 'btn btn-outline', 'Let it finish is the outline alternative');
+  assert.equal(await u.page.locator('#dc-body').innerText(), '没批准的操作会被拒绝', 'the dialog body is one short line');
   assert.equal(await u.page.evaluate(() => document.activeElement?.id), 'dc-cancel', 'Stop is the default focused action');
+  const ring = await u.page.locator('#dc-cancel').evaluate((el) => { const s = getComputedStyle(el); return { style: s.outlineStyle, width: parseFloat(s.outlineWidth) }; });
+  assert.notEqual(ring.style, 'none', `Stop has a visible focus ring: ${JSON.stringify(ring)}`);
+  assert.ok(ring.width >= 2, `Stop focus ring is visible: ${JSON.stringify(ring)}`);
   await u.page.screenshot({ path: resolve(out, '03-end-choice-zh-dark.png') });
   await u.page.keyboard.press('Escape');
   await u.page.waitForTimeout(250);
@@ -208,6 +232,9 @@ const web = {
   await u.page.waitForTimeout(200);
   assert.equal(await u.page.locator('#dc-ok').innerText(), 'Let it finish');
   assert.equal(await u.page.locator('#dc-cancel').innerText(), 'Stop it');
+  assert.equal(await u.page.locator('#dc-cancel').getAttribute('class'), 'btn btn-primary');
+  assert.equal(await u.page.locator('#dc-ok').getAttribute('class'), 'btn btn-outline');
+  assert.equal(await u.page.locator('#dc-body').innerText(), 'Unapproved actions are refused');
   await u.page.screenshot({ path: resolve(out, '05-end-choice-en-light.png') });
   await u.page.click('#dc-ok');
   await u.page.waitForTimeout(300);

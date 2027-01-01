@@ -5281,7 +5281,7 @@
   "live.web_state_failed": "Search failed",
   "live.web_state_cancelled": "Stopped",
   "live.end_tasks_title": "A task is still running",
-  "live.end_tasks_body": "Let it finish, or stop it now? Unanswered approval cards are never approved automatically; anything that still needs approval will be refused.",
+  "live.end_tasks_body": "Unapproved actions are refused",
   "live.end_tasks_keep": "Let it finish",
   "live.end_tasks_stop": "Stop it",
   "live.pill_task_running": "Task still running",
