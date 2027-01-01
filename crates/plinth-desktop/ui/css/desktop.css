@@ -696,8 +696,10 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
 }
 .studio-grid .acts .btn { max-width: 100%; white-space: normal; overflow-wrap: anywhere; }
 #slab-main, #slab-main + :last-child { grid-column: 1 / -1; }
-#slab-main { width: 13em; }
-#slab-main:lang(zh) { width: 10em; }
+/* Wide enough for every hero label, including the longest (Find a model for this PC /
+   找适合本机的模型), so the fixed box keeps transitions anchored without wrapping words. */
+#slab-main { width: 17em; }
+#slab-main:lang(zh) { width: 14em; }
 .studio-grid .acts .btn-slab-ghost { min-height: var(--layout-control-h-sm); padding: 0 var(--space-14); font: var(--type-meta); font-weight: 600; }
 .studio-grid .slab h2 { max-width: 100%; overflow-wrap: anywhere; font-size: clamp(24px, 2.2vw, 34px); }
 .studio-grid .slab-model { max-width: 100%; overflow-wrap: anywhere; font: var(--type-meta); }
