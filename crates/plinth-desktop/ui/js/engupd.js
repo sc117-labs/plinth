@@ -185,8 +185,10 @@ export function engUpdCard(surface = 'settings') {
   const checked = c ? `<span class="badge mist">${esc(t('engupd.checked_at', { time: fmtDateTime(c.checked_ms) }))}</span>` : '';
   const rl = c?.rate_limit;
   const resetMs = rl ? Number(rl.reset_ms ?? Number(rl.reset_at || 0) * 1000) : 0;
+  // A secondary limit keeps its own retry time; do not call it a primary quota reset or imply a healthy primary quota lifts it.
+  const secondary = rl?.kind === 'secondary';
   const rateLimit = rl && resetMs > Date.now()
-    ? `<div class="notice caution" id="${prefix}engupd-rate-limit" data-reset-at="${esc(String(rl.reset_at ?? ''))}" data-mode="${rl.authenticated ? 'token' : 'anonymous'}">${ico('warning')}<div class="grow"><p class="t-item">${esc(t('engupd.rate_limit.title', { time: fmtDateTime(resetMs) }))}</p><p class="t-meta">${esc(t(rl.authenticated ? 'engupd.rate_limit.token' : 'engupd.rate_limit.anonymous'))}</p><div class="chips"><button class="btn btn-outline sm" type="button" data-action="open-github-token">${ico('external', true)}${t('engupd.rate_limit.action')}</button></div></div></div>`
+    ? `<div class="notice caution" id="${prefix}engupd-rate-limit" data-reset-at="${esc(String(rl.reset_at ?? ''))}" data-mode="${rl.authenticated ? 'token' : 'anonymous'}" data-kind="${esc(rl.kind || 'unknown')}">${ico('warning')}<div class="grow"><p class="t-item">${esc(t(secondary ? 'engupd.rate_limit.retry_title' : 'engupd.rate_limit.title', { time: fmtDateTime(resetMs) }))}</p><p class="t-meta">${esc(t(secondary ? (rl.authenticated ? 'engupd.rate_limit.secondary_token' : 'engupd.rate_limit.secondary_anonymous') : (rl.authenticated ? 'engupd.rate_limit.token' : 'engupd.rate_limit.anonymous')))}</p><div class="chips"><button class="btn btn-outline sm" type="button" data-action="open-github-token">${ico('external', true)}${t('engupd.rate_limit.action')}</button></div></div></div>`
     : '';
   return `<section class="card span-all" id="${prefix}sec-engupd" data-update-card="${surface}" aria-labelledby="${prefix}h-engupd">
     <header><h2 class="t-card" id="${prefix}h-engupd">${t('engupd.title')}</h2>${checked}</header>

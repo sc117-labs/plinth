@@ -50,6 +50,15 @@ struct St {
     url_base: Option<String>,
     /// download links in the metadata that do not start with the official web address
     foreign_links: bool,
+    /// API paths asked (issue #822 tests: tell a `/rate_limit` probe from a release request)
+    api_paths: Vec<String>,
+    /// Custom limited answer headers (issue #822 tests)
+    limit_status: Option<u16>,
+    limit_remaining: Option<String>,
+    limit_reset_at: Option<u64>,
+    limit_retry_after: Option<u64>,
+    /// Answer `GET /rate_limit` with 200 and this core quota (remaining, reset), even while `limited` is set.
+    rate_limit_probe: Option<(u64, u64)>,
 }
 
 struct Fake {
@@ -217,12 +226,36 @@ fn start_fake() -> Fake {
                     }
                 } else {
                     st.api_hits += 1;
-                    if st.limited {
-                        (
-                            "403 Forbidden",
-                            "x-ratelimit-remaining: 0\r\nx-ratelimit-reset: 4102444800\r\n".into(),
-                            br#"{"message":"API rate limit exceeded"}"#.to_vec(),
-                        )
+                    st.api_paths.push(path.clone());
+                    if path == "/rate_limit" {
+                        if let Some((remaining, reset)) = st.rate_limit_probe {
+                            let body = serde_json::json!({"resources": {"core": {"limit": 60, "remaining": remaining, "reset": reset}}});
+                            ("200 OK", "content-type: application/json\r\n".into(), body.to_string().into_bytes())
+                        } else if st.limited {
+                            let status = st.limit_status.unwrap_or(403);
+                            let remaining = st.limit_remaining.clone().unwrap_or_else(|| "0".into());
+                            let reset = st.limit_reset_at.unwrap_or(4102444800);
+                            let mut headers = format!("x-ratelimit-remaining: {remaining}\r\nx-ratelimit-reset: {reset}\r\n");
+                            if let Some(s) = st.limit_retry_after {
+                                headers.push_str(&format!("retry-after: {s}\r\n"));
+                            }
+                            let code = if status == 429 { "429 Too Many Requests" } else { "403 Forbidden" };
+                            let body = if remaining == "0" { br#"{"message":"API rate limit exceeded"}"#.to_vec() } else { br#"{"message":"You have exceeded a secondary rate limit"}"#.to_vec() };
+                            (code, headers, body)
+                        } else {
+                            ("404 Not Found", String::new(), br#"{"message":"Not Found"}"#.to_vec())
+                        }
+                    } else if st.limited {
+                        let status = st.limit_status.unwrap_or(403);
+                        let remaining = st.limit_remaining.clone().unwrap_or_else(|| "0".into());
+                        let reset = st.limit_reset_at.unwrap_or(4102444800);
+                        let mut headers = format!("x-ratelimit-remaining: {remaining}\r\nx-ratelimit-reset: {reset}\r\n");
+                        if let Some(s) = st.limit_retry_after {
+                            headers.push_str(&format!("retry-after: {s}\r\n"));
+                        }
+                        let code = if status == 429 { "429 Too Many Requests" } else { "403 Forbidden" };
+                        let body = if remaining == "0" { br#"{"message":"API rate limit exceeded"}"#.to_vec() } else { br#"{"message":"You have exceeded a secondary rate limit"}"#.to_vec() };
+                        (code, headers, body)
                     } else {
                         match release_json(&base, &st, &path) {
                             Some(j) => {
@@ -254,6 +287,9 @@ impl Fake {
     }
     fn hits(&self) -> usize {
         self.st.lock().unwrap().api_hits
+    }
+    fn api_paths(&self) -> Vec<String> {
+        self.st.lock().unwrap().api_paths.clone()
     }
     fn updater(&self, lib: &Library) -> Updater {
         let gh = GithubClient::new(lib, &[], None).unwrap().with_bases(&self.base, &self.base).with_token(None);
@@ -507,10 +543,12 @@ fn rate_limit_uses_the_saved_answer_and_then_says_so_in_plain_words() {
     assert_eq!(i.source, Some(FetchOrigin::StaleCache));
     assert_eq!(i.latest_version.as_deref(), Some("b200"));
     assert!(i.note.as_deref().unwrap().contains("request limit"), "{:?}", i.note);
-    // the limited source is now left alone until its limit resets
+    // the limited source is now left alone until its limit resets (a free `/rate_limit` probe is allowed on a manual recheck)
     let hits = fake.hits();
     u.check(EngineId::LlamaCpp, true);
-    assert_eq!(fake.hits(), hits, "no request while the limit has not reset");
+    let paths = fake.api_paths();
+    assert_eq!(paths.len(), fake.hits());
+    assert!(paths[hits..].iter().all(|p| p == "/rate_limit"), "no release request while the limit has not reset: {:?}", &paths[hits..]);
 
     // nothing saved at all: a sentence, not a crash
     let (_t2, lib2, fake2) = setup(100);
@@ -1659,4 +1697,162 @@ fn numbered_builds_advance_beyond_a_stale_stable_pointer() {
         assert_eq!(rep.outcome, UpdateOutcome::Updated, "{}", rep.message);
         assert_eq!(active_version(&lib), format!("b{build}"));
     }
+}
+
+// ---- issue #822: local rate-limit cooldown and manual recheck -------------------------------------------------
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs()
+}
+
+fn rate_file(lib: &Library) -> PathBuf {
+    lib.root().join("cache").join("updates").join("rate-limits.json")
+}
+
+fn read_rate_file(lib: &Library) -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(rate_file(lib)).unwrap()).unwrap()
+}
+
+fn anonymous_key(base: &str) -> String {
+    format!("{base}|anonymous")
+}
+
+fn rate_notice_json(u: &Updater) -> Option<serde_json::Value> {
+    u.rate_limit_notice().map(|n| serde_json::to_value(n).unwrap())
+}
+
+#[test]
+fn issue_822_manual_recheck_probes_a_stale_primary_cooldown_and_restores_official_trust() {
+    let (_t, lib, official, mirror) = mirror_setup();
+    // First check: the official API answers a real primary limit (remaining 0, reset far ahead). The check falls back to the mirror.
+    official.st.lock().unwrap().limited = true;
+    let first = mirror_updater(&lib, &official, &mirror, None).check(EngineId::LlamaCpp, true);
+    assert_eq!(first.checksum_trust, Some(ChecksumTrust::MirrorOnly), "no official verification while limited");
+    let key = anonymous_key(&official.base);
+    assert!(read_rate_file(&lib)["blocked_until"].as_object().is_some_and(|m| m.contains_key(&key)), "the primary cooldown was recorded");
+
+    // Same machine, another exit / quota restored: `/rate_limit` reports 58/60 and the official API answers again.
+    {
+        let mut st = official.st.lock().unwrap();
+        st.limited = false;
+        st.rate_limit_probe = Some((58, unix_now() + 3600));
+    }
+    let before = official.api_paths().len();
+    let again = mirror_updater(&lib, &official, &mirror, None).check(EngineId::LlamaCpp, true);
+    assert_eq!(again.checksum_trust, Some(ChecksumTrust::GithubOfficial), "manual recheck must probe and recover official verification: {:?}", again.note);
+    assert_eq!(again.source, Some(FetchOrigin::Network));
+    let paths = official.api_paths()[before..].to_vec();
+    assert!(paths.iter().any(|p| p == "/rate_limit"), "the free quota probe was asked: {paths:?}");
+    assert!(paths.iter().any(|p| p.contains("/repos/ggml-org/llama.cpp/releases")), "official metadata was asked after the stale primary cooldown was cleared: {paths:?}");
+    let raw = read_rate_file(&lib);
+    assert!(raw["blocked_until"].as_object().is_none_or(|m| !m.contains_key(&key)), "the stale primary cooldown is gone: {raw}");
+}
+
+#[test]
+fn issue_822_an_expired_local_cooldown_is_pruned_and_the_official_source_is_used_again() {
+    let (_t, lib, official, mirror) = mirror_setup();
+    let key = anonymous_key(&official.base);
+    std::fs::create_dir_all(rate_file(&lib).parent().unwrap()).unwrap();
+    std::fs::write(
+        rate_file(&lib),
+        serde_json::json!({"blocked_until": {key.clone(): unix_now() - 60}}).to_string(),
+    )
+    .unwrap();
+
+    let before = official.api_paths().len();
+    let info = mirror_updater(&lib, &official, &mirror, None).check(EngineId::LlamaCpp, true);
+    assert_eq!(info.checksum_trust, Some(ChecksumTrust::GithubOfficial), "{:?}", info.note);
+    assert_eq!(info.source, Some(FetchOrigin::Network));
+    let paths = official.api_paths()[before..].to_vec();
+    assert!(paths.iter().any(|p| p.contains("/repos/ggml-org/llama.cpp/releases")), "{paths:?}");
+    let raw = read_rate_file(&lib);
+    assert!(raw["blocked_until"].as_object().is_none_or(|m| !m.contains_key(&key)), "expired local cooldown cleaned: {raw}");
+}
+
+#[test]
+fn issue_822_secondary_limit_retry_after_is_honored_and_not_cleared_by_primary_quota() {
+    let (_t, lib, official, mirror) = mirror_setup();
+    let reset_far = unix_now() + 7200;
+    {
+        let mut st = official.st.lock().unwrap();
+        st.limited = true;
+        st.limit_remaining = Some("58".into());
+        st.limit_reset_at = Some(reset_far);
+        st.limit_retry_after = Some(60);
+    }
+    let u = mirror_updater(&lib, &official, &mirror, None);
+    let info = u.check(EngineId::LlamaCpp, true);
+    assert_eq!(info.checksum_trust, Some(ChecksumTrust::MirrorOnly));
+    let now = unix_now();
+    let notice = rate_notice_json(&u).expect("secondary limit is remembered");
+    let retry_at = notice["reset_at"].as_u64().unwrap();
+    assert!(retry_at >= now + 30 && retry_at <= now + 90, "Retry-After (60 s) must win over the far primary reset {reset_far}: {notice}");
+    assert_eq!(notice["kind"], "secondary", "{notice}");
+
+    // The primary quota looks healthy on `/rate_limit` (58 remaining), but that does NOT mean the secondary limit is over.
+    official.st.lock().unwrap().rate_limit_probe = Some((58, reset_far));
+    let before = official.api_paths().len();
+    let again = mirror_updater(&lib, &official, &mirror, None).check(EngineId::LlamaCpp, true);
+    assert_eq!(again.checksum_trust, Some(ChecksumTrust::MirrorOnly), "secondary cooldown must stay in force");
+    let paths = official.api_paths()[before..].to_vec();
+    assert!(!paths.iter().any(|p| p.contains("/repos/")), "no release request while the secondary limit is active: {paths:?}");
+    let notice2 = rate_notice_json(&mirror_updater(&lib, &official, &mirror, None)).expect("still remembered");
+    let retry_at2 = notice2["reset_at"].as_u64().unwrap();
+    assert!(retry_at2 <= unix_now() + 120, "Retry-After time was not replaced by the primary reset: {notice2}");
+    assert_eq!(notice2["kind"], "secondary", "{notice2}");
+}
+
+#[test]
+fn issue_822_a_still_valid_primary_cooldown_is_kept_by_the_probe_and_shown_with_its_retry_time() {
+    let (_t, lib, official, mirror) = mirror_setup();
+    let reset_far = unix_now() + 3600;
+    {
+        let mut st = official.st.lock().unwrap();
+        st.limited = true;
+        st.limit_remaining = Some("0".into());
+        st.limit_reset_at = Some(reset_far);
+    }
+    let u = mirror_updater(&lib, &official, &mirror, None);
+    let info = u.check(EngineId::LlamaCpp, true);
+    assert_eq!(info.checksum_trust, Some(ChecksumTrust::MirrorOnly));
+    let notice = rate_notice_json(&u).expect("primary cooldown is remembered");
+    assert_eq!(notice["reset_at"].as_u64(), Some(reset_far), "{notice}");
+    assert_eq!(notice["kind"], "primary", "{notice}");
+
+    // `/rate_limit` still reports 0 remaining until the same reset: the manual probe must not clear the valid cooldown.
+    official.st.lock().unwrap().rate_limit_probe = Some((0, reset_far));
+    let before = official.api_paths().len();
+    let again = mirror_updater(&lib, &official, &mirror, None).check(EngineId::LlamaCpp, true);
+    assert_eq!(again.checksum_trust, Some(ChecksumTrust::MirrorOnly));
+    let paths = official.api_paths()[before..].to_vec();
+    assert!(paths.iter().any(|p| p == "/rate_limit"), "manual recheck probed the free quota endpoint: {paths:?}");
+    assert!(!paths.iter().any(|p| p.contains("/repos/")), "the still-valid primary cooldown was respected: {paths:?}");
+    let notice2 = rate_notice_json(&mirror_updater(&lib, &official, &mirror, None)).expect("still remembered");
+    assert_eq!(notice2["reset_at"].as_u64(), Some(reset_far), "{notice2}");
+    assert_eq!(notice2["kind"], "primary", "{notice2}");
+}
+
+#[test]
+fn issue_822_official_verification_failure_still_refuses_mirror_only_install() {
+    let (_t, lib, official, mirror) = mirror_setup();
+    let reset_far = unix_now() + 7200;
+    {
+        let mut st = official.st.lock().unwrap();
+        st.limited = true;
+        st.limit_remaining = Some("58".into());
+        st.limit_reset_at = Some(reset_far);
+        st.limit_retry_after = Some(60);
+        st.rate_limit_probe = Some((58, reset_far));
+    }
+    // Even with a healthy-looking primary quota, GitHub's official verification did not answer; a mirror's word is not enough.
+    let u = mirror_updater(&lib, &official, &mirror, None);
+    let info = u.check(EngineId::LlamaCpp, true);
+    assert_eq!(info.checksum_trust, Some(ChecksumTrust::MirrorOnly), "the check reports the real (unverified) source: {:?}", info.note);
+    let rep = u.update(EngineId::LlamaCpp, &UpdateOptions::default(), &NoProgress).unwrap();
+    assert_eq!(rep.outcome, UpdateOutcome::Failed, "{}", rep.message);
+    assert_eq!(rep.failed_step.as_deref(), Some("verify"));
+    assert!(rep.message.contains("could not check the files"), "{}", rep.message);
+    assert_eq!((official.dl_hits(), mirror.dl_hits()), (0, 0), "nothing was downloaded");
+    assert_eq!(dirs(&lib), vec!["b100-cpu"]);
+    assert_eq!(active_version(&lib), "b100");
 }
