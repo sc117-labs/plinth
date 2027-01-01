@@ -208,6 +208,17 @@ pub fn auto_context(headroom_mib: Option<u64>, card_total_mib: Option<u64>) -> u
     choice.min(auto_context_ceiling(card_total_mib))
 }
 
+/// Auto context for the selected bundle. The CUDA hybrid stack keeps its q8_0 KV estimate; the
+/// experimental Vulkan standalone path defaults to the 32k length it was measured at (its F16 KV
+/// grows ~20 KiB/token and `plan_params_vulkan` charges explicit longer contexts against VRAM).
+/// A manual longer context is still allowed, only warned about.
+pub fn auto_context_for(bundle: plinth_engines::live_engine::BundleId, headroom_mib: Option<u64>, card_total_mib: Option<u64>) -> u32 {
+    match bundle {
+        plinth_engines::live_engine::BundleId::VulkanStandalone => CONTEXT_SIZE.min(auto_context_ceiling(card_total_mib)),
+        plinth_engines::live_engine::BundleId::CudaHybrid => auto_context(headroom_mib, card_total_mib),
+    }
+}
+
 /// Whether the chosen context asks for Auto: nothing chosen, `"auto"` or 0.
 pub fn context_is_auto(params: &Value) -> bool {
     match params.get("context") {
@@ -738,6 +749,12 @@ const VULKAN_PER_MOE_LAYER_MIB: f64 = 440.0;
 const VULKAN_MAX_N_CPU_MOE: u32 = 40;
 /// Desktop/other-app VRAM kept aside on top of the card's reported free memory.
 const VULKAN_HEADROOM_MIB: u64 = 1_024;
+/// The measured full-process peak above is at 32,768 tokens; longer contexts add F16 KV cache
+/// (MiniCPM-o 5.5: 2 KV heads x 256 key + 256 value, ~10 full-attention layers -> ~20 KiB/token;
+/// the hybrid q8_0 fit is 10,714 B/token). Charged conservatively so long Auto/manual contexts
+/// increase `n_cpu_moe` instead of silently exhausting VRAM.
+const VULKAN_BASE_CONTEXT_TOKENS: u64 = 32_768;
+const VULKAN_KV_BYTES_PER_TOKEN: f64 = 20_480.0;
 
 /// Vulkan standalone launch parameters (llama.cpp-omni only, no PolyStrata). Picks the best
 /// discrete card, sizes `n_cpu_moe` so the estimated process peak fits the card's dedicated
@@ -775,7 +792,9 @@ pub fn plan_params_vulkan(hw: &HardwareProfile, overrides: &Value) -> Result<Val
         (None, Some(t)) => t.saturating_sub(VULKAN_HEADROOM_MIB),
         (None, None) => 8 * 1024 - VULKAN_HEADROOM_MIB,
     };
-    let need_mib = (VULKAN_FULL_PROCESS_MIB - budget_mib as f64).max(0.0);
+    let extra_context_mib = context.saturating_sub(VULKAN_BASE_CONTEXT_TOKENS as u32) as f64 * VULKAN_KV_BYTES_PER_TOKEN / (1024.0 * 1024.0);
+    let base_process_mib = VULKAN_FULL_PROCESS_MIB + extra_context_mib;
+    let need_mib = (base_process_mib - budget_mib as f64).max(0.0);
     let auto_moe = ((need_mib / VULKAN_PER_MOE_LAYER_MIB).ceil() as u32).min(VULKAN_MAX_N_CPU_MOE);
     let default_no_mmap = auto_moe > 0;
     let get_u32 = |key: &str, default: u32, max: u32| -> Result<u32, String> {
@@ -824,21 +843,23 @@ pub fn plan_params_vulkan(hw: &HardwareProfile, overrides: &Value) -> Result<Val
         free_gib: g.vram_free_mib.map(|m| (m as f64 / 1024.0 * 10.0).round() / 10.0),
         total_gib: g.vram_total_mib.map(|m| (m as f64 / 1024.0 * 10.0).round() / 10.0),
     });
-    let estimate_mib = (VULKAN_FULL_PROCESS_MIB - VULKAN_PER_MOE_LAYER_MIB * n_cpu_moe as f64).max(0.0).round() as u32;
+    let estimate_mib = (base_process_mib - VULKAN_PER_MOE_LAYER_MIB * n_cpu_moe as f64).max(0.0).round() as u32;
     let mut notes = vec![];
     notes.push("Vulkan standalone: llama.cpp-omni only (no PolyStrata), experimental on AMD/Intel and older NVIDIA cards.".to_string());
     if cards.is_empty() {
         notes.push("No graphics card was found; the engine will run on the CPU.".to_string());
     } else {
         let card = chosen_card.map(|g| format!("{} ({} MiB total, {} MiB free reported)", g.name, g.vram_total_mib.unwrap_or(0), g.vram_free_mib.map(|m| m.to_string()).unwrap_or_else(|| "unknown".into()))).unwrap_or_else(|| "unknown card".into());
-        notes.push(format!("{}; dedicated-VRAM budget {} MiB, estimated process peak {} MiB with n_cpu_moe {}.", card, budget_mib, estimate_mib, n_cpu_moe));
+        notes.push(format!("{}; dedicated-VRAM budget {} MiB, estimated process peak {} MiB with n_cpu_moe {} (context {} tokens, extra KV estimate {} MiB).", card, budget_mib, estimate_mib, n_cpu_moe, context, extra_context_mib.round() as u32));
     }
     if estimate_mib as u64 > budget_mib && n_cpu_moe >= VULKAN_MAX_N_CPU_MOE {
         notes.push("This card is below the ~10 GiB the F16 tower stack needs even with every MoE layer on the CPU; expect swapping or OOM. Use Q8 towers and a smaller context, or a bigger card.".to_string());
     } else if n_cpu_moe > 0 {
         notes.push(format!("{} MoE layers stay in system RAM without mmap; expect ~{} GB extra RAM and CPU-bound units.", n_cpu_moe, (12.0 + 0.45 * n_cpu_moe as f64).round()));
     }
-    let warning = plinth_engines::live_engine::support(hw).warning;
+    // This planner is the Vulkan standalone path itself, so the warning is independent of the
+    // managed-install OS gate (planning stays usable for Linux dev folders; tests run on Linux too).
+    let warning = Some("vulkan_experimental");
     Ok(json!({
         "backend": "vulkan",
         "bundle": "vulkan_standalone",
@@ -859,6 +880,7 @@ pub fn plan_params_vulkan(hw: &HardwareProfile, overrides: &Value) -> Result<Val
         "context_warning": context_warning(context as u64),
         "max_spoken_tokens": max_spoken_tokens,
         "threshold_gib": (VULKAN_FULL_PROCESS_MIB + VULKAN_HEADROOM_MIB as f64) / 1024.0,
+        "context_kv_extra_mib": extra_context_mib.round() as u32,
         "vram_free_gib": free_mib.map(|m| (m as f64 / 1024.0 * 10.0).round() / 10.0),
         "vram_budget_mib": budget_mib,
         "vram_estimate_mib": estimate_mib,

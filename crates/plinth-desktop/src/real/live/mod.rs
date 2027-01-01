@@ -140,7 +140,7 @@ pub async fn status(app: &Arc<App>) -> Value {
     let headroom = engine::context_headroom_mib(&hw);
     let card_total = engine::context_card_total_mib(&hw);
     if defaults.is_object() {
-        defaults["context"] = json!(engine::auto_context(headroom, card_total));
+        defaults["context"] = json!(engine::auto_context_for(bundle, headroom, card_total));
         defaults["context_auto"] = json!(true);
         defaults["context_choices"] = json!(engine::CONTEXT_CHOICES);
         defaults["context_headroom_mib"] = json!(headroom);
@@ -734,7 +734,8 @@ pub async fn start_with_options(
     // Auto context: the longest length that fits the VRAM free now (a table of estimates in engine.rs); a chosen length is used as it is
     let headroom = engine::context_headroom_mib(&hw);
     let card_total = engine::context_card_total_mib(&hw);
-    let auto_context = engine::context_is_auto(overrides).then(|| engine::auto_context(headroom, card_total));
+    let bundle = engine::default_bundle(&hw);
+    let auto_context = engine::context_is_auto(overrides).then(|| engine::auto_context_for(bundle, headroom, card_total));
     let mut with_context = checked.clone();
     if let Some(c) = auto_context {
         if !with_context.is_object() {
@@ -768,8 +769,7 @@ pub async fn start_with_options(
             }
         }
     } else {
-        let bundle = engine::default_bundle(&hw);
-        let mut eff = engine::plan_params_for(&hw, overrides, bundle).map_err(|e| coded("live_invalid_params", &e))?;
+        let eff = engine::plan_params_for(&hw, overrides, bundle).map_err(|e| coded("live_invalid_params", &e))?;
         if let Some(inst) = running_instance.as_ref() {
             if pilot_fit_conflict(app, &root, &model_path, &hw).is_some() {
                 return Err(vram_conflict_error(inst));

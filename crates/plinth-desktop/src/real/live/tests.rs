@@ -175,6 +175,16 @@ fn vulkan_plan_sizes_n_cpu_moe_from_dedicated_vram_and_warns_not_refuses() {
     assert_eq!(p["n_cpu_moe"], 40);
     assert_eq!(p["warning"], "vulkan_experimental");
     assert!(p["notes"].as_array().unwrap().iter().any(|n| n.as_str().unwrap_or("").contains("below the ~10 GiB")));
+    // Longer contexts charge F16 KV memory against the same VRAM budget instead of silently
+    // keeping the 32k n_cpu_moe; Auto context for Vulkan stays at the measured 32k.
+    let p_long = plan_params_for(&amd16, &json!({"context": 131072}), bundle).unwrap();
+    assert!(p_long["n_cpu_moe"].as_u64().unwrap() > 29, "long context must offload more MoE layers");
+    assert!(p_long["vram_estimate_mib"].as_u64().unwrap() <= 16_384 - 1024);
+    assert!(p_long["context_kv_extra_mib"].as_u64().unwrap() > 0);
+    let p_max = plan_params_for(&amd16, &json!({"context": 262144}), bundle).unwrap();
+    assert!(p_max["n_cpu_moe"].as_u64().unwrap() >= p_long["n_cpu_moe"].as_u64().unwrap());
+    assert_eq!(auto_context_for(bundle, Some(60_000), Some(32_760)), 32_768, "Vulkan Auto context is the measured 32k");
+    assert_eq!(auto_context_for(plinth_engines::live_engine::BundleId::CudaHybrid, Some(60_000), Some(32_760)), auto_context(Some(60_000), Some(32_760)));
     // Explicit override still wins.
     let p = plan_params_for(&amd16, &json!({"n_cpu_moe": 30, "no_mmap": false}), bundle).unwrap();
     assert_eq!(p["n_cpu_moe"], 30);
