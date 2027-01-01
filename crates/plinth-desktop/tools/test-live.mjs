@@ -1408,6 +1408,8 @@ test('one-click setup: one primary button, one size line, one progress view, can
     assert.match(call, /api\.downloadCancel\(id\)/);
     const screen = readFileSync(path.join(ui, 'js/screens/live.js'), 'utf8');
     assert.match(screen, /refreshSetup\(root\)/);
+    assert.match(screen, /if \(ready\(call\.statusInfo\)\) return '';/);
+    assert.ok(!zh['live.idle_ready'] && !en['live.idle_ready'], 'the ready state has no standing explanation line');
     assert.match(screen, /'live-setup-start':/);
     assert.match(screen, /function setupTier\(\) \{\s*return getTier\(\) \|\| call\.setup\?\.tier \|\| ''/);
     assert.ok(zh['live.setup_start'] && en['live.setup_start']);

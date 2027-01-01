@@ -281,7 +281,7 @@ pub async fn build_plan(app: &Arc<App>, tier: Option<&str>) -> Result<SetupPlan,
         })
         .await
         .map_err(|e| SetupError::bounded("live_setup_model_failed", e.to_string()))?;
-        let complete = model_complete(&reuse, &dir, &plan.main_file);
+        let complete = model_complete(&root, &reuse, &dir, &plan);
         let store = lib.open_cas().ok();
         let disk_bytes = model::remaining_bytes_for_plan_subset(&plan, &reuse.skip, &dir, &downloads, store.as_ref());
         model = ModelSetup {
@@ -399,9 +399,12 @@ pub async fn build_plan(app: &Arc<App>, tier: Option<&str>) -> Result<SetupPlan,
 }
 
 /// A planned model is complete only when reuse verified every planned file (nothing was counted
-/// as missing/corrupt) and the finished folder is present; presence alone must not skip a repair.
-fn model_complete(reuse: &model::ModelReuse, dir: &Path, main_file: &str) -> bool {
-    reuse.missing_files == 0 && model::finished_dir(dir, main_file).is_some()
+/// as missing/corrupt), the finished folder is present, and the engine-facing staged companions
+/// verify; presence alone must not skip a repair.
+fn model_complete(root: &Path, reuse: &model::ModelReuse, dir: &Path, plan: &model::LiveModelPlan) -> bool {
+    reuse.missing_files == 0
+        && model::finished_dir(dir, &plan.main_file).is_some()
+        && model::staged_companions_complete(root, dir, plan)
 }
 
 fn location_ready(loc: &engine::ModelLocation) -> bool {
@@ -1664,7 +1667,51 @@ mod tests {
         assert!(reuse.skip.contains(engine::FIT_MODEL_FILE), "the verified main file is reused");
         assert!(reuse.missing_files > 0, "the corrupt companions are not reused");
         assert!(model::finished_dir(&dir, engine::FIT_MODEL_FILE).is_some(), "the old presence-only check would call the folder complete");
-        assert!(!model_complete(&reuse, &dir, engine::FIT_MODEL_FILE), "setup must keep the model download/repair step");
+        assert!(!model_complete(&root, &reuse, &dir, &plan), "setup must keep the model download/repair step");
     }
 
+    #[test]
+    fn model_step_stays_when_every_repo_file_is_reused_but_a_staged_companion_is_corrupt() {
+        let d = tempfile::tempdir().unwrap();
+        let root = d.path().join("lib");
+        let dir = model::model_dir_for_repo(&root, engine::FIT_MODEL_REPO, engine::FIT_MODEL_REVISION);
+        let extra = d.path().join("configured");
+        std::fs::create_dir_all(&extra).unwrap();
+        let main = b"main-from-configured-folder";
+        std::fs::write(extra.join(engine::FIT_MODEL_FILE), main).unwrap();
+        // Every repository-layout file is valid under Q8_0/ in the library; the main file is only in
+        // the configured folder and is linked into the library by reuse.
+        let mut files = vec![(engine::FIT_MODEL_FILE.to_string(), main.len() as u64, Some(plinth_core::hash::sha256_bytes(main)))];
+        for repo_path in engine::COMPANIONS_Q8.iter().copied().filter(|p| p.ends_with(".gguf")) {
+            let good = format!("verified-{repo_path}").into_bytes();
+            let sha = plinth_core::hash::sha256_bytes(&good);
+            let rel = repo_path.strip_prefix(engine::Q8_PREFIX).unwrap();
+            let staged_path = dir.join(rel);
+            std::fs::create_dir_all(staged_path.parent().unwrap()).unwrap();
+            std::fs::create_dir_all(dir.join(repo_path).parent().unwrap()).unwrap();
+            std::fs::write(dir.join(repo_path), &good).unwrap();
+            // The engine-facing staged destination is present but corrupt (wrong bytes, same size).
+            std::fs::write(&staged_path, vec![b'x'; good.len()]).unwrap();
+            files.push((repo_path.to_string(), good.len() as u64, Some(sha)));
+        }
+        let plan = model::LiveModelPlan {
+            repo: engine::FIT_MODEL_REPO.into(),
+            revision: engine::FIT_MODEL_REVISION.into(),
+            source: "huggingface".into(),
+            total_bytes: files.iter().map(|f| f.1).sum(),
+            files,
+            main_file: engine::FIT_MODEL_FILE.into(),
+            record_key: None,
+            stage_prefix: Some(engine::Q8_PREFIX.into()),
+        };
+        let reuse = model::reuse_existing_with_dirs(&root, &dir, std::slice::from_ref(&extra), &plan);
+        assert_eq!(reuse.missing_files, 0, "every repository-layout file is reused or linked from the configured folder");
+        assert!(model::finished_dir(&dir, engine::FIT_MODEL_FILE).is_some(), "presence alone finds a finished folder");
+        assert!(!model_complete(&root, &reuse, &dir, &plan), "a corrupt staged companion keeps the model step for repair");
+        let corr_vision = dir.join("vision/MiniCPM-o-5_5-vision-Q8_0.gguf");
+        assert_ne!(std::fs::read(&corr_vision).unwrap(), std::fs::read(dir.join("Q8_0/vision/MiniCPM-o-5_5-vision-Q8_0.gguf")).unwrap());
+        model::stage_companions(&dir, engine::Q8_PREFIX, &plan.files, &plan.main_file).unwrap();
+        assert_eq!(std::fs::read(&corr_vision).unwrap(), std::fs::read(dir.join("Q8_0/vision/MiniCPM-o-5_5-vision-Q8_0.gguf")).unwrap(), "staging replaces the corrupt staged companion from the verified source");
+        assert!(model_complete(&root, &reuse, &dir, &plan), "after staging repairs the destination the reused model is complete");
+    }
 }

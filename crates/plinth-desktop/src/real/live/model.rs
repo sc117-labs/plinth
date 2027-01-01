@@ -699,3 +699,43 @@ pub fn finished_dir(dir: &std::path::Path, main_file: &str) -> Option<PathBuf> {
     let name = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     [dir.to_path_buf(), dir.with_file_name(format!("{name}-q8"))].into_iter().find(|d| model_present_with(d, main_file))
 }
+
+/// Verifies the engine-facing files that `stage_companions` places for `plan` (the Q8 set under
+/// the compact layout, and the staged main file when the target is the `-q8` sibling). Setup uses
+/// this before calling a reused model complete: a corrupt staged companion must keep the model
+/// step so staging can replace it from the verified repository-layout source.
+pub(crate) fn staged_companions_complete(root: &Path, dir: &Path, plan: &LiveModelPlan) -> bool {
+    let Some(prefix) = plan.stage_prefix.as_deref() else { return true };
+    let has_f16 = ["vision", "audio", "tts"].iter().any(|folder| {
+        std::fs::read_dir(dir.join(folder)).ok().is_some_and(|rd| {
+            rd.flatten().any(|e| e.file_name().to_string_lossy().to_ascii_uppercase().contains("F16"))
+        })
+    });
+    let target = if has_f16 { sibling_q8_dir(dir) } else { dir.to_path_buf() };
+    let matches = |path: &Path, size: u64, sha: Option<&str>| -> bool {
+        match sha {
+            Some(sha) => verify_existing_file(root, path, size, sha),
+            None => std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.len() == size),
+        }
+    };
+    if target != dir {
+        let to = target.join(&plan.main_file);
+        let valid = match plan.files.iter().find(|(path, _, _)| path == &plan.main_file) {
+            Some((_, size, sha)) => matches(&to, *size, sha.as_deref()),
+            None => to.is_file(),
+        };
+        if !valid {
+            return false;
+        }
+    }
+    for (path, size, sha) in &plan.files {
+        let Some(rel) = path.strip_prefix(prefix) else { continue };
+        if !rel.to_ascii_lowercase().ends_with(".gguf") {
+            continue;
+        }
+        if !matches(&target.join(rel), *size, sha.as_deref()) {
+            return false;
+        }
+    }
+    true
+}

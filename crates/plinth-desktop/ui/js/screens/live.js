@@ -890,7 +890,7 @@ function orbSubText(mode, now) {
   if (mode === 'idle' && session.isDeploying()) return [t('live.deploy_wait_hint'), waited(call.deploy?.since, now)].filter(Boolean).join(' \u00b7 ');
   if (mode === 'idle' && (call.deploy || call.vramConflict)) return '';
   if (mode === 'idle') {
-    if (ready(call.statusInfo)) return t('live.idle_ready');
+    if (ready(call.statusInfo)) return '';
     const engine = !!call.statusInfo?.engine?.component?.installed;
     const model = !!call.statusInfo?.model?.installed;
     if (engine && model && !voiceReady(call.statusInfo)) return t('live.idle_no_voice');

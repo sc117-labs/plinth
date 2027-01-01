@@ -4736,7 +4736,6 @@
   "live.log_title": "对话记录",
   "live.settings_title": "实时对话设置",
   "live.orb_idle": "点一下开始对话",
-  "live.idle_ready": "像打电话一样跟本机模型聊",
   "live.idle_not_ready": "引擎或模型还没配置好，打开“设置”",
   "live.loading_hint": "第一次加载可能要一两分钟",
   "live.status_hearing": "在听你说…",

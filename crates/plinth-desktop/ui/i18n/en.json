@@ -4736,7 +4736,6 @@
   "live.log_title": "Conversation",
   "live.settings_title": "Live settings",
   "live.orb_idle": "Tap to start talking",
-  "live.idle_ready": "Talk to a local model like a phone call",
   "live.idle_not_ready": "Engine or model not set up. Open Settings",
   "live.loading_hint": "The first load can take a minute or two",
   "live.status_hearing": "Hearing you…",

@@ -1,5 +1,5 @@
 // Real-window proof for the one centred Live stage across sizes and languages:
-// 1024x700, 1280x800, 1920x1080 and 720x900 narrow, en light and zh-CN dark, for missing,
+// 1024x700, 1280x800, 1920x1080 and 720x400 narrow, en light and zh-CN dark, for missing,
 // downloading, paused, failed and ready. Saves two frames one second apart per state/size to show
 // the orb breathing/rippling (or the progress ring moving). Uses isolated profiles/libraries, a
 // local fake registry with tiny GGUF files, a fake engine folder and a compatible fake local Pi;
@@ -197,7 +197,9 @@ function makeEnv(work, endpoint, { completeModel = false } = {}) {
   }, null, 2));
   writeFileSync(path.join(profile, 'desktop-ui.json'), JSON.stringify({
     ui_language: 'en', theme: 'light', onboarding: { done: true, step: 5, choices: {} }, live_engine_dir: engine,
+    update_mode: 'remind', update_last_check_ms: Date.now(),
   }, null, 2));
+  rmSync(path.join(profile, 'updates'), { recursive: true, force: true });
   return {
     profile, lib, engine, legacy,
     env: {
@@ -238,6 +240,16 @@ async function openLive(env, port) {
     await ev(page, () => { location.hash = '#/live'; });
     await waitFor(page, () => !!document.querySelector('#live-orb-module') && !!document.querySelector('.live-stage-main'), null, 25000);
     await sleep(500);
+    const prefs = JSON.parse(readFileSync(path.join(env.profile, 'desktop-ui.json'), 'utf8'));
+    const pending = ['pending.json', 'pending.bin'].filter((n) => existsSync(path.join(env.profile, 'updates', n)));
+    const badge = await ev(page, () => ({
+      mode: window.__plinth?.S?.settings?.update_mode || '',
+      visible: document.querySelector('#update-badge')?.hidden === false,
+      text: document.body.innerText,
+    }));
+    check('test profile: updater in remind mode, no pending package and no update chip',
+      prefs.update_mode === 'remind' && pending.length === 0 && badge.mode === 'remind' && !badge.visible && !/Downloading update|Update ready|正在下载更新|更新已就绪/.test(badge.text),
+      JSON.stringify({ mode: prefs.update_mode, pending, badge }));
   } catch (e) {
     await app.close(true);
     throw e;

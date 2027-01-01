@@ -186,7 +186,10 @@ function makeEnv(work, endpoint) {
     theme: 'light',
     onboarding: { done: true, step: 5, choices: {} },
     live_engine_dir: engine,
+    update_mode: 'remind',
+    update_last_check_ms: Date.now(),
   }, null, 2));
+  rmSync(path.join(profile, 'updates'), { recursive: true, force: true });
   return {
     profile, lib, engine, legacy,
     env: {
@@ -228,6 +231,16 @@ async function openLive(env, port) {
     await ev(page, () => { location.hash = '#/live'; });
     await waitFor(page, () => document.querySelector('#live-setup .live-setup-panel')?.dataset.mode === 'setup', null, 25000);
     await sleep(400);
+    const prefs = JSON.parse(readFileSync(path.join(env.profile, 'desktop-ui.json'), 'utf8'));
+    const pending = ['pending.json', 'pending.bin'].filter((n) => existsSync(path.join(env.profile, 'updates', n)));
+    const badge = await ev(page, () => ({
+      mode: window.__plinth?.S?.settings?.update_mode || '',
+      visible: document.querySelector('#update-badge')?.hidden === false,
+      text: document.body.innerText,
+    }));
+    check('test profile: updater in remind mode, no pending package and no update chip',
+      prefs.update_mode === 'remind' && pending.length === 0 && badge.mode === 'remind' && !badge.visible && !/Downloading update|Update ready|正在下载更新|更新已就绪/.test(badge.text),
+      JSON.stringify({ mode: prefs.update_mode, pending, badge }));
   } catch (e) {
     await app.close(true);
     throw e;
