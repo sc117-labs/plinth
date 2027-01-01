@@ -288,6 +288,9 @@ async fn run_tool_for(app: &Arc<App>, handle: Option<&AppHandle>, session_gen: O
             let Some(folder) = super::folder(app) else {
                 return (false, json!({ "status": "no_folder", "message": "还没有选工作文件夹。请用户在 Live 设置里点选择文件夹，选好后再试。" }));
             };
+            if hub.active_run().is_some() {
+                return (false, json!({ "status": "busy", "message": "已经有一个任务在进行，等它做完或让用户说停下。" }));
+            }
             let Some(spec) = spec_of(def) else { return (false, err_result("unknown_agent", "no agent with that name")) };
             let root = app.library_root().await;
             if let Some(gen) = session_gen {
