@@ -103,6 +103,20 @@ async function shot(page, selectors, file, pad = 40) {
   return clip;
 }
 
+/**
+ * Switching the theme starts colour transitions across the whole page — about ninety of them, settling in about half
+ * a second — so a shot taken right after it is a mid-transition grey instead of the theme. Wait those out. The
+ * strip's spinner is a keyframe animation that loops forever, so only transitions (`transitionProperty` set) block.
+ */
+async function settled(ui) {
+  await ui.page.waitForFunction(
+    () => document.getAnimations().filter((a) => a.transitionProperty !== undefined && a.playState === 'running').length === 0,
+    undefined,
+    { timeout: 8000 },
+  );
+  await ui.frame();
+}
+
 /** What the browser really computed for the source title: a fix has to be shown to move none of these by accident. */
 const sourceType = (page) => page.evaluate(() => {
   const el = document.querySelector('.live-source-link') || document.querySelector('.live-source-title');
@@ -122,7 +136,7 @@ async function shootVoiceRow(ui, theme, problems) {
   });
   const text = await ui.page.$eval('.chat-voice-row', (el) => el.textContent.trim().replace(/\s+/g, ' '));
   await ui.theme(theme);
-  await ui.frame();
+  await settled(ui);
   const box = await ui.page.$eval('.chat-voice-row', (el) => {
     const cs = getComputedStyle(el);
     return { padding: cs.padding, height: Math.round(el.getBoundingClientRect().height) };
@@ -138,7 +152,7 @@ async function shootSources(ui, theme, problems) {
   await ui.page.click('[data-action="live-view-conv"]', { timeout: 8000 });
   await ui.page.waitForSelector('.live-source-list', { timeout: 8000 });
   await ui.theme(theme);
-  await ui.frame();
+  await settled(ui);
   const type = await sourceType(ui.page);
   console.log(`sources/${theme}: ${JSON.stringify(type)}`);
   if (!type) problems.push(`sources/${theme}: no source title on the Live page`);
