@@ -80,7 +80,7 @@ test('prompt picker markup, default/custom selection and the small editor dialog
   Object.assign(h.commands, backend.handlers);
   // The real prompts_save/prompts_delete mutate the same assistants file chat_assistants reads.
   const realSave = backend.handlers.prompts_save;
-  backend.handlers.prompts_save = (req) => {
+  h.commands.prompts_save = (req) => {
     const out = realSave(req);
     const item = out.custom.find((x) => x.id === out.saved_id);
     const at = h.fake.library.assistants.findIndex((a) => a.id === item.id);
@@ -89,7 +89,7 @@ test('prompt picker markup, default/custom selection and the small editor dialog
     return out;
   };
   const realDelete = backend.handlers.prompts_delete;
-  backend.handlers.prompts_delete = (req) => {
+  h.commands.prompts_delete = (req) => {
     const out = realDelete(req);
     h.fake.library.assistants = h.fake.library.assistants.filter((a) => a.id !== req.id);
     return out;
@@ -282,6 +282,73 @@ test('Chat library saves merge with the shared file and refresh the Live/Pi pick
   await h.settle();
   assert.equal(prompts.P.custom.find((c) => c.id === 'ext')?.name, 'Renamed in Chat');
   assert.equal(prompts.P.custom.find((c) => c.id === 'ext')?.prompt, 'Edited in Chat.');
+});
+
+test('a save or delete finishing late never closes a replacement editor or its draft', async () => {
+  const h = await chatPage();
+  const backend = makeBackend();
+  Object.assign(h.commands, backend.handlers);
+  const prompts = await h.load('prompts.js');
+  await prompts.ensure();
+  const dlg = globalThis.document.querySelector('dialog')?.id === 'dlg-prompt' ? globalThis.document.querySelector('#dlg-prompt') : null;
+  let release;
+  let wait = new Promise((r) => { release = r; });
+  const baseSave = backend.handlers.prompts_save;
+  let delay = true;
+  h.commands.prompts_save = async (req) => {
+    if (delay) { delay = false; await wait; }
+    return baseSave(req);
+  };
+  await prompts.openEditor('pi', { kind: 'new' });
+  let editor = globalThis.document.querySelector('#dlg-prompt');
+  assert.ok(editor.open);
+  input(editor, '#prompt-name', 'First');
+  input(editor, '#prompt-prompt', 'First prompt.');
+  const saving = prompts.actions['prompt-save']();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(prompts.dialogState().busy, true, 'the first save is pending');
+  // Dismiss and start a different prompt while the save is still in flight.
+  prompts.actions['prompt-close']();
+  await prompts.openEditor('pi', { kind: 'new' });
+  editor = globalThis.document.querySelector('#dlg-prompt');
+  assert.ok(editor.open);
+  input(editor, '#prompt-name', 'Second');
+  input(editor, '#prompt-prompt', 'Second prompt.');
+  release();
+  await saving;
+  await h.settle();
+  assert.equal(editor.open, true, 'the replacement editor stays open');
+  assert.equal(editor.querySelector('#prompt-dialog-title').textContent, 'New prompt');
+  assert.equal(editor.querySelector('#prompt-name').value, 'Second');
+  assert.equal(editor.querySelector('#prompt-prompt').value, 'Second prompt.');
+  assert.ok(backend.D.custom.some((x) => x.name === 'First'), 'the completed save still landed');
+  assert.equal(backend.D.selected.pi, 'pirate', 'a late save does not hijack the selection');
+
+  // Same for a pending delete: a replacement editor is not closed when the delete finishes late.
+  const first = backend.D.custom.find((x) => x.name === 'First');
+  const baseDelete = backend.handlers.prompts_delete;
+  wait = new Promise((r) => { release = r; });
+  delay = true;
+  h.commands.prompts_delete = async (req) => {
+    if (delay) { delay = false; await wait; }
+    return baseDelete(req);
+  };
+  prompts.actions['prompt-close']();
+  await prompts.openEditor('pi', { kind: 'edit', id: first.id });
+  editor = globalThis.document.querySelector('#dlg-prompt');
+  const deleting = prompts.actions['prompt-delete']();
+  await new Promise((r) => setImmediate(r));
+  prompts.actions['prompt-close']();
+  await prompts.openEditor('pi', { kind: 'new' });
+  input(editor, '#prompt-name', 'Third');
+  input(editor, '#prompt-prompt', 'Third prompt.');
+  release();
+  await deleting;
+  await h.settle();
+  assert.equal(editor.open, true, 'the replacement editor stays open after the late delete');
+  assert.equal(editor.querySelector('#prompt-name').value, 'Third');
+  assert.equal(editor.querySelector('#prompt-prompt').value, 'Third prompt.');
+  assert.equal(backend.D.custom.some((x) => x.id === first.id), false, 'the delete landed');
 });
 
 test('the prompt strings exist in both languages and the Chinese over-limit line has no full stop', () => {

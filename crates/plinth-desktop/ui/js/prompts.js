@@ -288,12 +288,18 @@ async function saveDialog() {
     // The custom prompts live in the Chat assistants file; refresh that page's whole-library cache so its next save
     // cannot send a stale copy that drops this prompt or reverts an edit.
     await assistants.again().catch(() => {});
-    const savedId = typeof saved?.saved_id === 'string' ? saved.saved_id : '';
-    if (savedId) applyState(await api.promptsSelect(d.mode, savedId));
-    dialog = null;
-    const dlg = dialogEl;
-    if (dlg?.open) closeDlg(dlg);
-    repaint();
+    // If the person dismissed this editor and opened another while the save was in flight, leave the replacement
+    // editor and its draft alone; only apply the selection and close when this is still the open editor.
+    if (dialog === d) {
+      const savedId = typeof saved?.saved_id === 'string' ? saved.saved_id : '';
+      if (savedId) applyState(await api.promptsSelect(d.mode, savedId));
+      if (dialog === d) {
+        dialog = null;
+        const dlg = dialogEl;
+        if (dlg?.open) closeDlg(dlg);
+        repaint();
+      }
+    }
   } catch (e) {
     if (dialog === d) { d.busy = false; d.error = errorLine(e); syncDialogFields(); }
   }
@@ -308,10 +314,12 @@ async function deleteDialog() {
   try {
     applyState(await api.promptsDelete(d.id));
     await assistants.again().catch(() => {});
-    dialog = null;
-    const dlg = dialogEl;
-    if (dlg?.open) closeDlg(dlg);
-    repaint();
+    if (dialog === d) {
+      dialog = null;
+      const dlg = dialogEl;
+      if (dlg?.open) closeDlg(dlg);
+      repaint();
+    }
   } catch (e) {
     if (dialog === d) { d.busy = false; d.error = errParts(e).what || t('chats.prompt_delete_failed'); syncDialogFields(); }
   }
