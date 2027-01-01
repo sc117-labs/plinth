@@ -1563,6 +1563,7 @@ test('task activity: elapsed, steps, add-a-line by typing or voice, and the hang
   assert.match(screen, /'live-web-dismiss': \(b\) => \{ session\.dismissWebTask\(b\.dataset\.id\); \}/);
   assert.match(view, /live\.web_state_/);
   assert.match(call, /status\.web_tasks/);
+  assert.match(call, /existing\.state !== 'running' \|\| t\.state === 'running'/);
   assert.match(call, /while \(call\.webTasks\.length > 8\) \{[\s\S]*?const drop = call\.webTasks\.findIndex\(\(t\) => t\.state !== 'running'\);/);
   assert.match(call, /if \(drop < 0\) break;/);
 
@@ -1593,6 +1594,11 @@ test('task activity: elapsed, steps, add-a-line by typing or voice, and the hang
   assert.match(hub, /pub async fn stop_run/);
   assert.match(hub, /r\.tool == super::tool::WORK_TOOL && g\.pi\.is_none\(\) && !g\.stop_requested && !g\.call_ended/);
   assert.match(websearch, /"status": "cancelled",\s*"reason": "stopped"/);
+  assert.match(readFileSync(path.join(desktop, 'src/real/chats/pi/turn.rs'), 'utf8'), /s\.add_steering\(reply, &line\)/);
+  assert.match(readFileSync(path.join(desktop, '../plinth-chatstore/src/turns.rs'), 'utf8'), /pub fn add_steering\(&self, reply: MessageId, content: &str\)/);
+  assert.match(hub, /if g\.stop_requested \|\| g\.call_ended \{\s*AcpNext::Cancelled/);
+  assert.match(hub, /AcpNext::Cancelled => self\.finish\(&run, "stopped", "已停止", None\)/);
+
   assert.match(websearch, /if alive \{\s*tools::emit_live\(handle, json!\(\{ "type": "live\.tool\.result"/);
   assert.match(hub, /const MAX_PENDING_LINES: usize = 8;/);
   assert.match(hub, /if g\.follow_ups\.len\(\) >= MAX_PENDING_LINES \{\s*return Err\("too_many_lines"\.into\(\)\);/);

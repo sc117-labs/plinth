@@ -567,7 +567,7 @@ impl Inner {
 }
 
 /// The conversation and the parent of a reply that is still being written.
-fn generating(c: &Connection, reply: MessageId) -> Result<(ConversationId, Option<MessageId>)> {
+pub(crate) fn generating(c: &Connection, reply: MessageId) -> Result<(ConversationId, Option<MessageId>)> {
     let (status, conversation, parent): (Status, _, _) =
         c.query_row("SELECT status, conversation_id, parent_id FROM messages WHERE id = ?1", [reply], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
     if status == Status::Generating { Ok((conversation, parent)) } else { Err(Error::NotGenerating) }

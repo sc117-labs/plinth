@@ -1292,10 +1292,14 @@ impl Hub {
                 Ok(v) => {
                     let reason = v["stopReason"].as_str().unwrap_or("end_turn");
                     if reason == "end_turn" && !stop_requested {
-                        enum AcpNext { Line(String), Done, Terminal }
+                        enum AcpNext { Line(String), Done, Cancelled, Terminal }
                         let next = {
                             let mut g = run.inner.lock().unwrap_or_else(|p| p.into_inner());
-                            if is_terminal(g.state) {
+                            // Stop can set stop_requested/call_ended after the earlier check but before
+                            // this locked decision; never dispatch a queued prompt after cancellation.
+                            if g.stop_requested || g.call_ended {
+                                AcpNext::Cancelled
+                            } else if is_terminal(g.state) {
                                 AcpNext::Terminal
                             } else if let Some(line) = g.follow_ups.pop_front() {
                                 AcpNext::Line(line)
@@ -1313,6 +1317,7 @@ impl Hub {
                                 continue;
                             }
                             AcpNext::Done => self.finish(&run, "done", "完成了", None),
+                            AcpNext::Cancelled => self.finish(&run, "stopped", "已停止", None),
                             AcpNext::Terminal => {}
                         }
                     } else if reason == "cancelled" || reason == "end_turn" {

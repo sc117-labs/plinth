@@ -273,6 +273,18 @@ async fn run(
         let value = match next {
             Next::Stop => continue,
             Next::Steer(Some(line)) => {
+                // Persist the accepted line in the conversation store before handing it to Pi, so the
+                // ordinary chat record and a later session rebuild both contain the instruction.
+                if on(&store, {
+                    let line = line.clone();
+                    move |s| s.add_steering(reply, &line)
+                })
+                .await
+                .is_err()
+                {
+                    failed = true;
+                    break 'turn;
+                }
                 let id = format!("steer-{}-{}", prompt_id, seq_next);
                 seq_next += 1;
                 let _ = process.send(json!({ "id": id, "type": "steer", "message": line })).await;

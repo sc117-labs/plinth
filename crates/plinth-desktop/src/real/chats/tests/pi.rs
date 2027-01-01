@@ -890,8 +890,19 @@ async fn steer_sends_a_line_to_the_running_pi_turn_and_the_reply_uses_it() {
     assert_eq!(done["status"], "done", "{done}");
     let thread = rig.thread(id).await;
     assert!(thread[1]["content"].as_str().unwrap().contains("steered:请用中文回答"), "{thread:?}");
+    assert_eq!(thread.len(), 3, "the accepted steering line is saved in the ordinary conversation record: {thread:?}");
+    assert_eq!((thread[2]["role"].as_str(), thread[2]["content"].as_str()), (Some("user"), Some("请用中文回答")), "{thread:?}");
     let log = rpc_log(&ws);
     assert!(log.iter().any(|c| c["type"] == "steer" && c["message"] == "请用中文回答"), "the host sent the documented steer RPC: {log:?}");
     assert!(!rig.app.chats.steer_pi(id, &request, "late".into()), "a finished turn no longer accepts steering lines");
+
+    // A later turn rebuilds Pi's session from the store; the saved steering line is part of that history.
+    let steering_id = thread[2]["id"].as_i64().unwrap();
+    let t2 = rig.send(id, Some(steering_id), done["version"].as_i64().unwrap(), "history:").await;
+    let done2 = rig.done(&t2["request"]).await;
+    assert_eq!(done2["status"], "done", "{done2}");
+    let thread2 = rig.thread(id).await;
+    let last = thread2.last().unwrap()["content"].as_str().unwrap();
+    assert!(last.contains("请用中文回答"), "rebuilding the Pi session replays the saved steering message: {last}");
     rig.app.chats.close(Leaving::Quit).await;
 }

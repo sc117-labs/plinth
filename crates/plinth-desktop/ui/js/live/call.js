@@ -1203,7 +1203,13 @@ export function restoreFromStatus(status) {
     if (keep && (!same || (Number(call.setup?.updated_ms) || 0) <= (Number(setupTask.updated_ms) || 0))) call.setup = setupTask;
     else if (!keep && same && call.setup?.state === 'running') call.setup = null;
   }
-  for (const t of status.web_tasks || []) upsertWebTask(t);
+  for (const t of status.web_tasks || []) {
+    const existing = call.webTasks.find((x) => x.id === t.id);
+    // A task id is unique per backend search: once terminal it can never run again, and a live event
+    // already received is newer than this snapshot, so a stale running snapshot never revives/overwrites it.
+    if (existing && (existing.state !== 'running' || t.state === 'running')) continue;
+    upsertWebTask(t);
+  }
   const s = status.session;
   call.detached = s?.active && !isActive() && !call.starting ? { input_mode: s.input_mode, conversation_id: s.conversation_id || null } : null;
   changed('restore');
