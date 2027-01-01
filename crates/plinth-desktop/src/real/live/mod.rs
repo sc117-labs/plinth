@@ -310,14 +310,7 @@ async fn stop_owned_session_engine(app: &Arc<App>, handle: Option<&AppHandle>, r
     let mut engine_slot = app.live.engine.lock().await;
     let had_engine = engine_slot.is_some();
     if let Some(h) = handle {
-        agent::on_call_end(app, h);
-        let expired = tools::expire_confirmations(app, h, reason);
-        for (_, ids) in &expired {
-            for id in ids {
-                // The session is closing; a best-effort cancellation tells the model if the socket is still open.
-                let _ = id;
-            }
-        }
+        cancel_call_work(app, h, reason);
         if notify {
             // Emit as soon as the session is stopped; the page closes microphone/camera/screen now,
             // before waiting for the two child processes to exit.
@@ -577,6 +570,7 @@ pub async fn renew_after_context_full(app: &Arc<App>, handle: &AppHandle, gen: u
     };
     if !engine_alive {
         app.live.renewing.store(false, Ordering::SeqCst);
+        cancel_call_work(app, handle, "context_renew_failed");
         emit(handle, json!({ "type": "live.context_renew_failed", "detail": "the Pilot engine is no longer running" }));
         return;
     }
@@ -656,7 +650,17 @@ pub async fn renew_after_context_full(app: &Arc<App>, handle: &AppHandle, gen: u
         }
     }
     app.live.renewing.store(false, Ordering::SeqCst);
+    cancel_call_work(app, handle, "context_renew_failed");
     emit(handle, json!({ "type": "live.context_renew_failed", "detail": last_err }));
+}
+
+/// The one cancel path for a call that is ending, whatever ended it (explicit Stop, window hide, a
+/// new start, a terminal backend session.closed / WebSocket disconnect, engine exit, failed renewal):
+/// withdraws pending agent cards and cancels active work_task runs/processes, then expires every
+/// Live confirmation card. Never answers a pending approval as allowed.
+pub(super) fn cancel_call_work(app: &Arc<App>, handle: &AppHandle, reason: &str) {
+    agent::on_call_end(app, handle);
+    let _ = tools::expire_confirmations(app, handle, reason);
 }
 
 pub async fn stop(app: &Arc<App>, handle: &AppHandle) -> Value {

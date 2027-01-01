@@ -804,7 +804,7 @@ pub async fn supervise(app: Arc<App>, handle: AppHandle, gen: u64) {
         if let Some(s) = sess {
             s.stop();
         }
-        super::tools::expire_confirmations(&app, &handle, "engine_exit");
+        super::cancel_call_work(&app, &handle, "engine_exit");
         eng.kill_owned().await;
         if app.live.gen.load(Ordering::SeqCst) == gen {
             let _ = handle.emit("live://event", json!({ "type": "live.failed", "code": "live_engine_exited", "detail": reason }));

@@ -2533,3 +2533,26 @@ async fn until_permission_card_app(app: &Arc<App>) -> Value {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn disconnect_or_terminal_session_close_cancels_work_approval_and_run_like_stop() {
+    for (ty, detail) in [("live.socket_closed", "socket closed"), ("session.closed", "backend closed")] {
+        let (app, handle, events, _rx, pi, _d) = work_test_app(&format!("conv-disconnect-{}", ty.replace('.', "-"))).await;
+        let (ok, res) = super::tool::run_tool(&app, "work_task", Some(&json!({ "task": "write note.txt" }))).await;
+        assert!(ok && res["status"] == "started", "{res}");
+        wait_until("pi started", || pi.tx.lock().unwrap().is_some()).await;
+        pi.call(5, "awaiting", write_call("note.txt"));
+        let card = until_permission_card_app(&app).await;
+        assert!(app.live.agent.has_live_model_run(), "work run holds the engine before {ty}");
+        crate::real::live::tools::handle_server_event(app.clone(), handle.clone(), 1, json!({ "type": ty, "reason": "unexpected", "detail": detail })).await;
+        assert!(app.live.session.lock().await.is_none(), "{ty} clears the dead session");
+        assert!(app.live.agent.pending_cards().is_empty(), "{ty} withdraws the pending approval card");
+        assert_eq!(*pi.decisions.lock().unwrap(), vec![(5, false)], "{ty} denies the waiting Pi call");
+        assert!(pi.cancels.lock().unwrap().contains(&"req-1".to_string()), "{ty} cancels the work_task run");
+        assert!(events.lock().unwrap().iter().any(|e| e["type"] == "live.confirm.resolved" && e["id"] == card["id"] && e["reason"] == "call_ended"), "{ty}: {:?}", events.lock().unwrap());
+        pi.done("stopped", Value::Null);
+        wait_until("work run stopped", || app.live.agent.current_run().is_some_and(|r| !r.active())).await;
+        assert_eq!(app.live.agent.current_status()["state"], "stopped", "{ty}");
+        assert!(!app.live.agent.has_live_model_run(), "{ty} releases the engine hold");
+    }
+}

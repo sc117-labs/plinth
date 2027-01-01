@@ -19,7 +19,9 @@ const MAX_MODEL_TEXT: usize = 12_000;
 const MAX_QUERY_CHARS: usize = 512;
 const MAX_SOURCES: usize = 10;
 const MAX_TITLE_CHARS: usize = 200;
-const MAX_URL_CHARS: usize = 500;
+/// URLs are never shortened (a shortened link opens the wrong page in the record panel and misleads the
+/// model); a source whose URL is absurdly long is dropped instead.
+const MAX_URL_CHARS: usize = 2048;
 const MAX_SNIPPET_CHARS: usize = 500;
 
 fn cap_chars(s: &str, max: usize) -> String {
@@ -143,18 +145,22 @@ fn speakable_text(text: &str) -> String {
 
 /// Keeps every stored field bounded so the serialized record always stays valid JSON well under the
 /// Live record limit (ten sources with a 4,000-character snippet would otherwise exceed 60 KB when text
-/// and sources both carry the snippets).
+/// and sources both carry the snippets). URLs are kept whole or the source is dropped, never cut.
 fn bounded_sources(sources: &[Value]) -> Vec<Value> {
     sources
         .iter()
-        .take(MAX_SOURCES)
-        .map(|s| {
-            json!({
+        .filter_map(|s| {
+            let url = s["url"].as_str().unwrap_or("");
+            if url.chars().count() > MAX_URL_CHARS {
+                return None;
+            }
+            Some(json!({
                 "title": cap_chars(s["title"].as_str().unwrap_or(""), MAX_TITLE_CHARS),
-                "url": cap_chars(s["url"].as_str().unwrap_or(""), MAX_URL_CHARS),
+                "url": url,
                 "snippet": cap_chars(s["snippet"].as_str().unwrap_or(""), MAX_SNIPPET_CHARS),
-            })
+            }))
         })
+        .take(MAX_SOURCES)
         .collect()
 }
 
@@ -465,16 +471,22 @@ mod tests {
     #[test]
     fn stored_search_record_is_bounded_valid_json_and_keeps_clickable_sources() {
         let big = "x".repeat(4000);
+        // Long-but-valid URLs over the old 500-char cap must stay whole; an absurdly long one drops its source.
         let sources: Vec<Value> = (0..10)
             .map(|i| json!({ "title": format!("T{i} {}", "t".repeat(400)), "url": format!("https://example.com/{i}/{}", "u".repeat(800)), "snippet": big }))
+            .chain(std::iter::once(json!({ "title": "huge", "url": format!("https://example.com/{}", "u".repeat(3000)), "snippet": "huge" })))
             .collect();
         let rec = ok_record("query", "api.search.brave.com", &format!("1. title\n   https://example.com/1\n   {big}"), &sources);
         let text = rec.to_string();
         assert!(text.len() < 60_000, "stored record must stay under the Live 64 KB limit: {}", text.len());
         let parsed: Value = serde_json::from_str(&text).expect("stored record stays valid JSON");
-        assert_eq!(parsed["sources"].as_array().unwrap().len(), 10);
-        assert_eq!(parsed["sources"][0]["snippet"].as_str().unwrap().chars().count(), MAX_SNIPPET_CHARS);
-        assert_eq!(parsed["sources"][0]["url"].as_str().unwrap().chars().count(), MAX_URL_CHARS);
+        let kept = parsed["sources"].as_array().unwrap();
+        assert_eq!(kept.len(), 10);
+        assert_eq!(kept[0]["snippet"].as_str().unwrap().chars().count(), MAX_SNIPPET_CHARS);
+        let url0 = kept[0]["url"].as_str().unwrap();
+        assert!(url0.chars().count() > 500 && url0.ends_with(&"u".repeat(800)), "a valid long URL is never cut: {url0}");
+        assert_eq!(url0.chars().count(), format!("https://example.com/0/{}", "u".repeat(800)).chars().count());
+        assert!(!kept.iter().any(|s| s["title"] == "huge"), "an absurdly long URL drops the source instead of truncating it");
     }
 
     #[test]

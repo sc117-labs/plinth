@@ -1903,6 +1903,8 @@ async fn handle_server_event_inner(app: Arc<App>, handle: AppHandle, gen: u64, e
         if let Some(s) = dead {
             super::flush_reply_for_conversation(&app, gen, &s.conversation_id).await;
             s.stop();
+            let reason = if ty == "live.socket_closed" { "socket_closed".to_string() } else { event["reason"].as_str().unwrap_or("session_closed").to_string() };
+            super::cancel_call_work(&app, &handle, &reason);
         }
     }
 }
