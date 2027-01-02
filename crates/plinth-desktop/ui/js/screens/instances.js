@@ -4,7 +4,8 @@
 // state after the operation, never a promise. Creating and removing definitions is the next slice (the CLI writes them
 // today, `plinth instance create`), so this page never fakes a form for it.
 import { $, esc, ico, toast, bad, applyVars, hint, gatewayBase, ENGINE_NAME, ENGINE_BADGE, ENGINE_ICON, infoButton, infoLine, tabBar, errorBlock, openDlg, closeDlg, go, redrawKeepFocus } from '../util.js';
-import { S, loadInstances, loadInstanceLogs, instancesScopeToken } from '../store.js';
+import { S, loadInstances, loadInstanceLogs, instancesScopeToken, refresh, invalidateInstancesScope } from '../store.js';
+import { sameLibrary } from '../libroot.js';
 import { api } from '../api.js';
 import { t, raw, th, msgText } from '../i18n.js';
 import { foldMore, PRESET_NAME } from '../hub.js';
@@ -108,6 +109,7 @@ function modelSourceText(row) {
  * next step and its button. A code the list does not name still reads (`REFUSAL.generic`), and a failure with no code at
  * all (a build without the commands, a host that was never built) reads as `instances.unavailable`.
  */
+const scopeAttributes = () => `data-scope="${instancesScopeToken()}" data-library="${esc(S.instances.library || S.settings?.library_root || '')}" data-library-generation="${esc(S.instances.libraryGeneration || 0)}"`;
 const REFUSAL = {
   instance_alias_conflict: { next: 'instances.next_alias_conflict', action: 'ins-reload', label: 'instances.reload', icon: 'refresh' },
   instance_running: { next: 'instances.next_running', action: 'ins-stop', label: 'common.stop', icon: 'stop' },
@@ -136,7 +138,7 @@ function refusalBlock(e) {
   const params = e?.params || {};
   const alias = params.alias || '';
   const button = r.action
-    ? `<button class="btn btn-outline sm" data-action="${r.action}"${alias ? ` data-alias="${esc(alias)}"` : ''} data-scope="${instancesScopeToken()}">${ico(r.icon, true)}${esc(t(r.label))}</button>`
+    ? `<button class="btn btn-outline sm" data-action="${r.action}"${alias ? ` data-alias="${esc(alias)}"` : ''} ${scopeAttributes()}>${ico(r.icon, true)}${esc(t(r.label))}</button>`
     : '';
   return `<div class="err-block ins-err" role="alert" data-code="${esc(code)}">${ico('error')}<div class="grow">
     <p class="t-item">${esc(what)}</p>
@@ -206,12 +208,12 @@ function rowHtml(row) {
   }).join('');
   const activeVersion = bs.active_version || bs.active || '';
   const switchBuild = bs.behind && bs.active_build_dir
-    ? `<button class="btn btn-outline sm" type="button" data-action="ins-use-build" data-alias="${esc(row.alias)}" data-build-dir="${esc(bs.active_build_dir)}" data-version="${esc(activeVersion)}" data-scope="${instancesScopeToken()}"${canChangeBuild(row) ? '' : ` aria-disabled="true" title="${esc(t('instances.stop_to_change_build'))}"`}>${ico('refresh', true)}${esc(t('instances.switch_to_build', { version: activeVersion }))}</button>`
+    ? `<button class="btn btn-outline sm" type="button" data-action="ins-use-build" data-alias="${esc(row.alias)}" data-build-dir="${esc(bs.active_build_dir)}" data-version="${esc(activeVersion)}" ${scopeAttributes()}${canChangeBuild(row) ? '' : ` aria-disabled="true" title="${esc(t('instances.stop_to_change_build'))}"`}>${ico('refresh', true)}${esc(t('instances.switch_to_build', { version: activeVersion }))}</button>`
     : '';
   const launchChips = overrideChips
     ? `<div class="ins-launch-row"><span class="chips ins-launch-chips">${overrideChips}</span></div>`
     : '';
-  const launchActions = `<button class="btn btn-ghost sm" type="button" data-action="ins-launch" data-alias="${esc(row.alias)}" data-scope="${instancesScopeToken()}"${off(!!d)}>${ico('tuning', true)}${esc(t('instances.launch_settings'))}</button>${switchBuild}`;
+  const launchActions = `<button class="btn btn-ghost sm" type="button" data-action="ins-launch" data-alias="${esc(row.alias)}" ${scopeAttributes()}${off(!!d)}>${ico('tuning', true)}${esc(t('instances.launch_settings'))}</button>${switchBuild}`;
   return `<div class="row ins-row" data-alias="${esc(row.alias)}" data-state="${st}">
     <span class="thumb th-${ENGINE_BADGE[d?.engine?.id] || 'mist'}">${ico(ENGINE_ICON[d?.engine?.id] || 'terminal')}</span>
     <span class="grow">
@@ -226,10 +228,10 @@ function rowHtml(row) {
     </span>
     <span class="ins-act">
       <span class="chips ins-act-main">
-        <button class="btn btn-outline sm" type="button" data-action="ins-start" data-alias="${esc(row.alias)}" data-scope="${instancesScopeToken()}"${off(canStart(row))}>${ico('start', true)}${esc(t('common.start'))}</button>
-        <button class="btn btn-outline sm" type="button" data-action="ins-stop" data-alias="${esc(row.alias)}" data-scope="${instancesScopeToken()}"${off(canStop(row))}>${ico('stop', true)}${esc(t('common.stop'))}</button>
-        <button class="btn btn-outline sm" type="button" data-action="ins-restart" data-alias="${esc(row.alias)}" data-scope="${instancesScopeToken()}"${off(canRestart(row))}>${ico('restart', true)}${esc(t('instances.restart'))}</button>
-        <button class="btn btn-ghost sm" type="button" data-action="ins-logs" data-alias="${esc(row.alias)}" data-scope="${instancesScopeToken()}"${off(!!d)}>${ico('logs', true)}${esc(t('common.logs'))}</button>
+        <button class="btn btn-outline sm" type="button" data-action="ins-start" data-alias="${esc(row.alias)}" ${scopeAttributes()}${off(canStart(row))}>${ico('start', true)}${esc(t('common.start'))}</button>
+        <button class="btn btn-outline sm" type="button" data-action="ins-stop" data-alias="${esc(row.alias)}" ${scopeAttributes()}${off(canStop(row))}>${ico('stop', true)}${esc(t('common.stop'))}</button>
+        <button class="btn btn-outline sm" type="button" data-action="ins-restart" data-alias="${esc(row.alias)}" ${scopeAttributes()}${off(canRestart(row))}>${ico('restart', true)}${esc(t('instances.restart'))}</button>
+        <button class="btn btn-ghost sm" type="button" data-action="ins-logs" data-alias="${esc(row.alias)}" ${scopeAttributes()}${off(!!d)}>${ico('logs', true)}${esc(t('common.logs'))}</button>
       </span>
       ${d ? `<span class="chips ins-act-launch">${launchActions}</span>` : ''}
     </span>
@@ -307,14 +309,14 @@ function logsCard() {
     ? refusalBlock(l.error)
     : l.loading
       ? `<p class="t-meta">${t('common.reading')}</p>`
-      : `<div class="ins-run"><p class="t-meta">${t('instances.run_dir')}</p>${l.run_dir ? `<div class="key-row"><span class="keybox mono">${esc(l.run_dir)}</span><button class="btn btn-ghost sm" type="button" data-action="ins-reveal" data-path="${esc(l.run_dir)}" data-scope="${instancesScopeToken()}">${ico('folder', true)}${esc(t('common.show_in_folder'))}</button></div>` : `<p class="t-meta">${t('instances.no_run_dir')}</p>`}</div>
+      : `<div class="ins-run"><p class="t-meta">${t('instances.run_dir')}</p>${l.run_dir ? `<div class="key-row"><span class="keybox mono">${esc(l.run_dir)}</span><button class="btn btn-ghost sm" type="button" data-action="ins-reveal" data-path="${esc(l.run_dir)}" ${scopeAttributes()}>${ico('folder', true)}${esc(t('common.show_in_folder'))}</button></div>` : `<p class="t-meta">${t('instances.no_run_dir')}</p>`}</div>
         ${l.tail ? `<pre class="code ins-log" tabindex="0">${esc(l.tail)}</pre>` : `<p class="t-meta">${t('instances.logs_empty')}</p>`}`;
   return `<section class="card span-all ins-logs" id="ins-logs" aria-labelledby="h-inslogs">
     <header><h2 class="t-card" id="h-inslogs" tabindex="-1">${esc(t('instances.logs_title', { alias: l.alias }))}</h2>
       <span class="chips ins-log-actions">
-        <button class="btn btn-outline sm" type="button" data-action="ins-logs-full" data-alias="${esc(l.alias)}" data-scope="${instancesScopeToken()}"${l.loading ? ' aria-disabled="true"' : ''}>${ico('logs', true)}${esc(t('instances.full_log'))}</button>
+        <button class="btn btn-outline sm" type="button" data-action="ins-logs-full" data-alias="${esc(l.alias)}" ${scopeAttributes()}${l.loading ? ' aria-disabled="true"' : ''}>${ico('logs', true)}${esc(t('instances.full_log'))}</button>
         <button class="btn btn-outline sm" type="button" data-action="diag-export"${l.run_dir ? ` data-run-dir="${esc(l.run_dir)}"` : ''} data-instance-alias="${esc(l.alias)}">${ico('save', true)}${esc(t('common.export_diagnostics_bundle'))}</button>
-        <button class="btn btn-ghost sm" type="button" data-action="ins-logs-close" data-scope="${instancesScopeToken()}">${ico('close', true)}${esc(t('common.close'))}</button>
+        <button class="btn btn-ghost sm" type="button" data-action="ins-logs-close" ${scopeAttributes()}>${ico('close', true)}${esc(t('common.close'))}</button>
       </span></header>
     <p class="t-meta">${esc(t('instances.logs_note'))}</p>
     ${body}
@@ -575,7 +577,11 @@ export function update(what) {
 
 /** What the toast says when an operation settled, and the glyph it carries. */
 const DONE = { start: 'instances.started', stop: 'instances.stopped', restart: 'instances.restarted' };
-const CALLS = { start: (a) => api.instancesStart(a), stop: (a) => api.instancesStop(a), restart: (a) => api.instancesRestart(a) };
+const CALLS = {
+  start: (a, lib, gen) => api.instancesStart(a, lib, gen),
+  stop: (a, lib, gen) => api.instancesStop(a, lib, gen),
+  restart: (a, lib, gen) => api.instancesRestart(a, lib, gen),
+};
 
 /** One lifecycle operation, then the list read again: the row shows the state the backend reports, not the request. */
 async function operate(btn, kind) {
@@ -585,20 +591,49 @@ async function operate(btn, kind) {
   const renderedScope = btn?.dataset?.scope;
   const scope = instancesScopeToken();
   const sameScope = () => scope === instancesScopeToken() && renderedScope === String(scope);
-  const rowCurrent = () => S.instances.loaded && !S.instances.error && S.instances.rows.some((r) => r.alias === alias);
-  if (!sameScope() || !rowCurrent()) return;
+  const library = btn?.dataset?.library || '';
+  const renderedGeneration = btn?.dataset?.libraryGeneration;
+  const generation = renderedGeneration !== undefined && renderedGeneration !== '' ? Number(renderedGeneration) : null;
+  const rowCurrent = () => {
+    if (!S.instances.loaded || S.instances.error || !S.instances.rows.some((r) => r.alias === alias)) return false;
+    const listed = S.instances.library || '';
+    if (library && (!listed || !sameLibrary(library, listed))) return false;
+    const currentGeneration = Number(S.instances.libraryGeneration || 0);
+    if (generation !== null && Number.isFinite(generation)) {
+      if (currentGeneration && generation !== currentGeneration) return false;
+      const settingsGeneration = Number(S.settings?.library_generation || 0);
+      if (settingsGeneration && generation !== settingsGeneration) return false;
+    }
+    return true;
+  };
+  const reload = async () => {
+    await refresh(['settings']).catch(() => {});
+    await loadInstances().catch(() => {});
+    render();
+  };
+  if (!sameScope() || !rowCurrent()) {
+    // A button from an earlier library/generation (or a row that is no longer current) is never dispatched; only
+    // reconcile the page with the backend. Not awaited, so a click on a stale DOM node always settles.
+    void reload();
+    return;
+  }
   S.instances.busy = { alias, op: kind };
   S.instances.opError = null;
   render();
   try {
     // Re-check immediately before the actual dispatch: an action held across an async confirmation or a library switch
     // must not reach a new library's same-alias instance.
-    if (!sameScope() || !rowCurrent()) return;
-    await CALLS[kind](alias);
+    if (!sameScope() || !rowCurrent()) { void reload(); return; }
+    await CALLS[kind](alias, library || undefined, generation || undefined);
     if (scope !== instancesScopeToken()) return;
     toast(t(DONE[kind], { alias }), kind === 'stop' ? 'stop' : 'start');
     await loadInstances();
   } catch (e) {
+    if (e?.code === 'instance_scope_changed') {
+      if (scope !== instancesScopeToken()) return await reload();
+      invalidateInstancesScope();
+      return await reload();
+    }
     if (scope !== instancesScopeToken()) return;
     // The refusal stays on the page (with its next step) until the person acts again; the list is re-read anyway, so
     // the row shows the state the operation left behind.

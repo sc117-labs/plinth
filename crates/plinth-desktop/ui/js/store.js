@@ -6,8 +6,63 @@ import { sameLibrary } from './libroot.js';
 import { t } from './i18n.js';
 import { toast } from './util.js';
 
+// The active library's identity as the UI has observed it. A host that answers `library_generation` gives the exact
+// incarnation; older hosts only name the root, so the store still advances its own epoch on every root change. Both
+// feed the same scoped instance state: a button drawn for an older library generation can never target the next one.
+let currentSettings = null;
+let settingsRead = 0;
+let libraryEpoch = 0;
+let settingsRootEpoch = 0;
+let observedRoot = '';
+let observedGeneration = 0;
+let scopeUncertain = false;
+const settingsSnapshots = new WeakMap();
+const staleSettings = new WeakSet();
+
+const settingsRootOf = (s) => (s && typeof s === 'object' ? String(s.library_root || '') : '');
+const settingsGenerationOf = (s) => {
+  const n = Number(s?.library_generation);
+  return Number.isFinite(n) && n > 0 ? n : 0;
+};
+const markStaleSettings = (s) => { if (s && typeof s === 'object') staleSettings.add(s); };
+
 export const S = {
-  hw: null, settings: null, instance: { state: 'stopped' }, launchSpec: null, gateway: null,
+  // Settings are assigned by onboarding, network diagnostics, the library picker and several screens. Adopting a
+  // different active root/gen must invalidate instance scope immediately, even when a sibling refresh job failed.
+  get settings() { return currentSettings; },
+  set settings(next) {
+    const prev = currentSettings;
+    if (next && typeof next === 'object' && staleSettings.has(next)) return;
+    const prevRoot = settingsRootOf(prev);
+    const nextRoot = settingsRootOf(next);
+    const prevGen = settingsGenerationOf(prev);
+    const nextGen = settingsGenerationOf(next);
+    if (prev && next && prevGen && nextGen) {
+      const moved = prevRoot && nextRoot && !sameLibrary(prevRoot, nextRoot);
+      if (nextGen < prevGen || (nextGen === prevGen && moved)) return;
+    }
+    if (next && typeof next === 'object') {
+      const seen = settingsSnapshots.get(next);
+      if (seen && seen.epoch < settingsRootEpoch && nextRoot && observedRoot && !sameLibrary(nextRoot, observedRoot)) return;
+    }
+    const knownRoot = observedRoot || prevRoot;
+    const knownGen = observedGeneration || prevGen;
+    const rootMove = !!(nextRoot && knownRoot && !sameLibrary(nextRoot, knownRoot));
+    const genMove = !!(nextGen && knownGen && nextGen !== knownGen);
+    currentSettings = next;
+    if (nextRoot) observedRoot = nextRoot;
+    else if (!next) observedRoot = '';
+    if (nextGen) observedGeneration = nextGen;
+    else if (nextRoot && rootMove) observedGeneration = 0;
+    if (rootMove || genMove) {
+      observedRoot = nextRoot || observedRoot;
+      if (nextGen) observedGeneration = nextGen;
+      else if (rootMove) observedGeneration = 0;
+      resetInstancesScope(nextRoot, { uncertain: false, notify: true });
+    }
+    if (next && typeof next === 'object') settingsSnapshots.set(next, { root: nextRoot, gen: nextGen, epoch: settingsRootEpoch });
+  },
+  hw: null, instance: { state: 'stopped' }, launchSpec: null, gateway: null,
   library: [], libraryIndexing: true, libraryError: null, engines: [], enginesRev: 0, logs: [], cards: new Map(),
   engineScan: { folders: [], env: [] }, // the engine folders the person added, and the builds found in them
   downloads: new Map(), history: null, ambiguousTasks: [],
@@ -29,7 +84,7 @@ export const S = {
   // 运行管理 (the instances screen, 0.1.9): what `instances_list` answered, one alias' log panel, and the operation in
   // flight. Read when the page opens and after every operation — never on boot, so a host that is not up yet (or a
   // build without the commands) still starts the app.
-  instances: { rows: [], library: '', routing: false, routingSource: 'desktop', refused: null, migration: null, loaded: false, reading: false, busy: null, error: null, opError: null, logs: null },
+  instances: { rows: [], library: '', libraryGeneration: 0, routing: false, routingSource: 'desktop', refused: null, migration: null, loaded: false, reading: false, busy: null, error: null, opError: null, logs: null },
   engUpdRun: { busy: false, progress: null, last: null },   // an engine update or rollback (engupd://state)
   remote: null,                // remote access status (no keys)
   remoteKeys: null,            // { access_key, management_key }, fetched only while remote access is on
@@ -123,6 +178,7 @@ export async function loadLibrary() {
 
 const instancesScopeRoots = new WeakMap();
 let instancesScope = 0;
+let instancesRead = 0;
 
 const scopeRootOf = (i = S.instances) => instancesScopeRoots.get(i) || i.library || '';
 const setScopeRoot = (i, root) => {
@@ -133,16 +189,24 @@ const setScopeRoot = (i, root) => {
 /** The current library scope token: a switch or migration completion advances it, so earlier reads/actions cannot land. */
 export const instancesScopeToken = () => instancesScope;
 
+/** The local incarnation number when the host does not send `library_generation`. */
+export const instancesLibraryEpoch = () => libraryEpoch;
+
 /**
- * The active library changed: old rows, actions, logs and errors must not survive under the new library, and reads or
- * operations started before this call must not write back. The next instances screen visit reads the new library.
+ * Drop the instance list state and advance its token. `root` names the confirmed new library when one is already known;
+ * `uncertain` marks an invalidation where the new root has not been read yet, so responses started before it cannot be
+ * mistaken for the next library's answer.
  */
-export function invalidateInstancesScope() {
+function resetInstancesScope(root = '', { uncertain = false, notify: render = true } = {}) {
   instancesScope += 1;
   instancesRead += 1;
+  libraryEpoch += 1;
+  settingsRootEpoch += 1;
+  scopeUncertain = !!uncertain;
   const i = S.instances;
   i.rows = [];
   i.library = '';
+  i.libraryGeneration = 0;
   i.routing = false;
   i.routingSource = 'desktop';
   i.refused = null;
@@ -153,8 +217,20 @@ export function invalidateInstancesScope() {
   i.error = null;
   i.opError = null;
   i.logs = null;
-  setScopeRoot(i, S.settings?.library_root || '');
-  notify('instances');
+  setScopeRoot(i, root || '');
+  if (render) notify('instances');
+}
+
+/**
+ * The active library changed: old rows, actions, logs and errors must not survive under the new library, and reads or
+ * operations started before this call must not write back. The next instances screen visit reads the new library.
+ */
+export function invalidateInstancesScope() {
+  // A plain invalidation (a migration completing, an explicit root switch call) does not yet prove the new root;
+  // forget the last observed one so a late answer from the previous library cannot pass as the next library's state.
+  observedRoot = '';
+  observedGeneration = 0;
+  resetInstancesScope(S.settings?.library_root || '', { uncertain: true, notify: true });
 }
 
 export async function refresh(parts = ['instance', 'gateway', 'library', 'engines', 'engine_scan', 'settings']) {
@@ -165,7 +241,21 @@ export async function refresh(parts = ['instance', 'gateway', 'library', 'engine
     engines: async () => { S.enginesRev = (S.enginesRev || 0) + 1; S.engines = await api.engines(); },
     engine_scan: async () => { S.engineScan = await api.engineScanList(); },
     settings: async () => {
-        S.settings = await api.settings();
+        const read = ++settingsRead;
+        const epoch = settingsRootEpoch;
+        const answer = await api.settings();
+        const root = settingsRootOf(answer);
+        const gen = settingsGenerationOf(answer);
+        if (read !== settingsRead) { markStaleSettings(answer); return; }
+        if (epoch !== settingsRootEpoch) {
+          // Another job or activation changed the library while this read was in flight. Only an answer for the
+          // library that is now observed may be adopted; a late old settings answer is discarded.
+          const matches = !scopeUncertain && !!root && !!observedRoot && sameLibrary(root, observedRoot)
+            && (!gen || !observedGeneration || gen >= observedGeneration);
+          if (!matches) { markStaleSettings(answer); return; }
+        }
+        S.settings = answer;
+        if (S.settings !== answer) { markStaleSettings(answer); return; }
         const saved = S.settings.current_model ?? null;
         S.current = withPackEngine(saved);
         if (saved && S.current !== saved) {
@@ -191,7 +281,13 @@ export async function refresh(parts = ['instance', 'gateway', 'library', 'engine
   const oldRoot = S.settings?.library_root;
   const scopeBefore = scopeRootOf();
   if (scopeBefore && oldRoot && !sameLibrary(scopeBefore, oldRoot)) invalidateInstancesScope();
+  const scopeStart = instancesScope;
   await Promise.all(known.map((p) => jobs[p]()));
+  // A concurrent settings response can advance the scope after an instances job already answered for the old one.
+  // Let the screen read the new scope (settles through loadInstances, never blocks a failed sibling job).
+  if (known.includes('instances') && scopeStart !== instancesScope && !S.instances.loaded && !S.instances.reading) {
+    void loadInstances().catch(() => {});
+  }
   // Hardware and settings can arrive in either order. Once both are here, correct a legacy selection
   // of a native pack from the backend's own card-based reader (explicit basalt/basalt_ada is kept by
   // withPackEngine, and no hint means no rewrite at all).
@@ -206,12 +302,11 @@ export async function refresh(parts = ['instance', 'gateway', 'library', 'engine
   }
   const newRoot = S.settings?.library_root;
   const scopeAfter = scopeRootOf();
-  if (scopeAfter && newRoot && !sameLibrary(scopeAfter, newRoot)) invalidateInstancesScope();
+  if (scopeAfter && newRoot && !sameLibrary(scopeAfter, newRoot)
+      && !(observedRoot && sameLibrary(scopeAfter, observedRoot))) invalidateInstancesScope();
   if (oldRoot && newRoot && !sameLibrary(oldRoot, newRoot)) await syncDownloads().catch(() => {});
   notify('refresh');
 }
-
-let instancesRead = 0;
 
 /**
  * The instance definitions of the library (`instances_list`): every record with its live state, the last exit and the
@@ -221,27 +316,81 @@ let instancesRead = 0;
  */
 export async function loadInstances() {
   const i = S.instances;
-  const scope = instancesScope;
-  const seq = ++instancesRead;
+  let scope = instancesScope;
+  let seq = ++instancesRead;
   if (!instancesScopeRoots.has(i)) setScopeRoot(i, i.library || S.settings?.library_root || '');
   i.reading = true;
+  let r;
   try {
-    const r = await api.instancesList();
-    if (scope !== instancesScope || seq !== instancesRead) return i;
-    i.rows = r?.instances || [];
-    i.routing = !!r?.routing?.enabled;
-    // Who decided it (`desktop` or `cli`, the CLI's own spelling of the switch): the page never calls an opt-in run
-    // the app's own choice. An answer without the field is the host's default, which is the desktop's.
-    i.routingSource = r?.routing?.source === 'cli' ? 'cli' : 'desktop';
-    i.refused = r?.refused || null;
-    i.migration = r?.migration || null;
-    i.library = r?.library || '';
-    i.error = null;
-    setScopeRoot(i, i.library || S.settings?.library_root || '');
+    r = await api.instancesList();
   } catch (e) {
     if (scope !== instancesScope || seq !== instancesRead) return i;
+    const code = e?.code || e?.coded?.code;
+    if (code === 'instance_scope_changed') {
+      observedRoot = '';
+      observedGeneration = 0;
+      resetInstancesScope(S.settings?.library_root || '', { uncertain: true, notify: false });
+    }
     i.error = e?.coded || { code: null };
+    i.loaded = true;
+    i.reading = false;
+    notify('instances');
+    return i;
   }
+  const responseRoot = String(r?.library || '');
+  const responseGen = (() => {
+    const n = Number(r?.library_generation);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  })();
+  if (scope !== instancesScope || seq !== instancesRead) {
+    // A trusted settings-root switch can invalidate the scope while an instances read of the same new library is
+    // already answering. Accept only that exact, still-latest answer under the new scope; old-library and
+    // uncertain answers stay discarded.
+    const oneBehind = scope === instancesScope - 1 && seq === instancesRead - 1;
+    const currentRoot = scopeRootOf(i) || observedRoot || S.settings?.library_root || '';
+    const rootMatches = !!responseRoot && !!currentRoot && sameLibrary(responseRoot, currentRoot)
+      && (!observedRoot || sameLibrary(responseRoot, observedRoot));
+    const genMatches = !responseGen || !observedGeneration || responseGen === observedGeneration;
+    if (!(oneBehind && !scopeUncertain && rootMatches && genMatches)) return i;
+    scope = instancesScope;
+    seq = instancesRead;
+  }
+  const settingsRoot = S.settings?.library_root || '';
+  const knownRoot = scopeRootOf(i) || observedRoot || settingsRoot || '';
+  const knownGen = observedGeneration || Number(i.libraryGeneration || 0) || settingsGenerationOf(S.settings) || 0;
+  if (responseGen && knownGen && responseGen < knownGen) {
+    // An answer from an older incarnation is not the current library's list, even when the root spelling matches.
+    i.error = { code: 'instance_scope_changed', params: {} };
+    i.loaded = true;
+    i.reading = false;
+    notify('instances');
+    return i;
+  }
+  const rootTransition = !!responseRoot && !!knownRoot && !sameLibrary(responseRoot, knownRoot);
+  const genTransition = !!responseGen && !!knownGen && responseGen !== knownGen;
+  if (rootTransition || genTransition) {
+    // Advance the scope before accepting rows of another library: every button drawn for the old library is stale.
+    observedRoot = responseRoot || observedRoot;
+    observedGeneration = responseGen;
+    resetInstancesScope(responseRoot || knownRoot, { uncertain: false, notify: false });
+    scope = instancesScope;
+    seq = instancesRead;
+    i.reading = true;
+  }
+  i.rows = r?.instances || [];
+  i.routing = !!r?.routing?.enabled;
+  // Who decided it (`desktop` or `cli`, the CLI's own spelling of the switch): the page never calls an opt-in run
+  // the app's own choice. An answer without the field is the host's default, which is the desktop's.
+  i.routingSource = r?.routing?.source === 'cli' ? 'cli' : 'desktop';
+  i.refused = r?.refused || null;
+  i.migration = r?.migration || null;
+  i.library = responseRoot;
+  i.libraryGeneration = responseGen || observedGeneration || settingsGenerationOf(S.settings) || libraryEpoch || 1;
+  if (responseRoot) observedRoot = responseRoot;
+  if (responseGen) observedGeneration = responseGen;
+  else if (!observedGeneration) observedGeneration = i.libraryGeneration;
+  i.error = null;
+  setScopeRoot(i, i.library || S.settings?.library_root || '');
   i.loaded = true;
   i.reading = false;
   notify('instances');
