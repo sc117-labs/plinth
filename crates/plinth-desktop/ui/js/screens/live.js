@@ -6,7 +6,8 @@ import { $, esc, ico, toast, openDlg, closeDlg, applyVars, confirmDialog, msgHtm
 import { api, listen } from '../api.js';
 import { t, ta, raw, msgText, parseCoded, fmtDateTime, hasKey } from '../i18n.js';
 import { composing } from '../compose.js';
-import { liveStats, formatFigure, captionText } from '../live/protocol.js';
+import { liveStats, formatFigure, captionText, visibleTools } from '../live/protocol.js';
+import { createCaptionView } from '../live/captions.js';
 import * as session from '../live/call.js';
 import { syncAgentCards, runHtml, elapsedText, paintAgentSettings, stateText, actionText as agentActionText, TERMINAL } from '../live/agentview.js';
 import { settingsBody, statusHtml, inUseHtml, setTier, getTier, contextWarnKey, advancedBody } from '../live/settings.js';
@@ -87,6 +88,7 @@ function leaveView() {
   if (old.audioTimer) { try { globalThis.clearInterval?.(old.audioTimer); } catch { /* detached */ } }
   stopAudioProbe(old);
   old.avatar?.destroy?.();
+  old.caption?.destroy?.();
   old.mediaOff?.();
   old.off?.();
 }
@@ -175,7 +177,7 @@ function drawShell(root, status) {
             <div id="live-setup-pi" class="live-setup-pi"></div>
             <div class="live-resume" id="live-resume"></div>
           </div>
-          <div class="live-caption" id="live-subtitle" role="region" aria-live="polite" aria-label="${ta('live.subtitles')}"></div>
+          <div class="live-caption" id="live-subtitle" role="region" aria-label="${ta('live.subtitles')}"></div>
           <ul class="live-tool-strip" id="live-tool-strip"></ul>
         </div>
       </div>
@@ -734,14 +736,21 @@ function setText(node, text) {
   if (node && node.textContent !== text) node.textContent = text;
 }
 
-function captionHtml(state) {
+/** What the caption shows: the streaming reply, the local user partial, or the last saved line. */
+function captionSpec(state) {
   const current = captionText(state.currentText.trim());
-  if (current) return `<p class="live-subtitle-text">${esc(current)}<span class="caret" aria-hidden="true"></span></p>`;
+  if (current) return { text: current, className: 'live-subtitle-text', caret: true };
   const user = captionText(String(state.userPartial || '').trim());
-  if (user) return `<p class="live-subtitle-text is-user">${esc(user)}<span class="caret" aria-hidden="true"></span></p>`;
+  if (user) return { text: user, className: 'live-subtitle-text is-user', caret: true };
   const last = state.transcript.at(-1);
-  if (last && last.text && !last.confirmExpired) return `<p class="live-subtitle-text is-past${last.kind === 'user' ? ' is-user' : ''}">${esc(captionText(last.text))}</p>`;
-  return '';
+  if (last && last.text && !last.confirmExpired) {
+    return {
+      text: captionText(last.text),
+      className: `live-subtitle-text is-past${last.kind === 'user' ? ' is-user' : ''}`,
+      caret: false,
+    };
+  }
+  return null;
 }
 
 /** The one-click setup panel and the small Pi retry note; empty once everything needed is ready. */
@@ -802,9 +811,9 @@ function refreshDynamic(root) {
     setHtml($('#live-convs', root), convsHtml());
   }
   const caption = $('#live-subtitle', root);
-  if (caption && setHtml(caption, captionHtml(state))) caption.scrollTop = caption.scrollHeight;
+  if (caption) view.caption?.update(caption, captionSpec(state), { reducedMotion: prefersReducedMotion() });
   const strip = $('#live-tool-strip', root);
-  setHtml(strip, state.tools.slice(-3).map((tool) => `<li class="live-tool-chip" data-status="${esc(tool.status)}"><span>${esc(toolName(tool.name))}</span><span class="live-tool-chip-state">${esc(toolStatusLabel(tool.status))}</span></li>`).join(''));
+  setHtml(strip, visibleTools(state).slice(-3).map((tool) => `<li class="live-tool-chip" data-status="${esc(tool.status)}"><span>${esc(toolName(tool.name))}</span><span class="live-tool-chip-state">${esc(toolStatusLabel(tool.status))}</span></li>`).join(''));
   const statsBox = $('#live-stats', root);
   if (statsBox) {
     const s = liveStats(state);
@@ -1805,7 +1814,7 @@ export async function render() {
     call.state.status = 'error';
     call.state.error = { detail: listenError };
   }
-  view = { paramsDirty: false, paramsEdited: new Set(), lvl: 0, raf: 0, lastVoiceAt: -Infinity, off: null, history: null, historyState: 'loading', historyError: null, openConv: null, convEntries: null, convEntriesError: null, rawOpen: new Set(), audioOpen: false, audioTimer: 0, audioProbe: null, audioProbeDevice: null, audioProbeSig: '', audioProbePendingSig: null, audioProbeFailedSig: '', audioProbeGen: 0, audioLive: false, pet: null };
+  view = { paramsDirty: false, paramsEdited: new Set(), lvl: 0, raf: 0, lastVoiceAt: -Infinity, off: null, history: null, historyState: 'loading', historyError: null, openConv: null, convEntries: null, convEntriesError: null, rawOpen: new Set(), audioOpen: false, audioTimer: 0, audioProbe: null, audioProbeDevice: null, audioProbeSig: '', audioProbePendingSig: null, audioProbeFailedSig: '', audioProbeGen: 0, audioLive: false, pet: null, caption: createCaptionView() };
   session.restoreFromStatus(status);
   drawShell(root, status);
   paintAvatarPreviews(root);
@@ -1823,7 +1832,7 @@ export async function render() {
   };
   document.addEventListener('click', onDocClick);
   document.addEventListener('keydown', onDocKey, true);
-  const onResize = () => { if (view?.audioOpen) fitAudioPanel(el()); if (view) paintOrb(el()); };
+  const onResize = () => { if (view?.audioOpen) fitAudioPanel(el()); if (view) { paintOrb(el()); view.caption?.relayout(prefersReducedMotion()); } };
   globalThis.addEventListener?.('resize', onResize);
   let offPet = null;
   void listen('pet://changed', (payload) => {

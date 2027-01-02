@@ -1,0 +1,153 @@
+// Live captions and stage layout checks: no scrollbar on the call stage, captions keep only the
+// latest lines with a per-character fade while the newest line stays readable, reduced motion
+// uses a static fade, tool chips belong to the turn that used them while 记录 keeps the full
+// record, and approval/agent cards keep their own scrolling. Run: node --test tools/test-live-captions.mjs
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import {
+  initialState,
+  reduceLiveEvent,
+  noteTypedInput,
+  visibleTools,
+} from '../ui/js/live/protocol.js';
+import { splitCaptionGraphemes, captionCharOpacity } from '../ui/js/live/captions.js';
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const desktop = path.join(here, '..');
+const ui = path.join(desktop, 'ui');
+const read = (f) => readFileSync(path.join(ui, f), 'utf8');
+
+test('caption graphemes keep CJK, Latin, spaces and combined characters whole', () => {
+  assert.deepEqual(splitCaptionGraphemes('中文 Ab'), ['中', '文', ' ', 'A', 'b']);
+  assert.deepEqual(splitCaptionGraphemes('e\u0301🙂'), ['e\u0301', '🙂']);
+  assert.deepEqual(splitCaptionGraphemes(''), []);
+});
+
+test('caption fade is progressive per character, reaches zero for old lines and never fades the newest line', () => {
+  // No overflow: every character is fully readable.
+  assert.equal(captionCharOpacity({ lineIndex: 0, xFraction: 0, overflow: 0, lineHeight: 30 }), 1);
+  // With one line shifted out, line 0 is gone and line 1 is the top visible line:
+  // it fades from 0 at the left edge to 1 at the right edge, one character at a time.
+  assert.equal(captionCharOpacity({ lineIndex: 0, xFraction: 1, overflow: 30, lineHeight: 30 }), 0);
+  assert.equal(captionCharOpacity({ lineIndex: 1, xFraction: 0, overflow: 30, lineHeight: 30 }), 0);
+  assert.equal(captionCharOpacity({ lineIndex: 1, xFraction: 0.25, overflow: 30, lineHeight: 30 }), 0.25);
+  assert.equal(captionCharOpacity({ lineIndex: 1, xFraction: 0.75, overflow: 30, lineHeight: 30 }), 0.75);
+  assert.equal(captionCharOpacity({ lineIndex: 1, xFraction: 1, overflow: 30, lineHeight: 30 }), 1);
+  // The newest line (line 2 with two visible lines) is always fully opaque.
+  assert.equal(captionCharOpacity({ lineIndex: 2, xFraction: 0, overflow: 30, lineHeight: 30 }), 1);
+  assert.equal(captionCharOpacity({ lineIndex: 3, xFraction: 0, overflow: 60, lineHeight: 30 }), 1);
+  // Lines already above the viewport are gone.
+  assert.equal(captionCharOpacity({ lineIndex: 1, xFraction: 1, overflow: 61, lineHeight: 30 }), 0);
+  // During the slide old and new top lines are partially faded instead of jumping.
+  assert.equal(captionCharOpacity({ lineIndex: 0, xFraction: 1, overflow: 15, lineHeight: 30 }), 0.5);
+  assert.equal(captionCharOpacity({ lineIndex: 1, xFraction: 0, overflow: 15, lineHeight: 30 }), 0.5);
+  assert.equal(captionCharOpacity({ lineIndex: 2, xFraction: 0, overflow: 15, lineHeight: 30 }), 1);
+});
+
+test('tool chips belong to the turn that used them; running tools stay until they finish and the record keeps all tools', () => {
+  const state = initialState();
+  reduceLiveEvent(state, { type: 'live.started', input_mode: 'omni', port: 1, model: 'm' }, { now: 1 });
+  reduceLiveEvent(state, { type: 'session.created' }, { now: 2 });
+  reduceLiveEvent(state, { type: 'response.tool_call.begin', tool_call_id: 't1' }, { now: 3 });
+  reduceLiveEvent(state, { type: 'response.tool_call.done', tool_call_id: 't1', call: { name: 'web_search' } }, { now: 4 });
+  reduceLiveEvent(state, { type: 'live.tool.result', tool_call_id: 't1', name: 'web_search', ok: false, summary: { error: { message: 'network down' } } }, { now: 5 });
+  assert.equal(visibleTools(state).length, 1);
+  assert.equal(visibleTools(state)[0].status, 'error');
+
+  // The next user turn (speech partial) hides the finished tool chip, not the record.
+  reduceLiveEvent(state, { type: 'live.transcript', role: 'user', final: false, text: '下一个问题' }, { now: 6 });
+  assert.equal(visibleTools(state).length, 0, 'old finished tool chip leaves when the next user turn starts');
+  assert.equal(state.tools.length, 1, 'the tool stays in the call record for 记录');
+  // The final of the same user turn does not start another turn or change anything.
+  reduceLiveEvent(state, { type: 'live.transcript', role: 'user', final: true, text: '下一个问题' }, { now: 7 });
+  assert.equal(state.turn, 1);
+
+  // A tool begun in this turn shows while running and survives the next user turn until it finishes.
+  reduceLiveEvent(state, { type: 'response.tool_call.begin', tool_call_id: 't2' }, { now: 8 });
+  reduceLiveEvent(state, { type: 'response.tool_call.done', tool_call_id: 't2', call: { name: 'work_task' } }, { now: 9 });
+  reduceLiveEvent(state, { type: 'live.tool.result', tool_call_id: 't2', name: 'work_task', ok: true, summary: { status: 'ok' } }, { now: 10 });
+  assert.equal(visibleTools(state).length, 1);
+  assert.equal(visibleTools(state)[0].id, 't2');
+  reduceLiveEvent(state, { type: 'response.tool_call.begin', tool_call_id: 't3' }, { now: 11 });
+  reduceLiveEvent(state, { type: 'response.tool_call.done', tool_call_id: 't3', call: { name: 'search_models' } }, { now: 12 });
+  reduceLiveEvent(state, { type: 'live.transcript', role: 'user', final: false, text: '再问一句' }, { now: 13 });
+  reduceLiveEvent(state, { type: 'live.transcript', role: 'user', final: true, text: '再问一句' }, { now: 13 });
+  assert.deepEqual(visibleTools(state).map((t) => t.id), ['t3'], 'the running old tool stays until it finishes; the finished one is hidden');
+  reduceLiveEvent(state, { type: 'live.tool.result', tool_call_id: 't3', name: 'search_models', ok: true, summary: { results: [] } }, { now: 14 });
+  // A tool waiting for approval is still active; resolving it to declined lets the old chip leave.
+  reduceLiveEvent(state, { type: 'response.tool_call.begin', tool_call_id: 't4' }, { now: 15 });
+  reduceLiveEvent(state, { type: 'live.confirm.request', card: { id: 'c1', kind: 'web_search', tool_call_ids: ['t4'] } }, { now: 16 });
+  assert.equal(visibleTools(state).length, 1);
+  reduceLiveEvent(state, { type: 'live.transcript', role: 'user', final: false, text: '又一句' }, { now: 17 });
+  assert.deepEqual(visibleTools(state).map((t) => t.id), ['t4'], 'a tool waiting for approval stays visible across a new user turn');
+  reduceLiveEvent(state, { type: 'live.confirm.resolved', id: 'c1', status: 'declined' }, { now: 18 });
+  assert.equal(visibleTools(state).length, 0);
+
+  // A typed turn also starts a new turn and hides earlier finished tools.
+  reduceLiveEvent(state, { type: 'response.tool_call.begin', tool_call_id: 't5' }, { now: 19 });
+  reduceLiveEvent(state, { type: 'live.tool.result', tool_call_id: 't5', name: 'get_hardware', ok: true, summary: { status: 'ok' } }, { now: 20 });
+  assert.equal(visibleTools(state).length, 1);
+  noteTypedInput(state, '请用中文回答', 21);
+  assert.equal(visibleTools(state).length, 0);
+  assert.ok(state.tools.length >= 5, 'all tool records remain in state for 记录');
+  assert.equal(state.transcript.at(-1).text, '请用中文回答');
+});
+
+test('Live page and CSS: no stage/caption scrollbar, accessible non-live captions, card scrolling and scrollbar style kept', () => {
+  const screen = read('js/screens/live.js');
+  const captions = read('js/live/captions.js');
+  const css = read('css/live.css');
+  const desktopCss = read('css/desktop.css');
+
+  // The caption region is no longer a live region, so screen readers do not re-read it per change.
+  assert.match(screen, /<div class="live-caption" id="live-subtitle" role="region" aria-label="\$\{ta\('live\.subtitles'\)\}"><\/div>/);
+  assert.doesNotMatch(screen, /class="live-caption"[^>]*aria-live/);
+  // The caption view is wired for updates, resize relayout and cleanup.
+  assert.match(screen, /import \{ createCaptionView \} from '\.\.\/live\/captions\.js'/);
+  assert.match(screen, /if \(caption\) view\.caption\?\.update\(caption, captionSpec\(state\), \{ reducedMotion: prefersReducedMotion\(\) \}\);/);
+  assert.match(screen, /view\.caption\?\.relayout\(prefersReducedMotion\(\)\)/);
+  assert.match(screen, /old\.caption\?\.destroy\?\.\(\)/);
+  assert.match(screen, /captionSpec\(state\)[\s\S]*?state\.currentText[\s\S]*?state\.userPartial[\s\S]*?is-user[\s\S]*?last\.text[\s\S]*?is-past/);
+  // Chips use the turn-scoped helper while the record still lists every tool.
+  assert.match(screen, /visibleTools\(state\)\.slice\(-3\)/);
+  assert.match(screen, /state\.tools\.slice\(-12\)\.map\(toolCardHtml\)/);
+  assert.match(screen, /toolsCard\.hidden = !state\.tools\.length/);
+
+  // No scroll container on the call stage or caption; short windows get fewer lines and a smaller/hidden orb.
+  assert.match(css, /\.live-center \{[^}]*overflow: hidden/);
+  assert.doesNotMatch(css, /\.live-center \{[^}]*overflow-y: auto/);
+  assert.match(css, /\.live-caption \{[^}]*--live-caption-lines: 3[^}]*max-height: calc\(var\(--live-caption-lines\) \* 1\.6em\)[^}]*overflow: hidden/);
+  assert.doesNotMatch(css, /\.live-caption \{[^}]*overflow-y: auto/);
+  assert.match(css, /@media \(max-height: 700px\) \{[\s\S]*?\.live-caption \{ --live-caption-lines: 2;/);
+  assert.match(css, /@media \(max-height: 620px\) \{[\s\S]*?\.live-room[^{]*\.live-orb \{ width: 4rem; \}/);
+  assert.match(css, /@media \(max-height: 500px\) \{[\s\S]*?\.live-orb-module \{ display: none; \}/);
+  assert.match(css, /@media \(prefers-reduced-motion: reduce\) \{[\s\S]*?\.live-caption-track, \.live-caption-char, \.live-caption \.caret \{ transition: none !important; animation: none !important; \}/);
+  // Caption characters are spans and the text is appended in place instead of replacing the whole node.
+  assert.match(captions, /span\.className = 'live-caption-char'/);
+  assert.match(captions, /nextText\.startsWith\(text\)/);
+  assert.match(captions, /createDocumentFragment/);
+  assert.match(captions, /instant \|\| reduced/);
+  assert.match(captions, /m\.lineIndex < lastLine/);
+  assert.match(captions, /raf && Math\.abs\(targetOverflow - prevTarget\) <= 0\.5/);
+
+  // Approval, confirm, agent and side-sheet scroll boxes are unchanged.
+  assert.match(css, /\.live-confirms \{[^}]*max-height: 45vh[^}]*overflow-y: auto/);
+  assert.match(css, /\.live-agent-run \{[^}]*max-height: 34vh[^}]*overflow-y: auto/);
+  assert.match(css, /\.live-agent-reply \{[^}]*max-height: 8em[^}]*overflow-y: auto/);
+  assert.match(css, /\.live-agent-detail \{[^}]*max-height: 9em[^}]*overflow: auto/);
+  assert.match(css, /dialog\.live-sheet \{[^}]*overflow-y: auto/);
+  // The shared app scrollbar style elsewhere is untouched.
+  assert.match(desktopCss, /::-webkit-scrollbar \{ width: 12px; height: 12px; \}/);
+  assert.match(desktopCss, /::-webkit-scrollbar-thumb \{/);
+  assert.doesNotMatch(css, /scrollbar-width|scrollbar-color/);
+});
+
+test('caption fade implementation stays pure and importable in node', async () => {
+  const mod = await import(pathToFileURL(path.join(ui, 'js/live/captions.js')).href);
+  assert.equal(typeof mod.createCaptionView, 'function');
+  assert.equal(typeof mod.splitCaptionGraphemes, 'function');
+  assert.equal(typeof mod.captionCharOpacity, 'function');
+});

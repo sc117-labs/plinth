@@ -16,7 +16,7 @@
 .live-live-badge { display: inline-flex; align-items: center; gap: var(--space-8); padding: var(--space-4) var(--space-10); border-radius: var(--radius-full); background: var(--color-badge-sand); color: var(--color-badge-ink); font: var(--type-badge); letter-spacing: var(--type-badge-ls); }
 .live-dot { width: 8px; height: 8px; border-radius: var(--radius-full); background: var(--color-badge-ink); animation: live-pulse 1.4s var(--motion-ease-standard) infinite; }
 
-.live-center { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; align-items: center; padding: var(--space-8) 0; }
+.live-center { flex: 1; min-height: 0; overflow: hidden; display: flex; flex-direction: column; align-items: center; padding: var(--space-8) 0; }
 .live-stage-main { display: flex; flex-direction: column; align-items: center; gap: var(--space-12); width: 100%; margin-block: auto; flex: none; }
 .live-info-stack { display: grid; justify-items: center; align-content: start; gap: var(--space-8); width: min(100%, 40rem); min-height: 8.5rem; }
 .live-info-stack > * { min-width: 0; max-width: 100%; }
@@ -79,9 +79,11 @@
 .live-stage-status { margin: 0; font: var(--type-slab-headline); letter-spacing: var(--type-slab-headline-ls); text-align: center; }
 .live-stage-sub { margin: 0; max-width: 46ch; text-wrap: balance; text-align: center; font: var(--type-body); color: var(--color-on-slab-meta); }
 .live-stage-sub:empty { display: none; }
-.live-caption { width: min(100%, 40rem); max-height: 6.4em; overflow-y: auto; text-align: center; font: var(--type-card-title); line-height: 1.6; }
+.live-caption { --live-caption-lines: 3; width: min(100%, 40rem); max-height: calc(var(--live-caption-lines) * 1.6em); overflow: hidden; text-align: center; font: var(--type-card-title); line-height: 1.6; }
 .live-caption:empty { display: none; }
+.live-caption-track { position: relative; width: 100%; }
 .live-subtitle-text { margin: 0; font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
+.live-caption-char { transition: none; }
 .live-subtitle-text.is-past { color: var(--color-on-slab-meta); }
 .live-subtitle-text.is-user:not(.is-past) { color: var(--color-on-slab); }
 
@@ -306,7 +308,7 @@ dialog.live-sheet { margin: 0 0 0 auto; height: 100vh; max-height: 100vh; width:
 @media (max-height: 700px) {
   .live-orb { width: 7.5rem; }
   .live-preview { max-height: 28vh; }
-  .live-caption { max-height: 3.2em; }
+  .live-caption { --live-caption-lines: 2; max-height: calc(var(--live-caption-lines) * 1.6em); }
   .live-room:has(:is(.live-confirm-card, .live-agent-run)) .live-orb { width: 4rem; margin-block: var(--space-4); }
   .live-agent-run { max-height: 30vh; }
 }
@@ -555,6 +557,37 @@ dialog.live-sheet { margin: 0 0 0 auto; height: 100vh; max-height: 100vh; width:
 
 @media (prefers-reduced-motion: reduce) {
   .live-orb-ring, .live-orb-ring.outer { transition: none !important; }
+  .live-caption-track, .live-caption-char, .live-caption .caret { transition: none !important; animation: none !important; }
   .live-room[data-avatar="chan"] .live-orb-ring { animation: none !important; transition: none; transform: scale(1.16); opacity: calc(0.35 + var(--lvl) * 0.65); }
   .live-room[data-avatar="chan"] .live-orb-ring.outer { animation: none !important; transition: none; transform: scale(1.32); opacity: 0.55; }
+}
+
+
+/* The Live call stage never scrolls: short windows tighten the stage, shrink or hide the orb (the
+   117 sprite too) and keep fewer caption lines instead of adding a scrollbar. Approval, confirm
+   and agent cards keep their own scrolling boxes untouched above these rules. */
+@media (max-height: 820px) {
+  .live-room:not(:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task, .live-agent-card))) .live-orb { width: clamp(6rem, 18vmin, 10rem); }
+  .live-room[data-avatar="chan"]:not(:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task, .live-agent-card))) .live-orb { width: clamp(6rem, 18vmin, 10rem); }
+  .live-info-stack { min-height: 7.5rem; }
+}
+@media (max-height: 700px) {
+  .live-room:not(:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task, .live-agent-card))) .live-orb { width: clamp(5rem, 16vmin, 7rem); }
+  .live-room[data-avatar="chan"]:not(:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task, .live-agent-card))) .live-orb { width: clamp(5rem, 16vmin, 7rem); }
+  .live-stage-main { gap: var(--space-8); }
+  .live-info-stack { min-height: 6.5rem; }
+}
+@media (max-height: 620px) {
+  .live-room:not(:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task, .live-agent-card))) .live-orb { width: 4rem; }
+  .live-room[data-avatar="chan"]:not(:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task, .live-agent-card))) .live-orb { width: 4rem; }
+  .live-room[data-avatar="chan"]:not(:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task, .live-agent-card))) .live-orb-ring { width: calc(4rem * 0.72); height: calc(4rem * 0.72); }
+}
+@media (max-height: 500px) {
+  .live-room:not(:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task, .live-agent-card))) .live-orb-module { display: none; }
+  .live-room[data-avatar="chan"]:not(:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task, .live-agent-card))) .live-stage-main { display: flex; flex-direction: column; align-items: center; gap: var(--space-2); width: 100%; margin-block: auto; }
+  .live-room:not([data-setup="true"]) .live-stage-sub { display: none; }
+  .live-info-stack { min-height: 0; }
+  .live-stage-main { gap: var(--space-2); }
+  .live-tool-strip { gap: var(--space-4); }
+  .live-tool-chip { padding: var(--space-2) var(--space-8); }
 }

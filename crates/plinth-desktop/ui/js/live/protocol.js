@@ -79,6 +79,7 @@ export function initialState() {
     units: [],
     lastUnitMs: null,
     tools: [],
+    turn: 0,
     confirms: [],
     downloadProgress: {},
     bargeCount: 0,
@@ -109,6 +110,7 @@ export function noteTypedInput(state, text, atMs) {
   const value = String(text ?? '').trim();
   if (!value) return state;
   state.lastEventAt = atMs;
+  startUserTurn(state);
   pushTranscript(state, value, false, null, { user: true });
   state.lastSpeechSentAt = atMs;
   state.awaitingFirstAudio = true;
@@ -118,6 +120,23 @@ export function noteTypedInput(state, text, atMs) {
 
 function findTool(state, id) {
   return state.tools.find((t) => t.id === id);
+}
+
+/** A new user turn starts: tool chips of the previous turn stop showing (their records stay). */
+export function startUserTurn(state) {
+  state.turn = (Number(state.turn) || 0) + 1;
+  return state.turn;
+}
+
+/** Tools still active from an earlier turn stay visible until they finish. */
+function toolStillActive(tool) {
+  return tool.status === 'running' || tool.status === 'pending_result' || tool.status === 'awaiting_confirm';
+}
+
+/** The tool chips for the current turn: earlier turns' finished tools stay only in the record. */
+export function visibleTools(state) {
+  const turn = Number(state.turn) || 0;
+  return (state.tools || []).filter((tool) => (Number(tool.turn) || 0) === turn || toolStillActive(tool));
 }
 
 export function reduceLiveEvent(state, event, meta = {}) {
@@ -140,6 +159,7 @@ export function reduceLiveEvent(state, event, meta = {}) {
     state.error = null;
     state.confirms = [];
     state.tools = [];
+    state.turn = 0;
     state.transcript = [];
     state.userPartial = '';
     state.currentText = '';
@@ -254,14 +274,14 @@ export function reduceLiveEvent(state, event, meta = {}) {
   if (type === 'response.tool_call.begin') {
     const id = event.tool_call_id || event.call?.id;
     if (id && !findTool(state, id)) {
-      state.tools.push({ id, name: '', args: null, status: 'running', result: null, confirmationId: null, error: null });
+      state.tools.push({ id, name: '', args: null, status: 'running', result: null, confirmationId: null, error: null, turn: Number(state.turn) || 0 });
     }
     return state;
   }
   if (type === 'response.tool_call.done') {
     const id = event.tool_call_id || event.call?.id || `tool-${state.tools.length + 1}`;
     let tool = findTool(state, id);
-    if (!tool) { tool = { id, name: '', args: null, status: 'running', result: null, confirmationId: null, error: null }; state.tools.push(tool); }
+    if (!tool) { tool = { id, name: '', args: null, status: 'running', result: null, confirmationId: null, error: null, turn: Number(state.turn) || 0 }; state.tools.push(tool); }
     tool.name = event.call?.name || tool.name || '';
     tool.args = event.call?.arguments ?? tool.args;
     if (event.error) {
@@ -276,7 +296,7 @@ export function reduceLiveEvent(state, event, meta = {}) {
   if (type === 'live.tool.result') {
     const id = event.tool_call_id || event.id || `tool-${state.tools.length + 1}`;
     let tool = findTool(state, id);
-    if (!tool) { tool = { id, name: event.name || '', args: null, status: 'done', result: null, confirmationId: null, error: null }; state.tools.push(tool); }
+    if (!tool) { tool = { id, name: event.name || '', args: null, status: 'done', result: null, confirmationId: null, error: null, turn: Number(state.turn) || 0 }; state.tools.push(tool); }
     if (event.name) tool.name = event.name;
     tool.result = event.summary ?? null;
     tool.status = event.ok ? 'done' : 'error';
@@ -307,9 +327,14 @@ export function reduceLiveEvent(state, event, meta = {}) {
     const text = String(event.text ?? '').trim();
     if (event.role === 'user' || !event.role) {
       if (event.final) {
+        const hadPartial = !!state.userPartial;
         state.userPartial = '';
-        if (text) pushTranscript(state, text, false, null, { kind: 'user', user: true });
+        if (text) {
+          if (!hadPartial) startUserTurn(state);
+          pushTranscript(state, text, false, null, { kind: 'user', user: true });
+        }
       } else {
+        if (text && !state.userPartial) startUserTurn(state);
         state.userPartial = text;
       }
     }
@@ -321,6 +346,8 @@ export function reduceLiveEvent(state, event, meta = {}) {
         if (step?.kind === 'text' && typeof step.text === 'string') {
           if (!state.currentText && state.currentStartedAt == null) state.currentStartedAt = now;
           state.currentText += step.text;
+          // The reply starting means any spoken user partial is over.
+          state.userPartial = '';
         }
       }
     }
