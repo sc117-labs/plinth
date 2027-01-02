@@ -42,7 +42,7 @@ use plinth_engines::{
     gateway::Gateway,
     host::EngineHost,
     instances::{
-        attach, from_model, migrate_default, FromModel, FromModelError, GatewayLock, Instance, LaunchParams, InstanceLauncher, InstanceLaunch, InstanceRegistry, InstanceStore, MigrationOutcome, RegistryInstance,
+        attach, from_model, migrate_default, EngineRef, FromModel, FromModelError, GatewayLock, Instance, LaunchParams, InstanceLauncher, InstanceLaunch, InstanceRegistry, InstanceStore, MigrationOutcome, RegistryInstance,
     },
     library::{utc_iso, Library},
     manage::ManageError,
@@ -68,6 +68,9 @@ pub const MAX_LOG_LINES: usize = 10_000;
 pub struct Instances {
     /// The library whose definitions these are.
     pub library: Library,
+    /// The desktop's data folder: the model page's launch file lives below its `params` directory, the
+    /// same file a model-level start reads, so the instance screen's model-default values are the page's.
+    pub data_dir: PathBuf,
     pub store: InstanceStore,
     pub registry: InstanceRegistry,
     /// Only the last desktop workbench publication can participate in update recovery.
@@ -185,6 +188,7 @@ impl Instances {
         let attached = attach(gw, library, launcher.clone(), Some(data_dir), no_hash)?;
         Ok(Instances {
             library: library.clone(),
+            data_dir: data_dir.to_path_buf(),
             store: attached.store,
             registry: attached.registry,
             workbench: Default::default(),
@@ -208,6 +212,7 @@ impl Instances {
         let registry = InstanceRegistry::new(store.clone(), Arc::new(PortRegistry::new()));
         Instances {
             library: library.clone(),
+            data_dir: data_dir.to_path_buf(),
             store,
             registry,
             workbench: Default::default(),
@@ -339,12 +344,12 @@ pub async fn list(inst: &Instances) -> Result<Value, UiErr> {
     let mut rows: Vec<Value> = Vec::new();
     for def in &listed.instances {
         let live = inst.registry.get(&def.alias).await;
-        rows.push(row(def, live.as_ref()));
+        rows.push(row_with_state(inst, def, live.as_ref()));
     }
     if inst.routing {
         for live in inst.registry.list().await {
             if inst.registry.is_workbench(&live.definition.alias).await {
-                rows.push(row(&live.definition, Some(&live)));
+                rows.push(row_with_state(inst, &live.definition, Some(&live)));
             }
         }
     }
@@ -415,6 +420,42 @@ pub async fn create_from_model(inst: &Instances, name: &str, model: &str, engine
     definition.validate().map_err(|reason| invalid("this definition cannot be accepted", reason))?;
     let created = inst.registry.create(definition).await.map_err(managed)?;
     Ok(json!({ "schema": plinth_engines::instances::SCHEMA, "created": true, "instance": created }))
+}
+
+/// Changes launch parameters on a stopped instance: only the fields the caller names are written.
+/// Every other explicit setting (including ones that equal the model default), the engine pin and the
+/// diagnostics stay as they are. Returns the updated definition; the screen reads the list again.
+pub async fn update_launch(inst: &Instances, alias: &str, changes: Vec<(String, Value)>) -> Result<Value, UiErr> {
+    let updated = inst.registry.set_launch(alias, &changes).await.map_err(managed)?;
+    Ok(json!({ "schema": plinth_engines::instances::SCHEMA, "updated": true, "definition": updated }))
+}
+
+/// Pins a stopped instance to one installed build (`build_dir`, library-relative) or makes it follow
+/// the engine's active build (`follow_active`). The choice is always explicit and never automatic; a
+/// pinned instance stays fixed after an engine update until a person chooses another build here or
+/// with `plinth instance engine` (#313). The engine id cannot be changed by this call.
+pub async fn set_engine(inst: &Instances, alias: &str, build_dir: Option<String>, follow_active: bool) -> Result<Value, UiErr> {
+    let def = definition(inst, alias)?;
+    let chosen = if follow_active {
+        EngineRef::follow_active(def.engine.id)
+    } else {
+        let want = build_dir.unwrap_or_default();
+        let want = want.trim();
+        if want.is_empty() {
+            return Err(invalid("build", "choose an installed build or follow the active build".into()));
+        }
+        let installed = plinth_engines::engine_build::installed_builds(&inst.library, def.engine.id);
+        let found = installed.iter().find(|b| {
+            let r = EngineRef::from_build(b, &inst.library);
+            r.build_dir.as_deref() == Some(want) || b.build.dir_name() == want
+        });
+        let Some(build) = found else {
+            return Err(invalid("build", format!("the {} build {want:?} is not installed in this library any more; choose an installed build", def.engine.id.label())));
+        };
+        EngineRef::from_build(build, &inst.library)
+    };
+    let updated = inst.registry.set_engine(alias, chosen).await.map_err(managed)?;
+    Ok(json!({ "schema": plinth_engines::instances::SCHEMA, "updated": true, "definition": updated }))
 }
 
 /// `DELETE /plinth/v1/instances/<alias>`: a stopped definition is removed. A `running`/`starting`/`stopping` one is
@@ -745,6 +786,244 @@ pub async fn logs(inst: &Instances, alias: &str, lines: usize) -> Result<Value, 
 /// One listing row (section 4.6): the definition, the runner's live view, the last exit as the engine worded it,
 /// and the store's notes. `live` is `None` when the record has no runner (it could not be loaded, or it was just
 /// written by another program): the row is then `stopped`, never a claim.
+/// One listing row with the screen's provenance: the defined launch, the model page's current
+/// default values, which settings differ, and whether the pinned build is behind the active one.
+/// A model whose launch file cannot be read leaves the defaults empty and says why; the row itself
+/// stays readable and editable.
+fn row_with_state(inst: &Instances, def: &Instance, live: Option<&RegistryInstance>) -> Value {
+    let mut r = row(def, live);
+    r["build_state"] = build_state(&inst.library, def);
+    let instance_snapshot = launch_snapshot(&def.launch);
+    let extra = plinth_engines::instances::extra_argument_overrides(def.engine.id, &def.launch.extra_args);
+    match model_launch_snapshot(inst, def) {
+        Ok(model) => {
+            let (fields, overrides) = launch_fields(&instance_snapshot, Some(&model), Some(&extra));
+            r["launch_defaults"] = model;
+            r["launch_fields"] = Value::Array(fields);
+            r["launch_overrides"] = json!(overrides);
+            r["launch_defaults_error"] = Value::Null;
+        }
+        Err(error) => {
+            let (fields, overrides) = launch_fields(&instance_snapshot, None, Some(&extra));
+            r["launch_defaults"] = Value::Null;
+            r["launch_fields"] = Value::Array(fields);
+            r["launch_overrides"] = json!(overrides);
+            r["launch_defaults_error"] = json!(error);
+        }
+    }
+    r
+}
+
+/// The engine build choice and what it resolves to against the builds installed now.
+fn build_state(lib: &plinth_engines::library::Library, def: &Instance) -> Value {
+    let sel = def.engine_selection(lib);
+    let installed = plinth_engines::engine_build::installed_builds(lib, def.engine.id);
+    let active_name = sel.active.clone();
+    let active_pointer = active_name.as_ref().and_then(|name| {
+        installed
+            .iter()
+            .find(|b| plinth_engines::active::dir_name(b) == *name || b.build.dir_name() == *name)
+    });
+    let configured_dir = sel.configured.as_ref().map(|b| b.dir_name());
+    let configured_version = sel.configured.as_ref().map(|b| b.version.clone());
+    let behind = sel.configured.is_some()
+        && active_pointer.is_some_and(|a| sel.configured.as_ref() != Some(&a.build));
+    json!({
+        "configured": configured_dir,
+        "configured_version": configured_version,
+        "follow_active": sel.follow_active,
+        "active": active_pointer.map(|b| b.build.dir_name()),
+        "active_version": active_pointer.map(|b| b.build.version.clone()),
+        "active_backend": active_pointer.map(|b| b.build.backend.as_str()),
+        "active_build_dir": active_pointer.map(|b| EngineRef::from_build(b, lib).build_dir.unwrap_or_default()),
+        "active_from_pointer": active_name.is_some(),
+        "resolved": sel.installed.as_ref().map(|b| b.build.dir_name()),
+        "resolved_version": sel.installed.as_ref().map(|b| b.build.version.clone()),
+        "behind": behind,
+        "problem": sel.problem,
+    })
+}
+
+/// The launch values of an instance in the shape the screen compares with the model page.
+/// A fixed field wins in `manage::instance_options`; when it is unset, a duplicate raw tuning
+/// fallback (`tuning.threads`, `tuning.batch`, `tuning.cache_type`, `tuning.flash_attn`) is what
+/// really runs, so the effective value reported here is that fallback.
+fn launch_snapshot(l: &LaunchParams) -> Value {
+    let raw = l.tuning.as_ref().and_then(Value::as_object);
+    let fallback = |key: &str| raw.and_then(|m| m.get(key)).cloned().filter(|v| !v.is_null()).unwrap_or(Value::Null);
+    let cache_type = l.cache_type.as_ref().map(|v| serde_json::to_value(v).unwrap_or(Value::Null)).unwrap_or_else(|| fallback("cache_type"));
+    let flash_attn = l.flash_attn.map(|v| json!(v)).unwrap_or_else(|| fallback("flash_attn"));
+    let batch_size = l.batch_size.map(|v| json!(v)).unwrap_or_else(|| fallback("batch"));
+    let threads = l.threads.map(|v| json!(v)).unwrap_or_else(|| fallback("threads"));
+    json!({
+        "preset": l.preset,
+        "context": l.context,
+        "devices": l.devices,
+        "gpu_layers": l.gpu_layers,
+        "n_cpu_moe": l.n_cpu_moe,
+        "cache_type": cache_type,
+        "flash_attn": flash_attn,
+        "batch_size": batch_size,
+        "threads": threads,
+        "embedding": l.embedding,
+        "mtp": l.mtp,
+        "extra_args": l.extra_args,
+        "tuning": tuning_extras(l.tuning.as_ref()),
+    })
+}
+
+/// The tuning fields outside the fixed launch list: exactly what the instance's own `tuning`
+/// object carries (the fixed keys win in the launcher, so they are not shown twice).
+fn tuning_extras(value: Option<&Value>) -> serde_json::Map<String, Value> {
+    let named = ["cache_type", "flash_attn", "batch", "threads", "devices", "alias"];
+    let mut out = serde_json::Map::new();
+    let Some(obj) = value.and_then(Value::as_object) else { return out };
+    let mut keys: Vec<&String> = obj.keys().collect();
+    keys.sort();
+    for k in keys {
+        if named.contains(&k.as_str()) {
+            continue;
+        }
+        let v = &obj[k];
+        if !v.is_null() {
+            out.insert(k.clone(), v.clone());
+        }
+    }
+    out
+}
+
+/// The model page's current default launch for the instance's model: the same resolution a
+/// model-level start and the Parameters editor use (per-model launch file in the data folder,
+/// else the model's default profile, else the plain defaults). `profile` names where it came from.
+fn model_launch_snapshot(inst: &Instances, def: &Instance) -> Result<Value, String> {
+    let params_root = inst.data_dir.join(plinth_engines::launchfile::DIR);
+    let launch = plinth_engines::modelmeta::resolve_launch_with_params(
+        &inst.library,
+        &def.model.library_id,
+        None,
+        false,
+        Some(&params_root),
+    )
+    .map_err(|e| e.message)?;
+    let o = &launch.options;
+    let tuning_full = serde_json::to_value(&o.tuning).map_err(|e| e.to_string())?;
+    let devices = o.tuning.devices.as_ref().map(|d| d.to_string()).unwrap_or_else(|| "auto".to_string());
+    let cache_type = o.tuning.cache_type;
+    Ok(json!({
+        "preset": launch.preset,
+        "context": o.context,
+        "devices": devices,
+        "gpu_layers": o.gpu_layers,
+        "n_cpu_moe": o.n_cpu_moe,
+        "cache_type": cache_type,
+        "flash_attn": o.tuning.flash_attn,
+        "batch_size": o.tuning.batch,
+        "threads": o.tuning.threads,
+        "embedding": o.embedding,
+        "mtp": o.mtp,
+        "extra_args": o.extra_args,
+        "tuning": tuning_extras(Some(&tuning_full)),
+        "profile": launch.profile,
+    }))
+}
+
+/// Compares the instance's launch values with the model defaults, field by field. `effective` is
+/// what a start really uses (the instance's file says what it says); `overridden` is true when
+/// the value in effect differs from the model page's value - including when the instance has
+/// nothing set and the model page has one. `explicit` tells whether the instance names a value.
+fn launch_fields(
+    instance: &Value,
+    model: Option<&Value>,
+    extra: Option<&std::collections::BTreeMap<String, Value>>,
+) -> (Vec<Value>, Vec<String>) {
+    let empty = Value::Null;
+    let has_model = model.is_some();
+    let model = model.unwrap_or(&empty);
+    let mut fields = Vec::new();
+    let mut overrides = Vec::new();
+    let fixed: [(&str, &str, bool); 12] = [
+        ("preset", "preset", true),
+        ("context", "number", false),
+        ("devices", "devices", true),
+        ("gpu_layers", "number", false),
+        ("n_cpu_moe", "number", false),
+        ("cache_type", "cache", false),
+        ("flash_attn", "tri_bool", false),
+        ("batch_size", "number", false),
+        ("threads", "number", false),
+        ("embedding", "bool", true),
+        ("mtp", "bool", true),
+        ("extra_args", "args", true),
+    ];
+    for (key, kind, always) in fixed {
+        let raw_i = instance.get(key).cloned().unwrap_or(Value::Null);
+        let raw_m = model.get(key).cloned().unwrap_or(Value::Null);
+        let saved = if key == "extra_args" && raw_i.is_null() { json!([]) } else { raw_i };
+        let m = if key == "extra_args" && raw_m.is_null() { json!([]) } else { raw_m };
+        let extra_value = extra.and_then(|e| e.get(key)).cloned();
+        let effective = extra_value.clone().unwrap_or_else(|| saved.clone());
+        let saved_overridden = has_model && saved != m;
+        let overridden = saved_overridden || extra_value.is_some() || (has_model && effective != m);
+        let explicit = if always { true } else { !saved.is_null() } || extra_value.is_some();
+        if overridden {
+            overrides.push(key.to_string());
+        }
+        fields.push(json!({
+            "key": key,
+            "kind": kind,
+            "instance": saved,
+            "model": m,
+            "effective": effective,
+            "explicit": explicit,
+            "saved_overridden": saved_overridden,
+            "extra_override": extra_value.unwrap_or(Value::Null),
+            "overridden": overridden,
+            "editable": true,
+        }));
+    }
+    let mut tuning_keys: Vec<String> = Vec::new();
+    for snap in [instance, model] {
+        if let Some(obj) = snap.get("tuning").and_then(Value::as_object) {
+            for k in obj.keys() {
+                tuning_keys.push(k.clone());
+            }
+        }
+    }
+    if let Some(extra) = extra {
+        for key in extra.keys() {
+            if let Some(k) = key.strip_prefix("tuning.") {
+                tuning_keys.push(k.to_string());
+            }
+        }
+    }
+    tuning_keys.sort();
+    tuning_keys.dedup();
+    for k in tuning_keys {
+        let saved = instance.get("tuning").and_then(|t| t.get(&k)).cloned().unwrap_or(Value::Null);
+        let m = model.get("tuning").and_then(|t| t.get(&k)).cloned().unwrap_or(Value::Null);
+        let extra_value = extra.and_then(|e| e.get(&format!("tuning.{k}"))).cloned();
+        let effective = extra_value.clone().unwrap_or_else(|| saved.clone());
+        let saved_overridden = has_model && saved != m;
+        let overridden = saved_overridden || extra_value.is_some() || (has_model && effective != m);
+        if overridden {
+            overrides.push(format!("tuning.{k}"));
+        }
+        fields.push(json!({
+            "key": format!("tuning.{k}"),
+            "kind": "json",
+            "instance": saved,
+            "model": m,
+            "effective": effective,
+            "explicit": !saved.is_null() || extra_value.is_some(),
+            "saved_overridden": saved_overridden,
+            "extra_override": extra_value.unwrap_or(Value::Null),
+            "overridden": overridden,
+            "editable": false,
+        }));
+    }
+    (fields, overrides)
+}
+
 fn row(def: &Instance, live: Option<&RegistryInstance>) -> Value {
     let view = live.map(|l| &l.view);
     let state = view.map(|v| v.state).unwrap_or(RunnerState::Stopped);
@@ -1311,5 +1590,291 @@ mod tests {
         std::fs::write(&canonical, &first_bytes).unwrap();
         std::fs::remove_file(model_dir.join("m-00001-of-00002-3.gguf")).unwrap();
         verify_prepared_launch_before_stop(&inst, &def, &launch).await.expect("restored ordered split verifies again");
+    }
+
+    #[test]
+    fn launch_snapshot_shows_raw_tuning_fallbacks_as_effective_values() {
+        let l = LaunchParams {
+            tuning: Some(json!({ "threads": 8, "batch": 64, "cache_type": "q8_0", "flash_attn": true, "parallel": 2 })),
+            ..Default::default()
+        };
+        let snap = launch_snapshot(&l);
+        assert_eq!(snap["threads"], 8, "raw tuning.threads is the effective value when fixed threads is unset");
+        assert_eq!(snap["batch_size"], 64, "raw tuning.batch is the effective batch size");
+        assert_eq!(snap["cache_type"], "q8_0");
+        assert_eq!(snap["flash_attn"], true);
+        assert_eq!(snap["tuning"]["parallel"], 2);
+        assert!(snap["tuning"].get("threads").is_none(), "the named fallback is not shown twice");
+        assert!(snap["tuning"].get("batch").is_none());
+        assert!(snap["tuning"].get("cache_type").is_none());
+        assert!(snap["tuning"].get("flash_attn").is_none());
+        // A model default of 4 threads leaves this instance visibly overriding it with 8.
+        let model = json!({ "preset": "balanced", "context": null, "devices": "auto", "gpu_layers": null, "n_cpu_moe": null, "cache_type": null, "flash_attn": null, "batch_size": null, "threads": 4, "embedding": false, "mtp": false, "extra_args": [], "tuning": {} });
+        let (fields, overrides) = launch_fields(&snap, Some(&model), None);
+        let threads = fields.iter().find(|f| f["key"] == "threads").unwrap();
+        assert_eq!(threads["instance"], 8);
+        assert_eq!(threads["effective"], 8);
+        assert_eq!(threads["model"], 4);
+        assert_eq!(threads["overridden"], true);
+        assert_eq!(threads["explicit"], true);
+        assert!(overrides.iter().any(|k| k == "threads"));
+        // Extra arguments win over the saved structured value and are kept separate from it.
+        let saved = launch_snapshot(&LaunchParams { threads: Some(6), extra_args: vec!["--threads".into(), "4".into()], ..Default::default() });
+        let extra = plinth_engines::instances::extra_argument_overrides(EngineId::Polystrata, &["--threads".to_string(), "4".to_string()]);
+        let model6 = json!({ "preset": "balanced", "context": null, "devices": "auto", "gpu_layers": null, "n_cpu_moe": null, "cache_type": null, "flash_attn": null, "batch_size": null, "threads": 6, "embedding": false, "mtp": false, "extra_args": [], "tuning": {} });
+        let (fields, overrides) = launch_fields(&saved, Some(&model6), Some(&extra));
+        let threads = fields.iter().find(|f| f["key"] == "threads").unwrap();
+        assert_eq!(threads["instance"], 6, "the saved structured value is kept separate");
+        assert_eq!(threads["effective"], 4, "the extra argument is what will really run");
+        assert_eq!(threads["extra_override"], 4);
+        assert_eq!(threads["saved_overridden"], false, "the saved value equals the model default");
+        assert_eq!(threads["overridden"], true, "the extra argument still overrides it");
+        assert!(overrides.iter().any(|k| k == "threads"));
+    }
+
+    /// An old record carrying a raw `tuning` fallback shows its effective value in the list, and
+    /// resetting that fixed field clears the duplicate fallback too so nothing hidden appears later.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn list_shows_raw_tuning_fallback_and_reset_clears_the_duplicate() {
+        let rig = Rig::new(false);
+        let mut d = rig.definition("threads-raw");
+        d.launch.tuning = Some(json!({ "threads": 8, "parallel": 2 }));
+        rig.inst.store.put(&d).unwrap();
+        let listed = list(&rig.inst).await.unwrap();
+        let row = listed["instances"].as_array().unwrap().iter().find(|r| r["alias"] == "threads-raw").unwrap();
+        let threads = row["launch_fields"].as_array().unwrap().iter().find(|f| f["key"] == "threads").unwrap();
+        assert_eq!(threads["instance"], 8, "{threads}");
+        assert_eq!(threads["effective"], 8, "{threads}");
+        assert_eq!(threads["explicit"], true, "{threads}");
+        assert!(row["launch_overrides"].as_array().unwrap().iter().any(|k| k == "threads"), "{row}");
+        update_launch(&rig.inst, "threads-raw", vec![("threads".to_string(), Value::Null)]).await.unwrap();
+        let after = rig.inst.store.get("threads-raw").unwrap();
+        assert_eq!(after.launch.threads, None);
+        assert!(after.launch.tuning.as_ref().unwrap().get("threads").is_none(), "the duplicate fallback was cleared: {:?}", after.launch.tuning);
+        assert_eq!(after.launch.tuning.as_ref().unwrap()["parallel"], 2, "the other tuning setting is untouched");
+        // An out-of-range fixed tuning value is refused before writing, leaving the old configuration intact.
+        let refused = update_launch(&rig.inst, "threads-raw", vec![("threads".to_string(), json!(0))]).await.unwrap_err();
+        assert_eq!(refused.coded.code, Code::InstanceInvalid, "{refused:?}");
+        let still = rig.inst.store.get("threads-raw").unwrap();
+        assert_eq!(still.launch.threads, None, "the refused edit left the previous record unchanged");
+        assert_eq!(still.launch.tuning.as_ref().unwrap()["parallel"], 2);
+    }
+
+    /// A launcher that resolves the definition's build exactly as the real host does (pinned or
+    /// follow_active) and starts the fake helper from inside that build folder, recording that
+    /// build's version on the launch. It lets the listing, the page and the launched process be
+    /// compared on the same v0.7.1/v0.12.0 fixtures without a GPU or a real model.
+    struct VersionedLauncher {
+        lib: Library,
+    }
+
+    impl InstanceLauncher for VersionedLauncher {
+        fn prepare<'a>(&'a self, definition: &'a Instance) -> LaunchFut<'a, Result<InstanceLaunch, plinth_engines::manage::ManageError>> {
+            let lib = self.lib.clone();
+            let def = definition.clone();
+            Box::pin(async move {
+                let alias = def.alias.clone();
+                let selected = def.resolve_engine(&lib)?;
+                let model_path = lib.root().join("models").join(def.model.library_id.replace('/', std::path::MAIN_SEPARATOR_STR));
+                let exe = selected.server_exe.clone();
+                let engine = FakeEngine::with_config(exe, FakeConfig { graceful_stop: false, chat_text: format!("answer from {alias}"), ..FakeConfig::default() });
+                let prepared = ContractPrepared {
+                    build: EngineBuild::of(&selected),
+                    model: ContractModelRef {
+                        name: def.model.name.clone(),
+                        format: ModelFormat::Gguf,
+                        files: vec![model_path.clone()],
+                        companions: Vec::new(),
+                        total_bytes: def.model.size_bytes,
+                    },
+                    options: LaunchOptions {
+                        alias: Some(alias.clone()),
+                        build: Some(selected.build.clone()),
+                        context: def.launch.context.or(Some(512)),
+                        tuning: Tuning { devices: Some(Devices::Cpu), ..Default::default() },
+                        ..Default::default()
+                    },
+                    artifacts: BTreeMap::new(),
+                    fingerprint: "0".repeat(64),
+                };
+                let locks = plinth_engines::mtp::lock_paths(&[model_path])
+                    .map_err(|e| plinth_engines::manage::ManageError::new(500, Code::Internal, e.to_string()))?;
+                Ok(InstanceLaunch {
+                    engine: Arc::new(engine) as Arc<dyn Engine>,
+                    prepared,
+                    preset: preset(),
+                    hw: hardware(),
+                    locks,
+                    ready_timeout: Some(Duration::from_secs(20)),
+                    poll_interval: Some(Duration::from_millis(25)),
+                    content: None,
+                })
+            })
+        }
+    }
+
+    fn versioned_build(lib: &Library, version: &str, helper: &Path) {
+        let dir = lib.root().join("engines").join("polystrata").join(format!("{version}-cpu"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe_name = format!("strata-poly{}", std::env::consts::EXE_SUFFIX);
+        std::fs::copy(helper, dir.join(&exe_name)).unwrap();
+        let meta = plinth_engines::engine_build::BuildMeta {
+            build: plinth_engines::types::BuildRef { engine: EngineId::Polystrata, version: version.into(), backend: plinth_engines::types::Backend::Cpu },
+            commit: None,
+            server_exe_rel: std::path::PathBuf::from(&exe_name),
+            linked_components: vec![],
+            external_components: vec![],
+            library_components: vec![],
+            imported_from: lib.root().join("fixtures").join(version),
+        };
+        plinth_engines::engine_build::write_engine_json(&dir, &meta, plinth_engines::types::InstallMode::Referenced, false).unwrap();
+    }
+
+    /// #849 acceptance: an old `default` instance pinned to v0.7.1 stays on that build after the
+    /// active build moves to v0.12.0; only the explicit switch moves it to v0.12.0; a follow_active
+    /// instance starts v0.12.0 straight away; and the running process's build (launch.json and the
+    /// runner snapshot) matches what the instance page shows. Also checks that resetting one launch
+    /// field writes only that field and leaves every other explicit setting untouched.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pinned_build_stays_until_switch_and_follow_active_starts_new_build() {
+        plinth_runtime::filelock::test_hooks::use_throwaway_lock_dir();
+        let dir = tempfile::tempdir().unwrap();
+        let lib = Library::new(dir.path().join("lib"));
+        let model_id = "owner/repo/rev/model.gguf";
+        let model_path = lib.root().join("models/owner/repo/rev/model.gguf");
+        std::fs::create_dir_all(model_path.parent().unwrap()).unwrap();
+        std::fs::write(&model_path, b"GGUF").unwrap();
+        let helper = helper();
+        versioned_build(&lib, "v0.7.1", &helper);
+        versioned_build(&lib, "v0.12.0", &helper);
+        plinth_engines::active::write(&lib, EngineId::Polystrata, "v0.12.0-cpu", Some("v0.7.1-cpu"), "test").unwrap();
+
+        let data = dir.path().join("data");
+        std::fs::create_dir_all(data.join("params")).unwrap();
+        let mut params = plinth_engines::launchfile::LaunchFile::new(model_id, EngineId::Polystrata);
+        params.context = Some(32768);
+        plinth_engines::launchfile::LaunchFiles::new(data.join("params")).write(model_id, &params, None, false).unwrap();
+
+        let model_ref = || ModelRef { sha256: None, library_id: model_id.into(), name: "model.gguf".into(), size_bytes: 4, shards: 1 };
+        let old_default = Instance::new(
+            "default",
+            Some("default-chat".into()),
+            EngineRef::new(EngineId::Polystrata, "v0.7.1", plinth_engines::types::Backend::Cpu, None),
+            model_ref(),
+            LaunchParams {
+                context: Some(205824),
+                threads: Some(6),
+                extra_args: vec!["--temp".into(), "0.7".into()],
+                ..Default::default()
+            },
+        );
+        let follower = Instance::new(
+            "follower",
+            Some("follower-chat".into()),
+            EngineRef::follow_active(EngineId::Polystrata),
+            model_ref(),
+            LaunchParams::default(),
+        );
+        let store = InstanceStore::new(&lib);
+        store.put(&old_default).unwrap();
+        store.put(&follower).unwrap();
+
+        let gw = plinth_engines::gateway::Gateway::start(plinth_engines::gateway::GatewayConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            local_token: crate::real::hub::local_token(),
+            ..Default::default()
+        }).await.unwrap();
+        let inst = Arc::new(Instances::build(&lib, Some(&gw), Arc::new(VersionedLauncher { lib: lib.clone() }), &data, true).unwrap());
+        let host = Arc::new(plinth_engines::host::EngineHost::new(lib.clone(), gw));
+        host.set_adopted_registry(Some(inst.registry.clone()));
+        let app = Arc::new(crate::real::state::App::for_test(dir.path()));
+        app.settings.lock().unwrap().active_library = Some(lib.root().to_path_buf());
+        *app.slot.lock().await = crate::real::state::Slot::Host(host.clone());
+        *app.instances.lock().unwrap() = Some(inst.clone());
+
+        let find_row = |listed: &Value, alias: &str| listed["instances"].as_array().unwrap().iter().find(|r| r["alias"] == alias).cloned().unwrap();
+        let listed = list(&inst).await.unwrap();
+        let default_row = find_row(&listed, "default");
+        assert_eq!(default_row["build_state"]["behind"], true, "{default_row}");
+        assert_eq!(default_row["build_state"]["configured_version"], "v0.7.1", "{default_row}");
+        assert_eq!(default_row["build_state"]["active_version"], "v0.12.0", "{default_row}");
+        let active_dir = default_row["build_state"]["active_build_dir"].as_str().expect("active build to switch to").to_string();
+        assert!(active_dir.ends_with("v0.12.0-cpu"), "{active_dir}");
+        let context_field = default_row["launch_fields"].as_array().unwrap().iter().find(|f| f["key"] == "context").unwrap();
+        assert_eq!(context_field["instance"], 205824, "{context_field}");
+        assert_eq!(context_field["model"], 32768, "{context_field}");
+        assert_eq!(context_field["effective"], 205824, "{context_field}");
+        assert_eq!(context_field["overridden"], true, "{context_field}");
+        assert!(default_row["launch_overrides"].as_array().unwrap().iter().any(|k| k == "context"));
+        let follower_row = find_row(&listed, "follower");
+        assert_eq!(follower_row["build_state"]["follow_active"], true, "{follower_row}");
+        assert_eq!(follower_row["build_state"]["resolved_version"], "v0.12.0", "{follower_row}");
+
+        // The old pinned default starts v0.7.1, not the active v0.12.0.
+        crate::real::cmds::instances_start_inner(&app, None, "default").await.unwrap();
+        let page = app.instance.lock().unwrap().clone();
+        assert_eq!(page.state, "running");
+        assert_eq!(page.build.as_ref().map(|b| b.version.as_str()), Some("v0.7.1"), "page shows v0.7.1");
+        let runner = inst.registry.runner_handle("default").await.unwrap();
+        assert_eq!(runner.view().build.as_ref().map(|b| b.version.as_str()), Some("v0.7.1"), "running process snapshot is v0.7.1");
+        assert_eq!(host.running().unwrap().build.version, "v0.7.1", "host publication is v0.7.1");
+        let run_dir = app.run_dir.lock().unwrap().clone().expect("run dir published for the current run");
+        let launch_cmd = std::fs::read_to_string(run_dir.join("launch.bat")).unwrap_or_default() + &std::fs::read_to_string(run_dir.join("launch.json")).unwrap_or_default();
+        assert!(launch_cmd.contains("v0.7.1-cpu"), "the launched command comes from the v0.7.1 build: {launch_cmd}");
+        // Editing launch settings while it runs is refused; the file is not changed.
+        let refused = update_launch(&inst, "default", vec![("context".to_string(), json!(32768))]).await.unwrap_err();
+        assert_eq!(refused.coded.code, Code::InstanceRunning);
+        assert_eq!(inst.store.get("default").unwrap().launch.context, Some(205824));
+
+        crate::real::cmds::instances_stop_inner(&app, None, "default").await.unwrap();
+
+        // A single explicit switch pins the current active build; pinned semantics stay fixed.
+        let switched = set_engine(&inst, "default", Some(active_dir), false).await.unwrap();
+        assert_eq!(switched["definition"]["engine"]["version"], "v0.12.0", "{switched}");
+        assert!(switched["definition"]["engine"].get("follow_active").is_none(), "a pin does not carry follow_active: {switched}");
+        let listed = list(&inst).await.unwrap();
+        let default_row = find_row(&listed, "default");
+        assert_eq!(default_row["build_state"]["behind"], false, "{default_row}");
+        assert_eq!(default_row["build_state"]["configured_version"], "v0.12.0", "{default_row}");
+
+        crate::real::cmds::instances_start_inner(&app, None, "default").await.unwrap();
+        let page = app.instance.lock().unwrap().clone();
+        assert_eq!(page.build.as_ref().map(|b| b.version.as_str()), Some("v0.12.0"), "page shows v0.12.0 after the switch");
+        let run_dir = app.run_dir.lock().unwrap().clone().unwrap();
+        let launch_cmd = std::fs::read_to_string(run_dir.join("launch.bat")).unwrap_or_default() + &std::fs::read_to_string(run_dir.join("launch.json")).unwrap_or_default();
+        assert!(launch_cmd.contains("v0.12.0-cpu"), "the launched command comes from the v0.12.0 build: {launch_cmd}");
+        crate::real::cmds::instances_stop_inner(&app, None, "default").await.unwrap();
+
+        // A follow_active instance starts the new active build without any switch step. A stale failure
+        // message from an older run is cleared by the successful publish (no old run_dir on the running page).
+        {
+            let mut stale = app.instance.lock().unwrap();
+            stale.state = "error";
+            stale.message = Some(Coded::new(Code::EngineCrashed).with("exit_code", "1").with("engine_error", "old run").with("run_dir", "runs/stale-previous"));
+        }
+        crate::real::cmds::instances_start_inner(&app, None, "follower").await.unwrap();
+        let page = app.instance.lock().unwrap().clone();
+        assert_eq!(page.state, "running");
+        assert_eq!(page.message.as_ref().map(|m| m.code), Some(Code::InstRunning));
+        assert!(page.message.as_ref().and_then(|m| m.params.get("run_dir")).is_none(), "no stale failure run_dir remains on the running page");
+        assert_eq!(page.build.as_ref().map(|b| b.version.as_str()), Some("v0.12.0"), "follow_active page shows v0.12.0");
+        let follower_runner = inst.registry.runner_handle("follower").await.unwrap();
+        assert_eq!(follower_runner.view().build.as_ref().map(|b| b.version.as_str()), Some("v0.12.0"), "follow_active process runs v0.12.0");
+        assert_eq!(host.running().unwrap().build.version, "v0.12.0");
+        let run_dir = app.run_dir.lock().unwrap().clone().unwrap();
+        let launch_cmd = std::fs::read_to_string(run_dir.join("launch.bat")).unwrap_or_default() + &std::fs::read_to_string(run_dir.join("launch.json")).unwrap_or_default();
+        assert!(launch_cmd.contains("v0.12.0-cpu"), "follow_active launched the v0.12.0 build: {launch_cmd}");
+        crate::real::cmds::instances_stop_inner(&app, None, "follower").await.unwrap();
+
+        // Resetting context to the model default touches only that field.
+        update_launch(&inst, "default", vec![("context".to_string(), json!(32768))]).await.unwrap();
+        let after = store.get("default").unwrap();
+        assert_eq!(after.launch.context, Some(32768));
+        assert_eq!(after.launch.threads, Some(6), "another explicit setting is untouched");
+        assert_eq!(after.launch.extra_args, vec!["--temp".to_string(), "0.7".to_string()], "extra args are untouched");
+        let listed = list(&inst).await.unwrap();
+        let default_row = find_row(&listed, "default");
+        assert!(default_row["launch_overrides"].as_array().unwrap().iter().all(|k| k != "context"), "context no longer overrides: {default_row}");
+        assert!(default_row["launch_overrides"].as_array().unwrap().iter().any(|k| k == "threads"), "threads stays an explicit override: {default_row}");
     }
 }

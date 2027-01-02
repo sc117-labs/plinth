@@ -102,6 +102,10 @@ export function launchIssue(error) {
   return { reason, action, label: t(key), raw };
 }
 
+/** The failed run's own log folder while the page is actually in the error state. A running page
+ *  never inherits a stale failure message's run folder. */
+export const failureRunDir = (inst) => (inst?.state === 'error' && typeof inst?.message?.params?.run_dir === 'string' ? inst.message.params.run_dir : '');
+
 export function launchNotice(error, { preview = false, downloaded = false, button = true } = {}) {
   const issue = launchIssue(error);
   const title = downloaded ? t('launchCheck.downloaded') : t('studio.the_engine_didnt_start');

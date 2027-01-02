@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { msgText, setCatalogs, setLanguage, t } from '../ui/js/i18n.js';
-import { beforeLaunch, launchAdvice, launchIssue, launchNotice } from '../ui/js/launchcheck.js';
+import { beforeLaunch, launchAdvice, launchIssue, launchNotice, failureRunDir } from '../ui/js/launchcheck.js';
 
 for (const lang of ['zh-CN', 'en']) {
   setCatalogs({ [lang]: JSON.parse(readFileSync(new URL('../ui/i18n/' + lang + '.json', import.meta.url))) });
@@ -225,4 +225,12 @@ test('an unready Basalt Python is explained in the start notice without suggesti
     }
   }
   setLanguage('en');
+});
+
+
+test('a running page never uses a stale failed-start run folder', () => {
+  const failed = { state: 'error', message: { code: 'engine_crashed', params: { run_dir: 'runs/failed' } } };
+  assert.equal(failureRunDir(failed), 'runs/failed', 'the error state uses its own failed run folder');
+  assert.equal(failureRunDir({ ...failed, state: 'running' }), '', 'a running page ignores a leftover failure message');
+  assert.equal(failureRunDir({ ...failed, message: { code: 'inst_running', params: {} } }), '', 'a message without a run folder gives none');
 });

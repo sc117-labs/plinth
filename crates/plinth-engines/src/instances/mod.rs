@@ -1130,6 +1130,16 @@ fn validate_launch(l: &LaunchParams) -> std::result::Result<(), String> {
     l.devices
         .parse::<crate::hardware::Devices>()
         .map_err(|e| format!("launch.devices {e}"))?;
+    // The fixed tuning fields carry the same limits as the profile/tuning object; validate them here too so a
+    // hand-written or edited record (for example threads = 0) is refused before it is saved or started.
+    let fixed = crate::types::Tuning {
+        cache_type: l.cache_type,
+        flash_attn: l.flash_attn,
+        batch: l.batch_size,
+        threads: l.threads,
+        ..Default::default()
+    };
+    fixed.validate().map_err(|e| format!("launch: {e}"))?;
     if let Some(t) = &l.tuning {
         if !t.is_null() {
             match t.as_object() {
@@ -1176,6 +1186,83 @@ fn validate_launch(l: &LaunchParams) -> std::result::Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Launch fields that the person's own `extra_args` decide, resolved by the same precedence the engines use
+/// (`llama_cpp::extra` for llama.cpp, the control flags for the Strata family). The values are what will
+/// really run; the caller keeps them separate from the structured saved value so a reset can say that an
+/// extra argument still overrides the field.
+pub fn extra_argument_overrides(engine: EngineId, extra: &[String]) -> BTreeMap<String, Value> {
+    let mut out = BTreeMap::new();
+    if extra.is_empty() {
+        return out;
+    }
+    match engine {
+        EngineId::LlamaCpp => {
+            let user = crate::llama_cpp::extra::parse(extra);
+            if let Some(v) = user.context {
+                out.insert("context".into(), Value::from(v));
+            }
+            if let Some(v) = user.batch {
+                out.insert("batch_size".into(), Value::from(v));
+            }
+            if let Some(v) = user.threads {
+                out.insert("threads".into(), Value::from(v));
+            }
+            if let Some(Some(v)) = user.flash {
+                out.insert("flash_attn".into(), Value::Bool(v));
+            }
+            if let Some(kv) = user.cache_k.as_ref().or(user.cache_v.as_ref()) {
+                let value = match kv {
+                    crate::llama_cpp::extra::KvWord::Known(c) => serde_json::to_value(c).unwrap_or(Value::String(kv.word().to_string())),
+                    crate::llama_cpp::extra::KvWord::Unknown(_) => Value::String(kv.word().to_string()),
+                };
+                out.insert("cache_type".into(), value);
+            }
+            if let Some(crate::llama_cpp::extra::Layers::N(n)) = user.gpu_layers {
+                out.insert("gpu_layers".into(), Value::from(n));
+            }
+            if let Some(crate::llama_cpp::extra::CpuMoeChoice::First(n)) = user.cpu_moe {
+                out.insert("n_cpu_moe".into(), Value::from(n));
+            }
+            if let Some(v) = user.parallel {
+                out.insert("tuning.parallel".into(), Value::from(v));
+            }
+            if let Some(v) = user.device {
+                out.insert("devices".into(), Value::String(v));
+            }
+        }
+        EngineId::Strata | EngineId::Polystrata => {
+            if let Some(word) = crate::control::extra_flag_word(extra, "--kv") {
+                out.insert("cache_type".into(), Value::String(word.to_string()));
+            }
+            if let Some(ctx) = crate::control::extra_context(extra).and_then(|v| v.trim().parse::<u32>().ok()) {
+                out.insert("context".into(), Value::from(ctx));
+            }
+            if engine == EngineId::Polystrata {
+                if let Some(n) = crate::control::extra_flag_word(extra, "--threads").and_then(|v| v.trim().parse::<u32>().ok()) {
+                    out.insert("threads".into(), Value::from(n));
+                }
+            }
+            if let Some(n) = crate::control::last_option(extra, &["--vram-reserve-mib", "--vram-reserve"]).and_then(|v| v.trim().parse::<u32>().ok()) {
+                out.insert("tuning.vram_reserve_mib".into(), Value::from(n));
+            }
+            if let Some(v) = crate::control::extra_flag_word(extra, "--conversation-cache-mib") {
+                if let Ok(n) = v.trim().parse::<u32>() {
+                    out.insert("tuning.conversation_cache_mib".into(), Value::from(n));
+                } else if v.trim().eq_ignore_ascii_case("auto") {
+                    out.insert("tuning.conversation_cache_mib".into(), Value::String("auto".into()));
+                }
+            }
+            for (flag, key) in [("--ram-keep-gib", "tuning.ram_keep_gib"), ("--pool-workers", "tuning.pool_workers"), ("--prefill", "tuning.prefill")] {
+                if let Some(n) = crate::control::extra_flag_word(extra, flag).and_then(|v| v.trim().parse::<u32>().ok()) {
+                    out.insert(key.into(), Value::from(n));
+                }
+            }
+        }
+        _ => {}
+    }
+    out
 }
 
 /// Whether `alias` is a routing-safe instance name (section 1.1): `^[a-z0-9][a-z0-9_-]{0,31}$`,
@@ -1407,6 +1494,25 @@ impl InstanceStore {
         self.ensure_dir()?;
         self.check_conflicts(inst)?;
         self.write_locked(inst)
+    }
+
+    /// Read one definition, apply a partial edit and write it back in one cross-process write-lock
+    /// critical section. A concurrent edit by another process (a CLI engine pin, a setting change) is
+    /// therefore kept: the edit sees the current file and changes only what it names, and a removed
+    /// alias is never recreated. The edited record is validated and conflict-checked like `put`.
+    pub fn edit(
+        &self,
+        alias: &str,
+        edit: impl FnOnce(&mut Instance) -> StoreResult<()>,
+    ) -> StoreResult<Instance> {
+        let _lock = self.lock_write()?;
+        let mut disk = self.get(alias)?;
+        edit(&mut disk)?;
+        disk.validate()
+            .map_err(|reason| mem_err(400, Code::InstanceInvalid, reason))?;
+        self.check_conflicts(&disk)?;
+        self.write_locked(&disk)?;
+        self.get(&disk.alias)
     }
 
     /// Compare and update in the same cross-process critical section. Never
@@ -2278,6 +2384,73 @@ mod tests {
         let (_d, s) = store();
         let e = s.get("ghost").unwrap_err();
         assert_eq!(e.code, "instance_unknown");
+    }
+
+    /// `edit` reads, changes and writes under one cross-process lock: a second edit waits for the
+    /// first write and then works on the record the first one left, so neither change is lost.
+    #[test]
+    fn concurrent_edits_are_serialized_and_both_changes_are_kept() {
+        use std::sync::mpsc;
+        let (_d, s) = store();
+        s.put(&sample("alpha")).unwrap();
+        let s1 = s.clone();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let first = std::thread::spawn(move || {
+            s1.edit("alpha", |disk| {
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                disk.launch.threads = Some(6);
+                Ok(())
+            })
+            .unwrap()
+        });
+        started_rx.recv().unwrap();
+        let s2 = s.clone();
+        let second = std::thread::spawn(move || {
+            s2.edit("alpha", |disk| {
+                disk.launch.context = Some(32768);
+                disk.auto_load = AutoLoad::Allow;
+                Ok(())
+            })
+            .unwrap()
+        });
+        // Give the second edit time to block on the store's write lock, then let the first finish.
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        release_tx.send(()).unwrap();
+        first.join().unwrap();
+        second.join().unwrap();
+        let got = s.get("alpha").unwrap();
+        assert_eq!(got.launch.threads, Some(6), "first edit kept");
+        assert_eq!(got.launch.context, Some(32768), "second edit kept on top of the first write");
+        assert_eq!(got.auto_load, AutoLoad::Allow);
+    }
+
+    #[test]
+    fn extra_argument_overrides_follow_engine_precedence_and_fixed_ranges_validate() {
+        let poly: Vec<String> = ["--threads", "4", "--kv", "q4_0", "--max-context", "8192", "--vram-reserve-mib", "2048"]
+            .into_iter().map(String::from).collect();
+        let o = extra_argument_overrides(EngineId::Polystrata, &poly);
+        assert_eq!(o["threads"], 4);
+        assert_eq!(o["cache_type"], "q4_0");
+        assert_eq!(o["context"], 8192);
+        assert_eq!(o["tuning.vram_reserve_mib"], 2048);
+        let llama: Vec<String> = ["-c", "16384", "-t", "6", "-b", "2048", "-fa", "off", "-ctk", "q8_0"]
+            .into_iter().map(String::from).collect();
+        let l = extra_argument_overrides(EngineId::LlamaCpp, &llama);
+        assert_eq!(l["context"], 16384);
+        assert_eq!(l["threads"], 6);
+        assert_eq!(l["batch_size"], 2048);
+        assert_eq!(l["flash_attn"], false);
+        assert_eq!(l["cache_type"], "q8_0");
+
+        let ok = validate_launch(&LaunchParams { threads: Some(1), batch_size: Some(1), ..Default::default() });
+        assert!(ok.is_ok(), "{ok:?}");
+        let bad_threads = validate_launch(&LaunchParams { threads: Some(0), ..Default::default() }).unwrap_err();
+        assert!(bad_threads.contains("threads") && bad_threads.contains("1") && bad_threads.contains("1024"), "{bad_threads}");
+        let bad_batch = validate_launch(&LaunchParams { batch_size: Some(0), ..Default::default() }).unwrap_err();
+        assert!(bad_batch.contains("batch") && bad_batch.contains("65536"), "{bad_batch}");
+        assert!(validate_launch(&LaunchParams { threads: Some(1025), ..Default::default() }).is_err());
     }
 
     #[test]

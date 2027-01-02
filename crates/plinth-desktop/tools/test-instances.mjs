@@ -43,11 +43,19 @@ setupDlg.innerHTML = '';
 Object.defineProperty(setupDlg, 'textContent', { get: () => String(setupDlg.innerHTML).replace(/<[^>]*>/g, ' ').trim() });
 setupDlg.showModal = () => { setupDlg.open = true; };
 setupDlg.close = () => { setupDlg.open = false; };
+const launchDlg = fakeEl();
+launchDlg.open = false;
+launchDlg.innerHTML = '';
+Object.defineProperty(launchDlg, 'textContent', { get: () => String(launchDlg.innerHTML).replace(/<[^>]*>/g, ' ').trim() });
+launchDlg.showModal = () => { launchDlg.open = true; };
+launchDlg.close = () => { launchDlg.open = false; };
+const docListeners = [];
 globalThis.document = {
   documentElement: { lang: 'en', style: { setProperty() {} } }, hidden: false, activeElement: null,
-  addEventListener() {},
+  addEventListener: (type, fn, opts) => { docListeners.push({ type, fn, opts }); },
   querySelector: (s) => (s.startsWith('[data-view=') ? viewEl : fakeEl()),
-  querySelectorAll: () => [], createElement: () => fakeEl(), body: fakeEl(), getElementById: (id) => (id === 'dlg-setup' ? setupDlg : null),
+  querySelectorAll: () => [], createElement: () => fakeEl(), body: fakeEl(),
+  getElementById: (id) => (id === 'dlg-setup' ? setupDlg : id === 'dlg-instance-launch' ? launchDlg : null),
 };
 globalThis.location = { hash: '#/instances' };
 globalThis.window.__TAURI__ = {
@@ -257,8 +265,8 @@ test('a stopped instance shows its model alias and stopped/not-loaded hint with 
       assert.ok(disabled(out, 'ins-stop', 'alpha'), `${lang}: Stop stays disabled while stopped`);
       assert.match(rows[0], /data-action="ins-start" data-alias="alpha"/, `${lang}: Start binds this alias`);
       assert.deepEqual(rows[0].match(/data-action="[^"]+"/g), [
-        'data-action="ins-start"', 'data-action="ins-stop"', 'data-action="ins-restart"', 'data-action="ins-logs"',
-      ], `${lang}: no new row action is added`);
+        'data-action="ins-start"', 'data-action="ins-stop"', 'data-action="ins-restart"', 'data-action="ins-logs"', 'data-action="ins-launch"',
+      ], `${lang}: the row carries the four lifecycle actions and launch settings in one action area`);
       // Running row shows its model alias but never the stopped/not-loaded hint.
       assert.ok(rows[1].includes(esc(t('instances.model_alias', { model_alias: 'beta-chat' }))), `${lang}: a running model alias is shown`);
       assert.ok(!rows[1].includes(esc(t('instances.stopped_hint'))), `${lang}: the stopped hint is not shown while running`);
@@ -698,6 +706,408 @@ test('running instances show their own launch pid, invalid or non-running pids h
       await store.loadInstances();
       assert.ok(!html().includes('ins-pid'), `${lang}: stopped refresh removes every pid label`);
     }
+  } finally {
+    i18n.setLanguage('zh-CN');
+    globalThis.window.__TAURI__.core.invoke = real;
+  }
+});
+
+const LAUNCH_ROW = () => ({
+  ...WRITER,
+  alias: 'default',
+  state: 'stopped',
+  model_alias: 'main',
+  build_state: {
+    configured: 'v0.7.1-cpu', configured_version: 'v0.7.1', follow_active: false,
+    active: 'v0.12.0-cpu', active_version: 'v0.12.0', active_backend: 'cpu',
+    active_build_dir: 'engines/llama_cpp/v0.12.0-cpu', behind: true,
+    resolved: 'v0.7.1-cpu', resolved_version: 'v0.7.1', problem: null,
+  },
+  launch_defaults: {
+    preset: 'balanced', context: 32768, devices: 'auto', gpu_layers: null, n_cpu_moe: null,
+    cache_type: null, flash_attn: null, batch_size: null, threads: null, embedding: false,
+    mtp: false, extra_args: [], tuning: {}, profile: 'params-file',
+  },
+  launch_overrides: ['context', 'threads'],
+  launch_fields: [
+    { key: 'preset', kind: 'preset', instance: 'balanced', model: 'balanced', effective: 'balanced', explicit: true, overridden: false, editable: true },
+    { key: 'context', kind: 'number', instance: 205824, model: 32768, effective: 205824, explicit: true, overridden: true, editable: true },
+    { key: 'threads', kind: 'number', instance: 6, model: null, effective: 6, explicit: true, overridden: true, editable: true },
+  ],
+  definition: {
+    ...WRITER.definition,
+    alias: 'default',
+    launch: { preset: 'balanced', context: 205824, devices: 'auto', threads: 6, extra_args: [], embedding: false },
+  },
+});
+
+test('pinned builds show a short chip and an explicit switch action, in both languages', () => {
+  try {
+    for (const lang of ['en', 'zh-CN']) {
+      i18n.setLanguage(lang);
+      setup({ rows: [LAUNCH_ROW()] });
+      const out = html();
+      assert.ok(out.includes(esc(t('instances.pinned_build', { version: 'v0.7.1' }))), `${lang}: the pinned version chip is shown`);
+      assert.match(out, /data-action="ins-use-build"[^>]*data-build-dir="engines\/llama_cpp\/v0\.12\.0-cpu"/, `${lang}: switch action targets the active build`);
+      assert.ok(out.includes(esc(t('instances.switch_to_build', { version: 'v0.12.0' }))), `${lang}: the action names the current build`);
+      assert.ok(!/aria-disabled="true"[^>]*data-action="ins-use-build"|data-action="ins-use-build"[^>]*aria-disabled="true"/.test(out), `${lang}: a stopped instance can switch explicitly`);
+      assert.ok(out.includes(esc(t('instances.launch_chip', { field: t('params.context'), value: '205824', model: t('instances.launch_chip_model', { value: '32768' }) }))), `${lang}: the row chip names the effective value and the model default`);
+      assert.ok(out.includes(esc(t('instances.launch_chip', { field: t('params.threads'), value: '6', model: t('instances.launch_chip_model_unset') }))), `${lang}: an unset model default is named as such`);
+      assert.ok(out.includes(esc(t('instances.launch_settings'))), `${lang}: launch settings are reachable from the row`);
+    }
+  } finally {
+    i18n.setLanguage('zh-CN');
+  }
+});
+
+test('launch settings and the build switch share the row action area, in both languages', () => {
+  try {
+    for (const lang of ['en', 'zh-CN']) {
+      i18n.setLanguage(lang);
+      setup({ rows: [LAUNCH_ROW()] });
+      const out = html();
+      const row = out.split('class="row ins-row"').slice(1)[0];
+      const actStart = row.indexOf('<span class="ins-act">');
+      assert.ok(actStart > 0, `${lang}: the row has one action area`);
+      const act = row.slice(actStart);
+      assert.match(act, /class="chips ins-act-main"/, `${lang}: lifecycle actions are in the action area`);
+      assert.match(act, /class="chips ins-act-launch"/, `${lang}: launch settings and switch share the same action area`);
+      assert.match(act, /data-action="ins-launch"/, `${lang}: launch settings is in the action area`);
+      assert.match(act, /data-action="ins-use-build"/, `${lang}: the build switch is in the action area`);
+      const content = row.slice(0, actStart);
+      assert.ok(!content.includes('data-action="ins-launch"') && !content.includes('data-action="ins-use-build"'), `${lang}: neither launch action sits in the text column`);
+    }
+  } finally {
+    i18n.setLanguage('zh-CN');
+  }
+});
+
+test('launch settings dialog marks overrides, resets only the chosen field or all, and offers undo', async () => {
+  const real = globalThis.window.__TAURI__.core.invoke;
+  let current = LAUNCH_ROW();
+  const calls = [];
+  const applyChanges = (changes) => {
+    for (const c of changes) {
+      const f = current.launch_fields.find((x) => x.key === c.field);
+      if (!f) continue;
+      f.instance = c.value;
+      f.effective = c.value;
+      f.overridden = JSON.stringify(f.instance) !== JSON.stringify(f.model);
+      current.launch_overrides = current.launch_fields.filter((x) => x.overridden).map((x) => x.key);
+    }
+  };
+  globalThis.window.__TAURI__.core.invoke = async (cmd, args) => {
+    if (cmd === 'instance_launch_update') {
+      calls.push(args.req);
+      applyChanges(args.req.changes);
+      return { schema: 1, updated: true, definition: current.definition };
+    }
+    if (cmd === 'instances_list') {
+      return { schema: 1, instances: [current], library: 'C:/lib', routing: false, refused: null, migration: null };
+    }
+    if (cmd === 'instance_set_engine') {
+      calls.push(args.req);
+      return { schema: 1, updated: true, definition: current.definition };
+    }
+    return real(cmd, args);
+  };
+  try {
+    i18n.setLanguage('zh-CN');
+    setup({ rows: [current] });
+    const scope = String(store.instancesScopeToken());
+    await screen.actions['ins-launch']({ dataset: { alias: 'default', scope } });
+    assert.equal(launchDlg.open, true, 'the launch dialog opens');
+    let dlg = launchDlg.innerHTML;
+    assert.ok(dlg.includes(esc(t('instances.launch_model_default'))), 'the dialog labels the model default column');
+    assert.ok(dlg.includes(esc(t('instances.launch_will_use'))), 'and the effective value column');
+    assert.ok(dlg.includes('32768') && dlg.includes('205824'), 'both the model value and the instance value are shown');
+    assert.ok(dlg.includes(esc(t('instances.launch_override'))), 'the overridden field carries a chip');
+    assert.ok(dlg.includes(esc(t('instances.launch_use_all'))), 'the dialog offers using all model defaults');
+    assert.equal((dlg.match(/data-action="il-close"/g) || []).length, 1, 'the dialog has exactly one Close button');
+    assert.ok(!dlg.includes('t-eyebrow'), 'the title is not repeated by an eyebrow');
+    assert.ok(dlg.includes('info-btn') && dlg.includes(esc(t('instances.launch_intro'))) && dlg.includes(esc(t('instances.launch_source', { source: t('instances.launch_source_file') }))), 'the explanatory lines live in the info popover template');
+    assert.ok(!dlg.includes(`<p class="t-meta">${esc(t('instances.launch_intro'))}</p>`), 'the explanatory lines are not standalone paragraphs');
+    const lines = dlg.split('<div class="ins-launch-line').slice(1);
+    const lineFor = (key) => lines.find((line) => line.includes(`data-field="${key}"`));
+    assert.ok(lineFor('context')?.includes('data-action="il-use-default"'), 'an overridden field offers Use model default');
+    assert.ok(lineFor('threads')?.includes('data-action="il-use-default"'), 'every overridden field offers Use model default');
+    assert.ok(lineFor('preset') && !lineFor('preset').includes('il-use-default'), 'a field at the model default gets no reset button');
+    assert.equal(dlg.match(/data-action="il-use-default"/g).length, 2, 'only the overridden rows carry a reset button');
+    // The reset for one field sends only that field.
+    await screen.actions['il-use-default']({ dataset: { field: 'context' } });
+    assert.deepEqual(calls.at(-1), { alias: 'default', changes: [{ field: 'context', value: 32768 }] });
+    assert.equal(current.launch_fields.find((f) => f.key === 'threads').instance, 6, 'the other explicit setting is untouched');
+    dlg = launchDlg.innerHTML;
+    assert.ok(dlg.includes(esc(t('instances.launch_undo'))), 'the dialog shows Undo after the reset');
+    // Undo puts the previous explicit value back through the same command.
+    await screen.actions['il-undo']({});
+    assert.deepEqual(calls.at(-1), { alias: 'default', changes: [{ field: 'context', value: 205824 }] });
+    assert.equal(current.launch_fields.find((f) => f.key === 'context').instance, 205824, 'Undo restored the explicit value');
+    // Use all sends only the fields that presently differ from the model defaults, never the matching preset.
+    calls.length = 0;
+    await screen.actions['il-use-all']({});
+    const sent = calls.at(-1);
+    assert.deepEqual(sent.changes.map((c) => c.field).sort(), ['context', 'threads'], 'only overridden fields are reset');
+    assert.deepEqual(sent.changes.find((c) => c.field === 'context'), { field: 'context', value: 32768 });
+    assert.deepEqual(sent.changes.find((c) => c.field === 'threads'), { field: 'threads', value: null });
+    assert.ok(!sent.changes.some((c) => c.field === 'preset'), 'a setting equal to the model default is not touched');
+    // Editing one field saves only that changed field.
+    calls.length = 0;
+    current = LAUNCH_ROW();
+    setup({ rows: [current] });
+    await screen.actions['ins-launch']({ dataset: { alias: 'default', scope } });
+    screen.onInput({ target: { closest: (sel) => (sel === '[data-il-field]' || sel === '#dlg-instance-launch' ? { dataset: { ilField: 'context' }, value: '65536' } : null) } });
+    await screen.actions['il-save']({});
+    assert.deepEqual(calls.at(-1), { alias: 'default', changes: [{ field: 'context', value: 65536 }] });
+  } finally {
+    i18n.setLanguage('zh-CN');
+    globalThis.window.__TAURI__.core.invoke = real;
+  }
+});
+
+test('launch dialog chrome and overridden-only resets hold in both languages', async () => {
+  try {
+    for (const lang of ['en', 'zh-CN']) {
+      i18n.setLanguage(lang);
+      setup({ rows: [LAUNCH_ROW()] });
+      const scope = String(store.instancesScopeToken());
+      await screen.actions['ins-launch']({ dataset: { alias: 'default', scope } });
+      const dlg = launchDlg.innerHTML;
+      assert.equal((dlg.match(/data-action="il-close"/g) || []).length, 1, `${lang}: one Close button`);
+      assert.ok(!dlg.includes('t-eyebrow'), `${lang}: no repeated title eyebrow`);
+      assert.ok(dlg.includes('info-btn') && dlg.includes(esc(t('instances.launch_intro'))) && dlg.includes(esc(t('instances.launch_source', { source: t('instances.launch_source_file') }))), `${lang}: explanatory lines live in the info popover`);
+      const lines = dlg.split('<div class="ins-launch-line').slice(1);
+      const lineFor = (key) => lines.find((line) => line.includes(`data-field="${key}"`));
+      assert.ok(lineFor('context')?.includes('il-use-default') && lineFor('threads')?.includes('il-use-default'), `${lang}: overridden rows offer Use model default`);
+      assert.ok(lineFor('preset') && !lineFor('preset').includes('il-use-default'), `${lang}: a default row has no greyed reset button`);
+      await screen.actions['il-close']({});
+    }
+  } finally {
+    i18n.setLanguage('zh-CN');
+  }
+});
+
+test('the full log button is visible in the log panel and loads the whole log', async () => {
+  const real = globalThis.window.__TAURI__.core.invoke;
+  const calls = [];
+  globalThis.window.__TAURI__.core.invoke = async (cmd, args) => {
+    if (cmd === 'instance_logs') { calls.push(args.req); return { alias: args.req.alias, tail: '[stderr.log]\\nfull line', run_dir: 'C:/lib/runs/writer/1', lines: args.req.lines }; }
+    return real(cmd, args);
+  };
+  try {
+    i18n.setLanguage('zh-CN');
+    setup();
+    screen.actions['ins-logs']({ dataset: { alias: 'writer', scope: String(store.instancesScopeToken()) } });
+    await new Promise((r) => setImmediate(r));
+    const out = html();
+    assert.match(out, /data-action="ins-logs-full"/, 'the log panel has a visible full-log entry');
+    assert.match(out, /data-action="diag-export"[^>]*data-run-dir="C:\/lib\/runs\/writer\/1"[^>]*data-instance-alias="writer"/, 'and the shared diagnostics export entry carries this instance and run');
+    calls.length = 0;
+    await screen.actions['ins-logs-full']({ dataset: { alias: 'writer', scope: String(store.instancesScopeToken()) } });
+    assert.equal(calls.at(-1).lines, 10000, 'full log asks for the maximum tail');
+  } finally {
+    i18n.setLanguage('zh-CN');
+    globalThis.window.__TAURI__.core.invoke = real;
+  }
+});
+
+test('a pending save from instance A cannot leak Undo or draft changes into instance B', async () => {
+  const real = globalThis.window.__TAURI__.core.invoke;
+  const rowA = () => ({ ...LAUNCH_ROW(), alias: 'alpha', definition: { ...LAUNCH_ROW().definition, alias: 'alpha' } });
+  const rowB = () => ({ ...LAUNCH_ROW(), alias: 'beta', definition: { ...LAUNCH_ROW().definition, alias: 'beta' } });
+  let resolveSave;
+  const calls = [];
+  globalThis.window.__TAURI__.core.invoke = async (cmd, args) => {
+    if (cmd === 'instance_launch_update') {
+      calls.push(args.req);
+      return await new Promise((resolve) => { resolveSave = () => resolve({ schema: 1, updated: true }); });
+    }
+    if (cmd === 'instances_list') return { schema: 1, instances: [rowA(), rowB()], library: 'C:/lib', routing: false, refused: null, migration: null };
+    return real(cmd, args);
+  };
+  try {
+    i18n.setLanguage('zh-CN');
+    setup({ rows: [rowA(), rowB()] });
+    const scope = String(store.instancesScopeToken());
+    await screen.actions['ins-launch']({ dataset: { alias: 'alpha', scope } });
+    const pending = screen.actions['il-use-default']({ dataset: { field: 'context' } });
+    await Promise.resolve(); await Promise.resolve();
+    assert.ok(calls.length === 1 && calls[0].alias === 'alpha', 'alpha save is pending');
+    screen.actions['il-close']({});
+    await screen.actions['ins-launch']({ dataset: { alias: 'beta', scope } });
+    screen.onInput({ target: { closest: (sel) => (sel === '[data-il-field]' || sel === '#dlg-instance-launch' ? { dataset: { ilField: 'context' }, value: '999' } : null) } });
+    resolveSave();
+    await pending;
+    for (let i = 0; i < 6; i += 1) await Promise.resolve();
+    assert.equal(launchDlg.open, true, 'B dialog stays open');
+    assert.ok(!launchDlg.innerHTML.includes('il-undo'), 'A undo values are not installed into B dialog');
+    assert.ok(!launchDlg.innerHTML.includes('已改用模型默认值'), 'A notice is not shown in B dialog');
+    assert.ok(launchDlg.innerHTML.includes('value="999"'), 'B draft survives the late A continuation');
+  } finally {
+    i18n.setLanguage('zh-CN');
+    globalThis.window.__TAURI__.core.invoke = real;
+  }
+});
+
+
+test('a refused Undo keeps its values so it can be retried after the instance is stopped', async () => {
+  const real = globalThis.window.__TAURI__.core.invoke;
+  let current = LAUNCH_ROW();
+  let refuse = false;
+  const calls = [];
+  const applyChanges = (changes) => {
+    for (const c of changes) {
+      const f = current.launch_fields.find((x) => x.key === c.field);
+      if (!f) continue;
+      f.instance = c.value; f.effective = c.value;
+      f.overridden = JSON.stringify(f.instance) !== JSON.stringify(f.model);
+      current.launch_overrides = current.launch_fields.filter((x) => x.overridden).map((x) => x.key);
+    }
+  };
+  globalThis.window.__TAURI__.core.invoke = async (cmd, args) => {
+    if (cmd === 'instance_launch_update') {
+      calls.push(args.req);
+      if (refuse) throw JSON.stringify({ code: 'instance_running', params: { alias: 'default', state: 'running' } });
+      applyChanges(args.req.changes);
+      return { schema: 1, updated: true };
+    }
+    if (cmd === 'instances_list') return { schema: 1, instances: [current], library: 'C:/lib', routing: false, refused: null, migration: null };
+    return real(cmd, args);
+  };
+  try {
+    i18n.setLanguage('zh-CN');
+    setup({ rows: [current] });
+    const scope = String(store.instancesScopeToken());
+    await screen.actions['ins-launch']({ dataset: { alias: 'default', scope } });
+    await screen.actions['il-use-default']({ dataset: { field: 'context' } });
+    assert.ok(launchDlg.innerHTML.includes('data-action="il-undo"'), 'Undo is offered after the successful reset');
+    refuse = true; // the backend refuses the next write while the instance is running
+    await screen.actions['il-undo']({});
+    assert.ok(/il-undo|data-action="il-undo"/.test(launchDlg.innerHTML) || launchDlg.innerHTML.includes('撤销'), 'a refused Undo keeps the Undo action for a retry');
+    assert.equal(current.launch_fields.find((f) => f.key === 'context').instance, 32768, 'the refused Undo did not change the row');
+    refuse = false;
+    await screen.actions['il-undo']({});
+    assert.deepEqual(calls.at(-1), { alias: 'default', changes: [{ field: 'context', value: 205824 }] });
+    assert.equal(current.launch_fields.find((f) => f.key === 'context').instance, 205824, 'the retry restored the previous value');
+    assert.ok(!launchDlg.innerHTML.includes('data-action="il-undo"'), 'a successful Undo is consumed');
+  } finally {
+    i18n.setLanguage('zh-CN');
+    globalThis.window.__TAURI__.core.invoke = real;
+  }
+});
+
+test('the launch dialog listens for native close in the capture phase and stops redrawing once closed', async () => {
+  try {
+    i18n.setLanguage('zh-CN');
+    setup({ rows: [LAUNCH_ROW()] });
+    const scope = String(store.instancesScopeToken());
+    await screen.actions['ins-launch']({ dataset: { alias: 'default', scope } });
+    launchDlg.id = 'dlg-instance-launch';
+    const capture = docListeners.find((l) => l.type === 'close' && l.opts === true && String(l.fn).includes('dlg-instance-launch'));
+    assert.ok(capture, 'the non-bubbling close event is observed in the capture phase');
+    launchDlg.innerHTML = 'closed-sentinel';
+    launchDlg.open = false;
+    capture.fn({ target: launchDlg });
+    screen.update('instances');
+    assert.equal(launchDlg.innerHTML, 'closed-sentinel', 'a list refresh does not redraw a closed dialog');
+  } finally {
+    i18n.setLanguage('zh-CN');
+  }
+});
+
+test('a dialog refresh keeps focus and selection in the field being typed in', async () => {
+  try {
+    i18n.setLanguage('zh-CN');
+    setup({ rows: [LAUNCH_ROW()] });
+    const scope = String(store.instancesScopeToken());
+    await screen.actions['ins-launch']({ dataset: { alias: 'default', scope } });
+    const active = { id: 'il-context', isConnected: true, selectionStart: 2, selectionEnd: 4, focus() {} };
+    let focused = false, selected = null;
+    const next = { id: 'il-context', focus() { focused = true; }, setSelectionRange(a, b) { selected = [a, b]; } };
+    const oldContains = launchDlg.contains, oldQsa = launchDlg.querySelectorAll;
+    document.activeElement = active;
+    launchDlg.contains = (node) => node === active;
+    launchDlg.querySelectorAll = (sel) => (sel === '[id]' ? [next] : []);
+    screen.render();
+    assert.equal(focused, true, 'focus returns to the same field after the refresh redraw');
+    assert.deepEqual(selected, [2, 4], 'the selection in the field is kept');
+    document.activeElement = null;
+    launchDlg.contains = oldContains;
+    launchDlg.querySelectorAll = oldQsa;
+  } finally {
+    i18n.setLanguage('zh-CN');
+  }
+});
+
+
+test('resetting one field keeps an unsaved draft of another field', async () => {
+  const real = globalThis.window.__TAURI__.core.invoke;
+  let current = LAUNCH_ROW();
+  const applyChanges = (changes) => {
+    for (const c of changes) {
+      const f = current.launch_fields.find((x) => x.key === c.field);
+      if (!f) continue;
+      f.instance = c.value; f.effective = c.value;
+      f.overridden = JSON.stringify(f.instance) !== JSON.stringify(f.model);
+      current.launch_overrides = current.launch_fields.filter((x) => x.overridden).map((x) => x.key);
+    }
+  };
+  globalThis.window.__TAURI__.core.invoke = async (cmd, args) => {
+    if (cmd === 'instance_launch_update') { applyChanges(args.req.changes); return { schema: 1, updated: true }; }
+    if (cmd === 'instances_list') return { schema: 1, instances: [current], library: 'C:/lib', routing: false, refused: null, migration: null };
+    return real(cmd, args);
+  };
+  try {
+    i18n.setLanguage('zh-CN');
+    setup({ rows: [current] });
+    const scope = String(store.instancesScopeToken());
+    await screen.actions['ins-launch']({ dataset: { alias: 'default', scope } });
+    screen.onInput({ target: { closest: (sel) => (sel === '[data-il-field]' || sel === '#dlg-instance-launch' ? { dataset: { ilField: 'threads' }, value: '12' } : null) } });
+    await screen.actions['il-use-default']({ dataset: { field: 'context' } });
+    assert.match(launchDlg.innerHTML, /data-il-field="threads"[^>]*value="12"/, 'the unsaved Threads draft survives the Context reset');
+    assert.match(launchDlg.innerHTML, /data-il-field="context"[^>]*value="32768"/, 'the reset field shows the model default');
+  } finally {
+    i18n.setLanguage('zh-CN');
+    globalThis.window.__TAURI__.core.invoke = real;
+  }
+});
+
+
+test('an extra-argument override shows its effective value separately and a reset says it still wins', async () => {
+  const real = globalThis.window.__TAURI__.core.invoke;
+  const row = LAUNCH_ROW();
+  row.launch_overrides = ['context', 'threads'];
+  row.launch_fields = row.launch_fields.map((f) => f.key === 'threads'
+    ? { ...f, instance: 6, model: null, effective: 4, explicit: true, saved_overridden: true, extra_override: 4, overridden: true }
+    : f);
+  const calls = [];
+  globalThis.window.__TAURI__.core.invoke = async (cmd, args) => {
+    if (cmd === 'instance_launch_update') {
+      calls.push(args.req);
+      for (const c of args.req.changes) {
+        const f = row.launch_fields.find((x) => x.key === c.field);
+        if (f) { f.instance = c.value; f.saved_overridden = JSON.stringify(f.instance) !== JSON.stringify(f.model); }
+        if (c.field === 'threads') { f.effective = 4; row.launch_overrides = row.launch_fields.filter((x) => x.overridden).map((x) => x.key); }
+      }
+      return { schema: 1, updated: true };
+    }
+    if (cmd === 'instances_list') return { schema: 1, instances: [row], library: 'C:/lib', routing: false, refused: null, migration: null };
+    return real(cmd, args);
+  };
+  try {
+    i18n.setLanguage('zh-CN');
+    setup({ rows: [row] });
+    const out = html();
+    assert.ok(out.includes(esc(t('instances.launch_chip_extra', { field: t('params.threads'), value: '4', model: t('instances.launch_chip_model_unset') }))), 'the row chip names the extra-argument override, its effective value and the unset model default');
+    const scope = String(store.instancesScopeToken());
+    await screen.actions['ins-launch']({ dataset: { alias: 'default', scope } });
+    const dlg = launchDlg.innerHTML;
+    assert.ok(dlg.includes(esc(t('instances.launch_extra_effective', { value: '4' }))), 'the dialog shows the value the extra argument will really use');
+    assert.ok(dlg.includes(esc(t('instances.launch_extra_override'))), 'and distinguishes the extra-argument override from the instance override');
+    assert.match(dlg, /data-il-field="threads"[^>]*value="6"/, 'the saved structured value stays visible and editable separately');
+    await screen.actions['il-use-default']({ dataset: { field: 'threads' } });
+    assert.deepEqual(calls.at(-1), { alias: 'default', changes: [{ field: 'threads', value: null }] });
+    assert.ok(launchDlg.innerHTML.includes(esc(t('instances.launch_reset_extra_still', { value: '4' }))), 'the reset notice says the extra argument still overrides the field');
   } finally {
     i18n.setLanguage('zh-CN');
     globalThis.window.__TAURI__.core.invoke = real;

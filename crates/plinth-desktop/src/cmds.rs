@@ -1375,6 +1375,31 @@ pub async fn update_download(app: AppHandle, m: M<'_>, req: UpdateDownloadReq) -
     }
 }
 
+#[derive(Deserialize)]
+pub struct RunLogsReq {
+    #[serde(default)]
+    lines: usize,
+    #[serde(default)]
+    run_dir: Option<String>,
+}
+
+/// The workbench's Full log in the demo backend: the mock keeps its own activity lines, no engine
+/// run folder is invented. The UI receives the same `{ run_dir, lines, tail }` shape as the real command.
+pub(crate) fn run_logs_json(logs: &std::collections::VecDeque<crate::mock::LogLine>, lines: usize) -> Value {
+    let lines = if lines == 0 { 80 } else { lines.min(10000) };
+    let all: Vec<String> = logs.iter().map(|l| format!("{} [{}] {}: {}", l.ts_ms, l.level, l.source, l.text)).collect();
+    let skip = all.len().saturating_sub(lines);
+    json!({ "run_dir": Value::Null, "lines": lines, "tail": all[skip..].join("
+") })
+}
+
+#[tauri::command]
+pub fn run_logs(m: M<'_>, req: RunLogsReq) -> Value {
+    let g = m.inner.lock().unwrap();
+    let _ = &req.run_dir;
+    run_logs_json(&g.logs, req.lines)
+}
+
 #[tauri::command]
 pub fn logs_tail(m: M<'_>, req: TailReq) -> Vec<crate::mock::LogLine> {
     let g = m.inner.lock().unwrap();
@@ -1442,8 +1467,22 @@ pub fn mtp_not_now(_m: M<'_>, _req: Value) -> R<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{automatic_mock, forget_mock_root, patched_settings, settings_view, SettingsReq};
+    use super::{automatic_mock, forget_mock_root, patched_settings, run_logs_json, settings_view, SettingsReq};
     use serde_json::json;
+
+    /// The mock's Full log command answers a real `{ run_dir, lines, tail }` object (no unknown
+    /// command error) with the demo's own activity lines, capped to the requested tail.
+    #[test]
+    fn the_demo_backend_full_log_command_answers_the_same_shape_as_the_real_one() {
+        let line = |n: usize| crate::mock::LogLine { ts_ms: n as u64, level: "info", source: "demo", text: format!("line {n}") };
+        let logs: std::collections::VecDeque<_> = (1..=5).map(line).collect();
+        let v = run_logs_json(&logs, 2);
+        assert_eq!(v["run_dir"], serde_json::Value::Null);
+        assert_eq!(v["lines"], 2);
+        let tail = v["tail"].as_str().unwrap();
+        assert_eq!(tail.lines().count(), 2, "{tail}");
+        assert!(tail.contains("line 4") && tail.contains("line 5") && !tail.contains("line 1"), "{tail}");
+    }
 
     /// Issue #292, demo backend: removing a listed folder drops it from the list, and the folder in use is refused with
     /// the same code the real backend sends; the active entry itself is never removed.

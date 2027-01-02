@@ -556,7 +556,7 @@ a.status-pill:active { transform: scale(var(--motion-press-scale)); }
 .ins-list .ins-title .t-item { display: flex; align-items: center; gap: var(--space-8); flex-wrap: wrap; }
 .ins-alias { font-weight: 600; color: var(--color-ink); overflow-wrap: anywhere; }
 .ins-what, .ins-serves, .ins-exit, .ins-migrated { overflow-wrap: anywhere; }
-.ins-act { justify-items: end; }
+.ins-act { display: grid; gap: var(--space-4); justify-items: end; }
 .ins-act .chips { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: var(--space-4); }
 .ins-list .ins-row .ins-nobuild, .ins-list .ins-row .ins-err { margin-top: var(--space-4); }
 .ins-err { padding: var(--space-8) var(--space-12); }
@@ -1151,3 +1151,50 @@ details[open] > summary:not(.think > summary, .chat-cloud > summary, .chat-cut >
 
 /* Inside a line of text the button keeps its 36px target without making that line taller than its neighbours. */
 :is(span, p, h2, h3, h4, label, .lbl, .k, .t-meta, .t-item, .t-card) > .info-btn { margin-block: calc(-1 * var(--space-8)); }
+
+/* ---- issue #849: instance launch provenance, pinned builds, full log + diagnostics in the run bar ---- */
+.ins-launch-row { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-4) var(--space-8); min-width: 0; }
+.ins-launch-row .chips { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-4); }
+.ins-launch-chip { max-width: 100%; height: auto; white-space: normal; overflow-wrap: anywhere; }
+.ins-pin { white-space: normal; height: auto; }
+.ins-log-actions { flex-wrap: wrap; justify-content: flex-end; }
+.ins-logs > header { flex-wrap: wrap; gap: var(--space-8); }
+#dlg-instance-launch { width: min(780px, calc(100vw - var(--space-34))); }
+.ins-launch-dialog .title-info h2 { margin: 0; }
+.ins-launch-dialog .ins-launch-table { display: grid; gap: var(--space-8); }
+.ins-launch-head, .ins-launch-line {
+  display: grid;
+  grid-template-columns: minmax(160px, 1.35fr) minmax(84px, .72fr) minmax(130px, 1fr) 180px;
+  gap: var(--space-8);
+  align-items: center;
+}
+.ins-launch-head { padding-inline: var(--space-8); }
+.ins-launch-line { padding: var(--space-4) var(--space-8); border-radius: var(--radius-day-box); }
+.ins-launch-line.is-override { background: var(--color-chip); }
+.ins-launch-name { display: flex; flex-wrap: wrap; align-items: center; gap: var(--space-4) var(--space-8); min-width: 0; }
+.ins-launch-name .t-item { overflow-wrap: anywhere; }
+.ins-launch-override { height: auto; white-space: normal; }
+.ins-launch-model, .ins-launch-value { min-width: 0; overflow-wrap: anywhere; }
+.ins-launch-use { min-width: 0; }
+.ins-launch-line .input { min-height: var(--layout-control-h-sm); padding-inline: var(--space-10); }
+.ins-launch-line-actions { display: flex; justify-content: flex-end; min-width: 0; }
+.ins-launch-line-actions .btn { white-space: normal; text-align: start; height: auto; min-height: var(--layout-control-h-sm); }
+.ins-launch-undo { align-items: center; flex-wrap: wrap; gap: var(--space-8); }
+.ins-launch-undo .btn { margin-inline-start: auto; }
+.ins-launch-stopped { align-items: center; }
+.slab-diag { display: flex; flex-wrap: wrap; gap: var(--space-8); justify-content: center; max-width: 100%; }
+.slab-diag .btn { min-height: var(--layout-control-h-sm); padding: 0 var(--space-14); font: var(--type-meta); font-weight: 600; }
+@media (max-width: 900px) {
+  .ins-launch-head { display: none; }
+  .ins-launch-line {
+    grid-template-columns: minmax(0, 1fr) auto;
+    padding: var(--space-8) var(--space-10);
+    border: var(--layout-hairline) solid var(--color-hairline);
+  }
+  .ins-launch-name { grid-column: 1 / -1; }
+  .ins-launch-model { grid-column: 1 / -1; }
+  .ins-launch-model::before { content: attr(data-col) " "; }
+  .ins-launch-use { grid-column: 1 / -1; }
+  .ins-launch-use::before { content: attr(data-col); display: block; margin-bottom: var(--space-2); font: var(--type-meta); color: var(--color-secondary); }
+  .ins-launch-line-actions { grid-column: 1 / -1; justify-content: flex-start; }
+}

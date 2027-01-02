@@ -5,7 +5,7 @@ use super::{hw, state::App};
 use plinth_core::msg::Code;
 use regex::Regex;
 use serde_json::{json, Value};
-use std::{io::{Read, Seek, SeekFrom, Write}, path::{Path, PathBuf}, sync::{Arc, OnceLock, RwLock}, time::SystemTime};
+use std::{io::{Read, Seek, SeekFrom, Write}, path::{Path, PathBuf}, sync::{Arc, Mutex, OnceLock, RwLock}, time::SystemTime};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -277,9 +277,31 @@ fn bundle_readme(engine_log: bool) -> String {
     )
 }
 
-/// Write the diagnostics zip into `<data dir>\diagnostics\`. Returns the path and the names of the files in it. The engine's raw
-/// log goes in only when `include_engine_log` is true (the user asked for it).
-pub async fn export(app: &Arc<App>, include_engine_log: bool) -> Result<Value, String> {
+/// The complete, already-redacted contents of one diagnostics bundle. Built once in memory so the
+/// preview shows exactly what a confirmed export writes, and so confirming never builds a different
+/// package from the one the person read.
+struct DiagnosticsBundle {
+    include_engine_log: bool,
+    files: Vec<(String, String)>,
+}
+
+/// Where diagnostics are written: `<data dir>/diagnostics`.
+fn out_dir(app: &App) -> PathBuf {
+    let dir = app.store.path().parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
+    dir.join("diagnostics")
+}
+
+/// The instance run a diagnostics export was opened from, when it is not the workbench's current
+/// run (for example an older failed instance's log card). Both are validated before use: the
+/// instance alias must be a legal alias and the run folder must lie inside the active library.
+#[derive(Debug, Clone, Default)]
+pub struct DiagSelection {
+    pub run_dir: Option<String>,
+    pub instance: Option<String>,
+}
+
+/// Collects every bundle file, clean: the same redaction rules for the preview and for the zip.
+async fn build_bundle(app: &Arc<App>, include_engine_log: bool, selection: Option<DiagSelection>) -> Result<DiagnosticsBundle, String> {
     if let Some(t) = super::feedback::token() {
         track_secret(&t);
     }
@@ -293,46 +315,214 @@ pub async fn export(app: &Arc<App>, include_engine_log: bool) -> Result<Value, S
     if let Some(t) = super::hub::local_token() {
         track_secret(t.expose());
     }
+    let selection = selection.unwrap_or_default();
     let summary = hardware_summary(app).await;
     let hw_json = redact_json(&hw::profile_json(&*app.hardware().await));
-    let dir = app.store.path().parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
-    let out_dir = dir.join("diagnostics");
-    std::fs::create_dir_all(&out_dir).map_err(|e| super::errors::err(Code::DiagCreateFolderFailed, &[("path", json!(redact(&out_dir.display().to_string()))), ("detail", json!(e.to_string()))]))?;
-    let path = out_dir.join(format!("plinth-diagnostics-{}.zip", plinth_engines::library::utc_compact(SystemTime::now())));
     let settings = settings_for_bundle(read_json(app.store.path()), &app.settings());
     let ui = redact_json(&app.ui.lock().unwrap().clone());
     let app_log = redact(&log_lines(app, 800).join("\n"));
-    let run_dir = app.run_dir.lock().unwrap().clone();
+    let root = app.library_root().await;
+    let root_c = root.canonicalize().unwrap_or_else(|_| root.clone());
+    let selected_alias = selection
+        .instance
+        .as_deref()
+        .map(str::trim)
+        .filter(|a| plinth_engines::instances::validate_alias(a).is_ok())
+        .map(str::to_string);
+    let selected_run = selection
+        .run_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.canonicalize().unwrap_or_else(|_| p.clone()).starts_with(&root_c));
+    // A selection means this bundle is about that instance/run: when it has no run folder, never
+    // silently borrow the workbench's or another instance's current run.
+    let explicit_selection = selected_alias.is_some() || selection.run_dir.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let run_dir = if explicit_selection {
+        selected_run.clone()
+    } else {
+        app.run_dir.lock().unwrap().clone()
+    };
     let access = run_dir.as_ref().map(|d| access_summary(&d.join("access.jsonl"), 100)).unwrap_or_default();
     let engine_log = if include_engine_log { run_dir.as_ref().map(|d| redacted_tail(&d.join("stderr.log"), 300)) } else { None };
-    let launch = app.launch_spec.lock().unwrap().clone().map(|s| redact(&s)).unwrap_or_default();
-    let inst = redact_json(&serde_json::to_value(app.instance.lock().unwrap().clone()).unwrap_or(Value::Null));
+    let selected_launch = selected_run.as_ref().map(|d| {
+        let bat = std::fs::read_to_string(d.join("launch.bat")).ok();
+        let json = std::fs::read_to_string(d.join("launch.json")).ok();
+        redact(bat.or(json).as_deref().unwrap_or(""))
+    });
+    let launch = match selected_launch {
+        Some(text) => text,
+        None if explicit_selection => String::new(),
+        None => app.launch_spec.lock().unwrap().clone().map(|s| redact(&s)).unwrap_or_default(),
+    };
+    let inst = if let Some(alias) = &selected_alias {
+        let p = root.join("instances").join(format!("{alias}.json"));
+        redact_json(
+            &std::fs::read_to_string(&p)
+                .ok()
+                .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+                .unwrap_or(Value::Null),
+        )
+    } else {
+        redact_json(&serde_json::to_value(app.instance.lock().unwrap().clone()).unwrap_or(Value::Null))
+    };
+    let selected_note = match (&selected_alias, &selected_run) {
+        (Some(a), Some(r)) => format!("\nSelected instance: {a}\nSelected run: {}\n", redact(&r.display().to_string())),
+        (Some(a), None) => format!("\nSelected instance: {a}\n"),
+        (None, Some(r)) => format!("\nSelected run: {}\n", redact(&r.display().to_string())),
+        _ => String::new(),
+    };
     let readme = bundle_readme(include_engine_log);
+    let mut files: Vec<(String, String)> = vec![
+        ("README.txt".into(), readme),
+        ("summary.txt".into(), format!("{summary}\nInstance state: {}\n{selected_note}", inst)),
+        ("settings.json".into(), serde_json::to_string_pretty(&settings).unwrap_or_default()),
+        ("desktop-ui.json".into(), serde_json::to_string_pretty(&ui).unwrap_or_default()),
+        ("hardware.json".into(), serde_json::to_string_pretty(&hw_json).unwrap_or_default()),
+        ("app.log".into(), app_log),
+    ];
+    if let Some(log) = engine_log {
+        files.push(("engine-stderr.log".into(), log));
+    }
+    files.push(("gateway-access.jsonl".into(), access));
+    files.push(("launch.txt".into(), launch));
+    Ok(DiagnosticsBundle { include_engine_log, files })
+}
+
+/// Writes a built bundle into `<data dir>/diagnostics/` and returns the saved path and its files.
+fn write_bundle(app: &Arc<App>, bundle: &DiagnosticsBundle) -> Result<Value, String> {
+    let out_dir = out_dir(app);
+    std::fs::create_dir_all(&out_dir).map_err(|e| super::errors::err(Code::DiagCreateFolderFailed, &[("path", json!(redact(&out_dir.display().to_string()))), ("detail", json!(e.to_string()))]))?;
+    let path = out_dir.join(format!("plinth-diagnostics-{}.zip", plinth_engines::library::utc_compact(SystemTime::now())));
     let res = (|| -> Result<Vec<String>, String> {
         let f = std::fs::File::create(&path).map_err(|e| super::errors::err(Code::DiagCreateFailed, &[("detail", json!(e.to_string()))]))?;
         let mut zip = zip::ZipWriter::new(f);
         let mut names = vec![];
-        add(&mut zip, "README.txt", &readme, &mut names)?;
-        add(&mut zip, "summary.txt", &format!("{summary}\nInstance state: {}\n", inst), &mut names)?;
-        add(&mut zip, "settings.json", &serde_json::to_string_pretty(&settings).unwrap_or_default(), &mut names)?;
-        add(&mut zip, "desktop-ui.json", &serde_json::to_string_pretty(&ui).unwrap_or_default(), &mut names)?;
-        add(&mut zip, "hardware.json", &serde_json::to_string_pretty(&hw_json).unwrap_or_default(), &mut names)?;
-        add(&mut zip, "app.log", &app_log, &mut names)?;
-        if let Some(log) = &engine_log {
-            add(&mut zip, "engine-stderr.log", log, &mut names)?;
+        for (name, body) in &bundle.files {
+            add(&mut zip, name, body, &mut names)?;
         }
-        add(&mut zip, "gateway-access.jsonl", &access, &mut names)?;
-        add(&mut zip, "launch.txt", &launch, &mut names)?;
         zip.finish().map_err(|e| e.to_string())?;
         Ok(names)
     })();
     match res {
-        Ok(names) => Ok(json!({ "path": path.to_string_lossy(), "dir": out_dir.to_string_lossy(), "files": names, "engine_log": include_engine_log, "bytes": std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0) })),
+        Ok(names) => Ok(json!({
+            "path": path.to_string_lossy(),
+            "dir": out_dir.to_string_lossy(),
+            "files": names,
+            "engine_log": bundle.include_engine_log,
+            "bytes": std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0),
+        })),
         Err(e) => {
             let _ = std::fs::remove_file(&path);
             Err(e)
         }
     }
+}
+
+fn last_lines(text: &str, n: usize) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    lines[lines.len().saturating_sub(n)..].join("\n")
+}
+
+fn preview_json(app: &Arc<App>, bundle: &DiagnosticsBundle, id: &str) -> Value {
+    let files: Vec<&str> = bundle.files.iter().map(|(name, _)| name.as_str()).collect();
+    let bytes: usize = bundle.files.iter().map(|(_, body)| body.len()).sum();
+    let app_log_preview = last_lines(
+        &bundle
+            .files
+            .iter()
+            .find(|(name, _)| name == "app.log")
+            .map(|(_, body)| body.as_str())
+            .unwrap_or(""),
+        20,
+    );
+    let engine_log_preview = bundle
+        .files
+        .iter()
+        .find(|(name, _)| name == "engine-stderr.log")
+        .map(|(_, body)| last_lines(body, 20));
+    let settings_preview = bundle
+        .files
+        .iter()
+        .find(|(name, _)| name == "settings.json")
+        .map(|(_, body)| body.clone())
+        .unwrap_or_default();
+    json!({
+        "preview": true,
+        "written": false,
+        "preview_id": id,
+        "engine_log": bundle.include_engine_log,
+        "folder": out_dir(app).to_string_lossy(),
+        "files": files,
+        "bytes": bytes,
+        "app_log_preview": app_log_preview,
+        "engine_log_preview": engine_log_preview,
+        "settings_preview": settings_preview,
+    })
+}
+
+/// The last preview the person was shown (id + built bundle). A confirmed export writes only this
+/// bundle and only once; a mismatched or reused id writes nothing and returns a fresh preview.
+static PREVIEW: Mutex<Option<(String, DiagnosticsBundle)>> = Mutex::new(None);
+
+/// Build the bundle and show it locally without writing anything. The person confirms before the
+/// zip exists; every file in the preview is already redacted exactly as the saved one will be.
+pub async fn preview(app: &Arc<App>, include_engine_log: bool) -> Result<Value, String> {
+    preview_with(app, include_engine_log, None).await
+}
+
+/// [`preview`] with the instance/run selected on screen (see [`DiagSelection`]).
+pub async fn preview_with(app: &Arc<App>, include_engine_log: bool, selection: Option<DiagSelection>) -> Result<Value, String> {
+    let bundle = build_bundle(app, include_engine_log, selection).await?;
+    let id = app.next_id("diag");
+    let out = preview_json(app, &bundle, &id);
+    *PREVIEW.lock().unwrap_or_else(|p| p.into_inner()) = Some((id, bundle));
+    Ok(out)
+}
+
+/// Write the exact bundle the person was shown, identified by `preview_id`. Without a matching
+/// preview nothing is written: a fresh preview comes back instead (`written: false`).
+pub async fn export_previewed(app: &Arc<App>, preview_id: Option<&str>, include_engine_log: bool) -> Result<Value, String> {
+    export_previewed_with(app, preview_id, include_engine_log, None).await
+}
+
+/// [`export_previewed`] with the same selection the preview came from; only the exact shown bundle
+/// is written. A missing or stale preview returns a fresh preview with that selection instead.
+pub async fn export_previewed_with(app: &Arc<App>, preview_id: Option<&str>, include_engine_log: bool, selection: Option<DiagSelection>) -> Result<Value, String> {
+    let taken = {
+        let mut g = PREVIEW.lock().unwrap_or_else(|p| p.into_inner());
+        match (preview_id, g.as_ref()) {
+            (Some(id), Some((sid, bundle))) if id == sid && bundle.include_engine_log == include_engine_log => g.take().map(|(_, b)| b),
+            _ => None,
+        }
+    };
+    let Some(bundle) = taken else {
+        let bundle = build_bundle(app, include_engine_log, selection).await?;
+        let id = app.next_id("diag");
+        let out = preview_json(app, &bundle, &id);
+        *PREVIEW.lock().unwrap_or_else(|p| p.into_inner()) = Some((id, bundle));
+        return Ok(out);
+    };
+    let mut v = write_bundle(app, &bundle)?;
+    v["written"] = json!(true);
+    v["preview"] = json!(false);
+    Ok(v)
+}
+
+/// Write the diagnostics zip into `<data dir>\diagnostics\`. Returns the path and the names of the files in it. The engine's raw
+/// log goes in only when `include_engine_log` is true (the user asked for it).
+pub async fn export(app: &Arc<App>, include_engine_log: bool) -> Result<Value, String> {
+    export_with(app, include_engine_log, None).await
+}
+
+/// [`export`] with an explicit instance/run selection.
+pub async fn export_with(app: &Arc<App>, include_engine_log: bool, selection: Option<DiagSelection>) -> Result<Value, String> {
+    let bundle = build_bundle(app, include_engine_log, selection).await?;
+    let mut v = write_bundle(app, &bundle)?;
+    v["written"] = json!(true);
+    v["preview"] = json!(false);
+    Ok(v)
 }
 #[cfg(test)]
 mod tests {
@@ -546,6 +736,124 @@ mod tests {
             notes: Vec::new(),
             probe_ms: 0,
         }
+    }
+
+    /// The preview is local and redacted: it writes nothing and shows the cleaned text; only the
+    /// exact preview the person confirmed writes the zip, once, through the same built bundle.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn diagnostics_preview_is_local_and_confirmed_export_writes_only_the_shown_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = Arc::new(App::for_test(dir.path()));
+        let token = "SYNTH-PREVIEW-TOKEN-0123456789abcdef";
+        track_secret(token);
+        app.logs.lock().unwrap().push_back(super::super::state::LogLine {
+            ts_ms: 1, level: "error", source: "test",
+            text: format!(r"calling with {token} from C:\Users\Alice\secret\file.gguf failed"),
+        });
+        let p = preview(&app, false).await.unwrap();
+        assert_eq!(p["written"], json!(false));
+        assert_eq!(p["preview"], json!(true));
+        assert!(p["preview_id"].is_string(), "{p}");
+        assert!(p["files"].as_array().unwrap().iter().any(|f| f == "app.log"), "{p}");
+        let shown = p["app_log_preview"].as_str().unwrap();
+        assert!(!shown.contains(token), "the preview never shows a tracked token: {shown}");
+        assert!(!shown.contains("Alice"), "the preview never shows the user name: {shown}");
+        assert!(shown.contains("<secret>") && shown.contains("<user>"), "{shown}");
+        assert!(!dir.path().join("diagnostics").exists(), "a preview writes no folder or file");
+
+        // A wrong preview id writes nothing either.
+        let wrong = export_previewed(&app, Some("not-a-preview"), false).await.unwrap();
+        assert_eq!(wrong["written"], json!(false));
+        assert!(wrong["preview_id"].is_string());
+        assert!(!dir.path().join("diagnostics").exists(), "a mismatched preview id writes nothing");
+
+        // The confirmed preview writes exactly the bundle that was previewed, once.
+        let fresh = preview(&app, false).await.unwrap();
+        let out = export_previewed(&app, fresh["preview_id"].as_str(), false).await.unwrap();
+        assert_eq!(out["written"], json!(true));
+        let path = PathBuf::from(out["path"].as_str().unwrap());
+        assert!(path.is_file(), "{out}");
+        let reused = export_previewed(&app, fresh["preview_id"].as_str(), false).await.unwrap();
+        assert_eq!(reused["written"], json!(false), "one preview exports once");
+    }
+
+    /// An export opened from an older instance's log card selects that instance's record and run
+    /// folder, not the workbench's current run: summary, launch line and engine log all name it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn diagnostics_selection_exports_the_viewed_instance_and_run() {
+        use std::io::Read as _;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("lib");
+        std::fs::create_dir_all(root.join("instances")).unwrap();
+        std::fs::create_dir_all(root.join("runs/alpha")).unwrap();
+        std::fs::write(root.join("instances/alpha.json"), json!({
+            "schema": 1, "alias": "alpha",
+            "engine": { "id": "llama_cpp", "version": "v0.7.1", "backend": "cuda13", "build_dir": "engines/llama_cpp/v0.7.1-cuda13" },
+            "last_exit": { "at": "2027-01-01T00:00:00.000Z", "state": "failed", "line": "ALPHA-CONTROL-FAILED" }
+        }).to_string()).unwrap();
+        let run = root.join("runs/alpha");
+        std::fs::write(run.join("stderr.log"), "alpha engine line ALPHA-RUN-CONTROL\n").unwrap();
+        std::fs::write(run.join("launch.bat"), "echo ALPHA-LAUNCH-CONTROL\n").unwrap();
+        std::fs::write(dir.path().join("settings.json"), json!({ "active_library": root.to_string_lossy() }).to_string()).unwrap();
+        let app = Arc::new(App::for_test(dir.path()));
+        app.settings.lock().unwrap().active_library = Some(root.clone());
+        app.instance.lock().unwrap().name = "OTHER-CURRENT-RUN".into();
+        let sel = DiagSelection { run_dir: Some(run.to_string_lossy().into_owned()), instance: Some("alpha".into()) };
+        let p = preview_with(&app, true, Some(sel.clone())).await.unwrap();
+        assert_eq!(p["written"], json!(false));
+        assert_eq!(p["engine_log"], json!(true));
+        let out = export_previewed_with(&app, p["preview_id"].as_str(), true, Some(sel)).await.unwrap();
+        assert_eq!(out["written"], json!(true));
+        let path = PathBuf::from(out["path"].as_str().unwrap());
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(std::fs::read(&path).unwrap())).unwrap();
+        let mut summary = String::new();
+        let mut launch = String::new();
+        let mut engine = String::new();
+        for i in 0..zip.len() {
+            let mut entry = zip.by_index(i).unwrap();
+            let mut text = String::new();
+            entry.read_to_string(&mut text).unwrap();
+            match entry.name().unwrap().as_ref() {
+                "summary.txt" => summary = text,
+                "launch.txt" => launch = text,
+                "engine-stderr.log" => engine = text,
+                _ => {}
+            }
+        }
+        assert!(summary.contains("ALPHA-CONTROL-FAILED"), "summary carries the selected instance: {summary}");
+        assert!(summary.contains("Selected instance: alpha") && summary.contains("Selected run:"), "{summary}");
+        assert!(launch.contains("ALPHA-LAUNCH-CONTROL"), "launch.txt is the selected run's: {launch}");
+        assert!(engine.contains("ALPHA-RUN-CONTROL"), "engine log is the selected run's: {engine}");
+
+        // A selected instance with no run folder must not borrow the workbench's current run.
+        let other_run = root.join("runs/other");
+        std::fs::create_dir_all(&other_run).unwrap();
+        std::fs::write(other_run.join("stderr.log"), "OTHER-RUN-CONTROL
+").unwrap();
+        std::fs::write(other_run.join("launch.bat"), "echo OTHER-LAUNCH-CONTROL
+").unwrap();
+        *app.run_dir.lock().unwrap() = Some(other_run);
+        *app.launch_spec.lock().unwrap() = Some("--tag OTHER-SPEC-CONTROL".into());
+        let no_run = DiagSelection { run_dir: None, instance: Some("alpha".into()) };
+        let p2 = preview_with(&app, true, Some(no_run.clone())).await.unwrap();
+        let out2 = export_previewed_with(&app, p2["preview_id"].as_str(), true, Some(no_run)).await.unwrap();
+        let mut zip2 = zip::ZipArchive::new(std::io::Cursor::new(std::fs::read(out2["path"].as_str().unwrap()).unwrap())).unwrap();
+        let mut summary2 = String::new();
+        let mut launch2 = String::new();
+        for i in 0..zip2.len() {
+            let mut entry = zip2.by_index(i).unwrap();
+            let name = entry.name().unwrap().to_string();
+            let mut text = String::new();
+            entry.read_to_string(&mut text).unwrap();
+            assert_ne!(name, "engine-stderr.log", "no other run's engine log is included");
+            match name.as_str() {
+                "summary.txt" => summary2 = text,
+                "launch.txt" => launch2 = text,
+                _ => {}
+            }
+        }
+        assert!(summary2.contains("Selected instance: alpha") && summary2.contains("ALPHA-CONTROL-FAILED"), "{summary2}");
+        assert!(!summary2.contains("OTHER-RUN-CONTROL") && !launch2.contains("OTHER-"), "no other run's data: {summary2} / {launch2}");
     }
 
     /// Runs the real `export`, opens the zip again and checks every entry: the desktop log queue really reaches

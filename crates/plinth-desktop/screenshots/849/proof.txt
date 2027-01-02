@@ -1,0 +1,41 @@
+PASS  isolated profile has update_mode remind and no staged update
+PASS  the running app reports no pending update  -- {"current":"0.1.11","endpoint":"https://github.com/Scorp1o117/plinth/releases/latest/download/latest.json","key_configured":true,"manifest_keys":1,"manifest_signed":true,"mode":"remind","pending":null,"source_configured":true,"sources":[{"label":"github","manifest":"https://github.com/Scorp1o117/plinth/releases/latest/download/latest.json","package_base":null},{"label":"pages","manifest":"https://plinth.sc117.org/updates/latest.json","package_base":null}],"state":"idle"}
+PASS  the old default instance shows a short pinned-build chip with v0.7.1  -- default 已停止 固定 v0.7.1 PolyStrata v0.7.1 · cuda13 · demo.gguf 还没有加载，点“启动”即可使用 上下文长度 205824 · 模型默认 32768 CPU 线程 6 · 模型默认未设置 详情 启动 停止 重启 日志 启动设置 切换到 v0.12.0
+PASS  it offers an explicit action to switch to the current v0.12.0 build
+PASS  the launch override chip names the effective context and the model default  -- default 已停止 固定 v0.7.1 PolyStrata v0.7.1 · cuda13 · demo.gguf 还没有加载，点“启动”即可使用 上下文长度 205824 · 模型默认 32768 CPU 线程 6 · 模型默认未设置 详情 启动 停止 重启 日志 启动设置 切换到 v0.12.0
+PASS  saved-model row actions share one aligned action area, right edges flush  -- {"inGrow":false,"groups":[{"actions":["ins-start","ins-stop","ins-restart","ins-logs"],"firstLeft":857,"lastRight":1209},{"actions":["ins-launch","ins-use-build"],"firstLeft":945.265625,"lastRight":1209}]}
+PASS  the follow_active row says it follows the active build and has Start enabled  -- follower 已停止 PolyStrata · 跟随活动构建 · demo.gguf 还没有加载，点“启动”即可使用 详情 启动 停止 重启 日志 启动设置
+PASS  launch settings dialog shows model default and effective value labels  -- {"model":"32768","value":"205824","chip":true}
+PASS  the overridden field carries the override chip and Use model default action
+PASS  launch dialog has no repeated eyebrow and exactly one Close button  -- {"eyebrows":0,"closers":1,"visibleClosers":1,"infoBtn":true,"rows":[{"key":"preset","saved":"false","reset":false},{"key":"context","saved":"true","reset":true},{"key":"devices","saved":"false","reset":false},{"key":"gpu_layers","saved":"false","reset":false},{"key":"n_cpu_moe","saved":"false","reset":false},{"key":"cache_type","saved":"false","reset":false},{"key":"flash_attn","saved":"false","reset":false},{"key":"batch_size","saved":"false","reset":false},{"key":"threads","saved":"true","reset":true},{"key":"embedding","saved":"false","reset":false},{"key":"mtp","saved":"false","reset":false},{"key":"extra_args","saved":"false","reset":false}]}
+PASS  Use model default appears only on rows saved as overrides  -- [{"key":"preset","saved":"false","reset":false},{"key":"context","saved":"true","reset":true},{"key":"devices","saved":"false","reset":false},{"key":"gpu_layers","saved":"false","reset":false},{"key":"n_cpu_moe","saved":"false","reset":false},{"key":"cache_type","saved":"false","reset":false},{"key":"flash_attn","saved":"false","reset":false},{"key":"batch_size","saved":"false","reset":false},{"key":"threads","saved":"true","reset":true},{"key":"embedding","saved":"false","reset":false},{"key":"mtp","saved":"false","reset":false},{"key":"extra_args","saved":"false","reset":false}]
+PASS  the two explanatory lines are not inline in the dialog  -- 启动设置 · default 模型默认值 实际使用 启动预设 平衡 平衡 长上下文 省显存 上下文长度 实例覆盖 32768 使用模型默认值 显卡 自动 GPU 上的层数 未设置 专家权重放在内存 未设置 对话缓存精度 未设置 Flash Attention 未设置 自动 开 关 一次处理的 token 数 未设置 CPU 线程 实例覆盖 未设置 使用模型默认值 嵌入模式 关 开 关 MTP 关 开 关 额外引擎参数 无 关闭 全部使用模型默认值 保存修改
+PASS  info popover holds the explanatory lines and model default source  -- 启动设置 实例值会覆盖模型页；只写入你修改的字段 模型默认值来源：已保存的方案 · Long chat
+PASS  Esc closes the info popover without closing the launch dialog
+PASS  Use model default on context changes only that field (32768), keeping threads 6 explicit  -- {"preset":"balanced","context":32768,"devices":"auto","threads":6,"embedding":false}
+PASS  the dialog says what changed and offers Undo
+PASS  Undo restores the explicit context 205824 and leaves threads 6  -- {"preset":"balanced","context":205824,"devices":"auto","threads":6,"embedding":false}
+PASS  Use model defaults resets context to the model default and threads to unset (the model has none)  -- {"preset":"balanced","context":32768,"devices":"auto","embedding":false}
+PASS  Undo after Use model defaults restores every previous explicit value  -- {"preset":"balanced","context":205824,"devices":"auto","threads":6,"embedding":false}
+PASS  at 720x400 all row action buttons share the same left edge  -- {"inGrow":false,"groups":[{"actions":["ins-start","ins-stop","ins-restart","ins-logs"],"firstLeft":203,"lastRight":555},{"actions":["ins-launch","ins-use-build"],"firstLeft":203,"lastRight":466.734375}]}
+PASS  the instances page has no horizontal overflow at 720x400  -- {"sw":720,"cw":720}
+PASS  the launch dialog fits 720x400 with its close button on screen  -- {"sw":672,"cw":672,"top":17,"bottom":383,"vh":400}
+PASS  switching pins the record to v0.12.0 with fixed semantics (no follow_active)  -- {"id":"polystrata","version":"v0.12.0","backend":"cuda13","build_dir":"engines/polystrata/v0.12.0-cuda13"}
+PASS  the pinned-build chip and switch action are gone once it is on the active build
+PASS  the running instance reports b100 and the page/list agree on the same build version  -- {"page":"b100","row":"b100","state":"running"}
+PASS  the real launched process command line comes from the b100 build folder  -- @echo off
+rem Plinth launch: llama_cpp on port 5202
+cd /d F:\Workspace\plinth\tmp\proof-849\lib
+"\\?\F:\Workspace\plinth\tmp\proof-849\lib\engines\llama_cpp\
+PASS  the workspace run bar shows Full log and Export diagnostics while running
+PASS  the workspace run bar has no horizontal overflow at 720x400  -- {"sw":720,"cw":720}
+PASS  Full log opens a visible dialog with the run folder and the fake engine log  -- 完整日志 · runner F:/Workspace/plinth/tmp/proof-849/lib/runs/20270102-053854-llama_cpp-runner [stderr.log] fake llama-server 100 listening on 5202 (model: true) published: health /health answered, port 5202 ownership proven, warmup not declared — instance "runner" is running 在文件夹里显示 关闭 导出诊断包
+PASS  no diagnostics folder exists before export
+PASS  export opens a local preview that says nothing is saved yet and keys/tokens/paths are redacted  -- 诊断包预览 包含文件 README.txt · summary.txt · settings.json · desktop-ui.json · hardware.json · app.log · gateway-access.jsonl · launch.txt 引擎原始日志 未包含 保存位置 F:/Workspace/plinth/tmp/proof-849/profile\diagnostics 还没有写入文件；密钥、令牌和用户路径已剔除 应用日志预览（已脱敏） 取消 保存诊断包
+PASS  the preview lists the bundle files and the engine-log option
+PASS  nothing is written while the preview is open
+PASS  Cancel writes no diagnostics folder
+PASS  Confirm saves the diagnostics bundle and shows its path  -- plinth-diagnostics-20270102-053904.zip
+PASS  a failed instance log card shows Full log and Export diagnostics entries  -- failing 的日志 完整日志 导出诊断包 关闭 最近一次运行的日志，不上传 运行目录 F:/Workspace/plinth/tmp/proof-849/lib/runs/20270102-053905-llama_cpp-failing 在文件夹里显示 [stderr.log] boom: the backend could not be initialised (simulated) crashed (exit code 3): boom: the backend could not be initialised (simulated) 
+PASS  diagnostics exported from the failed instance log card names that instance and its run  -- true true
+PASS  no page errors

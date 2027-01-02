@@ -195,6 +195,7 @@ pub fn run() {
             cmds::model_settings_set,
             cmds::hub_call,
             cmds::logs_tail,
+            cmds::run_logs,
             cmds::chat_capabilities,
             mock_asr::asr_dictation_start,
             mock_asr::asr_dictation_audio,

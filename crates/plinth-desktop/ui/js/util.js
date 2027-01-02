@@ -331,7 +331,8 @@ export function infoDialog({ title, body, buttons = [] }) {
   const dlg = $('#dlg-info');
   $('#di-t').textContent = title;
   $('#di-body').innerHTML = body;
-  $('#di-foot').innerHTML = `<button class="btn btn-ghost" data-action="dlg-close" data-dlg="dlg-info">${t('common.close')}</button>${buttons.map((b) => `<button class="btn ${b.primary ? 'btn-primary' : 'btn-outline'}" data-action="${esc(b.action)}">${esc(b.label)}</button>`).join('')}`;
+  const dataAttrs = (b) => Object.entries(b.data || {}).map(([k, v]) => ` data-${esc(k)}="${esc(v)}"`).join('');
+  $('#di-foot').innerHTML = `<button class="btn btn-ghost" data-action="dlg-close" data-dlg="dlg-info">${t('common.close')}</button>${buttons.map((b) => `<button class="btn ${b.primary ? 'btn-primary' : 'btn-outline'}" data-action="${esc(b.action)}"${dataAttrs(b)}>${esc(b.label)}</button>`).join('')}`;
   openDlg(dlg);
 }
 

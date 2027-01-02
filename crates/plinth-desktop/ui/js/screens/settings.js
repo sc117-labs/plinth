@@ -846,6 +846,17 @@ function cacheCard() {
   </section>`;
 }
 
+/** The local preview of one diagnostics bundle: files, engine-log choice, and redacted excerpts. */
+function diagPreviewHtml(p) {
+  const details = (title, text) => (text ? `<details><summary>${esc(title)}</summary><pre class="code">${esc(text)}</pre></details>` : '');
+  return `<div class="diag-preview">
+    <dl class="kv"><dt>${t('settings.diagnostics_preview_files')}</dt><dd class="mono">${esc((p.files || []).join(' · '))}</dd><dt>${t('settings.diagnostics_preview_engine')}</dt><dd>${esc(t(p.engine_log ? 'settings.diagnostics_preview_included' : 'settings.diagnostics_preview_excluded'))}</dd><dt>${t('settings.diagnostics_preview_folder')}</dt><dd class="mono">${esc(p.folder || '')}</dd></dl>
+    <p class="t-meta">${ico('lock', true)}${esc(t('settings.diagnostics_preview_note'))}</p>
+    ${details(t('settings.diagnostics_preview_app_log'), p.app_log_preview)}
+    ${details(t('settings.diagnostics_preview_engine_log'), p.engine_log_preview)}
+  </div>`;
+}
+
 function diagCard() {
   const d = T.diag;
   return `<section class="card" aria-labelledby="h-diag">
@@ -1702,11 +1713,33 @@ export const actions = {
     T.cleaning = false; render();
   },
   async 'diag-export'(b) {
-    T.busyDiag = true; render();
-    try { T.diag = await api.diagnostics(!!T.diagEngine); S.diag = T.diag; toast(t('settings.diagnostics_bundle_saved'), 'save'); } catch (e) { toast(e.message, 'error'); }
-    T.busyDiag = false; notify('diag'); render();
+    if (T.busyDiag) return;
+    T.busyDiag = true;
+    // A log card or failed run passes its own instance/run; Settings and the workbench use the current run.
+    const sel = b?.dataset || {};
+    const opts = { ...(sel.runDir ? { run_dir: sel.runDir } : {}), ...(sel.instanceAlias ? { instance: sel.instanceAlias } : {}) };
+    try {
+      // Local preview first: the person sees the redacted files and log excerpts before anything is written.
+      const p = await api.diagnosticsPreview(!!T.diagEngine, opts);
+      const ok = await confirmDialog({ title: t('settings.diagnostics_preview_title'), body: diagPreviewHtml(p), ok: t('settings.diagnostics_confirm_export') });
+      if (!ok) return;
+      T.diag = await api.diagnosticsConfirm(!!T.diagEngine, p.preview_id, opts);
+      if (T.diag?.written !== true) { toast(t('settings.diagnostics_not_confirmed'), 'warning'); return; }
+      S.diag = T.diag;
+      toast(t('settings.diagnostics_bundle_saved'), 'save');
+      notify('diag');
+      infoDialog({
+        title: t('settings.diagnostics_saved_title'),
+        body: `<p class="mono">${esc(T.diag.path)}</p><p class="t-meta">${t('settings.it_contains')}${(T.diag.files || []).map(esc).join(t('common.text_2'))}</p>`,
+        buttons: [{ label: t('common.show_in_folder'), action: 'diag-reveal', primary: true }],
+      });
+    } catch (e) { toast(e.message, 'error'); }
+    finally {
+      T.busyDiag = false;
+      if ($('[data-view=settings]') && !$('[data-view=settings]').hidden) render();
+    }
   },
-  async 'diag-reveal'() { try { await api.reveal(T.diag.path); } catch (e) { toast(e.message, 'error'); } },
+  async 'diag-reveal'() { const d = T.diag || S.diag; if (!d?.path) return; try { await api.reveal(d.path); } catch (e) { toast(e.message, 'error'); } },
   async 'legacy-import'(b) {
     const paths = (S.legacy?.folders || []).filter((f) => !f.imported).map((f) => f.path);
     if (!paths.length) return;
