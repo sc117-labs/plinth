@@ -4041,6 +4041,96 @@ mod tests {
         }
     }
 
+    /// Issue #876 / PR #878 review: a layout folder that becomes a link while a forced copy is already running must
+    /// be refused by the late checks, with staging cleaned up and both roots untouched. The entry check cannot catch
+    /// these because the plan was made and the copy started while every layout folder was still a plain folder.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_layout_link_created_during_a_forced_copy_is_refused_and_staging_is_cleaned() {
+        for timing in ["after_reconcile", "before_publish"] {
+            for location in ["inside", "outside"] {
+                for target_exists in [false, true] {
+                    let d = tempfile::tempdir().unwrap();
+                    let src = library(d.path());
+                    let target = d.path().join("Plinth2");
+                    let target_handle = if target_exists {
+                        fs::create_dir_all(&target).unwrap();
+                        Some(same_file::Handle::from_path(&target).unwrap())
+                    } else {
+                        None
+                    };
+                    let plan = plan_move_with(&src, &target, MoveOptions { force_copy: true, available_bytes: None }).unwrap();
+                    assert!(!plan.same_volume, "the forced-copy path must be used for {timing}");
+                    let data_dir = if location == "inside" { src.join("engines-real") } else { d.path().join("outside-engines") };
+                    let link = src.join("engines");
+                    #[cfg(unix)]
+                    let link_target = if location == "inside" { PathBuf::from("engines-real") } else { data_dir.clone() };
+                    #[cfg(windows)]
+                    let link_target = data_dir.clone();
+                    let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let fired2 = fired.clone();
+                    let hook_link_target = link_target.clone();
+                    let (src2, data2, link2) = (src.clone(), data_dir.clone(), link.clone());
+                    let mut once = false;
+                    let hook = move || {
+                        if once {
+                            return;
+                        }
+                        once = true;
+                        fs::rename(src2.join("engines"), &data2).unwrap();
+                        make_dir_link(&link2, &hook_link_target);
+                        fired2.store(true, std::sync::atomic::Ordering::SeqCst);
+                    };
+                    let _guard = if timing == "after_reconcile" {
+                        ThreadHookGuard::after_reconcile(hook)
+                    } else {
+                        ThreadHookGuard::before_publish(hook)
+                    };
+                    let sink = CollectMoveSink::default();
+                    let err = move_library(&plan, &sink, &CancelToken::default()).unwrap_err();
+                    let context = format!("{timing} {location} target_exists={target_exists}");
+                    assert_layout_link_refusal(&err, &link, &context);
+                    assert!(fired.load(std::sync::atomic::Ordering::SeqCst), "the {timing} hook fired: {context}");
+                    let events = sink.events();
+                    assert!(
+                        events.iter().all(|p| p.state != MoveState::Done),
+                        "a refused move never reports Done: {context}: {events:?}"
+                    );
+                    let last = events.last().unwrap_or_else(|| panic!("a failed event is emitted: {context}"));
+                    assert_eq!(last.state, MoveState::Failed, "{context}");
+                    let coded = last.message.as_ref().unwrap_or_else(|| panic!("a failure code is attached: {context}"));
+                    assert_eq!(coded.code.as_str(), "lib_move_layout_link", "{context}: {last:?}");
+                    let want_path = link.to_string_lossy();
+                    assert_eq!(coded.params.get("path").and_then(|v| v.as_str()), Some(want_path.as_ref()), "{context}: {last:?}");
+                    assert!(leftover_staging(&target).is_none(), "staging is removed after the late refusal: {context}");
+                    assert!(!super::staging_dir(&target).exists(), "no staging directory remains: {context}");
+                    assert!(displaced_target_entries(d.path()).is_empty(), "no target backup remains: {context}");
+
+                    // Source data is preserved: the moved layout entry is a link, its referent still holds the bytes,
+                    // and the other managed trees and root notes are untouched.
+                    assert!(crate::path_safe::metadata_is_link(&fs::symlink_metadata(&link).unwrap()), "{context}");
+                    assert_eq!(fs::read(link.join("llama_cpp/b1/llama-server.exe")).unwrap(), b"bin", "{context}");
+                    assert_eq!(fs::read(data_dir.join("llama_cpp/b1/llama-server.exe")).unwrap(), b"bin", "{context}");
+                    assert_eq!(fs::read(src.join("store/sha256/aa/blob")).unwrap(), vec![7u8; 4096], "{context}");
+                    assert_eq!(fs::read(src.join("models/local/M/imported/m.gguf")).unwrap(), vec![7u8; 4096], "{context}");
+                    assert_eq!(fs::read(src.join("notes.txt")).unwrap(), b"mine", "{context}");
+                    #[cfg(unix)]
+                    assert_eq!(fs::read_link(&link).unwrap(), link_target, "the hook's link target is untouched: {context}");
+
+                    // The target is untouched: an existing empty target keeps its identity and stays empty, while a
+                    // target that did not exist before the move is not created.
+                    if let Some(handle) = target_handle {
+                        assert!(target.is_dir() && is_empty(&target), "the existing empty target stays empty: {context}");
+                        assert_eq!(same_file::Handle::from_path(&target).unwrap(), handle, "existing empty target identity stays: {context}");
+                    } else {
+                        assert!(!target.exists(), "no target root is created: {context}");
+                    }
+                    remove_dir_link(&link);
+                }
+            }
+        }
+    }
+
     /// Issue #876: ordinary managed layout folders are still planned and moved on both the same-volume rename path and
     /// the force-copy path; only layout folders that are themselves links are refused.
     #[test]
