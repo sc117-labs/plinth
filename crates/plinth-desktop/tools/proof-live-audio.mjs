@@ -1,6 +1,6 @@
 // Plinth Live audio-device proof: the real ui/ in Edge (the engine of WebView2) with fake media
 // devices and a fake Web Audio pipeline. Checks the framed dock button, the small panel, remembered
-// mic/speaker choices, live mode meter, echo-likely mark, mid-call switching and device-loss
+// mic/speaker choices, live mode meter, no-echo-mark on a device guess, mid-call switching and device-loss
 // fallback, and writes screenshots in en/zh, light/dark and narrow sizes. No real microphone,
 // speaker, engine, model or user data is touched.
 import assert from 'node:assert/strict';
@@ -307,7 +307,7 @@ function assertPanelFits(fit, label) {
   assert.ok(fit.panelScroll <= fit.panelClient + 1, `${label}: panel scroll height equals its capped height`);
 }
 
-async function assertPanelScrolls(page, label) {
+async function assertPanelScrolls(page, label, { requireOverflow = false } = {}) {
   const res = await page.evaluate(() => {
     const panel = document.querySelector('#live-audio-panel');
     const head = panel.querySelector('.live-audio-head');
@@ -330,8 +330,9 @@ async function assertPanelScrolls(page, label) {
       closeHit: hit?.closest?.('[data-action="live-audio-close"]') === close,
     };
   });
-  assert.equal(res.scrollable, true, `${label}: body overflows at 720x400: ${JSON.stringify(res)}`);
-  assert.ok(res.after > res.before, `${label}: body scrolls: ${JSON.stringify(res)}`);
+  if (requireOverflow) assert.equal(res.scrollable, true, `${label}: body overflows at 720x400: ${JSON.stringify(res)}`);
+  if (res.scrollable) assert.ok(res.after > res.before, `${label}: body scrolls: ${JSON.stringify(res)}`);
+  else assert.equal(res.after, res.before, `${label}: body does not scroll when it fits: ${JSON.stringify(res)}`);
   assert.equal(res.headFixed, true, `${label}: header stays fixed while the body scrolls`);
   assert.equal(res.closeFixed, true, `${label}: close control stays fixed while the body scrolls`);
   assert.equal(res.closeHit, true, `${label}: close control stays clickable while the body scrolls`);
@@ -413,13 +414,12 @@ async function assertPanelFocusRings(page, label) {
   await u.page.evaluate(() => { window.__audioState.level = 0.12; });
   await u.page.waitForFunction(() => Number(document.querySelector('#live-audio-level')?.getAttribute('aria-valuenow') || 0) > 20);
   await shot(u, '01-idle-panel-en-light');
-  // built-in mic + speakers -> likely echo mark only then
+  // built-in mic + speakers with no leak -> no dot and no status row (a name guess is not a problem)
   await u.page.selectOption('#live-audio-mic', 'mic-a');
   await u.page.selectOption('#live-audio-speaker', 'spk-a');
-  await u.page.waitForSelector('#live-audio-mark:not([hidden])');
-  assert.equal(await u.page.locator('#live-audio-mark').getAttribute('data-echo'), 'likely');
-  assert.match(await u.page.locator('#live-audio-echo').innerText(), /Echo likely/);
-  await shot(u, '02-idle-echo-likely-en-light');
+  await u.page.waitForFunction(() => document.querySelector('#live-audio-mark')?.hidden === true && document.querySelector('#live-audio-echo')?.hidden === true);
+  assert.equal(await u.page.locator('#live-audio-mark').isVisible(), false);
+  await shot(u, '02-idle-speakers-no-leak-en-light');
   // headset mic or headphones -> no mark
   await u.page.selectOption('#live-audio-mic', 'mic-b');
   await u.page.waitForFunction(() => document.querySelector('#live-audio-mark')?.hidden === true && document.querySelector('#live-audio-echo')?.hidden === true);
@@ -480,8 +480,7 @@ async function assertPanelFocusRings(page, label) {
   await openPanel(u);
   await u.page.selectOption('#live-audio-mic', 'mic-a');
   await u.page.selectOption('#live-audio-speaker', 'spk-a');
-  await u.page.waitForSelector('#live-audio-echo:not([hidden])');
-  assert.match(await u.page.locator('#live-audio-echo').innerText(), /可能回声/);
+  await u.page.waitForFunction(() => document.querySelector('#live-audio-mark')?.hidden === true && document.querySelector('#live-audio-echo')?.hidden === true);
   await shot(u, '04-idle-panel-zh-dark');
   u.done();
   await u.browser.close();
@@ -521,8 +520,7 @@ async function assertPanelFocusRings(page, label) {
   assertSameDockCircle(await dockMetrics(u.page, '#live-audio-btn'), await dockMetrics(u.page, '#live-cam-btn'), 'in-call en');
   await u.page.evaluate(() => { window.__audioState.level = 0.18; });
   await openPanel(u);
-  await u.page.waitForSelector('#live-audio-mark:not([hidden])');
-  assert.equal(await u.page.locator('#live-audio-mark').getAttribute('data-echo'), 'likely');
+  await u.page.waitForFunction(() => document.querySelector('#live-audio-mark')?.hidden === true && document.querySelector('#live-audio-echo')?.hidden === true);
   await u.page.waitForFunction(() => Number(document.querySelector('#live-audio-level')?.getAttribute('aria-valuenow') || 0) > 15);
   await shot(u, '06-incall-panel-en-light');
   const starts = await u.page.evaluate(() => window.__mockLive.starts);
@@ -756,12 +754,12 @@ async function assertPanelFocusRings(page, label) {
   await openPanel(u);
   await u.page.selectOption('#live-audio-mic', 'mic-a');
   await u.page.selectOption('#live-audio-speaker', 'spk-a');
-  await u.page.waitForSelector('#live-audio-echo:not([hidden])');
+  await u.page.waitForFunction(() => document.querySelector('#live-audio-echo')?.hidden === true);
   await assertPanelFocusRings(u.page, 'in-call narrow en');
   const fit = await panelGeometry(u.page);
   assertPanelFits(fit, 'in-call narrow en');
   await shot(u, '11-incall-panel-narrow-en-light');
-  await assertPanelScrolls(u.page, 'in-call narrow en');
+  await assertPanelScrolls(u.page, 'in-call narrow en', { requireOverflow: true });
   u.done();
   await u.browser.close();
 }
@@ -772,7 +770,7 @@ async function assertPanelFocusRings(page, label) {
   await openPanel(u);
   await u.page.selectOption('#live-audio-mic', 'mic-a');
   await u.page.selectOption('#live-audio-speaker', 'spk-a');
-  await u.page.waitForSelector('#live-audio-echo:not([hidden])');
+  await u.page.waitForFunction(() => document.querySelector('#live-audio-echo')?.hidden === true);
   await assertPanelFocusRings(u.page, 'idle narrow zh');
   const fit = await panelGeometry(u.page);
   assertPanelFits(fit, 'idle narrow zh');
@@ -785,12 +783,12 @@ async function assertPanelFocusRings(page, label) {
   await openPanel(u);
   await u.page.selectOption('#live-audio-mic', 'mic-a');
   await u.page.selectOption('#live-audio-speaker', 'spk-a');
-  await u.page.waitForSelector('#live-audio-echo:not([hidden])');
+  await u.page.waitForFunction(() => document.querySelector('#live-audio-echo')?.hidden === true);
   await assertPanelFocusRings(u.page, 'in-call narrow zh');
   const callFit = await panelGeometry(u.page);
   assertPanelFits(callFit, 'in-call narrow zh');
   await shot(u, '14-incall-panel-narrow-zh-dark');
-  await assertPanelScrolls(u.page, 'in-call narrow zh');
+  await assertPanelScrolls(u.page, 'in-call narrow zh', { requireOverflow: true });
   u.done();
   await u.browser.close();
 }

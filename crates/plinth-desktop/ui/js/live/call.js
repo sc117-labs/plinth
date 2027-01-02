@@ -16,7 +16,7 @@ import {
 } from './protocol.js';
 import { createLivePlayback } from './playback.js';
 import { LiveCapture } from './capture.js';
-import { EchoGuard } from './echo.js';
+import { EchoGuard, SPEECH_RMS } from './echo.js';
 import {
   loadAudioPrefs,
   saveAudioPrefs,
@@ -24,12 +24,10 @@ import {
   resolveDevice,
   labelAmbiguous,
   devicesAreLabelled,
-  echoRiskFor,
   outputKind,
   sinkSelectionSupported,
 } from './audio.js';
 
-const SPEECH_RMS = 0.018;
 const BARGE_RMS = 0.045;
 const initialAudioPrefs = loadAudioPrefs();
 let echoGuard = null;
@@ -71,7 +69,7 @@ export const call = {
   speakerMissing: false,
   micFallbackLabel: '',
   speakerFallbackLabel: '',
-  echoRisk: false,
+  /** True only for speaker audio that got past the guard (residual above speech, explained by reference). */
   echoDetected: false,
   echoActive: false,
   browserEchoCancellation: null,
@@ -270,13 +268,6 @@ function persistAudio() {
   }, globalThis.localStorage);
 }
 
-function currentMicLabel() {
-  if (call.capture?.micReady) return call.capture.deviceLabel || (call.capture.requestedDeviceId ? call.micLabel : call.defaultMicLabel) || '';
-  if (call.capture?.active && call.capture.requestedDeviceId) return call.micLabel || '';
-  if (call.micId && !call.micMissing) return call.micLabel || '';
-  return call.defaultMicLabel || call.micLabel || '';
-}
-
 function currentSpeakerLabel() {
   if (!call.sinkSupported) return call.defaultSpeakerLabel || '';
   if (call.speakerId && !call.speakerMissing) return call.speakerLabel || '';
@@ -284,15 +275,12 @@ function currentSpeakerLabel() {
 }
 
 function updateEchoState() {
-  const mic = currentMicLabel();
   const speaker = currentSpeakerLabel();
-  const risk = echoRiskFor(mic, speaker);
   const active = outputKind(speaker) !== 'headphones';
   if (echoGuard) {
     if (echoGuard.active !== active) echoGuard.setActive(active);
   }
   call.echoActive = echoGuard ? echoGuard.active : active;
-  call.echoRisk = risk;
   if (!call.echoActive && call.echoDetected) call.echoDetected = false;
   if (call.capture) call.browserEchoCancellation = call.capture.browserEchoCancellation ?? null;
 }
@@ -663,7 +651,6 @@ export async function start({ params = {}, conversationId = null, stopInstance =
   call.heardSound = false;
   call.listenSince = 0;
   call.echoDetected = false;
-  call.echoRisk = false;
   call.echoActive = true;
   micDirtyDuringStart = false;
   echoGuard = makeEchoGuard();

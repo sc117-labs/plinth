@@ -316,7 +316,7 @@ function checkPanelFits(label, m) {
   check(`${label}: only the body scrolls`, !!m && m.panelOverflowY === 'hidden' && m.bodyOverflowY === 'auto' && m.panelScroll <= m.panelClient + 1, JSON.stringify(m && { po: m.panelOverflowY, bo: m.bodyOverflowY, ps: m.panelScroll, pc: m.panelClient }));
 }
 
-async function checkPanelScrolls(page, label) {
+async function checkPanelScrolls(page, label, { requireOverflow = false } = {}) {
   const r = await ev(page, () => {
     const panel = document.querySelector('#live-audio-panel');
     const head = panel.querySelector('.live-audio-head');
@@ -339,7 +339,8 @@ async function checkPanelScrolls(page, label) {
       closeHit: hit?.closest?.('[data-action="live-audio-close"]') === close,
     };
   });
-  check(`${label}: body scrolls while header and close stay fixed and clickable`, r.scrollable && r.after > r.before && r.headFixed && r.closeFixed && r.closeHit, JSON.stringify(r));
+  const scrolled = r.scrollable ? r.after > r.before : r.after === r.before;
+  check(`${label}: header and close stay fixed and clickable; overflowing body scrolls`, (!requireOverflow || r.scrollable) && scrolled && r.headFixed && r.closeFixed && r.closeHit, JSON.stringify(r));
 }
 
 async function checkAudioFocusRing(page, label) {
@@ -477,22 +478,22 @@ try {
   check('live level bar follows the microphone probe in the panel', true);
   await page.selectOption('#live-audio-mic', 'mic-a');
   await page.selectOption('#live-audio-speaker', 'spk-a');
-  await page.waitForSelector('#live-audio-mark:not([hidden])');
-  check('built-in mic + speakers shows the likely-echo mark', (await page.locator('#live-audio-mark').getAttribute('data-echo')) === 'likely');
+  await waitFor(page, () => document.querySelector('#live-audio-mark')?.hidden === true && document.querySelector('#live-audio-echo')?.hidden === true);
+  check('built-in mic + speakers without a leak shows no dot and no echo row', await page.locator('#live-audio-mark').isVisible() === false);
   await page.screenshot({ path: path.join(out, 'window-idle-panel-en-light.png') });
   await page.selectOption('#live-audio-mic', 'mic-b');
-  await page.waitForFunction(() => document.querySelector('#live-audio-mark')?.hidden === true);
-  check('headset mic hides the mark', true);
+  await waitFor(page, () => document.querySelector('#live-audio-mark')?.hidden === true && document.querySelector('#live-audio-echo')?.hidden === true);
+  check('headset mic stays unmarked', true);
   await page.selectOption('#live-audio-mic', 'mic-a');
   await page.selectOption('#live-audio-speaker', 'spk-b');
-  await page.waitForFunction(() => document.querySelector('#live-audio-mark')?.hidden === true);
-  check('headphones hide the mark', true);
+  await waitFor(page, () => document.querySelector('#live-audio-mark')?.hidden === true && document.querySelector('#live-audio-echo')?.hidden === true);
+  check('headphones stay unmarked', true);
 
   await applyDisplay(page, 'zh-CN', 'dark', 1280, 800);
   await openPanel(page);
   await page.selectOption('#live-audio-mic', 'mic-a');
   await page.selectOption('#live-audio-speaker', 'spk-a');
-  await page.waitForSelector('#live-audio-mark:not([hidden])');
+  await waitFor(page, () => document.querySelector('#live-audio-mark')?.hidden === true && document.querySelector('#live-audio-echo')?.hidden === true);
   await page.screenshot({ path: path.join(out, 'window-idle-panel-zh-dark.png') });
 
   await applyDisplay(page, 'en', 'light', 1280, 800);
@@ -515,7 +516,8 @@ try {
   });
   check('in-call Audio circle matches Camera size/top and label baseline', Math.abs(callAlign.audio.w - callAlign.cam.w) < 0.5 && Math.abs(callAlign.audio.h - callAlign.cam.h) < 0.5 && Math.abs(callAlign.audio.top - callAlign.cam.top) < 1 && Math.abs(callAlign.audio.labelTop - callAlign.cam.labelTop) < 1 && callAlign.audio.labelTop >= callAlign.audio.iconBottom - 1, JSON.stringify(callAlign));
   await openPanel(page);
-  await page.waitForSelector('#live-audio-mark:not([hidden])');
+  await waitFor(page, () => document.querySelector('#live-audio-mark')?.hidden === true && document.querySelector('#live-audio-echo')?.hidden === true);
+  check('in-call speakers + built-in mic without a leak shows no dot or echo row', await page.locator('#live-audio-mark').isVisible() === false);
   await page.waitForFunction(() => Number(document.querySelector('#live-audio-level')?.getAttribute('aria-valuenow') || 0) > 20);
   const starts = await page.evaluate(() => window.__mockLive.starts);
   await page.screenshot({ path: path.join(out, 'window-incall-panel-en-light.png') });
@@ -567,7 +569,7 @@ try {
   await checkAudioFocusRing(page, 'real window in-call narrow en');
   await checkPanelScrollbar(page, 'real window in-call narrow en');
   await page.screenshot({ path: path.join(out, 'window-incall-narrow-en-light.png') });
-  await checkPanelScrolls(page, 'real window in-call narrow en');
+  await checkPanelScrolls(page, 'real window in-call narrow en', { requireOverflow: true });
   await applyDisplay(page, 'zh-CN', 'dark', 720, 400);
   await openPanel(page);
   await page.waitForTimeout(150);
@@ -575,7 +577,7 @@ try {
   await checkAudioFocusRing(page, 'real window in-call narrow zh');
   await checkPanelScrollbar(page, 'real window in-call narrow zh');
   await page.screenshot({ path: path.join(out, 'window-incall-narrow-zh-dark.png') });
-  await checkPanelScrolls(page, 'real window in-call narrow zh');
+  await checkPanelScrolls(page, 'real window in-call narrow zh', { requireOverflow: true });
   await page.keyboard.press('Escape');
   await waitFor(page, () => document.querySelector('#live-audio-panel')?.hidden === true);
   await page.click('#live-stop-btn');
@@ -585,7 +587,6 @@ try {
   await page.waitForTimeout(150);
   checkPanelFits('real window idle narrow en', await panelMetrics(page));
   await checkAudioFocusRing(page, 'real window idle narrow en');
-  await checkPanelScrollbar(page, 'real window idle narrow en');
   await page.screenshot({ path: path.join(out, 'window-idle-narrow-en-light.png') });
   await checkPanelScrolls(page, 'real window idle narrow en');
   await applyDisplay(page, 'zh-CN', 'dark', 720, 400);
@@ -593,7 +594,6 @@ try {
   await page.waitForTimeout(150);
   checkPanelFits('real window idle narrow zh', await panelMetrics(page));
   await checkAudioFocusRing(page, 'real window idle narrow zh');
-  await checkPanelScrollbar(page, 'real window idle narrow zh');
   await page.screenshot({ path: path.join(out, 'window-idle-narrow-zh-dark.png') });
   await checkPanelScrolls(page, 'real window idle narrow zh');
   await page.keyboard.press('Escape');

@@ -12,8 +12,6 @@ import {
   cleanDeviceLabel,
   createMicProbe,
   devicesAreLabelled,
-  echoRiskFor,
-  inputKind,
   labelAmbiguous,
   loadAudioPrefs,
   micConstraints,
@@ -24,7 +22,9 @@ import {
   shouldFallBackToDefault,
   sinkSelectionSupported,
 } from '../ui/js/live/audio.js';
-import { EchoGuard, EchoCanceller, ReferenceTimeline, resampleTo16k } from '../ui/js/live/echo.js';
+import { EchoGuard, EchoCanceller, ReferenceTimeline, resampleTo16k, SPEECH_RMS } from '../ui/js/live/echo.js';
+import { paintAudioPanel } from '../ui/js/live/audiopanel.js';
+import { setCatalogs, setLanguage } from '../ui/js/i18n.js';
 import { createLivePlayback } from '../ui/js/live/playback.js';
 import { LiveCapture, Pcm16kAccumulator } from '../ui/js/live/capture.js';
 
@@ -33,6 +33,8 @@ const desktop = path.join(here, '..');
 const ui = path.join(desktop, 'ui');
 const zh = JSON.parse(readFileSync(path.join(ui, 'i18n/zh-CN.json'), 'utf8'));
 const en = JSON.parse(readFileSync(path.join(ui, 'i18n/en.json'), 'utf8'));
+setCatalogs({ 'zh-CN': zh, en });
+setLanguage('en');
 
 function memoryStorage(initial = {}) {
   const map = new Map(Object.entries(initial));
@@ -41,6 +43,37 @@ function memoryStorage(initial = {}) {
     setItem: (k, v) => map.set(k, String(v)),
     removeItem: (k) => map.delete(k),
     dump: () => Object.fromEntries(map),
+  };
+}
+
+function fakeAudioRoot() {
+  const el = (props = {}) => ({
+    hidden: false, dataset: {}, style: {}, textContent: '', innerHTML: '', title: '', value: '', attrs: {},
+    setAttribute(k, v) { this.attrs[k] = v; },
+    ...props,
+  });
+  const nodes = {
+    '#live-audio-btn': el(), '#live-audio-mark': el(), '#live-audio-echo': el(),
+    '#live-audio-mic': el(), '#live-audio-speaker': el(), '#live-audio-output-follow': el(),
+    '#live-audio-mic-note': el(), '#live-audio-speaker-note': el(),
+  };
+  return { nodes, root: { querySelector: (sel) => nodes[sel] || null } };
+}
+
+function audioPaintState(overrides = {}) {
+  return {
+    micDevices: [{ deviceId: 'mic-a', label: 'Microphone (Realtek(R) Audio)' }],
+    speakerDevices: [{ deviceId: 'spk-a', label: 'Speakers (Realtek USB2.0 Audio)' }],
+    micId: 'mic-a',
+    micLabel: 'Microphone (Realtek(R) Audio)',
+    micMissing: false,
+    defaultMicLabel: 'Microphone (Realtek(R) Audio)',
+    sinkSupported: true,
+    speakerId: 'spk-a',
+    speakerLabel: 'Speakers (Realtek USB2.0 Audio)',
+    speakerMissing: false,
+    defaultSpeakerLabel: 'Speakers (Realtek USB2.0 Audio)',
+    ...overrides,
   };
 }
 
@@ -128,7 +161,7 @@ test('device list parsing strips pseudo devices, keeps default names and resolve
   assert.equal(cleanDeviceLabel('扬声器 (Realtek USB2.0 Audio)'), '扬声器 (Realtek USB2.0 Audio)');
 });
 
-test('speaker and headphones detection is conservative and only claims likely echo on speakers with a non-headset mic', () => {
+test('speaker and headphones detection is conservative for the echo guard bypass', () => {
   assert.equal(outputKind('Speakers (Realtek USB2.0 Audio)'), 'speaker');
   assert.equal(outputKind('扬声器 (MOONDROP MM3A)'), 'speaker');
   assert.equal(outputKind('SPDIF 接口 (Realtek USB2.0 Audio)'), 'speaker');
@@ -138,16 +171,6 @@ test('speaker and headphones detection is conservative and only claims likely ec
   assert.equal(outputKind('AirPods Pro'), 'headphones');
   assert.equal(outputKind('USB Audio 2.0'), 'unknown');
   assert.equal(outputKind(''), 'unknown');
-  assert.equal(inputKind('麦克风阵列 (Realtek(R) Audio)'), 'builtin');
-  assert.equal(inputKind('Microphone (Realtek(R) Audio)'), 'builtin');
-  assert.equal(inputKind('Headset Microphone (Plantronics)'), 'headset');
-  assert.equal(inputKind('耳机 (FIIO KA13)'), 'headset');
-  assert.equal(inputKind('麦克风 (BY-CM1)'), 'unknown');
-  assert.equal(echoRiskFor('Microphone (Realtek(R) Audio)', 'Speakers (Realtek USB2.0 Audio)'), true);
-  assert.equal(echoRiskFor('Headset Microphone (Plantronics)', 'Speakers (Realtek USB2.0 Audio)'), false);
-  assert.equal(echoRiskFor('Microphone (Realtek(R) Audio)', 'Headphones (FIIO KA13)'), false);
-  assert.equal(echoRiskFor('Microphone (Realtek(R) Audio)', 'USB Audio 2.0'), false);
-  assert.equal(echoRiskFor('', 'Speakers'), false);
   assert.equal(sinkSelectionSupported(class { setSinkId() {} }), true);
   assert.equal(sinkSelectionSupported(class {}), false);
   assert.equal(sinkSelectionSupported(undefined), false);
@@ -266,11 +289,12 @@ function synthEcho({ seconds = 6, gain = 0.35, delayMs = 80, noise = 0.01, speec
   return { guard, inRms: Math.sqrt(inE / samples), outRms: Math.sqrt(outE / samples), nearRms: Math.sqrt(nearE / samples), outNearRms: Math.sqrt(outNearE / samples) };
 }
 
-test('software echo guard cancels a delayed echo from playback and reports leakage', () => {
+test('software echo guard cancels a delayed echo from playback without reporting handled echo', () => {
   const echoed = synthEcho({ gain: 0.35, noise: 0.01 });
-  assert.equal(echoed.guard.detected, true);
+  assert.equal(echoed.guard.detected, false, 'handled echo is not a leak');
   assert.ok(echoed.outRms < echoed.inRms * 0.35, `echo should drop strongly: in ${echoed.inRms} out ${echoed.outRms}`);
   assert.ok(echoed.guard.diagnostics().erleDb > 8, `ERLE: ${echoed.guard.diagnostics().erleDb}`);
+  assert.ok(echoed.guard.diagnostics().residualRms < SPEECH_RMS, `residual is below speech: ${echoed.guard.diagnostics().residualRms}`);
   // skipping a muted interval must not let stale learned playback be subtracted after resume
   const stale = synthEcho({ gain: 0.35, noise: 0.01 });
   stale.guard.dropBefore(60000);
@@ -303,21 +327,139 @@ test('software echo guard cancels a delayed echo from playback and reports leaka
   switched.processMic(new Float32Array(16000), 1000 + 20 * 1000);
   assert.equal(switched.timeline.capacity, beforeCap);
   assert.ok(switched.timeline.writtenStart > 0, 'bypassed processMic advances the retained window');
-  // tiny echo (roughly -50 dB relative to playback) is still detected and reduced a little
+  // tiny echo (roughly -50 dB relative to playback) is below speech, so it is no leak mark
   const tiny = synthEcho({ gain: 0.003, noise: 0.001 });
-  assert.equal(tiny.guard.detected, true);
+  assert.equal(tiny.guard.detected, false);
+  assert.ok(tiny.guard.diagnostics().residualRms < SPEECH_RMS);
   // delays that fall between the decimated search grid points still lock and cancel
   const subSample = synthEcho({ gain: 0.35, noise: 0.01, delayMs: 80.0625 });
-  assert.equal(subSample.guard.detected, true);
+  assert.equal(subSample.guard.detected, false);
   assert.equal(subSample.guard.diagnostics().delaySamples, 1281);
   assert.ok(subSample.outRms < subSample.inRms * 0.35, `sub-grid-delay echo should drop strongly: in ${subSample.inRms} out ${subSample.outRms}`);
   // near-end speech during playback survives (double talk freezes adaptation, linear subtract only)
   const talk = synthEcho({ gain: 0.35, noise: 0.01, speech: true });
   assert.ok(talk.outNearRms > talk.nearRms * 0.55, `near speech must remain: near ${talk.nearRms} out ${talk.outNearRms}`);
-  // sustained clean blocks after the echo stops clear the detected mark
-  assert.equal(echoed.guard.detected, true);
-  for (let i = 0; i < 20; i += 1) echoed.guard.processMic(new Float32Array(4096), 60000 + i * 256);
-  assert.equal(echoed.guard.detected, false, 'sustained clean audio clears detected echo');
+  assert.equal(talk.guard.detected, false, 'near-end speech is not an echo leak');
+});
+
+test('real residual echo above speech level is reported and clears once it stops', () => {
+  // Echo too loud for the guard to adapt looks like double talk, passes through, and is a real leak.
+  const loud = synthEcho({ gain: 3.0, noise: 0.01 });
+  assert.equal(loud.guard.detected, true);
+  assert.ok(loud.guard.diagnostics().residualRms > SPEECH_RMS, `leak residual above speech: ${loud.guard.diagnostics().residualRms}`);
+  assert.ok(loud.guard.diagnostics().residualCorrelation > 0.75, `leak residual explained by reference: ${loud.guard.diagnostics().residualCorrelation}`);
+  // Echo beyond the canceller's delay search also passes through and is explained by the reference,
+  // including delays that fall between the decimated search grid points.
+  const delayed = synthEcho({ gain: 0.35, noise: 0.01, delayMs: 400 });
+  assert.equal(delayed.guard.detected, true);
+  assert.ok(delayed.guard.diagnostics().residualRms > SPEECH_RMS);
+  assert.ok(delayed.guard.diagnostics().residualCorrelation > 0.75);
+  const delayedSub = synthEcho({ gain: 0.35, noise: 0.01, delayMs: 400.0625 });
+  assert.equal(delayedSub.guard.detected, true, 'sub-grid long-delay echo is explained by the reference');
+  assert.ok(delayedSub.guard.diagnostics().residualCorrelation > 0.75);
+  // Once the leak stops, clean residual blocks clear the mark.
+  const clear = loud.guard;
+  const start = (clear.timeline.latestMs() ?? 0) + 500;
+  for (let i = 0; i < 4; i += 1) clear.processMic(new Float32Array(4096), start + i * 256);
+  assert.equal(clear.detected, false, 'leak mark clears once the residual stops');
+  // Muting skips processing entirely and clears the mark immediately.
+  const muted = synthEcho({ gain: 3.0, noise: 0.01 });
+  assert.equal(muted.guard.detected, true);
+  muted.guard.dropBefore((muted.guard.timeline.latestMs() ?? 0) + 1000);
+  assert.equal(muted.guard.detected, false, 'muting clears the leak mark');
+});
+
+function synthToneInterference() {
+  const sr = 16000;
+  const delay = Math.round(0.4 * sr);
+  const guard = new EchoGuard({ now: () => 0 });
+  const refAt = (idx) => Math.sin((2 * Math.PI * 200 * idx) / sr);
+  const block = 4096;
+  for (let b = 0; b < 12; b += 1) {
+    const startMs = (b * block * 1000) / sr;
+    const endMs = ((b + 1) * block * 1000) / sr;
+    const ref = new Float32Array(block);
+    const mic = new Float32Array(block);
+    for (let i = 0; i < block; i += 1) {
+      const idx = b * block + i;
+      ref[i] = refAt(idx);
+      // Quiet echo (below speech level) plus an unrelated loud high-frequency tone.
+      const echo = idx >= delay ? 0.005 * refAt(idx - delay) : 0;
+      mic[i] = echo + 0.1 * Math.sin((2 * Math.PI * 4000 * idx) / sr);
+    }
+    guard.onReference(ref, sr, startMs);
+    guard.processMic(mic, endMs);
+  }
+  return guard;
+}
+
+test('coarse smoothing cannot report a leak when full-resolution correlation is low', () => {
+  const guard = synthToneInterference();
+  assert.equal(guard.detected, false, 'unrelated high-frequency sound is not playback leakage');
+  assert.ok(guard.diagnostics().residualCorrelation < 0.75, `full-resolution correlation stays low: ${guard.diagnostics().residualCorrelation}`);
+});
+
+test('delayed echo after a short playback burst is still found beyond the 250 ms canceller window', () => {
+  const sr = 16000;
+  const block = 4096;
+  const delay = Math.round(0.8 * sr);
+  const burst = new Float32Array(sr * 4);
+  const rnd = rng(7);
+  for (let i = 0; i < block; i += 1) burst[i] = rnd() * 0.3;
+  const guard = new EchoGuard({ now: () => 0 });
+  for (let b = 0; b < 5; b += 1) {
+    const startMs = (b * block * 1000) / sr;
+    const endMs = ((b + 1) * block * 1000) / sr;
+    const ref = burst.slice(b * block, (b + 1) * block);
+    const mic = new Float32Array(block);
+    for (let i = 0; i < block; i += 1) {
+      const idx = b * block + i;
+      if (idx >= delay && idx - delay < block) mic[i] = burst[idx - delay] * 0.35;
+    }
+    guard.onReference(ref, sr, startMs);
+    guard.processMic(mic, endMs);
+  }
+  assert.equal(guard.detected, true, 'the delayed burst is reported once its residual gets past the guard');
+});
+
+test('audio panel shows no dot or row for a device guess or handled echo, only for a real leak, and keeps missing-device notes', () => {
+  const { nodes, root } = fakeAudioRoot();
+  const mark = nodes['#live-audio-mark'];
+  const echo = nodes['#live-audio-echo'];
+  const button = nodes['#live-audio-btn'];
+  // Speakers + built-in microphone with no leak: no dot, no status row and no warning in the label.
+  paintAudioPanel(root, audioPaintState({ echoDetected: false }));
+  assert.equal(mark.hidden, true);
+  assert.equal(echo.hidden, true);
+  assert.equal(button.title, 'Audio devices');
+  assert.equal(button.attrs['aria-label'], 'Audio devices');
+  // Handled echo is canceled below speech level: still nothing.
+  const handled = synthEcho({ gain: 0.35, noise: 0.01 });
+  assert.equal(handled.guard.detected, false);
+  paintAudioPanel(root, audioPaintState({ echoDetected: handled.guard.detected }));
+  assert.equal(mark.hidden, true);
+  assert.equal(echo.hidden, true);
+  // A real leak that got past the guard shows the dot, the short row and the tooltip.
+  const leak = synthEcho({ gain: 3.0, noise: 0.01 });
+  assert.equal(leak.guard.detected, true);
+  paintAudioPanel(root, audioPaintState({ echoDetected: leak.guard.detected }));
+  assert.equal(mark.hidden, false);
+  assert.equal(mark.dataset.echo, 'detected');
+  assert.equal(echo.hidden, false);
+  assert.match(echo.innerHTML, /Echo detected/);
+  assert.match(button.title, /echo guard/);
+  // It clears as soon as the leak stops and the guard clears.
+  const start = (leak.guard.timeline.latestMs() ?? 0) + 500;
+  for (let i = 0; i < 4; i += 1) leak.guard.processMic(new Float32Array(4096), start + i * 256);
+  assert.equal(leak.guard.detected, false);
+  paintAudioPanel(root, audioPaintState({ echoDetected: leak.guard.detected }));
+  assert.equal(mark.hidden, true);
+  assert.equal(echo.hidden, true);
+  // A chosen device that is not connected keeps its existing short line.
+  paintAudioPanel(root, audioPaintState({ micMissing: true, echoDetected: false }));
+  assert.equal(nodes['#live-audio-mic-note'].hidden, false);
+  assert.equal(nodes['#live-audio-mic-note'].textContent, en['live.audio_missing_generic']);
+  assert.equal(echo.hidden, true);
 });
 
 test('reference timeline keeps long and queued audio around the capture position', () => {
@@ -752,7 +894,8 @@ test('Live page has one framed audio button in the dock, a small panel, no dupli
   assert.match(panel, /id="live-audio-mic"/);
   assert.match(panel, /id="live-audio-speaker"/);
   assert.match(panel, /id="live-audio-level"[\s\S]*?role="meter"/);
-  assert.match(panel, /call\.echoDetected \? 'detected' : call\.echoRisk \? 'likely' : ''/);
+  assert.match(panel, /const echoState = call\.echoDetected \? 'detected' : ''/);
+  assert.doesNotMatch(panel, /echoRisk|echo_likely|'likely'/, 'a device-name guess never shows the dot or row');
   // The Audio control uses the shared dock circle markup/styles, not a wide pill of its own.
   assert.match(css, /\.live-audio-btn \.live-dock-icon \{[^}]*position: relative/);
   assert.match(css, /\.live-audio-mark \{[^}]*position: absolute/);
@@ -782,14 +925,14 @@ test('Live page has one framed audio button in the dock, a small panel, no dupli
     'live.audio_default_mic_named', 'live.audio_default_speaker', 'live.audio_default_speaker_named',
     'live.audio_speaker_n', 'live.audio_output_system', 'live.audio_device_dup',
     'live.audio_missing_generic', 'live.audio_mic_lost', 'live.audio_speaker_lost',
-    'live.audio_switch_failed', 'live.echo_likely', 'live.echo_detected', 'live.echo_likely_tip', 'live.echo_detected_tip',
+    'live.audio_switch_failed', 'live.echo_detected', 'live.echo_detected_tip',
   ];
   for (const key of keys) {
     assert.ok(en[key] && zh[key], key);
     assert.equal(typeof en[key], 'string');
   }
   assert.ok(en['live.audio_devices'].length <= 12 && zh['live.audio_devices'].length <= 6);
-  assert.ok(en['live.echo_likely'].length <= 24 && zh['live.echo_likely'].length <= 8);
+  assert.ok(en['live.echo_detected'].length <= 24 && zh['live.echo_detected'].length <= 8);
   for (const key of keys) assert.doesNotMatch(en[key], /[\u3400-\u9fff]/, key);
 });
 
@@ -805,11 +948,12 @@ test('call wiring keeps the audio device state, echo guard and playback sink tog
     /setSpeaker\(/,
     /setSinkId\(/,
     /browserEchoCancellation/,
-    /echoRiskFor\(/,
+    /import \{ EchoGuard, SPEECH_RMS \} from '\.\/echo\.js'/,
     /if \(onAgentEvent\(ev\)\) return;\s*rememberName\(ev\);\s*reduceLiveEvent/,
   ]) assert.match(call, marker);
-  // call must not read/write the old mic-only key directly anymore
+  // call must not read/write the old mic-only key directly anymore, and never guesses echo from names
   assert.doesNotMatch(call, /MIC_PREF/);
+  assert.doesNotMatch(call, /echoRisk/);
   // the audio button lives in the shared dock, so it is present both idle and in call
   const screen = readFileSync(path.join(ui, 'js/screens/live.js'), 'utf8');
   assert.match(screen, /'live-audio': \(\) => \{ toggleAudioPanel\(\); \}/);
