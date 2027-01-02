@@ -11,17 +11,18 @@ const here = path.dirname(fileURLToPath(import.meta.url));
 const ui = path.join(here, '..', 'ui');
 const read = (f) => readFileSync(path.join(ui, f), 'utf8');
 
-test('idle orb stays animated but uses stepped CSS timing instead of continuous compositor frames', () => {
+test('idle orb stays animated at about 20 updates a second with stepped CSS timing instead of continuous compositor frames', () => {
   const css = read('css/live.css');
   // The owner wants a large animated orb at idle: both the breathing core and the soft ripples stay.
   assert.match(css, /\.live-orb \{ --lvl: 0;[\s\S]*?width: clamp\(9\.5rem, 26vmin, 16rem\)/);
   assert.match(css, /@keyframes live-breathe \{ from \{ scale: 0\.96; \} to \{ scale: 1\.03; \} \}/);
   assert.match(css, /@keyframes live-ripple \{ 0% \{ scale: 1; opacity: 0\.62; \} 100% \{ scale: 1\.8; opacity: 0; \} \}/);
-  assert.match(css, /\.live-orb-ripple \{[^}]*animation: live-ripple 3\.6s steps\(24, end\) infinite;/);
-  assert.match(css, /\.live-room\[data-orb="idle"\] \.live-orb-core \{ animation: live-breathe 4s steps\(12, end\) infinite alternate; \}/);
+  // 20 updates/s: 3.6s ripple = 72 steps, 4s breathe = 80 steps (smooth enough to read the same, low GPU cost).
+  assert.match(css, /\.live-orb-ripple \{[^}]*animation: live-ripple 3\.6s steps\(72, end\) infinite;/);
+  assert.match(css, /\.live-room\[data-orb="idle"\] \.live-orb-core \{ animation: live-breathe 4s steps\(80, end\) infinite alternate; \}/);
   // No smooth continuous idle animation may sneak back in.
   assert.doesNotMatch(css, /\.live-orb-ripple \{[^}]*cubic-bezier/);
-  assert.match(css, /\.live-room\[data-orb="idle"\] \.live-orb-core \{[^}]*steps\(12, end\)[^}]*infinite alternate/);
+  assert.match(css, /\.live-room\[data-orb="idle"\] \.live-orb-core \{[^}]*steps\(80, end\)[^}]*infinite alternate/);
   // Reduced motion still switches the orb animations off completely.
   assert.match(css, /@media \(prefers-reduced-motion: reduce\) \{[\s\S]*?\.live-dot, \.live-orb-core, \.live-orb-ring, \.live-pill-dot \{ animation: none !important; transition: none; \}/);
 });

@@ -1,9 +1,12 @@
 // Measures the idle Live page's CPU by rendering the real ui/ in Edge over CDP and sampling the
 // whole msedge process tree with PowerShell (total, GPU process, renderer, browser). It alternates
-// the old smooth orb animations ("before") with the shipped stepped ones ("after") in the same
-// page, then checks that hiding the window pauses every orb animation and drops GPU work to zero.
+// the old smooth orb animations ("before"), the shipped stepped ones ("after"), and any optional
+// candidate step rates in alternating fresh page loads, then checks that hiding the window pauses every orb
+// animation, drops GPU work to zero, resumes when visible, and that leaving Live removes the stage.
 // Windows-only like the other real-Edge proofs; no app process, no model, no real user data.
-//   PLINTH_PLAYWRIGHT_FROM=<file next to node_modules with playwright-core> node tools/measure-live-orb-cpu.mjs [seconds]
+//   PLINTH_PLAYWRIGHT_FROM=<file next to node_modules with playwright-core> node tools/measure-live-orb-cpu.mjs [seconds] [candidate-fps ...]
+// Example comparing the shipped 20 fps against the candidate 30 fps:
+//   node tools/measure-live-orb-cpu.mjs 7 30
 import http from 'node:http';
 import { spawn, execFileSync } from 'node:child_process';
 import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
@@ -18,6 +21,8 @@ const repo = path.join(desktop, '..', '..');
 const ui = path.join(desktop, 'ui');
 const design = path.join(repo, 'design');
 const SECONDS = Math.max(4, Number(process.argv[2]) || 7);
+const CYCLES = 3;
+const EXTRA_FPS = [...new Set(process.argv.slice(3).map(Number).filter((n) => Number.isFinite(n) && n > 0))];
 const require = createRequire(process.env.PLINTH_PLAYWRIGHT_FROM || path.join(design, 'mockups', 'package.json'));
 const { chromium } = require('playwright-core');
 const EDGE = process.env.PLINTH_EDGE || 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
@@ -136,7 +141,7 @@ const port = 9360 + Math.floor(Math.random() * 100);
 const edge = spawn(EDGE, [
   '--headless=new', `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`,
   '--no-first-run', '--no-default-browser-check', '--disable-extensions',
-  '--disable-background-networking', '--disable-component-update', '--disable-sync', '--disable-default-apps',
+  '--disable-component-extensions-with-background-pages', '--disable-background-networking', '--disable-component-update', '--disable-sync', '--disable-default-apps',
   '--disable-features=Translate,MediaRouter,OptimizationHints', '--window-size=1280,900', 'about:blank',
 ], { stdio: 'ignore' });
 let browser = null;
@@ -160,30 +165,75 @@ try {
   console.log('idle Live page:', JSON.stringify(state));
   if (state.orb !== 'idle' || state.avatar !== 'orb' || state.animations.length === 0) throw new Error('idle orb page did not load');
 
-  // The previous smooth timing, restored in this same page for the before measurement.
-  await page.evaluate((css) => {
-    const style = document.createElement('style');
-    style.id = 'legacy-orb-anim';
-    style.textContent = css;
-    style.disabled = true;
-    document.head.append(style);
-  }, `
+  const smoothCss = `
     .live-orb-ripple { animation: live-ripple 3.6s cubic-bezier(0.2, 0.6, 0.3, 1) infinite !important; }
     .live-orb-ripple.r2 { animation-delay: 1.2s !important; }
     .live-orb-ripple.r3 { animation-delay: 2.4s !important; }
     .live-room[data-orb="idle"] .live-orb-core { animation: live-breathe 4s var(--motion-ease-standard) infinite alternate !important; }
-  `);
-
-  const before = [];
-  const after = [];
-  for (let cycle = 0; cycle < 2; cycle += 1) {
-    await page.evaluate(() => { document.getElementById('legacy-orb-anim').disabled = false; });
-    await page.waitForTimeout(400);
-    before.push(await measure(edge.pid, `smooth (before) ${cycle + 1}`));
-    await page.evaluate(() => { document.getElementById('legacy-orb-anim').disabled = true; });
-    await page.waitForTimeout(400);
-    after.push(await measure(edge.pid, `stepped (after) ${cycle + 1}`));
+  `;
+  const steppedCss = (fps) => {
+    const core = Math.round(4 * fps);
+    const ripple = Math.round(3.6 * fps);
+    return `
+      .live-orb-ripple { animation: live-ripple 3.6s steps(${ripple}, end) infinite !important; }
+      .live-orb-ripple.r2 { animation-delay: 1.2s !important; }
+      .live-orb-ripple.r3 { animation-delay: 2.4s !important; }
+      .live-room[data-orb="idle"] .live-orb-core { animation: live-breathe 4s steps(${core}, end) infinite alternate !important; }
+    `;
+  };
+  // Each mode gets a fresh load with its timing CSS injected before first paint, so no animation is
+  // left running with a previous timing while the page is measured.
+  let modeCss = '';
+  let nav = 0;
+  await page.route('**/index.html*', async (route) => {
+    const response = await route.fetch();
+    let body = await response.text();
+    if (modeCss) body = body.replace('</head>', `<style id="orb-mode">
+${modeCss}
+</style>
+</head>`);
+    await route.fulfill({ response, body });
+  });
+  const loadMode = async (mode) => {
+    modeCss = mode.key === 'before' ? smoothCss : mode.fps ? steppedCss(mode.fps) : '';
+    nav += 1;
+    // Unload the previous page first so no old renderer/bfcached animations are counted.
+    await page.goto('about:blank');
+    await page.waitForTimeout(200);
+    await page.goto(`${origin}/index.html?noonb&m=${nav}#/live`);
+    await page.waitForSelector('.live-room', { timeout: 20000 });
+    await page.evaluate(() => document.fonts.ready);
+    await page.waitForTimeout(1200);
+    const ms = await page.evaluate(() => ({
+      hidden: document.hidden,
+      paused: document.querySelector('#live-stage')?.classList.contains('is-paused') ?? null,
+      plays: document.getAnimations().map((a) => a.playState),
+      timings: document.getAnimations().map((a) => a.effect.getKeyframes?.()[0]?.easing),
+    }));
+    const wantSteps = mode.key !== 'before';
+    const stepsOk = ms.timings.length > 0 && ms.timings.every((t) => String(t).startsWith('steps(')) === wantSteps;
+    if (ms.hidden || ms.paused || ms.plays.some((p) => p !== 'running') || !stepsOk) {
+      throw new Error(`orb not running as expected for ${mode.label ?? mode.key}: ${JSON.stringify(ms)}`);
+    }
+  };
+  const modes = [
+    { key: 'before', label: 'smooth (before)' },
+    { key: 'after', label: 'stepped 20fps (after)' },
+    ...EXTRA_FPS.map((fps) => ({
+      key: `${fps}fps`,
+      fps,
+      label: `${fps}fps (${Math.round(4 * fps)}/${Math.round(3.6 * fps)} steps)`,
+    })),
+  ];
+  const results = Object.fromEntries(modes.map((m) => [m.key, []]));
+  for (let cycle = 0; cycle < CYCLES; cycle += 1) {
+    const order = cycle % 2 === 0 ? modes : [...modes].reverse();
+    for (const mode of order) {
+      await loadMode(mode);
+      results[mode.key].push(await measure(edge.pid, `${mode.label} c${cycle + 1}`));
+    }
   }
+  await loadMode({ key: 'after' });
   // Off the Live page the orb stage is removed (and paused first), so no Live animation remains.
   await page.evaluate(() => { location.hash = '#/workspace'; });
   await page.waitForTimeout(900);
@@ -221,16 +271,25 @@ try {
     plays: document.getAnimations().map((a) => `${a.animationName}:${a.playState}`),
   }));
   console.log('visible again:', JSON.stringify(resumed));
-  const beforeTotal = median(before.map((x) => x.total));
-  const afterTotal = median(after.map((x) => x.total));
-  const beforeGpu = median(before.map((x) => x.gpu));
-  const afterGpu = median(after.map((x) => x.gpu));
-  console.log(`median smooth: total ${beforeTotal.toFixed(1)}%, gpu ${beforeGpu.toFixed(1)}%`);
-  console.log(`median stepped: total ${afterTotal.toFixed(1)}%, gpu ${afterGpu.toFixed(1)}%`);
+  const summary = new Map();
+  for (const mode of modes) {
+    const rows = results[mode.key];
+    const total = median(rows.map((x) => x.total));
+    const gpu = median(rows.map((x) => x.gpu));
+    summary.set(mode.key, { total, gpu, rows });
+    console.log(`median ${mode.label}: total ${total.toFixed(1)}%, gpu ${gpu.toFixed(1)}%`);
+  }
+  const before = summary.get('before');
+  const after = summary.get('after');
+  for (const mode of modes.filter((m) => m.fps)) {
+    const row = summary.get(mode.key);
+    console.log(`ratio ${mode.label} vs smooth: total ${(row.total / before.total).toFixed(2)}x, gpu ${(row.gpu / before.gpu).toFixed(2)}x (halves at <= 0.50x)`);
+  }
+  console.log(`ratio ${'stepped 20fps (after)'} vs smooth: total ${(after.total / before.total).toFixed(2)}x, gpu ${(after.gpu / before.gpu).toFixed(2)}x (halves at <= 0.50x)`);
   const ok = offLive.liveStage === false && offLive.liveAnims === 0
     && paused.stagePaused && paused.plays.length > 0 && paused.plays.every((p) => p.endsWith(':paused'))
     && resumed.stagePaused === false && resumed.plays.length > 0 && resumed.plays.every((p) => p.endsWith(':running'))
-    && afterGpu < beforeGpu * 0.5 && hidden.gpu < 1.5;
+    && after.total <= before.total * 0.5 && after.gpu <= before.gpu * 0.5 && hidden.gpu < 1.5;
   console.log(ok ? 'PASS' : 'FAIL');
   if (!ok) process.exitCode = 1;
 } finally {
