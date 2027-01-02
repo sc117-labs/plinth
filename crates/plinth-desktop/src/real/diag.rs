@@ -336,7 +336,14 @@ async fn build_bundle(app: &Arc<App>, include_engine_log: bool, selection: Optio
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .filter(|p| p.canonicalize().unwrap_or_else(|_| p.clone()).starts_with(&root_c));
-    let run_dir = selected_run.clone().or_else(|| app.run_dir.lock().unwrap().clone());
+    // A selection means this bundle is about that instance/run: when it has no run folder, never
+    // silently borrow the workbench's or another instance's current run.
+    let explicit_selection = selected_alias.is_some() || selection.run_dir.as_deref().is_some_and(|s| !s.trim().is_empty());
+    let run_dir = if explicit_selection {
+        selected_run.clone()
+    } else {
+        app.run_dir.lock().unwrap().clone()
+    };
     let access = run_dir.as_ref().map(|d| access_summary(&d.join("access.jsonl"), 100)).unwrap_or_default();
     let engine_log = if include_engine_log { run_dir.as_ref().map(|d| redacted_tail(&d.join("stderr.log"), 300)) } else { None };
     let selected_launch = selected_run.as_ref().map(|d| {
@@ -344,7 +351,11 @@ async fn build_bundle(app: &Arc<App>, include_engine_log: bool, selection: Optio
         let json = std::fs::read_to_string(d.join("launch.json")).ok();
         redact(bat.or(json).as_deref().unwrap_or(""))
     });
-    let launch = selected_launch.unwrap_or_else(|| app.launch_spec.lock().unwrap().clone().map(|s| redact(&s)).unwrap_or_default());
+    let launch = match selected_launch {
+        Some(text) => text,
+        None if explicit_selection => String::new(),
+        None => app.launch_spec.lock().unwrap().clone().map(|s| redact(&s)).unwrap_or_default(),
+    };
     let inst = if let Some(alias) = &selected_alias {
         let p = root.join("instances").join(format!("{alias}.json"));
         redact_json(
@@ -813,6 +824,36 @@ mod tests {
         assert!(summary.contains("Selected instance: alpha") && summary.contains("Selected run:"), "{summary}");
         assert!(launch.contains("ALPHA-LAUNCH-CONTROL"), "launch.txt is the selected run's: {launch}");
         assert!(engine.contains("ALPHA-RUN-CONTROL"), "engine log is the selected run's: {engine}");
+
+        // A selected instance with no run folder must not borrow the workbench's current run.
+        let other_run = root.join("runs/other");
+        std::fs::create_dir_all(&other_run).unwrap();
+        std::fs::write(other_run.join("stderr.log"), "OTHER-RUN-CONTROL
+").unwrap();
+        std::fs::write(other_run.join("launch.bat"), "echo OTHER-LAUNCH-CONTROL
+").unwrap();
+        *app.run_dir.lock().unwrap() = Some(other_run);
+        *app.launch_spec.lock().unwrap() = Some("--tag OTHER-SPEC-CONTROL".into());
+        let no_run = DiagSelection { run_dir: None, instance: Some("alpha".into()) };
+        let p2 = preview_with(&app, true, Some(no_run.clone())).await.unwrap();
+        let out2 = export_previewed_with(&app, p2["preview_id"].as_str(), true, Some(no_run)).await.unwrap();
+        let mut zip2 = zip::ZipArchive::new(std::io::Cursor::new(std::fs::read(out2["path"].as_str().unwrap()).unwrap())).unwrap();
+        let mut summary2 = String::new();
+        let mut launch2 = String::new();
+        for i in 0..zip2.len() {
+            let mut entry = zip2.by_index(i).unwrap();
+            let name = entry.name().unwrap().to_string();
+            let mut text = String::new();
+            entry.read_to_string(&mut text).unwrap();
+            assert_ne!(name, "engine-stderr.log", "no other run's engine log is included");
+            match name.as_str() {
+                "summary.txt" => summary2 = text,
+                "launch.txt" => launch2 = text,
+                _ => {}
+            }
+        }
+        assert!(summary2.contains("Selected instance: alpha") && summary2.contains("ALPHA-CONTROL-FAILED"), "{summary2}");
+        assert!(!summary2.contains("OTHER-RUN-CONTROL") && !launch2.contains("OTHER-"), "no other run's data: {summary2} / {launch2}");
     }
 
     /// Runs the real `export`, opens the zip again and checks every entry: the desktop log queue really reaches
