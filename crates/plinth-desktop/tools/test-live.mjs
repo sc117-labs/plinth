@@ -1558,9 +1558,42 @@ test('task activity: elapsed, steps, add-a-line by typing or voice, and the hang
   assert.match(readFileSync(path.join(desktop, 'src/lib.rs'), 'utf8'), /mock_audio::live_task_line/);
   assert.match(css, /\.live-task-add/);
   assert.match(css, /\.live-task-lines/);
-  // Running task cards use the normal card gap, and the orb hides whole instead of being clipped.
+  // One compact shown task card keeps the normal card gap; the orb module is never hidden by a card.
   assert.match(css, /\.live-agent-panel \{[^}]*gap: var\(--layout-card-gap\)/);
-  assert.match(css, /\.live-room:has\(\.live-agent-run\) \.live-orb-module \{ display: none; \}/);
+  assert.doesNotMatch(css, /\.live-orb-module \{ display: none; \}/);
+  assert.match(css, /\.live-room:not\(\[data-avatar="chan"\]\):has\(:where\(\.live-agent-run:not\(\[hidden\]\)\)\) \.live-orb \{[^}]*width: 6rem/);
+  assert.match(css, /\.live-agent-panel \.live-agent-run \{[^}]*padding: var\(--space-12\);[^}]*gap: var\(--space-4\)/);
+  // The deck shows one card at a time, with a chip row above the message box and a flagged approval chip.
+  assert.match(view, /export function taskChipsHtml\(entries, selectedKey/);
+  assert.match(view, /data-action="live-task-select" data-task-key=/);
+  assert.match(view, /aria-pressed="\$\{pressed\}"/);
+  assert.match(view, /data-pending="true"/);
+  assert.match(view, /data-chip-elapsed=/);
+  assert.match(view, /live\.task_chip_approval/);
+  assert.match(view, /data-deck-card="run:\$\{esc\(run\.run_id\)\}"/);
+  assert.match(view, /data-deck-card="web:\$\{esc\(task\.id\)\}"/);
+  assert.match(screen, /taskDeckEntries\(\{ confirms: state\.confirms, agentCards: call\.agentCards, run, webTasks: call\.webTasks \}\)/);
+  assert.match(screen, /resolveTaskDeck\(\{/);
+  assert.match(screen, /focusedInShown \|\| activeIsTyping \|\| pointerInOverlay/);
+  assert.match(screen, /card\.hidden = card\.dataset\.deckCard !== view\.deckSelected/);
+  assert.match(screen, /chips\.hidden = entries\.length < 2/);
+  assert.match(screen, /'live-task-select': \(b\) => \{/);
+  assert.match(screen, /view\.deckSelected = key;/);
+  assert.match(screen, /class="live-task-chips" id="live-task-chips"/);
+  assert.match(screen, /role="group" aria-label="\$\{ta\('live\.task_chip_group'\)\}"/);
+  assert.match(screen, /data-deck-card="confirm:\$\{esc\(id\)\}"/);
+  assert.match(css, /\.live-task-chips \{[^}]*overflow-x: auto/);
+  assert.match(css, /\.live-task-chip\[aria-pressed="true"\]/);
+  assert.match(css, /\.live-task-chip\[data-pending="true"\]/);
+  assert.match(css, /@media \(max-height: 500px\) \{[\s\S]*?\.live-room\[data-avatar="chan"\]:has\(\.live-task-chips:not\(\[hidden\]\)\) \.live-stage-status \{ display: none; \}/);
+  // A running task shows the 117 work pose, and switching chips only hides cards, never clearing drafts.
+  assert.match(screen, /tasksActive: session\.hasRunningTasks\(\)/);
+  assert.match(readFileSync(path.join(ui, 'js/live/avatar-stage.js'), 'utf8'), /snapshot\.tasksActive === true/);
+  const selectAction = screen.slice(screen.indexOf("'live-task-select':"), screen.indexOf("'live-task-line':"));
+  assert.doesNotMatch(selectAction, /taskLineDrafts|agentDrafts/);
+  assert.match(screen, /call\.taskLineDrafts\.set\(e\.target\.dataset\.taskLineInput, e\.target\.value\)/);
+  assert.match(screen, /const draftOf = \(id\) => call\.taskLineDrafts\.get\(id\) \|\| ''/);
+  assert.match(view, /draft \? ` value="\$\{esc\(String\(draft\)\)\}"` : ''/);
 
   // Web task cards live outside the call state and update from live.web.status.
   assert.match(call, /webTasks: \[\]/);
@@ -1665,7 +1698,7 @@ test('task activity: elapsed, steps, add-a-line by typing or voice, and the hang
   assert.match(screen, /session\.hasRunningTasks\(\)/);
   assert.match(screen, /live\.pill_task_running/);
 
-  for (const key of ['live.task_steps', 'live.task_line_placeholder', 'live.task_line_label', 'live.task_line_send', 'live.task_line_added', 'live.task_line_failed', 'live.web_state_running', 'live.web_state_done', 'live.web_state_failed', 'live.web_state_cancelled', 'live.end_tasks_title', 'live.end_tasks_body', 'live.end_tasks_keep', 'live.end_tasks_stop', 'live.pill_task_running', 'msg.live_task_line_no_task', 'msg.live_task_line_stopping', 'msg.live_task_line_invalid']) {
+  for (const key of ['live.task_steps', 'live.task_line_placeholder', 'live.task_line_label', 'live.task_line_send', 'live.task_line_added', 'live.task_line_failed', 'live.task_chip_group', 'live.task_chip_approval', 'live.web_state_running', 'live.web_state_done', 'live.web_state_failed', 'live.web_state_cancelled', 'live.end_tasks_title', 'live.end_tasks_body', 'live.end_tasks_keep', 'live.end_tasks_stop', 'live.pill_task_running', 'msg.live_task_line_no_task', 'msg.live_task_line_stopping', 'msg.live_task_line_invalid']) {
     assert.ok(zh[key] && en[key], key);
     assert.doesNotMatch(String(zh[key]), /\u3002/, key);
   }
@@ -1677,4 +1710,76 @@ test('task activity: elapsed, steps, add-a-line by typing or voice, and the hang
   assert.ok(en['live.end_tasks_body'].length <= 40, 'the English dialog body stays one short line');
   assert.match(zh['live.end_tasks_body'], /拒绝/);
   assert.match(en['live.end_tasks_body'], /refused/i);
+});
+
+test('task deck: switching, approval auto-switch safety and draft preservation', async () => {
+  const { taskDeckEntries, resolveTaskDeck } = await import(pathToFileURL(path.join(ui, 'js/live/taskdeck.js')).href);
+  const confirms = [{ id: 'conf-1', kind: 'web_search', query: 'q' }];
+  const agentCards = [
+    { id: 'agent-perm-1', kind: 'agent_permission', agent: { id: 'pi', name: 'Pi' }, action: 'execute' },
+    { id: 'agent-task-1', kind: 'agent_task', agent: { id: 'pi', name: 'Pi' }, task: 'run' },
+  ];
+  const run = { run_id: 'run-1', state: 'running', started_ms: Date.now() };
+  const webTasks = [{ id: 'web-1', state: 'running', started_ms: Date.now() }, { id: 'web-2', state: 'running', started_ms: Date.now() }];
+  const entries = taskDeckEntries({ confirms, agentCards, run, webTasks });
+  assert.deepEqual(entries.map((e) => e.key), ['confirm:conf-1', 'confirm:agent-perm-1', 'confirm:agent-task-1', 'run:run-1', 'web:web-1', 'web:web-2']);
+  assert.deepEqual(entries.map((e) => e.pendingApproval), [true, true, true, false, false, false]);
+  assert.ok(entries.every((e) => e.key.startsWith('confirm:') || e.key.startsWith('run:') || e.key.startsWith('web:')));
+
+  // Initial selection prefers a pending approval.
+  let s = resolveTaskDeck({ entries, selected: null, knownApprovals: [] });
+  assert.equal(s.selected, 'confirm:conf-1');
+  assert.equal(s.changed, true);
+  assert.deepEqual(s.freshApprovals, ['confirm:conf-1', 'confirm:agent-perm-1', 'confirm:agent-task-1']);
+
+  // Clicking a chip selects that card and stays there across refreshes.
+  s = resolveTaskDeck({ entries, selected: 'web:web-1', knownApprovals: s.knownApprovals });
+  assert.equal(s.selected, 'web:web-1');
+  assert.equal(s.changed, false);
+  assert.deepEqual(s.freshApprovals, []);
+
+  // A new pending approval switches automatically only when safe and the shown card is not itself pending.
+  const newApproval = { id: 'agent-perm-2', kind: 'agent_permission', agent: { id: 'pi', name: 'Pi' }, action: 'edit' };
+  const withNew = taskDeckEntries({ confirms, agentCards: [...agentCards, newApproval], run, webTasks });
+  const known = ['confirm:conf-1', 'confirm:agent-perm-1', 'confirm:agent-task-1'];
+  s = resolveTaskDeck({ entries: withNew, selected: 'web:web-1', knownApprovals: known });
+  assert.equal(s.selected, 'confirm:agent-perm-2');
+  assert.equal(s.changed, true);
+  assert.deepEqual(s.freshApprovals, ['confirm:agent-perm-2']);
+
+  // Typing, focus in the shown card or pointer over it blocks the auto-switch; the chip stays flagged for later.
+  s = resolveTaskDeck({ entries: withNew, selected: 'web:web-1', knownApprovals: known, blocked: true });
+  assert.equal(s.selected, 'web:web-1');
+  assert.equal(s.changed, false);
+  assert.ok(s.knownApprovals.includes('confirm:agent-perm-2'));
+  s = resolveTaskDeck({ entries: withNew, selected: 'web:web-1', knownApprovals: s.knownApprovals, blocked: false });
+  assert.equal(s.selected, 'web:web-1', 'a blocked approval is not yanked in later on its own');
+
+  // While a pending approval is shown, another approval never replaces it.
+  const third = { id: 'agent-perm-3', kind: 'agent_permission', agent: { id: 'pi', name: 'Pi' }, action: 'read' };
+  const withTwoNew = taskDeckEntries({ confirms, agentCards: [...agentCards, newApproval, third], run, webTasks });
+  s = resolveTaskDeck({ entries: withTwoNew, selected: 'confirm:agent-perm-2', knownApprovals: [...known, 'confirm:agent-perm-2'] });
+  assert.equal(s.selected, 'confirm:agent-perm-2');
+  assert.deepEqual(s.freshApprovals, ['confirm:agent-perm-3']);
+
+  // A removed selected card falls back to a pending approval first, else the first task.
+  s = resolveTaskDeck({ entries: withNew, selected: 'web:gone', knownApprovals: [...known, 'confirm:agent-perm-2'] });
+  assert.equal(s.selected, 'confirm:conf-1');
+  const single = taskDeckEntries({ webTasks: [webTasks[0]] });
+  assert.equal(single.length, 1);
+  s = resolveTaskDeck({ entries: single, selected: null, knownApprovals: [] });
+  assert.equal(s.selected, 'web:web-1');
+  assert.equal(resolveTaskDeck({ entries: single, selected: 'web:web-1', knownApprovals: [] }).selected, 'web:web-1');
+
+  // Switching only changes which card is shown; drafts live in call.taskLineDrafts/agentDrafts and are restored into markup.
+  const screen = readFileSync(path.join(ui, 'js/screens/live.js'), 'utf8');
+  const view = readFileSync(path.join(ui, 'js/live/agentview.js'), 'utf8');
+  const selectAction = screen.slice(screen.indexOf("'live-task-select':"), screen.indexOf("'live-task-line':"));
+  assert.doesNotMatch(selectAction, /taskLineDrafts|agentDrafts/);
+  assert.match(screen, /const draftOf = \(id\) => call\.taskLineDrafts\.get\(id\) \|\| ''/);
+  assert.match(screen, /runHtml\(run, draftOf\(run\?\.run_id\)\) \+ webTasksHtml\(call\.webTasks, call\.taskLineDrafts\)/);
+  assert.match(screen, /call\.taskLineDrafts\.set\(e\.target\.dataset\.taskLineInput, e\.target\.value\)/);
+  assert.match(screen, /call\.agentDrafts\.set\(id, e\.target\.value\)/);
+  assert.match(view, /value="\$\{esc\(String\(draft\)\)\}"/);
+  assert.match(screen, /syncAgentCards\(agentCardsBox, call\.agentCards, call\.agentDrafts\)/);
 });

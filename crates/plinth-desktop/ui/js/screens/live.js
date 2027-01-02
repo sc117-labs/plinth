@@ -9,7 +9,8 @@ import { composing } from '../compose.js';
 import { liveStats, formatFigure, captionText, visibleTools } from '../live/protocol.js';
 import { createCaptionView } from '../live/captions.js';
 import * as session from '../live/call.js';
-import { syncAgentCards, runHtml, webTasksHtml, elapsedText, paintAgentSettings, stateText, actionText as agentActionText, TERMINAL } from '../live/agentview.js';
+import { syncAgentCards, runHtml, webTasksHtml, taskChipsHtml, elapsedText, paintAgentSettings, stateText, actionText as agentActionText, TERMINAL } from '../live/agentview.js';
+import { taskDeckEntries, resolveTaskDeck } from '../live/taskdeck.js';
 import { settingsBody, statusHtml, inUseHtml, setTier, getTier, contextWarnKey, advancedBody } from '../live/settings.js';
 import { setupView, setupPanelHtml, setupPiNoteHtml } from '../live/setup.js';
 import { orbModuleHtml, orbStateFor, applyOrbModule } from '../live/orb.js';
@@ -189,6 +190,7 @@ function drawShell(root, status) {
         <section id="live-confirms" class="live-confirms" aria-live="polite"><div id="live-cards"></div><div id="live-agent-cards"></div></section>
       </div>
       <footer class="live-dock">
+        <div class="live-task-chips" id="live-task-chips" role="group" aria-label="${ta('live.task_chip_group')}" hidden></div>
         <div class="live-type" id="live-type-row" hidden>
           <input class="live-type-input" id="live-type-input" type="text" maxlength="2000" autocomplete="off" spellcheck="false" placeholder="${ta('live.type_placeholder')}" aria-label="${ta('live.type_label')}">
           <button type="button" class="btn btn-outline sm live-type-send" id="live-type-send" data-action="live-type-send">${ico('send', true)}<span>${esc(t('live.type_send'))}</span></button>
@@ -680,7 +682,7 @@ function confirmCardHtml(card) {
   }
   const typing = !!call.typing;
   const hintKey = typing ? 'live.confirm_type_or_click' : 'live.confirm_speak_or_click';
-  return `<article class="card live-confirm-card" data-confirm-id="${esc(id)}" tabindex="-1">
+  return `<article class="card live-confirm-card" data-confirm-id="${esc(id)}" data-deck-card="confirm:${esc(id)}" tabindex="-1">
     <header>
       <span class="badge sand plain">${esc(t('live.confirm_needed'))}</span>
       <h2 class="t-card-title">${esc(title)}</h2>${info.length ? infoButton(info, 'live.info', id) : ''}
@@ -822,30 +824,66 @@ function refreshDynamic(root) {
       + `<span>${esc(t('live.unit_count'))} <strong>${esc(String(s.unitCount))}</strong></span>`);
   }
   const confirms = $('#live-cards', root);
-  if (confirms) {
-    const fresh = state.confirms.some((c) => !confirms.querySelector(`[data-confirm-id="${CSS.escape(String(c.id))}"]`));
-    setHtml(confirms, state.confirms.map(confirmCardHtml).join(''));
-    const agentCard = syncAgentCards($('#live-agent-cards', root), call.agentCards, call.agentDrafts);
-    if (fresh || agentCard) {
-      // A new card must be seen and clicked: nothing may stay on top of it.
-      for (const id of ['#dlg-live-log', '#dlg-live-settings', '#dlg-live-personalize']) {
-        const dlg = $(id, root);
-        if (dlg?.open) closeDlg(dlg);
-      }
-      // Typing in a task is not interrupted by the next card.
-      if (!document.activeElement?.matches?.('.live-agent-task')) (agentCard || confirms.querySelector('.live-confirm-card'))?.focus({ preventScroll: true });
-    }
-  }
+  const agentCardsBox = $('#live-agent-cards', root);
   const run = session.visibleRun();
   const activeLine = document.activeElement?.matches?.('[data-task-line-input]')
     ? { id: document.activeElement.dataset.taskLineInput, value: document.activeElement.value, start: document.activeElement.selectionStart, end: document.activeElement.selectionEnd }
     : null;
+  const focusedChip = document.activeElement?.matches?.('.live-task-chip') ? document.activeElement.dataset.taskKey : null;
+  const entries = taskDeckEntries({ confirms: state.confirms, agentCards: call.agentCards, run, webTasks: call.webTasks });
+  const prevSelected = view.deckSelected;
+  const shownCard = prevSelected
+    ? root.querySelector(`.live-overlay [data-deck-card="${CSS.escape(String(prevSelected))}"]:not([hidden])`)
+    : null;
+  const activeEl = document.activeElement;
+  const focusedInShown = !!(shownCard && activeEl && shownCard.contains(activeEl));
+  const activeIsTyping = !!(activeEl && root.contains(activeEl) && (activeEl.matches?.('input, textarea, select, [contenteditable="true"]') || activeEl.isContentEditable));
+  const overlayEl = $('.live-overlay', root);
+  const pointerInOverlay = !!(overlayEl && (overlayEl.matches?.(':hover') || shownCard?.matches?.(':hover')));
+  const deck = resolveTaskDeck({
+    entries,
+    selected: prevSelected,
+    knownApprovals: [...view.deckKnownApprovals],
+    blocked: focusedInShown || activeIsTyping || pointerInOverlay,
+  });
+  view.deckSelected = deck.selected;
+  view.deckKnownApprovals = new Set(deck.knownApprovals);
+
+  const oldConfirmIds = new Set([...(confirms?.children || [])].map((node) => node.dataset.confirmId));
+  const freshConfirmKeys = state.confirms.filter((card) => !oldConfirmIds.has(String(card.id))).map((card) => `confirm:${card.id}`);
+  const oldAgentIds = new Set([...(agentCardsBox?.children || [])].map((node) => node.dataset.confirmId));
+  const freshAgentKeys = call.agentCards.filter((card) => !oldAgentIds.has(String(card.id))).map((card) => `confirm:${card.id}`);
+  const freshPending = freshConfirmKeys.length > 0 || freshAgentKeys.length > 0;
+
+  if (confirms) setHtml(confirms, state.confirms.map(confirmCardHtml).join(''));
+  if (agentCardsBox) syncAgentCards(agentCardsBox, call.agentCards, call.agentDrafts);
   const draftOf = (id) => call.taskLineDrafts.get(id) || '';
   setHtml($('#live-agent-run', root), runHtml(run, draftOf(run?.run_id)) + webTasksHtml(call.webTasks, call.taskLineDrafts));
-  setText($('[data-agent-elapsed]', root), elapsedText(run));
-  for (const task of call.webTasks) {
-    const node = root.querySelector(`[data-task-id="${CSS.escape(String(task.id))}"] [data-web-elapsed]`);
-    if (node) node.textContent = elapsedText(task);
+  for (const card of root.querySelectorAll('.live-overlay [data-deck-card]')) {
+    card.hidden = card.dataset.deckCard !== view.deckSelected;
+  }
+  const chips = $('#live-task-chips', root);
+  if (chips) {
+    const chipScroll = chips.scrollLeft;
+    const chipHtml = taskChipsHtml(entries, view.deckSelected);
+    if (setHtml(chips, chipHtml)) chips.scrollLeft = chipScroll;
+    chips.hidden = entries.length < 2;
+  }
+  paintTaskElapsed(root, run);
+
+  if (freshPending) {
+    // A new card must be seen and clicked: nothing may stay on top of it.
+    for (const id of ['#dlg-live-log', '#dlg-live-settings', '#dlg-live-personalize']) {
+      const dlg = $(id, root);
+      if (dlg?.open) closeDlg(dlg);
+    }
+    const freshKey = [...freshConfirmKeys, ...freshAgentKeys].includes(view.deckSelected) ? view.deckSelected : null;
+    if (freshKey) {
+      const node = root.querySelector(`.live-overlay [data-deck-card="${CSS.escape(String(freshKey))}"]`);
+      const nowActive = document.activeElement;
+      const typing = !!nowActive && (nowActive.matches?.('input, textarea, select, [contenteditable="true"]') || nowActive.isContentEditable);
+      if (node && !node.hidden && !focusedInShown && !pointerInOverlay && !typing) node.focus({ preventScroll: true });
+    }
   }
   if (activeLine) {
     const input = root.querySelector(`[data-task-line-input="${CSS.escape(String(activeLine.id))}"]`);
@@ -854,6 +892,9 @@ function refreshDynamic(root) {
       input.focus({ preventScroll: true });
       try { input.setSelectionRange(activeLine.start, activeLine.end); } catch { /* not a text selection */ }
     }
+  }
+  if (focusedChip) {
+    root.querySelector(`.live-task-chip[data-task-key="${CSS.escape(String(focusedChip))}"]`)?.focus({ preventScroll: true });
   }
   if (run && TERMINAL.includes(run.state)) call.agentSeen = run.run_id;
   paintAgentSettings(root, call.agents, call.agentConnect);
@@ -882,6 +923,25 @@ function refreshDynamic(root) {
   const mini = $('#live-downloads-mini', root);
   const shown = dl.filter(([, p]) => p.status === 'running' || p.status === 'failed');
   if (setHtml(mini, shown.map(downloadRowHtml).join(''))) applyVars(mini);
+}
+
+/** Paint every elapsed label, including the chip row, from the same clock. */
+function paintTaskElapsed(root, run = session.visibleRun()) {
+  if (!root) return;
+  const node = root.querySelector('[data-agent-elapsed]');
+  if (node) node.textContent = elapsedText(run);
+  for (const task of call.webTasks) {
+    const tNode = root.querySelector(`[data-task-id="${CSS.escape(String(task.id))}"] [data-web-elapsed]`);
+    if (tNode) tNode.textContent = elapsedText(task);
+  }
+  for (const chip of root.querySelectorAll('[data-chip-elapsed]')) {
+    const key = chip.dataset.chipElapsed;
+    if (key === `run:${run?.run_id}`) chip.textContent = elapsedText(run);
+    else {
+      const task = call.webTasks.find((item) => `web:${item.id}` === key);
+      if (task) chip.textContent = elapsedText(task);
+    }
+  }
 }
 
 function downloadRowHtml([taskId, p]) {
@@ -1011,6 +1071,7 @@ function paintOrb(root) {
       error: call.state.status === 'error' || !!call.state.error,
       tools: call.state.tools,
       agentRun: session.visibleRun(),
+      tasksActive: session.hasRunningTasks(),
       reducedMotion: prefersReducedMotion(),
     });
   }
@@ -1228,14 +1289,7 @@ session.subscribe((what, ev) => {
 // The elapsed time of a running task moves once a second while the page shows it.
 globalThis.setInterval?.(() => {
   const root = view ? el() : null;
-  if (!root) return;
-  const run = session.visibleRun();
-  const node = run && !TERMINAL.includes(run.state) ? root.querySelector('[data-agent-elapsed]') : null;
-  if (node) node.textContent = elapsedText(run);
-  for (const task of call.webTasks) {
-    const tNode = root.querySelector(`[data-task-id="${CSS.escape(String(task.id))}"] [data-web-elapsed]`);
-    if (tNode) tNode.textContent = elapsedText(task);
-  }
+  if (root) paintTaskElapsed(root);
 }, 1000)?.unref?.();
 // A deploy that finishes while another page is open is announced there.
 session.subscribe((what) => {
@@ -1712,6 +1766,13 @@ const ACTIONS = {
   },
   'live-agent-stop': (b) => { void agentAction(() => session.stopAgent(b?.dataset?.id || null)); },
   'live-agent-dismiss': () => { session.dismissRun(); },
+  'live-task-select': (b) => {
+    const key = b?.dataset?.taskKey || '';
+    if (!view || !key) return;
+    view.deckSelected = key;
+    refresh(el());
+    el()?.querySelector(`.live-task-chip[data-task-key="${CSS.escape(key)}"]`)?.focus();
+  },
   'live-task-line': (b) => { void sendTaskLine(b.dataset.id); },
   'live-web-dismiss': (b) => { session.dismissWebTask(b.dataset.id); },
   'live-agent-connect': (b) => { void session.connectAgent(b.dataset.id); },
@@ -1912,7 +1973,7 @@ export async function render() {
     call.state.status = 'error';
     call.state.error = { detail: listenError };
   }
-  view = { paramsDirty: false, paramsEdited: new Set(), lvl: 0, raf: 0, lastVoiceAt: -Infinity, off: null, history: null, historyState: 'loading', historyError: null, openConv: null, convEntries: null, convEntriesError: null, rawOpen: new Set(), audioOpen: false, audioTimer: 0, audioProbe: null, audioProbeDevice: null, audioProbeSig: '', audioProbePendingSig: null, audioProbeFailedSig: '', audioProbeGen: 0, audioLive: false, pet: null, caption: createCaptionView() };
+  view = { paramsDirty: false, paramsEdited: new Set(), lvl: 0, raf: 0, lastVoiceAt: -Infinity, off: null, history: null, historyState: 'loading', historyError: null, openConv: null, convEntries: null, convEntriesError: null, rawOpen: new Set(), audioOpen: false, audioTimer: 0, audioProbe: null, audioProbeDevice: null, audioProbeSig: '', audioProbePendingSig: null, audioProbeFailedSig: '', audioProbeGen: 0, audioLive: false, pet: null, caption: createCaptionView(), deckSelected: null, deckKnownApprovals: new Set() };
   session.restoreFromStatus(status);
   drawShell(root, status);
   paintAvatarPreviews(root);

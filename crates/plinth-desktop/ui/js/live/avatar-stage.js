@@ -231,7 +231,8 @@ export function createAvatarController({ seed = 117, onChange = null } = {}) {
     // Drop transient overlays once their timeline ended.
     if (transient && Object.hasOwn(TRANSIENT_MS, transient.mode) && now - transient.since >= TRANSIENT_MS[transient.mode]) transient = null;
 
-    const agentActive = !!run && !['done', 'failed', 'stopped'].includes(run.state);
+    // A coding-agent run or any running task card (including a web search) shows the work pose.
+    const agentActive = (!!run && !['done', 'failed', 'stopped'].includes(run.state)) || snapshot.tasksActive === true;
     const computed = dragging ? 'drag' : liveAvatarBaseMode({
       orbMode: snapshot.orbMode || 'idle',
       setupMode: snapshot.setupMode || '',

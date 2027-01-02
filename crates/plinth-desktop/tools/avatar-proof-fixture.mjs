@@ -206,6 +206,13 @@ export function avatarProofSeed(cfg) {
       emit('live://event', { type: 'live.stopped' });
       return makeStatus(window.__mockLive.mode);
     },
+    live_stop_choice: (req) => {
+      window.__mockLive.engineRunning = !!req.keep_tasks;
+      window.__mockLive.session = null;
+      window.__mockLive.mode = 'ready';
+      emit('live://event', { type: 'live.stopped' });
+      return makeStatus(window.__mockLive.mode);
+    },
     live_append_audio: () => ({ ok: true }),
     live_send_text: () => ({ ok: true }),
     live_set_typing: () => ({ ok: true }),

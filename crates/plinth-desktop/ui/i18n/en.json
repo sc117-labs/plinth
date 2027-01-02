@@ -5276,6 +5276,8 @@
   "live.task_line_send": "Add",
   "live.task_line_added": "Added",
   "live.task_line_failed": "Could not add: {detail}",
+  "live.task_chip_group": "Tasks",
+  "live.task_chip_approval": "Needs approval",
   "live.web_state_running": "Searching",
   "live.web_state_done": "Search done",
   "live.web_state_failed": "Search failed",

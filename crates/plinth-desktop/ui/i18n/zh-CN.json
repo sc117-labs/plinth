@@ -5276,6 +5276,8 @@
   "live.task_line_send": "加进去",
   "live.task_line_added": "已补充",
   "live.task_line_failed": "没加进去：{detail}",
+  "live.task_chip_group": "任务",
+  "live.task_chip_approval": "需要批准",
   "live.web_state_running": "搜索中",
   "live.web_state_done": "搜索完成",
   "live.web_state_failed": "搜索失败",
