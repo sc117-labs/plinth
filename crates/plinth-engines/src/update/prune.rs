@@ -1375,21 +1375,29 @@ mod tests {
     #[cfg(unix)]
     struct ChildGuard(Option<std::process::Child>);
 
-    /// Runs the copied system sleep executable from its fixture path with argv[0] = `sleep`.
-    /// Ubuntu 26.04 ships `/bin/sleep` as a multi-call coreutils binary that chooses its applet
-    /// from argv[0]; the copied file is deliberately named after the server, so without `arg0`
-    /// the multi-call binary would exit immediately instead of holding the fixture executable.
+    /// A real, self-contained server executable from this workspace (`plinth_fake_engine`) is
+    /// copied into the old build; it stays running on an ephemeral loopback port until killed,
+    /// so the fixture does not depend on host utilities such as a multi-call `/bin/sleep`.
     #[cfg(unix)]
-    fn spawn_sleep_holder(server: &Path) -> std::process::Child {
-        use std::os::unix::process::CommandExt;
+    fn unix_server_helper() -> PathBuf {
+        let helper = crate::contract::fake::helper_executable();
+        assert!(
+            helper.is_file(),
+            "the plinth_fake_engine helper is required for the isolated Unix running-build fixture: build `plinth_fake_engine` first ({})",
+            helper.display()
+        );
+        helper
+    }
+
+    #[cfg(unix)]
+    fn spawn_holding_server(server: &Path) -> std::process::Child {
         std::process::Command::new(server)
-            .arg0("sleep")
-            .arg("30")
+            .args(["--port", "0"])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
-            .expect("the isolated copied executable starts from the old build")
+            .expect("the isolated copied server executable starts from the old build")
     }
 
     #[cfg(unix)]
@@ -1408,15 +1416,11 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let lib = fixture_library(&t);
         builds::test_build(&lib, "b90", Backend::Cpu, &[]);
-        let sleep = ["/bin/sleep", "/usr/bin/sleep"]
-            .iter()
-            .map(Path::new)
-            .find(|p| p.is_file())
-            .expect("a real sleep executable is required for the isolated Unix running-build fixture");
-        replace_server_and_record(&lib, "b100", sleep);
+        let helper = unix_server_helper();
+        replace_server_and_record(&lib, "b100", &helper);
         let old = lib.build_dir(EngineId::LlamaCpp, "b100-cpu");
         let server = old.join(builds::server_exe_name());
-        let child = spawn_sleep_holder(&server);
+        let child = spawn_holding_server(&server);
         let mut guard = ChildGuard(Some(child));
         std::thread::sleep(std::time::Duration::from_millis(150));
         assert!(guard.0.as_mut().unwrap().try_wait().unwrap().is_none(), "the fixture executable is still running");
@@ -1444,12 +1448,8 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let lib = fixture_library(&t);
         builds::test_build(&lib, "b90", Backend::Cpu, &[]);
-        let sleep = ["/bin/sleep", "/usr/bin/sleep"]
-            .iter()
-            .map(Path::new)
-            .find(|p| p.is_file())
-            .expect("a real sleep executable is required for the isolated Unix running-build fixture");
-        replace_server_and_record(&lib, "b100", sleep);
+        let helper = unix_server_helper();
+        replace_server_and_record(&lib, "b100", &helper);
         let old = lib.build_dir(EngineId::LlamaCpp, "b100-cpu");
         let server_name = builds::server_exe_name();
         let slot: std::sync::Arc<std::sync::Mutex<Option<std::process::Child>>> = std::sync::Arc::new(std::sync::Mutex::new(None));
@@ -1457,7 +1457,7 @@ mod tests {
         let server_name_for_hook = server_name.clone();
         set_before_delete_hook(move |quarantine| {
             let server = quarantine.join(&server_name_for_hook);
-            let child = spawn_sleep_holder(&server);
+            let child = spawn_holding_server(&server);
             *slot_for_hook.lock().unwrap() = Some(child);
             std::thread::sleep(std::time::Duration::from_millis(150));
         });
