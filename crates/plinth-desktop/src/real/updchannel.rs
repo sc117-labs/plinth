@@ -200,7 +200,15 @@ struct Attempt {
 /// Fetch through the ordered sources and return the first manifest that passes the signature and gate.
 pub async fn fetch(app: &App, h: &AppHandle, channel: &Channel) -> Result<Verified, Coded> {
     let installed = h.package_info().version.to_string();
-    let last = load_state(app);
+    // Reading the state takes a cross-process file lock and may wait on disk/another check: keep it off the Tokio
+    // worker so a slow or contended lock cannot delay unrelated async work. Unreadable/missing state is still "none".
+    let last = match load_state_off_thread(state_path(app)).await {
+        Ok(state) => state,
+        Err(e) => {
+            app.log(h, "warn", "update", format!("The accepted update manifest could not be read: {e}"));
+            None
+        }
+    };
     let now = now_unix();
     let mut failures: Vec<Attempt> = Vec::new();
     for source in &channel.sources {
@@ -213,7 +221,9 @@ pub async fn fetch(app: &App, h: &AppHandle, channel: &Channel) -> Result<Verifi
                     let tried: Vec<&str> = failures.iter().map(|f| f.label.as_str()).collect();
                     app.log(h, "warn", "update", format!("The update manifest came from {} after {} did not answer with a usable one", source.label, tried.join(", ")));
                 }
-                if let Err(e) = save_state(app, v.state()) {
+                // The save also waits for the cross-process lock and fsyncs the new state; run it on the blocking pool.
+                let state = v.state().clone();
+                if let Err(e) = save_state_off_thread(state_path(app), state).await {
                     app.log(h, "warn", "update", format!("The accepted manifest could not be recorded: {e}"));
                 }
                 return Ok(v);
@@ -354,18 +364,35 @@ fn state_path(app: &App) -> PathBuf {
 /// the state file open across another check's atomic rename; the lock is optional so a read-only
 /// folder still reads the old record.
 pub fn load_state(app: &App) -> Option<AcceptedState> {
-    let path = state_path(app);
+    load_state_locked(&state_path(app))
+}
+
+fn load_state_locked(path: &Path) -> Option<AcceptedState> {
     if !path.is_file() {
         return None;
     }
-    let _lock = plinth_runtime::settings::lock_json_file(&path).ok();
-    load_state_at(&path)
+    let _lock = plinth_runtime::settings::lock_json_file(path).ok();
+    load_state_at(path)
 }
 
 fn load_state_at(path: &Path) -> Option<AcceptedState> {
     let text = std::fs::read_to_string(path).ok()?;
     let v: Value = serde_json::from_str(&text).ok()?;
     AcceptedState::from_json(&v)
+}
+
+/// Async wrappers used by [`fetch`]: the lock wait and fsync happen inside `spawn_blocking` so a
+/// competing check or slow disk never blocks a Tokio worker. Lock semantics, optional-lock read
+/// fallback, monotonic supersedes and error reporting are the same as the sync functions.
+async fn load_state_off_thread(path: PathBuf) -> Result<Option<AcceptedState>, String> {
+    tokio::task::spawn_blocking(move || load_state_locked(&path)).await.map_err(|e| format!("the update state read task failed: {e}"))
+}
+
+async fn save_state_off_thread(path: PathBuf, state: AcceptedState) -> std::io::Result<()> {
+    match tokio::task::spawn_blocking(move || save_state_at(&path, &state)).await {
+        Ok(result) => result,
+        Err(e) => Err(std::io::Error::other(format!("the update state save task failed: {e}"))),
+    }
 }
 
 /// Keep the newest `{version, pub_date}` so a later start can recognise a replayed manifest. The
@@ -401,7 +428,7 @@ pub fn stamp_check(app: &App) {
 
 #[cfg(test)]
 mod tests {
-    use super::{load_state, read_capped, save_state, state_path, App};
+    use super::{load_state, load_state_off_thread, read_capped, save_state, save_state_off_thread, state_path, App};
     use plinth_core::appupdate::trust::{parse_pub_date, AcceptedState};
     use serde_json::Value;
     use std::sync::{
@@ -515,6 +542,82 @@ mod tests {
         assert_eq!(stored["version"], "0.3.0");
         assert_eq!(stored["pub_date"], "2026-05-21T12:00:00Z");
         assert!(temp_leftovers(path.parent().unwrap()).is_empty(), "concurrent atomic writers leave no temp file behind");
+    }
+
+    fn hold_state_lock(path: &std::path::Path) -> (std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+        use std::sync::mpsc;
+        let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let path = path.to_path_buf();
+        let holder = std::thread::spawn(move || {
+            let held = plinth_runtime::settings::lock_json_file(&path).expect("the helper thread holds the state lock");
+            ready_tx.send(()).unwrap();
+            // A dropped sender or a panicking test also releases the helper promptly instead of holding for 2s.
+            let _ = release_rx.recv_timeout(std::time::Duration::from_secs(2));
+            drop(held);
+        });
+        ready_rx.recv().expect("the helper thread acquired the state lock");
+        (release_tx, holder)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn async_state_read_waiting_for_the_lock_does_not_block_the_tokio_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::for_test(dir.path());
+        let path = state_path(&app);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let saved = accepted("0.3.0", "2026-05-20T12:00:00Z", Some('a'));
+        save_state(&app, &saved).unwrap();
+        let (release, holder) = hold_state_lock(&path);
+        let mut read = Box::pin(load_state_off_thread(path.clone()));
+        let timer_fired = tokio::select! {
+            biased;
+            result = &mut read => panic!("the async state read completed while the lock was still held: {result:?}"),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(80)) => true,
+        };
+        assert!(timer_fired, "a Tokio timer must run on the worker while the blocking state read waits for the lock");
+        release.send(()).unwrap();
+        assert_eq!(read.await.unwrap(), Some(saved));
+        holder.join().unwrap();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn async_state_save_waiting_for_the_lock_does_not_block_the_tokio_worker() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::for_test(dir.path());
+        let path = state_path(&app);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let current = accepted("0.3.0", "2026-05-20T12:00:00Z", Some('a'));
+        let next = accepted("0.3.0", "2026-05-21T12:00:00Z", Some('b'));
+        save_state(&app, &current).unwrap();
+        let (release, holder) = hold_state_lock(&path);
+        let mut save = Box::pin(save_state_off_thread(path.clone(), next.clone()));
+        let timer_fired = tokio::select! {
+            biased;
+            result = &mut save => panic!("the async state save completed while the lock was still held: {result:?}"),
+            _ = tokio::time::sleep(std::time::Duration::from_millis(80)) => true,
+        };
+        assert!(timer_fired, "a Tokio timer must run on the worker while the blocking state save waits for the lock");
+        release.send(()).unwrap();
+        save.await.unwrap();
+        holder.join().unwrap();
+        assert_eq!(load_state(&app), Some(next));
+    }
+
+    #[tokio::test]
+    async fn async_state_error_mapping_and_optional_lock_fallback_are_preserved() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::for_test(dir.path());
+        let path = state_path(&app);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // A directory at the lock path makes the blocking lock-open fail; the original OS error reaches the async caller.
+        std::fs::create_dir(path.with_extension("json.lock")).unwrap();
+        let state = accepted("0.3.0", "2026-05-20T12:00:00Z", Some('a'));
+        let err = save_state_off_thread(path.clone(), state.clone()).await.unwrap_err();
+        assert!(err.raw_os_error().is_some(), "the blocking lock-open error is passed through unchanged: {err}");
+        // A raw state record is still readable through the async read when the optional lock cannot be opened.
+        std::fs::write(&path, serde_json::to_vec(&state.to_json()).unwrap()).unwrap();
+        assert_eq!(load_state_off_thread(path).await.unwrap(), Some(state));
     }
 
     #[tokio::test]
