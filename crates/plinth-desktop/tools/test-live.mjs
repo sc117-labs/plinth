@@ -1021,6 +1021,7 @@ test('local user speech captions show partial text, then a final user transcript
   assert.match(controller, /api\.liveAppendAudio\(audio, i === 0 \? frame : null, modelSpeaking, headphones, shownToken, voiceQuiet, i === 0 && frame \? frameMode : 'none'\)/);
   assert.match(controller, /uplinkPacker\.push\(outUnit\)/);
   assert.match(controller, /const shownToken = call\.shownToken;[\s\S]*?const voiceQuiet = !call\.muted && level <= SPEECH_RMS;/);
+  assert.match(controller, /const mode = capture\.videoMode;[\s\S]*?frame = await capture\.graspFrame\(\); frameMode = mode/);
   const rust = readFileSync(path.join(desktop, 'src/real/live/speech.rs'), 'utf8');
   assert.match(rust, /response\.spoken\.delta/);
   assert.match(rust, /is_audible/);

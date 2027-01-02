@@ -1493,9 +1493,6 @@ pub async fn send_text_for_shown_video(app: &Arc<App>, text: &str, frame_b64: Op
     app.live.typing_nudges.store(0, Ordering::SeqCst);
     app.live.barge_suppress.store(false, Ordering::SeqCst);
     let has_frame = frame_b64.is_some_and(|f| !f.is_empty());
-    if !typing && has_frame && frame_video_mode(video_mode) == "screen" {
-        app.live.screen_detail.store(SCREEN_DETAIL_HOLD_UNITS, Ordering::SeqCst);
-    }
     // The user's typed yes/no answers the currently shown card exactly like speech (the card must have appeared first).
     app.live.voice.note_text_with_token(shown_token);
     let session = app.live.session.lock().await;
@@ -1504,6 +1501,11 @@ pub async fn send_text_for_shown_video(app: &Arc<App>, text: &str, frame_b64: Op
     };
     if s.closed.load(Ordering::SeqCst) {
         return Err(coded("live_no_session", "session is closed"));
+    }
+    // Queue the detail hold while holding the session lock, the same lock append_audio reads and
+    // updates it under, so a concurrent microphone unit cannot overwrite the typed turn's detail.
+    if !typing && has_frame && frame_video_mode(video_mode) == "screen" {
+        app.live.screen_detail.store(SCREEN_DETAIL_HOLD_UNITS, Ordering::SeqCst);
     }
     if !s.conversation_id.is_empty() {
         let _ = conversation::append_entry(app, &s.conversation_id, "user", text, None, None);

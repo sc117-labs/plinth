@@ -651,6 +651,40 @@ async fn screen_frames_use_detail_only_after_a_user_question() {
 }
 
 #[tokio::test]
+async fn typed_screen_detail_waits_for_the_session_lock() {
+    let d = tempfile::tempdir().unwrap();
+    let app = Arc::new(App::for_test(d.path()));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    *app.live.session.lock().await = Some(LiveSession {
+        generation: 1,
+        input_mode: "omni".into(),
+        conversation_id: String::new(),
+        tx,
+        tasks: vec![],
+        input_seq: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        closed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        model: std::path::PathBuf::from("m.gguf"),
+        port: 1,
+    });
+    let jpeg = base64::engine::general_purpose::STANDARD.encode([0xFF, 0xD8, 0xFF, 0xE0, 0, 1, 2, 3]);
+    let held = app.live.session.lock().await;
+    let app2 = app.clone();
+    let jpeg2 = jpeg.clone();
+    let task = tokio::spawn(async move { send_text_with_video(&app2, "屏幕上写的是什么？", Some(&jpeg2), false, Some("screen")).await });
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+    assert_eq!(app.live.screen_detail.load(Ordering::SeqCst), 0, "the typed detail hold waits for the session lock");
+    drop(held);
+    task.await.unwrap().unwrap();
+    assert_eq!(app.live.screen_detail.load(Ordering::SeqCst), SCREEN_DETAIL_HOLD_UNITS);
+    let event: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+    assert_eq!(event["type"], "input.standalone_event");
+    let silence = pcm_unit(&vec![0.0f32; 16000]);
+    append_audio_with_options_and_video(&app, &silence, Some(&jpeg), false, false, Some("screen")).await.unwrap();
+    let sent: Value = serde_json::from_str(&rx.recv().await.unwrap()).unwrap();
+    assert_eq!(sent["input"]["max_slice_nums"], SCREEN_DETAIL_SLICES);
+}
+
+#[tokio::test]
 async fn typing_mode_sends_a_typed_turn_as_event_plus_one_silent_unit() {
     let d = tempfile::tempdir().unwrap();
     let app = Arc::new(App::for_test(d.path()));

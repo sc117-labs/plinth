@@ -968,7 +968,10 @@ export async function sendText(text, shownToken = call.shownToken) {
   let frameMode = 'none';
   const capture = call.capture;
   if (capture?.active && capture.videoMode !== 'none') {
-    try { frame = await capture.graspFrame(); frameMode = capture.videoMode; } catch { frame = null; }
+    // Save the source before awaiting the JPEG encode: switching camera/screen mid-grasp must not
+    // relabel the old frame with the new source.
+    const mode = capture.videoMode;
+    try { frame = await capture.graspFrame(); frameMode = mode; } catch { frame = null; }
   }
   noteTypedInput(call.state, value, performance.now());
   const typedId = call.state.currentId;
@@ -1084,8 +1087,9 @@ async function onAudioUnit(unit, token, unitEndMs) {
   if (!chunks.length) return;
   let frame = null;
   let frameMode = 'none';
-  if (capture.videoMode !== 'none') {
-    try { frame = await capture.graspFrame(); frameMode = capture.videoMode; } catch { frame = null; }
+  const mode = capture.videoMode;
+  if (mode !== 'none') {
+    try { frame = await capture.graspFrame(); frameMode = mode; } catch { frame = null; }
   }
   if (call.token !== token) return;
   noteAudioUnitSent(call.state, performance.now(), hasSpeech);
