@@ -39,8 +39,10 @@ const RECEIPT: &str = "component.json";
 pub enum Component {
     /// Embedded Python + Strata control server + conversion tools.
     StrataControl,
-    /// The PolyStrata fork of the control server (source).
+    /// The PolyStrata fork of the control server (source) of the CUDA pair `v0.2.20-poly.20`.
     PolyControl,
+    /// The PolyStrata control source of the Windows HIP pair `v0.2.20-poly.19`.
+    PolyControlHip,
     /// CUDA 13.0 runtime DLLs for PolyStrata.
     PolyCuda,
     /// The Linux CUDA 13 runtime libraries (`libcudart.so.13` etc.), from the pinned llama.cpp
@@ -64,7 +66,8 @@ impl Component {
         match self {
             Component::StrataControl => "strata-control-0.1.77",
             Component::StrataControlLinux => "strata-control-0.1.77-linux",
-            Component::PolyControl => "polystrata-control-461eeedf",
+            Component::PolyControl => "polystrata-control-6d1d4bc6",
+            Component::PolyControlHip => "polystrata-control-9a018224",
             Component::PolyCuda => "cuda-13.0.96-cublas-13.1.0.3",
             Component::PolyCudaLinux => "cuda-13-linux",
             Component::BasaltSource => "basalt-source-5772b8e8",
@@ -80,6 +83,7 @@ impl Component {
             Component::StrataControl => "strata-control",
             Component::StrataControlLinux => "strata-control-linux",
             Component::PolyControl => "polystrata-control",
+            Component::PolyControlHip => "polystrata-control-hip",
             Component::PolyCuda => "polystrata-cuda",
             Component::PolyCudaLinux => "polystrata-cuda-linux",
             Component::BasaltSource => "basalt-source",
@@ -93,7 +97,8 @@ impl Component {
         match self {
             Component::StrataControl => "Python 3.12 with the Strata control server and conversion tools",
             Component::StrataControlLinux => "Python 3.12 with the Strata control server and conversion tools (Linux)",
-            Component::PolyControl => "PolyStrata control server (source)",
+            Component::PolyControl => "PolyStrata control server (source, v0.2.20-poly.20 CUDA pair)",
+            Component::PolyControlHip => "PolyStrata control server (source, v0.2.20-poly.19 HIP pair)",
             Component::PolyCuda => "NVIDIA CUDA 13.0 runtime libraries for PolyStrata",
             Component::PolyCudaLinux => "NVIDIA CUDA 13 runtime libraries for PolyStrata (Linux)",
             Component::BasaltSource => "Basalt serve tree and converter (source)",
@@ -108,6 +113,7 @@ impl Component {
             Component::StrataControl => vec![assets::STRATA_CONTROL, assets::STRATA_MAKE_PROFILE],
             Component::StrataControlLinux => vec![assets::STRATA_CONTROL_LINUX, assets::STRATA_MAKE_PROFILE],
             Component::PolyControl => vec![assets::POLY_CONTROL],
+            Component::PolyControlHip => vec![assets::POLY_CONTROL_HIP],
             Component::PolyCuda => vec![assets::CUDART_13_0, assets::CUBLAS_13_1],
             Component::PolyCudaLinux | Component::BasaltCudaLinux => vec![linux_cuda_asset()],
             Component::BasaltSource => vec![assets::BASALT_SOURCE],
@@ -121,6 +127,7 @@ impl Component {
             Component::StrataControl,
             Component::StrataControlLinux,
             Component::PolyControl,
+            Component::PolyControlHip,
             Component::PolyCuda,
             Component::PolyCudaLinux,
             Component::BasaltSource,
@@ -173,13 +180,75 @@ pub fn component_dir(lib: &Library, c: Component) -> PathBuf {
     components_dir(lib).join(c.id())
 }
 
+/// The PolyStrata Control component paired with `backend` on this platform: CUDA uses the poly.20 pair,
+/// Windows HIP the poly.19 pair.
+pub fn poly_control_component_for(backend: Backend) -> Component {
+    poly_control_component_for_platform(backend, HostPlatform::host())
+}
+
+fn poly_control_component_for_platform(backend: Backend, platform: HostPlatform) -> Component {
+    match assets::poly_control_for_backend(backend, platform) {
+        Some(a) if a.name == assets::POLY_CONTROL_HIP.name => Component::PolyControlHip,
+        _ => Component::PolyControl,
+    }
+}
+
+/// The full commit of a PolyStrata Control archive from its pinned name (`polystrata-control-<commit>.zip`).
+/// When the URL is a codeload zip URL for the same repository it must name the same commit.
+pub(crate) fn poly_control_commit_from_name_url<'a>(name: &'a str, url: &'a str) -> Option<&'a str> {
+    let commit = name.strip_prefix("polystrata-control-")?.strip_suffix(".zip")?;
+    if commit.len() != 40 || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    if let Some(url_commit) = url.strip_prefix("https://codeload.github.com/simplexai-labs/PolyStrata/zip/") {
+        if !url_commit.eq_ignore_ascii_case(commit) {
+            return None;
+        }
+    }
+    Some(commit)
+}
+
+/// The component folder name for a PolyStrata Control commit (`polystrata-control-<first 8 hex>`).
+pub(crate) fn poly_control_component_id(commit: &str) -> String {
+    format!("polystrata-control-{}", &commit[..commit.len().min(8)])
+}
+
+fn real_dir(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok_and(|m| !crate::reparse::metadata_is_link(p, &m) && m.is_dir())
+}
+
+/// Whether `dir` holds the extracted PolyStrata Control source tree of `commit`: a `PolyStrata-<commit>`
+/// folder whose `terminal` tree is the PolyStrata fork (`serve/server.py` naming `strata-poly` plus
+/// `tools/strata_tokenizer.py`). A tree from another commit or release is refused.
+pub(crate) fn poly_control_archive_tree_problem(dir: &Path, commit: &str) -> Option<String> {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(rd) => rd.flatten().collect::<Vec<_>>(),
+        Err(e) => return Some(format!("the archive folder cannot be read: {e}")),
+    };
+    let root_name = format!("PolyStrata-{commit}");
+    if !entries.iter().any(|e| e.file_name().to_string_lossy() == root_name) {
+        return Some(format!("the archive has no PolyStrata-{commit} source folder"));
+    }
+    let root = dir.join(&root_name);
+    let terminal = root.join("terminal");
+    if !real_dir(&root) || !real_dir(&terminal) {
+        return Some(format!("the archive's {root_name}/terminal is not a real folder"));
+    }
+    if !crate::polystrata::is_poly_control(&terminal) {
+        return Some(format!("the archive's {root_name}/terminal is not a PolyStrata control tree (serve/server.py and tools/strata_tokenizer.py)"));
+    }
+    None
+}
+
 /// The folder names an older Plinth used for a part whose pinned source has not changed since. Plinth 0.1.0 to 0.1.9
-/// wrote the PolyStrata control source into `polystrata-control-df2c3ff3`, a name left over from the source revision before
-/// `461eeedf`, while 0.1.9's own pin was already `461eeedf`. Such a folder is never identified by its name: it is used only
-/// when its own receipt records the pinned assets (see [`installed_component`]).
+/// wrote the PolyStrata control source into `polystrata-control-df2c3ff3`, a name left over from an earlier source
+/// revision. Such a folder is never identified by its name: it is used only when its own receipt records the pinned
+/// assets of the current pair (see [`installed_component`]). A real older folder (the `df2c3ff3` source, or the
+/// `461eeedf` folder used by Plinth 0.2.9 and earlier) keeps its own receipt and is neither reused as the new pair nor
+/// moved, renamed or deleted; old builds keep pointing at it for rollback.
 fn legacy_ids(c: Component) -> &'static [&'static str] {
     match c {
-        Component::PolyControl => &["polystrata-control-df2c3ff3"],
+        Component::PolyControl | Component::PolyControlHip => &["polystrata-control-df2c3ff3"],
         _ => &[],
     }
 }
@@ -203,7 +272,26 @@ pub fn installed_component(lib: &Library, c: Component) -> Option<PathBuf> {
     let own_is_real_dir = std::fs::symlink_metadata(&own)
         .is_ok_and(|m| !crate::reparse::metadata_is_link(&own, &m) && m.is_dir());
     if own_is_real_dir && own.join(RECEIPT).is_file() {
-        return Some(own);
+        // PolyStrata Control components are the half of a release pair whose receipt and id are checked before anything is
+        // reused: a folder at the right name with another source's receipt is not the pinned component.
+        if matches!(c, Component::PolyControl | Component::PolyControlHip) {
+            let receipt = std::fs::read(own.join(RECEIPT)).ok().and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+            let receipt_ok = receipt_proves(&own, c)
+                && receipt.as_ref().and_then(|v| v.get("component").and_then(|v| v.as_str()).map(|id| id == c.id())).unwrap_or(false);
+            // A receipt that carries a file-digest record must still match every file: a truncated or modified
+            // tokenizer/server.py is not a ready component. Legacy/test receipts without that record keep the old rule.
+            let files_ok = match receipt.as_ref().and_then(|v| v.get("files")) {
+                Some(recorded) => recorded.as_array().is_some_and(|recorded| {
+                    crate::update::other::describe_control_component(&own).is_ok_and(|current| current.as_slice() == recorded.as_slice())
+                }),
+                None => true,
+            };
+            if receipt_ok && files_ok {
+                return Some(own);
+            }
+        } else {
+            return Some(own);
+        }
     }
     legacy_ids(c).iter().map(|id| components_dir(lib).join(id)).find(|d| {
         std::fs::symlink_metadata(d).is_ok_and(|m| !crate::reparse::metadata_is_link(d, &m) && m.is_dir())
@@ -234,7 +322,12 @@ pub fn strata_control(lib: &Library) -> Option<StrataControlPaths> {
 /// `<component>/<archive root>/terminal` of the PolyStrata control source, from its own folder or from the legacy folder a
 /// 0.1.9 library already holds (see [`installed_component`]).
 pub fn poly_control_dir(lib: &Library) -> Option<PathBuf> {
-    poly_control_terminal(&installed_component(lib, Component::PolyControl)?)
+    poly_control_dir_for(lib, Component::PolyControl)
+}
+
+/// The usable `terminal` tree of one PolyStrata Control component, from its own folder or a receipt-proven legacy one.
+pub fn poly_control_dir_for(lib: &Library, c: Component) -> Option<PathBuf> {
+    poly_control_terminal(&installed_component(lib, c)?)
 }
 
 /// The `terminal` tree inside a PolyStrata control component folder: the tree a start reads `serve/server.py` and
@@ -410,6 +503,18 @@ pub fn plan_install_for(lib: &Library, engine: EngineId, hw: &HardwareFacts) -> 
         name if name == poly_cuda_component().short() => backend.is_some_and(Backend::is_cuda),
         _ => true,
     });
+    // A Windows HIP install uses the poly.19 pair's Control, not the poly.20 one; the generic plan above
+    // lists the primary (CUDA) Control item, so replace it when the card's package selects the HIP pair.
+    if engine == EngineId::Polystrata {
+        if let Some(b) = backend {
+            let control = poly_control_component_for_platform(b, HostPlatform::host());
+            if control != Component::PolyControl {
+                if let Some(item) = plan.items.iter_mut().find(|i| i.name == Component::PolyControl.short()) {
+                    *item = PlanItem { name: control.short().into(), label: control.label().into(), assets: control.assets(), present: component_ready(lib, control) };
+                }
+            }
+        }
+    }
     Ok(plan)
 }
 
@@ -1097,11 +1202,18 @@ fn build_component(ctx: &Ctx<'_>, c: Component, body: &dyn Fn(&Path) -> Result<(
         if ctx.sink.cancelled() {
             return Err(Error::Cancelled);
         }
-        let receipt = serde_json::json!({
+        let mut receipt = serde_json::json!({
             "component": c.id(),
             "assets": c.assets().iter().map(|a| serde_json::json!({"name": a.name, "size": a.size, "sha256": a.sha256})).collect::<Vec<_>>(),
             "installed_at": utc_iso(std::time::SystemTime::now()),
         });
+        if matches!(c, Component::PolyControl | Component::PolyControlHip) {
+            // Like the Strata Control component, a PolyStrata Control source records every extracted file's size and
+            // SHA-256 (or in-tree link target), so a later update reuses it only when its source files still match.
+            let files = crate::update::other::describe_control_component(&partial)
+                .map_err(|why| Error::Unsupported(format!("the PolyStrata control source cannot be recorded: {why}")))?;
+            receipt["files"] = serde_json::Value::Array(files);
+        }
         let rp = partial.join(RECEIPT);
         std::fs::write(&rp, serde_json::to_vec_pretty(&receipt).expect("json")).at(&rp)?;
         if ctx.sink.cancelled() {
@@ -1213,12 +1325,13 @@ pub fn install_component(ctx: &Ctx<'_>, c: Component) -> Result<PathBuf> {
             std::fs::copy(&prof, tools.join("make_profile.py")).at(tools.join("make_profile.py"))?;
             Ok(())
         }
-        Component::PolyControl => {
-            let zip = ctx.fetch(&assets::POLY_CONTROL)?;
+        Component::PolyControl | Component::PolyControlHip => {
+            let asset = if c == Component::PolyControl { assets::POLY_CONTROL } else { assets::POLY_CONTROL_HIP };
+            let zip = ctx.fetch(&asset)?;
             extract::extract_zip(&zip, partial, &|n| Some(PathBuf::from(n)), "unpack polystrata-control", ctx.sink, ctx.budget.as_ref())?;
-            let ok = std::fs::read_dir(partial).at(partial)?.flatten().any(|e| crate::polystrata::is_poly_control(&e.path().join("terminal")));
-            if !ok {
-                return Err(Error::Archive { archive: zip, reason: "no PolyStrata terminal folder (serve/server.py and tools/strata_tokenizer.py) in the source".into() });
+            let commit = assets::poly_control_commit_of(&asset).ok_or_else(|| Error::Unsupported("The pinned PolyStrata control archive has no commit in its name and URL.".into()))?;
+            if let Some(why) = poly_control_archive_tree_problem(partial, commit) {
+                return Err(Error::Archive { archive: zip, reason: format!("the PolyStrata control source is not the pinned pair ({commit}): {why}") });
             }
             Ok(())
         }
@@ -1458,15 +1571,22 @@ pub fn install_polystrata(ctx: &Ctx<'_>, backend: Backend) -> Result<InstalledBu
     let platform = HostPlatform::host();
     let pkg = assets::poly_package_for(backend, platform)
         .ok_or_else(|| Error::Unsupported(format!("PolyStrata ships no {} {} package.", platform.word(), backend.label())))?;
+    let release = assets::poly_release_of_asset(&pkg.asset).ok_or_else(|| {
+        Error::Unsupported(format!("The pinned PolyStrata {} package is not from a verified release pair; nothing was installed.", backend.label()))
+    })?;
+    let control_asset = assets::poly_control_for_release(release).ok_or_else(|| {
+        Error::Unsupported(format!("Plinth has no verified Control source pinned for the PolyStrata release {release}; nothing was installed."))
+    })?;
+    let control_component = if control_asset.name == assets::POLY_CONTROL_HIP.name { Component::PolyControlHip } else { Component::PolyControl };
     let ctl = install_component(ctx, strata_control_component())?;
-    install_component(ctx, Component::PolyControl)?;
+    install_component(ctx, control_component)?;
     let cuda = backend.is_cuda().then(|| install_component(ctx, poly_cuda_component())).transpose()?;
-    let control = poly_control_dir(ctx.lib).ok_or_else(|| Error::Unsupported("The PolyStrata control source is not usable.".into()))?;
+    let control = poly_control_dir_for(ctx.lib, control_component).ok_or_else(|| Error::Unsupported("The PolyStrata control source is not usable.".into()))?;
     install_engine_files(
         ctx,
         EngineId::Polystrata,
         &pkg.asset,
-        pinned_upstream(crate::update::POLYSTRATA_REPO, &[pkg.asset]),
+        pinned_upstream(crate::update::POLYSTRATA_REPO, &[pkg.asset, control_asset]),
         &|archive, staging| {
             if archive.extension().is_some_and(|e| e.eq_ignore_ascii_case("gz")) {
                 extract::extract_tar_gz(archive, staging, "unpack polystrata engine", ctx.sink, ctx.budget.as_ref()).map(|_| ())
@@ -1488,6 +1608,15 @@ pub fn install_polystrata(ctx: &Ctx<'_>, backend: Backend) -> Result<InstalledBu
                     backend.label()
                 ))
             })?;
+            let build_json: serde_json::Value = std::fs::read(staging.join("BUILD.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).ok_or_else(|| {
+                Error::Unsupported("The downloaded PolyStrata engine has no usable BUILD.json; it was not installed.".into())
+            })?;
+            if let Some(why) = crate::polystrata::poly_build_release_problem(&build_json, release, backend, platform) {
+                return Err(Error::Unsupported(format!(
+                    "The downloaded PolyStrata {} engine does not match the pinned release pair {release}: {why}; it was not installed.",
+                    backend.label()
+                )));
+            }
             let rel = |p: &Path| rel_to_lib(ctx.lib, p);
             let meta = BuildMeta {
                 build: BuildRef { engine: EngineId::Polystrata, version: info.version, backend },
@@ -1844,11 +1973,19 @@ mod tests {
         assert_eq!(chosen, vec![&assets::STRATA_ENGINE_HIP_RDNA3]);
         let hip = plan_install_for(&lib, EngineId::Polystrata, &rdna3).unwrap();
         assert!(hip.all_assets().contains(&assets::POLY_ENGINE_HIP_RDNA3));
+        assert!(hip.all_assets().contains(&assets::POLY_CONTROL_HIP), "the HIP plan uses the poly.19 Control pair");
+        assert!(!hip.all_assets().contains(&assets::POLY_CONTROL), "the HIP plan never pairs the poly.19 engine with the poly.20 Control");
         assert!(!hip.all_assets().contains(&assets::CUDART_13_0));
         let mut nvidia = rdna3.clone();
         nvidia.gpus[0].vendor = crate::GpuVendor::Nvidia;
         nvidia.gpus[0].compute_capability = Some((8, 9));
         nvidia.gpus[0].driver_version = Some("579.00".into());
+        let mut cuda_hw = nvidia.clone();
+        cuda_hw.gpus[0].driver_version = Some("581.00".into());
+        let cuda_plan = plan_install_for(&lib, EngineId::Polystrata, &cuda_hw).unwrap();
+        assert!(cuda_plan.all_assets().contains(&assets::POLY_ENGINE));
+        assert!(cuda_plan.all_assets().contains(&assets::POLY_CONTROL));
+        assert!(!cuda_plan.all_assets().contains(&assets::POLY_CONTROL_HIP));
         let fallback = plan_install_for(&lib, EngineId::Strata, &nvidia).unwrap();
         assert!(fallback.all_assets().contains(&assets::STRATA_ENGINE_CUDA12));
         assert!(!fallback.all_assets().contains(&assets::STRATA_ENGINE_CUDA13));
@@ -1901,24 +2038,91 @@ mod tests {
     }
 
     /// The component folder is the identity of the source it holds, and `build_component` skips a folder whose receipt
-    /// exists. The old id (`df2c3ff3`) would keep an earlier control server after the pinned source moved to
-    /// `461eeedf` (v0.2.20-poly.12): the engine would then pair with a control that does not know its flags.
+    /// exists. The old ids (`df2c3ff3`, `461eeedf`) would keep an earlier control server after the pinned sources moved
+    /// to the verified poly.20 and poly.19 pairs: the engine would then pair with a control that does not know flags or
+    /// tokenizer rules such as `llama4`.
     #[test]
-    fn the_polystrata_control_component_is_named_for_the_pinned_source() {
-        assert_eq!(Component::PolyControl.id(), "polystrata-control-461eeedf");
-        assert!(assets::POLY_CONTROL.name.contains(assets::POLY_CONTROL_COMMIT), "the asset names the same commit: {}", assets::POLY_CONTROL.name);
-        assert!(assets::POLY_CONTROL_COMMIT.starts_with("461eeedf"));
+    fn the_polystrata_control_component_is_named_for_the_pinned_sources() {
+        assert_eq!(Component::PolyControl.id(), "polystrata-control-6d1d4bc6");
+        assert_eq!(Component::PolyControlHip.id(), "polystrata-control-9a018224");
+        for (c, commit) in [(Component::PolyControl, assets::POLY_CONTROL_COMMIT), (Component::PolyControlHip, assets::POLY_CONTROL_HIP_COMMIT)] {
+            let asset = c.assets()[0];
+            assert!(asset.name.contains(commit), "the asset names the same commit: {}", asset.name);
+            assert!(commit.starts_with(&c.id()["polystrata-control-".len()..]), "{} is named for {commit}", c.id());
+            assert_eq!(assets::poly_control_commit_of(&asset), Some(commit));
+        }
+        assert_eq!(assets::poly_control_for_backend(Backend::Cuda13, HostPlatform::Windows), Some(assets::POLY_CONTROL));
+        assert_eq!(assets::poly_control_for_backend(Backend::Cuda13, HostPlatform::Linux), Some(assets::POLY_CONTROL));
+        for b in [Backend::HipRdna1, Backend::HipRdna2, Backend::HipRdna3, Backend::HipRdna4, Backend::HipIgpu] {
+            assert_eq!(assets::poly_control_for_backend(b, HostPlatform::Windows), Some(assets::POLY_CONTROL_HIP));
+            assert_eq!(poly_control_component_for_platform(b, HostPlatform::Windows), Component::PolyControlHip);
+        }
+    }
+
+    /// A real 461eeedf folder is neither the poly.20 nor the poly.19 Control component: it is kept untouched, and a fresh
+    /// HIP component install writes the poly.19 pair's own component and tree.
+    #[test]
+    fn the_old_461eeedf_control_folder_is_kept_and_a_fresh_hip_component_uses_the_poly19_pair() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let old = components_dir(&lib).join("polystrata-control-461eeedf");
+        let old_root = old.join("PolyStrata-461eeedf3863208539302fe731624cfc2dbfd16e");
+        let old_terminal = old_root.join("terminal");
+        std::fs::create_dir_all(old_terminal.join("serve")).unwrap();
+        std::fs::create_dir_all(old_terminal.join("tools")).unwrap();
+        std::fs::write(old_terminal.join("serve/server.py"), b"# serves strata-poly old\n").unwrap();
+        std::fs::write(old_terminal.join("tools/strata_tokenizer.py"), b"# old tokenizer\n").unwrap();
+        let old_asset = Asset {
+            name: "polystrata-control-461eeedf3863208539302fe731624cfc2dbfd16e.zip",
+            url: "https://codeload.github.com/simplexai-labs/PolyStrata/zip/461eeedf3863208539302fe731624cfc2dbfd16e",
+            size: 58_791_425,
+            sha256: "832538d8f8a5716c7d7e37bcc245e351c135cce98b5b186f78bede6712a12d52",
+        };
+        // Keep the exact old receipt: another asset under the old folder is never proof of the new pinned pair.
+        component_receipt(&old, "polystrata-control-461eeedf", &[old_asset]);
+        let before = std::fs::read(old.join(RECEIPT)).unwrap();
+        assert!(!component_ready(&lib, Component::PolyControl));
+        assert!(!component_ready(&lib, Component::PolyControlHip));
+        assert_eq!(poly_control_dir(&lib), None);
+
+        let zip = a_poly_control_zip_for(assets::POLY_CONTROL_HIP_COMMIT);
+        let dl: std::sync::Arc<dyn Downloader> = std::sync::Arc::new(AFile(Box::leak(zip.into_boxed_slice())));
+        let dir = with_ctx(&lib, &Some(dl), &crate::adapter::NoProgress, |ctx| install_component(ctx, Component::PolyControlHip)).unwrap();
+        assert_eq!(dir, component_dir(&lib, Component::PolyControlHip));
+        assert_eq!(Component::PolyControlHip.id(), "polystrata-control-9a018224");
+        assert!(receipt_proves(&dir, Component::PolyControlHip));
+        assert!(!component_dir(&lib, Component::PolyControl).exists(), "the CUDA component is not written for a HIP install");
+        assert_eq!(
+            poly_control_dir_for(&lib, Component::PolyControlHip),
+            Some(dir.join(format!("PolyStrata-{}", assets::POLY_CONTROL_HIP_COMMIT)).join("terminal"))
+        );
+        assert_eq!(std::fs::read(old.join(RECEIPT)).unwrap(), before, "the old 461eeedf folder is untouched");
+        assert!(old_terminal.join("serve/server.py").is_file());
+    }
+
+    /// An archive whose source folder names another commit is refused and leaves no component folder behind.
+    #[test]
+    fn a_poly_control_archive_of_another_commit_is_refused() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let wrong = a_poly_control_zip_for("461eeedf3863208539302fe731624cfc2dbfd16e");
+        let dl: std::sync::Arc<dyn Downloader> = std::sync::Arc::new(AFile(Box::leak(wrong.into_boxed_slice())));
+        let e = with_ctx(&lib, &Some(dl), &crate::adapter::NoProgress, |ctx| install_component(ctx, Component::PolyControl)).unwrap_err();
+        assert!(matches!(e, Error::Archive { .. }), "{e}");
+        assert!(e.to_string().contains("not the pinned pair"), "{e}");
+        assert!(!component_dir(&lib, Component::PolyControl).exists());
+        assert!(!component_dir(&lib, Component::PolyControlHip).exists());
     }
 
     // ---- a 0.1.9 library's PolyStrata control folder --------------------------------------------------------------------
     //
-    // 0.1.0 to 0.1.9 named the folder `polystrata-control-df2c3ff3` (the source revision before 0.1.9's pin). 0.1.9's
-    // POLY_CONTROL was already the pinned `461eeedf` archive, so such a folder holds the pinned source; older libraries
-    // hold the real `df2c3ff3` archive under the same name. The folder name alone cannot tell them apart: its receipt can.
+    // 0.1.0 to 0.1.9 named the folder `polystrata-control-df2c3ff3`; later Plinth wrote `polystrata-control-461eeedf`.
+    // A folder under an old name is never the current pair just because of its name: its own receipt must record the
+    // current pinned assets, otherwise it is an old folder kept untouched for the builds that point at it.
 
     /// The archive root the pinned control ZIP unpacks to: `PolyStrata-<commit>/terminal`.
     fn poly_control_root(dir: &Path) -> PathBuf {
-        dir.join(format!("PolyStrata-{}", &assets::POLY_CONTROL_COMMIT[..8])).join("terminal")
+        dir.join(format!("PolyStrata-{}", assets::POLY_CONTROL_COMMIT)).join("terminal")
     }
 
     /// A folder shaped like an extracted PolyStrata control source (nothing runs it).
@@ -2021,15 +2225,19 @@ mod tests {
     }
 
     /// The pinned control ZIP, small enough to build here: `PolyStrata-<commit>/terminal/{serve/server.py,tools/strata_tokenizer.py}`.
-    fn a_poly_control_zip() -> Vec<u8> {
+    fn a_poly_control_zip_for(commit: &str) -> Vec<u8> {
         use std::io::Write;
         let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-        let root = format!("PolyStrata-{}/terminal", &assets::POLY_CONTROL_COMMIT[..8]);
+        let root = format!("PolyStrata-{commit}/terminal");
         for (name, body) in [("serve/server.py", &b"# serves strata-poly\n"[..]), ("tools/strata_tokenizer.py", &b"# tokenizer\n"[..])] {
             w.start_file(format!("{root}/{name}"), zip::write::SimpleFileOptions::default()).unwrap();
             w.write_all(body).unwrap();
         }
         w.finish().unwrap().into_inner()
+    }
+
+    fn a_poly_control_zip() -> Vec<u8> {
+        a_poly_control_zip_for(assets::POLY_CONTROL_COMMIT)
     }
 
     /// A fresh install writes the pinned folder and leaves a 0.1.9 folder (and the old source in one) untouched: no
@@ -2061,12 +2269,70 @@ mod tests {
         assert_eq!(std::fs::read(legacy.join(RECEIPT)).unwrap(), before, "the old folder is byte-for-byte as it was");
     }
 
+    /// A fresh PolyStrata Control component records every extracted file's size and SHA-256 in its receipt. A later
+    /// truncated tokenizer makes the component not ready (update reuse rejects it) and a fresh install restores it.
+    #[test]
+    fn a_control_component_receipt_digests_its_files_and_a_tampered_tokenizer_is_not_ready() {
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let good: std::sync::Arc<dyn Downloader> = std::sync::Arc::new(AFile(Box::leak(a_poly_control_zip().into_boxed_slice())));
+        let dir = with_ctx(&lib, &Some(good), &crate::adapter::NoProgress, |ctx| install_component(ctx, Component::PolyControl)).unwrap();
+        let receipt: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join(RECEIPT)).unwrap()).unwrap();
+        let files = receipt.get("files").and_then(|v| v.as_array()).expect("the receipt records the extracted files");
+        let tokenizer = poly_control_root(&dir).join("tools/strata_tokenizer.py");
+        let entry = files.iter().find(|f| f["path"].as_str().is_some_and(|p| p.ends_with("tools/strata_tokenizer.py"))).expect("the tokenizer digest is recorded");
+        assert_eq!(entry["size"].as_u64(), Some(std::fs::metadata(&tokenizer).unwrap().len()));
+        let want_sha = crate::download::sha256_file(&tokenizer).unwrap();
+        assert_eq!(entry["sha256"].as_str(), Some(want_sha.as_str()));
+        assert!(component_ready(&lib, Component::PolyControl));
+
+        std::fs::write(&tokenizer, b"# truncated").unwrap();
+        assert!(!component_ready(&lib, Component::PolyControl), "a modified tokenizer with an intact receipt is not a ready component");
+        let retry: std::sync::Arc<dyn Downloader> = std::sync::Arc::new(AFile(Box::leak(a_poly_control_zip().into_boxed_slice())));
+        let restored = with_ctx(&lib, &Some(retry), &crate::adapter::NoProgress, |ctx| install_component(ctx, Component::PolyControl)).unwrap();
+        assert_eq!(restored, dir);
+        assert!(component_ready(&lib, Component::PolyControl));
+        assert_eq!(std::fs::read(&tokenizer).unwrap(), b"# tokenizer\n");
+    }
+
+    /// Fresh-install validation accepts the real poly.19 Windows HIP `BUILD.json` shape (no `polystrata` field) and
+    /// rejects wrong release, source, family or platform.
+    #[test]
+    fn the_fresh_install_accepts_real_poly19_hip_build_json_without_polystrata() {
+        let hip = serde_json::json!({
+            "archs": ["gfx1100", "gfx1101", "gfx1102", "gfx1151"],
+            "backend": "hip",
+            "family": "rdna3",
+            "hipblaslt_version": 100500,
+            "lib_dirs": ["rocm/bin"],
+            "platform": "windows-x64",
+            "portable": true,
+            "rocm": "10.2.0a20260930",
+            "source": "release-hip",
+            "src": "3232ad0b3c8f8aaf",
+            "version": "0.1.66",
+            "vision": "none"
+        });
+        assert_eq!(crate::polystrata::poly_build_release_problem(&hip, assets::POLY_RELEASE_HIP, Backend::HipRdna3, HostPlatform::Windows), None);
+        let mut wrong = hip.clone();
+        wrong["family"] = serde_json::json!("rdna2");
+        assert!(crate::polystrata::poly_build_release_problem(&wrong, assets::POLY_RELEASE_HIP, Backend::HipRdna3, HostPlatform::Windows).is_some());
+        let mut wrong = hip.clone();
+        wrong["src"] = serde_json::json!("0000000000000000");
+        assert!(crate::polystrata::poly_build_release_problem(&wrong, assets::POLY_RELEASE_HIP, Backend::HipRdna3, HostPlatform::Windows).is_some());
+        let mut wrong = hip.clone();
+        wrong["platform"] = serde_json::json!("linux-x64");
+        assert!(crate::polystrata::poly_build_release_problem(&wrong, assets::POLY_RELEASE_HIP, Backend::HipRdna3, HostPlatform::Windows).is_some());
+        assert!(crate::polystrata::poly_build_release_problem(&hip, assets::POLY_RELEASE_HIP, Backend::HipRdna3, HostPlatform::Linux).is_some(), "a Windows HIP package is never paired on Linux");
+    }
+
     #[test]
     fn short_names_round_trip() {
         for c in [
             Component::StrataControl,
             Component::StrataControlLinux,
             Component::PolyControl,
+            Component::PolyControlHip,
             Component::PolyCuda,
             Component::PolyCudaLinux,
             Component::BasaltSource,
@@ -4784,7 +5050,7 @@ mod tests {
         assert!(receipt_proves(&dest, Component::PolyControl));
         assert_eq!(fixture.reads(), 1, "the archive is read once, after the gate allowed the installation");
         assert_eq!(fixture.writes(), 0, "the verified placeholder bytes are reused without overwriting the file");
-        assert_eq!(testing::content_reads(), 1, "the precheck did not open content; only the post-gate verification did");
+        assert_eq!(testing::content_reads(), 3, "the precheck did not open content; the post-gate archive check and the two unpacked Control files digested for the receipt did");
         assert!(!archive.exists(), "a committed install cleans the archive as before");
     }
 
@@ -4811,7 +5077,7 @@ mod tests {
         assert!(receipt_proves(&dest, Component::PolyControl));
         assert_eq!(fixture.reads(), 1);
         assert_eq!(fixture.writes(), 1, "the corrupted cache was not trusted; verified bytes were fetched after the gate");
-        assert_eq!(testing::content_reads(), 1);
+        assert_eq!(testing::content_reads(), 3, "the post-gate archive check and the two unpacked Control files digested for the receipt");
         assert!(!archive.exists());
     }
 
@@ -4842,7 +5108,7 @@ mod tests {
         })
         .unwrap_err();
         assert!(matches!(err, Error::Cancelled), "expected cancellation at the replacement boundary, got {err:?}");
-        assert_eq!(testing::content_reads(), 1, "only the post-gate verification read the placeholder");
+        assert_eq!(testing::content_reads(), 3, "the post-gate verification read the placeholder and the two unpacked Control files digested for the receipt");
         assert_eq!(fixture.reads(), 1);
         assert_eq!(fixture.writes(), 0);
         assert_eq!(std::fs::read(dest.join("keep.txt")).unwrap(), old_body);

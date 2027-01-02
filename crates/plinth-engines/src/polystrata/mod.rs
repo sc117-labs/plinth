@@ -37,8 +37,9 @@ const WHAT: &str = "the UD-Q4_K_XL GGUF files, read directly";
 /// (`check_advisory`), and the verified run's numbers stay in the reasons.
 pub(crate) const GATE: Gate = Gate {
     engine: "PolyStrata",
-    // PolyStrata v0.2.20-poly.12 ships a Windows CUDA 13 package and five HIP packages (RDNA 1 to 4 and an integrated
-    // one) — but no CUDA 12 package, so Pascal and Volta are listed without one (see `Gate::evaluate`).
+    // PolyStrata ships a Windows CUDA 13 package (v0.2.20-poly.20) and five Windows HIP packages (v0.2.20-poly.19:
+    // RDNA 1 to 4 and an integrated one) — but no CUDA 12 package, so Pascal and Volta are listed without one (see
+    // `Gate::evaluate`). Each backend uses its own verified release pair.
     packages: &[
         (Backend::Cuda13, Some((580, 0))),
         (Backend::HipRdna1, None),
@@ -54,9 +55,10 @@ pub(crate) const GATE: Gate = Gate {
 /// One `strata-poly.exe` as the release ships it: the variant, its size, its SHA-256 and the `family` its `BUILD.json`
 /// names (`None` for the CUDA package, which names `cuda: "13.0"` instead).
 ///
-/// Measured here from the v0.2.20-poly.12 Windows archives themselves, whose own SHA-256 was checked against the
-/// release notes before unpacking. The five HIP packages carry a different executable each: the kernels are compiled
-/// per `gfx` family, and the exe is the part that differs.
+/// Measured here from the official Windows archives themselves, whose own size and SHA-256 were checked against the
+/// GitHub release asset digests before the executable entry was hashed. CUDA 13 comes from v0.2.20-poly.20; the five
+/// HIP packages come from v0.2.20-poly.19 (the last release with all five, and with the `llama4` tokenizer). Each HIP
+/// package carries a different executable: the kernels are compiled per `gfx` family, and the exe is the part that differs.
 struct ExePin {
     backend: Backend,
     size: u64,
@@ -65,12 +67,12 @@ struct ExePin {
 }
 
 const EXE_PINS: &[ExePin] = &[
-    ExePin { backend: Backend::Cuda13, size: 158_774_784, sha256: "9aed3c19c5b73eeabc1943f3353740200a90fc6ea2aa4d06eff483fbeb8277d7", family: None },
-    ExePin { backend: Backend::HipRdna1, size: 48_585_216, sha256: "3cfae76e35d5aa04be9b3c835e7b9166406fda90eba0991c36c4179b62d6b5e0", family: Some("rdna1") },
-    ExePin { backend: Backend::HipRdna2, size: 63_106_048, sha256: "fcf57bde94ae512d31d1d2d0c2a8a39272143d0175f8e6f995cd3d148807f00a", family: Some("rdna2") },
-    ExePin { backend: Backend::HipRdna3, size: 88_735_232, sha256: "d33244395b40ef30f1ade5fbd482aa7fc375e988a016ba0c35d0586b1c63601e", family: Some("rdna3") },
-    ExePin { backend: Backend::HipRdna4, size: 49_134_080, sha256: "4a9cb231aea7e01061d1e480dea50d1c01fcf5ada28b01465d94fb5f199c8188", family: Some("rdna4") },
-    ExePin { backend: Backend::HipIgpu, size: 47_533_056, sha256: "1765d41ba95fad45ecb792db9456543bb5801aacb121b5ec326f3cfd2ff27e9e", family: Some("igpu") },
+    ExePin { backend: Backend::Cuda13, size: 396_736_512, sha256: "eb2e0881a9984c30adaf78fc6437a9cf34f7f731d2a91184f839932ea66dbdaa", family: None },
+    ExePin { backend: Backend::HipRdna1, size: 75_024_896, sha256: "c6b1ae4c1e71b0f76b02662b970214f0e507767908f06d4b525361ff37aa5f94", family: Some("rdna1") },
+    ExePin { backend: Backend::HipRdna2, size: 95_513_600, sha256: "ded7e35dfe3ec7925d0531a095ea2f3f7f02d9b72638e0f0482e26b6f609fee8", family: Some("rdna2") },
+    ExePin { backend: Backend::HipRdna3, size: 141_135_360, sha256: "2c57e58f997c950ff2251ad6513b31528da18a78a437574a9288baf7de23c392", family: Some("rdna3") },
+    ExePin { backend: Backend::HipRdna4, size: 76_884_480, sha256: "6d00020a76d3721acf5f9443ef3f15a6693637e2eb1ced5f71849f58d703b80d", family: Some("rdna4") },
+    ExePin { backend: Backend::HipIgpu, size: 78_683_136, sha256: "bdf42d48da7a184ae4dbebeef25d13bb21a95ef9833ff9cc4e04a53e76ea2bef", family: Some("igpu") },
 ];
 
 /// The CUDA 13 runtime DLLs the CUDA package needs beside its executable (it ships none of its own).
@@ -84,9 +86,9 @@ pub(crate) fn cuda_predecessor_files() -> Vec<&'static str> {
     if cfg!(target_os = "linux") { CUDA_SOS.to_vec() } else { CUDA_DLLS.to_vec() }
 }
 
-/// The pinned Linux CUDA 13 `strata-poly` (165,215,792 bytes, measured from the
-/// `v0.2.20-poly.12` Linux tarball whose own SHA-256 matches the pin in [`crate::assets`]).
-const EXE_PIN_LINUX_CUDA13: ExePin = ExePin { backend: Backend::Cuda13, size: 165_215_792, sha256: "7b3a875b31d3c631a28d60da2fe24614ffe1bd3caf7e0ab80fd67d0dd2802005", family: None };
+/// The pinned Linux CUDA 13 `strata-poly` (402,893,688 bytes, measured from the
+/// `v0.2.20-poly.20` Linux tarball whose own SHA-256 matches the pin in [`crate::assets`]).
+const EXE_PIN_LINUX_CUDA13: ExePin = ExePin { backend: Backend::Cuda13, size: 402_893_688, sha256: "831d3eead8ca7fd64e691107e587beb798fe2d150b02ebef57afe140383e2c61", family: None };
 const KIND: &str = "tokenizer";
 /// `version` in the `BUILD.json` of the pinned engine zips.
 pub const ENGINE_VERSION: &str = "0.1.66";
@@ -151,6 +153,88 @@ pub(crate) fn detect_engine_any(dir: &Path) -> Option<(EngineFolder, Backend)> {
         return detect_engine(dir, Backend::Cuda13).map(|e| (e, Backend::Cuda13));
     }
     EXE_PINS.iter().find_map(|p| detect_engine(dir, p.backend).map(|e| (e, p.backend)))
+}
+
+/// Why a pinned PolyStrata engine archive is not the `release` package for `backend` on `platform`, or `None` when its
+/// `BUILD.json` declares the expected pinned identity. CUDA packages carry `polystrata == release` and the CUDA 13
+/// fields; the Windows HIP packages of poly.19 carry no `polystrata` field (their release is proven by the pinned archive
+/// asset and the `release-hip`/`hip`/`family`/`platform`/`version`/`src` fields), while a HIP package that declares
+/// `polystrata` must still declare this release.
+pub(crate) fn poly_build_release_problem(build: &Value, release: &str, backend: Backend, platform: crate::platform::HostPlatform) -> Option<String> {
+    use crate::platform::HostPlatform;
+    let expected_platform = if backend.is_hip() {
+        if platform != HostPlatform::Windows {
+            return Some(format!("a Windows HIP package cannot be paired on {}", platform.word()));
+        }
+        "windows-x64"
+    } else {
+        match platform {
+            HostPlatform::Linux => "linux-x64",
+            _ => "windows-x64",
+        }
+    };
+    if build.get("platform").and_then(Value::as_str) != Some(expected_platform) {
+        return Some(format!("BUILD.json does not declare platform {expected_platform}"));
+    }
+    let expected_version = crate::assets::poly_engine_version_for(backend, platform).unwrap_or(ENGINE_VERSION);
+    if build.get("version").and_then(Value::as_str) != Some(expected_version) {
+        return Some(format!("BUILD.json does not declare engine version {expected_version}"));
+    }
+    let src = build.get("src").and_then(Value::as_str).unwrap_or("");
+    match crate::assets::poly_engine_src_for_release(release) {
+        Some(want) => {
+            if !src.starts_with(want) {
+                return Some(format!("BUILD.json src {src:?} is not the pinned {want} of release {release}"));
+            }
+        }
+        None => {
+            if src.len() < 8 || !src.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Some("BUILD.json has no usable engine src".into());
+            }
+        }
+    }
+    if let Some(source) = build.get("source").and_then(Value::as_str) {
+        let want = if backend.is_hip() { "release-hip" } else { "release" };
+        if source != want {
+            return Some(format!("BUILD.json source {source:?} is not {want}"));
+        }
+    }
+    if backend.is_hip() {
+        if build.get("backend").and_then(Value::as_str) != Some("hip") {
+            return Some("BUILD.json is not a HIP build".into());
+        }
+        let want_family = match backend {
+            Backend::HipRdna1 => "rdna1",
+            Backend::HipRdna2 => "rdna2",
+            Backend::HipRdna3 => "rdna3",
+            Backend::HipRdna4 => "rdna4",
+            Backend::HipIgpu => "igpu",
+            _ => "",
+        };
+        if want_family.is_empty() || build.get("family").and_then(Value::as_str) != Some(want_family) {
+            return Some(format!("BUILD.json is not the HIP package for {want_family:?}"));
+        }
+        if let Some(declared) = build.get("polystrata").and_then(Value::as_str) {
+            if declared != release {
+                return Some(format!("BUILD.json declares release {declared:?}, not the paired release {release}"));
+            }
+        }
+    } else {
+        if build.get("polystrata").and_then(Value::as_str) != Some(release) {
+            return Some(format!("BUILD.json does not declare the paired release {release}"));
+        }
+        if release == crate::assets::POLY_RELEASE {
+            if let Some(commit) = build.get("commit").and_then(Value::as_str) {
+                if commit != crate::assets::POLY_CONTROL_COMMIT {
+                    return Some(format!("BUILD.json commit {commit:?} is not the pinned source {}", crate::assets::POLY_CONTROL_COMMIT));
+                }
+            }
+        }
+        if !build.get("cuda").and_then(Value::as_str).is_some_and(|c| c.starts_with("13")) {
+            return Some("BUILD.json is not a CUDA 13 build".into());
+        }
+    }
+    None
 }
 
 /// A PolyStrata control folder: `serve/server.py` that names `strata-poly`, plus the tools.
@@ -1289,7 +1373,7 @@ mod tests {
 
     #[test]
     fn q8_0_is_polystratas_own_word_and_not_gemma_4s_int8() {
-        // The pinned engine 0.1.66 (v0.2.20-poly.12) keeps `q8_0` (the ggml Q8_0 blocks) apart from `int8`/`int8k`,
+        // The pinned engine 0.1.66 (v0.2.20-poly.20 / poly.19 pairs) keeps `q8_0` (the ggml Q8_0 blocks) apart from `int8`/`int8k`,
         // which are Gemma 4's, and refuses `--kv int8` for a Qwen4 model at load (`engine/src/poly/engine.cpp`). A q8_0
         // request must therefore be written as `q8_0` on the engine command line, while Strata keeps its own `int8`.
         let hw = HardwareFacts { ram_total_bytes: 32 << 30, ram_free_bytes: Some(14 << 30), ..Default::default() };
@@ -1486,6 +1570,89 @@ mod tests {
         std::fs::write(u.path().join("tokenizer/tokenizer.json"), b"{}").unwrap();
         assert!(resolve_tokenizer(u.path()).is_some());
         assert!(resolve_tokenizer(&t.path().join("nothing")).is_none());
+    }
+
+    /// The real upstream poly.19 Windows HIP BUILD.json has no `polystrata` field (five packages); the CUDA poly.20
+    /// BUILD.json declares it. Both are accepted only with their pinned source/platform/backend/family, and wrong
+    /// fields, commit or family are refused.
+    #[test]
+    fn a_real_poly19_hip_build_json_without_polystrata_is_the_pinned_windows_hip_pair() {
+        use crate::platform::HostPlatform;
+        let hip = serde_json::json!({
+            "archs": ["gfx1030", "gfx1031", "gfx1032"],
+            "backend": "hip",
+            "family": "rdna2",
+            "hipblaslt_version": 100500,
+            "lib_dirs": ["rocm/bin"],
+            "platform": "windows-x64",
+            "portable": true,
+            "rocm": "10.2.0a20260930",
+            "source": "release-hip",
+            "src": "3232ad0b3c8f8aaf",
+            "version": "0.1.66",
+            "vision": "none"
+        });
+        assert!(hip.get("polystrata").is_none(), "the real HIP package has no release field");
+        assert_eq!(poly_build_release_problem(&hip, crate::assets::POLY_RELEASE_HIP, Backend::HipRdna2, HostPlatform::Windows), None);
+        // If a future HIP package does declare the release field, it must match this release.
+        let mut declared = hip.clone();
+        declared["polystrata"] = serde_json::json!(crate::assets::POLY_RELEASE_HIP);
+        assert_eq!(poly_build_release_problem(&declared, crate::assets::POLY_RELEASE_HIP, Backend::HipRdna2, HostPlatform::Windows), None);
+        for (what, change) in [
+            ("wrong declared release", serde_json::json!({"polystrata": "v0.2.20-poly.18"})),
+            ("missing src", serde_json::json!({"src": null})),
+            ("wrong src commit", serde_json::json!({"src": "deadbeefdeadbeef"})),
+            ("wrong family", serde_json::json!({"family": "rdna3"})),
+            ("wrong backend", serde_json::json!({"backend": "cuda"})),
+            ("wrong platform", serde_json::json!({"platform": "linux-x64"})),
+            ("wrong version", serde_json::json!({"version": "0.1.67"})),
+            ("wrong source", serde_json::json!({"source": "release"})),
+        ] {
+            let mut build = hip.clone();
+            for (k, v) in change.as_object().unwrap() {
+                if v.is_null() {
+                    build.as_object_mut().unwrap().remove(k);
+                } else {
+                    build[k] = v.clone();
+                }
+            }
+            assert!(poly_build_release_problem(&build, crate::assets::POLY_RELEASE_HIP, Backend::HipRdna2, HostPlatform::Windows).is_some(), "{what} must be refused: {build}");
+        }
+    }
+
+    #[test]
+    fn a_real_poly20_cuda_build_json_declares_the_pinned_release_source_platform_and_commit() {
+        use crate::platform::HostPlatform;
+        let make = |platform: &str| serde_json::json!({
+            "source": "release",
+            "version": "0.1.66",
+            "archs": [75, 80, 86, 89, 120],
+            "src": "cc56147e82546a39",
+            "engine_source_hash": "cc56147e82546a39",
+            "vision": "gpu",
+            "platform": platform,
+            "commit": "6d1d4bc6a21e001c523b2534456b1f67b8f65153",
+            "polystrata": "v0.2.20-poly.20",
+            "cuda": "13.0"
+        });
+        assert_eq!(poly_build_release_problem(&make("windows-x64"), crate::assets::POLY_RELEASE, Backend::Cuda13, HostPlatform::Windows), None);
+        assert_eq!(poly_build_release_problem(&make("linux-x64"), crate::assets::POLY_RELEASE, Backend::Cuda13, HostPlatform::Linux), None);
+        for (what, key, value) in [
+            ("missing declared release", "polystrata", serde_json::Value::Null),
+            ("wrong declared release", "polystrata", serde_json::json!("v0.2.20-poly.19")),
+            ("wrong src commit", "src", serde_json::json!("3232ad0b3c8f8aaf")),
+            ("wrong commit", "commit", serde_json::json!("9a01822424c06dafb7811f2abb2f0eb14f4b8b4b")),
+            ("wrong platform", "platform", serde_json::json!("linux-x64")),
+            ("missing cuda", "cuda", serde_json::Value::Null),
+        ] {
+            let mut build = make("windows-x64");
+            if value.is_null() {
+                build.as_object_mut().unwrap().remove(key);
+            } else {
+                build[key] = value;
+            }
+            assert!(poly_build_release_problem(&build, crate::assets::POLY_RELEASE, Backend::Cuda13, HostPlatform::Windows).is_some(), "{what} must be refused: {build}");
+        }
     }
 
     #[test]

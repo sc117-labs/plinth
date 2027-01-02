@@ -392,6 +392,11 @@ pub(crate) fn commit_record_changes_until(dir: &Path, changes: &[(String, Option
     Ok(())
 }
 
+/// Whether a journaled build-record change is still waiting to be applied or rolled back.
+pub(crate) fn pending_record_changes(dir: &Path) -> bool {
+    record_journal_path(dir).is_some_and(|p| std::fs::symlink_metadata(p).is_ok())
+}
+
 /// Finishes (or rolls back) a journaled build-record change left behind by an interrupted repair. Called by [`read`] and
 /// before companion checks so every verifier sees a consistent build and the next update heals instead of answering
 /// `AlreadyLatest` on a half-written record.

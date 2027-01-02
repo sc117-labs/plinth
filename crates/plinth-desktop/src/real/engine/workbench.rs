@@ -70,7 +70,7 @@ impl Request {
     // resolved row and check the same locked shard approval used by the supervisor. `prior`
     // is this launch's content evidence from an earlier stage: each file is rechecked
     // against it instead of hashing the whole model again.
-    fn prepare(&self, prior: Option<&ContentProof>) -> Result<Option<Plan>, UiErr> {
+    fn prepare(&self, prior: Option<&ContentProof>, allow_tokenizer_prepare: bool) -> Result<Option<Plan>, UiErr> {
         let adapter: &dyn EngineAdapter = match &self.route {
             Route::Llama(a) => a.as_ref(),
             Route::Polystrata(a, _) => a.as_ref(),
@@ -195,8 +195,16 @@ impl Request {
                 if let Some(approved) = approved {
                     plinth_engines::qwen4::check_against_approved(approved, &plan).map_err(map)?;
                 }
-                // Even a restart following an update must not run the tokenizer converter.
-                adapter.prepared_readonly(&plan).map_err(map)?
+                if allow_tokenizer_prepare {
+                    // An in-place Control repair changes the tokenizer identity while keeping the
+                    // same build. The new Control is only committed after the update, so its
+                    // tokenizer cannot be prepared before the staged preflight; prepare it once
+                    // here, as part of the post-commit restart.
+                    adapter.prepare(&plan, &NoProgress).map_err(map)?
+                } else {
+                    // A normal restart following an update must not run the tokenizer converter.
+                    adapter.prepared_readonly(&plan).map_err(map)?
+                }
             }
         };
         if prepared.artifacts.get("mmproj").map(PathBuf::as_path) != inputs.projector() {
@@ -325,14 +333,14 @@ impl Request {
     }
 
     async fn resolve(&self) -> Result<Option<Plan>, UiErr> {
-        self.resolve_with(None).await
+        self.resolve_with(None, false).await
     }
 
     async fn resolve_rechecking(&self, proof: &ContentProof) -> Result<Option<Plan>, UiErr> {
-        self.resolve_with(Some(proof)).await
+        self.resolve_with(Some(proof), false).await
     }
 
-    async fn resolve_with(&self, prior: Option<&ContentProof>) -> Result<Option<Plan>, UiErr> {
+    async fn resolve_with(&self, prior: Option<&ContentProof>, allow_tokenizer_prepare: bool) -> Result<Option<Plan>, UiErr> {
         let req = self.clone();
         let prior = prior.cloned();
         #[cfg(test)]
@@ -342,7 +350,7 @@ impl Request {
             if let Some(dir) = lock_dir {
                 plinth_runtime::filelock::test_hooks::use_lock_dir_on_this_thread(dir);
             }
-            req.prepare(prior.as_ref())
+            req.prepare(prior.as_ref(), allow_tokenizer_prepare)
         })
         .await
         .map_err(changed)?
@@ -377,8 +385,25 @@ impl Restart {
     /// lock before the adopted runner is stopped. A missing or stale artifact refuses the switch
     /// and leaves the running publication untouched.
     pub(in crate::real) fn preflight_update_build(&self, expected_to: &str) -> Result<(), UiErr> {
+        self.preflight_update_build_with(expected_to, false)
+    }
+
+    /// Preflight for an in-place Control repair: the active build version stays `expected_to`, and
+    /// the repaired Control's tokenizer identity cannot exist before the commit. Validate the same
+    /// build's plan/inputs/Control files, but leave the tokenizer freshness check to the post-commit
+    /// restart, which is allowed to prepare that tokenizer (see [`Restart::resume_after_in_place_repair`]).
+    pub(in crate::real) fn preflight_in_place_repair(&self, expected_to: &str) -> Result<(), UiErr> {
+        self.preflight_update_build_with(expected_to, true)
+    }
+
+    fn preflight_update_build_with(&self, expected_to: &str, in_place_repair: bool) -> Result<(), UiErr> {
         let req = match &self.req {
-            RestartRequest::Basalt(req) => return basalt_approved::preflight(req, &self.inputs, expected_to),
+            RestartRequest::Basalt(req) => {
+                if in_place_repair {
+                    return Err(changed("an in-place Control repair is not available for Basalt"));
+                }
+                return basalt_approved::preflight(req, &self.inputs, expected_to);
+            }
             RestartRequest::Workbench(req) => req,
         };
         let Route::Polystrata(adapter, approved) = &req.route else { return Ok(()); };
@@ -405,7 +430,9 @@ impl Restart {
         if !plan.input_identity.as_ref().is_some_and(plinth_engines::types::InputIdentity::approvable) {
             return Err(map(plinth_engines::Error::Unsupported("the updated build's model inputs have not been verified; start it explicitly from Prepare".into())));
         }
-        adapter.prepared_readonly(&plan).map_err(map)?;
+        if !in_place_repair {
+            adapter.prepared_readonly(&plan).map_err(map)?;
+        }
         Ok(())
     }
 
@@ -444,12 +471,29 @@ impl Restart {
         &self, app: &Arc<App>, handle: &AppHandle, host: &Arc<EngineHost>, page: Instance,
         build: Option<BuildRef>,
     ) -> Result<Resume, UiErr> {
-        self.resume_checked(app, handle, host, page, build, None).await
+        self.resume_inner(app, handle, host, page, build, None, false).await
+    }
+
+    /// Post-commit restart of an in-place Control repair: the build stays the same while its
+    /// Control/tokenizer identity changes, so this restart may prepare the new tokenizer after
+    /// the new build records are committed and accepts the changed artifacts for that same build.
+    pub(in crate::real) async fn resume_after_in_place_repair(
+        &self, app: &Arc<App>, handle: &AppHandle, host: &Arc<EngineHost>, page: Instance,
+    ) -> Result<Resume, UiErr> {
+        self.resume_inner(app, handle, host, page, None, None, true).await
     }
 
     pub(in crate::real) async fn resume_checked(
+        &self, app: &Arc<App>, handle: &AppHandle, host: &Arc<EngineHost>, page: Instance,
+        build: Option<BuildRef>, expected: Option<&plinth_engines::active::ActivePointer>,
+    ) -> Result<Resume, UiErr> {
+        self.resume_inner(app, handle, host, page, build, expected, false).await
+    }
+
+    async fn resume_inner(
         &self, app: &Arc<App>, handle: &AppHandle, host: &Arc<EngineHost>, mut page: Instance,
         build: Option<BuildRef>, expected: Option<&plinth_engines::active::ActivePointer>,
+        allow_tokenizer_prepare: bool,
     ) -> Result<Resume, UiErr> {
         let _gate = app.switch_gate.lock().await;
         let _op = host.operation().await;
@@ -477,7 +521,7 @@ impl Restart {
                 let mut req = req.clone();
                 req.opts.build = build;
                 req.hw = host.hardware_after_stop(&req.hw);
-                start(app, req, host, layer, Some(self), || Ok(true)).await
+                start(app, req, host, layer, Some(self), || Ok(true), allow_tokenizer_prepare).await
             }
             RestartRequest::Basalt(req) => {
                 // Recheck after the operation and library gates and again at both
@@ -595,12 +639,13 @@ pub(super) async fn start(
     layer: Arc<Instances>,
     previous: Option<&Restart>,
     current_options: impl Fn() -> Result<bool, UiErr>,
+    allow_tokenizer_prepare: bool,
 ) -> Result<Option<Outcome>, UiErr> {
     if !Arc::ptr_eq(&instances::layer(app)?, &layer) {
         return Err(changed("the instance host changed"));
     }
     let mut expected = host.running().map(|r| r.generation);
-    let Some(mut plan) = req.resolve().await? else {
+    let Some(mut plan) = req.resolve_with(None, allow_tokenizer_prepare).await? else {
         return Ok(None);
     };
     #[cfg(test)]
@@ -611,7 +656,8 @@ pub(super) async fn start(
         if !prior.inputs.same_inputs(&plan.inputs)
             || (new.build.id == EngineId::Polystrata && (
                 old.shards != new.shards || old.companions != new.companions || old.vision != new.vision
-                || (old.build == new.build && old.artifacts != new.artifacts)
+                || (allow_tokenizer_prepare && old.build != new.build)
+                || (!allow_tokenizer_prepare && old.build == new.build && old.artifacts != new.artifacts)
             ))
         {
             return Err(changed("the inputs of the updated model changed"));
@@ -731,8 +777,8 @@ pub(super) async fn start(
             Start::Observe(plan) => plan,
             Start::Published(receipt) => {
                 let fresh = match launch_content.as_ref() {
-                    Some(proof) => req.resolve_rechecking(proof).await?,
-                    None => req.resolve().await?,
+                    Some(proof) => req.resolve_with(Some(proof), allow_tokenizer_prepare).await?,
+                    None => req.resolve_with(None, allow_tokenizer_prepare).await?,
                 }
                 .ok_or_else(|| changed("the launched inputs changed"))?;
                 #[cfg(test)]

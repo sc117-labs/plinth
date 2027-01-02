@@ -124,6 +124,7 @@ impl Updater {
             return Ok(UpdateReport {
                 engine,
                 outcome: UpdateOutcome::AlreadyLatest,
+                in_place_repair: false,
                 from: Some(from.clone()),
                 to: Some(target.build_tag.clone()),
                 backend: Some(backend),
@@ -196,6 +197,7 @@ impl Updater {
         UpdateReport {
             engine: EngineId::LlamaCpp,
             outcome,
+            in_place_repair: false,
             from: Some(old.clone()),
             to: target.map(|t| t.build_tag.clone()),
             backend: Some(current.build.backend),
@@ -448,6 +450,7 @@ impl Updater {
         Ok(UpdateReport {
             engine,
             outcome,
+            in_place_repair: false,
             from: Some(from),
             to: Some(target.build_tag.clone()),
             backend: Some(to_ref.backend),

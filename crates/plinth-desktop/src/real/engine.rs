@@ -945,7 +945,7 @@ async fn start_resolved_locked(app: &Arc<App>, handle: &AppHandle, repo: &str, f
                     opts: opts.clone(), preset: preset_id, profile: profile_used.clone(),
                     hw: facts.clone(), shards: parsed_shards.clone(),
                 };
-                let outcome = workbench::start(app, req, &host, layer, None, || Ok(resolve_options()? == initial))
+                let outcome = workbench::start(app, req, &host, layer, None, || Ok(resolve_options()? == initial), false)
                     .await.map_err(|u| fail_with(u, offer.clone()))?;
                 if outcome.is_none() && q4 == Some(EngineId::Polystrata) {
                     return Err(fail(ui(Code::InstanceInvalid, &[("detail", json!("could not verify the selected PolyStrata launch"))], &[])));

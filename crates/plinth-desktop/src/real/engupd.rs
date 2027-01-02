@@ -68,13 +68,35 @@ fn is_loopback_http(base: &str) -> bool {
 #[cfg(debug_assertions)]
 fn with_test_github(u: Updater, lib: &EngLibrary) -> Updater {
     use plinth_engines::update::GithubClient;
-    match std::env::var("PLINTH_TEST_GITHUB") {
+    let u = match std::env::var("PLINTH_TEST_GITHUB") {
         Ok(base) if is_loopback_http(&base) => match GithubClient::new(lib, &[], None) {
             Ok(gh) => u.with_github(gh.with_bases(&base, &base).with_token(None)),
             Err(_) => u,
         },
         _ => u,
-    }
+    };
+    // Test builds can pair a local stand-in release with its own Control asset without shipping a production pin.
+    let Ok(raw) = std::env::var("PLINTH_TEST_POLY_CONTROL_PIN") else { return u; };
+    let Ok(v) = serde_json::from_str::<Value>(&raw) else { return u; };
+    let (Some(tag), Some(name), Some(url), Some(size), Some(sha256)) = (
+        v.get("tag").and_then(Value::as_str),
+        v.get("name").and_then(Value::as_str),
+        v.get("url").and_then(Value::as_str),
+        v.get("size").and_then(Value::as_u64),
+        v.get("sha256").and_then(Value::as_str),
+    ) else {
+        return u;
+    };
+    let leak = |s: &str| -> &'static str { Box::leak(s.to_owned().into_boxed_str()) };
+    u.with_poly_control_pin(
+        leak(tag),
+        plinth_engines::assets::Asset {
+            name: leak(name),
+            url: leak(url),
+            size,
+            sha256: leak(sha256),
+        },
+    )
 }
 
 #[cfg(not(debug_assertions))]
@@ -414,6 +436,7 @@ fn update_result(r: &UpdateAndRestart) -> Value {
         "engine": u.engine.as_str(),
         "derived": u.derived.as_ref().map(|d| json!({ "status": d.status, "what": d.what, "conversion_bytes": d.conversion_bytes, "conversion_minutes": d.conversion_minutes, "reason": d.reason })),
         "outcome": match u.outcome { UpdateOutcome::Updated => "updated", UpdateOutcome::SwitchedToExisting => "switched", UpdateOutcome::AlreadyLatest => "already_latest", UpdateOutcome::Failed => "failed" },
+        "in_place_repair": u.in_place_repair,
         "from": u.from,
         "to": u.to,
         "active_version": u.active_version,
@@ -674,7 +697,11 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
                 #[cfg(test)]
                 app.cross_sync_test_gate("engupd.before_preflight");
                 let expected = report.to.as_deref().ok_or_else(|| "the update did not name the build it made active".to_string())?;
-                plan.preflight_update_build(expected).map_err(|u| u.english())?;
+                if report.in_place_repair && report.outcome == UpdateOutcome::Updated {
+                    plan.preflight_in_place_repair(expected).map_err(|u| u.english())?;
+                } else {
+                    plan.preflight_update_build(expected).map_err(|u| u.english())?;
+                }
                 // Only a successful preflight leads to an actual stop under the host lock.
                 mark_switching(&app, &handle, Some(&id)).map_err(|u| u.english())
             }).await
@@ -686,6 +713,9 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
     };
     let follow_active = res.as_ref().ok().and_then(|r| r.update.as_ref()).is_some_and(|u| {
         matches!(u.outcome, UpdateOutcome::Updated | UpdateOutcome::SwitchedToExisting)
+    });
+    let in_place_repair = res.as_ref().ok().and_then(|r| r.update.as_ref()).is_some_and(|u| {
+        u.in_place_repair && matches!(u.outcome, UpdateOutcome::Updated | UpdateOutcome::SwitchedToExisting)
     });
     // A library with no active.json still has a real previous installed build. The update
     // report names its folder; retain it so a failed first start on the new build can restore
@@ -711,6 +741,8 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
                 let build = if follow { None } else { previous_build.clone() };
                 if engine == EngineId::Basalt {
                     plan.resume_checked(app, handle, host, page.clone(), build, expected).await
+                } else if follow && in_place_repair {
+                    plan.resume_after_in_place_repair(app, handle, host, page.clone()).await
                 } else {
                     plan.resume(app, handle, host, page.clone(), build).await
                 }
@@ -747,6 +779,9 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
     let mut recovered = false;
     let mut pointer_restored = false;
     let mut restored_selection = None;
+    // Keep the host's exact pre-repair snapshot if restoring it failed, so the error leaves a
+    // retryable snapshot rather than dropping the only in-memory copy of the old records.
+    let mut keep_pending_repair = false;
     if follow_active {
         if let Some(err) = restart_error.as_ref().filter(|err| err.coded.code != Code::SwitchBusy) {
             #[cfg(test)]
@@ -757,6 +792,18 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
             let operation = host.operation().await;
             if host.running().is_some() {
                 recovery_error = Some("a newer model started before the old build could be restored; the successor was left running".into());
+            } else if in_place_repair {
+                // An in-place Control repair never changed the active pointer; restore the build
+                // records saved before the repair instead of asking for a switch token this repair
+                // never wrote. Leave the selected build pointer as it is.
+                match host.restore_pending_in_place_repair(engine) {
+                    Ok(true) => pointer_restored = true,
+                    Ok(false) => recovery_error = Some("the previous build records could not be restored: no saved record snapshot belonged to this repair".into()),
+                    Err(e) => {
+                        keep_pending_repair = true;
+                        recovery_error = Some(format!("the previous build records could not be restored: {e}"));
+                    }
+                }
             } else if engine == EngineId::Basalt {
                 match plinth_engines::active::BasaltSwitch::required(basalt_switch)
                     .and_then(|s| s.restore("restored after adopted update restart failed"))
@@ -772,13 +819,13 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
                     Some(pointer) => {
                         let note = "restored after adopted update restart failed";
                         let restore = if engine == EngineId::Polystrata && workbench.is_some() {
-                            updater.restore_polystrata_switch(pointer, note).map(|p| restored_selection = Some(p))
+                            updater.restore_polystrata_switch(pointer, note).map(|p| restored_selection = Some(p)).map_err(|e| e.to_string())
                         } else {
-                            plinth_engines::active::restore(&EngLibrary::new(&root), engine, pointer, note)
+                            plinth_engines::active::restore(&EngLibrary::new(&root), engine, pointer, note).map_err(|e| e.to_string())
                         };
                         match restore {
                             Ok(()) => pointer_restored = true,
-                            Err(e) => recovery_error = Some(e.to_string()),
+                            Err(e) => recovery_error = Some(e),
                         }
                     }
                     None => recovery_error = Some("there was no active build to put back".into()),
@@ -859,6 +906,9 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
             "rolled_back": pointer_restored, "restart_error": restart_error.is_some(),
             "restart_detail": restart_error.as_ref().map(UiErr::english),
         });
+        if !keep_pending_repair {
+            host.discard_pending_in_place_repair(engine);
+        }
         return Ok(value);
     }
     if stopped_by_user && pointer_restored && recovery_error.is_none() {
@@ -868,14 +918,19 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
             u.failed_step = Some("restart".into());
             u.active_version = selected_version();
             u.result = Coded::new(Code::UpdateSwitchFailed);
-            u.message = format!("{} The previous build was restored. The model stayed stopped at the user's request.", u.message);
+            let restored = if in_place_repair { "The previous build records were restored." } else { "The previous build was restored." };
+            u.message = format!("{} {restored} The model stayed stopped at the user's request.", u.message);
         }
     } else if recovered {
         if let Some(u) = &mut r.update {
             u.outcome = UpdateOutcome::Failed;
             u.failed_step = Some("restart".into());
             u.active_version = host.running().map(|run| run.build.version);
-            u.message = format!("{} The adopted model could not start on the new build, so the previous build was restored and started again; the update was not kept.", u.message);
+            if in_place_repair {
+                u.message = format!("{} The adopted model could not start with the repaired Control, so the previous build records were restored and the model was started again on the original Control; the Control repair was not kept.", u.message);
+            } else {
+                u.message = format!("{} The adopted model could not start on the new build, so the previous build was restored and started again; the update was not kept.", u.message);
+            }
             u.result = plinth_core::msg::Coded::new(Code::UpdateSwitchFailed);
         }
         r.rolled_back = Some(true);
@@ -892,9 +947,10 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
                 u.failed_step = Some("restart".into());
                 u.result = plinth_core::msg::Coded::new(Code::UpdateSwitchFailed);
                 u.active_version = selected_version();
-                u.message = format!("{} The previous build was restored, but the adopted model could not start on it either: {why}", u.message);
+                let restored = if in_place_repair { "The previous build records were restored" } else { "The previous build was restored" };
+                u.message = format!("{} {restored}, but the adopted model could not start on it either: {why}", u.message);
             } else {
-                if staged || engine == EngineId::Basalt {
+                if staged || engine == EngineId::Basalt || in_place_repair {
                     u.outcome = UpdateOutcome::Failed;
                     u.failed_step = Some("restart".into());
                     u.result = Coded::new(Code::UpdateSwitchFailed);
@@ -932,6 +988,9 @@ async fn run_update(app: &Arc<App>, handle: &AppHandle, task: &str, engine: Engi
         value["model"]["restarted"] = json!(true);
         value["model"]["restart_error"] = json!(false);
         value["model"]["old_build_restarted"] = json!(false);
+    }
+    if !keep_pending_repair {
+        host.discard_pending_in_place_repair(engine);
     }
     Ok(value)
 }
@@ -1266,6 +1325,7 @@ mod tests {
         let report = plinth_engines::update::UpdateReport {
             engine: EngineId::Strata,
             outcome: UpdateOutcome::Updated,
+            in_place_repair: true,
             from: Some("0.1.84".into()),
             to: Some("0.1.84".into()),
             backend: Some(plinth_engines::Backend::HipRdna4),

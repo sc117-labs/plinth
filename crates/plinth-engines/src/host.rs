@@ -217,6 +217,16 @@ pub struct EngineHost {
     free_ram_override: std::sync::Mutex<Option<Option<u64>>>,
     /// Test override of the hardware facts read after a resident was stopped for a replacement.
     hardware_refresh_override: std::sync::Mutex<Option<HardwareFacts>>,
+    /// Build records saved before an in-place Control repair whose staged desktop workbench restart
+    /// runs outside the host after `update_engine_with_preflight` returns. The desktop restores them
+    /// through [`EngineHost::restore_pending_in_place_repair`] if that restart fails.
+    pending_in_place_repair: std::sync::Mutex<Option<PendingInPlaceRepair>>,
+}
+
+struct PendingInPlaceRepair {
+    engine: EngineId,
+    root: std::path::PathBuf,
+    snapshot: crate::update::other::BuildRecordSnapshot,
 }
 
 /// A pause point inside the host's start and stop sequences, for tests that must hit one interleaving exactly.
@@ -674,6 +684,7 @@ impl EngineHost {
             gates: Default::default(),
             free_ram_override: Default::default(),
             hardware_refresh_override: Default::default(),
+            pending_in_place_repair: std::sync::Mutex::new(None),
         }
     }
 
@@ -1866,6 +1877,7 @@ impl EngineHost {
     ) -> Result<UpdateAndRestart> {
         // The whole stop, update, restart is one operation: nothing else may start a model in between.
         let _op = self.op.lock().await;
+        *self.pending_in_place_repair.lock().unwrap_or_else(|p| p.into_inner()) = None;
         let running = self.supervisor.status().await.filter(|s| s.engine == engine && !matches!(s.state, crate::supervisor::InstanceState::Crashed { .. }));
         let adopted = self.adopted_run().filter(|_| self.running().is_some_and(|info| info.engine == engine));
         let had_adopted = adopted.is_some();
@@ -1923,9 +1935,10 @@ impl EngineHost {
             let first = if engine == EngineId::LlamaCpp { crate::llama_cpp::builds::installed(&self.library) } else { crate::engine_build::installed_builds(&self.library, engine) }.into_iter().next()?;
             Some(crate::active::ActivePointer { active: crate::active::dir_name(&first), previous: None, switched_at: String::new(), note: String::new() })
         });
-        // A same-version Control repair rewrites the active build's small record files in place; keep their previous bytes
-        // so a failed restart can restore the old activation's Control references before starting the model again.
-        let repair_snapshot = if engine == EngineId::Strata {
+        // A same-version Control repair rewrites an installed build's small record files in place (Strata and
+        // PolyStrata); keep their previous bytes so preflight/restart failure can restore the old activation's
+        // Control references before starting (or while keeping) the model.
+        let repair_snapshot = if matches!(engine, EngineId::Strata | EngineId::Polystrata) {
             crate::engine_build::installed_builds(&self.library, engine)
                 .into_iter()
                 .next()
@@ -1945,20 +1958,34 @@ impl EngineHost {
             Err(e) => (None, Some(e.to_string())),
         };
         let mut update = update;
+        let mut deferred_in_place_handoff = None;
         if let Some(ad) = deferred_adopted.as_ref() {
             if let Some(report) = update.as_mut() {
                 let switched = matches!(report.outcome, crate::update::UpdateOutcome::Updated | crate::update::UpdateOutcome::SwitchedToExisting);
                 if switched {
                     // The host lock cannot exclude a different host selecting a build during
-                    // preflight or stop. Compare this job's full pointer under the writer lock.
-                    let restore = |note: &str| {
-                        let pointer = old_pointer.as_ref().ok_or_else(|| crate::error::Error::Unsupported("there was no active build to put back".into()))?;
-                        if engine == EngineId::Basalt {
-                            crate::active::BasaltSwitch::required(basalt_switch.as_ref())?.restore(note).map(|_| ())
-                        } else if engine == EngineId::Polystrata {
-                            updater.restore_polystrata_switch(pointer, note).map(|_| ())
+                    // preflight or stop. Compare this job's full pointer under the writer lock for a
+                    // normal switch. An in-place Control repair never changed the active pointer; it
+                    // restores the build records saved before the repair instead, so it must not ask
+                    // the PolyStrata switch token for a selection this repair never wrote.
+                    let in_place = report.in_place_repair;
+                    let restore = |note: &str| -> std::result::Result<(), String> {
+                        if in_place {
+                            let Some((root, snapshot)) = repair_snapshot.as_ref() else {
+                                return Err("the previous build records could not be saved before the in-place repair, so they cannot be restored".into());
+                            };
+                            crate::update::other::restore_build_records(root, snapshot)
+                                .map_err(|err| format!("the previous build records could not be restored: {err}"))
                         } else {
-                            crate::active::restore(&self.library, engine, pointer, note)
+                            let pointer = old_pointer.as_ref().ok_or_else(|| "there was no active build to put back".to_string())?;
+                            let restored = if engine == EngineId::Basalt {
+                                crate::active::BasaltSwitch::required(basalt_switch.as_ref()).and_then(|s| s.restore(note)).map(|_| ())
+                            } else if engine == EngineId::Polystrata {
+                                updater.restore_polystrata_switch(pointer, note).map(|_| ())
+                            } else {
+                                crate::active::restore(&self.library, engine, pointer, note)
+                            };
+                            restored.map_err(|e| e.to_string())
                         }
                     };
                     let check = preflight.take().expect("deferred adopted update needs its preflight");
@@ -1974,9 +2001,15 @@ impl EngineHost {
                         Ok(()) => {
                             if let Err(e) = self.stop_adopted_for_switch(ad).await {
                                 if let Err(err) = restore("restored after the adopted runner could not be stopped for the deferred update") {
-                                    return Err(adopted_stop_refusal(format!("{e}. The previous active pointer could not be restored: {err}")));
+                                    let what = if in_place { "build records" } else { "active pointer" };
+                                    return Err(adopted_stop_refusal(format!("{e}. The previous {what} could not be restored: {err}")));
                                 }
                                 return Err(e);
+                            }
+                            if in_place && report.outcome == crate::update::UpdateOutcome::Updated {
+                                if let Some((root, snapshot)) = repair_snapshot.as_ref() {
+                                    deferred_in_place_handoff = Some((engine, root.clone(), snapshot.clone()));
+                                }
                             }
                         }
                         Err(why) => {
@@ -1986,14 +2019,22 @@ impl EngineHost {
                                     report.failed_step = Some("restart".into());
                                     report.active_version = report.from.clone();
                                     report.previous_build = old_pointer.as_ref().and_then(|p| p.previous.clone());
-                                    report.result = plinth_core::msg::Coded::new(Code::UpdateSwitchFailed).with("detail", format!("the updated build is not ready: {why}"));
-                                    report.message = format!(
-                                        "{} The updated build {} was installed but not activated because it is not ready to run ({}). Your running model was left unchanged on {}; prepare its tokenizer explicitly for {} and run the update again.",
-                                        report.engine.label(), report.to.clone().unwrap_or_default(), why,
-                                        report.from.clone().unwrap_or_default(), report.to.clone().unwrap_or_default()
-                                    );
-                                    if engine == EngineId::Basalt {
-                                        report.message = format!("The updated Basalt build was not ready ({why}). The previous selection was restored and the running model was left unchanged.");
+                                    if in_place {
+                                        report.result = plinth_core::msg::Coded::new(Code::UpdateSwitchFailed).with("detail", format!("the in-place Control repair was not ready: {why}"));
+                                        report.message = format!(
+                                            "{} The in-place Control repair for {} was rolled back because the repaired build was not ready to run ({}). The previous build records and {} remain active and your running model was left unchanged.",
+                                            report.engine.label(), report.to.clone().unwrap_or_default(), why, report.from.clone().unwrap_or_default()
+                                        );
+                                    } else {
+                                        report.result = plinth_core::msg::Coded::new(Code::UpdateSwitchFailed).with("detail", format!("the updated build is not ready: {why}"));
+                                        report.message = format!(
+                                            "{} The updated build {} was installed but not activated because it is not ready to run ({}). Your running model was left unchanged on {}; prepare its tokenizer explicitly for {} and run the update again.",
+                                            report.engine.label(), report.to.clone().unwrap_or_default(), why,
+                                            report.from.clone().unwrap_or_default(), report.to.clone().unwrap_or_default()
+                                        );
+                                        if engine == EngineId::Basalt {
+                                            report.message = format!("The updated Basalt build was not ready ({why}). The previous selection was restored and the running model was left unchanged.");
+                                        }
                                     }
                                     rolled_back = Some(true);
                                 }
@@ -2003,10 +2044,15 @@ impl EngineHost {
                                     // The selection in the original update report may no longer be ours.
                                     report.active_version = None;
                                     report.previous_build = None;
-                                    report.result = plinth_core::msg::Coded::new(Code::UpdateSwitchFailed).with("detail", format!("the updated build is not ready ({why}) and the previous active pointer could not be restored: {e}"));
-                                    report.message = format!("{} The updated build {} was not ready to run ({}), and the previous active pointer could not be restored: {e}. The running model was left unchanged.", report.engine.label(), report.to.clone().unwrap_or_default(), why);
+                                    if in_place {
+                                        report.result = plinth_core::msg::Coded::new(Code::UpdateSwitchFailed).with("detail", format!("the in-place Control repair was not ready ({why}) and the previous build records could not be restored: {e}"));
+                                        report.message = format!("{} The in-place Control repair for {} was not ready to run ({}), and the previous build records could not be restored: {e}. The running model was left unchanged.", report.engine.label(), report.to.clone().unwrap_or_default(), why);
+                                    } else {
+                                        report.result = plinth_core::msg::Coded::new(Code::UpdateSwitchFailed).with("detail", format!("the updated build is not ready ({why}) and the previous active pointer could not be restored: {e}"));
+                                        report.message = format!("{} The updated build {} was not ready to run ({}), and the previous active pointer could not be restored: {e}. The running model was left unchanged.", report.engine.label(), report.to.clone().unwrap_or_default(), why);
+                                    }
                                     rolled_back = Some(false);
-                                    rollback_error = Some(e.to_string());
+                                    rollback_error = Some(e);
                                 }
                             }
                         }
@@ -2014,6 +2060,7 @@ impl EngineHost {
                 }
             }
         }
+        let supervisor_restart = restart.is_some();
         if let Some(r) = restart {
             if let Some(selection) = &basalt_switch {
                 selection.check()?;
@@ -2041,7 +2088,7 @@ impl EngineHost {
                         };
                         match restored {
                             Ok(()) => {
-                                let in_place_repair = rep.outcome == crate::update::UpdateOutcome::Updated && rep.from.is_some() && rep.from == rep.to;
+                                let in_place_repair = rep.outcome == crate::update::UpdateOutcome::Updated && rep.in_place_repair;
                                 let restore_error = if in_place_repair {
                                     match repair_snapshot.as_ref() {
                                         Some((root, snapshot)) => {
@@ -2070,7 +2117,21 @@ impl EngineHost {
                                     );
                                 } else {
                                     rolled_back = Some(true);
-                                    mark_update_undone(rep, old_pointer.as_ref(), &e.to_string(), true);
+                                    if in_place_repair {
+                                        rep.outcome = crate::update::UpdateOutcome::Failed;
+                                        rep.failed_step = Some("restart".into());
+                                        rep.active_version = rep.from.clone();
+                                        rep.previous_build = old_pointer.as_ref().and_then(|p| p.previous.clone());
+                                        rep.result = plinth_core::msg::Coded::new(Code::UpdateSwitchFailed).with("detail", format!("the in-place Control repair did not keep the model running: {e}"));
+                                        rep.message = format!(
+                                            "{} The in-place Control repair for {to} was rolled back because your model did not start with it ({why}); the previous build records were restored and {from} remains active.",
+                                            rep.engine.label(),
+                                            why = e,
+                                            from = rep.from.clone().unwrap_or_default()
+                                        );
+                                    } else {
+                                        mark_update_undone(rep, old_pointer.as_ref(), &e.to_string(), true);
+                                    }
                                 }
                                 let recovery = if restored_selection.is_some() && crate::active::read(&self.library, engine) != restored_selection {
                                     rolled_back = Some(false);
@@ -2127,6 +2188,24 @@ impl EngineHost {
             }
         }
         let kept_running = deferred_adopted.as_ref().is_some_and(|ad| self.adopted_run().as_ref() == Some(ad));
+        // A successful in-place Control repair that leaves an adopted runner for the desktop to
+        // restart keeps its pre-repair record snapshot until that restart succeeds. Besides the
+        // deferred workbench preflight path, this covers stop-first adopted saved instances where
+        // the host stopped the runner before the update and the desktop restarts it afterwards.
+        let handoff = deferred_in_place_handoff.or_else(|| {
+            if !had_adopted || supervisor_restart {
+                return None;
+            }
+            let report = update.as_ref()?;
+            if report.outcome != crate::update::UpdateOutcome::Updated || !report.in_place_repair {
+                return None;
+            }
+            let (root, snapshot) = repair_snapshot.as_ref()?;
+            Some((engine, root.clone(), snapshot.clone()))
+        });
+        if let Some((engine, root, snapshot)) = handoff {
+            *self.pending_in_place_repair.lock().unwrap_or_else(|p| p.into_inner()) = Some(PendingInPlaceRepair { engine, root, snapshot });
+        }
         Ok(UpdateAndRestart { basalt_switch, update, update_error, kept_running, restarted, restart_error, rolled_back, rollback_error, old_build_restarted, old_build_restart_error })
     }
 
@@ -2180,6 +2259,28 @@ impl EngineHost {
     #[doc(hidden)]
     pub async fn operation(&self) -> tokio::sync::MutexGuard<'_, ()> {
         self.op.lock().await
+    }
+
+    /// Restores the build records saved before a successful staged in-place Control repair when the
+    /// desktop workbench restart that follows the host update fails. Returns `false` when no saved
+    /// snapshot belongs to `engine`; the saved snapshot stays in place on an I/O error.
+    pub fn restore_pending_in_place_repair(&self, engine: EngineId) -> crate::error::Result<bool> {
+        let mut pending = self.pending_in_place_repair.lock().unwrap_or_else(|p| p.into_inner());
+        let Some((root, snapshot)) = pending.as_ref().filter(|p| p.engine == engine).map(|p| (p.root.clone(), p.snapshot.clone())) else {
+            return Ok(false);
+        };
+        crate::update::other::restore_build_records(&root, &snapshot)?;
+        *pending = None;
+        Ok(true)
+    }
+
+    /// Drops the saved in-place repair snapshot once the desktop restart succeeded or the update
+    /// was otherwise finished without using it.
+    pub fn discard_pending_in_place_repair(&self, engine: EngineId) {
+        let mut pending = self.pending_in_place_repair.lock().unwrap_or_else(|p| p.into_inner());
+        if pending.as_ref().is_some_and(|p| p.engine == engine) {
+            *pending = None;
+        }
     }
 
     /// Stops the supervisor instance for a caller that already holds [`operation`](Self::operation).
