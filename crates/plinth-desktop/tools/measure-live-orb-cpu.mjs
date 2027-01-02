@@ -142,7 +142,7 @@ const edge = spawn(EDGE, [
   '--headless=new', `--remote-debugging-port=${port}`, `--user-data-dir=${profile}`,
   '--no-first-run', '--no-default-browser-check', '--disable-extensions',
   '--disable-component-extensions-with-background-pages', '--disable-background-networking', '--disable-component-update', '--disable-sync', '--disable-default-apps',
-  '--disable-features=Translate,MediaRouter,OptimizationHints', '--window-size=1280,900', 'about:blank',
+  '--disable-features=Translate,MediaRouter,OptimizationHints,BackForwardCache', '--window-size=1280,900', 'about:blank',
 ], { stdio: 'ignore' });
 let browser = null;
 try {
