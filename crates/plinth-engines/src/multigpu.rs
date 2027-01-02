@@ -624,8 +624,8 @@ pub(crate) fn remember_help_answer(build_dir: &Path, exe: &Path, flags: HelpFlag
 /// The directories a probe child is given ahead of this process's inherited loader entries: the executable's own folder
 /// first (the loader searches it before `PATH` on Windows; on Linux it has to be on `LD_LIBRARY_PATH`), then the build's
 /// trusted library folders from [`crate::engine_build::dll_search_dirs`] in that function's order (for example the
-/// package's `BUILD.json` `rocm/bin`). Duplicates keep their first position, so the executable's own folder is not repeated
-/// when the build's first folder is the same place.
+/// package's `BUILD.json` `rocm/bin`, kept only inside the package). Duplicates keep their first position, so the
+/// executable's own folder is not repeated when the build's first folder is the same place.
 fn probe_loader_dirs(exe: &Path, lib_dirs: &[PathBuf]) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut add = |dir: PathBuf| {
@@ -644,7 +644,9 @@ fn probe_loader_dirs(exe: &Path, lib_dirs: &[PathBuf]) -> Vec<PathBuf> {
 
 /// Gives a probe child the same loader search path a real start computes: the executable's folder and the build's trusted
 /// library folders ahead of this process's inherited entries, on the platform's loader variable (`PATH` on Windows,
-/// `LD_LIBRARY_PATH` on Linux). The parent's own environment is untouched.
+/// `LD_LIBRARY_PATH` on Linux). The real launches carry this same trusted list (PolyStrata and Strata run config
+/// `lib_dirs`, llama.cpp launch loader environment), so a probe and a start search the same folders (issue #848). The
+/// parent's own environment is untouched.
 fn set_probe_loader_path(cmd: &mut std::process::Command, exe: &Path, lib_dirs: &[PathBuf]) {
     let var = crate::platform::lib_path_var();
     if let Some(value) = crate::platform::child_loader_path(&probe_loader_dirs(exe, lib_dirs), std::env::var_os(var).as_deref()) {
@@ -654,7 +656,8 @@ fn set_probe_loader_path(cmd: &mut std::process::Command, exe: &Path, lib_dirs: 
 
 /// Runs `<exe> --help` (a fraction of a second; no model is loaded) and reads the flags it documents, writing the answer into the
 /// build's folder for a later preview. `lib_dirs` are the build's trusted library folders (`engine_build::dll_search_dirs`),
-/// put on the child's loader path with the executable's own folder, the same order a real start gives the engine (issue #844).
+/// put on the child's loader path with the executable's own folder, the same order a real start gives the engine (issues
+/// #844, #848).
 ///
 /// `None` when the engine did not start, printed nothing, timed out, or failed without documenting any flags. Leave that unknown
 /// uncached so a start can retry after a missing library is restored. A good answer is remembered per file (path, size, modification

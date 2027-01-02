@@ -2458,7 +2458,10 @@ impl StrataAdapter {
         let env = PyEnv::from_build(&prepared.build).expect("checked in plan");
         let t = control::EngineTuning::for_engine(EngineId::Strata, &prepared.options, hw);
         let alias = prepared.options.alias.clone().unwrap_or_else(|| prepared.model.name.clone());
-        let engine_dir = prepared.build.bin_dir.clone();
+        // The same trusted library folders the `--help`/`--split` probes receive (`dll_search_dirs`: bin_dir,
+        // recorded runtime folders, package-contained BUILD.json lib_dirs and interpreter folder), so a real start
+        // searches the same places as the probe (issue #848).
+        let lib_dirs = crate::engine_build::dll_search_dirs(&prepared.build);
         let native = qwen4::is_strata_native(prepared.model.first());
         // the cards first, so the context is sized from the effective set's free video memory (never the request's sum)
         let device = device_plan(&prepared.build, &prepared.options, hw, native, ask_help);
@@ -2487,7 +2490,7 @@ impl StrataAdapter {
                 gpu: Vec::new(),
                 layer_split: None,
                 arch: "qwen4exp_q4_lite",
-                lib_dirs: vec![engine_dir],
+                lib_dirs: lib_dirs.clone(),
                 log_name: "strata.log",
                 mtp_flag: false,
                 drafting: Drafting::Off,
@@ -2521,7 +2524,7 @@ impl StrataAdapter {
                 gpu: split_cards,
                 layer_split,
                 arch: "qwen4exp_q4_lite",
-                lib_dirs: vec![engine_dir],
+                lib_dirs: lib_dirs.clone(),
                 log_name: "strata.log",
                 mtp_flag: true,
                 drafting: Drafting::Off,
@@ -2879,6 +2882,80 @@ mod tests {
             let cfg = run_config(&a.spec_of(&prepared, &preset, &HardwareFacts::default(), false));
             assert_eq!(cfg["backend"], word, "{backend:?}: {cfg}");
         }
+    }
+
+    /// Both real Strata launches (native and GGUF) write the same trusted library folders the probes receive from
+    /// `dll_search_dirs`, including a package-contained `BUILD.json` `lib_dirs` folder and refusing entries that leave
+    /// the package (issue #848).
+    #[test]
+    fn strata_run_config_carries_the_same_trusted_dll_search_dirs_as_the_probe() {
+        use std::collections::BTreeMap;
+        let t = tempfile::tempdir().unwrap();
+        let lib = Library::new(t.path().join("lib"));
+        let engine = t.path().join("engine");
+        let rocm_bin = engine.join("rocm").join("bin");
+        std::fs::create_dir_all(&rocm_bin).unwrap();
+        let outside = t.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let build_json = serde_json::json!({
+            "version": "0.1.76",
+            "backend": "hip",
+            "family": "rdna3",
+            "lib_dirs": ["rocm/bin", "../outside", outside.to_string_lossy()],
+        });
+        std::fs::write(engine.join("BUILD.json"), build_json.to_string()).unwrap();
+        let python = t.path().join("python.exe");
+        std::fs::write(&python, b"py").unwrap();
+        let control = t.path().join("control");
+        std::fs::create_dir_all(control.join("serve")).unwrap();
+        std::fs::create_dir_all(control.join("tools")).unwrap();
+        std::fs::write(control.join("serve").join("server.py"), b"# control").unwrap();
+        std::fs::write(control.join("tools").join("strata_tokenizer.py"), b"# tokenizer").unwrap();
+        let tokenizer = t.path().join("tokenizer");
+        std::fs::create_dir_all(&tokenizer).unwrap();
+        let server = engine.join("strata-q4-lite.exe");
+        std::fs::write(&server, b"exe").unwrap();
+        let mut components = BTreeMap::new();
+        components.insert("python".to_string(), python.clone());
+        components.insert("control_dir".to_string(), control.clone());
+        let build = InstalledBuild {
+            build: BuildRef { engine: EngineId::Strata, version: "0.1.76".into(), backend: Backend::HipRdna3 },
+            root: engine.clone(),
+            bin_dir: engine.clone(),
+            server_exe: server,
+            mode: InstallMode::Downloaded,
+            commit: None,
+            components,
+        };
+        let expected = crate::engine_build::dll_search_dirs(&build);
+        assert_eq!(expected.first(), Some(&engine));
+        assert!(expected.contains(&rocm_bin), "the package's safe BUILD.json lib_dir is trusted: {expected:?}");
+        assert!(!expected.contains(&outside) && !expected.iter().any(|d| d.to_string_lossy().contains("outside")), "only package-contained dirs are trusted: {expected:?}");
+        let expected_json = serde_json::json!(expected.iter().map(|p| p.to_string_lossy().into_owned()).collect::<Vec<_>>());
+        let a = StrataAdapter::new(lib);
+        let preset = a.presets().remove(0);
+        let native_model = native_pack_set(&t.path().join("native-model"));
+        let mut artifacts = BTreeMap::new();
+        artifacts.insert("tokenizer".to_string(), tokenizer.clone());
+        let native = Prepared { engine: EngineId::Strata, model: native_model, options: LaunchOptions::default(), build: build.clone(), port: 4242, fingerprint: String::new(), artifacts };
+        let cfg = run_config(&a.spec_of(&native, &preset, &HardwareFacts::default(), false));
+        assert_eq!(cfg["lib_dirs"], expected_json, "native launch: {cfg}");
+
+        let gguf_model = qwen4_set(&t.path().join("gguf-model"), "UD-Q4_K_XL");
+        let pack = t.path().join("pack");
+        std::fs::create_dir_all(&pack).unwrap();
+        let trunk = t.path().join("trunk40.gguf");
+        std::fs::write(&trunk, b"trunk").unwrap();
+        let profile = t.path().join("profile.bin");
+        std::fs::write(&profile, b"profile").unwrap();
+        let mut artifacts = BTreeMap::new();
+        artifacts.insert("pack".to_string(), pack);
+        artifacts.insert("trunk".to_string(), trunk);
+        artifacts.insert("profile".to_string(), profile);
+        artifacts.insert("tokenizer".to_string(), tokenizer);
+        let gguf = Prepared { engine: EngineId::Strata, model: gguf_model, options: LaunchOptions::default(), build, port: 4242, fingerprint: String::new(), artifacts };
+        let cfg = run_config(&a.spec_of(&gguf, &preset, &HardwareFacts::default(), false));
+        assert_eq!(cfg["lib_dirs"], expected_json, "GGUF launch: {cfg}");
     }
 
     /// The whole path for a HIP GGUF subset start: the run config the control reads and the environment Plinth hands that

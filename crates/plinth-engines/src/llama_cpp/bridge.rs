@@ -373,17 +373,13 @@ impl LlamaCppEngine {
                 crate::devices::CUDA_ORDER.1.to_string(),
             );
         }
-        if !cfg!(windows) {
-            // A Linux CUDA build keeps its bundled runtime beside the server. The probe child uses
-            // the same trusted bin_dir and loader rule as the launch, without touching this process.
-            let bin_dir = Self::build_bin_dir(&prepared.build);
-            let inherited = std::env::var_os("LD_LIBRARY_PATH");
-            if let Some(value) = crate::platform::child_loader_path(
-                std::slice::from_ref(&bin_dir),
-                inherited.as_deref(),
-            ) {
-                env.insert("LD_LIBRARY_PATH".into(), value);
-            }
+        // The probe child gets the same trusted loader folders a real launch uses (`dll_search_dirs` on
+        // the platform's loader variable), without touching this process (issues #844, #848).
+        let build = self.types_build(prepared);
+        let lib_dirs = crate::engine_build::dll_search_dirs(&build);
+        let loader_var = crate::platform::lib_path_var();
+        if let Some(value) = crate::platform::child_loader_path(&lib_dirs, std::env::var_os(loader_var).as_deref()) {
+            env.insert(loader_var.to_string(), value);
         }
         let request = ProbeRequest {
             build_dir: prepared.build.build_dir.clone(),

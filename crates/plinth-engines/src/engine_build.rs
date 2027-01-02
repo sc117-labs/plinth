@@ -895,7 +895,9 @@ pub(crate) fn isolated_env_python(build: &InstalledBuild) -> Option<PathBuf> {
 /// then the folders the build records for its runtime libraries (one per `runtime_dll:…` record, then `runtime_dir` itself),
 /// then the relative directories the engine package's `BUILD.json` names in `lib_dirs` (for example `rocm/bin` in the
 /// PolyStrata HIP packages, kept only when they resolve inside the verified build folder), then the interpreter's folder.
-/// The person's own `PATH` is kept by the caller, after these entries — never instead of them.
+/// The person's own `PATH` is kept by the caller, after these entries — never instead of them. The adapters pass this same
+/// trusted list to real launches (PolyStrata and Strata run config `lib_dirs`, llama.cpp launch loader environment), so the
+/// multi-GPU probes and real starts search the same folders (issues #844, #848).
 ///
 /// This is the whole of a child process's loader search path that Plinth can set: `SetDefaultDllDirectories` and
 /// `AddDllDirectory` are per-process and are not inherited through `CreateProcess`, so a parent cannot add a directory to a

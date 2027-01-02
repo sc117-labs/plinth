@@ -201,6 +201,37 @@ fn generic_engine_preserves_alias_profile_drafter_and_host_port_without_ple() {
 }
 
 #[test]
+fn direct_launch_config_uses_the_same_trusted_dll_search_dirs_as_the_probe() {
+    let f = Fixture::new();
+    let rocm_bin = f.b.root.join("rocm").join("bin");
+    fs::create_dir_all(&rocm_bin).unwrap();
+    let outside = f._tmp.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let build_json = json!({
+        "version": "0.1.74",
+        "backend": "cuda",
+        "cuda": "13.0",
+        "lib_dirs": ["rocm/bin", "../outside", outside.to_string_lossy()],
+    });
+    fs::write(f.b.root.join("BUILD.json"), build_json.to_string()).unwrap();
+    let p = f.direct().plan(&f.lib).unwrap();
+    let cfg = config(&p, 18118);
+    let expected = crate::engine_build::dll_search_dirs(&f.b);
+    assert!(expected.contains(&rocm_bin), "the package's safe BUILD.json lib_dir is trusted: {expected:?}");
+    assert!(
+        !expected.contains(&outside) && !expected.iter().any(|d| d.to_string_lossy().contains("outside")),
+        "only package-contained dirs are trusted: {expected:?}"
+    );
+    let got: Vec<PathBuf> = cfg["lib_dirs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| PathBuf::from(v.as_str().unwrap()))
+        .collect();
+    assert_eq!(got, expected, "the direct launch run config carries the same trusted dirs as the probe: {cfg}");
+}
+
+#[test]
 fn native_vision_is_a_file_not_a_switch_and_off_is_distinct() {
     let f = Fixture::new();
     let m = f.native();

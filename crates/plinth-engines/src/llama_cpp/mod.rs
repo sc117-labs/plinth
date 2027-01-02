@@ -558,16 +558,15 @@ impl LlamaCppAdapter {
         args.extend(build_args_on(prepared, preset.id, hw, Some(plan)));
         let (device_args, mut env) = device_args(plan);
         args.extend(device_args);
-        // On Linux the loader must find this build's own libraries beside the server (the CUDA build
-        // links the runtime libraries the second archive put in the same folder); on Windows the DLLs
-        // beside an exe are found without any search path, so nothing is added there.
-        if !cfg!(windows) {
-            if let Some(v) = crate::platform::child_loader_path(
-                std::slice::from_ref(&prepared.build.bin_dir),
-                std::env::var_os("LD_LIBRARY_PATH").as_deref(),
-            ) {
-                env.insert("LD_LIBRARY_PATH".into(), v);
-            }
+        // Give the engine the same trusted library folders the probes receive from `dll_search_dirs`: the
+        // build's bin_dir, its recorded runtime folders, package-contained BUILD.json lib_dirs and its
+        // interpreter folder, ahead of the inherited loader entries on the platform's loader variable
+        // (`PATH` on Windows, `LD_LIBRARY_PATH` on Linux). A real start and the `--help`/device probes then
+        // search the same places (issue #848); dll_search_dirs already refuses paths outside the package.
+        let lib_dirs = crate::engine_build::dll_search_dirs(&prepared.build);
+        let loader_var = crate::platform::lib_path_var();
+        if let Some(v) = crate::platform::child_loader_path(&lib_dirs, std::env::var_os(loader_var).as_deref()) {
+            env.insert(loader_var.to_string(), v);
         }
         LaunchSpec {
             engine: EngineId::LlamaCpp,
@@ -2197,6 +2196,52 @@ mod tests {
         assert!(preview.plan.effective.indices.is_empty(), "{:?}", preview.plan);
         assert!(!preview.spec.args.windows(2).any(|w| w == ["--device", "CUDA0,CUDA1"]), "no second device: {:?}", preview.spec.args);
         assert!(preview.spec.args.windows(2).any(|w| w == ["-dev", "CUDA1"]), "{:?}", preview.spec.args);
+    }
+
+    /// A real llama.cpp start gives the engine the same trusted loader folders the probes receive from
+    /// `dll_search_dirs`: the build's bin_dir, its recorded runtime folders and package-contained `BUILD.json`
+    /// `lib_dirs`, while refusing paths that leave the package (issue #848).
+    #[test]
+    fn launch_gives_the_engine_the_same_trusted_loader_dirs_as_the_multi_gpu_probe() {
+        use crate::devices::{remember_devices, BackendDevice};
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("build");
+        let runtime_libs = root.join("runtime-libs");
+        let outside = t.path().join("outside");
+        std::fs::create_dir_all(&runtime_libs).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let exe = root.join("llama-server.exe");
+        std::fs::write(&exe, b"exe").unwrap();
+        let build_json = serde_json::json!({
+            "version": "b12971",
+            "cuda": "12.4",
+            "lib_dirs": ["runtime-libs", "../outside", outside.to_string_lossy()],
+        });
+        std::fs::write(root.join("BUILD.json"), build_json.to_string()).unwrap();
+        crate::multigpu::remember_help(&exe, crate::multigpu::parse_help("-dev,  --device <dev1,dev2,..>          comma-separated list of devices to use for offloading (none = don't\n"));
+        remember_devices(&exe, vec![BackendDevice { id: "CUDA0".into(), name: "RTX 4080 SUPER".into() }]);
+        let mut p = prepared(small_dense_facts(), 12_000 * MIB, Backend::Cuda12, LaunchOptions::default());
+        p.build.root = root.clone();
+        p.build.bin_dir = root.clone();
+        p.build.server_exe = exe;
+        let runtime_dir = t.path().join("runtime");
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+        p.build.components.insert("runtime_dir".into(), runtime_dir.clone());
+        let card = GpuFacts { name: "RTX 4080 SUPER".into(), vendor: GpuVendor::Nvidia, vram_total_mib: 32_760, vram_free_mib: Some(31_000), compute_capability: Some((8, 9)), driver_version: Some("617.42".into()), uuid: None };
+        let hw = HardwareFacts { gpus: vec![card], ram_total_bytes: 137 << 30, ram_free_bytes: Some(100 << 30) };
+        let lib = Library::new(t.path().join("lib"));
+        let dl: Arc<dyn Downloader> = Arc::new(crate::download::RuntimeDownloader::new(lib.root()).unwrap());
+        let a = LlamaCppAdapter::new(lib, dl);
+        let preset = a.presets().into_iter().find(|x| x.id == PresetId::Balanced).unwrap();
+        let launch = a.launch_spec(&p, &preset, &hw);
+        let preview = a.launch_spec_preview(&p, &preset, &hw);
+        let expected_dirs = crate::engine_build::dll_search_dirs(&p.build);
+        assert_eq!(expected_dirs, vec![root.clone(), runtime_dir.clone(), runtime_libs.clone()], "bin_dir, recorded runtime_dir, then the package's safe BUILD.json lib_dir: {expected_dirs:?}");
+        assert!(!expected_dirs.contains(&outside) && !expected_dirs.iter().any(|d| d.to_string_lossy().contains("outside")), "only package-contained dirs are trusted: {expected_dirs:?}");
+        let var = crate::platform::lib_path_var();
+        let expected = crate::platform::child_loader_path(&expected_dirs, std::env::var_os(var).as_deref()).unwrap();
+        assert_eq!(launch.env.get(var), Some(&expected), "the launch loader path carries the same trusted dirs the probe gets: {:?}", launch.env);
+        assert_eq!(preview.spec.env, launch.env, "preview and launch environments agree");
     }
 
     /// Zero GPU layers is not `force_cpu`: the card is still chosen and named with `--device`, and the plan still
