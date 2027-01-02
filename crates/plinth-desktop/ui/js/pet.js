@@ -4,7 +4,7 @@
 // stays near zero.
 import { loadCatalogs, setLanguage, t } from './i18n.js';
 import { api, listen } from './api.js';
-import { createAvatarRenderer, avatarPose, liveAvatarBaseMode, liveAvatarInput, TRANSIENT_MS, LONG_IDLE_MS } from './avatar/index.js';
+import { createAvatarRenderer, avatarPose, liveAvatarBaseMode, liveAvatarInput, TRANSIENT_MS, LONG_IDLE_MS, CELL_W, CELL_H, ART_W, ART_H } from './avatar/index.js';
 
 const root = document.getElementById('pet-root');
 const canvas = document.getElementById('pet-canvas');
@@ -91,14 +91,20 @@ function orbVisualMode() {
   }
 }
 
+function poseKey(pose) {
+  return `${pose.frame}|${pose.dx}|${pose.dy}|${pose.sway}|${(pose.ripple || []).join(',')}|${Number(pose.rippleStrength || 0).toFixed(3)}`;
+}
+
 function nextDelay(input, pose) {
   if (input.reducedMotion) return 0;
-  let delay = 5000;
+  // Idle is just the platform and a still sprite: no timer, so idle CPU stays near zero.
+  if (input.mode === 'idle') return 0;
+  let delay = 0;
+  const key = poseKey(pose);
   for (let d = 20; d <= 5000; d += 20) {
     const p = avatarPose({ ...input, t: input.t + d });
-    if (p.frame !== pose.frame || p.dx !== pose.dx || p.dy !== pose.dy) { delay = d; break; }
+    if (poseKey(p) !== key) { delay = d; break; }
   }
-  if (input.mode === 'idle' && input.t < LONG_IDLE_MS) delay = Math.min(delay, Math.max(20, LONG_IDLE_MS - input.t + 20));
   return delay;
 }
 
@@ -162,8 +168,9 @@ function renderNow() {
   orb.style.setProperty('--lvl', Math.max(0, Math.min(1, Number(snap.level) || 0)).toFixed(3));
   if (choice === 'chan') {
     if (!renderer) renderer = createAvatarRenderer({ canvas, seed: 117 });
-    const box = { width: window.innerWidth, height: window.innerHeight };
-    const result = renderer.draw(input, box);
+    // Fit the whole floor art box (platform + largest ripple) inside the square pet window.
+    const box = { width: window.innerWidth * CELL_W / ART_W, height: window.innerHeight * CELL_H / ART_H };
+    const result = renderer.draw(input, box, { lightBackground: theme === 'light' });
     scheduleNext(input, result.pose);
   } else if (nextTimer) {
     clearTimeout(nextTimer);

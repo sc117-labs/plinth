@@ -52,38 +52,44 @@ export const FRAMES = Object.freeze({
   drag4: [7, 4],
 });
 
-/** Colours already present in 117-sprite.png, used by the derived mouth frames. */
+/** Mouth-frame colours: skin/ink sampled from the sheet, pink for the big inner mouth. */
 export const MOUTH_PALETTE = Object.freeze({
   skin: Object.freeze([251, 228, 213, 255]),
   mouth: Object.freeze([87, 46, 48, 255]),
+  pink: Object.freeze([224, 112, 124, 255]),
   inner: Object.freeze([240, 190, 176, 255]),
 });
 
+// The approved speaking mouths: closed is the sheet's idle frame; small clears rows 48-49,
+// x32..36 to skin and draws the four ink pixels; big adds ink edges, a pink inner mouth and ink
+// below. Both overlays are the exact pixels that differ from the idle cell.
 const px = (x, y, rgba) => Object.freeze({ x, y, rgba });
+const SKIN = MOUTH_PALETTE.skin;
+const INK = MOUTH_PALETTE.mouth;
+const PINK = MOUTH_PALETTE.pink;
 
-// idle's closed smile is M at (32,48),(36,48),(33..35,49). Replace those pixels and a few around
-// them: talk1 is a small open mouth (6 changed pixels), talk2 a wider open mouth (11 changed).
 const TALK1 = Object.freeze([
-  px(32, 48, MOUTH_PALETTE.skin),
-  px(36, 48, MOUTH_PALETTE.skin),
-  px(33, 48, MOUTH_PALETTE.mouth),
-  px(34, 48, MOUTH_PALETTE.mouth),
-  px(35, 48, MOUTH_PALETTE.mouth),
-  px(34, 49, MOUTH_PALETTE.inner),
+  px(32, 48, SKIN),
+  px(33, 48, INK),
+  px(34, 48, INK),
+  px(35, 48, INK),
+  px(36, 48, SKIN),
+  px(33, 49, SKIN),
+  px(35, 49, SKIN),
 ]);
 
 const TALK2 = Object.freeze([
-  px(33, 48, MOUTH_PALETTE.mouth),
-  px(34, 48, MOUTH_PALETTE.mouth),
-  px(35, 48, MOUTH_PALETTE.mouth),
-  px(32, 49, MOUTH_PALETTE.mouth),
-  px(33, 49, MOUTH_PALETTE.inner),
-  px(34, 49, MOUTH_PALETTE.inner),
-  px(35, 49, MOUTH_PALETTE.inner),
-  px(36, 49, MOUTH_PALETTE.mouth),
-  px(33, 50, MOUTH_PALETTE.mouth),
-  px(34, 50, MOUTH_PALETTE.mouth),
-  px(35, 50, MOUTH_PALETTE.mouth),
+  px(33, 48, INK),
+  px(34, 48, INK),
+  px(35, 48, INK),
+  px(32, 49, INK),
+  px(33, 49, PINK),
+  px(34, 49, PINK),
+  px(35, 49, PINK),
+  px(36, 49, INK),
+  px(33, 50, INK),
+  px(34, 50, INK),
+  px(35, 50, INK),
 ]);
 
 /** Frames painted as one base cell plus an overlay of full palette pixels. */

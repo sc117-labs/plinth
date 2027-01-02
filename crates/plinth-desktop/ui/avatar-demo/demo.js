@@ -84,7 +84,7 @@ function wantsLoop() {
 function paint(ts) {
   lastT = ts;
   const t = Math.max(0, ts - modeStart);
-  const result = renderer.draw({ mode, t, level, variant, reducedMotion: !!reduced?.matches }, { width: 288, height: 352 });
+  const result = renderer.draw({ mode, t, level, variant, reducedMotion: !!reduced?.matches }, { width: 368, height: 388 });
   $('#dbg-frame').textContent = result.pose.frame;
   $('#dbg-pos').textContent = `${result.pose.dx}, ${result.pose.dy}`;
   $('#dbg-still').textContent = result.pose.still ? 'yes' : 'no';
@@ -130,7 +130,7 @@ reduced?.addEventListener?.('change', syncLoop);
 // Enlarged mouth-frame previews, drawn by the same renderer from the idle cell and its pixel patches.
 const previews = [
   ['idle', 'idle', 'closed smile (sheet frame)'],
-  ['talk1', 'talk1', 'small open mouth · 6 changed pixels'],
+  ['talk1', 'talk1', 'small open mouth · 7 changed pixels'],
   ['talk2', 'talk2', 'wide open mouth · 11 changed pixels'],
 ];
 for (const [frame, title, note] of previews) {
@@ -140,11 +140,11 @@ for (const [frame, title, note] of previews) {
   heading.textContent = title;
   const c = document.createElement('canvas');
   c.className = 'mouth-canvas';
-  c.width = 72 * 5;
-  c.height = 88 * 5;
+  c.width = 92 * 5;
+  c.height = 97 * 5;
   c.setAttribute('aria-label', `${title} frame at 5x`);
   const r = createAvatarRenderer({ canvas: c, seed: 117 });
-  const box = { width: 360, height: 440 };
+  const box = { width: 460, height: 485 };
   r.load().then(() => r.drawFrame(frame, box)).catch(() => {});
   const cap = document.createElement('p');
   cap.textContent = note;

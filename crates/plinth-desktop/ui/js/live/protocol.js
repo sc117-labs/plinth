@@ -79,6 +79,13 @@ export function initialState() {
     units: [],
     lastUnitMs: null,
     tools: [],
+    turn: 0,
+    userTurnOpen: false,
+    awaitingUser: true,
+    turnHasReply: false,
+    toolFollowup: false,
+    speechActive: false,
+    freshSpeech: false,
     confirms: [],
     downloadProgress: {},
     bargeCount: 0,
@@ -109,6 +116,10 @@ export function noteTypedInput(state, text, atMs) {
   const value = String(text ?? '').trim();
   if (!value) return state;
   state.lastEventAt = atMs;
+  startUserTurn(state);
+  state.userTurnOpen = false;
+  state.awaitingUser = false;
+  state.turnHasReply = false;
   pushTranscript(state, value, false, null, { user: true });
   state.lastSpeechSentAt = atMs;
   state.awaitingFirstAudio = true;
@@ -118,6 +129,49 @@ export function noteTypedInput(state, text, atMs) {
 
 function findTool(state, id) {
   return state.tools.find((t) => t.id === id);
+}
+
+/** A new user turn starts: tool chips of the previous turn stop showing (their records stay). */
+export function startUserTurn(state) {
+  state.turn = (Number(state.turn) || 0) + 1;
+  state.toolFollowup = false;
+  state.freshSpeech = false;
+  return state.turn;
+}
+
+/** Tools still active from an earlier turn stay visible until they finish. */
+function toolStillActive(tool) {
+  return tool.status === 'running' || tool.status === 'pending_result' || tool.status === 'awaiting_confirm';
+}
+
+/** The tool chips for the current turn: earlier turns' finished tools stay only in the record. */
+export function visibleTools(state) {
+  const turn = Number(state.turn) || 0;
+  return (state.tools || []).filter((tool) => (Number(tool.turn) || 0) === turn || toolStillActive(tool));
+}
+
+/**
+ * Assistant reply or tool activity. If the previous turn already ended (or the call just
+ * started), this reply belongs to a new user turn even when the backend's ASR final for that
+ * utterance has not arrived yet: start the turn here and keep the voice utterance open so the
+ * late final or partial attaches to it instead of counting a second turn.
+ */
+function noteAssistantActivity(state) {
+  if (state.awaitingUser) {
+    if (state.toolFollowup) {
+      // The reply continues the same user turn after a tool result; it is not a new user turn.
+      state.awaitingUser = false;
+      state.toolFollowup = false;
+    } else {
+      startUserTurn(state);
+      state.awaitingUser = false;
+      state.userTurnOpen = true;
+      state.turnHasReply = false;
+    }
+  } else if (state.toolFollowup) {
+    state.toolFollowup = false;
+  }
+  state.turnHasReply = true;
 }
 
 export function reduceLiveEvent(state, event, meta = {}) {
@@ -140,6 +194,13 @@ export function reduceLiveEvent(state, event, meta = {}) {
     state.error = null;
     state.confirms = [];
     state.tools = [];
+    state.turn = 0;
+    state.userTurnOpen = false;
+    state.awaitingUser = true;
+    state.turnHasReply = false;
+    state.toolFollowup = false;
+    state.speechActive = false;
+    state.freshSpeech = false;
     state.transcript = [];
     state.userPartial = '';
     state.currentText = '';
@@ -195,6 +256,12 @@ export function reduceLiveEvent(state, event, meta = {}) {
     state.error = null;
     state.awaitingFirstAudio = false;
     state.currentText = '';
+    state.userTurnOpen = false;
+    state.awaitingUser = true;
+    state.turnHasReply = false;
+    state.toolFollowup = false;
+    state.speechActive = false;
+    state.freshSpeech = false;
     state.confirms = [];
     state.contextNotice = { kind: 'renewed', summary: typeof event.summary === 'string' ? event.summary : '', at: now };
     return state;
@@ -221,6 +288,7 @@ export function reduceLiveEvent(state, event, meta = {}) {
   if (type === 'live.confirm.request') {
     const card = event.card;
     if (!card?.id) return state;
+    noteAssistantActivity(state);
     if (!state.confirms.some((c) => c.id === card.id)) state.confirms.push(card);
     for (const callId of card.tool_call_ids || []) {
       const t = findTool(state, callId);
@@ -249,19 +317,27 @@ export function reduceLiveEvent(state, event, meta = {}) {
     if (state.currentText.trim()) pushTranscript(state, state.currentText, true, state.firstAudioMs);
     state.currentText = '';
     state.awaitingFirstAudio = false;
+    // The next reply or transcript is a new user turn after the interrupted answer.
+    state.awaitingUser = true;
+    state.freshSpeech = true;
     return state;
   }
   if (type === 'response.tool_call.begin') {
     const id = event.tool_call_id || event.call?.id;
     if (id && !findTool(state, id)) {
-      state.tools.push({ id, name: '', args: null, status: 'running', result: null, confirmationId: null, error: null });
+      noteAssistantActivity(state);
+      state.tools.push({ id, name: '', args: null, status: 'running', result: null, confirmationId: null, error: null, turn: Number(state.turn) || 0 });
     }
     return state;
   }
   if (type === 'response.tool_call.done') {
     const id = event.tool_call_id || event.call?.id || `tool-${state.tools.length + 1}`;
     let tool = findTool(state, id);
-    if (!tool) { tool = { id, name: '', args: null, status: 'running', result: null, confirmationId: null, error: null }; state.tools.push(tool); }
+    if (!tool) {
+      noteAssistantActivity(state);
+      tool = { id, name: '', args: null, status: 'running', result: null, confirmationId: null, error: null, turn: Number(state.turn) || 0 };
+      state.tools.push(tool);
+    }
     tool.name = event.call?.name || tool.name || '';
     tool.args = event.call?.arguments ?? tool.args;
     if (event.error) {
@@ -276,11 +352,20 @@ export function reduceLiveEvent(state, event, meta = {}) {
   if (type === 'live.tool.result') {
     const id = event.tool_call_id || event.id || `tool-${state.tools.length + 1}`;
     let tool = findTool(state, id);
-    if (!tool) { tool = { id, name: event.name || '', args: null, status: 'done', result: null, confirmationId: null, error: null }; state.tools.push(tool); }
+    if (!tool) {
+      noteAssistantActivity(state);
+      tool = { id, name: event.name || '', args: null, status: 'done', result: null, confirmationId: null, error: null, turn: Number(state.turn) || 0 };
+      state.tools.push(tool);
+    }
     if (event.name) tool.name = event.name;
     tool.result = event.summary ?? null;
     tool.status = event.ok ? 'done' : 'error';
     if (!event.ok && event.summary?.error) tool.error = event.summary.error;
+    if ((Number(tool.turn) || 0) === (Number(state.turn) || 0)) {
+      // The model's next reply after this result is a continuation of the same user turn.
+      state.toolFollowup = true;
+      state.awaitingUser = false;
+    }
     return state;
   }
   if (type === 'live.tool.status') {
@@ -307,20 +392,48 @@ export function reduceLiveEvent(state, event, meta = {}) {
     const text = String(event.text ?? '').trim();
     if (event.role === 'user' || !event.role) {
       if (event.final) {
+        // A late final belongs to the utterance already open (from a partial or from a reply
+        // that started before the asynchronous ASR final); only a fresh speech onset, or a final
+        // seen while no utterance is open and no reply has taken the turn, starts a new turn.
+        const hadOpen = !!state.userTurnOpen;
+        const fresh = !!state.freshSpeech;
         state.userPartial = '';
-        if (text) pushTranscript(state, text, false, null, { kind: 'user', user: true });
+        state.userTurnOpen = false;
+        if (text) {
+          if (fresh || (!hadOpen && (state.awaitingUser || !state.turnHasReply))) {
+            startUserTurn(state);
+            state.awaitingUser = false;
+            state.turnHasReply = false;
+          }
+          state.freshSpeech = false;
+          pushTranscript(state, text, false, null, { kind: 'user', user: true });
+        }
       } else {
+        // A delayed partial for the still-open utterance stays in the same turn; only a new speech
+        // onset (audio VAD/barge-in) or a closed utterance starts another turn.
+        if (text && (!state.userTurnOpen || state.freshSpeech)) {
+          startUserTurn(state);
+          state.awaitingUser = false;
+          state.turnHasReply = false;
+          state.userTurnOpen = true;
+        }
         state.userPartial = text;
       }
     }
     return state;
   }
   if (type === 'response.spoken.delta') {
+    const steps = Array.isArray(event.steps) ? event.steps : [];
+    const hasText = steps.some((step) => step?.kind === 'text' && typeof step.text === 'string' && step.text.length > 0);
+    const hasAudio = typeof event.audio === 'string' && event.audio.length > 0;
+    if (hasText || hasAudio) noteAssistantActivity(state);
     if (Array.isArray(event.steps)) {
       for (const step of event.steps) {
         if (step?.kind === 'text' && typeof step.text === 'string') {
           if (!state.currentText && state.currentStartedAt == null) state.currentStartedAt = now;
           state.currentText += step.text;
+          // The reply starting means any spoken user partial is over.
+          state.userPartial = '';
         }
       }
     }
@@ -335,6 +448,7 @@ export function reduceLiveEvent(state, event, meta = {}) {
   if (type === 'response.spoken.end') {
     // One unit ends here; the turn only ends on turn_eos or when the model goes back to listening.
     if (event.reason === 'slot_eos' || event.reason === 'tts_pad') return state;
+    if (!state.turnHasReply) noteAssistantActivity(state);
     const full = typeof event.full_text === 'string' ? event.full_text : '';
     // full_text on turn_eos is that last unit's text, already appended by its delta.
     let text = state.currentText;
@@ -344,6 +458,7 @@ export function reduceLiveEvent(state, event, meta = {}) {
     state.currentText = '';
     state.currentStartedAt = null;
     if (event.reason !== 'listen') state.awaitingFirstAudio = false;
+    state.awaitingUser = true;
     return state;
   }
   if (type === 'response.unit.metrics') {
@@ -371,7 +486,15 @@ export function noteAudioUnitSent(state, atMs, hasSpeech) {
     state.lastSpeechSentAt = atMs;
     state.awaitingFirstAudio = true;
     state.firstAudioMs = null;
+    if (!state.speechActive) {
+      // A fresh spoken onset is what marks a genuinely new utterance, not the assistant having
+      // replied: delayed ASR partials of an old utterance must stay in the open turn.
+      state.freshSpeech = true;
+      if (state.toolFollowup || state.turnHasReply) state.awaitingUser = true;
+      state.toolFollowup = false;
+    }
   }
+  state.speechActive = !!hasSpeech;
   return state;
 }
 

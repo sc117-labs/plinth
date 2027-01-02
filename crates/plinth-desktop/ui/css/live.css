@@ -16,7 +16,7 @@
 .live-live-badge { display: inline-flex; align-items: center; gap: var(--space-8); padding: var(--space-4) var(--space-10); border-radius: var(--radius-full); background: var(--color-badge-sand); color: var(--color-badge-ink); font: var(--type-badge); letter-spacing: var(--type-badge-ls); }
 .live-dot { width: 8px; height: 8px; border-radius: var(--radius-full); background: var(--color-badge-ink); animation: live-pulse 1.4s var(--motion-ease-standard) infinite; }
 
-.live-center { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; align-items: center; padding: var(--space-8) 0; }
+.live-center { flex: 1; min-height: 0; overflow: hidden; display: flex; flex-direction: column; align-items: center; padding: var(--space-8) 0; }
 .live-stage-main { display: flex; flex-direction: column; align-items: center; gap: var(--space-12); width: 100%; margin-block: auto; flex: none; }
 .live-info-stack { display: grid; justify-items: center; align-content: start; gap: var(--space-8); width: min(100%, 40rem); min-height: 8.5rem; }
 .live-info-stack > * { min-width: 0; max-width: 100%; }
@@ -79,9 +79,11 @@
 .live-stage-status { margin: 0; font: var(--type-slab-headline); letter-spacing: var(--type-slab-headline-ls); text-align: center; }
 .live-stage-sub { margin: 0; max-width: 46ch; text-wrap: balance; text-align: center; font: var(--type-body); color: var(--color-on-slab-meta); }
 .live-stage-sub:empty { display: none; }
-.live-caption { width: min(100%, 40rem); max-height: 6.4em; overflow-y: auto; text-align: center; font: var(--type-card-title); line-height: 1.6; }
+.live-caption { --live-caption-lines: 3; width: min(100%, 40rem); max-height: calc(var(--live-caption-lines) * 1.6em); overflow: hidden; text-align: center; font: var(--type-card-title); line-height: 1.6; }
 .live-caption:empty { display: none; }
+.live-caption-track { position: relative; width: 100%; }
 .live-subtitle-text { margin: 0; font: inherit; white-space: pre-wrap; overflow-wrap: anywhere; }
+.live-caption-char { transition: none; }
 .live-subtitle-text.is-past { color: var(--color-on-slab-meta); }
 .live-subtitle-text.is-user:not(.is-past) { color: var(--color-on-slab); }
 
@@ -306,7 +308,7 @@ dialog.live-sheet { margin: 0 0 0 auto; height: 100vh; max-height: 100vh; width:
 @media (max-height: 700px) {
   .live-orb { width: 7.5rem; }
   .live-preview { max-height: 28vh; }
-  .live-caption { max-height: 3.2em; }
+  .live-caption { --live-caption-lines: 2; max-height: calc(var(--live-caption-lines) * 1.6em); }
   .live-room:has(:is(.live-confirm-card, .live-agent-run)) .live-orb { width: 4rem; margin-block: var(--space-4); }
   .live-agent-run { max-height: 30vh; }
 }
@@ -503,19 +505,13 @@ dialog.live-sheet { margin: 0 0 0 auto; height: 100vh; max-height: 100vh; width:
 .live-avatar-option[aria-pressed="true"] .live-avatar-preview-orb-ring { border-color: var(--color-badge-sand); }
 
 /* Pixel avatar swap: the same orb module box, with the sheet's frames drawn as crisp whole-pixel canvas. */
-.live-avatar-wrap { position: absolute; inset: 0; display: none; place-items: center; pointer-events: none; background: transparent; }
+.live-avatar-wrap { position: absolute; inset: 0; display: none; place-items: center; place-content: center; pointer-events: none; background: transparent; }
 .live-room[data-avatar="chan"] .live-avatar-wrap { display: grid; }
 .live-avatar-canvas { image-rendering: pixelated; display: block; }
 .live-room[data-avatar="chan"] :is(.live-orb-core, .live-orb-progress, .live-orb-ripple) { display: none; }
-/* The orb's own rings follow the same --lvl, state theme colours and motion; circular and concentric
-   behind the sprite without a background, so the page shows through and the pixels are untouched. The
-   4px/20px module padding keeps the loudest 1.72x ring inside the box. */
-.live-room[data-avatar="chan"] .live-orb-ring { display: block; inset: auto; left: 50%; top: 50%; width: calc(9rem * 0.72); height: calc(9rem * 0.72); translate: -50% -50%; background: transparent; box-shadow: none; transform: scale(calc(1.16 + var(--lvl) * 0.4)); transition: transform 120ms linear, border-color var(--t-select); }
-.live-room[data-avatar="chan"] .live-orb-ring.outer { transform: scale(calc(1.3 + var(--lvl) * 0.42)); opacity: 0.55; transition-duration: 180ms; }
-.live-room[data-avatar="chan"][data-orb="error"] .live-orb-ring { border-color: var(--color-badge-rose); }
+/* 117-chan draws her own pixel floor ripple in the canvas; no CSS ring or orb core. */
 .live-room[data-avatar="chan"] .live-orb { display: block; width: 9rem; margin-block: 0; aspect-ratio: 72 / 88; border-radius: var(--radius-day-box); background: transparent; transition: none; }
 .live-room[data-avatar="chan"] .live-orb:active:not(:disabled) { transform: none; }
-.live-room[data-avatar="chan"] .live-orb-module { padding: 4px 20px; }
 .live-orb.is-dragging { cursor: grabbing; z-index: 3; }
 
 /* Short window with 117-chan: keep the 2x sprite and its status readable side by side. */
@@ -555,6 +551,84 @@ dialog.live-sheet { margin: 0 0 0 auto; height: 100vh; max-height: 100vh; width:
 
 @media (prefers-reduced-motion: reduce) {
   .live-orb-ring, .live-orb-ring.outer { transition: none !important; }
-  .live-room[data-avatar="chan"] .live-orb-ring { animation: none !important; transition: none; transform: scale(1.16); opacity: calc(0.35 + var(--lvl) * 0.65); }
-  .live-room[data-avatar="chan"] .live-orb-ring.outer { animation: none !important; transition: none; transform: scale(1.32); opacity: 0.55; }
+  .live-caption-track, .live-caption-char, .live-caption .caret { transition: none !important; animation: none !important; }
 }
+
+
+/* The Live call stage never scrolls: short windows tighten the stage, keep the orb or 117 sprite
+   visible (small beside the status line at 400px high) and keep fewer caption lines instead of
+   adding a scrollbar. The orb module reserves the loudest ring and ripple extent around the
+   button, so the rings stay inside the stage and clear of the text. Approval, confirm and agent
+   cards keep their own scrolling boxes untouched above these rules. */
+.live-room { --live-orb-size: clamp(8.5rem, 21vmin, 12rem); --live-chan-width: 9rem; }
+.live-room:not([data-video="none"]) { --live-orb-size: 4rem; --live-chan-width: 4.5rem; }
+.live-preview { max-height: min(13vh, 10rem); }
+@media (max-height: 800px) {
+  .live-room:not(:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task, .live-agent-card))) .live-preview { display: none; }
+}
+.live-room:not([data-avatar="chan"]):not(:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task, .live-agent-card))) .live-orb { width: var(--live-orb-size); margin-block: 0; }
+.live-room:not([data-avatar="chan"]):not(:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task, .live-agent-card))) .live-orb-module { width: calc(var(--live-orb-size) * 1.32); height: calc(var(--live-orb-size) * 1.32); padding: calc(var(--live-orb-size) * 0.16); }
+.live-room:not([data-avatar="chan"]):not(:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task, .live-agent-card))) .live-orb-progress { inset: calc(var(--live-orb-size) * 0.16); width: auto; height: auto; }
+.live-room:not([data-avatar="chan"]):not(:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task, .live-agent-card))) .live-orb-ripple { inset: calc(var(--live-orb-size) * 0.30); }
+.live-room[data-avatar="chan"]:not(:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task, .live-agent-card))) .live-orb { width: var(--live-chan-width); }
+@media (max-height: 900px) {
+  .live-room { --live-orb-size: clamp(7rem, 19vmin, 12rem); }
+}
+@media (max-height: 860px) {
+  .live-caption { --live-caption-lines: 2; max-height: calc(var(--live-caption-lines) * 1.6em); }
+  .live-stage-main { gap: var(--space-8); }
+  .live-info-stack { min-height: 7.5rem; }
+}
+@media (max-height: 820px) {
+  .live-room { --live-orb-size: clamp(5rem, 12.5vmin, 7rem); }
+}
+@media (max-height: 770px) {
+  .live-room { --live-chan-width: 4.5rem; }
+}
+@media (max-height: 700px) {
+  .live-room { --live-orb-size: clamp(4rem, 11vmin, 6rem); }
+  .live-info-stack { min-height: 3.5rem; }
+}
+@media (max-height: 500px) {
+  .live-room { --live-orb-size: 2.625rem; --live-chan-width: 4.5rem; }
+  .live-room:not([data-video="none"]) { --live-orb-size: 2.625rem; --live-chan-width: 4.5rem; }
+  .live-room:not([data-setup="true"]) .live-stage-sub { display: none; }
+  .live-info-stack { min-height: 0; }
+  .live-stage-main { gap: var(--space-2); }
+  .live-tool-strip { gap: var(--space-4); }
+  .live-tool-chip { padding: var(--space-2) var(--space-8); }
+  .live-room[data-setup="true"]:not(:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task, .live-agent-card))) .live-orb-module { display: none; }
+  .live-room[data-avatar="chan"]:not(:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task, .live-agent-card))) .live-type { display: flex; }
+  .live-room:not(:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task, .live-agent-card))):not([data-setup="true"]) .live-stage-main {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto auto minmax(0, 1fr);
+    grid-template-areas: ". orb info ." "caption caption caption caption" "strip strip strip strip";
+    align-items: center;
+    justify-items: center;
+    column-gap: var(--space-8);
+    row-gap: var(--space-2);
+    width: 100%;
+    margin-block: auto;
+  }
+  .live-room:not(:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task, .live-agent-card))):not([data-setup="true"]) .live-orb-module { grid-area: orb; }
+  .live-room:not(:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task, .live-agent-card))):not([data-setup="true"]) .live-info-stack { grid-area: info; width: auto; max-width: 100%; min-height: 0; justify-items: center; align-content: center; }
+  .live-room:not(:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task, .live-agent-card))):not([data-setup="true"]) .live-caption { grid-area: caption; width: 100%; }
+  .live-room:not(:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task, .live-agent-card))):not([data-setup="true"]) .live-tool-strip { grid-area: strip; }
+  /* 117-chan at 400px: 1x crisp sprite (72x88) inside its loudest ring, with the chip beside the
+     status line so the taller sprite clears the caption. */
+  .live-room[data-avatar="chan"]:not(:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task, .live-agent-card))):not([data-setup="true"]) .live-stage-main {
+    grid-template-columns: minmax(0, 1fr) auto auto minmax(0, 12rem) minmax(0, 1fr);
+    grid-template-areas: ". orb info strip ." "caption caption caption caption caption";
+  }
+  .live-room[data-avatar="chan"]:not(:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task, .live-agent-card))):not([data-setup="true"]) .live-orb-module { padding: 0; }
+}
+
+/* 117-chan draws her own pixel floor ripple in the canvas: no CSS rings, and the module reserves
+   the full 92x97 art box around the 72x88 sprite cell (platform + largest ripple). */
+.live-room[data-avatar="chan"] .live-orb-ring { display: none; }
+.live-room[data-avatar="chan"] .live-orb-module {
+  width: calc(var(--live-chan-width) * 92 / 72);
+  height: calc(var(--live-chan-width) * 97 / 72);
+  padding: 0;
+}
+.live-room[data-avatar="chan"]:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task, .live-agent-card)) { --live-chan-width: 9rem; }

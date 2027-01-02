@@ -8,8 +8,8 @@ body { color: #fff; font-family: "Resource Han Rounded", "Segoe UI", system-ui, 
 .pet-avatar > * { grid-area: 1 / 1; }
 .pet-canvas { image-rendering: pixelated; image-rendering: crisp-edges; display: block; position: relative; z-index: 1; }
 .pet-root[data-avatar="orb"] .pet-canvas { display: none; }
-/* The 117 sprite keeps the same round, concentric ring layer behind the canvas (no core, ripple or disc). */
-.pet-root[data-avatar="chan"] :is(.pet-orb-core, .pet-orb-ripple) { display: none; }
+/* 117-chan draws her own pixel floor ripple in the canvas; the orb ring layer is only for the orb. */
+.pet-root[data-avatar="chan"] :is(.pet-orb-core, .pet-orb-ripple, .pet-orb-ring) { display: none; }
 
 /* The orb visual, matching the Live stage's orb: breathing core, rings and soft ripples. */
 .pet-orb { --lvl: 0; position: relative; width: 76vmin; height: 76vmin; max-width: 86%; max-height: 86%; border-radius: 999px; background: transparent; pointer-events: none; }
