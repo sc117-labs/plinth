@@ -67,8 +67,9 @@ test('tool chips belong to the turn that used them; running tools stay until the
   assert.equal(visibleTools(state).length, 0, 'old finished tool chip leaves when the next user turn starts');
   assert.equal(state.tools.length, 1, 'the tool stays in the call record for 记录');
   // The final of the same user turn does not start another turn or change anything.
+  const turnOfPartial = state.turn;
   reduceLiveEvent(state, { type: 'live.transcript', role: 'user', final: true, text: '下一个问题' }, { now: 7 });
-  assert.equal(state.turn, 1);
+  assert.equal(state.turn, turnOfPartial);
 
   // A tool begun in this turn shows while running and survives the next user turn until it finishes.
   reduceLiveEvent(state, { type: 'response.tool_call.begin', tool_call_id: 't2' }, { now: 8 });
@@ -112,6 +113,32 @@ test('tool chips belong to the turn that used them; running tools stay until the
     reduceLiveEvent(late, { type: 'live.transcript', role: 'user', final: false, text: '下一个问题' }, { now: 7 });
     assert.equal(visibleTools(late).length, 0, 'the chip leaves on the next real user turn');
     assert.equal(late.tools.length, 1);
+  }
+
+  // Backend ordering for a short spoken request with no ASR partial: reply starts -> tool begins ->
+  // final-only user transcript arrives late. The tool belongs to that same turn and stays visible
+  // after its result; the next utterance (even another final-only one) starts a new turn.
+  {
+    const short = initialState();
+    reduceLiveEvent(short, { type: 'live.started', input_mode: 'omni' }, { now: 1 });
+    reduceLiveEvent(short, { type: 'session.created' }, { now: 2 });
+    reduceLiveEvent(short, { type: 'response.spoken.delta', steps: [{ kind: 'text', text: '好的' }] }, { now: 3 });
+    reduceLiveEvent(short, { type: 'response.tool_call.begin', tool_call_id: 'final-only' }, { now: 4 });
+    reduceLiveEvent(short, { type: 'response.tool_call.done', tool_call_id: 'final-only', call: { name: 'web_search' } }, { now: 5 });
+    reduceLiveEvent(short, { type: 'live.transcript', role: 'user', final: true, text: '帮我查一下' }, { now: 6 });
+    assert.equal(short.userPartial, '', 'a final-only transcript has no displayed partial');
+    reduceLiveEvent(short, { type: 'live.tool.result', tool_call_id: 'final-only', name: 'web_search', ok: true, summary: { status: 'ok' } }, { now: 7 });
+    assert.deepEqual(visibleTools(short).map((t) => t.id), ['final-only'], 'the late final-only transcript does not hide the tool chip');
+    reduceLiveEvent(short, { type: 'response.spoken.end', reason: 'turn_eos', full_text: '好的' }, { now: 8 });
+    assert.deepEqual(visibleTools(short).map((t) => t.id), ['final-only'], 'the chip remains until the next user turn');
+    // The next short utterance has no partial either: its reply starts a new turn before its final.
+    reduceLiveEvent(short, { type: 'response.spoken.delta', steps: [{ kind: 'text', text: '第二段' }] }, { now: 9 });
+    reduceLiveEvent(short, { type: 'response.tool_call.begin', tool_call_id: 'final-only-2' }, { now: 10 });
+    assert.deepEqual(visibleTools(short).map((t) => t.id), ['final-only-2'], 'a new turn starts when the next reply does, before its final-only transcript');
+    reduceLiveEvent(short, { type: 'live.transcript', role: 'user', final: true, text: '再帮我查一下' }, { now: 11 });
+    reduceLiveEvent(short, { type: 'live.tool.result', tool_call_id: 'final-only-2', name: 'web_search', ok: true, summary: { status: 'ok' } }, { now: 12 });
+    assert.deepEqual(visibleTools(short).map((t) => t.id), ['final-only-2'], 'the second request tool stays visible after its late final and result');
+    assert.equal(short.tools.length, 2, 'both tool records stay in 记录');
   }
 
   // A typed turn also starts a new turn and hides earlier finished tools.
