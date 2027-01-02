@@ -494,7 +494,7 @@ test('a running model says the change takes effect after a restart, and claims n
   await open(f, { disk: launchFile(ID(f), { context: 8192 }), running: true, hash: '#/prepare/config' });
   has('id="params-running"', 'the running note is on the page');
   has(EN_BAR('params.running_note_port', 18081), 'and it says the change applies at the next start');
-  has(EN['params.intro'], 'the page intro says nothing here changes a running engine');
+  has(EN_BAR('params.running_apply', 18081), 'the apply card says the change applies after a restart');
   assert.ok(!/params-apply-now|apply now/.test(html()), 'no control offers to apply a change to the running engine');
 });
 
@@ -510,7 +510,7 @@ test('the restart guidance names the Studio in both languages, never Instances',
   }
 });
 
-test('the catalog decides which controls exist, and an option the engine lacks is disabled with its reason', async () => {
+test('the catalog decides which controls exist, and an option the engine lacks is not drawn at all', async () => {
   const f = FILES[7];
   await open(f, { disk: launchFile(ID(f), { context: 8192 }) });
   const reads = calls.filter(([cmd, req]) => cmd === 'hub_call' && req.path === '/params/catalog');
@@ -520,14 +520,14 @@ test('the catalog decides which controls exist, and an option the engine lacks i
   has('data-group="speed"', 'the speed group is drawn');
   has('id="p-batch"', 'the batch control is drawn as its own typed control');
   has('id="params-advanced"', 'advanced options are one fold down');
-  assert.match(html(), /id="p-projector_on_cpu"[^>]*disabled/, 'a field llama.cpp has no option for is disabled, not invented');
-  has(EN['params.why_no_option'], 'and the page says why it is disabled');
-  has('id="why-tuning.projector_on_cpu"', 'the reason sits with the control it disables');
+  lacks('data-pkey="tuning.projector_on_cpu"', 'a field llama.cpp has no option for has no row');
+  lacks('id="p-projector_on_cpu"', 'and no placeholder control either');
+  assert.ok(!/has no option|没有这个选项|why-tuning\./.test(html()), 'no unsupported reason text is drawn');
   // And the same page in Chinese: the catalog's labels are i18n keys, so both languages draw the same controls.
   I.setLanguage('zh-CN');
   await open(f, { disk: launchFile(ID(f), { context: 8192 }) });
-  has(ZH['params.why_no_option'], 'the reason is the Chinese sentence when the language is Chinese');
-  has(ZH['params.file_card'], 'and so is the file card');
+  lacks('id="p-projector_on_cpu"', 'the unsupported control stays absent in Chinese');
+  has(ZH['params.file_card'], 'and the file card is in the Chinese catalog');
   has(ZH['params.context'], 'and the context label');
   I.setLanguage('en');
 });

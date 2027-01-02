@@ -189,18 +189,24 @@ test('the choices come from the catalog, not from a list written in the page', a
   assert.ok(!/id="p-kv"[^>]*disabled/.test(html()), 'the control is drawn enabled');
 });
 
-test('the notes the backend sends are drawn in the interface language', async () => {
+test('Basalt cache precision keeps one short line and moves its details into the info popover', async () => {
   await open(launchFile(ID, { context: 8192 }));
-  has('data-note="params.kv_note.basalt_control"', 'the control note is drawn');
-  has('data-note="params.kv_note.requested_not_reported"', 'and the requested-value note');
-  // the sentence itself is in the page, HTML-escaped as the screen writes it
-  has('conversation cache precision as the', 'the English sentence of the control note');
-  has('does not report the precision it uses', 'the English sentence of the requested-value note');
+  lacks('data-note="params.kv_note.basalt_control"', 'the old long control note is not a paragraph under the control');
+  lacks('data-note="params.kv_note.requested_not_reported"', 'nor the old requested-value note');
+  lacks('does not report the precision it uses', 'the old long sentence is not drawn as visible text');
+  const kv = (html().match(/<div class="param" data-pkey="tuning.cache_type"[\s\S]*?<\/div><\/div>/) || [])[0] || '';
+  assert.equal((kv.match(/<p class="why"/g) || []).length, 1, 'exactly one short line under the control');
+  assert.match(kv, /class="icon-btn info-btn"/, 'the label carries the existing info popover button');
+  assert.ok(kv.includes('<template>') && kv.includes(EN['params.cache_type_info_config']) && kv.includes(EN['params.cache_type_info_log']), 'the essential notes live in the info popover');
   lacks('params.kv_note.build_has_kv', 'a note the backend did not send is not invented');
   // both catalogs carry every key the backend can send, so the other language says the same thing
   for (const key of Object.keys(EN).filter((k) => k.startsWith('params.kv_note.'))) {
     assert.ok(key in ZH, `${key} has a Chinese sentence too`);
   }
+  I.setLanguage('zh-CN');
+  await open(launchFile(ID, { context: 8192 }));
+  assert.ok(html().includes(ZH['params.cache_type_info_config']) && html().includes(ZH['params.cache_type_info_log']), 'the Chinese page carries the short info lines in the popover');
+  I.setLanguage('en');
 });
 
 test('KV evidence copy separates the checked v0.7.1 guide/build from upstream v0.10.0 and other builds in both languages', () => {
@@ -341,8 +347,8 @@ test('the KVMem preview is a labeled, non-copyable template', async () => {
   const preview = params.argv();
   assert.match(preview, /<cuda\|hip>/, `the preview has unresolved placeholders: ${preview}`);
   assert.ok(preview.includes('runtime\\python\\python.exe tools\\polystrata\\server.py'), `expected reviewed launcher paths: ${preview}`);
-  has(EN['params.kvmem_command_template'], 'the template warning is drawn');
-  has(EN['params.kvmem_note'], 'the state-isolation note is drawn');
+  has(EN['params.kvmem_command_template'], 'the one short template warning is drawn');
+  lacks('id="params-kvmem-note"', 'the duplicate static note is gone');
   lacks('data-action="params-copy"', 'no copy button is drawn for the KVMem template');
   let copied = 0;
   Object.defineProperty(globalThis, 'navigator', { value: { clipboard: { writeText: async () => { copied++; } } }, configurable: true });

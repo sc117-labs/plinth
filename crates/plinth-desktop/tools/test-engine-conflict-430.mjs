@@ -307,8 +307,8 @@ test('configure for Strata creates a draft without auto/raw args, keeps numeric 
   assert.match(html(), /id="ctx-num"[^>]*value="8192"/, 'numeric context is kept');
   assert.match(html(), /id="p-vram_reserve_mib"[^>]*value="1024"/, 'numeric shared tuning is kept');
   assert.match(html(), /id="p-conversation_cache_mib"[^>]*value=""/, 'structured auto is cleared');
-  assert.match(html(), /id="p-threads"[^>]*value=""/, 'old engine-only threads are cleared');
-  assert.match(html(), /id="p-drafting"[\s\S]{0,400}?value="off" selected/, 'Strata GGUF keeps the drafting opt-out');
+  lacks('id="p-threads"', 'old engine-only threads have no control under Strata');
+  lacks('id="p-drafting"', 'the Strata catalog draws no drafting control');
   has('id="params-engine-switch-note"', 'switch note');
   has('id="params-engine-dropped"', 'the values not copied are listed');
   has('--temp 0.7', 'the explicit raw arguments are named, not silently deleted');
@@ -753,7 +753,7 @@ test('switching from PolyStrata with nvfp4 drops the cache precision Strata reje
     engine: 'polystrata', context: 8192, tuning: { cache_type: 'nvfp4', vram_reserve_mib: 1024 },
   }, engine: 'strata' });
   await params.actions['params-engine-switch']();
-  has('Conversation cache precision = nvfp4', 'the incompatible precision is listed as dropped');
+  has('Cache precision = nvfp4', 'the incompatible precision is listed as dropped');
   assert.equal(diskJson(onDisk.get(id)), before, 'switching writes nothing');
   await params.actions['params-save'](btn());
   assert.equal(saveCalls.length, 1, 'one explicit Save');
@@ -788,7 +788,7 @@ test('Strata GGUF switch keeps drafting off and still drops values Strata does n
   }, engine: 'strata' });
   await params.actions['params-engine-switch']();
   lacks('Speculative decoding = off', 'honored drafting opt-out is not listed as dropped');
-  has('Conversation cache precision = nvfp4', 'rejected cache precision is listed as dropped');
+  has('Cache precision = nvfp4', 'rejected cache precision is listed as dropped');
   has('CPU threads = 8', 'unsupported threads are listed as dropped');
   await params.actions['params-save'](btn());
   assert.equal(saveCalls.length, 1);

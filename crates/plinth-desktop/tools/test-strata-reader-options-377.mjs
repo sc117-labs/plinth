@@ -309,13 +309,17 @@ test('the precedence is worded in the interface language, both of them', async (
   has(escHtml(EN['params.raw_precedence_title']), 'and back in English');
 });
 
-test('a native pack has no external reader: its catalog disables the three controls and nothing is invented', async () => {
+test('a native pack has no external reader: the three unsupported controls are not drawn at all', async () => {
   const f = 'Qwen4-35B-A3B-Vision.strata';
   await open(f, { disk: launchFile(ID(f), { engine: 'strata', context: 4096 }) });
-  assert.match(html(), /id="p-mmap_experts"[^>]*disabled/, 'the native route has no --mmap-experts');
-  assert.match(html(), /id="p-vision_gpu"[^>]*disabled/, 'and no external reader to put on a card');
-  assert.match(html(), /id="p-vision_max_tokens"[^>]*disabled/, 'and no reader image limit');
-  has(EN['params.why_no_option'], 'the page says the engine has no such option');
+  for (const key of ['tuning.mmap_experts', 'tuning.vision_gpu', 'tuning.vision_max_tokens']) {
+    lacks(`data-pkey="${key}"`, `the native route has no row for ${key}`);
+    lacks(`id="why-${key}"`, `and no placeholder reason for ${key}`);
+  }
+  lacks('id="p-mmap_experts"', 'the native route has no --mmap-experts');
+  lacks('id="p-vision_gpu"', 'and no external reader to put on a card');
+  lacks('id="p-vision_max_tokens"', 'and no reader image limit');
+  assert.ok(!/has no option|没有这个选项/.test(html()), 'no unsupported reason text is drawn');
   lacks('params-vision-config', 'no vision section is predicted for a route that has none');
   assert.ok(!params.argv().includes('--mmap-experts'), 'and the command preview names none of them');
   // the request itself scoped the catalog: the native flag was sent, and no control is offered as supported

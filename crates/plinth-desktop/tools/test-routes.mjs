@@ -149,5 +149,5 @@ test('every launch-parameter entry point lands on the one existing surface', () 
   assert.match(workspace, /data-action="goto" data-to="prepare\/config"/, 'the workspace current model opens it too');
   // One editor: the page says so, and no second page/JSON path exists in this release.
   assert.match(tuning, /shared_surface_note/, 'the shared page says it is the one surface');
-  assert.match(readFileSync(path.join(js, 'screens/params.js'), 'utf8'), /params\.intro/, 'the one editor says what the file is');
+  assert.match(readFileSync(path.join(js, 'screens/params.js'), 'utf8'), /params.file_card/, 'the one editor says what the file is');
 });

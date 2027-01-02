@@ -2,7 +2,7 @@
 // running instance, Studio and Prepare. The catalog says which controls the engine really has (GET
 // /params/catalog); the file says what this model starts with (GET/POST /models/params); the command preview is
 // built from the same values, so what is shown is what the start uses.
-import { $, esc, ico, toast, bad, go, gb, hint, applyVars, copyButton, errorBlock, confirmDialog, ENGINE_NAME } from '../util.js';
+import { $, esc, ico, toast, bad, go, gb, infoButton, infoLine, applyVars, copyButton, errorBlock, confirmDialog, ENGINE_NAME } from '../util.js';
 import { CTX_MIN, CTX_STEP, ctxMax, ctxClamp, ctxExact, ctxCommitExact, ctxFacts } from '../ctxlen.js';
 import { yarnPreview } from '../yarn.js';
 import { parseExtraArgs, formatExtraArgs } from '../extraargs.js';
@@ -10,7 +10,7 @@ import { isTypedNumber, parseDraft, sameValue, markDraft, isDraft, clearDraft, h
 import { imeKeystroke } from '../compose.js';
 import { S, cardOf, card, loadLibrary } from '../store.js';
 import { H, ask, exactIdOf, fitNow, fitText, rawDetails, extraRows, ensureModels, ensureMeta, settingsOf, saveProfile, profileNameProblem, PRESET_NAME } from '../hub.js';
-import { kvOptions as kvOptionsOf, basaltPreview, kvmemPreview, engineKvWord, notesHtml, kvAccepted, kvAcceptedOptions } from '../kv.js';
+import { kvOptions as kvOptionsOf, basaltPreview, kvmemPreview, engineKvWord, kvAccepted, kvAcceptedOptions } from '../kv.js';
 import { api } from '../api.js';
 import { paramsRule, t, th, ta, raw } from '../i18n.js';
 import { buildQueryValue, ninferDeviceBinding, ninferRingEnv, shellEnvPrefix } from '../ninfercmd.js';
@@ -182,20 +182,14 @@ const catOk = (key) => {
   if (key.startsWith('tuning.')) return !!tuningSupport()[f];
   return true;
 };
-const catWhy = (key) => {
+/** Whether the catalog (or the fallback table) offers this control for the selected engine. */
+function optionShown(key) {
   const p = specOf(key);
-  if (!p) return '';
-  if (p.why_not === 'build_capabilities_unknown') return t('params.why_capabilities_unknown');
-  if (p.supported) return '';
-  const why = p.why_not === 'format_only'
-    ? 'params.why_format_only'
-    : 'params.why_no_option';
-  return t(why);
-};
-const specWhy = (key, fallback) => {
-  const p = specOf(key);
-  return p ? t(p.description) : fallback;
-};
+  if (p) return !!p.supported;
+  if (key === 'gpu_layers' || key === 'n_cpu_moe' || key === 'embedding') return T.engine === 'llama_cpp';
+  if (key.startsWith('tuning.')) return !!tuningSupport()[UI_KEY[key] || key.slice(7)];
+  return true;
+}
 const unitOf = (key) => {
   const p = specOf(key);
   return p && p.unit && p.unit !== 'none' ? t(`params.unit.${p.unit}`) : '';
@@ -737,21 +731,10 @@ function useRaw(k) {
 
 /* ---------- controls ---------- */
 function isOn(v) { return v === true || v === 'on'; }
-function param(key, label, why, control, term, forId, extra = '') {
-  const p = specOf(key);
-  const unsupported = !!p && !p.supported;
-  // A control the engine has no option for says that and nothing else: the long description of an option that does not
-  // exist is noise on a first screen full of real ones. When evidence is merely unread, keep the control editable and
-  // append the distinct unknown-capabilities explanation instead of treating it as absent or disabled.
-  const unknown = !!p && p.supported && p.why_not === 'build_capabilities_unknown';
-  const whyText = unsupported ? catWhy(key)
-    : unknown ? [why || specWhy(key, ''), catWhy(key)].filter(Boolean).join(' · ')
-    : why || specWhy(key, '');
+function param(key, label, why, control, info = '', forId = '', aside = '') {
   const unit = unitOf(key);
-  // What the backend has to say beside this control (the conversation cache precision has it): each reason as an i18n key,
-  // so both interface languages say the same thing, with the backend's own English sentence as the fallback.
-  const notes = notesHtml(p, t, esc);
-  return `<div class="param" data-pkey="${esc(key)}" ${extra}><div class="lbl"><label for="${forId || `p-${key}`}">${label}${unit ? ` <span class="t-meta">${esc(unit)}</span>` : ''}</label>${term ? hint(term, t('common.what_is_this')) : ''}</div>${control}<p class="why"${unsupported ? ` id="why-${esc(key)}" role="note"` : ''}>${esc(whyText)}</p>${notes}</div>`;
+  const id = forId || `p-${UI_KEY[key] || key}`;
+  return `<div class="param" data-pkey="${esc(key)}"><div class="lbl"><label for="${esc(id)}">${label}${unit ? ` <span class="t-meta">${esc(unit)}</span>` : ''}</label>${info ? infoButton(t('common.what_is_this'), info) : ''}</div>${control}${why ? `<p class="why">${esc(why)}</p>` : ''}${aside}</div>`;
 }
 function disabledFor(key, d) {
   return catOk(key) ? d : `${d} disabled`;
@@ -764,16 +747,17 @@ function boolControl(key, val, d, onLabel, offLabel) {
 }
 
 function ctxControl(v, maxCtx, d) {
-  // Where the ceiling comes from (issue #279): the length this model states, or nothing at all. An unknown length is
-  // said to be unknown; it is never shown as a number that looks like the model's own.
+  return `<div class="ctx-set"><div class="input-row"><input class="input ctx-num" id="ctx-num" type="number" inputmode="numeric" min="${ctxFloor()}" max="${maxCtx}" step="${CTX_STEP}" value="${esc(String(v.ctx))}" data-p="ctx" ${d}><span class="ctx-unit t-meta">${t('params.unit.tokens')}</span></div><input id="p-ctx" type="range" min="${ctxFloor()}" max="${maxCtx}" step="${CTX_STEP}" value="${esc(String(v.ctx))}" data-p="ctx" aria-label="${ta('params.context')}" ${d}></div>`;
+}
+/** The model's declared ceiling (and Basalt's own default vs recommendation) lives in the context info popover. */
+function ctxInfo(v) {
   const f = ctxFacts(T.probe);
   const note = f.known ? t('params.ctx_declared', { tokens: f.declared, source: t(`params.ctx_source.${f.source}`) }) : t('params.ctx_unknown');
-  // Two numbers, said apart for Basalt: the one a start writes (its own default for the preset, or the person's) and the
-  // card's recommendation. The recommendation is never written by a save that did not set it.
+  const lines = [infoLine('info', esc(note))];
   const rec = isBasalt(T.engine) ? cardRecommendationCtx() : recommendedCtx();
   const own = defaultsCtx();
-  const basaltNote = isBasalt(T.engine) && rec !== own && Number(v.ctx) === own ? t('params.ctx_basalt_default', { tokens: own, recommended: rec }) : '';
-  return `<div class="ctx-set"><div class="input-row"><input class="input ctx-num" id="ctx-num" type="number" inputmode="numeric" min="${ctxFloor()}" max="${maxCtx}" step="${CTX_STEP}" value="${esc(String(v.ctx))}" data-p="ctx" ${d}><span class="ctx-unit t-meta">${t('params.unit.tokens')}</span></div><input id="p-ctx" type="range" min="${ctxFloor()}" max="${maxCtx}" step="${CTX_STEP}" value="${esc(String(v.ctx))}" data-p="ctx" aria-label="${ta('params.context')}" ${d}><p class="why" id="ctx-note">${esc(note)}</p>${basaltNote ? `<p class="why" id="ctx-default">${esc(basaltNote)}</p>` : ''}</div>`;
+  if (isBasalt(T.engine) && rec !== own && Number(v.ctx) === own) lines.push(infoLine('info', esc(t('params.ctx_basalt_default', { tokens: own, recommended: rec }))));
+  return lines.join('');
 }
 function setCtx(n) {
   const field = $('#ctx-num'), range = $('#p-ctx');
@@ -823,17 +807,16 @@ function controlFor(p, v, c, d) {
   if (!ui) return '';
   const label = t(p.label);
   const why = t(p.description);
-  const ok = p.supported;
-  const dis = ok ? d : `${d} disabled`;
-  if (key === 'context') return param(key, label, why, ctxControl(v, ctxCeiling(), dis), 'context', 'ctx-num');
+  const dis = d;
+  if (key === 'context') return param(key, label, why, ctxControl(v, ctxCeiling(), dis), ctxInfo(v), 'ctx-num');
   if (key === 'preset') return param(key, label, why, `<select class="input" id="p-preset" ${d}>${Object.entries(PRESET_NAME).map(([k, l]) => `<option value="${k}"${T.preset === k ? ' selected' : ''}>${l}</option>`).join('')}</select>`);
   if (key === 'gpu_layers') {
     const L = T.probe?.layers || 48;
-    return param(key, th('params.layers_of', { L: raw(L) }), why, `<input id="p-ngl" type="range" min="0" max="${L}" step="1" value="${Math.min(v.ngl, L)}" data-p="ngl" ${dis}>`, 'offload');
+    return param(key, th('params.layers_of', { L: raw(L) }), why, `<input id="p-ngl" type="range" min="0" max="${L}" step="1" value="${Math.min(v.ngl, L)}" data-p="ngl" ${dis}>`);
   }
   if (key === 'n_cpu_moe') {
     if (!c?.moe) return '';
-    return param(key, label, why, `<label class="switch"><input id="p-cpu_moe" type="checkbox" data-p="cpu_moe" ${v.cpu_moe ? 'checked' : ''} ${dis}><span class="track"></span><span>${v.cpu_moe ? t('tuning.on') : t('tuning.off')}</span></label>`, 'moe');
+    return param(key, label, why, `<label class="switch"><input id="p-cpu_moe" type="checkbox" data-p="cpu_moe" ${v.cpu_moe ? 'checked' : ''} ${dis}><span class="track"></span><span>${v.cpu_moe ? t('tuning.on') : t('tuning.off')}</span></label>`);
   }
   if (key === 'alias') return param(key, label, why, `<input class="input" id="p-alias" value="${esc(v.alias || '')}" maxlength="128" placeholder="${ta('params.alias_placeholder')}" data-p="alias" autocomplete="off" ${dis}>`);
   if (key === 'embedding') return param(key, label, why, `<select class="input" id="p-embedding" data-p="embedding" ${dis}><option value=""${!v.embedding ? ' selected' : ''}>${t('tuning.off')}</option><option value="on"${v.embedding ? ' selected' : ''}>${t('tuning.on')}</option></select>`);
@@ -851,9 +834,13 @@ function controlFor(p, v, c, d) {
     // own paragraph under the select, the way the other reasons beside a control are (a word in the div's attributes
     // would land on the wrong element).
     const foreign = v.kv && !kvAccepted(T.engine, v.kv)
-      ? `<p class="why" id="p-kv-not-for-engine" role="status">${th('tuning.kv_not_for_engine', { word: v.kv, engine: ENGINE_NAME[T.engine] || T.engine, options: kvAcceptedOptions(T.engine).join(', ') })}</p>`
+      ? `<p class="why" id="p-kv-not-for-engine" role="status">${esc(t('params.kv_not_for_engine', { word: v.kv, engine: ENGINE_NAME[T.engine] || T.engine, options: kvAcceptedOptions(T.engine).join(', ') }))}</p>`
       : '';
-    return param(key, label, why, `<select class="input" id="p-kv" data-p="kv" ${dis}><option value=""${v.kv === '' ? ' selected' : ''}>${t('params.default')}</option>${own}${offered.map((k) => `<option value="${k}"${v.kv === k ? ' selected' : ''}>${k}</option>`).join('')}</select>${foreign}`, 'kv');
+    // Basalt's two long notes are condensed into the shared info popover: the control keeps one short line.
+    const info = isBasalt(T.engine)
+      ? `${infoLine('info', esc(t('params.cache_type_info_config')))}${infoLine('info', esc(t('params.cache_type_info_log')))}`
+      : '';
+    return param(key, label, why, `<select class="input" id="p-kv" data-p="kv" ${dis}><option value=""${v.kv === '' ? ' selected' : ''}>${t('params.default')}</option>${own}${offered.map((k) => `<option value="${k}"${v.kv === k ? ' selected' : ''}>${k}</option>`).join('')}</select>`, info, '', foreign);
   }
   // Forked Basalt resident-memory controls. They write keys of the generated basalt_config.json and stay
   // opt-in: a default (empty) value leaves that config exactly as upstream Plinth wrote it.
@@ -878,28 +865,29 @@ function controlFor(p, v, c, d) {
   // Issue #377: `--mmap-experts` has always been passed, so its empty choice is "Plinth's default (on)"; off leaves the flag out
   // and the engine loads every expert into RAM instead.
   if (key === 'tuning.mmap_experts') {
-    return param(key, label, why, `<select class="input" id="p-mmap_experts" data-p="mmap_experts" ${dis}><option value=""${v.mmap_experts === '' ? ' selected' : ''}>${t('params.default_on')}</option><option value="on"${v.mmap_experts === 'on' ? ' selected' : ''}>${t('tuning.on')}</option><option value="off"${v.mmap_experts === 'off' ? ' selected' : ''}>${t('tuning.off')}</option></select>`, 'mmap_experts');
+    return param(key, label, why, `<select class="input" id="p-mmap_experts" data-p="mmap_experts" ${dis}><option value=""${v.mmap_experts === '' ? ' selected' : ''}>${t('params.default_on')}</option><option value="on"${v.mmap_experts === 'on' ? ' selected' : ''}>${t('tuning.on')}</option><option value="off"${v.mmap_experts === 'off' ? ' selected' : ''}>${t('tuning.off')}</option></select>`);
   }
   // The external picture reader's device: the CPU is Plinth's default and the start every earlier launch made; the card is the reader's
   // own `--gpu`. An explicit CPU is a saved choice, not the default.
   if (key === 'tuning.vision_gpu') {
-    return param(key, label, why, `<select class="input" id="p-vision_gpu" data-p="vision_gpu" ${dis}><option value=""${v.vision_gpu === '' ? ' selected' : ''}>${t('params.vision_device_default')}</option><option value="cpu"${v.vision_gpu === 'cpu' ? ' selected' : ''}>${t('params.vision_device_cpu')}</option><option value="gpu"${v.vision_gpu === 'gpu' ? ' selected' : ''}>${t('params.vision_device_gpu')}</option></select>`, 'vram');
+    return param(key, label, why, `<select class="input" id="p-vision_gpu" data-p="vision_gpu" ${dis}><option value=""${v.vision_gpu === '' ? ' selected' : ''}>${t('params.vision_device_default')}</option><option value="cpu"${v.vision_gpu === 'cpu' ? ' selected' : ''}>${t('params.vision_device_cpu')}</option><option value="gpu"${v.vision_gpu === 'gpu' ? ' selected' : ''}>${t('params.vision_device_gpu')}</option></select>`);
   }
   // The most image tokens one picture may become: per picture, not the conversation length and not a video memory figure. An empty
   // box is Plinth's 300; 0 is the engine's own no-limit word, passed as itself.
   if (key === 'tuning.vision_max_tokens') {
-    return param(key, label, why, `<input class="input" id="p-vision_max_tokens" type="number" min="0" step="1" value="${esc(String(v.vision_max_tokens ?? ''))}" placeholder="${ta('params.default')}" data-p="vision_max_tokens" ${dis}>`, 'toks');
+    return param(key, label, why, `<input class="input" id="p-vision_max_tokens" type="number" min="0" step="1" value="${esc(String(v.vision_max_tokens ?? ''))}" placeholder="${ta('params.default')}" data-p="vision_max_tokens" ${dis}>`);
   }
-  if (key === 'tuning.devices') return param(key, label, why, devicesControl(v, dis), 'devices', 'p-devices-mode');
+  if (key === 'tuning.devices') return param(key, label, why, devicesControl(v, dis), '', 'p-devices-mode');
   if (key === 'tuning.conversation_cache_mib') return param(key, label, why, `<input class="input" id="p-conversation_cache_mib" type="text" inputmode="numeric" value="${esc(v.conversation_cache_mib)}" placeholder="${ta('params.auto_or_mib')}" data-p="conversation_cache_mib" ${dis}>`);
   if (key === 'tuning.yarn_target') {
-    // An explicit, on-demand extension (issue #279): the person's own target, with what it would be said beside it.
+    // An explicit, on-demand extension (issue #279): the preview and the raw-flag precedence live in the info popover;
+    // a target the launch refuses is the one real warning shown beside the control.
     const p = yarnPreview(T.probe, v.yarn, v.extra_args);
-    const note = p.state === 'ok' ? t('params.yarn_preview', { from: p.declared, target: p.target, factor: p.factor.toFixed(2) })
-      : p.state === 'raw' ? t('params.yarn_raw')
-      : p.state === 'refused' ? t(`params.yarn_refused.${p.reason}`)
-      : t('params.yarn_off');
-    return param(key, label, why, `<input class="input" id="p-yarn" type="number" min="256" max="4194304" step="1024" value="${esc(String(v.yarn ?? ''))}" placeholder="${ta('params.yarn_placeholder')}" data-p="yarn" ${dis}><p class="why" id="yarn-note">${esc(note)}</p>`);
+    const info = p.state === 'ok' ? infoLine('info', esc(t('params.yarn_preview', { from: p.declared, target: p.target, factor: p.factor.toFixed(2) })))
+      : p.state === 'raw' ? infoLine('info', esc(t('params.yarn_raw')))
+      : '';
+    const warn = p.state === 'refused' ? `<p class="why" id="yarn-note" role="status">${esc(t(`params.yarn_refused.${p.reason}`))}</p>` : '';
+    return param(key, label, why, `<input class="input" id="p-yarn" type="number" min="256" max="4194304" step="1024" value="${esc(String(v.yarn ?? ''))}" placeholder="${ta('params.yarn_placeholder')}" data-p="yarn" ${dis}>`, info, '', warn);
   }
   if (key === 'tuning.vram_reserve_mib' || key === 'tuning.ram_keep_gib' || key === 'tuning.pool_workers' || key === 'tuning.prefill') {
     const ui = key.replace('tuning.', '');
@@ -1142,11 +1130,17 @@ export function argv() {
  * and is not a control). Nothing here turns pictures on: the section is written only when the model has its projector and the engine
  * folder its reader, and a missing file never starts one. An empty budget is Plinth's 300; 0 is the engine's no-limit word.
  */
-function visionConfig() {
-  if (T.engine !== 'strata' || nativeStrata()) return '';
-  const gpu = T.vals?.vision_gpu === 'gpu' ? 'true' : 'false';
-  const tokens = T.vals?.vision_max_tokens === '' || T.vals?.vision_max_tokens == null ? '300' : String(T.vals.vision_max_tokens);
-  return `<p class="t-meta" id="params-vision-config">${esc(t('params.vision_config'))} <span class="mono">gpu ${gpu}, max_tokens ${tokens}</span></p><p class="t-meta">${esc(t('params.vision_config_why'))}</p>`;
+/** What the launch command card keeps in its info popover: the command caveat, Polystrata's card binding and the
+ *  Strata GGUF route's vision section preview. Nothing static is drawn as a paragraph under the command. */
+function commandInfo() {
+  const lines = [infoLine('info', esc(t('params.command_note')))];
+  if (T.engine === 'polystrata') lines.push(infoLine('info', esc(t('params.polystrata_cards_note'))));
+  if (T.engine === 'strata' && !nativeStrata()) {
+    const gpu = T.vals?.vision_gpu === 'gpu' ? 'true' : 'false';
+    const tokens = T.vals?.vision_max_tokens === '' || T.vals?.vision_max_tokens == null ? '300' : String(T.vals.vision_max_tokens);
+    lines.push(`<p class="t-meta" id="params-vision-config">${esc(t('params.vision_config'))} <span class="mono">gpu ${gpu}, max_tokens ${tokens}</span></p><p class="t-meta">${esc(t('params.vision_config_why'))}</p>`);
+  }
+  return lines.join('');
 }
 
 function recoveryHtml() {
@@ -1230,19 +1224,54 @@ function engineSwitchHtml() {
   </div></div>`;
 }
 
+/** Saved values whose options this engine does not take: kept in the file (T.keep / toFile) and said once in one short line. */
+function savedUnsupported() {
+  const out = [], seen = new Set();
+  const valueText = (val) => (typeof val === 'string' ? val : JSON.stringify(val));
+  const add = (field, label, val) => {
+    if (seen.has(field)) return;
+    seen.add(field);
+    out.push(`${label} = ${valueText(val)}`);
+  };
+  const f = T.file_ || {};
+  if (f.gpu_layers != null && !optionShown('gpu_layers')) add('gpu_layers', t('params.gpu_layers'), f.gpu_layers);
+  if (f.n_cpu_moe != null && !optionShown('n_cpu_moe')) add('n_cpu_moe', t('params.cpu_moe'), f.n_cpu_moe);
+  if (f.embedding && !optionShown('embedding')) add('embedding', t('params.embedding'), true);
+  for (const [field, val] of Object.entries(T.keep.tuning || {})) {
+    if (val == null || val === '' || (Array.isArray(val) && !val.length)) continue;
+    // Strata GGUF honors the drafting opt-out although it draws no such control (Tuning::ignored_by special case).
+    if (field === 'drafting' && val === 'off' && T.engine === 'strata' && !nativeStrata()) continue;
+    if (optionShown(`tuning.${field}`)) continue;
+    add(field, engineFieldLabel(field), val);
+  }
+  return out;
+}
+function keptUnusedHtml() {
+  const list = savedUnsupported();
+  if (!list.length) return '';
+  const text = t('params.kept_unused', { engine: ENGINE_NAME[T.engine] || T.engine, list: list.join(t('sep.list')) });
+  return `<p class="t-meta" id="params-kept-values" role="status">${esc(text)}</p>`;
+}
+
 function controlsHtml() {
   const c = cardOf(T.repo), d = T.busy ? 'disabled' : '';
-  const specs = T.catalog.filter((p) => UI_KEY[p.key]);
-  // The catalog is the order and the groups; an old build's API without a catalog falls back to the same fields.
-  const byGroup = (g) => specs.filter((p) => p.group === g);
-  const basic = byGroup('basics').map((p) => controlFor(p, T.vals, c, d)).join('') || `<div data-pkey="context">${param('context', t('params.context'), t('params.context_why'), ctxControl(T.vals, ctxCeiling(), d), 'context', 'ctx-num')}</div>`;
-  const memory = byGroup('memory').map((p) => controlFor(p, T.vals, c, d)).join('');
-  const speed = byGroup('speed').map((p) => controlFor(p, T.vals, c, d)).join('');
-  const advanced = byGroup('advanced').map((p) => controlFor(p, T.vals, c, d)).join('');
-  const extra = specs.some((p) => p.key === 'extra_args') ? '' : controlFor({ key: 'extra_args', label: 'tuning.extra_args', description: 'params.extra_args_why' }, T.vals, c, d);
+  // Only the options this engine really takes are drawn. Unsupported catalog entries (and build-capability notes for a
+  // merely unknown build) are not rows: a saved value they carry is kept in the file and named once below instead.
+  const specs = T.catalog.filter((p) => UI_KEY[p.key] && p.supported !== false);
+  const foldedOf = (p) => p.advanced === true || p.group === 'advanced';
+  const common = specs.filter((p) => !foldedOf(p));
+  const folded = specs.filter(foldedOf);
+  const renderList = (list) => list.map((p) => controlFor(p, T.vals, c, d)).join('');
+  const byGroup = (list, g) => renderList(list.filter((p) => p.group === g));
+  const basic = byGroup(common, 'basics') || `<div data-pkey="context">${param('context', t('params.context'), t('params.context_why'), ctxControl(T.vals, ctxCeiling(), d), ctxInfo(T.vals), 'ctx-num')}</div>`;
+  const memory = byGroup(common, 'memory');
+  const speed = byGroup(common, 'speed');
+  const extra = specs.some((p) => p.key === 'extra_args') ? '' : controlFor({ key: 'extra_args', label: 'tuning.extra_args', description: 'params.extra_args_why', supported: true }, T.vals, c, d);
   const maybe = (html, k) => (html ? `<section class="param-group" data-group="${k}"><h3 class="t-item">${t(GROUP_KEY[k])}</h3><div class="param-grid">${html}</div></section>` : '');
-  return maybe(basic, 'basics') + maybe(memory, 'memory') + maybe(speed, 'speed')
-    + `<details class="more" id="params-advanced"${T.advOpen ? ' open' : ''}><summary class="t-meta">${t('params.group_advanced')}</summary><div class="param-grid">${advanced}${extra}</div></details>`;
+  const foldedGroups = ['basics', 'memory', 'speed'].map((g) => maybe(byGroup(folded, g), g)).join('');
+  const foldedAdvanced = byGroup(folded, 'advanced');
+  return `${keptUnusedHtml()}${maybe(basic, 'basics')}${maybe(memory, 'memory')}${maybe(speed, 'speed')}`
+    + `<details class="more" id="params-advanced"${T.advOpen ? ' open' : ''}><summary class="t-meta">${t('params.group_advanced')}</summary>${foldedGroups}${foldedAdvanced || extra ? `<div class="param-grid">${foldedAdvanced}${extra}</div>` : ''}</details>`;
 }
 
 // The library is read once, in the background (issue #137): a read from inside `render` answers with a `refresh`
@@ -1280,7 +1309,6 @@ export async function render() {
       <h1 class="t-display" id="h-params" tabindex="-1">${t('params.title')}</h1></div>
     <div class="chips">${link ? `<button class="btn btn-ghost sm" data-action="goto" data-to="models/downloaded">${t('params.back_models')}</button>` : `<button class="btn btn-ghost sm" data-action="goto" data-to="prepare">${t('prepare.back_to_confirmation')}</button>`}<span class="badge sand" id="params-dirty">${t('params.badge_conflict')}</span></div>
   </div>
-  <p class="t-meta">${t('params.intro')}</p>
   ${engineConflictHtml()}`;
     applyVars(el());
     return;
@@ -1345,7 +1373,6 @@ export async function render() {
       <h1 class="t-display" id="h-params" tabindex="-1">${t('params.title')}</h1></div>
     <div class="chips">${link ? `<button class="btn btn-ghost sm" data-action="goto" data-to="models/downloaded">${t('params.back_models')}</button>` : `<button class="btn btn-ghost sm" data-action="goto" data-to="prepare">${t('prepare.back_to_confirmation')}</button>`}${fileOpen ? '' : `<button class="btn btn-ghost sm" id="params-advanced-jump" data-action="params-open-file">${ico('folder', true)}${t('params.advanced_file_short')}</button>`}${resolveBtn}${stateBadge}</div>
   </div>
-  <p class="t-meta">${t('params.intro')}</p>
   ${running ? `<div class="notice" id="params-running">${ico('refresh')}<span class="grow">${port ? t('params.running_note_port', { port }) : t('params.running_note')}</span></div>` : ''}
   ${busy ? `<div class="notice" id="params-other-running">${ico('info')}<span class="grow">${t('params.other_running_note', { model: otherName(busy), port: busyPort })}</span></div>` : ''}
   ${recoveryHtml()}
@@ -1397,13 +1424,9 @@ export async function render() {
         <p class="t-meta">${t('params.file_note')}</p>
       </section>
       <section class="card" aria-labelledby="h-cmd">
-        <header><h2 class="t-card" id="h-cmd">${t('tuning.launch_command')}</h2>${copyCommandDisabled() ? '' : `<button class="btn btn-pebble sm" data-action="params-copy">${ico('copy', true)}<span>${t('common.copy')}</span></button>`}</header>
+        <header><div class="title-info"><h2 class="t-card" id="h-cmd">${t('tuning.launch_command')}</h2>${infoButton(t('tuning.launch_command'), commandInfo())}</div>${copyCommandDisabled() ? '' : `<button class="btn btn-pebble sm" data-action="params-copy">${ico('copy', true)}<span>${t('common.copy')}</span></button>`}</header>
         <pre class="code" tabindex="0" aria-label="${ta('tuning.launch_command')}">${esc(argv())}</pre>
-        <p class="t-meta pin-end">${t('params.command_note')}</p>
         ${copyCommandDisabled() ? `<p class="t-meta" id="${T.engine === 'kvmem' ? 'params-cmd-template' : 'params-cmd-shell'}">${t(copyCommandHint())}</p>` : ''}
-        ${T.engine === 'polystrata' ? `<p class="t-meta" id="params-cards-note">${t('params.polystrata_cards_note')}</p>` : ''}
-        ${T.engine === 'kvmem' ? `<p class="t-meta" id="params-kvmem-note">${t('params.kvmem_note')}</p>` : ''}
-        ${visionConfig()}
         ${fv ? `<p class="t-meta" id="est-engine">${ico(fv.confirmed ? 'success' : 'warning', true)}${th('tuning.engines_own_verdict', { text: fv.text })}${fv.estimated ? t('common.estimate') : ''}</p>${rawDetails('est-raw', fv.raw)}` : ''}
         ${exr.length ? `<ul class="legend">${exr.map((r) => `<li><i class="c4"></i>${esc(r[1])}<b>${gb(Number(r[2]), 2)} GB</b></li>`).join('')}</ul>` : ''}
       </section>
