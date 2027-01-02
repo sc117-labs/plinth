@@ -868,9 +868,49 @@ a pinned Control pair is never offered, and the update keeps #842's fallback: th
 without this card's package falls back to the newest release that ships it with its own pinned pair
 (for example poly.20 has no Windows HIP, so HIP falls back to poly.19). The old converted tokenizer
 identity includes the Control tools and `server.py` digests, so a new pair does not reuse an old
-Control's converted tokenizer. Not verified here: preparing or running a real Muse-Glimmer GGUF,
-12 GB NVIDIA cards, or the full native Windows interaction; only official metadata/source hashes,
-archive/receipt validation and isolated fixtures were checked.
+Control's converted tokenizer.
+
+**Non-active pinned builds and Control repair (#863).** Control repair belongs to the **active
+build being repaired**, not to every folder of that release. Repair rewrites only the target
+build's `engine.json` Control reference, its `plinth-build-manifest.json` and its fresh/verified
+Control generation; a different installed build (including a non-active build pinned by an
+`instance` record) keeps its own `engine.json`, manifest, receipt and Control folder byte-for-byte
+untouched, and the pinned instance resolves its own recorded `control_dir` (never the active
+build's repaired one). A rollback to the previous build selects that build with its own original
+Control, and updating again reuses the already repaired same-release build and its verified
+Control without downloading it again. This is deliberate: cross-release pairs (poly.20 CUDA vs
+poly.19 HIP vs legacy `461eeedf`) are not interchangeable, and a rollback must keep the records
+that belonged to the build it returns to. There is no background/global rewrite of inactive builds;
+making an inactive build current (or running its own same-release check/update while it is
+active) is what repairs it.
+
+**Bounded automatic tokenizer preparation (#863).** The one automatic conversion (PolyStrata's
+tokenizer, also run after an in-place Control repair) is bounded on both sides. Before a converter
+process starts, Plinth reads only the first GGUF file's header read-only and refuses an abnormal
+tokenizer/config header: total GGUF metadata at most **64 MiB**, one metadata string (for example a
+chat template or tokenizer config) at most **16 MiB**, `tokenizer.ggml.tokens` at most
+**1,000,000 entries**, `tokenizer.ggml.merges` at most **2,000,000 entries** and any other metadata
+array at most **2,000,000 entries** (fixed scalar arrays are also bounded by their byte size). These
+limits leave generous room over real tokenizers (the verified Qwen4 tokenizer output is about
+14 MB and common vocabularies/merge tables are at most a few hundred thousand entries) while
+bounding memory and disk. A refused input writes nothing and leaves the model and existing library
+state unchanged. The converter's work/output folder is held to a hard **128 MiB** ceiling (the
+same value as the generic converted-tokenizer estimate, about nine times the verified output); a
+user-approved cap can only lower it. A run that crosses the ceiling is stopped, and while its
+conversion lock is still held the executor removes only Plinth's own marked unfinished `.partial`
+folder (a pre-check that fails before the lock removes nothing, so another running converter's
+work is never touched; an unmarked folder, an existing finished `derived/polystrata/...` folder or
+the model is never deleted or overwritten), and the user sees a sentence naming the 128 MiB hard
+limit. A smaller user-approved cap keeps the existing resumable partial state and reached note so
+raising the approval continues; only the hard ceiling discards. If removal fails, the error names the remaining folder and the cleanup error instead of
+claiming it was removed. This does not edit GGUF tokenizer tags or decide tokenizer rules: unknown pre-tokenizer
+rules are still refused by the pinned converter itself (for example `UnknownPreTokenizer` for a
+rule it does not implement), and the GGUF file is never rewritten. Pushing the scanner into
+`gguf.rs` was avoided on purpose because that file's source is part of Basalt pack identities.
+
+Not verified here: preparing or running a real Muse-Glimmer GGUF, a real GPU run, the full native
+Windows desktop interaction, or real engine packages with the new limit paths; only official
+metadata/source hashes, archive/receipt validation and isolated fixtures/unit tests were checked.
 
 The Strata CUDA 12 build is pinned in `assets.rs` but not offered: the adapter is verified with
 CUDA 13 only. **Basalt's `basalt.exe` v0.6.2 cannot be downloaded.** It is built from PR #1258 head
@@ -892,7 +932,7 @@ the folder. A conversion (`convert.rs`) is a list of steps run by the installed 
 |---|---|---|---|
 | Strata GGUF | `qwen4_split_gguf.py`, `iq_pack.py --compat-bf16`, `make_profile.py --no-base` | `trunk40.gguf`, `pack/`, `expert-profile.bin` | 24.9 GB |
 | Strata native pack (`.strata`) | `strata_tokenizer.py` (job `native-tokenizer`) | `tokenizer/tokenizer.json` | about 3x the tokenizer files read + 16 MiB (an upper bound) |
-| PolyStrata | `strata_tokenizer.py` | `tokenizer/tokenizer/` | 14 MB |
+| PolyStrata | `strata_tokenizer.py` (automatic tokenizer preparation is bounded: header limits 64 MiB total / 16 MiB per string / 1,000,000 tokens / 2,000,000 merges, hard output ceiling 128 MiB) | `tokenizer/tokenizer/` | 14 MB (hard ceiling 128 MiB) |
 | Basalt | `convert.py ... --mmproj <projector>` (else `--no-vision`) `--no-draft --compat-bf16`, `convert.py --verify`, `verify_split.py` | `*.basalt` pack | 36.9 GB, plus the projector's own size when the tower is converted in |
 
 * Output goes to `<library>/derived/<engine>/<kind>-<fingerprint[..16]>/` with the `plinth-core`

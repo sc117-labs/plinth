@@ -29,8 +29,10 @@ pub const HEADER_SLACK: u64 = 64 << 20;
 pub const PACK_SLACK: u64 = 256 << 20;
 /// Room for a Basalt pack's section alignment (2 MiB per section), tokenizer, metadata and licence text.
 pub const BASALT_SLACK: u64 = 1 << 30;
-/// Room for a converted tokenizer of any model.
-pub const TOKENIZER_BYTES: u64 = 128 << 20;
+/// Room for a converted tokenizer of any model. For PolyStrata's automatic tokenizer preparation this is also the hard
+/// output ceiling ([`crate::polystrata::TOKENIZER_MAX_OUTPUT_BYTES`]), so a plan's estimate and the enforced bound cannot
+/// drift apart.
+pub const TOKENIZER_BYTES: u64 = crate::polystrata::TOKENIZER_MAX_OUTPUT_BYTES;
 /// The verified Strata outputs: trunk, pack, expert profile (measured on the real conversion).
 pub const STRATA_VERIFIED: [u64; 3] = [24_125_226_112, 809_652_736, 81_944];
 /// Room for the files a tokenizer conversion writes besides the converted tokenizer (a few small ones).

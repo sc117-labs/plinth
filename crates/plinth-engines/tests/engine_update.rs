@@ -11,6 +11,7 @@ use std::sync::{Arc, Mutex};
 
 use plinth_engines::adapter::{NoProgress, Progress, ProgressEvent};
 use plinth_engines::engine_build;
+use plinth_engines::instances::{EngineRef, LaunchParams, ModelRef};
 use plinth_engines::update::github::GithubClient;
 use plinth_engines::update::other::{read_record, CompatStatus};
 use plinth_engines::update::{ChecksumTrust, UpdateOptions, UpdateOutcome, UpdateSupport, Updater};
@@ -1178,6 +1179,80 @@ fn a_same_release_cuda_build_with_old_461eeedf_control_is_repaired_instead_of_al
     let back = u.rollback(EngineId::Polystrata, false).unwrap();
     assert_eq!(back.to, "0.1.66", "rollback to the previous build still works");
     assert_eq!(tree_files(&old), old_before);
+}
+
+/// Issue #863: a non-active pinned build resolves its own recorded Control component. A same-release Control repair
+/// updates only the active target build's records (engine.json, manifest, receipt generation); the non-active pinned
+/// build and its Control tree stay byte-for-byte untouched. Switching to the pinned build (rollback to the previous
+/// build) uses its old Control, while updating again reuses the repaired same-release build and its verified Control
+/// without downloading again. This records the chosen semantics: Control repair is per active build, never a rewrite
+/// of another release's or another build's pairing.
+#[test]
+fn a_non_active_pinned_build_keeps_its_own_control_across_same_release_repair_and_rollback() {
+    let (_t, lib, fake) = setup();
+    let SameReleaseCudaState { u, build_dir, old, old_terminal, old_before, .. } = prepare_same_release_cuda(&lib, &fake);
+    let old_build_dir = lib.build_dir(EngineId::Polystrata, "0.1.66-cuda13");
+    let build_records = |dir: &Path| -> Vec<(String, Vec<u8>)> {
+        tree_files(dir).into_iter().filter(|(rel, _)| rel == "engine.json" || rel == plinth_engines::build_manifest::MANIFEST_FILE).collect()
+    };
+    let old_build_before = build_records(&old_build_dir);
+    let old_build_control = engine_build::installed_from(&old_build_dir).unwrap().components.get("control_dir").cloned().expect("the old build's recorded Control");
+    let old_build_control_root = old_build_control.parent().unwrap().parent().unwrap().to_path_buf();
+    let old_build_control_before = tree_files(&old_build_control_root);
+    let pinned = plinth_engines::instances::Instance::new(
+        "pinned-old",
+        None,
+        EngineRef::new(EngineId::Polystrata, "0.1.66", Backend::Cuda13, None),
+        ModelRef { sha256: None, library_id: "owner/repo/main/model.gguf".into(), name: "model.gguf".into(), size_bytes: 1, shards: 1 },
+        LaunchParams::default(),
+    );
+    let before = pinned.engine_selection(&lib);
+    assert!(before.problem.is_none(), "{:?}", before.problem);
+    let before_build = before.installed.expect("the pinned old build is installed");
+    assert_eq!(before_build.root, old_build_dir);
+    assert_eq!(before_build.components.get("control_dir"), Some(&old_build_control), "a pinned build resolves its own recorded Control");
+
+    let check = u.check(EngineId::Polystrata, true);
+    assert!(check.update_available && check.control_repair, "the active same-release build is offered the Control repair: {check:?}");
+    let rep = u.update(EngineId::Polystrata, &UpdateOptions::default(), &NoProgress).unwrap();
+    assert_eq!(rep.outcome, UpdateOutcome::Updated, "{}: {:?}", rep.message, rep.failed_step);
+    assert!(rep.in_place_repair);
+    let repaired_build = engine_build::installed_from(&build_dir).unwrap();
+    let repaired_ctl = repaired_build.components.get("control_dir").expect("the active build records the repaired Control");
+    assert_ne!(repaired_ctl, &old_terminal);
+    assert_control_bound_to_fixture_pair(&lib, repaired_ctl);
+    assert_eq!(build_records(&old_build_dir), old_build_before, "the non-active pinned build's engine.json/manifest records are not rewritten");
+    assert_eq!(tree_files(&old), old_before, "the old 461eeedf Control folder is not rewritten or removed");
+    assert_eq!(tree_files(&old_build_control_root), old_build_control_before, "the non-active build's own Control folder is not rewritten or removed");
+    let after = pinned.engine_selection(&lib);
+    assert!(after.problem.is_none(), "{:?}", after.problem);
+    let after_build = after.installed.expect("the pinned old build still resolves after the repair");
+    assert_eq!(after_build.components.get("control_dir"), Some(&old_build_control), "the pinned non-active build still resolves its old Control");
+    assert_eq!(active(&lib, EngineId::Polystrata), "0.1.66+2b4f42c5", "the active build remains the repaired one");
+
+    let back = u.rollback(EngineId::Polystrata, false).unwrap();
+    assert_eq!(back.to, "0.1.66");
+    assert_eq!(active(&lib, EngineId::Polystrata), "0.1.66", "rolling back selects the previous build");
+    let rolled = engine_build::installed_from(&old_build_dir).unwrap();
+    assert_eq!(rolled.components.get("control_dir"), Some(&old_build_control.clone()), "the rolled-back build gets its own old Control");
+    assert_eq!(build_records(&old_build_dir), old_build_before, "rollback does not rewrite the previous build's engine.json/manifest records");
+    assert_eq!(tree_files(&old_build_control_root), old_build_control_before, "rollback leaves the old build's Control tree alone");
+    assert_eq!(tree_files(&old), old_before, "rollback leaves the other old Control tree alone");
+
+    let hits_before = fake.dl_hits();
+    let again = u.update(EngineId::Polystrata, &UpdateOptions::default(), &NoProgress).unwrap();
+    assert_eq!(again.outcome, UpdateOutcome::SwitchedToExisting, "{}: {:?}", again.message, again.failed_step);
+    assert!(again.message.contains("already in the library"), "{}", again.message);
+    assert_eq!(fake.dl_hits(), hits_before, "the repaired same-release build is reused without downloading it again");
+    assert_eq!(active(&lib, EngineId::Polystrata), "0.1.66+2b4f42c5");
+    let reused = engine_build::installed_from(&build_dir).unwrap();
+    assert_eq!(reused.components.get("control_dir"), Some(repaired_ctl), "updating again keeps the repaired verified Control, not the old one");
+    assert_control_bound_to_fixture_pair(&lib, repaired_ctl);
+    assert_eq!(build_records(&old_build_dir), old_build_before);
+    assert_eq!(tree_files(&old_build_control_root), old_build_control_before);
+    assert_eq!(tree_files(&old), old_before);
+    let pinned_again = pinned.engine_selection(&lib).installed.expect("the pinned build stays resolvable");
+    assert_eq!(pinned_again.components.get("control_dir"), Some(&old_build_control));
 }
 
 /// A missing old Control in the exact same-release state enters the repair too; a failed repair (smoke test) leaves the
