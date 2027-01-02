@@ -139,6 +139,7 @@ async function geometry(page) {
       dock: rect(dock), status: rect(status), sub: rect(sub), strip: rect(strip), typeInput: rect(typeInput),
       orbModule: rect(module), orbButton: rect(button), rings, orbLvl: Number(button?.style.getPropertyValue('--lvl') || 0),
       canvas: canvas ? { ...rect(canvas), visible: visible(canvas) } : null,
+      preview: (() => { const el = q('#live-preview'); return el ? { ...rect(el), visible: visible(el) } : null; })(),
       caption: {
         ...rect(caption), scrollH: caption?.scrollHeight, clientH: caption?.clientHeight,
         overflowY: captionCs?.overflowY, maxHeight: captionCs?.maxHeight,
@@ -486,6 +487,38 @@ for (const [label, lang, theme] of DISPLAYS) {
       const shot = path.join(out, `live-captions-117-${label}-${size}.png`);
       await page.screenshot({ path: shot });
       console.log(`     screenshot ${shot}`);
+    }
+  } finally {
+    ui.done();
+    await ui.browser.close();
+  }
+}
+
+/* ---------- 6. camera/screen preview keeps compact orb sizing and still fits ---------- */
+{
+  const ui = await openPage('zh-CN', 'dark');
+  const { page } = ui;
+  try {
+    await startCall(page, LONG_CAPTION);
+    await page.evaluate(() => {
+      const stage = document.querySelector('#live-stage');
+      const preview = document.querySelector('#live-preview');
+      stage.dataset.video = 'camera';
+      preview.hidden = false;
+    });
+    await page.waitForTimeout(200);
+    for (const [size, width, height] of SIZES) {
+      await page.setViewportSize({ width, height });
+      await page.waitForTimeout(350);
+      const g = await geometry(page);
+      const tag = `video ${size}`;
+      check(`${tag}: compact orb and rings stay whole, with no stage overflow or scrollbar`,
+        g.center.overflowY === 'hidden' && g.scrollers.length === 0 && g.center.scrollH <= g.center.clientH + 1
+        && g.orbButton && g.orbButton.w >= 36 && ringIssues(g).length === 0,
+        ringIssues(g).join('; ') || JSON.stringify({ center: g.center, button: g.orbButton, scrollers: g.scrollers }));
+      check(`${tag}: preview is kept at desktop height and yields on short windows`,
+        size === '1280x900' ? (g.preview?.visible && g.preview.h <= 118) : !g.preview?.visible,
+        JSON.stringify(g.preview));
     }
   } finally {
     ui.done();

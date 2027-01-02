@@ -569,6 +569,11 @@ dialog.live-sheet { margin: 0 0 0 auto; height: 100vh; max-height: 100vh; width:
    button, so the rings stay inside the stage and clear of the text. Approval, confirm and agent
    cards keep their own scrolling boxes untouched above these rules. */
 .live-room { --live-orb-size: clamp(8.5rem, 21vmin, 12rem); --live-chan-width: 9rem; }
+.live-room:not([data-video="none"]) { --live-orb-size: 4rem; --live-chan-width: 4rem; }
+.live-preview { max-height: min(13vh, 10rem); }
+@media (max-height: 800px) {
+  .live-room:not(:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task, .live-agent-card))) .live-preview { display: none; }
+}
 .live-room:not([data-avatar="chan"]):not(:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task, .live-agent-card))) .live-orb { width: var(--live-orb-size); margin-block: 0; }
 .live-room:not([data-avatar="chan"]):not(:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task, .live-agent-card))) .live-orb-module { width: calc(var(--live-orb-size) * 1.32); height: calc(var(--live-orb-size) * 1.32); padding: calc(var(--live-orb-size) * 0.16); }
 .live-room:not([data-avatar="chan"]):not(:has(:is(.live-agent-run, .live-confirm-card, .live-deploy-card, .live-agent-task, .live-agent-card))) .live-orb-progress { inset: calc(var(--live-orb-size) * 0.16); width: auto; height: auto; }
@@ -592,6 +597,7 @@ dialog.live-sheet { margin: 0 0 0 auto; height: 100vh; max-height: 100vh; width:
 }
 @media (max-height: 500px) {
   .live-room { --live-orb-size: 2.625rem; --live-chan-width: 2.5rem; }
+  .live-room:not([data-video="none"]) { --live-orb-size: 2.625rem; --live-chan-width: 2.5rem; }
   .live-room:not([data-setup="true"]) .live-stage-sub { display: none; }
   .live-info-stack { min-height: 0; }
   .live-stage-main { gap: var(--space-2); }

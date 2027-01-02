@@ -153,6 +153,9 @@ test('Live page and CSS: no stage/caption scrollbar, accessible non-live caption
   assert.doesNotMatch(css, /\.live-caption \{[^}]*overflow-y: auto/);
   assert.match(css, /@media \(max-height: 700px\) \{[\s\S]*?\.live-caption \{ --live-caption-lines: 2;/);
   assert.match(css, /\.live-room \{ --live-orb-size: clamp\(8\.5rem, 21vmin, 12rem\); --live-chan-width: 9rem; \}/);
+  assert.match(css, /\.live-room:not\(\[data-video="none"\]\) \{ --live-orb-size: 4rem; --live-chan-width: 4rem; \}/);
+  assert.match(css, /\.live-preview \{ max-height: min\(13vh, 10rem\); \}/);
+  assert.match(css, /@media \(max-height: 800px\) \{[\s\S]*?\.live-preview \{ display: none; \}/);
   assert.match(css, /\.live-orb-module \{ width: calc\(var\(--live-orb-size\) \* 1\.32\); height: calc\(var\(--live-orb-size\) \* 1\.32\); padding: calc\(var\(--live-orb-size\) \* 0\.16\); \}/);
   assert.match(css, /\.live-orb-progress \{ inset: calc\(var\(--live-orb-size\) \* 0\.16\); width: auto; height: auto; \}/);
   assert.match(css, /\.live-orb-ripple \{ inset: calc\(var\(--live-orb-size\) \* 0\.30\); \}/);
