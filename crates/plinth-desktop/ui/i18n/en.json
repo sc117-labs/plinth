@@ -5186,5 +5186,21 @@
   "live.echo_detected_tip": "Speaker audio is reaching the microphone; echo guard is on",
   "live.avatar_group": "Live avatar",
   "live.avatar_orb": "Orb",
-  "live.avatar_117": "117-chan"
+  "live.avatar_117": "117-chan",
+  "tray.pet_show": "Show desktop pet",
+  "tray.pet_hide": "Hide desktop pet",
+  "pet.title": "Plinth pet",
+  "pet.start_call": "Start call",
+  "pet.end_call": "End call",
+  "pet.mute": "Mute",
+  "pet.unmute": "Unmute",
+  "pet.size": "Size",
+  "pet.size_small": "Small",
+  "pet.size_medium": "Medium",
+  "pet.size_large": "Large",
+  "pet.show_plinth": "Show Plinth",
+  "pet.hide": "Hide pet",
+  "live.pet_toggle": "Desktop pet",
+  "live.pet_show": "Show desktop pet",
+  "live.pet_hide": "Hide desktop pet"
 }

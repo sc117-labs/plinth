@@ -5186,5 +5186,21 @@
   "live.echo_detected_tip": "扬声器声音进入了麦克风；回声防护已开启",
   "live.avatar_group": "Live 形象",
   "live.avatar_orb": "光球",
-  "live.avatar_117": "117酱"
+  "live.avatar_117": "117酱",
+  "tray.pet_show": "显示桌面宠物",
+  "tray.pet_hide": "隐藏桌面宠物",
+  "pet.title": "Plinth 桌宠",
+  "pet.start_call": "开始通话",
+  "pet.end_call": "结束通话",
+  "pet.mute": "静音",
+  "pet.unmute": "取消静音",
+  "pet.size": "大小",
+  "pet.size_small": "小",
+  "pet.size_medium": "中",
+  "pet.size_large": "大",
+  "pet.show_plinth": "显示 Plinth",
+  "pet.hide": "隐藏桌宠",
+  "live.pet_toggle": "桌面宠物",
+  "live.pet_show": "显示桌面宠物",
+  "live.pet_hide": "隐藏桌面宠物"
 }
