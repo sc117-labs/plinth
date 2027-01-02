@@ -191,11 +191,14 @@ pub struct LiveAudioReq {
     /// to silence for the model: real quiet may count for the voice guard while gated loud audio stays unknown.
     #[serde(default)]
     voice_quiet: bool,
+    /// Source of the attached frame: `screen` or `camera`. Only screen frames use detailed slices.
+    #[serde(default)]
+    video_mode: Option<String>,
 }
 
 #[tauri::command]
 pub async fn live_append_audio(app: A<'_>, req: LiveAudioReq) -> R<Value> {
-    super::append_audio_for_shown(app.inner(), &req.audio_base64, req.video_frame.as_deref(), req.model_speaking, req.headphones, req.voice_quiet, req.shown_token).await
+    super::append_audio_for_shown_video(app.inner(), &req.audio_base64, req.video_frame.as_deref(), req.model_speaking, req.headphones, req.voice_quiet, req.shown_token, req.video_mode.as_deref()).await
 }
 
 #[derive(Deserialize)]
@@ -210,13 +213,16 @@ pub struct LiveTextReq {
     /// Token of the approval card shown when the text was sent; typed input for an older token never counts.
     #[serde(default)]
     shown_token: Option<u64>,
+    /// Source of the attached frame: `screen` or `camera`. Only screen frames use detailed slices.
+    #[serde(default)]
+    video_mode: Option<String>,
 }
 
 /// A typed user turn: recorded as the user, sent into the session's input_event_slot as a standalone event, and in typing
 /// mode followed by one on-demand silent unit. It counts as a spoken answer for the shown confirmation card.
 #[tauri::command]
 pub async fn live_send_text(app: A<'_>, req: LiveTextReq) -> R<Value> {
-    super::send_text_for_shown(app.inner(), &req.text, req.video_frame.as_deref(), req.typing, req.shown_token).await
+    super::send_text_for_shown_video(app.inner(), &req.text, req.video_frame.as_deref(), req.typing, req.shown_token, req.video_mode.as_deref()).await
 }
 
 #[derive(Deserialize)]

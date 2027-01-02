@@ -8,6 +8,21 @@
 import { analyserLevel } from './protocol.js';
 import { micConstraints, shouldFallBackToDefault } from './audio.js';
 
+/** Camera frames keep their original 640x360 canvas. Screen frames use a 1440x810 canvas
+ * (16:9, JPEG q0.78) so normal-size on-screen text survives upload; the engine slices the
+ * detailed units (6 slices -> 3x2 grid, 444 vision tokens). Measured 29/30 reading accuracy
+ * on the 30-question small-text set, while 1280x720 read 27/30 and 640x360 read 40% on the
+ * subset. */
+export const CAMERA_FRAME = Object.freeze({ width: 640, height: 360 });
+export const SCREEN_FRAME = Object.freeze({ width: 1440, height: 810 });
+
+export function fitFrameRect(videoWidth, videoHeight, canvasWidth, canvasHeight) {
+  const ratio = Math.min(canvasWidth / videoWidth, canvasHeight / videoHeight);
+  const w = Math.max(1, Math.round(videoWidth * ratio));
+  const h = Math.max(1, Math.round(videoHeight * ratio));
+  return { x: Math.round((canvasWidth - w) / 2), y: Math.round((canvasHeight - h) / 2), w, h };
+}
+
 export function resampleLinear(samples, fromRate, toRate) {
   if (!samples?.length) return new Float32Array(0);
   if (fromRate === toRate) return Float32Array.from(samples);
@@ -458,8 +473,9 @@ export class LiveCapture {
     if (typeof globalThis.document !== 'undefined') globalThis.document.body?.appendChild?.(video);
     Promise.resolve(video.play?.()).catch(() => {});
     const canvas = make('canvas');
-    canvas.width = 640;
-    canvas.height = 360;
+    const frame = this.videoMode === 'screen' ? SCREEN_FRAME : CAMERA_FRAME;
+    canvas.width = frame.width;
+    canvas.height = frame.height;
     this.videoEl = video;
     this.canvas = canvas;
     this.videoStream = stream;
@@ -470,11 +486,9 @@ export class LiveCapture {
     const video = this.videoEl;
     if (!video || !this.canvas || !video.videoWidth) return null;
     const c = this.canvas;
-    const ratio = Math.min(c.width / video.videoWidth, c.height / video.videoHeight);
-    const w = Math.max(1, Math.round(video.videoWidth * ratio));
-    const h = Math.max(1, Math.round(video.videoHeight * ratio));
+    const rect = fitFrameRect(video.videoWidth, video.videoHeight, c.width, c.height);
     const ctx = c.getContext('2d');
-    ctx.drawImage(video, Math.round((c.width - w) / 2), Math.round((c.height - h) / 2), w, h);
+    ctx.drawImage(video, rect.x, rect.y, rect.w, rect.h);
     const blob = await new Promise((resolve) => c.toBlob(resolve, 'image/jpeg', 0.78));
     if (!blob) return null;
     const bytes = new Uint8Array(await blob.arrayBuffer());

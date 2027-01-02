@@ -1274,7 +1274,7 @@ test('call wiring keeps the audio device state, echo guard and playback sink tog
   assert.match(call, /bargeGate\.update\(unit, \{[\s\S]*?playbackActive[\s\S]*?echoCorrelation/);
   assert.match(call, /const sendSilence = decision\.barge \? false : \(echoGuarded && \(decision\.gated \|\| stillPlaying\)\)/);
   assert.match(call, /const headphones = !echoGuarded/);
-  assert.match(call, /await api\.liveAppendAudio\(audio, i === 0 \? frame : null, modelSpeaking, headphones, shownToken, voiceQuiet\)/);
+  assert.match(call, /await api\.liveAppendAudio\(audio, i === 0 \? frame : null, modelSpeaking, headphones, shownToken, voiceQuiet, i === 0 && frame \? frameMode : 'none'\)/);
   assert.match(call, /collectSpeechAudio\(gatedHistory, unit, now, decision\.speechStartMs\)/);
   assert.match(call, /else if \(collectedOnset\) chunks = uplinkPacker\.push\(outUnit\)/);
   assert.match(call, /decision\.speechStartMs != null && \(decision\.barge \|\| gatedHistory\.length > 0 \|\| decision\.echoExplained\)/);

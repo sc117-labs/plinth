@@ -19,7 +19,7 @@ import {
   rms,
 } from '../ui/js/live/protocol.js';
 import { createLivePlayback } from '../ui/js/live/playback.js';
-import { LiveCapture, Pcm16kAccumulator, resampleLinear } from '../ui/js/live/capture.js';
+import { LiveCapture, Pcm16kAccumulator, resampleLinear, fitFrameRect, SCREEN_FRAME, CAMERA_FRAME } from '../ui/js/live/capture.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const desktop = path.join(here, '..');
@@ -634,6 +634,72 @@ test('camera and screen switch during a call without touching the microphone', a
   assert.equal(cap.videoStream, null);
 });
 
+test('screen frames get a larger canvas while the camera stays at 640x360, encoded as JPEG q0.78', async () => {
+  assert.deepEqual(CAMERA_FRAME, { width: 640, height: 360 });
+  assert.deepEqual(SCREEN_FRAME, { width: 1440, height: 810 });
+  assert.ok(SCREEN_FRAME.width > 640 && SCREEN_FRAME.height > 360, 'screen upload is larger than the camera canvas');
+  assert.ok(SCREEN_FRAME.width * 9 === SCREEN_FRAME.height * 16, 'screen canvas keeps the 16:9 frame shape');
+  // 1200x800 (3:2) letterboxes inside a 16:9 screen canvas, centered; a 16:9 screen fills it.
+  const ratio = Math.min(SCREEN_FRAME.width / 1200, SCREEN_FRAME.height / 800);
+  const w = Math.round(1200 * ratio);
+  const h = Math.round(800 * ratio);
+  assert.deepEqual(fitFrameRect(1200, 800, SCREEN_FRAME.width, SCREEN_FRAME.height), { x: Math.round((SCREEN_FRAME.width - w) / 2), y: Math.round((SCREEN_FRAME.height - h) / 2), w, h });
+  assert.deepEqual(fitFrameRect(1920, 1080, SCREEN_FRAME.width, SCREEN_FRAME.height), { x: 0, y: 0, w: SCREEN_FRAME.width, h: SCREEN_FRAME.height });
+
+  function videoCanvasDom(videoWidth, videoHeight) {
+    const canvases = [];
+    return {
+      canvases,
+      createElement(tag) {
+        if (tag === 'video') {
+          return { muted: false, playsInline: false, srcObject: null, style: {}, videoWidth, videoHeight, play() { return Promise.resolve(); }, remove() {} };
+        }
+        const canvas = {
+          width: 0, height: 0, drawArgs: null, blob: null,
+          getContext() { return { drawImage: (source, x, y, w, h) => { canvas.drawArgs = { x, y, w, h, videoWidth: source.videoWidth, videoHeight: source.videoHeight }; } }; },
+          toBlob(cb, type, quality) {
+            canvas.blob = { type, quality };
+            cb(new Blob([new Uint8Array([0xFF, 0xD8, 0xFF, 0xE0, 0, 1, 2, 3])], { type: 'image/jpeg' }));
+          },
+        };
+        canvases.push(canvas);
+        return canvas;
+      },
+    };
+  }
+
+  const mic = fakeStream('mic');
+  const camDom = videoCanvasDom(1280, 720);
+  const camCap = new LiveCapture({
+    mediaDevices: { getUserMedia: (req) => Promise.resolve(req.video ? fakeStream('cam') : mic), getDisplayMedia: () => Promise.resolve(fakeStream('screen')) },
+    createAudioContext: fakeMediaContext,
+    createElement: camDom.createElement,
+  });
+  assert.equal(await camCap.start({ videoMode: 'camera' }), true);
+  assert.equal(camCap.canvas.width, 640);
+  assert.equal(camCap.canvas.height, 360);
+  const camFrame = await camCap.graspFrame();
+  assert.equal(typeof camFrame, 'string');
+  assert.deepEqual(camDom.canvases[0].drawArgs, { x: 0, y: 0, w: 640, h: 360, videoWidth: 1280, videoHeight: 720 });
+  assert.deepEqual(camDom.canvases[0].blob, { type: 'image/jpeg', quality: 0.78 });
+  camCap.stop();
+
+  const screenDom = videoCanvasDom(1920, 1080);
+  const screenCap = new LiveCapture({
+    mediaDevices: { getUserMedia: () => Promise.resolve(fakeStream('mic2')), getDisplayMedia: () => Promise.resolve(fakeStream('screen2')) },
+    createAudioContext: fakeMediaContext,
+    createElement: screenDom.createElement,
+  });
+  assert.equal(await screenCap.start({ videoMode: 'screen' }), true);
+  assert.equal(screenCap.canvas.width, SCREEN_FRAME.width);
+  assert.equal(screenCap.canvas.height, SCREEN_FRAME.height);
+  const screenFrame = await screenCap.graspFrame();
+  assert.equal(typeof screenFrame, 'string');
+  assert.deepEqual(screenDom.canvases[0].drawArgs, { x: 0, y: 0, w: SCREEN_FRAME.width, h: SCREEN_FRAME.height, videoWidth: 1920, videoHeight: 1080 });
+  assert.deepEqual(screenDom.canvases[0].blob, { type: 'image/jpeg', quality: 0.78 });
+  screenCap.stop();
+});
+
 test('captions write model names and sizes back the way they are read, and leave Chinese alone', () => {
   assert.equal(captionText('gemma杠四杠 E二B杠 it杠 Artemis，Q三下划线 K下划线 M量化，约二点二 GB'), 'gemma-4-E2B-it-Artemis，Q3_K_M量化，约2.2 GB');
   assert.equal(captionText('任务 ID是 task杠三。几个两B左右的模型'), '任务 ID是 task-3。几个2B左右的模型');
@@ -952,7 +1018,7 @@ test('local user speech captions show partial text, then a final user transcript
   const protocol = readFileSync(path.join(ui, 'js/live/protocol.js'), 'utf8');
   assert.match(protocol, /live\.transcript/);
   const controller = readFileSync(path.join(ui, 'js/live/call.js'), 'utf8');
-  assert.match(controller, /api\.liveAppendAudio\(audio, i === 0 \? frame : null, modelSpeaking, headphones, shownToken, voiceQuiet\)/);
+  assert.match(controller, /api\.liveAppendAudio\(audio, i === 0 \? frame : null, modelSpeaking, headphones, shownToken, voiceQuiet, i === 0 && frame \? frameMode : 'none'\)/);
   assert.match(controller, /uplinkPacker\.push\(outUnit\)/);
   assert.match(controller, /const shownToken = call\.shownToken;[\s\S]*?const voiceQuiet = !call\.muted && level <= SPEECH_RMS;/);
   const rust = readFileSync(path.join(desktop, 'src/real/live/speech.rs'), 'utf8');
@@ -1046,11 +1112,11 @@ test('typing mode: call without a microphone, keep camera, typed turns enter the
   assert.match(screen, /const typeRow = \$\('#live-type-row', root\);\s*if \(typeRow\) typeRow\.hidden = state\.status !== 'listening';/);
   assert.match(controller, /call\.typing = !capture\.micReady/);
   assert.match(controller, /if \(call\.typing\) extra\.typing = true/);
-  assert.match(controller, /export async function sendText\(text, shownToken = call\.shownToken\) \{[\s\S]*?await bargeIn\(\)[\s\S]*?noteTypedInput\(call\.state, value, performance\.now\(\)\)[\s\S]*?api\.liveSendText\(value, frame, !!call\.typing, shownToken\)/);
+  assert.match(controller, /export async function sendText\(text, shownToken = call\.shownToken\) \{[\s\S]*?await bargeIn\(\)[\s\S]*?noteTypedInput\(call\.state, value, performance\.now\(\)\)[\s\S]*?api\.liveSendText\(value, frame, !!call\.typing, shownToken, frame \? frameMode : 'none'\)/);
   assert.match(screen, /view\.typeStartedToken/);
   assert.match(screen, /if \(e\.target\.id === 'live-type-input'\) \{[\s\S]*?if \(e\.target\.value\) \{[\s\S]*?if \(view\.typeStartedToken == null\) view\.typeStartedToken = call\.shownToken;/);
   assert.match(screen, /const startedToken = mine\.typeStartedToken \?\? call\.shownToken;[\s\S]*?await session\.sendText\(text, startedToken\)/);
-  assert.match(api, /liveSendText: \(text, video_frame = null, typing = false, shown_token = null\) => call\('live_send_text'/);
+  assert.match(api, /liveSendText: \(text, video_frame = null, typing = false, shown_token = null, video_mode = 'none'\) => call\('live_send_text'/);
   assert.match(api, /liveSetTyping: \(typing\) => call\('live_set_typing'/);
   assert.match(css, /\.live-type \{[^}]*display: flex/);
   assert.match(css, /\.live-room \.live-type-send\.btn \{[^}]*border:/);
@@ -1637,26 +1703,26 @@ test('task activity: elapsed, steps, add-a-line by typing or voice, and the hang
   assert.match(call, /shownToken: Math\.floor\(Math\.random\(\) \* 0xffffffffffff\) \+ 1/);
   assert.match(call, /export function newShownToken\(\)/);
   assert.match(call, /export function clearPendingAudio\(\)[\s\S]*?call\.capture\?\.acc\?\.reset\?\.\(\)/);
-  assert.match(call, /async function onAudioUnit\(unit, token, unitEndMs\)[\s\S]*?const shownToken = call\.shownToken;[\s\S]*?const voiceQuiet = !call\.muted && level <= SPEECH_RMS;[\s\S]*?await api\.liveAppendAudio\(audio, i === 0 \? frame : null, modelSpeaking, headphones, shownToken, voiceQuiet\)/, 'audio is tagged with the shown token and page quiet captured at unit start');
+  assert.match(call, /async function onAudioUnit\(unit, token, unitEndMs\)[\s\S]*?const shownToken = call\.shownToken;[\s\S]*?const voiceQuiet = !call\.muted && level <= SPEECH_RMS;[\s\S]*?await api\.liveAppendAudio\(audio, i === 0 \? frame : null, modelSpeaking, headphones, shownToken, voiceQuiet, i === 0 && frame \? frameMode : 'none'\)/, 'audio is tagged with the shown token and page quiet captured at unit start');
   assert.match(call, /export async function sendText\(text, shownToken = call\.shownToken\)/);
   const cmds = readFileSync(path.join(desktop, 'src/real/live/cmds.rs'), 'utf8');
   assert.match(cmds, /pub struct LiveAudioReq[\s\S]*?shown_token: Option<u64>/);
   assert.match(cmds, /pub struct LiveTextReq[\s\S]*?shown_token: Option<u64>/);
   assert.match(cmds, /pub struct LiveConfirmShownReq[\s\S]*?shown_token: Option<u64>/);
-  assert.match(cmds, /append_audio_for_shown\(app\.inner\(\), &req\.audio_base64, req\.video_frame\.as_deref\(\), req\.model_speaking, req\.headphones, req\.voice_quiet, req\.shown_token\)/);
+  assert.match(cmds, /append_audio_for_shown_video\(app\.inner\(\), &req\.audio_base64, req\.video_frame\.as_deref\(\), req\.model_speaking, req\.headphones, req\.voice_quiet, req\.shown_token, req\.video_mode\.as_deref\(\)\)/);
   assert.match(cmds, /voice_quiet: bool/);
-  assert.match(cmds, /send_text_for_shown\(app\.inner\(\), &req\.text, req\.video_frame\.as_deref\(\), req\.typing, req\.shown_token\)/);
+  assert.match(cmds, /send_text_for_shown_video\(app\.inner\(\), &req\.text, req\.video_frame\.as_deref\(\), req\.typing, req\.shown_token, req\.video_mode\.as_deref\(\)\)/);
   assert.match(cmds, /report_shown_with_token\(app\.inner\(\), shown, req\.shown_token\)/);
   const voice = readFileSync(path.join(desktop, 'src/real/live/vconfirm.rs'), 'utf8');
   assert.match(voice, /pub fn page_shown_with_token\(&self, id: Option<&str>, token: Option<u64>\) -> bool/);
   assert.match(voice, /pub fn note_level_for\(&self, level: f32, shown_token: Option<u64>\)/);
   assert.match(voice, /pub fn note_text_with_token\(&self, shown_token: Option<u64>\)/);
   assert.match(voice, /if !shown_token_matches\(&g\.shown, shown_token\) \{\s*return;\s*\}/);
-  assert.match(readFileSync(path.join(desktop, 'src/real/live/mod.rs'), 'utf8'), /pub async fn append_audio_for_shown\([\s\S]*?let level = vconfirm::rms_of\(&audio\);\s*gated = !headphones && \(model_speaking \|\| app\.live\.speech\.is_audible\(\)\);\s*if gated \{\s*if voice_quiet \{\s*app\.live\.voice\.note_level_for\(0\.0, shown_token\);[\s\S]*?\} else \{[\s\S]*?note_level_for\(level, shown_token\);/, 'playback-gated loud audio is unknown; only page-established quiet may count, and headphones bypass gating');
+  assert.match(readFileSync(path.join(desktop, 'src/real/live/mod.rs'), 'utf8'), /pub async fn append_audio_for_shown_video\([\s\S]*?let level = vconfirm::rms_of\(&audio\);\s*gated = !headphones && \(model_speaking \|\| app\.live\.speech\.is_audible\(\)\);\s*let mut user_spoke = false;\s*if gated \{\s*if voice_quiet \{\s*app\.live\.voice\.note_level_for\(0\.0, shown_token\);[\s\S]*?\} else \{[\s\S]*?note_level_for\(level, shown_token\);/, 'playback-gated loud audio is unknown; only page-established quiet may count, and headphones bypass gating');
   assert.match(voice, /quiet_since_shown: bool/);
   assert.match(voice, /if g\.shown\.is_some\(\) && !g\.quiet_since_shown \{[\s\S]*?return;/);
   assert.match(voice, /g\.quiet_since_shown = false;\s*g\.shown = next\.map/);
-  assert.match(readFileSync(path.join(desktop, 'src/real/live/mod.rs'), 'utf8'), /pub async fn send_text_for_shown\([\s\S]*?app\.live\.voice\.note_text_with_token\(shown_token\)/);
+  assert.match(readFileSync(path.join(desktop, 'src/real/live/mod.rs'), 'utf8'), /pub async fn send_text_for_shown_video\([\s\S]*?app\.live\.voice\.note_text_with_token\(shown_token\)/);
   assert.match(readFileSync(path.join(desktop, 'src/real/live/cmds.rs'), 'utf8'), /pub async fn live_confirm_shown/);
   assert.match(readFileSync(path.join(desktop, 'src/real/mod.rs'), 'utf8'), /live::cmds::live_confirm_shown/);
   assert.match(readFileSync(path.join(desktop, 'src/lib.rs'), 'utf8'), /mock_audio::live_confirm_shown/);
